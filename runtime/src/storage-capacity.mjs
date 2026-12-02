@@ -1,6 +1,6 @@
 import { stat } from 'node:fs/promises';
 
-const DEFAULT_MAX_BYTES = 512 * 1024 * 1024;
+const DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 const LEVELS = Object.freeze(['OK', 'WARNING', 'CRITICAL', 'HARD_LIMIT']);
 const finiteRatio = (value, fallback) => Number.isFinite(value) && value > 0 && value < 1 ? value : fallback;
 const normalizeMaxBytes = (value) => {

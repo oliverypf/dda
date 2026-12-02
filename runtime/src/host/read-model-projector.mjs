@@ -832,9 +832,25 @@ export async function runHarnessEventStoreCommand() {
       : await store.importLegacyEvents(parseLegacyTrajectoryEvents(raw), { sourceStore: 'trajectory-jsonl' });
     return { ok: true, importedCount: imported.length, summary: store.summary() };
   }
-  if (operation === 'archive-thread' || operation === 'archive-threads' || operation === 'restore-thread' || operation === 'vacuum') {
-    const { archiveThreadEvents, archiveThreadEventsBatch, restoreThreadEvents, vacuumHarnessDatabase } = await import('../harness-event-archive.mjs');
+  if (operation === 'archive-thread' || operation === 'archive-threads' || operation === 'archive-stale' || operation === 'restore-thread' || operation === 'vacuum') {
+    const { archiveStaleRuns, archiveThreadEvents, archiveThreadEventsBatch, restoreThreadEvents, vacuumHarnessDatabase } = await import('../harness-event-archive.mjs');
     if (operation === 'vacuum') return { ok: true, operation, ...vacuumHarnessDatabase(harnessPath) };
+    if (operation === 'archive-stale') {
+      const maxAgeMsArg = argValue('--max-age-ms');
+      const maxAgeDaysArg = argValue('--max-age-days');
+      let maxAgeMs = 14 * 24 * 60 * 60 * 1000;
+      if (maxAgeMsArg !== undefined) {
+        maxAgeMs = Number(maxAgeMsArg);
+      } else if (maxAgeDaysArg !== undefined) {
+        const days = Number(maxAgeDaysArg);
+        if (!Number.isFinite(days) || days < 0) throw new Error('HARNESS_ARCHIVE_AGE_INVALID');
+        maxAgeMs = Math.round(days * 24 * 60 * 60 * 1000);
+      }
+      const limit = Number(arg('--limit', '2000'));
+      const vacuum = arg('--vacuum', 'true') !== 'false';
+      const report = await archiveStaleRuns({ harnessPath, maxAgeMs, limit, vacuum });
+      return { ok: true, operation, ...report };
+    }
     if (operation === 'archive-threads') {
       const raw = arg('--thread-ids');
       let threadIds;

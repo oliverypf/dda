@@ -345,6 +345,10 @@ export class ProfileRegistry {
         eligibility: nextProfile.eligibility, profileDigest: nextProfile.profileDigest
       };
       const projectionCommandId = 'profile-projection:' + nextProfile.profileId + ':' + nextProfile.version;
+      // Keep cross-run Profile projections on their own stream (`profile:<id>`)
+      // so individual task runs can be archived/migrated without creating
+      // aggregate version gaps across runs.
+      const profileStreamRunId = 'profile:' + nextProfile.profileId;
       try {
         if (this.#eventStore?.appendBatch) {
           await this.#eventStore.appendBatch([
@@ -354,7 +358,7 @@ export class ProfileRegistry {
               payload: evidencePayload, sensitivity: 'INTERNAL'
             },
             {
-              runId, aggregateType: 'Profile', aggregateId: nextProfile.profileId,
+              runId: profileStreamRunId, aggregateType: 'Profile', aggregateId: nextProfile.profileId,
               commandId: projectionCommandId, kind: 'ProfileProjectionUpdated',
               payload: profilePayload, sensitivity: 'INTERNAL'
             }
@@ -366,7 +370,7 @@ export class ProfileRegistry {
             payload: evidencePayload, sensitivity: 'INTERNAL'
           });
           await this.#appendCommitted({
-            runId, aggregateType: 'Profile', aggregateId: nextProfile.profileId,
+            runId: profileStreamRunId, aggregateType: 'Profile', aggregateId: nextProfile.profileId,
             commandId: projectionCommandId, kind: 'ProfileProjectionUpdated',
             payload: profilePayload, sensitivity: 'INTERNAL'
           });

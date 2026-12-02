@@ -45,9 +45,12 @@ test('profile evidence and projection commit to Harness before cache updates', a
     kind: 'CAPABILITY', entityType: 'model', entityId: 'fixture', capabilityId: 'task.inspect',
     runId: 'profile-run', sourceType: 'verifier', sourceId: 'verifier-profile-run', outcome: 'SUCCEEDED', quality: 1, safety: 1
   });
-  const events = await eventStore.list({ runId: 'profile-run' });
-  assert.deepEqual(events.map((event) => event.kind), ['ProfileEvidenceRecorded', 'ProfileProjectionUpdated']);
-  assert.equal(events[0].payload.evidenceDigest, evidence.evidenceDigest);
+  const runEvents = await eventStore.list({ runId: 'profile-run' });
+  const profileEvents = await eventStore.list({ aggregateType: 'Profile' });
+  assert.deepEqual(runEvents.map((event) => event.kind), ['ProfileEvidenceRecorded']);
+  assert.deepEqual(profileEvents.map((event) => event.kind), ['ProfileProjectionUpdated']);
+  assert.equal(profileEvents[0].runId, `profile:${registry.listProfiles()[0].profileId}`);
+  assert.equal(runEvents[0].payload.evidenceDigest, evidence.evidenceDigest);
   assert.equal(registry.listProfiles()[0].evidenceCount, 1);
 });
 
@@ -88,7 +91,8 @@ test('legacy projections do not roll back newer durable versions to a stale cach
   await reader.recordEvidence(evidence({ evidenceId: 'third', runId: 'run-3' }));
   await reader.flush();
   assert.equal(reader.listProfiles()[0].version, 3);
-  assert.equal((await eventStore.list({ runId: 'run-3' })).length, 2);
+  assert.equal((await eventStore.list({ runId: 'run-3' })).length, 1);
+  assert.equal((await eventStore.list({ runId: `profile:${latest.profileId}` })).length, 3);
 });
 
 test('safety failure keeps a profile conservative and evidence is idempotent', async () => {

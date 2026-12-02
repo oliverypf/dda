@@ -533,15 +533,43 @@ export async function runTask() {
       })()
     : Promise.resolve();
   setRuntimePhase('STORAGE_CAPACITY_CHECK');
+  const storageCapacityOptions = {
+    paths: [trajectoryPath, harnessEventStorePath, threadPath],
+    maxBytes: Number(arg('--storage-max-bytes', process.env.DDA_STORAGE_MAX_BYTES ?? String(DEFAULT_MAX_BYTES))),
+    warningRatio: Number(arg('--storage-warning-ratio', process.env.DDA_STORAGE_WARNING_RATIO ?? '0.7')),
+    criticalRatio: Number(arg('--storage-critical-ratio', process.env.DDA_STORAGE_CRITICAL_RATIO ?? '0.85')),
+    hardRatio: Number(arg('--storage-hard-ratio', process.env.DDA_STORAGE_HARD_RATIO ?? '0.95'))
+  };
+  const checkStorageCapacity = async () => {
+    try {
+      return await assertStorageCapacityForRun(storageCapacityOptions);
+    } catch (error) {
+      if (error?.message === 'STORAGE_CAPACITY_HARD_LIMIT'
+        && typeof harnessEventStorePath === 'string'
+        && /\.db$/iu.test(harnessEventStorePath)
+        && existsSync(harnessEventStorePath)) {
+        try {
+          const { relieveStorageCapacity } = await import('../harness-event-archive.mjs');
+          const relief = await relieveStorageCapacity({
+            harnessPath: harnessEventStorePath,
+            assess: () => assessStorageCapacity(storageCapacityOptions),
+            targetRatio: storageCapacityOptions.criticalRatio,
+            excludeRunIds: [runId]
+          });
+          if (relief.movedEventCount > 0) {
+            logger.info(`auto-migrated stale runs to relieve storage capacity | runId=${runId} | movedRunCount=${relief.movedRunCount} | movedEventCount=${relief.movedEventCount}`);
+            return await assertStorageCapacityForRun(storageCapacityOptions);
+          }
+        } catch (reliefError) {
+          logger.warn(`automatic stale-run migration failed during capacity check | runId=${runId} | error=${reliefError instanceof Error ? reliefError.message : String(reliefError)}`);
+        }
+      }
+      throw error;
+    }
+  };
   const [, storageCapacity] = await Promise.all([
     migrationCheckPromise,
-    assertStorageCapacityForRun({
-      paths: [trajectoryPath, harnessEventStorePath, threadPath],
-      maxBytes: Number(arg('--storage-max-bytes', process.env.DDA_STORAGE_MAX_BYTES ?? String(DEFAULT_MAX_BYTES))),
-      warningRatio: Number(arg('--storage-warning-ratio', process.env.DDA_STORAGE_WARNING_RATIO ?? '0.7')),
-      criticalRatio: Number(arg('--storage-critical-ratio', process.env.DDA_STORAGE_CRITICAL_RATIO ?? '0.85')),
-      hardRatio: Number(arg('--storage-hard-ratio', process.env.DDA_STORAGE_HARD_RATIO ?? '0.95'))
-    })
+    checkStorageCapacity()
   ]);
   const taskHarnessEventStoreInstance = harnessEventStorePath
     ? createMeteredHarnessEventStore({
@@ -4663,6 +4691,35 @@ export async function runTask() {
       await Promise.resolve(mcpHost?.close?.()).catch(() => {});
       await Promise.resolve(playwrightHost?.close?.()).catch(() => {});
       if (root) await root.fiber.dispose();
+      // Proactive hot->cold migration: after the run has settled and flushed,
+      // if the live SQLite database has reached WARNING (>=70%) or higher,
+      // migrate settled stale runs into `.archive.db` and VACUUM so normal
+      // day-to-day usage never hits STORAGE_CAPACITY_HARD_LIMIT.
+      if (typeof harnessEventStorePath === 'string'
+        && /\.db$/iu.test(harnessEventStorePath)
+        && existsSync(harnessEventStorePath)) {
+        try {
+          const postCapacity = await assessStorageCapacity(storageCapacityOptions);
+          if (postCapacity.level !== 'OK') {
+            const { relieveStorageCapacity } = await import('../harness-event-archive.mjs');
+            const ageWindowsMs = postCapacity.level === 'WARNING'
+              ? [14 * 24 * 60 * 60 * 1000]
+              : [14 * 24 * 60 * 60 * 1000, 7 * 24 * 60 * 60 * 1000];
+            const relief = await relieveStorageCapacity({
+              harnessPath: harnessEventStorePath,
+              assess: () => assessStorageCapacity(storageCapacityOptions),
+              targetRatio: Math.max(0.5, storageCapacityOptions.warningRatio - 0.05),
+              ageWindowsMs,
+              excludeRunIds: [runId]
+            });
+            if (relief.movedEventCount > 0) {
+              logger.info(`proactive post-run storage migration complete | runId=${runId} | level=${postCapacity.level} | movedRunCount=${relief.movedRunCount} | movedEventCount=${relief.movedEventCount}`);
+            }
+          }
+        } catch (migrationError) {
+          logger.warn(`proactive post-run storage migration skipped | runId=${runId} | error=${migrationError instanceof Error ? migrationError.message : String(migrationError)}`);
+        }
+      }
     } finally {
       cleanupTaskResources();
     }

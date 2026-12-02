@@ -269,6 +269,33 @@ async function testExecution() {
   await readingCard.waitFor({ state: 'detached' });
   results.push({ name: 'approval arrival preserves the same on-screen reading anchor' });
 
+  await page.evaluate(() => window.__executionTest.emit('tool.call_requested', {
+    id: 'tool-clarify', name: 'user.clarify', operationId: 'op-clarify'
+  }));
+  await page.waitForSelector('[data-live-human] [data-tool-name="user.clarify"]');
+  // Let the tool.call_requested animation frame settle completely before clarification.requested arrives.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.evaluate(() => window.__executionTest.emit('clarification.requested', {
+    requestId: 'clarify-immediate',
+    question: '提交范围如何界定？',
+    options: [
+      { optionId: 'option-1', label: '只提交源码' },
+      { optionId: 'option-2', label: '先暂不提交' }
+    ]
+  }));
+  const clarificationCard = page.locator('[data-clarification-host] .clarification-card[data-clarification-request="clarify-immediate"]');
+  await clarificationCard.waitFor({ timeout: 1000 });
+  assert.match(await clarificationCard.innerText(), /需要你补充后才能继续/);
+  assert.match(await page.locator('.run-status').innerText(), /等待你补充说明/);
+  await page.evaluate(() => window.__executionTest.emit('clarification.resolved', {
+    requestId: 'clarify-immediate', state: 'ANSWERED', answerPreview: '只提交源码'
+  }));
+  await page.evaluate(() => window.__executionTest.emit('tool.result', {
+    id: 'tool-clarify', name: 'user.clarify', operationId: 'op-clarify', ok: true, outputChars: 12
+  }));
+  await clarificationCard.waitFor({ state: 'detached', timeout: 1000 });
+  results.push({ name: 'clarification prompt renders immediately after tool.call_requested settles' });
+
   await page.evaluate(async () => {
     const transcript = document.querySelector('.transcript');
     if (!transcript || transcript.scrollHeight <= transcript.clientHeight) {

@@ -86,6 +86,12 @@ describe('desktopBridge', () => {
     expect(await desktopBridge.archiveThreads([])).toEqual({ movedEventCount: 0 });
     expect(mockedInvoke).not.toHaveBeenCalled();
 
+    await desktopBridge.storageCapacity();
+    expect(mockedInvoke).toHaveBeenLastCalledWith('storage_capacity');
+
+    await desktopBridge.archiveStaleEvents({ maxAgeDays: 7, vacuum: true });
+    expect(mockedInvoke).toHaveBeenLastCalledWith('archive_stale_events', { maxAgeDays: 7, vacuum: true });
+
     await desktopBridge.resolveRuntimeApproval('req-1', true, 'sha256:abc', { alwaysAllow: true, sessionId: 's1' });
     expect(mockedInvoke).toHaveBeenLastCalledWith('resolve_runtime_approval', {
       requestId: 'req-1',

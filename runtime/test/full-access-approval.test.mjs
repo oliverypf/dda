@@ -564,3 +564,140 @@ test('async getWorkspaceAccessMode resolves before buildScope sets allowedPathSc
   const ctx = [...approvalContexts.values()].at(-1);
   assert.equal(ctx?.scopeSnapshot?.allowedPathScope, 'WORKSPACE', 'resolved FULL_ACCESS string reaches async buildScope');
 });
+
+test('FULL_ACCESS allows ordinary non-force feature-branch git push while blocking force, delete, mirror/all, protected branches, and REQUIRE_APPROVAL', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'git-push-policy-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const gitDir = join(root, '.git');
+  await mkdir(gitDir, { recursive: true });
+  await mkdir(join(root, 'sub'), { recursive: true });
+  await writeFile(join(gitDir, 'HEAD'), 'ref: refs/heads/fix/multi-session-isolation-and-git-scope\n', 'utf8');
+
+  const check = (request, accessMode = 'FULL_ACCESS', workspaceRoot = root) =>
+    assessRequestRisk({ capability: CAPABILITIES.SHELL, request, workspaceRoot, accessMode });
+
+  // Safe ordinary non-force feature-branch pushes under FULL_ACCESS.
+  for (const request of [
+    { command: 'git', args: ['push', 'origin', 'fix/multi-session-isolation-and-git-scope'], cwd: '.' },
+    { command: 'git', args: ['push', '-u', 'origin', 'feat/demo'] },
+    { command: 'git', args: ['push', '--set-upstream', 'origin', 'HEAD:fix/demo'] },
+    { command: 'git.exe', args: ['--no-pager', 'push', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['-C', 'sub', 'push', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['push'] },
+    { command: 'git', args: ['push', 'origin'] },
+    { command: 'git', args: ['push', '-u', 'origin', 'HEAD'] },
+    { command: 'git', args: ['commit', '-m', 'adjust git push check'] }
+  ]) {
+    const res = check(request, 'FULL_ACCESS');
+    assert.equal(res.dangerous, false, `expected safe under FULL_ACCESS: ${JSON.stringify(request)} (${res.reasons.join(',')})`);
+  }
+
+  // REQUIRE_APPROVAL still demands confirmation for every git push.
+  const reqApproval = check({ command: 'git', args: ['push', 'origin', 'fix/multi-session-isolation-and-git-scope'] }, 'REQUIRE_APPROVAL');
+  assert.equal(reqApproval.dangerous, true);
+  assert.ok(reqApproval.reasons.includes('DANGEROUS_GIT_PUSH'));
+
+  // Force, delete, mirror/all/tags/prune, protected branches, raw URLs, unsafe global flags, shell wrappers, and outside cwd stay dangerous under FULL_ACCESS.
+  for (const request of [
+    { command: 'git', args: ['push', '--force', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['push', '-f', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['push', '-uf', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['push', '--force-with-lease', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['push', '--force-with-lease=origin/fix/demo', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['push', 'origin', '+fix/demo'] },
+    { command: 'git', args: ['push', 'origin', '+HEAD:fix/demo'] },
+    { command: 'git', args: ['push', '--delete', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['push', '-d', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['push', 'origin', ':fix/demo'] },
+    { command: 'git', args: ['push', '--mirror', 'origin'] },
+    { command: 'git', args: ['push', '--all', 'origin'] },
+    { command: 'git', args: ['push', '--branches', 'origin'] },
+    { command: 'git', args: ['push', '--tags', 'origin'] },
+    { command: 'git', args: ['push', '--prune', 'origin'] },
+    { command: 'git', args: ['push', '--no-verify', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['push', '--exec=evil', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['push', 'origin', 'main'] },
+    { command: 'git', args: ['push', 'origin', 'master'] },
+    { command: 'git', args: ['push', 'origin', 'MAIN'] },
+    { command: 'git', args: ['push', 'origin', 'HEAD:main'] },
+    { command: 'git', args: ['push', 'origin', 'fix/demo:refs/heads/master'] },
+    { command: 'git', args: ['push', 'origin', 'fix/demo', 'main'] },
+    { command: 'git', args: ['push', 'origin', 'fix/demo:HEAD'] },
+    { command: 'git', args: ['push', 'origin', 'refs/heads/*:refs/heads/*'] },
+    { command: 'git', args: ['push', 'origin', 'refs/tags/v1.0.0'] },
+    { command: 'git', args: ['push', 'https://evil.example/repo.git', 'fix/demo'] },
+    { command: 'git', args: ['-c', 'core.sshCommand=evil', 'push', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['--git-dir=.git', 'push', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['-C', '..', 'push', 'origin', 'fix/demo'] },
+    { command: 'git', args: ['push', 'origin', 'fix/demo'], cwd: '..' },
+    { command: 'sh', args: ['-c', 'git push origin fix/demo'] }
+  ]) {
+    const res = check(request, 'FULL_ACCESS');
+    assert.equal(res.dangerous, true, `expected dangerous under FULL_ACCESS: ${JSON.stringify(request)}`);
+    assert.ok(res.reasons.includes('DANGEROUS_GIT_PUSH'), `expected DANGEROUS_GIT_PUSH for ${JSON.stringify(request)}`);
+  }
+
+  // Bare/HEAD push checks .git/HEAD and .git/config safely.
+  await writeFile(join(gitDir, 'HEAD'), 'ref: refs/heads/main\n', 'utf8');
+  assert.equal(check({ command: 'git', args: ['push'] }).dangerous, true);
+  assert.equal(check({ command: 'git', args: ['push', 'origin'] }).dangerous, true);
+  assert.equal(check({ command: 'git', args: ['push', 'origin', 'HEAD'] }).dangerous, true);
+
+  await writeFile(join(gitDir, 'HEAD'), '0123456789abcdef0123456789abcdef01234567\n', 'utf8');
+  assert.equal(check({ command: 'git', args: ['push'] }).dangerous, true);
+  assert.equal(check({ command: 'git', args: ['push', 'origin', 'HEAD'] }).dangerous, true);
+
+  // Feature branch tracking origin/main still blocks bare `git push`.
+  await writeFile(join(gitDir, 'HEAD'), 'ref: refs/heads/fix/demo\n', 'utf8');
+  await writeFile(join(gitDir, 'config'), '[branch "fix/demo"]\n\tremote = origin\n\tmerge = refs/heads/main\n', 'utf8');
+  assert.equal(check({ command: 'git', args: ['push'] }).dangerous, true);
+  assert.equal(check({ command: 'git', args: ['push', 'origin'] }).dangerous, true);
+  // Explicit non-protected refspec still works.
+  assert.equal(check({ command: 'git', args: ['push', 'origin', 'fix/demo'] }).dangerous, false);
+
+  // push.default = matching blocks bare `git push`.
+  await writeFile(join(gitDir, 'config'), '[push]\n\tdefault = matching\n', 'utf8');
+  assert.equal(check({ command: 'git', args: ['push'] }).dangerous, true);
+
+  // Linked worktree `.git` file resolves HEAD properly.
+  const wtRoot = await mkdtemp(join(tmpdir(), 'git-push-wt-'));
+  t.after(() => rm(wtRoot, { recursive: true, force: true }));
+  const wtGitDir = join(root, 'wt-gitdir');
+  await mkdir(wtGitDir, { recursive: true });
+  await writeFile(join(wtGitDir, 'HEAD'), 'ref: refs/heads/feat/wt-branch\n', 'utf8');
+  await writeFile(join(wtRoot, '.git'), `gitdir: ${wtGitDir}\n`, 'utf8');
+  assert.equal(check({ command: 'git', args: ['push'] }, 'FULL_ACCESS', wtRoot).dangerous, false);
+  assert.equal(check({ command: 'git', args: ['push', 'origin', 'HEAD'] }, 'FULL_ACCESS', wtRoot).dangerous, false);
+});
+
+test('FULL_ACCESS approval session auto-approves ordinary feature-branch git push and cards force/main push', async (t) => {
+  const { kinds, registry, modeRef, decline } = await make(t, { commands: ['git'] });
+  modeRef.value = 'FULL_ACCESS';
+
+  // Ordinary feature-branch push gets auto-approved without opening a card (dry-run or real execution fails gracefully without remote, which is fine — approval happened).
+  const autoAttempt = await registry.invoke('shell.execute', {
+    command: 'git',
+    args: ['push', '--dry-run', 'origin', 'fix/multi-session-isolation-and-git-scope'],
+    cwd: '.'
+  }).catch((error) => error);
+  assert.ok(autoAttempt, 'invocation settled without blocking on human approval');
+  assert.equal(kinds('approval.auto_approved').length, 1, 'ordinary feature-branch push auto-approved');
+  assert.equal(kinds('approval.requested').length, 0, 'no human card for ordinary feature-branch push');
+
+  // Force push and push to main still open a DANGER card.
+  for (const args of [
+    ['push', '--force', 'origin', 'fix/multi-session-isolation-and-git-scope'],
+    ['push', 'origin', 'main']
+  ]) {
+    const before = kinds('approval.requested').length;
+    const pending = registry.invoke('shell.execute', { command: 'git', args, cwd: '.' }).catch((error) => error);
+    await waitFor(() => kinds('approval.requested').length > before, 60);
+    const card = kinds('approval.requested')[before];
+    assert.equal(card.payload.reviewKind, 'DANGER');
+    assert.ok(card.payload.reasonCodes.includes('DANGEROUS_GIT_PUSH'));
+    decline(card);
+    const settled = await pending;
+    assert.ok(settled instanceof Error || settled?.ok === false);
+  }
+  assert.equal(kinds('approval.auto_approved').length, 1, 'force/main pushes were never auto-approved');
+});

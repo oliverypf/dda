@@ -41,7 +41,32 @@ export async function runHistoryCommand(command, args = process.argv.slice(3)) {
     evolution: { proposals: [], reports: [], control: { enabled: true, changedAtMs: 0 } } };
 }
 
+async function runHistoryWorker() {
+  const { createInterface } = await import('node:readline');
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const rawLine of rl) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let id;
+    try {
+      const request = JSON.parse(line);
+      id = request?.id;
+      const argv = Array.isArray(request?.args) ? request.args.map(String) : [];
+      if (argv.length === 0) throw new Error('HISTORY_READ_COMMAND_REQUIRED');
+      const result = await runHistoryCommand(argv[0], argv.slice(1));
+      process.stdout.write(`${JSON.stringify({ id, ok: true, result })}\n`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stdout.write(`${JSON.stringify({ id, ok: false, error: message })}\n`);
+    }
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { console.log(JSON.stringify(await runHistoryCommand(process.argv[2]))); }
-  catch (error) { console.log(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) })); process.exitCode = 1; }
+  if (process.argv[2] === '--worker') {
+    await runHistoryWorker();
+  } else {
+    try { console.log(JSON.stringify(await runHistoryCommand(process.argv[2]))); }
+    catch (error) { console.log(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) })); process.exitCode = 1; }
+  }
 }

@@ -233,6 +233,23 @@ export const desktopBridge = {
     return invoke('vacuum_event_store');
   },
 
+  async storageCapacity(): Promise<{ assessment?: { level?: string; totalBytes?: number; maxBytes?: number; ratio?: number; fileCount?: number } }> {
+    if (!isTauriRuntime()) return {};
+    return invoke('storage_capacity');
+  },
+
+  async archiveStaleEvents({ maxAgeDays = 14, vacuum = true }: { maxAgeDays?: number; vacuum?: boolean } = {}): Promise<{
+    movedRunCount?: number;
+    movedEventCount?: number;
+    skippedRunCount?: number;
+    bytesBefore?: number;
+    bytesAfter?: number;
+    vacuumError?: string;
+  }> {
+    if (!isTauriRuntime()) return {};
+    return invoke('archive_stale_events', { maxAgeDays, vacuum });
+  },
+
   async listThreadEvents(threadId: string, { limit = 100, before }: { limit?: number; before?: string } = {}): Promise<ThreadEventPage> {
     if (!isTauriRuntime()) return { threadId, events: [], limit, hasMore: false };
     const response = await invoke<ThreadEventPage>('list_thread_events', { threadId, limit, before });

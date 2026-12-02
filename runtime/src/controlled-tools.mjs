@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
-import { isAbsolute, resolve as resolvePath, relative as relativePath, sep as pathSep } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { dirname as dirnamePath, isAbsolute, resolve as resolvePath, relative as relativePath, sep as pathSep } from 'node:path';
 import { CAPABILITIES, EXECUTION_MODES, MAX_BOUNDED_OUTPUT, SAFETY_ERROR_CODES, SafetyError, commandMatches, parseCommand } from './runtime-safety-monitor.mjs';
 import { currentAccessMode } from './filesystem-access.mjs';
 import { FULL_ACCESS_PATH_GUIDANCE, BUILD_EXECUTION_GUIDANCE } from './access-mode-instructions.mjs';
@@ -454,6 +454,247 @@ const cwdInsideWorkspace = (cwd, workspaceRoot) => {
   return pathInsideWorkspace(base, root);
 };
 
+const PROTECTED_GIT_PUSH_BRANCHES = new Set(['main', 'master']);
+const SAFE_GIT_REMOTE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u;
+const SAFE_GIT_PUSH_FLAGS = new Set([
+  '--set-upstream',
+  '--verbose',
+  '--quiet',
+  '--dry-run',
+  '--progress',
+  '--no-progress',
+  '--porcelain',
+  '--atomic',
+  '--no-atomic',
+  '--thin',
+  '--no-thin',
+  '--verify',
+  '--ipv4',
+  '--ipv6',
+  '--no-recurse-submodules'
+]);
+const SAFE_GIT_PUSH_SHORT_FLAGS = new Set(['u', 'v', 'q', 'n', '4', '6']);
+
+const isProtectedGitBranch = (branch) => {
+  const normalized = String(branch ?? '').trim().toLowerCase();
+  return !normalized || PROTECTED_GIT_PUSH_BRANCHES.has(normalized);
+};
+
+const parseGitConfigPushInfo = (configText, branchName) => {
+  const lines = String(configText ?? '').split(/\r?\n/u);
+  let section = '';
+  const expectedBranchHeader = `[branch "${branchName}"]`;
+  let upstreamBranch;
+  let pushDefaultMatching = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    if (line.startsWith('[')) {
+      section = line;
+      continue;
+    }
+    if (section === expectedBranchHeader) {
+      const match = /^merge\s*=\s*(.+)$/iu.exec(line);
+      if (match) {
+        const val = match[1].trim();
+        upstreamBranch = val.toLowerCase().startsWith('refs/heads/') ? val.slice('refs/heads/'.length) : val;
+      }
+    } else if (section.toLowerCase() === '[push]') {
+      const match = /^default\s*=\s*(.+)$/iu.exec(line);
+      if (match && match[1].trim().toLowerCase() === 'matching') {
+        pushDefaultMatching = true;
+      }
+    }
+  }
+  return { upstreamBranch, pushDefaultMatching };
+};
+
+const resolveGitDirInWorkspace = (workspaceRoot, effectiveCwd) => {
+  if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim() || !effectiveCwd) return undefined;
+  const root = resolvePath(workspaceRoot);
+  let current = resolvePath(effectiveCwd);
+  if (!pathInsideWorkspace(current, root)) return undefined;
+  while (pathInsideWorkspace(current, root)) {
+    const dotGit = resolvePath(current, '.git');
+    try {
+      const stats = statSync(dotGit);
+      if (stats.isDirectory()) return dotGit;
+      if (stats.isFile()) {
+        const pointer = readFileSync(dotGit, 'utf8');
+        const match = /^gitdir:\s*(.+)$/im.exec(pointer);
+        if (match) return resolvePath(current, match[1].trim());
+      }
+    } catch {
+      // Continue walking up within workspaceRoot.
+    }
+    const parent = dirnamePath(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return undefined;
+};
+
+const resolveGitHeadInfo = (workspaceRoot, effectiveCwd) => {
+  const gitDir = resolveGitDirInWorkspace(workspaceRoot, effectiveCwd);
+  if (!gitDir) return undefined;
+  try {
+    const head = readFileSync(resolvePath(gitDir, 'HEAD'), 'utf8').trim();
+    if (!head.toLowerCase().startsWith('ref: refs/heads/')) return undefined;
+    const branch = head.slice('ref: refs/heads/'.length).trim();
+    if (!branch) return undefined;
+    let configDir = gitDir;
+    try {
+      const commonDirText = readFileSync(resolvePath(gitDir, 'commondir'), 'utf8').trim();
+      if (commonDirText) configDir = resolvePath(gitDir, commonDirText);
+    } catch {
+      // Standard repository without a worktree commondir pointer.
+    }
+    let upstreamBranch;
+    let pushDefaultMatching = false;
+    try {
+      const configText = readFileSync(resolvePath(configDir, 'config'), 'utf8');
+      ({ upstreamBranch, pushDefaultMatching } = parseGitConfigPushInfo(configText, branch));
+    } catch {
+      // Config absent or unreadable in a minimal repository.
+    }
+    return { branch, upstreamBranch, pushDefaultMatching };
+  } catch {
+    return undefined;
+  }
+};
+
+// Under REQUIRE_APPROVAL, every `git push` requires confirmation. Under
+// FULL_ACCESS, an ordinary non-force, non-destructive push targeting a
+// non-protected branch inside the workspace is allowed; force pushes, remote
+// deletes, mirror/all/tags/prune, unknown flags, protected branches
+// (main/master), raw URLs, shell wrappers, or unresolved targets stay dangerous.
+const isDangerousGitPush = ({ base, args, lower, cwd, workspaceRoot, fullAccess }) => {
+  if (base !== 'git') return /\bgit\s+push\b/.test(lower);
+  const root = typeof workspaceRoot === 'string' && workspaceRoot.trim() ? resolvePath(workspaceRoot) : undefined;
+  const cwdText = typeof cwd === 'string' ? cwd.trim() : '';
+  let effectiveCwd = root
+    ? (cwdText ? (isAbsolute(cwdText) ? resolvePath(cwdText) : resolvePath(root, cwdText)) : root)
+    : undefined;
+  let unsafeGlobalFlag = !root || !effectiveCwd || !pathInsideWorkspace(effectiveCwd, root);
+  let idx = 0;
+  while (idx < args.length) {
+    const tok = String(args[idx] ?? '');
+    if (!tok.startsWith('-') || tok === '-') break;
+    if (tok === '--') {
+      idx += 1;
+      break;
+    }
+    const lowerTok = tok.toLowerCase();
+    if (lowerTok === '--no-pager' || lowerTok === '--no-optional-locks') {
+      idx += 1;
+      continue;
+    }
+    if (tok === '-C' || (tok.startsWith('-C') && tok.length > 2)) {
+      const inlineDir = tok.length > 2;
+      const dirVal = inlineDir ? tok.slice(2) : String(args[idx + 1] ?? '');
+      if (!dirVal || !effectiveCwd || !root) {
+        unsafeGlobalFlag = true;
+      } else {
+        effectiveCwd = isAbsolute(dirVal) ? resolvePath(dirVal) : resolvePath(effectiveCwd, dirVal);
+        if (!pathInsideWorkspace(effectiveCwd, root)) unsafeGlobalFlag = true;
+      }
+      idx += inlineDir ? 1 : 2;
+      continue;
+    }
+    if (tok === '-c' || lowerTok === '--git-dir' || lowerTok === '--work-tree'
+      || lowerTok === '--namespace' || lowerTok === '--super-prefix'
+      || lowerTok === '--config-env' || lowerTok === '--exec-path') {
+      unsafeGlobalFlag = true;
+      idx += 2;
+      continue;
+    }
+    unsafeGlobalFlag = true;
+    idx += 1;
+  }
+  const subcommand = idx < args.length ? String(args[idx] ?? '').toLowerCase() : '';
+  if (subcommand !== 'push') return false;
+  if (!fullAccess || unsafeGlobalFlag) return true;
+
+  const pushArgs = args.slice(idx + 1);
+  const positionals = [];
+  let parsingOptions = true;
+  for (let i = 0; i < pushArgs.length; i += 1) {
+    const tok = String(pushArgs[i] ?? '');
+    if (parsingOptions && tok === '--') {
+      parsingOptions = false;
+      continue;
+    }
+    if (parsingOptions && tok.startsWith('-') && tok !== '-') {
+      const lowerTok = tok.toLowerCase();
+      if (SAFE_GIT_PUSH_FLAGS.has(lowerTok)) continue;
+      if (lowerTok === '-o' || lowerTok === '--push-option') {
+        if (i + 1 >= pushArgs.length) return true;
+        i += 1;
+        continue;
+      }
+      if (lowerTok.startsWith('--push-option=') || (tok.startsWith('-o') && tok.length > 2)) {
+        continue;
+      }
+      if (/^-[a-z0-9]+$/u.test(tok) && [...tok.slice(1)].every((ch) => SAFE_GIT_PUSH_SHORT_FLAGS.has(ch))) {
+        continue;
+      }
+      return true;
+    }
+    positionals.push(tok);
+  }
+
+  let cachedHeadInfo;
+  let headLoaded = false;
+  const getHeadInfo = () => {
+    if (!headLoaded) {
+      headLoaded = true;
+      cachedHeadInfo = resolveGitHeadInfo(workspaceRoot, effectiveCwd);
+    }
+    return cachedHeadInfo;
+  };
+
+  if (positionals.length === 0) {
+    const info = getHeadInfo();
+    if (!info || info.pushDefaultMatching || isProtectedGitBranch(info.branch)) return true;
+    if (info.upstreamBranch && isProtectedGitBranch(info.upstreamBranch)) return true;
+    return false;
+  }
+
+  const remote = positionals[0];
+  if (!SAFE_GIT_REMOTE_NAME.test(remote)) return true;
+  const refspecs = positionals.slice(1);
+  if (refspecs.length === 0) {
+    const info = getHeadInfo();
+    if (!info || info.pushDefaultMatching || isProtectedGitBranch(info.branch)) return true;
+    if (info.upstreamBranch && isProtectedGitBranch(info.upstreamBranch)) return true;
+    return false;
+  }
+
+  for (const refspec of refspecs) {
+    if (!refspec || refspec.startsWith('+') || refspec.startsWith(':') || refspec.startsWith('-')) return true;
+    if (/[*?\[]/u.test(refspec)) return true;
+    const colonIdx = refspec.indexOf(':');
+    if (colonIdx !== -1 && refspec.indexOf(':', colonIdx + 1) !== -1) return true;
+    const targetRef = colonIdx === -1 ? refspec : refspec.slice(colonIdx + 1);
+    if (!targetRef) return true;
+    const targetLower = targetRef.toLowerCase();
+    if (targetLower === 'head') {
+      if (colonIdx !== -1) return true;
+      const info = getHeadInfo();
+      if (!info || isProtectedGitBranch(info.branch)) return true;
+      continue;
+    }
+    if (targetLower.startsWith('refs/')) {
+      if (!targetLower.startsWith('refs/heads/')) return true;
+      if (isProtectedGitBranch(targetRef.slice('refs/heads/'.length))) return true;
+      continue;
+    }
+    if (targetRef.includes('~') || targetRef.includes('^') || targetRef.includes('@{')) return true;
+    if (isProtectedGitBranch(targetRef)) return true;
+  }
+  return false;
+};
+
 /**
  * A small, deterministic danger check applied before any lease is issued.
  * A match forces HIGH risk and an explicit approval, independent of (and in
@@ -462,11 +703,13 @@ const cwdInsideWorkspace = (cwd, workspaceRoot) => {
  * operations, piping a download into a shell, and writes that escape the
  * workspace or target secret material.
  *
- * One exception: under FULL_ACCESS, an inline or encoded interpreter whose
- * cwd stays inside a workspace that itself has `.git` is not sent to a human.
- * The approval card cannot show a reviewer anything they can actually judge,
- * and the opened directory is a git work tree. Deletes, elevation, disk
- * operations, secrets, and destructive git stay on the human path.
+ * Narrow FULL_ACCESS exceptions:
+ * - An inline or encoded interpreter whose cwd stays inside a workspace that
+ *   itself has `.git` is not sent to a human.
+ * - An ordinary non-force, non-destructive `git push` targeting a non-protected
+ *   branch (not main/master) inside the workspace is not sent to a human; force
+ *   pushes, remote deletes, mirror/all/tags, protected branches, and any
+ *   `git push` under REQUIRE_APPROVAL stay on the human path.
  */
 export const assessRequestRisk = ({ capability, request = {}, workspaceRoot, accessMode = 'REQUIRE_APPROVAL' } = {}) => {
   const reasons = [];
@@ -489,7 +732,7 @@ export const assessRequestRisk = ({ capability, request = {}, workspaceRoot, acc
       const lower = line.toLowerCase();
       if (hasRecursiveForceRemove(lower)) reasons.push('DANGEROUS_RECURSIVE_REMOVE');
       if (/(^|\s|[\\/])sudo(\s|$)/.test(lower)) reasons.push('DANGEROUS_PRIVILEGE_ESCALATION');
-      if (/\bgit\s+push\b/.test(lower)) reasons.push('DANGEROUS_GIT_PUSH');
+      if (isDangerousGitPush({ base, args, lower, cwd: request.cwd, workspaceRoot, fullAccess })) reasons.push('DANGEROUS_GIT_PUSH');
       if (/\bgit\s+reset\b[\s\S]*--hard\b/.test(lower)) reasons.push('DANGEROUS_GIT_RESET_HARD');
       if (/\bgit\s+clean\b[\s\S]*(^|\s)-[a-z]*f/.test(lower)) reasons.push('DANGEROUS_GIT_CLEAN_FORCE');
       if (/\b(curl|wget|fetch)\b[\s\S]*\|\s*(sudo\s+)?(sh|bash|zsh|dash|python[0-9.]*|node|ruby|perl)\b/.test(lower)

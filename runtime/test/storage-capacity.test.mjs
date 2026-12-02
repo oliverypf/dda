@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { assessStorageCapacity, assertStorageCapacityForRun } from '../src/storage-capacity.mjs';
+import { assessStorageCapacity, assertStorageCapacityForRun, DEFAULT_MAX_BYTES } from '../src/storage-capacity.mjs';
+
+test('default storage capacity ceiling provides multi-gigabyte headroom for desktop databases', () => {
+  assert.equal(DEFAULT_MAX_BYTES, 2 * 1024 * 1024 * 1024);
+});
 
 test('reports bounded storage levels without exposing paths', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'hmcodex-capacity-'));

@@ -357,3 +357,51 @@ test('history hydrates verified promptText on TaskRunCreated and unwraps coordin
   const tamperedCreated = tampered.events.find((event) => event.payload.persistedKind === 'TaskRunCreated');
   assert.equal(tamperedCreated?.payload.promptText, undefined);
 });
+
+test('listOnly summary projection stays exact across many checkpoints, clears, and state changes', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'history-latest-ck-'));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const harnessPath = join(directory, 'events.db');
+  let clock = 10_000;
+  const events = createHarnessEventStore({ storagePath: harnessPath, now: () => (clock += 10) });
+  const threads = createThreadStore({ eventStore: events });
+
+  const active = await threads.create({ title: 'many-checkpoints', cwd: directory });
+  for (let i = 0; i < 6; i++) {
+    await threads.setCheckpoint(active.id, {
+      runId: `run-active-${i}`,
+      phase: 'EXECUTING',
+      state: 'RUNNING',
+      plan: { steps: [{ stepId: `step-${i}`, actionKind: 'READ', dependencies: [] }] }
+    });
+  }
+
+  const cleared = await threads.create({ title: 'cleared-checkpoint', cwd: directory });
+  await threads.setCheckpoint(cleared.id, {
+    runId: 'run-cleared',
+    phase: 'EXECUTING',
+    state: 'RUNNING',
+    plan: { steps: [{ stepId: 'inspect', actionKind: 'READ', dependencies: [] }] }
+  });
+  await threads.clearCheckpoint(cleared.id, { state: 'COMPLETED' });
+
+  const stateChanged = await threads.create({ title: 'state-changed', cwd: directory });
+  await threads.setCheckpoint(stateChanged.id, {
+    runId: 'run-state',
+    phase: 'EXECUTING',
+    state: 'RUNNING',
+    plan: { steps: [{ stepId: 'inspect', actionKind: 'READ', dependencies: [] }] }
+  });
+  await threads.setState(stateChanged.id, 'PAUSED', { runId: 'run-state', reason: 'paused-by-test' });
+
+  const listed = await readThreadHistory({ harnessPath, listOnly: true });
+  for (const id of [active.id, cleared.id, stateChanged.id]) {
+    const fromList = listed.threads.find((item) => item.id === id);
+    const fromSingle = (await readThreadHistory({ harnessPath, threadId: id, summariesOnly: true })).thread;
+    assert.deepEqual(fromList, fromSingle);
+  }
+  assert.equal(listed.threads.find((item) => item.id === active.id).activeRunId, 'run-active-5');
+  assert.equal(listed.threads.find((item) => item.id === active.id).resumable, true);
+  assert.equal(listed.threads.find((item) => item.id === cleared.id).resumable, false);
+  assert.equal(listed.threads.find((item) => item.id === stateChanged.id).state, 'PAUSED');
+});

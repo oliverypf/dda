@@ -214,12 +214,14 @@ function archiveOne(db, harnessPath, id, now, linkedRuns) {
       try {
         rejectIfBusy(db, id);
         const split = db.prepare(`SELECT other.run_id AS runId
-          FROM main.trajectory_events moved
-          JOIN move_runs r ON r.run_id = moved.run_id
+          FROM (
+            SELECT DISTINCT moved.aggregate_type, moved.aggregate_id
+            FROM main.trajectory_events moved
+            JOIN move_runs r ON r.run_id = moved.run_id
+          ) ma
           JOIN main.trajectory_events other
-            ON other.aggregate_type = moved.aggregate_type
-           AND other.aggregate_id = moved.aggregate_id
-           AND other.run_id <> moved.run_id
+            ON other.aggregate_type = ma.aggregate_type
+           AND other.aggregate_id = ma.aggregate_id
           LEFT JOIN move_runs included ON included.run_id = other.run_id
           WHERE included.run_id IS NULL
           LIMIT 1`).get();
@@ -435,7 +437,342 @@ export async function restoreThreadEvents({ harnessPath, threadId, vacuum = fals
   return { threadId: id, restoredRunCount, restoredEventCount, ...(vacuumReport ?? {}) };
 }
 
+async function mergeArchiveIndex(harnessPath, threadRunsMap) {
+  if (!threadRunsMap || threadRunsMap.size === 0) return;
+  const filePath = archiveIndexPath(harnessPath);
+  const incomingThreads = {};
+  for (const [threadId, runIds] of threadRunsMap.entries()) {
+    if (Array.isArray(runIds) && runIds.length > 0) incomingThreads[threadId] = runIds;
+  }
+  if (Object.keys(incomingThreads).length === 0) return;
+  await persistJsonFile(filePath, { schemaVersion: '1.0', threads: incomingThreads }, {
+    merge: (existing, incoming) => {
+      const threads = existing?.threads && typeof existing.threads === 'object' && !Array.isArray(existing.threads)
+        ? { ...existing.threads }
+        : {};
+      for (const [threadId, added] of Object.entries(incoming?.threads ?? {})) {
+        if (!Array.isArray(added) || added.length === 0) continue;
+        const prior = Array.isArray(threads[threadId]) ? threads[threadId] : [];
+        threads[threadId] = [...new Set([...prior, ...added])];
+      }
+      return { schemaVersion: '1.0', threads };
+    }
+  });
+}
+
 export function vacuumHarnessDatabase(storagePath) {
   if (typeof storagePath !== 'string' || !storagePath.endsWith('.db')) throw new Error('HARNESS_ARCHIVE_SQLITE_REQUIRED');
   return vacuumDatabase(storagePath);
+}
+
+const DEFAULT_STALE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+const MAX_STALE_ARCHIVE_LIMIT = 10000;
+
+function busyThreadIdsInDb(db) {
+  const latestByThread = new Map();
+  const rows = db.prepare(`SELECT
+      substr(run_id, 8) AS threadId,
+      json_extract(envelope, '$.kind') AS kind,
+      json_extract(envelope, '$.payload.state') AS state,
+      CAST(json_extract(envelope, '$.emittedAtMs') AS INTEGER) AS emittedAtMs,
+      sequence
+    FROM trajectory_events
+    WHERE run_id LIKE 'thread:%'`).all();
+  for (const row of rows) {
+    if (row.kind !== 'ThreadStateChanged' && row.kind !== 'ThreadCheckpointCommitted' && row.kind !== 'ThreadCheckpointCleared') continue;
+    const threadId = typeof row.threadId === 'string' ? row.threadId : '';
+    if (!threadId) continue;
+    const prior = latestByThread.get(threadId);
+    const ts = Number.isFinite(row.emittedAtMs) ? row.emittedAtMs : 0;
+    if (!prior || ts > prior.ts || (ts === prior.ts && row.sequence > prior.sequence)) {
+      latestByThread.set(threadId, { ts, sequence: row.sequence, state: row.state });
+    }
+  }
+  const busy = new Set();
+  for (const [threadId, entry] of latestByThread.entries()) {
+    if (BUSY_THREAD_STATES.has(entry.state)) busy.add(threadId);
+  }
+  return busy;
+}
+
+function collectMovedCommandIds(db) {
+  db.exec('DROP TABLE IF EXISTS move_events');
+  db.exec('CREATE TEMP TABLE move_events (event_id TEXT PRIMARY KEY)');
+  db.exec(`INSERT INTO move_events(event_id)
+    SELECT e.event_id FROM main.trajectory_events e JOIN move_runs r ON r.run_id = e.run_id`);
+  const movedEventIds = new Set(db.prepare('SELECT event_id FROM move_events').all().map((row) => row.event_id));
+  db.exec('DROP TABLE IF EXISTS move_commands');
+  db.exec('CREATE TEMP TABLE move_commands (command_id TEXT PRIMARY KEY)');
+  const insertCommand = db.prepare('INSERT OR IGNORE INTO move_commands(command_id) VALUES (?)');
+  for (const row of db.prepare('SELECT command_id, receipt FROM main.command_dedup').all()) {
+    let parsed;
+    try { parsed = JSON.parse(row.receipt); } catch { continue; }
+    const ids = Array.isArray(parsed?.eventIds) ? parsed.eventIds : [];
+    if (ids.length === 0) continue;
+    if (ids.every((id) => movedEventIds.has(id))) {
+      insertCommand.run(row.command_id);
+    } else if (ids.some((id) => movedEventIds.has(id))) {
+      throw new Error('HARNESS_ARCHIVE_RECEIPT_ORPHAN');
+    }
+  }
+}
+
+export async function archiveStaleRuns({
+  harnessPath,
+  maxAgeMs = DEFAULT_STALE_MAX_AGE_MS,
+  now = Date.now,
+  vacuum = true,
+  limit = 2000,
+  excludeRunIds = []
+} = {}) {
+  if (typeof harnessPath !== 'string' || !harnessPath.endsWith('.db')) throw new Error('HARNESS_ARCHIVE_SQLITE_REQUIRED');
+  const parsedAge = Number(maxAgeMs);
+  if (!Number.isSafeInteger(parsedAge) || parsedAge < 0) throw new Error('HARNESS_ARCHIVE_AGE_INVALID');
+  const parsedLimit = Number(limit);
+  if (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > MAX_STALE_ARCHIVE_LIMIT) {
+    throw new Error('HARNESS_ARCHIVE_LIMIT_INVALID');
+  }
+  const excluded = new Set(Array.isArray(excludeRunIds) ? excludeRunIds.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim()) : []);
+  const nowMs = archiveTimestamp(now);
+  const cutoffMs = Math.max(0, nowMs - parsedAge);
+  if (!existsSync(harnessPath)) {
+    return { cutoffMs, maxAgeMs: parsedAge, movedRunCount: 0, movedEventCount: 0, skippedRunCount: 0, affectedThreadCount: 0 };
+  }
+  const db = openHarnessDatabase(harnessPath);
+  let attached = false;
+  let movedRunCount = 0;
+  let movedEventCount = 0;
+  let skippedRunCount = 0;
+  const affectedThreadRuns = new Map();
+  try {
+    const staleRows = db.prepare(`SELECT run_id AS runId,
+        MAX(CAST(json_extract(envelope, '$.emittedAtMs') AS INTEGER)) AS lastEmittedAtMs
+      FROM trajectory_events
+      WHERE run_id NOT LIKE 'thread:%'
+        AND run_id NOT LIKE 'profile:%'
+        AND run_id <> 'model-scenario-profile'
+      GROUP BY run_id
+      HAVING lastEmittedAtMs IS NOT NULL AND lastEmittedAtMs <= ?
+      ORDER BY lastEmittedAtMs ASC
+      LIMIT ?`).all(cutoffMs, parsedLimit);
+    if (staleRows.length === 0) {
+      return { cutoffMs, maxAgeMs: parsedAge, movedRunCount: 0, movedEventCount: 0, skippedRunCount: 0, affectedThreadCount: 0 };
+    }
+    const candidateSet = new Set(staleRows.map((row) => row.runId).filter((runId) => !excluded.has(runId)));
+
+    // Exclude runs whose latest RunStateChanged is not terminal.
+    rememberRuns(db, [...candidateSet]);
+    for (const unsettled of unsettledRuns(db)) candidateSet.delete(unsettled);
+
+    // Map runs to threads in a single pass so busy threads are never partially
+    // archived and archive index metadata stays complete for thread-history-reader.
+    const runToThreads = new Map();
+    const recordRunThread = (runId, threadId) => {
+      if (!candidateSet.has(runId) || typeof threadId !== 'string' || !threadId.trim()) return;
+      if (!runToThreads.has(runId)) runToThreads.set(runId, new Set());
+      runToThreads.get(runId).add(threadId.trim());
+    };
+    const linkedRows = db.prepare(`SELECT DISTINCT e.run_id AS runId,
+        json_extract(e.envelope, '$.payload.threadId') AS threadId
+      FROM trajectory_events e
+      JOIN move_runs r ON r.run_id = e.run_id
+      WHERE json_extract(e.envelope, '$.payload.threadId') IS NOT NULL`).all();
+    for (const row of linkedRows) recordRunThread(row.runId, row.threadId);
+    for (const row of db.prepare("SELECT run_id, envelope FROM trajectory_events WHERE run_id LIKE 'thread:%'").all()) {
+      const threadId = row.run_id.slice('thread:'.length);
+      if (!threadId) continue;
+      const payload = JSON.parse(row.envelope).payload ?? {};
+      for (const value of [payload.runId, payload.activeRunId, payload.turn?.runId, payload.checkpoint?.runId]) {
+        if (typeof value === 'string' && value.trim()) recordRunThread(value.trim(), threadId);
+      }
+      if (Array.isArray(payload.turns)) {
+        for (const turn of payload.turns) {
+          if (typeof turn?.runId === 'string' && turn.runId.trim()) recordRunThread(turn.runId.trim(), threadId);
+        }
+      }
+    }
+
+    const busyThreads = busyThreadIdsInDb(db);
+    for (const [runId, threadIds] of runToThreads.entries()) {
+      for (const threadId of threadIds) {
+        if (busyThreads.has(threadId)) {
+          candidateSet.delete(runId);
+          break;
+        }
+      }
+    }
+
+    // Never split a multi-run aggregate (such as legacy Profile) across main and
+    // archive. Remove any candidate run sharing an aggregate with a non-candidate
+    // run until a fixed point is reached.
+    if (candidateSet.size > 0) {
+      const multiRunRows = db.prepare(`SELECT DISTINCT e.run_id AS runId, e.aggregate_type AS aggregateType, e.aggregate_id AS aggregateId
+        FROM trajectory_events e
+        JOIN (
+          SELECT aggregate_type, aggregate_id
+          FROM trajectory_events
+          GROUP BY aggregate_type, aggregate_id
+          HAVING COUNT(DISTINCT run_id) > 1
+        ) m ON m.aggregate_type = e.aggregate_type AND m.aggregate_id = e.aggregate_id`).all();
+      const aggToRuns = new Map();
+      const runToAggs = new Map();
+      for (const row of multiRunRows) {
+        const key = `${row.aggregateType}\0${row.aggregateId}`;
+        if (!aggToRuns.has(key)) aggToRuns.set(key, new Set());
+        aggToRuns.get(key).add(row.runId);
+        if (!runToAggs.has(row.runId)) runToAggs.set(row.runId, new Set());
+        runToAggs.get(row.runId).add(key);
+      }
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const runId of [...candidateSet]) {
+          for (const aggKey of (runToAggs.get(runId) ?? [])) {
+            for (const peerRunId of aggToRuns.get(aggKey)) {
+              if (!candidateSet.has(peerRunId)) {
+                candidateSet.delete(runId);
+                changed = true;
+                break;
+              }
+            }
+            if (!candidateSet.has(runId)) break;
+          }
+        }
+      }
+    }
+
+    skippedRunCount = staleRows.length - candidateSet.size;
+    if (candidateSet.size > 0) {
+      rememberRuns(db, [...candidateSet]);
+      const archivePath = archiveDatabasePath(harnessPath);
+      if (!existsSync(archivePath)) openHarnessDatabase(archivePath).close();
+      db.exec(`ATTACH DATABASE ${sqlLiteral(archivePath)} AS archive`);
+      attached = true;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const unsettled of unsettledRuns(db)) {
+          db.prepare('DELETE FROM move_runs WHERE run_id = ?').run(unsettled);
+          candidateSet.delete(unsettled);
+        }
+        const liveRunCount = Number(db.prepare('SELECT COUNT(*) AS count FROM move_runs').get().count);
+        if (liveRunCount > 0) {
+          const split = db.prepare(`SELECT other.run_id AS runId
+            FROM (
+              SELECT DISTINCT moved.aggregate_type, moved.aggregate_id
+              FROM main.trajectory_events moved
+              JOIN move_runs r ON r.run_id = moved.run_id
+            ) ma
+            JOIN main.trajectory_events other
+              ON other.aggregate_type = ma.aggregate_type
+             AND other.aggregate_id = ma.aggregate_id
+            LEFT JOIN move_runs included ON included.run_id = other.run_id
+            WHERE included.run_id IS NULL
+            LIMIT 1`).get();
+          if (split) throw new Error('HARNESS_ARCHIVE_AGGREGATE_SPLIT');
+          collectMovedCommandIds(db);
+          db.prepare(`INSERT OR IGNORE INTO archive.trajectory_events
+            SELECT e.* FROM main.trajectory_events e JOIN move_runs r ON r.run_id = e.run_id`).run();
+          db.prepare(`INSERT OR IGNORE INTO archive.command_dedup
+            SELECT c.* FROM main.command_dedup c JOIN move_commands mc ON mc.command_id = c.command_id`).run();
+          db.prepare(`DELETE FROM main.command_dedup WHERE command_id IN (SELECT command_id FROM move_commands)`).run();
+          const deleted = db.prepare('DELETE FROM main.trajectory_events WHERE run_id IN (SELECT run_id FROM move_runs)').run();
+          movedEventCount = Number(deleted.changes);
+          const insertTombstone = db.prepare('INSERT OR IGNORE INTO main.run_tombstones(run_id, envelope) VALUES (?, ?)');
+          for (const row of db.prepare('SELECT run_id FROM move_runs').all()) {
+            insertTombstone.run(row.run_id, JSON.stringify(tombstoneFor(row.run_id, nowMs)));
+            for (const threadId of (runToThreads.get(row.run_id) ?? [])) {
+              if (!affectedThreadRuns.has(threadId)) affectedThreadRuns.set(threadId, []);
+              affectedThreadRuns.get(threadId).push(row.run_id);
+            }
+          }
+          movedRunCount = liveRunCount;
+          const mainGap = db.prepare(`SELECT run_id FROM main.trajectory_events
+            WHERE run_id IN (SELECT run_id FROM move_runs) LIMIT 1`).get();
+          if (mainGap) throw new Error('HARNESS_ARCHIVE_SEQUENCE_INVALID');
+          const archiveGap = db.prepare(`SELECT run_id FROM archive.trajectory_events
+            WHERE run_id IN (SELECT run_id FROM move_runs)
+            GROUP BY run_id HAVING MIN(sequence) <> 1 OR MAX(sequence) <> COUNT(*) LIMIT 1`).get();
+          if (archiveGap) throw new Error('HARNESS_ARCHIVE_SEQUENCE_INVALID');
+          const mainConflict = db.prepare(`SELECT e.event_id FROM main.trajectory_events e
+            JOIN main.run_tombstones t ON t.run_id = e.run_id LIMIT 1`).get();
+          if (mainConflict) throw new Error('HARNESS_ARCHIVE_TOMBSTONE_CONFLICT');
+          const archiveConflict = db.prepare(`SELECT e.event_id FROM archive.trajectory_events e
+            JOIN archive.run_tombstones t ON t.run_id = e.run_id LIMIT 1`).get();
+          if (archiveConflict) throw new Error('HARNESS_ARCHIVE_TOMBSTONE_CONFLICT');
+        }
+        db.exec('COMMIT');
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch { /* keep the original failure */ }
+        throw error;
+      }
+      skippedRunCount = staleRows.length - movedRunCount;
+    }
+  } finally {
+    if (attached) {
+      try { db.exec('DETACH archive'); } catch { /* connection closing */ }
+    }
+    db.close();
+  }
+  await mergeArchiveIndex(harnessPath, affectedThreadRuns);
+  let vacuumReport;
+  if (vacuum && movedEventCount > 0) {
+    try { vacuumReport = vacuumDatabase(harnessPath); }
+    catch (error) { vacuumReport = { vacuumError: error instanceof Error ? error.message : String(error) }; }
+  }
+  return {
+    cutoffMs,
+    maxAgeMs: parsedAge,
+    movedRunCount,
+    movedEventCount,
+    skippedRunCount,
+    affectedThreadCount: affectedThreadRuns.size,
+    ...(vacuumReport ?? {})
+  };
+}
+
+const DEFAULT_RELIEF_AGE_WINDOWS_MS = Object.freeze([
+  14 * 24 * 60 * 60 * 1000,
+  7 * 24 * 60 * 60 * 1000,
+  24 * 60 * 60 * 1000,
+  0
+]);
+
+export async function relieveStorageCapacity({
+  harnessPath,
+  assess,
+  targetRatio = 0.65,
+  ageWindowsMs = DEFAULT_RELIEF_AGE_WINDOWS_MS,
+  now = Date.now,
+  excludeRunIds = [],
+  limit = 2000
+} = {}) {
+  if (typeof harnessPath !== 'string' || !/\.db$/iu.test(harnessPath) || !existsSync(harnessPath)) {
+    return { relieved: false, movedRunCount: 0, movedEventCount: 0, attempts: [] };
+  }
+  const windows = Array.isArray(ageWindowsMs) && ageWindowsMs.length > 0
+    ? ageWindowsMs
+    : DEFAULT_RELIEF_AGE_WINDOWS_MS;
+  const attempts = [];
+  let totalMovedRuns = 0;
+  let totalMovedEvents = 0;
+  let lastAssessment;
+  for (const maxAgeMs of windows) {
+    const report = await archiveStaleRuns({ harnessPath, maxAgeMs, now, vacuum: true, limit, excludeRunIds });
+    attempts.push({ maxAgeMs, movedRunCount: report.movedRunCount, movedEventCount: report.movedEventCount, bytesBefore: report.bytesBefore, bytesAfter: report.bytesAfter });
+    totalMovedRuns += report.movedRunCount;
+    totalMovedEvents += report.movedEventCount;
+    if (typeof assess === 'function' && report.movedEventCount > 0) {
+      lastAssessment = await assess();
+      if (lastAssessment && lastAssessment.ratio < targetRatio && lastAssessment.level !== 'HARD_LIMIT') {
+        break;
+      }
+    }
+  }
+  return {
+    relieved: totalMovedEvents > 0,
+    movedRunCount: totalMovedRuns,
+    movedEventCount: totalMovedEvents,
+    attempts,
+    ...(lastAssessment ? { assessment: lastAssessment } : {})
+  };
 }

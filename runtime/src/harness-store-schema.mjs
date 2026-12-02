@@ -260,35 +260,117 @@ const THREAD_PROJECTION_KINDS = new Set([
   'ThreadWorkspaceBound'
 ]);
 
+const THREAD_CHECKPOINT_PREFIXES = ['thread-checkpoint:', 'thread-checkpoint-clear:'];
+
+const parseCheckpointReceiptThreadId = (commandId) => {
+  if (typeof commandId !== 'string') return undefined;
+  for (const prefix of THREAD_CHECKPOINT_PREFIXES) {
+    if (!commandId.startsWith(prefix)) continue;
+    const end = commandId.indexOf(':', prefix.length);
+    if (end > prefix.length) return { prefix, threadId: commandId.slice(prefix.length, end) };
+  }
+  return undefined;
+};
+
+const selectLatestCheckpointEventIds = (rows, fullThreads) => {
+  const byThread = new Map();
+  const fallbackIds = [];
+  for (const row of rows) {
+    let receipt;
+    try { receipt = JSON.parse(row.receipt); } catch { continue; }
+    const ids = Array.isArray(receipt?.eventIds) ? receipt.eventIds.filter((id) => typeof id === 'string' && id) : [];
+    if (!ids.length) continue;
+    const parsed = parseCheckpointReceiptThreadId(row.command_id);
+    const committedAtMs = Number.isFinite(receipt?.committedAtMs) ? receipt.committedAtMs : undefined;
+    if (!parsed || committedAtMs === undefined || fullThreads.has(parsed.threadId)) {
+      fallbackIds.push(...ids);
+      continue;
+    }
+    let group = byThread.get(parsed.threadId);
+    if (!group) {
+      group = {
+        maxAtMs: -Infinity,
+        latestEntries: [],
+        maxCommitAtMs: -Infinity,
+        latestCommitIds: []
+      };
+      byThread.set(parsed.threadId, group);
+    }
+    const isClear = parsed.prefix === 'thread-checkpoint-clear:';
+    if (committedAtMs > group.maxAtMs) {
+      group.maxAtMs = committedAtMs;
+      group.latestEntries = [{ isClear, ids }];
+    } else if (committedAtMs === group.maxAtMs) {
+      group.latestEntries.push({ isClear, ids });
+    }
+    if (!isClear) {
+      if (committedAtMs > group.maxCommitAtMs) {
+        group.maxCommitAtMs = committedAtMs;
+        group.latestCommitIds = [...ids];
+      } else if (committedAtMs === group.maxCommitAtMs) {
+        group.latestCommitIds.push(...ids);
+      }
+    }
+  }
+  const selected = [...fallbackIds];
+  for (const group of byThread.values()) {
+    let includesClear = false;
+    for (const entry of group.latestEntries) {
+      if (entry.isClear) includesClear = true;
+      selected.push(...entry.ids);
+    }
+    // Keep the latest checkpoint commit alongside a terminal clear so
+    // checkpointClearApplies() still has checkpointRunId to validate against.
+    if (includesClear && group.latestCommitIds.length) {
+      selected.push(...group.latestCommitIds);
+    }
+  }
+  return selected;
+};
+
 // Thread membership lives on the Thread aggregate (indexed). Checkpoints are
-// stored on the task run, but every one of them has a `thread-*` receipt, which
-// is indexed by command id. Filtering `json_extract(envelope, '$.kind')` instead
-// scans the whole trajectory once per page and costs tens of seconds once the
+// stored on the task run, but every one of them has a `thread-checkpoint*`
+// receipt, which is indexed by command id. Filtering `json_extract(envelope, '$.kind')`
+// instead scans the whole trajectory once per page and costs seconds once the
 // log reaches tens of thousands of task events.
-export function readThreadProjectionEvents(db, threadId) {
+export function readThreadProjectionEvents(db, threadId, { latestCheckpointsOnly = false } = {}) {
   const byId = new Map();
+  const stateChangedThreads = new Set();
   const add = (row) => {
     const event = parseEventRow(row);
-    if ((!threadId || event.payload?.threadId === threadId) && THREAD_PROJECTION_KINDS.has(event.kind)) byId.set(event.eventId, event);
+    if ((!threadId || event.payload?.threadId === threadId) && THREAD_PROJECTION_KINDS.has(event.kind)) {
+      byId.set(event.eventId, event);
+      if (event.kind === 'ThreadStateChanged' && typeof event.payload?.threadId === 'string') {
+        stateChangedThreads.add(event.payload.threadId);
+      }
+    }
   };
   const members = threadId
     ? db.prepare('SELECT * FROM trajectory_events WHERE aggregate_type = ? AND aggregate_id = ? ORDER BY aggregate_version').all('Thread', threadId)
     : db.prepare('SELECT * FROM trajectory_events WHERE aggregate_type = ? ORDER BY run_id, sequence').all('Thread');
   for (const row of members) add(row);
-  const receiptRange = db.prepare('SELECT receipt FROM command_dedup WHERE command_id >= ? AND command_id < ?');
+  const receiptRange = db.prepare('SELECT command_id, receipt FROM command_dedup WHERE command_id >= ? AND command_id < ?');
   const receipts = threadId
-    ? ['thread-checkpoint:', 'thread-checkpoint-clear:'].flatMap(prefix =>
+    ? THREAD_CHECKPOINT_PREFIXES.flatMap((prefix) =>
         receiptRange.all(prefix + threadId + ':', prefix + threadId + ';'))
-    : db.prepare(
-    "SELECT receipt FROM command_dedup WHERE command_id >= 'thread-' AND command_id < 'thread.'"
-  ).all();
+    : THREAD_CHECKPOINT_PREFIXES.flatMap((prefix) =>
+        receiptRange.all(prefix, `${prefix.slice(0, -1)};`));
+  const candidateIds = !threadId && latestCheckpointsOnly
+    ? selectLatestCheckpointEventIds(receipts, stateChangedThreads)
+    : receipts.flatMap((row) => {
+        try {
+          const receipt = JSON.parse(row.receipt);
+          return Array.isArray(receipt?.eventIds) ? receipt.eventIds : [];
+        } catch {
+          return [];
+        }
+      });
   const missing = [];
-  for (const row of receipts) {
-    let receipt;
-    try { receipt = JSON.parse(row.receipt); } catch { continue; }
-    const ids = Array.isArray(receipt?.eventIds) ? receipt.eventIds : [];
-    for (const id of ids) {
-      if (typeof id === 'string' && id && !byId.has(id)) missing.push(id);
+  const seenMissing = new Set();
+  for (const id of candidateIds) {
+    if (typeof id === 'string' && id && !byId.has(id) && !seenMissing.has(id)) {
+      seenMissing.add(id);
+      missing.push(id);
     }
   }
   for (let offset = 0; offset < missing.length; offset += 200) {
@@ -299,6 +381,18 @@ export function readThreadProjectionEvents(db, threadId) {
     ).all(...chunk)) add(row);
   }
   return [...byId.values()];
+}
+
+export function hasHarnessTombstones(db, runIds = []) {
+  if (!Array.isArray(runIds) || runIds.length === 0) return false;
+  for (let offset = 0; offset < runIds.length; offset += 200) {
+    const chunk = runIds.slice(offset, offset + 200);
+    const placeholders = chunk.map(() => '?').join(',');
+    if (db.prepare(`SELECT 1 FROM run_tombstones WHERE run_id IN (${placeholders}) LIMIT 1`).get(...chunk)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function readHarnessEventsByIds(db, eventIds) {

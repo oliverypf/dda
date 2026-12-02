@@ -2,14 +2,17 @@ import { existsSync } from 'node:fs';
 import { planFailureFacts } from './plan-failure-facts.mjs';
 import { readRunGoal, readRunImages, readRunResponse, readRunThinking } from './run-response-store.mjs';
 import { createHash } from 'node:crypto';
-import { archiveDatabasePath, readArchivedRunIds } from './harness-event-archive.mjs';
-import { openHarnessDatabase, readHarnessEventTail } from './harness-store-schema.mjs';
-import { createHarnessEventStore } from './harness-event-store.mjs';
-import { createThreadStore, THREAD_STATES, checkpointDigest, titleDigest,
+import { archiveDatabasePath, archiveIndexPath, readArchivedRunIds } from './harness-event-archive.mjs';
+import {
+  hasHarnessTombstones,
+  openHarnessDatabase,
+  readHarnessEventTail,
+  readThreadProjectionEvents
+} from './harness-store-schema.mjs';
+import { THREAD_STATES, checkpointDigest, titleDigest,
   compareThreadEvents as compare, checkpointClearApplies, checkpointResumeMode,
   checkpointRecoveryBlock } from './thread-store.mjs';
 import { readPersistentJsonFile } from './persistent-json-store.mjs';
-import { createTrajectoryStore } from './trajectory-store.mjs';
 
 const historyKinds = [
   'TaskRunCreated', 'RunStateChanged', 'ModelRouteResolved', 'RoleContextsAllocated',
@@ -19,15 +22,18 @@ const historyKinds = [
   'ActionIntentCreated', 'LeaseIssued', 'LeaseClaimed', 'LeaseConsumed', 'LeaseFailed',
   'CandidateSelected', 'CandidateVerificationCompleted', 'FeedbackFactRecorded'
 ];
-const metadataKinds = ['ThreadCreated', 'ThreadTurnAppended', 'ThreadStateChanged',
-  'ThreadCheckpointCommitted', 'ThreadCheckpointCleared', 'ThreadRunAttached', 'ThreadWorkspaceBound'];
 const canonical = (v) => Array.isArray(v) ? `[${v.map(canonical).join(',')}]`
   : v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`
     : JSON.stringify(v) ?? 'null';
-const digest = (v) => `sha256:${createHash('sha256').update(canonical(v)).digest('hex')}`;
+const digestText = (text) => `sha256:${createHash('sha256').update(text).digest('hex')}`;
+const canonicalWithoutRecordDigest = (event, payloadCanonical) => {
+  const keys = Object.keys(event).filter((k) => k !== 'recordDigest').sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${k === 'payload' ? payloadCanonical : canonical(event[k])}`).join(',')}}`;
+};
 const validate = (event) => {
-  const { recordDigest, ...unsigned } = event;
-  if (recordDigest !== digest(unsigned) || event.payloadDigest !== digest(event.payload)) {
+  const payloadCanonical = canonical(event.payload);
+  if (event.payloadDigest !== digestText(payloadCanonical)
+    || event.recordDigest !== digestText(canonicalWithoutRecordDigest(event, payloadCanonical))) {
     throw new Error('THREAD_HISTORY_EVENT_DIGEST_INVALID');
   }
   return event;
@@ -84,18 +90,14 @@ const displayTitle = (threadId, expectedDigest, titles) => {
     : `Thread ${threadId.slice(-8)}`;
 };
 
-function readSqliteMetadata(db, threadId, includeRuns, titles = new Map()) {
+function foldSqliteProjectionEvents(events, includeRuns, titles, invalidCheckpointThreads) {
   const records = new Map();
-  if (!db) return records;
-  const scope = threadId ? "AND json_extract(envelope, '$.payload.threadId') = ?" : '';
-  const params = threadId ? [threadId] : [];
-  const rows = (kinds) => db.prepare(`SELECT envelope FROM trajectory_events
-    WHERE json_extract(envelope, '$.kind') IN (SELECT value FROM json_each(?)) ${scope}
-    ORDER BY json_extract(envelope, '$.emittedAtMs'), run_id, sequence`).iterate(JSON.stringify(kinds), ...params);
+  const ordered = events.slice().sort(compare);
   // Fold only summary fields and membership. In particular, never clone/store
   // all turn summaries or old checkpoint plans just to populate the sidebar.
-  for (const row of rows(['ThreadCreated'])) {
-    const event = validate(JSON.parse(row.envelope));
+  for (const raw of ordered) {
+    if (raw.kind !== 'ThreadCreated') continue;
+    const event = validate(raw);
     const p = event.payload;
     if (typeof p.threadId !== 'string' || !p.threadId) continue;
     const turns = Array.isArray(p.turns) ? p.turns : [];
@@ -111,8 +113,9 @@ function readSqliteMetadata(db, threadId, includeRuns, titles = new Map()) {
       checkpointRunId: undefined
     });
   }
-  for (const row of rows(metadataKinds.filter((kind) => kind !== 'ThreadCreated'))) {
-    const event = validate(JSON.parse(row.envelope));
+  for (const raw of ordered) {
+    if (raw.kind === 'ThreadCreated') continue;
+    const event = validate(raw);
     const p = event.payload;
     const record = records.get(p.threadId);
     if (!record) continue;
@@ -154,6 +157,8 @@ function readSqliteMetadata(db, threadId, includeRuns, titles = new Map()) {
         delete thread.recoveryBlock;
         Object.assign(thread, recoverySummary(p.checkpoint));
         thread.state = THREAD_STATES.includes(p.checkpoint.state) ? p.checkpoint.state : 'RUNNING';
+      } else if (p.checkpoint && invalidCheckpointThreads) {
+        invalidCheckpointThreads.add(p.threadId);
       }
     } else if (event.kind === 'ThreadCheckpointCleared') {
       if (!checkpointClearApplies(record.checkpointRunId, event)) continue;
@@ -164,6 +169,29 @@ function readSqliteMetadata(db, threadId, includeRuns, titles = new Map()) {
       delete thread.activeRunId;
     }
     if (Number.isFinite(p.updatedAtMs)) thread.updatedAtMs = Math.max(thread.updatedAtMs, p.updatedAtMs);
+  }
+  return records;
+}
+
+function readSqliteMetadata(db, threadId, includeRuns, titles = new Map()) {
+  if (!db) return new Map();
+  const latestCheckpointsOnly = !threadId && !includeRuns;
+  const events = readThreadProjectionEvents(db, threadId, { latestCheckpointsOnly });
+  const invalidCheckpointThreads = latestCheckpointsOnly ? new Set() : undefined;
+  const records = foldSqliteProjectionEvents(events, includeRuns, titles, invalidCheckpointThreads);
+  // If a thread's latest checkpoint failed digest verification during a
+  // sidebar summary scan, fall back to its full projection so an earlier
+  // valid checkpoint is still restored identically to a full replay.
+  if (invalidCheckpointThreads?.size) {
+    for (const fallbackThreadId of invalidCheckpointThreads) {
+      const fullRecords = foldSqliteProjectionEvents(
+        readThreadProjectionEvents(db, fallbackThreadId),
+        false,
+        titles
+      );
+      const restored = fullRecords.get(fallbackThreadId);
+      if (restored) records.set(fallbackThreadId, restored);
+    }
   }
   return records;
 }
@@ -224,6 +252,10 @@ export async function readThreadHistory({ harnessPath, threadPath, trajectoryPat
         ? [...record.runIds]
         : [...new Set([...record.runIds, thread.activeRunId, record.checkpointRunId].filter(Boolean))];
     } else {
+      const [{ createThreadStore }, { createHarnessEventStore }] = await Promise.all([
+        import('./thread-store.mjs'),
+        import('./harness-event-store.mjs')
+      ]);
       threads = createThreadStore(!explicitThreadStore && harnessPath
         ? { storagePath: threadPath, eventStore: createHarnessEventStore({ storagePath: harnessPath }) }
         : { storagePath: threadPath });
@@ -240,13 +272,20 @@ export async function readThreadHistory({ harnessPath, threadPath, trajectoryPat
     if (summariesOnly) return { ok: true, thread };
     let page;
     if (db) {
+      let archivedRunIds = [];
       if (sqlite) {
-        const archivedRunIds = await readArchivedRunIds(harnessPath, threadId);
+        archivedRunIds = await readArchivedRunIds(harnessPath, threadId);
         if (archivedRunIds.length) runIds = [...new Set([...runIds, ...archivedRunIds])];
       }
       const archivePath = sqlite ? archiveDatabasePath(harnessPath) : undefined;
       const pages = [readHarnessEventTail(db, { runIds, kinds: historyKinds, ...options })];
-      if (archivePath && existsSync(archivePath)) {
+      // Only open the archive database when this thread actually has archived
+      // or tombstoned runs (or no archive index exists yet).
+      const shouldInspectArchive = Boolean(
+        archivePath && existsSync(archivePath)
+        && (archivedRunIds.length > 0 || !existsSync(archiveIndexPath(harnessPath)) || hasHarnessTombstones(db, runIds))
+      );
+      if (shouldInspectArchive) {
         const archiveDb = openHarnessDatabase(archivePath, { readOnly: true, verifyIntegrity: false });
         archiveDb.exec('BEGIN');
         readers.push(archiveDb);
@@ -257,6 +296,7 @@ export async function readThreadHistory({ harnessPath, threadPath, trajectoryPat
     } else if (sqlite) {
       page = { events: [], hasMore: false };
     } else {
+      const { createTrajectoryStore } = await import('./trajectory-store.mjs');
       const trajectory = createTrajectoryStore(trajectoryPath, harnessPath ? { harnessStoragePath: harnessPath } : {});
       const listed = await trajectory.list();
       const members = new Set(runIds);
@@ -276,26 +316,34 @@ export async function readThreadHistory({ harnessPath, threadPath, trajectoryPat
     const responses = new Map();
     const thinking = new Map();
     const images = new Map();
+    const contentStoragePath = harnessPath ?? trajectoryPath ?? threadPath;
+    const contentReads = [];
     for (const event of page.events) {
       if (event.kind === 'TaskRunCreated') {
         if (typeof event.payload?.promptDigest === 'string') {
-          const promptText = await readRunGoal(harnessPath ?? trajectoryPath ?? threadPath,
-            event.runId, event.payload.promptDigest);
-          if (promptText !== undefined) prompts.set(event.eventId, promptText);
+          contentReads.push(readRunGoal(contentStoragePath, event.runId, event.payload.promptDigest).then((promptText) => {
+            if (promptText !== undefined) prompts.set(event.eventId, promptText);
+          }));
         }
-        if (Array.isArray(event.payload?.imageRefs)) {
-          const restored = await readRunImages(harnessPath ?? trajectoryPath ?? threadPath, event.runId, event.payload.imageRefs);
-          if (restored.length) images.set(event.eventId, restored);
+        if (Array.isArray(event.payload?.imageRefs) && event.payload.imageRefs.length > 0) {
+          contentReads.push(readRunImages(contentStoragePath, event.runId, event.payload.imageRefs).then((restored) => {
+            if (restored.length) images.set(event.eventId, restored);
+          }));
         }
       }
       if (!['TaskRunCompleted', 'TaskRunFailed', 'TaskRunPaused'].includes(event.kind)) continue;
-      const responseText = await readRunResponse(harnessPath ?? trajectoryPath ?? threadPath,
-        event.runId, event.payload.outputDigest);
-      if (responseText !== undefined) responses.set(event.eventId, responseText);
-      const thinkingText = await readRunThinking(harnessPath ?? trajectoryPath ?? threadPath,
-        event.runId, event.payload.reasoningDigest);
-      if (thinkingText !== undefined) thinking.set(event.eventId, thinkingText);
+      if (typeof event.payload?.outputDigest === 'string') {
+        contentReads.push(readRunResponse(contentStoragePath, event.runId, event.payload.outputDigest).then((responseText) => {
+          if (responseText !== undefined) responses.set(event.eventId, responseText);
+        }));
+      }
+      if (typeof event.payload?.reasoningDigest === 'string') {
+        contentReads.push(readRunThinking(contentStoragePath, event.runId, event.payload.reasoningDigest).then((thinkingText) => {
+          if (thinkingText !== undefined) thinking.set(event.eventId, thinkingText);
+        }));
+      }
     }
+    if (contentReads.length) await Promise.all(contentReads);
     const first = page.events[0];
     return {
       ok: true, threadId, thread, limit: options.limit, hasMore: page.hasMore,

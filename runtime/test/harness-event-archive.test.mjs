@@ -9,7 +9,8 @@ import { promisify } from 'node:util';
 import { createHarnessEventStore } from '../src/harness-event-store.mjs';
 import { createThreadStore } from '../src/thread-store.mjs';
 import { readThreadHistory } from '../src/thread-history-reader.mjs';
-import { archiveThreadEvents, restoreThreadEvents, archiveDatabasePath, archiveIndexPath } from '../src/harness-event-archive.mjs';
+import { archiveStaleRuns, archiveThreadEvents, relieveStorageCapacity, restoreThreadEvents, archiveDatabasePath, archiveIndexPath } from '../src/harness-event-archive.mjs';
+import { ProfileRegistry } from '../src/profile-registry.mjs';
 import { openHarnessDatabase } from '../src/harness-store-schema.mjs';
 
 const countRun = (dbPath, runId) => {
@@ -194,4 +195,108 @@ test('public archive commands preserve a live writer', async (t) => {
   assert.equal(JSON.parse(stdout).threads[0].busy, true);
   await events.append({ runId, kind: 'TaskRunCompleted', payload: {} });
   assert.equal(countRun(db, runId), 2);
+});
+
+
+test('archiveStaleRuns moves settled old runs, skips shared live aggregates, and keeps history readable', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'hmcodex-stale-archive-'));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const harnessPath = join(directory, 'events.db');
+  let clock = 1_000_000;
+  const events = createHarnessEventStore({ storagePath: harnessPath, now: () => clock });
+  const threads = createThreadStore({ eventStore: events });
+
+  // Stale standalone run (eligible to move)
+  const staleThread = await threads.create({ title: '旧任务', cwd: directory });
+  await threads.appendTurn(staleThread.id, { runId: 'run-stale-ok', summary: 'done', state: 'SUCCEEDED' });
+  await threads.setState(staleThread.id, 'COMPLETED');
+  await events.append({ runId: 'run-stale-ok', kind: 'TaskRunCreated', payload: { threadId: staleThread.id } });
+  await events.append({ runId: 'run-stale-ok', kind: 'RunStateChanged', payload: { to: 'SUCCEEDED' } });
+
+  // Stale run sharing a Profile aggregate with a recent run (must stay in live DB)
+  await events.append({ runId: 'run-stale-shared', kind: 'TaskRunCreated', payload: {} });
+  await events.append({ runId: 'run-stale-shared', aggregateType: 'Profile', aggregateId: 'profile-shared', kind: 'ProfileUpdated', payload: { v: 1 } });
+  await events.append({ runId: 'run-stale-shared', kind: 'RunStateChanged', payload: { to: 'SUCCEEDED' } });
+
+  // Stale unsettled run (must stay in live DB)
+  await events.append({ runId: 'run-stale-unsettled', kind: 'TaskRunCreated', payload: {} });
+  await events.append({ runId: 'run-stale-unsettled', kind: 'RunStateChanged', payload: { to: 'EXECUTING' } });
+
+  // Advance clock by 20 days and add a recent run touching the shared profile
+  clock += 20 * 24 * 60 * 60 * 1000;
+  await events.append({ runId: 'run-recent', kind: 'TaskRunCreated', payload: {} });
+  await events.append({ runId: 'run-recent', aggregateType: 'Profile', aggregateId: 'profile-shared', kind: 'ProfileUpdated', payload: { v: 2 } });
+  await events.append({ runId: 'run-recent', kind: 'RunStateChanged', payload: { to: 'SUCCEEDED' } });
+
+  const report = await archiveStaleRuns({
+    harnessPath,
+    maxAgeMs: 14 * 24 * 60 * 60 * 1000,
+    now: () => clock,
+    vacuum: true
+  });
+  assert.equal(report.movedRunCount, 1);
+  assert.equal(report.movedEventCount, 2);
+  assert.equal(report.skippedRunCount, 2);
+  assert.equal(report.affectedThreadCount, 1);
+  assert.equal(countRun(harnessPath, 'run-stale-ok'), 0);
+  assert.equal(countRun(archiveDatabasePath(harnessPath), 'run-stale-ok'), 2);
+  assert.equal(countRun(harnessPath, 'run-stale-shared'), 3);
+  assert.equal(countRun(harnessPath, 'run-stale-unsettled'), 2);
+  assert.equal(countRun(harnessPath, 'run-recent'), 3);
+
+  // Store integrity and archived thread history remain intact.
+  assert.equal((await createHarnessEventStore({ storagePath: harnessPath }).verify()).ok, true);
+  const history = await readThreadHistory({ harnessPath, threadId: staleThread.id, limit: 10 });
+  assert.equal(history.events.some((event) => event.runId === 'run-stale-ok'), true);
+});
+
+test('decoupled Profile projections allow old task runs to auto-migrate via relieveStorageCapacity', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'hmcodex-auto-relief-'));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const harnessPath = join(directory, 'events.db');
+  let clock = 10_000_000;
+  const events = createHarnessEventStore({ storagePath: harnessPath, now: () => clock });
+  const registry = new ProfileRegistry({ eventStore: events, now: () => clock });
+
+  // Run 1 (10 days ago) updates a shared model profile
+  await events.append({ runId: 'run-old-profile', kind: 'TaskRunCreated', payload: {} });
+  await registry.recordEvidence({
+    kind: 'CAPABILITY', entityType: 'model', entityId: 'provider-x/model-x', capabilityId: 'task.code',
+    runId: 'run-old-profile', sourceType: 'verifier', sourceId: 'v-1', outcome: 'SUCCEEDED', quality: 0.9, safety: 1
+  });
+  await events.append({ runId: 'run-old-profile', kind: 'RunStateChanged', payload: { to: 'SUCCEEDED' } });
+
+  // Run 2 (today) updates the SAME model profile
+  clock += 10 * 24 * 60 * 60 * 1000;
+  await events.append({ runId: 'run-new-profile', kind: 'TaskRunCreated', payload: {} });
+  await registry.recordEvidence({
+    kind: 'CAPABILITY', entityType: 'model', entityId: 'provider-x/model-x', capabilityId: 'task.code',
+    runId: 'run-new-profile', sourceType: 'verifier', sourceId: 'v-2', outcome: 'SUCCEEDED', quality: 0.95, safety: 1
+  });
+  await events.append({ runId: 'run-new-profile', kind: 'RunStateChanged', payload: { to: 'SUCCEEDED' } });
+
+  // Progressive relief: 14d finds nothing, 7d migrates run-old-profile cleanly without splitting Profile!
+  const relief = await relieveStorageCapacity({
+    harnessPath,
+    assess: async () => ({ level: 'OK', ratio: 0.4 }),
+    targetRatio: 0.65,
+    now: () => clock,
+    excludeRunIds: ['run-new-profile']
+  });
+  assert.equal(relief.relieved, true);
+  assert.equal(relief.movedRunCount, 1);
+  assert.equal(countRun(harnessPath, 'run-old-profile'), 0);
+  assert.equal(countRun(archiveDatabasePath(harnessPath), 'run-old-profile'), 3);
+  assert.equal(countRun(harnessPath, 'run-new-profile'), 3);
+
+  // Store integrity and ProfileRegistry replay remain 100% intact.
+  const reopenedStore = createHarnessEventStore({ storagePath: harnessPath });
+  assert.equal((await reopenedStore.verify()).ok, true);
+  const reloadedRegistry = new ProfileRegistry({ eventStore: reopenedStore });
+  await reloadedRegistry.load();
+  const profile = reloadedRegistry.getProfile({
+    kind: 'CAPABILITY', entityType: 'model', entityId: 'provider-x/model-x', capabilityId: 'task.code'
+  });
+  assert.equal(profile.version, 2);
+  assert.equal(profile.evidenceCount, 2);
 });

@@ -345,7 +345,7 @@ let navigationTouched = false;
 // A thread switch should not pay the Node process/SQLite cost again when the
 // user returns to a task that has not changed. Keep only the first window in
 // memory; older pages remain explicitly paged from the runtime.
-const HISTORY_PAGE_CACHE_LIMIT = 8;
+const HISTORY_PAGE_CACHE_LIMIT = 24;
 const historyPageCache = new Map<string, {
   page?: ThreadEventPage;
   request: Promise<ThreadEventPage>;
@@ -354,8 +354,18 @@ const historyPageCache = new Map<string, {
 }>();
 // Rendered transcript rows for tasks the user has already opened. Switching
 // back reattaches these nodes instead of parsing Markdown into a new DOM.
-const PARKED_HISTORY_LIMIT = 6;
+const PARKED_HISTORY_LIMIT = 12;
 const parkedHistory = new Map<string, { items: TimelineItem[]; holder: HTMLElement }>();
+let prefetchHistoryTimer: number | undefined;
+let prefetchHistoryThreadId: string | undefined;
+const cancelPrefetchHistoryPage = (threadId?: string): void => {
+  if (threadId && prefetchHistoryThreadId !== threadId) return;
+  if (prefetchHistoryTimer !== undefined) {
+    window.clearTimeout(prefetchHistoryTimer);
+    prefetchHistoryTimer = undefined;
+  }
+  prefetchHistoryThreadId = undefined;
+};
 const clearHistoryCaches = (): void => {
   historyPageCache.clear();
   parkedHistory.clear();
@@ -413,14 +423,20 @@ const loadInitialHistoryPage = (threadId: string): Promise<ThreadEventPage> => {
 // Node/SQLite round trip behind the short pointer-to-click interval without
 // changing the selected thread or its workspace.
 const prefetchHistoryPage = (threadId: string): void => {
+  cancelPrefetchHistoryPage();
   if (!threadId || anyTaskRunning() || workspaceChanging) return;
+  if (historyView?.threadId === threadId || historyPageCache.has(threadId)) return;
   const thread = model.threads.find((candidate) => candidate.id === threadId);
   if (!thread || !hasPersistedTurn(thread)) return;
-  // Keep an immediate click indistinguishable from the old path (useful for
-  // keyboard users and for transient rows), while a normal hover gets a head
-  // start before the click lands.
-  setTimeout(() => {
-    if (!anyTaskRunning() && !workspaceChanging) void loadInitialHistoryPage(threadId).catch(() => undefined);
+  // Debounce hover so sweeping across sidebar rows only prefetches the row
+  // the pointer actually rests on, without spawning redundant background reads.
+  prefetchHistoryThreadId = threadId;
+  prefetchHistoryTimer = window.setTimeout(() => {
+    const targetId = prefetchHistoryThreadId;
+    prefetchHistoryTimer = undefined;
+    prefetchHistoryThreadId = undefined;
+    if (!targetId || anyTaskRunning() || workspaceChanging || historyPageCache.has(targetId)) return;
+    void loadInitialHistoryPage(targetId).catch(() => undefined);
   }, 150);
 };
 const savedNavigationThreadId = (): string | undefined => {
@@ -749,7 +765,7 @@ const addComposerImageFiles = async (files: readonly File[]): Promise<void> => {
 };
 
 const sessionRailSignature = (session: TaskSession): string =>
-  `${session.running ? 1 : 0}:${session.taskProgressMessage}:${sessionController.pendingApprovalCount(session)}:${session.threadId ?? session.currentRunThreadId ?? session.model.activeThreadId ?? ''}:${session.model.activeRun?.title ?? ''}:${session.model.activeRun?.state ?? ''}:${session.lastSubmitReceipt?.prompt ?? ''}:${session.imageAttachments.length}`;
+  `${session.running ? 1 : 0}:${session.taskProgressMessage}:${sessionController.pendingApprovalCount(session)}:${session.activeRuntimeRunId && clarificationsByRun.has(session.activeRuntimeRunId) ? clarificationsByRun.get(session.activeRuntimeRunId)!.requestId : ''}:${session.threadId ?? session.currentRunThreadId ?? session.model.activeThreadId ?? ''}:${session.model.activeRun?.title ?? ''}:${session.model.activeRun?.state ?? ''}:${session.lastSubmitReceipt?.prompt ?? ''}:${session.imageAttachments.length}`;
 
 const withSession = <T>(clientSessionId: string, fn: () => T): T => {
   const session = sessionController.forClientSessionId(clientSessionId);
@@ -1050,6 +1066,10 @@ let settingsSection: SettingsSection = 'model';
 let desktopCellsSettings = defaultDesktopCellsSettings();
 let settingsSearch = '';
 let settingsDraft: Record<string, string> | undefined;
+let storageCapacityAssessment: { level?: string; totalBytes?: number; maxBytes?: number; ratio?: number; fileCount?: number } | undefined;
+let storageCapacityLoading = false;
+let storageCompacting = false;
+let storageActionNotice: { text: string; error?: boolean } | undefined;
 let catalogSession: CatalogSession = emptyCatalogSession();
 let composerModelOpen = false;
 const loadTaskComposerModels = (): Record<string, string> => {
@@ -1651,14 +1671,24 @@ function renderSettingsReadOnlyPanel(section: SettingsSection): string {
       ];
       break;
     }
-    case 'storage':
+    case 'storage': {
+      const levelLabel = (level?: string): string => ({
+        OK: '正常', WARNING: '偏高', CRITICAL: '接近上限', HARD_LIMIT: '已达硬上限'
+      }[String(level ?? '').toUpperCase()] ?? '未知');
+      const capacityText = storageCapacityLoading && !storageCapacityAssessment
+        ? '读取中…'
+        : storageCapacityAssessment && typeof storageCapacityAssessment.totalBytes === 'number' && typeof storageCapacityAssessment.maxBytes === 'number'
+          ? `${formatBytes(storageCapacityAssessment.totalBytes)} / ${formatBytes(storageCapacityAssessment.maxBytes)}（${Math.round((storageCapacityAssessment.ratio ?? 0) * 100)}%）· ${levelLabel(storageCapacityAssessment.level)}`
+          : '未读取';
       rows = [
+        ['数据库占用', capacityText],
         ['模型配置路径', readOnlySettingsValue(settingsConfigPath)],
         ['运行投影版本', `v${model.projectionVersion}`],
         ['时间线', `${model.timeline.length} 条当前窗口记录`],
         ['保留策略', '未提供时保持运行时默认值']
       ];
       break;
+    }
     case 'accessibility':
       rows = [
         ['键盘操作', '导航、弹窗焦点循环和 Escape 已支持'],
@@ -1678,10 +1708,16 @@ function renderSettingsReadOnlyPanel(section: SettingsSection): string {
     default:
       return '';
   }
+  const storageFooter = section === 'storage'
+    ? `<div class="settings-actions">
+        <button class="secondary-button" type="button" data-action="archive-stale-events" ${storageCompacting || running || liveTaskRunning() ? 'disabled' : ''}>${storageCompacting ? '正在归档并压缩…' : '归档旧记录并压缩'}</button>
+      </div>${storageActionNotice ? `<div class="settings-message ${storageActionNotice.error ? 'settings-message-error' : ''}" role="status">${escapeHtml(storageActionNotice.text)}</div>` : ''}`
+    : '';
   return `<section class="settings-group" id="settings-panel-${section}" data-settings-panel="${section}" aria-label="${escapeHtml(settingsSections[section].title)}">
     <h3>${escapeHtml(settingsSections[section].title)}</h3>
     <div class="settings-card">${rows.map(([label, value]) => `<div class="settings-field settings-field-readonly"><span>${escapeHtml(label)}</span><output>${escapeHtml(value)}</output></div>`).join('')}</div>
-    <p class="settings-hint">${escapeHtml(settingsSections[section].description)} 当前页面只展示状态；需要副作用的变更仍从对应流程进入并保留审计记录。</p>
+    ${storageFooter}
+    <p class="settings-hint">${escapeHtml(settingsSections[section].description)}${section === 'storage' ? ' 归档操作仅将较早的已完成运行迁移至归档库并回收空间，历史记录仍可正常查看。' : ' 当前页面只展示状态；需要副作用的变更仍从对应流程进入并保留审计记录。'}</p>
   </section>`;
 }
 const CONTEXT_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,239}$/;
@@ -2051,6 +2087,54 @@ const renderSettingsModal = (): string => {
     </div>`;
 };
 
+const patchStorageSettingsPanel = (): void => {
+  const panel = app?.querySelector<HTMLElement>('#settings-panel-storage');
+  if (!panel) return;
+  panel.outerHTML = renderSettingsReadOnlyPanel('storage');
+  const fresh = app?.querySelector<HTMLElement>('#settings-panel-storage');
+  if (fresh) historyIcons(fresh);
+  syncSettingsView();
+};
+
+const refreshStorageCapacity = async (): Promise<void> => {
+  if (storageCapacityLoading) return;
+  storageCapacityLoading = true;
+  patchStorageSettingsPanel();
+  try {
+    const response = await desktopBridge.storageCapacity();
+    storageCapacityAssessment = response?.assessment;
+  } catch {
+    /* keep last known capacity snapshot */
+  } finally {
+    storageCapacityLoading = false;
+    patchStorageSettingsPanel();
+  }
+};
+
+const runStorageArchiveAndVacuum = async (): Promise<void> => {
+  if (storageCompacting || running || liveTaskRunning()) return;
+  storageCompacting = true;
+  storageActionNotice = undefined;
+  patchStorageSettingsPanel();
+  try {
+    const report = await desktopBridge.archiveStaleEvents({ maxAgeDays: 14, vacuum: true });
+    const movedRuns = Number(report.movedRunCount ?? 0);
+    const before = typeof report.bytesBefore === 'number' ? report.bytesBefore : undefined;
+    const after = typeof report.bytesAfter === 'number' ? report.bytesAfter : undefined;
+    const saved = before !== undefined && after !== undefined && before > after
+      ? `，释放 ${formatBytes(before - after)}（当前 ${formatBytes(after)}）`
+      : '';
+    storageActionNotice = movedRuns > 0
+      ? { text: `已归档 ${movedRuns} 次旧运行记录${saved}。` }
+      : { text: '当前没有超过 14 天的可归档记录。' };
+  } catch (error) {
+    storageActionNotice = { text: `归档压缩失败：${compactError(error)}`, error: true };
+  } finally {
+    storageCompacting = false;
+    await refreshStorageCapacity();
+  }
+};
+
 const openSettings = async (): Promise<void> => {
   if (settingsLoading || settingsSaving) return;
   catalogSession = emptyCatalogSession();
@@ -2084,6 +2168,7 @@ const openSettings = async (): Promise<void> => {
   } finally {
     settingsLoading = false;
     render();
+    if (settingsSection === 'storage') void refreshStorageCapacity();
   }
 };
 
@@ -2093,7 +2178,7 @@ const compactError = (error: unknown): string => {
   if (firstLine.startsWith('RECOVERY_WORKSPACE_CHANGED')) {
     return '恢复前检测到工作区文件已变化，旧任务不能直接续跑；请从当前文件重新规划（RECOVERY_WORKSPACE_CHANGED）。';
   }
-  const recoveryCode = firstLine.match(/\b(?:THREAD_RESUME_GOAL_REQUIRED|THREAD_RESUME_PLAN_INVALID|THREAD_RESUME_CHECKPOINT_UNAVAILABLE|PERSISTENCE_LOCK_TIMEOUT|RECOVERY_LINEAGE_INVALID)\b/u)?.[0];
+  const recoveryCode = firstLine.match(/\b(?:THREAD_RESUME_GOAL_REQUIRED|THREAD_RESUME_PLAN_INVALID|THREAD_RESUME_CHECKPOINT_UNAVAILABLE|PERSISTENCE_LOCK_TIMEOUT|RECOVERY_LINEAGE_INVALID|STORAGE_CAPACITY_HARD_LIMIT)\b/u)?.[0];
   if (recoveryCode) return `${reasonDisplayLabel(recoveryCode)}（${recoveryCode}）`;
   return firstLine.length > 800 ? `${firstLine.slice(0, 797)}...` : firstLine;
 };
@@ -2264,6 +2349,7 @@ const reasonDisplayLabel = (value: unknown): string => {
     BROWSER_NAVIGATION_FAILED: '页面没有打开，网络连接失败。请检查本机网络后重试，或改用网络请求读取同一个地址。',
     BROWSER_URL_INVALID: '页面地址不是合法的 http(s) 链接。请换一个完整网址。',
     HARNESS_EVENT_TOO_LARGE: '单条运行时事件载荷超出存储上限（128 KiB）',
+    STORAGE_CAPACITY_HARD_LIMIT: '本地事件数据库已达到存储上限，已阻止启动新任务。请前往「设置 -> 存储」归档历史记录并压缩空间后重试。',
     MODEL_TRANSPORT: '模型连接中途中断，重试后仍未恢复，请稍后重试。',
     BROWSER_TARGET_FORBIDDEN: '这个地址不能用浏览器打开。请换一个公网 http(s) 页面，或改用网络请求。',
     BROWSER_WORKER_UNAVAILABLE: '浏览器进程没有启动。请重试；若仍失败，在 dda 的 runtime 目录执行 npx playwright install chromium。',
@@ -6319,7 +6405,7 @@ const runtimeFailureText = (event: RuntimeEvent, diagnostic = false): string => 
   if (recoveryCode.startsWith('RECOVERY_WORKSPACE_CHANGED')) {
     return '恢复前检测到工作区文件已变化，旧任务不能直接续跑；请从当前文件重新规划（RECOVERY_WORKSPACE_CHANGED）。';
   }
-  if (['THREAD_RESUME_GOAL_REQUIRED', 'THREAD_RESUME_PLAN_INVALID', 'THREAD_RESUME_CHECKPOINT_UNAVAILABLE', 'PERSISTENCE_LOCK_TIMEOUT', 'RECOVERY_LINEAGE_INVALID'].includes(recoveryCode)) {
+  if (['THREAD_RESUME_GOAL_REQUIRED', 'THREAD_RESUME_PLAN_INVALID', 'THREAD_RESUME_CHECKPOINT_UNAVAILABLE', 'PERSISTENCE_LOCK_TIMEOUT', 'RECOVERY_LINEAGE_INVALID', 'STORAGE_CAPACITY_HARD_LIMIT'].includes(recoveryCode)) {
     return `${reasonDisplayLabel(recoveryCode)}（${recoveryCode}）`;
   }
   const uncertainStep = (Array.isArray(payload.failureCodes) && payload.failureCodes.includes('SIDE_EFFECT_OUTCOME_UNCERTAIN'))
@@ -6734,7 +6820,7 @@ const applyClarificationClear = (
       status: 'COMPLETE'
     });
   }
-  return next;
+  return next === current ? { ...current, projectionVersion: current.projectionVersion + 1 } : next;
 };
 
 const sendClarification = async (
@@ -7020,10 +7106,10 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       body: view.question,
       status: 'PENDING' as const
     };
-    model = model.timeline.some((entry) => entry.itemId === itemId)
+    const next = model.timeline.some((entry) => entry.itemId === itemId)
       ? replaceTimelineItem(model, itemId, item)
       : appendTimelineItem(model, item);
-    update(model);
+    update(next);
     const notice = desktopNoticePolicy.clarificationRequested(event.runId, view.requestId);
     if (notice) sendDesktopNotice(notice);
     return;
@@ -8109,6 +8195,7 @@ const restoreParkedHistory = (
 };
 
 const selectThread = async (threadId: string): Promise<void> => {
+  cancelPrefetchHistoryPage();
   dismissComposerModelMenu();
   // A thread that owns a live in-memory session opens that session — its own
   // timeline, sub-agents, progress and draft — instead of read-only history.
@@ -8165,39 +8252,48 @@ const selectThread = async (threadId: string): Promise<void> => {
   lastSubmitReceipt = undefined;
   transcriptStick = true;
   transcriptScrollTop = 0;
-  // A short transcript that is already in memory paints in this turn. Blanking
+  // A short transcript that is already in memory (including hover- or
+  // startup-prefetched pages) paints synchronously in this turn. Blanking
   // it and waiting a frame made task switches feel late even when no I/O remained.
   const warmed = historyPageCache.get(threadId);
-  const warmedVisible = warmed?.timeline?.filter(isConversationTimelineItem) ?? [];
-  if (warmed?.page && warmed.timeline && warmedVisible.length > 0 && warmedVisible.length <= 12) {
-    historyPageCache.delete(threadId);
-    historyPageCache.set(threadId, warmed);
-    const note = interruptedHistoryNote(warmed.page.thread, warmed.timeline);
-    if (note) warmed.timeline.push(note);
-    if (warmed.page.thread) model = setThreads(model, [warmed.page.thread, ...model.threads.filter((thread) => thread.id !== threadId)]);
-    model = {
-      ...setActiveThread(model, threadId, Boolean(warmed.page.thread?.resumable || warmed.page.thread?.checkpoint?.plan)),
-      activeRun: undefined,
-      subAgents: [],
-      approvals: [],
-      continuousVerification: [],
-      processVerification: undefined,
-      decisions: [],
-      timeline: warmed.timeline,
-      composer: { ...model.composer, enabled: true }
-    };
-    view.loading = false;
-    view.events = warmed.page.events.slice();
-    view.hasMore = Boolean(warmed.page.hasMore);
-    view.cursor = warmed.page.nextCursor;
-    renderHistoryView();
-    revealLatestTranscript();
-    persistNavigation();
-    if (selectedThread) void ensureThreadWorkspace(selectedThread).catch((error) => {
-      update(appendErrorTimelineItem(model, '会话工作区', compactError(error)));
-    });
-    if (view.hasMore && !view.error && !running) void loadAllOlderHistory(view, renderSerial);
-    return;
+  if (warmed?.page) {
+    if (!warmed.timeline) {
+      const replayed = replayThreadEvents({ ...model, timeline: [] }, warmed.page.events);
+      const note = interruptedHistoryNote(warmed.page.thread, replayed.timeline);
+      if (note) replayed.timeline.push(note);
+      warmed.timeline = replayed.timeline;
+    }
+    const warmedVisible = warmed.timeline.filter(isConversationTimelineItem);
+    if (warmedVisible.length <= 40) {
+      historyPageCache.delete(threadId);
+      historyPageCache.set(threadId, warmed);
+      const note = interruptedHistoryNote(warmed.page.thread, warmed.timeline);
+      if (note) warmed.timeline.push(note);
+      if (warmed.page.thread) model = setThreads(model, [warmed.page.thread, ...model.threads.filter((thread) => thread.id !== threadId)]);
+      model = {
+        ...setActiveThread(model, threadId, Boolean(warmed.page.thread?.resumable || warmed.page.thread?.checkpoint?.plan)),
+        activeRun: undefined,
+        subAgents: [],
+        approvals: [],
+        continuousVerification: [],
+        processVerification: undefined,
+        decisions: [],
+        timeline: warmed.timeline,
+        composer: { ...model.composer, enabled: true }
+      };
+      view.loading = false;
+      view.events = warmed.page.events.slice();
+      view.hasMore = Boolean(warmed.page.hasMore);
+      view.cursor = warmed.page.nextCursor;
+      renderHistoryView();
+      revealLatestTranscript();
+      persistNavigation();
+      if (selectedThread) void ensureThreadWorkspace(selectedThread).catch((error) => {
+        update(appendErrorTimelineItem(model, '会话工作区', compactError(error)));
+      });
+      if (view.hasMore && !view.error && !running) void loadAllOlderHistory(view, renderSerial);
+      return;
+    }
   }
   model = { ...setActiveThread(model, threadId), activeRun: undefined, subAgents: [], approvals: [],
     continuousVerification: [], processVerification: undefined, decisions: [], timeline: [],
@@ -8222,13 +8318,15 @@ const selectThread = async (threadId: string): Promise<void> => {
     const note = interruptedHistoryNote(page.thread, pageModel.timeline);
     if (note) pageModel.timeline.push(note);
     if (cachedEntry && !cachedEntry.timeline) cachedEntry.timeline = pageModel.timeline;
-    model = { ...model, timeline: [] };
-    renderHistoryView();
-    await syncKeyedListIncrementally(
-      app.querySelector<HTMLElement>('[data-history-items]')!, groupHistoryEntries(pageModel.timeline.filter(isConversationTimelineItem)),
-      (entry) => entry.key, timelineEntryHtml, historyIcons,
-      () => historyView !== view || historyRenderSerial !== renderSerial || running, 16, timelineRowHooks);
-    if (historyView !== view || historyRenderSerial !== renderSerial || running) return;
+    const visibleEntries = groupHistoryEntries(pageModel.timeline.filter(isConversationTimelineItem));
+    if (visibleEntries.length > 40) {
+      model = { ...model, timeline: [] };
+      await syncKeyedListIncrementally(
+        app.querySelector<HTMLElement>('[data-history-items]')!, visibleEntries,
+        (entry) => entry.key, timelineEntryHtml, historyIcons,
+        () => historyView !== view || historyRenderSerial !== renderSerial || running, 16, timelineRowHooks);
+      if (historyView !== view || historyRenderSerial !== renderSerial || running) return;
+    }
     model = { ...model, timeline: pageModel.timeline };
     view.events = page.events.slice();
     view.hasMore = page.hasMore;
@@ -8374,10 +8472,6 @@ const loadAllOlderHistory = async (view: HistoryView, renderSerial: number): Pro
       cachedEntry.timeline = mergedTimeline;
       parkedHistory.delete(view.threadId);
     }
-    renderHistoryView();
-    // Older rows are prepended and the transcript does not anchor, so a switch
-    // that was following the latest message has to be brought back to the bottom.
-    if (transcriptStick) revealLatestTranscript();
   } catch (error) {
     if (historyView === view) view.error = compactError(error);
   } finally {
@@ -9046,6 +9140,14 @@ app.addEventListener('pointerover', (event) => {
   prefetchHistoryPage(row.dataset.threadId ?? '');
 });
 
+app.addEventListener('pointerout', (event) => {
+  const row = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-action="select-thread"]');
+  if (!row || !app.contains(row)) return;
+  const related = event.relatedTarget as Node | null;
+  if (related && row.contains(related)) return;
+  cancelPrefetchHistoryPage(row.dataset.threadId ?? '');
+});
+
 app.addEventListener('click', (event) => {
   const target = event.target instanceof Element ? event.target : undefined;
   const combobox = catalogModelComboboxRoot();
@@ -9154,6 +9256,9 @@ app.addEventListener('click', (event) => {
           const fresh = app.querySelector<HTMLElement>('#settings-panel-routing');
           if (fresh) historyIcons(fresh);
         }
+      }
+      if (settingsSection === 'storage') {
+        void refreshStorageCapacity();
       }
       syncSettingsView();
       const content = app.querySelector('.settings-main');
@@ -9320,6 +9425,10 @@ app.addEventListener('click', (event) => {
     return;
   }
   if (action === 'open-settings') void openSettings();
+  if (action === 'archive-stale-events') {
+    void runStorageArchiveAndVacuum();
+    return;
+  }
   if (action === 'close-settings' && !settingsSaving) {
     closeSettings();
   }

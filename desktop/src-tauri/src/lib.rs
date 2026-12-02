@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 /// Windows GUI 程序派生控制台子进程时必须隐藏新控制台窗口。
 #[cfg(windows)]
@@ -79,6 +79,22 @@ struct RuntimeTaskSlot {
     worktree: Option<TaskWorktree>,
 }
 
+struct HistoryWorkerProcess {
+    runtime: PathBuf,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Drop for HistoryWorkerProcess {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[derive(Clone, Default)]
 struct AppState {
     workspace_root: Arc<Mutex<Option<PathBuf>>>,
@@ -86,6 +102,7 @@ struct AppState {
     runtime_slot_seq: Arc<AtomicU64>,
     runtime_state_lock: Arc<Mutex<()>>,
     dream_maintenance: DreamMaintenanceState,
+    history_worker: Arc<Mutex<Option<HistoryWorkerProcess>>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1640,6 +1657,38 @@ async fn vacuum_event_store(app: AppHandle) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || run_runtime_json(&app, &["harness-events", "vacuum"]))
         .await
         .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn storage_capacity(app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || run_runtime_json(&app, &["capacity"]))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn archive_stale_events(
+    app: AppHandle,
+    max_age_days: Option<u32>,
+    vacuum: Option<bool>,
+) -> Result<Value, String> {
+    let days = max_age_days.unwrap_or(14).min(3650).to_string();
+    let vacuum_flag = if vacuum.unwrap_or(true) { "true" } else { "false" };
+    tauri::async_runtime::spawn_blocking(move || {
+        run_runtime_json(
+            &app,
+            &[
+                "harness-events",
+                "archive-stale",
+                "--max-age-days",
+                days.as_str(),
+                "--vacuum",
+                vacuum_flag,
+            ],
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -4178,19 +4227,169 @@ fn is_history_read(args: &[&str]) -> bool {
             && args.windows(2).any(|pair| pair == ["--operation", "list"] || pair == ["--operation", "get"]))
 }
 
+enum HistoryWorkerOutcome {
+    Ok(Value),
+    AppError(String),
+    TransportError(String),
+}
+
+fn spawn_history_worker(
+    runtime: &Path,
+    resource_dir: Option<&Path>,
+) -> Result<HistoryWorkerProcess, String> {
+    let mut command = runtime_command(runtime, resource_dir);
+    command
+        .arg(runtime)
+        .arg("--worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("无法启动历史查询 worker: {error}"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "历史查询 worker stdin 不可用".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "历史查询 worker stdout 不可用".to_string())?;
+    Ok(HistoryWorkerProcess {
+        runtime: runtime.to_path_buf(),
+        child,
+        stdin: Some(stdin),
+        stdout: BufReader::new(stdout),
+        next_id: 1,
+    })
+}
+
+fn query_history_worker_process(
+    worker: &mut HistoryWorkerProcess,
+    args: &[&str],
+) -> HistoryWorkerOutcome {
+    if matches!(worker.child.try_wait(), Ok(Some(_)) | Err(_)) {
+        return HistoryWorkerOutcome::TransportError("worker exited".to_string());
+    }
+    let id = worker.next_id;
+    worker.next_id = worker.next_id.wrapping_add(1).max(1);
+    let request = serde_json::json!({ "id": id, "args": args });
+    let Some(stdin) = worker.stdin.as_mut() else {
+        return HistoryWorkerOutcome::TransportError("worker stdin closed".to_string());
+    };
+    if let Err(error) = writeln!(stdin, "{request}").and_then(|_| stdin.flush()) {
+        return HistoryWorkerOutcome::TransportError(format!("write failed: {error}"));
+    }
+    let mut line = String::new();
+    match worker.stdout.read_line(&mut line) {
+        Ok(0) => return HistoryWorkerOutcome::TransportError("worker eof".to_string()),
+        Ok(_) => {}
+        Err(error) => {
+            return HistoryWorkerOutcome::TransportError(format!("read failed: {error}"));
+        }
+    }
+    let response: Value = match serde_json::from_str(line.trim()) {
+        Ok(value) => value,
+        Err(error) => {
+            return HistoryWorkerOutcome::TransportError(format!("invalid json: {error}"));
+        }
+    };
+    if response.get("id").and_then(Value::as_u64) != Some(id) {
+        return HistoryWorkerOutcome::TransportError("mismatched response id".to_string());
+    }
+    if response.get("ok").and_then(Value::as_bool) == Some(true) {
+        match response.get("result") {
+            Some(result) => HistoryWorkerOutcome::Ok(result.clone()),
+            None => HistoryWorkerOutcome::TransportError("missing result field".to_string()),
+        }
+    } else {
+        let detail = response
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("runtime 命令失败")
+            .to_string();
+        HistoryWorkerOutcome::AppError(detail)
+    }
+}
+
+fn run_history_worker_json(
+    app: &AppHandle,
+    runtime: &Path,
+    resource_dir: Option<&Path>,
+    args: &[&str],
+) -> Option<Result<Value, String>> {
+    let state = app.state::<AppState>();
+    let mut guard = state.history_worker.lock().ok()?;
+    for attempt in 0..2 {
+        let needs_spawn = match guard.as_mut() {
+            Some(worker) => {
+                worker.runtime != runtime
+                    || matches!(worker.child.try_wait(), Ok(Some(_)) | Err(_))
+            }
+            None => true,
+        };
+        if needs_spawn {
+            *guard = None;
+            match spawn_history_worker(runtime, resource_dir) {
+                Ok(worker) => *guard = Some(worker),
+                Err(error) => {
+                    append_desktop_log(&format!("history worker spawn failed: {error}"));
+                    return None;
+                }
+            }
+        }
+        let Some(worker) = guard.as_mut() else {
+            return None;
+        };
+        match query_history_worker_process(worker, args) {
+            HistoryWorkerOutcome::Ok(value) => return Some(Ok(value)),
+            HistoryWorkerOutcome::AppError(detail) => return Some(Err(detail)),
+            HistoryWorkerOutcome::TransportError(error) => {
+                append_desktop_log(&format!(
+                    "history worker transport error attempt={attempt}: {error}"
+                ));
+                *guard = None;
+            }
+        }
+    }
+    None
+}
+
+fn shutdown_history_worker(state: &AppState) {
+    if let Ok(mut guard) = state.history_worker.lock() {
+        *guard = None;
+    }
+}
+
 fn run_runtime_json(app: &AppHandle, args: &[&str]) -> Result<Value, String> {
     // A live task opens the harness database and can stall before
     // RoleContextAllocated if another process runs an integrity check on it.
     // There is no process lock. Jev decides a side process that stays off
     // that database; any other side process waits until the task exits.
+    let started = Instant::now();
     let admission_started = Instant::now();
     admit_side_process(app, args)?;
     let admission_ms = admission_started.elapsed().as_millis();
     let command_name = args.first().copied().unwrap_or("unknown");
     append_desktop_log(&format!("runtime query start command={command_name} admission_ms={admission_ms}"));
     let runtime = runtime_entrypoint(app)?;
-    let runtime = if is_history_read(args) { runtime.with_file_name("history-cli.mjs") } else { runtime };
+    let history_read = is_history_read(args);
+    let runtime = if history_read { runtime.with_file_name("history-cli.mjs") } else { runtime };
     let resource_dir = app.path().resource_dir().ok();
+    if history_read {
+        if let Some(worker_result) = run_history_worker_json(app, &runtime, resource_dir.as_deref(), args) {
+            let elapsed_ms = started.elapsed().as_millis();
+            match &worker_result {
+                Ok(_) => append_desktop_log(&format!(
+                    "runtime query complete command={command_name} worker=true elapsed_ms={elapsed_ms}"
+                )),
+                Err(detail) => append_desktop_log(&format!(
+                    "runtime query failed command={command_name} worker=true elapsed_ms={elapsed_ms} detail={detail}"
+                )),
+            }
+            return worker_result;
+        }
+    }
     let output = runtime_command(&runtime, resource_dir.as_deref())
         .arg(runtime)
         .args(args)
@@ -4233,7 +4432,10 @@ fn run_runtime_json(app: &AppHandle, args: &[&str]) -> Result<Value, String> {
         ));
         return Err(detail.to_string());
     }
-    append_desktop_log(&format!("runtime query complete command={command_name}"));
+    append_desktop_log(&format!(
+        "runtime query complete command={command_name} elapsed_ms={}",
+        started.elapsed().as_millis()
+    ));
     Ok(value)
 }
 
@@ -4634,6 +4836,8 @@ pub fn run() {
             archive_thread_events,
             archive_threads,
             vacuum_event_store,
+            storage_capacity,
+            archive_stale_events,
             fork_thread,
             list_execution_state,
             get_execution_state,
@@ -4671,6 +4875,7 @@ pub fn run() {
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
             let state = app_handle.state::<AppState>();
             let _ = cancel_all_runtime_processes(state.inner());
+            shutdown_history_worker(state.inner());
             let _ = stop_dream_maintenance_impl(&app_handle, &state.dream_maintenance);
             notifications::shutdown();
         }

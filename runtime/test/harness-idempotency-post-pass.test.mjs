@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHarnessEventStore } from '../src/harness-event-store.mjs';
 import { ProfileRegistry } from '../src/profile-registry.mjs';
-import { CreditBlameLedger } from '../src/credit-blame-ledger.mjs';
 import {
   isPostPassGateOpen,
   isPostPassTelemetryError,
@@ -143,33 +142,6 @@ test('T-idemp-1b preseeded conflicting projection commandId recovers via max+1',
   assert.equal(Math.max(...versions), live.version);
 });
 
-test('T-idemp-2 same sourceDigest twice → idempotent; one CreditBlameRecorded; one allocation in memory', async () => {
-  const eventStore = createHarnessEventStore();
-  await eventStore.load();
-  const ledger = new CreditBlameLedger({ eventStore });
-  const input = {
-    decisions: [{ decisionId: 'decision-1', runId: 'run-1', role: 'planner', status: 'COMMITTED' }],
-    outcome: { outcomeId: 'outcome-1', runId: 'run-1', status: 'SUCCEEDED', executionEventIds: ['event-1'] }
-  };
-  const first = await ledger.recordDurably(input);
-  assert.equal(first.length, 1);
-  const allocationId = first[0].allocationId;
-  const createdAtMs = first[0].createdAtMs;
-
-  // Second call — even if wall clock would differ, payload must be byte-stable.
-  const second = await ledger.recordDurably(input);
-  assert.equal(second.length, 1);
-  assert.equal(second[0].allocationId, allocationId);
-  assert.equal(second[0].createdAtMs, createdAtMs);
-  assert.equal(second[0].allocationDigest, first[0].allocationDigest);
-
-  const events = await eventStore.list({ aggregateType: 'CreditBlame' });
-  const recorded = events.filter((e) => e.kind === 'CreditBlameRecorded');
-  assert.equal(recorded.length, 1);
-  assert.equal(ledger.list().length, 1);
-  assert.equal(ledger.list()[0].allocationId, allocationId);
-});
-
 test('T-idemp-3 post-pass gate soft-fails profile/credit conflicts; closed gate rethrows', async () => {
   const warnings = [];
   const warn = (m) => warnings.push(m);
@@ -268,15 +240,8 @@ test('T-idemp-5 store still throws on same commandId + different payload; profil
   });
   assert.equal(retry.idempotent, true);
 
-  // Existing profile + credit paths still work.
+  // Existing profile path still works.
   const registry = new ProfileRegistry({ eventStore, now: () => 42 });
   await registry.recordEvidence(evidence({ evidenceId: 't5-e1', runId: 't5-run' }));
   assert.equal(registry.listProfiles().length, 1);
-
-  const ledger = new CreditBlameLedger({ eventStore });
-  const rows = await ledger.recordDurably({
-    decisions: [{ decisionId: 'd-t5', runId: 't5-run', role: 'planner', status: 'COMMITTED' }],
-    outcome: { outcomeId: 'o-t5', runId: 't5-run', status: 'SUCCEEDED', executionEventIds: ['ev'] }
-  });
-  assert.equal(rows.length, 1);
 });

@@ -23,7 +23,13 @@ configuring the decision plane; Jev still only runs with its credential.
 
 No decision, event, or approval changes when flags are off.
 
-## 2. `DDA_JEV_READONLY_FAST_PATH=1`
+## 2. Read-only fast paths
+
+`workspace.list` and `kernel.workspace_list` always use the deterministic
+host-validated path below. This prevents a semantic JEV uncertainty judgment
+from blocking ordinary directory enumeration before the filesystem check.
+
+Other read-only tools opt into the same path with `DDA_JEV_READONLY_FAST_PATH=1`.
 
 Deterministic `ALLOW` (`source: rule`, `reasonCode: READONLY_FAST_PATH`) with
 no Jev request and no Jev-only evidence collection, only when **all** hold:

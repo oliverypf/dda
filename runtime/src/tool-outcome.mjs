@@ -1,0 +1,44 @@
+const EXPECTED_MISS_CODES = new Set([
+  'WORKSPACE_NOT_FOUND',
+  'WORKSPACE_NOT_DIRECTORY',
+  'WORKSPACE_PATH_NOT_FOUND',
+  'WORKSPACE_PATH_INVALID',
+  'WORKSPACE_INVALID_PATH',
+  'WORKSPACE_PATH_FORBIDDEN',
+  'WORKSPACE_EXCLUDED_PATH',
+  'WORKSPACE_BINARY_FILE',
+  'WORKSPACE_FILE_TOO_LARGE',
+  'WORKSPACE_READ_LIMIT',
+  'EXCERPT_NOT_FOUND',
+  'EXCERPT_AMBIGUOUS',
+  'EXCERPT_INVALID_LOCATOR',
+  'TOOL_DUPLICATE_REQUEST',
+  'TOOL_ACTION_REQUIRES_EVIDENCE'
+]);
+
+const BLOCKED_CODES = new Set([
+  'WORKSPACE_SENSITIVE_PATH',
+  'SAFETY_PROTECTED_PATH',
+  'SAFETY_WORKSPACE_PATH_FORBIDDEN',
+  'APPROVAL_DENIED',
+  'APPROVAL_EXPIRED',
+  'TOOL_NOT_ALLOWED_IN_MODE',
+  'TOOL_ACTION_BLOCKED_BY_POLICY',
+  'TOOL_ACTION_BLOCKED_BY_JEV'
+]);
+
+export const TOOL_OUTCOME_CLASSES = Object.freeze({
+  EXPECTED_MISS: 'EXPECTED_MISS',
+  BLOCKED: 'BLOCKED',
+  HARD_FAILURE: 'HARD_FAILURE'
+});
+
+export const classifyToolFailure = ({ errorCode, invocationAttempted = true, effectApplied = false } = {}) => {
+  const code = typeof errorCode === 'string' ? errorCode.toUpperCase() : '';
+  if (effectApplied) return TOOL_OUTCOME_CLASSES.HARD_FAILURE;
+  if (invocationAttempted === false || BLOCKED_CODES.has(code) || code.startsWith('SAFETY_') || code.startsWith('APPROVAL_')) {
+    return TOOL_OUTCOME_CLASSES.BLOCKED;
+  }
+  if (EXPECTED_MISS_CODES.has(code) || code.startsWith('EXCERPT_')) return TOOL_OUTCOME_CLASSES.EXPECTED_MISS;
+  return TOOL_OUTCOME_CLASSES.HARD_FAILURE;
+};

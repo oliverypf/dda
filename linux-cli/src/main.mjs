@@ -54,6 +54,13 @@ const HELP = `dda <command> [subcommand] [options]
 DDA_PLATFORM=linux-cli|windows-cli|harmonyos-cli 显式指定。
 `;
 
+const argvRequestsJsonl = (argv = []) => {
+  const inline = argv.some((token) => token === '--format=jsonl');
+  if (inline) return true;
+  const index = argv.indexOf('--format');
+  return index >= 0 && argv[index + 1] === 'jsonl';
+};
+
 async function runtimePackageVersion() {
   try {
     const parsed = JSON.parse(await readFile(join(HERE, '../../runtime/package.json'), 'utf8'));
@@ -168,7 +175,7 @@ export async function main(argv, io = {}) {
   // DEPENDENCY_ERROR that names the real requirement.
   const node = checkNodeVersion(io.nodeVersion ?? process.version);
   if (!node.ok) {
-    const nodeFormat = argv?.includes?.('--format') && argv[argv.indexOf('--format') + 1] === 'jsonl' ? 'jsonl'
+    const nodeFormat = argvRequestsJsonl(argv) ? 'jsonl'
       : (isTTY ? 'human' : 'jsonl');
     if (nodeFormat === 'jsonl') emitJson(errorResult('DEPENDENCY_ERROR', { detected: node.detected, required: node.required }));
     else stderr.write(`错误  DEPENDENCY_ERROR  ${messageForCode('DEPENDENCY_ERROR')}（当前 ${node.detected}，需要 ${node.required}）\n`);
@@ -180,7 +187,7 @@ export async function main(argv, io = {}) {
     parsed = parseCli(argv);
   } catch (error) {
     const code = error?.code ?? 'ARGUMENT_INVALID';
-    const format = argv?.includes?.('--format') && argv[argv.indexOf('--format') + 1] === 'jsonl' ? 'jsonl' : 'human';
+    const format = argvRequestsJsonl(argv) ? 'jsonl' : 'human';
     if (format === 'jsonl') emitJson(errorResult(code));
     else stderr.write(`错误  ${code}  ${messageForCode(code)}\n`);
     return EXIT.USAGE_ERROR;
@@ -301,7 +308,6 @@ export async function main(argv, io = {}) {
   if (taskPrompt) runtimeArgs.push('--prompt', taskPrompt);
   else if (parsed.options.prompt) runtimeArgs.push('--prompt', parsed.options.prompt);
   if (parsed.command === 'task') runtimeArgs.push('--execution-mode', executionMode, '--events', 'stdout');
-  if (parsed.options.agentMode) runtimeArgs.push('--agent-mode', parsed.options.agentMode);
   if (parsed.options.model) runtimeArgs.push('--model', parsed.options.model);
   if (parsed.options.resume) runtimeArgs.push('--resume');
   if (parsed.options.threadId) runtimeArgs.push('--thread-id', parsed.options.threadId);
@@ -388,11 +394,6 @@ export async function main(argv, io = {}) {
           return;
         }
         finalResult = event;
-        if (format === 'jsonl' && parsed.command === 'task') {
-          emitJson(event.ok === false
-            ? rebuildFailedTaskResult(event, { approvalDeclined })
-            : event);
-        }
       }
     });
     if (outcome.timedOut) {
@@ -428,6 +429,11 @@ export async function main(argv, io = {}) {
     const result = finalResult ?? outcome.objects.find((item) => !isRuntimeEvent(item));
     if (!result) {
       return reportError(outcome.protocolError ? 'PROTOCOL_ERROR' : 'DEPENDENCY_ERROR', { runId: outcome.runId });
+    }
+    if (format === 'jsonl' && parsed.command === 'task') {
+      emitJson(result.ok === false
+        ? rebuildFailedTaskResult(result, { approvalDeclined })
+        : result);
     }
     if (result.ok === false) {
       const code = typeof result.error === 'string' ? result.error : result.error?.code ?? 'RUNTIME_ERROR';

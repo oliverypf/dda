@@ -9,15 +9,9 @@ import {
   dedupePreserveOrder,
   telemetryElevateReason
 } from '../src/decision/reason-codes.mjs';
-import {
-  CAPABILITY_PATH_REQUIRE_APPROVAL
-} from '../src/capability-path.mjs';
-import {
-  TRUST_X_REQUIRE_APPROVAL
-} from '../src/trust-x.mjs';
-import {
-  SAFETY_STATE_REQUIRE_APPROVAL
-} from '../src/safety-state.mjs';
+const CAPABILITY_PATH_REQUIRE_APPROVAL = 'CAPABILITY_PATH_REQUIRE_APPROVAL';
+const TRUST_X_REQUIRE_APPROVAL = 'TRUST_X_REQUIRE_APPROVAL';
+const SAFETY_STATE_REQUIRE_APPROVAL = 'SAFETY_STATE_REQUIRE_APPROVAL';
 
 const baseInput = (overrides = {}) => ({
   runId: 'run-dd',

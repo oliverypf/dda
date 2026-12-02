@@ -130,6 +130,8 @@ const normalizeRequirement = (item, index) => {
 const normalizeAction = (action = {}) => ({
   kind: bounded(action.kind ?? action.actionKind ?? 'EXECUTE', 120),
   summary: bounded(action.summary ?? action.command ?? action.name ?? '', 600),
+  ...(Array.isArray(action.options) && action.options.length > 0
+    ? { options: action.options.slice(0, 4).map((item) => bounded(item, 80)).filter(Boolean) } : {}),
   ...(action.stepId ? { stepId: bounded(action.stepId, 160) } : {}),
   ...(action.attempt === undefined ? {} : { attempt: Number(action.attempt) || 0 }),
   ...(action.argumentsDigest ? { argumentsDigest: bounded(action.argumentsDigest, 120) } : {})
@@ -139,6 +141,11 @@ const normalizeObservation = (observation = {}) => ({
   status: bounded(observation.status ?? observation.result ?? observation.state ?? 'UNKNOWN', 40).toUpperCase(),
   ...(observation.ok === undefined ? {} : { ok: observation.ok === true }),
   ...(observation.exitCode === undefined ? {} : { exitCode: Number.isFinite(Number(observation.exitCode)) ? Number(observation.exitCode) : undefined }),
+  ...(typeof observation.errorCode === 'string' ? { errorCode: bounded(observation.errorCode, 120) } : {}),
+  ...(typeof observation.gateReason === 'string' ? { gateReason: bounded(observation.gateReason, 120) } : {}),
+  ...(typeof observation.outcomeClass === 'string' ? { outcomeClass: bounded(observation.outcomeClass, 80) } : {}),
+  ...(typeof observation.timedOut === 'boolean' ? { timedOut: observation.timedOut } : {}),
+  ...(typeof observation.aborted === 'boolean' ? { aborted: observation.aborted } : {}),
   summary: bounded(observation.summary ?? observation.message ?? '', 1000),
   failureCodes: normalizeList(observation.failureCodes, (code) => bounded(code, 120)),
   checks: normalizeList(observation.checks, (check, index) => ({

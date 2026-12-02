@@ -4,6 +4,21 @@
 
 上轮在 Windows、Node 24.19.0 上运行桌面层 29 个测试文件，277/277 通过；运行时与 CLI 定向测试覆盖 18 个文件，176/181 通过。5 个失败分别落在第 4、5、9 项，每类各选一个用例独立复跑后仍失败。Linux、HarmonyOS 真机和 Windows 安装包未纳入该轮核查。
 
+## 当前核验修订（2026-11-28）
+
+上面的数字和代码基线属于 2026-11-21 的历史自述。本轮工作区当前 HEAD 为 `35a65f4d28e361c5fe9f73b9be54820273aef200`，工作区有未提交改动，不能把当前状态称为干净的 `8aa4acd` 基线；本文件也不在 `8aa4acd` 中。当前文件摘要与此前记录的 `sha256:c2ed80fa…a7a6` 不一致。
+
+本轮直接复跑并修复了三类聚焦回归。审批夹具接入本地有限选择 JEV，Git 观察器把 `index` 与 `FETCH_HEAD` 的存在性和时间变化归一为稳定哨兵，动态插件夹具隔离宿主配置并接入本地 JEV。运行结果如下。
+
+- `node --test linux-cli/test/controlled-approval.test.mjs`，8/8 通过。
+- `node --test runtime/test/git-audit.test.mjs`，11/11 通过。
+- `node --test runtime/test/dynamic-plugin-runtime.test.mjs`，1/1 通过。
+- `node --test runtime/test/decision-evaluation.test.mjs`，8/8 通过。
+
+这些修复保留运行时在 JEV 不可用时的 fail-closed 行为，通过测试夹具提供可重复的 JEV 响应。它们不等于完成插件进程隔离、跨端 fixture 一致性或设备验证。
+
+本轮还核实了以下边界。`runtime/src/controlled-tools.mjs` 未发现直接 `child_process`、`spawn` 或 `exec`，实际执行路径在 platform executor。`SELECT_ROUTE` 仍只有保留和阻断既选路线两个候选。`runtime/src` 仍以大型 `index.mjs` 为主，并已出现 `decision/`、`kernel/`、`platform/`、`plugins/` 子系统。`contracts/v1` 当前为 17 个 schema 和 7 个 fixture。Windows capability 文件未见显式路径 scope，HarmonyOS `Index.ets` 仍直接持有 `CodexSession`，三端共享 fixture 的一致性测试和 HarmonyOS 真机验证记录仍待补。
+
 ## 建议实施顺序
 
 | 顺序 | 对应特性 | 可独立交付的结果 |
@@ -18,21 +33,21 @@
 
 ### 4 · CLI 批准后的执行
 
-现有路径能发出审批请求、处理拒绝并核对显示给用户的摘要。失败的是三个批准路径：JSONL 以正确摘要批准、终端交互回答 y/n、通过实际 CLI 的 stdin 提交批准回复。现有证据只定位到 Windows 主机上的用例失败，尚未确定是回执、执行器、命令的平台差异，还是测试夹具所致。[终端审批](../linux-cli/src/terminal-approval.mjs) · [受控工具](../runtime/src/controlled-tools.mjs) · [失败用例](../linux-cli/test/controlled-approval.test.mjs)
+历史复现曾显示三个批准路径失败。当前聚焦复测已通过，根因是测试在 JEV 被禁用时仍要求副作用步骤得到语义确认，夹具没有提供有限选择响应。现有运行时审批、拒绝和摘要核对路径保留不变。[终端审批](../linux-cli/src/terminal-approval.mjs) · [受控工具](../runtime/src/controlled-tools.mjs) · [回归用例](../linux-cli/test/controlled-approval.test.mjs)
 
 - **定位**：运行 `node --test linux-cli/test/controlled-approval.test.mjs`。跟踪同一 requestId 的请求、批准回执、租约消费、命令输出与最终退出码，找到首个偏离预期的环节。
 - **验收**：三种入口收到有效批准后各执行一次并返回预期输出；拒绝、错误摘要、输入提前结束均无命令执行。分别记录 Windows 复现环境和 Linux 原生环境结果。
 
 ### 5 · Git 元数据指纹误报
 
-执行前后已有 Git 快照、作用域比较和审计检查点。失败用例在修改工作区文件后执行 `git status` 并更新 `FETCH_HEAD`；尚未暂存改动，元数据摘要就已变化。该断言先失败，因此需要另外验证后半段对真实暂存改动的检测。[Git 观察器](../runtime/src/git-observer.mjs) · [指纹回归](../runtime/test/git-audit.test.mjs)
+执行前后已有 Git 快照、作用域比较和审计检查点。历史失败来自 `index` 与 `FETCH_HEAD` 的生命周期变化被当作仓库状态变化。当前观察器对这两类易变元数据使用稳定哨兵，同时保留对真实暂存改动和受监控配置变化的检测。[Git 观察器](../runtime/src/git-observer.mjs) · [指纹回归](../runtime/test/git-audit.test.mjs)
 
 - **定位**：运行 `node --test runtime/test/git-audit.test.mjs`。将工作区文件变化、索引缓存刷新、更新 FETCH_HEAD 拆开观测，找出引起摘要变化的输入。
 - **验收**：普通工作区修改仍可见，索引缓存刷新和 FETCH_HEAD 更新不会单独触发越界；真实暂存或受监控配置变化仍能被发现。保留这两组相反结果，避免通过忽略整个索引来消除误报。
 
 ### 9 · 插件任务集成与资源隔离
 
-签名校验、撤销、摘要校验和版本管理已有实现。复测中 ACTIVE 插件单独加载成功，随后运行完整任务时退出码为 1，失败点位于检查任务成功的断言。另有独立的设计差距：当前加载器在宿主中导入插件模块，插件状态置为 QUARANTINED 与限制已运行代码的系统访问是两种能力。[动态加载器](../runtime/src/plugin-loader.mjs) · [集成测试](../runtime/test/dynamic-plugin-runtime.test.mjs) · [隔离与资源规范](PLUGIN_SPEC.md)
+签名校验、撤销、摘要校验和版本管理已有实现。历史复测中 ACTIVE 插件单独加载成功，但完整任务因测试宿主配置和 JEV 夹具不完整而退出码为 1。当前集成回归已通过。独立的设计差距仍在，当前加载器在宿主中导入插件模块，插件状态置为 QUARANTINED 与限制已运行代码的系统访问是两种能力。[动态加载器](../runtime/src/plugin-loader.mjs) · [集成测试](../runtime/test/dynamic-plugin-runtime.test.mjs) · [隔离与资源规范](PLUGIN_SPEC.md)
 
 - **先恢复集成回归**：运行 `node --test runtime/test/dynamic-plugin-runtime.test.mjs`。核对测试模型服务是否被实际选中，再检查任务退出原因和插件状态。验收时，ACTIVE 插件参与完整任务，停用或撤销的插件不被导入，单个插件失败有可查记录。
 - **再实施隔离**：按可信级别确定允许的宿主 API 和隔离方式。验收覆盖申请范围外的资源访问被拒、超额插件可单独终止、宿主仍可处理下一任务。测试应能区分“拒绝加载”和“运行中强制限制”。

@@ -140,9 +140,9 @@ await runPage.locator('textarea[name="prompt"]').fill('first');await runPage.loc
 await runPage.waitForFunction(()=>typeof window.__supervisor.finishTask==='function');
 check('running project cannot be archived',await runPage.locator('[data-action="archive-project"][data-project-id="project-a"]').isDisabled());
 await runPage.evaluate(()=>{const value=JSON.stringify({'project-a':{name:'项目甲',path:'C:/fixture/A',archivedAtMs:1}});localStorage.setItem('hmcodex.projectArchives.v1',value);dispatchEvent(new StorageEvent('storage',{key:'hmcodex.projectArchives.v1',newValue:value}));});
-check('cross-window archive does not interrupt running task',await runPage.locator('textarea[name="prompt"]').isDisabled());
+check('cross-window archive does not interrupt running task',await runPage.locator('.composer-stop').isEnabled());
 await runPage.evaluate(()=>window.__supervisor.finishTask({ok:false,error:'fixture finished'}));
-await runPage.waitForFunction(()=>!document.querySelector('textarea[name="prompt"]').disabled);
+await runPage.waitForFunction(()=>document.querySelector('.composer-stop')?.disabled===true);
 await runPage.locator('textarea[name="prompt"]').fill('second');await runPage.locator('textarea[name="prompt"]').press('Enter');
 await runPage.waitForTimeout(300);
 check('archived project cannot start another task',await runPage.evaluate(()=>window.__supervisor.calls.filter(c=>c.cmd==='run_model_task').length===1));

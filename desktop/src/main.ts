@@ -6,6 +6,7 @@ import CheckCircle2 from 'lucide/dist/esm/icons/circle-check.mjs';
 import ChevronDown from 'lucide/dist/esm/icons/chevron-down.mjs';
 import ChevronRight from 'lucide/dist/esm/icons/chevron-right.mjs';
 import CircleAlert from 'lucide/dist/esm/icons/circle-alert.mjs';
+import Copy from 'lucide/dist/esm/icons/copy.mjs';
 import Cpu from 'lucide/dist/esm/icons/cpu.mjs';
 import Database from 'lucide/dist/esm/icons/database.mjs';
 import File from 'lucide/dist/esm/icons/file.mjs';
@@ -32,10 +33,15 @@ import UserRound from 'lucide/dist/esm/icons/user-round.mjs';
 import XCircle from 'lucide/dist/esm/icons/circle-x.mjs';
 import replaceElement from 'lucide/dist/esm/replaceElement.mjs';
 import { VERIFICATION_FAILURE_REASON, isConversationTimelineItem } from './domain/timeline-visibility';
+import {
+  mergeChronologicalHistoryEvents,
+  planHistoryToolRequestSuppression,
+  unwrapHistoryEventPayload,
+  verificationEventDedupKey
+} from './domain/history-replay';
 import { buildTestVerificationFailure, planFailureMessage } from './domain/plan-failure';
 import { decisionsForRun, hasRouteDecisionRecord, isBlockedRouteSelection, migrateLegacyPinnedModel, routeFailureNotice, routeFailureThread, createPinNoticeSession, storePinMigrationNotice, threadRuntimeRunId, type RouteFailureNotice } from './domain/routing-settings';
 import { TASK_COMPOSER_MODEL_STORAGE_KEY, composerChoiceBindsSession, readTaskComposerModels, resolveTaskComposerModel } from './domain/task-composer-model';
-import { requirementsSummary } from './domain/task-requirements';
 import { DEFAULT_CONTEXT_LIMIT_TOKENS, MAX_CONTEXT_LIMIT_TOKENS, MIN_CONTEXT_LIMIT_TOKENS, parseContextLimitTokens, resolveContextLimitTokens } from './domain/model-context-limits';
 import './styles.css';
 import { removeDeletedRunTimeline } from './domain/projection-status';
@@ -48,7 +54,6 @@ import {
   approvalCellDetailsHtml,
   approvalStateFromResolved,
   cellExecTimelineHtml,
-  cellsSettingsPanelHtml,
   defaultDesktopCellsSettings,
   isApprovalStatusList,
   isPastApprovalList,
@@ -61,9 +66,8 @@ import {
 } from './domain/windows-desktop-cells';
 import { effectiveLeaseNetworkTargets, networkAccessSummary, parseNetworkTargetsText } from './domain/network-targets';
 import { resolveRuntimeResultIdentity } from './domain/runtime-result-identity';
-import { sidebarProjectIdForCwd, sidebarProjectIdForThread } from './domain/project-sidebar';
+import { resolveDefaultNewTaskProjectId, sidebarProjectIdForCwd, sidebarProjectIdForThread } from './domain/project-sidebar';
 import { deduplicateWorkspaceRoots, dropEphemeralProjectBookmarks, isEphemeralWorkspaceRoot, mainCheckoutForTaskWorktree, mergeProjectBookmarksByWorkspaceRoot, pruneAutoPollutedBookmarks, remapProjectArchiveIds, sameProjectWorkspace, sameWorkspaceRoot, workspaceRootForDisplay, workspaceThreadOptions } from './domain/workspace';
-import { reconciledContextsForTask } from './domain/role-activity';
 import { isUncertainSideEffectFailure, threadRecoveryBlock } from './domain/thread-recovery';
 import {
   TOOL_ACTION_LABELS,
@@ -76,6 +80,7 @@ import {
   outputTailForToolEvent,
   pathForToolEvent,
   sameTimelineRenderEntry,
+  toolOutcomeClassForEvent,
   toolStepOutputMeta,
   toolStepTargetBadge,
   type TimelineRenderEntry
@@ -86,16 +91,17 @@ import { appendValidatedImages, DEFAULT_IMAGE_ONLY_PROMPT, extractClipboardFiles
 import { DesktopNoticePolicy, deliverDesktopNotice, desktopNoticeActivation, type DesktopNotice } from './domain/desktop-notifications';
 import { approvalFailureHint } from './domain/approval-failure';
 import type { HarnessReadModel, ModelConfig, ApprovalReadModel, CellExecRow,
-  ProcessVerificationReadModel, NetworkTargetOption, RunState, RuntimeContextSidecarStatus, RuntimeRecoveryResponse, RuntimeRemoteRecoveryStatus, RuntimeDecisionNode, RuntimeDecisionOption, RuntimeExecutionRecord, RuntimePluginGovernanceRecord, RuntimePluginVersionLifecycleSnapshot, RuntimePluginVersionSummary, RuntimeTaskOptions, SubAgentReadModel, TimelineItem, WorkspaceEntry, RuntimeDreamMaintenanceStatus } from './domain/models';
+  ProcessVerificationReadModel, NetworkTargetOption, RunState, RuntimeContextSidecarStatus, RuntimeRecoveryResponse, RuntimeRemoteRecoveryStatus, RuntimeDecisionNode, RuntimeDecisionOption, RuntimeExecutionRecord, RuntimePluginGovernanceRecord, RuntimePluginVersionLifecycleSnapshot, RuntimePluginVersionSummary, RuntimeTaskOptions, TimelineItem, WorkspaceEntry, RuntimeDreamMaintenanceStatus } from './domain/models';
 import {
   appendTimelineItem,
-  applyRuntimeSubAgentEvent,
   beginRun,
   cancelPendingApprovals,
   clearWorkspace,
   completeAllStreamingThinking,
   completeStreamingResponses,
   streamingResponseItemId,
+  streamingThinkingItemId,
+  type StreamingScope,
   expireRequestedApprovals,
   createInitialReadModel,
   isGenericTaskTitle,
@@ -165,14 +171,64 @@ let transcriptStick = true;
 let transcriptScrollTop = 0;
 let contextScrollTop = 0;
 let navigationRailScrollTop = 0;
-const transcriptBottomTolerance = 1;
+const transcriptBottomTolerance = 4;
 const transcriptRestores = new WeakMap<HTMLElement, number>();
 let transcriptInputVersion = 0;
-const pauseTranscriptFollow = (transcript: HTMLElement): void => {
+let transcriptFollowFrame: number | undefined;
+type TranscriptStickTraceEntry = {
+  ts: number;
+  reason: string;
+  stick: boolean;
+  distanceFromBottom: number;
+  inNested?: boolean;
+  deltaY?: number;
+  key?: string;
+};
+const TRANSCRIPT_TRACE_LIMIT = 30;
+const transcriptStickTrace: TranscriptStickTraceEntry[] = [];
+const transcriptDistanceFromBottom = (transcript: HTMLElement): number =>
+  transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight;
+const recordTranscriptStickTrace = (
+  reason: string,
+  transcript: HTMLElement | null | undefined,
+  extra?: { inNested?: boolean; deltaY?: number; key?: string }
+): void => {
+  transcriptStickTrace.push({
+    ts: Date.now(),
+    reason,
+    stick: transcriptStick,
+    distanceFromBottom: transcript ? Math.round(transcriptDistanceFromBottom(transcript) * 10) / 10 : -1,
+    ...extra
+  });
+  if (transcriptStickTrace.length > TRANSCRIPT_TRACE_LIMIT) {
+    transcriptStickTrace.splice(0, transcriptStickTrace.length - TRANSCRIPT_TRACE_LIMIT);
+  }
+};
+(globalThis as {
+  __ddaTranscriptTrace?: () => readonly TranscriptStickTraceEntry[];
+  __ddaTranscriptState?: () => { stick: boolean; scrollTop: number; trace: readonly TranscriptStickTraceEntry[] };
+}).__ddaTranscriptTrace = () => transcriptStickTrace.slice();
+(globalThis as {
+  __ddaTranscriptState?: () => { stick: boolean; scrollTop: number; trace: readonly TranscriptStickTraceEntry[] };
+}).__ddaTranscriptState = () => ({
+  stick: transcriptStick,
+  scrollTop: transcriptScrollTop,
+  trace: transcriptStickTrace.slice()
+});
+const pauseTranscriptFollow = (
+  transcript: HTMLElement,
+  reason = 'pause',
+  extra?: { inNested?: boolean; deltaY?: number; key?: string }
+): void => {
   transcriptInputVersion++;
   transcriptStick = false;
   transcriptScrollTop = transcript.scrollTop;
   transcriptRestores.delete(transcript);
+  if (transcriptFollowFrame !== undefined) {
+    cancelAnimationFrame(transcriptFollowFrame);
+    transcriptFollowFrame = undefined;
+  }
+  recordTranscriptStickTrace(reason, transcript, extra);
 };
 const nestedTranscriptScrollerSelector = [
   '.timeline-tool-group-list',
@@ -182,39 +238,86 @@ const nestedTranscriptScrollerSelector = [
 ].join(',');
 const transcriptScrollMax = (transcript: HTMLElement): number =>
   Math.max(0, transcript.scrollHeight - transcript.clientHeight);
+const wheelDeltaPixels = (event: WheelEvent, transcript: HTMLElement): number => {
+  if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) return event.deltaY * 16;
+  if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) return event.deltaY * transcript.clientHeight;
+  return event.deltaY;
+};
 document.addEventListener('wheel', event => {
   if (event.ctrlKey || event.deltaY === 0) return;
   const target = event.target instanceof Element ? event.target : null;
   const transcript = target?.closest<HTMLElement>('.transcript');
   if (!transcript || transcript.scrollHeight <= transcript.clientHeight) return;
 
-  if (event.deltaY < 0) pauseTranscriptFollow(transcript);
+  const delta = wheelDeltaPixels(event, transcript);
 
-  // Expanded tool groups and long detail blocks have their own scroll port.
-  // Once that port reaches an edge, keep the wheel gesture moving through the
-  // conversation instead of leaving the outer transcript apparently stuck.
+  // WebView scrolling does not consistently chain a nested overflow port to
+  // its parent. Keep outer transcript follow intact while the nested scroller
+  // still has room, and forward only the portion that crosses an inner edge.
   const nested = target?.closest<HTMLElement>(nestedTranscriptScrollerSelector);
-  if (!nested || nested.scrollHeight <= nested.clientHeight) return;
-  const atTop = nested.scrollTop <= transcriptBottomTolerance;
-  const atBottom = nested.scrollTop + nested.clientHeight >= nested.scrollHeight - transcriptBottomTolerance;
-  const crossesTop = event.deltaY < 0 && atTop;
-  const crossesBottom = event.deltaY > 0 && atBottom;
-  if (!crossesTop && !crossesBottom) return;
+  if (nested && nested !== transcript && nested.scrollHeight > nested.clientHeight) {
+    const atTop = nested.scrollTop <= transcriptBottomTolerance;
+    const atBottom = nested.scrollTop + nested.clientHeight >= nested.scrollHeight - transcriptBottomTolerance;
+    const crossesTop = delta < 0 && atTop;
+    const crossesBottom = delta > 0 && atBottom;
+    if (!crossesTop && !crossesBottom) return;
+    if (crossesTop) {
+      pauseTranscriptFollow(transcript, 'wheel-nested-top', { inNested: true, deltaY: delta });
+    }
+    const previousTop = transcript.scrollTop;
+    const nextTop = Math.min(transcriptScrollMax(transcript), Math.max(0, previousTop + delta));
+    if (crossesBottom && nextTop >= transcriptScrollMax(transcript) - transcriptBottomTolerance) {
+      transcriptStick = true;
+      recordTranscriptStickTrace('wheel-nested-bottom', transcript, { inNested: true, deltaY: delta });
+    }
+    if (nextTop === previousTop) return;
+    event.preventDefault();
+    transcript.scrollTop = nextTop;
+    return;
+  }
 
-  const previousTop = transcript.scrollTop;
-  const nextTop = Math.min(transcriptScrollMax(transcript), Math.max(0, previousTop + event.deltaY));
-  if (nextTop === previousTop) return;
-  event.preventDefault();
-  transcript.scrollTop = nextTop;
+  // Only pause auto-follow on an upward wheel gesture. Scrolling down while
+  // already pinned at the bottom emits no native scroll event and would
+  // otherwise strand transcriptStick as false.
+  if (delta < 0) {
+    pauseTranscriptFollow(transcript, 'wheel-up', { deltaY: delta });
+  } else if (transcriptDistanceFromBottom(transcript) <= transcriptBottomTolerance) {
+    transcriptStick = true;
+    recordTranscriptStickTrace('wheel-down-bottom', transcript, { deltaY: delta });
+  }
 }, { capture: true, passive: false });
+document.addEventListener('keydown', event => {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (!['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) return;
+  const target = event.target instanceof Element ? event.target : null;
+  if (target?.closest('input, textarea, [contenteditable="true"]')) return;
+  const transcript = target?.closest<HTMLElement>('.transcript');
+  if (!transcript || target?.closest(nestedTranscriptScrollerSelector)) return;
+  if (event.key === 'ArrowUp' || event.key === 'PageUp' || event.key === 'Home') {
+    pauseTranscriptFollow(transcript, 'keydown-up', { key: event.key });
+    return;
+  }
+  if (event.key === 'End') {
+    transcriptStick = true;
+    recordTranscriptStickTrace('keydown-end', transcript, { key: event.key });
+    followLiveTranscript();
+    return;
+  }
+  if (transcriptDistanceFromBottom(transcript) <= transcriptBottomTolerance) {
+    transcriptStick = true;
+    recordTranscriptStickTrace('keydown-down-bottom', transcript, { key: event.key });
+  }
+}, { capture: true });
 document.addEventListener('pointerdown', event => {
-  const transcript = event.target;
-  if (!(transcript instanceof HTMLElement) || !transcript.matches('.transcript') || event.button !== 0) return;
+  if (event.button !== 0) return;
+  const target = event.target instanceof Element ? event.target : null;
+  const transcript = target?.closest<HTMLElement>('.transcript');
+  if (!transcript) return;
   const contentRight = transcript.getBoundingClientRect().left + transcript.clientLeft + transcript.clientWidth;
-  if (event.clientX >= contentRight && transcript.scrollHeight > transcript.clientHeight) pauseTranscriptFollow(transcript);
+  if (event.clientX >= contentRight && transcript.scrollHeight > transcript.clientHeight) {
+    pauseTranscriptFollow(transcript, 'pointerdown-scrollbar');
+  }
 }, { capture: true, passive: true });
-const transcriptDistanceFromBottom = (transcript: HTMLElement): number =>
-  transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight;
 
 const restoreTranscriptScroll = (transcript: HTMLElement, top: number): void => {
   const previousTop = transcript.scrollTop;
@@ -232,6 +335,7 @@ interface HistoryView {
   hasMore: boolean;
   cursor?: string;
   error?: string;
+  events: RuntimeEvent[];
 }
 let historyView: HistoryView | undefined;
 let historyRenderSerial = 0;
@@ -333,12 +437,17 @@ document.addEventListener('scroll', (event) => {
   if (target.classList?.contains('transcript')) {
     transcriptScrollTop = target.scrollTop;
     // Native input can share the scroll event queued by a programmatic write.
-    // Only an event at the written offset acknowledges that restoration.
-    const restored = transcriptRestores.get(target) === transcriptScrollTop;
+    // Allow fractional-pixel HiDPI tolerance when acknowledging a restoration.
+    const expectedRestore = transcriptRestores.get(target);
+    const restored = expectedRestore !== undefined && Math.abs(expectedRestore - transcriptScrollTop) <= 1.5;
     transcriptRestores.delete(target);
     if (!restored) {
       transcriptInputVersion++;
+      const previousStick = transcriptStick;
       transcriptStick = transcriptDistanceFromBottom(target) <= transcriptBottomTolerance;
+      if (transcriptStick !== previousStick) {
+        recordTranscriptStickTrace(transcriptStick ? 'scroll-bottom' : 'scroll-away', target);
+      }
     }
   } else if (target.classList?.contains('context-panel')) {
     contextScrollTop = target.scrollTop;
@@ -366,7 +475,7 @@ const accessControls = createComputerAccessControls({
 });
 
 let model: HarnessReadModel = createInitialReadModel();
-let contextVisible = window.matchMedia('(min-width: 1121px)').matches;
+let contextVisible = false;
 let running = false;
 let taskStartLock = false;
 type QueuedFollowUp = { prompt: string; images: ComposerImageAttachment[]; displayBody?: string };
@@ -935,15 +1044,10 @@ const settingsSections = {
   archive: { title: '已归档', description: '查看和恢复本机归档的项目与会话。归档只在列表中隐藏，不删除配置或历史。', icon: 'archive' },
   accessibility: { title: '无障碍', description: '查看键盘、字体、对比度和减少动画支持状态。', icon: 'settings' },
   diagnostics: { title: '开发诊断', description: '查看支持包、错误恢复和诊断入口。', icon: 'gauge' },
-  cells: { title: '实验性代码 cell', description: '实验性：代码 cell（无 OS 沙箱）。任务进程是会话保持路径；新鲜健康检查仍只显示步骤 1–2。没有 OS 沙箱选项。', icon: 'square-terminal' },
 };
 type SettingsSection = keyof typeof settingsSections;
 let settingsSection: SettingsSection = 'model';
 let desktopCellsSettings = defaultDesktopCellsSettings();
-let desktopCellsSettingsLoaded = false;
-let desktopCellsSettingsLoading = false;
-let desktopCellsSettingsError = '';
-let desktopCellsSettingsPath = '';
 let settingsSearch = '';
 let settingsDraft: Record<string, string> | undefined;
 let catalogSession: CatalogSession = emptyCatalogSession();
@@ -955,6 +1059,7 @@ const loadTaskComposerModels = (): Record<string, string> => {
 let taskComposerModels = loadTaskComposerModels();
 let catalogLoaded = false;
 let catalogLoading = false;
+let catalogAttempted = false;
 let catalogSaving = false;
 let catalogPickerDialog: HTMLDialogElement | undefined;
 
@@ -976,6 +1081,7 @@ interface ProjectGroup {
 
 const PROJECTS_STORAGE_KEY = 'hmcodex.projects.v1';
 const LAST_PROJECT_STORAGE_KEY = 'hmcodex.lastProjectId';
+const LAST_NEW_TASK_PROJECT_STORAGE_KEY = 'hmcodex.lastNewTaskProjectId.v1';
 const PROJECT_ORDER_STORAGE_KEY = 'hmcodex.projectOrder.v1';
 const THREAD_ARCHIVE_STORAGE_KEY = 'hmcodex.threadArchives.v1';
 let threadArchiveNotice: { text: string; error?: boolean; undoId?: string; undoProjectId?: string } | undefined;
@@ -1078,7 +1184,7 @@ const rememberUnboundSessionThread = (session: TaskSession | undefined, threadId
 const syncProjectlessThreadsFromSessions = (): void => {
   for (const session of sessionController.sessions.values()) rememberUnboundSessionThread(session);
 };
-const loadProjectCatalogState = (): { catalog: ProjectBookmark[]; orderIds: string[]; lastId: string; changed: boolean; idRemap: Record<string, string> } => {
+const loadProjectCatalogState = (): { catalog: ProjectBookmark[]; orderIds: string[]; lastId: string; lastNewTaskId: string; changed: boolean; idRemap: Record<string, string> } => {
   let raw: ProjectBookmark[] = [];
   try {
     const value = JSON.parse(localStorage.getItem(PROJECTS_STORAGE_KEY) ?? '[]') as unknown;
@@ -1107,6 +1213,11 @@ const loadProjectCatalogState = (): { catalog: ProjectBookmark[]; orderIds: stri
   let lastId = localStorage.getItem(LAST_PROJECT_STORAGE_KEY) ?? '';
   if (lastId) lastId = remap(lastId);
   if (lastId && !bookmarks.some((project) => project.id === lastId)) lastId = '';
+  let lastNewTaskId = localStorage.getItem(LAST_NEW_TASK_PROJECT_STORAGE_KEY) ?? '';
+  if (lastNewTaskId && lastNewTaskId !== PROJECTLESS_ID) {
+    lastNewTaskId = remap(lastNewTaskId);
+    if (!bookmarks.some((project) => project.id === lastNewTaskId)) lastNewTaskId = PROJECTLESS_ID;
+  }
   const changed = dropped.removedIds.length > 0 || bookmarks.length !== raw.length || Object.keys(idRemap).length > 0
     || bookmarks.some((project, index) => {
       const before = raw[index];
@@ -1115,17 +1226,21 @@ const loadProjectCatalogState = (): { catalog: ProjectBookmark[]; orderIds: stri
         || JSON.stringify(before.paths ?? []) !== JSON.stringify(project.paths)
         || Number(before.lastUsedAtMs) !== Number(project.lastUsedAtMs);
     });
-  return { catalog: bookmarks as ProjectBookmark[], orderIds, lastId, changed, idRemap };
+  return { catalog: bookmarks as ProjectBookmark[], orderIds, lastId, lastNewTaskId, changed, idRemap };
 };
 const initialProjectCatalogState = loadProjectCatalogState();
 let projectCatalog: ProjectBookmark[] = initialProjectCatalogState.catalog;
 const projectOrderIds: string[] = initialProjectCatalogState.orderIds;
 let lastProjectId = initialProjectCatalogState.lastId;
+let lastNewTaskProjectId = initialProjectCatalogState.lastNewTaskId;
 if (initialProjectCatalogState.changed) {
   try { localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(projectCatalog)); } catch { /* storage may be unavailable */ }
   try { localStorage.setItem(PROJECT_ORDER_STORAGE_KEY, JSON.stringify(projectOrderIds)); } catch { /* storage may be unavailable */ }
   if (lastProjectId) {
     try { localStorage.setItem(LAST_PROJECT_STORAGE_KEY, lastProjectId); } catch { /* storage may be unavailable */ }
+  }
+  if (lastNewTaskProjectId) {
+    try { localStorage.setItem(LAST_NEW_TASK_PROJECT_STORAGE_KEY, lastNewTaskProjectId); } catch { /* storage may be unavailable */ }
   }
 }
 {
@@ -1147,6 +1262,19 @@ let projectEditDialog: { projectId: string; draftName: string; paths: string[]; 
 let projectsSectionCollapsed = localStorage.getItem('hmcodex.projectsSectionCollapsed') === 'true';
 const expandedProjectIds = new Set<string>([lastProjectId, PROJECTLESS_ID].filter(Boolean));
 const collapsedProjectIds = new Set<string>();
+const persistLastNewTaskProjectId = (id: string): void => {
+  lastNewTaskProjectId = id;
+  try {
+    if (id) localStorage.setItem(LAST_NEW_TASK_PROJECT_STORAGE_KEY, id);
+    else localStorage.removeItem(LAST_NEW_TASK_PROJECT_STORAGE_KEY);
+  } catch { /* storage may be unavailable */ }
+};
+const defaultNewTaskProjectId = (): string => resolveDefaultNewTaskProjectId({
+  lastNewTaskProjectId,
+  lastProjectId,
+  savedProjectIds: new Set(projectCatalog.map((project) => project.id)),
+  isArchived: isProjectArchived,
+});
 
 const projectIdForPath = (path: string): string => {
   const withoutDevicePrefix = path.trim().replaceAll('\\', '/').replace(/^\/\/\?\/UNC\//iu, '//').replace(/^\/\/\?\//u, '');
@@ -1278,11 +1406,15 @@ const currentProjectName = (): string => {
 const renderProjectPicker = (): string => {
   if (!projectPickerVisible) return '';
   const groups = projectGroups();
-  const preferred = projectCatalog.find((project) => project.id === lastProjectId && !isProjectArchived(project.id));
+  const defaultId = defaultNewTaskProjectId();
+  const preferred = defaultId !== PROJECTLESS_ID
+    ? projectCatalog.find((project) => project.id === defaultId && !isProjectArchived(project.id))
+    : undefined;
+  const lastWasProjectless = lastNewTaskProjectId === PROJECTLESS_ID;
   return `<div class="project-picker-backdrop" role="presentation">
     <section class="project-picker-card" role="dialog" aria-modal="true" aria-labelledby="project-picker-title">
       <header class="project-picker-header">
-        <div><span class="eyebrow">${projectPickerMode === 'new-task' ? '新建会话' : '打开历史会话'}</span><h2 id="project-picker-title">选择项目</h2><p>${projectPickerMode === 'new-task' ? '会话会归入所选项目。每次新建都会先选择项目。' : '先切换到会话所属目录，再打开历史记录。'}</p></div>
+        <div><span class="eyebrow">${projectPickerMode === 'new-task' ? '新建会话' : '打开历史会话'}</span><h2 id="project-picker-title">选择项目</h2><p>${projectPickerMode === 'new-task' ? '会话会归入所选项目。下次新建任务会默认沿用本次选择。' : '先切换到会话所属目录，再打开历史记录。'}</p></div>
         <button class="icon-button" type="button" data-action="close-project-picker" aria-label="关闭"><i data-lucide="x-circle"></i></button>
       </header>
       <div class="project-picker-body">
@@ -1291,7 +1423,7 @@ const renderProjectPicker = (): string => {
         <div class="project-picker-list">
           ${groups.filter((group) => !group.discovered && group.id !== PROJECTLESS_ID && group.id !== preferred?.id).map((group) => `<button class="project-picker-option" type="button" data-action="select-new-task-project" data-project-id="${escapeHtml(group.id)}"><i data-lucide="folder"></i><span><strong>${escapeHtml(group.name)}</strong><small>${escapeHtml(group.path ?? '')}</small></span><span class="project-picker-count">${group.threads.length} 个会话</span></button>`).join('') || (!preferred ? '<div class="project-empty">还没有保存的项目</div>' : '')}
           <button class="project-picker-option project-picker-add" type="button" data-action="add-project"><i data-lucide="plus"></i><span><strong>添加项目</strong><small>选择一个目录并保存到项目列表</small></span></button>
-          <button class="project-picker-option project-picker-none" type="button" data-action="select-new-task-project" data-project-id="${PROJECTLESS_ID}"><i data-lucide="circle-alert"></i><span><strong>不选择项目</strong><small>创建未绑定项目的会话</small></span></button>
+          <button class="project-picker-option project-picker-none${lastWasProjectless ? ' project-picker-last-used' : ''}" type="button" data-action="select-new-task-project" data-project-id="${PROJECTLESS_ID}"><i data-lucide="circle-alert"></i><span><strong>不选择项目</strong><small>创建未绑定项目的会话</small></span>${lastWasProjectless ? '<em>上次使用</em>' : ''}</button>
         </div>
       </div>
       ${projectPickerBusy ? '<div class="project-picker-busy" role="status">正在切换项目…</div>' : ''}
@@ -1377,10 +1509,7 @@ const syncSettingsView = (): void => {
       grid.hidden = ![...grid.children].some((field) => !(field as HTMLElement).hidden);
     });
     panel.hidden = query ? fieldMatches === 0 : section !== settingsSection;
-    if (section === 'cells' && !panel.hidden && !desktopCellsSettingsLoaded && !desktopCellsSettingsLoading) {
-      void loadDesktopCellsSettings();
-    }
-    if (section === 'model' && !panel.hidden && !catalogLoaded && !catalogLoading) {
+    if (section === 'model' && !panel.hidden && !catalogLoaded && !catalogLoading && !catalogAttempted) {
       void loadProviderCatalog();
     }
     if (!panel.hidden) matches++;
@@ -1402,39 +1531,13 @@ const syncSettingsView = (): void => {
 };
 
 
-const loadDesktopCellsSettings = async (): Promise<void> => {
-  if (desktopCellsSettingsLoading || desktopCellsSettingsLoaded) return;
-  desktopCellsSettingsLoading = true;
-  desktopCellsSettingsError = '';
-  render();
-  try {
-    const response = await desktopBridge.desktopSettings();
-    desktopCellsSettings = response
-      ? { experimentalCodeCells: response.experimentalCodeCells === true }
-      : defaultDesktopCellsSettings();
-    desktopCellsSettingsPath = response?.settingsPath ?? '';
-    desktopCellsSettingsLoaded = true;
-  } catch (error) {
-    desktopCellsSettingsError = compactError(error);
-  } finally {
-    desktopCellsSettingsLoading = false;
-    render();
-  }
-};
-
 const saveDesktopCellsSettings = async (experimentalCodeCells: boolean): Promise<void> => {
-  desktopCellsSettingsLoading = true;
-  desktopCellsSettingsError = '';
-  render();
   try {
     const response = await desktopBridge.saveDesktopSettings(experimentalCodeCells);
     desktopCellsSettings = { experimentalCodeCells: response.experimentalCodeCells === true };
-    desktopCellsSettingsPath = response.settingsPath;
-    desktopCellsSettingsLoaded = true;
-  } catch (error) {
-    desktopCellsSettingsError = compactError(error);
+  } catch {
+    // Experimental code cells retired in Phase 6.
   } finally {
-    desktopCellsSettingsLoading = false;
     render();
   }
 };
@@ -1798,6 +1901,7 @@ async function loadProviderCatalog(): Promise<void> {
   } catch (error) {
     catalogSession = { ...catalogSession, notice: compactError(error), noticeTone: 'error' };
   } finally {
+    catalogAttempted = true;
     catalogLoading = false;
     render();
     syncComposerModelPicker();
@@ -1868,14 +1972,7 @@ const renderSettingsModal = (): string => {
             ? `<div class="settings-message settings-message-error" role="alert">${escapeHtml(settingsError)}</div><button class="secondary-button" data-action="open-settings">重试读取</button>`
             : '<div class="settings-loading"><i data-lucide="loader-circle" class="spin"></i><span>正在读取模型配置…</span></div>'
           : `<form class="settings-form" data-form="model-settings" novalidate>
-              <div class="settings-panels">\r\n              ${cellsSettingsPanelHtml({
-                settings: desktopCellsSettings,
-                fresh: model.runtime.cellsAvailability,
-                live: model.cellsSession,
-                loading: desktopCellsSettingsLoading,
-                error: desktopCellsSettingsError,
-                settingsPath: desktopCellsSettingsPath || undefined
-              })}\r\n              ${renderSettingsReadOnlyPanel('connection')}\r\n              ${renderSettingsReadOnlyPanel('workspace')}\r\n              ${renderSettingsReadOnlyPanel('plugins')}\r\n              ${renderSettingsReadOnlyPanel('memory')}\r\n              ${renderSettingsReadOnlyPanel('storage')}\r\n              ${renderSettingsReadOnlyPanel('accessibility')}\r\n              ${renderSettingsReadOnlyPanel('diagnostics')}
+              <div class="settings-panels">\r\n              ${renderSettingsReadOnlyPanel('connection')}\r\n              ${renderSettingsReadOnlyPanel('workspace')}\r\n              ${renderSettingsReadOnlyPanel('plugins')}\r\n              ${renderSettingsReadOnlyPanel('memory')}\r\n              ${renderSettingsReadOnlyPanel('storage')}\r\n              ${renderSettingsReadOnlyPanel('accessibility')}\r\n              ${renderSettingsReadOnlyPanel('diagnostics')}
               ${renderRoutingSettingsPanel()}
               <section class="settings-group" id="settings-panel-model" data-settings-panel="model" aria-label="模型配置">
               <h3>模型连接</h3><div class="settings-card">
@@ -1903,6 +2000,14 @@ const renderSettingsModal = (): string => {
                   <label class="settings-field"><span>Jev API Key 环境变量</span><input name="decisionApiKeyEnv" value="${escapeHtml(decision.apiKeyEnv ?? 'JEV_API_KEY')}" required maxlength="120" spellcheck="false"></label>
                   <label class="settings-field"><span>请求超时（毫秒）</span><input name="decisionTimeoutMs" type="number" min="100" max="10000" step="100" value="${escapeHtml(String(decision.timeoutMs ?? 1200))}"></label>
                 </div>
+                <div class="settings-divider"></div>
+                <div class="settings-field-heading"><strong>主模型不可用时降级到 Google（OpenCode Go）</strong><small>主决策模型超时、网络不可用、返回错误或响应不可用时使用，不会重放工具动作。</small></div>
+                <div class="settings-grid">
+                  <label class="settings-field"><span>启用不可用降级</span><select name="decisionFallbackEnabled"><option value="true" ${decision.fallback?.enabled !== false ? 'selected' : ''}>启用</option><option value="false" ${decision.fallback?.enabled === false ? 'selected' : ''}>停用</option></select></label>
+                  <label class="settings-field"><span>降级模型</span><input name="decisionFallbackModel" value="${escapeHtml(decision.fallback?.model ?? 'gemini-decision-1')}" required maxlength="200" spellcheck="false"></label>
+                </div>
+                <label class="settings-field"><span>降级 Endpoint（含端口）</span><input name="decisionFallbackEndpoint" value="${escapeHtml(decision.fallback?.endpoint ?? 'https://opencode.ai/zen/go/v1/systemone')}" required maxlength="2000" spellcheck="false"></label>
+                <label class="settings-field"><span>降级 API Key 环境变量</span><input name="decisionFallbackApiKeyEnv" value="${escapeHtml(decision.fallback?.apiKeyEnv ?? 'OPENCODE_GO_API_KEY')}" required maxlength="120" spellcheck="false"></label>
                 </div><p class="settings-hint">Endpoint 支持域名、IP 和自定义端口。API Key 只从环境变量读取，不会写入配置文件。</p></section>
               <section class="settings-group" id="settings-panel-personalization" data-settings-panel="personalization" data-role="custom-instructions" aria-label="个性化">
                 <h3>自定义指令</h3>
@@ -1951,6 +2056,7 @@ const openSettings = async (): Promise<void> => {
   catalogSession = emptyCatalogSession();
   catalogLoaded = false;
   catalogLoading = false;
+  catalogAttempted = false;
   catalogSaving = false;
   removeCatalogPickerDialog();
   settingsConfig = undefined;
@@ -2157,6 +2263,8 @@ const reasonDisplayLabel = (value: unknown): string => {
     BROWSER_NAVIGATION_TIMEOUT: '页面在时限内没有加载完。可以稍后重试，或改用网络请求读取同一个地址。',
     BROWSER_NAVIGATION_FAILED: '页面没有打开，网络连接失败。请检查本机网络后重试，或改用网络请求读取同一个地址。',
     BROWSER_URL_INVALID: '页面地址不是合法的 http(s) 链接。请换一个完整网址。',
+    HARNESS_EVENT_TOO_LARGE: '单条运行时事件载荷超出存储上限（128 KiB）',
+    MODEL_TRANSPORT: '模型连接中途中断，重试后仍未恢复，请稍后重试。',
     BROWSER_TARGET_FORBIDDEN: '这个地址不能用浏览器打开。请换一个公网 http(s) 页面，或改用网络请求。',
     BROWSER_WORKER_UNAVAILABLE: '浏览器进程没有启动。请重试；若仍失败，在 dda 的 runtime 目录执行 npx playwright install chromium。',
     BROWSER_ALLOWLIST_INVALID: '还没有可用的网站许可，浏览器没有启动。',
@@ -2164,6 +2272,7 @@ const reasonDisplayLabel = (value: unknown): string => {
     TOOL_HANDLER_FAILED: '工具没有完成，具体原因没有留下来。',
     RECOVERY_LINEAGE_INVALID: '恢复记录缺失或不一致，已阻止自动续跑。请先核对上次操作结果。',
     SIDE_EFFECT_OUTCOME_UNCERTAIN: '上次操作在中途中断，那条命令不会重放。任务会从当前文件继续做完。',
+    VERIFICATION_SERVICE_UNAVAILABLE: '执行证据已保留，验证服务恢复后只重新验收。',
     CLARIFICATION_EXPIRED: '还没有收到补充说明，任务已停止，没有替你猜。',
     CLARIFICATION_NO_LIVE_USER: '当前没有可以回答问题的界面，任务已停止。',
     CLARIFICATION_CANCELLED: '补充说明已取消。',
@@ -2212,20 +2321,6 @@ const timelineIcon = (item: TimelineItem): string => {
   if (item.kind === 'ERROR') return 'circle-alert';
   if (item.kind === 'STATUS') return item.status === 'ERROR' ? 'x-circle' : item.status === 'COMPLETE' ? 'check-circle-2' : 'loader-circle';
   return 'bot';
-};
-
-const subAgentStateLabel = (state: SubAgentReadModel['state']): string => {
-  const labels: Record<SubAgentReadModel['state'], string> = {
-    STARTING: '等待调用',
-    RUNNING: '运行中',
-    WAITING: '等待中',
-    SKIPPED: '未调用',
-    CLOSED: '已关闭',
-    SUCCEEDED: '已完成',
-    FAILED: '失败',
-    CANCELLED: '已取消'
-  };
-  return labels[state] ?? statusDisplayLabel(state);
 };
 
 const executionStateLabel = (state: string): string => ({
@@ -2341,12 +2436,18 @@ const experiencePlacement = (memory: { key?: string; kind?: string; statement?: 
   const key = memory.key ?? '';
   const statement = memory.statement ?? '';
   const kind = (memory.kind ?? '').toUpperCase();
+  if (key.startsWith('workflow:skip:')) return 'skip';
+  if (/^pitfall:terminal:(?!(?:EXTERNAL_EVIDENCE_MISSING|ROLE_BINDING_BLOCKED)\b)/.test(key)
+    || /曾因\s+(?!(?:EXTERNAL_EVIDENCE_MISSING|ROLE_BINDING_BLOCKED)\b)[A-Z][A-Z0-9_]+\s+未完成/u.test(statement)) return 'skip';
   if (/\.codex-tmp/i.test(key) || /\.codex-tmp/i.test(statement)) return 'skip';
   if (kind === 'SKILL' || /^(?:workflow:cmd:|workflow:skip:|workflow:timeout:|project:files:)/.test(key) || /^(?:项目命令经验|本轮经验|构建时限经验|项目改动经验)/.test(statement)) return 'skill';
   return 'memory';
 };
 const reviewableExperiences = (): DisplayMemory[] => experienceMemories().filter((memory) => experiencePlacement(memory) !== 'skip');
-const experienceInEffect = (memory: DisplayMemory): boolean => experiencePlacement(memory) !== 'skip' && ['PROPOSED', 'VERIFIED', 'ACTIVE'].includes(memory.status);
+const experienceInEffect = (memory: DisplayMemory): boolean =>
+  (memory.kind ?? '').toUpperCase() !== 'TASK_OUTCOME'
+  && experiencePlacement(memory) !== 'skip'
+  && ['PROPOSED', 'VERIFIED', 'ACTIVE'].includes(memory.status);
 const pendingExperienceCount = (): number => 0;
 const skillProjectName = (memory: { workspacePath?: string }): string => {
   const path = memory.workspacePath?.trim();
@@ -2581,42 +2682,6 @@ const renderDecisionTrace = (source: readonly RuntimeDecisionNode[] = model.deci
 };
 
 
-const renderCouncilPanel = (): string => {
-  const all = model.decisions ?? [];
-  const council = all.filter((node) => {
-    const type = String(node.decisionType ?? '').toUpperCase();
-    const role = String(node.role ?? '').toUpperCase();
-    return role === 'COUNCIL'
-      || type === 'REVIEW_PLAN'
-      || type.startsWith('COUNCIL_')
-      || ['PROPOSAL', 'CRITIQUE', 'JUDGE', 'PROBE'].some((term) => type.includes(term));
-  }).slice().sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0)).slice(0, 8);
-  const byType = (term: string) => council.filter((node) => String(node.decisionType ?? '').toUpperCase().includes(term));
-  const proposals = byType('PROPOSAL');
-  const critiques = byType('CRITIQUE');
-  const judges = council.filter((node) => {
-    const type = String(node.decisionType ?? '').toUpperCase();
-    return type === 'REVIEW_PLAN' || type.includes('JUDGE') || (String(node.role ?? '').toUpperCase() === 'COUNCIL' && !type.includes('PROBE') && !type.includes('PROPOSAL') && !type.includes('CRITIQUE'));
-  });
-  const probes = byType('PROBE');
-  const ranking = (node: RuntimeDecisionNode): string => {
-    const options = node.options ?? [];
-    if (!options.length) return '<div class="empty-note">暂无候选排序</div>';
-    return `<div class="council-ranking" aria-label="候选排序">${options.map((option, index) => {
-      const selected = option.optionId === node.selectedOptionId;
-      const reason = option.rejectionReasonCodes.length ? ` · ${option.rejectionReasonCodes.map(reasonDisplayLabel).join('、')}` : '';
-      return `<div class="runtime-line" data-council-ranking="${escapeHtml(option.optionId)}"><i data-lucide="${selected ? 'circle-check' : 'list-ordered'}"></i><span>${index + 1}. ${escapeHtml(decisionOptionDisplayLabel(option.optionId))} · ${selected ? '已采用' : '未执行'}${option.actionKind ? ` · ${escapeHtml(toolDisplayLabel(option.actionKind))}` : ''}${escapeHtml(reason)}</span></div>`;
-    }).join('')}</div>`;
-  };
-  const section = (label: string, items: RuntimeDecisionNode[], empty: string, extra?: (node: RuntimeDecisionNode) => string): string => {
-    const display = ({ Proposal: '候选方案', Critique: '审阅意见', Judge: '候选比较', Probe: '探查' } as Record<string, string>)[label] ?? label;
-    return items.length === 0
-      ? `<div class="council-column"><strong>${display}</strong><span class="empty-note">${empty}</span></div>`
-      : `<div class="council-column"><strong>${display}</strong>${items.map((node) => `<div class="council-item" data-council-kind="${label}"><span>${escapeHtml(readableDecision(node.decisionType))}</span><small>${escapeHtml(decisionStatusLabel(node))}${node.selectedOptionId ? ` · 已采用：${escapeHtml(decisionOptionDisplayLabel(node.selectedOptionId))}` : ''}${node.reasonCodes?.length ? ` · ${escapeHtml(node.reasonCodes.map(reasonDisplayLabel).join('、'))}` : ''}</small>${extra ? extra(node) : ''}</div>`).join('')}</div>`;
-  };
-  return `<section class="context-section council-section" aria-label="多候选审议"><div class="section-heading"><div><span class="section-kicker">多候选审议</span><h3>多候选审议</h3></div><span class="context-count">${council.length} 条审议记录</span></div>${panelPurpose('当任务需要比较多个方案时，这里展示方案、审阅意见和选择结果。各阶段没有记录时会明确标注。')}<div class="council-grid">${section('Proposal', proposals, '暂无独立候选方案记录')}${section('Critique', critiques, '暂无结构化审阅记录')}${section('Judge', judges, '暂无候选比较记录', ranking)}${section('Probe', probes, '暂无探查记录')}</div><div class="runtime-line"><i data-lucide="shield-check"></i><span>这里只展示已记录的审议过程。未提供的信息会标为暂无记录。</span></div></section>`;
-};
-
 // A process score always names the channel it came from, so the panel can show
 // why a verdict abstained (missing probability evidence, unbound provider, ...).
 const processSourceLabels: Record<string, string> = {
@@ -2638,7 +2703,8 @@ const appendVerificationChecks = (current: HarnessReadModel, checks: unknown, ru
     const evidence = Array.isArray(check.evidence) ? check.evidence.filter((ref): ref is string => typeof ref === 'string') : [];
     const message = typeof check.message === 'string' ? check.message : '未提供检查说明';
     const verificationReason = check.id === 'external-evidence' ? 'EXTERNAL_EVIDENCE_MISSING'
-      : check.id === 'jev-behavior-judge' ? message : undefined;
+      : check.id === 'source-coverage' ? 'SOURCE_COVERAGE_INCOMPLETE'
+        : check.id === 'jev-behavior-judge' ? message : undefined;
     const reasonCopy = verificationReason && Object.hasOwn(verificationFailureCopy, verificationReason)
       ? verificationFailureCopy[verificationReason] : undefined;
     next = appendTimelineItem(next, {
@@ -3046,9 +3112,9 @@ const renderSupportBundle = (): string => {
       <div class="runtime-line"><i data-lucide="terminal-square"></i><span>${escapeHtml(bundle.exportInvocation)}</span></div>
       <div class="decision-edge-list">${counts.map((line) => `<div class="runtime-line"><i data-lucide="file"></i><span>${escapeHtml(line)}</span></div>`).join('')}</div>
 `)}
-      ${egress === undefined ? '' : `<div class="runtime-line" data-model-egress="total"><i data-lucide="list-tree"></i><span>模型请求 ${egress.recordCount} 条 · 调用 ${egress.totals.calls} · 失败 ${egress.totals.failures} · 预估成本 ${egress.totals.expectedCost ?? '未知'}（已知 ${egress.totals.expectedCostKnown}/${egress.totals.calls}） · 实际成本 ${egress.totals.actualCost ?? '未知'}（已知 ${egress.totals.actualCostKnown}/${egress.totals.calls}）</span></div>
+      ${egress === undefined ? '' : `<div class="runtime-line" data-model-egress="total"><i data-lucide="list-tree"></i><span>模型请求 ${escapeHtml(egress.recordCount)} 条 · 调用 ${escapeHtml(egress.totals.calls)} · 失败 ${escapeHtml(egress.totals.failures)} · 预估成本 ${escapeHtml(egress.totals.expectedCost ?? '未知')}（已知 ${escapeHtml(egress.totals.expectedCostKnown)}/${escapeHtml(egress.totals.calls)}） · 实际成本 ${escapeHtml(egress.totals.actualCost ?? '未知')}（已知 ${escapeHtml(egress.totals.actualCostKnown)}/${escapeHtml(egress.totals.calls)}）</span></div>
       <div class="decision-edge-list">${egressCandidates.map((line) => `<div class="runtime-line" data-model-egress="candidate"><i data-lucide="file"></i><span>${escapeHtml(line)}</span></div>`).join('')}</div>`}
-      ${usage === undefined ? '' : `<div class="runtime-line" data-model-cache="summary"><i data-lucide="database"></i><span>提示缓存命中率 ${cacheRate} · 统计覆盖 ${cacheCoverage} · 输入 ${usage.inputTokens} 个令牌 · 命中 ${cachedTokens} · 未命中 ${uncachedTokens}</span></div>`}
+      ${usage === undefined ? '' : `<div class="runtime-line" data-model-cache="summary"><i data-lucide="database"></i><span>提示缓存命中率 ${escapeHtml(cacheRate)} · 统计覆盖 ${escapeHtml(cacheCoverage)} · 输入 ${escapeHtml(usage.inputTokens)} 个令牌 · 命中 ${escapeHtml(cachedTokens)} · 未命中 ${escapeHtml(uncachedTokens)}</span></div>`}
     </section>`;
 };
 
@@ -3225,13 +3291,6 @@ const renderGovernance = (scope: 'memory' | 'maintenance'): string => {
   </section>`;
 };
 
-const subAgentIcon = (state: SubAgentReadModel['state']): string => {
-  if (state === 'SUCCEEDED') return 'check-circle-2';
-  if (state === 'FAILED' || state === 'CANCELLED') return 'circle-x';
-  if (state === 'WAITING' || state === 'SKIPPED' || state === 'CLOSED') return 'clock';
-  return state === 'RUNNING' ? 'loader-circle' : 'bot';
-};
-
 const renderEvidencePanel = (): string => {
   const items = model.timeline.filter((item) => item.evidenceKind === 'terminal' && item.commandText).slice(-6);
   if (items.length === 0) return '';
@@ -3272,7 +3331,7 @@ const renderRoutingSettingsPanel = (): string => {
       <div class="settings-field settings-field-readonly"><span>全局默认模型</span><output>${escapeHtml(settingsConfig?.model ?? model.runtime.model?.model ?? '未读取')}（在「角色与模型」中修改；任务里另选的模型只属于该任务）</output></div>
       <div class="settings-field settings-field-readonly" data-routing-metric="cache"><span>累计缓存命中率（全部任务）</span><output>${escapeHtml(cacheRate)}</output></div>
       <div class="settings-field settings-field-readonly" data-routing-metric="cost"><span>累计预估成本（全部任务）</span><output>${escapeHtml(String(cost))}</output></div>
-      ${Object.entries(egress?.byPhase ?? {}).map(([phase, bucket]) => `<div class="settings-field settings-field-readonly" data-routing-phase="${escapeHtml(phase)}"><span>${escapeHtml(phaseDisplayLabel(phase))}（累计）</span><output>调用 ${bucket.calls} 次 · 失败 ${bucket.failures} 次 · 预估成本 ${bucket.expectedCost ?? '未知'}</output></div>`).join('')}
+      ${Object.entries(egress?.byPhase ?? {}).map(([phase, bucket]) => `<div class="settings-field settings-field-readonly" data-routing-phase="${escapeHtml(phase)}"><span>${escapeHtml(phaseDisplayLabel(phase))}（累计）</span><output>调用 ${escapeHtml(bucket.calls)} 次 · 失败 ${escapeHtml(bucket.failures)} 次 · 预估成本 ${escapeHtml(bucket.expectedCost ?? '未知')}</output></div>`).join('')}
     </div>
     ${recentRunIds.length === 0 ? '' : `<div class="settings-card routing-run-list">${recentRunIds.map((runId) => `<button type="button" class="secondary-button ${runId === selectedRunId ? 'active' : ''}" data-action="routing-select-run" data-run-id="${escapeHtml(runId)}">${escapeHtml(shortDigest(runId))}</button>`).join('')}</div>`}
     <div class="settings-card" data-routing-run="${escapeHtml(selectedRunId ?? '')}">
@@ -3321,7 +3380,7 @@ const renderApprovalCard = (approval: ApprovalReadModel): string => {
     <article class="approval-card${cancelled}" data-approval-id="${escapeHtml(approval.requestId)}" role="alert" aria-live="assertive">
       <div class="approval-title"><i data-lucide="circle-alert"></i><strong>${title}</strong></div>
       ${approvalCellDetailsHtml(approval)}
-      <div class="approval-detail"><strong>${escapeHtml(toolDisplayLabel(approval.capability))}</strong>${approval.command ? ` · 命令：${escapeHtml(approval.command)}` : ''}${approval.path ? ` · 路径：${escapeHtml(approval.path)}` : ''}${approval.cwd ? ` · 工作目录：${escapeHtml(approval.cwd)}` : ''}${approval.host ? ` · ${escapeHtml(approval.method ?? 'GET')} ${escapeHtml(approval.scheme ?? 'https')}://${escapeHtml(approval.host)}${approval.port ? `:${approval.port}` : ''}` : ''}</div>
+      <div class="approval-detail"><strong>${escapeHtml(toolDisplayLabel(approval.capability))}</strong>${approval.command ? ` · 命令：${escapeHtml(approval.command)}` : ''}${approval.path ? ` · 路径：${escapeHtml(approval.path)}` : ''}${approval.cwd ? ` · 工作目录：${escapeHtml(approval.cwd)}` : ''}${approval.host ? ` · ${escapeHtml(approval.method ?? 'GET')} ${escapeHtml(approval.scheme ?? 'https')}://${escapeHtml(approval.host)}${approval.port ? `:${escapeHtml(approval.port)}` : ''}` : ''}</div>
       ${preview.missing
         ? `<div class="approval-preview approval-preview-missing"><strong>${previewTitle}</strong><pre>${previewText}</pre></div>`
         : `<details class="approval-preview" open><summary>${previewTitle}${preview.truncated ? '（预览已截断）' : ''}</summary><pre>${previewText}</pre></details>`}
@@ -3451,43 +3510,6 @@ const maybePresentCommandAuthorization = (): void => {
   if (approval) presentCommandAuthorization(approval);
 };
 
-let subAgentsCollapsed = false;
-
-const renderSubAgents = (): string => {
-  const visibleAgents = model.subAgents.filter(agent => agent.workStarted && agent.executionKind !== 'RULE');
-  if (visibleAgents.length === 0) return '';
-  const runningCount = visibleAgents.filter((agent) => agent.state === 'RUNNING').length;
-  const startingCount = visibleAgents.filter((agent) => agent.state === 'STARTING').length;
-  const waitingCount = visibleAgents.filter((agent) => agent.state === 'WAITING').length;
-  const activeCount = runningCount + startingCount + waitingCount;
-  // 任务结束后隐藏面板，避免 sticky 面板挡住时间线里的执行结果；
-  // 终态信息已由时间线事件记录，无需常驻展示。
-  const runTerminal = !model.activeRun || ['SUCCEEDED', 'FAILED', 'CANCELLED', 'QUARANTINED'].includes(model.activeRun.state);
-  if (activeCount === 0 && runTerminal) return '';
-  const countText = activeCount > 0
-    ? [runningCount > 0 ? `${runningCount} 个运行中` : '', startingCount > 0 ? `${startingCount} 个等待调用` : '', waitingCount > 0 ? `${waitingCount} 个等待` : ''].filter(Boolean).join(' · ')
-    : '本次任务';
-  return `
-    <section class="subagent-panel${subAgentsCollapsed ? ' subagent-panel-collapsed' : ''}" aria-label="子 Agent 状态" aria-live="polite">
-      <div class="subagent-heading">
-        <span class="subagent-title">子 Agent</span>
-        <span class="subagent-count" title="${escapeHtml(countText)}">${escapeHtml(countText)}</span>
-        <button class="secondary-button" type="button" data-action="toggle-subagents" aria-expanded="${!subAgentsCollapsed}" aria-controls="subagent-list">${subAgentsCollapsed ? '展开子 Agent' : '收起子 Agent'}</button>
-      </div>
-      <div id="subagent-list" class="subagent-list" ${subAgentsCollapsed ? "hidden" : ""}>
-        ${visibleAgents.map((agent) => `
-          <article class="subagent-row subagent-${agent.state.toLowerCase()}" data-agent-id="${escapeHtml(agent.agentId)}">
-            <div class="subagent-marker" aria-hidden="true"><i data-lucide="${subAgentIcon(agent.state)}"></i></div>
-            <div class="subagent-copy">
-              <div class="subagent-name">${escapeHtml(agent.name)}</div>
-              <div class="subagent-task">${escapeHtml(agent.task)}</div>
-            </div>
-            <span class="subagent-status">${subAgentStateLabel(agent.state)}</span>
-          </article>`).join('')}
-      </div>
-    </section>`;
-};
-
 const NON_CONVERSATIONAL_TIMELINE_KINDS = new Set([
   'RoleContextsReconciled', 'DiagnosisRequested', 'RecoveryPhaseEntered',
   'RecoveryStarted', 'RecoveryCompleted', 'ExecutionStateReconciled',
@@ -3553,24 +3575,25 @@ const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
   const awaitingApproval = isRunning && Boolean(item.awaitingApproval);
   const isSuccess = item.status === 'COMPLETE';
   const isFailed = item.status === 'ERROR';
+  const isEvidenceDeferred = isFailed && item.failureReasonCode === 'TOOL_ACTION_REQUIRES_EVIDENCE';
 
   if (!grouped && toolName === 'kernel.exec') {
     const targetInfo = toolStepTargetBadge(item);
     return `
-        <article class="timeline-item timeline-tool-step timeline-tool-cell" data-status="${item.status}" data-item-id="${escapeHtml(item.itemId)}" data-tool-name="${escapeHtml(toolName)}">
+        <article class="timeline-item timeline-tool-step timeline-tool-cell" data-status="${escapeHtml(item.status)}"${isEvidenceDeferred ? ' data-outcome="evidence-deferred"' : ''} data-item-id="${escapeHtml(item.itemId)}" data-tool-name="${escapeHtml(toolName)}">
           <div class="timeline-step-indicator">
-            <i data-lucide="${isRunning ? 'loader-circle' : isSuccess ? 'check-circle-2' : isFailed ? 'x-circle' : timelineIcon(item)}" class="${isRunning ? 'spin' : ''}"></i>
+            <i data-lucide="${isRunning ? 'loader-circle' : isSuccess ? 'check-circle-2' : isEvidenceDeferred ? 'circle-alert' : isFailed ? 'x-circle' : timelineIcon(item)}" class="${isRunning ? 'spin' : ''}"></i>
           </div>
           <div class="timeline-step-content">
             ${sandboxBadgeHtml(item)}
             ${unknownJournalHtml(item)}
             ${cellExecTimelineHtml(item.rows)}
             <div class="timeline-step-header">
-              <strong class="timeline-step-title">${awaitingApproval ? `等待批准 ${escapeHtml(toolLabel)}` : item.cellState === 'STARTED' ? escapeHtml(CELLS_RUNNING_LABEL) : item.cellState === 'UNKNOWN' ? escapeHtml(CELLS_UNKNOWN_TITLE) : item.cellState === 'RESET' ? escapeHtml(CELLS_RESET_TITLE) : `${isRunning ? '正在 ' : isSuccess ? '已完成 ' : isFailed ? '失败 ' : ''}${escapeHtml(toolLabel)}`}</strong>
+              <strong class="timeline-step-title">${awaitingApproval ? `等待批准 ${escapeHtml(toolLabel)}` : item.cellState === 'STARTED' ? escapeHtml(CELLS_RUNNING_LABEL) : item.cellState === 'UNKNOWN' ? escapeHtml(CELLS_UNKNOWN_TITLE) : item.cellState === 'RESET' ? escapeHtml(CELLS_RESET_TITLE) : `${isRunning ? '正在 ' : isSuccess ? '已完成 ' : isEvidenceDeferred ? '需补充信息 ' : isFailed ? '失败 ' : ''}${escapeHtml(toolLabel)}`}</strong>
               ${targetInfo ? `<code class="timeline-step-target">${escapeHtml(targetInfo)}</code>` : ''}
               <time>${formatTime(item.createdAtMs)}</time>
             </div>
-            ${awaitingApproval ? '<div class="timeline-step-summary">等待你批准。请在审批卡片上选择「批准一次」或「拒绝操作」。</div>' : isFailed && item.body ? `<div class="timeline-step-summary timeline-step-error">${escapeHtml(item.body)}</div>` : ''}
+            ${awaitingApproval ? '<div class="timeline-step-summary">等待你批准。请在审批卡片上选择「批准一次」或「拒绝操作」。</div>' : isFailed && item.body ? `<div class="timeline-step-summary ${isEvidenceDeferred ? 'timeline-step-deferred' : 'timeline-step-error'}">${escapeHtml(item.body)}</div>` : ''}
             <span class="timeline-body sr-only">${escapeHtml(item.body)}</span>
             ${processResultHtml(item)}
           </div>
@@ -3579,7 +3602,7 @@ const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
 
   const targetInfo = toolStepTargetBadge(item);
   const outputMeta = toolStepOutputMeta(item);
-  const stepIcon = awaitingApproval
+  const stepIcon = awaitingApproval || isEvidenceDeferred
     ? 'circle-alert'
     : isRunning
       ? 'loader-circle'
@@ -3592,18 +3615,22 @@ const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
     ? `等待批准 · ${toolLabel}`
     : isRunning
       ? (toolLabel.startsWith('正在') ? toolLabel : `正在${toolLabel}`)
-      : isFailed
-        ? `失败 · ${toolLabel}`
-        : toolLabel;
+      : isEvidenceDeferred
+        ? `需补充信息 · ${toolLabel}`
+        : isFailed
+          ? `失败 · ${toolLabel}`
+          : toolLabel;
   const showFullCommandToggle = Boolean(
     item.commandText && (item.commandText.includes('\n') || item.commandText.trim().length > 60)
   );
   const tag = grouped ? 'div' : 'article';
   const rowClass = grouped ? 'timeline-tool-row' : 'timeline-item timeline-tool-step';
   const roleAttr = grouped ? ' role="listitem"' : '';
+  const keyAttr = grouped ? ` data-key="${escapeHtml(item.itemId)}"` : '';
+  const outcomeAttr = isEvidenceDeferred ? ' data-outcome="evidence-deferred"' : '';
 
   return `
-        <${tag} class="${rowClass}"${roleAttr} data-status="${item.status}" data-item-id="${escapeHtml(item.itemId)}" data-tool-name="${escapeHtml(toolName)}">
+        <${tag} class="${rowClass}"${roleAttr}${keyAttr} data-status="${item.status}"${outcomeAttr} data-item-id="${escapeHtml(item.itemId)}" data-tool-name="${escapeHtml(toolName)}">
           <div class="timeline-tool-line">
             <span class="timeline-step-indicator" aria-hidden="true">
               <i data-lucide="${stepIcon}" class="${isRunning && !awaitingApproval ? 'spin' : ''}"></i>
@@ -3614,13 +3641,72 @@ const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
             <time class="timeline-step-time">${formatTime(item.createdAtMs)}</time>
           </div>
           <span class="timeline-body sr-only">${escapeHtml(item.body)}</span>
-          ${awaitingApproval ? '<div class="timeline-step-summary timeline-step-approval">等待你批准。请在审批卡片上选择「批准一次」或「拒绝操作」。</div>' : isFailed && item.body ? `<div class="timeline-step-summary timeline-step-error">${escapeHtml(item.body)}</div>` : ''}
+          ${awaitingApproval ? '<div class="timeline-step-summary timeline-step-approval">等待你批准。请在审批卡片上选择「批准一次」或「拒绝操作」。</div>' : isFailed && item.body ? `<div class="timeline-step-summary ${isEvidenceDeferred ? 'timeline-step-deferred' : 'timeline-step-error'}">${escapeHtml(item.body)}</div>` : ''}
           ${processResultHtml(item)}
           ${showFullCommandToggle ? `<details class="timeline-step-details" data-detail-key="cmd:${escapeHtml(item.itemId)}">
             <summary>查看${item.commandText!.includes('\n') ? '命令详情' : '完整命令'}</summary>
             <pre><code>${escapeHtml(item.commandText!)}</code></pre>
           </details>` : ''}
         </${tag}>`;
+};
+
+const copyTimelineText = async (text: string): Promise<void> => {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.left = '-9999px';
+  document.body.append(textarea);
+  textarea.select();
+  const copied = document.execCommand('copy');
+  textarea.remove();
+  if (!copied) throw new Error('当前环境不允许访问剪贴板');
+};
+
+const ensureTimelineCopyStyles = (): void => {
+  if (document.getElementById('timeline-copy-styles')) return;
+  const style = document.createElement('style');
+  style.id = 'timeline-copy-styles';
+  style.textContent = `
+    .timeline-message-actions { display: flex; justify-content: flex-end; min-height: 28px; margin-top: 6px; }
+    .timeline-copy-button { opacity: 0; transition: opacity 120ms ease; }
+    .timeline-content:hover .timeline-copy-button,
+    .timeline-content:focus-within .timeline-copy-button,
+    .timeline-copy-button[aria-busy="true"] { opacity: 1; }
+  `;
+  document.head.append(style);
+};
+
+const copyTimelineItem = async (itemId: string, button: HTMLButtonElement): Promise<void> => {
+  const item = model.timeline.find((candidate) => candidate.itemId === itemId);
+  if (!item?.body.trim()) return;
+  const status = button.querySelector<HTMLElement>('.sr-only');
+  const previousLabel = status?.textContent ?? '复制';
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  try {
+    await copyTimelineText(item.body);
+    button.title = '已复制';
+    button.setAttribute('aria-label', '已复制');
+    if (status) status.textContent = '已复制';
+  } catch {
+    button.title = '复制失败';
+    button.setAttribute('aria-label', '复制失败');
+    if (status) status.textContent = '复制失败';
+  } finally {
+    window.setTimeout(() => {
+      if (!button.isConnected) return;
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+      button.title = '复制模型回复';
+      button.setAttribute('aria-label', '复制模型回复');
+      if (status) status.textContent = previousLabel;
+    }, 1200);
+  }
 };
 
 const timelineItemHtml = (item: TimelineItem): string => {
@@ -3633,7 +3719,7 @@ const timelineItemHtml = (item: TimelineItem): string => {
       ? `${baseLabel}…`
       : `已${baseLabel}${duration ? `（${duration}）` : ''}`;
     return `
-        <article class="timeline-item timeline-thinking-item" data-status="${item.status}" data-item-id="${escapeHtml(item.itemId)}">
+        <article class="timeline-item timeline-thinking-item" data-status="${escapeHtml(item.status)}" data-item-id="${escapeHtml(item.itemId)}">
           <details class="timeline-thinking-details" data-auto-open="${isThinking ? 'true' : 'false'}" ${isThinking ? 'open' : ''}>
             <summary class="timeline-thinking-summary">
               <span class="timeline-thinking-icon"><i data-lucide="brain"></i></span>
@@ -3651,9 +3737,14 @@ const timelineItemHtml = (item: TimelineItem): string => {
     return toolStepRowHtml(item, false);
   }
   
-  // Agent 回复和其他事件：保持原样式
+  // 对话回复和其他事件：保持原样式
+  const copyable = (item.kind === 'AGENT' || item.kind === 'USER') && item.body.trim().length > 0;
+  const copyLabel = item.kind === 'USER' ? '复制用户输入' : '复制模型回复';
+  const copyButton = copyable
+    ? `<button class="icon-button small timeline-copy-button" type="button" data-action="copy-timeline-item" data-item-id="${escapeHtml(item.itemId)}" aria-label="${copyLabel}" title="${copyLabel}"><i data-lucide="copy" aria-hidden="true"></i><span class="sr-only">复制</span></button>`
+    : '';
   return `
-        <article class="timeline-item timeline-${item.kind.toLowerCase()}" data-status="${item.status}" data-item-id="${escapeHtml(item.itemId)}"${item.toolName ? ` data-tool-name="${escapeHtml(item.toolName)}"` : ''}>
+        <article class="timeline-item timeline-${escapeHtml(item.kind.toLowerCase())}" data-status="${escapeHtml(item.status)}" data-item-id="${escapeHtml(item.itemId)}"${item.toolName ? ` data-tool-name="${escapeHtml(item.toolName)}"` : ''}>
           <div class="timeline-marker" aria-hidden="true">
             <i data-lucide="${timelineIcon(item)}"></i>
           </div>
@@ -3661,14 +3752,15 @@ const timelineItemHtml = (item: TimelineItem): string => {
             <div class="timeline-meta">
               <span>${escapeHtml(timelineTitleDisplay(item.title))}</span>
               <time>${formatTime(item.createdAtMs)}</time>
-              <span class="timeline-status timeline-status-${item.status.toLowerCase()}">${escapeHtml(statusDisplayLabel(item.status))}</span>
+              <span class="timeline-status timeline-status-${escapeHtml(item.status.toLowerCase())}">${escapeHtml(statusDisplayLabel(item.status))}</span>
+              ${item.status === 'STREAMING' ? '<span class="stream-caret" aria-label="正在生成"></span>' : ''}
             </div>
-            ${item.body ? `<div class="timeline-body${item.kind === 'AGENT' ? ' markdown-body' : ''}">${item.kind === 'AGENT' ? renderMarkdown(item.body) : escapeHtml(timelineBodyDisplay(item))}</div>` : ''}
+            ${item.body || item.kind === 'AGENT' ? `<div class="timeline-body${item.kind === 'AGENT' ? ' markdown-body' : ''}">${item.body ? (item.kind === 'AGENT' ? renderMarkdown(item.body) : escapeHtml(timelineBodyDisplay(item))) : ''}</div>` : ''}
+            ${copyButton ? `<div class="timeline-message-actions">${copyButton}</div>` : ''}
             ${item.diagnosticDetail ? `<details><summary>查看诊断详情</summary><pre class="timeline-command"><code>${escapeHtml(item.diagnosticDetail)}</code></pre></details>` : ''}
             ${item.images?.length ? `<div class="timeline-images">${item.images.map((img) => `<figure class="timeline-image-item"><img src="${escapeHtml(img.dataUrl)}" alt="${escapeHtml(img.name)}" loading="lazy"><figcaption>${escapeHtml(img.name)}</figcaption></figure>`).join('')}</div>` : ''}
             ${item.commandText ? `<pre class="timeline-command"><code>${escapeHtml(item.commandText)}</code></pre>` : ''}
             ${processResultHtml(item)}
-            ${item.status === 'STREAMING' ? '<span class="stream-caret" aria-label="正在生成"></span>' : ''}
           </div>
         </article>`;
 };
@@ -3689,7 +3781,7 @@ const timelineEntryHtml = (entry: TimelineRenderEntry): string => {
         <article class="timeline-item timeline-tool-group" data-status="${entry.status}" data-item-id="${escapeHtml(entry.key)}" data-tool-group-count="${entry.items.length}">
           <details class="timeline-tool-group-details" data-auto-open="${entry.autoOpen ? 'true' : 'false'}" ${entry.autoOpen ? 'open' : ''}>
             <summary class="timeline-tool-group-summary">
-              <span class="timeline-tool-group-icon" aria-hidden="true">
+              <span class="timeline-tool-group-icon" data-icon="${groupIcon}" data-spin="${isRunning ? '1' : '0'}" aria-hidden="true">
                 <i data-lucide="${groupIcon}" class="${isRunning ? 'spin' : ''}"></i>
               </span>
               <span class="timeline-tool-group-label">${escapeHtml(entry.summaryLabel)}</span>
@@ -3705,7 +3797,7 @@ const timelineEntryHtml = (entry: TimelineRenderEntry): string => {
 };
 
 const historyIcons = (root: ParentNode): void => createIcons({ icons: {
-  Bot, Brain, UserRound, CircleAlert, CheckCircle2, TerminalSquare, SquareTerminal: TerminalSquare, File, Folder,
+  Bot, Brain, UserRound, CircleAlert, CheckCircle2, Copy, TerminalSquare, SquareTerminal: TerminalSquare, File, Folder,
   ShieldCheck, LoaderCircle, History, ImagePlus, ChevronDown, ChevronRight, ArrowLeft, FolderOpen,
   XCircle, Cpu, FileCog, PanelRight, Gauge, HeartPulse, ListTree, LayoutDashboard, Square,
   RotateCcwClock: History, Database, Settings, Archive, Plus, Search, Send, Waypoints
@@ -4093,6 +4185,7 @@ const renderTaskValueSummary = (): string => {
   const recoveryMode = threadRecoveryMode(thread);
   const resumable = recoveryMode === 'PLAN' || recoveryMode === 'PREPARATION';
   const recoveryBlock = threadRecoveryBlock(thread);
+  const verificationRecovery = recoveryBlock?.reasonCode === 'VERIFICATION_SERVICE_UNAVAILABLE';
   const usage = model.modelUsage;
   const egress = model.modelEgress;
   const tokenCount = usage && usage.status === 'REPORTED' && Number.isInteger(usage.inputTokens)
@@ -4119,6 +4212,7 @@ const renderTaskValueSummary = (): string => {
     ? (waitingForClarification.submitting ? '正在提交你的说明' : '需要你补充说明')
     : liveCopy ? taskProgressMessage || runStateLabel(run?.state)
     : settlingTerminal ? runStateLabel(run?.state)
+    : verificationRecovery ? '等待验证服务恢复'
     : recoveryBlock ? '这个任务可以继续'
     : externalEvidenceMissing ? '缺少外部资料'
     : completed ? '任务已完成' : failed ? '任务未完成'
@@ -4128,6 +4222,7 @@ const renderTaskValueSummary = (): string => {
     ? '在下方选择一个选项，或输入说明后发送。当前任务会接着做，不会另开一条，也不会把它当成操作批准。'
     : liveCopy ? '进展会自动更新。有需要你确认的操作时，会在下方单独提示。'
     : settlingTerminal ? runStateNextStep(run?.state)
+    : verificationRecovery ? '执行证据已经保留。恢复验证服务后只重新验收，不会重放已经执行的动作。'
     : recoveryBlock ? '中断的那条命令不会重放。点「继续任务」，或在下方发送「继续」。Agent 会从当前文件接着把原任务做完。'
     : externalEvidenceMissing ? '可以查看对话中的已有结果。有可核实的来源时，补充链接或资料后继续提问。'
     : failed ? '先查看对话中的失败原因，再决定是否继续或重试。'
@@ -4152,11 +4247,16 @@ const renderTaskValueSummary = (): string => {
   // The interrupted command is not replayed. Continue runs the original task
   // from the current files.
   const recoveryBlockAction = recoveryBlock && terminal
-    ? `<div class="panel-card" data-recovery-block>
-        <p class="panel-note">中断步骤：${escapeHtml(recoveryBlock.stepIds.join('、'))}。继续后从这些步骤的当前结果接着做。</p>
-      </div>`
-      + actionRow('recover-uncertain-task', '继续任务', '从当前文件接着做完，不重放结果不明的命令', false, true)
-      + actionRow('new-task-from-blocked', '另开新任务', '保留这次记录；新任务不继承中断的检查点')
+    ? verificationRecovery
+      ? `<div class="panel-card" data-recovery-block>
+          <p class="panel-note">等待验证步骤：${escapeHtml(recoveryBlock.stepIds.join('、'))}。执行证据已保留。</p>
+        </div>`
+        + actionRow('retry-verification', '仅重试验证', '恢复验证服务后重新验收，不重放执行动作', false, true)
+      : `<div class="panel-card" data-recovery-block>
+          <p class="panel-note">中断步骤：${escapeHtml(recoveryBlock.stepIds.join('、'))}。继续后从这些步骤的当前结果接着做。</p>
+        </div>`
+        + actionRow('recover-uncertain-task', '继续任务', '从当前文件接着做完，不重放结果不明的命令', false, true)
+        + actionRow('new-task-from-blocked', '另开新任务', '保留这次记录；新任务不继承中断的检查点')
     : '';
   const title = run?.title ?? (thread?.title && !/^Thread\s+[a-f\d]+$/i.test(thread.title) ? thread.title : undefined);
   return `<section class="context-section task-value-section" aria-label="当前任务与下一步">
@@ -4285,8 +4385,6 @@ const renderContextContent = (): string => {
 
         ${contextGroup('section:decisions', '为什么这样执行', '决策记录已移到设置「模型与路由」。', ((reasonRunId) => `<button type="button" class="governance-button" data-action="view-route-reason" data-run-id="${escapeHtml(reasonRunId ?? '')}" ${reasonRunId ? '' : 'disabled aria-disabled="true" title="此会话没有路由记录"'}>在设置中查看</button>`)(selectedThreadRuntimeRunId()), `${model.decisions.length} 条记录`)}
 
-        ${contextGroup('section:council', '比较过哪些方案', '查看备选方案、审议意见和最终选择。', renderCouncilPanel())}
-
         ${model.supportBundle ? contextGroup('section:support', '调用统计与诊断资料', '查看调用消耗、诊断信息，供排查或联系维护人员时使用。', renderSupportBundle()) : ''}
 
         ${contextGroup('section:runtime', '模型和本地服务连接正常吗', '检查模型配置、本地服务和记忆存储的状态。', `<section class="context-section runtime-section">
@@ -4393,7 +4491,7 @@ const renderHistoryView = (timelineItems = model.timeline): void => {
   refreshModeControls();
   const region = app.querySelector<HTMLElement>('[data-region="conversation"]');
   if (!region) return;
-  app.querySelector('.app-shell')?.classList.toggle('context-open', contextVisible);
+  syncFunctionArea();
   app.querySelectorAll<HTMLElement>('[data-action="navigate"]').forEach((button) => {
     button.classList.toggle('active', button.dataset.page === activePage);
   });
@@ -4459,10 +4557,11 @@ const renderHistoryView = (timelineItems = model.timeline): void => {
     const label = connection.lastChild;
     if (label?.nodeType === Node.TEXT_NODE) label.textContent = model.connection.label;
   }
-  const brand = app.querySelector<HTMLElement>('.brand-row strong + span');
-  if (brand) brand.textContent = model.runtime.platform === 'WINDOWS' ? 'Windows 本地运行时' : 'Web 预览';
-  const version = app.querySelector<HTMLElement>('.version-label');
-  if (version) version.textContent = `v${model.runtime.version}`;
+  setTextIfChanged(
+    app.querySelector<HTMLElement>('.brand-row strong + span'),
+    model.runtime.platform === 'WINDOWS' ? 'Windows 本地运行时' : 'Web 预览'
+  );
+  setTextIfChanged(app.querySelector<HTMLElement>('.version-label'), `v${model.runtime.version}`);
   refreshWorkspaceChrome();
   syncComposerModelPicker();
   const context = app.querySelector<HTMLElement>('.context-panel');
@@ -4483,7 +4582,7 @@ const renderWorkspaceEntries = (): string => {
   return model.workspace.entries
     .map(
       (entry) => `
-        <button class="workspace-entry" data-entry-path="${escapeHtml(entry.relativePath)}" data-entry-kind="${entry.kind}">
+        <button class="workspace-entry" data-entry-path="${escapeHtml(entry.relativePath)}" data-entry-kind="${escapeHtml(entry.kind)}">
           <i data-lucide="${entry.kind === 'DIRECTORY' ? 'folder' : 'file'}"></i>
           <span class="workspace-entry-name">${escapeHtml(entry.name)}</span>
           <span class="workspace-entry-size">${entry.kind === 'FILE' ? formatBytes(entry.sizeBytes) : ''}</span>
@@ -5044,7 +5143,7 @@ const liveRegions = new WeakMap<HTMLElement, { inputs: unknown[]; html: string }
 type ScrollSnapshot = { key: string; top: number; left: number };
 const scrollAnchors = (element: HTMLElement): HTMLElement[] => [
   element,
-  ...[...element.querySelectorAll<HTMLElement>('[data-scroll-anchor], .file-preview pre, .subagent-list')]
+  ...[...element.querySelectorAll<HTMLElement>('[data-scroll-anchor], .file-preview pre')]
 ];
 const captureScrollPositions = (element: HTMLElement): ScrollSnapshot[] => scrollAnchors(element).map((node, index) => ({
   key: node === element ? '__root__' : node.dataset.scrollAnchor ?? `${node.tagName.toLowerCase()}:${node.className}:${index}`,
@@ -5161,6 +5260,7 @@ function parkLiveTimeline(sessionId: string | undefined): void {
   }
 }
 function attachLiveTimeline(container: HTMLElement): void {
+  observeTranscriptResize(app?.querySelector<HTMLElement>('.transcript') ?? null);
   const humanHost = container.querySelector<HTMLElement>('[data-live-human]');
   if (!humanHost) return;
   const parked = parkedLiveTimelines.get(sessionController.selectedId);
@@ -5173,7 +5273,25 @@ function attachLiveTimeline(container: HTMLElement): void {
   if (!liveTimeline || liveTimeline.container !== container || !liveTimeline.human.isMountedIn(humanHost)) {
     liveTimeline = {
       container,
-      human: new LiveTimeline(humanHost, timelineEntryHtml, historyIcons, followLiveTranscript, showLiveTaskCopy, toolDisplayLabel)
+      human: new LiveTimeline(
+        humanHost,
+        timelineEntryHtml,
+        historyIcons,
+        followLiveTranscript,
+        showLiveTaskCopy,
+        toolDisplayLabel,
+        {
+          toolRowHtml: (item) => toolStepRowHtml(item, true),
+          formatTime,
+          beforePaint: () => {
+            if (inLiveViewTransaction || transcriptStick) return;
+            const transcript = app?.querySelector<HTMLElement>('.transcript');
+            if (!transcript) return;
+            const anchor = captureTranscriptAnchor(transcript);
+            return () => restoreTranscriptAnchor(transcript, anchor);
+          }
+        }
+      )
     };
   }
 }
@@ -5190,27 +5308,90 @@ const composerInputLocked = (): boolean => workspaceChanging || (!model.composer
 const setDisabledIfChanged = (control: HTMLButtonElement | HTMLTextAreaElement, locked: boolean): void => {
   if (control.disabled !== locked) control.disabled = locked;
 };
-let transcriptFollowFrame: number | undefined;
+let inLiveViewTransaction = false;
 let transcriptRevealToken = 0;
+type TranscriptReadingAnchor = { element: HTMLElement; top: number };
+const captureTranscriptAnchor = (transcript: HTMLElement): TranscriptReadingAnchor | undefined => {
+  if (transcriptStick || transcript.scrollHeight <= transcript.clientHeight) return undefined;
+  const bounds = transcript.getBoundingClientRect();
+  const visibleTop = bounds.top;
+  const candidates = [...transcript.querySelectorAll<HTMLElement>('[data-live-human] .stream-text-chunk, [data-live-human] .timeline-item')];
+  let fallback: TranscriptReadingAnchor | undefined;
+  for (const candidate of candidates) {
+    const box = candidate.getBoundingClientRect();
+    if (box.height <= 0 || box.bottom <= visibleTop || box.top >= bounds.bottom) continue;
+    if (box.top >= visibleTop) return { element: candidate, top: box.top };
+    if (!fallback) fallback = { element: candidate, top: box.top };
+  }
+  return fallback;
+};
+const restoreTranscriptAnchor = (transcript: HTMLElement, anchor: TranscriptReadingAnchor | undefined): void => {
+  if (!anchor || transcriptStick || !anchor.element.isConnected) return;
+  const delta = anchor.element.getBoundingClientRect().top - anchor.top;
+  if (Math.abs(delta) >= 0.5) {
+    restoreTranscriptScroll(transcript, Math.max(0, transcript.scrollTop + delta));
+  }
+};
 /** Put the latest message at the bottom of the middle transcript. */
 const scrollTranscriptToLatest = (): boolean => {
   const transcript = app?.querySelector<HTMLElement>('.transcript');
   if (!transcript) return false;
-  restoreTranscriptScroll(transcript, transcript.scrollHeight);
+  const targetTop = transcriptScrollMax(transcript);
+  if (Math.abs(transcript.scrollTop - targetTop) > 0.5) {
+    restoreTranscriptScroll(transcript, targetTop);
+  }
   return transcriptDistanceFromBottom(transcript) <= transcriptBottomTolerance;
 };
 const followLiveTranscript = (): void => {
-  if (!transcriptStick || transcriptFollowFrame !== undefined) return;
-  // Human rows, tool rows and the surrounding shell can all request following.
-  // Read layout once after their DOM writes, and respect intervening user scroll.
-  // Batched mounts add rows on later frames; follow again until the latest
-  // message is actually in view.
-  transcriptFollowFrame = requestAnimationFrame(() => {
+  if (!transcriptStick) return;
+  const transcript = app?.querySelector<HTMLElement>('.transcript');
+  if (!transcript) return;
+  const beforeTop = transcript.scrollTop;
+  // Scroll synchronously in the same frame as DOM writes to avoid a 1-frame jump.
+  if (scrollTranscriptToLatest()) {
+    if (transcriptFollowFrame !== undefined) {
+      cancelAnimationFrame(transcriptFollowFrame);
+      transcriptFollowFrame = undefined;
+    }
+    return;
+  }
+  const afterTop = transcript.scrollTop;
+  if (Math.abs(afterTop - beforeTop) < 0.5 && transcriptDistanceFromBottom(transcript) <= 8) return;
+  if (transcriptFollowFrame !== undefined) return;
+  let attempts = 0;
+  const step = (): void => {
     transcriptFollowFrame = undefined;
-    const transcript = app?.querySelector<HTMLElement>('.transcript');
-    if (!transcript || !transcriptStick || transcriptDistanceFromBottom(transcript) <= transcriptBottomTolerance) return;
-    if (!scrollTranscriptToLatest()) followLiveTranscript();
+    const current = app?.querySelector<HTMLElement>('.transcript');
+    if (!current || !transcriptStick || transcriptDistanceFromBottom(current) <= transcriptBottomTolerance) return;
+    const prev = current.scrollTop;
+    const settled = scrollTranscriptToLatest();
+    if (settled) return;
+    if (Math.abs(current.scrollTop - prev) < 0.5 && transcriptDistanceFromBottom(current) <= 8) return;
+    attempts += 1;
+    if (attempts < 3) transcriptFollowFrame = requestAnimationFrame(step);
+  };
+  transcriptFollowFrame = requestAnimationFrame(step);
+};
+let transcriptResizeObserver: ResizeObserver | undefined;
+let observedTranscript: HTMLElement | undefined;
+const observeTranscriptResize = (transcript: HTMLElement | null): void => {
+  if (typeof ResizeObserver === 'undefined') return;
+  if (transcript === observedTranscript) return;
+  transcriptResizeObserver?.disconnect();
+  transcriptResizeObserver = undefined;
+  observedTranscript = undefined;
+  if (!transcript) return;
+  transcriptResizeObserver = new ResizeObserver(() => {
+    if (!transcript.isConnected || !transcriptStick) return;
+    if (transcriptDistanceFromBottom(transcript) > transcriptBottomTolerance) {
+      recordTranscriptStickTrace('resize', transcript);
+      followLiveTranscript();
+    }
   });
+  transcriptResizeObserver.observe(transcript);
+  const inner = transcript.querySelector<HTMLElement>('.transcript-inner');
+  if (inner) transcriptResizeObserver.observe(inner);
+  observedTranscript = transcript;
 };
 /**
  * Task switches open on the latest message. Keep pinning across the frames
@@ -5268,10 +5449,11 @@ const renderRunControls = (): void => {
   });
   // Brand/version come from the hydrated runtime snapshot — the live patch
   // path owns them too or a startup shell render stays 'Web 预览' forever.
-  const brand = app.querySelector<HTMLElement>('.brand-row strong + span');
-  if (brand) brand.textContent = model.runtime.platform === 'WINDOWS' ? 'Windows 本地运行时' : 'Web 预览';
-  const version = app.querySelector<HTMLElement>('.version-label');
-  if (version) version.textContent = `v${model.runtime.version}`;
+  setTextIfChanged(
+    app.querySelector<HTMLElement>('.brand-row strong + span'),
+    model.runtime.platform === 'WINDOWS' ? 'Windows 本地运行时' : 'Web 预览'
+  );
+  setTextIfChanged(app.querySelector<HTMLElement>('.version-label'), `v${model.runtime.version}`);
 };
 const refreshConversationTitle = (): void => {
   const title = conversationTitle();
@@ -5287,7 +5469,14 @@ const refreshWorkspaceChrome = (): void => {
     identity.textContent = workspaceTitle;
     identity.title = workspaceTitle;
   }
-  setTextIfChanged(app.querySelector<HTMLElement>('.composer-project'), workspaceTitle);
+  const composerProjectLabel = app.querySelector<HTMLElement>('[data-composer-project-label]')
+    ?? app.querySelector<HTMLElement>('.composer-project');
+  setTextIfChanged(composerProjectLabel, workspaceTitle);
+  const composerProjectButton = app.querySelector<HTMLButtonElement>('button.composer-project-button');
+  if (composerProjectButton) {
+    composerProjectButton.setAttribute('aria-label', `切换项目：${workspaceTitle}`);
+    composerProjectButton.disabled = running || liveTaskRunning() || workspaceChanging;
+  }
   refreshConversationTitle();
 };
 const syncCellsSessionBanner = (): void => {
@@ -5295,6 +5484,16 @@ const syncCellsSessionBanner = (): void => {
   if (!host) return;
   const html = sessionBannerHtml(model.cellsSession);
   if (host.innerHTML !== html) host.innerHTML = html;
+};
+
+const syncFunctionArea = (): void => {
+  app.querySelector('.app-shell')?.classList.toggle('context-open', contextVisible);
+  const button = app.querySelector<HTMLButtonElement>('.context-toggle');
+  if (!button) return;
+  const label = contextVisible ? '收起功能区' : '展开功能区';
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  button.setAttribute('aria-expanded', String(contextVisible));
 };
 
 const renderLiveView = (): void => {
@@ -5306,31 +5505,40 @@ const renderLiveView = (): void => {
   if (!container) return;
   attachLiveTimeline(container);
   const slot = (name: string) => container.querySelector<HTMLElement>(`[data-live-region="${name}"]`);
-  patchLiveRegion(slot('route-notice'), [routeFailure, model.decisions, model.activeThreadId], renderRouteFailureNotice);
-  patchLiveRegion(slot('evidence'), [model.timeline], renderEvidencePanel);
-  patchLiveRegion(slot('approvals'), [model.approvals, [...pendingApprovalResolutions].join(',')], () => {
-    const approvals = model.approvals.filter((approval) => isApprovalStatusList(approval.state));
-    return approvals.length ? `<section class="workbench-approvals" aria-label="审批与授权状态"><div class="transcript-heading"><h2>审批与授权状态</h2></div>${approvals.map(renderApprovalCard).join('')}</section>` : '';
-  });
-  const agents = slot('agents');
-  patchLiveRegion(agents, [model.subAgents, model.activeRun?.state, subAgentsCollapsed], renderSubAgents, '.subagent-list');
-  patchLiveRegion(slot('heading'), [focusedRunId], () => focusedRunId
-    ? `<div class="transcript-heading"><button class="secondary-button" data-action="clear-run-focus">清除运行筛选</button></div>`
-    : '');
-  // The submit receipt card (cmd-… receipt) is no longer rendered; lastSubmitReceipt
-  // state is still tracked for acknowledgement bookkeeping and evidence.
-  const lists = liveTimeline!;
-  if (lists.source !== model.timeline || lists.focus !== focusedRunId) {
-    const all = focusedRunId ? model.timeline.filter((item) => item.runId === focusedRunId) : model.timeline;
-    // Tool cards stay beside the round that requested them. Phase rows such as
-    // 任务进度 and 角色上下文 stay in the read model and are not a second list.
-    lists.human.update(all.filter(isConversationTimelineItem));
-    lists.source = model.timeline; lists.focus = focusedRunId;
+  const transcript = app.querySelector<HTMLElement>('.transcript');
+  const readingAnchor = transcript ? captureTranscriptAnchor(transcript) : undefined;
+  inLiveViewTransaction = true;
+  try {
+    patchLiveRegion(slot('route-notice'), [routeFailure, model.decisions, model.activeThreadId], renderRouteFailureNotice);
+    patchLiveRegion(slot('evidence'), [model.timeline], renderEvidencePanel);
+    patchLiveRegion(slot('approvals'), [model.approvals, [...pendingApprovalResolutions].join(',')], () => {
+      const approvals = model.approvals.filter((approval) => isApprovalStatusList(approval.state));
+      return approvals.length ? `<section class="workbench-approvals" aria-label="审批与授权状态"><div class="transcript-heading"><h2>审批与授权状态</h2></div>${approvals.map(renderApprovalCard).join('')}</section>` : '';
+    });
+    patchLiveRegion(slot('heading'), [focusedRunId], () => focusedRunId
+      ? `<div class="transcript-heading"><button class="secondary-button" data-action="clear-run-focus">清除运行筛选</button></div>`
+      : '');
+    // The submit receipt card (cmd-… receipt) is no longer rendered; lastSubmitReceipt
+    // state is still tracked for acknowledgement bookkeeping and evidence.
+    const lists = liveTimeline!;
+    if (lists.source !== model.timeline || lists.focus !== focusedRunId) {
+      const all = focusedRunId ? model.timeline.filter((item) => item.runId === focusedRunId) : model.timeline;
+      // Tool cards stay beside the round that requested them. Phase rows such as
+      // 任务进度 and 角色上下文 stay in the read model and are not a second list.
+      lists.human.update(all.filter(isConversationTimelineItem));
+      lists.source = model.timeline; lists.focus = focusedRunId;
+    }
+  } finally {
+    inLiveViewTransaction = false;
+  }
+  if (transcript) {
+    if (transcriptStick) followLiveTranscript();
+    else restoreTranscriptAnchor(transcript, readingAnchor);
   }
   patchLiveRegion(app.querySelector('.connection-status'), [model.connection], () => `<span></span>${escapeHtml(model.connection.label)}`);
   const connection = app.querySelector<HTMLElement>('.connection-status');
   if (connection) connection.className = `connection-status ${model.connection.state === 'READY' ? 'status-ready' : model.connection.state === 'ERROR' ? 'status-error' : 'status-waiting'}`;
-  app.querySelector('.app-shell')?.classList.toggle('context-open', contextVisible);
+  syncFunctionArea();
   updateThreadList();
   // The context drawer is hidden by default. Avoid rebuilding its large governance
   // subtree on every streaming delta; it is refreshed when opened and while visible.
@@ -5347,7 +5555,7 @@ const renderSecondaryPageLive = (): void => {
   patchLiveRegion(app.querySelector('.connection-status'), [model.connection], () => `<span></span>${escapeHtml(model.connection.label)}`);
   const connection = app.querySelector<HTMLElement>('.connection-status');
   if (connection) connection.className = `connection-status ${model.connection.state === 'READY' ? 'status-ready' : model.connection.state === 'ERROR' ? 'status-error' : 'status-waiting'}`;
-  app.querySelector('.app-shell')?.classList.toggle('context-open', contextVisible);
+  syncFunctionArea();
   updateThreadList();
   if (contextVisible) patchContextPanel(app.querySelector('.context-panel'), contextPanelInputs(), renderContextContent);
   const conversation = app.querySelector<HTMLElement>('[data-region="conversation"]');
@@ -5374,6 +5582,7 @@ const renderSecondaryPageLive = (): void => {
 };
 
 const render = (): void => {
+  ensureTimelineCopyStyles();
   if (model.runtime.releaseChannel) app.dataset.releaseChannel = model.runtime.releaseChannel;
   const promptError = app.querySelector<HTMLElement>('#composer-prompt-error');
   if (promptError) { promptError.hidden = !composerPromptError; promptError.textContent = composerPromptError; }
@@ -5422,7 +5631,7 @@ const render = (): void => {
   const taskRunning = liveTaskRunning();
 
   app.innerHTML = `
-    <div class="app-shell ${contextVisible ? 'context-open' : ''}" data-composer-mode="${model.composer.mode}" data-active-page="${escapeHtml(activePage)}">
+    <div class="app-shell ${contextVisible ? 'context-open' : ''}" data-composer-mode="${escapeHtml(model.composer.mode)}" data-active-page="${escapeHtml(activePage)}">
       <aside class="navigation-rail" aria-label="项目与设置">
         <div class="brand-row">
         <div class="brand-mark">dda</div>
@@ -5460,7 +5669,7 @@ const render = (): void => {
           </div>
           <div class="topbar-actions">
             <button class="icon-button" title="搜索" aria-label="搜索"><i data-lucide="search"></i></button>
-            <button class="icon-button context-toggle" data-action="toggle-context" title="${contextVisible ? '隐藏任务上下文' : '显示任务上下文'}" aria-label="${contextVisible ? '隐藏任务上下文' : '显示任务上下文'}" aria-expanded="${contextVisible}"><i data-lucide="panel-right"></i></button>
+            <button class="icon-button context-toggle" data-action="toggle-context" title="${contextVisible ? '收起功能区' : '展开功能区'}" aria-label="${contextVisible ? '收起功能区' : '展开功能区'}" aria-expanded="${contextVisible}"><i data-lucide="panel-right"></i></button>
           </div>
         </header>
         <div data-cells-session-banner-host>${sessionBannerHtml(model.cellsSession)}</div>
@@ -5477,7 +5686,7 @@ const render = (): void => {
           </div>
         </section>
 
-        <section class="transcript" aria-label="任务时间线">
+        <section class="transcript" aria-label="任务时间线" tabindex="0">
           <div class="transcript-inner" data-region="conversation">
             ${activePage === 'runs' ? renderRunsPage() : activePage === 'diagnostics' ? renderDiagnosticsPage() : activePage === 'workspace' ? renderWorkspacePage() : activePage === 'memory' ? renderMemoryPage() : activePage === 'safety' ? renderSafetyPage() : activePage !== 'workbench' ? renderPageStatus(activePage) : ''}
             ${activePage === 'workbench' ? `
@@ -5485,7 +5694,6 @@ const render = (): void => {
               <div class="live-region" data-live-region="evidence"></div>
               <div class="live-region" data-live-region="approvals"></div>
               <div class="live-region" data-live-region="route-notice"></div>
-              <div class="live-region" data-live-region="agents"></div>
               <div class="live-region" data-live-region="heading"></div>
               <div class="timeline">
                 <div data-live-human></div>
@@ -5501,7 +5709,9 @@ const render = (): void => {
             <textarea name="prompt" rows="2" aria-describedby="composer-prompt-error" placeholder="${escapeHtml(activeClarification() ? '回答上面的问题。发送后当前任务会继续。' : showLiveTaskCopy() ? '可以继续补充。发送后会在当前任务结束后接着做。' : model.composer.placeholder)}" ${canCompose ? '' : 'disabled'}></textarea>
             <div class="composer-bottom">
               <div class="composer-context">
-                <span class="composer-project">${escapeHtml(workspaceTitle)}</span>${renderComposerModelPicker()}
+                ${model.activeThreadId
+                  ? `<span class="composer-project" data-composer-project-label>${escapeHtml(workspaceTitle)}</span>`
+                  : `<button class="composer-project composer-project-button" type="button" data-action="open-project-picker" title="点击切换新任务的项目" aria-label="切换项目：${escapeHtml(workspaceTitle)}" ${running || liveTaskRunning() || workspaceChanging ? 'disabled' : ''}><i data-lucide="folder"></i><span data-composer-project-label>${escapeHtml(workspaceTitle)}</span><i data-lucide="chevron-down"></i></button>`}${renderComposerModelPicker()}
                 ${accessControls.buttonHTML('access-mode-composer')}
               </div>
               <div class="composer-actions">
@@ -5604,6 +5814,7 @@ const render = (): void => {
   const navigationRail = document.querySelector<HTMLElement>('.navigation-rail');
   if (navigationRail) navigationRail.scrollTop = navigationScrollTop;
   const renderedTranscript = app.querySelector<HTMLElement>('.transcript');
+  observeTranscriptResize(renderedTranscript);
   const scrollVersion = transcriptInputVersion;
   requestAnimationFrame(() => {
     if (navigationRail?.isConnected) navigationRail.scrollTop = navigationScrollTop;
@@ -5637,7 +5848,7 @@ const renderWithFallback = (background = false): void => {
   } catch (error) {
     // 渲染异常绝不能静默白屏：把错误直接画到页面上，方便定位。
     console.error('render failed', error);
-    app.innerHTML = `<div class="empty-state" style="padding:32px"><h2>界面渲染出错</h2><p style="white-space:pre-wrap;font-family:monospace">${String(error instanceof Error ? error.stack : error).replace(/[<>&]/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' } as Record<string, string>)[ch] ?? ch)}</p><p>可以点击下方按钮重试或新建任务。</p><button id="render-retry" style="padding:8px 16px;cursor:pointer">重试渲染</button></div>`;
+    app.innerHTML = `<div class="empty-state" style="padding:32px"><h2>界面渲染出错</h2><p style="white-space:pre-wrap;font-family:monospace">${escapeHtml(error instanceof Error ? error.stack : error)}</p><p>可以点击下方按钮重试或新建任务。</p><button id="render-retry" style="padding:8px 16px;cursor:pointer">重试渲染</button></div>`;
     const retry = document.getElementById('render-retry');
     retry?.addEventListener('click', () => { try { render(); } catch { location.reload(); } });
   }
@@ -5784,7 +5995,7 @@ const refreshDashboard = async (options: DashboardRefreshOptions = {}): Promise<
           ...(dreamMaintenance ? { dreamMaintenance } : {})
         },
         feedback: dashboard.feedback,
-        memories: Array.isArray(dashboard.memories) && dashboard.memories.length > 0 ? dashboard.memories : model.memories,
+        memories: Array.isArray(dashboard.memories) ? dashboard.memories : model.memories,
         dreamRuns: dashboard.dreams,
         plugins: dashboard.pluginGovernanceStatus?.state === 'BLOCKED' ? [] : dashboard.plugins,
         pluginVersions: dashboard.pluginGovernanceStatus?.state === 'BLOCKED' ? [] : dashboard.pluginVersions ?? [],
@@ -5929,7 +6140,7 @@ const refreshGovernance = async (options: { allowDuringRun?: boolean } = {}): Pr
     update({
       ...model,
       projectionVersion: model.projectionVersion + 1,
-      memories: Array.isArray(dashboard.memories) && dashboard.memories.length > 0 ? dashboard.memories : model.memories,
+      memories: Array.isArray(dashboard.memories) ? dashboard.memories : model.memories,
       dreamRuns: dashboard.dreams,
       plugins: dashboard.pluginGovernanceStatus?.state === 'BLOCKED' ? [] : dashboard.plugins,
       pluginVersions: dashboard.pluginGovernanceStatus?.state === 'BLOCKED' ? [] : dashboard.pluginVersions ?? [],
@@ -6044,6 +6255,7 @@ const runGovernanceAction = async (action: string, element: HTMLElement): Promis
 
 const verificationFailureCopy: Readonly<Partial<Record<string, string>>> = {
   EXTERNAL_EVIDENCE_MISSING: '未取得足以核实回答的外部资料。可以查看已有结果，或补充可核实的来源。',
+  SOURCE_COVERAGE_INCOMPLETE: '设计审查尚未读取实现源码，当前结论仍需补充源码证据。',
   EXECUTION_EVIDENCE_MISSING: '执行记录缺少验收所需的证据。请查看诊断详情中的检查结果。',
   RESULT_CONTRADICTS_EVIDENCE: '回答与已取得的证据不一致，未通过验收。',
   GOAL_CONFLICT: '回答或操作超出了当前任务的范围。',
@@ -6060,7 +6272,9 @@ const runtimeVerificationFailure = (payload: NonNullable<RuntimeEvent['payload']
   const reason = checks.find(check => check.id === 'jev-behavior-judge')?.message;
   const code = Array.isArray(payload.failureCodes) && payload.failureCodes.includes('EXTERNAL_EVIDENCE_MISSING')
     ? 'EXTERNAL_EVIDENCE_MISSING'
-    : ['RETRY_VERIFICATION', 'RESTORE_VERIFICATION_SERVICE'].includes(String(payload.nextAction))
+    : Array.isArray(payload.failureCodes) && payload.failureCodes.includes('SOURCE_COVERAGE_INCOMPLETE')
+      ? 'SOURCE_COVERAGE_INCOMPLETE'
+      : ['RETRY_VERIFICATION', 'RESTORE_VERIFICATION_SERVICE'].includes(String(payload.nextAction))
       ? 'VERIFICATION_SERVICE_UNAVAILABLE'
       : typeof reason === 'string' ? reason : undefined;
   if (!code || !Object.hasOwn(verificationFailureCopy, code)) return undefined;
@@ -6079,6 +6293,13 @@ const runtimeFailureText = (event: RuntimeEvent, diagnostic = false): string => 
   }
   const reason = typeof payload.error === 'string' ? payload.error : typeof payload.message === 'string' ? payload.message : typeof payload.text === 'string' ? payload.text : '';
   const code = typeof payload.errorCode === 'string' ? payload.errorCode : typeof payload.code === 'string' ? payload.code : '';
+  const displayReason = reason === code
+    ? ''
+    : code && reason.startsWith(`${code}:`)
+      ? reason.slice(code.length + 1).trim()
+      : reason;
+  const summary = typeof payload.summary === 'string' ? payload.summary.trim() : '';
+  const displaySummary = summary && summary !== code && summary !== displayReason ? summary : '';
   const recoveryCode = code || reason;
   const clarificationText = clarificationFailureText(code) ?? clarificationFailureText(recoveryCode);
   if (clarificationText) return `${clarificationText}（${code || recoveryCode}）`;
@@ -6095,7 +6316,7 @@ const runtimeFailureText = (event: RuntimeEvent, diagnostic = false): string => 
     return `${reasonDisplayLabel('SIDE_EFFECT_OUTCOME_UNCERTAIN')}（SIDE_EFFECT_OUTCOME_UNCERTAIN）${stepId}`;
   }
   const phase = typeof payload.phase === 'string' ? payload.phase : '';
-  const detailKeys = ['failurePhase', 'failureStatus', 'stepId', 'stepErrorCode', 'reasonCode', 'cause', 'status', 'reportStatus', 'nextAction'];
+  const detailKeys = ['failurePhase', 'failureStatus', 'stepId', 'stepErrorCode', 'reasonCode', 'cause', 'status', 'reportStatus', 'nextAction', 'transportPhase', 'transportCause', 'httpStatus', 'transportAttempts'];
   const details = (Array.isArray(payload.failureCodes) && payload.failureCodes.length ? [`失败码：${payload.failureCodes.join(', ')}`] : [])
     .concat(detailKeys.map((key) => typeof payload[key] === 'string' || typeof payload[key] === 'number' ? `${key}：${String(payload[key])}` : '').filter(Boolean));
   const failedChecks = Array.isArray(payload.checks)
@@ -6108,7 +6329,8 @@ const runtimeFailureText = (event: RuntimeEvent, diagnostic = false): string => 
     : [];
   const tool = typeof payload.toolName === 'string' ? `工具：${payload.toolName}` : typeof payload.name === 'string' ? `工具：${payload.name}` : '';
   const approvalHint = approvalFailureHint(payload);
-  const parts = [approvalHint, phase && `阶段：${phase}`, tool, code && `错误码：${code}`, reason, ...details, ...failedChecks].filter(Boolean);
+  const codeLabel = code === 'HARNESS_EVENT_TOO_LARGE' || code === 'MODEL_TRANSPORT' ? reasonDisplayLabel(code) : '';
+  const parts = [approvalHint, phase && `阶段：${phase}`, tool, codeLabel, code && `错误码：${code}`, displayReason, displaySummary, ...details, ...failedChecks].filter(Boolean);
   if (parts.length) return parts.join(' · ');
   return details.length ? details.join(' · ') : '任务运行失败：运行时未提供具体原因，请检查对应工具结果和计划步骤。';
 };
@@ -6116,7 +6338,7 @@ const runtimeFailureText = (event: RuntimeEvent, diagnostic = false): string => 
 const runtimeFailureItem = (event: RuntimeEvent) => {
   const payload = event.payload ?? {};
   const failure = runtimeVerificationFailure(payload);
-  const build = typeof payload.runtimeBuildId === 'string' ? `运行构建 ${payload.runtimeBuildId}` : '';
+  const build = typeof payload.runtimeBuildId === 'string' ? `运行时版本：${payload.runtimeBuildId}` : '';
   return {
     body: [planFailureMessage(payload, runtimeFailureText(event), failure?.code), build].filter(Boolean).join('\n'),
     ...(failure ? {
@@ -6127,7 +6349,11 @@ const runtimeFailureItem = (event: RuntimeEvent) => {
 };
 
 const logRuntimeFailure = (event: RuntimeEvent, source: string): void => {
-  console.error('[runtime-failure]', { source, kind: event.kind, runId: event.runId, sequence: event.sequence, payload: event.payload });
+  const failureClass = toolOutcomeClassForEvent(event.payload ?? {});
+  const payload = { source, kind: event.kind, runId: event.runId, sequence: event.sequence, failureClass, payload: event.payload };
+  if (failureClass === 'EXPECTED_MISS') console.debug('[runtime-probe]', payload);
+  else if (failureClass === 'BLOCKED') console.warn('[runtime-blocked]', payload);
+  else console.error('[runtime-failure]', payload);
 };
 
 const runtimeEventText = (event: RuntimeEvent): string => {
@@ -6181,7 +6407,7 @@ function toolTimeoutText(name: string, timeoutMs: unknown): string {
 }
 
 const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined => {
-  const payload = event.payload ?? {};
+  const payload = unwrapHistoryEventPayload(event);
   const text = (value: unknown, fallback = '') => typeof value === 'string' ? value : fallback;
   const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
   const digestSuffix = (value: unknown) => typeof value === 'string' && value.length > 18 ? ` · ${value.slice(0, 18)}...` : '';
@@ -6201,9 +6427,21 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
   switch (persistedKind) {
     case 'TaskHarnessProgress':
       return { ...common, kind: 'STATUS', title: '执行记录', body: harnessProgressText(payload), status: 'COMPLETE' };
-    case 'TaskRunCreated':
-      return { ...common, kind: 'STATUS', title: '任务已创建', body: '已恢复该次任务的结构化运行记录。', status: 'COMPLETE',
-        ...(Array.isArray(payload.images) ? { images: payload.images } : {}) };
+    case 'TaskRunCreated': {
+      const promptText = text(payload.promptText, '').trim();
+      const images = Array.isArray(payload.images) && payload.images.length ? payload.images : undefined;
+      if (promptText || images) {
+        return {
+          ...common,
+          kind: 'USER',
+          title: '你',
+          body: promptText || `图片输入（${images!.length} 张）`,
+          status: 'COMPLETE',
+          ...(images ? { images } : {})
+        };
+      }
+      return { ...common, kind: 'STATUS', title: '任务已创建', body: '已恢复该次任务的结构化运行记录。', status: 'COMPLETE' };
+    }
     case 'RunStateChanged':
       return {
         ...common,
@@ -6265,6 +6503,7 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
       const toolName = toolDisplayLabel(rawToolName);
       const failure = payload.ok === false || text(payload.status, '').toUpperCase() === 'FAILED';
       const errorCode = text(payload.errorCode, '');
+      const failureClass = failure ? toolOutcomeClassForEvent(payload) : undefined;
       const message = text(payload.message, '');
       const outputChars = number(payload.outputChars);
       const { commandLine, display: commandDisplay } = commandLineForToolEvent(rawToolName, payload);
@@ -6273,20 +6512,24 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
       const completedTargetPath = pathForToolEvent(payload);
       const reasonLabel = errorCode ? reasonDisplayLabel(errorCode) : '';
       const extraMessage = message && message !== 'handler failed' && message !== errorCode && message !== reasonLabel ? message : '';
+      const isEvidenceDeferred = errorCode.toUpperCase() === 'TOOL_ACTION_REQUIRES_EVIDENCE';
+      const failureLabel = isEvidenceDeferred ? '需补充信息' : failureClass === 'EXPECTED_MISS' ? '未命中' : failureClass === 'BLOCKED' ? '已拦截' : '失败';
       const detail = failure
-        ? payload.timedOut === true ? toolTimeoutText(rawToolName, payload.timeoutMs) : ['失败', reasonLabel, extraMessage].filter(Boolean).join('：')
+        ? payload.timedOut === true ? toolTimeoutText(rawToolName, payload.timeoutMs) : [failureLabel, reasonLabel, extraMessage].filter(Boolean).join('：')
         : ['已完成', outputChars === undefined ? '' : `输出 ${outputChars.toLocaleString('zh-CN')} 字符`].filter(Boolean).join(' · ');
       return {
         ...common,
         kind: failure ? 'ERROR' : 'STATUS',
-        title: payload.invocationAttempted === false ? '工具未执行' : '工具结果',
-        body: `${failure ? '无法完成' : '已完成'}：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''}${detail ? ` · ${detail}` : ''}`,
+        title: failure ? (isEvidenceDeferred ? '工具待补充信息' : payload.invocationAttempted === false ? '工具未执行' : `工具${failureLabel}`) : '工具结果',
+        body: `${failure ? failureLabel : '已完成'}：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''}${detail ? ` · ${detail}` : ''}`,
         status: failure ? 'ERROR' : 'COMPLETE',
         toolName: rawToolName,
         commandText: commandLine || (typeof payload.command === 'string' ? payload.command : undefined),
         ...(outputTail ? { outputTail } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
         ...(completedTargetPath ? { targetPath: completedTargetPath } : {}),
+        ...(errorCode ? { failureReasonCode: errorCode } : {}),
+        ...(failureClass ? { failureClass } : {}),
         evidenceKind: 'terminal',
         truncated: payload.truncated === true
       };
@@ -6302,22 +6545,30 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
           return `${typeof item.id === 'string' ? item.id : 'unknown'}${typeof item.message === 'string' ? `：${item.message}` : ''}`;
         });
       const failures = Array.isArray(payload.failureCodes) ? payload.failureCodes.filter((code): code is string => typeof code === 'string').slice(0, 8) : [];
+      const rawStatus = text(payload.status, 'UNKNOWN').toUpperCase();
+      const rawSummaryText = text(payload.summary, '').trim();
+      const summaryText = rawSummaryText.replace(/^Jev behavior judgment:\s*(PASS|FAIL|UNCERTAIN)$/iu, (_, s: string) =>
+        s.toUpperCase() === 'PASS' ? '行为核验通过' : s.toUpperCase() === 'FAIL' ? '行为核验未通过' : '部分环节待确认');
+      const sourceText = text(payload.source, '').trim();
+      const evidenceRefs = Array.isArray(payload.evidenceRefs) ? payload.evidenceRefs.filter(ref => typeof ref === 'string') : [];
       const bodyParts = [
-        statusDisplayLabel(text(payload.status, 'UNKNOWN')),
-        text(payload.summary, '未提供摘要'),
-        failures.length ? `失败码 ${failures.join(', ')}` : '',
+        statusDisplayLabel(rawStatus),
+        summaryText,
+        failures.length ? `原因：${failures.map(code => reasonDisplayLabel(code)).join('、')}` : '',
         failedChecks.length ? `失败检查 ${failedChecks.join('；')}` : '',
         text(payload.reasonCode, '') ? `判断依据 ${reasonDisplayLabel(payload.reasonCode)}` : '',
-        Array.isArray(payload.evidenceRefs) && payload.evidenceRefs.length ? `证据引用：${payload.evidenceRefs.filter(ref => typeof ref === 'string').join('、')}` : '',
+        sourceText && !rawSummaryText ? `来源 ${humanizeCode(sourceText, sourceText)}` : '',
+        evidenceRefs.length ? `已核对 ${evidenceRefs.length} 项记录` : '',
         text(payload.nextAction, '') ? `下一步 ${text(payload.nextAction, '')}` : ''
       ].filter(Boolean);
+      if (bodyParts.length <= 1) bodyParts.push('未提供摘要');
       return {
         ...common,
-        kind: payload.status === 'FAIL' ? 'ERROR' : 'STATUS',
+        kind: rawStatus === 'FAIL' ? 'ERROR' : 'STATUS',
         title: persistedKind === 'SemanticVerificationCompleted' ? '语义验证结果' : '验证结果',
         evidenceKind: persistedKind === 'SemanticVerificationCompleted' ? 'semantic-verification-summary' : 'rule-verification-summary',
         body: bodyParts.join(' · '),
-        status: payload.status === 'FAIL' ? 'ERROR' : payload.status === 'PASS' ? 'COMPLETE' : 'PENDING'
+        status: rawStatus === 'FAIL' ? 'ERROR' : rawStatus === 'PASS' ? 'COMPLETE' : 'PENDING'
       };
     }
     case 'CouncilPlanReviewCompleted':
@@ -6344,11 +6595,22 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
         ...common,
         kind: 'STATUS',
         title: '任务完成',
+        ...(payload.responseUnavailable === true ? { evidenceKind: 'conversation-notice' } : {}),
         body: payload.responseUnavailable === true
           ? '任务已完成，但本地没有可恢复的模型回复正文（旧版未保存或文件已丢失）。'
           : `已完成${digestSuffix(payload.outputDigest)}`,
         status: 'COMPLETE'
       };
+    case 'TaskRunPaused': {
+      const pausedEvent = { ...event, payload } as RuntimeEvent;
+      return {
+        ...common,
+        kind: 'STATUS',
+        title: '任务已暂停',
+        ...runtimeFailureItem(pausedEvent),
+        status: 'PENDING'
+      };
+    }
     case 'TaskRunFailed': {
       const failureEvent = { ...event, payload } as RuntimeEvent;
       return {
@@ -6368,36 +6630,18 @@ const replayThreadEvents = (base: HarnessReadModel, events: RuntimeEvent[]): Har
   // The backend returns one chronological page. Do not sort/truncate the full
   // history here, or older pages would silently become inaccessible.
   const seen = new Set<string>();
-  const completedToolCounts = new Map<string, number>();
-  const notExecutedToolIds = new Set<string>();
-  for (const event of events) {
-    const persistedKind = typeof event.payload?.persistedKind === 'string' ? event.payload.persistedKind : event.kind;
-    if (persistedKind === 'ToolActionNotExecuted' && typeof event.payload?.id === 'string') {
-      notExecutedToolIds.add(`${event.runId}:${event.payload.id}`);
-    }
-    if (persistedKind !== 'ToolInvocationCompleted') continue;
-    const name = typeof event.payload?.name === 'string' ? event.payload.name : '';
-    if (name) completedToolCounts.set(name, (completedToolCounts.get(name) ?? 0) + 1);
-  }
+  const seenVerificationKeys = new Set<string>();
+  const shouldSuppressToolRequest = planHistoryToolRequestSuppression(events);
   const timeline: TimelineItem[] = [];
   for (const event of events) {
-    const eventPersistedKind = typeof event.payload?.persistedKind === 'string' ? event.payload.persistedKind : event.kind;
-    if (eventPersistedKind === 'ToolCallRequested') {
-      if (typeof event.payload?.id === 'string' && notExecutedToolIds.has(`${event.runId}:${event.payload.id}`)) continue;
-      const name = typeof event.payload?.name === 'string' ? event.payload.name : '';
-      const remaining = completedToolCounts.get(name) ?? 0;
-      // A completed invocation is rendered by its terminal result. Keep a
-      // request row only when no durable result exists (for example a crash
-      // between request and invocation).
-      if (remaining > 0) {
-        completedToolCounts.set(name, remaining - 1);
-        continue;
-      }
+    const unwrappedPayload = unwrapHistoryEventPayload(event);
+    const persistedKind = typeof unwrappedPayload.persistedKind === 'string' ? unwrappedPayload.persistedKind : event.kind;
+    if (persistedKind === 'ToolCallRequested' && shouldSuppressToolRequest(event)) {
+      continue;
     }
     const item = replayEventTimelineItem(event);
     if (!item || seen.has(item.itemId)) continue;
-    const persistedKind = typeof event.payload?.persistedKind === 'string' ? event.payload.persistedKind : event.kind;
-    const thinkingText = typeof event.payload?.thinkingText === 'string' ? event.payload.thinkingText.trim() : '';
+    const thinkingText = typeof unwrappedPayload.thinkingText === 'string' ? unwrappedPayload.thinkingText.trim() : '';
     if ((persistedKind === 'TaskRunCompleted' || persistedKind === 'TaskRunFailed') && thinkingText) {
       timeline.push({
         itemId: `${item.itemId}-thinking`,
@@ -6414,20 +6658,24 @@ const replayThreadEvents = (base: HarnessReadModel, events: RuntimeEvent[]): Har
         thinkingCompletedAtMs: item.createdAtMs
       });
     }
-    if (event.payload?.persistedKind === 'TaskRunFailed'
-      && typeof event.payload.responseText === 'string' && event.payload.responseText.trim()) {
+    if (persistedKind === 'TaskRunFailed'
+      && typeof unwrappedPayload.responseText === 'string' && unwrappedPayload.responseText.trim()) {
       timeline.push({ ...item, itemId: `${item.itemId}-response`, kind: 'AGENT',
         title: item.failureReasonCode === 'EXTERNAL_EVIDENCE_MISSING' ? 'dda（已有结果）' : 'dda（中断前的回复）',
-        body: event.payload.responseText, status: 'COMPLETE', failureReasonCode: undefined, diagnosticDetail: undefined });
+        body: unwrappedPayload.responseText, status: 'COMPLETE', failureReasonCode: undefined, diagnosticDetail: undefined });
     }
     seen.add(item.itemId);
     timeline.push(item);
-    if (event.payload?.persistedKind === 'VerificationCompleted') {
-      const checks = appendVerificationChecks({ ...base, timeline: [] }, event.payload.checks, event.runId).timeline;
-      timeline.push(...checks.map((check, index) => ({ ...check,
-        itemId: `${item.itemId}-check-${index}`, eventId: event.eventId,
-        createdAtMs: item.createdAtMs
-      })));
+    if (persistedKind === 'VerificationCompleted') {
+      const dedupKey = verificationEventDedupKey(event, unwrappedPayload);
+      if (!dedupKey || !seenVerificationKeys.has(dedupKey)) {
+        if (dedupKey) seenVerificationKeys.add(dedupKey);
+        const checks = appendVerificationChecks({ ...base, timeline: [] }, unwrappedPayload.checks, event.runId).timeline;
+        timeline.push(...checks.map((check, index) => ({ ...check,
+          itemId: `${item.itemId}-check-${index}`, eventId: event.eventId,
+          createdAtMs: item.createdAtMs
+        })));
+      }
     }
   }
   return { ...base, projectionVersion: base.projectionVersion + 1, timeline };
@@ -6523,6 +6771,7 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
   const outputChars = typeof payload.outputChars === 'number' && Number.isFinite(payload.outputChars) ? payload.outputChars : undefined;
   const message = typeof payload.message === 'string' ? payload.message : '';
   const errorCode = typeof payload.errorCode === 'string' ? payload.errorCode : '';
+  const failureClass = failed ? toolOutcomeClassForEvent(payload) : undefined;
   const digest = typeof payload.outputDigest === 'string' ? payload.outputDigest : undefined;
   const timedOut = failed && payload.timedOut === true;
   const timeoutMs = Number.isInteger(payload.timeoutMs) ? Number(payload.timeoutMs) : undefined;
@@ -6535,13 +6784,15 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
   const exitCode = failed ? exitCodeForToolEvent(toolPayload) : undefined;
   const targetPath = pathForToolEvent(toolPayload);
   const reasonLabel = errorCode ? reasonDisplayLabel(errorCode) : '';
+  const isEvidenceDeferred = errorCode.toUpperCase() === 'TOOL_ACTION_REQUIRES_EVIDENCE';
+  const failureLabel = isEvidenceDeferred ? '需补充信息' : failureClass === 'EXPECTED_MISS' ? '未命中' : failureClass === 'BLOCKED' ? '已拦截' : '失败';
   const distinctMessage = message && message.trim() !== 'handler failed' && message.trim() !== errorCode.trim() && message.trim() !== reasonLabel.trim() ? message : '';
   const body = !isResult
     ? `正在${toolName.replace(/^查看|^读取|^执行|^运行|^发送/, '')}${commandDisplay ? ` · ${commandDisplay}` : ''}`
     : failed
       ? (timedOut
           ? `无法完成：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''} · ${timeoutText}`
-          : `无法完成：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''}${errorCode ? ` · ${reasonDisplayLabel(errorCode)}` : ''}${distinctMessage ? ` · ${distinctMessage}` : ''}`)
+          : `${failureLabel}：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''}${errorCode ? ` · ${reasonDisplayLabel(errorCode)}` : ''}${distinctMessage ? ` · ${distinctMessage}` : ''}`)
       : `已完成：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''}${outputChars !== undefined ? ` · 输出 ${outputChars.toLocaleString('zh-CN')} 字符` : ''}`;
   return {
     itemId: toolTimelineItemId(event, callId || rawName),
@@ -6551,7 +6802,7 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
     operationId: callId || undefined,
     toolCallId: callId || undefined,
     kind: failed ? 'ERROR' : 'STATUS',
-    title: failed ? (payload.invocationAttempted === false ? '工具未执行' : '工具执行失败') : isResult ? '工具执行完成' : '正在调用工具',
+    title: failed ? (isEvidenceDeferred ? '工具待补充信息' : payload.invocationAttempted === false ? '工具未执行' : `工具${failureLabel}`) : isResult ? '工具执行完成' : '正在调用工具',
     body,
     status: failed ? 'ERROR' : isResult ? 'COMPLETE' : 'STREAMING',
     createdAtMs: Number.isFinite(event.emittedAtMs) ? event.emittedAtMs : Date.now(),
@@ -6565,7 +6816,9 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
     commandText: commandLine || (typeof payload.command === 'string' ? payload.command : undefined),
     ...(outputTail ? { outputTail } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
-    ...(targetPath ? { targetPath } : {})
+    ...(targetPath ? { targetPath } : {}),
+    ...(errorCode ? { failureReasonCode: errorCode } : {}),
+    ...(failureClass ? { failureClass } : {})
   };
 };
 
@@ -6582,6 +6835,36 @@ const getInlineThinkState = (key: string): ThinkingStreamState => {
     }
   }
   return state;
+};
+
+const streamingStepScope = (payload: Record<string, unknown>): StreamingScope => ({
+  stepId: typeof payload.stepId === 'string' && payload.stepId.trim() ? payload.stepId.trim() : undefined,
+  attempt: typeof payload.attempt === 'number' && Number.isInteger(payload.attempt) && payload.attempt > 0 ? payload.attempt : undefined
+});
+
+const inlineThinkStateKey = (runId: string, round: number, scope?: StreamingScope): string => {
+  const safeRound = Number.isInteger(round) && round > 0 ? round : 1;
+  const stepId = typeof scope?.stepId === 'string'
+    ? scope.stepId.trim().replace(/[^a-zA-Z0-9._:-]+/gu, '_').slice(0, 64)
+    : '';
+  if (!stepId) return `${runId}:r${safeRound}`;
+  const attempt = typeof scope?.attempt === 'number' && Number.isInteger(scope.attempt) && scope.attempt > 0
+    ? scope.attempt
+    : 1;
+  return `${runId}:s${stepId}:a${attempt}:r${safeRound}`;
+};
+
+const parseInlineThinkStateKey = (key: string, runId: string): { round: number; scope?: StreamingScope } => {
+  const suffix = key.slice(runId.length + 1);
+  const scoped = /^s(.+):a(\d+):r(\d+)$/u.exec(suffix);
+  if (scoped) {
+    return {
+      scope: { stepId: scoped[1], attempt: Number(scoped[2]) },
+      round: Number(scoped[3])
+    };
+  }
+  const legacy = /^r(\d+)$/u.exec(suffix);
+  return { round: legacy ? Number(legacy[1]) : 1 };
 };
 
 document.addEventListener('click', (event) => {
@@ -6638,10 +6921,6 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     touchSessionUsage(usageOwnerId);
     return;
   }
-  // Role activity rows reflect real runtime progress, applied once per
-  // filtered event; unrelated kinds return the model unchanged.
-  const roleProjection = applyRuntimeSubAgentEvent(model, event);
-  if (roleProjection !== model) { model = roleProjection; scheduleRender(); }
   if (event.kind === 'run.started' && lastSubmitReceipt) {
     lastSubmitReceipt.status = 'accepted';
     scheduleRender();
@@ -6702,10 +6981,9 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       THREAD_INITIALIZATION: '正在准备会话', INITIAL_GIT_AUDIT: '正在核对工作区版本',
       EXECUTION_STATE_LOAD: '正在准备执行记录', MEMORY_STORE_LOAD: '正在读取记忆',
       PROFILE_STORE_LOAD: '正在读取执行配置', CREDIT_BLAME_LOAD: '正在读取历史评估',
-      MODEL_EGRESS_LOAD: '正在读取调用记录', ROLE_CONTEXT_STORE_LOAD: '正在准备角色记录',
-      TRAJECTORY_READ: '正在读取任务轨迹', READY_FOR_CLASSIFICATION: '正在分析任务类型',
-      ROUTE_SELECTION: '正在选择执行方案', ROLE_BINDING_RESOLUTION: '正在准备模型配置',
-      ROLE_CONTEXT_ALLOCATION: '正在准备执行', ROLE_CONTEXT_ALLOCATION_COMPLETE: '正在准备执行',
+      MODEL_EGRESS_LOAD: '正在读取调用记录',
+      TRAJECTORY_READ: '正在读取任务轨迹', READY_FOR_CLASSIFICATION: '正在准备执行',
+      MODEL_RESOLUTION: '正在准备模型配置',
       WORKSPACE_SNAPSHOT: '正在读取工作区文件'
     };
     if (running && typeof payload.phase === 'string' && phases[payload.phase]) {
@@ -6722,51 +7000,6 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       next = applyClarificationClear(next, event.runId, 'CLOSED');
     }
     update(next);
-    return;
-  }
-  if (event.kind === 'role.reasoning_delta') {
-    const role = typeof payload.role === 'string' ? payload.role : '';
-    const delta = typeof payload.text === 'string' ? payload.text : '';
-    if (delta && (role === 'planner' || role === 'executor')) {
-      const turnKey = typeof payload.turnId === 'string' && payload.turnId ? payload.turnId : role;
-      const label = role === 'planner' ? '思考规划' : '思考过程';
-      model = upsertStreamingThinking(model, `${event.runId}-thinking-${turnKey}`, delta, {
-        runId: event.runId,
-        label
-      });
-    }
-    scheduleRender();
-    return;
-  }
-  if (event.kind === 'role.turn_started' || event.kind === 'role.text_delta' || event.kind === 'role.turn_completed' || event.kind === 'planner.restored') {
-    if (event.kind === 'role.turn_completed') {
-      const turnKey = typeof payload.turnId === 'string' && payload.turnId ? payload.turnId : '';
-      if (turnKey) {
-        model = upsertStreamingThinking(model, `${event.runId}-thinking-${turnKey}`, '', {
-          complete: true,
-          runId: event.runId
-        });
-      }
-    }
-    scheduleRender();
-    return;
-  }
-  if (event.kind === 'plan.created') {
-    const steps = Array.isArray(payload.steps) ? payload.steps as Array<{ stepId?: unknown; summary?: unknown }> : [];
-    const lines = steps
-      .map((s, idx) => `${idx + 1}. ${typeof s?.summary === 'string' && s.summary.trim() ? s.summary.trim() : String(s?.stepId ?? '')}`)
-      .filter((line) => line.length > 3);
-    const requirementLine = requirementsSummary(payload.requirements);
-    if (lines.length > 0) {
-      if (requirementLine) lines.push(requirementLine);
-      model = completeAllStreamingThinking(model, event.runId);
-      model = upsertStreamingThinking(model, `${event.runId}-plan-summary`, lines.join('\n'), {
-        complete: true,
-        runId: event.runId,
-        label: '规划执行步骤'
-      });
-      scheduleRender();
-    }
     return;
   }
   if (event.kind === 'clarification.requested') {
@@ -6801,39 +7034,18 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     update(applyClarificationClear(model, event.runId, close, close === 'ANSWERED' ? pending?.pendingAnswer || preview : undefined));
     return;
   }
-  if (event.kind === 'RoleContextAllocated' || event.kind === 'RoleContextStateChanged') {
-    scheduleRender();
-    return;
-  }
-  if (event.kind === 'role.contexts_reconciled') {
-    const owned = reconciledContextsForTask(event);
-    if (owned.length === 0) return;
-    update(appendTimelineItem(model, {
-      itemId: `runtime-${eventKey}`,
-      runId: event.runId,
-      kind: 'ERROR',
-      title: '角色上下文恢复',
-      body: `检测到上次运行异常退出，已标记 ${owned.length} 个角色上下文失败。`,
-      status: 'ERROR'
-    }));
-    return;
-  }
   if (event.kind === 'route.selected' && isBlockedRouteSelection(payload)) return;
-  if (event.kind === 'task.classified' || event.kind === 'task.prechecked' || event.kind === 'route.selected' || event.kind === 'role.contexts_allocated') {
+  if (event.kind === 'task.classified' || event.kind === 'task.prechecked' || event.kind === 'route.selected') {
     const title = event.kind === 'task.classified'
       ? '任务分类'
       : event.kind === 'task.prechecked'
         ? '安全预检'
-        : event.kind === 'route.selected'
-          ? '执行路由'
-          : '角色上下文';
+        : '执行路由';
     const body = event.kind === 'task.classified'
       ? `任务类型：${readableTaskClass(typeof payload.taskClass === 'string' ? payload.taskClass : '')}`
       : event.kind === 'task.prechecked'
         ? `${statusDisplayLabel(payload.status, '未读取')}${payload.reason ? ` · ${reasonDisplayLabel(payload.reason)}` : ''}`
-        : event.kind === 'route.selected'
-          ? `${humanizeCode(payload.taskClass, '当前任务')} · ${payload.reason ? reasonDisplayLabel(payload.reason) : '已通过安全检查'}`
-          : `已分配 ${Array.isArray(payload.contexts) ? payload.contexts.length : 0} 个独立上下文`;
+        : `${humanizeCode(payload.taskClass, '当前任务')} · ${payload.reason ? reasonDisplayLabel(payload.reason) : '已通过安全检查'}`;
     update(appendTimelineItem(model, { kind: 'STATUS', title, body, status: 'COMPLETE' }));
     return;
   }
@@ -6841,7 +7053,8 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     const delta = typeof payload.text === 'string' ? payload.text : '';
     if (delta) {
       const roundNum = typeof payload.round === 'number' && Number.isInteger(payload.round) ? payload.round : 1;
-      const thinkingId = `${event.runId}-thinking-r${roundNum}`;
+      const scope = streamingStepScope(payload);
+      const thinkingId = streamingThinkingItemId(event.runId, roundNum, scope);
       model = upsertStreamingThinking(model, thinkingId, delta, {
         runId: event.runId,
         label: '思考过程'
@@ -6854,9 +7067,10 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     runtimeStreamObserved = true;
     const rawDelta = typeof payload.text === 'string' ? payload.text : '';
     const roundNum = typeof payload.round === 'number' && Number.isInteger(payload.round) ? payload.round : 1;
-    const thinkState = getInlineThinkState(`${event.runId}:r${roundNum}`);
+    const scope = streamingStepScope(payload);
+    const thinkState = getInlineThinkState(inlineThinkStateKey(event.runId, roundNum, scope));
     const { visibleDelta, thinkingDelta } = consumeInlineThinkDelta(thinkState, rawDelta);
-    const thinkingId = `${event.runId}-thinking-r${roundNum}`;
+    const thinkingId = streamingThinkingItemId(event.runId, roundNum, scope);
     if (thinkingDelta) {
       model = upsertStreamingThinking(model, thinkingId, thinkingDelta, {
         runId: event.runId,
@@ -6867,7 +7081,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       if (!thinkState.inThink) {
         model = upsertStreamingThinking(model, thinkingId, '', { complete: true, runId: event.runId });
       }
-      const streamId = streamingResponseItemId(event.runId, roundNum);
+      const streamId = streamingResponseItemId(event.runId, roundNum, scope);
       model = completeStreamingResponses(model, event.runId, streamId);
       model = upsertStreamingAgent(model, streamId, visibleDelta, false, event.runId);
     }
@@ -6876,23 +7090,25 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
   }
   if (event.kind === 'model.stream_retry') {
     const roundNum = typeof payload.round === 'number' && Number.isInteger(payload.round) ? payload.round : 1;
-    inlineThinkStates.delete(`${event.runId}:r${roundNum}`);
+    const scope = streamingStepScope(payload);
+    inlineThinkStates.delete(inlineThinkStateKey(event.runId, roundNum, scope));
     const chars = typeof payload.discardedTextChars === 'number' && Number.isFinite(payload.discardedTextChars)
       ? payload.discardedTextChars
       : 0;
     const reasoningChars = typeof payload.discardedReasoningChars === 'number' && Number.isFinite(payload.discardedReasoningChars)
       ? payload.discardedReasoningChars
       : 0;
-    model = discardStreamingTail(model, streamingResponseItemId(event.runId, roundNum), chars);
+    model = discardStreamingTail(model, streamingResponseItemId(event.runId, roundNum, scope), chars);
     if (reasoningChars > 0) {
-      model = discardStreamingTail(model, `${event.runId}-thinking-r${roundNum}`, reasoningChars);
+      model = discardStreamingTail(model, streamingThinkingItemId(event.runId, roundNum, scope), reasoningChars);
     }
     scheduleRender();
     return;
   }
   if (event.kind === 'harness.context_compacted') {
     const roundNum = typeof payload.round === 'number' && Number.isInteger(payload.round) ? payload.round : 1;
-    inlineThinkStates.delete(`${event.runId}:r${roundNum}`);
+    const scope = streamingStepScope(payload);
+    inlineThinkStates.delete(inlineThinkStateKey(event.runId, roundNum, scope));
     const discarded = typeof payload.discardedTextChars === 'number' && Number.isFinite(payload.discardedTextChars)
       ? payload.discardedTextChars
       : 0;
@@ -6900,10 +7116,10 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       ? payload.discardedReasoningChars
       : 0;
     if (discarded > 0) {
-      model = discardStreamingTail(model, streamingResponseItemId(event.runId, roundNum), discarded);
+      model = discardStreamingTail(model, streamingResponseItemId(event.runId, roundNum, scope), discarded);
     }
     if (discardedReasoning > 0) {
-      model = discardStreamingTail(model, `${event.runId}-thinking-r${roundNum}`, discardedReasoning);
+      model = discardStreamingTail(model, streamingThinkingItemId(event.runId, roundNum, scope), discardedReasoning);
     }
     const beforeKb = typeof payload.beforeChars === 'number' ? Math.round(payload.beforeChars / 1024) : 0;
     const afterKb = typeof payload.afterChars === 'number' ? Math.round(payload.afterChars / 1024) : 0;
@@ -7049,13 +7265,12 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     for (const [key, thinkState] of inlineThinkStates.entries()) {
       if (!key.startsWith(`${event.runId}:`)) continue;
       const tail = flushInlineThinkState(thinkState);
-      const roundSuffix = key.slice(event.runId.length + 1);
+      const { round: roundNum, scope } = parseInlineThinkStateKey(key, event.runId);
       if (tail.thinkingDelta) {
-        model = upsertStreamingThinking(model, `${event.runId}-thinking-${roundSuffix}`, tail.thinkingDelta, { runId: event.runId });
+        model = upsertStreamingThinking(model, streamingThinkingItemId(event.runId, roundNum, scope), tail.thinkingDelta, { runId: event.runId });
       }
       if (tail.visibleDelta) {
-        const roundNum = /^r(\d+)$/.test(roundSuffix) ? Number(roundSuffix.slice(1)) : 1;
-        const streamId = streamingResponseItemId(event.runId, roundNum);
+        const streamId = streamingResponseItemId(event.runId, roundNum, scope);
         model = completeStreamingResponses(model, event.runId, streamId);
         model = upsertStreamingAgent(model, streamId, tail.visibleDelta, false, event.runId);
       }
@@ -7069,6 +7284,21 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     update(setCellsSession(completeStreamingResponses(model, event.runId), undefined));
     const notice = desktopNoticePolicy.runFinished(event.runId, false);
     if (notice) sendDesktopNotice(notice);
+    return;
+  }
+  if (event.kind === 'run.paused') {
+    for (const key of [...inlineThinkStates.keys()]) {
+      if (key.startsWith(`${event.runId}:`)) inlineThinkStates.delete(key);
+    }
+    model = completeAllStreamingThinking(model, event.runId);
+    update(setCellsSession(appendTimelineItem(
+      applyClarificationClear(
+        cancelPendingApprovals(setRunState(appendVerificationChecks(model, payload.checks, event.runId), 'PAUSED')),
+        event.runId,
+        'CLOSED'
+      ),
+      { kind: 'STATUS', title: '任务已暂停', status: 'PENDING', runId: event.runId, ...runtimeFailureItem(event) }
+    ), undefined));
     return;
   }
   if (event.kind === 'run.failed') {
@@ -7146,7 +7376,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       title: labels[event.kind],
       body: `${toolDisplayLabel(typeof payload.capability === 'string' ? payload.capability : '受控操作')}${payload.ok === false ? ' · 失败' : ''}`,
       status: event.kind === 'lease.failed' || payload.ok === false ? 'ERROR' : 'COMPLETE',
-      ...(event.kind === 'lease.claimed' ? {} : { evidenceKind: 'conversation-notice' })
+      ...(event.kind === 'lease.failed' ? { evidenceKind: 'conversation-notice' } : {})
     }));
     return;
   }
@@ -7350,6 +7580,9 @@ const detachArchivedProjectSelection = (id: string): void => {
     try { localStorage.removeItem(LAST_PROJECT_STORAGE_KEY); } catch { /* storage may be unavailable */ }
     lastProjectId = '';
   }
+  if (lastNewTaskProjectId === id || isProjectArchived(lastNewTaskProjectId)) {
+    persistLastNewTaskProjectId(PROJECTLESS_ID);
+  }
   update(clearWorkspace(model));
   resetToNewTask();
   persistNavigation();
@@ -7372,6 +7605,9 @@ const changeProjectArchive = (id: string, archived: boolean): void => {
   if (archived && lastProjectId === id) {
     try { localStorage.removeItem(LAST_PROJECT_STORAGE_KEY); } catch { /* storage may be unavailable */ }
     lastProjectId = '';
+  }
+  if (archived && lastNewTaskProjectId === id) {
+    persistLastNewTaskProjectId(PROJECTLESS_ID);
   }
   if (archived) {
     expandedProjectIds.delete(id);
@@ -7485,6 +7721,14 @@ const continueProjectPickerAction = async (projectId: string): Promise<void> => 
     projectPickerVisible = false;
   }
   if (mode === 'new-task') {
+    if (projectId === PROJECTLESS_ID) {
+      persistLastNewTaskProjectId(PROJECTLESS_ID);
+    } else {
+      const boundProjectId = savedProject?.id
+        ?? (projectPath ? catalogProjectForPath(projectPath)?.id : undefined)
+        ?? projectId;
+      persistLastNewTaskProjectId(boundProjectId);
+    }
     const selectedNow = sessionController.selected();
     if (selectedNow) {
       selectedNow.unboundProject = projectId === PROJECTLESS_ID;
@@ -7599,12 +7843,19 @@ const finishProjectNameDialog = (name: string): void => {
     requestAnimationFrame(() => document.querySelector<HTMLInputElement>('[data-role="project-name"]')?.focus());
     return;
   }
-  rememberProject(flow.path, cleanName, { explicit: true });
+  const saved = rememberProject(flow.path, cleanName, { explicit: true });
   projectNameDialog = undefined;
   projectNameError = '';
   const followUp = flow.followUp;
-  if (followUp?.mode === 'new-task') resetToNewTask();
-  else if (followUp?.mode === 'select-thread') void selectThread(followUp.threadId);
+  if (followUp?.mode === 'new-task') {
+    if (saved) persistLastNewTaskProjectId(saved.id);
+    const selectedNow = sessionController.selected();
+    if (selectedNow) {
+      selectedNow.unboundProject = false;
+      selectedNow.workspacePath = saved?.path ?? flow.path;
+    }
+    resetToNewTask();
+  } else if (followUp?.mode === 'select-thread') void selectThread(followUp.threadId);
   else render();
 };
 
@@ -7696,6 +7947,9 @@ const loadDefaultWorkspace = async (): Promise<void> => {
       if (lastProjectId === archivedDefault || isProjectArchived(lastProjectId)) {
         try { localStorage.removeItem(LAST_PROJECT_STORAGE_KEY); } catch { /* storage may be unavailable */ }
         lastProjectId = '';
+      }
+      if (lastNewTaskProjectId === archivedDefault || isProjectArchived(lastNewTaskProjectId)) {
+        persistLastNewTaskProjectId(PROJECTLESS_ID);
       }
       update(clearWorkspace(model));
       return;
@@ -7821,7 +8075,8 @@ const restoreParkedHistory = (
     loading: false,
     loadingOlder: false,
     hasMore: Boolean(page.hasMore),
-    cursor: page.nextCursor
+    cursor: page.nextCursor,
+    events: page.events.slice()
   };
   activePage = 'workbench';
   settingsVisible = false;
@@ -7891,7 +8146,7 @@ const selectThread = async (threadId: string): Promise<void> => {
   resetLiveTimeline();
   parkHistoryTranscript();
   if (restoreParkedHistory(threadId, selectedThread, renderSerial)) return;
-  const view: HistoryView = { threadId, loading: true, loadingOlder: false, hasMore: false };
+  const view: HistoryView = { threadId, loading: true, loadingOlder: false, hasMore: false, events: [] };
   historyView = view;
   activePage = 'workbench';
   settingsVisible = false;
@@ -7922,6 +8177,7 @@ const selectThread = async (threadId: string): Promise<void> => {
       composer: { ...model.composer, enabled: true }
     };
     view.loading = false;
+    view.events = warmed.page.events.slice();
     view.hasMore = Boolean(warmed.page.hasMore);
     view.cursor = warmed.page.nextCursor;
     renderHistoryView();
@@ -7964,6 +8220,7 @@ const selectThread = async (threadId: string): Promise<void> => {
       () => historyView !== view || historyRenderSerial !== renderSerial || running, 16, timelineRowHooks);
     if (historyView !== view || historyRenderSerial !== renderSerial || running) return;
     model = { ...model, timeline: pageModel.timeline };
+    view.events = page.events.slice();
     view.hasMore = page.hasMore;
     view.cursor = page.nextCursor;
   } catch (error) {
@@ -8018,17 +8275,26 @@ const loadOlderHistory = async (): Promise<void> => {
   try {
     const page = await desktopBridge.listThreadEvents(view.threadId, { before: view.cursor });
     if (historyView !== view || historyRenderSerial !== renderSerial || running) return;
-    const older = replayThreadEvents({ ...model, timeline: [] }, page.events);
-    const seen = new Set(model.timeline.map((item) => item.itemId));
+    const mergedEvents = mergeChronologicalHistoryEvents([page.events], view.events);
+    const replayed = replayThreadEvents({ ...model, timeline: [] }, mergedEvents);
+    const note = interruptedHistoryNote(page.thread ?? model.threads.find((thread) => thread.id === view.threadId), replayed.timeline);
+    if (note) replayed.timeline.push(note);
+    const mergedTimeline = replayed.timeline;
     const transcript = app.querySelector<HTMLElement>('.transcript');
     const viewportTop = transcript?.getBoundingClientRect().top ?? 0;
     const anchor = [...app.querySelectorAll<HTMLElement>('[data-history-items] > .timeline-item')]
       .find((row) => row.getBoundingClientRect().bottom >= viewportTop);
     const anchorTop = anchor?.getBoundingClientRect().top ?? 0;
-    const mergedTimeline = [...older.timeline.filter((item) => !seen.has(item.itemId)), ...model.timeline];
     model = { ...model, timeline: model.timeline };
+    view.events = mergedEvents;
     view.hasMore = page.hasMore;
     view.cursor = page.nextCursor;
+    const cachedEntry = historyPageCache.get(view.threadId);
+    if (cachedEntry?.page) {
+      cachedEntry.page = { ...cachedEntry.page, events: mergedEvents, hasMore: page.hasMore, nextCursor: page.nextCursor };
+      cachedEntry.timeline = mergedTimeline;
+      parkedHistory.delete(view.threadId);
+    }
     renderHistoryView();
     await syncKeyedListIncrementally(
       app.querySelector<HTMLElement>('[data-history-items]')!, groupHistoryEntries(mergedTimeline.filter(isConversationTimelineItem)),
@@ -8067,20 +8333,23 @@ const loadAllOlderHistory = async (view: HistoryView, renderSerial: number): Pro
   try {
     let cursor: string | undefined = view.cursor;
     const cursors = new Set<string>();
-    const olderEvents: RuntimeEvent[] = [];
+    const olderPages: RuntimeEvent[][] = [];
     while (cursor) {
       if (historyView !== view || historyRenderSerial !== renderSerial || running) return;
       if (cursors.has(cursor)) throw new Error('历史记录分页异常，游标重复。');
       cursors.add(cursor);
       const page = await desktopBridge.listThreadEvents(view.threadId, { limit: 500, before: cursor });
-      olderEvents.push(...page.events);
+      olderPages.unshift(page.events);
       cursor = page.hasMore ? page.nextCursor : undefined;
       if (page.hasMore && !cursor) throw new Error('历史记录分页异常，缺少下一页游标。');
     }
     if (historyView !== view || historyRenderSerial !== renderSerial || running) return;
-    const older = replayThreadEvents({ ...model, timeline: [] }, olderEvents);
-    const seen = new Set(model.timeline.map((item) => item.itemId));
-    const mergedTimeline = [...older.timeline.filter((item) => !seen.has(item.itemId)), ...model.timeline];
+    const mergedEvents = mergeChronologicalHistoryEvents(olderPages, view.events);
+    const replayed = replayThreadEvents({ ...model, timeline: [] }, mergedEvents);
+    const note = interruptedHistoryNote(model.threads.find((thread) => thread.id === view.threadId), replayed.timeline);
+    if (note) replayed.timeline.push(note);
+    const mergedTimeline = replayed.timeline;
+    view.events = mergedEvents;
     model = { ...model, timeline: mergedTimeline };
     view.hasMore = false;
     view.cursor = undefined;
@@ -8088,7 +8357,7 @@ const loadAllOlderHistory = async (view: HistoryView, renderSerial: number): Pro
     if (cachedEntry?.page) {
       cachedEntry.page = {
         ...cachedEntry.page,
-        events: [...olderEvents, ...cachedEntry.page.events],
+        events: mergedEvents,
         hasMore: false,
         nextCursor: undefined
       };
@@ -8108,6 +8377,35 @@ const loadAllOlderHistory = async (view: HistoryView, renderSerial: number): Pro
       if (transcriptStick) revealLatestTranscript();
     }
   }
+};
+
+/**
+ * A continuation can start while the history page is still being filled in
+ * the background. Load the complete persisted thread before switching to the
+ * live workbench so the new user turn is appended to the existing transcript.
+ */
+const hydrateThreadTimelineForRun = async (threadId: string): Promise<void> => {
+  const first = await loadInitialHistoryPage(threadId);
+  const events = first.events.slice();
+  let cursor = first.hasMore ? first.nextCursor : undefined;
+  const cursors = new Set<string>();
+  while (cursor) {
+    if (cursors.has(cursor)) throw new Error('历史记录分页异常，游标重复。');
+    cursors.add(cursor);
+    const page = await desktopBridge.listThreadEvents(threadId, { limit: 500, before: cursor });
+    events.unshift(...page.events);
+    cursor = page.hasMore ? page.nextCursor : undefined;
+    if (page.hasMore && !cursor) throw new Error('历史记录分页异常，缺少下一页游标。');
+  }
+  const replayed = replayThreadEvents({ ...model, timeline: [] }, events);
+  const note = interruptedHistoryNote(first.thread, replayed.timeline);
+  if (note) replayed.timeline.push(note);
+  const persistedIds = new Set(replayed.timeline.map((item) => item.itemId));
+  const localOnly = model.timeline.filter((item) => !persistedIds.has(item.itemId) && !item.itemId.startsWith('replay-'));
+  const withThread = first.thread
+    ? setThreads(model, [first.thread, ...model.threads.filter((thread) => thread.id !== threadId)])
+    : model;
+  model = { ...withThread, timeline: [...replayed.timeline, ...localOnly] };
 };
 
 const enterLiveWorkbench = (): void => {
@@ -8280,97 +8578,134 @@ const runCordisTask = async (
       );
   // Read the model the user is looking at before this launch rebinds the session.
   const launchedComposerModel = currentComposerModelId().trim();
-  if (!sameWorkspaceTarget && model.activeThreadId) {
-    model = { ...setActiveThread(model, undefined), activeRun: undefined, timeline: [] };
-  } else if (resolvedTargetThreadId) {
-    model = setActiveThread(model, resolvedTargetThreadId, effectiveResume);
-  }
-  // The same task keeps its session id. A new id would make the next run look
-  // like a different conversation when history is loaded.
-  const durableSessionId = sameWorkspaceTarget ? targetThread?.sessionId : undefined;
-  if (durableSessionId && durableSessionId !== sessionController.selectedId
-    && !sessionController.forClientSessionId(durableSessionId)
-    && !sessionController.selected()?.running) {
-    sessionController.adoptId(sessionController.selectedId, durableSessionId);
-  }
-  const ownerSessionId = sessionController.selectedId;
-  const threadTaskOptions: Partial<RuntimeTaskOptions> = resolvedTargetThreadId
-    ? {
-        threadId: resolvedTargetThreadId,
-        ...(effectiveResume ? { resume: true } : {})
+  const launchedSessionId = sessionController.selectedId;
+  const launchedWorkspacePath = model.workspace.rootPath ?? '';
+  const launchedResumeThreadId = model.resumeThreadId;
+  let ownerSessionId = launchedSessionId;
+  let taskOptions!: RuntimeTaskOptions;
+  let runId: string | undefined;
+  let next!: HarnessReadModel;
+  try {
+    if (!sameWorkspaceTarget && model.activeThreadId) {
+      model = { ...setActiveThread(model, undefined), activeRun: undefined, timeline: [] };
+    } else if (resolvedTargetThreadId) {
+      model = setActiveThread(model, resolvedTargetThreadId, effectiveResume);
+    }
+    // Continue/retry may be submitted while the history page is still loading.
+    // Invalidate that read before awaiting the full replay so its late result
+    // cannot replace the transcript that is about to become live.
+    const historyTarget = resolvedTargetThreadId;
+    const targetHasPersistedHistory = Boolean(targetThread && hasPersistedTurn(targetThread));
+    const shouldHydrateHistory = Boolean(historyTarget && (extraOptions.resume || extraOptions.verificationOnly
+      || historyView?.threadId === historyTarget || (targetHasPersistedHistory && model.timeline.length === 0)));
+    if (historyTarget && shouldHydrateHistory) {
+      if (historyView?.threadId === historyTarget) {
+        historyView = undefined;
+        historyRenderSerial++;
       }
-    : workspaceThreadOptions(model);
-  // Continue / retry pass a thread id explicitly. That must not put a thread
-  // from another checkout back after the workspace guard cleared it.
-  const acceptedExtras: Partial<RuntimeTaskOptions> = { ...extraOptions };
-  if (!sameWorkspaceTarget) {
-    delete acceptedExtras.threadId;
-    delete acceptedExtras.resume;
+      try {
+        await hydrateThreadTimelineForRun(historyTarget);
+      } catch (error) {
+        console.warn('[history] continuation replay skipped', error);
+      }
+    }
+    // The same task keeps its session id. A new id would make the next run look
+    // like a different conversation when history is loaded.
+    const durableSessionId = sameWorkspaceTarget ? targetThread?.sessionId : undefined;
+    const launchedSession = sessionController.forClientSessionId(launchedSessionId);
+    if (durableSessionId && durableSessionId !== launchedSessionId
+      && !sessionController.forClientSessionId(durableSessionId)
+      && !launchedSession?.running) {
+      sessionController.adoptId(launchedSessionId, durableSessionId);
+      ownerSessionId = durableSessionId;
+    }
+    const threadTaskOptions: Partial<RuntimeTaskOptions> = resolvedTargetThreadId
+      ? {
+          threadId: resolvedTargetThreadId,
+          ...(effectiveResume ? { resume: true } : {})
+        }
+      : workspaceThreadOptions(launchedSession?.model ?? model);
+    // Continue / retry pass a thread id explicitly. That must not put a thread
+    // from another checkout back after the workspace guard cleared it.
+    const acceptedExtras: Partial<RuntimeTaskOptions> = { ...extraOptions };
+    if (!sameWorkspaceTarget) {
+      delete acceptedExtras.threadId;
+      delete acceptedExtras.resume;
+      delete acceptedExtras.verificationOnly;
+    }
+    taskOptions = {
+      executionMode: 'CONTROLLED',
+      ...(desktopBridge.isNative() ? {
+        leaseCapabilities: controlledCapabilities.slice(),
+        leaseCommands: controlledCommands.slice(),
+        leaseNetworkTargets: effectiveLeaseNetworkTargets(
+          controlledNetworkTargets.text,
+          controlledNetworkTargets.parsed,
+          controlledNetworkTargets.error
+        )
+      } : {}),
+      ...threadTaskOptions,
+      ...taskOptionsFromBudget(),
+      ...acceptedExtras,
+      ...(images.length ? {
+        images: images.map((item) => ({
+          name: item.name,
+          mediaType: item.mediaType,
+          dataUrl: item.dataUrl
+        }))
+      } : {}),
+      clientSessionId: ownerSessionId,
+      workspacePath: launchedWorkspacePath
+    };
+    const started = withSession(ownerSessionId, () => {
+      const ownerSession = sessionController.forClientSessionId(ownerSessionId);
+      if (!ownerSession) return false;
+      ownerSession.workspacePath = taskOptions.workspacePath ?? '';
+      if (!ownerSession.workspacePath.trim()) ownerSession.unboundProject = true;
+      ownerSession.threadId = taskOptions.threadId;
+      rememberUnboundSessionThread(ownerSession, taskOptions.threadId);
+      currentRunThreadId = taskOptions.threadId;
+      if (launchedComposerModel) {
+        ownerSession.composerModelId = launchedComposerModel;
+        rememberTaskComposerModel(resolvedTargetThreadId ?? ownerSession.threadId, launchedComposerModel);
+      }
+      // Lock and project the owner before the first await, including startup waits.
+      running = true;
+      if (sessionController.selectedId === ownerSessionId) {
+        window.clearTimeout(backgroundDetailsTimer);
+        backgroundDetailsTimer = undefined;
+        taskActionNotice = '';
+      }
+      taskProgressMessage = continuingInterrupted
+        ? '正在继续任务…'
+        : extraOptions.resume || launchedResumeThreadId ? '正在准备恢复任务…'
+        : '正在准备任务…';
+      runtimeStreamObserved = false;
+      activeRuntimeRunId = undefined;
+      routeFailure = undefined;
+      runtimeEventFloorMs = Date.now();
+      lastRuntimeEventSequence = 0;
+      observedRuntimeEvents.clear();
+      if (sessionController.selectedId === ownerSessionId) enterLiveWorkbench();
+      next = beginRun(model, modelPrompt, images, shownBody);
+      runId = next.activeRun?.runId;
+      if (!runId) {
+        running = false;
+        taskProgressMessage = '';
+        return false;
+      }
+      next = { ...next, composer: { ...next.composer, enabled: true } };
+      update(next);
+      return true;
+    });
+    if (!started || !runId) return;
+  } finally {
+    taskStartLock = false;
   }
-  const taskOptions: RuntimeTaskOptions = {
-    executionMode: 'CONTROLLED',
-    ...(desktopBridge.isNative() ? {
-      leaseCapabilities: controlledCapabilities.slice(),
-      leaseCommands: controlledCommands.slice(),
-      leaseNetworkTargets: effectiveLeaseNetworkTargets(
-        controlledNetworkTargets.text,
-        controlledNetworkTargets.parsed,
-        controlledNetworkTargets.error
-      )
-    } : {}),
-    ...threadTaskOptions,
-    ...taskOptionsFromBudget(),
-    ...acceptedExtras,
-    ...(images.length ? {
-      images: images.map((item) => ({
-        name: item.name,
-        mediaType: item.mediaType,
-        dataUrl: item.dataUrl
-      }))
-    } : {}),
-    clientSessionId: ownerSessionId,
-    workspacePath: model.workspace.rootPath ?? ''
-  };
-  const ownerSession = sessionController.selected()!;
-  ownerSession.workspacePath = taskOptions.workspacePath ?? '';
-  if (!ownerSession.workspacePath.trim()) ownerSession.unboundProject = true;
-  ownerSession.threadId = taskOptions.threadId;
-  rememberUnboundSessionThread(ownerSession, taskOptions.threadId);
-  currentRunThreadId = taskOptions.threadId;
-  if (launchedComposerModel) {
-    ownerSession.composerModelId = launchedComposerModel;
-    rememberTaskComposerModel(resolvedTargetThreadId ?? ownerSession.threadId, launchedComposerModel);
-  }
-  // Lock and project the owner before the first await, including startup waits.
-  running = true;
-  taskStartLock = false;
-  window.clearTimeout(backgroundDetailsTimer);
-  backgroundDetailsTimer = undefined;
-  taskActionNotice = '';
-  taskProgressMessage = continuingInterrupted
-    ? '正在继续任务…'
-    : extraOptions.resume || model.resumeThreadId ? '正在准备恢复任务…'
-    : '正在准备任务…';
-  runtimeStreamObserved = false;
-  activeRuntimeRunId = undefined;
-  routeFailure = undefined;
-  runtimeEventFloorMs = Date.now();
-  lastRuntimeEventSequence = 0;
-  observedRuntimeEvents.clear();
+  const ownerSession = sessionController.forClientSessionId(ownerSessionId)!;
   const launchReady = Promise.all([pinMigrationReady, runtimeHydrationReady, runtimeEventsReady, workspaceReady]);
-  enterLiveWorkbench();
-  let next = beginRun(model, modelPrompt, images, shownBody);
-  const runId = next.activeRun?.runId;
-  if (!runId) {
-    running = false;
-    taskProgressMessage = '';
-    syncSelectedSession();
-    return;
-  }
-  next = { ...next, composer: { ...next.composer, enabled: true } };
-  update(next);
   const isCurrentRunActive = (): boolean =>
-    Boolean(model.activeRun?.runId === runId && pendingCancellationRunId !== runId && model.activeRun.state !== 'CANCELLED'
+    Boolean(model.activeRun?.runId === runId && pendingCancellationRunId !== runId && model.activeRun?.state !== 'CANCELLED'
       && (!activeRuntimeRunId || !deletedRuntimeRunIds.has(activeRuntimeRunId)));
   try {
     await launchReady;
@@ -8446,17 +8781,34 @@ const runCordisTask = async (
     update(next);
 
     next = completeAllStreamingThinking(next, activeRuntimeRunId);
+    next = completeStreamingResponses(next, activeRuntimeRunId);
+    const splitFinal = splitCompleteInlineThinking(result.text);
+    const finalVisibleText = (splitFinal.visibleText || result.text).trim();
     if (!runtimeStreamObserved) {
-      const split = splitCompleteInlineThinking(result.text);
-      if (split.thinkingText) {
-        next = upsertStreamingThinking(next, `${runId}-thinking-final`, split.thinkingText, {
+      if (splitFinal.thinkingText) {
+        next = upsertStreamingThinking(next, `${runId}-thinking-final`, splitFinal.thinkingText, {
           complete: true,
           runId: activeRuntimeRunId,
           label: '思考过程'
         });
       }
       const streamId = `${runId}-response`;
-      next = upsertStreamingAgent(next, streamId, split.visibleText || result.text, true, activeRuntimeRunId);
+      next = upsertStreamingAgent(next, streamId, splitFinal.visibleText || result.text, true, activeRuntimeRunId);
+    } else if (finalVisibleText) {
+      let lastNonAgentIndex = -1;
+      let lastVisibleAgentIndex = -1;
+      for (let i = 0; i < next.timeline.length; i += 1) {
+        const item = next.timeline[i];
+        if (activeRuntimeRunId && item.runId && item.runId !== activeRuntimeRunId) continue;
+        if (item.kind === 'AGENT' && !item.thinking && item.body.trim()) {
+          lastVisibleAgentIndex = i;
+        } else if (item.kind !== 'USER' && item.kind !== 'AGENT') {
+          lastNonAgentIndex = i;
+        }
+      }
+      if (lastVisibleAgentIndex < 0 || lastVisibleAgentIndex < lastNonAgentIndex) {
+        next = upsertStreamingAgent(next, `${runId}-response-final`, finalVisibleText, true, activeRuntimeRunId);
+      }
     }
     if (result.context?.status === 'DEGRADED') {
       next = appendTimelineItem(next, {
@@ -8480,12 +8832,20 @@ const runCordisTask = async (
       const identity = semantic.modelIdentity
         ? Object.values(semantic.modelIdentity).filter((value) => typeof value === 'string' && value.trim()).join(' · ')
         : '';
-      const evidence = semantic.evidenceRefs?.length ? semantic.evidenceRefs.join(', ') : '无';
-      const failures = semantic.failureCodes?.length ? semantic.failureCodes.join(', ') : '';
-      const gateReason = typeof semantic.gate?.reasonCode === 'string' ? semantic.gate.reasonCode : '';
+      const cleanSummary = typeof semantic.summary === 'string'
+        ? semantic.summary
+          .replace(/^Jev behavior judgment:\s*(PASS|FAIL|UNCERTAIN)$/iu, (_, s: string) =>
+            s.toUpperCase() === 'PASS' ? '行为核验通过' : s.toUpperCase() === 'FAIL' ? '行为核验未通过' : '部分环节待确认')
+        : '';
+      const evidenceCount = semantic.evidenceRefs?.length ?? 0;
+      const evidence = evidenceCount > 0 ? `已核对 ${evidenceCount} 项记录` : '无';
+      const failures = semantic.failureCodes?.length
+        ? semantic.failureCodes.map((code) => reasonDisplayLabel(code)).join('、')
+        : '';
+      const gateReason = typeof semantic.gate?.reasonCode === 'string' ? reasonDisplayLabel(semantic.gate.reasonCode) : '';
       const degradation = [
         semantic.source ? `来源 ${semantic.source}` : undefined,
-        semantic.required === undefined ? undefined : (semantic.required ? '高风险要求独立验证' : '常规风险'),
+        semantic.required === undefined ? undefined : (semantic.required ? '高风险独立校验' : undefined),
         gateReason || undefined
       ].filter(Boolean).join(' · ');
       next = appendTimelineItem(next, {
@@ -8494,11 +8854,11 @@ const runCordisTask = async (
         runId: activeRuntimeRunId, evidenceKind: 'semantic-verification-summary',
         body: [
           `Verdict ${semantic.status}`,
-          semantic.summary,
+          cleanSummary || undefined,
           identity ? `模型身份 ${identity}` : undefined,
-          degradation ? `降级原因 ${degradation}` : undefined,
+          degradation ? `${degradation}` : undefined,
           `证据 ${evidence}`,
-          failures ? `失败码 ${failures}` : undefined
+          failures ? `原因：${failures}` : undefined
         ].filter(Boolean).join(' · '),
         status: semantic.status === 'PASS' ? 'COMPLETE' : semantic.status === 'FAIL' ? 'ERROR' : 'PENDING'
       });
@@ -8576,7 +8936,7 @@ const runCordisTask = async (
       // runtime reader has necessarily drained and cleared its process state.
       // Keep the composer disabled until this invocation has actually returned,
       // then release it for the next task.
-      if (model.activeRun?.runId === runId && !model.composer.enabled) {
+      if (model.activeRun?.runId === runId && !model.composer.enabled && pendingCancellationRunId !== runId) {
         update({ ...model, composer: { ...model.composer, enabled: true }, projectionVersion: model.projectionVersion + 1 });
       }
       if (pendingCancellationRunId !== runId) {
@@ -8694,6 +9054,11 @@ app.addEventListener('click', (event) => {
   }
   const actionElement = target?.closest<HTMLElement>('[data-action]');
   const action = actionElement?.dataset.action;
+  if (action === 'copy-timeline-item' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    void copyTimelineItem(actionElement.dataset.itemId ?? '', actionElement);
+    return;
+  }
   if (sessionStatsPanel && !target?.closest('[data-model-cache="composer"]')) {
     sessionStatsPanel = '';
     refreshComposerCache();
@@ -8868,16 +9233,6 @@ app.addEventListener('click', (event) => {
   }
   if (action === 'navigate' || action === 'new-task' || action === 'select-thread') navigationTouched = true;
   if (action === 'history-older') { void loadOlderHistory(); return; }
-  if (action === 'toggle-subagents') {
-    subAgentsCollapsed = !subAgentsCollapsed;
-    const panel = actionElement?.closest('.subagent-panel');
-    panel?.classList.toggle('subagent-panel-collapsed', subAgentsCollapsed);
-    const list = panel?.querySelector<HTMLElement>('.subagent-list');
-    if (list) list.hidden = subAgentsCollapsed;
-    actionElement?.setAttribute('aria-expanded', String(!subAgentsCollapsed));
-    if (actionElement) actionElement.textContent = subAgentsCollapsed ? '展开子 Agent' : '收起子 Agent';
-    return;
-  }
   if (action) console.info('[ui-action]', action, { running, activeRun: model.activeRun?.runId, state: model.activeRun?.state });
   if (action === 'navigate') {
     openNavigationPage(actionElement?.dataset.page ?? 'workbench');
@@ -9029,6 +9384,14 @@ app.addEventListener('click', (event) => {
     void (desktopBridge.isNative() ? runCordisTask(prompt, { threadId, resume: true }) : runMockTask(prompt));
     return;
   }
+  if (action === 'retry-verification') {
+    const threadId = model.activeThreadId;
+    const thread = model.threads.find((item) => item.id === threadId);
+    if (!threadId || threadRecoveryBlock(thread)?.reasonCode !== 'VERIFICATION_SERVICE_UNAVAILABLE' || running || workspaceChanging) return;
+    update(setActiveThread(model, threadId, true));
+    void (desktopBridge.isNative() ? runCordisTask('继续', { threadId, resume: true, verificationOnly: true }) : runMockTask('继续'));
+    return;
+  }
   if (action === 'retry-task') {
     if (running || workspaceChanging) return;
     const thread = model.threads.find((item) => item.id === model.activeThreadId);
@@ -9137,6 +9500,9 @@ app.addEventListener('click', (event) => {
       } finally {
         withSession(ownerSessionId, () => {
           if (pendingCancellationRunId === cancelRunId) pendingCancellationRunId = undefined;
+          if (!running && model.activeRun?.runId === cancelRunId && !model.composer.enabled) {
+            update({ ...model, composer: { ...model.composer, enabled: true }, projectionVersion: model.projectionVersion + 1 });
+          }
         });
       }
       scheduleRender();
@@ -9164,8 +9530,15 @@ app.addEventListener('click', (event) => {
   }
   if (action === 'new-task') {
     if (workspaceChanging && !sessionWorkspaceSyncInFlight) return;
-    // Every new task asks for a project, including while another task is
-    // running. Closing this picker must not reuse the last project.
+    // Default directly to the project chosen for the previous new task
+    // (including "不选择项目") instead of forcing the picker modal each time.
+    projectPickerMode = 'new-task';
+    projectPickerThreadId = '';
+    void continueProjectPickerAction(defaultNewTaskProjectId());
+    return;
+  }
+  if (action === 'open-project-picker') {
+    if (model.activeThreadId || running || liveTaskRunning() || (workspaceChanging && !sessionWorkspaceSyncInFlight)) return;
     projectPickerMode = 'new-task';
     projectPickerThreadId = '';
     projectPickerVisible = true;
@@ -9548,12 +9921,20 @@ app.addEventListener('submit', (event) => {
       customInstructions: optional('customInstructions')
     };
     config.decision = {
+      ...settingsConfig?.decision,
       enabled: String(data.get('decisionEnabled') ?? 'true') === 'true',
       enforce: String(data.get('decisionEnabled') ?? 'true') === 'true',
       endpoint: optional('decisionEndpoint'),
       apiKeyEnv: String(data.get('decisionApiKeyEnv') ?? '').trim(),
       model: String(data.get('decisionModel') ?? '').trim(),
-      timeoutMs: Number(data.get('decisionTimeoutMs') ?? 1200)
+      timeoutMs: Number(data.get('decisionTimeoutMs') ?? 1200),
+      fallback: {
+        ...settingsConfig?.decision?.fallback,
+        enabled: String(data.get('decisionFallbackEnabled') ?? 'true') === 'true',
+        endpoint: optional('decisionFallbackEndpoint'),
+        apiKeyEnv: String(data.get('decisionFallbackApiKeyEnv') ?? '').trim(),
+        model: String(data.get('decisionFallbackModel') ?? '').trim()
+      }
     };
     const verifierFormValues: Record<string, string> = {};
     for (const [key, value] of data.entries()) verifierFormValues[String(key)] = String(value);
@@ -9743,12 +10124,15 @@ void desktopBridge.listenTaskWorktree((notice) => {
         scheduleRender();
         return;
       }
+      const dirtyWarning = typeof notice.primaryDirtyCount === 'number' && notice.primaryDirtyCount > 0
+        ? `\n注意：主工作区（${notice.primary || '原目录'}）当前有 ${notice.primaryDirtyCount} 项未提交改动，不会同步到本 worktree${notice.baseCommit ? `（基线提交 ${notice.baseCommit.slice(0, 7)}）` : ''}。如需排查最新未提交代码，请先提交或等前序任务结束。`
+        : '';
       update(appendTimelineItem(model, {
         itemId: `worktree-${notice.clientSessionId}`,
         runId,
         kind: 'STATUS',
         title: '独立工作树',
-        body: `这个任务在独立 git worktree 中运行，避免和正在占用工作区的任务互相挡住。\n目录：${notice.path}\n分支：${notice.branch}\n没有改动时，任务结束后会删掉这个目录；有改动或新提交会保留。`,
+        body: `这个任务在独立 git worktree 中运行，避免和正在占用工作区的任务互相挡住。\n目录：${notice.path}\n分支：${notice.branch}\n没有改动时，任务结束后会删掉这个目录；有改动或新提交会保留。${dirtyWarning}`,
         status: 'COMPLETE',
         createdAtMs: Date.now()
       }));
@@ -9837,6 +10221,9 @@ historyStartupReady = (async () => {
           if (lastProjectId) localStorage.setItem(LAST_PROJECT_STORAGE_KEY, lastProjectId);
           else localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
         } catch { /* storage may be unavailable */ }
+      }
+      if (lastNewTaskProjectId && lastNewTaskProjectId !== PROJECTLESS_ID && removedSet.has(lastNewTaskProjectId)) {
+        persistLastNewTaskProjectId(PROJECTLESS_ID);
       }
       persistProjectCatalog();
       try { localStorage.setItem(PROJECT_ORDER_STORAGE_KEY, JSON.stringify(projectOrderIds)); } catch { /* storage may be unavailable */ }

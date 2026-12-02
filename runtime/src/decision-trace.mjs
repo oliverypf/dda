@@ -572,6 +572,75 @@ export class AgentDecisionTrace {
     return clone(outcome);
   }
 
+  async linkOutcomes(entries = []) {
+    if (!Array.isArray(entries) || entries.length === 0) return [];
+    await this.load();
+    const stagedOutcomes = new Map(this.#outcomes);
+    const runEventCounts = new Map();
+    for (const event of this.#events.values()) {
+      runEventCounts.set(event.runId, (runEventCounts.get(event.runId) ?? 0) + 1);
+    }
+    const prepared = [];
+    const pendingItems = [];
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object') fail('DECISION_INVALID_OUTCOME');
+      const decision = this.#requireDecision(entry.decisionId);
+      const input = entry.input ?? {};
+      const requestedOutcomeId = input?.outcomeId === undefined ? undefined : cleanId(input.outcomeId, 'DECISION_INVALID_OUTCOME');
+      const candidateOutcomeId = requestedOutcomeId ?? `outcome-${this.#idFactory()}`;
+      const existing = stagedOutcomes.get(candidateOutcomeId);
+      const outcome = normalizeOutcome(decision, input, {
+        outcomeId: candidateOutcomeId,
+        linkedAtMs: existing?.linkedAtMs ?? this.#now()
+      });
+      if (existing) {
+        if (existing.outcomeDigest === outcome.outcomeDigest) {
+          prepared.push(existing);
+          continue;
+        }
+        fail('DECISION_OUTCOME_ID_CONFLICT');
+      }
+      stagedOutcomes.set(outcome.outcomeId, outcome);
+      const runCount = (runEventCounts.get(decision.runId) ?? 0) + 1;
+      if (this.#events.size + pendingItems.length >= MAX_STORED_EVENTS || runCount >= MAX_EVENTS) fail('DECISION_EVENT_LIMIT');
+      runEventCounts.set(decision.runId, runCount);
+      const event = createEvent('DecisionOutcomeLinked', decision, { outcomeId: outcome.outcomeId, status: outcome.status }, {
+        eventId: `decision-event-${this.#idFactory()}`,
+        atMs: this.#now()
+      });
+      const request = this.#eventStore
+        ? this.#buildDurableTraceRequest(event, decision, { outcome })
+        : undefined;
+      prepared.push(outcome);
+      pendingItems.push({ outcome, event, request });
+    }
+    if (pendingItems.length > 0) {
+      if (this.#eventStore) {
+        if (typeof this.#eventStore.appendBatch === 'function') {
+          for (let offset = 0; offset < pendingItems.length; offset += 128) {
+            const slice = pendingItems.slice(offset, offset + 128);
+            const committed = await this.#eventStore.appendBatch(slice.map((item) => item.request));
+            if (!Array.isArray(committed) || committed.length !== slice.length) fail('DURABLE_COMMIT_REQUIRED');
+            for (let index = 0; index < slice.length; index += 1) {
+              this.#verifyDurableTraceCommit(slice[index].request, committed[index]);
+            }
+          }
+        } else {
+          for (const item of pendingItems) {
+            const committed = await this.#eventStore.append(item.request);
+            this.#verifyDurableTraceCommit(item.request, committed);
+          }
+        }
+      }
+      for (const item of pendingItems) {
+        this.#events.set(item.event.eventId, item.event);
+        this.#outcomes.set(item.outcome.outcomeId, item.outcome);
+      }
+      await this.#persist();
+    }
+    return prepared.map(clone);
+  }
+
   get(decisionId) { const record = this.#decisions.get(decisionId); return record ? clone(record) : undefined; }
   list({ runId, status, decisionType } = {}) {
     return [...this.#decisions.values()]
@@ -656,6 +725,36 @@ export class AgentDecisionTrace {
     return clone(next);
   }
 
+  #buildDurableTraceRequest(event, decision, { outcome } = {}) {
+    return {
+      runId: decision.runId,
+      aggregateType: 'TaskRun',
+      aggregateId: decision.runId,
+      kind: 'DecisionTraceEvent',
+      payload: {
+        decisionTraceEventId: event.eventId,
+        decisionId: decision.decisionId,
+        traceKind: event.kind,
+        tracePayload: event.payload,
+        traceEventDigest: event.eventDigest,
+        traceEvent: event,
+        decisionSnapshot: durableDecisionSnapshot(decision),
+        ...(outcome ? { outcomeSnapshot: outcome } : {})
+      },
+      sensitivity: 'DECISION_TRACE',
+      commandId: `decision-trace:${event.eventId}`
+    };
+  }
+
+  #verifyDurableTraceCommit(request, committed) {
+    const { receipt, event: durable } = committed ?? {};
+    if (receipt?.status !== 'COMMITTED' || receipt.commandId !== request.commandId
+      || !durable?.eventId || !Array.isArray(receipt.eventIds) || !receipt.eventIds.includes(durable.eventId)
+      || durable.runId !== request.runId || durable.kind !== request.kind
+      || durable.aggregateType !== request.aggregateType || durable.aggregateId !== request.aggregateId
+      || decisionTraceDigest(durable.payload) !== decisionTraceDigest(request.payload)) fail('DURABLE_COMMIT_REQUIRED');
+  }
+
   async #appendEvent(kind, decision, payload, { outcome } = {}) {
     if (this.#events.size >= MAX_STORED_EVENTS
       || [...this.#events.values()].filter((event) => event.runId === decision.runId).length >= MAX_EVENTS) fail('DECISION_EVENT_LIMIT');
@@ -664,30 +763,9 @@ export class AgentDecisionTrace {
       atMs: this.#now()
     });
     if (this.#eventStore) {
-      const request = {
-        runId: decision.runId,
-        aggregateType: 'TaskRun',
-        aggregateId: decision.runId,
-        kind: 'DecisionTraceEvent',
-        payload: {
-          decisionTraceEventId: event.eventId,
-          decisionId: decision.decisionId,
-          traceKind: event.kind,
-          tracePayload: event.payload,
-          traceEventDigest: event.eventDigest,
-          traceEvent: event,
-          decisionSnapshot: durableDecisionSnapshot(decision),
-          ...(outcome ? { outcomeSnapshot: outcome } : {})
-        },
-        sensitivity: 'DECISION_TRACE',
-        commandId: `decision-trace:${event.eventId}`
-      };
-      const { receipt, event: durable } = await this.#eventStore.append(request) ?? {};
-      if (receipt?.status !== 'COMMITTED' || receipt.commandId !== request.commandId
-        || !durable?.eventId || !Array.isArray(receipt.eventIds) || !receipt.eventIds.includes(durable.eventId)
-        || durable.runId !== request.runId || durable.kind !== request.kind
-        || durable.aggregateType !== request.aggregateType || durable.aggregateId !== request.aggregateId
-        || decisionTraceDigest(durable.payload) !== decisionTraceDigest(request.payload)) fail('DURABLE_COMMIT_REQUIRED');
+      const request = this.#buildDurableTraceRequest(event, decision, { outcome });
+      const committed = await this.#eventStore.append(request);
+      this.#verifyDurableTraceCommit(request, committed);
     }
     this.#events.set(event.eventId, event);
     return event;

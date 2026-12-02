@@ -104,7 +104,29 @@ test('runTask activates only ACTIVE dynamic plugins and isolates failures', asyn
   await governance.flush();
 
   let failModel = false;
-  const server = createServer((_request, response) => {
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    if (request.url?.endsWith('/jev')) {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const preferred = {
+        actionGate: 'ALLOW',
+        evidence: 'SUFFICIENT',
+        failureType: 'NONE',
+        test: 'NONE',
+        escalation: 'LOCAL_CONTINUE',
+        verification: 'PASS',
+        stop: 'STOP_SUCCESS'
+      };
+      const answers = Object.fromEntries(Object.entries(payload.questions ?? {}).map(([name, question]) => {
+        const criteria = question?.criteria ?? {};
+        const choice = preferred[name] ?? Object.keys(criteria)[0];
+        return [name, choice === undefined ? null : { choice }];
+      }));
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ answers }));
+      return;
+    }
     if (failModel) {
       response.writeHead(400, { 'content-type': 'application/json' });
       response.end(JSON.stringify({ error: { message: 'fixture model failure' } }));
@@ -123,6 +145,11 @@ test('runTask activates only ACTIVE dynamic plugins and isolates failures', asyn
     'task', '--provider', 'deepseek', '--prompt', '检查 README', '--workspace', workspace
   ];
   const taskEnv = {
+    LOCALAPPDATA: root,
+    APPDATA: root,
+    XDG_CONFIG_HOME: root,
+    XDG_DATA_HOME: root,
+    DDA_DATA_DIR: root,
     DEEPSEEK_API_KEY: 'test-key',
     DEEPSEEK_BASE_URL: `http://127.0.0.1:${address.port}`,
     DDA_PLUGIN_GOVERNANCE_STORE: governancePath,
@@ -130,7 +157,12 @@ test('runTask activates only ACTIVE dynamic plugins and isolates failures', asyn
     DDA_EVOLUTION_STORE: evolutionPath,
     DDA_EVALUATION_STORE: evaluationPath,
     DDA_TRAJECTORY_STORE: join(root, 'trajectory.jsonl'),
-    DDA_DECISION_TRACE_STORE: join(root, 'decision-trace.json')
+    DDA_DECISION_TRACE_STORE: join(root, 'decision-trace.json'),
+    DDA_JEV_ENABLED: '1',
+    DDA_JEV_ENFORCE: '1',
+    DDA_JEV_ENDPOINT: `http://127.0.0.1:${address.port}/jev`,
+    DDA_JEV_API_KEY_ENV: 'DDA_TEST_JEV_KEY',
+    DDA_TEST_JEV_KEY: 'dynamic-plugin-jev-key'
   };
   await assert.rejects(readFile(importedMarker), { code: 'ENOENT' });
   // Controlled channels load governed ACTIVE plugins: the signature gate lives

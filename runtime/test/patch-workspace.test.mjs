@@ -96,7 +96,7 @@ test('a changed file while approval is pending is never overwritten by the old p
 });
 
 test('a source changing between pages is rejected before requesting a write lease', async t => {
-  const before = 'a'.repeat(40 * 1024);
+  const before = 'a'.repeat(140 * 1024);
   const { root, workspace } = await setup(t, before);
   const registry = new ToolRegistry({ allowSideEffects: true });
   let leases = 0, pages = 0;

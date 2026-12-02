@@ -11,6 +11,8 @@ import {
 
 const MAX_TIMEOUT_MS = 60 * 1000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const TRANSIENT_DNS_CODES = new Set(['EAI_AGAIN', 'ETIMEDOUT', 'SERVFAIL']);
+const DNS_RETRY_DELAY_MS = 150;
 
 const boundedLimit = (value, maximum, fallback) => {
   if (value === undefined) return fallback;
@@ -114,7 +116,13 @@ export class RestrictedNetworkAdapter {
         signal: controller.signal
       });
       if (REDIRECT_STATUSES.has(response.status)) {
-        throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_REDIRECT_FORBIDDEN, `${target.scheme}://${target.host}${target.path}`);
+        const redirectError = new SafetyError(SAFETY_ERROR_CODES.NETWORK_REDIRECT_FORBIDDEN, `${target.scheme}://${target.host}${target.path}`);
+        redirectError.redirectStatus = response.status;
+        const rawLocation = typeof response.headers?.get === 'function' ? response.headers.get('location') : response.headers?.location;
+        if (typeof rawLocation === 'string' && rawLocation.trim() && !/[\r\n\u0000]/u.test(rawLocation)) {
+          redirectError.redirectLocation = rawLocation.trim().slice(0, 2048);
+        }
+        throw redirectError;
       }
       // DNS rebinding guard: the address that answered may differ from the
       // address we validated. Re-resolve after the response and fail closed
@@ -180,9 +188,19 @@ export class RestrictedNetworkAdapter {
 
   async #assertResolvable(host) {
     if (!this.#lookup) return;
-    const records = await this.#lookup(host, { all: true }).catch(() => {
-      throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_RESOLVED_FORBIDDEN, host);
-    });
+    let records;
+    try {
+      records = await this.#lookup(host, { all: true });
+    } catch (error) {
+      if (TRANSIENT_DNS_CODES.has(error?.code)) {
+        await new Promise((resolve) => setTimeout(resolve, DNS_RETRY_DELAY_MS));
+        records = await this.#lookup(host, { all: true }).catch(() => {
+          throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_RESOLVED_FORBIDDEN, host);
+        });
+      } else {
+        throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_RESOLVED_FORBIDDEN, host);
+      }
+    }
     const addresses = (Array.isArray(records) ? records : [records])
       .map((record) => typeof record === 'string' ? record : record?.address)
       .filter((value) => typeof value === 'string' && value);

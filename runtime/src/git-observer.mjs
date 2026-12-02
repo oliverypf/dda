@@ -211,11 +211,14 @@ const MAX_METADATA_FILE_BYTES = 16 * 1024 * 1024;
 
 const readMetadataEntry = async (filePath, { volatileContent = false } = {}) => {
   const metadata = await lstat(filePath).catch(() => null);
+  // The presence, content and timestamps of volatile metadata are outside the
+  // observed repository state. FETCH_HEAD is commonly created by a background
+  // fetch after the run starts, while the index can be created or refreshed by
+  // Git's stat cache. Keep one stable sentinel for both absent and present
+  // files so those lifecycle changes do not look like user mutations.
+  if (volatileContent) return { volatile: true };
   if (!metadata) return { exists: false };
   const type = metadata.isSymbolicLink() ? 'link' : metadata.isFile() ? 'file' : metadata.isDirectory() ? 'directory' : 'other';
-  if (volatileContent) {
-    return { exists: true, type };
-  }
   const entry = {
     exists: true,
     type,

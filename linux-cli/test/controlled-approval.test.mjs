@@ -29,6 +29,25 @@ async function fixture(t) {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (request.url?.endsWith('/jev')) {
+      const preferred = {
+        actionGate: 'ALLOW',
+        evidence: 'SUFFICIENT',
+        failureType: 'NONE',
+        test: 'NONE',
+        escalation: 'LOCAL_CONTINUE',
+        verification: 'PASS',
+        stop: 'STOP_SUCCESS'
+      };
+      const answers = Object.fromEntries(Object.entries(payload.questions ?? {}).map(([name, question]) => {
+        const criteria = question?.criteria ?? {};
+        const choice = preferred[name] ?? Object.keys(criteria)[0];
+        return [name, choice === undefined ? null : { choice }];
+      }));
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ answers }));
+      return;
+    }
     requests.push(payload);
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     if (requests.length === 1) {
@@ -69,7 +88,11 @@ async function fixture(t) {
     DDA_MODEL_API_KEY_ENV: 'DDA_TEST_MODEL_KEY',
     DDA_MODEL_ENDPOINT: `http://127.0.0.1:${port}/chat/completions`,
     DDA_MODEL_CONFIG: modelConfigPath,
-    DDA_JEV_ENABLED: '0',
+    DDA_JEV_ENABLED: '1',
+    DDA_JEV_ENFORCE: '1',
+    DDA_JEV_ENDPOINT: `http://127.0.0.1:${port}/jev`,
+    DDA_JEV_API_KEY_ENV: 'DDA_TEST_JEV_KEY',
+    DDA_TEST_JEV_KEY: 'controlled-jev-fixture-key',
     DDA_LEASE_CAPABILITIES: 'shell.execute',
     DDA_LEASE_COMMANDS: 'node'
   };

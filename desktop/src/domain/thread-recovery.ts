@@ -15,19 +15,34 @@ const checkpointBlock = (plan: unknown): ThreadRecoveryBlock | undefined => {
   if (!steps) return undefined;
   const stepIds: string[] = [];
   let blocked = false;
+  let uncertainSideEffect = false;
   for (const step of steps) {
-    const record = step as { status?: unknown; errorCode?: unknown; stepId?: unknown } | undefined;
+    const record = step as { status?: unknown; errorCode?: unknown; stepId?: unknown; verificationPending?: unknown } | undefined;
+    if (record?.verificationPending === true && record?.status === 'SUCCEEDED') {
+      const stepId = typeof record.stepId === 'string' && record.stepId && record.stepId.length <= 160 ? record.stepId : undefined;
+      if (stepId && !stepIds.includes(stepId) && stepIds.length < 128) stepIds.push(stepId);
+      blocked = true;
+      continue;
+    }
     if (record?.status !== 'BLOCKED' || record?.errorCode !== 'SIDE_EFFECT_OUTCOME_UNCERTAIN') continue;
     blocked = true;
+    uncertainSideEffect = true;
     const stepId = typeof record.stepId === 'string' && record.stepId && record.stepId.length <= 160 ? record.stepId : undefined;
     if (stepId && !stepIds.includes(stepId) && stepIds.length < 128) stepIds.push(stepId);
   }
-  return blocked && stepIds.length ? { reasonCode: 'SIDE_EFFECT_OUTCOME_UNCERTAIN', stepIds } : undefined;
+  if (!blocked || !stepIds.length) return undefined;
+  const verificationOnly = steps.some((step) => {
+    const record = step as { status?: unknown; verificationPending?: unknown } | undefined;
+    return record?.status === 'SUCCEEDED' && record?.verificationPending === true;
+  });
+  return verificationOnly && !uncertainSideEffect
+    ? { reasonCode: 'VERIFICATION_SERVICE_UNAVAILABLE', stepIds, verificationOnly: true }
+    : { reasonCode: 'SIDE_EFFECT_OUTCOME_UNCERTAIN', stepIds };
 };
 
 export const threadRecoveryBlock = (thread: ThreadReadModel | undefined): ThreadRecoveryBlock | undefined => {
   const summary = thread?.recoveryBlock;
-  if (summary?.reasonCode === 'SIDE_EFFECT_OUTCOME_UNCERTAIN' && Array.isArray(summary.stepIds) && summary.stepIds.length > 0) {
+  if ((summary?.reasonCode === 'SIDE_EFFECT_OUTCOME_UNCERTAIN' || summary?.reasonCode === 'VERIFICATION_SERVICE_UNAVAILABLE') && Array.isArray(summary.stepIds) && summary.stepIds.length > 0) {
     return summary;
   }
   return checkpointBlock(thread?.checkpoint?.plan);

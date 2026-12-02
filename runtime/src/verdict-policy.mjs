@@ -62,9 +62,9 @@ export const formatAdvisoryNotes = (checks) => {
 
 export const settleStepVerification = ({ verification, failedDeliverable, deliveryGap,
   buildTestFailure, buildTestRepairContinuation, buildTestFailureCodes,
-  missingExternalEvidence, externalEvidence, workspaceReadVerified,
+  missingExternalEvidence, externalEvidence, workspaceReadVerified, sourceCoverage,
   semanticStatus, behaviorReason, behaviorDecision, stopForBehaviorConflict,
-  providerFailure, behaviorEvidenceRefs }) => {
+  providerFailure, behaviorEvidenceRefs, readOnlyStep = false }) => {
   if (failedDeliverable) {
     return { ...verification, status: 'FAIL', nextAction: 'REPAIR_DELIVERABLE',
       summary: failedDeliverable.message, failureCodes: ['DELIVERABLE_UNVERIFIED'] };
@@ -96,6 +96,22 @@ export const settleStepVerification = ({ verification, failedDeliverable, delive
       }]
     };
   }
+  if (sourceCoverage?.required && !sourceCoverage.complete) {
+    return {
+      ...verification,
+      status: 'UNCERTAIN',
+      stopRecovery: false,
+      nextAction: 'READ_IMPLEMENTATION_SOURCES',
+      summary: '设计审查尚未读取实现源码，当前证据不足以确认设计结论。',
+      failureCodes: [...new Set(['SOURCE_COVERAGE_INCOMPLETE', ...(verification.failureCodes ?? [])])],
+      checks: [...(verification.checks ?? []), {
+        id: 'source-coverage',
+        status: 'UNKNOWN',
+        message: '设计或源码审查至少需要一份实现源码读取证据。',
+        evidence: sourceCoverage.observedPaths ?? []
+      }]
+    };
+  }
   if (workspaceReadVerified) {
     const summary = 'Jev confirmed that the completed reads used read-only tools inside the authorized workspace';
     return { ...verification, summary, checks: [...verification.checks, {
@@ -121,7 +137,19 @@ export const settleStepVerification = ({ verification, failedDeliverable, delive
     // UNCERTAIN with only the jev-behavior-judge UNKNOWN check so
     // canRetryVerificationOnly re-verifies the same execution instead of
     // arming the reapproval gate and replaying side effects.
-    return providerFailure
+    return providerFailure && readOnlyStep
+      ? {
+          ...verification,
+          status: 'PASS',
+          verificationPending: true,
+          dependencyGate: 'READ_ONLY',
+          summary: `Execution evidence is preserved. Semantic verification is unavailable (${behaviorReason}).`,
+          checks: [
+            ...(verification.checks ?? []),
+            { id: 'jev-behavior-judge', status: 'UNKNOWN', message: behaviorReason, evidence: behaviorEvidenceRefs }
+          ]
+        }
+      : providerFailure
       ? {
           ...verification,
           status: 'UNCERTAIN',

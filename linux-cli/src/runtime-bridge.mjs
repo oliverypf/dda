@@ -46,10 +46,19 @@ export async function runRuntimeCommand({
   const pending = [];
   let approvalInputClosed = false;
   const writeApproval = (message) => {
-    if (!message || !record.child.stdin.writable) return;
+    if (!message || !record.child.stdin?.writable) return false;
     record.child.stdin.write(`${JSON.stringify(message)}\n`);
+    return true;
   };
-  const deny = (event) => writeApproval(approvalResponse({ request: event, mode: 'deny' }).message);
+  const deny = (event) => {
+    const decision = approvalResponse({ request: event, mode: 'deny' });
+    if (decision.message && writeApproval(decision.message)) return;
+    // A malformed approval event or a closed stdin cannot be answered with a
+    // valid approval_response. Stop the child instead of leaving it waiting
+    // until its approval deadline expires.
+    protocolError = true;
+    void supervisor.terminateGroup(record.processId, 200).catch(() => undefined);
+  };
   const handleApproval = (event) => {
     if (!approvalMode) return;
     if (approvalMode === 'deny') {
@@ -65,7 +74,9 @@ export async function runRuntimeCommand({
         const decision = approvalResponse({ request: event, mode: 'prompt', tty, input: line ?? 'n' });
         // An unavailable channel (for example no TTY) still answers the
         // runtime with an explicit denial instead of leaving it waiting.
-        if (decision.message) writeApproval(decision.message);
+        if (decision.message) {
+          if (!writeApproval(decision.message)) deny(event);
+        }
         else deny(event);
       }).catch(() => deny(event));
       return;
@@ -115,7 +126,9 @@ export async function runRuntimeCommand({
       const [event] = pending.splice(index === -1 ? 0 : index, 1);
       if (!event) return;
       const decision = approvalResponse({ request: event, mode: 'jsonl', tty, input: line });
-      if (decision.message) writeApproval(decision.message);
+      if (decision.message) {
+        if (!writeApproval(decision.message)) deny(event);
+      }
       else deny(event);
     });
     approvalReader.once?.('close', () => {

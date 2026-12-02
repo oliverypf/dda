@@ -106,6 +106,24 @@ test('SQLite appendBatch commits all events and receipts atomically', async () =
   assert.equal(reopened.getReceipt('batch-finish').status, 'COMMITTED');
 });
 
+test('SQLite appendBatch rollback restores #sqliteSummary instead of keeping phantom counts', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'hmcodex-harness-sqlite-rollback-'));
+  const storagePath = join(directory, 'events.db');
+  const store = createHarnessEventStore({ storagePath });
+  await store.append({ runId: 'sqlite-rb', kind: 'Seeded', payload: {}, commandId: 'seed-cmd' });
+  const before = store.summary();
+  await assert.rejects(
+    store.appendBatch([
+      { runId: 'sqlite-rb', kind: 'BatchOk', payload: {}, commandId: 'batch-ok' },
+      { runId: 'sqlite-rb', kind: 'BatchConflict', payload: { changed: true }, commandId: 'seed-cmd' }
+    ]),
+    /HARNESS_COMMAND_IDEMPOTENCY_CONFLICT/
+  );
+  assert.deepEqual(store.summary(), before);
+  const reopened = createHarnessEventStore({ storagePath });
+  assert.deepEqual((await reopened.list({ runId: 'sqlite-rb' })).map((event) => event.kind), ['Seeded']);
+});
+
 test('appendBatch rejects empty, oversized, and malformed batches', async () => {
   const store = createHarnessEventStore();
   await assert.rejects(() => store.appendBatch([]), /HARNESS_EVENT_BATCH_INVALID/);
@@ -187,7 +205,17 @@ test('rejects malformed stores, invalid input and oversized events', async () =>
   await assert.rejects(createHarnessEventStore({ storagePath }).load(), /HARNESS_STORE_READ_FAILED/);
   const store = createHarnessEventStore();
   await assert.rejects(store.append({ runId: 'run-a' }), /HARNESS_EVENT_INPUT_INVALID/);
-  await assert.rejects(store.append({ runId: 'run-a', kind: 'Large', payload: { text: 'x'.repeat(200_000) } }), /HARNESS_EVENT_TOO_LARGE/);
+  await assert.rejects(
+    store.append({ runId: 'run-a', kind: 'Large', payload: { text: 'x'.repeat(200_000) } }),
+    (error) => {
+      assert.match(error?.message ?? '', /HARNESS_EVENT_TOO_LARGE:kind=Large:bytes=\d+:maxBytes=131072/);
+      assert.equal(error?.code, 'HARNESS_EVENT_TOO_LARGE');
+      assert.equal(error?.eventKind, 'Large');
+      assert.equal(error?.eventBytes > 131072, true);
+      assert.equal(error?.maxEventBytes, 131072);
+      return true;
+    }
+  );
 });
 
 

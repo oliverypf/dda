@@ -5,7 +5,8 @@ export const WEB_SEARCH = 'web.search';
 export const WEB_FETCH = 'web.fetch';
 export const isWebLookupTool = name => name === WEB_SEARCH || name === WEB_FETCH;
 
-const SEARCH_ENGINES = ['exa', 'duckduckgo'];
+const SEARCH_ENGINES = ['exa', 'bing', 'duckduckgo'];
+export const SEARCH_FALLBACK_ORDER = Object.freeze([...SEARCH_ENGINES]);
 const RESULT_LIMIT = 6;
 const PAGE_TEXT_LIMIT = 16_000;
 const WEB_TIMEOUT_MS = 12_000;
@@ -27,7 +28,7 @@ const commonOutput = {
 export const webLookupTools = [
   {
     name: WEB_SEARCH,
-    description: 'Search the public web for current facts. Returns linked titles and excerpts for discovery. Read a relevant source with web.fetch to verify the answer. Defaults to Exa; switch to DuckDuckGo if Exa returns no useful results, or to Exa if DuckDuckGo is blocked.',
+    description: 'Search the public web for current facts. Returns linked titles and excerpts for discovery. Read a relevant source with web.fetch to verify the answer. Defaults to Exa and automatically falls back across Bing and DuckDuckGo if the primary engine fails or returns no results; you may also specify engine explicitly.',
     inputSchema: objectSchema({
       query: { ...string, minLength: 1, maxLength: 180 },
       engine: { ...string, enum: SEARCH_ENGINES }
@@ -57,6 +58,26 @@ const publicWebUrl = (value, base) => {
   }
 };
 
+export const resolvePublicRedirectUrl = (currentUrl, location) => {
+  if (typeof location !== 'string' || !location.trim()) return undefined;
+  const resolved = publicWebUrl(location.trim(), currentUrl);
+  if (!resolved) return undefined;
+  const path = resolved.pathname + resolved.search;
+  return path.length > 2048 ? undefined : resolved.href;
+};
+
+export const normalizeWebLookupCacheKey = (name, input = {}) => {
+  if (name === WEB_FETCH && typeof input?.url === 'string') {
+    const url = publicWebUrl(input.url);
+    return url ? `${WEB_FETCH}:${url.href}` : undefined;
+  }
+  if (name === WEB_SEARCH && typeof input?.query === 'string' && input.query.trim()) {
+    const engine = input.engine ?? 'exa';
+    return `${WEB_SEARCH}:${engine}:${input.query.trim().toLowerCase().replace(/\s+/gu, ' ')}`;
+  }
+  return undefined;
+};
+
 // The gate previews this same request that the tool later sends through a lease.
 export const webLookupRequest = (name, input = {}) => {
   if (name === WEB_FETCH && typeof input?.url === 'string') {
@@ -69,6 +90,14 @@ export const webLookupRequest = (name, input = {}) => {
   if (name !== WEB_SEARCH || typeof input?.query !== 'string' || !input.query.trim()) return undefined;
   const { engine = 'exa' } = input;
   const query = input.query.trim();
+  if (engine === 'bing') {
+    const path = '/search?' + new URLSearchParams({ q: query });
+    if (path.length > 2048) return undefined;
+    return {
+      host: 'www.bing.com', path, method: 'GET', timeoutMs: WEB_TIMEOUT_MS,
+      headers: { 'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8' }
+    };
+  }
   if (engine === 'duckduckgo') {
     const path = '/html/?' + new URLSearchParams({ q: query });
     if (path.length > 2048) return undefined;
@@ -144,6 +173,21 @@ const exaResults = (content) => {
   return results;
 };
 
+const bingResults = (document) => {
+  const results = [];
+  for (const node of descendants(document)) {
+    if (node.tagName !== 'li' || !withClass(node, 'b_algo')) continue;
+    const link = find(node, child => child.tagName === 'a' && Boolean(attr(child, 'href')));
+    const href = attr(link, 'href');
+    if (!href) continue;
+    const url = publicWebUrl(href, 'https://www.bing.com');
+    const caption = find(node, child => withClass(child, 'b_caption'));
+    const snippetNode = find(caption ?? node, child => child.tagName === 'p');
+    results.push({ title: readText(link), url: url?.href, snippet: readText(snippetNode) });
+  }
+  return results;
+};
+
 const duckDuckGoResults = (document) => {
   const results = [];
   for (const node of descendants(document)) {
@@ -190,11 +234,95 @@ export const webLookupResult = (name, input, response) => {
   return readLookupResponse(search, engine, response, fields);
 };
 
+const MIN_STRUCTURED_FALLBACK_CHARS = 80;
+const MAX_JSON_LD_SCRIPTS = 8;
+const MAX_JSON_LD_BYTES = 256 * 1024;
+const JSON_LD_TEXT_FIELDS = ['headline', 'name', 'datePublished', 'dateModified', 'description', 'articleBody', 'text'];
+const TRIVIAL_FALLBACK_RE = /^(?:loading(?:\.{1,3}|…)?|加载中[.…]*|enable javascript|please enable javascript(?: to (?:run|view|use) (?:this|the) (?:app|site))?[.!]?)$/iu;
+
+const collectJsonLdText = (node, pieces, depth = 0) => {
+  if (!node || depth > 6) return;
+  if (Array.isArray(node)) {
+    for (const item of node.slice(0, 16)) collectJsonLdText(item, pieces, depth + 1);
+    return;
+  }
+  if (typeof node !== 'object') return;
+  for (const field of JSON_LD_TEXT_FIELDS) {
+    const val = node[field];
+    if (typeof val === 'string') {
+      const cleaned = val.replace(/\s+/gu, ' ').trim();
+      if (cleaned && !TRIVIAL_FALLBACK_RE.test(cleaned)) pieces.push(cleaned);
+    }
+  }
+  if (node['@graph']) collectJsonLdText(node['@graph'], pieces, depth + 1);
+  if (node.mainEntity) collectJsonLdText(node.mainEntity, pieces, depth + 1);
+};
+
+const extractStructuredHtmlFallback = (document) => {
+  if (!document) return '';
+  const pieces = [];
+  const seen = new Set();
+  const pushUnique = (value) => {
+    const cleaned = typeof value === 'string' ? value.replace(/\s+/gu, ' ').trim() : '';
+    if (!cleaned || TRIVIAL_FALLBACK_RE.test(cleaned) || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    pieces.push(cleaned);
+  };
+  const bodyNode = find(document, node => node.tagName === 'body');
+  if (bodyNode) {
+    for (const node of descendants(bodyNode)) {
+      if (node.tagName === 'noscript') {
+        const inner = (node.childNodes ?? []).map((child) => child.nodeName === '#text' ? child.value : readText(child)).join(' ');
+        pushUnique(inner);
+      }
+    }
+  }
+  let jsonLdBytes = 0;
+  let jsonLdCount = 0;
+  for (const node of descendants(document)) {
+    if (node.tagName !== 'script') continue;
+    const type = String(attr(node, 'type') ?? '').toLowerCase();
+    if (!type.includes('ld+json')) continue;
+    if (jsonLdCount >= MAX_JSON_LD_SCRIPTS) break;
+    const raw = (node.childNodes ?? []).map(child => child.value ?? '').join('').trim();
+    jsonLdCount += 1;
+    jsonLdBytes += Buffer.byteLength(raw, 'utf8');
+    if (!raw || jsonLdBytes > MAX_JSON_LD_BYTES) break;
+    try {
+      const parsed = JSON.parse(raw);
+      const ldPieces = [];
+      collectJsonLdText(parsed, ldPieces);
+      const joined = ldPieces.join('\n');
+      if (joined.length >= MIN_STRUCTURED_FALLBACK_CHARS) {
+        for (const piece of ldPieces) pushUnique(piece);
+      }
+    } catch {
+      // Ignore malformed JSON-LD blocks.
+    }
+  }
+  const metaPieces = [];
+  for (const node of descendants(document)) {
+    if (node.tagName !== 'meta') continue;
+    const key = String(attr(node, 'name') ?? attr(node, 'property') ?? '').toLowerCase();
+    if (!['description', 'og:description', 'twitter:description', 'og:title', 'article:published_time'].includes(key)) continue;
+    const content = attr(node, 'content');
+    if (typeof content === 'string' && content.trim() && !TRIVIAL_FALLBACK_RE.test(content.trim())) {
+      metaPieces.push(content.replace(/\s+/gu, ' ').trim());
+    }
+  }
+  const metaJoined = metaPieces.join('\n');
+  if (metaJoined.length >= MIN_STRUCTURED_FALLBACK_CHARS) {
+    for (const piece of metaPieces) pushUnique(piece);
+  }
+  const combined = pieces.join('\n\n').trim();
+  return combined.length >= MIN_STRUCTURED_FALLBACK_CHARS ? combined : '';
+};
+
 const readLookupResponse = (search, engine, response, fields) => {
   const { status, body = '' } = response;
   const fail = (code, message) => lookupFailure(status, fields, code, message, response);
   if (response.timedOut) return fail('WEB_REQUEST_TIMEOUT', search ? '网页搜索超时，未取得搜索结果。' : '网页读取超时，未取得完整响应。');
-  const html = search ? engine === 'duckduckgo' : /^\s*<(?:!doctype|html|head|body|article|main|title|div|p|table|section|form)\b/iu.test(body);
+  const html = search ? (engine === 'duckduckgo' || engine === 'bing') : /^\s*<(?:!doctype|html|head|body|article|main|title|div|p|table|section|form)\b/iu.test(body);
   const document = html ? parse(body) : undefined;
   const title = readText(find(document, node => node.tagName === 'title'));
   if (pageChallenge(html ? body : '', title)) return fail('WEB_SOURCE_CHALLENGE', 'The source returned a verification page. Switch to another source.');
@@ -203,18 +331,27 @@ const readLookupResponse = (search, engine, response, fields) => {
   if (search) {
     const result = engine === 'exa' ? parseExaResponse(body) : undefined;
     if (engine === 'exa' && (!result || result.isError)) return fail('WEB_SEARCH_UNAVAILABLE', 'The search service returned no usable response. Switch search engines.');
-    const results = cleanResults(engine === 'exa' ? exaResults(result.content) : duckDuckGoResults(document));
+    const rawResults = engine === 'exa'
+      ? exaResults(result.content)
+      : engine === 'bing'
+        ? bingResults(document)
+        : duckDuckGoResults(document);
+    const results = cleanResults(rawResults);
     if (!results.length) return fail('WEB_SEARCH_EMPTY', 'The search returned no usable links. Change search engines or read a known authoritative source.');
     return { ok: true, status, engine, results };
   }
   const bodyNode = find(document, node => node.tagName === 'body');
   const primary = find(bodyNode, node => node.tagName === 'main' || attr(node, 'role') === 'main')
     ?? find(bodyNode, node => node.tagName === 'article');
-  const text = html ? (readText(primary) || readText(bodyNode)) : body.trim();
+  let text = html ? (readText(primary) || readText(bodyNode)) : body.trim();
   if (/^(?:verify (?:that )?you are (?:a )?human|checking your browser|请完成人机验证|安全验证)[.!。…\s]*$/iu.test(text)) {
     return fail('WEB_SOURCE_CHALLENGE', 'The source returned a verification page. Switch to another source.');
   }
-  if (!text || (html && /^(?:loading(?:\.{1,3}|…)?|加载中[.…]*|please enable javascript(?: to (?:run|view|use) (?:this|the) (?:app|site))?[.!]?)$/iu.test(text.trim()))) return fail('WEB_PAGE_EMPTY', 'The response contained no readable page content. Read another source.');
+  if (html && (!text || TRIVIAL_FALLBACK_RE.test(text.trim()))) {
+    const fallbackText = extractStructuredHtmlFallback(document);
+    if (fallbackText) text = fallbackText;
+  }
+  if (!text || (html && TRIVIAL_FALLBACK_RE.test(text.trim()))) return fail('WEB_PAGE_EMPTY', 'The response contained no readable page content. Read another source.');
   return { ok: true, status, ...fields, ...(title ? { title: title.slice(0, 240) } : {}),
     text: text.slice(0, PAGE_TEXT_LIMIT), truncated: response.truncated === true || text.length > PAGE_TEXT_LIMIT };
 };

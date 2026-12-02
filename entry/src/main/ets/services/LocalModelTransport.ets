@@ -541,7 +541,7 @@ export class LocalModelTransport implements CodexTransport {
       const failedChecks = this.unverified(ctx.state);
       const answer = await this.completion(turn, config.baseUrl, config, messages, (part: string) => {
         if (!turn.cancelled && ctx.state.role === 'executor-only' && !failedChecks.length) {
-          this.emit(turn, SessionEventKind.AssistantDelta, part, itemId);
+          this.emit(turn, SessionEventKind.AssistantDelta, this.publicText(part, config), itemId);
         }
       });
       this.ensureActive(turn);
@@ -594,13 +594,19 @@ export class LocalModelTransport implements CodexTransport {
             if (parseError) { throw parseError; }
             stream.push(decoder.decodeToString(new Uint8Array(0)));
             const answer = stream.finish();
-            if (turn.usage && answer.usage) {
-              turn.usage.inputTokens += answer.usage.inputTokens;
-              turn.usage.outputTokens += answer.usage.outputTokens;
-              turn.usage.cachedTokens = turn.usage.cachedTokens !== undefined && answer.usage.cachedTokens !== undefined ?
-                turn.usage.cachedTokens + answer.usage.cachedTokens : undefined;
-            } else {
-              turn.usage = undefined;
+            if (answer.usage) {
+              if (turn.usage) {
+                turn.usage.inputTokens += answer.usage.inputTokens;
+                turn.usage.outputTokens += answer.usage.outputTokens;
+                turn.usage.cachedTokens = turn.usage.cachedTokens !== undefined && answer.usage.cachedTokens !== undefined ?
+                  turn.usage.cachedTokens + answer.usage.cachedTokens : undefined;
+              } else {
+                turn.usage = {
+                  inputTokens: answer.usage.inputTokens,
+                  outputTokens: answer.usage.outputTokens,
+                  cachedTokens: answer.usage.cachedTokens
+                };
+              }
             }
             resolve(answer);
           } catch (error) {

@@ -47,6 +47,15 @@ test('rebuildFailedTaskResult omits harness when runtime did not send one', () =
   assert.equal(rebuilt.error.code, 'RUNTIME_ERROR');
 });
 
+test('rebuildFailedTaskResult preserves object error codes', () => {
+  const rebuilt = rebuildFailedTaskResult({
+    ok: false,
+    error: { code: 'APPROVAL_DENIED', message: '审批被拒绝' }
+  });
+  assert.equal(rebuilt.error.code, 'APPROVAL_DENIED');
+  assert.equal(rebuilt.error.message, '审批被拒绝');
+});
+
 // --- Shape agents parse: harness.progress payload vs supervise status ---
 
 test('harness.progress / supervise status expose failureClass at documented paths', () => {

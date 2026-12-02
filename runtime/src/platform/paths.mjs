@@ -1,6 +1,6 @@
 import { chmod, mkdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, posix, resolve, win32 } from 'node:path';
 
 /**
  * Path authority for dda stores.
@@ -19,10 +19,19 @@ export const isLinuxCliPlatform = (env = process.env) => PORTABLE_CLI_PLATFORMS.
 export const isPortableCliPlatform = isLinuxCliPlatform;
 
 const joinPlatform = (root, ...parts) => {
+  if (typeof root === 'string' && root.startsWith('/') && !root.includes('\\')) {
+    return posix.join(root, ...parts);
+  }
   if (typeof root === 'string' && root.includes('\\') && !root.includes('/')) {
     return [root.replace(/[\\]+$/u, ''), ...parts].join('\\');
   }
   return join(root, ...parts);
+};
+
+const resolvePlatform = (value, portable) => {
+  if (!portable) return resolve(value);
+  if (/^(?:[A-Za-z]:[\\/]|\\\\)/u.test(value)) return win32.resolve(value);
+  return posix.resolve(value);
 };
 
 const homeDirectory = (env) => {
@@ -36,13 +45,13 @@ const homeDirectory = (env) => {
   }
 };
 
-const xdgPath = (env, name, homeFallback, leaf) => {
+const xdgPath = (env, name, homeFallback, leaf, portable = isLinuxCliPlatform(env)) => {
   const configured = typeof env[name] === 'string' ? env[name].trim() : '';
   const base = configured || (() => {
     const home = homeDirectory(env);
-    return home ? join(home, ...homeFallback) : undefined;
+    return home ? joinPlatform(home, ...homeFallback) : undefined;
   })();
-  return base ? join(base, leaf) : undefined;
+  return base ? joinPlatform(base, leaf) : undefined;
 };
 
 const windowsDataRoot = (env, dataOverride, windowsCli) => {
@@ -72,8 +81,8 @@ export function createPlatformPaths(env = process.env, options = {}) {
         : (env.LOCALAPPDATA ?? env.APPDATA ?? env.XDG_CONFIG_HOME);
       return root ? joinPlatform(root, 'hmCodex') : undefined;
     }
-    if (options.configDir) return resolve(options.configDir);
-    return xdgPath(env, 'XDG_CONFIG_HOME', ['.config'], 'hmcodex');
+    if (options.configDir) return resolvePlatform(options.configDir, true);
+    return xdgPath(env, 'XDG_CONFIG_HOME', ['.config'], 'hmcodex', true);
   };
 
   const dataDir = () => {
@@ -81,18 +90,18 @@ export function createPlatformPaths(env = process.env, options = {}) {
       const root = windowsDataRoot(env, dataOverride, windowsCli);
       return root ? joinPlatform(root, 'hmCodex') : undefined;
     }
-    if (dataOverride) return resolve(dataOverride);
-    return xdgPath(env, 'XDG_DATA_HOME', ['.local', 'share'], 'hmcodex');
+    if (dataOverride) return resolvePlatform(dataOverride, true);
+    return xdgPath(env, 'XDG_DATA_HOME', ['.local', 'share'], 'hmcodex', true);
   };
 
   const stateDir = () => {
     if (!portable) return dataDir();
-    if (options.stateDir) return resolve(options.stateDir);
-    return xdgPath(env, 'XDG_STATE_HOME', ['.local', 'state'], 'hmcodex');
+    if (options.stateDir) return resolvePlatform(options.stateDir, true);
+    return xdgPath(env, 'XDG_STATE_HOME', ['.local', 'state'], 'hmcodex', true);
   };
 
   const cacheDir = () => portable
-    ? xdgPath(env, 'XDG_CACHE_HOME', ['.cache'], 'hmcodex')
+    ? xdgPath(env, 'XDG_CACHE_HOME', ['.cache'], 'hmcodex', true)
     : dataDir();
 
   const logDir = () => {
@@ -103,7 +112,7 @@ export function createPlatformPaths(env = process.env, options = {}) {
       return root ? joinPlatform(root, 'hmCodex', 'logs') : undefined;
     }
     const state = stateDir();
-    return state ? join(state, 'logs') : undefined;
+    return state ? joinPlatform(state, 'logs') : undefined;
   };
 
   const pluginDir = () => {
@@ -112,7 +121,7 @@ export function createPlatformPaths(env = process.env, options = {}) {
   };
 
   const modelConfigPath = () => {
-    if (portable && configOverride) return resolve(configOverride);
+    if (portable && configOverride) return resolvePlatform(configOverride, true);
     if (!portable) {
       const root = windowsCli
         ? windowsDataRoot(env, '', true)
@@ -120,7 +129,7 @@ export function createPlatformPaths(env = process.env, options = {}) {
       return root ? joinPlatform(root, 'hmCodex', 'model-config.json') : undefined;
     }
     const dir = configDir();
-    return dir ? join(dir, 'model-config.json') : undefined;
+    return dir ? joinPlatform(dir, 'model-config.json') : undefined;
   };
 
   const resolveStore = (name) => {

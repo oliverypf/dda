@@ -106,6 +106,7 @@ test('records failed invocations without raw handler or input data', async () =>
   assert.equal(summaries.length, 1);
   assert.equal(summaries[0].ok, false);
   assert.equal(summaries[0].errorCode, TOOL_ERROR_CODES.HANDLER_FAILED);
+  assert.equal(summaries[0].outcomeClass, 'HARD_FAILURE');
   assert.doesNotMatch(JSON.stringify(summaries[0]), /private/);
 });
 
@@ -133,4 +134,29 @@ test('creates bounded workspace tools without exposing the workspace object', as
     path: 'README.md', maxChars: 4, content: 'ok'
   });
   assert.equal(registry.list().some((tool) => 'workspace' in tool), false);
+});
+
+test('includes actual value and schema bounds in minimum/maximum errors', async () => {
+  const workspace = {
+    async list(path) { return { path, entries: [] }; },
+    async read(path, maxChars) { return { path, maxChars, content: 'ok' }; },
+    async grep(input) { return { matches: [input.query] }; }
+  };
+  const registry = createReadonlyToolRegistry(workspace);
+  await assert.rejects(
+    registry.invoke('workspace.grep', { query: 'foo', contextLines: 10 }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.contextLines \(10\) is above maximum \(5\)/);
+      return true;
+    }
+  );
+  await assert.rejects(
+    registry.invoke('workspace.grep', { query: 'foo', contextLines: -1 }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.contextLines \(-1\) is below minimum \(0\)/);
+      return true;
+    }
+  );
 });

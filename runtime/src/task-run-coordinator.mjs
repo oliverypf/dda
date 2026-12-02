@@ -14,7 +14,7 @@ const PLAN_STEP_STATUSES = new Set(['PENDING', 'READY', 'RUNNING', 'SUCCEEDED', 
 const transitions = Object.freeze({
   CREATED: ['PRECHECKING', 'CLASSIFYING', 'PLANNING', 'RECOVERING', 'FAILED', 'CANCELLED', 'CANCELLING', 'PAUSED_UNSUPPORTED', 'QUARANTINED'],
   CLASSIFYING: ['PRECHECKING', 'ROUTING', 'FAILED', 'CANCELLED', 'CANCELLING', 'PAUSED_UNSUPPORTED', 'QUARANTINED'],
-  PRECHECKING: ['ROUTING', 'PLANNING', 'FAILED', 'CANCELLED', 'CANCELLING', 'PAUSED_UNSUPPORTED', 'QUARANTINED'],
+  PRECHECKING: ['ROUTING', 'PLANNING', 'EXECUTING', 'FAILED', 'CANCELLED', 'CANCELLING', 'PAUSED_UNSUPPORTED', 'QUARANTINED'],
   ROUTING: ['ALLOCATING_CONTEXTS', 'PLANNING', 'FAILED', 'CANCELLED', 'CANCELLING', 'PAUSED_UNSUPPORTED', 'QUARANTINED'],
   ALLOCATING_CONTEXTS: ['PLANNING', 'SAFETY_EVALUATING', 'EXECUTING', 'FAILED', 'CANCELLED', 'CANCELLING', 'PAUSED_UNSUPPORTED', 'QUARANTINED'],
   PLANNING: ['SAFETY_EVALUATING', 'WAITING_APPROVAL', 'EXECUTING', 'VERIFYING', 'FAILED', 'CANCELLED', 'CANCELLING', 'PAUSED_UNSUPPORTED', 'QUARANTINED'],
@@ -56,6 +56,63 @@ const safeKind = (value) => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9_.:
   ? value
   : undefined;
 
+const MAX_PLAN_STATE_BYTES = 80 * 1024;
+
+const normalizeVerificationContextRef = (ref) => {
+  if (!isObject(ref)) return undefined;
+  const runId = typeof ref.runId === 'string' && ref.runId.trim() ? ref.runId.trim().slice(0, 240) : undefined;
+  const stepId = typeof ref.stepId === 'string' && ref.stepId.trim() ? ref.stepId.trim().slice(0, 80) : undefined;
+  const contextDigest = typeof ref.contextDigest === 'string' && /^sha256:[0-9a-f]{64}$/u.test(ref.contextDigest)
+    ? ref.contextDigest
+    : undefined;
+  return runId && stepId && contextDigest ? { runId, stepId, contextDigest } : undefined;
+};
+
+const compactVerificationContext = (context, { maxText = 1000, maxActions = 16 } = {}) => {
+  if (!isObject(context)) return undefined;
+  return {
+    ...(typeof context.text === 'string' ? { text: context.text.slice(0, maxText) } : {}),
+    ...(typeof context.conclusionText === 'string' ? { conclusionText: context.conclusionText.slice(0, maxText) } : {}),
+    ...(maxActions > 0 && Array.isArray(context.actions) ? { actions: clone(context.actions.slice(-maxActions)) } : {})
+  };
+};
+
+const boundPlanStateForEvent = (planState, maxBytes = MAX_PLAN_STATE_BYTES) => {
+  if (Buffer.byteLength(JSON.stringify(planState), 'utf8') <= maxBytes) return planState;
+  const bounded = clone(planState);
+  const fits = () => Buffer.byteLength(JSON.stringify(bounded), 'utf8') <= maxBytes;
+  for (const [maxText, maxActions] of [[1000, 16], [300, 8], [160, 0]]) {
+    for (const step of bounded.steps) {
+      if (!step.verificationContext) continue;
+      step.verificationContext = compactVerificationContext(step.verificationContext, { maxText, maxActions });
+    }
+    if (fits()) return bounded;
+  }
+  for (const step of bounded.steps) delete step.verificationContext;
+  if (fits()) return bounded;
+  if (Array.isArray(bounded.pendingActions)) {
+    bounded.pendingActions = bounded.pendingActions.slice(0, 4).map((item) => item.slice(0, 160));
+    if (fits()) return bounded;
+  }
+  for (const maxAnswer of [1000, 300, 120]) {
+    for (const step of bounded.steps) {
+      if (typeof step.userAnswer === 'string' && step.userAnswer.length > maxAnswer) {
+        step.userAnswer = step.userAnswer.slice(0, maxAnswer);
+      }
+    }
+    if (fits()) return bounded;
+  }
+  for (const maxSummary of [300, 160, 80, 40]) {
+    for (const step of bounded.steps) {
+      if (typeof step.summary === 'string' && step.summary.length > maxSummary) {
+        step.summary = step.summary.slice(0, maxSummary);
+      }
+    }
+    if (fits()) return bounded;
+  }
+  return bounded;
+};
+
 const normalizePlanState = (value) => {
   if (value === undefined || value === null) return undefined;
   if (!isObject(value) || typeof value.planId !== 'string' || typeof value.planDigest !== 'string' ||
@@ -78,6 +135,18 @@ const normalizePlanState = (value) => {
     for (const key of ['attempt', 'actionDigest', 'outputDigest', 'errorCode']) {
       if (raw[key] !== undefined) step[key] = typeof raw[key] === 'number' ? Math.max(0, Math.min(100, Math.floor(raw[key]))) : String(raw[key]).slice(0, 240);
     }
+    if (raw.verificationPending === true) step.verificationPending = true;
+    if (raw.dependencyGate === 'READ_ONLY') step.dependencyGate = 'READ_ONLY';
+    const verificationContextRef = normalizeVerificationContextRef(raw.verificationContextRef);
+    if (verificationContextRef) {
+      step.verificationContextRef = verificationContextRef;
+    } else if (raw.verificationContext && typeof raw.verificationContext === 'object' && !Array.isArray(raw.verificationContext)) {
+      step.verificationContext = {
+        ...(typeof raw.verificationContext.text === 'string' ? { text: raw.verificationContext.text.slice(0, 6000) } : {}),
+        ...(typeof raw.verificationContext.conclusionText === 'string' ? { conclusionText: raw.verificationContext.conclusionText.slice(0, 6000) } : {}),
+        ...(Array.isArray(raw.verificationContext.actions) ? { actions: raw.verificationContext.actions.slice(-64) } : {})
+      };
+    }
     if (typeof raw.userAnswer === 'string') {
       const userAnswer = raw.userAnswer.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, '').trim().slice(0, 4000);
       if (userAnswer) step.userAnswer = userAnswer;
@@ -86,7 +155,7 @@ const normalizePlanState = (value) => {
   });
   const known = new Set(steps.map((step) => step.stepId));
   if (steps.some((step) => step.dependencies.some((id) => !known.has(id) || id === step.stepId))) throw new Error('RUN_PLAN_STATE_INVALID');
-  return {
+  return boundPlanStateForEvent({
     planId: value.planId.slice(0, 120),
     planDigest: value.planDigest,
     steps,
@@ -94,7 +163,7 @@ const normalizePlanState = (value) => {
     ...(Number.isInteger(value.attempt) && value.attempt >= 0 && value.attempt <= 100 ? { attempt: value.attempt } : {}),
     ...(Array.isArray(value.pendingActions) ? { pendingActions: value.pendingActions.filter((item) => typeof item === 'string').map((item) => item.slice(0, 500)).slice(0, 16) } : {}),
     ...(typeof value.updatedAtMs === 'number' && Number.isFinite(value.updatedAtMs) ? { updatedAtMs: value.updatedAtMs } : {})
-  };
+  });
 };
 
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));

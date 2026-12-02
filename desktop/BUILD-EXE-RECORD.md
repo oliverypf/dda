@@ -701,3 +701,206 @@ npm run build:windows:full-local # 完整本地构建：Tauri CLI build --target
   - 资源逐字节比对（staged 与工作区 SHA-256）全部 MATCH：`runtime/src/index.mjs`、`task-requirements.mjs`、`verdict-policy.mjs`、`kernel/approval-session.mjs`、`task-recovery-controller.mjs`
   - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
 - 说明：`--no-bundle` 只产出裸 exe，不携带 runtime / harness-model 资源；未启动 exe 做 GUI 冒烟。
+
+## 第三十一次编译（2026-11-25 16:46，本会话最新产物）
+
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 4m03s（Vite 3.14s；Rust `Finished release profile` 3m13s）。编译前有 `dda-desktop` 进程（PID 13324，10:17 启动）但独占打开测试 OK、exe 未锁，一次通过；CLI x64 绑定在位。
+- **本轮 14:05 之后无任何源码 / 配置改动**，dist（14:01）与 exe（14:05）均已是最新。按请求照常重编：前端 chunk 保持 `index-DuHuxtvS.js`（484.66 kB）、CSS `index-Dr_aH7n7.css`（77.34 kB），84 个模块，exe 内均校验命中；Rust 仅增量编译 `dda-desktop` 主 crate，警告仅原有 2 条（dead_code、链接器 stdout 非 UTF-8）。
+- **当前裸 exe**：`desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe`
+  - 大小 11,973,632 字节（与上版相同），生成时间 2026-11-25 16:46:18
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，PE TimeDateStamp `0x6B06A05A`
+  - SHA-256 `bd5130997746664e615f21df513767cdeb3197df228830ce19ef0df5d1524d2b`（哈希变化为重新链接所致）
+- runtime 无新改动（最新 `index.mjs` 09:21 已在 10:14 版暂存过），仍重新暂存以确保 staged 目录使用本次新 exe：
+  - staged 可运行目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-7nLk7g\dda-desktop.exe`
+  - staged exe SHA-256 `bd513099…` 与裸 exe 完全一致
+  - 资源逐字节比对（staged 与工作区 SHA-256）全部 MATCH：`runtime/src/index.mjs`、`task-requirements.mjs`、`verdict-policy.mjs`、`kernel/approval-session.mjs`、`task-recovery-controller.mjs`
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- 说明：`--no-bundle` 只产出裸 exe，不携带 runtime / harness-model 资源；未启动 exe 做 GUI 冒烟。
+
+## 第三十二次编译（2026-11-26 10:25，本会话最新产物）
+
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 4m46s（Vite 3.52s；Rust `Finished release profile` 3m56s）。编译前有 `dda-desktop` 进程（PID 6984，09:12 启动）但独占打开测试 OK、exe 未锁，一次通过；CLI x64 绑定在位。
+- 编译前 exe 为 11-25 16:46 版（SHA `bd513099…`）。期间唯一改动是 `runtime/src/plugins/task-runner.mjs`（11-25 16:50，外部资源）；`desktop/src` 与 Rust 源码均未改，前端 chunk 保持 `index-DuHuxtvS.js`（484.66 kB）、CSS `index-Dr_aH7n7.css`（77.34 kB），84 个模块，exe 内均校验命中。Rust 仅增量编译 `dda-desktop` 主 crate，警告仅原有 2 条（dead_code、链接器 stdout 非 UTF-8）。
+- **当前裸 exe**：`desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe`
+  - 大小 11,973,632 字节（与上版相同），生成时间 2026-11-26 10:25:17
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，PE TimeDateStamp `0x6B07988D`
+  - SHA-256 `e86ffc5975f45c75ce6f1bbb35d7ee33d2ece869804ddc375616003308b8a108`（哈希变化为重新链接所致）
+- `task-runner.mjs` 属 bundle resources、不进裸 exe，故重新暂存：
+  - staged 可运行目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-zuw8aE\dda-desktop.exe`
+  - staged exe SHA-256 `e86ffc59…` 与裸 exe 完全一致
+  - 资源逐字节比对（staged 与工作区 SHA-256）全部 MATCH：`runtime/src/plugins/task-runner.mjs`、`index.mjs`、`task-requirements.mjs`、`verdict-policy.mjs`、`kernel/approval-session.mjs`
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- 说明：`--no-bundle` 只产出裸 exe，不携带 runtime / harness-model 资源，验证 11-25 16:50 的 `task-runner.mjs` 改动须运行 staged 版；未启动 exe 做 GUI 冒烟。
+
+## 第三十三次编译（2026-11-26 14:09，本会话最新产物）
+
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 5m31s（Vite 3.26s；Rust `Finished release profile` 4m45s）。编译前无 dda 进程占用、独占打开测试 OK，一次通过；CLI x64 绑定在位。
+- 编译前 exe 为当日 10:25 版（SHA `e86ffc59…`），dist 已有 11:45 的新前端产物。`main.ts`（11:45）晚于旧 exe，被本次收录：chunk 由 `index-DuHuxtvS.js` 变为 `index-MK6Z0Kdy.js`（484.20 kB），84 个模块，CSS 保持 `index-Dr_aH7n7.css`（77.34 kB）；exe 内新 chunk/CSS 校验命中、旧 chunk 消失。Rust `lib.rs` 未改（11-20），仅增量编译 `dda-desktop` 主 crate，警告仅原有 2 条（dead_code、链接器 stdout 非 UTF-8）。
+- **当前裸 exe**：`desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe`
+  - 大小 11,973,120 字节，生成时间 2026-11-26 14:09:20
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，PE TimeDateStamp `0x6B07CD10`
+  - SHA-256 `3b7a67e7bdf5684cb0805bb7c991f45ec9e1779dfa8bb67583d7e2d6659dfe17`
+- 期间 3 个 `runtime/src` 文件改动（`kernel/kernel-tools.mjs` 11:10、`plugins/workspace-readonly.mjs` 11:09、`tool-registry.mjs` 11:10），属 bundle resources、不进裸 exe，已暂存：
+  - staged 可运行目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-6BI0hX\dda-desktop.exe`
+  - staged exe SHA-256 `3b7a67e7…` 与裸 exe 完全一致
+  - 资源逐字节比对（staged 与工作区 SHA-256）全部 MATCH：`runtime/src/kernel/kernel-tools.mjs`、`plugins/workspace-readonly.mjs`、`tool-registry.mjs`、`plugins/task-runner.mjs`、`index.mjs`
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- 说明：`--no-bundle` 只产出裸 exe，不携带 runtime / harness-model 资源，验证 11:09–11:10 的 runtime 改动须运行 staged 版；未启动 exe 做 GUI 冒烟。
+
+## 第三十四次编译（2026-11-26 16:56，本会话最新产物）
+
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 4m9s（Vite 3.40s；Rust `Finished release profile` 3m35s）。编译前有 `dda-desktop` 进程（PID 4224，占用的是 staged 副本 6BI0hX，与 target exe 不同 inode），独占打开测试 target exe 未锁，一次通过；CLI x64 绑定在位。
+- 编译前 exe 为当日 14:09 版（SHA `3b7a67e7…`）。`desktop/src/main.ts`（11:45）、dist chunk（14:04）均早于旧 exe，前端无新内容；chunk 保持 `index-MK6Z0Kdy.js`（484.20 kB）、CSS `index-Dr_aH7n7.css`（77.34 kB），84 个模块，exe 内新 chunk/CSS 校验命中、旧 chunk `index-DuHuxtvS.js` 消失。Rust `Cargo.toml`（11-09）/ lib.rs 未改，仅增量编译主 crate，警告仅原有 2 条（dead_code、链接器 stdout 非 UTF-8）。
+- **当前裸 exe**：`desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe`
+  - 大小 11,973,120 字节，生成时间 2026-11-26 16:56:17
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，CompanyName `dda`
+  - SHA-256 `5c86b7bf4225ab430128f414de3a3afc0180286053186e63a532bbe5b20811fe`（哈希变化为重新链接所致）
+- 期间 3 个 `runtime/src` 文件有新改动（`access-mode-instructions.mjs` 16:20、`workspace-readonly.mjs` 16:21、`tool-registry.mjs` 16:21），属 bundle resources、不进裸 exe，已暂存：
+  - staged 可运行目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-kGWadu\dda-desktop.exe`
+  - 资源逐字节比对（staged 与工作区 SHA-256）全部 MATCH：`runtime/src/access-mode-instructions.mjs`、`kernel/kernel-tools.mjs`、`plugins/task-runner.mjs`、`plugins/workspace-readonly.mjs`、`tool-registry.mjs`
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- 说明：`--no-bundle` 只产出裸 exe，不携带 runtime / harness-model 资源，验证 16:20–16:21 的 runtime 改动须运行 staged 版；未启动 exe 做 GUI 冒烟。
+
+## 第三十五次编译（2026-11-27 09:41，本会话最新产物）
+
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 3m46s（Vite 2.90s；Rust `Finished release profile` 2m59s）。编译前有 `dda-desktop` 进程（PID 1720，占用别处副本、路径为空），独占打开测试 target exe 未锁，一次通过；CLI x64 绑定在位。
+- 编译前 exe 为 11-26 16:56 版（SHA `5c86b7bf…`）。自上次编译后前端 / Rust / runtime 源码均无新改动（main.ts 11:45、Cargo.toml 11-09、runtime 源码最新 11-26 16:21，均早于旧 exe）。前端 chunk 保持 `index-MK6Z0Kdy.js`（484.20 kB）、CSS `index-Dr_aH7n7.css`（77.34 kB），84 个模块，exe 内新 chunk/CSS 校验命中、旧 chunk `index-DuHuxtvS.js` 消失。Rust 仅增量编译主 crate，警告仅原有 2 条（dead_code、链接器 stdout 非 UTF-8）。
+- **当前裸 exe**：`desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe`
+  - 大小 11,973,120 字节，生成时间 2026-11-27 09:41:20
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，CompanyName `dda`
+  - SHA-256 `0e2368da4375164a72d42ee3295ca8ec1bb60ffe652fdfe59d9cfa95d305e6d4`（哈希变化为重新链接所致）
+- 无新增 runtime 改动，仍重新暂存以保证 latest 指向最新构建：
+  - staged 可运行目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-AhKwwA\dda-desktop.exe`
+  - staged exe SHA-256 `0e2368da…` 与裸 exe 完全一致
+  - 资源逐字节比对（staged 与工作区 SHA-256）全部 MATCH：`runtime/src/kernel/kernel-tools.mjs`、`plugins/task-runner.mjs`、`plugins/workspace-readonly.mjs`、`tool-registry.mjs`、`access-mode-instructions.mjs`
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- 说明：本轮为纯重新构建（无源码内容变化）；`--no-bundle` 只产出裸 exe、不携带 runtime/harness-model 资源，验证须运行 staged 版；未启动 exe 做 GUI 冒烟。
+
+## 第三十六次编译（2026-11-27 09:53，本会话最新产物）
+
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 4m31s（Vite 2.68s；Rust `Finished release profile` 4m00s）。编译前有 `dda-desktop` 进程（PID 1720，占用别处副本、路径为空），独占打开测试 target exe 未锁，一次通过；CLI x64 绑定在位。
+- 编译前 exe 为当日 09:41 版（SHA `0e2368da…`）。本轮**有前端改动被收录**：`desktop/src/styles.css`（09:44）、`desktop/src/main.ts`（09:46）均晚于旧 exe；Rust / runtime 源码无新改动。chunk 由 `index-MK6Z0Kdy.js` 变为 `index-2eqLxltn.js`（484.20 kB）、CSS 由 `index-Dr_aH7n7.css` 变为 `index-C155rC3n.css`（77.11 kB），84 个模块；exe 内新 chunk/CSS 校验命中、旧 chunk 全部消失。Rust 仅增量编译主 crate，警告仅原有 2 条（dead_code、链接器 stdout 非 UTF-8）。
+- **当前裸 exe**：`desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe`
+  - 大小 11,973,120 字节，生成时间 2026-11-27 09:53:44
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，CompanyName `dda`
+  - SHA-256 `aafc582ed15cee6b8cda115cee797e5ae4114dd5f85fd47e7b7d6c341a110cf2`
+- 无新增 runtime 改动，仍重新暂存以保证 latest 指向最新构建：
+  - staged 可运行目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-BvDHsa\dda-desktop.exe`
+  - staged exe SHA-256 `aafc582e…` 与裸 exe 完全一致
+  - 资源逐字节比对（staged 与工作区 SHA-256）全部 MATCH：`runtime/src/kernel/kernel-tools.mjs`、`plugins/task-runner.mjs`、`plugins/workspace-readonly.mjs`、`tool-registry.mjs`、`access-mode-instructions.mjs`
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- 说明：`--no-bundle` 只产出裸 exe、不携带 runtime/harness-model 资源，验证须运行 staged 版；未启动 exe 做 GUI 冒烟。
+
+## 第三十七次编译（2026-11-28 08:53，本会话最新产物）
+
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 4m11s（Vite 3.35s；Rust `Finished release profile` 3m24s）。编译前有 `dda-desktop` 进程（PID 13928，占用别处副本、路径为空），独占打开测试 target exe 未锁，一次通过；CLI x64 绑定在位。
+- 本轮源码改动较多（11-27 下午至夜间）：Rust `src-tauri/src/lib.rs`（20:26，有一个 `runtime_process_is_active` 未使用的 dead_code 警告，不影响构建）；前端 `src/main.ts`（22:39）、`src/domain/models.ts`（22:00）及 `plan-failure.ts` 等；runtime 侧 13 个文件（含 `task-run-coordinator.mjs`、`thread-store.mjs`、`agent-turns.mjs`、`verdict-policy.mjs` 等）。
+- 前端 chunk 已更新：`index-2eqLxltn.js` → `index-NT5AgXEN.js`，CSS 保持 `index-C155rC3n.css`；exe 内 grep 新 JS 命中 2、CSS 命中 1，旧 JS chunk `index-2eqLxltn.js` / `index-Dany_Ykd.js` 均为 0。
+- 裸 exe（`--no-bundle` 产物）：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe`
+  - 11,976,192 字节，生成于 2026-11-28 08:53:35
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，CompanyName `dda`
+  - SHA-256 `9d05aeaef2befb195addac1420a1f0676f396a1a04f4369ab68e572489349203`
+- 含 runtime 的可运行版（推荐）：
+  - staged 目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-5WfRrF\dda-desktop.exe`
+  - staged exe SHA-256 `9d05aea…` 与裸 exe 完全一致
+  - 13 个本轮改动的 runtime 文件逐字节 SHA-256 比对全部 MATCH（含 `access-mode-instructions.mjs`、`agent-turns.mjs`、`index.mjs`、`kernel-tools.mjs`、`plan-step-coordinator.mjs`、`task-runner.mjs`、`workspace-readonly.mjs`、`read-model-rebuilder.mjs`、`task-run-coordinator.mjs`、`thread-history-reader.mjs`、`thread-store.mjs`、`tool-registry.mjs`、`verdict-policy.mjs`）
+  - 注意：`index.mjs` 初次比对 DIFF 是 `find | head -1` 取到 node_modules 同名文件所致，精确比对 `runtime/src/index.mjs` 一致（均为 `05901623…`）
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- 说明：`--no-bundle` 只产出裸 exe、不携带 runtime/harness-model 资源，验证须运行 staged 版；未启动 exe 做 GUI 冒烟。
+
+## 第三十八次编译（2026-11-28 10:49，本会话最新产物）
+
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 5m05s（Vite 4.41s；Rust `Finished release profile` 4m10s）。编译前有 `dda-desktop` 进程（PID 26968，占用别处副本、路径为空），独占打开测试 target exe 未锁，一次通过；CLI x64 绑定在位。
+- 本轮源码改动（08:53 之后）：Rust `src-tauri/src/lib.rs`（10:38，仍有 `runtime_process_is_active` dead_code 警告，行号由 1028 变为 1037）；前端 `src/main.ts`（10:42）、`src/styles.css`（10:36）、`src/domain/models.ts`（10:35）；runtime 3 个文件 `decision/engine.mjs`（10:16）、`model-config.mjs`（10:34）、`index.mjs`（10:34）。
+- 前端 chunk + CSS 均已更新：JS `index-NT5AgXEN.js` → `index-Dw3L_ns4.js`，CSS `index-C155rC3n.css` → `index-C085RKsr.css`；exe 内 grep 新 JS 命中 2、新 CSS 命中 1，旧版全部为 0。
+- 裸 exe（`--no-bundle` 产物）：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe`
+  - 11,981,312 字节，生成于 2026-11-28 10:49:50
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，CompanyName `dda`
+  - SHA-256 `15bc24180c0f33ec94f30e9e4023485af79b7bddee0cd878a511c408d0926692`
+- 含 runtime 的可运行版（推荐）：
+  - staged 目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-lEl0VE\dda-desktop.exe`
+  - staged exe SHA-256 `15bc241…` 与裸 exe 完全一致
+  - 3 个本轮改动的 runtime 文件用精确路径逐字节比对全部 MATCH：`runtime/src/decision/engine.mjs`、`runtime/src/model-config.mjs`、`runtime/src/index.mjs`
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- 说明：`--no-bundle` 只产出裸 exe、不携带 runtime/harness-model 资源，验证须运行 staged 版；未启动 exe 做 GUI 冒烟。
+
+## 第三十九次编译（2026-11-28 11:36，本会话最新产物）
+
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 4m55s（Vite 5.64s；Rust `Finished release profile` 4m09s）。编译前有 `dda-desktop` 进程（PID 27752，占用别处副本、路径为空），独占打开测试 target exe 未锁，一次通过；CLI x64 绑定在位。
+- 本轮源码改动（10:49 之后）：Rust `src-tauri/src/lib.rs`（10:50，仍有 `runtime_process_is_active` dead_code 警告，行号 1038）；前端 `src/main.ts`（11:29）；runtime 新增 `tool-outcome.mjs`（10:52）及 `tool-registry.mjs`、`plugins/task-runner.mjs`、`index.mjs`、`decision/engine.mjs` 改动。
+- 前端 chunk 更新：JS `index-Dw3L_ns4.js` → `index-H7c3FFi-.js`，CSS 保持 `index-C085RKsr.css`；exe 内 grep 新 JS 命中 2、CSS 命中 1，旧 JS 全部为 0。
+- 裸 exe（`--no-bundle` 产物）：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe`
+  - 11,983,360 字节，生成于 2026-11-28 11:36:44
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，CompanyName `dda`
+  - SHA-256 `9d3244d0795fbb35df28c6aa1740247fbc34c7189954a378e22e4a71375581ca`
+- 含 runtime 的可运行版（推荐）：
+  - **最终** staged 目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-v81i6o\dda-desktop.exe`
+  - staged exe SHA-256 `9d3244d…` 与裸 exe 完全一致
+  - 5 个本轮改动 runtime 文件精确路径逐字节比对全部 MATCH：`tool-outcome.mjs`、`tool-registry.mjs`、`plugins/task-runner.mjs`、`index.mjs`、`decision/engine.mjs`
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+  - 注意：编译/stage 期间有其他进程并发编辑 runtime 源码（`index.mjs` 在 11:37:28、11:38:44 两次更新，`decision/engine.mjs` 在 11:38:20 更新），故连续 stage 了 3 次（D3u4m6 → pXGJKq → v81i6o），最后一次在源码稳定后（11:39:30）做即时比对，全部 MATCH
+- 说明：`--no-bundle` 只产出裸 exe、不携带 runtime/harness-model 资源，验证须运行 staged 版；未启动 exe 做 GUI 冒烟。
+
+## 第四十次编译（2026-11-28 14:27，本会话最新产物）
+
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 4m35s（Vite 2.49s；Rust `Finished release profile` 4m09s）。编译前无 `dda-desktop` 进程占用 exe；CLI x64 绑定在位，一次通过。Rust 沿用 `src-tauri/src/lib.rs`（10:50，仍有 `runtime_process_is_active` dead_code 警告，行号 1038）。
+- 本轮源码改动较多（11:36 之后）：前端 `src/main.ts`（13:00）、`src/domain/tool-command.ts`（11:40，及对应 test）；runtime 13 个文件（11:37–13:33）：`verdict-policy.mjs`、`git-observer.mjs`、`decision/engine.mjs`、`access-mode-instructions.mjs`、`decision/evidence-claim.mjs`、`plugins/workspace-readonly.mjs`、`index.mjs`、`platform/workspace-path.mjs`、`filesystem-access.mjs`、`platform/environment-policy.mjs`、`tool-registry.mjs`、`platform/process-supervisor.mjs`、`persistent-json-store.mjs`。
+- 前端 chunk 更新：JS `index-H7c3FFi-.js` → `index-B8W6JwDX.js`，CSS 保持 `index-C085RKsr.css`；exe 内 grep 新 JS 命中 2、CSS 命中 1，旧 JS 为 0。
+- 裸 exe（`--no-bundle` 产物）：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe`
+  - 11,983,872 字节，生成于 2026-11-28 14:27:01
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，CompanyName `dda`
+  - SHA-256 `51a52553d2cb87e48478c75b8b0af7333c02f8ac84ef528560569453afffdb05`
+- 含 runtime 的可运行版（推荐）：
+  - staged 目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-IzaaJQ\dda-desktop.exe`
+  - staged exe SHA-256 `51a5255…` 与裸 exe 完全一致
+  - 13 个本轮改动 runtime 文件用精确路径逐字节比对全部 MATCH（14:28:15 即时验证，本轮无并发编辑干扰）
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- 说明：`--no-bundle` 只产出裸 exe、不携带 runtime/harness-model 资源，验证须运行 staged 版；未启动 exe 做 GUI 冒烟。
+
+## 第四十一次编译（2026-11-28 15:51，本会话最新产物）
+
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 6m48s（Vite 5.01s；Rust `Finished release profile` 5m45s，本轮增量编译较慢）。编译前无 `dda-desktop` 进程占用 exe；CLI x64 绑定在位，一次通过。Rust 沿用 `src-tauri/src/lib.rs`（10:50，仍有 `runtime_process_is_active` dead_code 警告，行号 1038）。
+- 本轮源码改动集中在 runtime（14:27 之后，5 个文件）：`platform/paths.mjs`（15:20）、`decision/rules.mjs`（15:28）、`plugins/task-runner.mjs`（15:30）、`decision/engine.mjs`（15:31）、`decision/types.mjs`（15:40）。前端无源码改动，但构建时 chunk 仍更新：JS `index-B8W6JwDX.js` → `index-zP83hvqW.js`，CSS 保持 `index-C085RKsr.css`；exe 内 grep 新 JS 命中 2、CSS 命中 1，旧 JS 为 0。
+- 裸 exe（`--no-bundle` 产物）：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe`
+  - 11,983,872 字节，生成于 2026-11-28 15:51:46
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，CompanyName `dda`
+  - SHA-256 `2242bf39ed2ddb73e5cc2613f212f5f8e532a9a7cadd9c4ef219ba643e20352a`
+- 含 runtime 的可运行版（推荐）：
+  - staged 目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-Th4VuK\dda-desktop.exe`
+  - staged exe SHA-256 `2242bf3…` 与裸 exe 完全一致
+  - 5 个本轮改动 runtime 文件精确路径逐字节比对全部 MATCH（15:53:02 即时验证）
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- 说明：`--no-bundle` 只产出裸 exe、不携带 runtime/harness-model 资源，验证须运行 staged 版；未启动 exe 做 GUI 冒烟。
+
+## 第四十二次编译（2026-11-30 11:04，本会话最新产物）
+
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 3m12s（Vite 3.06s；Rust `Finished release profile` 2m31s）。编译前有 `dda-desktop` 进程（PID 16940，占用别处副本、路径为空），独占打开测试 target exe 未锁，一次通过；CLI x64 绑定在位。
+- 本轮源码改动（11-28 15:51 之后，跨两天）：Rust 新增 `src-tauri/src/dream_maintenance.rs`（11-30 10:46）并修改 `lib.rs`（10:45，warning 增至 3 个：`runtime_process_is_active`、`runtime_last_phase` dead_code + linker Non-UTF-8）；前端 `src/main.ts`（11-30 10:52）、`src/styles.css`（11-28 17:06）；runtime 新增 `runtime-safety-monitor.mjs`、`repair-task-acceptance.mjs`，并改动 `persistent-json-store.mjs`、`index.mjs`、`kernel/approval-session.mjs`、`kernel/cell-host.mjs`、`decision/jev-client.mjs`、`read-model-rebuilder.mjs`、`harness-event-store.mjs` 等。
+- 前端 chunk + CSS 均更新：JS `index-zP83hvqW.js` → `index-DYoj7H1U.js`，CSS `index-C085RKsr.css` → `index-1fTtxj1u.css`；exe 内 grep 新 JS 命中 2、新 CSS 命中 1，旧版全部为 0。
+- 裸 exe（`--no-bundle` 产物）：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe`
+  - 11,998,720 字节，生成于 2026-11-30 11:04:25
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，CompanyName `dda`
+  - SHA-256 `8b7140fcda03389f05bcdea720452827aa9586c660774bf61f93428cbed4422c`
+- 含 runtime 的可运行版（推荐）：
+  - staged 目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-YBbMSV\dda-desktop.exe`
+  - staged exe SHA-256 `8b7140f…` 与裸 exe 完全一致
+  - 27 个 runtime 文件（含全部本轮改动）精确路径逐字节比对全部 MATCH（11:05:51 即时验证）
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- 说明：`--no-bundle` 只产出裸 exe、不携带 runtime/harness-model 资源，验证须运行 staged 版；未启动 exe 做 GUI 冒烟。
+
+## 第四十三次编译（2026-11-30 15:58，本会话最新产物）
+
+- 编译前检查：有 `dda-desktop` 进程（PID 3264，占用别处副本、路径为空），独占打开测试 target exe 未锁。**x64 原生绑定 `@tauri-apps/cli-win32-x64-msvc` 缺失**（node_modules 被清理过），先用 `npm install --no-save --no-audit --no-fund --include=optional @tauri-apps/cli-win32-x64-msvc@2.11.4` 恢复（CLI 版本恰为 2.11.4），`package.json` / `package-lock.json` 未改。
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 3m00s（Vite 2.50s；Rust `Finished release profile` 2m37s）。Rust 沿用 11:30 上午的 `lib.rs` / `dream_maintenance.rs`（3 个 warning，不影响构建）。
+- 本轮源码改动（11:04 之后）：前端 `src/main.ts`（15:44）、`src/styles.css`（11:41）、`src/ui/live-timeline.ts`（11:40）及多个 UI 测试文件；runtime 10 个文件（14:22–14:26）：`harness-event-store.mjs`、`run-response-store.mjs`、`agent-turns.mjs`、`plan-step-coordinator.mjs`、`task-run-coordinator.mjs`、`thread-store.mjs`、`credit-blame-ledger.mjs`、`execution-state-store.mjs`、`index.mjs`、`decision/*` 等。
+- 前端 chunk + CSS 均更新：JS `index-DYoj7H1U.js` → `index-DAMoE6Se.js`，CSS `index-1fTtxj1u.css` → `index-B_vkcmgl.css`；exe 内 grep 新 JS 命中 2、新 CSS 命中 1，旧版全部为 0。
+- 裸 exe（`--no-bundle` 产物）：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe`
+  - 12,002,816 字节，生成于 2026-11-30 15:58:27
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，CompanyName `dda`
+  - SHA-256 `43792a3c55a047c8c4cc0bdf566e8f07d66e80f8dc0b91f184401b9c32d7b134`
+- 含 runtime 的可运行版（推荐）：
+  - staged 目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-xIzHVy\dda-desktop.exe`
+  - staged exe SHA-256 `43792a3…` 与裸 exe 完全一致
+  - 32 个 runtime 文件精确路径逐字节比对全部 MATCH（16:00:08 即时验证）
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- 说明：`--no-bundle` 只产出裸 exe、不携带 runtime/harness-model 资源，验证须运行 staged 版；未启动 exe 做 GUI 冒烟。

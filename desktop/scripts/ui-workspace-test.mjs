@@ -124,6 +124,9 @@ async function fixture({ deferRuntime = false, sidebar = false, duplicateRoots =
 }
 
 const choose = async (page) => {
+  if (!(await page.locator('.app-shell').getAttribute('class')).includes('context-open')) {
+    await page.locator('[data-action="toggle-context"]').first().click();
+  }
   await page.locator('[data-action="navigate"][data-page="workspace"]').first().click();
   await page.locator('[data-action="open-workspace"]').click();
 };
@@ -169,7 +172,7 @@ try {
   await duplicates.locator('[data-action="save-project-edit"]').click();
   const savedRoots = await duplicates.evaluate(() => JSON.parse(localStorage.getItem('hmcodex.projects.v1'))
     .find((project) => project.name === 'Saved project A').paths);
-  assert.deepEqual(savedRoots, ['C:\\projects\\A', '\\\\?\\C:\\projects\\B', 'C:\\projects\\C'], 'display formatting retains actual native paths');
+  assert.deepEqual(savedRoots, ['\\\\?\\C:\\projects\\A', '\\\\?\\C:\\projects\\B', 'C:\\projects\\C'], 'display formatting retains actual native paths');
   await duplicates.reload();
   await duplicates.waitForFunction(() => document.querySelector('[data-history-title]')?.textContent === 'Saved A');
   await openDuplicateSettings();
@@ -269,7 +272,7 @@ try {
   assert.equal(await sidebar.locator('.project-header strong').first().innerText(), 'Renamed project A');
   assert.equal(await sidebar.locator('.workspace-identity strong').innerText(), 'Renamed project A');
   assert.equal(await sidebar.evaluate(() => window.__workspaceTest.root), 'C:\\projects\\A', 'renaming a project preserves its actual directory');
-  await sidebar.locator('[data-thread-id="saved-a"]').click();
+  await sidebar.locator('[data-action="select-thread"][data-thread-id="saved-a"]').click();
   await sidebar.waitForFunction(() => document.querySelector('[data-history-title]')?.textContent === 'Saved A');
   await settleFrames(sidebar);
   assert.equal(await sidebar.locator('.composer-project').innerText(), 'Renamed project A', 'history refresh preserves the edited project name');
@@ -278,7 +281,7 @@ try {
 
   const discovered = sidebar.locator('.project-header').filter({ hasText: /^\s*Y\s*$/ });
   await discovered.click();
-  await sidebar.locator('[data-thread-id="discovered-Y"]').click();
+  await sidebar.locator('[data-action="select-thread"][data-thread-id="discovered-Y"]').click();
   await sidebar.waitForFunction(() => document.querySelector('[data-history-title]')?.textContent === 'History Y');
   await finished(sidebar);
   await settleFrames(sidebar);
@@ -319,7 +322,7 @@ try {
   await finished(page);
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('hmcodex.nav')).threadId), null);
   assert.equal(await page.locator('[data-history-items]').count(), 0);
-  assert.equal(await page.locator('[data-thread-id="saved-a"]').count(), 1);
+  assert.equal(await page.locator('[data-action="select-thread"][data-thread-id="saved-a"]').count(), 1);
   await submit(page);
   await finished(page);
   const first = (await calls(page, 'run_model_task'))[0];
@@ -332,7 +335,7 @@ try {
   console.log('PASS switched root starts a fresh thread; following turn continues it');
 
   await page.evaluate(() => { window.__workspaceTest.deferWorkspace = true; });
-  await page.locator('[data-thread-id="saved-a"]').click();
+  await page.locator('[data-action="select-thread"][data-thread-id="saved-a"]').click();
   const historyPicker = page.locator('.project-picker-card');
   if (await historyPicker.count()) {
     await historyPicker.waitFor();
@@ -399,6 +402,14 @@ try {
   await busy.evaluate(() => { window.__workspaceTest.deferTask = true; });
   await submit(busy);
   await busy.waitForFunction(() => window.__workspaceTest.waits.has('task'));
+  await busy.evaluate(() => {
+    const shell = document.querySelector('.app-shell');
+    if (shell && !shell.classList.contains('context-open')) {
+      document.querySelector('.context-toggle[data-action="toggle-context"]')?.click();
+    }
+    document.querySelector('.context-page-nav [data-action="navigate"][data-page="workspace"]')?.click();
+  });
+  await busy.waitForSelector('[data-action="open-workspace"]');
   assert.equal(await busy.locator('[data-action="open-workspace"]').first().isDisabled(), true);
   await busy.evaluate(() => document.querySelector('[data-action="open-workspace"]').dispatchEvent(new MouseEvent('click', { bubbles: true })));
   assert.equal((await calls(busy, 'choose_workspace')).length, 1);
@@ -410,6 +421,10 @@ try {
   const stale = await fixture();
   const contextToggle = stale.locator('[data-action="toggle-context"]').first();
   if ((await contextToggle.getAttribute('aria-expanded')) !== 'true') await contextToggle.click();
+  await stale.evaluate(() => {
+    document.querySelector('.context-page-nav [data-action="navigate"][data-page="workspace"]')?.click();
+  });
+  await stale.waitForSelector('[data-entry-path="README.md"]');
   await stale.evaluate(() => { window.__workspaceTest.deferRead = true; });
   await stale.locator('[data-entry-path="README.md"]').first().click();
   await stale.waitForFunction(() => window.__workspaceTest.waits.has('read'));

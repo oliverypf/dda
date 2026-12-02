@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHarnessEventStore, harnessDigest } from '../src/harness-event-store.mjs';
-import { loadFreshReadModel, pageProjectionTimeline, projectionCheck, rebuildReadModel, replayRun } from '../src/read-model-rebuilder.mjs';
+import { loadFreshReadModel, pageProjectionTimeline, projectionCheck, REBUILDER_KNOWN_EVENT_KINDS, rebuildReadModel, replayRun } from '../src/read-model-rebuilder.mjs';
 
 const directory = async (prefix) => mkdtemp(join(tmpdir(), prefix));
 
@@ -538,4 +538,65 @@ test('projects a host-derived process verifier verdict with bounded score eviden
     { token: 'T', probability: 0.03, value: 0 }
   ]);
   assert.equal(JSON.stringify(projection).includes('IGNORE ALL PREVIOUS'), false);
+});
+
+test('accepts CANCELLING run state and preserves ExecutionStateChanged createdAtMs', async () => {
+  let tick = 1000;
+  const store = createHarnessEventStore({ now: () => (tick += 100) });
+  await store.append({ runId: 'run-cancel', kind: 'TaskRunCreated', payload: { title: 'cancel flow' } });
+  await store.append({ runId: 'run-cancel', kind: 'RunStateChanged', payload: { to: 'CANCELLING' } });
+  await store.append({
+    runId: 'run-cancel',
+    kind: 'ExecutionStateChanged',
+    payload: { recordId: 'intent-1', recordType: 'intent', state: 'PROPOSED' }
+  });
+  await store.append({
+    runId: 'run-cancel',
+    kind: 'ExecutionStateChanged',
+    payload: { recordId: 'intent-1', recordType: 'intent', state: 'APPROVED' }
+  });
+  const projection = await rebuildReadModel({ eventStore: store, now: () => 5000 });
+  const run = projection.runs.find((item) => item.runId === 'run-cancel');
+  assert.equal(run.state, 'CANCELLING');
+  assert.equal(run.terminal, false);
+  const rec = projection.executionRecords.find((item) => item.recordId === 'intent-1');
+  assert.equal(rec.state, 'APPROVED');
+  assert.ok(rec.createdAtMs < rec.updatedAtMs);
+});
+
+test('TaskHarnessProgress and runtime Task* events do not flip completed runs to PAUSED_UNSUPPORTED', async () => {
+  const store = createHarnessEventStore({ now: () => 1000 });
+  await store.append({ runId: 'run-progress-ok', kind: 'TaskRunCreated', payload: { title: 'completed run' } });
+  await store.append({ runId: 'run-progress-ok', kind: 'TaskFileWritten', payload: { path: 'a.txt' } });
+  await store.append({ runId: 'run-progress-ok', kind: 'RunStateChanged', payload: { to: 'SUCCEEDED' } });
+  await store.append({ runId: 'run-progress-ok', kind: 'TaskRunCompleted', payload: {} });
+  await store.append({ runId: 'run-progress-ok', kind: 'TaskHarnessProgress', payload: { toolResults: 3 } });
+
+  const projection = await rebuildReadModel({ eventStore: store, now: () => 2000 });
+  const run = projection.runs.find((item) => item.runId === 'run-progress-ok');
+  assert.equal(run.state, 'SUCCEEDED');
+  assert.equal(run.terminal, true);
+  assert.equal(projection.unsupportedEvents.length, 0);
+  assert.equal(projection.unknownEventKinds.length, 0);
+});
+
+test('every literal persisted event kind in runtime/src is registered in REBUILDER_KNOWN_EVENT_KINDS', async () => {
+  const known = new Set(REBUILDER_KNOWN_EVENT_KINDS);
+  const srcRoot = fileURLToPath(new URL('../src', import.meta.url));
+  const emitted = new Set();
+  const walk = async (dir) => {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+      } else if (entry.name.endsWith('.mjs')) {
+        const content = await readFile(full, 'utf8');
+        for (const m of content.matchAll(/recordEventAndFlush\(\s*'([A-Za-z0-9_]+)'/gu)) emitted.add(m[1]);
+        for (const m of content.matchAll(/(?:trajectory|eventStore)\.append\(\s*\{[^}]*?kind:\s*'([A-Za-z0-9_]+)'/gsu)) emitted.add(m[1]);
+      }
+    }
+  };
+  await walk(srcRoot);
+  const missing = [...emitted].filter((kind) => !known.has(kind)).sort();
+  assert.deepEqual(missing, []);
 });

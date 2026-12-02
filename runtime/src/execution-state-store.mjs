@@ -109,16 +109,48 @@ const requestSummary = (request = {}) => {
   };
 };
 
+const MAX_EVENT_TRANSITION_HISTORY = 16;
+
+const compactEventMetadata = (metadata) => {
+  if (!isObject(metadata)) return undefined;
+  const compacted = { ...metadata };
+  if (typeof compacted.command === 'string' && compacted.command.length > 512) {
+    compacted.command = compacted.command.slice(0, 512);
+  }
+  return compacted;
+};
+
+const compactEventTransition = (entry) => {
+  if (!isObject(entry)) return undefined;
+  const metadata = compactEventMetadata(entry.metadata);
+  return {
+    from: entry.from,
+    to: entry.to,
+    ...(metadata ? { metadata } : {}),
+    atMs: entry.atMs
+  };
+};
+
 const isDigest = (value) => typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value);
-const executionEventPayload = (record) => Object.fromEntries(Object.entries({
-  recordId: record.recordId, recordType: record.recordType, state: record.state, runId: record.runId,
-  intentId: record.intentId, approvalId: record.approvalId, capability: record.capability,
-  requestDigest: record.requestDigest, displayedDigest: record.displayedDigest, snapshotDigest: record.snapshotDigest,
-  scopeDigest: record.scopeDigest, bindingSnapshotDigest: record.bindingSnapshotDigest,
-  capabilitySnapshotDigest: record.capabilitySnapshotDigest, releaseChannel: record.releaseChannel,
-  operationId: record.operationId, policyVersion: record.policyVersion, transition: record.transition,
-  transitionHistory: record.transitionHistory
-}).filter(([, value]) => value !== undefined));
+const executionEventPayload = (record) => {
+  const history = Array.isArray(record.transitionHistory)
+    ? record.transitionHistory.slice(-MAX_EVENT_TRANSITION_HISTORY).map(compactEventTransition).filter(Boolean)
+    : undefined;
+  const transition = compactEventTransition(record.transition);
+  return Object.fromEntries(Object.entries({
+    recordId: record.recordId, recordType: record.recordType, state: record.state, runId: record.runId,
+    intentId: record.intentId, approvalId: record.approvalId, capability: record.capability,
+    requestDigest: record.requestDigest, displayedDigest: record.displayedDigest, snapshotDigest: record.snapshotDigest,
+    scopeDigest: record.scopeDigest, bindingSnapshotDigest: record.bindingSnapshotDigest,
+    capabilitySnapshotDigest: record.capabilitySnapshotDigest, releaseChannel: record.releaseChannel,
+    operationId: record.operationId, policyVersion: record.policyVersion,
+    transition,
+    transitionHistory: history,
+    ...(Array.isArray(record.transitionHistory) && record.transitionHistory.length > MAX_EVENT_TRANSITION_HISTORY
+      ? { transitionHistoryCount: record.transitionHistory.length }
+      : {})
+  }).filter(([, value]) => value !== undefined));
+};
 
 // References are persisted separately from their parent records, so validate
 // the graph after all records have been loaded. This prevents a tampered or

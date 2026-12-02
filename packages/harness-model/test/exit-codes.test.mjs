@@ -59,6 +59,9 @@ test('known runtime error tokens map to their contract category', () => {
   for (const [token, expected] of cases) {
     assert.equal(exitCodeForError(token), expected, `token ${token}`);
   }
+  for (const nonWorkspace of ['MODULE_NOT_FOUND', 'PLUGIN_NOT_FOUND', 'POLICY_NOT_FOUND', 'THREAD_NOT_FOUND']) {
+    assert.notEqual(exitCodeForError(nonWorkspace), EXIT_CODES.WORKSPACE_ERROR, `${nonWorkspace} must not map to WORKSPACE_ERROR`);
+  }
 });
 
 test('unknown tokens fall back to RUNTIME_ERROR', () => {

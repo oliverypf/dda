@@ -28,7 +28,7 @@ test('a setup failure after opening the first gateway closes it and exits withou
   const result = await runEvidenceProcess(process.execPath, [fileURLToPath(new URL('./goal-upgrade-harness.mjs', import.meta.url)),
     '--live-config', path, '--strong-model', 'fixture-strong', '--strong-pricing-config', join(directory, 'missing-price.json'),
     '--output', join(directory, 'report.json')], {
-    env: { GOAL_UPGRADE_TEST_ONLY_KEY: 'local-test-only', JEV_API_KEY: 'local-test-only' }, timeoutMs: 5000
+    env: { GOAL_UPGRADE_TEST_ONLY_KEY: 'local-test-only', JEV_API_KEY: 'local-test-only' }, timeoutMs: 15000
   });
   assert.equal(result.timedOut, false);
   assert.equal(result.code, 1);

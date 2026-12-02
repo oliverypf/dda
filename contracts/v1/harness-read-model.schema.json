@@ -170,14 +170,15 @@
           "additionalProperties": false,
           "required": ["reasonCode", "stepIds"],
           "properties": {
-            "reasonCode": { "const": "SIDE_EFFECT_OUTCOME_UNCERTAIN" },
+            "reasonCode": { "enum": ["SIDE_EFFECT_OUTCOME_UNCERTAIN", "VERIFICATION_SERVICE_UNAVAILABLE"] },
             "stepIds": {
               "type": "array",
               "minItems": 1,
               "maxItems": 128,
               "uniqueItems": true,
               "items": { "type": "string", "minLength": 1, "maxLength": 160 }
-            }
+            },
+            "verificationOnly": { "type": "boolean" }
           }
         },
         "createdAtMs": { "type": "integer", "minimum": 0 },

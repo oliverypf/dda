@@ -46,6 +46,16 @@ const MAX_EVENT_BYTES = 128 * 1024;
 const MAX_TEXT = 240;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/u;
 
+export const HARNESS_MAX_EVENT_BYTES = MAX_EVENT_BYTES;
+export const HARNESS_MAX_EVENT_PAYLOAD_BYTES = 96 * 1024;
+export const harnessUtf8ByteLength = (value) =>
+  Buffer.byteLength(typeof value === 'string' ? value : JSON.stringify(value) ?? '', 'utf8');
+
+const createEventTooLargeError = (event, eventBytes) => Object.assign(
+  new Error(`HARNESS_EVENT_TOO_LARGE:kind=${event.kind}:bytes=${eventBytes}:maxBytes=${MAX_EVENT_BYTES}`),
+  { code: 'HARNESS_EVENT_TOO_LARGE', eventKind: event.kind, eventBytes, maxEventBytes: MAX_EVENT_BYTES }
+);
+
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const clone = (value) => structuredClone(value);
 const canonical = (value) => {
@@ -472,7 +482,8 @@ export class HarnessEventStore {
       ...(input.sourceRef === undefined ? {} : { sourceRef: normalizeSourceRef(input.sourceRef) })
     };
     const event = { ...unsigned, recordDigest: digest(unsigned) };
-    if (Buffer.byteLength(JSON.stringify(event), 'utf8') > MAX_EVENT_BYTES) throw new Error('HARNESS_EVENT_TOO_LARGE');
+    const eventBytes = Buffer.byteLength(JSON.stringify(event), 'utf8');
+    if (eventBytes > MAX_EVENT_BYTES) throw createEventTooLargeError(event, eventBytes);
     const receipt = {
       receiptId: `receipt-${this.#idFactory()}`,
       commandId: commandId ?? `append:${event.eventId}`,
@@ -511,6 +522,7 @@ export class HarnessEventStore {
 
   #appendSqlite(input) {
     const db = openHarnessDatabase(this.#storagePath, { verifyIntegrity: !this.#loaded });
+    const previousSummary = clone(this.#sqliteSummary);
     try {
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -518,6 +530,7 @@ export class HarnessEventStore {
         db.exec('COMMIT');
         return clone(result);
       } catch (error) {
+        this.#sqliteSummary = previousSummary;
         try { db.exec('ROLLBACK'); } catch { /* preserve the original failure */ }
         throw error;
       }
@@ -528,6 +541,7 @@ export class HarnessEventStore {
 
   #appendSqliteBatch(inputs) {
     const db = openHarnessDatabase(this.#storagePath, { verifyIntegrity: !this.#loaded });
+    const previousSummary = clone(this.#sqliteSummary);
     try {
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -535,6 +549,7 @@ export class HarnessEventStore {
         db.exec('COMMIT');
         return results.map(clone);
       } catch (error) {
+        this.#sqliteSummary = previousSummary;
         try { db.exec('ROLLBACK'); } catch { /* preserve the original failure */ }
         throw error;
       }
@@ -555,24 +570,11 @@ export class HarnessEventStore {
       staged.#loaded = true;
       const results = [];
       for (const input of inputs) results.push(await staged.append(clone(input)));
-      const entries = results.filter((result) => !result.idempotent).map((result) => ({ event: result.event, receipt: result.receipt }));
-      if (this.#sqlite) {
-        const db = openHarnessDatabase(this.#storagePath);
-        try {
-          validateStore(readHarnessDatabase(db));
-          commitHarnessBatch(db, entries, [], validateStore);
-          const snapshot = readHarnessDatabase(db);
-          validateStore(snapshot);
-          this.#events = snapshot.events.map(clone);
-          this.#receipts = new Map(snapshot.receipts.map((item) => [item.commandId, clone(item)]));
-          this.#tombstones = new Map(snapshot.tombstones.map((item) => [item.runId, clone(item)]));
-        } finally { db.close(); }
-      } else {
-        const snapshot = {
-          schemaVersion: HARNESS_STORE_SCHEMA_VERSION,
-          events: staged.#events.map(clone),
-          receipts: [...staged.#receipts.values()].map(clone),
-          tombstones: [...staged.#tombstones.values()].map(clone)
+      const snapshot = {
+        schemaVersion: HARNESS_STORE_SCHEMA_VERSION,
+        events: staged.#events.map(clone),
+        receipts: [...staged.#receipts.values()].map(clone),
+        tombstones: [...staged.#tombstones.values()].map(clone)
         };
         if (this.#storagePath) {
           await persistJsonFile(this.#storagePath, snapshot, {
@@ -612,7 +614,6 @@ export class HarnessEventStore {
         this.#events = snapshot.events;
         this.#receipts = new Map(snapshot.receipts.map((item) => [item.commandId, item]));
         this.#tombstones = new Map(snapshot.tombstones.map((item) => [item.runId, item]));
-      }
       return results.map(clone);
     };
     this.#queue = this.#queue.then(operation, operation);
@@ -684,7 +685,8 @@ export class HarnessEventStore {
         ...(input.sourceRef === undefined ? {} : { sourceRef: normalizeSourceRef(input.sourceRef) })
       };
       const event = { ...unsigned, recordDigest: digest(unsigned) };
-      if (Buffer.byteLength(JSON.stringify(event), 'utf8') > MAX_EVENT_BYTES) throw new Error('HARNESS_EVENT_TOO_LARGE');
+      const eventBytes = Buffer.byteLength(JSON.stringify(event), 'utf8');
+      if (eventBytes > MAX_EVENT_BYTES) throw createEventTooLargeError(event, eventBytes);
       const receiptCommandId = commandId ?? `append:${event.eventId}`;
       const receipt = {
         receiptId: `receipt-${this.#idFactory()}`,

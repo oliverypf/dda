@@ -92,22 +92,20 @@ test('rejects learning export when coverage or outcome eligibility is incomplete
 test('fails decision coverage when a required decision type is missing', async () => {
   const trace = new AgentDecisionTrace();
   for (const [type, step, evidence] of [
-    ['SELECT_ROUTE', 'route', false],
-    ['ALLOCATE_ROLE_CONTEXTS', 'allocate', false],
-    ['VERIFY_TASK_RESULT', 'verify', true]
+    ['SELECT_TOOL_ACTION', 'tool-1', true]
   ]) {
     const decision = await trace.propose(decisionInput(type, step, evidence));
     await trace.commit(decision.decisionId);
     await trace.linkOutcome(decision.decisionId, {
       status: 'SUCCEEDED',
-      sourceType: type === 'VERIFY_TASK_RESULT' ? 'verifier' : 'coordinator',
+      sourceType: 'coordinator',
       sourceId: `source-${step}`,
       executionEventIds: [`execution-${step}`]
     });
   }
   const evaluation = evaluateDecisionTrace({ trace, runId: 'run-evaluation' });
-  assert.equal(evaluation.decisionCoverage.percent, 75);
-  assert.deepEqual(evaluation.decisionCoverage.missingRequiredTypes, ['CREATE_PLAN']);
+  assert.equal(evaluation.decisionCoverage.percent, 0);
+  assert.deepEqual(evaluation.decisionCoverage.missingRequiredTypes, ['VERIFY_TASK_RESULT']);
   assert.equal(evaluation.decisionCoverage.allRequiredTypesCommitted, false);
   assert.equal(evaluation.eligibleForLearning, false);
   assert.ok(evaluation.learningExclusionReasons.includes('DECISION_REQUIRED_TYPE_MISSING'));

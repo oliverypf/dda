@@ -1,4 +1,3 @@
-import { roleWorkflowRefs } from './role-workflows.mjs';
 import { readFile } from 'node:fs/promises';
 import { normalizeCustomInstructions } from './custom-instructions.mjs';
 import { normalizeContinuousVerifierConfig } from './continuous-verifier.mjs';
@@ -100,7 +99,8 @@ const ROLE_BINDING_KEYS = new Set(['skill', 'agentProfile', 'executorId', 'selec
 const CANDIDATE_BINDING_KEYS = new Set(['bindingId', 'modelId', 'expectedCost', 'expectedLatencyMs', 'expectedTokens']);
 const FANOUT_BUDGET_KEYS = new Set(['maxCandidates', 'maxConcurrency', 'maxCost', 'maxTokens']);
 const VERIFIER_KEYS = new Set(['criteria', 'repetitions', 'maxComparisons', 'pivots', 'seed', 'maxPromptChars', 'passThreshold', 'failThreshold']);
-const DECISION_KEYS = new Set(['enabled', 'enforce', 'endpoint', 'apiKeyEnv', 'model', 'timeoutMs', 'verificationTimeoutMs', 'maxStateChars', 'classificationEnabled', 'routeSelectionEnabled', 'topologyEnabled', 'planReviewEnabled', 'diagnosisEnabled', 'recoveryDirectionEnabled', 'contextPackEnabled', 'readonlyFastPathEnabled', 'planTierEnabled', 'roleSetEnabled', 'executionProfileEnabled', 'controlJudgmentsEnabled', 'singleAgentPlanEnabled']);
+const DECISION_KEYS = new Set(['enabled', 'enforce', 'endpoint', 'apiKeyEnv', 'model', 'timeoutMs', 'verificationTimeoutMs', 'maxStateChars', 'fallback', 'classificationEnabled', 'routeSelectionEnabled', 'topologyEnabled', 'planReviewEnabled', 'diagnosisEnabled', 'recoveryDirectionEnabled', 'contextPackEnabled', 'readonlyFastPathEnabled', 'planTierEnabled', 'roleSetEnabled', 'executionProfileEnabled', 'controlJudgmentsEnabled', 'singleAgentPlanEnabled']);
+const DECISION_FALLBACK_KEYS = new Set(['enabled', 'endpoint', 'apiKeyEnv', 'model', 'timeoutMs', 'verificationTimeoutMs']);
 const MODEL_ENTRY_KEYS = new Set(['id', 'modelId', 'provider', 'protocol', 'model', 'baseURL', 'endpoint', 'apiKeyEnv', 'headers', 'sessionHeader', 'capabilities', 'roles', 'costPer1kTokens', 'latencyMs', 'state', 'version']);
 
 const clone = (value) => structuredClone(value);
@@ -224,7 +224,7 @@ const validateRoleBindings = (input) => {
     }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`MODEL_CONFIG_INVALID_FIELD:roleBindings.${role}`);
     for (const key of Object.keys(raw)) if (!ROLE_BINDING_KEYS.has(key)) throw new Error(`MODEL_CONFIG_UNKNOWN_FIELD:roleBindings.${role}.${key}`);
-    const workflowRefs = roleWorkflowRefs(raw, role);
+    const workflowRefs = {};
     if (Object.keys(workflowRefs).length && Object.keys(raw).every(key => key in workflowRefs)) {
       result[role] = workflowRefs;
       continue;
@@ -317,6 +317,7 @@ const validateDecisionConfig = (input) => {
     : validateBoundedInteger(input.maxStateChars, 'decision.maxStateChars', 1000, 32000);
   const verificationTimeoutMs = input.verificationTimeoutMs === undefined
     ? undefined : validateBoundedInteger(input.verificationTimeoutMs, 'decision.verificationTimeoutMs', 100, 60000);
+  const fallback = input.fallback === undefined ? undefined : validateDecisionFallbackConfig(input.fallback);
   return {
     ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
     ...(input.enforce === undefined ? {} : { enforce: input.enforce }),
@@ -326,6 +327,7 @@ const validateDecisionConfig = (input) => {
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
     ...(verificationTimeoutMs === undefined ? {} : { verificationTimeoutMs }),
     ...(maxStateChars === undefined ? {} : { maxStateChars }),
+    ...(fallback === undefined ? {} : { fallback }),
     ...(input.classificationEnabled === undefined ? {} : { classificationEnabled: input.classificationEnabled }),
     ...(input.routeSelectionEnabled === undefined ? {} : { routeSelectionEnabled: input.routeSelectionEnabled }),
     ...(input.topologyEnabled === undefined ? {} : { topologyEnabled: input.topologyEnabled }),
@@ -339,6 +341,36 @@ const validateDecisionConfig = (input) => {
     ,...(input.executionProfileEnabled === undefined ? {} : { executionProfileEnabled: input.executionProfileEnabled })
     ,...(input.controlJudgmentsEnabled === undefined ? {} : { controlJudgmentsEnabled: input.controlJudgmentsEnabled })
     ,...(input.singleAgentPlanEnabled === undefined ? {} : { singleAgentPlanEnabled: input.singleAgentPlanEnabled })
+  };
+};
+
+const validateDecisionFallbackConfig = (input) => {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:decision.fallback');
+  }
+  for (const key of Object.keys(input)) {
+    if (!DECISION_FALLBACK_KEYS.has(key)) throw new Error(`MODEL_CONFIG_UNKNOWN_FIELD:decision.fallback.${key}`);
+  }
+  if (input.enabled !== undefined && typeof input.enabled !== 'boolean') {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:decision.fallback.enabled');
+  }
+  const endpoint = validateUrl(input.endpoint, 'decision.fallback.endpoint');
+  const apiKeyEnv = optionalString(input.apiKeyEnv, 'decision.fallback.apiKeyEnv', 120);
+  if (apiKeyEnv !== undefined && !API_KEY_ENV_PATTERN.test(apiKeyEnv)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:decision.fallback.apiKeyEnv');
+  }
+  const model = optionalString(input.model, 'decision.fallback.model', 200);
+  const timeoutMs = input.timeoutMs === undefined
+    ? undefined : validateBoundedInteger(input.timeoutMs, 'decision.fallback.timeoutMs', 100, 10000);
+  const verificationTimeoutMs = input.verificationTimeoutMs === undefined
+    ? undefined : validateBoundedInteger(input.verificationTimeoutMs, 'decision.fallback.verificationTimeoutMs', 100, 60000);
+  return {
+    ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
+    ...(endpoint ? { endpoint } : {}),
+    ...(apiKeyEnv ? { apiKeyEnv } : {}),
+    ...(model ? { model } : {}),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(verificationTimeoutMs === undefined ? {} : { verificationTimeoutMs })
   };
 };
 
@@ -578,6 +610,7 @@ export const resolveDecisionConfig = ({ fileConfig = {}, env = process.env } = {
   const defaultOnFlag = (envName, configName) => parseBoolean(envValue(envName)) ?? configured[configName] ?? true;
   return validateDecisionConfig({
     enabled, enforce, endpoint, apiKeyEnv, model, timeoutMs, verificationTimeoutMs, maxStateChars,
+    ...(configured.fallback === undefined ? {} : { fallback: configured.fallback }),
     ...(configured.classificationEnabled === undefined ? {} : { classificationEnabled: configured.classificationEnabled }),
     routeSelectionEnabled: featureFlag('DDA_JEV_ROUTE_ENABLED', 'routeSelectionEnabled'),
     topologyEnabled: featureFlag('DDA_JEV_TOPOLOGY_ENABLED', 'topologyEnabled'),

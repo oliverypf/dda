@@ -6,8 +6,9 @@ import { proposedToolDecisionClaim } from '../src/decision/evidence-claim.mjs';
 import {
   READONLY_FAST_PATH_REASON, READONLY_FAST_PATH_TOOLS, isRelativeWorkspacePath, readonlyFastPathDecision
 } from '../src/decision/readonly-fast-path.mjs';
-import { PLAN_TIERS, councilForTier, planTierCandidates, planTierInactiveReason } from '../src/decision/plan-tier.mjs';
 import { resolveDecisionConfig, validateModelConfig } from '../src/model-config.mjs';
+
+const PLAN_TIERS = ['DIRECT', 'PLAN', 'PLAN_COUNCIL'];
 
 const fastPath = (name, request, overrides = {}) => readonlyFastPathDecision({
   enabled: true, name, registered: true, toolReadOnly: true, request,
@@ -16,12 +17,21 @@ const fastPath = (name, request, overrides = {}) => readonlyFastPathDecision({
 
 test('fast path admits scoped workspace reads and PE header inspection', () => {
   assert.deepEqual([...READONLY_FAST_PATH_TOOLS].sort(), [
-    'kernel.workspace_focus', 'kernel.workspace_inspect_binary', 'kernel.workspace_list', 'kernel.workspace_read',
-    'workspace.focus', 'workspace.inspect_binary', 'workspace.list', 'workspace.read'
+    'kernel.workspace_find', 'kernel.workspace_focus', 'kernel.workspace_grep',
+    'kernel.workspace_inspect_binary', 'kernel.workspace_list', 'kernel.workspace_read',
+    'workspace.find', 'workspace.focus', 'workspace.grep',
+    'workspace.inspect_binary', 'workspace.list', 'workspace.read', 'workspace.read_many'
   ]);
   for (const name of READONLY_FAST_PATH_TOOLS) {
     const binary = name.endsWith('inspect_binary');
-    const decision = fastPath(name, { path: binary ? 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe' : 'README.md' });
+    const batch = name === 'workspace.read_many';
+    const decision = fastPath(name, batch
+      ? { paths: ['README.md', 'package.json'] }
+      : { path: binary ? 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe' : 'README.md' });
+    if (batch) {
+      assert.equal(fastPath(name, { paths: ['README.md', '../outside.txt'] }), undefined);
+      assert.equal(fastPath(name, { paths: [] }), undefined);
+    }
     if (binary) {
       for (const path of ['../outside.exe', 'C:/outside.dll', 'README.md', '']) assert.equal(fastPath(name, { path }), undefined);
       assert.equal(fastPath(name, { path: 'build/app.exe', command: 'run' }), undefined);
@@ -57,31 +67,6 @@ test('fast path requires flag, registration, readOnly flag and a relative in-wor
     request: { path: 'README.md' } }), undefined, 'missing claim fails closed');
   assert.equal(isRelativeWorkspacePath(undefined), true);
   assert.equal(isRelativeWorkspacePath(42), false);
-});
-
-test('plan tier: inactive reasons, host filtering and council mapping', () => {
-  const base = { agentMode: 'multi', decisionEnabled: true, planTierEnabled: true, topologyEnabled: false, resumedPlan: false };
-  assert.equal(planTierInactiveReason(base), undefined);
-  assert.equal(planTierInactiveReason({ ...base, planTierEnabled: false }), 'PLAN_TIER_DISABLED');
-  assert.equal(planTierInactiveReason({ ...base, agentMode: 'single' }), 'PLAN_TIER_SINGLE_AGENT');
-  assert.equal(planTierInactiveReason({ ...base, decisionEnabled: false }), 'PLAN_TIER_JEV_DISABLED');
-  assert.equal(planTierInactiveReason({ ...base, resumedPlan: true }), 'PLAN_TIER_RESUMED_PLAN');
-  assert.equal(planTierInactiveReason({ ...base, topologyEnabled: true }), 'PLAN_TIER_TOPOLOGY_EXCLUSIVE');
-  assert.deepEqual(PLAN_TIERS, ['DIRECT', 'PLAN', 'PLAN_COUNCIL']);
-  assert.deepEqual(planTierCandidates({ mode: 'CONTROLLED', taskClass: 'inspect' }), ['DIRECT', 'PLAN', 'PLAN_COUNCIL']);
-  assert.deepEqual(planTierCandidates({ mode: 'CONTROLLED', taskClass: 'inspect' }), ['DIRECT', 'PLAN', 'PLAN_COUNCIL']);
-  assert.deepEqual(planTierCandidates({ mode: 'CONTROLLED', taskClass: 'modify' }), ['PLAN_COUNCIL'],
-    'CONTROLLED modify forces council; DIRECT/PLAN are never offered');
-  assert.deepEqual(planTierCandidates({ mode: 'CONTROLLED', taskClass: 'test' }), ['PLAN_COUNCIL'],
-    'CONTROLLED test forces council; DIRECT/PLAN are never offered');
-  assert.deepEqual(planTierCandidates({ mode: 'UNKNOWN', taskClass: 'modify' }), ['DIRECT', 'PLAN', 'PLAN_COUNCIL']);
-  for (const heuristic of [true, false]) {
-    assert.equal(councilForTier('DIRECT', heuristic), false);
-    assert.equal(councilForTier('PLAN', heuristic), false);
-    assert.equal(councilForTier('PLAN_COUNCIL', heuristic), heuristic, 'PLAN_COUNCIL is today\'s multi heuristic');
-    assert.equal(councilForTier('BOGUS', heuristic), heuristic, 'unknown tier keeps the heuristic');
-    assert.equal(councilForTier(undefined, heuristic), heuristic);
-  }
 });
 
 test('speed flags default OFF and parse from DDA_JEV_* env or decision config', () => {

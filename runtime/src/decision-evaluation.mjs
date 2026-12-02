@@ -1,8 +1,5 @@
 import { createHash } from 'node:crypto';
 const REQUIRED_DECISION_TYPES = Object.freeze([
-  'SELECT_ROUTE',
-  'ALLOCATE_ROLE_CONTEXTS',
-  'CREATE_PLAN',
   'VERIFY_TASK_RESULT'
 ]);
 const EVIDENCE_DECISION_TYPES = new Set([

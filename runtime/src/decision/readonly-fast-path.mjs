@@ -12,11 +12,16 @@ export const isBinaryInspection = name => name === 'workspace.inspect_binary' ||
 export const READONLY_FAST_PATH_TOOLS = Object.freeze(new Set([
   'workspace.list',
   'workspace.read',
+  'workspace.read_many',
   'workspace.focus',
+  'workspace.grep',
+  'workspace.find',
   'workspace.inspect_binary',
   'kernel.workspace_list',
   'kernel.workspace_read',
   'kernel.workspace_focus',
+  'kernel.workspace_grep',
+  'kernel.workspace_find',
   'kernel.workspace_inspect_binary'
 ]));
 
@@ -43,25 +48,41 @@ const proposedInput = (claim) => {
   return undefined;
 };
 
+const isSafePathString = (value) => value === undefined
+  || (typeof value === 'string' && value.length <= MAX_PATH_CHARS && !/[\u0000-\u001f]/u.test(value));
+
 /**
  * Return a deterministic ACTION_GATE ALLOW for an eligible call, or undefined
  * when the call must keep its normal gate. This only skips the semantic
  * round-trip: registry, workspace and hard policy checks still apply.
  */
-export const readonlyFastPathDecision = ({ enabled, name, registered, toolReadOnly, request, proposedInputClaim } = {}) => {
+export const readonlyFastPathDecision = ({ enabled, name, registered, toolReadOnly, request, proposedInputClaim, allowOutsidePaths = false } = {}) => {
   if (enabled !== true) return undefined;
   if (!READONLY_FAST_PATH_TOOLS.has(name)) return undefined;
   if (registered !== true || toolReadOnly !== true) return undefined;
   const input = proposedInput(proposedInputClaim);
   if (!input || typeof input !== 'object') return undefined;
-  if (input.pathClass === 'OUTSIDE_OR_OPAQUE' || input.cwdClass === 'OUTSIDE_OR_OPAQUE') return undefined;
-  if (input.pathClass !== undefined || input.cwdClass !== undefined) return undefined;
   const raw = request && typeof request === 'object' ? request : {};
-  if (isBinaryInspection(name) && (typeof raw.path !== 'string' || !/\.(exe|dll)$/iu.test(raw.path)
-    || input.path !== raw.path || Object.keys(raw).some(key => key !== 'path'))) return undefined;
   if (raw.cwd !== undefined) return undefined;
-  if (!isRelativeWorkspacePath(raw.path)) return undefined;
-  if (input.path !== undefined && !isRelativeWorkspacePath(input.path)) return undefined;
+  if (input.cwdClass !== undefined) return undefined;
+  if (allowOutsidePaths === true) {
+    if (name === 'workspace.read_many') {
+      if (!Array.isArray(raw.paths) || raw.paths.length < 1 || raw.paths.length > 10 || !raw.paths.every((item) => typeof item === 'string' && item.length > 0 && isSafePathString(item))) return undefined;
+    } else if (!isSafePathString(raw.path)) return undefined;
+    if (isBinaryInspection(name) && (typeof raw.path !== 'string' || !/\.(exe|dll)$/iu.test(raw.path)
+      || Object.keys(raw).some(key => key !== 'path'))) return undefined;
+  } else {
+    if (input.pathClass === 'OUTSIDE_OR_OPAQUE' || input.cwdClass === 'OUTSIDE_OR_OPAQUE') return undefined;
+    if (input.pathClass !== undefined || input.cwdClass !== undefined) return undefined;
+    if (name === 'workspace.read_many') {
+      if (!Array.isArray(raw.paths) || raw.paths.length < 1 || raw.paths.length > 10 || !raw.paths.every((item) => typeof item === 'string' && item.length > 0 && isRelativeWorkspacePath(item))) return undefined;
+    } else {
+      if (isBinaryInspection(name) && (typeof raw.path !== 'string' || !/\.(exe|dll)$/iu.test(raw.path)
+        || input.path !== raw.path || Object.keys(raw).some(key => key !== 'path'))) return undefined;
+      if (!isRelativeWorkspacePath(raw.path)) return undefined;
+      if (input.path !== undefined && !isRelativeWorkspacePath(input.path)) return undefined;
+    }
+  }
   return {
     decision: 'ALLOW',
     confidence: 1,

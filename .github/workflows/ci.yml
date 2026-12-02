@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-core:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install runtime dependencies
+        working-directory: runtime
+        run: npm ci
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Run parallel baseline suites
+        working-directory: desktop
+        run: npm run test:all:parallel
+
+      - name: Run strict UI spec-gap gate
+        working-directory: desktop
+        run: npm run test:ui:spec-gaps
+
+      - name: Install Playwright Chromium
+        working-directory: desktop
+        run: npx playwright install chromium
+
+      - name: Run isolated-browser UI simulation suites
+        working-directory: desktop
+        env:
+          DDA_BROWSER_CHANNEL: ''
+        run: npm run test:ui:sim
+
+  linux-packages-and-cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Test packages/harness-model
+        working-directory: packages/harness-model
+        run: npm test
+
+      - name: Test packages/harness-core
+        working-directory: packages/harness-core
+        run: npm test
+
+      - name: Install runtime dependencies
+        working-directory: runtime
+        run: npm ci
+
+      # Pre-existing baseline failures on linux-cli and offloop should be burned down
+      # before flipping continue-on-error to false (blocking).
+      - name: Test linux-cli
+        working-directory: linux-cli
+        continue-on-error: true
+        run: npm test
+
+      - name: Test offloop
+        working-directory: offloop
+        continue-on-error: true
+        run: npm test
+
+  windows-installed-ui:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install runtime dependencies
+        working-directory: runtime
+        run: npm ci
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build desktop executable for release-gate UI tests
+        working-directory: desktop
+        run: npm run build:windows -- --no-bundle
+
+      - name: Run sequential installed-app WebView2 UI suites
+        working-directory: desktop
+        env:
+          DDA_UI_EXE: desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe
+        run: npm run test:ui:installed

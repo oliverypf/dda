@@ -138,38 +138,6 @@ test('missing non-write throws NOT_FOUND, EACCES never masquerades', async () =>
   assert.equal(denied?.code, 'EACCES', 'EACCES propagates, never masquerades as missing');
 });
 
-test('resident kernel worker reads outside only with enableUserFileAccess + live grant', async (t) => {
-  if (process.platform !== 'win32') return;
-  const { createResidentKernel } = await import('../src/kernel/resident-kernel.mjs');
-  const { createSessionStateStore } = await import('../src/kernel/session-state.mjs');
-  const base = await mkdtemp(join(tmpdir(), 'kernel-fa-'));
-  t.after(() => rm(base, { recursive: true, force: true }));
-  const cfg = join(base, 'hmCodex');
-  await mkdir(cfg, { recursive: true });
-  const ws = join(base, 'ws'); const out = join(base, 'out');
-  await mkdir(ws); await mkdir(out);
-  await writeFile(join(out, 'k.txt'), 'kernel-outside');
-  const policyPath = join(cfg, 'computer-access.json');
-  const setMode = (m) => writeFile(policyPath, JSON.stringify({ version: 1, scope: 'USER_FILESYSTEM', mode: m, updatedAtMs: Date.now() }), 'utf8');
-  await setMode('FULL_ACCESS');
-  const env = { ...process.env, LOCALAPPDATA: base, APPDATA: base, DDA_PLATFORM: 'windows-cli' };
-  const sessionStore = createSessionStateStore({ storagePath: join(base, 'session'), sessionId: `s-${Date.now()}` });
-  const kernel = createResidentKernel({ workspaceRoot: ws, excludedPaths: [], enableUserFileAccess: true, sessionId: `s-${Date.now()}`, sessionStore, env });
-  t.after(() => kernel.stop().catch(() => {}));
-  try {
-    await kernel.start();
-    const read = await kernel.request('workspace.read', { path: join(out, 'k.txt') });
-    assert.equal(JSON.stringify(read).includes('kernel-outside'), true);
-    await setMode('REQUIRE_APPROVAL');
-    const denied = await kernel.request('workspace.read', { path: join(out, 'k.txt') }).then(() => 'ok', (e) => e);
-    assert.ok(denied !== 'ok' && /WORKSPACE_|SAFETY_|denied|forbidden/i.test(String(denied?.message ?? denied)));
-  } catch (e) {
-    // If the worker cannot start or the env blocks the policy read, report
-    // the actual error rather than mocking it away.
-    assert.fail(`kernel worker fixture: ${e instanceof Error ? e.message : e}`);
-  }
-});
-
 test('dangerous requests remain dangerous in both modes', async () => {
   const { assessRequestRisk } = await import('../src/controlled-tools.mjs');
   // Dangerous ops are dangerous in both modes — no auto path exists.

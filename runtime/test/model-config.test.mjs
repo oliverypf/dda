@@ -349,6 +349,33 @@ test('rejects invalid Jev environment overrides', () => {
   assert.throws(() => resolveDecisionConfig({ env: { DDA_JEV_API_KEY_ENV: 'not-a-valid-name' } }), /MODEL_CONFIG_INVALID_FIELD:decision.apiKeyEnv/);
 });
 
+test('round-trips the configurable OpenCode Go 429 fallback route', () => {
+  const resolved = resolveDecisionConfig({
+    fileConfig: {
+      decision: {
+        fallback: {
+          enabled: true,
+          endpoint: 'https://opencode.ai/zen/go/v1/systemone',
+          apiKeyEnv: 'OPENCODE_GO_API_KEY',
+          model: 'gemini-decision-1',
+          timeoutMs: 1400
+        }
+      }
+    },
+    env: {}
+  });
+  assert.deepEqual(resolved.fallback, {
+    enabled: true,
+    endpoint: 'https://opencode.ai/zen/go/v1/systemone',
+    apiKeyEnv: 'OPENCODE_GO_API_KEY',
+    model: 'gemini-decision-1',
+    timeoutMs: 1400
+  });
+  assert.throws(() => resolveDecisionConfig({
+    fileConfig: { decision: { fallback: { apiKeyEnv: 'bad-name' } } }, env: {}
+  }), /decision\.fallback\.apiKeyEnv/);
+});
+
 test('resolves extended Jev decision flags independently', () => {
   assert.deepEqual(resolveDecisionConfig({
     env: {

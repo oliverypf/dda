@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildChildEnv, buildRuntimeEnv } from '../src/platform/environment-policy.mjs';
@@ -173,11 +173,16 @@ test('reclaim only signals a recorded pid whose command line contains the marker
   });
   await writeFile(registryPath, JSON.stringify({
     schemaVersion: '1.0',
-    processes: [{ pid: child.pid, pgid: child.pid, startedAtMs: Date.now(), marker, processId: 'reclaim-test' }]
+    processes: [
+      { pid: child.pid, pgid: child.pid, startedAtMs: Date.now(), marker, processId: 'reclaim-test' },
+      { pid: 999999, startedAtMs: Date.now(), marker: 'unmatched-marker', processId: 'keep-test' }
+    ]
   }));
   try {
     const result = await reclaimRecordedProcesses(registryPath, { graceMs: 200 });
     assert.deepEqual(result.reclaimed.map((item) => item.pid), [child.pid]);
+    const persisted = JSON.parse(await readFile(registryPath, 'utf8'));
+    assert.deepEqual(persisted.processes.map((item) => item.processId), ['keep-test']);
     await exited;
     assert.notEqual(child.exitCode ?? child.signalCode, null);
   } finally {

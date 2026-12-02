@@ -1,9 +1,10 @@
 const VALUE_FLAGS = new Set([
   '--format', '--config', '--data-dir', '--workspace', '--timeout-ms', '--prompt', '--prompt-file',
-  '--execution-mode', '--agent-mode', '--approval-mode', '--model', '--thread-id',
+  '--execution-mode', '--approval-mode', '--model', '--thread-id',
   '--title', '--tool', '--input', '--output', '--from', '--strategy'
 ]);
 const BOOLEAN_FLAGS = new Set(['--help', '--version', '--quiet', '--verbose', '--resume', '--apply']);
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const camel = (flag) => flag.slice(2).replace(/-([a-z])/gu, (_, letter) => letter.toUpperCase());
 
@@ -52,11 +53,13 @@ export function parseCli(argv) {
   if (options.approvalMode !== undefined && !['prompt', 'deny', 'jsonl'].includes(options.approvalMode)) {
     throw Object.assign(new Error('APPROVAL_MODE_INVALID'), { code: 'APPROVAL_MODE_INVALID' });
   }
-  if (options.agentMode !== undefined && !['single', 'multi'].includes(options.agentMode)) {
-    throw Object.assign(new Error('AGENT_MODE_INVALID'), { code: 'AGENT_MODE_INVALID' });
-  }
-  if (options.timeoutMs !== undefined && !/^[1-9][0-9]*$/u.test(options.timeoutMs)) {
-    throw Object.assign(new Error('TIMEOUT_INVALID'), { code: 'TIMEOUT_INVALID' });
+  if (options.timeoutMs !== undefined) {
+    const timeoutMs = Number(options.timeoutMs);
+    if (!/^[1-9][0-9]*$/u.test(options.timeoutMs)
+      || !Number.isSafeInteger(timeoutMs)
+      || timeoutMs > MAX_TIMEOUT_MS) {
+      throw Object.assign(new Error('TIMEOUT_INVALID'), { code: 'TIMEOUT_INVALID' });
+    }
   }
   return {
     command: positionals[0],

@@ -75,7 +75,13 @@ export function errorResult(code, extras = {}) {
  * attribute failures after the CLI normalizes error.code / approval.
  */
 export function rebuildFailedTaskResult(event, { approvalDeclined = false } = {}) {
-  const code = typeof event?.error === 'string' ? event.error : 'RUNTIME_ERROR';
+  const code = typeof event?.error === 'string'
+    ? event.error
+    : typeof event?.error?.code === 'string'
+      ? event.error.code
+      : typeof event?.error?.message === 'string'
+        ? event.error.message
+        : 'RUNTIME_ERROR';
   return errorResult(code, {
     ...(event?.runId ? { runId: event.runId } : {}),
     ...(approvalDeclined ? { approval: 'DECLINED' } : {}),

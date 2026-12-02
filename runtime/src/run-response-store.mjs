@@ -29,7 +29,13 @@ export async function readRunResponse(storagePath, runId, outputDigest) {
 }
 
 export async function deleteRunResponse(storagePath, runId) {
-  for (const path of [responsePath(storagePath, runId), runContentPath(storagePath, runId, 'goals'), runContentPath(storagePath, runId, 'council'), runContentPath(storagePath, runId, 'findings')]) {
+  for (const path of [
+    responsePath(storagePath, runId),
+    runContentPath(storagePath, runId, 'goals'),
+    runContentPath(storagePath, runId, 'council'),
+    runContentPath(storagePath, runId, 'findings'),
+    runContentPath(storagePath, runId, 'verification-contexts')
+  ]) {
     if (path) try { await unlink(path); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
   }
 }
@@ -103,6 +109,31 @@ export async function readStepFinding(storagePath, { runId, stepId, findingDiges
     if (saved.runId !== runId || typeof text !== 'string' || digest(text) !== findingDigest) return undefined;
     const record = JSON.parse(text);
     return record.stepId === stepId ? record.finding : undefined;
+  } catch { return undefined; }
+}
+
+// Keep pending verification context addressable by digest so checkpoints and
+// plan state events stay compact even when a step accumulates many actions.
+export async function saveVerificationContext(storagePath, runId, stepId, context) {
+  const path = runContentPath(storagePath, runId, 'verification-contexts');
+  if (!path || !context || typeof context !== 'object') return undefined;
+  const text = JSON.stringify({ stepId, context });
+  const contextDigest = digest(text);
+  await persistJsonFile(path, { runId, contexts: { [contextDigest]: text } }, {
+    merge: (previous, next) => ({ ...next, contexts: { ...(previous?.runId === runId ? previous.contexts : {}), ...next.contexts } })
+  });
+  return contextDigest;
+}
+
+export async function readVerificationContext(storagePath, { runId, stepId, contextDigest } = {}) {
+  const path = runContentPath(storagePath, runId, 'verification-contexts');
+  if (!path || typeof contextDigest !== 'string') return undefined;
+  try {
+    const saved = JSON.parse(await readFile(path, 'utf8'));
+    const text = saved.contexts?.[contextDigest];
+    if (saved.runId !== runId || typeof text !== 'string' || digest(text) !== contextDigest) return undefined;
+    const record = JSON.parse(text);
+    return record.stepId === stepId ? record.context : undefined;
   } catch { return undefined; }
 }
 

@@ -8,6 +8,7 @@ import {
   pathBadgeText,
   pathForToolEvent,
   sameTimelineRenderEntry,
+  toolOutcomeClassForEvent,
   toolStepOutputMeta,
   toolStepTargetBadge,
   WORKSPACE_REASON_LABELS
@@ -79,6 +80,16 @@ describe('WORKSPACE_REASON_LABELS', () => {
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_PATH_FORBIDDEN).toContain('相对路径');
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_INVALID_PATH).toContain('..');
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_EXCLUDED_PATH).toContain('排除');
+  });
+});
+
+describe('tool outcome classification', () => {
+  it('distinguishes expected workspace misses and blocked actions from hard failures', () => {
+    expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'WORKSPACE_NOT_FOUND' })).toBe('EXPECTED_MISS');
+    expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'TOOL_ACTION_BLOCKED_BY_POLICY', invocationAttempted: false })).toBe('BLOCKED');
+    expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'TOOL_ACTION_REQUIRES_EVIDENCE', outcomeClass: 'BLOCKED', invocationAttempted: false })).toBe('BLOCKED');
+    expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'EXECUTOR_RESULT_FAILED' })).toBe('HARD_FAILURE');
+    expect(toolOutcomeClassForEvent({ ok: true })).toBeUndefined();
   });
 });
 
@@ -183,5 +194,32 @@ describe('Codex-style consecutive tool-step grouping', () => {
     expect(sameTimelineRenderEntry(entries[0], entries[0])).toBe(true);
     expect(sameTimelineRenderEntry(entries[0], entries[2])).toBe(false);
     expect(toolStepOutputMeta(s1)).toBe('2,047 字符');
+  });
+
+  it('keeps expected workspace misses out of the failure total', () => {
+    const entries = groupConversationTimelineEntries([
+      toolItem({ itemId: 't1', toolName: 'workspace.read', status: 'ERROR', failureReasonCode: 'WORKSPACE_NOT_FOUND', failureClass: 'EXPECTED_MISS' }),
+      toolItem({ itemId: 't2', toolName: 'workspace.list', status: 'COMPLETE' })
+    ]);
+    expect(entries).toHaveLength(1);
+    if (entries[0].kind !== 'tool-group') throw new Error('expected tool-group');
+    expect(entries[0].failedCount).toBe(0);
+    expect(entries[0].expectedMissCount).toBe(1);
+    expect(entries[0].status).toBe('COMPLETE');
+    expect(entries[0].summaryLabel).toContain('1 项未命中');
+    expect(entries[0].summaryLabel).not.toContain('1 项失败');
+  });
+
+  it('keeps TOOL_ACTION_REQUIRES_EVIDENCE out of failure totals even when grouped', () => {
+    const entries = groupConversationTimelineEntries([
+      toolItem({ itemId: 't1', toolName: 'shell.execute', status: 'ERROR', failureReasonCode: 'TOOL_ACTION_REQUIRES_EVIDENCE' }),
+      toolItem({ itemId: 't2', toolName: 'workspace.read', status: 'COMPLETE' })
+    ]);
+    expect(entries).toHaveLength(1);
+    if (entries[0].kind !== 'tool-group') throw new Error('expected tool-group');
+    expect(entries[0].failedCount).toBe(0);
+    expect(entries[0].blockedCount).toBe(1);
+    expect(entries[0].status).toBe('COMPLETE');
+    expect(entries[0].summaryLabel).not.toContain('1 项失败');
   });
 });

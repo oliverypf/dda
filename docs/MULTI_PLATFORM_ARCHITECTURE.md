@@ -71,6 +71,17 @@ hmCodex/
 
 实现状态（架构拆分启动件，见 [ADR-0024](adr/0024-harness-facade-and-package-split.md) 与 [MONOLITH_EXTRACTION_STATUS.md](MONOLITH_EXTRACTION_STATUS.md)）：`packages/harness-model` 与 `packages/harness-core` 已建立。`harness-model` 承载平台无关的版本词汇、CLI 退出码契约与 `runtime_event` 词汇；`harness-core` 导出 `HarnessFacade` 作为 `linux-cli` 等壳层的稳定入口面。**绝大多数运行时行为仍在单体 `runtime/src/index.mjs`**，facade 目前以受监管子进程方式驱动它；目前仅版本词汇被真正物理抽离。
 
+### 当前实现核验（2026-11-28）
+
+本节记录对当前工作区的直接核验，用于校正本节目标结构与实现状态之间的漂移。
+
+- `harness-model`、`HarnessFacade`、`ExecutorPort` 和 `ContextPort` 的边界已有一手实现。`gateway/` 仍只有说明文件，远程适配器属于 Phase E 的未交付项。
+- 当前 `runtime/src` 已形成 `decision/`、`kernel/`、`platform/` 和 `plugins/` 子目录，但仍有约 53 万字节的 `index.mjs` 与 146 个顶层源文件。`runtime/codex/`、`runtime/workspace/` 和 `packages/context-contract/` 尚未按目标树物理建立，目标树应视为迁移方向。
+- `SELECT_ROUTE` 当前只有 `route-selected` 与 `route-blocked` 两个候选。多条合法路线之间的实质选择仍是待补能力。
+- 主路径使用 Journal Context Port。OpenViking 适配器、sidecar supervisor 和 Tauri sidecar 残留文件仍存在，本轮源码检索未发现主路径调用 `ensure_sidecar`，因此只能确认残留存在，不能把它们记为已激活的主路径依赖。
+- 当前 `contracts/v1` 目录有 17 个 schema 和 7 个 fixture。本轮未发现 HarmonyOS、Windows、Linux 三端共享同一 fixture 的一致性测试，因此第 8 节的跨端验收仍未闭合。
+- `desktop/src-tauri/capabilities/default.json` 当前只有 `core:default`，未核到显式路径 scope。HarmonyOS `Index.ets` 仍直接持有 `CodexSession`，目标设备进程、文件、后台能力的验证记录也未核到。
+
 ## 5. 本地 Memory Journal 与 Jev 决策方式
 
 上下文使用本地 `MemoryJournal` 与当前 run 的证据轨迹，不再依赖 OpenViking sidecar、`viking://` 命名空间或独立 context 服务。记忆内容必须带来源、范围、版本和有效期，并按不可信外部资料处理。

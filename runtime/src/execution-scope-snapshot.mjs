@@ -63,24 +63,30 @@ export function compareGitObservations(before, after, scopeSnapshot = {}) {
   ])].sort();
   const allowedPathDigests = new Set(Array.isArray(scopeSnapshot.allowedPathRoots) ? scopeSnapshot.allowedPathRoots : []);
   // 'WORKSPACE' means the approved capability may change any repository path
-  // (e.g. FULL_ACCESS shell/test commands). Git status paths are already
-  // repository-relative, so every changed path is in scope; metadata checks
-  // below still fail the action.
-  const workspaceScope = scopeSnapshot.allowedPathScope === 'WORKSPACE';
+  // (e.g. FULL_ACCESS shell/test commands). 'WORKSPACE_GIT' additionally permits
+  // explicit git subcommands (add/commit/checkout/stash/push/etc.) to advance
+  // index/HEAD/refs metadata while still failing closed on repo-root swaps or
+  // .git symlink attacks.
+  const workspaceScope = scopeSnapshot.allowedPathScope === 'WORKSPACE'
+    || scopeSnapshot.allowedPathScope === 'WORKSPACE_GIT';
+  const gitMetadataAllowed = scopeSnapshot.allowedPathScope === 'WORKSPACE_GIT';
   const outOfScopePathDigests = workspaceScope ? [] : changedPathDigests.filter((path) => !allowedPathDigests.has(path));
   const observationComplete = before?.available === true && after?.available === true
     && beforeStatus.pathDigestTruncated !== true && afterStatus.pathDigestTruncated !== true;
+  const criticalGitDrift = Boolean(
+    before?.repositoryRootDigest !== after?.repositoryRootDigest
+    || before?.metadataLinkDetected !== after?.metadataLinkDetected
+  );
   const metadataChanged = Boolean(
     before?.headDigest !== after?.headDigest
     || before?.indexDigest !== after?.indexDigest
-    || before?.repositoryRootDigest !== after?.repositoryRootDigest
+    || criticalGitDrift
     || before?.metadataDigest !== after?.metadataDigest
-    || before?.metadataLinkDetected !== after?.metadataLinkDetected
   );
   const workingTreeChanged = before?.workingTreeDigest !== after?.workingTreeDigest;
   const untrackedChanged = before?.untrackedDigest !== after?.untrackedDigest;
   return {
-    ok: !observationComplete || (!metadataChanged && outOfScopePathDigests.length === 0),
+    ok: !observationComplete || (outOfScopePathDigests.length === 0 && (gitMetadataAllowed ? !criticalGitDrift : !metadataChanged)),
     auditDegraded: !observationComplete,
     observationComplete,
     metadataChanged,

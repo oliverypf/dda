@@ -5,14 +5,22 @@ import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
-import { buildRuntimeEnv } from '../../runtime/src/platform/environment-policy.mjs';
+import { buildRuntimeEnv, redactText } from '../../runtime/src/platform/environment-policy.mjs';
 import { listenOnFetchablePort } from '../../runtime/test/helpers/listen-loopback.mjs';
 import { approvalResponse } from '../src/approval.mjs';
 import { main, providerKeyNames } from '../src/main.mjs';
 import { migrateDataDirectory } from '../src/migrate.mjs';
+import { parseCli } from '../src/parse-args.mjs';
 import { isBlockedWorkspacePath, resolveWorkspace } from '../src/workspace.mjs';
 
 const capture = () => ({ text: '', write(chunk) { this.text += chunk; return true; } });
+
+test('CLI rejects unsafe timeout values and redacts common bare credentials', () => {
+  assert.throws(() => parseCli(['task', '--timeout-ms', '2147483648']), /TIMEOUT_INVALID/u);
+  assert.throws(() => parseCli(['task', '--timeout-ms', '999999999999999999999999']), /TIMEOUT_INVALID/u);
+  const text = redactText('sk-abcdefghijklmnopqrstuvwxyz1234567890 eyJheader.eyJpayload.signature');
+  assert.equal(text, '[REDACTED] [REDACTED]');
+});
 
 const run = async (args, env, extra = {}) => {
   const stdout = capture();
@@ -369,7 +377,11 @@ test('task forwards OPENCODE_GO_API_KEY to a named custom endpoint without a mod
     // Naming the credential opts the default key in for this overridden host;
     // without it the tightened filter would (correctly) withhold the key.
     DDA_MODEL_API_KEY_ENV: 'OPENCODE_GO_API_KEY',
-    DDA_MODEL_ENDPOINT: `http://127.0.0.1:${port}/chat/completions`
+    DDA_MODEL_ENDPOINT: `http://127.0.0.1:${port}/chat/completions`,
+    // This fixture validates model credential forwarding. Keep the optional
+    // decision plane local and deterministic instead of calling the default
+    // external JEV endpoint.
+    DDA_JEV_ENABLED: '0'
   });
   const output = result.stdout + result.stderr;
   assert.equal(result.code, 0, output);

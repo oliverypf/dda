@@ -2,7 +2,11 @@ import { appendFile, mkdir, readFile, stat } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { trajectoryToHarnessEvent } from './harness-event-adapter.mjs';
-import { createHarnessEventStore } from './harness-event-store.mjs';
+import {
+  createHarnessEventStore,
+  HARNESS_MAX_EVENT_PAYLOAD_BYTES,
+  harnessUtf8ByteLength
+} from './harness-event-store.mjs';
 
 export const TRAJECTORY_SCHEMA_VERSION = '1.0';
 export const TRAJECTORY_PROTOCOL_VERSION = '1.0';
@@ -31,6 +35,54 @@ const normalizeForDigest = (value) => {
 
 export const sha256Digest = (value) =>
   `sha256:${createHash('sha256').update(String(value), 'utf8').digest('hex')}`;
+
+const boundValue = (value, { maxString, maxArray, maxDepth }, depth = 0) => {
+  if (typeof value === 'string') {
+    return value.length <= maxString ? value : `${value.slice(0, maxString)}...`;
+  }
+  if (value === null || typeof value !== 'object') return value;
+  if (depth >= maxDepth) {
+    return Array.isArray(value) ? `[truncated ${value.length} items]` : '[truncated object]';
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, maxArray).map((item) => boundValue(item, { maxString, maxArray, maxDepth }, depth + 1));
+  }
+  const out = {};
+  for (const [key, child] of Object.entries(value)) {
+    out[key] = boundValue(child, { maxString, maxArray, maxDepth }, depth + 1);
+  }
+  return out;
+};
+
+export const boundTrajectoryPayload = (rawPayload, maxBytes = HARNESS_MAX_EVENT_PAYLOAD_BYTES) => {
+  const normalized = rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
+    ? normalizeForDigest(rawPayload)
+    : {};
+  if (harnessUtf8ByteLength(normalized) <= maxBytes) return normalized;
+  const originalPayloadDigest = sha256Digest(stableStringify(normalized));
+  const originalPayloadBytes = harnessUtf8ByteLength(normalized);
+  const tiers = [
+    { maxString: 4096, maxArray: 64, maxDepth: 6 },
+    { maxString: 1024, maxArray: 24, maxDepth: 5 },
+    { maxString: 256, maxArray: 12, maxDepth: 4 },
+    { maxString: 120, maxArray: 8, maxDepth: 3 }
+  ];
+  for (const tier of tiers) {
+    const candidate = {
+      ...boundValue(normalized, tier),
+      payloadTruncated: true,
+      originalPayloadDigest,
+      originalPayloadBytes
+    };
+    if (harnessUtf8ByteLength(candidate) <= maxBytes) return candidate;
+  }
+  return {
+    payloadTruncated: true,
+    originalPayloadDigest,
+    originalPayloadBytes,
+    preservedKeys: Object.keys(normalized).slice(0, 32)
+  };
+};
 
 const safeSequence = (value) => Number.isInteger(value) && value >= 0 ? value : 0;
 const safeMetadataText = (value, fallback, maxLength = 120) => {
@@ -84,16 +136,18 @@ export const createTrajectoryStore = (storagePath, options = {}) => {
   if (harnessEventStore) {
     return {
       append: async (input) => {
-        const result = await harnessEventStore.append(input);
+        const boundedPayload = boundTrajectoryPayload(input?.payload ?? {});
+        const boundedInput = { ...input, payload: boundedPayload };
+        const result = await harnessEventStore.append(boundedInput);
         const receipt = result?.receipt ?? (result?.idempotent ? result : undefined);
         const event = result?.event ?? (result?.idempotent ? result.events?.[0] : undefined);
         if (receipt?.status !== 'COMMITTED' || !event?.eventId
           || !Array.isArray(receipt.eventIds) || !receipt.eventIds.includes(event.eventId)
-          || (input.commandId !== undefined && receipt.commandId !== input.commandId)
-          || event.runId !== input.runId || event.kind !== input.kind
-          || stableStringify(event.payload) !== stableStringify(normalizeForDigest(input.payload ?? {}))
-          || (input.aggregateType !== undefined && event.aggregateType !== input.aggregateType)
-          || (input.aggregateId !== undefined && event.aggregateId !== input.aggregateId)) {
+          || (boundedInput.commandId !== undefined && receipt.commandId !== boundedInput.commandId)
+          || event.runId !== boundedInput.runId || event.kind !== boundedInput.kind
+          || stableStringify(event.payload) !== stableStringify(boundedPayload)
+          || (boundedInput.aggregateType !== undefined && event.aggregateType !== boundedInput.aggregateType)
+          || (boundedInput.aggregateId !== undefined && event.aggregateId !== boundedInput.aggregateId)) {
           throw new Error('DURABLE_COMMIT_REQUIRED');
         }
         return event;
@@ -145,9 +199,7 @@ export const createTrajectoryStore = (storagePath, options = {}) => {
         throw new Error('TRAJECTORY_INVALID_KIND');
       }
       const sequence = (sequences.get(input.runId) ?? 0) + 1;
-      const payload = input.payload && typeof input.payload === 'object' && !Array.isArray(input.payload)
-        ? normalizeForDigest(input.payload)
-        : {};
+      const payload = boundTrajectoryPayload(input.payload ?? {}, 48 * 1024);
       const payloadDigest = sha256Digest(stableStringify(payload));
       const unsigned = {
         schemaVersion: TRAJECTORY_SCHEMA_VERSION,

@@ -414,14 +414,37 @@ export const desktopBridge = {
     return listen<RuntimeEvent>('runtime-event', (event) => handler(event.payload));
   },
 
-  async listenTaskWorktree(handler: (notice: { clientSessionId: string; path: string; branch: string }) => void): Promise<UnlistenFn | undefined> {
+  async listenTaskWorktree(
+    handler: (notice: {
+      clientSessionId: string;
+      path: string;
+      branch: string;
+      primary?: string;
+      baseCommit?: string;
+      primaryDirtyCount?: number;
+    }) => void
+  ): Promise<UnlistenFn | undefined> {
     if (!isTauriRuntime()) return undefined;
-    return listen<{ clientSessionId?: string; path?: string; branch?: string }>('task-worktree', (event) => {
+    return listen<{
+      clientSessionId?: string;
+      path?: string;
+      branch?: string;
+      primary?: string;
+      baseCommit?: string;
+      primaryDirtyCount?: number;
+    }>('task-worktree', (event) => {
       const clientSessionId = event.payload?.clientSessionId ?? '';
       const path = event.payload?.path ?? '';
       const branch = event.payload?.branch ?? '';
       if (!clientSessionId || !path) return;
-      handler({ clientSessionId, path, branch });
+      handler({
+        clientSessionId,
+        path,
+        branch,
+        ...(typeof event.payload?.primary === 'string' && event.payload.primary ? { primary: event.payload.primary } : {}),
+        ...(typeof event.payload?.baseCommit === 'string' && event.payload.baseCommit ? { baseCommit: event.payload.baseCommit } : {}),
+        ...(typeof event.payload?.primaryDirtyCount === 'number' ? { primaryDirtyCount: event.payload.primaryDirtyCount } : {})
+      });
     });
   },
 

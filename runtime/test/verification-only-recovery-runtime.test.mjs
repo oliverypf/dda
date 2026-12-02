@@ -273,3 +273,94 @@ for (const [mode, eventual, delayed = false] of [['OBSERVE', 'PASS'], ['CONTROLL
     if (!delayed) assert.equal(verificationStates[1].evidence.length, verificationStates[0].evidence.length);
   });
 }
+
+test('all-READ single/multi-step query completes with degraded verification notice when Jev is unavailable, while EXECUTE plans still pause', async t => {
+  const workspace = await mkdtemp(join(tmpdir(), 'hmcodex-readonly-degrade-'));
+  await writeFile(join(workspace, 'README.md'), 'READONLY_DEGRADED_MARKER');
+  await writeFile(join(workspace, 'value.mjs'), 'export const value = 0;\n');
+  let modeKind = 'READ';
+  const server = createServer(async (request, response) => {
+    const chunks = []; for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (request.url === '/jev') {
+      if (body.questions.verification) {
+        response.writeHead(503).end('{}');
+        return;
+      }
+      const answers = {};
+      for (const [name, question] of Object.entries(body.questions)) {
+        const choices = Object.keys(question.criteria);
+        let choice = choices[0];
+        if (name === 'candidate' && body.state?.action?.kind === 'SELECT_ROLE_SET') choice = modeKind === 'READ' ? 'executor-only' : 'full-roles';
+        if (name === 'candidate' && body.state?.action?.kind === 'SELECT_EXECUTION_PROFILE') choice = modeKind === 'READ' ? 'workspace-readonly' : 'full-executor';
+        if (name === 'actionGate') choice = 'ALLOW';
+        answers[name] = { choice, confidence: 0.99 };
+      }
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ answers }));
+      return;
+    }
+    if (/Planner role/iu.test(String(body.instructions ?? ''))) {
+      emitGoalResponse(response, [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: JSON.stringify({
+        planId: 'plan-read-then-write',
+        steps: [
+          { stepId: 'inspect', summary: 'Read README.md', actionKind: 'READ' },
+          { stepId: 'write', summary: 'Update value.mjs', actionKind: 'EXECUTE', dependencies: ['inspect'] }
+        ]
+      }) }] }]);
+      return;
+    }
+    const outputs = body.input.filter(item => item.type === 'function_call_output');
+    if (outputs.length) {
+      emitGoalResponse(response, [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'READONLY_DEGRADED_MARKER observed' }] }]);
+      return;
+    }
+    emitGoalResponse(response, [{ type: 'function_call', id: 'call-read-1', call_id: 'call-read-1', name: 'workspace.read', arguments: JSON.stringify({ path: 'README.md' }) }]);
+  });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const port = await listenOnFetchablePort(server);
+  const config = join(workspace, 'model-config.json');
+  await writeFile(config, JSON.stringify({
+    provider: 'openai', protocol: 'responses', model: 'fixture',
+    endpoint: `http://127.0.0.1:${port}/model`, apiKeyEnv: 'GOAL_VERIFY_ONLY_FIX_KEY',
+    decision: {
+      enabled: true, enforce: true, endpoint: `http://127.0.0.1:${port}/jev`,
+      apiKeyEnv: 'GOAL_VERIFY_ONLY_FIX_KEY', timeoutMs: 5000, verificationTimeoutMs: 5000,
+      fallback: { enabled: false }
+    }
+  }));
+  const env = {
+    GOAL_VERIFY_ONLY_FIX_KEY: 'local-only-key', DDA_DATA_DIR: workspace,
+    DDA_CONTEXT_PROVIDER: 'journal', DDA_RELEASE_CHANNEL: 'WINDOWS_FULL_LOCAL',
+    DDA_JEV_ENABLED: '1', DDA_JEV_ENFORCE: '1'
+  };
+  const parseLast = text => text.split(/\r?\n/u).flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } }).at(-1);
+
+  modeKind = 'READ';
+  const readRun = await runEvidenceProcess(process.execPath, [
+    'src/index.mjs', 'task', '--config', config, '--workspace', workspace,
+    '--trajectory-store', join(workspace, 'traj-read.jsonl'),
+    '--harness-event-store', join(workspace, 'store-read.db'),
+    '--thread-store', join(workspace, 'threads-read.json'),
+    '--agent-mode', 'single', '--max-recovery-attempts', '2',
+    '--prompt', 'Read README.md and report its marker.'
+  ], { cwd: stagedRuntime, env, timeoutMs: 60000 });
+  const readPayload = parseLast(readRun.stdout);
+  assert.equal(readPayload?.ok, true, (readPayload?.error ?? '') + readRun.stderr);
+  assert.equal(readPayload?.verification?.degraded, true);
+  assert.match(readPayload?.text ?? '', /未经核对的内容/u);
+
+  modeKind = 'EXECUTE';
+  const execRun = await runEvidenceProcess(process.execPath, [
+    'src/index.mjs', 'task', '--config', config, '--workspace', workspace,
+    '--trajectory-store', join(workspace, 'traj-exec.jsonl'),
+    '--harness-event-store', join(workspace, 'store-exec.db'),
+    '--thread-store', join(workspace, 'threads-exec.json'),
+    '--agent-mode', 'multi', '--execution-mode', 'CONTROLLED',
+    '--lease-capabilities', 'file.write,filesystem.write.workspace',
+    '--max-recovery-attempts', '2',
+    '--prompt', 'Read README.md and then write value.mjs.'
+  ], { cwd: stagedRuntime, env, timeoutMs: 60000 });
+  const execPayload = parseLast(execRun.stdout);
+  assert.equal(execPayload?.ok, false);
+  assert.match(execPayload?.error ?? '', /VERIFICATION_SERVICE_UNAVAILABLE/u);
+});

@@ -15,6 +15,21 @@ const canonical = (value) => Array.isArray(value)
 const digest = (value) => `sha256:${createHash('sha256').update(canonical(value), 'utf8').digest('hex')}`;
 const ACTIVE_PROJECT_LOCKS = new Set();
 const LOCK_MAX_AGE_MS = 5 * 60 * 1000;
+const MAX_STORED_RUNS = 256;
+const MAX_LOADABLE_RUNS = 16_384;
+const runTimestamp = (run) => run?.finishedAtMs ?? run?.phaseUpdatedAtMs ?? run?.updatedAtMs ?? run?.startedAtMs ?? 0;
+const trimRuns = (runs, limit = MAX_STORED_RUNS) => {
+  if (!Array.isArray(runs) || runs.length <= limit) return runs;
+  const byRecency = (a, b) => runTimestamp(b) - runTimestamp(a);
+  const running = runs.filter((run) => run?.state === 'RUNNING').sort(byRecency);
+  const trimmedRunning = running.slice(0, limit);
+  const remainingSlots = Math.max(0, limit - trimmedRunning.length);
+  const trimmedOthers = runs
+    .filter((run) => run?.state !== 'RUNNING')
+    .sort(byRecency)
+    .slice(0, remainingSlots);
+  return [...trimmedOthers, ...trimmedRunning].sort((a, b) => runTimestamp(a) - runTimestamp(b));
+};
 const defaultOwnerAlive = (pid) => {
   if (!Number.isInteger(pid) || pid < 1) return false;
   if (pid === process.pid) return true;
@@ -186,7 +201,7 @@ export class DreamScheduler {
       this.#loaded = true;
       return;
     }
-    if (parsed?.schemaVersion !== '1.0' || !Array.isArray(parsed.runs) || parsed.runs.length > 256) throw new Error('DREAM_STORE_INVALID');
+    if (parsed?.schemaVersion !== '1.0' || !Array.isArray(parsed.runs) || parsed.runs.length > MAX_LOADABLE_RUNS) throw new Error('DREAM_STORE_INVALID');
     const ids = new Set();
     this.#history = parsed.runs.filter((run) => run && typeof run.runId === 'string').map((run) => {
       if (ids.has(run.runId)) throw new Error('DREAM_STORE_INVALID');
@@ -194,6 +209,10 @@ export class DreamScheduler {
       ids.add(run.runId);
       return clone(run);
     });
+    if (this.#history.length > MAX_STORED_RUNS) {
+      this.#history = trimRuns(this.#history);
+      this.#schedulePersist();
+    }
     this.#loaded = true;
   }
 
@@ -233,6 +252,7 @@ export class DreamScheduler {
     });
     await this.#commitDreamEvent('DreamRunStarted', record, { gateAllowed: gateResult.allowed, gateReasons: gateResult.reasons });
     this.#history.push(record);
+    this.#history = trimRuns(this.#history);
     this.#schedulePersist();
     if (!gateResult.allowed) return { status: 'WAITING_GATE', runId, startedAtMs, gateReasons: gateResult.reasons };
 
@@ -362,8 +382,15 @@ export class DreamScheduler {
 
   #schedulePersist() {
     if (!this.#storagePath) return;
-    const write = async () => persistJsonFile(this.#storagePath, { schemaVersion: '1.0', runs: this.#history }, {
-      merge: (existing, incoming) => mergeRecordsById(existing, incoming, { collection: 'runs', id: 'runId' })
+    const write = async () => persistJsonFile(this.#storagePath, { schemaVersion: '1.0', runs: trimRuns(this.#history) }, {
+      merge: (existing, incoming) => {
+        const merged = mergeRecordsById(existing, incoming, {
+          collection: 'runs',
+          id: 'runId',
+          version: runTimestamp
+        });
+        return { ...merged, runs: trimRuns(merged.runs) };
+      }
     });
     this.#queue = this.#queue.then(write, write);
     void this.#queue.catch(() => {});

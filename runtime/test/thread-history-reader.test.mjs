@@ -7,7 +7,7 @@ import { createHarnessEventStore } from '../src/harness-event-store.mjs';
 import { createThreadStore } from '../src/thread-store.mjs';
 import { readThreadHistory, parseHistoryOptions } from '../src/thread-history-reader.mjs';
 import { openHarnessDatabase } from '../src/harness-store-schema.mjs';
-import { saveRunImages, saveRunResponse, readRunResponse, saveRunThinking } from '../src/run-response-store.mjs';
+import { saveRunGoal, saveRunImages, saveRunResponse, readRunResponse, saveRunThinking } from '../src/run-response-store.mjs';
 import { sha256Digest } from '../src/trajectory-store.mjs';
 
 test('history restores image attachments from the local run content store', async (t) => {
@@ -304,4 +304,56 @@ test('a checkpoint with an uncertain side-effect step is reported blocked, not r
   assert.equal(cleared.resumeMode, 'NONE');
   assert.equal(cleared.resumable, false);
   assert.equal(cleared.recoveryBlock, undefined);
+});
+
+test('history hydrates verified promptText on TaskRunCreated and unwraps coordinator RuntimeEvent payloads', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'history-prompt-unwrap-'));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const harnessPath = join(directory, 'events.db');
+  const events = createHarnessEventStore({ storagePath: harnessPath });
+  const threads = createThreadStore({ eventStore: events });
+  const thread = await threads.create({ title: '编译exe', cwd: directory });
+  await threads.appendTurn(thread.id, { runId: 'run-prompt', summary: 'ok', state: 'SUCCEEDED' });
+  const prompt = '请帮我编译 desktop exe 并验证产物';
+  const promptDigest = await saveRunGoal(harnessPath, 'run-prompt', prompt);
+  await events.append({ runId: 'run-prompt', kind: 'TaskRunCreated', payload: { promptDigest } });
+  await events.append({
+    runId: 'run-prompt',
+    kind: 'SemanticVerificationCompleted',
+    payload: {
+      schemaVersion: '1.0',
+      eventId: 'run-event-sem-1',
+      runId: 'run-prompt',
+      type: 'RuntimeEvent',
+      kind: 'SemanticVerificationCompleted',
+      sequence: 2,
+      version: 1,
+      atMs: 1234,
+      payload: {
+        status: 'PASS',
+        source: 'JEV_DECISION_PLANE',
+        reasonCode: 'JEV_VERIFIED',
+        evidenceRefs: ['ev-1'],
+        failureCodes: []
+      }
+    }
+  });
+
+  const listed = await readThreadHistory({ harnessPath, listOnly: true });
+  assert.equal(JSON.stringify(listed).includes(prompt), false);
+
+  const history = await readThreadHistory({ harnessPath, threadId: thread.id, limit: 20 });
+  const created = history.events.find((event) => event.payload.persistedKind === 'TaskRunCreated');
+  assert.equal(created?.payload.promptText, prompt);
+
+  const semantic = history.events.find((event) => event.payload.persistedKind === 'SemanticVerificationCompleted');
+  assert.equal(semantic?.payload.status, 'PASS');
+  assert.equal(semantic?.payload.source, 'JEV_DECISION_PLANE');
+  assert.equal(semantic?.payload.reasonCode, 'JEV_VERIFIED');
+  assert.deepEqual(semantic?.payload.evidenceRefs, ['ev-1']);
+
+  await saveRunGoal(harnessPath, 'run-prompt', 'tampered prompt');
+  const tampered = await readThreadHistory({ harnessPath, threadId: thread.id, limit: 20 });
+  const tamperedCreated = tampered.events.find((event) => event.payload.persistedKind === 'TaskRunCreated');
+  assert.equal(tamperedCreated?.payload.promptText, undefined);
 });

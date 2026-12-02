@@ -34,6 +34,7 @@ export const canonicalWorkspacePath = (value) => {
 
 export const workspacePathKey = (value) => {
   const canonical = canonicalWorkspacePath(value);
-  const normalized = canonical.replace(/[\\/]+/g, '\\');
+  const separator = process.platform === 'win32' ? '\\' : '/';
+  const normalized = canonical.replace(/[\\/]+/g, separator);
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 };

@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { cordisPlugin } from './plugins/cordis-plugin.mjs';
 import { FULL_ACCESS_PATH_GUIDANCE } from './access-mode-instructions.mjs';
 import { BINARY_INSPECTION_DESCRIPTION } from './binary-inspection-contract.mjs';
+import { classifyToolFailure } from './tool-outcome.mjs';
 
 const OBJECT_TAG = '[object Object]';
 const MAX_SCHEMA_DEPTH = 24;
@@ -142,6 +143,14 @@ const safeInvocationErrorMessage = (error) => {
   const message = raw.startsWith(`${code}:`) ? raw.slice(code.length + 1) : raw;
   const normalized = message.replace(/[\u0000-\u001f\u007f\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 640);
   return normalized || undefined;
+};
+
+const safeInvocationErrorCode = (error) => {
+  const raw = error instanceof Error ? error.message : '';
+  const candidate = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{1,96}$/u.test(error.code)
+    ? error.code
+    : raw.match(/^([A-Z][A-Z0-9_]{1,96})(?::|$)/u)?.[1];
+  return candidate ?? 'TOOL_ERROR';
 };
 
 const canonicalJson = (value) => {
@@ -314,8 +323,8 @@ const validateValue = (value, schema, path = 'input') => {
     if (hasOwn(schema, 'pattern') && !new RegExp(schema.pattern).test(value)) return `${path} does not match pattern`;
   }
   if (typeof value === 'number') {
-    if (hasOwn(schema, 'minimum') && value < schema.minimum) return `${path} is below minimum`;
-    if (hasOwn(schema, 'maximum') && value > schema.maximum) return `${path} is above maximum`;
+    if (hasOwn(schema, 'minimum') && value < schema.minimum) return `${path} (${value}) is below minimum (${schema.minimum})`;
+    if (hasOwn(schema, 'maximum') && value > schema.maximum) return `${path} (${value}) is above maximum (${schema.maximum})`;
     if (hasOwn(schema, 'exclusiveMinimum') && value <= schema.exclusiveMinimum) return `${path} is not above exclusiveMinimum`;
     if (hasOwn(schema, 'exclusiveMaximum') && value >= schema.exclusiveMaximum) return `${path} is not below exclusiveMaximum`;
     if (hasOwn(schema, 'multipleOf') && Math.abs(value / schema.multipleOf - Math.round(value / schema.multipleOf)) > Number.EPSILON * 10) return `${path} is not a multipleOf value`;
@@ -621,9 +630,10 @@ export class ToolRegistry {
           ...(processTool && typeof input?.cwd === 'string' && input.cwd
             ? { cwd: input.cwd.slice(0, 300) } : {}),
           ...(typeof input?.path === 'string' && input.path ? { path: input.path.slice(0, 512) } : {}),
-          errorCode: error?.code ?? 'TOOL_ERROR',
+          errorCode: safeInvocationErrorCode(error),
           ...(safeInvocationErrorMessage(error) ? { message: safeInvocationErrorMessage(error) } : {}),
           ...(typeof error?.details?.path === 'string' ? { path: error.details.path.slice(0, 512) } : {}),
+          outcomeClass: classifyToolFailure({ errorCode: safeInvocationErrorCode(error) }),
           durationMs: Math.max(0, Date.now() - startedAt)
         });
         try { await this.#onInvocation(summary); } catch (callbackError) {
@@ -666,6 +676,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   registry.register({
     name: 'workspace.read',
     description: 'Read a bounded text window. For larger results, use offsetChars to read the next window. ' + FULL_ACCESS_PATH_GUIDANCE
+      + (typeof workspace.readLines === 'function' ? ' Pass startLine (and optional endLine) to read 1-based line-numbered lines, which pairs directly with workspace.grep line numbers.' : '')
       + (typeof workspace.readForInspection === 'function' ? ' For a .pptx, read the file directly to obtain its SHA-256 digest, slide and ZIP entry counts, and searchable slide text excerpts.' : '')
       + (typeof workspace.readMatching === 'function' ? ' To locate a named function or known text, pass findText (literal, not regex) and a small maxChars instead of scanning every page. Returns found and the actual offsetChars of the first match at or after the requested offset. Continue from returned offsetChars + content.length; a missing match returns found:false and empty content.' : ''),
     inputSchema: {
@@ -674,15 +685,81 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
         path: { type: 'string', minLength: 1, maxLength: 512 },
         maxChars: { type: 'integer', minimum: 1, maximum: 32768 },
         offsetChars: { type: 'integer', minimum: 0 },
+        ...(typeof workspace.readLines === 'function' ? {
+          startLine: { type: 'integer', minimum: 1 },
+          endLine: { type: 'integer', minimum: 1 }
+        } : {}),
         ...(typeof workspace.readMatching === 'function' ? { findText: { type: 'string', minLength: 1, maxLength: 512 } } : {})
       },
       required: ['path'],
       additionalProperties: false
     },
-    handler: ({ path, maxChars = 32768, offsetChars = 0, findText }) => {
+    handler: ({ path, maxChars = 32768, offsetChars = 0, startLine, endLine, findText }) => {
+      if ((startLine !== undefined || endLine !== undefined) && typeof workspace.readLines === 'function') {
+        return workspace.readLines(path, startLine ?? 1, endLine, maxChars);
+      }
       if (typeof workspace.readForInspection === 'function') return workspace.readForInspection(path, maxChars, offsetChars, findText);
       return findText === undefined ? workspace.read(path, maxChars, offsetChars) : workspace.readMatching(path, findText, maxChars, offsetChars);
     }
+  });
+  if (typeof workspace.readMany === 'function') registry.register({
+    name: 'workspace.read_many',
+    description: 'Read bounded text windows from up to 10 files in a single round after workspace.find or workspace.grep to eliminate multi-round latency. Total batch output is bounded to 24000 characters; missing or binary files report inline errorCode without aborting valid files. ' + FULL_ACCESS_PATH_GUIDANCE,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paths: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 10,
+          items: { type: 'string', minLength: 1, maxLength: 512 }
+        },
+        maxCharsPerFile: { type: 'integer', minimum: 200, maximum: 16384 }
+      },
+      required: ['paths'],
+      additionalProperties: false
+    },
+    handler: (input) => workspace.readMany(input)
+  });
+  if (typeof workspace.grep === 'function') registry.register({
+    name: 'workspace.grep',
+    description: 'Search text or regex across files or inside a single file, returning matching paths, 1-based line numbers, and line text (plus optional contextLines, 0-5). Automatically skips node_modules, .git, .codex-tmp, dist, target, and binary files. Prefer this over guessing findText when locating symbols, CSS classes, or strings. ' + FULL_ACCESS_PATH_GUIDANCE,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', minLength: 1, maxLength: 512 },
+        path: { type: 'string', maxLength: 512 },
+        isRegex: { type: 'boolean' },
+        caseSensitive: { type: 'boolean' },
+        glob: { type: 'string', maxLength: 256 },
+        maxMatches: { type: 'integer', minimum: 1, maximum: 100 },
+        contextLines: { type: 'integer', minimum: 0, maximum: 5, description: 'Number of context lines before and after each match (0-5).' }
+      },
+      required: ['query'],
+      additionalProperties: false
+    },
+    handler: (input) => workspace.grep(input)
+  });
+  if (typeof workspace.find === 'function') registry.register({
+    name: 'workspace.find',
+    description: 'Recursively find files or directories in the workspace by filename substring or glob pattern (for example "*.ts", "styles.css", or "src/**/main.*"). Automatically skips node_modules, .git, .codex-tmp, dist, and target. ' + FULL_ACCESS_PATH_GUIDANCE,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', maxLength: 256 },
+        path: { type: 'string', maxLength: 512 },
+        maxResults: { type: 'integer', minimum: 1, maximum: 200 }
+      },
+      required: [],
+      additionalProperties: false
+    },
+    handler: (input) => workspace.find(input)
   });
   if (typeof workspace.inspectBinary === 'function') registry.register({
     name: 'workspace.inspect_binary',
@@ -709,7 +786,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   if (typeof workspace.readMatching === 'function') registry.register({
     name: 'workspace.focus',
-    description: 'Extract current source data around one unique literal locator in a known file. Prefer this for a remaining defect or named function instead of rescanning the repository. Returns the full-file SHA-256 digest, actual offset and at most 6000 characters of untrusted source data. Missing or ambiguous locators fail; narrow the locator before retrying. The digest can be used as expectedDigest for a subsequent file patch/write. ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'Extract current source data around one unique literal locator in a known file. Prefer this for a remaining defect or named function instead of rescanning the repository. Returns the full-file SHA-256 digest, actual offset and at most 6000 characters of untrusted source data. A missing or ambiguous locator returns found:false with errorCode, matchCount and nextAction. An ambiguous locator also returns at most five bounded match previews so the model can narrow the locator or switch to workspace.read. The digest can be used as expectedDigest for a subsequent file patch/write. ' + FULL_ACCESS_PATH_GUIDANCE,
     inputSchema: {
       type: 'object', properties: {
         path: { type: 'string', minLength: 1, maxLength: 512 },

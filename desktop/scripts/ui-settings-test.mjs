@@ -40,7 +40,10 @@ await page.addInitScript(() => {
       if (command === 'reconcile_runtime_state') return { ok: true, reconciled: 0 };
       if (command === 'default_workspace') return { rootLabel: 'Fixture', rootPath: 'C:/fixture' };
       if (command === 'list_workspace') return [];
-      if (command === 'context_sidecar_status' || command === 'dream_maintenance_status') return undefined;
+      if (command === 'context_sidecar_status' || command === 'dream_maintenance_status'
+        || command === 'start_dream_maintenance' || command === 'desktop_settings'
+        || command === 'provider_model_catalog' || command === 'configured_model_ids') return undefined;
+      if (command === 'access_mode') return { mode: 'REQUIRE_APPROVAL', scope: 'USER_FILESYSTEM' };
       if (command === 'runtime_dashboard') return { ok: true, summaryOnly: !args.details, threads: [],
         execution: { records: [] }, feedback: [], memories: [], dreams: [], plugins: [], pluginVersions: [],
         evolution: { proposals: [], reports: [], control: { enabled: true, changedAtMs: 0 } } };
@@ -89,7 +92,7 @@ try {
   const requiredSections = ['connection', 'model', 'workspace', 'plugins', 'verifier', 'memory', 'personalization', 'storage', 'accessibility', 'diagnostics'];
   for (const sectionId of requiredSections) {
     await section(sectionId);
-    assert.equal(await page.locator(`[data-settings-panel="${sectionId}"]`).isVisible(), true, `${sectionId} settings panel is reachable`);
+    assert.equal(await page.locator(`[data-settings-panel="${sectionId}"]`).first().isVisible(), true, `${sectionId} settings panel is reachable`);
     if (!['model', 'personalization', 'verifier'].includes(sectionId)) {
       assert.ok(await page.locator(`[data-settings-panel="${sectionId}"] .settings-field-readonly`).count() > 0, `${sectionId} settings panel exposes a read-only status`);
     }
@@ -110,7 +113,7 @@ try {
   const sidebar = await page.locator('.settings-sidebar').boundingBox();
   const content = await page.locator('.settings-main').boundingBox();
   assert.ok(sidebar.x + sidebar.width <= content.x + 1, 'sidebar is left of settings content');
-  assert.equal(await page.locator('[data-settings-panel="model"]').isVisible(), true);
+  assert.equal(await page.locator('#settings-panel-model').isVisible(), true);
   await page.locator('[name="model"]').fill('draft-model');
   await section('verifier');
   await page.locator('[name="verifierCriteria"]').fill('提供证据\n不能编造结果');
@@ -134,7 +137,7 @@ try {
   // Search filters actual panels while preserving unsaved fields.
   await page.locator('.settings-search').fill('中文');
   assert.equal(await page.locator('[data-settings-panel="personalization"]').isVisible(), true);
-  assert.equal(await page.locator('[data-settings-panel="model"]').isVisible(), false);
+  assert.equal(await page.locator('#settings-panel-model').isVisible(), false);
   await page.locator('.settings-search').fill('不存在的设置');
   assert.equal(await page.locator('[data-settings-empty]').isVisible(), true);
   await section('model');
@@ -144,14 +147,14 @@ try {
   await page.locator('[name="model"]').fill('');
   await section('personalization');
   await page.locator('[data-form="model-settings"] .send-button').click();
-  assert.equal(await page.locator('[data-settings-panel="model"]').isVisible(), true);
+  assert.equal(await page.locator('#settings-panel-model').isVisible(), true);
   await page.locator('[name="model"]').fill('restored-model');
   await section('verifier');
   await page.locator('[name="verifierPassThreshold"]').fill('0.2');
   await page.locator('[name="verifierFailThreshold"]').fill('0.9');
   await section('personalization');
   await page.locator('[data-form="model-settings"] .send-button').click();
-  await page.waitForSelector('.settings-message-error');
+  await page.waitForSelector('.settings-save-area .settings-message-error');
   assert.equal(await page.locator('[data-settings-panel="verifier"]').isVisible(), true);
   assert.equal(await page.locator('[name="verifierPassThreshold"]').inputValue(), '0.2');
   await page.locator('[name="verifierPassThreshold"]').fill('0.9');
@@ -168,7 +171,7 @@ try {
   await page.locator('[name="customInstructions"]').fill(instructions);
   await page.evaluate(() => { window.__settingsTest.failSave = true; });
   await page.locator('[data-form="model-settings"] .send-button').click();
-  await page.waitForSelector('.settings-message-error');
+  await page.waitForSelector('.settings-save-area .settings-message-error');
   assert.equal(await page.locator('[name="customInstructions"]').inputValue(), instructions);
   await page.evaluate(() => { window.__settingsTest.failSave = false; });
   await save();

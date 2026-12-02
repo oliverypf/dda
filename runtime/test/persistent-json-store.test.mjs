@@ -62,3 +62,27 @@ test('serializes independent Node processes without EPERM or corrupt JSON', asyn
   assert.equal(final.records.length, 6);
   assert.deepEqual(new Set(final.records.map((record) => record.worker)), new Set(['0', '1', '2', '3', '4', '5']));
 });
+
+test('retries cleanly without stealing a live lock when a prior lock vanishes before stat', async () => {
+  const directory = await directoryFor('hmcodex-persistence-no-steal-');
+  const storagePath = join(directory, 'state.json');
+  const lockPath = `${storagePath}.lock`;
+  const { acquirePersistentLock } = await import('../src/persistent-json-store.mjs');
+  const releaseFirst = await acquirePersistentLock(storagePath, { staleLockMs: 60_000, lockTimeoutMs: 2_000 });
+  const pendingSecond = persistJsonFile(storagePath, { schemaVersion: 'test', value: 2 }, {
+    staleLockMs: 60_000,
+    lockTimeoutMs: 2_000,
+    retryDelayMs: 5,
+    maxRetryDelayMs: 10
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await releaseFirst();
+  const releaseMiddle = await acquirePersistentLock(storagePath, { staleLockMs: 60_000, lockTimeoutMs: 2_000 });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  // Middle lock must remain intact until explicitly released.
+  const contents = await readFile(lockPath, 'utf8');
+  assert.match(contents, /"token"/);
+  await releaseMiddle();
+  await pendingSecond;
+  assert.deepEqual(JSON.parse(await readFile(storagePath, 'utf8')), { schemaVersion: 'test', value: 2 });
+});

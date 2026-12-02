@@ -29,7 +29,10 @@ await page.addInitScript(() => {
       if (command === 'runtime_snapshot') return { platform: 'WINDOWS', version: 'fixture', runtimeReady: true, readOnly: true, workspaceRead: true, releaseChannel: 'WINDOWS_PHASE1_5_CONTROLLED' };
       if (command === 'default_workspace') return { rootLabel: 'Fixture', rootPath: 'C:/fixture' };
       if (command === 'list_workspace') return [];
-      if (command === 'context_sidecar_status' || command === 'dream_maintenance_status') return undefined;
+      if (command === 'context_sidecar_status' || command === 'dream_maintenance_status'
+        || command === 'start_dream_maintenance' || command === 'desktop_settings'
+        || command === 'provider_model_catalog' || command === 'configured_model_ids') return undefined;
+      if (command === 'access_mode') return { mode: 'REQUIRE_APPROVAL', scope: 'USER_FILESYSTEM' };
       if (command === 'reconcile_runtime_state') return {
         ok: true, reconciled: 4,
         execution: { reconciled: 2, records: [] },
@@ -48,7 +51,10 @@ await page.addInitScript(() => {
 try {
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   await page.locator('.connection-status.status-ready').waitFor();
-  await page.locator('[data-action="navigate"][data-page="diagnostics"]').click();
+  if (!(await page.locator('.app-shell').getAttribute('class')).includes('context-open')) {
+    await page.locator('.context-toggle').click();
+  }
+  await page.locator('.context-page-nav [data-action="navigate"][data-page="diagnostics"]').click();
   await page.getByText('最近恢复检查', { exact: true }).waitFor();
   const text = await page.locator('.page-placeholder').innerText();
   assert.match(text, /工作区 就绪/);
@@ -60,15 +66,7 @@ try {
   assert.match(text, /待处理审批/);
   assert.match(text, /lease-fixture/);
   assert.match(text, /原执行进程已退出/);
-  await page.locator('[data-action="navigate"][data-page="workbench"]').click();
-  if (!(await page.locator('.app-shell').getAttribute('class')).includes('context-open')) await page.locator('.context-toggle').click();
-  await page.locator('.council-section').waitFor();
-  assert.equal(await page.locator('[data-council-kind="Judge"]').count(), 1);
-  assert.equal(await page.locator('[data-council-kind="Proposal"]').count(), 0);
-  assert.equal(await page.locator('[data-council-ranking="council-p1"]').count(), 1);
-  assert.equal(await page.locator('[data-council-kind="Probe"]').count(), 1);
-  assert.match(await page.locator('.council-section').innerText(), /暂无结构化审阅记录/);
-  await page.locator('[data-action="navigate"][data-page="diagnostics"]').click();
+  await page.locator('.context-page-nav [data-action="navigate"][data-page="diagnostics"]').click();
   await page.locator('[data-action="export-data"]').click();
   await page.waitForTimeout(500);
   console.log(await page.locator('.page-placeholder').innerText());

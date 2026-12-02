@@ -17,9 +17,70 @@ const GIT_GREP_FLAGS = new Set([
   '--files-without-match', '--name-only', '--count', '--quiet', '--only-matching',
   '--invert-match', '--no-color', '--no-textconv'
 ]);
-const GIT_LS_FILES_FLAGS = new Set(['--cached', '--stage', '--full-name', '-z', '-c', '-s']);
-const GIT_REV_PARSE_FLAGS = new Set(['--show-toplevel', '--show-prefix', '--is-inside-work-tree', '--is-bare-repository']);
+const GIT_LS_FILES_FLAGS = new Set(['--cached', '--stage', '--full-name', '-z', '-c', '-s', '--others', '--exclude-standard', '--modified', '--deleted']);
+const GIT_REV_PARSE_FLAGS = new Set([
+  '--show-toplevel', '--show-prefix', '--is-inside-work-tree', '--is-bare-repository',
+  '--abbrev-ref', '--short', '--verify', '--git-dir', '--git-common-dir', '--symbolic-full-name'
+]);
+const GIT_STATUS_FLAGS = new Set([
+  '-s', '--short', '-b', '--branch', '--show-stash', '--porcelain', '--porcelain=v1', '--porcelain=v2',
+  '--long', '-v', '--verbose', '-u', '-uno', '-unormal', '-uall',
+  '--untracked-files', '--untracked-files=no', '--untracked-files=normal', '--untracked-files=all',
+  '--ignored', '--ignored=traditional', '--ignored=no', '--ignored=matching',
+  '-z', '--column', '--no-column', '--ahead-behind', '--no-ahead-behind',
+  '--renames', '--no-renames', '--no-lock-index'
+]);
+const GIT_BRANCH_READONLY_FLAGS = new Set([
+  '--show-current', '--list', '-l', '-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose',
+  '--abbrev', '--no-abbrev', '--merged', '--no-merged', '--contains', '--no-contains',
+  '--points-at', '--sort', '--format', '--no-color', '--color'
+]);
+const GIT_BRANCH_MUTATION_FLAGS = new Set([
+  '-d', '-D', '--delete', '-m', '-M', '--move', '-c', '-C', '--copy', '-f', '--force',
+  '-u', '--set-upstream-to', '--unset-upstream', '--edit-description', '--create-reflog', '--track', '--no-track'
+]);
+const GIT_FORBIDDEN_GLOBAL_OR_EXEC_FLAGS = [
+  '--textconv', '--open-files-in-pager', '--ext-diff', '--output', '-o', '--exec', '--git-dir='
+];
 const literalGitPath = path => safeRelative(path) && /^[\p{L}\p{N}_. /\\-]+$/u.test(path);
+const safeGitReadOption = arg => !GIT_FORBIDDEN_GLOBAL_OR_EXEC_FLAGS.some(flag => arg === flag || arg.startsWith(`${flag}=`));
+const isReadOnlyGitStatus = options => options.every(arg => GIT_STATUS_FLAGS.has(arg) || /^--untracked-files=(?:no|normal|all)$/u.test(arg) || /^--porcelain(?:=v[12])?$/u.test(arg) || /^--ignore-submodules(?:=(?:none|untracked|dirty|all))?$/u.test(arg));
+const isReadOnlyGitBranch = options => {
+  if (options.some(arg => GIT_BRANCH_MUTATION_FLAGS.has(arg) || arg.startsWith('--set-upstream-to='))) return false;
+  if (options.length === 0) return true;
+  let expectsValue = false;
+  let hasReadOnlyFlag = false;
+  for (const arg of options) {
+    if (expectsValue) {
+      expectsValue = false;
+      continue;
+    }
+    if (arg === '--contains' || arg === '--no-contains' || arg === '--merged' || arg === '--no-merged' || arg === '--points-at' || arg === '--sort' || arg === '--format') {
+      expectsValue = true;
+      hasReadOnlyFlag = true;
+      continue;
+    }
+    if (GIT_BRANCH_READONLY_FLAGS.has(arg) || /^--(?:sort|format|contains|no-contains|merged|no-merged|points-at|abbrev|color)=/u.test(arg) || /^-[alrv]+$/u.test(arg)) {
+      hasReadOnlyFlag = true;
+      continue;
+    }
+    return false;
+  }
+  return hasReadOnlyFlag && !expectsValue;
+};
+const isReadOnlyGitRemote = options => options.length === 0
+  || (options.length === 1 && (options[0] === '-v' || options[0] === '--verbose'))
+  || (options[0] === 'get-url' && options.length >= 2 && options.length <= 4 && options.every(safeGitReadOption))
+  || (options[0] === 'show' && options.length >= 2 && options.length <= 4 && options.every(safeGitReadOption));
+const isReadOnlyGitTag = options => options.length === 0
+  || options.every(arg => arg === '-l' || arg === '--list' || arg === '-n' || /^--sort=/u.test(arg) || /^--contains(?:=|$)/u.test(arg) || /^--merged(?:=|$)/u.test(arg) || /^--points-at(?:=|$)/u.test(arg) || (!arg.startsWith('-') && options.some(flag => flag === '-l' || flag === '--list')));
+const isReadOnlyGitStash = options => options.length >= 1 && (options[0] === 'list' || options[0] === 'show') && options.every(safeGitReadOption);
+const isReadOnlyGitRevParse = (options, separator) => {
+  if (separator !== -1 || options.length === 0 || options.length > 4) return false;
+  if (options.some(arg => arg === '--parseopt' || arg === '--sq-quote')) return false;
+  return options.every(arg => GIT_REV_PARSE_FLAGS.has(arg) || /^--short(?:=\d+)?$/u.test(arg) || /^[A-Za-z0-9_./@^~-]+$/u.test(arg))
+    && options.some(arg => GIT_REV_PARSE_FLAGS.has(arg) || /^--short(?:=\d+)?$/u.test(arg));
+};
 
 const hasReadOnlyGrepPattern = args => {
   let explicitPattern = false;
@@ -53,7 +114,14 @@ export const classifyReadOnlyGitCommand = ({ command, args, cwd = '', env } = {}
 
   if (subcommand === 'grep' && hasReadOnlyGrepPattern(options)
     || subcommand === 'ls-files' && options.every(arg => GIT_LS_FILES_FLAGS.has(arg))
-    || subcommand === 'rev-parse' && separator === -1 && options.length === 1 && GIT_REV_PARSE_FLAGS.has(options[0])) {
+    || subcommand === 'rev-parse' && isReadOnlyGitRevParse(options, separator)
+    || subcommand === 'status' && isReadOnlyGitStatus(options)
+    || subcommand === 'branch' && separator === -1 && isReadOnlyGitBranch(options)
+    || subcommand === 'remote' && separator === -1 && isReadOnlyGitRemote(options)
+    || subcommand === 'tag' && separator === -1 && isReadOnlyGitTag(options)
+    || subcommand === 'stash' && separator === -1 && isReadOnlyGitStash(options)
+    || ['diff', 'log', 'shortlog', 'show', 'describe', 'rev-list', 'merge-base', 'ls-tree', 'cat-file'].includes(subcommand)
+      && options.every(safeGitReadOption)) {
     return { operation: `git ${subcommand}`, cwd, paths };
   }
   return undefined;
@@ -73,14 +141,20 @@ export const readOnlyCommandDecisionEvidence = async ({ workspace, inspection })
     source: 'host-git-argv-and-workspace-preflight', confidence: 1 };
 };
 
-export const workspaceReadScopeDecisionEvidence = async ({ workspace, name, path }) => {
+export const workspaceReadScopeDecisionEvidence = async ({ workspace, name, path, accessMode }) => {
   if (!READONLY_FAST_PATH_TOOLS.has(name)) return undefined;
   const target = path ?? (name.endsWith('list') ? '' : undefined);
   if (typeof target !== 'string') return undefined;
-  const scope = await workspace.checkPathScope(target);
+  const detail = typeof workspace.checkPathScopeDetail === 'function'
+    ? await workspace.checkPathScopeDetail(target)
+    : { scope: await workspace.checkPathScope(target) };
   return {
     id: 'host-workspace-read-scope', type: 'runtime_state',
-    claim: JSON.stringify({ hostWorkspaceReadScope: scope }),
+    claim: JSON.stringify({
+      hostWorkspaceReadScope: detail.scope,
+      ...(accessMode ? { accessMode } : {}),
+      ...(detail.reasonCode ? { reasonCode: detail.reasonCode } : {})
+    }),
     source: 'host-read-path-preflight', confidence: 1
   };
 };

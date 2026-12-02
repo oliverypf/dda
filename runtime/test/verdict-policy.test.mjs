@@ -195,6 +195,18 @@ test('settleStepVerification confirms a verified workspace read', () => {
   assert.deepEqual(check.evidence, ['ev-1']);
 });
 
+test('settleStepVerification keeps a design review uncertain without source coverage', () => {
+  const result = settleStepVerification(settleArgs({
+    workspaceReadVerified: true,
+    sourceCoverage: { required: true, complete: false, observedPaths: [] }
+  }));
+  assert.equal(result.status, 'UNCERTAIN');
+  assert.equal(result.nextAction, 'READ_IMPLEMENTATION_SOURCES');
+  assert.equal(result.stopRecovery, false);
+  assert.equal(result.failureCodes.includes('SOURCE_COVERAGE_INCOMPLETE'), true);
+  assert.equal(result.checks.find((item) => item.id === 'source-coverage').status, 'UNKNOWN');
+});
+
 test('settleStepVerification keeps a stated jev FAIL rejection', () => {
   const result = settleStepVerification(settleArgs({
     semanticStatus: 'FAIL', behaviorReason: 'GOAL_CONFLICT', stopForBehaviorConflict: true
@@ -219,6 +231,17 @@ test('settleStepVerification keeps a provider failure UNCERTAIN without evidence
   assert.equal(checks[0].status, 'UNKNOWN');
   assert.equal(checks[0].message, 'JEV_UNAVAILABLE');
   assert.equal(result.checks.some((item) => item.id === 'host.execution'), false);
+});
+
+test('settleStepVerification keeps a read-only step executable while marking verification pending', () => {
+  const result = settleStepVerification(settleArgs({
+    semanticStatus: 'UNCERTAIN', providerFailure: true, behaviorReason: 'JEV_UNAVAILABLE', readOnlyStep: true
+  }));
+  assert.equal(result.status, 'PASS');
+  assert.equal(result.verificationPending, true);
+  assert.equal(result.dependencyGate, 'READ_ONLY');
+  assert.match(result.summary, /Semantic verification is unavailable/u);
+  assert.equal(result.checks.some((item) => item.id === 'jev-behavior-judge' && item.status === 'UNKNOWN'), true);
 });
 
 test('settleStepVerification stamps evidence-required with the withheld reason and host check', () => {

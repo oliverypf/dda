@@ -276,3 +276,37 @@ test('spawn failures keep the generic code with a bounded OS reason only', { ski
     return true;
   });
 });
+
+test('isPrivateNetworkAddress catches non-canonical IPv6 literals and allows public IPv6', async () => {
+  const { isPrivateNetworkAddress } = await import('../src/runtime-safety-monitor.mjs');
+  for (const priv of [
+    '0:0:0:0:0:0:0:1',
+    '0000::1',
+    '[0:0:0:0:0:0:0:1]',
+    '::ffff:7f00:1',
+    '::ffff:a9fe:a9fe',
+    '::ffff:127.0.0.1',
+    '::127.0.0.1',
+    'fe80::1%eth0',
+    'fd12:3456::1',
+    '192.0.0.1',
+    '192.0.2.1'
+  ]) {
+    assert.equal(isPrivateNetworkAddress(priv), true, `${priv} should be private`);
+  }
+  for (const pub of ['2606:4700:4700::1111', '::ffff:8.8.8.8', '1.1.1.1', '192.0.66.2']) {
+    assert.equal(isPrivateNetworkAddress(pub), false, `${pub} should be public`);
+  }
+});
+
+test('allows ..notes.txt inside workspace while blocking cross-drive escapes on Windows', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'hmcodex-safety-dots-'));
+  await writeFile(join(workspace, '..notes.txt'), 'ok', 'utf8');
+  const monitor = new RuntimeSafetyMonitor({ mode: EXECUTION_MODES.CONTROLLED, workspaceRoot: workspace });
+  const resolved = await monitor.canonicalPath('..notes.txt');
+  assert.equal(resolved.path, '..notes.txt');
+  if (process.platform === 'win32') {
+    const otherDrive = workspace[0].toUpperCase() === 'C' ? 'D:\\other.txt' : 'C:\\other.txt';
+    await assert.rejects(monitor.canonicalPath(otherDrive), { code: SAFETY_ERROR_CODES.PATH_INVALID });
+  }
+});

@@ -32,7 +32,9 @@ function reviewablePath(value: string, workspace: string): boolean {
     path.split('/').some((part: string) => part === '.' || part === '..')) { return false; }
   if (windows && path.slice(3).split('/').some((part: string) =>
     /[:<>|"\x00-\x1F]/.test(part) || /[. ]$/.test(part))) { return false; }
-  return path === root || path.startsWith(root + '/');
+  return windows
+    ? path.toLowerCase() === root.toLowerCase() || path.toLowerCase().startsWith(root.toLowerCase() + '/')
+    : path === root || path.startsWith(root + '/');
 }
 
 export function reviewPermissions(profile: PermissionProfile | undefined, workspace: string): PermissionReview | null {

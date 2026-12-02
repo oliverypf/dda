@@ -100,8 +100,14 @@ export const assembleMemoryContext = ({ memories = [], maxMemories = 16, maxChar
   if (!Array.isArray(memories) || maxMemories < 1 || maxChars < 1) {
     return { text: '', memoryCount: 0, chars: 0 };
   }
+  const isNoisyTerminalTombstone = (memory) => {
+    const key = typeof memory?.key === 'string' ? memory.key : '';
+    if (key.startsWith('pitfall:terminal:') && !/^pitfall:terminal:(?:EXTERNAL_EVIDENCE_MISSING|ROLE_BINDING_BLOCKED)\b/.test(key)) return true;
+    const stmt = typeof memory?.statement === 'string' ? memory.statement : '';
+    return /曾因\s+(?!(?:EXTERNAL_EVIDENCE_MISSING|ROLE_BINDING_BLOCKED)\b)[A-Z][A-Z0-9_]+\s+未完成/u.test(stmt);
+  };
   const active = memories
-    .filter((memory) => experienceTakesEffect(memory) && typeof memory.statement === 'string')
+    .filter((memory) => experienceTakesEffect(memory) && typeof memory.statement === 'string' && !isNoisyTerminalTombstone(memory))
     .slice(-Math.floor(maxMemories));
   if (!active.length) return { text: '', memoryCount: 0, chars: 0 };
   const skills = [];

@@ -30,6 +30,7 @@ test('runs a bounded OpenAI tool round through CONTROLLED executor approval', as
   const evolution = join(workspace, 'evolution.json');
   await writeFile(join(workspace, 'README.md'), '# fixture\n', 'utf8');
   let requestCount = 0;
+  let serverError;
   const server = createServer(async (request, response) => {
     const body = [];
     for await (const chunk of request) body.push(chunk);
@@ -49,10 +50,18 @@ test('runs a bounded OpenAI tool round through CONTROLLED executor approval', as
       ].join('\n\n') + '\n\n');
       return;
     }
-    assert.equal(payload.messages.at(-2).role, 'assistant');
-    assert.equal(payload.messages.at(-2).tool_calls[0].id, 'call_shell');
-    assert.equal(payload.messages.at(-1).role, 'tool');
-    assert.match(payload.messages.at(-1).content, /"stdout":"ok"/);
+    try {
+      const assistantToolCall = payload.messages.findLast((m) => m.role === 'assistant' && Array.isArray(m.tool_calls));
+      const toolResult = payload.messages.findLast((m) => m.role === 'tool');
+      assert.ok(assistantToolCall, 'expected assistant tool_call message');
+      assert.equal(assistantToolCall.tool_calls[0].id, 'call_shell');
+      assert.ok(toolResult, 'expected tool result message');
+      assert.match(toolResult.content, /"stdout":"ok"/);
+    } catch (err) {
+      serverError = err;
+      response.writeHead(500).end(String(err));
+      return;
+    }
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     response.end([
       `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '任务完成' }, finish_reason: null }] })}`,
@@ -60,7 +69,10 @@ test('runs a bounded OpenAI tool round through CONTROLLED executor approval', as
       'data: [DONE]'
     ].join('\n\n') + '\n\n');
   });
-  t.after(() => server.close());
+  t.after(() => {
+    server.closeAllConnections?.();
+    server.close();
+  });
   await listenOnFetchablePort(server);
   const address = server.address();
   const keyName = `DDA_TEST_CONTROLLED_KEY_${randomUUID().replaceAll('-', '')}`;
@@ -78,6 +90,7 @@ test('runs a bounded OpenAI tool round through CONTROLLED executor approval', as
     '--trajectory-store', trajectory,
     '--evolution-store', evolution
   ], { [keyName]: 'test-key' });
+  if (serverError) throw serverError;
   assert.equal(result.code, 0, `${result.stderr}\n${result.stdout}`);
   const payload = JSON.parse(result.stdout.trim());
   assert.equal(payload.ok, true);

@@ -59,7 +59,19 @@ export const SAFETY_ERROR_CODES = Object.freeze({
   NETWORK_SECRET_REJECTED: 'SAFETY_NETWORK_SECRET_REJECTED'
 });
 
-const DEFAULT_COMMANDS = Object.freeze(['node', 'node.exe', 'npm', 'npm.cmd', 'npx', 'npx.cmd', 'cargo', 'cargo.exe', 'rustc', 'rustc.exe', 'git', 'git.exe']);
+const DEFAULT_COMMANDS = Object.freeze([
+  'node', 'npm', 'npx', 'pnpm', 'yarn', 'bun', 'deno',
+  'cargo', 'rustc', 'rustup',
+  'git', 'gh',
+  'python', 'python3', 'py', 'pip', 'uv',
+  'go', 'dotnet', 'msbuild',
+  'cmake', 'make', 'ninja', 'gcc', 'g++', 'clang',
+  'java', 'javac', 'mvn', 'gradle',
+  'rg', 'fd', 'where', 'which',
+  'tsc', 'vitest', 'jest', 'pytest', 'eslint', 'prettier',
+  'tar', 'curl',
+  'pwsh', 'powershell', 'cmd', 'bash', 'sh'
+]);
 const SENSITIVE_PATH = /(^|[\\/])(?:\.env(?:\.[^\\/]+)?|credentials?(?:\.[^\\/]+)?|secrets?(?:\.[^\\/]+)?|tokens?(?:\.[^\\/]+)?|passwords?(?:\.[^\\/]+)?|private(?:\.[^\\/]+)?|id_rsa(?:\.[^\\/]+)?)(?:[\\/]|$)/i;
 const SECRET_OUTPUT = [
   /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|authorization|bearer)[ \t]*[=:][ \t]*)([^\s,;]+)/gi,
@@ -79,7 +91,7 @@ const digest = (value) => `sha256:${createHash('sha256').update(String(value), '
 const contractPath = (value) => value.split(sep).join('/');
 const inside = (root, candidate) => {
   const rel = relative(root, candidate);
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('..'));
+  return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../'));
 };
 const mappedRealpath = async (value) => preferMappedPath(await realpath(value));
 const isGitMetadataPath = (value) => value === '.git' || value.startsWith('.git/') || value.startsWith(`.git${sep}`);
@@ -125,7 +137,7 @@ const normalizeCapability = (value) => value === ACTIONS.SHELL ? CAPABILITIES.SH
 
 const normalizeStringList = (value, name, { allowWildcard = false } = {}) => {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > 64 || value.some((item) => typeof item !== 'string' || item.length < 1 || item.length > 256 || /[\u0000-\u001f\u007f]/u.test(item))) {
+  if (!Array.isArray(value) || value.length > 256 || value.some((item) => typeof item !== 'string' || item.length < 1 || item.length > 256 || /[\u0000-\u001f\u007f]/u.test(item))) {
     fail(SAFETY_ERROR_CODES.INVALID_OPTIONS, `${name} must be a list of short strings`);
   }
   if (!allowWildcard && value.some((item) => item === '*')) fail(SAFETY_ERROR_CODES.INVALID_OPTIONS, `${name} cannot contain wildcard`);
@@ -230,23 +242,82 @@ export const boundOutput = (value, { maxOutputBytes = MAX_BOUNDED_OUTPUT, maxOut
   return { text, truncated: true };
 };
 
-export const isPrivateNetworkAddress = (value) => {
-  const address = String(value ?? '').trim().toLowerCase();
-  if (!address) return false;
-  if (address === '::1' || address === '::') return true;
-  if (/^f[c-d][0-9a-f]{2}:/u.test(address) || /^fe[89ab][0-9a-f]:/u.test(address)) return true;
-  const mapped = address.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/u);
-  const ipv4 = mapped ? mapped[1] : address;
-  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/u.test(ipv4)) return false;
-  const [first, second] = ipv4.split('.').map(Number);
+const isPrivateIpv4 = (ipv4) => {
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/u.test(ipv4)) return null;
+  const octets = ipv4.split('.').map(Number);
+  if (octets.some((n) => n < 0 || n > 255)) return null;
+  const [first, second, third] = octets;
   return first === 0 || first === 10 || first === 127
     || (first === 100 && second >= 64 && second <= 127)
     || (first === 169 && second === 254)
     || (first === 172 && second >= 16 && second <= 31)
-    || (first === 192 && second === 0)
+    || (first === 192 && second === 0 && (third === 0 || third === 2))
     || (first === 192 && second === 168)
     || (first === 198 && (second === 18 || second === 19))
     || first >= 224;
+};
+
+const parseIpv6Groups = (address) => {
+  if (!address.includes(':')) return null;
+  const halves = address.split('::');
+  if (halves.length > 2) return null;
+  const parseSide = (side, allowIpv4Tail) => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const groups = [];
+    for (let index = 0; index < tokens.length; index += 1) {
+      const token = tokens[index];
+      if (!token) return null;
+      if (token.includes('.')) {
+        if (!allowIpv4Tail || index !== tokens.length - 1) return null;
+        if (!/^\d{1,3}(?:\.\d{1,3}){3}$/u.test(token)) return null;
+        const octets = token.split('.').map(Number);
+        if (octets.some((n) => n < 0 || n > 255)) return null;
+        groups.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/u.test(token)) return null;
+        groups.push(Number.parseInt(token, 16));
+      }
+    }
+    return groups;
+  };
+  const left = parseSide(halves[0], halves.length === 1);
+  if (!left) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const right = parseSide(halves[1], true);
+  if (!right) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...new Array(missing).fill(0), ...right];
+};
+
+export const isPrivateNetworkAddress = (value) => {
+  const raw = String(value ?? '').trim().toLowerCase();
+  if (!raw) return false;
+  const unbracketed = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  const zoneIndex = unbracketed.indexOf('%');
+  const address = zoneIndex === -1 ? unbracketed : unbracketed.slice(0, zoneIndex);
+  if (!address) return false;
+  const ipv4Result = isPrivateIpv4(address);
+  if (ipv4Result !== null) return ipv4Result;
+  const groups = parseIpv6Groups(address);
+  if (!groups) return false;
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+  const allZeroPrefix6 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0;
+  // Unspecified (::) or loopback (::1)
+  if (allZeroPrefix6 && g6 === 0 && (g7 === 0 || g7 === 1)) return true;
+  // ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
+  if ((g0 & 0xfe00) === 0xfc00) return true;
+  if ((g0 & 0xffc0) === 0xfe80) return true;
+  if ((g0 & 0xff00) === 0xff00) return true;
+  // IPv4-mapped (::ffff:a.b.c.d / ::ffff:g6:g7) or IPv4-compatible (::a.b.c.d)
+  const isIpv4Mapped = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff;
+  const isIpv4Compatible = allZeroPrefix6 && (g6 !== 0 || g7 > 1);
+  if (isIpv4Mapped || isIpv4Compatible) {
+    const embedded = `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`;
+    return isPrivateIpv4(embedded) === true;
+  }
+  return false;
 };
 
 const NETWORK_HOSTNAME = /^[a-z0-9._-]+$/u;

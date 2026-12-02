@@ -429,3 +429,39 @@ test('run-scoped AgentDecisionTrace loads only the target run without replaying 
   assert.equal(evaluatePrior.get(priorDecision.decisionId)?.status, 'COMMITTED');
 });
 
+test('linkOutcomes batches durable SQLite commits, persists once, and replays idempotently', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'hmcodex-decision-batch-outcomes-'));
+  const dbPath = join(directory, 'hmcodex.db');
+  const storagePath = join(directory, 'decision-trace.json');
+  const eventStore = createHarnessEventStore({ storagePath: dbPath });
+  const trace = new AgentDecisionTrace({ eventStore, storagePath });
+  const decisions = [];
+  for (let i = 0; i < 40; i += 1) {
+    const decision = await trace.propose(input({ runId: 'run-batch', stepId: `step-${i}` }));
+    await trace.commit(decision.decisionId);
+    decisions.push(decision);
+  }
+
+  const entries = decisions.map((decision, i) => ({
+    decisionId: decision.decisionId,
+    input: {
+      outcomeId: `outcome-batch-${i}`,
+      status: 'SUCCEEDED',
+      sourceType: 'coordinator',
+      sourceId: 'coordinator-batch',
+      executionEventIds: ['event-exec-1']
+    }
+  }));
+  const first = await trace.linkOutcomes(entries);
+  assert.equal(first.length, 40);
+
+  const duplicate = await trace.linkOutcomes(entries);
+  assert.deepEqual(duplicate, first);
+  assert.equal((await eventStore.verify()).ok, true);
+
+  const reopened = new AgentDecisionTrace({ eventStore: createHarnessEventStore({ storagePath: dbPath }) });
+  await reopened.load();
+  assert.equal(reopened.listOutcomes().length, 40);
+  assert.deepEqual(reopened.listOutcomes(), trace.listOutcomes());
+});
+

@@ -18,8 +18,8 @@ export function uniqueExcerptOffset(source, findText, offsetChars = 0) {
 }
 
 const inspections = new Set([
-  'workspace.read', 'workspace.list', 'workspace.focus',
-  'kernel.workspace_read', 'kernel.workspace_list', 'kernel.workspace_focus'
+  'workspace.read', 'workspace.read_many', 'workspace.list', 'workspace.focus', 'workspace.grep', 'workspace.find',
+  'kernel.workspace_read', 'kernel.workspace_list', 'kernel.workspace_focus', 'kernel.workspace_grep', 'kernel.workspace_find'
 ]);
 const writes = new Set(['file.patch', 'file.write']);
 

@@ -20,6 +20,33 @@ const failure = (decision, reasonCode) => decisionResult({
   source: 'rule'
 });
 
+const structuredFailure = (observation = {}) => {
+  const codes = [
+    observation.errorCode,
+    observation.gateReason,
+    observation.outcomeClass,
+    ...(Array.isArray(observation.failureCodes) ? observation.failureCodes : [])
+  ].filter((code) => typeof code === 'string' && code.trim())
+    .map((code) => code.trim().toUpperCase());
+  const classify = (code) => {
+    if (/TIMEOUT|TIMED_OUT|DEADLINE|ETIMEDOUT/u.test(code)) return failure('TIMEOUT', 'STRUCTURED_TIMEOUT');
+    if (/^(?:APPROVAL_|SAFETY_|LEASE_|CAPABILITY_|PERMISSION_|FORBIDDEN|ACCESS_DENIED|NOT_AUTHORIZED|TOOL_OUTSIDE_EXECUTION_SCOPE|WORKSPACE_SENSITIVE_PATH)/u.test(code)) {
+      return failure('PERMISSION', 'STRUCTURED_PERMISSION_OR_REJECTION');
+    }
+    if (/^(?:TEST_|ASSERTION|PYTEST|VITEST|JEST)/u.test(code)) return failure('TEST_FAILURE', 'STRUCTURED_TEST_FAILURE');
+    if (/^(?:ENVIRONMENT_|WORKSPACE_(?:NOT_FOUND|INVALID_PATH|PATH_|UNSUPPORTED_FILE)|ENOENT|NO_SUCH_FILE)/u.test(code)) {
+      return failure('ENVIRONMENT', 'STRUCTURED_ENVIRONMENT_FAILURE');
+    }
+    if (/^(?:DEPENDENCY_|MODULE_NOT_FOUND|PACKAGE_NOT_FOUND|NPM_ERR_CODE_ENOENT)/u.test(code)) {
+      return failure('DEPENDENCY', 'STRUCTURED_DEPENDENCY_FAILURE');
+    }
+    if (/^(?:TOOL_|KERNEL_)/u.test(code)) return failure('TOOL_ERROR', 'STRUCTURED_TOOL_FAILURE');
+    if (/^(?:CODE_|SYNTAX|TYPE|REFERENCE|COMPILE|BUILD|LINT)/u.test(code)) return failure('CODE_ERROR', 'STRUCTURED_CODE_FAILURE');
+    return undefined;
+  };
+  return codes.map(classify).find(Boolean);
+};
+
 export const deterministicFailureRouter = ({ action, observation } = {}) => {
   const source = textOf({ action, observation });
   const status = String(observation?.status ?? observation?.result ?? '').toUpperCase();
@@ -27,6 +54,8 @@ export const deterministicFailureRouter = ({ action, observation } = {}) => {
   const failed = observation?.ok === false || (Number.isFinite(Number(exitCode)) && Number(exitCode) !== 0)
     || ['FAIL', 'FAILED', 'ERROR', 'TIMEOUT', 'CANCELLED', 'UNKNOWN', 'UNCERTAIN'].includes(status);
   if (!failed) return failure('NONE', 'EXIT_CODE_ZERO_OR_VERIFIER_PASS');
+  const structured = structuredFailure(observation);
+  if (structured) return structured;
   const testContext = /test|pytest|vitest|jest|assertion|expected .* actual/u.test(source);
   if (testContext && hasAny(source, [/assertion/u, /test failure/u, /tests? failed/u, /expected .* actual/u, /pytest/u, /vitest/u, /jest/u, /test_failure/u])) {
     return failure('TEST_FAILURE', 'TEST_FAILURE_SIGNAL');
@@ -45,9 +74,6 @@ export const deterministicFailureRouter = ({ action, observation } = {}) => {
   }
   if (hasAny(source, [/tool_error/u, /tool error/u, /tool invocation/u, /invalid tool/u, /tool_not_allowed/u])) {
     return failure('TOOL_ERROR', 'TOOL_FAILURE_SIGNAL');
-  }
-  if (hasAny(source, [/assertion/u, /test failure/u, /tests? failed/u, /expected .* actual/u, /vitest/u, /jest/u, /pytest/u, /test_failure/u])) {
-    return failure('TEST_FAILURE', 'TEST_FAILURE_SIGNAL');
   }
   if (hasAny(source, [/syntaxerror/u, /typeerror/u, /referenceerror/u, /compile error/u, /build failed/u, /lint failed/u, /code_error/u])) {
     return failure('CODE_ERROR', 'CODE_FAILURE_SIGNAL');
@@ -70,6 +96,7 @@ const hasEvidenceType = (state, types) => state.evidence.some((item) => types.in
 
 export const deterministicEvidenceJudge = (state = {}) => {
   const requirements = Array.isArray(state.requirements) ? state.requirements : [];
+  if (requirements.length === 0) return evidence('MISSING_EXECUTION_EVIDENCE', 'REQUIREMENTS_MISSING');
   if (requirements.some((item) => item.status === 'contradicted')) {
     return evidence('CONFLICTING_EVIDENCE', 'REQUIRED_REQUIREMENT_CONTRADICTED');
   }
@@ -134,6 +161,10 @@ const stop = (decision, reasonCode, confidence = 1) => decisionResult({
 });
 
 export const deterministicStopJudge = (state = {}, failureDecision, evidenceDecision) => {
+  const requirements = Array.isArray(state.requirements) ? state.requirements : [];
+  if (state.observation?.status === 'PASS' && requirements.length === 0) {
+    return stop('NEED_MORE_EVIDENCE', 'REQUIREMENTS_MISSING');
+  }
   if (state.observation?.status === 'PASS' && state.requirements?.some((item) => item.status === 'contradicted')) {
     return stop('NEED_MORE_EVIDENCE', 'CONTRADICTED_REQUIREMENT_BLOCKS_STOP');
   }
@@ -146,7 +177,7 @@ export const deterministicStopJudge = (state = {}, failureDecision, evidenceDeci
   if (evidenceDecision?.decision && evidenceDecision.decision !== 'SUFFICIENT') {
     return stop('NEED_MORE_EVIDENCE', 'EVIDENCE_GAP_REMAINS');
   }
-  if (state.observation?.status === 'PASS' && (state.requirements ?? []).every((item) => item.status !== 'unknown')) {
+  if (state.observation?.status === 'PASS' && requirements.every((item) => item.status !== 'unknown')) {
     return stop('STOP_SUCCESS', 'HARD_SUCCESS_WITH_COMPLETE_REQUIREMENTS');
   }
   if (state.observation?.status === 'PASS') return stop('STOP_SUCCESS', 'VERIFIER_PASS');

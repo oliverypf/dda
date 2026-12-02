@@ -33,6 +33,10 @@ describe('conversation timeline visibility (live and history share one filter)',
     expect(mainSource).toContain('timelineItems.filter(isConversationTimelineItem)');
     expect(mainSource).toContain('lists.human.update(all.filter(isConversationTimelineItem))');
   });
+  it('hides routine lease.consumed rows from conversation timeline while keeping uncertain lease.failed notices', () => {
+    expect(mainSource).toContain("...(event.kind === 'lease.failed' ? { evidenceKind: 'conversation-notice' } : {})");
+    expect(mainSource).not.toContain("...(event.kind === 'lease.claimed' ? {} : { evidenceKind: 'conversation-notice' })");
+  });
 });
 
 describe('audit panels removed from the UI', () => {

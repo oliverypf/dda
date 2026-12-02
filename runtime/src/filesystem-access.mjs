@@ -4,7 +4,8 @@ import { preferMappedPath } from './platform/workspace-path.mjs';
 
 const MAX_PATH_CHARS = 512;
 const CONTROL_RE = /[\u0000-\u001f\u007f]/u;
-const SECRET_PATH = /(^|[\\/])(?:\.env(?:\.[^\\/]+)?|credentials?(?:\.[^\\/]+)?|secrets?(?:\.[^\\/]+)?|tokens?(?:\.[^\\/]+)?|passwords?(?:\.[^\\/]+)?|private(?:\.[^\\/]+)?|id_rsa(?:\.[^\\/]+)?)(?:[\\/]|$)/iu;
+const SECRET_PATH = /(^|[\\/])(?:\.env(?:\.[^\\/]+)?|\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.netrc|\.npmrc|\.pypirc|\.pgpass|\.git-credentials|credentials?(?:\.[^\\/]+)?|secrets?(?:\.[^\\/]+)?|tokens?(?:\.[^\\/]+)?|passwords?(?:\.[^\\/]+)?|private(?:\.[^\\/]+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.[^\\/]+)?)(?:[\\/]|$)/iu;
+const SECRET_PATH_EXTENSION = /\.(?:pem|key|p12|pfx|keystore|jks|asc|ppk)$/iu;
 const WINDOWS_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
 
 export class PathAccessError extends Error {
@@ -52,7 +53,7 @@ const rejectSpecialPath = (value) => {
   if (value.split(/[\\/]/u).some((part) => part.toLowerCase() === '.git')) {
     fail('SAFETY_WORKSPACE_GIT_METADATA');
   }
-  if (SECRET_PATH.test(value)) fail('SAFETY_WORKSPACE_SENSITIVE_PATH');
+  if (SECRET_PATH.test(value) || SECRET_PATH_EXTENSION.test(value)) fail('SAFETY_WORKSPACE_SENSITIVE_PATH');
 };
 
 const rejectLinkChain = async (candidate, lstatImpl) => {

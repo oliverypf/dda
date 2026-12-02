@@ -11,6 +11,6 @@ export const executorPlugin = (executor, name = 'executor-windows') => cordisPlu
 }, name);
 
 /** Register model-facing side-effect tools only after registry and executor injection. */
-export const executorToolsPlugin = ({ leaseProvider, onLeaseStarted, onLeaseConsumed, onLeaseFailed, networkAdapter, workspace, includeReadOnlyPatchTools } = {}) => cordisPlugin((ctx) => {
-  registerExecutorTools(ctx.toolRegistry, ctx.executor, { leaseProvider, onLeaseStarted, onLeaseConsumed, onLeaseFailed, networkAdapter, workspace, includeReadOnlyPatchTools });
+export const executorToolsPlugin = ({ leaseProvider, onLeaseStarted, onLeaseConsumed, onLeaseFailed, networkAdapter, workspace, includeReadOnlyPatchTools, webLookupCache, browserFallback } = {}) => cordisPlugin((ctx) => {
+  registerExecutorTools(ctx.toolRegistry, ctx.executor, { leaseProvider, onLeaseStarted, onLeaseConsumed, onLeaseFailed, networkAdapter, workspace, includeReadOnlyPatchTools, webLookupCache, browserFallback });
 }, 'executor-tools', ['toolRegistry', 'executor']);

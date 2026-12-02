@@ -4,7 +4,8 @@ import {
   clarificationFailureText,
   clarificationFromPayload,
   clarificationReply,
-  clarificationRunEnded
+  clarificationRunEnded,
+  isUnsafeClarificationOption
 } from './clarification';
 
 const escapeHtml = (value: string): string => value
@@ -75,7 +76,27 @@ describe('clarification requests', () => {
 
   it('names the failure when nobody answered', () => {
     expect(clarificationFailureText('CLARIFICATION_EXPIRED')).toContain('没有替你猜');
+    expect(clarificationFailureText('CLARIFICATION_OPTIONS_UNSAFE')).toContain('敏感信息');
     expect(clarificationFailureText('OTHER')).toBeUndefined();
+  });
+
+  it('drops unsafe secret-committing quick-select options while keeping safe exclusions', () => {
+    const question = '提交范围请定一个：要提交哪一份？';
+    expect(isUnsafeClarificationOption('提交工作区全部内容，含产物与 Cookies 拷贝', question)).toBe(true);
+    expect(isUnsafeClarificationOption('提交工作区全部源码变更，排除 Cookies/调试 json 并补 .gitignore', question)).toBe(false);
+    const request = clarificationFromPayload({
+      requestId: 'clarify-safe-1',
+      question,
+      options: [
+        { optionId: 'option-1', label: '提交工作区全部源码变更，排除 Cookies/调试 json 并补 .gitignore' },
+        { optionId: 'option-2', label: '提交工作区全部内容，含产物与 Cookies 拷贝' },
+        { optionId: 'option-3', label: '先都别提交' }
+      ]
+    });
+    expect(request?.options).toEqual([
+      { optionId: 'option-1', label: '提交工作区全部源码变更，排除 Cookies/调试 json 并补 .gitignore' },
+      { optionId: 'option-3', label: '先都别提交' }
+    ]);
   });
 
   it('closes the question once the run can no longer continue', () => {

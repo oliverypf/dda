@@ -48,3 +48,34 @@ export const sidebarProjectIdForCwd = (
   }
   return resolve.savedProjectId(path) ?? resolve.projectIdForPath(path);
 };
+
+export interface ResolveDefaultNewTaskProjectParams {
+  lastNewTaskProjectId: string;
+  lastProjectId: string;
+  savedProjectIds: ReadonlySet<string>;
+  isArchived: (id: string) => boolean;
+}
+
+/**
+ * Resolve which project a newly created task should bind to by default.
+ * Preserves an explicit "不选择项目" (`PROJECTLESS_ID`) choice across sessions
+ * and only falls back to `lastProjectId` during initial migration when no
+ * new-task preference has been recorded yet.
+ */
+export const resolveDefaultNewTaskProjectId = ({
+  lastNewTaskProjectId,
+  lastProjectId,
+  savedProjectIds,
+  isArchived,
+}: ResolveDefaultNewTaskProjectParams): string => {
+  if (lastNewTaskProjectId === PROJECTLESS_ID) return PROJECTLESS_ID;
+  if (lastNewTaskProjectId) {
+    return savedProjectIds.has(lastNewTaskProjectId) && !isArchived(lastNewTaskProjectId)
+      ? lastNewTaskProjectId
+      : PROJECTLESS_ID;
+  }
+  if (lastProjectId && savedProjectIds.has(lastProjectId) && !isArchived(lastProjectId)) {
+    return lastProjectId;
+  }
+  return PROJECTLESS_ID;
+};

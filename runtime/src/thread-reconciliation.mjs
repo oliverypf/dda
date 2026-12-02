@@ -1,7 +1,16 @@
 import { createThreadStore } from './thread-store.mjs';
 import { createTaskRunCoordinator } from './task-run-coordinator.mjs';
-import { defaultOwnerAlive } from './role-session-manager.mjs';
 import { readPersistentJsonFile, persistJsonFile } from './persistent-json-store.mjs';
+
+export const defaultOwnerAlive = (pid) => {
+  if (!Number.isInteger(pid) || pid < 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+};
 
 export async function reconcileInterruptedThreads({ threadPath, eventStore, roleSessions, ownerAlive = defaultOwnerAlive }) {
   if (!eventStore) return 0;
@@ -22,7 +31,7 @@ export async function reconcileInterruptedThreads({ threadPath, eventStore, role
     const current = records.get(candidate.id);
     if (!current) continue;
     const checkpoint = current.checkpoint?.runId === runId ? current.checkpoint : undefined;
-    const contexts = roleSessions.list(runId);
+    const contexts = typeof roleSessions?.list === 'function' ? roleSessions.list(runId) : [];
     // OWNER_PROCESS_LOST is recorded after an OS liveness check. It remains
     // valid if Windows subsequently reuses the PID for an unrelated process.
     const lost = checkpoint?.ownerPid ? !ownerAlive(checkpoint.ownerPid)

@@ -334,8 +334,64 @@ test('current-fact lookup switches search engines and reads another page before 
   assert.equal(requests.length, 4);
 });
 
+test('web.fetch extracts JSON-LD SPA metadata and run-scoped webLookupCache skips duplicate fetches without bypassing leases', async () => {
+  const networkTargets = [{ host: 'blog.example.com' }];
+  const monitor = new RuntimeSafetyMonitor({ mode: 'CONTROLLED', workspaceRoot: process.cwd(), networkTargets });
+  let fetchCount = 0;
+  let approvalGranted = true;
+  const adapter = new RestrictedNetworkAdapter({
+    monitor,
+    lookup: async () => [{ address: '93.184.216.34' }],
+    fetch: async (url) => {
+      fetchCount += 1;
+      if (url.endsWith('/spa-jsonld')) {
+        return new Response(`<html><head><title>Model Launch</title><script type="application/ld+json">${JSON.stringify({
+          headline: 'Introducing Example Model',
+          datePublished: '2026-11-18',
+          articleBody: 'Example Model supports 1M context window, multimodal input, and structured outputs across standard API tiers.'
+        })}</script></head><body><div id="app">Loading...</div></body></html>`);
+      }
+      return new Response('<html><body><div id="app">Loading...</div></body></html>');
+    }
+  });
+  const registry = new ToolRegistry({ allowSideEffects: true });
+  registerExecutorTools(registry, new RestrictedWindowsExecutor({ monitor }), {
+    networkAdapter: adapter,
+    webLookupCache: new Map(),
+    leaseProvider: createExplicitLeaseProvider({
+      monitor, capabilities: ['network.request'], networkTargets, requestApproval: async () => approvalGranted
+    })
+  });
+
+  const first = await registry.invoke('web.fetch', { url: 'https://blog.example.com/spa-jsonld' });
+  assert.equal(first.ok, true);
+  assert.match(first.text, /Introducing Example Model/u);
+  assert.match(first.text, /1M context window/u);
+
+  const second = await registry.invoke('web.fetch', { url: 'https://blog.example.com/spa-jsonld' });
+  assert.equal(second.ok, true);
+  assert.equal(fetchCount, 1);
+
+  const emptySpa = await registry.invoke('web.fetch', { url: 'https://blog.example.com/bare-spa' });
+  assert.equal(emptySpa.ok, false);
+  assert.equal(emptySpa.errorCode, 'WEB_PAGE_EMPTY');
+  assert.equal(fetchCount, 2);
+
+  const cachedEmpty = await registry.invoke('web.fetch', { url: 'https://blog.example.com/bare-spa' });
+  assert.equal(cachedEmpty.ok, false);
+  assert.equal(cachedEmpty.errorCode, 'WEB_PAGE_EMPTY');
+  assert.match(cachedEmpty.message, /cached from earlier in this run/u);
+  assert.equal(fetchCount, 2);
+
+  approvalGranted = false;
+  await assert.rejects(
+    registry.invoke('web.fetch', { url: 'https://blog.example.com/spa-jsonld' }),
+    /SAFETY_LEASE_REQUIRED/u
+  );
+});
+
 for (const scenario of [
-  { mode: 'CONTROLLED', mutate: false, checkpoints: 1 },
+  { mode: 'CONTROLLED', mutate: false, checkpoints: 0 },
   { mode: 'CONTROLLED', mutate: true, checkpoints: 0 }
 ]) {
   test(`inspection harness is advisory and mode-aware (${scenario.mode}, mutation=${scenario.mutate})`, async t => {
@@ -628,7 +684,7 @@ test('repeated workspace requests without new evidence conclude the turn instead
 });
 
 test('stops at the configured tool-round cap instead of allowing an unbounded loop', async () => {
-  // 生产默认不限轮数；此用例显式设置上限来验证熔断行为本身。
+  // 此用例显式设置较低上限来验证熔断行为本身。
   process.env.DDA_MAX_TOOL_ROUNDS = '4';
   const registry = new ToolRegistry();
   registry.register({
@@ -1127,4 +1183,63 @@ test('long bound workflows preserve authenticated prerequisite findings in the e
   await root.taskRunner.run({ prompt: 'Report the evidence', workspace,
     workflowInstructions: 'Method. '.repeat(900) + 'last-skill-instruction',
     historyContext: 'Evidence from prerequisite reads: dependency-marker-712' });
+});
+
+test('informs the model when running in an isolated worktree behind a dirty primary checkout', async t => {
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'workspace.list',
+    description: 'List files.',
+    readOnly: true,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: () => ({ path: '', entries: [] })
+  });
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+  const captured = [];
+  const deferredWorkspace = {
+    granted: false,
+    deferred: true,
+    entries: [],
+    sections: [],
+    snapshotDigest: 'sha256:deferred'
+  };
+  await root.plugin(cordisPlugin(ctx => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages }) {
+      captured.push(JSON.stringify(messages));
+      if (captured.length === 1) {
+        yield { type: 'tool-call', id: 'list-1', name: 'workspace.list', arguments: '{}' };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', text: 'Noted worktree state.' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'worktree-notice-fixture'));
+  await root.plugin(taskRunnerPlugin);
+  await root.taskRunner.run({
+    prompt: 'Inspect the workspace.',
+    workspace: deferredWorkspace,
+    onToolCall: async () => {
+      Object.assign(deferredWorkspace, {
+        granted: true,
+        deferred: false,
+        rootLabel: 'wt',
+        worktree: {
+          branch: 'dda/session-2',
+          primary: 'C:\\repo',
+          baseCommit: '1234567890abcdef',
+          primaryDirtyCount: 4
+        }
+      });
+      return { allow: true };
+    }
+  });
+  assert.equal(captured.length, 2);
+  assert.match(captured[1], /HOST_WORKTREE_NOTICE:/u);
+  assert.match(captured[1], /4 uncommitted change\(s\)/u);
+  assert.match(captured[1], /1234567/u);
 });

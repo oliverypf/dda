@@ -72,6 +72,9 @@ struct RuntimeTaskSlot {
     /// Directory this task is executing in. Set before the process starts so a
     /// second launch can see that the checkout is already taken.
     workspace_root: Option<PathBuf>,
+    /// True when the task only inspects the workspace and should not force a
+    /// concurrent task into a separate git worktree.
+    read_only_workspace: bool,
     /// Present only when this task was moved to a linked git worktree.
     worktree: Option<TaskWorktree>,
 }
@@ -157,6 +160,9 @@ struct ModelConfig {
     session_header: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     custom_instructions: Option<String>,
+    /// JEV decision-plane settings, including its HTTP 429 fallback route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision: Option<Value>,
     /// 连续验证配置（runtime model-config.mjs 的 verifier 段）。保持原样双向透传，
     /// 具体取值由 runtime 侧 normalizeContinuousVerifierConfig 校验。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -340,6 +346,7 @@ fn default_model_config() -> ModelConfig {
         api_key_env: "OPENCODE_GO_API_KEY".to_string(),
         session_header: Some("x-opencode-session".to_string()),
         custom_instructions: None,
+        decision: None,
         verifier: None,
         model_context_limits: None,
     }
@@ -471,6 +478,11 @@ fn validate_model_config(mut config: ModelConfig) -> Result<ModelConfig, String>
         }
         None => None,
     };
+    if let Some(decision) = &config.decision {
+        if !decision.is_object() {
+            return Err("Jev 决策配置必须是对象".to_string());
+        }
+    }
     if let Some(header) = &config.session_header {
         if !header
             .bytes()
@@ -604,21 +616,48 @@ fn redact_catalog_message(message: &str) -> String {
 }
 
 fn wait_child_output(mut child: std::process::Child, timeout: Duration) -> Result<std::process::Output, String> {
+    const MAX_STDOUT_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_STDERR_BYTES: u64 = 1024 * 1024;
+    let stdout_reader = child.stdout.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(MAX_STDOUT_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.take(MAX_STDERR_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let join_buf = |handle: Option<std::thread::JoinHandle<Vec<u8>>>| -> Vec<u8> {
+        handle.and_then(|h| h.join().ok()).unwrap_or_default()
+    };
     let started = Instant::now();
     loop {
         if started.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = join_buf(stdout_reader);
+            let _ = join_buf(stderr_reader);
             return Err("获取可用模型超时。".to_string());
         }
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|_| "模型目录命令失败。".to_string());
+            Ok(Some(status)) => {
+                let stdout = join_buf(stdout_reader);
+                let stderr = join_buf(stderr_reader);
+                return Ok(std::process::Output { status, stdout, stderr });
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(40)),
-            Err(_) => return Err("模型目录命令失败。".to_string()),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = join_buf(stdout_reader);
+                let _ = join_buf(stderr_reader);
+                return Err("模型目录命令失败。".to_string());
+            }
         }
     }
 }
@@ -747,6 +786,7 @@ fn persist_model_config(config_path: &Path, config: &ModelConfig) -> Result<(), 
         "apiKeyEnv",
         "sessionHeader",
         "customInstructions",
+        "decision",
         "verifier",
         "modelContextLimits",
     ] {
@@ -811,8 +851,11 @@ fn append_desktop_log(message: &str) {
     append_desktop_log_at("ERROR", message);
 }
 
+static DESKTOP_LOG_LOCK: Mutex<()> = Mutex::new(());
+
 fn append_desktop_log_at(level: &str, message: &str) {
     const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+    let Ok(_guard) = DESKTOP_LOG_LOCK.lock() else { return };
     let Some(dir) = desktop_log_dir() else { return };
     if fs::create_dir_all(&dir).is_err() {
         return;
@@ -1155,6 +1198,7 @@ fn reserve_runtime_launch(state: &AppState, session_id: Option<&str>) -> Result<
             job_handle: None,
             order,
             workspace_root: None,
+            read_only_workspace: false,
             worktree: None,
         },
     );
@@ -1202,9 +1246,17 @@ fn release_task_worktree(worktree: Option<TaskWorktree>) {
     }
 }
 
-/// The first live task keeps `requested`. A later task for that same directory
-/// gets a linked worktree so the two do not share one workspace lease.
-fn claim_task_workspace(state: &AppState, session_id: &str, requested: &Path) -> Result<PathBuf, String> {
+/// The first live mutating task keeps `requested`. Read-only tasks and explicit
+/// primary-checkout git tasks (`prefer_primary`) share `requested` directly
+/// without spinning up an isolated worktree; concurrent mutating tasks get a
+/// linked worktree so they do not share one workspace write lease.
+fn claim_task_workspace(
+    state: &AppState,
+    session_id: &str,
+    requested: &Path,
+    prefer_primary: bool,
+    read_only: bool,
+) -> Result<PathBuf, String> {
     let requested = requested.canonicalize()
         .map_err(|error| format!("无法解析工作区路径: {error}"))?;
     let needs_worktree = {
@@ -1215,17 +1267,26 @@ fn claim_task_workspace(state: &AppState, session_id: &str, requested: &Path) ->
         if !slots.contains_key(session_id) || slots.get(session_id).is_some_and(|slot| slot.cancel_requested) {
             return Err("Cordis runtime 已在启动前取消".to_string());
         }
-        let occupied: Vec<PathBuf> = slots.values()
-            .filter(|other| other.session_id != session_id && !other.cancel_requested)
-            .filter_map(|other| other.workspace_root.clone())
-            .collect();
-        if directory_is_occupied(&requested, &occupied) {
-            true
-        } else if let Some(slot) = slots.get_mut(session_id) {
-            slot.workspace_root = Some(requested.clone());
+        if prefer_primary {
+            if let Some(slot) = slots.get_mut(session_id) {
+                slot.workspace_root = Some(requested.clone());
+                slot.read_only_workspace = read_only;
+            }
             false
         } else {
-            return Err("Cordis runtime 已在启动前取消".to_string());
+            let occupied: Vec<PathBuf> = slots.values()
+                .filter(|other| other.session_id != session_id && !other.cancel_requested && !other.read_only_workspace)
+                .filter_map(|other| other.workspace_root.clone())
+                .collect();
+            if directory_is_occupied(&requested, &occupied) {
+                true
+            } else if let Some(slot) = slots.get_mut(session_id) {
+                slot.workspace_root = Some(requested.clone());
+                slot.read_only_workspace = false;
+                false
+            } else {
+                return Err("Cordis runtime 已在启动前取消".to_string());
+            }
         }
     };
     if !needs_worktree {
@@ -1255,14 +1316,14 @@ fn claim_task_workspace(state: &AppState, session_id: &str, requested: &Path) ->
     Ok(path)
 }
 
-fn task_worktree_branch(state: &AppState, session_id: &str) -> Option<String> {
+fn task_worktree_info(state: &AppState, session_id: &str) -> Option<TaskWorktree> {
     let Ok(_state_guard) = state.runtime_state_lock.lock() else {
         return None;
     };
     let Ok(slots) = state.runtime_slots.lock() else {
         return None;
     };
-    slots.get(session_id).and_then(|slot| slot.worktree.as_ref().map(|worktree| worktree.branch.clone()))
+    slots.get(session_id).and_then(|slot| slot.worktree.clone())
 }
 
 #[tauri::command]
@@ -2204,6 +2265,7 @@ async fn run_model_task(
     model: Option<String>,
     thread_id: Option<String>,
     resume: Option<bool>,
+    verification_only: Option<bool>,
     max_tool_rounds: Option<u32>,
     max_tokens: Option<u32>,
     max_cost: Option<f64>,
@@ -2246,6 +2308,7 @@ async fn run_model_task(
             model,
             thread_id,
             resume,
+            verification_only,
             max_tool_rounds,
             max_tokens,
             max_cost,
@@ -2307,23 +2370,36 @@ fn slot_cancel_requested(state: &AppState, session_id: &str) -> Result<bool, Str
     Ok(slots.get(session_id).map_or(true, |slot| slot.cancel_requested))
 }
 
-fn prepare_project_workspace(app: &AppHandle, state: &AppState, session_id: &str, root: &Path) -> Result<PathBuf, String> {
+fn prepare_project_workspace(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: &str,
+    root: &Path,
+    prefer_primary: bool,
+    read_only: bool,
+) -> Result<PathBuf, String> {
     let requested = if root.as_os_str().is_empty() {
         ensure_default_workspace(app, state)?
     } else {
         normalize_existing_dir(root.to_path_buf()).map_err(|error| error.to_string())?
     };
     if !requested.is_dir() { return Err("工作区路径不是目录".to_string()); }
-    let root = claim_task_workspace(state, session_id, &requested)?;
-    if let Some(branch) = task_worktree_branch(state, session_id) {
+    let root = claim_task_workspace(state, session_id, &requested, prefer_primary, read_only)?;
+    if let Some(wt) = task_worktree_info(state, session_id) {
         append_desktop_log(&format!(
-            "task worktree session={session_id} path={} branch={branch}",
-            root.display()
+            "task worktree session={session_id} path={} branch={} primary={} primary_dirty_count={}",
+            root.display(),
+            wt.branch,
+            wt.primary.display(),
+            wt.primary_dirty_count
         ));
         let _ = app.emit("task-worktree", serde_json::json!({
             "clientSessionId": session_id,
             "path": root.display().to_string(),
-            "branch": branch,
+            "branch": wt.branch,
+            "primary": wt.primary.display().to_string(),
+            "baseCommit": wt.base_commit,
+            "primaryDirtyCount": wt.primary_dirty_count,
         }));
     }
     Ok(root)
@@ -2339,6 +2415,7 @@ fn run_model_task_blocking(
     model: Option<String>,
     thread_id: Option<String>,
     resume: Option<bool>,
+    verification_only: Option<bool>,
     max_tool_rounds: Option<u32>,
     max_tokens: Option<u32>,
     max_cost: Option<f64>,
@@ -2411,7 +2488,6 @@ fn run_model_task_blocking(
         return Err("EXECUTION_MODE_INVALID".to_string());
     }
     command.arg("--execution-mode").arg(&execution_mode);
-    command.arg("--agent-mode").arg("multi");
     command.arg("--events").arg("stdout");
     command.arg("--session-id").arg(&session_id);
     if let Some(capabilities) = lease_capabilities {
@@ -2448,6 +2524,12 @@ fn run_model_task_blocking(
             return Err("恢复任务必须指定 Thread".to_string());
         }
         command.arg("--resume");
+    }
+    if verification_only == Some(true) {
+        if resume != Some(true) || !has_thread_id {
+            return Err("仅重试验证必须基于可恢复 Thread".to_string());
+        }
+        command.arg("--verification-only");
     }
     if let Some(value) = max_tool_rounds {
         if !(1..=64).contains(&value) { return Err("工具轮数上限必须在 1 到 64 之间".to_string()); }
@@ -2575,6 +2657,7 @@ fn run_model_task_blocking(
     });
     let mut stdout_text = String::new();
     let mut stdout_error = None;
+    let mut last_phase: Option<String> = None;
     let mut claimed_workspace: Option<PathBuf> = None;
     let mut terminal_seen_at: Option<Instant> = None;
     let mut last_watchdog_tick = spawn_instant;
@@ -2606,15 +2689,27 @@ fn run_model_task_blocking(
                 if line.contains("workspace.claim_requested") {
                     if let Ok(event) = serde_json::from_str::<Value>(&line) {
                         if event["type"] == "runtime_event" && event["kind"] == "workspace.claim_requested" {
+                            let prefer_primary = event["payload"]["preferPrimary"].as_bool().unwrap_or(false);
+                            let read_only = event["payload"]["readOnly"].as_bool().unwrap_or(false);
                             // Resolve only the parent-owned launch directory, once per task slot.
                             let result = match &claimed_workspace {
                                 Some(path) => Ok(path.clone()),
-                                None => prepare_project_workspace(&app, &state, &session_id, &root),
+                                None => prepare_project_workspace(&app, &state, &session_id, &root, prefer_primary, read_only),
                             };
                             if let Ok(path) = &result { claimed_workspace = Some(path.clone()); }
+                            let worktree_json = if result.is_ok() {
+                                task_worktree_info(&state, &session_id).map(|wt| serde_json::json!({
+                                    "branch": wt.branch,
+                                    "primary": wt.primary.display().to_string(),
+                                    "baseCommit": wt.base_commit,
+                                    "primaryDirtyCount": wt.primary_dirty_count,
+                                }))
+                            } else {
+                                None
+                            };
                             let reply = serde_json::json!({
                                 "type": "workspace.claim_result", "requestId": event["payload"]["requestId"],
-                                "path": result.as_ref().ok(), "error": result.as_ref().err()
+                                "path": result.as_ref().ok(), "worktree": worktree_json, "error": result.as_ref().err()
                             });
                             if let Ok(mut slots) = state.runtime_slots.lock() {
                                 if let Some(input) = slots.get_mut(&session_id)
@@ -2626,8 +2721,11 @@ fn run_model_task_blocking(
                     }
                 }
                 handle_runtime_stdout_line(&app, &state, &session_id, pid, &line, &mut stdout_text);
-                if runtime_last_phase(&stdout_text).is_some_and(|phase| {
-                    matches!(phase.as_str(), "run.state_changed:SUCCEEDED" | "run.state_changed:FAILED" | "run.state_changed:CANCELLED")
+                if let Some(phase) = runtime_line_phase(&line) {
+                    last_phase = Some(phase);
+                }
+                if last_phase.as_deref().is_some_and(|phase| {
+                    matches!(phase, "run.state_changed:SUCCEEDED" | "run.state_changed:FAILED" | "run.state_changed:CANCELLED")
                 }) {
                     terminal_seen_at.get_or_insert_with(Instant::now);
                 }
@@ -2649,7 +2747,6 @@ fn run_model_task_blocking(
                     last_heartbeat_at,
                     process_heartbeat_seen,
                     last_process_heartbeat_at,
-                    watchdog_job,
                 ) = {
                     let Ok(slots) = state.runtime_slots.lock() else {
                         continue;
@@ -2662,10 +2759,9 @@ fn run_model_task_blocking(
                             slot.last_heartbeat_at,
                             slot.process_heartbeat_seen,
                             slot.last_process_heartbeat_at,
-                            slot.job_handle,
                         )
                     } else {
-                        (false, false, None, None, false, None, None)
+                        (false, false, None, None, false, None)
                     }
                 };
                 if !slot_active {
@@ -2696,7 +2792,7 @@ fn run_model_task_blocking(
                             error
                         }
                         None => {
-                            let phase = runtime_last_phase(&stdout_text).unwrap_or_else(|| "未收到首个心跳".to_string());
+                            let phase = last_phase.clone().unwrap_or_else(|| "未收到首个心跳".to_string());
                             if terminal_for_ms.is_some() {
                                 append_desktop_log(&format!(
                                     "runtime 任务结束后心跳停止，监督器终止进程 pid={pid} phase={phase}"
@@ -2716,10 +2812,11 @@ fn run_model_task_blocking(
                         }
                     };
                     stdout_error = Some(message);
+                    let mut watchdog_job: Option<usize> = None;
                     if let Ok(_state_guard) = state.runtime_state_lock.lock() {
                         if let Ok(mut slots) = state.runtime_slots.lock() {
-                            if let Some(slot) = slots.get_mut(&session_id) {
-                                slot.job_handle = None;
+                            if let Some(slot) = slots.get_mut(&session_id).filter(|s| s.pid == Some(pid)) {
+                                watchdog_job = slot.job_handle.take();
                             }
                         }
                     }
@@ -3399,7 +3496,12 @@ fn load_desktop_settings() -> Result<DesktopSettings, String> {
     load_desktop_settings_from(&desktop_settings_path_in(&root))
 }
 
+static DESKTOP_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+
 fn persist_desktop_settings_at(path: &Path, settings: &DesktopSettings) -> Result<(), String> {
+    let _guard = DESKTOP_SETTINGS_LOCK
+        .lock()
+        .map_err(|_| "桌面设置锁不可用".to_string())?;
     let parent = path
         .parent()
         .ok_or_else(|| "桌面设置路径无效".to_string())?;
@@ -3420,9 +3522,17 @@ fn persist_desktop_settings_at(path: &Path, settings: &DesktopSettings) -> Resul
     );
     let body = serde_json::to_vec_pretty(&document)
         .map_err(|error| format!("序列化桌面设置失败: {error}"))?;
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, body).map_err(|error| format!("写入桌面设置失败: {error}"))?;
-    fs::rename(&temporary, path).map_err(|error| format!("保存桌面设置失败: {error}"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("创建桌面设置临时文件失败: {error}"))?;
+    tmp.write_all(&body)
+        .map_err(|error| format!("写入桌面设置失败: {error}"))?;
+    tmp.flush()
+        .map_err(|error| format!("刷新桌面设置失败: {error}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|error| format!("同步桌面设置失败: {error}"))?;
+    tmp.persist(path)
+        .map_err(|error| format!("保存桌面设置失败: {}", error.error))?;
     Ok(())
 }
 
@@ -3468,37 +3578,19 @@ fn save_desktop_settings(experimental_code_cells: bool) -> Result<DesktopSetting
 /// three variables. `DDA_PLATFORM` is always set and never removed.
 /// `DDA_RESIDENT_KERNEL` is set only on the session-keep path.
 fn plan_desktop_spawn_env(
-    experimental_code_cells: bool,
-    mode: DesktopSpawnMode,
-    local_app_data: Option<&Path>,
+    _experimental_code_cells: bool,
+    _mode: DesktopSpawnMode,
+    _local_app_data: Option<&Path>,
 ) -> DesktopSpawnEnvPlan {
-    let mut set = vec![("DDA_PLATFORM".to_string(), "windows-desktop".to_string())];
-    let mut remove = vec!["DDA_KERNEL_SANDBOX".to_string()];
-    if experimental_code_cells && mode == DesktopSpawnMode::SessionKeep {
-        for key in CELLS_ENV_KEYS {
-            set.push((key.to_string(), "1".to_string()));
-        }
-    } else if !experimental_code_cells {
-        for key in CELLS_ENV_KEYS {
-            remove.push(key.to_string());
-        }
-    }
-    if mode == DesktopSpawnMode::SessionKeep {
-        set.push(("DDA_RESIDENT_KERNEL".to_string(), "1".to_string()));
-    }
-    if let Some(root) = local_app_data {
-        set.push((
-            "DDA_KERNEL_EFFECT_JOURNAL".to_string(),
-            windows_desktop_journal_path(root, "kernel-effect-journal.json")
-                .display()
-                .to_string(),
-        ));
-        set.push((
-            "DDA_KERNEL_SESSION_STORE".to_string(),
-            windows_desktop_journal_path(root, "kernel-session.json")
-                .display()
-                .to_string(),
-        ));
+    let set = vec![("DDA_PLATFORM".to_string(), "windows-desktop".to_string())];
+    let mut remove = vec![
+        "DDA_KERNEL_SANDBOX".to_string(),
+        "DDA_RESIDENT_KERNEL".to_string(),
+        "DDA_KERNEL_EFFECT_JOURNAL".to_string(),
+        "DDA_KERNEL_SESSION_STORE".to_string(),
+    ];
+    for key in CELLS_ENV_KEYS {
+        remove.push(key.to_string());
     }
     DesktopSpawnEnvPlan { set, remove }
 }
@@ -3751,19 +3843,39 @@ fn add_runtime_env_proxy_arg(command: &mut Command, node_version: Option<&str>) 
     }
 }
 
+static NODE_VERSION_CACHE: OnceLock<Mutex<HashMap<std::ffi::OsString, String>>> = OnceLock::new();
+
+fn cached_node_version(program: &std::ffi::OsStr) -> Option<String> {
+    let cache = NODE_VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(version) = guard.get(program) {
+            return Some(version.clone());
+        }
+    }
+    let mut version_command = Command::new(program);
+    version_command.arg("--version");
+    #[cfg(windows)]
+    version_command.creation_flags(CREATE_NO_WINDOW);
+    let node_version = version_command
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok());
+    if let Some(ref version) = node_version {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(program.to_os_string(), version.clone());
+        }
+    }
+    node_version
+}
+
 fn runtime_command_for(
     runtime: &Path,
     resource_dir: Option<&Path>,
     mode: DesktopSpawnMode,
 ) -> Command {
     let program = resolve_node_program(std::env::var_os("DDA_NODE").as_deref(), resource_dir);
-    let mut version_command = Command::new(&program);
-    version_command.arg("--version");
-    #[cfg(windows)]
-    version_command.creation_flags(CREATE_NO_WINDOW);
-    let node_version = version_command.output().ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok());
+    let node_version = cached_node_version(program.as_os_str());
     let mut command = Command::new(program);
     add_runtime_env_proxy_arg(&mut command, node_version.as_deref());
     #[cfg(windows)]
@@ -3917,21 +4029,28 @@ fn terminal_stdout_error(stdout_text: &str) -> Option<String> {
     None
 }
 
+fn runtime_line_phase(line: &str) -> Option<String> {
+    let Ok(value) = serde_json::from_str::<Value>(line.trim()) else { return None };
+    if value.get("type").and_then(Value::as_str) != Some("runtime_event") { return None }
+    let kind = value.get("kind").and_then(Value::as_str);
+    let payload = value.get("payload");
+    if kind == Some("runtime.phase") {
+        if let Some(phase) = payload.and_then(|item| item.get("phase")).and_then(Value::as_str) {
+            return Some(phase.to_string());
+        }
+    }
+    if kind == Some("run.state_changed") {
+        if let Some(state) = payload.and_then(|item| item.get("to")).and_then(Value::as_str) {
+            return Some(format!("run.state_changed:{state}"));
+        }
+    }
+    None
+}
+
 fn runtime_last_phase(stdout_text: &str) -> Option<String> {
     for line in stdout_text.lines().rev() {
-        let Ok(value) = serde_json::from_str::<Value>(line.trim()) else { continue };
-        if value.get("type").and_then(Value::as_str) != Some("runtime_event") { continue }
-        let kind = value.get("kind").and_then(Value::as_str);
-        let payload = value.get("payload");
-        if kind == Some("runtime.phase") {
-            if let Some(phase) = payload.and_then(|item| item.get("phase")).and_then(Value::as_str) {
-                return Some(phase.to_string());
-            }
-        }
-        if kind == Some("run.state_changed") {
-            if let Some(state) = payload.and_then(|item| item.get("to")).and_then(Value::as_str) {
-                return Some(format!("run.state_changed:{state}"));
-            }
+        if let Some(phase) = runtime_line_phase(line) {
+            return Some(phase);
         }
     }
     None
@@ -4704,6 +4823,13 @@ mod tests {
                 "repetitions": 3,
                 "maxComparisons": 8,
                 "passThreshold": 0.95
+            },
+            "decision": {
+                "fallback": {
+                    "enabled": true,
+                    "model": "gemini-decision-1",
+                    "apiKeyEnv": "OPENCODE_GO_API_KEY"
+                }
             }
         }))
         .unwrap();
@@ -4716,6 +4842,8 @@ mod tests {
         assert!(serialized.get("baseUrl").is_none());
         assert_eq!(serialized["verifier"]["repetitions"], 3);
         assert_eq!(serialized["verifier"]["criteria"][0], "只输出结论");
+        assert_eq!(serialized["decision"]["fallback"]["model"], "gemini-decision-1");
+        assert_eq!(serialized["decision"]["fallback"]["apiKeyEnv"], "OPENCODE_GO_API_KEY");
         // 未配置时必须整体省略，避免写出空对象覆盖 runtime 默认值。
         let bare: ModelConfig = serde_json::from_value(serde_json::json!({
             "schemaVersion": "1.0",
@@ -4753,12 +4881,19 @@ mod tests {
         .unwrap();
         let mut config = default_model_config();
         config.model = "first-model".to_string();
+        config.decision = Some(serde_json::json!({
+            "fallback": {
+                "enabled": true,
+                "model": "gemini-decision-1"
+            }
+        }));
         persist_model_config(&path, &config).unwrap();
         config.model = "second-model".to_string();
         persist_model_config(&path, &config).unwrap();
 
         let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["model"], "second-model");
+        assert_eq!(saved["decision"]["fallback"]["model"], "gemini-decision-1");
         assert_eq!(saved["models"][0]["modelId"], "backup");
         assert_eq!(saved["roleBindings"]["executor"], "backup");
         assert!(saved.get("verifier").is_none());
@@ -5260,45 +5395,15 @@ mod tests {
     #[test]
     fn desktop_spawn_env_owns_platform_cells_and_resident_separately() {
         let root = PathBuf::from(r"C:\Users\tester\AppData\Local");
-        let off = plan_desktop_spawn_env(false, DesktopSpawnMode::PerInvoke, Some(&root));
-        assert!(off.set.iter().any(|(key, value)| key == "DDA_PLATFORM" && value == "windows-desktop"));
-        assert!(off.remove.iter().any(|key| key == "DDA_KERNEL_SANDBOX"));
+        let plan = plan_desktop_spawn_env(false, DesktopSpawnMode::SessionKeep, Some(&root));
+        assert!(plan.set.iter().any(|(key, value)| key == "DDA_PLATFORM" && value == "windows-desktop"));
+        assert!(plan.remove.iter().any(|key| key == "DDA_KERNEL_SANDBOX"));
+        assert!(plan.remove.iter().any(|key| key == "DDA_RESIDENT_KERNEL"));
         for key in CELLS_ENV_KEYS {
-            assert!(off.remove.iter().any(|item| item == key), "{key} removed when toggle is off");
-            assert!(off.set.iter().all(|(name, _)| name != key));
+            assert!(plan.remove.iter().any(|item| item == key), "{key} removed");
+            assert!(plan.set.iter().all(|(name, _)| name != key));
         }
-        assert!(off.set.iter().all(|(key, _)| key != "DDA_RESIDENT_KERNEL"));
-        assert!(off.remove.iter().all(|key| key != "DDA_PLATFORM"));
-        assert!(off.remove.iter().all(|key| key != "DDA_RESIDENT_KERNEL"));
-        let journal = off.set.iter().find(|(key, _)| key == "DDA_KERNEL_EFFECT_JOURNAL").unwrap();
-        let session = off.set.iter().find(|(key, _)| key == "DDA_KERNEL_SESSION_STORE").unwrap();
-        assert!(journal.1.replace('/', "\\").ends_with(r"hmCodex\journal\windows-desktop\kernel-effect-journal.json"));
-        assert!(session.1.replace('/', "\\").ends_with(r"hmCodex\journal\windows-desktop\kernel-session.json"));
-        assert!(!journal.1.replace('/', "\\").ends_with(r"hmCodex\kernel-effect-journal.json"));
-
-        let per_invoke_on = plan_desktop_spawn_env(true, DesktopSpawnMode::PerInvoke, Some(&root));
-        for key in CELLS_ENV_KEYS {
-            assert!(per_invoke_on.set.iter().all(|(name, _)| name != key));
-            assert!(per_invoke_on.remove.iter().all(|name| name != key));
-        }
-        assert!(per_invoke_on.set.iter().all(|(key, _)| key != "DDA_RESIDENT_KERNEL"));
-        assert!(per_invoke_on.remove.iter().all(|key| key != "DDA_PLATFORM"));
-
-        let session_keep = plan_desktop_spawn_env(true, DesktopSpawnMode::SessionKeep, Some(&root));
-        for key in CELLS_ENV_KEYS {
-            assert!(session_keep.set.iter().any(|(name, value)| name == key && value == "1"));
-            assert!(session_keep.remove.iter().all(|name| name != key));
-        }
-        assert!(session_keep.set.iter().any(|(key, value)| key == "DDA_RESIDENT_KERNEL" && value == "1"));
-        assert!(session_keep.remove.iter().any(|key| key == "DDA_KERNEL_SANDBOX"));
-        assert!(session_keep.remove.iter().all(|key| key != "DDA_PLATFORM"));
-
-        let session_keep_off = plan_desktop_spawn_env(false, DesktopSpawnMode::SessionKeep, None);
-        assert!(session_keep_off.set.iter().any(|(key, value)| key == "DDA_RESIDENT_KERNEL" && value == "1"));
-        for key in CELLS_ENV_KEYS {
-            assert!(session_keep_off.remove.iter().any(|name| name == key));
-        }
-        assert!(session_keep_off.set.iter().all(|(key, _)| key != "DDA_KERNEL_EFFECT_JOURNAL"));
+        assert!(plan.set.iter().all(|(key, _)| key != "DDA_RESIDENT_KERNEL"));
         assert_eq!(TASK_RUNTIME_SPAWN_MODE, DesktopSpawnMode::SessionKeep);
     }
 
@@ -5310,22 +5415,15 @@ mod tests {
             TASK_RUNTIME_SPAWN_MODE,
         );
         let health = runtime_command(Path::new("index.mjs"), None);
-        let resident = |command: &Command, key: &str| {
+        let env_val = |command: &Command, key: &str| {
             command.get_envs().find(|(name, _)| *name == key).map(|(_, value)| {
                 value.map(|item| item.to_string_lossy().into_owned())
             })
         };
-        assert_eq!(
-            resident(&task, "DDA_RESIDENT_KERNEL"),
-            Some(Some("1".to_string()))
-        );
-        assert_eq!(resident(&task, "DDA_PLATFORM"), Some(Some("windows-desktop".to_string())));
-        assert_eq!(resident(&task, "DDA_KERNEL_SANDBOX"), Some(None));
-        assert_eq!(resident(&health, "DDA_RESIDENT_KERNEL"), None);
-        assert_eq!(
-            resident(&health, "DDA_PLATFORM"),
-            Some(Some("windows-desktop".to_string()))
-        );
+        assert_eq!(env_val(&task, "DDA_RESIDENT_KERNEL"), Some(None));
+        assert_eq!(env_val(&task, "DDA_PLATFORM"), Some(Some("windows-desktop".to_string())));
+        assert_eq!(env_val(&task, "DDA_KERNEL_SANDBOX"), Some(None));
+        assert_eq!(env_val(&health, "DDA_PLATFORM"), Some(Some("windows-desktop".to_string())));
         assert_eq!(runtime_creation_flags(TASK_RUNTIME_SPAWN_MODE), runtime_creation_flags(DesktopSpawnMode::SessionKeep));
     }
 
@@ -5491,6 +5589,7 @@ mod slot_selector_tests {
             job_handle: None,
             order,
             workspace_root: None,
+            read_only_workspace: false,
             worktree: None,
         }
     }
@@ -5596,5 +5695,24 @@ mod slot_selector_tests {
         assert!(!slot_cancel_requested(&state, &s2).unwrap());
         // The sibling reservation stays intact for its own launch.
         assert!(state.runtime_slots.lock().unwrap().contains_key(&s2));
+    }
+
+    #[test]
+    fn wait_child_output_drains_large_stdout_without_deadlocking() {
+        let mut command = Command::new("node");
+        command
+            .arg("-e")
+            .arg("process.stdout.write('x'.repeat(131072)); process.stderr.write('err');")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
+        let child = command.spawn().expect("node must spawn for pipe drain test");
+        let output = wait_child_output(child, Duration::from_secs(5))
+            .expect("wait_child_output must drain >64KiB without pipe deadlock");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 131_072);
+        assert_eq!(output.stderr, b"err");
     }
 }

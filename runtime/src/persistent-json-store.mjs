@@ -24,8 +24,8 @@ const isStale = async (lockPath, staleLockMs) => {
   try {
     const details = await stat(lockPath);
     return Date.now() - details.mtimeMs >= staleLockMs;
-  } catch (error) {
-    return error?.code === 'ENOENT';
+  } catch {
+    return false;
   }
 };
 
@@ -65,7 +65,14 @@ const acquire = async (filePath, options) => {
         throw timeout;
       }
       if (await isStale(lockPath, options.staleLockMs)) {
-        await unlink(lockPath).catch((unlinkError) => {
+        // Move the stale lock out of the acquisition path atomically. A second
+        // waiter can create a fresh lock after the rename without being removed
+        // by this cleanup attempt.
+        const stalePath = `${lockPath}.${process.pid}.${randomUUID()}.stale`;
+        await rename(lockPath, stalePath).catch((renameError) => {
+          if (renameError?.code !== 'ENOENT') throw renameError;
+        });
+        await unlink(stalePath).catch((unlinkError) => {
           if (unlinkError?.code !== 'ENOENT') throw unlinkError;
         });
         continue;
@@ -134,10 +141,13 @@ export const persistJsonFile = async (filePath, value, options = {}) => {
     await writeFile(temporaryPath, `${JSON.stringify(valueToWrite, null, 2)}\n`, 'utf8');
     await replace(temporaryPath, filePath, settings);
   } finally {
-    await unlink(temporaryPath).catch((error) => {
-      if (error?.code !== 'ENOENT') throw error;
-    });
-    await release();
+    try {
+      await unlink(temporaryPath).catch((error) => {
+        if (error?.code !== 'ENOENT') throw error;
+      });
+    } finally {
+      await release();
+    }
   }
 };
 

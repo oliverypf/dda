@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHarnessEventStore } from '../src/harness-event-store.mjs';
 import { ModelRegistry } from '../src/model-registry.mjs';
-import { RoleBindingResolver } from '../src/role-binding-resolver.mjs';
 
 const model = (modelId, patch = {}) => ({
   modelId,
@@ -56,38 +55,6 @@ test('model registry rejects a non-committed receipt before exposing the model',
   assert.equal(registry.get('fixture/uncommitted'), undefined);
 });
 
-test('role binding resolver supports deterministic verifier and explicit fallback', () => {
-  const registry = new ModelRegistry();
-  registry.register(model('planner-model', { roles: ['planner'] }));
-  registry.register(model('executor-model', { roles: ['executor'] }));
-  const resolver = new RoleBindingResolver({ registry });
-  const result = resolver.resolve({
-    taskClass: 'modify',
-    mode: 'CONTROLLED',
-    defaultModelId: 'planner-model',
-    roles: { planner: 'default', executor: 'executor-model', verifier: 'rule' }
-  });
-  assert.equal(result.status, 'SELECTED');
-  assert.equal(result.roles.planner.modelId, 'planner-model');
-  assert.equal(result.roles.executor.modelId, 'executor-model');
-  assert.equal(result.roles.verifier.kind, 'DETERMINISTIC');
-});
-
-test('role binding resolver reports missing candidates instead of bypassing safety', () => {
-  const registry = new ModelRegistry();
-  registry.register(model('planner-model', { roles: ['planner'] }));
-  const resolver = new RoleBindingResolver({ registry });
-  const result = resolver.resolve({
-    taskClass: 'modify',
-    mode: 'CONTROLLED',
-    defaultModelId: 'planner-model',
-    roles: { planner: 'default', executor: { selector: 'PINNED', modelId: 'missing', requireEligible: true } }
-  });
-  assert.equal(result.status, 'PARTIAL');
-  assert.equal(result.roles.executor, undefined);
-  assert.equal(result.rejected[0].role, 'executor');
-});
-
 test('model registry persists records without credentials and rejects tampering', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'hmcodex-model-registry-'));
   const storagePath = join(directory, 'models.json');
@@ -102,77 +69,4 @@ test('model registry persists records without credentials and rejects tampering'
   disk.models[0].model = 'tampered';
   await import('node:fs/promises').then(({ writeFile }) => writeFile(storagePath, JSON.stringify(disk)));
   await assert.rejects(() => new ModelRegistry({ storagePath }).load(), /MODEL_REGISTRY_INVALID/);
-});
-
-test('CANDIDATE_SET resolves a candidate pool while fanout=1 stays single-model', () => {
-  const registry = new ModelRegistry({ idFactory: () => 'fixed' });
-  registry.register(model('model-a', { costPer1kTokens: 1 }));
-  registry.register(model('model-b', { costPer1kTokens: 0.5 }));
-  registry.register(model('model-c', { state: 'QUARANTINED' }));
-  const resolver = new RoleBindingResolver({ registry });
-  const single = resolver.resolve({
-    roles: {
-      planner: {
-        selector: 'CANDIDATE_SET',
-        candidateBindings: [
-          { bindingId: 'binding-a', modelId: 'model-a', expectedCost: 1 },
-          { bindingId: 'binding-b', modelId: 'model-b', expectedCost: 2 }
-        ]
-      }
-    }
-  });
-  const planner = single.roles.planner;
-  assert.equal(planner.selector, 'CANDIDATE_SET');
-  assert.equal(planner.fanout, 1);
-  assert.equal(planner.modelId, 'model-a');
-  assert.equal(planner.candidateSetPlan.requestedFanout, 1);
-  assert.equal(planner.candidateSetPlan.degradedToSingleCandidate ?? true, true);
-  assert.equal(planner.candidateBindings.length, 1);
-});
-
-test('CANDIDATE_SET fanout resolves each planned binding and reports rejects', () => {
-  const registry = new ModelRegistry({ idFactory: () => 'fixed' });
-  registry.register(model('model-a', { costPer1kTokens: 1 }));
-  registry.register(model('model-b', { costPer1kTokens: 0.5 }));
-  registry.register(model('model-c', { state: 'QUARANTINED' }));
-  const resolver = new RoleBindingResolver({ registry });
-  const result = resolver.resolve({
-    risk: 'CRITICAL',
-    roles: {
-      planner: {
-        selector: 'CANDIDATE_SET',
-        fanout: 3,
-        fanoutBudget: { maxCandidates: 3, maxConcurrency: 2 },
-        candidateBindings: [
-          { bindingId: 'binding-a', modelId: 'model-a', expectedCost: 1 },
-          { bindingId: 'binding-b', modelId: 'model-b', expectedCost: 2 },
-          { bindingId: 'binding-c', modelId: 'model-c', expectedCost: 3 }
-        ]
-      }
-    }
-  });
-  assert.equal(result.status, 'SELECTED');
-  const planner = result.roles.planner;
-  assert.equal(planner.fanout, 2);
-  assert.deepEqual(planner.candidateBindings.map((binding) => binding.bindingId), ['binding-a', 'binding-b']);
-  assert.deepEqual(planner.rejectedCandidateBindings.map((binding) => binding.bindingId), ['binding-c']);
-  // Plan-time fanout is 3; only 2 bindings actually resolve, and `fanout`
-  // reports what will really be invoked rather than what was planned.
-  assert.equal(planner.candidateSetPlan.effectiveFanout, 3);
-  assert.equal(planner.fanout, 2);
-  assert.equal(planner.candidateSetPlan.maxConcurrency, 2);
-  // The quarantine is a fact, not a silent drop.
-  assert.ok(planner.rejectedCandidateBindings[0].rejected.some((item) => item.reasons.includes('MODEL_QUARANTINED')));
-});
-
-test('CANDIDATE_SET blocks when no candidate binding resolves', () => {
-  const registry = new ModelRegistry({ idFactory: () => 'fixed' });
-  registry.register(model('model-c', { state: 'QUARANTINED' }));
-  const resolver = new RoleBindingResolver({ registry });
-  const result = resolver.resolve({
-    roles: { planner: { selector: 'CANDIDATE_SET', candidateBindings: [{ bindingId: 'binding-c', modelId: 'model-c' }] } }
-  });
-  assert.equal(result.status, 'BLOCKED');
-  assert.equal(result.roles.planner, undefined);
-  assert.equal(result.rejected[0].selector, 'CANDIDATE_SET');
 });

@@ -6,7 +6,15 @@ import { currentAccessMode } from './filesystem-access.mjs';
 import { FULL_ACCESS_PATH_GUIDANCE, BUILD_EXECUTION_GUIDANCE } from './access-mode-instructions.mjs';
 import { BINARY_INSPECTION_GUIDANCE } from './binary-inspection-contract.mjs';
 import { DEFAULT_PROCESS_TIMEOUT_MS, MAX_PROCESS_TIMEOUT_MS, LEGACY_PROCESS_TIMEOUT_MS, PROCESS_LEASE_MARGIN_MS } from './process-limits.mjs';
-import { webLookupTools, webLookupRequest, webLookupResult } from './web-lookup.mjs';
+import {
+  SEARCH_FALLBACK_ORDER,
+  WEB_FETCH,
+  normalizeWebLookupCacheKey,
+  resolvePublicRedirectUrl,
+  webLookupTools,
+  webLookupRequest,
+  webLookupResult
+} from './web-lookup.mjs';
 import { applyTextPatch, MAX_PATCH_TEXT, MAX_PATCH_FILE_BYTES, TextPatchError, textDigest, unifiedTextDiff } from './text-patch.mjs';
 import { RestrictedWindowsExecutor } from './restricted-windows-executor.mjs';
 import { canonicalJson } from './model-tool-calls.mjs';
@@ -670,7 +678,9 @@ export const registerExecutorTools = (registry, executor, {
   onLeaseFailed,
   networkAdapter,
   workspace,
-  includeReadOnlyPatchTools = true
+  includeReadOnlyPatchTools = true,
+  webLookupCache,
+  browserFallback
 } = {}) => {
   requireMethod(executor, 'shell');
   requireMethod(executor, 'writeFile');
@@ -780,7 +790,6 @@ export const registerExecutorTools = (registry, executor, {
           throw new TextPatchError('WRITE_STALE_DIGEST');
         }
       }
-      if (currentDigest !== null) await context?.checkRepairCandidate?.({ workspace, path: resolvedPath, content: request.content });
       const writeResult = await executeWithLease(CAPABILITIES.WRITE_FILE, request, (lease) => executor.writeFile(request, { lease }),
         { ...context, hostFileReview });
       // Ledger write after lease consumed, before registry output validation (Fix 1c / B4).
@@ -851,7 +860,6 @@ export const registerExecutorTools = (registry, executor, {
         const content = applyTextPatch(current.content, replacements, expectedDigest);
         const afterDigest = textDigest(content);
         const preview = diffPreview(current.content, content, current.path);
-        await context?.checkRepairCandidate?.({ workspace, path: current.path, content });
         const writeResult = await executeWithLease(CAPABILITIES.WRITE_FILE, { path: current.path, content }, async (lease) => {
           const latest = await workspace.read(current.path);
           if (latest.digest !== current.digest) throw new TextPatchError('PATCH_STALE_DIGEST');
@@ -894,6 +902,31 @@ export const registerExecutorTools = (registry, executor, {
   });
   if (networkAdapter) {
     if (typeof networkAdapter.request !== 'function') throw new TypeError('EXECUTOR_NETWORK_ADAPTER_INVALID');
+    const MAX_WEB_FETCH_REDIRECTS = 3;
+    const MAX_WEB_CACHE_ENTRIES = 64;
+    const cacheableLookupResult = (outcome) => Boolean(outcome) && (
+      outcome.ok === true
+      || outcome.errorCode === 'WEB_SOURCE_CHALLENGE'
+      || outcome.errorCode === 'WEB_PAGE_EMPTY'
+      || [403, 404, 410].includes(outcome.status)
+    );
+    const cacheSet = (key, outcome) => {
+      if (!webLookupCache || !key || !cacheableLookupResult(outcome)) return;
+      if (webLookupCache.size >= MAX_WEB_CACHE_ENTRIES && !webLookupCache.has(key)) {
+        const oldestKey = webLookupCache.keys().next().value;
+        if (oldestKey !== undefined) webLookupCache.delete(oldestKey);
+      }
+      webLookupCache.set(key, structuredClone(outcome));
+    };
+    const cachedLookupResult = (key) => {
+      const hit = key ? webLookupCache?.get(key) : undefined;
+      if (!hit) return undefined;
+      const cloned = structuredClone(hit);
+      if (cloned.ok === false && typeof cloned.message === 'string') {
+        cloned.message = `${cloned.message} (cached from earlier in this run; choose a different source)`;
+      }
+      return cloned;
+    };
     for (const tool of webLookupTools) registry.register({
       ...tool,
       readOnly: false,
@@ -901,9 +934,84 @@ export const registerExecutorTools = (registry, executor, {
       handler: async (input, context) => {
         const request = webLookupRequest(tool.name, input);
         if (!request) throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_INVALID, 'web lookup request');
-        return executeWithLease(CAPABILITIES.NETWORK, request, async lease => webLookupResult(
-          tool.name, input, await networkAdapter.request(request, { lease, signal: context?.signal })
-        ), context);
+        const cacheKey = normalizeWebLookupCacheKey(tool.name, input);
+        if (tool.name !== WEB_FETCH) {
+          const engines = input.engine ? [input.engine] : SEARCH_FALLBACK_ORDER;
+          let firstFailure;
+          for (const engine of engines) {
+            const attemptInput = { ...input, engine };
+            const attemptRequest = webLookupRequest(tool.name, attemptInput);
+            if (!attemptRequest) continue;
+            const attemptCacheKey = normalizeWebLookupCacheKey(tool.name, attemptInput);
+            let outcome;
+            try {
+              outcome = await executeWithLease(CAPABILITIES.NETWORK, attemptRequest, async (lease) => {
+                const cached = cachedLookupResult(attemptCacheKey);
+                if (cached) return cached;
+                const fresh = webLookupResult(tool.name, attemptInput, await networkAdapter.request(attemptRequest, { lease, signal: context?.signal }));
+                cacheSet(attemptCacheKey, fresh);
+                return fresh;
+              }, context);
+            } catch (error) {
+              if (input.engine || engine === engines[engines.length - 1]) {
+                if (firstFailure) return firstFailure;
+                throw error;
+              }
+              continue;
+            }
+            if (outcome?.ok === true) return outcome;
+            firstFailure ??= outcome;
+          }
+          return firstFailure;
+        }
+        let currentUrl = new URL(input.url).href;
+        let currentRequest = request;
+        const visited = new Set([currentUrl]);
+        for (let hops = 0; ; hops += 1) {
+          const hopCacheKey = normalizeWebLookupCacheKey(WEB_FETCH, { url: currentUrl });
+          try {
+            let outcome = await executeWithLease(CAPABILITIES.NETWORK, currentRequest, async (lease) => {
+              const cached = cachedLookupResult(hopCacheKey) ?? (hops === 0 ? cachedLookupResult(cacheKey) : undefined);
+              if (cached) return cached;
+              return webLookupResult(WEB_FETCH, { ...input, url: currentUrl },
+                await networkAdapter.request(currentRequest, { lease, signal: context?.signal }));
+            }, context);
+            if (outcome?.ok === false && outcome.errorCode === 'WEB_PAGE_EMPTY' && typeof browserFallback === 'function') {
+              try {
+                const rendered = await browserFallback({ url: currentUrl, timeoutMs: 15_000, maxChars: 16_000 });
+                const renderedText = typeof rendered?.text === 'string' ? rendered.text.trim() : '';
+                if (renderedText && !/^(?:verify (?:that )?you are (?:a )?human|checking your browser|just a moment|loading[.…]*|加载中[.…]*)$/iu.test(renderedText)) {
+                  outcome = {
+                    ok: true,
+                    status: 200,
+                    url: currentUrl,
+                    ...(typeof rendered?.title === 'string' && rendered.title.trim() ? { title: rendered.title.trim().slice(0, 240) } : {}),
+                    text: renderedText.slice(0, 16_000),
+                    truncated: rendered?.truncated === true || renderedText.length > 16_000
+                  };
+                }
+              } catch {
+                // Keep original WEB_PAGE_EMPTY outcome if headless browser fallback fails.
+              }
+            }
+            cacheSet(hopCacheKey, outcome);
+            if (hops === 0 && cacheKey && cacheKey !== hopCacheKey) cacheSet(cacheKey, outcome);
+            return outcome;
+          } catch (error) {
+            if (error instanceof SafetyError && error.code === SAFETY_ERROR_CODES.NETWORK_REDIRECT_FORBIDDEN
+              && error.redirectLocation && hops < MAX_WEB_FETCH_REDIRECTS) {
+              const nextUrl = resolvePublicRedirectUrl(currentUrl, error.redirectLocation);
+              const nextRequest = nextUrl ? webLookupRequest(WEB_FETCH, { url: nextUrl }) : undefined;
+              if (nextUrl && nextRequest && !visited.has(nextUrl)) {
+                visited.add(nextUrl);
+                currentUrl = nextUrl;
+                currentRequest = nextRequest;
+                continue;
+              }
+            }
+            throw error;
+          }
+        }
       }
     });
     registry.register({

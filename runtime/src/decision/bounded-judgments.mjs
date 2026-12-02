@@ -13,8 +13,8 @@ export const ROLE_SETS = Object.freeze({
 export const ruleRoleSetId = (taskClass) => taskClass === 'query' ? ROLE_SET_EXECUTOR : ROLE_SET_FULL;
 
 export const roleSetCriteria = Object.freeze({
-  [ROLE_SET_EXECUTOR]: 'One executor turn. No planner, verifier, or council. Use for a direct answer or a lookup that does not need a plan.',
-  [ROLE_SET_FULL]: 'Planner, executor, and rule verifier. Use when the task needs a plan, workspace investigation, file changes, or checks.'
+  [ROLE_SET_EXECUTOR]: 'One executor turn. No planner, verifier, or council. Use for a direct answer, a bounded lookup, or a read-only workspace question/investigation that does not modify files or run tests.',
+  [ROLE_SET_FULL]: 'Planner, executor, and rule verifier. Use when the task needs multi-step planning, file changes, builds, or test checks.'
 });
 
 export const EXECUTION_PROFILE_LOOKUP = 'external-lookup';
@@ -50,18 +50,23 @@ export const LOOKUP_MAX_TOOL_ROUNDS = 6;
 export const READONLY_WORKSPACE_TOOLS = Object.freeze([
   'workspace.list',
   'workspace.read',
+  'workspace.read_many',
   'workspace.focus',
+  'workspace.grep',
+  'workspace.find',
   'workspace.inspect_binary',
   'kernel.workspace_list',
   'kernel.workspace_read',
   'kernel.workspace_focus',
+  'kernel.workspace_grep',
+  'kernel.workspace_find',
   'kernel.workspace_inspect_binary',
   'user.clarify'
 ]);
 
 export const executionProfileCriteria = Object.freeze({
   [EXECUTION_PROFILE_LOOKUP]: 'External fact lookup. Search the web and read relevant sources using web.search and web.fetch. The bounded lookup can switch sources before its final answer. No workspace or command tools.',
-  [EXECUTION_PROFILE_READONLY]: 'Read the workspace to answer. List, read, and focus tools plus user.clarify. No writes, shell, or network.',
+  [EXECUTION_PROFILE_READONLY]: 'Read the workspace to answer. List, find, grep, read, and focus tools plus user.clarify. No writes, shell, or network.',
   [EXECUTION_PROFILE_FULL]: 'Normal executor tools. Writes and commands still pass the host approval and safety gates.'
 });
 

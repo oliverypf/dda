@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -118,15 +118,16 @@ pub fn status(state: &DreamMaintenanceState) -> DreamMaintenanceStatus {
 
 fn write_active_runs(path: &Path, active_runs: &Arc<dyn Fn() -> u32 + Send + Sync>) {
     let value = active_runs().min(1024);
-    let temporary = path.with_extension("tmp");
-    if fs::write(&temporary, format!("{value}\n")).is_err() {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) else {
+        return;
+    };
+    if tmp.write_all(format!("{value}\n").as_bytes()).is_err() || tmp.flush().is_err() {
         return;
     }
-    #[cfg(windows)]
-    {
-        let _ = fs::remove_file(path);
-    }
-    let _ = fs::rename(&temporary, path);
+    let _ = tmp.persist(path);
 }
 
 fn monitor_active_runs(
@@ -192,6 +193,8 @@ fn consume_stderr(stderr: impl std::io::Read + Send + 'static) {
     });
 }
 
+static DREAM_START_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn start(
     app: &AppHandle,
     state: &DreamMaintenanceState,
@@ -202,6 +205,9 @@ pub fn start(
     active_runs_file: PathBuf,
     active_runs: Arc<dyn Fn() -> u32 + Send + Sync>,
 ) -> Result<DreamMaintenanceStatus, String> {
+    let _start_guard = DREAM_START_LOCK
+        .lock()
+        .map_err(|_| "Dream maintenance 启动锁不可用".to_string())?;
     let current = status(state);
     if current.running || current.pid.is_some() {
         return Err("Dream maintenance 已在运行".to_string());

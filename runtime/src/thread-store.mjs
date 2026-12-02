@@ -33,14 +33,28 @@ export const checkpointRecoveryBlock = (checkpoint) => {
     : undefined;
   if (!steps) return undefined;
   let blocked = false;
+  let verificationPending = false;
+  let uncertainSideEffect = false;
   const stepIds = [];
   for (const step of steps) {
+    if (step?.status === 'SUCCEEDED' && step?.verificationPending === true) {
+      verificationPending = true;
+      blocked = true;
+      const stepId = typeof step.stepId === 'string' && step.stepId && step.stepId.length <= 160 ? step.stepId : undefined;
+      if (stepId && !stepIds.includes(stepId) && stepIds.length < 128) stepIds.push(stepId);
+      continue;
+    }
     if (step?.status !== 'BLOCKED' || step?.errorCode !== 'SIDE_EFFECT_OUTCOME_UNCERTAIN') continue;
     blocked = true;
+    uncertainSideEffect = true;
     const stepId = typeof step.stepId === 'string' && step.stepId && step.stepId.length <= 160 ? step.stepId : undefined;
     if (stepId && !stepIds.includes(stepId) && stepIds.length < 128) stepIds.push(stepId);
   }
-  return blocked && stepIds.length ? { reasonCode: 'SIDE_EFFECT_OUTCOME_UNCERTAIN', stepIds } : undefined;
+  return blocked && stepIds.length
+    ? verificationPending && !uncertainSideEffect
+      ? { reasonCode: 'VERIFICATION_SERVICE_UNAVAILABLE', stepIds, verificationOnly: true }
+      : { reasonCode: 'SIDE_EFFECT_OUTCOME_UNCERTAIN', stepIds }
+    : undefined;
 };
 
 // ThreadCreated stores only a title digest. The visible title in the local
@@ -71,6 +85,81 @@ const canonical = (value) => Array.isArray(value)
   : value && typeof value === 'object'
     ? `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`
     : JSON.stringify(value) ?? 'null';
+
+const MAX_CHECKPOINT_BYTES = 80 * 1024;
+
+const compactCheckpointContext = (context, { maxText = 500, maxActions = 16 } = {}) => {
+  if (!context || typeof context !== 'object' || Array.isArray(context)) return undefined;
+  return {
+    ...(typeof context.text === 'string' ? { text: context.text.slice(0, maxText) } : {}),
+    ...(typeof context.conclusionText === 'string' ? { conclusionText: context.conclusionText.slice(0, maxText) } : {}),
+    ...(maxActions > 0 && Array.isArray(context.actions) ? { actions: structuredClone(context.actions.slice(-maxActions)) } : {})
+  };
+};
+
+const boundCheckpointForEvent = (record, maxBytes = MAX_CHECKPOINT_BYTES) => {
+  if (Buffer.byteLength(JSON.stringify(record), 'utf8') <= maxBytes) return record;
+  const bounded = structuredClone(record);
+  const fits = () => Buffer.byteLength(JSON.stringify(bounded), 'utf8') <= maxBytes;
+  const steps = bounded.plan && !Array.isArray(bounded.plan) && Array.isArray(bounded.plan.steps)
+    ? bounded.plan.steps
+    : [];
+  for (const step of steps) {
+    if (step.verificationContextRef) delete step.verificationContext;
+  }
+  if (fits()) return bounded;
+  for (const [maxText, maxActions] of [[500, 16], [200, 4], [120, 0]]) {
+    for (const step of steps) {
+      if (!step.verificationContext) continue;
+      step.verificationContext = compactCheckpointContext(step.verificationContext, { maxText, maxActions });
+    }
+    if (fits()) return bounded;
+  }
+  for (const step of steps) delete step.verificationContext;
+  if (fits()) return bounded;
+  delete bounded.roleContexts;
+  if (fits()) return bounded;
+  if (Array.isArray(bounded.actionDigests)) {
+    bounded.actionDigests = bounded.actionDigests.slice(-8);
+    if (fits()) return bounded;
+    delete bounded.actionDigests;
+    if (fits()) return bounded;
+  }
+  if (bounded.recovery && typeof bounded.recovery === 'object') {
+    if (Array.isArray(bounded.recovery.previousActionObservations)) {
+      for (const keep of [8, 4, 0]) {
+        if (keep === 0) delete bounded.recovery.previousActionObservations;
+        else bounded.recovery.previousActionObservations = bounded.recovery.previousActionObservations.slice(-keep);
+        if (fits()) return bounded;
+      }
+    }
+    if (Array.isArray(bounded.recovery.previousActionDigests)) {
+      bounded.recovery.previousActionDigests = bounded.recovery.previousActionDigests.slice(-8);
+      if (fits()) return bounded;
+    }
+  }
+  if (Array.isArray(bounded.pendingActions)) {
+    bounded.pendingActions = bounded.pendingActions.slice(0, 4).map((item) => String(item).slice(0, 160));
+    if (fits()) return bounded;
+  }
+  for (const maxAnswer of [400, 160, 64]) {
+    for (const step of steps) {
+      if (typeof step.userAnswer === 'string' && step.userAnswer.length > maxAnswer) {
+        step.userAnswer = step.userAnswer.slice(0, maxAnswer);
+      }
+    }
+    if (fits()) return bounded;
+  }
+  for (const maxSummary of [300, 160, 80, 40]) {
+    for (const step of steps) {
+      if (typeof step.summary === 'string' && step.summary.length > maxSummary) {
+        step.summary = step.summary.slice(0, maxSummary);
+      }
+    }
+    if (fits()) return bounded;
+  }
+  return bounded;
+};
 
 const safeCheckpoint = (value, depth = 0) => {
   if (depth > 5) throw new Error('THREAD_CHECKPOINT_TOO_DEEP');
@@ -350,7 +439,7 @@ export class ThreadStore {
     const thread = this.#threads.get(threadId); if (!thread) throw new Error('THREAD_NOT_FOUND');
     const safe = safeCheckpoint(checkpoint);
     if (typeof safe.runId !== 'string' || !safe.runId || typeof safe.phase !== 'string' || !CHECKPOINT_PHASES.includes(safe.phase)) throw new Error('THREAD_CHECKPOINT_INVALID');
-    const record = { ...safe, updatedAtMs: Date.now() };
+    const record = boundCheckpointForEvent({ ...safe, updatedAtMs: Date.now() });
     record.checkpointDigest = checkpointDigest(record);
     if (this.#eventStore) await this.#commitCheckpointEvent({
       threadId, runId: record.runId, kind: 'ThreadCheckpointCommitted',
@@ -429,8 +518,32 @@ export class ThreadStore {
       createdAtMs: fork.createdAtMs,
       updatedAtMs: fork.updatedAtMs,
       forkedFrom: source.id,
-      turns: structuredClone(fork.turns)
+      turns: []
     }, `thread-created:${fork.id}`);
+    if (fork.turns.length > 0 && this.#eventStore) {
+      if (typeof this.#eventStore.appendBatch === 'function') {
+        const turnInputs = fork.turns.map((turn) => ({
+          runId: `thread:${fork.id}`,
+          aggregateType: 'Thread',
+          aggregateId: fork.id,
+          kind: 'ThreadTurnAppended',
+          payload: { threadId: fork.id, turn: structuredClone(turn), updatedAtMs: fork.updatedAtMs },
+          sensitivity: 'INTERNAL',
+          commandId: `thread-turn:${fork.id}:${turn.id}`
+        }));
+        for (let offset = 0; offset < turnInputs.length; offset += 128) {
+          await this.#eventStore.appendBatch(turnInputs.slice(offset, offset + 128));
+        }
+      } else {
+        for (const turn of fork.turns) {
+          await this.#appendThreadEvent('ThreadTurnAppended', {
+            threadId: fork.id,
+            turn: structuredClone(turn),
+            updatedAtMs: fork.updatedAtMs
+          }, `thread-turn:${fork.id}:${turn.id}`);
+        }
+      }
+    }
     await this.#persist();
     return structuredClone(fork);
   }

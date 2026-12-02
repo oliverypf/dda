@@ -78,7 +78,16 @@ test('only bounded read-only Git argv receives a command classification', () => 
     [['grep', '-F', 'some text', '--', 'src/main.mjs'], 'git grep'],
     [['grep', '-e', 'first', '-e', 'second'], 'git grep'],
     [['ls-files', '--stage', '--', 'src'], 'git ls-files'],
-    [['rev-parse', '--show-toplevel'], 'git rev-parse']
+    [['rev-parse', '--show-toplevel'], 'git rev-parse'],
+    [['rev-parse', '--abbrev-ref', 'HEAD'], 'git rev-parse'],
+    [['status'], 'git status'],
+    [['status', '--porcelain=v1', '--untracked-files=all'], 'git status'],
+    [['diff', '--stat'], 'git diff'],
+    [['log', '-n', '5', '--oneline'], 'git log'],
+    [['branch', '--show-current'], 'git branch'],
+    [['remote', '-v'], 'git remote'],
+    [['tag', '--list'], 'git tag'],
+    [['stash', 'list'], 'git stash']
   ]) assert.equal(classifyReadOnlyGitCommand({ command: 'git', args })?.operation, operation);
 
   for (const args of [
@@ -88,7 +97,9 @@ test('only bounded read-only Git argv receives a command classification', () => 
     ['grep', '-n', 'glm', 'HEAD'], ['grep', '-e'], [...grep, '--textconv'],
     [...grep, '--', '../outside'], [...grep, '--', ':(top)private'], [...grep, '--', '*.mjs'],
     ['ls-files', '--recurse-submodules'], ['rev-parse', '--parseopt'],
-    ['-c', 'alias.search=!anything', 'grep', 'glm'], ['status'], ['add', 'file'],
+    ['-c', 'alias.search=!anything', 'grep', 'glm'],
+    ['add', 'file'], ['commit', '-m', 'msg'], ['push'], ['branch', '-D', 'feature'],
+    ['branch', 'new-branch'], ['stash', 'drop'], ['diff', '--output=leak.txt'],
     [...grep, ...Array(64).fill('-n')], ['grep', '-e', 123]
   ]) assert.equal(classifyReadOnlyGitCommand({ command: 'git', args }), undefined, JSON.stringify(args));
 

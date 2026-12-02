@@ -47,7 +47,7 @@ test('rejects traversal and binary content while paging oversized text reads', a
   await writeFile(join(root, 'image.bin'), Buffer.from([0, 1, 2]));
   await writeFile(join(root, 'control-bytes.dat'), Buffer.from([1, 2, 3]));
   await writeFile(join(root, 'invalid.txt'), Buffer.from([0xc3, 0x28]));
-  await writeFile(join(root, 'large.txt'), 'x'.repeat(32 * 1024 + 1));
+  await writeFile(join(root, 'large.txt'), 'x'.repeat(128 * 1024 + 1));
   const workspace = new ReadonlyWorkspace(root);
 
   await assert.rejects(workspace.read('../outside'), /WORKSPACE_INVALID_PATH/);
@@ -55,7 +55,7 @@ test('rejects traversal and binary content while paging oversized text reads', a
   await assert.rejects(workspace.read('control-bytes.dat'), /WORKSPACE_BINARY_FILE:control-bytes\.dat/);
   await assert.rejects(workspace.read('invalid.txt'), /WORKSPACE_BINARY_FILE/);
   const largePage = await workspace.read('large.txt');
-  assert.equal(largePage.content.length, 32768);
+  assert.equal(largePage.content.length, 131072);
   assert.equal(largePage.truncated, true);
   await assert.rejects(workspace.list('missing'), /WORKSPACE_NOT_FOUND:missing/);
 });

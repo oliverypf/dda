@@ -496,3 +496,70 @@ test('dream scheduler WAITING_GATE events persisted in SQLite event store reload
   await eventStore.close?.();
 });
 
+test('dream scheduler compacts oversized legacy json store, bounds new runs, and still rejects tampering', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'hmcodex-dream-compact-'));
+  const storagePath = join(directory, 'dream-runs.json');
+  const seal = (unsigned) => ({ ...unsigned, recordDigest: dreamDigest(unsigned) });
+  const legacyRuns = [];
+  // Older RUNNING run that must be preserved across compaction for reconcile().
+  legacyRuns.push(seal({
+    runId: 'dream-older-running',
+    projectId: 'default',
+    state: 'RUNNING',
+    phase: 'GATHER',
+    startedAtMs: 100,
+    ownerPid: 424242,
+    runtimeInstanceId: 'runtime-legacy-running'
+  }));
+  for (let i = 1; i < 270; i += 1) {
+    legacyRuns.push(seal({
+      runId: `dream-legacy-${i}`,
+      projectId: 'default',
+      state: 'COMPLETED',
+      phase: 'PRUNE',
+      startedAtMs: 1_000 + i * 10,
+      finishedAtMs: 1_005 + i * 10
+    }));
+  }
+  await writeFile(storagePath, `${JSON.stringify({ schemaVersion: '1.0', runs: legacyRuns })}\n`, 'utf8');
+
+  let clock = 50_000;
+  const scheduler = new DreamScheduler({ storagePath, now: () => (clock += 1) });
+  const listed = await scheduler.list();
+  assert.equal(listed.length, 256);
+  assert.equal(listed.some((run) => run.runId === 'dream-older-running'), true);
+  assert.equal(listed.some((run) => run.runId === 'dream-legacy-269'), true);
+  assert.equal(listed.some((run) => run.runId === 'dream-legacy-1'), false);
+
+  await scheduler.flush();
+  const compacted = JSON.parse(await readFile(storagePath, 'utf8'));
+  assert.equal(compacted.runs.length, 256);
+  assert.equal(compacted.runs.some((run) => run.runId === 'dream-older-running'), true);
+
+  // Adding more runs beyond 256 keeps both memory and persisted JSON bounded to 256.
+  for (let i = 0; i < 3; i += 1) {
+    const res = await scheduler.run({
+      gates: { activeRuns: 1 },
+      gather: async () => [],
+      consolidate: async (items) => items,
+      verify: async (items) => items
+    });
+    assert.equal(res.status, 'WAITING_GATE');
+  }
+  await scheduler.flush();
+  assert.equal((await scheduler.list()).length, 256);
+  const afterAppend = JSON.parse(await readFile(storagePath, 'utf8'));
+  assert.equal(afterAppend.runs.length, 256);
+
+  const reloaded = new DreamScheduler({ storagePath });
+  assert.equal((await reloaded.list()).length, 256);
+
+  // Tampered digest inside an oversized store must still fail with DREAM_STORE_INVALID.
+  const tamperedRuns = legacyRuns.map((run) => ({ ...run }));
+  tamperedRuns[5].state = 'FAILED';
+  const tamperedPath = join(directory, 'dream-tampered.json');
+  await writeFile(tamperedPath, `${JSON.stringify({ schemaVersion: '1.0', runs: tamperedRuns })}\n`, 'utf8');
+  await assert.rejects(() => new DreamScheduler({ storagePath: tamperedPath }).load(), /DREAM_STORE_INVALID/);
+});
+
+

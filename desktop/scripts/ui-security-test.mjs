@@ -412,8 +412,6 @@ const main = async () => {
       await waitFor(client, `Boolean(document.querySelector('.approval-card'))`, { timeout: 90000, label: 'approval card' });
       if (output) {
         await client.evaluate(`(() => {
-          const toggle = document.querySelector('[data-action="toggle-subagents"][aria-expanded="true"]');
-          toggle?.click();
           const card = document.querySelector('[data-live-region="approvals"] .approval-card');
           card?.scrollIntoView({ block: 'center' });
         })()`);
@@ -438,8 +436,8 @@ const main = async () => {
       await approveAll(client);
       await waitForFile(join(workspace, 'approved-by-ui.txt'), { timeout: 60000, label: 'approved file' });
       await expandExecution(client);
-      await waitFor(client, `document.querySelector('.timeline')?.innerText.includes('一次性授权已使用')`, { timeout: 30000, label: 'lease consumed' });
-      await waitFor(client, `[...document.querySelectorAll('.approval-card')].some(card => card.innerText.includes('授权已使用'))`, { label: 'consumed lease reflected in approval card' });
+      await waitFor(client, `[...document.querySelectorAll('.approval-card')].some(card => card.innerText.includes('授权已使用'))`, { timeout: 30000, label: 'consumed lease reflected in approval card' });
+      assert(!(await timelineHas(client, '一次性授权已使用')), 'routine lease.consumed noise stays out of conversation timeline');
       assert(!(await exists(client, '.approval-card [data-action="resolve-approval"]:enabled')), 'consumed approval cannot be replayed');
       if (output) {
         const capture = await client.send('Page.captureScreenshot', { format: 'png' });

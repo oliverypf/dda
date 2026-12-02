@@ -5,7 +5,15 @@ import { checkNodeVersion } from '../src/node-check.mjs';
 // child loads node:sqlite) when the host Node is older than the runtime needs.
 const node = checkNodeVersion(process.version);
 if (!node.ok) {
-  process.stderr.write(`错误  DEPENDENCY_ERROR  Node、runtime 或 provider 依赖不可用。Linux CLI 需要 Node.js 24 或更新版本（当前 ${node.detected}，需要 ${node.required}）\n`);
+  const args = process.argv.slice(2);
+  const message = `Node、runtime 或 provider 依赖不可用。Linux CLI 需要 Node.js 24 或更新版本（当前 ${node.detected}，需要 ${node.required}）`;
+  const jsonlRequested = args.includes('--format=jsonl')
+    || args.some((value, index) => value === '--format' && args[index + 1] === 'jsonl');
+  if (jsonlRequested) {
+    process.stdout.write(`${JSON.stringify({ ok: false, error: { code: 'DEPENDENCY_ERROR', message } })}\n`);
+  } else {
+    process.stderr.write(`错误  DEPENDENCY_ERROR  ${message}\n`);
+  }
   process.exit(10);
 }
 

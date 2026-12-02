@@ -46,8 +46,16 @@
     "test:ui:project-archive": "node \"%npm_config_local_prefix%/scripts/ui-project-archive-test.mjs\"",
     "test:ui:memory": "node \"%npm_config_local_prefix%/scripts/ui-memory-test.mjs\"",
     "test:ui:workspace": "node \"%npm_config_local_prefix%/scripts/ui-workspace-test.mjs\"",
-    "test:ui:spec-gaps": "node \"%npm_config_local_prefix%/scripts/ui-spec-gap-audit.mjs\"",
-    "test:ui:diagnostics": "node \"%npm_config_local_prefix%/scripts/ui-diagnostics-test.mjs\""
+    "test:ui:spec-gaps": "node \"%npm_config_local_prefix%/scripts/ui-spec-gap-audit.mjs\" --strict",
+    "audit:ui:spec-gaps": "node \"%npm_config_local_prefix%/scripts/ui-spec-gap-audit.mjs\"",
+    "test:ui:diagnostics": "node \"%npm_config_local_prefix%/scripts/ui-diagnostics-test.mjs\"",
+    "test:ui:archive-settings": "node \"%npm_config_local_prefix%/scripts/ui-archive-settings-test.mjs\"",
+    "test:ui:task-sessions": "node \"%npm_config_local_prefix%/scripts/ui-task-sessions-test.mjs\"",
+    "test:ui:sim": "node \"%npm_config_local_prefix%/scripts/test-ui-sim.mjs\"",
+    "test:ui:installed": "node \"%npm_config_local_prefix%/scripts/test-ui-installed.mjs\"",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml --lib",
+    "test:linux-cli": "npm --prefix ../linux-cli test",
+    "test:ci": "npm run test:all:parallel && npm run test:ui:sim && npm run test:ui:spec-gaps"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.11.1",
@@ -58,6 +66,7 @@
   "devDependencies": {
     "@tauri-apps/cli": "^2.11.4",
     "ajv": "^8.17.1",
+    "jsdom": "^31.0.1",
     "playwright": "^1.63.0",
     "typescript": "^7.0.2",
     "vite": "^8.2.2",

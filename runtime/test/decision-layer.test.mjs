@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDecisionEngine } from '../src/decision/engine.mjs';
-import { observedWorkspaceRead, verifiedWorkspaceReadEvidence } from '../src/decision/evidence-claim.mjs';
+import { observedWorkspaceRead, sourceCoverageEvidence, verifiedWorkspaceReadEvidence } from '../src/decision/evidence-claim.mjs';
 import { JevClient } from '../src/decision/jev-client.mjs';
 import {
   deterministicEvidenceJudge,
@@ -34,6 +34,62 @@ test('evidence and stop rules block premature success', () => {
   assert.equal(evidence.decision, 'MISSING_TEST_EVIDENCE');
   const stop = deterministicStopJudge(state, { decision: 'NONE' }, evidence);
   assert.equal(stop.decision, 'NEED_MORE_EVIDENCE');
+});
+
+test('structured failure codes take precedence over log wording', () => {
+  const result = deterministicFailureRouter({
+    action: { kind: 'EXECUTE', summary: 'run a command' },
+    observation: {
+      status: 'FAILED',
+      ok: false,
+      outcomeClass: 'HARD_FAILURE',
+      failureCodes: ['TOOL_OUTSIDE_EXECUTION_SCOPE'],
+      summary: 'permission denied while running the command'
+    }
+  });
+  assert.equal(result.decision, 'PERMISSION');
+  assert.equal(result.reasonCode, 'STRUCTURED_PERMISSION_OR_REJECTION');
+});
+
+test('normalized decision state retains structured failure fields', async () => {
+  const engine = createDecisionEngine({ enabled: false });
+  const result = await engine.decide({
+    action: { kind: 'EXECUTE' },
+    observation: {
+      status: 'FAILED',
+      ok: false,
+      errorCode: 'TOOL_OUTSIDE_EXECUTION_SCOPE',
+      outcomeClass: 'HARD_FAILURE'
+    },
+    requirements: [{ id: 'r1', description: 'complete the action', status: 'unknown' }]
+  });
+  assert.equal(result.failure.decision, 'PERMISSION');
+  assert.equal(result.failure.reasonCode, 'STRUCTURED_PERMISSION_OR_REJECTION');
+});
+
+test('empty requirements cannot produce a successful stop', () => {
+  const state = { observation: { status: 'PASS', ok: true }, requirements: [], evidence: [] };
+  assert.equal(deterministicEvidenceJudge(state).decision, 'MISSING_EXECUTION_EVIDENCE');
+  assert.equal(deterministicStopJudge(state, { decision: 'NONE' }, { decision: 'SUFFICIENT' }).decision, 'NEED_MORE_EVIDENCE');
+});
+
+test('Jev STOP_SUCCESS is constrained when requirements are absent', async () => {
+  const engine = createDecisionEngine({ enabled: true, enforce: true, client: {
+    async decide({ questions }) {
+      return {
+        answers: Object.fromEntries(Object.keys(questions).map((key) => [key, {
+          choice: key === 'stop' ? 'STOP_SUCCESS' : key === 'evidence' ? 'SUFFICIENT' : key === 'failureType' ? 'NONE' : key === 'test' ? 'NONE' : 'LOCAL_CONTINUE'
+        }]))
+      };
+    }
+  } });
+  const result = await engine.decide({
+    taskId: 'task-empty-requirements',
+    action: { kind: 'EXECUTE' },
+    observation: { status: 'PASS', ok: true },
+    requirements: []
+  });
+  assert.equal(result.stop.decision, 'NEED_MORE_EVIDENCE');
 });
 
 test('Jev client normalizes finite-choice answers and sends no tool surface', async () => {
@@ -177,6 +233,181 @@ test('decision engine records fallback when an enabled Jev request fails', async
   assert.equal(result.escalation.decision, 'USE_STRONG_MODEL');
 });
 
+test('decision engine switches a JEV 429 to the OpenCode Go Google decision client once', async () => {
+  let primaryCalls = 0;
+  let fallbackCalls = 0;
+  const engine = createDecisionEngine({
+    enabled: true,
+    enforce: true,
+    client: {
+      model: 'jev-latest',
+      async decide() {
+        primaryCalls += 1;
+        const error = new Error('rate limited');
+        error.code = 'JEV_HTTP_429';
+        throw error;
+      }
+    },
+    fallbackClient: {
+      model: 'gemini-decision-1',
+      async decide({ questions }) {
+        fallbackCalls += 1;
+        const choices = {
+          failureType: 'UNKNOWN',
+          evidence: 'SUFFICIENT',
+          test: 'NONE',
+          stop: 'NEED_MORE_EVIDENCE',
+          escalation: 'USE_NORMAL_MODEL'
+        };
+        return {
+          latencyMs: 3,
+          answers: Object.fromEntries(Object.keys(questions).map((key) => [key, { choice: choices[key] }]))
+        };
+      }
+    }
+  });
+  const result = await engine.decide({
+    taskId: 'task-429',
+    action: { kind: 'EXECUTE', summary: 'bounded action' },
+    observation: { status: 'FAILED', ok: false, summary: 'opaque failure' },
+    requirements: [{ id: 'r1', description: 'finish the task', status: 'unknown' }]
+  });
+  assert.equal(primaryCalls, 1);
+  assert.equal(fallbackCalls, 1);
+  assert.equal(result.source, 'jev');
+  assert.equal(result.fallbackUsed, true);
+  assert.equal(result.fallbackReason, 'JEV_HTTP_429');
+  assert.equal(result.fallbackProvider, 'google');
+  assert.equal(result.fallbackModel, 'gemini-decision-1');
+});
+
+test('decision engine uses the Google fallback for a provider timeout', async () => {
+  let fallbackCalls = 0;
+  const engine = createDecisionEngine({
+    enabled: true,
+    client: {
+      async decide() {
+        const error = new Error('slow');
+        error.code = 'JEV_TIMEOUT';
+        throw error;
+      }
+    },
+    fallbackClient: { async decide() { fallbackCalls += 1; return { answers: {} }; } }
+  });
+  const result = await engine.decide({
+    taskId: 'task-timeout',
+    action: { kind: 'EXECUTE' },
+    observation: { status: 'FAILED', ok: false, summary: 'opaque failure' },
+    requirements: [{ id: 'r1', description: 'finish the task', status: 'unknown' }]
+  });
+  assert.equal(fallbackCalls, 1);
+  assert.equal(result.source, 'jev');
+  assert.equal(result.fallbackUsed, true);
+  assert.equal(result.fallbackReason, 'JEV_TIMEOUT');
+});
+
+test('decision engine can use the Google fallback when the primary credential is missing', async () => {
+  let fallbackCalls = 0;
+  const engine = createDecisionEngine({
+    enabled: true,
+    fallbackClient: {
+      model: 'gemini-decision-1',
+      async decide() {
+        fallbackCalls += 1;
+        return { answers: {} };
+      }
+    }
+  });
+  const result = await engine.decide({
+    taskId: 'task-primary-credential-missing',
+    action: { kind: 'EXECUTE' },
+    observation: { status: 'FAILED', ok: false, summary: 'opaque failure' },
+    requirements: [{ id: 'r1', description: 'finish the task', status: 'unknown' }]
+  });
+  assert.equal(fallbackCalls, 1);
+  assert.equal(result.fallbackUsed, true);
+  assert.equal(result.fallbackReason, 'JEV_CREDENTIAL_MISSING');
+});
+
+test('decision engine uses the Google fallback for provider network, invalid response and 5xx errors', async () => {
+  for (const code of ['JEV_REQUEST_FAILED', 'JEV_RESPONSE_INVALID_JSON', 'JEV_HTTP_503']) {
+    let fallbackCalls = 0;
+    const engine = createDecisionEngine({
+      enabled: true,
+      client: {
+        async decide() {
+          const error = new Error(code);
+          error.code = code;
+          throw error;
+        }
+      },
+      fallbackClient: { async decide() { fallbackCalls += 1; return { answers: {} }; } }
+    });
+    const result = await engine.decide({
+      taskId: `task-${code}`,
+      action: { kind: 'EXECUTE' },
+      observation: { status: 'FAILED', ok: false, summary: 'opaque failure' },
+      requirements: [{ id: 'r1', description: 'finish the task', status: 'unknown' }]
+    });
+    assert.equal(fallbackCalls, 1);
+    assert.equal(result.fallbackUsed, true);
+    assert.equal(result.fallbackReason, code);
+  }
+});
+
+test('decision engine does not use the Google fallback for cancellation', async () => {
+  let fallbackCalls = 0;
+  const engine = createDecisionEngine({
+    enabled: true,
+    client: {
+      async decide() {
+        const error = new Error('cancelled');
+        error.code = 'JEV_CANCELLED';
+        throw error;
+      }
+    },
+    fallbackClient: { async decide() { fallbackCalls += 1; return { answers: {} }; } }
+  });
+  const result = await engine.decide({
+    taskId: 'task-cancelled',
+    action: { kind: 'EXECUTE' },
+    observation: { status: 'FAILED', ok: false, summary: 'opaque failure' },
+    requirements: [{ id: 'r1', description: 'finish the task', status: 'unknown' }]
+  });
+  assert.equal(fallbackCalls, 0);
+  assert.equal(result.source, 'rule');
+  assert.equal(result.fallbackReason, 'JEV_CANCELLED');
+});
+
+test('decision engine keeps rule fallback when the Google decision client also fails', async () => {
+  const engine = createDecisionEngine({
+    enabled: true,
+    client: {
+      async decide() {
+        const error = new Error('rate limited');
+        error.code = 'JEV_HTTP_429';
+        throw error;
+      }
+    },
+    fallbackClient: {
+      async decide() {
+        const error = new Error('gateway unavailable');
+        error.code = 'JEV_HTTP_503';
+        throw error;
+      }
+    }
+  });
+  const result = await engine.decide({
+    taskId: 'task-fallback-failure',
+    action: { kind: 'EXECUTE' },
+    observation: { status: 'FAILED', ok: false, summary: 'opaque failure' },
+    requirements: [{ id: 'r1', description: 'finish the task', status: 'unknown' }]
+  });
+  assert.equal(result.source, 'rule');
+  assert.equal(result.fallbackUsed, true);
+  assert.equal(result.fallbackReason, 'JEV_HTTP_429');
+});
+
 test('decision state honors the configured size limit', () => {
   const state = createDecisionState({
     taskId: 'task-size',
@@ -248,6 +479,23 @@ test('workspace read verification requires matching successful host observations
   assert.equal(verifiedWorkspaceReadEvidence([{ ...action, state: 'FAILED', invocationAttempted: false }]), undefined);
   assert.equal(verifiedWorkspaceReadEvidence([{ ...action, outputDigest: 'mismatch' }]), undefined);
   assert.equal(verifiedWorkspaceReadEvidence([action, { name: 'file.write', state: 'SUCCEEDED' }]), undefined);
+});
+
+test('design review source coverage requires an implementation file read', () => {
+  const prompt = '从设计上检视 agent 设计';
+  assert.deepEqual(sourceCoverageEvidence({ prompt, stepSummary: '检查设计', actions: [] }), {
+    required: true, complete: false, observedPaths: [], reasonCode: 'SOURCE_COVERAGE_INCOMPLETE'
+  });
+  const docsOnly = sourceCoverageEvidence({ prompt, actions: [
+    { name: 'workspace.read', state: 'SUCCEEDED', path: 'README.md' }
+  ] });
+  assert.equal(docsOnly.complete, false);
+  const source = sourceCoverageEvidence({ prompt, actions: [
+    { name: 'workspace.read', state: 'SUCCEEDED', path: 'runtime/src/index.mjs' }
+  ] });
+  assert.equal(source.complete, true);
+  assert.deepEqual(source.observedPaths, ['runtime/src/index.mjs']);
+  assert.equal(sourceCoverageEvidence({ prompt: '列出项目文件', actions: [] }).complete, true);
 });
 
 test('a clean prerequisite retry retains prior binary-read limitations and blocked proposals without counting them as evidence', () => {
@@ -414,4 +662,76 @@ test('candidate ranking follows Jev scores after the chosen id', async () => {
   });
   assert.equal(selected.selectedCandidateId, 'full-roles');
   assert.deepEqual(selected.ranking.map((item) => item.candidateId), ['full-roles', 'executor-only']);
+});
+
+test('JevClient retries HTTP 429 with backoff/Retry-After and does not retry HTTP 503', async () => {
+  let calls = 0;
+  const retryClient = new JevClient({
+    endpoint: 'https://jev.test/decide',
+    apiKey: 'test-key',
+    retry429Limit: 2,
+    retry429BaseDelayMs: 1,
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          ok: false,
+          status: 429,
+          headers: { get: (name) => (name.toLowerCase() === 'retry-after' ? '0' : null) },
+          text: async () => '{}'
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ answers: { failureType: { choice: 'NONE', confidence: 0.9 } } })
+      };
+    }
+  });
+  const ok = await retryClient.decide({
+    state: { taskId: 'task-429-ok' },
+    questions: { failureType: { type: 'choice', choices: ['NONE', 'TIMEOUT'] } }
+  });
+  assert.equal(calls, 2);
+  assert.equal(ok.answers.failureType.choice, 'NONE');
+
+  let failCalls = 0;
+  const exhaustedClient = new JevClient({
+    endpoint: 'https://jev.test/decide',
+    apiKey: 'test-key',
+    retry429Limit: 2,
+    retry429BaseDelayMs: 1,
+    fetchImpl: async () => {
+      failCalls += 1;
+      return { ok: false, status: 429, text: async () => '{}' };
+    }
+  });
+  await assert.rejects(
+    exhaustedClient.decide({
+      state: { taskId: 'task-429-exhausted' },
+      questions: { failureType: { type: 'choice', choices: ['NONE', 'TIMEOUT'] } }
+    }),
+    /JEV_HTTP_429/
+  );
+  assert.equal(failCalls, 3);
+
+  let serviceCalls = 0;
+  const serviceClient = new JevClient({
+    endpoint: 'https://jev.test/decide',
+    apiKey: 'test-key',
+    retry429Limit: 2,
+    retry429BaseDelayMs: 1,
+    fetchImpl: async () => {
+      serviceCalls += 1;
+      return { ok: false, status: 503, text: async () => '{}' };
+    }
+  });
+  await assert.rejects(
+    serviceClient.decide({
+      state: { taskId: 'task-503' },
+      questions: { failureType: { type: 'choice', choices: ['NONE', 'TIMEOUT'] } }
+    }),
+    /JEV_HTTP_503/
+  );
+  assert.equal(serviceCalls, 1);
 });

@@ -4,16 +4,12 @@ import type {
   RuntimeSnapshot,
   RuntimeContextSidecarStatus,
   RuntimeDreamMaintenanceStatus,
-  RuntimeEvent,
-  SubAgentReadModel,
-  SubAgentState,
   TimelineItem,
   WorkspaceEntry,
   WorkspaceFile
 } from './models';
 import type { ComposerImageAttachment } from './image-attachments';
 import { sameWorkspaceRoot } from './workspace';
-import { projectRoleActivity } from './role-activity';
 
 const makeId = (prefix: string): string =>
   `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
@@ -270,32 +266,12 @@ export const beginRun = (
   };
 };
 
-const isSubAgentActive = (state: SubAgentState): boolean => state === 'STARTING' || state === 'RUNNING' || state === 'WAITING';
-
 export const setRunState = (model: HarnessReadModel, state: RunState): HarnessReadModel => {
   if (['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(state)) model = cancelPendingApprovals(model);
-  const terminalAgentState: SubAgentState | undefined = state === 'CANCELLED'
-    ? 'CANCELLED'
-    : state === 'FAILED'
-      ? 'FAILED'
-      : state === 'SUCCEEDED'
-        ? 'SUCCEEDED'
-        : undefined;
-  const now = Date.now();
   return {
     ...model,
     projectionVersion: model.projectionVersion + 1,
     activeRun: model.activeRun ? { ...model.activeRun, state } : undefined,
-    subAgents: terminalAgentState
-      ? model.subAgents.map((agent) => isSubAgentActive(agent.state)
-        ? { ...agent,
-            state: agent.runtimeRole && !agent.workStarted ? 'SKIPPED' : terminalAgentState,
-            ...(agent.runtimeRole ? { task: !agent.workStarted ? '本轮未调用'
-              : state === 'SUCCEEDED' ? '本轮执行已完成'
-                : state === 'CANCELLED' ? '任务已取消，角色工作已停止' : '任务未完成，角色工作已停止' } : {}),
-            updatedAtMs: now }
-        : agent)
-      : model.subAgents,
     composer: {
       ...model.composer,
       // In-progress states must leave the composer as it is. Closing it here
@@ -307,49 +283,6 @@ export const setRunState = (model: HarnessReadModel, state: RunState): HarnessRe
     }
   };
 };
-
-export const upsertSubAgent = (
-  model: HarnessReadModel,
-  patch: Pick<SubAgentReadModel, 'agentId'> & Partial<Omit<SubAgentReadModel, 'agentId' | 'startedAtMs' | 'updatedAtMs'>>
-): HarnessReadModel => {
-  const now = Date.now();
-  const index = model.subAgents.findIndex((agent) => agent.agentId === patch.agentId);
-  const nextSubAgents = model.subAgents.slice();
-  if (index < 0) {
-    nextSubAgents.push({
-      ...patch,
-      agentId: patch.agentId,
-      name: patch.name ?? '子 Agent',
-      task: patch.task ?? '等待任务',
-      state: patch.state ?? 'STARTING',
-      startedAtMs: now,
-      updatedAtMs: now
-    });
-  } else {
-    nextSubAgents[index] = {
-      ...nextSubAgents[index],
-      ...patch,
-      updatedAtMs: now
-    };
-  }
-  return {
-    ...model,
-    projectionVersion: model.projectionVersion + 1,
-    subAgents: nextSubAgents
-  };
-};
-
-/**
- * Project role lifecycle events emitted by the Cordis runtime into the
- * user-facing sub-agent read model.  The runtime is authoritative here: the
- * desktop can still show its host/plugin pipeline rows, but actual planner,
- * executor, verifier and council rows are created and advanced only when a
- * corresponding runtime event is observed.
- */
-export const applyRuntimeSubAgentEvent = (
-  model: HarnessReadModel,
-  event: RuntimeEvent
-): HarnessReadModel => projectRoleActivity(model, event, upsertSubAgent);
 
 export const upsertStreamingAgent = (
   model: HarnessReadModel,
@@ -459,9 +392,29 @@ export const completeStreamingAgent = (
   ? upsertStreamingAgent(model, itemId, '', true)
   : model;
 
-/** One assistant bubble per model round, so later rounds land after the tool cards. */
-export const streamingResponseItemId = (runId: string, round: number): string =>
-  `${runId}-response-r${Number.isInteger(round) && round > 0 ? round : 1}`;
+export interface StreamingScope {
+  stepId?: string;
+  attempt?: number;
+}
+
+const streamingScopePrefix = (runId: string, scope?: StreamingScope): string => {
+  const stepId = typeof scope?.stepId === 'string'
+    ? scope.stepId.trim().replace(/[^a-zA-Z0-9._:-]+/gu, '_').slice(0, 64)
+    : '';
+  if (!stepId) return runId;
+  const attempt = typeof scope?.attempt === 'number' && Number.isInteger(scope.attempt) && scope.attempt > 0
+    ? scope.attempt
+    : 1;
+  return `${runId}-s${stepId}-a${attempt}`;
+};
+
+/** One assistant bubble per (step, attempt, model round), so later rounds and steps land after the tool cards. */
+export const streamingResponseItemId = (runId: string, round: number, scope?: StreamingScope): string =>
+  `${streamingScopePrefix(runId, scope)}-response-r${Number.isInteger(round) && round > 0 ? round : 1}`;
+
+/** One thinking bubble per (step, attempt, model round). */
+export const streamingThinkingItemId = (runId: string, round: number, scope?: StreamingScope): string =>
+  `${streamingScopePrefix(runId, scope)}-thinking-r${Number.isInteger(round) && round > 0 ? round : 1}`;
 
 /**
  * Finish streamed assistant text without moving it. Tool cards appended afterwards

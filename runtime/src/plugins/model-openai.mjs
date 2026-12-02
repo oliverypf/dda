@@ -4,6 +4,7 @@ import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stableToolDefinitions, cacheSessionId } from '../prompt-cache.mjs';
 import { providerTokenUsage } from '../model-usage.mjs';
+import { acquireModelSlot } from '../model-concurrency-gate.mjs';
 import { cordisPlugin } from './cordis-plugin.mjs';
 import {
   ToolCallNormalizationError,
@@ -85,17 +86,25 @@ const fetchModelStream = async (endpoint, init, { retries, retryDelayMs, transpo
       const retryAfter = response.headers.get('retry-after');
       const retryAfterMs = retryAfter ? Math.max(0, Number.isFinite(Number(retryAfter))
         ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now()) : 0;
+      const retryAfterLong = response.status === 429 && retryAfterMs > 30_000;
       // A long quota wait belongs to the caller; do not ignore its Retry-After.
       const giveUp = !RETRYABLE_HTTP.has(response.status) || attempt >= retries
-        || retryAfterMs > 30_000
+        || retryAfterLong
         || (transportBudget && transportBudget.remaining <= 0 && RETRYABLE_HTTP.has(response.status));
-      if (giveUp) return response;
+      if (giveUp) {
+        if (retryAfterLong) response._retryAfterLong = true;
+        return response;
+      }
       await response.body?.cancel().catch(() => {});
-      await delay(Math.max(retryDelayMs * 2 ** attempt, Number.isFinite(retryAfterMs) ? retryAfterMs : 0), undefined,
+      const baseDelay = retryDelayMs * 2 ** attempt;
+      const jitter = retryDelayMs >= 50 ? Math.floor(Math.random() * Math.min(500, baseDelay)) : 0;
+      await delay(Math.max(baseDelay + jitter, Number.isFinite(retryAfterMs) ? retryAfterMs : 0), undefined,
         { signal: init.signal });
       continue;
     }
-    await delay(retryDelayMs * 2 ** attempt, undefined, { signal: init.signal });
+    const baseDelay = retryDelayMs * 2 ** attempt;
+    const jitter = retryDelayMs >= 50 ? Math.floor(Math.random() * Math.min(500, baseDelay)) : 0;
+    await delay(baseDelay + jitter, undefined, { signal: init.signal });
   }
 };
 
@@ -583,10 +592,16 @@ const chatChunks = (event, payload) => {
   return chunks;
 };
 
+const resolveEnvInt = (name, fallback) => {
+  const raw = process.env[name];
+  if (raw === undefined || String(raw).trim() === '') return fallback;
+  return Number(raw);
+};
+
 const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
-  const retries = options.transportRetries ?? 2;
-  const retryDelayMs = options.transportRetryDelayMs ?? 500;
-  if (!Number.isInteger(retries) || retries < 0 || retries > 3
+  const retries = options.transportRetries ?? resolveEnvInt('DDA_MODEL_TRANSPORT_RETRIES', 2);
+  const retryDelayMs = options.transportRetryDelayMs ?? resolveEnvInt('DDA_MODEL_TRANSPORT_RETRY_DELAY_MS', 500);
+  if (!Number.isInteger(retries) || retries < 0 || retries > 5
     || !Number.isInteger(retryDelayMs) || retryDelayMs < 0 || retryDelayMs > 5000) throw new Error('MODEL_RETRY_CONFIG_INVALID');
   const protocol = options.protocol ?? 'responses';
   if (!PROTOCOLS.includes(protocol)) throw new Error(`UNKNOWN_MODEL_PROTOCOL:${protocol}`);
@@ -651,6 +666,8 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
         body.logprobs = true;
         body.top_logprobs = 20;
       }
+      const releaseSlot = await acquireModelSlot(endpoint, { signal: request.signal });
+      try {
       const response = await fetchModelStream(endpoint, {
         method: 'POST',
         headers: {
@@ -669,6 +686,7 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
         const parsed = parseJson(raw);
         throw tagTransport(new Error(classifyModelHttpStatus(status)), 'HTTP', {
           httpStatus: status,
+          ...(response._retryAfterLong ? { retryAfterLong: true } : {}),
           ...(isHttpContextLengthOverflow(status, raw, parsed) ? { contextLengthExceeded: true } : {})
         });
       }
@@ -738,6 +756,9 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
         if (request.signal?.aborted || error?.name === 'AbortError') throw error;
         if (error?.transportPhase) throw error;
         throw tagTransport(error instanceof Error ? error : new Error(String(error)), 'STREAM');
+      }
+      } finally {
+        await releaseSlot();
       }
     }
   });

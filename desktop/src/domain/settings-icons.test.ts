@@ -14,10 +14,9 @@ describe('settings sidebar icons', () => {
   const iconMap = mainSource.slice(mapStart, mainSource.indexOf('\n  });', mapStart));
   const registered = new Set([...iconMap.matchAll(/^\s+([A-Z][A-Za-z0-9]*)(?=[,:\n])/gm)].map((match) => match[1]));
 
-  it('finds every section icon (including jev and cells)', () => {
-    expect(iconNames.length).toBeGreaterThanOrEqual(14);
+  it('finds every section icon (including jev)', () => {
+    expect(iconNames.length).toBeGreaterThanOrEqual(13);
     expect(iconNames).toContain('waypoints');
-    expect(sectionBlock).toMatch(/cells: \{[^}]*icon: '/);
   });
 
   it.each(iconNames.length ? iconNames : ['__none__'])('registers %s in the main createIcons map', (name) => {

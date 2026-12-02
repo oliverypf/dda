@@ -28,7 +28,7 @@ const RUNTIME_ALLOW = [
 ];
 
 const SECRET_KEY = /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTHORIZATION)(?:_|$)/iu;
-const SECRET_TEXT = /Bearer\s+\S+|((?:api[_-]?key|token|authorization|password)\s*[=:]\s*)\S+/giu;
+const SECRET_TEXT = /Bearer\s+\S+|((?:api[_-]?key|token|authorization|password)\s*[=:]\s*)\S+|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/giu;
 
 const isAllowedRuntimeKey = (key, extraKeys) => extraKeys.has(key)
   || RUNTIME_ALLOW.some((pattern) => pattern.test(key));
@@ -68,5 +68,8 @@ export function buildChildEnv(delta = {}) {
 }
 
 export function redactText(value) {
-  return String(value ?? '').replace(SECRET_TEXT, (match, prefix) => prefix ? `${prefix}[REDACTED]` : 'Bearer [REDACTED]');
+  return String(value ?? '').replace(SECRET_TEXT, (match, prefix) => {
+    if (prefix) return `${prefix}[REDACTED]`;
+    return /^Bearer\s/iu.test(match) ? 'Bearer [REDACTED]' : '[REDACTED]';
+  });
 }

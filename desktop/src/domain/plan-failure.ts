@@ -39,6 +39,17 @@ export function buildTestVerificationFailure(payload: Record<string, unknown>) {
 }
 
 export function planFailureMessage(payload: Record<string, unknown>, verdict: string, reasonCode?: string): string {
+  const verificationPending = reasonCode === 'VERIFICATION_SERVICE_UNAVAILABLE'
+    || payload.nextAction === 'RESTORE_VERIFICATION_SERVICE'
+    || (Array.isArray(payload.failureCodes) && payload.failureCodes.includes('VERIFICATION_SERVICE_UNAVAILABLE'));
+  if (verificationPending) {
+    const step = typeof payload.stepId === 'string' && payload.stepId ? payload.stepId : '当前步骤';
+    return [
+      `步骤 ${step} 已完成执行，验收待确认。`,
+      '验证服务暂时不可用，执行记录和证据已保留。',
+      '恢复验证服务后继续，已执行动作不会自动重放。'
+    ].join('\n');
+  }
   if (payload.code !== 'PLAN_STEP_FAILED' || typeof payload.stepId !== 'string' || payload.stepId === 'unknown') return verdict;
   const stepFacts = payload.stepFacts as {
     actionKind?: string;

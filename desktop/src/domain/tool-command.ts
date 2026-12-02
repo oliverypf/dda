@@ -1,6 +1,59 @@
-import type { TimelineItem } from './models';
+import type { TimelineItem, ToolOutcomeClass } from './models';
 
 const PROCESS_COMMAND_TOOLS = new Set(['shell.execute', 'test.execute']);
+
+const EXPECTED_MISS_CODES = new Set([
+  'WORKSPACE_NOT_FOUND',
+  'WORKSPACE_NOT_DIRECTORY',
+  'WORKSPACE_PATH_NOT_FOUND',
+  'WORKSPACE_PATH_INVALID',
+  'WORKSPACE_INVALID_PATH',
+  'WORKSPACE_PATH_FORBIDDEN',
+  'WORKSPACE_EXCLUDED_PATH',
+  'WORKSPACE_BINARY_FILE',
+  'WORKSPACE_FILE_TOO_LARGE',
+  'WORKSPACE_READ_LIMIT',
+  'EXCERPT_NOT_FOUND',
+  'EXCERPT_AMBIGUOUS',
+  'EXCERPT_INVALID_LOCATOR',
+  'TOOL_DUPLICATE_REQUEST',
+  'TOOL_ACTION_REQUIRES_EVIDENCE'
+]);
+
+const BLOCKED_CODES = new Set([
+  'WORKSPACE_SENSITIVE_PATH',
+  'SAFETY_PROTECTED_PATH',
+  'SAFETY_WORKSPACE_PATH_FORBIDDEN',
+  'APPROVAL_DENIED',
+  'APPROVAL_EXPIRED',
+  'TOOL_NOT_ALLOWED_IN_MODE',
+  'TOOL_ACTION_BLOCKED_BY_POLICY',
+  'TOOL_ACTION_BLOCKED_BY_JEV'
+]);
+
+export const toolOutcomeClassForEvent = (payload: Record<string, unknown>): ToolOutcomeClass | undefined => {
+  const explicit = typeof payload.outcomeClass === 'string' ? payload.outcomeClass.toUpperCase() : '';
+  if (explicit === 'EXPECTED_MISS' || explicit === 'BLOCKED' || explicit === 'HARD_FAILURE') return explicit;
+  const failed = payload.ok === false || String(payload.status ?? '').toUpperCase() === 'FAILED';
+  if (!failed) return undefined;
+  const code = typeof payload.errorCode === 'string' ? payload.errorCode.toUpperCase() : '';
+  if (payload.effectApplied === true) return 'HARD_FAILURE';
+  if (payload.invocationAttempted === false || BLOCKED_CODES.has(code) || code.startsWith('SAFETY_') || code.startsWith('APPROVAL_')) {
+    return 'BLOCKED';
+  }
+  if (EXPECTED_MISS_CODES.has(code) || code.startsWith('EXCERPT_')) return 'EXPECTED_MISS';
+  return 'HARD_FAILURE';
+};
+
+const toolOutcomeClassForItem = (item: TimelineItem): ToolOutcomeClass | undefined => {
+  if (item.failureClass) return item.failureClass;
+  if (item.status !== 'ERROR') return undefined;
+  return toolOutcomeClassForEvent({
+    ok: false,
+    errorCode: item.failureReasonCode,
+    invocationAttempted: item.failureReasonCode !== 'TOOL_ACTION_REQUIRES_EVIDENCE'
+  });
+};
 
 export const normalizeToolDisplayKey = (value: unknown): string => {
   const raw = typeof value === 'string' ? value.toLowerCase() : '';
@@ -140,6 +193,8 @@ export type TimelineRenderEntry =
       summaryLabel: string;
       stepProgressLabel?: string;
       failedCount: number;
+      expectedMissCount: number;
+      blockedCount: number;
       completedCount: number;
       awaitingApproval: boolean;
       latestAtMs: number;
@@ -229,7 +284,9 @@ export const groupConversationTimelineEntries = (
       (step) => (step.status === 'STREAMING' || step.status === 'PENDING') && Boolean(step.awaitingApproval)
     );
     const awaitingApproval = Boolean(waitingItem);
-    const failedCount = slice.filter((step) => step.status === 'ERROR').length;
+    const failedCount = slice.filter((step) => toolOutcomeClassForItem(step) === 'HARD_FAILURE').length;
+    const expectedMissCount = slice.filter((step) => toolOutcomeClassForItem(step) === 'EXPECTED_MISS').length;
+    const blockedCount = slice.filter((step) => toolOutcomeClassForItem(step) === 'BLOCKED').length;
     const completedCount = slice.filter((step) => step.status === 'COMPLETE').length;
     const status: TimelineItem['status'] = awaitingApproval
       ? 'PENDING'
@@ -254,8 +311,13 @@ export const groupConversationTimelineEntries = (
       stepProgressLabel = `${activeIndex + 1}/${slice.length}`;
     } else {
       const breakdown = summarizeCompletedBreakdown(slice, resolveLabel);
-      summaryLabel = failedCount > 0
-        ? `已执行 ${slice.length} 项操作（${failedCount} 项失败）${breakdown ? ` · ${breakdown}` : ''}`
+      const outcomeNotes = [
+        failedCount > 0 ? `${failedCount} 项失败` : '',
+        expectedMissCount > 0 ? `${expectedMissCount} 项未命中` : '',
+        blockedCount > 0 ? `${blockedCount} 项已拦截` : ''
+      ].filter(Boolean).join('、');
+      summaryLabel = outcomeNotes
+        ? `已执行 ${slice.length} 项操作（${outcomeNotes}）${breakdown ? ` · ${breakdown}` : ''}`
         : `已完成 ${slice.length} 项操作${breakdown ? ` · ${breakdown}` : ''}`;
     }
     entries.push({
@@ -267,6 +329,8 @@ export const groupConversationTimelineEntries = (
       summaryLabel,
       ...(stepProgressLabel ? { stepProgressLabel } : {}),
       failedCount,
+      expectedMissCount,
+      blockedCount,
       completedCount,
       awaitingApproval,
       latestAtMs: slice[slice.length - 1].createdAtMs

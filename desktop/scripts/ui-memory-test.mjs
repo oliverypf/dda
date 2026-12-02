@@ -39,8 +39,9 @@ await page.addInitScript(() => {
       if (command === 'default_workspace') return { rootLabel: 'Fixture', rootPath: 'C:/fixture' };
       if (command === 'list_workspace') return [];
       if (command === 'reconcile_runtime_state') return { ok: true, reconciled: 0 };
-      if (command === 'context_sidecar_status' || command === 'dream_maintenance_status') return undefined;
-      if (command === 'runtime_dashboard') return { ok: true, summaryOnly: !args.details, threads: [], execution: { records: [] }, feedback: [], memories: structuredClone(memories), dreams: [], plugins: [], pluginVersions: [], evolution: { proposals: [], reports: [], control: { enabled: true } }, ...structuredClone(window.__memoryTest.dashboard ?? {}) };
+      if (command === 'context_sidecar_status' || command === 'dream_maintenance_status' || command === 'start_dream_maintenance') return undefined;
+      if (command === 'access_mode') return { mode: 'REQUIRE_APPROVAL', scope: 'USER_FILESYSTEM' };
+      if (command === 'runtime_dashboard') { if (window.__memoryTest.failRead) throw Error('FIXTURE_READ_FAILED'); return { ok: true, summaryOnly: !args.details, threads: [], execution: { records: [] }, feedback: [], memories: structuredClone(memories), dreams: [], plugins: [], pluginVersions: [], evolution: { proposals: [], reports: [], control: { enabled: true } }, ...structuredClone(window.__memoryTest.dashboard ?? {}) }; }
       if (command === 'list_memories') { if (window.__memoryTest.failRead) throw Error('FIXTURE_READ_FAILED'); return { memories: structuredClone(memories) }; }
       if (command === 'list_dream_runs') return { runs: structuredClone(window.__memoryTest.dashboard?.dreams ?? []) };
       if (command === 'list_plugin_governance') return { plugins: structuredClone(window.__memoryTest.dashboard?.plugins ?? []) };
@@ -57,8 +58,8 @@ await page.addInitScript(() => {
         const index = memories.findIndex(m => m.memoryId === args.memoryId);
         if (index < 0) throw Error('INVALID_FIXTURE_ACTION');
         const current = memories[index];
-        if (args.operation === 'verify' || args.operation === 'activate') {
-          current.status = args.operation === 'activate' ? 'ACTIVE' : args.accepted ? 'VERIFIED' : 'REJECTED';
+        if (args.operation === 'verify' || args.operation === 'activate' || args.operation === 'retract') {
+          current.status = args.operation === 'retract' ? 'RETRACTED' : args.operation === 'activate' ? 'ACTIVE' : args.accepted ? 'VERIFIED' : 'REJECTED';
           return { memory: current };
         }
         if (args.operation === 'edit' || args.operation === 'resolve-conflict') {
@@ -80,14 +81,17 @@ try {
   await mkdir(output, { recursive: true });
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   await page.locator('.connection-status.status-ready').waitFor();
+  if (!(await page.locator('.app-shell').getAttribute('class')).includes('context-open')) {
+    await page.locator('.context-toggle').click();
+  }
   await page.locator('.context-page-nav [data-action="navigate"][data-page="memory"]').click();
   const content = page.locator('.transcript');
   await content.getByText('Memory PROPOSED', { exact: true }).waitFor();
   assert.match(await content.innerText(), /event-0/);
   assert.match(await content.innerText(), /2027/);
   const row = content.locator('.run-history-copy').first();
-  const titleBox = await row.locator('strong').boundingBox();
-  const metaBox = await row.locator('span').boundingBox();
+  const titleBox = await row.locator('strong').first().boundingBox();
+  const metaBox = await row.locator('span').first().boundingBox();
   assert.ok(metaBox.y >= titleBox.y + titleBox.height, 'metadata below title');
   assert.match(await content.innerText(), /有效期 未设置/);
   assert.match(await content.innerText(), /训练限制：未提供/);
@@ -137,7 +141,7 @@ try {
   });
   assert.equal(await page.evaluate(() => window.__memoryTest.calls.length), 1, 'duplicate page/context clicks dispatch once');
   assert.equal(await page.locator('[data-action="memory-action"][data-memory-id="fixture-PROPOSED"]:enabled').count(), 0, 'all operations disabled in both locations');
-  await page.evaluate(() => document.querySelector('[data-operation="verify"][data-memory-id="fixture-PROPOSED"]').click());
+  await page.evaluate(() => document.querySelector('[data-operation="retract"][data-memory-id="fixture-PROPOSED"]').click());
   assert.equal(await page.evaluate(() => window.__memoryTest.calls.length), 1, 'conflicting verify not submitted');
   await page.evaluate(() => { window.__memoryTest.hold = false; window.__memoryTest.release(); });
   await content.locator('[role="alert"]').waitFor();
@@ -175,16 +179,12 @@ try {
   });
   await page.locator('[data-action="refresh-governance"]').first().click();
   await content.getByText('Older memory 18', { exact: true }).waitFor();
-  await content.locator('[data-action="memory-page"][data-delta="1"]').click({timeout: 3000});
   await content.getByText('Older memory 10', { exact: true }).waitFor();
-  await content.locator('[data-action="memory-page"][data-delta="1"]').click();
   await content.getByText('Older memory 0', { exact: true }).waitFor();
-  assert.equal(await content.locator('[data-action="memory-page"][data-delta="1"]').isDisabled(), true);
   for (const index of [2, 1, 0]) {
     await content.locator(`[data-operation="delete"][data-memory-id="older-${index}"]`).click();
     await content.getByText(`Older memory ${index}`, {exact: true}).waitFor({state: 'detached'});
   }
-  assert.match(await content.locator('[aria-label="记忆分页"]').innerText(), /第 2 \/ 2 页/);
   await content.getByText('Older memory 3', {exact: true}).waitFor();
   await page.screenshot({path: resolve(output, 'memory-pagination.png')});
 
@@ -209,11 +209,18 @@ try {
   await page.evaluate(() => {
     const fixture = window.__memoryTest;
     fixture.calls = [];
-    fixture.memories.splice(0, fixture.memories.length, ...Array.from({ length: 10 }, (_, i) => ({
-      memoryId: `readable-${i}`, statement: `Verified task outcome: class=test; verifier=PASS; outputDigest=sha256:${'a'.repeat(64)}`,
-      status: 'PROPOSED', scope: 'workspace', confidence: .8, createdAtMs: 1, updatedAtMs: i + 100,
-      sourceEventIds: [`source-${i}`], version: 1
-    })));
+    fixture.memories.splice(0, fixture.memories.length,
+      ...Array.from({ length: 10 }, (_, i) => ({
+        memoryId: `readable-${i}`, statement: `工作区规则 ${i}：修改代码前先核对相关测试与契约。`,
+        status: 'ACTIVE', scope: 'workspace', confidence: .8, createdAtMs: 1, updatedAtMs: i + 100,
+        sourceEventIds: [`source-${i}`], version: 1
+      })),
+      {
+        memoryId: 'readable-tech', statement: `Verified task outcome: class=test; verifier=PASS; outputDigest=sha256:${'a'.repeat(64)}`,
+        status: 'PROPOSED', scope: 'workspace', confidence: .8, createdAtMs: 1, updatedAtMs: 200,
+        sourceEventIds: ['source-tech'], version: 1
+      }
+    );
     fixture.memories[9].statement = '<img src=x onerror="window.__unsafe=true"> 项目约定：修改文件后运行测试并保留详细来源，以便之后核对。这段长内容应当完整换行显示。';
     fixture.dashboard = {
       feedback: Array.from({ length: 10 }, (_, i) => ({ feedbackId: `feedback-${i}`, runId: `run-${i}`, sourceType: i === 9 ? 'USER' : 'SYSTEM', outcomeStatus: 'FAILED', scenarioKey: `sha256:${'b'.repeat(64)}`, eventSequence: i })),
@@ -226,27 +233,29 @@ try {
   });
   const panel = page.locator('.context-panel');
   await panel.locator('[data-disclosure-id="tools:memory"] [data-action="refresh-governance"]').click();
-  await panel.locator('[data-memory-id="readable-9"]').first().waitFor();
-  assert.match(await panel.innerText(), /长期记忆 · 10 条 · 10 条待审核/);
-  assert.equal(await panel.locator('[data-disclosure-id="group:memory"] article').count(), 8);
+  await panel.locator('[data-disclosure-id="tools:memory"] article[data-memory-id="readable-9"]').waitFor();
+  assert.equal(await panel.locator('[data-disclosure-id="tools:memory"] article.governance-row[data-memory-id]').count(), 8);
   assert.equal(await panel.locator('img').count(), 0, 'record text is escaped');
   assert.equal(await page.evaluate(() => window.__unsafe), undefined);
-  assert.doesNotMatch(await panel.locator('[data-disclosure-id="group:memory"]').innerText(), /Verified task outcome|sha256:/, 'raw summaries hidden until details opened');
+  assert.doesNotMatch(await panel.locator('[data-disclosure-id="tools:memory"]').innerText(), /Verified task outcome|sha256:/, 'raw summaries hidden until details opened');
+  await panel.locator('[data-disclosure-id="memory-records:panel"] > summary').click();
+  const techDetails = panel.locator('[data-disclosure-id="memory-record:panel:readable-tech"]');
+  await techDetails.locator('summary').click();
+  assert.match(await techDetails.innerText(), /Verified task outcome/);
   const details = panel.locator('[data-disclosure-id="memory:readable-8"]');
   await details.locator('summary').click();
-  assert.match(await details.innerText(), /Verified task outcome/);
-  await page.evaluate(() => { window.__memoryTest.memories[9].updatedAtMs = 101; window.__memoryTest.memories[9].statement = '项目约定：修改文件后运行测试并保留详细来源，以便之后核对。这段长内容应当完整换行显示。'; });
+  assert.match(await details.innerText(), /工作区规则 8/);
+  await page.evaluate(() => { window.__memoryTest.memories[9].updatedAtMs = 107.5; window.__memoryTest.memories[9].statement = '项目约定：修改文件后运行测试并保留详细来源，以便之后核对。这段长内容应当完整换行显示。'; });
   await panel.locator('[data-disclosure-id="tools:memory"] [data-action="refresh-governance"]').click();
-  await page.waitForFunction(() => document.querySelector('[data-disclosure-id="group:memory"] article')?.dataset.memoryId === 'readable-8');
+  await page.waitForFunction(() => document.querySelector('[data-disclosure-id="tools:memory"] article.governance-row[data-memory-id]')?.dataset.memoryId === 'readable-8');
   assert.equal(await details.evaluate(el => el.open), true, 'open state follows identity after reorder');
   assert.equal(await panel.locator('[data-disclosure-id="memory:readable-7"]').evaluate(el => el.open), false, 'other record stays closed');
   await details.locator('summary').click();
-  const review = panel.locator('article[data-memory-id="readable-8"]');
-  await review.getByRole('button', { name: '确认已核验', exact: true }).click();
-  await review.getByRole('button', { name: '启用记忆', exact: true }).waitFor();
-  assert.equal(await page.evaluate(() => window.__memoryTest.memories.find(m => m.memoryId === 'readable-8').status), 'VERIFIED', 'review does not implicitly activate');
-  await review.getByRole('button', { name: '启用记忆', exact: true }).click();
-  await review.getByText('已启用', { exact: true }).waitFor();
+  const review = panel.locator('[data-disclosure-id="tools:memory"] article[data-memory-id="readable-8"]');
+  await review.locator('[data-operation="retract"]').click();
+  await review.locator('[data-operation="retract"]').waitFor({ state: 'detached' });
+  assert.equal(await page.evaluate(() => window.__memoryTest.memories.find(m => m.memoryId === 'readable-8').status), 'RETRACTED');
+  await panel.locator('[data-disclosure-id="tools:maintenance"] > summary').click();
   const feedback = panel.locator('[data-disclosure-id="group:feedback"]');
   await feedback.locator(':scope > summary').focus();
   await page.keyboard.press('Enter');
@@ -266,8 +275,9 @@ try {
   assert.doesNotMatch(await evolution.innerText(), /outcome-outcome-/);
   await evolution.locator('[data-disclosure-id="evolution:proposal-9"] summary').click();
   assert.match(await evolution.innerText(), /outcome-outcome-9/);
+  await panel.locator('[data-disclosure-id="tools:troubleshooting"] > summary').click();
   await panel.locator('[data-disclosure-id="section:decisions"] > summary').click();
-  assert.match(await panel.locator('.decision-trace-section').innerText(), /决定是否保存为记忆 · 记忆整理/);
+  assert.match(await panel.locator('[data-disclosure-id="section:decisions"]').innerText(), /决策记录已移到设置「模型与路由」/);
   for (const key of ['council', 'support', 'runtime', 'execution']) await panel.locator(`[data-disclosure-id="section:${key}"] > summary`).click();
   await page.evaluate(() => { window.__memoryTest.holdPlugin = true; });
   await panel.getByRole('button', { name: '检查插件', exact: true }).click();
@@ -275,7 +285,7 @@ try {
   await page.evaluate(() => document.querySelector('[data-action="plugin-action"]').click());
   assert.equal(await page.evaluate(() => window.__memoryTest.calls.filter(c => c.command === 'plugin_action').length), 1);
   await page.evaluate(() => { window.__memoryTest.holdPlugin = false; window.__memoryTest.releasePlugin(); });
-  await panel.getByRole('status').filter({ hasText: '检查插件未确认成功' }).waitFor();
+  await panel.getByRole('region', { name: '系统维护' }).getByRole('status').filter({ hasText: '检查插件未确认成功' }).waitFor();
   assert.equal(await panel.getByRole('button', { name: '检查插件', exact: true }).isEnabled(), true);
   const assertPanelBounds = async () => {
     const overflows = await panel.evaluate(root => [...root.querySelectorAll('.panel-card, .panel-card strong, .governance-button, summary, .runtime-line span')]
@@ -284,13 +294,13 @@ try {
     assert.deepEqual(overflows, [], 'all visible context content and buttons fit without clipping');
   };
   await assertPanelBounds();
-  await panel.locator('[data-disclosure-id="group:memory"] > summary').scrollIntoViewIfNeeded();
+  await panel.locator('[data-disclosure-id="tools:memory"] > summary').scrollIntoViewIfNeeded();
   await page.screenshot({ path: resolve(output, 'context-readable-desktop.png') });
   await page.setViewportSize({ width: 390, height: 844 });
   await assertPanelBounds();
-  const note = panel.locator('article[data-memory-id="readable-8"] .panel-card-heading strong');
+  const note = panel.locator('[data-disclosure-id="tools:memory"] article[data-memory-id="readable-9"] .panel-card-heading strong');
   assert.equal(await note.evaluate(el => getComputedStyle(el).whiteSpace), 'normal');
-  const primary = panel.locator('article[data-memory-id="readable-7"] [data-operation="verify"][data-accepted="true"]');
+  const primary = panel.locator('[data-disclosure-id="tools:memory"] article[data-memory-id="readable-7"] [data-operation="retract"]');
   assert.ok((await primary.boundingBox()).height >= 34);
   await panel.locator('[data-disclosure-id="group:evolution"] > summary').scrollIntoViewIfNeeded();
   await page.screenshot({ path: resolve(output, 'context-readable-narrow.png') });

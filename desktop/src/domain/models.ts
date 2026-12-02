@@ -26,6 +26,7 @@ export type RunState =
   | 'PAUSED_UNSUPPORTED';
 export type TimelineKind = 'USER' | 'AGENT' | 'STATUS' | 'WORKSPACE' | 'ERROR';
 export type TimelineStatus = 'PENDING' | 'STREAMING' | 'COMPLETE' | 'ERROR';
+export type ToolOutcomeClass = 'EXPECTED_MISS' | 'BLOCKED' | 'HARD_FAILURE';
 
 export interface ConnectionReadModel {
   state: ConnectionState;
@@ -93,6 +94,16 @@ export interface JevDecisionConfig {
   model?: string;
   timeoutMs?: number;
   maxStateChars?: number;
+  fallback?: JevDecisionFallbackConfig;
+}
+
+export interface JevDecisionFallbackConfig {
+  enabled?: boolean;
+  endpoint?: string;
+  apiKeyEnv?: string;
+  model?: string;
+  timeoutMs?: number;
+  verificationTimeoutMs?: number;
 }
 
 export interface ModelConfigResponse {
@@ -152,8 +163,9 @@ export interface ThreadReadModel {
   resumable?: boolean;
   resumeMode?: 'NONE' | 'PREPARATION' | 'PLAN' | 'INVALID';
   recoveryBlock?: {
-    reasonCode: 'SIDE_EFFECT_OUTCOME_UNCERTAIN';
+    reasonCode: 'SIDE_EFFECT_OUTCOME_UNCERTAIN' | 'VERIFICATION_SERVICE_UNAVAILABLE';
     stepIds: string[];
+    verificationOnly?: boolean;
   };
   createdAtMs: number;
   updatedAtMs: number;
@@ -211,6 +223,8 @@ export interface TimelineItem {
   toolName?: string;
   evidenceKind?: string;
   failureReasonCode?: string;
+  /** Runtime classification used to keep expected probes out of failure totals. */
+  failureClass?: ToolOutcomeClass;
   diagnosticDetail?: string;
   truncated?: boolean;
   /** Worker READY fields. Badge only when both match WINDOWS_NO_OS_SANDBOX + none. */
@@ -564,6 +578,7 @@ export interface RuntimeRecoveryResponse {
 export interface RuntimeTaskOptions {
   threadId?: string;
   resume?: boolean;
+  verificationOnly?: boolean;
   /** Per-task execution guardrails selected by the operator. */
   maxToolRounds?: number;
   maxTokens?: number;

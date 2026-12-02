@@ -360,8 +360,8 @@ const suite = async (client) => {
     assert((await click(client, '[data-action="toggle-context"]')) === 'CLICKED', 'toggle click again');
     await waitFor(client, `document.querySelector('.app-shell')?.classList.contains('context-open') === ${JSON.stringify(before)}`, { label: 'context panel closed' });
     if (!before) {
-      assert(await client.evaluate(`getComputedStyle(document.querySelector('.context-page-nav')).display !== 'none'`), 'right navigation stays visible when context collapses');
-      assert(await client.evaluate(`getComputedStyle(document.querySelector('.context-header')).display === 'none'`), 'task context content hidden after collapse');
+      assert(await client.evaluate(`getComputedStyle(document.querySelector('.context-panel')).display === 'none'`), 'right function area hidden when collapsed');
+      assert(await client.evaluate(`document.querySelector('.context-panel').getBoundingClientRect().width === 0`), 'collapsed function area takes no width');
     }
     return 'open/close';
   });
@@ -650,6 +650,9 @@ const suite = async (client) => {
       return `FAILED -> retry strong-executor-fixture -> SUCCEEDED; ${after.strongCalls} strong calls; actual file evidence received`;
     });
     await runTest('T14 任务价值摘要五项操作入口', async () => {
+      if (!(await attr(client, '.app-shell', 'class')).includes('context-open')) {
+        assert((await click(client, '[data-action="toggle-context"]')) === 'CLICKED', 'open function area');
+      }
       await waitFor(client, `Boolean(document.querySelector('.task-value-section'))`, { timeout: 30000, label: 'task value summary' });
       const actions = ['continue-task', 'set-task-budget', 'view-decisions', 'retry-task', 'export-task-result'];
       for (const action of actions) assert(await exists(client, `[data-action="${action}"]`), `${action} action`);

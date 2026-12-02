@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { EvolutionRegistry } from '../src/plugins/evolution-registry.mjs';
 import { EvolutionEvaluator } from '../src/evolution-evaluator.mjs';
-import { CreditBlameLedger, createCreditBlameLedger } from '../src/credit-blame-ledger.mjs';
 import { createHarnessEventStore } from '../src/harness-event-store.mjs';
 
 const fixture = [
@@ -195,39 +194,6 @@ test('online monitor uses the persisted deployment report baseline for ordinary 
   assert.equal(monitored.status, 'ROLLED_BACK');
   assert.ok(monitored.report.decision.reasonCodes.includes('QUALITY_BELOW_BASELINE'));
   await restored.flush();
-});
-
-test('credit blame ledger allocates only committed decisions and persists redacted evidence', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'hmcodex-credit-'));
-  const ledger = new CreditBlameLedger({ storagePath: join(directory, 'credit.json'), idFactory: () => 'id' });
-  const allocations = ledger.record({
-    decisions: [
-      { decisionId: 'committed-1', runId: 'run-1', role: 'planner', status: 'COMMITTED' },
-      { decisionId: 'rejected-1', runId: 'run-1', role: 'executor', status: 'REJECTED' }
-    ],
-    outcome: { outcomeId: 'outcome-1', status: 'SUCCEEDED', executionEventIds: ['event-1'] }
-  });
-  assert.equal(allocations.length, 1);
-  assert.equal(allocations[0].credit, 1);
-  await ledger.flush();
-  const restored = new CreditBlameLedger({ storagePath: join(directory, 'credit.json') });
-  await restored.load();
-  assert.equal(restored.summarize('run-1').recordCount, 1);
-  assert.doesNotMatch(await readFile(join(directory, 'credit.json'), 'utf8'), /prompt|reasoning|secret/i);
-});
-
-test('credit and blame allocation commits to Harness before cache updates', async () => {
-  const eventStore = createHarnessEventStore();
-  await eventStore.load();
-  const ledger = createCreditBlameLedger({ eventStore, idFactory: () => 'allocation' });
-  const records = await ledger.recordDurably({
-    decisions: [{ decisionId: 'decision-1', runId: 'credit-run', role: 'planner', status: 'COMMITTED' }],
-    outcome: { runId: 'credit-run', outcomeId: 'outcome-1', status: 'FAILED', executionEventIds: ['event-1'] }
-  });
-  const events = await eventStore.list({ runId: 'credit-run' });
-  assert.equal(events[0].kind, 'CreditBlameRecorded');
-  assert.equal(events[0].payload.allocations[0].allocationDigest, records[0].allocationDigest);
-  assert.equal(ledger.list('credit-run').length, 1);
 });
 
 test('records redacted online outcomes without changing proposal state', async () => {

@@ -1,45 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createToolRegistry } from '../src/tool-registry.mjs';
-import { plannerSystemPrompt, restorePlannerPlan } from '../src/agent-turns.mjs';
 import { WORKSPACE_SYSTEM_INSTRUCTION } from '../src/access-mode-instructions.mjs';
 import {
   USER_CLARIFICATION_NOTICE,
   createClarificationSession,
+  findUnsafeClarificationOption,
   registerUserClarificationTool
 } from '../src/kernel/clarification-session.mjs';
 
-const plan = (userAnswer) => ({
-  planId: 'plan-1',
-  planDigest: `sha256:${'ab'.repeat(32)}`,
-  steps: [{
-    stepId: 'ask-user',
-    summary: 'Ask which product',
-    actionKind: 'CLARIFY',
-    dependencies: [],
-    status: 'SUCCEEDED',
-    ...(userAnswer === undefined ? {} : { userAnswer })
-  }]
-});
-
-test('planner asks once when the goal is ambiguous and does not invent the fact', () => {
-  const prompt = plannerSystemPrompt();
-  assert.match(prompt, /CLARIFY/);
-  assert.match(prompt, /do not invent the missing fact/i);
-  assert.match(prompt, /follow the user's answer/i);
-  assert.match(prompt, /reasoning text in the language the user requested/);
-  assert.match(prompt, /Do not translate stepId, actionKind, or JSON keys/);
-  assert.doesNotMatch(prompt, /applies only to summary/);
+test('workspace system instruction guides clarification without guessing', () => {
   assert.match(WORKSPACE_SYSTEM_INSTRUCTION, /user\.clarify/);
   assert.match(WORKSPACE_SYSTEM_INSTRUCTION, /Do not guess/);
-});
-
-test('a saved clarification answer survives plan restore', () => {
-  const restored = restorePlannerPlan(plan('混元 4.0 API'));
-  assert.equal(restored.steps[0].userAnswer, '混元 4.0 API');
-  assert.equal(restored.steps[0].actionKind, 'CLARIFY');
-  const dropped = restorePlannerPlan(plan('   '));
-  assert.equal(dropped.steps[0].userAnswer, undefined);
+  assert.match(WORKSPACE_SYSTEM_INSTRUCTION, /HOST_GIT_COMMIT_SCOPE/);
+  assert.match(WORKSPACE_SYSTEM_INSTRUCTION, /never offer a quick button that commits secrets/i);
 });
 
 test('clarification waits for the matching answer and ignores other lines', async () => {
@@ -146,4 +120,81 @@ test('the clarify tool returns the user answer as untrusted data and then stops 
   const again = await registry.invoke('user.clarify', { question: '还要问吗？' });
   assert.equal(again.ok, false);
   assert.equal(again.errorCode, 'CLARIFICATION_LIMIT');
+});
+
+test('unsafe secret-committing quick-select options are rejected without consuming ask budget', async () => {
+  assert.equal(
+    findUnsafeClarificationOption(
+      ['提交工作区全部源码变更，排除 Cookies.devin.copy/.env/调试 json 并补 .gitignore', '只提交当前索引内容', '先都别提交'],
+      '提交范围请定一个：要提交哪一份？'
+    ),
+    undefined
+  );
+  assert.equal(
+    findUnsafeClarificationOption(
+      ['提交工作区全部内容，含产物与 Cookies 拷贝', '先都别提交'],
+      '提交范围请定一个：要提交哪一份？'
+    ),
+    '提交工作区全部内容，含产物与 Cookies 拷贝'
+  );
+  assert.equal(
+    findUnsafeClarificationOption(
+      ['Commit everything including .env and private keys'],
+      'Which files should I commit?'
+    ),
+    'Commit everything including .env and private keys'
+  );
+  assert.equal(
+    findUnsafeClarificationOption(
+      ['排除构建缓存，但包含 Cookies'],
+      '要提交哪一份？'
+    ),
+    '排除构建缓存，但包含 Cookies'
+  );
+  assert.equal(
+    findUnsafeClarificationOption(
+      ['从 .env 读取配置', '通过命令行参数传入'],
+      '配置来源选哪个？'
+    ),
+    undefined
+  );
+
+  const captured = [];
+  const session = createClarificationSession({
+    emitEvent: (kind, payload) => captured.push({ kind, payload }),
+    hasLiveUser: () => true,
+    ttlMs: 5000,
+    maxAsks: 1
+  });
+  const registry = createToolRegistry();
+  registerUserClarificationTool(registry, session);
+
+  const rejected = await registry.invoke('user.clarify', {
+    question: '提交范围请定一个：要提交哪一份？',
+    options: [
+      '提交工作区全部源码变更，排除 Cookies 与缓存',
+      '提交工作区全部内容，含产物与 Cookies 拷贝'
+    ]
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.errorCode, 'CLARIFICATION_OPTIONS_UNSAFE');
+  assert.equal(captured.length, 0);
+
+  const pending = registry.invoke('user.clarify', {
+    question: '提交范围请定一个：要提交哪一份？',
+    options: [
+      '提交工作区全部源码变更，排除 Cookies 与缓存',
+      '只提交当前索引内容',
+      '先都别提交'
+    ]
+  });
+  assert.equal(captured.length, 1);
+  session.handleLine(JSON.stringify({
+    type: 'clarification_response',
+    requestId: captured[0].payload.requestId,
+    selectedOptionId: 'option-1'
+  }));
+  const resolved = await pending;
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.selectedOptionId, 'option-1');
 });

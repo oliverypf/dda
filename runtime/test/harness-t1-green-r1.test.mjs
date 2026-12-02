@@ -43,18 +43,15 @@ test('T-t1-1: focus/read missing path returns WORKSPACE_* not TOOL_HANDLER_FAILE
       return true;
     }
   );
-  // Locator miss must also preserve a structured code (not collapse to TOOL_HANDLER_FAILED).
-  await assert.rejects(
-    registry.invoke('workspace.focus', {
-      path: 'desktop/src/domain/windows-desktop-cells.ts',
-      findText: 'DOES_NOT_EXIST_LOCATOR'
-    }),
-    (error) => {
-      assert.equal(error.code, 'EXCERPT_NOT_FOUND');
-      assert.notEqual(error.code, 'TOOL_HANDLER_FAILED');
-      return true;
-    }
-  );
+  // A locator miss is a valid read observation, not a handler failure.
+  const missingLocator = await registry.invoke('workspace.focus', {
+    path: 'desktop/src/domain/windows-desktop-cells.ts',
+    findText: 'DOES_NOT_EXIST_LOCATOR'
+  });
+  assert.equal(missingLocator.found, false);
+  assert.equal(missingLocator.errorCode, 'EXCERPT_NOT_FOUND');
+  assert.equal(missingLocator.matchCount, 0);
+  assert.equal(missingLocator.nextAction, 'RETRY_WITH_UNIQUE_LOCATOR_OR_LIST');
 });
 
 // T-t1-2: ≥3 WORKSPACE_NOT_FOUND focus → no TOOL_REPEATED_FAILURE; unrecoverable still hard-stops

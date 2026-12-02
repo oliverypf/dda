@@ -56,6 +56,8 @@
 | [design/prime-phase2b-cells-sandbox.md](design/prime-phase2b-cells-sandbox.md) | Phase-2b journal、OS 沙箱与 code cells（[#21](https://github.com/oliverypf/dda/pull/21)） |
 | [design/windows-cli-unsandboxed-cells.md](design/windows-cli-unsandboxed-cells.md) | Windows CLI 无 OS 沙箱 code cells（[#23](https://github.com/oliverypf/dda/pull/23)） |
 | [design/windows-desktop-code-cells.md](design/windows-desktop-code-cells.md) | Windows 桌面端 code cells（[#24](https://github.com/oliverypf/dda/pull/24)） |
+| [design/architecture-lessons-learned.md](design/architecture-lessons-learned.md) | dda 架构复盘与经验教训：有害/无用设计剖析与六条演进铁律 |
+| [design/lean-agent-architecture-design.md](design/lean-agent-architecture-design.md) | dda 精简强能力架构改造设计（Lean Harness v2：五层架构、物理清理清单与万行单体拆分方案） |
 
 ## 4. 稳定契约与实现自由
 

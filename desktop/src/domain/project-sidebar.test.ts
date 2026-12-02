@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { PROJECTLESS_ID, sidebarProjectIdForCwd, sidebarProjectIdForThread } from './project-sidebar';
+import {
+  PROJECTLESS_ID,
+  resolveDefaultNewTaskProjectId,
+  sidebarProjectIdForCwd,
+  sidebarProjectIdForThread,
+} from './project-sidebar';
 
 const projectIdForCwd = (cwd: string): string =>
   cwd.replaceAll('\\', '/').toLowerCase().includes('hmcodex-local') ? 'project:hmcodex-local' : `project:${cwd}`;
@@ -48,6 +53,76 @@ describe('sidebarProjectIdForCwd', () => {
       ...resolve,
       savedProjectId: () => undefined,
       mainCheckout: () => 'D:\\other',
+    })).toBe(PROJECTLESS_ID);
+  });
+});
+
+describe('resolveDefaultNewTaskProjectId', () => {
+  const savedProjectIds = new Set(['project:a', 'project:b']);
+
+  it('returns lastNewTaskProjectId when still saved and not archived', () => {
+    expect(resolveDefaultNewTaskProjectId({
+      lastNewTaskProjectId: 'project:a',
+      lastProjectId: 'project:b',
+      savedProjectIds,
+      isArchived: () => false,
+    })).toBe('project:a');
+  });
+
+  it('preserves PROJECTLESS_ID even when lastProjectId is a valid saved project', () => {
+    expect(resolveDefaultNewTaskProjectId({
+      lastNewTaskProjectId: PROJECTLESS_ID,
+      lastProjectId: 'project:b',
+      savedProjectIds,
+      isArchived: () => false,
+    })).toBe(PROJECTLESS_ID);
+  });
+
+  it('returns PROJECTLESS_ID when lastNewTaskProjectId is archived or removed', () => {
+    expect(resolveDefaultNewTaskProjectId({
+      lastNewTaskProjectId: 'project:a',
+      lastProjectId: 'project:b',
+      savedProjectIds,
+      isArchived: (id) => id === 'project:a',
+    })).toBe(PROJECTLESS_ID);
+
+    expect(resolveDefaultNewTaskProjectId({
+      lastNewTaskProjectId: 'project:removed',
+      lastProjectId: 'project:b',
+      savedProjectIds,
+      isArchived: () => false,
+    })).toBe(PROJECTLESS_ID);
+  });
+
+  it('falls back to lastProjectId when lastNewTaskProjectId is empty and lastProjectId is valid', () => {
+    expect(resolveDefaultNewTaskProjectId({
+      lastNewTaskProjectId: '',
+      lastProjectId: 'project:b',
+      savedProjectIds,
+      isArchived: () => false,
+    })).toBe('project:b');
+  });
+
+  it('returns PROJECTLESS_ID when both are empty or invalid', () => {
+    expect(resolveDefaultNewTaskProjectId({
+      lastNewTaskProjectId: '',
+      lastProjectId: '',
+      savedProjectIds,
+      isArchived: () => false,
+    })).toBe(PROJECTLESS_ID);
+
+    expect(resolveDefaultNewTaskProjectId({
+      lastNewTaskProjectId: '',
+      lastProjectId: 'project:b',
+      savedProjectIds,
+      isArchived: (id) => id === 'project:b',
+    })).toBe(PROJECTLESS_ID);
+
+    expect(resolveDefaultNewTaskProjectId({
+      lastNewTaskProjectId: '',
+      lastProjectId: 'project:missing',
+      savedProjectIds,
+      isArchived: () => false,
     })).toBe(PROJECTLESS_ID);
   });
 });

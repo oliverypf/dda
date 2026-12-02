@@ -21,6 +21,7 @@ pub struct TaskWorktree {
     pub branch: String,
     pub primary: PathBuf,
     pub base_commit: String,
+    pub primary_dirty_count: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -63,6 +64,11 @@ pub fn allocate_worktree(requested: &Path, session_id: &str) -> Result<TaskWorkt
         return Err("这个 git 仓库还没有提交，无法为并行任务创建 worktree。请等当前任务结束，或先提交一次。".to_string());
     }
     let primary = primary_worktree(requested)?;
+    let primary_dirty_count = git(&primary, &["status", "--porcelain"])
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
     let branch = unique_branch(&primary, session_id)?;
     let checkout = PathBuf::from(git(requested, &["rev-parse", "--show-toplevel"])?);
     let prefix = git(requested, &["rev-parse", "--show-prefix"])?;
@@ -73,7 +79,14 @@ pub fn allocate_worktree(requested: &Path, session_id: &str) -> Result<TaskWorkt
     }
     git(&primary, &["worktree", "add", "-b", &branch, &path.to_string_lossy(), &base_commit])
         .map_err(|error| format!("无法创建 worktree: {error}"))?;
-    let worktree = TaskWorktree { path, workspace, branch, primary, base_commit };
+    let worktree = TaskWorktree {
+        path,
+        workspace,
+        branch,
+        primary,
+        base_commit,
+        primary_dirty_count,
+    };
     if !worktree.workspace.is_dir() {
         release_worktree_if_unchanged(&worktree);
         return Err("所选子目录不存在于当前提交，无法创建并行工作区。".into());
@@ -289,6 +302,24 @@ mod tests {
         assert!(worktree.path.join("note.txt").is_file());
         git_ok(&worktree.primary, &["worktree", "remove", "--force", &worktree.path.to_string_lossy()]);
         git_ok(&worktree.primary, &["branch", "-D", &worktree.branch]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn allocate_worktree_records_primary_dirty_count() {
+        let root = temp_repo("primary-dirty");
+        let clean = allocate_worktree(&root, "session-clean").expect("clean worktree");
+        assert_eq!(clean.primary_dirty_count, 0);
+        assert_eq!(release_worktree_if_unchanged(&clean), WorktreeDisposition::Removed);
+
+        fs::write(root.join("readme.txt"), "edited\n").unwrap();
+        fs::write(root.join("extra.txt"), "untracked\n").unwrap();
+        let dirty = allocate_worktree(&root, "session-dirty-primary").expect("dirty primary worktree");
+        assert_eq!(dirty.primary_dirty_count, 2);
+        assert_eq!(release_worktree_if_unchanged(&dirty), WorktreeDisposition::Removed);
+        if let Some(parent) = dirty.path.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -47,6 +47,8 @@ for (const fail of [false, true]) {
     const list = await readThreadHistory({ ...options, listOnly: true });
     assert.equal(list.threads.length, 1);
     const history = await readThreadHistory({ ...options, threadId: list.threads[0].id });
+    const created = history.events.find((e) => e.payload.persistedKind === 'TaskRunCreated');
+    assert.equal(created?.payload.promptText, 'inspect');
     const response = history.events.find((e) => e.payload.persistedKind === (fail ? 'TaskRunFailed' : 'TaskRunCompleted'));
     assert.ok(response, result.stdout);
     assert.ok(response.payload.responseText?.includes(text), JSON.stringify(response));

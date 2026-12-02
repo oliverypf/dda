@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { installationEvidenceGap, directResponseSatisfied } from '../src/task-outcome-evidence.mjs';
 import { readableNetworkResponse } from '../src/web-lookup.mjs';
-import { runPlannerTurn } from '../src/agent-turns.mjs';
 
 test('a blocked installer and a successfully written guide cannot prove installation', () => {
   const goal = '这台机子上需要安装查看pptx的软件，安装一个';
@@ -37,13 +36,6 @@ test('the exact answer must match and must have no actions', () => {
   assert.equal(directResponseSatisfied('描述这张图片', '无法查看图片。', [{}], []), false);
   assert.equal(directResponseSatisfied('描述这张图片', '左上角有一个红色圆形。', [{}], []), true);
   assert.equal(directResponseSatisfied('reply with ok', 'ok', [], [{ name: 'shell.execute' }]), false);
-});
-
-test('a declared executable build gets an execution step without a planning-model call', async () => {
-  const result = await runPlannerTurn({ prompt: '编译exe', executableBuildRequest: true,
-    projectBuildCommand: { command: 'npm', args: ['run', 'build:windows:full-local'], cwd: 'desktop' } });
-  assert.deepEqual(result.plan.steps.map(step => step.actionKind), ['EXECUTE']);
-  assert.match(result.plan.steps[0].summary, /build:windows:full-local/);
 });
 
 test('declared install requirements override the prompt gate', () => {

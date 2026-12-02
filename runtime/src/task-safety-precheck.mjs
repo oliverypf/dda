@@ -1,5 +1,16 @@
 import { EXECUTION_MODES } from './runtime-safety-monitor.mjs';
-import { TASK_CLASSES } from './rule-router.mjs';
+
+export const TASK_CLASSES = Object.freeze(['inspect', 'modify', 'test', 'query', 'unknown']);
+
+export const requestsRepair = (prompt) => {
+  const clauses = String(prompt ?? '').toLowerCase().replaceAll('\u2019', "'").split(/[，,。.;；!！?？:\n]+/u);
+  return clauses.some(clause => {
+    const text = clause.trim();
+    if (/\bhow\s+to\b|如何|怎么修|上次的修复/u.test(text)) return false;
+    return /(?:^|\b(?:please|and|then|to|you|must|should|can|kindly)\s+)(?:fix|repair|correct)\b/u.test(text)
+      || ['修复', '修正', '修好', '修改实现'].some(word => text.includes(word));
+  });
+};
 
 const boundedPrompt = (prompt) => typeof prompt === 'string' && prompt.trim().length > 0 && prompt.length <= 100_000;
 

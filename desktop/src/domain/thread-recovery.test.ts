@@ -31,6 +31,16 @@ describe('threadRecoveryBlock', () => {
     expect(threadRecoveryBlock(thread({ checkpoint: checkpointAlias }))).toEqual(block);
   });
 
+  it('surfaces a verification-only recovery block for preserved execution evidence', () => {
+    expect(threadRecoveryBlock(thread({ checkpoint: { plan: { steps: [
+      { stepId: 'inspect', status: 'SUCCEEDED', verificationPending: true }
+    ] } } }))).toEqual({
+      reasonCode: 'VERIFICATION_SERVICE_UNAVAILABLE',
+      stepIds: ['inspect'],
+      verificationOnly: true
+    });
+  });
+
   it('prefers the summary field over checkpoint fallback', () => {
     const summary = { reasonCode: 'SIDE_EFFECT_OUTCOME_UNCERTAIN' as const, stepIds: ['a', 'b'] };
     const t = thread({ recoveryBlock: summary, checkpoint: { plan: { steps: [

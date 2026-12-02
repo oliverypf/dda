@@ -30,7 +30,7 @@ const parseJson = (text) => {
 
 const answerMap = (payload) => {
   const source = payload?.answers ?? payload?.result?.answers ?? payload?.decisions ?? payload?.result ?? payload;
-  if (!source || typeof source !== 'object' || Array.isArray(source)) return {};
+  if (!source || typeof source !== 'object') return {};
   if (Array.isArray(source)) {
     return Object.fromEntries(source
       .filter((item) => item && typeof item === 'object' && typeof item.id === 'string')
@@ -60,15 +60,41 @@ const normalizeAnswer = (value) => {
  * a finite-question decision call: Jev selects among supplied choices and never
  * receives tool access or permission to create new actions.
  */
+const parseRetryAfterMs = (headers, fallbackMs) => {
+  const raw = typeof headers?.get === 'function' ? headers.get('retry-after') : headers?.['retry-after'];
+  if (typeof raw === 'string' || typeof raw === 'number') {
+    const seconds = Number(String(raw).trim());
+    if (Number.isFinite(seconds) && seconds >= 0) return Math.min(2000, Math.round(seconds * 1000));
+  }
+  return fallbackMs;
+};
+
+const sleepWithAbort = (ms, signal) => new Promise((resolve, reject) => {
+  if (ms <= 0) { resolve(); return; }
+  if (signal?.aborted) { reject(signal.reason ?? errorWithCode('JEV_CANCELLED')); return; }
+  const timer = setTimeout(() => {
+    signal?.removeEventListener?.('abort', onAbort);
+    resolve();
+  }, ms);
+  timer.unref?.();
+  const onAbort = () => {
+    clearTimeout(timer);
+    reject(signal?.reason ?? errorWithCode('JEV_CANCELLED'));
+  };
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+});
+
 export class JevClient {
   #endpoint;
   #apiKey;
   #model;
   #timeoutMs;
   #verificationTimeoutMs;
+  #retry429Limit;
+  #retry429BaseDelayMs;
   #fetch;
 
-  constructor({ endpoint = DEFAULT_ENDPOINT, apiKey, model = DEFAULT_MODEL, timeoutMs = 1200, verificationTimeoutMs = 15000, fetchImpl = globalThis.fetch } = {}) {
+  constructor({ endpoint = DEFAULT_ENDPOINT, apiKey, model = DEFAULT_MODEL, timeoutMs = 1200, verificationTimeoutMs = 15000, retry429Limit = 2, retry429BaseDelayMs = 300, fetchImpl = globalThis.fetch } = {}) {
     if (typeof endpoint !== 'string' || !endpoint.trim()) throw new Error('JEV_ENDPOINT_REQUIRED');
     if (typeof fetchImpl !== 'function') throw new Error('JEV_FETCH_UNAVAILABLE');
     this.#endpoint = endpoint.trim();
@@ -77,6 +103,8 @@ export class JevClient {
     this.#timeoutMs = Number.isFinite(Number(timeoutMs)) ? Math.max(100, Math.min(10000, Math.trunc(Number(timeoutMs)))) : 1200;
     this.#verificationTimeoutMs = Number.isFinite(Number(verificationTimeoutMs))
       ? Math.max(100, Math.min(60000, Math.trunc(Number(verificationTimeoutMs)))) : 15000;
+    this.#retry429Limit = Number.isFinite(Number(retry429Limit)) ? Math.max(0, Math.min(4, Math.trunc(Number(retry429Limit)))) : 2;
+    this.#retry429BaseDelayMs = Number.isFinite(Number(retry429BaseDelayMs)) ? Math.max(0, Math.min(2000, Math.trunc(Number(retry429BaseDelayMs)))) : 300;
     this.#fetch = fetchImpl;
   }
 
@@ -101,24 +129,36 @@ export class JevClient {
     else signal?.addEventListener?.('abort', abort, { once: true });
     const startedAtMs = Date.now();
     try {
-      if (controller.signal.aborted) throw controller.signal.reason;
-      preferStableConnect();
-      const response = await this.#fetch(this.#endpoint, {
-        method: 'POST',
-        headers: {
-          accept: 'application/json',
-          'content-type': 'application/json',
-          authorization: `Bearer ${this.#apiKey}`
-        },
-        body: JSON.stringify({
-          model: this.#model,
-          state: clone(state),
-          questions: wireQuestions(questions)
-        }),
-        signal: controller.signal
+      const requestBody = JSON.stringify({
+        model: this.#model,
+        state: clone(state),
+        questions: wireQuestions(questions)
       });
-      const raw = await response.text();
-      if (controller.signal.aborted) throw controller.signal.reason;
+      let response;
+      let raw = '';
+      for (let attempt = 0; ; attempt += 1) {
+        if (controller.signal.aborted) throw controller.signal.reason;
+        preferStableConnect();
+        response = await this.#fetch(this.#endpoint, {
+          method: 'POST',
+          headers: {
+            accept: 'application/json',
+            'content-type': 'application/json',
+            authorization: `Bearer ${this.#apiKey}`
+          },
+          body: requestBody,
+          signal: controller.signal
+        });
+        raw = await response.text();
+        if (controller.signal.aborted) throw controller.signal.reason;
+        if (response.status === 429 && attempt < this.#retry429Limit) {
+          const fallbackDelayMs = Math.min(2000, this.#retry429BaseDelayMs * (2 ** attempt));
+          const delayMs = parseRetryAfterMs(response.headers, fallbackDelayMs);
+          await sleepWithAbort(delayMs, controller.signal);
+          continue;
+        }
+        break;
+      }
       if (!response.ok) throw errorWithCode(`JEV_HTTP_${response.status}`);
       if (raw.length > MAX_RESPONSE_CHARS) throw errorWithCode('JEV_RESPONSE_TOO_LARGE');
       const payload = parseJson(raw);

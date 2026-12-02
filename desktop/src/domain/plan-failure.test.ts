@@ -36,6 +36,20 @@ it('keeps an uncertain compound claim visible alongside successful build, test a
   expect(planFailureMessage(payload, failure.text, failure.code)).toContain('验收结果待确认');
 });
 
+it('separates a verification outage from an execution failure', () => {
+  const text = planFailureMessage({
+    code: 'VERIFICATION_SERVICE_UNAVAILABLE',
+    stepId: 'inspect-workspace',
+    reportStatus: 'UNCERTAIN',
+    nextAction: 'RESTORE_VERIFICATION_SERVICE',
+    failureCodes: ['VERIFICATION_SERVICE_UNAVAILABLE']
+  }, '验证服务暂时无法确认结果，已保留执行记录。', 'VERIFICATION_SERVICE_UNAVAILABLE');
+  expect(text).toContain('已完成执行，验收待确认');
+  expect(text).toContain('执行记录和证据已保留');
+  expect(text).toContain('已执行动作不会自动重放');
+  expect(text).not.toContain('前置步骤失败');
+});
+
 it('distinguishes contradicted counts from missing evidence and verification service outages without a receipts object', () => {
   const conflict = buildTestVerificationFailure({
     failureCodes: ['BUILD_TEST_CONCLUSION_CONFLICT'], checks: [

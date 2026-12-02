@@ -1,20 +1,24 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { persistJsonFile } from '../persistent-json-store.mjs';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Tracks processes this application started. Reclaim only consults that
- * record and the process command line; it never scans the system process table.
+ * record and an identity marker owned by the child; it never scans the system
+ * process table.
  */
 export function createProcessSupervisor({ platform = process.platform, registryPath } = {}) {
   const records = new Map();
+  const ownerId = randomUUID();
 
   const persist = async () => {
     if (!registryPath) return;
     const snapshot = [...records.values()].map((record) => ({
+      ownerId,
       processId: record.processId,
       pid: record.pid,
       pgid: record.pgid,
@@ -26,7 +30,19 @@ export function createProcessSupervisor({ platform = process.platform, registryP
       cancelState: record.cancelState
     }));
     await mkdir(dirname(registryPath), { recursive: true, mode: 0o700 });
-    await writeFile(registryPath, `${JSON.stringify({ schemaVersion: '1.0', processes: snapshot })}\n`, { mode: 0o600 });
+    await persistJsonFile(registryPath, { schemaVersion: '1.0', processes: snapshot }, {
+      merge: (existing, incoming) => {
+        const prior = Array.isArray(existing?.processes) ? existing.processes : [];
+        const ownIds = new Set(snapshot.map((record) => record.processId));
+        return {
+          schemaVersion: '1.0',
+          processes: [
+            ...prior.filter((record) => record?.ownerId !== ownerId && !ownIds.has(record?.processId)),
+            ...incoming.processes
+          ]
+        };
+      }
+    });
   };
 
   return {
@@ -36,9 +52,12 @@ export function createProcessSupervisor({ platform = process.platform, registryP
         throw new Error('PROCESS_SPEC_INVALID');
       }
       const detached = platform !== 'win32';
+      const marker = typeof spec.marker === 'string' && spec.marker
+        ? `${spec.marker}#${randomUUID()}`
+        : undefined;
       const child = spawn(spec.executable, spec.argv, {
         cwd: spec.cwd,
-        env: spec.env,
+        env: { ...(spec.env ?? process.env), ...(marker ? { DDA_PROCESS_MARKER: marker } : {}) },
         detached,
         stdio: spec.stdio ?? ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
@@ -53,7 +72,7 @@ export function createProcessSupervisor({ platform = process.platform, registryP
         runId: spec.runId,
         commandDigest: spec.commandDigest,
         timeoutMs: spec.timeoutMs,
-        marker: spec.marker,
+        marker,
         cancelState: 'RUNNING',
         child
       };
@@ -113,16 +132,28 @@ export function createProcessSupervisor({ platform = process.platform, registryP
   };
 }
 
-async function commandLineIncludes(pid, marker) {
+async function processIdentityMatches(pid, marker) {
   try {
-    const raw = await readFile(`/proc/${pid}/cmdline`);
-    return raw.includes(marker);
+    const environment = (await readFile(`/proc/${pid}/environ`, 'utf8')).split('\0');
+    if (environment.includes(`DDA_PROCESS_MARKER=${marker}`)) return true;
+  } catch {
+    // Older records do not have an environment marker. Fall back to an exact
+    // argv token so a path that merely contains the marker cannot match.
+  }
+  try {
+    const argv = (await readFile(`/proc/${pid}/cmdline`, 'utf8')).split('\0').filter(Boolean);
+    return argv.includes(marker);
   } catch {
     return false;
   }
 }
 
-export async function reclaimRecordedProcesses(registryPath, { graceMs = 500, now = Date.now(), maxAgeMs = 24 * 60 * 60 * 1000 } = {}) {
+export async function reclaimRecordedProcesses(registryPath, {
+  graceMs = 500,
+  now = Date.now(),
+  maxAgeMs = 24 * 60 * 60 * 1000,
+  platform = process.platform
+} = {}) {
   let parsed;
   try {
     parsed = JSON.parse(await readFile(registryPath, 'utf8'));
@@ -131,19 +162,42 @@ export async function reclaimRecordedProcesses(registryPath, { graceMs = 500, no
   }
   const processes = Array.isArray(parsed?.processes) ? parsed.processes : [];
   const reclaimed = [];
+  const remaining = [];
   for (const record of processes) {
-    if (!Number.isInteger(record?.pid) || record.pid <= 1 || typeof record.marker !== 'string' || !record.marker) continue;
-    if (!Number.isInteger(record.startedAtMs) || now - record.startedAtMs > maxAgeMs || now + 60_000 < record.startedAtMs) continue;
-    if (process.platform === 'win32') continue;
-    if (!await commandLineIncludes(record.pid, record.marker)) continue;
+    if (!Number.isInteger(record?.pid) || record.pid <= 1 || typeof record.marker !== 'string' || !record.marker) {
+      remaining.push(record);
+      continue;
+    }
+    if (!Number.isInteger(record.startedAtMs) || now - record.startedAtMs > maxAgeMs || now + 60_000 < record.startedAtMs) {
+      remaining.push(record);
+      continue;
+    }
+    if (platform !== 'linux') {
+      remaining.push(record);
+      continue;
+    }
+    if (!await processIdentityMatches(record.pid, record.marker)) {
+      remaining.push(record);
+      continue;
+    }
     const signalTarget = record.pgid && record.pgid === record.pid ? -record.pid : record.pid;
-    try { process.kill(signalTarget, 'SIGTERM'); } catch { continue; }
+    try { process.kill(signalTarget, 'SIGTERM'); } catch {
+      remaining.push(record);
+      continue;
+    }
     await delay(graceMs);
     try { process.kill(signalTarget, 0); process.kill(signalTarget, 'SIGKILL'); } catch { /* exited */ }
     reclaimed.push({ pid: record.pid, processId: record.processId });
   }
   if (reclaimed.length > 0) {
-    await writeFile(registryPath, `${JSON.stringify({ schemaVersion: '1.0', processes: [] })}\n`, { mode: 0o600 }).catch(() => undefined);
+    const reclaimedIds = new Set(reclaimed.map((record) => record.processId));
+    await persistJsonFile(registryPath, { schemaVersion: '1.0', processes: remaining }, {
+      merge: (existing) => ({
+        schemaVersion: '1.0',
+        processes: (Array.isArray(existing?.processes) ? existing.processes : [])
+          .filter((record) => !reclaimedIds.has(record?.processId))
+      })
+    }).catch(() => undefined);
   }
   return { reclaimed };
 }

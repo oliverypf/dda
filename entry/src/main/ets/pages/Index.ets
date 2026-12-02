@@ -209,6 +209,7 @@ struct Index {
   }
 
   private async restoreLocalWorkbench(): Promise<void> {
+    const wasSwitching = this.switching;
     this.switching = true;
     this.hydrated = false;
     try {
@@ -244,7 +245,7 @@ struct Index {
       this.connectionState = ConnectionState.Error;
       this.statusText = '本机工作台加载失败：' + (error as Error).message;
     } finally {
-      this.switching = false;
+      if (!wasSwitching) { this.switching = false; }
     }
   }
 
@@ -412,7 +413,7 @@ struct Index {
     }.width('100%').height('100%')
       .bindSheet($$this.settingsOpen, this.settingsDialog(), {
         preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT, width: Math.min(600, this.availableWidth - 24),
-        onDisappear: () => { this.editKey = ''; }, dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface')
+        onDisappear: () => { this.editKey = ''; this.editJevKey = ''; }, dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface')
       })
       .onAreaChange((_old: Area, area: Area) => {
         const width = Number(area.width);

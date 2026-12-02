@@ -4,8 +4,14 @@ import { dirname, resolve } from 'node:path';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..');
-const s = readFileSync(resolve(root, 'src/main.ts'), 'utf8');
-const c = readFileSync(resolve(root, 'src/styles.css'), 'utf8');
+const argv = process.argv.slice(2);
+const option = (flag, fallback) => {
+  const idx = argv.indexOf(flag);
+  return idx >= 0 && argv[idx + 1] ? resolve(argv[idx + 1]) : fallback;
+};
+const noWrite = argv.includes('--no-write');
+const s = readFileSync(option('--main', resolve(root, 'src/main.ts')), 'utf8');
+const c = readFileSync(option('--styles', resolve(root, 'src/styles.css')), 'utf8');
 
 const checks = {
   'S3-01-six-pages': ['workbench', 'runs', 'workspace', 'memory', 'safety', 'diagnostics'].every(
@@ -38,11 +44,13 @@ const missing = Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k);
 const payload = { checkedAtMs: Date.now(), total: Object.keys(checks).length, missing, checks };
 
 const artifactDir = resolve(root, '..', 'docs', 'artifacts');
-const artifactPath = resolve(artifactDir, 'WINDOWS_PHASE3_EVIDENCE.json');
-mkdirSync(artifactDir, { recursive: true });
-writeFileSync(artifactPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+const artifactPath = option('--artifact', resolve(artifactDir, 'WINDOWS_PHASE3_EVIDENCE.json'));
+if (!noWrite) {
+  mkdirSync(dirname(artifactPath), { recursive: true });
+  writeFileSync(artifactPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+}
 
 process.stdout.write(JSON.stringify(payload, null, 2) + '\n');
-process.stdout.write('artifact=' + artifactPath + '\n');
+if (!noWrite) process.stdout.write('artifact=' + artifactPath + '\n');
 process.exitCode = missing.length ? 1 : 0;
 

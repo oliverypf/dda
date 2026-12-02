@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
-  applyRuntimeSubAgentEvent,
+  appendTimelineItem,
   beginRun,
   cancelPendingApprovals,
   expireRequestedApprovals,
   completeStreamingAgent,
   completeStreamingResponses,
   streamingResponseItemId,
+  streamingThinkingItemId,
   createInitialReadModel,
   setActiveThread,
   setThreads,
@@ -18,10 +19,8 @@ import {
   setWorkspace,
   setWorkspaceFile,
   upsertStreamingAgent,
-  discardStreamingTail,
-  upsertSubAgent
+  discardStreamingTail
 } from './store';
-import type { RuntimeEvent } from './models';
 
 describe('HarnessReadModel store', () => {
   it('expires requests at the deadline without changing approved or undated records', () => {
@@ -123,6 +122,27 @@ describe('HarnessReadModel store', () => {
     expect(replies.map((entry) => entry.body)).toEqual(['先看工作区。', '再改一处。']);
     expect(replies[0]?.status).toBe('COMPLETE');
     expect(replies[1]?.status).toBe('STREAMING');
+  });
+
+  it('scopes streaming response and thinking item IDs by stepId and attempt without breaking legacy IDs', () => {
+    expect(streamingResponseItemId('run-1', 1)).toBe('run-1-response-r1');
+    expect(streamingThinkingItemId('run-1', 1)).toBe('run-1-thinking-r1');
+    const stepA1 = streamingResponseItemId('run-1', 1, { stepId: 'step-a', attempt: 1 });
+    const stepB1 = streamingResponseItemId('run-1', 1, { stepId: 'step-b', attempt: 1 });
+    const stepA2 = streamingResponseItemId('run-1', 1, { stepId: 'step-a', attempt: 2 });
+    expect(new Set([stepA1, stepB1, stepA2]).size).toBe(3);
+    expect(streamingThinkingItemId('run-1', 1, { stepId: 'step-a', attempt: 1 })).not.toBe(
+      streamingThinkingItemId('run-1', 1, { stepId: 'step-b', attempt: 1 })
+    );
+
+    let model = upsertStreamingAgent(createInitialReadModel(), stepA1, '第一阶段结论。', false, 'run-1');
+    model = completeStreamingResponses(model, 'run-1');
+    model = appendTimelineItem(model, { kind: 'STATUS', title: '工具调用', body: '读取网页', status: 'COMPLETE', runId: 'run-1' });
+    model = upsertStreamingAgent(model, stepB1, '最终报告。', true, 'run-1');
+    const runItems = model.timeline.filter((entry) => entry.runId === 'run-1');
+    expect(runItems.map((entry) => entry.kind)).toEqual(['AGENT', 'STATUS', 'AGENT']);
+    expect(runItems[0]?.body).toBe('第一阶段结论。');
+    expect(runItems[2]?.body).toBe('最终报告。');
   });
 
   it('discardStreamingTail keeps earlier rounds and ignores COMPLETE bubbles', () => {
@@ -372,136 +392,6 @@ describe('HarnessReadModel store', () => {
       { requestId: 'approval-2', state: 'APPROVED' }
     ]);
     expect(settled.projectionVersion).toBeGreaterThan(initial.projectionVersion);
-  });
-
-  it('tracks sub-agent work and closes active agents with the parent run', () => {
-    let model = beginRun(createInitialReadModel(), '并行检查工作区');
-    model = upsertSubAgent(model, {
-      agentId: 'workspace-scan',
-      name: '结构扫描',
-      task: '扫描授权工作区',
-      state: 'RUNNING'
-    });
-    expect(model.subAgents).toHaveLength(1);
-    expect(model.subAgents[0]).toMatchObject({
-      agentId: 'workspace-scan',
-      name: '结构扫描',
-      task: '扫描授权工作区',
-      state: 'RUNNING'
-    });
-
-    const cancelled = setRunState(model, 'CANCELLED');
-    expect(cancelled.subAgents[0].state).toBe('CANCELLED');
-    expect(cancelled.activeRun?.state).toBe('CANCELLED');
-  });
-
-  it('projects real Cordis role events into sub-agent status', () => {
-    let model = beginRun(createInitialReadModel(), '执行多角色任务');
-    const event = (kind: string, payload: Record<string, unknown>, sequence: number, runId = 'run-runtime'): RuntimeEvent => ({
-      type: 'runtime_event',
-      schemaVersion: '1.0',
-      runId,
-      sequence,
-      kind,
-      payload,
-      emittedAtMs: sequence
-    });
-
-    // Allocation creates STARTING rows keyed by runId+role; BUSY is not work.
-    model = applyRuntimeSubAgentEvent(model, event('role.contexts_allocated', {
-      contexts: [
-        { contextId: 'ctx-executor', role: 'executor', model: 'test-model', isolation: 'DEDICATED' },
-        { contextId: 'ctx-verifier', role: 'verifier', model: 'rule', isolation: 'DEDICATED' }
-      ]
-    }, 1));
-    expect(model.subAgents).toMatchObject([
-      { agentId: 'ctx-executor', name: '执行 Agent', state: 'STARTING' },
-      { agentId: 'ctx-verifier', name: '结果验证（规则）', state: 'STARTING' }
-    ]);
-
-    // model.request_started moves only this run's executor to RUNNING.
-    model = applyRuntimeSubAgentEvent(model, event('model.request_started', {}, 2));
-    expect(model.subAgents.find((a) => a.agentId === 'ctx-executor')).toMatchObject({ state: 'RUNNING', workStarted: true });
-    expect(model.subAgents.find((a) => a.agentId === 'ctx-verifier')).toMatchObject({ state: 'STARTING' });
-
-    // tool.call_requested / tool.result update the executor copy.
-    model = applyRuntimeSubAgentEvent(model, event('tool.call_requested', { name: 'shell.execute' }, 3));
-    expect(model.subAgents.find((a) => a.agentId === 'ctx-executor')).toMatchObject({ state: 'RUNNING' });
-    model = applyRuntimeSubAgentEvent(model, event('tool.result', { name: 'shell.execute', ok: true }, 4));
-    expect(model.subAgents.find((a) => a.agentId === 'ctx-executor')).toMatchObject({ state: 'WAITING' });
-
-    // verification.started: verifier RUNNING, executor WAITING.
-    model = applyRuntimeSubAgentEvent(model, event('verification.started', { attempt: 1 }, 5));
-    expect(model.subAgents.find((a) => a.agentId === 'ctx-verifier')).toMatchObject({ state: 'RUNNING', workStarted: true });
-    expect(model.subAgents.find((a) => a.agentId === 'ctx-executor')).toMatchObject({ state: 'WAITING' });
-
-    // verification.completed PASS/FAIL.
-    model = applyRuntimeSubAgentEvent(model, event('verification.completed', { status: 'PASS' }, 6));
-    expect(model.subAgents.find((a) => a.agentId === 'ctx-verifier')).toMatchObject({ state: 'SUCCEEDED' });
-
-    // Events for a different runId change nothing.
-    const before = JSON.stringify(model.subAgents);
-    model = applyRuntimeSubAgentEvent(model, event('model.request_started', {}, 7, 'run-other'));
-    expect(JSON.stringify(model.subAgents)).toBe(before);
-
-    // Terminal run.state_changed: started rows settle, never-started rows SKIPPED.
-    model = applyRuntimeSubAgentEvent(model, event('run.state_changed', { to: 'SUCCEEDED' }, 8));
-    const term = model.subAgents;
-    expect(term.find((a) => a.agentId === 'ctx-executor')).toMatchObject({ state: 'SUCCEEDED' });
-    expect(term.find((a) => a.agentId === 'ctx-verifier')).toMatchObject({ state: 'SUCCEEDED' });
-  });
-
-  it('approval DECLINED stops the executor and later events do not revive it', () => {
-    let model = beginRun(createInitialReadModel(), '任务');
-    const event = (kind: string, payload: Record<string, unknown>, sequence: number): RuntimeEvent => ({
-      type: 'runtime_event', schemaVersion: '1.0', runId: 'run-runtime', sequence, kind, payload, emittedAtMs: sequence
-    });
-    model = applyRuntimeSubAgentEvent(model, event('role.contexts_allocated', { contexts: [{ contextId: 'ctx-executor', role: 'executor', model: 'test-model', isolation: 'DEDICATED' }] }, 1));
-    model = applyRuntimeSubAgentEvent(model, event('model.request_started', {}, 2));
-    model = applyRuntimeSubAgentEvent(model, event('approval.resolved', { state: 'DECLINED' }, 3));
-    expect(model.subAgents.find((a) => a.agentId === 'ctx-executor')).toMatchObject({ state: 'FAILED' });
-    // Later events must not resurrect a failed role.
-    model = applyRuntimeSubAgentEvent(model, event('model.text_delta', {}, 4));
-    expect(model.subAgents.find((a) => a.agentId === 'ctx-executor')).toMatchObject({ state: 'FAILED' });
-  });
-
-  it('BUSY is not work evidence; reconciled crashed contexts fail', () => {
-    let model = beginRun(createInitialReadModel(), '任务');
-    const event = (kind: string, payload: Record<string, unknown>, sequence: number): RuntimeEvent => ({
-      type: 'runtime_event', schemaVersion: '1.0', runId: 'run-runtime', sequence, kind, payload, emittedAtMs: sequence
-    });
-    model = applyRuntimeSubAgentEvent(model, event('role.contexts_allocated', { contexts: [
-      { contextId: 'ctx-executor', role: 'executor', model: 'test-model', isolation: 'DEDICATED' },
-      { contextId: 'ctx-verifier', role: 'verifier', model: 'test-model', isolation: 'DEDICATED' }
-    ] }, 1));
-    model = applyRuntimeSubAgentEvent(model, event('RoleContextStateChanged', {
-      contextId: 'ctx-executor', role: 'executor', from: 'READY', to: 'BUSY'
-    }, 2));
-    expect(model.subAgents.find((agent) => agent.agentId === 'ctx-executor')?.state).toBe('STARTING');
-    model = applyRuntimeSubAgentEvent(model, event('role.contexts_reconciled', {
-      reconciled: 1,
-      contexts: [{ contextId: 'ctx-verifier', role: 'verifier', state: 'FAILED', reason: 'OWNER_PROCESS_LOST' }]
-    }, 3));
-    expect(model.subAgents.find((agent) => agent.agentId === 'ctx-verifier')).toMatchObject({
-      state: 'FAILED'
-    });
-  });
-
-  it('keeps another task session out of this task when contexts are reconciled together', () => {
-    let model = beginRun(createInitialReadModel(), '任务');
-    const event = (kind: string, payload: Record<string, unknown>, sequence: number): RuntimeEvent => ({
-      type: 'runtime_event', schemaVersion: '1.0', runId: 'run-new', clientSessionId: 'ui-new',
-      sequence, kind, payload, emittedAtMs: sequence
-    });
-    model = applyRuntimeSubAgentEvent(model, event('role.contexts_reconciled', {
-      reconciled: 2,
-      contexts: [
-        { contextId: 'ctx-other', role: 'planner', runId: 'run-old', sessionId: 'ui-old', state: 'FAILED', reason: 'OWNER_PROCESS_LOST' },
-        { contextId: 'ctx-mine', role: 'executor', runId: 'run-prev', sessionId: 'ui-new', state: 'FAILED', reason: 'OWNER_PROCESS_LOST' }
-      ]
-    }, 1));
-    expect(model.subAgents.find((agent) => agent.agentId === 'ctx-other')).toBeUndefined();
-    expect(model.subAgents.find((agent) => agent.agentId === 'ctx-mine')).toMatchObject({ state: 'FAILED' });
   });
 
   it('projects workspace navigation and a selected file without mutating prior state', () => {

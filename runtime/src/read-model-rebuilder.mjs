@@ -3,7 +3,7 @@ import { persistJsonFile, readPersistentJsonFile } from './persistent-json-store
 import { createHarnessEventStore, validateHarnessEvent } from './harness-event-store.mjs';
 
 const SCHEMA_VERSION = '1.0';
-const PROJECTION_VERSION = 10;
+const PROJECTION_VERSION = 11;
 const MAX_EVENTS = 100_000;
 const MAX_RUNS = 4_096;
 // Array input stays bounded; streamed rebuilds can project a larger timeline
@@ -14,13 +14,14 @@ const RUN_STATES = new Set([
   'CREATED', 'CLASSIFYING', 'PRECHECKING', 'ROUTING', 'ALLOCATING_CONTEXTS',
   'PLANNING', 'SAFETY_EVALUATING', 'WAITING_APPROVAL', 'EXECUTING', 'VERIFYING',
   'DIAGNOSING', 'RECOVERING', 'PAUSING', 'PAUSED', 'PAUSED_UNSUPPORTED',
-  'SUCCEEDED', 'FAILED', 'CANCELLED', 'QUARANTINED'
+  'CANCELLING', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'QUARANTINED'
 ]);
 const SYSTEM_RUN_PREFIX = /^(?:thread|plugin|evolution|memory)[:_]/iu;
 const CRITICAL_EVENT_KINDS = new Set([
   'RunStateChanged',
   'TaskRunCreated',
   'TaskRunCompleted',
+  'TaskRunPaused',
   'ActionRequested',
   'TaskRunFailed',
   'ApprovalRequested',
@@ -58,6 +59,7 @@ const KNOWN_EVENT_KINDS = new Set([
   'GitStateObserved',
   'TaskRunCreated',
   'TaskRunCompleted',
+  'TaskRunPaused',
   'TaskRunFailed',
   'DecisionTraceEvent',
   'FeedbackFactRecorded',
@@ -89,9 +91,31 @@ const KNOWN_EVENT_KINDS = new Set([
   'DreamRunStarted',
   'DreamPhaseCheckpointed',
   'DreamRunFinished',
-  'DreamRunReconciled'
-  ,'CandidateVerificationSample', 'CandidateVerificationCompleted'
+  'DreamRunReconciled',
+  'CandidateVerificationSample', 'CandidateVerificationCompleted',
+  'PlanStateChanged',
+  'TaskContinuationStarted',
+  'TaskFileWritten',
+  'TaskHarnessProgress',
+  'TaskWriteEffectUnverified',
+  'BuildTestConclusionsReviewed',
+  'BuildTestProcessObserved',
+  'BuildTestReportClarificationReviewed',
+  'BuildTestReportCompleted',
+  'CandidateSelectionEvaluated',
+  'DecisionLayerEvaluated',
+  'DecisionWorkspaceContextCollected',
+  'DeliverableFileVerified',
+  'DocumentReportRepairAttempted',
+  'DynamicPluginActivation',
+  'ReadStepConclusionQualified',
+  'ReadonlyResumeObservationsImported',
+  'RoleWorkflowsSelected',
+  'ToolActionNotExecuted',
+  'VerificationRetryStarted'
 ]);
+
+export const REBUILDER_KNOWN_EVENT_KINDS = Object.freeze([...KNOWN_EVENT_KINDS]);
 
 // These facts feed dedicated read models or runtime recovery. Showing them in
 // the conversation duplicates other UI and makes historical dashboard loads
@@ -136,7 +160,14 @@ const NON_CONVERSATIONAL_TIMELINE_KINDS = new Set([
   'DreamRunFinished',
   'DreamRunReconciled',
   'CandidateVerificationSample',
-  'CandidateVerificationCompleted'
+  'CandidateVerificationCompleted',
+  'DecisionWorkspaceContextCollected',
+  'RoleWorkflowsSelected',
+  'ReadonlyResumeObservationsImported',
+  'ReadStepConclusionQualified',
+  'BuildTestConclusionsReviewed',
+  'BuildTestReportClarificationReviewed',
+  'DocumentReportRepairAttempted'
 ]);
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -206,6 +237,7 @@ const eventLabel = (event) => text(event.kind, 'Runtime event', 120);
 const eventStatus = (event, payload, run) => {
   if (event.kind === 'RunStateChanged') return normalizeRunState(event.to ?? payload.to) ?? run.state;
   if (event.kind === 'TaskRunCompleted') return 'SUCCEEDED';
+  if (event.kind === 'TaskRunPaused') return 'PAUSED';
   if (event.kind === 'TaskRunFailed') return text(payloadOf(event).outcomeStatus, 'FAILED', 40).toUpperCase();
   if (event.kind === 'ActionFailed' || event.kind === 'LeaseExecutionFailed') return 'FAILED';
   if (typeof payload.status === 'string') return text(payload.status, '', 40).toUpperCase();
@@ -327,7 +359,7 @@ const addTimeline = (projection, event, run) => {
   return true;
 };
 
-const applyEvent = (projection, event, runs) => {
+const applyEvent = (projection, event, runs, indexes) => {
   const payload = payloadOf(event);
   let run = runs.get(event.runId);
   if (!run) {
@@ -387,13 +419,16 @@ const applyEvent = (projection, event, runs) => {
   } else if (event.kind === 'TaskRunCompleted') {
     run.state = 'SUCCEEDED';
     run.terminal = true;
+  } else if (event.kind === 'TaskRunPaused') {
+    run.state = 'PAUSED';
+    run.terminal = false;
   } else if (event.kind === 'TaskRunFailed') {
     run.state = text(payload.outcomeStatus, 'FAILED', 40).toUpperCase() === 'CANCELLED' ? 'CANCELLED' : 'FAILED';
     run.terminal = true;
   }
   if (event.kind === 'ApprovalRequested' || event.kind === 'ApprovalResolved') {
     const requestId = text(payload.requestId ?? payload.approvalId, `approval-${event.runId}-${event.sequence}`, 240);
-    const existing = projection.approvals.find((approval) => approval.requestId === requestId);
+    const existing = indexes?.approvals.get(requestId) ?? projection.approvals.find((approval) => approval.requestId === requestId);
     const approval = {
       requestId,
       runId: event.runId,
@@ -403,7 +438,10 @@ const applyEvent = (projection, event, runs) => {
       createdAtMs: safeNumber(payload.createdAtMs, eventTime(event))
     };
     if (existing) Object.assign(existing, approval);
-    else projection.approvals.push(approval);
+    else {
+      projection.approvals.push(approval);
+      indexes?.approvals.set(requestId, approval);
+    }
   }
   if (event.kind === 'WorkspaceSnapshotCreated') {
     projection.workspace = {
@@ -444,8 +482,12 @@ const applyEvent = (projection, event, runs) => {
     const outcomeId = text(payload.outcomeId, `task-outcome-${event.runId}`, 240);
     const status = text(payload.outcomeStatus, event.kind === 'TaskRunCompleted' ? 'SUCCEEDED' : 'FAILED', 40).toUpperCase();
     const outcome = { outcomeId, runId: event.runId, status, sourceEventIds: [event.eventId], eventSequence: event.sequence };
-    const existing = projection.outcomes.find((item) => item.outcomeId === outcomeId);
-    if (existing) Object.assign(existing, outcome); else projection.outcomes.push(outcome);
+    const existing = indexes?.outcomes.get(outcomeId) ?? projection.outcomes.find((item) => item.outcomeId === outcomeId);
+    if (existing) Object.assign(existing, outcome);
+    else {
+      projection.outcomes.push(outcome);
+      indexes?.outcomes.set(outcomeId, outcome);
+    }
   }
   if (event.kind === 'ModelScenarioScoreProjected') {
     const profiles = Array.isArray(payload.profiles) ? payload.profiles : [];
@@ -539,9 +581,12 @@ const applyEvent = (projection, event, runs) => {
         eventSequence: event.sequence,
         updatedAtMs: eventTime(event)
       };
-      const existing = projection.decisions.find((item) => item.decisionId === decisionId);
+      const existing = indexes?.decisions.get(decisionId) ?? projection.decisions.find((item) => item.decisionId === decisionId);
       if (existing) Object.assign(existing, summary);
-      else projection.decisions.push(summary);
+      else {
+        projection.decisions.push(summary);
+        indexes?.decisions.set(decisionId, summary);
+      }
     }
   }
   if (event.kind === 'MemoryProposalCommitted' || event.kind === 'MemoryStateChanged') {
@@ -568,15 +613,19 @@ const applyEvent = (projection, event, runs) => {
         eventId: event.eventId,
         eventSequence: event.sequence
       };
-      const existing = projection.memories.find((item) => item.memoryId === memoryId);
+      const existing = indexes?.memories.get(memoryId) ?? projection.memories.find((item) => item.memoryId === memoryId);
       if (existing) Object.assign(existing, summary);
-      else projection.memories.push(summary);
+      else {
+        projection.memories.push(summary);
+        indexes?.memories.set(memoryId, summary);
+      }
     }
   }
   if (event.kind === 'ExecutionStateChanged') {
     const recordId = text(payload.recordId, '', 240);
     const recordType = text(payload.recordType, '', 40).toLowerCase();
     if (recordId && ['intent', 'approval', 'lease'].includes(recordType)) {
+      const existing = indexes?.executionRecords.get(recordId) ?? projection.executionRecords.find((item) => item.recordId === recordId);
       const summary = {
         recordId,
         recordType,
@@ -588,14 +637,16 @@ const applyEvent = (projection, event, runs) => {
         ...(payload.operationId ? { operationId: text(payload.operationId, '', 240) } : {}),
         ...(DIGEST_PATTERN.test(payload.requestDigest ?? '') ? { requestDigest: payload.requestDigest } : {}),
         ...(DIGEST_PATTERN.test(payload.snapshotDigest ?? '') ? { snapshotDigest: payload.snapshotDigest } : {}),
-        createdAtMs: eventTime(event),
+        createdAtMs: existing ? existing.createdAtMs : eventTime(event),
         updatedAtMs: eventTime(event),
         eventId: event.eventId,
         eventSequence: event.sequence
       };
-      const existing = projection.executionRecords.find((item) => item.recordId === recordId);
       if (existing) Object.assign(existing, summary);
-      else projection.executionRecords.push(summary);
+      else {
+        projection.executionRecords.push(summary);
+        indexes?.executionRecords.set(recordId, summary);
+      }
     }
   }
   addTimeline(projection, event, run);
@@ -604,9 +655,16 @@ const applyEvent = (projection, event, runs) => {
 export const rebuildReadModel = async ({ events, eventStore, storagePath, runId, now = Date.now } = {}) => {
   const projection = emptyProjection();
   const runs = new Map();
+  const indexes = {
+    approvals: new Map(),
+    outcomes: new Map(),
+    decisions: new Map(),
+    memories: new Map(),
+    executionRecords: new Map()
+  };
   const apply = (event) => {
     if (runId !== undefined && event.runId !== runId) return;
-    applyEvent(projection, event, runs);
+    applyEvent(projection, event, runs, indexes);
     projection.lastEventSequence[event.runId] = event.sequence;
   };
   if (events !== undefined) {

@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { approvalSubject, cellApprovalPresentation } from './cell-approval.mjs';
 import { executionDigest } from '../execution-state-store.mjs';
 import { CAPABILITIES, parseCommand } from '../runtime-safety-monitor.mjs';
 import { currentAccessMode } from '../filesystem-access.mjs';
@@ -305,10 +304,8 @@ export const createApprovalSession = (deps) => {
       && typeof approvalCallContext?.kernelEffect?.batchGrant?.consume === 'function'
       && approvalCallContext.kernelEffect.batchGrant.consume({ capability, request }) === true;
     const cellId = cellIdOf(approvalCallContext);
-    const requestDigest = executionDigest(approvalSubject({ capability, request, context: approvalCallContext }));
-    const cellPresentation = approvalCallContext?.cellApproval
-      ? cellApprovalPresentation(requestDigest, approvalCallContext.cellApproval)
-      : null;
+    const requestDigest = executionDigest({ capability, request });
+    const cellPresentation = null;
     const risk = providedRisk ?? (capability === CAPABILITIES.SHELL || capability === CAPABILITIES.WRITE_FILE || capability === CAPABILITIES.NETWORK
       ? 'HIGH'
       : capability === CAPABILITIES.TEST ? 'MEDIUM' : 'LOW');
@@ -741,6 +738,7 @@ export const createApprovalSession = (deps) => {
     } catch (error) {
       if (pending.settled) return approvalPromise;
       logger.error?.(`approval request failed | requestId=${requestId} | error=${error?.stack ?? error}`);
+      await rollbackClosed();
       clearTimeout(pending.timer);
       pendingApprovals.delete(requestId);
       pending.resolve(false);

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, symlink, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { tmpdir } from 'node:os';
 import { readAccessMode, computerAccessInternals } from '../src/computer-access.mjs';
 
@@ -74,5 +74,5 @@ test('configDir comes from platform paths (LOCALAPPDATA / XDG)', () => {
   const cfg = computerAccessInternals.configDir({ LOCALAPPDATA: 'C:/LocalApp' });
   assert.equal(cfg, join('C:/LocalApp', 'hmCodex'));
   const xdg = computerAccessInternals.configDir({ DDA_PLATFORM: 'linux-cli', XDG_CONFIG_HOME: '/tmp/xdg' });
-  assert.equal(xdg, join('/tmp/xdg', 'hmcodex'));
+  assert.equal(xdg, posix.join('/tmp/xdg', 'hmcodex'));
 });

@@ -1,3 +1,5 @@
+// @ts-ignore node builtin available under vitest
+import { readdirSync } from 'node:fs';
 import Ajv2020 from 'ajv/dist/2020';
 import { describe, expect, it } from 'vitest';
 import fixture from '../../../contracts/v1/fixtures/harness-read-model.ready.json';
@@ -21,6 +23,9 @@ import pluginSchema from '../../../contracts/v1/plugin-governance-record.schema.
 import roleContextSchema from '../../../contracts/v1/role-context.schema.json';
 import threadSchema from '../../../contracts/v1/thread-record.schema.json';
 import routeSchema from '../../../contracts/v1/route-resolution.schema.json';
+import agentDecisionSchema from '../../../contracts/v1/agent-decision.schema.json';
+import decisionOutcomeSchema from '../../../contracts/v1/decision-outcome.schema.json';
+import harnessEventSchema from '../../../contracts/v1/harness-event.schema.json';
 
 describe('HarnessReadModel v1 contract', () => {
   it('validates the UI lease lifecycle without allowing arbitrary states or outcomes', () => {
@@ -60,6 +65,9 @@ describe('HarnessReadModel v1 contract', () => {
     const block = { reasonCode: 'SIDE_EFFECT_OUTCOME_UNCERTAIN', stepIds: ['inspect'] };
     expect(validate(fixture), JSON.stringify(validate.errors)).toBe(true);
     expect(validate({ ...fixture, threads: [{ ...thread, recoveryBlock: block }] }), JSON.stringify(validate.errors)).toBe(true);
+    expect(validate({ ...fixture, threads: [{ ...thread, recoveryBlock: {
+      reasonCode: 'VERIFICATION_SERVICE_UNAVAILABLE', stepIds: ['inspect'], verificationOnly: true
+    } }] }), JSON.stringify(validate.errors)).toBe(true);
     expect(validate({ ...fixture, threads: [{ ...thread, recoveryBlock: { reasonCode: 'OTHER_CODE', stepIds: ['inspect'] } }] })).toBe(false);
     expect(validate({ ...fixture, threads: [{ ...thread, recoveryBlock: { reasonCode: 'SIDE_EFFECT_OUTCOME_UNCERTAIN' } }] })).toBe(false);
     expect(validate({ ...fixture, threads: [{ ...thread, recoveryBlock: { reasonCode: 'SIDE_EFFECT_OUTCOME_UNCERTAIN', stepIds: [] } }] })).toBe(false);
@@ -292,5 +300,163 @@ describe('HarnessReadModel v1 contract', () => {
       verifier: { ...withVerifier.verifier, distribution: [{ token: 'A', probability: 1.4, value: 1 }] }
     })).toBe(false);
     expect(validate({ ...withVerifier, verifier: { ...withVerifier.verifier, source: '' } })).toBe(false);
+  });
+
+  it('validates agent-decision records and rejects unbounded options or invalid digests', () => {
+    const validate = new Ajv2020({ allErrors: true }).compile(agentDecisionSchema);
+    const digest = 'sha256:' + 'a'.repeat(64);
+    const validDecision = {
+      decisionId: 'decision-1',
+      schemaVersion: '1.0',
+      runId: 'run-1',
+      stepId: 'step-1',
+      parentDecisionIds: ['decision-0'],
+      agentInstanceId: 'agent-1',
+      role: 'planner',
+      roleContextId: 'context-1',
+      bindingSnapshotId: 'binding-1',
+      decisionType: 'SELECT_CANDIDATE',
+      objectiveRef: 'objective-1',
+      constraintSnapshotId: 'constraint-1',
+      featureSnapshotId: 'feature-1',
+      evidenceRefs: [
+        { evidenceId: 'ev-1', evidenceType: 'workspace_snapshot', stance: 'SUPPORTS', freshnessAtMs: 1000 }
+      ],
+      assumptions: [
+        { assumptionId: 'as-1', statement: 'Tests exist', source: 'WORKSPACE', testable: true }
+      ],
+      options: [
+        {
+          optionId: 'opt-1',
+          actionKind: 'model.candidate',
+          summary: 'Inspect test suite first',
+          requiredCapabilityIds: ['workspace.read'],
+          evidenceRefs: ['ev-1'],
+          riskCodes: [],
+          rejectionReasonCodes: []
+        }
+      ],
+      selectedOptionId: 'opt-1',
+      decisionSummary: 'Inspect workspace test suite before proposing edits.',
+      selectionCriteria: ['deterministic_hard_elimination'],
+      reasonCodes: ['CANDIDATE_SELECTED'],
+      uncertaintyCodes: [],
+      claimedConfidence: 0.9,
+      expectedOutcome: {
+        successCriteriaRefs: ['criteria-1'],
+        predictedOutcomeCode: 'SUCCEEDED',
+        predictedRiskCodes: []
+      },
+      outputRefs: ['out-1'],
+      sensitivity: 'INTERNAL',
+      createdAtMs: 1000,
+      status: 'COMMITTED',
+      recordDigest: digest
+    };
+    expect(validate(validDecision), JSON.stringify(validate.errors, null, 2)).toBe(true);
+    expect(validate({ ...validDecision, unexpected: true })).toBe(false);
+    expect(validate({ ...validDecision, options: [] })).toBe(false);
+    expect(validate({
+      ...validDecision,
+      options: Array.from({ length: 9 }, (_, index) => ({ ...validDecision.options[0], optionId: `opt-${index}` }))
+    })).toBe(false);
+    expect(validate({ ...validDecision, recordDigest: 'not-a-digest' })).toBe(false);
+    expect(validate({ ...validDecision, status: 'UNKNOWN' })).toBe(false);
+    expect(validate({ ...validDecision, sensitivity: 'SECRET_REF' })).toBe(false);
+    expect(validate({ ...validDecision, claimedConfidence: 1.5 })).toBe(false);
+  });
+
+  it('validates decision-outcome records and enforces bounds and assignment shapes', () => {
+    const validate = new Ajv2020({ allErrors: true }).compile(decisionOutcomeSchema);
+    const digest = 'sha256:' + 'b'.repeat(64);
+    const validOutcome = {
+      outcomeId: 'outcome-1',
+      schemaVersion: '1.0',
+      decisionId: 'decision-1',
+      runId: 'run-1',
+      status: 'SUCCEEDED',
+      sourceType: 'verifier',
+      sourceId: 'rule-verifier',
+      executionEventIds: ['event-1'],
+      verifierReportIds: ['report-1'],
+      userFeedbackEventIds: [],
+      observedEffects: ['effect-1'],
+      progressDelta: 0.5,
+      qualityScore: 0.95,
+      safetyOutcomeCodes: ['SAFETY_OK'],
+      creditAssignments: [{ subjectId: 'planner', role: 'planner', reasonCode: 'VALID_PLAN', weight: 1 }],
+      blameAssignments: [],
+      evaluatorVersion: '1.0.0',
+      linkedAtMs: 2000,
+      outcomeDigest: digest
+    };
+    expect(validate(validOutcome), JSON.stringify(validate.errors, null, 2)).toBe(true);
+    expect(validate({ ...validOutcome, unexpected: true })).toBe(false);
+    expect(validate({ ...validOutcome, outcomeDigest: 'bad-digest' })).toBe(false);
+    expect(validate({ ...validOutcome, sourceType: 'external' })).toBe(false);
+    expect(validate({ ...validOutcome, progressDelta: 1.5 })).toBe(false);
+    expect(validate({ ...validOutcome, qualityScore: -0.1 })).toBe(false);
+    expect(validate({ ...validOutcome, creditAssignments: [{ subjectId: 'planner', extra: true }] })).toBe(false);
+  });
+
+  it('validates canonical harness-event envelopes and rejects malformed metadata', () => {
+    const validate = new Ajv2020({ allErrors: true }).compile(harnessEventSchema);
+    const digest = 'sha256:' + 'c'.repeat(64);
+    const validEvent = {
+      eventId: 'harness-event-1',
+      schemaVersion: '1.0',
+      kind: 'RunStateChanged',
+      runId: 'run-1',
+      aggregateType: 'TaskRun',
+      aggregateId: 'run-1',
+      sequence: 1,
+      aggregateVersion: 1,
+      correlationId: 'corr-1',
+      actorType: 'CORE',
+      actorId: 'runtime-core',
+      emittedAtMs: 1000,
+      observedAtMs: 1001,
+      payload: { from: 'CREATED', to: 'PRECHECKING' },
+      payloadDigest: digest,
+      sensitivity: 'INTERNAL',
+      protocolVersion: '1.0',
+      appVersion: '0.1.0',
+      storageSchemaVersion: 1,
+      policyVersion: 'policy-v1',
+      producerVersion: 'runtime@0.1.0'
+    };
+    expect(validate(validEvent), JSON.stringify(validate.errors, null, 2)).toBe(true);
+    expect(validate({ ...validEvent, unexpected: true })).toBe(false);
+    expect(validate({ ...validEvent, sequence: 0 })).toBe(false);
+    expect(validate({ ...validEvent, payloadDigest: 'invalid' })).toBe(false);
+    expect(validate({ ...validEvent, actorType: 'UNKNOWN_ACTOR' })).toBe(false);
+    expect(validate({ ...validEvent, sensitivity: 'TOP_SECRET' })).toBe(false);
+  });
+
+  it('covers every schema file under contracts/v1', () => {
+    const contractsDir = new URL('../../../contracts/v1', import.meta.url);
+    const actualFiles = (readdirSync(contractsDir) as string[])
+      .filter((name: string) => name.endsWith('.schema.json'))
+      .sort();
+    const testedSchemaFiles = [
+      'action-intent.schema.json',
+      'agent-decision.schema.json',
+      'decision-outcome.schema.json',
+      'dream-run.schema.json',
+      'execution-approval.schema.json',
+      'execution-lease.schema.json',
+      'execution-state.schema.json',
+      'harness-event.schema.json',
+      'harness-read-model.schema.json',
+      'memory-record.schema.json',
+      'plugin-governance-record.schema.json',
+      'role-context.schema.json',
+      'route-resolution.schema.json',
+      'runtime-event.schema.json',
+      'thread-record.schema.json',
+      'trajectory-record.schema.json',
+      'verifier-report.schema.json'
+    ];
+    expect(actualFiles).toEqual(testedSchemaFiles);
   });
 });

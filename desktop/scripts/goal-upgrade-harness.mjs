@@ -56,7 +56,7 @@ const env = { GOAL_CHECKPOINT_UPGRADE_LOCAL_KEY: 'local-fixture-key', GOAL_CHECK
   DDA_HARNESS_EVENT_STORE: store, DDA_CONTEXT_PROVIDER: 'journal', DDA_RELEASE_CHANNEL: 'WINDOWS_PHASE1_5_CONTROLLED',
   DDA_EXECUTION_MODE: 'CONTROLLED', DDA_JEV_ENABLED: '1', DDA_JEV_ENFORCE: '1' };
 const parse = text => text.split(/\r?\n/u).flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } });
-const common = ['src/index.mjs', 'task', '--agent-mode', 'single', '--config', configPath, '--workspace', workspace, '--prompt', prompt,
+const common = ['src/index.mjs', 'task', '--config', configPath, '--workspace', workspace, '--prompt', prompt,
   '--trajectory-store', trajectory, '--thread-store', threadStore, '--max-tool-rounds', '4'];
 const phases = [];
 async function runPhase(id, args) {

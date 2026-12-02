@@ -5,13 +5,22 @@ import {
   type TimelineRenderEntry
 } from '../domain/tool-command';
 import { renderMarkdown } from './markdown';
-import { preserveDisclosureStates, syncRegionContent } from './keyed-list';
+import { preserveDisclosureStates, syncKeyedList, syncRegionContent } from './keyed-list';
+
+export interface LiveTimelineOptions {
+  toolRowHtml?: (item: TimelineItem) => string;
+  formatTime?: (timestampMs: number) => string;
+  beforePaint?: () => (() => void) | void;
+}
+
+type TimelineToolGroupEntry = Extract<TimelineRenderEntry, { kind: 'tool-group' }>;
 
 // Keep completed rows untouched; append large bursts over several frames.
 const activeContainerTimeline = new WeakMap<HTMLElement, LiveTimeline>();
 
 export class LiveTimeline {
   private rows = new Map<string, { element: HTMLElement; entry: TimelineRenderEntry; paintedAt: number }>();
+  private toolRowItems = new WeakMap<HTMLElement, TimelineItem>();
   private items: TimelineItem[] = [];
   private frame: number | undefined;
   private streamTimer: number | undefined;
@@ -22,7 +31,8 @@ export class LiveTimeline {
     private initialize: (element: HTMLElement) => void,
     private afterPaint: () => void,
     private isLiveActive: () => boolean = () => false,
-    private labelForTool?: (toolName: string) => string
+    private labelForTool?: (toolName: string) => string,
+    private options?: LiveTimelineOptions
   ) {
     const previous = activeContainerTimeline.get(container);
     if (previous && previous !== this) previous.pause();
@@ -98,74 +108,185 @@ export class LiveTimeline {
       labelForTool: this.labelForTool
     });
     const wanted = new Set(entries.map((entry) => entry.key));
-    for (const [id, row] of this.rows) {
-      if (!wanted.has(id)) { row.element.remove(); this.rows.delete(id); }
-    }
-    const started = performance.now();
+    const finishPaint = this.options?.beforePaint?.();
     let changed = 0;
-    let position = this.container.firstElementChild;
-    for (const entry of entries) {
-      let row = this.rows.get(entry.key);
-      if (!row || !sameTimelineRenderEntry(row.entry, entry)) {
-        // Coalesce token bursts without postponing the final paint. Reuse
-        // Markdown blocks so tables keep their horizontal scroll position.
-        if (row && row.entry.kind === 'item' && entry.kind === 'item'
-          && row.entry.item.kind === 'AGENT' && entry.item.kind === 'AGENT'
-          && row.entry.item.status === 'STREAMING' && entry.item.status === 'STREAMING'
-          && row.entry.item.body !== entry.item.body) {
-          const remaining = (entry.item.body.length > 32_000 ? 250 : 100) - (performance.now() - row.paintedAt);
-          if (remaining > 0) {
-            if (this.streamTimer === undefined) this.streamTimer = window.setTimeout(() => {
-              this.streamTimer = undefined;
-              this.flush();
-            }, remaining);
-            break;
-          }
+    try {
+      for (const [id, row] of this.rows) {
+        if (!wanted.has(id)) {
+          row.element.remove();
+          this.rows.delete(id);
+          changed++;
         }
-        // Opening the audit list should settle in a handful of frames even
-        // for a long run.  Streaming text still uses the lightweight patch
-        // path below, so a larger mount batch does not rebuild the app shell.
-        if (changed >= 32 || (changed > 0 && performance.now() - started >= 5)) {
-          this.frame = requestAnimationFrame(() => this.flush());
-          break;
-        }
-        if (row && row.entry.kind === 'item' && entry.kind === 'item' && this.patchStream(row.element, row.entry.item, entry.item)) {
-          row.entry = entry;
-          row.paintedAt = performance.now();
-        } else {
-          const previousCount = row
-            ? (row.entry.kind === 'tool-group' ? row.entry.items.length : 1)
-            : 0;
-          const previousScrollTop = row?.element.querySelector<HTMLElement>('.timeline-tool-group-list')?.scrollTop;
-          const template = document.createElement('template');
-          template.innerHTML = this.html(entry);
-          const element = template.content.firstElementChild as HTMLElement;
-          this.initialize(element);
-          if (row) {
-            preserveDisclosureStates(row.element, element);
-            if (position === row.element) position = element;
-            row.element.replaceWith(element);
-          }
-          if (entry.kind === 'tool-group') {
-            const list = element.querySelector<HTMLElement>('.timeline-tool-group-list');
-            const details = element.querySelector<HTMLDetailsElement>('.timeline-tool-group-details');
-            if (list && details?.open) {
-              if (entry.items.length > previousCount) {
-                requestAnimationFrame(() => { list.scrollTop = list.scrollHeight; });
-              } else if (previousScrollTop !== undefined) {
-                list.scrollTop = previousScrollTop;
-              }
+      }
+      const started = performance.now();
+      let position = this.container.firstElementChild;
+      for (const entry of entries) {
+        let row = this.rows.get(entry.key);
+        let initialToolScroll: { list: HTMLElement; targetTop?: number } | undefined;
+        if (!row || !sameTimelineRenderEntry(row.entry, entry)) {
+          // Coalesce token bursts without postponing the final paint. Reuse
+          // Markdown blocks so tables keep their horizontal scroll position.
+          if (row && row.entry.kind === 'item' && entry.kind === 'item'
+            && row.entry.item.kind === 'AGENT' && entry.item.kind === 'AGENT'
+            && row.entry.item.status === 'STREAMING' && entry.item.status === 'STREAMING'
+            && row.entry.item.body !== entry.item.body) {
+            const remaining = (entry.item.body.length > 32_000 ? 250 : 100) - (performance.now() - row.paintedAt);
+            if (remaining > 0) {
+              if (this.streamTimer === undefined) this.streamTimer = window.setTimeout(() => {
+                this.streamTimer = undefined;
+                this.flush();
+              }, remaining);
+              break;
             }
           }
-          row = { element, entry, paintedAt: performance.now() };
-          this.rows.set(entry.key, row);
+          // Opening the audit list should settle in a handful of frames even
+          // for a long run.  Streaming text still uses the lightweight patch
+          // path below, so a larger mount batch does not rebuild the app shell.
+          if (changed >= 32 || (changed > 0 && performance.now() - started >= 5)) {
+            this.frame = requestAnimationFrame(() => this.flush());
+            break;
+          }
+          if (row && row.entry.kind === 'item' && entry.kind === 'item' && this.patchStream(row.element, row.entry.item, entry.item)) {
+            row.entry = entry;
+            row.paintedAt = performance.now();
+          } else if (row && row.entry.kind === 'tool-group' && entry.kind === 'tool-group' && this.patchToolGroup(row.element, row.entry, entry)) {
+            row.entry = entry;
+            row.paintedAt = performance.now();
+          } else {
+            const previousCount = row
+              ? (row.entry.kind === 'tool-group' ? row.entry.items.length : 1)
+              : 0;
+            const previousScrollTop = row?.element.querySelector<HTMLElement>('.timeline-tool-group-list')?.scrollTop;
+            const template = document.createElement('template');
+            template.innerHTML = this.html(entry);
+            const element = template.content.firstElementChild as HTMLElement;
+            this.initialize(element);
+            if (entry.kind === 'tool-group') this.bindToolGroupRows(element, entry.items);
+            if (row) {
+              preserveDisclosureStates(row.element, element);
+              if (position === row.element) position = element;
+              row.element.replaceWith(element);
+            }
+            if (entry.kind === 'tool-group') {
+              const list = element.querySelector<HTMLElement>('.timeline-tool-group-list');
+              const details = element.querySelector<HTMLDetailsElement>('.timeline-tool-group-details');
+              if (list && details?.open) {
+                if (entry.items.length > previousCount) {
+                  initialToolScroll = { list };
+                } else if (previousScrollTop !== undefined) {
+                  initialToolScroll = { list, targetTop: previousScrollTop };
+                }
+              }
+            }
+            row = { element, entry, paintedAt: performance.now() };
+            this.rows.set(entry.key, row);
+          }
+          changed++;
         }
-        changed++;
+        if (position !== row.element) this.container.insertBefore(row.element, position);
+        if (initialToolScroll) {
+          initialToolScroll.list.scrollTop = initialToolScroll.targetTop ?? initialToolScroll.list.scrollHeight;
+        }
+        position = row.element.nextElementSibling;
       }
-      if (position !== row.element) this.container.insertBefore(row.element, position);
-      position = row.element.nextElementSibling;
+    } finally {
+      finishPaint?.();
     }
     if (changed) this.afterPaint();
+  }
+
+  private bindToolGroupRows(element: HTMLElement, items: TimelineItem[]): void {
+    const list = element.querySelector<HTMLElement>('.timeline-tool-group-list');
+    if (!list) return;
+    const byId = new Map(items.map((item) => [item.itemId, item]));
+    [...list.children].forEach((child, index) => {
+      if (!(child instanceof HTMLElement)) return;
+      const itemId = child.dataset.itemId || child.dataset.key;
+      const matched = (itemId ? byId.get(itemId) : undefined) ?? (list.children.length === items.length ? items[index] : undefined);
+      if (!matched) return;
+      child.dataset.key = matched.itemId;
+      this.toolRowItems.set(child, matched);
+    });
+  }
+
+  private patchToolGroup(
+    element: HTMLElement,
+    previous: TimelineToolGroupEntry,
+    next: TimelineToolGroupEntry
+  ): boolean {
+    const toolRowHtml = this.options?.toolRowHtml;
+    if (!toolRowHtml) return false;
+    const details = element.querySelector<HTMLDetailsElement>('.timeline-tool-group-details');
+    const summary = element.querySelector<HTMLElement>('.timeline-tool-group-summary');
+    const iconWrap = element.querySelector<HTMLElement>('.timeline-tool-group-icon');
+    const label = element.querySelector<HTMLElement>('.timeline-tool-group-label');
+    const timeEl = element.querySelector<HTMLElement>('.timeline-tool-group-time');
+    const list = element.querySelector<HTMLElement>('.timeline-tool-group-list');
+    if (!details || !summary || !iconWrap || !label || !timeEl || !list) return false;
+
+    const wasOpen = details.open;
+    const wasAtBottom = wasOpen && list.scrollHeight - list.scrollTop - list.clientHeight <= 8;
+
+    element.dataset.status = next.status;
+    element.dataset.toolGroupCount = String(next.items.length);
+    details.dataset.autoOpen = next.autoOpen ? 'true' : 'false';
+    if (details.dataset.userToggled !== '1') details.open = next.autoOpen;
+
+    const isRunning = next.status === 'STREAMING';
+    const isWaiting = next.awaitingApproval;
+    const isFailed = next.status === 'ERROR';
+    const groupIcon = isWaiting
+      ? 'circle-alert'
+      : isRunning
+        ? 'loader-circle'
+        : isFailed
+          ? 'x-circle'
+          : 'square-terminal';
+    const nextSpin = isRunning ? '1' : '0';
+    if (iconWrap.dataset.icon !== groupIcon || iconWrap.dataset.spin !== nextSpin) {
+      iconWrap.dataset.icon = groupIcon;
+      iconWrap.dataset.spin = nextSpin;
+      iconWrap.innerHTML = `<i data-lucide="${groupIcon}" class="${isRunning ? 'spin' : ''}"></i>`;
+      this.initialize(iconWrap);
+    }
+
+    if (label.textContent !== next.summaryLabel) label.textContent = next.summaryLabel;
+
+    const existingBadge = summary.querySelector<HTMLElement>('.timeline-tool-group-badge');
+    if (next.stepProgressLabel) {
+      if (existingBadge) {
+        if (existingBadge.textContent !== next.stepProgressLabel) existingBadge.textContent = next.stepProgressLabel;
+      } else {
+        const badge = document.createElement('span');
+        badge.className = 'timeline-tool-group-badge';
+        badge.textContent = next.stepProgressLabel;
+        summary.insertBefore(badge, timeEl);
+      }
+    } else {
+      existingBadge?.remove();
+    }
+
+    if (this.options?.formatTime) {
+      const formattedTime = this.options.formatTime(next.latestAtMs);
+      if (timeEl.textContent !== formattedTime) timeEl.textContent = formattedTime;
+    }
+
+    syncKeyedList(
+      list,
+      next.items,
+      (item) => item.itemId,
+      toolRowHtml,
+      this.initialize,
+      {
+        reuse: (el, item) => this.toolRowItems.get(el) === item,
+        bind: (el, item) => { this.toolRowItems.set(el, item); }
+      }
+    );
+
+    if (details.open && ((!wasOpen && next.autoOpen) || (next.items.length > previous.items.length && wasAtBottom))) {
+      list.scrollTop = list.scrollHeight;
+    }
+    return true;
   }
 
   private patchStream(element: HTMLElement, previous: TimelineItem, next: TimelineItem): boolean {
@@ -201,7 +322,7 @@ export class LiveTimeline {
     if (!body) return false;
     if (next.body !== previous.body) {
       body.classList.add('markdown-body');
-      syncRegionContent(body, renderMarkdown(next.body), () => {});
+      syncRegionContent(body, next.body ? renderMarkdown(next.body) : '', () => {});
     }
     element.dataset.status = next.status;
     const status = element.querySelector<HTMLElement>('.timeline-status');
@@ -215,7 +336,7 @@ export class LiveTimeline {
       const node = document.createElement('span');
       node.className = 'stream-caret';
       node.setAttribute('aria-label', '正在生成');
-      element.querySelector('.timeline-content')?.append(node);
+      (element.querySelector('.timeline-meta') ?? element.querySelector('.timeline-content'))?.append(node);
     }
     return true;
   }

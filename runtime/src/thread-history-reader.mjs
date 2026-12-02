@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { planFailureFacts } from './plan-failure-facts.mjs';
-import { readRunImages, readRunResponse, readRunThinking } from './run-response-store.mjs';
+import { readRunGoal, readRunImages, readRunResponse, readRunThinking } from './run-response-store.mjs';
 import { createHash } from 'node:crypto';
 import { archiveDatabasePath, readArchivedRunIds } from './harness-event-archive.mjs';
 import { openHarnessDatabase, readHarnessEventTail } from './harness-store-schema.mjs';
@@ -15,7 +15,7 @@ const historyKinds = [
   'TaskRunCreated', 'RunStateChanged', 'ModelRouteResolved', 'RoleContextsAllocated',
   'WorkspaceSnapshotCreated', 'PlanStepStateChanged', 'ToolCallRequested', 'ToolInvocationCompleted', 'ToolActionNotExecuted',
   'VerificationCompleted', 'SemanticVerificationCompleted', 'CouncilPlanReviewCompleted',
-  'TaskRunCompleted', 'TaskRunFailed', 'TaskHarnessProgress', 'ApprovalRequested', 'ApprovalResolved',
+  'TaskRunCompleted', 'TaskRunFailed', 'TaskRunPaused', 'TaskHarnessProgress', 'ApprovalRequested', 'ApprovalResolved',
   'ActionIntentCreated', 'LeaseIssued', 'LeaseClaimed', 'LeaseConsumed', 'LeaseFailed',
   'CandidateSelected', 'CandidateVerificationCompleted', 'FeedbackFactRecorded'
 ];
@@ -43,6 +43,15 @@ const recoverySummary = (checkpoint) => {
 };
 const rememberHistoryRun = (ids, runId) => {
   if (typeof runId === 'string' && runId && !runId.startsWith('thread:')) ids.add(runId);
+};
+const unwrapCoordinatorPayload = (event) => {
+  const p = event?.payload;
+  if (p && typeof p === 'object' && !Array.isArray(p)
+    && p.type === 'RuntimeEvent' && p.kind === event.kind
+    && p.payload && typeof p.payload === 'object' && !Array.isArray(p.payload)) {
+    return p.payload;
+  }
+  return p;
 };
 
 const summary = ({ turns = [], checkpoint, runIds: _runIds, ...thread }) => {
@@ -263,15 +272,23 @@ export async function readThreadHistory({ harnessPath, threadPath, trajectoryPat
         && historyKinds.includes(event.kind) && (!options.before || compare(event, options.before) < 0)).sort(compare);
       page = { events: events.slice(-options.limit), hasMore: events.length > options.limit };
     }
+    const prompts = new Map();
     const responses = new Map();
     const thinking = new Map();
     const images = new Map();
     for (const event of page.events) {
-      if (event.kind === 'TaskRunCreated' && Array.isArray(event.payload?.imageRefs)) {
-        const restored = await readRunImages(harnessPath ?? trajectoryPath ?? threadPath, event.runId, event.payload.imageRefs);
-        if (restored.length) images.set(event.eventId, restored);
+      if (event.kind === 'TaskRunCreated') {
+        if (typeof event.payload?.promptDigest === 'string') {
+          const promptText = await readRunGoal(harnessPath ?? trajectoryPath ?? threadPath,
+            event.runId, event.payload.promptDigest);
+          if (promptText !== undefined) prompts.set(event.eventId, promptText);
+        }
+        if (Array.isArray(event.payload?.imageRefs)) {
+          const restored = await readRunImages(harnessPath ?? trajectoryPath ?? threadPath, event.runId, event.payload.imageRefs);
+          if (restored.length) images.set(event.eventId, restored);
+        }
       }
-      if (event.kind !== 'TaskRunCompleted' && event.kind !== 'TaskRunFailed') continue;
+      if (!['TaskRunCompleted', 'TaskRunFailed', 'TaskRunPaused'].includes(event.kind)) continue;
       const responseText = await readRunResponse(harnessPath ?? trajectoryPath ?? threadPath,
         event.runId, event.payload.outputDigest);
       if (responseText !== undefined) responses.set(event.eventId, responseText);
@@ -284,17 +301,22 @@ export async function readThreadHistory({ harnessPath, threadPath, trajectoryPat
       ok: true, threadId, thread, limit: options.limit, hasMore: page.hasMore,
       ...(page.hasMore && first ? { nextCursor: Buffer.from(JSON.stringify({ threadId,
         emittedAtMs: first.emittedAtMs, runId: first.runId, sequence: first.sequence })).toString('base64url') } : {}),
-      events: page.events.map((event) => ({ eventId: event.eventId, type: 'runtime_event', schemaVersion: '1.0',
-        runId: event.runId, sequence: event.sequence, emittedAtMs: event.emittedAtMs,
-        kind: `history.${event.kind.replace(/([a-z0-9])([A-Z])/g, '$1.$2').toLowerCase()}`,
-        payload: { ...event.payload, persistedKind: event.kind,
-          ...(event.kind === 'TaskRunFailed' && event.payload?.stepId && !event.payload.stepFacts
-            ? { stepFacts: planFailureFacts(page.events.filter(item => item.sequence < event.sequence),
-                event.runId, event.payload.stepId) } : {}),
-          ...(images.has(event.eventId) ? { images: images.get(event.eventId) } : {}),
-          ...(thinking.has(event.eventId) ? { thinkingText: thinking.get(event.eventId) } : {}),
-          ...(responses.has(event.eventId) ? { responseText: responses.get(event.eventId) }
-            : event.kind === 'TaskRunCompleted' ? { responseUnavailable: true } : {}) } }))
+      events: page.events.map((event) => {
+        const rawPayload = unwrapCoordinatorPayload(event);
+        const basePayload = rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload) ? rawPayload : {};
+        return { eventId: event.eventId, type: 'runtime_event', schemaVersion: '1.0',
+          runId: event.runId, sequence: event.sequence, emittedAtMs: event.emittedAtMs,
+          kind: `history.${event.kind.replace(/([a-z0-9])([A-Z])/g, '$1.$2').toLowerCase()}`,
+          payload: { ...basePayload, persistedKind: event.kind,
+            ...(event.kind === 'TaskRunFailed' && basePayload.stepId && !basePayload.stepFacts
+              ? { stepFacts: planFailureFacts(page.events.filter(item => item.sequence < event.sequence),
+                  event.runId, basePayload.stepId) } : {}),
+            ...(prompts.has(event.eventId) ? { promptText: prompts.get(event.eventId) } : {}),
+            ...(images.has(event.eventId) ? { images: images.get(event.eventId) } : {}),
+            ...(thinking.has(event.eventId) ? { thinkingText: thinking.get(event.eventId) } : {}),
+            ...(responses.has(event.eventId) ? { responseText: responses.get(event.eventId) }
+              : event.kind === 'TaskRunCompleted' ? { responseUnavailable: true } : {}) } };
+      })
     };
   } finally {
     for (const item of readers) {

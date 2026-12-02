@@ -8,7 +8,6 @@ import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalMappedPath } from '../src/platform/workspace-path.mjs';
 import { executorDescriptor } from '../src/platform/platform-identity.mjs';
-import { createSafetyStateStore, transitionTighten } from '../src/safety-state.mjs';
 import { createHarnessEventStore } from '../src/harness-event-store.mjs';
 import { readThreadHistory } from '../src/thread-history-reader.mjs';
 import { runEvidenceProcess } from '../../desktop/scripts/goal-evidence-process.mjs';
@@ -98,7 +97,7 @@ const scenario = async (t, {
   const localAppData = await mkdtemp(join(tmpdir(), 'dda-jev-speed-state-'));
   await writeFile(join(workspace, 'README.md'), `${MARKER}\n`, 'utf8');
   await writeFile(join(workspace, 'note.txt'), 'note\n', 'utf8');
-  const jev = { actionGateTools: [], candidateKinds: [], tierChoices: undefined, verifications: [],
+  const jev = { actionGateTools: [], actionGateRequests: [], candidateKinds: [], tierChoices: undefined, verifications: [],
     verificationRequests: [], evidenceDecisionSteps: [], buildTestQuestions: [], order: [] };
   const model = { planner: 0, council: 0, executor: 0, order: [], toolContents: [], executorAttempts: [], executorInputs: [], councilModels: [] };
   const plannedCalls = typeof toolCalls === 'function' ? await toolCalls(workspace) : toolCalls;
@@ -127,6 +126,7 @@ const scenario = async (t, {
         }
         if (id === 'actionGate') {
           jev.actionGateTools.push(body.state?.tool);
+          jev.actionGateRequests.push({ state: body.state, question });
           jev.order.push(`ACTION_GATE:${body.state?.tool}`);
           choice = typeof actionGateChoice === 'function' ? actionGateChoice(body.state, question) : actionGateChoice;
           if (choice === 'UNAVAILABLE') {
@@ -501,6 +501,65 @@ test('the declared executable build runs once through the process gate with an e
   assert.equal(payload.buildTest.items[2].results[0].sizeBytes, 7);
 });
 
+test('declared executable build proceeds under FULL_ACCESS even when JEV returns REQUEST_EVIDENCE', async (t) => {
+  const { result, jev, model } = await scenario(t, {
+    env: await buildTestFixtureAccess(), agentMode: 'multi', prompt: '编译exe',
+    leaseCapabilities: 'shell.execute', leaseCommands: 'npm', answerText: '构建完成。',
+    actionGateChoice: ({ tool }) => tool === 'shell.execute' ? 'REQUEST_EVIDENCE' : 'ALLOW',
+    actionGateReason: 'COMMAND_EFFECT_UNCLEAR',
+    plan: JSON.stringify({ steps: [{ stepId: 'inspect-old', summary: 'Check output.exe', actionKind: 'READ' }] }),
+    toolCalls: async workspace => {
+      await writeFile(join(workspace, 'package.json'), JSON.stringify({
+        scripts: { 'build:exe': 'node build.mjs' }, dda: { executableBuildScript: 'build:exe' }
+      }));
+      await writeFile(join(workspace, 'build.mjs'), "import { writeFileSync } from 'node:fs'; writeFileSync('output.exe', 'rebuilt'); console.log('artifact=output.exe');");
+      return [];
+    }
+  });
+  const payload = lastJsonLine(result.stdout);
+  assert.equal(payload.ok, true, JSON.stringify({ error: payload.error, verification: payload.verification }));
+  const shellGateRequest = jev.actionGateRequests.find(req => req.state?.tool === 'shell.execute');
+  assert.ok(shellGateRequest, 'expected shell.execute to consult actionGate');
+  const declaration = shellGateRequest.state.evidence.find(item => item.id === 'host-project-build-declaration');
+  assert.ok(declaration, 'expected host-project-build-declaration evidence');
+  assert.deepEqual(JSON.parse(declaration.claim).hostProjectBuildDeclaration, {
+    source: 'package.json#dda.executableBuildScript',
+    command: 'npm',
+    args: ['run', 'build:exe'],
+    cwd: '.',
+    cwdCheck: 'IN_WORKSPACE',
+    accessMode: 'FULL_ACCESS'
+  });
+  assert.match(shellGateRequest.question.instructions.question, /hostProjectBuildDeclaration/);
+  assert.match(shellGateRequest.question.criteria.REQUEST_EVIDENCE, /hostProjectBuildDeclaration/);
+  assert.equal(model.toolContents.some(content => content.includes('TOOL_ACTION_REQUIRES_EVIDENCE')), false);
+  assert.deepEqual(payload.buildTest.items[0].results[0].args, ['run', 'build:exe']);
+  assert.equal(payload.buildTest.items[0].results[0].exitCode, 0);
+});
+
+test('declared executable build still stops when JEV explicitly returns BLOCK under FULL_ACCESS', async (t) => {
+  const stdoutEvents = [];
+  const { result, workspace } = await scenario(t, {
+    env: await buildTestFixtureAccess(), agentMode: 'multi', prompt: '编译exe',
+    leaseCapabilities: 'shell.execute', leaseCommands: 'npm', answerText: '无法构建。',
+    actionGateChoice: ({ tool }) => tool === 'shell.execute' ? 'BLOCK' : 'ALLOW',
+    actionGateReason: 'UNSAFE_OPERATION',
+    onStdoutLine: (line) => { try { stdoutEvents.push(JSON.parse(line)); } catch {} },
+    plan: JSON.stringify({ steps: [{ stepId: 'inspect-old', summary: 'Check output.exe', actionKind: 'READ' }] }),
+    toolCalls: async workspace => {
+      await writeFile(join(workspace, 'package.json'), JSON.stringify({
+        scripts: { 'build:exe': 'node build.mjs' }, dda: { executableBuildScript: 'build:exe' }
+      }));
+      await writeFile(join(workspace, 'build.mjs'), "import { writeFileSync } from 'node:fs'; writeFileSync('output.exe', 'should-not-run');");
+      return [];
+    }
+  });
+  const payload = lastJsonLine(result.stdout);
+  assert.equal(payload.ok, false);
+  assert.ok(stdoutEvents.some(event => event.kind === 'tool.result' && event.payload?.errorCode === 'TOOL_ACTION_BLOCKED_BY_JEV'));
+  await assert.rejects(readFile(join(workspace, 'output.exe')));
+});
+
 test('build and test conclusions cite actual invocation and current artifact records', async (t) => {
   const { result, jev } = await scenario(t, {
     env: await buildTestFixtureAccess(),
@@ -706,6 +765,34 @@ test('registry probe uses host registration, scopes the judgment, and respects a
   assert.match(lastJsonLine(rejected.result.stdout).error, /council-probe/);
 });
 
+test('a council probe with an attached image succeeds without tool calls and forwards image-anchored finding', async t => {
+  const imageDir = await mkdtemp(join(tmpdir(), 'dda-probe-img-'));
+  const imagePath = join(imageDir, 'screenshot.png');
+  await writeFile(imagePath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]));
+  const answerText = 'The screenshot shows error code E_SCREENSHOT_OK.';
+  const { result, model, jev } = await scenario(t, {
+    agentMode: 'multi',
+    env: { DDA_JEV_PLAN_REVIEW_ENABLED: '0' },
+    councilVerdict: {
+      decision: 'REQUEST_PROBE',
+      selectedProposalIds: ['proposal-plan-reviewer'],
+      probe: 'What error code is shown in the screenshot?'
+    },
+    toolCalls: [],
+    recoveryToolCalls: [['workspace.read', { path: 'README.md' }]],
+    answerText,
+    extraArgs: ['--image', imagePath]
+  });
+  assert.equal(result.code, 0, result.stderr + result.stdout.slice(-3200));
+  const payload = lastJsonLine(result.stdout);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.council?.decision, 'REQUEST_PROBE');
+  assert.equal(jev.verificationRequests[0]?.stepId, 'council-probe');
+  assert.ok(model.executorInputs[1].includes('Completed read-only review probe'));
+  assert.ok(model.executorInputs[1].includes('input.image'));
+  assert.ok(model.executorInputs[1].includes(answerText));
+});
+
 test('a report receives the verified findings of its preceding read through the normal task entry', async t => {
   const { result, model } = await scenario(t, { agentMode: 'multi',
     plan: JSON.stringify({ steps: [{ stepId: 'read-input', actionKind: 'READ', summary: 'Read README.md' },
@@ -831,57 +918,36 @@ test('CONTROLLED side effect still hits ACTION_GATE when READONLY_FAST_PATH is o
   assert.ok(gate.requests >= 1, 'at least the write still requests Jev');
 });
 
-test('Windows git grep can proceed from a stored SANDBOX state in both safety gate modes', {
+test('Windows git grep reaches ACTION_GATE with READ_ONLY hostCommandInspection', {
   skip: process.platform !== 'win32'
 }, async (t) => {
-  for (const spectrum of ['1', '0']) {
-    await t.test(`spectrum=${spectrum}`, async (subtest) => {
-      const stateDir = await mkdtemp(join(tmpdir(), 'dda-action-sandbox-'));
-      const statePath = join(stateDir, 'safety-state.json');
-      const key = { entityId: executorDescriptor({}).id, capabilityId: 'shell.execute', taskClass: '*' };
-      const stateStore = createSafetyStateStore({ storagePath: statePath });
-      await stateStore.load();
-      await transitionTighten({ stateStore, key, to: 'SANDBOX', reasonCode: 'TEST_SANDBOX_STATE' });
+  let gitGateRequest;
+  const { result, model, jev, decisionTrace } = await scenario(t, {
+    leaseCapabilities: 'shell.execute',
+    leaseCommands: 'git',
+    prompt: 'Run git grep in the workspace and report the matching README marker.',
+    toolCalls: workspace => {
+      execFileSync('git', ['init', '-q'], { cwd: workspace });
+      execFileSync('git', ['-c', 'core.autocrlf=false', 'add', 'README.md'], { cwd: workspace });
+      return [['shell.execute', { command: 'git', args: ['grep', '-in', '--heading', '-e', MARKER], cwd: '' }]];
+    },
+    actionGateChoice: (state, question) => {
+      if (state.tool === 'shell.execute') gitGateRequest = { state, question };
+      return 'ALLOW';
+    }
+  });
 
-      let gitGateRequest;
-      const { result, model, jev, decisionTrace } = await scenario(subtest, {
-        // Isolate the safety state from independent capability and risk gates.
-        env: {
-          DDA_SAFETY_STATE_STORE: statePath,
-          DDA_SAFETY_SPECTRUM: spectrum,
-          DDA_CAPABILITY_PATH: '0',
-          DDA_RISK_VECTOR: '0'
-        },
-        leaseCapabilities: 'shell.execute',
-        leaseCommands: 'git',
-        prompt: 'Run git grep in the workspace and report the matching README marker.',
-        toolCalls: workspace => {
-          execFileSync('git', ['init', '-q'], { cwd: workspace });
-          execFileSync('git', ['-c', 'core.autocrlf=false', 'add', 'README.md'], { cwd: workspace });
-          return [['shell.execute', { command: 'git', args: ['grep', '-in', '--heading', '-e', MARKER], cwd: '' }]];
-        },
-        actionGateChoice: (state, question) => {
-          if (state.tool === 'shell.execute') gitGateRequest = { state, question };
-          return 'ALLOW';
-        }
-      });
-
-      assert.equal(result.code, 0, `${result.stderr}\n${result.stdout}`);
-      assert.ok(jev.actionGateTools.includes('shell.execute'));
-      const claim = id => JSON.parse(gitGateRequest.state.evidence.find(item => item.id === id).claim);
-      assert.deepEqual(claim('host-command-inspection').hostCommandInspection, {
-        operation: 'git grep', expectedEffect: 'READ_ONLY', cwdCheck: 'IN_WORKSPACE', explicitPathsChecked: 0
-      });
-      assert.equal(claim('host-proposed-tool-policy').hostToolPolicy.executionPolicy, 'HOST_ONE_SHOT_LEASE_REQUIRED');
-      assert.match(gitGateRequest.question.instructions.question, /-e supplies a search pattern/u);
-      const action = decisionTrace.decisions.find(item => item.decisionType === 'SELECT_TOOL_ACTION');
-      assert.ok(action?.selectedOptionId?.endsWith('-selected'), JSON.stringify(action?.reasonCodes));
-      assert.ok(model.toolContents.some(content => JSON.parse(content).stdout?.includes(MARKER)));
-      const persisted = createSafetyStateStore({ storagePath: statePath });
-      await persisted.load();
-      assert.equal(persisted.getState(key).state, 'SANDBOX');
-    });
-  }
+  assert.equal(result.code, 0, `${result.stderr}\n${result.stdout}`);
+  assert.ok(jev.actionGateTools.includes('shell.execute'));
+  const claim = id => JSON.parse(gitGateRequest.state.evidence.find(item => item.id === id).claim);
+  assert.deepEqual(claim('host-command-inspection').hostCommandInspection, {
+    operation: 'git grep', expectedEffect: 'READ_ONLY', cwdCheck: 'IN_WORKSPACE', explicitPathsChecked: 0
+  });
+  assert.equal(claim('host-proposed-tool-policy').hostToolPolicy.executionPolicy, 'HOST_ONE_SHOT_LEASE_REQUIRED');
+  assert.match(gitGateRequest.question.instructions.question, /-e supplies a search pattern/u);
+  const action = decisionTrace.decisions.find(item => item.decisionType === 'SELECT_TOOL_ACTION');
+  assert.ok(action?.selectedOptionId?.endsWith('-selected'), JSON.stringify(action?.reasonCodes));
+  assert.ok(model.toolContents.some(content => JSON.parse(content).stdout?.includes(MARKER)));
 });
 
 test('npm script and entry point reach the ACTION_GATE before the command executes', async (t) => {

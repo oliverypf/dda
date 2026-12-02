@@ -343,3 +343,107 @@ test('network tool registration stays behind the explicit lease provider', async
   approved = false;
   await assert.rejects(registry.invoke('network.request', { host: 'api.example.com', method: 'GET' }), /SAFETY_LEASE_REQUIRED/);
 });
+
+test('192.0.66.x public addresses are allowed while 192.0.0.0/24 and 192.0.2.0/24 remain blocked', async () => {
+  const workspaceRoot = await temporaryWorkspace('192-0-range');
+  const monitor = createMonitor({ workspaceRoot, networkTargets: [networkTarget] });
+  const fetch = fakeFetch(() => jsonResponse({ ok: true }));
+  const allowedAdapter = new RestrictedNetworkAdapter({ monitor, fetch, lookup: async () => [{ address: '192.0.66.2' }] });
+  const allowedLease = monitor.issueLease({ capabilities: [CAPABILITIES.NETWORK], networkTargets: [networkTarget] });
+  const result = await allowedAdapter.request({ host: 'api.example.com', method: 'GET' }, { lease: allowedLease });
+  assert.equal(result.ok, true);
+  assert.equal(fetch.calls.length, 1);
+
+  for (const reservedIp of ['192.0.0.1', '192.0.2.1']) {
+    const blockedAdapter = new RestrictedNetworkAdapter({ monitor, fetch, lookup: async () => [{ address: reservedIp }] });
+    const blockedLease = monitor.issueLease({ capabilities: [CAPABILITIES.NETWORK], networkTargets: [networkTarget] });
+    await assert.rejects(
+      blockedAdapter.request({ host: 'api.example.com', method: 'GET' }, { lease: blockedLease }),
+      /SAFETY_NETWORK_RESOLVED_FORBIDDEN/
+    );
+  }
+  assert.equal(fetch.calls.length, 1);
+});
+
+test('RestrictedNetworkAdapter retries transient DNS errors once and exposes redirect metadata', async () => {
+  const workspaceRoot = await temporaryWorkspace('dns-retry-redirect');
+  const monitor = createMonitor({ workspaceRoot, networkTargets: [networkTarget] });
+  let dnsCalls = 0;
+  const fetch = fakeFetch(() => ({
+    status: 302,
+    ok: false,
+    headers: { get: (name) => (name.toLowerCase() === 'location' ? 'https://api.example.com/v2/final' : null) },
+    text: async () => ''
+  }));
+  const adapter = new RestrictedNetworkAdapter({
+    monitor,
+    fetch,
+    lookup: async () => {
+      dnsCalls += 1;
+      if (dnsCalls === 1) throw Object.assign(new Error('temporary dns'), { code: 'EAI_AGAIN' });
+      return [{ address: '93.184.216.34' }];
+    }
+  });
+  const lease = monitor.issueLease({ capabilities: [CAPABILITIES.NETWORK], networkTargets: [networkTarget] });
+  await assert.rejects(
+    adapter.request({ host: 'api.example.com', method: 'GET' }, { lease }),
+    (error) => error instanceof SafetyError
+      && error.code === 'SAFETY_NETWORK_REDIRECT_FORBIDDEN'
+      && error.redirectStatus === 302
+      && error.redirectLocation === 'https://api.example.com/v2/final'
+  );
+  assert.equal(dnsCalls, 2);
+  assert.equal(fetch.calls.length, 1);
+});
+
+test('web.fetch follows up to 3 public redirects with fresh leases and blocks private redirect targets', async () => {
+  const workspaceRoot = await temporaryWorkspace('webfetch-redirects');
+  const wildcard = [{ host: '*' }];
+  const monitor = createMonitor({ workspaceRoot, networkTargets: wildcard });
+  let leaseCount = 0;
+  const fetch = fakeFetch((url) => {
+    if (url.endsWith('/start')) {
+      return { status: 301, ok: false, headers: { get: () => '/hop-1' }, text: async () => '' };
+    }
+    if (url.endsWith('/hop-1')) {
+      return { status: 302, ok: false, headers: { get: () => 'https://docs.example.com/final' }, text: async () => '' };
+    }
+    if (url.endsWith('/to-private')) {
+      return { status: 302, ok: false, headers: { get: () => 'http://127.0.0.1/secret' }, text: async () => '' };
+    }
+    return {
+      status: 200,
+      ok: true,
+      text: async () => '<html><body><main><p>Redirected public article body with plenty of verifiable details.</p></main></body></html>'
+    };
+  });
+  const adapter = new RestrictedNetworkAdapter({
+    monitor,
+    fetch,
+    lookup: async (host) => [{ address: host === '127.0.0.1' ? '127.0.0.1' : '93.184.216.34' }]
+  });
+  const registry = new ToolRegistry({ allowSideEffects: true });
+  registerExecutorTools(registry, new RestrictedWindowsExecutor({ monitor }), {
+    networkAdapter: adapter,
+    webLookupCache: new Map(),
+    leaseProvider: createExplicitLeaseProvider({
+      monitor,
+      capabilities: [CAPABILITIES.NETWORK],
+      networkTargets: wildcard,
+      requestApproval: async () => { leaseCount += 1; return true; }
+    })
+  });
+
+  const okResult = await registry.invoke('web.fetch', { url: 'https://api.example.com/start' });
+  assert.equal(okResult.ok, true);
+  assert.equal(okResult.url, 'https://docs.example.com/final');
+  assert.match(okResult.text, /Redirected public article body/);
+  assert.equal(leaseCount, 3);
+  assert.equal(fetch.calls.length, 3);
+
+  await assert.rejects(
+    registry.invoke('web.fetch', { url: 'https://api.example.com/to-private' }),
+    /SAFETY_NETWORK_REDIRECT_FORBIDDEN/
+  );
+  assert.equal(fetch.calls.some((call) => call.url.includes('127.0.0.1')), false);
+});

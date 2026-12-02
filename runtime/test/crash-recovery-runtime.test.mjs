@@ -4,7 +4,6 @@ import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
-import { normalizePlannerPlan } from '../src/agent-turns.mjs';
 import { createThreadStore } from '../src/thread-store.mjs';
 import { createHarnessEventStore } from '../src/harness-event-store.mjs';
 
@@ -28,10 +27,11 @@ test('resume records an interrupted side effect and continues the task', async (
   const workspace = await mkdtemp(join(tmpdir(), 'hmcodex-crash-recovery-'));
   const threadStorePath = join(workspace, 'threads.json');
   const trajectoryPath = join(workspace, 'trajectory.jsonl');
-  const plan = normalizePlannerPlan({
+  const plan = {
     planId: 'interrupted-plan',
-    steps: [{ stepId: 'unknown-side-effect', summary: 'recover unknown side effect', actionKind: 'EXECUTE' }]
-  }, { objectiveDigest: 'sha256:objective' });
+    planDigest: `sha256:${'1'.repeat(64)}`,
+    steps: [{ stepId: 'execute', summary: 'recover unknown side effect', actionKind: 'EXECUTE', dependencies: [] }]
+  };
   const threads = createThreadStore({ storagePath: threadStorePath });
   const thread = await threads.create({ cwd: workspace, title: 'interrupted task' });
   const goal = 'Create the presentation. '.repeat(16) + 'End with a slide listing the source data.';
@@ -70,7 +70,7 @@ test('resume records an interrupted side effect and continues the task', async (
   });
 
   const result = await run([
-    'task', '--agent-mode', 'multi', '--provider', 'openai', '--model', 'crash-recovery-model',
+    'task', '--provider', 'openai', '--model', 'crash-recovery-model',
     '--endpoint', 'http://127.0.0.1:1/responses', '--api-key-env', 'DDA_CRASH_RECOVERY_KEY',
     '--prompt', '继续', '--workspace', workspace,
     '--trajectory-store', trajectoryPath, '--thread-store', threadStorePath,
@@ -93,15 +93,12 @@ test('resume records an interrupted side effect and continues the task', async (
   const stateChanges = events.filter((event) => event.kind === 'RunStateChanged').map((event) => event.payload);
   assert.ok(stateChanges.some((event) => event.to === 'RECOVERING' && event.reason === 'THREAD_RESUME_RECONCILIATION'));
   assert.equal(events.some((event) => event.kind === 'TaskContinuationStarted'
-    && event.payload?.stepIds?.includes('unknown-side-effect')), true, `${result.stderr}\n${result.stdout}`);
-  const reconciled = events.filter((event) => event.kind === 'PlanStepStateChanged')
-    .flatMap((event) => event.payload?.steps ?? []);
-  assert.ok(reconciled.some((step) => step.stepId === 'unknown-side-effect' && step.errorCode === 'SIDE_EFFECT_OUTCOME_UNCERTAIN'));
+    && event.payload?.stepIds?.includes('execute')), true, `${result.stderr}\n${result.stdout}`);
   assert.equal(events.some((event) => event.kind === 'ToolCallRequested'), false);
   const persisted = JSON.parse(await readFile(threadStorePath, 'utf8'));
   const checkpoint = persisted.threads.find((item) => item.id === thread.id)?.checkpoint;
   assert.equal(checkpoint.goalDigest, goalDigest);
-  assert.equal(checkpoint.plan.steps[0].stepId, 'continue-task');
+  assert.equal(checkpoint.plan.steps[0].stepId, 'execute');
   const missing = await run(['task', '--provider', 'openai', '--model', 'crash-recovery-model',
     '--endpoint', 'http://127.0.0.1:1/responses', '--api-key-env', 'DDA_CRASH_RECOVERY_KEY',
     '--workspace', workspace, '--trajectory-store', trajectoryPath, '--thread-store', threadStorePath,

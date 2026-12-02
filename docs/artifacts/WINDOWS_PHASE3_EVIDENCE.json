@@ -1,7 +1,9 @@
 {
-  "checkedAtMs": 1795492057957,
+  "checkedAtMs": 1796114550410,
   "total": 19,
-  "missing": [],
+  "missing": [
+    "S3-05-verifier-unknown-not-success"
+  ],
   "checks": {
     "S3-01-six-pages": true,
     "S3-01-nav-state": true,
@@ -13,7 +15,7 @@
     "S3-04-approval-workbench": true,
     "S3-05-timeline-evidence": true,
     "S3-05-terminal-panel": true,
-    "S3-05-verifier-unknown-not-success": true,
+    "S3-05-verifier-unknown-not-success": false,
     "S3-06-runs-page": true,
     "S3-06-run-focus-persist": true,
     "S3-06-decision-dag-workbench": true,

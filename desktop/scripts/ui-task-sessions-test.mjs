@@ -1,9 +1,23 @@
 import { chromium } from 'playwright';
 import { spawn } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const EVIDENCE = 'C:/Temp/dda-full-access-evidence/sessions-final';
-const PORT = 1437;
+const desktopDir = fileURLToPath(new URL('..', import.meta.url));
+const EVIDENCE = resolve(process.env.DDA_UI_ARTIFACTS ?? fileURLToPath(new URL('../../.codex-tmp/task-sessions-ui/', import.meta.url)));
+const reservePort = () => new Promise((resolvePort, reject) => {
+  const srv = createServer();
+  srv.unref();
+  srv.once('error', reject);
+  srv.listen(0, '127.0.0.1', () => {
+    const address = srv.address();
+    const port = typeof address === 'object' && address ? address.port : 0;
+    srv.close((err) => (err ? reject(err) : resolvePort(port)));
+  });
+});
+const PORT = process.env.DDA_UI_PORT ? Number(process.env.DDA_UI_PORT) : await reservePort();
 await mkdir(EVIDENCE, { recursive: true });
 
 const shim = `import { mockIPC, mockWindows } from '/node_modules/@tauri-apps/api/mocks.js';
@@ -65,18 +79,35 @@ const ev = (runId, seq, kind, payload, sessionId) => ({
 });
 
 const probe = async () => fetch(`http://127.0.0.1:${PORT}/`, { signal: AbortSignal.timeout(3000) }).then((r) => r.ok).catch(() => false);
+let serverProcess;
 if (!(await probe())) {
-  const server = spawn('npx', ['vite', '--port', String(PORT), '--strictPort', '--host', '127.0.0.1'],
-    { cwd: new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'), shell: true, stdio: 'inherit' });
-  server.unref();
+  serverProcess = spawn(
+    process.execPath,
+    [
+      join(desktopDir, 'node_modules/vite/bin/vite.js'),
+      '--config',
+      join(desktopDir, 'vite.config.ts'),
+      '--configLoader',
+      'native',
+      '--port',
+      String(PORT),
+      '--strictPort',
+      '--host',
+      '127.0.0.1'
+    ],
+    { cwd: desktopDir, shell: false, stdio: 'inherit', windowsHide: true }
+  );
   const deadline = Date.now() + 30000;
   while (!(await probe())) {
-    if (Date.now() > deadline) throw new Error('vite start timeout');
+    if (Date.now() > deadline) {
+      serverProcess.kill();
+      throw new Error('vite start timeout');
+    }
     await new Promise((r) => setTimeout(r, 500));
   }
 }
 
-const browser = await chromium.launch({ channel: 'chrome' });
+const browser = await chromium.launch({ headless: true, channel: process.env.DDA_BROWSER_CHANNEL || undefined });
 const results = [];
 const consoleErrors = [];
 const check = (name, ok, detail) => results.push({ name, ok: Boolean(ok), detail });
@@ -313,7 +344,11 @@ try {
 
   // Mobile: close the context panel first, assert no horizontal overflow.
   await page.setViewportSize({ width: 375, height: 800 });
-  await page.click('[data-action="toggle-context"]').catch(() => {});
+  if (await page.locator('.app-shell.context-open').count()) {
+    const mobileClose = page.locator('.mobile-context-close[data-action="toggle-context"]');
+    if (await mobileClose.isVisible()) await mobileClose.click();
+    else await page.locator('.context-toggle[data-action="toggle-context"]').click();
+  }
   await page.waitForTimeout(400);
   check('mobile no h-overflow', await page.evaluate(() => document.documentElement.scrollWidth <= 375));
   await page.screenshot({ path: `${EVIDENCE}/sessions-mobile.png` });
@@ -596,4 +631,5 @@ const summary = {
 await writeFile(`${EVIDENCE}/sessions-acceptance.json`, JSON.stringify(summary, null, 2));
 console.log(JSON.stringify({ ok: summary.ok, failed: results.filter((r) => !r.ok).map((r) => r.name + ' :: ' + JSON.stringify(r.detail)), consoleErrors }, null, 2));
 await browser.close();
+if (serverProcess && !serverProcess.killed) serverProcess.kill();
 process.exit(summary.ok ? 0 : 1);

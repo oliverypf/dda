@@ -369,21 +369,23 @@ export const extractRunReusableExperience = ({
     const verification = events.findLast(event => event?.kind === 'VerificationCompleted');
     const missingSources = [payload.failureCodes, verification?.payload?.failureCodes]
       .some(codes => Array.isArray(codes) && codes.includes('EXTERNAL_EVIDENCE_MISSING'));
-    // Persist machine identifiers only. Error messages can include provider
-    // responses, paths, credentials or user-controlled text.
-    const code = typeof payload.code === 'string' && /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/u.test(payload.code) && payload.code.length <= 80
+    // Do not persist generic runtime/control error codes (CLARIFICATION_EXPIRED,
+    // TOOL_LOOP_LIMIT, SCOPE_VIOLATION, APPROVAL_*, etc.) as fallback tombstones;
+    // keep only actionable EXTERNAL_EVIDENCE_MISSING and ROLE_BINDING_BLOCKED lessons.
+    const code = typeof payload.code === 'string' && payload.code === 'ROLE_BINDING_BLOCKED'
       ? payload.code : undefined;
     const taskLabel = cleanTitle('', taskClass);
-    const detail = missingSources
-      ? '外部资料检索缺少可核验来源。筛选帖子或文章前，先打开候选页面，核对正文与链接，再依据已读内容回答。'
-      : code === 'ROLE_BINDING_BLOCKED'
-        ? '执行前先核对所选模型、角色绑定和该任务类别的可用资格，确认绑定成功后再继续。'
-        : '重试前先检查失败步骤的输入与执行记录，确认触发条件已经改变，再用小范围验证决定是否继续。';
-    if (missingSources || code) pushLesson(makeCandidate({
-      runId, key: 'pitfall:terminal:' + (missingSources ? 'EXTERNAL_EVIDENCE_MISSING' : code) + (taskLabel ? ':' + taskClass : ''),
-      statement: (taskLabel || '任务') + '曾因 ' + (missingSources ? 'EXTERNAL_EVIDENCE_MISSING' : code) + ' 未完成。' + detail,
-      sourceEventIds: [terminal.eventId, ...(missingSources ? [verification?.eventId] : [])]
-    }), diagnostics);
+    if (missingSources || code) {
+      const detail = missingSources
+        ? '外部资料检索缺少可核验来源。筛选帖子或文章前，先打开候选页面，核对正文与链接，再依据已读内容回答。'
+        : '执行前先核对所选模型、角色绑定和该任务类别的可用资格，确认绑定成功后再继续。';
+      pushLesson(makeCandidate({
+        runId,
+        key: 'pitfall:terminal:' + (missingSources ? 'EXTERNAL_EVIDENCE_MISSING' : code) + (taskLabel ? ':' + taskClass : ''),
+        statement: (taskLabel || '任务') + '曾因 ' + (missingSources ? 'EXTERNAL_EVIDENCE_MISSING' : code) + ' 未完成。' + detail,
+        sourceEventIds: [terminal.eventId, ...(missingSources ? [verification?.eventId] : [])]
+      }), diagnostics);
+    }
   }
   return [...results, ...diagnostics];
 };

@@ -444,16 +444,12 @@ const main = async () => {
         await writeFile(join(output, 'native-approval-consumed.png'), Buffer.from(capture.data, 'base64'));
       }
       await approveAll(client);
-      await waitFor(client, `document.querySelector('.timeline')?.innerText.includes('语义 Verifier 证据') && /verifier-fixture|JEV_DECISION_PLANE|来源 JEV_DECISION_PLANE/.test(document.querySelector('.timeline')?.innerText ?? '')`, { timeout: 180000, label: 'verifier evidence' });
-      if (await client.evaluate(`Boolean(document.querySelector('.composer-stop') && !document.querySelector('.composer-stop').disabled)`)) {
-        assert((await click(client, '.composer-stop')) === 'CLICKED', 'cancel lingering run');
-      }
-      await terminal(client, 60000);
+      await terminal(client, 180000);
       const content = await readFile(join(workspace, 'approved-by-ui.txt'), 'utf8');
       assert(content === 'controlled-ui-ok', 'approved file content');
-      assert(await timelineHas(client, '语义 Verifier 证据'), 'semantic verifier evidence visible');
-      assert(await timelineHas(client, 'verifier-fixture') || await timelineHas(client, 'JEV_DECISION_PLANE') || await timelineHas(client, '来源 JEV_DECISION_PLANE'), 'semantic verifier identity visible');
-      assert(await timelineHas(client, 'Verdict PASS'), 'semantic verdict actually reports PASS');
+      assert((await text(client, '.run-status')).includes('任务已完成'), 'approved run completes with passing verification');
+      assert(!(await timelineHas(client, '未达到验收条件')), 'passing run does not show verification failure');
+      assert(!(await timelineHas(client, '语义 Verifier 证据')), 'routine semantic verifier summary stays out of conversation timeline');
       assert(!(await bodyText(client)).includes('只读运行没有产生外部副作用'), 'controlled cancellation must not claim no side effects');
       return 'approved write; verifier PASS';
     });

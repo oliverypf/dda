@@ -7,9 +7,12 @@ const MAX_FORMATTED_CHARS = 2400;
 const GIT_COMMIT_PUSH_RE = /(?:\bgit\s+(?:add|stage|commit|push)\b|\b(?:commit|stage)\s+(?:and\s+)?push\b|\bcommit\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|files|work)\b|\bpush\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|commits?|branch)\b|(?:提交|暂存|推送).{0,12}(?:代码|改动|变更|修改|仓库|分支|git)|(?:提交并推送|推送代码|提交代码))/iu;
 
 const SENSITIVE_NAME_RE = /^(?:\.env(?:\.[A-Za-z0-9._-]+)?|cookies?(?:\.[A-Za-z0-9._-]+)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|.*(?:secret|credential|password|apikey|api[_-]?key|access[_-]?token).*|.*\.(?:pem|key|p12|pfx|jks))$/iu;
-const BUILD_OR_TEMP_SEGMENT_RE = /^(?:target(?:-[A-Za-z0-9._-]+)?|dist|build|out|node_modules|\.cache|\.pytest_cache|__pycache__|coverage|\.tmp(?:-[A-Za-z0-9._-]+)?|\.[A-Za-z0-9_-]*test-[A-Za-z0-9_-]+)$/iu;
-const BUILD_OR_TEMP_FILE_RE = /^(?:debug-[A-Za-z0-9._-]+\.(?:json|log|txt)|diagnose-[A-Za-z0-9._-]+\.(?:json|log|txt)|.*\.(?:log|tmp|bak|swp|swo|dmp))$/iu;
-const GREY_AREA_DIR_SEGMENT_RE = /^(?:artifacts?|runs?|reports?|snapshots?|benchmarks?|scratch|traces?|evidence|output|outputs|logs?)$/iu;
+const BUILD_OR_TEMP_SEGMENT_RE = /^(?:target(?:-[A-Za-z0-9._-]+)?|dist|build|out|outputs?|node_modules|\.cache|\.pytest_cache|__pycache__|coverage|\.tmp(?:-[A-Za-z0-9._-]+)?|\.[A-Za-z0-9_-]*test-[A-Za-z0-9_-]+|scratch|traces?|logs?|runs?|benchmarks?)$/iu;
+const BUILD_OR_TEMP_FILE_RE = /^(?:debug-[A-Za-z0-9._-]+\.(?:json|log|txt)|diagnose-[A-Za-z0-9._-]+\.(?:json|log|txt)|\.ds_store|thumbs\.db|\.(?:eslint|stylelint)cache|.*\.(?:log|tmp|bak|swp|swo|dmp|tsbuildinfo))$/iu;
+const PROJECT_DOT_DIR_RE = /^(?:\.github|\.gitlab|\.githooks|\.circleci|\.husky|\.devcontainer|\.changeset|\.storybook|\.well-known)$/iu;
+const LOCAL_TOOL_DOT_DIR_RE = /^(?:\.workbuddy(?:-ai)?|\.cursor|\.claude|\.windsurf|\.codex(?:-tmp)?|\.pi|\.decision|\.idea|\.vscode|\.vs|\.trae|\.roo|\.cline|\.aider(?:\.[A-Za-z0-9._-]+)?|\.opencode|\.gemini|\.antigravity|\.agents|\.kiro|\.qoder|\.junie|\.continue|\.zed|\.fleet)$/iu;
+const GREY_AREA_DIR_SEGMENT_RE = /^(?:artifacts?|reports?|snapshots?|evidence)$/iu;
+const BULK_ARTIFACT_DIR_THRESHOLD = 5;
 
 const safeGitEnv = () => {
   const env = {};
@@ -45,11 +48,45 @@ const classifyUntrackedPath = (rawPath) => {
   if (segments.some((segment) => BUILD_OR_TEMP_SEGMENT_RE.test(segment)) || (!isDir && BUILD_OR_TEMP_FILE_RE.test(leaf))) {
     return 'buildOrTemp';
   }
-  if (isDir && (segments[0]?.startsWith('.') || segments.some((segment) => GREY_AREA_DIR_SEGMENT_RE.test(segment)))) {
+  if (segments.some((segment) => LOCAL_TOOL_DOT_DIR_RE.test(segment))) return 'localToolState';
+  if (segments[0]?.startsWith('.')) {
+    if (isDir) {
+      return PROJECT_DOT_DIR_RE.test(segments[0]) ? 'greyAreaDirs' : 'localToolState';
+    }
+    if (segments.length > 1) {
+      return PROJECT_DOT_DIR_RE.test(segments[0]) ? 'sourceOrDocs' : 'localToolState';
+    }
+  }
+  if (isDir && segments.some((segment) => GREY_AREA_DIR_SEGMENT_RE.test(segment))) {
     return 'greyAreaDirs';
   }
-  if (segments[0]?.startsWith('.')) return 'greyAreaDirs';
   return 'sourceOrDocs';
+};
+
+const promoteBulkArtifactDirs = (greyAreaDirs) => {
+  const byParent = new Map();
+  const remaining = [];
+  for (const item of greyAreaDirs) {
+    const clean = item.replace(/\/+$/u, '');
+    const slash = clean.lastIndexOf('/');
+    if (slash === -1) {
+      remaining.push(item);
+      continue;
+    }
+    const parent = `${clean.slice(0, slash)}/`;
+    const list = byParent.get(parent) ?? [];
+    list.push(item);
+    byParent.set(parent, list);
+  }
+  const bulkArtifacts = [];
+  for (const children of byParent.values()) {
+    if (children.length >= BULK_ARTIFACT_DIR_THRESHOLD) {
+      bulkArtifacts.push(...children);
+    } else {
+      remaining.push(...children);
+    }
+  }
+  return { greyAreaDirs: remaining, bulkArtifacts };
 };
 
 const groupPathsByParent = (paths, { collapseThreshold = 3, maxGroups = 8 } = {}) => {
@@ -100,6 +137,8 @@ export const summarizeGitPorcelainStatus = (rawText) => {
   const untracked = {
     sensitive: [],
     buildOrTemp: [],
+    localToolState: [],
+    bulkArtifacts: [],
     greyAreaDirs: [],
     sourceOrDocs: []
   };
@@ -144,6 +183,10 @@ export const summarizeGitPorcelainStatus = (rawText) => {
     }
   }
 
+  const promoted = promoteBulkArtifactDirs(untracked.greyAreaDirs);
+  untracked.greyAreaDirs = promoted.greyAreaDirs;
+  untracked.bulkArtifacts = promoted.bulkArtifacts;
+
   const totalChanged = counts.stagedOnly + counts.stagedAndModified + counts.stagedThenDeleted
     + counts.unstagedModified + counts.unstagedDeleted + counts.untracked + counts.conflicted;
   const hasStaged = counts.stagedOnly + counts.stagedAndModified + counts.stagedThenDeleted > 0;
@@ -152,13 +195,21 @@ export const summarizeGitPorcelainStatus = (rawText) => {
   const groupedUntracked = {
     sensitive: groupPathsByParent(untracked.sensitive, { collapseThreshold: 4, maxGroups: 6 }),
     buildOrTemp: groupPathsByParent(untracked.buildOrTemp, { collapseThreshold: 4, maxGroups: 6 }),
+    localToolState: groupPathsByParent(untracked.localToolState, { collapseThreshold: 4, maxGroups: 6 }),
+    bulkArtifacts: groupPathsByParent(untracked.bulkArtifacts, { collapseThreshold: 3, maxGroups: 6 }),
     greyAreaDirs: groupPathsByParent(untracked.greyAreaDirs, { collapseThreshold: 3, maxGroups: 8 }),
     sourceOrDocs: groupPathsByParent(untracked.sourceOrDocs, { collapseThreshold: 4, maxGroups: 8 })
   };
+  const hasAutoExcluded = untracked.sensitive.length > 0
+    || untracked.buildOrTemp.length > 0
+    || untracked.localToolState.length > 0
+    || untracked.bulkArtifacts.length > 0;
+  const hasCommittableCandidate = hasStaged
+    || hasUnstaged
+    || untracked.sourceOrDocs.length > 0
+    || untracked.greyAreaDirs.length > 0;
   const needsClarification = counts.conflicted > 0
     || indexWorktreeSplit
-    || untracked.sensitive.length > 0
-    || untracked.buildOrTemp.length > 0
     || untracked.greyAreaDirs.length > 0;
 
   return {
@@ -166,10 +217,14 @@ export const summarizeGitPorcelainStatus = (rawText) => {
     totalChanged,
     counts,
     indexWorktreeSplit,
+    hasAutoExcluded,
+    hasCommittableCandidate,
     needsClarification,
     untrackedCounts: {
       sensitive: untracked.sensitive.length,
       buildOrTemp: untracked.buildOrTemp.length,
+      localToolState: untracked.localToolState.length,
+      bulkArtifacts: untracked.bulkArtifacts.length,
       greyAreaDirs: untracked.greyAreaDirs.length,
       sourceOrDocs: untracked.sourceOrDocs.length
     },
@@ -188,13 +243,19 @@ export const formatGitCommitScopeSummary = (summary) => {
     `- Index/worktree split: ${summary.indexWorktreeSplit ? 'YES (staged index differs from working tree)' : 'NO'}`
   ];
   if (groupedUntracked.sensitive.length) {
-    headerLines.push(`- Untracked sensitive/credential files (${untrackedCounts.sensitive}, MUST NOT commit by default): ${groupedUntracked.sensitive.join(', ')}`);
+    headerLines.push(`- Untracked sensitive/credential files (${untrackedCounts.sensitive}, AUTO-EXCLUDE / MUST NOT commit by default): ${groupedUntracked.sensitive.join(', ')}`);
   }
   if (groupedUntracked.buildOrTemp.length) {
-    headerLines.push(`- Untracked build/cache/temp outputs (${untrackedCounts.buildOrTemp}): ${groupedUntracked.buildOrTemp.join(', ')}`);
+    headerLines.push(`- Untracked build/cache/debug/temp outputs (${untrackedCounts.buildOrTemp}, AUTO-EXCLUDE by default): ${groupedUntracked.buildOrTemp.join(', ')}`);
+  }
+  if (groupedUntracked.localToolState?.length) {
+    headerLines.push(`- Untracked local IDE/agent tool dirs (${untrackedCounts.localToolState}, AUTO-EXCLUDE by default): ${groupedUntracked.localToolState.join(', ')}`);
+  }
+  if (groupedUntracked.bulkArtifacts?.length) {
+    headerLines.push(`- Untracked bulk generated artifact dirs (${untrackedCounts.bulkArtifacts}, AUTO-EXCLUDE by default): ${groupedUntracked.bulkArtifacts.join(', ')}`);
   }
   if (groupedUntracked.greyAreaDirs.length) {
-    headerLines.push(`- Untracked grey-area artifact/tooling dirs (${untrackedCounts.greyAreaDirs}, clarify explicitly): ${groupedUntracked.greyAreaDirs.join(', ')}`);
+    headerLines.push(`- Untracked grey-area project/curated dirs (${untrackedCounts.greyAreaDirs}, clarify explicitly): ${groupedUntracked.greyAreaDirs.join(', ')}`);
   }
   const optionalLines = [];
   if (groupedUntracked.sourceOrDocs.length) {
@@ -206,9 +267,16 @@ export const formatGitCommitScopeSummary = (summary) => {
   if (samples.unstagedDeleted.length) {
     optionalLines.push(`- Unstaged deleted (D) samples: ${samples.unstagedDeleted.join(', ')}`);
   }
-  const footerLine = summary.needsClarification
-    ? '- Action guidance: commit scope is already visibly ambiguous from this snapshot. Call user.clarify promptly without multi-round git exploration; mention every non-empty category above (including grey-area dirs) and keep clickable options strictly to safe choices (never offer a quick button that commits sensitive files or build caches).'
-    : '';
+  let footerLine = '';
+  if (!summary.hasCommittableCandidate && counts.conflicted === 0) {
+    footerLine = '- Action guidance: no tracked edits or committable source/docs changes exist (only auto-excluded untracked files/dirs). Do not stage or commit excluded entries; report that there are no committable source changes and never offer quick buttons that commit excluded junk or secrets.';
+  } else if (summary.needsClarification) {
+    footerLine = '- Action guidance: commit scope is genuinely ambiguous from this snapshot (conflicts, staged/worktree split, or untracked project/curated dirs). Call user.clarify promptly without multi-round git exploration; note auto-excluded categories as skipped by default, and keep clickable options strictly to genuinely viable safe choices (2 options is fine when only one safe scope exists; never pad options or offer a quick button that commits sensitive files, build/debug caches, local tool dirs, or bulk generated artifacts).';
+  } else if (summary.hasAutoExcluded) {
+    footerLine = '- Action guidance: commit scope is clear and every non-source untracked category above is auto-excluded by default. Do NOT call user.clarify for auto-excluded entries; stage only the intended tracked/source paths explicitly (never `git add -A` or `git add .`), proceed with commit/push, and briefly note the skipped untracked categories in your final report.';
+  } else {
+    footerLine = '- Action guidance: commit scope is clear. Stage only the intended tracked/source paths explicitly and proceed without unnecessary clarification.';
+  }
   const result = [...headerLines];
   const reserved = footerLine ? footerLine.length + 1 : 0;
   let used = result.join('\n').length;

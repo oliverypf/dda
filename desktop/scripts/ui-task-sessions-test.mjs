@@ -56,6 +56,9 @@ mockIPC((cmd, args) => {
   if (cmd === 'run_model_task') {
     return new Promise((resolve) => window.__accept.deferred.set(args.clientSessionId ?? 'untagged', resolve));
   }
+  if (cmd === 'runtime_snapshot' && window.__accept.holdHydration) {
+    return new Promise((resolve) => window.__accept.hydrationHold.push(resolve));
+  }
   if (cmd === 'reconcile_runtime_state' && window.__accept.holdReconcile) {
     return new Promise((resolve) => window.__accept.reconcileHold.push(resolve));
   }
@@ -363,9 +366,9 @@ await page.close();
 const page2 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
 page2.on('pageerror', (e) => consoleErrors.push('scenario2:' + String(e)));
 page2.on('console', (m) => { if (m.type() === 'error') consoleErrors.push('scenario2:' + m.text()); });
-const shim2 = shim.replace('window.__accept.holdReconcile', 'window.__accept.holdReconcile')
+const shim2 = shim
   .replace("window.__accept = { calls: [], deferred: new Map(), reconcileHold: [] };",
-    "window.__accept = { calls: [], deferred: new Map(), reconcileHold: [], holdReconcile: true };");
+    "window.__accept = { calls: [], deferred: new Map(), reconcileHold: [], hydrationHold: [], holdHydration: true };");
 await page2.route(`**/src/main.ts`, (route) => route.fulfill({ contentType: 'application/javascript', body: shim2 }));
 await page2.goto(`http://127.0.0.1:${PORT}/`, { waitUntil: 'networkidle' });
 try {
@@ -379,10 +382,14 @@ try {
   await chooseCurrentProject(page2);
   await submit(page2, 'early task B');
   await page2.waitForTimeout(400);
-  // Release the reconcile gate → both launches proceed with distinct owners.
+  // Release the hydration gate → both launches proceed with distinct owners.
   await page2.evaluate(() => {
-    window.__accept.holdReconcile = false;
-    window.__accept.reconcileHold.forEach((r) => r({ ok: true, reconciled: 0, execution: { reconciled: 0, records: [] }, roles: { reconciled: 0, contexts: [] } }));
+    window.__accept.holdHydration = false;
+    window.__accept.hydrationHold.forEach((r) => r({
+      releaseChannel: 'dev', platform: 'WINDOWS', version: '9.9.9-test', readOnly: false,
+      workspaceRead: true, commandExecution: true, networkSideEffects: false, runtimeReady: true,
+      nodeVersion: 'v24.0.0', model: null, configLoaded: false
+    }));
   });
   await page2.waitForFunction(() => window.__accept.calls.filter((c) => c.cmd === 'run_model_task').length === 2, undefined, { timeout: 15000 });
   const calls2 = await page2.evaluate(() => window.__accept.calls.filter((c) => c.cmd === 'run_model_task').map((c) => c.args));

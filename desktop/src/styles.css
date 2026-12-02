@@ -501,7 +501,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .connection-status.status-ready > span { background: var(--green); }
 .connection-status.status-error > span { background: var(--red); }
 .run-status { display: inline-flex; align-items: center; gap: 6px; min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-status svg { flex-shrink: 0; }
 .run-status span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-next-step { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-soft); }
 .mode-pill { display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border: 1px solid transparent; border-radius: 5px; color: var(--green); background: transparent; cursor: pointer; font: inherit; font-weight: 700; }
 .mode-pill { flex: 0 0 auto; white-space: nowrap; }
 .mode-pill:hover { background: #edf8f2; }
@@ -714,6 +716,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .network-target-editor label { font-size: 10px; color: var(--text-muted); }
 .network-target-editor input { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--border-soft); border-radius: 6px; font: 10px/1.4 Consolas, monospace; }
 .network-target-error { color: #c0392b; font-size: 10px; }
+.workbench-approvals { margin-top: 16px; }
+.workbench-approvals .transcript-heading { padding-bottom: 10px; }
+.workbench-approvals .transcript-heading h2 { margin: 0; font-size: 14px; font-weight: 600; }
 .approval-card { margin-top: 12px; padding: 11px; border: 1px solid #edc878; border-radius: 6px; background: #fffaf0; }
 [data-cells-session-banner-host] { grid-area: cells; min-width: 0; }
 .cells-session-banner { margin: 0; padding: 10px 16px; background: #fff4e5; color: #7a3e00; border-bottom: 1px solid #f0d2a8; font-weight: 650; }

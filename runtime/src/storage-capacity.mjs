@@ -19,10 +19,12 @@ export const assessStorageCapacity = async ({ paths = [], maxBytes = DEFAULT_MAX
   const normalizedPaths = paths.filter((path) => typeof path === 'string' && path.trim()).map((path) => path.trim());
   const uniquePaths = [...new Set(normalizedPaths.flatMap((path) => /\.db$/iu.test(path)
     ? [path, `${path}-wal`, `${path}-shm`, `${path}-journal`] : [path]))];
+  const stats = await Promise.all(
+    uniquePaths.map((path) => stat(path).catch((error) => error?.code === 'ENOENT' ? undefined : Promise.reject(error)))
+  );
   const entries = [];
   let totalBytes = 0;
-  for (const path of uniquePaths) {
-    const metadata = await stat(path).catch((error) => error?.code === 'ENOENT' ? undefined : Promise.reject(error));
+  for (const metadata of stats) {
     if (!metadata) continue;
     const bytes = Number.isSafeInteger(metadata.size) && metadata.size >= 0 ? metadata.size : 0;
     entries.push({ bytes });

@@ -264,11 +264,10 @@ try {
   const completedToolText = await page.locator('[data-history-items] .timeline-tool-step[data-status="COMPLETE"]').innerText();
   assert.match(completedToolText, /执行命令/);
   assert.match(completedToolText, /npm run build:windows:full-local/);
-  const semanticRow = page.locator('[data-history-items] .timeline-item[data-status="COMPLETE"]', { hasText: '语义验证结果' });
-  assert.equal(await semanticRow.count(), 1);
-  assert.match(await semanticRow.innerText(), /通过/);
+  assert.equal(await page.locator('[data-history-items] .timeline-item', { hasText: '语义验证结果' }).count(), 0);
+  assert.doesNotMatch(fullTurnText, /语义 Verifier 证据|语义验证结果/);
   assert.match(fullTurnText, /构建完成/);
-  results.push({ name: 'full turn history restores user prompt, deduplicates tool calls, unwraps semantic verification and renders reply', pass: true });
+  results.push({ name: 'full turn history restores user prompt, deduplicates tool calls, hides semantic verification noise and renders reply', pass: true });
 
   await choose(page, 'a');
   const historyCalls = await page.evaluate(() => window.__historyTest.calls.filter((c) => c.command === 'list_thread_events').length);

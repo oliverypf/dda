@@ -360,6 +360,24 @@ async function testExecution() {
   });
   const keyboardCard = page.locator('[data-live-region="approvals"] article[data-approval-id="approval-keyboard"]');
   await keyboardCard.waitFor();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const approvalPlacement = await page.evaluate(() => {
+    const transcript = document.querySelector('.transcript');
+    const timeline = document.querySelector('[data-live-workbench] .timeline');
+    const card = document.querySelector('[data-live-region="approvals"] article[data-approval-id="approval-keyboard"]');
+    const actions = card?.querySelector('.approval-actions');
+    const tBox = transcript?.getBoundingClientRect();
+    const lBox = timeline?.getBoundingClientRect();
+    const cBox = card?.getBoundingClientRect();
+    const aBox = actions?.getBoundingClientRect();
+    return {
+      afterTimeline: Boolean(lBox && cBox && cBox.top >= lBox.bottom - 1),
+      actionsVisible: Boolean(tBox && aBox && aBox.top >= tBox.top - 1 && aBox.bottom <= tBox.bottom + 2),
+      tBox, lBox, cBox, aBox
+    };
+  });
+  assert.equal(approvalPlacement.afterTimeline, true, `approval card must render below timeline: ${JSON.stringify(approvalPlacement)}`);
+  assert.equal(approvalPlacement.actionsVisible, true, `approval card actions must stay visible at bottom of transcript without scrolling up: ${JSON.stringify(approvalPlacement)}`);
   await keyboardCard.locator('[data-approved="false"]').focus();
   await page.keyboard.press('Tab');
   await page.keyboard.press('Shift+Tab');

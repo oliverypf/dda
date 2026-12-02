@@ -7,6 +7,8 @@ describe('conversation timeline visibility (live and history share one filter)',
     expect(isConversationTimelineItem({ kind: 'STATUS', status: 'COMPLETE' })).toBe(false);
     expect(isConversationTimelineItem({ kind: 'WORKSPACE', status: 'COMPLETE' })).toBe(false);
     expect(isConversationTimelineItem({ kind: 'STATUS', status: 'COMPLETE', evidenceKind: 'rule-verification-summary' })).toBe(false);
+    expect(isConversationTimelineItem({ kind: 'STATUS', status: 'COMPLETE', evidenceKind: 'semantic-verification-summary' })).toBe(false);
+    expect(isConversationTimelineItem({ kind: 'STATUS', status: 'PENDING', evidenceKind: 'semantic-verification-summary' })).toBe(false);
     expect(isConversationTimelineItem({ kind: 'STATUS', status: 'PENDING', evidenceKind: 'rule-verification-check' })).toBe(false);
     expect(isConversationTimelineItem({ kind: 'STATUS', status: 'COMPLETE', evidenceKind: 'rule-verification-check' })).toBe(false);
   });
@@ -19,7 +21,6 @@ describe('conversation timeline visibility (live and history share one filter)',
     expect(isConversationTimelineItem({ kind: 'STATUS', status: 'ERROR', evidenceKind: VERIFICATION_FAILURE_REASON })).toBe(true);
     expect(isConversationTimelineItem({ kind: 'STATUS', status: 'PENDING', evidenceKind: VERIFICATION_FAILURE_REASON })).toBe(true);
     expect(isConversationTimelineItem({ kind: 'STATUS', status: 'ERROR', evidenceKind: 'rule-verification-check' })).toBe(true);
-    expect(isConversationTimelineItem({ kind: 'STATUS', status: 'COMPLETE', evidenceKind: 'semantic-verification-summary' })).toBe(true);
     expect(isConversationTimelineItem({ kind: 'STATUS', status: 'COMPLETE', evidenceKind: 'conversation-notice' })).toBe(true);
     // the 未达到验收条件 item is tagged with the reason evidenceKind
     expect(mainSource).toMatch(/title: '未达到验收条件',\s*evidenceKind: VERIFICATION_FAILURE_REASON/);

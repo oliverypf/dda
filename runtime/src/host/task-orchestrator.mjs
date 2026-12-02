@@ -516,27 +516,33 @@ export async function runTask() {
     ? `${trajectoryPath}.${suffix}`
     : fallback();
   const harnessEventStorePath = taskHarnessEventStore(trajectoryPath, scopedTrajectory);
-  if (!scopedTrajectory && harnessEventStorePath === defaultHarnessEventStore()) {
-    setRuntimePhase('LEGACY_MIGRATION_CHECK');
-    const migrationStartedAt = Date.now();
-    try {
-      await assertLegacyHarnessMigrated(harnessEventStorePath);
-    } catch (error) {
-      logger.error(`run initialization failed | runId=${runId} | phase=LEGACY_MIGRATION_CHECK | error=${error instanceof Error ? `${error.message} | stack=${error.stack ?? ''}` : String(error)}`);
-      cleanupTaskResources();
-      throw error;
-    }
-    logger.info(`run phase complete | runId=${runId} | phase=LEGACY_MIGRATION_CHECK | durationMs=${Date.now() - migrationStartedAt}`);
-  }
   const threadPath = arg('--thread-store', process.env.DDA_THREAD_STORE ?? scopedStorePath('threads.json', defaultThreadStore));
+  const needsLegacyMigrationCheck = !scopedTrajectory && harnessEventStorePath === defaultHarnessEventStore();
+  const migrationCheckPromise = needsLegacyMigrationCheck
+    ? (async () => {
+        setRuntimePhase('LEGACY_MIGRATION_CHECK');
+        const migrationStartedAt = Date.now();
+        try {
+          await assertLegacyHarnessMigrated(harnessEventStorePath);
+        } catch (error) {
+          logger.error(`run initialization failed | runId=${runId} | phase=LEGACY_MIGRATION_CHECK | error=${error instanceof Error ? `${error.message} | stack=${error.stack ?? ''}` : String(error)}`);
+          cleanupTaskResources();
+          throw error;
+        }
+        logger.info(`run phase complete | runId=${runId} | phase=LEGACY_MIGRATION_CHECK | durationMs=${Date.now() - migrationStartedAt}`);
+      })()
+    : Promise.resolve();
   setRuntimePhase('STORAGE_CAPACITY_CHECK');
-  const storageCapacity = await assertStorageCapacityForRun({
-    paths: [trajectoryPath, harnessEventStorePath, threadPath],
-    maxBytes: Number(arg('--storage-max-bytes', process.env.DDA_STORAGE_MAX_BYTES ?? String(DEFAULT_MAX_BYTES))),
-    warningRatio: Number(arg('--storage-warning-ratio', process.env.DDA_STORAGE_WARNING_RATIO ?? '0.7')),
-    criticalRatio: Number(arg('--storage-critical-ratio', process.env.DDA_STORAGE_CRITICAL_RATIO ?? '0.85')),
-    hardRatio: Number(arg('--storage-hard-ratio', process.env.DDA_STORAGE_HARD_RATIO ?? '0.95'))
-  });
+  const [, storageCapacity] = await Promise.all([
+    migrationCheckPromise,
+    assertStorageCapacityForRun({
+      paths: [trajectoryPath, harnessEventStorePath, threadPath],
+      maxBytes: Number(arg('--storage-max-bytes', process.env.DDA_STORAGE_MAX_BYTES ?? String(DEFAULT_MAX_BYTES))),
+      warningRatio: Number(arg('--storage-warning-ratio', process.env.DDA_STORAGE_WARNING_RATIO ?? '0.7')),
+      criticalRatio: Number(arg('--storage-critical-ratio', process.env.DDA_STORAGE_CRITICAL_RATIO ?? '0.85')),
+      hardRatio: Number(arg('--storage-hard-ratio', process.env.DDA_STORAGE_HARD_RATIO ?? '0.95'))
+    })
+  ]);
   const taskHarnessEventStoreInstance = harnessEventStorePath
     ? createMeteredHarnessEventStore({
         store: createHarnessEventStore({ storagePath: harnessEventStorePath, validateOnRead: true }),
@@ -688,9 +694,84 @@ export async function runTask() {
   const executionStatePath = arg('--execution-state-store', process.env.DDA_EXECUTION_STATE_STORE
     ?? (harnessEventStorePath ? `${harnessEventStorePath}.execution-read-model.json` : (scopedTrajectory && trajectoryPath ? `${trajectoryPath}.execution.json` : undefined)));
   const executionState = createExecutionStateStore({ storagePath: executionStatePath, eventStore: trajectory.harnessEventStore, releaseChannel });
-  setRuntimePhase('EXECUTION_STATE_LOAD');
-  await executionState.load();
-  const reconciliation = await executionState.reconcile();
+  const memoryPath = arg('--memory-store', process.env.DDA_MEMORY_STORE ?? scopedStorePath('memory.json', defaultMemoryStore));
+  const memoryJournal = createMemoryJournal({ storagePath: memoryPath, eventStore: trajectory.harnessEventStore });
+  // Decision evidence and durable local memory are the only context sources
+  // in the Jev architecture. OpenViking was a sidecar dependency in the old
+  // design; keeping context local avoids a second lifecycle and a second
+  // source of truth for evidence.
+  const contextProvider = 'memory-journal';
+  const locateMemories = async records => records.some(memory => !memory.workspacePath)
+    ? attachMemoryWorkspacePaths(records, await threads.list()) : records;
+  const contextPort = createJournalContextPort({ journal: memoryJournal, locateMemories });
+  const profilePath = arg('--profile-store', process.env.DDA_PROFILE_STORE ?? scopedStorePath('profiles.json', defaultProfileStore));
+  const profileRegistry = createProfileRegistry({ storagePath: profilePath, eventStore: trajectory.harnessEventStore });
+  const modelEgressPath = arg('--model-egress-store', process.env.DDA_MODEL_EGRESS_STORE ?? scopedStorePath('model-egress.json', defaultModelEgressStore));
+  const modelEgressLedger = createModelEgressLedger({ storagePath: modelEgressPath, eventStore: trajectory.harnessEventStore });
+  const priorRunIds = requestedThreadId ? [...new Set([
+    ...(thread.turns ?? []).map(turn => turn.runId), ...(thread.runIds ?? [])
+  ].filter(id => id && id !== runId))].slice(-4) : [];
+  if (resumeSourceRunId && !priorRunIds.includes(resumeSourceRunId)) priorRunIds.push(resumeSourceRunId);
+  const coordinatorPath = arg('--run-store', process.env.DDA_RUN_STORE ?? (trajectoryPath ? `${trajectoryPath}.runs/${runId}.json` : undefined));
+  const coordinatorEventStore = trajectory.harnessEventStore;
+  const coordinator = createTaskRunCoordinator({
+    runId,
+    storagePath: coordinatorPath,
+    eventStore: coordinatorEventStore,
+    onTransition: (transition) => {
+      heartbeatState.current = transition?.state ?? heartbeatState.current;
+      emitEvent('run.state_changed', transition);
+      if (coordinatorEventStore) return undefined;
+      return trajectory.append({ runId, kind: 'RunStateChanged', payload: transition, sensitivity: 'INTERNAL' });
+    },
+    ...(coordinatorEventStore ? {} : {
+      onEvent: (event) => event.type === 'RunStateChanged'
+        ? undefined
+        : trajectory.append({
+            runId,
+            kind: event.kind,
+            payload: event,
+            sensitivity: 'INTERNAL',
+            causationId: event.eventId
+          })
+    })
+  });
+  const decisionTracePath = arg('--decision-trace-store', process.env.DDA_DECISION_TRACE_STORE ?? scopedStorePath('decision-trace.json', defaultDecisionTraceStore));
+  const decisionTrace = createAgentDecisionTrace({ storagePath: decisionTracePath, eventStore: trajectory.harnessEventStore, runId });
+  if (priorRunIds.length) setRuntimePhase('TRAJECTORY_READ');
+  // Load all independent durable stores, prior-run trajectories, and run goal
+  // concurrently instead of paying 8 sequential disk/SQLite round-trips.
+  let contextRecall = {
+    provider: contextProvider,
+    status: 'UNAVAILABLE',
+    items: [],
+    chars: 0
+  };
+  let contextRecallError;
+  const [reconciliation, priorRunEntries, goalDigest] = await Promise.all([
+    executionState.load().then(() => executionState.reconcile()),
+    Promise.all(priorRunIds.map(async id => [id, await trajectory.list(id)])),
+    saveRunGoal(attachmentStorePath, runId, prompt),
+    memoryJournal.load().then(async () => {
+      try {
+        // The local adapter keeps bounded, verified task summaries in memory.
+        contextRecall = await contextPort.recall({
+          runId,
+          query: resumeRequested ? [prompt, ...(thread.checkpoint?.blockers ?? [])].join(' ') : prompt,
+          workspacePath: thread.cwd || workspaceRoot,
+          scope: 'workspace',
+          limit: 16,
+          maxChars: 3000
+        });
+      } catch (error) {
+        contextRecallError = error instanceof Error ? error.message : String(error);
+      }
+    }),
+    profileRegistry.load(),
+    modelEgressLedger.load(),
+    coordinator.load(),
+    decisionTrace.load()
+  ]);
   if (reconciliation.reconciled > 0) {
     emitEvent('execution.reconciled', { reconciled: reconciliation.reconciled, records: reconciliation.records });
     await trajectory.append({
@@ -700,52 +781,7 @@ export async function runTask() {
       sensitivity: 'SECURITY_AUDIT'
     });
   }
-  const memoryPath = arg('--memory-store', process.env.DDA_MEMORY_STORE ?? scopedStorePath('memory.json', defaultMemoryStore));
-  const memoryJournal = createMemoryJournal({ storagePath: memoryPath, eventStore: trajectory.harnessEventStore });
-  setRuntimePhase('MEMORY_STORE_LOAD');
-  await memoryJournal.load();
-  // Decision evidence and durable local memory are the only context sources
-  // in the Jev architecture. OpenViking was a sidecar dependency in the old
-  // design; keeping context local avoids a second lifecycle and a second
-  // source of truth for evidence.
-  const contextProvider = 'memory-journal';
-  const locateMemories = async records => records.some(memory => !memory.workspacePath)
-    ? attachMemoryWorkspacePaths(records, await threads.list()) : records;
-  const contextPort = createJournalContextPort({ journal: memoryJournal, locateMemories });
-  let contextRecall = {
-    provider: contextProvider,
-    status: 'UNAVAILABLE',
-    items: [],
-    chars: 0
-  };
-  let contextRecallError;
-  try {
-    // The local adapter keeps bounded, verified task summaries in memory.
-    contextRecall = await contextPort.recall({
-      runId,
-      query: resumeRequested ? [prompt, ...(thread.checkpoint?.blockers ?? [])].join(' ') : prompt,
-      workspacePath: thread.cwd || workspaceRoot,
-      scope: 'workspace',
-      limit: 16,
-      maxChars: 3000
-    });
-  } catch (error) {
-    contextRecallError = error instanceof Error ? error.message : String(error);
-  }
-  const profilePath = arg('--profile-store', process.env.DDA_PROFILE_STORE ?? scopedStorePath('profiles.json', defaultProfileStore));
-  const profileRegistry = createProfileRegistry({ storagePath: profilePath, eventStore: trajectory.harnessEventStore });
-  setRuntimePhase('PROFILE_STORE_LOAD');
-  await profileRegistry.load();
-  const modelEgressPath = arg('--model-egress-store', process.env.DDA_MODEL_EGRESS_STORE ?? scopedStorePath('model-egress.json', defaultModelEgressStore));
-  const modelEgressLedger = createModelEgressLedger({ storagePath: modelEgressPath, eventStore: trajectory.harnessEventStore });
-  setRuntimePhase('MODEL_EGRESS_LOAD');
-  await modelEgressLedger.load();
-  const priorRunIds = requestedThreadId ? [...new Set([
-    ...(thread.turns ?? []).map(turn => turn.runId), ...(thread.runIds ?? [])
-  ].filter(id => id && id !== runId))].slice(-4) : [];
-  if (resumeSourceRunId && !priorRunIds.includes(resumeSourceRunId)) priorRunIds.push(resumeSourceRunId);
-  if (priorRunIds.length) setRuntimePhase('TRAJECTORY_READ');
-  const byRun = new Map(await Promise.all(priorRunIds.map(async id => [id, await trajectory.list(id)])));
+  const byRun = new Map(priorRunEntries);
   let ancestor = resumeSourceRunId;
   const lineage = new Set();
   while (ancestor) {
@@ -777,7 +813,6 @@ export async function runTask() {
   let historyContext = [pitfallContext, checkpointContext.text, threadContext, continuation.text, memoryContext.text].filter(Boolean).join('\n\n').slice(0, 6000);
   let currentPlanCheckpoint = thread.checkpoint?.plan;
   let interruptedResumeDetected = false;
-  const goalDigest = await saveRunGoal(attachmentStorePath, runId, prompt);
   const saveThreadCheckpoint = async (phase, details = {}) => {
     if (details.plan !== undefined) currentPlanCheckpoint = details.plan;
     return threads.setCheckpoint(thread.id, {
@@ -790,35 +825,7 @@ export async function runTask() {
       ...(details.plan === undefined && currentPlanCheckpoint !== undefined ? { plan: currentPlanCheckpoint } : {})
     });
   };
-  const coordinatorPath = arg('--run-store', process.env.DDA_RUN_STORE ?? (trajectoryPath ? `${trajectoryPath}.runs/${runId}.json` : undefined));
-  const coordinatorEventStore = trajectory.harnessEventStore;
-  const coordinator = createTaskRunCoordinator({
-    runId,
-    storagePath: coordinatorPath,
-    eventStore: coordinatorEventStore,
-    onTransition: (transition) => {
-      heartbeatState.current = transition?.state ?? heartbeatState.current;
-      emitEvent('run.state_changed', transition);
-      if (coordinatorEventStore) return undefined;
-      return trajectory.append({ runId, kind: 'RunStateChanged', payload: transition, sensitivity: 'INTERNAL' });
-    },
-    ...(coordinatorEventStore ? {} : {
-      onEvent: (event) => event.type === 'RunStateChanged'
-        ? undefined
-        : trajectory.append({
-            runId,
-            kind: event.kind,
-            payload: event,
-            sensitivity: 'INTERNAL',
-            causationId: event.eventId
-          })
-    })
-  });
-  await coordinator.load();
   setRuntimePhase('READY_FOR_CLASSIFICATION');
-  const decisionTracePath = arg('--decision-trace-store', process.env.DDA_DECISION_TRACE_STORE ?? scopedStorePath('decision-trace.json', defaultDecisionTraceStore));
-  const decisionTrace = createAgentDecisionTrace({ storagePath: decisionTracePath, eventStore: trajectory.harnessEventStore, runId });
-  await decisionTrace.load();
   const decisionIds = [];
   const decisionProducedEvents = new Map();
   const linkDecisionEvent = (decision, event) => {

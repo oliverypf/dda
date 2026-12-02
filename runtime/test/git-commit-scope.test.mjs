@@ -20,7 +20,7 @@ test('isGitCommitOrPushRequest matches commit/push intents in Chinese and Englis
   assert.equal(isGitCommitOrPushRequest('Run unit tests and summarize failures'), false);
 });
 
-test('summarizeGitPorcelainStatus categorizes index split, sensitive files, build outputs, and collapsed grey-area dirs', () => {
+test('summarizeGitPorcelainStatus categorizes index split, auto-excluded categories, and project grey-area dirs', () => {
   const artifactDirs = Array.from({ length: 12 }, (_, idx) => `?? docs/artifacts/repair-case-${idx + 1}/`);
   const porcelain = [
     '## fix/multi-session...origin/fix/multi-session [ahead 1]',
@@ -49,6 +49,8 @@ test('summarizeGitPorcelainStatus categorizes index split, sensitive files, buil
   assert.equal(summary.counts.unstagedModified, 1);
   assert.equal(summary.counts.unstagedDeleted, 1);
   assert.equal(summary.indexWorktreeSplit, true);
+  assert.equal(summary.hasAutoExcluded, true);
+  assert.equal(summary.hasCommittableCandidate, true);
   assert.equal(summary.needsClarification, true);
   assert.deepEqual(summary.groupedUntracked.sensitive, ['.env.local', 'Cookies.devin.copy']);
   assert.deepEqual(summary.groupedUntracked.buildOrTemp, [
@@ -56,18 +58,71 @@ test('summarizeGitPorcelainStatus categorizes index split, sensitive files, buil
     'desktop/src-tauri/target-b199/',
     'runtime/.binding-test-FaKW2V/'
   ]);
-  assert.equal(summary.untrackedCounts.greyAreaDirs, 14);
-  assert.ok(summary.groupedUntracked.greyAreaDirs.includes('.workbuddy-ai/'));
-  assert.ok(summary.groupedUntracked.greyAreaDirs.includes('.github/'));
-  assert.ok(summary.groupedUntracked.greyAreaDirs.some((entry) => entry.startsWith('docs/artifacts/ (12 untracked dirs')));
+  assert.deepEqual(summary.groupedUntracked.localToolState, ['.workbuddy-ai/']);
+  assert.equal(summary.untrackedCounts.bulkArtifacts, 12);
+  assert.ok(summary.groupedUntracked.bulkArtifacts.some((entry) => entry.startsWith('docs/artifacts/ (12 untracked dirs')));
+  assert.equal(summary.untrackedCounts.greyAreaDirs, 1);
+  assert.deepEqual(summary.groupedUntracked.greyAreaDirs, ['.github/']);
 
   const formatted = formatGitCommitScopeSummary(summary);
   assert.match(formatted, /HOST_GIT_COMMIT_SCOPE/);
   assert.match(formatted, /Cookies\.devin\.copy/);
-  assert.match(formatted, /\.workbuddy-ai\//);
-  assert.match(formatted, /docs\/artifacts\/ \(12 untracked dirs/);
-  assert.match(formatted, /never offer a quick button that commits sensitive files or build caches\)\./);
+  assert.match(formatted, /local IDE\/agent tool dirs.*AUTO-EXCLUDE.*\.workbuddy-ai\//);
+  assert.match(formatted, /bulk generated artifact dirs.*AUTO-EXCLUDE.*docs\/artifacts\/ \(12 untracked dirs/);
+  assert.match(formatted, /never pad options or offer a quick button that commits sensitive files/);
   assert.ok(formatted.length <= 2400);
+});
+
+test('summarizeGitPorcelainStatus auto-excludes junk/secrets/tool-dirs/bulk-artifacts without forcing clarification when tracked edits are unambiguous', () => {
+  const repairDirs = Array.from({ length: 10 }, (_, idx) => `?? docs/artifacts/repair-run-${idx + 1}/`);
+  const porcelain = [
+    '## main...origin/main [ahead 1]',
+    ' M desktop/src/main.ts',
+    ' M runtime/src/host/task-orchestrator.mjs',
+    '?? Cookies.devin.copy',
+    '?? debug-verifier.json',
+    '?? diagnose-devin-evidence-6.json',
+    '?? desktop/src-tauri/target-b199/',
+    '?? runtime/.binding-test-FaKW2V/',
+    '?? .workbuddy-ai/',
+    ...repairDirs
+  ].join('\n');
+
+  const summary = summarizeGitPorcelainStatus(porcelain);
+  assert.equal(summary.indexWorktreeSplit, false);
+  assert.equal(summary.hasAutoExcluded, true);
+  assert.equal(summary.hasCommittableCandidate, true);
+  assert.equal(summary.needsClarification, false);
+  assert.equal(summary.untrackedCounts.greyAreaDirs, 0);
+  assert.equal(summary.untrackedCounts.localToolState, 1);
+  assert.equal(summary.untrackedCounts.bulkArtifacts, 10);
+
+  const formatted = formatGitCommitScopeSummary(summary);
+  assert.match(formatted, /Do NOT call user\.clarify for auto-excluded entries/);
+  assert.match(formatted, /never `git add -A` or `git add \.`/);
+});
+
+test('summarizeGitPorcelainStatus keeps small curated artifact dirs in greyAreaDirs and handles excluded-only workspaces safely', () => {
+  const smallArtifactPorcelain = [
+    '## main',
+    ' M runtime/src/index.mjs',
+    '?? docs/artifacts/release-audit-2026-12-02/'
+  ].join('\n');
+  const smallSummary = summarizeGitPorcelainStatus(smallArtifactPorcelain);
+  assert.equal(smallSummary.untrackedCounts.greyAreaDirs, 1);
+  assert.equal(smallSummary.untrackedCounts.bulkArtifacts, 0);
+  assert.equal(smallSummary.needsClarification, true);
+
+  const excludedOnlyPorcelain = [
+    '## main',
+    '?? Cookies.devin.copy',
+    '?? debug-verifier.json',
+    '?? .workbuddy-ai/'
+  ].join('\n');
+  const excludedOnly = summarizeGitPorcelainStatus(excludedOnlyPorcelain);
+  assert.equal(excludedOnly.hasCommittableCandidate, false);
+  assert.equal(excludedOnly.needsClarification, false);
+  assert.match(formatGitCommitScopeSummary(excludedOnly), /no tracked edits or committable source\/docs changes exist/);
 });
 
 test('collectGitCommitScopeContext inspects a real git repository quickly without expanding build caches', async () => {

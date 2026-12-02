@@ -2157,7 +2157,7 @@ const runStateNextStep = (state?: string): string => {
     PLANNING: '正在整理任务计划，可在完成前查看时间线。',
     EXECUTING_READ: '正在读取工作区，任务进展将出现在下方时间线。',
     SAFETY_EVALUATING: '正在评估动作安全性，重要操作会请求批准。',
-    WAITING_APPROVAL: '请在上下文面板批准或拒绝；期限过后该次请求会失效。',
+    WAITING_APPROVAL: '请在下方审批卡片批准或拒绝；期限过后该次请求会失效。',
     EXECUTING: '任务正在执行，必要时可取消或等待完成。',
     VERIFYING: '正在核对验证结果，终态会显示证据和风险。',
     DIAGNOSING: '正在诊断问题，完成后会给出失败原因与建议。',
@@ -5409,17 +5409,35 @@ const revealLatestTranscript = (): void => {
   };
   step();
 };
+const ACTIVE_RUN_STATES = new Set([
+  'CREATED', 'CLASSIFYING', 'PRECHECKING', 'ROUTING', 'ALLOCATING_CONTEXTS',
+  'PLANNING', 'EXECUTING_READ', 'SAFETY_EVALUATING', 'EXECUTING', 'VERIFYING',
+  'DIAGNOSING', 'RECOVERING', 'PAUSING'
+]);
+const ACTIONABLE_RUN_STATES = new Set([
+  'WAITING_APPROVAL', 'PAUSED', 'PAUSED_UNSUPPORTED', 'QUARANTINED', 'FAILED'
+]);
+const renderRunStatusHtml = (): string => {
+  const waiting = activeClarification();
+  if (waiting) {
+    return `<i data-lucide="circle-alert"></i><span>${escapeHtml(waiting.submitting ? '正在提交你的说明' : '等待你补充说明')}</span> <small class="run-next-step">在下方回答后，当前任务会继续。</small>`;
+  }
+  const progress = showLiveTaskCopy() ? taskProgressMessage : '';
+  if (progress) {
+    return `<i data-lucide="loader-circle" class="spin"></i><span>${escapeHtml(progress)}</span>`;
+  }
+  const state = model.activeRun?.state;
+  const active = Boolean(showLiveTaskCopy() && state && ACTIVE_RUN_STATES.has(state));
+  const icon = active ? '<i data-lucide="loader-circle" class="spin"></i>' : '<i data-lucide="shield-check"></i>';
+  const hint = state && ACTIONABLE_RUN_STATES.has(state)
+    ? ` <small class="run-next-step">${escapeHtml(runStateNextStep(state))}</small>`
+    : '';
+  return `${icon}<span>${escapeHtml(runStateLabel(state))}</span>${hint}`;
+};
 const renderRunControls = (): void => {
   refreshComposerCache();
   refreshModeControls();
-  patchLiveRegion(app.querySelector('.run-status'), [model.activeRun?.state, taskProgressMessage, activeClarification()?.requestId ?? '', activeClarification()?.submitting ?? false], () => {
-    const waiting = activeClarification();
-    if (waiting) {
-      return `<i data-lucide="circle-alert"></i><span>${escapeHtml(waiting.submitting ? '正在提交你的说明' : '等待你补充说明')}</span> <small class="run-next-step">在下方回答后，当前任务会继续。</small>`;
-    }
-    const progress = showLiveTaskCopy() ? taskProgressMessage : '';
-    return `<i data-lucide="${progress ? 'loader-circle' : 'shield-check'}" class="${progress ? 'spin' : ''}"></i><span>${escapeHtml(progress || runStateLabel(model.activeRun?.state))}</span> <small class="run-next-step">${escapeHtml(progress ? '准备完成后会自动继续，无需重复点击。' : runStateNextStep(model.activeRun?.state))}</small>`;
-  });
+  patchLiveRegion(app.querySelector('.run-status'), [model.activeRun?.state, taskProgressMessage, activeClarification()?.requestId ?? '', activeClarification()?.submitting ?? false], () => renderRunStatusHtml());
   const waiting = activeClarification();
   const clarificationHost = app.querySelector<HTMLElement>('[data-clarification-host]');
   const clarificationCard = waiting ? clarificationCardHtml(waiting, escapeHtml) : '';
@@ -5677,12 +5695,7 @@ const render = (): void => {
         <section class="run-strip" aria-live="polite">
           <div class="connection-status ${statusClass}"><span></span>${escapeHtml(model.connection.label)}</div>
           <div class="run-status">
-            ${activeClarification()
-              ? `<i data-lucide="circle-alert"></i><span>${escapeHtml(activeClarification()?.submitting ? '正在提交你的说明' : '等待你补充说明')}</span> <small class="run-next-step">在下方回答后，当前任务会继续。</small>`
-              : `${showLiveTaskCopy() && (taskProgressMessage || model.activeRun?.state === 'PLANNING' || model.activeRun?.state === 'EXECUTING_READ' || model.activeRun?.state === 'VERIFYING')
-                ? '<i data-lucide="loader-circle" class="spin"></i>'
-                : '<i data-lucide="shield-check"></i>'}
-            <span>${escapeHtml((showLiveTaskCopy() ? taskProgressMessage : '') || runStateLabel(model.activeRun?.state))}</span> <small class="run-next-step">${escapeHtml(showLiveTaskCopy() && taskProgressMessage ? '准备完成后会自动继续，无需重复点击。' : runStateNextStep(model.activeRun?.state))}</small>`}
+            ${renderRunStatusHtml()}
           </div>
         </section>
 
@@ -5692,12 +5705,12 @@ const render = (): void => {
             ${activePage === 'workbench' ? `
             <div data-live-workbench>
               <div class="live-region" data-live-region="evidence"></div>
-              <div class="live-region" data-live-region="approvals"></div>
               <div class="live-region" data-live-region="route-notice"></div>
               <div class="live-region" data-live-region="heading"></div>
               <div class="timeline">
                 <div data-live-human></div>
               </div>
+              <div class="live-region" data-live-region="approvals"></div>
             </div>` : ''}
           </div>
         </section>
@@ -6975,16 +6988,8 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
   }
   if (event.kind === 'runtime.phase') {
     const phases: Record<string, string> = {
-      INITIALIZING: '正在启动任务', STORAGE_CONFIGURATION: '正在准备本地记录',
-      LEGACY_MIGRATION_CHECK: '正在检查历史数据', STORAGE_CAPACITY_CHECK: '正在检查存储空间',
-      RESUME_CHECKPOINT_LOAD: '正在读取此任务的恢复检查点', THREAD_STORE_LOAD: '正在读取此任务的历史', WORKSPACE_PREPARATION: '正在准备项目工作区', FEEDBACK_STORE_LOAD: '正在读取任务反馈',
-      THREAD_INITIALIZATION: '正在准备会话', INITIAL_GIT_AUDIT: '正在核对工作区版本',
-      EXECUTION_STATE_LOAD: '正在准备执行记录', MEMORY_STORE_LOAD: '正在读取记忆',
-      PROFILE_STORE_LOAD: '正在读取执行配置', CREDIT_BLAME_LOAD: '正在读取历史评估',
-      MODEL_EGRESS_LOAD: '正在读取调用记录',
-      TRAJECTORY_READ: '正在读取任务轨迹', READY_FOR_CLASSIFICATION: '正在准备执行',
-      MODEL_RESOLUTION: '正在准备模型配置',
-      WORKSPACE_SNAPSHOT: '正在读取工作区文件'
+      THREAD_ARCHIVE_RESTORE: '正在恢复历史记录',
+      WORKSPACE_SNAPSHOT: '正在读取工作区'
     };
     if (running && typeof payload.phase === 'string' && phases[payload.phase]) {
       taskProgressMessage = phases[payload.phase];
@@ -7957,8 +7962,7 @@ const loadDefaultWorkspace = async (): Promise<void> => {
     // Only auto-bookmark the startup default workspace when the user has zero
     // saved projects yet (and the path is not an ephemeral build/system dir).
     applyWorkspaceGrant(grant, { autoRemember: projectCatalog.length === 0 });
-    const entries = await desktopBridge.listWorkspace('');
-    let next = setWorkspace(model, grant.rootLabel, '', entries, grant.rootPath);
+    let next = setWorkspace(model, grant.rootLabel, '', [], grant.rootPath);
     next = appendTimelineItem(next, {
       kind: 'WORKSPACE',
       title: '默认工作区',
@@ -7966,6 +7970,12 @@ const loadDefaultWorkspace = async (): Promise<void> => {
       status: 'COMPLETE'
     });
     update(next);
+    // Populate the workspace file explorer in the background so directory I/O
+    // never blocks task launch readiness.
+    void desktopBridge.listWorkspace('').then((entries) => {
+      if (workspaceChanging || model.workspace.rootPath !== grant.rootPath || model.workspace.currentPath) return;
+      update(setWorkspace(model, grant.rootLabel, '', entries, grant.rootPath));
+    }).catch(() => undefined);
   } catch (error) {
     update(appendErrorTimelineItem(model, '默认工作区', error));
   }
@@ -8677,9 +8687,9 @@ const runCordisTask = async (
         taskActionNotice = '';
       }
       taskProgressMessage = continuingInterrupted
-        ? '正在继续任务…'
-        : extraOptions.resume || launchedResumeThreadId ? '正在准备恢复任务…'
-        : '正在准备任务…';
+        ? '正在继续…'
+        : extraOptions.resume || launchedResumeThreadId ? '正在恢复…'
+        : '正在处理…';
       runtimeStreamObserved = false;
       activeRuntimeRunId = undefined;
       routeFailure = undefined;
@@ -8718,7 +8728,6 @@ const runCordisTask = async (
     }
     const canLaunch = withSession(ownerSessionId, () => {
       if (!isCurrentRunActive()) return false;
-      taskProgressMessage = '正在启动本地任务进程…';
       next = setRunState(model, 'EXECUTING_READ');
       update(next);
       return true;
@@ -10265,16 +10274,20 @@ runtimeHydrationReady = (async () => {
     const snapshot = await desktopBridge.runtimeSnapshot();
     update(setRuntimeReady(model, snapshot));
     if (desktopBridge.isNative()) {
-      const recovery = await desktopBridge.reconcileRuntimeState();
-      recordRecovery(recovery);
-      if (recovery.reconciled > 0) {
-        update(appendTimelineItem(model, {
-          kind: 'STATUS',
-          title: '运行状态恢复',
-          body: `已回收 ${recovery.reconciled} 条上次异常退出留下的受控状态记录。未自动重放任何任务或副作用。`,
-          status: 'COMPLETE'
-        }));
-      }
+      // Reconcile orphaned execution state in the background after marking the
+      // runtime ready. Each task process also reconciles before executing, so
+      // blocking launchReady on a second startup Node process only delays submits.
+      void desktopBridge.reconcileRuntimeState().then((recovery) => {
+        recordRecovery(recovery);
+        if (recovery.reconciled > 0) {
+          update(appendTimelineItem(model, {
+            kind: 'STATUS',
+            title: '运行状态恢复',
+            body: `已回收 ${recovery.reconciled} 条上次异常退出留下的受控状态记录。未自动重放任何任务或副作用。`,
+            status: 'COMPLETE'
+          }));
+        }
+      }).catch(() => undefined);
     }
   } catch (error) {
     update({

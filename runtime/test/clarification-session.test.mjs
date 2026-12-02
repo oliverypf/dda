@@ -153,6 +153,34 @@ test('unsafe secret-committing quick-select options are rejected without consumi
   );
   assert.equal(
     findUnsafeClarificationOption(
+      ['已跟踪源码 + debug-verifier.json 与 .workbuddy-ai/', '先暂不提交，我再确认'],
+      '提交范围如何界定？'
+    ),
+    '已跟踪源码 + debug-verifier.json 与 .workbuddy-ai/'
+  );
+  assert.equal(
+    findUnsafeClarificationOption(
+      ['已跟踪源码 + docs/artifacts 下 repair-* 产物目录', '先暂不提交，我再确认'],
+      '提交范围如何界定？'
+    ),
+    '已跟踪源码 + docs/artifacts 下 repair-* 产物目录'
+  );
+  assert.equal(
+    findUnsafeClarificationOption(
+      ['已跟踪源码 + desktop/src-tauri/target-b199/'],
+      '提交范围如何界定？'
+    ),
+    '已跟踪源码 + desktop/src-tauri/target-b199/'
+  );
+  assert.equal(
+    findUnsafeClarificationOption(
+      ['只提交 10 个已跟踪源码文件，排除 debug-verifier.json、.workbuddy-ai/ 与产物目录', '提交 target 分支的 build 脚本改动'],
+      '提交范围如何界定？'
+    ),
+    undefined
+  );
+  assert.equal(
+    findUnsafeClarificationOption(
       ['从 .env 读取配置', '通过命令行参数传入'],
       '配置来源选哪个？'
     ),

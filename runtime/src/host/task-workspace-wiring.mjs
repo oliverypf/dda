@@ -1,0 +1,832 @@
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { PluginRegistry } from '../plugins/registry.mjs';
+import { MAX_BOUNDED_OUTPUT, RuntimeSafetyMonitor } from '../runtime-safety-monitor.mjs';
+import { createPlatformExecutor } from '../platform/executor.mjs';
+import { executorDescriptor } from '../platform/platform-identity.mjs';
+import { createPlatformPaths } from '../platform/paths.mjs';
+import { registerUserClarificationTool } from '../kernel/clarification-session.mjs';
+import { RestrictedNetworkAdapter } from '../restricted-network-adapter.mjs';
+import { createExplicitLeaseProvider } from '../controlled-tools.mjs';
+import { readAccessMode, computerAccessInternals } from '../computer-access.mjs';
+import { MAX_PROCESS_TIMEOUT_MS } from '../process-limits.mjs';
+import { createPluginGovernance } from '../plugin-governance.mjs';
+import { createDynamicPluginLoader, validatePluginDependencies, validatePluginManifest } from '../plugin-loader.mjs';
+import { createCapabilityScopedPluginContext, pluginContextGrantSummary, validatePluginInject } from '../plugin-context.mjs';
+import { withModelUsage } from '../model-usage.mjs';
+import { withCustomInstructions } from '../custom-instructions.mjs';
+import { createEvolutionEvaluator } from '../evolution-evaluator.mjs';
+import { EvolutionControlStore } from '../evolution-control.mjs';
+import { resolveContextLimitTokens } from '../model-context-limits.mjs';
+import { canonicalWorkspacePath } from '../platform/workspace-path.mjs';
+import { sameThreadWorkspace, threadHomeForWorkspace } from '../thread-workspace.mjs';
+import { claimDesktopWorkspace } from '../desktop-workspace.mjs';
+import { compareGitObservations } from '../execution-scope-snapshot.mjs';
+import { isClassifiedLeaseFailure } from '../lease-failure.mjs';
+import { executionDigest } from '../execution-state-store.mjs';
+import { sha256Digest } from '../trajectory-store.mjs';
+import { createMcpReadOnlyHost, loadMcpConfig } from '../mcp-host.mjs';
+import { createPlaywrightWorkerHost, registerPlaywrightTools } from '../playwright-host.mjs';
+import { requestsRepair } from '../task-safety-precheck.mjs';
+import { executionOptions, hostRunState } from './cli-args-and-commands.mjs';
+import { manifests, trajectoryErrorPayload } from './session-environment.mjs';
+
+/**
+ * Pure helper computing the read-protected and write-protected host paths
+ * that remain off-limits even in FULL_ACCESS mode.
+ */
+export function buildHostProtectedPaths({
+  requestedWorkspace,
+  runtimeStorePaths = [],
+  env = process.env,
+  runtimeModuleUrl = import.meta.url
+} = {}) {
+  const runtimeInstallDir = (() => {
+    try {
+      const dir = resolve(dirname(fileURLToPath(runtimeModuleUrl)), '../..');
+      const rel = relative(resolve(requestedWorkspace || ''), dir);
+      return rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel) ? dir : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+
+  const platformProtectedRoots = () => {
+    const roots = [];
+    try {
+      const paths = createPlatformPaths(env);
+      roots.push(paths.dataDir(), paths.stateDir(), paths.cacheDir());
+    } catch {
+      // paths must never break startup
+    }
+    const local = env.LOCALAPPDATA ?? env.APPDATA;
+    if (local) roots.push(resolve(local, 'dda', 'desktop-builds'));
+    return roots;
+  };
+
+  const hostConfigDir = computerAccessInternals.configDir(env);
+  const hostReadProtectedPaths = [
+    ...(hostConfigDir ? [
+      join(hostConfigDir, 'computer-access.json'),
+      join(hostConfigDir, 'model-config.json'),
+      join(hostConfigDir, 'mcp.json'),
+      join(hostConfigDir, 'secrets.json'),
+      join(hostConfigDir, 'provider-secrets.json'),
+      join(hostConfigDir, 'journal'),
+      join(hostConfigDir, 'plugins')
+    ] : []),
+    ...runtimeStorePaths,
+    ...runtimeStorePaths.flatMap((value) => [`${value}-wal`, `${value}-shm`, `${value}.lock`])
+  ].filter((value) => typeof value === 'string' && value.trim());
+
+  const hostProtectedPaths = [
+    ...(hostConfigDir ? [hostConfigDir] : []),
+    ...hostReadProtectedPaths,
+    ...(runtimeInstallDir ? [runtimeInstallDir] : []),
+    ...platformProtectedRoots()
+  ].filter((value) => typeof value === 'string' && value.trim());
+
+  return { hostReadProtectedPaths, hostProtectedPaths, runtimeInstallDir, hostConfigDir };
+}
+
+/**
+ * Inspect top-level / single-nested package.json manifests for an explicit
+ * `dda.executableBuildScript` declaration.
+ */
+export async function discoverProjectBuildCommand({ workspace, snapshot }) {
+  const targets = [];
+  for (const entry of (snapshot?.entries ?? []).filter((item) => /^(?:[^/\\]+[/\\])?package\.json$/u.test(item.path))) {
+    if (await workspace.checkPathScope(entry.path) !== 'IN_WORKSPACE') continue;
+    try {
+      const manifest = JSON.parse((await workspace.read(entry.path)).content);
+      const script = manifest?.dda?.executableBuildScript;
+      if (typeof script === 'string' && /^build(?:$|:[\w:-]{1,80}$)/u.test(script)
+        && typeof manifest.scripts?.[script] === 'string') {
+        targets.push({ command: 'npm', args: ['run', script], cwd: dirname(entry.path), timeoutMs: 1200000 });
+      }
+    } catch {
+      // Incomplete or unreadable manifests remain model tasks.
+    }
+  }
+  return targets.length === 1 ? targets[0] : undefined;
+}
+
+/**
+ * Wires workspace, RuntimeSafetyMonitor, PlatformExecutor, LeaseProvider,
+ * ToolRegistry, MCP/Playwright read-only hosts, built-in/dynamic plugins,
+ * and the metered/custom-instructed model provider for a single task run.
+ */
+export async function wireTaskWorkspaceAndPlugins({
+  runId,
+  prompt,
+  mode,
+  releaseChannel,
+  requestedWorkspace,
+  deferredWorkspace,
+  getWorkspaceRoot,
+  setWorkspaceRoot,
+  getThread,
+  setThread,
+  threads,
+  getActiveSnapshotDigest,
+  setActiveSnapshotDigest,
+  getCurrentModelIdentity,
+  setCurrentModelIdentity,
+  runtimeStorePaths,
+  approvedCapabilities,
+  approvedCommands,
+  approvedNetworkTargets,
+  requiresWorkspaceMutation,
+  requiresBuildTestExecution,
+  mcpConfigPath,
+  leaseTtlMs,
+  requestApproval,
+  gateDecisionFor,
+  approvalContexts,
+  approvalInterface,
+  clarificationSession,
+  executionState,
+  concurrentGitLedger,
+  trajectory,
+  appendGitAuditCheckpoint,
+  appendActionEvent,
+  startGitAudit,
+  emitEvent,
+  setRuntimePhase,
+  taskAbortController,
+  modelConfig,
+  defaultModelId,
+  evolutionStore,
+  evolutionEvaluationStore,
+  evolutionVerificationToken,
+  pluginGovernanceStore,
+  pluginRoot,
+  logger
+}) {
+  const workspaceExcludedPaths = [...runtimeStorePaths, ...runtimeStorePaths.map((value) => `${value}.lock`)];
+  const [
+    { Context },
+    { createEvolutionRegistryPlugin },
+    { createModelPlugins },
+    { taskRunnerPlugin },
+    { executorPlugin, executorToolsPlugin },
+    { ReadonlyWorkspace, readonlyWorkspacePlugin },
+    { createToolRegistry, registerReadonlyWorkspaceTools, toolRegistryPlugin }
+  ] = await Promise.all([
+    import('@deepseek-ai/cordis'),
+    import('../plugins/evolution-registry.mjs'),
+    import('../plugins/model-deepseek.mjs'),
+    import('../plugins/task-runner.mjs'),
+    import('../plugins/executor.mjs'),
+    import('../plugins/workspace-readonly.mjs'),
+    import('../tool-registry.mjs')
+  ]);
+
+  const root = new Context();
+  const getAccessMode = () => readAccessMode();
+  const { hostReadProtectedPaths, hostProtectedPaths } = buildHostProtectedPaths({
+    requestedWorkspace,
+    runtimeStorePaths,
+    env: process.env
+  });
+
+  const workspace = new ReadonlyWorkspace(getWorkspaceRoot(), {
+    excludedPaths: workspaceExcludedPaths,
+    getAccessMode,
+    protectedPaths: hostReadProtectedPaths
+  });
+  const monitor = new RuntimeSafetyMonitor({
+    workspaceRoot: getWorkspaceRoot(),
+    releaseChannel,
+    getAccessMode,
+    protectedPaths: hostProtectedPaths,
+    ...(approvedNetworkTargets.length ? { networkTargets: approvedNetworkTargets } : {}),
+    ...executionOptions(mode)
+  });
+
+  const onSelfTerminationRequested = (request) => {
+    hostRunState.taskSelfTerminationRequest ??= {
+      pid: request.pid,
+      force: request.force === true,
+      owner: request.owner === 'desktop' ? 'desktop' : 'runtime',
+      action: request.action,
+      command: request.command,
+      args: Array.isArray(request.args) ? [...request.args] : [],
+      requestedAtMs: Date.now()
+    };
+  };
+  const executor = createPlatformExecutor({ monitor, onSelfTerminationRequested });
+  const snapshot = deferredWorkspace
+    ? { granted: false, deferred: true, entries: [], sections: [], snapshotDigest: sha256Digest(`workspace-unopened:${runId}`) }
+    : {};
+  let workspacePreparation;
+  const snapshotOptions = { includeFileContents: !(requiresWorkspaceMutation || requestsRepair(prompt)) };
+
+  const publishWorkspaceSnapshot = async () => {
+    const { granted, rootLabel, snapshotDigest, entries } = snapshot;
+    emitEvent('workspace.snapshot', { granted, rootLabel, snapshotDigest, entryCount: entries.length });
+    await trajectory.append({ runId, kind: 'WorkspaceSnapshotCreated', payload: { granted, snapshotDigest, entryCount: entries.length } });
+  };
+
+  const ensureProjectWorkspace = () => {
+    if (!deferredWorkspace) return;
+    if (!workspacePreparation) {
+      workspacePreparation = (async () => {
+        setRuntimePhase('WORKSPACE_PREPARATION');
+        const readOnlyClaim = !requiresWorkspaceMutation && !requiresBuildTestExecution && !requestsRepair(prompt);
+        const primaryGitClaim = /(?:^|\s)git\s+(?:add|commit|push|status|diff|stash|tag|branch)\b|提交(?:并推送|代码|改动)|推送代码|commit\s+(?:and\s+)?push/iu.test(prompt);
+        const claimed = await claimDesktopWorkspace(approvalInterface, emitEvent, taskAbortController.signal, {
+          preferPrimary: readOnlyClaim || primaryGitClaim,
+          readOnly: readOnlyClaim
+        });
+        const path = canonicalWorkspacePath(claimed.path);
+        const claimedWorktree = claimed.worktree;
+        taskAbortController.signal.throwIfAborted();
+        let thread = getThread();
+        if (thread.cwd && !sameThreadWorkspace(thread.cwd, path)) throw new Error('THREAD_WORKSPACE_MISMATCH');
+        if (!thread.cwd) {
+          thread = await threads.bindWorkspace(thread.id, threadHomeForWorkspace(path));
+          setThread(thread);
+        }
+        workspace.bindWorkspace(path);
+        monitor.bindWorkspace(path);
+        setWorkspaceRoot(path);
+        await startGitAudit();
+        setRuntimePhase('WORKSPACE_SNAPSHOT');
+        Object.assign(snapshot, await workspace.snapshot(snapshotOptions), {
+          deferred: false,
+          ...(claimedWorktree ? { worktree: claimedWorktree } : {})
+        });
+        setActiveSnapshotDigest(snapshot.snapshotDigest);
+        await publishWorkspaceSnapshot();
+      })();
+    }
+    return workspacePreparation;
+  };
+
+  const networkAdapter = new RestrictedNetworkAdapter({ monitor });
+  const leaseProvider = createExplicitLeaseProvider({
+    monitor,
+    capabilities: approvedCapabilities,
+    commands: approvedCommands,
+    ...(approvedNetworkTargets.length ? { networkTargets: approvedNetworkTargets } : {}),
+    ...(leaseTtlMs === undefined ? {} : { ttlMs: leaseTtlMs }),
+    requestApproval,
+    gateDecisionFor,
+    getWorkspaceAccessMode: () => readAccessMode(),
+    onLeaseIssued: async ({ capability, request, lease }) => {
+      const context = approvalContexts.get(executionDigest({ capability, request }));
+      if (!context?.intent) return;
+      await executionState.transition(context.intent.recordId, 'EXECUTING');
+      const currentModelIdentity = getCurrentModelIdentity();
+      const activeSnapshotDigest = getActiveSnapshotDigest();
+      const persistedLease = await executionState.createLease({
+        runId,
+        intentId: context.intent.recordId,
+        approvalId: context.approval?.recordId,
+        capability,
+        request,
+        commands: lease.commands,
+        expiresAt: lease.expiresAt,
+        requestDigest: context.intent.requestDigest,
+        snapshotDigest: activeSnapshotDigest,
+        scope: context.scopeSnapshot,
+        bindingSnapshot: currentModelIdentity ? [currentModelIdentity] : [],
+        capabilitySnapshot: context.capabilitySnapshot,
+        releaseChannel,
+        executorIdentity: executorDescriptor().id,
+        operationId: context.intent.operationId,
+        policyVersion: 'runtime-safety-1'
+      });
+      context.leaseRecordId = persistedLease.recordId;
+      await executionState.transition(persistedLease.recordId, 'ACTIVE');
+      await appendGitAuditCheckpoint('ACTION_AUTHORIZED', {
+        operationId: context.intent.operationId,
+        intentId: context.intent.recordId,
+        approvalId: context.approval?.recordId,
+        leaseId: persistedLease.recordId
+      }, { capability, scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest });
+      await appendActionEvent('ActionAuthorized', {
+        operationId: context.intent.operationId,
+        intentId: context.intent.recordId,
+        approvalId: context.approval?.recordId,
+        leaseId: persistedLease.recordId,
+        capability,
+        scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest
+      });
+      emitEvent('lease.issued', {
+        leaseId: persistedLease.recordId,
+        intentId: context.intent.recordId,
+        capability,
+        expiresAt: lease.expiresAt,
+        snapshotDigest: activeSnapshotDigest,
+        policyVersion: 'runtime-safety-1'
+      });
+    }
+  });
+
+  const toolRegistry = createToolRegistry({
+    allowSideEffects: true,
+    strictInvocationPersistence: true,
+    maxOutputBytes: MAX_BOUNDED_OUTPUT,
+    maxOutputChars: MAX_BOUNDED_OUTPUT,
+    onInvocation: (summary) => trajectory.append({
+      runId,
+      kind: 'ToolInvocationCompleted',
+      payload: summary,
+      sensitivity: 'SECURITY_AUDIT'
+    })
+  });
+  registerReadonlyWorkspaceTools(toolRegistry, workspace);
+  if (approvalInterface) registerUserClarificationTool(toolRegistry, clarificationSession);
+
+  const mcpHost = createMcpReadOnlyHost({ config: await loadMcpConfig(mcpConfigPath) });
+  await mcpHost.connectAndRegister(toolRegistry);
+
+  let playwrightHost;
+  if (approvedNetworkTargets.length > 0) {
+    playwrightHost = createPlaywrightWorkerHost({ targets: approvedNetworkTargets });
+    registerPlaywrightTools(toolRegistry, playwrightHost, {
+      leaseProvider,
+      monitor,
+      runId,
+      targets: approvedNetworkTargets
+    });
+  }
+
+  const plugins = [
+    readonlyWorkspacePlugin(workspace),
+    toolRegistryPlugin(toolRegistry),
+    executorPlugin(executor, executorDescriptor().pluginId),
+    executorToolsPlugin({
+      leaseProvider,
+      workspace,
+      includeReadOnlyPatchTools: true,
+      webLookupCache: new Map(),
+      ...(approvedNetworkTargets.length > 0 ? {
+        networkAdapter,
+        ...(playwrightHost ? { browserFallback: ({ url, timeoutMs, maxChars }) => playwrightHost.open({ runId, url, timeoutMs, maxChars }) } : {})
+      } : {}),
+      onLeaseStarted: async (event) => {
+        const context = approvalContexts.get(executionDigest({ capability: event.capability, request: event.request }));
+        if (!context?.leaseRecordId || !context.intent) throw new Error('EXECUTION_LEASE_CONTEXT_MISSING');
+        await executionState.claimLease(context.leaseRecordId, {
+          requestDigest: context.intent.requestDigest,
+          operationId: context.intent.operationId
+        });
+        const leaseStartedAtMs = Date.now();
+        const leasedAudit = await appendGitAuditCheckpoint('ACTION_LEASED', {
+          operationId: context.intent.operationId,
+          intentId: context.intent.recordId,
+          leaseId: context.leaseRecordId
+        }, { capability: event.capability, scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest });
+        context.preExecutionObservation = leasedAudit.checkpoint?.observation ?? leasedAudit.event?.payload?.observation;
+        context.preExecutionStartedAtMs = Number.isFinite(context.preExecutionObservation?.observedAtMs)
+          ? Math.min(leaseStartedAtMs, context.preExecutionObservation.observedAtMs)
+          : leaseStartedAtMs;
+        if (context.scopeSnapshot?.allowedPathScope === 'WORKSPACE_GIT' && context.preExecutionObservation?.available === true) {
+          await concurrentGitLedger.recordStarted({
+            leaseId: context.leaseRecordId,
+            runId,
+            operationId: context.intent.operationId,
+            beforeObservation: context.preExecutionObservation,
+            startedAtMs: context.preExecutionStartedAtMs
+          }).catch(() => {});
+        }
+        await appendActionEvent('ActionLeased', {
+          operationId: context.intent.operationId,
+          intentId: context.intent.recordId,
+          leaseId: context.leaseRecordId,
+          capability: event.capability,
+          scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest
+        });
+        emitEvent('lease.claimed', {
+          leaseId: context.leaseRecordId,
+          intentId: context.intent.recordId,
+          operationId: context.intent.operationId,
+          capability: event.capability
+        });
+      },
+      onLeaseConsumed: async (event) => {
+        const contextKey = executionDigest({ capability: event.capability, request: event.request });
+        const context = approvalContexts.get(contextKey);
+        if (!context?.leaseRecordId) return;
+        const ok = event.result?.ok === true;
+        const executedAudit = await appendGitAuditCheckpoint(ok ? 'ACTION_EXECUTED' : 'ACTION_FAILED', {
+          operationId: context.intent.operationId,
+          intentId: context.intent.recordId,
+          leaseId: context.leaseRecordId
+        }, { capability: event.capability, ok, scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest });
+        const postObservation = executedAudit.checkpoint?.observation ?? executedAudit.event?.payload?.observation;
+        const postExecutionCompletedAtMs = Date.now();
+        let observed = compareGitObservations(
+          context.preExecutionObservation,
+          postObservation,
+          context.scopeSnapshot
+        );
+        if (context.scopeSnapshot?.allowedPathScope === 'WORKSPACE_GIT') {
+          if (observed.ok) {
+            await concurrentGitLedger.recordCompleted({
+              leaseId: context.leaseRecordId,
+              runId,
+              operationId: context.intent.operationId,
+              beforeObservation: context.preExecutionObservation,
+              afterObservation: postObservation,
+              startedAtMs: context.preExecutionStartedAtMs,
+              completedAtMs: postExecutionCompletedAtMs,
+              securityMetadataChanged: observed.securityMetadataChanged,
+              criticalGitDrift: false
+            }).catch(() => {});
+          } else {
+            await concurrentGitLedger.recordFailed({
+              leaseId: context.leaseRecordId,
+              runId,
+              operationId: context.intent.operationId,
+              beforeObservation: context.preExecutionObservation,
+              startedAtMs: context.preExecutionStartedAtMs,
+              completedAtMs: postExecutionCompletedAtMs
+            }).catch(() => {});
+          }
+        } else if (
+          !observed.ok
+          && observed.metadataChanged
+          && !observed.securityMetadataChanged
+          && observed.outOfScopePathDigests.length === 0
+          && context.preExecutionObservation?.available === true
+          && postObservation?.available === true
+          && context.preExecutionObservation.repositoryRootDigest
+          && context.preExecutionObservation.repositoryRootDigest === postObservation.repositoryRootDigest
+          && context.preExecutionObservation.metadataLinkDetected === postObservation.metadataLinkDetected
+        ) {
+          const windowStartMs = Number.isFinite(context.preExecutionStartedAtMs)
+            ? context.preExecutionStartedAtMs
+            : (Number.isFinite(context.preExecutionObservation?.observedAtMs) ? context.preExecutionObservation.observedAtMs : postExecutionCompletedAtMs);
+          const windowEndMs = Math.max(
+            postExecutionCompletedAtMs,
+            Number.isFinite(postObservation?.observedAtMs) ? postObservation.observedAtMs : postExecutionCompletedAtMs
+          );
+          const attributed = await concurrentGitLedger.resolveAttribution({
+            repositoryRootDigest: context.preExecutionObservation.repositoryRootDigest,
+            excludeRunId: runId,
+            windowStartMs,
+            windowEndMs,
+            evaluate: (concurrentGitMutations) => compareGitObservations(
+              context.preExecutionObservation,
+              postObservation,
+              context.scopeSnapshot,
+              { concurrentGitMutations, windowStartMs, windowEndMs }
+            )
+          }).catch(() => null);
+          if (attributed) observed = attributed;
+        }
+        if (observed.auditDegraded) {
+          await appendGitAuditCheckpoint('ACTION_OBSERVATION_DEGRADED', {
+            operationId: context.intent.operationId,
+            intentId: context.intent.recordId,
+            leaseId: context.leaseRecordId
+          }, {
+            capability: event.capability,
+            scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest,
+            auditStatus: 'AUDIT_DEGRADED',
+            scopeResult: observed
+          });
+        }
+        if (!observed.ok) {
+          await appendActionEvent('ActionFailed', {
+            operationId: context.intent.operationId,
+            intentId: context.intent.recordId,
+            leaseId: context.leaseRecordId,
+            capability: event.capability,
+            errorCode: 'SCOPE_VIOLATION',
+            scopeResultDigest: sha256Digest(JSON.stringify(observed))
+          });
+          await executionState.revokeLease(context.leaseRecordId, 'SCOPE_VIOLATION');
+          await executionState.transition(context.intent.recordId, 'FAILED', { reason: 'SCOPE_VIOLATION' });
+          await appendGitAuditCheckpoint('SCOPE_VIOLATION', {
+            operationId: context.intent.operationId,
+            intentId: context.intent.recordId,
+            leaseId: context.leaseRecordId
+          }, {
+            capability: event.capability,
+            scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest,
+            auditStatus: 'SCOPE_VIOLATION',
+            scopeResult: observed
+          });
+          const scopeErr = new Error('SCOPE_VIOLATION');
+          scopeErr.code = 'SCOPE_VIOLATION';
+          throw scopeErr;
+        }
+        const outcomeDigest = sha256Digest(JSON.stringify(event.result ?? {}));
+        await appendActionEvent(ok ? 'ActionExecuted' : 'ActionFailed', {
+          operationId: context.intent.operationId,
+          intentId: context.intent.recordId,
+          leaseId: context.leaseRecordId,
+          capability: event.capability,
+          ok,
+          outcomeDigest,
+          ...(observed.concurrentGitMutationAttributed === true ? {
+            concurrentGitMutationAttributed: true,
+            attributedLeaseIds: observed.attributedLeaseIds
+          } : {}),
+          ...(event.result?.timedOut === true ? { timedOut: true } : {}),
+          ...(event.result?.aborted === true ? { aborted: true } : {}),
+          ...(Number.isInteger(event.result?.timeoutMs) && event.result.timeoutMs >= 0 && event.result.timeoutMs <= MAX_PROCESS_TIMEOUT_MS ? { timeoutMs: event.result.timeoutMs } : {}),
+          ...(Number.isInteger(event.result?.exitCode) ? { exitCode: event.result.exitCode } : {}),
+          ...(Number.isInteger(event.result?.processDurationMs) && event.result.processDurationMs >= 0 ? { processDurationMs: event.result.processDurationMs } : {})
+        });
+        const outcomeReason = ok
+          ? 'EXECUTION_SUCCEEDED'
+          : event.result?.timedOut === true
+            ? 'EXECUTION_TIMED_OUT'
+            : event.result?.aborted === true
+              ? 'EXECUTION_ABORTED'
+              : 'EXECUTOR_RESULT_FAILED';
+        await executionState.completeLease(context.leaseRecordId, {
+          ok,
+          outcomeDigest,
+          reason: outcomeReason,
+          ...(ok ? {} : { errorCode: outcomeReason })
+        });
+        await executionState.transition(context.intent.recordId, ok ? 'COMPLETED' : 'FAILED', { reason: outcomeReason });
+        approvalContexts.delete(contextKey);
+        emitEvent('lease.consumed', { leaseId: context.leaseRecordId, intentId: context.intent.recordId, capability: event.capability, ok });
+      },
+      onLeaseFailed: async (event) => {
+        const contextKey = executionDigest({ capability: event.capability, request: event.request });
+        const context = approvalContexts.get(contextKey);
+        if (!context) return;
+        if (context.scopeSnapshot?.allowedPathScope === 'WORKSPACE_GIT' && context.leaseRecordId) {
+          await concurrentGitLedger.recordFailed({
+            leaseId: context.leaseRecordId,
+            runId,
+            operationId: context.intent?.operationId,
+            beforeObservation: context.preExecutionObservation,
+            startedAtMs: context.preExecutionStartedAtMs,
+            completedAtMs: Date.now()
+          }).catch(() => {});
+        }
+        const message = event.error instanceof Error ? event.error.message : String(event.error ?? 'LEASE_EXECUTION_FAILED');
+        const errCode = event.error?.code ?? message;
+        if (isClassifiedLeaseFailure(errCode)) {
+          approvalContexts.delete(contextKey);
+          return;
+        }
+        if (context.leaseRecordId) {
+          await executionState.revokeLease(context.leaseRecordId, 'EXECUTION_OUTCOME_UNCERTAIN').catch(() => {});
+        }
+        if (context.intent?.recordId) {
+          const intent = executionState.get(context.intent.recordId);
+          if (intent && ['PROPOSED', 'SAFETY_EVALUATING', 'WAITING_APPROVAL', 'APPROVED', 'EXECUTING'].includes(intent.state)) {
+            const next = intent.state === 'EXECUTING' ? 'FAILED' : 'REJECTED';
+            await executionState.transition(context.intent.recordId, next, { reason: 'EXECUTION_OUTCOME_UNCERTAIN' }).catch(() => {});
+          }
+        }
+        const payload = {
+          ...(context.leaseRecordId ? { leaseId: context.leaseRecordId } : {}),
+          ...(context.intent?.recordId ? { intentId: context.intent.recordId } : {}),
+          capability: event.capability,
+          errorCode: trajectoryErrorPayload(new Error(message)).code
+        };
+        emitEvent('lease.failed', payload);
+        await trajectory.append({
+          runId,
+          kind: 'LeaseExecutionFailed',
+          payload,
+          sensitivity: 'SECURITY_AUDIT'
+        }).catch(() => {});
+        await appendActionEvent('ActionFailed', {
+          ...payload,
+          operationId: context.intent?.operationId,
+          outcomeDigest: sha256Digest(JSON.stringify(payload))
+        }).catch(() => {});
+        await appendGitAuditCheckpoint('ACTION_FAILED', {
+          operationId: context.intent?.operationId,
+          intentId: context.intent?.recordId,
+          leaseId: context.leaseRecordId
+        }, { capability: event.capability, errorCode: payload.errorCode }).catch(() => {});
+        approvalContexts.delete(contextKey);
+      }
+    }),
+    createEvolutionRegistryPlugin({ storagePath: evolutionStore, eventStore: trajectory.harnessEventStore }),
+    ...createModelPlugins(modelConfig),
+    taskRunnerPlugin
+  ];
+  for (const plugin of plugins) await root.plugin(plugin);
+
+  let evolutionEvaluator;
+  let evolutionEvaluationError;
+  try {
+    const evolutionControl = new EvolutionControlStore({ eventStore: trajectory.harnessEventStore });
+    await evolutionControl.load();
+    evolutionEvaluator = createEvolutionEvaluator({
+      registry: root.evolutionRegistry,
+      storagePath: evolutionEvaluationStore,
+      eventStore: trajectory.harnessEventStore,
+      verificationToken: evolutionVerificationToken,
+      control: evolutionControl
+    });
+    await evolutionEvaluator.load();
+  } catch (error) {
+    evolutionEvaluationError = String(error instanceof Error ? error.message : error).slice(0, 120);
+    evolutionEvaluator = undefined;
+  }
+
+  const pluginGovernance = createPluginGovernance({
+    storagePath: pluginGovernanceStore,
+    eventStore: trajectory.harnessEventStore,
+    requireEvaluation: true,
+    evaluationVerifier: ({ plugin, evidence }) => evolutionEvaluator?.verifyPluginPromotion({
+      ...evidence,
+      pluginId: plugin.pluginId,
+      packageDigest: plugin.packageDigest
+    }) === true
+  });
+  await pluginGovernance.load();
+
+  let dynamicPluginLoader;
+  const dynamicPluginResults = [];
+  const dynamicRecords = pluginGovernance.list();
+  const builtinPluginIds = manifests().map((manifest) => manifest.id);
+  if (dynamicRecords.length > 0 && !pluginRoot) {
+    for (const record of dynamicRecords.filter((candidate) => candidate.state === 'ACTIVE')) {
+      const result = {
+        pluginId: record.pluginId,
+        version: record.version,
+        state: 'QUARANTINED',
+        errorCode: 'PLUGIN_ROOT_REQUIRED'
+      };
+      try {
+        await (pluginGovernance.hasDurableSink ? pluginGovernance.transitionDurably(record.pluginId, 'QUARANTINED', {
+          reason: result.errorCode,
+          runId
+        }) : pluginGovernance.transition(record.pluginId, 'QUARANTINED', {
+          reason: result.errorCode,
+          runId
+        }));
+      } catch {
+        // Preserve task availability if another process changed the record.
+      }
+      dynamicPluginResults.push(result);
+      const eventPayload = { ...result };
+      emitEvent('plugin.activation', eventPayload);
+      await trajectory.append({
+        runId,
+        kind: 'DynamicPluginActivation',
+        payload: eventPayload,
+        sensitivity: 'SECURITY_AUDIT'
+      }).catch(() => {});
+    }
+  } else if (pluginRoot) {
+    const dynamicRegistry = new PluginRegistry();
+    dynamicPluginLoader = createDynamicPluginLoader({
+      rootDir: pluginRoot,
+      governance: pluginGovernance,
+      registry: dynamicRegistry
+    });
+    for (const record of dynamicRecords.filter((candidate) => candidate.state === 'ACTIVE')) {
+      const result = {
+        pluginId: record.pluginId,
+        version: record.version,
+        state: 'ACTIVE'
+      };
+      let fiber;
+      try {
+        validatePluginManifest(record.manifest);
+        validatePluginDependencies(record.manifest, {
+          records: dynamicRecords,
+          builtinIds: builtinPluginIds
+        });
+        const plugin = await dynamicPluginLoader.load(record.pluginId);
+        validatePluginInject(record.manifest, plugin);
+        const contextGrant = pluginContextGrantSummary(record.manifest, plugin);
+        const guardedPlugin = (ctx, config) => {
+          const scopedContext = createCapabilityScopedPluginContext(ctx, record.manifest, plugin);
+          return typeof plugin === 'function'
+            ? plugin(scopedContext, config)
+            : plugin.apply(scopedContext, config);
+        };
+        Object.defineProperty(guardedPlugin, 'name', {
+          value: `dynamic:${record.pluginId}@${record.version}`,
+          configurable: true
+        });
+        if (plugin.inject !== undefined) {
+          Object.defineProperty(guardedPlugin, 'inject', {
+            value: plugin.inject,
+            configurable: true
+          });
+        }
+        fiber = root.plugin(guardedPlugin);
+        await fiber;
+        if (fiber.state !== 2) throw new Error('PLUGIN_DEPENDENCIES_UNAVAILABLE');
+        result.state = 'LOADED';
+        result.entryDigest = record.manifest?.entryDigest;
+        result.contextGrant = contextGrant;
+        const credential = record.transition?.metadata?.evaluation ?? record.transition?.metadata?.evaluationCredential;
+        const deploymentReport = evolutionEvaluator?.list().find((report) => report.reportId === credential?.reportId);
+        if (deploymentReport) result.proposalId = deploymentReport.proposalId;
+      } catch (error) {
+        await Promise.resolve(fiber?.dispose?.()).catch(() => {});
+        const message = error instanceof Error ? error.message : String(error);
+        const errorCode = /^[A-Z][A-Z0-9_]{1,96}/u.exec(message)?.[0] ?? 'PLUGIN_ACTIVATION_FAILED';
+        result.state = 'QUARANTINED';
+        result.errorCode = errorCode;
+        try {
+          await (pluginGovernance.hasDurableSink ? pluginGovernance.transitionDurably(record.pluginId, 'QUARANTINED', {
+            reason: errorCode,
+            runId,
+            entryDigest: record.manifest?.entryDigest
+          }) : pluginGovernance.transition(record.pluginId, 'QUARANTINED', {
+            reason: errorCode,
+            runId,
+            entryDigest: record.manifest?.entryDigest
+          }));
+          await pluginGovernance.flush();
+        } catch {
+          // A concurrent governance transition must not take down the task.
+        }
+      }
+      dynamicPluginResults.push(result);
+      const eventPayload = {
+        pluginId: result.pluginId,
+        version: result.version,
+        state: result.state,
+        ...(result.entryDigest ? { entryDigest: result.entryDigest } : {}),
+        ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+        ...(result.reason ? { reason: result.reason } : {})
+      };
+      emitEvent('plugin.activation', eventPayload);
+      await trajectory.append({
+        runId,
+        kind: 'DynamicPluginActivation',
+        payload: eventPayload,
+        sensitivity: 'SECURITY_AUDIT'
+      }).catch(() => {});
+    }
+  }
+  await pluginGovernance.flush().catch(() => {});
+
+  const modelUsageScope = getWorkspaceRoot() || 'default-workspace';
+  const recordModelUsage = async (sample) => {
+    emitEvent('model.usage', {
+      inputTokens: sample.inputTokens,
+      outputTokens: sample.outputTokens,
+      cachedInputTokens: sample.cachedInputTokens,
+      cacheReported: sample.cacheReported === true,
+      latencyMs: sample.latencyMs,
+      ttftMs: sample.ttftMs,
+      systemChars: sample.systemChars,
+      toolsChars: sample.toolsChars,
+      messageChars: sample.messageChars,
+      status: sample.status,
+      role: sample.role,
+      ...(typeof sample.model === 'string' && sample.model ? { model: sample.model } : {}),
+      contextLimitTokens: resolveContextLimitTokens({
+        modelId: sample.model,
+        limits: modelConfig.modelContextLimits
+      }).tokens
+    });
+    await trajectory.append({
+      runId,
+      aggregateType: 'ModelUsage',
+      aggregateId: runId,
+      kind: 'ModelUsageRecorded',
+      payload: sample,
+      sensitivity: 'INTERNAL'
+    });
+  };
+  const activeModelProvider = withCustomInstructions(withModelUsage(root.modelProvider, {
+    scope: modelUsageScope,
+    onUsage: recordModelUsage,
+    onRecordingError: (code) => logger.warn(`model usage telemetry gap | runId=${runId} | modelId=${defaultModelId} | code=${code}`)
+  }), modelConfig.customInstructions);
+  if (activeModelProvider?.model) {
+    setCurrentModelIdentity({
+      provider: activeModelProvider.provider,
+      protocol: activeModelProvider.protocol,
+      model: activeModelProvider.model
+    });
+  }
+
+  return {
+    root,
+    getAccessMode,
+    workspace,
+    monitor,
+    executor,
+    snapshot,
+    snapshotOptions,
+    publishWorkspaceSnapshot,
+    ensureProjectWorkspace,
+    networkAdapter,
+    leaseProvider,
+    toolRegistry,
+    mcpHost,
+    playwrightHost,
+    evolutionEvaluator,
+    evolutionEvaluationError,
+    pluginGovernance,
+    dynamicPluginLoader,
+    dynamicPluginResults,
+    activeModelProvider
+  };
+}

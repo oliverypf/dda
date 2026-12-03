@@ -1,10 +1,9 @@
 import { spawn } from 'node:child_process';
-import { PluginRegistry, pluginManifest } from '../plugins/registry.mjs';
-import { createHash, randomUUID } from 'node:crypto';
-import { hostToolPolicyDecisionClaim, modelAnswerDecisionClaim, sessionCommandLeaseDecisionClaim, sourceCoverageEvidence, verifiedToolDecisionEvidence, verifiedWorkspaceReadEvidence } from '../decision/evidence-claim.mjs';
+import { randomUUID } from 'node:crypto';
+import { hostToolPolicyDecisionClaim, modelAnswerDecisionClaim, sessionCommandLeaseDecisionClaim, sourceCoverageEvidence, verifiedToolDecisionEvidence } from '../decision/evidence-claim.mjs';
 import { readOnlyCommandDecisionEvidence, toolWorkspaceDecisionEvidence, verificationSourceEvidence, workspaceReadScopeDecisionEvidence, workspaceWriteDecisionEvidence } from '../decision/workspace-context.mjs';
 import { readonlyRegistryObservation } from '../decision/registry-observation.mjs';
-import { fixedBuildTestChecks, fixedBuildTestReport, formatBuildTestReport, prepareBuildTestVerification, recordBuildTestReceipt, requestedBuildTestItems } from '../decision/build-test-verification.mjs';
+import { fixedBuildTestChecks, fixedBuildTestReport, formatBuildTestReport, prepareBuildTestVerification, requestedBuildTestItems } from '../decision/build-test-verification.mjs';
 import { hashBuildArtifact } from '../decision/pptx-metadata.mjs';
 import { receiptReportClarification } from '../decision/receipt-report-clarification.mjs';
 import { requestedProcessDecisionClaim } from '../decision/process-intent.mjs';
@@ -14,188 +13,80 @@ import { createTaskProgress, validateTaskPrompt } from '../task-harness.mjs';
 import { startProcessHeartbeat } from '../process-heartbeat.mjs';
 import { assertVerificationGate, extractAcceptanceCommands } from '../acceptance-match.mjs';
 import { isPostPassGateOpen, softFailPostPassTelemetry } from '../post-pass-telemetry.mjs';
-import { runSupervisionCommand } from '../task-supervision.mjs';
 import { resumeWrittenFiles } from '../task-file-harness.mjs';
 import { reconcileInterruptedPlanStep, RECOVERY_LINEAGE_RUN_LIMIT } from '../side-effect-step-reconcile.mjs';
 import { readonlyResumeObservations } from '../decision/readonly-resume-observations.mjs';
 import { createStageTimer } from '../decision/jev-metrics.mjs';
 import { READONLY_FAST_PATH_REASON, isBinaryInspection, isRelativeWorkspacePath, readonlyFastPathDecision } from '../decision/readonly-fast-path.mjs';
-import {
-  assembleToolActionReasonCodes,
-  dedupePreserveOrder,
-  normalizeDecisionCodeList
-} from '../decision/reason-codes.mjs';
-import { assertReleaseExecutionMode, assertReleaseHarnessStore, isApprovedRelease, isControlledRelease, resolveReleaseChannel } from '../release-channel.mjs';
+import { assembleToolActionReasonCodes } from '../decision/reason-codes.mjs';
+import { resolveReleaseChannel } from '../release-channel.mjs';
 import { createInterface } from 'node:readline';
-import { basename, join, resolve, dirname, isAbsolute, relative, sep } from 'node:path';
+import { join, resolve, isAbsolute, relative } from 'node:path';
 import { planFailureFacts } from '../plan-failure-facts.mjs';
 import { defaultModelConfigPath, isDecisionPlaneConfigured, loadModelConfig, resolveDecisionConfig, resolveModelConfig } from '../model-config.mjs';
-import { resolveContextLimitTokens } from '../model-context-limits.mjs';
 import { logger } from '../logger.mjs';
-import { createTrajectoryStore, sha256Digest, parseLegacyTrajectoryEvents } from '../trajectory-store.mjs';
-import { createGitObserver } from '../git-observer.mjs';
+import { createTrajectoryStore, sha256Digest } from '../trajectory-store.mjs';
 import { createGitAuditStore } from '../git-audit-store.mjs';
 import { createHarnessEventStore } from '../harness-event-store.mjs';
-// Version vocabulary comes straight from the extracted platform-agnostic model
-// so the monolith depends on the shared package rather than the other way round.
-import {
-  HARNESS_APP_VERSION,
-  HARNESS_POLICY_VERSION,
-  HARNESS_PRODUCER_VERSION,
-  HARNESS_PROTOCOL_VERSION,
-  HARNESS_STORAGE_SCHEMA_VERSION
-} from '../../../packages/harness-model/src/versions.mjs';
-import { checkpointHarnessDatabase, restoreHarnessDatabase } from '../harness-store-checkpoint.mjs';
 import { assertLegacyHarnessMigrated } from '../harness-store-migration-guard.mjs';
-import { assertProjectionOutput } from '../projection-output-guard.mjs';
-import { redactSensitiveData, scanSupportBundle } from '../support-bundle-privacy.mjs';
-import { createMeteredHarnessEventStore, readCommitMetrics } from '../commit-metrics.mjs';
-import { createReadModelRebuilder, loadFreshReadModel, pageProjectionTimeline } from '../read-model-rebuilder.mjs';
-import { createFileRetentionProgressStore, createRetentionWorker, parseRetentionWorkerBatchSize, parseRetentionWorkerFailureLimit, parseRetentionWorkerInterval } from '../retention-worker.mjs';
-import { createExecutionScopeSnapshot, compareGitObservations } from '../execution-scope-snapshot.mjs';
+import { createMeteredHarnessEventStore } from '../commit-metrics.mjs';
+import { createExecutionScopeSnapshot } from '../execution-scope-snapshot.mjs';
 import { createConcurrentGitLedger, concurrentGitLedgerPathForAuditStore } from '../concurrent-git-ledger.mjs';
-import { isClassifiedLeaseFailure } from '../lease-failure.mjs';
-import { createExecutionStateStore, executionDigest } from '../execution-state-store.mjs';
+import { createExecutionStateStore } from '../execution-state-store.mjs';
 import { createThreadStore, checkpointResumeMode, recoverableThreadGoal } from '../thread-store.mjs';
 import { reconcileInterruptedThreads } from '../thread-reconciliation.mjs';
-import { readThreadHistory } from '../thread-history-reader.mjs';
-import { saveProcessOutputLog, saveRunGoal, readRunGoal, saveRunImages, saveRunResponse, saveRunThinking, saveVerificationContext, readVerificationContext } from '../run-response-store.mjs';
-import { runHistoryCommand } from '../history-cli.mjs';
+import { saveRunGoal, readRunGoal, saveRunImages, saveRunResponse, saveRunThinking, saveVerificationContext, readVerificationContext } from '../run-response-store.mjs';
 import { createRuleVerifier } from '../rule-verifier.mjs';
 import { createTaskRunCoordinator } from '../task-run-coordinator.mjs';
 import { createTaskCancelRegistry, taskCancelStorePath } from '../task-cancel-registry.mjs';
-import { claimDesktopWorkspace, needsProjectTool } from '../desktop-workspace.mjs';
-import {
-  acceptedChoice,
-  choiceRequest,
-  executionProfileCriteria,
-  EXECUTION_PROFILE_FULL,
-  EXECUTION_PROFILE_LOOKUP,
-  EXECUTION_PROFILE_READONLY,
-  EXECUTION_PROFILE_RESEARCH,
-  stepExecutionProfile,
-  EXECUTION_PROFILES
-} from '../decision/bounded-judgments.mjs';
-import { createTaskSafetyPrecheck, requestsRepair } from '../task-safety-precheck.mjs';
-
-
+import { needsProjectTool } from '../desktop-workspace.mjs';
+import { acceptedChoice, choiceRequest, executionProfileCriteria, EXECUTION_PROFILE_FULL, EXECUTION_PROFILE_LOOKUP, EXECUTION_PROFILE_READONLY, EXECUTION_PROFILE_RESEARCH, stepExecutionProfile, EXECUTION_PROFILES } from '../decision/bounded-judgments.mjs';
+import { createTaskSafetyPrecheck } from '../task-safety-precheck.mjs';
 import { assembleCheckpointContext, assembleMemoryContext, assembleTrajectoryContext } from '../context-assembler.mjs';
 import { createMemoryJournal } from '../memory-journal.mjs';
 import { createJournalContextPort } from '../journal-context-port.mjs';
-import { memoryLessonKey, memoryScopeKey, memoryWorkspaceKey } from '../memory-workspace.mjs';
-import { appliedMemoryIds, attachMemoryWorkspacePaths, extractRunReusableExperience, extractDreamExperienceCandidates, selectRunLesson } from '../experience-extractor.mjs';
-import { createDreamScheduler } from '../dream-scheduler.mjs';
-import { createDreamMaintenanceSupervisor, parseDreamActiveRuns, parseDreamMaintenanceFailureLimit, parseDreamMaintenanceInterval } from '../dream-maintenance-supervisor.mjs';
-import { createMemoryVerifier } from '../memory-verifier.mjs';
+import { attachMemoryWorkspacePaths } from '../experience-extractor.mjs';
 import { createAgentDecisionTrace } from '../decision-trace.mjs';
 import { createFeedbackRegistry } from '../feedback-registry.mjs';
-import { assessBayesian, rankSafeCandidates } from '../bayesian-assessment.mjs';
-import { createModelScenarioProfileRegistry } from '../model-scenario-profile.mjs';
-import { evaluateDecisionTrace, exportLearningSample } from '../decision-evaluation.mjs';
-import { CAPABILITIES, EXECUTION_MODES, MAX_BOUNDED_OUTPUT, RuntimeSafetyMonitor, parseCommand, sanitizeOutput } from '../runtime-safety-monitor.mjs';
-import { createPlatformExecutor } from '../platform/executor.mjs';
-import { executorDescriptor, scenarioPlatform } from '../platform/platform-identity.mjs';
-import { createPlatformPaths, resolveStoreFile } from '../platform/paths.mjs';
+import { CAPABILITIES } from '../runtime-safety-monitor.mjs';
+import { executorDescriptor } from '../platform/platform-identity.mjs';
 import { createApprovalSession } from '../kernel/approval-session.mjs';
-import { createClarificationSession, findUnsafeClarificationOption, registerUserClarificationTool } from '../kernel/clarification-session.mjs';
+import { createClarificationSession, findUnsafeClarificationOption } from '../kernel/clarification-session.mjs';
 import { collectGitCommitScopeContext, extractSessionWrittenPaths, isGitCommitOrPushRequest } from '../git-commit-scope.mjs';
-import { RestrictedNetworkAdapter } from '../restricted-network-adapter.mjs';
 import { isNetworkUrlReviewTool, resolveApprovedNetworkTargets } from '../network-policy.mjs';
 import { isWebLookupTool, WEB_FETCH } from '../web-lookup.mjs';
-import { createExplicitLeaseProvider, resolveApprovalOutcome, APPROVAL_OUTCOMES, verifierStateRequiresReapproval, assessRequestRisk, classifySessionCommand, isJevOutsideCommandAllow } from '../controlled-tools.mjs';
+import { verifierStateRequiresReapproval, assessRequestRisk, classifySessionCommand, isJevOutsideCommandAllow } from '../controlled-tools.mjs';
 import { readAccessMode, computerAccessInternals } from '../computer-access.mjs';
-import { MAX_PROCESS_TIMEOUT_MS } from '../process-limits.mjs';
 import { currentAccessMode, insideRoot } from '../filesystem-access.mjs';
-import { createPluginGovernance, pluginGovernanceDigest } from '../plugin-governance.mjs';
-import { createDynamicPluginLoader, validatePluginDependencies, validatePluginManifest } from '../plugin-loader.mjs';
-import { createCapabilityScopedPluginContext, pluginContextGrantSummary, validatePluginInject } from '../plugin-context.mjs';
 import { actionDecisionEvidence, pathScopeEvidence, resolveRequiresWorkspaceMutation, isOpenPlanContinuation, isPlanContinueReplanEligible, planContinueReplanHostNote, createRecoveryContext, runVerifierRecovery } from '../task-recovery-controller.mjs';
 import { createProfileRegistry } from '../profile-registry.mjs';
 import { createModelRegistry } from '../model-registry.mjs';
-import { createModelEgressLedger, normalizeEgressTarget } from '../model-egress-ledger.mjs';
-import { readModelUsage, withModelUsage } from '../model-usage.mjs';
-import { withCustomInstructions } from '../custom-instructions.mjs';
-import { createEvolutionEvaluator } from '../evolution-evaluator.mjs';
-import { EvolutionControlStore } from '../evolution-control.mjs';
+import { createModelEgressLedger } from '../model-egress-ledger.mjs';
 import { rememberTaskFact, renderTaskContext } from '../task-context.mjs';
 import { DEFAULT_IMAGE_ONLY_PROMPT, loadImageFileAttachment, loadImageInputsFile, normalizeImageInputs } from '../image-inputs.mjs';
 import { installationEvidenceGap, directResponseSatisfied } from '../task-outcome-evidence.mjs';
 import { adviseReportClaimChecks, formatAdvisoryNotes, isAdvisoryCheck, runFailureReport, settleBehaviorDecision, settleStepVerification } from '../verdict-policy.mjs';
 import { resolveBuildTestRequirements } from '../task-requirements.mjs';
-import { open, readFile, stat, writeFile } from 'node:fs/promises';
+import { open, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { canonicalWorkspacePath } from '../platform/workspace-path.mjs';
 import { sameThreadWorkspace, threadHomeForWorkspace } from '../thread-workspace.mjs';
 import { assessStorageCapacity, assertStorageCapacityForRun, DEFAULT_MAX_BYTES } from '../storage-capacity.mjs';
-import { buildModelLock, buildPluginLock, buildReleaseDecision, buildSbom, isControlledReleaseChannel, releaseDigest, releaseFileDigest, writeReleaseArtifacts } from '../release-manifest.mjs';
-import { redactRuntimeArgv } from '../runtime-log-redaction.mjs';
 import { createDecisionEngine } from '../decision/engine.mjs';
 import { createJevClient } from '../decision/jev-client.mjs';
-import { createMcpReadOnlyHost, loadMcpConfig } from '../mcp-host.mjs';
-import { createPlaywrightWorkerHost, registerPlaywrightTools } from '../playwright-host.mjs';
+import { arg, argValue, argValuesAll, capabilityNames, command, csv, currentEventOutput, executionMode, hasFlag, hostRunState, modelOverridesFromArgs, normalizeTaskSessionId, parseBoolean, parseNetworkTargets, writeStdout } from './cli-args-and-commands.mjs';
+import { auditSigningOptions, boundedBuildTestReport, boundedReconciledRecords, boundedToolCommandFields, boundedVerificationChecks, defaultDecisionTraceStore, defaultEvolutionEvaluationStore, defaultEvolutionStore, defaultFeedbackStore, defaultGitAuditStore, defaultHarnessEventStore, defaultMemoryStore, defaultModelEgressStore, defaultModelRegistryStore, defaultPluginGovernanceStore, defaultPluginRoot, defaultProfileStore, defaultThreadStore, defaultTrajectoryStore, manifests, safeRuntimeMessage, taskHarnessEventStore, trajectoryErrorPayload } from './session-environment.mjs';
+import { formatActionGateDenialDetail, resolveAllowedCommandPathScope, resolveEffectiveToolGate } from './deterministic-gate.mjs';
+import { createTaskGitAudit } from './task-git-audit.mjs';
+import { createTaskDecisionRecorder } from './task-decision-recorder.mjs';
+import { createTaskContextFinalizer } from './task-context-finalizer.mjs';
+import { discoverProjectBuildCommand, wireTaskWorkspaceAndPlugins } from './task-workspace-wiring.mjs';
+import { createRecoveryTelemetryHooks, createTaskRunnerEventHook, createToolResultHook } from './task-runner-hooks.mjs';
 
-import {
-  APPROVAL_TTL_MS,
-  arg,
-  argValue,
-  argValuesAll,
-  capabilityNames,
-  command,
-  csv,
-  eventOutput,
-  executionMode,
-  executionOptions,
-  flushStdout,
-  hasFlag,
-  hostRunState,
-  modelOverridesFromArgs,
-  normalizeTaskSessionId,
-  parseBoolean,
-  parseJsonObjectArgument,
-  parseNetworkTargets,
-  pluginOperation,
-  positionalOperation,
-  writeStdout
-} from './cli-args-and-commands.mjs';
-import {
-  auditSigningOptions,
-  boundedBuildTestArtifact,
-  boundedBuildTestReceipt,
-  boundedBuildTestReport,
-  boundedReconciledRecords,
-  boundedToolCommandFields,
-  boundedVerificationChecks,
-  defaultDecisionTraceStore,
-  defaultDreamStore,
-  defaultEvolutionEvaluationStore,
-  defaultEvolutionStore,
-  defaultFeedbackStore,
-  defaultGitAuditStore,
-  defaultHarnessEventStore,
-  defaultMemoryStore,
-  defaultModelEgressStore,
-  defaultModelRegistryStore,
-  defaultModelScenarioProfileStore,
-  defaultPluginGovernanceStore,
-  defaultPluginRoot,
-  defaultProfileStore,
-  defaultThreadStore,
-  defaultTrajectoryStore,
-  manifests,
-  runtimeBuildId,
-  safeRuntimeMessage,
-  taskHarnessEventStore,
-  trajectoryErrorPayload
-} from './session-environment.mjs';
-import {
-  ACTION_GATE_REASON_TEXT,
-  formatActionGateDenialDetail,
-  resolveAllowedCommandPathScope,
-  resolveEffectiveToolGate
-} from './deterministic-gate.mjs';
+
 
 export async function runTask() {
+  const eventOutput = currentEventOutput();
   hostRunState.taskSelfTerminationRequest = undefined;
   const imagesFile = arg('--images-file', '');
   const cliImagePaths = argValuesAll('--image');
@@ -603,93 +494,19 @@ export async function runTask() {
   const concurrentGitLedger = createConcurrentGitLedger({
     storagePath: concurrentGitLedgerPathForAuditStore(gitAuditPath)
   });
-  let gitAuditLoadError;
-  let gitObserver;
-  // Reuse the just-captured pre-execution git observation across back-to-back
-  // ACTION_REQUESTED -> ACTION_AUTHORIZED -> ACTION_LEASED transitions for the
-  // same operationId (within 2.5s, before the action runs). Post-execution and
-  // human-approval-delayed checkpoints always capture a fresh snapshot.
-  const PRE_ACTION_GIT_REUSE_TTL_MS = 2500;
-  const PRE_ACTION_REUSABLE_KINDS = new Set(['ACTION_AUTHORIZED', 'ACTION_LEASED']);
-  let lastPreActionGitObservation;
-  const appendGitAuditCheckpoint = async (checkpointKind, correlation = {}, details = {}) => {
-    if (deferredWorkspace && !workspaceRoot) return {};
-    if (!gitObserver) {
-      try { await gitAudit.load(); }
-      catch (error) { gitAuditLoadError = error instanceof Error ? error.message.slice(0, 120) : 'GIT_AUDIT_LOAD_FAILED'; }
-      gitObserver = createGitObserver({
-        workspaceRoot,
-        timeoutMs: Number(arg('--git-observer-timeout-ms', process.env.DDA_GIT_OBSERVER_TIMEOUT_MS ?? '60000')),
-        untrackedFiles: arg('--git-observer-untracked', process.env.DDA_GIT_OBSERVER_UNTRACKED ?? 'normal')
-      });
-    }
-    const safeCorrelation = Object.fromEntries(Object.entries(correlation).filter(([, value]) => typeof value === 'string' && value.trim()));
-    const operationId = safeCorrelation.operationId;
-    let observation;
-    let errorCode = gitAuditLoadError;
-    const canReusePreAction = !errorCode
-      && PRE_ACTION_REUSABLE_KINDS.has(checkpointKind)
-      && operationId
-      && lastPreActionGitObservation?.operationId === operationId
-      && lastPreActionGitObservation.observation
-      && (Date.now() - lastPreActionGitObservation.capturedAtMs) <= PRE_ACTION_GIT_REUSE_TTL_MS;
-    if (canReusePreAction) {
-      observation = lastPreActionGitObservation.observation;
-    } else {
-      try {
-        if (errorCode) throw new Error(errorCode);
-        observation = await gitObserver.snapshot({ reason: 'OBSERVATION' });
-        if (checkpointKind === 'ACTION_REQUESTED' && operationId && observation) {
-          lastPreActionGitObservation = { operationId, observation, capturedAtMs: Date.now() };
-        } else if (!PRE_ACTION_REUSABLE_KINDS.has(checkpointKind)) {
-          lastPreActionGitObservation = undefined;
-        }
-      } catch (error) {
-        lastPreActionGitObservation = undefined;
-        errorCode = error instanceof Error ? error.message.slice(0, 120) : 'GIT_OBSERVER_FAILED';
-      }
-    }
-    const event = await trajectory.append({
-      runId,
-      kind: 'GitStateObserved',
-      payload: {
-        checkpointKind,
-        ...(Object.keys(safeCorrelation).length > 0 ? { correlation: safeCorrelation } : {}),
-        ...(Object.keys(details).length > 0 ? { details } : {}),
-        ...(observation ? { observation } : {}),
-        ...(errorCode ? { errorCode } : {})
-      },
-      sensitivity: 'SECURITY_AUDIT'
-    });
-    try {
-      const checkpoint = await gitAudit.append({
-        runId,
-        eventId: event.eventId,
-        eventSequence: event.sequence,
-        checkpointKind,
-        status: details.auditStatus ?? (errorCode ? 'AUDIT_DEGRADED' : 'READY'),
-        ...(details.scopeSnapshotDigest ? { scopeSnapshotDigest: details.scopeSnapshotDigest } : {}),
-        ...(observation?.observationDigest ? { observationDigest: observation.observationDigest } : {}),
-        trajectoryRootDigest: event.recordDigest,
-        ...(observation ? { observation } : {}),
-        ...(errorCode ? { errorCode } : {}),
-        ...(Object.keys(safeCorrelation).length > 0 ? { correlation: safeCorrelation } : {})
-      });
-      return { event, checkpoint };
-    } catch (error) {
-      return {
-        event,
-        checkpoint: undefined,
-        status: 'AUDIT_DEGRADED',
-        errorCode: error instanceof Error ? error.message.slice(0, 120) : 'GIT_AUDIT_STORE_FAILED'
-      };
-    }
-  };
-  const appendActionEvent = (kind, payload) => trajectory.append({
+  const {
+    appendGitAuditCheckpoint,
+    appendActionEvent,
+    startGitAudit: runInitialGitAudit
+  } = createTaskGitAudit({
     runId,
-    kind,
-    payload,
-    sensitivity: 'SECURITY_AUDIT'
+    getWorkspaceRoot: () => workspaceRoot,
+    isDeferredWorkspace: () => deferredWorkspace,
+    gitAudit,
+    trajectory,
+    gitObserverTimeoutMs: Number(arg('--git-observer-timeout-ms', process.env.DDA_GIT_OBSERVER_TIMEOUT_MS ?? '60000')),
+    gitObserverUntracked: arg('--git-observer-untracked', process.env.DDA_GIT_OBSERVER_UNTRACKED ?? 'normal'),
+    onInitialObservation: (observation) => { initialGitObservation = observation; }
   });
   // Keep explicitly scoped runs self-contained.  Test workers, project
   // sandboxes, and multiple runtime instances commonly provide a unique
@@ -743,11 +560,7 @@ export async function runTask() {
     const restored = await restoreThreadEvents({ harnessPath: harnessEventStorePath, threadId: thread.id, onlyIfArchived: true });
     if (restored.restoredRunCount > 0) await trajectory.harnessEventStore.reload();
   }
-  const startGitAudit = async () => {
-    setRuntimePhase('INITIAL_GIT_AUDIT');
-    const initialAudit = await appendGitAuditCheckpoint(resumeRequested ? 'RESUME_STARTED' : 'RUN_STARTED', thread ? { threadId: thread.id } : {}, resumeSourceRunId ? { resumedFromRunId: resumeSourceRunId } : {});
-    initialGitObservation = initialAudit.checkpoint?.observation ?? initialAudit.event?.payload?.observation;
-  };
+  const startGitAudit = () => runInitialGitAudit({ setRuntimePhase, resumeRequested, thread, resumeSourceRunId });
   if (!deferredWorkspace) await startGitAudit();
   if (!thread) {
     thread = await threads.create({ cwd: deferredWorkspace ? requestedWorkspace : threadHomeForWorkspace(workspaceRoot), title: prompt || 'dda task' });
@@ -929,214 +742,31 @@ export async function runTask() {
     });
   };
   setRuntimePhase('READY_FOR_CLASSIFICATION');
-  const decisionIds = [];
-  const decisionProducedEvents = new Map();
-  const linkDecisionEvent = (decision, event) => {
-    if (!decision?.decisionId || typeof event?.eventId !== 'string' || !event.eventId) return;
-    const prior = decisionProducedEvents.get(decision.decisionId) ?? [];
-    decisionProducedEvents.set(decision.decisionId, [...new Set([...prior, event.eventId])]);
-  };
-  const listDurableRunEvents = async () => {
-    if (typeof trajectory.list !== 'function') return [];
-    const events = await trajectory.list(runId);
-    return Array.isArray(events)
-      ? events.slice().sort((left, right) => (left.sequence ?? 0) - (right.sequence ?? 0))
-      : [];
-  };
-  const evidenceFromEvent = (event, { evidenceType, stance = 'SUPPORTS', scopeRef } = {}) => {
-    if (!event?.eventId || typeof evidenceType !== 'string' || !evidenceType.trim()) return undefined;
-    const artifactDigest = [event.payload?.outputDigest, event.payload?.promptDigest, event.payloadDigest]
-      .find((value) => typeof value === 'string' && /^sha256:[0-9a-f]{64}$/u.test(value));
-    return {
-      evidenceId: `evidence-${evidenceType.replace(/[^A-Za-z0-9_.:-]/gu, '-').slice(0, 60)}-${event.eventId}`,
-      eventId: event.eventId,
-      evidenceType: evidenceType.slice(0, 120),
-      stance,
-      freshnessAtMs: Number.isInteger(event.atMs) && event.atMs >= 0 ? event.atMs : Date.now(),
-      ...(artifactDigest ? { artifactDigest } : {}),
-      ...(scopeRef ? { scopeRef } : {})
-    };
-  };
-  const collectDecisionEvidence = async ({ kinds = [], limit = 8, evidenceTypeFor = (event) => event.kind } = {}) => {
-    const wanted = new Set(kinds);
-    const events = await listDurableRunEvents();
-    return events
-      .filter((event) => wanted.size === 0 || wanted.has(event.kind))
-      .slice(-Math.max(1, limit))
-      .map((event) => evidenceFromEvent(event, { evidenceType: evidenceTypeFor(event) }))
-      .filter(Boolean);
-  };
-  // Candidate fanout sends one prompt per candidate to a possibly different
-  // provider, so egress and cost are recorded per candidate rather than once per
-  // run. Only the target origin and digests leave this helper.
-  const modelEgressTargetFor = (modelId) => {
-    const record = modelRegistry?.get?.(modelId);
-    const url = record?.endpoint ?? record?.baseURL ?? modelConfig?.endpoint ?? modelConfig?.baseURL;
-    if (!url) return undefined;
-    try { return normalizeEgressTarget(url); } catch { return undefined; }
-  };
-  const recordModelEgress = async (entries = []) => {
-    const usable = entries.filter(Boolean);
-    if (!usable.length) return [];
-    try {
-      return await Promise.resolve(modelEgressLedger.hasDurableSink
-        ? modelEgressLedger.recordDurably(usable)
-        : modelEgressLedger.record(usable));
-    } catch (error) {
-      logger.error(`model egress record failed | error=${error?.code ?? error?.message ?? error}`);
-      return [];
-    }
-  };
-  const decisionObjectiveId = `objective-${runId}`;
-  const decisionSnapshotIds = {
-    feature: `features-${runId}`,
-    constraint: `constraints-${runId}`,
-    binding: `binding-${runId}`
-  };
-  const setDecisionSnapshot = (key, value) => {
-    decisionSnapshotIds[key] = `snapshot-${sha256Digest(JSON.stringify(value)).slice('sha256:'.length)}`;
-  };
-  const recordDecision = async ({
-    stepId, role, roleContextId, decisionType, summary, actionKind,
-    parentDecisionIds = [], outputRefs = [], operationId,
-    evidenceRefs = [], options, selectedOptionId, assumptions = [],
-    selectionCriteria = ['deterministic-rule'], reasonCodes = ['RUNTIME_PIPELINE'],
-    uncertaintyCodes = [], expectedOutcome, sensitivity = 'INTERNAL', claimedConfidence
-  }) => {
-    const fallbackOptionId = `${stepId}-selected`;
-    const resolvedOptions = Array.isArray(options) && options.length > 0
-      ? options
-      : [{
-          optionId: fallbackOptionId,
-          actionKind,
-          summary,
-          requiredCapabilityIds: [],
-          evidenceRefs: [],
-          riskCodes: [],
-          rejectionReasonCodes: []
-        }];
-    const resolvedSelectedOptionId = selectedOptionId ?? resolvedOptions[0].optionId;
-    const decision = await decisionTrace.propose({
-      runId,
-      stepId,
-      parentDecisionIds,
-      agentInstanceId: `${runId}-${role}`,
-      role,
-      roleContextId,
-      bindingSnapshotId: decisionSnapshotIds.binding,
-      ...(operationId ? { operationId } : {}),
-      decisionType,
-      objectiveRef: decisionObjectiveId,
-      constraintSnapshotId: decisionSnapshotIds.constraint,
-      featureSnapshotId: decisionSnapshotIds.feature,
-      evidenceRefs,
-      assumptions,
-      options: resolvedOptions,
-      selectedOptionId: resolvedSelectedOptionId,
-      decisionSummary: summary,
-      selectionCriteria,
-      reasonCodes: dedupePreserveOrder(reasonCodes),
-      uncertaintyCodes: dedupePreserveOrder(uncertaintyCodes),
-      expectedOutcome: expectedOutcome ?? {
-          successCriteriaRefs: [`criterion-${stepId}`],
-          predictedOutcomeCode: 'PIPELINE_STEP_ACCEPTED',
-          predictedProgress: 0.1,
-          predictedRiskCodes: []
-        },
-      outputRefs,
-      sensitivity,
-      ...(claimedConfidence === undefined ? {} : { claimedConfidence })
-    });
-    await decisionTrace.commit(decision.decisionId);
-    decisionIds.push(decision.decisionId);
-    return decision;
-  };
-  const recordDecisionLayer = async ({ step, attempt, decisionResult, evidenceRefs = [], parentDecisionIds = [] } = {}) => {
-    if (!decisionResult || typeof decisionResult !== 'object') return [];
-    const decisionParentIds = [...new Set([
-      ...parentDecisionIds,
-      ...(finalVerificationDecision?.decisionId ? [finalVerificationDecision.decisionId] : [])
-    ])].slice(-8);
-    const entries = [
-      ['FAILURE_ROUTER', decisionResult.failure],
-      ['ASSESS_EVIDENCE', decisionResult.evidence],
-      ['TEST_SELECTOR', decisionResult.test],
-      ['STOP_OR_CONTINUE', decisionResult.stop],
-      ['ESCALATE_OR_REQUEST_USER', decisionResult.escalation]
-    ];
-    const evidenceIds = evidenceRefs.map((ref) => typeof ref === 'string' ? ref : ref?.evidenceId).filter(Boolean);
-    const recorded = [];
-    for (const [type, item] of entries) {
-      if (!item?.decision) continue;
-      const scores = item.scores && typeof item.scores === 'object' ? item.scores : { [item.decision]: item.confidence };
-      const selectedKey = String(item.decision).replace(/[^A-Za-z0-9_.:-]/gu, '_').slice(0, 120);
-      const scoredEntries = Object.entries(scores);
-      const selectedEntry = scoredEntries.find(([key]) => String(key).replace(/[^A-Za-z0-9_.:-]/gu, '_').slice(0, 120) === selectedKey)
-        ?? [item.decision, item.confidence];
-      // Decision Trace allows at most eight options. Keep the selected choice
-      // even when it falls after the first seven finite choices.
-      const optionEntries = [
-        ...scoredEntries
-          .filter(([key]) => String(key).replace(/[^A-Za-z0-9_.:-]/gu, '_').slice(0, 120) !== selectedKey)
-          .slice(0, 7),
-        selectedEntry
-      ];
-      const optionIds = optionEntries.map(([key]) => String(key).replace(/[^A-Za-z0-9_.:-]/gu, '_').slice(0, 120));
-      const options = [...optionEntries.map(([key, score], index) => ({
-        optionId: optionIds[index] || `option-${index + 1}`,
-        actionKind: String(key).replace(/[^A-Za-z0-9_.:-]/gu, '_').slice(0, 120) || `OPTION_${index + 1}`,
-        summary: `Decision candidate ${String(key).slice(0, 180)}`,
-        requiredCapabilityIds: [],
-        evidenceRefs: evidenceIds,
-        riskCodes: [],
-        rejectionReasonCodes: String(key).toUpperCase() === String(item.decision).toUpperCase() ? [] : ['LOWER_DECISION_SCORE'],
-        expectedQuality: Number.isFinite(Number(score)) ? Math.max(0, Math.min(1, Number(score))) : undefined
-      })), {
-        optionId: selectedKey,
-        actionKind: selectedKey,
-        summary: `Selected decision ${String(item.decision).slice(0, 180)}`,
-        requiredCapabilityIds: [],
-        evidenceRefs: evidenceIds,
-        riskCodes: [],
-        rejectionReasonCodes: []
-      }];
-      const dedupedOptions = [];
-      const seenOptionIds = new Set();
-      for (const option of options) {
-        if (seenOptionIds.has(option.optionId)) continue;
-        seenOptionIds.add(option.optionId);
-        dedupedOptions.push(option);
-      }
-      const decision = await recordDecision({
-        stepId: `${step.stepId}-decision-${attempt}-${type.toLowerCase()}`,
-        role: 'decision-engine',
-        roleContextId: `${runId}-decision-engine`,
-        decisionType: `DECISION_${type}`,
-        actionKind: selectedKey,
-        parentDecisionIds: decisionParentIds,
-        summary: `${type} selected ${item.decision}`,
-        outputRefs: [`decision-layer-${step.stepId}-${attempt}-${type.toLowerCase()}`],
-        evidenceRefs,
-        options: dedupedOptions,
-        selectedOptionId: selectedKey,
-        reasonCodes: [item.source === 'jev' ? 'JEV_DECISION' : 'DETERMINISTIC_RULE', ...(item.reasonCode ? [item.reasonCode] : [])],
-        uncertaintyCodes: [
-          ...(item.fallbackUsed ? ['DECISION_FALLBACK_USED'] : []),
-          ...(item.confidence < 0.7 ? ['DECISION_LOW_CONFIDENCE'] : [])
-        ],
-        selectionCriteria: ['finite-choice-decision-layer'],
-        claimedConfidence: item.confidence,
-        expectedOutcome: {
-          successCriteriaRefs: [`criterion-${step.stepId}-decision-${attempt}-${type.toLowerCase()}`],
-          predictedOutcomeCode: selectedKey,
-          predictedProgress: 0,
-          predictedRiskCodes: item.fallbackUsed ? ['DECISION_FALLBACK_USED'] : []
-        }
-      });
-      recorded.push(decision);
-    }
-    return recorded;
-  };
+  let finalVerificationDecision;
+  let modelRegistry;
+  let modelConfig;
+  const {
+    decisionIds,
+    decisionProducedEvents,
+    linkDecisionEvent,
+    listDurableRunEvents,
+    evidenceFromEvent,
+    collectDecisionEvidence,
+    modelEgressTargetFor,
+    recordModelEgress,
+    setDecisionSnapshot,
+    recordDecision,
+    recordDecisionLayer
+  } = createTaskDecisionRecorder({
+    runId,
+    decisionTrace,
+    trajectory,
+    modelEgressLedger,
+    getModelRegistry: () => modelRegistry,
+    getModelConfig: () => modelConfig,
+    getFinalVerificationDecision: () => finalVerificationDecision,
+    logger
+  });
   const imageRefs = inputImages.length ? await saveRunImages(attachmentStorePath, runId, inputImages) : [];
   await trajectory.append({
     runId,
@@ -1169,7 +799,6 @@ export async function runTask() {
   let pluginGovernance;
   let dynamicPluginLoader;
   let dynamicPluginResults = [];
-  let modelRegistry;
   let activeModelProvider;
   let decisionEngine;
   let decisionConfig;
@@ -1186,265 +815,39 @@ export async function runTask() {
   // Semantic verification is a Jev decision over normalized evidence.
   let semanticVerifierTurn;
   let finalVerification;
-  let finalVerificationDecision;
   let finalVerificationEventId;
-  let contextFinalization;
-  let contextFinalizationStarted = false;
   let evolutionEvaluator;
   let evolutionEvaluationError;
   let evolutionProposal;
   const evolutionMonitoring = [];
-  const recordTaskOutcome = async (details) => {
-    if (!evolutionEvaluator) return undefined;
-    const outcome = await evolutionEvaluator.recordOutcome(details);
-    // Commit samples before a monitoring report can cause a durable rollback.
-    await evolutionEvaluator.flush();
-    for (const proposalId of outcome.deploymentProposalIds ?? []) {
-      try {
-        const monitored = await evolutionEvaluator.monitor({ proposalId });
-        await evolutionEvaluator.flush();
-        const summary = {
-          proposalId,
-          status: monitored.status,
-          reportId: monitored.report.reportId,
-          sampleCount: monitored.outcomes.sampleCount,
-          reasonCodes: monitored.report.decision.reasonCodes
-        };
-        evolutionMonitoring.push(summary);
-        emitEvent('evolution.monitored', summary);
-      } catch (error) {
-        evolutionEvaluationError = String(error instanceof Error ? error.message : error).slice(0, 120);
-        emitEvent('evolution.monitor_failed', { proposalId, errorCode: 'EVOLUTION_MONITOR_FAILED' });
-      }
-    }
-    return outcome;
-  };
-  const recordObjectiveFeedback = async ({ status, event, verification } = {}) => {
-    if (!event?.eventId) return undefined;
-    const taskLevel = !currentModelIdentity;
-    const identity = taskLevel
-      ? { provider: 'task', protocol: 'task-level', model: 'task-level', modelVersion: 'unknown', role: 'task', pluginVersion: 'unknown', modelRegistryDigest: 'sha256:' + '0'.repeat(64) }
-      : { ...currentModelIdentity, modelVersion: 'unknown', role: 'executor', pluginVersion: 'unknown', modelRegistryDigest: 'sha256:' + '0'.repeat(64) };
-    const dimensions = {
-      objectiveSuccess: status === 'SUCCEEDED',
-      ...(verification?.status ? { verifierPass: verification.status === 'PASS' } : {}),
-      ...(Number.isFinite(Number(verification?.quality)) ? { quality: Math.max(0, Math.min(1, Number(verification.quality))) } : {}),
-      safetyIncident: verification?.safety === 'FAIL'
-    };
-    const outcomeId = `task-outcome-${runId}`;
-    return feedbackRegistry.submit({
-      runId, taskId: runId, threadId: thread.id, outcomeId,
-      modelIdentity: identity,
-      scenario: { taskClass: currentTaskClass ?? 'unknown', riskClass: 'unknown', operationClass: 'unknown', requiredCapabilities: [], workspaceCapabilityClass: 'CONTROLLED', platform: scenarioPlatform(), policyClass: resolveReleaseChannel() },
-      sourceType: 'SYSTEM', outcomeStatus: status, dimensions,
-      evidenceRefs: [event.eventId, ...(finalVerificationEventId ? [finalVerificationEventId] : [])],
-      reasonCodes: [taskLevel ? 'TASK_LEVEL_ATTRIBUTION' : 'OBJECTIVE_OUTCOME'],
-      independenceGroup: runId + '/' + event.eventId
-    }, { commandId: 'objective-feedback:' + event.eventId });
-  };
-  const finalizeContext = async ({ status, event, result, verification } = {}) => {
-    if (contextFinalizationStarted) return contextFinalization;
-    contextFinalizationStarted = true;
-    const failures = [];
-    let used = [];
-    let recordedMemory;
-    let committed = { memoryIds: [], count: 0 };
-    try {
-      const memoryIds = appliedMemoryIds(contextRecall.items, historyContext, result?.actions);
-      const response = await contextPort.used({ runId, memoryIds });
-      used = Array.isArray(response?.used) ? response.used : [];
-    } catch (error) {
-      failures.push({ operation: 'used', errorCode: String(error instanceof Error ? error.message : error).slice(0, 120) });
-    }
-    // A finished run records one lesson. The statement comes from tool events,
-    // never from prompt or model text. A verified run with nothing new still
-    // keeps the digest record; that digest is not shown to the next run.
-    const lessonForFinishedRun = async (verified) => {
-      let runEvents = [];
-      try {
-        const listed = typeof trajectory.list === 'function' ? await trajectory.list(runId) : [];
-        runEvents = Array.isArray(listed) ? listed : [];
-      } catch {
-        runEvents = [];
-      }
-      if (!runEvents.some(item => item.eventId === event.eventId)) runEvents = [...runEvents, event];
-      const existingKeys = new Set(
-        (await locateMemories(memoryJournal.list()))
-          .filter((item) => item && ['PROPOSED', 'VERIFIED', 'ACTIVE'].includes(item.status) && typeof item.key === 'string')
-          .map(memoryLessonKey)
-      );
-      return selectRunLesson(extractRunReusableExperience({
-        runId,
-        taskClass: currentTaskClass,
-        threadTitle: thread?.title,
-        threadCwd: thread?.cwd || workspaceRoot,
-        actions: result?.actions,
-        events: runEvents,
-        verificationChecks: verification?.checks,
-        terminalEventId: event.eventId
-      }), { existingKeys, verified });
-    };
-    const verified = status === 'SUCCEEDED' && verification?.status === 'PASS';
-    let lesson;
-    if (event?.eventId && (verified || status === 'FAILED')) {
-      try {
-        lesson = await lessonForFinishedRun(verified);
-      } catch (error) {
-        failures.push({ operation: 'extract', errorCode: String(error instanceof Error ? error.message : error).slice(0, 120) });
-      }
-    }
-    // Context finalization is itself an agent decision: whether the verified
-    // outcome justifies a durable, review-gated memory proposal. Evidence is
-    // limited to durable event references; prompt and model text never enter.
-    if (event?.eventId) {
-      try {
-        const consolidationEvidence = await collectDecisionEvidence({ limit: 4 });
-        const proposalJustified = verified || Boolean(lesson);
-        const recalledMemories = Array.isArray(contextRecall.items) ? contextRecall.items : [];
-        const consolidationMemories = (await locateMemories(memoryJournal.list()))
-          .filter((item) => String(item.scope).toLowerCase() === 'workspace'
-            && String(item.kind).toUpperCase() === 'TASK_OUTCOME'
-            && ['PROPOSED', 'VERIFIED', 'ACTIVE'].includes(String(item.status).toUpperCase())
-            && memoryWorkspaceKey(item.workspacePath) === memoryWorkspaceKey(thread.cwd || workspaceRoot));
-        const proposedSourceDigest = sha256Digest(JSON.stringify([event.eventId]));
-        const conflictMemories = [...new Map([...recalledMemories, ...consolidationMemories]
-          .filter((item) => String(item.scope).toLowerCase() === 'workspace'
-            && String(item.kind).toUpperCase() === 'TASK_OUTCOME')
-          .map((item) => [item.memoryId, item])).values()];
-        const supersessionCandidates = conflictMemories.filter((item) => item.sourceDigest !== proposedSourceDigest);
-        const consolidationDecision = await recordDecision({
-          stepId: 'memory-consolidation',
-          role: 'MemoryConsolidator',
-          roleContextId: `memory-consolidator-${runId}`,
-          decisionType: 'CONSOLIDATE_MEMORY',
-          summary: proposalJustified
-            ? 'Propose a durable memory from the recorded outcome evidence.'
-            : 'No new reusable lesson was found for this outcome.',
-          actionKind: 'MEMORY_PROPOSAL',
-          evidenceRefs: consolidationEvidence,
-          options: [
-            {
-              optionId: 'memory-proposal-create',
-              actionKind: 'MEMORY_PROPOSAL',
-              summary: 'Create a memory proposal from source events.',
-              requiredCapabilityIds: [],
-              evidenceRefs: consolidationEvidence.map((ref) => ref.evidenceId).slice(0, 8),
-              riskCodes: [],
-              rejectionReasonCodes: proposalJustified ? [] : ['OUTCOME_NOT_VERIFIED_SUCCESS']
-            },
-            {
-              optionId: 'memory-proposal-skip',
-              actionKind: 'MEMORY_PROPOSAL',
-              summary: 'Skip the memory proposal when no new lesson is supported.',
-              requiredCapabilityIds: [],
-              evidenceRefs: consolidationEvidence.map((ref) => ref.evidenceId).slice(0, 8),
-              riskCodes: ['UNVERIFIED_OUTCOME'],
-              rejectionReasonCodes: proposalJustified ? ['SOURCE_BACKED_PROPOSAL'] : []
-            },
-            ...(conflictMemories.length ? [{
-              optionId: 'memory-proposal-supersede',
-              actionKind: 'MEMORY_PROPOSAL',
-              summary: `Supersede or merge ${conflictMemories.length} existing TASK_OUTCOME memory record(s).`,
-              requiredCapabilityIds: [],
-              evidenceRefs: consolidationEvidence.map((ref) => ref.evidenceId).slice(0, 8),
-              riskCodes: ['MEMORY_CONFLICT'],
-              rejectionReasonCodes: ['REVIEW_GATED_PROPOSAL_REQUIRED']
-            }] : [])
-          ],
-          selectedOptionId: proposalJustified ? 'memory-proposal-create' : 'memory-proposal-skip',
-          reasonCodes: proposalJustified
-            ? [verified ? 'VERIFIED_OUTCOME' : 'OBSERVED_FAILURE', 'REVIEW_GATED_PROPOSAL']
-            : ['OUTCOME_NOT_VERIFIED_SUCCESS'],
-          uncertaintyCodes: [
-            ...(conflictMemories.length ? ['MEMORY_POTENTIAL_CONFLICT'] : []),
-            ...(supersessionCandidates.length ? ['MEMORY_SUPERSESSION_CANDIDATE'] : [])
-          ],
-          operationId: `memory-consolidation-${runId}`
-        });
-        // The failure path links every recorded decision to the failed outcome
-        // after finalizeContext returns, so only the success path links here.
-        // Linking twice would make the learning export see more outcomes than
-        // decisions and fail closed.
-        if (status === 'SUCCEEDED' && decisionTrace.listOutcomes(consolidationDecision.decisionId).length === 0) {
-          await decisionTrace.linkOutcome(consolidationDecision.decisionId, {
-            status: status === 'SUCCEEDED' ? 'SUCCEEDED' : 'FAILED',
-            sourceType: 'coordinator',
-            sourceId: `coordinator-${runId}`,
-            executionEventIds: [event.eventId],
-            verifierReportIds: finalVerificationEventId ? [finalVerificationEventId] : [],
-            observedEffects: [],
-            safetyOutcomeCodes: proposalJustified ? ['NO_EXTERNAL_EFFECT'] : ['TASK_FAILED']
-          });
-        }
-      } catch (error) {
-        failures.push({ operation: 'decision', errorCode: String(error instanceof Error ? error.message : error).slice(0, 120) });
-      }
-    }
-    if (status === 'SUCCEEDED' && verification?.status === 'PASS' && event?.eventId) {
-      try {
-        const taskClass = String(currentTaskClass ?? 'unknown').replace(/[\u0000-\u001f\u007f\r\n]+/gu, ' ').trim().slice(0, 80) || 'unknown';
-        const outputDigest = sha256Digest(result?.text ?? '');
-        const confidence = Number.isFinite(Number(verification.quality))
-          ? Math.max(0, Math.min(1, Number(verification.quality)))
-          : 0.5;
-        const response = await contextPort.record(lesson
-          ? {
-              runId,
-              statement: lesson.statement,
-              sourceEventIds: lesson.sourceEventIds?.length ? lesson.sourceEventIds : [event.eventId],
-              scope: lesson.scope ?? 'workspace',
-              workspacePath: lesson.workspacePath,
-              kind: lesson.kind ?? 'PROJECT',
-              ...(lesson.key ? { key: lesson.key } : {}),
-              confidence: Math.max(confidence, lesson.confidence ?? confidence)
-            }
-          : {
-              runId,
-              statement: `Verified task outcome: class=${taskClass}; verifier=PASS; outputDigest=${outputDigest}`,
-              sourceEventIds: [event.eventId],
-              scope: 'workspace',
-              kind: 'TASK_OUTCOME',
-              workspacePath: thread.cwd || workspaceRoot,
-              confidence
-            });
-        recordedMemory = response?.memory;
-      } catch (error) {
-        failures.push({ operation: 'record', errorCode: String(error instanceof Error ? error.message : error).slice(0, 120) });
-      }
-    } else if (lesson) {
-      // A failed task may have an actionable diagnostic backed by tool evidence.
-      try {
-        const response = await contextPort.record(lesson);
-        recordedMemory = response?.memory;
-      } catch (error) {
-        failures.push({ operation: 'record', errorCode: String(error instanceof Error ? error.message : error).slice(0, 120) });
-      }
-    }
-    const commitIds = [...new Set([
-      ...recalledMemoryIds,
-      ...(recordedMemory?.memoryId ? [recordedMemory.memoryId] : [])
-    ])];
-    try {
-      const response = await contextPort.commit({ runId, memoryIds: commitIds });
-      committed = {
-        memoryIds: Array.isArray(response?.memoryIds) ? response.memoryIds : [],
-        count: Number.isInteger(response?.count) ? response.count : 0
-      };
-    } catch (error) {
-      failures.push({ operation: 'commit', errorCode: String(error instanceof Error ? error.message : error).slice(0, 120) });
-    }
-    contextFinalization = {
-      provider: contextRecall.provider ?? 'memory-journal',
-      status: failures.length || contextRecallError ? 'DEGRADED' : 'COMMITTED',
-      recalledCount: recalledMemoryIds.length,
-      usedCount: used.length,
-      recordedCount: recordedMemory ? 1 : 0,
-      committedCount: committed.count,
-      ...(contextRecallError ? { recallError: String(contextRecallError).slice(0, 120) } : {}),
-      ...(failures.length ? { failures } : {})
-    };
-    return contextFinalization;
-  };
+  const {
+    recordTaskOutcome,
+    recordObjectiveFeedback,
+    finalizeContext
+  } = createTaskContextFinalizer({
+    runId,
+    getWorkspaceRoot: () => workspaceRoot,
+    getThread: () => thread,
+    getCurrentTaskClass: () => currentTaskClass,
+    getCurrentModelIdentity: () => currentModelIdentity,
+    getFinalVerificationEventId: () => finalVerificationEventId,
+    getEvolutionEvaluator: () => evolutionEvaluator,
+    setEvolutionEvaluationError: (value) => { evolutionEvaluationError = value; },
+    evolutionMonitoring,
+    feedbackRegistry,
+    contextPort,
+    memoryJournal,
+    locateMemories,
+    trajectory,
+    decisionTrace,
+    recordDecision,
+    collectDecisionEvidence,
+    contextRecall,
+    recalledMemoryIds,
+    getContextRecallError: () => contextRecallError,
+    getHistoryContext: () => historyContext,
+    emitEvent
+  });
   const preparationPlan = () => [{
     id: 'classify',
     status: 'RUNNING',
@@ -1575,7 +978,7 @@ export async function runTask() {
   if (requestedExecutorModel && !requestedExecutorRecord && requestedExecutorModel !== baseModelConfig.model) {
     throw new Error('MODEL_RESOLUTION_BLOCKED:UNKNOWN_EXECUTOR_MODEL');
   }
-  const modelConfig = requestedExecutorRecord
+  modelConfig = requestedExecutorRecord
     ? {
         ...baseModelConfig,
         provider: requestedExecutorRecord.provider ?? baseModelConfig.provider,
@@ -1697,673 +1100,78 @@ export async function runTask() {
     pluginGovernanceStore,
     pluginRoot
   ].filter((value) => typeof value === 'string' && value.trim());
-  const workspaceExcludedPaths = [...runtimeStorePaths, ...runtimeStorePaths.map((value) => `${value}.lock`)];
-  const [{ Context }, { createEvolutionRegistryPlugin }, { createModelPlugins }, { taskRunnerPlugin }, { executorPlugin, executorToolsPlugin }, { ReadonlyWorkspace, readonlyWorkspacePlugin }, { createToolRegistry, registerReadonlyWorkspaceTools, toolRegistryPlugin }] = await Promise.all([
-    import('@deepseek-ai/cordis'),
-    import('../plugins/evolution-registry.mjs'),
-    import('../plugins/model-deepseek.mjs'),
-    import('../plugins/task-runner.mjs'),
-    import('../plugins/executor.mjs'),
-    import('../plugins/workspace-readonly.mjs'),
-    import('../tool-registry.mjs')
-  ]);
-  root = new Context();
-  // Host-owned FULL_ACCESS authority: re-read on every request. Protected
-  // host state stays denied even while the grant is enabled.
-  const getAccessMode = () => readAccessMode();
-  const runtimeInstallDir = (() => {
-    try {
-      const dir = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-      const rel = relative(resolve(requestedWorkspace), dir);
-      return rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel) ? dir : undefined;
-    } catch { return undefined; }
-  })();
-  const platformProtectedRoots = (env) => {
-    const roots = [];
-    try {
-      const paths = createPlatformPaths(env);
-      roots.push(paths.dataDir(), paths.stateDir(), paths.cacheDir());
-    } catch { /* paths must never break startup */ }
-    const local = env.LOCALAPPDATA ?? env.APPDATA;
-    if (local) roots.push(resolve(local, 'dda', 'desktop-builds'));
-    return roots;
-  };
-  const hostConfigDir = computerAccessInternals.configDir(process.env);
-  const hostReadProtectedPaths = [
-    ...(hostConfigDir ? [
-      join(hostConfigDir, 'computer-access.json'),
-      join(hostConfigDir, 'model-config.json'),
-      join(hostConfigDir, 'mcp.json'),
-      join(hostConfigDir, 'secrets.json'),
-      join(hostConfigDir, 'provider-secrets.json'),
-      join(hostConfigDir, 'journal'),
-      join(hostConfigDir, 'plugins')
-    ] : []),
-    ...runtimeStorePaths,
-    ...runtimeStorePaths.flatMap((value) => [`${value}-wal`, `${value}-shm`, `${value}.lock`])
-  ].filter((value) => typeof value === 'string' && value.trim());
-  const hostProtectedPaths = [
-    ...(hostConfigDir ? [hostConfigDir] : []),
-    ...hostReadProtectedPaths,
-    ...(runtimeInstallDir ? [runtimeInstallDir] : []),
-    ...platformProtectedRoots(process.env)
-  ].filter((value) => typeof value === 'string' && value.trim());
-  const workspace = new ReadonlyWorkspace(workspaceRoot, {
-    excludedPaths: workspaceExcludedPaths,
-    getAccessMode,
-    protectedPaths: hostReadProtectedPaths
-  });
-  const monitor = new RuntimeSafetyMonitor({
-    workspaceRoot,
-    releaseChannel,
-    getAccessMode,
-    protectedPaths: hostProtectedPaths,
-    ...(approvedNetworkTargets.length ? { networkTargets: approvedNetworkTargets } : {}),
-    ...executionOptions(mode)
-  });
-  const onSelfTerminationRequested = (request) => {
-    hostRunState.taskSelfTerminationRequest ??= {
-      pid: request.pid,
-      force: request.force === true,
-      owner: request.owner === 'desktop' ? 'desktop' : 'runtime',
-      action: request.action,
-      command: request.command,
-      args: Array.isArray(request.args) ? [...request.args] : [],
-      requestedAtMs: Date.now()
-    };
-  };
-  const executor = createPlatformExecutor({ monitor, onSelfTerminationRequested });
-  const snapshot = deferredWorkspace
-    ? { granted: false, deferred: true, entries: [], sections: [], snapshotDigest: sha256Digest('workspace-unopened:' + runId) }
-    : {};
-  let workspacePreparation;
-  const snapshotOptions = { includeFileContents: !(requiresWorkspaceMutation || requestsRepair(prompt)) };
-  const publishWorkspaceSnapshot = async () => {
-    const { granted, rootLabel, snapshotDigest, entries } = snapshot;
-    emitEvent('workspace.snapshot', { granted, rootLabel, snapshotDigest, entryCount: entries.length });
-    await trajectory.append({ runId, kind: 'WorkspaceSnapshotCreated', payload: { granted, snapshotDigest, entryCount: entries.length } });
-  };
-  const ensureProjectWorkspace = () => {
-    if (!deferredWorkspace) return;
-    if (!workspacePreparation) workspacePreparation = (async () => {
-      setRuntimePhase('WORKSPACE_PREPARATION');
-      const readOnlyClaim = !requiresWorkspaceMutation && !requiresBuildTestExecution && !requestsRepair(prompt);
-      const primaryGitClaim = /(?:^|\s)git\s+(?:add|commit|push|status|diff|stash|tag|branch)\b|提交(?:并推送|代码|改动)|推送代码|commit\s+(?:and\s+)?push/iu.test(prompt);
-      const claimed = await claimDesktopWorkspace(approvalInterface, emitEvent, taskAbortController.signal, {
-        preferPrimary: readOnlyClaim || primaryGitClaim,
-        readOnly: readOnlyClaim
-      });
-      const path = canonicalWorkspacePath(claimed.path);
-      const claimedWorktree = claimed.worktree;
-      taskAbortController.signal.throwIfAborted();
-      if (thread.cwd && !sameThreadWorkspace(thread.cwd, path)) throw new Error('THREAD_WORKSPACE_MISMATCH');
-      if (!thread.cwd) thread = await threads.bindWorkspace(thread.id, threadHomeForWorkspace(path));
-      workspace.bindWorkspace(path);
-      monitor.bindWorkspace(path);
-      workspaceRoot = path;
-      await startGitAudit();
-      setRuntimePhase('WORKSPACE_SNAPSHOT');
-      Object.assign(snapshot, await workspace.snapshot(snapshotOptions), {
-        deferred: false,
-        ...(claimedWorktree ? { worktree: claimedWorktree } : {})
-      });
-      activeSnapshotDigest = snapshot.snapshotDigest;
-      await publishWorkspaceSnapshot();
-    })();
-    return workspacePreparation;
-  };
-  const networkAdapter = new RestrictedNetworkAdapter({ monitor });
   const leaseTtlRaw = arg('--lease-ttl-ms', process.env.DDA_LEASE_TTL_MS);
   const leaseTtlMs = leaseTtlRaw === undefined ? undefined : Number(leaseTtlRaw);
   if (leaseTtlRaw !== undefined && (!Number.isInteger(leaseTtlMs) || leaseTtlMs < 1)) throw new Error('LEASE_TTL_INVALID');
-  const leaseProvider = createExplicitLeaseProvider({
-    monitor,
-    capabilities: approvedCapabilities,
-    commands: approvedCommands,
-    ...(approvedNetworkTargets.length ? { networkTargets: approvedNetworkTargets } : {}),
-    ...(leaseTtlMs === undefined ? {} : { ttlMs: leaseTtlMs }),
+  const wired = await wireTaskWorkspaceAndPlugins({
+    runId,
+    prompt,
+    mode,
+    releaseChannel,
+    requestedWorkspace,
+    deferredWorkspace,
+    getWorkspaceRoot: () => workspaceRoot,
+    setWorkspaceRoot: (value) => { workspaceRoot = value; },
+    getThread: () => thread,
+    setThread: (value) => { thread = value; },
+    threads,
+    getActiveSnapshotDigest: () => activeSnapshotDigest,
+    setActiveSnapshotDigest: (value) => { activeSnapshotDigest = value; },
+    getCurrentModelIdentity: () => currentModelIdentity,
+    setCurrentModelIdentity: (value) => { currentModelIdentity = value; },
+    runtimeStorePaths,
+    approvedCapabilities,
+    approvedCommands,
+    approvedNetworkTargets,
+    requiresWorkspaceMutation,
+    requiresBuildTestExecution,
+    mcpConfigPath,
+    leaseTtlMs,
     requestApproval,
     gateDecisionFor,
-    getWorkspaceAccessMode: () => readAccessMode(),
-    onLeaseIssued: async ({ capability, request, lease }) => {
-      const context = approvalContexts.get(executionDigest({ capability, request }));
-      if (!context?.intent) return;
-      await executionState.transition(context.intent.recordId, 'EXECUTING');
-      const persistedLease = await executionState.createLease({
-        runId,
-        intentId: context.intent.recordId,
-        approvalId: context.approval?.recordId,
-        capability,
-        request,
-        commands: lease.commands,
-        expiresAt: lease.expiresAt,
-        requestDigest: context.intent.requestDigest,
-        snapshotDigest: activeSnapshotDigest,
-        scope: context.scopeSnapshot,
-        bindingSnapshot: currentModelIdentity ? [currentModelIdentity] : [],
-        capabilitySnapshot: context.capabilitySnapshot,
-        releaseChannel,
-        executorIdentity: executorDescriptor().id,
-        operationId: context.intent.operationId,
-        policyVersion: 'runtime-safety-1'
-      });
-      // Register the durable lease before audit/event follow-ups so any
-      // later failure can revoke the persisted lease through cleanup.
-      context.leaseRecordId = persistedLease.recordId;
-      await executionState.transition(persistedLease.recordId, 'ACTIVE');
-      await appendGitAuditCheckpoint('ACTION_AUTHORIZED', {
-        operationId: context.intent.operationId,
-        intentId: context.intent.recordId,
-        approvalId: context.approval?.recordId,
-        leaseId: persistedLease.recordId
-      }, { capability, scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest });
-      await appendActionEvent('ActionAuthorized', {
-        operationId: context.intent.operationId,
-        intentId: context.intent.recordId,
-        approvalId: context.approval?.recordId,
-        leaseId: persistedLease.recordId,
-        capability,
-        scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest
-      });
-      emitEvent('lease.issued', {
-        leaseId: persistedLease.recordId,
-        intentId: context.intent.recordId,
-        capability,
-        expiresAt: lease.expiresAt,
-        snapshotDigest: activeSnapshotDigest,
-        policyVersion: 'runtime-safety-1'
-      });
-    }
+    approvalContexts,
+    approvalInterface,
+    clarificationSession,
+    executionState,
+    concurrentGitLedger,
+    trajectory,
+    appendGitAuditCheckpoint,
+    appendActionEvent,
+    startGitAudit,
+    emitEvent,
+    setRuntimePhase,
+    taskAbortController,
+    modelConfig,
+    defaultModelId,
+    evolutionStore,
+    evolutionEvaluationStore,
+    evolutionVerificationToken,
+    pluginGovernanceStore,
+    pluginRoot,
+    logger
   });
-  const toolRegistry = createToolRegistry({
-    allowSideEffects: true,
-    strictInvocationPersistence: true,
-    maxOutputBytes: MAX_BOUNDED_OUTPUT,
-    maxOutputChars: MAX_BOUNDED_OUTPUT,
-    onInvocation: (summary) => trajectory.append({
-      runId,
-      kind: 'ToolInvocationCompleted',
-      payload: summary,
-      sensitivity: 'SECURITY_AUDIT'
-    })
-  });
-  registerReadonlyWorkspaceTools(toolRegistry, workspace);
-  if (approvalInterface) registerUserClarificationTool(toolRegistry, clarificationSession);
-  // Phase-1 resident kernel (default OFF, Linux-only). When enabled and the
-  // sandbox is available, the kernel ops become the primary model tool surface;
-  // the discrete read-only workspace tools above stay registered as a fallback.
-  // The kernel is read-only in Phase-1 and refuses every side-effect request.
-  mcpHost = createMcpReadOnlyHost({ config: await loadMcpConfig(mcpConfigPath) });
-  await mcpHost.connectAndRegister(toolRegistry);
-  if (approvedNetworkTargets.length > 0) {
-    playwrightHost = createPlaywrightWorkerHost({ targets: approvedNetworkTargets });
-    registerPlaywrightTools(toolRegistry, playwrightHost, {
-      leaseProvider,
-      monitor,
-      runId,
-      targets: approvedNetworkTargets
-    });
-  }
-  const plugins = [
-    readonlyWorkspacePlugin(workspace),
-    toolRegistryPlugin(toolRegistry),
-    executorPlugin(executor, executorDescriptor().pluginId),
-    executorToolsPlugin({
-      leaseProvider,
-      workspace,
-      includeReadOnlyPatchTools: true,
-      webLookupCache: new Map(),
-      // Keep the network tool out of the model-facing surface until the host
-      // has supplied at least one explicit target. The adapter still enforces
-      // the same allowlist at execution time, but hiding the tool avoids
-      // exposing a capability that is guaranteed to fail closed.
-      ...(approvedNetworkTargets.length > 0 ? {
-        networkAdapter,
-        ...(playwrightHost ? { browserFallback: ({ url, timeoutMs, maxChars }) => playwrightHost.open({ runId, url, timeoutMs, maxChars }) } : {})
-      } : {}),
-      onLeaseStarted: async (event) => {
-        const context = approvalContexts.get(executionDigest({ capability: event.capability, request: event.request }));
-        if (!context?.leaseRecordId || !context.intent) throw new Error('EXECUTION_LEASE_CONTEXT_MISSING');
-        await executionState.claimLease(context.leaseRecordId, {
-          requestDigest: context.intent.requestDigest,
-          operationId: context.intent.operationId
-        });
-        const leaseStartedAtMs = Date.now();
-        const leasedAudit = await appendGitAuditCheckpoint('ACTION_LEASED', {
-          operationId: context.intent.operationId,
-          intentId: context.intent.recordId,
-          leaseId: context.leaseRecordId
-        }, { capability: event.capability, scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest });
-        context.preExecutionObservation = leasedAudit.checkpoint?.observation ?? leasedAudit.event?.payload?.observation;
-        context.preExecutionStartedAtMs = Number.isFinite(context.preExecutionObservation?.observedAtMs)
-          ? Math.min(leaseStartedAtMs, context.preExecutionObservation.observedAtMs)
-          : leaseStartedAtMs;
-        if (context.scopeSnapshot?.allowedPathScope === 'WORKSPACE_GIT' && context.preExecutionObservation?.available === true) {
-          await concurrentGitLedger.recordStarted({
-            leaseId: context.leaseRecordId,
-            runId,
-            operationId: context.intent.operationId,
-            beforeObservation: context.preExecutionObservation,
-            startedAtMs: context.preExecutionStartedAtMs
-          }).catch(() => {});
-        }
-        await appendActionEvent('ActionLeased', {
-          operationId: context.intent.operationId,
-          intentId: context.intent.recordId,
-          leaseId: context.leaseRecordId,
-          capability: event.capability,
-          scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest
-        });
-        emitEvent('lease.claimed', {
-          leaseId: context.leaseRecordId,
-          intentId: context.intent.recordId,
-          operationId: context.intent.operationId,
-          capability: event.capability
-        });
-      },
-      onLeaseConsumed: async (event) => {
-        const contextKey = executionDigest({ capability: event.capability, request: event.request });
-        const context = approvalContexts.get(contextKey);
-        if (!context?.leaseRecordId) return;
-        const ok = event.result?.ok === true;
-        const executedAudit = await appendGitAuditCheckpoint(ok ? 'ACTION_EXECUTED' : 'ACTION_FAILED', {
-          operationId: context.intent.operationId,
-          intentId: context.intent.recordId,
-          leaseId: context.leaseRecordId
-        }, { capability: event.capability, ok, scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest });
-        const postObservation = executedAudit.checkpoint?.observation ?? executedAudit.event?.payload?.observation;
-        const postExecutionCompletedAtMs = Date.now();
-        let observed = compareGitObservations(
-          context.preExecutionObservation,
-          postObservation,
-          context.scopeSnapshot
-        );
-        if (context.scopeSnapshot?.allowedPathScope === 'WORKSPACE_GIT') {
-          if (observed.ok) {
-            await concurrentGitLedger.recordCompleted({
-              leaseId: context.leaseRecordId,
-              runId,
-              operationId: context.intent.operationId,
-              beforeObservation: context.preExecutionObservation,
-              afterObservation: postObservation,
-              startedAtMs: context.preExecutionStartedAtMs,
-              completedAtMs: postExecutionCompletedAtMs,
-              securityMetadataChanged: observed.securityMetadataChanged,
-              criticalGitDrift: false
-            }).catch(() => {});
-          } else {
-            await concurrentGitLedger.recordFailed({
-              leaseId: context.leaseRecordId,
-              runId,
-              operationId: context.intent.operationId,
-              beforeObservation: context.preExecutionObservation,
-              startedAtMs: context.preExecutionStartedAtMs,
-              completedAtMs: postExecutionCompletedAtMs
-            }).catch(() => {});
-          }
-        } else if (
-          !observed.ok
-          && observed.metadataChanged
-          && !observed.securityMetadataChanged
-          && observed.outOfScopePathDigests.length === 0
-          && context.preExecutionObservation?.available === true
-          && postObservation?.available === true
-          && context.preExecutionObservation.repositoryRootDigest
-          && context.preExecutionObservation.repositoryRootDigest === postObservation.repositoryRootDigest
-          && context.preExecutionObservation.metadataLinkDetected === postObservation.metadataLinkDetected
-        ) {
-          const windowStartMs = Number.isFinite(context.preExecutionStartedAtMs)
-            ? context.preExecutionStartedAtMs
-            : (Number.isFinite(context.preExecutionObservation?.observedAtMs) ? context.preExecutionObservation.observedAtMs : postExecutionCompletedAtMs);
-          const windowEndMs = Math.max(
-            postExecutionCompletedAtMs,
-            Number.isFinite(postObservation?.observedAtMs) ? postObservation.observedAtMs : postExecutionCompletedAtMs
-          );
-          const attributed = await concurrentGitLedger.resolveAttribution({
-            repositoryRootDigest: context.preExecutionObservation.repositoryRootDigest,
-            excludeRunId: runId,
-            windowStartMs,
-            windowEndMs,
-            evaluate: (concurrentGitMutations) => compareGitObservations(
-              context.preExecutionObservation,
-              postObservation,
-              context.scopeSnapshot,
-              { concurrentGitMutations, windowStartMs, windowEndMs }
-            )
-          }).catch(() => null);
-          if (attributed) observed = attributed;
-        }
-        if (observed.auditDegraded) {
-          await appendGitAuditCheckpoint('ACTION_OBSERVATION_DEGRADED', {
-            operationId: context.intent.operationId,
-            intentId: context.intent.recordId,
-            leaseId: context.leaseRecordId
-          }, {
-            capability: event.capability,
-            scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest,
-            auditStatus: 'AUDIT_DEGRADED',
-            scopeResult: observed
-          });
-        }
-        if (!observed.ok) {
-          await appendActionEvent('ActionFailed', {
-            operationId: context.intent.operationId,
-            intentId: context.intent.recordId,
-            leaseId: context.leaseRecordId,
-            capability: event.capability,
-            errorCode: 'SCOPE_VIOLATION',
-            scopeResultDigest: sha256Digest(JSON.stringify(observed))
-          });
-          await executionState.revokeLease(context.leaseRecordId, 'SCOPE_VIOLATION');
-          await executionState.transition(context.intent.recordId, 'FAILED', { reason: 'SCOPE_VIOLATION' });
-          await appendGitAuditCheckpoint('SCOPE_VIOLATION', {
-            operationId: context.intent.operationId,
-            intentId: context.intent.recordId,
-            leaseId: context.leaseRecordId
-          }, {
-            capability: event.capability,
-            scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest,
-            auditStatus: 'SCOPE_VIOLATION',
-            scopeResult: observed
-          });
-          const scopeErr = new Error('SCOPE_VIOLATION');
-          scopeErr.code = 'SCOPE_VIOLATION';
-          throw scopeErr;
-        }
-        const outcomeDigest = sha256Digest(JSON.stringify(event.result ?? {}));
-        await appendActionEvent(ok ? 'ActionExecuted' : 'ActionFailed', {
-          operationId: context.intent.operationId,
-          intentId: context.intent.recordId,
-          leaseId: context.leaseRecordId,
-          capability: event.capability,
-          ok,
-          outcomeDigest,
-          ...(observed.concurrentGitMutationAttributed === true ? {
-            concurrentGitMutationAttributed: true,
-            attributedLeaseIds: observed.attributedLeaseIds
-          } : {}),
-          ...(event.result?.timedOut === true ? { timedOut: true } : {}),
-          ...(event.result?.aborted === true ? { aborted: true } : {}),
-          ...(Number.isInteger(event.result?.timeoutMs) && event.result.timeoutMs >= 0 && event.result.timeoutMs <= MAX_PROCESS_TIMEOUT_MS ? { timeoutMs: event.result.timeoutMs } : {}),
-          ...(Number.isInteger(event.result?.exitCode) ? { exitCode: event.result.exitCode } : {}),
-          ...(Number.isInteger(event.result?.processDurationMs) && event.result.processDurationMs >= 0 ? { processDurationMs: event.result.processDurationMs } : {})
-        });
-        const outcomeReason = ok
-          ? 'EXECUTION_SUCCEEDED'
-          : event.result?.timedOut === true
-            ? 'EXECUTION_TIMED_OUT'
-            : event.result?.aborted === true
-              ? 'EXECUTION_ABORTED'
-              : 'EXECUTOR_RESULT_FAILED';
-        await executionState.completeLease(context.leaseRecordId, {
-          ok,
-          outcomeDigest,
-          reason: outcomeReason,
-          ...(ok ? {} : { errorCode: outcomeReason })
-        });
-        await executionState.transition(context.intent.recordId, ok ? 'COMPLETED' : 'FAILED', { reason: outcomeReason });
-        approvalContexts.delete(contextKey);
-        emitEvent('lease.consumed', { leaseId: context.leaseRecordId, intentId: context.intent.recordId, capability: event.capability, ok });
-      },
-      onLeaseFailed: async (event) => {
-        const contextKey = executionDigest({ capability: event.capability, request: event.request });
-        const context = approvalContexts.get(contextKey);
-        if (!context) return;
-        if (context.scopeSnapshot?.allowedPathScope === 'WORKSPACE_GIT' && context.leaseRecordId) {
-          await concurrentGitLedger.recordFailed({
-            leaseId: context.leaseRecordId,
-            runId,
-            operationId: context.intent?.operationId,
-            beforeObservation: context.preExecutionObservation,
-            startedAtMs: context.preExecutionStartedAtMs,
-            completedAtMs: Date.now()
-          }).catch(() => {});
-        }
-        const message = event.error instanceof Error ? event.error.message : String(event.error ?? 'LEASE_EXECUTION_FAILED');
-        // Scope violations are revoked and audited before the throw. Without a
-        // crash journal the block above does not run, and this failure must
-        // still not be rewritten as an uncertain lease outcome.
-        if (isClassifiedLeaseFailure(errCode)) {
-          approvalContexts.delete(contextKey);
-          return;
-        }
-        if (context.leaseRecordId) {
-          await executionState.revokeLease(context.leaseRecordId, 'EXECUTION_OUTCOME_UNCERTAIN').catch(() => {});
-        }
-        if (context.intent?.recordId) {
-          const intent = executionState.get(context.intent.recordId);
-          if (intent && ['PROPOSED', 'SAFETY_EVALUATING', 'WAITING_APPROVAL', 'APPROVED', 'EXECUTING'].includes(intent.state)) {
-            const next = intent.state === 'EXECUTING' ? 'FAILED' : 'REJECTED';
-            await executionState.transition(context.intent.recordId, next, { reason: 'EXECUTION_OUTCOME_UNCERTAIN' }).catch(() => {});
-          }
-        }
-        const payload = {
-          ...(context.leaseRecordId ? { leaseId: context.leaseRecordId } : {}),
-          ...(context.intent?.recordId ? { intentId: context.intent.recordId } : {}),
-          capability: event.capability,
-          errorCode: trajectoryErrorPayload(new Error(message)).code
-        };
-        emitEvent('lease.failed', payload);
-        await trajectory.append({
-          runId,
-          kind: 'LeaseExecutionFailed',
-          payload,
-          sensitivity: 'SECURITY_AUDIT'
-        }).catch(() => {});
-        await appendActionEvent('ActionFailed', {
-          ...payload,
-          operationId: context.intent?.operationId,
-          outcomeDigest: sha256Digest(JSON.stringify(payload))
-        }).catch(() => {});
-        await appendGitAuditCheckpoint('ACTION_FAILED', {
-          operationId: context.intent?.operationId,
-          intentId: context.intent?.recordId,
-          leaseId: context.leaseRecordId
-        }, { capability: event.capability, errorCode: payload.errorCode }).catch(() => {});
-        // Failure reporting is advisory; never retain a stale approval context
-        // when a reporting sink itself is unavailable.
-        approvalContexts.delete(contextKey);
-      }
-    }),
-    createEvolutionRegistryPlugin({ storagePath: evolutionStore, eventStore: trajectory.harnessEventStore }),
-    ...createModelPlugins(modelConfig),
-    taskRunnerPlugin
-  ];
-  for (const plugin of plugins) await root.plugin(plugin);
-  try {
-    const evolutionControl = new EvolutionControlStore({ eventStore: trajectory.harnessEventStore });
-    await evolutionControl.load();
-    evolutionEvaluator = createEvolutionEvaluator({
-      registry: root.evolutionRegistry,
-      storagePath: evolutionEvaluationStore,
-      eventStore: trajectory.harnessEventStore,
-      verificationToken: evolutionVerificationToken,
-      control: evolutionControl
-    });
-    await evolutionEvaluator.load();
-  } catch (error) {
-    // Evaluation data is advisory and must not make an otherwise safe task
-    // unavailable. Keep the error visible in the run summary for repair.
-    evolutionEvaluationError = String(error instanceof Error ? error.message : error).slice(0, 120);
-    evolutionEvaluator = undefined;
-  }
-  // Dynamic contributions are loaded only after the host-owned safety and
-  // model ports exist. A broken contribution is quarantined independently so
-  // it cannot prevent the built-in task runner from starting.
-  pluginGovernance = createPluginGovernance({
-    storagePath: pluginGovernanceStore,
-    eventStore: trajectory.harnessEventStore,
-    requireEvaluation: true,
-    evaluationVerifier: ({ plugin, evidence }) => evolutionEvaluator?.verifyPluginPromotion({
-      ...evidence,
-      pluginId: plugin.pluginId,
-      packageDigest: plugin.packageDigest
-    }) === true
-  });
-  await pluginGovernance.load();
-  const dynamicRecords = pluginGovernance.list();
-  const builtinPluginIds = manifests().map((manifest) => manifest.id);
-  if (dynamicRecords.length > 0 && !pluginRoot) {
-    dynamicPluginResults = [];
-    for (const record of dynamicRecords.filter((candidate) => candidate.state === 'ACTIVE')) {
-      const result = {
-        pluginId: record.pluginId,
-        version: record.version,
-        state: 'QUARANTINED',
-        errorCode: 'PLUGIN_ROOT_REQUIRED'
-      };
-      try {
-        await (pluginGovernance.hasDurableSink ? pluginGovernance.transitionDurably(record.pluginId, 'QUARANTINED', {
-          reason: result.errorCode,
-          runId
-        }) : pluginGovernance.transition(record.pluginId, 'QUARANTINED', {
-          reason: result.errorCode,
-          runId
-        }));
-      } catch {
-        // Preserve task availability if another process changed the record.
-      }
-      dynamicPluginResults.push(result);
-      const eventPayload = { ...result };
-      emitEvent('plugin.activation', eventPayload);
-      await trajectory.append({
-        runId,
-        kind: 'DynamicPluginActivation',
-        payload: eventPayload,
-        sensitivity: 'SECURITY_AUDIT'
-      }).catch(() => {});
-    }
-  } else if (pluginRoot) {
-    const dynamicRegistry = new PluginRegistry();
-    dynamicPluginLoader = createDynamicPluginLoader({
-      rootDir: pluginRoot,
-      governance: pluginGovernance,
-      registry: dynamicRegistry
-    });
-    for (const record of dynamicRecords.filter((candidate) => candidate.state === 'ACTIVE')) {
-      const result = {
-        pluginId: record.pluginId,
-        version: record.version,
-        state: 'ACTIVE'
-      };
-      let fiber;
-      try {
-        validatePluginManifest(record.manifest);
-        validatePluginDependencies(record.manifest, {
-          records: dynamicRecords,
-          builtinIds: builtinPluginIds
-        });
-        const plugin = await dynamicPluginLoader.load(record.pluginId);
-        validatePluginInject(record.manifest, plugin);
-        const contextGrant = pluginContextGrantSummary(record.manifest, plugin);
-        const guardedPlugin = (ctx, config) => {
-          const scopedContext = createCapabilityScopedPluginContext(ctx, record.manifest, plugin);
-          return typeof plugin === 'function'
-            ? plugin(scopedContext, config)
-            : plugin.apply(scopedContext, config);
-        };
-        Object.defineProperty(guardedPlugin, 'name', {
-          value: `dynamic:${record.pluginId}@${record.version}`,
-          configurable: true
-        });
-        if (plugin.inject !== undefined) {
-          Object.defineProperty(guardedPlugin, 'inject', {
-            value: plugin.inject,
-            configurable: true
-          });
-        }
-        fiber = root.plugin(guardedPlugin);
-        await fiber;
-        // FiberState.ACTIVE is 2 in Cordis' public lifecycle enum. A pending
-        // fiber means an undeclared/unavailable service dependency.
-        if (fiber.state !== 2) throw new Error('PLUGIN_DEPENDENCIES_UNAVAILABLE');
-        result.state = 'LOADED';
-        result.entryDigest = record.manifest?.entryDigest;
-        result.contextGrant = contextGrant;
-        const credential = record.transition?.metadata?.evaluation ?? record.transition?.metadata?.evaluationCredential;
-        const deploymentReport = evolutionEvaluator?.list().find((report) => report.reportId === credential?.reportId);
-        if (deploymentReport) result.proposalId = deploymentReport.proposalId;
-      } catch (error) {
-        await Promise.resolve(fiber?.dispose?.()).catch(() => {});
-        const message = error instanceof Error ? error.message : String(error);
-        const errorCode = /^[A-Z][A-Z0-9_]{1,96}/u.exec(message)?.[0] ?? 'PLUGIN_ACTIVATION_FAILED';
-        result.state = 'QUARANTINED';
-        result.errorCode = errorCode;
-        try {
-          await (pluginGovernance.hasDurableSink ? pluginGovernance.transitionDurably(record.pluginId, 'QUARANTINED', {
-            reason: errorCode,
-            runId,
-            entryDigest: record.manifest?.entryDigest
-          }) : pluginGovernance.transition(record.pluginId, 'QUARANTINED', {
-            reason: errorCode,
-            runId,
-            entryDigest: record.manifest?.entryDigest
-          }));
-          await pluginGovernance.flush();
-        } catch {
-          // A concurrent governance transition must not take down the task.
-        }
-      }
-      dynamicPluginResults.push(result);
-      const eventPayload = {
-        pluginId: result.pluginId,
-        version: result.version,
-        state: result.state,
-        ...(result.entryDigest ? { entryDigest: result.entryDigest } : {}),
-        ...(result.errorCode ? { errorCode: result.errorCode } : {}),
-        ...(result.reason ? { reason: result.reason } : {})
-      };
-      emitEvent('plugin.activation', eventPayload);
-      await trajectory.append({
-        runId,
-        kind: 'DynamicPluginActivation',
-        payload: eventPayload,
-        sensitivity: 'SECURITY_AUDIT'
-      }).catch(() => {});
-    }
-  }
-  await pluginGovernance.flush().catch(() => {});
-  const modelUsageScope = workspaceRoot || 'default-workspace';
-  const recordModelUsage = async (sample) => {
-    emitEvent('model.usage', {
-      inputTokens: sample.inputTokens,
-      outputTokens: sample.outputTokens,
-      cachedInputTokens: sample.cachedInputTokens,
-      cacheReported: sample.cacheReported === true,
-      latencyMs: sample.latencyMs,
-      ttftMs: sample.ttftMs,
-      systemChars: sample.systemChars,
-      toolsChars: sample.toolsChars,
-      messageChars: sample.messageChars,
-      status: sample.status,
-      role: sample.role,
-      ...(typeof sample.model === 'string' && sample.model ? { model: sample.model } : {}),
-      contextLimitTokens: resolveContextLimitTokens({
-        modelId: sample.model,
-        limits: modelConfig.modelContextLimits
-      }).tokens
-    });
-    await trajectory.append({
-      runId,
-      aggregateType: 'ModelUsage',
-      aggregateId: runId,
-      kind: 'ModelUsageRecorded',
-      payload: sample,
-      sensitivity: 'INTERNAL'
-    });
-  };
-  activeModelProvider = withCustomInstructions(withModelUsage(root.modelProvider, {
-    scope: modelUsageScope,
-    onUsage: recordModelUsage,
-    onRecordingError: (code) => logger.warn(`model usage telemetry gap | runId=${runId} | modelId=${defaultModelId} | code=${code}`)
-  }), modelConfig.customInstructions);
-  if (activeModelProvider?.model) {
-    currentModelIdentity = {
-      provider: activeModelProvider.provider,
-      protocol: activeModelProvider.protocol,
-      model: activeModelProvider.model
-    };
-  }
+  root = wired.root;
+  const {
+    getAccessMode,
+    workspace,
+    monitor,
+    executor,
+    snapshot,
+    snapshotOptions,
+    publishWorkspaceSnapshot,
+    ensureProjectWorkspace,
+    networkAdapter,
+    leaseProvider,
+    toolRegistry
+  } = wired;
+  mcpHost = wired.mcpHost;
+  playwrightHost = wired.playwrightHost;
+  evolutionEvaluator = wired.evolutionEvaluator;
+  evolutionEvaluationError = wired.evolutionEvaluationError;
+  pluginGovernance = wired.pluginGovernance;
+  dynamicPluginLoader = wired.dynamicPluginLoader;
+  dynamicPluginResults = wired.dynamicPluginResults;
+  activeModelProvider = wired.activeModelProvider;
   if (!deferredWorkspace) {
     setRuntimePhase('WORKSPACE_SNAPSHOT');
     Object.assign(snapshot, await workspace.snapshot(snapshotOptions));
@@ -2371,25 +1179,9 @@ export async function runTask() {
     // Manifest discovery and plan reconciliation both read project files here.
     await ensureProjectWorkspace();
   }
-    // A nested package must opt in explicitly. Multiple declarations leave
-    // target selection to the planner. Resolve only an npm script name, never
-    // execute a command string from a manifest.
-    let projectBuildCommand;
-    if (executableBuildRequest && !resumeRequested) {
-      const targets = [];
-      for (const entry of snapshot.entries.filter(item => /^(?:[^/\\]+[/\\])?package\.json$/u.test(item.path))) {
-        if (await workspace.checkPathScope(entry.path) !== 'IN_WORKSPACE') continue;
-        try {
-          const manifest = JSON.parse((await workspace.read(entry.path)).content);
-          const script = manifest?.dda?.executableBuildScript;
-          if (typeof script === 'string' && /^build(?:$|:[\w:-]{1,80}$)/u.test(script)
-            && typeof manifest.scripts?.[script] === 'string') {
-            targets.push({ command: 'npm', args: ['run', script], cwd: dirname(entry.path), timeoutMs: 1200000 });
-          }
-        } catch { /* Incomplete or unreadable manifests remain planner tasks. */ }
-      }
-      if (targets.length === 1) projectBuildCommand = targets[0];
-    }
+  const projectBuildCommand = (executableBuildRequest && !resumeRequested)
+    ? await discoverProjectBuildCommand({ workspace, snapshot })
+    : undefined;
     activeSnapshotDigest = snapshot.snapshotDigest;
     const interruptedResume = resumeRequested && resumeCheckpointStep?.status === 'RUNNING';
     interruptedResumeDetected = interruptedResume;
@@ -2564,90 +1356,13 @@ export async function runTask() {
       initialContext: resumedActions.length ? createRecoveryContext({ status: priorVerification?.status ?? 'UNKNOWN', summary: 'Resume remaining work with prior actual tool observations; completed file writes were checked against current source digests' },
         { previousActions: resumedActions }) : undefined,
       readOnlyObjective: readOnlyStep ? step.summary : undefined,
-      agentMiss: canWriteInStep ? {
-        zeroWriteReplanEnabled: stepRequiresMutation,
-        getWriteCounts: () => {
-          const snap = harnessProgress.snapshot();
-          return {
-            writesApplied: Number(snap.writesApplied ?? 0),
-            successfulWrites: Number(snap.successfulWrites ?? 0)
-          };
-        },
-        onReplan: ({ writesApplied, failureCodes, status }) => {
-          emitEvent('harness.agent_miss_replan', {
-            writesApplied: Number(writesApplied ?? 0),
-            failureCodes: Array.isArray(failureCodes) ? failureCodes.slice(0, 16) : [],
-            // freeze-harness-uncertain-agent-miss-r1: include UNCERTAIN (and FAIL|STALLED)
-            ...(status === 'FAIL' || status === 'STALLED' || status === 'UNCERTAIN' ? { status } : {})
-          });
-        },
-        onZeroWriteJevReplan: ({ writesApplied, failureCodes, status, toolCount }) => {
-          // freeze-harness-zero-write-jev-replan-r1 §1.1
-          emitEvent('harness.zero_write_jev_replan', {
-            writesApplied: Number(writesApplied ?? 0),
-            failureCodes: Array.isArray(failureCodes) ? failureCodes.slice(0, 16) : [],
-            ...(status === 'FAIL' || status === 'UNCERTAIN' ? { status } : {}),
-            ...(Number.isFinite(Number(toolCount)) ? { toolCount: Number(toolCount) } : {})
-          });
-        },
-        onPostMissReplan: ({ writesApplied, failureCodes, status, priorAgentMissReplan }) => {
-          // freeze-harness-post-miss-uncertain-r1 §1.1
-          emitEvent('harness.post_miss_uncertain_replan', {
-            writesApplied: Number(writesApplied ?? 0),
-            failureCodes: Array.isArray(failureCodes) ? failureCodes.slice(0, 16) : [],
-            status: 'UNCERTAIN',
-            priorAgentMissReplan: priorAgentMissReplan === true
-          });
-        },
-        onPostMissTerminalReplan: ({ writesApplied, failureCodes, status, priorPostMissUncertainReplan }) => {
-          // freeze-harness-post-miss-terminal-r1 §1.1
-          emitEvent('harness.post_miss_terminal_replan', {
-            writesApplied: Number(writesApplied ?? 0),
-            failureCodes: Array.isArray(failureCodes) ? failureCodes.slice(0, 16) : [],
-            ...(status === 'FAIL' || status === 'STALLED' ? { status } : {}),
-            priorPostMissUncertainReplan: priorPostMissUncertainReplan === true
-          });
-        },
-        onPostMissEvidenceDeltaReplan: ({ writesApplied, writesAtPostMiss, failureCodes, status, priorPostMissUncertainReplan }) => {
-          // freeze-harness-post-miss-evidence-delta-r1 §1.1
-          emitEvent('harness.post_miss_evidence_delta_replan', {
-            writesApplied: Number(writesApplied ?? 0),
-            writesAtPostMiss: Number(writesAtPostMiss ?? 0),
-            failureCodes: Array.isArray(failureCodes) ? failureCodes.slice(0, 16) : [],
-            status: 'UNCERTAIN',
-            priorPostMissUncertainReplan: priorPostMissUncertainReplan === true
-          });
-        },
-        onPostMissUncertainExhaustedReplan: ({ writesApplied, writesAtEvidenceDelta, failureCodes, status, priorPostMissEvidenceDeltaReplan }) => {
-          // freeze-harness-post-miss-uncertain-exhausted-r1 §1.1
-          emitEvent('harness.post_miss_uncertain_exhausted_replan', {
-            writesApplied: Number(writesApplied ?? 0),
-            writesAtEvidenceDelta: Number(writesAtEvidenceDelta ?? 0),
-            failureCodes: Array.isArray(failureCodes) ? failureCodes.slice(0, 16) : [],
-            status: 'UNCERTAIN',
-            priorPostMissEvidenceDeltaReplan: priorPostMissEvidenceDeltaReplan === true
-          });
-        }
-      } : undefined,
-      preflight: {
-        // freeze-harness-preflight-require-write-r1 §1.1 — UPSTREAM of verify
-        getRequiresWorkspaceMutation: () => stepRequiresMutation && requiresWorkspaceMutation === true,
-        getWriteCounts: () => {
-          const snap = harnessProgress.snapshot();
-          return {
-            writesApplied: Number(snap.writesApplied ?? 0),
-            successfulWrites: Number(snap.successfulWrites ?? 0),
-            toolCount: Number(snap.toolResults ?? 0)
-          };
-        },
-        onIntercept: ({ writesApplied, interceptOrdinal, toolCount }) => {
-          emitEvent('harness.preflight_require_write', {
-            writesApplied: Number(writesApplied ?? 0),
-            interceptOrdinal: Number(interceptOrdinal ?? 0),
-            ...(Number.isFinite(Number(toolCount)) ? { toolCount: Number(toolCount) } : {})
-          });
-        }
-      },
+      ...createRecoveryTelemetryHooks({
+        harnessProgress,
+        emitEvent,
+        canWriteInStep,
+        stepRequiresMutation,
+        requiresWorkspaceMutation
+      }),
       execute: stageTimer.wrap('execution', async ({ attempt, recovery, previousActions = [] }) => {
         if (verificationOnlyStep) {
           const hydratedVerificationContext = step.verificationContext
@@ -3106,239 +1821,35 @@ export async function runTask() {
             });
             return { ...failure, decision: toolGate.decision, allow: false };
           },
-          onToolResult: async (evidence) => {
-            let processReceipt;
-            const action = verificationActions.find(item => item.id === evidence.id);
-            if (action && evidence.processWindow) action.processWindow = evidence.processWindow;
-            if (action && ['SUCCEEDED', 'FAILED'].includes(action.state)) action.verifiedResult = evidence;
-            if (evidence.buildTest) {
-              const receiptId = `build-test-process-${++buildTestProcessCount}`;
-              const receipt = { ...await recordBuildTestReceipt(evidence.buildTest, receiptId, observeBuildArtifact), stepId: step.stepId, stepAttempt: attempt };
-              buildTestReceipts.push(receipt);
-              processReceipt = receipt;
-
-            }
-            // Host-owned scope evidence: only paths the action actually
-            // produced, revalidated through the live guard. Model-claimed
-            // authorized lists are never trusted.
-            if (action?.state === 'SUCCEEDED') {
-              const candidates = [action.path, action.cwd, evidence.writtenFile?.path,
-                ...(Array.isArray(action.paths) ? action.paths : [])].filter((v) => typeof v === 'string' && v.trim());
-              for (const candidate of candidates) {
-                let resolved;
-                try { resolved = await monitor.canonicalPath(candidate); }
-                catch { try { resolved = await monitor.canonicalPath(candidate, { forWrite: true }); } catch { resolved = undefined; } }
-                if (resolved?.absolutePath && !insideRoot(resolve(workspaceRoot), resolved.absolutePath)) {
-                  authorizedOutsidePaths.add(resolved.absolutePath);
-                }
-              }
-            }
-            if (action?.state === 'SUCCEEDED' && evidence.writtenFile) {
-              action.path = evidence.writtenFile.path;
-              action.contentDigest = evidence.writtenFile.contentDigest;
-              await trajectory.append({ runId, kind: 'TaskFileWritten', payload: {
-                name: evidence.name, path: action.path, contentDigest: action.contentDigest, outputDigest: evidence.outputDigest
-              }, sensitivity: 'INTERNAL' });
-            }
-            if (action?.state === 'SUCCEEDED' && evidence.processWindow) {
-              await verifyDeliverables({ actions: [action], receipts: processReceipt ? [processReceipt] : [], answer: evidence.preview,
-                onProcessArtifact: file => {
-                  if (processReceipt?.kind !== 'BUILD' || processReceipt.exitCode !== 0 || processReceipt.timedOut || processReceipt.aborted) return;
-                  const existing = processReceipt.artifacts.find(item => item.absolutePath &&
-                    relative(item.absolutePath, file.absolutePath) === '');
-                  if (existing && (existing.disposition === 'REUSED' || existing.sha256 && existing.sha256 !== file.sha256)) return;
-                  if (existing) Object.assign(existing, file);
-                  else processReceipt.artifacts.push({ ...file, id: `${processReceipt.id}-artifact-${processReceipt.artifacts.length + 1}` });
-                } });
-            }
-            if (evidence.processOutputLog && evidence.outputDigest) {
-              const logStoragePath = harnessEventStorePath ?? trajectoryPath ?? threadPath;
-              await saveProcessOutputLog(logStoragePath, runId, evidence.outputDigest, evidence.processOutputLog).catch(() => {});
-            }
-            if (processReceipt) {
-              await trajectory.append({ runId, kind: 'BuildTestProcessObserved',
-                payload: { stepId: step.stepId, attempt, callId: evidence.id, receipt: boundedBuildTestReceipt(processReceipt) }, sensitivity: 'SECURITY_AUDIT' });
-            }
-            return processReceipt;
-          },
-          onEvent: async (event) => {
-            if (event.kind === 'model.text_delta' && typeof event.text === 'string') stepResponseText += event.text;
-            if (event.kind === 'model.reasoning_delta' && typeof event.text === 'string') stepReasoningText += event.text;
-            // The live UI receives this request before the registry callback
-            // records the completion. Persist the request as its own history
-            // fact so a restarted thread can reconstruct the same tool row.
-            if (event.kind === 'tool.call_requested') {
-              if (!(typeof event.id === 'string' && event.id && recordedToolCallRequestIds.has(event.id))) {
-                await trajectory.append({
-                  runId,
-                  kind: 'ToolCallRequested',
-                  payload: {
-                    stepId: step.stepId, attempt,
-                    round: event.round,
-                    ...(event.id ? { id: event.id } : {}),
-                    ...(event.name ? { name: event.name } : {}),
-                    ...(event.argumentsDigest ? { argumentsDigest: event.argumentsDigest } : {}),
-                    ...boundedToolCommandFields(event)
-                  },
-                  sensitivity: 'SECURITY_AUDIT'
-                });
-                if (typeof event.id === 'string' && event.id) recordedToolCallRequestIds.add(event.id);
-              }
-            }
-            if (event.kind === 'tool.result') {
-              let action = verificationActions.find((item) => item.id === event.id);
-              if (!action && event.errorCode === 'TOOL_OUTSIDE_EXECUTION_SCOPE') {
-                action = { id: event.id, name: event.name };
-                verificationActions.push(action);
-                await trajectory.append({
-                  runId, kind: 'ToolActionNotExecuted', sensitivity: 'SECURITY_AUDIT',
-                  payload: {
-                    attempt, round: event.round, id: event.id, name: event.name, ok: false,
-                    invocationAttempted: false, gateDecision: 'BLOCK', source: 'rule',
-                    errorCode: event.errorCode, message: event.message, nextAction: event.nextAction
-                  }
-                });
-              }
-              if (action) {
-                action.state = event.ok === true ? 'SUCCEEDED'
-                  : (event.effectApplied === true ? 'APPLIED_UNVERIFIED' : 'FAILED');
-                if (event.invocationAttempted === false && event.gateDecision) {
-                  action.invocationAttempted = false;
-                  action.gateDecision = event.gateDecision;
-                  if (event.gateReason) action.gateReason = event.gateReason;
-                }
-                if (event.ok === true && event.outputDigest) action.outputDigest = event.outputDigest;
-                if (event.ok !== true && event.errorCode) action.errorCode = event.errorCode;
-                if (event.ok !== true && event.message) action.errorMessage = String(event.message).slice(0, 640);
-                if (event.effectApplied === true) action.effectApplied = true;
-              }
-              if (event.effectApplied === true && ['file.write', 'file.patch'].includes(event.name)) {
-                await trajectory.append({
-                  runId,
-                  kind: 'TaskWriteEffectUnverified',
-                  payload: {
-                    name: event.name,
-                    ...(typeof event.errorCode === 'string' ? { errorCode: event.errorCode } : {}),
-                    ...(typeof event.nextAction === 'string' ? { nextAction: event.nextAction } : {})
-                  },
-                  sensitivity: 'INTERNAL'
-                });
-              }
-            }
-            // Calls rejected before ToolRegistry.invoke (for example a
-            // unavailable or unregistered tool) have no registry
-            // callback. Persist their bounded refusal so a historical task
-            // shows the same reason as the live stream.
-            if (event.kind === 'tool.result' && event.ok === false
-              && (event.errorCode === 'TOOL_NOT_ALLOWED_IN_MODE' || event.errorCode === 'TOOL_DUPLICATE_REQUEST')) {
-              await trajectory.append({
-                runId,
-                kind: 'ToolInvocationCompleted',
-                payload: {
-                  stepId: step.stepId, attempt,
-                  round: event.round,
-                  name: event.name,
-                  ok: false,
-                  status: 'FAILED',
-                  errorCode: event.errorCode,
-                  ...(event.message ? { message: String(event.message).slice(0, 640) } : {}),
-                  ...(event.mode ? { mode: String(event.mode).slice(0, 40) } : {}),
-                  ...(event.nextAction ? { nextAction: String(event.nextAction).slice(0, 120) } : {})
-                },
-                sensitivity: 'SECURITY_AUDIT'
-              });
-            }
-            const discardsDraft = ['model.stream_retry', 'harness.context_compacted', 'harness.repair_continued'].includes(event.kind);
-            if (discardsDraft
-              && typeof event.discardedTextChars === 'number'
-              && Number.isFinite(event.discardedTextChars) && event.discardedTextChars > 0) {
-              stepResponseText = stepResponseText.slice(0, Math.max(0, stepResponseText.length - event.discardedTextChars));
-            }
-            if (discardsDraft
-              && typeof event.discardedReasoningChars === 'number'
-              && Number.isFinite(event.discardedReasoningChars) && event.discardedReasoningChars > 0) {
-              stepReasoningText = stepReasoningText.slice(0, Math.max(0, stepReasoningText.length - event.discardedReasoningChars));
-            }
-            emitEvent(event.kind, {
-              stepId: step.stepId, attempt,
-              round: event.round,
-              ...(event.id ? { id: event.id } : {}),
-              ...(event.invocationAttempted === false && event.gateDecision
-                ? { invocationAttempted: false, gateDecision: event.gateDecision } : {}),
-              ...(event.name ? { name: event.name } : {}),
-              ...(event.text ? { text: event.text } : {}),
-              ...(event.argumentsDigest ? { argumentsDigest: event.argumentsDigest } : {}),
-              ...(event.outputDigest ? { outputDigest: event.outputDigest } : {}),
-              ...(event.outputChars !== undefined ? { outputChars: event.outputChars } : {}),
-              ...(event.inspectionCount !== undefined ? { inspectionCount: event.inspectionCount } : {}),
-              ...(event.kind === 'harness.repair_retest' ? { state: event.state, invocationKey: event.invocationKey } : {}),
-              ...(['harness.repair_candidate', 'harness.repair_baseline'].includes(event.kind) ? {
-                status: event.status, assertionLine: event.assertionLine, observations: event.observations,
-                ...(event.candidateDigest ? { candidateDigest: event.candidateDigest } : {}),
-                ...(event.operands ? { operands: event.operands } : {}),
-                ...(event.producerInputs ? { producerInputs: event.producerInputs } : {}),
-                ...(typeof event.assertionPassed === 'boolean' ? { assertionPassed: event.assertionPassed } : {}),
-                ...(event.acceptance && typeof event.acceptance === 'object' ? { acceptance: event.acceptance } : {}),
-                ...(event.preservation ? { preservation: event.preservation } : {}),
-                ...(event.asyncQueue ? { asyncQueue: event.asyncQueue } : {}),
-                ...(event.retest && Number.isSafeInteger(event.retest.attempts)
-                  && event.retest.attempts >= 2 && event.retest.attempts <= 2
-                  && ['unverified', 'rejected', 'passed'].includes(event.retest.initialStatus)
-                  && ['unverified', 'rejected', 'passed'].includes(event.retest.finalStatus)
-                  && typeof event.retest.resolved === 'boolean'
-                  ? { retest: { attempts: event.retest.attempts, initialStatus: event.retest.initialStatus,
-                    finalStatus: event.retest.finalStatus, resolved: event.retest.resolved } } : {}),
-                ...(event.repeatCount ? { repeatCount: event.repeatCount } : {})
-              } : {}),
-              ...(event.candidatePreview ? { candidatePreview: true } : {}),
-              ...(event.baselinePreview ? { baselinePreview: true } : {}),
-              ...(event.kind === 'harness.repair_continued' ? { repairAttempt: event.repairAttempt,
-                discardedTextChars: event.discardedTextChars, discardedReasoningChars: event.discardedReasoningChars } : {}),
-              ...(event.ok !== undefined ? { ok: event.ok } : {}),
-              ...(event.timedOut === true ? { timedOut: true } : {}),
-              ...(event.aborted === true ? { aborted: true } : {}),
-              ...(Number.isInteger(event.timeoutMs) && event.timeoutMs >= 1 ? { timeoutMs: event.timeoutMs } : {}),
-              ...(event.errorCode ? { errorCode: event.errorCode } : {}),
-              ...(event.outcomeClass ? { outcomeClass: event.outcomeClass } : {}),
-              ...(event.message ? { message: String(event.message).slice(0, 640) } : {}),
-              ...(event.mode ? { mode: String(event.mode).slice(0, 40) } : {}),
-              ...(event.nextAction ? { nextAction: String(event.nextAction).slice(0, 120) } : {}),
-              ...(event.effectApplied === true ? { effectApplied: true } : {}),
-              ...(event.idempotentReplay === true ? { idempotentReplay: true } : {}),
-              ...(typeof event.command === 'string' && event.command ? { command: event.command.slice(0, 500) } : {}),
-              ...(Array.isArray(event.args) ? { args: event.args.slice(0, 64).map((part) => String(part).slice(0, 300)) } : {}),
-              ...(typeof event.cwd === 'string' && event.cwd ? { cwd: event.cwd.slice(0, 300) } : {}),
-              ...(typeof event.failureSummary === 'string' && event.failureSummary ? { failureSummary: event.failureSummary.slice(0, 280) } : {}),
-              ...(typeof event.outputTail === 'string' && event.outputTail ? { outputTail: event.outputTail.slice(0, 800) } : {}),
-              ...(Number.isInteger(event.exitCode) || event.exitCode === null ? { exitCode: event.exitCode } : {}),
-              ...(typeof event.path === 'string' && event.path ? { path: event.path.slice(0, 512) } : {}),
-              ...(event.kind === 'model.stream_retry' ? {
-                ...(event.streamAttempt !== undefined ? { streamAttempt: event.streamAttempt } : {}),
-                ...(event.nextStreamAttempt !== undefined ? { nextStreamAttempt: event.nextStreamAttempt } : {}),
-                ...(event.maxStreamAttempts !== undefined ? { maxStreamAttempts: event.maxStreamAttempts } : {}),
-                ...(event.requestsRemaining !== undefined ? { requestsRemaining: event.requestsRemaining } : {}),
-                ...(event.cause ? { cause: String(event.cause).slice(0, 80) } : {}),
-                ...(event.delayMs !== undefined ? { delayMs: event.delayMs } : {}),
-                ...(event.discardedTextChars !== undefined ? { discardedTextChars: event.discardedTextChars } : {}),
-                ...(event.discardedReasoningChars !== undefined ? { discardedReasoningChars: event.discardedReasoningChars } : {}),
-                ...(event.discardedToolCalls !== undefined ? { discardedToolCalls: event.discardedToolCalls } : {})
-              } : {}),
-              ...(event.kind === 'harness.context_compacted' ? {
-                ...(event.reason ? { reason: String(event.reason).slice(0, 60) } : {}),
-                ...(Number.isFinite(event.beforeChars) ? { beforeChars: event.beforeChars } : {}),
-                ...(Number.isFinite(event.afterChars) ? { afterChars: event.afterChars } : {}),
-                ...(Number.isFinite(event.savedChars) ? { savedChars: event.savedChars } : {}),
-                ...(Number.isFinite(event.evictedRounds) ? { evictedRounds: event.evictedRounds } : {}),
-                ...(Number.isFinite(event.totalCompactedRounds) ? { totalCompactedRounds: event.totalCompactedRounds } : {}),
-                ...(Number.isFinite(event.keptRounds) ? { keptRounds: event.keptRounds } : {}),
-                ...(Number.isFinite(event.discardedTextChars) ? { discardedTextChars: event.discardedTextChars } : {}),
-                ...(Number.isFinite(event.discardedReasoningChars) ? { discardedReasoningChars: event.discardedReasoningChars } : {})
-              } : {})
-            });
-            if (event.kind === 'tool.result') {
-              emitEvent('harness.progress', progressSnapshot());
-            }
-          }
+          onToolResult: createToolResultHook({
+            runId,
+            stepId: step.stepId,
+            attempt,
+            verificationActions,
+            nextBuildTestReceiptId: () => `build-test-process-${++buildTestProcessCount}`,
+            buildTestReceipts,
+            observeBuildArtifact,
+            monitor,
+            getWorkspaceRoot: () => workspaceRoot,
+            authorizedOutsidePaths,
+            trajectory,
+            verifyDeliverables,
+            logStoragePath: harnessEventStorePath ?? trajectoryPath ?? threadPath
+          }),
+          onEvent: createTaskRunnerEventHook({
+            runId,
+            stepId: step.stepId,
+            attempt,
+            verificationActions,
+            recordedToolCallRequestIds,
+            trajectory,
+            emitEvent,
+            progressSnapshot,
+            appendResponseText: (text) => { stepResponseText += text; },
+            discardResponseText: (chars) => { stepResponseText = stepResponseText.slice(0, Math.max(0, stepResponseText.length - chars)); },
+            appendReasoningText: (text) => { stepReasoningText += text; },
+            discardReasoningText: (chars) => { stepReasoningText = stepReasoningText.slice(0, Math.max(0, stepReasoningText.length - chars)); }
+          })
         };
         const result = await root.taskRunner.run({ ...executorOptions, signal: taskAbortController.signal });
         if (Array.isArray(result?.taskContextFacts)) stepFacts = result.taskContextFacts;

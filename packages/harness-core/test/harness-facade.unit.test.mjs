@@ -135,3 +135,45 @@ test('task() defaults to CONTROLLED without grants or auto-approval', async () =
   // The facade must never inject an approval decision of its own.
   assert.ok(!argv.includes('--approval-mode'));
 });
+
+test('in-process mode invokes injected dispatcher, captures events, and stays fail-closed', async () => {
+  const calls = [];
+  const dispatcher = {
+    isInProcessSafeCommand: (cmd) => cmd !== 'task',
+    async dispatchHostCommand(cmd, { args, onStdout }) {
+      calls.push({ cmd, args });
+      onStdout(`${JSON.stringify({ type: 'runtime_event', schemaVersion: '1.0', runId: 'r1', sequence: 1, kind: 'run.started', payload: {}, emittedAtMs: 1 })}\n`);
+      if (cmd === 'fail-approval') throw new Error('APPROVAL_REQUIRED');
+      return { ok: true, cmd, args };
+    },
+    formatHostCommandError: (error) => ({ ok: false, error: error.message })
+  };
+
+  const facade = new HarnessFacade({ mode: 'in-process', inProcessDispatcher: dispatcher });
+  const okOutcome = await facade.invoke('health', { args: ['--model', 'demo'], events: true });
+  assert.equal(okOutcome.ok, true);
+  assert.equal(okOutcome.transport, 'in-process');
+  assert.equal(okOutcome.exitCode, EXIT_CODES.SUCCESS);
+  assert.equal(okOutcome.events.length, 1);
+  assert.deepEqual(calls[0].args, ['--model', 'demo', '--events', 'stdout']);
+
+  const errOutcome = await facade.invoke('fail-approval');
+  assert.equal(errOutcome.ok, false);
+  assert.equal(errOutcome.transport, 'in-process');
+  assert.equal(errOutcome.exitCode, EXIT_CODES.APPROVAL_DENIED);
+});
+
+test('in-process timeout resolves with RUNTIME_ERROR and task never runs in-process', async () => {
+  const hangingDispatcher = {
+    isInProcessSafeCommand: () => true,
+    dispatchHostCommand: () => new Promise(() => {})
+  };
+  const facade = new HarnessFacade({ mode: 'in-process', inProcessDispatcher: hangingDispatcher, defaultTimeoutMs: 20 });
+  const outcome = await facade.invoke('health');
+  assert.equal(outcome.timedOut, true);
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.exitCode, EXIT_CODES.RUNTIME_ERROR);
+  assert.equal(outcome.transport, 'in-process');
+
+  assert.throws(() => new HarnessFacade({ mode: 'invalid' }), TypeError);
+});

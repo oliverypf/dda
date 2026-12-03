@@ -1,6 +1,47 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { CAPABILITIES, EXECUTION_MODES } from '../runtime-safety-monitor.mjs';
 import { assertReleaseExecutionMode } from '../release-channel.mjs';
+
+const cliContextStore = new AsyncLocalStorage();
+
+const activeArgv = () => {
+  const ctx = cliContextStore.getStore();
+  if (ctx) return ctx.argv;
+  return process.argv;
+};
+
+export const isInProcessCliContext = () => cliContextStore.getStore() !== undefined;
+
+export const currentCommand = () => {
+  const ctx = cliContextStore.getStore();
+  if (ctx) return ctx.command;
+  return process.argv[2] ?? 'snapshot';
+};
+
+export const currentArgs = () => {
+  const ctx = cliContextStore.getStore();
+  if (ctx) return ctx.args;
+  return process.argv.slice(3);
+};
+
+export const currentEventOutput = () => argValue('--events') ?? process.env.DDA_EVENTS ?? '';
+
+/**
+ * Execute a host command function under an explicit CLI invocation context
+ * without mutating `process.argv` or spawning a child process.
+ */
+export const runWithCliContext = ({ command: cmd = 'snapshot', args = [], onStdout } = {}, fn) => {
+  const normalizedArgs = Array.isArray(args) ? args.map((item) => String(item)) : [];
+  const syntheticArgv = [process.argv[0] ?? 'node', process.argv[1] ?? 'dda', cmd, ...normalizedArgs];
+  const ctx = {
+    command: cmd,
+    args: normalizedArgs,
+    argv: syntheticArgv,
+    onStdout: typeof onStdout === 'function' ? onStdout : undefined
+  };
+  return cliContextStore.run(ctx, fn);
+};
 
 export const BOOLEAN_ARGS = new Set([
   '--resume',
@@ -29,6 +70,11 @@ export const installStdoutEpipeGuard = () => {
 };
 
 export const writeStdout = (text) => {
+  const ctx = cliContextStore.getStore();
+  if (ctx?.onStdout) {
+    ctx.onStdout(text);
+    return;
+  }
   try {
     process.stdout.write(text);
   } catch (error) {
@@ -36,9 +82,16 @@ export const writeStdout = (text) => {
   }
 };
 
-export const flushStdout = (text) => new Promise((resolve, reject) => {
-  process.stdout.write(text, (error) => (error ? reject(error) : resolve()));
-});
+export const flushStdout = (text) => {
+  const ctx = cliContextStore.getStore();
+  if (ctx?.onStdout) {
+    ctx.onStdout(text);
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    process.stdout.write(text, (error) => (error ? reject(error) : resolve()));
+  });
+};
 
 export const terminateCurrentRuntime = (request) => {
   if (!request || !Number.isInteger(request.pid)) return false;
@@ -72,10 +125,11 @@ export const terminateCurrentRuntime = (request) => {
 };
 
 export const argValue = (name) => {
-  for (let index = 3; index < process.argv.length; index += 1) {
-    const token = process.argv[index];
+  const argv = activeArgv();
+  for (let index = 3; index < argv.length; index += 1) {
+    const token = argv[index];
     if (token === name) {
-      const value = process.argv[index + 1];
+      const value = argv[index + 1];
       return value !== undefined && !value.startsWith('--') ? value : undefined;
     }
     if (token.startsWith(`${name}=`)) return token.slice(name.length + 1);
@@ -98,11 +152,12 @@ export const normalizeTaskSessionId = (value) => {
 };
 
 export const argValuesAll = (name) => {
+  const argv = activeArgv();
   const values = [];
-  for (let index = 3; index < process.argv.length; index += 1) {
-    const token = process.argv[index];
+  for (let index = 3; index < argv.length; index += 1) {
+    const token = argv[index];
     if (token === name) {
-      const value = process.argv[index + 1];
+      const value = argv[index + 1];
       if (value !== undefined && !value.startsWith('--')) {
         values.push(value);
         index += 1;
@@ -117,8 +172,9 @@ export const argValuesAll = (name) => {
 };
 
 export const hasFlag = (name) => {
-  for (let index = 3; index < process.argv.length; index += 1) {
-    const token = process.argv[index];
+  const argv = activeArgv();
+  for (let index = 3; index < argv.length; index += 1) {
+    const token = argv[index];
     if (token === name) return true;
     if (token.startsWith('--') && !token.includes('=') && !BOOLEAN_ARGS.has(token)) index += 1;
   }
@@ -193,14 +249,14 @@ export const executionOptions = (mode) => ({
 export const pluginOperation = () => {
   const explicit = argValue('--operation');
   if (explicit) return explicit;
-  const positional = process.argv[3];
+  const positional = activeArgv()[3];
   return positional && !positional.startsWith('--') ? positional : 'list';
 };
 
 export const positionalOperation = (fallback) => {
   const explicit = argValue('--operation');
   if (explicit) return explicit;
-  const positional = process.argv[3];
+  const positional = activeArgv()[3];
   return positional && !positional.startsWith('--') ? positional : fallback;
 };
 

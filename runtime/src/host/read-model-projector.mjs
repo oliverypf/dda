@@ -1,44 +1,12 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { spawn } from 'node:child_process';
-import { PluginRegistry, pluginManifest } from '../plugins/registry.mjs';
-import { createHash, randomUUID } from 'node:crypto';
-import { hostToolPolicyDecisionClaim, modelAnswerDecisionClaim, sessionCommandLeaseDecisionClaim, sourceCoverageEvidence, verifiedToolDecisionEvidence, verifiedWorkspaceReadEvidence } from '../decision/evidence-claim.mjs';
-import { readOnlyCommandDecisionEvidence, toolWorkspaceDecisionEvidence, verificationSourceEvidence, workspaceReadScopeDecisionEvidence, workspaceWriteDecisionEvidence } from '../decision/workspace-context.mjs';
-import { readonlyRegistryObservation } from '../decision/registry-observation.mjs';
-import { fixedBuildTestChecks, fixedBuildTestReport, formatBuildTestReport, prepareBuildTestVerification, recordBuildTestReceipt, requestedBuildTestItems } from '../decision/build-test-verification.mjs';
-import { hashBuildArtifact } from '../decision/pptx-metadata.mjs';
-import { applyDocumentReportRepair, documentReportRepair, receiptReportClarification } from '../decision/receipt-report-clarification.mjs';
-import { requestedProcessDecisionClaim } from '../decision/process-intent.mjs';
-import { canRetryVerificationOnly, classifyHostFailure, verificationProviderFailure } from '../decision/verification-retry.mjs';
-import { classifyToolFailure } from '../tool-outcome.mjs';
-import { createTaskProgress, planRequiresWorkspaceMutation, validateTaskPrompt } from '../task-harness.mjs';
-import { startProcessHeartbeat } from '../process-heartbeat.mjs';
-import { assertVerificationGate, extractAcceptanceCommands } from '../acceptance-match.mjs';
-import { isPostPassGateOpen, softFailPostPassTelemetry } from '../post-pass-telemetry.mjs';
-import { runSupervisionCommand } from '../task-supervision.mjs';
-import { resumeWrittenFiles } from '../task-file-harness.mjs';
-import { reconcileInterruptedPlanStep, RECOVERY_LINEAGE_RUN_LIMIT } from '../side-effect-step-reconcile.mjs';
-import { readonlyResumeObservations } from '../decision/readonly-resume-observations.mjs';
-import { createStageTimer } from '../decision/jev-metrics.mjs';
-import { READONLY_FAST_PATH_REASON, isBinaryInspection, isRelativeWorkspacePath, readonlyFastPathDecision } from '../decision/readonly-fast-path.mjs';
-import {
-  assembleToolActionReasonCodes,
-  dedupePreserveOrder,
-  normalizeDecisionCodeList
-} from '../decision/reason-codes.mjs';
-import { assertReleaseExecutionMode, assertReleaseHarnessStore, isApprovedRelease, isControlledRelease, resolveReleaseChannel } from '../release-channel.mjs';
-import { createInterface } from 'node:readline';
-import { basename, join, resolve, dirname, isAbsolute, relative, sep } from 'node:path';
-import { planFailureFacts } from '../plan-failure-facts.mjs';
-import { defaultModelConfigPath, isDecisionPlaneConfigured, loadModelConfig, resolveDecisionConfig, resolveModelConfig } from '../model-config.mjs';
-import { resolveContextLimitTokens } from '../model-context-limits.mjs';
-import { logger } from '../logger.mjs';
+import { PluginRegistry } from '../plugins/registry.mjs';
+import { randomUUID } from 'node:crypto';
+import { assertReleaseHarnessStore, isApprovedRelease, isControlledRelease, resolveReleaseChannel } from '../release-channel.mjs';
+import { join, resolve } from 'node:path';
+import { defaultModelConfigPath, loadModelConfig, resolveModelConfig } from '../model-config.mjs';
 import { createTrajectoryStore, sha256Digest, parseLegacyTrajectoryEvents } from '../trajectory-store.mjs';
 import { createGitObserver } from '../git-observer.mjs';
 import { createGitAuditStore } from '../git-audit-store.mjs';
 import { createHarnessEventStore } from '../harness-event-store.mjs';
-// Version vocabulary comes straight from the extracted platform-agnostic model
-// so the monolith depends on the shared package rather than the other way round.
 import {
   HARNESS_APP_VERSION,
   HARNESS_POLICY_VERSION,
@@ -47,32 +15,20 @@ import {
   HARNESS_STORAGE_SCHEMA_VERSION
 } from '../../../packages/harness-model/src/versions.mjs';
 import { checkpointHarnessDatabase, restoreHarnessDatabase } from '../harness-store-checkpoint.mjs';
-import { assertLegacyHarnessMigrated } from '../harness-store-migration-guard.mjs';
 import { assertProjectionOutput } from '../projection-output-guard.mjs';
 import { redactSensitiveData, scanSupportBundle } from '../support-bundle-privacy.mjs';
-import { createMeteredHarnessEventStore, readCommitMetrics } from '../commit-metrics.mjs';
+import { readCommitMetrics } from '../commit-metrics.mjs';
 import { createReadModelRebuilder, loadFreshReadModel, pageProjectionTimeline } from '../read-model-rebuilder.mjs';
 import { createFileRetentionProgressStore, createRetentionWorker, parseRetentionWorkerBatchSize, parseRetentionWorkerFailureLimit, parseRetentionWorkerInterval } from '../retention-worker.mjs';
-import { createExecutionScopeSnapshot, compareGitObservations } from '../execution-scope-snapshot.mjs';
-import { isClassifiedLeaseFailure } from '../lease-failure.mjs';
-import { createExecutionStateStore, executionDigest } from '../execution-state-store.mjs';
-import { createThreadStore, checkpointResumeMode, recoverableThreadGoal } from '../thread-store.mjs';
+import { createExecutionStateStore } from '../execution-state-store.mjs';
+import { createThreadStore } from '../thread-store.mjs';
 import { readThreadHistory } from '../thread-history-reader.mjs';
-import { saveRunGoal, readRunGoal, saveRunImages, saveRunResponse, saveRunThinking, saveCouncilFinding, readCouncilFinding, saveStepFinding, readStepFinding, saveVerificationContext, readVerificationContext } from '../run-response-store.mjs';
 import { runHistoryCommand } from '../history-cli.mjs';
-import { createRuleVerifier } from '../rule-verifier.mjs';
-import { createTaskRunCoordinator } from '../task-run-coordinator.mjs';
 import { createTaskCancelRegistry, taskCancelStorePath } from '../task-cancel-registry.mjs';
-import { claimDesktopWorkspace, needsProjectTool } from '../desktop-workspace.mjs';
 import { reconcileInterruptedThreads } from '../thread-reconciliation.mjs';
-import { createTaskSafetyPrecheck } from '../task-safety-precheck.mjs';
-
-
-import { assembleCheckpointContext, assembleMemoryContext, assembleTrajectoryContext } from '../context-assembler.mjs';
 import { createMemoryJournal } from '../memory-journal.mjs';
-import { createJournalContextPort } from '../journal-context-port.mjs';
-import { memoryLessonKey, memoryScopeKey, memoryWorkspaceKey } from '../memory-workspace.mjs';
-import { appliedMemoryIds, attachMemoryWorkspacePaths, extractRunReusableExperience, extractDreamExperienceCandidates, selectRunLesson } from '../experience-extractor.mjs';
+import { memoryScopeKey } from '../memory-workspace.mjs';
+import { attachMemoryWorkspacePaths, extractDreamExperienceCandidates } from '../experience-extractor.mjs';
 import { createDreamScheduler } from '../dream-scheduler.mjs';
 import { createDreamMaintenanceSupervisor, parseDreamActiveRuns, parseDreamMaintenanceFailureLimit, parseDreamMaintenanceInterval } from '../dream-maintenance-supervisor.mjs';
 import { createMemoryVerifier } from '../memory-verifier.mjs';
@@ -81,80 +37,36 @@ import { createFeedbackRegistry } from '../feedback-registry.mjs';
 import { assessBayesian, rankSafeCandidates } from '../bayesian-assessment.mjs';
 import { createModelScenarioProfileRegistry } from '../model-scenario-profile.mjs';
 import { evaluateDecisionTrace, exportLearningSample } from '../decision-evaluation.mjs';
-import { CAPABILITIES, EXECUTION_MODES, MAX_BOUNDED_OUTPUT, RuntimeSafetyMonitor, parseCommand, sanitizeOutput } from '../runtime-safety-monitor.mjs';
-import { createPlatformExecutor } from '../platform/executor.mjs';
-import { executorDescriptor, scenarioPlatform } from '../platform/platform-identity.mjs';
-import { createPlatformPaths, resolveStoreFile } from '../platform/paths.mjs';
-import { createApprovalSession } from '../kernel/approval-session.mjs';
-import { createClarificationSession, registerUserClarificationTool } from '../kernel/clarification-session.mjs';
-import { RestrictedNetworkAdapter } from '../restricted-network-adapter.mjs';
-import { isNetworkUrlReviewTool, resolveApprovedNetworkTargets } from '../network-policy.mjs';
-import { isWebLookupTool, WEB_FETCH } from '../web-lookup.mjs';
-import { createExplicitLeaseProvider, resolveApprovalOutcome, APPROVAL_OUTCOMES, verifierStateRequiresReapproval, assessRequestRisk, classifySessionCommand, isJevOutsideCommandAllow } from '../controlled-tools.mjs';
-import { readAccessMode, computerAccessInternals } from '../computer-access.mjs';
-import { MAX_PROCESS_TIMEOUT_MS } from '../process-limits.mjs';
-import { currentAccessMode, insideRoot } from '../filesystem-access.mjs';
+import { RuntimeSafetyMonitor } from '../runtime-safety-monitor.mjs';
 import { createPluginGovernance, pluginGovernanceDigest } from '../plugin-governance.mjs';
-import { createDynamicPluginLoader, validatePluginDependencies, validatePluginManifest } from '../plugin-loader.mjs';
-import { createCapabilityScopedPluginContext, pluginContextGrantSummary, validatePluginInject } from '../plugin-context.mjs';
-import { actionDecisionEvidence, pathScopeEvidence, resolveRequiresWorkspaceMutation, isOpenPlanContinuation, isPlanContinueReplanEligible, planContinueReplanHostNote, createRecoveryContext, runVerifierRecovery } from '../task-recovery-controller.mjs';
-import { createProfileRegistry } from '../profile-registry.mjs';
+import { createDynamicPluginLoader } from '../plugin-loader.mjs';
 import { createModelRegistry } from '../model-registry.mjs';
-import { createModelEgressLedger, normalizeEgressTarget } from '../model-egress-ledger.mjs';
-import { readModelUsage, withModelUsage } from '../model-usage.mjs';
-import { withCustomInstructions } from '../custom-instructions.mjs';
-import { createEvolutionEvaluator } from '../evolution-evaluator.mjs';
+import { createModelEgressLedger } from '../model-egress-ledger.mjs';
+import { readModelUsage } from '../model-usage.mjs';
 import { EvolutionControlStore } from '../evolution-control.mjs';
-import { rememberTaskFact, renderTaskContext } from '../task-context.mjs';
-import { DEFAULT_IMAGE_ONLY_PROMPT, loadImageFileAttachment, loadImageInputsFile, normalizeImageInputs } from '../image-inputs.mjs';
-import { installationEvidenceGap, directResponseSatisfied } from '../task-outcome-evidence.mjs';
-import { adviseReportClaimChecks, formatAdvisoryNotes, isAdvisoryCheck, runFailureReport, settleBehaviorDecision, settleStepVerification } from '../verdict-policy.mjs';
-import { resolveBuildTestRequirements } from '../task-requirements.mjs';
 import { open, readFile, stat, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { canonicalWorkspacePath } from '../platform/workspace-path.mjs';
-import { sameThreadWorkspace, threadHomeForWorkspace } from '../thread-workspace.mjs';
-import { assessStorageCapacity, assertStorageCapacityForRun, DEFAULT_MAX_BYTES } from '../storage-capacity.mjs';
+import { threadHomeForWorkspace } from '../thread-workspace.mjs';
+import { assessStorageCapacity, DEFAULT_MAX_BYTES } from '../storage-capacity.mjs';
 import { buildModelLock, buildPluginLock, buildReleaseDecision, buildSbom, isControlledReleaseChannel, releaseDigest, releaseFileDigest, writeReleaseArtifacts } from '../release-manifest.mjs';
-import { redactRuntimeArgv } from '../runtime-log-redaction.mjs';
-import { createDecisionEngine } from '../decision/engine.mjs';
-import { createJevClient } from '../decision/jev-client.mjs';
-import { createMcpReadOnlyHost, loadMcpConfig } from '../mcp-host.mjs';
-import { createPlaywrightWorkerHost, registerPlaywrightTools } from '../playwright-host.mjs';
-
 import {
-  APPROVAL_TTL_MS,
   arg,
   argValue,
   argValuesAll,
-  capabilityNames,
-  command,
-  csv,
-  eventOutput,
-  executionMode,
-  executionOptions,
-  flushStdout,
+  currentArgs,
+  currentCommand,
   hasFlag,
-  hostRunState,
   modelOverridesFromArgs,
-  normalizeTaskSessionId,
   parseBoolean,
   parseJsonObjectArgument,
-  parseNetworkTargets,
   pluginOperation,
   positionalOperation,
   writeStdout
 } from './cli-args-and-commands.mjs';
 import {
-  PROMOTE_VERIFICATION_CHECK_IDS,
   auditSigningOptions,
-  boundedBuildTestArtifact,
-  boundedBuildTestReceipt,
-  boundedBuildTestReport,
-  boundedReconciledRecords,
-  boundedToolCommandFields,
-  boundedVerificationChecks,
   defaultDecisionTraceStore,
   defaultDreamStore,
   defaultEvolutionEvaluationStore,
@@ -163,26 +75,16 @@ import {
   defaultGitAuditStore,
   defaultHarnessEventStore,
   defaultMemoryStore,
-  defaultModelEgressStore,
   defaultModelRegistryStore,
   defaultModelScenarioProfileStore,
   defaultPluginGovernanceStore,
   defaultPluginRoot,
-  defaultProfileStore,
   defaultThreadStore,
   defaultTrajectoryStore,
   manifests,
   runtimeBuildId,
-  safeRuntimeMessage,
-  taskHarnessEventStore,
-  trajectoryErrorPayload
+  taskHarnessEventStore
 } from './session-environment.mjs';
-import {
-  ACTION_GATE_REASON_TEXT,
-  formatActionGateDenialDetail,
-  resolveAllowedCommandPathScope,
-  resolveEffectiveToolGate
-} from './deterministic-gate.mjs';
 
 export async function runTaskCancelCommand() {
   const operation = positionalOperation('request');
@@ -336,7 +238,7 @@ export async function runFeedbackCommand() {
   const eventStore = createHarnessEventStore({ storagePath: harnessPath });
   await eventStore.load();
   const registry = createFeedbackRegistry({ storagePath: feedbackPath, eventStore });
-  const operation = command === 'bayesian' ? 'assess' : positionalOperation('list');
+  const operation = currentCommand() === 'bayesian' ? 'assess' : positionalOperation('list');
   if (['submit', 'revise', 'retract'].includes(operation)) await registry.load();
   const durableSummaries = async () => registry.listDurableSummaries({ runId: argValue('--run-id') });
   if (operation === 'submit') {
@@ -391,7 +293,7 @@ export async function runDecisionEvaluationCommand() {
   if (eventStore) await eventStore.load();
   const trace = createAgentDecisionTrace({ storagePath: decisionTracePath, ...(eventStore ? { eventStore, runId } : {}) });
   await trace.load();
-  const operation = command === 'export-learning' ? 'export-learning' : positionalOperation('evaluate');
+  const operation = currentCommand() === 'export-learning' ? 'export-learning' : positionalOperation('evaluate');
   if (operation === 'export-learning') return { ok: true, operation, sample: exportLearningSample({ trace, runId }) };
   const evaluation = evaluateDecisionTrace({ trace, runId });
   const metric = arg('--metric');
@@ -773,9 +675,10 @@ export async function runReadModelCommand() {
   const projectionPath = arg('--read-model', process.env.DDA_READ_MODEL_STORE ?? `${harnessPath}.read-model.json`);
   const eventStore = createHarnessEventStore({ storagePath: harnessPath });
   const rebuilder = createReadModelRebuilder({ eventStore });
-  const operation = command === 'rebuild-read-model' ? 'rebuild'
-    : command === 'projection-check' ? 'projection-check'
-      : command === 'replay-run' ? 'replay-run'
+  const activeCommand = currentCommand();
+  const operation = activeCommand === 'rebuild-read-model' ? 'rebuild'
+    : activeCommand === 'projection-check' ? 'projection-check'
+      : activeCommand === 'replay-run' ? 'replay-run'
         : positionalOperation('rebuild');
   if (operation === 'rebuild' || operation === 'rebuild-read-model') {
     await assertProjectionOutput(projectionPath, [harnessPath]);
@@ -1951,7 +1854,7 @@ export async function runThreadCommand() {
 }
 
 export async function runThreadEventsCommand() {
-  return runHistoryCommand('thread-events');
+  return runHistoryCommand('thread-events', currentArgs());
 }
 
 export async function runHealth() {
@@ -2016,7 +1919,7 @@ export async function runDashboardCommand() {
     : fallback();
   const threadPath = arg('--thread-store', process.env.DDA_THREAD_STORE ?? scopedStorePath('threads.json', defaultThreadStore));
   if (argValue('--summary') === 'true') {
-    return runHistoryCommand('dashboard');
+    return runHistoryCommand('dashboard', currentArgs());
   }
   const executionStatePath = arg('--execution-state-store', process.env.DDA_EXECUTION_STATE_STORE
     ?? (harnessEventStorePath ? `${harnessEventStorePath}.execution-read-model.json` : (scopedTrajectory && trajectoryPath ? `${trajectoryPath}.execution.json` : undefined)));

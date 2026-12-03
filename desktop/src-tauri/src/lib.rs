@@ -79,15 +79,16 @@ struct RuntimeTaskSlot {
     worktree: Option<TaskWorktree>,
 }
 
-struct HistoryWorkerProcess {
+struct RuntimeQueryWorker {
     runtime: PathBuf,
+    worker_script: PathBuf,
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
 }
 
-impl Drop for HistoryWorkerProcess {
+impl Drop for RuntimeQueryWorker {
     fn drop(&mut self) {
         self.stdin.take();
         let _ = self.child.kill();
@@ -102,7 +103,8 @@ struct AppState {
     runtime_slot_seq: Arc<AtomicU64>,
     runtime_state_lock: Arc<Mutex<()>>,
     dream_maintenance: DreamMaintenanceState,
-    history_worker: Arc<Mutex<Option<HistoryWorkerProcess>>>,
+    history_worker: Arc<Mutex<Option<RuntimeQueryWorker>>>,
+    query_worker: Arc<Mutex<Option<RuntimeQueryWorker>>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -4227,36 +4229,108 @@ fn is_history_read(args: &[&str]) -> bool {
             && args.windows(2).any(|pair| pair == ["--operation", "list"] || pair == ["--operation", "get"]))
 }
 
-enum HistoryWorkerOutcome {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryWorkerLane {
+    /// Dedicated lightweight worker for fast read-only history/summary queries.
+    /// Keeps its own mutex and Node process so heavy commands can never
+    /// head-of-line block session switching or load heavy projector modules.
+    History,
+    /// Shared resident worker for other fast/medium in-process-safe commands.
+    General,
+    /// Long-running or heavy-I/O commands run in an isolated child process so
+    /// they never block either resident worker.
+    IsolatedProcess,
+}
+
+impl QueryWorkerLane {
+    fn label(self) -> &'static str {
+        match self {
+            QueryWorkerLane::History => "history",
+            QueryWorkerLane::General => "general",
+            QueryWorkerLane::IsolatedProcess => "isolated",
+        }
+    }
+}
+
+fn is_heavy_dream_command(args: &[&str]) -> bool {
+    if args.first() != Some(&"dream") {
+        return false;
+    }
+    args.windows(2)
+        .any(|pair| matches!(pair, ["--operation", "run" | "daemon"]))
+        || args.iter().skip(1).any(|arg| {
+            matches!(
+                *arg,
+                "run" | "daemon" | "--operation=run" | "--operation=daemon"
+            )
+        })
+}
+
+fn query_worker_lane(args: &[&str]) -> QueryWorkerLane {
+    let Some(command) = args.first().copied() else {
+        return QueryWorkerLane::IsolatedProcess;
+    };
+    if is_history_read(args) {
+        return QueryWorkerLane::History;
+    }
+    if matches!(
+        command,
+        "task"
+            | "supervise"
+            | "recovery"
+            | "dashboard"
+            | "status"
+            | "harness-events"
+            | "event-store"
+            | "rebuild-read-model"
+            | "read-model"
+            | "projection-check"
+            | "replay-run"
+            | "export-data"
+            | "support-bundle"
+    ) || args.contains(&"supervise")
+        || is_heavy_dream_command(args)
+    {
+        return QueryWorkerLane::IsolatedProcess;
+    }
+    QueryWorkerLane::General
+}
+
+fn query_worker_entrypoint(runtime: &Path) -> PathBuf {
+    runtime.with_file_name("host").join("query-worker.mjs")
+}
+
+enum QueryWorkerOutcome {
     Ok(Value),
     AppError(String),
     TransportError(String),
 }
 
-fn spawn_history_worker(
+fn spawn_query_worker(
     runtime: &Path,
+    worker_script: &Path,
     resource_dir: Option<&Path>,
-) -> Result<HistoryWorkerProcess, String> {
+) -> Result<RuntimeQueryWorker, String> {
     let mut command = runtime_command(runtime, resource_dir);
     command
-        .arg(runtime)
-        .arg("--worker")
+        .arg(worker_script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = command
         .spawn()
-        .map_err(|error| format!("无法启动历史查询 worker: {error}"))?;
+        .map_err(|error| format!("无法启动统一查询 worker: {error}"))?;
     let stdin = child
         .stdin
         .take()
-        .ok_or_else(|| "历史查询 worker stdin 不可用".to_string())?;
+        .ok_or_else(|| "统一查询 worker stdin 不可用".to_string())?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "历史查询 worker stdout 不可用".to_string())?;
-    Ok(HistoryWorkerProcess {
+        .ok_or_else(|| "统一查询 worker stdout 不可用".to_string())?;
+    Ok(RuntimeQueryWorker {
         runtime: runtime.to_path_buf(),
+        worker_script: worker_script.to_path_buf(),
         child,
         stdin: Some(stdin),
         stdout: BufReader::new(stdout),
@@ -4264,43 +4338,43 @@ fn spawn_history_worker(
     })
 }
 
-fn query_history_worker_process(
-    worker: &mut HistoryWorkerProcess,
+fn query_worker_request(
+    worker: &mut RuntimeQueryWorker,
     args: &[&str],
-) -> HistoryWorkerOutcome {
+) -> QueryWorkerOutcome {
     if matches!(worker.child.try_wait(), Ok(Some(_)) | Err(_)) {
-        return HistoryWorkerOutcome::TransportError("worker exited".to_string());
+        return QueryWorkerOutcome::TransportError("worker exited".to_string());
     }
     let id = worker.next_id;
     worker.next_id = worker.next_id.wrapping_add(1).max(1);
     let request = serde_json::json!({ "id": id, "args": args });
     let Some(stdin) = worker.stdin.as_mut() else {
-        return HistoryWorkerOutcome::TransportError("worker stdin closed".to_string());
+        return QueryWorkerOutcome::TransportError("worker stdin closed".to_string());
     };
     if let Err(error) = writeln!(stdin, "{request}").and_then(|_| stdin.flush()) {
-        return HistoryWorkerOutcome::TransportError(format!("write failed: {error}"));
+        return QueryWorkerOutcome::TransportError(format!("write failed: {error}"));
     }
     let mut line = String::new();
     match worker.stdout.read_line(&mut line) {
-        Ok(0) => return HistoryWorkerOutcome::TransportError("worker eof".to_string()),
+        Ok(0) => return QueryWorkerOutcome::TransportError("worker eof".to_string()),
         Ok(_) => {}
         Err(error) => {
-            return HistoryWorkerOutcome::TransportError(format!("read failed: {error}"));
+            return QueryWorkerOutcome::TransportError(format!("read failed: {error}"));
         }
     }
     let response: Value = match serde_json::from_str(line.trim()) {
         Ok(value) => value,
         Err(error) => {
-            return HistoryWorkerOutcome::TransportError(format!("invalid json: {error}"));
+            return QueryWorkerOutcome::TransportError(format!("invalid json: {error}"));
         }
     };
     if response.get("id").and_then(Value::as_u64) != Some(id) {
-        return HistoryWorkerOutcome::TransportError("mismatched response id".to_string());
+        return QueryWorkerOutcome::TransportError("mismatched response id".to_string());
     }
     if response.get("ok").and_then(Value::as_bool) == Some(true) {
         match response.get("result") {
-            Some(result) => HistoryWorkerOutcome::Ok(result.clone()),
-            None => HistoryWorkerOutcome::TransportError("missing result field".to_string()),
+            Some(result) => QueryWorkerOutcome::Ok(result.clone()),
+            None => QueryWorkerOutcome::TransportError("missing result field".to_string()),
         }
     } else {
         let detail = response
@@ -4308,32 +4382,46 @@ fn query_history_worker_process(
             .and_then(Value::as_str)
             .unwrap_or("runtime 命令失败")
             .to_string();
-        HistoryWorkerOutcome::AppError(detail)
+        QueryWorkerOutcome::AppError(detail)
     }
 }
 
-fn run_history_worker_json(
+fn run_query_worker_json(
     app: &AppHandle,
+    lane: QueryWorkerLane,
     runtime: &Path,
     resource_dir: Option<&Path>,
     args: &[&str],
 ) -> Option<Result<Value, String>> {
+    let worker_script = query_worker_entrypoint(runtime);
+    if !worker_script.exists() {
+        return None;
+    }
     let state = app.state::<AppState>();
-    let mut guard = state.history_worker.lock().ok()?;
+    let slot = match lane {
+        QueryWorkerLane::History => &state.history_worker,
+        QueryWorkerLane::General => &state.query_worker,
+        QueryWorkerLane::IsolatedProcess => return None,
+    };
+    let lane_label = lane.label();
+    let mut guard = slot.lock().ok()?;
     for attempt in 0..2 {
         let needs_spawn = match guard.as_mut() {
             Some(worker) => {
                 worker.runtime != runtime
+                    || worker.worker_script != worker_script
                     || matches!(worker.child.try_wait(), Ok(Some(_)) | Err(_))
             }
             None => true,
         };
         if needs_spawn {
             *guard = None;
-            match spawn_history_worker(runtime, resource_dir) {
+            match spawn_query_worker(runtime, &worker_script, resource_dir) {
                 Ok(worker) => *guard = Some(worker),
                 Err(error) => {
-                    append_desktop_log(&format!("history worker spawn failed: {error}"));
+                    append_desktop_log(&format!(
+                        "query worker spawn failed lane={lane_label}: {error}"
+                    ));
                     return None;
                 }
             }
@@ -4341,12 +4429,12 @@ fn run_history_worker_json(
         let Some(worker) = guard.as_mut() else {
             return None;
         };
-        match query_history_worker_process(worker, args) {
-            HistoryWorkerOutcome::Ok(value) => return Some(Ok(value)),
-            HistoryWorkerOutcome::AppError(detail) => return Some(Err(detail)),
-            HistoryWorkerOutcome::TransportError(error) => {
+        match query_worker_request(worker, args) {
+            QueryWorkerOutcome::Ok(value) => return Some(Ok(value)),
+            QueryWorkerOutcome::AppError(detail) => return Some(Err(detail)),
+            QueryWorkerOutcome::TransportError(error) => {
                 append_desktop_log(&format!(
-                    "history worker transport error attempt={attempt}: {error}"
+                    "query worker transport error lane={lane_label} attempt={attempt}: {error}"
                 ));
                 *guard = None;
             }
@@ -4355,8 +4443,11 @@ fn run_history_worker_json(
     None
 }
 
-fn shutdown_history_worker(state: &AppState) {
+fn shutdown_query_worker(state: &AppState) {
     if let Ok(mut guard) = state.history_worker.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = state.query_worker.lock() {
         *guard = None;
     }
 }
@@ -4373,25 +4464,27 @@ fn run_runtime_json(app: &AppHandle, args: &[&str]) -> Result<Value, String> {
     let command_name = args.first().copied().unwrap_or("unknown");
     append_desktop_log(&format!("runtime query start command={command_name} admission_ms={admission_ms}"));
     let runtime = runtime_entrypoint(app)?;
-    let history_read = is_history_read(args);
-    let runtime = if history_read { runtime.with_file_name("history-cli.mjs") } else { runtime };
     let resource_dir = app.path().resource_dir().ok();
-    if history_read {
-        if let Some(worker_result) = run_history_worker_json(app, &runtime, resource_dir.as_deref(), args) {
+    let lane = query_worker_lane(args);
+    if lane != QueryWorkerLane::IsolatedProcess {
+        if let Some(worker_result) = run_query_worker_json(app, lane, &runtime, resource_dir.as_deref(), args) {
             let elapsed_ms = started.elapsed().as_millis();
+            let lane_label = lane.label();
             match &worker_result {
                 Ok(_) => append_desktop_log(&format!(
-                    "runtime query complete command={command_name} worker=true elapsed_ms={elapsed_ms}"
+                    "runtime query complete command={command_name} worker=true lane={lane_label} elapsed_ms={elapsed_ms}"
                 )),
                 Err(detail) => append_desktop_log(&format!(
-                    "runtime query failed command={command_name} worker=true elapsed_ms={elapsed_ms} detail={detail}"
+                    "runtime query failed command={command_name} worker=true lane={lane_label} elapsed_ms={elapsed_ms} detail={detail}"
                 )),
             }
             return worker_result;
         }
     }
-    let output = runtime_command(&runtime, resource_dir.as_deref())
-        .arg(runtime)
+    let history_read = is_history_read(args);
+    let fallback_entry = if history_read { runtime.with_file_name("history-cli.mjs") } else { runtime };
+    let output = runtime_command(&fallback_entry, resource_dir.as_deref())
+        .arg(fallback_entry)
         .args(args)
         .output()
         .map_err(|error| {
@@ -4875,7 +4968,7 @@ pub fn run() {
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
             let state = app_handle.state::<AppState>();
             let _ = cancel_all_runtime_processes(state.inner());
-            shutdown_history_worker(state.inner());
+            shutdown_query_worker(state.inner());
             let _ = stop_dream_maintenance_impl(&app_handle, &state.dream_maintenance);
             notifications::shutdown();
         }
@@ -4927,6 +5020,75 @@ mod tests {
             vec!["recovery"], vec!["thread", "--operation", "fork", "--summary", "true"]] {
             assert!(!is_history_read(&args));
         }
+    }
+
+    #[test]
+    fn query_worker_lanes_isolate_history_reads_from_heavy_commands() {
+        // Fast read-only history queries stay on their own dedicated worker lane.
+        assert_eq!(
+            query_worker_lane(&["thread-events", "--thread-id", "t1"]),
+            QueryWorkerLane::History
+        );
+        assert_eq!(
+            query_worker_lane(&["dashboard", "--summary", "true"]),
+            QueryWorkerLane::History
+        );
+        assert_eq!(
+            query_worker_lane(&["thread", "--operation", "list", "--summary", "true"]),
+            QueryWorkerLane::History
+        );
+        assert_eq!(
+            query_worker_lane(&["thread", "--operation", "get", "--summary", "true"]),
+            QueryWorkerLane::History
+        );
+
+        // Lightweight general host queries share the general worker lane.
+        assert_eq!(query_worker_lane(&["health"]), QueryWorkerLane::General);
+        assert_eq!(
+            query_worker_lane(&["memory", "--operation", "list"]),
+            QueryWorkerLane::General
+        );
+        assert_eq!(
+            query_worker_lane(&["plugin", "--operation", "list"]),
+            QueryWorkerLane::General
+        );
+        assert_eq!(
+            query_worker_lane(&["dream", "--operation", "list"]),
+            QueryWorkerLane::General
+        );
+        assert_eq!(
+            query_worker_lane(&["capacity"]),
+            QueryWorkerLane::General
+        );
+
+        // Heavy/long-running commands must run in isolated child processes so
+        // they never head-of-line block history or general queries.
+        for args in [
+            vec![],
+            vec!["task", "--prompt", "hi"],
+            vec!["supervise"],
+            vec!["dream", "supervise"],
+            vec!["dream", "--operation", "run"],
+            vec!["dream", "--operation", "daemon"],
+            vec!["recovery", "--workspace", "C:/repo"],
+            vec!["dashboard", "--timeline-limit", "0"],
+            vec!["dashboard"],
+            vec!["harness-events", "vacuum"],
+            vec!["harness-events", "archive-thread", "--thread-id", "t1"],
+            vec!["read-model", "--timeline-cursor", "0", "--timeline-limit", "50"],
+            vec!["rebuild-read-model"],
+            vec!["export-data", "--scope", "all"],
+            vec!["support-bundle"],
+        ] {
+            assert_eq!(
+                query_worker_lane(&args),
+                QueryWorkerLane::IsolatedProcess,
+                "expected isolated process for {args:?}"
+            );
+        }
+
+        let entry = query_worker_entrypoint(Path::new("C:/app/runtime/src/index.mjs"));
+        assert!(entry.ends_with(Path::new("host").join("query-worker.mjs")));
     }
 
     #[test]

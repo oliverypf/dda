@@ -12,7 +12,7 @@ import { listenOnFetchablePort } from '../../runtime/test/helpers/listen-loopbac
 // and that runtime/src/index.mjs emitEvent whitelist fields reach CLI jsonl.
 
 const BIN = fileURLToPath(new URL('../bin/dda.mjs', import.meta.url));
-const INDEX_MJS = fileURLToPath(new URL('../../runtime/src/index.mjs', import.meta.url));
+const INDEX_MJS = fileURLToPath(new URL('../../runtime/src/host/task-runner-hooks.mjs', import.meta.url));
 
 const sse = (chunks) => [...chunks.map((chunk) => `data: ${JSON.stringify(chunk)}`), 'data: [DONE]'].join('\n\n') + '\n\n';
 
@@ -146,10 +146,10 @@ test('T26 index.mjs emitEvent whitelist source includes effectApplied/idempotent
   const source = await readFile(INDEX_MJS, 'utf8');
   // Anchor on the stream_retry discardedTextChars forward (freeze §2.3), not an
   // earlier emitEvent(event.kind) helper such as role-turn projection.
-  const anchor = "discardedTextChars: event.discardedTextChars";
+  const anchor = "event.kind === 'model.stream_retry'";
   const at = source.indexOf(anchor);
-  assert.ok(at > 0, 'discardedTextChars whitelist forward missing from index.mjs');
-  const window = source.slice(Math.max(0, at - 1200), at + 400);
+  assert.ok(at > 0, 'model.stream_retry whitelist forward missing from task-runner-hooks.mjs');
+  const window = source.slice(Math.max(0, at - 1200), at + 800);
   assert.match(window, /effectApplied:\s*true/);
   assert.match(window, /idempotentReplay:\s*true/);
   assert.match(window, /discardedTextChars:\s*event\.discardedTextChars/);

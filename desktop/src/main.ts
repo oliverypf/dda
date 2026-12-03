@@ -2,6 +2,7 @@ import Archive from 'lucide/dist/esm/icons/archive.mjs';
 import ArrowLeft from 'lucide/dist/esm/icons/arrow-left.mjs';
 import Bot from 'lucide/dist/esm/icons/bot.mjs';
 import Brain from 'lucide/dist/esm/icons/brain.mjs';
+import Check from 'lucide/dist/esm/icons/check.mjs';
 import CheckCircle2 from 'lucide/dist/esm/icons/circle-check.mjs';
 import ChevronDown from 'lucide/dist/esm/icons/chevron-down.mjs';
 import ChevronRight from 'lucide/dist/esm/icons/chevron-right.mjs';
@@ -149,6 +150,7 @@ import type { RuntimeEvent, WorkspaceGrant } from './domain/models';
 import { syncKeyedList, syncKeyedListIncrementally, syncRegionContent } from './ui/keyed-list';
 import { LiveTimeline } from './ui/live-timeline';
 import { renderMarkdown } from './ui/markdown';
+import { createTimelineCopyController } from './ui/timeline-copy';
 import { ComputerAccessController } from './domain/computer-access-controller';
 import { createComputerAccessControls } from './ui/computer-access-controls';
 import { ACCESS_PILL_ON, ACCESS_PILL_OFF, ACCESS_COMPOSER_NOTE_ON } from './domain/computer-access';
@@ -3655,63 +3657,13 @@ const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
         </${tag}>`;
 };
 
-const copyTimelineText = async (text: string): Promise<void> => {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
-  }
-  const textarea = document.createElement('textarea');
-  textarea.value = text;
-  textarea.setAttribute('readonly', '');
-  textarea.style.position = 'fixed';
-  textarea.style.left = '-9999px';
-  document.body.append(textarea);
-  textarea.select();
-  const copied = document.execCommand('copy');
-  textarea.remove();
-  if (!copied) throw new Error('当前环境不允许访问剪贴板');
-};
+const timelineCopy = createTimelineCopyController({
+  renderIcons: (root) => historyIcons(root)
+});
 
-const ensureTimelineCopyStyles = (): void => {
-  if (document.getElementById('timeline-copy-styles')) return;
-  const style = document.createElement('style');
-  style.id = 'timeline-copy-styles';
-  style.textContent = `
-    .timeline-message-actions { display: flex; justify-content: flex-end; min-height: 28px; margin-top: 6px; }
-    .timeline-copy-button { opacity: 0; transition: opacity 120ms ease; }
-    .timeline-content:hover .timeline-copy-button,
-    .timeline-content:focus-within .timeline-copy-button,
-    .timeline-copy-button[aria-busy="true"] { opacity: 1; }
-  `;
-  document.head.append(style);
-};
-
-const copyTimelineItem = async (itemId: string, button: HTMLButtonElement): Promise<void> => {
+const copyTimelineItem = (itemId: string, button: HTMLButtonElement): Promise<void> => {
   const item = model.timeline.find((candidate) => candidate.itemId === itemId);
-  if (!item?.body.trim()) return;
-  const status = button.querySelector<HTMLElement>('.sr-only');
-  const previousLabel = status?.textContent ?? '复制';
-  button.disabled = true;
-  button.setAttribute('aria-busy', 'true');
-  try {
-    await copyTimelineText(item.body);
-    button.title = '已复制';
-    button.setAttribute('aria-label', '已复制');
-    if (status) status.textContent = '已复制';
-  } catch {
-    button.title = '复制失败';
-    button.setAttribute('aria-label', '复制失败');
-    if (status) status.textContent = '复制失败';
-  } finally {
-    window.setTimeout(() => {
-      if (!button.isConnected) return;
-      button.disabled = false;
-      button.removeAttribute('aria-busy');
-      button.title = '复制模型回复';
-      button.setAttribute('aria-label', '复制模型回复');
-      if (status) status.textContent = previousLabel;
-    }, 1200);
-  }
+  return timelineCopy.copyItem(item, button);
 };
 
 const timelineItemHtml = (item: TimelineItem): string => {
@@ -3744,10 +3696,7 @@ const timelineItemHtml = (item: TimelineItem): string => {
   
   // 对话回复和其他事件：保持原样式
   const copyable = (item.kind === 'AGENT' || item.kind === 'USER') && item.body.trim().length > 0;
-  const copyLabel = item.kind === 'USER' ? '复制用户输入' : '复制模型回复';
-  const copyButton = copyable
-    ? `<button class="icon-button small timeline-copy-button" type="button" data-action="copy-timeline-item" data-item-id="${escapeHtml(item.itemId)}" aria-label="${copyLabel}" title="${copyLabel}"><i data-lucide="copy" aria-hidden="true"></i><span class="sr-only">复制</span></button>`
-    : '';
+  const copyButton = copyable ? timelineCopy.buttonHtml(item, escapeHtml) : '';
   return `
         <article class="timeline-item timeline-${escapeHtml(item.kind.toLowerCase())}" data-status="${escapeHtml(item.status)}" data-item-id="${escapeHtml(item.itemId)}"${item.toolName ? ` data-tool-name="${escapeHtml(item.toolName)}"` : ''}>
           <div class="timeline-marker" aria-hidden="true">
@@ -3802,7 +3751,7 @@ const timelineEntryHtml = (entry: TimelineRenderEntry): string => {
 };
 
 const historyIcons = (root: ParentNode): void => createIcons({ icons: {
-  Bot, Brain, UserRound, CircleAlert, CheckCircle2, Copy, TerminalSquare, SquareTerminal: TerminalSquare, File, Folder,
+  Bot, Brain, UserRound, CircleAlert, Check, CheckCircle2, Copy, TerminalSquare, SquareTerminal: TerminalSquare, File, Folder,
   ShieldCheck, LoaderCircle, History, ImagePlus, ChevronDown, ChevronRight, ArrowLeft, FolderOpen,
   XCircle, Cpu, FileCog, PanelRight, Gauge, HeartPulse, ListTree, LayoutDashboard, Square,
   RotateCcwClock: History, Database, Settings, Archive, Plus, Search, Send, Waypoints
@@ -5606,7 +5555,6 @@ const renderSecondaryPageLive = (): void => {
 };
 
 const render = (): void => {
-  ensureTimelineCopyStyles();
   if (model.runtime.releaseChannel) app.dataset.releaseChannel = model.runtime.releaseChannel;
   const promptError = app.querySelector<HTMLElement>('#composer-prompt-error');
   if (promptError) { promptError.hidden = !composerPromptError; promptError.textContent = composerPromptError; }
@@ -5796,10 +5744,12 @@ const render = (): void => {
       ArrowLeft,
       Bot,
       Brain,
+      Check,
       CheckCircle2,
       ChevronDown,
       ChevronRight,
       CircleAlert,
+      Copy,
       Cpu,
       Database,
       File,

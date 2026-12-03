@@ -1,0 +1,130 @@
+import { createGitObserver } from '../git-observer.mjs';
+
+const PRE_ACTION_GIT_REUSE_TTL_MS = 2500;
+const PRE_ACTION_REUSABLE_KINDS = new Set(['ACTION_AUTHORIZED', 'ACTION_LEASED']);
+
+/**
+ * Coordinates pre/post-action Git audit checkpoints and trajectory action
+ * events for a single task run, reusing fresh pre-action git observations
+ * across immediate ACTION_REQUESTED -> ACTION_AUTHORIZED -> ACTION_LEASED
+ * transitions while always re-sampling post-execution checkpoints.
+ */
+export function createTaskGitAudit({
+  runId,
+  getWorkspaceRoot,
+  isDeferredWorkspace,
+  gitAudit,
+  trajectory,
+  gitObserverTimeoutMs = 60_000,
+  gitObserverUntracked = 'normal',
+  onInitialObservation
+}) {
+  let gitAuditLoadError;
+  let gitObserver;
+  let lastPreActionGitObservation;
+
+  const appendGitAuditCheckpoint = async (checkpointKind, correlation = {}, details = {}) => {
+    const workspaceRoot = getWorkspaceRoot();
+    if (isDeferredWorkspace() && !workspaceRoot) return {};
+    if (!gitObserver) {
+      try {
+        await gitAudit.load();
+      } catch (error) {
+        gitAuditLoadError = error instanceof Error ? error.message.slice(0, 120) : 'GIT_AUDIT_LOAD_FAILED';
+      }
+      gitObserver = createGitObserver({
+        workspaceRoot,
+        timeoutMs: gitObserverTimeoutMs,
+        untrackedFiles: gitObserverUntracked
+      });
+    }
+    const safeCorrelation = Object.fromEntries(
+      Object.entries(correlation).filter(([, value]) => typeof value === 'string' && value.trim())
+    );
+    const operationId = safeCorrelation.operationId;
+    let observation;
+    let errorCode = gitAuditLoadError;
+    const canReusePreAction = !errorCode
+      && PRE_ACTION_REUSABLE_KINDS.has(checkpointKind)
+      && operationId
+      && lastPreActionGitObservation?.operationId === operationId
+      && lastPreActionGitObservation.observation
+      && (Date.now() - lastPreActionGitObservation.capturedAtMs) <= PRE_ACTION_GIT_REUSE_TTL_MS;
+    if (canReusePreAction) {
+      observation = lastPreActionGitObservation.observation;
+    } else {
+      try {
+        if (errorCode) throw new Error(errorCode);
+        observation = await gitObserver.snapshot({ reason: 'OBSERVATION' });
+        if (checkpointKind === 'ACTION_REQUESTED' && operationId && observation) {
+          lastPreActionGitObservation = { operationId, observation, capturedAtMs: Date.now() };
+        } else if (!PRE_ACTION_REUSABLE_KINDS.has(checkpointKind)) {
+          lastPreActionGitObservation = undefined;
+        }
+      } catch (error) {
+        lastPreActionGitObservation = undefined;
+        errorCode = error instanceof Error ? error.message.slice(0, 120) : 'GIT_OBSERVER_FAILED';
+      }
+    }
+    const event = await trajectory.append({
+      runId,
+      kind: 'GitStateObserved',
+      payload: {
+        checkpointKind,
+        ...(Object.keys(safeCorrelation).length > 0 ? { correlation: safeCorrelation } : {}),
+        ...(Object.keys(details).length > 0 ? { details } : {}),
+        ...(observation ? { observation } : {}),
+        ...(errorCode ? { errorCode } : {})
+      },
+      sensitivity: 'SECURITY_AUDIT'
+    });
+    try {
+      const checkpoint = await gitAudit.append({
+        runId,
+        eventId: event.eventId,
+        eventSequence: event.sequence,
+        checkpointKind,
+        status: details.auditStatus ?? (errorCode ? 'AUDIT_DEGRADED' : 'READY'),
+        ...(details.scopeSnapshotDigest ? { scopeSnapshotDigest: details.scopeSnapshotDigest } : {}),
+        ...(observation?.observationDigest ? { observationDigest: observation.observationDigest } : {}),
+        trajectoryRootDigest: event.recordDigest,
+        ...(observation ? { observation } : {}),
+        ...(errorCode ? { errorCode } : {}),
+        ...(Object.keys(safeCorrelation).length > 0 ? { correlation: safeCorrelation } : {})
+      });
+      return { event, checkpoint };
+    } catch (error) {
+      return {
+        event,
+        checkpoint: undefined,
+        status: 'AUDIT_DEGRADED',
+        errorCode: error instanceof Error ? error.message.slice(0, 120) : 'GIT_AUDIT_STORE_FAILED'
+      };
+    }
+  };
+
+  const appendActionEvent = (kind, payload) => trajectory.append({
+    runId,
+    kind,
+    payload,
+    sensitivity: 'SECURITY_AUDIT'
+  });
+
+  const startGitAudit = async ({ setRuntimePhase, resumeRequested, thread, resumeSourceRunId }) => {
+    setRuntimePhase('INITIAL_GIT_AUDIT');
+    const initialAudit = await appendGitAuditCheckpoint(
+      resumeRequested ? 'RESUME_STARTED' : 'RUN_STARTED',
+      thread ? { threadId: thread.id } : {},
+      resumeSourceRunId ? { resumedFromRunId: resumeSourceRunId } : {}
+    );
+    const observation = initialAudit.checkpoint?.observation ?? initialAudit.event?.payload?.observation;
+    onInitialObservation?.(observation);
+    return observation;
+  };
+
+  return {
+    appendGitAuditCheckpoint,
+    appendActionEvent,
+    startGitAudit
+  };
+}

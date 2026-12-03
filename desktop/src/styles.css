@@ -532,6 +532,24 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .timeline-status-error { border-color: #efc8c8; color: var(--red); background: #fff7f7; }
 .timeline-body { max-width: 100%; min-width: 0; overflow-wrap: anywhere; word-break: break-word; font-size: 13px; line-height: 1.7; }
 .timeline-body:empty { display: none; }
+.timeline-message-actions { display: flex; justify-content: flex-end; min-height: 28px; margin-top: 6px; }
+.timeline-copy-button { opacity: 0; transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease, border-color 120ms ease; }
+.timeline-content:hover .timeline-copy-button,
+.timeline-content:focus-within .timeline-copy-button,
+.timeline-copy-button[aria-busy="true"],
+.timeline-copy-button[data-copy-state] { opacity: 1; }
+.timeline-copy-button[data-copy-state="copied"],
+.timeline-copy-button[data-copy-state="copied"]:hover {
+  color: var(--green);
+  border-color: #cbe7d8;
+  background: #edf8f2;
+}
+.timeline-copy-button[data-copy-state="error"],
+.timeline-copy-button[data-copy-state="error"]:hover {
+  color: var(--red);
+  border-color: #f3cccc;
+  background: #fff0f0;
+}
 
 /* Codex-style tool execution steps */
 .timeline-thinking-item { border: 1px solid #e4e8ef; border-radius: 8px; padding: 0 !important; background: #fafbfc; display: block !important; }

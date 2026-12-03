@@ -1,0 +1,184 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { join, resolve } from 'node:path';
+import {
+  arg,
+  argValue,
+  argValuesAll,
+  currentArgs,
+  currentCommand,
+  currentEventOutput,
+  hasFlag,
+  isInProcessCliContext,
+  positionalOperation,
+  runWithCliContext,
+  writeStdout
+} from '../src/host/cli-args-and-commands.mjs';
+import { dispatchHostCommand, IN_PROCESS_SAFE_COMMANDS, isInProcessSafeCommand } from '../src/host/command-dispatcher.mjs';
+import { buildHostProtectedPaths } from '../src/host/task-workspace-wiring.mjs';
+import { createTaskGitAudit } from '../src/host/task-git-audit.mjs';
+import { createTaskDecisionRecorder } from '../src/host/task-decision-recorder.mjs';
+import { createRecoveryTelemetryHooks, createTaskRunnerEventHook } from '../src/host/task-runner-hooks.mjs';
+
+test('runWithCliContext isolates argv, flags, positional args, and stdout without mutating process.argv', async () => {
+  const originalArgv = [...process.argv];
+  assert.equal(isInProcessCliContext(), false);
+
+  const captured = [];
+  const res = await runWithCliContext({
+    command: 'thread',
+    args: ['get', '--thread-id', 'thr-42', '--resume', '--image=a.png', '--image', 'b.png', '--events', 'stdout'],
+    onStdout: (chunk) => captured.push(chunk)
+  }, async () => {
+    assert.equal(isInProcessCliContext(), true);
+    assert.equal(currentCommand(), 'thread');
+    assert.equal(positionalOperation('list'), 'get');
+    assert.equal(argValue('--thread-id'), 'thr-42');
+    assert.equal(arg('--missing', 'fallback'), 'fallback');
+    assert.equal(hasFlag('--resume'), true);
+    assert.equal(hasFlag('--defer-workspace'), false);
+    assert.deepEqual(argValuesAll('--image'), ['a.png', 'b.png']);
+    assert.equal(currentEventOutput(), 'stdout');
+    assert.equal(currentArgs()[0], 'get');
+    writeStdout('hello\n');
+    return 'ok';
+  });
+
+  assert.equal(res, 'ok');
+  assert.deepEqual(captured, ['hello\n']);
+  assert.deepEqual(process.argv, originalArgv);
+  assert.equal(isInProcessCliContext(), false);
+});
+
+test('dispatchHostCommand runs read-only commands in-process and keeps task/supervise outside safe set', async () => {
+  assert.equal(isInProcessSafeCommand('health'), true);
+  assert.equal(isInProcessSafeCommand('support-info'), true);
+  assert.equal(isInProcessSafeCommand('task'), false);
+  assert.equal(isInProcessSafeCommand('supervise'), false);
+  assert.ok(IN_PROCESS_SAFE_COMMANDS.has('dashboard'));
+
+  const info = await dispatchHostCommand('support-info', { args: [] });
+  assert.equal(info.ok, true);
+  assert.equal(info.schemaVersion, '1.0');
+
+  const health = await dispatchHostCommand('health', { args: [] });
+  assert.equal(health.ok, true);
+  assert.equal(health.runtime.platform, process.platform);
+});
+
+test('buildHostProtectedPaths protects host config files, runtime stores, and WAL/SHM locks', () => {
+  const storePath = resolve('/tmp/demo/hmcodex.db');
+  const { hostReadProtectedPaths, hostProtectedPaths } = buildHostProtectedPaths({
+    requestedWorkspace: resolve('/tmp/project'),
+    runtimeStorePaths: [storePath],
+    env: { LOCALAPPDATA: resolve('/tmp/localappdata') }
+  });
+  assert.ok(hostReadProtectedPaths.includes(storePath));
+  assert.ok(hostReadProtectedPaths.includes(`${storePath}-wal`));
+  assert.ok(hostReadProtectedPaths.includes(`${storePath}-shm`));
+  assert.ok(hostReadProtectedPaths.includes(`${storePath}.lock`));
+  assert.ok(hostProtectedPaths.some((p) => p.endsWith(join('dda', 'desktop-builds'))));
+});
+
+test('createTaskGitAudit skips checkpoint when workspace is deferred and unbound', async () => {
+  const appended = [];
+  const audit = createTaskGitAudit({
+    runId: 'run-1',
+    getWorkspaceRoot: () => '',
+    isDeferredWorkspace: () => true,
+    gitAudit: { load: async () => {}, append: async () => ({}) },
+    trajectory: { append: async (ev) => { appended.push(ev); return { eventId: 'ev-1', sequence: 1, recordDigest: 'sha256:' + '0'.repeat(64) }; } }
+  });
+  const skipped = await audit.appendGitAuditCheckpoint('RUN_STARTED');
+  assert.deepEqual(skipped, {});
+  assert.equal(appended.length, 0);
+
+  await audit.appendActionEvent('ActionAuthorized', { capability: 'file.write' });
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].kind, 'ActionAuthorized');
+});
+
+test('createTaskDecisionRecorder links events and records decisions cleanly', async () => {
+  const committed = [];
+  const recorder = createTaskDecisionRecorder({
+    runId: 'run-dec-1',
+    decisionTrace: {
+      propose: async (payload) => ({ decisionId: `dec-${payload.stepId}` }),
+      commit: async (id) => { committed.push(id); }
+    },
+    trajectory: { list: async () => [{ eventId: 'e1', sequence: 1, kind: 'ToolInvocationCompleted', atMs: 100 }] },
+    modelEgressLedger: { hasDurableSink: false, record: (entries) => entries },
+    getModelRegistry: () => undefined,
+    getModelConfig: () => ({ baseURL: 'https://api.example.com/v1' }),
+    getFinalVerificationDecision: () => undefined,
+    logger: { error() {} }
+  });
+
+  recorder.setDecisionSnapshot('feature', { a: 1 });
+  const ev = await recorder.collectDecisionEvidence({ kinds: ['ToolInvocationCompleted'] });
+  assert.equal(ev.length, 1);
+  assert.equal(ev[0].eventId, 'e1');
+
+  const dec = await recorder.recordDecision({
+    stepId: 'step-1',
+    role: 'host',
+    roleContextId: 'ctx-1',
+    decisionType: 'TEST',
+    summary: 'test decision',
+    actionKind: 'TEST'
+  });
+  assert.equal(dec.decisionId, 'dec-step-1');
+  assert.deepEqual(committed, ['dec-step-1']);
+  assert.deepEqual(recorder.decisionIds, ['dec-step-1']);
+
+  recorder.linkDecisionEvent(dec, { eventId: 'e1' });
+  assert.deepEqual(recorder.decisionProducedEvents.get('dec-step-1'), ['e1']);
+});
+
+test('createRecoveryTelemetryHooks and createTaskRunnerEventHook project events cleanly', async () => {
+  const emitted = [];
+  const trajectoryEvents = [];
+  const { agentMiss, preflight } = createRecoveryTelemetryHooks({
+    harnessProgress: { snapshot: () => ({ writesApplied: 2, successfulWrites: 1, toolResults: 3 }) },
+    emitEvent: (kind, payload) => emitted.push({ kind, payload }),
+    canWriteInStep: true,
+    stepRequiresMutation: true,
+    requiresWorkspaceMutation: true
+  });
+  assert.deepEqual(agentMiss.getWriteCounts(), { writesApplied: 2, successfulWrites: 1 });
+  assert.equal(preflight.getRequiresWorkspaceMutation(), true);
+  preflight.onIntercept({ writesApplied: 0, interceptOrdinal: 1, toolCount: 3 });
+  assert.equal(emitted[0].kind, 'harness.preflight_require_write');
+
+  let text = '';
+  let reasoning = '';
+  const actions = [{ id: 'c1', name: 'workspace.read' }];
+  const onEvent = createTaskRunnerEventHook({
+    runId: 'run-ev',
+    stepId: 'execute',
+    attempt: 1,
+    verificationActions: actions,
+    recordedToolCallRequestIds: new Set(),
+    trajectory: { append: async (ev) => trajectoryEvents.push(ev) },
+    emitEvent: (kind, payload) => emitted.push({ kind, payload }),
+    progressSnapshot: () => ({ toolResults: 1 }),
+    appendResponseText: (t) => { text += t; },
+    discardResponseText: (n) => { text = text.slice(0, Math.max(0, text.length - n)); },
+    appendReasoningText: (t) => { reasoning += t; },
+    discardReasoningText: (n) => { reasoning = reasoning.slice(0, Math.max(0, reasoning.length - n)); }
+  });
+
+  await onEvent({ kind: 'model.text_delta', round: 1, text: 'hello world' });
+  await onEvent({ kind: 'model.reasoning_delta', round: 1, text: 'think' });
+  assert.equal(text, 'hello world');
+  assert.equal(reasoning, 'think');
+
+  await onEvent({ kind: 'model.stream_retry', round: 1, discardedTextChars: 6, discardedReasoningChars: 5 });
+  assert.equal(text, 'hello');
+  assert.equal(reasoning, '');
+
+  await onEvent({ kind: 'tool.result', round: 1, id: 'c1', name: 'workspace.read', ok: true, outputDigest: 'sha256:abc' });
+  assert.equal(actions[0].state, 'SUCCEEDED');
+  assert.equal(actions[0].outputDigest, 'sha256:abc');
+  assert.ok(emitted.some((e) => e.kind === 'harness.progress'));
+});

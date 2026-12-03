@@ -1,5 +1,5 @@
 import { spawn as nodeSpawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
 import {
@@ -10,17 +10,11 @@ import {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-// Default location of the monolithic runtime entry, relative to this package.
-// The facade drives the runtime as a supervised child process rather than
-// importing runtime/src/index.mjs — that module runs its CLI dispatch at import
-// time (top-level await), so it cannot be imported as a library. Spawning it
-// matches the documented topology: "运行时可以是同进程模块，也可以是客户端拉起的受监管子进程"
-// (docs/MULTI_PLATFORM_ARCHITECTURE.md §3). As behaviour is extracted out of the
-// monolith into @dda/harness-core, individual methods can switch from spawning
-// to in-process calls without changing this facade's surface.
 const DEFAULT_RUNTIME_ENTRY = resolve(HERE, '../../../runtime/src/index.mjs');
+const DEFAULT_HOST_DISPATCHER = resolve(HERE, '../../../runtime/src/host/command-dispatcher.mjs');
 
 const MAX_BUFFER_BYTES = 32 * 1024 * 1024;
+const VALID_MODES = new Set(['auto', 'in-process', 'subprocess']);
 
 const toFlag = (key) => `--${key.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`)}`;
 
@@ -69,23 +63,157 @@ const parseStdout = (stdout) => {
   return { events, result };
 };
 
+let cachedDispatcherPromise;
+const loadDefaultHostDispatcher = () => {
+  if (!cachedDispatcherPromise) {
+    cachedDispatcherPromise = import(pathToFileURL(DEFAULT_HOST_DISPATCHER).href).catch((error) => {
+      cachedDispatcherPromise = undefined;
+      throw error;
+    });
+  }
+  return cachedDispatcherPromise;
+};
+
 /**
  * HarnessFacade is the stable entry surface for platform shells.
  *
- * It deliberately exposes a small, contract-shaped API (invoke + a few named
- * commands) and never reaches into runtime internals. Safety is owned by the
- * runtime: the facade only forwards caller intent. In particular it never
- * injects an auto-approval and defaults to CONTROLLED without grants, preserving the
- * fail-closed approval semantics required by docs/LINUX_CLI_CONTRACT.md.
+ * Per ADR-0024, non-task query/control commands can execute in-process via the
+ * runtime's AsyncLocalStorage-backed command dispatcher (`mode: 'auto'` or
+ * `'in-process'`), eliminating cold Node spawn overhead while preserving the
+ * exact frozen result contract and fail-closed exit-code semantics.
+ *
+ * Side-effecting `task` and `supervise` invocations stay isolated in a
+ * supervised child process by default so OS process groups, approvals, and
+ * watchdogs remain intact.
  */
 export class HarnessFacade {
   constructor(options = {}) {
+    const mode = options.mode ?? 'auto';
+    if (!VALID_MODES.has(mode)) {
+      throw new TypeError(`HarnessFacade mode must be one of auto|in-process|subprocess; received ${String(mode)}`);
+    }
+    this.mode = mode;
     this.runtimeEntry = options.runtimeEntry ?? DEFAULT_RUNTIME_ENTRY;
+    this._customRuntimeEntry = options.runtimeEntry !== undefined;
     this.nodeBinary = options.nodeBinary ?? process.execPath;
     this.cwd = options.cwd ?? process.cwd();
+    this._customCwd = options.cwd !== undefined;
     this.env = options.env ?? process.env;
+    this._customEnv = options.env !== undefined;
     this.spawn = options.spawn ?? nodeSpawn;
+    this._customSpawn = options.spawn !== undefined;
+    this.inProcessDispatcher = options.inProcessDispatcher;
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 120_000;
+  }
+
+  _canUseInProcess(command, options) {
+    const requestedMode = options.mode ?? this.mode;
+    if (requestedMode === 'subprocess') return false;
+    if (this._customSpawn) return false;
+    if (options.stdin !== undefined) return false;
+    if (requestedMode === 'in-process') {
+      return command !== 'task' && command !== 'supervise';
+    }
+    // `auto` mode: use in-process only when environment/cwd/entry match the
+    // current process so custom env/cwd overrides still get true OS isolation.
+    if (this._customRuntimeEntry) return false;
+    if (this._customEnv || options.env !== undefined) return false;
+    if (this._customCwd || options.cwd !== undefined) return false;
+    return command !== 'task' && command !== 'supervise';
+  }
+
+  async _invokeInProcess(command, extraArgs, emitEvents, timeoutMs) {
+    const callArgs = emitEvents ? [...extraArgs, '--events', 'stdout'] : [...extraArgs];
+    let dispatcher = this.inProcessDispatcher;
+    if (!dispatcher) {
+      try {
+        dispatcher = await loadDefaultHostDispatcher();
+      } catch (error) {
+        return Object.freeze({
+          command,
+          args: Object.freeze([...extraArgs]),
+          ok: false,
+          result: null,
+          events: Object.freeze([]),
+          exitCode: EXIT_CODES.DEPENDENCY_ERROR,
+          childExitCode: null,
+          signal: null,
+          stdout: '',
+          stderr: String(error?.message ?? error),
+          timedOut: false,
+          transport: 'in-process'
+        });
+      }
+    }
+
+    if (typeof dispatcher.isInProcessSafeCommand === 'function' && !dispatcher.isInProcessSafeCommand(command)) {
+      return null;
+    }
+
+    let stdout = '';
+    let stdoutBytes = 0;
+    const captureStdout = (chunk) => {
+      const text = typeof chunk === 'string' ? chunk : String(chunk ?? '');
+      const bytes = Buffer.byteLength(text, 'utf8');
+      if (stdoutBytes + bytes <= MAX_BUFFER_BYTES) {
+        stdout += text;
+      }
+      stdoutBytes += bytes;
+    };
+
+    let timer = null;
+    let timedOut = false;
+    const runPromise = (async () => {
+      try {
+        const rawResult = await dispatcher.dispatchHostCommand(command, {
+          args: callArgs,
+          onStdout: captureStdout
+        });
+        if (rawResult !== undefined) {
+          captureStdout(`${JSON.stringify(rawResult)}\n`);
+        }
+        return { childExitCode: rawResult?.ok === false ? 1 : 0 };
+      } catch (error) {
+        const formatted = typeof dispatcher.formatHostCommandError === 'function'
+          ? dispatcher.formatHostCommandError(error)
+          : { ok: false, error: error instanceof Error ? error.message : String(error) };
+        captureStdout(`${JSON.stringify(formatted)}\n`);
+        return { childExitCode: 1 };
+      }
+    })();
+
+    const raceList = [runPromise];
+    if (timeoutMs > 0) {
+      raceList.push(new Promise((resolveTimeout) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolveTimeout({ childExitCode: null });
+        }, timeoutMs);
+        timer.unref?.();
+      }));
+    }
+
+    const { childExitCode } = await Promise.race(raceList);
+    if (timer) clearTimeout(timer);
+
+    const { events, result } = parseStdout(stdout);
+    const exitCode = timedOut
+      ? EXIT_CODES.RUNTIME_ERROR
+      : exitCodeForResult(result);
+    return Object.freeze({
+      command,
+      args: Object.freeze([...extraArgs]),
+      ok: result?.ok === true && !timedOut,
+      result: result ?? null,
+      events: Object.freeze(events),
+      exitCode,
+      childExitCode,
+      signal: null,
+      stdout,
+      stderr: '',
+      timedOut,
+      transport: 'in-process'
+    });
   }
 
   /**
@@ -93,7 +221,7 @@ export class HarnessFacade {
    *
    * Resolves (never rejects) with:
    *   { command, args, ok, result, events, exitCode, childExitCode,
-   *     signal, stdout, stderr, timedOut }
+   *     signal, stdout, stderr, timedOut, transport }
    *
    * `exitCode` is the stable CLI code from @dda/harness-model. It is derived
    * from the runtime result (fail-closed): a missing/garbled result is a
@@ -106,6 +234,17 @@ export class HarnessFacade {
     const extraArgs = Array.isArray(options.args) ? options.args : [];
     const emitEvents = options.events === true;
     const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
+
+    if (this._canUseInProcess(command, options)) {
+      return this._invokeInProcess(command, extraArgs, emitEvents, timeoutMs).then((outcome) => {
+        if (outcome !== null) return outcome;
+        return this._invokeSubprocess(command, extraArgs, emitEvents, timeoutMs, options);
+      });
+    }
+    return this._invokeSubprocess(command, extraArgs, emitEvents, timeoutMs, options);
+  }
+
+  _invokeSubprocess(command, extraArgs, emitEvents, timeoutMs, options) {
     const argv = [this.runtimeEntry, command, ...extraArgs];
     if (emitEvents) argv.push('--events', 'stdout');
 
@@ -141,7 +280,8 @@ export class HarnessFacade {
           signal: signal ?? null,
           stdout,
           stderr,
-          timedOut
+          timedOut,
+          transport: 'subprocess'
         }));
       };
 
@@ -168,7 +308,8 @@ export class HarnessFacade {
           signal: null,
           stdout,
           stderr: stderr + String(error?.message ?? error),
-          timedOut: false
+          timedOut: false,
+          transport: 'subprocess'
         }));
       });
       child.on('close', (code, signal) => finish(code, signal));

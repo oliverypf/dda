@@ -26,7 +26,8 @@ const checks = {
   'S3-04-approval-workbench': s.includes('renderApprovalCard') && s.includes('workbench-approvals'),
   // Timeline 「技术详情」 UI removed; eventId/sequence/digest stay on timeline items for export/audit.
   'S3-05-timeline-evidence': s.includes('evidenceKind') && s.includes('eventId: event.eventId') && s.includes('eventSequence: event.sequence') && /digest:\s*typeof payload\.digest/.test(s),
-  'S3-05-terminal-panel': s.includes('renderEvidencePanel') && s.includes('evidence-panel'),
+  // Top-of-workbench 「命令证据」 panel removed; terminal commands stay on timeline tool steps with terminal evidenceKind.
+  'S3-05-terminal-panel': s.includes("evidenceKind: 'terminal'") && s.includes('timeline-tool-step') && !s.includes('data-live-region="evidence"') && !s.includes('evidence-panel'),
   // The 完成报告/质量检查 panels (data-verification-unknown) were removed from the UI; UNKNOWN/ABSTAIN
   // verdicts still map to PENDING (never COMPLETE), and failures surface as a timeline reason line.
   'S3-05-verifier-unknown-not-success': s.includes("payload.status === 'FAIL' ? 'ERROR' : payload.status === 'PASS' ? 'COMPLETE' : 'PENDING'") && s.includes('evidenceKind: VERIFICATION_FAILURE_REASON'),

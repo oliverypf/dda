@@ -425,3 +425,53 @@ test('verifies each process field in the reported Chinese command summary', () =
   const partial = review(text + '，说明整体业务已经恢复');
   assert.deepEqual(partial.claims[0].remainingFields, ['说明整体业务已经恢复']);
 });
+
+test('recognizes package manager build and test invocations with leading options like --prefix', async () => {
+  const exePath = 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe';
+  const stdout = `DDA_BUILD_ARTIFACT ${JSON.stringify({ version: 1, path: exePath, disposition: 'GENERATED', sha256: digest })}`;
+  const prefixed = processReceipt('shell.execute', {
+    command: 'npm', args: ['--prefix', 'desktop', 'run', 'build:windows:full-local'], cwd: '.'
+  }, stdout);
+  assert.equal(prefixed?.kind, 'BUILD');
+  assert.deepEqual(prefixed.args, ['--prefix', 'desktop', 'run', 'build:windows:full-local']);
+  const receipt = await recordBuildTestReceipt(prefixed, 'build-prefix-1', async path => ({ ...await observe(path), sha256: digest }));
+  assert.equal(Object.hasOwn(receipt, 'artifactCwd'), false);
+  const requested = requestedBuildTestItems('编译exe');
+  const report = fixedBuildTestReport([receipt], requested);
+  assert.deepEqual(report.pending, []);
+  assert.deepEqual(report.items.map(item => [item.id, item.status]), [
+    ['build-command-result', 'VERIFIED'], ['test-result', 'NOT_REQUESTED'], ['build-artifact-origin', 'VERIFIED']
+  ]);
+
+  const cases = [
+    [['npm', ['--prefix=desktop', 'run', 'build:windows:full-local']], 'BUILD'],
+    [['npm', ['--silent', '--prefix', 'desktop', 'run', '--if-present', 'build:exe']], 'BUILD'],
+    [['npm', ['-w', 'desktop', 'run', 'build']], 'BUILD'],
+    [['npm', ['--prefix', 'desktop', 'test']], 'TEST'],
+    [['npm', ['--prefix', 'desktop', 'exec', 'vitest']], 'TEST'],
+    [['pnpm', ['-C', 'desktop', 'build']], 'BUILD'],
+    [['pnpm', ['--dir', 'desktop', 'run', 'test:unit']], 'TEST'],
+    [['pnpm', ['-w', 'run', 'build']], 'BUILD'],
+    [['yarn', ['--cwd', 'desktop', 'build']], 'BUILD'],
+    [['yarn', ['workspace', 'desktop', 'run', 'build']], 'BUILD'],
+    [['bun', ['--cwd', 'desktop', 'run', 'test']], 'TEST'],
+    [['npm', ['--prefix', 'desktop', 'run', 'lint']], undefined],
+    [['npm', ['--prefix', 'desktop', 'install']], undefined],
+    [['npm', ['run', '--', '--prefix', 'build']], undefined]
+  ];
+  for (const [[command, args], expected] of cases) {
+    const actual = processReceipt('shell.execute', { command, args }, '');
+    assert.equal(actual?.kind, expected, `${command} ${args.join(' ')}`);
+  }
+
+  assert.equal(requestedBuildTestItems('', ['npm --prefix desktop run build:windows:full-local']).build, true);
+
+  const relativeBuild = processReceipt('shell.execute', {
+    command: 'npm', args: ['--prefix', 'desktop', 'run', 'build:exe'], cwd: '.'
+  }, 'Built application at: target/dda.exe');
+  const fallbackReceipt = await recordBuildTestReceipt(relativeBuild, 'build-prefix-rel', async (path, cwd) => {
+    if (cwd !== 'desktop') return undefined;
+    return { path: `desktop/${path}`, absolutePath: `/work/desktop/${path}`, sizeBytes: 100, modifiedAtMs: 150 };
+  });
+  assert.deepEqual(fallbackReceipt.artifacts.map(file => file.path), ['desktop/target/dda.exe']);
+});

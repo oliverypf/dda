@@ -488,10 +488,23 @@ async function testExecution() {
   assert.equal(await page.evaluate(() => window.__executionTest.calls.filter(call => call.command === 'resolve_runtime_approval' && call.args.requestId === 'approval-confirm-expire').length), 0);
   results.push({ name: 'high-risk confirmation defaults to return; Enter and Escape cannot accidentally approve; explicit approval dispatches once; expiration dismisses stale confirmation' });
 
+  const openPastApprovals = async () => {
+    if (!(await page.locator('.app-shell').getAttribute('class')).includes('context-open')) {
+      await page.locator('.context-toggle[data-action="toggle-context"]').click();
+    }
+    await page.evaluate(() => {
+      for (const id of ['tools:permissions', 'permissions:past']) {
+        const el = document.querySelector(`details[data-disclosure-id="${id}"]`);
+        if (el && !el.open) el.querySelector('summary')?.click();
+      }
+    });
+  };
+  await openPastApprovals();
   await page.evaluate(() => window.__executionTest.emit('approval.requested', { requestId: 'approval-approved', intentId: 'intent-approved', capability: 'fixture.read', requestDigest: 'sha256:approved' }));
   await page.locator('[data-live-region="approvals"] [data-approved="true"]').click();
   await page.evaluate(() => window.__executionTest.emit('approval.resolved', { requestId: 'approval-approved', state: 'APPROVED' }));
-  const approvedCard = page.locator('[data-live-region="approvals"] [data-approval-id="approval-approved"]').first();
+  await page.waitForFunction(() => document.querySelectorAll('[data-live-region="approvals"] [data-approval-id="approval-approved"]').length === 0);
+  const approvedCard = page.locator('[data-disclosure-id="permissions:past"] [data-approval-id="approval-approved"]').first();
   await approvedCard.filter({ hasText: '正在重新检查策略' }).waitFor();
   assert.match(await approvedCard.innerText(), /正在重新检查策略/);
   assert.equal(await approvedCard.locator('[data-action="resolve-approval"]').count(), 0);
@@ -510,18 +523,21 @@ async function testExecution() {
     window.__executionTest.emit('approval.resolved', { requestId: 'approval-failed', state: 'APPROVED' });
     window.__executionTest.emit('lease.failed', { intentId: 'intent-failed', errorCode: 'FIXTURE_UNKNOWN_OUTCOME' });
   });
-  const failedCard = page.locator('[data-live-region="approvals"] [data-approval-id="approval-failed"]').first();
+  await page.waitForFunction(() => document.querySelectorAll('[data-live-region="approvals"] [data-approval-id="approval-failed"]').length === 0);
+  const failedCard = page.locator('[data-disclosure-id="permissions:past"] [data-approval-id="approval-failed"]').first();
   await failedCard.filter({ hasText: '授权不可继续使用' }).waitFor({ timeout: 3000 });
   assert.match(await failedCard.innerText(), /授权不可继续使用.*执行结果不确定/);
   assert.equal(await failedCard.locator('[data-action="resolve-approval"]').count(), 0);
   await page.evaluate(() => window.__executionTest.emit('approval.requested', { requestId: 'approval-expired', capability: 'fixture.read', requestDigest: 'sha256:expired' }));
   await page.evaluate(() => window.__executionTest.emit('approval.expired', { requestId: 'approval-expired' }));
+  await page.waitForFunction(() => document.querySelectorAll('[data-live-region="approvals"] [data-approval-id="approval-expired"]').length === 0);
   assert.equal(await page.locator('[data-action="resolve-approval"][data-approval-id="approval-expired"]').count(), 0);
-  results.push({ name: 'approval waits for policy lease before showing authorization; expired request has no actions' });
+  results.push({ name: 'resolved approvals hide from workbench while past list tracks lease lifecycle; expired request has no actions' });
   // The runtime may deliver expiration late: local deadlines must close the UI first.
   await page.evaluate(() => window.__executionTest.emit('approval.requested', { requestId: 'approval-timer', capability: 'fixture.read', requestDigest: 'sha256:timer', approvalExpiresAt: Date.now() + 400 }));
   await page.locator('[data-action="resolve-approval"][data-approval-id="approval-timer"]').first().waitFor();
-  await page.locator('[data-live-region="approvals"] [data-approval-id="approval-timer"]').filter({ hasText: '审批已过期' }).waitFor();
+  await page.waitForFunction(() => document.querySelectorAll('[data-live-region="approvals"] [data-approval-id="approval-timer"]').length === 0);
+  await page.locator('[data-disclosure-id="permissions:past"] [data-approval-id="approval-timer"]').filter({ hasText: '审批已过期' }).waitFor();
   assert.equal(await page.locator('[data-action="resolve-approval"][data-approval-id="approval-timer"]').count(), 0);
   await page.evaluate(() => window.__executionTest.emit('approval.requested', { requestId: 'approval-clock', capability: 'fixture.read', requestDigest: 'sha256:clock', approvalExpiresAt: Date.now() + 60000 }));
   await page.locator('[data-live-region="approvals"] [data-approved="true"][data-approval-id="approval-clock"]').waitFor();
@@ -532,7 +548,8 @@ async function testExecution() {
     try { document.querySelector('[data-approved="true"][data-approval-id="approval-clock"]').click(); }
     finally { Date.now = originalNow; }
   });
-  await page.locator('[data-live-region="approvals"] [data-approval-id="approval-clock"]').filter({ hasText: '审批已过期' }).waitFor();
+  await page.waitForFunction(() => document.querySelectorAll('[data-live-region="approvals"] [data-approval-id="approval-clock"]').length === 0);
+  await page.locator('[data-disclosure-id="permissions:past"] [data-approval-id="approval-clock"]').filter({ hasText: '审批已过期' }).waitFor();
   assert.equal(await page.evaluate(() => window.__executionTest.calls.some(c => c.command === 'resolve_runtime_approval' && ['approval-timer', 'approval-clock'].includes(c.args.requestId))), false);
   results.push({ name: 'local expiration disables both locations and rejects stale clicks before the timer fires' });
   await page.evaluate(() => { const transcript = document.querySelector('.transcript'); transcript.scrollTop = 100; transcript.dispatchEvent(new Event('scroll')); });

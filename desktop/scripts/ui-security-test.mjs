@@ -140,6 +140,16 @@ const expandExecution = (client) => client.evaluate(`(() => {
   if (group && !group.open) group.querySelector('summary')?.click();
   return true;
 })()`);
+const expandPastApprovals = (client) => client.evaluate(`(() => {
+  if (!document.querySelector('.app-shell')?.classList.contains('context-open')) {
+    document.querySelector('.context-toggle[data-action="toggle-context"]')?.click();
+  }
+  for (const id of ['tools:permissions', 'permissions:past']) {
+    const detail = document.querySelector('details[data-disclosure-id="' + id + '"]');
+    if (detail && !detail.open) detail.querySelector('summary')?.click();
+  }
+  return true;
+})()`);
 const setComposer = (client, value) => client.evaluate(`(() => {
   const textarea = document.querySelector('textarea[name="prompt"]');
   if (!textarea) return 'NOT_FOUND';
@@ -436,7 +446,9 @@ const main = async () => {
       await approveAll(client);
       await waitForFile(join(workspace, 'approved-by-ui.txt'), { timeout: 60000, label: 'approved file' });
       await expandExecution(client);
-      await waitFor(client, `[...document.querySelectorAll('.approval-card')].some(card => card.innerText.includes('授权已使用'))`, { timeout: 30000, label: 'consumed lease reflected in approval card' });
+      await waitFor(client, `document.querySelectorAll('[data-live-region="approvals"] .approval-card').length === 0`, { timeout: 30000, label: 'approved card hidden from workbench' });
+      await expandPastApprovals(client);
+      await waitFor(client, `[...document.querySelectorAll('[data-disclosure-id="permissions:past"] .approval-card')].some(card => card.innerText.includes('授权已使用'))`, { timeout: 30000, label: 'consumed lease reflected in past approval card' });
       assert(!(await timelineHas(client, '一次性授权已使用')), 'routine lease.consumed noise stays out of conversation timeline');
       assert(!(await exists(client, '.approval-card [data-action="resolve-approval"]:enabled')), 'consumed approval cannot be replayed');
       if (output) {
@@ -464,8 +476,10 @@ const main = async () => {
       assert((await clickApproval(client, true)) === 'CLICKED', 'approve timed action');
       await approveAll(client);
       await expandExecution(client);
+      await waitFor(client, `document.querySelectorAll('[data-live-region="approvals"] .approval-card').length === 0`, { timeout: 30000, label: 'approved card hidden from workbench' });
+      await expandPastApprovals(client);
       await waitFor(client, `document.querySelector('.timeline')?.innerText.includes('ACTION_FAILED') || document.querySelector('.timeline')?.innerText.includes('失败')`, { timeout: 60000, label: 'timeout failure evidence' });
-      await waitFor(client, `[...document.querySelectorAll('.approval-card')].some(card => /执行器报告失败|执行结果不确定/.test(card.innerText))`, { label: 'failed action no longer displayed as authorized' });
+      await waitFor(client, `[...document.querySelectorAll('[data-disclosure-id="permissions:past"] .approval-card')].some(card => /执行器报告失败|执行结果不确定/.test(card.innerText))`, { label: 'failed action no longer displayed as authorized' });
       if (await client.evaluate(`Boolean(document.querySelector('.composer-stop') && !document.querySelector('.composer-stop').disabled)`)) {
         assert((await click(client, '.composer-stop')) === 'CLICKED', 'cancel lingering timeout run');
       }

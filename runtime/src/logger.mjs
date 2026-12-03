@@ -13,7 +13,19 @@ import { createPlatformPaths } from './platform/paths.mjs';
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 const LEVELS = Object.freeze(['INFO', 'WARN', 'ERROR', 'FATAL']);
 
-export const logsDir = (env = process.env) => createPlatformPaths(env).logDir();
+export const logsDir = (env = process.env) => {
+  const explicitLogDir = typeof env?.HMCODEX_LOG_DIR === 'string' && env.HMCODEX_LOG_DIR.trim()
+    ? env.HMCODEX_LOG_DIR.trim()
+    : (typeof env?.DDA_LOG_DIR === 'string' && env.DDA_LOG_DIR.trim() ? env.DDA_LOG_DIR.trim() : '');
+  if (explicitLogDir) return explicitLogDir;
+  if (typeof env?.DDA_DATA_DIR === 'string' && env.DDA_DATA_DIR.trim()) {
+    return join(env.DDA_DATA_DIR.trim(), 'hmCodex', 'logs');
+  }
+  // Never flood the user's real AppData runtime logs when running under Node's
+  // test runner unless a test explicitly points to an isolated log/data dir.
+  if (env?.NODE_TEST_CONTEXT) return null;
+  return createPlatformPaths(env).logDir();
+};
 
 const dayStamp = (date = new Date()) => {
   const year = date.getFullYear();

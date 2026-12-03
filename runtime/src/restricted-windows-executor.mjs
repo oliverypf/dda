@@ -9,6 +9,7 @@ import {
   SAFETY_ERROR_CODES,
   SafetyError,
   boundOutput,
+  createHeadTailBuffer,
   digest,
   nodeSpawnCommand
 } from './runtime-safety-monitor.mjs';
@@ -146,22 +147,14 @@ const collectProcessOutput = ({ command, args, cwd, env, timeoutMs, input, signa
     reject(new SafetyError('EXECUTOR_SPAWN_FAILED', spawnErrorReason(error)));
     return;
   }
-  const rawLimit = Math.max(maxOutputBytes * 2, 128 * 1024);
-  let stdout = Buffer.alloc(0);
-  let stderr = Buffer.alloc(0);
+  const rawLimit = Math.max(maxOutputBytes * 4, 256 * 1024);
+  const stdoutStream = createHeadTailBuffer(rawLimit);
+  const stderrStream = createHeadTailBuffer(rawLimit);
   let truncated = false;
   let timedOut = false;
   let aborted = false;
   let settled = false;
   let cleanupPromise;
-  const append = (target, chunk) => {
-    const next = Buffer.concat([target, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
-    if (next.byteLength > rawLimit) {
-      truncated = true;
-      return next.subarray(0, rawLimit);
-    }
-    return next;
-  };
   const startProcessTreeCleanup = () => {
     cleanupPromise ??= terminateProcessTree(child.pid);
     return cleanupPromise;
@@ -178,8 +171,8 @@ const collectProcessOutput = ({ command, args, cwd, env, timeoutMs, input, signa
   };
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
-  child.stdout.on('data', (chunk) => { stdout = append(stdout, chunk); });
-  child.stderr.on('data', (chunk) => { stderr = append(stderr, chunk); });
+  child.stdout.on('data', (chunk) => { stdoutStream.append(chunk); });
+  child.stderr.on('data', (chunk) => { stderrStream.append(chunk); });
   child.once('error', (error) => {
     if (settled) return;
     settled = true;
@@ -193,15 +186,15 @@ const collectProcessOutput = ({ command, args, cwd, env, timeoutMs, input, signa
     if (cleanupPromise) await cleanupPromise.catch(() => {});
     settled = true;
     signal?.removeEventListener('abort', onAbort);
-    const stdoutBound = boundOutput(stdout.toString('utf8'), { maxOutputBytes, maxOutputChars });
-    const stderrBound = boundOutput(stderr.toString('utf8'), { maxOutputBytes, maxOutputChars });
+    const stdoutBound = boundOutput(stdoutStream.toString(), { maxOutputBytes, maxOutputChars, strategy: 'head-tail' });
+    const stderrBound = boundOutput(stderrStream.toString(), { maxOutputBytes, maxOutputChars, strategy: 'head-tail' });
     resolve({
       ok: !timedOut && !aborted && exitCode === 0,
       exitCode: Number.isInteger(exitCode) ? exitCode : null,
       signal: terminationSignal ?? null,
       aborted,
       timedOut,
-      truncated: truncated || stdoutBound.truncated || stderrBound.truncated,
+      truncated: truncated || stdoutStream.truncated || stderrStream.truncated || stdoutBound.truncated || stderrBound.truncated,
       stdout: stdoutBound.text,
       stderr: stderrBound.text,
       durationMs: Math.max(0, Math.round(performance.now() - startedAt))

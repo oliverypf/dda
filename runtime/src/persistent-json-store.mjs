@@ -138,7 +138,10 @@ export const persistJsonFile = async (filePath, value, options = {}) => {
         if (error?.code !== 'ENOENT') throw error;
       }
     }
-    await writeFile(temporaryPath, `${JSON.stringify(valueToWrite, null, 2)}\n`, 'utf8');
+    const serialized = settings.compact
+      ? `${JSON.stringify(valueToWrite)}\n`
+      : `${JSON.stringify(valueToWrite, null, 2)}\n`;
+    await writeFile(temporaryPath, serialized, 'utf8');
     await replace(temporaryPath, filePath, settings);
   } finally {
     try {

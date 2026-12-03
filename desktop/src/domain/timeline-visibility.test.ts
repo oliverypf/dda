@@ -38,6 +38,11 @@ describe('conversation timeline visibility (live and history share one filter)',
     expect(mainSource).toContain("...(event.kind === 'lease.failed' ? { evidenceKind: 'conversation-notice' } : {})");
     expect(mainSource).not.toContain("...(event.kind === 'lease.claimed' ? {} : { evidenceKind: 'conversation-notice' })");
   });
+  it('hides resolved approvals from the workbench transcript while keeping past records in the drawer and safety page', () => {
+    expect(mainSource).toMatch(/patchLiveRegion\(slot\('approvals'\),[\s\S]*?model\.approvals\.filter\(\(approval\) => isPendingApprovalSection\(approval\.state\)\)/);
+    expect(mainSource).toContain("panelDetails('permissions:past', '查看已处理的请求', model.approvals.filter(approval => isPastApprovalList(approval.state))");
+    expect(mainSource).toMatch(/const renderSafetyPage = \(\): string => \{\s*const approvals = model\.approvals\.filter\(\(approval\) => isApprovalStatusList\(approval\.state\)\);/);
+  });
 });
 
 describe('audit panels removed from the UI', () => {
@@ -46,6 +51,12 @@ describe('audit panels removed from the UI', () => {
       'data-live-region="verification"', "'view-verification'", '查看完成报告']) {
       expect(mainSource).not.toContain(gone);
     }
+  });
+  it('no 命令证据 panel above the conversation timeline', () => {
+    for (const gone of ['命令证据', 'evidence-panel', 'evidence-command', 'data-live-region="evidence"', 'renderEvidencePanel']) {
+      expect(mainSource).not.toContain(gone);
+    }
+    expect(mainSource).toContain("evidenceKind: 'terminal'");
   });
   it('keeps export and underlying verification data', () => {
     expect(mainSource).toContain("'export-task-result'");

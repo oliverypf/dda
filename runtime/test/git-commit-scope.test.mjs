@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   collectGitCommitScopeContext,
+  detectGitCommitScopeIntent,
+  extractSessionWrittenPaths,
   formatGitCommitScopeSummary,
   isGitCommitOrPushRequest,
   summarizeGitPorcelainStatus
@@ -145,12 +147,141 @@ test('collectGitCommitScopeContext inspects a real git repository quickly withou
     await writeFile(join(dir, '.workbuddy-ai', 'state.json'), '{}');
 
     const context = await collectGitCommitScopeContext(dir);
+    assert.match(context, /trackedChanged=1/);
     assert.match(context, /stagedAndModified\(MM\)=1/);
     assert.match(context, /Index\/worktree split: YES/);
     assert.match(context, /Cookies\.devin\.copy/);
     assert.match(context, /target-cache\//);
     assert.match(context, /\.workbuddy-ai\//);
+
+    const explicitAllContext = await collectGitCommitScopeContext(dir, {
+      prompt: '把全部源码改动提交并推送'
+    });
+    assert.match(explicitAllContext, /Explicit user scope intent: ALL_SOURCE/);
+    assert.match(explicitAllContext, /Do NOT call user\.clarify for the index\/worktree split/);
+
+    const sessionContext = await collectGitCommitScopeContext(dir, {
+      prompt: '提交并推送代码',
+      sessionWrittenPaths: ['app.mjs']
+    });
+    assert.match(sessionContext, /Session-written changed paths \(1, all committable source edits belong to this session\): app\.mjs/);
+    assert.match(sessionContext, /Do NOT call user\.clarify for the index\/worktree split/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('detectGitCommitScopeIntent distinguishes explicit all, staged-only, session-only, and generic prompts', () => {
+  assert.equal(detectGitCommitScopeIntent('提交并推送代码'), null);
+  assert.equal(detectGitCommitScopeIntent('Please commit and push my changes'), null);
+  assert.equal(detectGitCommitScopeIntent('把全部源码改动提交并推送'), 'ALL_SOURCE');
+  assert.equal(detectGitCommitScopeIntent('把暂存和未暂存一起提交并推送'), 'ALL_SOURCE');
+  assert.equal(detectGitCommitScopeIntent('Commit and push all source changes'), 'ALL_SOURCE');
+  assert.equal(detectGitCommitScopeIntent('仅提交已暂存的文件并推送'), 'STAGED_ONLY');
+  assert.equal(detectGitCommitScopeIntent('把暂存区的代码提交'), 'STAGED_ONLY');
+  assert.equal(detectGitCommitScopeIntent('Commit staged changes only'), 'STAGED_ONLY');
+  assert.equal(detectGitCommitScopeIntent('把刚才改的代码提交并推送'), 'SESSION_ONLY');
+  assert.equal(detectGitCommitScopeIntent('Commit what we just changed'), 'SESSION_ONLY');
+  // Conflicting signals without clear union stay null so the host asks safely.
+  assert.equal(detectGitCommitScopeIntent('仅提交已暂存，或者把全部改动提交'), null);
+});
+
+test('extractSessionWrittenPaths extracts safe relative paths from trajectory events and resumed writes', () => {
+  const events = [
+    { kind: 'TaskFileWritten', payload: { name: 'file.write', path: 'runtime\\src\\git-commit-scope.mjs' } },
+    { kind: 'TaskFileWritten', payload: { payload: { name: 'file.patch', path: './desktop/src/main.ts' } } },
+    { kind: 'TaskFileWritten', payload: { name: 'file.write', path: '../escape.txt' } },
+    { kind: 'TaskFileWritten', payload: { name: 'shell.execute', path: 'ignored.txt' } }
+  ];
+  const resumedWrites = [
+    { path: 'runtime/test/git-commit-scope.test.mjs' },
+    { path: 'runtime/src/git-commit-scope.mjs' }
+  ];
+  assert.deepEqual(extractSessionWrittenPaths(events, resumedWrites), [
+    'desktop/src/main.ts',
+    'runtime/src/git-commit-scope.mjs',
+    'runtime/test/git-commit-scope.test.mjs'
+  ]);
+});
+
+test('explicit prompt intents and full session attribution bypass unnecessary index/worktree split clarification while preserving safety gates', () => {
+  const splitPorcelain = [
+    '## fix/scope...origin/fix/scope [ahead 1]',
+    'M  runtime/src/a.mjs',
+    'MM runtime/src/b.mjs',
+    ' M runtime/src/c.mjs',
+    '?? runtime/test/new.test.mjs',
+    '?? Cookies.devin.copy',
+    '?? .workbuddy-ai/'
+  ].join('\n');
+
+  // Generic prompt without session attribution still asks.
+  const generic = summarizeGitPorcelainStatus(splitPorcelain, { prompt: '提交并推送代码' });
+  assert.equal(generic.trackedChanged, 3);
+  assert.equal(generic.effectiveScope, 'DEFAULT');
+  assert.equal(generic.needsClarification, true);
+
+  // Explicit ALL_SOURCE bypasses split clarification while keeping auto-exclude rules.
+  const allSource = summarizeGitPorcelainStatus(splitPorcelain, { prompt: '把全部改动提交并推送' });
+  assert.equal(allSource.explicitIntent, 'ALL_SOURCE');
+  assert.equal(allSource.effectiveScope, 'ALL_SOURCE');
+  assert.equal(allSource.needsClarification, false);
+  const allFormatted = formatGitCommitScopeSummary(allSource);
+  assert.match(allFormatted, /Do NOT call user\.clarify for the index\/worktree split/);
+  assert.match(allFormatted, /Cookies\.devin\.copy/);
+
+  // Explicit STAGED_ONLY bypasses split and even grey-area untracked dirs.
+  const withGreyDir = `${splitPorcelain}\n?? .github/`;
+  const stagedOnly = summarizeGitPorcelainStatus(withGreyDir, { prompt: '仅提交已暂存的改动并推送' });
+  assert.equal(stagedOnly.effectiveScope, 'STAGED_ONLY');
+  assert.equal(stagedOnly.needsClarification, false);
+  assert.match(formatGitCommitScopeSummary(stagedOnly), /do NOT stage unstaged or untracked files/);
+
+  // Explicit ALL_SOURCE still clarifies when grey-area dirs exist.
+  const allWithGrey = summarizeGitPorcelainStatus(withGreyDir, { prompt: '把全部改动提交并推送' });
+  assert.equal(allWithGrey.needsClarification, true);
+
+  // Explicit STAGED_ONLY when index is empty asks instead of silently staging worktree edits.
+  const unstagedOnlyPorcelain = ['## main', ' M runtime/src/a.mjs'].join('\n');
+  const stagedEmpty = summarizeGitPorcelainStatus(unstagedOnlyPorcelain, { prompt: '仅提交已暂存的文件' });
+  assert.equal(stagedEmpty.effectiveScope, 'STAGED_EMPTY');
+  assert.equal(stagedEmpty.needsClarification, true);
+  assert.match(formatGitCommitScopeSummary(stagedEmpty), /staged index is currently empty/);
+
+  // Full session attribution bypasses index/worktree split even with a generic prompt.
+  const fullSession = summarizeGitPorcelainStatus(splitPorcelain, {
+    prompt: '提交并推送代码',
+    sessionWrittenPaths: ['runtime/src/a.mjs', 'runtime/src/b.mjs', 'runtime/src/c.mjs', 'runtime/test/new.test.mjs']
+  });
+  assert.equal(fullSession.sessionAttribution.allCommittableInSession, true);
+  assert.equal(fullSession.effectiveScope, 'SESSION_ALL');
+  assert.equal(fullSession.needsClarification, false);
+
+  // Partial session attribution keeps clarification for generic prompt (with session hint),
+  // but proceeds directly when the user asks to commit what this session changed.
+  const partialGeneric = summarizeGitPorcelainStatus(splitPorcelain, {
+    prompt: '提交并推送代码',
+    sessionWrittenPaths: ['runtime/src/c.mjs', 'runtime/test/new.test.mjs']
+  });
+  assert.equal(partialGeneric.sessionAttribution.allCommittableInSession, false);
+  assert.equal(partialGeneric.sessionAttribution.outsideSessionCount, 2);
+  assert.equal(partialGeneric.needsClarification, true);
+  assert.match(formatGitCommitScopeSummary(partialGeneric), /Include committing only this session's 2 changed file\(s\)/);
+
+  const partialSessionOnly = summarizeGitPorcelainStatus(splitPorcelain, {
+    prompt: '把刚才改的提交并推送',
+    sessionWrittenPaths: ['runtime/src/c.mjs', 'runtime/test/new.test.mjs']
+  });
+  assert.equal(partialSessionOnly.effectiveScope, 'SESSION_ONLY');
+  assert.equal(partialSessionOnly.needsClarification, false);
+  assert.match(formatGitCommitScopeSummary(partialSessionOnly), /stage only the session-written changed paths explicitly/);
+
+  // Conflicts always force clarification regardless of explicit intent or session attribution.
+  const conflictedPorcelain = ['## main', 'UU runtime/src/a.mjs'].join('\n');
+  const conflicted = summarizeGitPorcelainStatus(conflictedPorcelain, {
+    prompt: '全部提交并推送',
+    sessionWrittenPaths: ['runtime/src/a.mjs']
+  });
+  assert.equal(conflicted.effectiveScope, 'CONFLICTED');
+  assert.equal(conflicted.needsClarification, true);
 });

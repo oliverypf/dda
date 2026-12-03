@@ -1,6 +1,14 @@
 import { existsSync } from 'node:fs';
 import { planFailureFacts } from './plan-failure-facts.mjs';
-import { readRunGoal, readRunImages, readRunResponse, readRunThinking } from './run-response-store.mjs';
+import {
+  processOutputLogPath,
+  readProcessOutputLogs,
+  readRunGoal,
+  readRunImages,
+  readRunResponse,
+  readRunThinking
+} from './run-response-store.mjs';
+import { classifyToolFailure, isSearchCommandNoMatch } from './tool-outcome.mjs';
 import { createHash } from 'node:crypto';
 import { archiveDatabasePath, archiveIndexPath, readArchivedRunIds } from './harness-event-archive.mjs';
 import {
@@ -365,6 +373,364 @@ export async function readThreadHistory({ harnessPath, threadPath, trajectoryPat
             ...(responses.has(event.eventId) ? { responseText: responses.get(event.eventId) }
               : event.kind === 'TaskRunCompleted' ? { responseUnavailable: true } : {}) } };
       })
+    };
+  } finally {
+    for (const item of readers) {
+      try { item.exec('ROLLBACK'); } finally { item.close(); }
+    }
+  }
+}
+
+const TERMINAL_RUN_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'PAUSED', 'COMPLETED']);
+
+const readAllEventsForRun = (dbs, runId) => {
+  const byId = new Map();
+  for (const db of dbs) {
+    const rows = db.prepare('SELECT sequence, envelope FROM trajectory_events WHERE run_id = ? ORDER BY sequence ASC').all(runId);
+    for (const row of rows) {
+      try {
+        const event = JSON.parse(row.envelope);
+        if (event?.eventId) byId.set(event.eventId, event);
+      } catch { /* skip malformed envelope */ }
+    }
+  }
+  return [...byId.values()].sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0) || (a.emittedAtMs ?? 0) - (b.emittedAtMs ?? 0));
+};
+
+const findRunIdsByThreadId = (dbs, threadId) => {
+  const ids = new Set();
+  for (const db of dbs) {
+    const rows = db.prepare(`
+      SELECT DISTINCT run_id FROM trajectory_events
+      WHERE json_extract(envelope, '$.payload.threadId') = ?
+        AND run_id NOT LIKE 'thread:%'
+        AND run_id NOT LIKE 'dream:%'
+    `).all(threadId);
+    for (const row of rows) rememberHistoryRun(ids, row.run_id);
+  }
+  return ids;
+};
+
+const findThreadIdForRun = (dbs, runId) => {
+  for (const db of dbs) {
+    const row = db.prepare(`
+      SELECT json_extract(envelope, '$.payload.threadId') AS threadId
+      FROM trajectory_events
+      WHERE run_id = ? AND json_extract(envelope, '$.payload.threadId') IS NOT NULL
+      ORDER BY sequence ASC LIMIT 1
+    `).get(runId);
+    if (typeof row?.threadId === 'string' && row.threadId) return row.threadId;
+  }
+  return undefined;
+};
+
+const extractSourceRunId = (events) => {
+  for (const event of events) {
+    const p = unwrapCoordinatorPayload(event);
+    const src = p?.metadata?.sourceRunId ?? p?.sourceRunId;
+    if (typeof src === 'string' && src && src !== event.runId) return src;
+  }
+  return undefined;
+};
+
+const summarizeRunForDiagnosis = async (runId, events, contentStoragePath) => {
+  let state = 'UNKNOWN';
+  let firstEventAtMs = null;
+  let lastEventAtMs = null;
+  let latestSequence = 0;
+  let sourceRunId;
+  let responseDigest;
+  let finalOutcomeStatus;
+  const actionFailedEvents = [];
+  const failedToolEvents = [];
+  const buildTestObservations = [];
+  const toolCompletedBySeq = [];
+
+  for (const event of events) {
+    const ts = Number.isFinite(event.emittedAtMs) ? event.emittedAtMs : null;
+    if (ts !== null) {
+      firstEventAtMs = firstEventAtMs === null ? ts : Math.min(firstEventAtMs, ts);
+      lastEventAtMs = lastEventAtMs === null ? ts : Math.max(lastEventAtMs, ts);
+    }
+    if (Number.isInteger(event.sequence)) latestSequence = Math.max(latestSequence, event.sequence);
+    const p = unwrapCoordinatorPayload(event) ?? {};
+    if (!sourceRunId) {
+      const candidate = p?.metadata?.sourceRunId ?? p?.sourceRunId;
+      if (typeof candidate === 'string' && candidate && candidate !== runId) sourceRunId = candidate;
+    }
+    if (event.kind === 'RunStateChanged' && typeof p.to === 'string' && p.to) {
+      state = p.to.toUpperCase();
+    } else if (event.kind === 'TaskRunCompleted') {
+      finalOutcomeStatus = typeof p.outcomeStatus === 'string' ? p.outcomeStatus.toUpperCase() : 'SUCCEEDED';
+      state = finalOutcomeStatus;
+      if (typeof p.outputDigest === 'string') responseDigest = p.outputDigest;
+    } else if (event.kind === 'TaskRunFailed') {
+      state = 'FAILED';
+      if (typeof p.outputDigest === 'string') responseDigest = p.outputDigest;
+    } else if (event.kind === 'TaskRunCancelled') {
+      state = 'CANCELLED';
+    } else if (event.kind === 'TaskRunPaused') {
+      state = 'PAUSED';
+    } else if (event.kind === 'ActionFailed') {
+      actionFailedEvents.push({ sequence: event.sequence, emittedAtMs: ts, payload: p });
+    } else if (event.kind === 'ToolInvocationCompleted') {
+      toolCompletedBySeq.push({ sequence: event.sequence, emittedAtMs: ts, payload: p });
+      if (p.ok === false || String(p.status ?? '').toUpperCase() === 'FAILED') {
+        failedToolEvents.push({ sequence: event.sequence, emittedAtMs: ts, kind: event.kind, payload: p });
+      }
+    } else if (event.kind === 'ToolActionNotExecuted') {
+      failedToolEvents.push({ sequence: event.sequence, emittedAtMs: ts, kind: event.kind, payload: p });
+    } else if (event.kind === 'BuildTestProcessObserved' && p.receipt) {
+      const r = p.receipt;
+      buildTestObservations.push({
+        sequence: event.sequence,
+        emittedAtMs: ts,
+        kind: r.kind,
+        command: r.command,
+        args: r.args,
+        cwd: r.cwd,
+        exitCode: r.exitCode,
+        timedOut: r.timedOut === true,
+        aborted: r.aborted === true,
+        outputTruncated: r.outputTruncated === true,
+        outputDigest: r.outputDigest,
+        ...(r.testCounts ? { testCounts: r.testCounts } : {}),
+        ...(Array.isArray(r.testFailures) && r.testFailures.length ? { testFailures: r.testFailures } : {}),
+        ...(r.failureCountsByCode ? { failureCountsByCode: r.failureCountsByCode } : {})
+      });
+    }
+  }
+
+  const savedProcessLogs = await readProcessOutputLogs(contentStoragePath, runId);
+  const savedLogPath = Object.keys(savedProcessLogs).length ? processOutputLogPath(contentStoragePath, runId) : undefined;
+  const matchedToolSeqs = new Set();
+
+  const classifyFailedPayload = (p, fallbackCapability) => {
+    const toolName = typeof p.name === 'string' ? p.name : fallbackCapability;
+    const rawCode = typeof p.errorCode === 'string' ? p.errorCode : '';
+    const searchNoMatch = !rawCode && isSearchCommandNoMatch({
+      toolName,
+      command: p.command,
+      args: p.args,
+      exitCode: p.exitCode,
+      timedOut: p.timedOut,
+      aborted: p.aborted,
+      stderr: p.stderr,
+      outputTail: p.outputTail
+    });
+    const errorCode = rawCode || (searchNoMatch ? 'SEARCH_NO_MATCH' : undefined);
+    const outcomeClass = typeof p.outcomeClass === 'string' && p.outcomeClass
+      ? p.outcomeClass
+      : classifyToolFailure({
+          errorCode,
+          invocationAttempted: p.invocationAttempted !== false,
+          effectApplied: p.effectApplied === true
+        });
+    return { toolName, errorCode, outcomeClass, expectedMiss: outcomeClass === 'EXPECTED_MISS' };
+  };
+
+  const actionFailures = actionFailedEvents.map((af) => {
+    const cap = af.payload.capability;
+    const paired = toolCompletedBySeq.find((tc) =>
+      tc.sequence > af.sequence && tc.sequence <= af.sequence + 10
+      && (!cap || tc.payload.name === cap)
+      && !matchedToolSeqs.has(tc.sequence)
+    );
+    if (paired) matchedToolSeqs.add(paired.sequence);
+    const tp = paired?.payload ?? {};
+    const { toolName, errorCode, outcomeClass, expectedMiss } = classifyFailedPayload(tp, cap);
+    const outDigest = typeof tp.outputDigest === 'string' ? tp.outputDigest : undefined;
+    const savedLog = outDigest ? savedProcessLogs[outDigest] : undefined;
+    return {
+      actionFailedSequence: af.sequence,
+      ...(paired ? { toolCompletedSequence: paired.sequence } : {}),
+      emittedAtMs: af.emittedAtMs,
+      tool: toolName,
+      ...(typeof tp.command === 'string' ? { command: tp.command } : {}),
+      ...(Array.isArray(tp.args) ? { args: tp.args } : {}),
+      ...(typeof tp.cwd === 'string' ? { cwd: tp.cwd } : {}),
+      exitCode: tp.exitCode ?? af.payload.exitCode ?? null,
+      ...(Number.isFinite(tp.durationMs) ? { durationMs: tp.durationMs } : {}),
+      ...(tp.timedOut === true ? { timedOut: true } : {}),
+      ...(tp.aborted === true ? { aborted: true } : {}),
+      outcomeClass,
+      expectedMiss,
+      ...(errorCode ? { errorCode } : {}),
+      ...(typeof tp.failureSummary === 'string' && tp.failureSummary ? { failureSummary: tp.failureSummary } : savedLog?.failureSummary ? { failureSummary: savedLog.failureSummary } : {}),
+      ...(typeof tp.outputTail === 'string' && tp.outputTail ? { outputTail: tp.outputTail } : {}),
+      ...(outDigest ? { outputDigest: outDigest } : {}),
+      ...(savedLog ? { hasSavedProcessLog: true } : {})
+    };
+  });
+
+  const unmatchedToolFailures = failedToolEvents
+    .filter((item) => !matchedToolSeqs.has(item.sequence))
+    .map((item) => {
+      const tp = item.payload;
+      const { toolName, errorCode, outcomeClass, expectedMiss } = classifyFailedPayload(tp, tp.name);
+      return {
+        sequence: item.sequence,
+        emittedAtMs: item.emittedAtMs,
+        kind: item.kind,
+        tool: toolName,
+        ...(typeof tp.command === 'string' ? { command: tp.command } : {}),
+        ...(Array.isArray(tp.args) ? { args: tp.args } : {}),
+        ...(tp.exitCode !== undefined ? { exitCode: tp.exitCode } : {}),
+        outcomeClass,
+        expectedMiss,
+        ...(errorCode ? { errorCode } : {}),
+        ...(typeof tp.failureSummary === 'string' && tp.failureSummary ? { failureSummary: tp.failureSummary } : {}),
+        ...(typeof tp.message === 'string' && tp.message ? { message: tp.message } : {}),
+        ...(typeof tp.outputTail === 'string' && tp.outputTail ? { outputTail: tp.outputTail } : {})
+      };
+    });
+
+  const responseText = responseDigest
+    ? await readRunResponse(contentStoragePath, runId, responseDigest)
+    : undefined;
+  const isLive = !TERMINAL_RUN_STATES.has(state);
+
+  return {
+    runId,
+    ...(sourceRunId ? { sourceRunId } : {}),
+    state,
+    isLive,
+    eventCount: events.length,
+    latestSequence,
+    firstEventAtMs,
+    lastEventAtMs,
+    actionFailedCount: actionFailures.length,
+    hardFailureCount: actionFailures.filter((item) => !item.expectedMiss).length
+      + unmatchedToolFailures.filter((item) => !item.expectedMiss).length,
+    actionFailures,
+    ...(unmatchedToolFailures.length ? { otherToolFailures: unmatchedToolFailures } : {}),
+    ...(buildTestObservations.length ? { buildTestObservations } : {}),
+    ...(savedLogPath ? { processLogPath: savedLogPath, savedProcessLogCount: Object.keys(savedProcessLogs).length } : {}),
+    responseAvailable: typeof responseText === 'string',
+    ...(typeof responseText === 'string' ? { responsePreview: responseText.slice(0, 1200) } : {})
+  };
+};
+
+/**
+ * Structured, read-only diagnostic view of a thread or run. Automatically
+ * resolves `sourceRunId` resume chains, live vs terminal state, archived runs,
+ * paired ActionFailed/ToolInvocationCompleted failures, test observations,
+ * saved process logs, and saved responses in a single call.
+ */
+export async function diagnoseThreadHistory({
+  harnessPath,
+  threadPath,
+  trajectoryPath,
+  explicitThreadStore = false,
+  threadId,
+  runId,
+  titleQuery
+} = {}) {
+  const sqlite = harnessPath?.endsWith('.db');
+  if (!sqlite || !existsSync(harnessPath)) throw new Error('DIAGNOSE_REQUIRES_SQLITE_STORE');
+  const titleCache = explicitThreadStore ? new Map() : await readThreadTitleCache(threadPath);
+  const readers = [];
+  try {
+    const db = openHarnessDatabase(harnessPath, { readOnly: true, verifyIntegrity: false });
+    db.exec('BEGIN');
+    readers.push(db);
+    const archivePath = archiveDatabasePath(harnessPath);
+    if (archivePath && existsSync(archivePath)) {
+      const archiveDb = openHarnessDatabase(archivePath, { readOnly: true, verifyIntegrity: false });
+      archiveDb.exec('BEGIN');
+      readers.push(archiveDb);
+    }
+
+    let resolvedThreadId = threadId;
+    if (!resolvedThreadId && runId) {
+      resolvedThreadId = findThreadIdForRun(readers, runId);
+    }
+    const allRecords = !explicitThreadStore
+      ? readSqliteMetadata(db, resolvedThreadId, true, titleCache)
+      : new Map();
+    if (!resolvedThreadId && titleQuery) {
+      const needle = titleQuery.trim().toLowerCase();
+      const matched = [...allRecords.values()]
+        .filter((rec) => rec.thread.title.toLowerCase().includes(needle))
+        .sort((a, b) => (b.thread.updatedAtMs ?? 0) - (a.thread.updatedAtMs ?? 0));
+      if (matched.length === 0) throw new Error('THREAD_NOT_FOUND');
+      resolvedThreadId = matched[0].thread.id;
+    }
+
+    const record = resolvedThreadId ? allRecords.get(resolvedThreadId) : undefined;
+    const thread = record?.thread;
+    const runIds = new Set();
+    if (runId) rememberHistoryRun(runIds, runId);
+    if (record) {
+      for (const id of record.runIds) rememberHistoryRun(runIds, id);
+      rememberHistoryRun(runIds, thread?.activeRunId);
+      rememberHistoryRun(runIds, record.checkpointRunId);
+    }
+    if (resolvedThreadId) {
+      for (const id of findRunIdsByThreadId(readers, resolvedThreadId)) rememberHistoryRun(runIds, id);
+      const archivedRunIds = await readArchivedRunIds(harnessPath, resolvedThreadId);
+      for (const id of archivedRunIds) rememberHistoryRun(runIds, id);
+    }
+    if (runIds.size === 0) throw new Error(runId ? 'RUN_NOT_FOUND' : 'THREAD_NOT_FOUND');
+
+    // Follow EXPLICIT_RESUME / sourceRunId lineage so predecessor runs are never missed.
+    const eventsByRun = new Map();
+    const queue = [...runIds];
+    while (queue.length > 0) {
+      const currentRunId = queue.shift();
+      if (eventsByRun.has(currentRunId)) continue;
+      const events = readAllEventsForRun(readers, currentRunId);
+      eventsByRun.set(currentRunId, events);
+      const src = extractSourceRunId(events);
+      if (src && !eventsByRun.has(src)) {
+        runIds.add(src);
+        queue.push(src);
+      }
+    }
+
+    const contentStoragePath = harnessPath ?? trajectoryPath ?? threadPath;
+    const runs = (await Promise.all(
+      [...eventsByRun.entries()]
+        .filter(([, events]) => events.length > 0)
+        .map(([id, events]) => summarizeRunForDiagnosis(id, events, contentStoragePath))
+    )).sort((a, b) => (a.firstEventAtMs ?? 0) - (b.firstEventAtMs ?? 0));
+
+    const supersededBy = new Map();
+    for (const run of runs) {
+      if (run.sourceRunId) supersededBy.set(run.sourceRunId, run.runId);
+    }
+    for (const run of runs) {
+      const successor = supersededBy.get(run.runId);
+      if (successor) {
+        run.supersededBy = successor;
+        if (run.isLive) {
+          run.state = 'SUPERSEDED';
+          run.isLive = false;
+        }
+      }
+    }
+
+    const warnings = [];
+    const liveRuns = runs.filter((r) => r.isLive);
+    if (liveRuns.length > 0) {
+      warnings.push(
+        `RUN_STILL_IN_PROGRESS: ${liveRuns.map((r) => `${r.runId} (${r.state}, seq=${r.latestSequence})`).join(', ')} — snapshot captured before completion; re-check after termination before asserting final failure counts.`
+      );
+    }
+    if (runs.length > 1) {
+      warnings.push(`MULTI_RUN_THREAD: Thread spans ${runs.length} runs (including resumed predecessor runs).`);
+    }
+
+    return {
+      ok: true,
+      snapshotAtMs: Date.now(),
+      ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
+      ...(thread ? { thread } : {}),
+      runCount: runs.length,
+      totalActionFailed: runs.reduce((sum, r) => sum + r.actionFailedCount, 0),
+      totalHardFailures: runs.reduce((sum, r) => sum + r.hardFailureCount, 0),
+      warnings,
+      runs
     };
   } finally {
     for (const item of readers) {

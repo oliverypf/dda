@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { persistJsonFile, readPersistentJsonFile } from './persistent-json-store.mjs';
+import { HARNESS_MAX_EVENT_PAYLOAD_BYTES, harnessUtf8ByteLength } from './harness-event-store.mjs';
 
 // This store records observable, structured choices. It never stores prompts
 // or hidden model reasoning, and its shape does not expose provider fields.
@@ -21,6 +22,10 @@ const MAX_EVENTS = 8192;
 // Retained events span many runs. Keep the per-run budget separate from the
 // historical ceiling, matching the durable harness store's event capacity.
 const MAX_STORED_EVENTS = 100000;
+// When SQLite (`#eventStore`) is authoritative, the JSON file is only a legacy
+// projection. Bound its retained history so multi-run mirrors stay fast and compact.
+const MAX_JSON_MIRROR_DECISIONS = 2000;
+const MAX_JSON_MIRROR_EVENTS = 8000;
 const MAX_OPTIONS = 8;
 const MAX_EVIDENCE = 64;
 const MAX_TEXT = 2000;
@@ -373,11 +378,14 @@ export class AgentDecisionTrace {
   #writeQueue = Promise.resolve();
   #eventStore;
   #runId;
+  #deferPersist = false;
+  #dirty = false;
 
-  constructor({ storagePath, eventStore, runId, now = () => Date.now(), idFactory = randomUUID, maxDecisionsPerRun = MAX_DECISIONS } = {}) {
+  constructor({ storagePath, eventStore, runId, deferPersist, now = () => Date.now(), idFactory = randomUUID, maxDecisionsPerRun = MAX_DECISIONS } = {}) {
     this.#storagePath = storagePath;
     this.#eventStore = eventStore;
     this.#runId = typeof runId === 'string' && runId.trim() ? runId.trim() : undefined;
+    this.#deferPersist = deferPersist === undefined ? Boolean(eventStore) : Boolean(deferPersist);
     this.#now = now;
     this.#idFactory = idFactory;
     this.#maxDecisionsPerRun = maxDecisionsPerRun;
@@ -663,7 +671,12 @@ export class AgentDecisionTrace {
   summary() {
     return { store: this.#storagePath ? 'PERSISTED' : 'MEMORY_ONLY', decisionCount: this.#decisions.size, outcomeCount: this.#outcomes.size, eventCount: this.#events.size };
   }
-  async flush() { await this.#writeQueue; }
+  async flush() {
+    if (this.#dirty && this.#storagePath) {
+      await this.#persist({ force: true });
+    }
+    await this.#writeQueue;
+  }
 
   #requireDecision(decisionId) {
     const record = this.#decisions.get(decisionId);
@@ -726,21 +739,50 @@ export class AgentDecisionTrace {
   }
 
   #buildDurableTraceRequest(event, decision, { outcome } = {}) {
+    let decisionSnapshot = durableDecisionSnapshot(decision);
+    const buildPayload = (snapshot) => ({
+      decisionTraceEventId: event.eventId,
+      decisionId: decision.decisionId,
+      traceKind: event.kind,
+      tracePayload: event.payload,
+      traceEventDigest: event.eventDigest,
+      traceEvent: event,
+      decisionSnapshot: snapshot,
+      ...(outcome ? { outcomeSnapshot: outcome } : {})
+    });
+    let payload = buildPayload(decisionSnapshot);
+    if (harnessUtf8ByteLength(payload) > HARNESS_MAX_EVENT_PAYLOAD_BYTES) {
+      const compact = clone(decisionSnapshot);
+      compact.parentDecisionIds = (compact.parentDecisionIds ?? []).slice(0, 8);
+      compact.outputRefs = (compact.outputRefs ?? []).slice(0, 8);
+      compact.selectionCriteria = (compact.selectionCriteria ?? []).slice(0, 8).map((item) => String(item).slice(0, 120));
+      compact.reasonCodes = (compact.reasonCodes ?? []).slice(0, 12);
+      compact.assumptions = (compact.assumptions ?? []).slice(0, 4);
+      const keepEvidenceIds = new Set(
+        (compact.options ?? []).flatMap((option) => (option.evidenceRefs ?? []).slice(0, 4))
+      );
+      compact.evidenceRefs = (compact.evidenceRefs ?? [])
+        .filter((item) => keepEvidenceIds.has(item.evidenceId))
+        .slice(0, 16);
+      const keptIds = new Set(compact.evidenceRefs.map((item) => item.evidenceId));
+      compact.options = (compact.options ?? []).map((option) => ({
+        ...option,
+        evidenceRefs: (option.evidenceRefs ?? []).filter((id) => keptIds.has(id)),
+        requiredCapabilityIds: (option.requiredCapabilityIds ?? []).slice(0, 8),
+        riskCodes: (option.riskCodes ?? []).slice(0, 8),
+        rejectionReasonCodes: (option.rejectionReasonCodes ?? []).slice(0, 8)
+      }));
+      const { recordDigest: _ignored, ...unsigned } = compact;
+      compact.recordDigest = decisionTraceDigest(immutableDecision(unsigned));
+      decisionSnapshot = compact;
+      payload = buildPayload(decisionSnapshot);
+    }
     return {
       runId: decision.runId,
       aggregateType: 'TaskRun',
       aggregateId: decision.runId,
       kind: 'DecisionTraceEvent',
-      payload: {
-        decisionTraceEventId: event.eventId,
-        decisionId: decision.decisionId,
-        traceKind: event.kind,
-        tracePayload: event.payload,
-        traceEventDigest: event.eventDigest,
-        traceEvent: event,
-        decisionSnapshot: durableDecisionSnapshot(decision),
-        ...(outcome ? { outcomeSnapshot: outcome } : {})
-      },
+      payload,
       sensitivity: 'DECISION_TRACE',
       commandId: `decision-trace:${event.eventId}`
     };
@@ -771,14 +813,45 @@ export class AgentDecisionTrace {
     return event;
   }
 
-  async #persist() {
+  #trimMirror(snapshot) {
+    if (!this.#eventStore) return snapshot;
+    const decisions = snapshot.decisions;
+    if (decisions.length <= MAX_JSON_MIRROR_DECISIONS && snapshot.events.length <= MAX_JSON_MIRROR_EVENTS) {
+      return snapshot;
+    }
+    const keepDecisions = decisions.slice().sort((left, right) => {
+      const leftCurrent = this.#runId && left.runId === this.#runId ? 1 : 0;
+      const rightCurrent = this.#runId && right.runId === this.#runId ? 1 : 0;
+      if (leftCurrent !== rightCurrent) return rightCurrent - leftCurrent;
+      return (right.updatedAtMs ?? right.createdAtMs ?? 0) - (left.updatedAtMs ?? left.createdAtMs ?? 0);
+    }).slice(0, MAX_JSON_MIRROR_DECISIONS);
+    const keepIds = new Set(keepDecisions.map((item) => item.decisionId));
+    const keepOutcomes = snapshot.outcomes.filter((item) => keepIds.has(item.decisionId));
+    const keepEvents = snapshot.events
+      .filter((item) => keepIds.has(item.decisionId))
+      .slice(-MAX_JSON_MIRROR_EVENTS);
+    return {
+      schemaVersion: DECISION_TRACE_SCHEMA_VERSION,
+      decisions: keepDecisions,
+      outcomes: keepOutcomes,
+      events: keepEvents
+    };
+  }
+
+  async #persist({ force = false } = {}) {
     if (!this.#storagePath) return;
+    if (this.#deferPersist && !force) {
+      this.#dirty = true;
+      return;
+    }
+    this.#dirty = false;
     const incoming = {
       schemaVersion: DECISION_TRACE_SCHEMA_VERSION,
       decisions: this.list(), outcomes: this.listOutcomes(), events: this.listEvents()
     };
     const write = async () => persistJsonFile(this.#storagePath, incoming, {
-      merge: (existing, fresh) => ({
+      compact: Boolean(this.#eventStore),
+      merge: (existing, fresh) => this.#trimMirror({
         schemaVersion: DECISION_TRACE_SCHEMA_VERSION,
         decisions: mergeById(existing, fresh, 'decisions', 'decisionId', (item) => item.updatedAtMs ?? item.createdAtMs, 'recordDigest'),
         outcomes: mergeById(existing, fresh, 'outcomes', 'outcomeId', (item) => item.linkedAtMs, 'outcomeDigest'),

@@ -2,7 +2,7 @@
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertReleaseHarnessStore, isControlledRelease, resolveReleaseChannel } from './release-channel.mjs';
-import { readThreadHistory } from './thread-history-reader.mjs';
+import { diagnoseThreadHistory, readThreadHistory } from './thread-history-reader.mjs';
 import { resolveStoreFile } from './platform/paths.mjs';
 
 // Shared by index.mjs and the desktop's lightweight, read-only entry point.
@@ -15,7 +15,7 @@ export async function runHistoryCommand(command, args = process.argv.slice(3)) {
     }
   };
   const operation = value('--operation') ?? 'list';
-  if (command !== 'thread-events' && !(value('--summary') === 'true'
+  if (command !== 'thread-events' && command !== 'diagnose' && !(value('--summary') === 'true'
     && (command === 'dashboard' || (command === 'thread' && ['list', 'get'].includes(operation))))) {
     throw new Error('HISTORY_READ_COMMAND_REQUIRED');
   }
@@ -29,6 +29,21 @@ export async function runHistoryCommand(command, args = process.argv.slice(3)) {
   const explicitThreadStore = value('--thread-store') !== undefined || Boolean(process.env.DDA_THREAD_STORE?.trim());
   const threadPath = value('--thread-store') ?? process.env.DDA_THREAD_STORE
     ?? (command !== 'thread' && scopedTrajectory && trajectoryPath ? `${trajectoryPath}.threads.json` : defaultPath('threads.json'));
+  if (command === 'diagnose') {
+    const threadId = value('--thread-id');
+    const runId = value('--run-id');
+    const titleQuery = value('--title');
+    if (!threadId && !runId && !titleQuery) throw new Error('DIAGNOSE_TARGET_REQUIRED');
+    return diagnoseThreadHistory({
+      harnessPath,
+      threadPath,
+      trajectoryPath,
+      explicitThreadStore,
+      threadId,
+      runId,
+      titleQuery
+    });
+  }
   const listOnly = command === 'dashboard' || (command === 'thread' && operation === 'list');
   const threadId = value('--thread-id');
   if (!listOnly && !threadId) throw new Error('THREAD_ID_REQUIRED');

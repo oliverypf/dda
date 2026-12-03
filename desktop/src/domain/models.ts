@@ -214,6 +214,8 @@ export interface TimelineItem {
   pluginVersion?: string;
   digest?: string;
   commandText?: string;
+  /** Concise single-line failure summary (test counts, error codes, first error) shown above raw outputTail. */
+  failureSummary?: string;
   /** Bounded stderr/stdout tail shown under a failed process tool's message. */
   outputTail?: string;
   /** Process exit code. Null means the process ended without a numeric code. */

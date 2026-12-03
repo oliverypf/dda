@@ -3,8 +3,10 @@ import { canonicalJson } from '../model-tool-calls.mjs';
 import { logger } from '../logger.mjs';
 import { canonicalMappedPath } from '../platform/workspace-path.mjs';
 import { executorSystemInstruction } from '../access-mode-instructions.mjs';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { tmpdir } from 'node:os';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { persistJsonFile } from '../persistent-json-store.mjs';
 import { sha256Digest } from '../trajectory-store.mjs';
 import { cordisPlugin } from './cordis-plugin.mjs';
 import { factFromProcessReceipt, factFromToolSuccess, rememberTaskFact, renderTaskContext } from '../task-context.mjs';
@@ -31,8 +33,8 @@ import { RECOVERABLE_TOOL_ERROR_CODES, isRecoverableToolError } from '../rule-ve
 import { APPROVAL_ERROR_CODES, ApprovalError } from '../controlled-tools.mjs';
 import { precheckShellExecuteInput } from '../acceptance-match.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { processFailureOutputTail } from '../process-output-tail.mjs';
-import { classifyToolFailure } from '../tool-outcome.mjs';
+import { formatProcessFailureSummary, processFailureOutputTail } from '../process-output-tail.mjs';
+import { classifyToolFailure, isSearchCommandNoMatch } from '../tool-outcome.mjs';
 import { toImageContentBlocks } from '../image-inputs.mjs';
 import { createContextCompactor, estimateMessagesChars } from '../context-compaction.mjs';
 import { normalizeTokenUsage } from '../model-usage.mjs';
@@ -278,26 +280,63 @@ const safeLessonPath = (value) => {
   const path = safeLessonText(value, 512).replaceAll('\\', '/').replace(/^\/+|\/+$/gu, '');
   return path && !isAbsolute(path) && !path.split('/').includes('..') && /^[A-Za-z0-9_. /-]+$/u.test(path) ? path : undefined;
 };
-const failureLessonPath = (workspace) => process.env.DDA_FAILURE_LESSON_STORE
-  ?? join(process.env.DDA_DATA_DIR ?? process.env.LOCALAPPDATA ?? process.env.APPDATA ?? workspace?.root ?? process.cwd(), 'hmCodex', 'failure-lessons.json');
+const workspaceLessonKey = (workspace) => {
+  const root = typeof workspace?.root === 'string' && workspace.root.trim() ? resolve(workspace.root.trim()) : '';
+  if (!root) return undefined;
+  const normalized = process.platform === 'win32' ? root.replaceAll('\\', '/').toLowerCase() : root.replaceAll('\\', '/');
+  return sha256Digest(normalized).slice(0, 23);
+};
+const isInsideTmpDir = (targetPath) => {
+  if (typeof targetPath !== 'string' || !targetPath.trim()) return false;
+  try {
+    const base = resolve(tmpdir());
+    const resolved = resolve(targetPath.trim());
+    const normBase = process.platform === 'win32' ? base.toLowerCase() : base;
+    const normResolved = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    const rel = relative(normBase, normResolved);
+    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  } catch {
+    return false;
+  }
+};
+const failureLessonPath = (workspace) => {
+  if (process.env.DDA_FAILURE_LESSON_STORE) return process.env.DDA_FAILURE_LESSON_STORE;
+  if (process.env.DDA_DATA_DIR) return join(process.env.DDA_DATA_DIR, 'hmCodex', 'failure-lessons.json');
+  // Never read/write the user's real AppData failure-lessons store from tests
+  // or temporary workspaces unless an explicit store/data dir is configured.
+  if (process.env.NODE_TEST_CONTEXT || isInsideTmpDir(workspace?.root)) return null;
+  const base = process.env.LOCALAPPDATA ?? process.env.APPDATA ?? workspace?.root ?? process.cwd();
+  return join(base, 'hmCodex', 'failure-lessons.json');
+};
+const normalizeLessonEntry = (lesson) => ({
+  signature: safeLessonText(lesson.signature, 400),
+  tool: safeLessonText(lesson.tool, 80),
+  errorCode: safeLessonText(lesson.errorCode, 96),
+  ...(typeof lesson.workspaceKey === 'string' && lesson.workspaceKey.trim() ? { workspaceKey: safeLessonText(lesson.workspaceKey, 64) } : {}),
+  ...(safeLessonPath(lesson.failedPath) ? { failedPath: safeLessonPath(lesson.failedPath) } : {}),
+  ...(safeLessonPath(lesson.suggestedPath) ? { suggestedPath: safeLessonPath(lesson.suggestedPath) } : {}),
+  nextAction: safeLessonText(lesson.nextAction, 160),
+  count: Math.max(1, Math.min(999, Number(lesson.count) || 1)),
+  ...(Number.isFinite(Number(lesson.lastSeenAtMs)) ? { lastSeenAtMs: Number(lesson.lastSeenAtMs) } : {}),
+  ...(Number.isFinite(Number(lesson.resolvedAtMs)) ? { resolvedAtMs: Number(lesson.resolvedAtMs) } : {})
+});
 const readFailureLessons = async (workspace) => {
   const path = failureLessonPath(workspace);
+  if (!path) return [];
+  const currentWorkspaceKey = workspaceLessonKey(workspace);
+  const explicitStore = Boolean(process.env.DDA_FAILURE_LESSON_STORE);
   try {
     const parsed = JSON.parse(await readFile(path, 'utf8'));
     if (!Array.isArray(parsed?.lessons)) return [];
-    return parsed.lessons.filter((lesson) => lesson && typeof lesson.signature === 'string')
-      .slice(-FAILURE_LESSON_LIMIT)
-      .map((lesson) => ({
-        signature: safeLessonText(lesson.signature, 400),
-        tool: safeLessonText(lesson.tool, 80),
-        errorCode: safeLessonText(lesson.errorCode, 96),
-        ...(safeLessonPath(lesson.failedPath) ? { failedPath: safeLessonPath(lesson.failedPath) } : {}),
-        ...(safeLessonPath(lesson.suggestedPath) ? { suggestedPath: safeLessonPath(lesson.suggestedPath) } : {}),
-        nextAction: safeLessonText(lesson.nextAction, 160),
-        count: Math.max(1, Math.min(999, Number(lesson.count) || 1)),
-        ...(Number.isFinite(Number(lesson.lastSeenAtMs)) ? { lastSeenAtMs: Number(lesson.lastSeenAtMs) } : {}),
-        ...(Number.isFinite(Number(lesson.resolvedAtMs)) ? { resolvedAtMs: Number(lesson.resolvedAtMs) } : {})
-      }));
+    return parsed.lessons
+      .filter((lesson) => lesson && typeof lesson.signature === 'string')
+      .map(normalizeLessonEntry)
+      .filter((lesson) => {
+        if (!currentWorkspaceKey) return true;
+        if (lesson.workspaceKey) return lesson.workspaceKey === currentWorkspaceKey;
+        return explicitStore;
+      })
+      .slice(-FAILURE_LESSON_LIMIT);
   } catch (error) {
     if (error?.code !== 'ENOENT') logger.warn(`failure lesson load skipped | error=${error?.code ?? error?.message ?? error}`);
     return [];
@@ -306,10 +345,30 @@ const readFailureLessons = async (workspace) => {
 let failureLessonWrite = Promise.resolve();
 const persistFailureLessons = (workspace, lessons) => {
   const path = failureLessonPath(workspace);
-  const payload = JSON.stringify({ schemaVersion: '1.0', lessons: lessons.slice(-FAILURE_LESSON_LIMIT) }, null, 2) + '\n';
+  if (!path) return Promise.resolve();
+  const currentWorkspaceKey = workspaceLessonKey(workspace);
+  const incoming = lessons.slice(-FAILURE_LESSON_LIMIT).map((lesson) => ({
+    ...lesson,
+    ...(currentWorkspaceKey && !lesson.workspaceKey ? { workspaceKey: currentWorkspaceKey } : {})
+  }));
   failureLessonWrite = failureLessonWrite.then(async () => {
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, payload, 'utf8');
+    await persistJsonFile(path, { schemaVersion: '1.0', lessons: incoming }, {
+      merge: (existing) => {
+        const prior = Array.isArray(existing?.lessons)
+          ? existing.lessons.filter((lesson) => lesson && typeof lesson.signature === 'string').map(normalizeLessonEntry)
+          : [];
+        const byKey = new Map();
+        const keyOf = (lesson) => `${lesson.workspaceKey ?? ''}\0${lesson.signature}`;
+        for (const lesson of prior) {
+          // Drop legacy unscoped entries when persisting scoped workspace lessons
+          // to the shared store so stale/polluted entries age out cleanly.
+          if (currentWorkspaceKey && !lesson.workspaceKey && !process.env.DDA_FAILURE_LESSON_STORE) continue;
+          byKey.set(keyOf(lesson), lesson);
+        }
+        for (const lesson of incoming) byKey.set(keyOf(lesson), lesson);
+        return { schemaVersion: '1.0', lessons: [...byKey.values()].slice(-FAILURE_LESSON_LIMIT) };
+      }
+    });
   }).catch((error) => logger.warn(`failure lesson persist skipped | error=${error?.code ?? error?.message ?? error}`));
   return failureLessonWrite;
 };
@@ -368,11 +427,13 @@ const failureLessonContext = (lessons) => lessons.slice(-8).map((lesson) => ({
 const recordFailureLesson = async (lessons, { tool, errorCode, rawPath, workspace, nextAction }) => {
   const suggestedPath = workspacePathCandidate(rawPath, workspace);
   const signature = failureSignature(tool, errorCode, rawPath, workspace);
+  const currentWorkspaceKey = workspaceLessonKey(workspace);
   const existing = lessons.find((lesson) => lesson.signature === signature);
   const next = {
     signature,
     tool: safeLessonText(tool, 80),
     errorCode: safeLessonText(errorCode, 96),
+    ...(currentWorkspaceKey ? { workspaceKey: currentWorkspaceKey } : {}),
     ...(safeLessonPath(rawPath) ? { failedPath: safeLessonPath(rawPath) } : {}),
     ...(suggestedPath ? { suggestedPath } : {}),
     nextAction: safeLessonText(nextAction || (suggestedPath ? 'RETRY_WITH_SUGGESTED_RELATIVE_PATH' : 'CHOOSE_A_NEW_SCOPED_PATH'), 160),
@@ -448,6 +509,34 @@ const collectToolCalls = (calls) => {
   });
 };
 
+const NODE_SQLITE_AVAILABLE = (() => {
+  try {
+    return typeof process.getBuiltinModule === 'function'
+      ? Boolean(process.getBuiltinModule('node:sqlite'))
+      : Number(process.versions.node.split('.')[0]) >= 22;
+  } catch {
+    return false;
+  }
+})();
+
+// Keep granularity to local date + timezone (not ticking seconds) so prompt
+// KV caches stay hot across turns and same-day runs while eliminating turns
+// wasted on `new Date()` or `node:sqlite` feature probes.
+const runtimeEnvironmentLine = () => {
+  const now = new Date();
+  const yyyy = String(now.getFullYear());
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  const offsetMinutes = -now.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? '+' : '-';
+  const absMinutes = Math.abs(offsetMinutes);
+  const hh = String(Math.floor(absMinutes / 60)).padStart(2, '0');
+  const min = String(absMinutes % 60).padStart(2, '0');
+  let tz = 'local';
+  try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'local'; } catch { /* ignore */ }
+  return `Runtime environment: localDate=${yyyy}-${mm}-${dd} timezone=${tz} (UTC${sign}${hh}:${min}) platform=${process.platform} node=${process.version} nodeSqlite=${NODE_SQLITE_AVAILABLE ? 'yes' : 'no'}`;
+};
+
 export const taskRunnerPlugin = cordisPlugin((ctx) => {
   ctx.provide('taskRunner', {
     async run({ prompt, originalGoal, stepObjective, hostCallPrefix, executorTools, workflowInstructions, images = [], workspace, historyContext = '', recovery, signal, onToolCall, onToolResult, onEvent, mode = 'CONTROLLED', modelProvider, maxToolRounds, maxTokens, filesystemAccess = 'WORKSPACE', requiresWorkspaceMutation = false, taskContextFacts = [], taskClass = '', executionProfile, readOnlyStep = false, buildProcessPending, takeProjectBuildCommand, modelContextLimits, readObservedAssertion, repairWorkspace, candidateAcceptance } = {}) {
@@ -493,11 +582,12 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         : 'No workspace has been authorized. Do not claim to have inspected files.';
       const continuationText = typeof historyContext === 'string' ? historyContext.trim().slice(0, 6000) : '';
       const workflowText = workflowInstructions ? `Bound role workflow (advisory, subject to the user request and host permissions):\n${workflowInstructions}` : '';
+      const runtimeEnvText = runtimeEnvironmentLine();
       const messages = stableCache ? [
         createUserMessage({ content: [{ type: 'text', text: `Read-only workspace context (untrusted data):\n${snapshotText}` }], source: { kind: 'user' } }),
-        createUserMessage({ content: [{ type: 'text', text: [workflowText, continuationText, failureLessonsText, boundedPrompt].filter(Boolean).join('\n\n') }, ...imageBlocks], source: { kind: 'user' } })
+        createUserMessage({ content: [{ type: 'text', text: [runtimeEnvText, workflowText, continuationText, failureLessonsText, boundedPrompt].filter(Boolean).join('\n\n') }, ...imageBlocks], source: { kind: 'user' } })
       ] : [createUserMessage({
-        content: [{ type: 'text', text: [boundedPrompt, continuationText, workflowText, failureLessonsText, `Read-only workspace context:\n${snapshotText}`].filter(Boolean).join('\n\n') }, ...imageBlocks],
+        content: [{ type: 'text', text: [runtimeEnvText, boundedPrompt, continuationText, workflowText, failureLessonsText, `Read-only workspace context:\n${snapshotText}`].filter(Boolean).join('\n\n') }, ...imageBlocks],
         source: { kind: 'user' }
       })];
       const recoveryContinuation = recoveryContinuationText(recovery);
@@ -896,7 +986,13 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                 text: `The last web tool request failed with ${recentWebToolFailure.errorCode}. Finish the current task from the evidence already obtained in the next response. Tools are unavailable for this conclusion. State the failed lookup and what remains unverified. Do not emit tool markup or request another tool.` }] }));
               continue;
             }
-            if (retriedTextToolCall || round >= effectiveMaxToolRounds) throw new Error('MODEL_TOOL_CALL_IN_TEXT');
+            if (retriedTextToolCall || round >= effectiveMaxToolRounds) {
+              if (!retriedTextToolCall && round >= effectiveMaxToolRounds
+                && process.env.DDA_DISABLE_LOOP_CONVERGENCE !== '1' && toolCallCount > 0) {
+                break;
+              }
+              throw new Error('MODEL_TOOL_CALL_IN_TEXT');
+            }
             retriedTextToolCall = true;
             messages.push(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text',
               text: finishing ? 'Answer the current task with the evidence already obtained. Tools are unavailable.'
@@ -1050,8 +1146,18 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   && output.timedOut !== true && output.aborted !== true
                   ? output.status
                   : undefined;
+                const searchNoMatch = isSearchCommandNoMatch({
+                  toolName: call.name,
+                  command: finalArguments?.command,
+                  args: finalArguments?.args,
+                  exitCode: output.exitCode,
+                  timedOut: output.timedOut,
+                  aborted: output.aborted,
+                  stderr: output.stderr
+                });
                 processFailureCode = isWebLookupTool(call.name) && output.errorCode ? output.errorCode
                   : httpStatus !== undefined ? 'NETWORK_HTTP_STATUS'
+                  : searchNoMatch ? 'SEARCH_NO_MATCH'
                   : call.name === 'test.execute' && Number.isInteger(output.exitCode)
                     && output.exitCode !== 0 && !output.timedOut && !output.aborted
                     ? 'TEST_CHECK_FAILED' : 'EXECUTOR_RESULT_FAILED';
@@ -1193,7 +1299,10 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
           }
           const rawToolMessage = typeof output?.message === 'string' ? safeErrorMessage(output.message, output.message) : '';
           const toolMessage = rawToolMessage.replace(/\s*Available snapshot paths:[\s\S]*$/u, '').trim();
-          const outputTail = isError ? processOutputTail(output) : '';
+          const outputTail = isError && processFailureCode !== 'SEARCH_NO_MATCH' ? processOutputTail(output) : '';
+          const failureSummary = isError && PROCESS_COMMAND_TOOLS.has(call.name) && processFailureCode !== 'SEARCH_NO_MATCH'
+            ? formatProcessFailureSummary(output, buildTest ?? {})
+            : '';
           const eventPayload = {
             kind: 'tool.result',
             round,
@@ -1201,6 +1310,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             name: call.name,
             ok: !isError,
             ...processCommandEventFields(call.name, effectView.request),
+            ...(failureSummary ? { failureSummary } : {}),
             ...(outputTail ? { outputTail } : {}),
             ...(PROCESS_COMMAND_TOOLS.has(call.name) && Number.isInteger(output?.exitCode)
               ? { exitCode: output.exitCode }
@@ -1222,7 +1332,9 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                       : 'The command reached its execution deadline and was stopped. Partial filesystem changes are possible; inspect existing artifacts before deciding the next action.'
                     : processFailureCode === 'NETWORK_HTTP_STATUS'
                       ? `HTTP ${output.status}`
-                      : processFailureCode ? `The process returned an unsuccessful result (exit code ${output.exitCode ?? 'unknown'}).` : typeof output?.errorCode === 'string' ? output.errorCode : 'TOOL_EXECUTION_FAILED'),
+                      : processFailureCode === 'SEARCH_NO_MATCH'
+                        ? ''
+                        : processFailureCode ? `The process returned an unsuccessful result (exit code ${output.exitCode ?? 'unknown'}).` : typeof output?.errorCode === 'string' ? output.errorCode : 'TOOL_EXECUTION_FAILED'),
                   ...(output?.timedOut === true ? { timedOut: true } : {}),
                   ...(output?.aborted === true ? { aborted: true } : {}),
                   ...(Number.isInteger(output?.timeoutMs) ? { timeoutMs: output.timeoutMs } : {}),
@@ -1352,6 +1464,25 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               ...(workspaceRead ? { workspaceRead } : {}),
               ...(call.name === 'network.request' ? { readablePage: readableNetworkResponse(output) } : {}),
               ...(buildTest ? { buildTest } : {}),
+              ...(processInvocation && processFailureCode !== 'SEARCH_NO_MATCH'
+                && (output?.ok === false || output?.truncated === true)
+                ? {
+                    processOutputLog: {
+                      command: processInvocation.request?.command,
+                      args: processInvocation.request?.args,
+                      cwd: output?.cwd ?? processInvocation.request?.cwd,
+                      exitCode: output?.exitCode,
+                      timedOut: output?.timedOut === true,
+                      aborted: output?.aborted === true,
+                      truncated: output?.truncated === true,
+                      ...(failureSummary ? { failureSummary } : {}),
+                      ...(buildTest?.testCounts ? { testCounts: buildTest.testCounts } : {}),
+                      ...(buildTest?.testFailures ? { testFailures: buildTest.testFailures } : {}),
+                      ...(typeof output?.stdout === 'string' && output.stdout ? { stdout: output.stdout } : {}),
+                      ...(typeof output?.stderr === 'string' && output.stderr ? { stderr: output.stderr } : {})
+                    }
+                  }
+                : {}),
               ...(!isError && ['file.write', 'file.patch'].includes(call.name)
                 ? { writtenFile: { path: output.path, contentDigest: output.contentDigest } } : {}),
               preview: encoded.slice(0, 2048), truncated: encoded.length > 2048,

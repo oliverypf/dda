@@ -23,6 +23,13 @@ const TERMINAL_STATES = Object.freeze({
   approval: new Set(['APPROVED', 'DECLINED', 'EXPIRED', 'CANCELLED', 'SUPERSEDED']),
   lease: new Set(['CONSUMED', 'REVOKED', 'EXPIRED'])
 });
+// States that must be mirrored to the JSON read-model immediately even when
+// SQLite (`#eventStore`) already holds every durable ExecutionStateChanged event.
+const IMMEDIATE_JSON_MIRROR_STATES = new Set([
+  'WAITING_APPROVAL', 'ACTIVE', 'CONSUMING', 'CONSUMED',
+  'COMPLETED', 'FAILED', 'REJECTED',
+  'DECLINED', 'EXPIRED', 'CANCELLED', 'SUPERSEDED', 'REVOKED'
+]);
 const TRANSITIONS = Object.freeze({
   intent: { PROPOSED: ['SAFETY_EVALUATING', 'REJECTED'], SAFETY_EVALUATING: ['WAITING_APPROVAL', 'APPROVED', 'REJECTED'], WAITING_APPROVAL: ['APPROVED', 'REJECTED'], APPROVED: ['EXECUTING', 'REJECTED'], EXECUTING: ['COMPLETED', 'FAILED'] },
   approval: { REQUESTED: ['PRESENTED', 'CANCELLED', 'EXPIRED'], PRESENTED: ['APPROVED', 'DECLINED', 'EXPIRED', 'CANCELLED', 'SUPERSEDED'] },
@@ -250,8 +257,11 @@ export class ExecutionStateStore {
   #eventStore;
   #maxJsonChars;
   #maxRecords;
+  #deferIntermediateWrites = false;
+  #dirty = false;
+  #persistedDigests = new Map();
 
-  constructor({ storagePath, ownerPid = process.pid, runtimeInstanceId = `runtime-${randomUUID()}`, eventStore, maxJsonChars = MAX_JSON_CHARS, maxRecords = MAX_RECORDS } = {}) {
+  constructor({ storagePath, ownerPid = process.pid, runtimeInstanceId = `runtime-${randomUUID()}`, eventStore, maxJsonChars = MAX_JSON_CHARS, maxRecords = MAX_RECORDS, deferIntermediateWrites } = {}) {
     if (!Number.isSafeInteger(maxJsonChars) || maxJsonChars < 256 || maxJsonChars > MAX_JSON_CHARS) throw new Error('EXECUTION_STATE_LIMIT_INVALID');
     if (!Number.isSafeInteger(maxRecords) || maxRecords < 1 || maxRecords > MAX_RECORDS) throw new Error('EXECUTION_STATE_LIMIT_INVALID');
     this.#storagePath = storagePath;
@@ -260,6 +270,7 @@ export class ExecutionStateStore {
     this.#eventStore = eventStore;
     this.#maxJsonChars = maxJsonChars;
     this.#maxRecords = maxRecords;
+    this.#deferIntermediateWrites = deferIntermediateWrites === undefined ? Boolean(eventStore) : Boolean(deferIntermediateWrites);
   }
 
   async load() {
@@ -281,7 +292,10 @@ export class ExecutionStateStore {
     }
     if (new Set(restored.map((record) => record.recordId)).size !== restored.length) throw new Error('EXECUTION_STATE_INVALID');
     validateRecordGraph(restored);
-    for (const record of restored) this.#records.set(record.recordId, record);
+    for (const record of restored) {
+      this.#records.set(record.recordId, record);
+      this.#persistedDigests.set(record.recordId, record.recordDigest);
+    }
     this.#loaded = true;
     if (restored.length > this.#maxRecords || compactSize(restored) > this.#maxJsonChars) {
       await this.#flushClosedRecords();
@@ -292,6 +306,7 @@ export class ExecutionStateStore {
     try { await this.#queue; } catch { /* a prior optimistic write may have failed */ }
     this.#queue = Promise.resolve();
     this.#records.clear();
+    this.#persistedDigests.clear();
     this.#loaded = false;
     await this.load();
     return this.list();
@@ -535,6 +550,21 @@ export class ExecutionStateStore {
 
   get(recordId) { const value = this.#records.get(recordId); return value ? clone(value) : undefined; }
   list(recordType) { return [...this.#records.values()].filter((record) => !recordType || record.recordType === recordType).map(clone); }
+  async flush() {
+    if (!this.#dirty || !this.#storagePath) {
+      await this.#queue;
+      return;
+    }
+    const write = async () => {
+      if (!this.#dirty) return;
+      this.#dirty = false;
+      const payload = payloadOf(this.list());
+      await this.#writeRecords({ payload });
+      for (const item of payload.records) this.#persistedDigests.set(item.recordId, item.recordDigest);
+    };
+    this.#queue = this.#queue.then(write, write);
+    await this.#queue;
+  }
 
   async #create(recordType, fields) {
     await this.load();
@@ -586,6 +616,14 @@ export class ExecutionStateStore {
     }
     this.#records.set(record.recordId, frozen);
     if (!this.#storagePath) return clone(frozen);
+    if (this.#deferIntermediateWrites && !IMMEDIATE_JSON_MIRROR_STATES.has(frozen.state)) {
+      this.#dirty = true;
+      return clone(frozen);
+    }
+    const effectiveExpectedDigest = this.#deferIntermediateWrites
+      ? this.#persistedDigests.get(frozen.recordId)
+      : expectedDigest;
+    this.#dirty = false;
     let aged = [];
     const write = async () => {
       let payload = payloadOf(this.list());
@@ -595,13 +633,17 @@ export class ExecutionStateStore {
           throw new Error(payload.records.length > this.#maxRecords ? 'EXECUTION_STATE_FULL' : 'EXECUTION_STATE_TOO_LARGE');
         }
         await this.#writeArchive(selected);
-        for (const item of selected) this.#records.delete(item.recordId);
+        for (const item of selected) {
+          this.#records.delete(item.recordId);
+          this.#persistedDigests.delete(item.recordId);
+        }
         aged = selected;
         payload = payloadOf(this.list());
         if (payload.records.length > this.#maxRecords) throw new Error('EXECUTION_STATE_FULL');
         if (compactSize(payload.records) > this.#maxJsonChars) throw new Error('EXECUTION_STATE_TOO_LARGE');
       }
-      await this.#writeRecords({ payload, expectedRecordId: frozen.recordId, expectedDigest, drop: aged });
+      await this.#writeRecords({ payload, expectedRecordId: frozen.recordId, expectedDigest: effectiveExpectedDigest, drop: aged });
+      for (const item of payload.records) this.#persistedDigests.set(item.recordId, item.recordDigest);
     };
     this.#queue = this.#queue.then(write, write);
     try {
@@ -693,6 +735,7 @@ export class ExecutionStateStore {
     const body = payload ?? payloadOf(this.list());
     const dropUpdated = new Map(drop.map((record) => [record.recordId, record.updatedAtMs ?? 0]));
     await persistJsonFile(this.#storagePath, body, {
+      compact: Boolean(this.#eventStore),
       merge: (existing, incoming) => {
         const prior = expectedRecordId && Array.isArray(existing?.records)
           ? existing.records.find((candidate) => candidate?.recordId === expectedRecordId)

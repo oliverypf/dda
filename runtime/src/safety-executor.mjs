@@ -8,6 +8,7 @@ export {
   SAFETY_ERROR_CODES,
   SafetyError,
   boundOutput,
+  createHeadTailBuffer,
   sanitizeOutput
 } from './runtime-safety-monitor.mjs';
 export { ExecutorPort, isExecutorPort } from './executor-port.mjs';

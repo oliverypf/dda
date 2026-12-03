@@ -285,6 +285,12 @@ test('decoupled Profile projections allow old task runs to auto-migrate via reli
   });
   assert.equal(relief.relieved, true);
   assert.equal(relief.movedRunCount, 1);
+  assert.ok(relief.attempts.length >= 2);
+  for (const attempt of relief.attempts) {
+    assert.equal(typeof attempt.bytesBefore, 'number');
+    assert.equal(typeof attempt.bytesAfter, 'number');
+    assert.ok(attempt.bytesBefore > 0 && attempt.bytesAfter > 0);
+  }
   assert.equal(countRun(harnessPath, 'run-old-profile'), 0);
   assert.equal(countRun(archiveDatabasePath(harnessPath), 'run-old-profile'), 3);
   assert.equal(countRun(harnessPath, 'run-new-profile'), 3);

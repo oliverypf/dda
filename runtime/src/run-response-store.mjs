@@ -34,7 +34,8 @@ export async function deleteRunResponse(storagePath, runId) {
     runContentPath(storagePath, runId, 'goals'),
     runContentPath(storagePath, runId, 'council'),
     runContentPath(storagePath, runId, 'findings'),
-    runContentPath(storagePath, runId, 'verification-contexts')
+    runContentPath(storagePath, runId, 'verification-contexts'),
+    runContentPath(storagePath, runId, 'process-logs')
   ]) {
     if (path) try { await unlink(path); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
   }
@@ -177,4 +178,54 @@ export async function readRunImages(storagePath, runId, refs) {
       return [{ name: image.name, mediaType: image.mediaType, dataUrl: image.dataUrl }];
     });
   } catch { return []; }
+}
+
+/**
+ * Persist sanitized process outputs for failed or truncated commands beside
+ * the audit stream so post-mortem diagnosis can recover full failure details
+ * without bloating SQLite trajectory events.
+ */
+export async function saveProcessOutputLog(storagePath, runId, outputDigest, record) {
+  const path = runContentPath(storagePath, runId, 'process-logs');
+  if (!path || typeof outputDigest !== 'string' || !outputDigest || !record || typeof record !== 'object') {
+    return undefined;
+  }
+  const entry = {
+    ...(typeof record.command === 'string' ? { command: record.command.slice(0, 500) } : {}),
+    ...(Array.isArray(record.args) ? { args: record.args.slice(0, 64).map((p) => String(p).slice(0, 300)) } : {}),
+    ...(typeof record.cwd === 'string' ? { cwd: record.cwd.slice(0, 300) } : {}),
+    ...(Number.isInteger(record.exitCode) || record.exitCode === null ? { exitCode: record.exitCode } : {}),
+    ...(record.timedOut === true ? { timedOut: true } : {}),
+    ...(record.aborted === true ? { aborted: true } : {}),
+    ...(record.truncated === true ? { truncated: true } : {}),
+    ...(typeof record.failureSummary === 'string' && record.failureSummary ? { failureSummary: record.failureSummary.slice(0, 280) } : {}),
+    ...(record.testCounts ? { testCounts: record.testCounts } : {}),
+    ...(Array.isArray(record.testFailures) && record.testFailures.length ? { testFailures: record.testFailures.slice(0, 24) } : {}),
+    ...(typeof record.stdout === 'string' && record.stdout ? { stdout: record.stdout } : {}),
+    ...(typeof record.stderr === 'string' && record.stderr ? { stderr: record.stderr } : {}),
+    recordedAtMs: Number.isFinite(record.recordedAtMs) ? record.recordedAtMs : Date.now()
+  };
+  await persistJsonFile(path, { schemaVersion: '1.0', runId, logs: { [outputDigest]: entry } }, {
+    merge: (previous, next) => ({
+      ...next,
+      logs: { ...(previous?.runId === runId && previous.logs ? previous.logs : {}), ...next.logs }
+    })
+  });
+  return path;
+}
+
+export async function readProcessOutputLogs(storagePath, runId) {
+  const path = runContentPath(storagePath, runId, 'process-logs');
+  if (!path) return {};
+  try {
+    const saved = JSON.parse(await readFile(path, 'utf8'));
+    if (saved?.schemaVersion === '1.0' && saved.runId === runId && saved.logs && typeof saved.logs === 'object') {
+      return saved.logs;
+    }
+  } catch { /* Missing or damaged local log file must not break diagnostics. */ }
+  return {};
+}
+
+export function processOutputLogPath(storagePath, runId) {
+  return runContentPath(storagePath, runId, 'process-logs');
 }

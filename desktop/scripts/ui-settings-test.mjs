@@ -47,6 +47,7 @@ await page.addInitScript(() => {
       if (command === 'runtime_dashboard') return { ok: true, summaryOnly: !args.details, threads: [],
         execution: { records: [] }, feedback: [], memories: [], dreams: [], plugins: [], pluginVersions: [],
         evolution: { proposals: [], reports: [], control: { enabled: true, changedAtMs: 0 } } };
+      if (command === 'storage_capacity') return { ok: true, assessment: { level: 'OK', totalBytes: 1024 * 1024, maxBytes: 100 * 1024 * 1024, ratio: 0.01, fileCount: 2 } };
       if (command === 'model_config') return { config: saved, exists: true, configPath: 'C:/fixture/model-config.json' };
       if (command === 'save_model_config') {
         if (window.__settingsTest.failSave) throw Error('模拟保存失败');
@@ -89,12 +90,13 @@ try {
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   await page.waitForFunction(() => document.querySelector('.connection-status')?.classList.contains('status-ready'));
   await open();
-  const requiredSections = ['connection', 'model', 'workspace', 'plugins', 'verifier', 'memory', 'personalization', 'storage', 'accessibility', 'diagnostics'];
+  const requiredSections = ['model', 'routing', 'jev', 'personalization', 'storage', 'archive'];
   for (const sectionId of requiredSections) {
     await section(sectionId);
     assert.equal(await page.locator(`[data-settings-panel="${sectionId}"]`).first().isVisible(), true, `${sectionId} settings panel is reachable`);
-    if (!['model', 'personalization', 'verifier'].includes(sectionId)) {
+    if (['routing', 'storage'].includes(sectionId)) {
       assert.ok(await page.locator(`[data-settings-panel="${sectionId}"] .settings-field-readonly`).count() > 0, `${sectionId} settings panel exposes a read-only status`);
+      assert.equal(await page.locator('.settings-save-area').isVisible(), false, `${sectionId} hides model save actions`);
     }
   }
   await section('model');
@@ -115,9 +117,6 @@ try {
   assert.ok(sidebar.x + sidebar.width <= content.x + 1, 'sidebar is left of settings content');
   assert.equal(await page.locator('#settings-panel-model').isVisible(), true);
   await page.locator('[name="model"]').fill('draft-model');
-  await section('verifier');
-  await page.locator('[name="verifierCriteria"]').fill('提供证据\n不能编造结果');
-  await page.locator('[name="verifierRepetitions"]').fill('3');
   await section('personalization');
   const instructions = '每次回复都使用中文。\n先给结论，再解释原因。\n代码和命令保留原文。';
   await page.locator('[name="customInstructions"]').fill(instructions);
@@ -126,8 +125,7 @@ try {
   const saved = await page.evaluate(() => window.__settingsTest.saved.at(-1));
   assert.equal(saved.customInstructions, instructions);
   assert.equal(saved.model, 'draft-model');
-  assert.deepEqual(saved.verifier.criteria, ['提供证据', '不能编造结果']);
-  assert.equal(saved.verifier.repetitions, 3);
+  assert.deepEqual(saved.verifier, { criteria: ['提供证据'], repetitions: 2, maxComparisons: 32 });
   await page.locator('.settings-back').click();
   await assertFocusReturned('Back button');
   await page.reload();
@@ -149,16 +147,6 @@ try {
   await page.locator('[data-form="model-settings"] .send-button').click();
   assert.equal(await page.locator('#settings-panel-model').isVisible(), true);
   await page.locator('[name="model"]').fill('restored-model');
-  await section('verifier');
-  await page.locator('[name="verifierPassThreshold"]').fill('0.2');
-  await page.locator('[name="verifierFailThreshold"]').fill('0.9');
-  await section('personalization');
-  await page.locator('[data-form="model-settings"] .send-button').click();
-  await page.waitForSelector('.settings-save-area .settings-message-error');
-  assert.equal(await page.locator('[data-settings-panel="verifier"]').isVisible(), true);
-  assert.equal(await page.locator('[name="verifierPassThreshold"]').inputValue(), '0.2');
-  await page.locator('[name="verifierPassThreshold"]').fill('0.9');
-  await page.locator('[name="verifierFailThreshold"]').fill('0.5');
   await section('personalization');
   assert.equal(await page.locator('[name="customInstructions"]').inputValue(), instructions);
   await page.locator('[name="customInstructions"]').fill('');

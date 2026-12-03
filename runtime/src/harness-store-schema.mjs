@@ -41,6 +41,15 @@ export function openHarnessDatabase(storagePath, { readOnly = false, verifyInteg
     // secure_delete keeps purged prompt/source bytes out of freed pages; a
     // plain DELETE only unlinks rows and leaves the payload on disk.
     db.exec('PRAGMA busy_timeout=30000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;');
+    // Enable WAL mode for writable file-backed stores so concurrent tasks
+    // (readers + writers across multiple runtime processes) do not contend
+    // on rollback-journal locks.
+    if (!readOnly && storagePath !== ':memory:') {
+      const currentMode = String(db.prepare('PRAGMA journal_mode').get()?.journal_mode ?? '').toLowerCase();
+      if (currentMode !== 'wal') {
+        db.exec('PRAGMA journal_mode=WAL;');
+      }
+    }
     // Startup and audits check the full database by default. An initialized
     // event store can skip repeat scans when opening a connection to append.
     if (verifyIntegrity) {

@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { readPersistentJsonFile } from './persistent-json-store.mjs';
+import { HARNESS_MAX_EVENT_PAYLOAD_BYTES, harnessUtf8ByteLength } from './harness-event-store.mjs';
+import { boundTrajectoryPayload } from './trajectory-store.mjs';
 
 const SCHEMA_VERSION = '1.0';
 const MAX_HISTORY = 4096;
@@ -832,6 +834,15 @@ export class TaskRunCoordinator {
       const event = entry.event;
       const aggregateType = event.aggregateType ?? 'TaskRun';
       const aggregateId = event.aggregateId ?? event.runId;
+      let durablePayload = event;
+      if (harnessUtf8ByteLength(durablePayload) > HARNESS_MAX_EVENT_PAYLOAD_BYTES) {
+        const innerBudget = Math.max(8 * 1024, HARNESS_MAX_EVENT_PAYLOAD_BYTES - 8 * 1024);
+        durablePayload = {
+          ...event,
+          ...(isObject(event.payload) ? { payload: boundTrajectoryPayload(event.payload, Math.floor(innerBudget / 2)) } : {}),
+          ...(isObject(event.metadata) ? { metadata: boundTrajectoryPayload(event.metadata, Math.floor(innerBudget / 4)) } : {})
+        };
+      }
       let appended;
       try {
         appended = await this.#eventStore.append({
@@ -841,7 +852,7 @@ export class TaskRunCoordinator {
           kind: event.kind,
           aggregateType,
           aggregateId,
-          payload: event,
+          payload: durablePayload,
           sensitivity: 'INTERNAL',
           ...(typeof event.operationId === 'string' && event.operationId ? { operationId: event.operationId } : {})
         });

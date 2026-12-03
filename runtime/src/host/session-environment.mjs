@@ -108,13 +108,30 @@ export const boundedBuildTestArtifact = (artifact) => {
 
 export const boundedBuildTestReceipt = (receipt) => {
   if (!receipt || typeof receipt !== 'object') return receipt;
-  const { command: _cmd, args: _args, cwd: _cwd, testSuites, artifacts, ...rest } = receipt;
+  const { command: _cmd, args: _args, cwd: _cwd, testSuites, testFailures, failureCountsByCode, artifacts, ...rest } = receipt;
+  const boundedFailures = Array.isArray(testFailures)
+    ? testFailures.slice(0, 12).map((item) => ({
+        ...(typeof item?.name === 'string' ? { name: item.name.slice(0, 180) } : {}),
+        ...(typeof item?.code === 'string' ? { code: item.code.slice(0, 64) } : {}),
+        ...(typeof item?.location === 'string' ? { location: item.location.slice(0, 180) } : {})
+      })).filter((item) => item.name)
+    : undefined;
+  const boundedCodeCounts = failureCountsByCode && typeof failureCountsByCode === 'object'
+    ? Object.fromEntries(
+        Object.entries(failureCountsByCode)
+          .filter(([k, v]) => typeof k === 'string' && k && Number.isInteger(v) && v > 0)
+          .slice(0, 16)
+          .map(([k, v]) => [k.slice(0, 64), v])
+      )
+    : undefined;
   return {
     ...rest,
     ...(typeof receipt.command === 'string' ? { command: receipt.command.slice(0, 240) } : {}),
     ...(Array.isArray(receipt.args) ? { args: receipt.args.slice(0, 32).map((part) => String(part).slice(0, 240)) } : {}),
     ...(typeof receipt.cwd === 'string' ? { cwd: receipt.cwd.slice(0, 300) } : {}),
     ...(Array.isArray(testSuites) ? { testSuites: testSuites.slice(0, 32).map((suite) => String(suite).slice(0, 160)) } : {}),
+    ...(boundedFailures?.length ? { testFailures: boundedFailures } : {}),
+    ...(boundedCodeCounts && Object.keys(boundedCodeCounts).length ? { failureCountsByCode: boundedCodeCounts } : {}),
     ...(Array.isArray(artifacts) ? { artifacts: artifacts.slice(0, 32).map(boundedBuildTestArtifact).filter(Boolean) } : {})
   };
 };

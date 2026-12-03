@@ -53,11 +53,13 @@ import { createMeteredHarnessEventStore, readCommitMetrics } from '../commit-met
 import { createReadModelRebuilder, loadFreshReadModel, pageProjectionTimeline } from '../read-model-rebuilder.mjs';
 import { createFileRetentionProgressStore, createRetentionWorker, parseRetentionWorkerBatchSize, parseRetentionWorkerFailureLimit, parseRetentionWorkerInterval } from '../retention-worker.mjs';
 import { createExecutionScopeSnapshot, compareGitObservations } from '../execution-scope-snapshot.mjs';
+import { createConcurrentGitLedger, concurrentGitLedgerPathForAuditStore } from '../concurrent-git-ledger.mjs';
 import { isClassifiedLeaseFailure } from '../lease-failure.mjs';
 import { createExecutionStateStore, executionDigest } from '../execution-state-store.mjs';
 import { createThreadStore, checkpointResumeMode, recoverableThreadGoal } from '../thread-store.mjs';
+import { reconcileInterruptedThreads } from '../thread-reconciliation.mjs';
 import { readThreadHistory } from '../thread-history-reader.mjs';
-import { saveRunGoal, readRunGoal, saveRunImages, saveRunResponse, saveRunThinking, saveVerificationContext, readVerificationContext } from '../run-response-store.mjs';
+import { saveProcessOutputLog, saveRunGoal, readRunGoal, saveRunImages, saveRunResponse, saveRunThinking, saveVerificationContext, readVerificationContext } from '../run-response-store.mjs';
 import { runHistoryCommand } from '../history-cli.mjs';
 import { createRuleVerifier } from '../rule-verifier.mjs';
 import { createTaskRunCoordinator } from '../task-run-coordinator.mjs';
@@ -96,7 +98,7 @@ import { executorDescriptor, scenarioPlatform } from '../platform/platform-ident
 import { createPlatformPaths, resolveStoreFile } from '../platform/paths.mjs';
 import { createApprovalSession } from '../kernel/approval-session.mjs';
 import { createClarificationSession, findUnsafeClarificationOption, registerUserClarificationTool } from '../kernel/clarification-session.mjs';
-import { collectGitCommitScopeContext, isGitCommitOrPushRequest } from '../git-commit-scope.mjs';
+import { collectGitCommitScopeContext, extractSessionWrittenPaths, isGitCommitOrPushRequest } from '../git-commit-scope.mjs';
 import { RestrictedNetworkAdapter } from '../restricted-network-adapter.mjs';
 import { isNetworkUrlReviewTool, resolveApprovedNetworkTargets } from '../network-policy.mjs';
 import { isWebLookupTool, WEB_FETCH } from '../web-lookup.mjs';
@@ -518,21 +520,21 @@ export async function runTask() {
   const harnessEventStorePath = taskHarnessEventStore(trajectoryPath, scopedTrajectory);
   const threadPath = arg('--thread-store', process.env.DDA_THREAD_STORE ?? scopedStorePath('threads.json', defaultThreadStore));
   const needsLegacyMigrationCheck = !scopedTrajectory && harnessEventStorePath === defaultHarnessEventStore();
+  setRuntimePhase('STORAGE_CAPACITY_CHECK', needsLegacyMigrationCheck
+    ? { concurrentPhases: ['LEGACY_MIGRATION_CHECK', 'STORAGE_CAPACITY_CHECK'] }
+    : {});
   const migrationCheckPromise = needsLegacyMigrationCheck
     ? (async () => {
-        setRuntimePhase('LEGACY_MIGRATION_CHECK');
         const migrationStartedAt = Date.now();
         try {
           await assertLegacyHarnessMigrated(harnessEventStorePath);
         } catch (error) {
           logger.error(`run initialization failed | runId=${runId} | phase=LEGACY_MIGRATION_CHECK | error=${error instanceof Error ? `${error.message} | stack=${error.stack ?? ''}` : String(error)}`);
-          cleanupTaskResources();
           throw error;
         }
         logger.info(`run phase complete | runId=${runId} | phase=LEGACY_MIGRATION_CHECK | durationMs=${Date.now() - migrationStartedAt}`);
       })()
     : Promise.resolve();
-  setRuntimePhase('STORAGE_CAPACITY_CHECK');
   const storageCapacityOptions = {
     paths: [trajectoryPath, harnessEventStorePath, threadPath],
     maxBytes: Number(arg('--storage-max-bytes', process.env.DDA_STORAGE_MAX_BYTES ?? String(DEFAULT_MAX_BYTES))),
@@ -540,37 +542,50 @@ export async function runTask() {
     criticalRatio: Number(arg('--storage-critical-ratio', process.env.DDA_STORAGE_CRITICAL_RATIO ?? '0.85')),
     hardRatio: Number(arg('--storage-hard-ratio', process.env.DDA_STORAGE_HARD_RATIO ?? '0.95'))
   };
-  const checkStorageCapacity = async () => {
-    try {
-      return await assertStorageCapacityForRun(storageCapacityOptions);
-    } catch (error) {
-      if (error?.message === 'STORAGE_CAPACITY_HARD_LIMIT'
-        && typeof harnessEventStorePath === 'string'
-        && /\.db$/iu.test(harnessEventStorePath)
-        && existsSync(harnessEventStorePath)) {
-        try {
-          const { relieveStorageCapacity } = await import('../harness-event-archive.mjs');
-          const relief = await relieveStorageCapacity({
-            harnessPath: harnessEventStorePath,
-            assess: () => assessStorageCapacity(storageCapacityOptions),
-            targetRatio: storageCapacityOptions.criticalRatio,
-            excludeRunIds: [runId]
-          });
-          if (relief.movedEventCount > 0) {
-            logger.info(`auto-migrated stale runs to relieve storage capacity | runId=${runId} | movedRunCount=${relief.movedRunCount} | movedEventCount=${relief.movedEventCount}`);
-            return await assertStorageCapacityForRun(storageCapacityOptions);
-          }
-        } catch (reliefError) {
-          logger.warn(`automatic stale-run migration failed during capacity check | runId=${runId} | error=${reliefError instanceof Error ? reliefError.message : String(reliefError)}`);
+  const capacityStartedAt = Date.now();
+  const [migrationResult, capacityResult] = await Promise.allSettled([
+    migrationCheckPromise,
+    assertStorageCapacityForRun(storageCapacityOptions)
+  ]);
+  if (migrationResult.status === 'rejected') {
+    cleanupTaskResources();
+    throw migrationResult.reason;
+  }
+  let storageCapacity;
+  if (capacityResult.status === 'fulfilled') {
+    storageCapacity = capacityResult.value;
+    logger.info(`run phase complete | runId=${runId} | phase=STORAGE_CAPACITY_CHECK | durationMs=${Date.now() - capacityStartedAt}`);
+  } else {
+    const error = capacityResult.reason;
+    let recovered;
+    if (error?.message === 'STORAGE_CAPACITY_HARD_LIMIT'
+      && typeof harnessEventStorePath === 'string'
+      && /\.db$/iu.test(harnessEventStorePath)
+      && existsSync(harnessEventStorePath)) {
+      try {
+        const { relieveStorageCapacity } = await import('../harness-event-archive.mjs');
+        const relief = await relieveStorageCapacity({
+          harnessPath: harnessEventStorePath,
+          assess: () => assessStorageCapacity(storageCapacityOptions),
+          targetRatio: storageCapacityOptions.criticalRatio,
+          excludeRunIds: [runId]
+        });
+        if (relief.movedEventCount > 0) {
+          logger.info(`auto-migrated stale runs to relieve storage capacity | runId=${runId} | movedRunCount=${relief.movedRunCount} | movedEventCount=${relief.movedEventCount}`);
+          recovered = await assertStorageCapacityForRun(storageCapacityOptions);
         }
+      } catch (reliefError) {
+        logger.warn(`automatic stale-run migration failed during capacity check | runId=${runId} | error=${reliefError instanceof Error ? reliefError.message : String(reliefError)}`);
       }
+    }
+    if (!recovered) {
+      logger.error(`run initialization failed | runId=${runId} | phase=STORAGE_CAPACITY_CHECK | error=${error instanceof Error ? `${error.message} | stack=${error.stack ?? ''}` : String(error)}`);
+      cleanupTaskResources();
       throw error;
     }
-  };
-  const [, storageCapacity] = await Promise.all([
-    migrationCheckPromise,
-    checkStorageCapacity()
-  ]);
+    storageCapacity = recovered;
+    logger.info(`run phase complete | runId=${runId} | phase=STORAGE_CAPACITY_CHECK | durationMs=${Date.now() - capacityStartedAt} | autoRelieved=true`);
+  }
   const taskHarnessEventStoreInstance = harnessEventStorePath
     ? createMeteredHarnessEventStore({
         store: createHarnessEventStore({ storagePath: harnessEventStorePath, validateOnRead: true }),
@@ -579,9 +594,24 @@ export async function runTask() {
     : undefined;
   const trajectory = createTrajectoryStore(trajectoryPath, taskHarnessEventStoreInstance ? { harnessEventStore: taskHarnessEventStoreInstance } : {});
   const gitAuditPath = arg('--git-audit-store', process.env.DDA_GIT_AUDIT_STORE ?? scopedStorePath('git-audit.json', defaultGitAuditStore));
-  const gitAudit = createGitAuditStore({ storagePath: gitAuditPath, ...auditSigningOptions() });
+  const gitAudit = createGitAuditStore({
+    storagePath: gitAuditPath,
+    ...auditSigningOptions(),
+    deferPersist: Boolean(trajectory.harnessEventStore),
+    currentRunId: runId
+  });
+  const concurrentGitLedger = createConcurrentGitLedger({
+    storagePath: concurrentGitLedgerPathForAuditStore(gitAuditPath)
+  });
   let gitAuditLoadError;
   let gitObserver;
+  // Reuse the just-captured pre-execution git observation across back-to-back
+  // ACTION_REQUESTED -> ACTION_AUTHORIZED -> ACTION_LEASED transitions for the
+  // same operationId (within 2.5s, before the action runs). Post-execution and
+  // human-approval-delayed checkpoints always capture a fresh snapshot.
+  const PRE_ACTION_GIT_REUSE_TTL_MS = 2500;
+  const PRE_ACTION_REUSABLE_KINDS = new Set(['ACTION_AUTHORIZED', 'ACTION_LEASED']);
+  let lastPreActionGitObservation;
   const appendGitAuditCheckpoint = async (checkpointKind, correlation = {}, details = {}) => {
     if (deferredWorkspace && !workspaceRoot) return {};
     if (!gitObserver) {
@@ -594,13 +624,30 @@ export async function runTask() {
       });
     }
     const safeCorrelation = Object.fromEntries(Object.entries(correlation).filter(([, value]) => typeof value === 'string' && value.trim()));
+    const operationId = safeCorrelation.operationId;
     let observation;
     let errorCode = gitAuditLoadError;
-    try {
-      if (errorCode) throw new Error(errorCode);
-      observation = await gitObserver.snapshot({ reason: 'OBSERVATION' });
-    } catch (error) {
-      errorCode = error instanceof Error ? error.message.slice(0, 120) : 'GIT_OBSERVER_FAILED';
+    const canReusePreAction = !errorCode
+      && PRE_ACTION_REUSABLE_KINDS.has(checkpointKind)
+      && operationId
+      && lastPreActionGitObservation?.operationId === operationId
+      && lastPreActionGitObservation.observation
+      && (Date.now() - lastPreActionGitObservation.capturedAtMs) <= PRE_ACTION_GIT_REUSE_TTL_MS;
+    if (canReusePreAction) {
+      observation = lastPreActionGitObservation.observation;
+    } else {
+      try {
+        if (errorCode) throw new Error(errorCode);
+        observation = await gitObserver.snapshot({ reason: 'OBSERVATION' });
+        if (checkpointKind === 'ACTION_REQUESTED' && operationId && observation) {
+          lastPreActionGitObservation = { operationId, observation, capturedAtMs: Date.now() };
+        } else if (!PRE_ACTION_REUSABLE_KINDS.has(checkpointKind)) {
+          lastPreActionGitObservation = undefined;
+        }
+      } catch (error) {
+        lastPreActionGitObservation = undefined;
+        errorCode = error instanceof Error ? error.message.slice(0, 120) : 'GIT_OBSERVER_FAILED';
+      }
     }
     const event = await trajectory.append({
       runId,
@@ -664,7 +711,7 @@ export async function runTask() {
   }
   const resumeSourceRunId = resumeRequested ? thread?.checkpoint?.runId : undefined;
   const resumeSourceCheckpointDigest = resumeRequested ? thread?.checkpoint?.checkpointDigest : undefined;
-  if (resumeRequested && (!thread || !thread.checkpoint || typeof thread.checkpoint.plan !== 'object')) {
+  if (resumeRequested && (!thread || !thread.checkpoint)) {
     throw new Error('THREAD_RESUME_CHECKPOINT_UNAVAILABLE');
   }
   // Preparation markers are not executable plans. Validate before saving a
@@ -677,7 +724,9 @@ export async function runTask() {
     ? (resumeCheckpointPlan.steps.find((candidate) => candidate?.status === 'RUNNING' || candidate?.verificationPending === true) ?? resumeCheckpointPlan.steps[0])
     : undefined;
   if (resumeRequested && (resumeMode === 'INVALID' || resumeMode === 'NONE')) {
-    throw new Error('THREAD_RESUME_PLAN_INVALID');
+    throw new Error(typeof thread.checkpoint.plan !== 'object'
+      ? 'THREAD_RESUME_CHECKPOINT_UNAVAILABLE'
+      : 'THREAD_RESUME_PLAN_INVALID');
   }
   const attachmentStorePath = harnessEventStorePath ?? trajectoryPath ?? threadPath;
   const goalAnchor = resumeSourceRunId && thread.checkpoint.goalDigest;
@@ -766,9 +815,27 @@ export async function runTask() {
   });
   const decisionTracePath = arg('--decision-trace-store', process.env.DDA_DECISION_TRACE_STORE ?? scopedStorePath('decision-trace.json', defaultDecisionTraceStore));
   const decisionTrace = createAgentDecisionTrace({ storagePath: decisionTracePath, eventStore: trajectory.harnessEventStore, runId });
-  if (priorRunIds.length) setRuntimePhase('TRAJECTORY_READ');
+  const storeLoadStartedAt = Date.now();
+  setRuntimePhase(priorRunIds.length ? 'TRAJECTORY_READ' : 'STORE_LOAD', {
+    stores: ['executionState', 'memoryJournal', 'profileRegistry', 'modelEgressLedger', 'coordinator', 'decisionTrace'],
+    ...(priorRunIds.length ? { priorRunCount: priorRunIds.length } : {})
+  });
   // Load all independent durable stores, prior-run trajectories, and run goal
-  // concurrently instead of paying 8 sequential disk/SQLite round-trips.
+  // concurrently instead of paying 8 sequential disk/SQLite round-trips, while
+  // recording per-store timings and failure attribution for diagnostics.
+  const storeLoadTimings = {};
+  const timedLoad = async (label, task) => {
+    const startedAt = Date.now();
+    try {
+      const value = await task();
+      storeLoadTimings[label] = Date.now() - startedAt;
+      return value;
+    } catch (error) {
+      storeLoadTimings[label] = Date.now() - startedAt;
+      logger.error(`run store load failed | runId=${runId} | store=${label} | durationMs=${storeLoadTimings[label]} | error=${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    }
+  };
   let contextRecall = {
     provider: contextProvider,
     status: 'UNAVAILABLE',
@@ -777,10 +844,10 @@ export async function runTask() {
   };
   let contextRecallError;
   const [reconciliation, priorRunEntries, goalDigest] = await Promise.all([
-    executionState.load().then(() => executionState.reconcile()),
-    Promise.all(priorRunIds.map(async id => [id, await trajectory.list(id)])),
-    saveRunGoal(attachmentStorePath, runId, prompt),
-    memoryJournal.load().then(async () => {
+    timedLoad('executionState', () => executionState.load().then(() => executionState.reconcile())),
+    timedLoad('priorTrajectories', () => Promise.all(priorRunIds.map(async id => [id, await trajectory.list(id)]))),
+    timedLoad('runGoal', () => saveRunGoal(attachmentStorePath, runId, prompt)),
+    timedLoad('memoryJournal', () => memoryJournal.load().then(async () => {
       try {
         // The local adapter keeps bounded, verified task summaries in memory.
         contextRecall = await contextPort.recall({
@@ -794,12 +861,13 @@ export async function runTask() {
       } catch (error) {
         contextRecallError = error instanceof Error ? error.message : String(error);
       }
-    }),
-    profileRegistry.load(),
-    modelEgressLedger.load(),
-    coordinator.load(),
-    decisionTrace.load()
+    })),
+    timedLoad('profileRegistry', () => profileRegistry.load()),
+    timedLoad('modelEgressLedger', () => modelEgressLedger.load()),
+    timedLoad('coordinator', () => coordinator.load()),
+    timedLoad('decisionTrace', () => decisionTrace.load())
   ]);
+  logger.info(`run phase complete | runId=${runId} | phase=STORE_LOAD | durationMs=${Date.now() - storeLoadStartedAt} | timings=${JSON.stringify(storeLoadTimings)}`);
   if (reconciliation.reconciled > 0) {
     emitEvent('execution.reconciled', { reconciled: reconciliation.reconciled, records: reconciliation.records });
     await trajectory.append({
@@ -808,6 +876,13 @@ export async function runTask() {
       payload: { reconciled: reconciliation.reconciled, ...boundedReconciledRecords(reconciliation.records) },
       sensitivity: 'SECURITY_AUDIT'
     });
+    // Also reconcile orphaned TaskRun / Thread rows whose owner process died
+    // while in WAITING_APPROVAL or EXECUTING so they do not stay stuck as
+    // "running" in the UI until a full desktop restart.
+    await reconcileInterruptedThreads({
+      threadPath,
+      eventStore: trajectory.harnessEventStore
+    }).catch(() => 0);
   }
   const byRun = new Map(priorRunEntries);
   let ancestor = resumeSourceRunId;
@@ -839,7 +914,7 @@ export async function runTask() {
     memories: recalled.filter(item => !pitfalls.includes(item))
   });
   let historyContext = [pitfallContext, checkpointContext.text, threadContext, continuation.text, memoryContext.text].filter(Boolean).join('\n\n').slice(0, 6000);
-  let currentPlanCheckpoint = thread.checkpoint?.plan;
+  let currentPlanCheckpoint = resumeCheckpointPlan ?? (resumeRequested ? thread.checkpoint?.plan : undefined);
   let interruptedResumeDetected = false;
   const saveThreadCheckpoint = async (phase, details = {}) => {
     if (details.plan !== undefined) currentPlanCheckpoint = details.plan;
@@ -1370,6 +1445,11 @@ export async function runTask() {
     };
     return contextFinalization;
   };
+  const preparationPlan = () => [{
+    id: 'classify',
+    status: 'RUNNING',
+    actionDigest: sha256Digest(prompt.slice(0, 240))
+  }];
   try {
   if (resumeRequested) {
     await coordinator.transitionAndFlush('RECOVERING', {
@@ -1378,7 +1458,10 @@ export async function runTask() {
     });
   }
   await coordinator.transitionAndFlush('PRECHECKING');
-  await saveThreadCheckpoint('PRECHECKING', { pendingActions: ['evaluate task safety'] });
+  await saveThreadCheckpoint('PRECHECKING', {
+    ...(resumeCheckpointPlan ? {} : { plan: preparationPlan() }),
+    pendingActions: ['evaluate task safety']
+  });
   const configArgument = argValue('--config');
   const environmentConfigPath = process.env.DDA_MODEL_CONFIG?.trim() || undefined;
   const configuredPath = configArgument ?? environmentConfigPath ?? defaultModelConfigPath();
@@ -1845,12 +1928,25 @@ export async function runTask() {
           requestDigest: context.intent.requestDigest,
           operationId: context.intent.operationId
         });
+        const leaseStartedAtMs = Date.now();
         const leasedAudit = await appendGitAuditCheckpoint('ACTION_LEASED', {
           operationId: context.intent.operationId,
           intentId: context.intent.recordId,
           leaseId: context.leaseRecordId
         }, { capability: event.capability, scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest });
         context.preExecutionObservation = leasedAudit.checkpoint?.observation ?? leasedAudit.event?.payload?.observation;
+        context.preExecutionStartedAtMs = Number.isFinite(context.preExecutionObservation?.observedAtMs)
+          ? Math.min(leaseStartedAtMs, context.preExecutionObservation.observedAtMs)
+          : leaseStartedAtMs;
+        if (context.scopeSnapshot?.allowedPathScope === 'WORKSPACE_GIT' && context.preExecutionObservation?.available === true) {
+          await concurrentGitLedger.recordStarted({
+            leaseId: context.leaseRecordId,
+            runId,
+            operationId: context.intent.operationId,
+            beforeObservation: context.preExecutionObservation,
+            startedAtMs: context.preExecutionStartedAtMs
+          }).catch(() => {});
+        }
         await appendActionEvent('ActionLeased', {
           operationId: context.intent.operationId,
           intentId: context.intent.recordId,
@@ -1875,11 +1971,68 @@ export async function runTask() {
           intentId: context.intent.recordId,
           leaseId: context.leaseRecordId
         }, { capability: event.capability, ok, scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest });
-        const observed = compareGitObservations(
+        const postObservation = executedAudit.checkpoint?.observation ?? executedAudit.event?.payload?.observation;
+        const postExecutionCompletedAtMs = Date.now();
+        let observed = compareGitObservations(
           context.preExecutionObservation,
-          executedAudit.checkpoint?.observation ?? executedAudit.event?.payload?.observation,
+          postObservation,
           context.scopeSnapshot
         );
+        if (context.scopeSnapshot?.allowedPathScope === 'WORKSPACE_GIT') {
+          if (observed.ok) {
+            await concurrentGitLedger.recordCompleted({
+              leaseId: context.leaseRecordId,
+              runId,
+              operationId: context.intent.operationId,
+              beforeObservation: context.preExecutionObservation,
+              afterObservation: postObservation,
+              startedAtMs: context.preExecutionStartedAtMs,
+              completedAtMs: postExecutionCompletedAtMs,
+              securityMetadataChanged: observed.securityMetadataChanged,
+              criticalGitDrift: false
+            }).catch(() => {});
+          } else {
+            await concurrentGitLedger.recordFailed({
+              leaseId: context.leaseRecordId,
+              runId,
+              operationId: context.intent.operationId,
+              beforeObservation: context.preExecutionObservation,
+              startedAtMs: context.preExecutionStartedAtMs,
+              completedAtMs: postExecutionCompletedAtMs
+            }).catch(() => {});
+          }
+        } else if (
+          !observed.ok
+          && observed.metadataChanged
+          && !observed.securityMetadataChanged
+          && observed.outOfScopePathDigests.length === 0
+          && context.preExecutionObservation?.available === true
+          && postObservation?.available === true
+          && context.preExecutionObservation.repositoryRootDigest
+          && context.preExecutionObservation.repositoryRootDigest === postObservation.repositoryRootDigest
+          && context.preExecutionObservation.metadataLinkDetected === postObservation.metadataLinkDetected
+        ) {
+          const windowStartMs = Number.isFinite(context.preExecutionStartedAtMs)
+            ? context.preExecutionStartedAtMs
+            : (Number.isFinite(context.preExecutionObservation?.observedAtMs) ? context.preExecutionObservation.observedAtMs : postExecutionCompletedAtMs);
+          const windowEndMs = Math.max(
+            postExecutionCompletedAtMs,
+            Number.isFinite(postObservation?.observedAtMs) ? postObservation.observedAtMs : postExecutionCompletedAtMs
+          );
+          const attributed = await concurrentGitLedger.resolveAttribution({
+            repositoryRootDigest: context.preExecutionObservation.repositoryRootDigest,
+            excludeRunId: runId,
+            windowStartMs,
+            windowEndMs,
+            evaluate: (concurrentGitMutations) => compareGitObservations(
+              context.preExecutionObservation,
+              postObservation,
+              context.scopeSnapshot,
+              { concurrentGitMutations, windowStartMs, windowEndMs }
+            )
+          }).catch(() => null);
+          if (attributed) observed = attributed;
+        }
         if (observed.auditDegraded) {
           await appendGitAuditCheckpoint('ACTION_OBSERVATION_DEGRADED', {
             operationId: context.intent.operationId,
@@ -1925,6 +2078,10 @@ export async function runTask() {
           capability: event.capability,
           ok,
           outcomeDigest,
+          ...(observed.concurrentGitMutationAttributed === true ? {
+            concurrentGitMutationAttributed: true,
+            attributedLeaseIds: observed.attributedLeaseIds
+          } : {}),
           ...(event.result?.timedOut === true ? { timedOut: true } : {}),
           ...(event.result?.aborted === true ? { aborted: true } : {}),
           ...(Number.isInteger(event.result?.timeoutMs) && event.result.timeoutMs >= 0 && event.result.timeoutMs <= MAX_PROCESS_TIMEOUT_MS ? { timeoutMs: event.result.timeoutMs } : {}),
@@ -1952,6 +2109,16 @@ export async function runTask() {
         const contextKey = executionDigest({ capability: event.capability, request: event.request });
         const context = approvalContexts.get(contextKey);
         if (!context) return;
+        if (context.scopeSnapshot?.allowedPathScope === 'WORKSPACE_GIT' && context.leaseRecordId) {
+          await concurrentGitLedger.recordFailed({
+            leaseId: context.leaseRecordId,
+            runId,
+            operationId: context.intent?.operationId,
+            beforeObservation: context.preExecutionObservation,
+            startedAtMs: context.preExecutionStartedAtMs,
+            completedAtMs: Date.now()
+          }).catch(() => {});
+        }
         const message = event.error instanceof Error ? event.error.message : String(event.error ?? 'LEASE_EXECUTION_FAILED');
         // Scope violations are revoked and audited before the throw. Without a
         // crash journal the block above does not run, and this failure must
@@ -2377,7 +2544,10 @@ export async function runTask() {
       const taskContextText = renderTaskContext(stepFacts);
       const gitCommitScopeContext = !readOnlyStep && workspaceRoot && !clarificationAnswers.length
         && isGitCommitOrPushRequest(prompt)
-        ? await collectGitCommitScopeContext(workspaceRoot)
+        ? await collectGitCommitScopeContext(workspaceRoot, {
+            prompt,
+            sessionWrittenPaths: extractSessionWrittenPaths(priorEvents, resumedWrites)
+          })
         : '';
       const stepHistoryContext = [
         clarificationNote,
@@ -2629,9 +2799,25 @@ export async function runTask() {
               allowOutsidePaths: currentMode === 'FULL_ACCESS'
             });
             const readTarget = call.requestSummary?.path ?? '';
-            const readTargetScope = fastPathCandidate ? await workspace.checkPathScope(readTarget) : undefined;
+            const readTargetDetail = fastPathCandidate
+              ? (typeof workspace.checkPathScopeDetail === 'function'
+                ? await workspace.checkPathScopeDetail(readTarget)
+                : { scope: await workspace.checkPathScope(readTarget) })
+              : undefined;
+            const readTargetScope = readTargetDetail?.scope;
+            // When readonlyFastPathDecision already validated the allowlisted
+            // read-only tool and path shape, let ReadonlyWorkspace enforce
+            // live path containment, protected/sensitive denials, and missing
+            // path errors deterministically instead of routing DENIED/NOT_FOUND
+            // reads to the JEV LLM (which turns deterministic denials into
+            // vague TARGET_SCOPE_UNCLEAR loops).
             const readFastPathDecision = fastPathCandidate
-              && (readTargetScope === 'IN_WORKSPACE' || (currentMode === 'FULL_ACCESS' && readTargetScope === 'OUTSIDE_WORKSPACE'))
+              && (
+                readTargetScope === 'IN_WORKSPACE'
+                || (currentMode === 'FULL_ACCESS' && readTargetScope === 'OUTSIDE_WORKSPACE')
+                || readTargetScope === 'DENIED'
+                || readTargetScope === 'UNVERIFIED'
+              )
               ? fastPathCandidate : undefined;
             // Problem-solving direct execution fast path: under FULL_ACCESS (or for
             // host-verified read-only git commands), skip the per-tool Jev LLM
@@ -2965,6 +3151,10 @@ export async function runTask() {
                   else processReceipt.artifacts.push({ ...file, id: `${processReceipt.id}-artifact-${processReceipt.artifacts.length + 1}` });
                 } });
             }
+            if (evidence.processOutputLog && evidence.outputDigest) {
+              const logStoragePath = harnessEventStorePath ?? trajectoryPath ?? threadPath;
+              await saveProcessOutputLog(logStoragePath, runId, evidence.outputDigest, evidence.processOutputLog).catch(() => {});
+            }
             if (processReceipt) {
               await trajectory.append({ runId, kind: 'BuildTestProcessObserved',
                 payload: { stepId: step.stepId, attempt, callId: evidence.id, receipt: boundedBuildTestReceipt(processReceipt) }, sensitivity: 'SECURITY_AUDIT' });
@@ -3118,6 +3308,7 @@ export async function runTask() {
               ...(typeof event.command === 'string' && event.command ? { command: event.command.slice(0, 500) } : {}),
               ...(Array.isArray(event.args) ? { args: event.args.slice(0, 64).map((part) => String(part).slice(0, 300)) } : {}),
               ...(typeof event.cwd === 'string' && event.cwd ? { cwd: event.cwd.slice(0, 300) } : {}),
+              ...(typeof event.failureSummary === 'string' && event.failureSummary ? { failureSummary: event.failureSummary.slice(0, 280) } : {}),
               ...(typeof event.outputTail === 'string' && event.outputTail ? { outputTail: event.outputTail.slice(0, 800) } : {}),
               ...(Number.isInteger(event.exitCode) || event.exitCode === null ? { exitCode: event.exitCode } : {}),
               ...(typeof event.path === 'string' && event.path ? { path: event.path.slice(0, 512) } : {}),
@@ -4541,8 +4732,13 @@ export async function runTask() {
           ? 'RECOVERING'
           : ['CLASSIFYING', 'PRECHECKING', 'ROUTING', 'ALLOCATING_CONTEXTS', 'PLANNING', 'EXECUTING', 'VERIFYING', 'DIAGNOSING', 'RECOVERING'].includes(failurePhase)
           ? failurePhase
-          : 'EXECUTING';
+          : (currentPlanCheckpoint === undefined ? 'PRECHECKING' : 'EXECUTING');
+      const preparationFallback = currentPlanCheckpoint === undefined
+        && ['CLASSIFYING', 'PRECHECKING', 'ROUTING', 'ALLOCATING_CONTEXTS', 'PLANNING'].includes(checkpointPhase)
+        ? { plan: preparationPlan() }
+        : {};
       await saveThreadCheckpoint(checkpointPhase, {
+        ...preparationFallback,
         state: failureStatus,
         blockers: [trajectoryErrorPayload(error).code],
         pendingActions: ['review failure and decide whether to resume']
@@ -4676,6 +4872,8 @@ export async function runTask() {
       await memoryJournal.flush().catch(() => {});
       await coordinator.flush().catch(() => {});
       await decisionTrace.flush().catch(() => {});
+      await gitAudit.flush().catch(() => {});
+      await executionState.flush().catch(() => {});
       await profileRegistry.flush().catch(() => {});
       await modelRegistry?.flush?.().catch(() => {});
       await evolutionEvaluator?.flush?.().catch(() => {});

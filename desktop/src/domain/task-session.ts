@@ -104,6 +104,43 @@ export const sessionThreadActivity = (
 };
 
 /**
+ * Meta line on a saved thread row. While a live session is actively executing
+ * (or settling a terminal state before the post-run thread list refresh lands),
+ * suppress crash-recovery badges (`可恢复` / `恢复进度无效` / `待重新规划` /
+ * `检查后继续`) and `0 次 Turn`, showing only live execution/terminal status.
+ */
+export const threadRowMetaText = (options: {
+  turnCount: number;
+  recoveryMode: 'NONE' | 'PREPARATION' | 'PLAN' | 'INVALID';
+  recoveryBlocked: boolean;
+  executing: boolean;
+  settling?: boolean;
+  liveParts: string[];
+}): string => {
+  const { turnCount, recoveryMode, recoveryBlocked, executing, settling = false, liveParts } = options;
+  if (executing || settling) {
+    const parts: string[] = [];
+    if (turnCount > 0) parts.push(`${turnCount} 次 Turn`);
+    if (liveParts.length) parts.push(...liveParts);
+    else if (executing) parts.push('进行中');
+    return parts.join(' · ');
+  }
+  const base = turnCount > 0
+    ? `${turnCount} 次 Turn`
+    : (recoveryMode === 'PLAN' || recoveryMode === 'PREPARATION' ? '未完成' : '0 次 Turn');
+  const recovery = recoveryBlocked
+    ? '检查后继续'
+    : recoveryMode === 'PREPARATION'
+      ? '待重新规划'
+      : recoveryMode === 'PLAN'
+        ? '可恢复'
+        : recoveryMode === 'INVALID'
+          ? '恢复进度无效'
+          : '';
+  return [base, recovery, ...liveParts].filter(Boolean).join(' · ');
+};
+
+/**
  * A draft that has never been typed into, launched or bound to a thread —
  * nothing would be lost by dropping it, and it does not deserve a sidebar row.
  */

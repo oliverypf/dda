@@ -260,7 +260,16 @@ const readGitMetadata = async (root, timeoutMs) => {
     linkDetected ||= entry.type === 'link';
   }
   entries.hooksTruncated = hookNames.length > MAX_PATH_DIGESTS;
-  return { metadataDigest: digestText(stableStringify(entries)), metadataLinkDetected: linkDetected };
+  const securityEntries = {
+    config: entries.config,
+    hooks: entries.hooks,
+    hooksTruncated: entries.hooksTruncated
+  };
+  return {
+    metadataDigest: digestText(stableStringify(entries)),
+    securityMetadataDigest: digestText(stableStringify(securityEntries)),
+    metadataLinkDetected: linkDetected
+  };
 };
 
 const createObservation = ({ root, repositoryRoot, head, status, index, workingTree, untracked, metadata, now, reason }) => {
@@ -273,6 +282,7 @@ const createObservation = ({ root, repositoryRoot, head, status, index, workingT
     workingTreeDigest: workingTree.outputDigest,
     untrackedDigest: untracked.outputDigest,
     metadataDigest: metadata.metadataDigest,
+    securityMetadataDigest: metadata.securityMetadataDigest,
     metadataLinkDetected: metadata.metadataLinkDetected,
     status,
     observedAtMs: now,

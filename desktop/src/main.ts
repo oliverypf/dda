@@ -68,14 +68,16 @@ import { effectiveLeaseNetworkTargets, networkAccessSummary, parseNetworkTargets
 import { resolveRuntimeResultIdentity } from './domain/runtime-result-identity';
 import { resolveDefaultNewTaskProjectId, sidebarProjectIdForCwd, sidebarProjectIdForThread } from './domain/project-sidebar';
 import { deduplicateWorkspaceRoots, dropEphemeralProjectBookmarks, isEphemeralWorkspaceRoot, mainCheckoutForTaskWorktree, mergeProjectBookmarksByWorkspaceRoot, pruneAutoPollutedBookmarks, remapProjectArchiveIds, sameProjectWorkspace, sameWorkspaceRoot, workspaceRootForDisplay, workspaceThreadOptions } from './domain/workspace';
-import { isUncertainSideEffectFailure, threadRecoveryBlock } from './domain/thread-recovery';
+import { isThreadAutoResumable, isUncertainSideEffectFailure, threadRecoveryBlock, threadRecoveryMode } from './domain/thread-recovery';
 import {
   TOOL_ACTION_LABELS,
   WORKSPACE_REASON_LABELS,
   commandLineForToolEvent,
   exitCodeForToolEvent,
   exitCodeLabelForToolEvent,
+  failureSummaryForToolEvent,
   groupConversationTimelineEntries,
+  isSearchCommandNoMatchEvent,
   normalizeToolDisplayKey,
   outputTailForToolEvent,
   pathForToolEvent,
@@ -85,7 +87,7 @@ import {
   toolStepTargetBadge,
   type TimelineRenderEntry
 } from './domain/tool-command';
-import { TaskSessionController, newestTaskFirst, sessionIsPristineDraft, sessionStatusText, sessionStillExecuting, sessionThreadActivity, type ScopedRunState, type TaskSession } from './domain/task-session';
+import { TaskSessionController, newestTaskFirst, sessionIsPristineDraft, sessionStatusText, sessionStillExecuting, sessionThreadActivity, threadRowMetaText, type ScopedRunState, type TaskSession } from './domain/task-session';
 import { reconcileUnseenTasks, taskAttentionLabel, taskAttentionState, type AttentionObservation, type AttentionSnapshot } from './domain/task-attention';
 import { appendValidatedImages, DEFAULT_IMAGE_ONLY_PROMPT, extractClipboardFiles, formatAttachmentSize, MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGES, MAX_COMPOSER_TOTAL_IMAGE_BYTES, nextImageAttachmentId, resolveImageMediaType, type ComposerImageAttachment } from './domain/image-attachments';
 import { DesktopNoticePolicy, deliverDesktopNotice, desktopNoticeActivation, type DesktopNotice } from './domain/desktop-notifications';
@@ -144,7 +146,6 @@ import {
   type CatalogSession
 } from './domain/provider-catalog-session';
 import type { RuntimeEvent, WorkspaceGrant } from './domain/models';
-import { formatVerifierFormValues, parseVerifierFormValues } from './domain/verifier-config';
 import { syncKeyedList, syncKeyedListIncrementally, syncRegionContent } from './ui/keyed-list';
 import { LiveTimeline } from './ui/live-timeline';
 import { renderMarkdown } from './ui/markdown';
@@ -1047,21 +1048,15 @@ let settingsSaved = false;
 let settingsConfigPath = '';
 let settingsConfig: ModelConfig | undefined;
 const settingsSections = {
-  connection: { title: '连接与身份', description: '查看当前平台、runtime 健康和配置来源。敏感值只显示状态。', icon: 'heart-pulse' },
-  model: { title: '角色与模型', description: '选择模型服务与连接方式，并管理这一家的模型目录。这里保存的是全局默认模型；某个任务在输入框里另选过模型时，仍使用那个任务自己的模型。', icon: 'cpu' },
+  model: { title: '模型配置', description: '选择模型服务与连接方式，并管理这一家的模型目录。这里保存的是全局默认模型；某个任务在输入框里另选过模型时，仍使用那个任务自己的模型。', icon: 'cpu' },
   routing: { title: '模型与路由', description: '查看每次任务的路由决策、候选方案与未采用原因，以及累计缓存命中率和成本。', icon: 'list-tree' },
   jev: { title: 'Jev 决策平面', description: '配置真实 Jev endpoint、端口、模型和认证环境变量。', icon: 'waypoints' },
-  workspace: { title: '工作区授权', description: '查看工作区授权目录、快照和项目来源。', icon: 'folder-open' },
-  plugins: { title: '插件', description: '查看插件治理、版本和当前发布渠道。', icon: 'file-cog' },
-  verifier: { title: '安全与质量检查', description: '调整自动质量检查设置，查看审批与安全策略的当前状态。', icon: 'shield-check' },
-  memory: { title: '记忆与后台整理', description: '查看记忆状态、后台整理和治理数量。', icon: 'heart-pulse' },
-  personalization: { title: '隐私/保留与个性化', description: '设置回复习惯，并查看敏感数据与保留策略状态。', icon: 'user-round' },
-  storage: { title: '存储', description: '查看配置路径、投影版本和持久化状态。', icon: 'file-cog' },
+  personalization: { title: '个性化', description: '设置全局回复习惯与自定义指令。', icon: 'user-round' },
+  storage: { title: '存储', description: '查看数据库占用、配置路径，并归档旧运行记录以回收空间。', icon: 'file-cog' },
   archive: { title: '已归档', description: '查看和恢复本机归档的项目与会话。归档只在列表中隐藏，不删除配置或历史。', icon: 'archive' },
-  accessibility: { title: '无障碍', description: '查看键盘、字体、对比度和减少动画支持状态。', icon: 'settings' },
-  diagnostics: { title: '开发诊断', description: '查看支持包、错误恢复和诊断入口。', icon: 'gauge' },
 };
 type SettingsSection = keyof typeof settingsSections;
+const editableSettingsSections = new Set<SettingsSection>(['model', 'jev', 'personalization']);
 let settingsSection: SettingsSection = 'model';
 let desktopCellsSettings = defaultDesktopCellsSettings();
 let settingsSearch = '';
@@ -1546,6 +1541,15 @@ const syncSettingsView = (): void => {
     const modelPanels = [...modelStack.querySelectorAll<HTMLElement>('[data-settings-panel]')];
     modelStack.hidden = query ? modelPanels.every((panel) => panel.hidden) : settingsSection === 'archive';
   }
+  const saveArea = dialog.querySelector<HTMLElement>('.settings-save-area');
+  if (saveArea) {
+    const hasVisibleEditable = query
+      ? [...dialog.querySelectorAll<HTMLElement>('[data-settings-panel]')].some(
+          (panel) => !panel.hidden && editableSettingsSections.has(panel.dataset.settingsPanel as SettingsSection)
+        )
+      : editableSettingsSections.has(settingsSection);
+    saveArea.hidden = !hasVisibleEditable;
+  }
   const empty = dialog.querySelector<HTMLElement>('[data-settings-empty]');
   if (empty) empty.hidden = !query || matches > 0;
 };
@@ -1626,98 +1630,29 @@ function renderSettingsArchivePanel(): string {
   </section>`;
 }
 
-function renderSettingsReadOnlyPanel(section: SettingsSection): string {
-  let rows: Array<[string, string]> = [];
-  switch (section) {
-    case 'connection':
-      rows = [
-        ['平台', readOnlySettingsValue(model.runtime.platform)],
-        ['连接状态', readOnlySettingsValue(model.connection.label || model.connection.state)],
-        ['Runtime', readOnlySettingsValue(model.runtime.runtimeReady === true ? '健康检查通过' : '等待健康检查')],
-        ['配置来源', readOnlySettingsValue(settingsConfigPath)]
-      ];
-      break;
-    case 'workspace':
-      rows = [
-        ['授权状态', model.workspace.granted ? '已授权（副作用需审批）' : '尚未授权'],
-        ['授权 root', readOnlySettingsValue(model.workspace.rootPath ?? model.workspace.rootLabel)],
-        ['快照状态', model.workspace.stale ? '快照已过期，需要刷新' : '当前快照'],
-        ['当前目录', readOnlySettingsValue(model.workspace.currentPath || '.')]
-      ];
-      break;
-    case 'plugins': {
-      const governanceStatus = model.pluginGovernanceStatus;
-      const blockedCode = governanceStatus?.state === 'BLOCKED' ? governanceStatus.errorCode : undefined;
-      rows = [
-        ['治理状态', blockedCode
-          ? `审计记录校验未通过（${blockedCode}），插件状态与操作不可用`
-          : governanceStatus?.state === 'AVAILABLE' ? '校验通过' : '尚未读取'],
-        ['治理记录', blockedCode ? '不可读取' : `${model.plugins.length} 条`],
-        ['版本记录', blockedCode ? '不可读取' : `${model.pluginVersions.length} 条`],
-        ['发布渠道', readOnlySettingsValue(model.runtime.releaseChannel)],
-        ['写入策略', '插件变更仍需独立审批']
-      ];
-      break;
-    }
-    case 'memory': {
-      const active = experienceMemories().filter((item) => item.status === 'ACTIVE').length;
-      const proposed = experienceMemories().filter((item) => item.status === 'PROPOSED').length;
-      const revoked = experienceMemories().filter((item) => item.status === 'RETRACTED').length;
-      rows = [
-        ['记忆状态', `已启用 ${active} · 待审核 ${proposed} · 已撤回 ${revoked}`],
-        ['Dream 记录', `${model.dreamRuns.length} 次`],
-        ['后台维护', readOnlySettingsValue(model.runtime.dreamMaintenance?.state, '未托管')],
-        ['敏感事实', '普通清理不会隐式放权']
-      ];
-      break;
-    }
-    case 'storage': {
-      const levelLabel = (level?: string): string => ({
-        OK: '正常', WARNING: '偏高', CRITICAL: '接近上限', HARD_LIMIT: '已达硬上限'
-      }[String(level ?? '').toUpperCase()] ?? '未知');
-      const capacityText = storageCapacityLoading && !storageCapacityAssessment
-        ? '读取中…'
-        : storageCapacityAssessment && typeof storageCapacityAssessment.totalBytes === 'number' && typeof storageCapacityAssessment.maxBytes === 'number'
-          ? `${formatBytes(storageCapacityAssessment.totalBytes)} / ${formatBytes(storageCapacityAssessment.maxBytes)}（${Math.round((storageCapacityAssessment.ratio ?? 0) * 100)}%）· ${levelLabel(storageCapacityAssessment.level)}`
-          : '未读取';
-      rows = [
-        ['数据库占用', capacityText],
-        ['模型配置路径', readOnlySettingsValue(settingsConfigPath)],
-        ['运行投影版本', `v${model.projectionVersion}`],
-        ['时间线', `${model.timeline.length} 条当前窗口记录`],
-        ['保留策略', '未提供时保持运行时默认值']
-      ];
-      break;
-    }
-    case 'accessibility':
-      rows = [
-        ['键盘操作', '导航、弹窗焦点循环和 Escape 已支持'],
-        ['字体与布局', '支持根字体放大和移动端无横向溢出'],
-        ['动效/对比度', '支持 prefers-reduced-motion 与 prefers-contrast'],
-        ['真实设备', '屏幕阅读器、系统主题和触控仍需实机复核']
-      ];
-      break;
-    case 'diagnostics':
-      rows = [
-        ['支持包', model.supportBundle ? '已生成状态' : '尚未生成'],
-        ['恢复检查', lastRecovery ? `${lastRecovery.reconciled} 条记录 · ${formatTime(lastRecovery.atMs)}` : '尚未运行'],
-        ['错误保护', '错误进入时间线并保留当前工作区'],
-        ['运行投影版本', `v${model.projectionVersion}`]
-      ];
-      break;
-    default:
-      return '';
-  }
-  const storageFooter = section === 'storage'
-    ? `<div class="settings-actions">
+function renderSettingsStoragePanel(): string {
+  const levelLabel = (level?: string): string => ({
+    OK: '正常', WARNING: '偏高', CRITICAL: '接近上限', HARD_LIMIT: '已达硬上限'
+  }[String(level ?? '').toUpperCase()] ?? '未知');
+  const capacityText = storageCapacityLoading && !storageCapacityAssessment
+    ? '读取中…'
+    : storageCapacityAssessment && typeof storageCapacityAssessment.totalBytes === 'number' && typeof storageCapacityAssessment.maxBytes === 'number'
+      ? `${formatBytes(storageCapacityAssessment.totalBytes)} / ${formatBytes(storageCapacityAssessment.maxBytes)}（${Math.round((storageCapacityAssessment.ratio ?? 0) * 100)}%）· ${levelLabel(storageCapacityAssessment.level)}`
+      : '未读取';
+  const rows: Array<[string, string]> = [
+    ['数据库占用', capacityText],
+    ['模型配置路径', readOnlySettingsValue(settingsConfigPath)],
+    ['运行投影版本', `v${model.projectionVersion}`],
+    ['时间线', `${model.timeline.length} 条当前窗口记录`]
+  ];
+  const storageFooter = `<div class="settings-actions">
         <button class="secondary-button" type="button" data-action="archive-stale-events" ${storageCompacting || running || liveTaskRunning() ? 'disabled' : ''}>${storageCompacting ? '正在归档并压缩…' : '归档旧记录并压缩'}</button>
-      </div>${storageActionNotice ? `<div class="settings-message ${storageActionNotice.error ? 'settings-message-error' : ''}" role="status">${escapeHtml(storageActionNotice.text)}</div>` : ''}`
-    : '';
-  return `<section class="settings-group" id="settings-panel-${section}" data-settings-panel="${section}" aria-label="${escapeHtml(settingsSections[section].title)}">
-    <h3>${escapeHtml(settingsSections[section].title)}</h3>
+      </div>${storageActionNotice ? `<div class="settings-message ${storageActionNotice.error ? 'settings-message-error' : ''}" role="status">${escapeHtml(storageActionNotice.text)}</div>` : ''}`;
+  return `<section class="settings-group" id="settings-panel-storage" data-settings-panel="storage" aria-label="${escapeHtml(settingsSections.storage.title)}">
+    <h3>${escapeHtml(settingsSections.storage.title)}</h3>
     <div class="settings-card">${rows.map(([label, value]) => `<div class="settings-field settings-field-readonly"><span>${escapeHtml(label)}</span><output>${escapeHtml(value)}</output></div>`).join('')}</div>
     ${storageFooter}
-    <p class="settings-hint">${escapeHtml(settingsSections[section].description)}${section === 'storage' ? ' 归档操作仅将较早的已完成运行迁移至归档库并回收空间，历史记录仍可正常查看。' : ' 当前页面只展示状态；需要副作用的变更仍从对应流程进入并保留审计记录。'}</p>
+    <p class="settings-hint">${escapeHtml(settingsSections.storage.description)} 归档操作仅将较早的已完成运行迁移至归档库并回收空间，历史记录仍可正常查看。</p>
   </section>`;
 }
 const CONTEXT_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,239}$/;
@@ -1973,7 +1908,6 @@ const workspaceDisplayPath = (rootPath: string | undefined, rootLabel: string, c
 const renderSettingsModal = (): string => {
   if (!settingsVisible) return '';
   const config = settingsConfig;
-  const verifierValues = formatVerifierFormValues(config?.verifier);
   const customInstructions = config?.customInstructions ?? '';
   const decision = config?.decision ?? {};
   const providerOptions: Array<[ModelConfig['provider'], string]> = [
@@ -2008,7 +1942,8 @@ const renderSettingsModal = (): string => {
             ? `<div class="settings-message settings-message-error" role="alert">${escapeHtml(settingsError)}</div><button class="secondary-button" data-action="open-settings">重试读取</button>`
             : '<div class="settings-loading"><i data-lucide="loader-circle" class="spin"></i><span>正在读取模型配置…</span></div>'
           : `<form class="settings-form" data-form="model-settings" novalidate>
-              <div class="settings-panels">\r\n              ${renderSettingsReadOnlyPanel('connection')}\r\n              ${renderSettingsReadOnlyPanel('workspace')}\r\n              ${renderSettingsReadOnlyPanel('plugins')}\r\n              ${renderSettingsReadOnlyPanel('memory')}\r\n              ${renderSettingsReadOnlyPanel('storage')}\r\n              ${renderSettingsReadOnlyPanel('accessibility')}\r\n              ${renderSettingsReadOnlyPanel('diagnostics')}
+              <div class="settings-panels">
+              ${renderSettingsStoragePanel()}
               ${renderRoutingSettingsPanel()}
               <section class="settings-group" id="settings-panel-model" data-settings-panel="model" aria-label="模型配置">
               <h3>模型连接</h3><div class="settings-card">
@@ -2050,26 +1985,6 @@ const renderSettingsModal = (): string => {
                 <div class="settings-card"><label class="settings-field settings-field-multiline"><span>希望助手如何回复？<small>例如：每次回复都使用中文；先给结论，再解释原因。</small></span><textarea name="customInstructions" rows="8" maxlength="8000" aria-describedby="custom-instructions-hint" placeholder="每次回复都使用中文，保持简洁。">${escapeHtml(customInstructions)}</textarea></label></div>
                 <p class="settings-hint" id="custom-instructions-hint">适用于所有任务，作为系统级提示随模型请求发送。最多 8000 字符，可分多行。保存后从下一次任务开始生效；清空并保存即可停用。</p>
               </section>
-              <section class="settings-group" id="settings-panel-verifier" data-settings-panel="verifier" data-role="verifier-settings" aria-label="质量检查">
-                <h3>自动质量检查设置</h3>
-                <p class="settings-description">Agent 完成任务后，系统会自动检查结果质量。通常不需要调整这些参数。</p>
-                <div class="settings-card">
-                <label class="settings-field"><span>检查要点（每行一条，最多 8 条）</span><textarea name="verifierCriteria" rows="3" maxlength="8000" spellcheck="false" placeholder="留空使用默认检查项：代码能运行、测试能通过、符合用户要求">${escapeHtml(verifierValues.verifierCriteria)}</textarea></label>
-                <div class="settings-grid">
-                  <label class="settings-field"><span>检查次数（1-16）</span><input name="verifierRepetitions" type="number" min="1" max="16" step="1" value="${escapeHtml(verifierValues.verifierRepetitions)}"><small>多次检查提高准确性</small></label>
-                  <label class="settings-field"><span>最多对比方案数（1-512）</span><input name="verifierMaxComparisons" type="number" min="1" max="512" step="1" value="${escapeHtml(verifierValues.verifierMaxComparisons)}"><small>比较不同完成方式</small></label>
-                </div>
-                <div class="settings-grid">
-                  <label class="settings-field"><span>基准点数量（1-8）</span><input name="verifierPivots" type="number" min="1" max="8" step="1" value="${escapeHtml(verifierValues.verifierPivots)}"><small>用于对比的参考标准</small></label>
-                  <label class="settings-field"><span>检查内容长度上限（字符）</span><input name="verifierMaxPromptChars" type="number" min="1024" max="200000" step="1" value="${escapeHtml(verifierValues.verifierMaxPromptChars)}"><small>太长会影响速度</small></label>
-                </div>
-                <label class="settings-field"><span>固定随机数（高级，可留空）</span><input name="verifierSeed" maxlength="200" spellcheck="false" value="${escapeHtml(verifierValues.verifierSeed)}"><small>用于重现检查结果</small></label>
-                <div class="settings-grid">
-                  <label class="settings-field"><span>通过分数线（0-1）</span><input name="verifierPassThreshold" type="number" min="0" max="1" step="0.01" value="${escapeHtml(verifierValues.verifierPassThreshold)}"><small>高于此分数判定为通过</small></label>
-                  <label class="settings-field"><span>失败分数线（0-1）</span><input name="verifierFailThreshold" type="number" min="0" max="1" step="0.01" value="${escapeHtml(verifierValues.verifierFailThreshold)}"><small>低于此分数判定为失败</small></label>
-                </div>
-                </div><p class="settings-hint">推荐使用默认值：检查 2 次、最多对比 32 个方案、2 个基准点、最长 60000 字符、通过分 0.9 / 失败分 0.5。留空全部项会恢复默认设置。</p>
-              </section>
               </div>
               <div class="settings-save-area" aria-live="polite">
               ${settingsConfigPath ? `<p class="settings-path" title="${escapeHtml(settingsConfigPath)}">${escapeHtml(settingsConfigPath)}</p>` : ''}
@@ -2082,7 +1997,7 @@ const renderSettingsModal = (): string => {
             </form>`}
         </div>
         <div class="settings-form settings-archive">${renderSettingsArchivePanel()}</div>
-        <p class="settings-empty" data-settings-empty hidden>没有找到匹配的设置，请尝试“已归档”“模型”或“验证”。</p>
+        <p class="settings-empty" data-settings-empty hidden>没有找到匹配的设置，请尝试“模型”“Jev”“个性化”或“已归档”。</p>
       </div></section>
     </div>`;
 };
@@ -2090,7 +2005,7 @@ const renderSettingsModal = (): string => {
 const patchStorageSettingsPanel = (): void => {
   const panel = app?.querySelector<HTMLElement>('#settings-panel-storage');
   if (!panel) return;
-  panel.outerHTML = renderSettingsReadOnlyPanel('storage');
+  panel.outerHTML = renderSettingsStoragePanel();
   const fresh = app?.querySelector<HTMLElement>('#settings-panel-storage');
   if (fresh) historyIcons(fresh);
   syncSettingsView();
@@ -3377,19 +3292,6 @@ const renderGovernance = (scope: 'memory' | 'maintenance'): string => {
   </section>`;
 };
 
-const renderEvidencePanel = (): string => {
-  const items = model.timeline.filter((item) => item.evidenceKind === 'terminal' && item.commandText).slice(-6);
-  if (items.length === 0) return '';
-  return `
-    <section class="evidence-panel" aria-label="命令证据">
-      <div class="route-heading"><div><span class="eyebrow">命令</span><h2>命令证据</h2></div><span class="route-count">${items.length} 条</span></div>
-      <p class="evidence-note">命令证据为受控摘要；截断或脱敏输出不会伪装成完整原始流。</p>
-      ${items.map((item) => `
-        <div class="evidence-command" data-timeline-item="${escapeHtml(item.itemId)}"><strong>${escapeHtml(toolDisplayLabel(item.toolName ?? 'tool'))}</strong><pre>${escapeHtml(item.commandText ?? '')}</pre>${item.digest ? `<small>输出摘要 ${escapeHtml(shortDigest(item.digest))}${item.truncated ? ' · 输出已截断' : ''}</small>` : ''}</div>
-      `).join('')}
-    </section>`;
-};
-
 // Settings 「模型与路由」: read-only view over the existing dashboard projection
 // (decisions / modelEgress / modelUsage). Records for a run appear after the
 // post-run refreshDashboard; the in-flight run is not shown.
@@ -3414,7 +3316,7 @@ const renderRoutingSettingsPanel = (): string => {
     <h3>${escapeHtml(settingsSections.routing.title)}</h3>
     ${pinNoticeHtml}
     <div class="settings-card">
-      <div class="settings-field settings-field-readonly"><span>全局默认模型</span><output>${escapeHtml(settingsConfig?.model ?? model.runtime.model?.model ?? '未读取')}（在「角色与模型」中修改；任务里另选的模型只属于该任务）</output></div>
+      <div class="settings-field settings-field-readonly"><span>全局默认模型</span><output>${escapeHtml(settingsConfig?.model ?? model.runtime.model?.model ?? '未读取')}（在「模型配置」中修改；任务里另选的模型只属于该任务）</output></div>
       <div class="settings-field settings-field-readonly" data-routing-metric="cache"><span>累计缓存命中率（全部任务）</span><output>${escapeHtml(cacheRate)}</output></div>
       <div class="settings-field settings-field-readonly" data-routing-metric="cost"><span>累计预估成本（全部任务）</span><output>${escapeHtml(String(cost))}</output></div>
       ${Object.entries(egress?.byPhase ?? {}).map(([phase, bucket]) => `<div class="settings-field settings-field-readonly" data-routing-phase="${escapeHtml(phase)}"><span>${escapeHtml(phaseDisplayLabel(phase))}（累计）</span><output>调用 ${escapeHtml(bucket.calls)} 次 · 失败 ${escapeHtml(bucket.failures)} 次 · 预估成本 ${escapeHtml(bucket.expectedCost ?? '未知')}</output></div>`).join('')}
@@ -3644,14 +3546,22 @@ const timelineBodyDisplay = (item: TimelineItem): string => {
   return item.body;
 };
 
-/** Exit code and command output printed under a failed process step. */
+/** Exit code, structured failure summary, and command output printed under a failed process step. */
 const processResultHtml = (item: TimelineItem): string => {
+  if (item.failureClass === 'EXPECTED_MISS' && item.failureReasonCode === 'SEARCH_NO_MATCH' && !item.outputTail && !item.failureSummary) {
+    return '';
+  }
   const exitLabel = exitCodeLabelForToolEvent({ exitCode: item.exitCode });
   const exit = exitLabel ? `<div class="timeline-process-exit">${escapeHtml(exitLabel)}</div>` : '';
-  const output = item.outputTail
-    ? `<div class="timeline-output-label">输出</div><pre class="timeline-command timeline-output-tail"><code>${escapeHtml(item.outputTail)}</code></pre>`
+  const summary = item.failureSummary
+    ? `<div class="timeline-process-summary">${escapeHtml(item.failureSummary)}</div>`
     : '';
-  return exit || output ? `<div class="timeline-process-result">${exit}${output}</div>` : '';
+  const output = item.outputTail
+    ? item.failureSummary
+      ? `<details class="timeline-output-details"><summary>查看原始输出尾部</summary><pre class="timeline-command timeline-output-tail"><code>${escapeHtml(item.outputTail)}</code></pre></details>`
+      : `<div class="timeline-output-label">输出</div><pre class="timeline-command timeline-output-tail"><code>${escapeHtml(item.outputTail)}</code></pre>`
+    : '';
+  return exit || summary || output ? `<div class="timeline-process-result">${exit}${summary}${output}</div>` : '';
 };
 
 const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
@@ -3662,24 +3572,25 @@ const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
   const isSuccess = item.status === 'COMPLETE';
   const isFailed = item.status === 'ERROR';
   const isEvidenceDeferred = isFailed && item.failureReasonCode === 'TOOL_ACTION_REQUIRES_EVIDENCE';
+  const isExpectedMiss = isFailed && !isEvidenceDeferred && item.failureClass === 'EXPECTED_MISS';
 
   if (!grouped && toolName === 'kernel.exec') {
     const targetInfo = toolStepTargetBadge(item);
     return `
-        <article class="timeline-item timeline-tool-step timeline-tool-cell" data-status="${escapeHtml(item.status)}"${isEvidenceDeferred ? ' data-outcome="evidence-deferred"' : ''} data-item-id="${escapeHtml(item.itemId)}" data-tool-name="${escapeHtml(toolName)}">
+        <article class="timeline-item timeline-tool-step timeline-tool-cell" data-status="${escapeHtml(item.status)}"${isEvidenceDeferred ? ' data-outcome="evidence-deferred"' : isExpectedMiss ? ' data-outcome="expected-miss"' : ''} data-item-id="${escapeHtml(item.itemId)}" data-tool-name="${escapeHtml(toolName)}">
           <div class="timeline-step-indicator">
-            <i data-lucide="${isRunning ? 'loader-circle' : isSuccess ? 'check-circle-2' : isEvidenceDeferred ? 'circle-alert' : isFailed ? 'x-circle' : timelineIcon(item)}" class="${isRunning ? 'spin' : ''}"></i>
+            <i data-lucide="${isRunning ? 'loader-circle' : isSuccess ? 'check-circle-2' : isEvidenceDeferred || isExpectedMiss ? 'circle-alert' : isFailed ? 'x-circle' : timelineIcon(item)}" class="${isRunning ? 'spin' : ''}"></i>
           </div>
           <div class="timeline-step-content">
             ${sandboxBadgeHtml(item)}
             ${unknownJournalHtml(item)}
             ${cellExecTimelineHtml(item.rows)}
             <div class="timeline-step-header">
-              <strong class="timeline-step-title">${awaitingApproval ? `等待批准 ${escapeHtml(toolLabel)}` : item.cellState === 'STARTED' ? escapeHtml(CELLS_RUNNING_LABEL) : item.cellState === 'UNKNOWN' ? escapeHtml(CELLS_UNKNOWN_TITLE) : item.cellState === 'RESET' ? escapeHtml(CELLS_RESET_TITLE) : `${isRunning ? '正在 ' : isSuccess ? '已完成 ' : isEvidenceDeferred ? '需补充信息 ' : isFailed ? '失败 ' : ''}${escapeHtml(toolLabel)}`}</strong>
+              <strong class="timeline-step-title">${awaitingApproval ? `等待批准 ${escapeHtml(toolLabel)}` : item.cellState === 'STARTED' ? escapeHtml(CELLS_RUNNING_LABEL) : item.cellState === 'UNKNOWN' ? escapeHtml(CELLS_UNKNOWN_TITLE) : item.cellState === 'RESET' ? escapeHtml(CELLS_RESET_TITLE) : `${isRunning ? '正在 ' : isSuccess ? '已完成 ' : isEvidenceDeferred ? '需补充信息 ' : isExpectedMiss ? '未命中 ' : isFailed ? '失败 ' : ''}${escapeHtml(toolLabel)}`}</strong>
               ${targetInfo ? `<code class="timeline-step-target">${escapeHtml(targetInfo)}</code>` : ''}
               <time>${formatTime(item.createdAtMs)}</time>
             </div>
-            ${awaitingApproval ? '<div class="timeline-step-summary">等待你批准。请在审批卡片上选择「批准一次」或「拒绝操作」。</div>' : isFailed && item.body ? `<div class="timeline-step-summary ${isEvidenceDeferred ? 'timeline-step-deferred' : 'timeline-step-error'}">${escapeHtml(item.body)}</div>` : ''}
+            ${awaitingApproval ? '<div class="timeline-step-summary">等待你批准。请在审批卡片上选择「批准一次」或「拒绝操作」。</div>' : isFailed && item.body ? `<div class="timeline-step-summary ${isEvidenceDeferred ? 'timeline-step-deferred' : isExpectedMiss ? 'timeline-step-miss' : 'timeline-step-error'}">${escapeHtml(item.body)}</div>` : ''}
             <span class="timeline-body sr-only">${escapeHtml(item.body)}</span>
             ${processResultHtml(item)}
           </div>
@@ -3694,18 +3605,22 @@ const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
       ? 'loader-circle'
       : isSuccess
         ? 'check-circle-2'
-        : isFailed
-          ? 'x-circle'
-          : timelineIcon(item);
+        : isExpectedMiss
+          ? (item.failureReasonCode === 'SEARCH_NO_MATCH' ? 'search' : 'circle-alert')
+          : isFailed
+            ? 'x-circle'
+            : timelineIcon(item);
   const titleText = awaitingApproval
     ? `等待批准 · ${toolLabel}`
     : isRunning
       ? (toolLabel.startsWith('正在') ? toolLabel : `正在${toolLabel}`)
       : isEvidenceDeferred
         ? `需补充信息 · ${toolLabel}`
-        : isFailed
-          ? `失败 · ${toolLabel}`
-          : toolLabel;
+        : isExpectedMiss
+          ? `未命中 · ${toolLabel}`
+          : isFailed
+            ? `失败 · ${toolLabel}`
+            : toolLabel;
   const showFullCommandToggle = Boolean(
     item.commandText && (item.commandText.includes('\n') || item.commandText.trim().length > 60)
   );
@@ -3713,7 +3628,11 @@ const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
   const rowClass = grouped ? 'timeline-tool-row' : 'timeline-item timeline-tool-step';
   const roleAttr = grouped ? ' role="listitem"' : '';
   const keyAttr = grouped ? ` data-key="${escapeHtml(item.itemId)}"` : '';
-  const outcomeAttr = isEvidenceDeferred ? ' data-outcome="evidence-deferred"' : '';
+  const outcomeAttr = isEvidenceDeferred
+    ? ' data-outcome="evidence-deferred"'
+    : isExpectedMiss
+      ? ' data-outcome="expected-miss"'
+      : '';
 
   return `
         <${tag} class="${rowClass}"${roleAttr}${keyAttr} data-status="${item.status}"${outcomeAttr} data-item-id="${escapeHtml(item.itemId)}" data-tool-name="${escapeHtml(toolName)}">
@@ -3727,7 +3646,7 @@ const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
             <time class="timeline-step-time">${formatTime(item.createdAtMs)}</time>
           </div>
           <span class="timeline-body sr-only">${escapeHtml(item.body)}</span>
-          ${awaitingApproval ? '<div class="timeline-step-summary timeline-step-approval">等待你批准。请在审批卡片上选择「批准一次」或「拒绝操作」。</div>' : isFailed && item.body ? `<div class="timeline-step-summary ${isEvidenceDeferred ? 'timeline-step-deferred' : 'timeline-step-error'}">${escapeHtml(item.body)}</div>` : ''}
+          ${awaitingApproval ? '<div class="timeline-step-summary timeline-step-approval">等待你批准。请在审批卡片上选择「批准一次」或「拒绝操作」。</div>' : isFailed && item.body ? `<div class="timeline-step-summary ${isEvidenceDeferred ? 'timeline-step-deferred' : isExpectedMiss ? 'timeline-step-miss' : 'timeline-step-error'}">${escapeHtml(item.body)}</div>` : ''}
           ${processResultHtml(item)}
           ${showFullCommandToggle ? `<details class="timeline-step-details" data-detail-key="cmd:${escapeHtml(item.itemId)}">
             <summary>查看${item.commandText!.includes('\n') ? '命令详情' : '完整命令'}</summary>
@@ -4087,9 +4006,9 @@ const sessionRowHtml = (session: TaskSession): string => {
     ${pending ? `<span class="session-row-badge">${pending} 待批准</span>` : ''}
   </button></div>`;
 };
-/** Live status a session contributes to its bound thread's row. */
-const sessionThreadStatus = (session: TaskSession | undefined): string => {
-  if (!session) return '';
+/** Live status clauses a session contributes to its bound thread's row. */
+const sessionThreadStatusParts = (session: TaskSession | undefined): string[] => {
+  if (!session) return [];
   const pending = sessionController.pendingApprovalCount(session);
   const parts: string[] = [];
   const activity = sessionThreadActivity(
@@ -4100,7 +4019,20 @@ const sessionThreadStatus = (session: TaskSession | undefined): string => {
   );
   if (activity) parts.push(activity);
   if (pending) parts.push(`${pending} 待批准`);
-  return parts.length ? ` · ${parts.join(' · ')}` : '';
+  return parts;
+};
+const threadRowMeta = (thread: HarnessReadModel['threads'][number]): string => {
+  const session = sessionController.sessionForThread(thread.id);
+  const executing = Boolean(session && sessionStillExecuting(session.running, session.model.activeRun?.state));
+  const settling = Boolean(session?.running && !executing);
+  return threadRowMetaText({
+    turnCount: thread.turnCount,
+    recoveryMode: threadRecoveryMode(thread),
+    recoveryBlocked: Boolean(threadRecoveryBlock(thread)),
+    executing,
+    settling,
+    liveParts: sessionThreadStatusParts(session),
+  });
 };
 /** Project groups that hold the selected or a running session stay expanded. */
 const liveSessionProjectIds = (): Set<string> => {
@@ -4132,7 +4064,7 @@ const projectThreadsHtml = (group: ProjectGroup): string => {
     ...group.threads.map((thread) => ({ createdAtMs: thread.createdAtMs, sortId: `thread:${thread.id}`, html: `<div class="project-thread-item" data-key="thread:${escapeHtml(thread.id)}"><button class="thread-row project-thread-row ${thread.id === model.activeThreadId ? 'active' : ''}" type="button" data-action="select-thread" data-thread-id="${escapeHtml(thread.id)}" aria-current="${thread.id === model.activeThreadId}">
     ${threadAttentionHtml(thread)}
     <span class="thread-title" title="${escapeHtml(thread.title || '未命名会话')}">${escapeHtml(thread.title || '未命名会话')}</span>
-    <span class="thread-meta">${thread.turnCount > 0 ? `${thread.turnCount} 次 Turn` : (threadRecoveryMode(thread) === 'PLAN' || threadRecoveryMode(thread) === 'PREPARATION' ? '未完成' : '0 次 Turn')}${threadRecoveryBlock(thread) ? ' · 检查后继续' : threadRecoveryMode(thread) === 'PREPARATION' ? ' · 待重新规划' : threadRecoveryMode(thread) === 'PLAN' ? ' · 可恢复' : threadRecoveryMode(thread) === 'INVALID' ? ' · 恢复进度无效' : ''}${sessionThreadStatus(sessionController.sessionForThread(thread.id))}</span>
+    <span class="thread-meta">${escapeHtml(threadRowMeta(thread))}</span>
   </button><button class="thread-archive-button" type="button" data-action="archive-thread" data-thread-id="${escapeHtml(thread.id)}" ${threadArchiveBlocked(thread.id) ? 'disabled' : ''} title="${threadArchiveBlocked(thread.id) ? '任务结束后可归档' : '归档会话（历史内容保留）'}" aria-label="归档会话：${escapeHtml(thread.title || '未命名会话')}"><i data-lucide="archive" aria-hidden="true"></i></button></div>` }))
   ]).map((entry) => entry.html);
   return `<div class="project-thread-list">
@@ -4302,6 +4234,7 @@ const renderTaskValueSummary = (): string => {
     : recoveryBlock ? '这个任务可以继续'
     : externalEvidenceMissing ? '缺少外部资料'
     : completed ? '任务已完成' : failed ? '任务未完成'
+    : terminal && recoveryMode === 'INVALID' ? '恢复进度无效'
     : run ? runStateLabel(run.state) : thread?.state === 'PAUSED' ? '任务已暂停'
     : hasTask ? '已保存的任务' : '还没有开始任务';
   const nextStep = waitingForClarification
@@ -4311,8 +4244,10 @@ const renderTaskValueSummary = (): string => {
     : verificationRecovery ? '执行证据已经保留。恢复验证服务后只重新验收，不会重放已经执行的动作。'
     : recoveryBlock ? '中断的那条命令不会重放。点「继续任务」，或在下方发送「继续」。Agent 会从当前文件接着把原任务做完。'
     : externalEvidenceMissing ? '可以查看对话中的已有结果。有可核实的来源时，补充链接或资料后继续提问。'
+    : failed && terminal && recoveryMode === 'INVALID' ? '上次保存的恢复进度无效，无法直接断点继续。请查看对话中的失败原因，在下方重新输入任务目标即可从头开始。'
     : failed ? '先查看对话中的失败原因，再决定是否继续或重试。'
     : completed ? '回答在中间的对话区。可以把结果保存为文件。'
+    : terminal && recoveryMode === 'INVALID' ? '上次保存的恢复进度无效，无法断点续跑。在下方重新输入或重发目标即可重新开始。'
     : terminal && recoveryMode === 'PREPARATION' ? '上次在准备阶段中断。继续后，模型会结合已保存的任务和你的新消息决定下一步。'
     : terminal && resumable ? '有已保存的任务进度，可以从上次中断的地方继续。'
     : hasTask ? '可以查看已有回答；要提出新需求，请在下方输入。'
@@ -4823,23 +4758,6 @@ const configureTaskBudget = (): void => {
   localStorage.setItem('hmcodex.taskBudget', JSON.stringify(taskBudget));
   taskActionNotice = '任务预算已保存，将应用于下一次任务。';
   render();
-};
-
-const threadRecoveryMode = (thread: HarnessReadModel['threads'][number] | undefined): NonNullable<HarnessReadModel['threads'][number]['resumeMode']> => {
-  if (thread?.resumeMode) return thread.resumeMode;
-  const checkpoint = thread?.checkpoint;
-  const plan = checkpoint?.plan;
-  if (Array.isArray(plan)) {
-    return ['CLASSIFYING', 'PRECHECKING', 'ROUTING', 'ALLOCATING_CONTEXTS', 'PLANNING'].includes(checkpoint?.phase ?? '')
-      && plan.length === 1 && plan[0]?.id === 'classify' && plan[0]?.status === 'RUNNING'
-      && /^sha256:[0-9a-f]{64}$/u.test(plan[0]?.actionDigest ?? '') ? 'PREPARATION' : 'INVALID';
-  }
-  if (plan && typeof plan === 'object') {
-    const candidate = plan as { steps?: unknown; plan?: unknown };
-    const steps = candidate.steps ?? candidate.plan;
-    return Array.isArray(steps) && steps.length > 0 ? 'PLAN' : 'INVALID';
-  }
-  return checkpoint ? 'INVALID' : thread?.resumable ? 'PLAN' : 'NONE';
 };
 
 const taskContinuationPrompt = (): string | undefined => {
@@ -5614,9 +5532,11 @@ const renderLiveView = (): void => {
   inLiveViewTransaction = true;
   try {
     patchLiveRegion(slot('route-notice'), [routeFailure, model.decisions, model.activeThreadId], renderRouteFailureNotice);
-    patchLiveRegion(slot('evidence'), [model.timeline], renderEvidencePanel);
     patchLiveRegion(slot('approvals'), [model.approvals, [...pendingApprovalResolutions].join(',')], () => {
-      const approvals = model.approvals.filter((approval) => isApprovalStatusList(approval.state));
+      // Only show actionable pending approvals in the main transcript so resolved,
+      // expired, or cancelled cards do not obstruct task output; past approvals
+      // remain inspectable under "查看已处理的请求" and the safety page.
+      const approvals = model.approvals.filter((approval) => isPendingApprovalSection(approval.state));
       return approvals.length ? `<section class="workbench-approvals" aria-label="审批与授权状态"><div class="transcript-heading"><h2>审批与授权状态</h2></div>${approvals.map(renderApprovalCard).join('')}</section>` : '';
     });
     patchLiveRegion(slot('heading'), [focusedRunId], () => focusedRunId
@@ -5790,7 +5710,6 @@ const render = (): void => {
             ${activePage === 'runs' ? renderRunsPage() : activePage === 'diagnostics' ? renderDiagnosticsPage() : activePage === 'workspace' ? renderWorkspacePage() : activePage === 'memory' ? renderMemoryPage() : activePage === 'safety' ? renderSafetyPage() : activePage !== 'workbench' ? renderPageStatus(activePage) : ''}
             ${activePage === 'workbench' ? `
             <div data-live-workbench>
-              <div class="live-region" data-live-region="evidence"></div>
               <div class="live-region" data-live-region="route-notice"></div>
               <div class="live-region" data-live-region="heading"></div>
               <div class="timeline">
@@ -6601,12 +6520,14 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
       const rawToolName = text(payload.toolName, text(payload.name, '受控工具'));
       const toolName = toolDisplayLabel(rawToolName);
       const failure = payload.ok === false || text(payload.status, '').toUpperCase() === 'FAILED';
-      const errorCode = text(payload.errorCode, '');
-      const failureClass = failure ? toolOutcomeClassForEvent(payload) : undefined;
+      const rawErrorCode = text(payload.errorCode, '');
+      const errorCode = rawErrorCode || (failure && isSearchCommandNoMatchEvent(payload, rawToolName) ? 'SEARCH_NO_MATCH' : '');
+      const failureClass = failure ? toolOutcomeClassForEvent({ ...payload, name: rawToolName, ...(errorCode ? { errorCode } : {}) }) : undefined;
       const message = text(payload.message, '');
       const outputChars = number(payload.outputChars);
       const { commandLine, display: commandDisplay } = commandLineForToolEvent(rawToolName, payload);
       const outputTail = failure ? outputTailForToolEvent(payload) : '';
+      const failureSummary = failure ? failureSummaryForToolEvent(payload) : '';
       const exitCode = failure ? exitCodeForToolEvent(payload) : undefined;
       const completedTargetPath = pathForToolEvent(payload);
       const reasonLabel = errorCode ? reasonDisplayLabel(errorCode) : '';
@@ -6624,6 +6545,7 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
         status: failure ? 'ERROR' : 'COMPLETE',
         toolName: rawToolName,
         commandText: commandLine || (typeof payload.command === 'string' ? payload.command : undefined),
+        ...(failureSummary ? { failureSummary } : {}),
         ...(outputTail ? { outputTail } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
         ...(completedTargetPath ? { targetPath: completedTargetPath } : {}),
@@ -6869,17 +6791,19 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
   const failed = isResult && payload.ok === false;
   const outputChars = typeof payload.outputChars === 'number' && Number.isFinite(payload.outputChars) ? payload.outputChars : undefined;
   const message = typeof payload.message === 'string' ? payload.message : '';
-  const errorCode = typeof payload.errorCode === 'string' ? payload.errorCode : '';
-  const failureClass = failed ? toolOutcomeClassForEvent(payload) : undefined;
+  const toolPayload = payload as Record<string, unknown>;
+  const rawErrorCode = typeof payload.errorCode === 'string' ? payload.errorCode : '';
+  const errorCode = rawErrorCode || (failed && isSearchCommandNoMatchEvent(toolPayload, rawName) ? 'SEARCH_NO_MATCH' : '');
+  const failureClass = failed ? toolOutcomeClassForEvent({ ...toolPayload, name: rawName, ...(errorCode ? { errorCode } : {}) }) : undefined;
   const digest = typeof payload.outputDigest === 'string' ? payload.outputDigest : undefined;
   const timedOut = failed && payload.timedOut === true;
   const timeoutMs = Number.isInteger(payload.timeoutMs) ? Number(payload.timeoutMs) : undefined;
   const timeoutText = timedOut
     ? toolTimeoutText(rawName, timeoutMs)
     : '';
-  const toolPayload = payload as Record<string, unknown>;
   const { commandLine, display: commandDisplay } = commandLineForToolEvent(rawName, toolPayload);
   const outputTail = failed ? outputTailForToolEvent(toolPayload) : '';
+  const failureSummary = failed ? failureSummaryForToolEvent(toolPayload) : '';
   const exitCode = failed ? exitCodeForToolEvent(toolPayload) : undefined;
   const targetPath = pathForToolEvent(toolPayload);
   const reasonLabel = errorCode ? reasonDisplayLabel(errorCode) : '';
@@ -6913,6 +6837,7 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
     evidenceKind: isResult ? 'terminal' : undefined,
     truncated: payload.truncated === true,
     commandText: commandLine || (typeof payload.command === 'string' ? payload.command : undefined),
+    ...(failureSummary ? { failureSummary } : {}),
     ...(outputTail ? { outputTail } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
     ...(targetPath ? { targetPath } : {}),
@@ -8156,7 +8081,7 @@ const restoreParkedHistory = (
   const thread = page.thread ?? selectedThread;
   if (thread) model = setThreads(model, [thread, ...model.threads.filter((item) => item.id !== threadId)]);
   model = {
-    ...setActiveThread(model, threadId, Boolean(thread?.resumable || thread?.checkpoint?.plan)),
+    ...setActiveThread(model, threadId, isThreadAutoResumable(thread)),
     activeRun: undefined,
     subAgents: [],
     approvals: [],
@@ -8271,7 +8196,7 @@ const selectThread = async (threadId: string): Promise<void> => {
       if (note) warmed.timeline.push(note);
       if (warmed.page.thread) model = setThreads(model, [warmed.page.thread, ...model.threads.filter((thread) => thread.id !== threadId)]);
       model = {
-        ...setActiveThread(model, threadId, Boolean(warmed.page.thread?.resumable || warmed.page.thread?.checkpoint?.plan)),
+        ...setActiveThread(model, threadId, isThreadAutoResumable(warmed.page.thread)),
         activeRun: undefined,
         subAgents: [],
         approvals: [],
@@ -8310,7 +8235,7 @@ const selectThread = async (threadId: string): Promise<void> => {
     const page = await loadInitialHistoryPage(threadId);
     if (historyView !== view || running) return;
     if (page.thread) model = setThreads(model, [page.thread, ...model.threads.filter((thread) => thread.id !== threadId)]);
-    model = setActiveThread(model, threadId, Boolean(page.thread?.resumable || page.thread?.checkpoint?.plan));
+    model = setActiveThread(model, threadId, isThreadAutoResumable(page.thread));
     const cachedEntry = historyPageCache.get(threadId);
     const pageModel = cachedEntry?.timeline
       ? { ...model, timeline: cachedEntry.timeline }
@@ -10054,17 +9979,7 @@ app.addEventListener('submit', (event) => {
         model: String(data.get('decisionFallbackModel') ?? '').trim()
       }
     };
-    const verifierFormValues: Record<string, string> = {};
-    for (const [key, value] of data.entries()) verifierFormValues[String(key)] = String(value);
-    const parsedVerifier = parseVerifierFormValues(verifierFormValues);
-    if (!parsedVerifier.ok) {
-      settingsError = parsedVerifier.error;
-      settingsSection = 'verifier';
-      settingsSearch = '';
-      render();
-      return;
-    }
-    if (parsedVerifier.verifier) config.verifier = parsedVerifier.verifier;
+    if (settingsConfig?.verifier) config.verifier = settingsConfig.verifier;
     const contextLimits: Record<string, number> = {};
     for (const [key, value] of Object.entries(settingsConfig?.modelContextLimits ?? {})) {
       const parsed = parseContextLimitTokens(value);
@@ -10280,7 +10195,6 @@ void desktopBridge.listenDesktopNotificationActivated((payload) => {
     nowMs: Date.now()
   });
   activePage = 'workbench';
-  contextVisible = true;
   if (action.type === 'clarification') {
     render();
     requestAnimationFrame(() => {
@@ -10292,7 +10206,9 @@ void desktopBridge.listenDesktopNotificationActivated((payload) => {
   if (action.type === 'approval') {
     render();
     requestAnimationFrame(() => {
-      app.querySelector<HTMLElement>(`[data-approval-id="${CSS.escape(action.requestId)}"]`)?.scrollIntoView({ block: 'center' });
+      (app.querySelector<HTMLElement>(`[data-live-region="approvals"] [data-approval-id="${CSS.escape(action.requestId)}"]`)
+        ?? app.querySelector<HTMLElement>(`[data-approval-id="${CSS.escape(action.requestId)}"]`))
+        ?.scrollIntoView({ block: 'center' });
     });
     return;
   }

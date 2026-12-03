@@ -51,6 +51,31 @@ export const HARNESS_MAX_EVENT_PAYLOAD_BYTES = 96 * 1024;
 export const harnessUtf8ByteLength = (value) =>
   Buffer.byteLength(typeof value === 'string' ? value : JSON.stringify(value) ?? '', 'utf8');
 
+const isSqliteBusyError = (error) => {
+  const code = String(error?.errcode ?? error?.code ?? '');
+  const message = String(error?.message ?? '');
+  return code === '5' || code === '6' || /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/iu.test(message);
+};
+
+const sleepSyncMs = (ms) => {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch { /* fallback no-op */ }
+};
+
+const runWithSqliteBusyRetry = (fn, maxAttempts = 4) => {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return fn();
+    } catch (error) {
+      attempt += 1;
+      if (attempt >= maxAttempts || !isSqliteBusyError(error)) throw error;
+      sleepSyncMs(25 * attempt);
+    }
+  }
+};
+
 const createEventTooLargeError = (event, eventBytes) => Object.assign(
   new Error(`HARNESS_EVENT_TOO_LARGE:kind=${event.kind}:bytes=${eventBytes}:maxBytes=${MAX_EVENT_BYTES}`),
   { code: 'HARNESS_EVENT_TOO_LARGE', eventKind: event.kind, eventBytes, maxEventBytes: MAX_EVENT_BYTES }
@@ -521,41 +546,45 @@ export class HarnessEventStore {
   }
 
   #appendSqlite(input) {
-    const db = openHarnessDatabase(this.#storagePath, { verifyIntegrity: !this.#loaded });
-    const previousSummary = clone(this.#sqliteSummary);
-    try {
-      db.exec('BEGIN IMMEDIATE');
+    return runWithSqliteBusyRetry(() => {
+      const db = openHarnessDatabase(this.#storagePath, { verifyIntegrity: !this.#loaded });
+      const previousSummary = clone(this.#sqliteSummary);
       try {
-        const { result } = this.#sqliteAppendOne(db, input);
-        db.exec('COMMIT');
-        return clone(result);
-      } catch (error) {
-        this.#sqliteSummary = previousSummary;
-        try { db.exec('ROLLBACK'); } catch { /* preserve the original failure */ }
-        throw error;
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const { result } = this.#sqliteAppendOne(db, input);
+          db.exec('COMMIT');
+          return clone(result);
+        } catch (error) {
+          this.#sqliteSummary = previousSummary;
+          try { db.exec('ROLLBACK'); } catch { /* preserve the original failure */ }
+          throw error;
+        }
+      } finally {
+        db.close();
       }
-    } finally {
-      db.close();
-    }
+    });
   }
 
   #appendSqliteBatch(inputs) {
-    const db = openHarnessDatabase(this.#storagePath, { verifyIntegrity: !this.#loaded });
-    const previousSummary = clone(this.#sqliteSummary);
-    try {
-      db.exec('BEGIN IMMEDIATE');
+    return runWithSqliteBusyRetry(() => {
+      const db = openHarnessDatabase(this.#storagePath, { verifyIntegrity: !this.#loaded });
+      const previousSummary = clone(this.#sqliteSummary);
       try {
-        const results = inputs.map((input) => this.#sqliteAppendOne(db, input).result);
-        db.exec('COMMIT');
-        return results.map(clone);
-      } catch (error) {
-        this.#sqliteSummary = previousSummary;
-        try { db.exec('ROLLBACK'); } catch { /* preserve the original failure */ }
-        throw error;
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const results = inputs.map((input) => this.#sqliteAppendOne(db, input).result);
+          db.exec('COMMIT');
+          return results.map(clone);
+        } catch (error) {
+          this.#sqliteSummary = previousSummary;
+          try { db.exec('ROLLBACK'); } catch { /* preserve the original failure */ }
+          throw error;
+        }
+      } finally {
+        db.close();
       }
-    } finally {
-      db.close();
-    }
+    });
   }
 
   async appendBatch(inputs = []) {
@@ -697,21 +726,33 @@ export class HarnessEventStore {
         committedAtMs: now
       };
       if (this.#sqlite) {
-        const db = openHarnessDatabase(this.#storagePath);
-        try {
-          // Validate the durable state before making another change, including
-          // changes made by another process since this facade was loaded.
-          validateStore(readHarnessDatabase(db));
-          const committed = commitHarnessEvent(db, event, receipt, validateStore);
-          const snapshot = readHarnessDatabase(db);
-          validateStore(snapshot);
-          this.#events = snapshot.events.map(clone);
-          this.#receipts = new Map(snapshot.receipts.map((item) => [item.commandId, clone(item)]));
-          this.#tombstones = new Map(snapshot.tombstones.map((item) => [item.runId, clone(item)]));
-          const saved = this.#receipts.get(committed.commandId);
-          const savedEvent = this.#events.find((item) => item.eventId === saved.eventIds[0]);
-          return { event: clone(savedEvent), receipt: clone(saved), idempotent: committed.idempotent };
-        } finally { db.close(); }
+        return runWithSqliteBusyRetry(() => {
+          const db = openHarnessDatabase(this.#storagePath);
+          try {
+            // Acquire the write lock up front via BEGIN IMMEDIATE so concurrent
+            // connections honor PRAGMA busy_timeout instead of failing with an
+            // immediate SQLITE_BUSY lock-upgrade deadlock.
+            db.exec('BEGIN IMMEDIATE');
+            try {
+              // Validate the durable state before making another change, including
+              // changes made by another process since this facade was loaded.
+              validateStore(readHarnessDatabase(db));
+              const committed = commitHarnessEvent(db, event, receipt, validateStore);
+              const snapshot = readHarnessDatabase(db);
+              validateStore(snapshot);
+              db.exec('COMMIT');
+              this.#events = snapshot.events.map(clone);
+              this.#receipts = new Map(snapshot.receipts.map((item) => [item.commandId, clone(item)]));
+              this.#tombstones = new Map(snapshot.tombstones.map((item) => [item.runId, clone(item)]));
+              const saved = this.#receipts.get(committed.commandId);
+              const savedEvent = this.#events.find((item) => item.eventId === saved.eventIds[0]);
+              return { event: clone(savedEvent), receipt: clone(saved), idempotent: committed.idempotent };
+            } catch (error) {
+              try { db.exec('ROLLBACK'); } catch { /* preserve original failure */ }
+              throw error;
+            }
+          } finally { db.close(); }
+        });
       }
       const nextEvents = [...this.#events, event];
       const nextReceipts = new Map(this.#receipts);

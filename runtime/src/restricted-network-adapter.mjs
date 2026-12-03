@@ -12,7 +12,7 @@ import {
 const MAX_TIMEOUT_MS = 60 * 1000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const TRANSIENT_DNS_CODES = new Set(['EAI_AGAIN', 'ETIMEDOUT', 'SERVFAIL']);
-const DNS_RETRY_DELAY_MS = 150;
+const DNS_RETRY_DELAYS_MS = [150, 350];
 
 const boundedLimit = (value, maximum, fallback) => {
   if (value === undefined) return fallback;
@@ -189,15 +189,15 @@ export class RestrictedNetworkAdapter {
   async #assertResolvable(host) {
     if (!this.#lookup) return;
     let records;
-    try {
-      records = await this.#lookup(host, { all: true });
-    } catch (error) {
-      if (TRANSIENT_DNS_CODES.has(error?.code)) {
-        await new Promise((resolve) => setTimeout(resolve, DNS_RETRY_DELAY_MS));
-        records = await this.#lookup(host, { all: true }).catch(() => {
-          throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_RESOLVED_FORBIDDEN, host);
-        });
-      } else {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        records = await this.#lookup(host, { all: true });
+        break;
+      } catch (error) {
+        if (TRANSIENT_DNS_CODES.has(error?.code) && attempt < DNS_RETRY_DELAYS_MS.length) {
+          await new Promise((resolve) => setTimeout(resolve, DNS_RETRY_DELAYS_MS[attempt]));
+          continue;
+        }
         throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_RESOLVED_FORBIDDEN, host);
       }
     }

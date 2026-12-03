@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { basename, isAbsolute } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { parseCommand, sanitizeOutput } from '../runtime-safety-monitor.mjs';
 
@@ -24,15 +24,59 @@ const stderrContainsError = text => text.split(/\r?\n/u).some(line =>
 
 const executableName = command => basename(command.replaceAll('\\', '/')).toLowerCase().replace(/\.(?:exe|cmd|bat)$/iu, '');
 
+const packageManagers = /^(?:npm|pnpm|yarn|bun)$/iu;
+const packageManagerValueFlags = new Set([
+  '--prefix', '-C', '--dir', '--cwd', '--workspace', '-w', '--filter', '-F',
+  '--loglevel', '--registry', '--userconfig', '--cache', '--script-shell',
+  '--reporter', '--config', '-c', '--env-file', '--tag'
+]);
+const packageManagerDirFlags = new Set(['--prefix', '-C', '--dir', '--cwd']);
+
+function packageManagerCommand(executable, args) {
+  if (!packageManagers.test(executable)) return { args, dir: undefined };
+  const positionals = [];
+  let dir;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') break;
+    const isLeadingFlag = positionals.length === 0 && arg.startsWith('-');
+    const isRunOption = positionals.length === 1 && ['run', 'run-script', 'exec'].includes(positionals[0]) && arg.startsWith('-');
+    if (isLeadingFlag || isRunOption) {
+      const eq = arg.indexOf('=');
+      const flag = eq >= 0 ? arg.slice(0, eq) : arg;
+      const inlineValue = eq >= 0 ? arg.slice(eq + 1) : undefined;
+      const isDirFlag = isLeadingFlag && packageManagerDirFlags.has(flag);
+      if (inlineValue !== undefined) {
+        if (isDirFlag && inlineValue) dir = inlineValue;
+        continue;
+      }
+      // pnpm uses -w as boolean --workspace-root; npm uses -w <workspace>.
+      const takesValue = packageManagerValueFlags.has(flag) && !(flag === '-w' && executable === 'pnpm');
+      if (takesValue && i + 1 < args.length) {
+        if (isDirFlag && args[i + 1]) dir = args[i + 1];
+        i++;
+      }
+      continue;
+    }
+    positionals.push(arg);
+    if (positionals.length >= 4) break;
+  }
+  if (executable === 'yarn' && positionals[0] === 'workspace' && positionals.length >= 3) {
+    return { args: positionals.slice(2), dir };
+  }
+  return { args: positionals, dir };
+}
+
 function operationKind(tool, executable, args) {
-  const [subcommand, script] = args;
-  if (/^(?:npm|pnpm|yarn|bun)$/iu.test(executable)) {
+  const pm = packageManagerCommand(executable, args);
+  const [subcommand, script] = pm.args;
+  if (packageManagers.test(executable)) {
     const entry = ['run', 'run-script'].includes(subcommand) ? script : subcommand;
     if (testScripts.test(entry ?? '')) return 'TEST';
     if (buildScripts.test(entry ?? '')) return 'BUILD';
   }
   const wrapperTarget = ['npx', 'bunx'].includes(executable) ? subcommand
-    : ['npm', 'pnpm', 'yarn', 'uv'].includes(executable) && ['exec', 'run'].includes(subcommand) ? script : '';
+    : ['npm', 'pnpm', 'yarn', 'bun', 'uv'].includes(executable) && ['exec', 'run'].includes(subcommand) ? script : '';
   if (testRunners.test(executable) || testRunners.test(wrapperTarget ?? '') || executable === 'node' && args.includes('--test')
     || ['cargo', 'go', 'dotnet'].includes(executable) && subcommand === 'test'
     || /^python(?:[\d.]+)?$/u.test(executable) && subcommand === '-m' && ['pytest', 'unittest'].includes(script)) return 'TEST';
@@ -76,6 +120,83 @@ function reportTestCounts(text) {
     }
   }
   return Object.keys(totals).length ? totals : undefined;
+}
+
+/**
+ * Extract structured test failure highlights (name, error code, source location)
+ * and aggregate counts by error code from raw test runner output.
+ */
+export function extractTestFailures(text, maxItems = 12) {
+  if (typeof text !== 'string' || !text.trim()) return { failures: [], countsByCode: {} };
+  const cleanText = stripVTControlCharacters(text);
+  const lines = cleanText.split(/\r?\n/u);
+  const failures = [];
+  const seen = new Set();
+  const countsByCode = {};
+  const addCode = (code) => {
+    if (!code) return;
+    countsByCode[code] = (countsByCode[code] ?? 0) + 1;
+  };
+  const pushFailure = (entry) => {
+    const name = clean(entry.name ?? '', 180);
+    if (!name) return;
+    const key = `${name}|${entry.location ?? ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    addCode(entry.code);
+    if (failures.length < maxItems) {
+      failures.push({
+        name,
+        ...(entry.code ? { code: clean(entry.code, 64) } : {}),
+        ...(entry.location ? { location: clean(entry.location, 180) } : {})
+      });
+    }
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    // Node's `node --test` failing-tests block: `test at <file>:<line>:<col>` followed by `✖ <name>`
+    const testAt = /^\s*test at\s+(.+?)\s*$/u.exec(line);
+    if (testAt && i + 1 < lines.length) {
+      const next = /^\s*[✖×x]\s+(.+?)(?:\s+\(\d+(?:\.\d+)?m?s\))?\s*$/u.exec(lines[i + 1]);
+      if (next) {
+        let code;
+        let lastConsumed = i + 1;
+        for (let j = i + 2; j < Math.min(lines.length, i + 26); j += 1) {
+          const blockLine = lines[j];
+          if (/^\s*test at\s+/u.test(blockLine) || /^\s*[✖×]\s+/u.test(blockLine)) break;
+          lastConsumed = j;
+          const codeMatch = /\bcode:\s*['"]([A-Z][A-Z0-9_]{2,60})['"]/u.exec(blockLine)
+            ?? /\b(?:AssertionError|Error|TypeError|SyntaxError)\s*\[([A-Z][A-Z0-9_]{2,60})\]/u.exec(blockLine);
+          if (codeMatch && !code) code = codeMatch[1];
+        }
+        pushFailure({ name: next[1], code, location: testAt[1] });
+        i = lastConsumed;
+        continue;
+      }
+    }
+    // Direct ESM / module load failure before test execution
+    const errBracket = /^\s*(?:Error|AssertionError|TypeError|SyntaxError)\s*\[([A-Z][A-Z0-9_]{2,60})\]:\s*(.+)$/u.exec(line);
+    if (errBracket) {
+      const detail = errBracket[2];
+      const importedFrom = /imported from\s+(.+)$/iu.exec(detail)?.[1];
+      pushFailure({ name: detail, code: errBracket[1], location: importedFrom });
+      continue;
+    }
+    // Vitest / Jest FAIL lines
+    const vitestFail = /^\s*(?:FAIL|×|❯)\s+([^\s].+?)(?:\s+\(\d+(?:\.\d+)?m?s\))?\s*$/u.exec(line);
+    if (vitestFail && !/^failing tests:$/iu.test(vitestFail[1].trim())) {
+      pushFailure({ name: vitestFail[1] });
+      continue;
+    }
+    // Rust / Cargo test failure
+    const cargoFail = /^\s*test\s+(\S+)\s+\.\.\.\s+FAILED\s*$/u.exec(line);
+    if (cargoFail) {
+      pushFailure({ name: cargoFail[1], code: 'TEST_FAILED' });
+    }
+  }
+
+  return { failures, countsByCode };
 }
 
 function reportedArtifacts(text) {
@@ -131,7 +252,16 @@ export function buildTestProcessReceipt({ tool, request, output, startedAtMs, en
   const text = stripVTControlCharacters([output.stdout, output.stderr].filter(value => typeof value === 'string').join('\n'));
   const testReport = kind === 'TEST' ? structuredTestCounts(text) : undefined;
   const testCounts = testReport?.counts ?? (kind === 'TEST' ? reportTestCounts(text) : undefined);
+  const extractedFailures = kind === 'TEST' && (output.ok === false || (testCounts?.fail ?? 0) > 0)
+    ? extractTestFailures(text)
+    : undefined;
+  const testFailures = extractedFailures?.failures?.length ? extractedFailures.failures : undefined;
+  const failureCountsByCode = extractedFailures && Object.keys(extractedFailures.countsByCode).length
+    ? extractedFailures.countsByCode
+    : undefined;
   const cwd = output.cwd ?? request.cwd ?? '';
+  const packageDir = kind === 'BUILD' ? packageManagerCommand(executable, command.args).dir : undefined;
+  const artifactCwd = packageDir ? (isAbsolute(packageDir) ? packageDir : cwd && cwd !== '.' ? join(cwd, packageDir) : packageDir) : undefined;
   const invocationKey = createHash('sha256').update(JSON.stringify([kind, cwd, command.command, command.args])).digest('hex');
   return {
     kind, tool, command: clean(command.command, 240), args: commandArguments(command.args),
@@ -151,17 +281,23 @@ export function buildTestProcessReceipt({ tool, request, output, startedAtMs, en
     } : {}),
     ...(/^lease-[a-f0-9-]{8,64}$/iu.test(output.lease ?? '') ? { lease: output.lease } : {}),
     ...(testCounts ? { testCounts } : {}),
+    ...(testFailures ? { testFailures } : {}),
+    ...(failureCountsByCode ? { failureCountsByCode } : {}),
     ...(testReport ? { testReportKind: 'STRUCTURED' } : {}),
     ...(testReport?.suites.length ? { testSuites: testReport.suites } : {}),
+    ...(artifactCwd ? { artifactCwd } : {}),
     reportedArtifacts: kind === 'BUILD' ? reportedArtifacts(text) : []
   };
 }
 
 // The observation callback uses the same live path policy as ordinary workspace reads.
 export async function recordBuildTestReceipt(process, id, observeFile) {
-  const { reportedArtifacts: paths, ...receipt } = process;
+  const { reportedArtifacts: paths, artifactCwd, ...receipt } = process;
   const observations = await Promise.all(paths.map(async ({ path, installer, disposition, sha256 }) => {
-    const file = await observeFile(path, receipt.cwd, { sha256 }).catch(() => undefined);
+    let file = await observeFile(path, receipt.cwd, { sha256 }).catch(() => undefined);
+    if (!file && artifactCwd && !isAbsolute(path)) {
+      file = await observeFile(path, artifactCwd, { sha256 }).catch(() => undefined);
+    }
     if (!file || (sha256 && file.sha256 !== sha256) || file.modifiedAtMs > receipt.endedAtMs) return undefined;
     if (file.modifiedAtMs < receipt.startedAtMs && !(disposition === 'REUSED' && receipt.exitCode === 0
       && !receipt.timedOut && !receipt.aborted)) return undefined;

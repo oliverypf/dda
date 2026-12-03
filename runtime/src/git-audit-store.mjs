@@ -4,6 +4,9 @@ import { gitDigest, stableGitStringify } from './git-observer.mjs';
 
 export const GIT_AUDIT_SCHEMA_VERSION = '1.0';
 const MAX_CHECKPOINTS = 100_000;
+// Keep the live JSON mirror bounded when trajectory SQLite already retains the
+// full audit history; older checkpoints are rotated cleanly.
+const MAX_LIVE_CHECKPOINTS = 4_000;
 const AUDIT_STATUSES = new Set(['READY', 'AUDIT_DEGRADED', 'SCOPE_VIOLATION', 'QUARANTINED']);
 const FORBIDDEN_KEYS = /(?:prompt|reasoning|credential|secret|authorization|apiKey|stdout|stderr|command$|path$|content$)/iu;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/u;
@@ -115,11 +118,20 @@ export class GitAuditStore {
   #queue = Promise.resolve();
   #signingKey;
   #signingKeyRef;
+  #deferPersist = false;
+  #dirty = false;
+  #currentRunId;
+  #maxLiveCheckpoints;
 
-  constructor({ storagePath, signingKey, signingKeyRef = 'env' } = {}) {
+  constructor({ storagePath, signingKey, signingKeyRef = 'env', deferPersist = false, currentRunId, maxLiveCheckpoints = MAX_LIVE_CHECKPOINTS } = {}) {
     this.#storagePath = storagePath;
     this.#signingKey = typeof signingKey === 'string' && signingKey ? signingKey : undefined;
     this.#signingKeyRef = typeof signingKeyRef === 'string' && signingKeyRef.trim() ? signingKeyRef.trim().slice(0, 120) : 'env';
+    this.#deferPersist = Boolean(deferPersist);
+    this.#currentRunId = typeof currentRunId === 'string' && currentRunId.trim() ? currentRunId.trim() : undefined;
+    this.#maxLiveCheckpoints = Number.isInteger(maxLiveCheckpoints) && maxLiveCheckpoints > 0
+      ? Math.min(maxLiveCheckpoints, MAX_CHECKPOINTS)
+      : MAX_LIVE_CHECKPOINTS;
   }
 
   async load() {
@@ -139,6 +151,61 @@ export class GitAuditStore {
     return this.summary();
   }
 
+  async #persistRecords(recordsMap, { compact = false, boundLive = false } = {}) {
+    if (!this.#storagePath) return;
+    const incoming = {
+      schemaVersion: GIT_AUDIT_SCHEMA_VERSION,
+      checkpoints: [...recordsMap.values()].map(clone)
+    };
+    const cap = boundLive ? this.#maxLiveCheckpoints : MAX_CHECKPOINTS;
+    await persistJsonFile(this.#storagePath, incoming, {
+      compact,
+      merge: (existing) => {
+        const merged = new Map();
+        for (const raw of Array.isArray(existing?.checkpoints) ? existing.checkpoints : []) {
+          const known = raw && typeof raw.checkpointId === 'string' ? this.#records.get(raw.checkpointId) : undefined;
+          // Avoid re-hashing thousands of unchanged historical records already
+          // validated during load(); validate any newly added or modified entry.
+          const sameKnown = known
+            && raw.recordDigest === known.recordDigest
+            && (raw.signature?.value ?? undefined) === (known.signature?.value ?? undefined);
+          const item = sameKnown ? known : validateCheckpoint(raw);
+          merged.set(item.checkpointId, item);
+        }
+        for (const item of recordsMap.values()) merged.set(item.checkpointId, item);
+        let checkpoints = [...merged.values()];
+        if (checkpoints.length > cap) {
+          if (this.#currentRunId) {
+            const currentRun = checkpoints.filter((item) => item.runId === this.#currentRunId);
+            const otherRuns = checkpoints.filter((item) => item.runId !== this.#currentRunId);
+            const keepOthers = Math.max(0, cap - currentRun.length);
+            checkpoints = [...otherRuns.slice(-keepOthers), ...currentRun];
+          } else {
+            checkpoints = checkpoints.slice(-cap);
+          }
+        }
+        return {
+          schemaVersion: GIT_AUDIT_SCHEMA_VERSION,
+          checkpoints
+        };
+      }
+    });
+  }
+
+  async flush() {
+    if (!this.#dirty || !this.#storagePath) {
+      await this.#queue;
+      return;
+    }
+    const persist = async () => {
+      if (!this.#dirty) return;
+      this.#dirty = false;
+      await this.#persistRecords(this.#records, { compact: true, boundLive: true });
+    };
+    this.#queue = this.#queue.then(persist, persist);
+    await this.#queue;
+  }
+
   async append(input) {
     await this.load();
     let checkpoint = normalizeCheckpoint(input);
@@ -153,24 +220,11 @@ export class GitAuditStore {
       const nextRecords = new Map(this.#records);
       nextRecords.set(checkpoint.checkpointId, checkpoint);
       if (this.#storagePath) {
-        const incoming = {
-          schemaVersion: GIT_AUDIT_SCHEMA_VERSION,
-          checkpoints: [...nextRecords.values()].map(clone)
-        };
-        await persistJsonFile(this.#storagePath, incoming, {
-          merge: (existing) => {
-            const merged = new Map();
-            for (const raw of Array.isArray(existing?.checkpoints) ? existing.checkpoints : []) {
-              const item = validateCheckpoint(raw);
-              merged.set(item.checkpointId, item);
-            }
-            for (const item of nextRecords.values()) merged.set(item.checkpointId, item);
-            return {
-              schemaVersion: GIT_AUDIT_SCHEMA_VERSION,
-              checkpoints: [...merged.values()].slice(-MAX_CHECKPOINTS)
-            };
-          }
-        });
+        if (this.#deferPersist) {
+          this.#dirty = true;
+        } else {
+          await this.#persistRecords(nextRecords);
+        }
       }
       this.#records = nextRecords;
       return clone(checkpoint);

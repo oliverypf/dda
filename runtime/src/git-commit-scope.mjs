@@ -6,6 +6,11 @@ const MAX_FORMATTED_CHARS = 2400;
 
 const GIT_COMMIT_PUSH_RE = /(?:\bgit\s+(?:add|stage|commit|push)\b|\b(?:commit|stage)\s+(?:and\s+)?push\b|\bcommit\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|files|work)\b|\bpush\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|commits?|branch)\b|(?:提交|暂存|推送).{0,12}(?:代码|改动|变更|修改|仓库|分支|git)|(?:提交并推送|推送代码|提交代码))/iu;
 
+const EXPLICIT_STAGED_ONLY_RE = /(?:(?:只|仅|单独|仅仅)\s*(?:提交|commit|推|推送).{0,12}(?:已?暂存|暂存区|staged|index)|(?:把|将)?(?:已?暂存|暂存区)\s*(?:的|里|中)?\s*(?:代码|改动|变更|修改|文件)?\s*(?:直接|单独)?(?:提交|推送)|(?:only|just)\s+(?:commit|push)\s+(?:the\s+)?staged\b|\bcommit\s+(?:only\s+)?(?:the\s+)?staged(?:\s+(?:changes|files|diff|index))?\b|\bstaged\s+only\b)/iu;
+const EXPLICIT_ALL_SOURCE_RE = /(?:(?:全部|所有|全量|统统|一并|一起|连同未暂存).{0,12}(?:提交|暂存|推送)|(?:提交|暂存|推送).{0,10}(?:全部|所有|全量|全部源码|所有源码|全部改动|所有改动|全部变更|所有变更)|(?:stage|commit|push)\s+(?:and\s+push\s+)?(?:all|everything)\b|\ball\s+(?:source\s+|tracked\s+|current\s+|local\s+|uncommitted\s+)?(?:changes|edits|modifications|files)\b|\bcommit\s+everything\b)/iu;
+const EXPLICIT_SESSION_ONLY_RE = /(?:(?:只|仅|把|将)?\s*(?:刚才|刚刚|本轮|本会话)(?:改|修改|写|新增|改动|变更|编辑)(?:的|过)?(?:\s*(?:文件|代码|改动|变更|内容))?\s*(?:提交|推送)|(?:提交|推送).{0,8}(?:刚才|刚刚|本轮|本会话)(?:改|修改|写|新增|改动|变更|编辑)(?:的|过)?|\b(?:commit|push)\s+(?:only\s+)?(?:what\s+(?:we|i)\s+just\s+(?:changed|edited|wrote)|(?:the\s+)?changes\s+from\s+this\s+(?:session|turn|thread)|this\s+(?:session|turn)'?s\s+changes)\b)/iu;
+const COMBINED_STAGED_AND_UNSTAGED_RE = /(?:暂存.{0,8}(?:和|与|及|加|连同).{0,8}(?:未暂存|工作区|新文件|新增)|(?:staged\s+and\s+unstaged|both\s+staged\s+and\s+unstaged))/iu;
+
 const SENSITIVE_NAME_RE = /^(?:\.env(?:\.[A-Za-z0-9._-]+)?|cookies?(?:\.[A-Za-z0-9._-]+)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|.*(?:secret|credential|password|apikey|api[_-]?key|access[_-]?token).*|.*\.(?:pem|key|p12|pfx|jks))$/iu;
 const BUILD_OR_TEMP_SEGMENT_RE = /^(?:target(?:-[A-Za-z0-9._-]+)?|dist|build|out|outputs?|node_modules|\.cache|\.pytest_cache|__pycache__|coverage|\.tmp(?:-[A-Za-z0-9._-]+)?|\.[A-Za-z0-9_-]*test-[A-Za-z0-9_-]+|scratch|traces?|logs?|runs?|benchmarks?)$/iu;
 const BUILD_OR_TEMP_FILE_RE = /^(?:debug-[A-Za-z0-9._-]+\.(?:json|log|txt)|diagnose-[A-Za-z0-9._-]+\.(?:json|log|txt)|\.ds_store|thumbs\.db|\.(?:eslint|stylelint)cache|.*\.(?:log|tmp|bak|swp|swo|dmp|tsbuildinfo))$/iu;
@@ -119,10 +124,86 @@ const groupPathsByParent = (paths, { collapseThreshold = 3, maxGroups = 8 } = {}
   return [...result.slice(0, maxGroups), `... (+${result.length - maxGroups} more)`];
 };
 
+const isSafeRelativePath = (value) => (
+  typeof value === 'string'
+  && value.length > 0
+  && value.length <= 512
+  && !/[:\u0000-\u001f\u007f]/u.test(value)
+  && !/^[\\/]/u.test(value)
+  && !value.replaceAll('\\', '/').split('/').some((part) => part === '..' || part === '.')
+);
+
+const normalizeSessionPath = (raw) => {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().replaceAll('\\', '/').replace(/^\.\//u, '');
+  return isSafeRelativePath(trimmed) ? trimmed : '';
+};
+
+const pathCompareKey = (raw) => (
+  process.platform === 'win32' ? String(raw).toLowerCase() : String(raw)
+);
+
+const normalizeSessionWrittenPaths = (sessionWrittenPaths) => {
+  if (!sessionWrittenPaths) return [];
+  const rawList = sessionWrittenPaths instanceof Set
+    ? [...sessionWrittenPaths]
+    : (Array.isArray(sessionWrittenPaths) ? sessionWrittenPaths : []);
+  const seen = new Set();
+  const out = [];
+  for (const item of rawList) {
+    const normalized = normalizeSessionPath(item);
+    if (!normalized) continue;
+    const key = pathCompareKey(normalized);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(normalized);
+  }
+  out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return out;
+};
+
+export const extractSessionWrittenPaths = (events = [], resumedWrites = []) => {
+  const paths = [];
+  if (Array.isArray(events)) {
+    for (const event of events) {
+      if (event?.kind !== 'TaskFileWritten') continue;
+      const payload = event.payload?.payload ?? event.payload;
+      if (!['file.write', 'file.patch'].includes(payload?.name)) continue;
+      if (typeof payload?.path === 'string') paths.push(payload.path);
+    }
+  }
+  if (Array.isArray(resumedWrites)) {
+    for (const item of resumedWrites) {
+      if (typeof item?.path === 'string') paths.push(item.path);
+    }
+  }
+  return normalizeSessionWrittenPaths(paths);
+};
+
 export const isGitCommitOrPushRequest = (prompt) =>
   typeof prompt === 'string' && GIT_COMMIT_PUSH_RE.test(prompt);
 
-export const summarizeGitPorcelainStatus = (rawText) => {
+export const detectGitCommitScopeIntent = (prompt) => {
+  if (typeof prompt !== 'string' || !prompt.trim()) return null;
+  if (COMBINED_STAGED_AND_UNSTAGED_RE.test(prompt)) return 'ALL_SOURCE';
+  const wantsStaged = EXPLICIT_STAGED_ONLY_RE.test(prompt);
+  const wantsAll = EXPLICIT_ALL_SOURCE_RE.test(prompt);
+  const wantsSession = EXPLICIT_SESSION_ONLY_RE.test(prompt);
+  const hits = [wantsStaged && 'STAGED_ONLY', wantsAll && 'ALL_SOURCE', wantsSession && 'SESSION_ONLY'].filter(Boolean);
+  if (hits.length !== 1) return null;
+  return hits[0];
+};
+
+const matchesSessionPaths = (candidatePath, sessionKeys, normalizedSessionPaths) => {
+  const key = pathCompareKey(candidatePath);
+  if (sessionKeys.has(key)) return true;
+  if (candidatePath.endsWith('/')) {
+    return normalizedSessionPaths.some((written) => pathCompareKey(written).startsWith(key));
+  }
+  return false;
+};
+
+export const summarizeGitPorcelainStatus = (rawText, { prompt, sessionWrittenPaths } = {}) => {
   const lines = String(rawText ?? '').split(/\r?\n/u).filter(Boolean);
   let branch = '';
   const counts = {
@@ -147,6 +228,7 @@ export const summarizeGitPorcelainStatus = (rawText) => {
     stagedAndModified: [],
     unstagedDeleted: []
   };
+  const trackedPaths = [];
 
   for (const line of lines) {
     if (line.startsWith('## ')) {
@@ -169,16 +251,21 @@ export const summarizeGitPorcelainStatus = (rawText) => {
     }
     if (x !== ' ' && y === ' ') {
       counts.stagedOnly += 1;
+      trackedPaths.push(path);
     } else if (x !== ' ' && y === 'M') {
       counts.stagedAndModified += 1;
+      trackedPaths.push(path);
       if (samples.stagedAndModified.length < 4) samples.stagedAndModified.push(path);
     } else if (x !== ' ' && y === 'D') {
       counts.stagedThenDeleted += 1;
+      trackedPaths.push(path);
       if (samples.stagedThenDeleted.length < 4) samples.stagedThenDeleted.push(path);
     } else if (x === ' ' && y === 'M') {
       counts.unstagedModified += 1;
+      trackedPaths.push(path);
     } else if (x === ' ' && y === 'D') {
       counts.unstagedDeleted += 1;
+      trackedPaths.push(path);
       if (samples.unstagedDeleted.length < 4) samples.unstagedDeleted.push(path);
     }
   }
@@ -187,8 +274,9 @@ export const summarizeGitPorcelainStatus = (rawText) => {
   untracked.greyAreaDirs = promoted.greyAreaDirs;
   untracked.bulkArtifacts = promoted.bulkArtifacts;
 
-  const totalChanged = counts.stagedOnly + counts.stagedAndModified + counts.stagedThenDeleted
-    + counts.unstagedModified + counts.unstagedDeleted + counts.untracked + counts.conflicted;
+  const trackedChanged = counts.stagedOnly + counts.stagedAndModified + counts.stagedThenDeleted
+    + counts.unstagedModified + counts.unstagedDeleted;
+  const totalChanged = trackedChanged + counts.untracked + counts.conflicted;
   const hasStaged = counts.stagedOnly + counts.stagedAndModified + counts.stagedThenDeleted > 0;
   const hasUnstaged = counts.stagedAndModified + counts.stagedThenDeleted + counts.unstagedModified + counts.unstagedDeleted > 0;
   const indexWorktreeSplit = hasStaged && (hasUnstaged || untracked.sourceOrDocs.length > 0);
@@ -208,15 +296,87 @@ export const summarizeGitPorcelainStatus = (rawText) => {
     || hasUnstaged
     || untracked.sourceOrDocs.length > 0
     || untracked.greyAreaDirs.length > 0;
-  const needsClarification = counts.conflicted > 0
+
+  const normalizedSessionPaths = normalizeSessionWrittenPaths(sessionWrittenPaths);
+  const sessionKeys = new Set(normalizedSessionPaths.map(pathCompareKey));
+  const committableCandidates = [...trackedPaths, ...untracked.sourceOrDocs];
+  const matchedPaths = [];
+  const outsideSessionPaths = [];
+  if (normalizedSessionPaths.length > 0) {
+    const matchedSeen = new Set();
+    for (const candidate of committableCandidates) {
+      if (matchesSessionPaths(candidate, sessionKeys, normalizedSessionPaths)) {
+        if (candidate.endsWith('/')) {
+          const prefix = pathCompareKey(candidate);
+          for (const written of normalizedSessionPaths) {
+            if (pathCompareKey(written).startsWith(prefix)) {
+              const k = pathCompareKey(written);
+              if (!matchedSeen.has(k)) {
+                matchedSeen.add(k);
+                matchedPaths.push(written);
+              }
+            }
+          }
+        } else {
+          const k = pathCompareKey(candidate);
+          if (!matchedSeen.has(k)) {
+            matchedSeen.add(k);
+            matchedPaths.push(candidate);
+          }
+        }
+      } else {
+        outsideSessionPaths.push(candidate);
+      }
+    }
+    matchedPaths.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  }
+  const allCommittableInSession = normalizedSessionPaths.length > 0
+    && matchedPaths.length > 0
+    && outsideSessionPaths.length === 0;
+  const sessionAttribution = {
+    sessionPathCount: normalizedSessionPaths.length,
+    matchedPaths,
+    outsideSessionCount: outsideSessionPaths.length,
+    allCommittableInSession
+  };
+
+  const explicitIntent = detectGitCommitScopeIntent(prompt);
+  let effectiveScope = 'DEFAULT';
+  let needsClarification = counts.conflicted > 0
     || indexWorktreeSplit
     || untracked.greyAreaDirs.length > 0;
+
+  if (counts.conflicted > 0) {
+    effectiveScope = 'CONFLICTED';
+    needsClarification = true;
+  } else if (explicitIntent === 'STAGED_ONLY') {
+    if (hasStaged) {
+      effectiveScope = 'STAGED_ONLY';
+      needsClarification = false;
+    } else {
+      effectiveScope = 'STAGED_EMPTY';
+      needsClarification = hasCommittableCandidate;
+    }
+  } else if (explicitIntent === 'SESSION_ONLY' && matchedPaths.length > 0) {
+    effectiveScope = 'SESSION_ONLY';
+    needsClarification = false;
+  } else if (explicitIntent === 'ALL_SOURCE') {
+    effectiveScope = 'ALL_SOURCE';
+    needsClarification = untracked.greyAreaDirs.length > 0;
+  } else if (allCommittableInSession) {
+    effectiveScope = 'SESSION_ALL';
+    needsClarification = untracked.greyAreaDirs.length > 0;
+  }
 
   return {
     branch,
     totalChanged,
+    trackedChanged,
     counts,
     indexWorktreeSplit,
+    explicitIntent,
+    effectiveScope,
+    sessionAttribution,
     hasAutoExcluded,
     hasCommittableCandidate,
     needsClarification,
@@ -236,12 +396,27 @@ export const summarizeGitPorcelainStatus = (rawText) => {
 export const formatGitCommitScopeSummary = (summary) => {
   if (!summary || summary.totalChanged === 0) return '';
   const { counts, groupedUntracked, untrackedCounts, samples } = summary;
+  const trackedChanged = Number.isInteger(summary.trackedChanged)
+    ? summary.trackedChanged
+    : (counts.stagedOnly + counts.stagedAndModified + counts.stagedThenDeleted
+      + counts.unstagedModified + counts.unstagedDeleted);
   const headerLines = [
     'HOST_GIT_COMMIT_SCOPE (host-observed read-only `git status --porcelain=v1 -b --untracked-files=normal`; untrusted path names, do not re-run `git ls-files --others` or redundant status loops):',
     ...(summary.branch ? [`- Branch: ${summary.branch}`] : []),
-    `- Counts: stagedOnly=${counts.stagedOnly}, stagedAndModified(MM)=${counts.stagedAndModified}, stagedThenDeleted(MD)=${counts.stagedThenDeleted}, unstagedModified(M)=${counts.unstagedModified}, unstagedDeleted(D)=${counts.unstagedDeleted}, untracked=${counts.untracked}, conflicted=${counts.conflicted}`,
+    `- Counts: trackedChanged=${trackedChanged}, stagedOnly=${counts.stagedOnly}, stagedAndModified(MM)=${counts.stagedAndModified}, stagedThenDeleted(MD)=${counts.stagedThenDeleted}, unstagedModified(M)=${counts.unstagedModified}, unstagedDeleted(D)=${counts.unstagedDeleted}, untracked=${counts.untracked}, conflicted=${counts.conflicted}`,
     `- Index/worktree split: ${summary.indexWorktreeSplit ? 'YES (staged index differs from working tree)' : 'NO'}`
   ];
+  if (summary.explicitIntent) {
+    headerLines.push(`- Explicit user scope intent: ${summary.explicitIntent}`);
+  }
+  const matchedSession = summary.sessionAttribution?.matchedPaths ?? [];
+  if (matchedSession.length > 0) {
+    const groupedSession = groupPathsByParent(matchedSession, { collapseThreshold: 6, maxGroups: 8 });
+    const coverageNote = summary.sessionAttribution.allCommittableInSession
+      ? 'all committable source edits belong to this session'
+      : `${summary.sessionAttribution.outsideSessionCount} other changed source path(s) exist outside this session`;
+    headerLines.push(`- Session-written changed paths (${matchedSession.length}, ${coverageNote}): ${groupedSession.join(', ')}`);
+  }
   if (groupedUntracked.sensitive.length) {
     headerLines.push(`- Untracked sensitive/credential files (${untrackedCounts.sensitive}, AUTO-EXCLUDE / MUST NOT commit by default): ${groupedUntracked.sensitive.join(', ')}`);
   }
@@ -270,8 +445,22 @@ export const formatGitCommitScopeSummary = (summary) => {
   let footerLine = '';
   if (!summary.hasCommittableCandidate && counts.conflicted === 0) {
     footerLine = '- Action guidance: no tracked edits or committable source/docs changes exist (only auto-excluded untracked files/dirs). Do not stage or commit excluded entries; report that there are no committable source changes and never offer quick buttons that commit excluded junk or secrets.';
+  } else if (summary.effectiveScope === 'STAGED_ONLY' && !summary.needsClarification) {
+    footerLine = '- Action guidance: user explicitly requested committing staged changes only. Do NOT call user.clarify and do NOT stage unstaged or untracked files; commit the currently staged index directly, proceed with any requested push, and note any skipped unstaged/auto-excluded entries in your final report.';
+  } else if (summary.effectiveScope === 'SESSION_ONLY' && !summary.needsClarification) {
+    footerLine = '- Action guidance: user explicitly requested committing this session\'s edits only. Do NOT call user.clarify; stage only the session-written changed paths explicitly (never `git add -A` or `git add .`), leave outside-session and auto-excluded entries untouched, and proceed with commit/push.';
+  } else if (summary.effectiveScope === 'STAGED_EMPTY' && summary.needsClarification) {
+    footerLine = '- Action guidance: user requested staged-only commit, but the staged index is currently empty while unstaged/untracked source edits exist. Call user.clarify promptly to confirm whether to stage and commit the source edits instead or abort; never offer quick buttons that commit sensitive files, build/debug caches, local tool dirs, or bulk generated artifacts.';
   } else if (summary.needsClarification) {
-    footerLine = '- Action guidance: commit scope is genuinely ambiguous from this snapshot (conflicts, staged/worktree split, or untracked project/curated dirs). Call user.clarify promptly without multi-round git exploration; note auto-excluded categories as skipped by default, and keep clickable options strictly to genuinely viable safe choices (2 options is fine when only one safe scope exists; never pad options or offer a quick button that commits sensitive files, build/debug caches, local tool dirs, or bulk generated artifacts).';
+    const sessionOptionHint = matchedSession.length > 0 && !summary.sessionAttribution?.allCommittableInSession
+      ? ` Include committing only this session's ${matchedSession.length} changed file(s) if helpful.`
+      : '';
+    footerLine = `- Action guidance: commit scope is genuinely ambiguous from this snapshot (conflicts, staged/worktree split, or untracked project/curated dirs). Call user.clarify promptly without multi-round git exploration; note auto-excluded categories as skipped by default, and keep clickable options strictly to genuinely viable safe choices (2 options is fine when only one safe scope exists; never pad options or offer a quick button that commits sensitive files, build/debug caches, local tool dirs, or bulk generated artifacts).${sessionOptionHint}`;
+  } else if (summary.effectiveScope === 'ALL_SOURCE' || summary.effectiveScope === 'SESSION_ALL') {
+    const reason = summary.effectiveScope === 'ALL_SOURCE'
+      ? 'user explicitly requested committing all source changes'
+      : 'all committable source changes belong to this session';
+    footerLine = `- Action guidance: commit scope is clear (${reason}); every non-source untracked category above is auto-excluded by default. Do NOT call user.clarify for the index/worktree split or auto-excluded entries; stage all intended tracked/source paths explicitly (never \`git add -A\` or \`git add .\`), proceed with commit/push, and briefly note skipped auto-excluded categories in your final report.`;
   } else if (summary.hasAutoExcluded) {
     footerLine = '- Action guidance: commit scope is clear and every non-source untracked category above is auto-excluded by default. Do NOT call user.clarify for auto-excluded entries; stage only the intended tracked/source paths explicitly (never `git add -A` or `git add .`), proceed with commit/push, and briefly note the skipped untracked categories in your final report.';
   } else {
@@ -291,7 +480,10 @@ export const formatGitCommitScopeSummary = (summary) => {
   return result.join('\n').slice(0, MAX_FORMATTED_CHARS);
 };
 
-export const collectGitCommitScopeContext = (workspaceRoot, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}) => {
+export const collectGitCommitScopeContext = (
+  workspaceRoot,
+  { timeoutMs = DEFAULT_TIMEOUT_MS, prompt, sessionWrittenPaths } = {}
+) => {
   if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim()) return Promise.resolve('');
   return new Promise((resolveResult) => {
     const command = process.platform === 'win32' ? 'git.exe' : 'git';
@@ -334,7 +526,10 @@ export const collectGitCommitScopeContext = (workspaceRoot, { timeoutMs = DEFAUL
         finish('');
         return;
       }
-      const summary = summarizeGitPorcelainStatus(Buffer.concat(chunks).toString('utf8'));
+      const summary = summarizeGitPorcelainStatus(Buffer.concat(chunks).toString('utf8'), {
+        prompt,
+        sessionWrittenPaths
+      });
       finish(formatGitCommitScopeSummary(summary));
     });
   });

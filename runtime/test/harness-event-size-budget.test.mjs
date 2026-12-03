@@ -10,7 +10,6 @@ import {
   harnessUtf8ByteLength
 } from '../src/harness-event-store.mjs';
 import { createTrajectoryStore } from '../src/trajectory-store.mjs';
-import { CreditBlameLedger } from '../src/credit-blame-ledger.mjs';
 import { ThreadStore } from '../src/thread-store.mjs';
 import { createTaskRunCoordinator } from '../src/task-run-coordinator.mjs';
 import { createExecutionStateStore } from '../src/execution-state-store.mjs';
@@ -21,51 +20,6 @@ import {
 } from '../src/run-response-store.mjs';
 
 const sha = (text) => `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
-
-test('CreditBlameLedger chunks oversized allocation batches across multiple events and replays identically', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'hmcodex-credit-chunk-'));
-  const store = createHarnessEventStore({ storagePath: join(dir, 'events.db') });
-  await store.load();
-  const ledger = new CreditBlameLedger({ eventStore: store });
-  const decisions = Array.from({ length: 400 }, (_, i) => ({
-    decisionId: `decision-${i + 1}-${'x'.repeat(32)}`,
-    runId: 'run-many-decisions',
-    role: 'executor',
-    status: 'COMMITTED'
-  }));
-  const outcome = {
-    outcomeId: 'task-outcome-run-many-decisions',
-    runId: 'run-many-decisions',
-    status: 'SUCCEEDED',
-    executionEventIds: ['event-1', 'event-2']
-  };
-
-  const first = await ledger.recordDurably({ decisions, outcome });
-  assert.equal(first.length, 400);
-
-  const events = await store.list({ aggregateType: 'CreditBlame' });
-  assert.equal(events.length > 1, true);
-  for (const event of events) {
-    assert.equal(event.kind, 'CreditBlameRecorded');
-    assert.equal(harnessUtf8ByteLength(event) <= HARNESS_MAX_EVENT_BYTES, true);
-  }
-  assert.equal((await store.verify()).ok, true);
-
-  // Idempotent repeat must not add extra events or duplicate records.
-  const second = await ledger.recordDurably({ decisions, outcome });
-  assert.equal(second.length, 400);
-  assert.equal((await store.list({ aggregateType: 'CreditBlame' })).length, events.length);
-
-  // Fresh ledger restores all 400 allocations with matching digests.
-  const reloaded = new CreditBlameLedger({ eventStore: store });
-  await reloaded.load();
-  const restored = reloaded.list('run-many-decisions');
-  assert.equal(restored.length, 400);
-  assert.deepEqual(
-    restored.map((item) => [item.allocationId, item.allocationDigest]).sort(),
-    first.map((item) => [item.allocationId, item.allocationDigest]).sort()
-  );
-});
 
 test('ThreadStore.setCheckpoint enforces byte budget for 32 CJK steps with large inline verificationContext', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'hmcodex-checkpoint-budget-'));

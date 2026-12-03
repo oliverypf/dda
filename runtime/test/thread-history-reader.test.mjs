@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -404,4 +405,103 @@ test('listOnly summary projection stays exact across many checkpoints, clears, a
   assert.equal(listed.threads.find((item) => item.id === active.id).resumable, true);
   assert.equal(listed.threads.find((item) => item.id === cleared.id).resumable, false);
   assert.equal(listed.threads.find((item) => item.id === stateChanged.id).state, 'PAUSED');
+});
+
+test('new task interrupted during PRECHECKING records a PREPARATION checkpoint instead of INVALID', async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), 'history-precheck-prep-'));
+  t.after(() => rm(workspace, { force: true, recursive: true }));
+  const threadStorePath = join(workspace, 'threads.json');
+  const trajectoryPath = join(workspace, 'trajectory.jsonl');
+  const missingConfig = join(workspace, 'missing-model-config.json');
+  const runCli = (args) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['src/index.mjs', ...args], {
+      cwd: new URL('..', import.meta.url),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', (code) => resolve({ code, stdout, stderr }));
+  });
+
+  const result = await runCli([
+    'task', '--config', missingConfig,
+    '--prompt', '编译exe', '--workspace', workspace,
+    '--trajectory-store', trajectoryPath, '--thread-store', threadStorePath
+  ]);
+  assert.equal(result.code, 1, `${result.stderr}\n${result.stdout}`);
+
+  const harnessPath = `${trajectoryPath}.db`;
+  const listed = await readThreadHistory({ harnessPath, threadPath: threadStorePath, listOnly: true });
+  assert.equal(listed.threads.length, 1);
+  assert.equal(listed.threads[0].resumeMode, 'PREPARATION');
+  assert.equal(listed.threads[0].resumable, true);
+
+  const detail = await readThreadHistory({ harnessPath, threadPath: threadStorePath, threadId: listed.threads[0].id });
+  assert.equal(detail.thread.resumeMode, 'PREPARATION');
+  assert.equal(detail.thread.resumable, true);
+
+  const resumed = await runCli([
+    'task', '--config', missingConfig,
+    '--prompt', '继续', '--workspace', workspace,
+    '--trajectory-store', trajectoryPath, '--thread-store', threadStorePath,
+    '--resume', '--thread-id', listed.threads[0].id
+  ]);
+  assert.equal(resumed.code, 1);
+  assert.doesNotMatch(resumed.stdout, /THREAD_RESUME_CHECKPOINT_UNAVAILABLE|THREAD_RESUME_PLAN_INVALID/);
+});
+
+test('legacy plan-less PRECHECKING checkpoint classifies as PREPARATION and passes resume validation', async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), 'history-legacy-precheck-'));
+  t.after(() => rm(workspace, { force: true, recursive: true }));
+  const threadStorePath = join(workspace, 'threads.json');
+  const trajectoryPath = join(workspace, 'trajectory.jsonl');
+  const harnessPath = `${trajectoryPath}.db`;
+  const events = createHarnessEventStore({ storagePath: harnessPath });
+  const threads = createThreadStore({ storagePath: threadStorePath, eventStore: events });
+
+  const legacyPrecheck = await threads.create({ title: '旧版预处理任务', cwd: workspace });
+  await threads.setCheckpoint(legacyPrecheck.id, {
+    runId: 'legacy-precheck-run',
+    phase: 'PRECHECKING',
+    state: 'FAILED',
+    pendingActions: ['evaluate task safety']
+  });
+  const missingExecPlan = await threads.create({ title: '缺失执行计划', cwd: workspace });
+  await threads.setCheckpoint(missingExecPlan.id, {
+    runId: 'legacy-exec-run',
+    phase: 'EXECUTING',
+    state: 'FAILED'
+  });
+
+  const listed = await readThreadHistory({ harnessPath, threadPath: threadStorePath, listOnly: true });
+  const precheckRow = listed.threads.find((item) => item.id === legacyPrecheck.id);
+  const execRow = listed.threads.find((item) => item.id === missingExecPlan.id);
+  assert.equal(precheckRow.resumeMode, 'PREPARATION');
+  assert.equal(precheckRow.resumable, true);
+  assert.equal(execRow.resumeMode, 'INVALID');
+  assert.equal(execRow.resumable, false);
+
+  const missingConfig = join(workspace, 'missing-model-config.json');
+  const resumed = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [
+      'src/index.mjs', 'task', '--config', missingConfig,
+      '--prompt', '继续', '--workspace', workspace,
+      '--trajectory-store', trajectoryPath, '--thread-store', threadStorePath,
+      '--resume', '--thread-id', legacyPrecheck.id
+    ], {
+      cwd: new URL('..', import.meta.url),
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', (code) => resolve({ code, stdout, stderr }));
+  });
+  assert.equal(resumed.code, 1);
+  assert.doesNotMatch(resumed.stdout, /THREAD_RESUME_CHECKPOINT_UNAVAILABLE|THREAD_RESUME_PLAN_INVALID/);
 });

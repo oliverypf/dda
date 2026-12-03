@@ -3,7 +3,9 @@ import type { TimelineItem } from './models';
 import {
   commandLineForToolEvent,
   exitCodeLabelForToolEvent,
+  failureSummaryForToolEvent,
   groupConversationTimelineEntries,
+  isSearchCommandNoMatchEvent,
   outputTailForToolEvent,
   pathBadgeText,
   pathForToolEvent,
@@ -20,6 +22,17 @@ describe('commandLineForToolEvent', () => {
       .toEqual({ commandLine: 'npm run build', display: 'npm run build' });
     expect(commandLineForToolEvent('test.execute', { command: 'npx', args: ['vitest', '--run'], cwd: 'C:/app' }).commandLine)
       .toBe('npx vitest --run');
+  });
+
+  it('quotes arguments containing whitespace or empty strings for readable previews', () => {
+    expect(commandLineForToolEvent('shell.execute', {
+      command: 'git',
+      args: ['grep', '-n', '-E', "from '@/dev/null'"]
+    }).commandLine).toBe(`git grep -n -E "from '@/dev/null'"`);
+    expect(commandLineForToolEvent('shell.execute', {
+      command: 'rg',
+      args: ['foo "bar"', '']
+    }).commandLine).toBe(`rg 'foo "bar"' ""`);
   });
 
   it('keeps the full commandLine while truncating display at the limit', () => {
@@ -86,6 +99,42 @@ describe('WORKSPACE_REASON_LABELS', () => {
 describe('tool outcome classification', () => {
   it('distinguishes expected workspace misses and blocked actions from hard failures', () => {
     expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'WORKSPACE_NOT_FOUND' })).toBe('EXPECTED_MISS');
+    expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'SEARCH_NO_MATCH' })).toBe('EXPECTED_MISS');
+    expect(toolOutcomeClassForEvent({
+      name: 'shell.execute',
+      ok: false,
+      command: 'git',
+      args: ['grep', '-n', '-E', "from '@/dev/null'"],
+      exitCode: 1
+    })).toBe('EXPECTED_MISS');
+    expect(toolOutcomeClassForEvent({
+      name: 'shell.execute',
+      ok: false,
+      command: 'git',
+      args: ['grep', '-n', '-E', "from '@/dev/null'"],
+      exitCode: 1,
+      outputTail: 'fatal: bad pattern'
+    })).toBe('HARD_FAILURE');
+    expect(toolOutcomeClassForEvent({
+      name: 'shell.execute',
+      ok: false,
+      command: 'git',
+      args: ['diff', '--quiet'],
+      exitCode: 1
+    })).toBe('HARD_FAILURE');
+    expect(toolOutcomeClassForEvent({
+      name: 'shell.execute',
+      ok: false,
+      command: 'git',
+      args: ['ls-files', '--error-unmatch', 'Cookies.devin.copy'],
+      exitCode: 1,
+      outputTail: "error: pathspec 'Cookies.devin.copy' did not match any file(s) known to git\nDid you forget to 'git add'?"
+    })).toBe('EXPECTED_MISS');
+    expect(failureSummaryForToolEvent({ failureSummary: '  测试 3 项（通过 0，失败 3）  ' })).toBe('测试 3 项（通过 0，失败 3）');
+    expect(failureSummaryForToolEvent({ failureSummary: 'x'.repeat(400) }).length).toBe(280);
+    expect(failureSummaryForToolEvent({})).toBe('');
+    expect(isSearchCommandNoMatchEvent({ command: 'rg', args: ['needle'], exitCode: 1 }, 'shell.execute')).toBe(true);
+    expect(isSearchCommandNoMatchEvent({ command: 'rg', args: ['needle'], exitCode: 1 }, 'test.execute')).toBe(false);
     expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'TOOL_ACTION_BLOCKED_BY_POLICY', invocationAttempted: false })).toBe('BLOCKED');
     expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'TOOL_ACTION_REQUIRES_EVIDENCE', outcomeClass: 'BLOCKED', invocationAttempted: false })).toBe('BLOCKED');
     expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'EXECUTOR_RESULT_FAILED' })).toBe('HARD_FAILURE');
@@ -94,8 +143,9 @@ describe('tool outcome classification', () => {
 });
 
 describe('limit/failure reason labels', () => {
-  it('localizes SAFETY_COMMAND_INVALID, TEST_CHECK_FAILED and EXECUTOR_RESULT_FAILED', () => {
+  it('localizes SAFETY_COMMAND_INVALID, SEARCH_NO_MATCH, TEST_CHECK_FAILED and EXECUTOR_RESULT_FAILED', () => {
     expect(WORKSPACE_REASON_LABELS.SAFETY_COMMAND_INVALID).toBe('执行参数超出允许范围，请检查超时或输出大小限制。');
+    expect(WORKSPACE_REASON_LABELS.SEARCH_NO_MATCH).toBe('未找到匹配内容。');
     expect(WORKSPACE_REASON_LABELS.TEST_CHECK_FAILED).toBe('测试未通过，请查看输出中的失败项目。');
     expect(WORKSPACE_REASON_LABELS.EXECUTOR_RESULT_FAILED).toBe('命令未成功完成。');
     expect(WORKSPACE_REASON_LABELS.NETWORK_HTTP_STATUS).toBe('网站返回了失败的 HTTP 状态。');

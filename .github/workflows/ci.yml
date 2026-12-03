@@ -2,9 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**', 'fix/**', 'refactor/**']
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   windows-core:
@@ -21,6 +25,10 @@ jobs:
       - name: Install runtime dependencies
         working-directory: runtime
         run: npm ci
+
+      - name: Verify runtime module import and script integrity
+        working-directory: runtime
+        run: npm run test:integrity
 
       - name: Install desktop dependencies
         working-directory: desktop
@@ -92,6 +100,10 @@ jobs:
       - name: Install runtime dependencies
         working-directory: runtime
         run: npm ci
+
+      - name: Verify runtime module import and script integrity
+        working-directory: runtime
+        run: npm run test:integrity
 
       - name: Install desktop dependencies
         working-directory: desktop

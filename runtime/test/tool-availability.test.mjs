@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
@@ -16,6 +16,7 @@ import { RuntimeSafetyMonitor, RestrictedWindowsExecutor, EXECUTION_MODES, CAPAB
 test('command recovery harness exposes host constraints and preserves denied execution', async t => {
   const workspaceRoot = await mkdtemp(join(tmpdir(), 'dda-command-recovery-'));
   t.after(() => rm(workspaceRoot, { recursive: true, force: true }));
+  await writeFile(join(workspaceRoot, 'verify.mjs'), 'process.stdout.write("verified");\n', 'utf8');
   const monitor = new RuntimeSafetyMonitor({ mode: EXECUTION_MODES.CONTROLLED, workspaceRoot });
   const registry = new ToolRegistry({ allowSideEffects: true });
   const commands = ['node'];
@@ -43,7 +44,7 @@ test('command recovery harness exposes host constraints and preserves denied exe
         assert.deepEqual(result.approvedCommands, ['node']);
         assert.match(result.message, /do not repeat it unchanged or bypass/u);
         yield { type: 'tool-call', id: 'approved-command', name: 'test.execute',
-          arguments: JSON.stringify({ command: process.execPath, args: ['-e', 'process.stdout.write("verified")'], cwd: '.' }) };
+          arguments: JSON.stringify({ command: process.execPath, args: ['verify.mjs'], cwd: '.' }) };
       } else yield { type: 'text-delta', text: 'Verified using the approved command.' };
       yield { type: 'finish', reason: { kind: rounds < 3 ? 'tool-calls' : 'stop' } };
     }
@@ -64,6 +65,7 @@ test('command recovery harness exposes host constraints and preserves denied exe
 test('the model sees only lease-eligible effects; hidden effects still fail closed when guessed', async t => {
   const workspaceRoot = await mkdtemp(join(tmpdir(), 'hmcodex-tool-availability-'));
   t.after(() => rm(workspaceRoot, { recursive: true, force: true }));
+  await writeFile(join(workspaceRoot, 'verify.mjs'), 'process.stdout.write("verified");\n', 'utf8');
   const monitor = new RuntimeSafetyMonitor({ mode: EXECUTION_MODES.CONTROLLED, workspaceRoot });
   const registry = new ToolRegistry({ allowSideEffects: true });
   registerExecutorTools(registry, new RestrictedWindowsExecutor({ monitor }), { leaseProvider: createExplicitLeaseProvider({
@@ -76,7 +78,7 @@ test('the model sees only lease-eligible effects; hidden effects still fail clos
     async *stream(request) {
       assert.deepEqual(request.tools.map(tool => tool.name), ['test.execute']);
       if (++requests === 1) yield { type: 'tool-call', id: 'actual-test', name: 'test.execute',
-        arguments: JSON.stringify({ command: process.execPath, args: ['-e', 'process.stdout.write("verified")'], cwd: '.' }) };
+        arguments: JSON.stringify({ command: process.execPath, args: ['verify.mjs'], cwd: '.' }) };
       else yield { type: 'text-delta', text: 'Test verified.' };
       yield { type: 'finish', reason: { kind: requests === 1 ? 'tool-calls' : 'stop' } };
     }

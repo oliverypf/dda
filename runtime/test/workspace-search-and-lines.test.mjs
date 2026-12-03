@@ -15,9 +15,6 @@ import {
   executionToolAllowed
 } from '../src/decision/bounded-judgments.mjs';
 import { READONLY_FAST_PATH_TOOLS } from '../src/decision/readonly-fast-path.mjs';
-import { createKernelHandler } from '../src/kernel/kernel-worker.mjs';
-import { isKernelOp, isReadOnlyKernelOp } from '../src/kernel/protocol.mjs';
-import { registerResidentKernelTools } from '../src/kernel/kernel-tools.mjs';
 
 async function withTempWorkspace(run) {
   const dir = await mkdtemp(join(tmpdir(), 'dda-search-lines-'));
@@ -129,45 +126,6 @@ test('ReadonlyWorkspace.readLines and ToolRegistry workspace.read startLine/endL
     assert.equal(findRes.count, 1);
 
     await assert.rejects(() => ws.readLines('desktop/src/styles.css', 4, 2), /WORKSPACE_INVALID_READ_RANGE/);
-  });
-});
-
-test('kernel protocol, worker, and tools support workspace.grep, workspace.find, and line-numbered read', async () => {
-  assert.equal(isKernelOp('workspace.grep'), true);
-  assert.equal(isKernelOp('workspace.find'), true);
-  assert.equal(isReadOnlyKernelOp('workspace.grep'), true);
-  assert.equal(isReadOnlyKernelOp('workspace.find'), true);
-
-  await withTempWorkspace(async (dir) => {
-    const ws = new ReadonlyWorkspace(dir);
-    const state = new Map();
-    const handler = createKernelHandler({
-      workspace: ws,
-      state: {
-        has: (k) => state.has(k),
-        get: (k) => state.get(k),
-        list: () => [...state.keys()],
-        revision: 0,
-        set: (k, v) => state.set(k, v),
-        delete: (k) => state.delete(k),
-        digest: () => 'sha256:0'
-      }
-    });
-    const registry = new ToolRegistry();
-    registerResidentKernelTools(registry, { request: handler });
-
-    const grepOut = await registry.call('kernel.workspace_grep', { query: 'is-running' });
-    assert.equal(grepOut.matchCount, 2);
-
-    const findOut = await registry.call('kernel.workspace_find', { pattern: '*.ts' });
-    assert.equal(findOut.count, 1);
-
-    const readOut = await registry.call('kernel.workspace_read', {
-      path: 'desktop/src/main.ts',
-      startLine: 1,
-      endLine: 2
-    });
-    assert.equal(readOut.content, '1: export function renderTask(item: { running: boolean }) {\n2:   const cls = item.running ? "task-item is-running" : "task-item";');
   });
 });
 

@@ -1,6 +1,30 @@
 import type { ThreadReadModel } from './models';
 
 export type ThreadRecoveryBlock = NonNullable<ThreadReadModel['recoveryBlock']>;
+export type ThreadRecoveryMode = NonNullable<ThreadReadModel['resumeMode']>;
+
+export const threadRecoveryMode = (thread: ThreadReadModel | undefined): ThreadRecoveryMode => {
+  if (thread?.resumeMode) return thread.resumeMode;
+  const checkpoint = thread?.checkpoint;
+  const plan = checkpoint?.plan;
+  if (Array.isArray(plan)) {
+    return ['CLASSIFYING', 'PRECHECKING', 'ROUTING', 'ALLOCATING_CONTEXTS', 'PLANNING'].includes(checkpoint?.phase ?? '')
+      && plan.length === 1 && plan[0]?.id === 'classify' && plan[0]?.status === 'RUNNING'
+      && /^sha256:[0-9a-f]{64}$/u.test(plan[0]?.actionDigest ?? '') ? 'PREPARATION' : 'INVALID';
+  }
+  if (plan && typeof plan === 'object') {
+    const candidate = plan as { steps?: unknown; plan?: unknown };
+    const steps = candidate.steps ?? candidate.plan;
+    return Array.isArray(steps) && steps.length > 0 ? 'PLAN' : 'INVALID';
+  }
+  if (checkpoint?.phase === 'PRECHECKING' && plan === undefined) return 'PREPARATION';
+  return checkpoint ? 'INVALID' : thread?.resumable ? 'PLAN' : 'NONE';
+};
+
+export const isThreadAutoResumable = (thread: ThreadReadModel | undefined): boolean => {
+  const mode = threadRecoveryMode(thread);
+  return (mode === 'PLAN' || mode === 'PREPARATION') && !threadRecoveryBlock(thread);
+};
 
 // A recovery block is only reported for a checkpoint that still contains a
 // persisted BLOCKED/SIDE_EFFECT_OUTCOME_UNCERTAIN step. The runtime summary

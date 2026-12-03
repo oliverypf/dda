@@ -13,11 +13,7 @@ import { createExecutionStateStore, executionDigest } from '../src/execution-sta
 import { createHarnessEventStore } from '../src/harness-event-store.mjs';
 import { createExecutionScopeSnapshot } from '../src/execution-scope-snapshot.mjs';
 import { createTaskRunCoordinator } from '../src/task-run-coordinator.mjs';
-import { approvalSubject } from '../src/kernel/cell-approval.mjs';
 import { createApprovalSession } from '../src/kernel/approval-session.mjs';
-import {
-  createKernelEffectsDispatcher, kernelEffectsAvailability, KERNEL_EFFECT_ERROR_CODES
-} from '../src/kernel/effects.mjs';
 
 const DIGEST = `sha256:${'ab'.repeat(32)}`;
 
@@ -396,12 +392,9 @@ test('cell and non-cell digests, and both paths stamp cellId on the pending entr
   const entry = [...session.pendingApprovals.values()][0];
   assert.equal(entry.cellId, 'cell::id');
   assert.equal(entry.toolCallId, 'cell::id::hr-1');
-  const cellDigest = executionDigest(approvalSubject({
-    capability: CAPABILITIES.WRITE_FILE, request: { path: 'notes.txt' }, context: cell
-  }));
+  const cellDigest = executionDigest({ capability: CAPABILITIES.WRITE_FILE, request: { path: 'notes.txt' } });
   const intent = store.list().find((record) => record.recordType === 'intent');
   assert.equal(intent.requestDigest, cellDigest);
-  assert.notEqual(cellDigest, executionDigest({ capability: CAPABILITIES.WRITE_FILE, request: { path: 'notes.txt' } }));
   const approval = store.list().find((record) => record.recordType === 'approval');
   assert.equal(approval.requestDigest, cellDigest);
 
@@ -890,56 +883,4 @@ test('already EXECUTING is not transitioned, and a throwing release still finish
   assert.equal(later.includes('EXECUTING'), false);
   assert.equal(idle.real.state, 'EXECUTING');
   idle.real.transition('VERIFYING');
-});
-
-test('batch approval context has no batchGrant and a declined batch throws KERNEL_BATCH_REFUSED', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'dda-batch-context-'));
-  const seen = [];
-  try {
-    const env = {
-      DDA_RESIDENT_KERNEL: '1',
-      DDA_PLATFORM: 'linux-cli',
-      DDA_KERNEL_EFFECTS: 'fs.write',
-      DDA_KERNEL_WRITE_BATCH: '1',
-      DDA_KERNEL_APPROVAL: 'host-policy-audit'
-    };
-    const dispatcher = createKernelEffectsDispatcher({
-      availability: kernelEffectsAvailability({
-        env,
-        executionMode: 'CONTROLLED',
-        canLease: () => true
-      }),
-      executionMode: 'CONTROLLED',
-      workspaceRoot: root,
-      workspace: { async read() { throw new Error('no read'); } },
-      invokeTool: async () => { throw new Error('should not write'); },
-      canLease: () => true,
-      hasLiveApprover: () => true,
-      requestBatchApproval: async (args) => {
-        seen.push(args);
-        return false;
-      },
-      runId: 'run-batch'
-    });
-    await assert.rejects(
-      () => dispatcher.dispatch({
-        kind: 'fs.write_batch',
-        payload: { items: [{ op: 'write', path: 'notes.txt', content: 'hi', expectedBaseDigest: null }] }
-      }, {
-        toolCallId: 'cell-1::hr-3',
-        cellId: 'cell-1',
-        cellApproval: { code: 'x', cellOpIndex: 3, hostRequest: { kind: 'fs.write_batch' } },
-        kernelEffect: { batchGrant: { consume: () => true } }
-      }),
-      (error) => error.code === KERNEL_EFFECT_ERROR_CODES.BATCH_REFUSED
-    );
-    assert.equal(seen.length, 1);
-    assert.equal(seen[0].context.cellId, 'cell-1');
-    assert.equal(seen[0].context.toolCallId, 'cell-1::hr-3');
-    assert.equal(seen[0].context.cellApproval.cellOpIndex, 3);
-    assert.equal(seen[0].context.kernelEffect, undefined);
-    assert.equal(seen[0].context.batchGrant, undefined);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
 });

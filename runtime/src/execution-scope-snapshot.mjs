@@ -52,7 +52,7 @@ export function compareExecutionScopeSnapshots(left, right) {
   return { ok: mismatchedFields.length === 0, mismatchedFields };
 }
 
-export function compareGitObservations(before, after, scopeSnapshot = {}) {
+export function compareGitObservations(before, after, scopeSnapshot = {}, options = {}) {
   const beforeStatus = before?.status ?? {};
   const afterStatus = after?.status ?? {};
   const beforePaths = new Set(Array.isArray(beforeStatus.pathDigests) ? beforeStatus.pathDigests : []);
@@ -73,23 +73,104 @@ export function compareGitObservations(before, after, scopeSnapshot = {}) {
   const outOfScopePathDigests = workspaceScope ? [] : changedPathDigests.filter((path) => !allowedPathDigests.has(path));
   const observationComplete = before?.available === true && after?.available === true
     && beforeStatus.pathDigestTruncated !== true && afterStatus.pathDigestTruncated !== true;
+  const headChanged = before?.headDigest !== after?.headDigest;
+  const indexChanged = before?.indexDigest !== after?.indexDigest;
+  const refMetadataChanged = before?.metadataDigest !== after?.metadataDigest;
+  const securityMetadataChanged = Boolean(
+    before?.securityMetadataDigest !== undefined
+    && after?.securityMetadataDigest !== undefined
+    && before.securityMetadataDigest !== after.securityMetadataDigest
+  );
   const criticalGitDrift = Boolean(
     before?.repositoryRootDigest !== after?.repositoryRootDigest
     || before?.metadataLinkDetected !== after?.metadataLinkDetected
   );
   const metadataChanged = Boolean(
-    before?.headDigest !== after?.headDigest
-    || before?.indexDigest !== after?.indexDigest
+    headChanged
+    || indexChanged
     || criticalGitDrift
-    || before?.metadataDigest !== after?.metadataDigest
+    || refMetadataChanged
+    || securityMetadataChanged
   );
+
+  let concurrentGitMutationAttributed = false;
+  const attributedLeaseIds = [];
+  const rawConcurrent = Array.isArray(options?.concurrentGitMutations) ? options.concurrentGitMutations : [];
+  const currentRunId = typeof scopeSnapshot.runId === 'string' ? scopeSnapshot.runId.trim() : '';
+  if (
+    !gitMetadataAllowed
+    && observationComplete
+    && outOfScopePathDigests.length === 0
+    && metadataChanged
+    && !criticalGitDrift
+    && !securityMetadataChanged
+    && rawConcurrent.length > 0
+    && currentRunId.length > 0
+    && typeof before?.repositoryRootDigest === 'string'
+    && before.repositoryRootDigest.length > 0
+  ) {
+    const windowStartMs = Number.isFinite(options?.windowStartMs)
+      ? Math.trunc(options.windowStartMs)
+      : (Number.isFinite(before?.observedAtMs) ? Math.trunc(before.observedAtMs) : null);
+    const windowEndMs = Number.isFinite(options?.windowEndMs)
+      ? Math.trunc(options.windowEndMs)
+      : (Number.isFinite(after?.observedAtMs) ? Math.trunc(after.observedAtMs) : null);
+    const candidates = rawConcurrent.filter((entry) => {
+      if (!entry || typeof entry !== 'object') return false;
+      if (entry.status !== 'COMPLETED' || entry.allowedPathScope !== 'WORKSPACE_GIT') return false;
+      if (entry.criticalGitDrift === true || entry.securityMetadataChanged === true) return false;
+      if (typeof entry.runId !== 'string' || !entry.runId.trim() || entry.runId.trim() === currentRunId) return false;
+      if (entry.repositoryRootDigest !== before.repositoryRootDigest) return false;
+      if (windowStartMs !== null && (!Number.isFinite(entry.completedAtMs) || entry.completedAtMs < windowStartMs)) return false;
+      if (windowEndMs !== null && (!Number.isFinite(entry.startedAtMs) || entry.startedAtMs > windowEndMs)) return false;
+      return true;
+    });
+    if (candidates.length > 0) {
+      const headMatch = !headChanged
+        ? null
+        : candidates.find((entry) => entry.beforeHeadDigest !== entry.afterHeadDigest && entry.afterHeadDigest === after?.headDigest);
+      const indexMatch = !indexChanged
+        ? null
+        : candidates.find((entry) => entry.beforeIndexDigest !== entry.afterIndexDigest && entry.afterIndexDigest === after?.indexDigest);
+      const hasUnchangedSecurityDigest = Boolean(
+        typeof before?.securityMetadataDigest === 'string'
+        && before.securityMetadataDigest.length > 0
+        && before.securityMetadataDigest === after?.securityMetadataDigest
+      );
+      const refMetadataMatch = !refMetadataChanged
+        ? null
+        : (hasUnchangedSecurityDigest
+          ? candidates.find((entry) => entry.beforeMetadataDigest !== entry.afterMetadataDigest && entry.afterMetadataDigest === after?.metadataDigest)
+          : undefined);
+      const headAttributed = !headChanged || Boolean(headMatch);
+      const indexAttributed = !indexChanged || Boolean(indexMatch);
+      const refMetadataAttributed = !refMetadataChanged || Boolean(refMetadataMatch);
+      if (headAttributed && indexAttributed && refMetadataAttributed) {
+        concurrentGitMutationAttributed = true;
+        const matchedLeaseIds = new Set();
+        for (const match of [headMatch, indexMatch, refMetadataMatch]) {
+          if (match && typeof match.leaseId === 'string' && match.leaseId.trim()) {
+            matchedLeaseIds.add(match.leaseId.trim());
+          }
+        }
+        attributedLeaseIds.push(...[...matchedLeaseIds].sort());
+      }
+    }
+  }
+
   const workingTreeChanged = before?.workingTreeDigest !== after?.workingTreeDigest;
   const untrackedChanged = before?.untrackedDigest !== after?.untrackedDigest;
   return {
-    ok: !observationComplete || (outOfScopePathDigests.length === 0 && (gitMetadataAllowed ? !criticalGitDrift : !metadataChanged)),
+    ok: !observationComplete || (
+      outOfScopePathDigests.length === 0
+      && (gitMetadataAllowed ? !criticalGitDrift : (!metadataChanged || concurrentGitMutationAttributed))
+    ),
     auditDegraded: !observationComplete,
     observationComplete,
     metadataChanged,
+    securityMetadataChanged,
+    concurrentGitMutationAttributed,
+    attributedLeaseIds,
     workingTreeChanged,
     untrackedChanged,
     changedPathDigests,

@@ -35,7 +35,9 @@ const logWorkspaceFailure = (operation, requestedPath, root, error) => {
     : (/^([A-Z][A-Z0-9_]+)/u.exec(message)?.[1] ?? 'WORKSPACE_ERROR');
   const outcomeClass = classifyToolFailure({ errorCode });
   const payload = { operation, requestedPath, root, error: message, outcomeClass };
-  if (outcomeClass === 'EXPECTED_MISS') console.debug('[workspace-probe]', payload);
+  if (outcomeClass === 'EXPECTED_MISS') {
+    if (process.env.DDA_DEBUG_WORKSPACE_PROBE === '1') console.debug('[workspace-probe]', payload);
+  }
   else if (outcomeClass === 'BLOCKED') console.warn('[workspace-blocked]', payload);
   else console.error('[workspace-failure]', payload);
 };
@@ -98,23 +100,46 @@ const hasDisallowedControls = (text, filePath = '') => {
   return count / stripped.length > MAX_SPARSE_CONTROL_RATIO;
 };
 
-// PowerShell's default redirection writes UTF-16 LE with a BOM. Those build
-// logs are text. Decode a BOM before the NUL-byte check; files without a
-// UTF-16 BOM stay on the UTF-8 path.
+// PowerShell's default redirection writes UTF-16 LE with a BOM, while some
+// Windows tools (e.g. NSIS Unicode installers writing install.log) omit the
+// BOM. Detect BOM-less UTF-16 strictly via NUL-byte lane asymmetry before the
+// NUL-byte check so genuine binary blobs still fail closed as WORKSPACE_BINARY_FILE.
+const detectBomlessUtf16 = (bytes) => {
+  if (!bytes || bytes.length < 4 || bytes.length % 2 !== 0) return undefined;
+  const sampleLen = Math.min(bytes.length, 4096) & ~1;
+  const pairs = sampleLen / 2;
+  let evenZero = 0;
+  let oddZero = 0;
+  for (let i = 0; i < sampleLen; i += 2) {
+    const lo = bytes[i];
+    const hi = bytes[i + 1];
+    if (lo === 0 && hi === 0) return undefined;
+    if (lo === 0) evenZero += 1;
+    if (hi === 0) oddZero += 1;
+  }
+  const oddRatio = oddZero / pairs;
+  const evenRatio = evenZero / pairs;
+  if (oddRatio >= 0.3 && evenRatio < 0.05) return 'utf-16le';
+  if (evenRatio >= 0.3 && oddRatio < 0.05) return 'utf-16be';
+  return undefined;
+};
+
 const decodeUtf16 = (bytes, filePath = '') => {
   if (!bytes || bytes.length < 2 || bytes.length % 2 !== 0) return undefined;
   const little = bytes[0] === 0xff && bytes[1] === 0xfe;
   const big = bytes[0] === 0xfe && bytes[1] === 0xff;
-  if (!little && !big) return undefined;
-  const body = bytes.subarray(2);
+  const hasBom = little || big;
+  const encoding = hasBom ? (little ? 'utf-16le' : 'utf-16be') : detectBomlessUtf16(bytes);
+  if (!encoding) return undefined;
+  const body = hasBom ? bytes.subarray(2) : bytes;
   if (body.length === 0) return '';
   let text;
   try {
-    text = new TextDecoder(little ? 'utf-16le' : 'utf-16be', { fatal: true }).decode(body);
+    text = new TextDecoder(encoding, { fatal: true }).decode(body);
   } catch {
     return undefined;
   }
-  if (/[\u0000]/u.test(text) || hasDisallowedControls(text, filePath)) return undefined;
+  if (/[\u0000]/u.test(text) || hasDisallowedControls(text, hasBom ? filePath : '')) return undefined;
   return text;
 };
 
@@ -677,10 +702,10 @@ export class ReadonlyWorkspace {
 
   async readLines(relativePath, startLine = 1, endLine = undefined, maxChars = MAX_READ_CHARS) {
     if (!Number.isInteger(startLine) || startLine < 1) {
-      throw new Error('WORKSPACE_INVALID_READ_RANGE');
+      throw new Error(`WORKSPACE_INVALID_READ_RANGE: startLine must be an integer >= 1 (received ${JSON.stringify(startLine)})`);
     }
     if (endLine !== undefined && (!Number.isInteger(endLine) || endLine < startLine)) {
-      throw new Error('WORKSPACE_INVALID_READ_RANGE');
+      throw new Error(`WORKSPACE_INVALID_READ_RANGE: endLine (${JSON.stringify(endLine)}) must be an integer >= startLine (${startLine})`);
     }
     if (!Number.isInteger(maxChars) || maxChars < 1 || maxChars > MAX_READ_CHARS) {
       throw new Error('WORKSPACE_INVALID_READ_LIMIT');
@@ -761,18 +786,36 @@ export class ReadonlyWorkspace {
     const globMatcher = compileGlobMatcher(glob);
     const target = await this.#resolvePath(path);
     const matches = [];
+    const skippedFiles = [];
+    const skippedCounts = { tooLarge: 0, binaryOrControl: 0 };
+    const recordSkip = (displayPath, reason, extra = {}) => {
+      if (reason === 'FILE_TOO_LARGE') skippedCounts.tooLarge += 1;
+      else if (reason === 'BINARY_OR_CONTROL_CHARS') skippedCounts.binaryOrControl += 1;
+      if (skippedFiles.length < 10) skippedFiles.push({ path: displayPath, reason, ...extra });
+    };
     let filesScanned = 0;
     let truncated = false;
     let outputChars = 0;
     const needle = caseSensitive ? query : query.toLowerCase();
 
     const searchFile = async (realPath, displayPath, sizeBytes) => {
-      if (sizeBytes > MAX_GREP_FILE_BYTES || SENSITIVE_PATH.test(displayPath)) return false;
+      if (SENSITIVE_PATH.test(displayPath)) return false;
+      if (sizeBytes > MAX_GREP_FILE_BYTES) {
+        recordSkip(displayPath, 'FILE_TOO_LARGE', { sizeBytes, maxBytes: MAX_GREP_FILE_BYTES });
+        return false;
+      }
       if (globMatcher && !globMatcher(displayPath)) return false;
       const bytes = await withTimeout(readFile(realPath), 'readFile').catch(() => null);
-      if (!bytes || bytes.byteLength > MAX_GREP_FILE_BYTES) return false;
+      if (!bytes) return false;
+      if (bytes.byteLength > MAX_GREP_FILE_BYTES) {
+        recordSkip(displayPath, 'FILE_TOO_LARGE', { sizeBytes: bytes.byteLength, maxBytes: MAX_GREP_FILE_BYTES });
+        return false;
+      }
       const text = decodeText(bytes, displayPath);
-      if (text === undefined) return false;
+      if (text === undefined) {
+        recordSkip(displayPath, 'BINARY_OR_CONTROL_CHARS', { sizeBytes: bytes.byteLength });
+        return false;
+      }
       filesScanned += 1;
       const lines = text.split(/\r?\n/u);
       for (let idx = 0; idx < lines.length; idx += 1) {
@@ -854,6 +897,7 @@ export class ReadonlyWorkspace {
       }
     }
 
+    const totalSkipped = skippedCounts.tooLarge + skippedCounts.binaryOrControl;
     return {
       granted: true,
       path: target.relativePath,
@@ -861,7 +905,14 @@ export class ReadonlyWorkspace {
       matchCount: matches.length,
       filesScanned,
       truncated,
-      matches
+      matches,
+      ...(totalSkipped > 0 ? {
+        skippedCounts,
+        skippedFiles,
+        ...(filesScanned === 0
+          ? { hint: 'Target file(s) were skipped by workspace.grep (too large or containing binary/control bytes). Use workspace.read with offsetChars/startLine or a bounded read-only script instead of retrying workspace.grep on the same path.' }
+          : {})
+      } : {})
     };
   }
 
@@ -1063,13 +1114,20 @@ export class ReadonlyWorkspace {
           nextAction: 'RETRY_WITH_UNIQUE_LOCATOR_OR_LIST',
           ...(matchCount !== undefined ? { matchCount } : { matchCount: 0 }),
           ...(locatorErrorCode === 'EXCERPT_AMBIGUOUS' ? {
-            matches: matchOffsets.map((offsetChars) => ({
-              offsetChars,
-              preview: content.slice(
-                Math.max(0, offsetChars - Math.floor(MATCH_PREVIEW_CHARS / 3)),
-                Math.min(content.length, offsetChars + findText.length + MATCH_PREVIEW_CHARS)
-              ).slice(0, MATCH_PREVIEW_CHARS)
-            }))
+            matches: matchOffsets.map((offsetChars) => {
+              let line = 1;
+              for (let i = 0; i < offsetChars; i += 1) {
+                if (content.charCodeAt(i) === 10) line += 1;
+              }
+              return {
+                line,
+                offsetChars,
+                preview: content.slice(
+                  Math.max(0, offsetChars - Math.floor(MATCH_PREVIEW_CHARS / 3)),
+                  Math.min(content.length, offsetChars + findText.length + MATCH_PREVIEW_CHARS)
+                ).slice(0, MATCH_PREVIEW_CHARS)
+              };
+            })
           } : {})
         } : {})
       })

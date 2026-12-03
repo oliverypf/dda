@@ -124,6 +124,42 @@ test('reads UTF-16 build logs written by PowerShell as text', async () => {
   await assert.rejects(workspace.read('utf16-control.log'), /WORKSPACE_BINARY_FILE/);
 });
 
+test('reads BOM-less UTF-16 logs (e.g. NSIS install.log) while rejecting binary files with NUL pairs or controls', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'hmcodex-workspace-utf16-bomless-'));
+  const leText = 'CreateDirectory: "C:\\Program Files\\天翼云桌面" created\r\nCall: 752\r\n';
+  const beText = 'Installer log line 1\r\nInstaller log line 2\r\n';
+  await writeFile(join(root, 'install.log'), Buffer.from(leText, 'utf16le'));
+  await writeFile(join(root, 'install-be.log'), Buffer.from(beText, 'utf16le').swap16());
+  await writeFile(join(root, 'nul-pair.bin'), Buffer.concat([
+    Buffer.from('CreateDirectory:', 'utf16le'),
+    Buffer.from([0x00, 0x00]),
+    Buffer.from('after', 'utf16le')
+  ]));
+  await writeFile(join(root, 'utf16-ctrl.bin'), Buffer.from('A\u0001B\u0002C\u0003', 'utf16le'));
+  await writeFile(join(root, 'pe-header.bin'), Buffer.from([
+    0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00,
+    0x04, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00
+  ]));
+  const workspace = new ReadonlyWorkspace(root);
+
+  const leFile = await workspace.read('install.log');
+  assert.equal(leFile.content, leText);
+  assert.equal(leFile.sizeBytes, Buffer.byteLength(leText, 'utf16le'));
+  assert.equal((await workspace.read('install-be.log')).content, beText);
+
+  const lines = await workspace.readLines('install.log', 1, 2);
+  assert.equal(lines.totalLines, 3);
+  assert.match(lines.content, /1: CreateDirectory: "C:\\Program Files\\天翼云桌面" created/);
+  assert.match(lines.content, /2: Call: 752/);
+
+  const grep = await workspace.grep({ query: 'Call: 752', path: 'install.log' });
+  assert.equal(grep.matchCount, 1);
+
+  await assert.rejects(workspace.read('nul-pair.bin'), /WORKSPACE_BINARY_FILE/);
+  await assert.rejects(workspace.read('utf16-ctrl.bin'), /WORKSPACE_BINARY_FILE/);
+  await assert.rejects(workspace.read('pe-header.bin'), /WORKSPACE_BINARY_FILE/);
+});
+
 test('reads ANSI-colored build logs without changing file evidence or paging offsets', async () => {
   const root = await mkdtemp(join(tmpdir(), 'hmcodex-workspace-ansi-'));
   const text = 'build start\r\n\x1b[32mBUILD SUCCESSFUL\x1b[0m\n';

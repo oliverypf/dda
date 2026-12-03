@@ -8,13 +8,14 @@
  * writable definition is rejected at registration time.
  */
 
-import { processFailureOutputTail } from './process-output-tail.mjs';
+import { formatProcessFailureSummary, processFailureOutputTail } from './process-output-tail.mjs';
+import { buildTestProcessReceipt } from './decision/build-test-verification.mjs';
 import { MAX_BOUNDED_OUTPUT } from './runtime-safety-monitor.mjs';
 import { createHash } from 'node:crypto';
 import { cordisPlugin } from './plugins/cordis-plugin.mjs';
 import { FULL_ACCESS_PATH_GUIDANCE } from './access-mode-instructions.mjs';
 import { BINARY_INSPECTION_DESCRIPTION } from './binary-inspection-contract.mjs';
-import { classifyToolFailure } from './tool-outcome.mjs';
+import { TOOL_OUTCOME_CLASSES, classifyToolFailure, isSearchCommandNoMatch } from './tool-outcome.mjs';
 
 const OBJECT_TAG = '[object Object]';
 const MAX_SCHEMA_DEPTH = 24;
@@ -585,8 +586,30 @@ export class ToolRegistry {
         // A valid result with ok:false (e.g. a timed-out process) is an
         // operation failure — never record it as a successful invocation.
         const processTool = ['shell.execute', 'test.execute'].includes(name);
-        const outputTail = processTool && value?.ok === false
+        const searchNoMatch = processTool && value?.ok === false && isSearchCommandNoMatch({
+          toolName: name,
+          command: safeInput?.command,
+          args: safeInput?.args,
+          exitCode: value?.exitCode,
+          timedOut: value?.timedOut,
+          aborted: value?.aborted,
+          stderr: value?.stderr
+        });
+        const outputTail = processTool && value?.ok === false && !searchNoMatch
           ? processFailureOutputTail(value)
+          : '';
+        const processFailureReceipt = processTool && value?.ok === false && !searchNoMatch
+          ? buildTestProcessReceipt({
+              tool: name,
+              request: safeInput,
+              output: value,
+              startedAtMs: startedAt,
+              endedAtMs: Date.now(),
+              outputDigest: digest(value)
+            })
+          : undefined;
+        const failureSummary = processTool && value?.ok === false && !searchNoMatch
+          ? formatProcessFailureSummary(value, processFailureReceipt ?? {})
           : '';
         const summary = Object.freeze({
           name,
@@ -602,6 +625,8 @@ export class ToolRegistry {
           ...(processTool && typeof safeInput?.cwd === 'string' && safeInput.cwd
             ? { cwd: safeInput.cwd.slice(0, 300) } : {}),
           ...(typeof safeInput?.path === 'string' && safeInput.path ? { path: safeInput.path.slice(0, 512) } : {}),
+          ...(searchNoMatch ? { errorCode: 'SEARCH_NO_MATCH', outcomeClass: TOOL_OUTCOME_CLASSES.EXPECTED_MISS } : {}),
+          ...(failureSummary ? { failureSummary } : {}),
           ...(outputTail ? { outputTail } : {}),
           ...(value?.timedOut === true ? { timedOut: true } : {}),
           ...(value?.aborted === true ? { aborted: true } : {}),

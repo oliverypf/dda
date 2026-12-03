@@ -641,7 +641,6 @@ export async function archiveStaleRuns({
       }
     }
 
-    skippedRunCount = staleRows.length - candidateSet.size;
     if (candidateSet.size > 0) {
       rememberRuns(db, [...candidateSet]);
       const archivePath = archiveDatabasePath(harnessPath);
@@ -705,8 +704,8 @@ export async function archiveStaleRuns({
         try { db.exec('ROLLBACK'); } catch { /* keep the original failure */ }
         throw error;
       }
-      skippedRunCount = staleRows.length - movedRunCount;
     }
+    skippedRunCount = staleRows.length - movedRunCount;
   } finally {
     if (attached) {
       try { db.exec('DETACH archive'); } catch { /* connection closing */ }
@@ -757,8 +756,16 @@ export async function relieveStorageCapacity({
   let totalMovedEvents = 0;
   let lastAssessment;
   for (const maxAgeMs of windows) {
+    const bytesBeforeAttempt = fileBytes(harnessPath);
     const report = await archiveStaleRuns({ harnessPath, maxAgeMs, now, vacuum: true, limit, excludeRunIds });
-    attempts.push({ maxAgeMs, movedRunCount: report.movedRunCount, movedEventCount: report.movedEventCount, bytesBefore: report.bytesBefore, bytesAfter: report.bytesAfter });
+    attempts.push({
+      maxAgeMs,
+      movedRunCount: report.movedRunCount,
+      movedEventCount: report.movedEventCount,
+      bytesBefore: report.bytesBefore ?? bytesBeforeAttempt,
+      bytesAfter: report.bytesAfter ?? fileBytes(harnessPath),
+      ...(report.vacuumError ? { vacuumError: report.vacuumError } : {})
+    });
     totalMovedRuns += report.movedRunCount;
     totalMovedEvents += report.movedEventCount;
     if (typeof assess === 'function' && report.movedEventCount > 0) {

@@ -264,20 +264,28 @@ test('T-s6-7 sensitive fields must not enter proposal candidates', async (t) => 
   assert.equal(Object.hasOwn(generated.proposal, 'output'), false);
 });
 
-test('T-s6-index index.mjs has no post-pass / soft-fail auto-promote to ACTIVE', async () => {
-  const indexPath = join(dirname(fileURLToPath(import.meta.url)), '../src/index.mjs');
-  const source = await readFile(indexPath, 'utf8');
-  // The only promote invocation must be the explicit evolution CLI operation.
-  const promoteCalls = [...source.matchAll(/\.promote\s*\(/g)];
+test('T-s6-index index.mjs and host modules have no post-pass / soft-fail auto-promote to ACTIVE', async () => {
+  const srcRoot = join(dirname(fileURLToPath(import.meta.url)), '../src');
+  const hostFiles = [
+    join(srcRoot, 'index.mjs'),
+    join(srcRoot, 'host/read-model-projector.mjs'),
+    join(srcRoot, 'host/task-orchestrator.mjs')
+  ];
+  const sources = await Promise.all(hostFiles.map((file) => readFile(file, 'utf8')));
+  const combined = sources.join('\n');
+  // The only promote invocation across entrypoint + host must be the explicit evolution CLI operation.
+  const promoteCalls = [...combined.matchAll(/\.promote\s*\(/g)];
   assert.equal(promoteCalls.length, 1, 'expected exactly one .promote( call (CLI)');
-  const promoteIdx = source.indexOf('.promote(');
-  const cliGuard = source.lastIndexOf("if (operation === 'promote')", promoteIdx);
+  const projectorSource = sources[1];
+  const promoteIdx = projectorSource.indexOf('.promote(');
+  const cliGuard = projectorSource.lastIndexOf("if (operation === 'promote')", promoteIdx);
   assert.ok(cliGuard !== -1 && cliGuard < promoteIdx, 'promote must sit inside evolution CLI operation branch');
 
   // Auto proposal is opt-in and only creates PROPOSED via proposeFromOutcome.
-  assert.match(source, /autoEvolutionProposal && recordedOutcome\?\.verified === true/);
-  assert.match(source, /parseBoolean\(process\.env\.DDA_AUTO_EVOLUTION_PROPOSAL,\s*false\)/);
+  const orchestratorSource = sources[2];
+  assert.match(orchestratorSource, /autoEvolutionProposal && recordedOutcome\?\.verified === true/);
+  assert.match(orchestratorSource, /parseBoolean\(process\.env\.DDA_AUTO_EVOLUTION_PROPOSAL,\s*false\)/);
   // softFailPostPassTelemetry / post-pass must not call promote.
-  assert.doesNotMatch(source, /softFailPostPassTelemetry[\s\S]{0,400}\.promote\s*\(/);
-  assert.doesNotMatch(source, /recordTaskOutcome[\s\S]{0,800}evaluator\.promote|evolutionEvaluator\.promote/);
+  assert.doesNotMatch(combined, /softFailPostPassTelemetry[\s\S]{0,400}\.promote\s*\(/);
+  assert.doesNotMatch(combined, /recordTaskOutcome[\s\S]{0,800}evaluator\.promote|evolutionEvaluator\.promote/);
 });

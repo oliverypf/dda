@@ -274,6 +274,8 @@ try {
       && !text.includes('task B build beta') && !text.includes('beta-2')
       && !ctx.includes('task B build beta');
   }));
+  check('notification does not open right context panel by default', await page.evaluate(() =>
+    !document.querySelector('.app-shell')?.classList.contains('context-open')));
 
   // Switch to B, approve via UI → targeted {sessionId:B, runId:run-b, digest-b}.
   await selectSession(page, sessionB);

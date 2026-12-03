@@ -16,9 +16,120 @@ const EXPECTED_MISS_CODES = new Set([
   'EXCERPT_NOT_FOUND',
   'EXCERPT_AMBIGUOUS',
   'EXCERPT_INVALID_LOCATOR',
+  'SEARCH_NO_MATCH',
   'TOOL_DUPLICATE_REQUEST',
   'TOOL_ACTION_REQUIRES_EVIDENCE'
 ]);
+
+const DIRECT_SEARCH_COMMANDS = new Set([
+  'grep',
+  'egrep',
+  'fgrep',
+  'rg',
+  'ripgrep',
+  'ag',
+  'ack',
+  'findstr'
+]);
+
+const GIT_GLOBAL_FLAGS_WITH_VALUE = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--config-env',
+  '--exec-path'
+]);
+
+const GIT_GLOBAL_BARE_FLAGS = new Set([
+  '-p',
+  '--paginate',
+  '--no-pager',
+  '--bare',
+  '--no-replace-objects',
+  '--literal-pathspecs',
+  '--glob-pathspecs',
+  '--noglob-pathspecs',
+  '--icase-pathspecs',
+  '--no-optional-locks',
+  '--no-lazy-fetch'
+]);
+
+const normalizeCommandBasename = (rawCommand: string): string => {
+  const trimmed = rawCommand.trim().replace(/^['"]+|['"]+$/gu, '');
+  if (!trimmed) return '';
+  const base = trimmed.split(/[\\/]/u).pop() ?? '';
+  return base.toLowerCase().replace(/\.(?:exe|cmd|bat|com)$/u, '');
+};
+
+const GIT_LS_FILES_UNMATCH_LINE = /^(?:error:\s+pathspec\s+.+\s+did not match any file\(s\) known to git\.?|Did you forget to 'git add'\?)$/iu;
+
+const isOnlyGitLsFilesUnmatchText = (text: string): boolean => {
+  const lines = text.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+  return lines.length > 0
+    && lines.some((line) => /^error:\s+pathspec\s+.+\s+did not match any file\(s\) known to git\.?$/iu.test(line))
+    && lines.every((line) => GIT_LS_FILES_UNMATCH_LINE.test(line));
+};
+
+const parseGitSubcommand = (args: readonly string[]): { subcommand: string; rest: string[] } => {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i].trim();
+    if (!token) continue;
+    if (GIT_GLOBAL_FLAGS_WITH_VALUE.has(token)) {
+      i += 1;
+      continue;
+    }
+    if (GIT_GLOBAL_BARE_FLAGS.has(token) || (token.startsWith('--') && token.includes('='))) {
+      continue;
+    }
+    return { subcommand: token.toLowerCase(), rest: args.slice(i + 1).map((part) => part.trim()) };
+  }
+  return { subcommand: '', rest: [] };
+};
+
+/**
+ * Search CLIs (`git grep`, `grep`, `rg`, `findstr`, etc.) and `git ls-files --error-unmatch`
+ * exit with code 1 to report zero matches rather than an execution failure.
+ */
+export const isSearchCommandNoMatchEvent = (
+  payload: Record<string, unknown>,
+  explicitToolName?: string
+): boolean => {
+  const toolName = explicitToolName
+    ?? (typeof payload.toolName === 'string' ? payload.toolName : typeof payload.name === 'string' ? payload.name : undefined);
+  if (toolName !== undefined && toolName !== 'shell.execute') return false;
+  if (payload.exitCode !== 1 || payload.timedOut === true || payload.aborted === true) return false;
+  const rawCommand = typeof payload.command === 'string' ? payload.command.trim() : '';
+  if (!rawCommand) return false;
+  const argList = Array.isArray(payload.args)
+    ? payload.args.filter((part): part is string => typeof part === 'string')
+    : [];
+  let exeToken = rawCommand;
+  let effectiveArgs = argList;
+  if (argList.length === 0 && /\s/u.test(rawCommand)) {
+    const parts = rawCommand.split(/\s+/u).filter(Boolean);
+    exeToken = parts[0] ?? '';
+    effectiveArgs = parts.slice(1);
+  }
+  const base = normalizeCommandBasename(exeToken);
+  if (!base) return false;
+  const stderrTrim = typeof payload.stderr === 'string' ? payload.stderr.trim() : '';
+  const tailTrim = typeof payload.outputTail === 'string' ? payload.outputTail.trim() : '';
+  if (base === 'git') {
+    const { subcommand, rest } = parseGitSubcommand(effectiveArgs);
+    if (subcommand === 'ls-files' && rest.includes('--error-unmatch')) {
+      const errorText = stderrTrim || tailTrim;
+      return !errorText || isOnlyGitLsFilesUnmatchText(errorText);
+    }
+    if (subcommand === 'grep') {
+      return !stderrTrim && !tailTrim;
+    }
+    return false;
+  }
+  if (stderrTrim.length > 0 || tailTrim.length > 0) return false;
+  return DIRECT_SEARCH_COMMANDS.has(base);
+};
 
 const BLOCKED_CODES = new Set([
   'WORKSPACE_SENSITIVE_PATH',
@@ -42,6 +153,9 @@ export const toolOutcomeClassForEvent = (payload: Record<string, unknown>): Tool
     return 'BLOCKED';
   }
   if (EXPECTED_MISS_CODES.has(code) || code.startsWith('EXCERPT_')) return 'EXPECTED_MISS';
+  if ((!code || code === 'EXECUTOR_RESULT_FAILED') && isSearchCommandNoMatchEvent(payload)) {
+    return 'EXPECTED_MISS';
+  }
   return 'HARD_FAILURE';
 };
 
@@ -85,6 +199,14 @@ export const TOOL_ACTION_LABELS: Record<string, string> = {
 export const toolActionLabel = (value: unknown): string | undefined =>
   TOOL_ACTION_LABELS[normalizeToolDisplayKey(value)];
 
+const formatCommandArgForDisplay = (arg: string): string => {
+  if (arg === '') return '""';
+  if (!/\s/u.test(arg)) return arg;
+  if (!arg.includes('"')) return `"${arg}"`;
+  if (!arg.includes("'")) return `'${arg}'`;
+  return `"${arg.replace(/([\\"])/gu, '\\$1')}"`;
+};
+
 /**
  * Display command line for process tools, e.g. `npm run build -- --watch`.
  * `commandLine` keeps the full bounded text for tooltips/details;
@@ -101,12 +223,18 @@ export const commandLineForToolEvent = (
   const args = Array.isArray(payload.args)
     ? payload.args.filter((part): part is string => typeof part === 'string')
     : [];
-  const commandLine = [command, ...args].join(' ').trim();
+  const commandLine = [command, ...args.map(formatCommandArgForDisplay)].join(' ').trim();
   const display = commandLine.length > displayLimit
     ? `${commandLine.slice(0, displayLimit)}…`
     : commandLine;
   return { commandLine, display };
 };
+
+/** Concise process failure summary (test counts / error codes / first error line). */
+export const failureSummaryForToolEvent = (
+  payload: Record<string, unknown>,
+  limit = 280
+): string => (typeof payload.failureSummary === 'string' ? payload.failureSummary.trim().slice(0, limit) : '');
 
 /** Bounded process output tail shown under the failure message. */
 export const outputTailForToolEvent = (
@@ -148,6 +276,7 @@ export const WORKSPACE_REASON_LABELS: Record<string, string> = {
   WORKSPACE_INVALID_PATH: '路径无效，请使用不含 .. 或绝对地址的工作区相对路径。',
   WORKSPACE_EXCLUDED_PATH: '该路径已被工作区配置排除，请选择其他路径。',
   SAFETY_COMMAND_INVALID: '执行参数超出允许范围，请检查超时或输出大小限制。',
+  SEARCH_NO_MATCH: '未找到匹配内容。',
   TEST_CHECK_FAILED: '测试未通过，请查看输出中的失败项目。',
   EXECUTOR_RESULT_FAILED: '命令未成功完成。',
   NETWORK_HTTP_STATUS: '网站返回了失败的 HTTP 状态。'

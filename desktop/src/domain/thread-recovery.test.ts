@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isUncertainSideEffectFailure, threadRecoveryBlock, uncertainOutcomeRecoveryPrompt } from './thread-recovery';
+import { isThreadAutoResumable, isUncertainSideEffectFailure, threadRecoveryBlock, threadRecoveryMode, uncertainOutcomeRecoveryPrompt } from './thread-recovery';
 import type { ThreadReadModel } from './models';
 
 const thread = (over: Partial<ThreadReadModel> = {}): ThreadReadModel => ({
@@ -110,5 +110,44 @@ describe('isUncertainSideEffectFailure', () => {
     expect(isUncertainSideEffectFailure({ failureCodes: ['PLAN_STEP_FAILED', 'SIDE_EFFECT_OUTCOME_UNCERTAIN'] })).toBe(true);
     expect(isUncertainSideEffectFailure({ code: 'PLAN_STEP_FAILED', errorCode: 'EXECUTOR_SPAWN_FAILED' })).toBe(false);
     expect(isUncertainSideEffectFailure(undefined)).toBe(false);
+  });
+});
+
+describe('threadRecoveryMode & isThreadAutoResumable', () => {
+  it('treats legacy plan-less PRECHECKING checkpoints as PREPARATION while keeping empty plans INVALID', () => {
+    expect(threadRecoveryMode(thread({
+      checkpoint: { runId: 'r1', phase: 'PRECHECKING' }
+    }))).toBe('PREPARATION');
+    expect(threadRecoveryMode(thread({
+      checkpoint: { runId: 'r2', phase: 'PRECHECKING', plan: { steps: [] } }
+    }))).toBe('INVALID');
+    expect(threadRecoveryMode(thread({
+      checkpoint: { runId: 'r3', phase: 'EXECUTING' }
+    }))).toBe('INVALID');
+  });
+
+  it('never marks an INVALID or blocked thread as auto-resumable even when checkpoint.plan is a truthy object', () => {
+    expect(isThreadAutoResumable(thread({
+      resumeMode: 'INVALID',
+      resumable: false,
+      checkpoint: { runId: 'r-bad', phase: 'PLANNING', plan: { steps: [] } }
+    }))).toBe(false);
+
+    expect(isThreadAutoResumable(thread({
+      resumeMode: 'PLAN',
+      resumable: false,
+      recoveryBlock: { reasonCode: 'SIDE_EFFECT_OUTCOME_UNCERTAIN', stepIds: ['step-1'] },
+      checkpoint: { runId: 'r-blocked', phase: 'EXECUTING', plan: { steps: [{ stepId: 'step-1' }] } }
+    }))).toBe(false);
+
+    expect(isThreadAutoResumable(thread({
+      resumeMode: 'PREPARATION',
+      resumable: true
+    }))).toBe(true);
+
+    expect(isThreadAutoResumable(thread({
+      resumeMode: 'PLAN',
+      resumable: true
+    }))).toBe(true);
   });
 });

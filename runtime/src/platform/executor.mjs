@@ -11,6 +11,7 @@ import {
   SAFETY_ERROR_CODES,
   SafetyError,
   boundOutput,
+  createHeadTailBuffer,
   digest,
   nodeSpawnCommand
 } from '../runtime-safety-monitor.mjs';
@@ -72,21 +73,13 @@ const collectPosixOutput = ({ command, args, cwd, env, timeoutMs, input, signal,
     return;
   }
   const startedAt = performance.now();
-  const rawLimit = Math.max(maxOutputBytes * 2, 128 * 1024);
-  let stdout = Buffer.alloc(0);
-  let stderr = Buffer.alloc(0);
+  const rawLimit = Math.max(maxOutputBytes * 4, 256 * 1024);
+  const stdoutStream = createHeadTailBuffer(rawLimit);
+  const stderrStream = createHeadTailBuffer(rawLimit);
   let truncated = false;
   let timedOut = false;
   let aborted = false;
   let settled = false;
-  const append = (target, chunk) => {
-    const next = Buffer.concat([target, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
-    if (next.byteLength > rawLimit) {
-      truncated = true;
-      return next.subarray(0, rawLimit);
-    }
-    return next;
-  };
   const killGroup = (signalName) => {
     if (process.platform !== 'win32' && child.pid) {
       try { process.kill(-child.pid, signalName); return; } catch { /* fall through */ }
@@ -106,8 +99,8 @@ const collectPosixOutput = ({ command, args, cwd, env, timeoutMs, input, signal,
   };
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
-  child.stdout.on('data', (chunk) => { stdout = append(stdout, chunk); });
-  child.stderr.on('data', (chunk) => { stderr = append(stderr, chunk); });
+  child.stdout.on('data', (chunk) => { stdoutStream.append(chunk); });
+  child.stderr.on('data', (chunk) => { stderrStream.append(chunk); });
   child.once('error', (error) => {
     if (settled) return;
     settled = true;
@@ -120,8 +113,8 @@ const collectPosixOutput = ({ command, args, cwd, env, timeoutMs, input, signal,
     settled = true;
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
-    const stdoutBound = boundOutput(stdout.toString('utf8'), { maxOutputBytes, maxOutputChars });
-    const stderrBound = boundOutput(stderr.toString('utf8'), { maxOutputBytes, maxOutputChars });
+    const stdoutBound = boundOutput(stdoutStream.toString(), { maxOutputBytes, maxOutputChars, strategy: 'head-tail' });
+    const stderrBound = boundOutput(stderrStream.toString(), { maxOutputBytes, maxOutputChars, strategy: 'head-tail' });
     const unknown = timedOut || aborted;
     resolve({
       ok: !unknown && exitCode === 0,
@@ -130,7 +123,7 @@ const collectPosixOutput = ({ command, args, cwd, env, timeoutMs, input, signal,
       aborted,
       timedOut,
       state: unknown ? 'UNKNOWN' : 'OBSERVED',
-      truncated: truncated || stdoutBound.truncated || stderrBound.truncated,
+      truncated: truncated || stdoutStream.truncated || stderrStream.truncated || stdoutBound.truncated || stderrBound.truncated,
       stdout: stdoutBound.text,
       stderr: stderrBound.text,
       durationMs: Math.max(0, Math.round(performance.now() - startedAt))

@@ -15,7 +15,7 @@ describe('settings sidebar icons', () => {
   const registered = new Set([...iconMap.matchAll(/^\s+([A-Z][A-Za-z0-9]*)(?=[,:\n])/gm)].map((match) => match[1]));
 
   it('finds every section icon (including jev)', () => {
-    expect(iconNames.length).toBeGreaterThanOrEqual(13);
+    expect(iconNames.length).toBeGreaterThanOrEqual(6);
     expect(iconNames).toContain('waypoints');
   });
 

@@ -17,6 +17,12 @@ export const checkpointResumeMode = (checkpoint) => {
     && plan[0]?.status === 'RUNNING' && /^sha256:[0-9a-f]{64}$/u.test(plan[0]?.actionDigest ?? '')) {
     return 'PREPARATION';
   }
+  // Backward compatibility for persisted PRECHECKING checkpoints written
+  // before the classify preparation marker was restored. Empty/malformed
+  // plan payloads (such as `{ steps: [] }`) still classify as INVALID.
+  if (checkpoint.phase === 'PRECHECKING' && plan === undefined) {
+    return 'PREPARATION';
+  }
   return 'INVALID';
 };
 

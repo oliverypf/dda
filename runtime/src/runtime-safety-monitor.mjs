@@ -232,13 +232,177 @@ const sanitizeOutput = (value) => {
   return output;
 };
 
-export const boundOutput = (value, { maxOutputBytes = MAX_BOUNDED_OUTPUT, maxOutputChars = MAX_BOUNDED_OUTPUT } = {}) => {
+const SUMMARY_LINE_PATTERN = /^\s*(?:(?:#|ℹ|info)\s+(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\s+\d+\s*$|DDA_TEST_RESULT\s+\{|DDA_BUILD_ARTIFACT\s+\{|test result:\s|Tests:\s*\d|Test Files\s+\d|✖\s+failing tests:\s*$)/iu;
+
+const extractPreservedSummaryBlock = (middleText, maxChars = 1024, maxLines = 16) => {
+  if (!middleText || maxChars < 64) return '';
+  const picked = [];
+  let used = 0;
+  for (const rawLine of middleText.split(/\r?\n/u)) {
+    const line = rawLine.trimEnd();
+    if (!line || !SUMMARY_LINE_PATTERN.test(line)) continue;
+    const clipped = line.length > 240 ? line.slice(0, 240) : line;
+    const cost = clipped.length + 1;
+    if (picked.length >= maxLines || used + cost > maxChars) break;
+    picked.push(clipped);
+    used += cost;
+  }
+  return picked.join('\n');
+};
+
+const clipUtf8End = (text, maxBytes) => {
+  if (maxBytes <= 0 || !text) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) lo = mid;
+    else hi = mid - 1;
+  }
+  let cut = lo;
+  if (cut > 0 && /[\uD800-\uDBFF]/u.test(text[cut - 1])) cut -= 1;
+  return text.slice(0, cut);
+};
+
+const clipUtf8Start = (text, maxBytes) => {
+  if (maxBytes <= 0 || !text) return '';
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (Buffer.byteLength(text.slice(mid), 'utf8') <= maxBytes) hi = mid;
+    else lo = mid + 1;
+  }
+  let cut = hi;
+  if (cut < text.length && /[\uDC00-\uDFFF]/u.test(text[cut])) cut += 1;
+  return text.slice(cut);
+};
+
+/**
+ * Bounded O(1)-memory stream accumulator that preserves the head (~20%),
+ * rolling tail (~80%), and up to 32 test/build summary lines even when a
+ * process emits megabytes of output.
+ */
+export const createHeadTailBuffer = (limitBytes) => {
+  const limit = Math.max(256, Math.trunc(limitBytes));
+  const headLimit = Math.floor(limit * 0.2);
+  const tailLimit = Math.max(128, limit - headLimit);
+  let raw = Buffer.alloc(0);
+  let head = Buffer.alloc(0);
+  let tail = Buffer.alloc(0);
+  let totalBytes = 0;
+  let overflowed = false;
+  let lineCarry = '';
+  const summaryLines = [];
+  const MAX_SUMMARY_LINES = 32;
+
+  const scanSummaryLines = (buf) => {
+    const text = lineCarry + buf.toString('utf8');
+    const lines = text.split(/\r?\n/u);
+    lineCarry = lines.pop() ?? '';
+    if (lineCarry.length > 512) lineCarry = lineCarry.slice(-512);
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      if (!line || !SUMMARY_LINE_PATTERN.test(line)) continue;
+      if (summaryLines.length >= MAX_SUMMARY_LINES) summaryLines.shift();
+      summaryLines.push(line.length > 240 ? line.slice(0, 240) : line);
+    }
+  };
+
+  return {
+    append(chunk) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.byteLength === 0) return;
+      totalBytes += buf.byteLength;
+      if (!overflowed) {
+        if (raw.byteLength + buf.byteLength <= limit) {
+          raw = Buffer.concat([raw, buf]);
+          return;
+        }
+        const combined = Buffer.concat([raw, buf]);
+        overflowed = true;
+        head = Buffer.from(combined.subarray(0, headLimit));
+        tail = Buffer.from(combined.subarray(Math.max(headLimit, combined.byteLength - tailLimit)));
+        scanSummaryLines(combined.subarray(headLimit));
+        raw = Buffer.alloc(0);
+        return;
+      }
+      scanSummaryLines(buf);
+      if (buf.byteLength >= tailLimit) {
+        tail = Buffer.from(buf.subarray(buf.byteLength - tailLimit));
+      } else {
+        const merged = Buffer.concat([tail, buf]);
+        tail = merged.byteLength > tailLimit
+          ? Buffer.from(merged.subarray(merged.byteLength - tailLimit))
+          : merged;
+      }
+    },
+    get truncated() {
+      return overflowed;
+    },
+    get totalBytes() {
+      return totalBytes;
+    },
+    toString() {
+      if (!overflowed) return raw.toString('utf8');
+      if (lineCarry && SUMMARY_LINE_PATTERN.test(lineCarry.trimEnd())) {
+        const line = lineCarry.trimEnd();
+        if (summaryLines.length >= MAX_SUMMARY_LINES) summaryLines.shift();
+        summaryLines.push(line.length > 240 ? line.slice(0, 240) : line);
+        lineCarry = '';
+      }
+      const headText = head.toString('utf8');
+      const tailText = tail.toString('utf8');
+      const omitted = Math.max(0, totalBytes - head.byteLength - tail.byteLength);
+      const uniqueSummary = summaryLines.filter((line) => !headText.includes(line) && !tailText.includes(line));
+      const marker = uniqueSummary.length
+        ? `\n...[truncated ${omitted} bytes; preserved summary lines]...\n${uniqueSummary.join('\n')}\n...[end preserved summary]...\n`
+        : `\n...[truncated ${omitted} bytes]...\n`;
+      return `${headText}${marker}${tailText}`;
+    }
+  };
+};
+
+export const boundOutput = (
+  value,
+  { maxOutputBytes = MAX_BOUNDED_OUTPUT, maxOutputChars = MAX_BOUNDED_OUTPUT, strategy = 'head' } = {}
+) => {
   const sanitized = sanitizeOutput(value);
+  const totalBytes = Buffer.byteLength(sanitized, 'utf8');
+  if (totalBytes <= maxOutputBytes && sanitized.length <= maxOutputChars) {
+    return { text: sanitized, truncated: false };
+  }
+  if (strategy === 'head-tail' && maxOutputChars >= 120 && maxOutputBytes >= 120) {
+    const headChars = Math.max(24, Math.floor(maxOutputChars * 0.2));
+    const provisionalHead = sanitized.slice(0, headChars);
+    const provisionalTail = sanitized.slice(-Math.max(48, maxOutputChars - headChars));
+    const middleStart = provisionalHead.length;
+    const middleEnd = Math.max(middleStart, sanitized.length - provisionalTail.length);
+    const middleText = sanitized.slice(middleStart, middleEnd);
+    const summaryBlock = extractPreservedSummaryBlock(
+      middleText,
+      Math.min(1024, Math.floor(maxOutputChars * 0.25))
+    );
+    const omittedChars = Math.max(0, middleEnd - middleStart);
+    const marker = summaryBlock
+      ? `\n...[truncated ${omittedChars} chars; preserved summary]...\n${summaryBlock}\n...[end summary]...\n`
+      : `\n...[truncated ${omittedChars} chars]...\n`;
+    const charBudget = Math.max(0, maxOutputChars - marker.length);
+    const byteBudget = Math.max(0, maxOutputBytes - Buffer.byteLength(marker, 'utf8'));
+    if (charBudget >= 40 && byteBudget >= 40) {
+      const hChars = Math.floor(charBudget * 0.2);
+      const tChars = charBudget - hChars;
+      const hBytes = Math.floor(byteBudget * 0.2);
+      const tBytes = byteBudget - hBytes;
+      const headPart = clipUtf8End(sanitized.slice(0, hChars), hBytes);
+      const tailPart = clipUtf8Start(sanitized.slice(sanitized.length - tChars), tBytes);
+      return { text: `${headPart}${marker}${tailPart}`, truncated: true };
+    }
+  }
   const byChars = sanitized.slice(0, maxOutputChars);
-  const bytes = Buffer.byteLength(byChars, 'utf8');
-  if (bytes <= maxOutputBytes && sanitized.length <= maxOutputChars) return { text: byChars, truncated: false };
-  let text = byChars;
-  while (Buffer.byteLength(text, 'utf8') > maxOutputBytes) text = text.slice(0, -1);
+  const text = clipUtf8End(byChars, maxOutputBytes);
   return { text, truncated: true };
 };
 

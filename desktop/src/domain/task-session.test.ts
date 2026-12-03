@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { TaskSessionController, newestTaskFirst, nextClientSessionId, sessionStatusText, sessionStillExecuting, sessionThreadActivity, type TaskSession } from './task-session';
+import { TaskSessionController, newestTaskFirst, nextClientSessionId, sessionStatusText, sessionStillExecuting, sessionThreadActivity, threadRowMetaText, type TaskSession } from './task-session';
 
 const runningSession = (controller: TaskSessionController, workspace: string): TaskSession => {
   const session = controller.create({ workspacePath: workspace });
@@ -22,6 +22,88 @@ describe('session status after cancel', () => {
     expect(sessionThreadActivity(true, '', 'EXECUTING', label)).toBe('进行中');
     expect(sessionStillExecuting(true, 'EXECUTING')).toBe(true);
     expect(sessionStatusText(false, '', undefined, label)).toBe('待发送');
+  });
+});
+
+describe('threadRowMetaText', () => {
+  it('hides recovery badges and 0-turn prefix while the bound session is actively executing', () => {
+    expect(threadRowMetaText({
+      turnCount: 0,
+      recoveryMode: 'INVALID',
+      recoveryBlocked: false,
+      executing: true,
+      liveParts: ['进行中']
+    })).toBe('进行中');
+
+    expect(threadRowMetaText({
+      turnCount: 0,
+      recoveryMode: 'PLAN',
+      recoveryBlocked: false,
+      executing: true,
+      liveParts: ['已完成 49 次工具调用']
+    })).toBe('已完成 49 次工具调用');
+
+    expect(threadRowMetaText({
+      turnCount: 2,
+      recoveryMode: 'PREPARATION',
+      recoveryBlocked: true,
+      executing: true,
+      liveParts: ['进行中', '1 待批准']
+    })).toBe('2 次 Turn · 进行中 · 1 待批准');
+  });
+
+  it('suppresses stale recovery badges while a terminal session is still settling', () => {
+    expect(threadRowMetaText({
+      turnCount: 0,
+      recoveryMode: 'PREPARATION',
+      recoveryBlocked: false,
+      executing: false,
+      settling: true,
+      liveParts: ['已取消']
+    })).toBe('已取消');
+
+    expect(threadRowMetaText({
+      turnCount: 1,
+      recoveryMode: 'INVALID',
+      recoveryBlocked: false,
+      executing: false,
+      settling: true,
+      liveParts: ['已取消']
+    })).toBe('1 次 Turn · 已取消');
+  });
+
+  it('keeps recovery badges when the task is not executing', () => {
+    expect(threadRowMetaText({
+      turnCount: 0,
+      recoveryMode: 'INVALID',
+      recoveryBlocked: false,
+      executing: false,
+      liveParts: []
+    })).toBe('0 次 Turn · 恢复进度无效');
+
+    expect(threadRowMetaText({
+      turnCount: 0,
+      recoveryMode: 'PREPARATION',
+      recoveryBlocked: false,
+      executing: false,
+      liveParts: []
+    })).toBe('未完成 · 待重新规划');
+
+    expect(threadRowMetaText({
+      turnCount: 0,
+      recoveryMode: 'PLAN',
+      recoveryBlocked: false,
+      executing: false,
+      liveParts: ['已取消']
+    })).toBe('未完成 · 可恢复 · 已取消');
+
+    expect(threadRowMetaText({
+      turnCount: 1,
+      recoveryMode: 'PLAN',
+      recoveryBlocked: true,
+      executing: false,
+      liveParts: []
+    })).toBe('1 次 Turn · 检查后继续');
   });
 });
 

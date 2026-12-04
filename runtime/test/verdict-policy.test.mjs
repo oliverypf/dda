@@ -137,6 +137,17 @@ test('settleStepVerification fails with REPAIR_DELIVERABLE for a failed delivera
   assert.deepEqual(result.failureCodes, ['DELIVERABLE_UNVERIFIED']);
 });
 
+test('settleStepVerification continues once on a first missing deliverable when continuation is allowed', () => {
+  const result = settleStepVerification(settleArgs({
+    failedDeliverable: { message: '没有可核对的交付文件（期望 .pptx）' },
+    deliverableRepairContinuation: true
+  }));
+  assert.equal(result.status, 'CONTINUE');
+  assert.equal(result.stopRecovery, false);
+  assert.equal(result.nextAction, 'CONTINUE_EXECUTION');
+  assert.deepEqual(result.failureCodes, ['DELIVERABLE_UNVERIFIED']);
+});
+
 test('settleStepVerification marks a delivery gap UNCERTAIN with stopRecovery', () => {
   const result = settleStepVerification(settleArgs({ deliveryGap: 'install evidence missing' }));
   assert.equal(result.status, 'UNCERTAIN');

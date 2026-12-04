@@ -19,6 +19,15 @@
 
 本轮还核实了以下边界。`runtime/src/controlled-tools.mjs` 未发现直接 `child_process`、`spawn` 或 `exec`，实际执行路径在 platform executor。`SELECT_ROUTE` 仍只有保留和阻断既选路线两个候选。`runtime/src` 仍以大型 `index.mjs` 为主，并已出现 `decision/`、`kernel/`、`platform/`、`plugins/` 子系统。`contracts/v1` 当前为 17 个 schema 和 7 个 fixture。Windows capability 文件未见显式路径 scope，HarmonyOS `Index.ets` 仍直接持有 `CodexSession`，三端共享 fixture 的一致性测试和 HarmonyOS 真机验证记录仍待补。
 
+## 后续架构演进备注（2026-12-04，基线 `7d39536`）
+
+本文档为 2026-11-21（及 2026-11-28 复测）的历史差距记录。后续 Lean Harness v2 Phase 1–6 与主机层拆分已改变以下前提：
+
+- **已物理移除而非接通的条目**：第 13 项引用的 `safety-state.mjs` / `safety-spectrum-gate.mjs`、第 6 项引用的 `agent-council.mjs`、第 3 项引用的 `initial-topology-selection.mjs`、文末对照表引用的 `rule-router.mjs`，以及开篇提到的 JS 常驻内核与代码单元（第 11 项）均已在 Lean Harness v2 Phase 4 / Phase 6 **物理删除**，不再作为待接通差距项（见 [lean-agent-architecture-design.md](design/lean-agent-architecture-design.md)）。
+- **单体入口已拆分**：`runtime/src/index.mjs` 已缩减为 54 行薄入口，宿主编排迁至 `runtime/src/host/` 下 12 个模块（见 [MONOLITH_EXTRACTION_STATUS.md](MONOLITH_EXTRACTION_STATUS.md)）。
+- **HarmonyOS 已扩展本地工作台**：`entry/src/main/ets` 已扩展至 25 个文件（新增 `WorkbenchStore`、`LocalRoleOrchestrator`、`LocalWorkspace`、`LocalRunJournal` 等），但仍未接入共享 `HarnessFacade`，Gateway 与跨设备接续仍未实现。
+- **仍有效的长期差距**：插件运行期资源隔离（第 9 项）、HarmonyOS 与共享 Harness 契约对齐、Gateway 与跨设备接续（第 12 项），以及 `bayesian-assessment.mjs` 的去留决策（第 8 项）。
+
 ## 建议实施顺序
 
 | 顺序 | 对应特性 | 可独立交付的结果 |

@@ -1,7 +1,7 @@
 # dda 跨平台 Harness Protocol 规范
 
-版本：Harness Protocol 1.1  
-状态：Phase 0.5–1 实现基线
+版本：Harness Protocol 1.0  
+状态：Phase 0.5–1 实现基线（代码权威源：`packages/harness-model/src/versions.mjs`）
 
 ## 1. 范围
 
@@ -50,7 +50,7 @@ interface SubmitTaskPayload {
   workspaceId: string;
   threadId?: string;
   roleConfigId?: string;
-  requestedMode: string; // READ_ONLY | CONTROLLED_WRITE
+  requestedMode: string; // CONTROLLED（兼容别名 CONTROLLED_WRITE 归一为 CONTROLLED；按 ADR-0026 新任务拒绝 READ_ONLY，历史事件保留原值）
 }
 
 interface CancelRunPayload { runId: string; reason?: string; }
@@ -335,7 +335,7 @@ interface FileReadResult {
 }
 ```
 
-Phase 1 只启用此只读 Port。读取返回 canonical path、内容 digest、大小、编码和 snapshot/version。大文件必须分页或范围读取。
+WorkspacePort 负责受控只读检索与快照读取（按 ADR-0026 已取消独立 `READ_ONLY` 执行模式，但观察类工具仍走此只读 Port 且不签发副作用 lease）。读取返回 canonical path、内容 digest、大小、编码和 snapshot/version。大文件必须分页或范围读取。
 
 ### 7.4 ApprovalPort
 

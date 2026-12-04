@@ -31,7 +31,7 @@ test('lists and invokes read-only workspace tools without a model request', asyn
   const listing = JSON.parse(listed.stdout.trim());
   assert.equal(listing.ok, true);
   assert.deepEqual(listing.tools.map((tool) => tool.name), [
-    'workspace.list', 'workspace.read', 'workspace.read_many', 'workspace.grep', 'workspace.find', 'workspace.inspect_binary', 'workspace.focus'
+    'workspace.list', 'workspace.read', 'workspace.read_many', 'workspace.grep', 'workspace.find', 'workspace.inspect_binary', 'workspace.focus', 'workspace.git_log', 'workspace.repo_overview'
   ]);
   assert.equal(JSON.stringify(listing).includes('must-not-leak'), false);
 

@@ -1,5 +1,8 @@
 # Prime-style Resident Kernel — Phase-1 MVP Design
 
+> **状态：已移除 / 仅历史存档（2026-12-04）**  
+> 本稿描述的 Prime 式常驻内核 JS 运行时模块已在 [Lean Harness v2 Phase 6](design/lean-agent-architecture-design.md) 物理下线（`runtime/src/kernel/` 现仅保留宿主 `approval-session.mjs` 与 `clarification-session.mjs`）。正文保留为历史设计记录，不作为当前实现依据。
+
 Status: Phase-1 MVP (read-only). Feature default **OFF**. Linux-only.
 Scope owner: `runtime/src/kernel/`. Base: `master` (268d4d6+).
 

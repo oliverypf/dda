@@ -177,8 +177,13 @@ export const normalizeToolDisplayKey = (value: unknown): string => {
 export const TOOL_ACTION_LABELS: Record<string, string> = {
   'workspace.list': '查看工作区目录',
   'workspace.read': '读取工作区文件',
+  'workspace.read_many': '批量读取工作区文件',
+  'workspace.grep': '搜索工作区内容',
+  'workspace.find': '查找工作区文件',
   'workspace.focus': '定位源码片段',
   'workspace.inspect_binary': '检查二进制文件',
+  'workspace.git_log': '查看 Git 历史',
+  'workspace.repo_overview': '查看仓库结构概览',
   'workspace.snapshot': '记录工作区快照',
   'shell.execute': '执行命令',
   'file.read': '读取文件',
@@ -192,6 +197,8 @@ export const TOOL_ACTION_LABELS: Record<string, string> = {
   'browser.open': '打开网页',
   'memory.search': '搜索记忆',
   'memory.write': '保存记忆',
+  'presentation.build': '生成演示文稿',
+  'presentation.inspect_style': '提取演示文稿样式',
   'kernel.exec': '代码 cell',
   'user.clarify': '询问你'
 };

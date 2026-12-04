@@ -40,6 +40,25 @@ export const tagDeepseekStreamTransportError = (error, { aborted = false } = {})
 
 const provider = 'deepseek-official';
 
+export const encodeDeepSeekMessages = (messages) => {
+  if (!Array.isArray(messages)) return messages;
+  return messages.map((message) => {
+    if (!message || typeof message !== 'object' || !Array.isArray(message.content)) return message;
+    let changed = false;
+    const content = message.content.map((block) => {
+      if (block?.type === 'tool-call' && typeof block.name === 'string') {
+        const encoded = encodeToolName(block.name);
+        if (encoded !== block.name) {
+          changed = true;
+          return { ...block, name: encoded };
+        }
+      }
+      return block;
+    });
+    return changed ? { ...message, content } : message;
+  });
+};
+
 export const deepSeekToolDefinitions = (tools) => {
   if (!Array.isArray(tools)) return undefined;
   const ordered = process.env.DDA_PROMPT_CACHE === 'off' ? tools : stableToolDefinitions(tools);
@@ -82,12 +101,18 @@ const modelPlugin = (options) => cordisPlugin((ctx) => {
           provider,
           model: options.model,
           system: request.system,
-          messages: request.messages,
+          messages: encodeDeepSeekMessages(request.messages),
           ...(Array.isArray(request.tools) ? { tools: deepSeekToolDefinitions(request.tools) } : {}),
           ...(request.signal ? { signal: request.signal } : {})
         })) {
-          if (chunk && typeof chunk === 'object' && typeof chunk.name === 'string') {
-            yield { ...chunk, name: decodeToolName(chunk.name) };
+          if (chunk && typeof chunk === 'object') {
+            if (typeof chunk.name === 'string') {
+              yield { ...chunk, name: decodeToolName(chunk.name) };
+            } else if (chunk.block && typeof chunk.block === 'object' && typeof chunk.block.name === 'string') {
+              yield { ...chunk, block: { ...chunk.block, name: decodeToolName(chunk.block.name) } };
+            } else {
+              yield chunk;
+            }
           } else {
             yield chunk;
           }

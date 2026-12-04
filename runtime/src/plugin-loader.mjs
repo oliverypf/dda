@@ -7,6 +7,7 @@ import { KNOWN_PERMISSIONS, isPermissionCeiling, permissionsExceedingCeiling } f
 import { emptyPluginRevocations, pluginRevocationHit, readPluginRevocations } from './plugin-revocations.mjs';
 import { preferMappedPath } from './platform/workspace-path.mjs';
 import { isControlledRelease, resolveReleaseChannel } from './release-channel.mjs';
+import { validateWorkflow } from './role-workflows.mjs';
 
 const MAX_PLUGIN_BYTES = 2 * 1024 * 1024;
 const MODULE_EXTENSIONS = new Set(['.mjs', '.js', '.cjs']);
@@ -95,6 +96,7 @@ export const validatePluginManifest = (manifest) => {
     if (contribution.permissionCeiling !== undefined && !isPermissionCeiling(contribution.permissionCeiling)) {
       throw new Error('PLUGIN_PERMISSION_CEILING_INVALID');
     }
+    validateWorkflow(contribution);
   }
   // A declared ceiling is an upper bound, not a label: an OBSERVE manifest that
   // declares control-level permissions is rejected before it can be loaded.

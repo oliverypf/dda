@@ -2,23 +2,31 @@ import { nodeProcessIntent, normalizedNodeProcessRequest } from './process-inten
 import { isRelativeWorkspacePath, READONLY_FAST_PATH_TOOLS } from './readonly-fast-path.mjs';
 
 const workspaceReadTools = new Set([...READONLY_FAST_PATH_TOOLS, 'workspace.inspect_binary', 'kernel.workspace_inspect_binary']);
-const sourceReadTools = new Set(['workspace.read', 'workspace.focus', 'kernel.workspace_read', 'kernel.workspace_focus']);
+const sourceReadTools = new Set(['workspace.read', 'workspace.read_many', 'workspace.focus', 'kernel.workspace_read', 'kernel.workspace_focus']);
 const implementationSourcePath = /\.(?:c|cc|cpp|cxx|h|hh|hpp|m|mm|cjs|mjs|js|jsx|ts|tsx|ets|rs|py|go|java|kt|swift|cs|rb|php|sh)$/iu;
-const designReviewIntent = /(?:设计(?:上)?(?:检视|审查)|(?:检视|审查).{0,4}设计|架构审查|源码审查|代码审查|实现审查|design\s+review|architecture\s+review|source\s+review|code\s+review|implementation\s+review)/iu;
+const designReviewIntent = /(?:设计(?:上)?(?:检视|审查)|(?:检视|审查).{0,4}设计|架构审查|源码审查|代码审查|实现审查|最新架构|代码现状|架构核对|架构总览|是否.{0,8}最新.{0,4}架构|design\s+review|architecture\s+(?:review|audit)|source\s+review|code\s+review|implementation\s+review|(?:current|latest)\s+architecture)/iu;
 
 /**
- * A design/code review needs at least one host-observed implementation source
- * read. README and package metadata alone describe the project but cannot
- * establish how the implementation behaves.
+ * A design/code/architecture review needs at least one host-observed
+ * implementation source read. README and status docs describe intent or past
+ * milestones, not the live implementation.
  */
 export const sourceCoverageEvidence = ({ prompt = '', stepSummary = '', actions = [] } = {}) => {
   const required = designReviewIntent.test(`${prompt}\n${stepSummary}`);
-  const observedPaths = [...new Set((Array.isArray(actions) ? actions : [])
-    .filter(action => action?.state === 'SUCCEEDED' && action.invocationAttempted !== false
-      && action.effectApplied !== true && sourceReadTools.has(action.name)
-      && typeof action.path === 'string' && isRelativeWorkspacePath(action.path)
-      && implementationSourcePath.test(action.path))
-    .map(action => action.path.slice(0, 240)))].slice(-16);
+  const candidatePaths = [];
+  for (const action of (Array.isArray(actions) ? actions : [])) {
+    if (action?.state !== 'SUCCEEDED' || action.invocationAttempted === false
+      || action.effectApplied === true || !sourceReadTools.has(action.name)) continue;
+    if (typeof action.path === 'string') candidatePaths.push(action.path);
+    if (Array.isArray(action.paths)) {
+      for (const item of action.paths) {
+        if (typeof item === 'string') candidatePaths.push(item);
+      }
+    }
+  }
+  const observedPaths = [...new Set(candidatePaths
+    .filter(item => isRelativeWorkspacePath(item) && implementationSourcePath.test(item))
+    .map(item => item.slice(0, 240)))].slice(-16);
   return {
     required,
     complete: !required || observedPaths.length > 0,

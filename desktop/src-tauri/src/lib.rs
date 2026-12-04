@@ -3967,7 +3967,15 @@ fn is_ephemeral_default_workspace(path: &Path) -> bool {
     if normalized.starts_with("c:/windows") || normalized == "c:" {
         return true;
     }
-    if normalized.contains("/appdata/local/dda/")
+    if normalized.ends_with("/program files")
+        || normalized.contains("/program files/")
+        || normalized.ends_with("/program files (x86)")
+        || normalized.contains("/program files (x86)/")
+    {
+        return true;
+    }
+    if normalized.ends_with("/appdata/local/dda")
+        || normalized.contains("/appdata/local/dda/")
         || normalized.contains("/appdata/local/hmcodex")
         || normalized.contains("/appdata/roaming/hmcodex")
         || normalized.contains("/appdata/local/temp/")
@@ -5892,6 +5900,17 @@ mod tests {
         assert_eq!(cells.reason.as_deref(), Some("NODE_TOO_OLD"));
         assert_eq!(cells.source.as_deref(), Some("fresh-health"));
         assert_eq!(cells.sandbox_available, Some(false));
+    }
+
+    #[test]
+    fn ephemeral_default_workspace_excludes_install_dirs() {
+        assert!(is_ephemeral_default_workspace(Path::new(r"C:\Program Files")));
+        assert!(is_ephemeral_default_workspace(Path::new(r"C:\Program Files\dda")));
+        assert!(is_ephemeral_default_workspace(Path::new(r"C:\Program Files (x86)\dda")));
+        assert!(is_ephemeral_default_workspace(Path::new(r"D:\Program Files\dda\runtime")));
+        assert!(is_ephemeral_default_workspace(Path::new(r"C:\Users\Alice\AppData\Local\dda")));
+        assert!(is_ephemeral_default_workspace(Path::new(r"C:\Users\Alice\AppData\Local\dda\runtime")));
+        assert!(!is_ephemeral_default_workspace(Path::new(r"C:\Users\Alice\Projects\my-app")));
     }
 
     #[cfg(windows)]

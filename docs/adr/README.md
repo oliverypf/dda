@@ -44,9 +44,9 @@ ADR 记录长期、难以逆转或跨模块的设计选择。专项规范描述�
 | [0007](0007-windows-dream-maintenance-supervisor.md) | Windows 由 Tauri 托管独立 Dream daemon，动态活动任务计数 fail-closed |
 | [0021](0021-candidate-failed-egress.md) | 候选调用的出域审计不由选择结果决定；失败与取消同样记录有界完成事实，只保留 digest 与固定失败码 |
 | [0022](0022-prompt-cache-stable-prefix.md) | Provider prompt cache 使用稳定前缀和 usage accounting，作为 Windows Phase 4 的缓存治理基线 |
-| [0023](0023-linux-cli-client.md) | Linux 首期采用无界面 CLI，复用 Node/Cordis runtime，通过 Linux 平台适配层接入 |
-| [0024](0024-harness-facade-and-package-split.md) | 以 HarnessFacade 作为稳定入口，分步从单体 runtime 抽取 `packages/harness-core` 与 `packages/harness-model` |
-| [0026](0026-remove-read-only-execution-mode.md) | 新任务统一 CONTROLLED，废弃只读执行模式与渠道，保留观察权限和历史兼容 |
+| [0023](0023-linux-cli-client.md) | Linux 首期采用无界面 CLI，复用 Node/Cordis runtime，通过 Linux 平台适配层接入（默认 `READ_ONLY` 条款由 ADR-0026 取代） |
+| [0024](0024-harness-facade-and-package-split.md) | 以 HarnessFacade 作为稳定入口，分步从单体 runtime 抽取 `packages/harness-core` 与 `packages/harness-model`（默认 `READ_ONLY` 条款由 ADR-0026 取代；现状见 [MONOLITH_EXTRACTION_STATUS.md](../MONOLITH_EXTRACTION_STATUS.md)） |
+| [0026](0026-remove-read-only-execution-mode.md) | 新任务统一 CONTROLLED，废弃只读执行模式与渠道，保留观察权限和历史兼容（配套：[影响面清单](0026-impact-checklist.md)） |
 
 ## 拟议决策
 

@@ -3,10 +3,11 @@
 版本：v0.7（Jev Decision Plane 基线）
 状态：本文件与 [Jev Decision Plane 设计](JEV_DECISION_PLANE_DESIGN.md) 是当前权威设计契约；各平台落地进度不同，规范先行于实现。
 
-> **当前架构基线（必须遵守）**：所有需要在运行时作出的语义决策，都先收集有界证据，再交给 Jev Decision Plane 输出有限结果，最后经过不可覆盖的安全硬边界才允许执行。旧的 `LLM as a Verifier`、独立 `Candidate Judge`、独立语义 Verifier 角色和 OpenViking 不再是当前架构；相关历史文档仅保留为迁移/验收记录。
+> **当前架构基线（2026-12-04 更新）**：执行热路径已按 [Lean Harness v2](design/lean-agent-architecture-design.md) 收敛为「自适应单主循环 + 确定性三级安全门控（`ALLOW / ASK_USER / HARD_DENY`）+ 一次性 PolicyLease + 确定性验证」；旧的 `LLM as a Verifier`、独立 `Candidate Judge`、多轮 `AgentCouncil`、惩罚性 `Trust(X)/SafetyState` 与 OpenViking 已移除或移出热路径。保留的 Jev 有界决策能力仍受不可覆盖的安全硬边界约束。
 
-- Windows 桌面线已按阶段落地：Phase 1 只读闭环（channel `WINDOWS_PHASE1_READ_ONLY`）已发布，Phase 1.5 受控链路（`WINDOWS_PHASE1_5_CONTROLLED`）已过 G2 发布门，当前处于阶段二 W9 进行中。进度证据见 [Windows 阶段二进度记录](WINDOWS_PHASE2_PROGRESS.md)。
-- HarmonyOS 线仍是早期原型：`entry/src/main/ets` 下只有 `pages/Index.ets` 直接持有 `services/CodexSession.ets`，经 WebSocket JSON-RPC 直连 App Server，尚未落地本文描述的 Facade / read model 分层。
+- Windows 桌面线：已完成早期 Phase 1/1.5/2/3 与 Lean Harness v2 Phase 1–6 改造，并按 [ADR-0026](adr/0026-remove-read-only-execution-mode.md) 统一为 `CONTROLLED` 模式（`WINDOWS_PHASE1_READ_ONLY` 已作为历史归档标识停止发布）；当前处于 Phase 4 剩余收口阶段，参见 [阶段四实施计划](WINDOWS_PHASE4_IMPLEMENTATION_PLAN.md) 与 [单体抽取状态](MONOLITH_EXTRACTION_STATUS.md)。
+- Linux CLI 线：已在 `linux-cli/` 落地并接入 `@dda/harness-core`（`HarnessFacade`），参见 [LINUX_CLI_CONTRACT.md](LINUX_CLI_CONTRACT.md) 与 [ADR-0023](adr/0023-linux-cli-client.md)。
+- HarmonyOS 线：`entry/src/main/ets` 已扩展为 **25 个文件**（23 个 `.ets` + `acorn.js`/`.d.ts`）的本地工作台（含 `WorkbenchStore`、`LocalRoleOrchestrator`、`LocalWorkspace`、`LocalRunJournal`、`ModelCatalog`、`LocalCommandExecutor`、`LocalSkills`、`ChatCompletionStream`、`ResponsesStream` 等），同时 `pages/Index.ets` 仍保留历史 `CodexSession` / WebSocket 传输，尚未切换至共享 `@dda/harness-core` `HarnessFacade` / `HarnessReadModel` 契约。
 - Gateway 尚未实现：`gateway/` 目前只有说明文档，远程模式仍是可选 Adapter 的设计目标，不是可用能力。
 
 本文件是架构总览。实现级权威契约从 [长期设计规范索引](LONG_TERM_DESIGN_INDEX.md) 进入；协议、状态、安全或数据细节发生冲突时，以专项规范为准。

@@ -1,9 +1,11 @@
 # dda 精简强能力架构改造设计文档（Lean Harness v2）
 
-状态：**IMPLEMENTED（Phase 1–6 全部落地验证通过）**  
-日期：2026-12-02  
+状态：**IMPLEMENTED（Phase 1–6 主体落地；部分历史治理模块与原生沙箱残留见下方现状标注）**  
+日期：2026-12-02（现状核对同步：2026-12-04，基线 `7d39536`）  
 前置复盘：[architecture-lessons-learned.md](architecture-lessons-learned.md)  
 关联规范：[SECURITY_MODEL.md](../SECURITY_MODEL.md)、[PROTOCOL_SPEC.md](../PROTOCOL_SPEC.md)、[MONOLITH_EXTRACTION_STATUS.md](../MONOLITH_EXTRACTION_STATUS.md)
+
+> **现状同步备注（2026-12-04）**：本文 §1–§4 保留改造前的原始方案表述（当时 `runtime/src/index.mjs` 为 10,096 行单体）。截至 `7d39536`，`runtime/src/index.mjs` 已进一步收缩为 **54 行**薄入口并拆出 `runtime/src/host/` 下 **12 个模块**；§3.1 计划清理清单中，过拟合/惩罚性状态机/Council/拓扑模块已完成物理删除，但 `evolution-*`、`bayesian-assessment.mjs`、`decision-trace.mjs`、`decision-evaluation.mjs` 及精简后的 `repair-retest.mjs` **仍保留并被导入**；Phase 6 已删除 JS 常驻内核与 Code Cells 模块，但 `runtime/native/kernel-sandbox/` 与 `runtime/src/platform/paths.mjs` 的 journal 路径辅助函数仍待后续清理。
 
 ---
 
@@ -90,14 +92,14 @@ flowchart TD
 
 为彻底消除技术债，对 `runtime/src/` 存量模块制定明确的**保留 / 简化重构 / 物理下线**处置表：
 
-### 3.1 计划物理下线模块（Phase 4 清理目标，合计可削减约 310 KB 代码）
+### 3.1 物理下线清单与实测落地状态（截至 2026-12-04）
 
-| 类别 | 待下线文件 | 当前大小 | 处置方式与替代方案 |
-|---|---|---:|---|
-| **评测题过拟合补丁** | `runtime/src/repair-async-queue.mjs`<br>`runtime/src/repair-preservation.mjs`<br>`runtime/src/repair-retest.mjs`<br>`runtime/src/repair-candidate-workspace.mjs`<br>`runtime/src/repair-record-preservation.mjs`<br>`runtime/src/repair-task-acceptance.mjs` | ~95 KB | **彻底移除**；从 `task-runner.mjs` 删除 `RepairRetest` 与 `checkRepairCandidate` 钩子，恢复干净通用的 `file.patch / file.write → test.execute` 闭环。 |
-| **惩罚性信任与安全光谱** | `runtime/src/trust-x.mjs`<br>`runtime/src/trust-deepen.mjs`<br>`runtime/src/safety-state.mjs`<br>`runtime/src/safety-spectrum-gate.mjs`<br>`runtime/src/safety-policy.mjs`<br>`runtime/src/safety-incident.mjs`<br>`runtime/src/safety-profile-gate.mjs`<br>`runtime/src/capability-path.mjs` | ~92 KB | **彻底移除热路径调用并归档/删除**；安全门控统一收敛至 `controlled-tools.mjs#assessRequestRisk` + `runtime-safety-monitor.mjs`。 |
-| **治理剧场与功劳账本** | `runtime/src/credit-blame-ledger.mjs`<br>`runtime/src/evolution-control.mjs`<br>`runtime/src/evolution-evaluator.mjs`<br>`runtime/src/plugins/evolution-registry.mjs`<br>`runtime/src/bayesian-assessment.mjs`<br>`runtime/src/decision-trace.mjs`<br>`runtime/src/decision-evaluation.mjs` | ~113 KB | **下线**；ReadModel 中如有历史契约字段需要兼容，仅保留 10 行静态空摘要常量（`proposalCount: 0`），不再逐工具写伪造选项树。 |
-| **重型多角色审议与拓扑** | `runtime/src/agent-council.mjs`<br>`runtime/src/candidate-fanout.mjs`<br>`runtime/src/candidate-draft-stage.mjs`<br>`runtime/src/execution-topology.mjs`<br>`runtime/src/initial-topology-selection.mjs` | ~68 KB | **下线**；统一由单主循环与可选轻量步骤列表承接。 |
+| 类别 | 目标文件 | 当前实测状态 | 处置方式与替代方案 |
+|---|---|---|---|
+| **评测题过拟合补丁** | `repair-async-queue.mjs`、`repair-preservation.mjs`、`repair-candidate-workspace.mjs`、`repair-record-preservation.mjs`、`repair-task-acceptance.mjs`<br>`repair-retest.mjs`（~9.4 KB） | 前 5 个 **已物理删除**；`repair-retest.mjs` **已精简保留**（仍被 `plugins/task-runner.mjs` 导入） | 通用 `file.patch / file.write → test.execute` 闭环为主，仅保留轻量 `repair-retest.mjs` 辅助。 |
+| **惩罚性信任与安全光谱** | `trust-x.mjs`、`trust-deepen.mjs`、`safety-state.mjs`、`safety-spectrum-gate.mjs`、`safety-policy.mjs`、`safety-incident.mjs`、`safety-profile-gate.mjs`、`capability-path.mjs` | **全部已物理删除** | 安全门控收敛至 `host/deterministic-gate.mjs` + `controlled-tools.mjs#assessRequestRisk` + `runtime-safety-monitor.mjs`。 |
+| **治理剧场与功劳账本** | `credit-blame-ledger.mjs`<br>`evolution-control.mjs`、`evolution-evaluator.mjs`、`plugins/evolution-registry.mjs`、`bayesian-assessment.mjs`、`decision-trace.mjs`、`decision-evaluation.mjs` | 仅 `credit-blame-ledger.mjs` **已物理删除**；其余 6 个 **仍活跃并被 `host/*` 导入（未删除）** | 待后续确认是否继续兼容 CLI/ReadModel 命令或彻底下线并用静态默认值替换。 |
+| **重型多角色审议与拓扑** | `agent-council.mjs`、`candidate-fanout.mjs`、`candidate-draft-stage.mjs`、`execution-topology.mjs`、`initial-topology-selection.mjs`（另含 `plan-step-coordinator.mjs`、`rule-router.mjs`） | **全部已物理删除** | 统一由单主循环与可选轻量步骤列表承接。 |
 
 > **兼容要求**：删除上述模块前，须先清理对应绑定在旧治理指标上的专属单测（如 `trust-*.test.mjs`、`safety-spectrum.test.mjs`、`repair-*.test.mjs`），并核对 `contracts/v1/harness-read-model.schema.json` 中的必填投影字段，用轻量默认值填充以保证桌面端 Schema 校验 100% 兼容。
 
@@ -142,8 +144,8 @@ runtime/src/
 | **Phase 2：轻量编排与 Worktree 优化** | 桌面端默认走单步只读直通、跳过 Council 与单代理预规划；确定性主机验收直通（`DETERMINISTIC_HOST_VERIFIED`）；只读与主仓 Git 任务免建隔离 Worktree | **已完成** | 只读排障与 Git 提交 0 预规划等待、0 Worktree 额外拷贝；并发双写任务仍正常隔离 |
 | **Phase 3：审批收口、记忆净化与 UI 去黑话** | 副作用/网络 `REQUEST_EVIDENCE` 统一转为宿主审批卡；屏蔽运行时错误码墓志铭进入记忆与上下文；精简 UI 验收展示 | **已完成** | `architecture-three-phases`、`experience-*`、桌面端 35 套共 322 项 Vitest 测试与 Vite 构建全部通过 |
 | **Phase 4：代码库物理瘦身** | 物理删除 15 个评测过拟合补丁与惩罚性状态机模块（`repair-async-queue`、`repair-preservation`、`repair-record-preservation`、`repair-candidate-workspace`、`repair-task-acceptance`、`trust-x`、`trust-deepen`、`safety-state`、`safety-spectrum-gate`、`safety-policy`、`safety-incident`、`safety-profile-gate`、`capability-path`、`credit-blame-ledger`、`candidate-draft-stage`）及 16 个过时单测；将 `repair-retest.mjs` 从 45 KB 精简至 5 KB，清理 `task-runner.mjs` 候选工作区探针与 `HOST_PROGRESS_CHECKPOINT` 插话 | **已完成** | 核心安全、工具循环、断言回溯及桌面端 322 项契约测试 100% 通过 |
-| **Phase 5：单体模块拆分与工具增强** | 将万行 `runtime/src/index.mjs` 收缩为 **162 行**薄入口，拆出 `host/cli-args-and-commands.mjs`、`host/session-environment.mjs`、`host/deterministic-gate.mjs`、`host/task-orchestrator.mjs` 与 `host/read-model-projector.mjs`；新增 `workspace.read_many` 批量读取工具并接入热路径免检白名单 | **已完成** | `runtime/src/index.mjs` = 162 行（< 250 行）；运行时与桌面端全套契约及构建测试全部通过 |
-| **Phase 6：下线 Prime 式常驻内核与伪沙箱层** | 物理删除 17 个 Prime 仿制内核/Code Cells/伪沙箱源码模块（`resident-kernel`、`cell-host`、`cell-worker*`、`effects`、`effect-journal`、`sandbox`、`kernel-tools` 等，~183 KB）与 16 个过时测试；仅保留宿主 `approval-session.mjs` 与 `clarification-session.mjs`；桌面端 Rust 停止注入 `DDA_RESIDENT_KERNEL` 并移除设置页实验性 Cell 开关 | **已完成** | 运行时 121 项核心/安全回归测试、桌面端 322 项 Vitest 与 Vite 生产构建 100% 通过 |
+| **Phase 5：单体模块拆分与工具增强** | 将万行 `runtime/src/index.mjs` 先收缩为 162 行，随后（`7d39536`）进一步拆至 **54 行**薄入口，拆出 `host/` 下 12 个模块（含 `command-dispatcher.mjs`、`query-worker.mjs`、`task-workspace-wiring.mjs`、`task-runner-hooks.mjs`、`task-context-finalizer.mjs`、`task-decision-recorder.mjs`、`task-git-audit.mjs` 等），并让 `HarnessFacade` 对非任务命令支持 `in-process` 调用；新增 `workspace.read_many` 批量读取工具 | **已完成（`task-orchestrator` / `read-model-projector` 仍较大，待续拆）** | `runtime/src/index.mjs` = 54 行（< 250 行）；`task-orchestrator.mjs` 当前约 3,577 行、`read-model-projector.mjs` 约 2,102 行 |
+| **Phase 6：下线 Prime 式常驻内核与伪沙箱层** | 物理删除 `runtime/src/kernel/` 下 17 个 Prime 仿制内核/Code Cells/伪沙箱 JS 模块（`resident-kernel`、`cell-host`、`cell-worker*`、`effects`、`effect-journal`、`sandbox`、`kernel-tools` 等）与过时测试；仅保留宿主 `approval-session.mjs` 与 `clarification-session.mjs`；桌面端 Rust 停止注入 `DDA_RESIDENT_KERNEL` 并移除设置页实验性 Cell 开关 | **JS 主体已完成（原生目录与路径残留待清）** | 运行时核心/安全回归与桌面端测试通过；注：`runtime/native/kernel-sandbox/` 与 `runtime/src/platform/paths.mjs` 中的 `kernel-effect-journal.json` 路径函数尚未移除 |
 
 ---
 

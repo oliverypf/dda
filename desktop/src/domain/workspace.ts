@@ -139,8 +139,8 @@ const EPHEMERAL_PROJECT_PATTERNS: readonly RegExp[] = [
   /(?:^|\/)(?:target(?:-[a-z0-9_-]+)?|cargo-target)(?:\/|$)/i,
   // Staged desktop build & runtime data directories under AppData (`desktop-builds`, `hmCodex`, Temp)
   /\/appdata\/(?:local|roaming)\/(?:dda|hmcodex|temp|programs\/dda)(?:\/|$)/i,
-  // Windows OS system directories (`C:\Windows`, `C:\Windows\System32`)
-  /^[a-z]:\/windows(?:\/|$)/i,
+  // Windows OS system and per-machine install directories (`C:\Windows`, `C:\Program Files`)
+  /^[a-z]:\/(?:windows|program files(?: \(x86\))?)(?:\/|$)/i,
   // Node / package dependency internals
   /(?:^|\/)node_modules(?:\/|$)/i,
   // Sub-module / Tauri crate subdirectories inside a checkout when mistakenly launched directly (`.../desktop`, `.../desktop/src-tauri`)

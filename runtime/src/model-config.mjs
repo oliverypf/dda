@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { normalizeCustomInstructions } from './custom-instructions.mjs';
 import { normalizeContinuousVerifierConfig } from './continuous-verifier.mjs';
+import { roleWorkflowRefs } from './role-workflows.mjs';
 import { createPlatformPaths } from './platform/paths.mjs';
 import { validateProviderModelCatalogs } from './provider-model-catalog.mjs';
 import { validateModelContextLimits } from './model-context-limits.mjs';
@@ -224,7 +225,7 @@ const validateRoleBindings = (input) => {
     }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`MODEL_CONFIG_INVALID_FIELD:roleBindings.${role}`);
     for (const key of Object.keys(raw)) if (!ROLE_BINDING_KEYS.has(key)) throw new Error(`MODEL_CONFIG_UNKNOWN_FIELD:roleBindings.${role}.${key}`);
-    const workflowRefs = {};
+    const workflowRefs = roleWorkflowRefs(raw, role);
     if (Object.keys(workflowRefs).length && Object.keys(raw).every(key => key in workflowRefs)) {
       result[role] = workflowRefs;
       continue;

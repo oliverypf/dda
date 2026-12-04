@@ -1,6 +1,7 @@
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PluginRegistry, pluginManifest } from '../plugins/registry.mjs';
+import { architectureGroundingPluginManifest, presentationPluginManifest } from '../role-workflows.mjs';
 import { executorDescriptor } from '../platform/platform-identity.mjs';
 import { resolveStoreFile } from '../platform/paths.mjs';
 import { assertReleaseHarnessStore, isControlledRelease, resolveReleaseChannel } from '../release-channel.mjs';
@@ -94,6 +95,13 @@ export const boundedToolCommandFields = (source) => {
   }
   if (typeof source?.cwd === 'string' && source.cwd) fields.cwd = source.cwd.slice(0, 300);
   if (typeof source?.path === 'string' && source.path) fields.path = source.path.slice(0, 512);
+  if (Array.isArray(source?.paths)) {
+    const cappedPaths = source.paths
+      .filter((item) => typeof item === 'string' && item.trim())
+      .slice(0, 10)
+      .map((item) => item.slice(0, 512));
+    if (cappedPaths.length) fields.paths = cappedPaths;
+  }
   return fields;
 };
 
@@ -219,9 +227,22 @@ export const manifests = () => {
   registry.register(pluginManifest('model-openai-compatible', 'OpenAI Compatible Model Provider', 'model-provider', ['model.invoke.stream'], ['network.connect.host']));
   registry.register(pluginManifest('tool-registry', 'Provider-neutral Tool Registry', 'tooling', ['tool.list', 'tool.invoke.readonly', 'tool.invoke.controlled'], ['workspace.read.metadata', 'workspace.read.content', 'executor.invoke.controlled']));
   const executor = executorDescriptor();
-  registry.register(pluginManifest(executor.pluginId, executor.title, 'executor', ['executor.invoke.controlled'], ['filesystem.write.workspace', 'process.spawn.restricted']));
+  const nativeExecutor = pluginManifest(executor.pluginId, executor.title, 'executor', ['executor.invoke.controlled'], ['filesystem.write.workspace', 'process.spawn.restricted']);
+  nativeExecutor.contributions[0].workflow = {
+    roles: ['executor'],
+    instructions: 'Use the bound platform executor through the host tools for commands, writes and tests.',
+    tools: ['workspace.list', 'workspace.read', 'workspace.read_many', 'workspace.grep', 'workspace.find', 'workspace.inspect_binary', 'workspace.focus', 'workspace.git_log', 'workspace.repo_overview', 'shell.execute', 'file.write', 'file.patch', 'file.diff', 'presentation.inspect_style', 'presentation.build', 'test.execute', 'user.clarify']
+  };
+  registry.register(nativeExecutor);
   registry.register(pluginManifest('executor-tools', 'Controlled Executor Tools', 'tooling', ['tool.invoke.controlled'], ['executor.invoke.controlled']));
-  registry.register(pluginManifest('task-runner', 'Cordis Task Runner', 'agent', ['task.run.readonly', 'task.run.controlled'], ['workspace.read.snapshot', 'tool.invoke.readonly', 'tool.invoke.controlled']));
+  registry.register(presentationPluginManifest());
+  registry.register(architectureGroundingPluginManifest());
+  const executorAgent = pluginManifest('task-runner', 'Cordis Task Runner', 'agent', ['task.run.readonly', 'task.run.controlled'], ['workspace.read.snapshot', 'tool.invoke.readonly', 'tool.invoke.controlled']);
+  executorAgent.contributions[0].workflow = {
+    roles: ['executor'],
+    instructions: 'Inspect the workspace, carry out the validated step, and cite the observations from the tools actually used.'
+  };
+  registry.register(executorAgent);
   registry.register(pluginManifest('task-run-coordinator', 'Task Run Coordinator', 'agent', ['task.state.transition'], ['trajectory.write']));
   registry.register(pluginManifest('rule-verifier', 'Deterministic Rule Verifier', 'verifier', ['verify.task.rules'], ['workspace.read.snapshot', 'trajectory.read.redacted']));
   registry.register(pluginManifest('thread-store', 'Local Thread Store', 'workspace', ['thread.list', 'thread.resume', 'thread.fork'], ['thread.read', 'thread.write']));

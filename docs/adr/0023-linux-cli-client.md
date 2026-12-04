@@ -1,6 +1,6 @@
 # ADR-0023: Linux 采用无界面 CLI 客户端
 
-- Status: Accepted
+- Status: Accepted（部分条款已演进：默认 `READ_ONLY` 条款由 [ADR-0026](0026-remove-read-only-execution-mode.md) 取代，现统一为 `CONTROLLED` + `prompt`/`jsonl`/`deny` 审批通道；`linux-cli/` 已实现）
 - Date: 2026-09-29
 - Deciders: dda architecture
 - Related: [ADR-0006](0006-multi-platform-clients.md), [Linux CLI 实施计划](../LINUX_CLI_IMPLEMENTATION_PLAN.md)

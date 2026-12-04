@@ -60,12 +60,22 @@ export const formatAdvisoryNotes = (checks) => {
   return lines.length ? `**未经核对的内容**\n${lines.join('\n')}` : '';
 };
 
-export const settleStepVerification = ({ verification, failedDeliverable, deliveryGap,
+export const settleStepVerification = ({ verification, failedDeliverable, deliverableRepairContinuation = false, deliveryGap,
   buildTestFailure, buildTestRepairContinuation, buildTestFailureCodes,
   missingExternalEvidence, externalEvidence, workspaceReadVerified, sourceCoverage,
   semanticStatus, behaviorReason, behaviorDecision, stopForBehaviorConflict,
   providerFailure, behaviorEvidenceRefs, readOnlyStep = false }) => {
   if (failedDeliverable) {
+    if (deliverableRepairContinuation) {
+      return {
+        ...verification,
+        status: 'CONTINUE',
+        stopRecovery: false,
+        nextAction: 'CONTINUE_EXECUTION',
+        summary: `首次未检测到可核对的交付文件（${failedDeliverable.message}）。主机将提醒模型直接调用写入/生成工具产出文件。`,
+        failureCodes: ['DELIVERABLE_UNVERIFIED']
+      };
+    }
     return { ...verification, status: 'FAIL', nextAction: 'REPAIR_DELIVERABLE',
       summary: failedDeliverable.message, failureCodes: ['DELIVERABLE_UNVERIFIED'] };
   }

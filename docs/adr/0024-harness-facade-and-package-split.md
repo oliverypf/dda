@@ -1,6 +1,6 @@
 # ADR-0024: 以 HarnessFacade 作为稳定入口，分步从单体 runtime 抽取共享包
 
-- Status: Accepted
+- Status: Accepted（部分条款已演进：默认 `READ_ONLY` 条款由 [ADR-0026](0026-remove-read-only-execution-mode.md) 取代为 `CONTROLLED`；单体拆分与 `in-process` Facade 进展见 [MONOLITH_EXTRACTION_STATUS.md](../MONOLITH_EXTRACTION_STATUS.md)）
 - Date: 2026-10-11
 - Deciders: dda architecture
 - Related: [ADR-0001](0001-ports-and-adapters.md), [ADR-0006](0006-multi-platform-clients.md), [ADR-0023](0023-linux-cli-client.md), [多平台架构基线](../MULTI_PLATFORM_ARCHITECTURE.md), [单体抽取状态](../MONOLITH_EXTRACTION_STATUS.md)

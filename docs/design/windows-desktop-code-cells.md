@@ -1,5 +1,8 @@
 # dda：Windows 桌面端（windows-desktop）代码 cell 设计
 
+> **状态：已移除 / 仅历史存档（2026-12-04）**  
+> 本稿描述的 Windows 桌面端 Code Cells 与 `DDA_RESIDENT_KERNEL` 注入链路已在 [Lean Harness v2 Phase 6](lean-agent-architecture-design.md) 物理下线并移除对应设置开关。正文保留为历史冻结记录，不作为当前实现依据。
+
 Status: **FROZEN (Grok GO)** — 开干 done; [#24](https://github.com/oliverypf/dda/pull/24) squash-merged to master as `2b97122` (2026-10-13). Decisions: **不捆绑** Node 24 (PATH/`resource_dir` fallback); SessionKeep wired in that PR. Pre-release Windows real-machine tests still pending (see §13).
 Base: master `be06324`（#21 Phase-2b、#23 windows-cli 无沙箱 cell、#22 tool card 只认 toolName）。
 前置文档: `docs/design/windows-cli-unsandboxed-cells.md`（CLI 版）。本稿是它的增补；CLI 稿同步修订见该稿 Amendment（desktop recheck #1 + #2 + #3）：desktop arm **先于** `CODE_CELLS_DISABLED`（仅 `win32 × windows-desktop`；其它 OS 上的 `windows-desktop` 仍走通用路径）、`sessionKeep` 定义与双次 `codeCellsAvailability` 传参、resident desktop attach **改写**既有断言、journal 默认路径与遗留迁移、Job Object 仅回收例外、READY `sandbox:'none'`、tool 文案独立分支、unset `DDA_PLATFORM` 不进 desktop arm。

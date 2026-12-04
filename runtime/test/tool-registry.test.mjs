@@ -140,14 +140,22 @@ test('includes actual value and schema bounds in minimum/maximum errors', async 
   const workspace = {
     async list(path) { return { path, entries: [] }; },
     async read(path, maxChars) { return { path, maxChars, content: 'ok' }; },
-    async grep(input) { return { matches: [input.query] }; }
+    async grep(input) { return { matches: [input.query], contextLines: input.contextLines }; }
   };
   const registry = createReadonlyToolRegistry(workspace);
+  assert.deepEqual(
+    await registry.invoke('workspace.grep', { query: 'foo', contextLines: 6 }),
+    { matches: ['foo'], contextLines: 6 }
+  );
+  assert.deepEqual(
+    await registry.invoke('workspace.grep', { query: 'foo', contextLines: 20 }),
+    { matches: ['foo'], contextLines: 20 }
+  );
   await assert.rejects(
-    registry.invoke('workspace.grep', { query: 'foo', contextLines: 10 }),
+    registry.invoke('workspace.grep', { query: 'foo', contextLines: 25 }),
     (error) => {
       assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
-      assert.match(error.message, /input\.contextLines \(10\) is above maximum \(5\)/);
+      assert.match(error.message, /input\.contextLines \(25\) is above maximum \(20\)/);
       return true;
     }
   );
@@ -156,6 +164,129 @@ test('includes actual value and schema bounds in minimum/maximum errors', async 
     (error) => {
       assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
       assert.match(error.message, /input\.contextLines \(-1\) is below minimum \(0\)/);
+      return true;
+    }
+  );
+});
+
+test('includes matching-branch detail in anyOf/oneOf/allOf and allowed list in enum errors without leaking raw input', async () => {
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'union',
+    description: 'Validates anyOf and enum diagnostics.',
+    inputSchema: {
+      type: 'object',
+      required: ['item'],
+      additionalProperties: false,
+      properties: {
+        item: {
+          anyOf: [
+            { type: 'string', maxLength: 8 },
+            {
+              type: 'object',
+              required: ['label'],
+              additionalProperties: false,
+              properties: {
+                label: { type: 'string', maxLength: 16 },
+                tone: { type: 'string', enum: ['accent', 'emerald'] }
+              }
+            }
+          ]
+        }
+      }
+    },
+    handler: (input) => input
+  });
+
+  await assert.rejects(
+    registry.invoke('union', { item: { label: 'secret-value', extraField: 'secret-extra' } }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.item does not satisfy anyOf \(input\.item\.extraField is not allowed\)/);
+      assert.doesNotMatch(error.message, /secret/);
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    registry.invoke('union', { item: { label: 'ok', tone: 'secret-color' } }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.item does not satisfy anyOf \(input\.item\.tone is not an allowed value \(allowed: accent, emerald\)\)/);
+      assert.doesNotMatch(error.message, /secret/);
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    registry.invoke('union', { item: 'too-long-secret-string' }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.item does not satisfy anyOf \(input\.item is longer than 8\)/);
+      assert.doesNotMatch(error.message, /secret/);
+      return true;
+    }
+  );
+});
+
+test('includes actual count and schema bounds in minItems/maxItems and minProperties/maxProperties errors', async () => {
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'bounded',
+    description: 'Validates array and object size bounds.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        items: { type: 'array', minItems: 2, maxItems: 3, items: { type: 'string' } },
+        meta: {
+          type: 'object',
+          minProperties: 1,
+          maxProperties: 2,
+          additionalProperties: false,
+          properties: {
+            a: { type: 'string' },
+            b: { type: 'string' },
+            c: { type: 'string' }
+          }
+        }
+      }
+    },
+    handler: (input) => input
+  });
+
+  await assert.rejects(
+    registry.invoke('bounded', { items: ['secret-one'] }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.items has too few items \(1, min 2\)/);
+      assert.doesNotMatch(error.message, /secret/);
+      return true;
+    }
+  );
+  await assert.rejects(
+    registry.invoke('bounded', { items: ['a', 'b', 'c', 'secret-d'] }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.items has too many items \(4, max 3\)/);
+      assert.doesNotMatch(error.message, /secret/);
+      return true;
+    }
+  );
+  await assert.rejects(
+    registry.invoke('bounded', { meta: {} }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.meta has too few properties \(0, min 1\)/);
+      return true;
+    }
+  );
+  await assert.rejects(
+    registry.invoke('bounded', { meta: { a: '1', b: '2', c: 'secret-3' } }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.meta has too many properties \(3, max 2\)/);
+      assert.doesNotMatch(error.message, /secret/);
       return true;
     }
   );

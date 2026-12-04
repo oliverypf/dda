@@ -1,5 +1,8 @@
 # Resident kernel Phase-2b: crash journal + OS sandbox + code cells
 
+> **状态：已移除 / 仅历史存档（2026-12-04）**  
+> 本稿描述的 JS 常驻内核 / Code Cells / journal 运行时模块已在 [Lean Harness v2 Phase 6](design/lean-agent-architecture-design.md) 物理下线（仓库内仅存 `runtime/native/kernel-sandbox/` 与 `runtime/src/platform/paths.mjs` 路径辅助残留）。正文保留为历史记录，不作为当前实现依据。
+
 Status: implemented, **default OFF**. Linux CLI = OS-sandboxed cells; Windows
 `windows-cli` = optional unsandboxed cells (Prime-aligned follow-on). Frozen
 design: [`dda-prime-phase2b-design.md`](../../dda-prime-phase2b-design.md)

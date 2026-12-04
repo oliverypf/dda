@@ -46,7 +46,7 @@ CREATED
   → ALLOCATING_CONTEXTS
   → PLANNING
   → SAFETY_EVALUATING
-      ├─ 无副作用/只读 → EXECUTING 或 VERIFYING
+      ├─ 无副作用/观察（OBSERVE） → EXECUTING 或 VERIFYING
       ├─ 需要确认       → WAITING_APPROVAL → SAFETY_EVALUATING
       ├─ 需要诊断       → DIAGNOSING → PLANNING
       └─ 拒绝/隔离      → FAILED 或 QUARANTINED
@@ -59,7 +59,7 @@ CREATED
       └─ 安全事件       → QUARANTINED
 ```
 
-只读 Phase 1 仍可使用 `EXECUTING` 表示 WorkspacePort 搜索/读取等无副作用操作，但 `ActionIntent.actionClass` 必须为 `READ_ONLY`，且不会签发副作用 lease。
+观察类操作仍可使用 `EXECUTING` 表示 WorkspacePort 搜索/读取等无副作用操作，但 `ActionIntent.actionClass` 必须为 `OBSERVE`（历史事件中的 `READ_ONLY` 按 `OBSERVE` 兼容读取，详见 [ADR-0026](adr/0026-remove-read-only-execution-mode.md) 与 [SECURITY_MODEL.md](SECURITY_MODEL.md)），且不会签发副作用 lease。
 
 ### 2.2 迁移表
 
@@ -225,7 +225,7 @@ Pause 是可恢复控制：停止创建新 operation，取消/中断活动模型
 4. 所有未消费 lease 先撤销，所有未决 Approval 标记待重新确认；
 5. 查询 Adapter operation/thread 状态；无法证明结果时标记 unknown；
 6. RecoveryVerifier 比较 workspace snapshot、diff、测试和远端 item；
-7. 仅恢复只读操作或重新进入 `PLANNING/SAFETY_EVALUATING`，永不直接恢复副作用执行。
+7. 仅恢复观察（`OBSERVE`）操作或重新进入 `PLANNING/SAFETY_EVALUATING`，永不直接恢复副作用执行。
 
 断线时 UI 可以继续查看本地时间线和取消 run。重新连接后使用 capability snapshot 和事件游标补齐；没有可靠游标时读取 thread/turn 最终状态并生成 reconciliation 事件。
 

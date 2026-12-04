@@ -1,5 +1,6 @@
 import { resolveReleaseChannel } from '../release-channel.mjs';
 import { runHistoryCommand } from '../history-cli.mjs';
+import { runPresentationCommand } from '../presentation-tools.mjs';
 import { runSupervisionCommand } from '../task-supervision.mjs';
 import {
   currentArgs,
@@ -65,6 +66,7 @@ export const isInProcessSafeCommand = (cmd) => IN_PROCESS_SAFE_COMMANDS.has(Stri
 
 async function executeHostCommand(cmd) {
   if (cmd === 'supervise') return runSupervisionCommand();
+  if (cmd === 'presentation') return runPresentationCommand();
   if (cmd === 'task') {
     const { runTask } = await import('./task-orchestrator.mjs');
     return runTask();

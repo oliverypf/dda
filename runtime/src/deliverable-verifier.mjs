@@ -5,15 +5,16 @@ import { sanitizeOutput } from './runtime-safety-monitor.mjs';
 import { crc32 } from 'node:zlib';
 import { SaxesParser } from 'saxes';
 import { fromBufferPromise } from 'yauzl';
-import { MAX_PPTX_BYTES, readPptxMetadata } from './decision/pptx-metadata.mjs';
+import { MAX_PPTX_BYTES, readPptxMetadataFromFileHandle } from './decision/pptx-metadata.mjs';
 import { RECOVERY_LINEAGE_RUN_LIMIT } from './side-effect-step-reconcile.mjs';
 
-const makeOutput = /\b(?:create|generate|produce|export|save|write|deliver|convert)\b|转换为|转换成|转成|转为|生成|创建|新建|制作|编写(?=(?:一个|一份|个)?\s*(?:生成|导出)脚本)|写入|写出|导出|保存为|另存为|交付|(?:做|写)一?(?:份|个)/giu;
+const makeOutput = /\b(?:create|generate|produce|export|save|write|deliver|convert)\b|\b(?:make|build|draft|prepare)(?=\s+(?:a|an|the|my|our|one|\d+)?\s*(?:pptx?|powerpoint|presentations?|(?:slide\s+)?decks?|slides)\b)|转换为|转换成|转成|转为|整理成|做成|写成|汇总成|改写成|重做成|生成|创建|新建|制作|编写(?=(?:一个|一份|个)?\s*(?:生成|导出)脚本)|写入|写出|导出|输出|产出|保存为|另存为|交付|(?:做|写|出|整|画)一?(?:份|个|版|套)|(?:做|写|出|画)(?=\s*(?:pptx?|powerpoint|演示文稿|幻灯片|胶片|PPTX?))/giu;
+const prefixPresentationStyleCue = /(?:pptx?|powerpoint|演示文稿|幻灯片|胶片)\s*(?:风格|样式|模板|母版)/iu;
 const inputCue = /(?:\b(?:from|based on|using|by reading|read|inspect|about|explaining|summarizing|without changing)\b|基于|根据|参照|读取|使用(?!的)|不要修改|不改动|(?:已有|现有|既有)(?:的)?\s*(?:生成|导出|构建)?脚本|(?:运行|执行|调用)\s*(?:生成|导出|构建)脚本)/iu;
 const destinationCue = /(?:\b(?:as|into|named|called|save to|output to)\b|另存为|保存到|保存为|输出到|命名为|文件名为)/giu;
 const names = /[`“"']([^`”"'<>|\r\n]+?\.[a-z][a-z0-9]{0,11})[`”"']|((?:[a-z]:[\\/]|[\\/]{1,2})?(?:[\p{L}\p{N}_.@+-]+[\\/])*[\p{L}\p{N}_.@+-]+\.[a-z][a-z0-9]{0,11})(?![\p{Script=Latin}\d_])/giu;
 const documentationRequest = /(?:\b(?:how (?:do|to|can)|explain|instructions? (?:on|for)|do not|don't|without|never)\b|如何|怎样|怎么|请勿|不要|不用|无需|不必|示例命令|命令示例)/iu;
-const presentationKind = /(?:\b(?:pptx?|slide decks?|slides|powerpoint|presentations?)\b|演示文稿|幻灯片|PPTX?)/iu;
+const presentationKind = /(?:\b(?:pptx?|slide decks?|slides|powerpoint|presentations?)\b|演示文稿|幻灯片|胶片|PPTX?)/iu;
 const numberToken = '(\\d+|[一二两三四五六七八九十百]+)';
 
 function quantity(token) {
@@ -101,7 +102,9 @@ export function requestedDeliverables(prompt) {
       activeDecks = named.filter(path => extname(path).toLowerCase() === '.pptx');
       const object = tail.split(inputCue, 1)[0].replace(names, ' ');
       const formatNames = new Set();
-      if (presentationKind.test(object) || (/\bdeck\b/iu.test(object) && /\bslides?\b/iu.test(tail))) formatNames.add('pptx');
+      if (presentationKind.test(object)
+        || (/\bdeck\b/iu.test(object) && /\bslides?\b/iu.test(tail))
+        || (named.length === 0 && prefixPresentationStyleCue.test(prefix))) formatNames.add('pptx');
       for (const token of object.matchAll(/\b(json|csv|tsv|txt|md|pdf|docx|xlsx|excel|word)\b/giu)) {
         const term = token[1].toLowerCase();
         const after = object.slice(token.index + term.length);
@@ -113,7 +116,7 @@ export function requestedDeliverables(prompt) {
         formatNames.add(term === 'excel' ? 'xlsx' : term === 'word' ? 'docx' : term);
       }
       for (const format of formatNames) {
-        const noun = format === 'pptx' ? '(?:pptx?|presentations?|(?:slide\\s+)?decks?|演示文稿|幻灯片)' : format === 'xlsx' ? '(?:xlsx|excel)' : format;
+        const noun = format === 'pptx' ? '(?:pptx?|presentations?|(?:slide\\s+)?decks?|演示文稿|幻灯片|胶片)' : format === 'xlsx' ? '(?:xlsx|excel)' : format;
         const count = new RegExp(numberToken + '\\s*(?:个|份)?\\s*' + noun, 'iu').exec(object);
         formats.set(format, Math.max(formats.get(format) ?? 1, count ? quantity(count[1]) : 1));
         if (format === 'pptx' && !activeDecks.length) activeDecks.push('.pptx');
@@ -135,6 +138,35 @@ const key = value => String(value ?? '').replaceAll('\\', '/').replace(/^\.\//u,
 const samePath = (a, b) => process.platform === 'win32' ? key(a).toLowerCase() === key(b).toLowerCase() : key(a) === key(b);
 const sameFile = (a, b) => b?.isFile() && ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every(k => a[k] === b[k]);
 const checked = (id, status, message, evidence = []) => ({ id, status, message, evidence });
+const escapeRegex = value => String(value).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+
+function parsePptxVersionStem(path) {
+  const normalized = key(path);
+  if (extname(normalized).toLowerCase() !== '.pptx') return undefined;
+  const withoutExt = normalized.slice(0, -'.pptx'.length);
+  const match = /^(.*?)([-_])v(\d+)$/iu.exec(withoutExt);
+  if (match && match[1] && !/[\\/]$/u.test(match[1])) {
+    return { stem: match[1], version: Math.max(1, Number.parseInt(match[3], 10)) };
+  }
+  return { stem: withoutExt, version: 1 };
+}
+
+function versionedPptxSiblings(targetPath, candidatePaths) {
+  const base = parsePptxVersionStem(targetPath);
+  if (!base) return [];
+  const pattern = new RegExp(`^${escapeRegex(base.stem)}[-_]v(\\d+)\\.pptx$`, process.platform === 'win32' ? 'iu' : 'u');
+  return candidatePaths
+    .map(path => {
+      const normalized = key(path);
+      const match = pattern.exec(normalized);
+      if (!match) return undefined;
+      const version = Number.parseInt(match[1], 10);
+      return Number.isSafeInteger(version) && version > base.version ? { path: normalized, version } : undefined;
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.version - a.version)
+    .map(item => item.path);
+}
 
 async function validateOfficeMainPart(bytes, extension) {
   const isWord = extension === '.docx';
@@ -143,7 +175,7 @@ async function validateOfficeMainPart(bytes, extension) {
   const xmlKind = isWord ? 'wordprocessingml' : 'spreadsheetml';
   const zip = await fromBufferPromise(bytes, { strictFileNames: true });
   try {
-    if (zip.entryCount > 4096) throw new Error('Office package size limit');
+    if (zip.entryCount > 8192) throw new Error('Office package size limit');
     const names = new Set();
     let mainPart;
     for await (const entry of zip.eachEntry()) {
@@ -183,13 +215,14 @@ async function inspect(path, resolveFile, inspectFormat) {
     if (!sameFile(before, target.metadata)) return undefined;
     const extension = extname(path).toLowerCase();
     const parse = inspectFormat && ['.json', '.pptx', '.docx', '.xlsx', '.pdf'].includes(extension);
+    const bufferForParse = parse && extension !== '.pptx';
     const chunks = [];
     const hash = createHash('sha256');
     let size = 0;
     for await (const chunk of file.createReadStream({ autoClose: false })) {
       hash.update(chunk);
       size += chunk.length;
-      if (parse && before.size <= MAX_PPTX_BYTES && size <= before.size) chunks.push(chunk);
+      if (bufferForParse && before.size <= MAX_PPTX_BYTES && size <= before.size) chunks.push(chunk);
     }
     if (size !== before.size || !sameFile(before, await file.stat())
       || !sameFile(before, (await resolveFile(path))?.metadata)) return undefined;
@@ -198,13 +231,15 @@ async function inspect(path, resolveFile, inspectFormat) {
     if (parse) {
       if (size > MAX_PPTX_BYTES) return { ...result, unverifiable: true };
       try {
-        const bytes = Buffer.concat(chunks);
-        if (extension === '.pptx') result.deck = await readPptxMetadata(bytes, { includeSlideText: true, includeSourceLinks: true });
-        else if (extension === '.json') JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-        else if (extension === '.pdf') {
-          const trailer = /startxref\s+(\d+)\s+%%EOF\s*$/u.exec(bytes.subarray(-4096).toString('latin1'));
-          if (!/^%PDF-\d\.\d/u.test(bytes.subarray(0, 16).toString('latin1')) || !trailer || Number(trailer[1]) >= size) throw new Error('Invalid PDF envelope');
-        } else await validateOfficeMainPart(bytes, extension);
+        if (extension === '.pptx') result.deck = await readPptxMetadataFromFileHandle(file, size, { includeSlideText: true, includeSourceLinks: true });
+        else {
+          const bytes = Buffer.concat(chunks);
+          if (extension === '.json') JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+          else if (extension === '.pdf') {
+            const trailer = /startxref\s+(\d+)\s+%%EOF\s*$/u.exec(bytes.subarray(-4096).toString('latin1'));
+            if (!/^%PDF-\d\.\d/u.test(bytes.subarray(0, 16).toString('latin1')) || !trailer || Number(trailer[1]) >= size) throw new Error('Invalid PDF envelope');
+          } else await validateOfficeMainPart(bytes, extension);
+        }
       } catch { result.invalid = true; }
     }
     return result;
@@ -260,7 +295,7 @@ export function checkpointDeliverables({ events = [], sourceRunId, checkpointDig
     if (checkpointIndex <= run.indexOf(creations[0])) break;
     for (const event of run.slice(run.indexOf(creations[0]) + 1, checkpointIndex).reverse()) {
       const data = payload(event);
-      if (event.kind === 'TaskFileWritten' && ['file.write', 'file.patch'].includes(data.name) && validDigest(data.outputDigest)) add(data.path, data.contentDigest);
+      if (event.kind === 'TaskFileWritten' && ['file.write', 'file.patch', 'presentation.build'].includes(data.name) && validDigest(data.outputDigest)) add(data.path, data.contentDigest);
       if (event.kind === 'DeliverableFileVerified' && data.goalDigest === goalDigest) add(data.path, data.contentDigest);
       if (event.kind === 'BuildTestProcessObserved' && data.receipt?.exitCode === 0 && !data.receipt.aborted && !data.receipt.timedOut) {
         for (const file of data.receipt.artifacts ?? []) if (file.disposition === 'GENERATED') {
@@ -284,7 +319,7 @@ export async function prepareDeliverableVerification({ prompt, declaredSpecs, re
   return async ({ actions = [], receipts = [], answer = '', onProcessArtifact, onVerifiedFile, onVerifiedPresentation } = {}) => {
     if (!specs.length) return [];
     const writes = actions.filter(a => a.state === 'SUCCEEDED' && a.invocationAttempted !== false);
-    const fileWrites = writes.filter(a => ['file.write', 'file.patch'].includes(a.name) && a.contentDigest && a.path);
+    const fileWrites = writes.filter(a => ['file.write', 'file.patch', 'presentation.build'].includes(a.name) && a.contentDigest && a.path);
     const recorded = receipts.filter(r => r.exitCode === 0 && !r.aborted && !r.timedOut).flatMap(r => r.artifacts ?? []);
     const windows = writes.filter(a => ['shell.execute', 'test.execute'].includes(a.name) && a.processWindow)
       .map(a => a.processWindow);
@@ -292,7 +327,13 @@ export async function prepareDeliverableVerification({ prompt, declaredSpecs, re
     const candidates = [...new Set([...fileWrites, ...recorded, ...recoveredFiles].map(a => key(a.path)).concat(reported))];
     const checks = [];
     for (const spec of specs) {
-      const options = spec.path ? [spec.path] : candidates.filter(path => path.toLowerCase().endsWith(spec.extension));
+      const versionedFallbacks = spec.path && (baseline.get(key(spec.path))
+        || (extname(spec.path).toLowerCase() === '.pptx' && fileWrites.some(a => a.name === 'presentation.build')))
+        ? versionedPptxSiblings(spec.path, candidates).filter(path => !samePath(path, spec.path))
+        : [];
+      const options = spec.path
+        ? [spec.path, ...versionedFallbacks]
+        : candidates.filter(path => path.toLowerCase().endsWith(spec.extension));
       let outcome;
       const verified = new Set();
       for (const path of options) {

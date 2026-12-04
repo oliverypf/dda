@@ -1,5 +1,8 @@
 # dda Phase-2b follow-on: Windows unsandboxed code cells (Prime-aligned)
 
+> **状态：已移除 / 仅历史存档（2026-12-04）**  
+> 本稿描述的 Windows CLI 无沙箱 Code Cells 运行时模块已在 [Lean Harness v2 Phase 6](lean-agent-architecture-design.md) 物理下线。正文保留为历史冻结记录，不作为当前实现依据。
+
 Status: **FROZEN (Grok GO)** for the original windows-cli arm — implemented and merged as [#23](https://github.com/oliverypf/dda/pull/23) (`99e79cb`). Desktop follow-on is [#24](https://github.com/oliverypf/dda/pull/24) (`2b97122`).
 Base: Phase-2b (#21 journal + OS sandbox + cells), Linux semantics unchanged.
 Grok 4.7 recheck #1: GO-WITH-NITS (folded). Recheck #2: **GO**.

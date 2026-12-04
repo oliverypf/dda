@@ -24,6 +24,7 @@
     "acorn": "8.18.0",
     "parse5": "8.1.1",
     "playwright": "^1.63.0",
+    "pptxgenjs": "^4.0.1",
     "saxes": "6.0.0",
     "yauzl": "3.4.0"
   }

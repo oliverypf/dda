@@ -38,6 +38,7 @@ export function stepExecutionProfile({ initial, step, readOnly }) {
 export const EXECUTION_PROFILES = Object.freeze([
   EXECUTION_PROFILE_LOOKUP,
   EXECUTION_PROFILE_READONLY,
+  EXECUTION_PROFILE_RESEARCH,
   EXECUTION_PROFILE_FULL
 ]);
 
@@ -55,6 +56,9 @@ export const READONLY_WORKSPACE_TOOLS = Object.freeze([
   'workspace.grep',
   'workspace.find',
   'workspace.inspect_binary',
+  'workspace.git_log',
+  'workspace.repo_overview',
+  'presentation.inspect_style',
   'kernel.workspace_list',
   'kernel.workspace_read',
   'kernel.workspace_focus',
@@ -65,9 +69,10 @@ export const READONLY_WORKSPACE_TOOLS = Object.freeze([
 ]);
 
 export const executionProfileCriteria = Object.freeze({
-  [EXECUTION_PROFILE_LOOKUP]: 'External fact lookup. Search the web and read relevant sources using web.search and web.fetch. The bounded lookup can switch sources before its final answer. No workspace or command tools.',
-  [EXECUTION_PROFILE_READONLY]: 'Read the workspace to answer. List, find, grep, read, and focus tools plus user.clarify. No writes, shell, or network.',
-  [EXECUTION_PROFILE_FULL]: 'Normal executor tools. Writes and commands still pass the host approval and safety gates.'
+  [EXECUTION_PROFILE_LOOKUP]: 'External fact lookup or researching an external product/service unrelated to the open workspace. Search the web and read relevant sources using web.search and web.fetch. The bounded lookup can switch sources before its final answer. No workspace or command tools.',
+  [EXECUTION_PROFILE_READONLY]: 'Read the current open workspace to answer a question about this repository/project itself. List, find, grep, read, focus, git_log, and repo_overview tools plus user.clarify. No writes, shell, or network.',
+  [EXECUTION_PROFILE_RESEARCH]: 'Mixed-source read-only investigation combining public web lookup (web.search, web.fetch) with read-only local/workspace inspection (for example analyzing a third-party desktop/web app or product named in the prompt or shown in attached images, verifying an unfamiliar product name that may not match the open workspace, or comparing an external product against the open workspace). No writes or shell mutations.',
+  [EXECUTION_PROFILE_FULL]: 'Normal executor tools. Use when the task requires creating or modifying files or deliverables (such as PowerPoint/PPTX decks, documents, reports, scripts, or code edits), builds, tests, or shell commands. Writes and commands still pass the host approval and safety gates.'
 });
 
 export const SINGLE_PLAN_BOUNDED = 'bounded-step';
@@ -101,9 +106,23 @@ export const choiceRequest = ({
   taskClass,
   preferredId,
   ids,
-  criteria
+  criteria,
+  recentThreadContext,
+  workspaceName,
+  imageCount = 0
 }) => {
   const ordered = preferFirst(ids, preferredId);
+  const observationSummaryParts = [];
+  if (typeof workspaceName === 'string' && workspaceName.trim()) {
+    observationSummaryParts.push(`Active workspace directory: ${workspaceName.trim().slice(0, 120)} (may differ from an external product named in the prompt or screenshots)`);
+  }
+  if (Number.isInteger(imageCount) && imageCount > 0) {
+    observationSummaryParts.push(`Attached images: ${imageCount} (may depict an external desktop/web app rather than the active workspace)`);
+  }
+  if (typeof recentThreadContext === 'string' && recentThreadContext.trim()) {
+    observationSummaryParts.push(`Prior thread context: ${recentThreadContext.trim().slice(0, 600)}`);
+  }
+  const observationSummary = observationSummaryParts.join(' | ');
   return {
     preferredId,
     ordered,
@@ -112,7 +131,12 @@ export const choiceRequest = ({
         goal: prompt,
         currentStep: kind,
         action: { kind, summary },
-        observation: { status: 'PENDING', taskClass, ruleChoice: preferredId }
+        observation: {
+          status: 'PENDING',
+          taskClass,
+          ruleChoice: preferredId,
+          ...(observationSummary ? { summary: observationSummary } : {})
+        }
       },
       prompt: summary,
       criteria,

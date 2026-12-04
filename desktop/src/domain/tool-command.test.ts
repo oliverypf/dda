@@ -10,6 +10,7 @@ import {
   pathBadgeText,
   pathForToolEvent,
   sameTimelineRenderEntry,
+  toolActionLabel,
   toolOutcomeClassForEvent,
   toolStepOutputMeta,
   toolStepTargetBadge,
@@ -93,6 +94,16 @@ describe('WORKSPACE_REASON_LABELS', () => {
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_PATH_FORBIDDEN).toContain('相对路径');
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_INVALID_PATH).toContain('..');
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_EXCLUDED_PATH).toContain('排除');
+  });
+
+  it('provides localized labels for newer workspace and presentation tools', () => {
+    expect(toolActionLabel('workspace.read_many')).toBe('批量读取工作区文件');
+    expect(toolActionLabel('workspace.grep')).toBe('搜索工作区内容');
+    expect(toolActionLabel('workspace.find')).toBe('查找工作区文件');
+    expect(toolActionLabel('workspace.git_log')).toBe('查看 Git 历史');
+    expect(toolActionLabel('workspace.repo_overview')).toBe('查看仓库结构概览');
+    expect(toolActionLabel('presentation.build')).toBe('生成演示文稿');
+    expect(toolActionLabel('presentation.inspect_style')).toBe('提取演示文稿样式');
   });
 });
 

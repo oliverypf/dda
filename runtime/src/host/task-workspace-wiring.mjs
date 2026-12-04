@@ -26,6 +26,7 @@ import { isClassifiedLeaseFailure } from '../lease-failure.mjs';
 import { executionDigest } from '../execution-state-store.mjs';
 import { sha256Digest } from '../trajectory-store.mjs';
 import { createMcpReadOnlyHost, loadMcpConfig } from '../mcp-host.mjs';
+import { registerPresentationTools } from '../presentation-tools.mjs';
 import { createPlaywrightWorkerHost, registerPlaywrightTools } from '../playwright-host.mjs';
 import { requestsRepair } from '../task-safety-precheck.mjs';
 import { executionOptions, hostRunState } from './cli-args-and-commands.mjs';
@@ -138,6 +139,7 @@ export async function wireTaskWorkspaceAndPlugins({
   approvedNetworkTargets,
   requiresWorkspaceMutation,
   requiresBuildTestExecution,
+  requiresDeliverableCreation = false,
   mcpConfigPath,
   leaseTtlMs,
   requestApproval,
@@ -233,7 +235,7 @@ export async function wireTaskWorkspaceAndPlugins({
     if (!workspacePreparation) {
       workspacePreparation = (async () => {
         setRuntimePhase('WORKSPACE_PREPARATION');
-        const readOnlyClaim = !requiresWorkspaceMutation && !requiresBuildTestExecution && !requestsRepair(prompt);
+        const readOnlyClaim = !requiresWorkspaceMutation && !requiresBuildTestExecution && !requiresDeliverableCreation && !requestsRepair(prompt);
         const primaryGitClaim = /(?:^|\s)git\s+(?:add|commit|push|status|diff|stash|tag|branch)\b|提交(?:并推送|代码|改动)|推送代码|commit\s+(?:and\s+)?push/iu.test(prompt);
         const claimed = await claimDesktopWorkspace(approvalInterface, emitEvent, taskAbortController.signal, {
           preferPrimary: readOnlyClaim || primaryGitClaim,
@@ -354,20 +356,8 @@ export async function wireTaskWorkspaceAndPlugins({
     });
   }
 
-  const plugins = [
-    readonlyWorkspacePlugin(workspace),
-    toolRegistryPlugin(toolRegistry),
-    executorPlugin(executor, executorDescriptor().pluginId),
-    executorToolsPlugin({
-      leaseProvider,
-      workspace,
-      includeReadOnlyPatchTools: true,
-      webLookupCache: new Map(),
-      ...(approvedNetworkTargets.length > 0 ? {
-        networkAdapter,
-        ...(playwrightHost ? { browserFallback: ({ url, timeoutMs, maxChars }) => playwrightHost.open({ runId, url, timeoutMs, maxChars }) } : {})
-      } : {}),
-      onLeaseStarted: async (event) => {
+  const leaseHooks = {
+    onLeaseStarted: async (event) => {
         const context = approvalContexts.get(executionDigest({ capability: event.capability, request: event.request }));
         if (!context?.leaseRecordId || !context.intent) throw new Error('EXECUTION_LEASE_CONTEXT_MISSING');
         await executionState.claimLease(context.leaseRecordId, {
@@ -606,6 +596,28 @@ export async function wireTaskWorkspaceAndPlugins({
         }, { capability: event.capability, errorCode: payload.errorCode }).catch(() => {});
         approvalContexts.delete(contextKey);
       }
+  };
+
+  registerPresentationTools(toolRegistry, {
+    leaseProvider,
+    monitor,
+    ...leaseHooks
+  });
+
+  const plugins = [
+    readonlyWorkspacePlugin(workspace),
+    toolRegistryPlugin(toolRegistry),
+    executorPlugin(executor, executorDescriptor().pluginId),
+    executorToolsPlugin({
+      leaseProvider,
+      workspace,
+      includeReadOnlyPatchTools: true,
+      webLookupCache: new Map(),
+      ...(approvedNetworkTargets.length > 0 ? {
+        networkAdapter,
+        ...(playwrightHost ? { browserFallback: ({ url, timeoutMs, maxChars }) => playwrightHost.open({ runId, url, timeoutMs, maxChars }) } : {})
+      } : {}),
+      ...leaseHooks
     }),
     createEvolutionRegistryPlugin({ storagePath: evolutionStore, eventStore: trajectory.harnessEventStore }),
     ...createModelPlugins(modelConfig),
@@ -764,6 +776,12 @@ export async function wireTaskWorkspaceAndPlugins({
     }
   }
   await pluginGovernance.flush().catch(() => {});
+  const loadedPluginIds = new Set(
+    dynamicPluginResults.filter((plugin) => plugin.state === 'LOADED').map((plugin) => plugin.pluginId)
+  );
+  const loadedDynamicManifests = dynamicRecords
+    .filter((record) => loadedPluginIds.has(record.pluginId) && record.manifest)
+    .map((record) => record.manifest);
 
   const modelUsageScope = getWorkspaceRoot() || 'default-workspace';
   const recordModelUsage = async (sample) => {
@@ -815,6 +833,7 @@ export async function wireTaskWorkspaceAndPlugins({
     executor,
     snapshot,
     snapshotOptions,
+    workspaceExcludedPaths,
     publishWorkspaceSnapshot,
     ensureProjectWorkspace,
     networkAdapter,
@@ -827,6 +846,7 @@ export async function wireTaskWorkspaceAndPlugins({
     pluginGovernance,
     dynamicPluginLoader,
     dynamicPluginResults,
+    loadedDynamicManifests,
     activeModelProvider
   };
 }

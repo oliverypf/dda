@@ -70,6 +70,15 @@ test('ReadonlyWorkspace.grep searches directory and single file, skips noise and
     const secretScan = await ws.grep({ query: 'SECRET_KEY' });
     assert.equal(secretScan.matchCount, 0);
 
+    const wideContext = await ws.grep({ query: 'VERSION', path: 'desktop/src/main.ts', contextLines: 6 });
+    assert.equal(wideContext.matchCount, 1);
+    assert.equal(wideContext.matches[0].before.length, 4);
+
+    const maxContext = await ws.grep({ query: 'VERSION', path: 'desktop/src/main.ts', contextLines: 20 });
+    assert.equal(maxContext.matchCount, 1);
+
+    await assert.rejects(() => ws.grep({ query: 'VERSION', contextLines: 21 }), /WORKSPACE_INVALID_QUERY/);
+    await assert.rejects(() => ws.grep({ query: 'VERSION', contextLines: -1 }), /WORKSPACE_INVALID_QUERY/);
     await assert.rejects(() => ws.grep({ query: '[invalid', isRegex: true }), /WORKSPACE_INVALID_REGEX/);
     await assert.rejects(() => ws.grep({ query: 'x', path: '../escape' }), /WORKSPACE_INVALID_PATH/);
   });

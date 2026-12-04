@@ -35,6 +35,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 exec node "$here/../linux-cli/bin/dda.mjs" "$@"
 `;
 
+const CMD_WRAPPER = `@echo off\r\nsetlocal\r\nnode "%~dp0..\\linux-cli\\bin\\dda.mjs" %*\r\n`;
+
 async function readVersion() {
   const pkg = JSON.parse(await readFile(join(LINUX_CLI_ROOT, 'package.json'), 'utf8'));
   return typeof pkg.version === 'string' ? pkg.version : '0.0.0';
@@ -43,8 +45,12 @@ async function readVersion() {
 async function copyTree(from, to, { link = false } = {}) {
   if (link) {
     await mkdir(dirname(to), { recursive: true });
-    await symlink(from, to, 'dir');
-    return;
+    try {
+      await symlink(from, to, process.platform === 'win32' ? 'junction' : 'dir');
+      return;
+    } catch (error) {
+      if (error?.code !== 'EPERM' && error?.code !== 'EACCES') throw error;
+    }
   }
   await cp(from, to, { recursive: true, dereference: false });
 }
@@ -83,6 +89,7 @@ export async function stageArtifact({ stageDir, linkNodeModules = false } = {}) 
 
   await mkdir(join(stageDir, 'bin'), { recursive: true });
   await writeFile(join(stageDir, 'bin', 'dda'), WRAPPER, { mode: 0o755 });
+  await writeFile(join(stageDir, 'bin', 'dda.cmd'), CMD_WRAPPER, { mode: 0o755 });
   await writeFile(join(stageDir, 'package.json'), `${JSON.stringify({
     name: '@dda/cli-dist',
     version,
@@ -92,7 +99,13 @@ export async function stageArtifact({ stageDir, linkNodeModules = false } = {}) 
     bin: { dda: 'bin/dda', hmcodex: 'bin/dda' },
     engines: { node: '>=24.0.0' }
   }, null, 2)}\n`);
-  return { stageDir, version, entry: join(stageDir, 'linux-cli', 'bin', 'dda.mjs'), wrapper: join(stageDir, 'bin', 'dda') };
+  return {
+    stageDir,
+    version,
+    entry: join(stageDir, 'linux-cli', 'bin', 'dda.mjs'),
+    wrapper: join(stageDir, 'bin', 'dda'),
+    cmdWrapper: join(stageDir, 'bin', 'dda.cmd')
+  };
 }
 
 async function sha256(file) {

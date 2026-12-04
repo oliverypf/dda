@@ -16,7 +16,7 @@ const cleanQuestion = (value: unknown): string => String(value ?? '')
   .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, '')
   .replace(/\r\n/gu, '\n')
   .trim()
-  .slice(0, 600);
+  .slice(0, 1200);
 
 const cleanAnswer = (value: unknown): string => String(value ?? '')
   .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, '')
@@ -68,7 +68,7 @@ export const clarificationFromPayload = (payload: unknown): ClarificationView | 
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
       const item = raw as Record<string, unknown>;
       const optionId = typeof item.optionId === 'string' ? item.optionId : '';
-      const label = cleanAnswer(item.label).replace(/\s+/gu, ' ').slice(0, 80);
+      const label = cleanAnswer(item.label).replace(/\s+/gu, ' ').slice(0, 120);
       if (!OPTION_ID.test(optionId) || !label) continue;
       if (isUnsafeClarificationOption(label, question)) continue;
       if (options.some((option) => option.optionId === optionId || option.label === label)) continue;

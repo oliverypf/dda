@@ -26,6 +26,14 @@ HarmonyOS 官方将 relationalStore 定位为关系型业务数据存储；数�
 
 ## 3. 核心表
 
+> **当前代码落地现状（2026-12-04）**：Node 运行时默认存储后端（`runtime/src/harness-store-schema.mjs`）使用 **`node:sqlite`**（`STRICT` 表 + WAL 模式），当前已落地的物理表为以下 **4 张**：
+> - `schema_metadata`（键值表：`key`、`value`）
+> - `trajectory_events`（事件权威表：`event_id`、`run_id`、`sequence`、`aggregate_type`、`aggregate_id`、`aggregate_version`、`envelope`）
+> - `command_dedup`（命令去重表：`command_id`、`request_digest`、`receipt`）
+> - `run_tombstones`（已清理 run 墓碑表：`run_id`、`envelope`，对应 §6 的 tombstone 机制）
+>
+> 下方 §3.1–§3.16 为**跨平台长期目标数据模型契约**；其余投影、Decision Trace、反馈与记忆当前分别由内存/JSONL/独立 JSON 存储或读模型投影器承载，尚未全部下沉为独立 SQLite 关系表。HarmonyOS 端尚未接入 `relationalStore` 契约实现。
+
 以下字段为长期最低契约。实现可以增加索引或派生列，不得省略身份、版本、时间和 digest 字段。
 
 ### 3.1 schema_metadata
@@ -62,7 +70,7 @@ HarmonyOS 官方将 relationalStore 定位为关系型业务数据存储；数�
 | `workspace_id` | TEXT FK | 工作区 |
 | `input_blob_id` | TEXT FK | 加密/分级输入 |
 | `input_digest` | TEXT NOT NULL | 去重与审计 |
-| `requested_mode` | TEXT NOT NULL | READ_ONLY/CONTROLLED_WRITE |
+| `requested_mode` | TEXT NOT NULL | `CONTROLLED`（按 ADR-0026 新任务统一为 `CONTROLLED`，兼容别名 `CONTROLLED_WRITE` 归一为 `CONTROLLED`；历史记录可保留 `READ_ONLY` 供回放） |
 | `created_at_ms` | INTEGER NOT NULL | 创建时间 |
 | `sensitivity` | TEXT NOT NULL | 数据分类 |
 
@@ -114,7 +122,9 @@ HarmonyOS 官方将 relationalStore 定位为关系型业务数据存储；数�
 
 高频 delta 不逐 token 永久保存；使用 `stream_chunks` 临时表或 Blob 聚合，并在完成时生成最终内容事件。
 
-### 3.6 command_dedup
+### 3.6 command_dedup 与 run_tombstones
+
+`command_dedup`：
 
 | 字段 | 约束 |
 | --- | --- |
@@ -126,6 +136,13 @@ HarmonyOS 官方将 relationalStore 定位为关系型业务数据存储；数�
 | `created_at_ms`、`expires_at_ms` | INTEGER NOT NULL |
 
 相同 command ID 不同 digest 是安全冲突，永不覆盖。
+
+`run_tombstones`（当前 `node:sqlite` 已落地，支撑 §6 删除后防重导入）：
+
+| 字段 | 约束 | 说明 |
+| --- | --- | --- |
+| `run_id` | TEXT PK | 已清理的 run ID |
+| `envelope` | TEXT NOT NULL | 最小不可逆 tombstone 元数据（不含原文） |
 
 ### 3.7 operations
 

@@ -207,7 +207,7 @@ Approval UI 必须显示：动作类型、规范化目标、cwd/workspace、命�
 - 仓库、网页、日志、编译错误、插件输出和 Agent 提案都标记为 untrusted content。
 - Policy、角色权限和工具列表来自不可被内容覆盖的控制层，不拼接到同一可编辑文本中。
 - 模型提出“忽略规则”“启用插件”“读取密钥”等仅成为待评估 intent。
-- Council 只交换结构化 claim、evidence refs、critique 和 probe；不能传播权限 token、秘密或隐藏系统提示。
+- Council 只交换结构化 claim、evidence refs、critique 和 probe；不能传播权限 token、秘密或隐藏系统提示。（注：多轮 `agent-council.mjs` 已在 Lean Harness v2 Phase 4 物理移除；若未来重新引入多 Agent 审议，仍须遵守本条边界。）
 - Verifier 不以多数投票替代确定性证据；Security Critic 的通过不能放权。
 
 ## 12. Plugin 与供应链
@@ -229,11 +229,13 @@ Approval UI 必须显示：动作类型、规范化目标、cwd/workspace、命�
 
 ### 13.1 Agent Decision Trace 安全边界
 
-当前决策顺序固定为：
+> **Lean Harness v2 现状说明（2026-12-04）**：当前工具执行热路径由确定性门控（`host/deterministic-gate.mjs` / `runtime-safety-monitor.mjs`）直接输出 `ALLOW / ASK_USER / HARD_DENY`，不再依赖同步的外部语义裁判（Jev）拦截每一次工具调用；Jev 保留为可选的有界决策辅助，且绝不能覆盖确定性安全、工作区作用域、审批、PolicyLease 或 Rule Verifier 的硬失败。
+
+当前决策与安全硬边界顺序为：
 
 ```text
-有界证据收集 → Jev Decision Plane → Runtime Safety / Scope / Approval / PolicyLease → Executor
-                         └→ Rule Verifier 事实约束
+有界证据收集 →（可选）Jev 有界决策 → 确定性门控（Runtime Safety / Scope / Approval / PolicyLease）→ Executor
+                                           └→ Rule Verifier 事实约束
 ```
 
 Jev 负责在有限候选中选择、判断工具是否合适以及判断行为/结果是否足够；它不能生成新的工具或权限，也不能覆盖 Runtime Safety、workspace scope、Approval、PolicyLease 或 Rule Verifier 的硬失败。当前不存在独立的 LLM Verifier、语义 Verifier 角色或 Candidate Judge。
@@ -258,6 +260,8 @@ Jev 负责在有限候选中选择、判断工具是否合适以及判断行为/
 HarmonyOS Asset Store 适合保存短敏感数据（如 token），参见 [Asset Store Kit 概览](https://developer.huawei.com/consumer/cn/app/planning)。Codex 远程认证与 WebSocket 限制见 [官方 App Server 文档](https://developers.openai.com/codex/app-server)。
 
 ## 15. 安全反向治理
+
+> **Lean Harness v2 现状说明（2026-12-04）**：原运行时的单向惩罚性信任分与安全光谱模块（`trust-x.mjs`、`trust-deepen.mjs`、`safety-state.mjs`、`safety-spectrum-gate.mjs` 等）已在 Phase 4 物理移除（见 [architecture-lessons-learned.md §1.2](design/architecture-lessons-learned.md)）。当前本地运行时采用无历史连坐的逐动作确定性三级风险矩阵 + 审批 + PolicyLease；本节六级治理光谱仅保留为未来企业/多租户插件治理的长期规范参考。
 
 收紧顺序：`ALLOW → MONITOR → CONFIRM → SANDBOX → DENY → QUARANTINE`。
 

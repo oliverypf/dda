@@ -1,13 +1,14 @@
 import { withWorkspaceIoTimeout } from '../workspace-io-timeout.mjs';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
 import { open, readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { MAX_PE_HEADER_OFFSET, MAX_PE_HEADER_READ_BYTES } from '../binary-inspection-contract.mjs';
-import { resolve, relative, sep, isAbsolute, join } from 'node:path';
+import { resolve, relative, sep, isAbsolute, join, extname } from 'node:path';
 import { cordisPlugin } from './cordis-plugin.mjs';
 import { resolveAuthorizedPath } from '../filesystem-access.mjs';
 import { preferMappedPath } from '../platform/workspace-path.mjs';
-import { MAX_PPTX_BYTES, readPptxMetadata } from '../decision/pptx-metadata.mjs';
+import { MAX_PPTX_BYTES, readPptxMetadataFromFileHandle } from '../decision/pptx-metadata.mjs';
 import { classifyToolFailure } from '../tool-outcome.mjs';
 
 const MAX_ENTRIES = 200;
@@ -22,7 +23,110 @@ const MAX_READ_CHARS = MAX_FILE_BYTES;
 const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_GREP_FILES = 2000;
 const MAX_GREP_OUTPUT_CHARS = 24000;
+const MAX_GREP_CONTEXT_LINES = 20;
 const MAX_FIND_VISITED = 4000;
+const MAX_OVERVIEW_VISITED = 4000;
+const MAX_OVERVIEW_DIRS = 80;
+const MAX_OVERVIEW_LINE_COUNT_PATHS = 20;
+const MAX_OVERVIEW_LINE_COUNT_BYTES = 2 * 1024 * 1024;
+const MAX_GIT_LOG_LIMIT = 30;
+const MAX_GIT_STATUS_ENTRIES = 60;
+const MAX_GIT_COMMIT_FILES = 12;
+const MAX_GIT_OUTPUT_BYTES = 512 * 1024;
+const GIT_READONLY_TIMEOUT_MS = 10_000;
+const KEY_ENTRY_FILE_NAMES = new Set([
+  'package.json',
+  'cargo.toml',
+  'tauri.conf.json',
+  'readme.md',
+  'agents.md',
+  'pyproject.toml',
+  'go.mod',
+  'build-profile.json5',
+  'oh-package.json5',
+  'index.mjs',
+  'index.js',
+  'index.ts',
+  'index.ets',
+  'main.ts',
+  'main.rs',
+  'lib.rs',
+  'app.ts',
+  'app.tsx'
+]);
+const safeGitReadEnv = () => {
+  const env = {};
+  for (const key of ['PATH', 'Path', 'PATHEXT', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA']) {
+    if (typeof process.env[key] === 'string') env[key] = process.env[key];
+  }
+  env.GIT_TERMINAL_PROMPT = '0';
+  env.GIT_OPTIONAL_LOCKS = '0';
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  return env;
+};
+const runReadOnlyGit = (cwd, args, { timeoutMs = GIT_READONLY_TIMEOUT_MS, maxBytes = MAX_GIT_OUTPUT_BYTES } = {}) => new Promise((resolveResult, reject) => {
+  const command = process.platform === 'win32' ? 'git.exe' : 'git';
+  let child;
+  try {
+    child = spawn(command, args, {
+      cwd,
+      env: safeGitReadEnv(),
+      shell: false,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+  } catch {
+    reject(new Error('WORKSPACE_GIT_UNAVAILABLE'));
+    return;
+  }
+  let stdout = Buffer.alloc(0);
+  let stderr = Buffer.alloc(0);
+  let truncated = false;
+  let timedOut = false;
+  let settled = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { child.kill(); } catch { /* process may already be closed */ }
+  }, timeoutMs);
+  child.stdout.on('data', (chunk) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (stdout.byteLength + buf.byteLength > maxBytes) {
+      const remaining = Math.max(0, maxBytes - stdout.byteLength);
+      if (remaining > 0) stdout = Buffer.concat([stdout, buf.subarray(0, remaining)]);
+      truncated = true;
+      try { child.kill(); } catch { /* ignore */ }
+      return;
+    }
+    stdout = Buffer.concat([stdout, buf]);
+  });
+  child.stderr.on('data', (chunk) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (stderr.byteLength < 8192) {
+      stderr = Buffer.concat([stderr, buf]).subarray(0, 8192);
+    }
+  });
+  child.once('error', (error) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    reject(new Error(error?.code === 'ENOENT' ? 'WORKSPACE_GIT_UNAVAILABLE' : 'WORKSPACE_GIT_FAILED'));
+  });
+  child.once('close', (exitCode) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    if (timedOut) {
+      reject(new Error('WORKSPACE_GIT_TIMEOUT'));
+      return;
+    }
+    resolveResult({
+      exitCode: exitCode ?? 1,
+      stdout: stdout.toString('utf8'),
+      stderr: stderr.toString('utf8').trim(),
+      truncated
+    });
+  });
+});
 const MAX_MATCH_PREVIEWS = 5;
 const MATCH_PREVIEW_CHARS = 160;
 const SENSITIVE_PATH = /(^|[\\/])(?:\.env(?:\.[^\\/]+)?|credentials?(?:\.[^\\/]+)?|secrets?(?:\.[^\\/]+)?|tokens?(?:\.[^\\/]+)?|passwords?(?:\.[^\\/]+)?|private(?:\.[^\\/]+)?|id_rsa(?:\.[^\\/]+)?)(?:[\\/]|$)/i;
@@ -772,7 +876,7 @@ export class ReadonlyWorkspace {
     if (!Number.isInteger(maxMatches) || maxMatches < 1 || maxMatches > 100) {
       throw new Error('WORKSPACE_INVALID_QUERY');
     }
-    if (!Number.isInteger(contextLines) || contextLines < 0 || contextLines > 5) {
+    if (!Number.isInteger(contextLines) || contextLines < 0 || contextLines > MAX_GREP_CONTEXT_LINES) {
       throw new Error('WORKSPACE_INVALID_QUERY');
     }
     let regex;
@@ -1005,6 +1109,319 @@ export class ReadonlyWorkspace {
     };
   }
 
+  async gitLog({ path: relativePath = '', limit = 12, includeStats = false, includeStatus = true } = {}) {
+    const rootTarget = await this.#resolvePath('', { directory: true });
+    const root = rootTarget.root;
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_GIT_LOG_LIMIT) {
+      throw new Error('WORKSPACE_INVALID_GIT_LIMIT');
+    }
+    let filterPath = '';
+    if (typeof relativePath === 'string' && relativePath.trim()) {
+      const target = await this.#resolvePath(relativePath.trim());
+      if (target.outside) throw new Error('WORKSPACE_OUTSIDE_ROOT');
+      filterPath = target.relativePath;
+    }
+
+    const insideCheck = await runReadOnlyGit(root, ['rev-parse', '--is-inside-work-tree']);
+    if (insideCheck.exitCode !== 0 || insideCheck.stdout.trim() !== 'true') {
+      throw new Error('WORKSPACE_NOT_GIT_REPO');
+    }
+
+    const [branchRes, headRes] = await Promise.all([
+      runReadOnlyGit(root, ['rev-parse', '--abbrev-ref', 'HEAD']),
+      runReadOnlyGit(root, ['rev-parse', '--short', 'HEAD'])
+    ]);
+    const hasHead = headRes.exitCode === 0 && Boolean(headRes.stdout.trim());
+    const branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : null;
+    const head = hasHead ? headRes.stdout.trim() : null;
+
+    const isSafeRepoPath = (relPath) => {
+      const cleaned = String(relPath ?? '').replace(/^"(.*)"$/u, '$1').replaceAll('\\', '/').trim();
+      if (!cleaned) return false;
+      if (SENSITIVE_PATH.test(cleaned)) return false;
+      const candidate = resolve(root, cleaned);
+      if (!inside(root, candidate)) return false;
+      if (this.#isExcluded(candidate, cleaned)) return false;
+      return true;
+    };
+
+    const commits = [];
+    if (hasHead) {
+      const recordPrefix = '<<<DDA_COMMIT>>>';
+      const logArgs = [
+        'log',
+        `-n`,
+        String(limit),
+        '--date=short',
+        `--format=${recordPrefix}%H%x1f%h%x1f%ad%x1f%s`,
+        ...(includeStats ? ['--numstat'] : []),
+        ...(filterPath ? ['--', filterPath] : [])
+      ];
+      const logRes = await runReadOnlyGit(root, logArgs);
+      if (logRes.exitCode !== 0 && !logRes.truncated) {
+        throw new Error('WORKSPACE_GIT_FAILED');
+      }
+      const lines = logRes.stdout.replace(/\r\n/gu, '\n').split('\n');
+      let current = null;
+      for (const rawLine of lines) {
+        if (rawLine.startsWith(recordPrefix)) {
+          if (current) commits.push(current);
+          const fields = rawLine.slice(recordPrefix.length).split('\x1f');
+          current = {
+            hash: fields[0] ?? '',
+            shortHash: fields[1] ?? '',
+            date: fields[2] ?? '',
+            subject: (fields[3] ?? '').slice(0, 200),
+            ...(includeStats ? { filesChanged: 0, files: [] } : {})
+          };
+          continue;
+        }
+        if (includeStats && current && rawLine.includes('\t')) {
+          const parts = rawLine.split('\t');
+          if (parts.length >= 3) {
+            const added = parts[0] === '-' ? null : Number(parts[0]);
+            const deleted = parts[1] === '-' ? null : Number(parts[1]);
+            const filePath = parts.slice(2).join('\t').trim();
+            if (!isSafeRepoPath(filePath)) continue;
+            current.filesChanged += 1;
+            if (current.files.length < MAX_GIT_COMMIT_FILES) {
+              current.files.push({
+                path: filePath,
+                ...(Number.isFinite(added) ? { added } : {}),
+                ...(Number.isFinite(deleted) ? { deleted } : {})
+              });
+            }
+          }
+        }
+      }
+      if (current) commits.push(current);
+    }
+
+    let status;
+    if (includeStatus) {
+      const statusArgs = ['status', '--short', '--branch', '--untracked-files=normal', ...(filterPath ? ['--', filterPath] : [])];
+      const statusRes = await runReadOnlyGit(root, statusArgs);
+      const statusLines = statusRes.stdout.replace(/\r\n/gu, '\n').split('\n').filter(Boolean);
+      const entries = [];
+      let totalEntries = 0;
+      for (const line of statusLines) {
+        if (line.startsWith('## ')) continue;
+        const code = line.slice(0, 2);
+        const rawEntryPath = line.slice(3).trim();
+        const displayPath = rawEntryPath.includes(' -> ') ? rawEntryPath.split(' -> ').at(-1).trim() : rawEntryPath;
+        if (!isSafeRepoPath(displayPath)) continue;
+        totalEntries += 1;
+        if (entries.length < MAX_GIT_STATUS_ENTRIES) {
+          entries.push({ code, path: displayPath });
+        }
+      }
+      status = {
+        dirty: totalEntries > 0,
+        totalEntries,
+        truncated: totalEntries > entries.length || statusRes.truncated,
+        entries
+      };
+    }
+
+    return {
+      granted: true,
+      path: filterPath,
+      branch,
+      head,
+      commitCount: commits.length,
+      commits,
+      ...(status ? { status } : {})
+    };
+  }
+
+  async repoOverview({ path: relativePath = '', maxDepth = 2, lineCountPaths = [] } = {}) {
+    if (!Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > 4) {
+      throw new Error('WORKSPACE_INVALID_OVERVIEW_DEPTH');
+    }
+    if (!Array.isArray(lineCountPaths) || lineCountPaths.length > MAX_OVERVIEW_LINE_COUNT_PATHS) {
+      throw new Error('WORKSPACE_INVALID_LINE_COUNT_PATHS');
+    }
+
+    let target;
+    try {
+      target = await this.#resolvePath(relativePath);
+    } catch (error) {
+      logWorkspaceFailure('repoOverview.resolve', relativePath, this.root, error);
+      throw error;
+    }
+    if (!target.metadata.isDirectory()) {
+      throw new Error(`WORKSPACE_NOT_DIRECTORY:${target.relativePath}`);
+    }
+
+    const traversalRoot = target.real;
+    const basePrefix = target.relativePath ? `${target.relativePath}/` : '';
+    const dirStats = new Map();
+    const ensureDir = (relDir) => {
+      if (!dirStats.has(relDir)) {
+        dirStats.set(relDir, {
+          path: relDir || '.',
+          directFiles: 0,
+          directDirs: 0,
+          totalFiles: 0,
+          extensions: new Map(),
+          keyFiles: []
+        });
+      }
+      return dirStats.get(relDir);
+    };
+    ensureDir('');
+
+    const omittedDirectories = [];
+    const totalExtensions = new Map();
+    let totalFiles = 0;
+    let totalDirectories = 0;
+    let visited = 0;
+    let truncated = false;
+
+    const recordFileForAncestors = (parentRelDir, extName) => {
+      totalFiles += 1;
+      totalExtensions.set(extName, (totalExtensions.get(extName) ?? 0) + 1);
+      const parts = parentRelDir ? parentRelDir.split('/') : [];
+      for (let depth = 0; depth <= Math.min(parts.length, maxDepth); depth += 1) {
+        const key = depth === 0 ? '' : parts.slice(0, depth).join('/');
+        const record = dirStats.get(key);
+        if (!record) continue;
+        record.totalFiles += 1;
+        record.extensions.set(extName, (record.extensions.get(extName) ?? 0) + 1);
+      }
+    };
+
+    const queue = [{ abs: traversalRoot, rel: '', depth: 0 }];
+    while (queue.length > 0 && !truncated) {
+      const current = queue.shift();
+      let children;
+      try {
+        children = await withTimeout(readdir(current.abs, { withFileTypes: true }), 'readdir');
+      } catch (error) {
+        if (['ENOENT', 'EBUSY', 'EPERM', 'EACCES'].includes(error?.code)) continue;
+        throw error;
+      }
+      sortSnapshotChildren(children);
+      for (const child of children) {
+        if (++visited % 16 === 0) await yieldEventLoop();
+        if (visited > MAX_OVERVIEW_VISITED) {
+          truncated = true;
+          break;
+        }
+        if (child.isFile() && /\.pyc$/iu.test(child.name)) continue;
+        const candidate = resolve(current.abs, child.name);
+        const relFromTraversal = contractPath(relative(traversalRoot, candidate));
+        const workspaceRel = `${basePrefix}${relFromTraversal}`;
+        if (this.#isExcluded(candidate, workspaceRel) || SENSITIVE_PATH.test(workspaceRel)) continue;
+        const real = child.isSymbolicLink()
+          ? await withTimeout(mappedRealpath(candidate), 'realpath').catch(() => null)
+          : preferMappedPath(candidate);
+        if (!real || !inside(traversalRoot, real)) continue;
+        const verifiedRel = contractPath(relative(traversalRoot, real));
+        const verifiedWorkspaceRel = `${basePrefix}${verifiedRel}`;
+        if (this.#isExcluded(real, verifiedWorkspaceRel) || SENSITIVE_PATH.test(verifiedWorkspaceRel)) continue;
+
+        if (child.isDirectory()) {
+          if (isIgnoredSnapshotDir(child.name)) {
+            if (omittedDirectories.length < MAX_OMITTED_DIRECTORIES) omittedDirectories.push(verifiedWorkspaceRel);
+            continue;
+          }
+          totalDirectories += 1;
+          const parentRecord = dirStats.get(current.rel);
+          if (parentRecord) parentRecord.directDirs += 1;
+          const nextDepth = current.depth + 1;
+          if (nextDepth <= maxDepth && dirStats.size < MAX_OVERVIEW_DIRS) {
+            ensureDir(verifiedRel);
+          }
+          queue.push({ abs: real, rel: verifiedRel, depth: nextDepth });
+        } else if (child.isFile()) {
+          const ext = extname(child.name).toLowerCase() || '(no-ext)';
+          const parentRecord = dirStats.get(current.rel);
+          if (parentRecord) {
+            parentRecord.directFiles += 1;
+            if (KEY_ENTRY_FILE_NAMES.has(child.name.toLowerCase()) && parentRecord.keyFiles.length < 6) {
+              parentRecord.keyFiles.push(child.name);
+            }
+          }
+          recordFileForAncestors(current.rel, ext);
+        }
+      }
+    }
+
+    const topExtensions = (map, max = 6) => Object.fromEntries(
+      [...map.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, max)
+    );
+
+    const directories = [...dirStats.values()]
+      .sort((a, b) => (a.path === '.' ? -1 : b.path === '.' ? 1 : a.path.localeCompare(b.path)))
+      .map((entry) => ({
+        path: entry.path === '.' ? (target.relativePath || '.') : `${basePrefix}${entry.path}`,
+        directFiles: entry.directFiles,
+        directDirs: entry.directDirs,
+        totalFiles: entry.totalFiles,
+        extensions: topExtensions(entry.extensions, 5),
+        ...(entry.keyFiles.length ? { keyFiles: entry.keyFiles } : {})
+      }));
+
+    let lineCounts;
+    if (lineCountPaths.length > 0) {
+      lineCounts = [];
+      for (const rawPath of lineCountPaths) {
+        const candidatePath = String(rawPath ?? '').trim();
+        if (!candidatePath) continue;
+        try {
+          const fileTarget = await this.#resolvePath(candidatePath);
+          if (!fileTarget.metadata.isFile()) {
+            lineCounts.push({ path: candidatePath, ok: false, errorCode: 'WORKSPACE_NOT_FILE' });
+            continue;
+          }
+          if (fileTarget.metadata.size > MAX_OVERVIEW_LINE_COUNT_BYTES) {
+            lineCounts.push({ path: fileTarget.relativePath, ok: false, sizeBytes: fileTarget.metadata.size, errorCode: 'WORKSPACE_FILE_TOO_LARGE' });
+            continue;
+          }
+          const bytes = await readFile(fileTarget.real);
+          const decoded = decodeText(bytes, fileTarget.relativePath);
+          if (decoded === undefined) {
+            lineCounts.push({ path: fileTarget.relativePath, ok: false, sizeBytes: bytes.byteLength, errorCode: 'WORKSPACE_BINARY_FILE' });
+            continue;
+          }
+          const normalizedText = decoded.replace(/\r\n/gu, '\n');
+          const lineCount = normalizedText.length === 0
+            ? 0
+            : (normalizedText.endsWith('\n') ? normalizedText.slice(0, -1).split('\n').length : normalizedText.split('\n').length);
+          lineCounts.push({
+            path: fileTarget.relativePath,
+            ok: true,
+            lineCount,
+            sizeBytes: bytes.byteLength,
+            digest: digest(bytes)
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const errorCode = /^([A-Z][A-Z0-9_]+)/u.exec(message)?.[1] ?? 'WORKSPACE_READ_FAILED';
+          lineCounts.push({ path: candidatePath, ok: false, errorCode });
+        }
+      }
+    }
+
+    return {
+      granted: true,
+      path: target.relativePath,
+      maxDepth,
+      truncated,
+      totals: {
+        directories: totalDirectories,
+        files: totalFiles,
+        extensions: topExtensions(totalExtensions, 8)
+      },
+      directories,
+      omittedDirectories,
+      ...(lineCounts ? { lineCounts } : {})
+    };
+  }
+
   // The host passes a digest and character ranges from successful tool reads.
   // A partial window covers only lines fully contained in it.
   async readObservedLines({ path, digest: observedDigest, sizeBytes, ranges }, location) {
@@ -1045,8 +1462,9 @@ export class ReadonlyWorkspace {
     if (!target.metadata.isFile()) throw new Error(`WORKSPACE_NOT_FILE:${target.relativePath}`);
     if (Number.isSafeInteger(expectedSize) && target.metadata.size !== expectedSize) return;
     const path = target.relativePath;
-    const isPptx = inspectPresentation && /\.pptx$/iu.test(path);
-    let bytes;
+    const isPptx = inspectPresentation && /\.(?:pptx|potx)$/iu.test(path);
+    let sizeBytes;
+    let fileDigest;
     let pptx;
     let content;
     if (isPptx) {
@@ -1056,19 +1474,28 @@ export class ReadonlyWorkspace {
         const sameFile = metadata => metadata.isFile() &&
           ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every(key => metadata[key] === target.metadata[key]);
         if (!sameFile(await file.stat())) throw new Error('WORKSPACE_BINARY_CHANGED');
-        bytes = Buffer.alloc(target.metadata.size);
-        for (let offset = 0; offset < bytes.length;) {
-          const { bytesRead } = await withTimeout(file.read(bytes, offset, bytes.length - offset, offset), 'read');
+        // Stream the digest in bounded chunks and read ZIP XML parts directly
+        // from the file handle so large decks with embedded media never buffer
+        // tens or hundreds of megabytes in RAM.
+        const hash = createHash('sha256');
+        const chunkBuf = Buffer.allocUnsafe(Math.min(256 * 1024, Math.max(1, target.metadata.size)));
+        let totalRead = 0;
+        while (totalRead < target.metadata.size) {
+          const toRead = Math.min(chunkBuf.length, target.metadata.size - totalRead);
+          const { bytesRead } = await withTimeout(file.read(chunkBuf, 0, toRead, totalRead), 'read');
           if (!bytesRead) throw new Error('WORKSPACE_BINARY_CHANGED');
-          offset += bytesRead;
+          hash.update(bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead));
+          totalRead += bytesRead;
         }
-        const { slideCount, entryCount, excerpts } = await readPptxMetadata(bytes, { includeSlideText: true })
+        const { slideCount, entryCount, excerpts } = await readPptxMetadataFromFileHandle(file, target.metadata.size, { includeSlideText: true })
           .catch(() => { throw new Error('WORKSPACE_PPTX_INVALID_OR_UNSUPPORTED'); });
         // The path may have moved or access may have changed while reading.
         const current = await this.#resolvePath(relativePath);
         if (current.real !== target.real || !sameFile(current.metadata) || !sameFile(await file.stat())) {
           throw new Error('WORKSPACE_BINARY_CHANGED');
         }
+        sizeBytes = target.metadata.size;
+        fileDigest = `sha256:${hash.digest('hex')}`;
         pptx = { slideCount, entryCount };
         content = [
           `PPTX: ${slideCount} slides; ${entryCount} ZIP entries. Slide text excerpts (up to 512 characters each):`,
@@ -1078,11 +1505,13 @@ export class ReadonlyWorkspace {
         await file.close();
       }
     } else {
-      bytes = await readFile(target.real).catch((error) => { logWorkspaceFailure('read.file', relativePath, this.root, error); throw new Error('WORKSPACE_READ_FAILED'); });
+      const bytes = await readFile(target.real).catch((error) => { logWorkspaceFailure('read.file', relativePath, this.root, error); throw new Error('WORKSPACE_READ_FAILED'); });
+      sizeBytes = bytes.byteLength;
+      fileDigest = digest(bytes);
       content = decodeText(bytes, path || target.real);
     }
     if (content === undefined) throw new Error(`WORKSPACE_BINARY_FILE:${path}`);
-    if (projectObservedText) return projectObservedText(content, digest(bytes));
+    if (projectObservedText) return projectObservedText(content, fileDigest);
     let match;
     let matchCount;
     let matchOffsets = [];
@@ -1101,8 +1530,8 @@ export class ReadonlyWorkspace {
     const locatorErrorCode = match < 0 ? 'EXCERPT_NOT_FOUND' : matchCount !== undefined ? 'EXCERPT_AMBIGUOUS' : undefined;
     return {
       path,
-      sizeBytes: bytes.byteLength,
-      digest: digest(bytes),
+      sizeBytes,
+      digest: fileDigest,
       ...(pptx ? { format: 'PPTX', pptx } : {}),
       content: content.slice(start, start + maxChars),
       truncated: start + maxChars < content.length,

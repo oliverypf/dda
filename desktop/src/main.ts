@@ -2202,7 +2202,7 @@ const humanizeCode = (value: unknown, fallback = '未提供'): string => {
       MODEL: '模型', ROUTE: '路线', ROLE: '角色', CONTEXT: '上下文', SAFETY: '安全',
       VERIFICATION: '验证', EXECUTION: '执行', LEASE: '授权租约', APPROVAL: '审批',
       POLICY: '策略', OUTPUT: '输出', DIGEST: '摘要', SNAPSHOT: '快照',
-      NOT: '不', ALLOWED: '允许', MODE: '模式', DUPLICATE: '重复', REQUESTED: '请求中',
+      NOT: '未', FOUND: '找到', ALLOWED: '允许', MODE: '模式', DUPLICATE: '重复', REQUESTED: '请求中',
       RETRY: '重试', WITH: '使用', COUNCIL: '审议', PROPOSAL: '候选方案', CRITIQUE: '审阅', JUDGE: '比较', PROBE: '探查',
       REVIEW: '评审', COMMITTED: '已记录', PLANCOMMITTED: '计划已记录', PROBECOMMITTED: '探查已记录',
       COUNCILACCEPTPLAN: '审议通过计划', JUDGERETURNEDDECISION: '比较阶段返回决定', PROBESELECTED: '已选择探查方案'
@@ -2251,7 +2251,7 @@ const reasonDisplayLabel = (value: unknown): string => {
     ROUTE_BLOCKED: '执行路线被安全规则阻止', ROLE_ISOLATION_REQUIRED: '需要隔离角色上下文',
     BOUNDED_EXECUTION_REQUIRED: '需要限制执行范围', OUTCOME_NOT_VERIFIED_SUCCESS: '上次结果尚未验证成功',
     EVIDENCE_GAP_REMAINS: '仍缺少必要证据', JEV_ACTION_GATE_NOT_ALLOW: '安全决策未允许该动作',
-    TOOL_NOT_ALLOWED_IN_MODE: '当前模式不允许该工具', TOOL_DUPLICATE_REQUEST: '同一轮重复请求',
+    TOOL_NOT_FOUND: '未找到该工具', TOOL_NOT_ALLOWED_IN_MODE: '当前模式不允许该工具', TOOL_DUPLICATE_REQUEST: '同一轮重复请求',
     TOOL_ACTION_REQUIRES_EVIDENCE: '等待补充证据', TOOL_ACTION_BLOCKED_BY_JEV: 'JEV 拒绝', TOOL_ACTION_BLOCKED_BY_POLICY: '运行时规则拒绝',
     TOOL_EXECUTION_FAILED: '工具执行失败', FIXTURE_UNKNOWN_OUTCOME: '执行结果无法确认',
     COUNCIL_ACCEPT_PLAN: '审议通过计划', JUDGE_RETURNED_DECISION: '比较阶段返回决定', PROBE_SELECTED: '已选择探查方案',
@@ -4502,6 +4502,8 @@ const renderHistoryView = (timelineItems = model.timeline): void => {
     emptyHistory?.remove();
   }
   const composer = app.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+  const clarificationHost = app.querySelector<HTMLElement>('[data-clarification-host]');
+  if (clarificationHost && !activeClarification() && clarificationHost.innerHTML !== '') clarificationHost.innerHTML = '';
   if (composer) {
     // Directory reads must not flash this box closed. A live task stays open
     // even when the run projection has marked the composer disabled.
@@ -6985,6 +6987,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       ? replaceTimelineItem(model, itemId, item)
       : appendTimelineItem(model, item);
     update(next);
+    if (scopedProjectionDepth === 0) renderRunControls();
     const notice = desktopNoticePolicy.clarificationRequested(event.runId, view.requestId);
     if (notice) sendDesktopNotice(notice);
     return;

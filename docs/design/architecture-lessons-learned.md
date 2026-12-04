@@ -1,7 +1,7 @@
 # dda 架构复盘与经验教训（Architecture Postmortem & Lessons Learned）
 
 状态：**BASELINE（长期架构警示基线）**  
-日期：2026-12-02  
+日期：2026-12-02（模块状态核对：2026-12-04，基线 `7d39536`）  
 关联设计：[lean-agent-architecture-design.md](lean-agent-architecture-design.md)、[MONOLITH_EXTRACTION_STATUS.md](../MONOLITH_EXTRACTION_STATUS.md)、[SECURITY_MODEL.md](../SECURITY_MODEL.md)
 
 ---
@@ -25,7 +25,7 @@
 ## 1. 有害的设计（直接削弱能力、制造死锁，必须废除或移出热路径）
 
 ### 1.1 用「残缺视野的外部语义裁判（JEV）」审批和否决主模型
-- **涉及模块**：`runtime/src/decision/engine.mjs`、`runtime/src/decision/evidence-claim.mjs`、`runtime/src/verdict-policy.mjs`
+- **涉及模块**：`runtime/src/decision/engine.mjs`（**仍活跃**，被 `task-orchestrator.mjs` / `process-admission.mjs` 导入）、`runtime/src/decision/evidence-claim.mjs`（**仍活跃**）、`runtime/src/verdict-policy.mjs`（**仍活跃**，被 `task-orchestrator.mjs` 导入）
 - **问题本质**：
   - 在 `evidence-claim.mjs` 中，传给 JEV 的每条证据被硬截断在 **`LIMIT = 500` 字符**，且剥离了完整命令与上下文。
   - 主执行模型读了几万字源码做出的工具调用和结论，却要被一个只看得见 500 字马赛克摘要的外部模型逐次审批（`ACTION_GATE`）和事后否决（`VERIFY_BEHAVIOR`）。
@@ -36,7 +36,7 @@
 - **教训**：**永远不要用上下文更少、能力更弱的裁判模型在热路径上否决主执行模型。** 安全门控必须是 100% 确定性的宿主代码规则；无法静态判定风险的操作，直接弹审批卡交给人类拍板。
 
 ### 1.2 单向收紧、永不恢复的「惩罚性信任分与安全状态机」
-- **涉及模块**：`runtime/src/trust-x.mjs`、`runtime/src/trust-deepen.mjs`、`runtime/src/safety-state.mjs`、`runtime/src/safety-policy.mjs`、`runtime/src/safety-incident.mjs`（合计约 80 KB）
+- **涉及模块**：`runtime/src/trust-x.mjs`（**已删除**）、`runtime/src/trust-deepen.mjs`（**已删除**）、`runtime/src/safety-state.mjs`（**已删除**）、`runtime/src/safety-policy.mjs`（**已删除**）、`runtime/src/safety-incident.mjs`（**已删除**）（原合计约 80 KB）
 - **问题本质**：
   - 设计奉行 *“Soft tighten only; never demotes”*（只升风险等级、永不降级）。
   - 执行器一旦触发 `SCOPE_VIOLATION` 或 `ACTION_GATE` `BLOCK`（哪怕只是误探受保护目录或正常 `git commit` 改动了 `.git/index`），系统就会自动记录 SEV1/SEV2 事件、更新贝叶斯后验 `α/β` 惩罚分、拉高持久化 `SafetyState` 乃至生成候选限制策略。
@@ -45,7 +45,7 @@
 - **教训**：**安全取决于「当前请求的动作与目标资源本身的风险等级」，不取决于给同一个 LLM 记历史人品账。** 权限模型应当是无历史连坐的、可预期的静态风险矩阵。
 
 ### 1.3 把特定评测题的 AST 特判硬编码进通用运行时（Benchmark Overfitting）
-- **涉及模块**：`runtime/src/repair-async-queue.mjs`、`runtime/src/repair-preservation.mjs`、`runtime/src/repair-retest.mjs`、`runtime/src/decision/pptx-metadata.mjs`（合计超 85 KB）
+- **涉及模块**：`runtime/src/repair-async-queue.mjs`（**已删除**）、`runtime/src/repair-preservation.mjs`（**已删除**）、`runtime/src/repair-retest.mjs`（**已精简保留**，~9.4 KB，仍被 `task-runner.mjs` 导入）、`runtime/src/decision/pptx-metadata.mjs`（**仍活跃**，被 `deliverable-verifier.mjs` / `task-orchestrator.mjs` / `workspace-readonly.mjs` 导入）
 - **问题本质**：
   - `repair-async-queue.mjs` 在生产运行时内引入 `acorn` 解析 JS AST，用硬编码正则匹配「同键串行、尾随批次合并、失败后恢复异步队列」这一道特定算法评测题，并在 `task-runner.mjs` 的 `file.patch` / `file.write` 路径中强插候选副本预跑校验（`CANDIDATE_CHECK_FAILED`）。
 - **危害**：
@@ -53,7 +53,7 @@
 - **教训**：**严禁为刷过某一道 Benchmark 测试题而在通用 Harness 内写题目级正则或 AST 特判。** 评测不通过只能通过改进通用工具人体工学、提示词或上下文质量来解决。
 
 ### 1.4 未读代码先盲拆多步 Plan + 3 轮 Council 辩论的瀑布流编排
-- **涉及模块**：`runtime/src/agent-council.mjs`、`runtime/src/execution-topology.mjs`、`runtime/src/plan-step-coordinator.mjs`
+- **涉及模块**：`runtime/src/agent-council.mjs`（**已删除**）、`runtime/src/execution-topology.mjs`（**已删除**）、`runtime/src/plan-step-coordinator.mjs`（**已删除**）
 - **问题本质**：
   - 任务开始前，Planner 在还没读取任何具体实现源码时就被迫拆出 3~4 个固定步骤，随后再拉起 `plan-reviewer` 与 `safety-critic` 进行多轮审议。
 - **危害**：
@@ -63,7 +63,7 @@
 - **教训**：**代码探索与修改天然是动态闭环（ReAct Loop），不是静态瀑布流。** 80% 以上的任务应由单主循环边查、边想、边改、边验证；需要规划时也应在主循环内维护可随时修订的轻量 Checklist，并在达到轮数预算时强制无工具软着陆总结。
 
 ### 1.5 自动把系统错误与偶发失败写入长期记忆库
-- **涉及模块**：`runtime/src/experience-extractor.mjs`、`runtime/src/dream-scheduler.mjs`、`runtime/src/dream-maintenance-supervisor.mjs`
+- **涉及模块**：`runtime/src/experience-extractor.mjs`（**仍活跃**，已加准入过滤）、`runtime/src/dream-scheduler.mjs`（**仍活跃**）、`runtime/src/dream-maintenance-supervisor.mjs`（**仍活跃**）
 - **问题本质**：
   - 每次运行失败（如 `CLARIFICATION_EXPIRED`、`TOOL_LOOP_LIMIT`、命令超时），自动提炼出模板化“教训”写入 `memory-journal`，并在后续会话自动召回注入上下文。
 - **危害**：
@@ -71,7 +71,7 @@
 - **教训**：**记忆库必须宁缺毋滥。** 严禁记录运行时内部故障码；只允许沉淀两类高信噪比信息：① 经真实执行验证成功的项目构建/测试命令；② 用户显式确认的项目规范与个人偏好。
 
 ### 1.6 万行单文件上帝模块（`runtime/src/index.mjs` 10,000+ 行）
-- **涉及模块**：`runtime/src/index.mjs`
+- **涉及模块**：`runtime/src/index.mjs`（**已拆分**：现仅 54 行薄入口，逻辑迁入 `runtime/src/host/` 下 12 个模块，其中 `task-orchestrator.mjs` 与 `read-model-projector.mjs` 仍待进一步拆分）
 - **问题本质**：
   - CLI 分发、存储建表、进程监督、权限审批、规划器、门控链、事后审计、验收恢复全部耦合在一个闭包层级极深的单文件内，通过数十个可变 `let` 变量隐式传参。
 - **危害**：
@@ -81,13 +81,13 @@
 
 ## 2. 无用的设计（「治理剧场」，零实际收益，应逐步退役）
 
-| 模块 | 体量 | 无用原因剖析 |
-|---|---:|---|
-| **功劳/追责账本与进化提案**<br>`credit-blame-ledger.mjs`<br>`evolution-evaluator.mjs`<br>`evolution-control.mjs`<br>`bayesian-assessment.mjs` | ~63 KB | 每次运行后计算角色分摊 `credit / blame` 并落盘静态提案 JSON，但既不训练模型权重，也不自动修正路由或工具代码，纯属只写不用的指标账本。 |
-| **逐工具伪造候选树的 Decision DAG**<br>`decision-trace.mjs`<br>`decision-evaluation.mjs` | ~50 KB | 为了拼凑 `decisionCoverage: 100%`，连普通 `workspace.read` 都硬造「调该工具 vs 不调工具」两个假选项入库。真实故障排查完全依赖 `Trajectory` 里的实际工具入参与返回，不看人造选项树。 |
-| **Windows 空壳安全光谱与静态能力图**<br>`safety-spectrum-gate.mjs`<br>`capability-path.mjs` | ~16 KB | 设计了 `ALLOW → MONITOR → CONFIRM → SANDBOX → DENY → QUARANTINE` 六级光谱，但因 Windows 无对应 OS 沙箱后端，运行时直接将 `SANDBOX` 退化回 `ALLOW`，徒增分支与日志噪音。 |
-| **高频说教式宿主插话**<br>`task-runner.mjs` (`HOST_PROGRESS_CHECKPOINT` / `HOST_FOCUS_VACUUM_ESCAPE`) | ~4 KB | 每读取 8 次文件就插入长篇英文提示词警告模型，打断推理链条并破坏消息流尾部的缓存局部性。 |
-| **双套重复只读工具命名**<br>`workspace.*` vs `kernel.workspace_*` | ~12 KB | 在宿主与驻留 Worker 上暴露功能完全重叠的两套只读工具定义，浪费工具 Schema Token 并增加门控维护面。 |
+| 模块 | 当前状态 | 无用原因剖析 |
+|---|---|---|
+| **功劳/追责账本与进化提案**<br>`credit-blame-ledger.mjs`<br>`evolution-evaluator.mjs`<br>`evolution-control.mjs`<br>`bayesian-assessment.mjs` | `credit-blame-ledger.mjs` **已删除**；其余 3 个 **仍活跃**（被 `host/read-model-projector.mjs`、`task-workspace-wiring.mjs`、`model-scenario-profile.mjs` 导入） | 每次运行后计算角色分摊 `credit / blame` 并落盘静态提案 JSON，但既不训练模型权重，也不自动修正路由或工具代码，纯属只写不用的指标账本。 |
+| **逐工具伪造候选树的 Decision DAG**<br>`decision-trace.mjs`<br>`decision-evaluation.mjs` | **仍活跃**（被 `host/task-orchestrator.mjs`、`host/read-model-projector.mjs` 导入） | 为了拼凑 `decisionCoverage: 100%`，连普通 `workspace.read` 都硬造「调该工具 vs 不调工具」两个假选项入库。真实故障排查完全依赖 `Trajectory` 里的实际工具入参与返回，不看人造选项树。 |
+| **Windows 空壳安全光谱与静态能力图**<br>`safety-spectrum-gate.mjs`<br>`capability-path.mjs` | **已删除** | 设计了 `ALLOW → MONITOR → CONFIRM → SANDBOX → DENY → QUARANTINE` 六级光谱，但因 Windows 无对应 OS 沙箱后端，运行时直接将 `SANDBOX` 退化回 `ALLOW`，徒增分支与日志噪音。 |
+| **高频说教式宿主插话**<br>`task-runner.mjs` (`HOST_PROGRESS_CHECKPOINT` / `HOST_FOCUS_VACUUM_ESCAPE`) | **已清理**（`task-runner.mjs` 仍为核心循环保留） | 每读取 8 次文件就插入长篇英文提示词警告模型，打断推理链条并破坏消息流尾部的缓存局部性。 |
+| **双套重复只读工具命名**<br>`workspace.*` vs `kernel.workspace_*` | `kernel.workspace_*` **已删除**（Phase 6）；`workspace.*` 保留 | 在宿主与驻留 Worker 上暴露功能完全重叠的两套只读工具定义，浪费工具 Schema Token 并增加门控维护面。 |
 
 ---
 

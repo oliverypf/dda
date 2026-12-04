@@ -320,6 +320,7 @@ export const createApprovalSession = (deps) => {
       scope: { snapshotDigest: activeSnapshot, capability },
       ...(typeof request?.command === 'string' ? { command: request.command.slice(0, 4096) } : {}),
       ...(typeof request?.path === 'string' ? { path: request.path.slice(0, 512) } : {}),
+      ...(typeof request?.previewHtmlPath === 'string' ? { previewHtmlPath: request.previewHtmlPath.slice(0, 512) } : {}),
       ...(typeof request?.cwd === 'string' ? { cwd: request.cwd.slice(0, 512) } : {}),
       ...(Array.isArray(request?.kernelBatchItems) ? {
         kernelBatch: {

@@ -1,0 +1,2119 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  DEFAULT_THEME,
+  MAX_SOURCES,
+  PRESENTATION_LAYOUTS,
+  PRESENTATION_THEMES,
+  auditDeckSpec,
+  buildPresentationBuffer,
+  checkDeckPreviewLayout,
+  closeHeadlessBrowser,
+  createHeadlessBrowserSession,
+  normalizeDeckSpec,
+  renderDeckPreviewHtml
+} from '../src/presentation-builder.mjs';
+import {
+  formatVersionedPresentationPath,
+  parseVersionedPresentationPath,
+  registerPresentationTools
+} from '../src/presentation-tools.mjs';
+import { TOOL_ERROR_CODES, createToolRegistry } from '../src/tool-registry.mjs';
+import { CAPABILITIES, RuntimeSafetyMonitor } from '../src/runtime-safety-monitor.mjs';
+import { needsProjectTool } from '../src/desktop-workspace.mjs';
+import { assessRequestRisk } from '../src/controlled-tools.mjs';
+import { readPptxMetadata } from '../src/decision/pptx-metadata.mjs';
+import { encodeToolName } from '../src/plugins/model-openai.mjs';
+import { listenOnFetchablePort } from './helpers/listen-loopback.mjs';
+
+const run = (args, env = {}) => new Promise((resolve, reject) => {
+  const child = spawn(process.execPath, ['src/index.mjs', ...args], {
+    cwd: new URL('..', import.meta.url),
+    env: { ...process.env, ...env },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  child.once('error', reject);
+  child.once('close', (code) => resolve({ code, stdout, stderr }));
+});
+
+const fullSampleDeck = () => ({
+  title: 'dda 本地智能体架构介绍',
+  subtitle: '受控执行、独立验收与可扩展技能体系',
+  theme: 'dark-tech',
+  author: 'dda Engineering',
+  date: '2026-12-03',
+  slides: [
+    {
+      layout: 'cover',
+      kicker: 'ARCHITECTURE OVERVIEW',
+      title: 'dda 本地智能体运行时',
+      subtitle: '受控工具执行、独立验收闭环与按需技能编排',
+      tags: ['Windows', 'Governed', 'PPTX']
+    },
+    {
+      layout: 'agenda',
+      kicker: 'AGENDA',
+      title: '分享目录与核心议题',
+      items: [
+        { title: '核心定位与架构边界', detail: '为什么需要受控运行时与独立验收' },
+        { title: '关键指标与性能基线', detail: '任务通过率、缓存命中率与成本控制' },
+        { title: '四层能力增强路径', detail: 'Skill、确定性工具、只读 MCP 与验收器' },
+        { title: '下一步演进路线', detail: '多端协同与视觉闭环' }
+      ]
+    },
+    {
+      layout: 'metrics',
+      kicker: 'METRICS',
+      title: '核心质量与稳定性指标',
+      lead: '独立验收门禁显著拦截不完整候选，提升端到端交付可信度。',
+      metrics: [
+        { value: '11', label: '内置版式母版', detail: '覆盖封面、指标、对比、流程、表格与图表' },
+        { value: '4 套', label: '高对比主题', detail: '深色科技 / 浅色商务 / 极简纸面 / 午夜工程' },
+        { value: '100%', label: 'OOXML 校验', detail: '落盘前验证包结构、页序与文本可读性' }
+      ],
+      bullets: ['所有写操作均经过宿主租约与路径范围检查', '支持 Playwright 16:9 DOM 溢出预检']
+    },
+    {
+      layout: 'two-column',
+      kicker: 'COMPARISON',
+      title: '手写 OOXML 与结构化编译对比',
+      left: {
+        badge: 'LEGACY',
+        heading: '手写 XML 脚手架',
+        bullets: ['单脚本动辄 800+ 行，维护困难', '坐标易算错，文字溢出无感知', '改一页常需重写大段硬编码']
+      },
+      right: {
+        badge: 'PHASE 1',
+        heading: 'Deck Spec + 编译器',
+        bullets: ['模型专注内容结构与版式选择', '原生可编辑图表、表格与统一视觉系统', '内置静态审计与 Playwright 溢出检测']
+      }
+    },
+    {
+      layout: 'cards',
+      kicker: 'CAPABILITIES',
+      title: '四大扩展机制各司其职',
+      cards: [
+        { badge: 'SKILL', title: '按需工作流技能', body: '通过受治理插件按任务自动注入方法论与避坑清单。' },
+        { badge: 'TOOLING', title: '确定性专用工具', body: '将复杂生成与构建封装为受控工具，稳定产出产物。' },
+        { badge: 'MCP', title: '只读外部数据源', body: '通过 McpReadOnlyHost 安全查询文档与业务事实。' },
+        { badge: 'VERIFIER', title: '独立验收闭环', body: '结合结构与布局检查驱动有界续修，守住质量底线。' }
+      ]
+    },
+    {
+      layout: 'flow',
+      kicker: 'WORKFLOW',
+      title: '端到端 PPT 制作闭环',
+      steps: [
+        { label: '01', title: '事实采集', detail: '读取仓库与文档真实信息，杜绝编造' },
+        { label: '02', title: '结构策划', detail: '确定页序、结论标题与交替版式' },
+        { label: '03', title: '受控编译', detail: '调用 presentation.build 生成 .pptx' },
+        { label: '04', title: '自动验收', detail: 'OOXML 校验 + DOM 溢出巡检与修正' }
+      ],
+      callout: '发现任何溢出或重叠提示后，只需收紧对应页面文案并重新编译即可。'
+    },
+    {
+      layout: 'architecture',
+      kicker: 'SYSTEM ARCHITECTURE',
+      title: 'dda 分层架构与治理边界',
+      subtitle: '四层解耦设计，右侧安全与验收贯穿全链路',
+      layers: [
+        {
+          id: 'ui-layer',
+          badge: 'LAYER 01',
+          title: '多端交互层',
+          tone: 'accent',
+          nodes: [
+            { id: 'win-ui', label: 'Windows 桌面端', detail: 'Tauri + 审批交互', kind: 'client', emphasis: true },
+            { id: 'hm-ui', label: 'HarmonyOS 端', detail: '原生端侧工作台', kind: 'client' },
+            { id: 'cli-ui', label: 'Linux CLI', detail: '统一命令入口', kind: 'client' }
+          ]
+        },
+        {
+          id: 'harness-layer',
+          badge: 'LAYER 02',
+          title: '运行时编排层',
+          tone: 'secondary',
+          nodes: [
+            { id: 'orchestrator', label: 'Task Orchestrator', detail: '多轮规划与状态机', kind: 'service', emphasis: true },
+            { id: 'workflows', label: 'Role Workflows', detail: '按任务注入 Skill', kind: 'service' },
+            { id: 'model-gw', label: 'Model Gateway', detail: 'DeepSeek / OpenAI', kind: 'gateway' }
+          ]
+        },
+        {
+          id: 'tool-layer',
+          badge: 'LAYER 03',
+          title: '受控工具与数据层',
+          tone: 'emerald',
+          nodes: [
+            { id: 'fs-tools', label: 'Workspace 工具', detail: '读写与 Patch', kind: 'component' },
+            { id: 'pptx-tool', label: 'presentation.build', detail: '原生图表与矢量图', kind: 'component', emphasis: true },
+            { id: 'event-db', label: '轨迹与状态库', detail: 'SQLite + JSONL', kind: 'store' }
+          ]
+        }
+      ],
+      sidebar: {
+        id: 'gov-pillar',
+        title: '贯穿式安全与验收',
+        tone: 'amber',
+        items: [
+          { id: 'lease', label: '宿主能力租约', detail: '最小权限签发' },
+          { id: 'monitor', label: '路径安全门禁', detail: '防越界写盘' },
+          { id: 'verifier', label: '独立交付验收', detail: '结构 + 布局核验' }
+        ]
+      },
+      edges: [
+        { from: 'win-ui', to: 'orchestrator', label: '任务事件流' },
+        { from: 'orchestrator', to: 'pptx-tool', label: '受控调用' },
+        { from: 'orchestrator', to: 'model-gw', label: '推理', bidirectional: true },
+        { from: 'pptx-tool', to: 'verifier', label: '验收', style: 'dashed', tone: 'amber' }
+      ],
+      callout: '所有节点与连接线均为原生可编辑 PPTX 矢量形状，支持在 PowerPoint 与 LibreOffice 中直接调整。'
+    },
+    {
+      layout: 'flowchart',
+      kicker: 'EXECUTION FLOW',
+      title: '任务执行、安全审批与自动续修流程图',
+      direction: 'LR',
+      nodes: [
+        { id: 'start', label: '接收任务', kind: 'start' },
+        { id: 'inspect', label: '采集事实', detail: '读取文档与源码', kind: 'process' },
+        { id: 'gate', label: '需要审批?', kind: 'decision' },
+        { id: 'build', label: '编译 PPTX', detail: '原生图表与矢量图', kind: 'process' },
+        { id: 'verify', label: '验收通过?', kind: 'decision' },
+        { id: 'done', label: '交付产物', kind: 'end' }
+      ],
+      edges: [
+        { from: 'start', to: 'inspect' },
+        { from: 'inspect', to: 'gate' },
+        { from: 'gate', to: 'build', label: '已授权', condition: 'yes' },
+        { from: 'build', to: 'verify' },
+        { from: 'verify', to: 'done', label: 'PASS', condition: 'yes' },
+        { from: 'verify', to: 'build', label: '溢出续修', condition: 'loop' }
+      ],
+      callout: '支持分支判断菱形与回环续修通道，模型只需声明节点与边，坐标与避让路径自动计算。'
+    },
+    {
+      layout: 'sequence',
+      kicker: 'INTERACTION SEQUENCE',
+      title: 'PPT 生成与验收时序交互',
+      actors: [
+        { id: 'user', label: '用户 / UI', detail: '桌面工作台', tone: 'accent' },
+        { id: 'runner', label: 'Task Runner', detail: 'Skill + 模型', tone: 'secondary' },
+        { id: 'builder', label: 'presentation.build', detail: '编译器 + 检查', tone: 'emerald' },
+        { id: 'monitor', label: 'Safety Monitor', detail: '租约与路径', tone: 'amber' }
+      ],
+      messages: [
+        { from: 'user', to: 'runner', label: '提交 PPT 制作需求' },
+        { from: 'runner', to: 'runner', label: '匹配 Skill 并规划架构/流程图' },
+        { from: 'runner', to: 'builder', label: '提交 Deck Spec JSON' },
+        { from: 'builder', to: 'monitor', label: '申请 WRITE_FILE 租约与路径校验' },
+        { from: 'monitor', to: 'builder', label: '签发租约并放行落盘', style: 'dashed' },
+        { from: 'builder', to: 'user', label: '返回 .pptx 摘要与验收报告', style: 'dashed', tone: 'emerald' }
+      ],
+      callout: '每个参与者生命线与编号箭头都由原生形状自动排布，清晰呈现跨模块调用顺序。'
+    },
+    {
+      layout: 'diagram',
+      kicker: 'CUSTOM VECTOR DIAGRAM',
+      title: '自定义 SVG 状态机示意（离线高清光栅化）',
+      svg: `<svg viewBox="0 0 640 360" xmlns="http://www.w3.org/2000/svg">
+        <rect x="24" y="135" width="136" height="68" rx="14" fill="#12263F" stroke="#38BDF8" stroke-width="2.5"/>
+        <text x="92" y="175" text-anchor="middle" fill="#F8FAFC" font-size="18" font-weight="700">PLAN</text>
+        <rect x="252" y="45" width="136" height="68" rx="14" fill="#0E2C27" stroke="#34D399" stroke-width="2.5"/>
+        <text x="320" y="85" text-anchor="middle" fill="#F8FAFC" font-size="18" font-weight="700">EXECUTE</text>
+        <rect x="252" y="230" width="136" height="68" rx="14" fill="#2D2412" stroke="#FBBF24" stroke-width="2.5"/>
+        <text x="320" y="270" text-anchor="middle" fill="#F8FAFC" font-size="18" font-weight="700">REPAIR</text>
+        <rect x="480" y="135" width="136" height="68" rx="14" fill="#1B2142" stroke="#818CF8" stroke-width="2.5"/>
+        <text x="548" y="175" text-anchor="middle" fill="#F8FAFC" font-size="18" font-weight="700">VERIFIED</text>
+        <path d="M 160 155 L 246 86" stroke="#38BDF8" stroke-width="2.5" fill="none"/>
+        <path d="M 388 86 L 474 155" stroke="#34D399" stroke-width="2.5" fill="none"/>
+        <path d="M 474 190 L 392 256" stroke="#FBBF24" stroke-width="2.5" stroke-dasharray="6 4" fill="none"/>
+        <path d="M 320 230 L 320 118" stroke="#FBBF24" stroke-width="2.5" fill="none"/>
+      </svg>`,
+      caption: '离线 SVG 安全校验后按 2x DPI 嵌入 PPTX',
+      bullets: [
+        '阻断 script、事件处理器与外部 URL，确保离线安全',
+        '支持状态机、拓扑图、思维导图等自由矢量表达',
+        '与右侧文字解说并排展示，兼顾直观与重点提炼'
+      ],
+      callout: '原生矢量图 + 自定义 SVG 双轨覆盖全部画图场景'
+    },
+    {
+      layout: 'table',
+      kicker: 'MATRIX',
+      title: '不同任务的推荐增强手段',
+      columns: ['能力缺口', '首选机制', '在 dda 中的落地方式'],
+      rows: [
+        ['外部实时资料', '只读 MCP', 'McpReadOnlyHost 接入外部知识库'],
+        ['领域方法论', 'Skill 插件', 'role-workflows 按任务匹配注入'],
+        ['复杂文档产出', '确定性工具', 'presentation.build 原生编译 .pptx']
+      ],
+      summary: '组合使用 Skill + 专用工具 + 独立验收器，性价比远高于单一机制。'
+    },
+    {
+      layout: 'chart',
+      kicker: 'BENCHMARK',
+      title: '多维度能力提升示意',
+      chart: {
+        type: 'bar',
+        title: '不同方案综合得分（满分 100）',
+        categories: ['版式稳定', '生成速度', '可编辑性', '验收闭环'],
+        series: [
+          { name: '手写 OOXML', values: [55, 45, 78, 50] },
+          { name: 'Deck Spec 编译器', values: [92, 90, 95, 90] }
+        ]
+      },
+      bullets: ['原生 PowerPoint 图表与表格均保持可编辑', '无需目标项目额外安装第三方依赖'],
+      callout: '图表数据与样式保持主题一致'
+    },
+    {
+      layout: 'bullets',
+      kicker: 'GUARDRAILS',
+      title: '安全与治理边界保持不变',
+      bullets: [
+        '输出路径必须通过 RuntimeSafetyMonitor 路径校验',
+        '写文件动作统一走 WRITE_FILE 宿主租约与审计事件',
+        'Skill 仅来自受治理插件，不信任工作区任意文本'
+      ],
+      callout: {
+        title: '核心原则',
+        body: '能力增强绝不绕过安全门禁、路径隔离或证据可核验要求。'
+      }
+    },
+    {
+      layout: 'summary',
+      kicker: 'SUMMARY',
+      title: '核心结论与下一步行动',
+      takeaways: [
+        'Phase 2 已接通按任务自动匹配的 PPT Skill',
+        'Phase 1 已提供原生 .pptx 编译器与 DOM 溢出检查',
+        '后续可按需接入 LibreOffice 终稿视觉审图'
+      ],
+      highlight: {
+        title: '立即可用',
+        body: '直接在任务中提出做 PPT 需求，或通过 CLI 运行 presentation build。'
+      }
+    },
+    {
+      layout: 'sources',
+      kicker: 'SOURCES',
+      title: '参考来源与仓库路径',
+      sources: [
+        { label: 'Plugin 规范', ref: 'docs/PLUGIN_SPEC.md', note: '插件与角色工作流契约' },
+        { label: '交付验收器', ref: 'runtime/src/deliverable-verifier.mjs', note: 'OOXML 与交付核验' }
+      ]
+    }
+  ]
+});
+
+test('buildPresentationBuffer compiles all 15 layouts (including diagrams) into valid OOXML verified by readPptxMetadata', async () => {
+  assert.equal(PRESENTATION_LAYOUTS.length, 15);
+  assert.equal(Object.keys(PRESENTATION_THEMES).length, 6);
+
+  const sample = fullSampleDeck();
+  const { buffer, audit, deck } = await buildPresentationBuffer(sample);
+  assert.ok(buffer.byteLength > 20000, `expected substantial pptx buffer, got ${buffer.byteLength}`);
+  assert.equal(deck.slides.length, 15);
+  assert.equal(audit.ok, true, JSON.stringify(audit.warnings));
+  assert.equal(audit.visualDiagramCount, 5);
+  assert.equal(audit.warningCount, 0, JSON.stringify(audit.warnings));
+
+  // Verify with dda's own strict OOXML parser
+  const meta = await readPptxMetadata(buffer, { includeSlideText: true, includeSourceLinks: true });
+  assert.equal(meta.slideCount, 15);
+  assert.equal(meta.excerpts.length, 15);
+  assert.match(meta.excerpts[0], /dda 本地智能体运行时/);
+  assert.match(meta.excerpts[6], /Task Orchestrator/);
+  assert.match(meta.excerpts[7], /需要审批/);
+  assert.match(meta.excerpts[8], /申请 WRITE_FILE 租约与路径校验/);
+  assert.match(meta.excerpts[14], /docs\/PLUGIN_SPEC\.md/);
+
+  // Verify alternative themes compile cleanly too
+  for (const themeId of Object.keys(PRESENTATION_THEMES)) {
+    const quick = await buildPresentationBuffer({
+      title: `Theme ${themeId}`,
+      theme: themeId,
+      slides: [{ layout: 'cover', title: `Theme ${themeId}` }]
+    });
+    const quickMeta = await readPptxMetadata(quick.buffer);
+    assert.equal(quickMeta.slideCount, 1);
+  }
+});
+
+test('auditDeckSpec flags repetitive layouts, text-only decks, dangling diagram edges, unsafe SVG, and estimated overflow', () => {
+  const crowded = {
+    title: 'Crowded',
+    slides: [
+      { layout: 'bullets', title: 'S1', bullets: ['a'] },
+      { layout: 'bullets', title: 'S2', bullets: ['b'] },
+      {
+        layout: 'bullets',
+        title: '这是一个故意写得非常非常非常非常非常非常长以至于超出建议宽度的超长标题测试示例',
+        bullets: Array.from({ length: 8 }, (_, i) => `要点 ${i + 1}：` + '这是一段非常冗长的测试内容用来触发静态溢出预估告警。'.repeat(3))
+      },
+      { layout: 'two-column', title: 'S4', left: { heading: 'L', bullets: ['x'] }, right: { heading: 'R', bullets: ['y'] } },
+      { layout: 'summary', title: 'S5', takeaways: ['done'] }
+    ]
+  };
+  const audit = auditDeckSpec(crowded);
+  assert.equal(audit.ok, false);
+  assert.equal(audit.visualDiagramCount, 0);
+  const codes = new Set(audit.warnings.map((w) => w.code));
+  assert.ok(codes.has('REPETITIVE_LAYOUT'));
+  assert.ok(codes.has('TITLE_TOO_LONG'));
+  assert.ok(codes.has('TOO_MANY_BULLETS'));
+  assert.ok(codes.has('ESTIMATED_OVERFLOW'));
+  assert.ok(codes.has('LOW_VISUAL_DIVERSITY'));
+
+  // Dangling edge in flowchart & architecture
+  const brokenDiagrams = auditDeckSpec({
+    title: 'Broken Edges',
+    slides: [
+      {
+        layout: 'flowchart',
+        title: '流程图',
+        nodes: [{ id: 'a', label: '开始', kind: 'start' }, { id: 'b', label: '这是一个超级超级超级长的决策菱形判断条件文案', kind: 'decision' }],
+        edges: [{ from: 'a', to: 'missing_node' }]
+      },
+      {
+        layout: 'sequence',
+        title: '时序图',
+        actors: [{ id: 'u', label: 'User' }, { id: 's', label: 'Server' }],
+        messages: [{ from: 'u', to: 'ghost', label: 'ping' }]
+      }
+    ]
+  });
+  const diagCodes = new Set(brokenDiagrams.warnings.map((w) => w.code));
+  assert.ok(diagCodes.has('DANGLING_EDGE'));
+  assert.ok(diagCodes.has('DIAGRAM_LABEL_DENSE'));
+
+  // Unsafe SVG constructs must fail closed
+  for (const badSvg of [
+    '<svg><script>alert(1)</script></svg>',
+    '<svg><rect onclick="evil()"/></svg>',
+    '<svg><image href="https://example.com/x.png"/></svg>',
+    '<svg><foreignObject><div>x</div></foreignObject></svg>',
+    '<div>not svg</div>'
+  ]) {
+    assert.throws(() => auditDeckSpec({
+      title: 'Bad SVG',
+      slides: [{ layout: 'diagram', title: 'Bad', svg: badSvg }]
+    }), /PRESENTATION_SPEC_INVALID/);
+  }
+
+  assert.throws(() => auditDeckSpec({ title: '', slides: [] }), /PRESENTATION_SPEC_INVALID/);
+  assert.throws(() => auditDeckSpec({ title: 'Bad', slides: [{ layout: 'unknown', title: 'X' }] }), /PRESENTATION_SPEC_INVALID/);
+});
+
+test('Playwright 16:9 preview layout checker passes clean deck and catches real DOM overflow', async () => {
+  const sample = fullSampleDeck();
+  const cleanHtml = renderDeckPreviewHtml(sample);
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-preview-'));
+  const shotDir = join(root, 'shots');
+  const cleanResult = await checkDeckPreviewLayout(cleanHtml, { screenshotDir: shotDir });
+
+  // On Windows machines with Edge/Chrome/Chromium, verify real DOM measurement & screenshots
+  if (cleanResult.status !== 'UNAVAILABLE') {
+    assert.equal(cleanResult.status, 'PASS', JSON.stringify(cleanResult));
+    assert.equal(cleanResult.checkedSlides, 15);
+    assert.deepEqual(cleanResult.overflows, []);
+    assert.deepEqual(cleanResult.overlaps, []);
+    assert.deepEqual(cleanResult.outOfBounds, []);
+    assert.equal(cleanResult.screenshots.length, 15);
+    const firstShot = await stat(cleanResult.screenshots[0]);
+    assert.ok(firstShot.size > 1000);
+
+    // Now test an intentionally overflowing slide and verify Playwright catches it
+    const overflowingDeck = {
+      title: 'Overflow Test',
+      slides: [{
+        layout: 'cards',
+        title: '溢出检测用例',
+        cards: [
+          { title: '正常卡片', body: '简短内容。' },
+          {
+            title: '溢出卡片',
+            body: '超长内容。'.repeat(120),
+            bullets: Array.from({ length: 4 }, (_, i) => `超长要点 ${i + 1}：` + '这是一段故意超出卡片高度限制的测试文案。'.repeat(5))
+          },
+          { title: '正常卡片 3', body: '简短内容。' },
+          { title: '正常卡片 4', body: '简短内容。' }
+        ]
+      }]
+    };
+    const overflowResult = await checkDeckPreviewLayout(renderDeckPreviewHtml(overflowingDeck));
+    assert.equal(overflowResult.status, 'ISSUES_FOUND');
+    assert.ok(overflowResult.overflows.some((item) => item.slide === 1 && item.box === 'card-2' && item.overflowY > 10));
+  }
+});
+
+test('CLI presentation themes / validate / build subcommands work end-to-end', async () => {
+  const themesRes = await run(['presentation', 'themes']);
+  assert.equal(themesRes.code, 0, `${themesRes.stderr}\n${themesRes.stdout}`);
+  const themesPayload = JSON.parse(themesRes.stdout.trim());
+  assert.equal(themesPayload.ok, true);
+  assert.equal(themesPayload.defaultTheme, 'huawei-exec');
+  assert.equal(themesPayload.themes.length, 6);
+  assert.equal(themesPayload.layouts.length, 15);
+
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-cli-'));
+  const specPath = join(root, 'deck.json');
+  const outPptx = join(root, 'out.pptx');
+  const outHtml = join(root, 'preview.html');
+  await writeFile(specPath, JSON.stringify(fullSampleDeck()), 'utf8');
+
+  const buildRes = await run(['presentation', 'build', '--spec', specPath, '--output', outPptx, '--preview-html', outHtml]);
+  assert.equal(buildRes.code, 0, `${buildRes.stderr}\n${buildRes.stdout}`);
+  const buildPayload = JSON.parse(buildRes.stdout.trim());
+  assert.equal(buildPayload.ok, true);
+  assert.equal(buildPayload.slideCount, 15);
+  assert.match(buildPayload.contentDigest, /^sha256:[a-f0-9]{64}$/);
+  assert.equal(buildPayload.layoutAudit.ok, true);
+
+  const bytes = await readFile(outPptx);
+  const meta = await readPptxMetadata(bytes);
+  assert.equal(meta.slideCount, 15);
+  const previewText = await readFile(outHtml, 'utf8');
+  assert.match(previewText, /dda 本地智能体运行时/);
+});
+
+test('runTask executes governed presentation.build tool and passes deliverable-verifier', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-tool-e2e-'));
+  const workspace = join(root, 'workspace');
+  await mkdir(join(workspace, 'out'), { recursive: true });
+  await writeFile(join(workspace, 'README.md'), '# Demo Project\nVerified architecture summary.\n', 'utf8');
+
+  const deckPayload = {
+    title: 'Demo Project 介绍',
+    theme: 'light-exec',
+    slides: [
+      { layout: 'cover', title: 'Demo Project 介绍', subtitle: '基于仓库真实内容生成' },
+      {
+        layout: 'architecture',
+        title: '核心系统架构',
+        layers: [
+          { title: '交互层', nodes: [{ id: 'ui', label: 'Desktop UI' }] },
+          { title: '内核层', nodes: [{ id: 'rt', label: 'Runtime Engine' }, { id: 'db', label: 'SQLite Store', kind: 'store' }] }
+        ],
+        edges: [{ from: 'ui', to: 'rt', label: 'IPC' }]
+      },
+      {
+        layout: 'flowchart',
+        title: '受控执行流程',
+        nodes: [
+          { id: 's', label: '开始', kind: 'start' },
+          { id: 'c', label: '通过校验?', kind: 'decision' },
+          { id: 'e', label: '完成', kind: 'end' }
+        ],
+        edges: [
+          { from: 's', to: 'c' },
+          { from: 'c', to: 'e', label: 'PASS', condition: 'yes' }
+        ]
+      },
+      { layout: 'sources', title: '参考来源', sources: [{ label: '项目文档', ref: 'README.md' }] }
+    ]
+  };
+
+  let modelRound = 0;
+  let observedToolResult;
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (request.url?.endsWith('/jev')) {
+      const preferredChoices = ['full-executor', 'ALLOW', 'SUFFICIENT', 'NONE', 'LOCAL_CONTINUE', 'PASS', 'STOP_SUCCESS'];
+      const answers = Object.fromEntries(Object.entries(body.questions ?? {}).map(([name, question]) => {
+        const criteria = question?.criteria ?? {};
+        const keys = Object.keys(criteria);
+        const choice = preferredChoices.find((candidate) => keys.includes(candidate)) ?? keys[0];
+        return [name, choice === undefined ? null : { choice }];
+      }));
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ answers }));
+      return;
+    }
+
+    modelRound += 1;
+    response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    if (modelRound === 1) {
+      const encodedName = encodeToolName('presentation.build');
+      const advertisedNames = (body.tools ?? []).map((tool) => tool.function?.name ?? tool.name);
+      assert.ok(advertisedNames.includes(encodedName), `expected ${encodedName} in tools: ${JSON.stringify(advertisedNames)}`);
+      const args = JSON.stringify({ path: 'out/demo.pptx', deck: deckPayload, checkLayout: true });
+      response.write(`data: ${JSON.stringify({
+        choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_pptx_1', type: 'function', function: { name: encodedName, arguments: args } }] }, finish_reason: null }]
+      })}\n\n`);
+      response.write('data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n');
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+
+    const toolMsg = (body.messages ?? []).findLast((m) => m.role === 'tool');
+    if (toolMsg?.content) observedToolResult = JSON.parse(toolMsg.content);
+    response.write('data: {"choices":[{"delta":{"content":"已生成 4 页演示文稿 out/demo.pptx（主题 light-exec），末页包含来源 README.md，并通过结构与布局检查。"},"finish_reason":null}]}\n\n');
+    response.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    response.end('data: [DONE]\n\n');
+  });
+  t.after(() => { server.closeAllConnections?.(); server.close(); });
+  await listenOnFetchablePort(server);
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+
+  const db = join(root, 'state.db');
+  const res = await run([
+    'task', '--provider', 'deepseek',
+    '--workspace', workspace,
+    '--harness-event-store', db,
+    '--lease-capabilities', 'file.write',
+    '--prompt', '请生成演示文稿 out/demo.pptx，共 4 页介绍项目，末页列出仓库文件路径来源。'
+  ], {
+    LOCALAPPDATA: root,
+    APPDATA: root,
+    XDG_CONFIG_HOME: root,
+    XDG_DATA_HOME: root,
+    DDA_DATA_DIR: root,
+    DEEPSEEK_API_KEY: 'test-key',
+    DEEPSEEK_BASE_URL: `http://127.0.0.1:${address.port}`,
+    DDA_TRAJECTORY_STORE: join(root, 'trajectory.jsonl'),
+    DDA_HARNESS_EVENT_STORE: db,
+    DDA_DECISION_TRACE_STORE: join(root, 'decision-trace.json'),
+    DDA_JEV_ENABLED: '1',
+    DDA_JEV_ENFORCE: '1',
+    DDA_JEV_ENDPOINT: `http://127.0.0.1:${address.port}/jev`,
+    DDA_JEV_API_KEY_ENV: 'DDA_TEST_JEV_KEY',
+    DDA_TEST_JEV_KEY: 'pptx-e2e-key'
+  });
+
+  assert.equal(res.code, 0, `${res.stderr}\n${res.stdout}`);
+  const payload = JSON.parse(res.stdout.trim());
+  assert.equal(payload.ok, true);
+  assert.equal(payload.verification?.status, 'PASS', JSON.stringify(payload.verification));
+  assert.deepEqual(payload.roleWorkflows, {
+    executor: ['presentation-workflows:presentation-authoring']
+  });
+
+  assert.equal(observedToolResult?.ok, true);
+  assert.equal(observedToolResult?.path, 'out/demo.pptx');
+  assert.equal(observedToolResult?.slideCount, 4);
+  assert.equal(observedToolResult?.layoutAudit?.ok, true);
+
+  const writtenBytes = await readFile(join(workspace, 'out/demo.pptx'));
+  const writtenMeta = await readPptxMetadata(writtenBytes, { includeSlideText: true });
+  assert.equal(writtenMeta.slideCount, 4);
+  assert.match(writtenMeta.excerpts[3], /README\.md/);
+});
+
+test('presentation.build tool schema accepts natural actor/diagram aliases and reports actionable anyOf errors', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-schema-'));
+  await mkdir(join(root, 'out'), { recursive: true });
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root });
+  const registry = createToolRegistry({ allowSideEffects: true });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+
+  const deckWithAliases = {
+    title: 'Alias Compatibility Deck',
+    theme: 'dark-tech',
+    slides: [
+      {
+        layout: 'metrics',
+        title: '核心指标',
+        metrics: [{ value: 15, title: '内置版式', description: '含 4 类原生矢量图' }]
+      },
+      {
+        layout: 'architecture',
+        title: '系统分层',
+        layers: [
+          { name: '交互层', tone: 'blue', nodes: [{ id: 'ui', title: 'Desktop UI', type: 'client' }] },
+          { label: '内核层', tone: 'green', nodes: [{ id: 'rt', name: 'Runtime', description: '调度与门禁', type: 'service' }] }
+        ],
+        sidebar: { label: '安全门禁', tone: 'orange', items: [{ title: '路径校验', subtitle: '防越界' }] },
+        edges: [{ from: 'ui', to: 'rt', text: 'IPC' }],
+        callout: { title: '结论', text: '原生矢量对象可直接编辑' }
+      },
+      {
+        layout: 'flowchart',
+        title: '审批流',
+        direction: 'lr',
+        nodes: [
+          { id: 's', title: '开始', type: 'start' },
+          { id: 'd', name: '通过?', type: 'decision', subtitle: '自动验收' },
+          { id: 'e', label: '完成', type: 'end' }
+        ],
+        edges: [
+          { from: 's', to: 'd' },
+          { from: 'd', to: 'e', text: '是', condition: 'yes' }
+        ]
+      },
+      {
+        layout: 'sequence',
+        title: '五方交互时序',
+        actors: [
+          '用户',
+          { id: 'ui', name: '桌面端', subtitle: 'Tauri UI', tone: 'blue' },
+          { id: 'runner', title: 'Task Runner', description: '多轮编排', tone: 'purple' },
+          { label: 'Safety Monitor', role: '租约与门禁', tone: 'orange' },
+          { id: 'store', name: 'SQLite 状态库', description: '事件持久化与只读投影', kind: 'store', tone: 'slate' }
+        ],
+        messages: [
+          { from: '用户', to: 'ui', text: '发起任务' },
+          { from: 'ui', to: 'runner', label: '派发执行' },
+          { from: 'runner', to: 'a4', label: '请求租约' },
+          { from: 'a4', to: 'store', text: '落盘审计事件', async: true }
+        ],
+        callout: { title: '边界', body: '所有写操作都记录审计事件' }
+      }
+    ]
+  };
+
+  const normalized = normalizeDeckSpec(deckWithAliases);
+  assert.equal(normalized.slides[1].callout, '结论：原生矢量对象可直接编辑');
+  assert.equal(normalized.slides[3].actors.length, 5);
+  assert.equal(normalized.slides[3].actors[4].label, 'SQLite 状态库');
+  assert.equal(normalized.slides[3].messages[0].from, 'a1');
+  assert.equal(normalized.slides[3].messages[3].style, 'dashed');
+
+  const result = await registry.invoke('presentation.build', {
+    path: 'out/aliases.pptx',
+    deck: deckWithAliases,
+    checkLayout: false
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.slideCount, 4);
+  assert.equal(result.layoutAudit.warnings.filter((w) => w.code === 'DANGLING_EDGE').length, 0);
+
+  // When an actor truly violates the schema, the error must explain the exact field reason inside anyOf.
+  await assert.rejects(
+    registry.invoke('presentation.build', {
+      path: 'out/bad.pptx',
+      checkLayout: false,
+      deck: {
+        title: 'Bad Actor Deck',
+        slides: [{
+          layout: 'sequence',
+          title: 'Bad Sequence',
+          actors: [
+            { id: 'a1', label: 'A1' },
+            { id: 'a2', label: 'A2', unknownActorProp: 'nope' }
+          ],
+          messages: [{ from: 'a1', to: 'a2', label: 'ping' }]
+        }]
+      }
+    }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.deck\.slides\[0\]\.actors\[1\] does not satisfy anyOf \(input\.deck\.slides\[0\]\.actors\[1\]\.unknownActorProp is not allowed\)/);
+      return true;
+    }
+  );
+});
+
+test('presentation.build and CLI preserve pre-existing .pptx files by automatically creating new versioned files', async () => {
+  assert.equal(
+    formatVersionedPresentationPath(parseVersionedPresentationPath('docs/dda-project-intro.pptx'), 2),
+    'docs/dda-project-intro-v2.pptx'
+  );
+  const parsedV2 = parseVersionedPresentationPath('docs/dda-project-intro-v2.pptx');
+  assert.equal(parsedV2.version, 2);
+  assert.equal(formatVersionedPresentationPath(parsedV2, 3), 'docs/dda-project-intro-v3.pptx');
+  const parsedUnderscore = parseVersionedPresentationPath('docs/dda_intro_v3.pptx');
+  assert.equal(parsedUnderscore.version, 3);
+  assert.equal(formatVersionedPresentationPath(parsedUnderscore, 4), 'docs/dda_intro_v4.pptx');
+  assert.equal(parseVersionedPresentationPath('docs/-v2.pptx').version, 1);
+
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-versioning-'));
+  await mkdir(join(root, 'docs'), { recursive: true });
+  const originalContent = Buffer.from('original-v1-pptx-sentinel', 'utf8');
+  const originalPath = join(root, 'docs', 'dda-project-intro.pptx');
+  await writeFile(originalPath, originalContent);
+  const originalPreviewPath = join(root, 'docs', 'preview.html');
+  await writeFile(originalPreviewPath, '<html>original preview</html>', 'utf8');
+
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root });
+  const registry = createToolRegistry({ allowSideEffects: true });
+  const leasedPaths = [];
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability, request }) => {
+      leasedPaths.push(request.path);
+      return monitor.issueLease({ capabilities: [capability] });
+    }
+  });
+
+  const makeDeck = (title) => ({
+    title,
+    theme: 'dark-tech',
+    slides: [{ layout: 'cover', title }]
+  });
+
+  // 1. Pre-existing file must NOT be overwritten; tool auto-creates -v2 and leases the v2 path
+  const v2 = await registry.invoke('presentation.build', {
+    path: 'docs/dda-project-intro.pptx',
+    previewHtmlPath: 'docs/preview.html',
+    deck: makeDeck('第二版初稿'),
+    checkLayout: false
+  });
+  assert.equal(v2.ok, true);
+  assert.equal(v2.path, 'docs/dda-project-intro-v2.pptx');
+  assert.equal(v2.versioned, true);
+  assert.equal(v2.version, 2);
+  assert.equal(v2.versionedFrom, 'docs/dda-project-intro.pptx');
+  assert.equal(v2.previewHtmlPath, 'docs/preview-v2.html');
+  assert.equal(leasedPaths.at(-1), 'docs/dda-project-intro-v2.pptx');
+  assert.deepEqual(await readFile(originalPath), originalContent, 'original v1 .pptx must remain untouched');
+  assert.equal(await readFile(originalPreviewPath, 'utf8'), '<html>original preview</html>');
+
+  // 2. Refining the newly created v2 within the same run updates v2 in place instead of spawning v3
+  const v2Refined = await registry.invoke('presentation.build', {
+    path: 'docs/dda-project-intro-v2.pptx',
+    previewHtmlPath: 'docs/preview-v2.html',
+    deck: makeDeck('第二版精修'),
+    checkLayout: false
+  });
+  assert.equal(v2Refined.ok, true);
+  assert.equal(v2Refined.path, 'docs/dda-project-intro-v2.pptx');
+  assert.equal(v2Refined.versioned, undefined);
+  assert.notEqual(v2Refined.contentDigest, v2.contentDigest);
+  const v2Meta = await readPptxMetadata(await readFile(join(root, 'docs', 'dda-project-intro-v2.pptx')), { includeSlideText: true });
+  assert.match(v2Meta.excerpts[0], /第二版精修/);
+
+  // 3. A fresh run (new registerPresentationTools instance) targeting either v1 or v2 creates v3
+  const registryRun2 = createToolRegistry({ allowSideEffects: true });
+  registerPresentationTools(registryRun2, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+  const v3 = await registryRun2.invoke('presentation.build', {
+    path: 'docs/dda-project-intro.pptx',
+    deck: makeDeck('第三版'),
+    checkLayout: false
+  });
+  assert.equal(v3.ok, true);
+  assert.equal(v3.path, 'docs/dda-project-intro-v3.pptx');
+  assert.equal(v3.versioned, true);
+  assert.equal(v3.version, 3);
+  assert.deepEqual(await readFile(originalPath), originalContent, 'original v1 still untouched after v3');
+
+  // 4. Explicit overwrite:true replaces the target file in place
+  const overwritten = await registryRun2.invoke('presentation.build', {
+    path: 'docs/dda-project-intro.pptx',
+    deck: makeDeck('显式覆盖版'),
+    checkLayout: false,
+    overwrite: true
+  });
+  assert.equal(overwritten.ok, true);
+  assert.equal(overwritten.path, 'docs/dda-project-intro.pptx');
+  assert.equal(overwritten.versioned, undefined);
+  const overwrittenMeta = await readPptxMetadata(await readFile(originalPath), { includeSlideText: true });
+  assert.match(overwrittenMeta.excerpts[0], /显式覆盖版/);
+
+  // 5. CLI presentation build also auto-versions pre-existing files unless --overwrite is passed
+  const cliSpec = join(root, 'deck.json');
+  const cliOut = join(root, 'cli-deck.pptx');
+  await writeFile(cliSpec, JSON.stringify(makeDeck('CLI V1')), 'utf8');
+  const cliFirst = await run(['presentation', 'build', '--spec', cliSpec, '--output', cliOut, '--no-visual-check']);
+  assert.equal(cliFirst.code, 0, `${cliFirst.stderr}\n${cliFirst.stdout}`);
+  const cliFirstPayload = JSON.parse(cliFirst.stdout.trim());
+  assert.equal(cliFirstPayload.output, cliOut);
+  assert.equal(cliFirstPayload.versioned, undefined);
+  const cliV1Bytes = await readFile(cliOut);
+
+  await writeFile(cliSpec, JSON.stringify(makeDeck('CLI V2')), 'utf8');
+  const cliSecond = await run(['presentation', 'build', '--spec', cliSpec, '--output', cliOut, '--no-visual-check']);
+  assert.equal(cliSecond.code, 0, `${cliSecond.stderr}\n${cliSecond.stdout}`);
+  const cliSecondPayload = JSON.parse(cliSecond.stdout.trim());
+  assert.equal(cliSecondPayload.versioned, true);
+  assert.equal(cliSecondPayload.version, 2);
+  assert.equal(cliSecondPayload.output, join(root, 'cli-deck-v2.pptx'));
+  assert.deepEqual(await readFile(cliOut), cliV1Bytes, 'CLI v1 output must remain untouched');
+});
+
+test('runTask auto-versions pre-existing named .pptx deliverable and still passes deliverable-verifier', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-version-e2e-'));
+  const workspace = join(root, 'workspace');
+  await mkdir(join(workspace, 'docs'), { recursive: true });
+  await writeFile(join(workspace, 'README.md'), '# Demo Project\n', 'utf8');
+  const existingDeckBytes = (await buildPresentationBuffer({
+    title: '旧版本介绍',
+    theme: 'dark-tech',
+    slides: [{ layout: 'cover', title: '旧版本介绍' }]
+  })).buffer;
+  const existingPath = join(workspace, 'docs', 'dda-project-intro.pptx');
+  await writeFile(existingPath, existingDeckBytes);
+
+  const deckPayload = {
+    title: '新版本介绍',
+    theme: 'light-exec',
+    slides: [
+      { layout: 'cover', title: '新版本介绍', subtitle: '保留旧版并新建 v2' },
+      { layout: 'sources', title: '参考来源', sources: [{ label: '项目文档', ref: 'README.md' }] }
+    ]
+  };
+
+  let modelRound = 0;
+  let observedToolResult;
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (request.url?.endsWith('/jev')) {
+      const preferredChoices = ['full-executor', 'ALLOW', 'SUFFICIENT', 'NONE', 'LOCAL_CONTINUE', 'PASS', 'STOP_SUCCESS'];
+      const answers = Object.fromEntries(Object.entries(body.questions ?? {}).map(([name, question]) => {
+        const keys = Object.keys(question?.criteria ?? {});
+        const choice = preferredChoices.find((candidate) => keys.includes(candidate)) ?? keys[0];
+        return [name, choice === undefined ? null : { choice }];
+      }));
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ answers }));
+      return;
+    }
+
+    modelRound += 1;
+    response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    if (modelRound === 1) {
+      const encodedName = encodeToolName('presentation.build');
+      const args = JSON.stringify({ path: 'docs/dda-project-intro.pptx', deck: deckPayload, checkLayout: false });
+      response.write(`data: ${JSON.stringify({
+        choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_pptx_ver_1', type: 'function', function: { name: encodedName, arguments: args } }] }, finish_reason: null }]
+      })}\n\n`);
+      response.write('data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n');
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+
+    const toolMsg = (body.messages ?? []).findLast((m) => m.role === 'tool');
+    if (toolMsg?.content) observedToolResult = JSON.parse(toolMsg.content);
+    response.write('data: {"choices":[{"delta":{"content":"已保留原文件 docs/dda-project-intro.pptx，并新建版本 docs/dda-project-intro-v2.pptx（共 2 页，末页包含来源 README.md）。"},"finish_reason":null}]}\n\n');
+    response.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    response.end('data: [DONE]\n\n');
+  });
+  t.after(() => { server.closeAllConnections?.(); server.close(); });
+  await listenOnFetchablePort(server);
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+
+  const db = join(root, 'state.db');
+  const res = await run([
+    'task', '--provider', 'deepseek',
+    '--workspace', workspace,
+    '--harness-event-store', db,
+    '--lease-capabilities', 'file.write',
+    '--prompt', '请重新生成演示文稿 docs/dda-project-intro.pptx，共 2 页，末页列出仓库文件路径来源。'
+  ], {
+    LOCALAPPDATA: root,
+    APPDATA: root,
+    XDG_CONFIG_HOME: root,
+    XDG_DATA_HOME: root,
+    DDA_DATA_DIR: root,
+    DEEPSEEK_API_KEY: 'test-key',
+    DEEPSEEK_BASE_URL: `http://127.0.0.1:${address.port}`,
+    DDA_TRAJECTORY_STORE: join(root, 'trajectory.jsonl'),
+    DDA_HARNESS_EVENT_STORE: db,
+    DDA_DECISION_TRACE_STORE: join(root, 'decision-trace.json'),
+    DDA_JEV_ENABLED: '1',
+    DDA_JEV_ENFORCE: '1',
+    DDA_JEV_ENDPOINT: `http://127.0.0.1:${address.port}/jev`,
+    DDA_JEV_API_KEY_ENV: 'DDA_TEST_JEV_KEY',
+    DDA_TEST_JEV_KEY: 'pptx-ver-e2e-key'
+  });
+
+  assert.equal(res.code, 0, `${res.stderr}\n${res.stdout}`);
+  const payload = JSON.parse(res.stdout.trim());
+  assert.equal(payload.ok, true);
+  assert.equal(payload.verification?.status, 'PASS', JSON.stringify(payload.verification));
+  assert.equal(observedToolResult?.path, 'docs/dda-project-intro-v2.pptx');
+  assert.equal(observedToolResult?.versioned, true);
+  assert.equal(observedToolResult?.version, 2);
+  assert.equal(observedToolResult?.versionedFrom, 'docs/dda-project-intro.pptx');
+  assert.deepEqual(await readFile(existingPath), existingDeckBytes, 'existing original .pptx must not be replaced');
+  const v2Meta = await readPptxMetadata(await readFile(join(workspace, 'docs', 'dda-project-intro-v2.pptx')), { includeSlideText: true });
+  assert.equal(v2Meta.slideCount, 2);
+  assert.match(v2Meta.excerpts[0], /新版本介绍/);
+  assert.match(v2Meta.excerpts[1], /README\.md/);
+});
+
+test('built-in huawei-exec and huawei-keynote themes, aliases, style chrome, and slide.takeaway compile cleanly without layout issues', async () => {
+  const execDeck = {
+    title: '智能体运行时架构演进汇报',
+    subtitle: '结论先行 · 华为红黑汇报风格验证',
+    theme: 'huawei-exec',
+    author: 'Architecture Group',
+    date: '2026-12-03',
+    slides: [
+      {
+        layout: 'cover',
+        kicker: 'EXECUTIVE BRIEFING',
+        title: 'dda 受控运行时架构升级方案',
+        subtitle: '以安全门禁、结构化编译与独立验收构筑可信交付底座',
+        tags: ['受控执行', '华为汇报', '架构演进']
+      },
+      {
+        layout: 'two-column',
+        kicker: '01 / 核心结论',
+        title: '从脚本拼装转向结构化风格引擎，交付一致性显著提升',
+        left: {
+          badge: '现状痛点',
+          heading: '固定主题难以适配客户模板',
+          bullets: ['仅支持 4 套写死色板，无法匹配企业 VI', '无法自动读取参考 PPT 的色彩与版式', '圆角卡片风与高密度汇报场景冲突']
+        },
+        right: {
+          badge: '目标方案',
+          heading: '内置华为风格 + 参考文件风格提取',
+          bullets: ['内置 huawei-exec / huawei-keynote 主题与写作规范', '支持参考 .pptx/.css 自动提取色彩、字体与版式', '支持直角、结论栏与页脚分割线等企业规范']
+        },
+        takeaway: '核心结论：通过内置华为风格与参考文件风格提取，实现开箱即用与模板精准复刻。'
+      },
+      {
+        layout: 'architecture',
+        kicker: '02 / 架构设计',
+        title: '风格提取与受控编译形成端到端确定性流水线',
+        layers: [
+          { id: 'in', title: '参考输入层', tone: 'accent', nodes: [{ id: 'ref-pptx', label: '参考 PPTX / 模板' }, { id: 'ref-css', label: '品牌规范 CSS/MD' }] },
+          { id: 'core', title: '风格引擎层', tone: 'secondary', nodes: [{ id: 'inspect', label: 'inspect_style 解析器', emphasis: true }, { id: 'compile', label: 'presentation.build', emphasis: true }] }
+        ],
+        edges: [
+          { from: 'ref-pptx', to: 'inspect', label: '提取色板/字体' },
+          { from: 'inspect', to: 'compile', label: '注入 customTheme' }
+        ],
+        takeaway: '所有读取与落盘均经 RuntimeSafetyMonitor 校验，不解包媒体到磁盘。'
+      }
+    ]
+  };
+
+  const { deck, buffer, audit } = await buildPresentationBuffer(execDeck);
+  assert.equal(deck.themeId, 'huawei-exec');
+  assert.equal(deck.theme.accent, 'C7000B');
+  assert.equal(deck.theme.bg, 'FFFFFF');
+  assert.equal(deck.theme.coverBg, 'FFFFFF');
+  assert.equal(deck.theme.tableHeaderBg, '2B303A');
+  assert.equal(deck.style.cornerStyle, 'subtle');
+  assert.equal(deck.style.headerStyle, 'executive');
+  assert.equal(deck.style.coverStyle, 'executive');
+  assert.equal(deck.style.cardStyle, 'outlined');
+  assert.equal(deck.style.density, 'compact');
+  assert.equal(deck.style.footerRule, true);
+  assert.equal(audit.ok, true, JSON.stringify(audit.warnings));
+
+  const meta = await readPptxMetadata(buffer, { includeSlideText: true });
+  assert.equal(meta.slideCount, 3);
+  assert.match(meta.excerpts[1], /核心结论/);
+
+  const html = renderDeckPreviewHtml(deck);
+  assert.match(html, /--accent:\s*#C7000B/i);
+  assert.match(html, /--table-head-bg:\s*#2B303A/i);
+  assert.match(html, /--radius:\s*3px/i);
+  assert.match(html, /class="cover-exec-rail"/i);
+  assert.match(html, /data-box="slide-takeaway"/);
+
+  const visual = await checkDeckPreviewLayout(html);
+  assert.notEqual(visual.status, 'ISSUES_FOUND', JSON.stringify(visual));
+
+  // Verify huawei-keynote and friendly aliases ('华为风格', 'huawei-dark')
+  const { deck: keynoteDeck } = await buildPresentationBuffer({
+    title: '华为发布会黑红风格测试',
+    theme: 'huawei-keynote',
+    slides: [
+      { layout: 'cover', title: '下一代端侧智能体发布会', subtitle: '全栈受控 · 极致可靠' },
+      { layout: 'metrics', kicker: '01 / 核心指标', title: '核心性能与交付可靠性全面领先', metrics: [{ value: '15', label: '原生版式' }, { value: '100%', label: 'OOXML 校验' }] }
+    ]
+  });
+  assert.equal(keynoteDeck.themeId, 'huawei-keynote');
+  assert.equal(keynoteDeck.theme.isDark, true);
+  assert.equal(keynoteDeck.theme.accent, 'E60012');
+  assert.equal(keynoteDeck.style.headerStyle, 'executive');
+
+  const { deck: aliasDeck } = await buildPresentationBuffer({
+    title: '中文别名解析测试',
+    theme: '华为风格',
+    slides: [{ layout: 'cover', title: '中文别名解析测试' }]
+  });
+  assert.equal(aliasDeck.themeId, 'huawei-exec');
+
+  // Omitting theme defaults to huawei-exec (Huawei executive style)
+  assert.equal(DEFAULT_THEME, 'huawei-exec');
+  const { deck: defaultDeck } = await buildPresentationBuffer({
+    title: '默认华为风格验证',
+    slides: [{ layout: 'cover', title: '默认华为风格验证' }]
+  });
+  assert.equal(defaultDeck.themeId, 'huawei-exec');
+  assert.equal(defaultDeck.theme.accent, 'C7000B');
+  assert.equal(defaultDeck.style.headerStyle, 'executive');
+  assert.equal(defaultDeck.style.density, 'compact');
+});
+
+test('presentation.inspect_style extracts real style from reference .pptx and .css, and presentation.build applies referenceStylePath', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-ref-style-'));
+  await mkdir(join(root, 'ref'), { recursive: true });
+  await mkdir(join(root, 'out'), { recursive: true });
+
+  // 1. Create a real Huawei-like reference .pptx (dark charcoal cover, crisp white body, crimson accent, sharp corners)
+  const { buffer: refPptxBytes } = await buildPresentationBuffer({
+    title: '华为风格参考模板',
+    customTheme: {
+      bg: 'FFFFFF',
+      surface: 'F7F8FA',
+      border: 'D8DDE6',
+      title: '111827',
+      body: '374151',
+      accent: 'C7000B',
+      accentSecondary: '1F2937',
+      coverBg: '14171F',
+      coverAccent: 'C7000B',
+      fontCjk: 'Microsoft YaHei',
+      fontLatin: 'Arial'
+    },
+    style: {
+      cornerStyle: 'sharp',
+      headerStyle: 'executive',
+      coverStyle: 'executive',
+      footerRule: true,
+      density: 'compact'
+    },
+    slides: [
+      { layout: 'cover', title: '华为风格参考模板', subtitle: '深色封面 + 白底红黑正文' },
+      {
+        layout: 'two-column',
+        title: '核心业务进展总览',
+        left: { heading: '关键成果', bullets: ['指标达成率 98%', '核心架构全量切换'] },
+        right: { heading: '风险与对策', bullets: ['收敛遗留接口', '建立回归门禁'] }
+      },
+      {
+        layout: 'table',
+        title: '季度里程碑矩阵',
+        columns: ['阶段', '目标', '状态'],
+        rows: [['Q1', '架构解耦', '已完成'], ['Q2', '性能达标', '进行中']]
+      }
+    ]
+  });
+  await writeFile(join(root, 'ref', 'huawei-template.pptx'), refPptxBytes);
+
+  // Also create a CSS/MD reference style file and a sensitive .env file
+  await writeFile(join(root, 'ref', 'brand.css'), `
+    :root {
+      --bg: #FFFFFF;
+      --surface: #F5F6F8;
+      --accent: #CF0A2C;
+      --secondary: #1F2937;
+      --title: #111827;
+      --body: #374151;
+      font-family: "HarmonyOS Sans SC", "Arial", sans-serif;
+    }
+    .card { border-radius: 0px; }
+  `, 'utf8');
+  await writeFile(join(root, '.env'), 'SECRET=123\n', 'utf8');
+
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root });
+  const registry = createToolRegistry({ allowSideEffects: true });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+
+  // 2. Inspect .pptx reference style
+  const pptxStyle = await registry.invoke('presentation.inspect_style', { path: 'ref/huawei-template.pptx' });
+  assert.equal(pptxStyle.ok, true);
+  assert.equal(pptxStyle.sourceFormat, 'pptx');
+  assert.equal(pptxStyle.slideCount, 3);
+  assert.equal(pptxStyle.palette.dominantBodyBg, 'FFFFFF');
+  assert.equal(pptxStyle.palette.coverBg, '14171F');
+  assert.equal(pptxStyle.recommendedStyle.customTheme.bg, 'FFFFFF');
+  assert.equal(pptxStyle.recommendedStyle.customTheme.accent, 'C7000B');
+  assert.equal(pptxStyle.recommendedStyle.customTheme.coverBg, '14171F');
+  assert.equal(pptxStyle.recommendedStyle.customTheme.isDark, false);
+  assert.equal(pptxStyle.recommendedStyle.style.cornerStyle, 'sharp');
+  assert.equal(pptxStyle.chrome.coverDistinctFromBody, true);
+  assert.equal(pptxStyle.slideSamples.length, 3);
+  assert.equal(pptxStyle.slideSamples[2].hasTable, true);
+
+  // 3. Inspect .css reference style
+  const cssStyle = await registry.invoke('presentation.inspect_style', { path: 'ref/brand.css' });
+  assert.equal(cssStyle.ok, true);
+  assert.equal(cssStyle.recommendedStyle.customTheme.bg, 'FFFFFF');
+  assert.equal(cssStyle.recommendedStyle.customTheme.accent, 'CF0A2C');
+  assert.equal(cssStyle.recommendedStyle.customTheme.fontCjk, 'HarmonyOS Sans SC');
+  assert.equal(cssStyle.recommendedStyle.style.cornerStyle, 'sharp');
+
+  // 4. Security check: sensitive paths are rejected
+  await assert.rejects(
+    () => registry.invoke('presentation.inspect_style', { path: '.env' }),
+    (err) => err?.code === 'SAFETY_WORKSPACE_SENSITIVE_PATH'
+  );
+
+  // 5. Build a new deck automatically inheriting referenceStylePath
+  const built = await registry.invoke('presentation.build', {
+    path: 'out/followed.pptx',
+    referenceStylePath: 'ref/huawei-template.pptx',
+    previewHtmlPath: 'out/followed.html',
+    checkLayout: false,
+    deck: {
+      title: '按参考文件风格生成的新汇报',
+      slides: [
+        { layout: 'cover', title: '按参考文件风格生成的新汇报', subtitle: '自动复刻参考 PPT 配色与版式' },
+        {
+          layout: 'bullets',
+          title: '无需手动填色即可匹配参考风格',
+          bullets: ['自动提取红黑白色板', '自动保留深色封面与白底正文对比', '自动沿用直角企业卡片风格'],
+          takeaway: '参考文件即母版：一次指定，全套配色与版式自动对齐。'
+        }
+      ]
+    }
+  });
+  assert.equal(built.ok, true);
+  assert.equal(built.referenceStylePath, 'ref/huawei-template.pptx');
+  assert.equal(built.style.cornerStyle, 'sharp');
+
+  const previewHtml = await readFile(join(root, 'out', 'followed.html'), 'utf8');
+  assert.match(previewHtml, /--accent:\s*#C7000B/i);
+  assert.match(previewHtml, /--bg:\s*#FFFFFF/i);
+  assert.match(previewHtml, /background:#14171F/i);
+  assert.match(previewHtml, /--radius:\s*0px/i);
+
+  // 6. Verify CLI inspect-style & --reference-style build
+  const cliInspect = await run(['presentation', 'inspect-style', '--file', join(root, 'ref', 'huawei-template.pptx')]);
+  assert.equal(cliInspect.code, 0, cliInspect.stderr);
+  const cliInspectJson = JSON.parse(cliInspect.stdout.trim());
+  assert.equal(cliInspectJson.ok, true);
+  assert.equal(cliInspectJson.recommendedStyle.customTheme.accent, 'C7000B');
+});
+
+test('summary and sibling layouts normalize natural field aliases cleanly while rejecting empty summary slides', async () => {
+  const normalized = normalizeDeckSpec({
+    title: 'Alias Tolerance Deck',
+    slides: [
+      {
+        layout: 'summary',
+        title: '来自 items 对象的总结',
+        items: [
+          { title: '边界清晰', detail: '权限档位与确认点分离' },
+          'AI 审校默认关闭'
+        ],
+        callout: { title: '核验边界', body: '全部配置项取自官方文档。' }
+      },
+      {
+        layout: 'summary',
+        title: '来自 insights 的总结',
+        takeaways: [],
+        insights: ['规则层决定放行', '数据层决定可回滚']
+      },
+      {
+        layout: 'summary',
+        title: '来自 summary 多行文本的总结',
+        summary: '- 第一条结论\n- 第二条结论',
+        highlight: { heading: '下一步', text: '补齐运行时实测' }
+      },
+      {
+        layout: 'summary',
+        title: '来自单数 takeaway 的总结',
+        takeaway: '判断风险先看三个开关：权限档位、AI 防护、MCP 来源。',
+        cta: '复核所有默认开关'
+      },
+      {
+        layout: 'summary',
+        title: '来自 cards 的总结',
+        cards: [
+          { title: '能力放开', body: '全局开关粒度' },
+          { title: '保护放开', body: '逐条规则粒度' }
+        ]
+      },
+      {
+        layout: 'summary',
+        title: '来自 highlight 兜底的总结',
+        highlight: { title: '核心建议', body: '保持沙箱默认开启并定期审计。' }
+      },
+      {
+        layout: 'bullets',
+        title: '对象 items 不应出现 [object Object]',
+        items: [{ title: '规则拦截', detail: '文件三态与命令前缀' }]
+      },
+      {
+        layout: 'agenda',
+        title: '来自 bullets 的目录',
+        bullets: ['背景与定位', '安全边界']
+      },
+      {
+        layout: 'flow',
+        title: '来自 items 的流程',
+        items: [{ title: '采集事实', detail: '读取官方文档' }, { title: '生成结论', detail: '输出结构化幻灯片' }]
+      },
+      {
+        layout: 'sources',
+        title: '来自 items 的来源',
+        items: [{ title: '官方文档', detail: '默认权限与安全沙箱' }]
+      }
+    ]
+  });
+
+  assert.deepEqual(normalized.slides[0].takeaways, ['边界清晰：权限档位与确认点分离', 'AI 审校默认关闭']);
+  assert.deepEqual(normalized.slides[0].highlight, { title: '核验边界', body: '全部配置项取自官方文档。' });
+  assert.deepEqual(normalized.slides[1].takeaways, ['规则层决定放行', '数据层决定可回滚']);
+  assert.deepEqual(normalized.slides[2].takeaways, ['第一条结论', '第二条结论']);
+  assert.deepEqual(normalized.slides[2].highlight, { title: '下一步', body: '补齐运行时实测' });
+  assert.deepEqual(normalized.slides[3].takeaways, ['判断风险先看三个开关：权限档位、AI 防护、MCP 来源。']);
+  assert.equal(normalized.slides[3].takeaway, '', 'promoted singular takeaway must not duplicate in bottom bar');
+  assert.deepEqual(normalized.slides[3].highlight, { title: 'Next Step', body: '复核所有默认开关' });
+  assert.deepEqual(normalized.slides[4].takeaways, ['能力放开：全局开关粒度', '保护放开：逐条规则粒度']);
+  assert.deepEqual(normalized.slides[5].takeaways, ['保持沙箱默认开启并定期审计。']);
+  assert.equal(normalized.slides[5].highlight, null);
+  assert.deepEqual(normalized.slides[6].bullets, ['规则拦截：文件三态与命令前缀']);
+  assert.equal(normalized.slides[7].items.length, 2);
+  assert.equal(normalized.slides[8].steps.length, 2);
+  assert.equal(normalized.slides[9].sources.length, 1);
+
+  // Truly empty summary slide must still fail closed
+  assert.throws(
+    () => normalizeDeckSpec({ title: 'Empty Summary', slides: [{ layout: 'summary', title: '结论' }] }),
+    /PRESENTATION_SPEC_INVALID:slides\[0\]\.takeaways is required for summary layout/
+  );
+
+  // End-to-end tool registry invocation accepts object takeaways and summary aliases
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-summary-alias-'));
+  await mkdir(join(root, 'out'), { recursive: true });
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root });
+  const registry = createToolRegistry({ allowSideEffects: true });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+
+  const built = await registry.invoke('presentation.build', {
+    path: 'out/summary-aliases.pptx',
+    checkLayout: false,
+    deck: {
+      title: 'Summary Schema Compatibility',
+      slides: [
+        { layout: 'cover', title: 'Summary Schema Compatibility' },
+        {
+          layout: 'summary',
+          title: '对象数组 takeaways',
+          takeaways: [{ title: '结论一', detail: '支持结构化要点对象' }, '结论二'],
+          highlight: { heading: '边界', text: '支持 heading/text 别名' }
+        },
+        {
+          layout: 'summary',
+          title: '仅传 summary 与 callout',
+          summary: '默认策略决定安全底线',
+          callout: { title: '核验边界', body: '基于官方文档核对' }
+        }
+      ]
+    }
+  });
+  assert.equal(built.ok, true);
+  assert.equal(built.slideCount, 3);
+});
+
+const runGit = (cwd, args) => new Promise((resolve, reject) => {
+  const child = spawn(process.platform === 'win32' ? 'git.exe' : 'git', args, {
+    cwd,
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  child.once('error', reject);
+  child.once('close', (code) => {
+    if (code === 0) resolve({ stdout, stderr });
+    else reject(new Error(`git ${args.join(' ')} failed (${code}): ${stderr}`));
+  });
+});
+
+test('runTask allows presentation.build with previewHtmlPath inside a real git repository without SCOPE_VIOLATION', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-git-scope-'));
+  const workspace = join(root, 'workspace');
+  await mkdir(join(workspace, 'out'), { recursive: true });
+  await writeFile(join(workspace, 'README.md'), '# Git Repo Deck Test\n', 'utf8');
+  await runGit(workspace, ['init']);
+  await runGit(workspace, ['config', 'user.email', 'test@example.com']);
+  await runGit(workspace, ['config', 'user.name', 'Test User']);
+  await runGit(workspace, ['add', 'README.md']);
+  await runGit(workspace, ['commit', '-m', 'init']);
+
+  const makeDeck = (title) => ({
+    title,
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title, subtitle: 'Git Scope Audit Regression' },
+      { layout: 'sources', title: '参考来源', sources: [{ label: '仓库说明', ref: 'README.md' }] }
+    ]
+  });
+
+  let modelRound = 0;
+  const observedResults = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (request.url?.endsWith('/jev')) {
+      const preferredChoices = ['full-executor', 'ALLOW', 'SUFFICIENT', 'NONE', 'LOCAL_CONTINUE', 'PASS', 'STOP_SUCCESS'];
+      const answers = Object.fromEntries(Object.entries(body.questions ?? {}).map(([name, question]) => {
+        const criteria = question?.criteria ?? {};
+        const keys = Object.keys(criteria);
+        const choice = preferredChoices.find((candidate) => keys.includes(candidate)) ?? keys[0];
+        return [name, choice === undefined ? null : { choice }];
+      }));
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ answers }));
+      return;
+    }
+
+    const toolMsg = (body.messages ?? []).findLast((m) => m.role === 'tool');
+    if (toolMsg?.content) observedResults.push(JSON.parse(toolMsg.content));
+
+    modelRound += 1;
+    response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    const encodedName = encodeToolName('presentation.build');
+    if (modelRound === 1) {
+      // Root-level .pptx + .html preview in a real git repo (reproduces SCOPE_VIOLATION)
+      const args = JSON.stringify({
+        path: 'workbuddy-behavior-security-insight-huawei.pptx',
+        previewHtmlPath: 'workbuddy-behavior-security-insight-huawei.html',
+        deck: makeDeck('Root Deck With Preview'),
+        checkLayout: false
+      });
+      response.write(`data: ${JSON.stringify({
+        choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_pptx_root', type: 'function', function: { name: encodedName, arguments: args } }] }, finish_reason: null }]
+      })}\n\n`);
+      response.write('data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n');
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    if (modelRound === 2) {
+      // Untracked subdirectory .pptx + .html preview (git status --untracked-files=normal emits `out/`)
+      const args = JSON.stringify({
+        path: 'out/nested-deck.pptx',
+        previewHtmlPath: 'out/nested-deck.html',
+        deck: makeDeck('Nested Dir Deck With Preview'),
+        checkLayout: false
+      });
+      response.write(`data: ${JSON.stringify({
+        choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_pptx_nested', type: 'function', function: { name: encodedName, arguments: args } }] }, finish_reason: null }]
+      })}\n\n`);
+      response.write('data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n');
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+
+    response.write('data: {"choices":[{"delta":{"content":"已成功生成 workbuddy-behavior-security-insight-huawei.pptx、workbuddy-behavior-security-insight-huawei.html 以及 out/nested-deck.pptx、out/nested-deck.html。"},"finish_reason":null}]}\n\n');
+    response.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    response.end('data: [DONE]\n\n');
+  });
+  t.after(() => { server.closeAllConnections?.(); server.close(); });
+  await listenOnFetchablePort(server);
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+
+  const db = join(root, 'state.db');
+  const res = await run([
+    'task', '--provider', 'deepseek',
+    '--workspace', workspace,
+    '--harness-event-store', db,
+    '--lease-capabilities', 'file.write',
+    '--prompt', '在 Git 仓库根目录和 out 目录分别生成带 HTML 预览的 PPTX 演示文稿。'
+  ], {
+    LOCALAPPDATA: root,
+    APPDATA: root,
+    XDG_CONFIG_HOME: root,
+    XDG_DATA_HOME: root,
+    DDA_DATA_DIR: root,
+    DEEPSEEK_API_KEY: 'test-key',
+    DEEPSEEK_BASE_URL: `http://127.0.0.1:${address.port}`,
+    DDA_TRAJECTORY_STORE: join(root, 'trajectory.jsonl'),
+    DDA_HARNESS_EVENT_STORE: db,
+    DDA_DECISION_TRACE_STORE: join(root, 'decision-trace.json'),
+    DDA_JEV_ENABLED: '1',
+    DDA_JEV_ENFORCE: '1',
+    DDA_JEV_ENDPOINT: `http://127.0.0.1:${address.port}/jev`,
+    DDA_JEV_API_KEY_ENV: 'DDA_TEST_JEV_KEY',
+    DDA_TEST_JEV_KEY: 'pptx-git-scope-key'
+  });
+
+  assert.equal(res.code, 0, `${res.stderr}\n${res.stdout}`);
+  const payload = JSON.parse(res.stdout.trim());
+  assert.equal(payload.ok, true);
+  assert.equal(observedResults.length, 2, JSON.stringify(observedResults));
+  assert.equal(observedResults[0]?.ok, true, JSON.stringify(observedResults[0]));
+  assert.equal(observedResults[0]?.path, 'workbuddy-behavior-security-insight-huawei.pptx');
+  assert.equal(observedResults[0]?.previewHtmlPath, 'workbuddy-behavior-security-insight-huawei.html');
+  assert.equal(observedResults[1]?.ok, true, JSON.stringify(observedResults[1]));
+  assert.equal(observedResults[1]?.path, 'out/nested-deck.pptx');
+  assert.equal(observedResults[1]?.previewHtmlPath, 'out/nested-deck.html');
+
+  const rootHtml = await readFile(join(workspace, 'workbuddy-behavior-security-insight-huawei.html'), 'utf8');
+  assert.match(rootHtml, /Root Deck With Preview/);
+  const nestedHtml = await readFile(join(workspace, 'out/nested-deck.html'), 'utf8');
+  assert.match(nestedHtml, /Nested Dir Deck With Preview/);
+});
+
+test('assessRequestRisk enforces workspace boundary and secret checks on previewHtmlPath', () => {
+  const workspaceRoot = join(tmpdir(), 'dda-risk-preview-workspace');
+  const safe = assessRequestRisk({
+    capability: CAPABILITIES.WRITE_FILE,
+    request: { path: 'deck.pptx', previewHtmlPath: 'deck.html' },
+    workspaceRoot,
+    accessMode: 'REQUIRE_APPROVAL'
+  });
+  assert.equal(safe.dangerous, false);
+
+  const escaped = assessRequestRisk({
+    capability: CAPABILITIES.WRITE_FILE,
+    request: { path: 'deck.pptx', previewHtmlPath: '../outside.html' },
+    workspaceRoot,
+    accessMode: 'REQUIRE_APPROVAL'
+  });
+  assert.equal(escaped.dangerous, true);
+  assert.ok(escaped.reasons.includes('DANGEROUS_WRITE_OUTSIDE_WORKSPACE'));
+
+  const secret = assessRequestRisk({
+    capability: CAPABILITIES.WRITE_FILE,
+    request: { path: 'deck.pptx', previewHtmlPath: '.env' },
+    workspaceRoot,
+    accessMode: 'FULL_ACCESS'
+  });
+  assert.equal(secret.dangerous, true);
+  assert.ok(secret.reasons.includes('DANGEROUS_SECRET_FILE_PATH'));
+});
+
+test('huawei-exec corporate enhancements: selective emphasis, table colWidths, summary highlight bullets, corporate diagram tones, and skip-rank flowchart detour', async () => {
+  const deckSpec = {
+    title: '华为汇报高阶版式验证',
+    theme: 'huawei-exec',
+    slides: [
+      {
+        layout: 'cards',
+        kicker: '01 / 重点聚焦',
+        title: '仅重点卡片标红，其余卡片保持炭灰克制',
+        cards: [
+          { badge: 'CORE', title: '重点风险卡', body: '用于承载核心告警结论', emphasis: true },
+          { badge: 'BASE', title: '常规结构卡', body: '保持炭灰细线克制呈现' }
+        ]
+      },
+      {
+        layout: 'table',
+        kicker: '02 / 比例表格',
+        title: '自定义列宽与深炭表头提升长文本可读性',
+        columns: ['维度', '现状基线', '风险影响与处置建议'],
+        colWidths: [1.5, 2.0, 4.5],
+        rows: [
+          ['权限模式', '默认权限', '保留越界与高危操作人工确认点，禁止长期全局放开']
+        ]
+      },
+      {
+        layout: 'flowchart',
+        kicker: '03 / 跨层绕行',
+        title: '跨层跳转边自动走外侧通道，避免穿模中间节点',
+        direction: 'LR',
+        nodes: [
+          { id: 's', label: '入口', kind: 'start' },
+          { id: 'd1', label: '是否短路?', kind: 'decision' },
+          { id: 'p1', label: '规则校验', kind: 'process' },
+          { id: 'p2', label: '人工审批', kind: 'process' },
+          { id: 'e', label: '审计留痕', kind: 'end' }
+        ],
+        edges: [
+          { from: 's', to: 'd1' },
+          { from: 'd1', to: 'e', label: '短路直达', condition: 'no' },
+          { from: 'd1', to: 'p1', label: '常规路径', condition: 'yes' },
+          { from: 'p1', to: 'p2' },
+          { from: 'p2', to: 'e' }
+        ]
+      },
+      {
+        layout: 'summary',
+        kicker: '04 / 总结行动',
+        title: '结构化行动清单杜绝右侧高框空洞',
+        takeaways: ['结论一：确定性规则是行为安全底座', '结论二：AI 审查仅作为可选增量层'],
+        highlight: {
+          title: '即刻行动清单',
+          body: '落地前先核对三项关键开关：',
+          bullets: ['锁定默认权限档位', '按场景开启注入防护', '收紧 MCP 与工作区信任白名单']
+        }
+      }
+    ]
+  };
+
+  const { deck, buffer, audit } = await buildPresentationBuffer(deckSpec);
+  assert.equal(audit.ok, true, JSON.stringify(audit.warnings));
+  assert.equal(deck.slides[0].cards[0].emphasis, true);
+  assert.equal(deck.slides[0].cards[1].emphasis, false);
+  assert.ok(Array.isArray(deck.slides[1].colWidths) && deck.slides[1].colWidths.length === 3);
+  assert.equal(deck.slides[3].highlight.bullets.length, 3);
+
+  const meta = await readPptxMetadata(buffer, { includeSlideText: true });
+  assert.equal(meta.slideCount, 4);
+  assert.match(meta.excerpts[3], /锁定默认权限档位/);
+
+  const html = renderDeckPreviewHtml(deck);
+  assert.match(html, /border-top:3\.5px solid #C7000B/i);
+  assert.match(html, /<colgroup><col style="width:18\.8%;">/i);
+  assert.match(html, /stroke="#5A6577"/i, 'huawei-exec flowchart default edges should use muted slate diagramEdgeColor');
+  assert.match(html, /stroke="#1F6F5B"/i, 'huawei-exec flowchart yes edges should use corporate diagramTones.success');
+  assert.match(html, /锁定默认权限档位/);
+
+  const visual = await checkDeckPreviewLayout(html);
+  assert.notEqual(visual.status, 'ISSUES_FOUND', JSON.stringify(visual));
+
+  // Verify audit flags dense TB flowcharts (>7 nodes)
+  const denseTbAudit = auditDeckSpec({
+    title: 'TB Dense Audit',
+    theme: 'huawei-exec',
+    slides: [{
+      layout: 'flowchart',
+      title: '过长纵向流程图提醒',
+      direction: 'TB',
+      nodes: Array.from({ length: 8 }, (_, i) => ({ id: `n${i}`, label: `节点${i}`, kind: i === 0 ? 'start' : (i === 7 ? 'end' : 'process') })),
+      edges: Array.from({ length: 7 }, (_, i) => ({ from: `n${i}`, to: `n${i + 1}` }))
+    }]
+  });
+  assert.ok(denseTbAudit.warnings.some((w) => w.code === 'FLOWCHART_TB_DENSE'), JSON.stringify(denseTbAudit.warnings));
+});
+
+test('needsProjectTool covers presentation tools and missing parent directory yields actionable guidance', async () => {
+  assert.equal(needsProjectTool('presentation.build'), true);
+  assert.equal(needsProjectTool('presentation.inspect_style'), true);
+
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-parent-missing-'));
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root });
+  const registry = createToolRegistry({ allowSideEffects: true });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+
+  await assert.rejects(
+    () => registry.invoke('presentation.build', {
+      path: 'nonexistent-dir/demo.pptx',
+      checkLayout: false,
+      deck: { title: 'Missing Dir Deck', slides: [{ layout: 'cover', title: 'Cover' }] }
+    }),
+    (error) => {
+      assert.equal(error.code, 'SAFETY_WORKSPACE_PARENT_NOT_FOUND');
+      assert.match(error.message, /write to the workspace root \(e\.g\. "demo\.pptx"\)/);
+      return true;
+    }
+  );
+});
+
+test('runTask keeps full-executor for PPT prompts and continues once when model outputs text without calling presentation.build', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-continuation-'));
+  const workspace = join(root, 'workspace');
+  await mkdir(workspace, { recursive: true });
+  await writeFile(join(workspace, 'README.md'), '# Demo Workspace\n', 'utf8');
+
+  const deckPayload = {
+    title: '产品行为安全洞察',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: '产品行为安全洞察', subtitle: '自动续跑回归验证' },
+      { layout: 'bullets', title: '核心发现', bullets: ['默认权限边界清晰', '完整审计链路可追踪'] }
+    ]
+  };
+
+  let modelRound = 0;
+  let jevProfileQuestions = 0;
+  let continuationPromptSeen = false;
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (request.url?.endsWith('/jev')) {
+      const answers = Object.fromEntries(Object.entries(body.questions ?? {}).map(([name, question]) => {
+        const criteria = question?.criteria ?? {};
+        const keys = Object.keys(criteria);
+        if (keys.includes('external-lookup') && keys.includes('full-executor')) {
+          jevProfileQuestions += 1;
+          return [name, { choice: 'external-lookup' }];
+        }
+        const preferred = ['ALLOW', 'SUFFICIENT', 'NONE', 'LOCAL_CONTINUE', 'PASS', 'STOP_SUCCESS'];
+        const choice = preferred.find((candidate) => keys.includes(candidate)) ?? keys[0];
+        return [name, choice === undefined ? null : { choice }];
+      }));
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ answers }));
+      return;
+    }
+
+    modelRound += 1;
+    response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    const encodedName = encodeToolName('presentation.build');
+    const advertisedNames = (body.tools ?? []).map((tool) => tool.function?.name ?? tool.name);
+    assert.ok(advertisedNames.includes(encodedName), `expected ${encodedName} in tools: ${JSON.stringify(advertisedNames)}`);
+
+    if (modelRound === 1) {
+      // Simulate the failure mode: model outputs only a text outline without calling presentation.build
+      response.write('data: {"choices":[{"delta":{"content":"以下是产品行为安全洞察 PPT 大纲：1. 封面 2. 核心发现"},"finish_reason":null}]}\n\n');
+      response.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+
+    if (modelRound === 2) {
+      const allText = JSON.stringify(body.messages ?? []);
+      continuationPromptSeen = allText.includes('HOST_DELIVERABLE_UNVERIFIED') && allText.includes('presentation.build');
+      const args = JSON.stringify({ path: 'insight.pptx', deck: deckPayload, checkLayout: false });
+      response.write(`data: ${JSON.stringify({
+        choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_pptx_retry', type: 'function', function: { name: encodedName, arguments: args } }] }, finish_reason: null }]
+      })}\n\n`);
+      response.write('data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n');
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+
+    response.write('data: {"choices":[{"delta":{"content":"已生成 2 页演示文稿 insight.pptx。"},"finish_reason":null}]}\n\n');
+    response.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    response.end('data: [DONE]\n\n');
+  });
+  t.after(() => { server.closeAllConnections?.(); server.close(); });
+  await listenOnFetchablePort(server);
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+
+  const db = join(root, 'state.db');
+  const res = await run([
+    'task', '--provider', 'deepseek',
+    '--workspace', workspace,
+    '--harness-event-store', db,
+    '--lease-capabilities', 'file.write',
+    '--prompt', '输出一份产品行为安全洞察ppt'
+  ], {
+    LOCALAPPDATA: root,
+    APPDATA: root,
+    XDG_CONFIG_HOME: root,
+    XDG_DATA_HOME: root,
+    DDA_DATA_DIR: root,
+    DEEPSEEK_API_KEY: 'test-key',
+    DEEPSEEK_BASE_URL: `http://127.0.0.1:${address.port}`,
+    DDA_TRAJECTORY_STORE: join(root, 'trajectory.jsonl'),
+    DDA_HARNESS_EVENT_STORE: db,
+    DDA_DECISION_TRACE_STORE: join(root, 'decision-trace.json'),
+    DDA_JEV_ENABLED: '1',
+    DDA_JEV_ENFORCE: '1',
+    DDA_JEV_ENDPOINT: `http://127.0.0.1:${address.port}/jev`,
+    DDA_JEV_API_KEY_ENV: 'DDA_TEST_JEV_KEY',
+    DDA_TEST_JEV_KEY: 'pptx-continuation-key'
+  });
+
+  assert.equal(res.code, 0, `${res.stderr}\n${res.stdout}`);
+  const payload = JSON.parse(res.stdout.trim());
+  assert.equal(payload.ok, true);
+  assert.equal(payload.verification?.status, 'PASS', JSON.stringify(payload.verification));
+  assert.equal(jevProfileQuestions, 0, 'PPT deliverable request must lock full-executor without Jev read-only downgrade');
+  assert.equal(continuationPromptSeen, true, 'expected HOST_DELIVERABLE_UNVERIFIED continuation reminder');
+  assert.equal(modelRound, 3);
+
+  const writtenBytes = await readFile(join(workspace, 'insight.pptx'));
+  const writtenMeta = await readPptxMetadata(writtenBytes, { includeSlideText: true });
+  assert.equal(writtenMeta.slideCount, 2);
+});
+
+test('presentation.build schema accepts sidebar.items[].kind/shape/type/emphasis, sidebar.nodes, theme aliases, and table numeric cells', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-sidebar-kind-'));
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root });
+  const registry = createToolRegistry({ allowSideEffects: true });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+
+  const deck = {
+    title: '架构与侧栏兼容性回归',
+    theme: 'huawei',
+    slides: [
+      { layout: 'cover', title: '架构与侧栏兼容性回归' },
+      {
+        layout: 'metrics',
+        title: '核心指标',
+        metrics: [{ value: 99.9, unit: '%', label: '可用性', subtitle: '全年 SLA', tone: 'accent' }]
+      },
+      {
+        layout: 'architecture',
+        title: '分层与贯穿式安全侧栏',
+        layers: [
+          { id: 'l1', title: '接入层', nodes: [{ id: 'gw', label: 'API Gateway', kind: 'gateway' }] },
+          { id: 'l2', title: '执行层', nodes: [{ id: 'eng', label: 'Runtime', kind: 'service' }] }
+        ],
+        sidebar: {
+          id: 'sec',
+          title: '安全与治理',
+          badge: 'CROSS-CUTTING',
+          items: [
+            { id: 'sb1', label: '权限门禁', detail: '最小权限校验', kind: 'component', emphasis: true },
+            { id: 'sb2', label: '审计日志', detail: '全链路留痕', shape: 'store', type: 'service', tone: 'neutral' }
+          ]
+        },
+        edges: [{ from: 'gw', to: 'eng', dashed: true, note: '受控转发' }]
+      },
+      {
+        layout: 'cards',
+        title: '卡片别名兼容',
+        cards: [
+          { number: '01', name: '卡片一', subtitle: '子标题', detail: '内容一' },
+          { tag: '02', label: '卡片二', description: '内容二', tone: 'accent' }
+        ]
+      },
+      {
+        layout: 'table',
+        title: '数值单元格兼容',
+        columns: ['指标', '数值', '是否通过'],
+        rows: [
+          ['延迟(ms)', 42, true],
+          ['溢出数', 0, true]
+        ]
+      },
+      {
+        layout: 'sources',
+        title: '参考来源',
+        sources: [{ heading: '架构设计', path: 'docs/ARCH.md', body: '系统分层说明', date: '2026-12-03', type: 'doc' }]
+      }
+    ]
+  };
+
+  const result = await registry.invoke('presentation.build', {
+    path: 'sidebar-compat.pptx',
+    deck,
+    checkLayout: false
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.theme, 'huawei-exec');
+  assert.equal(result.slideCount, 6);
+});
+
+test('headless browser session shares one browser and degrades cleanly when close or layout check hangs', async () => {
+  // 1. closeHeadlessBrowser never hangs even if browser.close() never resolves
+  const hangingBrowser = { close: () => new Promise(() => {}) };
+  const t0 = Date.now();
+  await closeHeadlessBrowser(hangingBrowser, { timeoutMs: 220 });
+  assert.ok(Date.now() - t0 < 1500, 'closeHeadlessBrowser must return promptly on stalled browser.close()');
+
+  // 2. Shared session launches once across buildPresentationBuffer (SVG) + checkDeckPreviewLayout
+  let launchCount = 0;
+  let closeCount = 0;
+  const fakePng = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082', 'hex');
+  const fakeBrowser = {
+    newContext: async () => ({
+      newPage: async () => ({
+        setDefaultTimeout: () => {},
+        setViewportSize: async () => {},
+        setContent: async () => {},
+        screenshot: async () => fakePng,
+        evaluate: async () => ({ checkedSlides: 1, overflows: [], overlaps: [], outOfBounds: [] })
+      }),
+      close: async () => {}
+    }),
+    close: async () => { closeCount += 1; }
+  };
+  const session = createHeadlessBrowserSession({
+    launch: async () => {
+      launchCount += 1;
+      return { browser: fakeBrowser, engine: 'fake-chromium' };
+    }
+  });
+  const svgDeck = {
+    title: 'Shared Browser Deck',
+    slides: [{
+      layout: 'diagram',
+      title: 'SVG Diagram',
+      svg: '<svg viewBox="0 0 100 60" xmlns="http://www.w3.org/2000/svg"><rect width="100" height="60" fill="#111"/></svg>'
+    }]
+  };
+  try {
+    const { deck, buffer } = await buildPresentationBuffer(svgDeck, { browserSession: session });
+    assert.ok(buffer.byteLength > 1000);
+    const check = await checkDeckPreviewLayout(renderDeckPreviewHtml(deck), { browserSession: session });
+    assert.equal(check.status, 'PASS');
+    assert.equal(check.engine, 'fake-chromium');
+    assert.equal(launchCount, 1);
+    assert.equal(closeCount, 0);
+  } finally {
+    await session.close();
+  }
+  assert.equal(closeCount, 1);
+
+  // 3. Stalled layout check degrades gracefully to UNAVAILABLE instead of hanging
+  const stalledSession = createHeadlessBrowserSession({
+    launch: async () => ({
+      browser: {
+        newContext: async () => ({
+          newPage: async () => ({
+            setDefaultTimeout: () => {},
+            setContent: () => new Promise(() => {})
+          }),
+          close: () => new Promise(() => {})
+        }),
+        close: () => new Promise(() => {})
+      },
+      engine: 'stalled-msedge'
+    }),
+    closeTimeoutMs: 200
+  });
+  const t1 = Date.now();
+  const stalledResult = await checkDeckPreviewLayout('<html><body></body></html>', {
+    browserSession: stalledSession,
+    timeoutMs: 2000
+  });
+  await stalledSession.close();
+  assert.equal(stalledResult.status, 'UNAVAILABLE');
+  assert.match(stalledResult.note, /HEADLESS_BROWSER_TIMEOUT/i);
+  assert.ok(Date.now() - t1 < 9000, `stalled layout check took too long: ${Date.now() - t1}ms`);
+});
+
+test('presentation.inspect_style handles >16 MiB .pptx files and presentation.build accepts top-level theme/style and slide-level tone', async (t) => {
+  const { crc32, deflateRawSync } = await import('node:zlib');
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-large-style-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // Build a >16 MiB .pptx reference deck containing an 18 MiB uncompressed media entry + Huawei-like theme XML
+  const baseNs = 'http://schemas.openxmlformats.org';
+  const relNs = `${baseNs}/officeDocument/2006/relationships`;
+  const pkgRelNs = `${baseNs}/package/2006/relationships`;
+  const pNs = `${baseNs}/presentationml/2006/main`;
+  const aNs = `${baseNs}/drawingml/2006/main`;
+  const xmlParts = {
+    '_rels/.rels': `<Relationships xmlns="${pkgRelNs}"><Relationship Id="rId1" Type="${relNs}/officeDocument" Target="ppt/presentation.xml"/></Relationships>`,
+    '[Content_Types].xml': `<Types xmlns="${baseNs}/package/2006/content-types"><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>`,
+    'ppt/presentation.xml': `<p:presentation xmlns:p="${pNs}" xmlns:r="${relNs}"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rIdMaster"/></p:sldMasterIdLst><p:sldIdLst><p:sldId id="256" r:id="rIdSlide1"/></p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>`,
+    'ppt/_rels/presentation.xml.rels': `<Relationships xmlns="${pkgRelNs}"><Relationship Id="rIdMaster" Type="${relNs}/slideMaster" Target="slideMasters/slideMaster1.xml"/><Relationship Id="rIdSlide1" Type="${relNs}/slide" Target="slides/slide1.xml"/></Relationships>`,
+    'ppt/slideMasters/slideMaster1.xml': `<p:sldMaster xmlns:p="${pNs}" xmlns:a="${aNs}"><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></p:bgPr></p:bg></p:cSld></p:sldMaster>`,
+    'ppt/slideMasters/_rels/slideMaster1.xml.rels': `<Relationships xmlns="${pkgRelNs}"><Relationship Id="rIdTheme" Type="${relNs}/theme" Target="../theme/theme1.xml"/></Relationships>`,
+    'ppt/theme/theme1.xml': `<a:theme xmlns:a="${aNs}" name="LargeCorporate"><a:themeElements><a:clrScheme name="Corp"><a:dk1><a:srgbClr val="191919"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1><a:dk2><a:srgbClr val="2B303A"/></a:dk2><a:lt2><a:srgbClr val="F7F8FA"/></a:lt2><a:accent1><a:srgbClr val="C7000B"/></a:accent1><a:accent2><a:srgbClr val="1E4E79"/></a:accent2></a:clrScheme><a:fontScheme name="Corp"><a:majorFont><a:latin typeface="Segoe UI"/><a:ea typeface="Microsoft YaHei"/></a:majorFont><a:minorFont><a:latin typeface="Segoe UI"/><a:ea typeface="Microsoft YaHei"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>`,
+    'ppt/slides/slide1.xml': `<p:sld xmlns:p="${pNs}" xmlns:a="${aNs}"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:rPr sz="2800"/><a:t>大型企业参考模板</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`
+  };
+  const records = [];
+  const directory = [];
+  let offset = 0;
+  const addEntry = (nameStr, buf, storeRaw = false) => {
+    const name = Buffer.from(nameStr);
+    const body = storeRaw ? buf : deflateRawSync(buf);
+    const header = Buffer.alloc(30);
+    header.writeUInt32LE(0x04034b50, 0);
+    header.writeUInt16LE(20, 4);
+    header.writeUInt16LE(storeRaw ? 0 : 8, 8);
+    header.writeUInt32LE(crc32(buf), 14);
+    header.writeUInt32LE(body.length, 18);
+    header.writeUInt32LE(buf.length, 22);
+    header.writeUInt16LE(name.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    header.copy(central, 6, 4, 30);
+    central.writeUInt32LE(offset, 42);
+    records.push(header, name, body);
+    directory.push(central, name);
+    offset += header.length + name.length + body.length;
+  };
+  for (const [k, v] of Object.entries(xmlParts)) addEntry(k, Buffer.from(v), false);
+  addEntry('ppt/media/large-hero.bin', Buffer.alloc(18 * 1024 * 1024, 0x55), true);
+  const centralDir = Buffer.concat(directory);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(records.length / 3, 8);
+  eocd.writeUInt16LE(records.length / 3, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  const largeBuf = Buffer.concat([...records, centralDir, eocd]);
+  assert.ok(largeBuf.byteLength > 16 * 1024 * 1024);
+
+  await writeFile(join(root, 'big-template.pptx'), largeBuf);
+
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root });
+  const registry = createToolRegistry({ allowSideEffects: true });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+
+  // 1. presentation.inspect_style must succeed on >16 MiB PPTX
+  const inspected = await registry.invoke('presentation.inspect_style', { path: 'big-template.pptx' });
+  assert.equal(inspected.ok, true);
+  assert.equal(inspected.slideCount, 1);
+  assert.equal(inspected.palette.themeScheme.accent1, 'C7000B');
+
+  // 2. presentation.build must accept top-level theme/style and slide-level tone/badge
+  const builtTopTheme = await registry.invoke('presentation.build', {
+    path: 'top-theme-and-slide-tone.pptx',
+    theme: 'huawei-exec',
+    style: { density: 'compact' },
+    checkLayout: false,
+    deck: {
+      title: '顶层 theme 与页级 tone 回归验证',
+      slides: [
+        {
+          layout: 'cover',
+          title: '顶层 theme 与页级 tone 回归验证',
+          subtitle: '验证 slides[0].tone 与 input.theme 均合法',
+          tone: 'dark',
+          badge: '2026 Q4'
+        },
+        {
+          layout: 'bullets',
+          title: '正文页也支持 tone 与 emphasis 字段',
+          tone: 'accent',
+          emphasis: true,
+          bullets: ['支持超过 16 MiB 的参考 PPTX 模板读取与风格提取', '支持顶层 theme 与幻灯片级 tone']
+        }
+      ]
+    }
+  });
+  assert.equal(builtTopTheme.ok, true);
+  assert.equal(builtTopTheme.theme, 'huawei-exec');
+  assert.equal(builtTopTheme.slideCount, 2);
+
+  // 3. presentation.build with >16 MiB referenceStylePath applies extracted reference style
+  const builtWithLargeRef = await registry.invoke('presentation.build', {
+    path: 'large-ref-style.pptx',
+    theme: 'huawei-exec',
+    referenceStylePath: 'big-template.pptx',
+    checkLayout: false,
+    deck: {
+      title: '大体积参考模板复用验证',
+      slides: [{ layout: 'cover', title: '大体积参考模板复用验证', tone: 'dark' }]
+    }
+  });
+  assert.equal(builtWithLargeRef.ok, true);
+  assert.equal(builtWithLargeRef.referenceStylePath, 'big-template.pptx');
+
+  // 4. deck.theme takes precedence over top-level input.theme when both are set
+  const builtPrecedence = await registry.invoke('presentation.build', {
+    path: 'theme-precedence.pptx',
+    theme: 'huawei-exec',
+    checkLayout: false,
+    deck: {
+      title: 'Theme 优先级验证',
+      theme: 'huawei-keynote',
+      slides: [{ layout: 'cover', title: 'Theme 优先级验证', tone: 'neutral' }]
+    }
+  });
+  assert.equal(builtPrecedence.ok, true);
+  assert.equal(builtPrecedence.theme, 'huawei-keynote');
+});
+
+test('sources layout accepts up to 24 items with automatic 2-column layout, clean Playwright check, and bounded maxItems diagnostics', async (t) => {
+  assert.equal(MAX_SOURCES, 24);
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-sources-2col-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root });
+  const registry = createToolRegistry({ allowSideEffects: true });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+
+  const makeSources = (count) => Array.from({ length: count }, (_, idx) => ({
+    label: `runtime/src/mod-${String(idx + 1).padStart(2, '0')}.mjs`,
+    note: `模块 ${idx + 1} 实现与验收路径`
+  }));
+
+  // 1. 16 and 24 sources (with takeaway bar) compile cleanly into 2-column layout without overflow
+  const built = await registry.invoke('presentation.build', {
+    path: 'many-sources.pptx',
+    previewHtmlPath: 'many-sources.html',
+    checkLayout: true,
+    deck: {
+      title: '多来源双列排版验证',
+      theme: 'huawei-exec',
+      slides: [
+        { layout: 'cover', title: '多来源双列排版验证' },
+        {
+          layout: 'sources',
+          kicker: '01 / 参考来源（8条单列）',
+          title: '少量来源保持单列布局',
+          sources: makeSources(8)
+        },
+        {
+          layout: 'sources',
+          kicker: '02 / 参考来源（16条双列）',
+          title: '16 条仓库源码路径自动切换双列排版',
+          sources: makeSources(16),
+          takeaway: '度量取自 workspace.repo_overview 与源码读取结果。'
+        },
+        {
+          layout: 'sources',
+          kicker: '03 / 参考来源（24条双列）',
+          title: '24 条完整引用在双列紧凑模式下无溢出',
+          sources: makeSources(24),
+          takeaway: '超过 24 条来源时应拆分为两页 sources。'
+        }
+      ]
+    }
+  });
+
+  assert.equal(built.ok, true);
+  assert.equal(built.slideCount, 4);
+  assert.equal(built.layoutAudit.ok, true, JSON.stringify(built.layoutAudit.warnings));
+  assert.notEqual(built.visualCheck.status, 'ISSUES_FOUND', JSON.stringify(built.visualCheck));
+
+  const pptxBytes = await readFile(join(root, 'many-sources.pptx'));
+  const meta = await readPptxMetadata(pptxBytes, { includeSlideText: true });
+  assert.equal(meta.slideCount, 4);
+  assert.match(meta.excerpts[2], /runtime\/src\/mod-01\.mjs/);
+  assert.match(meta.excerpts[3], /runtime\/src\/mod-01\.mjs/);
+
+  const { fromBufferPromise } = await import('yauzl');
+  const zip = await fromBufferPromise(pptxBytes, { strictFileNames: true });
+  const slideXml = new Map();
+  try {
+    for await (const entry of zip.eachEntry()) {
+      if (entry.fileName === 'ppt/slides/slide3.xml' || entry.fileName === 'ppt/slides/slide4.xml') {
+        const chunks = [];
+        for await (const chunk of await zip.openReadStreamPromise(entry)) chunks.push(chunk);
+        slideXml.set(entry.fileName, Buffer.concat(chunks).toString('utf8'));
+      }
+    }
+  } finally {
+    zip.close();
+  }
+  assert.match(slideXml.get('ppt/slides/slide3.xml') || '', /runtime\/src\/mod-16\.mjs/);
+  assert.match(slideXml.get('ppt/slides/slide4.xml') || '', /runtime\/src\/mod-24\.mjs/);
+
+  const html = await readFile(join(root, 'many-sources.html'), 'utf8');
+  assert.equal((html.match(/class="sources-grid"/gu) || []).length, 2, 'only >8 sources slides should render 2-column grid');
+  assert.match(html, /runtime\/src\/mod-24\.mjs/);
+
+  // 2. Overly verbose 24 sources trigger static ESTIMATED_OVERFLOW warning
+  const denseAudit = auditDeckSpec({
+    title: 'Dense Sources Audit',
+    theme: 'huawei-exec',
+    slides: [{
+      layout: 'sources',
+      title: '超长来源列表溢出预警',
+      takeaway: '底栏结论进一步压缩正文高度。',
+      sources: Array.from({ length: 24 }, (_, idx) => ({
+        label: `docs/architecture/deep-subsystem-specification-${idx + 1}.md`,
+        ref: `runtime/src/host/very-long-implementation-module-path-${idx + 1}.mjs`,
+        note: '这是一段非常冗长的来源说明文字，用于验证单页来源列表文字过多时静态审计能够提前发出溢出告警。'
+      }))
+    }]
+  });
+  assert.ok(denseAudit.warnings.some((w) => w.code === 'ESTIMATED_OVERFLOW'), JSON.stringify(denseAudit.warnings));
+
+  // 3. >24 sources fail schema validation with actual count and max bound
+  await assert.rejects(
+    () => registry.invoke('presentation.build', {
+      path: 'too-many-sources.pptx',
+      checkLayout: false,
+      deck: {
+        title: '超出上限验证',
+        slides: [{
+          layout: 'sources',
+          title: '来源超限',
+          sources: makeSources(MAX_SOURCES + 1)
+        }]
+      }
+    }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.deck\.slides\[0\]\.sources has too many items \(25, max 24\)/);
+      return true;
+    }
+  );
+});

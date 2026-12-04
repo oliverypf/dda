@@ -1,0 +1,1238 @@
+// Governed presentation.build tool and CLI presentation subcommand.
+// Compiles structured Deck Spec JSON into native editable .pptx files through
+// dda's host lease, path-scope, and OOXML/Playwright layout verification gates.
+
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { dirname, extname, resolve } from 'node:path';
+import { ACTIONS, CAPABILITIES, SAFETY_ERROR_CODES, SafetyError } from './runtime-safety-monitor.mjs';
+import { MAX_PPTX_BYTES, readPptxMetadata } from './decision/pptx-metadata.mjs';
+import {
+  DEFAULT_THEME,
+  MAX_SOURCES,
+  PRESENTATION_LAYOUTS,
+  PRESENTATION_STYLE_OPTIONS,
+  PRESENTATION_THEMES,
+  PRESENTATION_THEME_ALIASES,
+  auditDeckSpec,
+  buildPresentationBuffer,
+  checkDeckPreviewLayout,
+  createHeadlessBrowserSession,
+  normalizeDeckSpec,
+  renderDeckPreviewHtml
+} from './presentation-builder.mjs';
+import { inspectReferenceStyleFile } from './presentation-style-extractor.mjs';
+import { argValue, hasFlag, positionalOperation } from './host/cli-args-and-commands.mjs';
+
+const sha256 = (value) => `sha256:${createHash('sha256').update(value).digest('hex')}`;
+
+const columnSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    heading: { type: 'string', maxLength: 100 },
+    title: { type: 'string', maxLength: 100 },
+    label: { type: 'string', maxLength: 100 },
+    name: { type: 'string', maxLength: 100 },
+    subtitle: { type: 'string', maxLength: 180 },
+    badge: { type: 'string', maxLength: 32 },
+    tag: { type: 'string', maxLength: 32 },
+    tone: { type: 'string', maxLength: 32 },
+    body: { type: 'string', maxLength: 500 },
+    text: { type: 'string', maxLength: 500 },
+    detail: { type: 'string', maxLength: 500 },
+    description: { type: 'string', maxLength: 500 },
+    bullets: { type: 'array', maxItems: 8, items: { type: 'string', maxLength: 220 } },
+    items: { type: 'array', maxItems: 8, items: { type: 'string', maxLength: 220 } },
+    emphasis: { type: 'boolean', description: 'Optional focal accent highlight (e.g. Huawei Red top rule) for the primary column.' }
+  }
+};
+
+const calloutSchema = {
+  anyOf: [
+    { type: 'string', maxLength: 400 },
+    {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        title: { type: 'string', maxLength: 100 },
+        heading: { type: 'string', maxLength: 100 },
+        label: { type: 'string', maxLength: 100 },
+        body: { type: 'string', maxLength: 400 },
+        text: { type: 'string', maxLength: 400 },
+        detail: { type: 'string', maxLength: 400 },
+        description: { type: 'string', maxLength: 400 },
+        tone: { type: 'string', maxLength: 32 }
+      }
+    }
+  ]
+};
+
+const DIAGRAM_TONE_HINT = 'Optional semantic tone (e.g. accent, primary, secondary, emerald, success, amber, warning, rose, danger, violet, neutral).';
+
+const toneSchema = {
+  type: 'string',
+  maxLength: 32,
+  description: DIAGRAM_TONE_HINT
+};
+
+const edgeSchema = {
+  type: 'object',
+  required: ['from', 'to'],
+  additionalProperties: false,
+  properties: {
+    from: { type: 'string', minLength: 1, maxLength: 64 },
+    to: { type: 'string', minLength: 1, maxLength: 64 },
+    label: { type: 'string', maxLength: 100 },
+    text: { type: 'string', maxLength: 100 },
+    detail: { type: 'string', maxLength: 100 },
+    note: { type: 'string', maxLength: 100 },
+    condition: { type: 'string', maxLength: 32, description: 'Optional branch condition: yes, no, loop, or default.' },
+    style: { type: 'string', maxLength: 32, description: 'Optional line style: solid or dashed.' },
+    type: { type: 'string', maxLength: 32 },
+    dashed: { type: 'boolean' },
+    tone: toneSchema,
+    bidirectional: { type: 'boolean' }
+  }
+};
+
+const slideSchema = {
+  type: 'object',
+  required: ['layout', 'title'],
+  additionalProperties: false,
+  properties: {
+    layout: { type: 'string', enum: [...PRESENTATION_LAYOUTS] },
+    title: { type: 'string', minLength: 1, maxLength: 200 },
+    subtitle: { type: 'string', maxLength: 260 },
+    kicker: { type: 'string', maxLength: 60 },
+    badge: { type: 'string', maxLength: 60 },
+    tag: { type: 'string', maxLength: 60 },
+    tone: toneSchema,
+    emphasis: { type: 'boolean' },
+    takeaway: {
+      type: 'string',
+      maxLength: 220,
+      description: 'Optional bottom key-conclusion bar displayed above the footer on content slides (great for executive/Huawei-style decks). Distinct from takeaways[] used by layout="summary".'
+    },
+    footer: { type: 'string', maxLength: 120 },
+    notes: { type: 'string', maxLength: 2000 },
+    author: { type: 'string', maxLength: 100 },
+    date: { type: 'string', maxLength: 60 },
+    tags: { type: 'array', maxItems: 6, items: { type: 'string', maxLength: 40 } },
+    lead: { type: 'string', maxLength: 240 },
+    body: { type: 'string', maxLength: 500, description: 'Main paragraph text for layout="bullets" (when bullets[] is omitted).' },
+    bullets: { type: 'array', maxItems: 8, items: { type: 'string', maxLength: 240 }, description: 'Bullet list for layout="bullets" (or optional notes on metrics/chart/diagram).' },
+    insights: { type: 'array', maxItems: 6, items: { type: 'string', maxLength: 200 }, description: 'Optional insight bullets for layout="chart" or layout="diagram".' },
+    takeaways: {
+      type: 'array',
+      maxItems: 6,
+      description: 'For layout="summary": required list of 1-6 key takeaway points (strings or {title, detail} objects).',
+      items: {
+        anyOf: [
+          { type: 'string', maxLength: 220 },
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              title: { type: 'string', maxLength: 100 },
+              heading: { type: 'string', maxLength: 100 },
+              label: { type: 'string', maxLength: 100 },
+              name: { type: 'string', maxLength: 100 },
+              subtitle: { type: 'string', maxLength: 180 },
+              detail: { type: 'string', maxLength: 220 },
+              body: { type: 'string', maxLength: 220 },
+              description: { type: 'string', maxLength: 220 },
+              text: { type: 'string', maxLength: 220 },
+              note: { type: 'string', maxLength: 220 }
+            }
+          }
+        ]
+      }
+    },
+    summary: { type: 'string', maxLength: 220, description: 'Optional bottom summary bar for layout="table" (for layout="summary", put key points in takeaways[]).' },
+    cta: { type: 'string', maxLength: 240, description: 'Optional next-step / call-to-action text shown in the right highlight panel on layout="summary".' },
+    callout: calloutSchema,
+    highlight: {
+      type: 'object',
+      additionalProperties: false,
+      description: 'Optional right-side highlight/action panel for layout="summary". Prefer pairing body with 2-4 concrete bullets for executive action checklists.',
+      properties: {
+        title: { type: 'string', maxLength: 80 },
+        heading: { type: 'string', maxLength: 80 },
+        label: { type: 'string', maxLength: 80 },
+        name: { type: 'string', maxLength: 80 },
+        subtitle: { type: 'string', maxLength: 160 },
+        badge: { type: 'string', maxLength: 32 },
+        tag: { type: 'string', maxLength: 32 },
+        tone: toneSchema,
+        emphasis: { type: 'boolean' },
+        body: { type: 'string', maxLength: 260 },
+        text: { type: 'string', maxLength: 260 },
+        detail: { type: 'string', maxLength: 260 },
+        description: { type: 'string', maxLength: 260 },
+        bullets: { type: 'array', maxItems: 6, items: { type: 'string', maxLength: 180 } },
+        items: { type: 'array', maxItems: 6, items: { type: 'string', maxLength: 180 } }
+      }
+    },
+    items: {
+      type: 'array',
+      maxItems: 8,
+      description: 'For layout="agenda": required list of agenda items (strings or {number, title, detail} objects).',
+      items: {
+        anyOf: [
+          { type: 'string', maxLength: 240 },
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              number: { type: 'string', maxLength: 12 },
+              badge: { type: 'string', maxLength: 28 },
+              tag: { type: 'string', maxLength: 28 },
+              tone: toneSchema,
+              title: { type: 'string', maxLength: 120 },
+              heading: { type: 'string', maxLength: 120 },
+              label: { type: 'string', maxLength: 120 },
+              name: { type: 'string', maxLength: 120 },
+              subtitle: { type: 'string', maxLength: 180 },
+              detail: { type: 'string', maxLength: 220 },
+              description: { type: 'string', maxLength: 220 },
+              body: { type: 'string', maxLength: 220 },
+              text: { type: 'string', maxLength: 220 },
+              note: { type: 'string', maxLength: 220 }
+            }
+          }
+        ]
+      }
+    },
+    metrics: {
+      type: 'array',
+      maxItems: 4,
+      description: 'For layout="metrics": required list of 1-4 KPI cards ({value, label/title, detail?}).',
+      items: {
+        type: 'object',
+        required: ['value'],
+        additionalProperties: false,
+        properties: {
+          value: { type: ['string', 'number'], maxLength: 40 },
+          unit: { type: 'string', maxLength: 24 },
+          label: { type: 'string', maxLength: 100 },
+          title: { type: 'string', maxLength: 100 },
+          name: { type: 'string', maxLength: 100 },
+          subtitle: { type: 'string', maxLength: 140 },
+          badge: { type: 'string', maxLength: 32 },
+          tag: { type: 'string', maxLength: 32 },
+          tone: toneSchema,
+          detail: { type: 'string', maxLength: 180 },
+          note: { type: 'string', maxLength: 180 },
+          description: { type: 'string', maxLength: 180 },
+          body: { type: 'string', maxLength: 180 },
+          text: { type: 'string', maxLength: 180 },
+          emphasis: { type: 'boolean', description: 'Optional focal accent highlight for the most critical KPI card.' }
+        }
+      }
+    },
+    left: { ...columnSchema, description: 'Left column content (required for layout="two-column").' },
+    right: { ...columnSchema, description: 'Right column content (required for layout="two-column").' },
+    cards: {
+      type: 'array',
+      minItems: 2,
+      maxItems: 4,
+      description: 'For layout="cards": required list of 2-4 content cards.',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          badge: { type: 'string', maxLength: 28 },
+          number: { type: 'string', maxLength: 28 },
+          tag: { type: 'string', maxLength: 28 },
+          tone: toneSchema,
+          title: { type: 'string', maxLength: 90 },
+          heading: { type: 'string', maxLength: 90 },
+          label: { type: 'string', maxLength: 90 },
+          name: { type: 'string', maxLength: 90 },
+          subtitle: { type: 'string', maxLength: 160 },
+          body: { type: 'string', maxLength: 260 },
+          text: { type: 'string', maxLength: 260 },
+          detail: { type: 'string', maxLength: 260 },
+          description: { type: 'string', maxLength: 260 },
+          bullets: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 120 } },
+          items: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 120 } },
+          emphasis: { type: 'boolean', description: 'Optional focal accent highlight (use selectively on 1-2 key cards only).' }
+        }
+      }
+    },
+    steps: {
+      type: 'array',
+      minItems: 2,
+      maxItems: 5,
+      description: 'For layout="flow": required list of 2-5 sequential process steps.',
+      items: {
+        anyOf: [
+          { type: 'string', maxLength: 180 },
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              label: { type: 'string', maxLength: 24 },
+              number: { type: 'string', maxLength: 24 },
+              badge: { type: 'string', maxLength: 28 },
+              tag: { type: 'string', maxLength: 28 },
+              tone: toneSchema,
+              emphasis: { type: 'boolean' },
+              title: { type: 'string', maxLength: 120 },
+              heading: { type: 'string', maxLength: 120 },
+              name: { type: 'string', maxLength: 120 },
+              subtitle: { type: 'string', maxLength: 180 },
+              detail: { type: 'string', maxLength: 240 },
+              body: { type: 'string', maxLength: 240 },
+              text: { type: 'string', maxLength: 240 },
+              description: { type: 'string', maxLength: 240 }
+            }
+          }
+        ]
+      }
+    },
+    layers: {
+      type: 'array',
+      minItems: 2,
+      maxItems: 5,
+      description: 'For layout="architecture": top-to-bottom architectural tiers containing component nodes.',
+      items: {
+        type: 'object',
+        required: ['nodes'],
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', maxLength: 64 },
+          title: { type: 'string', minLength: 1, maxLength: 120 },
+          name: { type: 'string', maxLength: 120 },
+          label: { type: 'string', maxLength: 120 },
+          badge: { type: 'string', maxLength: 36 },
+          tone: toneSchema,
+          nodes: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 6,
+            items: {
+              anyOf: [
+                { type: 'string', minLength: 1, maxLength: 120 },
+                {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    id: { type: 'string', maxLength: 64 },
+                    label: { type: 'string', maxLength: 120 },
+                    title: { type: 'string', maxLength: 120 },
+                    name: { type: 'string', maxLength: 120 },
+                    detail: { type: 'string', maxLength: 180 },
+                    description: { type: 'string', maxLength: 180 },
+                    subtitle: { type: 'string', maxLength: 180 },
+                    role: { type: 'string', maxLength: 180 },
+                    tag: { type: 'string', maxLength: 32 },
+                    badge: { type: 'string', maxLength: 32 },
+                    kind: { type: 'string', maxLength: 32, description: 'Component kind: service, component, client, gateway, store, database, external, or queue.' },
+                    shape: { type: 'string', maxLength: 32, description: 'Alias for kind.' },
+                    type: { type: 'string', maxLength: 32, description: 'Alias for kind.' },
+                    tone: toneSchema,
+                    emphasis: { type: 'boolean' }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    sidebar: {
+      type: 'object',
+      description: 'Optional vertical cross-cutting pillar (e.g. Security/Governance/Audit) for layout="architecture".',
+      additionalProperties: false,
+      properties: {
+        id: { type: 'string', maxLength: 64 },
+        title: { type: 'string', minLength: 1, maxLength: 100 },
+        label: { type: 'string', maxLength: 100 },
+        name: { type: 'string', maxLength: 100 },
+        subtitle: { type: 'string', maxLength: 160 },
+        badge: { type: 'string', maxLength: 36 },
+        tag: { type: 'string', maxLength: 36 },
+        tone: toneSchema,
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 6,
+          items: {
+            anyOf: [
+              { type: 'string', minLength: 1, maxLength: 120 },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: { type: 'string', maxLength: 64 },
+                  label: { type: 'string', maxLength: 120 },
+                  title: { type: 'string', maxLength: 120 },
+                  name: { type: 'string', maxLength: 120 },
+                  detail: { type: 'string', maxLength: 160 },
+                  description: { type: 'string', maxLength: 160 },
+                  subtitle: { type: 'string', maxLength: 160 },
+                  role: { type: 'string', maxLength: 160 },
+                  badge: { type: 'string', maxLength: 32 },
+                  tag: { type: 'string', maxLength: 32 },
+                  kind: { type: 'string', maxLength: 32 },
+                  shape: { type: 'string', maxLength: 32 },
+                  type: { type: 'string', maxLength: 32 },
+                  tone: toneSchema,
+                  emphasis: { type: 'boolean' }
+                }
+              }
+            ]
+          }
+        },
+        nodes: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 6,
+          items: {
+            anyOf: [
+              { type: 'string', minLength: 1, maxLength: 120 },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: { type: 'string', maxLength: 64 },
+                  label: { type: 'string', maxLength: 120 },
+                  title: { type: 'string', maxLength: 120 },
+                  name: { type: 'string', maxLength: 120 },
+                  detail: { type: 'string', maxLength: 160 },
+                  description: { type: 'string', maxLength: 160 },
+                  subtitle: { type: 'string', maxLength: 160 },
+                  role: { type: 'string', maxLength: 160 },
+                  badge: { type: 'string', maxLength: 32 },
+                  tag: { type: 'string', maxLength: 32 },
+                  kind: { type: 'string', maxLength: 32 },
+                  shape: { type: 'string', maxLength: 32 },
+                  type: { type: 'string', maxLength: 32 },
+                  tone: toneSchema,
+                  emphasis: { type: 'boolean' }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    direction: {
+      type: 'string',
+      maxLength: 16,
+      description: 'Flow direction for layout="flowchart": LR (left-to-right, default) or TB (top-to-bottom).'
+    },
+    lanes: {
+      type: 'array',
+      maxItems: 4,
+      items: { type: 'string', maxLength: 60 },
+      description: 'Optional swimlane labels for layout="flowchart".'
+    },
+    nodes: {
+      type: 'array',
+      minItems: 2,
+      maxItems: 12,
+      description: 'For layout="flowchart": typed nodes (start, process, decision diamond, io/data, end).',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', maxLength: 64 },
+          label: { type: 'string', maxLength: 120 },
+          title: { type: 'string', maxLength: 120 },
+          name: { type: 'string', maxLength: 120 },
+          detail: { type: 'string', maxLength: 160 },
+          description: { type: 'string', maxLength: 160 },
+          subtitle: { type: 'string', maxLength: 160 },
+          role: { type: 'string', maxLength: 160 },
+          kind: { type: 'string', maxLength: 32, description: 'Flow node kind: start, end, process, decision, io, or data.' },
+          shape: { type: 'string', maxLength: 32, description: 'Alias for kind.' },
+          type: { type: 'string', maxLength: 32, description: 'Alias for kind.' },
+          badge: { type: 'string', maxLength: 32 },
+          tag: { type: 'string', maxLength: 32 },
+          lane: { type: 'string', maxLength: 60 },
+          tone: toneSchema,
+          emphasis: { type: 'boolean' }
+        }
+      }
+    },
+    edges: {
+      type: 'array',
+      maxItems: 18,
+      description: 'Directed connectors between node/layer/sidebar ids for layout="architecture" or layout="flowchart".',
+      items: edgeSchema
+    },
+    actors: {
+      type: 'array',
+      minItems: 2,
+      maxItems: 6,
+      description: 'For layout="sequence": participants/lifelines (string or object with label/name/title, optional id, detail/role/description, tone).',
+      items: {
+        anyOf: [
+          { type: 'string', minLength: 1, maxLength: 120 },
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: { type: 'string', maxLength: 64 },
+              label: { type: 'string', maxLength: 120 },
+              name: { type: 'string', maxLength: 120 },
+              title: { type: 'string', maxLength: 120 },
+              detail: { type: 'string', maxLength: 160 },
+              role: { type: 'string', maxLength: 160 },
+              description: { type: 'string', maxLength: 160 },
+              subtitle: { type: 'string', maxLength: 160 },
+              kind: { type: 'string', maxLength: 32 },
+              shape: { type: 'string', maxLength: 32 },
+              type: { type: 'string', maxLength: 32 },
+              badge: { type: 'string', maxLength: 32 },
+              tag: { type: 'string', maxLength: 32 },
+              tone: toneSchema,
+              emphasis: { type: 'boolean' }
+            }
+          }
+        ]
+      }
+    },
+    messages: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 10,
+      description: 'For layout="sequence": ordered numbered interaction arrows between actors.',
+      items: {
+        type: 'object',
+        required: ['from', 'to'],
+        additionalProperties: false,
+        properties: {
+          from: { type: 'string', minLength: 1, maxLength: 64 },
+          to: { type: 'string', minLength: 1, maxLength: 64 },
+          label: { type: 'string', maxLength: 160 },
+          text: { type: 'string', maxLength: 160 },
+          detail: { type: 'string', maxLength: 160 },
+          note: { type: 'string', maxLength: 160 },
+          style: { type: 'string', maxLength: 32, description: 'Optional arrow style: solid or dashed.' },
+          type: { type: 'string', maxLength: 32, description: 'Optional alias for arrow style (e.g. dashed, async).' },
+          dashed: { type: 'boolean' },
+          async: { type: 'boolean' },
+          tone: toneSchema,
+          bidirectional: { type: 'boolean' }
+        }
+      }
+    },
+    svg: {
+      type: 'string',
+      maxLength: 65536,
+      description: 'For layout="diagram": self-contained offline <svg>...</svg> markup (no scripts/external URLs) rasterized at 2x DPI into PPTX.'
+    },
+    caption: {
+      type: 'string',
+      maxLength: 140,
+      description: 'Optional caption beneath the diagram for layout="diagram".'
+    },
+    columns: { type: 'array', minItems: 2, maxItems: 8, items: { type: 'string', maxLength: 60 }, description: 'For layout="table": required list of >=2 column headers.' },
+    colWidths: { type: 'array', minItems: 2, maxItems: 8, items: { type: 'number', exclusiveMinimum: 0 }, description: 'Optional relative column width weights for layout="table" (must match columns.length).' },
+    rows: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 10,
+      description: 'For layout="table": required list of >=1 data rows matching columns.',
+      items: { type: 'array', maxItems: 8, items: { type: ['string', 'number', 'boolean'], maxLength: 160 } }
+    },
+    chart: {
+      type: 'object',
+      required: ['categories', 'series'],
+      additionalProperties: false,
+      description: 'For layout="chart": required chart config ({type, title?, categories, series}).',
+      properties: {
+        type: { type: 'string', enum: ['bar', 'line', 'pie', 'doughnut'] },
+        title: { type: 'string', maxLength: 80 },
+        categories: { type: 'array', minItems: 2, maxItems: 12, items: { type: 'string', maxLength: 48 } },
+        series: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 4,
+          items: {
+            type: 'object',
+            required: ['values'],
+            additionalProperties: false,
+            properties: {
+              name: { type: 'string', maxLength: 48 },
+              values: { type: 'array', minItems: 2, maxItems: 12, items: { type: 'number' } }
+            }
+          }
+        }
+      }
+    },
+    sources: {
+      type: 'array',
+      minItems: 1,
+      maxItems: MAX_SOURCES,
+      description: `For layout="sources": required list of 1-${MAX_SOURCES} reference sources (strings or {label/title, ref/path/url, note?}; >8 auto-formats into 2 columns; split across two sources slides if >${MAX_SOURCES}).`,
+      items: {
+        anyOf: [
+          { type: 'string', maxLength: 260 },
+          {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              label: { type: 'string', maxLength: 140 },
+              title: { type: 'string', maxLength: 140 },
+              heading: { type: 'string', maxLength: 140 },
+              name: { type: 'string', maxLength: 140 },
+              ref: { type: 'string', maxLength: 260 },
+              path: { type: 'string', maxLength: 260 },
+              url: { type: 'string', maxLength: 260 },
+              note: { type: 'string', maxLength: 180 },
+              description: { type: 'string', maxLength: 180 },
+              detail: { type: 'string', maxLength: 180 },
+              body: { type: 'string', maxLength: 180 },
+              date: { type: 'string', maxLength: 60 },
+              type: { type: 'string', maxLength: 40 }
+            }
+          }
+        ]
+      }
+    }
+  }
+};
+
+const hexColorSchema = { type: 'string', pattern: '^#?[0-9A-Fa-f]{3}([0-9A-Fa-f]{3})?$', maxLength: 7 };
+
+const customThemeSchema = {
+  type: 'object',
+  additionalProperties: false,
+  description: 'Custom brand or reference-file palette and typography (hex colors, optional distinct cover palette, and CJK/Latin font faces).',
+  properties: {
+    id: { type: 'string', maxLength: 48 },
+    name: { type: 'string', maxLength: 80 },
+    bg: hexColorSchema,
+    surface: hexColorSchema,
+    surfaceAlt: hexColorSchema,
+    border: hexColorSchema,
+    title: hexColorSchema,
+    body: hexColorSchema,
+    muted: hexColorSchema,
+    accent: hexColorSchema,
+    accentSecondary: hexColorSchema,
+    accentSoft: hexColorSchema,
+    tableHeaderBg: hexColorSchema,
+    diagramEdgeColor: hexColorSchema,
+    coverBg: hexColorSchema,
+    coverSurface: hexColorSchema,
+    coverBorder: hexColorSchema,
+    coverTitle: hexColorSchema,
+    coverBody: hexColorSchema,
+    coverMuted: hexColorSchema,
+    coverAccent: hexColorSchema,
+    chartColors: { type: 'array', minItems: 1, maxItems: 6, items: hexColorSchema },
+    isDark: { type: 'boolean' },
+    fontCjk: { type: 'string', maxLength: 64 },
+    fontLatin: { type: 'string', maxLength: 64 }
+  }
+};
+
+const styleSchema = {
+  type: 'object',
+  additionalProperties: false,
+  description: 'Visual chrome, corner geometry, header/cover pattern, card border style, and information density.',
+  properties: {
+    cornerStyle: { type: 'string', enum: [...PRESENTATION_STYLE_OPTIONS.cornerStyle] },
+    headerStyle: { type: 'string', enum: [...PRESENTATION_STYLE_OPTIONS.headerStyle] },
+    coverStyle: { type: 'string', enum: [...PRESENTATION_STYLE_OPTIONS.coverStyle] },
+    cardStyle: { type: 'string', enum: [...PRESENTATION_STYLE_OPTIONS.cardStyle] },
+    density: { type: 'string', enum: [...PRESENTATION_STYLE_OPTIONS.density] },
+    footerRule: { type: 'boolean' },
+    showPageNumber: { type: 'boolean' }
+  }
+};
+
+const inspectStyleInputSchema = {
+  type: 'object',
+  required: ['path'],
+  additionalProperties: false,
+  properties: {
+    path: {
+      type: 'string',
+      minLength: 1,
+      maxLength: 512,
+      description: 'Path to a reference file (.pptx, .potx, .html, .css, .json, .md, .txt, .js, .mjs) whose visual style, palette, fonts, chrome, and sample structure should be extracted.'
+    }
+  }
+};
+
+const themeNameSchema = {
+  type: 'string',
+  enum: [...Object.keys(PRESENTATION_THEMES), ...Object.keys(PRESENTATION_THEME_ALIASES)]
+};
+
+const buildInputSchema = {
+  type: 'object',
+  required: ['path', 'deck'],
+  additionalProperties: false,
+  properties: {
+    path: {
+      type: 'string',
+      minLength: 6,
+      maxLength: 512,
+      description: 'Workspace-relative output path ending with .pptx (e.g. "overview.pptx", or inside an existing workspace directory such as "docs/overview.pptx"). When this file already exists before the current run and overwrite is not true, a new versioned file (e.g. "overview-v2.pptx") is automatically created instead of replacing the original.'
+    },
+    referenceStylePath: {
+      type: 'string',
+      minLength: 1,
+      maxLength: 512,
+      description: 'Optional path to a reference file (.pptx, .potx, .html, .css, .json, .md, .txt, .js, .mjs) whose extracted palette, typography, and chrome style are automatically applied as the base style (explicit deck.customTheme / deck.style fields override it).'
+    },
+    theme: {
+      ...themeNameSchema,
+      description: `Optional top-level alias for deck.theme (defaults to "${DEFAULT_THEME}" Huawei executive style when omitted; deck.theme takes precedence if both are provided).`
+    },
+    customTheme: customThemeSchema,
+    style: styleSchema,
+    deck: {
+      type: 'object',
+      required: ['title', 'slides'],
+      additionalProperties: false,
+      description: 'Structured Deck Spec JSON.',
+      properties: {
+        title: { type: 'string', minLength: 1, maxLength: 180 },
+        subtitle: { type: 'string', maxLength: 240 },
+        theme: {
+          ...themeNameSchema,
+          description: `Optional built-in theme name or alias (defaults to "${DEFAULT_THEME}" Huawei executive style unless another theme, customTheme, or referenceStylePath is specified).`
+        },
+        customTheme: customThemeSchema,
+        style: styleSchema,
+        author: { type: 'string', maxLength: 100 },
+        date: { type: 'string', maxLength: 60 },
+        footer: { type: 'string', maxLength: 120 },
+        slides: { type: 'array', minItems: 1, maxItems: 40, items: slideSchema }
+      }
+    },
+    previewHtmlPath: {
+      type: 'string',
+      minLength: 6,
+      maxLength: 512,
+      description: 'Optional workspace-relative .html path to save the 16:9 HTML preview alongside the .pptx.'
+    },
+    checkLayout: {
+      type: 'boolean',
+      description: 'Run static layout audit and Playwright 16:9 DOM overflow/overlap check (default: true).'
+    },
+    overwrite: {
+      type: 'boolean',
+      description: 'Default false: preserve any pre-existing file by automatically creating a new versioned filename (e.g. name-v2.pptx, name-v3.pptx). Set true ONLY when the user explicitly asks to overwrite/replace the original file in place.'
+    }
+  }
+};
+
+const mergeReferenceStyleIntoDeck = (rawDeck, extracted) => {
+  if (!extracted?.recommendedStyle) return rawDeck;
+  const recTheme = extracted.recommendedStyle.customTheme || {};
+  const recStyle = extracted.recommendedStyle.style || {};
+  return {
+    ...rawDeck,
+    customTheme: {
+      ...recTheme,
+      ...(rawDeck?.customTheme && typeof rawDeck.customTheme === 'object' ? rawDeck.customTheme : {})
+    },
+    style: {
+      ...recStyle,
+      ...(rawDeck?.style && typeof rawDeck.style === 'object' ? rawDeck.style : {})
+    }
+  };
+};
+
+const MAX_VERSION_ATTEMPTS = 999;
+
+const normalizePathKey = (value) => (process.platform === 'win32' ? String(value).toLowerCase() : String(value));
+
+export function parseVersionedPresentationPath(filePath) {
+  const ext = extname(filePath);
+  const withoutExt = ext ? filePath.slice(0, filePath.length - ext.length) : filePath;
+  const match = /^(.*?)([-_])v(\d+)$/iu.exec(withoutExt);
+  if (match && match[1] && !/[\\/]$/u.test(match[1])) {
+    return {
+      stem: match[1],
+      separator: match[2],
+      version: Math.max(1, Number.parseInt(match[3], 10)),
+      ext
+    };
+  }
+  return {
+    stem: withoutExt,
+    separator: '-',
+    version: 1,
+    ext
+  };
+}
+
+export function formatVersionedPresentationPath(parsed, version) {
+  return `${parsed.stem}${parsed.separator}v${version}${parsed.ext}`;
+}
+
+async function resolveNextVersionedMonitorTarget(monitor, requestedPath, { allowOverwrite = false, createdPathsThisRun } = {}) {
+  let initial;
+  try {
+    initial = await monitor.canonicalPath(requestedPath, { forWrite: true });
+  } catch (error) {
+    if (error?.code === SAFETY_ERROR_CODES.WORKSPACE_PARENT_NOT_FOUND) {
+      const leaf = String(requestedPath).split(/[\\/]/u).filter(Boolean).pop() || 'presentation.pptx';
+      throw new SafetyError(
+        SAFETY_ERROR_CODES.WORKSPACE_PARENT_NOT_FOUND,
+        `parent directory does not exist for "${requestedPath}"; write to the workspace root (e.g. "${leaf}") or an existing workspace directory`
+      );
+    }
+    throw error;
+  }
+  if (initial.exists && initial.metadata?.isDirectory()) {
+    throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'target is a directory');
+  }
+  const initialKey = normalizePathKey(initial.absolutePath);
+  const createdInThisRun = Boolean(createdPathsThisRun?.has(initialKey));
+  if (!initial.exists || allowOverwrite || createdInThisRun) {
+    return {
+      requestedPath: initial.path,
+      targetPath: initial.path,
+      canonical: initial,
+      versioned: false,
+      exclusive: !initial.exists && !allowOverwrite && !createdInThisRun
+    };
+  }
+  const parsed = parseVersionedPresentationPath(initial.path);
+  for (let nextVersion = parsed.version + 1; nextVersion <= parsed.version + MAX_VERSION_ATTEMPTS; nextVersion += 1) {
+    const candidatePath = formatVersionedPresentationPath(parsed, nextVersion);
+    const candidate = await monitor.canonicalPath(candidatePath, { forWrite: true });
+    if (!candidate.exists) {
+      return {
+        requestedPath: initial.path,
+        targetPath: candidate.path,
+        canonical: candidate,
+        versioned: true,
+        version: nextVersion,
+        exclusive: true
+      };
+    }
+  }
+  throw new SafetyError('EXECUTOR_WRITE_FAILED', `no available versioned path for ${initial.path}`);
+}
+
+async function resolveNextVersionedCliPath(outputPath, { overwrite = false } = {}) {
+  const absoluteInitial = resolve(outputPath);
+  const existing = await stat(absoluteInitial).catch(() => null);
+  if (existing?.isDirectory()) {
+    throw new Error('PRESENTATION_OUTPUT_IS_DIRECTORY');
+  }
+  if (!existing || overwrite) {
+    return {
+      outputPath: absoluteInitial,
+      versioned: false,
+      exclusive: !existing && !overwrite
+    };
+  }
+  const parsed = parseVersionedPresentationPath(absoluteInitial);
+  for (let nextVersion = parsed.version + 1; nextVersion <= parsed.version + MAX_VERSION_ATTEMPTS; nextVersion += 1) {
+    const candidate = formatVersionedPresentationPath(parsed, nextVersion);
+    const candidateStat = await stat(candidate).catch(() => null);
+    if (!candidateStat) {
+      return {
+        outputPath: candidate,
+        versioned: true,
+        version: nextVersion,
+        versionedFrom: absoluteInitial,
+        exclusive: true
+      };
+    }
+  }
+  throw new Error(`PRESENTATION_VERSION_EXHAUSTED:${absoluteInitial}`);
+}
+
+async function atomicWriteBytes(targetAbsolutePath, data, { exclusive = false } = {}) {
+  await mkdir(dirname(targetAbsolutePath), { recursive: true });
+  if (exclusive) {
+    try {
+      await writeFile(targetAbsolutePath, data, { flag: 'wx', mode: 0o600 });
+      return;
+    } catch (error) {
+      if (error?.code === 'EEXIST') {
+        throw new SafetyError('EXECUTOR_WRITE_TARGET_EXISTS', 'target file already exists');
+      }
+      throw new SafetyError('EXECUTOR_WRITE_FAILED');
+    }
+  }
+  const tempPath = `${targetAbsolutePath}.dda-${randomUUID()}.tmp`;
+  try {
+    await writeFile(tempPath, data, { flag: 'wx', mode: 0o600 });
+    await rename(tempPath, targetAbsolutePath);
+  } catch (error) {
+    if (error?.code === 'EEXIST' || error?.code === 'EPERM' || error?.code === 'EXDEV') {
+      await writeFile(targetAbsolutePath, data, { mode: 0o600 });
+    } else {
+      throw new SafetyError('EXECUTOR_WRITE_FAILED');
+    }
+  } finally {
+    await unlink(tempPath).catch(() => {});
+  }
+}
+
+export function registerPresentationTools(registry, {
+  leaseProvider,
+  monitor,
+  onLeaseStarted,
+  onLeaseConsumed,
+  onLeaseFailed
+} = {}) {
+  const getLease = typeof leaseProvider === 'function' ? leaseProvider : () => undefined;
+  const available = typeof leaseProvider?.canLease === 'function'
+    ? leaseProvider.canLease(CAPABILITIES.WRITE_FILE)
+    : true;
+  // Track canonical absolute paths created during this run so layout-fix retries
+  // can update the run's own new version without clobbering any pre-existing file.
+  const createdPathsThisRun = new Set();
+
+  registry.register({
+    name: 'presentation.inspect_style',
+    description: [
+      'Read-only inspection of a reference file (.pptx, .potx, .html, .css, .json, .md, .txt, .js, .mjs) to extract its real visual style: theme/slide colors, cover vs. body polarity, CJK/Latin font faces, corner geometry (sharp/subtle/rounded), header/cover/card chrome, density, sample slide structure, and a ready-to-use recommendedStyle ({ customTheme, style }) for presentation.build.',
+      'Always call this tool first whenever the user asks to match the style or template of a specific reference file.'
+    ].join(' '),
+    inputSchema: inspectStyleInputSchema,
+    readOnly: true,
+    metadata: {
+      actionClass: 'OBSERVE'
+    },
+    handler: async (input) => {
+      const refPath = typeof input?.path === 'string' ? input.path.trim() : '';
+      if (!refPath) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_REQUIRED, 'presentation.inspect_style path is required');
+      }
+      const canonical = await monitor.canonicalPath(refPath, { forWrite: false });
+      if (!canonical.exists || canonical.metadata?.isDirectory()) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'reference style path must be an existing file');
+      }
+      return inspectReferenceStyleFile(canonical.absolutePath, { displayPath: canonical.path });
+    }
+  });
+
+  registry.register({
+    name: 'presentation.build',
+    description: [
+      'Compile a structured Deck Spec JSON into a native editable 16:9 PowerPoint (.pptx) file with built-in themes, reference-file style matching (referenceStylePath), custom brand palettes/typography (deck.customTheme), configurable chrome/geometry/density (deck.style), bottom key-conclusion bar (slide.takeaway), native editable vector diagrams (architecture, flowchart, sequence), custom offline SVG diagrams, charts, OOXML verification, and Playwright DOM overflow checks.',
+      `Default theme: ${DEFAULT_THEME} (Huawei executive style, used automatically unless another theme, customTheme, or referenceStylePath is specified). Themes: ${Object.keys(PRESENTATION_THEMES).join(', ')}.`,
+      `Layouts: ${PRESENTATION_LAYOUTS.join(', ')}.`,
+      'Required fields by layout (in addition to layout & title): agenda(items), metrics(metrics), two-column(left, right), cards(cards), flow(steps), architecture(layers), flowchart(nodes, edges), sequence(actors, messages), diagram(svg), table(columns, rows), chart(chart), bullets(bullets or body), summary(takeaways, optional highlight/cta), sources(sources).',
+      'When matching a reference file style, pass referenceStylePath (and optionally customize deck.customTheme / deck.style).',
+      'Use layout="architecture" for layered system/component diagrams with directional arrows and optional cross-cutting sidebar, layout="flowchart" for branching/decision/loop flowcharts with auto-layout, layout="sequence" for actor interaction lifelines, and layout="diagram" for custom offline SVG visuals.',
+      'By default (overwrite=false), if path already exists before the current run, this tool preserves the original file and automatically creates a new versioned filename (e.g. name-v2.pptx, name-v3.pptx); pass the returned versioned path when refining layout warnings within the same run.',
+      'Prefer this tool over hand-writing OOXML scripts whenever creating or redesigning a .pptx deck.'
+    ].join(' '),
+    inputSchema: buildInputSchema,
+    readOnly: false,
+    metadata: {
+      actionClass: 'SIDE_EFFECT',
+      capability: CAPABILITIES.WRITE_FILE,
+      available
+    },
+    handler: async (input, context) => {
+      const targetPath = typeof input?.path === 'string' ? input.path.trim() : '';
+      if (!targetPath || extname(targetPath).toLowerCase() !== '.pptx') {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'presentation.build path must end with .pptx');
+      }
+      const previewHtmlPath = typeof input?.previewHtmlPath === 'string' && input.previewHtmlPath.trim()
+        ? input.previewHtmlPath.trim()
+        : undefined;
+      if (previewHtmlPath && extname(previewHtmlPath).toLowerCase() !== '.html') {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'previewHtmlPath must end with .html');
+      }
+      const referenceStylePath = typeof input?.referenceStylePath === 'string' && input.referenceStylePath.trim()
+        ? input.referenceStylePath.trim()
+        : undefined;
+      const allowOverwrite = input?.overwrite === true;
+
+      // 1. Normalize top-level theme/customTheme/style aliases into deck (deck.* takes precedence),
+      // then apply optional reference-file style extraction (authorized read path via SafetyMonitor).
+      const mergedTopCustomTheme = (input.customTheme && typeof input.customTheme === 'object') || (input.deck?.customTheme && typeof input.deck.customTheme === 'object')
+        ? {
+            ...(input.customTheme && typeof input.customTheme === 'object' ? input.customTheme : {}),
+            ...(input.deck?.customTheme && typeof input.deck.customTheme === 'object' ? input.deck.customTheme : {})
+          }
+        : undefined;
+      const mergedTopStyle = (input.style && typeof input.style === 'object') || (input.deck?.style && typeof input.deck.style === 'object')
+        ? {
+            ...(input.style && typeof input.style === 'object' ? input.style : {}),
+            ...(input.deck?.style && typeof input.deck.style === 'object' ? input.deck.style : {})
+          }
+        : undefined;
+      let effectiveRawDeck = {
+        ...(input.theme !== undefined ? { theme: input.theme } : {}),
+        ...input.deck,
+        ...(mergedTopCustomTheme ? { customTheme: mergedTopCustomTheme } : {}),
+        ...(mergedTopStyle ? { style: mergedTopStyle } : {})
+      };
+      let resolvedRefStylePath;
+      if (referenceStylePath) {
+        const canonicalRef = await monitor.canonicalPath(referenceStylePath, { forWrite: false });
+        if (!canonicalRef.exists || canonicalRef.metadata?.isDirectory()) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'referenceStylePath must be an existing file');
+        }
+        const extracted = await inspectReferenceStyleFile(canonicalRef.absolutePath, { displayPath: canonicalRef.path });
+        effectiveRawDeck = mergeReferenceStyleIntoDeck(input.deck, extracted);
+        resolvedRefStylePath = canonicalRef.path;
+      }
+
+      // 2. Validate spec, compile editable .pptx in memory, and verify OOXML before requesting a write lease.
+      // Share at most one lazy headless browser across SVG rasterization and layout checks so Windows
+      // fallback channels (Chrome/Edge) never launch/close twice or stall the build.
+      const signal = context?.signal;
+      const browserSession = createHeadlessBrowserSession({ signal });
+      let deck;
+      let buffer;
+      let audit;
+      let ooxml;
+      let previewHtml;
+      let visualCheck;
+      try {
+        ({ deck, buffer, audit } = await buildPresentationBuffer(effectiveRawDeck, { browserSession, signal }));
+        if (buffer.byteLength > MAX_PPTX_BYTES) {
+          throw new SafetyError(SAFETY_ERROR_CODES.CONTENT_TOO_LARGE, `pptx exceeds ${MAX_PPTX_BYTES} bytes`);
+        }
+        ooxml = await readPptxMetadata(buffer, { includeSlideText: true, includeSourceLinks: true });
+        previewHtml = renderDeckPreviewHtml(deck);
+        visualCheck = input?.checkLayout === false
+          ? { status: 'SKIPPED', engine: 'skipped', checkedSlides: 0, overflows: [], overlaps: [], outOfBounds: [], screenshots: [] }
+          : await checkDeckPreviewLayout(previewHtml, { browserSession, signal });
+      } finally {
+        await browserSession.close();
+      }
+
+      // 2. Resolve non-overwriting versioned target path before requesting lease so approval & authorization cover the actual output file.
+      const resolvedTarget = await resolveNextVersionedMonitorTarget(monitor, targetPath, {
+        allowOverwrite,
+        createdPathsThisRun
+      });
+      const resolvedPreview = previewHtmlPath
+        ? await resolveNextVersionedMonitorTarget(monitor, previewHtmlPath, {
+            allowOverwrite,
+            createdPathsThisRun
+          })
+        : undefined;
+
+      // 3. Acquire host WRITE_FILE lease and authorize canonical write path via RuntimeSafetyMonitor.
+      const leaseRequest = {
+        path: resolvedTarget.targetPath,
+        slideCount: deck.slides.length,
+        theme: deck.themeId,
+        bytes: buffer.byteLength,
+        ...(resolvedPreview ? { previewHtmlPath: resolvedPreview.targetPath } : {})
+      };
+      let lease;
+      let effectStarted = false;
+      try {
+        lease = await getLease({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, context });
+        if (typeof leaseProvider === 'function' && !lease) throw new SafetyError(SAFETY_ERROR_CODES.LEASE_REQUIRED);
+        await onLeaseStarted?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, context });
+        effectStarted = true;
+
+        const authorization = await monitor.authorize(ACTIONS.WRITE_FILE, { path: resolvedTarget.targetPath, content: '' }, lease);
+        if (authorization.path.exists && authorization.path.metadata?.isDirectory()) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'target is a directory');
+        }
+        const refreshed = await monitor.canonicalPath(resolvedTarget.targetPath, { forWrite: true });
+        if (refreshed.absolutePath !== authorization.path.absolutePath) {
+          throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
+        }
+        let previewTarget;
+        if (resolvedPreview) {
+          previewTarget = await monitor.canonicalPath(resolvedPreview.targetPath, { forWrite: true });
+          if (previewTarget.exists && previewTarget.metadata?.isDirectory()) {
+            throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'previewHtmlPath is a directory');
+          }
+          if (previewTarget.absolutePath !== resolvedPreview.canonical.absolutePath) {
+            throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
+          }
+        }
+        await atomicWriteBytes(authorization.path.absolutePath, buffer, { exclusive: resolvedTarget.exclusive });
+        createdPathsThisRun.add(normalizePathKey(authorization.path.absolutePath));
+
+        let writtenPreviewPath;
+        if (previewTarget) {
+          await atomicWriteBytes(previewTarget.absolutePath, Buffer.from(previewHtml, 'utf8'), { exclusive: resolvedPreview.exclusive });
+          createdPathsThisRun.add(normalizePathKey(previewTarget.absolutePath));
+          writtenPreviewPath = previewTarget.path;
+        }
+
+        const result = {
+          ok: true,
+          action: 'build_presentation',
+          path: authorization.path.path,
+          ...(resolvedTarget.versioned ? {
+            versioned: true,
+            version: resolvedTarget.version,
+            versionedFrom: resolvedTarget.requestedPath
+          } : {}),
+          bytesWritten: buffer.byteLength,
+          contentDigest: sha256(buffer),
+          slideCount: ooxml.slideCount,
+          entryCount: ooxml.entryCount,
+          theme: deck.themeId,
+          style: deck.style,
+          ...(resolvedRefStylePath ? { referenceStylePath: resolvedRefStylePath } : {}),
+          layouts: deck.slides.map((s) => s.layout),
+          layoutAudit: audit,
+          visualCheck: {
+            status: visualCheck.status,
+            engine: visualCheck.engine,
+            checkedSlides: visualCheck.checkedSlides,
+            overflows: visualCheck.overflows,
+            overlaps: visualCheck.overlaps,
+            outOfBounds: visualCheck.outOfBounds,
+            ...(visualCheck.note ? { note: visualCheck.note } : {})
+          },
+          ...(writtenPreviewPath ? { previewHtmlPath: writtenPreviewPath } : {}),
+          lease: authorization.lease?.id ?? null,
+          state: 'OBSERVED'
+        };
+        await onLeaseConsumed?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, result, context });
+        return result;
+      } catch (error) {
+        try {
+          await onLeaseFailed?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, error, context });
+        } catch {
+          // Preserve original error
+        }
+        if (!effectStarted && !error?.code) throw new Error('Lease preparation failed', { cause: error });
+        throw error;
+      }
+    }
+  });
+}
+
+export async function runPresentationCommand() {
+  const operation = positionalOperation('themes');
+  if (operation === 'themes') {
+    return {
+      ok: true,
+      defaultTheme: DEFAULT_THEME,
+      themes: Object.values(PRESENTATION_THEMES).map(({ id, name, isDark, accent, bg, coverBg, defaultStyle }) => ({
+        id,
+        name,
+        isDark,
+        accent,
+        bg,
+        ...(coverBg ? { coverBg } : {}),
+        ...(defaultStyle ? { defaultStyle } : {})
+      })),
+      themeAliases: PRESENTATION_THEME_ALIASES,
+      layouts: [...PRESENTATION_LAYOUTS],
+      styleOptions: PRESENTATION_STYLE_OPTIONS
+    };
+  }
+
+  if (operation === 'inspect-style') {
+    const filePath = argValue('--file') || argValue('--path');
+    if (!filePath) throw new Error('PRESENTATION_STYLE_FILE_REQUIRED');
+    return inspectReferenceStyleFile(resolve(filePath), { displayPath: filePath });
+  }
+
+  const specPath = argValue('--spec');
+  if (!specPath) throw new Error('PRESENTATION_SPEC_REQUIRED');
+  let rawSpec;
+  try {
+    rawSpec = JSON.parse(await readFile(resolve(specPath), 'utf8'));
+  } catch (error) {
+    throw new Error(`PRESENTATION_SPEC_READ_FAILED:${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  const referenceStyleArg = argValue('--reference-style');
+  let appliedReferenceStyle;
+  if (referenceStyleArg) {
+    const extracted = await inspectReferenceStyleFile(resolve(referenceStyleArg), { displayPath: referenceStyleArg });
+    rawSpec = mergeReferenceStyleIntoDeck(rawSpec, extracted);
+    appliedReferenceStyle = resolve(referenceStyleArg);
+  }
+
+  if (operation === 'validate') {
+    const deck = normalizeDeckSpec(rawSpec);
+    const audit = auditDeckSpec(deck);
+    const checkVisual = hasFlag('--check-visual');
+    const visualCheck = checkVisual
+      ? await checkDeckPreviewLayout(renderDeckPreviewHtml(deck))
+      : undefined;
+    return {
+      ok: audit.ok && (!visualCheck || visualCheck.status !== 'ISSUES_FOUND'),
+      title: deck.title,
+      theme: deck.themeId,
+      style: deck.style,
+      ...(appliedReferenceStyle ? { referenceStylePath: appliedReferenceStyle } : {}),
+      slideCount: deck.slides.length,
+      layoutAudit: audit,
+      ...(visualCheck ? { visualCheck } : {})
+    };
+  }
+
+  if (operation === 'build') {
+    const outputPath = argValue('--output');
+    if (!outputPath) throw new Error('PRESENTATION_OUTPUT_REQUIRED');
+    if (extname(outputPath).toLowerCase() !== '.pptx') throw new Error('PRESENTATION_OUTPUT_MUST_BE_PPTX');
+    const overwrite = hasFlag('--overwrite');
+
+    const browserSession = createHeadlessBrowserSession();
+    let deck;
+    let buffer;
+    let audit;
+    let ooxml;
+    let resolvedOut;
+    let previewHtml;
+    let previewHtmlPath;
+    let visualCheck;
+    try {
+      ({ deck, buffer, audit } = await buildPresentationBuffer(rawSpec, { browserSession }));
+      ooxml = await readPptxMetadata(buffer, { includeSlideText: true, includeSourceLinks: true });
+      resolvedOut = await resolveNextVersionedCliPath(outputPath, { overwrite });
+      await atomicWriteBytes(resolvedOut.outputPath, buffer, { exclusive: resolvedOut.exclusive });
+
+      previewHtml = renderDeckPreviewHtml(deck);
+      const previewHtmlArg = argValue('--preview-html');
+      if (previewHtmlArg) {
+        const resolvedPreview = await resolveNextVersionedCliPath(previewHtmlArg, { overwrite });
+        previewHtmlPath = resolvedPreview.outputPath;
+        await atomicWriteBytes(previewHtmlPath, Buffer.from(previewHtml, 'utf8'), { exclusive: resolvedPreview.exclusive });
+      }
+
+      const screenshotDirArg = argValue('--screenshot-dir');
+      const skipVisual = hasFlag('--no-visual-check');
+      visualCheck = skipVisual
+        ? { status: 'SKIPPED', engine: 'skipped', checkedSlides: 0, overflows: [], overlaps: [], outOfBounds: [], screenshots: [] }
+        : await checkDeckPreviewLayout(previewHtml, {
+            browserSession,
+            ...(screenshotDirArg ? { screenshotDir: resolve(screenshotDirArg) } : {})
+          });
+    } finally {
+      await browserSession.close();
+    }
+
+    return {
+      ok: true,
+      output: resolvedOut.outputPath,
+      ...(resolvedOut.versioned ? {
+        versioned: true,
+        version: resolvedOut.version,
+        versionedFrom: resolvedOut.versionedFrom
+      } : {}),
+      bytesWritten: buffer.byteLength,
+      contentDigest: sha256(buffer),
+      slideCount: ooxml.slideCount,
+      entryCount: ooxml.entryCount,
+      theme: deck.themeId,
+      style: deck.style,
+      ...(appliedReferenceStyle ? { referenceStylePath: appliedReferenceStyle } : {}),
+      layouts: deck.slides.map((s) => s.layout),
+      layoutAudit: audit,
+      visualCheck,
+      ...(previewHtmlPath ? { previewHtmlPath } : {})
+    };
+  }
+
+  throw new Error(`PRESENTATION_OPERATION_UNKNOWN:${operation}`);
+}

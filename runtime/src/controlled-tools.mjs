@@ -781,12 +781,17 @@ export const assessRequestRisk = ({ capability, request = {}, workspaceRoot, acc
     }
   }
   if (capability === CAPABILITIES.WRITE_FILE) {
-    const path = typeof request.path === 'string' ? request.path : '';
-    if (path) {
+    const writePaths = [request.path, request.previewHtmlPath]
+      .filter((value) => typeof value === 'string' && value.trim().length > 0);
+    for (const path of writePaths) {
       // FULL_ACCESS intentionally relaxes the workspace boundary for ordinary
       // writes only; secrets stay hard-denied and every other check applies.
-      if (pathEscapesWorkspace(path, workspaceRoot) && !fullAccess) reasons.push('DANGEROUS_WRITE_OUTSIDE_WORKSPACE');
-      if (isSecretPath(path)) reasons.push('DANGEROUS_SECRET_FILE_PATH');
+      if (pathEscapesWorkspace(path, workspaceRoot) && !fullAccess && !reasons.includes('DANGEROUS_WRITE_OUTSIDE_WORKSPACE')) {
+        reasons.push('DANGEROUS_WRITE_OUTSIDE_WORKSPACE');
+      }
+      if (isSecretPath(path) && !reasons.includes('DANGEROUS_SECRET_FILE_PATH')) {
+        reasons.push('DANGEROUS_SECRET_FILE_PATH');
+      }
     }
   }
   const dangerous = reasons.length > 0;

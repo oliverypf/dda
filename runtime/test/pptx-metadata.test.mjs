@@ -360,3 +360,151 @@ test('declared deliverable specs replace prompt inference', async () => {
   assert.equal(checks[0].status, 'FAIL');
   assert.match(checks[0].message, /没有可核对的交付文件/u);
 });
+
+test('deliverable verifier accepts a freshly written versioned .pptx sibling when the named .pptx already existed', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'dda-delivery-versioned-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const resolveFile = async path => {
+    const absolutePath = join(directory, path);
+    return { absolutePath, metadata: await stat(absolutePath) };
+  };
+  const xml = '<sld xmlns="' + main + '" xmlns:a="' + base + '/drawingml/2006/main"><a:t>Sources</a:t><a:t>OECD Statistics</a:t></sld>';
+  const validV1 = zip({ ...parts, 'ppt/slides/slide3.xml': xml });
+  const validV2 = zip({ ...parts, 'ppt/slides/slide3.xml': xml.replace('OECD Statistics', 'Updated v2 Sources') });
+  await writeFile(join(directory, 'report.pptx'), validV1);
+
+  const verify = await prepareDeliverableVerification({
+    prompt: '生成 report.pptx，共 1 页，末页为来源。',
+    resolveFile,
+    startedAtMs: Date.now() - 1000
+  });
+
+  // Unrelated freshly written pptx must NOT satisfy report.pptx
+  await writeFile(join(directory, 'other.pptx'), validV2);
+  const unrelatedDigest = 'sha256:' + createHash('sha256').update(validV2).digest('hex');
+  assert.equal((await verify({
+    actions: [{ name: 'presentation.build', state: 'SUCCEEDED', path: 'other.pptx', contentDigest: unrelatedDigest }]
+  }))[0].status, 'FAIL');
+
+  // Freshly written versioned sibling report-v2.pptx satisfies the deliverable while keeping report.pptx untouched
+  await writeFile(join(directory, 'report-v2.pptx'), validV2);
+  const passed = await verify({
+    actions: [{ name: 'presentation.build', state: 'SUCCEEDED', path: 'report-v2.pptx', contentDigest: unrelatedDigest }]
+  });
+  assert.equal(passed[0].status, 'PASS');
+  assert.match(passed[0].message, /report-v2\.pptx/);
+
+  // Even when baseline could not inspect report.pptx before execution (e.g. deferred workspace),
+  // a freshly written versioned sibling from presentation.build still satisfies the named deliverable.
+  let bound = false;
+  const deferredVerify = await prepareDeliverableVerification({
+    prompt: '生成 report.pptx，共 1 页，末页为来源。',
+    resolveFile: async path => (bound ? resolveFile(path) : undefined),
+    startedAtMs: Date.now() - 1000
+  });
+  bound = true;
+  const deferredPassed = await deferredVerify({
+    actions: [{ name: 'presentation.build', state: 'SUCCEEDED', path: 'report-v2.pptx', contentDigest: unrelatedDigest }]
+  });
+  assert.equal(deferredPassed[0].status, 'PASS');
+});
+
+test('requestedDeliverables recognizes natural Chinese and English PPT generation phrasings without false positives', () => {
+  for (const prompt of [
+    '输出一份workbuddy行为安全洞察ppt',
+    '按华为的ppt风格写一版workbuddy的行为安全洞察',
+    '帮我做ppt',
+    '把上面的内容做成ppt',
+    '帮我整理成ppt',
+    '产出一份产品汇报ppt',
+    '写一个介绍dda的胶片，要有图',
+    '出一版架构介绍幻灯片',
+    'make a ppt about dda architecture',
+    'build a slide deck for Q4 review'
+  ]) {
+    assert.deepEqual(requestedDeliverables(prompt).map(spec => spec.path ?? spec.extension), ['.pptx'], prompt);
+  }
+  for (const prompt of [
+    '如何输出一份ppt？',
+    '不要做成ppt',
+    'Presentation Build 这个是什么工具，在dda中是怎么运行的',
+    '什么是华为的ppt风格？',
+    '运行 build.mjs'
+  ]) {
+    assert.deepEqual(requestedDeliverables(prompt), [], prompt);
+  }
+});
+
+test('workspace.read and deliverable verifier handle PPTX files larger than 16 MiB via streaming random access', async t => {
+  const rootDir = await mkdtemp(join(tmpdir(), 'dda-pptx-large-'));
+  t.after(() => rm(rootDir, { recursive: true, force: true }));
+
+  // Build a valid >16 MiB PPTX using a stored (uncompressed) 18 MiB media blob so XML parts stay small.
+  const storedBlob = Buffer.alloc(18 * 1024 * 1024, 0x41);
+  const xml = '<sld xmlns="' + main + '" xmlns:a="' + base + '/drawingml/2006/main"><a:t>Large Deck Overview</a:t><a:t>Sources README.md</a:t></sld>';
+  const allParts = { ...parts, 'ppt/slides/slide3.xml': xml };
+  const records = [];
+  const directory = [];
+  let offset = 0;
+  const pushEntry = (nameStr, dataBuf, storeRaw = false) => {
+    const name = Buffer.from(nameStr);
+    const body = storeRaw ? dataBuf : deflateRawSync(dataBuf);
+    const header = Buffer.alloc(30);
+    header.writeUInt32LE(0x04034b50, 0);
+    header.writeUInt16LE(20, 4);
+    header.writeUInt16LE(storeRaw ? 0 : 8, 8);
+    header.writeUInt32LE(crc32(dataBuf), 14);
+    header.writeUInt32LE(body.length, 18);
+    header.writeUInt32LE(dataBuf.length, 22);
+    header.writeUInt16LE(name.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    header.copy(central, 6, 4, 30);
+    central.writeUInt32LE(offset, 42);
+    records.push(header, name, body);
+    directory.push(central, name);
+    offset += header.length + name.length + body.length;
+  };
+  for (const [partName, text] of Object.entries(allParts)) {
+    pushEntry(partName, Buffer.from(text), false);
+  }
+  pushEntry('ppt/media/cover.bin', storedBlob, true);
+  const centralDir = Buffer.concat(directory);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(records.length / 3, 8);
+  eocd.writeUInt16LE(records.length / 3, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  const largePptx = Buffer.concat([...records, centralDir, eocd]);
+  assert.ok(largePptx.byteLength > 16 * 1024 * 1024, 'fixture must exceed 16 MiB');
+
+  const deckPath = 'large-reference.pptx';
+  await writeFile(join(rootDir, deckPath), largePptx);
+  const expectedDigest = 'sha256:' + createHash('sha256').update(largePptx).digest('hex');
+
+  // 1. workspace.read reads >16 MiB PPTX without WORKSPACE_PPTX_SIZE_LIMIT
+  const workspace = new ReadonlyWorkspace(rootDir);
+  const registry = createReadonlyToolRegistry(workspace);
+  const readResult = await registry.invoke('workspace.read', { path: deckPath });
+  assert.equal(readResult.format, 'PPTX');
+  assert.equal(readResult.sizeBytes, largePptx.byteLength);
+  assert.equal(readResult.digest, expectedDigest);
+  assert.deepEqual(readResult.pptx, { slideCount: 1, entryCount: 7 });
+  assert.match(readResult.content, /Large Deck Overview/u);
+
+  // 2. deliverable-verifier verifies >16 MiB PPTX as PASS (not unverifiable)
+  const resolveFile = async p => {
+    const absolutePath = join(rootDir, p);
+    return { absolutePath, metadata: await stat(absolutePath) };
+  };
+  const verify = await prepareDeliverableVerification({
+    prompt: 'Create large-reference.pptx with 1 slide.',
+    resolveFile,
+    startedAtMs: Date.now() - 1000
+  });
+  const checks = await verify({
+    actions: [{ name: 'presentation.build', state: 'SUCCEEDED', path: deckPath, contentDigest: expectedDigest }]
+  });
+  assert.equal(checks[0].status, 'PASS');
+});

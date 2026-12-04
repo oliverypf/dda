@@ -38,7 +38,7 @@
         "upgradeCode": "10fec2aa-b588-528e-9951-92bb36312b9d"
       },
       "nsis": {
-        "installMode": "perMachine",
+        "installMode": "currentUser",
         "template": "installer-brand-compat.nsi"
       }
     },

@@ -310,13 +310,41 @@ const typeMatches = (value, type) => {
   }
 };
 
+const summarizeBranchErrors = (value, branches, errors, path) => {
+  const matchedTypeErrors = [];
+  for (let index = 0; index < branches.length; index += 1) {
+    const branch = branches[index];
+    const error = errors[index];
+    if (!error) continue;
+    if (hasOwn(branch, 'type')) {
+      const types = Array.isArray(branch.type) ? branch.type : [branch.type];
+      if (types.some((type) => typeMatches(value, type))) {
+        matchedTypeErrors.push(error);
+      }
+    } else if (!error.startsWith(`${path} must be `)) {
+      matchedTypeErrors.push(error);
+    }
+  }
+  const chosen = matchedTypeErrors.length > 0 ? matchedTypeErrors : errors.filter(Boolean);
+  return [...new Set(chosen)].slice(0, 3).join('; ');
+};
+
+const formatAllowedEnum = (items) => {
+  if (!Array.isArray(items) || items.length === 0 || items.length > 16) return '';
+  if (!items.every((item) => typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean')) return '';
+  const rendered = items.join(', ');
+  return rendered.length <= 180 ? ` (allowed: ${rendered})` : '';
+};
+
 const validateValue = (value, schema, path = 'input') => {
   if (hasOwn(schema, 'type')) {
     const types = Array.isArray(schema.type) ? schema.type : [schema.type];
     if (!types.some((type) => typeMatches(value, type))) return `${path} must be ${types.join(' or ')}`;
   }
   if (hasOwn(schema, 'const') && !jsonEqual(value, schema.const)) return `${path} must equal const`; 
-  if (hasOwn(schema, 'enum') && !schema.enum.some((item) => jsonEqual(value, item))) return `${path} is not an allowed value`;
+  if (hasOwn(schema, 'enum') && !schema.enum.some((item) => jsonEqual(value, item))) {
+    return `${path} is not an allowed value${formatAllowedEnum(schema.enum)}`;
+  }
 
   if (typeof value === 'string') {
     if (hasOwn(schema, 'minLength') && value.length < schema.minLength) return `${path} is shorter than ${schema.minLength}`;
@@ -331,8 +359,8 @@ const validateValue = (value, schema, path = 'input') => {
     if (hasOwn(schema, 'multipleOf') && Math.abs(value / schema.multipleOf - Math.round(value / schema.multipleOf)) > Number.EPSILON * 10) return `${path} is not a multipleOf value`;
   }
   if (Array.isArray(value)) {
-    if (hasOwn(schema, 'minItems') && value.length < schema.minItems) return `${path} has too few items`;
-    if (hasOwn(schema, 'maxItems') && value.length > schema.maxItems) return `${path} has too many items`;
+    if (hasOwn(schema, 'minItems') && value.length < schema.minItems) return `${path} has too few items (${value.length}, min ${schema.minItems})`;
+    if (hasOwn(schema, 'maxItems') && value.length > schema.maxItems) return `${path} has too many items (${value.length}, max ${schema.maxItems})`;
     if (schema.uniqueItems) {
       for (let index = 0; index < value.length; index += 1) {
         if (value.slice(index + 1).some((item) => jsonEqual(item, value[index]))) return `${path} must contain unique items`;
@@ -347,8 +375,8 @@ const validateValue = (value, schema, path = 'input') => {
   }
   if (isPlainObject(value)) {
     const keys = ownKeys(value);
-    if (hasOwn(schema, 'minProperties') && keys.length < schema.minProperties) return `${path} has too few properties`;
-    if (hasOwn(schema, 'maxProperties') && keys.length > schema.maxProperties) return `${path} has too many properties`;
+    if (hasOwn(schema, 'minProperties') && keys.length < schema.minProperties) return `${path} has too few properties (${keys.length}, min ${schema.minProperties})`;
+    if (hasOwn(schema, 'maxProperties') && keys.length > schema.maxProperties) return `${path} has too many properties (${keys.length}, max ${schema.maxProperties})`;
     for (const key of schema.required ?? []) {
       if (!hasOwn(value, key)) return `${path}.${key} is required`;
     }
@@ -367,10 +395,23 @@ const validateValue = (value, schema, path = 'input') => {
 
   for (const key of ['allOf', 'anyOf', 'oneOf']) {
     if (!schema[key]) continue;
-    const matches = schema[key].map((child) => validateValue(value, child, path)).filter((error) => !error).length;
-    if (key === 'allOf' && matches !== schema[key].length) return `${path} does not satisfy allOf`;
-    if (key === 'anyOf' && matches === 0) return `${path} does not satisfy anyOf`;
-    if (key === 'oneOf' && matches !== 1) return `${path} does not satisfy oneOf`;
+    const branchErrors = schema[key].map((child) => validateValue(value, child, path));
+    const matches = branchErrors.filter((error) => !error).length;
+    if (key === 'allOf' && matches !== schema[key].length) {
+      const firstError = branchErrors.find(Boolean);
+      return firstError ? `${path} does not satisfy allOf (${firstError})` : `${path} does not satisfy allOf`;
+    }
+    if (key === 'anyOf' && matches === 0) {
+      const detail = summarizeBranchErrors(value, schema[key], branchErrors, path);
+      return detail ? `${path} does not satisfy anyOf (${detail})` : `${path} does not satisfy anyOf`;
+    }
+    if (key === 'oneOf' && matches !== 1) {
+      if (matches === 0) {
+        const detail = summarizeBranchErrors(value, schema[key], branchErrors, path);
+        return detail ? `${path} does not satisfy oneOf (${detail})` : `${path} does not satisfy oneOf`;
+      }
+      return `${path} does not satisfy oneOf (matched ${matches} schemas)`;
+    }
   }
   return null;
 };
@@ -750,7 +791,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   if (typeof workspace.grep === 'function') registry.register({
     name: 'workspace.grep',
-    description: 'Search text or regex across files or inside a single file, returning matching paths, 1-based line numbers, and line text (plus optional contextLines, 0-5). Automatically skips node_modules, .git, .codex-tmp, dist, target, and binary files. Prefer this over guessing findText when locating symbols, CSS classes, or strings. ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'Search text or regex across files or inside a single file, returning matching paths, 1-based line numbers, and line text (plus optional contextLines, 0-20). Automatically skips node_modules, .git, .codex-tmp, dist, target, and binary files. Prefer this over guessing findText when locating symbols, CSS classes, or strings. ' + FULL_ACCESS_PATH_GUIDANCE,
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     inputSchema: {
@@ -762,7 +803,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
         caseSensitive: { type: 'boolean' },
         glob: { type: 'string', maxLength: 256 },
         maxMatches: { type: 'integer', minimum: 1, maximum: 100 },
-        contextLines: { type: 'integer', minimum: 0, maximum: 5, description: 'Number of context lines before and after each match (0-5).' }
+        contextLines: { type: 'integer', minimum: 0, maximum: 20, description: 'Number of context lines before and after each match (0-20).' }
       },
       required: ['query'],
       additionalProperties: false
@@ -820,6 +861,45 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
       }, required: ['path', 'findText'], additionalProperties: false
     },
     handler: ({ path, findText, maxChars = 2000 }) => workspace.readMatching(path, findText, maxChars, 0, true)
+  });
+  if (typeof workspace.gitLog === 'function') registry.register({
+    name: 'workspace.git_log',
+    description: 'Read-only Git history and working-tree summary for the authorized workspace repository (no shell execution or approval required). Returns branch, HEAD short hash, recent commits (date, subject, and optional per-commit file stats), and bounded dirty worktree status (sensitive/excluded paths omitted). Use this early when auditing current architecture, verifying whether docs lag behind recent refactors, or checking active uncommitted edits.',
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', maxLength: 512 },
+        limit: { type: 'integer', minimum: 1, maximum: 30 },
+        includeStats: { type: 'boolean' },
+        includeStatus: { type: 'boolean' }
+      },
+      required: [],
+      additionalProperties: false
+    },
+    handler: (input = {}) => workspace.gitLog(input)
+  });
+  if (typeof workspace.repoOverview === 'function') registry.register({
+    name: 'workspace.repo_overview',
+    description: 'Read-only structural map of the workspace or a subdirectory in one call: returns directory counts, recursive file totals, top extensions, key entry/manifest files up to maxDepth (1-4), omitted build/cache dirs, and optional exact line counts & SHA-256 digests for up to 20 files via lineCountPaths. Prefer this over many sequential workspace.list calls when mapping live architecture or verifying doc claims (such as entrypoint size or module splits). ' + FULL_ACCESS_PATH_GUIDANCE,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', maxLength: 512 },
+        maxDepth: { type: 'integer', minimum: 1, maximum: 4 },
+        lineCountPaths: {
+          type: 'array',
+          maxItems: 20,
+          items: { type: 'string', minLength: 1, maxLength: 512 }
+        }
+      },
+      required: [],
+      additionalProperties: false
+    },
+    handler: (input = {}) => workspace.repoOverview(input)
   });
   return registry;
 };

@@ -904,3 +904,58 @@ npm run build:windows:full-local # 完整本地构建：Tauri CLI build --target
   - 32 个 runtime 文件精确路径逐字节比对全部 MATCH（16:00:08 即时验证）
   - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
 - 说明：`--no-bundle` 只产出裸 exe、不携带 runtime/harness-model 资源，验证须运行 staged 版；未启动 exe 做 GUI 冒烟。
+
+## 第四十四次编译（2026-12-03 18:01，本轮产出 NSIS 安装包）
+
+- 任务：编一个 Windows 版本安装包。先执行 `node scripts/build-full-local.mjs`（内部 `npm run build` + `tauri build --target x86_64-pc-windows-msvc`），退出码 0，耗时 159s，Rust `Finished release profile` 2m 23s，打印 `DDA_BUILD_ARTIFACT` 与 `staged runnable desktop: C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-5v3lMJ\dda-desktop.exe`。**但该命令未重建安装包**：`bundle/nsis/dda_0.1.0_x64-setup.exe` 仍是 07:27:53 的旧产物，与 `tauri.conf.json` 中 `bundle.targets: []`（不指定打包目标）一致。
+- 安装包构建命令（显式指定 NSIS 目标，在 `desktop/` 执行）：`node node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --bundles nsis`，退出码 0，耗时 213s；日志 `Patching ... with bundle type information: nsis`、`Target: x64`、`Running makensis to produce ...\bundle\nsis\dda_0.1.0_x64-setup.exe`、`Finished 1 bundle at:`。
+- 安装包产物：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\bundle\nsis\dda_0.1.0_x64-setup.exe`
+  - 8,368,916 字节，生成于 2026-12-03T10:01:55Z
+  - SHA-256 `2fcc38f4b3af3c6d1cffadd3df9e110c0ddaf640b537f6dbd9bcf9a18c5c65fd`
+  - PE 头：MZ/PE 有效，`WINDOWS_GUI` 子系统，5 个 section，machine `0x014c`（X86——NSIS 引导程序固定为 32 位，安装后释放的 app 为 x64）
+- 同轮裸 exe：`release\dda-desktop.exe` 12,097,536 字节，生成于 2026-12-03T10:01:56Z，SHA-256 `7140d85e5fdea168dae980e165f1f3834b5ffa8c73298e3fb315bae06f3cf30a`（与上一轮 09:57:43 的 `8057cb40…` 不同，因二次构建重链）。前端 chunk：`index-BCJv-iB0.css` 77.46 kB、`index-N0UnmwcC.js` 485.40 kB。
+- 未覆盖：未运行 `dda_0.1.0_x64-setup.exe` 做安装/卸载冒烟（perMachine 安装需管理员权限，且会写入系统），因此“可安装、可启动”未经运行验证；MSI 目标本轮未重建（`bundle/msi/dda_0.1.0_x64_en-US.msi` 仍为 2026-10-31 旧产物）。
+
+## 第四十五次编译（2026-12-03 21:34 本地 / 2026-12-03T13:34:38Z，NSIS 安装包）
+
+- 任务：再次编译 Windows 安装包。在 `desktop/` 执行 `node node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --bundles nsis`，退出码 0，总耗时 246s（Rust `Finished release profile [optimized] target(s) in 2m 47s`）。
+- 日志关键行：`Running beforeBuildCommand \`npm run build\``、`Patching ...\dda-desktop.exe with bundle type information: nsis`、`Info Target: x64`、`Running makensis to produce ...\bundle\nsis\dda_0.1.0_x64-setup.exe`、`Finished 1 bundle at: ...`。
+- 前端产物本轮重建：`dist/assets/index-BCJv-iB0.css` 77.46 kB、`dist/assets/index-DaJIM3bW.js` 485.51 kB（上一轮记录为 `index-N0UnmwcC.js` 485.40 kB）。
+- 安装包产物：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\bundle\nsis\dda_0.1.0_x64-setup.exe`
+  - 8,400,298 字节，生成于 2026-12-03T13:34:37.961Z（上一轮 8,368,916 字节 / `2fcc38f4…` 已被替换）
+  - SHA-256 `3c0d132bdb16296ef5b6bcf04fb52535cbe088c760f375eabf163027b30aca41`
+  - PE 头：MZ/PE 有效，`WINDOWS_GUI` 子系统，5 个 section，machine `0x014c`（X86）、32 位可选头——NSIS 引导程序固定 32 位，安装后释放的 app 为 x64
+- 同轮裸 exe：`release\dda-desktop.exe` 12,094,976 字节，生成于 2026-12-03T13:34:38.089Z，SHA-256 `95e893ea17655adf65b3a0243428ad71e0679632c7cc39347ce0bebfbebeabe9`；PE Machine `0x8664`（X64）、64 位可选头、`WINDOWS_GUI`、6 个 section。
+- Rust 警告 3 条：`runtime_process_is_active`、`runtime_last_phase` 未使用（dead_code）与链接器 stdout 非 UTF-8，均不影响构建。
+- 未覆盖：未运行 `dda_0.1.0_x64-setup.exe` 做安装/卸载/GUI 冒烟（`installMode: perMachine` 需管理员权限并写入系统）；MSI 目标本轮未重建。
+
+## 第四十六次编译（2026-12-04 09:16 本地 / 2026-12-04T01:16:22Z，NSIS 安装包）
+
+- 第一步按项目脚本执行 `npm run build:windows:full-local`（`scripts/build-full-local.mjs` → `tauri build --target x86_64-pc-windows-msvc`），退出码 0，耗时 206.9s（Rust `Finished release profile [optimized] target(s) in 3m 06s`）。与第四十四轮一致，该命令**只重编裸 exe、不产安装包**（`bundle.targets: []`），日志无 `Running makensis`；打印 `DDA_BUILD_ARTIFACT`（`release\dda-desktop.exe`，SHA-256 `033e631e…`）与 `staged runnable desktop: C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-LMwtvu\dda-desktop.exe`。
+- 第二步生成安装包（在 `desktop/` 执行）：`node node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --bundles nsis`，退出码 0，耗时 241.7s（Rust `Finished release profile [optimized] target(s) in 2m 36s`）。日志关键行：`Running beforeBuildCommand \`npm run build\``、`Patching ...\dda-desktop.exe with bundle type information: nsis`、`Info Target: x64`、`Running makensis to produce ...\bundle\nsis\dda_0.1.0_x64-setup.exe`、`Finished 1 bundle at: ...`。
+- 前端产物本轮重建：`dist/assets/index-BCJv-iB0.css` 77.46 kB、`dist/assets/index-q1amTgOw.js` 485.54 kB（85 个模块）。
+- 安装包产物：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\bundle\nsis\dda_0.1.0_x64-setup.exe`
+  - 8,406,811 字节，生成于 2026-12-04T01:16:22.601Z（替换第三轮 13:34:37Z 的 8,400,298 字节 / `3c0d132b…`）
+  - SHA-256 `f16677181d7358940aea19ee1b53bb81fe8dbe1803218bb7e9316a3183d20ad6`
+  - PE 头：MZ/PE 有效，`WINDOWS_GUI` 子系统，5 个 section，machine `0x014c`（X86）、32 位可选头——NSIS 引导程序固定 32 位，安装后释放的 app 为 x64
+- 同轮裸 exe：`release\dda-desktop.exe` 12,094,976 字节，生成于 2026-12-04T01:16:22.716Z，SHA-256 `04e8e9ec883558edc84779db1d2dd3593c5e78967382f4b92c294252f13fb560`；PE Machine `0x8664`（X64）、64 位可选头、`WINDOWS_GUI`、6 个 section。
+- Rust 警告 3 条：`runtime_process_is_active`（lib.rs:1090）、`runtime_last_phase`（lib.rs:4109）未使用（dead_code）与链接器 stdout 非 UTF-8，均不影响构建。
+- 注意：`staged runnable desktop` 目录（`build-x86_64-pc-windows-msvc-LMwtvu`）来自第一步的裸 exe（SHA `033e631e…`），第二步 `tauri build --bundles nsis` 未运行 `stage-desktop-build.mjs`，故该 staged 目录内的 exe 与最终 `04e8e9ec…` 不是同一份二进制。
+- 未覆盖：未运行 `dda_0.1.0_x64-setup.exe` 做安装/卸载/GUI 冒烟（`installMode: perMachine` 需管理员权限并写入系统）；MSI 目标本轮未重建（`bundle/msi/` 仍为旧产物）。
+
+## 第四十七次编译（2026-12-04 16:44 本地 / 2026-12-04T08:44:48Z，NSIS 安装包）
+
+- 前置判断：本轮开始前安装包为 8,406,811 字节 / 2026-12-04T01:16:22.601Z（第四十六轮），而只读扫描发现工作区源码更新到 `runtime\src\tool-registry.mjs` 2026-12-04T08:31:19.254Z，`anyNewerThanSetup=true`，故需要重新打包。
+- 构建命令（在 `desktop/` 执行）：`node node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --bundles nsis`，退出码 0，耗时 313.4s（Rust `Finished release profile [optimized] target(s) in 3m 42s`）。日志关键行：`Running beforeBuildCommand \`npm run build\``、`Built application at: ...\release\dda-desktop.exe`、`Patching ... with bundle type information: nsis`、`Info Target: x64`、`Running makensis to produce ...\bundle\nsis\dda_0.1.0_x64-setup.exe`、`Finished 1 bundle at: ...`。本轮未先跑 `build:windows:full-local`（该脚本只重编裸 exe，`bundle.targets: []` 不产安装包）。
+- 前端产物本轮重建：`dist/index.html` 507 字节、`dist/assets/index-BCJv-iB0.css` 77.46 kB、`dist/assets/index-BJkRgNP8.js` 485.91 kB（85 个模块，map 1,479.72 kB，构建耗时 528ms）。
+- 安装包产物：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\bundle\nsis\dda_0.1.0_x64-setup.exe`
+  - 8,407,774 字节，生成于 2026-12-04T08:44:48.948Z（替换 01:16:22Z 的 8,406,811 字节 / `f1667718…`）
+  - SHA-256 `983017910fbdbe98c4c880f469806863200fca1f2dcf05f434db0cf4ad9b53a8`
+  - PE 头（`workspace.inspect_binary`）：`format=PE`、`mz=MZ`、`peSignature=PE`、`machineHex=0x014c`、`architecture=X86`、`bits=32`、`subsystem=WINDOWS_GUI`、`dll=false`、`sectionCount=5`——NSIS 引导程序固定 32 位，安装后释放的 app 为 x64
+- 同轮裸 exe：`release\dda-desktop.exe` 12,095,488 字节，生成于 2026-12-04T08:44:49.077Z，SHA-256 `ac68212c60097509924ed2e664bdae87fc5af5baff4f0204e1cd07a0a629854e`（上一轮 12,094,976 字节 / `04e8e9ec…`）。
+- 新鲜度复核：构建后再扫 `desktop/src`、`desktop/src-tauri/src`、`runtime/src`、`packages` 与 `tauri.conf.json`、`Cargo.toml`、`package.json`，最新项仍为 `runtime\src\tool-registry.mjs` 2026-12-04T08:31:19.254Z，`anyNewerThanSetup=false`，产物覆盖本轮全部构建输入。
+- `dist/index.html` 当前声明的 chunk 为 `assets/index-BJkRgNP8.js`、`assets/index-BCJv-iB0.css`，与本次 `tauri build` 输出的文件名一致。
+- Rust 警告 3 条：`runtime_process_is_active`（lib.rs:1090）、`runtime_last_phase`（lib.rs:4109）未使用（dead_code）与链接器 stdout 非 UTF-8，均不影响构建。
+- 配置漂移提示：`tauri.conf.json` 现为 `bundle.nsis.installMode: currentUser`，不再是本轮之前记录里写的 `perMachine`（该文件当前处于未提交修改状态）。
+- 未覆盖：未运行 `dda_0.1.0_x64-setup.exe` 做安装/卸载/GUI 冒烟（启动/安装会写入系统并弹出窗口）；MSI 目标本轮未重建（`bundle/msi/` 仍为 2026-10-31 旧产物）。
+- 本轮只新增本节记录，未修改产品代码，未删除任何既有历史产物（`dda_0.1.0_arm64-setup.exe` 6,776,870 字节、旧名 `hmCodex_0.1.0_x64-setup.exe` 6,571,401 字节仍在）。

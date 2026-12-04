@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 
-export const needsProjectTool = name => /^(?:workspace\.|kernel\.workspace_|file\.)/u.test(name)
+export const needsProjectTool = name => /^(?:workspace\.|kernel\.workspace_|file\.|presentation\.)/u.test(name)
   || name === 'shell.execute' || name === 'test.execute';
 
 export function normalizeWorktreeInfo(raw) {

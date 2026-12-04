@@ -1,5 +1,8 @@
 # dda Prime 常驻内核 Phase-2 设计：副作用经 host_request 走审批链
 
+> **状态：已移除 / 仅历史存档（2026-12-04）**  
+> 本稿描述的常驻内核与 `kernel.host_request` 副作用运行路径已在 [Lean Harness v2 Phase 6](design/lean-agent-architecture-design.md) 物理下线。正文保留为历史冻结记录，不作为当前实现依据。
+
 ## FROZEN（用户拍板 + grok-4.7 必改合并，2026-10-11）
 
 状态：**FROZEN**。基线仍是 `oliverypf/dda` master `93674d1`（含 #17 / #18 / #19）。只是设计，**还没写代码**。

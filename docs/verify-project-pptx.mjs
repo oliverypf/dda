@@ -26,22 +26,35 @@ import { fileURLToPath } from 'node:url';
 const DOCS = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_OUTPUT = path.join(DOCS, 'dda-project-intro.pptx');
 
-const EXPECTED_SLIDES = 12;
+const EXPECTED_SLIDES = 25;
 const DECK_TITLE = 'dda 项目介绍';
 const REL_BASE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 
 const EXPECTED_TITLES = [
   'dda',
-  '项目定位',
+  '一页速览',
+  '项目定位与产品边界',
+  '架构总览：从 UI 到 Port',
   '核心概念：Thread / Turn / Item',
-  '多平台架构',
-  'Windows 桌面客户端',
-  'Cordis Runtime',
-  '安全模型：默认只读 + 一次性 Lease',
-  'Jev Decision Plane',
+  '任务生命周期：20 个状态与主路径',
+  '十二条不变量：系统绝不越过的线',
+  '授权链：五个环节串联',
+  '安全策略：七层求值顺序',
+  '审批与租约：两道独立门',
+  '文件、命令与网络：权威侧校验',
+  'Jev Decision Plane：有界证据上的选择器',
+  'Memory Journal 与证据轨迹',
+  'Windows 桌面客户端（Tauri 2）',
+  'Linux CLI：可脚本消费的终端客户端',
+  'HarmonyOS 平台与迁移边界',
   '跨平台契约 contracts/v1',
-  '测试与验证',
+  '代码现状与模块地图',
+  '最近四个提交：代码实际变化',
+  '任务护栏与恢复证据',
+  '模型路由与受控工具',
+  '测试、验收与发布门',
   '路线图与后续工作',
+  '资料来源与延伸阅读',
   '谢谢',
 ];
 
@@ -49,6 +62,13 @@ const REQUIRED_TERMS = [
   'dda', 'Thread', 'Turn', 'Item', 'Tauri', 'HarmonyOS', 'Linux', 'Cordis', 'Jev',
   'READ_ONLY', 'PolicyLease', 'fail closed', 'contracts', 'fixture', '审批',
   'HarnessReadModel', 'hmCodex-local', 'OpenAI Responses', 'JSONL',
+  'expectedRunVersion', 'displayedDigest', 'DIAGNOSING', 'QUARANTINED',
+  'workspace.focus', 'TASK_RESULT_UNKNOWN', 'Rule Verifier', 'Memory Journal',
+  'HarnessFacade', 'ContextPort', 'ActionIntent',
+  'command-dispatcher', 'query-worker', 'concurrent-git-ledger',
+  'IN_PROCESS_SAFE_COMMANDS', 'localToolState', 'bulkArtifacts', '7d39536',
+  'docs/STATE_MACHINE.md', 'docs/SECURITY_MODEL.md', 'contracts/README.md',
+  'docs/WINDOWS_PHASE4_ACCEPTANCE_MATRIX.md',
 ];
 
 // ---------- CRC32 ----------

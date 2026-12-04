@@ -1,5 +1,8 @@
 # Resident kernel Phase-2a: host-executed side effects via `kernel.host_request`
 
+> **状态：已移除 / 仅历史存档（2026-12-04）**  
+> 本稿描述的 `kernel.host_request` / `effects.mjs` 等 JS 运行时模块已在 [Lean Harness v2 Phase 6](design/lean-agent-architecture-design.md) 物理下线。正文保留为历史记录，不作为当前实现依据。
+
 Status: implemented, **default OFF**, Linux CLI only. Frozen design:
 [`RESIDENT_KERNEL_PHASE2_DESIGN.md`](./RESIDENT_KERNEL_PHASE2_DESIGN.md) (FROZEN section wins).
 

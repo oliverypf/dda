@@ -6,8 +6,10 @@ import {
   USER_CLARIFICATION_NOTICE,
   createClarificationSession,
   findUnsafeClarificationOption,
+  normalizeClarifyToolInput,
   registerUserClarificationTool
 } from '../src/kernel/clarification-session.mjs';
+import { manifests } from '../src/host/session-environment.mjs';
 
 test('workspace system instruction guides clarification without guessing', () => {
   assert.match(WORKSPACE_SYSTEM_INSTRUCTION, /user\.clarify/);
@@ -225,4 +227,49 @@ test('unsafe secret-committing quick-select options are rejected without consumi
   const resolved = await pending;
   assert.equal(resolved.ok, true);
   assert.equal(resolved.selectedOptionId, 'option-1');
+});
+
+test('normalizes common LLM user.clarify argument shapes and keeps user.clarify in executor workflow tools', async () => {
+  const normalized = normalizeClarifyToolInput({
+    prompt: '  找到多个同名文件，你想查看哪一个？  ',
+    choices: [
+      { label: 'docs/report.md' },
+      { text: 'archive/report.md' },
+      'docs/report.md',
+      { title: '   ' },
+      'backup/report.md',
+      'extra-4/report.md',
+      'extra-5-dropped/report.md'
+    ],
+    extraField: 'should-be-stripped'
+  });
+  assert.deepEqual(normalized, {
+    question: '找到多个同名文件，你想查看哪一个？',
+    options: ['docs/report.md', 'archive/report.md', 'backup/report.md', 'extra-4/report.md']
+  });
+
+  const captured = [];
+  const session = createClarificationSession({
+    emitEvent: (kind, payload) => captured.push({ kind, payload }),
+    hasLiveUser: () => true,
+    ttlMs: 5000
+  });
+  const registry = createToolRegistry();
+  registerUserClarificationTool(registry, session);
+  const pending = registry.invoke('user.clarify', normalized);
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0].kind, 'clarification.requested');
+  assert.equal(captured[0].payload.options.length, 4);
+  session.handleLine(JSON.stringify({
+    type: 'clarification_response',
+    requestId: captured[0].payload.requestId,
+    selectedOptionId: 'option-2'
+  }));
+  const outcome = await pending;
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.answer, 'archive/report.md');
+
+  const executorManifest = manifests().find((item) => item.contributions?.some((c) => c.type === 'executor'));
+  const executorTools = executorManifest?.contributions?.find((c) => c.type === 'executor')?.workflow?.tools ?? [];
+  assert.ok(executorTools.includes('user.clarify'));
 });

@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
 import { cordisPlugin } from '../src/plugins/cordis-plugin.mjs';
-import { taskRunnerPlugin } from '../src/plugins/task-runner.mjs';
-import { ToolRegistry, toolRegistryPlugin } from '../src/tool-registry.mjs';
+import { taskRunnerPlugin, buildExposedToolNameResolver } from '../src/plugins/task-runner.mjs';
+import { encodeDeepSeekMessages } from '../src/plugins/model-deepseek.mjs';
+import { ToolRegistry, createReadonlyToolRegistry, toolRegistryPlugin } from '../src/tool-registry.mjs';
 import { createRuleVerifier } from '../src/rule-verifier.mjs';
 import { RuntimeSafetyMonitor, RestrictedWindowsExecutor } from '../src/safety-executor.mjs';
 import { createExplicitLeaseProvider, registerExecutorTools } from '../src/controlled-tools.mjs';
@@ -1242,4 +1243,368 @@ test('informs the model when running in an isolated worktree behind a dirty prim
   assert.match(captured[1], /HOST_WORKTREE_NOTICE:/u);
   assert.match(captured[1], /4 uncommitted change\(s\)/u);
   assert.match(captured[1], /1234567/u);
+});
+
+test('file.write and presentation.build accept arguments larger than 32 KiB without failing', async t => {
+  const registry = new ToolRegistry({ allowSideEffects: true });
+  let writtenBytes = 0;
+  let builtSlides = 0;
+  registry.register({
+    name: 'file.write',
+    description: 'Write a large script.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: { path: { type: 'string' }, content: { type: 'string', maxLength: 1024 * 1024 } },
+      required: ['path', 'content'],
+      additionalProperties: false
+    },
+    handler: ({ path, content }) => {
+      writtenBytes = Buffer.byteLength(content, 'utf8');
+      return { ok: true, action: 'write_file', path, bytesWritten: writtenBytes, contentDigest: `sha256:${'a'.repeat(64)}` };
+    }
+  });
+  registry.register({
+    name: 'presentation.build',
+    description: 'Build a presentation from a large spec.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: { outputPath: { type: 'string' }, slides: { type: 'array' } },
+      required: ['outputPath', 'slides'],
+      additionalProperties: false
+    },
+    handler: ({ outputPath, slides }) => {
+      builtSlides = slides.length;
+      return { ok: true, path: outputPath, contentDigest: `sha256:${'b'.repeat(64)}` };
+    }
+  });
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+  const largeScript = `// ${'x'.repeat(48 * 1024)}\nexport const ok = true;\n`;
+  const largeSlides = Array.from({ length: 22 }, (_, i) => ({
+    title: `Slide ${i + 1}`,
+    notes: 'n'.repeat(2000)
+  }));
+  let turn = 0;
+  await root.plugin(cordisPlugin(ctx => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream() {
+      turn += 1;
+      if (turn === 1) {
+        yield {
+          type: 'tool-call',
+          id: 'write-48k',
+          name: 'file.write',
+          arguments: JSON.stringify({ path: 'docs/build-workbuddy-safety-pptx.mjs', content: largeScript })
+        };
+        yield {
+          type: 'tool-call',
+          id: 'build-deck',
+          name: 'presentation.build',
+          arguments: JSON.stringify({ outputPath: 'docs/workbuddy-safety.pptx', slides: largeSlides })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', text: 'Wrote script and built deck.' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'large-tool-args-fixture'));
+  await root.plugin(taskRunnerPlugin);
+  const result = await root.taskRunner.run({
+    prompt: 'Write the script and build the presentation.',
+    workspace,
+    maxToolRounds: 4
+  });
+  assert.equal(result.text, 'Wrote script and built deck.');
+  assert.ok(writtenBytes > 48 * 1024);
+  assert.equal(builtSlides, 22);
+});
+
+test('invalid or oversized tool-call arguments return a recoverable tool error before failing after consecutive retries', async t => {
+  const registry = new ToolRegistry({ allowSideEffects: true });
+  let invoked = 0;
+  registry.register({
+    name: 'workspace.grep',
+    description: 'Search files.',
+    readOnly: true,
+    inputSchema: { type: 'object', properties: { pattern: { type: 'string' } }, required: ['pattern'], additionalProperties: false },
+    handler: ({ pattern }) => {
+      invoked += 1;
+      return { ok: true, pattern, matches: [] };
+    }
+  });
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+  let scenario = 'recover';
+  let turn = 0;
+  const seenToolResults = [];
+  const seenAssistantArgs = [];
+  await root.plugin(cordisPlugin(ctx => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages }) {
+      turn += 1;
+      const last = messages.at(-1);
+      if (last?.source?.kind === 'tool') {
+        seenToolResults.push(JSON.parse(last.content[0].content[0].text));
+        const prevAssistant = messages.at(-2);
+        const callBlock = prevAssistant?.content?.find(block => block.type === 'tool-call');
+        if (callBlock) seenAssistantArgs.push(callBlock.arguments);
+      }
+      if (scenario === 'recover') {
+        if (turn === 1) {
+          // Oversized arguments for an ordinary 32 KiB-capped tool
+          yield {
+            type: 'tool-call',
+            id: 'grep-oversized',
+            name: 'workspace.grep',
+            arguments: JSON.stringify({ pattern: 'a'.repeat(40 * 1024) })
+          };
+          yield { type: 'finish', reason: { kind: 'tool-calls' } };
+        } else if (turn === 2) {
+          // Truncated / invalid JSON arguments
+          yield {
+            type: 'tool-call',
+            id: 'grep-bad-json',
+            name: 'workspace.grep',
+            arguments: '{"pattern":"unterminated'
+          };
+          yield { type: 'finish', reason: { kind: 'tool-calls' } };
+        } else if (turn === 3) {
+          yield {
+            type: 'tool-call',
+            id: 'grep-valid',
+            name: 'workspace.grep',
+            arguments: JSON.stringify({ pattern: 'safety' })
+          };
+          yield { type: 'finish', reason: { kind: 'tool-calls' } };
+        } else {
+          yield { type: 'text-delta', text: 'Recovered after shrinking and fixing arguments.' };
+          yield { type: 'finish', reason: { kind: 'stop' } };
+        }
+      } else {
+        // Repeated consecutive invalid rounds must still fail closed after retry budget
+        yield {
+          type: 'tool-call',
+          id: `bad-${turn}`,
+          name: 'workspace.grep',
+          arguments: JSON.stringify({ pattern: 'x'.repeat(40 * 1024) })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      }
+    }
+  }), 'invalid-args-recovery-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const events = [];
+  const recovered = await root.taskRunner.run({
+    prompt: 'Search for safety rules.',
+    workspace,
+    maxToolRounds: 6,
+    onEvent: (event) => events.push(event)
+  });
+  assert.equal(recovered.text, 'Recovered after shrinking and fixing arguments.');
+  assert.equal(invoked, 1);
+  assert.equal(seenToolResults[0].errorCode, 'TOOL_CALL_ARGUMENTS_INVALID');
+  assert.equal(seenToolResults[0].nextAction, 'SPLIT_OR_SHRINK_ARGUMENTS');
+  assert.equal(seenToolResults[1].errorCode, 'TOOL_CALL_ARGUMENTS_INVALID_JSON');
+  assert.equal(seenToolResults[1].nextAction, 'FIX_TOOL_ARGUMENTS_JSON');
+  assert.deepEqual(seenAssistantArgs.slice(0, 2), ['{}', '{}']);
+  assert.ok(events.some(e => e.kind === 'tool.result' && e.errorCode === 'TOOL_CALL_ARGUMENTS_INVALID' && e.invocationAttempted === false));
+  assert.ok(events.some(e => e.kind === 'tool.result' && e.errorCode === 'TOOL_CALL_ARGUMENTS_INVALID_JSON' && e.invocationAttempted === false));
+
+  scenario = 'always-fail';
+  turn = 0;
+  await assert.rejects(
+    root.taskRunner.run({ prompt: 'Search again.', workspace, maxToolRounds: 6 }),
+    /TOOL_CALL_ARGUMENTS_INVALID/u
+  );
+  assert.equal(turn, 3);
+});
+
+test('task-runner clamps over-maximum readonly workspace bounds while still rejecting negative values', async t => {
+  const receivedCalls = [];
+  const registry = createReadonlyToolRegistry({
+    async list(path) { return { path, entries: [] }; },
+    async read(path, maxChars) { return { path, maxChars, content: 'ok' }; },
+    async grep(input) {
+      receivedCalls.push(input);
+      return { granted: true, path: input.path ?? '', query: input.query, matchCount: 0, filesScanned: 1, truncated: false, matches: [] };
+    }
+  });
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+  let turn = 0;
+  const seenToolResults = [];
+  await root.plugin(cordisPlugin(ctx => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages }) {
+      turn += 1;
+      const toolResultMsgs = messages.filter((msg) => msg?.source?.kind === 'tool');
+      if (toolResultMsgs.length > seenToolResults.length) {
+        for (const msg of toolResultMsgs.slice(seenToolResults.length)) {
+          seenToolResults.push(JSON.parse(msg.content[0].content[0].text));
+        }
+      }
+      if (turn === 1) {
+        yield {
+          type: 'tool-call',
+          id: 'grep-over-max',
+          name: 'workspace.grep',
+          arguments: JSON.stringify({ query: 'presentation', contextLines: 30, maxMatches: 150 })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else if (turn === 2) {
+        yield {
+          type: 'tool-call',
+          id: 'grep-negative',
+          name: 'workspace.grep',
+          arguments: JSON.stringify({ query: 'presentation', contextLines: -1 })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', text: 'Done checking bounds.' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'readonly-bounds-clamp-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const result = await root.taskRunner.run({
+    prompt: 'Inspect presentation code.',
+    workspace,
+    maxToolRounds: 5
+  });
+  assert.equal(result.text, 'Done checking bounds.');
+  assert.equal(receivedCalls.length, 1);
+  assert.equal(receivedCalls[0].contextLines, 20);
+  assert.equal(receivedCalls[0].maxMatches, 100);
+  assert.equal(seenToolResults[0].granted, true);
+  assert.equal(seenToolResults[1].errorCode, 'TOOL_INVALID_INPUT');
+  assert.match(seenToolResults[1].message, /input\.contextLines \(-1\) is below minimum \(0\)/);
+});
+
+test('buildExposedToolNameResolver canonicalizes separator variants only for exposed unambiguous tools', () => {
+  const resolve = buildExposedToolNameResolver([
+    { name: 'workspace.read' },
+    { name: 'workspace.read_many' },
+    { name: 'workspace.git_log' },
+    { name: 'a.b' },
+    { name: 'a-b' }
+  ]);
+  assert.equal(resolve('workspace.read'), 'workspace.read');
+  assert.equal(resolve('workspace_read'), 'workspace.read');
+  assert.equal(resolve('hmc_workspace_read'), 'workspace.read');
+  assert.equal(resolve('hmc_workspace_x2e_read'), 'workspace.read');
+  assert.equal(resolve('workspace-read'), 'workspace.read');
+  assert.equal(resolve('WORKSPACE_READ'), 'workspace.read');
+  assert.equal(resolve('workspace_read_many'), 'workspace.read_many');
+  assert.equal(resolve('workspace_git_log'), 'workspace.git_log');
+  // Hidden / unexposed tools are never synthesized or matched.
+  assert.equal(resolve('file_write'), 'file_write');
+  assert.equal(resolve('kernel_workspace_read'), 'kernel_workspace_read');
+  // Ambiguous separator collisions are never remapped.
+  assert.equal(resolve('a_b'), 'a_b');
+});
+
+test('task-runner canonicalizes workspace_read to workspace.read and lists available tools on genuine TOOL_NOT_FOUND', async t => {
+  const readPaths = [];
+  const registry = createReadonlyToolRegistry({
+    async list(path) { return { path, entries: [{ path: 'README.md', kind: 'file' }] }; },
+    async read(path) {
+      readPaths.push(path);
+      return { path, content: '# Demo\n', digest: 'sha256:demo' };
+    }
+  });
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+  let turn = 0;
+  const seenToolResults = [];
+  const seenAssistantCalls = [];
+  await root.plugin(cordisPlugin(ctx => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages }) {
+      turn += 1;
+      for (const msg of messages) {
+        if (msg.role === 'assistant' && Array.isArray(msg.content)) {
+          for (const block of msg.content) {
+            if (block.type === 'tool-call') seenAssistantCalls.push(block.name);
+          }
+        }
+      }
+      const toolResultMsgs = messages.filter((msg) => msg?.source?.kind === 'tool');
+      if (toolResultMsgs.length > seenToolResults.length) {
+        for (const msg of toolResultMsgs.slice(seenToolResults.length)) {
+          seenToolResults.push(JSON.parse(msg.content[0].content[0].text));
+        }
+      }
+      if (turn === 1) {
+        yield {
+          type: 'tool-call',
+          id: 'call-underscore',
+          name: 'workspace_read',
+          arguments: JSON.stringify({ path: 'README.md' })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else if (turn === 2) {
+        yield {
+          type: 'tool-call',
+          id: 'call-unknown',
+          name: 'file_write',
+          arguments: JSON.stringify({ path: 'README.md', content: 'x' })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', text: 'Read README successfully.' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'underscore-alias-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const events = [];
+  const result = await root.taskRunner.run({
+    prompt: 'Read README.md.',
+    workspace,
+    maxToolRounds: 5,
+    onEvent: async (event) => { events.push(event); }
+  });
+  assert.equal(result.text, 'Read README successfully.');
+  assert.deepEqual(readPaths, ['README.md']);
+  assert.equal(seenToolResults[0].content, '# Demo\n');
+  assert.equal(seenToolResults[1].errorCode, 'TOOL_NOT_FOUND');
+  assert.match(seenToolResults[1].message, /Unknown tool "file_write".*workspace\.read/);
+  assert.ok(seenAssistantCalls.includes('workspace.read'));
+  assert.ok(!seenAssistantCalls.includes('workspace_read'));
+  const readEvent = events.find((event) => event.kind === 'tool.result' && event.id === 'call-underscore');
+  assert.equal(readEvent?.name, 'workspace.read');
+  assert.equal(readEvent?.ok, true);
+});
+
+test('encodeDeepSeekMessages encodes dotted tool-call names in multi-turn history', () => {
+  const input = [
+    { role: 'user', content: [{ type: 'text', text: 'read README' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: '' },
+        { type: 'tool-call', id: 'call_1', name: 'workspace.read', arguments: '{"path":"README.md"}' }
+      ]
+    },
+    { role: 'user', content: [{ type: 'tool-result', toolCallId: 'call_1', content: [{ type: 'text', text: 'ok' }] }] }
+  ];
+  const encoded = encodeDeepSeekMessages(input);
+  assert.equal(encoded[1].content[1].name, 'hmc_workspace_x2e_read');
+  assert.equal(input[1].content[1].name, 'workspace.read');
+  assert.strictEqual(encoded[0], input[0]);
+  assert.strictEqual(encoded[2], input[2]);
 });

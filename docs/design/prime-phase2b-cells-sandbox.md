@@ -1,5 +1,8 @@
 # Prime Agent Phase-2b 设计：code cells + OS 沙箱（FROZEN 2026-10-12）
 
+> **状态：已移除 / 仅历史存档（2026-12-04）**  
+> 本稿描述的 JS 常驻内核、Code Cells 与沙箱运行时模块已在 [Lean Harness v2 Phase 6](lean-agent-architecture-design.md) 物理下线（仓库内仅存 `runtime/native/kernel-sandbox/` 与 `runtime/src/platform/paths.mjs` 路径辅助残留）。正文保留为历史冻结记录，不作为当前实现依据。
+
 ## ★ FROZEN decisions（用户 walkthrough 全部认完：1st–37th grok must-fix；取代一切先前推荐 / Q / 旧行）
 
 | # | 问题 | 决定 |

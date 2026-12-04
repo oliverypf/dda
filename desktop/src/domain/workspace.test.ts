@@ -129,6 +129,10 @@ describe('ephemeral workspace filtering and auto-polluted bookmark cleanup', () 
     expect(isEphemeralWorkspaceRoot('\\\\?\\C:\\Users\\User\\AppData\\Local\\dda\\desktop-builds\\build-x86_64-pc-windows-msvc-xHVOii')).toBe(true);
     expect(isEphemeralWorkspaceRoot('D:\\stage\\desktop-builds\\build-x86_64-pc-windows-msvc-xHVOii')).toBe(true);
     expect(isEphemeralWorkspaceRoot('C:\\Windows\\System32')).toBe(true);
+    expect(isEphemeralWorkspaceRoot('C:\\Program Files')).toBe(true);
+    expect(isEphemeralWorkspaceRoot('C:\\Program Files\\dda')).toBe(true);
+    expect(isEphemeralWorkspaceRoot('C:\\Program Files (x86)\\dda')).toBe(true);
+    expect(isEphemeralWorkspaceRoot('C:\\Users\\User\\AppData\\Local\\dda')).toBe(true);
     expect(isEphemeralWorkspaceRoot('C:\\Users\\User\\hmCodex-local')).toBe(false);
     expect(isEphemeralWorkspaceRoot('C:\\fixture\\A')).toBe(false);
     expect(isEphemeralWorkspaceRoot('C:\\Users\\User\\hmCodex-local.worktrees\\session-1')).toBe(true);

@@ -1,0 +1,2768 @@
+// Deck Spec (JSON) -> native editable PowerPoint (.pptx via pptxgenjs)
+// + 1:1 16:9 HTML preview + static & Playwright DOM layout overflow checks.
+
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import PptxGenJSModule from 'pptxgenjs';
+import {
+  DIAGRAM_PREVIEW_CSS,
+  rasterizeSvgMap,
+  renderArchitectureHtml,
+  renderArchitectureToPptx,
+  renderFlowchartHtml,
+  renderFlowchartToPptx,
+  renderSequenceHtml,
+  renderSequenceToPptx,
+  validateOfflineSvg
+} from './presentation-diagrams.mjs';
+
+import {
+  contrastRatio,
+  isDarkColor,
+  mixHex,
+  normalizeHex
+} from './presentation-style-extractor.mjs';
+
+const PptxGenJS = PptxGenJSModule?.default ?? PptxGenJSModule;
+
+export const SLIDE_WIDTH_IN = 13.333;
+export const SLIDE_HEIGHT_IN = 7.5;
+export const SLIDE_WIDTH_PX = 1280;
+export const SLIDE_HEIGHT_PX = 720;
+const PX_PER_IN = SLIDE_WIDTH_PX / SLIDE_WIDTH_IN;
+
+const MAX_SLIDES = 40;
+export const MAX_SOURCES = 24;
+const FONT_SANS_CJK = 'Microsoft YaHei';
+const FONT_SANS_LATIN = 'Segoe UI';
+const FONT_CSS = '"Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif';
+
+export const PRESENTATION_LAYOUTS = Object.freeze([
+  'cover',
+  'agenda',
+  'metrics',
+  'two-column',
+  'cards',
+  'flow',
+  'architecture',
+  'flowchart',
+  'sequence',
+  'diagram',
+  'table',
+  'chart',
+  'bullets',
+  'summary',
+  'sources'
+]);
+
+const VISUAL_DIAGRAM_LAYOUTS = new Set(['architecture', 'flowchart', 'sequence', 'diagram', 'chart']);
+
+const LAYOUT_SET = new Set(PRESENTATION_LAYOUTS);
+
+export const PRESENTATION_THEMES = Object.freeze({
+  'dark-tech': Object.freeze({
+    id: 'dark-tech',
+    name: '深色科技',
+    bg: '0B1120',
+    surface: '131E35',
+    surfaceAlt: '182644',
+    border: '243554',
+    title: 'F8FAFC',
+    body: 'CBD5E1',
+    muted: '94A3B8',
+    accent: '38BDF8',
+    accentSecondary: '818CF8',
+    accentSoft: '172A45',
+    chartColors: ['38BDF8', '818CF8', '34D399', 'FBBF24', 'F472B6'],
+    isDark: true
+  }),
+  'light-exec': Object.freeze({
+    id: 'light-exec',
+    name: '浅色商务',
+    bg: 'F8FAFC',
+    surface: 'FFFFFF',
+    surfaceAlt: 'F1F5F9',
+    border: 'E2E8F0',
+    title: '0F172A',
+    body: '334155',
+    muted: '64748B',
+    accent: '1D4ED8',
+    accentSecondary: '0F766E',
+    accentSoft: 'DBEAFE',
+    chartColors: ['1D4ED8', '0F766E', 'D97706', '7C3AED', 'DC2626'],
+    isDark: false
+  }),
+  'minimal-paper': Object.freeze({
+    id: 'minimal-paper',
+    name: '极简纸面',
+    bg: 'FAFAF9',
+    surface: 'FFFFFF',
+    surfaceAlt: 'F5F5F4',
+    border: 'E7E5E4',
+    title: '1C1917',
+    body: '44403C',
+    muted: '78716C',
+    accent: 'EA580C',
+    accentSecondary: '0369A1',
+    accentSoft: 'FFEDD5',
+    chartColors: ['EA580C', '0369A1', '15803D', 'A16207', '7E22CE'],
+    isDark: false
+  }),
+  'midnight-emerald': Object.freeze({
+    id: 'midnight-emerald',
+    name: '午夜工程',
+    bg: '071318',
+    surface: '0F242D',
+    surfaceAlt: '14303B',
+    border: '1F4250',
+    title: 'ECFDF5',
+    body: 'C6E2E9',
+    muted: '7CA4B0',
+    accent: '10B981',
+    accentSecondary: '22D3EE',
+    accentSoft: '0C2E2B',
+    chartColors: ['10B981', '22D3EE', 'F59E0B', 'A78BFA', 'FB7185'],
+    isDark: true
+  }),
+  'huawei-exec': Object.freeze({
+    id: 'huawei-exec',
+    name: '华为标准汇报',
+    bg: 'FFFFFF',
+    surface: 'F7F8FA',
+    surfaceAlt: 'F0F3F7',
+    border: 'DFE4EC',
+    title: '191919',
+    body: '333945',
+    muted: '687385',
+    accent: 'C7000B',
+    accentSecondary: '2B303A',
+    accentSoft: 'FDF4F5',
+    tableHeaderBg: '2B303A',
+    diagramEdgeColor: '5A6577',
+    diagramTones: Object.freeze({
+      accent: Object.freeze({ stroke: 'C7000B', fill: 'FDF4F5', badge: 'C7000B', text: '191919' }),
+      primary: Object.freeze({ stroke: 'C7000B', fill: 'FDF4F5', badge: 'C7000B', text: '191919' }),
+      secondary: Object.freeze({ stroke: '2B303A', fill: 'F1F3F6', badge: '2B303A', text: '191919' }),
+      emerald: Object.freeze({ stroke: '1E4E79', fill: 'EFF4F9', badge: '1E4E79', text: '191919' }),
+      success: Object.freeze({ stroke: '1F6F5B', fill: 'EEF7F4', badge: '1F6F5B', text: '191919' }),
+      amber: Object.freeze({ stroke: '9A5B13', fill: 'FBF7F0', badge: '9A5B13', text: '191919' }),
+      warning: Object.freeze({ stroke: '9A5B13', fill: 'FBF7F0', badge: '9A5B13', text: '191919' }),
+      rose: Object.freeze({ stroke: 'C7000B', fill: 'FDF4F5', badge: 'C7000B', text: '191919' }),
+      danger: Object.freeze({ stroke: 'C7000B', fill: 'FDF4F5', badge: 'C7000B', text: '191919' }),
+      violet: Object.freeze({ stroke: '3B526B', fill: 'F2F5F8', badge: '3B526B', text: '191919' }),
+      neutral: Object.freeze({ stroke: 'CBD5E1', fill: 'F7F8FA', badge: '5A6577', text: '191919' })
+    }),
+    coverBg: 'FFFFFF',
+    coverSurface: 'F4F6F9',
+    coverBorder: 'E2E6ED',
+    coverTitle: '191919',
+    coverBody: '4B5563',
+    coverMuted: '6B7280',
+    coverAccent: 'C7000B',
+    chartColors: ['C7000B', '2B303A', '1E4E79', '5A6577', '9A5B13'],
+    isDark: false,
+    defaultStyle: Object.freeze({
+      cornerStyle: 'subtle',
+      headerStyle: 'executive',
+      coverStyle: 'executive',
+      cardStyle: 'outlined',
+      density: 'compact',
+      footerRule: true,
+      showPageNumber: true
+    })
+  }),
+  'huawei-keynote': Object.freeze({
+    id: 'huawei-keynote',
+    name: '华为发布深色',
+    bg: '1D1F24',
+    surface: '252830',
+    surfaceAlt: '2D313B',
+    border: '3A404D',
+    title: 'FFFFFF',
+    body: 'D1D6DF',
+    muted: '98A2B3',
+    accent: 'E60012',
+    accentSecondary: '8B95A5',
+    accentSoft: '331A1E',
+    tableHeaderBg: '2D323D',
+    diagramEdgeColor: '8B95A5',
+    diagramTones: Object.freeze({
+      accent: Object.freeze({ stroke: 'E60012', fill: '331A1E', badge: 'F87171', text: 'FFFFFF' }),
+      primary: Object.freeze({ stroke: 'E60012', fill: '331A1E', badge: 'F87171', text: 'FFFFFF' }),
+      secondary: Object.freeze({ stroke: '94A3B8', fill: '2A2F3A', badge: 'CBD5E1', text: 'FFFFFF' }),
+      emerald: Object.freeze({ stroke: '60A5FA', fill: '1D2B3E', badge: '93C5FD', text: 'FFFFFF' }),
+      success: Object.freeze({ stroke: '34D399', fill: '182E2A', badge: '6EE7B7', text: 'FFFFFF' }),
+      amber: Object.freeze({ stroke: 'F59E0B', fill: '332919', badge: 'FCD34D', text: 'FFFFFF' }),
+      warning: Object.freeze({ stroke: 'F59E0B', fill: '332919', badge: 'FCD34D', text: 'FFFFFF' }),
+      rose: Object.freeze({ stroke: 'F43F5E', fill: '361B22', badge: 'FDA4AF', text: 'FFFFFF' }),
+      danger: Object.freeze({ stroke: 'F43F5E', fill: '361B22', badge: 'FDA4AF', text: 'FFFFFF' }),
+      violet: Object.freeze({ stroke: '818CF8', fill: '24263E', badge: 'A5B4FC', text: 'FFFFFF' }),
+      neutral: Object.freeze({ stroke: '475569', fill: '252830', badge: '98A2B3', text: 'FFFFFF' })
+    }),
+    coverBg: '181A1F',
+    coverSurface: '23262E',
+    coverBorder: '363C48',
+    coverTitle: 'FFFFFF',
+    coverBody: 'D1D6DF',
+    coverMuted: '98A2B3',
+    coverAccent: 'E60012',
+    chartColors: ['E60012', '60A5FA', '94A3B8', 'F59E0B', '34D399'],
+    isDark: true,
+    defaultStyle: Object.freeze({
+      cornerStyle: 'subtle',
+      headerStyle: 'executive',
+      coverStyle: 'executive',
+      cardStyle: 'outlined',
+      density: 'balanced',
+      footerRule: true,
+      showPageNumber: true
+    })
+  })
+});
+
+export const PRESENTATION_THEME_ALIASES = Object.freeze({
+  huawei: 'huawei-exec',
+  'huawei-style': 'huawei-exec',
+  'huawei-report': 'huawei-exec',
+  'huawei-red': 'huawei-exec',
+  'executive-red': 'huawei-exec',
+  华为: 'huawei-exec',
+  华为风格: 'huawei-exec',
+  华为汇报: 'huawei-exec',
+  'huawei-dark': 'huawei-keynote',
+  'huawei-launch': 'huawei-keynote',
+  华为发布会: 'huawei-keynote',
+  华为深色: 'huawei-keynote'
+});
+
+export const PRESENTATION_STYLE_OPTIONS = Object.freeze({
+  cornerStyle: Object.freeze(['sharp', 'subtle', 'rounded']),
+  headerStyle: Object.freeze(['bar', 'executive', 'band', 'minimal']),
+  coverStyle: Object.freeze(['split', 'executive', 'band', 'minimal']),
+  cardStyle: Object.freeze(['outlined', 'filled', 'top-accent', 'left-accent', 'flat']),
+  density: Object.freeze(['balanced', 'compact', 'airy'])
+});
+
+export const DEFAULT_THEME = 'huawei-exec';
+
+const fail = (detail) => {
+  const error = new Error(`PRESENTATION_SPEC_INVALID:${detail}`);
+  error.code = 'PRESENTATION_SPEC_INVALID';
+  throw error;
+};
+
+const plainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const cleanText = (value, maxLength = 2000) => {
+  if (value === undefined || value === null) return '';
+  return String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, '').trim().slice(0, maxLength);
+};
+
+const cleanCalloutText = (value, maxLength = 240) => {
+  if (plainObject(value)) {
+    const title = cleanText(value.title ?? value.heading ?? value.label, 100);
+    const body = cleanText(value.body ?? value.text ?? value.detail ?? value.description, maxLength);
+    return [title, body].filter(Boolean).join('：').slice(0, maxLength);
+  }
+  return cleanText(value, maxLength);
+};
+
+const cleanListItemText = (item, maxLength = 300) => {
+  if (item === undefined || item === null) return '';
+  if (plainObject(item)) {
+    const heading = cleanText(item.title ?? item.heading ?? item.label ?? item.name, maxLength);
+    const detail = cleanText(item.detail ?? item.body ?? item.description ?? item.text ?? item.note, maxLength);
+    const nested = !detail && Array.isArray(item.bullets ?? item.items)
+      ? (item.bullets ?? item.items)
+        .map((entry) => (plainObject(entry) ? cleanListItemText(entry, maxLength) : cleanText(entry, maxLength)))
+        .filter(Boolean)
+        .join('；')
+      : '';
+    return [heading, detail || nested].filter(Boolean).join('：').slice(0, maxLength);
+  }
+  return cleanText(item, maxLength);
+};
+
+const splitInlineTextItems = (value, maxItems = 6, maxItemLength = 240) => {
+  const raw = cleanText(value, maxItems * maxItemLength);
+  if (!raw) return [];
+  return raw
+    .split(/\r?\n+/u)
+    .map((line) => line.replace(/^\s*(?:[-*•·▪]|\d+[.)、])\s*/u, '').trim())
+    .map((line) => cleanText(line, maxItemLength))
+    .filter(Boolean)
+    .slice(0, maxItems);
+};
+
+const cleanStringList = (value, maxItems = 12, maxItemLength = 300) => {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, maxItems).map((item) => cleanListItemText(item, maxItemLength)).filter(Boolean);
+};
+
+const firstNonEmptyStringList = (candidates, maxItems = 12, maxItemLength = 300) => {
+  for (const candidate of candidates) {
+    const list = cleanStringList(candidate, maxItems, maxItemLength);
+    if (list.length > 0) return list;
+  }
+  return [];
+};
+
+const extractColumnLines = (col, maxItems = 6, maxItemLength = 220) => {
+  if (!plainObject(col)) return [];
+  const heading = cleanText(col.heading ?? col.title, 100);
+  const bullets = firstNonEmptyStringList([col.bullets, col.items], maxItems, maxItemLength);
+  const body = cleanText(col.body ?? col.text, maxItemLength);
+  if (bullets.length > 0) {
+    return bullets.map((b, idx) => (idx === 0 && heading ? `${heading}：${b}`.slice(0, maxItemLength) : b));
+  }
+  const combined = [heading, body].filter(Boolean).join('：').slice(0, maxItemLength);
+  return combined ? [combined] : [];
+};
+
+const visualUnits = (text) => {
+  let units = 0;
+  for (const ch of String(text ?? '')) {
+    units += ch.charCodeAt(0) > 0x2e80 ? 1.0 : 0.56;
+  }
+  return units;
+};
+
+const escapeHtml = (value) => String(value ?? '')
+  .replaceAll('&', '&amp;')
+  .replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;')
+  .replaceAll('"', '&quot;')
+  .replaceAll("'", '&#39;');
+
+const hexCss = (hex) => `#${String(hex).replace(/^#/, '')}`;
+
+const inToPx = (inches) => Math.round(inches * PX_PER_IN * 10) / 10;
+
+const parseHexField = (value, fieldName) => {
+  if (value === undefined || value === null || value === '') return undefined;
+  const hex = normalizeHex(String(value));
+  if (!hex) fail(`customTheme.${fieldName} must be a 6-digit hex color (got "${value}")`);
+  return hex;
+};
+
+const cleanFontName = (value) => {
+  if (typeof value !== 'string') return '';
+  return cleanText(value.replace(/["';<>]/gu, ''), 64);
+};
+
+export function resolveTheme(themeId, customTheme = undefined) {
+  let base;
+  if (themeId) {
+    const rawKey = String(themeId).trim().toLowerCase();
+    const key = PRESENTATION_THEME_ALIASES[rawKey] || rawKey;
+    if (!Object.prototype.hasOwnProperty.call(PRESENTATION_THEMES, key)) {
+      fail(`unknown theme "${themeId}" (supported: ${Object.keys(PRESENTATION_THEMES).join(', ')})`);
+    }
+    base = PRESENTATION_THEMES[key];
+  } else if (plainObject(customTheme)) {
+    const hintedBg = parseHexField(customTheme.bg, 'bg');
+    const hintedDark = typeof customTheme.isDark === 'boolean'
+      ? customTheme.isDark
+      : (hintedBg ? isDarkColor(hintedBg) : false);
+    base = PRESENTATION_THEMES[hintedDark ? 'dark-tech' : 'light-exec'];
+  } else {
+    base = PRESENTATION_THEMES[DEFAULT_THEME];
+  }
+
+  if (customTheme === undefined || customTheme === null) {
+    return Object.freeze({
+      ...base,
+      fontCjk: base.fontCjk || FONT_SANS_CJK,
+      fontLatin: base.fontLatin || FONT_SANS_LATIN
+    });
+  }
+  if (!plainObject(customTheme)) fail('deck.customTheme must be an object');
+
+  const bg = parseHexField(customTheme.bg, 'bg') || base.bg;
+  const isDark = typeof customTheme.isDark === 'boolean'
+    ? customTheme.isDark
+    : (customTheme.bg !== undefined ? isDarkColor(bg) : base.isDark);
+  const bgChanged = bg !== base.bg;
+
+  const accent = parseHexField(customTheme.accent, 'accent') || base.accent;
+  const accentSecondary = parseHexField(customTheme.accentSecondary, 'accentSecondary')
+    || (customTheme.accent ? (isDark ? mixHex(accent, 'A78BFA', 0.4) : mixHex(accent, '1F2937', 0.55)) : base.accentSecondary);
+  const accentSoft = parseHexField(customTheme.accentSoft, 'accentSoft')
+    || (customTheme.accent || bgChanged
+      ? (isDark ? mixHex(bg, accent, 0.22) : mixHex('FFFFFF', accent, 0.10))
+      : base.accentSoft);
+
+  const surface = parseHexField(customTheme.surface, 'surface')
+    || (bgChanged ? (isDark ? mixHex(bg, 'FFFFFF', 0.08) : (bg === 'FFFFFF' ? 'F7F8FA' : 'FFFFFF')) : base.surface);
+  const surfaceAlt = parseHexField(customTheme.surfaceAlt, 'surfaceAlt')
+    || (bgChanged ? (isDark ? mixHex(surface, 'FFFFFF', 0.06) : mixHex(surface, '0F172A', 0.04)) : base.surfaceAlt);
+  const border = parseHexField(customTheme.border, 'border')
+    || (bgChanged ? (isDark ? mixHex(bg, 'FFFFFF', 0.20) : mixHex(bg, '0F172A', 0.16)) : base.border);
+
+  const title = parseHexField(customTheme.title, 'title')
+    || (bgChanged ? (isDark ? 'F8FAFC' : '111827') : base.title);
+  const body = parseHexField(customTheme.body, 'body')
+    || (bgChanged ? (isDark ? 'CBD5E1' : '374151') : base.body);
+  const muted = parseHexField(customTheme.muted, 'muted')
+    || (bgChanged ? mixHex(body, bg, 0.36) : base.muted);
+
+  let chartColors = base.chartColors;
+  if (Array.isArray(customTheme.chartColors) && customTheme.chartColors.length > 0) {
+    chartColors = customTheme.chartColors.slice(0, 6).map((c, idx) => parseHexField(c, `chartColors[${idx}]`)).filter(Boolean);
+    if (chartColors.length === 0) chartColors = [accent, accentSecondary];
+  } else if (customTheme.accent) {
+    chartColors = [accent, accentSecondary, ...(isDark ? ['34D399', 'FBBF24', 'A78BFA'] : ['0F766E', 'D97706', '475569'])];
+  }
+
+  const coverBg = parseHexField(customTheme.coverBg, 'coverBg') || (!bgChanged ? base.coverBg : undefined);
+  const coverIsDark = coverBg ? isDarkColor(coverBg) : isDark;
+  const coverSurface = parseHexField(customTheme.coverSurface, 'coverSurface')
+    || (coverBg ? (coverIsDark ? mixHex(coverBg, 'FFFFFF', 0.08) : mixHex(coverBg, '000000', 0.04)) : base.coverSurface);
+  const coverBorder = parseHexField(customTheme.coverBorder, 'coverBorder')
+    || (coverBg ? (coverIsDark ? mixHex(coverBg, 'FFFFFF', 0.20) : mixHex(coverBg, '000000', 0.14)) : base.coverBorder);
+  const coverTitle = parseHexField(customTheme.coverTitle, 'coverTitle')
+    || (coverBg ? (coverIsDark ? 'FFFFFF' : '111827') : base.coverTitle);
+  const coverBody = parseHexField(customTheme.coverBody, 'coverBody')
+    || (coverBg ? (coverIsDark ? 'E5E7EB' : '374151') : base.coverBody);
+  const coverMuted = parseHexField(customTheme.coverMuted, 'coverMuted')
+    || (coverBg ? (coverIsDark ? '9CA3AF' : '6B7280') : base.coverMuted);
+  const coverAccent = parseHexField(customTheme.coverAccent, 'coverAccent')
+    || (coverBg ? (contrastRatio(accent, coverBg) < 3.0 ? (coverIsDark ? mixHex(accent, 'FFFFFF', 0.35) : mixHex(accent, '000000', 0.25)) : accent) : base.coverAccent);
+
+  const fontCjk = cleanFontName(customTheme.fontCjk) || base.fontCjk || FONT_SANS_CJK;
+  const fontLatin = cleanFontName(customTheme.fontLatin) || base.fontLatin || FONT_SANS_LATIN;
+
+  const tableHeaderBg = parseHexField(customTheme.tableHeaderBg, 'tableHeaderBg') || (!bgChanged ? base.tableHeaderBg : undefined);
+  const diagramEdgeColor = parseHexField(customTheme.diagramEdgeColor, 'diagramEdgeColor') || (!bgChanged ? base.diagramEdgeColor : undefined);
+
+  return Object.freeze({
+    id: cleanText(customTheme.id, 48) || (themeId ? `${base.id}-custom` : 'custom'),
+    name: cleanText(customTheme.name, 80) || `${base.name} (自定义)`,
+    bg,
+    surface,
+    surfaceAlt,
+    border,
+    title,
+    body,
+    muted,
+    accent,
+    accentSecondary,
+    accentSoft,
+    ...(tableHeaderBg ? { tableHeaderBg } : {}),
+    ...(diagramEdgeColor ? { diagramEdgeColor } : {}),
+    ...(!bgChanged && base.diagramTones ? { diagramTones: base.diagramTones } : {}),
+    chartColors: Object.freeze(chartColors),
+    isDark,
+    ...(coverBg ? { coverBg, coverSurface, coverBorder, coverTitle, coverBody, coverMuted, coverAccent } : {}),
+    ...(base.defaultStyle ? { defaultStyle: base.defaultStyle } : {}),
+    fontCjk,
+    fontLatin
+  });
+}
+
+export function resolveDeckStyle(rawStyle, theme) {
+  if (rawStyle !== undefined && rawStyle !== null && !plainObject(rawStyle)) {
+    fail('deck.style must be an object');
+  }
+  const src = rawStyle || {};
+  const defaults = theme?.defaultStyle || {};
+  const pickEnum = (key, fallback) => {
+    const val = src[key];
+    if (val === undefined || val === null || val === '') return fallback;
+    const normalized = String(val).trim().toLowerCase();
+    if (!PRESENTATION_STYLE_OPTIONS[key].includes(normalized)) {
+      fail(`deck.style.${key} "${val}" is unsupported (supported: ${PRESENTATION_STYLE_OPTIONS[key].join(', ')})`);
+    }
+    return normalized;
+  };
+  const headerStyle = pickEnum('headerStyle', defaults.headerStyle || 'bar');
+  const cornerStyle = pickEnum('cornerStyle', defaults.cornerStyle || 'rounded');
+  const coverStyle = pickEnum('coverStyle', defaults.coverStyle || (theme?.coverBg ? 'executive' : 'split'));
+  const cardStyle = pickEnum('cardStyle', defaults.cardStyle || 'outlined');
+  const density = pickEnum('density', defaults.density || 'balanced');
+  const footerRule = typeof src.footerRule === 'boolean'
+    ? src.footerRule
+    : (typeof defaults.footerRule === 'boolean' ? defaults.footerRule : headerStyle === 'executive');
+  const showPageNumber = typeof src.showPageNumber === 'boolean'
+    ? src.showPageNumber
+    : (typeof defaults.showPageNumber === 'boolean' ? defaults.showPageNumber : true);
+
+  return Object.freeze({
+    cornerStyle,
+    headerStyle,
+    coverStyle,
+    cardStyle,
+    density,
+    footerRule,
+    showPageNumber
+  });
+}
+
+export function normalizeDeckSpec(rawDeck) {
+  if (!plainObject(rawDeck)) fail('deck must be an object');
+  const title = cleanText(rawDeck.title, 180);
+  if (!title) fail('deck.title is required');
+  const theme = resolveTheme(rawDeck.theme, rawDeck.customTheme);
+  const style = resolveDeckStyle(rawDeck.style, theme);
+  if (!Array.isArray(rawDeck.slides) || rawDeck.slides.length < 1) {
+    fail('deck.slides must be a non-empty array');
+  }
+  if (rawDeck.slides.length > MAX_SLIDES) {
+    fail(`deck.slides exceeds limit (${MAX_SLIDES})`);
+  }
+
+  const slides = rawDeck.slides.map((rawSlide, index) => {
+    const label = `slides[${index}]`;
+    if (!plainObject(rawSlide)) fail(`${label} must be an object`);
+    const layout = cleanText(rawSlide.layout || (index === 0 ? 'cover' : 'bullets'), 32).toLowerCase();
+    if (!LAYOUT_SET.has(layout)) {
+      fail(`${label}.layout "${layout}" is unsupported (supported: ${PRESENTATION_LAYOUTS.join(', ')})`);
+    }
+    const slideTitle = cleanText(rawSlide.title || (layout === 'cover' ? title : ''), 200);
+    if (!slideTitle) fail(`${label}.title is required`);
+
+    const base = {
+      index: index + 1,
+      layout,
+      title: slideTitle,
+      subtitle: cleanText(rawSlide.subtitle, 260),
+      kicker: cleanText(rawSlide.kicker ?? rawSlide.badge ?? rawSlide.tag, 60),
+      tone: cleanText(rawSlide.tone, 32).toLowerCase(),
+      emphasis: Boolean(rawSlide.emphasis),
+      takeaway: layout !== 'cover' ? cleanText(rawSlide.takeaway, 220) : '',
+      footer: cleanText(rawSlide.footer, 120),
+      notes: cleanText(rawSlide.notes, 2000)
+    };
+
+    switch (layout) {
+      case 'cover':
+        return {
+          ...base,
+          author: cleanText(rawSlide.author ?? rawDeck.author, 100),
+          date: cleanText(rawSlide.date ?? rawDeck.date, 60),
+          tags: cleanStringList(rawSlide.tags, 6, 40)
+        };
+      case 'agenda': {
+        const rawItems = [rawSlide.items, rawSlide.bullets, rawSlide.steps, rawSlide.cards, rawSlide.takeaways]
+          .find((list) => Array.isArray(list) && list.length > 0);
+        const items = Array.isArray(rawItems) ? rawItems.slice(0, 8).map((item, i) => {
+          if (typeof item === 'string') return { number: String(i + 1).padStart(2, '0'), title: cleanText(item, 100), detail: '' };
+          if (!plainObject(item)) return null;
+          const itemTitle = cleanText(item.title ?? item.heading ?? item.label ?? item.name, 100);
+          if (!itemTitle) return null;
+          return {
+            number: cleanText(item.number, 8) || String(i + 1).padStart(2, '0'),
+            title: itemTitle,
+            detail: cleanText(item.detail ?? item.description ?? item.body, 180)
+          };
+        }).filter(Boolean) : [];
+        if (items.length === 0) fail(`${label}.items is required for agenda layout`);
+        return { ...base, items };
+      }
+      case 'metrics': {
+        const metrics = Array.isArray(rawSlide.metrics) ? rawSlide.metrics.slice(0, 4).map((item) => {
+          if (!plainObject(item)) return null;
+          const rawVal = cleanText(item.value, 40);
+          const unit = cleanText(item.unit, 16);
+          const value = rawVal && unit && !rawVal.endsWith(unit) ? `${rawVal}${unit}`.slice(0, 40) : rawVal;
+          const metricLabel = cleanText(item.label ?? item.title ?? item.name, 80);
+          if (!value || !metricLabel) return null;
+          return {
+            value,
+            label: metricLabel,
+            detail: cleanText(item.detail ?? item.note ?? item.description ?? item.subtitle ?? item.body ?? item.text, 140),
+            emphasis: Boolean(item.emphasis)
+          };
+        }).filter(Boolean) : [];
+        if (metrics.length === 0) fail(`${label}.metrics is required for metrics layout`);
+        return {
+          ...base,
+          lead: cleanText(rawSlide.lead, 240),
+          metrics,
+          bullets: firstNonEmptyStringList([rawSlide.bullets, rawSlide.insights, rawSlide.takeaways], 4, 180)
+        };
+      }
+      case 'two-column': {
+        const parseCol = (col, side) => {
+          if (!plainObject(col)) fail(`${label}.${side} is required for two-column layout`);
+          const heading = cleanText(col.heading ?? col.title ?? col.label ?? col.name, 100);
+          const bullets = firstNonEmptyStringList([col.bullets, col.items], 8, 220);
+          const body = cleanText(col.body ?? col.text ?? col.detail ?? col.description ?? col.subtitle, 500);
+          if (!heading && bullets.length === 0 && !body) fail(`${label}.${side} cannot be empty`);
+          return { heading, badge: cleanText(col.badge ?? col.tag, 32), bullets, body, emphasis: Boolean(col.emphasis) };
+        };
+        return {
+          ...base,
+          left: parseCol(rawSlide.left, 'left'),
+          right: parseCol(rawSlide.right, 'right')
+        };
+      }
+      case 'cards': {
+        const rawCards = Array.isArray(rawSlide.cards) && rawSlide.cards.length > 0 ? rawSlide.cards : rawSlide.items;
+        const cards = Array.isArray(rawCards) ? rawCards.slice(0, 4).map((card) => {
+          if (typeof card === 'string') {
+            const text = cleanText(card, 260);
+            return text ? { title: text.slice(0, 90), badge: '', body: text.length > 90 ? text : '', bullets: [], emphasis: false } : null;
+          }
+          if (!plainObject(card)) return null;
+          const cardTitle = cleanText(card.title ?? card.heading ?? card.label ?? card.name, 90);
+          const body = cleanText(card.body ?? card.detail ?? card.description ?? card.text, 260);
+          const bullets = firstNonEmptyStringList([card.bullets, card.items], 4, 120);
+          if (!cardTitle && !body && bullets.length === 0) return null;
+          return {
+            title: cardTitle,
+            badge: cleanText(card.badge ?? card.number, 28),
+            body,
+            bullets,
+            emphasis: Boolean(card.emphasis)
+          };
+        }).filter(Boolean) : [];
+        if (cards.length < 2) fail(`${label}.cards requires 2 to 4 cards`);
+        return { ...base, cards };
+      }
+      case 'flow': {
+        const rawSteps = Array.isArray(rawSlide.steps) && rawSlide.steps.length > 0 ? rawSlide.steps : rawSlide.items;
+        const steps = Array.isArray(rawSteps) ? rawSteps.slice(0, 5).map((step, i) => {
+          if (typeof step === 'string') return { label: `0${i + 1}`, title: cleanText(step, 80), detail: '' };
+          if (!plainObject(step)) return null;
+          const stepTitle = cleanText(step.title ?? step.heading ?? step.name ?? step.label, 80);
+          if (!stepTitle) return null;
+          const stepLabel = step.label && cleanText(step.label, 80) !== stepTitle ? step.label : step.number;
+          return {
+            label: cleanText(stepLabel, 20) || String(i + 1).padStart(2, '0'),
+            title: stepTitle,
+            detail: cleanText(step.detail ?? step.body ?? step.description, 200)
+          };
+        }).filter(Boolean) : [];
+        if (steps.length < 2) fail(`${label}.steps requires 2 to 5 steps`);
+        return { ...base, steps, callout: cleanCalloutText(rawSlide.callout, 220) };
+      }
+      case 'architecture': {
+        const layers = Array.isArray(rawSlide.layers) ? rawSlide.layers.slice(0, 5).map((layer, layerIdx) => {
+          if (!plainObject(layer)) return null;
+          const layerTitle = cleanText(layer.title ?? layer.name ?? layer.label, 80);
+          if (!layerTitle) return null;
+          const nodes = Array.isArray(layer.nodes) ? layer.nodes.slice(0, 6).map((node, nodeIdx) => {
+            if (typeof node === 'string') {
+              return { id: `l${layerIdx + 1}_n${nodeIdx + 1}`, label: cleanText(node, 64), detail: '', tag: '', kind: 'service', tone: '', emphasis: false };
+            }
+            if (!plainObject(node)) return null;
+            const nodeLabel = cleanText(node.label ?? node.title ?? node.name, 64);
+            if (!nodeLabel) return null;
+            return {
+              id: cleanText(node.id, 48) || `l${layerIdx + 1}_n${nodeIdx + 1}`,
+              label: nodeLabel,
+              detail: cleanText(node.detail ?? node.description ?? node.subtitle ?? node.role, 100),
+              tag: cleanText(node.tag ?? node.badge, 24),
+              kind: cleanText(node.kind ?? node.shape ?? node.type ?? 'service', 24).toLowerCase(),
+              tone: cleanText(node.tone, 24).toLowerCase(),
+              emphasis: Boolean(node.emphasis)
+            };
+          }).filter(Boolean) : [];
+          if (nodes.length === 0) return null;
+          return {
+            id: cleanText(layer.id, 48) || `layer_${layerIdx + 1}`,
+            title: layerTitle,
+            badge: cleanText(layer.badge, 28),
+            tone: cleanText(layer.tone, 24).toLowerCase(),
+            nodes
+          };
+        }).filter(Boolean) : [];
+        if (layers.length < 2) fail(`${label}.layers requires 2 to 5 non-empty layers for architecture layout`);
+
+        let sidebar = null;
+        if (plainObject(rawSlide.sidebar)) {
+          const sbTitle = cleanText(rawSlide.sidebar.title ?? rawSlide.sidebar.label ?? rawSlide.sidebar.name, 64);
+          const rawSbItems = Array.isArray(rawSlide.sidebar.items) && rawSlide.sidebar.items.length > 0
+            ? rawSlide.sidebar.items
+            : rawSlide.sidebar.nodes;
+          const sbItems = Array.isArray(rawSbItems) ? rawSbItems.slice(0, 6).map((item, idx) => {
+            if (typeof item === 'string') return { id: `sb_${idx + 1}`, label: cleanText(item, 60), detail: '' };
+            if (!plainObject(item)) return null;
+            const itemLabel = cleanText(item.label ?? item.title ?? item.name, 60);
+            if (!itemLabel) return null;
+            return {
+              id: cleanText(item.id, 48) || `sb_${idx + 1}`,
+              label: itemLabel,
+              detail: cleanText(item.detail ?? item.description ?? item.subtitle ?? item.role, 80),
+              kind: cleanText(item.kind ?? item.shape ?? item.type, 24).toLowerCase(),
+              tone: cleanText(item.tone, 24).toLowerCase(),
+              emphasis: Boolean(item.emphasis)
+            };
+          }).filter(Boolean) : [];
+          if (sbTitle && sbItems.length > 0) {
+            sidebar = {
+              id: cleanText(rawSlide.sidebar.id, 48) || 'sidebar',
+              title: sbTitle,
+              tone: cleanText(rawSlide.sidebar.tone, 24).toLowerCase(),
+              items: sbItems
+            };
+          }
+        }
+
+        const edges = Array.isArray(rawSlide.edges) ? rawSlide.edges.slice(0, 16).map((edge) => {
+          if (!plainObject(edge)) return null;
+          const from = cleanText(edge.from, 48);
+          const to = cleanText(edge.to, 48);
+          if (!from || !to) return null;
+          const rawStyle = cleanText(edge.style ?? edge.type ?? 'solid', 16).toLowerCase();
+          return {
+            from,
+            to,
+            label: cleanText(edge.label ?? edge.text ?? edge.detail ?? edge.note, 40),
+            style: (rawStyle === 'dashed' || rawStyle === 'async' || edge.dashed === true) ? 'dashed' : 'solid',
+            tone: cleanText(edge.tone, 24).toLowerCase(),
+            bidirectional: Boolean(edge.bidirectional)
+          };
+        }).filter(Boolean) : [];
+
+        return { ...base, layers, sidebar, edges, callout: cleanCalloutText(rawSlide.callout, 220) };
+      }
+      case 'flowchart': {
+        const direction = cleanText(rawSlide.direction || 'LR', 8).toUpperCase() === 'TB' ? 'TB' : 'LR';
+        const lanes = cleanStringList(rawSlide.lanes, 4, 40);
+        const validKinds = new Set(['start', 'end', 'process', 'decision', 'io', 'data']);
+        const nodes = Array.isArray(rawSlide.nodes) ? rawSlide.nodes.slice(0, 12).map((node, idx) => {
+          if (!plainObject(node)) return null;
+          const id = cleanText(node.id, 48) || `n${idx + 1}`;
+          const nodeLabel = cleanText(node.label ?? node.title ?? node.name, 64);
+          if (!nodeLabel) return null;
+          const rawKind = cleanText(node.kind ?? node.shape ?? node.type ?? 'process', 20).toLowerCase();
+          return {
+            id,
+            label: nodeLabel,
+            detail: cleanText(node.detail ?? node.description ?? node.subtitle, 90),
+            kind: validKinds.has(rawKind) ? rawKind : 'process',
+            lane: cleanText(node.lane, 40),
+            tone: cleanText(node.tone, 24).toLowerCase()
+          };
+        }).filter(Boolean) : [];
+        if (nodes.length < 2) fail(`${label}.nodes requires 2 to 12 nodes for flowchart layout`);
+
+        const validConditions = new Set(['yes', 'no', 'loop', 'default']);
+        const edges = Array.isArray(rawSlide.edges) ? rawSlide.edges.slice(0, 18).map((edge) => {
+          if (!plainObject(edge)) return null;
+          const from = cleanText(edge.from, 48);
+          const to = cleanText(edge.to, 48);
+          if (!from || !to) return null;
+          const rawCond = cleanText(edge.condition || 'default', 16).toLowerCase();
+          return {
+            from,
+            to,
+            label: cleanText(edge.label ?? edge.text, 36),
+            condition: validConditions.has(rawCond) ? rawCond : 'default',
+            style: cleanText(edge.style || 'solid', 16).toLowerCase() === 'dashed' ? 'dashed' : 'solid',
+            tone: cleanText(edge.tone, 24).toLowerCase(),
+            bidirectional: Boolean(edge.bidirectional)
+          };
+        }).filter(Boolean) : [];
+        if (edges.length < 1) fail(`${label}.edges requires at least 1 edge for flowchart layout`);
+
+        return { ...base, direction, lanes, nodes, edges, callout: cleanCalloutText(rawSlide.callout, 220) };
+      }
+      case 'sequence': {
+        const actors = Array.isArray(rawSlide.actors) ? rawSlide.actors.slice(0, 6).map((actor, idx) => {
+          if (typeof actor === 'string') {
+            const text = cleanText(actor, 48);
+            return text ? { id: `a${idx + 1}`, label: text, detail: '', tone: '' } : null;
+          }
+          if (!plainObject(actor)) return null;
+          const id = cleanText(actor.id, 48) || `a${idx + 1}`;
+          const actorLabel = cleanText(actor.label ?? actor.name ?? actor.title, 48);
+          if (!actorLabel) return null;
+          return {
+            id,
+            label: actorLabel,
+            detail: cleanText(actor.detail ?? actor.role ?? actor.description ?? actor.subtitle, 60),
+            tone: cleanText(actor.tone, 24).toLowerCase()
+          };
+        }).filter(Boolean) : [];
+        if (actors.length < 2) fail(`${label}.actors requires 2 to 6 actors for sequence layout`);
+
+        const actorIdByAlias = new Map();
+        for (const actor of actors) {
+          actorIdByAlias.set(actor.id, actor.id);
+          if (!actorIdByAlias.has(actor.label)) actorIdByAlias.set(actor.label, actor.id);
+        }
+
+        const messages = Array.isArray(rawSlide.messages) ? rawSlide.messages.slice(0, 10).map((msg) => {
+          if (!plainObject(msg)) return null;
+          const rawFrom = cleanText(msg.from, 48);
+          const rawTo = cleanText(msg.to, 48);
+          const from = actorIdByAlias.get(rawFrom) ?? rawFrom;
+          const to = actorIdByAlias.get(rawTo) ?? rawTo;
+          const msgLabel = cleanText(msg.label ?? msg.text ?? msg.detail ?? msg.note, 80);
+          if (!from || !to || !msgLabel) return null;
+          const rawStyle = cleanText(msg.style ?? msg.type ?? 'solid', 16).toLowerCase();
+          const style = (rawStyle === 'dashed' || rawStyle === 'async' || msg.async === true || msg.dashed === true) ? 'dashed' : 'solid';
+          return {
+            from,
+            to,
+            label: msgLabel,
+            style,
+            tone: cleanText(msg.tone, 24).toLowerCase(),
+            bidirectional: Boolean(msg.bidirectional)
+          };
+        }).filter(Boolean) : [];
+        if (messages.length < 1) fail(`${label}.messages requires 1 to 10 messages for sequence layout`);
+
+        return { ...base, actors, messages, callout: cleanCalloutText(rawSlide.callout, 220) };
+      }
+      case 'diagram': {
+        const svg = validateOfflineSvg(rawSlide.svg, `${label}.svg`);
+        return {
+          ...base,
+          svg,
+          caption: cleanText(rawSlide.caption, 140),
+          bullets: firstNonEmptyStringList([rawSlide.bullets, rawSlide.insights, rawSlide.takeaways], 6, 200),
+          callout: cleanCalloutText(rawSlide.callout, 180)
+        };
+      }
+      case 'table': {
+        const columns = cleanStringList(rawSlide.columns, 8, 60);
+        if (columns.length < 2) fail(`${label}.columns requires at least 2 columns`);
+        const rows = Array.isArray(rawSlide.rows)
+          ? rawSlide.rows.slice(0, 10).map((row) => Array.isArray(row)
+            ? columns.map((_, colIndex) => cleanText(row[colIndex], 160))
+            : null).filter(Boolean)
+          : [];
+        if (rows.length === 0) fail(`${label}.rows requires at least 1 row`);
+        let colWidths = null;
+        if (Array.isArray(rawSlide.colWidths) && rawSlide.colWidths.length === columns.length) {
+          const nums = rawSlide.colWidths.map((n) => Number(n));
+          if (nums.every((n) => Number.isFinite(n) && n > 0)) {
+            const sum = nums.reduce((acc, n) => acc + n, 0);
+            colWidths = nums.map((n) => n / sum);
+          }
+        }
+        return { ...base, columns, rows, ...(colWidths ? { colWidths } : {}), summary: cleanCalloutText(rawSlide.summary ?? rawSlide.callout, 220) };
+      }
+      case 'chart': {
+        if (!plainObject(rawSlide.chart)) fail(`${label}.chart is required for chart layout`);
+        const chartType = cleanText(rawSlide.chart.type || 'bar', 20).toLowerCase();
+        if (!['bar', 'line', 'pie', 'doughnut'].includes(chartType)) {
+          fail(`${label}.chart.type must be one of bar, line, pie, doughnut`);
+        }
+        const categories = cleanStringList(rawSlide.chart.categories, 12, 48);
+        const series = Array.isArray(rawSlide.chart.series)
+          ? rawSlide.chart.series.slice(0, 4).map((item, idx) => {
+            if (!plainObject(item) || !Array.isArray(item.values)) return null;
+            const values = item.values.slice(0, categories.length).map((v) => Number(v));
+            if (values.length !== categories.length || values.some((v) => !Number.isFinite(v))) return null;
+            return { name: cleanText(item.name, 48) || `Series ${idx + 1}`, values };
+          }).filter(Boolean)
+          : [];
+        if (categories.length < 2 || series.length < 1) {
+          fail(`${label}.chart requires >=2 categories and >=1 valid numeric series matching categories length`);
+        }
+        return {
+          ...base,
+          chart: {
+            type: chartType,
+            title: cleanText(rawSlide.chart.title, 80),
+            categories,
+            series
+          },
+          bullets: firstNonEmptyStringList([rawSlide.bullets, rawSlide.insights, rawSlide.takeaways], 6, 200),
+          callout: cleanCalloutText(rawSlide.callout, 180)
+        };
+      }
+      case 'summary': {
+        let takeaways = firstNonEmptyStringList([
+          rawSlide.takeaways,
+          rawSlide.bullets,
+          rawSlide.insights,
+          rawSlide.items,
+          rawSlide.cards,
+          rawSlide.steps
+        ], 6, 220);
+        if (takeaways.length === 0 && (plainObject(rawSlide.left) || plainObject(rawSlide.right))) {
+          takeaways = [
+            ...extractColumnLines(rawSlide.left, 3, 220),
+            ...extractColumnLines(rawSlide.right, 3, 220)
+          ].slice(0, 6);
+        }
+        if (takeaways.length === 0) {
+          for (const textCandidate of [rawSlide.summary, rawSlide.body, rawSlide.lead]) {
+            const items = splitInlineTextItems(textCandidate, 6, 220);
+            if (items.length > 0) {
+              takeaways = items;
+              break;
+            }
+          }
+        }
+        let slideTakeaway = base.takeaway;
+        if (takeaways.length === 0 && slideTakeaway) {
+          takeaways = splitInlineTextItems(slideTakeaway, 6, 220);
+          slideTakeaway = '';
+        }
+
+        let highlight = null;
+        if (plainObject(rawSlide.highlight)) {
+          const hlTitle = cleanText(rawSlide.highlight.title ?? rawSlide.highlight.heading ?? rawSlide.highlight.label, 80);
+          const hlBody = cleanText(rawSlide.highlight.body ?? rawSlide.highlight.text ?? rawSlide.highlight.detail ?? rawSlide.highlight.description, 260);
+          const hlBullets = firstNonEmptyStringList([rawSlide.highlight.bullets, rawSlide.highlight.items], 6, 180);
+          if (hlTitle || hlBody || hlBullets.length > 0) {
+            highlight = {
+              title: hlTitle || 'Next Step',
+              body: hlBody,
+              ...(hlBullets.length > 0 ? { bullets: hlBullets } : {})
+            };
+          }
+        } else if (cleanText(rawSlide.cta, 240)) {
+          highlight = { title: 'Next Step', body: cleanText(rawSlide.cta, 240) };
+        } else if (plainObject(rawSlide.callout)) {
+          const cTitle = cleanText(rawSlide.callout.title, 80);
+          const cBody = cleanText(rawSlide.callout.body ?? rawSlide.callout.text ?? rawSlide.callout.detail, 240);
+          if (cTitle || cBody) highlight = { title: cTitle || 'Next Step', body: cBody || cTitle };
+        } else if (cleanCalloutText(rawSlide.callout, 240)) {
+          highlight = { title: 'Next Step', body: cleanCalloutText(rawSlide.callout, 240) };
+        }
+
+        if (takeaways.length === 0 && highlight) {
+          const promoted = highlight.bullets?.length
+            ? highlight.bullets
+            : splitInlineTextItems(highlight.body || highlight.title, 6, 220);
+          if (promoted.length > 0) {
+            takeaways = promoted;
+            highlight = null;
+          }
+        }
+        if (takeaways.length === 0) fail(`${label}.takeaways is required for summary layout`);
+        return {
+          ...base,
+          takeaway: slideTakeaway,
+          takeaways,
+          highlight
+        };
+      }
+      case 'sources': {
+        const rawSources = [rawSlide.sources, rawSlide.items, rawSlide.bullets]
+          .find((list) => Array.isArray(list) && list.length > 0);
+        const sources = Array.isArray(rawSources) ? rawSources.slice(0, MAX_SOURCES).map((item) => {
+          if (typeof item === 'string') return { label: cleanText(item, 140), ref: '', note: '' };
+          if (!plainObject(item)) return null;
+          const labelText = cleanText(item.label ?? item.title ?? item.name ?? item.heading, 140);
+          const refText = cleanText(item.ref ?? item.path ?? item.url, 260);
+          const noteText = cleanText(item.note ?? item.description ?? item.detail ?? item.body, 160);
+          if (!labelText && !refText) return null;
+          return { label: labelText || refText, ref: refText, note: noteText };
+        }).filter(Boolean) : [];
+        if (sources.length === 0) fail(`${label}.sources is required for sources layout`);
+        return { ...base, sources };
+      }
+      case 'bullets':
+      default: {
+        let bullets = firstNonEmptyStringList([rawSlide.bullets, rawSlide.items, rawSlide.insights, rawSlide.takeaways], 8, 240);
+        const body = cleanText(rawSlide.body ?? rawSlide.summary ?? rawSlide.lead, 500);
+        let slideTakeaway = base.takeaway;
+        if (bullets.length === 0 && !body && slideTakeaway) {
+          bullets = splitInlineTextItems(slideTakeaway, 8, 240);
+          slideTakeaway = '';
+        }
+        if (bullets.length === 0 && !body) fail(`${label}.bullets or body is required`);
+        const callout = plainObject(rawSlide.callout)
+          ? { title: cleanText(rawSlide.callout.title, 80), body: cleanText(rawSlide.callout.body ?? rawSlide.callout.text ?? rawSlide.callout.detail, 280) }
+          : (cleanText(rawSlide.callout, 280) ? { title: 'Key Takeaway', body: cleanText(rawSlide.callout, 280) } : null);
+        return { ...base, takeaway: slideTakeaway, bullets, body, callout };
+      }
+    }
+  });
+
+  return {
+    title,
+    subtitle: cleanText(rawDeck.subtitle, 240),
+    author: cleanText(rawDeck.author, 100),
+    date: cleanText(rawDeck.date, 60),
+    footer: cleanText(rawDeck.footer, 120) || title,
+    themeId: theme.id,
+    theme,
+    style,
+    slides
+  };
+}
+
+const sourceLinesOf = (sources) => sources.map((src) => {
+  const parts = [src.label, src.ref && src.ref !== src.label ? src.ref : '', src.note].filter(Boolean);
+  return parts.join(' — ');
+});
+
+const sourcesLayoutSpec = (count) => {
+  if (count <= 8) {
+    return { columns: 1, pptxPt: 12.5, lineHeight: 1.38, itemGapPx: 7, paraSpaceAfter: 6 };
+  }
+  if (count <= 16) {
+    return { columns: 2, pptxPt: 10.5, lineHeight: 1.32, itemGapPx: 4, paraSpaceAfter: 4 };
+  }
+  return { columns: 2, pptxPt: 9.5, lineHeight: 1.26, itemGapPx: 3, paraSpaceAfter: 3 };
+};
+
+// ---------- Static Layout & Hygiene Audit ----------
+
+const estimateWrappedLines = (text, boxWidthIn, fontSizePt) => {
+  const usableWidthPt = Math.max(40, (boxWidthIn - 0.25) * 72);
+  const charsPerLine = Math.max(8, Math.floor(usableWidthPt / (fontSizePt * 1.05)));
+  return Math.max(1, Math.ceil(visualUnits(text) / charsPerLine));
+};
+
+const estimateBulletsHeightIn = (bullets, boxWidthIn, fontSizePt, lineSpacing = 1.38, itemGapIn = 0.14) => {
+  let height = 0;
+  for (const item of bullets) {
+    const lines = estimateWrappedLines(item, boxWidthIn, fontSizePt);
+    height += (lines * fontSizePt * lineSpacing) / 72 + itemGapIn;
+  }
+  return height;
+};
+
+export function auditDeckSpec(rawDeck) {
+  const deck = rawDeck?.theme && rawDeck?.style && Array.isArray(rawDeck?.slides) && rawDeck.slides[0]?.index
+    ? rawDeck
+    : normalizeDeckSpec(rawDeck);
+  const warnings = [];
+  const addWarning = (slide, code, message) => warnings.push({ slide, code, message });
+  const isCompact = deck.style?.density === 'compact';
+  const isExecutive = deck.style?.headerStyle === 'executive';
+  const titleLimit = isExecutive || isCompact ? 34 : 24;
+  const maxBulletsSoft = isCompact ? 7 : 6;
+  const bodyScale = isCompact ? 0.9 : 1;
+
+  let streakLayout = null;
+  let streakCount = 0;
+
+  for (const slide of deck.slides) {
+    if (visualUnits(slide.title) > (slide.layout === 'cover' ? 32 : titleLimit)) {
+      addWarning(slide.index, 'TITLE_TOO_LONG', `Slide ${slide.index} title may wrap or feel dense (${slide.title.length} chars).`);
+    }
+    if (slide.layout !== 'cover' && slide.layout !== 'agenda' && slide.layout !== 'sources') {
+      if (slide.layout === streakLayout) {
+        streakCount += 1;
+        if (streakCount >= 3) {
+          addWarning(slide.index, 'REPETITIVE_LAYOUT', `3+ consecutive slides use "${slide.layout}" layout; vary layout for readability.`);
+        }
+      } else {
+        streakLayout = slide.layout;
+        streakCount = 1;
+      }
+    }
+
+    const takeawayReserve = slide.takeaway ? 0.68 : 0;
+    if (slide.layout === 'bullets') {
+      if (slide.bullets.length > maxBulletsSoft) {
+        addWarning(slide.index, 'TOO_MANY_BULLETS', `Slide ${slide.index} has ${slide.bullets.length} bullets (recommended <= ${maxBulletsSoft - 1}).`);
+      }
+      const boxW = slide.callout ? 7.6 : 11.7;
+      const estimated = estimateBulletsHeightIn(slide.bullets, boxW, 15 * bodyScale);
+      const maxH = 4.9 - takeawayReserve;
+      if (estimated > maxH) {
+        addWarning(slide.index, 'ESTIMATED_OVERFLOW', `Slide ${slide.index} bullets likely overflow content area (est. ${estimated.toFixed(1)}in > ${maxH.toFixed(1)}in).`);
+      }
+    } else if (slide.layout === 'two-column') {
+      for (const [side, col] of [['left', slide.left], ['right', slide.right]]) {
+        if (col.bullets.length > maxBulletsSoft) {
+          addWarning(slide.index, 'TOO_MANY_BULLETS', `Slide ${slide.index} ${side} column has ${col.bullets.length} bullets (recommended <= ${maxBulletsSoft - 1}).`);
+        }
+        const items = col.bullets.length ? col.bullets : (col.body ? [col.body] : []);
+        const estimated = estimateBulletsHeightIn(items, 5.4, 14 * bodyScale);
+        const maxH = 4.1 - takeawayReserve;
+        if (estimated > maxH) {
+          addWarning(slide.index, 'ESTIMATED_OVERFLOW', `Slide ${slide.index} ${side} column may overflow (est. ${estimated.toFixed(1)}in > ${maxH.toFixed(1)}in).`);
+        }
+      }
+    } else if (slide.layout === 'cards') {
+      const boxW = slide.cards.length <= 3 ? 3.5 : 5.5;
+      const maxH = (slide.cards.length <= 3 ? 3.4 : 1.75) - (takeawayReserve / (slide.cards.length === 4 ? 2 : 1));
+      slide.cards.forEach((card, i) => {
+        const items = [...(card.body ? [card.body] : []), ...card.bullets];
+        const estimated = estimateBulletsHeightIn(items, boxW, 13.5 * bodyScale, 1.35, 0.08);
+        if (estimated > maxH) {
+          addWarning(slide.index, 'ESTIMATED_OVERFLOW', `Slide ${slide.index} card #${i + 1} may overflow (est. ${estimated.toFixed(1)}in > ${maxH.toFixed(1)}in).`);
+        }
+      });
+    } else if (slide.layout === 'table' && slide.rows.length > (isCompact ? 10 : 8)) {
+      addWarning(slide.index, 'TABLE_DENSE', `Slide ${slide.index} table has ${slide.rows.length} rows; consider splitting for legibility.`);
+    } else if (slide.layout === 'architecture') {
+      const validIds = new Set();
+      slide.layers.forEach((layer) => {
+        if (layer.id) validIds.add(layer.id);
+        layer.nodes.forEach((node) => { if (node.id) validIds.add(node.id); });
+      });
+      if (slide.sidebar) {
+        if (slide.sidebar.id) validIds.add(slide.sidebar.id);
+        slide.sidebar.items.forEach((item) => { if (item.id) validIds.add(item.id); });
+      }
+      for (const edge of slide.edges) {
+        if (!validIds.has(edge.from) || !validIds.has(edge.to)) {
+          addWarning(slide.index, 'DANGLING_EDGE', `Slide ${slide.index} architecture edge "${edge.from} -> ${edge.to}" references an unknown id.`);
+        }
+      }
+    } else if (slide.layout === 'flowchart') {
+      const nodeIds = new Set(slide.nodes.map((n) => n.id));
+      for (const edge of slide.edges) {
+        if (!nodeIds.has(edge.from) || !nodeIds.has(edge.to)) {
+          addWarning(slide.index, 'DANGLING_EDGE', `Slide ${slide.index} flowchart edge "${edge.from} -> ${edge.to}" references an unknown node id.`);
+        }
+      }
+      for (const node of slide.nodes) {
+        if (node.kind === 'decision' && visualUnits(node.label) > 16) {
+          addWarning(slide.index, 'DIAGRAM_LABEL_DENSE', `Slide ${slide.index} decision node "${node.id}" label is long (${node.label.length} chars); keep diamond labels concise.`);
+        }
+      }
+      if (slide.direction === 'TB' && slide.nodes.length >= 8) {
+        addWarning(slide.index, 'FLOWCHART_TB_DENSE', `Slide ${slide.index} uses TB direction with ${slide.nodes.length} nodes; prefer direction="LR" on 16:9 widescreen to avoid flattened decision diamonds.`);
+      }
+    } else if (slide.layout === 'sequence') {
+      const actorIds = new Set(slide.actors.map((a) => a.id));
+      for (const msg of slide.messages) {
+        if (!actorIds.has(msg.from) || !actorIds.has(msg.to)) {
+          addWarning(slide.index, 'DANGLING_EDGE', `Slide ${slide.index} sequence message "${msg.from} -> ${msg.to}" references an unknown actor id.`);
+        }
+      }
+    } else if (slide.layout === 'sources') {
+      const lines = sourceLinesOf(slide.sources);
+      const spec = sourcesLayoutSpec(lines.length);
+      const maxH = 4.9 - takeawayReserve;
+      const itemGapIn = spec.itemGapPx / 96;
+      const columns = spec.columns === 2
+        ? [lines.slice(0, Math.ceil(lines.length / 2)), lines.slice(Math.ceil(lines.length / 2))]
+        : [lines];
+      const colW = spec.columns === 2 ? 5.52 : 11.3;
+      const estimated = Math.max(
+        ...columns.map((colLines) => estimateBulletsHeightIn(colLines, colW, spec.pptxPt * bodyScale, spec.lineHeight, itemGapIn))
+      );
+      if (estimated > maxH) {
+        addWarning(slide.index, 'ESTIMATED_OVERFLOW', `Slide ${slide.index} sources may overflow content area (est. ${estimated.toFixed(1)}in > ${maxH.toFixed(1)}in); tighten notes or split across two sources slides.`);
+      }
+    }
+  }
+
+  const visualDiagramCount = deck.slides.filter((s) => VISUAL_DIAGRAM_LAYOUTS.has(s.layout)).length;
+  if (deck.slides.length >= 5 && visualDiagramCount === 0) {
+    addWarning(0, 'LOW_VISUAL_DIVERSITY', `Deck has ${deck.slides.length} slides with no visual diagram or chart slides; add architecture, flowchart, sequence, diagram, or chart slides instead of pure text.`);
+  }
+
+  return {
+    ok: warnings.filter((w) => w.code === 'ESTIMATED_OVERFLOW').length === 0,
+    slideCount: deck.slides.length,
+    visualDiagramCount,
+    theme: deck.themeId,
+    style: deck.style,
+    layouts: deck.slides.map((s) => s.layout),
+    warningCount: warnings.length,
+    warnings
+  };
+}
+
+// ---------- PPTX Compiler (pptxgenjs) ----------
+
+const fontCjkOf = (theme) => theme?.fontCjk || FONT_SANS_CJK;
+const fontLatinOf = (theme) => theme?.fontLatin || FONT_SANS_LATIN;
+const fontCssOf = (theme) => {
+  const names = [fontCjkOf(theme), fontLatinOf(theme)]
+    .filter(Boolean)
+    .map((n) => `"${n.replaceAll('"', '')}"`);
+  return [...new Set(names), 'system-ui', '-apple-system', 'sans-serif'].join(', ');
+};
+
+const cardShapeSpec = (style, defaultRadius = 0.08) => {
+  const corner = style?.cornerStyle || 'rounded';
+  if (corner === 'sharp') return { shape: 'rect', extra: {} };
+  if (corner === 'subtle') return { shape: 'roundRect', extra: { rectRadius: Math.min(defaultRadius, 0.03) } };
+  return { shape: 'roundRect', extra: { rectRadius: defaultRadius } };
+};
+
+const cornerRadiusPx = (style) => {
+  const corner = style?.cornerStyle || 'rounded';
+  if (corner === 'sharp') return 0;
+  if (corner === 'subtle') return 3;
+  return 8;
+};
+
+const onColorFor = (bgHex) => (contrastRatio('FFFFFF', bgHex) >= contrastRatio('0B1120', bgHex) ? 'FFFFFF' : '0B1120');
+
+const coverPaletteOf = (theme) => ({
+  bg: theme.coverBg || theme.bg,
+  surface: theme.coverSurface || theme.surface,
+  border: theme.coverBorder || theme.border,
+  title: theme.coverTitle || theme.title,
+  body: theme.coverBody || theme.body,
+  muted: theme.coverMuted || theme.muted,
+  accent: theme.coverAccent || theme.accent
+});
+
+const headerTopYFor = (slide, style) => {
+  if (style?.headerStyle === 'band') return slide.subtitle ? 1.66 : 1.40;
+  if (style?.headerStyle === 'executive') return slide.subtitle ? 1.62 : 1.38;
+  return slide.subtitle ? 1.72 : 1.48;
+};
+
+const contentBottomYFor = (slide) => (slide.takeaway ? 6.12 : 6.82);
+
+const addSlideChrome = (slideObj, slide, deck) => {
+  const { theme, style } = deck;
+  const cjk = fontCjkOf(theme);
+  const latin = fontLatinOf(theme);
+  const headerStyle = style?.headerStyle || 'bar';
+  const coverPal = coverPaletteOf(theme);
+
+  slideObj.background = { color: slide.layout === 'cover' ? coverPal.bg : theme.bg };
+
+  if (slide.layout === 'cover') {
+    if (style?.coverStyle !== 'minimal' && style?.coverStyle !== 'executive') {
+      slideObj.addShape('rect', {
+        x: 0, y: 0, w: SLIDE_WIDTH_IN, h: 0.07,
+        fill: { color: coverPal.accent }, line: { type: 'none' }
+      });
+    }
+  } else if (headerStyle === 'band') {
+    const bandBg = theme.coverBg || theme.accent;
+    const bandFg = onColorFor(bandBg);
+    const bandSub = bandFg === 'FFFFFF' ? 'E5E7EB' : '374151';
+    const bandH = slide.subtitle ? 1.46 : 1.18;
+    slideObj.addShape('rect', { x: 0, y: 0, w: SLIDE_WIDTH_IN, h: bandH, fill: { color: bandBg }, line: { type: 'none' } });
+    slideObj.addShape('rect', { x: 0, y: bandH, w: SLIDE_WIDTH_IN, h: 0.05, fill: { color: theme.accent }, line: { type: 'none' } });
+    if (slide.kicker) {
+      slideObj.addText(slide.kicker.toUpperCase(), {
+        x: 0.72, y: 0.16, w: 9.0, h: 0.24,
+        fontFace: latin, fontSize: 9.5, bold: true, color: bandFg === 'FFFFFF' ? theme.coverAccent || 'F8FAFC' : theme.accent, margin: 0
+      });
+    }
+    slideObj.addText(slide.title, {
+      x: 0.72, y: slide.kicker ? 0.38 : 0.22, w: 11.8, h: 0.56,
+      fontFace: cjk, fontSize: style?.density === 'compact' ? 21 : 23, bold: true, color: bandFg, margin: 0, valign: 'middle'
+    });
+    if (slide.subtitle) {
+      slideObj.addText(slide.subtitle, {
+        x: 0.72, y: slide.kicker ? 0.96 : 0.82, w: 11.8, h: 0.34,
+        fontFace: cjk, fontSize: 12, color: bandSub, margin: 0
+      });
+    }
+  } else if (headerStyle === 'executive') {
+    // Authentic Huawei Corporate Header: clean canvas, subtle red anchor dot + muted section breadcrumb,
+    // crisp left-aligned Action Title, and a surgical two-tone hairline divider (short brand red + cool gray).
+    const headerY = 0.28;
+    if (slide.kicker) {
+      slideObj.addShape('rect', {
+        x: 0.72, y: headerY + 0.08, w: 0.08, h: 0.08,
+        fill: { color: theme.accent }, line: { type: 'none' }
+      });
+      slideObj.addText(slide.kicker, {
+        x: 0.88, y: headerY, w: 9.5, h: 0.24,
+        fontFace: cjk, fontSize: 9.5, bold: true, color: theme.muted, margin: 0, valign: 'middle'
+      });
+    }
+    slideObj.addText(slide.title, {
+      x: 0.72, y: slide.kicker ? headerY + 0.26 : 0.34, w: 11.88, h: 0.54,
+      fontFace: cjk, fontSize: style?.density === 'compact' ? 20.5 : 22, bold: true, color: theme.title, margin: 0, valign: 'middle'
+    });
+    if (slide.subtitle) {
+      slideObj.addText(slide.subtitle, {
+        x: 0.72, y: slide.kicker ? headerY + 0.80 : 0.90, w: 11.88, h: 0.30,
+        fontFace: cjk, fontSize: 11.5, color: theme.muted, margin: 0, valign: 'middle'
+      });
+    }
+    const ruleY = slide.subtitle ? 1.44 : 1.18;
+    slideObj.addShape('rect', {
+      x: 0.72, y: ruleY, w: SLIDE_WIDTH_IN - 1.44, h: 0.014,
+      fill: { color: theme.border }, line: { type: 'none' }
+    });
+    slideObj.addShape('rect', {
+      x: 0.72, y: ruleY - 0.007, w: 0.90, h: 0.028,
+      fill: { color: theme.accent }, line: { type: 'none' }
+    });
+  } else {
+    if (headerStyle !== 'minimal') {
+      slideObj.addShape('rect', {
+        x: 0, y: 0, w: SLIDE_WIDTH_IN, h: 0.07,
+        fill: { color: theme.accent }, line: { type: 'none' }
+      });
+    }
+    const headerY = 0.34;
+    if (slide.kicker) {
+      slideObj.addText(slide.kicker.toUpperCase(), {
+        x: 0.72, y: headerY, w: 9.0, h: 0.26,
+        fontFace: latin, fontSize: 10, bold: true, color: theme.accent, margin: 0
+      });
+    }
+    slideObj.addText(slide.title, {
+      x: 0.72, y: slide.kicker ? headerY + 0.24 : headerY, w: 11.4, h: 0.56,
+      fontFace: cjk, fontSize: style?.density === 'compact' ? 21 : 23, bold: true, color: theme.title, margin: 0, valign: 'middle'
+    });
+    if (slide.subtitle) {
+      slideObj.addText(slide.subtitle, {
+        x: 0.72, y: slide.kicker ? headerY + 0.80 : headerY + 0.58, w: 11.4, h: 0.34,
+        fontFace: cjk, fontSize: 12.5, color: theme.muted, margin: 0
+      });
+    }
+    const ruleY = slide.subtitle ? 1.50 : 1.24;
+    slideObj.addShape('rect', {
+      x: 0.72, y: ruleY, w: SLIDE_WIDTH_IN - 1.44, h: 0.015,
+      fill: { color: theme.border }, line: { type: 'none' }
+    });
+  }
+
+  if (slide.layout !== 'cover') {
+    if (style?.footerRule) {
+      slideObj.addShape('rect', {
+        x: 0.72, y: 6.96, w: SLIDE_WIDTH_IN - 1.44, h: 0.010,
+        fill: { color: theme.border }, line: { type: 'none' }
+      });
+    }
+    slideObj.addText(slide.footer || deck.footer, {
+      x: 0.72, y: 7.04, w: 9.5, h: 0.28,
+      fontFace: cjk, fontSize: 9, color: theme.muted, margin: 0
+    });
+    if (style?.showPageNumber !== false) {
+      slideObj.addText(`${slide.index} / ${deck.slides.length}`, {
+        x: 11.4, y: 7.04, w: 1.2, h: 0.28,
+        fontFace: latin, fontSize: 9.5, bold: true, color: theme.muted, align: 'right', margin: 0
+      });
+    }
+  }
+  if (slide.notes) {
+    slideObj.addNotes(slide.notes);
+  }
+};
+
+const addCardPanel = (slideObj, theme, { x, y, w, h, accentTop = false, accentLeft = false, accentColor, fill, style }) => {
+  const cardStyle = style?.cardStyle || 'outlined';
+  const isExec = style?.headerStyle === 'executive';
+  const boxSpec = cardShapeSpec(style, 0.08);
+  const borderLine = cardStyle === 'flat' ? { type: 'none' } : { color: theme.border, width: isExec ? 0.75 : 1 };
+  const panelFill = fill || (cardStyle === 'filled' ? theme.surfaceAlt : theme.surface);
+  slideObj.addShape(boxSpec.shape, {
+    x, y, w, h, ...boxSpec.extra,
+    fill: { color: panelFill },
+    line: borderLine
+  });
+  // In executive corporate style with outlined cards, avoid screaming red stripes on every single card;
+  // use a refined subtle slate top rule when accentTop is requested, reserving brand red for focal badges/KPIs.
+  const useTop = cardStyle === 'top-accent' || (accentTop && !isExec);
+  const useSubtleExecTop = isExec && cardStyle === 'outlined' && accentTop;
+  const useLeft = cardStyle === 'left-accent' || (accentLeft && (!isExec || cardStyle !== 'outlined'));
+  const inset = boxSpec.shape === 'rect' ? 0 : 0.02;
+  const stripeColor = accentColor || theme.accent;
+  if (useTop) {
+    slideObj.addShape('rect', { x: x + inset, y, w: w - inset * 2, h: 0.055, fill: { color: stripeColor }, line: { type: 'none' } });
+  } else if (useSubtleExecTop) {
+    slideObj.addShape('rect', {
+      x: x + inset, y, w: w - inset * 2, h: 0.032,
+      fill: { color: accentColor || theme.accentSecondary }, line: { type: 'none' }
+    });
+  }
+  if (useLeft) {
+    slideObj.addShape('rect', { x, y: y + (boxSpec.shape === 'rect' ? 0 : 0.06), w: 0.055, h: h - (boxSpec.shape === 'rect' ? 0 : 0.12), fill: { color: stripeColor }, line: { type: 'none' } });
+  }
+};
+
+const addTakeawayBar = (slideObj, slide, deck) => {
+  if (!slide.takeaway || slide.layout === 'cover') return;
+  const { theme, style } = deck;
+  const cjk = fontCjkOf(theme);
+  const isExec = style?.headerStyle === 'executive';
+  const boxSpec = cardShapeSpec(style, 0.05);
+  const y = 6.26;
+  const h = 0.56;
+  slideObj.addShape(boxSpec.shape, {
+    x: 0.72, y, w: 11.88, h, ...boxSpec.extra,
+    fill: { color: isExec ? theme.surfaceAlt : theme.accentSoft },
+    line: { color: isExec ? theme.border : theme.accent, width: 0.75 }
+  });
+  slideObj.addShape('rect', {
+    x: 0.72, y, w: isExec ? 0.06 : 0.10, h,
+    fill: { color: theme.accent }, line: { type: 'none' }
+  });
+  slideObj.addText(slide.takeaway, {
+    x: 0.96, y: y + 0.05, w: 11.48, h: h - 0.10,
+    fontFace: cjk, fontSize: 11.5, bold: true, color: theme.title, valign: 'middle', margin: 0
+  });
+};
+
+const bulletRuns = (items, color, fontSize = 14.5, theme = undefined, paraSpaceAfter = 7) => items.map((text, idx) => ({
+  text,
+  options: {
+    bullet: { code: '2022', indent: 14 },
+    color,
+    fontFace: fontCjkOf(theme),
+    fontSize,
+    breakLine: idx < items.length - 1,
+    paraSpaceAfter
+  }
+}));
+
+const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {}) => {
+  const { theme, style } = deck;
+  const cjk = fontCjkOf(theme);
+  const latin = fontLatinOf(theme);
+  const scale = style?.density === 'compact' ? 0.91 : (style?.density === 'airy' ? 1.04 : 1);
+  const pt = (size) => Math.round(size * scale * 10) / 10;
+  addSlideChrome(slideObj, slide, deck);
+  const topY = headerTopYFor(slide, style);
+  const contentBottomY = contentBottomYFor(slide);
+  const contentH = contentBottomY - topY;
+  const panel = (opts) => addCardPanel(slideObj, theme, { ...opts, style });
+
+  switch (slide.layout) {
+    case 'cover': {
+      const cp = coverPaletteOf(theme);
+      const coverStyle = style?.coverStyle || 'split';
+      const boxSpec = cardShapeSpec(style, 0.10);
+      const coverIsDark = isDarkColor(cp.bg);
+      if (coverStyle === 'band') {
+        slideObj.addShape('rect', {
+          x: 0, y: 1.55, w: SLIDE_WIDTH_IN, h: 3.35,
+          fill: { color: cp.surface }, line: { type: 'none' }
+        });
+        slideObj.addShape('rect', {
+          x: 0, y: 1.55, w: 0.22, h: 3.35,
+          fill: { color: cp.accent }, line: { type: 'none' }
+        });
+      } else if (coverStyle === 'executive') {
+        // Authentic Huawei Corporate Cover: clean full canvas, architectural cool-gray/slate right geometry,
+        // restrained precision Huawei Red accents, zero heavy black/red gamer bars.
+        const layerFill = mixHex(cp.surface, cp.border, coverIsDark ? 0.35 : 0.45);
+        const softGrid = mixHex(cp.surface, cp.border, coverIsDark ? 0.22 : 0.25);
+        slideObj.addShape('rect', {
+          x: 9.75, y: 0, w: SLIDE_WIDTH_IN - 9.75, h: SLIDE_HEIGHT_IN,
+          fill: { color: cp.surface }, line: { type: 'none' }
+        });
+        slideObj.addShape('rect', {
+          x: 9.75, y: 0, w: 0.015, h: SLIDE_HEIGHT_IN,
+          fill: { color: cp.border }, line: { type: 'none' }
+        });
+        // Stepped architectural geometric planes on right panel
+        slideObj.addShape('rect', {
+          x: 10.42, y: 0.85, w: SLIDE_WIDTH_IN - 10.42, h: 4.55,
+          fill: { color: layerFill }, line: { type: 'none' }
+        });
+        slideObj.addShape('rect', {
+          x: 11.15, y: 1.55, w: SLIDE_WIDTH_IN - 11.15, h: 3.15,
+          fill: { color: softGrid }, line: { color: cp.border, width: 0.75 }
+        });
+        // Precision Huawei Red signature accent ribbon on right geometric plane
+        slideObj.addShape('rect', {
+          x: 10.42, y: 5.40, w: 1.48, h: 0.055,
+          fill: { color: cp.accent }, line: { type: 'none' }
+        });
+        slideObj.addShape('rect', {
+          x: 11.98, y: 5.415, w: 1.353, h: 0.025,
+          fill: { color: cp.border }, line: { type: 'none' }
+        });
+        // Subtle bottom hairline rule in main content zone
+        slideObj.addShape('rect', {
+          x: 0.88, y: 5.26, w: 8.15, h: 0.012,
+          fill: { color: cp.border }, line: { type: 'none' }
+        });
+      } else if (coverStyle === 'minimal') {
+        slideObj.addShape('rect', {
+          x: 1.15, y: 4.95, w: 2.4, h: 0.08,
+          fill: { color: cp.accent }, line: { type: 'none' }
+        });
+      } else {
+        slideObj.addShape('rect', { x: 0.78, y: 1.55, w: 0.10, h: 3.6, fill: { color: cp.accent }, line: { type: 'none' } });
+        slideObj.addShape(boxSpec.shape, {
+          x: 9.85, y: 0.9, w: 2.8, h: 5.7, ...boxSpec.extra,
+          fill: { color: cp.surface }, line: { color: cp.border, width: 1 }
+        });
+        slideObj.addShape(boxSpec.shape, {
+          x: 10.2, y: 1.45, w: 2.1, h: 0.14, ...boxSpec.extra,
+          fill: { color: cp.accent }, line: { type: 'none' }
+        });
+        slideObj.addShape(boxSpec.shape, {
+          x: 10.2, y: 1.85, w: 1.5, h: 0.10, ...boxSpec.extra,
+          fill: { color: theme.accentSecondary }, line: { type: 'none' }
+        });
+      }
+
+      const isExecCover = coverStyle === 'executive';
+      const contentX = isExecCover ? 0.88 : 1.15;
+      const contentW = isExecCover ? 8.35 : 8.6;
+      if (slide.kicker) {
+        if (isExecCover) {
+          slideObj.addShape('rect', {
+            x: contentX, y: 1.44, w: 0.28, h: 0.045,
+            fill: { color: cp.accent }, line: { type: 'none' }
+          });
+          slideObj.addText(slide.kicker, {
+            x: contentX + 0.40, y: 1.32, w: contentW - 0.40, h: 0.28,
+            fontFace: cjk, fontSize: 11, bold: true, color: coverIsDark ? cp.body : cp.muted, margin: 0, valign: 'middle'
+          });
+        } else {
+          slideObj.addText(slide.kicker.toUpperCase(), {
+            x: contentX, y: 1.56, w: contentW, h: 0.36,
+            fontFace: latin, fontSize: 12, bold: true, color: cp.accent, margin: 0
+          });
+        }
+      }
+      slideObj.addText(slide.title, {
+        x: contentX, y: isExecCover ? 1.86 : 2.04, w: isExecCover ? 8.35 : 8.8, h: isExecCover ? 1.45 : 1.65,
+        fontFace: cjk, fontSize: isExecCover ? 35 : 34, bold: true, color: cp.title, margin: 0, valign: 'top'
+      });
+      if (isExecCover) {
+        // Signature short Huawei Red rule separating title and subtitle
+        slideObj.addShape('rect', {
+          x: contentX, y: 3.38, w: 0.82, h: 0.048,
+          fill: { color: cp.accent }, line: { type: 'none' }
+        });
+      }
+      if (slide.subtitle) {
+        slideObj.addText(slide.subtitle, {
+          x: contentX, y: isExecCover ? 3.66 : 3.82, w: contentW, h: 1.08,
+          fontFace: cjk, fontSize: isExecCover ? 15.5 : 16.5, color: cp.body, margin: 0, valign: 'top'
+        });
+      }
+      const metaParts = [slide.author, slide.date].filter(Boolean);
+      if (metaParts.length > 0) {
+        slideObj.addText(metaParts.join('  ·  '), {
+          x: contentX, y: isExecCover ? 5.44 : 5.55, w: 8.2, h: 0.34,
+          fontFace: cjk, fontSize: isExecCover ? 11.5 : 12.5, color: cp.muted, margin: 0
+        });
+      }
+      if (slide.tags?.length) {
+        let tagX = contentX;
+        const tagSpec = cardShapeSpec(style, 0.14);
+        const tagFill = isExecCover
+          ? (coverIsDark ? '2A2F3A' : 'F3F5F8')
+          : (coverIsDark ? mixHex(cp.bg, cp.accent, 0.22) : theme.accentSoft);
+        const tagBorder = isExecCover ? cp.border : cp.accent;
+        const tagText = isExecCover
+          ? (coverIsDark ? 'E5E7EB' : '333945')
+          : (coverIsDark && contrastRatio(cp.accent, tagFill) < 4.5 ? 'FFFFFF' : cp.accent);
+        const tagY = isExecCover ? 5.96 : 6.12;
+        for (const tag of slide.tags.slice(0, 4)) {
+          const tagW = Math.min(2.2, Math.max(1.15, visualUnits(tag) * 0.16 + 0.45));
+          slideObj.addShape(tagSpec.shape, {
+            x: tagX, y: tagY, w: tagW, h: 0.36, ...tagSpec.extra,
+            fill: { color: tagFill }, line: { color: tagBorder, width: 0.75 }
+          });
+          slideObj.addText(tag, {
+            x: tagX, y: tagY, w: tagW, h: 0.36,
+            fontFace: cjk, fontSize: 10, bold: !isExecCover, color: tagText, align: 'center', valign: 'middle', margin: 0
+          });
+          tagX += tagW + 0.14;
+          if (tagX > 9.1) break;
+        }
+      }
+      break;
+    }
+
+    case 'agenda': {
+      const twoCol = slide.items.length > 4;
+      const cols = twoCol ? 2 : 1;
+      const rows = Math.ceil(slide.items.length / cols);
+      const colW = twoCol ? 5.75 : 11.85;
+      const gapX = 0.35;
+      const gapY = 0.22;
+      const cardH = Math.min(1.26, (contentH - gapY * (rows - 1)) / rows);
+      const isExec = style?.headerStyle === 'executive';
+      slide.items.forEach((item, idx) => {
+        const col = twoCol ? idx % 2 : 0;
+        const row = twoCol ? Math.floor(idx / 2) : idx;
+        const x = 0.72 + col * (colW + gapX);
+        const y = topY + row * (cardH + gapY);
+        panel({ x, y, w: colW, h: cardH, accentLeft: !isExec });
+        slideObj.addText(item.number, {
+          x: x + 0.22, y: y + 0.14, w: 0.66, h: cardH - 0.28,
+          fontFace: latin, fontSize: isExec ? 22 : 20, bold: true, color: theme.accent, valign: 'middle', align: 'center', margin: 0
+        });
+        if (isExec) {
+          slideObj.addShape('rect', {
+            x: x + 0.96, y: y + 0.22, w: 0.012, h: cardH - 0.44,
+            fill: { color: theme.border }, line: { type: 'none' }
+          });
+        }
+        const textX = isExec ? x + 1.14 : x + 1.0;
+        const textW = isExec ? colW - 1.36 : colW - 1.24;
+        slideObj.addText(item.title, {
+          x: textX, y: y + 0.16, w: textW, h: item.detail ? 0.38 : cardH - 0.32,
+          fontFace: cjk, fontSize: pt(15.5), bold: true, color: theme.title, valign: 'middle', margin: 0
+        });
+        if (item.detail) {
+          slideObj.addText(item.detail, {
+            x: textX, y: y + 0.56, w: textW, h: cardH - 0.68,
+            fontFace: cjk, fontSize: pt(12), color: theme.muted, valign: 'top', margin: 0
+          });
+        }
+      });
+      break;
+    }
+
+    case 'metrics': {
+      let cursorY = topY;
+      if (slide.lead) {
+        slideObj.addText(slide.lead, {
+          x: 0.72, y: cursorY, w: 11.88, h: 0.52,
+          fontFace: cjk, fontSize: pt(14.5), color: theme.body, margin: 0
+        });
+        cursorY += 0.64;
+      }
+      const count = slide.metrics.length;
+      const gap = 0.26;
+      const cardW = (11.88 - gap * (count - 1)) / count;
+      const availH = contentBottomY - cursorY;
+      const cardH = slide.bullets.length ? Math.min(2.25, availH * 0.52) : Math.min(2.95, availH);
+      slide.metrics.forEach((metric, idx) => {
+        const x = 0.72 + idx * (cardW + gap);
+        panel({ x, y: cursorY, w: cardW, h: cardH, accentTop: true, ...(metric.emphasis ? { accentColor: theme.accent } : {}) });
+        slideObj.addText(metric.value, {
+          x: x + 0.22, y: cursorY + 0.24, w: cardW - 0.44, h: 0.74,
+          fontFace: latin, fontSize: 28, bold: true, color: theme.accent, margin: 0, valign: 'middle'
+        });
+        slideObj.addText(metric.label, {
+          x: x + 0.22, y: cursorY + 1.04, w: cardW - 0.44, h: 0.38,
+          fontFace: cjk, fontSize: pt(14), bold: true, color: theme.title, margin: 0
+        });
+        if (metric.detail) {
+          slideObj.addText(metric.detail, {
+            x: x + 0.22, y: cursorY + 1.46, w: cardW - 0.44, h: Math.max(0.4, cardH - 1.62),
+            fontFace: cjk, fontSize: pt(11.5), color: theme.muted, margin: 0, valign: 'top'
+          });
+        }
+      });
+      if (slide.bullets.length) {
+        const bulletY = cursorY + cardH + 0.28;
+        const bulletH = Math.max(0.8, contentBottomY - 0.04 - bulletY);
+        panel({ x: 0.72, y: bulletY, w: 11.88, h: bulletH, fill: theme.surfaceAlt });
+        slideObj.addText(bulletRuns(slide.bullets, theme.body, pt(13.5), theme), {
+          x: 0.98, y: bulletY + 0.16, w: 11.35, h: bulletH - 0.28, valign: 'top', margin: 0
+        });
+      }
+      break;
+    }
+
+    case 'two-column': {
+      const colW = 5.76;
+      const gap = 0.36;
+      [slide.left, slide.right].forEach((col, idx) => {
+        const x = 0.72 + idx * (colW + gap);
+        panel({ x, y: topY, w: colW, h: contentH, accentTop: true, ...(col.emphasis ? { accentColor: theme.accent } : {}) });
+        let innerY = topY + 0.24;
+        if (col.badge) {
+          slideObj.addText(col.badge.toUpperCase(), {
+            x: x + 0.28, y: innerY, w: colW - 0.56, h: 0.26,
+            fontFace: latin, fontSize: 9.5, bold: true, color: idx === 0 ? theme.accent : theme.accentSecondary, margin: 0
+          });
+          innerY += 0.28;
+        }
+        if (col.heading) {
+          slideObj.addText(col.heading, {
+            x: x + 0.28, y: innerY, w: colW - 0.56, h: 0.42,
+            fontFace: cjk, fontSize: pt(17), bold: true, color: theme.title, margin: 0
+          });
+          innerY += 0.54;
+        }
+        const remainingH = topY + contentH - innerY - 0.22;
+        if (col.bullets.length) {
+          slideObj.addText(bulletRuns(col.bullets, theme.body, pt(14), theme), {
+            x: x + 0.28, y: innerY, w: colW - 0.56, h: remainingH, valign: 'top', margin: 0
+          });
+        } else if (col.body) {
+          slideObj.addText(col.body, {
+            x: x + 0.28, y: innerY, w: colW - 0.56, h: remainingH,
+            fontFace: cjk, fontSize: pt(14), color: theme.body, valign: 'top', margin: 0
+          });
+        }
+      });
+      break;
+    }
+
+    case 'cards': {
+      const isGrid2x2 = slide.cards.length === 4;
+      const cols = isGrid2x2 ? 2 : slide.cards.length;
+      const rows = isGrid2x2 ? 2 : 1;
+      const gapX = 0.30;
+      const gapY = 0.28;
+      const cardW = (11.88 - gapX * (cols - 1)) / cols;
+      const cardH = (contentH - gapY * (rows - 1)) / rows;
+      slide.cards.forEach((card, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        const x = 0.72 + col * (cardW + gapX);
+        const y = topY + row * (cardH + gapY);
+        panel({ x, y, w: cardW, h: cardH, accentTop: true, ...(card.emphasis ? { accentColor: theme.accent } : {}) });
+        let innerY = y + 0.22;
+        if (card.badge) {
+          slideObj.addText(card.badge.toUpperCase(), {
+            x: x + 0.24, y: innerY, w: cardW - 0.48, h: 0.24,
+            fontFace: latin, fontSize: 9.5, bold: true, color: theme.accent, margin: 0
+          });
+          innerY += 0.26;
+        }
+        if (card.title) {
+          slideObj.addText(card.title, {
+            x: x + 0.24, y: innerY, w: cardW - 0.48, h: 0.40,
+            fontFace: cjk, fontSize: pt(15.5), bold: true, color: theme.title, margin: 0
+          });
+          innerY += 0.46;
+        }
+        const remH = y + cardH - innerY - 0.18;
+        if (card.bullets.length) {
+          const allRuns = [
+            ...(card.body ? [{ text: card.body, options: { color: theme.body, fontFace: cjk, fontSize: pt(12.5), breakLine: true, paraSpaceAfter: 6 } }] : []),
+            ...bulletRuns(card.bullets, theme.body, pt(12.5), theme)
+          ];
+          slideObj.addText(allRuns, { x: x + 0.24, y: innerY, w: cardW - 0.48, h: remH, valign: 'top', margin: 0 });
+        } else if (card.body) {
+          slideObj.addText(card.body, {
+            x: x + 0.24, y: innerY, w: cardW - 0.48, h: remH,
+            fontFace: cjk, fontSize: pt(13), color: theme.body, valign: 'top', margin: 0
+          });
+        }
+      });
+      break;
+    }
+
+    case 'flow': {
+      const count = slide.steps.length;
+      const arrowW = 0.28;
+      const stepW = (11.88 - arrowW * (count - 1)) / count;
+      const isExec = style?.headerStyle === 'executive';
+      const stepH = slide.callout
+        ? Math.min(3.55, contentH - 1.15)
+        : (isExec ? Math.min(3.65, contentH - 0.30) : contentH - 0.25);
+      const stepY = isExec && !slide.callout ? topY + Math.max(0.08, (contentH - stepH) * 0.35) : topY;
+      slide.steps.forEach((step, idx) => {
+        const x = 0.72 + idx * (stepW + arrowW);
+        panel({ x, y: stepY, w: stepW, h: stepH, accentTop: !isExec });
+        if (isExec) {
+          // Structured stage header strip with crisp Huawei Red index label
+          slideObj.addShape('rect', {
+            x: x + 0.015, y: stepY + 0.015, w: stepW - 0.03, h: 0.50,
+            fill: { color: theme.surfaceAlt }, line: { type: 'none' }
+          });
+          slideObj.addShape('rect', {
+            x: x + 0.015, y: stepY + 0.515, w: stepW - 0.03, h: 0.012,
+            fill: { color: theme.border }, line: { type: 'none' }
+          });
+          slideObj.addShape('rect', {
+            x: x + 0.015, y: stepY, w: stepW - 0.03, h: 0.032,
+            fill: { color: theme.accentSecondary }, line: { type: 'none' }
+          });
+          slideObj.addText(step.label, {
+            x: x + 0.18, y: stepY + 0.08, w: stepW - 0.36, h: 0.36,
+            fontFace: cjk, fontSize: 13.5, bold: true, color: theme.accent, valign: 'middle', margin: 0
+          });
+          slideObj.addText(step.title, {
+            x: x + 0.18, y: stepY + 0.66, w: stepW - 0.36, h: 0.54,
+            fontFace: cjk, fontSize: pt(14.5), bold: true, color: theme.title, margin: 0, valign: 'top'
+          });
+          if (step.detail) {
+            slideObj.addText(step.detail, {
+              x: x + 0.18, y: stepY + 1.24, w: stepW - 0.36, h: stepH - 1.44,
+              fontFace: cjk, fontSize: pt(12), color: theme.body, margin: 0, valign: 'top'
+            });
+          }
+        } else {
+          slideObj.addText(step.label, {
+            x: x + 0.20, y: stepY + 0.22, w: stepW - 0.40, h: 0.36,
+            fontFace: latin, fontSize: 18, bold: true, color: theme.accent, margin: 0
+          });
+          slideObj.addText(step.title, {
+            x: x + 0.20, y: stepY + 0.64, w: stepW - 0.40, h: 0.56,
+            fontFace: cjk, fontSize: pt(14.5), bold: true, color: theme.title, margin: 0, valign: 'top'
+          });
+          if (step.detail) {
+            slideObj.addText(step.detail, {
+              x: x + 0.20, y: stepY + 1.28, w: stepW - 0.40, h: stepH - 1.48,
+              fontFace: cjk, fontSize: pt(12), color: theme.body, margin: 0, valign: 'top'
+            });
+          }
+        }
+        if (idx < count - 1) {
+          slideObj.addText('→', {
+            x: x + stepW, y: stepY + stepH / 2 - 0.24, w: arrowW, h: 0.48,
+            fontFace: latin, fontSize: 15, bold: true, color: isExec ? theme.muted : theme.accent, align: 'center', valign: 'middle', margin: 0
+          });
+        }
+      });
+      if (slide.callout) {
+        const calloutY = stepY + stepH + 0.24;
+        const calloutH = Math.max(0.6, contentBottomY - 0.04 - calloutY);
+        panel({ x: 0.72, y: calloutY, w: 11.88, h: calloutH, accentLeft: true, fill: theme.surfaceAlt });
+        slideObj.addText(slide.callout, {
+          x: 0.98, y: calloutY + 0.12, w: 11.35, h: calloutH - 0.24,
+          fontFace: cjk, fontSize: pt(13.5), color: theme.title, valign: 'middle', margin: 0
+        });
+      }
+      break;
+    }
+
+    case 'architecture': {
+      renderArchitectureToPptx(slideObj, slide, deck, topY, contentH);
+      break;
+    }
+
+    case 'flowchart': {
+      renderFlowchartToPptx(slideObj, slide, deck, topY, contentH);
+      break;
+    }
+
+    case 'sequence': {
+      renderSequenceToPptx(slideObj, slide, deck, topY, contentH);
+      break;
+    }
+
+    case 'diagram': {
+      const hasRight = slide.bullets.length > 0 || Boolean(slide.callout);
+      const diagW = hasRight ? 7.65 : 11.88;
+      const captionH = slide.caption ? 0.34 : 0;
+      const frameH = contentH - captionH;
+      panel({ x: 0.72, y: topY, w: diagW, h: frameH });
+      const raster = rasterizedSvgs?.get(slide.index);
+      if (raster?.dataUri) {
+        slideObj.addImage({
+          data: raster.dataUri,
+          x: 0.88,
+          y: topY + 0.14,
+          w: diagW - 0.32,
+          h: frameH - 0.28,
+          sizing: { type: 'contain', w: diagW - 0.32, h: frameH - 0.28 }
+        });
+      } else {
+        slideObj.addText(slide.caption || 'SVG Diagram (headless browser unavailable for rasterization; view HTML preview)', {
+          x: 1.0, y: topY + 0.3, w: diagW - 0.56, h: frameH - 0.6,
+          fontFace: cjk, fontSize: pt(13), color: theme.muted, align: 'center', valign: 'middle', margin: 0
+        });
+      }
+      if (slide.caption) {
+        slideObj.addText(slide.caption, {
+          x: 0.72, y: topY + frameH + 0.04, w: diagW, h: 0.28,
+          fontFace: cjk, fontSize: 10.5, color: theme.muted, align: 'center', margin: 0
+        });
+      }
+      if (hasRight) {
+        const rightX = 0.72 + diagW + 0.33;
+        const rightW = 11.88 - diagW - 0.33;
+        panel({ x: rightX, y: topY, w: rightW, h: contentH, accentTop: true });
+        if (slide.bullets.length) {
+          slideObj.addText(bulletRuns(slide.bullets, theme.body, pt(13.5), theme), {
+            x: rightX + 0.24, y: topY + 0.26, w: rightW - 0.48, h: slide.callout ? contentH - 1.35 : contentH - 0.48,
+            valign: 'top', margin: 0
+          });
+        }
+        if (slide.callout) {
+          const boxY = topY + contentH - 1.05;
+          const calloutSpec = cardShapeSpec(style, 0.06);
+          slideObj.addShape(calloutSpec.shape, {
+            x: rightX + 0.20, y: boxY, w: rightW - 0.40, h: 0.85, ...calloutSpec.extra,
+            fill: { color: theme.accentSoft }, line: { color: theme.accent, width: 0.75 }
+          });
+          slideObj.addText(slide.callout, {
+            x: rightX + 0.32, y: boxY + 0.08, w: rightW - 0.64, h: 0.69,
+            fontFace: cjk, fontSize: pt(12), bold: true, color: theme.accent, valign: 'middle', margin: 0
+          });
+        }
+      }
+      break;
+    }
+
+    case 'table': {
+      const tableHeaderBg = theme.tableHeaderBg || theme.accent;
+      const headerFg = onColorFor(tableHeaderBg);
+      const isExec = style?.headerStyle === 'executive';
+      const tableRows = [
+        slide.columns.map((col) => ({
+          text: col,
+          options: {
+            bold: true,
+            color: headerFg,
+            fill: { color: tableHeaderBg },
+            fontFace: cjk,
+            fontSize: pt(12.5),
+            valign: 'middle'
+          }
+        })),
+        ...slide.rows.map((row, rowIdx) => row.map((cell, colIdx) => ({
+          text: cell,
+          options: {
+            bold: isExec && colIdx === 0,
+            color: isExec && colIdx === 0 ? theme.title : theme.body,
+            fill: { color: rowIdx % 2 === 0 ? (isExec && !theme.isDark ? 'FFFFFF' : theme.surface) : theme.surfaceAlt },
+            fontFace: cjk,
+            fontSize: pt(12),
+            valign: 'middle'
+          }
+        })))
+      ];
+      const maxTableH = slide.summary ? contentH - 0.98 : contentH;
+      const rowH = Math.min(0.56, maxTableH / tableRows.length);
+      const colW = Array.isArray(slide.colWidths)
+        ? slide.colWidths.map((ratio) => Math.round(11.88 * ratio * 1000) / 1000)
+        : undefined;
+      slideObj.addTable(tableRows, {
+        x: 0.72, y: topY, w: 11.88, ...(colW ? { colW } : {}), rowH,
+        border: { type: 'solid', pt: 0.6, color: theme.border },
+        margin: [0.06, 0.10, 0.06, 0.10]
+      });
+      if (isExec && theme.tableHeaderBg) {
+        // Subtle Huawei Red precision rule under the dark-slate table header
+        slideObj.addShape('rect', {
+          x: 0.72, y: topY + rowH - 0.01, w: 11.88, h: 0.025,
+          fill: { color: theme.accent }, line: { type: 'none' }
+        });
+      }
+      if (slide.summary) {
+        const sumY = Math.min(contentBottomY - 0.72, topY + rowH * tableRows.length + 0.20);
+        const sumH = Math.max(0.56, contentBottomY - 0.04 - sumY);
+        panel({ x: 0.72, y: sumY, w: 11.88, h: sumH, accentLeft: true, fill: theme.surfaceAlt });
+        slideObj.addText(slide.summary, {
+          x: 0.98, y: sumY + 0.08, w: 11.35, h: sumH - 0.16,
+          fontFace: cjk, fontSize: pt(12.5), color: theme.title, valign: 'middle', margin: 0
+        });
+      }
+      break;
+    }
+
+    case 'chart': {
+      const hasRight = slide.bullets.length > 0 || Boolean(slide.callout);
+      const chartW = hasRight ? 7.35 : 11.88;
+      panel({ x: 0.72, y: topY, w: chartW, h: contentH });
+      const chartData = slide.chart.series.map((s) => ({
+        name: s.name,
+        labels: slide.chart.categories,
+        values: s.values
+      }));
+      const typeMap = {
+        bar: pptx.ChartType.bar,
+        line: pptx.ChartType.line,
+        pie: pptx.ChartType.pie,
+        doughnut: pptx.ChartType.doughnut
+      };
+      slideObj.addChart(typeMap[slide.chart.type], chartData, {
+        x: 0.92, y: topY + 0.20, w: chartW - 0.40, h: contentH - 0.40,
+        showTitle: Boolean(slide.chart.title),
+        title: slide.chart.title || undefined,
+        titleColor: theme.title,
+        titleFontSize: 13,
+        showLegend: slide.chart.series.length > 1 || ['pie', 'doughnut'].includes(slide.chart.type),
+        legendPos: 'b',
+        legendColor: theme.muted,
+        chartColors: theme.chartColors,
+        catAxisLabelColor: theme.muted,
+        valAxisLabelColor: theme.muted,
+        valGridLine: { color: theme.border, pt: 0.5 },
+        catGridLine: { style: 'none' },
+        dataLabelColor: theme.title,
+        showValue: slide.chart.type === 'bar'
+      });
+
+      if (hasRight) {
+        const rightX = 0.72 + chartW + 0.33;
+        const rightW = 11.88 - chartW - 0.33;
+        panel({ x: rightX, y: topY, w: rightW, h: contentH, accentTop: true });
+        if (slide.bullets.length) {
+          slideObj.addText(bulletRuns(slide.bullets, theme.body, pt(13.5), theme), {
+            x: rightX + 0.24, y: topY + 0.26, w: rightW - 0.48, h: slide.callout ? contentH - 1.35 : contentH - 0.48,
+            valign: 'top', margin: 0
+          });
+        }
+        if (slide.callout) {
+          const boxY = topY + contentH - 1.05;
+          const calloutSpec = cardShapeSpec(style, 0.06);
+          slideObj.addShape(calloutSpec.shape, {
+            x: rightX + 0.20, y: boxY, w: rightW - 0.40, h: 0.85, ...calloutSpec.extra,
+            fill: { color: theme.accentSoft }, line: { color: theme.accent, width: 0.75 }
+          });
+          slideObj.addText(slide.callout, {
+            x: rightX + 0.32, y: boxY + 0.08, w: rightW - 0.64, h: 0.69,
+            fontFace: cjk, fontSize: pt(12), bold: true, color: theme.accent, valign: 'middle', margin: 0
+          });
+        }
+      }
+      break;
+    }
+
+    case 'summary': {
+      const hasHighlight = Boolean(slide.highlight);
+      const leftW = hasHighlight ? 7.65 : 11.88;
+      panel({ x: 0.72, y: topY, w: leftW, h: contentH, accentLeft: true });
+      slideObj.addText(bulletRuns(slide.takeaways, theme.title, pt(15.5), theme), {
+        x: 1.02, y: topY + 0.28, w: leftW - 0.56, h: contentH - 0.52, valign: 'top', margin: 0
+      });
+      if (hasHighlight) {
+        const rightX = 0.72 + leftW + 0.35;
+        const rightW = 11.88 - leftW - 0.35;
+        panel({ x: rightX, y: topY, w: rightW, h: contentH, accentTop: true, accentColor: theme.accent, fill: theme.surfaceAlt });
+        slideObj.addText(slide.highlight.title, {
+          x: rightX + 0.26, y: topY + 0.30, w: rightW - 0.52, h: 0.44,
+          fontFace: cjk, fontSize: pt(16), bold: true, color: theme.accent, margin: 0
+        });
+        const hlRuns = [
+          ...(slide.highlight.body ? [{
+            text: slide.highlight.body,
+            options: {
+              color: theme.title,
+              fontFace: cjk,
+              fontSize: pt(13.5),
+              bold: Boolean(slide.highlight.bullets?.length),
+              breakLine: Boolean(slide.highlight.bullets?.length),
+              paraSpaceAfter: 10
+            }
+          }] : []),
+          ...(slide.highlight.bullets?.length ? bulletRuns(slide.highlight.bullets, theme.body, pt(13), theme) : [])
+        ];
+        if (hlRuns.length > 0) {
+          slideObj.addText(hlRuns, {
+            x: rightX + 0.26, y: topY + 0.86, w: rightW - 0.52, h: contentH - 1.10,
+            valign: 'top', margin: 0
+          });
+        }
+      }
+      break;
+    }
+
+    case 'sources': {
+      panel({ x: 0.72, y: topY, w: 11.88, h: contentH });
+      const lines = sourceLinesOf(slide.sources);
+      const spec = sourcesLayoutSpec(lines.length);
+      if (spec.columns === 2) {
+        const mid = Math.ceil(lines.length / 2);
+        const leftLines = lines.slice(0, mid);
+        const rightLines = lines.slice(mid);
+        const colW = 5.52;
+        slideObj.addText(bulletRuns(leftLines, theme.body, pt(spec.pptxPt), theme, spec.paraSpaceAfter), {
+          x: 0.96, y: topY + 0.22, w: colW, h: contentH - 0.42, valign: 'top', margin: 0
+        });
+        if (rightLines.length > 0) {
+          slideObj.addShape('rect', {
+            x: 6.66, y: topY + 0.22, w: 0.012, h: contentH - 0.44,
+            fill: { color: theme.border }, line: { type: 'none' }
+          });
+          slideObj.addText(bulletRuns(rightLines, theme.body, pt(spec.pptxPt), theme, spec.paraSpaceAfter), {
+            x: 6.84, y: topY + 0.22, w: colW, h: contentH - 0.42, valign: 'top', margin: 0
+          });
+        }
+      } else {
+        slideObj.addText(bulletRuns(lines, theme.body, pt(spec.pptxPt), theme, spec.paraSpaceAfter), {
+          x: 1.0, y: topY + 0.24, w: 11.3, h: contentH - 0.46, valign: 'top', margin: 0
+        });
+      }
+      break;
+    }
+
+    case 'bullets':
+    default: {
+      const hasCallout = Boolean(slide.callout);
+      const mainW = hasCallout ? 7.85 : 11.88;
+      panel({ x: 0.72, y: topY, w: mainW, h: contentH });
+      const runs = [
+        ...(slide.body ? [{ text: slide.body, options: { color: theme.body, fontFace: cjk, fontSize: pt(14.5), breakLine: slide.bullets.length > 0, paraSpaceAfter: 10 } }] : []),
+        ...bulletRuns(slide.bullets, theme.body, pt(15), theme)
+      ];
+      slideObj.addText(runs, {
+        x: 1.0, y: topY + 0.26, w: mainW - 0.56, h: contentH - 0.50, valign: 'top', margin: 0
+      });
+      if (hasCallout) {
+        const rightX = 0.72 + mainW + 0.35;
+        const rightW = 11.88 - mainW - 0.35;
+        panel({ x: rightX, y: topY, w: rightW, h: contentH, accentTop: true, fill: theme.surfaceAlt });
+        slideObj.addText(slide.callout.title, {
+          x: rightX + 0.24, y: topY + 0.28, w: rightW - 0.48, h: 0.44,
+          fontFace: cjk, fontSize: pt(15.5), bold: true, color: theme.accent, margin: 0
+        });
+        slideObj.addText(slide.callout.body, {
+          x: rightX + 0.24, y: topY + 0.84, w: rightW - 0.48, h: contentH - 1.08,
+          fontFace: cjk, fontSize: pt(13.5), color: theme.body, valign: 'top', margin: 0
+        });
+      }
+      break;
+    }
+  }
+
+  addTakeawayBar(slideObj, slide, deck);
+};
+
+export async function buildPresentationBuffer(rawDeck, { browserSession, signal, rasterTimeoutMs } = {}) {
+  const deck = normalizeDeckSpec(rawDeck);
+  const pptx = new PptxGenJS();
+  pptx.layout = 'LAYOUT_WIDE';
+  pptx.title = deck.title;
+  if (deck.subtitle) pptx.subject = deck.subtitle;
+  if (deck.author) pptx.author = deck.author;
+  pptx.company = 'dda';
+
+  const rasterizedSvgs = await rasterizeSvgMap(deck.slides, {
+    launchHeadlessBrowser,
+    closeHeadlessBrowser,
+    browserSession,
+    signal,
+    timeoutMs: rasterTimeoutMs,
+    theme: deck.theme
+  });
+  for (const slide of deck.slides) {
+    const slideObj = pptx.addSlide();
+    renderSlideToPptx(pptx, slideObj, slide, deck, { rasterizedSvgs });
+  }
+
+  const buffer = await pptx.write({ outputType: 'nodebuffer' });
+  const audit = auditDeckSpec(deck);
+  return {
+    deck,
+    buffer: Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer),
+    audit
+  };
+}
+
+// ---------- 1:1 16:9 HTML Preview Renderer (1280x720 per slide) ----------
+
+const renderSvgChart = (chart, theme) => {
+  const width = 620;
+  const height = 360;
+  const maxVal = Math.max(1, ...chart.series.flatMap((s) => s.values));
+  const bars = [];
+  const groupW = (width - 80) / chart.categories.length;
+  const barW = Math.max(12, (groupW - 18) / chart.series.length);
+  chart.categories.forEach((cat, ci) => {
+    const gx = 52 + ci * groupW;
+    chart.series.forEach((s, si) => {
+      const v = Math.max(0, s.values[ci] ?? 0);
+      const h = Math.round((v / maxVal) * (height - 95));
+      const bx = gx + si * barW + 6;
+      const by = height - 48 - h;
+      const color = hexCss(theme.chartColors[si % theme.chartColors.length]);
+      bars.push(`<rect x="${bx}" y="${by}" width="${Math.max(8, barW - 4)}" height="${h}" rx="3" fill="${color}"/>`);
+    });
+    bars.push(`<text x="${gx + groupW / 2}" y="${height - 20}" text-anchor="middle" fill="${hexCss(theme.muted)}" font-size="12">${escapeHtml(cat)}</text>`);
+  });
+  return `<svg viewBox="0 0 ${width} ${height}" width="100%" height="100%" aria-label="${escapeHtml(chart.title || 'Chart')}">
+    ${chart.title ? `<text x="${width / 2}" y="22" text-anchor="middle" fill="${hexCss(theme.title)}" font-size="15" font-weight="600">${escapeHtml(chart.title)}</text>` : ''}
+    <line x1="48" y1="${height - 48}" x2="${width - 16}" y2="${height - 48}" stroke="${hexCss(theme.border)}" stroke-width="1"/>
+    ${bars.join('')}
+  </svg>`;
+};
+
+const renderSlideHtml = (slide, deck) => {
+  const { theme, style } = deck;
+  const topIn = headerTopYFor(slide, style);
+  const contentBottomIn = contentBottomYFor(slide);
+  const contentHIn = contentBottomIn - topIn;
+  const headerStyle = style?.headerStyle || 'bar';
+  const coverStyle = style?.coverStyle || 'split';
+  const cardStyle = style?.cardStyle || 'outlined';
+  const isExec = headerStyle === 'executive';
+  const box = (name, xIn, yIn, wIn, hIn, extraStyle, innerHtml) =>
+    `<div class="box" data-box="${escapeHtml(name)}" style="left:${inToPx(xIn)}px;top:${inToPx(yIn)}px;width:${inToPx(wIn)}px;height:${inToPx(hIn)}px;${extraStyle}">${innerHtml}</div>`;
+  const panelStyle = (baseExtra = '', { accentTop = false, accentLeft = false, accentColor = '' } = {}) => {
+    const parts = [];
+    if (cardStyle === 'flat') parts.push('border:none;');
+    else if (cardStyle === 'filled') parts.push('background:var(--surface-alt);');
+    const topColor = accentColor ? hexCss(accentColor) : (isExec && cardStyle === 'outlined' ? 'var(--secondary)' : 'var(--accent)');
+    if (cardStyle === 'top-accent' || (accentTop && !isExec)) parts.push(`border-top:4px solid ${accentColor ? hexCss(accentColor) : 'var(--accent)'};`);
+    else if (isExec && cardStyle === 'outlined' && accentTop) parts.push(`border-top:${accentColor ? '3.5px' : '3px'} solid ${topColor};`);
+    if (cardStyle === 'left-accent' || (accentLeft && (!isExec || cardStyle !== 'outlined'))) parts.push(`border-left:5px solid ${accentColor ? hexCss(accentColor) : 'var(--accent)'};`);
+    if (baseExtra) parts.push(baseExtra);
+    return parts.join('');
+  };
+
+  const parts = [];
+  let slideInlineStyle = '';
+  if (slide.layout === 'cover') {
+    const cp = coverPaletteOf(theme);
+    const coverIsDark = isDarkColor(cp.bg);
+    const isExecCover = coverStyle === 'executive';
+    slideInlineStyle = `background:${hexCss(cp.bg)};color:${hexCss(cp.body)};border-top:${coverStyle === 'minimal' || isExecCover ? 'none' : `7px solid ${hexCss(cp.accent)}`};`;
+    if (isExecCover) {
+      const layerFill = mixHex(cp.surface, cp.border, coverIsDark ? 0.35 : 0.45);
+      const softGrid = mixHex(cp.surface, cp.border, coverIsDark ? 0.22 : 0.25);
+      parts.push(`<div class="cover-exec-rail" style="background:${hexCss(cp.surface)};border-left:1.5px solid ${hexCss(cp.border)};">
+        <div style="position:absolute;left:64px;top:82px;right:0;height:437px;background:${hexCss(layerFill)};"></div>
+        <div style="position:absolute;left:134px;top:149px;right:0;height:302px;background:${hexCss(softGrid)};border:1px solid ${hexCss(cp.border)};border-right:none;"></div>
+        <div style="position:absolute;left:64px;top:518px;width:142px;height:5px;background:${hexCss(cp.accent)};"></div>
+        <div style="position:absolute;left:214px;top:520px;right:0;height:2px;background:${hexCss(cp.border)};"></div>
+      </div>`);
+    } else if (coverStyle === 'band') {
+      parts.push(`<div class="cover-decor-band" style="background:${hexCss(cp.surface)};border-left:20px solid ${hexCss(cp.accent)};"></div>`);
+    }
+    const tagsHtml = slide.tags?.length
+      ? `<div class="cover-tags">${slide.tags.slice(0, 4).map((tag) => {
+        const tBg = isExecCover ? (coverIsDark ? '#2A2F3A' : '#F3F5F8') : hexCss(coverIsDark ? mixHex(cp.bg, cp.accent, 0.22) : theme.accentSoft);
+        const tBorder = isExecCover ? hexCss(cp.border) : hexCss(cp.accent);
+        const tColor = isExecCover ? (coverIsDark ? '#E5E7EB' : '#333945') : hexCss(cp.accent);
+        return `<span class="cover-tag" style="background:${tBg};border:1px solid ${tBorder};color:${tColor};">${escapeHtml(tag)}</span>`;
+      }).join('')}</div>`
+      : '';
+    parts.push(box('cover-main', isExecCover ? 0.88 : 1.15, isExecCover ? 1.32 : 1.52, isExecCover ? 8.35 : 8.6, isExecCover ? 5.2 : 4.9, 'border:none;background:transparent;padding:0;', `
+      ${slide.kicker ? (isExecCover
+        ? `<div class="cover-exec-kicker" style="color:${hexCss(coverIsDark ? cp.body : cp.muted)};"><span class="cover-exec-kicker-bar" style="background:${hexCss(cp.accent)};"></span>${escapeHtml(slide.kicker)}</div>`
+        : `<div class="kicker" style="color:${hexCss(cp.accent)};">${escapeHtml(slide.kicker)}</div>`) : ''}
+      <h1 class="cover-title" style="color:${hexCss(cp.title)};">${escapeHtml(slide.title)}</h1>
+      ${isExecCover ? `<div class="cover-red-rule" style="background:${hexCss(cp.accent)};"></div>` : ''}
+      ${slide.subtitle ? `<p class="cover-sub" style="color:${hexCss(cp.body)};">${escapeHtml(slide.subtitle)}</p>` : ''}
+      ${isExecCover ? `<div class="cover-bottom-rule" style="background:${hexCss(cp.border)};"></div>` : ''}
+      ${[slide.author, slide.date].filter(Boolean).length ? `<div class="cover-meta" style="color:${hexCss(cp.muted)};">${escapeHtml([slide.author, slide.date].filter(Boolean).join(' · '))}</div>` : ''}
+      ${tagsHtml}
+    `));
+  } else {
+    if (headerStyle === 'band') {
+      const bandBg = theme.coverBg || theme.accent;
+      const bandFg = onColorFor(bandBg);
+      const bandSub = bandFg === 'FFFFFF' ? 'E5E7EB' : '374151';
+      const bandH = slide.subtitle ? 1.46 : 1.18;
+      slideInlineStyle = 'border-top:none;';
+      parts.push(`<div class="header-band" style="height:${inToPx(bandH)}px;background:${hexCss(bandBg)};border-bottom:5px solid var(--accent);"></div>`);
+      parts.push(box('header', 0.72, 0.18, 11.8, bandH - 0.24, 'border:none;background:transparent;padding:0;', `
+        ${slide.kicker ? `<div class="kicker" style="color:${hexCss(bandFg === 'FFFFFF' ? (theme.coverAccent || 'F8FAFC') : theme.accent)};">${escapeHtml(slide.kicker)}</div>` : ''}
+        <h2 class="slide-title" style="color:${hexCss(bandFg)};">${escapeHtml(slide.title)}</h2>
+        ${slide.subtitle ? `<p class="slide-sub" style="color:${hexCss(bandSub)};">${escapeHtml(slide.subtitle)}</p>` : ''}
+      `));
+    } else if (isExec) {
+      slideInlineStyle = 'border-top:none;';
+      const headerH = slide.subtitle ? 1.14 : 0.88;
+      const ruleY = slide.subtitle ? 1.44 : 1.18;
+      parts.push(box('header', 0.72, 0.28, 11.88, headerH, 'border:none;background:transparent;padding:0;', `
+        ${slide.kicker ? `<div class="exec-kicker"><span class="exec-kicker-dot"></span>${escapeHtml(slide.kicker)}</div>` : ''}
+        <h2 class="slide-title">${escapeHtml(slide.title)}</h2>
+        ${slide.subtitle ? `<p class="slide-sub">${escapeHtml(slide.subtitle)}</p>` : ''}
+      `));
+      parts.push(`<div class="exec-header-rule" style="top:${inToPx(ruleY)}px;"><span class="exec-header-rule-accent"></span></div>`);
+    } else {
+      if (headerStyle === 'minimal') slideInlineStyle = 'border-top:none;';
+      const headerH = slide.subtitle ? 1.16 : 0.88;
+      parts.push(box('header', 0.72, 0.34, 11.68, headerH, 'border:none;background:transparent;padding:0;', `
+        ${slide.kicker ? `<div class="kicker">${escapeHtml(slide.kicker)}</div>` : ''}
+        <h2 class="slide-title">${escapeHtml(slide.title)}</h2>
+        ${slide.subtitle ? `<p class="slide-sub">${escapeHtml(slide.subtitle)}</p>` : ''}
+      `));
+    }
+
+    if (slide.layout === 'agenda') {
+      const twoCol = slide.items.length > 4;
+      const cols = twoCol ? 2 : 1;
+      const rows = Math.ceil(slide.items.length / cols);
+      const colW = twoCol ? 5.75 : 11.85;
+      const cardH = Math.min(1.26, (contentHIn - 0.22 * (rows - 1)) / rows);
+      slide.items.forEach((item, idx) => {
+        const col = twoCol ? idx % 2 : 0;
+        const row = twoCol ? Math.floor(idx / 2) : idx;
+        parts.push(box(`agenda-${idx + 1}`, 0.72 + col * (colW + 0.35), topIn + row * (cardH + 0.22), colW, cardH, panelStyle('display:flex;gap:16px;align-items:center;', { accentLeft: !isExec }), `
+          <div class="num" style="margin:0;min-width:44px;text-align:center;${isExec ? 'padding-right:14px;border-right:1px solid var(--border);' : ''}">${escapeHtml(item.number)}</div>
+          <div><div class="card-title">${escapeHtml(item.title)}</div>${item.detail ? `<div class="muted-sm">${escapeHtml(item.detail)}</div>` : ''}</div>
+        `));
+      });
+    } else if (slide.layout === 'metrics') {
+      let yIn = topIn;
+      if (slide.lead) {
+        parts.push(box('metrics-lead', 0.72, yIn, 11.88, 0.52, 'border:none;background:transparent;padding:0;', `<div class="body-md">${escapeHtml(slide.lead)}</div>`));
+        yIn += 0.64;
+      }
+      const gap = 0.26;
+      const cardW = (11.88 - gap * (slide.metrics.length - 1)) / slide.metrics.length;
+      const availH = contentBottomIn - yIn;
+      const cardH = slide.bullets.length ? Math.min(2.25, availH * 0.52) : Math.min(2.95, availH);
+      slide.metrics.forEach((m, idx) => {
+        parts.push(box(`metric-${idx + 1}`, 0.72 + idx * (cardW + gap), yIn, cardW, cardH, panelStyle('', { accentTop: true, ...(m.emphasis ? { accentColor: theme.accent } : {}) }), `
+          <div class="kpi-val">${escapeHtml(m.value)}</div>
+          <div class="card-title">${escapeHtml(m.label)}</div>
+          ${m.detail ? `<div class="muted-sm">${escapeHtml(m.detail)}</div>` : ''}
+        `));
+      });
+      if (slide.bullets.length) {
+        const bY = yIn + cardH + 0.28;
+        parts.push(box('metrics-bullets', 0.72, bY, 11.88, Math.max(0.8, contentBottomIn - 0.04 - bY), 'background:var(--surface-alt);',
+          `<ul class="bullets sm">${slide.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>`));
+      }
+    } else if (slide.layout === 'two-column') {
+      [slide.left, slide.right].forEach((col, idx) => {
+        parts.push(box(idx === 0 ? 'left-column' : 'right-column', 0.72 + idx * (5.76 + 0.36), topIn, 5.76, contentHIn, panelStyle('', { accentTop: true, ...(col.emphasis ? { accentColor: theme.accent } : {}) }), `
+          ${col.badge ? `<div class="kicker">${escapeHtml(col.badge)}</div>` : ''}
+          ${col.heading ? `<div class="col-heading">${escapeHtml(col.heading)}</div>` : ''}
+          ${col.bullets.length ? `<ul class="bullets">${col.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : `<p class="body-md">${escapeHtml(col.body)}</p>`}
+        `));
+      });
+    } else if (slide.layout === 'cards') {
+      const isGrid2x2 = slide.cards.length === 4;
+      const cols = isGrid2x2 ? 2 : slide.cards.length;
+      const rows = isGrid2x2 ? 2 : 1;
+      const cardW = (11.88 - 0.30 * (cols - 1)) / cols;
+      const cardH = (contentHIn - 0.28 * (rows - 1)) / rows;
+      slide.cards.forEach((card, idx) => {
+        parts.push(box(`card-${idx + 1}`, 0.72 + (idx % cols) * (cardW + 0.30), topIn + Math.floor(idx / cols) * (cardH + 0.28), cardW, cardH, panelStyle('', { accentTop: true, ...(card.emphasis ? { accentColor: theme.accent } : {}) }), `
+          ${card.badge ? `<div class="kicker">${escapeHtml(card.badge)}</div>` : ''}
+          ${card.title ? `<div class="card-title">${escapeHtml(card.title)}</div>` : ''}
+          ${card.body ? `<p class="body-sm">${escapeHtml(card.body)}</p>` : ''}
+          ${card.bullets.length ? `<ul class="bullets sm">${card.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : ''}
+        `));
+      });
+    } else if (slide.layout === 'flow') {
+      const count = slide.steps.length;
+      const stepW = (11.88 - 0.28 * (count - 1)) / count;
+      const stepH = slide.callout
+        ? Math.min(3.55, contentHIn - 1.15)
+        : (isExec ? Math.min(3.65, contentHIn - 0.30) : contentHIn - 0.25);
+      const stepY = isExec && !slide.callout ? topIn + Math.max(0.08, (contentHIn - stepH) * 0.35) : topIn;
+      slide.steps.forEach((step, idx) => {
+        if (isExec) {
+          parts.push(box(`step-${idx + 1}`, 0.72 + idx * (stepW + 0.28), stepY, stepW, stepH, 'padding:0;border-top:3px solid var(--secondary);', `
+            <div style="background:var(--surface-alt);border-bottom:1px solid var(--border);padding:12px 16px;font-size:17px;font-weight:700;color:var(--accent);">${escapeHtml(step.label)}</div>
+            <div style="padding:14px 16px;">
+              <div class="card-title">${escapeHtml(step.title)}</div>
+              ${step.detail ? `<p class="body-sm">${escapeHtml(step.detail)}</p>` : ''}
+            </div>
+          `));
+        } else {
+          parts.push(box(`step-${idx + 1}`, 0.72 + idx * (stepW + 0.28), stepY, stepW, stepH, panelStyle('', { accentTop: true }), `
+            <div class="num">${escapeHtml(step.label)}</div>
+            <div class="card-title">${escapeHtml(step.title)}</div>
+            ${step.detail ? `<p class="body-sm">${escapeHtml(step.detail)}</p>` : ''}
+          `));
+        }
+      });
+      if (slide.callout) {
+        const cY = stepY + stepH + 0.24;
+        parts.push(box('flow-callout', 0.72, cY, 11.88, Math.max(0.6, contentBottomIn - 0.04 - cY), panelStyle('background:var(--surface-alt);display:flex;align-items:center;padding:10px 18px;', { accentLeft: true }), `<div class="body-md" style="margin:0;color:var(--title);">${escapeHtml(slide.callout)}</div>`));
+      }
+    } else if (slide.layout === 'architecture') {
+      parts.push(renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx, box }));
+    } else if (slide.layout === 'flowchart') {
+      parts.push(renderFlowchartHtml(slide, deck, topIn, contentHIn, { inToPx, box }));
+    } else if (slide.layout === 'sequence') {
+      parts.push(renderSequenceHtml(slide, deck, topIn, contentHIn, { inToPx, box }));
+    } else if (slide.layout === 'diagram') {
+      const hasRight = slide.bullets.length > 0 || Boolean(slide.callout);
+      const diagW = hasRight ? 7.65 : 11.88;
+      const captionH = slide.caption ? 0.34 : 0;
+      const frameH = contentHIn - captionH;
+      parts.push(box('diagram-svg', 0.72, topIn, diagW, frameH, panelStyle('padding:12px;'), `<div class="diagram-svg-frame">${slide.svg}</div>`));
+      if (slide.caption) {
+        parts.push(box('diagram-caption', 0.72, topIn + frameH + 0.04, diagW, 0.28, 'border:none;background:transparent;padding:0;text-align:center;', `<div class="muted-sm">${escapeHtml(slide.caption)}</div>`));
+      }
+      if (hasRight) {
+        const rightX = 0.72 + diagW + 0.33;
+        const rightW = 11.88 - diagW - 0.33;
+        parts.push(box('diagram-insights', rightX, topIn, rightW, contentHIn, panelStyle('', { accentTop: true }), `
+          ${slide.bullets.length ? `<ul class="bullets sm">${slide.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : ''}
+          ${slide.callout ? `<div class="callout-pill">${escapeHtml(slide.callout)}</div>` : ''}
+        `));
+      }
+    } else if (slide.layout === 'table') {
+      const tableH = slide.summary ? contentHIn - 0.98 : contentHIn;
+      const colGroupHtml = Array.isArray(slide.colWidths)
+        ? `<colgroup>${slide.colWidths.map((ratio) => `<col style="width:${(ratio * 100).toFixed(1)}%;">`).join('')}</colgroup>`
+        : '';
+      parts.push(box('table', 0.72, topIn, 11.88, tableH, 'padding:0;overflow:hidden;border:none;background:transparent;', `
+        <table class="data-table" style="border:1px solid var(--border);background:${isExec && !theme.isDark ? '#FFFFFF' : 'var(--surface)'};">
+          ${colGroupHtml}
+          <thead><tr>${slide.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join('')}</tr></thead>
+          <tbody>${slide.rows.map((r) => `<tr>${r.map((cell, ci) => `<td${isExec && ci === 0 ? ' style="font-weight:700;color:var(--title);"' : ''}>${escapeHtml(cell)}</td>`).join('')}</tr>`).join('')}</tbody>
+        </table>
+      `));
+      if (slide.summary) {
+        const sumY = Math.min(contentBottomIn - 0.72, topIn + tableH + 0.16);
+        parts.push(box('table-summary', 0.72, sumY, 11.88, Math.max(0.56, contentBottomIn - 0.04 - sumY), panelStyle('background:var(--surface-alt);', { accentLeft: true }), `<div class="body-sm">${escapeHtml(slide.summary)}</div>`));
+      }
+    } else if (slide.layout === 'chart') {
+      const hasRight = slide.bullets.length > 0 || Boolean(slide.callout);
+      const chartW = hasRight ? 7.35 : 11.88;
+      parts.push(box('chart', 0.72, topIn, chartW, contentHIn, panelStyle('padding:12px;'), renderSvgChart(slide.chart, theme)));
+      if (hasRight) {
+        const rightX = 0.72 + chartW + 0.33;
+        const rightW = 11.88 - chartW - 0.33;
+        parts.push(box('chart-insights', rightX, topIn, rightW, contentHIn, panelStyle('', { accentTop: true }), `
+          ${slide.bullets.length ? `<ul class="bullets sm">${slide.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : ''}
+          ${slide.callout ? `<div class="callout-pill">${escapeHtml(slide.callout)}</div>` : ''}
+        `));
+      }
+    } else if (slide.layout === 'summary') {
+      const hasHighlight = Boolean(slide.highlight);
+      const leftW = hasHighlight ? 7.65 : 11.88;
+      parts.push(box('summary-takeaways', 0.72, topIn, leftW, contentHIn, panelStyle('border-left:5px solid var(--accent);', { accentLeft: true }),
+        `<ul class="bullets lg">${slide.takeaways.map((t) => `<li>${escapeHtml(t)}</li>`).join('')}</ul>`));
+      if (hasHighlight) {
+        parts.push(box('summary-highlight', 0.72 + leftW + 0.35, topIn, 11.88 - leftW - 0.35, contentHIn, panelStyle('background:var(--surface-alt);', { accentTop: true, accentColor: theme.accent }), `
+          <div class="col-heading accent">${escapeHtml(slide.highlight.title)}</div>
+          ${slide.highlight.body ? `<p class="body-md" style="${slide.highlight.bullets?.length ? 'font-weight:700;color:var(--title);' : ''}">${escapeHtml(slide.highlight.body)}</p>` : ''}
+          ${slide.highlight.bullets?.length ? `<ul class="bullets sm">${slide.highlight.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : ''}
+        `));
+      }
+    } else if (slide.layout === 'sources') {
+      const lines = sourceLinesOf(slide.sources);
+      const spec = sourcesLayoutSpec(lines.length);
+      if (spec.columns === 2) {
+        const mid = Math.ceil(lines.length / 2);
+        const leftLines = lines.slice(0, mid);
+        const rightLines = lines.slice(mid);
+        const listClass = lines.length > 16 ? 'bullets xs' : 'bullets compact';
+        parts.push(box('sources-list', 0.72, topIn, 11.88, contentHIn, panelStyle(), `
+          <div class="sources-grid">
+            <ul class="${listClass}">${leftLines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
+            <ul class="${listClass} sources-col-right">${rightLines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
+          </div>
+        `));
+      } else {
+        parts.push(box('sources-list', 0.72, topIn, 11.88, contentHIn, panelStyle(),
+          `<ul class="bullets sm">${lines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>`));
+      }
+    } else {
+      const hasCallout = Boolean(slide.callout);
+      const mainW = hasCallout ? 7.85 : 11.88;
+      parts.push(box('bullets-main', 0.72, topIn, mainW, contentHIn, panelStyle(), `
+        ${slide.body ? `<p class="body-md">${escapeHtml(slide.body)}</p>` : ''}
+        ${slide.bullets.length ? `<ul class="bullets">${slide.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : ''}
+      `));
+      if (hasCallout) {
+        parts.push(box('bullets-callout', 0.72 + mainW + 0.35, topIn, 11.88 - mainW - 0.35, contentHIn, panelStyle('background:var(--surface-alt);', { accentTop: true }), `
+          <div class="col-heading accent">${escapeHtml(slide.callout.title)}</div>
+          <p class="body-sm">${escapeHtml(slide.callout.body)}</p>
+        `));
+      }
+    }
+    if (slide.takeaway) {
+      const tkStyle = isExec
+        ? 'background:var(--surface-alt);border:1px solid var(--border);border-left:6px solid var(--accent);padding:8px 18px;display:flex;align-items:center;'
+        : 'background:var(--accent-soft);border:1px solid var(--accent);border-left:8px solid var(--accent);padding:8px 16px;display:flex;align-items:center;';
+      parts.push(box('slide-takeaway', 0.72, 6.26, 11.88, 0.56, tkStyle,
+        `<div class="takeaway-text">${escapeHtml(slide.takeaway)}</div>`));
+    }
+    parts.push(`<div class="slide-footer${style?.footerRule ? ' with-rule' : ''}"><span>${escapeHtml(slide.footer || deck.footer)}</span>${style?.showPageNumber !== false ? `<span>${slide.index} / ${deck.slides.length}</span>` : ''}</div>`);
+  }
+
+  return `<section class="slide" data-slide="${slide.index}" data-layout="${escapeHtml(slide.layout)}"${slideInlineStyle ? ` style="${slideInlineStyle}"` : ''}>${parts.join('')}</section>`;
+};
+
+export function renderDeckPreviewHtml(rawDeck) {
+  const deck = rawDeck?.theme && rawDeck?.style && Array.isArray(rawDeck?.slides) && rawDeck.slides[0]?.index
+    ? rawDeck
+    : normalizeDeckSpec(rawDeck);
+  const { theme, style } = deck;
+  const radius = cornerRadiusPx(style);
+  const scale = style?.density === 'compact' ? 0.91 : (style?.density === 'airy' ? 1.04 : 1);
+  const px = (n) => Math.round(n * scale * 10) / 10;
+  const tableHeaderBgHex = theme.tableHeaderBg || theme.accent;
+  const tableHeaderFg = hexCss(onColorFor(tableHeaderBgHex));
+  const isExec = style?.headerStyle === 'executive';
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<title>${escapeHtml(deck.title)} — Preview</title>
+<style>
+  :root {
+    --bg: ${hexCss(theme.bg)};
+    --surface: ${hexCss(theme.surface)};
+    --surface-alt: ${hexCss(theme.surfaceAlt)};
+    --border: ${hexCss(theme.border)};
+    --title: ${hexCss(theme.title)};
+    --body: ${hexCss(theme.body)};
+    --muted: ${hexCss(theme.muted)};
+    --accent: ${hexCss(theme.accent)};
+    --secondary: ${hexCss(theme.accentSecondary)};
+    --accent-soft: ${hexCss(theme.accentSoft)};
+    --table-head-bg: ${hexCss(tableHeaderBgHex)};
+    --radius: ${radius}px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; background: #090d16; font-family: ${fontCssOf(theme)}; display: flex; flex-direction: column; align-items: center; gap: 24px; }
+  .slide { position: relative; width: ${SLIDE_WIDTH_PX}px; height: ${SLIDE_HEIGHT_PX}px; background: var(--bg); color: var(--body); overflow: hidden; border-top: 7px solid var(--accent); box-shadow: 0 12px 32px rgba(0,0,0,0.45); flex: none; }
+  .header-band { position: absolute; left: 0; top: 0; right: 0; }
+  .exec-kicker { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 700; color: var(--muted); margin-bottom: 4px; }
+  .exec-kicker-dot { display: inline-block; width: 7px; height: 7px; background: var(--accent); flex: none; }
+  .exec-header-rule { position: absolute; left: 69px; right: 69px; height: 1px; background: var(--border); }
+  .exec-header-rule-accent { position: absolute; left: 0; top: -1px; width: 86px; height: 3px; background: var(--accent); }
+  .cover-exec-rail { position: absolute; right: 0; top: 0; bottom: 0; width: 344px; }
+  .cover-exec-kicker { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 700; margin-bottom: 18px; }
+  .cover-exec-kicker-bar { display: inline-block; width: 26px; height: 4px; flex: none; }
+  .cover-red-rule { width: 78px; height: 4.5px; margin: 18px 0 22px; }
+  .cover-bottom-rule { width: 100%; height: 1px; margin: 44px 0 16px; }
+  .cover-tags { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+  .cover-tag { display: inline-flex; align-items: center; justify-content: center; padding: 6px 16px; border-radius: var(--radius); font-size: 13px; font-weight: 600; }
+  .cover-decor-band { position: absolute; left: 0; right: 0; top: 148px; height: 322px; }
+  .box { position: absolute; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: ${style?.density === 'compact' ? '14px 18px' : '18px 22px'}; overflow: hidden; }
+  .kicker { font-size: 13px; font-weight: 700; letter-spacing: 0.06em; color: var(--accent); text-transform: uppercase; margin-bottom: 4px; }
+  .cover-title { margin: 4px 0 0; font-size: 46px; line-height: 1.20; color: var(--title); font-weight: 700; }
+  .cover-sub { margin: 0; font-size: 20px; line-height: 1.50; color: var(--body); }
+  .cover-meta { font-size: 15px; color: var(--muted); }
+  .slide-title { margin: 0; font-size: ${px(29)}px; line-height: 1.25; color: var(--title); }
+  .slide-sub { margin: 4px 0 0; font-size: 15px; color: var(--muted); }
+  .col-heading { font-size: ${px(21)}px; font-weight: 700; color: var(--title); margin-bottom: 10px; }
+  .col-heading.accent { color: var(--accent); }
+  .card-title { font-size: ${px(19)}px; font-weight: 700; color: var(--title); margin-bottom: 8px; }
+  .num { font-size: 24px; font-weight: 700; color: var(--accent); margin-bottom: 6px; }
+  .kpi-val { font-size: 38px; font-weight: 700; color: var(--accent); margin-bottom: 8px; }
+  .body-md { font-size: ${px(18)}px; line-height: 1.44; margin: 0 0 10px; color: var(--body); }
+  .body-sm { font-size: ${px(16)}px; line-height: 1.40; margin: 0 0 8px; color: var(--body); }
+  .muted-sm { font-size: ${px(14.5)}px; line-height: 1.38; color: var(--muted); }
+  .bullets { margin: 0; padding-left: 20px; font-size: ${px(18)}px; line-height: 1.44; }
+  .bullets li { margin-bottom: 7px; }
+  .bullets.sm { font-size: ${px(16)}px; line-height: 1.38; }
+  .bullets.compact { font-size: ${px(13.5)}px; line-height: 1.32; }
+  .bullets.compact li { margin-bottom: 4px; }
+  .bullets.xs { font-size: ${px(12)}px; line-height: 1.26; }
+  .bullets.xs li { margin-bottom: 3px; }
+  .bullets.lg { font-size: ${px(20)}px; line-height: 1.48; color: var(--title); }
+  .sources-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+  .sources-col-right { padding-left: 34px; border-left: 1px solid var(--border); }
+  .takeaway-text { font-size: 15px; font-weight: 700; color: var(--title); line-height: 1.3; }
+  .callout-pill { margin-top: 12px; padding: 10px 12px; border-radius: var(--radius); background: var(--accent-soft); border: 1px solid var(--accent); color: var(--accent); font-size: 15px; font-weight: 600; }
+  .data-table { width: 100%; border-collapse: collapse; font-size: ${px(15.5)}px; }
+  .data-table th { background: var(--table-head-bg); color: ${tableHeaderFg}; padding: 10px 12px; text-align: left;${isExec && theme.tableHeaderBg ? ' border-bottom: 2.5px solid var(--accent);' : ''} }
+  .data-table td { padding: 9px 12px; border-top: 1px solid var(--border); }
+  .data-table tbody tr:nth-child(even) td { background: var(--surface-alt); }
+  svg { display: block; }
+  ${DIAGRAM_PREVIEW_CSS}
+  .slide-footer { position: absolute; left: 69px; right: 69px; bottom: 14px; display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .slide-footer.with-rule { padding-top: 6px; border-top: 1px solid var(--border); }
+</style>
+</head>
+<body>
+${deck.slides.map((slide) => renderSlideHtml(slide, deck)).join('\n')}
+</body>
+</html>`;
+}
+
+// ---------- Playwright DOM Layout & Overflow Checker ----------
+
+const HEADLESS_BROWSER_ARGS = Object.freeze([
+  '--disable-gpu',
+  '--no-first-run',
+  '--no-default-browser-check',
+  '--disable-extensions',
+  '--disable-sync',
+  '--disable-background-networking',
+  '--disable-component-update',
+  '--disable-default-apps',
+  '--metrics-recording-only',
+  '--mute-audio'
+]);
+
+const DEFAULT_BROWSER_LAUNCH_TIMEOUT_MS = 8000;
+const DEFAULT_BROWSER_CLOSE_TIMEOUT_MS = 2500;
+
+function withTimeout(promise, ms, label = 'operation', { signal } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(new Error(`HEADLESS_BROWSER_ABORTED:${label}`));
+  }
+  const limitMs = Math.max(250, Number(ms) || 10000);
+  let timer;
+  let onAbort;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      fn(value);
+    };
+    timer = setTimeout(() => {
+      finish(reject, new Error(`HEADLESS_BROWSER_TIMEOUT:${label}`));
+    }, limitMs);
+    timer.unref?.();
+    if (signal) {
+      onAbort = () => finish(reject, new Error(`HEADLESS_BROWSER_ABORTED:${label}`));
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    Promise.resolve(promise).then(
+      (value) => finish(resolve, value),
+      (error) => finish(reject, error)
+    );
+  });
+}
+
+export async function closeHeadlessBrowser(browser, { timeoutMs = DEFAULT_BROWSER_CLOSE_TIMEOUT_MS } = {}) {
+  if (!browser || typeof browser.close !== 'function') return;
+  let timer;
+  try {
+    await Promise.race([
+      Promise.resolve(browser.close()).catch(() => {}),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, Math.max(200, Number(timeoutMs) || DEFAULT_BROWSER_CLOSE_TIMEOUT_MS));
+        timer.unref?.();
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function launchHeadlessBrowser({ timeoutMs = DEFAULT_BROWSER_LAUNCH_TIMEOUT_MS, signal } = {}) {
+  if (signal?.aborted) {
+    return { browser: null, engine: 'unavailable', error: 'aborted' };
+  }
+  let chromium;
+  try {
+    ({ chromium } = await import('playwright'));
+  } catch (error) {
+    return { browser: null, engine: 'unavailable', error: error instanceof Error ? error.message : String(error ?? '') };
+  }
+  if (!chromium || typeof chromium.launch !== 'function') {
+    return { browser: null, engine: 'unavailable', error: 'playwright chromium unavailable' };
+  }
+  const attemptTimeoutMs = Math.max(1500, Math.min(15000, Number(timeoutMs) || DEFAULT_BROWSER_LAUNCH_TIMEOUT_MS));
+  const baseArgs = [...HEADLESS_BROWSER_ARGS];
+  const attempts = [
+    { label: 'playwright-chromium', options: { headless: true, args: baseArgs, timeout: attemptTimeoutMs } },
+    { label: 'playwright-chrome', options: { headless: true, channel: 'chrome', args: baseArgs, timeout: attemptTimeoutMs } },
+    { label: 'playwright-msedge', options: { headless: true, channel: 'msedge', args: baseArgs, timeout: attemptTimeoutMs } }
+  ];
+  let lastError;
+  for (const attempt of attempts) {
+    if (signal?.aborted) {
+      return { browser: null, engine: 'unavailable', error: 'aborted' };
+    }
+    try {
+      const browser = await withTimeout(
+        chromium.launch(attempt.options),
+        attemptTimeoutMs + 1000,
+        attempt.label,
+        { signal }
+      );
+      return { browser, engine: attempt.label };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  return { browser: null, engine: 'unavailable', error: lastError instanceof Error ? lastError.message : String(lastError ?? '') };
+}
+
+export function createHeadlessBrowserSession({
+  launch = launchHeadlessBrowser,
+  close = closeHeadlessBrowser,
+  launchTimeoutMs = DEFAULT_BROWSER_LAUNCH_TIMEOUT_MS,
+  closeTimeoutMs = DEFAULT_BROWSER_CLOSE_TIMEOUT_MS,
+  signal
+} = {}) {
+  let pending;
+  let closed = false;
+  return {
+    async acquire() {
+      if (closed || signal?.aborted) {
+        return { browser: null, engine: 'unavailable', error: closed ? 'closed' : 'aborted' };
+      }
+      if (!pending) {
+        pending = Promise.resolve(launch({ timeoutMs: launchTimeoutMs, signal }))
+          .catch((error) => ({ browser: null, engine: 'unavailable', error: error instanceof Error ? error.message : String(error ?? '') }));
+      }
+      const launched = await pending;
+      if (closed && launched?.browser) {
+        await close(launched.browser, { timeoutMs: closeTimeoutMs });
+        return { browser: null, engine: 'unavailable', error: 'closed' };
+      }
+      return launched;
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      if (!pending) return;
+      const launched = await pending.catch(() => null);
+      if (launched?.browser) {
+        await close(launched.browser, { timeoutMs: closeTimeoutMs });
+      }
+    }
+  };
+}
+
+export async function checkDeckPreviewLayout(html, {
+  screenshotDir,
+  timeoutMs = 15000,
+  browserSession,
+  signal
+} = {}) {
+  const effectiveTimeoutMs = Math.max(2000, Number(timeoutMs) || 15000);
+  const ownsBrowser = !browserSession;
+  const launched = ownsBrowser
+    ? await launchHeadlessBrowser({ timeoutMs: Math.min(DEFAULT_BROWSER_LAUNCH_TIMEOUT_MS, effectiveTimeoutMs), signal })
+    : await browserSession.acquire();
+  if (!launched?.browser) {
+    return {
+      status: 'UNAVAILABLE',
+      engine: 'unavailable',
+      checkedSlides: 0,
+      overflows: [],
+      overlaps: [],
+      outOfBounds: [],
+      screenshots: [],
+      note: 'Headless browser unavailable; static layout audit only.'
+    };
+  }
+
+  const { browser, engine } = launched;
+  let context;
+  try {
+    const runCheck = async () => {
+      context = await browser.newContext({ viewport: { width: SLIDE_WIDTH_PX + 64, height: SLIDE_HEIGHT_PX + 64 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(effectiveTimeoutMs);
+      await page.setContent(html, { waitUntil: 'domcontentloaded', timeout: effectiveTimeoutMs });
+
+      const report = await page.evaluate(() => {
+        const slides = [...document.querySelectorAll('.slide')];
+        const overflows = [];
+        const overlaps = [];
+        const outOfBounds = [];
+
+        for (const slideEl of slides) {
+          const slideIndex = Number(slideEl.getAttribute('data-slide')) || 0;
+          const slideRect = slideEl.getBoundingClientRect();
+          const boxes = [...slideEl.querySelectorAll('[data-box]')].map((el) => {
+            const rect = el.getBoundingClientRect();
+            const name = el.getAttribute('data-box') || 'box';
+            const overflowY = Math.round(el.scrollHeight - el.clientHeight);
+            const overflowX = Math.round(el.scrollWidth - el.clientWidth);
+            if (overflowY > 3 || overflowX > 3) {
+              overflows.push({ slide: slideIndex, box: name, overflowY: Math.max(0, overflowY), overflowX: Math.max(0, overflowX) });
+            }
+            if (rect.left < slideRect.left - 2 || rect.top < slideRect.top - 2
+              || rect.right > slideRect.right + 2 || rect.bottom > slideRect.bottom + 2) {
+              outOfBounds.push({ slide: slideIndex, box: name });
+            }
+            return { name, rect };
+          });
+
+          for (let i = 0; i < boxes.length; i += 1) {
+            for (let j = i + 1; j < boxes.length; j += 1) {
+              const a = boxes[i].rect;
+              const b = boxes[j].rect;
+              const overlapW = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+              const overlapH = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+              if (overlapW > 4 && overlapH > 4) {
+                overlaps.push({ slide: slideIndex, boxes: [boxes[i].name, boxes[j].name], overlapPx: Math.round(overlapW * overlapH) });
+              }
+            }
+          }
+        }
+
+        return { checkedSlides: slides.length, overflows, overlaps, outOfBounds };
+      });
+
+      const screenshots = [];
+      if (screenshotDir) {
+        await mkdir(screenshotDir, { recursive: true });
+        const slideLocators = page.locator('.slide');
+        const count = await slideLocators.count();
+        for (let i = 0; i < count; i += 1) {
+          const filePath = join(screenshotDir, `slide-${String(i + 1).padStart(2, '0')}.png`);
+          await slideLocators.nth(i).screenshot({ path: filePath, animations: 'disabled', timeout: effectiveTimeoutMs });
+          screenshots.push(filePath);
+        }
+      }
+
+      const hasIssues = report.overflows.length > 0 || report.overlaps.length > 0 || report.outOfBounds.length > 0;
+      return {
+        status: hasIssues ? 'ISSUES_FOUND' : 'PASS',
+        engine,
+        ...report,
+        screenshots
+      };
+    };
+
+    return await withTimeout(runCheck(), effectiveTimeoutMs + (screenshotDir ? 15000 : 2000), 'layout-check', { signal });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error ?? 'unknown error');
+    return {
+      status: 'UNAVAILABLE',
+      engine,
+      checkedSlides: 0,
+      overflows: [],
+      overlaps: [],
+      outOfBounds: [],
+      screenshots: [],
+      note: `Headless browser layout check skipped (${reason}); static layout audit only.`
+    };
+  } finally {
+    if (context) {
+      await closeHeadlessBrowser(context, { timeoutMs: 1500 });
+    }
+    if (ownsBrowser) {
+      await closeHeadlessBrowser(browser);
+    }
+  }
+}

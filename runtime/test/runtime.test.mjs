@@ -297,7 +297,7 @@ test('task cancel request aborts a running task and records a cancelled run', as
   assert.equal(JSON.stringify(durable).includes('cancel prompt'), false);
 });
 
-test('storage hard limit blocks a new run while recovery and export remain available', async () => {
+test('exceeding storage capacity threshold does not block a new run while capacity, recovery, and export remain available', async () => {
   const workspace = await mkdtemp(join(tmpdir(), 'hmcodex-runtime-capacity-'));
   await writeFile(join(workspace, 'README.md'), '# Capacity fixture\n');
   const trajectoryStore = join(tmpdir(), `hmcodex-test-trajectory-${randomUUID()}.jsonl`);
@@ -309,14 +309,13 @@ test('storage hard limit blocks a new run while recovery and export remain avail
     DEEPSEEK_API_KEY: 'test-key',
     DEEPSEEK_BASE_URL: 'http://127.0.0.1:1'
   };
-  const blocked = await run([
+  const attempt = await run([
     'task', '--provider', 'deepseek', '--prompt', 'capacity prompt',
     '--workspace', workspace, '--storage-max-bytes', '1024'
   ], env);
-  assert.equal(blocked.code, 1, `${blocked.stderr}\n${blocked.stdout}`);
-  const blockedPayload = JSON.parse(blocked.stdout.trim());
-  assert.match(blockedPayload.error, /STORAGE_CAPACITY_HARD_LIMIT/);
-  await assert.rejects(readFile(`${trajectoryStore}.db`), { code: 'ENOENT' });
+  assert.doesNotMatch(`${attempt.stdout}\n${attempt.stderr}`, /STORAGE_CAPACITY_HARD_LIMIT/);
+  const dbContent = await readFile(`${trajectoryStore}.db`);
+  assert.ok(dbContent.length > 0);
   const capacity = await run(['capacity', '--storage-max-bytes', '1024'], env);
   assert.equal(capacity.code, 0, `${capacity.stderr}\n${capacity.stdout}`);
   assert.equal(JSON.parse(capacity.stdout.trim()).assessment.level, 'HARD_LIMIT');

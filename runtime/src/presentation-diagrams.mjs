@@ -210,7 +210,7 @@ export function computeArchitectureLayout(slide, topY, contentH) {
   const mainW = totalW - sidebarW - sidebarGap;
 
   const layerCount = slide.layers.length;
-  const layerGap = layerCount >= 4 ? 0.24 : 0.30;
+  const layerGap = layerCount >= 7 ? 0.11 : (layerCount >= 6 ? 0.14 : (layerCount >= 4 ? 0.24 : 0.30));
   const layerH = (diagramH - layerGap * (layerCount - 1)) / layerCount;
   const labelColW = 1.72;
 
@@ -222,8 +222,9 @@ export function computeArchitectureLayout(slide, topY, contentH) {
     const nodeCount = layer.nodes.length;
     const nodeGap = nodeCount >= 5 ? 0.14 : 0.20;
     const nodeW = (innerW - nodeGap * (nodeCount - 1)) / nodeCount;
-    const nodePadY = layerH > 1.35 ? 0.16 : 0.11;
-    const nodeH = Math.max(0.62, layerH - nodePadY * 2);
+    const nodePadY = layerH > 1.35 ? 0.16 : (layerH >= 0.85 ? 0.11 : Math.max(0.035, layerH * 0.08));
+    const maxNodeH = Math.max(0.30, layerH - nodePadY * 2);
+    const nodeH = layerH >= 0.85 ? Math.max(0.62, maxNodeH) : maxNodeH;
     const nodeY = y + (layerH - nodeH) / 2;
 
     const nodes = layer.nodes.map((node, nodeIdx) => {
@@ -297,6 +298,60 @@ export function computeArchitectureLayout(slide, topY, contentH) {
   const edges = [];
   const rawEdges = Array.isArray(slide.edges) ? slide.edges : [];
   let channelUse = 0;
+  const usedSkipCorridors = new Map();
+  const interLayerGapY = (upperIdx) => {
+    const upper = layerBoxes[upperIdx];
+    const lower = layerBoxes[upperIdx + 1];
+    if (!upper || !lower) return topY;
+    return (upper.y + upper.h + lower.y) / 2;
+  };
+  const isVerticalCorridorClear = (x, minLayerIdx, maxLayerIdx, margin = 0.05) => {
+    for (let li = minLayerIdx + 1; li < maxLayerIdx; li += 1) {
+      const layer = layerBoxes[li];
+      if (!layer) continue;
+      for (const node of layer.nodes) {
+        if (x >= node.x - margin && x <= node.x + node.w + margin) return false;
+      }
+    }
+    return true;
+  };
+  const pickSkipCorridorX = (src, dst, minLayerIdx, maxLayerIdx) => {
+    const candidates = [];
+    const innerLeft = totalX + labelColW + 0.07;
+    if (isVerticalCorridorClear(innerLeft, minLayerIdx, maxLayerIdx)) candidates.push(innerLeft);
+    const firstMidLayer = layerBoxes[minLayerIdx + 1];
+    if (firstMidLayer && firstMidLayer.nodes.length >= 2) {
+      for (let i = 0; i < firstMidLayer.nodes.length - 1; i += 1) {
+        const leftNode = firstMidLayer.nodes[i];
+        const rightNode = firstMidLayer.nodes[i + 1];
+        const gapMidX = (leftNode.x + leftNode.w + rightNode.x) / 2;
+        if (isVerticalCorridorClear(gapMidX, minLayerIdx, maxLayerIdx)) candidates.push(gapMidX);
+      }
+    }
+    const rightGutterX = hasSidebar
+      ? totalX + mainW + sidebarGap * 0.48
+      : totalX + mainW - 0.07;
+    candidates.push(rightGutterX);
+
+    const targetX = (src.cx + dst.cx) / 2;
+    let bestX = candidates[0];
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (const cx of candidates) {
+      const key = Math.round(cx * 20);
+      const reusePenalty = (usedSkipCorridors.get(key) || 0) * 1.8;
+      const dist = Math.abs(cx - targetX) + reusePenalty;
+      if (dist < bestScore) {
+        bestScore = dist;
+        bestX = cx;
+      }
+    }
+    const chosenKey = Math.round(bestX * 20);
+    const usage = usedSkipCorridors.get(chosenKey) || 0;
+    usedSkipCorridors.set(chosenKey, usage + 1);
+    const nudge = usage > 0 ? ((usage % 2 === 1 ? 1 : -1) * Math.min(0.05, usage * 0.03)) : 0;
+    return bestX + nudge;
+  };
+
   rawEdges.forEach((edge, idx) => {
     const src = nodeMap.get(edge.from);
     const dst = nodeMap.get(edge.to);
@@ -322,7 +377,7 @@ export function computeArchitectureLayout(slide, topY, contentH) {
         // Non-adjacent nodes in the same tier: detour cleanly via the gap channel above/below the tier
         const layer = layerBoxes[src.layerIndex];
         const useTopGap = src.layerIndex > 0;
-        const offset = (channelUse % 2) * 0.06;
+        const offset = (channelUse % 2) * Math.min(0.06, layerGap * 0.25);
         channelUse += 1;
         const channelY = useTopGap
           ? layer.y - layerGap * 0.45 - offset
@@ -381,24 +436,82 @@ export function computeArchitectureLayout(slide, topY, contentH) {
       const y2 = goingDown ? dst.y : dst.y + dst.h;
       const x1 = src.cx;
       const x2 = dst.cx;
-      if (Math.abs(x1 - x2) < 0.15) {
-        const xm = (x1 + x2) / 2;
-        points = [{ x: xm, y: y1 }, { x: xm, y: y2 }];
-        labelPos = { x: xm, y: (y1 + y2) / 2 };
-      } else {
-        const midY = (y1 + y2) / 2;
+      const hasLayerIndices = typeof src.layerIndex === 'number' && typeof dst.layerIndex === 'number';
+      const layerSpan = hasLayerIndices ? Math.abs(dst.layerIndex - src.layerIndex) : 1;
+
+      if (hasLayerIndices && layerSpan > 1) {
+        // Skip-layer edge: NEVER cut through intermediate layer nodes or place labels on top of them.
+        // Route out into the adjacent inter-layer gap, traverse a clear vertical corridor, then enter target gap.
+        const minLayerIdx = Math.min(src.layerIndex, dst.layerIndex);
+        const maxLayerIdx = Math.max(src.layerIndex, dst.layerIndex);
+        const exitGapIdx = goingDown ? src.layerIndex : src.layerIndex - 1;
+        const enterGapIdx = goingDown ? dst.layerIndex - 1 : dst.layerIndex;
+        const exitGapY = interLayerGapY(exitGapIdx);
+        const enterGapY = interLayerGapY(enterGapIdx);
+        const corridorX = pickSkipCorridorX(src, dst, minLayerIdx, maxLayerIdx);
         points = [
           { x: x1, y: y1 },
-          { x: x1, y: midY },
-          { x: x2, y: midY },
+          { x: x1, y: exitGapY },
+          { x: corridorX, y: exitGapY },
+          { x: corridorX, y: enterGapY },
+          { x: x2, y: enterGapY },
           { x: x2, y: y2 }
         ];
-        labelPos = { x: (x1 + x2) / 2, y: midY };
+        const exitSpan = Math.abs(corridorX - x1);
+        const enterSpan = Math.abs(corridorX - x2);
+        if (exitSpan >= enterSpan) {
+          labelPos = { x: (x1 + corridorX) / 2, y: exitGapY };
+        } else {
+          labelPos = { x: (x2 + corridorX) / 2, y: enterGapY };
+        }
+      } else {
+        const gapY = hasLayerIndices
+          ? interLayerGapY(Math.min(src.layerIndex, dst.layerIndex))
+          : (y1 + y2) / 2;
+        if (Math.abs(x1 - x2) < 0.15) {
+          const xm = (x1 + x2) / 2;
+          points = [{ x: xm, y: y1 }, { x: xm, y: y2 }];
+          labelPos = { x: xm, y: gapY };
+        } else {
+          points = [
+            { x: x1, y: y1 },
+            { x: x1, y: gapY },
+            { x: x2, y: gapY },
+            { x: x2, y: y2 }
+          ];
+          labelPos = { x: (x1 + x2) / 2, y: gapY };
+        }
       }
     }
 
     edges.push({ ...edge, index: idx, points, labelPos });
   });
+
+  // De-conflict edge label pills that land near each other on the same inter-layer gap
+  const placedLabelRects = [];
+  for (const edge of edges) {
+    if (!edge.label || !edge.labelPos) continue;
+    const pillW = Math.min(2.1, Math.max(0.58, visualUnits(edge.label) * 0.12 + 0.28));
+    const pillH = 0.24;
+    let lx = edge.labelPos.x;
+    const ly = edge.labelPos.y;
+    const collides = (cx, cy) => placedLabelRects.some((r) => (
+      Math.abs(cx - r.cx) < (pillW + r.w) / 2 + 0.08
+      && Math.abs(cy - r.cy) < (pillH + r.h) / 2 + 0.04
+    ));
+    if (collides(lx, ly)) {
+      const step = pillW * 0.65 + 0.18;
+      for (const delta of [step, -step, step * 2, -step * 2]) {
+        const candidateX = Math.max(totalX + labelColW + pillW / 2, Math.min(totalX + mainW - pillW / 2, lx + delta));
+        if (!collides(candidateX, ly)) {
+          lx = candidateX;
+          break;
+        }
+      }
+    }
+    edge.labelPos = { x: lx, y: ly };
+    placedLabelRects.push({ cx: lx, cy: ly, w: pillW, h: pillH });
+  }
 
   // If no explicit edges were supplied, draw subtle vertical tier flow arrows between adjacent layers
   const autoTierArrows = [];
@@ -453,29 +566,31 @@ export function renderArchitectureToPptx(slideObj, slide, deck, topY, contentH) 
       line: { color: theme.border, width: 1 }
     });
     // Left tier header band
+    const labelInset = layer.h < 0.72 ? 0.04 : 0.06;
     slideObj.addShape(labelBox.shape, {
-      x: layer.x + 0.06, y: layer.y + 0.06, w: layer.labelW - 0.10, h: layer.h - 0.12, ...labelBox.extra,
+      x: layer.x + labelInset, y: layer.y + labelInset, w: layer.labelW - 0.10, h: Math.max(0.20, layer.h - labelInset * 2), ...labelBox.extra,
       fill: { color: tone.fill },
       line: { color: tone.stroke, width: 1 }
     });
     slideObj.addShape('rect', {
-      x: layer.x + 0.06, y: layer.y + 0.12, w: 0.06, h: layer.h - 0.24,
+      x: layer.x + labelInset, y: layer.y + labelInset * 1.5, w: 0.06, h: Math.max(0.14, layer.h - labelInset * 3),
       fill: { color: tone.stroke }, line: { type: 'none' }
     });
-    const hasBadge = Boolean(layer.badge);
+    const hasBadge = Boolean(layer.badge) && layer.h >= 0.62;
     if (hasBadge) {
       slideObj.addText(layer.badge.toUpperCase(), {
-        x: layer.x + 0.18, y: layer.y + 0.14, w: layer.labelW - 0.30, h: 0.22,
-        fontFace: latin, fontSize: 8.5, bold: true, color: tone.badge, margin: 0
+        x: layer.x + 0.18, y: layer.y + (layer.h < 0.80 ? 0.07 : 0.14), w: layer.labelW - 0.30, h: layer.h < 0.80 ? 0.17 : 0.22,
+        fontFace: latin, fontSize: layer.h < 0.80 ? 7.5 : 8.5, bold: true, color: tone.badge, margin: 0
       });
     }
+    const layerTitleSize = layer.h < 0.65 ? 9.5 : (layer.h < 0.85 ? 10.5 : (layer.h < 1.1 ? 11.5 : 13));
     slideObj.addText(layer.title, {
       x: layer.x + 0.18,
-      y: hasBadge ? layer.y + 0.34 : layer.y + 0.12,
+      y: hasBadge ? layer.y + (layer.h < 0.80 ? 0.24 : 0.34) : layer.y + (layer.h < 0.80 ? 0.05 : 0.12),
       w: layer.labelW - 0.30,
-      h: hasBadge ? layer.h - 0.44 : layer.h - 0.24,
+      h: hasBadge ? Math.max(0.22, layer.h - (layer.h < 0.80 ? 0.30 : 0.44)) : Math.max(0.22, layer.h - (layer.h < 0.80 ? 0.10 : 0.24)),
       fontFace: cjk,
-      fontSize: layer.h < 1.1 ? 11.5 : 13,
+      fontSize: layerTitleSize,
       bold: true,
       color: theme.title,
       valign: 'middle',
@@ -506,7 +621,10 @@ export function renderArchitectureToPptx(slideObj, slide, deck, topY, contentH) 
           fill: { color: nodeTone.stroke }, line: { type: 'none' }
         });
       }
-      const padTop = isStore ? 0.20 : 0.09;
+      const compactNode = node.h < 0.62;
+      const veryCompactNode = node.h < 0.50;
+      const padTop = isStore ? (compactNode ? 0.12 : 0.20) : (veryCompactNode ? 0.04 : (compactNode ? 0.055 : 0.09));
+      const padBottom = veryCompactNode ? 0.03 : (compactNode ? 0.045 : 0.06);
       const hasDetail = Boolean(node.detail);
       const hasTag = Boolean(node.tag) && node.h >= 0.95;
       let cursorY = node.y + padTop;
@@ -517,16 +635,23 @@ export function renderArchitectureToPptx(slideObj, slide, deck, topY, contentH) 
         });
         cursorY += 0.20;
       }
-      const titleH = hasDetail ? Math.min(0.36, (node.y + node.h - cursorY) * 0.48) : (node.y + node.h - cursorY - 0.06);
+      const availNodeH = Math.max(0.20, node.y + node.h - cursorY - padBottom);
+      const titleH = hasDetail ? Math.min(compactNode ? 0.24 : 0.36, availNodeH * 0.50) : availNodeH;
+      const nodeTitleSize = veryCompactNode
+        ? (node.w < 1.8 ? 8.5 : 9.5)
+        : (compactNode ? (node.w < 1.8 ? 9.5 : 10.5) : (node.w < 1.8 ? 10.5 : 12));
+      const nodeDetailSize = veryCompactNode
+        ? (node.w < 1.8 ? 7.2 : 7.8)
+        : (compactNode ? (node.w < 1.8 ? 7.8 : 8.5) : (node.w < 1.8 ? 8.5 : 9.5));
       slideObj.addText(node.label, {
-        x: node.x + 0.10, y: cursorY, w: node.w - 0.20, h: Math.max(0.24, titleH),
-        fontFace: cjk, fontSize: node.w < 1.8 ? 10.5 : 12, bold: true, color: theme.title,
+        x: node.x + 0.08, y: cursorY, w: node.w - 0.16, h: Math.max(0.18, titleH),
+        fontFace: cjk, fontSize: nodeTitleSize, bold: true, color: theme.title,
         align: 'center', valign: hasDetail ? 'bottom' : 'middle', margin: 0
       });
       if (hasDetail) {
         slideObj.addText(node.detail, {
-          x: node.x + 0.10, y: cursorY + titleH + 0.02, w: node.w - 0.20, h: Math.max(0.22, node.y + node.h - cursorY - titleH - 0.08),
-          fontFace: cjk, fontSize: node.w < 1.8 ? 8.5 : 9.5, color: theme.muted,
+          x: node.x + 0.08, y: cursorY + titleH + (compactNode ? 0.01 : 0.02), w: node.w - 0.16, h: Math.max(0.16, node.y + node.h - cursorY - titleH - padBottom - (compactNode ? 0.01 : 0.02)),
+          fontFace: cjk, fontSize: nodeDetailSize, color: theme.muted,
           align: 'center', valign: 'top', margin: 0
         });
       }
@@ -614,10 +739,20 @@ export function renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx,
   const isCorporateDiagram = Boolean(theme.diagramTones);
   for (const layer of layout.layerBoxes) {
     const tone = resolveDiagramTone(layer.tone, theme, layer.layerIndex);
+    const compactLayer = layer.h < 0.85;
+    const veryCompactLayer = layer.h < 0.65;
+    const labelStyle = veryCompactLayer
+      ? 'left:4px;top:4px;bottom:4px;padding:3px 8px;'
+      : (compactLayer ? 'left:5px;top:5px;bottom:5px;padding:4px 9px;' : '');
+    const layerTitleStyle = veryCompactLayer
+      ? 'font-size:12.5px;line-height:1.15;'
+      : (compactLayer ? 'font-size:14px;line-height:1.18;' : '');
+    const layerBadgeStyle = compactLayer ? 'font-size:9.5px;margin-bottom:1px;' : '';
+    const showLayerBadge = Boolean(layer.badge) && layer.h >= 0.62;
     parts.push(`<div class="diag-layer" style="left:${inToPx(layer.x)}px;top:${inToPx(layer.y)}px;width:${inToPx(layer.w)}px;height:${inToPx(layer.h)}px;">
-      <div class="diag-layer-label" style="width:${inToPx(layer.labelW - 0.10)}px;background:${hexCss(tone.fill)};border-color:${hexCss(tone.stroke)};border-left:5px solid ${hexCss(tone.stroke)};">
-        ${layer.badge ? `<div class="diag-badge" style="color:${hexCss(tone.badge)};">${escapeHtml(layer.badge)}</div>` : ''}
-        <div class="diag-layer-title">${escapeHtml(layer.title)}</div>
+      <div class="diag-layer-label" style="${labelStyle}width:${inToPx(layer.labelW - 0.10)}px;background:${hexCss(tone.fill)};border-color:${hexCss(tone.stroke)};border-left:5px solid ${hexCss(tone.stroke)};">
+        ${showLayerBadge ? `<div class="diag-badge" style="color:${hexCss(tone.badge)};${layerBadgeStyle}">${escapeHtml(layer.badge)}</div>` : ''}
+        <div class="diag-layer-title" style="${layerTitleStyle}">${escapeHtml(layer.title)}</div>
       </div>
     </div>`);
     for (const node of layer.nodes) {
@@ -627,11 +762,20 @@ export function renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx,
       const nodeBorderColor = isCorporateDiagram && !node.emphasis ? theme.border : nodeTone.stroke;
       const borderW = node.emphasis ? 1.8 : (isCorporateDiagram ? 1 : 1.5);
       const topW = isCorporateDiagram ? 3 : 4;
+      const compactNode = node.h < 0.62;
+      const veryCompactNode = node.h < 0.50;
+      const nodePadding = veryCompactNode ? '2px 6px' : (compactNode ? '4px 8px' : '8px 10px');
+      const nodeTitleStyle = veryCompactNode
+        ? 'font-size:11.5px;line-height:1.12;'
+        : (compactNode ? 'font-size:13px;line-height:1.16;' : '');
+      const nodeDetailStyle = veryCompactNode
+        ? 'font-size:9.5px;line-height:1.14;margin-top:1px;'
+        : (compactNode ? 'font-size:10.5px;line-height:1.18;margin-top:2px;' : '');
       parts.push(box(`arch-${node.id || `${layer.layerIndex}-${node.nodeIndex}`}`, node.x, node.y, node.w, node.h,
-        `padding:8px 10px;border-radius:${radius};background:${hexCss(nodeBg)};border:${borderW}px solid ${hexCss(nodeBorderColor)};border-top:${topW}px solid ${hexCss(nodeTone.stroke)};display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;`,
+        `padding:${nodePadding};border-radius:${radius};background:${hexCss(nodeBg)};border:${borderW}px solid ${hexCss(nodeBorderColor)};border-top:${topW}px solid ${hexCss(nodeTone.stroke)};display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;`,
         `${node.tag && node.h >= 0.95 ? `<div class="diag-badge" style="color:${hexCss(nodeTone.badge)};">${escapeHtml(node.tag)}</div>` : ''}
-         <div class="diag-node-title">${escapeHtml(node.label)}</div>
-         ${node.detail ? `<div class="diag-node-detail">${escapeHtml(node.detail)}</div>` : ''}`));
+         <div class="diag-node-title" style="${nodeTitleStyle}">${escapeHtml(node.label)}</div>
+         ${node.detail ? `<div class="diag-node-detail" style="${nodeDetailStyle}">${escapeHtml(node.detail)}</div>` : ''}`));
     }
   }
 
@@ -841,12 +985,8 @@ export function computeFlowchartLayout(slide, topY, contentH) {
     });
   }
 
-  // Route edges cleanly (forward orthogonal + dedicated outer channel for skip-rank & loop-back edges)
+  // Route edges cleanly (forward orthogonal + concentric outer channels for skip-rank & loop-back edges)
   let loopIdx = 0;
-  let skipChannelRight = 0;
-  let skipChannelLeft = 0;
-  let skipChannelTop = 0;
-  let skipChannelBottom = 0;
   const routedEdges = [];
   const allMinX = Math.min(...placedNodes.map((n) => n.x));
   const allMaxX = Math.max(...placedNodes.map((n) => n.x + n.w));
@@ -870,6 +1010,52 @@ export function computeFlowchartLayout(slide, topY, contentH) {
       return n.x + n.w >= xMin && n.x <= xMax;
     });
   };
+
+  // Pre-assign concentric skip-rank channel slots (shorter rank spans inner, wider spans outer -> zero crossings)
+  // and distribute shared entry ports on destination nodes so converging arrows never pile onto the same point.
+  const skipChannelByEdgeIdx = new Map();
+  const skipPortOffsetByEdgeIdx = new Map();
+  const skipBuckets = { top: [], bottom: [], left: [], right: [] };
+  const dstPortGroups = new Map();
+
+  edges.forEach((edge, idx) => {
+    if (backEdgeSet.has(idx)) return;
+    const src = placedMap.get(edge.from);
+    const dst = placedMap.get(edge.to);
+    if (!src || !dst || src.rank === dst.rank || !hasIntermediateBlock(src, dst)) return;
+    const span = Math.abs(dst.rank - src.rank);
+    if (direction === 'LR') {
+      const useTop = src.cy <= usableY + usableH * 0.5;
+      const side = useTop ? 'top' : 'bottom';
+      skipBuckets[side].push({ idx, span, srcCx: src.cx });
+      const portKey = `${dst.id}:${side}`;
+      if (!dstPortGroups.has(portKey)) dstPortGroups.set(portKey, []);
+      dstPortGroups.get(portKey).push({ idx, span, srcCx: src.cx });
+    } else {
+      const useRight = src.cx >= usableX + usableW * 0.5;
+      const side = useRight ? 'right' : 'left';
+      skipBuckets[side].push({ idx, span, srcCy: src.cy });
+      const portKey = `${dst.id}:${side}`;
+      if (!dstPortGroups.has(portKey)) dstPortGroups.set(portKey, []);
+      dstPortGroups.get(portKey).push({ idx, span, srcCy: src.cy });
+    }
+  });
+
+  for (const list of Object.values(skipBuckets)) {
+    list.sort((a, b) => a.span - b.span || a.idx - b.idx);
+    list.forEach((item, rankSlot) => {
+      skipChannelByEdgeIdx.set(item.idx, rankSlot);
+    });
+  }
+  for (const group of dstPortGroups.values()) {
+    if (group.length <= 1) continue;
+    // Order left-to-right (or top-to-bottom) by source position so shorter inner arches land on the inner side
+    group.sort((a, b) => (a.srcCx ?? a.srcCy ?? 0) - (b.srcCx ?? b.srcCy ?? 0) || b.span - a.span);
+    group.forEach((item, pos) => {
+      const frac = 0.28 + (0.44 * pos) / (group.length - 1);
+      skipPortOffsetByEdgeIdx.set(item.idx, frac);
+    });
+  }
 
   edges.forEach((edge, idx) => {
     const src = placedMap.get(edge.from);
@@ -909,22 +1095,23 @@ export function computeFlowchartLayout(slide, topY, contentH) {
         points = [{ x: src.cx, y: y1 }, { x: dst.cx, y: y2 }];
         labelPos = { x: src.cx + 0.36, y: (y1 + y2) / 2 };
       } else if (hasIntermediateBlock(src, dst)) {
-        // Detour cleanly above or below intermediate ranks so arrows never cut behind nodes!
+        // Concentric detour above or below intermediate ranks so arrows never cut behind nodes or cross each other!
         const useTop = src.cy <= usableY + usableH * 0.5;
+        const slot = skipChannelByEdgeIdx.get(idx) ?? 0;
         const gutterY = useTop
-          ? Math.max(areaY + 0.08, allMinY - 0.26 - skipChannelTop * 0.20)
-          : Math.min(areaY + areaH - 0.08, allMaxY + 0.26 + skipChannelBottom * 0.20);
-        if (useTop) skipChannelTop += 1;
-        else skipChannelBottom += 1;
+          ? Math.max(areaY + 0.10, allMinY - 0.24 - slot * 0.26)
+          : Math.min(areaY + areaH - 0.10, allMaxY + 0.24 + slot * 0.26);
         const exitY = useTop ? src.y : src.y + src.h;
         const enterY = useTop ? dst.y : dst.y + dst.h;
+        const portFrac = skipPortOffsetByEdgeIdx.get(idx);
+        const enterX = portFrac !== undefined ? dst.x + dst.w * portFrac : dst.cx;
         points = [
           { x: src.cx, y: exitY },
           { x: src.cx, y: gutterY },
-          { x: dst.cx, y: gutterY },
-          { x: dst.cx, y: enterY }
+          { x: enterX, y: gutterY },
+          { x: enterX, y: enterY }
         ];
-        labelPos = { x: (src.cx + dst.cx) / 2, y: gutterY };
+        labelPos = { x: (src.cx + enterX) / 2, y: gutterY };
       } else {
         const x1 = src.x + src.w;
         const y1 = src.cy;
@@ -963,22 +1150,23 @@ export function computeFlowchartLayout(slide, topY, contentH) {
         points = [{ x: x1, y: src.cy }, { x: x2, y: dst.cy }];
         labelPos = { x: (x1 + x2) / 2, y: src.cy - 0.14 };
       } else if (hasIntermediateBlock(src, dst)) {
-        // Detour via outer left/right gutter so skip-rank connectors never cut behind intermediate boxes!
+        // Concentric detour via outer left/right gutter so skip-rank connectors never cut behind intermediate boxes!
         const useRight = src.cx >= usableX + usableW * 0.5;
+        const slot = skipChannelByEdgeIdx.get(idx) ?? 0;
         const gutterX = useRight
-          ? Math.min(areaX + areaW - 0.16, allMaxX + 0.34 + skipChannelRight * 0.22)
-          : Math.max(areaX + 0.16, allMinX - 0.34 - skipChannelLeft * 0.22);
-        if (useRight) skipChannelRight += 1;
-        else skipChannelLeft += 1;
+          ? Math.min(areaX + areaW - 0.16, allMaxX + 0.30 + slot * 0.26)
+          : Math.max(areaX + 0.16, allMinX - 0.30 - slot * 0.26);
         const exitX = useRight ? src.x + src.w : src.x;
         const enterX = useRight ? dst.x + dst.w : dst.x;
+        const portFrac = skipPortOffsetByEdgeIdx.get(idx);
+        const enterY = portFrac !== undefined ? dst.y + dst.h * portFrac : dst.cy;
         points = [
           { x: exitX, y: src.cy },
           { x: gutterX, y: src.cy },
-          { x: gutterX, y: dst.cy },
-          { x: enterX, y: dst.cy }
+          { x: gutterX, y: enterY },
+          { x: enterX, y: enterY }
         ];
-        labelPos = { x: gutterX, y: (src.cy + dst.cy) / 2 };
+        labelPos = { x: gutterX, y: (src.cy + enterY) / 2 };
       } else {
         const y1 = src.y + src.h;
         const y2 = dst.y;

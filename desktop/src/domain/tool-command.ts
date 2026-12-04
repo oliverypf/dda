@@ -249,6 +249,38 @@ export const outputTailForToolEvent = (
   limit = 800
 ): string => (typeof payload.outputTail === 'string' ? payload.outputTail.slice(0, limit) : '');
 
+/**
+ * Decide whether a failed process step's raw `outputTail` should be folded into
+ * a `<details>` block instead of expanding inline:
+ * - Always fold when a structured `failureSummary` is already shown.
+ * - Inside a `tool-group` list, fold multi-line (> 4 lines) or long (> 220 chars)
+ *   output so a single failed command cannot overflow the group's scroll viewport
+ *   and clip surrounding steps.
+ * - On standalone rows, fold very long output (> 8 lines or > 400 chars).
+ */
+export const processOutputDisclosure = (
+  outputTail: string | undefined,
+  options: { hasSummary?: boolean; grouped?: boolean } = {}
+): { collapse: boolean; summaryLabel: string; lineCount: number } => {
+  const text = typeof outputTail === 'string' ? outputTail : '';
+  if (!text) return { collapse: false, summaryLabel: '', lineCount: 0 };
+  const lineCount = text.replace(/\r\n/gu, '\n').split('\n').length;
+  if (options.hasSummary) {
+    return { collapse: true, summaryLabel: '查看原始输出尾部', lineCount };
+  }
+  const shouldFold = options.grouped
+    ? (lineCount > 4 || text.length > 220)
+    : (lineCount > 8 || text.length > 400);
+  if (!shouldFold) {
+    return { collapse: false, summaryLabel: '', lineCount };
+  }
+  return {
+    collapse: true,
+    summaryLabel: lineCount > 1 ? `查看输出详情（${lineCount} 行）` : '查看输出详情',
+    lineCount
+  };
+};
+
 /** Exit code carried on a process tool event, or null when the process ended without one. */
 export const exitCodeForToolEvent = (payload: Record<string, unknown>): number | null | undefined => {
   if (Number.isInteger(payload.exitCode)) return payload.exitCode as number;

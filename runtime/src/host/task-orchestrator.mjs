@@ -73,7 +73,7 @@ import { open, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { canonicalWorkspacePath } from '../platform/workspace-path.mjs';
 import { sameThreadWorkspace, threadHomeForWorkspace } from '../thread-workspace.mjs';
-import { assessStorageCapacity, assertStorageCapacityForRun, DEFAULT_MAX_BYTES } from '../storage-capacity.mjs';
+import { assessStorageCapacity, DEFAULT_MAX_BYTES } from '../storage-capacity.mjs';
 import { createDecisionEngine } from '../decision/engine.mjs';
 import { createJevClient } from '../decision/jev-client.mjs';
 import { arg, argValue, argValuesAll, capabilityNames, command, csv, currentEventOutput, executionMode, hasFlag, hostRunState, modelOverridesFromArgs, normalizeTaskSessionId, parseBoolean, parseNetworkTargets, writeStdout } from './cli-args-and-commands.mjs';
@@ -453,7 +453,7 @@ export async function runTask() {
   const capacityStartedAt = Date.now();
   const [migrationResult, capacityResult] = await Promise.allSettled([
     migrationCheckPromise,
-    assertStorageCapacityForRun(storageCapacityOptions)
+    assessStorageCapacity(storageCapacityOptions)
   ]);
   if (migrationResult.status === 'rejected') {
     cleanupTaskResources();
@@ -462,37 +462,13 @@ export async function runTask() {
   let storageCapacity;
   if (capacityResult.status === 'fulfilled') {
     storageCapacity = capacityResult.value;
+    if (storageCapacity.level === 'HARD_LIMIT') {
+      logger.warn(`storage capacity advisory threshold exceeded, continuing without hard block | runId=${runId} | totalBytes=${storageCapacity.totalBytes} | maxBytes=${storageCapacity.maxBytes} | ratio=${storageCapacity.ratio.toFixed(4)}`);
+    }
     logger.info(`run phase complete | runId=${runId} | phase=STORAGE_CAPACITY_CHECK | durationMs=${Date.now() - capacityStartedAt}`);
   } else {
     const error = capacityResult.reason;
-    let recovered;
-    if (error?.message === 'STORAGE_CAPACITY_HARD_LIMIT'
-      && typeof harnessEventStorePath === 'string'
-      && /\.db$/iu.test(harnessEventStorePath)
-      && existsSync(harnessEventStorePath)) {
-      try {
-        const { relieveStorageCapacity } = await import('../harness-event-archive.mjs');
-        const relief = await relieveStorageCapacity({
-          harnessPath: harnessEventStorePath,
-          assess: () => assessStorageCapacity(storageCapacityOptions),
-          targetRatio: storageCapacityOptions.criticalRatio,
-          excludeRunIds: [runId]
-        });
-        if (relief.movedEventCount > 0) {
-          logger.info(`auto-migrated stale runs to relieve storage capacity | runId=${runId} | movedRunCount=${relief.movedRunCount} | movedEventCount=${relief.movedEventCount}`);
-          recovered = await assertStorageCapacityForRun(storageCapacityOptions);
-        }
-      } catch (reliefError) {
-        logger.warn(`automatic stale-run migration failed during capacity check | runId=${runId} | error=${reliefError instanceof Error ? reliefError.message : String(reliefError)}`);
-      }
-    }
-    if (!recovered) {
-      logger.error(`run initialization failed | runId=${runId} | phase=STORAGE_CAPACITY_CHECK | error=${error instanceof Error ? `${error.message} | stack=${error.stack ?? ''}` : String(error)}`);
-      cleanupTaskResources();
-      throw error;
-    }
-    storageCapacity = recovered;
-    logger.info(`run phase complete | runId=${runId} | phase=STORAGE_CAPACITY_CHECK | durationMs=${Date.now() - capacityStartedAt} | autoRelieved=true`);
+    logger.warn(`storage capacity check skipped | runId=${runId} | phase=STORAGE_CAPACITY_CHECK | error=${error instanceof Error ? error.message : String(error)}`);
   }
   const taskHarnessEventStoreInstance = harnessEventStorePath
     ? createMeteredHarnessEventStore({
@@ -870,6 +846,7 @@ export async function runTask() {
   let root;
   let mcpHost;
   let playwrightHost;
+  let subagentCoordinator;
   let currentTaskClass;
   const progressSnapshot = () => {
     const snapshot = harnessProgress.snapshot();
@@ -1199,6 +1176,7 @@ export async function runTask() {
     deferredWorkspace,
     getWorkspaceRoot: () => workspaceRoot,
     setWorkspaceRoot: (value) => { workspaceRoot = value; },
+    getParentFacts: () => taskContextFacts,
     getThread: () => thread,
     setThread: (value) => { thread = value; },
     threads,
@@ -1216,6 +1194,7 @@ export async function runTask() {
     mcpConfigPath,
     leaseTtlMs,
     requestApproval,
+    cancelSubagentApproval: (subagentId) => approvalSession.cancelSubagent(subagentId),
     gateDecisionFor,
     approvalContexts,
     approvalInterface,
@@ -1255,6 +1234,7 @@ export async function runTask() {
   } = wired;
   mcpHost = wired.mcpHost;
   playwrightHost = wired.playwrightHost;
+  subagentCoordinator = wired.subagentCoordinator;
   evolutionEvaluator = wired.evolutionEvaluator;
   evolutionEvaluationError = wired.evolutionEvaluationError;
   pluginGovernance = wired.pluginGovernance;
@@ -1552,6 +1532,32 @@ export async function runTask() {
           ...(stepFacts.length ? { taskContextFacts: stepFacts } : {}),
           onToolCall: async (call) => {
             if (needsProjectTool(call.name)) await ensureProjectWorkspace();
+            if (call.name === 'subagent.run_parallel') {
+              const requestedTasks = Array.isArray(call.request?.tasks) ? call.request.tasks : [];
+              if (readOnlyStep && requestedTasks.some((item) => item?.mode === 'workspace_write')) {
+                return {
+                  allow: false,
+                  errorCode: 'SUBAGENT_WRITE_FORBIDDEN_IN_READONLY',
+                  message: 'workspace_write subagents cannot run during a read-only step; use mode="readonly" instead.',
+                  nextAction: 'USE_READONLY_SUBAGENTS'
+                };
+              }
+              return { allow: true };
+            }
+            if (call.name === 'subagent.wait' || call.name === 'subagent.followup' || call.name === 'subagent.interrupt') {
+              return { allow: true };
+            }
+            if (call.name === 'subagent.integrate') {
+              if (readOnlyStep && call.request?.action === 'merge') {
+                return {
+                  allow: false,
+                  errorCode: 'SUBAGENT_WRITE_FORBIDDEN_IN_READONLY',
+                  message: 'Merging subagent worktree changes is not permitted during a read-only step.',
+                  nextAction: 'USE_INSPECT_ONLY'
+                };
+              }
+              return { allow: true };
+            }
             if (call.name === 'user.clarify') {
               const question = safeRuntimeMessage(call.clarificationQuestion);
               const clarificationOptions = Array.isArray(call.clarificationOptions) ? call.clarificationOptions : [];
@@ -3551,13 +3557,14 @@ export async function runTask() {
         process.stdin.unref?.();
         process.stdin.destroy?.();
       }
+      await Promise.resolve(subagentCoordinator?.cleanupOnRunExit?.()).catch(() => {});
       await Promise.resolve(mcpHost?.close?.()).catch(() => {});
       await Promise.resolve(playwrightHost?.close?.()).catch(() => {});
       if (root) await root.fiber.dispose();
       // Proactive hot->cold migration: after the run has settled and flushed,
       // if the live SQLite database has reached WARNING (>=70%) or higher,
-      // migrate settled stale runs into `.archive.db` and VACUUM so normal
-      // day-to-day usage never hits STORAGE_CAPACITY_HARD_LIMIT.
+      // migrate settled stale runs into `.archive.db` and VACUUM to keep the
+      // live database compact.
       if (typeof harnessEventStorePath === 'string'
         && /\.db$/iu.test(harnessEventStorePath)
         && existsSync(harnessEventStorePath)) {

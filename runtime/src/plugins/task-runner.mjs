@@ -53,6 +53,11 @@ import {
   executionToolAllowed,
   normalizeExecutionProfile
 } from '../decision/bounded-judgments.mjs';
+import {
+  inspectGitDeliveryShellCommand,
+  isPureGitDeliveryRequest,
+  requestsGitPush
+} from '../git-commit-scope.mjs';
 
 const NON_RETRYABLE_MODEL_CODES = new Set(['context_length_exceeded', 'content_filter']);
 const formatWorktreeNotice = (worktree) => {
@@ -137,15 +142,16 @@ const isContextOverflowError = (error) =>
 // 工具轮数上限可通过 DDA_MAX_TOOL_ROUNDS 调整（1-128），默认 64。
 // 给足真实工程任务（检索、修改、编译、测试、提交）所需的执行轮次。
 const DEFAULT_MAX_TOOL_ROUNDS = 64;
+const GIT_DELIVERY_MAX_TOOL_ROUNDS = 16;
 const MAX_TOOL_ROUNDS = 128;
 const DEFAULT_MAX_TOOL_CALLS_PER_ROUND = 16;
 const MAX_TOOL_CALLS_PER_ROUND = 64;
 // 惰性求值：每次 run 读取一次，测试用例可在运行前通过环境变量覆盖。
-const resolveMaxToolRounds = (requestedValue) => {
+const resolveMaxToolRounds = (requestedValue, { defaultLimit = DEFAULT_MAX_TOOL_ROUNDS } = {}) => {
   const raw = requestedValue ?? process.env.DDA_MAX_TOOL_ROUNDS;
-  if (raw === undefined || String(raw).trim() === '') return DEFAULT_MAX_TOOL_ROUNDS;
+  if (raw === undefined || String(raw).trim() === '') return defaultLimit;
   const requested = Number(raw);
-  if (!Number.isFinite(requested) || requested <= 0) return DEFAULT_MAX_TOOL_ROUNDS;
+  if (!Number.isFinite(requested) || requested <= 0) return defaultLimit;
   return Math.min(MAX_TOOL_ROUNDS, Math.max(1, Math.trunc(requested)));
 };
 const resolveMaxToolCallsPerRound = () => {
@@ -219,6 +225,7 @@ const HOST_FOCUS_PROBE_ESCAPE = [
 ].join(' ');
 const HOST_LOOP_CONCLUSION = 'HOST_TASK_CONCLUSION: Recent workspace reads produced no new evidence. Finish from HOST_TASK_CONTEXT: answer, or state exactly what could not be read and why.';
 const HOST_GATE_DENIAL_CONCLUSION = 'HOST_TASK_CONCLUSION: Consecutive tool requests were blocked by host policy or scope limits. Do not repeat blocked paths or commands; synthesize the confirmed findings so far and state clearly what permission or input is needed next.';
+const HOST_GIT_DELIVERY_CONCLUSION = 'HOST_TASK_CONCLUSION: The requested git delivery command succeeded. Tools are disabled for this final turn. Do not inspect for or chase additional concurrent worktree edits. Summarize the branch, commit hash(es), push result (if requested), and any skipped auto-excluded or remaining uncommitted entries concisely.';
 const HOST_LOOP_LIMIT_SYNTHESIS = 'HOST_TASK_CONCLUSION: Tool-round budget reached. Tools are disabled for this final turn. Summarize all verified findings, completed changes, and any remaining step or blocker clearly for the user without emitting tool calls.';
 
 const safeErrorCode = (error) => {
@@ -236,10 +243,11 @@ const safeErrorMessage = (error, fallback = '') => {
   return normalized || fallback || code;
 };
 
-const gateView = (name, request) => {
+const gateView = (name, request, definition) => {
   if (isWebLookupTool(name)) return { name, request: webLookupRequest(name, request) ?? {} };
   if (name === 'user.clarify') return { name, request: normalizeClarifyToolInput(request) ?? {} };
-  return { name, request: request ?? {} };
+  const normalized = normalizeModelToolArguments(name, request, definition).args;
+  return { name, request: normalized ?? {} };
 };
 
 const f9ArgumentsDigest = (_name, argsJson) => sha256Digest(argsJson);
@@ -536,11 +544,13 @@ const isWorkspacePathTool = (name) => WORKSPACE_PATH_TOOLS.has(name);
 const isWorkspaceContentTool = (name) => name === 'workspace.read' || name === 'workspace.focus'
   || name === 'kernel.workspace_read' || name === 'kernel.workspace_focus';
 
-// Soft upper bounds on read-only observation tools: when a model asks for a
-// slightly wider read/search window (e.g. workspace.grep contextLines: 25),
-// clamp positive integers to the schema maximum instead of burning a round on
-// TOOL_INVALID_INPUT. Negative or non-integer values still fail validation.
-const READONLY_WORKSPACE_CLAMPABLE_BOUNDS = Object.freeze({
+// Soft upper bounds on observation and command tools: when a model asks for a
+// slightly wider read/search window (e.g. workspace.grep contextLines: 25) or
+// output/timeout bound (e.g. shell.execute maxOutputChars: 65536), clamp
+// positive integers to the schema maximum instead of burning a round on
+// TOOL_INVALID_INPUT. Negative, zero, or non-integer values still fail
+// validation.
+const TOOL_CLAMPABLE_BOUNDS = Object.freeze({
   'workspace.grep': Object.freeze(['contextLines', 'maxMatches']),
   'workspace.find': Object.freeze(['maxResults']),
   'workspace.read': Object.freeze(['maxChars']),
@@ -551,11 +561,85 @@ const READONLY_WORKSPACE_CLAMPABLE_BOUNDS = Object.freeze({
   'kernel.workspace_grep': Object.freeze(['contextLines', 'maxMatches']),
   'kernel.workspace_find': Object.freeze(['maxResults']),
   'kernel.workspace_read': Object.freeze(['maxChars']),
-  'kernel.workspace_focus': Object.freeze(['maxChars'])
+  'kernel.workspace_focus': Object.freeze(['maxChars']),
+  'shell.execute': Object.freeze(['maxOutputBytes', 'maxOutputChars', 'timeoutMs']),
+  'test.execute': Object.freeze(['maxOutputBytes', 'maxOutputChars', 'timeoutMs'])
 });
 
+const hasOwnKey = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+
+/**
+ * Normalize common model-emitted parameter aliases for grep/find and
+ * output/timeout bounds on process tools before strict ToolRegistry schema
+ * validation.
+ *
+ * Security invariant: command/args/cwd/input and unknown non-alias keys (such
+ * as env or shell flags) are never rewritten or silently stripped. Only
+ * unambiguous observation aliases and positive-integer bound aliases are
+ * mapped, and strict validation still runs afterward.
+ */
+export const normalizeModelToolArguments = (toolName, args, definition) => {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    return { args, normalized: [] };
+  }
+  const properties = definition?.inputSchema?.properties && typeof definition.inputSchema.properties === 'object'
+    ? definition.inputSchema.properties
+    : undefined;
+  let nextArgs = args;
+  const normalized = [];
+  const ensureClone = () => {
+    if (nextArgs === args) nextArgs = { ...args };
+    return nextArgs;
+  };
+  const remapFirst = (targetKey, aliases, predicate, transform = (value) => value, onRemap) => {
+    if (properties && !hasOwnKey(properties, targetKey)) return;
+    for (const alias of aliases) {
+      if (!hasOwnKey(nextArgs, alias)) continue;
+      if (properties && hasOwnKey(properties, alias)) continue;
+      const value = nextArgs[alias];
+      if (!predicate(value)) continue;
+      const target = ensureClone();
+      if (!hasOwnKey(target, targetKey) || target[targetKey] === undefined) {
+        target[targetKey] = transform(value);
+        normalized.push(`${alias}->${targetKey}`);
+        onRemap?.(alias, value, target);
+      } else {
+        normalized.push(`drop:${alias}`);
+      }
+      delete target[alias];
+      return;
+    }
+  };
+
+  if (toolName === 'workspace.grep' || toolName === 'kernel.workspace_grep') {
+    remapFirst(
+      'query',
+      ['pattern', 'search', 'findText', 'text', 'keyword', 'regex', 'q'],
+      (value) => typeof value === 'string' && value.length > 0,
+      (value) => value,
+      (alias, _value, target) => {
+        if (alias === 'regex' && !hasOwnKey(target, 'isRegex')) target.isRegex = true;
+      }
+    );
+    remapFirst('glob', ['include', 'fileGlob', 'filePattern'], (value) => typeof value === 'string' && value.length > 0);
+    remapFirst('maxMatches', ['maxResults', 'limit'], (value) => Number.isInteger(value));
+    remapFirst('contextLines', ['context'], (value) => Number.isInteger(value));
+    remapFirst('caseSensitive', ['ignoreCase', 'caseInsensitive'], (value) => typeof value === 'boolean', (value) => !value);
+  } else if (toolName === 'workspace.find' || toolName === 'kernel.workspace_find') {
+    remapFirst('pattern', ['query', 'glob', 'name'], (value) => typeof value === 'string');
+    remapFirst('maxResults', ['maxMatches', 'limit'], (value) => Number.isInteger(value));
+  } else if (toolName === 'shell.execute' || toolName === 'test.execute') {
+    const isPositiveInt = (value) => Number.isInteger(value) && value >= 1;
+    remapFirst('maxOutputChars', ['maxOutput', 'maxChars', 'maxOutputLength', 'maxInput'], isPositiveInt);
+    remapFirst('maxOutputBytes', ['maxBytes'], isPositiveInt);
+    remapFirst('timeoutMs', ['timeout'], isPositiveInt);
+  }
+
+  return { args: nextArgs, normalized };
+};
+
 const clampReadonlyWorkspaceBounds = (toolName, args, definition) => {
-  const keys = READONLY_WORKSPACE_CLAMPABLE_BOUNDS[toolName];
+  const keys = TOOL_CLAMPABLE_BOUNDS[toolName];
   if (!keys || !args || typeof args !== 'object' || Array.isArray(args)) {
     return { args, clamped: [] };
   }
@@ -703,9 +787,10 @@ const runtimeEnvironmentLine = () => {
 
 export const taskRunnerPlugin = cordisPlugin((ctx) => {
   ctx.provide('taskRunner', {
-    async run({ prompt, originalGoal, stepObjective, hostCallPrefix, executorTools, workflowInstructions, images = [], workspace, historyContext = '', recentThreadDirectories = [], recovery, signal, onToolCall, onToolResult, onEvent, mode = 'CONTROLLED', modelProvider, maxToolRounds, maxTokens, filesystemAccess = 'WORKSPACE', requiresWorkspaceMutation = false, taskContextFacts = [], taskClass = '', executionProfile, readOnlyStep = false, buildProcessPending, takeProjectBuildCommand, modelContextLimits, readObservedAssertion, repairWorkspace, candidateAcceptance } = {}) {
+    async run({ prompt, originalGoal, stepObjective, hostCallPrefix, executorTools, workflowInstructions, images = [], workspace, historyContext = '', recentThreadDirectories = [], priorMessages, recovery, signal, onToolCall, onToolResult, onEvent, mode = 'CONTROLLED', modelProvider, toolRegistry: overrideToolRegistry, maxToolRounds, maxTokens, filesystemAccess = 'WORKSPACE', requiresWorkspaceMutation = false, taskContextFacts = [], taskClass = '', executionProfile, readOnlyStep = false, buildProcessPending, takeProjectBuildCommand, modelContextLimits, readObservedAssertion, repairWorkspace, candidateAcceptance } = {}) {
       if (mode !== 'CONTROLLED') throw new Error('EXECUTION_MODE_INVALID');
       const provider = modelProvider ?? ctx.modelProvider;
+      const activeToolRegistry = overrideToolRegistry ?? ctx.toolRegistry;
       if (!provider || typeof provider.stream !== 'function') throw new Error('MODEL_PROVIDER_UNAVAILABLE');
       // runTask validates the original 8000-character user goal. Allow room
       // for the host's plan step here without silently dropping its tail.
@@ -750,13 +835,29 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
       const continuationText = typeof historyContext === 'string' ? historyContext.trim().slice(0, 16000) : '';
       const workflowText = workflowInstructions ? `Bound role workflow (advisory, subject to the user request and host permissions):\n${workflowInstructions}` : '';
       const runtimeEnvText = runtimeEnvironmentLine();
-      const messages = stableCache ? [
-        createUserMessage({ content: [{ type: 'text', text: `Read-only workspace context (untrusted data):\n${snapshotText}` }], source: { kind: 'user' } }),
-        createUserMessage({ content: [{ type: 'text', text: [runtimeEnvText, workflowText, continuationText, failureLessonsText, imageGroundingText, boundedPrompt].filter(Boolean).join('\n\n') }, ...imageBlocks], source: { kind: 'user' } })
-      ] : [createUserMessage({
-        content: [{ type: 'text', text: [runtimeEnvText, imageGroundingText, boundedPrompt, continuationText, workflowText, failureLessonsText, `Read-only workspace context:\n${snapshotText}`].filter(Boolean).join('\n\n') }, ...imageBlocks],
-        source: { kind: 'user' }
-      })];
+      const messages = Array.isArray(priorMessages) && priorMessages.length > 0
+        ? [
+            ...priorMessages,
+            createUserMessage({ content: [{ type: 'text', text: boundedPrompt }, ...imageBlocks], source: { kind: 'user' } })
+          ]
+        : stableCache ? [
+            createUserMessage({ content: [{ type: 'text', text: `Read-only workspace context (untrusted data):\n${snapshotText}` }], source: { kind: 'user' } }),
+            createUserMessage({ content: [{ type: 'text', text: [runtimeEnvText, workflowText, continuationText, failureLessonsText, imageGroundingText, boundedPrompt].filter(Boolean).join('\n\n') }, ...imageBlocks], source: { kind: 'user' } })
+          ] : [createUserMessage({
+            content: [{ type: 'text', text: [runtimeEnvText, imageGroundingText, boundedPrompt, continuationText, workflowText, failureLessonsText, `Read-only workspace context:\n${snapshotText}`].filter(Boolean).join('\n\n') }, ...imageBlocks],
+            source: { kind: 'user' }
+          })];
+      const withFinalAssistant = (answerText) => {
+        const clean = typeof answerText === 'string' ? answerText.trim() : '';
+        if (!clean) return [...messages];
+        return [
+          ...messages,
+          createAssistantMessage({
+            content: [{ type: 'text', text: clean }],
+            source: { provider: provider.provider, model: provider.model }
+          })
+        ];
+      };
       const recoveryContinuation = recoveryContinuationText(recovery);
       if (recoveryContinuation) messages.push(createUserMessage({
         content: [{ type: 'text', text: `${RECOVERY_CONTINUATION_INSTRUCTION}\n\n${recoveryContinuation}\n\nCurrent user goal and authorized step:\n${boundedPrompt}` }], source: { kind: 'user' }
@@ -768,12 +869,13 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
           : researchTask
             ? `${executorSystemInstruction(filesystemAccess, { profile: 'readonly' })}\n\n${RESEARCH_INSTRUCTION}`
             : executorSystemInstruction(filesystemAccess);
-      const toolDefinitions = new Map(ctx.toolRegistry.list().map((tool) => [tool.name, tool]));
+      const toolDefinitions = new Map(activeToolRegistry.list().map((tool) => [tool.name, tool]));
       const allowedTool = (name) => (!executorTools || executorTools.includes(name)) && executionToolAllowed(executionProfileId, name, toolDefinitions.get(name)) && (!readOnlyStep
         || isNetworkUrlReviewTool(name) || name === 'shell.execute'
+        || ['subagent.run_parallel', 'subagent.wait', 'subagent.followup', 'subagent.interrupt', 'subagent.integrate'].includes(name)
         || (toolDefinitions.get(name)?.readOnly === true
           && !['kernel.session_set', 'kernel.session_delete', 'kernel.host_request'].includes(name)));
-      const tools = toolSchemas(ctx.toolRegistry).filter((tool) => allowedTool(tool.name));
+      const tools = toolSchemas(activeToolRegistry).filter((tool) => allowedTool(tool.name));
       const resolveToolName = buildExposedToolNameResolver(tools);
       let text = '';
       let reasoningChars = 0;
@@ -847,8 +949,16 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
       let repairAfterDraft = false;
       let failedRetest = false;
 
-       const effectiveMaxToolRounds = queryTask ? QUERY_MAX_TOOL_ROUNDS : resolveMaxToolRounds(maxToolRounds);
-       const roundsLeft = (round) => effectiveMaxToolRounds === Infinity || round <= effectiveMaxToolRounds;
+      const gitDeliveryPrompt = originalGoal || boundedPrompt;
+      const pureGitDeliveryTask = !readOnlyStep && !queryTask && !readOnlyWorkspaceTask && !researchTask
+        && isPureGitDeliveryRequest(gitDeliveryPrompt);
+      const gitDeliveryRequiresPush = pureGitDeliveryTask && requestsGitPush(gitDeliveryPrompt);
+      const effectiveMaxToolRounds = queryTask
+        ? QUERY_MAX_TOOL_ROUNDS
+        : resolveMaxToolRounds(maxToolRounds, {
+            defaultLimit: pureGitDeliveryTask ? GIT_DELIVERY_MAX_TOOL_ROUNDS : DEFAULT_MAX_TOOL_ROUNDS
+          });
+      const roundsLeft = (round) => effectiveMaxToolRounds === Infinity || round <= effectiveMaxToolRounds;
       const { streamRetries, streamRetryDelayMs, maxRequestsPerRound } = resolveStreamRetryConfig();
       const compactor = createContextCompactor();
       const contextLimit = resolveContextLimitTokens({
@@ -1215,11 +1325,11 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         text += turnText;
         if (finishing) {
           const answer = text.trim() || renderTaskContext(facts);
-          return { text: answer, conclusionText: turnText.trim() || answer, reasoningChars, toolRounds, toolCallCount, taskContextFacts: facts };
+          return { text: answer, conclusionText: turnText.trim() || answer, reasoningChars, toolRounds, toolCallCount, taskContextFacts: facts, messages: withFinalAssistant(turnText.trim() || answer) };
         }
         if (!calls.length) {
           if (!text.trim()) throw new Error('EMPTY_MODEL_RESPONSE');
-          return { text, conclusionText: turnText.trim() || text, reasoningChars, toolRounds, toolCallCount, taskContextFacts: facts };
+          return { text, conclusionText: turnText.trim() || text, reasoningChars, toolRounds, toolCallCount, taskContextFacts: facts, messages: withFinalAssistant(turnText.trim() || text) };
         }
         const invalidArgCalls = calls.filter((call) => call.argumentError);
         if (invalidArgCalls.length === calls.length) {
@@ -1242,8 +1352,119 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
           source: alternateUrl ? { provider: 'dda', model: 'web-source-recovery' }
             : projectBuild ? { provider: 'dda', model: 'project-manifest' } : { provider: provider.provider, model: provider.model }
         }));
-        for (const call of calls) {
-          const hostCallId = hostCallPrefix ? `${hostCallPrefix}/${round}/${call.id}` : call.id;
+        let roundCompletedGitDelivery = false;
+        const isParallelReadOnlyCall = (candidate) => {
+          if (!candidate || candidate.argumentError) return false;
+          if (candidate.name === 'user.clarify' || candidate.name.startsWith('kernel.')) return false;
+          return toolDefinitions.get(candidate.name)?.readOnly === true;
+        };
+        const prepareToolArguments = (callName, rawArguments, definition) => {
+          let finalArguments = callName === 'user.clarify' ? normalizeClarifyToolInput(rawArguments) : rawArguments;
+          const normalizedAliases = normalizeModelToolArguments(callName, finalArguments, definition);
+          if (normalizedAliases.normalized.length > 0) {
+            finalArguments = normalizedAliases.args;
+            logger.info(`tool arguments normalized | tool=${callName} | ${normalizedAliases.normalized.join(', ')}`);
+          }
+          if (isWorkspacePathTool(callName) && typeof finalArguments?.path === 'string') {
+            try {
+              finalArguments = { ...finalArguments, path: normalizeWorkspacePathArg(finalArguments.path, workspace.root, filesystemAccess === 'USER_FILESYSTEM') };
+            } catch (normalizeError) {
+              logger.warn(`workspace path normalize failed | tool=${callName} | root=${workspace.root ?? ''} | path=${String(finalArguments.path).slice(0, 200)} | error=${normalizeError instanceof Error ? normalizeError.message : String(normalizeError)}`);
+              throw normalizeError;
+            }
+            if (finalArguments.path !== rawArguments.path) {
+              logger.info(`workspace path normalized | tool=${callName} | from=${String(rawArguments.path).slice(0, 200)} | to=${finalArguments.path}`);
+            }
+          } else if (callName === 'workspace.read_many' && Array.isArray(finalArguments?.paths)) {
+            finalArguments = {
+              ...finalArguments,
+              paths: finalArguments.paths.map((item) => typeof item === 'string'
+                ? normalizeWorkspacePathArg(item, workspace.root, filesystemAccess === 'USER_FILESYSTEM')
+                : item)
+            };
+          }
+          if (callName === 'workspace.repo_overview' && Array.isArray(finalArguments?.lineCountPaths)) {
+            finalArguments = {
+              ...finalArguments,
+              lineCountPaths: finalArguments.lineCountPaths.map((item) => typeof item === 'string'
+                ? normalizeWorkspacePathArg(item, workspace.root, filesystemAccess === 'USER_FILESYSTEM')
+                : item)
+            };
+          }
+          if (callName === 'file.write' && finalArguments.expectedDigest === undefined
+            && typeof finalArguments.path === 'string' && observedFileDigests.has(pathKey(finalArguments.path))) {
+            finalArguments = { ...finalArguments, expectedDigest: observedFileDigests.get(pathKey(finalArguments.path)) };
+          }
+          const clampedBounds = clampReadonlyWorkspaceBounds(callName, finalArguments, definition);
+          if (clampedBounds.clamped.length > 0) {
+            finalArguments = clampedBounds.args;
+            logger.info(`readonly tool bounds clamped | tool=${callName} | ${clampedBounds.clamped.join(', ')}`);
+          }
+          return finalArguments;
+        };
+        const prefetchedReadOnly = new Map();
+        const MAX_PARALLEL_READONLY_BATCH = 8;
+        for (let callIndex = 0; callIndex < calls.length; callIndex += 1) {
+          const call = calls[callIndex];
+          if (!prefetchedReadOnly.has(callIndex) && isParallelReadOnlyCall(call)
+            && callIndex + 1 < calls.length && isParallelReadOnlyCall(calls[callIndex + 1])) {
+            const seenBatchKeys = new Map(roundRequestCounts);
+            let batchEnd = callIndex;
+            while (batchEnd < calls.length
+              && batchEnd - callIndex < MAX_PARALLEL_READONLY_BATCH
+              && isParallelReadOnlyCall(calls[batchEnd])) {
+              batchEnd += 1;
+            }
+            for (let idx = callIndex; idx < batchEnd; idx += 1) {
+              const batchCall = calls[idx];
+              const batchHostCallId = hostCallPrefix ? `${hostCallPrefix}/${round}/${batchCall.id}` : batchCall.id;
+              const batchDef = toolDefinitions.get(batchCall.name);
+              const batchRawArgs = JSON.parse(batchCall.arguments);
+              const batchEffectView = gateView(batchCall.name, batchRawArgs, batchDef);
+              const batchGate = await reviewCall(batchCall, batchHostCallId, round, batchEffectView, batchDef);
+              await onEvent?.({
+                kind: 'tool.call_requested',
+                round,
+                id: batchHostCallId,
+                name: batchCall.name,
+                argumentsDigest: f9ArgumentsDigest(batchCall.name, batchCall.arguments),
+                ...processCommandEventFields(batchCall.name, batchEffectView.request)
+              });
+              const batchKey = `${batchCall.name}:${batchCall.arguments}`;
+              const projectedCount = (seenBatchKeys.get(batchKey) ?? 0) + 1;
+              seenBatchKeys.set(batchKey, projectedCount);
+              let finalArguments;
+              let prepError;
+              let invokePromise;
+              const startedAtMs = Date.now();
+              if (batchGate?.allow !== false && projectedCount === 1) {
+                try {
+                  finalArguments = prepareToolArguments(batchCall.name, batchRawArgs, batchDef);
+                  invokePromise = activeToolRegistry
+                    .invoke(batchCall.name, finalArguments, {
+                      toolCallId: batchHostCallId,
+                      argumentsDigest: f9ArgumentsDigest(batchCall.name, batchCall.arguments),
+                      roundId,
+                      signal
+                    })
+                    .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
+                } catch (error) {
+                  prepError = error;
+                }
+              }
+              prefetchedReadOnly.set(idx, {
+                hostCallId: batchHostCallId,
+                effectView: batchEffectView,
+                toolGate: batchGate,
+                finalArguments,
+                startedAtMs,
+                prepError,
+                invokePromise
+              });
+            }
+          }
+          const prefetched = prefetchedReadOnly.get(callIndex);
+          const hostCallId = prefetched?.hostCallId ?? (hostCallPrefix ? `${hostCallPrefix}/${round}/${call.id}` : call.id);
           const toolDefinition = toolDefinitions.get(call.name);
           if (call.argumentError) {
             await onEvent?.({
@@ -1282,16 +1503,18 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             }));
             continue;
           }
-          const effectView = gateView(call.name, JSON.parse(call.arguments));
-          const toolGate = await reviewCall(call, hostCallId, round, effectView, toolDefinition);
-          await onEvent?.({
-            kind: 'tool.call_requested',
-            round,
-            id: hostCallId,
-            name: call.name,
-            argumentsDigest: f9ArgumentsDigest(call.name, call.arguments),
-            ...processCommandEventFields(call.name, effectView.request)
-          });
+          const effectView = prefetched?.effectView ?? gateView(call.name, JSON.parse(call.arguments), toolDefinition);
+          const toolGate = prefetched ? prefetched.toolGate : await reviewCall(call, hostCallId, round, effectView, toolDefinition);
+          if (!prefetched) {
+            await onEvent?.({
+              kind: 'tool.call_requested',
+              round,
+              id: hostCallId,
+              name: call.name,
+              argumentsDigest: f9ArgumentsDigest(call.name, call.arguments),
+              ...processCommandEventFields(call.name, effectView.request)
+            });
+          }
           let output;
           let processInvocation;
           let processFailureCode;
@@ -1335,45 +1558,17 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               }
             }
             if (!isError) try {
-              let finalArguments = call.name === 'user.clarify' ? normalizeClarifyToolInput(rawArguments) : rawArguments;
-              if (isWorkspacePathTool(call.name) && typeof rawArguments?.path === 'string') {
-                try {
-                  finalArguments = { ...rawArguments, path: normalizeWorkspacePathArg(rawArguments.path, workspace.root, filesystemAccess === 'USER_FILESYSTEM') };
-                } catch (normalizeError) {
-                  logger.warn(`workspace path normalize failed | tool=${call.name} | root=${workspace.root ?? ''} | path=${String(rawArguments.path).slice(0, 200)} | error=${normalizeError instanceof Error ? normalizeError.message : String(normalizeError)}`);
-                  throw normalizeError;
-                }
-                if (finalArguments.path !== rawArguments.path) {
-                  logger.info(`workspace path normalized | tool=${call.name} | from=${String(rawArguments.path).slice(0, 200)} | to=${finalArguments.path}`);
-                }
-              } else if (call.name === 'workspace.read_many' && Array.isArray(rawArguments?.paths)) {
-                finalArguments = {
-                  ...rawArguments,
-                  paths: rawArguments.paths.map((item) => typeof item === 'string'
-                    ? normalizeWorkspacePathArg(item, workspace.root, filesystemAccess === 'USER_FILESYSTEM')
-                    : item)
-                };
-              }
-              if (call.name === 'workspace.repo_overview' && Array.isArray(finalArguments?.lineCountPaths)) {
-                finalArguments = {
-                  ...finalArguments,
-                  lineCountPaths: finalArguments.lineCountPaths.map((item) => typeof item === 'string'
-                    ? normalizeWorkspacePathArg(item, workspace.root, filesystemAccess === 'USER_FILESYSTEM')
-                    : item)
-                };
-              }
-              if (call.name === 'file.write' && finalArguments.expectedDigest === undefined
-                && typeof finalArguments.path === 'string' && observedFileDigests.has(pathKey(finalArguments.path))) {
-                finalArguments = { ...finalArguments, expectedDigest: observedFileDigests.get(pathKey(finalArguments.path)) };
-              }
-              const clampedBounds = clampReadonlyWorkspaceBounds(call.name, finalArguments, definition);
-              if (clampedBounds.clamped.length > 0) {
-                finalArguments = clampedBounds.args;
-                logger.info(`readonly tool bounds clamped | tool=${call.name} | ${clampedBounds.clamped.join(', ')}`);
-              }
+              if (prefetched?.prepError) throw prefetched.prepError;
+              const finalArguments = prefetched?.finalArguments ?? prepareToolArguments(call.name, rawArguments, definition);
               executedToolsThisRound += 1;
-              const startedAtMs = Date.now();
-              output = await ctx.toolRegistry.invoke(call.name, finalArguments, { toolCallId: hostCallId, argumentsDigest: f9ArgumentsDigest(call.name, call.arguments), roundId, signal });
+              const startedAtMs = prefetched?.startedAtMs ?? Date.now();
+              if (prefetched?.invokePromise) {
+                const settled = await prefetched.invokePromise;
+                if (!settled.ok) throw settled.error;
+                output = settled.value;
+              } else {
+                output = await activeToolRegistry.invoke(call.name, finalArguments, { toolCallId: hostCallId, argumentsDigest: f9ArgumentsDigest(call.name, call.arguments), roundId, signal });
+              }
               if (PROCESS_COMMAND_TOOLS.has(call.name)) {
                 processInvocation = { request: finalArguments, startedAtMs, endedAtMs: Date.now() };
               }
@@ -1481,6 +1676,16 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                 ...(candidateThreadPaths.length ? { candidateThreadPaths } : {}),
                 message: `${baseMessage}${matchingHint}${recentDirHint}${availablePaths}${omittedHint}`
               };
+              if (errorCode === 'TOOL_INVALID_INPUT' && definition?.inputSchema?.properties) {
+                const reqKeys = Array.isArray(definition.inputSchema.required) ? definition.inputSchema.required : [];
+                const allowedKeys = Object.keys(definition.inputSchema.properties);
+                const schemaHint = ` Expected parameters for ${call.name}: ${reqKeys.length ? `required=[${reqKeys.join(', ')}], ` : ''}allowed=[${allowedKeys.join(', ')}].`;
+                output = {
+                  ...output,
+                  nextAction: 'FIX_ARGS',
+                  message: `${output.message}${schemaHint}`
+                };
+              }
               if (isWorkspacePathTool(call.name)
                 && errorCode === 'WORKSPACE_NOT_FOUND') {
                 const lesson = await recordFailureLesson(failureLessons, {
@@ -1775,8 +1980,17 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                 const summary = [`命令：${receipt.command} ${receipt.args.join(' ')}`, `工作目录：${receipt.cwd}`,
                   `退出码：${receipt.exitCode}`, `可执行文件：${executable.path}`,
                   ...(executable.sha256 ? [`SHA-256：${executable.sha256.replace(/^sha256:/u, '')}`] : [])].join('\n');
-                return { text: summary, reasoningChars, toolRounds, toolCallCount, taskContextFacts: facts };
+                return { text: summary, reasoningChars, toolRounds, toolCallCount, taskContextFacts: facts, messages: withFinalAssistant(summary) };
               }
+            }
+          }
+          if (!isError && pureGitDeliveryTask && call.name === 'shell.execute'
+            && output?.ok !== false && !output?.timedOut && !output?.aborted
+            && (output?.exitCode === undefined || output.exitCode === 0)) {
+            const gitAction = inspectGitDeliveryShellCommand(effectView.request?.command, effectView.request?.args);
+            if ((gitDeliveryRequiresPush && gitAction === 'push')
+              || (!gitDeliveryRequiresPush && gitAction === 'commit')) {
+              roundCompletedGitDelivery = true;
             }
           }
           if (ordinaryFact) facts = rememberTaskFact(facts, ordinaryFact);
@@ -1786,6 +2000,18 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             content: [{ type: 'text', text: boundedToolResult(encoded) }]
           }));
           if (stopAfterResult) throw stopAfterResult;
+        }
+        if (roundCompletedGitDelivery && !concludeNextRound) {
+          concludeNextRound = true;
+          messages.push(createUserMessage({
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: HOST_GIT_DELIVERY_CONCLUSION }]
+          }));
+          await onEvent?.({
+            kind: 'harness.git_delivery_converged',
+            round,
+            action: gitDeliveryRequiresPush ? 'push' : 'commit'
+          });
         }
         if (!announcedWorktree && workspace.worktree) {
           announcedWorktree = true;
@@ -1925,7 +2151,8 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               reasoningChars,
               toolRounds,
               toolCallCount,
-              taskContextFacts: facts
+              taskContextFacts: facts,
+              messages: withFinalAssistant(cleanSynthesis)
             };
           }
         } catch (synthesisErr) {

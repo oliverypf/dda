@@ -101,7 +101,19 @@ export const createCellApprovalGate = () => {
   };
 };
 
-const cellIdOf = (context) => (typeof context?.cellId === 'string' && context.cellId ? context.cellId : null);
+const cellIdOf = (context) => (
+  typeof context?.cellId === 'string' && context.cellId
+    ? context.cellId
+    : typeof context?.subagentId === 'string' && context.subagentId
+      ? context.subagentId
+      : null
+);
+
+const subagentIdOf = (context) => (
+  typeof context?.subagentId === 'string' && context.subagentId.trim()
+    ? context.subagentId.trim().slice(0, 120)
+    : null
+);
 
 /**
  * Live approval requests for one run. Cell calls share a FIFO gate and a
@@ -166,6 +178,7 @@ export const createApprovalSession = (deps) => {
       requestId,
       state,
       displayedDigest: pending.requestDigest,
+      ...(pending.subagentId ? { subagentId: pending.subagentId } : {}),
       ...(alwaysAllowSaved === undefined ? {} : { alwaysAllowSaved }),
       ...(pending.context?.intent ? { intentId: pending.context.intent.recordId } : {}),
       ...(pending.context?.approval ? { approvalId: pending.context.approval.recordId } : {})
@@ -174,6 +187,7 @@ export const createApprovalSession = (deps) => {
 
   const settleWinner = (pending, requestId, { state, coordinatorNext, coordinatorReason, deleteContext, alwaysAllow }) => {
     const releaseHold = takeHold();
+    const targetContexts = pending.approvalContexts ?? approvalContexts;
     void (async () => {
       try {
         const approved = state === 'APPROVED';
@@ -184,12 +198,26 @@ export const createApprovalSession = (deps) => {
         if (pending.context?.intent) {
           await executionState().transition(pending.context.intent.recordId, approved ? 'APPROVED' : 'REJECTED', { reason: decisionReason });
         }
-        if (deleteContext) approvalContexts.delete(pending.requestDigest);
-        if (coordinator().state === 'WAITING_APPROVAL' && coordinatorNext) {
-          await coordinator().transitionAndFlush(coordinatorNext, {
-            reason: coordinatorReason,
-            metadata: { requestId }
-          });
+        if (deleteContext) targetContexts.delete(pending.requestDigest);
+        // Subagent-scoped approvals never fail the parent run on decline/expiry;
+        // release parent coordinator back to EXECUTING only when no other
+        // pending approvals remain.
+        if (coordinator().state === 'WAITING_APPROVAL') {
+          if (pending.subagentId) {
+            await maybeReleaseCoordinator(true);
+          } else if (coordinatorNext === 'EXECUTING') {
+            if (pendingApprovals.size === 0 && holds.n <= 1) {
+              await coordinator().transitionAndFlush('EXECUTING', {
+                reason: coordinatorReason,
+                metadata: { requestId }
+              });
+            }
+          } else if (coordinatorNext) {
+            await coordinator().transitionAndFlush(coordinatorNext, {
+              reason: coordinatorReason,
+              metadata: { requestId }
+            });
+          }
         }
         let alwaysAllowSaved;
         if (approved && alwaysAllow) {
@@ -200,8 +228,14 @@ export const createApprovalSession = (deps) => {
             alwaysAllowSaved = false;
           }
         }
-        if (state === 'EXPIRED') deps.emitEvent('approval.expired', { requestId });
-        else emitResolved(pending, requestId, state, alwaysAllowSaved);
+        if (state === 'EXPIRED') {
+          deps.emitEvent('approval.expired', {
+            requestId,
+            ...(pending.subagentId ? { subagentId: pending.subagentId } : {})
+          });
+        } else {
+          emitResolved(pending, requestId, state, alwaysAllowSaved);
+        }
         if (state === 'DECLINED' || state === 'EXPIRED') pending.cellOpSink?.markTerminal(state);
         pending.cellOpSink?.onApprovalSettled(state);
         if (state === 'EXPIRED' || state === 'DECLINED') {
@@ -290,7 +324,7 @@ export const createApprovalSession = (deps) => {
         emitResolved(pending, requestId, 'CANCELLED');
         pending.cellOpSink?.markTerminal('CANCELLED');
         pending.cellOpSink?.onApprovalSettled('CANCELLED');
-        approvalContexts.delete(pending.requestDigest);
+        (pending.approvalContexts ?? approvalContexts).delete(pending.requestDigest);
         pending.resolve(false);
       } finally {
         releaseHold();
@@ -304,12 +338,28 @@ export const createApprovalSession = (deps) => {
       && typeof approvalCallContext?.kernelEffect?.batchGrant?.consume === 'function'
       && approvalCallContext.kernelEffect.batchGrant.consume({ capability, request }) === true;
     const cellId = cellIdOf(approvalCallContext);
+    const subagentId = subagentIdOf(approvalCallContext);
+    const subagentName = typeof approvalCallContext?.subagentName === 'string' && approvalCallContext.subagentName.trim()
+      ? approvalCallContext.subagentName.trim().slice(0, 120)
+      : undefined;
+    const worktreeBranch = typeof approvalCallContext?.worktreeBranch === 'string' && approvalCallContext.worktreeBranch.trim()
+      ? approvalCallContext.worktreeBranch.trim().slice(0, 160)
+      : undefined;
+    const targetApprovalContexts = approvalCallContext?.approvalContexts instanceof Map
+      ? approvalCallContext.approvalContexts
+      : approvalContexts;
+    const effectiveWorkspaceRoot = typeof approvalCallContext?.workspaceRoot === 'string' && approvalCallContext.workspaceRoot.trim()
+      ? approvalCallContext.workspaceRoot
+      : deps.workspaceRoot;
+    const effectiveAppendGitAuditCheckpoint = typeof approvalCallContext?.appendGitAuditCheckpoint === 'function'
+      ? approvalCallContext.appendGitAuditCheckpoint
+      : deps.appendGitAuditCheckpoint;
     const requestDigest = executionDigest({ capability, request });
     const cellPresentation = null;
     const risk = providedRisk ?? (capability === CAPABILITIES.SHELL || capability === CAPABILITIES.WRITE_FILE || capability === CAPABILITIES.NETWORK
       ? 'HIGH'
       : capability === CAPABILITIES.TEST ? 'MEDIUM' : 'LOW');
-    const activeSnapshot = deps.activeSnapshotDigest?.();
+    const activeSnapshot = approvalCallContext?.snapshotDigest ?? deps.activeSnapshotDigest?.();
     // approvalExpiresAt is assigned after the per-cell FIFO gate admits.
     // Queue wait must not consume the displayed TTL.
     const safeRequest = {
@@ -318,6 +368,9 @@ export const createApprovalSession = (deps) => {
       risk,
       policyVersion: 'runtime-safety-1',
       scope: { snapshotDigest: activeSnapshot, capability },
+      ...(subagentId ? { subagentId } : {}),
+      ...(subagentName ? { subagentName } : {}),
+      ...(worktreeBranch ? { worktreeBranch } : {}),
       ...(typeof request?.command === 'string' ? { command: request.command.slice(0, 4096) } : {}),
       ...(typeof request?.path === 'string' ? { path: request.path.slice(0, 512) } : {}),
       ...(typeof request?.previewHtmlPath === 'string' ? { previewHtmlPath: request.previewHtmlPath.slice(0, 512) } : {}),
@@ -352,6 +405,8 @@ export const createApprovalSession = (deps) => {
       requestDigest,
       context: undefined,
       cellId,
+      subagentId,
+      approvalContexts: targetApprovalContexts,
       toolCallId: approvalCallContext?.toolCallId ?? null,
       cellOpSink: sinkFor(approvalCallContext),
       onApprovalFailure: undefined,
@@ -397,7 +452,7 @@ export const createApprovalSession = (deps) => {
           setupHoldRelease();
           setupHoldRelease = null;
         }
-        approvalContexts.delete(requestDigest);
+        targetApprovalContexts.delete(requestDigest);
         pending.cellOpSink?.markTerminal('CANCELLED');
       }
     };
@@ -430,7 +485,10 @@ export const createApprovalSession = (deps) => {
       const resolvedAccessMode = typeof deps.getWorkspaceAccessMode === 'function'
         ? await deps.getWorkspaceAccessMode()
         : undefined;
-      const scopeSnapshot = await deps.buildScope({
+      const buildScopeFn = typeof approvalCallContext?.buildScope === 'function'
+        ? approvalCallContext.buildScope
+        : deps.buildScope;
+      const scopeSnapshot = await buildScopeFn({
         capability,
         request,
         operationId,
@@ -484,9 +542,10 @@ export const createApprovalSession = (deps) => {
         capability,
         request,
         scopeSnapshot,
-        capabilitySnapshot
+        capabilitySnapshot,
+        ...(subagentId ? { subagentId } : {})
       };
-      approvalContexts.set(requestDigest, pending.context);
+      targetApprovalContexts.set(requestDigest, pending.context);
       // A persisted FULL_ACCESS grant covers ordinary controlled requests.
       // Dangerous requests, mandatory gates, and anything the host cannot
       // classify stay on the human path. assessRequestRisk already treats an
@@ -525,7 +584,7 @@ export const createApprovalSession = (deps) => {
       let independent;
       try {
         const assessor = typeof deps.assessRequestRisk === 'function' ? deps.assessRequestRisk : assessRequestRisk;
-        independent = assessor({ capability, request, workspaceRoot: deps.workspaceRoot, accessMode: liveMode });
+        independent = assessor({ capability, request, workspaceRoot: effectiveWorkspaceRoot, accessMode: liveMode });
       } catch { independent = undefined; }
       const snapshotCommands = (() => {
         try {
@@ -595,9 +654,9 @@ export const createApprovalSession = (deps) => {
               safeRequest.commandPreview = preview;
               if (savedApprovals && !cellId && !approvalCallContext?.kernelEffect
                 && independent?.dangerous === false
-                && (liveMode !== 'FULL_ACCESS' || !assessRequestRisk({ capability, request, workspaceRoot: deps.workspaceRoot }).dangerous)) {
+                && (liveMode !== 'FULL_ACCESS' || !assessRequestRisk({ capability, request, workspaceRoot: effectiveWorkspaceRoot }).dangerous)) {
                 pending.commandApprovalKey = await commandApprovalKey({
-                  ...parsed, capability, workspaceRoot: deps.workspaceRoot, cwd: request.cwd
+                  ...parsed, capability, workspaceRoot: effectiveWorkspaceRoot, cwd: request.cwd
                 });
                 if (pending.commandApprovalKey) safeRequest.canAlwaysAllow = true;
               }
@@ -629,7 +688,7 @@ export const createApprovalSession = (deps) => {
         snapshotDigest: activeSnapshot,
         policyVersion: 'runtime-safety-1'
       });
-      await deps.appendGitAuditCheckpoint('ACTION_REQUESTED', {
+      await effectiveAppendGitAuditCheckpoint('ACTION_REQUESTED', {
         operationId: intentRecord.operationId,
         intentId: intentRecord.recordId,
         approvalId: approvalRecord.recordId
@@ -670,10 +729,11 @@ export const createApprovalSession = (deps) => {
             approvalId: approvalRecord.recordId,
             intentId: intentRecord.recordId,
             requestDigest,
+            ...(subagentId ? { subagentId } : {}),
             ...(useSavedApproval
               ? { mode: 'ALWAYS_ALLOW', scope: 'WORKSPACE_COMMAND' }
               : { mode: 'FULL_ACCESS', scope: 'USER_FILESYSTEM' }),
-            workspaceRootDigest: sha256Digest(String(deps.workspaceRoot ?? ''))
+            workspaceRootDigest: sha256Digest(String(effectiveWorkspaceRoot ?? ''))
           });
           return true;
         }
@@ -697,7 +757,7 @@ export const createApprovalSession = (deps) => {
           await executionState().transition(intentRecord.recordId, 'REJECTED', { reason: 'APPROVAL_REQUIRED_NO_LIVE_APPROVER' });
           intentState = 'REJECTED';
           if (await checkpoint('noLiveRejected')) return false;
-          approvalContexts.delete(requestDigest);
+          targetApprovalContexts.delete(requestDigest);
           if (await checkpoint('beforeRefused')) return false;
           deps.emitEvent('approval.refused', {
             requestId,
@@ -763,6 +823,11 @@ export const createApprovalSession = (deps) => {
     cancelCell(cellId) {
       gate.cancel(cellId);
       return settleCellEnd(cellId);
+    },
+    cancelSubagent(subagentId) {
+      if (!subagentId) return Promise.resolve();
+      gate.cancel(subagentId);
+      return settleCellEnd(subagentId);
     },
     reopenCell(cellId) {
       gate.reopen(cellId);

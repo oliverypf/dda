@@ -92,6 +92,10 @@ const KNOWN_EVENT_KINDS = new Set([
   'DreamPhaseCheckpointed',
   'DreamRunFinished',
   'DreamRunReconciled',
+  'SubagentStarted',
+  'SubagentCompleted',
+  'SubagentIntegrated',
+  'SubagentGitAuditCheckpoint',
   'CandidateVerificationSample', 'CandidateVerificationCompleted',
   'PlanStateChanged',
   'TaskContinuationStarted',
@@ -129,6 +133,7 @@ const NON_CONVERSATIONAL_TIMELINE_KINDS = new Set([
   'ExecutionStateReconciled',
   'ExecutionStateChanged',
   'GitStateObserved',
+  'SubagentGitAuditCheckpoint',
   'ThreadCheckpointCommitted',
   'ThreadCheckpointCleared',
   'DecisionTraceEvent',
@@ -326,6 +331,7 @@ const emptyProjection = () => ({
   lastEventSequence: {},
   runCount: 0,
   runs: [],
+  subAgents: [],
   approvals: [],
   timeline: [],
   workspace: { granted: false, rootLabel: 'Default workspace', currentPath: '', entryCount: 0, stale: false },
@@ -649,6 +655,56 @@ const applyEvent = (projection, event, runs, indexes) => {
       }
     }
   }
+  if (event.kind === 'SubagentStarted' || event.kind === 'SubagentCompleted' || event.kind === 'SubagentIntegrated') {
+    const agentId = text(payload.agentId, '', 160);
+    if (agentId) {
+      const key = `${event.runId}:${agentId}`;
+      const existing = indexes?.subAgents?.get(key) ?? projection.subAgents.find((item) => item.agentId === agentId && item.runId === event.runId);
+      const nextState = event.kind === 'SubagentStarted'
+        ? 'RUNNING'
+        : event.kind === 'SubagentCompleted'
+          ? text(payload.state, 'SUCCEEDED', 20).toUpperCase()
+          : (existing?.state ?? 'SUCCEEDED');
+      const summary = {
+        agentId,
+        runId: event.runId,
+        name: text(payload.name ?? existing?.name, agentId, 120),
+        task: text(payload.task ?? existing?.task, agentId, 500),
+        state: ['STARTING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED'].includes(nextState) ? nextState : 'RUNNING',
+        ...(payload.mode === 'readonly' || payload.mode === 'workspace_write'
+          ? { mode: payload.mode }
+          : (existing?.mode ? { mode: existing.mode } : {})),
+        ...(typeof payload.worktreeBranch === 'string' && payload.worktreeBranch
+          ? { worktreeBranch: text(payload.worktreeBranch, '', 160) }
+          : (existing?.worktreeBranch ? { worktreeBranch: existing.worktreeBranch } : {})),
+        ...(Number.isInteger(payload.changedFilesCount) && payload.changedFilesCount >= 0
+          ? { changedFilesCount: payload.changedFilesCount }
+          : (existing?.changedFilesCount !== undefined ? { changedFilesCount: existing.changedFilesCount } : {})),
+        ...(Number.isInteger(payload.toolCallsCount) && payload.toolCallsCount >= 0
+          ? { toolCallsCount: payload.toolCallsCount }
+          : (existing?.toolCallsCount !== undefined ? { toolCallsCount: existing.toolCallsCount } : {})),
+        ...(typeof payload.model === 'string' && payload.model
+          ? { model: text(payload.model, '', 120) }
+          : (existing?.model ? { model: existing.model } : {})),
+        ...(Number.isInteger(payload.turn) && payload.turn >= 1
+          ? { turn: payload.turn }
+          : (existing?.turn !== undefined ? { turn: existing.turn } : {})),
+        ...(Number.isInteger(payload.totalTokens) && payload.totalTokens >= 0
+          ? { totalTokens: payload.totalTokens }
+          : (existing?.totalTokens !== undefined ? { totalTokens: existing.totalTokens } : {})),
+        ...(typeof payload.errorCode === 'string' && payload.errorCode
+          ? { errorCode: text(payload.errorCode, '', 96) }
+          : (existing?.errorCode ? { errorCode: existing.errorCode } : {})),
+        startedAtMs: existing ? existing.startedAtMs : safeNumber(payload.startedAtMs, eventTime(event)),
+        updatedAtMs: safeNumber(payload.updatedAtMs, eventTime(event))
+      };
+      if (existing) Object.assign(existing, summary);
+      else {
+        projection.subAgents.push(summary);
+        indexes?.subAgents?.set(key, summary);
+      }
+    }
+  }
   addTimeline(projection, event, run);
 };
 
@@ -657,6 +713,7 @@ export const rebuildReadModel = async ({ events, eventStore, storagePath, runId,
   const runs = new Map();
   const indexes = {
     approvals: new Map(),
+    subAgents: new Map(),
     outcomes: new Map(),
     decisions: new Map(),
     memories: new Map(),

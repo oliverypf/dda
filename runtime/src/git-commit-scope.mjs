@@ -1,10 +1,14 @@
 import { spawn } from 'node:child_process';
 
-const DEFAULT_TIMEOUT_MS = 4000;
+const DEFAULT_TIMEOUT_MS = 8000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_FORMATTED_CHARS = 2400;
 
-const GIT_COMMIT_PUSH_RE = /(?:\bgit\s+(?:add|stage|commit|push)\b|\b(?:commit|stage)\s+(?:and\s+)?push\b|\bcommit\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|files|work)\b|\bpush\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|commits?|branch)\b|(?:提交|暂存|推送).{0,12}(?:代码|改动|变更|修改|仓库|分支|git)|(?:提交并推送|推送代码|提交代码))/iu;
+const GIT_COMMIT_PUSH_RE = /(?:\bgit\s+(?:add|stage|commit|push)\b|\b(?:commit|stage)\s+(?:and\s+)?push\b|\bcommit\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|files|work)\b|\bpush\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|commits?|branch)\b|(?:提交|暂存|推送).{0,12}(?:代码|改动|变更|修改|文件|仓库|分支|git)|(?:提交并推送|推送代码|提交代码))/iu;
+const GIT_PUSH_NEGATED_RE = /(?:(?:不|不要|别|暂不|无需|不用)\s*(?:推|推送)|\b(?:do\s+not|don't|without)\s+push(?:ing)?\b)/iu;
+const GIT_PUSH_REQUEST_RE = /(?:\bpush\b|推送|推到远端|推上去|推代码)/iu;
+const COMPOSITE_OR_MULTI_DELIVERY_RE = /(?:修复|修正|排查|调试|重构|优化|新增|实现|编写|写一个|生成|制作|构建|编译|打包|安装|跑.{0,4}测试|运行.{0,4}测试|执行.{0,4}测试|单测|单元测试|集成测试|回归测试|验证测试|检视|审查|审阅|代码评审|分析|总结|拆成|拆分|分批|分别提交|多个提交|多次提交|逐个提交|所有远端|多个远端|合并分支|变基|\b(?:fix|bug|debug|diagnose|refactor|implement|write|create|generate|build|compile|package|install|run\s+(?:the\s+|all\s+|unit\s+)?tests?|test\s+(?:it|this|first|before)|verify\s+tests|review|audit|analyze|analyse|split\s+(?:into|commits?)|multiple\s+commits?|separate\s+commits?|all\s+remotes|rebase|merge|cherry-pick)\b)/iu;
+const PURE_GIT_DELIVERY_MAX_CHARS = 240;
 
 const EXPLICIT_STAGED_ONLY_RE = /(?:(?:只|仅|单独|仅仅)\s*(?:提交|commit|推|推送).{0,12}(?:已?暂存|暂存区|staged|index)|(?:把|将)?(?:已?暂存|暂存区)\s*(?:的|里|中)?\s*(?:代码|改动|变更|修改|文件)?\s*(?:直接|单独)?(?:提交|推送)|(?:only|just)\s+(?:commit|push)\s+(?:the\s+)?staged\b|\bcommit\s+(?:only\s+)?(?:the\s+)?staged(?:\s+(?:changes|files|diff|index))?\b|\bstaged\s+only\b)/iu;
 const EXPLICIT_ALL_SOURCE_RE = /(?:(?:全部|所有|全量|统统|一并|一起|连同未暂存).{0,12}(?:提交|暂存|推送)|(?:提交|暂存|推送).{0,10}(?:全部|所有|全量|全部源码|所有源码|全部改动|所有改动|全部变更|所有变更)|(?:stage|commit|push)\s+(?:and\s+push\s+)?(?:all|everything)\b|\ball\s+(?:source\s+|tracked\s+|current\s+|local\s+|uncommitted\s+)?(?:changes|edits|modifications|files)\b|\bcommit\s+everything\b)/iu;
@@ -13,7 +17,7 @@ const COMBINED_STAGED_AND_UNSTAGED_RE = /(?:暂存.{0,8}(?:和|与|及|加|连�
 
 const SENSITIVE_NAME_RE = /^(?:\.env(?:\.[A-Za-z0-9._-]+)?|cookies?(?:\.[A-Za-z0-9._-]+)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|.*(?:secret|credential|password|apikey|api[_-]?key|access[_-]?token).*|.*\.(?:pem|key|p12|pfx|jks))$/iu;
 const BUILD_OR_TEMP_SEGMENT_RE = /^(?:target(?:-[A-Za-z0-9._-]+)?|dist|build|out|outputs?|node_modules|\.cache|\.pytest_cache|__pycache__|coverage|\.tmp(?:-[A-Za-z0-9._-]+)?|\.[A-Za-z0-9_-]*test-[A-Za-z0-9_-]+|scratch|traces?|logs?|runs?|benchmarks?)$/iu;
-const BUILD_OR_TEMP_FILE_RE = /^(?:debug-[A-Za-z0-9._-]+\.(?:json|log|txt)|diagnose-[A-Za-z0-9._-]+\.(?:json|log|txt)|\.ds_store|thumbs\.db|\.(?:eslint|stylelint)cache|.*\.(?:log|tmp|bak|swp|swo|dmp|tsbuildinfo))$/iu;
+const BUILD_OR_TEMP_FILE_RE = /^(?:debug-[A-Za-z0-9._-]+\.(?:json|log|txt)|diagnose-[A-Za-z0-9._-]+\.(?:json|log|txt)|\.ds_store|thumbs\.db|\.(?:eslint|stylelint)cache|\.~lock\..+#|.*\.(?:log|tmp|bak|swp|swo|dmp|tsbuildinfo))$/iu;
 const PROJECT_DOT_DIR_RE = /^(?:\.github|\.gitlab|\.githooks|\.circleci|\.husky|\.devcontainer|\.changeset|\.storybook|\.well-known)$/iu;
 const LOCAL_TOOL_DOT_DIR_RE = /^(?:\.workbuddy(?:-ai)?|\.cursor|\.claude|\.windsurf|\.codex(?:-tmp)?|\.pi|\.decision|\.idea|\.vscode|\.vs|\.trae|\.roo|\.cline|\.aider(?:\.[A-Za-z0-9._-]+)?|\.opencode|\.gemini|\.antigravity|\.agents|\.kiro|\.qoder|\.junie|\.continue|\.zed|\.fleet)$/iu;
 const GREY_AREA_DIR_SEGMENT_RE = /^(?:artifacts?|reports?|snapshots?|evidence)$/iu;
@@ -182,6 +186,58 @@ export const extractSessionWrittenPaths = (events = [], resumedWrites = []) => {
 
 export const isGitCommitOrPushRequest = (prompt) =>
   typeof prompt === 'string' && GIT_COMMIT_PUSH_RE.test(prompt);
+
+export const requestsGitPush = (prompt) => {
+  if (typeof prompt !== 'string' || !prompt.trim()) return false;
+  if (GIT_PUSH_NEGATED_RE.test(prompt)) return false;
+  return GIT_PUSH_REQUEST_RE.test(prompt);
+};
+
+export const isPureGitDeliveryRequest = (prompt) => {
+  if (typeof prompt !== 'string') return false;
+  const trimmed = prompt.trim();
+  if (!trimmed || trimmed.length > PURE_GIT_DELIVERY_MAX_CHARS) return false;
+  if (!isGitCommitOrPushRequest(trimmed)) return false;
+  return !COMPOSITE_OR_MULTI_DELIVERY_RE.test(trimmed);
+};
+
+const GIT_GLOBAL_OPTIONS_WITH_VALUE = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--config-env',
+  '--exec-path'
+]);
+
+export const inspectGitDeliveryShellCommand = (command, args) => {
+  if (typeof command !== 'string' || !Array.isArray(args)) return null;
+  const base = command.trim().replaceAll('\\', '/').split('/').pop()?.toLowerCase() ?? '';
+  if (base !== 'git' && base !== 'git.exe') return null;
+  let subcommand = '';
+  let subIndex = -1;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = String(args[i] ?? '').trim();
+    if (!token) continue;
+    if (GIT_GLOBAL_OPTIONS_WITH_VALUE.has(token)) {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('-')) continue;
+    subcommand = token.toLowerCase();
+    subIndex = i;
+    break;
+  }
+  if (subcommand !== 'commit' && subcommand !== 'push') return null;
+  for (let i = subIndex + 1; i < args.length; i += 1) {
+    const token = String(args[i] ?? '').trim();
+    if (token === '--') break;
+    if (token === '--dry-run' || token === '-n' || token === '--help' || token === '-h') return null;
+  }
+  return subcommand;
+};
 
 export const detectGitCommitScopeIntent = (prompt) => {
   if (typeof prompt !== 'string' || !prompt.trim()) return null;
@@ -442,13 +498,14 @@ export const formatGitCommitScopeSummary = (summary) => {
   if (samples.unstagedDeleted.length) {
     optionalLines.push(`- Unstaged deleted (D) samples: ${samples.unstagedDeleted.join(', ')}`);
   }
+  const convergenceSuffix = ' Complete this snapshot in one commit/push cycle and stop immediately once done—do not chase concurrent edits that appear afterward, and do not run unrequested tests or edit files.';
   let footerLine = '';
   if (!summary.hasCommittableCandidate && counts.conflicted === 0) {
     footerLine = '- Action guidance: no tracked edits or committable source/docs changes exist (only auto-excluded untracked files/dirs). Do not stage or commit excluded entries; report that there are no committable source changes and never offer quick buttons that commit excluded junk or secrets.';
   } else if (summary.effectiveScope === 'STAGED_ONLY' && !summary.needsClarification) {
-    footerLine = '- Action guidance: user explicitly requested committing staged changes only. Do NOT call user.clarify and do NOT stage unstaged or untracked files; commit the currently staged index directly, proceed with any requested push, and note any skipped unstaged/auto-excluded entries in your final report.';
+    footerLine = `- Action guidance: user explicitly requested committing staged changes only. Do NOT call user.clarify and do NOT stage unstaged or untracked files; commit the currently staged index directly, proceed with any requested push, and note any skipped unstaged/auto-excluded entries in your final report.${convergenceSuffix}`;
   } else if (summary.effectiveScope === 'SESSION_ONLY' && !summary.needsClarification) {
-    footerLine = '- Action guidance: user explicitly requested committing this session\'s edits only. Do NOT call user.clarify; stage only the session-written changed paths explicitly (never `git add -A` or `git add .`), leave outside-session and auto-excluded entries untouched, and proceed with commit/push.';
+    footerLine = `- Action guidance: user explicitly requested committing this session's edits only. Do NOT call user.clarify; stage only the session-written changed paths explicitly (never \`git add -A\` or \`git add .\`), leave outside-session and auto-excluded entries untouched, and proceed with commit/push.${convergenceSuffix}`;
   } else if (summary.effectiveScope === 'STAGED_EMPTY' && summary.needsClarification) {
     footerLine = '- Action guidance: user requested staged-only commit, but the staged index is currently empty while unstaged/untracked source edits exist. Call user.clarify promptly to confirm whether to stage and commit the source edits instead or abort; never offer quick buttons that commit sensitive files, build/debug caches, local tool dirs, or bulk generated artifacts.';
   } else if (summary.needsClarification) {
@@ -460,11 +517,11 @@ export const formatGitCommitScopeSummary = (summary) => {
     const reason = summary.effectiveScope === 'ALL_SOURCE'
       ? 'user explicitly requested committing all source changes'
       : 'all committable source changes belong to this session';
-    footerLine = `- Action guidance: commit scope is clear (${reason}); every non-source untracked category above is auto-excluded by default. Do NOT call user.clarify for the index/worktree split or auto-excluded entries; stage all intended tracked/source paths explicitly (never \`git add -A\` or \`git add .\`), proceed with commit/push, and briefly note skipped auto-excluded categories in your final report.`;
+    footerLine = `- Action guidance: commit scope is clear (${reason}); every non-source untracked category above is auto-excluded by default. Do NOT call user.clarify for the index/worktree split or auto-excluded entries; stage all intended tracked/source paths explicitly (never \`git add -A\` or \`git add .\`), proceed with commit/push, and briefly note skipped auto-excluded categories in your final report.${convergenceSuffix}`;
   } else if (summary.hasAutoExcluded) {
-    footerLine = '- Action guidance: commit scope is clear and every non-source untracked category above is auto-excluded by default. Do NOT call user.clarify for auto-excluded entries; stage only the intended tracked/source paths explicitly (never `git add -A` or `git add .`), proceed with commit/push, and briefly note the skipped untracked categories in your final report.';
+    footerLine = `- Action guidance: commit scope is clear and every non-source untracked category above is auto-excluded by default. Do NOT call user.clarify for auto-excluded entries; stage only the intended tracked/source paths explicitly (never \`git add -A\` or \`git add .\`), proceed with commit/push, and briefly note the skipped untracked categories in your final report.${convergenceSuffix}`;
   } else {
-    footerLine = '- Action guidance: commit scope is clear. Stage only the intended tracked/source paths explicitly and proceed without unnecessary clarification.';
+    footerLine = `- Action guidance: commit scope is clear. Stage only the intended tracked/source paths explicitly and proceed without unnecessary clarification.${convergenceSuffix}`;
   }
   const result = [...headerLines];
   const reserved = footerLine ? footerLine.length + 1 : 0;

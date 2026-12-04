@@ -82,6 +82,7 @@ import {
   normalizeToolDisplayKey,
   outputTailForToolEvent,
   pathForToolEvent,
+  processOutputDisclosure,
   sameTimelineRenderEntry,
   toolOutcomeClassForEvent,
   toolStepOutputMeta,
@@ -120,6 +121,7 @@ import {
   setWorkspace,
   setWorkspaceFile,
   upsertApproval,
+  upsertSubAgent,
   upsertStreamingAgent,
   upsertStreamingThinking,
   discardStreamingTail
@@ -235,6 +237,7 @@ const pauseTranscriptFollow = (
 };
 const nestedTranscriptScrollerSelector = [
   '.timeline-tool-group-list',
+  '.timeline-output-tail',
   '.timeline-thinking-body',
   '.timeline-step-details pre',
   '.file-preview pre'
@@ -1634,7 +1637,7 @@ function renderSettingsArchivePanel(): string {
 
 function renderSettingsStoragePanel(): string {
   const levelLabel = (level?: string): string => ({
-    OK: '正常', WARNING: '偏高', CRITICAL: '接近上限', HARD_LIMIT: '已达硬上限'
+    OK: '正常', WARNING: '偏高', CRITICAL: '接近上限', HARD_LIMIT: '偏满（建议归档）'
   }[String(level ?? '').toUpperCase()] ?? '未知');
   const capacityText = storageCapacityLoading && !storageCapacityAssessment
     ? '读取中…'
@@ -3361,6 +3364,10 @@ const commandApprovalScopeText = '为当前工作区保存授权。命令、参�
 const renderApprovalCard = (approval: ApprovalReadModel): string => {
   const requested = approval.state === 'REQUESTED';
   const title = approvalCardTitle(approval);
+  const subagentLabel = approval.subagentName || approval.subagentId;
+  const subagentBadge = subagentLabel
+    ? `<span class="approval-subagent-badge">子代理: ${escapeHtml(subagentLabel)}${approval.worktreeBranch ? ` · ${escapeHtml(approval.worktreeBranch)}` : ''}</span>`
+    : '';
   const cancelled = approval.state === 'CANCELLED' ? ' approval-cancelled' : '';
   const preview = approvalPreviewText(approval);
   const previewTitle = escapeHtml(approvalPreviewTitle(approval));
@@ -3368,7 +3375,7 @@ const renderApprovalCard = (approval: ApprovalReadModel): string => {
   const blocked = requested ? approvalReviewBlock(approval) : '';
   return `
     <article class="approval-card${cancelled}" data-approval-id="${escapeHtml(approval.requestId)}" role="alert" aria-live="assertive">
-      <div class="approval-title"><i data-lucide="circle-alert"></i><strong>${title}</strong></div>
+      <div class="approval-title"><i data-lucide="circle-alert"></i><strong>${title}</strong>${subagentBadge}</div>
       ${approvalCellDetailsHtml(approval)}
       <div class="approval-detail"><strong>${escapeHtml(toolDisplayLabel(approval.capability))}</strong>${approval.command ? ` · 命令：${escapeHtml(approval.command)}` : ''}${approval.path ? ` · 路径：${escapeHtml(approval.path)}` : ''}${approval.cwd ? ` · 工作目录：${escapeHtml(approval.cwd)}` : ''}${approval.host ? ` · ${escapeHtml(approval.method ?? 'GET')} ${escapeHtml(approval.scheme ?? 'https')}://${escapeHtml(approval.host)}${approval.port ? `:${escapeHtml(approval.port)}` : ''}` : ''}</div>
       ${preview.missing
@@ -3549,7 +3556,7 @@ const timelineBodyDisplay = (item: TimelineItem): string => {
 };
 
 /** Exit code, structured failure summary, and command output printed under a failed process step. */
-const processResultHtml = (item: TimelineItem): string => {
+const processResultHtml = (item: TimelineItem, grouped = false): string => {
   if (item.failureClass === 'EXPECTED_MISS' && item.failureReasonCode === 'SEARCH_NO_MATCH' && !item.outputTail && !item.failureSummary) {
     return '';
   }
@@ -3558,9 +3565,13 @@ const processResultHtml = (item: TimelineItem): string => {
   const summary = item.failureSummary
     ? `<div class="timeline-process-summary">${escapeHtml(item.failureSummary)}</div>`
     : '';
+  const disclosure = processOutputDisclosure(item.outputTail, {
+    hasSummary: Boolean(item.failureSummary),
+    grouped
+  });
   const output = item.outputTail
-    ? item.failureSummary
-      ? `<details class="timeline-output-details"><summary>查看原始输出尾部</summary><pre class="timeline-command timeline-output-tail"><code>${escapeHtml(item.outputTail)}</code></pre></details>`
+    ? disclosure.collapse
+      ? `<details class="timeline-output-details" data-detail-key="out:${escapeHtml(item.itemId)}"><summary>${escapeHtml(disclosure.summaryLabel)}</summary><pre class="timeline-command timeline-output-tail"><code>${escapeHtml(item.outputTail)}</code></pre></details>`
       : `<div class="timeline-output-label">输出</div><pre class="timeline-command timeline-output-tail"><code>${escapeHtml(item.outputTail)}</code></pre>`
     : '';
   return exit || summary || output ? `<div class="timeline-process-result">${exit}${summary}${output}</div>` : '';
@@ -3649,7 +3660,7 @@ const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
           </div>
           <span class="timeline-body sr-only">${escapeHtml(item.body)}</span>
           ${awaitingApproval ? '<div class="timeline-step-summary timeline-step-approval">等待你批准。请在审批卡片上选择「批准一次」或「拒绝操作」。</div>' : isFailed && item.body ? `<div class="timeline-step-summary ${isEvidenceDeferred ? 'timeline-step-deferred' : isExpectedMiss ? 'timeline-step-miss' : 'timeline-step-error'}">${escapeHtml(item.body)}</div>` : ''}
-          ${processResultHtml(item)}
+          ${processResultHtml(item, grouped)}
           ${showFullCommandToggle ? `<details class="timeline-step-details" data-detail-key="cmd:${escapeHtml(item.itemId)}">
             <summary>查看${item.commandText!.includes('\n') ? '命令详情' : '完整命令'}</summary>
             <pre><code>${escapeHtml(item.commandText!)}</code></pre>
@@ -5469,6 +5480,49 @@ const syncFunctionArea = (): void => {
   button.setAttribute('aria-expanded', String(contextVisible));
 };
 
+const renderSubAgentsPanel = (): string => {
+  if (!model.subAgents.length) return '';
+  const runningCount = model.subAgents.filter((item) => item.state === 'RUNNING' || item.state === 'STARTING').length;
+  const stateLabel = (state: string): string => {
+    if (state === 'RUNNING' || state === 'STARTING') return '运行中';
+    if (state === 'SUCCEEDED') return '已完成';
+    if (state === 'CANCELLED') return '已取消';
+    if (state === 'FAILED') return '失败';
+    return state;
+  };
+  const stateClass = (state: string): string => {
+    if (state === 'RUNNING' || state === 'STARTING') return 'subagent-state-running';
+    if (state === 'SUCCEEDED') return 'subagent-state-succeeded';
+    if (state === 'FAILED' || state === 'CANCELLED') return 'subagent-state-failed';
+    return '';
+  };
+  const rows = model.subAgents.map((agent) => {
+    const modeTag = agent.mode === 'workspace_write' ? 'Worktree 写隔离' : '只读并行';
+    const metaParts = [
+      agent.model ? agent.model : '',
+      agent.worktreeBranch ? `分支 ${agent.worktreeBranch}` : '',
+      typeof agent.turn === 'number' && agent.turn > 1 ? `第 ${agent.turn} 轮会话` : '',
+      agent.currentTool && (agent.state === 'RUNNING' || agent.state === 'STARTING') ? `当前工具 ${agent.currentTool}` : '',
+      typeof agent.toolCallsCount === 'number' && agent.toolCallsCount > 0 ? `${agent.toolCallsCount} 次工具` : '',
+      typeof agent.totalTokens === 'number' && agent.totalTokens > 0 ? `${agent.totalTokens.toLocaleString()} tok` : '',
+      typeof agent.changedFilesCount === 'number' && agent.changedFilesCount > 0 ? `${agent.changedFilesCount} 个改动文件` : '',
+      agent.integrated ? '已合并' : '',
+      agent.errorCode ? `错误 ${agent.errorCode}` : ''
+    ].filter(Boolean).join(' · ');
+    return `<div class="subagent-row" data-subagent-id="${escapeHtml(agent.agentId)}">
+      <div class="subagent-row-main">
+        <div class="subagent-row-title"><span>${escapeHtml(agent.name)}</span><span class="subagent-pill">${escapeHtml(modeTag)}</span></div>
+        <div class="subagent-row-meta">${escapeHtml(metaParts || agent.task)}</div>
+      </div>
+      <span class="subagent-pill ${stateClass(agent.state)}">${escapeHtml(stateLabel(agent.state))}</span>
+    </div>`;
+  }).join('');
+  return `<details class="workbench-subagents" ${runningCount > 0 ? 'open' : ''}>
+    <summary>并行子代理（${runningCount > 0 ? `${runningCount} 运行中 / ` : ''}共 ${model.subAgents.length} 个）</summary>
+    <div class="subagent-list">${rows}</div>
+  </details>`;
+};
+
 const renderLiveView = (): void => {
   syncExperienceNavCount();
   syncCellsSessionBanner();
@@ -5483,6 +5537,7 @@ const renderLiveView = (): void => {
   inLiveViewTransaction = true;
   try {
     patchLiveRegion(slot('route-notice'), [routeFailure, model.decisions, model.activeThreadId], renderRouteFailureNotice);
+    patchLiveRegion(slot('subagents'), [model.subAgents], renderSubAgentsPanel);
     patchLiveRegion(slot('approvals'), [model.approvals, [...pendingApprovalResolutions].join(',')], () => {
       // Only show actionable pending approvals in the main transcript so resolved,
       // expired, or cancelled cards do not obstruct task output; past approvals
@@ -5661,6 +5716,7 @@ const render = (): void => {
             ${activePage === 'workbench' ? `
             <div data-live-workbench>
               <div class="live-region" data-live-region="route-notice"></div>
+              <div class="live-region" data-live-region="subagents"></div>
               <div class="live-region" data-live-region="heading"></div>
               <div class="timeline">
                 <div data-live-human></div>
@@ -7107,6 +7163,71 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     }));
     return;
   }
+  if (event.kind === 'subagent.started') {
+    const agentId = typeof payload.agentId === 'string' ? payload.agentId : '';
+    if (!agentId) return;
+    update(upsertSubAgent(model, {
+      agentId,
+      name: typeof payload.name === 'string' && payload.name ? payload.name : agentId,
+      task: typeof payload.task === 'string' && payload.task ? payload.task : agentId,
+      state: 'RUNNING',
+      mode: payload.mode === 'workspace_write' ? 'workspace_write' : 'readonly',
+      ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
+      ...(typeof payload.turn === 'number' ? { turn: payload.turn } : {}),
+      ...(typeof payload.worktreeBranch === 'string' ? { worktreeBranch: payload.worktreeBranch } : {}),
+      startedAtMs: typeof payload.startedAtMs === 'number' ? payload.startedAtMs : event.emittedAtMs,
+      updatedAtMs: event.emittedAtMs
+    }));
+    return;
+  }
+  if (event.kind === 'subagent.progress') {
+    const agentId = typeof payload.agentId === 'string' ? payload.agentId : '';
+    if (!agentId) return;
+    update(upsertSubAgent(model, {
+      agentId,
+      ...(typeof payload.name === 'string' && payload.name ? { name: payload.name } : {}),
+      state: 'RUNNING',
+      ...(typeof payload.turn === 'number' ? { turn: payload.turn } : {}),
+      ...(typeof payload.round === 'number' ? { round: payload.round } : {}),
+      ...(typeof payload.toolName === 'string' ? { currentTool: payload.toolName } : {}),
+      ...(typeof payload.toolCallsCount === 'number' ? { toolCallsCount: payload.toolCallsCount } : {}),
+      updatedAtMs: typeof payload.updatedAtMs === 'number' ? payload.updatedAtMs : event.emittedAtMs
+    }));
+    return;
+  }
+  if (event.kind === 'subagent.completed') {
+    const agentId = typeof payload.agentId === 'string' ? payload.agentId : '';
+    if (!agentId) return;
+    const rawState = typeof payload.state === 'string' ? payload.state.toUpperCase() : 'SUCCEEDED';
+    const nextState = (rawState === 'FAILED' || rawState === 'CANCELLED' || rawState === 'SUCCEEDED') ? rawState : 'SUCCEEDED';
+    update(upsertSubAgent(model, {
+      agentId,
+      ...(typeof payload.name === 'string' && payload.name ? { name: payload.name } : {}),
+      ...(typeof payload.task === 'string' && payload.task ? { task: payload.task } : {}),
+      state: nextState,
+      ...(payload.mode === 'workspace_write' || payload.mode === 'readonly' ? { mode: payload.mode } : {}),
+      ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
+      ...(typeof payload.turn === 'number' ? { turn: payload.turn } : {}),
+      ...(typeof payload.totalTokens === 'number' ? { totalTokens: payload.totalTokens } : {}),
+      ...(typeof payload.worktreeBranch === 'string' ? { worktreeBranch: payload.worktreeBranch } : {}),
+      ...(typeof payload.changedFilesCount === 'number' ? { changedFilesCount: payload.changedFilesCount } : {}),
+      ...(typeof payload.toolCallsCount === 'number' ? { toolCallsCount: payload.toolCallsCount } : {}),
+      ...(typeof payload.errorCode === 'string' ? { errorCode: payload.errorCode } : {}),
+      currentTool: undefined,
+      updatedAtMs: typeof payload.updatedAtMs === 'number' ? payload.updatedAtMs : event.emittedAtMs
+    }));
+    return;
+  }
+  if (event.kind === 'subagent.integrated') {
+    const agentId = typeof payload.agentId === 'string' ? payload.agentId : '';
+    if (!agentId) return;
+    update(upsertSubAgent(model, {
+      agentId,
+      ...(payload.action === 'merge' && payload.ok === true ? { integrated: true } : {}),
+      updatedAtMs: typeof payload.updatedAtMs === 'number' ? payload.updatedAtMs : event.emittedAtMs
+    }));
+    return;
+  }
   if (event.kind === 'approval.requested') {
     const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
     if (!requestId) return;
@@ -7127,6 +7248,9 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       requestId,
       capability,
       requestDigest: typeof payload.requestDigest === 'string' ? payload.requestDigest : '',
+      ...(typeof payload.subagentId === 'string' ? { subagentId: payload.subagentId } : {}),
+      ...(typeof payload.subagentName === 'string' ? { subagentName: payload.subagentName } : {}),
+      ...(typeof payload.worktreeBranch === 'string' ? { worktreeBranch: payload.worktreeBranch } : {}),
       ...(typeof payload.intentId === 'string' ? { intentId: payload.intentId } : {}),
       ...(typeof payload.approvalId === 'string' ? { approvalId: payload.approvalId } : {}),
       ...(risk ? { risk } : {}),

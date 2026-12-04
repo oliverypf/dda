@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import PptxGenJSModule from 'pptxgenjs';
 import {
   DIAGRAM_PREVIEW_CSS,
+  computeArchitectureLayout,
+  computeFlowchartLayout,
   rasterizeSvgMap,
   renderArchitectureHtml,
   renderArchitectureToPptx,
@@ -34,6 +36,7 @@ const PX_PER_IN = SLIDE_WIDTH_PX / SLIDE_WIDTH_IN;
 
 const MAX_SLIDES = 40;
 export const MAX_SOURCES = 24;
+export const MAX_ARCHITECTURE_LAYERS = 7;
 const FONT_SANS_CJK = 'Microsoft YaHei';
 const FONT_SANS_LATIN = 'Segoe UI';
 const FONT_CSS = '"Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif';
@@ -781,7 +784,7 @@ export function normalizeDeckSpec(rawDeck) {
         return { ...base, steps, callout: cleanCalloutText(rawSlide.callout, 220) };
       }
       case 'architecture': {
-        const layers = Array.isArray(rawSlide.layers) ? rawSlide.layers.slice(0, 5).map((layer, layerIdx) => {
+        const layers = Array.isArray(rawSlide.layers) ? rawSlide.layers.slice(0, MAX_ARCHITECTURE_LAYERS).map((layer, layerIdx) => {
           if (!plainObject(layer)) return null;
           const layerTitle = cleanText(layer.title ?? layer.name ?? layer.label, 80);
           if (!layerTitle) return null;
@@ -811,7 +814,7 @@ export function normalizeDeckSpec(rawDeck) {
             nodes
           };
         }).filter(Boolean) : [];
-        if (layers.length < 2) fail(`${label}.layers requires 2 to 5 non-empty layers for architecture layout`);
+        if (layers.length < 2) fail(`${label}.layers requires 2 to ${MAX_ARCHITECTURE_LAYERS} non-empty layers for architecture layout`);
 
         let sidebar = null;
         if (plainObject(rawSlide.sidebar)) {
@@ -1131,13 +1134,69 @@ const sourceLinesOf = (sources) => sources.map((src) => {
 });
 
 const sourcesLayoutSpec = (count) => {
-  if (count <= 8) {
-    return { columns: 1, pptxPt: 12.5, lineHeight: 1.38, itemGapPx: 7, paraSpaceAfter: 6 };
+  if (count <= 10) {
+    return { columns: 1, pptxPt: count <= 8 ? 12.5 : 11.5, lineHeight: count <= 8 ? 1.38 : 1.32, itemGapPx: count <= 8 ? 7 : 5, paraSpaceAfter: count <= 8 ? 6 : 4 };
   }
   if (count <= 16) {
     return { columns: 2, pptxPt: 10.5, lineHeight: 1.32, itemGapPx: 4, paraSpaceAfter: 4 };
   }
   return { columns: 2, pptxPt: 9.5, lineHeight: 1.26, itemGapPx: 3, paraSpaceAfter: 3 };
+};
+
+const VANITY_CHART_TITLE_RE = /(?:模块数|文件数|目录.*数|源码数|代码文件数|file\s*counts?|module\s*counts?|files?\s+per\s+dir)/iu;
+const VANITY_CHART_CAT_RE = /^(?:src\s*根|src\s*root|根目录|root\s*dir)$/iu;
+
+const computeMetricsLayout = (slide, topY, contentBottomY, scale) => {
+  const cursorY = slide.lead ? topY + 0.64 : topY;
+  const availH = contentBottomY - cursorY;
+  const pt = (size) => Math.round(size * scale * 10) / 10;
+  if (!slide.bullets.length) {
+    const cardH = Math.min(2.68, availH * 0.78);
+    const cardY = cursorY + Math.max(0.08, (availH - cardH) * 0.30);
+    return { cursorY, cardY, cardH, bulletY: 0, bulletH: 0 };
+  }
+  const estBulletH = estimateBulletsHeightIn(slide.bullets, 11.35, pt(13.5), 1.38, 0.12) + 0.42;
+  const maxCardH = Math.min(2.42, availH * 0.56);
+  const gapY = 0.28;
+  const maxBulletH = Math.max(0.85, availH - maxCardH - gapY - 0.04);
+  const bulletH = Math.min(maxBulletH, Math.max(1.15, estBulletH));
+  const cardH = Math.min(2.42, Math.max(1.88, availH - bulletH - gapY - 0.04));
+  const totalH = cardH + gapY + bulletH;
+  const cardY = cursorY + Math.max(0, (availH - totalH) * 0.32);
+  const bulletY = cardY + cardH + gapY;
+  return { cursorY, cardY, cardH, bulletY, bulletH };
+};
+
+const computeFlowLayout = (slide, topY, contentBottomY, style, scale) => {
+  const count = slide.steps.length;
+  const arrowW = 0.34;
+  const stepW = (11.88 - arrowW * (count - 1)) / count;
+  const contentH = contentBottomY - topY;
+  const isExec = style?.headerStyle === 'executive';
+  const pt = (size) => Math.round(size * scale * 10) / 10;
+  const maxAllowedH = slide.callout
+    ? Math.min(3.55, contentH - 1.15)
+    : (isExec ? Math.min(3.65, contentH - 0.30) : contentH - 0.25);
+  const maxDetailH = Math.max(
+    0.45,
+    ...slide.steps.map((step) => {
+      const detailLines = step.detail ? estimateWrappedLines(step.detail, stepW - 0.36, pt(12)) : 0;
+      const titleLines = estimateWrappedLines(step.title, stepW - 0.36, pt(14.5));
+      return (titleLines * pt(14.5) * 1.3) / 72 + (detailLines * pt(12) * 1.42) / 72;
+    })
+  );
+  const headerChromeH = isExec ? 1.18 : 1.05;
+  const contentFittedH = Math.max(2.20, headerChromeH + maxDetailH + 0.45);
+  const stepH = Math.min(maxAllowedH, contentFittedH);
+  if (slide.callout) {
+    const calloutH = Math.min(0.86, Math.max(0.64, contentBottomY - 0.04 - (topY + stepH + 0.24)));
+    const groupH = stepH + 0.24 + calloutH;
+    const stepY = topY + Math.max(0, (contentH - groupH) * 0.32);
+    const calloutY = stepY + stepH + 0.24;
+    return { arrowW, stepW, stepH, stepY, calloutY, calloutH };
+  }
+  const stepY = topY + Math.max(0.08, (contentH - stepH) * 0.36);
+  return { arrowW, stepW, stepH, stepY, calloutY: 0, calloutH: 0 };
 };
 
 // ---------- Static Layout & Hygiene Audit ----------
@@ -1173,6 +1232,7 @@ export function auditDeckSpec(rawDeck) {
   let streakCount = 0;
   let takeawaySlideCount = 0;
   let bodySlideCount = 0;
+  let missingKickerCount = 0;
 
   const checkBulletLength = (slideIndex, list, label = 'bullet') => {
     for (const item of list) {
@@ -1186,7 +1246,8 @@ export function auditDeckSpec(rawDeck) {
   for (const slide of deck.slides) {
     if (slide.layout !== 'cover' && slide.layout !== 'section' && slide.layout !== 'sources') {
       bodySlideCount += 1;
-      if (slide.takeaway) takeawaySlideCount += 1;
+      if (slide.takeaway || (slide.layout === 'table' && slide.summary)) takeawaySlideCount += 1;
+      if (!slide.kicker) missingKickerCount += 1;
     }
     if (visualUnits(slide.title) > (slide.layout === 'cover' ? 32 : titleLimit)) {
       addWarning(slide.index, 'TITLE_TOO_LONG', `Slide ${slide.index} title may wrap or feel dense (${slide.title.length} chars).`);
@@ -1271,8 +1332,55 @@ export function auditDeckSpec(rawDeck) {
       if (slide.summary && slide.takeaway) {
         addWarning(slide.index, 'DOUBLE_BOTTOM_BANNER', `Slide ${slide.index} sets both table.summary and slide.takeaway, creating stacked bottom banners; keep only one.`);
       }
+      if (!slide.colWidths && slide.rows.length >= 4 && slide.columns.length >= 3) {
+        const colMaxUnits = slide.columns.map((_, ci) => Math.max(
+          visualUnits(slide.columns[ci]),
+          ...slide.rows.map((r) => visualUnits(r[ci] ?? ''))
+        ));
+        const maxCol = Math.max(...colMaxUnits);
+        const minCol = Math.min(...colMaxUnits.filter((v) => v > 0));
+        if (maxCol >= 22 && minCol > 0 && maxCol / minCol >= 2.3) {
+          addWarning(slide.index, 'TABLE_MISSING_COLWIDTHS', `Slide ${slide.index} table columns vary sharply in length (${Math.round(minCol)} vs ${Math.round(maxCol)} units); pass colWidths for balanced readability.`);
+        }
+      }
+    } else if (slide.layout === 'chart') {
+      const allVals = slide.chart.series.flatMap((s) => s.values).filter((v) => Number.isFinite(v));
+      const allNonNeg = allVals.length >= 3 && allVals.every((v) => v >= 0);
+      const isSingleSeries = slide.chart.series.length === 1;
+      const chartText = `${slide.chart.title || ''} ${slide.title || ''}`;
+      if (isSingleSeries && (VANITY_CHART_TITLE_RE.test(chartText) || slide.chart.categories.some((c) => VANITY_CHART_CAT_RE.test(c)))) {
+        addWarning(slide.index, 'CHART_VANITY_COUNT', `Slide ${slide.index} plots raw directory/file/module counts, which rarely prove architecture quality or code weight; replace with layout="architecture", a custom SVG diagram, or a chart of real comparative metrics (latency, pass rate, LOC share, before/after).`);
+      }
+      if (allNonNeg && ['bar', 'line'].includes(slide.chart.type)) {
+        const sorted = [...allVals].sort((a, b) => b - a);
+        const maxVal = sorted[0];
+        const secondVal = sorted[1] ?? 0;
+        const minVal = sorted[sorted.length - 1] ?? 0;
+        const mid = Math.floor(sorted.length / 2);
+        const median = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+        const extremeVsMedian = median > 0 && maxVal / median >= 6;
+        const extremeOutlier = secondVal > 0 && maxVal / secondVal >= 4.5 && maxVal / Math.max(0.0001, minVal) >= 8;
+        if (maxVal > 0 && (extremeVsMedian || extremeOutlier)) {
+          addWarning(slide.index, 'CHART_EXTREME_SKEW', `Slide ${slide.index} chart has extreme value skew (${maxVal} vs median ${median}); smaller bars collapse into unreadable slivers. Split the outlier, normalize, or switch to a structural diagram/table.`);
+        }
+      }
+      if (slide.bullets.length > 0 && slide.bullets.length <= 3 && !slide.callout) {
+        const chartContentH = contentBottomYFor(slide) - headerTopYFor(slide, deck.style);
+        const estRightH = estimateBulletsHeightIn(slide.bullets, 3.72, 13.5 * bodyScale, 1.38, 0.14);
+        const totalUnits = slide.bullets.reduce((acc, b) => acc + visualUnits(b), 0);
+        if (estRightH < chartContentH * 0.38 && totalUnits < 110) {
+          addWarning(slide.index, 'PANEL_SPARSE_VOID', `Slide ${slide.index} chart right panel leaves large vertical whitespace (${slide.bullets.length} short bullets, no callout); add a callout conclusion box or richer "**关键词**：" insights.`);
+        }
+      }
+    } else if (slide.layout === 'flow') {
+      if (!slide.callout && slide.steps.every((s) => visualUnits(s.detail) < 20)) {
+        addWarning(slide.index, 'PANEL_SPARSE_VOID', `Slide ${slide.index} flow steps are very sparse; add concrete mechanism/deliverable details or a bottom callout to avoid empty tall cards.`);
+      }
     } else if (slide.layout === 'summary') {
       checkBulletLength(slide.index, slide.takeaways, 'takeaway');
+      if (slide.highlight && !slide.highlight.bullets?.length && visualUnits(slide.highlight.body) < 22) {
+        addWarning(slide.index, 'PANEL_SPARSE_VOID', `Slide ${slide.index} summary.highlight is sparse; pair highlight.body with 2-4 concrete highlight.bullets.`);
+      }
     } else if (slide.layout === 'architecture') {
       const validIds = new Set();
       slide.layers.forEach((layer) => {
@@ -1288,6 +1396,36 @@ export function auditDeckSpec(rawDeck) {
           addWarning(slide.index, 'DANGLING_EDGE', `Slide ${slide.index} architecture edge "${edge.from} -> ${edge.to}" references an unknown id.`);
         }
       }
+      const archTopY = headerTopYFor(slide, deck.style);
+      const archContentH = contentBottomYFor(slide) - archTopY;
+      const archLayout = computeArchitectureLayout(slide, archTopY, archContentH);
+      let archOverflow = null;
+      for (const layer of archLayout.layerBoxes) {
+        for (const node of layer.nodes) {
+          const compactNode = node.h < 0.62;
+          const veryCompactNode = node.h < 0.50;
+          const titlePt = veryCompactNode ? 8.8 : (compactNode ? 9.8 : 11.2);
+          const detailPt = veryCompactNode ? 7.2 : (compactNode ? 7.9 : 9.0);
+          const padIn = veryCompactNode ? 0.06 : (compactNode ? 0.10 : 0.18);
+          const titleLines = estimateWrappedLines(node.label, node.w, titlePt);
+          const detailLines = node.detail ? estimateWrappedLines(node.detail, node.w, detailPt) : 0;
+          const estH = padIn
+            + (titleLines * titlePt * 1.18) / 72
+            + (detailLines > 0 ? 0.03 + (detailLines * detailPt * 1.2) / 72 : 0);
+          if (estH > node.h + 0.04) {
+            archOverflow = { layerTitle: layer.title, nodeLabel: node.label, estH, availH: node.h };
+            break;
+          }
+        }
+        if (archOverflow) break;
+      }
+      if (archOverflow) {
+        addWarning(
+          slide.index,
+          'ESTIMATED_OVERFLOW',
+          `Slide ${slide.index} architecture node "${archOverflow.nodeLabel}" in "${archOverflow.layerTitle}" may overflow (est. ${archOverflow.estH.toFixed(2)}in > ${archOverflow.availH.toFixed(2)}in); tighten node details, omit callout, or merge layers.`
+        );
+      }
     } else if (slide.layout === 'flowchart') {
       const nodeIds = new Set(slide.nodes.map((n) => n.id));
       for (const edge of slide.edges) {
@@ -1302,6 +1440,16 @@ export function auditDeckSpec(rawDeck) {
       }
       if (slide.direction === 'TB' && slide.nodes.length >= 8) {
         addWarning(slide.index, 'FLOWCHART_TB_DENSE', `Slide ${slide.index} uses TB direction with ${slide.nodes.length} nodes; prefer direction="LR" on 16:9 widescreen to avoid flattened decision diamonds.`);
+      }
+      const flowTopY = headerTopYFor(slide, deck.style);
+      const flowContentH = contentBottomYFor(slide) - flowTopY;
+      const flowLayout = computeFlowchartLayout(slide, flowTopY, flowContentH);
+      for (const pNode of flowLayout.placedNodes) {
+        if (pNode.kind === 'decision') continue;
+        if (pNode.w < 1.55 && visualUnits(pNode.label) > 6.8) {
+          addWarning(slide.index, 'FLOWCHART_LABEL_WRAP_RISK', `Slide ${slide.index} flowchart node "${pNode.label}" is narrow (${pNode.w.toFixed(2)}in) and risks awkward orphan-char wrapping; shorten label to <=6 CJK chars and move extra wording to detail.`);
+          break;
+        }
       }
     } else if (slide.layout === 'sequence') {
       const actorIds = new Set(slide.actors.map((a) => a.id));
@@ -1332,8 +1480,11 @@ export function auditDeckSpec(rawDeck) {
   if (deck.slides.length >= 5 && visualDiagramCount === 0) {
     addWarning(0, 'LOW_VISUAL_DIVERSITY', `Deck has ${deck.slides.length} slides with no visual diagram or chart slides; add architecture, flowchart, sequence, diagram, or chart slides instead of pure text.`);
   }
-  if (bodySlideCount >= 6 && takeawaySlideCount / bodySlideCount > 0.8) {
-    addWarning(0, 'TAKEAWAY_OVERUSE', `${takeawaySlideCount}/${bodySlideCount} content slides have a bottom takeaway bar; reserve takeaway bars for key decision slides (<=60%) to avoid visual fatigue.`);
+  if (bodySlideCount >= 6 && takeawaySlideCount / bodySlideCount > 0.68) {
+    addWarning(0, 'TAKEAWAY_OVERUSE', `${takeawaySlideCount}/${bodySlideCount} content slides have a bottom takeaway/summary bar; reserve bottom banners for key decision slides (<=60%) to avoid visual fatigue.`);
+  }
+  if (bodySlideCount >= 8 && missingKickerCount / bodySlideCount > 0.6) {
+    addWarning(0, 'MISSING_SECTION_KICKERS', `${missingKickerCount}/${bodySlideCount} content slides omit section kickers; add structured chapter breadcrumbs (e.g. "01 / 架构机制") on 10+ slide decks.`);
   }
 
   return {
@@ -1913,20 +2064,16 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
     }
 
     case 'metrics': {
-      let cursorY = topY;
       if (slide.lead) {
         slideObj.addText(slide.lead, {
-          x: 0.72, y: cursorY, w: 11.88, h: 0.52,
+          x: 0.72, y: topY, w: 11.88, h: 0.52,
           fontFace: cjk, fontSize: pt(14.5), color: theme.body, margin: 0
         });
-        cursorY += 0.64;
       }
       const count = slide.metrics.length;
       const gap = 0.26;
       const cardW = (11.88 - gap * (count - 1)) / count;
-      const availH = contentBottomY - cursorY;
-      const cardH = slide.bullets.length ? Math.min(2.25, availH * 0.52) : Math.min(2.68, availH * 0.78);
-      const cardY = slide.bullets.length ? cursorY : cursorY + Math.max(0.08, (availH - cardH) * 0.30);
+      const { cardY, cardH, bulletY, bulletH } = computeMetricsLayout(slide, topY, contentBottomY, scale);
       slide.metrics.forEach((metric, idx) => {
         const x = 0.72 + idx * (cardW + gap);
         const tone = metric.tone ? resolveDiagramTone(metric.tone, theme, idx) : null;
@@ -1959,11 +2106,9 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
         }
       });
       if (slide.bullets.length) {
-        const bulletY = cardY + cardH + 0.28;
-        const bulletH = Math.max(0.8, contentBottomY - 0.04 - bulletY);
         panel({ x: 0.72, y: bulletY, w: 11.88, h: bulletH, fill: theme.surfaceAlt });
         slideObj.addText(bulletRuns(slide.bullets, theme.body, pt(13.5), theme), {
-          x: 0.98, y: bulletY + 0.16, w: 11.35, h: bulletH - 0.28, valign: 'top', margin: 0
+          x: 0.98, y: bulletY + 0.16, w: 11.35, h: bulletH - 0.28, valign: 'middle', margin: 0
         });
       }
       break;
@@ -2239,13 +2384,8 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
 
     case 'flow': {
       const count = slide.steps.length;
-      const arrowW = 0.28;
-      const stepW = (11.88 - arrowW * (count - 1)) / count;
       const isExec = style?.headerStyle === 'executive';
-      const stepH = slide.callout
-        ? Math.min(3.55, contentH - 1.15)
-        : (isExec ? Math.min(3.65, contentH - 0.30) : contentH - 0.25);
-      const stepY = isExec && !slide.callout ? topY + Math.max(0.08, (contentH - stepH) * 0.35) : topY;
+      const { arrowW, stepW, stepH, stepY, calloutY, calloutH } = computeFlowLayout(slide, topY, contentBottomY, style, scale);
       slide.steps.forEach((step, idx) => {
         const x = 0.72 + idx * (stepW + arrowW);
         panel({ x, y: stepY, w: stepW, h: stepH, accentTop: !isExec });
@@ -2294,15 +2434,20 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
           }
         }
         if (idx < count - 1) {
-          slideObj.addText('→', {
-            x: x + stepW, y: stepY + stepH / 2 - 0.24, w: arrowW, h: 0.48,
-            fontFace: latin, fontSize: 15, bold: true, color: isExec ? theme.muted : theme.accent, align: 'center', valign: 'middle', margin: 0
+          addCircleBadge(slideObj, {
+            x: x + stepW + (arrowW - 0.26) / 2,
+            y: stepY + stepH / 2 - 0.13,
+            size: 0.26,
+            glyph: '→',
+            fill: theme.surfaceAlt,
+            stroke: theme.border,
+            textColor: isExec ? theme.accentSecondary : theme.accent,
+            fontFace: latin,
+            fontSize: 11
           });
         }
       });
       if (slide.callout) {
-        const calloutY = stepY + stepH + 0.24;
-        const calloutH = Math.max(0.6, contentBottomY - 0.04 - calloutY);
         panel({ x: 0.72, y: calloutY, w: 11.88, h: calloutH, accentLeft: true, fill: theme.surfaceAlt });
         slideObj.addText(slide.callout, {
           x: 0.98, y: calloutY + 0.12, w: 11.35, h: calloutH - 0.24,
@@ -2453,6 +2598,10 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
         pie: pptx.ChartType.pie,
         doughnut: pptx.ChartType.doughnut
       };
+      const isSingleSeriesBar = slide.chart.type === 'bar' && slide.chart.series.length === 1;
+      const effectiveChartColors = isSingleSeriesBar
+        ? [theme.chartColors[0] || theme.accent]
+        : theme.chartColors;
       slideObj.addChart(typeMap[slide.chart.type], chartData, {
         x: 0.92, y: topY + 0.20, w: chartW - 0.40, h: contentH - 0.40,
         showTitle: Boolean(slide.chart.title),
@@ -2462,12 +2611,15 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
         showLegend: slide.chart.series.length > 1 || ['pie', 'doughnut'].includes(slide.chart.type),
         legendPos: 'b',
         legendColor: theme.muted,
-        chartColors: theme.chartColors,
+        chartColors: effectiveChartColors,
         catAxisLabelColor: theme.muted,
+        catAxisLabelFontSize: 10,
         valAxisLabelColor: theme.muted,
-        valGridLine: { color: theme.border, pt: 0.5 },
+        valAxisLabelFontSize: 9.5,
+        valGridLine: { color: theme.border, pt: 0.5, style: 'dash' },
         catGridLine: { style: 'none' },
         dataLabelColor: theme.title,
+        dataLabelFontSize: 10,
         showValue: slide.chart.type === 'bar'
       });
 
@@ -2645,24 +2797,38 @@ const renderSvgChart = (chart, theme) => {
   const width = 620;
   const height = 360;
   const maxVal = Math.max(1, ...chart.series.flatMap((s) => s.values));
+  const plotBottom = height - 48;
+  const plotTop = 52;
+  const plotH = plotBottom - plotTop;
+  const gridLines = [0.25, 0.5, 0.75, 1].map((ratio) => {
+    const gy = Math.round(plotBottom - ratio * plotH);
+    return `<line x1="48" y1="${gy}" x2="${width - 16}" y2="${gy}" stroke="${hexCss(theme.border)}" stroke-width="0.8" stroke-dasharray="4 4"/>`;
+  });
   const bars = [];
   const groupW = (width - 80) / chart.categories.length;
-  const barW = Math.max(12, (groupW - 18) / chart.series.length);
+  const barW = Math.max(12, Math.min(54, (groupW - 18) / chart.series.length));
+  const groupSpan = barW * chart.series.length;
   chart.categories.forEach((cat, ci) => {
     const gx = 52 + ci * groupW;
+    const startX = gx + (groupW - groupSpan) / 2;
     chart.series.forEach((s, si) => {
       const v = Math.max(0, s.values[ci] ?? 0);
-      const h = Math.round((v / maxVal) * (height - 95));
-      const bx = gx + si * barW + 6;
-      const by = height - 48 - h;
+      const h = Math.round((v / maxVal) * plotH);
+      const bx = startX + si * barW + 2;
+      const bw = Math.max(8, barW - 4);
+      const by = plotBottom - h;
       const color = hexCss(theme.chartColors[si % theme.chartColors.length]);
-      bars.push(`<rect x="${bx}" y="${by}" width="${Math.max(8, barW - 4)}" height="${h}" rx="3" fill="${color}"/>`);
+      bars.push(`<rect x="${bx.toFixed(1)}" y="${by}" width="${bw.toFixed(1)}" height="${h}" rx="3" fill="${color}"/>`);
+      if (chart.type === 'bar') {
+        bars.push(`<text x="${(bx + bw / 2).toFixed(1)}" y="${Math.max(plotTop - 6, by - 6)}" text-anchor="middle" fill="${hexCss(theme.title)}" font-size="11" font-weight="600">${escapeHtml(String(v))}</text>`);
+      }
     });
-    bars.push(`<text x="${gx + groupW / 2}" y="${height - 20}" text-anchor="middle" fill="${hexCss(theme.muted)}" font-size="12">${escapeHtml(cat)}</text>`);
+    bars.push(`<text x="${(gx + groupW / 2).toFixed(1)}" y="${height - 20}" text-anchor="middle" fill="${hexCss(theme.muted)}" font-size="12">${escapeHtml(cat)}</text>`);
   });
   return `<svg viewBox="0 0 ${width} ${height}" width="100%" height="100%" aria-label="${escapeHtml(chart.title || 'Chart')}">
     ${chart.title ? `<text x="${width / 2}" y="22" text-anchor="middle" fill="${hexCss(theme.title)}" font-size="15" font-weight="600">${escapeHtml(chart.title)}</text>` : ''}
-    <line x1="48" y1="${height - 48}" x2="${width - 16}" y2="${height - 48}" stroke="${hexCss(theme.border)}" stroke-width="1"/>
+    ${gridLines.join('')}
+    <line x1="48" y1="${plotBottom}" x2="${width - 16}" y2="${plotBottom}" stroke="${hexCss(theme.border)}" stroke-width="1"/>
     ${bars.join('')}
   </svg>`;
 };
@@ -2806,16 +2972,13 @@ const renderSlideHtml = (slide, deck) => {
         `));
       });
     } else if (slide.layout === 'metrics') {
-      let yIn = topIn;
+      const htmlScale = style?.density === 'compact' ? 0.91 : (style?.density === 'airy' ? 1.04 : 1);
       if (slide.lead) {
-        parts.push(box('metrics-lead', 0.72, yIn, 11.88, 0.52, 'border:none;background:transparent;padding:0;', `<div class="body-md">${renderRichInlineHtml(slide.lead)}</div>`));
-        yIn += 0.64;
+        parts.push(box('metrics-lead', 0.72, topIn, 11.88, 0.52, 'border:none;background:transparent;padding:0;', `<div class="body-md">${renderRichInlineHtml(slide.lead)}</div>`));
       }
       const gap = 0.26;
       const cardW = (11.88 - gap * (slide.metrics.length - 1)) / slide.metrics.length;
-      const availH = contentBottomIn - yIn;
-      const cardH = slide.bullets.length ? Math.min(2.25, availH * 0.52) : Math.min(2.68, availH * 0.78);
-      const cardY = slide.bullets.length ? yIn : yIn + Math.max(0.08, (availH - cardH) * 0.30);
+      const { cardY, cardH, bulletY, bulletH } = computeMetricsLayout(slide, topIn, contentBottomIn, htmlScale);
       slide.metrics.forEach((m, idx) => {
         const tone = m.tone ? resolveDiagramTone(m.tone, theme, idx) : null;
         const accentCol = m.emphasis ? theme.accent : (tone ? tone.stroke : undefined);
@@ -2829,9 +2992,8 @@ const renderSlideHtml = (slide, deck) => {
         `));
       });
       if (slide.bullets.length) {
-        const bY = cardY + cardH + 0.28;
-        parts.push(box('metrics-bullets', 0.72, bY, 11.88, Math.max(0.8, contentBottomIn - 0.04 - bY), 'background:var(--surface-alt);',
-          `<ul class="bullets sm">${slide.bullets.map((b) => `<li>${renderRichInlineHtml(b)}</li>`).join('')}</ul>`));
+        parts.push(box('metrics-bullets', 0.72, bulletY, 11.88, bulletH, 'background:var(--surface-alt);display:flex;align-items:center;',
+          `<ul class="bullets sm" style="margin:0;">${slide.bullets.map((b) => `<li>${renderRichInlineHtml(b)}</li>`).join('')}</ul>`));
       }
     } else if (slide.layout === 'two-column') {
       [slide.left, slide.right].forEach((col, idx) => {
@@ -2932,15 +3094,13 @@ const renderSlideHtml = (slide, deck) => {
         `));
       });
     } else if (slide.layout === 'flow') {
+      const htmlScale = style?.density === 'compact' ? 0.91 : (style?.density === 'airy' ? 1.04 : 1);
       const count = slide.steps.length;
-      const stepW = (11.88 - 0.28 * (count - 1)) / count;
-      const stepH = slide.callout
-        ? Math.min(3.55, contentHIn - 1.15)
-        : (isExec ? Math.min(3.65, contentHIn - 0.30) : contentHIn - 0.25);
-      const stepY = isExec && !slide.callout ? topIn + Math.max(0.08, (contentHIn - stepH) * 0.35) : topIn;
+      const { arrowW, stepW, stepH, stepY, calloutY, calloutH } = computeFlowLayout(slide, topIn, contentBottomIn, style, htmlScale);
       slide.steps.forEach((step, idx) => {
+        const xIn = 0.72 + idx * (stepW + arrowW);
         if (isExec) {
-          parts.push(box(`step-${idx + 1}`, 0.72 + idx * (stepW + 0.28), stepY, stepW, stepH, 'padding:0;border-top:3px solid var(--secondary);', `
+          parts.push(box(`step-${idx + 1}`, xIn, stepY, stepW, stepH, 'padding:0;border-top:3px solid var(--secondary);', `
             <div style="background:var(--surface-alt);border-bottom:1px solid var(--border);padding:12px 16px;font-size:17px;font-weight:700;color:var(--accent);">${escapeHtml(step.label)}</div>
             <div style="padding:14px 16px;">
               <div class="card-title">${escapeHtml(step.title)}</div>
@@ -2948,16 +3108,18 @@ const renderSlideHtml = (slide, deck) => {
             </div>
           `));
         } else {
-          parts.push(box(`step-${idx + 1}`, 0.72 + idx * (stepW + 0.28), stepY, stepW, stepH, panelStyle('', { accentTop: true }), `
+          parts.push(box(`step-${idx + 1}`, xIn, stepY, stepW, stepH, panelStyle('', { accentTop: true }), `
             <div class="num">${escapeHtml(step.label)}</div>
             <div class="card-title">${escapeHtml(step.title)}</div>
             ${step.detail ? `<p class="body-sm">${escapeHtml(step.detail)}</p>` : ''}
           `));
         }
+        if (idx < count - 1) {
+          parts.push(`<div style="position:absolute;left:${inToPx(xIn + stepW + (arrowW - 0.26) / 2)}px;top:${inToPx(stepY + stepH / 2 - 0.13)}px;width:25px;height:25px;border-radius:50%;background:var(--surface-alt);border:1px solid var(--border);color:${isExec ? 'var(--secondary)' : 'var(--accent)'};display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:700;">→</div>`);
+        }
       });
       if (slide.callout) {
-        const cY = stepY + stepH + 0.24;
-        parts.push(box('flow-callout', 0.72, cY, 11.88, Math.max(0.6, contentBottomIn - 0.04 - cY), panelStyle('background:var(--surface-alt);display:flex;align-items:center;padding:10px 18px;', { accentLeft: true }), `<div class="body-md" style="margin:0;color:var(--title);">${escapeHtml(slide.callout)}</div>`));
+        parts.push(box('flow-callout', 0.72, calloutY, 11.88, calloutH, panelStyle('background:var(--surface-alt);display:flex;align-items:center;padding:10px 18px;', { accentLeft: true }), `<div class="body-md" style="margin:0;color:var(--title);">${escapeHtml(slide.callout)}</div>`));
       }
     } else if (slide.layout === 'architecture') {
       parts.push(renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx, box }));
@@ -3371,14 +3533,18 @@ export async function checkDeckPreviewLayout(html, {
             return { name, rect };
           });
 
+          const svgBoxes = [];
           for (const svgEl of slideEl.querySelectorAll('[data-svg-box]')) {
             const rect = svgEl.getBoundingClientRect();
             const name = svgEl.getAttribute('data-svg-box') || 'svg-box';
-            if (rect.width > 0 && rect.height > 0 && (
-              rect.left < slideRect.left - 2 || rect.top < slideRect.top - 2
-              || rect.right > slideRect.right + 2 || rect.bottom > slideRect.bottom + 2
-            )) {
-              outOfBounds.push({ slide: slideIndex, box: name });
+            if (rect.width > 0 && rect.height > 0) {
+              svgBoxes.push({ name, rect });
+              if (
+                rect.left < slideRect.left - 2 || rect.top < slideRect.top - 2
+                || rect.right > slideRect.right + 2 || rect.bottom > slideRect.bottom + 2
+              ) {
+                outOfBounds.push({ slide: slideIndex, box: name });
+              }
             }
           }
 
@@ -3390,6 +3556,27 @@ export async function checkDeckPreviewLayout(html, {
               const overlapH = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
               if (overlapW > 4 && overlapH > 4) {
                 overlaps.push({ slide: slideIndex, boxes: [boxes[i].name, boxes[j].name], overlapPx: Math.round(overlapW * overlapH) });
+              }
+            }
+          }
+
+          // Detect SVG edge-label pills colliding with diagram nodes/cards or with each other
+          for (let i = 0; i < svgBoxes.length; i += 1) {
+            const a = svgBoxes[i].rect;
+            for (let j = 0; j < boxes.length; j += 1) {
+              const b = boxes[j].rect;
+              const overlapW = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+              const overlapH = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+              if (overlapW > 6 && overlapH > 6) {
+                overlaps.push({ slide: slideIndex, boxes: [svgBoxes[i].name, boxes[j].name], overlapPx: Math.round(overlapW * overlapH) });
+              }
+            }
+            for (let j = i + 1; j < svgBoxes.length; j += 1) {
+              const b = svgBoxes[j].rect;
+              const overlapW = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+              const overlapH = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+              if (overlapW > 4 && overlapH > 4) {
+                overlaps.push({ slide: slideIndex, boxes: [svgBoxes[i].name, svgBoxes[j].name], overlapPx: Math.round(overlapW * overlapH) });
               }
             }
           }

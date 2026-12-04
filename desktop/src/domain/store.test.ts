@@ -18,6 +18,7 @@ import {
   shouldAutoStartDreamMaintenance,
   setWorkspace,
   setWorkspaceFile,
+  upsertSubAgent,
   upsertStreamingAgent,
   discardStreamingTail
 } from './store';
@@ -414,5 +415,47 @@ describe('HarnessReadModel store', () => {
     expect(nestedWorkspace.workspace.rootPath).toBe('C:\\projects\\demo');
     expect(withFile.workspace.selectedFile?.relativePath).toBe('src/main.ts');
     expect(withFile.projectionVersion).toBeGreaterThan(workspace.projectionVersion);
+  });
+
+  it('tracks parallel subagent lifecycle, worktree branch, and integration state via upsertSubAgent', () => {
+    const initial = createInitialReadModel();
+    const started = upsertSubAgent(initial, {
+      agentId: 'fix-auth',
+      name: 'Auth Fix',
+      task: 'Fix token refresh',
+      state: 'RUNNING',
+      mode: 'workspace_write',
+      worktreeBranch: 'dda/sub-run1-fix-auth',
+      startedAtMs: 100,
+      updatedAtMs: 100
+    });
+    const progressed = upsertSubAgent(started, {
+      agentId: 'fix-auth',
+      currentTool: 'file.patch',
+      toolCallsCount: 3,
+      round: 2,
+      updatedAtMs: 150
+    });
+    const completed = upsertSubAgent(progressed, {
+      agentId: 'fix-auth',
+      state: 'SUCCEEDED',
+      changedFilesCount: 2,
+      currentTool: undefined,
+      integrated: true,
+      updatedAtMs: 220
+    });
+
+    expect(completed.subAgents).toHaveLength(1);
+    expect(completed.subAgents[0]).toMatchObject({
+      agentId: 'fix-auth',
+      name: 'Auth Fix',
+      mode: 'workspace_write',
+      worktreeBranch: 'dda/sub-run1-fix-auth',
+      state: 'SUCCEEDED',
+      changedFilesCount: 2,
+      toolCallsCount: 3,
+      integrated: true
+    });
+    expect(completed.projectionVersion).toBeGreaterThan(started.projectionVersion);
   });
 });

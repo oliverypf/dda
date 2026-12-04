@@ -4,6 +4,7 @@ import type {
   RuntimeSnapshot,
   RuntimeContextSidecarStatus,
   RuntimeDreamMaintenanceStatus,
+  SubAgentReadModel,
   TimelineItem,
   WorkspaceEntry,
   WorkspaceFile
@@ -520,3 +521,44 @@ export const setWorkspaceFile = (
   projectionVersion: model.projectionVersion + 1,
   workspace: { ...model.workspace, selectedFile }
 });
+
+export const upsertSubAgent = (
+  model: HarnessReadModel,
+  patch: Partial<SubAgentReadModel> & Pick<SubAgentReadModel, 'agentId'>
+): HarnessReadModel => {
+  const index = model.subAgents.findIndex((item) => item.agentId === patch.agentId);
+  const now = Date.now();
+  const nextSubAgents = [...model.subAgents];
+  if (index >= 0) {
+    nextSubAgents[index] = {
+      ...nextSubAgents[index],
+      ...patch,
+      updatedAtMs: patch.updatedAtMs ?? now
+    };
+  } else {
+    nextSubAgents.push({
+      agentId: patch.agentId,
+      name: patch.name ?? patch.agentId,
+      task: patch.task ?? patch.agentId,
+      state: patch.state ?? 'RUNNING',
+      startedAtMs: patch.startedAtMs ?? now,
+      updatedAtMs: patch.updatedAtMs ?? now,
+      ...(patch.mode ? { mode: patch.mode } : {}),
+      ...(patch.worktreeBranch ? { worktreeBranch: patch.worktreeBranch } : {}),
+      ...(patch.changedFilesCount !== undefined ? { changedFilesCount: patch.changedFilesCount } : {}),
+      ...(patch.toolCallsCount !== undefined ? { toolCallsCount: patch.toolCallsCount } : {}),
+      ...(patch.model ? { model: patch.model } : {}),
+      ...(patch.turn !== undefined ? { turn: patch.turn } : {}),
+      ...(patch.totalTokens !== undefined ? { totalTokens: patch.totalTokens } : {}),
+      ...(patch.round !== undefined ? { round: patch.round } : {}),
+      ...(patch.currentTool ? { currentTool: patch.currentTool } : {}),
+      ...(patch.errorCode ? { errorCode: patch.errorCode } : {}),
+      ...(patch.integrated !== undefined ? { integrated: patch.integrated } : {})
+    });
+  }
+  return {
+    ...model,
+    projectionVersion: model.projectionVersion + 1,
+    subAgents: nextSubAgents
+  };
+};

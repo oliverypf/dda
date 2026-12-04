@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { processFailureOutputTail } from '../src/process-output-tail.mjs';
+import { formatProcessFailureSummary, processFailureOutputTail } from '../src/process-output-tail.mjs';
 
 test('stderr warnings plus stdout failure list: both streams preserved', () => {
   const stdout = `test result: ok\nfailures:\n    tests::a_slow_case\n    tests::the_real_failure\ntest result: FAILED. 0 passed`;
@@ -57,4 +57,45 @@ test('short stderr leaves more budget for stdout', () => {
   // stderr used only 4 chars of its ~half budget; stdout claims the rest.
   const stdoutSection = tail.split('[stdout]')[1].trim();
   assert.ok(stdoutSection.length > 380, `stdout gets leftover budget, got ${stdoutSection.length}`);
+});
+
+test('formatProcessFailureSummary extracts structured JSON verifier failures', () => {
+  const verifierJson = JSON.stringify({
+    verdict: false,
+    passed: 15,
+    total: 17,
+    failed: [
+      '字幕逐字推进（下方带亮像素单调增长）',
+      '关键机制词齐全'
+    ],
+    sceneCuts: [1, 14]
+  }, null, 2);
+  assert.equal(
+    formatProcessFailureSummary({ stdout: verifierJson, stderr: '' }),
+    '校验 15/17 通过（失败 2 项） · 失败项：字幕逐字推进（下方带亮像素单调增长）、关键机制词齐全'
+  );
+
+  const checksJson = `debug info\n${JSON.stringify({
+    ok: false,
+    checks: [
+      { name: 'layout', ok: true },
+      { name: 'caption', ok: false },
+      { name: 'audio', ok: false },
+      { name: 'timing', ok: false }
+    ]
+  }, null, 2)}`;
+  assert.equal(
+    formatProcessFailureSummary({ stdout: checksJson, stderr: '' }),
+    '校验 1/4 通过（失败 3 项） · 失败项：caption、audio 等 3 项'
+  );
+
+  assert.equal(
+    formatProcessFailureSummary({ stdout: JSON.stringify({ ok: false, error: 'missing fixture' }), stderr: '' }),
+    'missing fixture'
+  );
+
+  assert.equal(
+    formatProcessFailureSummary({ stdout: JSON.stringify({ ok: true, passed: 5, total: 5 }), stderr: '' }),
+    ''
+  );
 });

@@ -6,13 +6,17 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { compileFunction } from 'node:vm';
 import { loadArkTS } from './sdk-host.mjs';
 
 const localRequire = createRequire(import.meta.url);
 const ide = process.env.DEVECO_STUDIO_HOME ?? 'C:/Program Files/Huawei/DevEco Studio';
 const ts = localRequire(join(ide, 'tools/hvigor/hvigor-ohos-plugin/node_modules/typescript'));
-const file = process.argv[2] ?? 'entry/build/default/cache/default/default@CompileArkTS/esmodule/debug/entry/src/main/ets/pages/Index.ts';
+const defaultCompiledIndex = fileURLToPath(
+  new URL('../../build/default/cache/default/default@CompileArkTS/esmodule/debug/entry/src/main/ets/pages/Index.ts', import.meta.url)
+);
+const file = process.argv[2] ?? defaultCompiledIndex;
 const source = readFileSync(file, 'utf8');
 assert(source.includes('executeManualCommand') && source.includes('stageStoredTurn'), 'Rebuild the current HAP before running this smoke test');
 const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022,

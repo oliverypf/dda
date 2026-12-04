@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
 import { cordisPlugin } from '../src/plugins/cordis-plugin.mjs';
-import { taskRunnerPlugin, buildExposedToolNameResolver } from '../src/plugins/task-runner.mjs';
+import { taskRunnerPlugin, buildExposedToolNameResolver, normalizeModelToolArguments } from '../src/plugins/task-runner.mjs';
 import { encodeDeepSeekMessages } from '../src/plugins/model-deepseek.mjs';
 import { ToolRegistry, createReadonlyToolRegistry, toolRegistryPlugin } from '../src/tool-registry.mjs';
 import { createRuleVerifier } from '../src/rule-verifier.mjs';
@@ -1607,4 +1607,174 @@ test('encodeDeepSeekMessages encodes dotted tool-call names in multi-turn histor
   assert.equal(input[1].content[1].name, 'workspace.read');
   assert.strictEqual(encoded[0], input[0]);
   assert.strictEqual(encoded[2], input[2]);
+});
+
+test('normalizeModelToolArguments maps common grep/find and process bound aliases without weakening strict unknown-key rejection', () => {
+  const grepAlias = normalizeModelToolArguments('workspace.grep', {
+    path: 'runtime/src/presentation-builder.mjs',
+    pattern: 'PRESENTATION_LAYOUTS',
+    include: '*.mjs',
+    limit: 25,
+    context: 3,
+    ignoreCase: true
+  });
+  assert.deepEqual(grepAlias.args, {
+    path: 'runtime/src/presentation-builder.mjs',
+    query: 'PRESENTATION_LAYOUTS',
+    glob: '*.mjs',
+    maxMatches: 25,
+    contextLines: 3,
+    caseSensitive: false
+  });
+
+  const grepRegex = normalizeModelToolArguments('workspace.grep', {
+    regex: 'layout.*18',
+    path: 'runtime/src'
+  });
+  assert.deepEqual(grepRegex.args, {
+    query: 'layout.*18',
+    isRegex: true,
+    path: 'runtime/src'
+  });
+
+  const findAlias = normalizeModelToolArguments('workspace.find', {
+    query: '*.test.mjs',
+    limit: 20
+  });
+  assert.deepEqual(findAlias.args, {
+    pattern: '*.test.mjs',
+    maxResults: 20
+  });
+
+  const shellAlias = normalizeModelToolArguments('shell.execute', {
+    command: 'git',
+    args: ['show', 'HEAD:runtime/test/presentation-builder.test.mjs'],
+    maxInput: 65536,
+    timeout: 15000
+  });
+  assert.deepEqual(shellAlias.args, {
+    command: 'git',
+    args: ['show', 'HEAD:runtime/test/presentation-builder.test.mjs'],
+    maxOutputChars: 65536,
+    timeoutMs: 15000
+  });
+
+  // Security invariant: non-integer aliases and unsupported keys (e.g. env) stay untouched for strict rejection.
+  const unsafeShell = normalizeModelToolArguments('shell.execute', {
+    command: 'git',
+    args: ['status'],
+    maxInput: 'not-a-number',
+    env: { EVIL: '1' }
+  });
+  assert.equal(unsafeShell.args.maxInput, 'not-a-number');
+  assert.deepEqual(unsafeShell.args.env, { EVIL: '1' });
+});
+
+test('task-runner normalizes workspace.grep pattern and shell.execute maxInput while returning actionable schema hints on genuine invalid input', async (t) => {
+  const grepCalls = [];
+  const shellCalls = [];
+  const registry = createReadonlyToolRegistry({
+    async list(path) { return { path, entries: [] }; },
+    async read() { return { path: 'x', content: '', truncated: false, digest: 'sha256:0' }; },
+    async grep(input) {
+      grepCalls.push(input);
+      return { path: input.path ?? '', query: input.query, matches: [{ path: 'runtime/src/presentation-builder.mjs', line: 1, text: 'PRESENTATION_LAYOUTS' }] };
+    }
+  }, { allowSideEffects: true });
+  registry.register({
+    name: 'shell.execute',
+    description: 'Fixture shell command tool',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', minLength: 1 },
+        args: { type: 'array', items: { type: 'string' } },
+        cwd: { type: 'string' },
+        input: { type: 'string' },
+        timeoutMs: { type: 'integer', minimum: 1, maximum: 300000 },
+        maxOutputBytes: { type: 'integer', minimum: 1, maximum: 32768 },
+        maxOutputChars: { type: 'integer', minimum: 1, maximum: 32768 }
+      },
+      required: ['command'],
+      additionalProperties: false
+    },
+    handler: async (input) => {
+      shellCalls.push(input);
+      return { ok: true, timedOut: false, aborted: false, truncated: false, stdout: 'ok', stderr: '', action: 'shell.execute', cwd: '.' };
+    }
+  });
+
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+  let turn = 0;
+  const seenToolResults = [];
+  await root.plugin(cordisPlugin((ctx) => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages }) {
+      turn += 1;
+      const toolResultMsgs = messages.filter((msg) => msg?.source?.kind === 'tool');
+      if (toolResultMsgs.length > seenToolResults.length) {
+        for (const msg of toolResultMsgs.slice(seenToolResults.length)) {
+          seenToolResults.push(JSON.parse(msg.content[0].content[0].text));
+        }
+      }
+      if (turn === 1) {
+        yield {
+          type: 'tool-call',
+          id: 'grep-pattern-alias',
+          name: 'workspace.grep',
+          arguments: JSON.stringify({ path: 'runtime/src/presentation-builder.mjs', pattern: 'PRESENTATION_LAYOUTS' })
+        };
+        yield {
+          type: 'tool-call',
+          id: 'shell-maxinput-alias',
+          name: 'shell.execute',
+          arguments: JSON.stringify({ command: 'git', args: ['show', 'HEAD:runtime/test/presentation-builder.test.mjs'], maxInput: 65536 })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else if (turn === 2) {
+        yield {
+          type: 'tool-call',
+          id: 'grep-missing-query',
+          name: 'workspace.grep',
+          arguments: JSON.stringify({ path: 'runtime/src/presentation-builder.mjs' })
+        };
+        yield {
+          type: 'tool-call',
+          id: 'shell-unknown-env',
+          name: 'shell.execute',
+          arguments: JSON.stringify({ command: 'git', args: ['status'], env: { FOO: '1' } })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', text: 'Completed alias and validation checks.' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'alias-and-hint-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const result = await root.taskRunner.run({
+    prompt: 'Check grep and git show.',
+    workspace,
+    maxToolRounds: 5
+  });
+  assert.equal(result.text, 'Completed alias and validation checks.');
+  assert.equal(grepCalls.length, 1);
+  assert.deepEqual(grepCalls[0], { path: 'runtime/src/presentation-builder.mjs', query: 'PRESENTATION_LAYOUTS' });
+  assert.equal(shellCalls.length, 1);
+  assert.equal(shellCalls[0].maxOutputChars, 32768);
+  assert.equal('maxInput' in shellCalls[0], false);
+
+  assert.equal(seenToolResults[2].errorCode, 'TOOL_INVALID_INPUT');
+  assert.equal(seenToolResults[2].nextAction, 'FIX_ARGS');
+  assert.match(seenToolResults[2].message, /input\.query is required/);
+  assert.match(seenToolResults[2].message, /required=\[query\]/);
+
+  assert.equal(seenToolResults[3].errorCode, 'TOOL_INVALID_INPUT');
+  assert.equal(seenToolResults[3].nextAction, 'FIX_ARGS');
+  assert.match(seenToolResults[3].message, /input\.env is not allowed/);
+  assert.match(seenToolResults[3].message, /allowed=\[command, args, cwd, input, timeoutMs, maxOutputBytes, maxOutputChars\]/);
 });

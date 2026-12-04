@@ -190,6 +190,17 @@ export interface SubAgentReadModel {
   state: SubAgentState;
   startedAtMs: number;
   updatedAtMs: number;
+  mode?: 'readonly' | 'workspace_write';
+  worktreeBranch?: string;
+  changedFilesCount?: number;
+  toolCallsCount?: number;
+  model?: string;
+  turn?: number;
+  totalTokens?: number;
+  round?: number;
+  currentTool?: string;
+  errorCode?: string;
+  integrated?: boolean;
   runtimeRole?: string;
   runtimeRunId?: string;
   executionKind?: 'MODEL' | 'RULE' | 'SYSTEM';
@@ -285,6 +296,9 @@ export interface ApprovalReadModel {
   requestId: string;
   capability: string;
   requestDigest: string;
+  subagentId?: string;
+  subagentName?: string;
+  worktreeBranch?: string;
   intentId?: string;
   approvalId?: string;
   risk?: 'LOW' | 'MEDIUM' | 'HIGH';

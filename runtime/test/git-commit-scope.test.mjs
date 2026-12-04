@@ -4,12 +4,19 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Context } from '@deepseek-ai/cordis';
+import { cordisPlugin } from '../src/plugins/cordis-plugin.mjs';
+import { taskRunnerPlugin } from '../src/plugins/task-runner.mjs';
+import { ToolRegistry, toolRegistryPlugin } from '../src/tool-registry.mjs';
 import {
   collectGitCommitScopeContext,
   detectGitCommitScopeIntent,
   extractSessionWrittenPaths,
   formatGitCommitScopeSummary,
+  inspectGitDeliveryShellCommand,
   isGitCommitOrPushRequest,
+  isPureGitDeliveryRequest,
+  requestsGitPush,
   summarizeGitPorcelainStatus
 } from '../src/git-commit-scope.mjs';
 
@@ -284,4 +291,202 @@ test('explicit prompt intents and full session attribution bypass unnecessary in
   });
   assert.equal(conflicted.effectiveScope, 'CONFLICTED');
   assert.equal(conflicted.needsClarification, true);
+});
+
+test('isPureGitDeliveryRequest, requestsGitPush, inspectGitDeliveryShellCommand, and lock-file auto-exclusion work accurately', () => {
+  assert.equal(isPureGitDeliveryRequest('提交并推送代码'), true);
+  assert.equal(requestsGitPush('提交并推送代码'), true);
+  assert.equal(isPureGitDeliveryRequest('把全部源码改动提交并推送'), true);
+  assert.equal(isPureGitDeliveryRequest('仅提交已暂存的文件'), true);
+  assert.equal(requestsGitPush('仅提交已暂存的文件'), false);
+  assert.equal(requestsGitPush('只提交代码不要推送'), false);
+  assert.equal(isPureGitDeliveryRequest('Please commit and push my changes'), true);
+  assert.equal(requestsGitPush('Please commit and push my changes'), true);
+  assert.equal(requestsGitPush('Commit staged changes without pushing'), false);
+
+  // Composite / multi-commit / test / build tasks must NOT be treated as pure single-snapshot git delivery.
+  assert.equal(isPureGitDeliveryRequest('修复登录超时并提交推送'), false);
+  assert.equal(isPureGitDeliveryRequest('先跑单元测试，通过后提交并推送代码'), false);
+  assert.equal(isPureGitDeliveryRequest('按模块拆成多个提交并推送'), false);
+  assert.equal(isPureGitDeliveryRequest('Fix the failing test and commit and push'), false);
+  assert.equal(isPureGitDeliveryRequest('Build the installer then commit and push'), false);
+
+  // Git command inspection handles global flags and ignores dry-run / help / read-only subcommands.
+  assert.equal(inspectGitDeliveryShellCommand('git', ['commit', '-m', 'feat: x']), 'commit');
+  assert.equal(inspectGitDeliveryShellCommand('C:\\Program Files\\Git\\cmd\\git.exe', ['-C', 'repo', '--no-optional-locks', 'push', 'origin', 'main']), 'push');
+  assert.equal(inspectGitDeliveryShellCommand('git', ['-c', 'core.autocrlf=false', 'commit', '--amend', '--no-edit']), 'commit');
+  assert.equal(inspectGitDeliveryShellCommand('git', ['push', '--dry-run', 'origin', 'main']), null);
+  assert.equal(inspectGitDeliveryShellCommand('git', ['commit', '-n', '-m', 'x']), null);
+  assert.equal(inspectGitDeliveryShellCommand('git', ['status', '--short']), null);
+  assert.equal(inspectGitDeliveryShellCommand('node', ['--test', 'test/a.test.mjs']), null);
+
+  // Office/LibreOffice lock files are auto-excluded as buildOrTemp rather than sourceOrDocs.
+  const lockPorcelain = [
+    '## main',
+    ' M runtime/src/index.mjs',
+    '?? .~lock.workbuddy-behavior-security-insight-huawei.pptx#',
+    '?? docs/.~lock.dda-architecture-briefing.pptx#'
+  ].join('\n');
+  const lockSummary = summarizeGitPorcelainStatus(lockPorcelain, { prompt: '提交并推送代码' });
+  assert.equal(lockSummary.untrackedCounts.buildOrTemp, 2);
+  assert.equal(lockSummary.untrackedCounts.sourceOrDocs, 0);
+  const formatted = formatGitCommitScopeSummary(lockSummary);
+  assert.match(formatted, /one commit\/push cycle and stop immediately/);
+  assert.ok(formatted.length <= 2400);
+});
+
+const gitRunnerWorkspace = {
+  granted: true,
+  rootLabel: 'fixture',
+  snapshotDigest: 'sha256:snapshot',
+  entries: [],
+  sections: []
+};
+
+async function runGitDeliveryFixture(t, { prompt, turns, commandResults = {} }) {
+  const registry = new ToolRegistry({ allowSideEffects: true });
+  registry.register({
+    name: 'shell.execute',
+    description: 'Run a shell command.',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string' },
+        args: { type: 'array', items: { type: 'string' } }
+      },
+      required: ['command']
+    },
+    handler: ({ command, args = [] }) => {
+      const key = `${command} ${args.join(' ')}`.trim();
+      const custom = commandResults[key];
+      if (custom) return custom;
+      return { ok: true, cwd: '.', exitCode: 0, stdout: `ok:${key}`, stderr: '' };
+    }
+  });
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+  const seenToolCounts = [];
+  const events = [];
+  let req = 0;
+  await root.plugin(cordisPlugin(ctx => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages, tools }) {
+      seenToolCounts.push(tools.length);
+      const turn = turns[req++];
+      assert.ok(turn, `unexpected model turn #${req}`);
+      const response = typeof turn === 'function' ? turn({ messages, tools, turnIndex: req }) : turn;
+      if (typeof response === 'string') {
+        yield { type: 'text-delta', text: response };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      } else {
+        const [name, args] = response;
+        yield { type: 'tool-call', id: `call-${req}`, name, arguments: JSON.stringify(args) };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      }
+    }
+  }), 'git-delivery-fixture'));
+  await root.plugin(taskRunnerPlugin);
+  const result = await root.taskRunner.run({
+    prompt,
+    originalGoal: prompt,
+    workspace: gitRunnerWorkspace,
+    taskClass: 'execution',
+    onEvent: (event) => { events.push(event); }
+  });
+  return { result, seenToolCounts, events, requests: req };
+}
+
+test('taskRunner converges immediately after git push succeeds for pure commit-and-push requests', async (t) => {
+  const { result, seenToolCounts, events, requests } = await runGitDeliveryFixture(t, {
+    prompt: '提交并推送代码',
+    turns: [
+      ['shell.execute', { command: 'git', args: ['commit', '-m', 'feat: initial'] }],
+      ({ tools }) => {
+        // After commit, push is still required so tools must remain enabled.
+        assert.ok(tools.length > 0);
+        return ['shell.execute', { command: 'git', args: ['push', 'origin', 'main'] }];
+      },
+      ({ messages, tools }) => {
+        // After push succeeds, host disables tools and injects conclusion prompt.
+        assert.equal(tools.length, 0);
+        const recentText = messages.slice(-2).flatMap((m) => m.content.map((p) => p.text ?? '')).join('\n');
+        assert.match(recentText, /HOST_TASK_CONCLUSION: The requested git delivery command succeeded/);
+        return '已提交并推送完成。';
+      }
+    ]
+  });
+  assert.equal(requests, 3);
+  assert.deepEqual(seenToolCounts, [1, 1, 0]);
+  assert.equal(result.text, '已提交并推送完成。');
+  assert.ok(events.some((e) => e.kind === 'harness.git_delivery_converged' && e.action === 'push' && e.round === 2));
+});
+
+test('taskRunner does not converge prematurely on failed push and converges on commit for commit-only prompts', async (t) => {
+  const failedPushRun = await runGitDeliveryFixture(t, {
+    prompt: '提交并推送代码',
+    commandResults: {
+      'git push origin main': { ok: false, cwd: '.', exitCode: 1, stdout: '', stderr: 'rejected non-fast-forward' }
+    },
+    turns: [
+      ['shell.execute', { command: 'git', args: ['push', 'origin', 'main'] }],
+      ({ tools }) => {
+        // Failed push must keep tools enabled so the agent can inspect/handle it.
+        assert.ok(tools.length > 0);
+        return '推送被远端拒绝（non-fast-forward）。';
+      }
+    ]
+  });
+  assert.equal(failedPushRun.events.some((e) => e.kind === 'harness.git_delivery_converged'), false);
+
+  const commitOnlyRun = await runGitDeliveryFixture(t, {
+    prompt: '仅提交已暂存的文件',
+    turns: [
+      ['shell.execute', { command: 'git', args: ['commit', '-m', 'chore: staged only'] }],
+      ({ tools }) => {
+        assert.equal(tools.length, 0);
+        return '已完成本地提交（未推送）。';
+      }
+    ]
+  });
+  assert.ok(commitOnlyRun.events.some((e) => e.kind === 'harness.git_delivery_converged' && e.action === 'commit' && e.round === 1));
+
+  // Composite tasks (fix/test + commit/push) must keep tools available after a git push.
+  const compositeRun = await runGitDeliveryFixture(t, {
+    prompt: '修复 bug、跑测试，然后提交并推送代码',
+    turns: [
+      ['shell.execute', { command: 'git', args: ['push', 'origin', 'main'] }],
+      ({ tools }) => {
+        assert.ok(tools.length > 0);
+        return '复合任务已完成。';
+      }
+    ]
+  });
+  assert.equal(compositeRun.events.some((e) => e.kind === 'harness.git_delivery_converged'), false);
+});
+
+test('taskRunner bounds pure git delivery tasks to 16 tool rounds by default instead of 64', async (t) => {
+  const priorEnv = process.env.DDA_MAX_TOOL_ROUNDS;
+  delete process.env.DDA_MAX_TOOL_ROUNDS;
+  t.after(() => {
+    if (priorEnv !== undefined) process.env.DDA_MAX_TOOL_ROUNDS = priorEnv;
+    else delete process.env.DDA_MAX_TOOL_ROUNDS;
+  });
+  const turns = [
+    ...Array.from({ length: 16 }, () => ['shell.execute', { command: 'git', args: ['status', '--short'] }]),
+    ({ tools }) => {
+      assert.equal(tools.length, 0);
+      return '达到轮次上限，停止继续检查。';
+    }
+  ];
+  const { result, events, requests } = await runGitDeliveryFixture(t, {
+    prompt: '提交并推送代码',
+    turns
+  });
+  assert.equal(requests, 17);
+  assert.equal(result.toolRounds, 16);
+  assert.equal(result.loopLimitConverged, true);
+  assert.ok(events.some((e) => e.kind === 'harness.loop_limit_converged' && e.round === 17));
 });

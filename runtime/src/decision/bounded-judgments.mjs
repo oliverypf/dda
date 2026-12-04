@@ -87,13 +87,24 @@ export const normalizeExecutionProfile = (profile, taskClass) => (EXECUTION_PROF
   ? profile
   : ruleExecutionProfile(taskClass);
 
+const READONLY_SAFE_SUBAGENT_TOOLS = Object.freeze([
+  'subagent.run_parallel',
+  'subagent.wait',
+  'subagent.followup',
+  'subagent.interrupt',
+  'subagent.integrate'
+]);
+
 export const executionToolAllowed = (profile, toolName, definition) => {
   if (profile === EXECUTION_PROFILE_RESEARCH) {
     return READONLY_WORKSPACE_TOOLS.includes(toolName) || LOOKUP_TOOLS.includes(toolName)
+      || READONLY_SAFE_SUBAGENT_TOOLS.includes(toolName)
       || (definition?.readOnly === true && (toolName === 'browser.open' || toolName.startsWith('mcp.')));
   }
   if (profile === EXECUTION_PROFILE_LOOKUP) return LOOKUP_TOOLS.includes(toolName);
-  if (profile === EXECUTION_PROFILE_READONLY) return READONLY_WORKSPACE_TOOLS.includes(toolName);
+  if (profile === EXECUTION_PROFILE_READONLY) {
+    return READONLY_WORKSPACE_TOOLS.includes(toolName) || READONLY_SAFE_SUBAGENT_TOOLS.includes(toolName);
+  }
   return true;
 };
 

@@ -231,7 +231,7 @@ export const manifests = () => {
   nativeExecutor.contributions[0].workflow = {
     roles: ['executor'],
     instructions: 'Use the bound platform executor through the host tools for commands, writes and tests.',
-    tools: ['workspace.list', 'workspace.read', 'workspace.read_many', 'workspace.grep', 'workspace.find', 'workspace.inspect_binary', 'workspace.focus', 'workspace.git_log', 'workspace.repo_overview', 'shell.execute', 'file.write', 'file.patch', 'file.diff', 'presentation.inspect_style', 'presentation.build', 'test.execute', 'user.clarify']
+    tools: ['workspace.list', 'workspace.read', 'workspace.read_many', 'workspace.grep', 'workspace.find', 'workspace.inspect_binary', 'workspace.focus', 'workspace.git_log', 'workspace.repo_overview', 'shell.execute', 'file.write', 'file.patch', 'file.diff', 'presentation.inspect_style', 'presentation.build', 'test.execute', 'user.clarify', 'subagent.run_parallel', 'subagent.wait', 'subagent.followup', 'subagent.interrupt', 'subagent.integrate']
   };
   registry.register(nativeExecutor);
   registry.register(pluginManifest('executor-tools', 'Controlled Executor Tools', 'tooling', ['tool.invoke.controlled'], ['executor.invoke.controlled']));

@@ -9,6 +9,7 @@ import {
   outputTailForToolEvent,
   pathBadgeText,
   pathForToolEvent,
+  processOutputDisclosure,
   sameTimelineRenderEntry,
   toolActionLabel,
   toolOutcomeClassForEvent,
@@ -57,6 +58,51 @@ describe('outputTailForToolEvent', () => {
     expect(outputTailForToolEvent({ outputTail: 'x'.repeat(1000) }).length).toBe(800);
     expect(outputTailForToolEvent({})).toBe('');
     expect(outputTailForToolEvent({ outputTail: 42 })).toBe('');
+  });
+});
+
+describe('processOutputDisclosure', () => {
+  it('folds output whenever a structured failure summary is present', () => {
+    expect(processOutputDisclosure('line 1', { hasSummary: true, grouped: true })).toEqual({
+      collapse: true,
+      summaryLabel: '查看原始输出尾部',
+      lineCount: 1
+    });
+  });
+
+  it('folds multi-line or long output inside tool groups while keeping short errors inline', () => {
+    expect(processOutputDisclosure('err 1\nerr 2\nerr 3', { grouped: true })).toEqual({
+      collapse: false,
+      summaryLabel: '',
+      lineCount: 3
+    });
+    const jsonOutput = '{\n  "verdict": false,\n  "passed": 15,\n  "total": 17,\n  "failed": ["a"]\n}';
+    expect(processOutputDisclosure(jsonOutput, { grouped: true })).toEqual({
+      collapse: true,
+      summaryLabel: '查看输出详情（6 行）',
+      lineCount: 6
+    });
+    expect(processOutputDisclosure('x'.repeat(240), { grouped: true })).toEqual({
+      collapse: true,
+      summaryLabel: '查看输出详情',
+      lineCount: 1
+    });
+  });
+
+  it('allows slightly taller inline output on standalone rows and folds very long output', () => {
+    const sixLines = '1\n2\n3\n4\n5\n6';
+    expect(processOutputDisclosure(sixLines, { grouped: false }).collapse).toBe(false);
+    const tenLines = '1\n2\n3\n4\n5\n6\n7\n8\n9\n10';
+    expect(processOutputDisclosure(tenLines, { grouped: false })).toEqual({
+      collapse: true,
+      summaryLabel: '查看输出详情（10 行）',
+      lineCount: 10
+    });
+    expect(processOutputDisclosure('', { grouped: true })).toEqual({
+      collapse: false,
+      summaryLabel: '',
+      lineCount: 0
+    });
   });
 });
 

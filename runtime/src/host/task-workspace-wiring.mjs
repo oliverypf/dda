@@ -28,6 +28,7 @@ import { sha256Digest } from '../trajectory-store.mjs';
 import { createMcpReadOnlyHost, loadMcpConfig } from '../mcp-host.mjs';
 import { registerPresentationTools } from '../presentation-tools.mjs';
 import { createPlaywrightWorkerHost, registerPlaywrightTools } from '../playwright-host.mjs';
+import { createSubagentCoordinator, registerSubagentTools, selectSubagentModelEntry, subagentsPlugin } from '../subagent-runtime.mjs';
 import { requestsRepair } from '../task-safety-precheck.mjs';
 import { executionOptions, hostRunState } from './cli-args-and-commands.mjs';
 import { manifests, trajectoryErrorPayload } from './session-environment.mjs';
@@ -126,6 +127,7 @@ export async function wireTaskWorkspaceAndPlugins({
   deferredWorkspace,
   getWorkspaceRoot,
   setWorkspaceRoot,
+  getParentFacts,
   getThread,
   setThread,
   threads,
@@ -143,6 +145,7 @@ export async function wireTaskWorkspaceAndPlugins({
   mcpConfigPath,
   leaseTtlMs,
   requestApproval,
+  cancelSubagentApproval,
   gateDecisionFor,
   approvalContexts,
   approvalInterface,
@@ -825,6 +828,72 @@ export async function wireTaskWorkspaceAndPlugins({
     });
   }
 
+  const subagentProviderCache = new Map();
+  const subagentModelContexts = [];
+  const resolveSubagentModelProvider = async ({ tier, modelId, mode } = {}) => {
+    const entry = selectSubagentModelEntry(modelConfig, { tier, modelId, mode });
+    if (!entry) return activeModelProvider;
+    if (entry.model === activeModelProvider?.model && entry.provider === activeModelProvider?.provider) {
+      return activeModelProvider;
+    }
+    const cacheKey = `${entry.provider ?? ''}:${entry.model ?? ''}:${entry.baseURL ?? entry.endpoint ?? ''}`;
+    if (subagentProviderCache.has(cacheKey)) return subagentProviderCache.get(cacheKey);
+    try {
+      const subModelCtx = new Context();
+      for (const plugin of createModelPlugins(entry)) await subModelCtx.plugin(plugin);
+      const resolved = withCustomInstructions(subModelCtx.modelProvider, modelConfig.customInstructions);
+      subagentModelContexts.push(subModelCtx);
+      subagentProviderCache.set(cacheKey, resolved);
+      return resolved;
+    } catch (error) {
+      logger?.warn?.(`subagent model tier fallback | tier=${tier} | model=${entry.model} | error=${error?.message ?? error}`);
+      return activeModelProvider;
+    }
+  };
+
+  const subagentCoordinator = createSubagentCoordinator({
+    runId,
+    taskRunner: root.taskRunner,
+    modelProvider: activeModelProvider,
+    resolveModelProvider: resolveSubagentModelProvider,
+    parentWorkspace: workspace,
+    parentWorkspaceSnapshot: snapshot,
+    getWorkspaceRoot,
+    getParentFacts,
+    ensureProjectWorkspace,
+    parentToolRegistry: toolRegistry,
+    parentMonitor: monitor,
+    parentLeaseProvider: leaseProvider,
+    getAccessMode,
+    hostProtectedPaths,
+    workspaceExcludedPaths,
+    releaseChannel,
+    executionModeOptions: executionOptions(mode),
+    approvedCapabilities,
+    approvedCommands,
+    approvedNetworkTargets,
+    leaseTtlMs,
+    requestApproval,
+    cancelSubagentApproval,
+    executionState,
+    trajectory,
+    emitEvent,
+    getCurrentModelIdentity,
+    modelContextLimits: modelConfig.modelContextLimits,
+    parentSignal: taskAbortController.signal,
+    logger
+  });
+  const baseCleanupOnRunExit = subagentCoordinator.cleanupOnRunExit;
+  subagentCoordinator.cleanupOnRunExit = async () => {
+    const res = await baseCleanupOnRunExit();
+    for (const subCtx of subagentModelContexts.splice(0)) {
+      await Promise.resolve(subCtx?.fiber?.dispose?.()).catch(() => {});
+    }
+    return res;
+  };
+  await root.plugin(subagentsPlugin(subagentCoordinator));
+  registerSubagentTools(toolRegistry, subagentCoordinator);
+
   return {
     root,
     getAccessMode,
@@ -841,6 +910,7 @@ export async function wireTaskWorkspaceAndPlugins({
     toolRegistry,
     mcpHost,
     playwrightHost,
+    subagentCoordinator,
     evolutionEvaluator,
     evolutionEvaluationError,
     pluginGovernance,

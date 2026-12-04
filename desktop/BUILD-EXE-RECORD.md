@@ -959,3 +959,21 @@ npm run build:windows:full-local # 完整本地构建：Tauri CLI build --target
 - 配置漂移提示：`tauri.conf.json` 现为 `bundle.nsis.installMode: currentUser`，不再是本轮之前记录里写的 `perMachine`（该文件当前处于未提交修改状态）。
 - 未覆盖：未运行 `dda_0.1.0_x64-setup.exe` 做安装/卸载/GUI 冒烟（启动/安装会写入系统并弹出窗口）；MSI 目标本轮未重建（`bundle/msi/` 仍为 2026-10-31 旧产物）。
 - 本轮只新增本节记录，未修改产品代码，未删除任何既有历史产物（`dda_0.1.0_arm64-setup.exe` 6,776,870 字节、旧名 `hmCodex_0.1.0_x64-setup.exe` 6,571,401 字节仍在）。
+
+## 第四十八次编译（2026-12-04 19:50，裸 exe + staged runtime，本会话最新产物）
+
+- 编译前检查：无 `dda-desktop` 进程占用 exe；**x64 原生绑定 `@tauri-apps/cli-win32-x64-msvc` 再次缺失**（node_modules 被清理），用 `npm install --no-save --no-audit --no-fund --include=optional @tauri-apps/cli-win32-x64-msvc@2.11.4` 恢复，`package.json` / `package-lock.json` 未改。
+- 在 `desktop/` 执行 `npm run build:exe`（= `tauri build --target x86_64-pc-windows-msvc --no-bundle`），退出码 0，总耗时 4m43s（Vite 3.55s；Rust `Finished release profile` 4m14s）。因绑定重装触发依赖重编：`vswhom-sys`、`vswhom`、`embed-resource`、`tauri-winres`、`tauri-build 2.6.3`、`tauri 2.11.5` 均重新编译。
+- 本轮源码改动量大（11-30 15:58 之后跨 12-03～12-04）：前端 `main.ts`（12-04 19:39）、`styles.css`（19:33）、`domain/store.ts`、`domain/tool-command.ts`、`domain/models.ts`、`domain/clarification.ts`、`ui/timeline-copy.ts` 等；Rust `src-tauri/src/lib.rs`（12-03 21:49）；runtime 数十个文件（`tool-registry.mjs`、`presentation-*`、`role-workflows.mjs`、`host/*`、`decision/*`、`kernel/*`、`plugins/*`、`subagent-runtime.mjs`、`subagent-worktree.mjs`、`storage-capacity.mjs` 等）。
+- 前端产物：`dist/assets/index-Bz-cnC9E.js`（491.81 kB）、`dist/assets/index-fX1-MtaC.css`（79.27 kB）；exe 内 grep 新 JS 命中 2、新 CSS 命中 1，旧版 `index-DAMoE6Se.js` / `index-B_vkcmgl.css` 均为 0。
+- 裸 exe（`--no-bundle` 产物）：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe`
+  - 12,099,584 字节，生成于 2026-12-04 19:50:59
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.0`，CompanyName `dda`
+  - SHA-256 `6c72560fef26b0407f63abe82e47ada4d8f79eff6fb0ef0b6d9a936530bd049b`
+- 含 runtime 的可运行版（推荐）：
+  - staged 目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-xr2cen\dda-desktop.exe`
+  - staged exe SHA-256 `6c72560…` 与裸 exe 完全一致
+  - **全量递归比对**：`runtime/src` 下 175 个文件（`.mjs`/`.js`/`.json`）两侧 SHA-256 清单 diff 为空，`ALL_MATCH`（19:52 即时验证）
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- Rust 警告 3 条：`runtime_process_is_active`（lib.rs:1090）、`runtime_last_phase`（lib.rs:4109）未使用（dead_code）与链接器 stdout 非 UTF-8，均不影响构建。
+- 说明：本轮为裸 exe 路线（`--no-bundle`），未产出 NSIS 安装包；未启动 exe 做 GUI 冒烟。

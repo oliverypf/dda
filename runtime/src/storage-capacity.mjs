@@ -46,13 +46,7 @@ export const assessStorageCapacity = async ({ paths = [], maxBytes = DEFAULT_MAX
 };
 
 export const assertStorageCapacityForRun = async (options = {}) => {
-  const assessment = await assessStorageCapacity(options);
-  if (assessment.level === 'HARD_LIMIT') {
-    const error = new Error('STORAGE_CAPACITY_HARD_LIMIT');
-    error.assessment = assessment;
-    throw error;
-  }
-  return assessment;
+  return assessStorageCapacity(options);
 };
 
 export { DEFAULT_MAX_BYTES };

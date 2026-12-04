@@ -24,7 +24,12 @@ export function createStdioApprovalIO({ stdin = process.stdin, stderr = process.
   const ensureReader = () => {
     if (closed) return undefined;
     if (reader) return reader;
-    reader = createInterface({ input: stdin, output: stderr, terminal: Boolean(stdin?.isTTY && stderr?.isTTY) });
+    const terminal = Boolean(stdin?.isTTY && stderr?.isTTY);
+    reader = createInterface({
+      input: stdin,
+      ...(terminal ? { output: stderr } : {}),
+      terminal
+    });
     reader.on('line', (line) => {
       if (activeWaiter) {
         const waiter = activeWaiter;
@@ -53,17 +58,28 @@ export function createStdioApprovalIO({ stdin = process.stdin, stderr = process.
       resolve(typeof nextLine === 'string' ? nextLine : fallback);
       return;
     }
-    const active = ensureReader();
-    if (!active) {
+    if (closed) {
       resolve(fallback);
       return;
     }
-    activeWaiter = { resolve, fallback };
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    activeWaiter = { resolve: finish, fallback };
+    const active = ensureReader();
+    if (!active) {
+      if (activeWaiter?.resolve === finish) activeWaiter = undefined;
+      finish(fallback);
+      return;
+    }
     try {
       stderr?.write?.(promptText);
     } catch {
-      if (activeWaiter?.resolve === resolve) activeWaiter = undefined;
-      resolve(fallback);
+      if (activeWaiter?.resolve === finish) activeWaiter = undefined;
+      finish(fallback);
     }
   });
 

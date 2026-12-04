@@ -97,15 +97,21 @@ const tryReclaimStaleSlot = async (slotPath, staleMs) => {
 
 const noopRelease = async () => {};
 
+const DEFAULT_MODEL_MAX_CONCURRENCY = 4;
+
+export const resolveModelMaxConcurrency = (options = {}) => (
+  options.maxConcurrency !== undefined
+    ? clampInt(options.maxConcurrency, DEFAULT_MODEL_MAX_CONCURRENCY, { min: 0, max: 16 })
+    : clampInt(process.env.DDA_MODEL_MAX_CONCURRENCY, DEFAULT_MODEL_MAX_CONCURRENCY, { min: 0, max: 16 })
+);
+
 /**
  * Cross-process file-lock semaphore limiting concurrent model HTTP requests per endpoint host.
  */
 export async function acquireModelSlot(endpoint, options = {}) {
   const signal = options.signal;
   signal?.throwIfAborted?.();
-  const maxConcurrency = options.maxConcurrency !== undefined
-    ? clampInt(options.maxConcurrency, 2, { min: 0, max: 16 })
-    : clampInt(process.env.DDA_MODEL_MAX_CONCURRENCY, 2, { min: 0, max: 16 });
+  const maxConcurrency = resolveModelMaxConcurrency(options);
   if (maxConcurrency <= 0) return noopRelease;
 
   const { hostname, dirName, hostPort } = hostKeyForEndpoint(endpoint);

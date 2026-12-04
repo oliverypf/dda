@@ -87,14 +87,13 @@ test('clarificationResponse supports prompt option index, prompt free text, and 
 
 test('createStdioApprovalIO queues approval and clarification lines in order', async () => {
   const stdin = new PassThrough();
-  const stderr = new PassThrough();
+  const stderr = sink();
   const io = createStdioApprovalIO({ stdin, stderr });
   try {
     const p1 = io.readApprovalLine();
     const p2 = io.readClarificationLine({ payload: { options: [{ optionId: 'option-1', label: 'A' }] } });
-    stdin.write('y\n');
+    stdin.write('y\n1\n');
     assert.equal(await p1, 'y');
-    stdin.write('1\n');
     assert.equal(await p2, '1');
   } finally {
     io.close();
@@ -207,7 +206,10 @@ test('interactive user.clarify works end-to-end in both jsonl and prompt modes',
       { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }
     ]));
   });
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  t.after(() => new Promise((resolve) => {
+    server.closeAllConnections?.();
+    server.close(resolve);
+  }));
   const port = await listenOnFetchablePort(server);
 
   const modelConfigPath = join(root, 'model-config.json');

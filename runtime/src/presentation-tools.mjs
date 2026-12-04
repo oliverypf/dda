@@ -9,6 +9,7 @@ import { ACTIONS, CAPABILITIES, SAFETY_ERROR_CODES, SafetyError } from './runtim
 import { MAX_PPTX_BYTES, readPptxMetadata } from './decision/pptx-metadata.mjs';
 import {
   DEFAULT_THEME,
+  MAX_ARCHITECTURE_LAYERS,
   MAX_SOURCES,
   PRESENTATION_LAYOUTS,
   PRESENTATION_STYLE_OPTIONS,
@@ -337,8 +338,8 @@ const slideSchema = {
     layers: {
       type: 'array',
       minItems: 2,
-      maxItems: 5,
-      description: 'For layout="architecture": top-to-bottom architectural tiers containing component nodes.',
+      maxItems: MAX_ARCHITECTURE_LAYERS,
+      description: `For layout="architecture": 2-${MAX_ARCHITECTURE_LAYERS} top-to-bottom architectural tiers containing 1-6 component nodes each (prefer 3-5 layers for spacious visuals; 6-${MAX_ARCHITECTURE_LAYERS} auto-switch to compact tier spacing).`,
       items: {
         type: 'object',
         required: ['nodes'],
@@ -586,7 +587,7 @@ const slideSchema = {
       type: 'object',
       required: ['categories', 'series'],
       additionalProperties: false,
-      description: 'For layout="chart": required chart config ({type, title?, categories, series}).',
+      description: 'For layout="chart": required chart config ({type, title?, categories, series}). Use ONLY when numeric data proves a real comparison, trend, or distribution—avoid vanity directory/file-count bar charts or extreme-skew (>6x) single-series charts that flatten smaller bars (use architecture, custom SVG diagram, or table instead). Pair with 3+ concise insights and a callout.',
       properties: {
         type: { type: 'string', enum: ['bar', 'line', 'pie', 'doughnut'] },
         title: { type: 'string', maxLength: 80 },
@@ -963,9 +964,10 @@ export function registerPresentationTools(registry, {
       'Compile a structured Deck Spec JSON into a native editable 16:9 PowerPoint (.pptx) file with built-in themes, reference-file style matching (referenceStylePath), custom brand palettes/typography (deck.customTheme), configurable chrome/geometry/density (deck.style), bottom key-conclusion bar (slide.takeaway), native editable vector diagrams (architecture, flowchart, sequence), custom offline SVG diagrams, charts, OOXML verification, and Playwright DOM overflow checks.',
       `Default theme: ${DEFAULT_THEME} (Huawei executive style, used automatically unless another theme, customTheme, or referenceStylePath is specified). Themes: ${Object.keys(PRESENTATION_THEMES).join(', ')}.`,
       `Layouts: ${PRESENTATION_LAYOUTS.join(', ')}.`,
-      'Required fields by layout (in addition to layout & title): section(optional number/tags), agenda(items), metrics(metrics), two-column(left, right), comparison(pairs, optional leftHeading/rightHeading/leftTone/rightTone), cards(cards), qa-grid(items of {question, answer, tag?}), flow(steps), architecture(layers), flowchart(nodes, edges), sequence(actors, messages), diagram(svg), table(columns, rows), chart(chart), bullets(bullets or body), summary(takeaways, optional highlight/cta), sources(sources). Supports **bold** inline lead-in emphasis in bullets, cards, comparisons, qa-grid, and summary items.',
+      `Required fields by layout (in addition to layout & title): section(optional number/tags), agenda(items), metrics(metrics), two-column(left, right), comparison(pairs, optional leftHeading/rightHeading/leftTone/rightTone), cards(cards), qa-grid(items of {question, answer, tag?}), flow(steps), architecture(layers: 2-${MAX_ARCHITECTURE_LAYERS}), flowchart(nodes, edges), sequence(actors, messages), diagram(svg), table(columns, rows), chart(chart), bullets(bullets or body), summary(takeaways, optional highlight/cta), sources(sources: 1-${MAX_SOURCES}). Supports **bold** inline lead-in emphasis in bullets, cards, comparisons, qa-grid, and summary items.`,
       'When matching a reference file style, pass referenceStylePath (and optionally customize deck.customTheme / deck.style).',
-      'Use layout="architecture" for layered system/component diagrams with directional arrows and optional cross-cutting sidebar, layout="flowchart" for branching/decision/loop flowcharts with auto-layout, layout="sequence" for actor interaction lifelines, and layout="diagram" for custom offline SVG visuals.',
+      'Use layout="architecture" for layered system/component diagrams with directional arrows and optional cross-cutting sidebar (populate sidebar.items[].detail), layout="flowchart" for branching/decision/loop flowcharts with auto-layout (keep box labels <=6 CJK chars and draw every branch promised in the title), layout="sequence" for actor interaction lifelines, layout="diagram" for custom offline SVG visuals, and layout="chart" ONLY for meaningful comparative/trend data (never raw file-count vanity charts or >6x extreme-skew single-series bar charts).',
+      'Inspect and fix layoutAudit.warnings (including CHART_VANITY_COUNT, CHART_EXTREME_SKEW, PANEL_SPARSE_VOID, TAKEAWAY_OVERUSE, MISSING_SECTION_KICKERS, TABLE_MISSING_COLWIDTHS, FLOWCHART_LABEL_WRAP_RISK) and visualCheck.overflows/overlaps/outOfBounds before delivery.',
       'By default (overwrite=false), if path already exists before the current run, this tool preserves the original file and automatically creates a new versioned filename (e.g. name-v2.pptx, name-v3.pptx); pass the returned versioned path when refining layout warnings within the same run.',
       'Prefer this tool over hand-writing OOXML scripts whenever creating or redesigning a .pptx deck.'
     ].join(' '),

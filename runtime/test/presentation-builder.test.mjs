@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   DEFAULT_THEME,
+  MAX_ARCHITECTURE_LAYERS,
   MAX_SOURCES,
   PRESENTATION_LAYOUTS,
   PRESENTATION_THEMES,
@@ -2223,4 +2224,136 @@ test('Doubao-style micro-typography, section/comparison/qa-grid layouts, rightmo
   assert.ok(codes.has('BULLET_TOO_LONG'), JSON.stringify(wordyAudit.warnings));
   assert.ok(codes.has('DOUBLE_BOTTOM_BANNER'), JSON.stringify(wordyAudit.warnings));
   assert.ok(codes.has('TAKEAWAY_OVERUSE'), JSON.stringify(wordyAudit.warnings));
+});
+
+test('architecture layout accepts 6-7 layers with compact adaptive spacing, clean Playwright check, overflow audit, and bounded maxItems diagnostics', async (t) => {
+  assert.equal(MAX_ARCHITECTURE_LAYERS, 7);
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-arch-layers-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root });
+  const registry = createToolRegistry({ allowSideEffects: true });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+
+  const makeSixLayers = () => ([
+    { id: 'shells', title: '客户端壳', badge: 'L1', nodes: [{ id: 'tauri', label: 'Tauri 桌面端', detail: 'desktop/' }, { id: 'arkui', label: 'HarmonyOS ArkUI', detail: 'entry/' }, { id: 'cli', label: 'Linux CLI', detail: 'linux-cli/' }] },
+    { id: 'facade', title: '统一门面', badge: 'L2', nodes: [{ id: 'harness', label: 'HarnessFacade', detail: 'session-facade' }, { id: 'env', label: 'SessionEnvironment', detail: 'capabilities' }] },
+    { id: 'host', title: '宿主编排', badge: 'L3', nodes: [{ id: 'orch', label: 'TaskOrchestrator', detail: '主调度循环' }, { id: 'disp', label: 'CommandDispatcher', detail: '命令分发' }, { id: 'proj', label: 'EventProjector', detail: '视图投影' }] },
+    { id: 'plugins', title: '原子能力', badge: 'L4', nodes: [{ id: 'runner', label: 'TaskRunner', detail: '模型推理' }, { id: 'wsread', label: 'WorkspaceReadOnly', detail: '只读探测' }, { id: 'models', label: 'ModelTransport', detail: '流式协议' }] },
+    { id: 'decision', title: '决策面', badge: 'L5', nodes: [{ id: 'jev', label: 'Jev Gate', detail: '确定性裁决' }, { id: 'bounded', label: 'BoundedCheck', detail: '收敛护栏' }, { id: 'fastpath', label: 'FastPath', detail: '短路判定' }] },
+    { id: 'safety', title: '安全底座', badge: 'L6', nodes: [{ id: 'monitor', label: 'SafetyMonitor', detail: '一次性租约' }, { id: 'tools', label: 'ControlledTools', detail: '写前复检' }, { id: 'approval', label: 'ApprovalChannel', detail: '风险审批' }] }
+  ]);
+
+  const makeSevenLayers = () => ([
+    ...makeSixLayers(),
+    { id: 'storage', title: '持久化与执行', badge: 'L7', nodes: [{ id: 'journal', label: 'SQLite Journal', detail: '事件溯源' }, { id: 'exec', label: 'PlatformExecutor', detail: '受控落盘' }] }
+  ]);
+
+  // 1. 6-layer (with sidebar, edges & takeaway) and 7-layer architecture slides compile cleanly without overflow/overlap
+  const built = await registry.invoke('presentation.build', {
+    path: 'multi-layer-arch.pptx',
+    previewHtmlPath: 'multi-layer-arch.html',
+    checkLayout: true,
+    deck: {
+      title: '多层架构自适应排版验证',
+      theme: 'huawei-exec',
+      slides: [
+        { layout: 'cover', title: '多层架构自适应排版验证' },
+        {
+          layout: 'architecture',
+          kicker: '01 / 六层架构',
+          title: 'dda 六层受控架构清晰呈现且无溢出',
+          layers: makeSixLayers(),
+          sidebar: {
+            id: 'audit',
+            title: '全链路审计',
+            items: [
+              { id: 'sb1', label: '事件溯源', detail: 'append-only' },
+              { id: 'sb2', label: '内容摘要', detail: 'sha256 校验' },
+              { id: 'sb3', label: '一次性租约', detail: 'TTL+scope' }
+            ]
+          },
+          edges: [
+            { from: 'tauri', to: 'harness' },
+            { from: 'harness', to: 'orch' },
+            { from: 'orch', to: 'runner' },
+            { from: 'orch', to: 'jev' },
+            { from: 'jev', to: 'monitor' },
+            { from: 'monitor', to: 'sb3', style: 'dashed' }
+          ],
+          takeaway: '模型只提意图，确定性决策面与一次性租约共同守住副作用边界。'
+        },
+        {
+          layout: 'architecture',
+          kicker: '02 / 七层全栈',
+          title: '七层全栈架构自动启用紧凑间距与字号',
+          layers: makeSevenLayers(),
+          takeaway: '最多支持 7 层架构堆叠，超过 7 层建议拆分为总览页与子系统页。'
+        }
+      ]
+    }
+  });
+
+  assert.equal(built.ok, true);
+  assert.equal(built.slideCount, 3);
+  assert.equal(built.layoutAudit.ok, true, JSON.stringify(built.layoutAudit.warnings));
+  assert.notEqual(built.visualCheck.status, 'ISSUES_FOUND', JSON.stringify(built.visualCheck));
+
+  const pptxBytes = await readFile(join(root, 'multi-layer-arch.pptx'));
+  const meta = await readPptxMetadata(pptxBytes, { includeSlideText: true });
+  assert.equal(meta.slideCount, 3);
+  assert.match(meta.excerpts[1], /安全底座/);
+  assert.match(meta.excerpts[2], /持久化与执行/);
+
+  const html = await readFile(join(root, 'multi-layer-arch.html'), 'utf8');
+  assert.match(html, /SafetyMonitor/);
+  assert.match(html, /SQLite Journal/);
+
+  // 2. Dense 7-layer slide with callout + takeaway + verbose details triggers static ESTIMATED_OVERFLOW warning
+  const denseAudit = auditDeckSpec({
+    title: 'Dense Architecture Audit',
+    theme: 'huawei-exec',
+    slides: [{
+      layout: 'architecture',
+      title: '七层加底栏加说明条溢出预警',
+      subtitle: '副标题进一步压缩内容区域高度',
+      callout: '底部补充说明进一步挤压每层可用高度。',
+      takeaway: '底栏结论进一步压缩正文高度。',
+      layers: makeSevenLayers().map((layer) => ({
+        ...layer,
+        nodes: layer.nodes.map((node) => ({
+          ...node,
+          detail: '这是一段非常冗长的节点描述文字用于触发多层紧凑模式下的静态溢出预警提示'
+        }))
+      }))
+    }]
+  });
+  assert.ok(denseAudit.warnings.some((w) => w.code === 'ESTIMATED_OVERFLOW'), JSON.stringify(denseAudit.warnings));
+
+  // 3. >7 layers fail schema validation with actual count and max bound
+  await assert.rejects(
+    () => registry.invoke('presentation.build', {
+      path: 'too-many-layers.pptx',
+      checkLayout: false,
+      deck: {
+        title: '超出层数上限验证',
+        slides: [{
+          layout: 'architecture',
+          title: '架构层数超限',
+          layers: Array.from({ length: MAX_ARCHITECTURE_LAYERS + 1 }, (_, idx) => ({
+            title: `第 ${idx + 1} 层`,
+            nodes: [`节点 ${idx + 1}`]
+          }))
+        }]
+      }
+    }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.deck\.slides\[0\]\.layers has too many items \(8, max 7\)/);
+      return true;
+    }
+  );
 });

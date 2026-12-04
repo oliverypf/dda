@@ -24,43 +24,53 @@ export function createStdioApprovalIO({ stdin = process.stdin, stderr = process.
     reader.once('close', () => {
       closed = true;
       reader = undefined;
-      for (const resolve of waiting) resolve('n');
+      for (const entry of waiting) entry.resolve(entry.fallback);
       waiting.clear();
     });
     return reader;
   };
 
-  const ask = () => new Promise((resolve) => {
+  const askPrompt = (promptText, fallback) => new Promise((resolve) => {
     const active = ensureReader();
     if (!active) {
-      resolve('n');
+      resolve(fallback);
       return;
     }
-    waiting.add(resolve);
+    const entry = { resolve, fallback };
+    waiting.add(entry);
     try {
-      active.question('批准这次操作？[y/N] ', (answer) => {
-        waiting.delete(resolve);
-        resolve(typeof answer === 'string' ? answer : 'n');
+      active.question(promptText, (answer) => {
+        waiting.delete(entry);
+        resolve(typeof answer === 'string' ? answer : fallback);
       });
     } catch {
-      waiting.delete(resolve);
-      resolve('n');
+      waiting.delete(entry);
+      resolve(fallback);
     }
   });
+
+  const enqueue = (promptText, fallback) => {
+    const run = () => askPrompt(promptText, fallback);
+    const next = queue.then(run, run);
+    queue = next.catch(() => undefined);
+    return next;
+  };
 
   return {
     approvalInput: stdin,
     stdin,
     readApprovalLine() {
-      const next = queue.then(ask, ask);
-      queue = next.catch(() => undefined);
-      return next;
+      return enqueue('批准这次操作？[y/N] ', 'n');
+    },
+    readClarificationLine(event) {
+      const hasOptions = Array.isArray(event?.payload?.options) && event.payload.options.length > 0;
+      return enqueue(hasOptions ? '请输入选项编号或自定义回答: ' : '请输入回答: ', '');
     },
     close() {
       closed = true;
       reader?.close();
       reader = undefined;
-      for (const resolve of waiting) resolve('n');
+      for (const entry of waiting) entry.resolve(entry.fallback);
       waiting.clear();
     }
   };

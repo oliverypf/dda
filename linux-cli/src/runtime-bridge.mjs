@@ -1,6 +1,7 @@
 import { createInterface } from 'node:readline';
 import { createProcessSupervisor } from '../../runtime/src/platform/process-supervisor.mjs';
 import { approvalResponse } from './approval.mjs';
+import { clarificationResponse } from './clarification.mjs';
 
 const readLines = (stream, onLine) => {
   if (!stream) return { close() {} };
@@ -29,7 +30,8 @@ export async function runRuntimeCommand({
   approvalMode,
   tty = false,
   approvalInput,
-  readApprovalLine
+  readApprovalLine,
+  readClarificationLine
 } = {}) {
   const record = supervisor.spawn({
     executable,
@@ -44,15 +46,16 @@ export async function runRuntimeCommand({
   let runId;
   let timedOut = false;
   const pending = [];
+  const pendingClarifications = [];
   let approvalInputClosed = false;
-  const writeApproval = (message) => {
+  const writeStdinJson = (message) => {
     if (!message || !record.child.stdin?.writable) return false;
     record.child.stdin.write(`${JSON.stringify(message)}\n`);
     return true;
   };
   const deny = (event) => {
     const decision = approvalResponse({ request: event, mode: 'deny' });
-    if (decision.message && writeApproval(decision.message)) return;
+    if (decision.message && writeStdinJson(decision.message)) return;
     // A malformed approval event or a closed stdin cannot be answered with a
     // valid approval_response. Stop the child instead of leaving it waiting
     // until its approval deadline expires.
@@ -75,7 +78,7 @@ export async function runRuntimeCommand({
         // An unavailable channel (for example no TTY) still answers the
         // runtime with an explicit denial instead of leaving it waiting.
         if (decision.message) {
-          if (!writeApproval(decision.message)) deny(event);
+          if (!writeStdinJson(decision.message)) deny(event);
         }
         else deny(event);
       }).catch(() => deny(event));
@@ -88,6 +91,19 @@ export async function runRuntimeCommand({
       return;
     }
     pending.push(event);
+  };
+  const handleClarification = (event) => {
+    if (!approvalMode || approvalMode === 'deny') return;
+    if (approvalMode === 'prompt') {
+      if (typeof readClarificationLine !== 'function') return;
+      void Promise.resolve(readClarificationLine(event)).then((line) => {
+        const reply = clarificationResponse({ request: event, mode: 'prompt', tty, input: line ?? '' });
+        if (reply.answered && reply.message) writeStdinJson(reply.message);
+      }).catch(() => undefined);
+      return;
+    }
+    if (approvalInputClosed) return;
+    pendingClarifications.push(event);
   };
   const stdoutReader = readLines(record.child.stdout, (line) => {
     const trimmed = line.trim();
@@ -106,20 +122,33 @@ export async function runRuntimeCommand({
     if (typeof parsed.runId === 'string') runId = parsed.runId;
     objects.push(parsed);
     const isApproval = parsed.type === 'runtime_event' && parsed.kind === 'approval.requested';
+    const isClarification = parsed.type === 'runtime_event' && parsed.kind === 'clarification.requested';
     // Register deny/jsonl handling before the event reaches the host, so a
     // host that answers as soon as it sees the request cannot race it. The
     // terminal prompt is asked after the caller rendered the details.
     if (isApproval && approvalMode !== 'prompt') handleApproval(parsed);
+    if (isClarification && approvalMode !== 'prompt') handleClarification(parsed);
     onStdout?.(parsed);
     if (isApproval && approvalMode === 'prompt') handleApproval(parsed);
+    if (isClarification && approvalMode === 'prompt') handleClarification(parsed);
   });
   const stderrReader = readLines(record.child.stderr, (line) => onStderr?.(line));
   let approvalReader;
   if (approvalMode === 'jsonl' && approvalInput) {
     approvalReader = readLines(approvalInput, (line) => {
       if (!line.trim()) return;
-      let requestId;
-      try { requestId = JSON.parse(line)?.requestId; } catch { requestId = undefined; }
+      let parsedLine;
+      try { parsedLine = JSON.parse(line); } catch { parsedLine = undefined; }
+      if (parsedLine?.type === 'clarification_response') {
+        const reqId = parsedLine.requestId;
+        const idx = pendingClarifications.findIndex((event) => (event?.payload?.requestId ?? event?.requestId) === reqId);
+        if (idx === -1) return;
+        const [event] = pendingClarifications.splice(idx, 1);
+        const reply = clarificationResponse({ request: event, mode: 'jsonl', tty, input: parsedLine });
+        if (reply.answered && reply.message) writeStdinJson(reply.message);
+        return;
+      }
+      const requestId = parsedLine?.requestId;
       // Answer the request the host named; anything unmatched or malformed
       // fails closed against the oldest pending request.
       const index = pending.findIndex((event) => (event?.payload?.requestId ?? event?.requestId) === requestId);
@@ -127,13 +156,14 @@ export async function runRuntimeCommand({
       if (!event) return;
       const decision = approvalResponse({ request: event, mode: 'jsonl', tty, input: line });
       if (decision.message) {
-        if (!writeApproval(decision.message)) deny(event);
+        if (!writeStdinJson(decision.message)) deny(event);
       }
       else deny(event);
     });
     approvalReader.once?.('close', () => {
       approvalInputClosed = true;
       for (const event of pending.splice(0)) deny(event);
+      pendingClarifications.splice(0);
     });
   } else if (approvalMode === 'jsonl') {
     approvalInputClosed = true;

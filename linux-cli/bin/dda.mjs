@@ -31,7 +31,8 @@ try {
   code = await main(process.argv.slice(2), {
     stdin: process.stdin,
     approvalInput: approval.approvalInput,
-    readApprovalLine: approval.readApprovalLine
+    readApprovalLine: approval.readApprovalLine,
+    readClarificationLine: approval.readClarificationLine
   });
 } finally {
   approval.close();

@@ -1,9 +1,12 @@
 const VALUE_FLAGS = new Set([
   '--format', '--config', '--data-dir', '--workspace', '--timeout-ms', '--prompt', '--prompt-file',
   '--execution-mode', '--approval-mode', '--model', '--thread-id',
-  '--title', '--tool', '--input', '--output', '--from', '--strategy'
+  '--title', '--tool', '--input', '--output', '--from', '--strategy',
+  '--run-id', '--reason', '--status', '--limit', '--before',
+  '--record-type', '--record-id', '--memory-id', '--statement',
+  '--source-event-ids', '--supersedes-memory-id', '--access-mode', '--session-id'
 ]);
-const BOOLEAN_FLAGS = new Set(['--help', '--version', '--quiet', '--verbose', '--resume', '--apply']);
+const BOOLEAN_FLAGS = new Set(['--help', '--version', '--quiet', '--verbose', '--resume', '--apply', '--verification-only']);
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const camel = (flag) => flag.slice(2).replace(/-([a-z])/gu, (_, letter) => letter.toUpperCase());
@@ -52,6 +55,12 @@ export function parseCli(argv) {
   }
   if (options.approvalMode !== undefined && !['prompt', 'deny', 'jsonl'].includes(options.approvalMode)) {
     throw Object.assign(new Error('APPROVAL_MODE_INVALID'), { code: 'APPROVAL_MODE_INVALID' });
+  }
+  if (options.accessMode !== undefined && !['CONTROLLED', 'FULL_ACCESS'].includes(options.accessMode)) {
+    throw Object.assign(new Error('ARGUMENT_INVALID'), { code: 'ARGUMENT_INVALID' });
+  }
+  if (options.limit !== undefined && !/^[1-9][0-9]*$/u.test(options.limit)) {
+    throw Object.assign(new Error('ARGUMENT_INVALID'), { code: 'ARGUMENT_INVALID' });
   }
   if (options.timeoutMs !== undefined) {
     const timeoutMs = Number(options.timeoutMs);

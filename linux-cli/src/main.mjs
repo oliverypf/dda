@@ -8,13 +8,14 @@ import { createPlatformPaths, directoryPermission, ensurePlatformDirs } from '..
 import { detectCliHost, releaseChannelForPolicy, resolvePlatformIdentity } from '../../runtime/src/platform/platform-identity.mjs';
 import { createProcessSupervisor, reclaimRecordedProcesses } from '../../runtime/src/platform/process-supervisor.mjs';
 import { describeApproval } from './approval.mjs';
+import { describeClarification } from './clarification.mjs';
 import { EXIT, errorResult, exitCodeForError, messageForCode, rebuildFailedTaskResult } from './exit-codes.mjs';
 import { migrateDataDirectory } from './migrate.mjs';
 import { parseCli } from './parse-args.mjs';
 import { classifyStatefulEvent } from './event-classification.mjs';
 import { checkNodeVersion } from './node-check.mjs';
 import { ledgerPath, readOutcomeLedger, recordUnknownOutcome } from './outcome-ledger.mjs';
-import { humanEventLine, isRuntimeEvent } from './render.mjs';
+import { formatHumanCommandResult, humanEventLine, isRuntimeEvent } from './render.mjs';
 import { runRuntimeCommand } from './runtime-bridge.mjs';
 import { resolveWorkspace } from './workspace.mjs';
 import { readStdinText, resolveTaskPrompt } from './resolve-prompt.mjs';
@@ -25,9 +26,20 @@ const CLI_VERSION = '0.1.0';
 const PROTOCOL_VERSION = '1.0';
 const COMMANDS = new Set([
   'health', 'task', 'thread', 'thread-events', 'recovery', 'tools',
+  'cancel', 'memory', 'git-audit', 'diagnose', 'execution-state',
+  'harness-events', 'model-profile', 'plugin',
   'support-info', 'support-bundle', 'dashboard', 'metrics', 'capacity', 'migrate-data'
 ]);
-const THREAD_COMMANDS = new Set(['list', 'get', 'create', 'fork']);
+const SUBCOMMANDS = Object.freeze({
+  thread: new Set(['list', 'get', 'create', 'fork']),
+  cancel: new Set(['request', 'list']),
+  memory: new Set(['list', 'get', 'add', 'verify', 'activate', 'deprecate', 'conflicts']),
+  'git-audit': new Set(['list', 'snapshot', 'export', 'verify']),
+  'execution-state': new Set(['list', 'get', 'cancel-approval']),
+  'harness-events': new Set(['summary', 'list', 'verify']),
+  'model-profile': new Set(['list', 'evaluate']),
+  plugin: new Set(['list', 'status'])
+});
 
 const HELP = `dda <command> [subcommand] [options]
 
@@ -35,9 +47,17 @@ const HELP = `dda <command> [subcommand] [options]
   health                         检查 runtime、配置和数据目录
   task --workspace PATH --prompt TEXT | --prompt-file PATH
   thread list|get|create|fork
-  thread-events --thread-id ID
+  thread-events --thread-id ID [--limit N] [--before CURSOR]
+  cancel [request --run-id ID [--reason TEXT] | list]
   recovery [--workspace PATH]
-  tools --workspace PATH [--tool NAME]
+  tools --workspace PATH [--tool NAME] [--input JSON]
+  memory list|get|add|verify|activate|deprecate|conflicts
+  git-audit list|snapshot|export|verify [--run-id ID] [--workspace PATH]
+  diagnose --thread-id ID | --run-id ID | --title TEXT
+  execution-state list|get|cancel-approval [--record-type TYPE] [--record-id ID]
+  harness-events summary|list|verify [--run-id ID]
+  model-profile list|evaluate [--status STATUS] [--run-id ID]
+  plugin list|status [--status STATUS]
   support-info | support-bundle --output PATH
   dashboard | metrics | capacity
   migrate-data --from PATH [--apply]
@@ -48,7 +68,8 @@ const HELP = `dda <command> [subcommand] [options]
   --quiet --verbose --help --version
 
 任务统一使用 CONTROLLED。副作用需要授权范围、逐项审批和一次性租约。
-有终端时默认 --approval-mode prompt；无终端时默认 deny，可显式选择 jsonl。
+有终端时默认 --approval-mode prompt（支持交互审批与 user.clarify 问答）；
+无终端时默认 deny，可显式选择 jsonl（stdin 接收 approval_response 与 clarification_response）。
 
 同一入口可在 Linux、Windows 和鸿蒙 PC 上运行。平台由当前系统决定，也可以用
 DDA_PLATFORM=linux-cli|windows-cli|harmonyos-cli 显式指定。
@@ -265,9 +286,21 @@ export async function main(argv, io = {}) {
       return reportError(error.code ?? 'WORKSPACE_NOT_FOUND');
     }
   }
-  if (parsed.command === 'thread' && !THREAD_COMMANDS.has(parsed.subcommand ?? 'list')) return reportError('UNKNOWN_COMMAND');
+  const allowedSubcommands = SUBCOMMANDS[parsed.command];
+  if (allowedSubcommands && parsed.subcommand !== undefined && !allowedSubcommands.has(parsed.subcommand)) {
+    return reportError('UNKNOWN_COMMAND');
+  }
   if ((parsed.command === 'thread' && ['get', 'fork'].includes(parsed.subcommand)) || parsed.command === 'thread-events') {
     if (!parsed.options.threadId) return reportError('ARGUMENT_INVALID');
+  }
+  if (parsed.command === 'cancel' && (parsed.subcommand ?? 'request') === 'request' && !parsed.options.runId) {
+    return reportError('ARGUMENT_INVALID');
+  }
+  if (parsed.command === 'diagnose' && !parsed.options.threadId && !parsed.options.runId && !parsed.options.title) {
+    return reportError('ARGUMENT_INVALID');
+  }
+  if (parsed.command === 'execution-state' && ['get', 'cancel-approval'].includes(parsed.subcommand) && !parsed.options.recordId) {
+    return reportError('ARGUMENT_INVALID');
   }
   if (parsed.command === 'support-bundle' && !parsed.options.output) return reportError('ARGUMENT_INVALID');
 
@@ -303,14 +336,28 @@ export async function main(argv, io = {}) {
   if (configPath) childEnv.DDA_MODEL_CONFIG = configPath;
 
   const runtimeArgs = [];
-  if (parsed.subcommand && parsed.command === 'thread') runtimeArgs.push(parsed.subcommand);
+  if (parsed.subcommand && SUBCOMMANDS[parsed.command]) runtimeArgs.push(parsed.subcommand);
   if (workspace) runtimeArgs.push('--workspace', workspace);
   if (taskPrompt) runtimeArgs.push('--prompt', taskPrompt);
   else if (parsed.options.prompt) runtimeArgs.push('--prompt', parsed.options.prompt);
   if (parsed.command === 'task') runtimeArgs.push('--execution-mode', executionMode, '--events', 'stdout');
   if (parsed.options.model) runtimeArgs.push('--model', parsed.options.model);
   if (parsed.options.resume) runtimeArgs.push('--resume');
+  if (parsed.options.verificationOnly) runtimeArgs.push('--verification-only');
   if (parsed.options.threadId) runtimeArgs.push('--thread-id', parsed.options.threadId);
+  if (parsed.options.runId) runtimeArgs.push('--run-id', parsed.options.runId);
+  if (parsed.options.reason) runtimeArgs.push('--reason', parsed.options.reason);
+  if (parsed.options.status) runtimeArgs.push('--status', parsed.options.status);
+  if (parsed.options.limit) runtimeArgs.push('--limit', parsed.options.limit);
+  if (parsed.options.before) runtimeArgs.push('--before', parsed.options.before);
+  if (parsed.options.recordType) runtimeArgs.push('--record-type', parsed.options.recordType);
+  if (parsed.options.recordId) runtimeArgs.push('--record-id', parsed.options.recordId);
+  if (parsed.options.memoryId) runtimeArgs.push('--memory-id', parsed.options.memoryId);
+  if (parsed.options.statement) runtimeArgs.push('--statement', parsed.options.statement);
+  if (parsed.options.sourceEventIds) runtimeArgs.push('--source-event-ids', parsed.options.sourceEventIds);
+  if (parsed.options.supersedesMemoryId) runtimeArgs.push('--supersedes-memory-id', parsed.options.supersedesMemoryId);
+  if (parsed.options.accessMode) runtimeArgs.push('--access-mode', parsed.options.accessMode);
+  if (parsed.options.sessionId) runtimeArgs.push('--session-id', parsed.options.sessionId);
   if (parsed.options.title) runtimeArgs.push('--title', parsed.options.title);
   if (parsed.options.tool) runtimeArgs.push('--tool', parsed.options.tool);
   if (parsed.options.input) runtimeArgs.push('--input', parsed.options.input);
@@ -370,6 +417,7 @@ export async function main(argv, io = {}) {
       tty: approvalTTY,
       approvalInput: io.approvalInput,
       readApprovalLine: io.readApprovalLine,
+      readClarificationLine: io.readClarificationLine,
       onReady: (record) => { active.record = record; },
       onStderr: (line) => {
         if (parsed.options.verbose || format === 'human') stderr.write(`${redactText(line)}\n`);
@@ -391,6 +439,7 @@ export async function main(argv, io = {}) {
           if (format === 'jsonl') emitJson(event);
           else if (!parsed.options.quiet && event.kind !== 'runtime.heartbeat') stderr.write(`${humanEventLine(event)}\n`);
           if (event.kind === 'approval.requested' && approvalMode === 'prompt') stderr.write(`${describeApproval(event)}\n`);
+          if (event.kind === 'clarification.requested' && approvalMode === 'prompt') stderr.write(`${describeClarification(event)}\n`);
           return;
         }
         finalResult = event;
@@ -464,8 +513,9 @@ export async function main(argv, io = {}) {
         const permission = await directoryPermission(paths.dataDir());
         if (permission.wide && !parsed.options.quiet) stderr.write('警告  数据目录权限过宽\n');
         stdout.write(`健康检查通过  ${result.model?.provider ?? ''} ${result.model?.model ?? ''}\n`);
-      } else if (typeof result.text === 'string' && result.text) stdout.write(`${result.text}\n`);
-      else stdout.write(`${JSON.stringify(result)}\n`);
+      } else {
+        stdout.write(formatHumanCommandResult(parsed.command, parsed.subcommand, result));
+      }
     } else if (parsed.command === 'health') {
       const permission = await directoryPermission(paths.dataDir());
       emitJson({ ...result, permissions: permission, ...(permission.wide ? { warning: 'DATA_PERMISSION_WIDE' } : {}) });

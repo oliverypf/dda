@@ -1,6 +1,8 @@
 import {
   ApprovalRequest,
   ChatMessage,
+  ClarificationOption,
+  ClarificationRequest,
   ImageAttachment,
   CodexTransport,
   ConnectionState,
@@ -19,12 +21,18 @@ import { LocalModelTransport, validateModelEndpoint } from '../services/LocalMod
 import { fetchModelCatalog } from '../services/ModelCatalog';
 import { chooseImages, readImageData, imageLocalUri } from '../services/LocalImages';
 import { LocalSkill, importSkill } from '../services/LocalSkills';
-import { LocalWorkspace } from '../services/LocalWorkspace';
+import { LocalWorkspace, WorkspaceSearchMatch } from '../services/LocalWorkspace';
 import { LOCAL_COMMAND_HELP, LocalCommandResult, parseProjectCommand, runProjectCommand } from '../services/LocalCommandExecutor';
 import { LocalRunState } from '../services/LocalRunJournal';
 import { DEFAULT_JEV_ENDPOINT, DEFAULT_JEV_MODEL, LocalJevConfig, validateJevEndpoint } from '../services/LocalRoleOrchestrator';
 import { restoreTurnInput, stageStoredTurn, StoredModelProfile, StoredProject, StoredTask, WorkbenchState,
   WorkbenchStore } from '../services/WorkbenchStore';
+import {
+  buildHarmonyCapabilitySnapshot,
+  buildRedactedDiagnosticReport,
+  PlatformCapabilitySnapshot,
+  projectWorkbenchReadModel
+} from '../services/HarnessContract';
 import { LocalKnowledgePanel } from './LocalKnowledgePanel';
 
 // 24-unit outlines use the same visual vocabulary as the desktop toolbar.
@@ -141,6 +149,14 @@ struct Index {
   @State workspaceEntries: Array<WorkspaceEntry> = [];
   @State selectedFilePath: string = '';
   @State selectedFileContent: string = '';
+  @State searchQuery: string = '';
+  @State searchMatches: WorkspaceSearchMatch[] = [];
+  @State searchRunning: boolean = false;
+  @State searchNotice: string = '';
+  @State newFilePathDraft: string = '';
+  @State editingFile: boolean = false;
+  @State editingFileDraft: string = '';
+  @State confirmDeletePath: string = '';
   @State endpoint: string = '';
   @State hasApproval: boolean = false;
   @State approval: ApprovalRequest = {
@@ -148,6 +164,15 @@ struct Index {
     command: '',
     reason: ''
   };
+  @State hasClarification: boolean = false;
+  @State clarification: ClarificationRequest = {
+    id: '',
+    question: '',
+    options: []
+  };
+  @State clarificationDraft: string = '';
+  @State diagnosticNotice: string = '';
+  private capabilities: PlatformCapabilitySnapshot = buildHarmonyCapabilitySnapshot('2in1', 24);
 
   aboutToAppear(): void {
     this.pageActive = true;
@@ -205,6 +230,12 @@ struct Index {
     this.fileNotice = '';
     this.selectedFilePath = '';
     this.selectedFileContent = '';
+    this.editingFile = false;
+    this.editingFileDraft = '';
+    this.confirmDeletePath = '';
+    this.searchQuery = '';
+    this.searchMatches = [];
+    this.searchNotice = '';
     await this.loadWorkspace('/');
   }
 
@@ -565,6 +596,10 @@ struct Index {
         Button('查看待审批操作', { type: ButtonType.Normal }).height(28).fontSize(12).borderRadius(6)
           .backgroundColor($r('app.color.wb_warning_bg')).fontColor($r('app.color.wb_amber'))
           .onClick(() => this.openPanel('操作权限'));
+      } else if (this.hasClarification) {
+        Button('回答澄清问题', { type: ButtonType.Normal }).height(28).fontSize(12).borderRadius(6)
+          .backgroundColor($r('app.color.wb_warning_bg')).fontColor($r('app.color.wb_amber'))
+          .onClick(() => this.openPanel('任务对话'));
       } else if (this.availableWidth > 760) {
         Divider().vertical(true).height(14).color($r('app.color.wb_border')).margin({ left: 4, right: 4 });
         this.icon('shield', 14, $r('app.color.wb_secondary'));
@@ -715,9 +750,14 @@ struct Index {
         this.actionRow(this.currentTitle, '当前会话', () => this.openPanel('任务对话'));
       }
       ForEach(this.tasks.filter((item: StoredTask) => this.matchesTask(item.title)), (task: StoredTask) => {
-        Column() {
-          this.actionRow(task.title, (this.mode === 'local' ? this.projectTitle(task.projectId ?? 'default') + ' · ' : '') + task.messages.length + ' 条消息', () => this.restoreTask(task));
-        }.width('100%').enabled(!this.isBusy);
+        Row({ space: 6 }) {
+          Column() {
+            this.actionRow(task.title, (this.mode === 'local' ? this.projectTitle(task.projectId ?? 'default') + ' · ' : '') + task.messages.length + ' 条消息', () => this.restoreTask(task));
+          }.layoutWeight(1).enabled(!this.isBusy);
+          if (this.mode === 'local') {
+            this.smallAction('删除', () => { this.deleteStoredTask(task.threadId); }, !this.isBusy);
+          }
+        }.width('100%').alignItems(VerticalAlign.Center);
       }, (task: StoredTask) => task.threadId);
       if ((!this.messages.length && !this.composer.length && !this.draftImages.length || !this.matchesTask(this.currentTitle)) &&
         !this.tasks.some((item: StoredTask) => this.matchesTask(item.title))) {
@@ -733,6 +773,7 @@ struct Index {
       this.pageHeading('设置与排查', '设置与诊断');
       this.pageNotice('运行时状态  ·  ' + this.connectionLabel() + '  ·  ' + this.statusText);
       this.actionRow('连接设置', this.mode === 'local' ? (this.model || '配置模型') : this.mode === 'demo' ? '演示模式' : 'App Server', () => this.showSettings());
+      this.buildDiagnosticsSection();
     } else {
       this.pageHeading('供后续任务参考', '技能与记忆');
       if (this.mode === 'local') {
@@ -752,6 +793,78 @@ struct Index {
         });
       } else { this.pageNotice('切换到本机工作台可管理常用任务提示与长期记忆。'); }
     }
+  }
+
+  @Builder
+  private buildDiagnosticsSection() {
+    Column({ space: 10 }) {
+      Text('平台能力矩阵').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      this.pageNotice(
+        'HarmonyOS API ' + this.capabilities.harmonyApi + ' · ' + this.capabilities.deviceType +
+        ' · 本地执行器 ' + this.capabilities.localExecutor +
+        '\n凭据库 AssetStore=' + (this.capabilities.secureAssetStore ? '已启用' : '不可用') +
+        ' · 系统文件选择器=' + (this.capabilities.systemFilePicker ? '已启用' : '不可用') +
+        ' · 后台策略=' + this.capabilities.backgroundMode
+      );
+      Text('契约读模型摘要').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      this.pageNotice(this.readModelSummaryText());
+      if (this.mode === 'local') {
+        this.smallAction('导出脱敏诊断报告', () => { this.exportDiagnosticsReport(); }, !this.isBusy);
+      }
+      if (this.diagnosticNotice) { this.pageNotice(this.diagnosticNotice); }
+    }.width('100%').alignItems(HorizontalAlign.Start);
+  }
+
+  private readModelSummaryText(): string {
+    const model = projectWorkbenchReadModel(
+      this.mode,
+      this.connectionState,
+      this.session?.currentThread() ?? '',
+      this.isBusy,
+      this.checkpointState,
+      this.hasApproval ? this.approval : undefined,
+      this.capabilities
+    );
+    return '运行状态 ' + model.activeRun.state +
+      ' · 阶段 ' + model.activeRun.phase +
+      ' · 恢复状态 ' + model.recovery.status +
+      '\n已记录操作 ' + model.activeRun.receiptCount + ' 项 · 待审批 ' + model.approvalQueue.length +
+      ' 项 · Jev 编排 ' + (this.jevEnabled ? '已启用' : '未启用');
+  }
+
+  private async exportDiagnosticsReport(): Promise<void> {
+    if (!this.workspace || this.switching) { return; }
+    this.switching = true;
+    try {
+      const report = buildRedactedDiagnosticReport({
+        mode: this.mode,
+        connectionState: this.connectionState,
+        statusText: this.statusText,
+        model: this.model,
+        baseUrl: this.baseUrl,
+        jevEnabled: this.jevEnabled,
+        jevModel: this.jevModel,
+        projectId: this.projectId,
+        threadId: this.session?.currentThread() ?? '',
+        taskCount: this.tasks.length + (this.messages.length ? 1 : 0),
+        checkpoint: this.checkpointState,
+        usage: this.lastUsage,
+        capabilities: this.capabilities
+      });
+      const exported = await this.workspace.exportText(
+        'dda-diagnostics-' + Date.now() + '.json',
+        JSON.stringify(report, null, 2)
+      );
+      if (exported) { this.diagnosticNotice = '已导出脱敏诊断报告（不含 API 密钥）'; }
+    } catch (error) {
+      this.diagnosticNotice = '导出诊断报告失败：' + (error as Error).message;
+    } finally { this.switching = false; }
+  }
+
+  private deleteStoredTask(threadId: string): void {
+    if (this.isBusy || this.switching) { return; }
+    this.tasks = this.tasks.filter((item: StoredTask) => item.threadId !== threadId);
+    this.queueSave();
   }
 
   @Builder
@@ -1208,12 +1321,133 @@ struct Index {
     } finally { if (this.workspace === workspace) { this.commandRunning = false; } }
   }
 
+  private async runWorkspaceSearch(): Promise<void> {
+    const workspace = this.workspace;
+    const query = this.searchQuery.trim();
+    if (!workspace || this.mode !== 'local' || this.searchRunning || !query) { return; }
+    this.searchRunning = true;
+    this.searchNotice = '';
+    try {
+      const result = await workspace.search(query, this.workspacePath, 40);
+      if (this.pageActive && this.workspace === workspace) {
+        this.searchMatches = result.matches;
+        this.searchNotice = result.matches.length
+          ? '命中 ' + result.matches.length + ' 处（扫描 ' + result.filesScanned + ' 个文件' + (result.truncated ? '，已截断' : '') + '）'
+          : '未在 ' + this.workspacePath + ' 中找到匹配内容';
+      }
+    } catch (error) {
+      if (this.workspace === workspace) {
+        this.searchMatches = [];
+        this.searchNotice = '搜索失败：' + (error as Error).message;
+      }
+    } finally { if (this.workspace === workspace) { this.searchRunning = false; } }
+  }
+
+  private async createWorkspaceFile(): Promise<void> {
+    const workspace = this.workspace;
+    const raw = this.newFilePathDraft.trim();
+    if (!workspace || this.mode !== 'local' || this.switching || this.isBusy || !raw) { return; }
+    const target = raw.startsWith('/') ? raw : (this.workspacePath === '/' ? '/' + raw : this.workspacePath + '/' + raw);
+    this.switching = true;
+    try {
+      await workspace.createFile(target, '');
+      this.newFilePathDraft = '';
+      this.fileNotice = '已创建 ' + target;
+      await this.loadWorkspace(this.workspacePath);
+      this.selectedFilePath = target;
+      this.selectedFileContent = '';
+      this.editingFile = true;
+      this.editingFileDraft = '';
+      this.confirmDeletePath = '';
+    } catch (error) {
+      this.fileNotice = '创建文件失败：' + (error as Error).message;
+    } finally { this.switching = false; }
+  }
+
+  private async saveEditedFile(): Promise<void> {
+    const workspace = this.workspace;
+    if (!workspace || this.mode !== 'local' || this.switching || this.isBusy || !this.selectedFilePath) { return; }
+    this.switching = true;
+    try {
+      await workspace.replaceFile(this.selectedFilePath, this.selectedFileContent, this.editingFileDraft);
+      this.selectedFileContent = this.editingFileDraft;
+      this.editingFile = false;
+      this.fileNotice = '已保存 ' + this.selectedFilePath;
+    } catch (error) {
+      this.fileNotice = '保存文件失败：' + (error as Error).message;
+    } finally { this.switching = false; }
+  }
+
+  private async deleteSelectedFile(): Promise<void> {
+    const workspace = this.workspace;
+    const target = this.selectedFilePath;
+    if (!workspace || this.mode !== 'local' || this.switching || this.isBusy || !target) { return; }
+    this.switching = true;
+    try {
+      await workspace.deleteFile(target);
+      this.selectedFilePath = '';
+      this.selectedFileContent = '';
+      this.editingFile = false;
+      this.editingFileDraft = '';
+      this.confirmDeletePath = '';
+      this.fileNotice = '已删除 ' + target;
+      await this.loadWorkspace(this.workspacePath);
+    } catch (error) {
+      this.fileNotice = '删除文件失败：' + (error as Error).message;
+    } finally { this.switching = false; }
+  }
+
   @Builder
   private buildWorkspacePanel() {
     Column({ space: 12 }) {
       if (this.mode === 'local') {
         this.projectControls();
         this.projectCommandPanel();
+        Column({ space: 6 }) {
+          Text('跨文件搜索').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Row({ space: 6 }) {
+            TextInput({ text: this.searchQuery, placeholder: '在当前目录及子目录中搜索文本' })
+              .height(36).layoutWeight(1).fontSize(13).maxLength(256)
+              .onChange((value: string) => { this.searchQuery = value; })
+              .onSubmit(() => { this.runWorkspaceSearch(); });
+            this.smallAction(this.searchRunning ? '搜索中' : '搜索', () => { this.runWorkspaceSearch(); },
+              !this.searchRunning && !!this.searchQuery.trim());
+          }.width('100%');
+          if (this.searchNotice) {
+            Text(this.searchNotice).fontSize(12).fontColor($r('app.color.wb_secondary'));
+          }
+          if (this.searchMatches.length) {
+            Column({ space: 3 }) {
+              ForEach(this.searchMatches, (match: WorkspaceSearchMatch) => {
+                Button({ type: ButtonType.Normal }) {
+                  Column({ space: 2 }) {
+                    Text(match.path + ':' + match.line).fontSize(12).fontWeight(FontWeight.Medium)
+                      .fontFamily('monospace').fontColor($r('app.color.wb_accent_text'));
+                    Text(match.text).fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_secondary'))
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+                  }.width('100%').alignItems(HorizontalAlign.Start);
+                }.width('100%').padding(8).borderRadius(5).backgroundColor($r('app.color.wb_surface'))
+                  .border({ width: 1, color: $r('app.color.wb_soft_border') })
+                  .onClick(() => {
+                    this.loadFile({
+                      path: match.path,
+                      fileName: match.path.substring(match.path.lastIndexOf('/') + 1),
+                      isDirectory: false,
+                      isFile: true
+                    });
+                  });
+              }, (match: WorkspaceSearchMatch) => match.path + ':' + match.line + ':' + match.text.length);
+            }.width('100%');
+          }
+          Row({ space: 6 }) {
+            TextInput({ text: this.newFilePathDraft, placeholder: '新建文件路径，例如 /notes.md' })
+              .height(36).layoutWeight(1).fontSize(13).fontFamily('monospace').maxLength(256)
+              .onChange((value: string) => { this.newFilePathDraft = value; })
+              .onSubmit(() => { this.createWorkspaceFile(); });
+            this.smallAction('新建文件', () => { this.createWorkspaceFile(); },
+              !this.isBusy && !!this.newFilePathDraft.trim());
+          }.width('100%');
+        }.width('100%').alignItems(HorizontalAlign.Start);
       }
       if (this.fileNotice) { this.pageNotice(this.fileNotice); }
       Text('工作区').fontSize(10).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted'));
@@ -1261,16 +1495,44 @@ struct Index {
             .accessibilityText(entry.fileName).onClick(() => this.openWorkspaceEntry(entry));
         }, (entry: WorkspaceEntry) => entry.path);
       }.width('100%').alignItems(HorizontalAlign.Start);
-      if (this.mode === 'local' && this.selectedFilePath) { this.smallAction('导出此文件', () => { this.exportContent(false); }); }
+      if (this.mode === 'local' && this.selectedFilePath) {
+        Flex({ wrap: FlexWrap.Wrap }) {
+          if (!this.editingFile) {
+            this.smallAction('编辑此文件', () => {
+              this.editingFileDraft = this.selectedFileContent;
+              this.editingFile = true;
+              this.confirmDeletePath = '';
+            }, !this.isBusy);
+          } else {
+            this.smallAction('保存修改', () => { this.saveEditedFile(); }, !this.isBusy);
+            this.smallAction('取消编辑', () => { this.editingFile = false; });
+          }
+          this.smallAction('导出此文件', () => { this.exportContent(false); });
+          if (this.confirmDeletePath === this.selectedFilePath) {
+            this.smallAction('确认删除', () => { this.deleteSelectedFile(); }, !this.isBusy);
+            this.smallAction('取消', () => { this.confirmDeletePath = ''; });
+          } else {
+            this.smallAction('删除此文件', () => { this.confirmDeletePath = this.selectedFilePath; }, !this.isBusy);
+          }
+        }
+      }
       if (this.selectedFilePath.length > 0) {
         Divider().color($r('app.color.wb_soft_border'));
         Column({ space: 8 }) {
-          Text('只读预览').fontSize(10).fontColor($r('app.color.wb_muted')).fontWeight(FontWeight.Medium);
+          Text(this.editingFile ? '编辑文件' : '只读预览').fontSize(10).fontColor($r('app.color.wb_muted')).fontWeight(FontWeight.Medium);
           Text(this.selectedFilePath).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
-          Text(this.selectedFileContent).width('100%').fontSize(12).fontColor($r('app.color.wb_text'))
-            .fontFamily('monospace').lineHeight(19).copyOption(CopyOptions.InApp).padding(10)
-            .backgroundColor($r('app.color.wb_canvas')).borderRadius(5)
-            .border({ width: 1, color: $r('app.color.wb_soft_border') });
+          if (this.editingFile) {
+            TextArea({ text: this.editingFileDraft })
+              .width('100%').constraintSize({ minHeight: 220 }).fontSize(12).fontFamily('monospace')
+              .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_surface'))
+              .border({ width: 1, color: $r('app.color.wb_blue'), radius: 5 }).padding(10)
+              .onChange((value: string) => { this.editingFileDraft = value; });
+          } else {
+            Text(this.selectedFileContent).width('100%').fontSize(12).fontColor($r('app.color.wb_text'))
+              .fontFamily('monospace').lineHeight(19).copyOption(CopyOptions.InApp).padding(10)
+              .backgroundColor($r('app.color.wb_canvas')).borderRadius(5)
+              .border({ width: 1, color: $r('app.color.wb_soft_border') });
+          }
         }.width('100%').alignItems(HorizontalAlign.Start);
       }
     }.width('100%').alignItems(HorizontalAlign.Start);
@@ -1289,7 +1551,7 @@ struct Index {
       }
       Flex({ wrap: FlexWrap.Wrap }) {
         if (state.pending) {
-          if (state.pending.expectedHash) {
+          if (state.pending.expectedHash || state.pending.tool === 'delete_file') {
             this.smallAction('核对写入并继续', () => { this.updateCheckpoint(state, true); },
               !this.switching && !this.checkpointLoading);
           }
@@ -1316,6 +1578,11 @@ struct Index {
           Text('审批与授权状态').fontSize(16).fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.wb_text'));
           this.buildApprovalCard();
+        }
+        if (this.hasClarification) {
+          Text('需要你补充说明').fontSize(16).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.wb_text'));
+          this.buildClarificationCard();
         }
         if (this.mode === 'local' && !this.model && !this.switching && this.hydrated) {
           this.actionRow('配置模型', '连接自己的模型服务，开始本机任务', () => this.showSettings());
@@ -1383,6 +1650,10 @@ struct Index {
         Text('需要你的确认').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
       }
       Text(this.approval.reason).fontSize(13).lineHeight(20).fontColor($r('app.color.wb_secondary'));
+      if (this.approval.digest) {
+        Text('核验摘要  ' + this.approval.digest.slice(0, 32) + '…')
+          .fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_muted')).copyOption(CopyOptions.LocalDevice);
+      }
       if (this.approval.command.length > 0) {
         Scroll() {
           Text(this.approval.command).fontSize(12).fontFamily('monospace').fontColor($r('app.color.wb_text'))
@@ -1402,6 +1673,40 @@ struct Index {
     }.width('100%').alignItems(HorizontalAlign.Start).padding(11)
       .backgroundColor($r('app.color.wb_warning_bg'))
       .border({ width: 1, color: $r('app.color.wb_amber'), radius: 6 });
+  }
+
+  @Builder
+  private buildClarificationCard() {
+    Column({ space: 8 }) {
+      Text(this.clarification.question).fontSize(13).lineHeight(21).fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.wb_text'));
+      if (this.clarification.options.length > 0) {
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach(this.clarification.options, (option: ClarificationOption) => {
+            Button(option.label, { type: ButtonType.Normal }).fontSize(12).height(34).borderRadius(6)
+              .padding({ left: 12, right: 12 }).margin({ right: 6, bottom: 6 })
+              .fontColor($r('app.color.wb_accent_text')).backgroundColor($r('app.color.wb_surface'))
+              .border({ width: 1, color: $r('app.color.wb_blue') })
+              .onClick(() => this.submitClarification(option.label, option.optionId));
+          }, (option: ClarificationOption) => option.optionId);
+        }.width('100%');
+      }
+      Row({ space: 6 }) {
+        TextInput({ text: this.clarificationDraft, placeholder: '或输入自定义回答' })
+          .height(38).layoutWeight(1).fontSize(13).maxLength(2000)
+          .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
+          .onChange((value: string) => { this.clarificationDraft = value; })
+          .onSubmit(() => {
+            if (this.clarificationDraft.trim()) { this.submitClarification(this.clarificationDraft.trim()); }
+          });
+        Button('发送回复', { type: ButtonType.Normal }).height(38).fontSize(12).borderRadius(6)
+          .padding({ left: 14, right: 14 }).fontColor(Color.White).backgroundColor($r('app.color.wb_blue'))
+          .enabled(this.clarificationDraft.trim().length > 0)
+          .onClick(() => this.submitClarification(this.clarificationDraft.trim()));
+      }.width('100%');
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(12)
+      .backgroundColor($r('app.color.wb_user_bg'))
+      .border({ width: 1, color: $r('app.color.wb_blue'), radius: 6 });
   }
 
   @Builder
@@ -1612,6 +1917,7 @@ struct Index {
       this.preparingTurn = false;
       this.isBusy = false;
       this.hasApproval = false;
+      this.hasClarification = false;
       this.statusText = '任务未完成';
       this.appendMessage({ id: 'request-error-' + Date.now(), role: MessageRole.System,
         text: '请求失败：' + (error as Error).message });
@@ -1656,6 +1962,9 @@ struct Index {
       if (request !== this.fileRequest || session !== this.session) { return; }
       this.selectedFilePath = entry.path;
       this.selectedFileContent = content;
+      this.editingFile = false;
+      this.editingFileDraft = '';
+      this.confirmDeletePath = '';
       this.statusText = '已打开 ' + entry.fileName;
     } catch (error) {
       if (request === this.fileRequest && session === this.session) { this.fileNotice = '读取文件失败：' + (error as Error).message; }
@@ -1702,7 +2011,21 @@ struct Index {
     this.hasApproval = false;
     this.appendMessage({ id: 'decision-' + request.id, role: MessageRole.Tool,
       title: '操作审批', text: (approved ? '已批准一次' : '已拒绝') + ' · ' + request.command.split('\n')[0] + '\n' + request.reason });
-    this.session?.resolveApproval(request.id, approved);
+    this.session?.resolveApproval(request.id, approved, request.digest);
+    this.queueSave();
+  }
+
+  private submitClarification(answer: string, selectedOptionId?: string): void {
+    if (!this.hasClarification || !answer.trim()) { return; }
+    const request = this.clarification;
+    this.hasClarification = false;
+    this.clarificationDraft = '';
+    this.appendMessage({
+      id: 'clarify-reply-' + request.id,
+      role: MessageRole.User,
+      text: answer.trim()
+    });
+    this.session?.resolveClarification(request.id, answer.trim(), selectedOptionId);
     this.queueSave();
   }
 
@@ -1724,6 +2047,8 @@ struct Index {
     this.activeAssistantId = '';
     this.activeToolId = '';
     this.hasApproval = false;
+    this.hasClarification = false;
+    this.clarificationDraft = '';
     this.isBusy = false;
   }
 
@@ -1770,7 +2095,7 @@ struct Index {
         this.connectionState = event.state ?? ConnectionState.Disconnected;
         this.statusText = event.text ?? this.connectionState;
         if (this.connectionState === ConnectionState.Error || this.connectionState === ConnectionState.Disconnected) {
-          this.isBusy = false; this.hasApproval = false;
+          this.isBusy = false; this.hasApproval = false; this.hasClarification = false;
         }
         break;
       case SessionEventKind.ThreadStarted:
@@ -1811,10 +2136,21 @@ struct Index {
         this.approval = {
           id: event.requestId ?? event.id,
           command: event.command ?? '',
-          reason: event.reason ?? 'Codex 请求执行受保护操作。'
+          reason: event.reason ?? 'Codex 请求执行受保护操作。',
+          digest: event.digest
         };
         this.hasApproval = true;
         this.statusText = '等待确认';
+        break;
+      case SessionEventKind.ClarificationRequired:
+        this.clarification = {
+          id: event.requestId ?? event.id,
+          question: event.question ?? event.text ?? '',
+          options: event.options ? event.options.slice() : []
+        };
+        this.clarificationDraft = '';
+        this.hasClarification = true;
+        this.statusText = '等待补充说明';
         break;
       case SessionEventKind.ToolCompleted:
         this.statusText = event.text || '工具执行完成';
@@ -1823,6 +2159,7 @@ struct Index {
       case SessionEventKind.TurnCompleted:
         this.isBusy = false;
         this.hasApproval = false;
+        this.hasClarification = false;
         this.statusText = event.text || '准备就绪';
         this.lastUsage = event.usage;
         if (event.text === '任务已取消') {
@@ -1833,6 +2170,7 @@ struct Index {
       case SessionEventKind.Error:
         this.isBusy = false;
         this.hasApproval = false;
+        this.hasClarification = false;
         this.appendMessage({
           id: `error-${Date.now()}`,
           role: MessageRole.System,

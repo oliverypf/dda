@@ -1,4 +1,5 @@
 import { util } from '@kit.ArkTS';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { LocalWorkspace, workspaceParts } from './LocalWorkspace';
 
@@ -57,7 +58,7 @@ function action(input: LocalRunPending): LocalRunPending {
     typeof input.path !== 'string' || input.path.length > 2048 ||
     (input.fingerprint !== undefined && (typeof input.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(input.fingerprint))) ||
     (input.expectedHash !== undefined && (typeof input.expectedHash !== 'string' || !/^[a-f0-9]{64}$/.test(input.expectedHash) ||
-      !['create_file', 'edit_file'].includes(input.tool)))) {
+      !['create_file', 'edit_file', 'delete_file'].includes(input.tool)))) {
     throw new Error('断点中的工具记录无效');
   }
   if (input.path) { workspaceParts(input.path); }
@@ -217,7 +218,7 @@ export class LocalRunJournal {
         }
       } else if (next.receipts.length > previous.receipts.length) {
         const last = next.receipts[next.receipts.length - 1];
-        if ((last.tool === 'edit_file' || last.tool === 'create_file') && last.status === 'ok') {
+        if ((last.tool === 'edit_file' || last.tool === 'create_file' || last.tool === 'delete_file') && last.status === 'ok') {
           throw new Error('已完成的写入缺少事先登记的操作');
         }
       }
@@ -255,16 +256,30 @@ export class LocalRunJournal {
       // must come from the original approved intent, not caller-provided data.
       const previous = await this.current(selected);
       const intent = previous.pending;
-      if (previous.phase !== 'execute' || !intent?.expectedHash || !['create_file', 'edit_file'].includes(intent.tool)) {
+      if (previous.phase !== 'execute' || !intent || !['create_file', 'edit_file', 'delete_file'].includes(intent.tool)) {
         throw new Error('此断点没有可核对的写入结果');
       }
-      let actual: string;
-      try {
-        actual = await runFingerprint(await this.workspace.read(intent.path, true));
-      } catch (_) {
-        throw new Error('无法读取待核对的项目文件，已保留断点');
+      if (intent.tool === 'delete_file') {
+        let stillExists = false;
+        try {
+          await this.workspace.read(intent.path, true);
+          stillExists = true;
+        } catch (err) {
+          if ((err as BusinessError).code !== 13900002) {
+            throw new Error('无法确认待删除文件状态，已保留断点');
+          }
+        }
+        if (stillExists) { throw new Error('目标文件仍存在，已保留断点'); }
+      } else {
+        if (!intent.expectedHash) { throw new Error('此断点没有可核对的写入结果'); }
+        let actual: string;
+        try {
+          actual = await runFingerprint(await this.workspace.read(intent.path, true));
+        } catch (_) {
+          throw new Error('无法读取待核对的项目文件，已保留断点');
+        }
+        if (actual !== intent.expectedHash) { throw new Error('文件内容与已批准结果不符，已保留断点'); }
       }
-      if (actual !== intent.expectedHash) { throw new Error('文件内容与已批准结果不符，已保留断点'); }
       previous.pending = undefined;
       previous.receipts.push(receipt({ id: intent.id, tool: intent.tool, path: intent.path,
         fingerprint: intent.fingerprint, status: 'ok', verifiedOnRecovery: true }));

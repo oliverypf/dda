@@ -1,0 +1,296 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadArkTS } from './sdk-host.mjs';
+
+const { LocalWorkspace } = loadArkTS('services/LocalWorkspace');
+const { parseProjectCommand, runProjectCommand, validateProjectCommand } = loadArkTS('services/LocalCommandExecutor');
+const { LocalModelTransport } = loadArkTS('services/LocalModelTransport');
+const { SessionEventKind, ConnectionState } = loadArkTS('models/CodexTypes');
+const {
+  buildHarmonyCapabilitySnapshot,
+  buildRedactedDiagnosticReport,
+  projectSessionEventToRuntimeEvent,
+  projectWorkbenchReadModel
+} = loadArkTS('services/HarnessContract');
+
+const CONTRACTS_DIR = fileURLToPath(new URL('../../../contracts/v1/', import.meta.url));
+
+async function freshWorkspace(t) {
+  const dir = await fs.mkdtemp(join(tmpdir(), 'hm-enhance-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: dir }, 'default');
+  await workspace.initialize();
+  return { dir, workspace };
+}
+
+function sse(chunks) {
+  return [...chunks.map((c) => `data: ${JSON.stringify(c)}`), 'data: [DONE]'].join('\n\n') + '\n\n';
+}
+
+test('LocalWorkspace supports findFiles, search, readRange, renameFile, and deleteFile safely', async (t) => {
+  const { workspace } = await freshWorkspace(t);
+  await workspace.createFile('/README.md', 'line1\nline2 target\nline3\nline4\nline5\n');
+  await workspace.createFile('/src/app.js', 'const marker = "TARGET_VALUE";\nconsole.log(marker);\n');
+  await workspace.createFile('/src/nested/util.js', 'export const ok = true;\n');
+
+  const allFiles = await workspace.findFiles('/', '');
+  assert.deepEqual(allFiles, ['/README.md', '/src/app.js', '/src/nested/util.js']);
+  const jsFiles = await workspace.findFiles('/src', 'util');
+  assert.deepEqual(jsFiles, ['/src/nested/util.js']);
+
+  const search = await workspace.search('target', '/');
+  assert.equal(search.truncated, false);
+  assert.equal(search.filesScanned, 3);
+  assert.equal(search.matches.length, 2);
+  assert.equal(search.matches[0].path, '/README.md');
+  assert.equal(search.matches[0].line, 2);
+  assert.equal(search.matches[1].path, '/src/app.js');
+  assert.equal(search.matches[1].line, 1);
+
+  const ranged = await workspace.readRange('/README.md', 2, 4);
+  assert.equal(ranged.startLine, 2);
+  assert.equal(ranged.endLine, 4);
+  assert.equal(ranged.totalLines, 6);
+  assert.equal(ranged.content, 'line2 target\nline3\nline4');
+
+  await workspace.renameFile('/src/nested/util.js', '/src/nested/helper.js');
+  assert.equal(await workspace.read('/src/nested/helper.js'), 'export const ok = true;\n');
+  await assert.rejects(() => workspace.read('/src/nested/util.js'));
+  // Exclusive rename must not overwrite an existing file.
+  await assert.rejects(() => workspace.renameFile('/src/nested/helper.js', '/README.md'));
+
+  await workspace.deleteFile('/src/nested/helper.js');
+  await assert.rejects(() => workspace.read('/src/nested/helper.js'));
+  // Root path cannot be deleted.
+  await assert.rejects(() => workspace.deleteFile('/'));
+});
+
+test('LocalCommandExecutor supports find, grep, head, and tail within project sandbox', async (t) => {
+  const { workspace } = await freshWorkspace(t);
+  await workspace.createFile('/notes.txt', 'alpha\nbeta\ngamma\ndelta\nepsilon');
+  await workspace.createFile('/src/index.js', 'export const token = "beta";\n');
+
+  const findCmd = parseProjectCommand('find /');
+  const findRes = await runProjectCommand(workspace, findCmd.command, findCmd.args);
+  assert.equal(findRes.exitCode, 0);
+  assert.match(findRes.stdout, /\/notes\.txt/u);
+  assert.match(findRes.stdout, /\/src\/index\.js/u);
+
+  const grepCmd = parseProjectCommand('grep beta /');
+  const grepRes = await runProjectCommand(workspace, grepCmd.command, grepCmd.args);
+  assert.equal(grepRes.exitCode, 0);
+  assert.match(grepRes.stdout, /\/notes\.txt:2:beta/u);
+  assert.match(grepRes.stdout, /\/src\/index\.js:1:export const token = "beta";/u);
+
+  const grepMiss = await runProjectCommand(workspace, 'grep', ['not-present-anywhere', '/']);
+  assert.equal(grepMiss.exitCode, 1);
+
+  const headCmd = parseProjectCommand('head -n 2 /notes.txt');
+  const headRes = await runProjectCommand(workspace, headCmd.command, headCmd.args);
+  assert.equal(headRes.exitCode, 0);
+  assert.equal(headRes.stdout, 'alpha\nbeta\n');
+
+  const tailCmd = parseProjectCommand('tail -n 2 /notes.txt');
+  const tailRes = await runProjectCommand(workspace, tailCmd.command, tailCmd.args);
+  assert.equal(tailRes.exitCode, 0);
+  assert.equal(tailRes.stdout, 'delta\nepsilon\n');
+
+  // Shell injection and invalid counts are rejected.
+  assert.notEqual(validateProjectCommand('head', ['-n', '0', '/notes.txt']), '');
+  assert.notEqual(validateProjectCommand('tail', ['-n', '9999', '/notes.txt']), '');
+  assert.notEqual(validateProjectCommand('grep', ['beta', '/notes.txt;rm']), '');
+});
+
+test('LocalModelTransport supports search_files, ranged read_file, ask_user, delete_file, and approval digest verification', async (t) => {
+  const { workspace } = await freshWorkspace(t);
+  await workspace.createFile('/src/demo.txt', 'first\nsecond needle\nthird\n');
+  await workspace.createFile('/obsolete.txt', 'remove me\n');
+
+  let callCount = 0;
+  const receivedToolOutputs = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    callCount += 1;
+    const toolMsgs = (body.messages ?? []).filter((m) => m.role === 'tool');
+    if (toolMsgs.length) receivedToolOutputs.push(toolMsgs.at(-1).content);
+
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (callCount === 1) {
+      res.end(sse([
+        { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'search_files', arguments: JSON.stringify({ query: 'needle' }) } }] }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }
+      ]));
+      return;
+    }
+    if (callCount === 2) {
+      res.end(sse([
+        { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c2', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ path: '/src/demo.txt', startLine: 2, endLine: 3 }) } }] }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }
+      ]));
+      return;
+    }
+    if (callCount === 3) {
+      res.end(sse([
+        { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c3', type: 'function', function: { name: 'ask_user', arguments: JSON.stringify({ question: 'Confirm cleanup?', options: ['Delete obsolete.txt', 'Keep it'] }) } }] }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }
+      ]));
+      return;
+    }
+    if (callCount === 4) {
+      res.end(sse([
+        { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c4', type: 'function', function: { name: 'delete_file', arguments: JSON.stringify({ path: '/obsolete.txt' }) } }] }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }
+      ]));
+      return;
+    }
+    res.end(sse([
+      { choices: [{ index: 0, delta: { content: 'All steps verified.' }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }
+    ]));
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({ baseUrl: `http://127.0.0.1:${port}/v1`, model: 'test-model', apiKey: 'sk-test-secret-123456' });
+
+  const approvalDigests = [];
+  const clarifications = [];
+  await transport.connect((event) => {
+    if (event.kind === SessionEventKind.ApprovalRequired) {
+      assert.match(event.digest ?? '', /^sha256:[a-f0-9]{64}$/u);
+      approvalDigests.push(event.digest);
+      // Pass the exact displayed digest to approve.
+      transport.resolveApproval(event.requestId, true, event.digest);
+    } else if (event.kind === SessionEventKind.ClarificationRequired) {
+      clarifications.push(event);
+      transport.resolveClarification(event.requestId, event.options[0].label, event.options[0].optionId);
+    }
+  });
+
+  const threadId = await transport.startThread();
+  transport.prepareTurn([], '');
+  await transport.sendTurn(threadId, 'inspect and clean obsolete file');
+
+  assert.equal(approvalDigests.length, 3);
+  assert.equal(clarifications.length, 1);
+  assert.equal(clarifications[0].options.length, 2);
+  assert.match(receivedToolOutputs[0], /\/src\/demo\.txt/u);
+  assert.match(receivedToolOutputs[1], /"startLine":2/u);
+  assert.match(receivedToolOutputs[2], /Delete obsolete\.txt/u);
+  assert.match(receivedToolOutputs[2], /untrusted user data/u);
+  assert.equal(receivedToolOutputs[3], 'Deleted /obsolete.txt');
+  await assert.rejects(() => workspace.read('/obsolete.txt'));
+
+  // Digest mismatch must fail closed and decline the operation.
+  callCount = 0;
+  let declinedOnMismatch = false;
+  const transport2 = new LocalModelTransport(workspace);
+  transport2.configure({ baseUrl: `http://127.0.0.1:${port}/v1`, model: 'test-model', apiKey: 'sk-test-secret-123456' });
+  await transport2.connect((event) => {
+    if (event.kind === SessionEventKind.ApprovalRequired) {
+      transport2.resolveApproval(event.requestId, true, 'sha256:' + '0'.repeat(64));
+    } else if (event.kind === SessionEventKind.ToolCompleted && /用户已拒绝/u.test(event.text ?? '')) {
+      declinedOnMismatch = true;
+    } else if (event.kind === SessionEventKind.ClarificationRequired) {
+      transport2.resolveClarification(event.requestId, 'Keep it', 'option-2');
+    }
+  });
+  const thread2 = await transport2.startThread();
+  transport2.prepareTurn([], '');
+  await transport2.sendTurn(thread2, 'mismatch test');
+  assert.equal(declinedOnMismatch, true);
+});
+
+test('HarnessContract projects HarmonyOS events and read model conforming to contracts/v1 schemas', async () => {
+  const runtimeEventSchema = JSON.parse(await fs.readFile(join(CONTRACTS_DIR, 'runtime-event.schema.json'), 'utf8'));
+  const readModelFixture = JSON.parse(await fs.readFile(join(CONTRACTS_DIR, 'fixtures/harness-read-model.ready.json'), 'utf8'));
+
+  const caps = buildHarmonyCapabilitySnapshot('2in1', 24, 1700000000000);
+  assert.equal(caps.harmonyApi, 24);
+  assert.equal(caps.deviceType, '2in1');
+  assert.equal(caps.localExecutor, 'CONTROLLED');
+
+  const approvalEvent = projectSessionEventToRuntimeEvent({
+    kind: SessionEventKind.ApprovalRequired,
+    id: 'app-1',
+    turnId: 'run-1',
+    requestId: 'app-1',
+    command: 'delete_file /a.txt',
+    reason: 'confirm delete',
+    digest: 'sha256:' + 'a'.repeat(64)
+  }, 3, 1700000001000);
+
+  for (const field of runtimeEventSchema.required) {
+    assert.ok(Object.hasOwn(approvalEvent, field), `missing required runtime-event field: ${field}`);
+  }
+  assert.equal(approvalEvent.schemaVersion, '1.0');
+  assert.equal(approvalEvent.type, 'runtime_event');
+  assert.equal(approvalEvent.kind, 'approval.requested');
+  assert.equal(approvalEvent.payload.requestDigest, 'sha256:' + 'a'.repeat(64));
+
+  const clarifyEvent = projectSessionEventToRuntimeEvent({
+    kind: SessionEventKind.ClarificationRequired,
+    id: 'c-1',
+    turnId: 'run-1',
+    requestId: 'c-1',
+    question: 'Pick one',
+    options: [{ optionId: 'option-1', label: 'A' }]
+  }, 4, 1700000002000);
+  assert.equal(clarifyEvent.kind, 'clarification.requested');
+
+  const readModel = projectWorkbenchReadModel(
+    'local',
+    ConnectionState.Connected,
+    'thread-1',
+    false,
+    {
+      projectId: 'default',
+      threadId: 'thread-1',
+      runId: 'run-1',
+      binding: 'b'.repeat(64),
+      revision: 2,
+      phase: 'execute',
+      role: 'full-roles',
+      plan: 'plan',
+      draft: '',
+      feedback: '',
+      round: 1,
+      pending: { id: 'tool-1', tool: 'edit_file', path: '/a.txt', expectedHash: 'c'.repeat(64) },
+      receipts: [{ id: 'tool-0', tool: 'read_file', path: '/a.txt', status: 'ok' }]
+    },
+    { id: 'app-1', command: 'edit_file /a.txt', reason: 'confirm', digest: 'sha256:' + 'd'.repeat(64) },
+    caps,
+    1700000003000
+  );
+  assert.equal(readModel.schemaVersion, readModelFixture.schemaVersion);
+  assert.equal(readModel.activeRun.state, 'WAITING_APPROVAL');
+  assert.equal(readModel.recovery.status, 'PENDING_VERIFICATION');
+  assert.equal(readModel.approvalQueue.length, 1);
+  assert.equal(readModel.toolTimeline.length, 1);
+
+  const report = buildRedactedDiagnosticReport({
+    mode: 'local',
+    connectionState: ConnectionState.Connected,
+    statusText: 'Auth failed with Bearer abcdefgh12345678 and sk-secretvalue123456',
+    model: 'gpt-test',
+    baseUrl: 'https://api.example.com/v1/chat/completions',
+    jevEnabled: true,
+    jevModel: 'jev-latest',
+    projectId: 'default',
+    threadId: 'thread-1',
+    taskCount: 2,
+    capabilities: caps
+  });
+  assert.equal(report.endpointHost, 'api.example.com');
+  assert.equal(report.statusText.includes('abcdefgh12345678'), false);
+  assert.equal(report.statusText.includes('sk-secretvalue123456'), false);
+});

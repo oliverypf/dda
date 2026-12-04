@@ -1171,12 +1171,27 @@ export function auditDeckSpec(rawDeck) {
 
   let streakLayout = null;
   let streakCount = 0;
+  let takeawaySlideCount = 0;
+  let bodySlideCount = 0;
+
+  const checkBulletLength = (slideIndex, list, label = 'bullet') => {
+    for (const item of list) {
+      if (visualUnits(item) > 34) {
+        addWarning(slideIndex, 'BULLET_TOO_LONG', `Slide ${slideIndex} has a dense ${label} (${Math.round(visualUnits(item))} visual units); tighten to "**关键词**：短说明" (<=26 CJK chars) and move extra detail to speaker notes.`);
+        break;
+      }
+    }
+  };
 
   for (const slide of deck.slides) {
+    if (slide.layout !== 'cover' && slide.layout !== 'section' && slide.layout !== 'sources') {
+      bodySlideCount += 1;
+      if (slide.takeaway) takeawaySlideCount += 1;
+    }
     if (visualUnits(slide.title) > (slide.layout === 'cover' ? 32 : titleLimit)) {
       addWarning(slide.index, 'TITLE_TOO_LONG', `Slide ${slide.index} title may wrap or feel dense (${slide.title.length} chars).`);
     }
-    if (slide.layout !== 'cover' && slide.layout !== 'agenda' && slide.layout !== 'sources') {
+    if (slide.layout !== 'cover' && slide.layout !== 'section' && slide.layout !== 'agenda' && slide.layout !== 'sources') {
       if (slide.layout === streakLayout) {
         streakCount += 1;
         if (streakCount >= 3) {
@@ -1193,36 +1208,71 @@ export function auditDeckSpec(rawDeck) {
       if (slide.bullets.length > maxBulletsSoft) {
         addWarning(slide.index, 'TOO_MANY_BULLETS', `Slide ${slide.index} has ${slide.bullets.length} bullets (recommended <= ${maxBulletsSoft - 1}).`);
       }
+      checkBulletLength(slide.index, slide.bullets);
       const boxW = slide.callout ? 7.6 : 11.7;
       const estimated = estimateBulletsHeightIn(slide.bullets, boxW, 15 * bodyScale);
       const maxH = 4.9 - takeawayReserve;
       if (estimated > maxH) {
         addWarning(slide.index, 'ESTIMATED_OVERFLOW', `Slide ${slide.index} bullets likely overflow content area (est. ${estimated.toFixed(1)}in > ${maxH.toFixed(1)}in).`);
       }
+      const totalUnits = visualUnits(slide.body) + slide.bullets.reduce((acc, b) => acc + visualUnits(b), 0);
+      if (totalUnits > 220) {
+        addWarning(slide.index, 'SLIDE_TOO_WORDY', `Slide ${slide.index} body text is dense (${Math.round(totalUnits)} visual units); compress into shorter scannable points or switch to cards/qa-grid.`);
+      }
     } else if (slide.layout === 'two-column') {
+      let totalUnits = 0;
       for (const [side, col] of [['left', slide.left], ['right', slide.right]]) {
         if (col.bullets.length > maxBulletsSoft) {
           addWarning(slide.index, 'TOO_MANY_BULLETS', `Slide ${slide.index} ${side} column has ${col.bullets.length} bullets (recommended <= ${maxBulletsSoft - 1}).`);
         }
+        checkBulletLength(slide.index, col.bullets, `${side} bullet`);
         const items = col.bullets.length ? col.bullets : (col.body ? [col.body] : []);
+        totalUnits += items.reduce((acc, item) => acc + visualUnits(item), 0);
         const estimated = estimateBulletsHeightIn(items, 5.4, 14 * bodyScale);
         const maxH = 4.1 - takeawayReserve;
         if (estimated > maxH) {
           addWarning(slide.index, 'ESTIMATED_OVERFLOW', `Slide ${slide.index} ${side} column may overflow (est. ${estimated.toFixed(1)}in > ${maxH.toFixed(1)}in).`);
         }
       }
+      if (totalUnits > 230) {
+        addWarning(slide.index, 'SLIDE_TOO_WORDY', `Slide ${slide.index} two-column body is dense (${Math.round(totalUnits)} visual units); consider layout="comparison" with concise paired rows.`);
+      }
+    } else if (slide.layout === 'comparison') {
+      const totalUnits = slide.pairs.reduce((acc, p) => acc + visualUnits(p.topic) + visualUnits(p.left) + visualUnits(p.leftDetail) + visualUnits(p.right) + visualUnits(p.rightDetail), 0);
+      if (totalUnits > 260) {
+        addWarning(slide.index, 'SLIDE_TOO_WORDY', `Slide ${slide.index} comparison rows are dense (${Math.round(totalUnits)} visual units); keep each cell concise (<=24 CJK chars).`);
+      }
+    } else if (slide.layout === 'qa-grid') {
+      const cols = slide.items.length >= 5 ? 3 : 2;
+      const rows = Math.ceil(slide.items.length / cols);
+      const cardW = (11.88 - 0.28 * (cols - 1)) / cols - 0.36;
+      const maxH = ((5.2 - takeawayReserve) - 0.24 * (rows - 1)) / rows - 0.85;
+      slide.items.forEach((item, i) => {
+        const estimated = estimateBulletsHeightIn([item.answer], cardW, 12.5 * bodyScale, 1.32, 0.06);
+        if (estimated > Math.max(0.75, maxH)) {
+          addWarning(slide.index, 'ESTIMATED_OVERFLOW', `Slide ${slide.index} Q&A card #${i + 1} may overflow; tighten answer length.`);
+        }
+      });
     } else if (slide.layout === 'cards') {
       const boxW = slide.cards.length <= 3 ? 3.5 : 5.5;
       const maxH = (slide.cards.length <= 3 ? 3.4 : 1.75) - (takeawayReserve / (slide.cards.length === 4 ? 2 : 1));
       slide.cards.forEach((card, i) => {
+        checkBulletLength(slide.index, card.bullets, `card #${i + 1} bullet`);
         const items = [...(card.body ? [card.body] : []), ...card.bullets];
         const estimated = estimateBulletsHeightIn(items, boxW, 13.5 * bodyScale, 1.35, 0.08);
         if (estimated > maxH) {
           addWarning(slide.index, 'ESTIMATED_OVERFLOW', `Slide ${slide.index} card #${i + 1} may overflow (est. ${estimated.toFixed(1)}in > ${maxH.toFixed(1)}in).`);
         }
       });
-    } else if (slide.layout === 'table' && slide.rows.length > (isCompact ? 10 : 8)) {
-      addWarning(slide.index, 'TABLE_DENSE', `Slide ${slide.index} table has ${slide.rows.length} rows; consider splitting for legibility.`);
+    } else if (slide.layout === 'table') {
+      if (slide.rows.length > (isCompact ? 10 : 8)) {
+        addWarning(slide.index, 'TABLE_DENSE', `Slide ${slide.index} table has ${slide.rows.length} rows; consider splitting for legibility.`);
+      }
+      if (slide.summary && slide.takeaway) {
+        addWarning(slide.index, 'DOUBLE_BOTTOM_BANNER', `Slide ${slide.index} sets both table.summary and slide.takeaway, creating stacked bottom banners; keep only one.`);
+      }
+    } else if (slide.layout === 'summary') {
+      checkBulletLength(slide.index, slide.takeaways, 'takeaway');
     } else if (slide.layout === 'architecture') {
       const validIds = new Set();
       slide.layers.forEach((layer) => {
@@ -1281,6 +1331,9 @@ export function auditDeckSpec(rawDeck) {
   const visualDiagramCount = deck.slides.filter((s) => VISUAL_DIAGRAM_LAYOUTS.has(s.layout)).length;
   if (deck.slides.length >= 5 && visualDiagramCount === 0) {
     addWarning(0, 'LOW_VISUAL_DIVERSITY', `Deck has ${deck.slides.length} slides with no visual diagram or chart slides; add architecture, flowchart, sequence, diagram, or chart slides instead of pure text.`);
+  }
+  if (bodySlideCount >= 6 && takeawaySlideCount / bodySlideCount > 0.8) {
+    addWarning(0, 'TAKEAWAY_OVERUSE', `${takeawaySlideCount}/${bodySlideCount} content slides have a bottom takeaway bar; reserve takeaway bars for key decision slides (<=60%) to avoid visual fatigue.`);
   }
 
   return {
@@ -1347,9 +1400,9 @@ const addSlideChrome = (slideObj, slide, deck) => {
   const headerStyle = style?.headerStyle || 'bar';
   const coverPal = coverPaletteOf(theme);
 
-  slideObj.background = { color: slide.layout === 'cover' ? coverPal.bg : theme.bg };
+  slideObj.background = { color: (slide.layout === 'cover' || slide.layout === 'section') ? coverPal.bg : theme.bg };
 
-  if (slide.layout === 'cover') {
+  if (slide.layout === 'cover' || slide.layout === 'section') {
     if (style?.coverStyle !== 'minimal' && style?.coverStyle !== 'executive') {
       slideObj.addShape('rect', {
         x: 0, y: 0, w: SLIDE_WIDTH_IN, h: 0.07,
@@ -1364,9 +1417,9 @@ const addSlideChrome = (slideObj, slide, deck) => {
     slideObj.addShape('rect', { x: 0, y: 0, w: SLIDE_WIDTH_IN, h: bandH, fill: { color: bandBg }, line: { type: 'none' } });
     slideObj.addShape('rect', { x: 0, y: bandH, w: SLIDE_WIDTH_IN, h: 0.05, fill: { color: theme.accent }, line: { type: 'none' } });
     if (slide.kicker) {
-      slideObj.addText(slide.kicker.toUpperCase(), {
+      slideObj.addText(formatKickerText(slide.kicker), {
         x: 0.72, y: 0.16, w: 9.0, h: 0.24,
-        fontFace: latin, fontSize: 9.5, bold: true, color: bandFg === 'FFFFFF' ? theme.coverAccent || 'F8FAFC' : theme.accent, margin: 0
+        fontFace: cjk, fontSize: 9.5, bold: true, color: bandFg === 'FFFFFF' ? theme.coverAccent || 'F8FAFC' : theme.accent, margin: 0
       });
     }
     slideObj.addText(slide.title, {
@@ -1421,9 +1474,9 @@ const addSlideChrome = (slideObj, slide, deck) => {
     }
     const headerY = 0.34;
     if (slide.kicker) {
-      slideObj.addText(slide.kicker.toUpperCase(), {
+      slideObj.addText(formatKickerText(slide.kicker), {
         x: 0.72, y: headerY, w: 9.0, h: 0.26,
-        fontFace: latin, fontSize: 10, bold: true, color: theme.accent, margin: 0
+        fontFace: cjk, fontSize: 10, bold: true, color: theme.accent, margin: 0
       });
     }
     slideObj.addText(slide.title, {
@@ -1443,7 +1496,7 @@ const addSlideChrome = (slideObj, slide, deck) => {
     });
   }
 
-  if (slide.layout !== 'cover') {
+  if (slide.layout !== 'cover' && slide.layout !== 'section') {
     if (style?.footerRule) {
       slideObj.addShape('rect', {
         x: 0.72, y: 6.96, w: SLIDE_WIDTH_IN - 1.44, h: 0.010,
@@ -1498,7 +1551,7 @@ const addCardPanel = (slideObj, theme, { x, y, w, h, accentTop = false, accentLe
 };
 
 const addTakeawayBar = (slideObj, slide, deck) => {
-  if (!slide.takeaway || slide.layout === 'cover') return;
+  if (!slide.takeaway || slide.layout === 'cover' || slide.layout === 'section') return;
   const { theme, style } = deck;
   const cjk = fontCjkOf(theme);
   const isExec = style?.headerStyle === 'executive';
@@ -1520,17 +1573,50 @@ const addTakeawayBar = (slideObj, slide, deck) => {
   });
 };
 
-const bulletRuns = (items, color, fontSize = 14.5, theme = undefined, paraSpaceAfter = 7) => items.map((text, idx) => ({
-  text,
-  options: {
-    bullet: { code: '2022', indent: 14 },
+const addCircleBadge = (slideObj, { x, y, size = 0.30, glyph, fill, stroke, textColor, fontFace = FONT_SANS_LATIN, fontSize = 10.5 }) => {
+  slideObj.addShape('ellipse', {
+    x, y, w: size, h: size,
+    fill: { color: fill },
+    line: stroke ? { color: stroke, width: 1 } : { type: 'none' }
+  });
+  slideObj.addText(glyph, {
+    x, y, w: size, h: size,
+    fontFace, fontSize, bold: true, color: textColor, align: 'center', valign: 'middle', margin: 0
+  });
+};
+
+const richRunsFor = (text, { color, boldColor, fontSize = 14.5, theme = undefined, bullet = false, breakLine = false, paraSpaceAfter = 0 } = {}) => {
+  const segments = parseRichSegments(text);
+  const cjk = fontCjkOf(theme);
+  const hiColor = boldColor || theme?.title || color;
+  return segments.map((seg, segIdx) => {
+    const isFirst = segIdx === 0;
+    const isLast = segIdx === segments.length - 1;
+    return {
+      text: seg.text,
+      options: {
+        ...(isFirst && bullet ? { bullet: { code: '2022', indent: 14 } } : {}),
+        color: seg.bold ? hiColor : color,
+        bold: seg.bold,
+        fontFace: cjk,
+        fontSize,
+        ...(isLast && breakLine ? { breakLine: true } : {}),
+        ...(isLast && paraSpaceAfter ? { paraSpaceAfter } : {})
+      }
+    };
+  });
+};
+
+const bulletRuns = (items, color, fontSize = 14.5, theme = undefined, paraSpaceAfter = 7) => items.flatMap((text, idx) =>
+  richRunsFor(text, {
     color,
-    fontFace: fontCjkOf(theme),
+    boldColor: theme?.title || color,
     fontSize,
+    theme,
+    bullet: true,
     breakLine: idx < items.length - 1,
     paraSpaceAfter
-  }
-}));
+  }));
 
 const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {}) => {
   const { theme, style } = deck;
@@ -1601,38 +1687,66 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
           fill: { color: cp.accent }, line: { type: 'none' }
         });
       } else {
-        slideObj.addShape('rect', { x: 0.78, y: 1.55, w: 0.10, h: 3.6, fill: { color: cp.accent }, line: { type: 'none' } });
+        const layerFill = mixHex(cp.surface, cp.accent, coverIsDark ? 0.14 : 0.08);
+        const softLayer = mixHex(cp.surface, cp.border, coverIsDark ? 0.25 : 0.35);
+        slideObj.addShape('rect', { x: 0.78, y: 1.55, w: 0.08, h: 3.6, fill: { color: cp.accent }, line: { type: 'none' } });
         slideObj.addShape(boxSpec.shape, {
-          x: 9.85, y: 0.9, w: 2.8, h: 5.7, ...boxSpec.extra,
-          fill: { color: cp.surface }, line: { color: cp.border, width: 1 }
+          x: 9.75, y: 0.72, w: 3.15, h: 6.05, ...boxSpec.extra,
+          fill: { color: layerFill }, line: { color: cp.border, width: 0.75 }
         });
         slideObj.addShape(boxSpec.shape, {
-          x: 10.2, y: 1.45, w: 2.1, h: 0.14, ...boxSpec.extra,
+          x: 10.22, y: 1.28, w: 2.38, h: 2.20, ...boxSpec.extra,
+          fill: { color: cp.surface }, line: { color: cp.border, width: 0.75 }
+        });
+        slideObj.addShape('rect', { x: 10.22, y: 1.28, w: 2.38, h: 0.06, fill: { color: cp.accent }, line: { type: 'none' } });
+        slideObj.addShape(boxSpec.shape, {
+          x: 10.52, y: 1.72, w: 1.75, h: 0.14, ...boxSpec.extra,
           fill: { color: cp.accent }, line: { type: 'none' }
         });
         slideObj.addShape(boxSpec.shape, {
-          x: 10.2, y: 1.85, w: 1.5, h: 0.10, ...boxSpec.extra,
+          x: 10.52, y: 2.06, w: 1.30, h: 0.10, ...boxSpec.extra,
+          fill: { color: softLayer }, line: { type: 'none' }
+        });
+        slideObj.addShape(boxSpec.shape, {
+          x: 10.52, y: 2.34, w: 1.55, h: 0.10, ...boxSpec.extra,
+          fill: { color: softLayer }, line: { type: 'none' }
+        });
+        slideObj.addShape(boxSpec.shape, {
+          x: 10.22, y: 3.84, w: 2.38, h: 2.35, ...boxSpec.extra,
+          fill: { color: softLayer }, line: { color: cp.border, width: 0.75 }
+        });
+        slideObj.addShape('rect', { x: 10.22, y: 3.84, w: 0.07, h: 2.35, fill: { color: theme.accentSecondary }, line: { type: 'none' } });
+        slideObj.addShape(boxSpec.shape, {
+          x: 10.52, y: 4.30, w: 1.40, h: 0.12, ...boxSpec.extra,
           fill: { color: theme.accentSecondary }, line: { type: 'none' }
+        });
+        slideObj.addShape(boxSpec.shape, {
+          x: 10.52, y: 4.66, w: 1.78, h: 0.10, ...boxSpec.extra,
+          fill: { color: cp.border }, line: { type: 'none' }
+        });
+        slideObj.addShape(boxSpec.shape, {
+          x: 10.52, y: 4.94, w: 1.15, h: 0.10, ...boxSpec.extra,
+          fill: { color: cp.border }, line: { type: 'none' }
         });
       }
 
       const isExecCover = coverStyle === 'executive';
       const contentX = isExecCover ? 0.88 : 1.15;
-      const contentW = isExecCover ? 8.35 : 8.6;
+      const contentW = isExecCover ? 8.35 : 8.2;
       if (slide.kicker) {
         if (isExecCover) {
           slideObj.addShape('rect', {
             x: contentX, y: 1.44, w: 0.28, h: 0.045,
             fill: { color: cp.accent }, line: { type: 'none' }
           });
-          slideObj.addText(slide.kicker, {
+          slideObj.addText(formatKickerText(slide.kicker), {
             x: contentX + 0.40, y: 1.32, w: contentW - 0.40, h: 0.28,
             fontFace: cjk, fontSize: 11, bold: true, color: coverIsDark ? cp.body : cp.muted, margin: 0, valign: 'middle'
           });
         } else {
-          slideObj.addText(slide.kicker.toUpperCase(), {
+          slideObj.addText(formatKickerText(slide.kicker), {
             x: contentX, y: 1.56, w: contentW, h: 0.36,
-            fontFace: latin, fontSize: 12, bold: true, color: cp.accent, margin: 0
+            fontFace: cjk, fontSize: 12, bold: true, color: cp.accent, margin: 0
           });
         }
       }
@@ -1683,6 +1797,75 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
           });
           tagX += tagW + 0.14;
           if (tagX > 9.1) break;
+        }
+      }
+      break;
+    }
+
+    case 'section': {
+      const cp = coverPaletteOf(theme);
+      const coverIsDark = isDarkColor(cp.bg);
+      const railFill = mixHex(cp.surface, cp.border, coverIsDark ? 0.30 : 0.32);
+      const softBg = mixHex(cp.bg, cp.accent, coverIsDark ? 0.16 : 0.05);
+      slideObj.addShape('rect', {
+        x: 0, y: 0, w: SLIDE_WIDTH_IN, h: SLIDE_HEIGHT_IN,
+        fill: { color: softBg }, line: { type: 'none' }
+      });
+      slideObj.addShape('rect', {
+        x: 0, y: 0, w: 3.15, h: SLIDE_HEIGHT_IN,
+        fill: { color: cp.surface }, line: { type: 'none' }
+      });
+      slideObj.addShape('rect', {
+        x: 3.15, y: 0, w: 0.018, h: SLIDE_HEIGHT_IN,
+        fill: { color: cp.border }, line: { type: 'none' }
+      });
+      slideObj.addShape('rect', {
+        x: 0, y: 2.15, w: 0.10, h: 2.80,
+        fill: { color: cp.accent }, line: { type: 'none' }
+      });
+      if (slide.number) {
+        slideObj.addText(slide.number, {
+          x: 0.45, y: 2.15, w: 2.30, h: 1.60,
+          fontFace: latin, fontSize: 72, bold: true, color: cp.accent, align: 'center', valign: 'middle', margin: 0
+        });
+      }
+      if (slide.kicker && slide.kicker !== slide.number) {
+        slideObj.addText(formatKickerText(slide.kicker), {
+          x: 0.45, y: 3.85, w: 2.30, h: 0.42,
+          fontFace: cjk, fontSize: 11.5, bold: true, color: cp.muted, align: 'center', valign: 'top', margin: 0
+        });
+      }
+      slideObj.addShape('rect', {
+        x: 3.88, y: 2.10, w: 0.78, h: 0.055,
+        fill: { color: cp.accent }, line: { type: 'none' }
+      });
+      slideObj.addText(slide.title, {
+        x: 3.88, y: 2.32, w: 8.50, h: 1.15,
+        fontFace: cjk, fontSize: 33, bold: true, color: cp.title, margin: 0, valign: 'top'
+      });
+      if (slide.subtitle) {
+        slideObj.addText(slide.subtitle, {
+          x: 3.88, y: 3.55, w: 8.30, h: 0.85,
+          fontFace: cjk, fontSize: 15.5, color: cp.body, margin: 0, valign: 'top'
+        });
+      }
+      const chips = slide.tags?.length ? slide.tags : slide.bullets;
+      if (chips?.length) {
+        const chipSpec = cardShapeSpec(style, 0.10);
+        let chipX = 3.88;
+        const chipY = 4.78;
+        for (const chip of chips.slice(0, 4)) {
+          const chipW = Math.min(2.65, Math.max(1.35, visualUnits(chip) * 0.15 + 0.48));
+          if (chipX + chipW > 12.6) break;
+          slideObj.addShape(chipSpec.shape, {
+            x: chipX, y: chipY, w: chipW, h: 0.44, ...chipSpec.extra,
+            fill: { color: railFill }, line: { color: cp.border, width: 0.75 }
+          });
+          slideObj.addText(chip, {
+            x: chipX + 0.10, y: chipY, w: chipW - 0.20, h: 0.44,
+            fontFace: cjk, fontSize: 11, bold: true, color: cp.title, align: 'center', valign: 'middle', margin: 0
+          });
+          chipX += chipW + 0.18;
         }
       }
       break;
@@ -1742,27 +1925,41 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
       const gap = 0.26;
       const cardW = (11.88 - gap * (count - 1)) / count;
       const availH = contentBottomY - cursorY;
-      const cardH = slide.bullets.length ? Math.min(2.25, availH * 0.52) : Math.min(2.95, availH);
+      const cardH = slide.bullets.length ? Math.min(2.25, availH * 0.52) : Math.min(2.68, availH * 0.78);
+      const cardY = slide.bullets.length ? cursorY : cursorY + Math.max(0.08, (availH - cardH) * 0.30);
       slide.metrics.forEach((metric, idx) => {
         const x = 0.72 + idx * (cardW + gap);
-        panel({ x, y: cursorY, w: cardW, h: cardH, accentTop: true, ...(metric.emphasis ? { accentColor: theme.accent } : {}) });
+        const tone = metric.tone ? resolveDiagramTone(metric.tone, theme, idx) : null;
+        const accentCol = metric.emphasis ? theme.accent : (tone ? tone.stroke : undefined);
+        panel({ x, y: cardY, w: cardW, h: cardH, accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) });
+        if (metric.badge) {
+          const pillW = Math.min(cardW - 0.44, Math.max(0.76, visualUnits(metric.badge) * 0.12 + 0.28));
+          slideObj.addShape('roundRect', {
+            x: x + cardW - 0.22 - pillW, y: cardY + 0.22, w: pillW, h: 0.28, rectRadius: 0.14,
+            fill: { color: tone ? tone.fill : theme.accentSoft }, line: { type: 'none' }
+          });
+          slideObj.addText(metric.badge, {
+            x: x + cardW - 0.22 - pillW, y: cardY + 0.22, w: pillW, h: 0.28,
+            fontFace: cjk, fontSize: 8.5, bold: true, color: tone ? tone.badge : theme.accent, align: 'center', valign: 'middle', margin: 0
+          });
+        }
         slideObj.addText(metric.value, {
-          x: x + 0.22, y: cursorY + 0.24, w: cardW - 0.44, h: 0.74,
-          fontFace: latin, fontSize: 28, bold: true, color: theme.accent, margin: 0, valign: 'middle'
+          x: x + 0.22, y: cardY + 0.22, w: cardW - 0.44, h: 0.74,
+          fontFace: latin, fontSize: 28, bold: true, color: accentCol || theme.accent, margin: 0, valign: 'middle'
         });
         slideObj.addText(metric.label, {
-          x: x + 0.22, y: cursorY + 1.04, w: cardW - 0.44, h: 0.38,
-          fontFace: cjk, fontSize: pt(14), bold: true, color: theme.title, margin: 0
+          x: x + 0.22, y: cardY + 1.00, w: cardW - 0.44, h: 0.44,
+          fontFace: cjk, fontSize: pt(13.5), bold: true, color: theme.title, margin: 0, valign: 'top'
         });
         if (metric.detail) {
           slideObj.addText(metric.detail, {
-            x: x + 0.22, y: cursorY + 1.46, w: cardW - 0.44, h: Math.max(0.4, cardH - 1.62),
+            x: x + 0.22, y: cardY + 1.48, w: cardW - 0.44, h: Math.max(0.4, cardH - 1.62),
             fontFace: cjk, fontSize: pt(11.5), color: theme.muted, margin: 0, valign: 'top'
           });
         }
       });
       if (slide.bullets.length) {
-        const bulletY = cursorY + cardH + 0.28;
+        const bulletY = cardY + cardH + 0.28;
         const bulletH = Math.max(0.8, contentBottomY - 0.04 - bulletY);
         panel({ x: 0.72, y: bulletY, w: 11.88, h: bulletH, fill: theme.surfaceAlt });
         slideObj.addText(bulletRuns(slide.bullets, theme.body, pt(13.5), theme), {
@@ -1777,33 +1974,140 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
       const gap = 0.36;
       [slide.left, slide.right].forEach((col, idx) => {
         const x = 0.72 + idx * (colW + gap);
-        panel({ x, y: topY, w: colW, h: contentH, accentTop: true, ...(col.emphasis ? { accentColor: theme.accent } : {}) });
+        const colTone = col.tone ? resolveDiagramTone(col.tone, theme, idx) : null;
+        const accentCol = col.emphasis ? theme.accent : (colTone ? colTone.stroke : undefined);
+        panel({ x, y: topY, w: colW, h: contentH, accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) });
         let innerY = topY + 0.24;
         if (col.badge) {
-          slideObj.addText(col.badge.toUpperCase(), {
+          slideObj.addText(formatKickerText(col.badge), {
             x: x + 0.28, y: innerY, w: colW - 0.56, h: 0.26,
-            fontFace: latin, fontSize: 9.5, bold: true, color: idx === 0 ? theme.accent : theme.accentSecondary, margin: 0
+            fontFace: cjk, fontSize: 9.5, bold: true, color: accentCol || (idx === 0 ? theme.accent : theme.accentSecondary), margin: 0
           });
           innerY += 0.28;
         }
         if (col.heading) {
-          slideObj.addText(col.heading, {
-            x: x + 0.28, y: innerY, w: colW - 0.56, h: 0.42,
-            fontFace: cjk, fontSize: pt(17), bold: true, color: theme.title, margin: 0
-          });
-          innerY += 0.54;
+          const glyph = iconGlyphOf(col.icon, '');
+          if (glyph) {
+            const badgeFill = colTone ? colTone.fill : theme.accentSoft;
+            const badgeColor = colTone ? colTone.stroke : (accentCol || theme.accent);
+            addCircleBadge(slideObj, {
+              x: x + 0.28, y: innerY + 0.04, size: 0.34, glyph,
+              fill: badgeFill, stroke: badgeColor, textColor: badgeColor, fontFace: latin, fontSize: 11
+            });
+            slideObj.addText(col.heading, {
+              x: x + 0.72, y: innerY, w: colW - 1.00, h: 0.42,
+              fontFace: cjk, fontSize: pt(17), bold: true, color: theme.title, valign: 'middle', margin: 0
+            });
+          } else {
+            slideObj.addText(col.heading, {
+              x: x + 0.28, y: innerY, w: colW - 0.56, h: 0.42,
+              fontFace: cjk, fontSize: pt(17), bold: true, color: theme.title, margin: 0
+            });
+          }
+          innerY += 0.56;
         }
         const remainingH = topY + contentH - innerY - 0.22;
         if (col.bullets.length) {
-          slideObj.addText(bulletRuns(col.bullets, theme.body, pt(14), theme), {
+          slideObj.addText(bulletRuns(col.bullets, theme.body, pt(14), theme, 9), {
             x: x + 0.28, y: innerY, w: colW - 0.56, h: remainingH, valign: 'top', margin: 0
           });
         } else if (col.body) {
-          slideObj.addText(col.body, {
-            x: x + 0.28, y: innerY, w: colW - 0.56, h: remainingH,
-            fontFace: cjk, fontSize: pt(14), color: theme.body, valign: 'top', margin: 0
+          slideObj.addText(richRunsFor(col.body, { color: theme.body, boldColor: theme.title, fontSize: pt(14), theme }), {
+            x: x + 0.28, y: innerY, w: colW - 0.56, h: remainingH, valign: 'top', margin: 0
           });
         }
+      });
+      break;
+    }
+
+    case 'comparison': {
+      const leftTone = resolveDiagramTone(slide.leftTone, theme, 0);
+      const rightTone = resolveDiagramTone(slide.rightTone, theme, 1);
+      const hasTopic = slide.pairs.some((p) => Boolean(p.topic));
+      const topicW = hasTopic ? 1.56 : 0;
+      const topicGap = hasTopic ? 0.16 : 0;
+      const halfW = (11.88 - topicW - topicGap - 0.24) / 2;
+      const leftX = 0.72 + topicW + topicGap;
+      const rightX = leftX + halfW + 0.24;
+      const headerH = 0.48;
+      const headerSpec = cardShapeSpec(style, 0.06);
+
+      // Column headers with tinted badges
+      if (hasTopic) {
+        slideObj.addShape(headerSpec.shape, {
+          x: 0.72, y: topY, w: topicW, h: headerH, ...headerSpec.extra,
+          fill: { color: theme.surfaceAlt }, line: { color: theme.border, width: 0.75 }
+        });
+        slideObj.addText('维度', {
+          x: 0.72, y: topY, w: topicW, h: headerH,
+          fontFace: cjk, fontSize: pt(12), bold: true, color: theme.muted, align: 'center', valign: 'middle', margin: 0
+        });
+      }
+      [
+        { x: leftX, title: slide.leftHeading, tone: leftTone, mark: slide.leftMark },
+        { x: rightX, title: slide.rightHeading, tone: rightTone, mark: slide.rightMark }
+      ].forEach((hdr) => {
+        slideObj.addShape(headerSpec.shape, {
+          x: hdr.x, y: topY, w: halfW, h: headerH, ...headerSpec.extra,
+          fill: { color: hdr.tone.fill }, line: { color: hdr.tone.stroke, width: 1 }
+        });
+        addCircleBadge(slideObj, {
+          x: hdr.x + 0.14, y: topY + 0.09, size: 0.30, glyph: hdr.mark,
+          fill: hdr.tone.stroke, textColor: onColorFor(hdr.tone.stroke), fontFace: latin, fontSize: 10.5
+        });
+        slideObj.addText(hdr.title, {
+          x: hdr.x + 0.54, y: topY, w: halfW - 0.68, h: headerH,
+          fontFace: cjk, fontSize: pt(14.5), bold: true, color: theme.title, valign: 'middle', margin: 0
+        });
+      });
+
+      const rowsTopY = topY + headerH + 0.16;
+      const rowGap = slide.pairs.length >= 5 ? 0.12 : 0.16;
+      const availRowsH = contentBottomY - rowsTopY;
+      const rowH = Math.min(1.18, (availRowsH - rowGap * (slide.pairs.length - 1)) / slide.pairs.length);
+      const totalRowsH = rowH * slide.pairs.length + rowGap * (slide.pairs.length - 1);
+      const startY = rowsTopY + Math.max(0, (availRowsH - totalRowsH) * 0.22);
+      const rowSpec = cardShapeSpec(style, 0.06);
+
+      slide.pairs.forEach((pair, idx) => {
+        const y = startY + idx * (rowH + rowGap);
+        if (hasTopic) {
+          slideObj.addShape(rowSpec.shape, {
+            x: 0.72, y, w: topicW, h: rowH, ...rowSpec.extra,
+            fill: { color: theme.surfaceAlt }, line: { color: theme.border, width: 0.75 }
+          });
+          slideObj.addText(pair.topic || `0${idx + 1}`, {
+            x: 0.80, y, w: topicW - 0.16, h: rowH,
+            fontFace: cjk, fontSize: pt(12.5), bold: true, color: theme.title, align: 'center', valign: 'middle', margin: 0
+          });
+        }
+        [
+          { x: leftX, text: pair.left, detail: pair.leftDetail, tone: leftTone, mark: slide.leftMark },
+          { x: rightX, text: pair.right, detail: pair.rightDetail, tone: rightTone, mark: slide.rightMark }
+        ].forEach((cell) => {
+          slideObj.addShape(rowSpec.shape, {
+            x: cell.x, y, w: halfW, h: rowH, ...rowSpec.extra,
+            fill: { color: theme.surface }, line: { color: theme.border, width: 0.75 }
+          });
+          slideObj.addShape('rect', {
+            x: cell.x, y: y + 0.08, w: 0.055, h: rowH - 0.16,
+            fill: { color: cell.tone.stroke }, line: { type: 'none' }
+          });
+          addCircleBadge(slideObj, {
+            x: cell.x + 0.18, y: y + (rowH - 0.28) / 2, size: 0.28, glyph: cell.mark,
+            fill: cell.tone.fill, stroke: cell.tone.stroke, textColor: cell.tone.stroke, fontFace: latin, fontSize: 9.5
+          });
+          const textRuns = cell.detail
+            ? [
+              ...richRunsFor(cell.text, { color: theme.title, boldColor: theme.title, fontSize: pt(13), theme, breakLine: true, paraSpaceAfter: 2 }).map((r) => ({ ...r, options: { ...r.options, bold: true } })),
+              ...richRunsFor(cell.detail, { color: theme.muted, boldColor: theme.body, fontSize: pt(11), theme })
+            ]
+            : richRunsFor(cell.text, { color: theme.body, boldColor: theme.title, fontSize: pt(13), theme });
+          slideObj.addText(textRuns, {
+            x: cell.x + 0.56, y: y + 0.06, w: halfW - 0.70, h: rowH - 0.12,
+            valign: 'middle', margin: 0
+          });
+        });
       });
       break;
     }
@@ -1813,7 +2117,7 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
       const cols = isGrid2x2 ? 2 : slide.cards.length;
       const rows = isGrid2x2 ? 2 : 1;
       const gapX = 0.30;
-      const gapY = 0.28;
+      const gapY = 0.26;
       const cardW = (11.88 - gapX * (cols - 1)) / cols;
       const cardH = (contentH - gapY * (rows - 1)) / rows;
       slide.cards.forEach((card, idx) => {
@@ -1821,33 +2125,112 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
         const row = Math.floor(idx / cols);
         const x = 0.72 + col * (cardW + gapX);
         const y = topY + row * (cardH + gapY);
-        panel({ x, y, w: cardW, h: cardH, accentTop: true, ...(card.emphasis ? { accentColor: theme.accent } : {}) });
-        let innerY = y + 0.22;
-        if (card.badge) {
-          slideObj.addText(card.badge.toUpperCase(), {
-            x: x + 0.24, y: innerY, w: cardW - 0.48, h: 0.24,
-            fontFace: latin, fontSize: 9.5, bold: true, color: theme.accent, margin: 0
+        const cardTone = card.tone ? resolveDiagramTone(card.tone, theme, idx) : null;
+        const accentCol = card.emphasis ? theme.accent : (cardTone ? cardTone.stroke : undefined);
+        panel({ x, y, w: cardW, h: cardH, accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) });
+        let innerY = y + 0.20;
+        const glyph = iconGlyphOf(card.icon, '');
+        if (card.badge || glyph) {
+          const pillText = glyph ? `${glyph}${card.badge ? ` ${card.badge}` : ''}` : formatKickerText(card.badge);
+          const pillW = Math.min(cardW - 0.48, Math.max(0.64, visualUnits(pillText) * 0.13 + 0.30));
+          const pillFill = cardTone ? cardTone.fill : theme.accentSoft;
+          const pillColor = cardTone ? cardTone.badge : (accentCol || theme.accent);
+          slideObj.addShape('roundRect', {
+            x: x + 0.24, y: innerY, w: pillW, h: 0.28, rectRadius: 0.14,
+            fill: { color: pillFill }, line: { type: 'none' }
           });
-          innerY += 0.26;
+          slideObj.addText(pillText, {
+            x: x + 0.24, y: innerY, w: pillW, h: 0.28,
+            fontFace: cjk, fontSize: 9, bold: true, color: pillColor, align: 'center', valign: 'middle', margin: 0
+          });
+          innerY += 0.36;
         }
         if (card.title) {
           slideObj.addText(card.title, {
-            x: x + 0.24, y: innerY, w: cardW - 0.48, h: 0.40,
+            x: x + 0.24, y: innerY, w: cardW - 0.48, h: 0.38,
             fontFace: cjk, fontSize: pt(15.5), bold: true, color: theme.title, margin: 0
           });
-          innerY += 0.46;
+          innerY += 0.42;
         }
-        const remH = y + cardH - innerY - 0.18;
+        const tagReserve = card.tag ? 0.40 : 0;
+        const remH = Math.max(0.5, y + cardH - innerY - 0.16 - tagReserve);
         if (card.bullets.length) {
           const allRuns = [
-            ...(card.body ? [{ text: card.body, options: { color: theme.body, fontFace: cjk, fontSize: pt(12.5), breakLine: true, paraSpaceAfter: 6 } }] : []),
+            ...(card.body ? richRunsFor(card.body, { color: theme.body, boldColor: theme.title, fontSize: pt(12.5), theme, breakLine: true, paraSpaceAfter: 6 }) : []),
             ...bulletRuns(card.bullets, theme.body, pt(12.5), theme)
           ];
           slideObj.addText(allRuns, { x: x + 0.24, y: innerY, w: cardW - 0.48, h: remH, valign: 'top', margin: 0 });
         } else if (card.body) {
-          slideObj.addText(card.body, {
-            x: x + 0.24, y: innerY, w: cardW - 0.48, h: remH,
-            fontFace: cjk, fontSize: pt(13), color: theme.body, valign: 'top', margin: 0
+          slideObj.addText(richRunsFor(card.body, { color: theme.body, boldColor: theme.title, fontSize: pt(13), theme }), {
+            x: x + 0.24, y: innerY, w: cardW - 0.48, h: remH, valign: 'top', margin: 0
+          });
+        }
+        if (card.tag) {
+          const tagY = y + cardH - 0.42;
+          const tagW = Math.min(cardW - 0.48, Math.max(1.1, visualUnits(card.tag) * 0.12 + 0.32));
+          slideObj.addShape('roundRect', {
+            x: x + 0.24, y: tagY, w: tagW, h: 0.28, rectRadius: 0.14,
+            fill: { color: theme.surfaceAlt }, line: { color: theme.border, width: 0.5 }
+          });
+          slideObj.addText(card.tag, {
+            x: x + 0.30, y: tagY, w: tagW - 0.12, h: 0.28,
+            fontFace: cjk, fontSize: 8.5, bold: true, color: theme.muted, align: 'center', valign: 'middle', margin: 0
+          });
+        }
+      });
+      break;
+    }
+
+    case 'qa-grid': {
+      const count = slide.items.length;
+      const cols = count >= 5 ? 3 : 2;
+      const rows = Math.ceil(count / cols);
+      const gapX = 0.26;
+      const gapY = 0.24;
+      const cardW = (11.88 - gapX * (cols - 1)) / cols;
+      const cardH = Math.min(2.45, (contentH - gapY * (rows - 1)) / rows);
+      const totalGridH = cardH * rows + gapY * (rows - 1);
+      const gridTopY = topY + Math.max(0, (contentH - totalGridH) * 0.25);
+      const headH = 0.62;
+
+      slide.items.forEach((item, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        const x = 0.72 + col * (cardW + gapX);
+        const y = gridTopY + row * (cardH + gapY);
+        const tone = resolveDiagramTone(item.tone || 'accent', theme, idx);
+        panel({ x, y, w: cardW, h: cardH });
+        slideObj.addShape('rect', {
+          x: x + 0.015, y: y + 0.015, w: cardW - 0.03, h: headH,
+          fill: { color: theme.surfaceAlt }, line: { type: 'none' }
+        });
+        slideObj.addShape('rect', {
+          x: x + 0.015, y: y + headH, w: cardW - 0.03, h: 0.012,
+          fill: { color: theme.border }, line: { type: 'none' }
+        });
+        const badgeW = 0.46;
+        slideObj.addShape('roundRect', {
+          x: x + 0.16, y: y + 0.17, w: badgeW, h: 0.28, rectRadius: 0.14,
+          fill: { color: tone.stroke }, line: { type: 'none' }
+        });
+        slideObj.addText(item.badge, {
+          x: x + 0.16, y: y + 0.17, w: badgeW, h: 0.28,
+          fontFace: latin, fontSize: 9, bold: true, color: onColorFor(tone.stroke), align: 'center', valign: 'middle', margin: 0
+        });
+        slideObj.addText(item.question, {
+          x: x + 0.72, y: y + 0.06, w: cardW - 0.88, h: headH - 0.10,
+          fontFace: cjk, fontSize: pt(cols === 3 ? 12.5 : 13.5), bold: true, color: theme.title, valign: 'middle', margin: 0
+        });
+        const tagH = item.tag ? 0.36 : 0;
+        slideObj.addText(richRunsFor(item.answer, { color: theme.body, boldColor: theme.title, fontSize: pt(cols === 3 ? 11.5 : 12.5), theme }), {
+          x: x + 0.18, y: y + headH + 0.12, w: cardW - 0.36, h: Math.max(0.45, cardH - headH - 0.22 - tagH),
+          valign: 'top', margin: 0
+        });
+        if (item.tag) {
+          const tagY = y + cardH - 0.36;
+          slideObj.addText(item.tag, {
+            x: x + 0.18, y: tagY, w: cardW - 0.36, h: 0.24,
+            fontFace: latin, fontSize: 8.5, bold: true, color: tone.badge, valign: 'middle', margin: 0
           });
         }
       });
@@ -2117,9 +2500,23 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
     case 'summary': {
       const hasHighlight = Boolean(slide.highlight);
       const leftW = hasHighlight ? 7.65 : 11.88;
-      panel({ x: 0.72, y: topY, w: leftW, h: contentH, accentLeft: true });
-      slideObj.addText(bulletRuns(slide.takeaways, theme.title, pt(15.5), theme), {
-        x: 1.02, y: topY + 0.28, w: leftW - 0.56, h: contentH - 0.52, valign: 'top', margin: 0
+      const itemGap = 0.16;
+      const itemH = Math.min(1.12, (contentH - itemGap * (slide.takeaways.length - 1)) / slide.takeaways.length);
+      const totalItemsH = itemH * slide.takeaways.length + itemGap * (slide.takeaways.length - 1);
+      const startY = topY + Math.max(0, (contentH - totalItemsH) * 0.18);
+      slide.takeaways.forEach((item, idx) => {
+        const y = startY + idx * (itemH + itemGap);
+        panel({ x: 0.72, y, w: leftW, h: itemH, accentLeft: idx === 0 });
+        addCircleBadge(slideObj, {
+          x: 0.96, y: y + (itemH - 0.36) / 2, size: 0.36, glyph: String(idx + 1).padStart(2, '0'),
+          fill: idx === 0 ? theme.accent : theme.accentSoft,
+          stroke: idx === 0 ? undefined : theme.border,
+          textColor: idx === 0 ? onColorFor(theme.accent) : theme.accent,
+          fontFace: latin, fontSize: 10
+        });
+        slideObj.addText(richRunsFor(item, { color: theme.body, boldColor: theme.title, fontSize: pt(14.5), theme }), {
+          x: 1.48, y: y + 0.08, w: leftW - 0.96, h: itemH - 0.16, valign: 'middle', margin: 0
+        });
       });
       if (hasHighlight) {
         const rightX = 0.72 + leftW + 0.35;
@@ -2130,18 +2527,15 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
           fontFace: cjk, fontSize: pt(16), bold: true, color: theme.accent, margin: 0
         });
         const hlRuns = [
-          ...(slide.highlight.body ? [{
-            text: slide.highlight.body,
-            options: {
-              color: theme.title,
-              fontFace: cjk,
-              fontSize: pt(13.5),
-              bold: Boolean(slide.highlight.bullets?.length),
-              breakLine: Boolean(slide.highlight.bullets?.length),
-              paraSpaceAfter: 10
-            }
-          }] : []),
-          ...(slide.highlight.bullets?.length ? bulletRuns(slide.highlight.bullets, theme.body, pt(13), theme) : [])
+          ...(slide.highlight.body ? richRunsFor(slide.highlight.body, {
+            color: theme.title,
+            boldColor: theme.title,
+            fontSize: pt(14),
+            theme,
+            breakLine: Boolean(slide.highlight.bullets?.length),
+            paraSpaceAfter: 12
+          }).map((r) => ({ ...r, options: { ...r.options, bold: r.options.bold || Boolean(slide.highlight.bullets?.length) } })) : []),
+          ...(slide.highlight.bullets?.length ? bulletRuns(slide.highlight.bullets, theme.body, pt(13), theme, 9) : [])
         ];
         if (hlRuns.length > 0) {
           slideObj.addText(hlRuns, {
@@ -2314,6 +2708,13 @@ const renderSlideHtml = (slide, deck) => {
       </div>`);
     } else if (coverStyle === 'band') {
       parts.push(`<div class="cover-decor-band" style="background:${hexCss(cp.surface)};border-left:20px solid ${hexCss(cp.accent)};"></div>`);
+    } else if (coverStyle !== 'minimal') {
+      const layerFill = mixHex(cp.surface, cp.accent, coverIsDark ? 0.14 : 0.08);
+      const softLayer = mixHex(cp.surface, cp.border, coverIsDark ? 0.25 : 0.35);
+      parts.push(`<div style="position:absolute;left:${inToPx(9.75)}px;top:${inToPx(0.72)}px;width:${inToPx(3.15)}px;height:${inToPx(6.05)}px;background:${hexCss(layerFill)};border:1px solid ${hexCss(cp.border)};border-radius:var(--radius);">
+        <div style="position:absolute;left:44px;top:54px;width:228px;height:211px;background:${hexCss(cp.surface)};border:1px solid ${hexCss(cp.border)};border-top:5px solid ${hexCss(cp.accent)};border-radius:var(--radius);"></div>
+        <div style="position:absolute;left:44px;top:300px;width:228px;height:226px;background:${hexCss(softLayer)};border:1px solid ${hexCss(cp.border)};border-left:6px solid ${hexCss(theme.accentSecondary)};border-radius:var(--radius);"></div>
+      </div>`);
     }
     const tagsHtml = slide.tags?.length
       ? `<div class="cover-tags">${slide.tags.slice(0, 4).map((tag) => {
@@ -2323,16 +2724,39 @@ const renderSlideHtml = (slide, deck) => {
         return `<span class="cover-tag" style="background:${tBg};border:1px solid ${tBorder};color:${tColor};">${escapeHtml(tag)}</span>`;
       }).join('')}</div>`
       : '';
-    parts.push(box('cover-main', isExecCover ? 0.88 : 1.15, isExecCover ? 1.32 : 1.52, isExecCover ? 8.35 : 8.6, isExecCover ? 5.2 : 4.9, 'border:none;background:transparent;padding:0;', `
+    parts.push(box('cover-main', isExecCover ? 0.88 : 1.15, isExecCover ? 1.32 : 1.52, isExecCover ? 8.35 : 8.2, isExecCover ? 5.2 : 4.9, 'border:none;background:transparent;padding:0;', `
       ${slide.kicker ? (isExecCover
-        ? `<div class="cover-exec-kicker" style="color:${hexCss(coverIsDark ? cp.body : cp.muted)};"><span class="cover-exec-kicker-bar" style="background:${hexCss(cp.accent)};"></span>${escapeHtml(slide.kicker)}</div>`
-        : `<div class="kicker" style="color:${hexCss(cp.accent)};">${escapeHtml(slide.kicker)}</div>`) : ''}
+        ? `<div class="cover-exec-kicker" style="color:${hexCss(coverIsDark ? cp.body : cp.muted)};"><span class="cover-exec-kicker-bar" style="background:${hexCss(cp.accent)};"></span>${escapeHtml(formatKickerText(slide.kicker))}</div>`
+        : `<div class="kicker" style="color:${hexCss(cp.accent)};">${escapeHtml(formatKickerText(slide.kicker))}</div>`) : ''}
       <h1 class="cover-title" style="color:${hexCss(cp.title)};">${escapeHtml(slide.title)}</h1>
       ${isExecCover ? `<div class="cover-red-rule" style="background:${hexCss(cp.accent)};"></div>` : ''}
       ${slide.subtitle ? `<p class="cover-sub" style="color:${hexCss(cp.body)};">${escapeHtml(slide.subtitle)}</p>` : ''}
       ${isExecCover ? `<div class="cover-bottom-rule" style="background:${hexCss(cp.border)};"></div>` : ''}
       ${[slide.author, slide.date].filter(Boolean).length ? `<div class="cover-meta" style="color:${hexCss(cp.muted)};">${escapeHtml([slide.author, slide.date].filter(Boolean).join(' · '))}</div>` : ''}
       ${tagsHtml}
+    `));
+  } else if (slide.layout === 'section') {
+    const cp = coverPaletteOf(theme);
+    const coverIsDark = isDarkColor(cp.bg);
+    const softBg = mixHex(cp.bg, cp.accent, coverIsDark ? 0.16 : 0.05);
+    const railFill = mixHex(cp.surface, cp.border, coverIsDark ? 0.30 : 0.32);
+    slideInlineStyle = `background:${hexCss(softBg)};color:${hexCss(cp.body)};border-top:${coverStyle === 'minimal' || coverStyle === 'executive' ? 'none' : `7px solid ${hexCss(cp.accent)}`};`;
+    parts.push(`<div style="position:absolute;left:0;top:0;width:${inToPx(3.15)}px;height:100%;background:${hexCss(cp.surface)};border-right:1.5px solid ${hexCss(cp.border)};">
+      <div style="position:absolute;left:0;top:${inToPx(2.15)}px;width:10px;height:${inToPx(2.80)}px;background:${hexCss(cp.accent)};"></div>
+    </div>`);
+    parts.push(box('section-num', 0.45, 2.15, 2.30, 2.25, 'border:none;background:transparent;padding:0;text-align:center;', `
+      ${slide.number ? `<div style="font-size:88px;font-weight:700;line-height:1.1;color:${hexCss(cp.accent)};">${escapeHtml(slide.number)}</div>` : ''}
+      ${slide.kicker && slide.kicker !== slide.number ? `<div style="font-size:14px;font-weight:700;color:${hexCss(cp.muted)};margin-top:8px;">${escapeHtml(formatKickerText(slide.kicker))}</div>` : ''}
+    `));
+    const chips = slide.tags?.length ? slide.tags : slide.bullets;
+    const chipsHtml = chips?.length
+      ? `<div class="cover-tags" style="margin-top:26px;">${chips.slice(0, 4).map((c) => `<span class="cover-tag" style="background:${hexCss(railFill)};border:1px solid ${hexCss(cp.border)};color:${hexCss(cp.title)};">${escapeHtml(c)}</span>`).join('')}</div>`
+      : '';
+    parts.push(box('section-main', 3.88, 2.10, 8.50, 3.60, 'border:none;background:transparent;padding:0;', `
+      <div style="width:74px;height:5px;background:${hexCss(cp.accent)};margin-bottom:18px;"></div>
+      <h1 class="cover-title" style="font-size:42px;color:${hexCss(cp.title)};">${escapeHtml(slide.title)}</h1>
+      ${slide.subtitle ? `<p class="cover-sub" style="margin-top:14px;color:${hexCss(cp.body)};">${escapeHtml(slide.subtitle)}</p>` : ''}
+      ${chipsHtml}
     `));
   } else {
     if (headerStyle === 'band') {
@@ -2384,45 +2808,127 @@ const renderSlideHtml = (slide, deck) => {
     } else if (slide.layout === 'metrics') {
       let yIn = topIn;
       if (slide.lead) {
-        parts.push(box('metrics-lead', 0.72, yIn, 11.88, 0.52, 'border:none;background:transparent;padding:0;', `<div class="body-md">${escapeHtml(slide.lead)}</div>`));
+        parts.push(box('metrics-lead', 0.72, yIn, 11.88, 0.52, 'border:none;background:transparent;padding:0;', `<div class="body-md">${renderRichInlineHtml(slide.lead)}</div>`));
         yIn += 0.64;
       }
       const gap = 0.26;
       const cardW = (11.88 - gap * (slide.metrics.length - 1)) / slide.metrics.length;
       const availH = contentBottomIn - yIn;
-      const cardH = slide.bullets.length ? Math.min(2.25, availH * 0.52) : Math.min(2.95, availH);
+      const cardH = slide.bullets.length ? Math.min(2.25, availH * 0.52) : Math.min(2.68, availH * 0.78);
+      const cardY = slide.bullets.length ? yIn : yIn + Math.max(0.08, (availH - cardH) * 0.30);
       slide.metrics.forEach((m, idx) => {
-        parts.push(box(`metric-${idx + 1}`, 0.72 + idx * (cardW + gap), yIn, cardW, cardH, panelStyle('', { accentTop: true, ...(m.emphasis ? { accentColor: theme.accent } : {}) }), `
-          <div class="kpi-val">${escapeHtml(m.value)}</div>
+        const tone = m.tone ? resolveDiagramTone(m.tone, theme, idx) : null;
+        const accentCol = m.emphasis ? theme.accent : (tone ? tone.stroke : undefined);
+        parts.push(box(`metric-${idx + 1}`, 0.72 + idx * (cardW + gap), cardY, cardW, cardH, panelStyle('', { accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) }), `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <div class="kpi-val" style="margin-bottom:6px;${accentCol ? `color:${hexCss(accentCol)};` : ''}">${escapeHtml(m.value)}</div>
+            ${m.badge ? `<span class="mini-pill" style="background:${hexCss(tone ? tone.fill : theme.accentSoft)};color:${hexCss(tone ? tone.badge : theme.accent)};">${escapeHtml(m.badge)}</span>` : ''}
+          </div>
           <div class="card-title">${escapeHtml(m.label)}</div>
           ${m.detail ? `<div class="muted-sm">${escapeHtml(m.detail)}</div>` : ''}
         `));
       });
       if (slide.bullets.length) {
-        const bY = yIn + cardH + 0.28;
+        const bY = cardY + cardH + 0.28;
         parts.push(box('metrics-bullets', 0.72, bY, 11.88, Math.max(0.8, contentBottomIn - 0.04 - bY), 'background:var(--surface-alt);',
-          `<ul class="bullets sm">${slide.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>`));
+          `<ul class="bullets sm">${slide.bullets.map((b) => `<li>${renderRichInlineHtml(b)}</li>`).join('')}</ul>`));
       }
     } else if (slide.layout === 'two-column') {
       [slide.left, slide.right].forEach((col, idx) => {
-        parts.push(box(idx === 0 ? 'left-column' : 'right-column', 0.72 + idx * (5.76 + 0.36), topIn, 5.76, contentHIn, panelStyle('', { accentTop: true, ...(col.emphasis ? { accentColor: theme.accent } : {}) }), `
-          ${col.badge ? `<div class="kicker">${escapeHtml(col.badge)}</div>` : ''}
-          ${col.heading ? `<div class="col-heading">${escapeHtml(col.heading)}</div>` : ''}
-          ${col.bullets.length ? `<ul class="bullets">${col.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : `<p class="body-md">${escapeHtml(col.body)}</p>`}
+        const colTone = col.tone ? resolveDiagramTone(col.tone, theme, idx) : null;
+        const accentCol = col.emphasis ? theme.accent : (colTone ? colTone.stroke : undefined);
+        const glyph = iconGlyphOf(col.icon, '');
+        const headHtml = col.heading
+          ? (glyph
+            ? `<div class="col-heading" style="display:flex;align-items:center;gap:10px;"><span class="circle-badge" style="background:${hexCss(colTone ? colTone.fill : theme.accentSoft)};border-color:${hexCss(colTone ? colTone.stroke : (accentCol || theme.accent))};color:${hexCss(colTone ? colTone.stroke : (accentCol || theme.accent))};">${escapeHtml(glyph)}</span><span>${escapeHtml(col.heading)}</span></div>`
+            : `<div class="col-heading">${escapeHtml(col.heading)}</div>`)
+          : '';
+        parts.push(box(idx === 0 ? 'left-column' : 'right-column', 0.72 + idx * (5.76 + 0.36), topIn, 5.76, contentHIn, panelStyle('', { accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) }), `
+          ${col.badge ? `<div class="kicker" style="${accentCol ? `color:${hexCss(accentCol)};` : ''}">${escapeHtml(formatKickerText(col.badge))}</div>` : ''}
+          ${headHtml}
+          ${col.bullets.length ? `<ul class="bullets">${col.bullets.map((b) => `<li>${renderRichInlineHtml(b)}</li>`).join('')}</ul>` : `<p class="body-md">${renderRichInlineHtml(col.body)}</p>`}
         `));
+      });
+    } else if (slide.layout === 'comparison') {
+      const leftTone = resolveDiagramTone(slide.leftTone, theme, 0);
+      const rightTone = resolveDiagramTone(slide.rightTone, theme, 1);
+      const hasTopic = slide.pairs.some((p) => Boolean(p.topic));
+      const topicW = hasTopic ? 1.56 : 0;
+      const topicGap = hasTopic ? 0.16 : 0;
+      const halfW = (11.88 - topicW - topicGap - 0.24) / 2;
+      const leftX = 0.72 + topicW + topicGap;
+      const rightX = leftX + halfW + 0.24;
+      const headerH = 0.48;
+      if (hasTopic) {
+        parts.push(box('cmp-head-topic', 0.72, topIn, topicW, headerH, 'padding:0;background:var(--surface-alt);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;color:var(--muted);', '维度'));
+      }
+      parts.push(box('cmp-head-left', leftX, topIn, halfW, headerH, `padding:0 14px;background:${hexCss(leftTone.fill)};border-color:${hexCss(leftTone.stroke)};display:flex;align-items:center;gap:10px;`,
+        `<span class="circle-badge solid" style="background:${hexCss(leftTone.stroke)};color:${hexCss(onColorFor(leftTone.stroke))};">${escapeHtml(slide.leftMark)}</span><span style="font-size:17px;font-weight:700;color:var(--title);">${escapeHtml(slide.leftHeading)}</span>`));
+      parts.push(box('cmp-head-right', rightX, topIn, halfW, headerH, `padding:0 14px;background:${hexCss(rightTone.fill)};border-color:${hexCss(rightTone.stroke)};display:flex;align-items:center;gap:10px;`,
+        `<span class="circle-badge solid" style="background:${hexCss(rightTone.stroke)};color:${hexCss(onColorFor(rightTone.stroke))};">${escapeHtml(slide.rightMark)}</span><span style="font-size:17px;font-weight:700;color:var(--title);">${escapeHtml(slide.rightHeading)}</span>`));
+      const rowsTopY = topIn + headerH + 0.16;
+      const rowGap = slide.pairs.length >= 5 ? 0.12 : 0.16;
+      const availRowsH = contentBottomIn - rowsTopY;
+      const rowH = Math.min(1.18, (availRowsH - rowGap * (slide.pairs.length - 1)) / slide.pairs.length);
+      const totalRowsH = rowH * slide.pairs.length + rowGap * (slide.pairs.length - 1);
+      const startY = rowsTopY + Math.max(0, (availRowsH - totalRowsH) * 0.22);
+      slide.pairs.forEach((pair, idx) => {
+        const y = startY + idx * (rowH + rowGap);
+        if (hasTopic) {
+          parts.push(box(`cmp-topic-${idx + 1}`, 0.72, y, topicW, rowH, 'padding:6px 10px;background:var(--surface-alt);display:flex;align-items:center;justify-content:center;text-align:center;font-weight:700;font-size:15.5px;color:var(--title);', escapeHtml(pair.topic || `0${idx + 1}`)));
+        }
+        const renderCell = (name, x, text, detail, tone, mark) => {
+          const content = detail
+            ? `<div><div style="font-size:16px;font-weight:700;color:var(--title);line-height:1.3;">${renderRichInlineHtml(text)}</div><div class="muted-sm" style="margin-top:3px;">${renderRichInlineHtml(detail)}</div></div>`
+            : `<div style="font-size:16px;line-height:1.36;color:var(--body);">${renderRichInlineHtml(text)}</div>`;
+          parts.push(box(name, x, y, halfW, rowH, `padding:8px 14px 8px 16px;border-left:5px solid ${hexCss(tone.stroke)};display:flex;align-items:center;gap:12px;`,
+            `<span class="circle-badge sm" style="background:${hexCss(tone.fill)};border-color:${hexCss(tone.stroke)};color:${hexCss(tone.stroke)};">${escapeHtml(mark)}</span>${content}`));
+        };
+        renderCell(`cmp-left-${idx + 1}`, leftX, pair.left, pair.leftDetail, leftTone, slide.leftMark);
+        renderCell(`cmp-right-${idx + 1}`, rightX, pair.right, pair.rightDetail, rightTone, slide.rightMark);
       });
     } else if (slide.layout === 'cards') {
       const isGrid2x2 = slide.cards.length === 4;
       const cols = isGrid2x2 ? 2 : slide.cards.length;
       const rows = isGrid2x2 ? 2 : 1;
       const cardW = (11.88 - 0.30 * (cols - 1)) / cols;
-      const cardH = (contentHIn - 0.28 * (rows - 1)) / rows;
+      const cardH = (contentHIn - 0.26 * (rows - 1)) / rows;
       slide.cards.forEach((card, idx) => {
-        parts.push(box(`card-${idx + 1}`, 0.72 + (idx % cols) * (cardW + 0.30), topIn + Math.floor(idx / cols) * (cardH + 0.28), cardW, cardH, panelStyle('', { accentTop: true, ...(card.emphasis ? { accentColor: theme.accent } : {}) }), `
-          ${card.badge ? `<div class="kicker">${escapeHtml(card.badge)}</div>` : ''}
+        const cardTone = card.tone ? resolveDiagramTone(card.tone, theme, idx) : null;
+        const accentCol = card.emphasis ? theme.accent : (cardTone ? cardTone.stroke : undefined);
+        const glyph = iconGlyphOf(card.icon, '');
+        const pillText = glyph ? `${glyph}${card.badge ? ` ${card.badge}` : ''}` : formatKickerText(card.badge);
+        parts.push(box(`card-${idx + 1}`, 0.72 + (idx % cols) * (cardW + 0.30), topIn + Math.floor(idx / cols) * (cardH + 0.26), cardW, cardH, panelStyle('display:flex;flex-direction:column;', { accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) }), `
+          ${pillText ? `<div style="margin-bottom:8px;"><span class="mini-pill" style="background:${hexCss(cardTone ? cardTone.fill : theme.accentSoft)};color:${hexCss(cardTone ? cardTone.badge : (accentCol || theme.accent))};">${escapeHtml(pillText)}</span></div>` : ''}
           ${card.title ? `<div class="card-title">${escapeHtml(card.title)}</div>` : ''}
-          ${card.body ? `<p class="body-sm">${escapeHtml(card.body)}</p>` : ''}
-          ${card.bullets.length ? `<ul class="bullets sm">${card.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : ''}
+          ${card.body ? `<p class="body-sm">${renderRichInlineHtml(card.body)}</p>` : ''}
+          ${card.bullets.length ? `<ul class="bullets sm">${card.bullets.map((b) => `<li>${renderRichInlineHtml(b)}</li>`).join('')}</ul>` : ''}
+          ${card.tag ? `<div style="margin-top:auto;padding-top:6px;"><span class="tag-chip">${escapeHtml(card.tag)}</span></div>` : ''}
+        `));
+      });
+    } else if (slide.layout === 'qa-grid') {
+      const count = slide.items.length;
+      const cols = count >= 5 ? 3 : 2;
+      const rows = Math.ceil(count / cols);
+      const gapX = 0.26;
+      const gapY = 0.24;
+      const cardW = (11.88 - gapX * (cols - 1)) / cols;
+      const cardH = Math.min(2.45, (contentHIn - gapY * (rows - 1)) / rows);
+      const totalGridH = cardH * rows + gapY * (rows - 1);
+      const gridTopY = topIn + Math.max(0, (contentHIn - totalGridH) * 0.25);
+      slide.items.forEach((item, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        const tone = resolveDiagramTone(item.tone || 'accent', theme, idx);
+        parts.push(box(`qa-${idx + 1}`, 0.72 + col * (cardW + gapX), gridTopY + row * (cardH + gapY), cardW, cardH, 'padding:0;display:flex;flex-direction:column;', `
+          <div style="background:var(--surface-alt);border-bottom:1px solid var(--border);padding:10px 14px;display:flex;align-items:center;gap:10px;min-height:58px;">
+            <span class="mini-pill" style="background:${hexCss(tone.stroke)};color:${hexCss(onColorFor(tone.stroke))};flex:none;">${escapeHtml(item.badge)}</span>
+            <span style="font-size:${cols === 3 ? 15 : 16.5}px;font-weight:700;color:var(--title);line-height:1.28;">${escapeHtml(item.question)}</span>
+          </div>
+          <div style="padding:12px 14px;flex:1;display:flex;flex-direction:column;justify-content:space-between;">
+            <div style="font-size:${cols === 3 ? 14 : 15.5}px;line-height:1.42;color:var(--body);">${renderRichInlineHtml(item.answer)}</div>
+            ${item.tag ? `<div style="margin-top:8px;font-size:11.5px;font-weight:700;color:${hexCss(tone.badge)};">${escapeHtml(item.tag)}</div>` : ''}
+          </div>
         `));
       });
     } else if (slide.layout === 'flow') {
@@ -2472,7 +2978,7 @@ const renderSlideHtml = (slide, deck) => {
         const rightX = 0.72 + diagW + 0.33;
         const rightW = 11.88 - diagW - 0.33;
         parts.push(box('diagram-insights', rightX, topIn, rightW, contentHIn, panelStyle('', { accentTop: true }), `
-          ${slide.bullets.length ? `<ul class="bullets sm">${slide.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : ''}
+          ${slide.bullets.length ? `<ul class="bullets sm">${slide.bullets.map((b) => `<li>${renderRichInlineHtml(b)}</li>`).join('')}</ul>` : ''}
           ${slide.callout ? `<div class="callout-pill">${escapeHtml(slide.callout)}</div>` : ''}
         `));
       }
@@ -2500,20 +3006,29 @@ const renderSlideHtml = (slide, deck) => {
         const rightX = 0.72 + chartW + 0.33;
         const rightW = 11.88 - chartW - 0.33;
         parts.push(box('chart-insights', rightX, topIn, rightW, contentHIn, panelStyle('', { accentTop: true }), `
-          ${slide.bullets.length ? `<ul class="bullets sm">${slide.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : ''}
+          ${slide.bullets.length ? `<ul class="bullets sm">${slide.bullets.map((b) => `<li>${renderRichInlineHtml(b)}</li>`).join('')}</ul>` : ''}
           ${slide.callout ? `<div class="callout-pill">${escapeHtml(slide.callout)}</div>` : ''}
         `));
       }
     } else if (slide.layout === 'summary') {
       const hasHighlight = Boolean(slide.highlight);
       const leftW = hasHighlight ? 7.65 : 11.88;
-      parts.push(box('summary-takeaways', 0.72, topIn, leftW, contentHIn, panelStyle('border-left:5px solid var(--accent);', { accentLeft: true }),
-        `<ul class="bullets lg">${slide.takeaways.map((t) => `<li>${escapeHtml(t)}</li>`).join('')}</ul>`));
+      const itemGap = 0.16;
+      const itemH = Math.min(1.12, (contentHIn - itemGap * (slide.takeaways.length - 1)) / slide.takeaways.length);
+      const totalItemsH = itemH * slide.takeaways.length + itemGap * (slide.takeaways.length - 1);
+      const startY = topIn + Math.max(0, (contentHIn - totalItemsH) * 0.18);
+      slide.takeaways.forEach((t, idx) => {
+        const y = startY + idx * (itemH + itemGap);
+        parts.push(box(`summary-item-${idx + 1}`, 0.72, y, leftW, itemH, panelStyle('padding:10px 18px;display:flex;align-items:center;gap:14px;', { accentLeft: idx === 0 }), `
+          <span class="circle-badge" style="width:34px;height:34px;font-size:13px;background:${idx === 0 ? 'var(--accent)' : 'var(--accent-soft)'};border-color:${idx === 0 ? 'var(--accent)' : 'var(--border)'};color:${idx === 0 ? hexCss(onColorFor(theme.accent)) : 'var(--accent)'};">${String(idx + 1).padStart(2, '0')}</span>
+          <div style="font-size:18px;line-height:1.38;color:var(--body);">${renderRichInlineHtml(t)}</div>
+        `));
+      });
       if (hasHighlight) {
         parts.push(box('summary-highlight', 0.72 + leftW + 0.35, topIn, 11.88 - leftW - 0.35, contentHIn, panelStyle('background:var(--surface-alt);', { accentTop: true, accentColor: theme.accent }), `
           <div class="col-heading accent">${escapeHtml(slide.highlight.title)}</div>
-          ${slide.highlight.body ? `<p class="body-md" style="${slide.highlight.bullets?.length ? 'font-weight:700;color:var(--title);' : ''}">${escapeHtml(slide.highlight.body)}</p>` : ''}
-          ${slide.highlight.bullets?.length ? `<ul class="bullets sm">${slide.highlight.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : ''}
+          ${slide.highlight.body ? `<p class="body-md" style="${slide.highlight.bullets?.length ? 'font-weight:700;color:var(--title);' : ''}">${renderRichInlineHtml(slide.highlight.body)}</p>` : ''}
+          ${slide.highlight.bullets?.length ? `<ul class="bullets sm">${slide.highlight.bullets.map((b) => `<li>${renderRichInlineHtml(b)}</li>`).join('')}</ul>` : ''}
         `));
       }
     } else if (slide.layout === 'sources') {
@@ -2526,20 +3041,20 @@ const renderSlideHtml = (slide, deck) => {
         const listClass = lines.length > 16 ? 'bullets xs' : 'bullets compact';
         parts.push(box('sources-list', 0.72, topIn, 11.88, contentHIn, panelStyle(), `
           <div class="sources-grid">
-            <ul class="${listClass}">${leftLines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
-            <ul class="${listClass} sources-col-right">${rightLines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>
+            <ul class="${listClass}">${leftLines.map((l) => `<li>${renderRichInlineHtml(l)}</li>`).join('')}</ul>
+            <ul class="${listClass} sources-col-right">${rightLines.map((l) => `<li>${renderRichInlineHtml(l)}</li>`).join('')}</ul>
           </div>
         `));
       } else {
         parts.push(box('sources-list', 0.72, topIn, 11.88, contentHIn, panelStyle(),
-          `<ul class="bullets sm">${lines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>`));
+          `<ul class="bullets sm">${lines.map((l) => `<li>${renderRichInlineHtml(l)}</li>`).join('')}</ul>`));
       }
     } else {
       const hasCallout = Boolean(slide.callout);
       const mainW = hasCallout ? 7.85 : 11.88;
       parts.push(box('bullets-main', 0.72, topIn, mainW, contentHIn, panelStyle(), `
-        ${slide.body ? `<p class="body-md">${escapeHtml(slide.body)}</p>` : ''}
-        ${slide.bullets.length ? `<ul class="bullets">${slide.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join('')}</ul>` : ''}
+        ${slide.body ? `<p class="body-md">${renderRichInlineHtml(slide.body)}</p>` : ''}
+        ${slide.bullets.length ? `<ul class="bullets">${slide.bullets.map((b) => `<li>${renderRichInlineHtml(b)}</li>`).join('')}</ul>` : ''}
       `));
       if (hasCallout) {
         parts.push(box('bullets-callout', 0.72 + mainW + 0.35, topIn, 11.88 - mainW - 0.35, contentHIn, panelStyle('background:var(--surface-alt);', { accentTop: true }), `
@@ -2609,7 +3124,13 @@ export function renderDeckPreviewHtml(rawDeck) {
   .cover-tag { display: inline-flex; align-items: center; justify-content: center; padding: 6px 16px; border-radius: var(--radius); font-size: 13px; font-weight: 600; }
   .cover-decor-band { position: absolute; left: 0; right: 0; top: 148px; height: 322px; }
   .box { position: absolute; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: ${style?.density === 'compact' ? '14px 18px' : '18px 22px'}; overflow: hidden; }
-  .kicker { font-size: 13px; font-weight: 700; letter-spacing: 0.06em; color: var(--accent); text-transform: uppercase; margin-bottom: 4px; }
+  .kicker { font-size: 13px; font-weight: 700; letter-spacing: 0.04em; color: var(--accent); margin-bottom: 4px; }
+  .lead-in { font-weight: 700; color: var(--title); }
+  .circle-badge { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 50%; border: 1.5px solid var(--accent); font-size: 14px; font-weight: 700; flex: none; }
+  .circle-badge.solid { border: none; }
+  .circle-badge.sm { width: 26px; height: 26px; font-size: 12px; }
+  .mini-pill { display: inline-flex; align-items: center; justify-content: center; padding: 3px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 700; line-height: 1.2; }
+  .tag-chip { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; background: var(--surface-alt); border: 1px solid var(--border); font-size: 11.5px; font-weight: 600; color: var(--muted); }
   .cover-title { margin: 4px 0 0; font-size: 46px; line-height: 1.20; color: var(--title); font-weight: 700; }
   .cover-sub { margin: 0; font-size: 20px; line-height: 1.50; color: var(--body); }
   .cover-meta { font-size: 15px; color: var(--muted); }

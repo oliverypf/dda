@@ -157,9 +157,15 @@ export class CodexSession {
     return content;
   }
 
-  resolveApproval(requestId: string, approved: boolean): void {
+  resolveApproval(requestId: string, approved: boolean, displayedDigest?: string): void {
     if (this.connected) {
-      this.transport.resolveApproval(requestId, approved);
+      this.transport.resolveApproval(requestId, approved, displayedDigest);
+    }
+  }
+
+  resolveClarification(requestId: string, answer: string, selectedOptionId?: string): void {
+    if (this.connected && this.transport.resolveClarification) {
+      this.transport.resolveClarification(requestId, answer, selectedOptionId);
     }
   }
 }

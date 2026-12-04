@@ -37,6 +37,7 @@ const columnSchema = {
     subtitle: { type: 'string', maxLength: 180 },
     badge: { type: 'string', maxLength: 32 },
     tag: { type: 'string', maxLength: 32 },
+    icon: { type: 'string', maxLength: 24, description: 'Optional semantic icon badge token (check, x, warn, question, star, shield, lock, bolt, layers, database, target, code, git).' },
     tone: { type: 'string', maxLength: 32 },
     body: { type: 'string', maxLength: 500 },
     text: { type: 'string', maxLength: 500 },
@@ -105,6 +106,7 @@ const slideSchema = {
     title: { type: 'string', minLength: 1, maxLength: 200 },
     subtitle: { type: 'string', maxLength: 260 },
     kicker: { type: 'string', maxLength: 60 },
+    number: { type: 'string', maxLength: 16, description: 'For layout="section": optional large chapter numeral (e.g. "01", "02").' },
     badge: { type: 'string', maxLength: 60 },
     tag: { type: 'string', maxLength: 60 },
     tone: toneSchema,
@@ -177,7 +179,7 @@ const slideSchema = {
     items: {
       type: 'array',
       maxItems: 8,
-      description: 'For layout="agenda": required list of agenda items (strings or {number, title, detail} objects).',
+      description: 'For layout="agenda" or layout="qa-grid": list of agenda items or Q&A cards ({question/q, answer/a, badge?, tag?, tone?}).',
       items: {
         anyOf: [
           { type: 'string', maxLength: 240 },
@@ -187,8 +189,14 @@ const slideSchema = {
             properties: {
               number: { type: 'string', maxLength: 12 },
               badge: { type: 'string', maxLength: 28 },
-              tag: { type: 'string', maxLength: 28 },
+              tag: { type: 'string', maxLength: 48 },
+              ref: { type: 'string', maxLength: 48 },
+              source: { type: 'string', maxLength: 48 },
               tone: toneSchema,
+              question: { type: 'string', maxLength: 120 },
+              q: { type: 'string', maxLength: 120 },
+              answer: { type: 'string', maxLength: 220 },
+              a: { type: 'string', maxLength: 220 },
               title: { type: 'string', maxLength: 120 },
               heading: { type: 'string', maxLength: 120 },
               label: { type: 'string', maxLength: 120 },
@@ -202,6 +210,38 @@ const slideSchema = {
             }
           }
         ]
+      }
+    },
+    leftHeading: { type: 'string', maxLength: 60, description: 'For layout="comparison": left column header.' },
+    rightHeading: { type: 'string', maxLength: 60, description: 'For layout="comparison": right column header.' },
+    leftTone: toneSchema,
+    rightTone: toneSchema,
+    leftMark: { type: 'string', maxLength: 16, description: 'For layout="comparison": left icon/mark (default check/✓).' },
+    rightMark: { type: 'string', maxLength: 16, description: 'For layout="comparison": right icon/mark (default x/✕).' },
+    pairs: {
+      type: 'array',
+      minItems: 2,
+      maxItems: 6,
+      description: 'For layout="comparison": 2-6 paired comparison rows ({topic, left, leftDetail?, right, rightDetail?}).',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          topic: { type: 'string', maxLength: 40 },
+          dimension: { type: 'string', maxLength: 40 },
+          label: { type: 'string', maxLength: 40 },
+          title: { type: 'string', maxLength: 40 },
+          left: { type: 'string', maxLength: 110 },
+          leftTitle: { type: 'string', maxLength: 110 },
+          leftDetail: { type: 'string', maxLength: 120 },
+          right: { type: 'string', maxLength: 110 },
+          rightTitle: { type: 'string', maxLength: 110 },
+          rightDetail: { type: 'string', maxLength: 120 },
+          do: { type: 'string', maxLength: 110 },
+          dont: { type: 'string', maxLength: 110 },
+          pro: { type: 'string', maxLength: 110 },
+          con: { type: 'string', maxLength: 110 }
+        }
       }
     },
     metrics: {
@@ -221,6 +261,7 @@ const slideSchema = {
           subtitle: { type: 'string', maxLength: 140 },
           badge: { type: 'string', maxLength: 32 },
           tag: { type: 'string', maxLength: 32 },
+          icon: { type: 'string', maxLength: 24 },
           tone: toneSchema,
           detail: { type: 'string', maxLength: 180 },
           note: { type: 'string', maxLength: 180 },
@@ -244,7 +285,8 @@ const slideSchema = {
         properties: {
           badge: { type: 'string', maxLength: 28 },
           number: { type: 'string', maxLength: 28 },
-          tag: { type: 'string', maxLength: 28 },
+          tag: { type: 'string', maxLength: 36 },
+          icon: { type: 'string', maxLength: 24 },
           tone: toneSchema,
           title: { type: 'string', maxLength: 90 },
           heading: { type: 'string', maxLength: 90 },
@@ -921,7 +963,7 @@ export function registerPresentationTools(registry, {
       'Compile a structured Deck Spec JSON into a native editable 16:9 PowerPoint (.pptx) file with built-in themes, reference-file style matching (referenceStylePath), custom brand palettes/typography (deck.customTheme), configurable chrome/geometry/density (deck.style), bottom key-conclusion bar (slide.takeaway), native editable vector diagrams (architecture, flowchart, sequence), custom offline SVG diagrams, charts, OOXML verification, and Playwright DOM overflow checks.',
       `Default theme: ${DEFAULT_THEME} (Huawei executive style, used automatically unless another theme, customTheme, or referenceStylePath is specified). Themes: ${Object.keys(PRESENTATION_THEMES).join(', ')}.`,
       `Layouts: ${PRESENTATION_LAYOUTS.join(', ')}.`,
-      'Required fields by layout (in addition to layout & title): agenda(items), metrics(metrics), two-column(left, right), cards(cards), flow(steps), architecture(layers), flowchart(nodes, edges), sequence(actors, messages), diagram(svg), table(columns, rows), chart(chart), bullets(bullets or body), summary(takeaways, optional highlight/cta), sources(sources).',
+      'Required fields by layout (in addition to layout & title): section(optional number/tags), agenda(items), metrics(metrics), two-column(left, right), comparison(pairs, optional leftHeading/rightHeading/leftTone/rightTone), cards(cards), qa-grid(items of {question, answer, tag?}), flow(steps), architecture(layers), flowchart(nodes, edges), sequence(actors, messages), diagram(svg), table(columns, rows), chart(chart), bullets(bullets or body), summary(takeaways, optional highlight/cta), sources(sources). Supports **bold** inline lead-in emphasis in bullets, cards, comparisons, qa-grid, and summary items.',
       'When matching a reference file style, pass referenceStylePath (and optionally customize deck.customTheme / deck.style).',
       'Use layout="architecture" for layered system/component diagrams with directional arrows and optional cross-cutting sidebar, layout="flowchart" for branching/decision/loop flowcharts with auto-layout, layout="sequence" for actor interaction lifelines, and layout="diagram" for custom offline SVG visuals.',
       'By default (overwrite=false), if path already exists before the current run, this tool preserves the original file and automatically creates a new versioned filename (e.g. name-v2.pptx, name-v3.pptx); pass the returned versioned path when refining layout warnings within the same run.',

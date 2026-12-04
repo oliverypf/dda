@@ -2117,3 +2117,110 @@ test('sources layout accepts up to 24 items with automatic 2-column layout, clea
     }
   );
 });
+
+test('Doubao-style micro-typography, section/comparison/qa-grid layouts, rightmost sequence self-call flip, and wordiness audits work cleanly', async () => {
+  const deckSpec = {
+    title: 'dda 胶片升级验证',
+    theme: 'light-exec',
+    style: { coverStyle: 'executive', headerStyle: 'executive', cornerStyle: 'rounded', footerRule: true },
+    slides: [
+      {
+        layout: 'cover',
+        kicker: '面向 Windows / Linux / HarmonyOS 的本地 Agent 运行时',
+        title: 'dda：可审计的本地 Agent Harness',
+        subtitle: '把可信边界写进代码，而不是依赖模型自述',
+        tags: ['确定性门控', '一次性 PolicyLease']
+      },
+      {
+        layout: 'section',
+        number: '01',
+        kicker: 'ARCHITECTURE',
+        title: '核心边界与受控写入',
+        subtitle: '用配对对照、时序左翻与网格问答提升可读性',
+        tags: ['硬边界', '写前复检', '源码可证']
+      },
+      {
+        layout: 'comparison',
+        kicker: '01 / 核心边界',
+        title: 'dda 是什么：有硬边界的本地运行时',
+        leftHeading: '它做的事',
+        rightHeading: '它不做的事',
+        leftTone: 'success',
+        rightTone: 'danger',
+        pairs: [
+          { topic: '执行范围', left: '工作区多步任务', leftDetail: '读、检索、改文件、构建测试', right: '严禁模型自授权', rightDetail: '不签租约，不越界访问' },
+          { topic: '副作用', left: '六段受控闭环', leftDetail: 'Intent → 门控 → 审批 → 租约', right: '无审批通道即拒', rightDetail: '绝不降级成高风险照跑' },
+          { topic: '审计记录', left: '事件溯源 + 投影', leftDetail: '事实追加落库，可重建视图', right: '不存隐藏思维链', rightDetail: '只存决策摘要与真实回执' }
+        ],
+        takeaway: '模型决定怎么走；能不能走由确定性组件回答。'
+      },
+      {
+        layout: 'sequence',
+        kicker: '02 / 受控写入',
+        title: '最右侧 Executor 自调用自动向左翻转不越界',
+        actors: [
+          { id: 'model', label: '模型', detail: 'task-runner' },
+          { id: 'gate', label: '确定性门控', detail: 'deterministic-gate' },
+          { id: 'lease', label: 'PolicyLease', detail: '一次性租约' },
+          { id: 'exec', label: 'Executor', detail: '平台执行器' }
+        ],
+        messages: [
+          { from: 'model', to: 'gate', label: 'file.write{expectedDigest}' },
+          { from: 'gate', to: 'lease', label: '签发 scope+TTL 租约' },
+          { from: 'lease', to: 'exec', label: '消费租约执行' },
+          { from: 'exec', to: 'exec', label: '写前复检摘要，冲突即拒' },
+          { from: 'exec', to: 'model', label: 'tool.result + 新 sha256', style: 'dashed' }
+        ]
+      },
+      {
+        layout: 'qa-grid',
+        kicker: '03 / 关键追问',
+        title: '内行常追问的 4 个问题',
+        items: [
+          { question: '租约能否绕过？', answer: '**不能**：签发回调仅在宿主侧，模型拿不到对象。', tag: 'controlled-tools.mjs', tone: 'accent' },
+          { question: 'ALLOW 有无检查？', answer: '**有检查**：白名单强校验路径形态，快路径默认关闭。', tag: 'deterministic-gate.mjs', tone: 'success' },
+          { question: '恢复会重放写入吗？', answer: '**不会**：仅带已核实摘要，replayWrites=false。', tag: 'task-harness.mjs', tone: 'secondary' },
+          { question: '测试如何托底？', answer: '**209 个自动化测试**覆盖核心门控与 CLI 契约。', tag: 'runtime/test', tone: 'violet' }
+        ]
+      }
+    ]
+  };
+
+  const { buffer, audit } = await buildPresentationBuffer(deckSpec);
+  assert.equal(audit.ok, true, JSON.stringify(audit.warnings));
+  const meta = await readPptxMetadata(buffer, { includeSlideText: true });
+  assert.equal(meta.slideCount, 5);
+  assert.match(meta.excerpts[0], /HarmonyOS/);
+  assert.doesNotMatch(meta.excerpts[0], /HARMONYOS/);
+  assert.match(meta.excerpts[2], /工作区多步任务/);
+  assert.match(meta.excerpts[3], /写前复检摘要/);
+  assert.match(meta.excerpts[4], /209 个自动化测试/);
+
+  const html = renderDeckPreviewHtml(deckSpec);
+  assert.match(html, /<strong class="lead-in">不能<\/strong>/);
+  assert.match(html, /data-svg-box="seq-msg-4"/);
+
+  const visual = await checkDeckPreviewLayout(html);
+  if (visual.status !== 'UNAVAILABLE') {
+    assert.equal(visual.status, 'PASS', JSON.stringify(visual));
+    assert.equal(visual.outOfBounds.length, 0, JSON.stringify(visual.outOfBounds));
+    assert.equal(visual.overflows.length, 0, JSON.stringify(visual.overflows));
+  }
+
+  // Verify new wordiness, double-banner, and takeaway-overuse audits
+  const wordyAudit = auditDeckSpec({
+    title: 'Wordy Check',
+    slides: [
+      { layout: 'bullets', title: 'S1', bullets: ['这是一条故意写得很长很长很长超过三十四个视觉单位用来验证字数预算告警是否正常触发的测试长句子'], takeaway: 'T1' },
+      { layout: 'table', title: 'S2', columns: ['A', 'B'], rows: [['1', '2']], summary: 'S', takeaway: 'T2' },
+      { layout: 'bullets', title: 'S3', bullets: ['a'], takeaway: 'T3' },
+      { layout: 'bullets', title: 'S4', bullets: ['b'], takeaway: 'T4' },
+      { layout: 'bullets', title: 'S5', bullets: ['c'], takeaway: 'T5' },
+      { layout: 'bullets', title: 'S6', bullets: ['d'], takeaway: 'T6' }
+    ]
+  });
+  const codes = new Set(wordyAudit.warnings.map((w) => w.code));
+  assert.ok(codes.has('BULLET_TOO_LONG'), JSON.stringify(wordyAudit.warnings));
+  assert.ok(codes.has('DOUBLE_BOTTOM_BANNER'), JSON.stringify(wordyAudit.warnings));
+  assert.ok(codes.has('TAKEAWAY_OVERUSE'), JSON.stringify(wordyAudit.warnings));
+});

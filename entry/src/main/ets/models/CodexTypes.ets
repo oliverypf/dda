@@ -22,8 +22,20 @@ export enum SessionEventKind {
   ToolStarted = 'toolStarted',
   ToolCompleted = 'toolCompleted',
   ApprovalRequired = 'approvalRequired',
+  ClarificationRequired = 'clarificationRequired',
   TurnCompleted = 'turnCompleted',
   Error = 'error'
+}
+
+export interface ClarificationOption {
+  optionId: string;
+  label: string;
+}
+
+export interface ClarificationRequest {
+  id: string;
+  question: string;
+  options: ClarificationOption[];
 }
 
 export interface ImageAttachment {
@@ -45,6 +57,7 @@ export interface ApprovalRequest {
   id: string;
   command: string;
   reason: string;
+  digest?: string;
 }
 
 export interface WorkspaceEntry {
@@ -71,6 +84,9 @@ export interface SessionEvent {
   command?: string;
   reason?: string;
   requestId?: string;
+  digest?: string;
+  question?: string;
+  options?: ClarificationOption[];
   usage?: ModelUsage;
 }
 
@@ -83,5 +99,6 @@ export interface CodexTransport {
   sendTurn(threadId: string, input: string): Promise<string>;
   readDirectory(path: string): Promise<Array<WorkspaceEntry>>;
   readFile(path: string): Promise<string>;
-  resolveApproval(requestId: string, approved: boolean): void;
+  resolveApproval(requestId: string, approved: boolean, displayedDigest?: string): void;
+  resolveClarification?(requestId: string, answer: string, selectedOptionId?: string): void;
 }

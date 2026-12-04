@@ -27,7 +27,7 @@ const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AA
 const pageModule = specifier => {
   const name = specifier.match(/entry\/src\/main\/ets\/(.+)&$/)?.[1];
   if (['services/WorkbenchStore', 'models/CodexTypes', 'services/LocalImages',
-    'services/LocalRoleOrchestrator', 'services/LocalCommandExecutor'].includes(name)) {
+    'services/LocalRoleOrchestrator', 'services/LocalCommandExecutor', 'services/HarnessContract'].includes(name)) {
     return loadArkTS(name);
   }
   return {};
@@ -57,6 +57,11 @@ try {
   page.commandInput = 'cat "/my note"';
   await page.executeManualCommand();
   assert.equal(page.commandResult.stdout, 'real local file');
+  page.searchQuery = 'real local';
+  await page.runWorkspaceSearch();
+  assert.equal(page.searchMatches.length, 1);
+  assert.equal(page.searchMatches[0].path, '/my note');
+  assert.match(page.readModelSummaryText(), /运行状态/u);
   assert.equal(page.model, '');
   page.model = 'task';
   page.messages = [{ id: 'prior', role: 'assistant', text: 'Earlier response' }];

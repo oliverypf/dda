@@ -20,7 +20,8 @@ export interface ProjectCommand {
 const OUTPUT_LIMIT: number = 16384;
 
 export const LOCAL_COMMAND_HELP: string =
-  'pwd, ls [path], cat path, wc [-l|-w|-c] path, check-json path, check-js path, git hash-object path, ' +
+  'pwd, ls [path], find [path], grep pattern [path], head [-n N] path, tail [-n N] path, ' +
+  'cat path, wc [-l|-w|-c] path, check-json path, check-js path, git hash-object path, ' +
   'npm test (package.json verification scripts only)';
 
 // The manual input accepts quoted arguments. Expansion, escapes, redirection
@@ -58,8 +59,15 @@ export function parseProjectCommand(line: string): ProjectCommand {
 
 export function projectCommandPath(args: string[], command: string = ''): string {
   if (command === 'npm') { return '/package.json'; }
+  if (command === 'grep') {
+    if (args.length <= 1) { return '/'; }
+    return normalizeCommandPath(args[1]);
+  }
   if (!args.length) { return '/'; }
-  const argument = args[args.length - 1];
+  return normalizeCommandPath(args[args.length - 1]);
+}
+
+function normalizeCommandPath(argument: string): string {
   if (!argument || argument.startsWith('-') || argument.startsWith('~') ||
     /[;|&<>:$`]/.test(argument)) {
     throw new Error('请输入项目路径，命令参数不支持 shell 表达式');
@@ -70,24 +78,41 @@ export function projectCommandPath(args: string[], command: string = ''): string
   return path;
 }
 
+function parseLineCount(value: string): number {
+  if (!/^[1-9]\d*$/.test(value)) { return 0; }
+  const count = Number(value);
+  return Number.isSafeInteger(count) && count <= 500 ? count : 0;
+}
+
 export function validateProjectCommand(command: string, args: string[]): string {
-  if (!Array.isArray(args) || args.length > 2 || args.some((arg: string) => typeof arg !== 'string')) {
+  if (!Array.isArray(args) || args.length > 3 || args.some((arg: string) => typeof arg !== 'string')) {
     return '命令参数应为独立的字符串数组';
   }
   if (command === 'pwd') { return args.length === 0 ? '' : '用法：pwd'; }
   if (command === 'npm') { return args.length === 1 && args[0] === 'test' ? '' : '用法：npm test'; }
   switch (command) {
     case 'ls':
+    case 'find':
       if (args.length === 0) { return ''; }
-      if (args.length !== 1) { return '用法：ls [项目目录]'; }
+      if (args.length !== 1) { return '用法：' + command + ' [项目目录]'; }
       break;
+    case 'grep':
+      if (args.length < 1 || args.length > 2) { return '用法：grep 关键词 [项目路径]'; }
+      if (!args[0].trim() || args[0].length > 512) { return '请输入有效的搜索关键词'; }
+      if (args.length === 1) { return ''; }
+      break;
+    case 'head':
+    case 'tail':
+      if (args.length === 1) { break; }
+      if (args.length === 3 && args[0] === '-n' && parseLineCount(args[1]) > 0) { break; }
+      return '用法：' + command + ' [-n 行数(1-500)] 项目文件';
     case 'cat':
     case 'check-json':
     case 'check-js':
       if (args.length !== 1) { return '用法：' + command + ' 项目文件'; }
       break;
     case 'wc':
-      if (args.length === 0 || (args.length === 2 && !['-l', '-w', '-c'].includes(args[0]))) {
+      if (args.length === 0 || args.length > 2 || (args.length === 2 && !['-l', '-w', '-c'].includes(args[0]))) {
         return '用法：wc [-l|-w|-c] 项目文件';
       }
       break;
@@ -98,8 +123,8 @@ export function validateProjectCommand(command: string, args: string[]): string 
       return '支持的本机项目命令：' + LOCAL_COMMAND_HELP;
   }
   try {
-    const path = projectCommandPath(args);
-    if (path === '/' && command !== 'ls') { return '请指定项目文件'; }
+    const path = projectCommandPath(args, command);
+    if (path === '/' && !['ls', 'find', 'grep'].includes(command)) { return '请指定项目文件'; }
     return '';
   } catch (err) {
     return (err as Error).message;
@@ -144,7 +169,7 @@ export async function runProjectCommand(workspace: LocalWorkspace, command: stri
       return commandResult(2, (err as Error).message);
     }
   }
-  const path = projectCommandPath(args);
+  const path = projectCommandPath(args, command);
   try {
     if (command === 'ls') {
       const entries = await workspace.list(path);
@@ -155,8 +180,27 @@ export async function runProjectCommand(workspace: LocalWorkspace, command: stri
       }
       return commandResult(0, output);
     }
+    if (command === 'find') {
+      const files = await workspace.findFiles(path, '', 200);
+      const output = files.length ? files.join('\n') + '\n' : '';
+      return commandResult(0, output, files.length >= 200);
+    }
+    if (command === 'grep') {
+      const searchResult = await workspace.search(args[0], path, 100);
+      if (!searchResult.matches.length) {
+        return commandResult(1, '未找到匹配内容：' + args[0]);
+      }
+      const output = searchResult.matches.map((m) => m.path + ':' + m.line + ':' + m.text).join('\n') + '\n';
+      return commandResult(0, output, searchResult.truncated);
+    }
     const text = await workspace.read(path);
     if (command === 'cat') { return commandResult(0, text); }
+    if (command === 'head' || command === 'tail') {
+      const count = args.length === 3 ? parseLineCount(args[1]) : 20;
+      const lines = text.split('\n');
+      const selected = command === 'head' ? lines.slice(0, count) : lines.slice(Math.max(0, lines.length - count));
+      return commandResult(0, selected.join('\n') + '\n');
+    }
     if (command === 'check-js') {
       const diagnostic = await checkProjectJavaScript(workspace, path, text);
       return diagnostic ? commandResult(1, diagnostic) : commandResult(0, path + ': JavaScript syntax OK\n');

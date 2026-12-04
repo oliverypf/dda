@@ -102,8 +102,18 @@ dda task --workspace /path/to/project --prompt "检查项目结构"
 dda task --workspace /path/to/project --prompt-file ./prompt.txt
 dda thread list
 dda thread get --thread-id THREAD_ID
+dda thread-events --thread-id THREAD_ID [--limit 50]
+dda cancel --run-id RUN_ID [--reason TEXT]
+dda cancel list
 dda recovery
 dda tools --workspace /path/to/project
+dda memory list
+dda git-audit list [--run-id RUN_ID]
+dda diagnose --thread-id THREAD_ID | --run-id RUN_ID | --title TEXT
+dda execution-state list [--record-type intent|approval|lease]
+dda harness-events summary|list [--run-id RUN_ID]
+dda model-profile list
+dda plugin list
 dda support-info
 ```
 
@@ -145,6 +155,17 @@ dda task --workspace /path/to/project --prompt "运行测试" \
 ```json
 {"type":"approval_response","requestId":"approval-123","approved":true,"displayedDigest":"sha256:..."}
 ```
+
+当模型调用 `user.clarify` 发起澄清问题（`clarification.requested`）时：
+
+- `prompt` 模式下，CLI 会在 stderr 展示问题和编号选项，用户在终端输入选项编号或自定义文本即可回复；
+- `jsonl` 模式下，通过同一 stdin 流发送 `clarification_response`：
+
+```json
+{"type":"clarification_response","requestId":"clarify-123","selectedOptionId":"option-1"}
+```
+
+（也可用 `"answer":"自定义文本"` 代替 `selectedOptionId`。）澄清回复仅作为不可信用户输入回传给模型，不授予任何文件或命令审批权限。
 
 digest 不一致、JSON 无效或字段缺失都会作为拒绝回给 runtime。没有 TTY 又没指定 `jsonl` / `deny` 时直接返回 `APPROVAL_UNAVAILABLE`（退出码 5）。审批被拒绝或过期后任务失败，退出码是 5，jsonl 结果带 `"approval":"DECLINED"`。CLI 不保存“以后自动批准”。
 

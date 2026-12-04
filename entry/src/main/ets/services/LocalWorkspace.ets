@@ -6,6 +6,30 @@ import { WorkspaceEntry } from '../models/CodexTypes';
 import { publishText, readBoundedFile, writeUtf8 } from './LocalFileIO';
 
 const MAX_FILE_BYTES: number = 256 * 1024;
+const MAX_WALK_DEPTH: number = 16;
+const MAX_WALK_DIRS: number = 256;
+const MAX_SEARCH_FILES: number = 200;
+const MAX_SEARCH_LINE_CHARS: number = 240;
+
+export interface WorkspaceSearchMatch {
+  path: string;
+  line: number;
+  text: string;
+}
+
+export interface WorkspaceSearchResult {
+  matches: WorkspaceSearchMatch[];
+  truncated: boolean;
+  filesScanned: number;
+}
+
+export interface WorkspaceLineRange {
+  path: string;
+  startLine: number;
+  endLine: number;
+  totalLines: number;
+  content: string;
+}
 
 export function workspaceParts(path: string): string[] {
   if (path === '/') { return []; }
@@ -188,6 +212,132 @@ export class LocalWorkspace {
       await publishText(directory, target, replacement, true);
       await syncDirectory(directory);
     });
+  }
+
+  deleteFile(path: string): Promise<void> {
+    return this.write(async () => {
+      const target = await this.filePath(path);
+      const stat = await fs.lstat(target);
+      if (!stat.isFile() || stat.isSymbolicLink()) { throw new Error('只能删除项目内的普通文件'); }
+      await fs.unlink(target);
+      await syncDirectory(target.slice(0, target.lastIndexOf('/')));
+    });
+  }
+
+  renameFile(fromPath: string, toPath: string): Promise<void> {
+    return this.write(async () => {
+      if (fromPath === toPath) { throw new Error('目标路径不能与原路径相同'); }
+      const source = await this.filePath(fromPath);
+      const stat = await fs.lstat(source);
+      if (!stat.isFile() || stat.isSymbolicLink()) { throw new Error('只能重命名项目内的普通文件'); }
+      const destination = await this.filePath(toPath, true);
+      await fs.moveFile(source, destination, 1);
+      await syncDirectory(source.slice(0, source.lastIndexOf('/')));
+      const destDir = destination.slice(0, destination.lastIndexOf('/'));
+      if (destDir !== source.slice(0, source.lastIndexOf('/'))) { await syncDirectory(destDir); }
+    });
+  }
+
+  async readRange(path: string, startLine: number = 1, endLine?: number): Promise<WorkspaceLineRange> {
+    if (!Number.isSafeInteger(startLine) || startLine < 1) {
+      throw new Error('起始行号必须是正整数');
+    }
+    const text = await this.read(path);
+    const lines = text.split('\n');
+    const totalLines = lines.length;
+    const requestedEnd = endLine === undefined ? Math.min(totalLines, startLine + 199) : endLine;
+    if (!Number.isSafeInteger(requestedEnd) || requestedEnd < startLine) {
+      throw new Error('结束行号不能小于起始行号');
+    }
+    const boundedEnd = Math.min(totalLines, Math.min(requestedEnd, startLine + 399));
+    const slice = startLine > totalLines ? [] : lines.slice(startLine - 1, boundedEnd);
+    return {
+      path: path,
+      startLine: startLine,
+      endLine: slice.length ? startLine + slice.length - 1 : startLine - 1,
+      totalLines: totalLines,
+      content: slice.join('\n')
+    };
+  }
+
+  async findFiles(path: string = '/', pattern: string = '', maxEntries: number = 200): Promise<string[]> {
+    const limit = Math.max(1, Math.min(maxEntries, 500));
+    const needle = pattern.trim().toLowerCase();
+    const results: string[] = [];
+    const queue: Array<[string, number]> = [[path, 0]];
+    let visitedDirs = 0;
+    while (queue.length > 0 && results.length < limit && visitedDirs < MAX_WALK_DIRS) {
+      const next = queue.shift();
+      if (!next) { break; }
+      const current = next[0];
+      const depth = next[1];
+      visitedDirs++;
+      const entries = await this.list(current);
+      for (const entry of entries) {
+        if (entry.isDirectory) {
+          if (depth < MAX_WALK_DEPTH) { queue.push([entry.path, depth + 1]); }
+        } else if (entry.isFile) {
+          if (!needle || entry.path.toLowerCase().includes(needle)) {
+            results.push(entry.path);
+            if (results.length >= limit) { break; }
+          }
+        }
+      }
+    }
+    return results;
+  }
+
+  async search(query: string, path: string = '/', maxMatches: number = 50): Promise<WorkspaceSearchResult> {
+    if (typeof query !== 'string' || !query.trim() || query.length > 512 || /[\u0000-\u001F\u007F]/.test(query)) {
+      throw new Error('请输入有效的搜索关键词');
+    }
+    const limit = Math.max(1, Math.min(maxMatches, 200));
+    const needle = query.toLowerCase();
+    let files: string[];
+    let truncated = false;
+    try {
+      const target = await this.filePath(path);
+      const info = await fs.lstat(target);
+      if (info.isFile() && !info.isSymbolicLink()) {
+        files = [path];
+      } else {
+        files = await this.findFiles(path, '', MAX_SEARCH_FILES + 1);
+      }
+    } catch (_) {
+      files = await this.findFiles(path, '', MAX_SEARCH_FILES + 1);
+    }
+    if (files.length > MAX_SEARCH_FILES) {
+      files = files.slice(0, MAX_SEARCH_FILES);
+      truncated = true;
+    }
+    const matches: WorkspaceSearchMatch[] = [];
+    let filesScanned = 0;
+    for (const file of files) {
+      let text: string;
+      try {
+        text = await this.read(file);
+      } catch (_) {
+        continue;
+      }
+      filesScanned++;
+      const lines = text.split('\n');
+      for (let index = 0; index < lines.length; index++) {
+        const rawLine = lines[index];
+        if (rawLine.toLowerCase().includes(needle)) {
+          const trimmed = rawLine.replace(/\r$/, '');
+          matches.push({
+            path: file,
+            line: index + 1,
+            text: trimmed.length > MAX_SEARCH_LINE_CHARS ? trimmed.slice(0, MAX_SEARCH_LINE_CHARS) + '…' : trimmed
+          });
+          if (matches.length >= limit) {
+            truncated = true;
+            return { matches: matches, truncated: truncated, filesScanned: filesScanned };
+          }
+        }
+      }
+    }
+    return { matches: matches, truncated: truncated, filesScanned: filesScanned };
   }
 
   async importFiles(): Promise<number> {

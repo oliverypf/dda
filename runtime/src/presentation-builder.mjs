@@ -13,6 +13,7 @@ import {
   renderFlowchartToPptx,
   renderSequenceHtml,
   renderSequenceToPptx,
+  resolveDiagramTone,
   validateOfflineSvg
 } from './presentation-diagrams.mjs';
 
@@ -39,10 +40,13 @@ const FONT_CSS = '"Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-
 
 export const PRESENTATION_LAYOUTS = Object.freeze([
   'cover',
+  'section',
   'agenda',
   'metrics',
   'two-column',
+  'comparison',
   'cards',
+  'qa-grid',
   'flow',
   'architecture',
   'flowchart',
@@ -319,12 +323,76 @@ const extractColumnLines = (col, maxItems = 6, maxItemLength = 220) => {
   return combined ? [combined] : [];
 };
 
+const stripRichMarks = (text) => String(text ?? '').replace(/\*\*([^*]+)\*\*/gu, '$1');
+
 const visualUnits = (text) => {
   let units = 0;
-  for (const ch of String(text ?? '')) {
+  for (const ch of stripRichMarks(text)) {
     units += ch.charCodeAt(0) > 0x2e80 ? 1.0 : 0.56;
   }
   return units;
+};
+
+const formatKickerText = (text) => {
+  const s = String(text ?? '').trim();
+  if (!s) return '';
+  return /^[a-z0-9\s/·_-]+$/u.test(s) ? s.toUpperCase() : s;
+};
+
+const parseRichSegments = (text) => {
+  const raw = String(text ?? '');
+  if (!raw.includes('**')) return [{ text: raw, bold: false }];
+  const segments = [];
+  const regex = /\*\*([^*]+)\*\*/gu;
+  let lastIndex = 0;
+  let match;
+  while ((match = regex.exec(raw)) !== null) {
+    if (match.index > lastIndex) {
+      segments.push({ text: raw.slice(lastIndex, match.index), bold: false });
+    }
+    if (match[1]) {
+      segments.push({ text: match[1], bold: true });
+    }
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < raw.length) {
+    segments.push({ text: raw.slice(lastIndex), bold: false });
+  }
+  return segments.length > 0 ? segments : [{ text: raw, bold: false }];
+};
+
+const ICON_BADGE_GLYPHS = Object.freeze({
+  check: '✓',
+  yes: '✓',
+  ok: '✓',
+  do: '✓',
+  x: '✕',
+  cross: '✕',
+  no: '✕',
+  dont: '✕',
+  warn: '!',
+  warning: '!',
+  alert: '!',
+  question: '?',
+  qa: '?',
+  info: 'i',
+  star: '★',
+  shield: '◆',
+  lock: '◈',
+  key: '◈',
+  bolt: '▸',
+  layers: '≡',
+  database: '●',
+  target: '◎',
+  arrow: '→',
+  code: '<>',
+  git: 'Y'
+});
+
+const iconGlyphOf = (icon, fallback = '') => {
+  const key = String(icon ?? '').trim().toLowerCase();
+  if (!key) return fallback;
+  return ICON_BADGE_GLYPHS[key] || (key.length <= 3 ? icon.trim() : fallback);
 };
 
 const escapeHtml = (value) => String(value ?? '')
@@ -333,6 +401,10 @@ const escapeHtml = (value) => String(value ?? '')
   .replaceAll('>', '&gt;')
   .replaceAll('"', '&quot;')
   .replaceAll("'", '&#39;');
+
+const renderRichInlineHtml = (text) => parseRichSegments(text)
+  .map((seg) => (seg.bold ? `<strong class="lead-in">${escapeHtml(seg.text)}</strong>` : escapeHtml(seg.text)))
+  .join('');
 
 const hexCss = (hex) => `#${String(hex).replace(/^#/, '')}`;
 
@@ -542,6 +614,15 @@ export function normalizeDeckSpec(rawDeck) {
           date: cleanText(rawSlide.date ?? rawDeck.date, 60),
           tags: cleanStringList(rawSlide.tags, 6, 40)
         };
+      case 'section': {
+        return {
+          ...base,
+          takeaway: '',
+          number: cleanText(rawSlide.number ?? rawSlide.kicker ?? '', 12),
+          tags: cleanStringList(rawSlide.tags, 4, 36),
+          bullets: firstNonEmptyStringList([rawSlide.bullets, rawSlide.items], 4, 90)
+        };
+      }
       case 'agenda': {
         const rawItems = [rawSlide.items, rawSlide.bullets, rawSlide.steps, rawSlide.cards, rawSlide.takeaways]
           .find((list) => Array.isArray(list) && list.length > 0);
@@ -571,6 +652,9 @@ export function normalizeDeckSpec(rawDeck) {
             value,
             label: metricLabel,
             detail: cleanText(item.detail ?? item.note ?? item.description ?? item.subtitle ?? item.body ?? item.text, 140),
+            badge: cleanText(item.badge ?? item.tag, 24),
+            icon: cleanText(item.icon, 24),
+            tone: cleanText(item.tone, 32).toLowerCase(),
             emphasis: Boolean(item.emphasis)
           };
         }).filter(Boolean) : [];
@@ -589,7 +673,15 @@ export function normalizeDeckSpec(rawDeck) {
           const bullets = firstNonEmptyStringList([col.bullets, col.items], 8, 220);
           const body = cleanText(col.body ?? col.text ?? col.detail ?? col.description ?? col.subtitle, 500);
           if (!heading && bullets.length === 0 && !body) fail(`${label}.${side} cannot be empty`);
-          return { heading, badge: cleanText(col.badge ?? col.tag, 32), bullets, body, emphasis: Boolean(col.emphasis) };
+          return {
+            heading,
+            badge: cleanText(col.badge ?? col.tag, 32),
+            icon: cleanText(col.icon, 24),
+            tone: cleanText(col.tone, 32).toLowerCase(),
+            bullets,
+            body,
+            emphasis: Boolean(col.emphasis)
+          };
         };
         return {
           ...base,
@@ -597,12 +689,40 @@ export function normalizeDeckSpec(rawDeck) {
           right: parseCol(rawSlide.right, 'right')
         };
       }
+      case 'comparison': {
+        const rawPairs = Array.isArray(rawSlide.pairs) && rawSlide.pairs.length > 0
+          ? rawSlide.pairs
+          : (Array.isArray(rawSlide.items) ? rawSlide.items : []);
+        const pairs = rawPairs.slice(0, 6).map((pair) => {
+          if (!plainObject(pair)) return null;
+          const topic = cleanText(pair.topic ?? pair.dimension ?? pair.label ?? pair.title ?? pair.name, 40);
+          const left = cleanText(pair.left ?? pair.leftTitle ?? pair.do ?? pair.pro ?? pair.ours, 110);
+          const leftDetail = cleanText(pair.leftDetail ?? pair.doDetail ?? pair.proDetail, 120);
+          const right = cleanText(pair.right ?? pair.rightTitle ?? pair.dont ?? pair.con ?? pair.theirs, 110);
+          const rightDetail = cleanText(pair.rightDetail ?? pair.dontDetail ?? pair.conDetail, 120);
+          if (!left && !right) return null;
+          return { topic, left, leftDetail, right, rightDetail };
+        }).filter(Boolean);
+        if (pairs.length < 2) fail(`${label}.pairs requires 2 to 6 comparison rows for comparison layout`);
+        const leftHeading = cleanText(rawSlide.leftHeading ?? rawSlide.left?.heading ?? rawSlide.left?.title, 60) || '支持 / 收益';
+        const rightHeading = cleanText(rawSlide.rightHeading ?? rawSlide.right?.heading ?? rawSlide.right?.title, 60) || '边界 / 代价';
+        return {
+          ...base,
+          leftHeading,
+          rightHeading,
+          leftTone: cleanText(rawSlide.leftTone ?? rawSlide.left?.tone, 32).toLowerCase() || 'success',
+          rightTone: cleanText(rawSlide.rightTone ?? rawSlide.right?.tone, 32).toLowerCase() || 'danger',
+          leftMark: iconGlyphOf(rawSlide.leftMark ?? rawSlide.leftIcon ?? 'check', '✓'),
+          rightMark: iconGlyphOf(rawSlide.rightMark ?? rawSlide.rightIcon ?? 'x', '✕'),
+          pairs
+        };
+      }
       case 'cards': {
         const rawCards = Array.isArray(rawSlide.cards) && rawSlide.cards.length > 0 ? rawSlide.cards : rawSlide.items;
         const cards = Array.isArray(rawCards) ? rawCards.slice(0, 4).map((card) => {
           if (typeof card === 'string') {
             const text = cleanText(card, 260);
-            return text ? { title: text.slice(0, 90), badge: '', body: text.length > 90 ? text : '', bullets: [], emphasis: false } : null;
+            return text ? { title: text.slice(0, 90), badge: '', tag: '', icon: '', tone: '', body: text.length > 90 ? text : '', bullets: [], emphasis: false } : null;
           }
           if (!plainObject(card)) return null;
           const cardTitle = cleanText(card.title ?? card.heading ?? card.label ?? card.name, 90);
@@ -612,6 +732,9 @@ export function normalizeDeckSpec(rawDeck) {
           return {
             title: cardTitle,
             badge: cleanText(card.badge ?? card.number, 28),
+            tag: cleanText(card.tag, 36),
+            icon: cleanText(card.icon, 24),
+            tone: cleanText(card.tone, 32).toLowerCase(),
             body,
             bullets,
             emphasis: Boolean(card.emphasis)
@@ -619,6 +742,26 @@ export function normalizeDeckSpec(rawDeck) {
         }).filter(Boolean) : [];
         if (cards.length < 2) fail(`${label}.cards requires 2 to 4 cards`);
         return { ...base, cards };
+      }
+      case 'qa-grid': {
+        const rawItems = Array.isArray(rawSlide.items) && rawSlide.items.length > 0
+          ? rawSlide.items
+          : (Array.isArray(rawSlide.cards) ? rawSlide.cards : []);
+        const items = rawItems.slice(0, 6).map((item, idx) => {
+          if (!plainObject(item)) return null;
+          const question = cleanText(item.question ?? item.q ?? item.title ?? item.heading, 90);
+          const answer = cleanText(item.answer ?? item.a ?? item.detail ?? item.body ?? item.text ?? item.description, 180);
+          if (!question || !answer) return null;
+          return {
+            badge: cleanText(item.badge ?? item.number, 16) || `Q${idx + 1}`,
+            question,
+            answer,
+            tag: cleanText(item.tag ?? item.ref ?? item.source, 48),
+            tone: cleanText(item.tone, 32).toLowerCase()
+          };
+        }).filter(Boolean);
+        if (items.length < 2) fail(`${label}.items requires 2 to 6 {question, answer} cards for qa-grid layout`);
+        return { ...base, items };
       }
       case 'flow': {
         const rawSteps = Array.isArray(rawSlide.steps) && rawSlide.steps.length > 0 ? rawSlide.steps : rawSlide.items;
@@ -2706,6 +2849,17 @@ export async function checkDeckPreviewLayout(html, {
             }
             return { name, rect };
           });
+
+          for (const svgEl of slideEl.querySelectorAll('[data-svg-box]')) {
+            const rect = svgEl.getBoundingClientRect();
+            const name = svgEl.getAttribute('data-svg-box') || 'svg-box';
+            if (rect.width > 0 && rect.height > 0 && (
+              rect.left < slideRect.left - 2 || rect.top < slideRect.top - 2
+              || rect.right > slideRect.right + 2 || rect.bottom > slideRect.bottom + 2
+            )) {
+              outOfBounds.push({ slide: slideIndex, box: name });
+            }
+          }
 
           for (let i = 0; i < boxes.length; i += 1) {
             for (let j = i + 1; j < boxes.length; j += 1) {

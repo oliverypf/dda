@@ -137,9 +137,11 @@ const addPptxEdgeLabel = (slideObj, theme, { x, y, text, color }) => {
   if (!text) return;
   const pillW = Math.min(2.1, Math.max(0.58, visualUnits(text) * 0.12 + 0.28));
   const pillH = 0.24;
+  const pillX = Math.max(0.28, Math.min(13.05 - pillW, x - pillW / 2));
+  const pillY = Math.max(0.18, Math.min(7.20 - pillH, y - pillH / 2));
   slideObj.addShape('roundRect', {
-    x: x - pillW / 2,
-    y: y - pillH / 2,
+    x: pillX,
+    y: pillY,
     w: pillW,
     h: pillH,
     rectRadius: 0.12,
@@ -147,8 +149,8 @@ const addPptxEdgeLabel = (slideObj, theme, { x, y, text, color }) => {
     line: { color: color || theme.border, width: 0.75 }
   });
   slideObj.addText(text, {
-    x: x - pillW / 2,
-    y: y - pillH / 2,
+    x: pillX,
+    y: pillY,
     w: pillW,
     h: pillH,
     fontFace: fontCjkOf(theme),
@@ -180,12 +182,14 @@ const svgPolyline = (points, { color, width = 2, dashed = false, markerId, bidir
 
 const svgEdgeLabel = (theme, { x, y, text, color, scaleX, scaleY }) => {
   if (!text) return '';
-  const cx = x * scaleX;
-  const cy = y * scaleY;
   const w = Math.min(200, Math.max(54, Math.round(visualUnits(text) * 11.5 + 24)));
   const h = 22;
+  const rectLeft = Math.max(24, Math.min(1256 - w, x * scaleX - w / 2));
+  const rectTop = Math.max(16, Math.min(700 - h, y * scaleY - h / 2));
+  const cx = rectLeft + w / 2;
+  const cy = rectTop + h / 2;
   return `<g>
-    <rect x="${(cx - w / 2).toFixed(1)}" y="${(cy - h / 2).toFixed(1)}" width="${w}" height="${h}" rx="11" fill="${hexCss(theme.bg)}" stroke="${hexCss(color || theme.border)}" stroke-width="1"/>
+    <rect data-svg-box="edge-label" x="${rectLeft.toFixed(1)}" y="${rectTop.toFixed(1)}" width="${w}" height="${h}" rx="11" fill="${hexCss(theme.bg)}" stroke="${hexCss(color || theme.border)}" stroke-width="1"/>
     <text x="${cx.toFixed(1)}" y="${(cy + 4).toFixed(1)}" text-anchor="middle" fill="${hexCss(color || theme.title)}" font-size="11.5" font-weight="700">${escapeHtml(text)}</text>
   </g>`;
 };
@@ -1077,7 +1081,7 @@ export function renderFlowchartToPptx(slideObj, slide, deck, topY, contentH) {
     let extraShape = procBox.extra;
     if (node.kind === 'start' || node.kind === 'end') {
       shapeName = 'roundRect';
-      extraShape = { rectRadius: 0.48 };
+      extraShape = { rectRadius: 0.24 };
     } else if (node.kind === 'decision') {
       shapeName = 'diamond';
       extraShape = {};
@@ -1093,24 +1097,35 @@ export function renderFlowchartToPptx(slideObj, slide, deck, topY, contentH) {
       line: { color: tone.stroke, width: node.kind === 'decision' ? 1.8 : 1.4 }
     });
 
+    const isShallow = node.h < 0.72;
+    const isNarrow = node.w < 1.45;
+    const padX = isNarrow ? 0.08 : 0.12;
+    const labelPt = isShallow ? 10.5 : (isNarrow ? 10.5 : 11.5);
+    const detailPt = isShallow ? 8.2 : (isNarrow ? 8.5 : 9);
+
     if (node.kind === 'decision') {
       slideObj.addText(node.label, {
-        x: node.x + node.w * 0.16, y: node.y + node.h * 0.18, w: node.w * 0.68, h: node.h * 0.64,
-        fontFace: cjk, fontSize: 10.5, bold: true, color: theme.title, align: 'center', valign: 'middle', margin: 0
+        x: node.x + node.w * 0.14, y: node.y + node.h * 0.16, w: node.w * 0.72, h: node.h * 0.68,
+        fontFace: cjk, fontSize: isShallow ? 9.5 : 10.5, bold: true, color: theme.title, align: 'center', valign: 'middle', margin: 0
       });
     } else if (node.detail) {
-      slideObj.addText(node.label, {
-        x: node.x + 0.14, y: node.y + 0.10, w: node.w - 0.28, h: node.h * 0.44,
-        fontFace: cjk, fontSize: 11.5, bold: true, color: theme.title, align: 'center', valign: 'bottom', margin: 0
-      });
-      slideObj.addText(node.detail, {
-        x: node.x + 0.14, y: node.y + node.h * 0.54, w: node.w - 0.28, h: node.h * 0.40,
-        fontFace: cjk, fontSize: 9, color: theme.muted, align: 'center', valign: 'top', margin: 0
+      slideObj.addText([
+        {
+          text: node.label,
+          options: { fontFace: cjk, fontSize: labelPt, bold: true, color: theme.title, breakLine: true, paraSpaceAfter: isShallow ? 1 : 3 }
+        },
+        {
+          text: node.detail,
+          options: { fontFace: cjk, fontSize: detailPt, color: theme.muted }
+        }
+      ], {
+        x: node.x + padX, y: node.y + 0.04, w: node.w - padX * 2, h: node.h - 0.08,
+        align: 'center', valign: 'middle', margin: 0
       });
     } else {
       slideObj.addText(node.label, {
-        x: node.x + 0.14, y: node.y + 0.08, w: node.w - 0.28, h: node.h - 0.16,
-        fontFace: cjk, fontSize: 11.5, bold: true, color: theme.title, align: 'center', valign: 'middle', margin: 0
+        x: node.x + padX, y: node.y + 0.06, w: node.w - padX * 2, h: node.h - 0.12,
+        fontFace: cjk, fontSize: labelPt, bold: true, color: theme.title, align: 'center', valign: 'middle', margin: 0
       });
     }
   }
@@ -1184,11 +1199,11 @@ export function renderFlowchartHtml(slide, deck, topIn, contentHIn, { inToPx, bo
         <div class="flow-diamond-text">${escapeHtml(node.label)}</div>
       </div>`);
     } else {
-      const radius = (node.kind === 'start' || node.kind === 'end') ? '999px' : '10px';
+      const radius = (node.kind === 'start' || node.kind === 'end') ? '22px' : '10px';
       const skew = (node.kind === 'io' || node.kind === 'data') ? 'transform:skewX(-10deg);' : '';
       const unskew = (node.kind === 'io' || node.kind === 'data') ? 'transform:skewX(10deg);' : '';
       parts.push(box(`flow-${node.id}`, node.x, node.y, node.w, node.h,
-        `padding:8px 12px;border-radius:${radius};background:${hexCss(tone.fill)};border:2px solid ${hexCss(tone.stroke)};display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;${skew}`,
+        `padding:5px 8px;border-radius:${radius};background:${hexCss(tone.fill)};border:2px solid ${hexCss(tone.stroke)};display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;${skew}`,
         `<div style="${unskew}width:100%;">
           <div class="diag-node-title">${escapeHtml(node.label)}</div>
           ${node.detail ? `<div class="diag-node-detail">${escapeHtml(node.detail)}</div>` : ''}
@@ -1249,15 +1264,28 @@ export function computeSequenceLayout(slide, topY, contentH) {
     let labelPos = { x: areaX + areaW / 2, y: y - 0.16 };
     if (src && dst) {
       if (isSelf) {
-        const loopW = Math.min(0.95, stepX * 0.45 || 0.85);
+        const loopW = Math.min(0.85, stepX * 0.42 || 0.78);
         const loopH = Math.min(0.28, (msgStepY || 0.4) * 0.45);
-        points = [
-          { x: src.cx, y },
-          { x: src.cx + loopW, y },
-          { x: src.cx + loopW, y: y + loopH },
-          { x: src.cx, y: y + loopH }
-        ];
-        labelPos = { x: src.cx + loopW + 0.08, y: y + loopH / 2, align: 'left' };
+        const labelText = `${idx + 1}. ${msg.label}`;
+        const estPillW = Math.min(3.4, Math.max(1.1, visualUnits(labelText) * 0.12 + 0.34));
+        const flipLeft = (src.cx + loopW + 0.08 + estPillW > 12.92) && (src.cx - loopW - 0.08 - estPillW >= 0.38);
+        if (flipLeft) {
+          points = [
+            { x: src.cx, y },
+            { x: src.cx - loopW, y },
+            { x: src.cx - loopW, y: y + loopH },
+            { x: src.cx, y: y + loopH }
+          ];
+          labelPos = { x: src.cx - loopW - 0.08, y: y + loopH / 2, align: 'right' };
+        } else {
+          points = [
+            { x: src.cx, y },
+            { x: src.cx + loopW, y },
+            { x: src.cx + loopW, y: y + loopH },
+            { x: src.cx, y: y + loopH }
+          ];
+          labelPos = { x: src.cx + loopW + 0.08, y: y + loopH / 2, align: 'left' };
+        }
       } else {
         points = [{ x: src.cx, y }, { x: dst.cx, y }];
         labelPos = { x: (src.cx + dst.cx) / 2, y: y - 0.16, align: 'center' };
@@ -1322,7 +1350,10 @@ export function renderSequenceToPptx(slideObj, slide, deck, topY, contentH) {
     });
     const text = `${msg.number}. ${msg.label}`;
     const pillW = Math.min(3.4, Math.max(1.1, visualUnits(text) * 0.12 + 0.34));
-    const pillX = msg.labelPos.align === 'left' ? msg.labelPos.x : msg.labelPos.x - pillW / 2;
+    const rawPillX = msg.labelPos.align === 'left'
+      ? msg.labelPos.x
+      : (msg.labelPos.align === 'right' ? msg.labelPos.x - pillW : msg.labelPos.x - pillW / 2);
+    const pillX = Math.max(0.38, Math.min(12.95 - pillW, rawPillX));
     const pillY = msg.labelPos.y - 0.12;
     slideObj.addShape('roundRect', {
       x: pillX, y: pillY, w: pillW, h: 0.25, rectRadius: 0.12,
@@ -1373,11 +1404,15 @@ export function renderSequenceHtml(slide, deck, topIn, contentHIn, { inToPx, box
     defs.push(svgMarkerDef(markerId, color));
     lines.push(svgPolyline(msg.points, { color, width: 2.2, dashed: msg.style === 'dashed', markerId, bidirectional: Boolean(msg.bidirectional), scaleX, scaleY }));
     const text = `${msg.number}. ${msg.label}`;
-    const cx = msg.labelPos.align === 'left' ? msg.labelPos.x * scaleX + Math.min(160, visualUnits(text) * 6 + 20) : msg.labelPos.x * scaleX;
-    const cy = msg.labelPos.y * scaleY;
     const w = Math.min(330, Math.max(100, Math.round(visualUnits(text) * 11.5 + 28)));
+    const rawLeft = msg.labelPos.align === 'left'
+      ? msg.labelPos.x * scaleX
+      : (msg.labelPos.align === 'right' ? msg.labelPos.x * scaleX - w : msg.labelPos.x * scaleX - w / 2);
+    const rectLeft = Math.max(36, Math.min(1244 - w, rawLeft));
+    const cx = rectLeft + w / 2;
+    const cy = msg.labelPos.y * scaleY;
     labels.push(`<g>
-      <rect x="${(cx - w / 2).toFixed(1)}" y="${(cy - 12).toFixed(1)}" width="${w}" height="24" rx="12" fill="${hexCss(theme.bg)}" stroke="${hexCss(color)}" stroke-width="1.1"/>
+      <rect data-svg-box="seq-msg-${msg.number}" x="${rectLeft.toFixed(1)}" y="${(cy - 12).toFixed(1)}" width="${w}" height="24" rx="12" fill="${hexCss(theme.bg)}" stroke="${hexCss(color)}" stroke-width="1.1"/>
       <text x="${cx.toFixed(1)}" y="${(cy + 4).toFixed(1)}" text-anchor="middle" fill="${hexCss(theme.title)}" font-size="12" font-weight="700">${escapeHtml(text)}</text>
     </g>`);
   });

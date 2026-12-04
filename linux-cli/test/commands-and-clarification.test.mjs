@@ -87,13 +87,14 @@ test('clarificationResponse supports prompt option index, prompt free text, and 
 
 test('createStdioApprovalIO queues approval and clarification lines in order', async () => {
   const stdin = new PassThrough();
-  const stderr = sink();
+  const stderr = new PassThrough();
   const io = createStdioApprovalIO({ stdin, stderr });
   try {
     const p1 = io.readApprovalLine();
     const p2 = io.readClarificationLine({ payload: { options: [{ optionId: 'option-1', label: 'A' }] } });
-    stdin.write('y\n1\n');
+    stdin.write('y\n');
     assert.equal(await p1, 'y');
+    stdin.write('1\n');
     assert.equal(await p2, '1');
   } finally {
     io.close();

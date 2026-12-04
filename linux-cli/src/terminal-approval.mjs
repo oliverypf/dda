@@ -1,50 +1,68 @@
 import { createInterface } from 'node:readline';
 
 /**
- * Build the approval IO that bin/dda.mjs hands to main(). The terminal reader
- * is created lazily, so commands that never ask for approval never touch
- * stdin and the process can exit as soon as the runtime finishes.
+ * Build the interactive IO that bin/dda.mjs hands to main(). The terminal
+ * reader is created lazily, so commands that never ask for approval or
+ * clarification never touch stdin and the process can exit as soon as the
+ * runtime finishes.
  *
  * - readApprovalLine(event) asks one y/N question on the terminal. Questions
  *   are answered one at a time in request order. EOF or a closed terminal
  *   answers "n", so a missing human never turns into an approval.
- * - approvalInput is the stream `--approval-mode jsonl` reads approval
- *   responses from (stdin by default).
+ * - readClarificationLine(event) asks one clarification question on the same
+ *   serialized terminal queue. EOF answers "".
+ * - approvalInput is the stream `--approval-mode jsonl` reads
+ *   approval_response and clarification_response lines from (stdin by default).
  */
 export function createStdioApprovalIO({ stdin = process.stdin, stderr = process.stderr } = {}) {
   let reader;
   let closed = false;
   let queue = Promise.resolve();
-  const waiting = new Set();
+  const bufferedLines = [];
+  let activeWaiter;
 
   const ensureReader = () => {
     if (closed) return undefined;
     if (reader) return reader;
     reader = createInterface({ input: stdin, output: stderr, terminal: Boolean(stdin?.isTTY && stderr?.isTTY) });
+    reader.on('line', (line) => {
+      if (activeWaiter) {
+        const waiter = activeWaiter;
+        activeWaiter = undefined;
+        waiter.resolve(typeof line === 'string' ? line : waiter.fallback);
+        return;
+      }
+      bufferedLines.push(line);
+    });
     reader.once('close', () => {
       closed = true;
       reader = undefined;
-      for (const entry of waiting) entry.resolve(entry.fallback);
-      waiting.clear();
+      if (activeWaiter) {
+        const waiter = activeWaiter;
+        activeWaiter = undefined;
+        waiter.resolve(waiter.fallback);
+      }
     });
     return reader;
   };
 
   const askPrompt = (promptText, fallback) => new Promise((resolve) => {
+    if (bufferedLines.length > 0) {
+      const nextLine = bufferedLines.shift();
+      try { stderr?.write?.(promptText); } catch { /* ignore */ }
+      resolve(typeof nextLine === 'string' ? nextLine : fallback);
+      return;
+    }
     const active = ensureReader();
     if (!active) {
       resolve(fallback);
       return;
     }
-    const entry = { resolve, fallback };
-    waiting.add(entry);
+    activeWaiter = { resolve, fallback };
     try {
-      active.question(promptText, (answer) => {
-        waiting.delete(entry);
-        resolve(typeof answer === 'string' ? answer : fallback);
-      });
+      stderr?.write?.(promptText);
     } catch {
-      waiting.delete(entry);
+      if (activeWaiter?.resolve === resolve) activeWaiter = undefined;
       resolve(fallback);
     }
   });
@@ -70,8 +88,11 @@ export function createStdioApprovalIO({ stdin = process.stdin, stderr = process.
       closed = true;
       reader?.close();
       reader = undefined;
-      for (const entry of waiting) entry.resolve(entry.fallback);
-      waiting.clear();
+      if (activeWaiter) {
+        const waiter = activeWaiter;
+        activeWaiter = undefined;
+        waiter.resolve(waiter.fallback);
+      }
     }
   };
 }

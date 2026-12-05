@@ -1637,6 +1637,49 @@ test('normalizeModelToolArguments maps common grep/find and process bound aliase
     path: 'runtime/src'
   });
 
+  const grepMaxLines = normalizeModelToolArguments('workspace.grep', {
+    path: 'docs/AGENT_HARNESS_DESIGN.md',
+    query: '^## ',
+    regex: true,
+    maxLines: 40,
+    context_lines: 2
+  });
+  assert.deepEqual(grepMaxLines.args, {
+    path: 'docs/AGENT_HARNESS_DESIGN.md',
+    query: '^## ',
+    isRegex: true,
+    maxMatches: 40,
+    contextLines: 2
+  });
+
+  const grepInvalidMaxLines = normalizeModelToolArguments('workspace.grep', {
+    path: 'docs/AGENT_HARNESS_DESIGN.md',
+    query: '^## ',
+    maxLines: '40'
+  });
+  assert.equal(grepInvalidMaxLines.args.maxLines, '40');
+
+  const readMaxLines = normalizeModelToolArguments('workspace.read', {
+    path: 'docs/AGENT_HARNESS_DESIGN.md',
+    startLine: 21,
+    maxLines: 30
+  });
+  assert.deepEqual(readMaxLines.args, {
+    path: 'docs/AGENT_HARNESS_DESIGN.md',
+    startLine: 21,
+    endLine: 50
+  });
+
+  const readMaxLinesFromStart = normalizeModelToolArguments('workspace.read', {
+    path: 'docs/AGENT_HARNESS_DESIGN.md',
+    maxLines: 50
+  });
+  assert.deepEqual(readMaxLinesFromStart.args, {
+    path: 'docs/AGENT_HARNESS_DESIGN.md',
+    startLine: 1,
+    endLine: 50
+  });
+
   const findAlias = normalizeModelToolArguments('workspace.find', {
     query: '*.test.mjs',
     limit: 20
@@ -1725,7 +1768,7 @@ test('task-runner normalizes workspace.grep pattern and shell.execute maxInput w
           type: 'tool-call',
           id: 'grep-pattern-alias',
           name: 'workspace.grep',
-          arguments: JSON.stringify({ path: 'runtime/src/presentation-builder.mjs', pattern: 'PRESENTATION_LAYOUTS' })
+          arguments: JSON.stringify({ path: 'runtime/src/presentation-builder.mjs', pattern: 'PRESENTATION_LAYOUTS', maxLines: 150 })
         };
         yield {
           type: 'tool-call',
@@ -1763,7 +1806,7 @@ test('task-runner normalizes workspace.grep pattern and shell.execute maxInput w
   });
   assert.equal(result.text, 'Completed alias and validation checks.');
   assert.equal(grepCalls.length, 1);
-  assert.deepEqual(grepCalls[0], { path: 'runtime/src/presentation-builder.mjs', query: 'PRESENTATION_LAYOUTS' });
+  assert.deepEqual(grepCalls[0], { path: 'runtime/src/presentation-builder.mjs', query: 'PRESENTATION_LAYOUTS', maxMatches: 100 });
   assert.equal(shellCalls.length, 1);
   assert.equal(shellCalls[0].maxOutputChars, 32768);
   assert.equal('maxInput' in shellCalls[0], false);

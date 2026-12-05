@@ -42,14 +42,16 @@ interface ResponseFrame extends ProviderResponse {
 
 export class ResponsesStream extends ModelEventStream {
   private readonly onText: (text: string) => void;
+  private readonly onThinking?: (text: string) => void;
   private text: string = '';
   private completed: boolean = false;
   private usage?: ModelUsage;
   private items: Map<number, OutputItem> = new Map();
 
-  constructor(onText: (text: string) => void) {
+  constructor(onText: (text: string) => void, onThinking?: (text: string) => void) {
     super();
     this.onText = onText;
+    this.onThinking = onThinking;
   }
 
   protected frame(payload: string, eventName: string): void {
@@ -58,7 +60,11 @@ export class ResponsesStream extends ModelEventStream {
     if (frame.error || type === 'error' || type === 'response.failed' || type === 'response.incomplete') {
       throw new Error('模型服务未能完成本次响应。');
     }
-    if (type === 'response.output_text.delta' || type === 'response.refusal.delta') {
+    if (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta') {
+      if (typeof frame.delta === 'string' && this.onThinking) {
+        this.onThinking(frame.delta);
+      }
+    } else if (type === 'response.output_text.delta' || type === 'response.refusal.delta') {
       if (typeof frame.delta === 'string') {
         this.text += frame.delta;
         this.onText(frame.delta);

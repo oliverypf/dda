@@ -8,13 +8,22 @@ import { fromBufferPromise } from 'yauzl';
 import { MAX_PPTX_BYTES, readPptxMetadataFromFileHandle } from './decision/pptx-metadata.mjs';
 import { RECOVERY_LINEAGE_RUN_LIMIT } from './side-effect-step-reconcile.mjs';
 
-const makeOutput = /\b(?:create|generate|produce|export|save|write|deliver|convert)\b|\b(?:make|build|draft|prepare)(?=\s+(?:a|an|the|my|our|one|\d+)?\s*(?:pptx?|powerpoint|presentations?|(?:slide\s+)?decks?|slides)\b)|转换为|转换成|转成|转为|整理成|做成|写成|汇总成|改写成|重做成|生成|创建|新建|制作|编写(?=(?:一个|一份|个)?\s*(?:生成|导出)脚本)|写入|写出|导出|输出|产出|保存为|另存为|交付|(?:做|写|出|整|画)一?(?:份|个|版|套)|(?:做|写|出|画)(?=\s*(?:pptx?|powerpoint|演示文稿|幻灯片|胶片|PPTX?))/giu;
+const makeOutput = /\b(?:create|generate|produce|export|save|write|deliver|convert|render)\b|\b(?:make|build|draft|prepare|design|develop)(?=\s+(?:a|an|the|my|our|one|new|another|\d+)?\s*(?:[\w-]+\s+){0,3}?(?:pptx?|powerpoint|presentations?|(?:slide\s+)?decks?|slides|short\s+dramas?|micro[- ]?dramas?|videos?|animations?|web\s*pages?|websites?|web\s*apps?|landing\s+pages?|html\s+pages?|mini[- ]?games?|games?|posters?|demos?|prototypes?|dashboards?)\b)|转换为|转换成|转成|转为|整理成|做成|写成|汇总成|改写成|重做成|生成|创建|新建|制作|重做|重写|渲染|编写(?=(?:一个|一份|个)?\s*(?:生成|导出)脚本)|写入|写出|导出|输出|产出|保存为|另存为|交付|(?:做|写|出|整|画|拍|录|编|打造|开发)一?(?:份|个|版|套|部|段|支|张|页|款)|(?:做|写|出|画)(?=\s*(?:pptx?|powerpoint|演示文稿|幻灯片|胶片|PPTX?))/giu;
 const prefixPresentationStyleCue = /(?:pptx?|powerpoint|演示文稿|幻灯片|胶片)\s*(?:风格|样式|模板|母版)/iu;
 const inputCue = /(?:\b(?:from|based on|using|by reading|read|inspect|about|explaining|summarizing|without changing)\b|基于|根据|参照|读取|使用(?!的)|不要修改|不改动|(?:已有|现有|既有)(?:的)?\s*(?:生成|导出|构建)?脚本|(?:运行|执行|调用)\s*(?:生成|导出|构建)脚本)/iu;
 const destinationCue = /(?:\b(?:as|into|named|called|save to|output to)\b|另存为|保存到|保存为|输出到|命名为|文件名为)/giu;
 const names = /[`“"']([^`”"'<>|\r\n]+?\.[a-z][a-z0-9]{0,11})[`”"']|((?:[a-z]:[\\/]|[\\/]{1,2})?(?:[\p{L}\p{N}_.@+-]+[\\/])*[\p{L}\p{N}_.@+-]+\.[a-z][a-z0-9]{0,11})(?![\p{Script=Latin}\d_])/giu;
 const documentationRequest = /(?:\b(?:how (?:do|to|can)|explain|instructions? (?:on|for)|do not|don't|without|never)\b|如何|怎样|怎么|请勿|不要|不用|无需|不必|示例命令|命令示例)/iu;
 const presentationKind = /(?:\b(?:pptx?|slide decks?|slides|powerpoint|presentations?)\b|演示文稿|幻灯片|胶片|PPTX?)/iu;
+const artifactKind = /(?:微?短剧|短视频|宣传片|宣传视频|介绍视频|演示视频|教学视频|视频|动画|网页|网站|前端页面|交互页面|演示页面|单页应用|小游戏|网页游戏|互动游戏|游戏|海报|交互(?:式)?(?:演示|demo|原型)|演示\s*demo|原型页|看板|仪表盘|\b(?:short\s+dramas?|micro[- ]?dramas?|promo\s+videos?|demo\s+videos?|videos?|animations?|web\s*pages?|websites?|web\s*apps?|landing\s+pages?|html\s+pages?|mini[- ]?games?|games?|posters?|interactive\s+demos?|prototypes?|dashboards?)\b)/iu;
+const nonDeliverableQuestionOrInspect = /(?:[?？]\s*$|^\s*(?:请|帮我|帮忙)?\s*(?:检查|核验|校验|验证|查看|看看|看一下|读取|分析|总结|梳理|评估|审查|评审|评价|解释|说明|回答|列出|比较|对比|排查|诊断|定位|修复|修好|修正|提交|推送|合并|拉取|编译|构建|打包|运行|执行|测试|安装)\b|^\s*(?:please\s+)?(?:check|verify|inspect|read|review|audit|explain|summari[sz]e|analy[sz]e|compare|diagnose|debug|fix|repair|commit|push|merge|pull|build|compile|run|test|install|what\s+is|why\s+|can\s+you\s+explain)\b)/iu;
+const freshCreationCue = /(?:(?:重新|再)?(?:制作|生成|创建|新建|产出|重做|重写|开发|打造|搭建|渲染)|(?:做|写|画|拍|录|编|出|整)(?:一|新|另)?(?:个|份|部|套|版|篇|段|支|张|页|款)|\b(?:create|generate|produce|make|build|author|develop|render|write)\s+(?:a|an|the|my|our|one|new|another)\s+)/iu;
+const chatOnlyObjectCue = /(?:总结|摘要|分析|说明|解释|回复|回答|问题|建议|意见|评论|评价|审查|清单|列表|诗|诗歌|邮件草稿|文案|话术|\b(?:summary|analysis|explanation|reply|answer|response|review|comment|list|question|poem|fix|patch|commit\s+message)\b)/iu;
+const verificationSidecarPath = /(?:^|\/)\.codex-tmp\/|\.(?:verify|check|audit|lint|test-report)\.json$|\.(?:log|tmp)$/iu;
+const deliverableFilePath = /\.(?:mp4|webm|mov|mkv|avi|mp3|wav|ogg|m4a|html?|svg|png|jpe?g|webp|gif|pdf|pptx?|docx?|xlsx?|csv|tsv|md|txt)$/iu;
+const deliverableDirPath = /(?:^|\/)(?:docs|artifacts|output|outputs|deliverables|dist|public|slides|demos?)\//iu;
+const staleReuseWording = /(?:(?:已有|已存在|已经存在|之前(?:已|已经)?(?:做过|生成|制作|产出|创建|完成|渲染)|工作区里?(?:已有|这部|已有现成|已经存在)|现成(?:的)?(?:产物|交付|成片|文件)|直接交付|无需(?:重新|再次)?(?:生成|制作|重做|渲染|修改|变更)|校验通过.{0,30}(?:完成|交付)|已完成并核验)|(?:already\s+(?:exists?|generated|created|built|rendered|completed|present)|existing\s+(?:artifact|deliverable|file)s?\s+(?:already\s+)?(?:satisf|pass|verified)|no\s+(?:changes?|rebuild|regeneration)\s+needed))/iu;
+const userReuseConfirmation = /(?:仅(?:复核|核验|验证|查看|保留|复用|检查)|不用重(?:做|新|写|渲|建)|无需重(?:做|新|写|渲|建)|不需要重(?:做|新|写|渲|建)|保持(?:现|原)有(?:不变)?|直接(?:复用|使用)(?:已有|现有|旧)|reuse\s+existing|keep\s+existing|verify\s+only|no\s+need\s+to\s+(?:recreate|rebuild|rerender))/iu;
 const numberToken = '(\\d+|[一二两三四五六七八九十百]+)';
 
 function quantity(token) {
@@ -64,12 +73,38 @@ function slideRequirements(prompt) {
   return { min, max, sourcePage: last || requirePath || requireUrl ? 'last' : sourcePage ? 'any' : undefined, requirePath, requireUrl };
 }
 
+export function isFreshCreationPrompt(prompt) {
+  const cleaned = String(prompt ?? '').replace(/```[\s\S]*?```/gu, '').trim();
+  if (!cleaned || nonDeliverableQuestionOrInspect.test(cleaned)) return false;
+  for (const clause of cleaned.split(/[。；;！？\n]|(?<=\w)\.\s+/u)) {
+    const trimmed = clause.trim();
+    if (!trimmed) continue;
+    const match = freshCreationCue.exec(trimmed);
+    if (!match) continue;
+    const prefix = trimmed.slice(0, match.index);
+    if (documentationRequest.test(prefix)) continue;
+    const tail = trimmed.slice(match.index + match[0].length).split(inputCue, 1)[0];
+    if (chatOnlyObjectCue.test(tail)) continue;
+    return true;
+  }
+  return false;
+}
+
+const isVerificationSidecar = (filePath) => verificationSidecarPath.test(key(filePath));
+const isLikelyDeliverableFile = (filePath) => {
+  const normalized = key(filePath);
+  return deliverableFilePath.test(normalized) || deliverableDirPath.test(normalized);
+};
+const userConfirmedExistingReuse = (clarificationAnswers = []) => (Array.isArray(clarificationAnswers) ? clarificationAnswers : [])
+  .some((item) => typeof item?.answer === 'string' && userReuseConfirmation.test(item.answer));
+
 // A file mentioned for reading is input. Only an explicit creation/output clause
 // supplies mandatory targets. Executor text can locate a file but cannot prove it.
 export function requestedDeliverables(prompt) {
   const paths = new Set();
   const formats = new Map();
   const deckRequirements = new Map();
+  let artifactLabel;
   let activeDecks = [];
   const appendRules = text => {
     // Strip input descriptions and file names before interpreting slide counts
@@ -78,7 +113,9 @@ export function requestedDeliverables(prompt) {
       .join(' ').replace(names, ' ');
     for (const key of activeDecks) deckRequirements.set(key, (deckRequirements.get(key) ?? '') + ' ' + rules);
   };
-  for (const clause of String(prompt ?? '').replace(/```[\s\S]*?```/gu, '').split(/[。；;！？\n]|(?<=\w)\.\s+/u)) {
+  const strippedPrompt = String(prompt ?? '').replace(/```[\s\S]*?```/gu, '');
+  const promptIsQuestion = /[?？]\s*$/u.test(strippedPrompt.trim());
+  for (const clause of strippedPrompt.split(/[。；;！？\n]|(?<=\w)\.\s+/u)) {
     // In 已有生成脚本 and 新建生成脚本, 生成 describes the script. Keep
     // the outer creation verb (if any) and the name in its object.
     const commands = [...clause.matchAll(makeOutput)].filter(match => {
@@ -105,11 +142,11 @@ export function requestedDeliverables(prompt) {
       if (presentationKind.test(object)
         || (/\bdeck\b/iu.test(object) && /\bslides?\b/iu.test(tail))
         || (named.length === 0 && prefixPresentationStyleCue.test(prefix))) formatNames.add('pptx');
-      for (const token of object.matchAll(/\b(json|csv|tsv|txt|md|pdf|docx|xlsx|excel|word)\b/giu)) {
+      for (const token of object.matchAll(/\b(json|csv|tsv|txt|md|pdf|docx|xlsx|excel|word|html|svg|mp4|webm)\b/giu)) {
         const term = token[1].toLowerCase();
         const after = object.slice(token.index + term.length);
         const before = object.slice(0, token.index);
-        const fileNoun = /^\s*(?:files?\b|documents?\b|reports?\b|workbooks?\b|spreadsheets?\b|文件|文档|报告|工作簿|表格)/iu.test(after);
+        const fileNoun = /^\s*(?:files?\b|documents?\b|reports?\b|workbooks?\b|spreadsheets?\b|pages?\b|videos?\b|diagrams?\b|文件|文档|报告|工作簿|表格|页面|网页|视频|短剧|成片|动画|图|图表|架构图|流程图|矢量图)/iu.test(after);
         const listEnd = /^\s*(?:$|[,.，。]|各一[份个]|and\b|和|与)/iu.test(after);
         if (!fileNoun && (!listEnd || /(?:介绍|解释|关于|\b(?:about|for))\s*$/iu.test(before))) continue;
         if (term === 'word' && !fileNoun) continue;
@@ -121,6 +158,11 @@ export function requestedDeliverables(prompt) {
         formats.set(format, Math.max(formats.get(format) ?? 1, count ? quantity(count[1]) : 1));
         if (format === 'pptx' && !activeDecks.length) activeDecks.push('.pptx');
       }
+      if (!promptIsQuestion && !nonDeliverableQuestionOrInspect.test(clause.trim())
+        && named.length === 0 && formatNames.size === 0 && !artifactLabel) {
+        const artifactMatch = artifactKind.exec(object);
+        if (artifactMatch) artifactLabel = artifactMatch[0].trim();
+      }
       appendRules(tail);
     }
   }
@@ -131,30 +173,34 @@ export function requestedDeliverables(prompt) {
     const named = specs.filter(spec => spec.path?.toLowerCase().endsWith(extension)).length;
     if (count > named) specs.push({ extension, count, ...(format === 'pptx' ? { presentation: slideRequirements(deckRequirements.get(extension) ?? '') } : {}) });
   }
+  if (specs.length === 0 && artifactLabel) {
+    specs.push({ kind: 'artifact', label: artifactLabel });
+  }
   return specs;
 }
 
 const key = value => String(value ?? '').replaceAll('\\', '/').replace(/^\.\//u, '');
 const samePath = (a, b) => process.platform === 'win32' ? key(a).toLowerCase() === key(b).toLowerCase() : key(a) === key(b);
 const sameFile = (a, b) => b?.isFile() && ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every(k => a[k] === b[k]);
-const checked = (id, status, message, evidence = []) => ({ id, status, message, evidence });
+const checked = (id, status, message, evidence = [], extra = {}) => ({ id, status, message, evidence, ...extra });
 const escapeRegex = value => String(value).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 
-function parsePptxVersionStem(path) {
+function parseVersionedDeliverableStem(path) {
   const normalized = key(path);
-  if (extname(normalized).toLowerCase() !== '.pptx') return undefined;
-  const withoutExt = normalized.slice(0, -'.pptx'.length);
+  const ext = extname(normalized).toLowerCase();
+  if (!['.pptx', '.mp4', '.webm', '.html'].includes(ext)) return undefined;
+  const withoutExt = normalized.slice(0, -ext.length);
   const match = /^(.*?)([-_])v(\d+)$/iu.exec(withoutExt);
   if (match && match[1] && !/[\\/]$/u.test(match[1])) {
-    return { stem: match[1], version: Math.max(1, Number.parseInt(match[3], 10)) };
+    return { stem: match[1], ext, version: Math.max(1, Number.parseInt(match[3], 10)) };
   }
-  return { stem: withoutExt, version: 1 };
+  return { stem: withoutExt, ext, version: 1 };
 }
 
-function versionedPptxSiblings(targetPath, candidatePaths) {
-  const base = parsePptxVersionStem(targetPath);
+function versionedDeliverableSiblings(targetPath, candidatePaths) {
+  const base = parseVersionedDeliverableStem(targetPath);
   if (!base) return [];
-  const pattern = new RegExp(`^${escapeRegex(base.stem)}[-_]v(\\d+)\\.pptx$`, process.platform === 'win32' ? 'iu' : 'u');
+  const pattern = new RegExp(`^${escapeRegex(base.stem)}[-_]v(\\d+)${escapeRegex(base.ext)}$`, process.platform === 'win32' ? 'iu' : 'u');
   return candidatePaths
     .map(path => {
       const normalized = key(path);
@@ -295,7 +341,7 @@ export function checkpointDeliverables({ events = [], sourceRunId, checkpointDig
     if (checkpointIndex <= run.indexOf(creations[0])) break;
     for (const event of run.slice(run.indexOf(creations[0]) + 1, checkpointIndex).reverse()) {
       const data = payload(event);
-      if (event.kind === 'TaskFileWritten' && ['file.write', 'file.patch', 'presentation.build'].includes(data.name) && validDigest(data.outputDigest)) add(data.path, data.contentDigest);
+      if (event.kind === 'TaskFileWritten' && ['file.write', 'file.patch', 'presentation.build', 'drama.build'].includes(data.name) && validDigest(data.outputDigest)) add(data.path, data.contentDigest);
       if (event.kind === 'DeliverableFileVerified' && data.goalDigest === goalDigest) add(data.path, data.contentDigest);
       if (event.kind === 'BuildTestProcessObserved' && data.receipt?.exitCode === 0 && !data.receipt.aborted && !data.receipt.timedOut) {
         for (const file of data.receipt.artifacts ?? []) if (file.disposition === 'GENERATED') {
@@ -312,24 +358,113 @@ export function checkpointDeliverables({ events = [], sourceRunId, checkpointDig
 
 export async function prepareDeliverableVerification({ prompt, declaredSpecs, resolveFile, startedAtMs, recoveredFiles = [], recordFile }) {
   const specs = Array.isArray(declaredSpecs) ? declaredSpecs : requestedDeliverables(prompt);
+  const checkStaleReuse = !Array.isArray(declaredSpecs) && specs.length === 0 && isFreshCreationPrompt(prompt);
+  const promptPaths = [...String(prompt ?? '').matchAll(names)].map(match => key(match[1] ?? match[2]));
   const baseline = new Map();
   for (const { path } of specs) {
     if (path) baseline.set(key(path), await inspect(path, resolveFile, false).catch(() => undefined));
   }
-  return async ({ actions = [], receipts = [], answer = '', onProcessArtifact, onVerifiedFile, onVerifiedPresentation } = {}) => {
-    if (!specs.length) return [];
+  return async ({ actions = [], receipts = [], answer = '', clarificationAnswers = [], onProcessArtifact, onVerifiedFile, onVerifiedPresentation } = {}) => {
+    if (!specs.length && !checkStaleReuse) return [];
+    const reuseConfirmed = userConfirmedExistingReuse(clarificationAnswers);
     const writes = actions.filter(a => a.state === 'SUCCEEDED' && a.invocationAttempted !== false);
-    const fileWrites = writes.filter(a => ['file.write', 'file.patch', 'presentation.build'].includes(a.name) && a.contentDigest && a.path);
+    const fileWrites = writes.filter(a => ['file.write', 'file.patch', 'presentation.build', 'drama.build'].includes(a.name) && a.contentDigest && a.path);
     const recorded = receipts.filter(r => r.exitCode === 0 && !r.aborted && !r.timedOut).flatMap(r => r.artifacts ?? []);
     const windows = writes.filter(a => ['shell.execute', 'test.execute'].includes(a.name) && a.processWindow)
       .map(a => a.processWindow);
     const reported = [...String(answer).matchAll(names)].map(match => key(match[1] ?? match[2]));
     const candidates = [...new Set([...fileWrites, ...recorded, ...recoveredFiles].map(a => key(a.path)).concat(reported))];
+    const hasProcessWrite = (file, allowInPlaceOverwrite = false) => {
+      const changed = baseline.has(key(file.path))
+        ? baseline.get(key(file.path))?.digest !== file.digest
+        : (allowInPlaceOverwrite ? (file.created >= startedAtMs || file.modified >= startedAtMs) : file.created >= startedAtMs);
+      return changed && windows.some(w => Number.isFinite(w.startedAtMs) && Number.isFinite(w.endedAtMs)
+        && w.startedAtMs >= startedAtMs && file.modified >= w.startedAtMs - 1 && file.modified < w.endedAtMs + 1);
+    };
+    const isFreshForPath = (path, file, allowInPlaceOverwrite = false) => {
+      const receipt = fileWrites.some(a => samePath(a.path, path) && a.contentDigest === file.digest)
+        || recorded.some(a => samePath(a.path, path) && a.sha256 === file.digest && a.disposition === 'GENERATED');
+      const processWrite = hasProcessWrite(file, allowInPlaceOverwrite);
+      const recovered = recoveredFiles.some(a => samePath(a.path, path) && a.digest === file.digest);
+      return { receipt, processWrite, fresh: receipt || processWrite, recovered };
+    };
+    if (checkStaleReuse) {
+      if (reuseConfirmed) return [];
+      const primaryCandidates = candidates.filter(path => !isVerificationSidecar(path));
+      const staleFiles = [];
+      const staleEvidence = [];
+      for (const path of primaryCandidates) {
+        const file = await inspect(path, resolveFile, false).catch(() => undefined);
+        if (!file) continue;
+        const status = isFreshForPath(path, file, true);
+        if (status.fresh || status.recovered) return [];
+        const citedInAnswer = reported.some(item => samePath(item, path));
+        const mentionedInPrompt = promptPaths.some(item => samePath(item, path));
+        if (citedInAnswer && !mentionedInPrompt
+          && (isLikelyDeliverableFile(path) || staleReuseWording.test(String(answer)))) {
+          staleFiles.push(path);
+          staleEvidence.push(file.digest);
+        }
+      }
+      if (!staleFiles.length) return [];
+      return [checked(
+        'deliverable-stale-reuse',
+        'FAIL',
+        `仅检查或引用了工作区已有历史产物（${staleFiles.slice(0, 3).join('、')}），本次创作/制作任务尚未实际写入或新生成任何交付文件`,
+        staleEvidence.slice(0, 4),
+        { staleReuse: true }
+      )];
+    }
     const checks = [];
     for (const spec of specs) {
+      if (spec.kind === 'artifact') {
+        if (reuseConfirmed) {
+          checks.push(checked('deliverable-' + checks.length, 'PASS', `${spec.label} — 已按用户澄清确认保留或复核现有产物`));
+          continue;
+        }
+        const primaryOptions = candidates.filter(path => !isVerificationSidecar(path));
+        const staleCited = [];
+        const staleEvidence = [];
+        let artifactPassed;
+        for (const path of primaryOptions) {
+          const file = await inspect(path, resolveFile, true).catch(() => undefined);
+          if (!file) continue;
+          const { fresh, recovered } = isFreshForPath(path, file, true);
+          if (fresh || recovered) {
+            if (!file.unverifiable && !file.invalid) {
+              onVerifiedFile?.(path, file.digest);
+              if (fresh && recordFile) await recordFile(path, file.digest);
+              artifactPassed = checked('deliverable-' + checks.length, 'PASS', `${path} — 已核对本次交付产物`, [file.digest]);
+              break;
+            }
+          } else if (reported.some(item => samePath(item, path)) && !promptPaths.some(item => samePath(item, path))) {
+            staleCited.push(path);
+            staleEvidence.push(file.digest);
+          }
+        }
+        if (artifactPassed) {
+          checks.push(artifactPassed);
+        } else if (staleCited.length > 0) {
+          checks.push(checked(
+            'deliverable-' + checks.length,
+            'FAIL',
+            `${spec.label} — 仅检查或引用了工作区已有历史文件（${staleCited.slice(0, 3).join('、')}），本次任务尚未实际写入或新生成任何交付产物`,
+            staleEvidence.slice(0, 4),
+            { staleReuse: true }
+          ));
+        } else {
+          checks.push(checked(
+            'deliverable-' + checks.length,
+            'FAIL',
+            `${spec.label} — 本次任务尚未实际写入或生成可核对的交付产物`
+          ));
+        }
+        continue;
+      }
       const versionedFallbacks = spec.path && (baseline.get(key(spec.path))
-        || (extname(spec.path).toLowerCase() === '.pptx' && fileWrites.some(a => a.name === 'presentation.build')))
-        ? versionedPptxSiblings(spec.path, candidates).filter(path => !samePath(path, spec.path))
+        || (extname(spec.path).toLowerCase() === '.pptx' && fileWrites.some(a => a.name === 'presentation.build'))
+        || (['.mp4', '.webm', '.html'].includes(extname(spec.path).toLowerCase()) && fileWrites.some(a => a.name === 'drama.build')))
+        ? versionedDeliverableSiblings(spec.path, candidates).filter(path => !samePath(path, spec.path))
         : [];
       const options = spec.path
         ? [spec.path, ...versionedFallbacks]
@@ -339,17 +474,14 @@ export async function prepareDeliverableVerification({ prompt, declaredSpecs, re
       for (const path of options) {
         const file = await inspect(path, resolveFile, true).catch(() => undefined);
         if (!file) continue;
-        const original = baseline.get(key(path));
-        const receipt = fileWrites.some(a => samePath(a.path, path) && a.contentDigest === file.digest)
-          || recorded.some(a => samePath(a.path, path) && a.sha256 === file.digest && a.disposition === 'GENERATED');
-        const changed = baseline.has(key(path)) ? original?.digest !== file.digest : file.created >= startedAtMs;
-        const processWrite = changed && windows.some(w => Number.isFinite(w.startedAtMs) && Number.isFinite(w.endedAtMs)
-          && w.startedAtMs >= startedAtMs && file.modified >= w.startedAtMs - 1 && file.modified < w.endedAtMs + 1);
-        const fresh = receipt || processWrite;
-        const recovered = recoveredFiles.some(a => samePath(a.path, path) && a.digest === file.digest);
+        const { processWrite, fresh, recovered } = isFreshForPath(path, file, false);
         const evidence = [file.digest];
         let problem;
-        if (!fresh && !recovered) problem = '没有此任务写入当前文件版本的证据';
+        let staleReuse = false;
+        if (!fresh && !recovered && !reuseConfirmed) {
+          problem = '没有此任务写入当前文件版本的证据';
+          staleReuse = true;
+        }
         else if (file.unverifiable) problem = '文件超过当前结构检查的读取上限';
         else if (file.invalid) problem = '文件格式损坏或不受支持';
         else if (spec.presentation) {
@@ -363,7 +495,13 @@ export async function prepareDeliverableVerification({ prompt, declaredSpecs, re
             }
           }
         }
-        outcome = checked('deliverable-' + checks.length, problem ? 'FAIL' : 'PASS', path + ' — ' + (problem ?? '已核对本次交付文件'), evidence);
+        outcome = checked(
+          'deliverable-' + checks.length,
+          problem ? 'FAIL' : 'PASS',
+          path + ' — ' + (problem ?? (reuseConfirmed && !fresh && !recovered ? '已按用户澄清确认保留或复核现有文件' : '已核对本次交付文件')),
+          evidence,
+          staleReuse ? { staleReuse: true } : {}
+        );
         if (!problem) {
           onVerifiedFile?.(path, file.digest);
           if (onVerifiedPresentation && file.deck) {

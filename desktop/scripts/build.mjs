@@ -1,8 +1,17 @@
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { projectPaths } from './windows-path.mjs';
+import { DESKTOP_FRONTEND_REQUIRED_FILES, ensureDesktopDependencies } from './ensure-build-deps.mjs';
 
 const { desktopRoot } = projectPaths(import.meta.url);
+const ensured = await ensureDesktopDependencies({
+  desktopRoot,
+  requiredFiles: DESKTOP_FRONTEND_REQUIRED_FILES
+});
+if (!ensured.ok) {
+  process.exit(ensured.exitCode || 1);
+}
+
 const run = (command, args) => {
   const result = spawnSync(command, args, {
     cwd: desktopRoot,

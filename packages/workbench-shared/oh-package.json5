@@ -1,0 +1,9 @@
+{
+  "name": "@dda/workbench-shared",
+  "version": "1.0.0",
+  "description": "Shared cross-platform domain logic for Windows desktop and HarmonyOS dda workbench.",
+  "main": "Index.ets",
+  "author": "",
+  "license": "Apache-2.0",
+  "dependencies": {}
+}

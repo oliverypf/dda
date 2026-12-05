@@ -4,4 +4,4 @@ export {
   MIN_CONTEXT_LIMIT_TOKENS,
   parseContextLimitTokens,
   resolveContextLimitTokens
-} from '../../../runtime/src/model-context-limits.mjs';
+} from '../../../packages/workbench-shared/src/main/ets/model-context-limits';

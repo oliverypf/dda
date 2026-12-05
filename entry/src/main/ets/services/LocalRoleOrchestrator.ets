@@ -1,14 +1,23 @@
 import { http } from '@kit.NetworkKit';
 import { url, util } from '@kit.ArkTS';
+import { RoutingDecisionRecord, RoutingOptionRecord } from '@dda/workbench-shared';
 
 export const DEFAULT_JEV_ENDPOINT: string = 'https://api.typesafe.ai/v1/systemone';
 export const DEFAULT_JEV_MODEL: string = 'jev-latest';
+export const DEFAULT_JEV_TIMEOUT_MS: number = 1200;
+export const DEFAULT_JEV_FALLBACK_ENDPOINT: string = 'https://opencode.ai/zen/go/v1/systemone';
+export const DEFAULT_JEV_FALLBACK_MODEL: string = 'gemini-decision-1';
 const ROLE_QUESTION: string = 'Choose the role set for this task. Do not invent a role set.';
 
 export interface LocalJevConfig {
   endpoint: string;
   model: string;
   apiKey: string;
+  timeoutMs?: number;
+  fallbackEnabled?: boolean;
+  fallbackEndpoint?: string;
+  fallbackModel?: string;
+  fallbackApiKey?: string;
 }
 
 export type RoleModelCall = (system: string, input: string) => Promise<string>;
@@ -102,6 +111,11 @@ export function validateJevEndpoint(input: string): string {
   return parsed.href;
 }
 
+export function normalizeJevTimeoutMs(value: number | undefined): number {
+  if (value === undefined || !Number.isInteger(value)) { return 30000; }
+  return Math.max(100, Math.min(10000, value));
+}
+
 function roleRequest(model: string, taskId: string, goal: string): string {
   const criteria: Record<string, string> = {
     'executor-only': 'One executor turn for a direct answer or lookup that does not need a plan.',
@@ -149,18 +163,31 @@ interface ReviewInput {
 export class LocalRoleOrchestrator {
   private config: LocalJevConfig;
   private abortRequest?: () => void;
+  private cancelled: boolean = false;
+  lastDecision?: RoutingDecisionRecord;
 
   constructor(config: LocalJevConfig) {
-    this.config = { endpoint: validateJevEndpoint(config.endpoint), model: config.model.trim(), apiKey: config.apiKey.trim() };
+    const fallbackEndpoint = config.fallbackEndpoint && config.fallbackEndpoint.trim() ?
+      validateJevEndpoint(config.fallbackEndpoint) : undefined;
+    this.config = {
+      endpoint: validateJevEndpoint(config.endpoint),
+      model: config.model.trim(),
+      apiKey: config.apiKey.trim(),
+      timeoutMs: config.timeoutMs,
+      fallbackEnabled: config.fallbackEnabled === true,
+      fallbackEndpoint: fallbackEndpoint,
+      fallbackModel: config.fallbackModel?.trim(),
+      fallbackApiKey: config.fallbackApiKey?.trim()
+    };
   }
 
   cancel(): void {
+    this.cancelled = true;
     this.abortRequest?.();
   }
 
-  async selectRoles(taskId: string, goal: string): Promise<string> {
-    if (!this.config.apiKey || !this.config.model) { throw new Error('请填写独立的 Jev 凭据和模型名称。'); }
-    if (this.abortRequest) { throw new Error('Jev 正在选择角色，请等待当前请求结束。'); }
+  private async requestDecision(endpoint: string, model: string, apiKey: string, timeoutMs: number,
+    taskId: string, goal: string): Promise<string> {
     const req = http.createHttp();
     const decoder = util.TextDecoder.create('utf-8');
     let timeout: number = -1;
@@ -176,7 +203,7 @@ export class LocalRoleOrchestrator {
           if (ended) { resolve(text); }
         };
         this.abortRequest = () => reject(new Error('已取消 Jev 角色决策。'));
-        timeout = setTimeout(() => reject(new Error('Jev 角色决策超时，请重试。')), 30000);
+        timeout = setTimeout(() => reject(new Error('Jev 角色决策超时，请重试。')), timeoutMs);
         req.on('dataReceive', (data: ArrayBuffer) => {
           received += data.byteLength;
           if (received > 65536) { reject(new Error('Jev 返回的数据超过 64 KiB。')); return; }
@@ -187,11 +214,11 @@ export class LocalRoleOrchestrator {
           ended = true;
           finish();
         });
-        req.requestInStream(this.config.endpoint, {
+        req.requestInStream(endpoint, {
           method: http.RequestMethod.POST,
-          header: { 'Accept': 'application/json', 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + this.config.apiKey },
-          extraData: roleRequest(this.config.model, taskId, goal), usingCache: false,
-          maxRedirects: 0, connectTimeout: 10000, readTimeout: 30000
+          header: { 'Accept': 'application/json', 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
+          extraData: roleRequest(model, taskId, goal), usingCache: false,
+          maxRedirects: 0, connectTimeout: Math.min(10000, timeoutMs), readTimeout: timeoutMs
         }).then((code: number) => { status = code; finish(); }).catch(() => {
           reject(new Error('无法连接 Jev 服务，请检查 Jev 地址和网络后重试。'));
         });
@@ -202,6 +229,58 @@ export class LocalRoleOrchestrator {
       this.abortRequest = undefined;
       req.destroy();
     }
+  }
+
+  async selectRoles(taskId: string, goal: string): Promise<string> {
+    if (!this.config.apiKey || !this.config.model) { throw new Error('请填写独立的 Jev 凭据和模型名称。'); }
+    if (this.abortRequest) { throw new Error('Jev 正在选择角色，请等待当前请求结束。'); }
+    const startMs = Date.now();
+    const timeoutMs = normalizeJevTimeoutMs(this.config.timeoutMs);
+    let role = '';
+    let usedFallback = false;
+    let endpointUsed = this.config.endpoint;
+    try {
+      role = await this.requestDecision(this.config.endpoint, this.config.model, this.config.apiKey, timeoutMs, taskId, goal);
+    } catch (primaryErr) {
+      const canFallback = !this.cancelled && this.config.fallbackEnabled === true &&
+        !!this.config.fallbackEndpoint && !!this.config.fallbackModel && !!this.config.fallbackApiKey;
+      if (!canFallback) {
+        throw primaryErr as Error;
+      }
+      usedFallback = true;
+      endpointUsed = this.config.fallbackEndpoint!;
+      role = await this.requestDecision(this.config.fallbackEndpoint!, this.config.fallbackModel!,
+        this.config.fallbackApiKey!, timeoutMs, taskId, goal);
+    }
+    const options: RoutingOptionRecord[] = [
+      {
+        id: 'executor-only',
+        label: '直接执行（executor-only）',
+        adopted: role === 'executor-only',
+        reason: role === 'executor-only' ? '任务无需独立规划与复核' : '任务需要完整规划与复核流程'
+      },
+      {
+        id: 'full-roles',
+        label: '完整多角色（full-roles）',
+        adopted: role === 'full-roles',
+        reason: role === 'full-roles' ? '启用规划者 → 执行者 → 复核者' : '直接执行即可满足目标'
+      }
+    ];
+    this.lastDecision = {
+      id: 'dec-' + Date.now(),
+      runId: taskId,
+      threadId: '',
+      decisionType: 'SELECT_ROLE_SET',
+      role: role,
+      chosenId: role,
+      status: usedFallback ? 'FALLBACK_ADOPTED' : 'ADOPTED',
+      latencyMs: Math.max(1, Date.now() - startMs),
+      usedFallback: usedFallback,
+      endpointLabel: endpointUsed,
+      options: options,
+      createdAtMs: Date.now()
+    };
+    return role;
   }
 
   async plan(goal: string, ask: RoleModelCall): Promise<string> {

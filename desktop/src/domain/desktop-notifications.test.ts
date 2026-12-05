@@ -3,6 +3,7 @@ import {
   DesktopNoticePolicy,
   deliverDesktopNotice,
   desktopNoticeActivation,
+  normalizeNoticeTaskTitle,
   type DesktopNotice
 } from './desktop-notifications';
 
@@ -28,6 +29,25 @@ describe('DesktopNoticePolicy', () => {
     expect(policy.runFinished('run-1', false)).toEqual({ kind: 'TASK_COMPLETED', runId: 'run-1' });
     expect(policy.runFinished('run-1', true)).toBeUndefined();
     expect(policy.runFinished('run-2', true)).toEqual({ kind: 'TASK_FAILED', runId: 'run-2' });
+    expect(policy.runFinished('run-3', false, '  编译exe\n并验证  ')).toEqual({
+      kind: 'TASK_COMPLETED',
+      runId: 'run-3',
+      taskTitle: '编译exe 并验证'
+    });
+    expect(policy.runFinished('run-4', true, '   \r\n\t  ')).toEqual({
+      kind: 'TASK_FAILED',
+      runId: 'run-4'
+    });
+  });
+
+  it('normalizes and bounds task titles safely', () => {
+    expect(normalizeNoticeTaskTitle(undefined)).toBeUndefined();
+    expect(normalizeNoticeTaskTitle(' \n\t\u0000 ')).toBeUndefined();
+    expect(normalizeNoticeTaskTitle('修复登录页\r\n样式')).toBe('修复登录页 样式');
+    const longTitle = '任'.repeat(80);
+    expect(normalizeNoticeTaskTitle(longTitle)).toBe(`${'任'.repeat(60)}…`);
+    const emojiTitle = '🎉'.repeat(65);
+    expect(normalizeNoticeTaskTitle(emojiTitle)).toBe(`${'🎉'.repeat(60)}…`);
   });
 
   it('rejects empty identifiers and stays bounded', () => {

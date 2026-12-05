@@ -150,12 +150,12 @@ export const presentationWorkflow = Object.freeze({
     ],
     instructions: [
       'PowerPoint (.pptx) authoring workflow:',
-      '1. Target-scoped versioning & fresh authoring: Never overwrite or replace an existing .pptx file by default—when the chosen target path already exists, presentation.build auto-creates a versioned filename (e.g. name-v2.pptx) unless overwrite is explicitly requested. Do not scan the workspace for unrelated .pptx files or mention them in updates/replies; only mention version preservation on collision or explicit revision. Never silently re-run a hardcoded legacy build script or copy stale claims; author fresh slides with presentation.build.',
-      '2. Default to Huawei corporate style: Use theme="huawei-exec" by default (70/20/8 VI restraint: white/cool-gray cover #FFFFFF/#F4F6F9, white body, slate #2B303A headers, restrained Huawei Red #C7000B <=8% area, compact density, muted diagram tones). Use theme="huawei-keynote" for dark keynotes. Only switch style when requested or given a local reference file—call presentation.inspect_style({ path }) FIRST and pass referenceStylePath to presentation.build.',
-      '3. High-craft scannable slides (结论先行 + 导航 + 防空洞): Use self-contained Action Titles (14-26 CJK chars; never vague refs like "上面那张表"). On 10+ slide decks, include an agenda slide and structured section kickers ("01 / 架构机制") on body slides; avoid repeating identical layouts back-to-back or at both ends. Keep bullets <=22 CJK chars using "**关键词**：精简事实" bold lead-ins across summary/metrics/chart/bullets. Prefer comparison (✓/✕ rows), qa-grid, and section dividers over bullet walls. Avoid empty voids: pair metrics[] with 2-4 bullets; populate summary.highlight with body + 2-4 bullets; give flow steps concrete action+output details (or a callout); populate architecture sidebar.items[].detail. Keep bottom banners (slide.takeaway + table.summary) <=60% of body slides (never stack both). Use emphasis: true on 1-2 focal items; pass table.colWidths (<=7 rows) with consistent full file paths.',
-      '4. Verify live facts: For active-workspace decks, call workspace.git_log and workspace.repo_overview (with lineCountPaths) in parallel, then cross-check docs against source via workspace.grep/read_many and note doc-vs-code drift. For external topics, ground facts via web.search/web.fetch or user materials.',
-      '5. Meaningful charts & engineering diagrams (绝不凑无用柱状图): Avoid consecutive text-only slides; include >=2 visual slides in 5+ slide decks (architecture, flowchart, sequence, custom offline <svg> diagram, or chart). CHART DISCIPLINE: Use layout="chart" ONLY when numeric data proves a comparison, trend, or distribution (latency, pass rate, before/after, multi-series tradeoff). NEVER plot raw directory/file/module counts (e.g. src root 127 vs kernel 2)—file counts neither measure architecture clarity nor code weight, and extreme skew (>6x) flattens smaller bars or contradicts the thesis; use architecture, custom SVG diagram, or a table with LOC + responsibilities instead. Always pair chart/diagram right panels with 3+ "**关键词**：" insights + a callout box. DIAGRAM DISCIPLINE: Draw every branch/exit promised by the title (e.g. "四个出口" must show all 4); keep flowchart node labels <=6 CJK chars (details in detail) to prevent orphan single-char wraps; prefer direction="LR" for >4 ranks and adjacent-layer architecture edges; keep custom <svg> strictly in the corporate palette (#FFFFFF/#F7F8FA/#DFE4EC/#191919/#2B303A/#5A6577/#1E4E79/#1F6F5B/#9A5B13/#C7000B).',
-      '6. Compile & fix every audit/visual warning: Call presentation.build({ path, referenceStylePath?, deck, previewHtmlPath?, checkLayout: true }). Inspect layoutAudit.warnings (including CHART_VANITY_COUNT, CHART_EXTREME_SKEW, PANEL_SPARSE_VOID, TAKEAWAY_OVERUSE, MISSING_SECTION_KICKERS, FLOWCHART_LABEL_WRAP_RISK) and visualCheck.overflows/overlaps/outOfBounds; refine using the returned versioned path until clean. Report output path, style, slide count, visual slides, and verification boundary.'
+      '1. Target-scoped versioning & fresh authoring: Never overwrite or replace an existing .pptx file by default—presentation.build auto-versions existing paths (e.g. name-v2.pptx) unless overwrite=true. Do not scan the workspace for unrelated .pptx files or mention them in replies; only note version preservation on collision. Never silently re-run a hardcoded legacy build script; author fresh slides with presentation.build.',
+      '2. Default to Huawei corporate style: Use theme="huawei-exec" by default (70/20/8 VI restraint: white/cool-gray cover #FFFFFF/#F4F6F9, white body, slate #2B303A headers, restrained Huawei Red #C7000B <=8% area, compact density, muted diagram tones); use "huawei-keynote" for dark keynotes. When matching a local reference file, call presentation.inspect_style({ path }) FIRST and pass referenceStylePath.',
+      '3. High-craft scannable slides (结论先行 + 导航 + 防空洞 + 去重 + 承诺兑现): Use self-contained Action Titles (14-26 CJK chars). On 10+ slide decks, include an agenda and chapter kickers ("01 / 架构机制") on ONE unified numbering scheme across agenda, section dividers, and kickers. Never duplicate prefixes (agenda numbers in item.title, step.title in flow detail, kicker in slide.title). Deliver on every promise in cover/agenda: if the title promises costs/tradeoffs/boundaries ("代价/边界/风险"), include a dedicated tradeoffs/limitations slide rather than 100% self-praise; never recycle the same 4 points across two-column, comparison, and cards—advance the argument on each slide. Keep bullets <=22 CJK chars using "**关键词**：精简事实". Avoid empty voids: populate cards[] with body + 2-3 bullets; populate two-column with 3-5 bullets per side (or use comparison); pair metrics[] with 2-4 bullets; pair summary.highlight with lead body + 2-4 bullets; give flow steps concrete action+output details; populate architecture sidebar.items[].detail; pair diagram/chart right panels with 3-4 insights + callout. Keep bottom banners <=60% of body slides and NEVER stack callout + takeaway (or table.summary + takeaway) on one slide; use emphasis: true on 1 focal KPI/card without conflicting semantic tone; pass table.colWidths (<=7 rows).',
+      '4. Verify live facts & arithmetic: Call workspace.git_log and workspace.repo_overview (with lineCountPaths) in parallel, cross-check docs vs source, note drift, and verify all derived ratios/counts (test-to-code ratio, implemented clients vs design-only modules) before emitting numbers.',
+      '5. Meaningful charts & engineering diagrams (绝不凑无用柱状图): Include >=2 visual slides in 5+ slide decks (architecture, flowchart, sequence, custom <svg> diagram, or chart). CHART DISCIPLINE: Use layout="chart" ONLY for real comparisons, trends, or distributions. NEVER plot raw directory/file/module counts (e.g. src root 127 vs kernel 2)—extreme skew (>6x) flattens bars and file counts do not prove architecture quality; use architecture, SVG diagram, or LOC+responsibility table instead. DIAGRAM DISCIPLINE: Draw every branch promised by the title; keep flowchart labels <=6 CJK chars (details in detail), sequence message labels <=22 weighted units (no wrapped pills), direction="LR" for >4 ranks, and adjacent-layer architecture edges; keep custom <svg> in corporate palette (#FFFFFF/#F7F8FA/#DFE4EC/#191919/#2B303A/#5A6577/#1E4E79/#1F6F5B/#9A5B13/#C7000B) with viewBox="0 0 740 480" (with right panel) or "0 0 1140 480" (full width), text >=13px, and no duplicate outer box.',
+      '6. Compile & fix every warning: Call presentation.build({ path, referenceStylePath?, deck, previewHtmlPath?, checkLayout: true }). Fix every layoutAudit.warnings (CHART_VANITY_COUNT, CHART_EXTREME_SKEW, PANEL_SPARSE_VOID, DOUBLE_BOTTOM_BANNER, PROMISE_DELIVERY_GAP, REDUNDANT_PREFIX, SEQUENCE_LABEL_TOO_LONG, SECTION_NUMBERING_CONFLICT, DIAGRAM_SVG_LEGIBILITY, TAKEAWAY_OVERUSE, MISSING_SECTION_KICKERS, FLOWCHART_LABEL_WRAP_RISK) and visualCheck.overflows/overlaps/outOfBounds using the returned versioned path until clean.'
     ].join('\n')
   })
 });
@@ -185,21 +185,19 @@ export const huaweiPresentationWorkflow = Object.freeze({
     instructions: [
       'Built-in Huawei-style PowerPoint (.pptx) authoring specification:',
       '1. Visual System & Theme Selection (70/20/8 VI Restraint):',
-      '   - Internal executive briefing / architecture review / security insight / solution proposal (default): use theme="huawei-exec" (clean white/cool-gray cover #FFFFFF/#F4F6F9 + white body #FFFFFF + charcoal-slate #2B303A headers + strictly restrained Huawei Red #C7000B <=8% area + subtle corners + hairline divider + compact density + footer rule + muted diagram tones).',
-      '   - External product launch / technical keynote: use theme="huawei-keynote" (matte dark grey #1D1F24 + precision red #E60012 + white/silver typography).',
-      '   - If given a local reference file, call presentation.inspect_style({ path }) first and pass referenceStylePath.',
+      '   - Internal briefing / architecture review / security insight (default): use theme="huawei-exec" (white/cool-gray cover #FFFFFF/#F4F6F9, white body, slate #2B303A headers, restrained Huawei Red #C7000B <=8% area, subtle corners, compact density, footer rule, muted diagram tones).',
+      '   - External keynote: use theme="huawei-keynote" (matte dark grey #1D1F24 + red #E60012 + white/silver type). For a local reference file, call presentation.inspect_style({ path }) first and pass referenceStylePath.',
       '2. Pyramid Principle & Conclusion-First Narrative (结论先行 + 总分总 + MECE):',
-      '   - Action Titles (观点句标题): Every content slide title MUST state a self-contained judgment, mechanism, or quantified outcome (16-28 CJK chars)—never generic labels ("架构介绍") or cross-slide pronouns ("上面那张对比表").',
-      '   - Navigation & Section Kickers: Include an agenda slide on 10+ slide decks and structured chapter breadcrumbs on body slides (e.g. "01 / 架构机制", "02 / 差异对比", "03 / 工程验证").',
-      '   - Restrained Bottom Takeaway Bar: Reserve slide.takeaway (and table.summary) for <=60% of key decision slides to avoid visual fatigue; never stack table.summary + takeaway.',
-      '   - Upfront One-Page Executive Summary: Place a metrics + synthesis bullets slide right after Agenda; avoid repeating the exact same summary layout at both opening and closing.',
+      '   - Action Titles (观点句标题): Every content title states a self-contained judgment or quantified outcome (16-28 CJK chars)—never generic labels or cross-slide pronouns.',
+      '   - Unified Navigation & No Duplicate Prefixes: Include an agenda on 10+ slide decks and chapter kickers ("01 / 架构机制") on ONE unified numbering system across agenda, section dividers, and kickers; never repeat agenda numbers in item.title, flow titles in detail, or kickers in slide titles.',
+      '   - Restrained Bottom Takeaway Bar & Promise Delivery: Reserve slide.takeaway / table.summary for <=60% of body slides and NEVER stack callout + takeaway (or table.summary + takeaway) on one slide. If cover/agenda promises tradeoffs, costs, or limitations ("代价/边界/风险"), include an explicit tradeoffs/cost slide; never recycle the same 4 points across two-column, comparison, and cards. Verify derived ratios and client counts against live code.',
       '3. Anti-Void Layout Craftsmanship & Micro-Typography:',
-      '   - Never leave tall awkward whitespace inside cards: pair metrics[] with 2-4 "**关键词**：" bullets; give flow steps substantive action + artifact details plus a bottom callout or takeaway; populate summary.highlight with body + 2-4 concrete highlight.bullets; populate architecture sidebar.items[].detail; pair chart/diagram right panels with 3+ "**关键词**：" insights + callout.',
-      '   - Selective Red Emphasis & Proportional Tables: Use emphasis: true on ONLY 1-2 focal cards/KPIs per slide. Always provide table.colWidths when column lengths diverge (<=7 rows), and keep code/file path prefixes consistent across every row.',
+      '   - Never leave tall voids inside cards/panels: give every cards[] item body + 2-3 bullets (never 1 short line floating above a bottom tag); populate two-column with 3-5 "**关键词**：" bullets per side (or switch to comparison); pair metrics[] with 2-4 bullets; give flow steps concrete action+output details (or callout); populate summary.highlight with lead body + 2-4 highlight.bullets; populate architecture sidebar.items[].detail; pair chart/diagram right panels with 3+ insights + callout.',
+      '   - Selective Red Emphasis & Proportional Tables: Use emphasis: true on 1 focal KPI/card per slide (avoid pairing emphasis: true with a conflicting semantic tone like success) so Huawei Red stands out against charcoal slate; pass table.colWidths (<=7 rows) with consistent full file paths.',
       '4. High-Value Charts & Engineering-Grade Diagrams:',
-      '   - Chart Discipline (严禁无意义凑图): Use layout="chart" ONLY for data that genuinely proves a conclusion (multi-group comparisons, latency/pass-rate tradeoffs, trends, before/after). NEVER plot raw directory/file/module counts (e.g. src root 127 vs kernel 2)—extreme skew (>6x) flattens bars and file counts do not prove architectural cleanliness; use architecture, custom SVG diagram, or a LOC+responsibility table instead.',
-      '   - Diagram Completeness & Legibility: Draw every exit/branch named in the slide title (never promise 4 exits and draw 3); prefer direction="LR" for >4-rank flowcharts; keep flowchart box labels <=6 CJK chars (details in detail) and diamond labels <=12 CJK chars to prevent orphan single-char wraps; prefer adjacent-layer edges in architecture diagrams.',
-      '   - Custom SVG Palette & Verification: Keep offline <svg> strictly in the corporate palette (#FFFFFF, #F7F8FA, #DFE4EC, #191919, #2B303A, #5A6577, #1E4E79, #1F6F5B, #9A5B13, #C7000B); cite exact sources on the final slide and fix every layoutAudit warning and visualCheck overflow/overlap before delivery.'
+      '   - Chart Discipline (严禁无意义凑图): Use layout="chart" ONLY for real comparisons, trends, or distributions. NEVER plot raw directory/file/module counts (extreme >6x skew flattens bars); use architecture, SVG diagram, or LOC+responsibility table instead.',
+      '   - Diagram Completeness & Legibility: Draw every exit/branch named in the title; use direction="LR" for >4-rank flowcharts; keep flowchart box labels <=6 CJK chars, diamond labels <=12 CJK chars, and sequence labels <=22 weighted units so pills never wrap; prefer adjacent-layer architecture edges.',
+      '   - Custom SVG & Verification: Keep offline <svg> in corporate palette (#FFFFFF, #F7F8FA, #DFE4EC, #191919, #2B303A, #5A6577, #1E4E79, #1F6F5B, #9A5B13, #C7000B) with viewBox="0 0 740 480" (with right panel) or "0 0 1140 480" (full width), text >=13px, and no duplicate outer box; cite exact sources and fix every layoutAudit warning and visualCheck issue before delivery.'
     ].join('\n')
   })
 });
@@ -242,7 +240,7 @@ export const architectureGroundingWorkflow = Object.freeze({
     instructions: [
       'Live architecture & doc-vs-code grounding workflow:',
       '1. Start from live ground truth in parallel: On turn 1, call workspace.git_log({ limit: 15, includeStats: false, includeStatus: true }) and workspace.repo_overview({ maxDepth: 2 }) together to observe recent architectural commits, active uncommitted changes, and the actual directory/module layout without shell overhead.',
-      '2. Cross-check every major claim against source code: Never trust README, status ledgers, or existing slide outlines for "current status". Use workspace.repo_overview({ lineCountPaths }) to measure real entrypoint/module sizes, workspace.grep to verify active registrations/capabilities/modes, and workspace.read_many to inspect the actual entrypoints, facades, registries, platform clients, and contract counts.',
+      '2. Fan out per-module verification in parallel when worthwhile: When subagent.run_parallel is available, the audit spans 2+ top-level modules/clients (such as runtime, desktop, packages, entry, or docs), and parallel reads clearly save turns over direct inspection, dispatch 2–5 mode="readonly" subagents in parallel—one per module/concern—rather than reading dozens of files serially in the main context; otherwise cross-check every major claim directly against live source code via workspace.repo_overview({ lineCountPaths }), workspace.grep, and workspace.read_many (never trusting README or legacy status docs).',
       '3. Separate three layers clearly in your output: (a) Still accurate design/spec baseline, (b) Verified current implementation (with concrete file paths, line counts, symbols, and recent commit hashes), and (c) Doc-vs-code drift (explicitly flagging claims in docs/decks that are outdated or incomplete, including removed experimental modules and newly landed features).'
     ].join('\n')
   })
@@ -251,4 +249,55 @@ export const architectureGroundingWorkflow = Object.freeze({
 export const architectureGroundingPluginManifest = () => ({
   ...pluginManifest('architecture-workflows', 'Architecture Grounding Workflows', 'skill', []),
   contributions: [structuredClone(architectureGroundingWorkflow)]
+});
+
+export const shortDramaWorkflow = Object.freeze({
+  id: 'short-drama-authoring',
+  type: 'skill',
+  capabilities: [],
+  permissions: [],
+  permissionCeiling: 'OBSERVE',
+  workflow: Object.freeze({
+    roles: ['planner', 'executor', 'critic'],
+    matches: [
+      '短剧',
+      '微短剧',
+      '情景剧',
+      '小剧场',
+      '漫剧',
+      '动画短片',
+      '动画视频',
+      '短片',
+      '宣传片',
+      '分镜视频',
+      '做视频',
+      '拍短剧',
+      'short drama',
+      'micro drama',
+      'mini drama',
+      'animated short',
+      'skit video',
+      'promo video'
+    ],
+    instructions: [
+      'Short-drama (.mp4 / .webm / interactive .html) production workflow:',
+      '1. Always use the built-in drama.build tool—never hand-code static chat-bubble HTML or slow Playwright screenshot scripts: drama.build natively compiles a structured screenplay JSON into a 30fps H.264+AAC .mp4 video (plus companion self-contained playable .html master and synced .srt subtitles) with multi-role offline TTS voice acting, audio-RMS lip-sync, procedural mood-adaptive BGM (with auto-ducking), SFX, illustrated Canvas2D environments, animated human/AI character rigs, camera choreography, and automated mediaCheck verification.',
+      '2. Target path & aspect ratio: Default to an .mp4 output path (e.g. docs/artifacts/<slug>.mp4) with aspectRatio="16:9" (1280x720 cinema widescreen) unless the user requests 竖屏 / 抖音 / 小红书 / 手机短剧, in which case set aspectRatio="9:16" (720x1280). Do not overwrite existing cuts unless requested (drama.build automatically creates -v2 when a file exists).',
+      '3. High-craft short-drama screenwriting (黄金3秒钩子 + 强冲突反转 + 口语化短句):',
+      '   - Open with immediate tension or a sharp hook in Act 1 (do not waste Act 1 on dry product specs). Build a 4-6 act arc: Crisis/Hook -> Skepticism/Test -> Boundary Confrontation/Escalation -> Reversal/Proof -> Emotional Payoff.',
+      '   - Cast 2-4 distinct characters with contrasting voices (male-lead, female-lead, female-warm, ai, narrator) and visual traits (hairStyle, outfit, glasses, accentColor, type="ai" for software agents).',
+      '   - Keep every spoken line punchy, natural, and conversational (8-26 CJK chars per beat; avoid 40+ char lecture walls). Let dialogue carry emotion while technical details appear visually in diegetic props.',
+      '4. Cinematic visual direction & diegetic props (拒绝静态聊天框):',
+      '   - Vary settings across acts (night-office, server-room, meeting-room, terminal-hud, morning-office, street-night, home-desk) and pick a fitting theme (cyber-noir, midnight-thriller, warm-cinema, corporate-drama, sunrise-hope, comedy-pop).',
+      '   - Choreograph shots, camera moves, emotions, and SFX beat-by-beat: alternate establishing, two-shot, close-up, split-screen, and prop-insert; pair key moments with camera="push-in"|"shake", sfx="alert"|"boom"|"stamp"|"chime"|"keyboard"|"heartbeat", and floating callout badges.',
+      '   - Use scene.prop (terminal, alert, diff, approval-card, metric-board, evidence-stamp) + mid-scene beat.propUpdate (appending lines, flipping status, slamming stamp="FAIL CLOSED" or "VERIFIER PASS") so the story advances visually on screen.',
+      '5. Ground real facts for the actual subject: When making a short drama introducing the active codebase/product (such as dda), call workspace.repo_overview / workspace.read first to ground real mechanisms and terminology (e.g. READ_ONLY, ActionIntent, PolicyLease, Verifier, Trajectory) rather than inventing fake features.',
+      '6. Inspect dramaAudit & mediaCheck before reporting: Verify mediaCheck.status === "PASS", hasAudioTrack === true, synthesized voice count, effective fps (~30fps), resolution, duration, and zero page errors/external requests. Report the written .mp4, .html master, and .srt paths clearly.'
+    ].join('\n')
+  })
+});
+
+export const shortDramaPluginManifest = () => ({
+  ...pluginManifest('drama-workflows', 'Short-Drama Production Workflows', 'skill', []),
+  contributions: [structuredClone(shortDramaWorkflow)]
 });

@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { projectPaths } from './windows-path.mjs';
+import { ensureTauriBuildPrerequisites } from './ensure-build-deps.mjs';
 import { stageDesktopBuild } from './stage-desktop-build.mjs';
 
 // Phase 1.5 fixes the controlled channel at compile time. A release build must
@@ -30,9 +31,16 @@ export function runControlledBuild({ desktopRoot = projectPaths(import.meta.url)
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const fast = process.argv.includes('--fast');
-  process.exitCode = runControlledBuild({ fast });
+  const { desktopRoot, runtimeRoot } = projectPaths(import.meta.url);
+  const prereq = await ensureTauriBuildPrerequisites({ desktopRoot, runtimeRoot });
+  if (!prereq.ok) {
+    console.error(`[dda-build] prerequisite check failed: ${prereq.reason}${prereq.missing?.length ? ` (${prereq.missing.join(', ')})` : ''}`);
+    process.exitCode = prereq.exitCode || 1;
+    process.exit();
+  }
+  process.exitCode = runControlledBuild({ desktopRoot, fast });
   if (process.exitCode === 0 && process.platform === 'win32') {
-    const staged = await stageDesktopBuild({ profile: fast ? 'debug' : 'release' });
+    const staged = await stageDesktopBuild({ desktopRoot, profile: fast ? 'debug' : 'release' });
     console.log(`staged runnable desktop: ${staged.executable}`);
   }
 }

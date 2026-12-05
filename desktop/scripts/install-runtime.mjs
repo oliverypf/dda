@@ -1,12 +1,31 @@
 import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { projectPaths } from './windows-path.mjs';
+import { runNpmCommand } from './ensure-build-deps.mjs';
+import { resolveWindowsProcessCommand } from '../../runtime/src/platform/windows-command.mjs';
 
-const { runtimeRoot } = projectPaths(import.meta.url);
-const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-const result = spawnSync(npm, ['install', '--omit=dev'], {
-  cwd: runtimeRoot,
-  stdio: 'inherit'
-});
+export async function installRuntimeDependencies({
+  runtimeRoot = projectPaths(import.meta.url).runtimeRoot,
+  args = ['install', '--omit=dev'],
+  platform = process.platform,
+  execPath = process.execPath,
+  spawn = spawnSync,
+  resolveCommand = resolveWindowsProcessCommand,
+  stdio = 'inherit',
+  env
+} = {}) {
+  return runNpmCommand({
+    cwd: runtimeRoot,
+    args,
+    platform,
+    execPath,
+    spawn,
+    resolveCommand,
+    stdio,
+    env
+  });
+}
 
-if (result.error) throw result.error;
-process.exit(result.status ?? 1);
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = await installRuntimeDependencies();
+}

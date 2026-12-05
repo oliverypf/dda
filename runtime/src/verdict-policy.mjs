@@ -72,7 +72,9 @@ export const settleStepVerification = ({ verification, failedDeliverable, delive
         status: 'CONTINUE',
         stopRecovery: false,
         nextAction: 'CONTINUE_EXECUTION',
-        summary: `首次未检测到可核对的交付文件（${failedDeliverable.message}）。主机将提醒模型直接调用写入/生成工具产出文件。`,
+        summary: failedDeliverable.staleReuse
+          ? `首次仅检测到工作区已有历史产物，未观察到本次任务新写入或生成的交付文件（${failedDeliverable.message}）。主机将提醒模型实际产出新版本或向用户确认方向。`
+          : `首次未检测到可核对的交付文件（${failedDeliverable.message}）。主机将提醒模型直接调用写入/生成工具产出文件。`,
         failureCodes: ['DELIVERABLE_UNVERIFIED']
       };
     }

@@ -290,7 +290,7 @@ export const extractRunReusableExperience = ({
     const fileNames = entries.map(([p]) => `\`${p}\``).join('、');
     const candidate = makeCandidate({
       runId,
-      statement: `项目改动经验${label ? `（${label}）` : ''}：完成该类需求并通过规则核验时，关键修改文件包括 ${fileNames}${writtenFiles.size > 6 ? ` 等 ${writtenFiles.size} 个文件` : ''}。`,
+      statement: `项目改动经验${label ? `（${label}）` : ''}：历史同类任务曾改动的关键文件包括 ${fileNames}${writtenFiles.size > 6 ? ` 等 ${writtenFiles.size} 个文件` : ''}（仅作路径参考，新任务仍须按当前需求实际产出或更新）。`,
       sourceEventIds: [...entries.map(([, id]) => id), ...fallbackIds],
       key: `project:files:${(label || entries[0][0]).toLowerCase().slice(0, 120)}`,
       confidence: 0.84

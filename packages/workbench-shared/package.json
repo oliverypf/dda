@@ -1,0 +1,13 @@
+{
+  "name": "@dda/workbench-shared",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./model-context-limits": "./src/main/ets/model-context-limits.ts",
+    "./network-targets": "./src/main/ets/network-targets.ts",
+    "./clarification-safety": "./src/main/ets/clarification-safety.ts",
+    "./policy-and-safety": "./src/main/ets/policy-and-safety.ts",
+    "./routing-and-metrics": "./src/main/ets/routing-and-metrics.ts"
+  }
+}

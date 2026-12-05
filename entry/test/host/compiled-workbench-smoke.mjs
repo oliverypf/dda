@@ -29,9 +29,13 @@ class ObservedValue {
 const image = { id: '833b60d8-0c57-4247-b4a7-7c0c474d56f8.png', name: '图.png', mime: 'image/png' };
 const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jgBUAAAAASUVORK5CYII=';
 const pageModule = specifier => {
+  if (specifier.includes('workbench-shared') || specifier.includes('workbench_shared')) {
+    return loadArkTS('@dda/workbench-shared');
+  }
   const name = specifier.match(/entry\/src\/main\/ets\/(.+)&$/)?.[1];
   if (['services/WorkbenchStore', 'models/CodexTypes', 'services/LocalImages',
-    'services/LocalRoleOrchestrator', 'services/LocalCommandExecutor', 'services/HarnessContract'].includes(name)) {
+    'services/LocalRoleOrchestrator', 'services/LocalCommandExecutor', 'services/HarnessContract',
+    'services/LocalStorageMaintenance'].includes(name)) {
     return loadArkTS(name);
   }
   return {};

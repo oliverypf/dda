@@ -100,10 +100,18 @@ const edgeSchema = {
 
 const slideSchema = {
   type: 'object',
-  required: ['layout', 'title'],
+  required: ['title'],
   additionalProperties: false,
   properties: {
-    layout: { type: 'string', enum: [...PRESENTATION_LAYOUTS] },
+    layout: {
+      type: 'string',
+      enum: [...PRESENTATION_LAYOUTS],
+      description: 'Slide layout (recommended to set explicitly; if omitted, inferred automatically from content fields such as layers, nodes, actors, svg, chart, columns/rows, pairs, metrics, left/right, cards, steps, takeaways, sources, items, or bullets).'
+    },
+    type: { type: 'string', maxLength: 32, description: 'Optional alias for layout.' },
+    kind: { type: 'string', maxLength: 32, description: 'Optional alias for layout.' },
+    template: { type: 'string', maxLength: 32, description: 'Optional alias for layout.' },
+    slideType: { type: 'string', maxLength: 32, description: 'Optional alias for layout.' },
     title: { type: 'string', minLength: 1, maxLength: 200 },
     subtitle: { type: 'string', maxLength: 260 },
     kicker: { type: 'string', maxLength: 60 },
@@ -966,8 +974,9 @@ export function registerPresentationTools(registry, {
       `Layouts: ${PRESENTATION_LAYOUTS.join(', ')}.`,
       `Required fields by layout (in addition to layout & title): section(optional number/tags), agenda(items), metrics(metrics), two-column(left, right), comparison(pairs, optional leftHeading/rightHeading/leftTone/rightTone), cards(cards), qa-grid(items of {question, answer, tag?}), flow(steps), architecture(layers: 2-${MAX_ARCHITECTURE_LAYERS}), flowchart(nodes, edges), sequence(actors, messages), diagram(svg), table(columns, rows), chart(chart), bullets(bullets or body), summary(takeaways, optional highlight/cta), sources(sources: 1-${MAX_SOURCES}). Supports **bold** inline lead-in emphasis in bullets, cards, comparisons, qa-grid, and summary items.`,
       'When matching a reference file style, pass referenceStylePath (and optionally customize deck.customTheme / deck.style).',
-      'Use layout="architecture" for layered system/component diagrams with directional arrows and optional cross-cutting sidebar (populate sidebar.items[].detail), layout="flowchart" for branching/decision/loop flowcharts with auto-layout (keep box labels <=6 CJK chars and draw every branch promised in the title), layout="sequence" for actor interaction lifelines, layout="diagram" for custom offline SVG visuals, and layout="chart" ONLY for meaningful comparative/trend data (never raw file-count vanity charts or >6x extreme-skew single-series bar charts).',
-      'Inspect and fix layoutAudit.warnings (including CHART_VANITY_COUNT, CHART_EXTREME_SKEW, PANEL_SPARSE_VOID, TAKEAWAY_OVERUSE, MISSING_SECTION_KICKERS, TABLE_MISSING_COLWIDTHS, FLOWCHART_LABEL_WRAP_RISK) and visualCheck.overflows/overlaps/outOfBounds before delivery.',
+      'Use layout="architecture" for layered system/component diagrams with directional arrows and optional cross-cutting sidebar (populate sidebar.items[].detail; prefer adjacent-layer edges), layout="flowchart" for branching/decision/loop flowcharts with auto-layout (keep box labels <=6 CJK chars and draw every branch promised in the title), layout="sequence" for actor interaction lifelines (keep message labels <=22 weighted units so pills stay crisp single-line), layout="diagram" for custom offline SVG visuals (include viewBox="0 0 740 480" with right panel or "0 0 1140 480" full width, text >=13px, and pair right panel with 3-4 insights + callout), and layout="chart" ONLY for meaningful comparative/trend data (never raw file-count vanity charts or >6x extreme-skew single-series bar charts).',
+      'Avoid sparse empty cards/panels: populate layout="cards" with body + 2-3 concrete bullets (or badge + multi-line mechanism/code evidence—never a single short line floating above a bottom tag); populate layout="two-column" with 3-5 "**关键词**：" bullets per side (or switch to comparison); never stack both callout and takeaway on the same slide; omit redundant leading numbers in agenda item.title, redundant step.title prefixes in flow detail, and redundant kicker prefixes in slide.title; keep agenda, section dividers, and slide kickers on one unified chapter numbering scheme; deliver a dedicated slide for any tradeoffs/costs/limitations promised in the cover or agenda.',
+      'Inspect and fix layoutAudit.warnings (including CHART_VANITY_COUNT, CHART_EXTREME_SKEW, PANEL_SPARSE_VOID, DOUBLE_BOTTOM_BANNER, PROMISE_DELIVERY_GAP, REDUNDANT_PREFIX, SEQUENCE_LABEL_TOO_LONG, SECTION_NUMBERING_CONFLICT, DIAGRAM_SVG_LEGIBILITY, TAKEAWAY_OVERUSE, MISSING_SECTION_KICKERS, TABLE_MISSING_COLWIDTHS, FLOWCHART_LABEL_WRAP_RISK) and visualCheck.overflows/overlaps/outOfBounds before delivery.',
       'By default (overwrite=false), if path already exists before the current run, this tool preserves the original file and automatically creates a new versioned filename (e.g. name-v2.pptx, name-v3.pptx); pass the returned versioned path when refining layout warnings within the same run.',
       'Prefer this tool over hand-writing OOXML scripts whenever creating or redesigning a .pptx deck.'
     ].join(' '),

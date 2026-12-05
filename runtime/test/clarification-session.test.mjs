@@ -15,6 +15,7 @@ test('workspace system instruction guides clarification without guessing', () =>
   assert.match(WORKSPACE_SYSTEM_INSTRUCTION, /user\.clarify/);
   assert.match(WORKSPACE_SYSTEM_INSTRUCTION, /Do not guess/);
   assert.match(WORKSPACE_SYSTEM_INSTRUCTION, /HOST_GIT_COMMIT_SCOPE/);
+  assert.match(WORKSPACE_SYSTEM_INSTRUCTION, /internal context labels \(such as HOST_GIT_COMMIT_SCOPE\)/);
   assert.match(WORKSPACE_SYSTEM_INSTRUCTION, /never offer a quick button that commits secrets/i);
 });
 

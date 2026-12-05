@@ -2357,3 +2357,660 @@ test('architecture layout accepts 6-7 layers with compact adaptive spacing, clea
     }
   );
 });
+
+test('briefing quality guardrails: vanity/skew chart audits, sparse-void/kicker/colWidths/wrap audits, skip-layer architecture routing, and SVG-label overlap detection', async () => {
+  // 1. Audit flags vanity file-count & extreme-skew bar chart, sparse panels, missing colWidths, missing kickers, flowchart orphan wrap, and takeaway+table.summary overuse
+  const flawedAudit = auditDeckSpec({
+    title: 'DDA Briefing Audit Regression',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: 'dda Harness' },
+      {
+        layout: 'chart',
+        title: '分层分布：能力在模块里，不在入口里',
+        chart: {
+          type: 'bar',
+          title: 'runtime/src 各层模块数（个）',
+          categories: ['src 根', 'decision', 'host', 'platform', 'plugins', 'kernel'],
+          series: [{ name: '模块数', values: [127, 18, 12, 9, 8, 2] }]
+        },
+        bullets: [
+          '入口仅 54 行',
+          'decision 18 个模块',
+          'kernel 2 个会话对象'
+        ],
+        takeaway: '模块边界清晰'
+      },
+      {
+        layout: 'flow',
+        title: '修复闭环',
+        steps: [
+          { label: '01', title: '提案补丁', detail: '先过审批。' },
+          { label: '02', title: '宿主执行', detail: '记录回执。' },
+          { label: '03', title: '验收比对', detail: '拒绝重复。' },
+          { label: '04', title: '写入定论', detail: '禁止跳步。' }
+        ],
+        takeaway: '跑过了不等于通过了'
+      },
+      {
+        layout: 'table',
+        title: '机制与代码位置对照',
+        columns: ['机制', '代码位置', '确定约束'],
+        rows: [
+          ['有限候选', 'runtime/src/decision/types.mjs', '四值门禁'],
+          ['只读快路径', 'runtime/src/decision/readonly-fast-path.mjs', '默认关闭'],
+          ['单次租赁', 'runtime/src/runtime-safety-monitor.mjs', '用后即废'],
+          ['审批会话', 'runtime/src/kernel/approval-session.mjs', '单待决']
+        ],
+        summary: '以上均可抽查'
+      },
+      {
+        layout: 'flowchart',
+        title: '工具门禁路由',
+        direction: 'LR',
+        nodes: [
+          { id: 'n1', label: '模型提交工具调用', kind: 'start' },
+          { id: 'n2', label: '只读?', kind: 'decision' },
+          { id: 'n3', label: '只读快路径', kind: 'process' },
+          { id: 'n4', label: 'BLOCK 并给原因', kind: 'process' },
+          { id: 'n5', label: '需确认?', kind: 'decision' },
+          { id: 'n6', label: '审批与租赁', kind: 'process' },
+          { id: 'n7', label: '执行回执', kind: 'end' }
+        ],
+        edges: [
+          { from: 'n1', to: 'n2' },
+          { from: 'n2', to: 'n3', condition: 'yes' },
+          { from: 'n2', to: 'n4', condition: 'no' },
+          { from: 'n4', to: 'n5' },
+          { from: 'n5', to: 'n6', condition: 'yes' },
+          { from: 'n6', to: 'n7' }
+        ],
+        takeaway: '四出口'
+      },
+      { layout: 'summary', title: '尾声', takeaways: ['权限是对象'], highlight: { title: '动作', body: '看源码' }, takeaway: '读代码' },
+      { layout: 'bullets', title: '补充一', bullets: ['条目一'], takeaway: 'T1' },
+      { layout: 'bullets', title: '补充二', bullets: ['条目二'], takeaway: 'T2' },
+      { layout: 'bullets', title: '补充三', bullets: ['条目三'] },
+      { layout: 'bullets', title: '补充四', bullets: ['条目四'] }
+    ]
+  });
+  const codes = new Set(flawedAudit.warnings.map((w) => w.code));
+  assert.ok(codes.has('CHART_VANITY_COUNT'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(codes.has('CHART_EXTREME_SKEW'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(codes.has('PANEL_SPARSE_VOID'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(codes.has('TABLE_MISSING_COLWIDTHS'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(codes.has('FLOWCHART_LABEL_WRAP_RISK'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(codes.has('MISSING_SECTION_KICKERS'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(codes.has('TAKEAWAY_OVERUSE'), JSON.stringify(flawedAudit.warnings));
+
+  // 2. Skip-layer architecture edges & dual-skip flowchart edges route cleanly without any SVG edge-label overlapping nodes
+  const diagramDeck = {
+    title: 'Diagram Routing Regression',
+    theme: 'huawei-exec',
+    slides: [
+      {
+        layout: 'architecture',
+        kicker: '01 / 架构分层',
+        title: '五层架构跨层连线走空白通道，不压中间层节点',
+        layers: [
+          { id: 'l1', title: '客户端壳', tone: 'accent', nodes: [{ id: 'tauri', label: 'Tauri 桌面' }, { id: 'ark', label: 'ArkUI 鸿蒙' }, { id: 'cli', label: 'linux-cli' }] },
+          { id: 'l2', title: '编排入口', tone: 'secondary', nodes: [{ id: 'facade', label: 'HarnessFacade', emphasis: true }, { id: 'orch', label: 'task-orchestrator' }, { id: 'disp', label: 'command-dispatcher' }] },
+          { id: 'l3', title: '原子能力', tone: 'emerald', nodes: [{ id: 'runner', label: 'task-runner' }, { id: 'ro', label: 'workspace-readonly' }, { id: 'openai', label: 'model-openai', kind: 'external' }] },
+          { id: 'l4', title: '决策面', tone: 'amber', nodes: [{ id: 'jev', label: 'Jev engine' }, { id: 'bj', label: 'bounded-judgments' }, { id: 'rfp', label: 'readonly-fast-path' }] },
+          { id: 'l5', title: '安全底座', tone: 'secondary', nodes: [{ id: 'sm', label: 'safety-monitor', kind: 'gateway' }, { id: 'ct', label: 'controlled-tools', kind: 'gateway' }, { id: 'fs', label: 'filesystem-access', kind: 'gateway' }] }
+        ],
+        sidebar: {
+          id: 'inv',
+          title: '不变量',
+          items: [
+            { id: 's1', label: 'CONTROLLED', detail: '受控模式' },
+            { id: 's2', label: '单次 Lease', detail: '用后即废' },
+            { id: 's3', label: '路径守卫', detail: '工作区隔离' },
+            { id: 's4', label: '宿主回执', detail: '摘要验真' }
+          ]
+        },
+        edges: [
+          { from: 'tauri', to: 'facade' },
+          { from: 'facade', to: 'orch' },
+          { from: 'orch', to: 'jev', label: '送有限候选', style: 'dashed' },
+          { from: 'runner', to: 'sm', label: '领租赁' },
+          { from: 'jev', to: 'sm', label: '判定结果' }
+        ],
+        takeaway: '换壳不改语义：跨层连线走清晰通道。'
+      },
+      {
+        layout: 'flowchart',
+        kicker: '02 / 门禁路由',
+        title: '双跳级边同心绕行且分槽入点，零交叉零压字',
+        direction: 'LR',
+        nodes: [
+          { id: 'in', label: '提案工具', kind: 'start' },
+          { id: 'isro', label: '区内只读?', kind: 'decision' },
+          { id: 'fast', label: '只读快路径', detail: '默认关闭', kind: 'process' },
+          { id: 'red', label: '命中红线?', kind: 'decision' },
+          { id: 'jev', label: 'Jev 裁决', kind: 'process' },
+          { id: 'ask', label: '需确认?', kind: 'decision' },
+          { id: 'apr', label: '审批与租赁', kind: 'process' },
+          { id: 'exec', label: '宿主执行', kind: 'process' },
+          { id: 'out', label: '输出回执', kind: 'end' }
+        ],
+        edges: [
+          { from: 'in', to: 'isro' },
+          { from: 'isro', to: 'fast', label: '是', condition: 'yes' },
+          { from: 'isro', to: 'red', label: '否', condition: 'no' },
+          { from: 'fast', to: 'exec' },
+          { from: 'red', to: 'jev', label: '否', condition: 'no' },
+          { from: 'jev', to: 'ask' },
+          { from: 'ask', to: 'apr', label: '是', condition: 'yes' },
+          { from: 'ask', to: 'exec', label: '否', condition: 'no' },
+          { from: 'apr', to: 'exec' },
+          { from: 'exec', to: 'out' }
+        ]
+      }
+    ]
+  };
+  const { deck, buffer } = await buildPresentationBuffer(diagramDeck);
+  const meta = await readPptxMetadata(buffer, { includeSlideText: true });
+  assert.equal(meta.slideCount, 2);
+
+  const html = renderDeckPreviewHtml(deck);
+  const visual = await checkDeckPreviewLayout(html);
+  if (visual.status !== 'UNAVAILABLE') {
+    assert.equal(visual.status, 'PASS', JSON.stringify(visual));
+    assert.deepEqual(visual.overlaps, [], JSON.stringify(visual.overlaps));
+    assert.deepEqual(visual.overflows, [], JSON.stringify(visual.overflows));
+
+    // 3. Verify checkDeckPreviewLayout detects intentional SVG edge-label overlapping a diagram node box
+    const brokenSvgHtml = `<!doctype html><html><body>
+      <section class="slide" data-slide="1" style="position:relative;width:1280px;height:720px;">
+        <div class="box" data-box="arch-jev" style="position:absolute;left:300px;top:300px;width:200px;height:70px;">Jev engine</div>
+        <svg style="position:absolute;inset:0;" viewBox="0 0 1280 720" width="1280" height="720">
+          <rect data-svg-box="edge-label" x="350" y="320" width="80" height="24" rx="12" fill="#fff" stroke="#000"/>
+        </svg>
+      </section>
+    </body></html>`;
+    const brokenVisual = await checkDeckPreviewLayout(brokenSvgHtml);
+    assert.equal(brokenVisual.status, 'ISSUES_FOUND');
+    assert.ok(
+      brokenVisual.overlaps.some((o) => o.boxes.includes('edge-label') && o.boxes.includes('arch-jev')),
+      JSON.stringify(brokenVisual.overlaps)
+    );
+  }
+});
+
+test('presentation.build infers omitted slide layout from content fields and supports layout alias keys', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-infer-layout-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root });
+  const registry = createToolRegistry({ allowSideEffects: true });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+
+  const built = await registry.invoke('presentation.build', {
+    path: 'inferred-layouts.pptx',
+    checkLayout: false,
+    deck: {
+      title: '省略 layout 自动推断回归验证',
+      theme: 'huawei-exec',
+      slides: [
+        // 0: cover (omitted layout at index 0)
+        { title: '省略 layout 自动推断回归验证', subtitle: '封面自动识别', tags: ['v1'] },
+        // 1: agenda (omitted layout with items)
+        { title: '目录', items: [{ number: '01', title: '架构' }, { number: '02', title: '门控' }] },
+        // 2: metrics (omitted layout with metrics)
+        { title: '核心规模', metrics: [{ value: '18', label: '内置版式' }, { value: '100%', label: '可编辑对象' }], bullets: ['**自动推断**：缺省 layout 时按内容字段识别'] },
+        // 3: section (omitted layout with number/subtitle only)
+        { number: '01', title: '核心架构', subtitle: '控制面与执行面分离' },
+        // 4: architecture (reproduces input.deck.slides[4].layout omitted on layered architecture slide)
+        {
+          kicker: '02 / 架构',
+          title: '五层结构：控制面、判定面与执行面彻底分开',
+          layers: [
+            { id: 'client', title: '客户端', nodes: [{ id: 'desktop', label: 'Tauri 桌面端' }, { id: 'cli', label: 'Linux CLI' }] },
+            { id: 'host', title: '宿主编排', nodes: [{ id: 'orch', label: 'task-orchestrator' }, { id: 'gate', label: 'deterministic-gate' }] }
+          ],
+          sidebar: { id: 'sec', title: '安全边界', items: [{ id: 'lease', label: '一次性租约', detail: '用后即废' }] },
+          edges: [{ from: 'desktop', to: 'orch' }]
+        },
+        // 5: flowchart (omitted layout with nodes/edges)
+        {
+          title: '门禁流程',
+          nodes: [{ id: 's', label: '入口', kind: 'start' }, { id: 'e', label: '出口', kind: 'end' }],
+          edges: [{ from: 's', to: 'e' }]
+        },
+        // 6: sequence (omitted layout with actors/messages)
+        {
+          title: '受控写入时序',
+          actors: [{ id: 'a', label: '模型' }, { id: 'b', label: '宿主' }],
+          messages: [{ from: 'a', to: 'b', label: '申请租约' }]
+        },
+        // 7: diagram (omitted layout with svg)
+        {
+          title: '自定义 SVG 图',
+          svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><rect x="10" y="10" width="180" height="80" fill="#F7F8FA" stroke="#C7000B"/></svg>'
+        },
+        // 8: table (omitted layout with columns/rows)
+        {
+          title: '能力对比表',
+          columns: ['模块', '职责'],
+          rows: [['safety-monitor', '一次性租约'], ['task-orchestrator', '状态机调度']]
+        },
+        // 9: chart (omitted layout + unrelated type key falls back to structural inference)
+        {
+          type: 'bar',
+          title: '测试覆盖趋势',
+          chart: { type: 'bar', categories: ['Q1', 'Q2'], series: [{ name: '用例', values: [120, 210] }] }
+        },
+        // 10: comparison (omitted layout with pairs)
+        {
+          title: '边界对照',
+          pairs: [
+            { topic: '授权', left: '宿主签发租约', right: '禁止模型自授权' },
+            { topic: '写入', left: '写前摘要复检', right: '禁止盲写覆盖' }
+          ]
+        },
+        // 11: two-column (alias key type="two_column")
+        {
+          type: 'two_column',
+          title: '双栏说明',
+          left: { heading: '左侧', bullets: ['条目一'] },
+          right: { heading: '右侧', bullets: ['条目二'] }
+        },
+        // 12: cards (omitted layout with cards)
+        {
+          title: '核心特性卡片',
+          cards: [{ title: '特性 A', body: '确定性门控' }, { title: '特性 B', body: '事件溯源' }]
+        },
+        // 13: qa-grid (omitted layout with Q&A items)
+        {
+          title: '常见问题',
+          items: [
+            { question: '租约可复用吗？', answer: '**不能**，一次性消费。' },
+            { question: '无审批通道怎么办？', answer: '**直接拒绝**，不降级放行。' }
+          ]
+        },
+        // 14: flow (omitted layout with steps)
+        {
+          title: '执行步骤',
+          steps: [{ title: '只读探测', detail: '收集证据' }, { title: '受控写入', detail: '校验摘要' }]
+        },
+        // 15: bullets (omitted layout with bullets)
+        {
+          title: '关键结论要点',
+          bullets: ['**要点一**：省略 layout 仍可正常编译', '**要点二**：显式非法 layout 仍会被拒绝']
+        },
+        // 16: summary (omitted layout with takeaways)
+        {
+          title: '总结',
+          takeaways: ['确定性门控保证副作用安全'],
+          highlight: { title: '下一步', body: '运行全量回归测试' }
+        },
+        // 17: sources (omitted layout with sources)
+        {
+          title: '参考来源',
+          sources: [{ label: 'runtime/src/presentation-builder.mjs', note: '布局推断与归一化' }]
+        }
+      ]
+    }
+  });
+
+  assert.equal(built.ok, true);
+  assert.equal(built.slideCount, 18);
+  assert.deepEqual(built.layouts, [
+    'cover',
+    'agenda',
+    'metrics',
+    'section',
+    'architecture',
+    'flowchart',
+    'sequence',
+    'diagram',
+    'table',
+    'chart',
+    'comparison',
+    'two-column',
+    'cards',
+    'qa-grid',
+    'flow',
+    'bullets',
+    'summary',
+    'sources'
+  ]);
+
+  // Explicit unsupported layout value must still be rejected by tool schema
+  await assert.rejects(
+    () => registry.invoke('presentation.build', {
+      path: 'invalid-explicit-layout.pptx',
+      checkLayout: false,
+      deck: {
+        title: '非法显式 layout 校验',
+        slides: [{ layout: 'unknown', title: 'Bad Slide', bullets: ['x'] }]
+      }
+    }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.deck\.slides\[0\]\.layout/);
+      return true;
+    }
+  );
+});
+
+test('anti-void cards/diagram/summary audits, redundant-prefix dedup, sequence pill sizing, unified section numbering, and adaptive panel geometry', async () => {
+  // 1. Reproduce the exact defect classes observed in dda-runtime-briefing-v3.pptx
+  const v3StyleFlawed = {
+    title: 'dda：证据驱动的多平台 Agent Harness',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: 'dda：证据驱动的多平台 Agent Harness', subtitle: '代码实况交底' },
+      {
+        layout: 'agenda',
+        kicker: '导读',
+        title: '十分钟看清 dda 的机制与代价',
+        items: [
+          '01 定位：dda 解决的到底是什么问题',
+          '02 五层架构与一次任务的真实生命周期',
+          '03 与其他 Agent 的六维差异对比',
+          '04 授权、判定、产物校验三条硬机制',
+          '05 工具面、代码规模与仍需注意的边界'
+        ]
+      },
+      { layout: 'section', number: '01', kicker: '第一部分', title: '定位：它解决的是可信度问题' },
+      {
+        layout: 'two-column',
+        kicker: '01 / 定位',
+        title: '双栏过空检测',
+        left: { heading: '它是什么', bullets: ['本地优先'] },
+        right: { heading: '它不做什么', bullets: ['不做伪并发'] },
+        takeaway: 'T1'
+      },
+      {
+        layout: 'flow',
+        kicker: '02 / 生命周期',
+        title: '一次任务就是一串可回放的约束检查',
+        steps: [
+          { label: '01', title: '目标与预检', detail: '加载线程与轨迹，恢复孤儿审批与租约' },
+          { label: '02', title: '自适应主循环', detail: '自适应主循环：步骤按证据源选 READONLY / FULL' },
+          { label: '03', title: '确定性门控', detail: '路径、命令形态、敏感文件、符号链四类检查' }
+        ],
+        takeaway: 'T2'
+      },
+      { layout: 'section', number: '02', kicker: '第二部分', title: '三条硬机制决定谁能说完成' },
+      {
+        layout: 'diagram',
+        kicker: '04 / 判定',
+        title: '判定权归属：三档门控是唯一的阻断者',
+        svg: '<svg xmlns="http://www.w3.org/2000/svg"><rect x="10" y="10" width="200" height="80"/><text x="20" y="40" font-size="9">tiny</text></svg>',
+        bullets: ['**判定权不下放**：只有确定性检查能阻断一步', '**语义只做证据**：未解释拒绝降级', '**失败默认收敛**：证据不足输出 ASK_USER'],
+        takeaway: 'T3'
+      },
+      {
+        layout: 'sequence',
+        kicker: '04 / 授权',
+        title: '一次副作用操作的完整授权时序',
+        actors: [{ id: 'host', label: '宿主编排' }, { id: 'gate', label: '确定性门控' }],
+        messages: [
+          { from: 'host', to: 'gate', label: '上报步骤证据与能力请求' },
+          { from: 'gate', to: 'host', label: '返回 ALLOW / ASK_USER / HARD_DENY' }
+        ],
+        takeaway: 'T4'
+      },
+      {
+        layout: 'cards',
+        kicker: '05 / 优势',
+        title: '对内行人最有说服力的四处差异',
+        cards: [
+          { title: '副作用只能发生一次', body: '租约绑定命令、网络目标与 TTL，重放直接 LEASE_USED', tag: '授权' },
+          { title: '判定权不下放给模型', body: '只有确定性检查能阻断；未解释的语义拒绝降级为不确定', tag: '判定' },
+          { title: '子代理天然隔离', body: '独立 worktree 分支，禁 push、禁递归、禁越界', tag: '并发' },
+          { title: '产物要能被核对', body: 'digest、页数、来源路径、版本化兄弟文件逐项校验', tag: '交付' }
+        ],
+        takeaway: 'T5'
+      },
+      {
+        layout: 'summary',
+        kicker: '结论',
+        title: '结论：dda 的护城河在约束，不在提示词',
+        takeaways: ['**控制面独立**：编排不落 UI', '**安全可执行**：三段闭环'],
+        highlight: {
+          title: '给评审的三个核实点',
+          bullets: ['HEAD fb36485', 'deterministic-gate.mjs', '交叉核对文档']
+        },
+        takeaway: 'T6'
+      }
+    ]
+  };
+
+  const flawedAudit = auditDeckSpec(v3StyleFlawed);
+  const bySlide = (idx) => new Set(flawedAudit.warnings.filter((w) => w.slide === idx).map((w) => w.code));
+  assert.ok(bySlide(2).has('REDUNDANT_PREFIX'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(bySlide(4).has('PANEL_SPARSE_VOID'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(bySlide(5).has('REDUNDANT_PREFIX'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(bySlide(7).has('PANEL_SPARSE_VOID'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(bySlide(7).has('DIAGRAM_SVG_LEGIBILITY'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(bySlide(8).has('SEQUENCE_LABEL_TOO_LONG'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(bySlide(9).has('PANEL_SPARSE_VOID'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(bySlide(10).has('REDUNDANT_PREFIX'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(bySlide(10).has('PANEL_SPARSE_VOID'), JSON.stringify(flawedAudit.warnings));
+  const deckWideCodes = new Set(flawedAudit.warnings.filter((w) => w.slide === 0).map((w) => w.code));
+  assert.ok(deckWideCodes.has('SECTION_NUMBERING_CONFLICT'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(deckWideCodes.has('TAKEAWAY_OVERUSE'), JSON.stringify(flawedAudit.warnings));
+
+  // Even when a caller passes duplicate agenda numbers, render time strips "01 " cleanly and stacks 5 items in 1 column
+  const flawedHtml = renderDeckPreviewHtml(v3StyleFlawed);
+  assert.doesNotMatch(flawedHtml, />01 定位：dda 解决的到底是什么问题</);
+  assert.match(flawedHtml, />定位：dda 解决的到底是什么问题</);
+  // 5-item agenda renders full-width single-column (~1140px), never a lopsided 2-column orphan slot
+  assert.match(flawedHtml, /data-box="agenda-5" style="left:69\.1px;top:[0-9.]+px;width:1140\.5px;/);
+
+  // 2. Clean upgraded version with rich cards, balanced right panels, unified numbering, and concise sequence labels passes with 0 warnings
+  const upgradedDeck = {
+    title: 'dda：证据驱动的多平台 Agent Harness',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: 'dda：证据驱动的多平台 Agent Harness', subtitle: '代码实况交底 · 面向内行人的机制与边界' },
+      {
+        layout: 'agenda',
+        kicker: '导读',
+        title: '十分钟看清 dda 的机制与代价',
+        items: [
+          { title: '定位与边界', detail: '为什么它不是更大的提示词，而是可问责运行时' },
+          { title: '架构与生命周期', detail: '五层解耦与一次任务的可回放约束检查' },
+          { title: '授权与判定闭环', detail: '三档门控、一次性 PolicyLease 与写前复检' },
+          { title: '核心差异与验证', detail: '并发隔离、产物核对与实测规模依据' }
+        ]
+      },
+      { layout: 'section', number: '01', kicker: '第一部分', title: '定位与边界' },
+      {
+        layout: 'cards',
+        kicker: '01 / 核心差异',
+        title: '对内行人最有说服力的四处工程差异',
+        cards: [
+          {
+            badge: '授权',
+            title: '副作用只能发生一次',
+            body: '每次高风险执行须持有宿主签发的一次性 PolicyLease。',
+            bullets: ['**硬绑定**：锁定命令白名单、网络目标与 TTL', '**防重放**：二次消费直接拒并返回 LEASE_USED'],
+            tag: 'runtime-safety-monitor.mjs',
+            emphasis: true
+          },
+          {
+            badge: '判定',
+            title: '判定权不下放给模型',
+            body: '确定性门控是唯一阻断者，语义层只提供有界参考。',
+            bullets: ['**三档输出**：ALLOW / ASK_USER / HARD_DENY', '**防误杀**：未解释的语义拒绝降级为 UNCERTAIN'],
+            tag: 'deterministic-gate.mjs'
+          },
+          {
+            badge: '并发',
+            title: '子代理天然隔离',
+            body: '每个并发子代理运行在独立 git worktree 分支中。',
+            bullets: ['**零污染**：杜绝共享工作区并发覆盖写冲突', '**硬禁令**：禁止 push、remote 改动与递归拉起'],
+            tag: 'subagent-runtime.mjs'
+          },
+          {
+            badge: '交付',
+            title: '产物必须可核对',
+            body: '交付验收核查磁盘真实字节与结构，不采信口头完成。',
+            bullets: ['**新鲜度**：校验 sha256 digest 与版本化兄弟文件', '**结构化**：逐项复核页数、来源路径与布局告警'],
+            tag: 'deliverable-verifier.mjs'
+          }
+        ]
+      },
+      {
+        layout: 'sequence',
+        kicker: '01 / 授权时序',
+        title: '一次副作用操作的完整授权时序',
+        actors: [
+          { id: 'host', label: '宿主编排' },
+          { id: 'gate', label: '确定性门控' },
+          { id: 'sm', label: 'SafetyMonitor' },
+          { id: 'exec', label: '执行器' }
+        ],
+        messages: [
+          { from: 'host', to: 'gate', label: '上报步骤证据与能力请求' },
+          { from: 'gate', to: 'host', label: '三档裁决：ALLOW / ASK / DENY' },
+          { from: 'host', to: 'sm', label: 'issueLease：白名单 + TTL' },
+          { from: 'exec', to: 'sm', label: '执行前消费一次性租约' },
+          { from: 'exec', to: 'host', label: '回执 + 写入后 digest', style: 'dashed' }
+        ],
+        takeaway: '审批不是弹窗，是可消费一次、可过期、可撤销的凭据。'
+      }
+    ]
+  };
+
+  const { buffer, audit, deck } = await buildPresentationBuffer(upgradedDeck);
+  assert.equal(audit.ok, true, JSON.stringify(audit.warnings));
+  assert.equal(audit.warningCount, 0, JSON.stringify(audit.warnings));
+  const meta = await readPptxMetadata(buffer, { includeSlideText: true });
+  assert.equal(meta.slideCount, 5);
+  assert.match(meta.excerpts[3], /LEASE_USED/);
+  const visual = await checkDeckPreviewLayout(renderDeckPreviewHtml(deck));
+  if (visual.status !== 'UNAVAILABLE') {
+    assert.equal(visual.status, 'PASS', JSON.stringify(visual));
+    assert.deepEqual(visual.overflows, []);
+    assert.deepEqual(visual.overlaps, []);
+    assert.deepEqual(visual.outOfBounds, []);
+  }
+});
+
+test('bold-lead-in bullets emit valid single-pPr OOXML with bullet markers, VI restraint honors tone/emphasis, and diagram callout+takeaway flags DOUBLE_BOTTOM_BANNER', async () => {
+  const deckSpec = {
+    title: 'OOXML Bullet & VI Restraint Regression',
+    theme: 'huawei-exec',
+    slides: [
+      {
+        layout: 'two-column',
+        kicker: '01 / 定位',
+        title: '双栏加粗列表保留项目符号且语义色不被红线覆盖',
+        left: {
+          badge: '核心定位',
+          heading: '它是什么',
+          icon: 'check',
+          tone: 'success',
+          emphasis: true,
+          bullets: ['**本地优先**：模型与命令都在本机', '**受控执行**：副作用过门控与租约', '**证据交付**：结论由回执支撑']
+        },
+        right: {
+          badge: '显式红线',
+          heading: '它不做什么',
+          icon: 'x',
+          tone: 'danger',
+          bullets: ['**不做伪并发**：独立 worktree', '**不猜完成**：模型自述只作参考', '**不降级放行**：fail-closed']
+        }
+      },
+      {
+        layout: 'metrics',
+        kicker: '02 / 规模',
+        title: '仅主推指标使用华为红，其余指标保持深炭灰',
+        metrics: [
+          { value: '64,788', label: '源码行', detail: '179 模块', emphasis: true },
+          { value: '206', label: '测试文件', detail: '44,823 行' }
+        ],
+        bullets: ['**测试密度**：0.69:1 自动化回归护航']
+      },
+      {
+        layout: 'table',
+        kicker: '03 / 工具',
+        title: '短数字列自动居中',
+        columns: ['工具组', '数量', '职责'],
+        rows: [
+          ['workspace.*', '9', '只读取证'],
+          ['presentation.*', '2', '受控出片']
+        ]
+      }
+    ]
+  };
+
+  const { buffer, audit } = await buildPresentationBuffer(deckSpec);
+  assert.equal(audit.warningCount, 0, JSON.stringify(audit.warnings));
+
+  const { fromBufferPromise } = await import('yauzl');
+  const zip = await fromBufferPromise(buffer, { strictFileNames: true });
+  const slideXml = new Map();
+  try {
+    for await (const entry of zip.eachEntry()) {
+      if (/^ppt\/slides\/slide[1-3]\.xml$/u.test(entry.fileName)) {
+        const chunks = [];
+        for await (const chunk of await zip.openReadStreamPromise(entry)) chunks.push(chunk);
+        slideXml.set(entry.fileName, Buffer.concat(chunks).toString('utf8'));
+      }
+    }
+  } finally {
+    zip.close();
+  }
+
+  // Slide 1 bold-lead-in bullets must keep <a:buChar char="&#x2022;"/> and NEVER emit a second <a:pPr> inside any <a:p>
+  const s1 = slideXml.get('ppt/slides/slide1.xml') || '';
+  assert.match(s1, /<a:buChar char="(?:•|&#x2022;)"\/>/u);
+  const paragraphs = s1.match(/<a:p\b[^>]*>[\s\S]*?<\/a:p>/gu) || [];
+  assert.ok(paragraphs.length > 0);
+  for (const para of paragraphs) {
+    const pPrCount = (para.match(/<a:pPr\b/gu) || []).length;
+    assert.ok(pPrCount <= 1, `expected <=1 <a:pPr> per <a:p>, got ${pPrCount}: ${para}`);
+    if (para.includes('<a:buChar')) {
+      assert.doesNotMatch(para, /<a:buNone\/>/u, `bulleted paragraph must not contain <a:buNone/>: ${para}`);
+    }
+  }
+  // Left column tone="success" (#1F6F5B) must not be overwritten by emphasis red (#C7000B)
+  assert.match(s1, /val="1F6F5B"/u);
+
+  // Slide 2: HTML preview shows focal metric in red (#C7000B) and non-focal metric in charcoal (#191919)
+  const html = renderDeckPreviewHtml(deckSpec);
+  assert.match(html, /class="kpi-val"[^>]*color:#C7000B[^>]*>64,788</u);
+  assert.match(html, /class="kpi-val"[^>]*color:#191919[^>]*>206</u);
+  // Slide 3: short numeric column ("数量") is auto-centered
+  assert.match(html, /<th style="text-align:center;">数量<\/th>/u);
+
+  // Stacked callout + takeaway on diagram triggers DOUBLE_BOTTOM_BANNER
+  const stackedAudit = auditDeckSpec({
+    title: 'Double Banner Diagram',
+    theme: 'huawei-exec',
+    slides: [{
+      layout: 'diagram',
+      title: '双底栏检测',
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 740 480"><rect x="10" y="10" width="200" height="80"/></svg>',
+      bullets: ['**规则一**：说明', '**规则二**：说明', '**规则三**：说明'],
+      callout: '右栏结论框',
+      takeaway: '底栏结论条'
+    }]
+  });
+  assert.ok(stackedAudit.warnings.some((w) => w.code === 'DOUBLE_BOTTOM_BANNER'), JSON.stringify(stackedAudit.warnings));
+
+  // Cover/agenda promising "代价/局限" without any body tradeoffs slide triggers PROMISE_DELIVERY_GAP
+  const brokenPromiseAudit = auditDeckSpec({
+    title: '架构机制与工程代价',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: '架构机制与工程代价' },
+      { layout: 'agenda', title: '十分钟看清机制与代价', items: ['定位', '架构', '优势', '总结'] },
+      { layout: 'bullets', kicker: '01 / 定位', title: '核心定位', bullets: ['**本地优先**：数据不离本机'] },
+      { layout: 'bullets', kicker: '02 / 架构', title: '五层解耦', bullets: ['**清晰分层**：每层可替换'] },
+      { layout: 'bullets', kicker: '03 / 优势', title: '核心优势', bullets: ['**安全可控**：一次性租约'] },
+      { layout: 'summary', kicker: '结论', title: '结语', takeaways: ['**可信执行**：约束在代码中'] }
+    ]
+  });
+  assert.ok(brokenPromiseAudit.warnings.some((w) => w.code === 'PROMISE_DELIVERY_GAP'), JSON.stringify(brokenPromiseAudit.warnings));
+});

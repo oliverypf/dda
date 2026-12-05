@@ -30,6 +30,8 @@ interface ToolFragment {
 interface AnswerFragment {
   content?: string;
   refusal?: string;
+  reasoning?: string;
+  reasoning_content?: string;
   tool_calls?: ToolFragment[];
 }
 
@@ -136,10 +138,12 @@ export class ChatCompletionStream extends ModelEventStream {
   private calls: ModelToolCall[] = [];
   private usage?: ModelUsage;
   private readonly onText: (value: string) => void;
+  private readonly onThinking?: (value: string) => void;
 
-  constructor(onText: (value: string) => void) {
+  constructor(onText: (value: string) => void, onThinking?: (value: string) => void) {
     super();
     this.onText = onText;
+    this.onThinking = onThinking;
   }
 
   protected frame(payload: string, _eventName: string): void {
@@ -153,6 +157,10 @@ export class ChatCompletionStream extends ModelEventStream {
     const choice = choices[0];
     if (choice.index !== undefined && choice.index !== 0) { return; }
     const part = choice.delta ?? choice.message;
+    const reasoning = part?.reasoning_content || part?.reasoning;
+    if (typeof reasoning === 'string' && reasoning.length && this.onThinking) {
+      this.onThinking(reasoning);
+    }
     const text = part?.content || part?.refusal;
     if (typeof text === 'string' && text.length) {
       this.text += text;

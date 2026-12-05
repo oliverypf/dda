@@ -33,7 +33,11 @@ const escapeHtml = (value) => String(value ?? '')
 const visualUnits = (text) => {
   let units = 0;
   for (const ch of String(text ?? '')) {
-    units += ch.charCodeAt(0) > 0x2e80 ? 1.0 : 0.56;
+    const code = ch.charCodeAt(0);
+    if (code > 0x2e80) units += 1.0;
+    else if ((code >= 65 && code <= 90) || ch === '_') units += 0.72;
+    else if ((code >= 48 && code <= 57) || '/+%&@#='.includes(ch)) units += 0.62;
+    else units += 0.56;
   }
   return units;
 };
@@ -133,10 +137,11 @@ const addPptxPolyline = (slideObj, points, { color, width = 1.5, dashType = 'sol
   }
 };
 
-const addPptxEdgeLabel = (slideObj, theme, { x, y, text, color }) => {
+const estimateEdgePillW = (text) => (text ? Math.min(2.6, Math.max(0.58, visualUnits(text) * 0.128 + 0.30)) : 0);
+
+const addPptxEdgeLabel = (slideObj, theme, { x, y, text, color, pillH = 0.22 }) => {
   if (!text) return;
-  const pillW = Math.min(2.1, Math.max(0.58, visualUnits(text) * 0.12 + 0.28));
-  const pillH = 0.24;
+  const pillW = estimateEdgePillW(text);
   const pillX = Math.max(0.28, Math.min(13.05 - pillW, x - pillW / 2));
   const pillY = Math.max(0.18, Math.min(7.20 - pillH, y - pillH / 2));
   slideObj.addShape('roundRect', {
@@ -144,14 +149,14 @@ const addPptxEdgeLabel = (slideObj, theme, { x, y, text, color }) => {
     y: pillY,
     w: pillW,
     h: pillH,
-    rectRadius: 0.12,
+    rectRadius: 0.11,
     fill: { color: theme.bg },
     line: { color: color || theme.border, width: 0.75 }
   });
   slideObj.addText(text, {
-    x: pillX,
+    x: pillX + 0.04,
     y: pillY,
-    w: pillW,
+    w: pillW - 0.08,
     h: pillH,
     fontFace: fontCjkOf(theme),
     fontSize: 8.5,
@@ -182,14 +187,14 @@ const svgPolyline = (points, { color, width = 2, dashed = false, markerId, bidir
 
 const svgEdgeLabel = (theme, { x, y, text, color, scaleX, scaleY }) => {
   if (!text) return '';
-  const w = Math.min(200, Math.max(54, Math.round(visualUnits(text) * 11.5 + 24)));
-  const h = 22;
+  const w = Math.min(240, Math.max(54, Math.round(visualUnits(text) * 12.0 + 26)));
+  const h = 21;
   const rectLeft = Math.max(24, Math.min(1256 - w, x * scaleX - w / 2));
   const rectTop = Math.max(16, Math.min(700 - h, y * scaleY - h / 2));
   const cx = rectLeft + w / 2;
   const cy = rectTop + h / 2;
   return `<g>
-    <rect data-svg-box="edge-label" x="${rectLeft.toFixed(1)}" y="${rectTop.toFixed(1)}" width="${w}" height="${h}" rx="11" fill="${hexCss(theme.bg)}" stroke="${hexCss(color || theme.border)}" stroke-width="1"/>
+    <rect data-svg-box="edge-label" x="${rectLeft.toFixed(1)}" y="${rectTop.toFixed(1)}" width="${w}" height="${h}" rx="10.5" fill="${hexCss(theme.bg)}" stroke="${hexCss(color || theme.border)}" stroke-width="1"/>
     <text x="${cx.toFixed(1)}" y="${(cy + 4).toFixed(1)}" text-anchor="middle" fill="${hexCss(color || theme.title)}" font-size="11.5" font-weight="700">${escapeHtml(text)}</text>
   </g>`;
 };
@@ -264,11 +269,13 @@ export function computeArchitectureLayout(slide, topY, contentH) {
     const sx = totalX + mainW + sidebarGap;
     const headerH = 0.56;
     const itemCount = Math.max(1, slide.sidebar.items.length);
-    const itemGap = 0.14;
+    const itemGap = itemCount <= 3 ? 0.20 : 0.14;
     const availH = diagramH - headerH - 0.24;
-    const itemH = Math.min(1.05, (availH - itemGap * (itemCount - 1)) / itemCount);
+    const itemH = Math.min(1.12, (availH - itemGap * (itemCount - 1)) / itemCount);
+    const totalItemsH = itemH * itemCount + itemGap * (itemCount - 1);
+    const startItemY = topY + headerH + 0.08 + Math.max(0, (availH - totalItemsH) * 0.35);
     const items = slide.sidebar.items.map((item, idx) => {
-      const iy = topY + headerH + 0.08 + idx * (itemH + itemGap);
+      const iy = startItemY + idx * (itemH + itemGap);
       const placed = {
         ...item,
         x: sx + 0.16,
@@ -318,31 +325,33 @@ export function computeArchitectureLayout(slide, topY, contentH) {
   const pickSkipCorridorX = (src, dst, minLayerIdx, maxLayerIdx) => {
     const candidates = [];
     const innerLeft = totalX + labelColW + 0.07;
-    if (isVerticalCorridorClear(innerLeft, minLayerIdx, maxLayerIdx)) candidates.push(innerLeft);
+    if (isVerticalCorridorClear(innerLeft, minLayerIdx, maxLayerIdx)) candidates.push({ x: innerLeft, innerNodeGap: false });
     const firstMidLayer = layerBoxes[minLayerIdx + 1];
     if (firstMidLayer && firstMidLayer.nodes.length >= 2) {
       for (let i = 0; i < firstMidLayer.nodes.length - 1; i += 1) {
         const leftNode = firstMidLayer.nodes[i];
         const rightNode = firstMidLayer.nodes[i + 1];
         const gapMidX = (leftNode.x + leftNode.w + rightNode.x) / 2;
-        if (isVerticalCorridorClear(gapMidX, minLayerIdx, maxLayerIdx)) candidates.push(gapMidX);
+        if (isVerticalCorridorClear(gapMidX, minLayerIdx, maxLayerIdx)) candidates.push({ x: gapMidX, innerNodeGap: true });
       }
     }
     const rightGutterX = hasSidebar
       ? totalX + mainW + sidebarGap * 0.48
       : totalX + mainW - 0.07;
-    candidates.push(rightGutterX);
+    candidates.push({ x: rightGutterX, innerNodeGap: false });
 
     const targetX = (src.cx + dst.cx) / 2;
-    let bestX = candidates[0];
+    let bestX = candidates[0].x;
     let bestScore = Number.POSITIVE_INFINITY;
-    for (const cx of candidates) {
-      const key = Math.round(cx * 20);
+    for (const cand of candidates) {
+      const key = Math.round(cand.x * 20);
       const reusePenalty = (usedSkipCorridors.get(key) || 0) * 1.8;
-      const dist = Math.abs(cx - targetX) + reusePenalty;
+      // Prefer clean outer gutters over slicing vertically through narrow gaps between intermediate-layer cards.
+      const slicePenalty = cand.innerNodeGap ? 2.4 : 0;
+      const dist = Math.abs(cand.x - targetX) + reusePenalty + slicePenalty;
       if (dist < bestScore) {
         bestScore = dist;
-        bestX = cx;
+        bestX = cand.x;
       }
     }
     const chosenKey = Math.round(bestX * 20);
@@ -372,7 +381,16 @@ export function computeArchitectureLayout(slide, topY, contentH) {
         const x2 = leftToRight ? dst.x : dst.x + dst.w;
         const y = (src.cy + dst.cy) / 2;
         points = [{ x: x1, y }, { x: x2, y }];
-        labelPos = { x: (x1 + x2) / 2, y: y - 0.18 };
+        const pillW = estimateEdgePillW(edge.label);
+        const layer = layerBoxes[src.layerIndex];
+        if (edge.label && Math.abs(x2 - x1) < pillW + 0.08 && layer) {
+          const labelY = src.layerIndex > 0
+            ? interLayerGapY(src.layerIndex - 1)
+            : (src.layerIndex < layerBoxes.length - 1 ? interLayerGapY(src.layerIndex) : layer.y - 0.14);
+          labelPos = { x: (x1 + x2) / 2, y: labelY };
+        } else {
+          labelPos = { x: (x1 + x2) / 2, y: y - 0.18 };
+        }
       } else {
         // Non-adjacent nodes in the same tier: detour cleanly via the gap channel above/below the tier
         const layer = layerBoxes[src.layerIndex];
@@ -623,7 +641,7 @@ export function renderArchitectureToPptx(slideObj, slide, deck, topY, contentH) 
       }
       const compactNode = node.h < 0.62;
       const veryCompactNode = node.h < 0.50;
-      const padTop = isStore ? (compactNode ? 0.12 : 0.20) : (veryCompactNode ? 0.04 : (compactNode ? 0.055 : 0.09));
+      const padTop = isStore ? Math.max(0.18, node.h * 0.28) : (veryCompactNode ? 0.04 : (compactNode ? 0.055 : 0.09));
       const padBottom = veryCompactNode ? 0.03 : (compactNode ? 0.045 : 0.06);
       const hasDetail = Boolean(node.detail);
       const hasTag = Boolean(node.tag) && node.h >= 0.95;
@@ -1189,6 +1207,59 @@ export function computeFlowchartLayout(slide, topY, contentH) {
     routedEdges.push({ ...edge, index: idx, isBack, points, labelPos });
   });
 
+  // De-conflict flowchart edge-label pills against both placed nodes and sibling edge labels
+  const placedFlowLabels = [];
+  const pillH = 0.24;
+  const pillHitsNodes = (cx, cy, pillW) => placedNodes.some((n) => (
+    cx + pillW / 2 > n.x + 0.02
+    && cx - pillW / 2 < n.x + n.w - 0.02
+    && cy + pillH / 2 > n.y + 0.02
+    && cy - pillH / 2 < n.y + n.h - 0.02
+  ));
+  const pillHitsLabels = (cx, cy, pillW) => placedFlowLabels.some((r) => (
+    Math.abs(cx - r.cx) < (pillW + r.w) / 2 + 0.06
+    && Math.abs(cy - r.cy) < (pillH + r.h) / 2 + 0.04
+  ));
+  const inBounds = (cx, cy, pillW) => (
+    cx - pillW / 2 >= 0.30
+    && cx + pillW / 2 <= 13.02
+    && cy - pillH / 2 >= areaY - 0.06
+    && cy + pillH / 2 <= areaY + areaH + 0.18
+  );
+
+  for (const edge of routedEdges) {
+    if (!edge.label || !edge.labelPos) continue;
+    const pillW = estimateEdgePillW(edge.label);
+    let { x: lx, y: ly } = edge.labelPos;
+    if (pillHitsNodes(lx, ly, pillW) || pillHitsLabels(lx, ly, pillW)) {
+      const src = placedMap.get(edge.from);
+      const dst = placedMap.get(edge.to);
+      const topClearY = src && dst ? Math.min(src.y, dst.y) - 0.18 : ly - 0.36;
+      const botClearY = src && dst ? Math.max(src.y + src.h, dst.y + dst.h) + 0.18 : ly + 0.36;
+      const candidates = [
+        { x: lx, y: topClearY },
+        { x: lx, y: botClearY },
+        { x: lx, y: topClearY - 0.26 },
+        { x: lx, y: botClearY + 0.26 },
+        { x: lx + pillW * 0.65, y: ly },
+        { x: lx - pillW * 0.65, y: ly },
+        { x: lx + pillW * 0.65, y: topClearY },
+        { x: lx - pillW * 0.65, y: topClearY }
+      ];
+      for (const cand of candidates) {
+        if (inBounds(cand.x, cand.y, pillW)
+          && !pillHitsNodes(cand.x, cand.y, pillW)
+          && !pillHitsLabels(cand.x, cand.y, pillW)) {
+          lx = cand.x;
+          ly = cand.y;
+          break;
+        }
+      }
+    }
+    edge.labelPos = { x: lx, y: ly };
+    placedFlowLabels.push({ cx: lx, cy: ly, w: pillW, h: pillH });
+  }
+
   return {
     direction,
     laneBands,
@@ -1438,8 +1509,8 @@ export function computeSequenceLayout(slide, topY, contentH) {
 
   const lifelineTopY = topY + actorH + 0.04;
   const lifelineBottomY = topY + diagramH - 0.12;
-  const msgAreaTop = lifelineTopY + 0.34;
-  const msgAreaH = Math.max(0.8, lifelineBottomY - msgAreaTop - 0.18);
+  const msgAreaTop = lifelineTopY + 0.38;
+  const msgAreaH = Math.max(0.8, lifelineBottomY - msgAreaTop - 0.16);
   const msgCount = slide.messages.length;
   const msgStepY = msgCount > 1 ? msgAreaH / (msgCount - 1) : 0;
 
@@ -1449,13 +1520,13 @@ export function computeSequenceLayout(slide, topY, contentH) {
     const y = msgCount === 1 ? msgAreaTop + msgAreaH * 0.4 : msgAreaTop + idx * msgStepY;
     const isSelf = src && dst && src.id === dst.id;
     let points = [];
-    let labelPos = { x: areaX + areaW / 2, y: y - 0.16 };
+    let labelPos = { x: areaX + areaW / 2, y: y - 0.19 };
     if (src && dst) {
       if (isSelf) {
         const loopW = Math.min(0.85, stepX * 0.42 || 0.78);
         const loopH = Math.min(0.28, (msgStepY || 0.4) * 0.45);
         const labelText = `${idx + 1}. ${msg.label}`;
-        const estPillW = Math.min(3.4, Math.max(1.1, visualUnits(labelText) * 0.12 + 0.34));
+        const estPillW = Math.min(4.6, Math.max(1.15, visualUnits(labelText) * 0.132 + 0.40));
         const flipLeft = (src.cx + loopW + 0.08 + estPillW > 12.92) && (src.cx - loopW - 0.08 - estPillW >= 0.38);
         if (flipLeft) {
           points = [
@@ -1476,7 +1547,7 @@ export function computeSequenceLayout(slide, topY, contentH) {
         }
       } else {
         points = [{ x: src.cx, y }, { x: dst.cx, y }];
-        labelPos = { x: (src.cx + dst.cx) / 2, y: y - 0.16, align: 'center' };
+        labelPos = { x: (src.cx + dst.cx) / 2, y: y - 0.19, align: 'center' };
       }
     }
     return { ...msg, number: idx + 1, src, dst, isSelf, y, points, labelPos };
@@ -1537,19 +1608,22 @@ export function renderSequenceToPptx(slideObj, slide, deck, topY, contentH) {
       bidirectional: Boolean(msg.bidirectional)
     });
     const text = `${msg.number}. ${msg.label}`;
-    const pillW = Math.min(3.4, Math.max(1.1, visualUnits(text) * 0.12 + 0.34));
+    const rawPillW = visualUnits(text) * 0.132 + 0.40;
+    const pillW = Math.min(4.6, Math.max(1.15, rawPillW));
+    const needsCompactFont = rawPillW > 4.6;
+    const pillH = needsCompactFont ? 0.32 : 0.25;
     const rawPillX = msg.labelPos.align === 'left'
       ? msg.labelPos.x
       : (msg.labelPos.align === 'right' ? msg.labelPos.x - pillW : msg.labelPos.x - pillW / 2);
     const pillX = Math.max(0.38, Math.min(12.95 - pillW, rawPillX));
-    const pillY = msg.labelPos.y - 0.12;
+    const pillY = msg.labelPos.y - pillH / 2 - (needsCompactFont && !msg.isSelf ? 0.03 : 0);
     slideObj.addShape('roundRect', {
-      x: pillX, y: pillY, w: pillW, h: 0.25, rectRadius: 0.12,
+      x: pillX, y: pillY, w: pillW, h: pillH, rectRadius: 0.12,
       fill: { color: theme.bg }, line: { color, width: 0.75 }
     });
     slideObj.addText(text, {
-      x: pillX + 0.06, y: pillY, w: pillW - 0.12, h: 0.25,
-      fontFace: cjk, fontSize: 9, bold: true, color: theme.title, align: 'center', valign: 'middle', margin: 0
+      x: pillX + 0.08, y: pillY, w: pillW - 0.16, h: pillH,
+      fontFace: cjk, fontSize: needsCompactFont ? 8.0 : 9, bold: true, color: theme.title, align: 'center', valign: 'middle', margin: 0
     });
   }
 
@@ -1592,7 +1666,7 @@ export function renderSequenceHtml(slide, deck, topIn, contentHIn, { inToPx, box
     defs.push(svgMarkerDef(markerId, color));
     lines.push(svgPolyline(msg.points, { color, width: 2.2, dashed: msg.style === 'dashed', markerId, bidirectional: Boolean(msg.bidirectional), scaleX, scaleY }));
     const text = `${msg.number}. ${msg.label}`;
-    const w = Math.min(330, Math.max(100, Math.round(visualUnits(text) * 11.5 + 28)));
+    const w = Math.min(440, Math.max(108, Math.round(visualUnits(text) * 12.6 + 34)));
     const rawLeft = msg.labelPos.align === 'left'
       ? msg.labelPos.x * scaleX
       : (msg.labelPos.align === 'right' ? msg.labelPos.x * scaleX - w : msg.labelPos.x * scaleX - w / 2);
@@ -1601,7 +1675,7 @@ export function renderSequenceHtml(slide, deck, topIn, contentHIn, { inToPx, box
     const cy = msg.labelPos.y * scaleY;
     labels.push(`<g>
       <rect data-svg-box="seq-msg-${msg.number}" x="${rectLeft.toFixed(1)}" y="${(cy - 12).toFixed(1)}" width="${w}" height="24" rx="12" fill="${hexCss(theme.bg)}" stroke="${hexCss(color)}" stroke-width="1.1"/>
-      <text x="${cx.toFixed(1)}" y="${(cy + 4).toFixed(1)}" text-anchor="middle" fill="${hexCss(theme.title)}" font-size="12" font-weight="700">${escapeHtml(text)}</text>
+      <text x="${cx.toFixed(1)}" y="${(cy + 4).toFixed(1)}" text-anchor="middle" fill="${hexCss(theme.title)}" font-size="11.5" font-weight="700">${escapeHtml(text)}</text>
     </g>`);
   });
 

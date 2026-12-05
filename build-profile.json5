@@ -27,6 +27,10 @@
   },
   "modules": [
     {
+      "name": "workbench_shared",
+      "srcPath": "./packages/workbench-shared"
+    },
+    {
       "name": "entry",
       "srcPath": "./entry",
       "targets": [

@@ -802,7 +802,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
         isRegex: { type: 'boolean' },
         caseSensitive: { type: 'boolean' },
         glob: { type: 'string', maxLength: 256 },
-        maxMatches: { type: 'integer', minimum: 1, maximum: 100 },
+        maxMatches: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum number of matching lines to return (1-100).' },
         contextLines: { type: 'integer', minimum: 0, maximum: 20, description: 'Number of context lines before and after each match (0-20).' }
       },
       required: ['query'],

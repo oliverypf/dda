@@ -263,7 +263,7 @@ export function createTaskRunnerEventHook({
         if (event.ok !== true && event.message) action.errorMessage = String(event.message).slice(0, 640);
         if (event.effectApplied === true) action.effectApplied = true;
       }
-      if (event.effectApplied === true && ['file.write', 'file.patch', 'presentation.build'].includes(event.name)) {
+      if (event.effectApplied === true && ['file.write', 'file.patch', 'presentation.build', 'drama.build'].includes(event.name)) {
         await trajectory.append({
           runId,
           kind: 'TaskWriteEffectUnverified',

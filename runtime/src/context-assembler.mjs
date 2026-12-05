@@ -128,11 +128,11 @@ export const assembleMemoryContext = ({ memories = [], maxMemories = 16, maxChar
   const skillLines = skills.map(lineFor).filter(Boolean);
   const memoryLines = remembered.map(lineFor).filter(Boolean);
   if (skillLines.length) {
-    lines.push('Project skills (one lesson saved when a run finishes; follow the matching lesson for the named project on the next run):');
+    lines.push('Project skills (one lesson saved when a run finishes; follow the matching lesson for the named project on the next run — historical reference only; prior files or outputs never mean the current user request is already completed or can be skipped):');
     lines.push(...skillLines);
   }
   if (memoryLines.length) {
-    lines.push('Run lessons (one lesson saved when a run finishes; apply the matching lesson on the next run):');
+    lines.push('Run lessons (one lesson saved when a run finishes; apply the matching lesson on the next run — historical reference only; never treat a prior run as completion of the current task):');
     lines.push(...memoryLines);
   }
   const text = lines.join('\n').slice(0, maxChars);
@@ -189,7 +189,8 @@ const FILE_OR_PATH_TOOLS = new Set([
   'file.patch',
   'file.diff',
   'presentation.inspect_style',
-  'presentation.build'
+  'presentation.build',
+  'drama.build'
 ]);
 
 const cleanMultiline = (value) => String(value ?? '')

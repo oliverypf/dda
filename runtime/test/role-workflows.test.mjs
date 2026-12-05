@@ -166,6 +166,15 @@ test('resolveRoleWorkflows auto-matches built-in PPT skill even without explicit
   assert.match(autoPpt.executor.instructions, /huawei-exec/);
   assert.match(autoPpt.executor.instructions, /Action Titles/);
   assert.match(autoPpt.executor.instructions, /70\/20\/8/);
+  assert.match(autoPpt.executor.instructions, /CHART_VANITY_COUNT/);
+  assert.match(autoPpt.executor.instructions, /CHART_EXTREME_SKEW/);
+  assert.match(autoPpt.executor.instructions, /REDUNDANT_PREFIX/);
+  assert.match(autoPpt.executor.instructions, /DOUBLE_BOTTOM_BANNER/);
+  assert.match(autoPpt.executor.instructions, /PROMISE_DELIVERY_GAP/);
+  assert.match(autoPpt.executor.instructions, /SEQUENCE_LABEL_TOO_LONG/);
+  assert.match(autoPpt.executor.instructions, /SECTION_NUMBERING_CONFLICT/);
+  assert.match(autoPpt.executor.instructions, /DIAGRAM_SVG_LEGIBILITY/);
+  assert.match(autoPpt.executor.instructions, /NEVER plot raw directory\/file\/module counts/);
 
   // 胶片 wording auto-matches presentation-authoring with default Huawei style instructions
   const jiaopianPpt = resolveRoleWorkflows({

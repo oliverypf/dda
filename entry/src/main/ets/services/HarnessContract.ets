@@ -169,6 +169,19 @@ export function projectSessionEventToRuntimeEvent(
       payload['text'] = event.text ?? '';
       if (event.itemId) { payload['itemId'] = event.itemId; }
       break;
+    case SessionEventKind.ThinkingDelta:
+      kind = 'model.reasoning_delta';
+      payload['text'] = event.text ?? '';
+      if (event.itemId) { payload['itemId'] = event.itemId; }
+      break;
+    case SessionEventKind.RoutingDecision:
+      kind = 'routing.decision';
+      if (event.text) { payload['summary'] = event.text; }
+      break;
+    case SessionEventKind.ContextCompacted:
+      kind = 'harness.context_compacted';
+      if (event.text) { payload['summary'] = event.text; }
+      break;
     case SessionEventKind.ToolStarted:
       kind = 'tool.started';
       payload['tool'] = event.command ?? event.text ?? 'tool';

@@ -1,6 +1,16 @@
 import { http } from '@kit.NetworkKit';
 import { url, util } from '@kit.ArkTS';
 import {
+  ACCESS_MODE_FULL_ACCESS,
+  ACCESS_MODE_REQUIRE_APPROVAL,
+  canAlwaysAllowTool,
+  contextCompactionBudget,
+  DEFAULT_CONTEXT_LIMIT_TOKENS,
+  sanitizeClarificationOptions,
+  TaskBudget,
+  toolRiskLevel
+} from '@dda/workbench-shared';
+import {
   ChatMessage, ClarificationOption, CodexTransport, ConnectionState, MessageRole, ModelUsage, SessionEvent,
   SessionEventKind, SessionEventListener, WorkspaceEntry
 } from '../models/CodexTypes';
@@ -18,6 +28,11 @@ export interface LocalModelConfig {
   model: string;
   apiKey: string;
   maxOutputTokens?: number;
+  sessionHeader?: string;
+  contextLimitTokens?: number;
+  accessMode?: string;
+  alwaysAllowKeys?: string[];
+  taskBudget?: TaskBudget;
   jev?: LocalJevConfig;
 }
 
@@ -31,6 +46,7 @@ interface ParameterItems { type: string; }
 
 interface ToolProperties {
   path?: ToolParameter;
+  newPath?: ToolParameter;
   command?: ToolParameter;
   args?: ToolParameter;
   content?: ToolParameter;
@@ -117,6 +133,7 @@ interface ToolArguments {
   command?: string;
   args?: string[];
   path?: string;
+  newPath?: string;
   content?: string;
   oldText?: string;
   newText?: string;
@@ -184,6 +201,9 @@ function workspaceTool(name: string, description: string): ModelTool {
     properties.oldText = { type: 'string', description: 'Non-empty exact text that occurs once in the file.' };
     properties.newText = { type: 'string', description: 'Text to substitute for that exact occurrence.' };
     required.push('oldText', 'newText');
+  } else if (name === 'rename_file') {
+    properties.newPath = { type: 'string', description: 'Destination virtual path inside the selected project, starting with /.' };
+    required.push('newPath');
   }
   return { type: 'function', function: {
     name: name, description: description,
@@ -196,6 +216,7 @@ const TOOLS: ModelTool[] = [
   workspaceTool('read_file', 'Read one text file (or a line range via startLine/endLine) from the project, after user approval.'),
   workspaceTool('create_file', 'Create one new text file, after user approval. Cannot replace an existing file.'),
   workspaceTool('edit_file', 'Replace one unique exact text occurrence, after user reviews and approves the change.'),
+  workspaceTool('rename_file', 'Rename or move one regular file inside the project, after user approval.'),
   workspaceTool('delete_file', 'Delete one existing regular file inside the project, after user approval.'),
   { type: 'function', function: { name: 'search_files',
     description: 'Search text across project files after approval. Returns matching paths, 1-based line numbers and bounded snippets.',
@@ -330,10 +351,28 @@ export class LocalModelTransport implements CodexTransport {
     if (config.maxOutputTokens !== undefined && (!Number.isSafeInteger(config.maxOutputTokens) || config.maxOutputTokens <= 0)) {
       throw new Error('输出 Token 上限须为正整数');
     }
-    const jev: LocalJevConfig | undefined = config.jev ? { endpoint: validateJevEndpoint(config.jev.endpoint),
-      model: config.jev.model.trim(), apiKey: config.jev.apiKey.trim() } : undefined;
-    this.config = { baseUrl: endpoint, model: config.model.trim(), apiKey: config.apiKey.trim(),
-      maxOutputTokens: config.maxOutputTokens, jev: jev };
+    const jev: LocalJevConfig | undefined = config.jev ? {
+      endpoint: validateJevEndpoint(config.jev.endpoint),
+      model: config.jev.model.trim(),
+      apiKey: config.jev.apiKey.trim(),
+      timeoutMs: config.jev.timeoutMs,
+      fallbackEnabled: config.jev.fallbackEnabled,
+      fallbackEndpoint: config.jev.fallbackEndpoint,
+      fallbackModel: config.jev.fallbackModel,
+      fallbackApiKey: config.jev.fallbackApiKey
+    } : undefined;
+    this.config = {
+      baseUrl: endpoint,
+      model: config.model.trim(),
+      apiKey: config.apiKey.trim(),
+      maxOutputTokens: config.maxOutputTokens,
+      sessionHeader: config.sessionHeader?.trim(),
+      contextLimitTokens: config.contextLimitTokens,
+      accessMode: config.accessMode ?? ACCESS_MODE_REQUIRE_APPROVAL,
+      alwaysAllowKeys: config.alwaysAllowKeys ? config.alwaysAllowKeys.slice() : [],
+      taskBudget: config.taskBudget,
+      jev: jev
+    };
   }
 
   prepareTurn(history: ChatMessage[], instructions: string, images: string[] = []): string {
@@ -450,7 +489,7 @@ export class LocalModelTransport implements CodexTransport {
 
   private publicText(text: string, config: LocalModelConfig): string {
     let result = text;
-    for (const key of [config.apiKey, config.jev?.apiKey ?? '']) {
+    for (const key of [config.apiKey, config.jev?.apiKey ?? '', config.jev?.fallbackApiKey ?? '']) {
       if (key) { result = result.split(key).join('[已隐藏凭据]'); }
     }
     return result;
@@ -522,6 +561,17 @@ export class LocalModelTransport implements CodexTransport {
       if (roles) { this.emit(turn, SessionEventKind.RoleActivity, 'Jev 正在选择角色'); }
       ctx.state.role = roles ? await roles.selectRoles(turn.id, input) : 'executor-only';
       this.ensureActive(turn);
+      if (roles && roles.lastDecision) {
+        roles.lastDecision.threadId = turn.threadId;
+        this.listener?.({
+          kind: SessionEventKind.RoutingDecision,
+          id: roles.lastDecision.id,
+          threadId: turn.threadId,
+          turnId: turn.id,
+          text: 'Jev 决策：' + ctx.state.role + (roles.lastDecision.usedFallback ? '（降级生效）' : ''),
+          routingJson: JSON.stringify(roles.lastDecision)
+        });
+      }
       ctx.state.phase = ctx.state.role === 'full-roles' ? 'plan' : 'execute';
       ctx.state = await ctx.journal.save(ctx.state);
     }
@@ -609,33 +659,54 @@ export class LocalModelTransport implements CodexTransport {
     return Array.from(failed);
   }
 
-  private compactMessages(messages: ModelMessage[]): void {
+  private compactMessages(turn: Turn, messages: ModelMessage[], config: LocalModelConfig): void {
+    const budget = config.contextLimitTokens ?
+      contextCompactionBudget(config.contextLimitTokens, 0) : MAX_TOOL_CONTEXT_CHARS;
     let total = 0;
     for (const msg of messages) {
       total += msg.content.length;
     }
-    if (total <= MAX_TOOL_CONTEXT_CHARS) { return; }
+    if (total <= budget) { return; }
+    const initialTotal = total;
+    let compactedCount = 0;
     const protectedStart = Math.max(2, messages.length - 4);
-    for (let i = 2; i < protectedStart && total > MAX_TOOL_CONTEXT_CHARS; i++) {
+    for (let i = 2; i < protectedStart && total > budget; i++) {
       const msg = messages[i];
       if (msg.role === 'tool' && msg.content.length > COMPACTED_TOOL_SNIPPET_CHARS + 32) {
         const before = msg.content.length;
         msg.content = msg.content.slice(0, COMPACTED_TOOL_SNIPPET_CHARS) + '\n[已压缩早期工具输出]';
         total -= (before - msg.content.length);
+        compactedCount++;
       }
+    }
+    if (compactedCount > 0) {
+      const savedKb = Math.max(1, Math.round((initialTotal - total) / 1024));
+      this.emit(turn, SessionEventKind.ContextCompacted,
+        '已压缩 ' + compactedCount + ' 条早期工具输出（约释放 ' + savedKb + ' KB 上下文）');
     }
   }
 
   private async executeStage(turn: Turn, ctx: RunContext, config: LocalModelConfig, messages: ModelMessage[],
     origin: string): Promise<void> {
-    while (ctx.state.round < 12) {
+    const maxRounds = config.taskBudget?.maxToolRounds && config.taskBudget.maxToolRounds > 0 ?
+      Math.min(24, Math.max(1, config.taskBudget.maxToolRounds)) : 12;
+    const maxTokens = config.taskBudget?.maxTokens && config.taskBudget.maxTokens > 0 ?
+      config.taskBudget.maxTokens : 0;
+    while (ctx.state.round < maxRounds) {
       this.ensureActive(turn);
-      this.compactMessages(messages);
+      if (maxTokens > 0 && turn.usage && (turn.usage.inputTokens + turn.usage.outputTokens) >= maxTokens) {
+        throw new Error('已达到任务 Token 用量上限（' + maxTokens + '），任务已停止。');
+      }
+      this.compactMessages(turn, messages, config);
       const itemId = turn.id + '-answer-' + (ctx.state.round + 1);
       const failedChecks = this.unverified(ctx.state);
       const answer = await this.completion(turn, config.baseUrl, config, messages, (part: string) => {
         if (!turn.cancelled && ctx.state.role === 'executor-only' && !failedChecks.length) {
           this.emit(turn, SessionEventKind.AssistantDelta, this.publicText(part, config), itemId);
+        }
+      }, true, (thinkingPart: string) => {
+        if (!turn.cancelled && ctx.state.role === 'executor-only' && !failedChecks.length) {
+          this.emit(turn, SessionEventKind.ThinkingDelta, this.publicText(thinkingPart, config), itemId);
         }
       });
       this.ensureActive(turn);
@@ -659,18 +730,22 @@ export class LocalModelTransport implements CodexTransport {
         messages.push({ role: 'tool', tool_call_id: call.id, content: result });
       }
     }
-    throw new Error('任务已达到 12 轮执行上限，请结束此断点后缩小任务范围。');
+    throw new Error('任务已达到 ' + maxRounds + ' 轮执行上限，请结束此断点后缩小任务范围。');
   }
 
 
   private async completion(turn: Turn, endpoint: string, config: LocalModelConfig, messages: ModelMessage[],
-    onText: (value: string) => void, withTools: boolean = true): Promise<ModelMessage> {
+    onText: (value: string) => void, withTools: boolean = true, onThinking?: (value: string) => void): Promise<ModelMessage> {
     const req = http.createHttp();
     const responses = endpoint.endsWith('/responses');
-    const stream: ModelEventStream = responses ? new ResponsesStream(onText) : new ChatCompletionStream(onText);
+    const stream: ModelEventStream = responses ? new ResponsesStream(onText, onThinking) :
+      new ChatCompletionStream(onText, onThinking);
     const decoder = util.TextDecoder.create('utf-8');
     const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' };
     if (config.apiKey) { headers['Authorization'] = 'Bearer ' + config.apiKey; }
+    if (config.sessionHeader && /^[A-Za-z0-9-]+$/.test(config.sessionHeader)) {
+      headers[config.sessionHeader] = turn.threadId;
+    }
     let timer: number = -1;
     try {
       return await new Promise<ModelMessage>((resolve, reject) => {
@@ -740,19 +815,16 @@ export class LocalModelTransport implements CodexTransport {
         message: 'The clarification limit for this turn is reached. Stop and report what is still unknown.' };
       return JSON.stringify(limit);
     }
-    const options: ClarificationOption[] = [];
+    const rawStrings: string[] = [];
     if (Array.isArray(args.options)) {
-      const seen = new Set<string>();
       for (const raw of args.options) {
-        if (typeof raw !== 'string') { continue; }
-        const label = raw.replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
-        const key = label.toLowerCase();
-        if (!label || seen.has(key)) { continue; }
-        seen.add(key);
-        options.push({ optionId: 'option-' + (options.length + 1), label: label });
-        if (options.length >= 4) { break; }
+        if (typeof raw === 'string') { rawStrings.push(raw); }
       }
     }
+    const sanitized = sanitizeClarificationOptions(rawStrings, question);
+    const options: ClarificationOption[] = sanitized.map((opt): ClarificationOption => {
+      return { optionId: opt.optionId, label: opt.label };
+    });
     turn.clarificationCount++;
     const id = 'clarify-' + util.generateRandomUUID();
     this.emit(turn, SessionEventKind.ToolStarted, '向用户确认问题：' + question, id);
@@ -794,8 +866,8 @@ export class LocalModelTransport implements CodexTransport {
 
   private async runTool(turn: Turn, call: ModelToolCall, origin: string, ctx: RunContext): Promise<string> {
     const name = call.function.name;
-    const supported = ['run_command', 'list_directory', 'read_file', 'create_file', 'edit_file', 'delete_file',
-      'search_files', 'find_files', 'ask_user'];
+    const supported = ['run_command', 'list_directory', 'read_file', 'create_file', 'edit_file', 'rename_file',
+      'delete_file', 'search_files', 'find_files', 'ask_user'];
     if (!supported.includes(name)) { return 'Unsupported tool.'; }
     let args: ToolArguments;
     try { args = JSON.parse(call.function.arguments) as ToolArguments; } catch (_) { return 'Invalid JSON arguments.'; }
@@ -827,6 +899,17 @@ export class LocalModelTransport implements CodexTransport {
     } catch (_) {
       return 'Invalid project path.';
     }
+    const newPath = args.newPath ?? '';
+    if (name === 'rename_file') {
+      try {
+        if (typeof newPath !== 'string' || !newPath || newPath.length > 2048 || path === '/' || newPath === '/') {
+          return 'Invalid destination path.';
+        }
+        workspaceParts(newPath);
+      } catch (_) {
+        return 'Invalid destination path.';
+      }
+    }
     if (name === 'delete_file' && path === '/') {
       return 'Cannot delete the project root directory.';
     }
@@ -856,8 +939,8 @@ export class LocalModelTransport implements CodexTransport {
     }
     if (turn.cancelled) { return 'Cancelled.'; }
     const id = 'tool-' + util.generateRandomUUID();
-    const write = name === 'create_file' || name === 'edit_file' || name === 'delete_file';
-    const fingerprint = write ? await runFingerprint(JSON.stringify([name, path, content ?? '', oldText ?? '', newText ?? ''])) : undefined;
+    const write = name === 'create_file' || name === 'edit_file' || name === 'delete_file' || name === 'rename_file';
+    const fingerprint = write ? await runFingerprint(JSON.stringify([name, path, newPath, content ?? '', oldText ?? '', newText ?? ''])) : undefined;
     if (fingerprint) {
       const recorded = ctx.state.receipts.find((r: LocalRunReceipt) =>
         r.fingerprint === fingerprint && (r.status === 'ok' || r.status === 'declined'));
@@ -869,14 +952,16 @@ export class LocalModelTransport implements CodexTransport {
     this.ensureActive(turn);
     const label = name === 'list_directory' ? '列出目录' : name === 'read_file' ? '读取文件' :
       name === 'edit_file' ? '编辑文件' : name === 'delete_file' ? '删除文件' :
+      name === 'rename_file' ? '重命名文件' :
       name === 'search_files' ? '搜索项目' : name === 'find_files' ? '查找文件' : '创建新文件';
     const command = name === 'run_command' ? [cmd].concat(argv.map((arg: string) => JSON.stringify(arg))).join(' ') :
+      name === 'rename_file' ? label + ' ' + path + ' → ' + newPath :
       name === 'search_files' ? label + ' ' + JSON.stringify(query ?? '') + ' @ ' + path :
       name === 'find_files' ? label + ' ' + path + (pattern ? ' (' + pattern + ')' : '') :
       name === 'read_file' && startLine !== undefined ? label + ' ' + path + ' (L' + startLine + (endLine !== undefined ? '-L' + endLine : '+') + ')' :
       label + ' ' + path;
     this.listener?.({ kind: SessionEventKind.ToolStarted, id: id, threadId: turn.threadId, turnId: turn.id,
-      itemId: id, command: command });
+      itemId: id, command: command, toolName: name });
     const approvalId = id + '-approval';
     const output = content ?? '';
     let preview = command;
@@ -902,19 +987,24 @@ export class LocalModelTransport implements CodexTransport {
     }
     const reason = name === 'run_command' ? '在当前项目执行此命令，将退出码、标准输出和错误输出发送至 ' + origin + '。' :
       name === 'edit_file' ? '仅替换这段原文一次。内容发生变化或匹配不唯一时将终止编辑。' :
+      name === 'rename_file' ? '将当前项目中的文件 ' + path + ' 重命名为 ' + newPath + '。' :
       name === 'delete_file' ? '将永久删除当前项目内的此文件，删除后不可直接撤销。' :
       name === 'create_file' ? '在当前项目创建新文件（' + output.length + ' 字符），同名文件将保留。' :
       name === 'search_files' ? '在当前项目内搜索文本匹配，将命中路径和片段发送至模型服务 ' + origin + '。' :
       name === 'find_files' ? '递归列出当前项目目录中的文件路径并发送至模型服务 ' + origin + '。' :
       '将此' + (name === 'list_directory' ? '目录的条目名称' : '文件的文本') + '发送至模型服务 ' + origin + '。';
     const requestDigest = 'sha256:' + await runFingerprint(JSON.stringify([approvalId, name, path, preview, reason]));
-    const approved = await new Promise<boolean>((resolve) => {
+    const allowKey = name + ':' + command;
+    const autoApproved = this.config.accessMode === ACCESS_MODE_FULL_ACCESS ||
+      (canAlwaysAllowTool(name) && (this.config.alwaysAllowKeys ?? []).includes(allowKey));
+    const approved = autoApproved ? true : await new Promise<boolean>((resolve) => {
       turn.approvalId = approvalId;
       turn.approvalDigest = requestDigest;
       turn.answerApproval = resolve;
       this.listener?.({ kind: SessionEventKind.ApprovalRequired, id: approvalId, threadId: turn.threadId,
         turnId: turn.id, requestId: approvalId, reason: reason,
-        command: preview, digest: requestDigest });
+        command: preview, digest: requestDigest, toolName: name,
+        riskLevel: toolRiskLevel(name), canAlwaysAllow: canAlwaysAllowTool(name), allowKey: allowKey });
     });
     if (turn.cancelled) { return 'Cancelled.'; }
     let result: string = '';
@@ -961,6 +1051,10 @@ export class LocalModelTransport implements CodexTransport {
           await this.workspace.deleteFile(path);
           result = 'Deleted ' + path;
           summary = '已删除 ' + path;
+        } else if (name === 'rename_file') {
+          await this.workspace.renameFile(path, newPath);
+          result = 'Renamed ' + path + ' to ' + newPath;
+          summary = '已重命名 ' + path + ' → ' + newPath;
         } else if (name === 'edit_file') {
           if (snapshot === undefined || oldText === undefined || newText === undefined) {
             throw new Error('无法读取待编辑文件。');

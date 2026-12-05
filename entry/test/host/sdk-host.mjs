@@ -1,7 +1,7 @@
 // Loads the shipped ArkTS services in Node. The adapter surface below consists
 // solely of SDK calls used by this host-side integration test.
 import fs from 'node:fs/promises';
-import { constants, readFileSync } from 'node:fs';
+import { constants, existsSync, readFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
@@ -13,6 +13,7 @@ const require = createRequire(import.meta.url);
 const ide = process.env.DEVECO_STUDIO_HOME ?? 'C:/Program Files/Huawei/DevEco Studio';
 const ts = require(join(ide, 'tools/hvigor/hvigor-ohos-plugin/node_modules/typescript'));
 const sourceRoot = fileURLToPath(new URL('../../src/main/ets/', import.meta.url));
+const sharedPackageEntry = fileURLToPath(new URL('../../../packages/workbench-shared/Index.ets', import.meta.url));
 const modules = new Map();
 const handles = new Map();
 
@@ -129,7 +130,14 @@ const kits = {
 };
 
 export function loadArkTS(name) {
+  if (name === '@dda/workbench-shared') { return load(sharedPackageEntry); }
   return load(resolve(sourceRoot, name + '.ets'));
+}
+function resolveRelativeModule(baseDir, specifier) {
+  const base = resolve(baseDir, specifier);
+  if (existsSync(base + '.ets')) { return base + '.ets'; }
+  if (existsSync(base + '.ts')) { return base + '.ts'; }
+  return base + '.ets';
 }
 function load(filename) {
   if (modules.has(filename)) { return modules.get(filename); }
@@ -140,8 +148,9 @@ function load(filename) {
   const exports = {};
   const importModule = specifier => {
     if (Object.hasOwn(kits, specifier)) { return kits[specifier]; }
+    if (specifier === '@dda/workbench-shared') { return load(sharedPackageEntry); }
     if (specifier.startsWith('../vendor/') && specifier.endsWith('.js')) { return require(resolve(dirname(filename), specifier)); }
-    if (specifier.startsWith('.')) { return load(resolve(dirname(filename), specifier + '.ets')); }
+    if (specifier.startsWith('.')) { return load(resolveRelativeModule(dirname(filename), specifier)); }
     throw new Error('Missing SDK adapter: ' + specifier);
   };
   compileFunction(outputText, ['exports', 'require'], { filename })(exports, importModule);

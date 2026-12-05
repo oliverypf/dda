@@ -5,7 +5,19 @@
 
 export type DesktopNotice =
   | { kind: 'APPROVAL_REQUIRED' | 'CLARIFICATION_REQUIRED'; runId: string; requestId: string }
-  | { kind: 'TASK_COMPLETED' | 'TASK_FAILED'; runId: string };
+  | { kind: 'TASK_COMPLETED' | 'TASK_FAILED'; runId: string; taskTitle?: string };
+
+const MAX_NOTICE_TASK_TITLE_CHARS = 60;
+
+/** Collapse control chars and whitespace to a single-line, bounded task label. */
+export const normalizeNoticeTaskTitle = (value: string | undefined): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.replace(/[\u0000-\u001F\u007F]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return undefined;
+  const chars = Array.from(cleaned);
+  if (chars.length <= MAX_NOTICE_TASK_TITLE_CHARS) return cleaned;
+  return `${chars.slice(0, MAX_NOTICE_TASK_TITLE_CHARS).join('').trimEnd()}…`;
+};
 
 export type DesktopNoticeDelivery = 'sent' | 'ignored' | 'failed';
 
@@ -64,10 +76,15 @@ export class DesktopNoticePolicy {
   }
 
   /** First terminal event per run only. */
-  runFinished(runId: string, failed: boolean): DesktopNotice | undefined {
+  runFinished(runId: string, failed: boolean, taskTitle?: string): DesktopNotice | undefined {
     if (!runId) return undefined;
     if (!this.#first(`terminal:${runId}`)) return undefined;
-    return { kind: failed ? 'TASK_FAILED' : 'TASK_COMPLETED', runId };
+    const normalizedTitle = normalizeNoticeTaskTitle(taskTitle);
+    return {
+      kind: failed ? 'TASK_FAILED' : 'TASK_COMPLETED',
+      runId,
+      ...(normalizedTitle ? { taskTitle: normalizedTitle } : {})
+    };
   }
 }
 

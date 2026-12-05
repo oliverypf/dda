@@ -1,0 +1,11 @@
+{
+  "module": {
+    "name": "workbench_shared",
+    "type": "har",
+    "deviceTypes": [
+      "phone",
+      "tablet",
+      "2in1"
+    ]
+  }
+}

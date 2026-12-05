@@ -1657,7 +1657,7 @@ export function registerSubagentTools(toolRegistry, coordinator) {
   if (!toolRegistry || !coordinator) return;
   toolRegistry.register({
     name: 'subagent.run_parallel',
-    description: 'Spawn 1 to 6 isolated, continuable subagents in parallel. Use mode="readonly" for parallel research/auditing (zero worktree overhead; defaults to fast tier if configured) or mode="workspace_write" for parallel code edits/tests in isolated git worktrees. Supports contextMode="fork_facts" (default when parent has verified facts) or "fresh", modelTier="fast|default|reasoning", waitMode="all|any|none", and optional maxTotalTokens budget.',
+    description: 'First evaluate whether parallel execution gives a clear net benefit over setup, cache-miss, and merge overhead; if there is no clear benefit, do NOT call this tool and execute directly in the main loop. Avoid using subagents for compilation, build, bundling, packaging/exe tasks (compilers already parallelize internally and isolated worktrees lose warm caches and node_modules), git operations, single-command runs, or small/sequential tasks. Use when a task genuinely benefits from 2–6 parallel slices: mode="readonly" for independent multi-module exploration/auditing/multi-hypothesis debugging (auto-routes to fast tier if configured, zero worktree overhead) or mode="workspace_write" for truly disjoint concurrent code edits in isolated git worktrees. Supports contextMode="fork_facts" (inherits parent facts by default) or "fresh", modelTier="fast|default|reasoning", waitMode="all|any|none", and maxTotalTokens.',
     inputSchema: SUBAGENT_RUN_PARALLEL_SCHEMA,
     readOnly: false,
     handler: (input, context) => coordinator.runParallel(input, context)

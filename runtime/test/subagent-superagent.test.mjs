@@ -17,6 +17,7 @@ import {
   selectSubagentModelEntry,
   subagentsPlugin
 } from '../src/subagent-runtime.mjs';
+import { executorSystemInstruction, PROACTIVE_SUBAGENT_INSTRUCTION } from '../src/access-mode-instructions.mjs';
 
 const modelProviderPlugin = (provider) => cordisPlugin((ctx) => {
   ctx.provide('modelProvider', provider);
@@ -62,6 +63,12 @@ test('selectSubagentModelEntry routes readonly to fast tier and reasoning to rea
   assert.equal(selectSubagentModelEntry(cfg, { tier: 'reasoning', mode: 'workspace_write' })?.id, 'deep');
   assert.equal(selectSubagentModelEntry(cfg, { modelId: 'main' })?.id, 'main');
   assert.equal(selectSubagentModelEntry(cfg, { tier: 'default', mode: 'workspace_write' }), undefined);
+
+  // Proactive subagent policy is injected only when allowSubagents=true and profile!='query'.
+  assert.equal(executorSystemInstruction('WORKSPACE', { allowSubagents: true }).includes(PROACTIVE_SUBAGENT_INSTRUCTION), true);
+  assert.equal(executorSystemInstruction('WORKSPACE', { profile: 'readonly', allowSubagents: true }).includes(PROACTIVE_SUBAGENT_INSTRUCTION), true);
+  assert.equal(executorSystemInstruction('WORKSPACE', { profile: 'query', allowSubagents: true }).includes(PROACTIVE_SUBAGENT_INSTRUCTION), false);
+  assert.equal(executorSystemInstruction('WORKSPACE', { allowSubagents: false }).includes(PROACTIVE_SUBAGENT_INSTRUCTION), false);
 });
 
 test('continuable subagent.followup preserves prior conversation and reuses the same isolated worktree', async () => {

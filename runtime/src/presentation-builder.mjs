@@ -3,6 +3,7 @@
 
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import JSZip from 'jszip';
 import PptxGenJSModule from 'pptxgenjs';
 import {
   DIAGRAM_PREVIEW_CSS,
@@ -65,6 +66,58 @@ export const PRESENTATION_LAYOUTS = Object.freeze([
 const VISUAL_DIAGRAM_LAYOUTS = new Set(['architecture', 'flowchart', 'sequence', 'diagram', 'chart']);
 
 const LAYOUT_SET = new Set(PRESENTATION_LAYOUTS);
+
+export const PRESENTATION_LAYOUT_ALIASES = Object.freeze({
+  title: 'cover',
+  hero: 'cover',
+  divider: 'section',
+  chapter: 'section',
+  'section-divider': 'section',
+  toc: 'agenda',
+  outline: 'agenda',
+  kpi: 'metrics',
+  kpis: 'metrics',
+  stats: 'metrics',
+  twocolumn: 'two-column',
+  two_column: 'two-column',
+  '2-column': 'two-column',
+  columns: 'two-column',
+  compare: 'comparison',
+  versus: 'comparison',
+  vs: 'comparison',
+  card: 'cards',
+  grid: 'cards',
+  qagrid: 'qa-grid',
+  qa_grid: 'qa-grid',
+  qa: 'qa-grid',
+  faq: 'qa-grid',
+  process: 'flow',
+  timeline: 'flow',
+  steps: 'flow',
+  arch: 'architecture',
+  layered: 'architecture',
+  layers: 'architecture',
+  flow_chart: 'flowchart',
+  'flow-chart': 'flowchart',
+  seq: 'sequence',
+  svg: 'diagram',
+  custom: 'diagram',
+  visual: 'diagram',
+  matrix: 'table',
+  graph: 'chart',
+  list: 'bullets',
+  bullet: 'bullets',
+  content: 'bullets',
+  text: 'bullets',
+  conclusion: 'summary',
+  closing: 'summary',
+  takeaway: 'summary',
+  takeaways: 'summary',
+  references: 'sources',
+  reference: 'sources',
+  refs: 'sources',
+  citations: 'sources'
+});
 
 export const PRESENTATION_THEMES = Object.freeze({
   'dark-tech': Object.freeze({
@@ -573,6 +626,76 @@ export function resolveDeckStyle(rawStyle, theme) {
   });
 }
 
+const hasNonEmptyArray = (value) => Array.isArray(value) && value.length > 0;
+
+const normalizeLayoutToken = (value) => {
+  const token = cleanText(value, 32).toLowerCase();
+  if (!token) return '';
+  if (LAYOUT_SET.has(token)) return token;
+  if (Object.prototype.hasOwnProperty.call(PRESENTATION_LAYOUT_ALIASES, token)) {
+    return PRESENTATION_LAYOUT_ALIASES[token];
+  }
+  const hyphenated = token.replace(/[\s_]+/gu, '-');
+  if (LAYOUT_SET.has(hyphenated)) return hyphenated;
+  if (Object.prototype.hasOwnProperty.call(PRESENTATION_LAYOUT_ALIASES, hyphenated)) {
+    return PRESENTATION_LAYOUT_ALIASES[hyphenated];
+  }
+  return '';
+};
+
+export function inferSlideLayout(rawSlide, index = 0) {
+  if (!plainObject(rawSlide)) return index === 0 ? 'cover' : 'bullets';
+  if (hasNonEmptyArray(rawSlide.layers)) return 'architecture';
+  if (hasNonEmptyArray(rawSlide.nodes)) return 'flowchart';
+  if (hasNonEmptyArray(rawSlide.actors) || hasNonEmptyArray(rawSlide.messages)) return 'sequence';
+  if (cleanText(rawSlide.svg, 64)) return 'diagram';
+  if (plainObject(rawSlide.chart)) return 'chart';
+  if (hasNonEmptyArray(rawSlide.columns) || hasNonEmptyArray(rawSlide.rows)) return 'table';
+  if (hasNonEmptyArray(rawSlide.pairs)) return 'comparison';
+  if (hasNonEmptyArray(rawSlide.metrics)) return 'metrics';
+  if (plainObject(rawSlide.left) && plainObject(rawSlide.right)) return 'two-column';
+  if (hasNonEmptyArray(rawSlide.cards)) return 'cards';
+  if (hasNonEmptyArray(rawSlide.steps)) return 'flow';
+  if (hasNonEmptyArray(rawSlide.sources)) return 'sources';
+  if (hasNonEmptyArray(rawSlide.takeaways) || plainObject(rawSlide.highlight) || cleanText(rawSlide.cta, 240)) {
+    return 'summary';
+  }
+  if (hasNonEmptyArray(rawSlide.items)) {
+    const looksLikeQa = rawSlide.items.some(
+      (item) => plainObject(item) && Boolean(cleanText(item.question ?? item.q, 120) || cleanText(item.answer ?? item.a, 220))
+    );
+    return looksLikeQa ? 'qa-grid' : 'agenda';
+  }
+  if (cleanText(rawSlide.number, 16) && index > 0) return 'section';
+  if (
+    hasNonEmptyArray(rawSlide.bullets)
+    || hasNonEmptyArray(rawSlide.insights)
+    || cleanText(rawSlide.body ?? rawSlide.summary ?? rawSlide.lead, 500)
+    || cleanText(rawSlide.takeaway, 220)
+  ) {
+    return 'bullets';
+  }
+  return index === 0 ? 'cover' : 'section';
+}
+
+function resolveSlideLayout(rawSlide, index, label) {
+  const explicitLayout = cleanText(rawSlide.layout, 32);
+  if (explicitLayout) {
+    const resolved = normalizeLayoutToken(explicitLayout);
+    if (!resolved) {
+      fail(`${label}.layout "${explicitLayout.toLowerCase()}" is unsupported (supported: ${PRESENTATION_LAYOUTS.join(', ')})`);
+    }
+    return resolved;
+  }
+  for (const aliasKey of ['type', 'kind', 'template', 'slideType']) {
+    const aliasValue = cleanText(rawSlide[aliasKey], 32);
+    if (!aliasValue) continue;
+    const resolved = normalizeLayoutToken(aliasValue);
+    if (resolved) return resolved;
+  }
+  return inferSlideLayout(rawSlide, index);
+}
+
 export function normalizeDeckSpec(rawDeck) {
   if (!plainObject(rawDeck)) fail('deck must be an object');
   const title = cleanText(rawDeck.title, 180);
@@ -589,10 +712,7 @@ export function normalizeDeckSpec(rawDeck) {
   const slides = rawDeck.slides.map((rawSlide, index) => {
     const label = `slides[${index}]`;
     if (!plainObject(rawSlide)) fail(`${label} must be an object`);
-    const layout = cleanText(rawSlide.layout || (index === 0 ? 'cover' : 'bullets'), 32).toLowerCase();
-    if (!LAYOUT_SET.has(layout)) {
-      fail(`${label}.layout "${layout}" is unsupported (supported: ${PRESENTATION_LAYOUTS.join(', ')})`);
-    }
+    const layout = resolveSlideLayout(rawSlide, index, label);
     const slideTitle = cleanText(rawSlide.title || (layout === 'cover' ? title : ''), 200);
     if (!slideTitle) fail(`${label}.title is required`);
 
@@ -1134,37 +1254,201 @@ const sourceLinesOf = (sources) => sources.map((src) => {
 });
 
 const sourcesLayoutSpec = (count) => {
-  if (count <= 10) {
-    return { columns: 1, pptxPt: count <= 8 ? 12.5 : 11.5, lineHeight: count <= 8 ? 1.38 : 1.32, itemGapPx: count <= 8 ? 7 : 5, paraSpaceAfter: count <= 8 ? 6 : 4 };
+  if (count <= 8) {
+    return { columns: 1, pptxPt: 12.5, lineHeight: 1.38, itemGapPx: 7, paraSpaceAfter: 6 };
   }
   if (count <= 16) {
-    return { columns: 2, pptxPt: 10.5, lineHeight: 1.32, itemGapPx: 4, paraSpaceAfter: 4 };
+    return { columns: 2, pptxPt: 10.0, lineHeight: 1.30, itemGapPx: 4, paraSpaceAfter: 4 };
   }
   return { columns: 2, pptxPt: 9.5, lineHeight: 1.26, itemGapPx: 3, paraSpaceAfter: 3 };
 };
 
 const VANITY_CHART_TITLE_RE = /(?:模块数|文件数|目录.*数|源码数|代码文件数|file\s*counts?|module\s*counts?|files?\s+per\s+dir)/iu;
 const VANITY_CHART_CAT_RE = /^(?:src\s*根|src\s*root|根目录|root\s*dir)$/iu;
+const TRADEOFF_PROMISE_RE = /(?:代价|权衡|局限|限制|风险|不足|trade-?offs?|limitations?|caveats?)/iu;
+const TRADEOFF_DELIVERY_RE = /(?:代价|权衡|局限|限制|风险|不足|不适用|不该用|未实现|未落地|漂移|成本|短板|trade-?offs?|limitations?|caveats?|non-goals?)/iu;
+
+const pillVisualUnits = (text) => {
+  let units = 0;
+  for (const ch of stripRichMarks(text)) {
+    const code = ch.charCodeAt(0);
+    if (code > 0x2e80) units += 1.0;
+    else if ((code >= 65 && code <= 90) || ch === '_') units += 0.72;
+    else if ((code >= 48 && code <= 57) || '/+%&@#='.includes(ch)) units += 0.62;
+    else units += 0.56;
+  }
+  return units;
+};
+
+const redundantAgendaPrefixRegex = (number) => {
+  const numStr = String(number ?? '').trim();
+  if (!/^\d{1,2}$/u.test(numStr)) return null;
+  const intVal = Number.parseInt(numStr, 10);
+  const padded = String(intVal).padStart(2, '0');
+  const pattern = padded === String(intVal) ? padded : `(?:${padded}|${intVal})`;
+  return new RegExp(`^${pattern}(?:\\s+|[.、:：\\-—·]\\s*)`, 'u');
+};
+
+const stripDuplicateAgendaPrefix = (title, number) => {
+  const raw = String(title ?? '').trim();
+  const re = redundantAgendaPrefixRegex(number);
+  if (!re) return raw;
+  const stripped = raw.replace(re, '').trim();
+  return stripped || raw;
+};
+
+const computeAgendaLayout = (slide, topY, contentBottomY) => {
+  const count = slide.items.length;
+  const contentH = contentBottomY - topY;
+  // Keep <=5 items in a clean single-column stack to avoid a lopsided 2+2+1 orphan hole.
+  const twoCol = count > 5;
+  const cols = twoCol ? 2 : 1;
+  const rows = Math.ceil(count / cols);
+  const colW = twoCol ? 5.75 : 11.88;
+  const gapX = 0.38;
+  const gapY = count >= 5 && !twoCol ? 0.16 : 0.22;
+  const maxCardH = twoCol ? 1.24 : (count === 5 ? 0.96 : 1.18);
+  const cardH = Math.min(maxCardH, (contentH - gapY * (rows - 1)) / rows);
+  const totalH = cardH * rows + gapY * (rows - 1);
+  const startY = topY + Math.max(0, (contentH - totalH) * 0.26);
+  return { twoCol, cols, rows, colW, gapX, gapY, cardH, startY };
+};
 
 const computeMetricsLayout = (slide, topY, contentBottomY, scale) => {
   const cursorY = slide.lead ? topY + 0.64 : topY;
   const availH = contentBottomY - cursorY;
   const pt = (size) => Math.round(size * scale * 10) / 10;
+  const count = Math.max(1, slide.metrics.length);
+  const cardW = (11.88 - 0.26 * (count - 1)) / count;
+  const maxDetailLines = Math.max(
+    0,
+    ...slide.metrics.map((m) => (m.detail ? estimateWrappedLines(m.detail, cardW - 0.44, pt(11.5)) : 0))
+  );
+  const maxLabelLines = Math.max(
+    1,
+    ...slide.metrics.map((m) => estimateWrappedLines(m.label, cardW - 0.44, pt(13.5)))
+  );
+  const fittedCardH = Math.min(
+    2.36,
+    Math.max(1.74, 1.06 + (maxLabelLines * pt(13.5) * 1.28) / 72 + (maxDetailLines > 0 ? 0.16 + (maxDetailLines * pt(11.5) * 1.32) / 72 : 0) + 0.28)
+  );
   if (!slide.bullets.length) {
-    const cardH = Math.min(2.68, availH * 0.78);
+    const cardH = Math.min(2.50, Math.max(fittedCardH, Math.min(2.25, availH * 0.56)));
     const cardY = cursorY + Math.max(0.08, (availH - cardH) * 0.30);
     return { cursorY, cardY, cardH, bulletY: 0, bulletH: 0 };
   }
-  const estBulletH = estimateBulletsHeightIn(slide.bullets, 11.35, pt(13.5), 1.38, 0.12) + 0.42;
-  const maxCardH = Math.min(2.42, availH * 0.56);
+  const estBulletH = estimateBulletsHeightIn(slide.bullets, 11.35, pt(13.5), 1.38, 0.12) + 0.46;
   const gapY = 0.28;
-  const maxBulletH = Math.max(0.85, availH - maxCardH - gapY - 0.04);
-  const bulletH = Math.min(maxBulletH, Math.max(1.15, estBulletH));
-  const cardH = Math.min(2.42, Math.max(1.88, availH - bulletH - gapY - 0.04));
+  const maxBulletH = Math.max(0.85, availH - fittedCardH - gapY - 0.04);
+  const bulletH = Math.min(maxBulletH, Math.max(1.18, estBulletH));
+  const cardH = Math.min(fittedCardH, Math.max(1.68, availH - bulletH - gapY - 0.04));
   const totalH = cardH + gapY + bulletH;
-  const cardY = cursorY + Math.max(0, (availH - totalH) * 0.32);
+  const cardY = cursorY + Math.max(0, (availH - totalH) * 0.30);
   const bulletY = cardY + cardH + gapY;
   return { cursorY, cardY, cardH, bulletY, bulletH };
+};
+
+const computeTwoColumnLayout = (slide, topY, contentBottomY, scale) => {
+  const contentH = contentBottomY - topY;
+  const colW = 5.76;
+  const gap = 0.36;
+  const pt = (size) => Math.round(size * scale * 10) / 10;
+  const estColH = (col) => {
+    let h = 0.24;
+    if (col.badge) h += 0.28;
+    if (col.heading) h += 0.54;
+    const items = col.bullets.length ? col.bullets : (col.body ? [col.body] : []);
+    if (items.length) {
+      h += estimateBulletsHeightIn(items, colW - 0.56, pt(14), 1.36, col.bullets.length ? 0.12 : 0.06);
+    }
+    return h + 0.26;
+  };
+  const neededH = Math.max(estColH(slide.left), estColH(slide.right));
+  const colH = Math.min(contentH, Math.max(Math.min(contentH, 2.65), neededH + 0.12));
+  const startY = topY + Math.max(0, (contentH - colH) * 0.26);
+  return { colW, gap, colH, startY };
+};
+
+const computeCardsLayout = (slide, topY, contentBottomY, scale) => {
+  const contentH = contentBottomY - topY;
+  const isGrid2x2 = slide.cards.length === 4;
+  const cols = isGrid2x2 ? 2 : slide.cards.length;
+  const rows = isGrid2x2 ? 2 : 1;
+  const gapX = 0.30;
+  const gapY = 0.26;
+  const cardW = (11.88 - gapX * (cols - 1)) / cols;
+  const maxCardH = (contentH - gapY * (rows - 1)) / rows;
+  const pt = (size) => Math.round(size * scale * 10) / 10;
+  const estCardH = (card) => {
+    let h = 0.22;
+    if (card.badge || iconGlyphOf(card.icon, '')) h += 0.36;
+    if (card.title) h += 0.42;
+    const textW = cardW - 0.48;
+    if (card.bullets.length) {
+      if (card.body) h += (estimateWrappedLines(card.body, textW, pt(12.5)) * pt(12.5) * 1.36) / 72 + 0.10;
+      h += estimateBulletsHeightIn(card.bullets, textW, pt(12.5), 1.36, 0.09);
+    } else if (card.body) {
+      h += (estimateWrappedLines(card.body, textW, pt(13)) * pt(13) * 1.40) / 72 + 0.10;
+    }
+    h += card.tag ? 0.50 : 0.24;
+    return h + 0.18;
+  };
+  const maxNeededH = Math.max(...slide.cards.map(estCardH));
+  const minCardH = isGrid2x2 ? 1.82 : 2.75;
+  const cardH = Math.min(maxCardH, Math.max(Math.min(maxCardH, minCardH), maxNeededH));
+  const totalGridH = cardH * rows + gapY * (rows - 1);
+  const startY = topY + Math.max(0, (contentH - totalGridH) * 0.28);
+  return { isGrid2x2, cols, rows, gapX, gapY, cardW, cardH, maxCardH, startY };
+};
+
+const computeSummaryLayout = (slide, topY, contentBottomY, scale) => {
+  const contentH = contentBottomY - topY;
+  const hasHighlight = Boolean(slide.highlight);
+  const leftW = hasHighlight ? 7.65 : 11.88;
+  const itemGap = 0.16;
+  const itemH = Math.min(1.12, (contentH - itemGap * (slide.takeaways.length - 1)) / slide.takeaways.length);
+  const totalItemsH = itemH * slide.takeaways.length + itemGap * (slide.takeaways.length - 1);
+  const startY = topY + Math.max(0, (contentH - totalItemsH) * 0.22);
+  let highlightY = startY;
+  let highlightH = totalItemsH;
+  if (hasHighlight) {
+    const pt = (size) => Math.round(size * scale * 10) / 10;
+    const rightW = 11.88 - leftW - 0.35;
+    let estHlH = 0.96;
+    if (slide.highlight.body) {
+      estHlH += (estimateWrappedLines(slide.highlight.body, rightW - 0.52, pt(14)) * pt(14) * 1.42) / 72 + 0.18;
+    }
+    if (slide.highlight.bullets?.length) {
+      estHlH += estimateBulletsHeightIn(slide.highlight.bullets, rightW - 0.52, pt(13), 1.38, 0.14);
+    }
+    estHlH += 0.34;
+    if (estHlH > totalItemsH + 0.12) {
+      highlightY = topY;
+      highlightH = Math.min(contentH, Math.max(totalItemsH, estHlH));
+    } else {
+      highlightY = startY;
+      highlightH = Math.min(contentBottomY - startY, Math.max(totalItemsH, estHlH));
+    }
+  }
+  return { hasHighlight, leftW, itemGap, itemH, totalItemsH, startY, highlightY, highlightH };
+};
+
+const computeSourcesLayout = (slide, topY, contentBottomY, scale) => {
+  const contentH = contentBottomY - topY;
+  const lines = sourceLinesOf(slide.sources);
+  const spec = sourcesLayoutSpec(lines.length);
+  const pt = (size) => Math.round(size * scale * 10) / 10;
+  const itemGapIn = spec.itemGapPx / 96;
+  const columns = spec.columns === 2
+    ? [lines.slice(0, Math.ceil(lines.length / 2)), lines.slice(Math.ceil(lines.length / 2))]
+    : [lines];
+  const colW = spec.columns === 2 ? 5.52 : 11.3;
+  const estListH = Math.max(
+    ...columns.map((colLines) => estimateBulletsHeightIn(colLines, colW, pt(spec.pptxPt), spec.lineHeight, itemGapIn))
+  );
+  const panelH = Math.min(contentH, Math.max(Math.min(contentH, 2.35), estListH + 0.44));
+  const panelY = topY + Math.max(0, (contentH - panelH) * 0.22);
+  return { lines, spec, panelY, panelH };
 };
 
 const computeFlowLayout = (slide, topY, contentBottomY, style, scale) => {
@@ -1182,11 +1466,11 @@ const computeFlowLayout = (slide, topY, contentBottomY, style, scale) => {
     ...slide.steps.map((step) => {
       const detailLines = step.detail ? estimateWrappedLines(step.detail, stepW - 0.36, pt(12)) : 0;
       const titleLines = estimateWrappedLines(step.title, stepW - 0.36, pt(14.5));
-      return (titleLines * pt(14.5) * 1.3) / 72 + (detailLines * pt(12) * 1.42) / 72;
+      return (titleLines * pt(14.5) * 1.28) / 72 + (detailLines * pt(12) * 1.38) / 72;
     })
   );
-  const headerChromeH = isExec ? 1.18 : 1.05;
-  const contentFittedH = Math.max(2.20, headerChromeH + maxDetailH + 0.45);
+  const headerChromeH = isExec ? 1.04 : 0.96;
+  const contentFittedH = Math.max(2.10, headerChromeH + maxDetailH + 0.34);
   const stepH = Math.min(maxAllowedH, contentFittedH);
   if (slide.callout) {
     const calloutH = Math.min(0.86, Math.max(0.64, contentBottomY - 0.04 - (topY + stepH + 0.24)));
@@ -1233,6 +1517,8 @@ export function auditDeckSpec(rawDeck) {
   let takeawaySlideCount = 0;
   let bodySlideCount = 0;
   let missingKickerCount = 0;
+  const sectionNumbers = [];
+  const kickerChapterNumbers = [];
 
   const checkBulletLength = (slideIndex, list, label = 'bullet') => {
     for (const item of list) {
@@ -1244,10 +1530,27 @@ export function auditDeckSpec(rawDeck) {
   };
 
   for (const slide of deck.slides) {
+    if (slide.layout === 'section' && /^\d{1,2}$/u.test(slide.number || '')) {
+      sectionNumbers.push(Number.parseInt(slide.number, 10));
+    }
     if (slide.layout !== 'cover' && slide.layout !== 'section' && slide.layout !== 'sources') {
       bodySlideCount += 1;
       if (slide.takeaway || (slide.layout === 'table' && slide.summary)) takeawaySlideCount += 1;
-      if (!slide.kicker) missingKickerCount += 1;
+      if (!slide.kicker) {
+        missingKickerCount += 1;
+      } else {
+        const chapterMatch = /^0?(\d{1,2})\s*[/·\-—]/u.exec(slide.kicker.trim());
+        if (chapterMatch) kickerChapterNumbers.push(Number.parseInt(chapterMatch[1], 10));
+        const kickerTrim = slide.kicker.trim();
+        if (
+          kickerTrim.length >= 2
+          && kickerTrim.length <= 12
+          && !/^\d/u.test(kickerTrim)
+          && (slide.title.startsWith(`${kickerTrim}：`) || slide.title.startsWith(`${kickerTrim}:`))
+        ) {
+          addWarning(slide.index, 'REDUNDANT_PREFIX', `Slide ${slide.index} title repeats its kicker "${kickerTrim}：" at the start; remove the duplicate prefix.`);
+        }
+      }
     }
     if (visualUnits(slide.title) > (slide.layout === 'cover' ? 32 : titleLimit)) {
       addWarning(slide.index, 'TITLE_TOO_LONG', `Slide ${slide.index} title may wrap or feel dense (${slide.title.length} chars).`);
@@ -1264,8 +1567,19 @@ export function auditDeckSpec(rawDeck) {
       }
     }
 
+    if (slide.takeaway && slide.callout && ['diagram', 'chart', 'flow', 'architecture', 'flowchart', 'sequence'].includes(slide.layout)) {
+      addWarning(slide.index, 'DOUBLE_BOTTOM_BANNER', `Slide ${slide.index} sets both callout and slide.takeaway, creating duplicate conclusion banners; keep only one.`);
+    }
     const takeawayReserve = slide.takeaway ? 0.68 : 0;
-    if (slide.layout === 'bullets') {
+    if (slide.layout === 'agenda') {
+      const dupItem = slide.items.find((item) => {
+        const re = redundantAgendaPrefixRegex(item.number);
+        return Boolean(re && re.test(item.title));
+      });
+      if (dupItem) {
+        addWarning(slide.index, 'REDUNDANT_PREFIX', `Slide ${slide.index} agenda item "${dupItem.title}" repeats its own index "${dupItem.number}"; omit the leading number from item.title.`);
+      }
+    } else if (slide.layout === 'bullets') {
       if (slide.bullets.length > maxBulletsSoft) {
         addWarning(slide.index, 'TOO_MANY_BULLETS', `Slide ${slide.index} has ${slide.bullets.length} bullets (recommended <= ${maxBulletsSoft - 1}).`);
       }
@@ -1282,12 +1596,14 @@ export function auditDeckSpec(rawDeck) {
       }
     } else if (slide.layout === 'two-column') {
       let totalUnits = 0;
+      let maxColItems = 0;
       for (const [side, col] of [['left', slide.left], ['right', slide.right]]) {
         if (col.bullets.length > maxBulletsSoft) {
           addWarning(slide.index, 'TOO_MANY_BULLETS', `Slide ${slide.index} ${side} column has ${col.bullets.length} bullets (recommended <= ${maxBulletsSoft - 1}).`);
         }
         checkBulletLength(slide.index, col.bullets, `${side} bullet`);
         const items = col.bullets.length ? col.bullets : (col.body ? [col.body] : []);
+        maxColItems = Math.max(maxColItems, items.length);
         totalUnits += items.reduce((acc, item) => acc + visualUnits(item), 0);
         const estimated = estimateBulletsHeightIn(items, 5.4, 14 * bodyScale);
         const maxH = 4.1 - takeawayReserve;
@@ -1297,6 +1613,8 @@ export function auditDeckSpec(rawDeck) {
       }
       if (totalUnits > 230) {
         addWarning(slide.index, 'SLIDE_TOO_WORDY', `Slide ${slide.index} two-column body is dense (${Math.round(totalUnits)} visual units); consider layout="comparison" with concise paired rows.`);
+      } else if (maxColItems <= 2 && totalUnits < 72) {
+        addWarning(slide.index, 'PANEL_SPARSE_VOID', `Slide ${slide.index} two-column panels are sparse (${Math.round(totalUnits)} total visual units); expand each column to 3-5 "**关键词**：" bullets or switch to layout="comparison".`);
       }
     } else if (slide.layout === 'comparison') {
       const totalUnits = slide.pairs.reduce((acc, p) => acc + visualUnits(p.topic) + visualUnits(p.left) + visualUnits(p.leftDetail) + visualUnits(p.right) + visualUnits(p.rightDetail), 0);
@@ -1325,6 +1643,21 @@ export function auditDeckSpec(rawDeck) {
           addWarning(slide.index, 'ESTIMATED_OVERFLOW', `Slide ${slide.index} card #${i + 1} may overflow (est. ${estimated.toFixed(1)}in > ${maxH.toFixed(1)}in).`);
         }
       });
+      const cardsLayout = computeCardsLayout(slide, headerTopYFor(slide, deck.style), contentBottomYFor(slide), bodyScale);
+      const allNoBullets = slide.cards.every((c) => c.bullets.length === 0);
+      const maxBodyLines = Math.max(
+        0,
+        ...slide.cards.map((c) => (c.body ? estimateWrappedLines(c.body, cardsLayout.cardW - 0.48, 13 * bodyScale) : 0))
+      );
+      const avgBodyUnits = slide.cards.reduce((acc, c) => acc + visualUnits(c.body), 0) / slide.cards.length;
+      const anyStrandedTag = slide.cards.some(
+        (c) => Boolean(c.tag) && c.bullets.length === 0 && !c.badge && estimateWrappedLines(c.body || '', cardsLayout.cardW - 0.48, 13 * bodyScale) <= 1
+      );
+      const singleRowVerySparse = !cardsLayout.isGrid2x2 && allNoBullets && maxBodyLines <= 2 && avgBodyUnits < 32;
+      const gridVerySparse = cardsLayout.isGrid2x2 && allNoBullets && maxBodyLines <= 1 && (anyStrandedTag || (avgBodyUnits < 20 && slide.cards.every((c) => !c.badge)));
+      if (singleRowVerySparse || gridVerySparse) {
+        addWarning(slide.index, 'PANEL_SPARSE_VOID', `Slide ${slide.index} cards have very thin 1-line bodies leaving large empty voids; add 2-3 concrete bullets ("**关键词**：说明") or richer mechanism/code-anchor details per card.`);
+      }
     } else if (slide.layout === 'table') {
       if (slide.rows.length > (isCompact ? 10 : 8)) {
         addWarning(slide.index, 'TABLE_DENSE', `Slide ${slide.index} table has ${slide.rows.length} rows; consider splitting for legibility.`);
@@ -1341,6 +1674,24 @@ export function auditDeckSpec(rawDeck) {
         const minCol = Math.min(...colMaxUnits.filter((v) => v > 0));
         if (maxCol >= 22 && minCol > 0 && maxCol / minCol >= 2.3) {
           addWarning(slide.index, 'TABLE_MISSING_COLWIDTHS', `Slide ${slide.index} table columns vary sharply in length (${Math.round(minCol)} vs ${Math.round(maxCol)} units); pass colWidths for balanced readability.`);
+        }
+      }
+    } else if (slide.layout === 'diagram') {
+      if (!/\bviewBox\s*=/iu.test(slide.svg)) {
+        addWarning(slide.index, 'DIAGRAM_SVG_LEGIBILITY', `Slide ${slide.index} custom SVG omits viewBox; set viewBox="0 0 740 480" (with right panel) or "0 0 1140 480" (full width) for clean aspect scaling.`);
+      } else {
+        const fontMatches = [...slide.svg.matchAll(/font-size\s*[:=]\s*["']?(\d+(?:\.\d+)?)/giu)];
+        const minFont = fontMatches.length > 0 ? Math.min(...fontMatches.map((m) => Number(m[1]))) : 14;
+        if (Number.isFinite(minFont) && minFont < 10) {
+          addWarning(slide.index, 'DIAGRAM_SVG_LEGIBILITY', `Slide ${slide.index} custom SVG uses tiny font-size (${minFont}px); keep SVG text >=12px (prefer 13-16px) so rasterized diagrams stay legible.`);
+        }
+      }
+      if (slide.bullets.length > 0 && slide.bullets.length <= 3 && !slide.callout) {
+        const diagContentH = contentBottomYFor(slide) - headerTopYFor(slide, deck.style);
+        const estRightH = estimateBulletsHeightIn(slide.bullets, 3.42, 13.5 * bodyScale, 1.38, 0.14);
+        const totalUnits = slide.bullets.reduce((acc, b) => acc + visualUnits(b), 0);
+        if (estRightH < diagContentH * 0.42 && totalUnits < 110) {
+          addWarning(slide.index, 'PANEL_SPARSE_VOID', `Slide ${slide.index} diagram right panel leaves large vertical whitespace (${slide.bullets.length} short bullets, no callout); add a bottom callout conclusion box or 3-4 richer "**关键词**：" insights.`);
         }
       }
     } else if (slide.layout === 'chart') {
@@ -1373,13 +1724,25 @@ export function auditDeckSpec(rawDeck) {
         }
       }
     } else if (slide.layout === 'flow') {
+      const echoedStep = slide.steps.find(
+        (s) => s.title && s.detail && (s.detail.startsWith(`${s.title}：`) || s.detail.startsWith(`${s.title}:`))
+      );
+      if (echoedStep) {
+        addWarning(slide.index, 'REDUNDANT_PREFIX', `Slide ${slide.index} flow step "${echoedStep.title}" repeats its title at the start of detail; keep detail focused on concrete mechanism/output.`);
+      }
       if (!slide.callout && slide.steps.every((s) => visualUnits(s.detail) < 20)) {
         addWarning(slide.index, 'PANEL_SPARSE_VOID', `Slide ${slide.index} flow steps are very sparse; add concrete mechanism/deliverable details or a bottom callout to avoid empty tall cards.`);
       }
     } else if (slide.layout === 'summary') {
       checkBulletLength(slide.index, slide.takeaways, 'takeaway');
-      if (slide.highlight && !slide.highlight.bullets?.length && visualUnits(slide.highlight.body) < 22) {
-        addWarning(slide.index, 'PANEL_SPARSE_VOID', `Slide ${slide.index} summary.highlight is sparse; pair highlight.body with 2-4 concrete highlight.bullets.`);
+      if (slide.highlight) {
+        const hlBullets = slide.highlight.bullets || [];
+        const hlBulletUnits = hlBullets.reduce((acc, b) => acc + visualUnits(b), 0);
+        const sparseBodyOnly = hlBullets.length === 0 && visualUnits(slide.highlight.body) < 22;
+        const sparseBulletsOnly = !slide.highlight.body && hlBullets.length > 0 && hlBullets.length <= 3 && hlBulletUnits < 72;
+        if (sparseBodyOnly || sparseBulletsOnly) {
+          addWarning(slide.index, 'PANEL_SPARSE_VOID', `Slide ${slide.index} summary.highlight is sparse; pair a concise highlight.body with 2-4 substantive highlight.bullets.`);
+        }
       }
     } else if (slide.layout === 'architecture') {
       const validIds = new Set();
@@ -1453,11 +1816,17 @@ export function auditDeckSpec(rawDeck) {
       }
     } else if (slide.layout === 'sequence') {
       const actorIds = new Set(slide.actors.map((a) => a.id));
-      for (const msg of slide.messages) {
+      let flaggedLongMsg = false;
+      slide.messages.forEach((msg, msgIdx) => {
         if (!actorIds.has(msg.from) || !actorIds.has(msg.to)) {
           addWarning(slide.index, 'DANGLING_EDGE', `Slide ${slide.index} sequence message "${msg.from} -> ${msg.to}" references an unknown actor id.`);
         }
-      }
+        const weightedLen = pillVisualUnits(`${msgIdx + 1}. ${msg.label}`);
+        if (!flaggedLongMsg && weightedLen > 22) {
+          addWarning(slide.index, 'SEQUENCE_LABEL_TOO_LONG', `Slide ${slide.index} sequence message #${msgIdx + 1} ("${msg.label}") is long (${Math.round(weightedLen)} weighted units) and may wrap or crowd lifelines; tighten to <=22 units.`);
+          flaggedLongMsg = true;
+        }
+      });
     } else if (slide.layout === 'sources') {
       const lines = sourceLinesOf(slide.sources);
       const spec = sourcesLayoutSpec(lines.length);
@@ -1480,11 +1849,45 @@ export function auditDeckSpec(rawDeck) {
   if (deck.slides.length >= 5 && visualDiagramCount === 0) {
     addWarning(0, 'LOW_VISUAL_DIVERSITY', `Deck has ${deck.slides.length} slides with no visual diagram or chart slides; add architecture, flowchart, sequence, diagram, or chart slides instead of pure text.`);
   }
-  if (bodySlideCount >= 6 && takeawaySlideCount / bodySlideCount > 0.68) {
+  if (bodySlideCount >= 6 && takeawaySlideCount / bodySlideCount > 0.60) {
     addWarning(0, 'TAKEAWAY_OVERUSE', `${takeawaySlideCount}/${bodySlideCount} content slides have a bottom takeaway/summary bar; reserve bottom banners for key decision slides (<=60%) to avoid visual fatigue.`);
   }
   if (bodySlideCount >= 8 && missingKickerCount / bodySlideCount > 0.6) {
     addWarning(0, 'MISSING_SECTION_KICKERS', `${missingKickerCount}/${bodySlideCount} content slides omit section kickers; add structured chapter breadcrumbs (e.g. "01 / 架构机制") on 10+ slide decks.`);
+  }
+  if (sectionNumbers.length >= 2 && kickerChapterNumbers.length >= 3) {
+    const maxSectionNum = Math.max(...sectionNumbers);
+    const maxKickerNum = Math.max(...kickerChapterNumbers);
+    if (maxKickerNum > maxSectionNum) {
+      addWarning(0, 'SECTION_NUMBERING_CONFLICT', `Section dividers number up to ${String(maxSectionNum).padStart(2, '0')} while body kickers number up to ${String(maxKickerNum).padStart(2, '0')}; unify chapter numbering across agenda, section dividers, and kickers.`);
+    }
+  }
+  if (deck.slides.length >= 6) {
+    const frontPromiseText = deck.slides
+      .filter((s) => s.layout === 'cover' || s.layout === 'agenda')
+      .map((s) => [s.title, s.subtitle, ...(s.items || []).map((i) => `${i.title} ${i.detail}`)].join(' '))
+      .join(' ');
+    if (TRADEOFF_PROMISE_RE.test(frontPromiseText)) {
+      const hasTradeoffSlide = deck.slides.some((s) => {
+        if (s.layout === 'cover' || s.layout === 'agenda' || s.layout === 'section' || s.layout === 'sources') return false;
+        const headingText = [
+          s.kicker,
+          s.title,
+          s.subtitle,
+          s.left?.heading,
+          s.right?.heading,
+          s.leftHeading,
+          s.rightHeading,
+          ...(s.cards || []).map((c) => `${c.badge} ${c.title}`),
+          ...(s.items || []).map((i) => `${i.question || i.title || ''} ${i.answer || ''}`),
+          ...(s.pairs || []).map((p) => p.topic)
+        ].filter(Boolean).join(' ');
+        return TRADEOFF_DELIVERY_RE.test(headingText);
+      });
+      if (!hasTradeoffSlide) {
+        addWarning(0, 'PROMISE_DELIVERY_GAP', 'Cover or agenda promises tradeoffs/costs/limitations, but no dedicated body slide explicitly addresses engineering costs, limitations, or non-goals; add a tradeoffs/boundaries slide (e.g. qa-grid or two-column).');
+      }
+    }
   }
 
   return {
@@ -1685,9 +2088,10 @@ const addCardPanel = (slideObj, theme, { x, y, w, h, accentTop = false, accentLe
   // use a refined subtle slate top rule when accentTop is requested, reserving brand red for focal badges/KPIs.
   const useTop = cardStyle === 'top-accent' || (accentTop && !isExec);
   const useSubtleExecTop = isExec && cardStyle === 'outlined' && accentTop;
-  const useLeft = cardStyle === 'left-accent' || (accentLeft && (!isExec || cardStyle !== 'outlined'));
+  const isCalloutStrip = Boolean(accentLeft && fill && fill === theme.surfaceAlt);
+  const useLeft = cardStyle === 'left-accent' || (accentLeft && (!isExec || cardStyle !== 'outlined' || isCalloutStrip));
   const inset = boxSpec.shape === 'rect' ? 0 : 0.02;
-  const stripeColor = accentColor || theme.accent;
+  const stripeColor = accentColor || (isExec && isCalloutStrip ? theme.accentSecondary : theme.accent);
   if (useTop) {
     slideObj.addShape('rect', { x: x + inset, y, w: w - inset * 2, h: 0.055, fill: { color: stripeColor }, line: { type: 'none' } });
   } else if (useSubtleExecTop) {
@@ -1743,16 +2147,18 @@ const richRunsFor = (text, { color, boldColor, fontSize = 14.5, theme = undefine
   return segments.map((seg, segIdx) => {
     const isFirst = segIdx === 0;
     const isLast = segIdx === segments.length - 1;
+    // Paragraph-level properties (bullet, paraSpaceAfter) MUST stay on the first run only;
+    // placing paraSpaceAfter on a subsequent run causes pptxgenjs to emit a second <a:pPr><a:buNone/> mid-paragraph!
     return {
       text: seg.text,
       options: {
-        ...(isFirst && bullet ? { bullet: { code: '2022', indent: 14 } } : {}),
+        ...(isFirst && bullet ? { bullet: { characterCode: '2022', indent: 14 } } : {}),
+        ...(isFirst && paraSpaceAfter ? { paraSpaceAfter } : {}),
         color: seg.bold ? hiColor : color,
         bold: seg.bold,
         fontFace: cjk,
         fontSize,
-        ...(isLast && breakLine ? { breakLine: true } : {}),
-        ...(isLast && paraSpaceAfter ? { paraSpaceAfter } : {})
+        ...(isLast && breakLine ? { breakLine: true } : {})
       }
     };
   });
@@ -1810,21 +2216,51 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
           fill: { color: cp.border }, line: { type: 'none' }
         });
         // Stepped architectural geometric planes on right panel
+        const slateAccent = mixHex(cp.border, theme.accentSecondary || '2B303A', coverIsDark ? 0.40 : 0.35);
         slideObj.addShape('rect', {
-          x: 10.42, y: 0.85, w: SLIDE_WIDTH_IN - 10.42, h: 4.55,
+          x: 10.30, y: 0.78, w: SLIDE_WIDTH_IN - 10.30, h: 4.62,
           fill: { color: layerFill }, line: { type: 'none' }
         });
         slideObj.addShape('rect', {
-          x: 11.15, y: 1.55, w: SLIDE_WIDTH_IN - 11.15, h: 3.15,
+          x: 10.30, y: 0.78, w: 0.04, h: 4.62,
+          fill: { color: slateAccent }, line: { type: 'none' }
+        });
+        slideObj.addShape('rect', {
+          x: 10.92, y: 1.40, w: SLIDE_WIDTH_IN - 10.92, h: 3.32,
           fill: { color: softGrid }, line: { color: cp.border, width: 0.75 }
         });
-        // Precision Huawei Red signature accent ribbon on right geometric plane
+        // Subtle architectural horizontal rhythm bars inside the stepped card
         slideObj.addShape('rect', {
-          x: 10.42, y: 5.40, w: 1.48, h: 0.055,
+          x: 11.24, y: 1.92, w: 0.92, h: 0.055,
           fill: { color: cp.accent }, line: { type: 'none' }
         });
         slideObj.addShape('rect', {
-          x: 11.98, y: 5.415, w: 1.353, h: 0.025,
+          x: 11.24, y: 2.24, w: 1.56, h: 0.09,
+          fill: { color: slateAccent }, line: { type: 'none' }
+        });
+        slideObj.addShape('rect', {
+          x: 11.24, y: 2.52, w: 1.18, h: 0.07,
+          fill: { color: cp.border }, line: { type: 'none' }
+        });
+        slideObj.addShape('rect', {
+          x: 11.24, y: 3.04, w: 1.68, h: 0.012,
+          fill: { color: cp.border }, line: { type: 'none' }
+        });
+        slideObj.addShape('rect', {
+          x: 11.24, y: 3.36, w: 1.38, h: 0.08,
+          fill: { color: cp.border }, line: { type: 'none' }
+        });
+        slideObj.addShape('rect', {
+          x: 11.24, y: 3.64, w: 0.96, h: 0.07,
+          fill: { color: cp.border }, line: { type: 'none' }
+        });
+        // Precision Huawei Red signature accent ribbon on right geometric plane
+        slideObj.addShape('rect', {
+          x: 10.30, y: 5.40, w: 1.56, h: 0.055,
+          fill: { color: cp.accent }, line: { type: 'none' }
+        });
+        slideObj.addShape('rect', {
+          x: 11.94, y: 5.415, w: 1.393, h: 0.025,
           fill: { color: cp.border }, line: { type: 'none' }
         });
         // Subtle bottom hairline rule in main content zone
@@ -1901,20 +2337,26 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
           });
         }
       }
+      const coverTitleUnits = visualUnits(slide.title);
+      const execTitlePt = coverTitleUnits > 18.5 && coverTitleUnits <= 24 ? 30.5 : 35;
+      const execTitleSingleLine = isExecCover && estimateWrappedLines(slide.title, 8.35, execTitlePt) <= 1;
+      const coverTitleY = isExecCover ? (execTitleSingleLine ? 2.02 : 1.86) : 2.04;
+      const coverTitleH = isExecCover ? (execTitleSingleLine ? 0.74 : 1.45) : 1.65;
       slideObj.addText(slide.title, {
-        x: contentX, y: isExecCover ? 1.86 : 2.04, w: isExecCover ? 8.35 : 8.8, h: isExecCover ? 1.45 : 1.65,
-        fontFace: cjk, fontSize: isExecCover ? 35 : 34, bold: true, color: cp.title, margin: 0, valign: 'top'
+        x: contentX, y: coverTitleY, w: isExecCover ? 8.35 : 8.8, h: coverTitleH,
+        fontFace: cjk, fontSize: isExecCover ? execTitlePt : 34, bold: true, color: cp.title, margin: 0, valign: 'top'
       });
+      const execRuleY = execTitleSingleLine ? 2.86 : 3.38;
       if (isExecCover) {
         // Signature short Huawei Red rule separating title and subtitle
         slideObj.addShape('rect', {
-          x: contentX, y: 3.38, w: 0.82, h: 0.048,
+          x: contentX, y: execRuleY, w: 0.82, h: 0.048,
           fill: { color: cp.accent }, line: { type: 'none' }
         });
       }
       if (slide.subtitle) {
         slideObj.addText(slide.subtitle, {
-          x: contentX, y: isExecCover ? 3.66 : 3.82, w: contentW, h: 1.08,
+          x: contentX, y: isExecCover ? execRuleY + 0.28 : 3.82, w: contentW, h: 1.08,
           fontFace: cjk, fontSize: isExecCover ? 15.5 : 16.5, color: cp.body, margin: 0, valign: 'top'
         });
       }
@@ -2023,39 +2465,34 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
     }
 
     case 'agenda': {
-      const twoCol = slide.items.length > 4;
-      const cols = twoCol ? 2 : 1;
-      const rows = Math.ceil(slide.items.length / cols);
-      const colW = twoCol ? 5.75 : 11.85;
-      const gapX = 0.35;
-      const gapY = 0.22;
-      const cardH = Math.min(1.26, (contentH - gapY * (rows - 1)) / rows);
+      const { twoCol, colW, gapX, gapY, cardH, startY } = computeAgendaLayout(slide, topY, contentBottomY);
       const isExec = style?.headerStyle === 'executive';
       slide.items.forEach((item, idx) => {
         const col = twoCol ? idx % 2 : 0;
         const row = twoCol ? Math.floor(idx / 2) : idx;
         const x = 0.72 + col * (colW + gapX);
-        const y = topY + row * (cardH + gapY);
+        const y = startY + row * (cardH + gapY);
+        const displayTitle = stripDuplicateAgendaPrefix(item.title, item.number);
         panel({ x, y, w: colW, h: cardH, accentLeft: !isExec });
         slideObj.addText(item.number, {
-          x: x + 0.22, y: y + 0.14, w: 0.66, h: cardH - 0.28,
+          x: x + 0.22, y: y + 0.12, w: 0.66, h: cardH - 0.24,
           fontFace: latin, fontSize: isExec ? 22 : 20, bold: true, color: theme.accent, valign: 'middle', align: 'center', margin: 0
         });
         if (isExec) {
           slideObj.addShape('rect', {
-            x: x + 0.96, y: y + 0.22, w: 0.012, h: cardH - 0.44,
+            x: x + 0.96, y: y + 0.20, w: 0.012, h: cardH - 0.40,
             fill: { color: theme.border }, line: { type: 'none' }
           });
         }
         const textX = isExec ? x + 1.14 : x + 1.0;
         const textW = isExec ? colW - 1.36 : colW - 1.24;
-        slideObj.addText(item.title, {
-          x: textX, y: y + 0.16, w: textW, h: item.detail ? 0.38 : cardH - 0.32,
+        slideObj.addText(displayTitle, {
+          x: textX, y: y + (item.detail ? 0.14 : 0.12), w: textW, h: item.detail ? 0.36 : cardH - 0.24,
           fontFace: cjk, fontSize: pt(15.5), bold: true, color: theme.title, valign: 'middle', margin: 0
         });
         if (item.detail) {
           slideObj.addText(item.detail, {
-            x: textX, y: y + 0.56, w: textW, h: cardH - 0.68,
+            x: textX, y: y + 0.52, w: textW, h: cardH - 0.62,
             fontFace: cjk, fontSize: pt(12), color: theme.muted, valign: 'top', margin: 0
           });
         }
@@ -2074,25 +2511,30 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
       const gap = 0.26;
       const cardW = (11.88 - gap * (count - 1)) / count;
       const { cardY, cardH, bulletY, bulletH } = computeMetricsLayout(slide, topY, contentBottomY, scale);
+      const isExecMetrics = style?.headerStyle === 'executive';
+      const hasFocalMetric = slide.metrics.some((m) => m.emphasis);
       slide.metrics.forEach((metric, idx) => {
         const x = 0.72 + idx * (cardW + gap);
         const tone = metric.tone ? resolveDiagramTone(metric.tone, theme, idx) : null;
-        const accentCol = metric.emphasis ? theme.accent : (tone ? tone.stroke : undefined);
+        const accentCol = tone ? tone.stroke : (metric.emphasis ? theme.accent : undefined);
+        const valueColor = accentCol || (isExecMetrics && hasFocalMetric ? theme.title : theme.accent);
         panel({ x, y: cardY, w: cardW, h: cardH, accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) });
         if (metric.badge) {
           const pillW = Math.min(cardW - 0.44, Math.max(0.76, visualUnits(metric.badge) * 0.12 + 0.28));
+          const pillFill = tone ? tone.fill : (isExecMetrics && hasFocalMetric && !metric.emphasis ? theme.surfaceAlt : theme.accentSoft);
+          const pillColor = tone ? tone.badge : (isExecMetrics && hasFocalMetric && !metric.emphasis ? theme.accentSecondary : theme.accent);
           slideObj.addShape('roundRect', {
             x: x + cardW - 0.22 - pillW, y: cardY + 0.22, w: pillW, h: 0.28, rectRadius: 0.14,
-            fill: { color: tone ? tone.fill : theme.accentSoft }, line: { type: 'none' }
+            fill: { color: pillFill }, line: { type: 'none' }
           });
           slideObj.addText(metric.badge, {
             x: x + cardW - 0.22 - pillW, y: cardY + 0.22, w: pillW, h: 0.28,
-            fontFace: cjk, fontSize: 8.5, bold: true, color: tone ? tone.badge : theme.accent, align: 'center', valign: 'middle', margin: 0
+            fontFace: cjk, fontSize: 8.5, bold: true, color: pillColor, align: 'center', valign: 'middle', margin: 0
           });
         }
         slideObj.addText(metric.value, {
           x: x + 0.22, y: cardY + 0.22, w: cardW - 0.44, h: 0.74,
-          fontFace: latin, fontSize: 28, bold: true, color: accentCol || theme.accent, margin: 0, valign: 'middle'
+          fontFace: latin, fontSize: 28, bold: true, color: valueColor, margin: 0, valign: 'middle'
         });
         slideObj.addText(metric.label, {
           x: x + 0.22, y: cardY + 1.00, w: cardW - 0.44, h: 0.44,
@@ -2115,14 +2557,13 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
     }
 
     case 'two-column': {
-      const colW = 5.76;
-      const gap = 0.36;
+      const { colW, gap, colH, startY } = computeTwoColumnLayout(slide, topY, contentBottomY, scale);
       [slide.left, slide.right].forEach((col, idx) => {
         const x = 0.72 + idx * (colW + gap);
         const colTone = col.tone ? resolveDiagramTone(col.tone, theme, idx) : null;
-        const accentCol = col.emphasis ? theme.accent : (colTone ? colTone.stroke : undefined);
-        panel({ x, y: topY, w: colW, h: contentH, accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) });
-        let innerY = topY + 0.24;
+        const accentCol = colTone ? colTone.stroke : (col.emphasis ? theme.accent : undefined);
+        panel({ x, y: startY, w: colW, h: colH, accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) });
+        let innerY = startY + 0.24;
         if (col.badge) {
           slideObj.addText(formatKickerText(col.badge), {
             x: x + 0.28, y: innerY, w: colW - 0.56, h: 0.26,
@@ -2151,7 +2592,7 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
           }
           innerY += 0.56;
         }
-        const remainingH = topY + contentH - innerY - 0.22;
+        const remainingH = startY + colH - innerY - 0.22;
         if (col.bullets.length) {
           slideObj.addText(bulletRuns(col.bullets, theme.body, pt(14), theme, 9), {
             x: x + 0.28, y: innerY, w: colW - 0.56, h: remainingH, valign: 'top', margin: 0
@@ -2258,28 +2699,25 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
     }
 
     case 'cards': {
-      const isGrid2x2 = slide.cards.length === 4;
-      const cols = isGrid2x2 ? 2 : slide.cards.length;
-      const rows = isGrid2x2 ? 2 : 1;
-      const gapX = 0.30;
-      const gapY = 0.26;
-      const cardW = (11.88 - gapX * (cols - 1)) / cols;
-      const cardH = (contentH - gapY * (rows - 1)) / rows;
+      const { cols, gapX, gapY, cardW, cardH, startY } = computeCardsLayout(slide, topY, contentBottomY, scale);
+      const isExecCards = style?.headerStyle === 'executive';
+      const hasFocalCard = slide.cards.some((c) => c.emphasis);
       slide.cards.forEach((card, idx) => {
         const col = idx % cols;
         const row = Math.floor(idx / cols);
         const x = 0.72 + col * (cardW + gapX);
-        const y = topY + row * (cardH + gapY);
+        const y = startY + row * (cardH + gapY);
         const cardTone = card.tone ? resolveDiagramTone(card.tone, theme, idx) : null;
-        const accentCol = card.emphasis ? theme.accent : (cardTone ? cardTone.stroke : undefined);
+        const accentCol = cardTone ? cardTone.stroke : (card.emphasis ? theme.accent : undefined);
         panel({ x, y, w: cardW, h: cardH, accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) });
         let innerY = y + 0.20;
         const glyph = iconGlyphOf(card.icon, '');
         if (card.badge || glyph) {
           const pillText = glyph ? `${glyph}${card.badge ? ` ${card.badge}` : ''}` : formatKickerText(card.badge);
           const pillW = Math.min(cardW - 0.48, Math.max(0.64, visualUnits(pillText) * 0.13 + 0.30));
-          const pillFill = cardTone ? cardTone.fill : theme.accentSoft;
-          const pillColor = cardTone ? cardTone.badge : (accentCol || theme.accent);
+          const mutedExecBadge = isExecCards && hasFocalCard && !card.emphasis && !cardTone;
+          const pillFill = cardTone ? cardTone.fill : (mutedExecBadge ? theme.surfaceAlt : theme.accentSoft);
+          const pillColor = cardTone ? cardTone.badge : (mutedExecBadge ? theme.accentSecondary : (accentCol || theme.accent));
           slideObj.addShape('roundRect', {
             x: x + 0.24, y: innerY, w: pillW, h: 0.28, rectRadius: 0.14,
             fill: { color: pillFill }, line: { type: 'none' }
@@ -2353,17 +2791,17 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
           x: x + 0.015, y: y + headH, w: cardW - 0.03, h: 0.012,
           fill: { color: theme.border }, line: { type: 'none' }
         });
-        const badgeW = 0.46;
+        const badgeW = Math.min(1.36, Math.max(0.48, visualUnits(item.badge) * 0.14 + 0.28));
         slideObj.addShape('roundRect', {
           x: x + 0.16, y: y + 0.17, w: badgeW, h: 0.28, rectRadius: 0.14,
           fill: { color: tone.stroke }, line: { type: 'none' }
         });
         slideObj.addText(item.badge, {
           x: x + 0.16, y: y + 0.17, w: badgeW, h: 0.28,
-          fontFace: latin, fontSize: 9, bold: true, color: onColorFor(tone.stroke), align: 'center', valign: 'middle', margin: 0
+          fontFace: cjk, fontSize: 9, bold: true, color: onColorFor(tone.stroke), align: 'center', valign: 'middle', margin: 0
         });
         slideObj.addText(item.question, {
-          x: x + 0.72, y: y + 0.06, w: cardW - 0.88, h: headH - 0.10,
+          x: x + 0.16 + badgeW + 0.12, y: y + 0.06, w: cardW - badgeW - 0.44, h: headH - 0.10,
           fontFace: cjk, fontSize: pt(cols === 3 ? 12.5 : 13.5), bold: true, color: theme.title, valign: 'middle', margin: 0
         });
         const tagH = item.tag ? 0.36 : 0;
@@ -2375,7 +2813,7 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
           const tagY = y + cardH - 0.36;
           slideObj.addText(item.tag, {
             x: x + 0.18, y: tagY, w: cardW - 0.36, h: 0.24,
-            fontFace: latin, fontSize: 8.5, bold: true, color: tone.badge, valign: 'middle', margin: 0
+            fontFace: cjk, fontSize: 8.5, bold: true, color: tone.badge, valign: 'middle', margin: 0
           });
         }
       });
@@ -2530,8 +2968,11 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
       const tableHeaderBg = theme.tableHeaderBg || theme.accent;
       const headerFg = onColorFor(tableHeaderBg);
       const isExec = style?.headerStyle === 'executive';
+      const centeredCols = slide.columns.map((_, colIdx) => (
+        colIdx > 0 && slide.rows.length > 0 && slide.rows.every((row) => visualUnits(row[colIdx] ?? '') <= 6)
+      ));
       const tableRows = [
-        slide.columns.map((col) => ({
+        slide.columns.map((col, colIdx) => ({
           text: col,
           options: {
             bold: true,
@@ -2539,6 +2980,7 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
             fill: { color: tableHeaderBg },
             fontFace: cjk,
             fontSize: pt(12.5),
+            align: centeredCols[colIdx] ? 'center' : 'left',
             valign: 'middle'
           }
         })),
@@ -2550,6 +2992,7 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
             fill: { color: rowIdx % 2 === 0 ? (isExec && !theme.isDark ? 'FFFFFF' : theme.surface) : theme.surfaceAlt },
             fontFace: cjk,
             fontSize: pt(12),
+            align: centeredCols[colIdx] ? 'center' : 'left',
             valign: 'middle'
           }
         })))
@@ -2650,12 +3093,7 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
     }
 
     case 'summary': {
-      const hasHighlight = Boolean(slide.highlight);
-      const leftW = hasHighlight ? 7.65 : 11.88;
-      const itemGap = 0.16;
-      const itemH = Math.min(1.12, (contentH - itemGap * (slide.takeaways.length - 1)) / slide.takeaways.length);
-      const totalItemsH = itemH * slide.takeaways.length + itemGap * (slide.takeaways.length - 1);
-      const startY = topY + Math.max(0, (contentH - totalItemsH) * 0.18);
+      const { hasHighlight, leftW, itemGap, itemH, startY, highlightY, highlightH } = computeSummaryLayout(slide, topY, contentBottomY, scale);
       slide.takeaways.forEach((item, idx) => {
         const y = startY + idx * (itemH + itemGap);
         panel({ x: 0.72, y, w: leftW, h: itemH, accentLeft: idx === 0 });
@@ -2673,9 +3111,9 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
       if (hasHighlight) {
         const rightX = 0.72 + leftW + 0.35;
         const rightW = 11.88 - leftW - 0.35;
-        panel({ x: rightX, y: topY, w: rightW, h: contentH, accentTop: true, accentColor: theme.accent, fill: theme.surfaceAlt });
+        panel({ x: rightX, y: highlightY, w: rightW, h: highlightH, accentTop: true, accentColor: theme.accent, fill: theme.surfaceAlt });
         slideObj.addText(slide.highlight.title, {
-          x: rightX + 0.26, y: topY + 0.30, w: rightW - 0.52, h: 0.44,
+          x: rightX + 0.26, y: highlightY + 0.28, w: rightW - 0.52, h: 0.44,
           fontFace: cjk, fontSize: pt(16), bold: true, color: theme.accent, margin: 0
         });
         const hlRuns = [
@@ -2691,7 +3129,7 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
         ];
         if (hlRuns.length > 0) {
           slideObj.addText(hlRuns, {
-            x: rightX + 0.26, y: topY + 0.86, w: rightW - 0.52, h: contentH - 1.10,
+            x: rightX + 0.26, y: highlightY + 0.82, w: rightW - 0.52, h: Math.max(0.6, highlightH - 1.04),
             valign: 'top', margin: 0
           });
         }
@@ -2700,29 +3138,28 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
     }
 
     case 'sources': {
-      panel({ x: 0.72, y: topY, w: 11.88, h: contentH });
-      const lines = sourceLinesOf(slide.sources);
-      const spec = sourcesLayoutSpec(lines.length);
+      const { lines, spec, panelY, panelH } = computeSourcesLayout(slide, topY, contentBottomY, scale);
+      panel({ x: 0.72, y: panelY, w: 11.88, h: panelH });
       if (spec.columns === 2) {
         const mid = Math.ceil(lines.length / 2);
         const leftLines = lines.slice(0, mid);
         const rightLines = lines.slice(mid);
         const colW = 5.52;
         slideObj.addText(bulletRuns(leftLines, theme.body, pt(spec.pptxPt), theme, spec.paraSpaceAfter), {
-          x: 0.96, y: topY + 0.22, w: colW, h: contentH - 0.42, valign: 'top', margin: 0
+          x: 0.96, y: panelY + 0.22, w: colW, h: panelH - 0.42, valign: 'top', margin: 0
         });
         if (rightLines.length > 0) {
           slideObj.addShape('rect', {
-            x: 6.66, y: topY + 0.22, w: 0.012, h: contentH - 0.44,
+            x: 6.66, y: panelY + 0.22, w: 0.012, h: panelH - 0.44,
             fill: { color: theme.border }, line: { type: 'none' }
           });
           slideObj.addText(bulletRuns(rightLines, theme.body, pt(spec.pptxPt), theme, spec.paraSpaceAfter), {
-            x: 6.84, y: topY + 0.22, w: colW, h: contentH - 0.42, valign: 'top', margin: 0
+            x: 6.84, y: panelY + 0.22, w: colW, h: panelH - 0.42, valign: 'top', margin: 0
           });
         }
       } else {
         slideObj.addText(bulletRuns(lines, theme.body, pt(spec.pptxPt), theme, spec.paraSpaceAfter), {
-          x: 1.0, y: topY + 0.24, w: 11.3, h: contentH - 0.46, valign: 'top', margin: 0
+          x: 1.0, y: panelY + 0.24, w: 11.3, h: panelH - 0.46, valign: 'top', margin: 0
         });
       }
       break;
@@ -2760,6 +3197,33 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
   addTakeawayBar(slideObj, slide, deck);
 };
 
+const sanitizeSlideDuplicatePPrXml = (xml) => xml.replace(/<a:p\b[^>]*>[\s\S]*?<\/a:p>/gu, (para) => {
+  let seenFirst = false;
+  return para.replace(/<a:pPr\b[^>]*?(?:\/>|>[\s\S]*?<\/a:pPr>)/gu, (match) => {
+    if (!seenFirst) {
+      seenFirst = true;
+      return match;
+    }
+    return '';
+  });
+});
+
+async function sanitizePptxDuplicatePPr(rawBuffer) {
+  const zip = await JSZip.loadAsync(rawBuffer);
+  let mutated = false;
+  const slideEntries = Object.keys(zip.files).filter((name) => /^ppt\/slides\/slide\d+\.xml$/u.test(name));
+  for (const name of slideEntries) {
+    const xml = await zip.files[name].async('string');
+    const cleaned = sanitizeSlideDuplicatePPrXml(xml);
+    if (cleaned !== xml) {
+      zip.file(name, cleaned);
+      mutated = true;
+    }
+  }
+  if (!mutated) return rawBuffer;
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
 export async function buildPresentationBuffer(rawDeck, { browserSession, signal, rasterTimeoutMs } = {}) {
   const deck = normalizeDeckSpec(rawDeck);
   const pptx = new PptxGenJS();
@@ -2782,11 +3246,12 @@ export async function buildPresentationBuffer(rawDeck, { browserSession, signal,
     renderSlideToPptx(pptx, slideObj, slide, deck, { rasterizedSvgs });
   }
 
-  const buffer = await pptx.write({ outputType: 'nodebuffer' });
+  const rawBuffer = await pptx.write({ outputType: 'nodebuffer' });
+  const buffer = await sanitizePptxDuplicatePPr(Buffer.isBuffer(rawBuffer) ? rawBuffer : Buffer.from(rawBuffer));
   const audit = auditDeckSpec(deck);
   return {
     deck,
-    buffer: Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer),
+    buffer,
     audit
   };
 }
@@ -2851,7 +3316,10 @@ const renderSlideHtml = (slide, deck) => {
     const topColor = accentColor ? hexCss(accentColor) : (isExec && cardStyle === 'outlined' ? 'var(--secondary)' : 'var(--accent)');
     if (cardStyle === 'top-accent' || (accentTop && !isExec)) parts.push(`border-top:4px solid ${accentColor ? hexCss(accentColor) : 'var(--accent)'};`);
     else if (isExec && cardStyle === 'outlined' && accentTop) parts.push(`border-top:${accentColor ? '3.5px' : '3px'} solid ${topColor};`);
-    if (cardStyle === 'left-accent' || (accentLeft && (!isExec || cardStyle !== 'outlined'))) parts.push(`border-left:5px solid ${accentColor ? hexCss(accentColor) : 'var(--accent)'};`);
+    const isCalloutStrip = Boolean(accentLeft && /background\s*:\s*var\(--surface-alt\)/u.test(baseExtra));
+    if (cardStyle === 'left-accent' || (accentLeft && (!isExec || cardStyle !== 'outlined' || isCalloutStrip))) {
+      parts.push(`border-left:5px solid ${accentColor ? hexCss(accentColor) : (isExec && isCalloutStrip ? 'var(--secondary)' : 'var(--accent)')};`);
+    }
     if (baseExtra) parts.push(baseExtra);
     return parts.join('');
   };
@@ -2894,7 +3362,7 @@ const renderSlideHtml = (slide, deck) => {
       ${slide.kicker ? (isExecCover
         ? `<div class="cover-exec-kicker" style="color:${hexCss(coverIsDark ? cp.body : cp.muted)};"><span class="cover-exec-kicker-bar" style="background:${hexCss(cp.accent)};"></span>${escapeHtml(formatKickerText(slide.kicker))}</div>`
         : `<div class="kicker" style="color:${hexCss(cp.accent)};">${escapeHtml(formatKickerText(slide.kicker))}</div>`) : ''}
-      <h1 class="cover-title" style="color:${hexCss(cp.title)};">${escapeHtml(slide.title)}</h1>
+      <h1 class="cover-title" style="color:${hexCss(cp.title)};${isExecCover && visualUnits(slide.title) > 18.5 && visualUnits(slide.title) <= 24 ? 'font-size:40px;' : ''}">${escapeHtml(slide.title)}</h1>
       ${isExecCover ? `<div class="cover-red-rule" style="background:${hexCss(cp.accent)};"></div>` : ''}
       ${slide.subtitle ? `<p class="cover-sub" style="color:${hexCss(cp.body)};">${escapeHtml(slide.subtitle)}</p>` : ''}
       ${isExecCover ? `<div class="cover-bottom-rule" style="background:${hexCss(cp.border)};"></div>` : ''}
@@ -2957,35 +3425,35 @@ const renderSlideHtml = (slide, deck) => {
       `));
     }
 
+    const htmlScale = style?.density === 'compact' ? 0.91 : (style?.density === 'airy' ? 1.04 : 1);
     if (slide.layout === 'agenda') {
-      const twoCol = slide.items.length > 4;
-      const cols = twoCol ? 2 : 1;
-      const rows = Math.ceil(slide.items.length / cols);
-      const colW = twoCol ? 5.75 : 11.85;
-      const cardH = Math.min(1.26, (contentHIn - 0.22 * (rows - 1)) / rows);
+      const { twoCol, colW, gapX, gapY, cardH, startY } = computeAgendaLayout(slide, topIn, contentBottomIn);
       slide.items.forEach((item, idx) => {
         const col = twoCol ? idx % 2 : 0;
         const row = twoCol ? Math.floor(idx / 2) : idx;
-        parts.push(box(`agenda-${idx + 1}`, 0.72 + col * (colW + 0.35), topIn + row * (cardH + 0.22), colW, cardH, panelStyle('display:flex;gap:16px;align-items:center;', { accentLeft: !isExec }), `
+        const displayTitle = stripDuplicateAgendaPrefix(item.title, item.number);
+        parts.push(box(`agenda-${idx + 1}`, 0.72 + col * (colW + gapX), startY + row * (cardH + gapY), colW, cardH, panelStyle('display:flex;gap:16px;align-items:center;', { accentLeft: !isExec }), `
           <div class="num" style="margin:0;min-width:44px;text-align:center;${isExec ? 'padding-right:14px;border-right:1px solid var(--border);' : ''}">${escapeHtml(item.number)}</div>
-          <div><div class="card-title">${escapeHtml(item.title)}</div>${item.detail ? `<div class="muted-sm">${escapeHtml(item.detail)}</div>` : ''}</div>
+          <div><div class="card-title">${escapeHtml(displayTitle)}</div>${item.detail ? `<div class="muted-sm">${escapeHtml(item.detail)}</div>` : ''}</div>
         `));
       });
     } else if (slide.layout === 'metrics') {
-      const htmlScale = style?.density === 'compact' ? 0.91 : (style?.density === 'airy' ? 1.04 : 1);
       if (slide.lead) {
         parts.push(box('metrics-lead', 0.72, topIn, 11.88, 0.52, 'border:none;background:transparent;padding:0;', `<div class="body-md">${renderRichInlineHtml(slide.lead)}</div>`));
       }
       const gap = 0.26;
       const cardW = (11.88 - gap * (slide.metrics.length - 1)) / slide.metrics.length;
       const { cardY, cardH, bulletY, bulletH } = computeMetricsLayout(slide, topIn, contentBottomIn, htmlScale);
+      const hasFocalMetric = slide.metrics.some((m) => m.emphasis);
       slide.metrics.forEach((m, idx) => {
         const tone = m.tone ? resolveDiagramTone(m.tone, theme, idx) : null;
-        const accentCol = m.emphasis ? theme.accent : (tone ? tone.stroke : undefined);
+        const accentCol = tone ? tone.stroke : (m.emphasis ? theme.accent : undefined);
+        const valueCol = accentCol || (isExec && hasFocalMetric ? theme.title : theme.accent);
+        const mutedBadge = isExec && hasFocalMetric && !m.emphasis && !tone;
         parts.push(box(`metric-${idx + 1}`, 0.72 + idx * (cardW + gap), cardY, cardW, cardH, panelStyle('', { accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) }), `
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <div class="kpi-val" style="margin-bottom:6px;${accentCol ? `color:${hexCss(accentCol)};` : ''}">${escapeHtml(m.value)}</div>
-            ${m.badge ? `<span class="mini-pill" style="background:${hexCss(tone ? tone.fill : theme.accentSoft)};color:${hexCss(tone ? tone.badge : theme.accent)};">${escapeHtml(m.badge)}</span>` : ''}
+            <div class="kpi-val" style="margin-bottom:6px;color:${hexCss(valueCol)};">${escapeHtml(m.value)}</div>
+            ${m.badge ? `<span class="mini-pill" style="background:${hexCss(tone ? tone.fill : (mutedBadge ? theme.surfaceAlt : theme.accentSoft))};color:${hexCss(tone ? tone.badge : (mutedBadge ? theme.accentSecondary : theme.accent))};">${escapeHtml(m.badge)}</span>` : ''}
           </div>
           <div class="card-title">${escapeHtml(m.label)}</div>
           ${m.detail ? `<div class="muted-sm">${escapeHtml(m.detail)}</div>` : ''}
@@ -2996,16 +3464,17 @@ const renderSlideHtml = (slide, deck) => {
           `<ul class="bullets sm" style="margin:0;">${slide.bullets.map((b) => `<li>${renderRichInlineHtml(b)}</li>`).join('')}</ul>`));
       }
     } else if (slide.layout === 'two-column') {
+      const { colW, gap, colH, startY } = computeTwoColumnLayout(slide, topIn, contentBottomIn, htmlScale);
       [slide.left, slide.right].forEach((col, idx) => {
         const colTone = col.tone ? resolveDiagramTone(col.tone, theme, idx) : null;
-        const accentCol = col.emphasis ? theme.accent : (colTone ? colTone.stroke : undefined);
+        const accentCol = colTone ? colTone.stroke : (col.emphasis ? theme.accent : undefined);
         const glyph = iconGlyphOf(col.icon, '');
         const headHtml = col.heading
           ? (glyph
             ? `<div class="col-heading" style="display:flex;align-items:center;gap:10px;"><span class="circle-badge" style="background:${hexCss(colTone ? colTone.fill : theme.accentSoft)};border-color:${hexCss(colTone ? colTone.stroke : (accentCol || theme.accent))};color:${hexCss(colTone ? colTone.stroke : (accentCol || theme.accent))};">${escapeHtml(glyph)}</span><span>${escapeHtml(col.heading)}</span></div>`
             : `<div class="col-heading">${escapeHtml(col.heading)}</div>`)
           : '';
-        parts.push(box(idx === 0 ? 'left-column' : 'right-column', 0.72 + idx * (5.76 + 0.36), topIn, 5.76, contentHIn, panelStyle('', { accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) }), `
+        parts.push(box(idx === 0 ? 'left-column' : 'right-column', 0.72 + idx * (colW + gap), startY, colW, colH, panelStyle('', { accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) }), `
           ${col.badge ? `<div class="kicker" style="${accentCol ? `color:${hexCss(accentCol)};` : ''}">${escapeHtml(formatKickerText(col.badge))}</div>` : ''}
           ${headHtml}
           ${col.bullets.length ? `<ul class="bullets">${col.bullets.map((b) => `<li>${renderRichInlineHtml(b)}</li>`).join('')}</ul>` : `<p class="body-md">${renderRichInlineHtml(col.body)}</p>`}
@@ -3050,18 +3519,16 @@ const renderSlideHtml = (slide, deck) => {
         renderCell(`cmp-right-${idx + 1}`, rightX, pair.right, pair.rightDetail, rightTone, slide.rightMark);
       });
     } else if (slide.layout === 'cards') {
-      const isGrid2x2 = slide.cards.length === 4;
-      const cols = isGrid2x2 ? 2 : slide.cards.length;
-      const rows = isGrid2x2 ? 2 : 1;
-      const cardW = (11.88 - 0.30 * (cols - 1)) / cols;
-      const cardH = (contentHIn - 0.26 * (rows - 1)) / rows;
+      const { cols, gapX, gapY, cardW, cardH, startY } = computeCardsLayout(slide, topIn, contentBottomIn, htmlScale);
+      const hasFocalCard = slide.cards.some((c) => c.emphasis);
       slide.cards.forEach((card, idx) => {
         const cardTone = card.tone ? resolveDiagramTone(card.tone, theme, idx) : null;
-        const accentCol = card.emphasis ? theme.accent : (cardTone ? cardTone.stroke : undefined);
+        const accentCol = cardTone ? cardTone.stroke : (card.emphasis ? theme.accent : undefined);
+        const mutedExecBadge = isExec && hasFocalCard && !card.emphasis && !cardTone;
         const glyph = iconGlyphOf(card.icon, '');
         const pillText = glyph ? `${glyph}${card.badge ? ` ${card.badge}` : ''}` : formatKickerText(card.badge);
-        parts.push(box(`card-${idx + 1}`, 0.72 + (idx % cols) * (cardW + 0.30), topIn + Math.floor(idx / cols) * (cardH + 0.26), cardW, cardH, panelStyle('display:flex;flex-direction:column;', { accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) }), `
-          ${pillText ? `<div style="margin-bottom:8px;"><span class="mini-pill" style="background:${hexCss(cardTone ? cardTone.fill : theme.accentSoft)};color:${hexCss(cardTone ? cardTone.badge : (accentCol || theme.accent))};">${escapeHtml(pillText)}</span></div>` : ''}
+        parts.push(box(`card-${idx + 1}`, 0.72 + (idx % cols) * (cardW + gapX), startY + Math.floor(idx / cols) * (cardH + gapY), cardW, cardH, panelStyle('display:flex;flex-direction:column;', { accentTop: true, ...(accentCol ? { accentColor: accentCol } : {}) }), `
+          ${pillText ? `<div style="margin-bottom:8px;"><span class="mini-pill" style="background:${hexCss(cardTone ? cardTone.fill : (mutedExecBadge ? theme.surfaceAlt : theme.accentSoft))};color:${hexCss(cardTone ? cardTone.badge : (mutedExecBadge ? theme.accentSecondary : (accentCol || theme.accent)))};">${escapeHtml(pillText)}</span></div>` : ''}
           ${card.title ? `<div class="card-title">${escapeHtml(card.title)}</div>` : ''}
           ${card.body ? `<p class="body-sm">${renderRichInlineHtml(card.body)}</p>` : ''}
           ${card.bullets.length ? `<ul class="bullets sm">${card.bullets.map((b) => `<li>${renderRichInlineHtml(b)}</li>`).join('')}</ul>` : ''}
@@ -3094,7 +3561,6 @@ const renderSlideHtml = (slide, deck) => {
         `));
       });
     } else if (slide.layout === 'flow') {
-      const htmlScale = style?.density === 'compact' ? 0.91 : (style?.density === 'airy' ? 1.04 : 1);
       const count = slide.steps.length;
       const { arrowW, stepW, stepH, stepY, calloutY, calloutH } = computeFlowLayout(slide, topIn, contentBottomIn, style, htmlScale);
       slide.steps.forEach((step, idx) => {
@@ -3146,14 +3612,22 @@ const renderSlideHtml = (slide, deck) => {
       }
     } else if (slide.layout === 'table') {
       const tableH = slide.summary ? contentHIn - 0.98 : contentHIn;
+      const centeredCols = slide.columns.map((_, ci) => (
+        ci > 0 && slide.rows.length > 0 && slide.rows.every((r) => visualUnits(r[ci] ?? '') <= 6)
+      ));
       const colGroupHtml = Array.isArray(slide.colWidths)
         ? `<colgroup>${slide.colWidths.map((ratio) => `<col style="width:${(ratio * 100).toFixed(1)}%;">`).join('')}</colgroup>`
         : '';
       parts.push(box('table', 0.72, topIn, 11.88, tableH, 'padding:0;overflow:hidden;border:none;background:transparent;', `
         <table class="data-table" style="border:1px solid var(--border);background:${isExec && !theme.isDark ? '#FFFFFF' : 'var(--surface)'};">
           ${colGroupHtml}
-          <thead><tr>${slide.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join('')}</tr></thead>
-          <tbody>${slide.rows.map((r) => `<tr>${r.map((cell, ci) => `<td${isExec && ci === 0 ? ' style="font-weight:700;color:var(--title);"' : ''}>${escapeHtml(cell)}</td>`).join('')}</tr>`).join('')}</tbody>
+          <thead><tr>${slide.columns.map((c, ci) => `<th${centeredCols[ci] ? ' style="text-align:center;"' : ''}>${escapeHtml(c)}</th>`).join('')}</tr></thead>
+          <tbody>${slide.rows.map((r) => `<tr>${r.map((cell, ci) => {
+            const styles = [];
+            if (isExec && ci === 0) styles.push('font-weight:700;color:var(--title);');
+            if (centeredCols[ci]) styles.push('text-align:center;');
+            return `<td${styles.length ? ` style="${styles.join('')}"` : ''}>${escapeHtml(cell)}</td>`;
+          }).join('')}</tr>`).join('')}</tbody>
         </table>
       `));
       if (slide.summary) {
@@ -3173,12 +3647,7 @@ const renderSlideHtml = (slide, deck) => {
         `));
       }
     } else if (slide.layout === 'summary') {
-      const hasHighlight = Boolean(slide.highlight);
-      const leftW = hasHighlight ? 7.65 : 11.88;
-      const itemGap = 0.16;
-      const itemH = Math.min(1.12, (contentHIn - itemGap * (slide.takeaways.length - 1)) / slide.takeaways.length);
-      const totalItemsH = itemH * slide.takeaways.length + itemGap * (slide.takeaways.length - 1);
-      const startY = topIn + Math.max(0, (contentHIn - totalItemsH) * 0.18);
+      const { hasHighlight, leftW, itemGap, itemH, startY, highlightY, highlightH } = computeSummaryLayout(slide, topIn, contentBottomIn, htmlScale);
       slide.takeaways.forEach((t, idx) => {
         const y = startY + idx * (itemH + itemGap);
         parts.push(box(`summary-item-${idx + 1}`, 0.72, y, leftW, itemH, panelStyle('padding:10px 18px;display:flex;align-items:center;gap:14px;', { accentLeft: idx === 0 }), `
@@ -3187,28 +3656,27 @@ const renderSlideHtml = (slide, deck) => {
         `));
       });
       if (hasHighlight) {
-        parts.push(box('summary-highlight', 0.72 + leftW + 0.35, topIn, 11.88 - leftW - 0.35, contentHIn, panelStyle('background:var(--surface-alt);', { accentTop: true, accentColor: theme.accent }), `
+        parts.push(box('summary-highlight', 0.72 + leftW + 0.35, highlightY, 11.88 - leftW - 0.35, highlightH, panelStyle('background:var(--surface-alt);', { accentTop: true, accentColor: theme.accent }), `
           <div class="col-heading accent">${escapeHtml(slide.highlight.title)}</div>
           ${slide.highlight.body ? `<p class="body-md" style="${slide.highlight.bullets?.length ? 'font-weight:700;color:var(--title);' : ''}">${renderRichInlineHtml(slide.highlight.body)}</p>` : ''}
           ${slide.highlight.bullets?.length ? `<ul class="bullets sm">${slide.highlight.bullets.map((b) => `<li>${renderRichInlineHtml(b)}</li>`).join('')}</ul>` : ''}
         `));
       }
     } else if (slide.layout === 'sources') {
-      const lines = sourceLinesOf(slide.sources);
-      const spec = sourcesLayoutSpec(lines.length);
+      const { lines, spec, panelY, panelH } = computeSourcesLayout(slide, topIn, contentBottomIn, htmlScale);
       if (spec.columns === 2) {
         const mid = Math.ceil(lines.length / 2);
         const leftLines = lines.slice(0, mid);
         const rightLines = lines.slice(mid);
         const listClass = lines.length > 16 ? 'bullets xs' : 'bullets compact';
-        parts.push(box('sources-list', 0.72, topIn, 11.88, contentHIn, panelStyle(), `
+        parts.push(box('sources-list', 0.72, panelY, 11.88, panelH, panelStyle(), `
           <div class="sources-grid">
             <ul class="${listClass}">${leftLines.map((l) => `<li>${renderRichInlineHtml(l)}</li>`).join('')}</ul>
             <ul class="${listClass} sources-col-right">${rightLines.map((l) => `<li>${renderRichInlineHtml(l)}</li>`).join('')}</ul>
           </div>
         `));
       } else {
-        parts.push(box('sources-list', 0.72, topIn, 11.88, contentHIn, panelStyle(),
+        parts.push(box('sources-list', 0.72, panelY, 11.88, panelH, panelStyle(),
           `<ul class="bullets sm">${lines.map((l) => `<li>${renderRichInlineHtml(l)}</li>`).join('')}</ul>`));
       }
     } else {

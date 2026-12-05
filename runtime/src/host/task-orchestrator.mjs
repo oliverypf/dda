@@ -67,7 +67,7 @@ import { rememberTaskFact, renderTaskContext } from '../task-context.mjs';
 import { DEFAULT_IMAGE_ONLY_PROMPT, loadImageFileAttachment, loadImageInputsFile, normalizeImageInputs } from '../image-inputs.mjs';
 import { installationEvidenceGap, directResponseSatisfied } from '../task-outcome-evidence.mjs';
 import { adviseReportClaimChecks, formatAdvisoryNotes, isAdvisoryCheck, runFailureReport, settleBehaviorDecision, settleStepVerification } from '../verdict-policy.mjs';
-import { checkpointDeliverables, prepareDeliverableVerification, requestedDeliverables } from '../deliverable-verifier.mjs';
+import { checkpointDeliverables, isFreshCreationPrompt, prepareDeliverableVerification, requestedDeliverables } from '../deliverable-verifier.mjs';
 import { resolveBuildTestRequirements } from '../task-requirements.mjs';
 import { open, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -983,7 +983,7 @@ export async function runTask() {
   const requestedBuildTest = requestedBuildTestItems(prompt, extractAcceptanceCommands({ prompt, envValue: '' }));
   const requiresBuildTestExecution = requestedBuildTest.build || requestedBuildTest.test;
   const requestedDeliverableSpecs = requestedDeliverables(prompt);
-  const requiresDeliverableCreation = requestedDeliverableSpecs.length > 0;
+  const requiresDeliverableCreation = requestedDeliverableSpecs.length > 0 || isFreshCreationPrompt(prompt);
   const verifiedBuildTestRequirements = (commands = []) => resolveBuildTestRequirements(undefined,
     requestedBuildTestItems(prompt, commands), requestedBuildTestItems('', commands));
   const requiresVerifiedBuildTest = () => {
@@ -1191,6 +1191,12 @@ export async function runTask() {
     requiresWorkspaceMutation,
     requiresBuildTestExecution,
     requiresDeliverableCreation,
+    executableBuildRequest,
+    taskClass,
+    recentThreadContext: conversationContext.recentCompactSummary,
+    imageCount: inputImages.length,
+    decisionEngine,
+    decisionConfig,
     mcpConfigPath,
     leaseTtlMs,
     requestApproval,
@@ -1259,13 +1265,17 @@ export async function runTask() {
     });
     emitEvent('role.workflows_selected', { roles: selectedRoleWorkflows });
   }
+  const gitCommitOrPushRequested = isGitCommitOrPushRequest(prompt);
+  const eagerWorkspaceForGitScope = gitCommitOrPushRequested
+    && ![EXECUTION_PROFILE_READONLY, EXECUTION_PROFILE_LOOKUP, EXECUTION_PROFILE_RESEARCH].includes(executionProfileId);
   if (!deferredWorkspace) {
     setRuntimePhase('WORKSPACE_SNAPSHOT');
     Object.assign(snapshot, await workspace.snapshot(snapshotOptions));
   } else if (executableBuildRequest
+    || eagerWorkspaceForGitScope
     || requestedDeliverableSpecs.some(spec => Boolean(spec.path))
     || (resumeRequested && priorEvents.some(event => lineage.has(event.runId) && event.kind === 'TaskFileWritten'))) {
-    // Manifest discovery, named-deliverable baselines, and plan reconciliation read project files here.
+    // Manifest discovery, git commit-scope pre-collection, named-deliverable baselines, and plan reconciliation read project files here.
     await ensureProjectWorkspace();
   }
   const projectBuildCommand = (executableBuildRequest && !resumeRequested)
@@ -1425,7 +1435,7 @@ export async function runTask() {
       ].filter(Boolean).join('\n');
       const taskContextText = renderTaskContext(stepFacts);
       const gitCommitScopeContext = !readOnlyStep && workspaceRoot && !clarificationAnswers.length
-        && isGitCommitOrPushRequest(prompt)
+        && gitCommitOrPushRequested
         ? await collectGitCommitScopeContext(workspaceRoot, {
             prompt,
             sessionWrittenPaths: extractSessionWrittenPaths(priorEvents, resumedWrites)
@@ -1687,7 +1697,7 @@ export async function runTask() {
               && JSON.stringify(Array.isArray(call.requestSummary?.args) ? call.requestSummary.args : []) === JSON.stringify(projectBuildCommand.args)
               && String(call.requestSummary?.cwd ?? '.').replaceAll('\\', '/') === String(projectBuildCommand.cwd ?? '.').replaceAll('\\', '/')
             );
-            const writeCheck = consultJev && ['file.write', 'file.patch', 'presentation.build'].includes(call.name)
+            const writeCheck = consultJev && ['file.write', 'file.patch', 'presentation.build', 'drama.build'].includes(call.name)
               ? await workspaceWriteDecisionEvidence({
                 name: call.name,
                 path: call.requestSummary?.path,
@@ -2024,6 +2034,7 @@ export async function runTask() {
         const presentations = [];
         const hostChecks = await verifyDeliverables({
           actions: stepActions, receipts: buildTestReceipts, answer: result.conclusionText ?? result.text,
+          clarificationAnswers,
           onVerifiedFile: (path, digest) => verifiedFiles.push({ path, digest }),
           onVerifiedPresentation: deck => {
             if (presentations.length < 2 && !presentations.some(item => item.path === deck.path)) presentations.push(deck);
@@ -2104,7 +2115,7 @@ export async function runTask() {
               evidence: Array.isArray(buildTestFailure.evidence) ? buildTestFailure.evidence.slice(0, 8) : []
             },
             previousPatches: (result.actions ?? [])
-              .filter(action => ['file.patch', 'file.write', 'presentation.build'].includes(action.name))
+              .filter(action => ['file.patch', 'file.write', 'presentation.build', 'drama.build'].includes(action.name))
               .slice(-8)
               .map(action => ({
                 name: action.name,
@@ -2134,7 +2145,13 @@ export async function runTask() {
           pendingDeliverableRepairContext = {
             stepId: step.stepId,
             message: String(failedDeliverable.message ?? '').slice(0, 500),
-            requestsPresentation: requestedDeliverableSpecs.some(spec => spec.extension === '.pptx' || String(spec.path ?? '').toLowerCase().endsWith('.pptx'))
+            staleReuse: failedDeliverable.staleReuse === true,
+            requestsPresentation: requestedDeliverableSpecs.some(spec => spec.extension === '.pptx' || String(spec.path ?? '').toLowerCase().endsWith('.pptx')),
+            requestsDrama: requestedDeliverableSpecs.some(spec =>
+              ['.mp4', '.webm'].includes(spec.extension)
+              || /\.(?:mp4|webm)$/iu.test(String(spec.path ?? ''))
+              || (spec.kind === 'artifact' && /(?:短剧|微短剧|情景剧|短视频|宣传片|短片|动画|short\s+drama|micro[- ]?drama|promo\s+video|animated)/iu.test(String(spec.label ?? '')))
+            )
           };
         }
         const externalActions = observedActions
@@ -3021,7 +3038,15 @@ export async function runTask() {
         })} Read the failed assertion and current source, use the failure check to choose a different fix, and submit a new bounded patch. Do not repeat the same patch action digest.`
         : '';
       const deliverableFeedback = deliverableContext
-        ? ` HOST_DELIVERABLE_UNVERIFIED: ${deliverableContext.message}. Do not reply with only a text outline or plan.${deliverableContext.requestsPresentation ? ' Call presentation.build now to compile and write the requested .pptx file to the workspace, inspect its layoutAudit/visualCheck, and then report the written path.' : ' Write and verify the requested deliverable file now and report the actual written path.'}`
+        ? ` HOST_DELIVERABLE_UNVERIFIED: ${deliverableContext.message}.${deliverableContext.staleReuse
+          ? ' Pre-existing files or artifacts from an earlier run do NOT satisfy this task. Do NOT stop after only inspecting or running a read-only verify check on old outputs. Actually create/author and generate fresh verified deliverables in THIS run (for example a new versioned output like `-v2` preserving prior files, or genuinely upgrading/re-authoring and re-rendering/rebuilding the deliverable), or call user.clarify once with the recommended fresh-creation/upgrade choice first if user direction is genuinely needed.'
+          : ` Do not reply with only a text outline or plan.${
+              deliverableContext.requestsPresentation
+                ? ' Call presentation.build now to compile and write the requested .pptx file to the workspace, inspect its layoutAudit/visualCheck, and then report the written path.'
+                : deliverableContext.requestsDrama
+                  ? ' Call drama.build now to compile, voice-synthesize, render, and verify the requested short drama (.mp4 + interactive .html master + .srt) in the workspace, inspect dramaAudit/mediaCheck, and then report the written paths.'
+                  : ' Write and verify the requested deliverable file now and report the actual written path.'
+            }`}`
         : '';
       pendingPlanContinueHostNote = `${planContinueReplanHostNote()}${repairFeedback}${deliverableFeedback}`;
       const hostNote = pendingPlanContinueHostNote;
@@ -3059,7 +3084,8 @@ export async function runTask() {
     const finalDeliverables = runFailed || runPaused ? [] : await verifyDeliverables({
       actions: executedActions,
       receipts: buildTestReceipts,
-      answer: executionOutcome.result?.conclusionText ?? executionOutcome.result?.text ?? ''
+      answer: executionOutcome.result?.conclusionText ?? executionOutcome.result?.text ?? '',
+      clarificationAnswers
     });
     const missingDeliverable = finalDeliverables.find(check => check.status !== 'PASS');
     if (runPaused) {

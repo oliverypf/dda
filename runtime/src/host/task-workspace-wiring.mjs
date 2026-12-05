@@ -1,4 +1,4 @@
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PluginRegistry } from '../plugins/registry.mjs';
 import { MAX_BOUNDED_OUTPUT, RuntimeSafetyMonitor } from '../runtime-safety-monitor.mjs';
@@ -27,11 +27,118 @@ import { executionDigest } from '../execution-state-store.mjs';
 import { sha256Digest } from '../trajectory-store.mjs';
 import { createMcpReadOnlyHost, loadMcpConfig } from '../mcp-host.mjs';
 import { registerPresentationTools } from '../presentation-tools.mjs';
+import { registerDramaTools } from '../drama-tools.mjs';
 import { createPlaywrightWorkerHost, registerPlaywrightTools } from '../playwright-host.mjs';
 import { createSubagentCoordinator, registerSubagentTools, selectSubagentModelEntry, subagentsPlugin } from '../subagent-runtime.mjs';
 import { requestsRepair } from '../task-safety-precheck.mjs';
+import { isGitCommitOrPushRequest } from '../git-commit-scope.mjs';
+import {
+  acceptedChoice,
+  choiceRequest,
+  ruleWorkspaceIsolation,
+  WORKSPACE_ISOLATION_PRIMARY,
+  WORKSPACE_ISOLATION_STRATEGIES,
+  workspaceIsolationCriteria
+} from '../decision/bounded-judgments.mjs';
 import { executionOptions, hostRunState } from './cli-args-and-commands.mjs';
 import { manifests, trajectoryErrorPayload } from './session-environment.mjs';
+
+/**
+ * Decide whether this task should run directly in the primary workspace or
+ * allow parallel isolated git worktree allocation when the primary workspace
+ * is occupied. Pure read-only and explicit git operations stay on primary;
+ * pure build/compile/test tasks default to primary; when the decision model
+ * is enabled, it evaluates whether parallel worktree isolation yields a net
+ * benefit and keeps the task on primary whenever there is no clear gain.
+ */
+export async function resolveWorkspaceClaimPolicy({
+  prompt = '',
+  requiresWorkspaceMutation = false,
+  requiresBuildTestExecution = false,
+  requiresDeliverableCreation = false,
+  executableBuildRequest = false,
+  taskClass = 'unknown',
+  requestedWorkspace = '',
+  recentThreadContext = '',
+  imageCount = 0,
+  decisionEngine,
+  decisionConfig,
+  signal
+} = {}) {
+  const gitCommitOrPush = isGitCommitOrPushRequest(prompt);
+  const repairRequest = requestsRepair(prompt);
+  const readOnlyClaim = !requiresWorkspaceMutation
+    && !requiresBuildTestExecution
+    && !requiresDeliverableCreation
+    && !repairRequest
+    && !gitCommitOrPush;
+  const primaryGitClaim = gitCommitOrPush
+    || /(?:^|\s)git\s+(?:add|commit|push|status|diff|stash|tag|branch)\b/iu.test(prompt);
+  const buildOrTestOnly = (executableBuildRequest || requiresBuildTestExecution)
+    && !requiresWorkspaceMutation
+    && !requiresDeliverableCreation
+    && !repairRequest
+    && !gitCommitOrPush;
+
+  const preferredId = ruleWorkspaceIsolation({
+    readOnlyClaim,
+    primaryGitClaim,
+    buildOrTestOnly
+  });
+
+  if (readOnlyClaim || primaryGitClaim) {
+    return {
+      strategy: WORKSPACE_ISOLATION_PRIMARY,
+      preferPrimary: true,
+      readOnly: readOnlyClaim,
+      source: 'rule',
+      reasonCode: readOnlyClaim ? 'READONLY_PRIMARY' : 'GIT_PRIMARY'
+    };
+  }
+
+  let strategy = preferredId;
+  let source = 'rule';
+  if (decisionEngine?.enabled && decisionConfig?.workspaceIsolationEnabled !== false) {
+    try {
+      const isolationChoice = choiceRequest({
+        kind: 'SELECT_WORKSPACE_ISOLATION',
+        summary: 'Evaluate whether parallel git worktree isolation yields a real net benefit for this task. Choose primary-workspace whenever parallelism has no clear benefit or adds cold-dependency/build-cache overhead (such as build, compile, bundle, package, exe, or single-command verification tasks); choose isolated-worktree only when concurrent independent code editing or deliverable authoring clearly benefits from isolation.',
+        prompt,
+        taskClass,
+        preferredId,
+        ids: WORKSPACE_ISOLATION_STRATEGIES,
+        criteria: workspaceIsolationCriteria,
+        recentThreadContext,
+        workspaceName: requestedWorkspace ? basename(requestedWorkspace) : '',
+        imageCount
+      });
+      const pick = await decisionEngine.selectCandidates({
+        ...isolationChoice.request,
+        signal
+      });
+      const accepted = acceptedChoice(pick, isolationChoice.ordered);
+      if (accepted) {
+        strategy = accepted;
+        source = 'jev';
+      }
+    } catch {
+      strategy = preferredId;
+      source = 'rule';
+    }
+  }
+
+  return {
+    strategy,
+    preferPrimary: strategy === WORKSPACE_ISOLATION_PRIMARY,
+    readOnly: false,
+    source,
+    reasonCode: buildOrTestOnly && strategy === WORKSPACE_ISOLATION_PRIMARY
+      ? 'BUILD_OR_TEST_NO_PARALLEL_BENEFIT'
+      : strategy === WORKSPACE_ISOLATION_PRIMARY
+        ? 'MODEL_JUDGED_NO_PARALLEL_BENEFIT'
+        : 'PARALLEL_WORKTREE_BENEFICIAL'
+  };
+}
 
 /**
  * Pure helper computing the read-protected and write-protected host paths
@@ -142,6 +249,12 @@ export async function wireTaskWorkspaceAndPlugins({
   requiresWorkspaceMutation,
   requiresBuildTestExecution,
   requiresDeliverableCreation = false,
+  executableBuildRequest = false,
+  taskClass = 'unknown',
+  recentThreadContext = '',
+  imageCount = 0,
+  decisionEngine,
+  decisionConfig,
   mcpConfigPath,
   leaseTtlMs,
   requestApproval,
@@ -238,11 +351,30 @@ export async function wireTaskWorkspaceAndPlugins({
     if (!workspacePreparation) {
       workspacePreparation = (async () => {
         setRuntimePhase('WORKSPACE_PREPARATION');
-        const readOnlyClaim = !requiresWorkspaceMutation && !requiresBuildTestExecution && !requiresDeliverableCreation && !requestsRepair(prompt);
-        const primaryGitClaim = /(?:^|\s)git\s+(?:add|commit|push|status|diff|stash|tag|branch)\b|提交(?:并推送|代码|改动)|推送代码|commit\s+(?:and\s+)?push/iu.test(prompt);
+        const claimPolicy = await resolveWorkspaceClaimPolicy({
+          prompt,
+          requiresWorkspaceMutation,
+          requiresBuildTestExecution,
+          requiresDeliverableCreation,
+          executableBuildRequest,
+          taskClass,
+          requestedWorkspace,
+          recentThreadContext,
+          imageCount,
+          decisionEngine,
+          decisionConfig,
+          signal: taskAbortController.signal
+        });
+        emitEvent('workspace_isolation.selected', {
+          strategy: claimPolicy.strategy,
+          preferPrimary: claimPolicy.preferPrimary,
+          readOnly: claimPolicy.readOnly,
+          source: claimPolicy.source,
+          reasonCode: claimPolicy.reasonCode
+        });
         const claimed = await claimDesktopWorkspace(approvalInterface, emitEvent, taskAbortController.signal, {
-          preferPrimary: readOnlyClaim || primaryGitClaim,
-          readOnly: readOnlyClaim
+          preferPrimary: claimPolicy.preferPrimary,
+          readOnly: claimPolicy.readOnly
         });
         const path = canonicalWorkspacePath(claimed.path);
         const claimedWorktree = claimed.worktree;
@@ -602,6 +734,11 @@ export async function wireTaskWorkspaceAndPlugins({
   };
 
   registerPresentationTools(toolRegistry, {
+    leaseProvider,
+    monitor,
+    ...leaseHooks
+  });
+  registerDramaTools(toolRegistry, {
     leaseProvider,
     monitor,
     ...leaseHooks

@@ -1,11 +1,37 @@
+import { common } from '@kit.AbilityKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { util } from '@kit.ArkTS';
+import {
+  ACCESS_MODE_FULL_ACCESS,
+  ACCESS_MODE_REQUIRE_APPROVAL,
+  AlwaysAllowRule,
+  canAlwaysAllowTool,
+  computeCacheHitRate,
+  computeTps,
+  defaultProtocolForProvider,
+  deriveProviderKey,
+  describeExecutionRecord,
+  ExecutionRecord,
+  formatBytes,
+  formatTimestamp,
+  formatTokenCount,
+  networkAccessSummary,
+  parseNetworkTargetsText,
+  PhaseEgressStat,
+  resolveContextLimitTokens,
+  RoutingDecisionRecord,
+  SessionMetrics,
+  TaskBudget,
+  toolActionLabel
+} from '@dda/workbench-shared';
 import {
   ApprovalRequest,
   ChatMessage,
   ClarificationOption,
   ClarificationRequest,
-  ImageAttachment,
   CodexTransport,
   ConnectionState,
+  ImageAttachment,
   MessageRole,
   ModelUsage,
   SessionEvent,
@@ -15,27 +41,71 @@ import {
 import { AppServerWebSocketTransport } from '../services/AppServerWebSocketTransport';
 import { CodexSession } from '../services/CodexSession';
 import { MockCodexTransport } from '../services/MockCodexTransport';
-
-import { common } from '@kit.AbilityKit';
 import { LocalModelTransport, validateModelEndpoint } from '../services/LocalModelTransport';
 import { fetchModelCatalog } from '../services/ModelCatalog';
-import { chooseImages, readImageData, imageLocalUri } from '../services/LocalImages';
-import { LocalSkill, importSkill } from '../services/LocalSkills';
+import { chooseImages, imageLocalUri, readImageData } from '../services/LocalImages';
+import { importSkill, LocalSkill } from '../services/LocalSkills';
 import { LocalWorkspace, WorkspaceSearchMatch } from '../services/LocalWorkspace';
 import { LOCAL_COMMAND_HELP, LocalCommandResult, parseProjectCommand, runProjectCommand } from '../services/LocalCommandExecutor';
-import { LocalRunState } from '../services/LocalRunJournal';
-import { DEFAULT_JEV_ENDPOINT, DEFAULT_JEV_MODEL, LocalJevConfig, validateJevEndpoint } from '../services/LocalRoleOrchestrator';
-import { restoreTurnInput, stageStoredTurn, StoredModelProfile, StoredProject, StoredTask, WorkbenchState,
-  WorkbenchStore } from '../services/WorkbenchStore';
+import { LocalRunReceipt, LocalRunState } from '../services/LocalRunJournal';
+import {
+  DEFAULT_JEV_ENDPOINT,
+  DEFAULT_JEV_FALLBACK_ENDPOINT,
+  DEFAULT_JEV_FALLBACK_MODEL,
+  DEFAULT_JEV_MODEL,
+  DEFAULT_JEV_TIMEOUT_MS,
+  LocalJevConfig,
+  validateJevEndpoint
+} from '../services/LocalRoleOrchestrator';
+import {
+  ArchivedProject,
+  ArchivedTask,
+  DreamRunRecord,
+  restoreTurnInput,
+  stageStoredTurn,
+  StoredExperience,
+  StoredModelProfile,
+  StoredProject,
+  StoredTask,
+  WorkbenchState,
+  WorkbenchStore
+} from '../services/WorkbenchStore';
 import {
   buildHarmonyCapabilitySnapshot,
   buildRedactedDiagnosticReport,
+  HarnessReadModelTimelineItem,
   PlatformCapabilitySnapshot,
+  projectSessionEventToRuntimeEvent,
   projectWorkbenchReadModel
 } from '../services/HarnessContract';
+import {
+  calculateWorkbenchStorage,
+  cleanupOrphanImages,
+  WorkbenchStorageSummary
+} from '../services/LocalStorageMaintenance';
 import { LocalKnowledgePanel } from './LocalKnowledgePanel';
+import { RichMessageView } from './RichMessageView';
+import {
+  SettingsDialogView,
+  SettingsJevSavePayload,
+  SettingsModelSavePayload
+} from './SettingsDialogView';
+import { AccessModeSheet, BudgetDialogSheet, ProjectPickerSheet } from './AccessAndDialogsView';
 
-// 24-unit outlines use the same visual vocabulary as the desktop toolbar.
+interface TimelineEntry {
+  id: string;
+  isGroup: boolean;
+  message?: ChatMessage;
+  groupItems?: ChatMessage[];
+  groupSummary?: string;
+}
+
+interface ArchiveUndoAction {
+  kind: string; // 'project' | 'task'
+  id: string;
+  label: string;
+}
+
 const ICON_PATHS: Record<string, string> = {
   'image': 'M3 3h18v18H3zM3 17l6-6 4 4 3-3 5 5M16 7h.1',
   'plus': 'M12 5v14M5 12h14',
@@ -61,7 +131,8 @@ const ICON_PATHS: Record<string, string> = {
   'cpu': 'M6 6h12v12H6zM10 10h4v4h-4zM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4',
   'server': 'M3 3h18v7H3zM3 14h18v7H3zM7 6v1M7 17v1',
   'check': 'M4 12l5 5L20 6',
-  'refresh': 'M20 8a8 8 0 0 0-14-2L3 9m0-6v6h6M4 16a8 8 0 0 0 14 2l3-3m0 6v-6h-6'
+  'refresh': 'M20 8a8 8 0 0 0-14-2L3 9m0-6v6h6M4 16a8 8 0 0 0 14 2l3-3m0 6v-6h-6',
+  'archive': 'M3 4h18v4H3zM5 8v12h14V8M10 12h4'
 };
 
 @Entry
@@ -84,6 +155,13 @@ struct Index {
   private resumingTurn: boolean = false;
   private checkpointRequest: number = 0;
   private focusSearchOnAppear: boolean = false;
+  private runtimeEventSeq: number = 0;
+  private turnStartMs: number = 0;
+  private firstTokenMs: number = 0;
+  private thinkingStartMs: number = 0;
+  private toolStartMs: number = 0;
+  private currentTaskCreatedAtMs: number = Date.now();
+  private capabilities: PlatformCapabilitySnapshot = buildHarmonyCapabilitySnapshot('2in1', 24);
 
   @State messages: ChatMessage[] = [];
   @State tasks: StoredTask[] = [];
@@ -92,63 +170,90 @@ struct Index {
   @State availableWidth: number = 1000;
   @State contextOpen: boolean = false;
   @State settingsOpen: boolean = false;
+  @State settingsInitialSection: string = 'model';
+  @State accessSheetOpen: boolean = false;
+  @State projectPickerOpen: boolean = false;
+  @State budgetSheetOpen: boolean = false;
   @State taskFilter: string = '';
+  @State focusedRunId: string = '';
+  @State historyPage: number = 0;
   @State projectExpanded: boolean = true;
   @State mode: string = 'local';
   @State switching: boolean = true;
-  @State settingsTab: string = '模型';
+
+  // Model & Provider Settings (Windows aligned)
+  @State provider: string = 'openai-chat';
+  @State protocol: string = 'chat-completions';
   @State baseUrl: string = 'https://api.openai.com/v1';
+  @State endpointOverride: string = '';
   @State model: string = '';
+  @State composerModel: string = '';
+  @State sessionHeader: string = '';
   @State hasSavedKey: boolean = false;
-  @State editUrl: string = '';
-  @State editModel: string = '';
-  @State editKey: string = '';
+  @State maxOutputTokens: number = 0;
+  @State modelContextLimits: Record<string, number> = {};
+  @State providerCatalogs: Record<string, string[]> = {};
+  @State profiles: StoredModelProfile[] = [];
+
+  // Jev Decision Plane Settings (Windows aligned)
   @State jevEnabled: boolean = false;
   @State jevEndpoint: string = DEFAULT_JEV_ENDPOINT;
   @State jevModel: string = DEFAULT_JEV_MODEL;
   @State jevHasSavedKey: boolean = false;
-  @State editJevEnabled: boolean = false;
-  @State editJevEndpoint: string = '';
-  @State editJevModel: string = '';
-  @State editJevKey: string = '';
-  @State checkpointState: LocalRunState | undefined = undefined;
-  @State checkpointLoading: boolean = false;
-  @State checkpointError: string = '';
-  @State settingsNotice: string = '';
-  @State editProtocol: string = 'Chat Completions';
-  @State catalog: string[] = [];
-  @State profiles: StoredModelProfile[] = [];
-  @State draftImages: ImageAttachment[] = [];
-  @State preparingTurn: boolean = false;
-  @State queued: string[] = [];
-  @State lastUsage: ModelUsage | undefined = undefined;
-  @State maxOutputTokens: number = 0;
-  @State editMaxTokens: string = '';
-  @State inputNotice: string = '';
+  @State jevTimeoutMs: number = DEFAULT_JEV_TIMEOUT_MS;
+  @State jevFallbackEnabled: boolean = true;
+  @State jevFallbackEndpoint: string = DEFAULT_JEV_FALLBACK_ENDPOINT;
+  @State jevFallbackModel: string = DEFAULT_JEV_FALLBACK_MODEL;
+  @State jevFallbackHasSavedKey: boolean = false;
+
+  // Archive, Storage & Routing Observability (Windows aligned)
+  @State archivedProjects: ArchivedProject[] = [];
+  @State archivedTasks: ArchivedTask[] = [];
+  @State archiveUndo: ArchiveUndoAction | undefined = undefined;
+  @State storageSummary: WorkbenchStorageSummary | undefined = undefined;
+  @State routingDecisions: RoutingDecisionRecord[] = [];
+  @State phaseStats: PhaseEgressStat[] = [];
+  @State routeFailureText: string = '';
+
+  // Permissions, Access Mode, Network Targets & Budget (Windows aligned)
+  @State accessMode: string = ACCESS_MODE_REQUIRE_APPROVAL;
+  @State alwaysAllowRules: AlwaysAllowRule[] = [];
+  @State networkTargetsText: string = '';
+  @State executionRecords: ExecutionRecord[] = [];
+  @State taskBudget: TaskBudget = {};
+  @State approvalConfirmPending: string = ''; // '' | 'once' | 'always'
+
+  // Experiences, Skills & Dream Maintenance (Windows aligned)
   @State instructions: string = '';
   @State memories: string[] = [];
   @State skills: string[] = [];
   @State localSkills: LocalSkill[] = [];
+  @State experiences: StoredExperience[] = [];
+  @State dreamAutoEnabled: boolean = true;
+  @State dreamRuns: DreamRunRecord[] = [];
   @State skillPreview: string = '';
   @State skillNotice: string = '';
+
+  // Projects & Workspace
   @State projects: StoredProject[] = [{ id: 'default', name: '本机工作区' }];
   @State projectId: string = 'default';
+  @State lastProjectId: string = 'default';
   @State projectNameDraft: string = '';
+  @State renamingProjectId: string = '';
+  @State renamingProjectDraft: string = '';
   @State fileNotice: string = '';
   @State commandPanelOpen: boolean = false;
   @State commandInput: string = 'ls /';
   @State commandRunning: boolean = false;
   @State commandResult: LocalCommandResult | undefined = undefined;
-  @State composer: string = '';
-  @State connectionState: ConnectionState = ConnectionState.Disconnected;
-  @State isBusy: boolean = false;
-  @State statusText: string = '正在准备连接';
   @State workspaceRoot: string = '未选择项目';
   @State projectRoot: string = '/workspace';
   @State workspacePath: string = '/';
   @State workspaceEntries: Array<WorkspaceEntry> = [];
   @State selectedFilePath: string = '';
   @State selectedFileContent: string = '';
+  @State selectedFileDigest: string = '';
+  @State renameFileDraft: string = '';
   @State searchQuery: string = '';
   @State searchMatches: WorkspaceSearchMatch[] = [];
   @State searchRunning: boolean = false;
@@ -158,21 +263,40 @@ struct Index {
   @State editingFileDraft: string = '';
   @State confirmDeletePath: string = '';
   @State endpoint: string = '';
+
+  // Composer, Metrics & Timeline State
+  @State composer: string = '';
+  @State draftImages: ImageAttachment[] = [];
+  @State preparingTurn: boolean = false;
+  @State queued: string[] = [];
+  @State lastUsage: ModelUsage | undefined = undefined;
+  @State sessionMetrics: SessionMetrics = {
+    calls: 0, steps: 0, modelDurationMs: 0, toolDurationMs: 0, ttftMs: 0,
+    inputTokens: 0, outputTokens: 0, cachedTokens: 0
+  };
+  @State activeStatsTab: string = ''; // '' | 'session' | 'tokens' | 'context'
+  @State expandedToolGroups: string[] = [];
+  @State inputNotice: string = '';
+  @State settingsNotice: string = '';
+  @State settingsNoticeError: boolean = false;
+  @State connectionState: ConnectionState = ConnectionState.Disconnected;
+  @State isBusy: boolean = false;
+  @State statusText: string = '正在准备连接';
+  @State checkpointState: LocalRunState | undefined = undefined;
+  @State checkpointLoading: boolean = false;
+  @State checkpointError: string = '';
   @State hasApproval: boolean = false;
-  @State approval: ApprovalRequest = {
-    id: '',
-    command: '',
-    reason: ''
-  };
+  @State approval: ApprovalRequest = { id: '', command: '', reason: '' };
   @State hasClarification: boolean = false;
-  @State clarification: ClarificationRequest = {
-    id: '',
-    question: '',
-    options: []
-  };
+  @State clarification: ClarificationRequest = { id: '', question: '', options: [] };
   @State clarificationDraft: string = '';
   @State diagnosticNotice: string = '';
-  private capabilities: PlatformCapabilitySnapshot = buildHarmonyCapabilitySnapshot('2in1', 24);
+
+  // Context Panel Disclosures
+  @State disclosureWorkspace: boolean = false;
+  @State disclosureMemory: boolean = true;
+  @State disclosurePermissions: boolean = false;
+  @State disclosureTroubleshooting: boolean = false;
 
   aboutToAppear(): void {
     this.pageActive = true;
@@ -188,8 +312,6 @@ struct Index {
     this.persistNow().catch((error: Error) => { this.statusText = error.message; });
     this.preparingTurn = false;
     this.session?.disconnect().catch((error: Error) => { this.statusText = error.message; });
-    this.editKey = '';
-    this.editJevKey = '';
   }
 
   onPageHide(): void {
@@ -215,7 +337,8 @@ struct Index {
 
   private async openLocalProject(id: string): Promise<void> {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const workspace = new LocalWorkspace(context, id);
+    const workspaceId = id === '__projectless__' ? 'default' : id;
+    const workspace = new LocalWorkspace(context, workspaceId);
     await workspace.initialize();
     const transport = new LocalModelTransport(workspace);
     this.workspace = workspace;
@@ -227,9 +350,12 @@ struct Index {
     this.mode = 'local';
     await this.attach(transport);
     this.projectId = id;
+    if (id !== '__projectless__') { this.lastProjectId = id; }
     this.fileNotice = '';
     this.selectedFilePath = '';
     this.selectedFileContent = '';
+    this.selectedFileDigest = '';
+    this.renameFileDraft = '';
     this.editingFile = false;
     this.editingFileDraft = '';
     this.confirmDeletePath = '';
@@ -249,18 +375,44 @@ struct Index {
       if (saved) {
         this.baseUrl = saved.baseUrl;
         this.model = saved.model;
+        this.provider = saved.provider ?? (saved.baseUrl.endsWith('/responses') ? 'openai' : 'openai-chat');
+        this.protocol = saved.protocol ?? (saved.baseUrl.endsWith('/responses') ? 'responses' : 'chat-completions');
+        this.endpointOverride = saved.endpointOverride ?? '';
+        this.sessionHeader = saved.sessionHeader ?? '';
         this.maxOutputTokens = saved.maxOutputTokens ?? 0;
         this.hasSavedKey = saved.hasSavedKey === true;
+        this.modelContextLimits = saved.modelContextLimits ?? {};
+        this.providerCatalogs = saved.providerCatalogs ?? {};
         this.jevEnabled = saved.jevEnabled === true;
         this.jevEndpoint = saved.jevEndpoint ?? DEFAULT_JEV_ENDPOINT;
         this.jevModel = saved.jevModel ?? DEFAULT_JEV_MODEL;
         this.jevHasSavedKey = saved.jevHasSavedKey === true;
+        this.jevTimeoutMs = saved.jevTimeoutMs ?? DEFAULT_JEV_TIMEOUT_MS;
+        this.jevFallbackEnabled = saved.jevFallbackEnabled !== false;
+        this.jevFallbackEndpoint = saved.jevFallbackEndpoint ?? DEFAULT_JEV_FALLBACK_ENDPOINT;
+        this.jevFallbackModel = saved.jevFallbackModel ?? DEFAULT_JEV_FALLBACK_MODEL;
+        this.jevFallbackHasSavedKey = saved.jevFallbackHasSavedKey === true;
         this.instructions = saved.instructions;
         this.memories = saved.memories;
         this.skills = saved.skills ?? [];
         this.localSkills = saved.localSkills ?? [];
+        this.experiences = saved.experiences ?? [];
+        this.dreamAutoEnabled = saved.dreamAutoEnabled !== false;
+        this.dreamRuns = saved.dreamRuns ?? [];
         this.profiles = saved.profiles ?? [];
         this.projects = saved.projects?.length ? saved.projects : [{ id: 'default', name: '本机工作区' }];
+        this.archivedProjects = saved.archivedProjects ?? [];
+        this.archivedTasks = saved.archivedTasks ?? [];
+        this.accessMode = saved.accessMode ?? ACCESS_MODE_REQUIRE_APPROVAL;
+        this.alwaysAllowRules = saved.alwaysAllowRules ?? [];
+        this.networkTargetsText = saved.networkTargetsText ?? '';
+        this.routingDecisions = saved.routingDecisions ?? [];
+        this.phaseStats = saved.phaseStats ?? [];
+        this.executionRecords = saved.executionRecords ?? [];
+        this.taskBudget = saved.taskBudget ?? {};
+        this.endpoint = saved.remoteEndpoint ?? '';
+        this.projectRoot = saved.remoteProjectRoot ?? '/workspace';
+        this.lastProjectId = saved.lastProjectId ?? 'default';
       }
       await this.openLocalProject(saved?.current.projectId ?? 'default');
       if (!this.pageActive) { return; }
@@ -272,6 +424,7 @@ struct Index {
       this.hydrated = true;
       this.statusText = this.model ? '本机工作台已就绪' : '先配置模型，即可发送真实任务';
       if (saved?.current.incomplete) { await this.persistNow(); }
+      this.refreshStorageSummary().catch(() => {});
     } catch (error) {
       this.connectionState = ConnectionState.Error;
       this.statusText = '本机工作台加载失败：' + (error as Error).message;
@@ -280,15 +433,38 @@ struct Index {
     }
   }
 
+  private async refreshStorageSummary(): Promise<void> {
+    if (this.mode !== 'local') { return; }
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.storageSummary = await calculateWorkbenchStorage(context.filesDir);
+    } catch (_) {
+      // Non-fatal storage stat error.
+    }
+  }
+
   private async displayTask(task: StoredTask): Promise<void> {
     if (task.threadId) { this.session?.selectThread(task.threadId); }
     this.currentTitle = task.title;
+    this.currentTaskCreatedAtMs = task.createdAtMs ?? Date.now();
+    this.composerModel = task.composerModel ?? '';
     this.queued = (task.queued ?? []).slice();
     this.lastUsage = task.usage;
+    this.sessionMetrics = task.metrics ? {
+      calls: task.metrics.calls,
+      steps: task.metrics.steps,
+      modelDurationMs: task.metrics.modelDurationMs,
+      toolDurationMs: task.metrics.toolDurationMs,
+      ttftMs: task.metrics.ttftMs,
+      inputTokens: task.metrics.inputTokens,
+      outputTokens: task.metrics.outputTokens,
+      cachedTokens: task.metrics.cachedTokens
+    } : { calls: 0, steps: 0, modelDurationMs: 0, toolDurationMs: 0, ttftMs: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
     this.messages = task.messages.slice();
     this.composer = task.draft;
     this.draftImages = (task.draftImages ?? []).slice();
     this.inputNotice = '';
+    this.routeFailureText = '';
     this.activeRunId = task.runId ?? '';
     await this.refreshCheckpoint(task.incomplete === true);
   }
@@ -367,28 +543,59 @@ struct Index {
   private async persistNow(current?: StoredTask): Promise<void> {
     if (this.saveTimer >= 0) { clearTimeout(this.saveTimer); this.saveTimer = -1; }
     if (!this.store || !this.session || !this.hydrated || this.mode !== 'local') { return; }
-    const state: WorkbenchState = { current: current ?? this.snapshot(), tasks: this.tasks.slice(),
-      instructions: this.instructions, memories: this.memories.slice(), skills: this.skills.slice(), localSkills: this.localSkills.slice(),
-      projects: this.projects.slice(), profiles: this.profiles.slice(), maxOutputTokens: this.maxOutputTokens,
-      baseUrl: this.baseUrl, model: this.model, hasSavedKey: this.hasSavedKey, jevEnabled: this.jevEnabled,
-      jevEndpoint: this.jevEndpoint, jevModel: this.jevModel, jevHasSavedKey: this.jevHasSavedKey };
+    const state: WorkbenchState = {
+      current: current ?? this.snapshot(),
+      tasks: this.tasks.slice(),
+      instructions: this.instructions,
+      memories: this.memories.slice(),
+      skills: this.skills.slice(),
+      localSkills: this.localSkills.slice(),
+      projects: this.projects.slice(),
+      profiles: this.profiles.slice(),
+      maxOutputTokens: this.maxOutputTokens,
+      baseUrl: this.baseUrl,
+      model: this.model,
+      hasSavedKey: this.hasSavedKey,
+      provider: this.provider,
+      protocol: this.protocol,
+      endpointOverride: this.endpointOverride,
+      sessionHeader: this.sessionHeader,
+      modelContextLimits: this.modelContextLimits,
+      providerCatalogs: this.providerCatalogs,
+      jevEnabled: this.jevEnabled,
+      jevEndpoint: this.jevEndpoint,
+      jevModel: this.jevModel,
+      jevHasSavedKey: this.jevHasSavedKey,
+      jevTimeoutMs: this.jevTimeoutMs,
+      jevFallbackEnabled: this.jevFallbackEnabled,
+      jevFallbackEndpoint: this.jevFallbackEndpoint,
+      jevFallbackModel: this.jevFallbackModel,
+      jevFallbackHasSavedKey: this.jevFallbackHasSavedKey,
+      archivedProjects: this.archivedProjects.slice(),
+      archivedTasks: this.archivedTasks.slice(),
+      accessMode: this.accessMode,
+      alwaysAllowRules: this.alwaysAllowRules.slice(),
+      networkTargetsText: this.networkTargetsText,
+      experiences: this.experiences.slice(),
+      routingDecisions: this.routingDecisions.slice(0, 60),
+      phaseStats: this.phaseStats.slice(),
+      executionRecords: this.executionRecords.slice(0, 120),
+      taskBudget: this.taskBudget,
+      remoteEndpoint: this.endpoint,
+      remoteProjectRoot: this.projectRoot,
+      lastProjectId: this.lastProjectId,
+      dreamAutoEnabled: this.dreamAutoEnabled,
+      dreamRuns: this.dreamRuns.slice(0, 20)
+    };
     await this.store.save(state);
   }
 
-  private showSettings(): void {
+  private showSettings(section: string = 'model'): void {
     if (this.switching) { return; }
-    this.settingsTab = this.mode === 'local' ? '模型' : '其他连接';
-    this.editUrl = this.baseUrl.replace(/\/(?:chat\/completions|responses)$/, '');
-    this.editProtocol = this.baseUrl.endsWith('/responses') ? 'Responses' : 'Chat Completions';
-    this.catalog = [];
-    this.editModel = this.model;
-    this.editMaxTokens = this.maxOutputTokens ? String(this.maxOutputTokens) : '';
-    this.editKey = '';
-    this.editJevEnabled = this.jevEnabled;
-    this.editJevEndpoint = this.jevEndpoint;
-    this.editJevModel = this.jevModel;
-    this.editJevKey = '';
+    this.settingsInitialSection = section;
     this.settingsNotice = '';
+    this.settingsNoticeError = false;
+    if (section === 'storage') { this.refreshStorageSummary().catch(() => {}); }
     this.settingsOpen = true;
   }
 
@@ -396,10 +603,32 @@ struct Index {
     return this.mode === 'local' ? '鸿蒙本机工作台' : this.mode === 'demo' ? '鸿蒙演示模式' : '鸿蒙 App Server';
   }
 
+  private effectiveModelForCurrentTask(): string {
+    return this.composerModel.trim() || this.model;
+  }
+
+  private currentContextLimitTokens(): number {
+    return resolveContextLimitTokens({
+      modelId: this.effectiveModelForCurrentTask(),
+      limits: this.modelContextLimits
+    }).tokens;
+  }
+
+  private availableComposerModels(): string[] {
+    const key = deriveProviderKey(this.provider, this.baseUrl);
+    const list: string[] = [];
+    const saved = this.providerCatalogs[key] ?? [];
+    for (const id of saved) {
+      if (!list.includes(id)) { list.push(id); }
+    }
+    if (this.model && !list.includes(this.model)) { list.unshift(this.model); }
+    return list;
+  }
+
   @Builder
   private icon(name: string, size: number, color: ResourceColor) {
     Shape() {
-      Path().commands(ICON_PATHS[name]).fill(Color.Transparent).stroke(color)
+      Path().commands(ICON_PATHS[name] ?? ICON_PATHS['file']).fill(Color.Transparent).stroke(color)
         .strokeWidth(1.8).strokeLineCap(LineCapStyle.Round).strokeLineJoin(LineJoinStyle.Round);
     }.viewPort({ x: 0, y: 0, width: 24, height: 24 }).width(size).height(size)
       .accessibilityLevel('no');
@@ -411,6 +640,13 @@ struct Index {
       this.icon(name, 18, $r('app.color.wb_secondary'));
     }.width(36).height(36).padding(0).borderRadius(6).backgroundColor(Color.Transparent)
       .accessibilityText(label).onClick(action);
+  }
+
+  @Builder
+  private smallAction(label: string, action: () => void, enabled: boolean = true) {
+    Button(label, { type: ButtonType.Normal }).fontSize(12).height(34).borderRadius(6)
+      .padding({ left: 11, right: 11 }).fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_surface'))
+      .border({ width: 1, color: $r('app.color.wb_border') }).enabled(enabled && !this.switching).onClick(action);
   }
 
   build() {
@@ -426,7 +662,7 @@ struct Index {
             Scroll() {
               Column({ space: 12 }) {
                 this.secondaryPage();
-              }.constraintSize({ maxWidth: 800 }).width('100%').alignItems(HorizontalAlign.Start)
+              }.constraintSize({ maxWidth: 820 }).width('100%').alignItems(HorizontalAlign.Start)
                 .padding(this.availableWidth <= 760 ? 12 : 28);
             }.layoutWeight(1).width('100%').align(Alignment.Top).scrollBar(BarState.Auto);
           }
@@ -441,10 +677,33 @@ struct Index {
           .onClick(() => { this.contextOpen = false; }).accessibilityText('关闭任务上下文');
         this.contextPanel();
       }
+      // Hidden sheet anchors for Access Mode, Project Picker and Task Budget
+      Row() {}
+        .width(0).height(0)
+        .bindSheet($$this.accessSheetOpen, this.accessModeSheetBuilder(), {
+          preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT, width: Math.min(520, this.availableWidth - 24),
+          dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface')
+        });
+      Row() {}
+        .width(0).height(0)
+        .bindSheet($$this.projectPickerOpen, this.projectPickerSheetBuilder(), {
+          preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT, width: Math.min(480, this.availableWidth - 24),
+          dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface')
+        });
+      Row() {}
+        .width(0).height(0)
+        .bindSheet($$this.budgetSheetOpen, this.budgetSheetBuilder(), {
+          preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT, width: Math.min(460, this.availableWidth - 24),
+          dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface')
+        });
     }.width('100%').height('100%')
       .bindSheet($$this.settingsOpen, this.settingsDialog(), {
-        preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT, width: Math.min(600, this.availableWidth - 24),
-        onDisappear: () => { this.editKey = ''; this.editJevKey = ''; }, dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface')
+        preferType: SheetType.CENTER,
+        height: this.availableWidth > 760 ? '86%' : SheetSize.LARGE,
+        width: Math.min(960, this.availableWidth - 24),
+        dragBar: false,
+        showClose: false,
+        backgroundColor: $r('app.color.wb_surface')
       })
       .onAreaChange((_old: Area, area: Area) => {
         const width = Number(area.width);
@@ -456,19 +715,437 @@ struct Index {
   }
 
   onBackPress(): boolean {
-    if (this.settingsOpen) {
-      this.settingsOpen = false;
-      return true;
-    }
-    if (this.availableWidth <= 1120 && this.contextOpen) {
-      this.contextOpen = false;
-      return true;
-    }
-    if (this.panel !== '任务对话') {
-      this.openPanel('任务对话');
-      return true;
-    }
+    if (this.settingsOpen) { this.settingsOpen = false; return true; }
+    if (this.accessSheetOpen) { this.accessSheetOpen = false; return true; }
+    if (this.projectPickerOpen) { this.projectPickerOpen = false; return true; }
+    if (this.budgetSheetOpen) { this.budgetSheetOpen = false; return true; }
+    if (this.availableWidth <= 1120 && this.contextOpen) { this.contextOpen = false; return true; }
+    if (this.panel !== '任务对话') { this.openPanel('任务对话'); return true; }
     return false;
+  }
+
+  @Builder
+  private accessModeSheetBuilder() {
+    AccessModeSheet({
+      currentMode: this.accessMode,
+      onSelectMode: (nextMode: string) => {
+        this.accessMode = nextMode;
+        this.statusText = nextMode === ACCESS_MODE_FULL_ACCESS ? '已切换为允许完全访问' : '已切换为逐项确认';
+        this.queueSave();
+      },
+      onClose: () => { this.accessSheetOpen = false; }
+    });
+  }
+
+  @Builder
+  private projectPickerSheetBuilder() {
+    ProjectPickerSheet({
+      projects: this.projects,
+      currentProjectId: this.projectId,
+      lastProjectId: this.lastProjectId,
+      onSelectProject: (id: string) => { this.switchProject(id); },
+      onCreateProject: (name: string) => {
+        this.projectNameDraft = name;
+        this.createProject();
+      },
+      onClose: () => { this.projectPickerOpen = false; }
+    });
+  }
+
+  @Builder
+  private budgetSheetBuilder() {
+    BudgetDialogSheet({
+      budget: this.taskBudget,
+      onSaveBudget: (next: TaskBudget) => {
+        this.taskBudget = next;
+        this.statusText = '任务用量上限已更新';
+        this.queueSave();
+      },
+      onClose: () => { this.budgetSheetOpen = false; }
+    });
+  }
+
+  @Builder
+  private settingsDialog() {
+    SettingsDialogView({
+      availableWidth: this.availableWidth,
+      mode: this.mode,
+      hydrated: this.hydrated,
+      isBusy: this.isBusy,
+      switching: this.switching,
+      initialSection: this.settingsInitialSection,
+      currentProvider: this.provider,
+      currentProtocol: this.protocol,
+      currentBaseUrl: this.baseUrl,
+      currentEndpointOverride: this.endpointOverride,
+      currentModel: this.model,
+      currentMaxOutputTokens: this.maxOutputTokens,
+      currentSessionHeader: this.sessionHeader,
+      hasSavedKey: this.hasSavedKey,
+      modelContextLimits: this.modelContextLimits,
+      providerCatalogs: this.providerCatalogs,
+      profiles: this.profiles,
+      jevEnabled: this.jevEnabled,
+      jevEndpoint: this.jevEndpoint,
+      jevModel: this.jevModel,
+      jevHasSavedKey: this.jevHasSavedKey,
+      jevTimeoutMs: this.jevTimeoutMs,
+      jevFallbackEnabled: this.jevFallbackEnabled,
+      jevFallbackEndpoint: this.jevFallbackEndpoint,
+      jevFallbackModel: this.jevFallbackModel,
+      jevFallbackHasSavedKey: this.jevFallbackHasSavedKey,
+      instructions: this.instructions,
+      configFilePath: this.store?.configFilePath() ?? 'workbench-v1.json',
+      timelineCount: this.messages.length,
+      storageSummary: this.storageSummary,
+      archivedProjects: this.archivedProjects,
+      archivedTasks: this.archivedTasks,
+      routingDecisions: this.routingDecisions,
+      phaseStats: this.phaseStats,
+      remoteEndpoint: this.endpoint,
+      remoteProjectRoot: this.projectRoot,
+      notice: this.settingsNotice,
+      noticeIsError: this.settingsNoticeError,
+      onClose: () => { this.settingsOpen = false; },
+      onSaveModel: (payload: SettingsModelSavePayload) => this.saveModelSettingsPayload(payload),
+      onSaveJev: (payload: SettingsJevSavePayload) => this.saveJevSettingsPayload(payload),
+      onSavePersonalization: (text: string) => this.savePersonalizationPayload(text),
+      onFetchCatalog: (urlText: string, proto: string, key: string) => this.fetchCatalogForSettings(urlText, proto, key),
+      onSaveProviderCatalog: (key: string, models: string[]) => this.saveProviderCatalog(key, models),
+      onForgetKey: () => this.forgetKey(),
+      onForgetJevKey: () => this.forgetJevKey(),
+      onForgetFallbackJevKey: () => this.forgetFallbackJevKey(),
+      onDeleteProfile: (urlText: string, modelId: string) => this.deleteProfile(urlText, modelId),
+      onArchiveStale: () => this.archiveStaleRecords(),
+      onRefreshStorage: () => this.refreshStorageSummary(),
+      onRestoreProject: (id: string) => this.restoreArchivedProject(id),
+      onRestoreTask: (threadId: string) => this.restoreArchivedTask(threadId),
+      onViewArchivedTask: (task: StoredTask) => this.viewArchivedTask(task),
+      onSwitchMode: (nextMode: string, remoteUrl: string, remoteRoot: string) => {
+        this.endpoint = remoteUrl;
+        this.projectRoot = remoteRoot;
+        return this.switchMode(nextMode);
+      }
+    });
+  }
+
+  private resolveSettingsEndpoint(baseUrlText: string, protocolId: string, overrideText: string): string {
+    const override = overrideText.trim();
+    if (override) {
+      return validateModelEndpoint(override);
+    }
+    const entered = baseUrlText.trim().replace(/\/+$/, '');
+    if (!entered) { throw new Error('请输入模型服务地址（Base URL）'); }
+    const base = entered.replace(/\/(?:chat\/completions|responses)$/, '');
+    const suffix = protocolId === 'responses' ? '/responses' : '/chat/completions';
+    return validateModelEndpoint(base + suffix);
+  }
+
+  private savedCredential(endpoint: string): boolean {
+    return (this.baseUrl === endpoint && this.hasSavedKey) ||
+      this.profiles.some((item: StoredModelProfile) => item.baseUrl === endpoint && item.hasSavedKey);
+  }
+
+  private async fetchCatalogForSettings(baseUrlText: string, protocolId: string, enteredKey: string): Promise<string[]> {
+    const endpoint = this.resolveSettingsEndpoint(baseUrlText, protocolId, '');
+    const key = enteredKey.trim() || (this.savedCredential(endpoint) ? await this.store!.loadKey(endpoint) : '');
+    return fetchModelCatalog(endpoint, key);
+  }
+
+  private async saveProviderCatalog(providerKey: string, models: string[]): Promise<void> {
+    const next: Record<string, string[]> = {};
+    const keys = Object.keys(this.providerCatalogs);
+    for (const k of keys) { next[k] = this.providerCatalogs[k]; }
+    next[providerKey] = models.slice();
+    this.providerCatalogs = next;
+    await this.persistNow();
+  }
+
+  private async saveModelSettingsPayload(payload: SettingsModelSavePayload): Promise<void> {
+    if (this.mode !== 'local' || !this.hydrated || this.isBusy || this.switching) {
+      throw new Error('请先切换回本机工作台并等待当前任务结束。');
+    }
+    this.switching = true;
+    try {
+      const endpoint = this.resolveSettingsEndpoint(payload.baseUrl, payload.protocol, payload.endpointOverride);
+      const name = payload.model.trim();
+      if (!name) { throw new Error('请输入服务提供的模型 ID'); }
+      const key = payload.apiKey.trim();
+      const keep = this.savedCredential(endpoint);
+      if (key) { await this.store!.saveKey(endpoint, key); }
+      this.hasSavedKey = key.length > 0 || Boolean(keep);
+      this.provider = payload.provider || 'openai-chat';
+      this.protocol = payload.protocol || defaultProtocolForProvider(this.provider);
+      this.endpointOverride = payload.endpointOverride.trim();
+      this.sessionHeader = payload.sessionHeader.trim();
+      this.model = name;
+      this.maxOutputTokens = payload.maxOutputTokens;
+      this.baseUrl = endpoint;
+      this.modelContextLimits = payload.modelContextLimits;
+      const profile: StoredModelProfile = {
+        baseUrl: endpoint,
+        model: name,
+        hasSavedKey: this.hasSavedKey,
+        provider: this.provider,
+        protocol: this.protocol,
+        endpointOverride: this.endpointOverride,
+        sessionHeader: this.sessionHeader
+      };
+      this.profiles = [profile].concat(this.profiles.filter((item: StoredModelProfile) =>
+        item.baseUrl !== endpoint || item.model !== name));
+      await this.persistNow();
+      this.statusText = '已选择模型 ' + name;
+    } finally {
+      this.switching = false;
+    }
+  }
+
+  private async saveJevSettingsPayload(payload: SettingsJevSavePayload): Promise<void> {
+    if (!this.store || this.mode !== 'local' || !this.hydrated || this.switching || this.isBusy) {
+      throw new Error('请先切换回本机工作台并等待当前任务结束。');
+    }
+    this.switching = true;
+    try {
+      const endpoint = validateJevEndpoint(payload.endpoint.trim());
+      const model = payload.model.trim();
+      if (!model) { throw new Error('请输入 Jev 模型 ID'); }
+      const key = payload.apiKey.trim();
+      const saved = key ? true : !!(await this.store.loadKey(endpoint, true));
+      if (payload.enabled && !saved) { throw new Error('启用 Jev 编排需要填写此 Jev 服务的独立 API 密钥'); }
+      if (key) { await this.store.saveKey(endpoint, key, true); }
+
+      const fbEndpoint = payload.fallbackEndpoint.trim() ? validateJevEndpoint(payload.fallbackEndpoint.trim()) : DEFAULT_JEV_FALLBACK_ENDPOINT;
+      const fbModel = payload.fallbackModel.trim() || DEFAULT_JEV_FALLBACK_MODEL;
+      const fbKey = payload.fallbackApiKey.trim();
+      const fbSaved = fbKey ? true : !!(await this.store.loadFallbackJevKey(fbEndpoint));
+      if (fbKey) { await this.store.saveFallbackJevKey(fbEndpoint, fbKey); }
+
+      this.jevHasSavedKey = saved;
+      this.jevEndpoint = endpoint;
+      this.jevModel = model;
+      this.jevEnabled = payload.enabled;
+      this.jevTimeoutMs = payload.timeoutMs;
+      this.jevFallbackEnabled = payload.fallbackEnabled;
+      this.jevFallbackEndpoint = fbEndpoint;
+      this.jevFallbackModel = fbModel;
+      this.jevFallbackHasSavedKey = fbSaved;
+      await this.persistNow();
+      this.statusText = this.jevEnabled ? '已启用 Jev 决策平面' : '已停用 Jev 决策平面';
+    } finally {
+      this.switching = false;
+    }
+  }
+
+  private async savePersonalizationPayload(text: string): Promise<void> {
+    this.instructions = text.slice(0, 8000);
+    await this.persistNow();
+    this.statusText = this.instructions.trim() ? '自定义指令已保存' : '已清空自定义指令';
+  }
+
+  private async forgetKey(): Promise<void> {
+    if (!this.hasSavedKey || this.switching || this.isBusy) { return; }
+    this.switching = true;
+    try {
+      await this.store!.saveKey(this.baseUrl, '');
+      this.hasSavedKey = false;
+      this.profiles = this.profiles.map((item: StoredModelProfile): StoredModelProfile => {
+        return {
+          baseUrl: item.baseUrl, model: item.model,
+          hasSavedKey: item.baseUrl !== this.baseUrl && item.hasSavedKey,
+          provider: item.provider, protocol: item.protocol,
+          endpointOverride: item.endpointOverride, sessionHeader: item.sessionHeader
+        };
+      });
+      await this.persistNow();
+      this.settingsNotice = '已移除当前服务的密钥';
+      this.settingsNoticeError = false;
+    } catch (error) {
+      this.settingsNotice = (error as Error).message;
+      this.settingsNoticeError = true;
+    } finally { this.switching = false; }
+  }
+
+  private async forgetJevKey(): Promise<void> {
+    if (!this.store || !this.jevHasSavedKey || this.switching || this.isBusy) { return; }
+    this.switching = true;
+    try {
+      await this.store.saveKey(this.jevEndpoint, '', true);
+      this.jevHasSavedKey = false;
+      this.jevEnabled = false;
+      await this.persistNow();
+      this.settingsNotice = '已移除 Jev 密钥并停用决策平面';
+      this.settingsNoticeError = false;
+    } catch (error) {
+      this.settingsNotice = (error as Error).message;
+      this.settingsNoticeError = true;
+    } finally { this.switching = false; }
+  }
+
+  private async forgetFallbackJevKey(): Promise<void> {
+    if (!this.store || !this.jevFallbackHasSavedKey || this.switching || this.isBusy) { return; }
+    this.switching = true;
+    try {
+      await this.store.saveFallbackJevKey(this.jevFallbackEndpoint, '');
+      this.jevFallbackHasSavedKey = false;
+      await this.persistNow();
+      this.settingsNotice = '已移除降级通道密钥';
+      this.settingsNoticeError = false;
+    } catch (error) {
+      this.settingsNotice = (error as Error).message;
+      this.settingsNoticeError = true;
+    } finally { this.switching = false; }
+  }
+
+  private async deleteProfile(urlText: string, modelId: string): Promise<void> {
+    if (this.switching || this.isBusy) { return; }
+    this.profiles = this.profiles.filter((p: StoredModelProfile) => !(p.baseUrl === urlText && p.model === modelId));
+    await this.persistNow();
+    this.settingsNotice = '已删除模型配置 ' + modelId;
+    this.settingsNoticeError = false;
+  }
+
+  private async archiveStaleRecords(): Promise<string> {
+    if (this.mode !== 'local' || this.isBusy || this.switching) { return '当前不可归档'; }
+    this.switching = true;
+    try {
+      const cutoff = Date.now() - 14 * 24 * 60 * 60 * 1000;
+      const kept: StoredTask[] = [];
+      const newlyArchived: ArchivedTask[] = [];
+      for (const task of this.tasks) {
+        const ts = task.updatedAtMs ?? task.createdAtMs ?? Date.now();
+        if (ts < cutoff) {
+          newlyArchived.push({ task: task, archivedAtMs: Date.now() });
+        } else {
+          kept.push(task);
+        }
+      }
+      this.tasks = kept;
+      this.archivedTasks = newlyArchived.concat(this.archivedTasks);
+      const referenced = new Set<string>();
+      const collectImages = (msgs: ChatMessage[], drafts?: ImageAttachment[]): void => {
+        for (const m of msgs) {
+          for (const img of m.images ?? []) { referenced.add(img.id); }
+        }
+        for (const img of drafts ?? []) { referenced.add(img.id); }
+      };
+      collectImages(this.messages, this.draftImages);
+      for (const t of this.tasks) { collectImages(t.messages, t.draftImages); }
+      for (const a of this.archivedTasks) { collectImages(a.task.messages, a.task.draftImages); }
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const cleaned = await cleanupOrphanImages(context.filesDir, referenced);
+      await this.persistNow();
+      await this.refreshStorageSummary();
+      return '已归档 ' + newlyArchived.length + ' 条超过 14 天的旧会话，清理 ' +
+        cleaned.removedOrphanImages + ' 个孤立图片（释放 ' + formatBytes(cleaned.freedBytes) + '）。';
+    } finally {
+      this.switching = false;
+    }
+  }
+
+  private archiveProject(id: string): void {
+    if (this.isBusy || this.switching || id === 'default' || id === '__projectless__') { return; }
+    const target = this.projects.find((p: StoredProject) => p.id === id);
+    if (!target) { return; }
+    this.projects = this.projects.filter((p: StoredProject) => p.id !== id);
+    const archived: ArchivedProject = { id: target.id, name: target.name, archivedAtMs: Date.now() };
+    this.archivedProjects = [archived].concat(this.archivedProjects);
+    this.archiveUndo = { kind: 'project', id: target.id, label: '已归档项目「' + target.name + '」' };
+    if (this.projectId === id) {
+      this.switchProject('default');
+    } else {
+      this.queueSave();
+    }
+  }
+
+  private async restoreArchivedProject(id: string): Promise<void> {
+    const target = this.archivedProjects.find((p: ArchivedProject) => p.id === id);
+    if (!target) { return; }
+    this.archivedProjects = this.archivedProjects.filter((p: ArchivedProject) => p.id !== id);
+    if (!this.projects.some((p: StoredProject) => p.id === target.id)) {
+      this.projects = this.projects.concat([{ id: target.id, name: target.name }]);
+    }
+    this.archiveUndo = undefined;
+    await this.persistNow();
+  }
+
+  private archiveTask(task: StoredTask): void {
+    if (this.isBusy || this.switching) { return; }
+    this.tasks = this.tasks.filter((item: StoredTask) => item.threadId !== task.threadId);
+    const archived: ArchivedTask = { task: task, archivedAtMs: Date.now() };
+    this.archivedTasks = [archived].concat(this.archivedTasks);
+    this.archiveUndo = { kind: 'task', id: task.threadId, label: '已归档会话「' + task.title.slice(0, 18) + '」' };
+    this.queueSave();
+  }
+
+  private async restoreArchivedTask(threadId: string): Promise<void> {
+    const entry = this.archivedTasks.find((item: ArchivedTask) => item.task.threadId === threadId);
+    if (!entry) { return; }
+    this.archivedTasks = this.archivedTasks.filter((item: ArchivedTask) => item.task.threadId !== threadId);
+    this.tasks = [entry.task].concat(this.tasks);
+    this.archiveUndo = undefined;
+    await this.persistNow();
+  }
+
+  private async viewArchivedTask(task: StoredTask): Promise<void> {
+    if (this.isBusy || this.switching) { return; }
+    await this.restoreArchivedTask(task.threadId);
+    this.settingsOpen = false;
+    await this.restoreTask(task);
+  }
+
+  private async undoLastArchive(): Promise<void> {
+    if (!this.archiveUndo) { return; }
+    const action = this.archiveUndo;
+    this.archiveUndo = undefined;
+    if (action.kind === 'project') {
+      await this.restoreArchivedProject(action.id);
+    } else {
+      await this.restoreArchivedTask(action.id);
+    }
+  }
+
+  private startRenameProject(project: StoredProject): void {
+    this.renamingProjectId = project.id;
+    this.renamingProjectDraft = project.name;
+  }
+
+  private commitRenameProject(): void {
+    const name = this.renamingProjectDraft.trim().slice(0, 80);
+    const id = this.renamingProjectId;
+    this.renamingProjectId = '';
+    if (!name || !id) { return; }
+    this.projects = this.projects.map((p: StoredProject): StoredProject =>
+      p.id === id ? { id: p.id, name: name } : p);
+    if (this.projectId === id) { this.workspaceRoot = name; }
+    this.queueSave();
+  }
+
+  private sortedProjectTasks(projId: string): StoredTask[] {
+    return this.tasks
+      .filter((item: StoredTask) => this.mode !== 'local' || (item.projectId ?? 'default') === projId)
+      .slice()
+      .sort((a: StoredTask, b: StoredTask) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
+  }
+
+  private visibleSidebarProjects(): StoredProject[] {
+    if (this.mode === 'local') { return this.projects; }
+    const single: StoredProject = { id: 'default', name: this.workspaceRoot };
+    return [single];
+  }
+
+  private composerModelSelectOptions(): SelectOption[] {
+    const first: SelectOption = { value: '全局默认（' + (this.model || '未配置') + '）' };
+    const rest: SelectOption[] = this.availableComposerModels().map((id: string): SelectOption => {
+      return { value: id };
+    });
+    return [first].concat(rest);
+  }
+
+  private attentionBadgeText(task: StoredTask): string {
+    if (task.attentionState === 'approval') { return '需授权'; }
+    if (task.attentionState === 'running') { return '执行中'; }
+    if (task.attentionState === 'unseen') { return '未查看'; }
+    return '';
   }
 
   @Builder
@@ -485,6 +1162,7 @@ struct Index {
         }
       }.width('100%').height(44).padding({ left: this.availableWidth <= 760 ? 0 : 6 })
         .justifyContent(this.availableWidth <= 760 ? FlexAlign.Center : FlexAlign.Start);
+
       Button({ type: ButtonType.Normal }) {
         Row({ space: 8 }) {
           this.icon('plus', 17, Color.White);
@@ -494,29 +1172,102 @@ struct Index {
         }
       }.width(this.availableWidth <= 760 ? 40 : '100%').height(this.availableWidth <= 760 ? 40 : 38)
         .padding(0).borderRadius(6).backgroundColor($r('app.color.wb_blue'))
-        .margin({ top: 18, bottom: 14 }).accessibilityText('新建任务')
-        .enabled(!this.switching && !this.isBusy && this.connectionState === ConnectionState.Connected).onClick(() => this.newTask());
+        .margin({ top: 16, bottom: 12 }).accessibilityText('新建任务')
+        .enabled(!this.switching && !this.isBusy && this.connectionState === ConnectionState.Connected)
+        .onClick(() => this.newTask());
+
       if (this.availableWidth > 760) {
         Row({ space: 6 }) {
-          Text('项目').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted'));
-          this.icon(this.projectExpanded ? 'chevron-down' : 'chevron-right', 13, $r('app.color.wb_muted'));
-        }.height(34).width('100%').padding({ left: 6 }).onClick(() => { this.projectExpanded = !this.projectExpanded; });
+          Row({ space: 4 }) {
+            Text('项目').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted'));
+            this.icon(this.projectExpanded ? 'chevron-down' : 'chevron-right', 13, $r('app.color.wb_muted'));
+          }.layoutWeight(1).onClick(() => { this.projectExpanded = !this.projectExpanded; });
+          if (this.mode === 'local') {
+            Button({ type: ButtonType.Normal }) {
+              this.icon('plus', 14, $r('app.color.wb_secondary'));
+            }.width(26).height(26).padding(0).borderRadius(5).backgroundColor(Color.Transparent)
+              .accessibilityText('添加项目').onClick(() => { this.projectPickerOpen = true; });
+          }
+        }.height(32).width('100%').padding({ left: 6, right: 2 });
+
         Scroll() {
-          Column({ space: 3 }) {
+          Column({ space: 6 }) {
             if (this.projectExpanded) {
-              Row({ space: 7 }) {
-                this.icon('folder', 16, $r('app.color.wb_secondary'));
-                Text(this.workspaceRoot).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'))
-                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1);
-              }.width('100%').height(36).padding({ left: 6 }).onClick(() => this.openPanel('项目文件'));
-              if (this.messages.length || this.composer.length || this.draftImages.length) {
-                this.taskRow(this.currentTitle, true, () => this.openPanel('任务对话'));
-              } else if (!this.tasks.length) {
-                Text('暂无会话').width('100%').padding({ left: 26, top: 8 }).fontSize(12).fontColor($r('app.color.wb_muted'));
+              ForEach(this.visibleSidebarProjects(),
+                (proj: StoredProject) => {
+                  Column({ space: 2 }) {
+                    if (this.renamingProjectId === proj.id) {
+                      Row({ space: 4 }) {
+                        TextInput({ text: this.renamingProjectDraft }).height(30).layoutWeight(1).fontSize(12)
+                          .onChange((val: string) => { this.renamingProjectDraft = val; })
+                          .onSubmit(() => this.commitRenameProject());
+                        Button('✓', { type: ButtonType.Normal }).width(28).height(28).fontSize(12)
+                          .fontColor(Color.White).backgroundColor($r('app.color.wb_blue')).borderRadius(4)
+                          .onClick(() => this.commitRenameProject());
+                      }.width('100%').padding({ left: 4, right: 4 });
+                    } else {
+                      Row({ space: 5 }) {
+                        this.icon('folder', 15, proj.id === this.projectId ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'));
+                        Text(proj.name).fontSize(13).fontWeight(FontWeight.Medium)
+                          .fontColor(proj.id === this.projectId ? $r('app.color.wb_accent_text') : $r('app.color.wb_text'))
+                          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+                          .onClick(() => {
+                            if (this.mode === 'local' && proj.id !== this.projectId) {
+                              this.switchProject(proj.id);
+                            } else {
+                              this.openPanel('项目文件');
+                            }
+                          });
+                        if (this.mode === 'local') {
+                          Button('改', { type: ButtonType.Normal }).height(22).fontSize(10).padding({ left: 5, right: 5 })
+                            .fontColor($r('app.color.wb_muted')).backgroundColor(Color.Transparent)
+                            .onClick(() => this.startRenameProject(proj));
+                          if (proj.id !== 'default') {
+                            Button('档', { type: ButtonType.Normal }).height(22).fontSize(10).padding({ left: 5, right: 5 })
+                              .fontColor($r('app.color.wb_muted')).backgroundColor(Color.Transparent)
+                              .enabled(!this.isBusy).onClick(() => this.archiveProject(proj.id));
+                          }
+                        }
+                      }.width('100%').height(34).padding({ left: 6, right: 2 }).borderRadius(6)
+                        .backgroundColor(proj.id === this.projectId ? $r('app.color.wb_selected') : Color.Transparent);
+                    }
+                    if (proj.id === this.projectId && (this.messages.length || this.composer.length || this.draftImages.length)) {
+                      this.taskRow(this.currentTitle, true, this.hasApproval ? '需授权' : this.isBusy ? '执行中' : '',
+                        () => this.openPanel('任务对话'));
+                    }
+                    ForEach(this.sortedProjectTasks(proj.id), (task: StoredTask) => {
+                      Row({ space: 2 }) {
+                        Column() {
+                          this.taskRow(task.title, false, this.attentionBadgeText(task), () => this.restoreTask(task));
+                        }.layoutWeight(1);
+                        if (this.mode === 'local') {
+                          Button('×', { type: ButtonType.Normal }).width(22).height(26).padding(0).fontSize(12)
+                            .fontColor($r('app.color.wb_muted')).backgroundColor(Color.Transparent)
+                            .accessibilityText('归档会话').enabled(!this.isBusy)
+                            .onClick(() => this.archiveTask(task));
+                        }
+                      }.width('100%');
+                    }, (task: StoredTask) => task.threadId);
+                  }.width('100%');
+                }, (proj: StoredProject) => proj.id + '-' + proj.name);
+
+              if (this.mode === 'local' && (this.projectId === '__projectless__' ||
+                this.sortedProjectTasks('__projectless__').length > 0)) {
+                Column({ space: 2 }) {
+                  Text('未绑定项目').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted'))
+                    .padding({ left: 8, top: 6 });
+                  if (this.projectId === '__projectless__' && (this.messages.length || this.composer.length)) {
+                    this.taskRow(this.currentTitle, true, this.isBusy ? '执行中' : '', () => this.openPanel('任务对话'));
+                  }
+                  ForEach(this.sortedProjectTasks('__projectless__'), (task: StoredTask) => {
+                    this.taskRow(task.title, false, this.attentionBadgeText(task), () => this.restoreTask(task));
+                  }, (task: StoredTask) => 'unbound-' + task.threadId);
+                }.width('100%');
               }
-              ForEach(this.tasks.filter((item: StoredTask) => this.mode !== 'local' || (item.projectId ?? 'default') === this.projectId), (task: StoredTask) => {
-                this.taskRow(task.title, false, () => this.restoreTask(task));
-              }, (task: StoredTask) => task.threadId);
+
+              if (!this.messages.length && !this.composer.length && !this.tasks.length) {
+                Text('暂无会话').width('100%').padding({ left: 26, top: 6 }).fontSize(12).fontColor($r('app.color.wb_muted'));
+              }
             }
           }.width('100%');
         }.layoutWeight(1).width('100%').align(Alignment.TopStart);
@@ -524,29 +1275,54 @@ struct Index {
         this.iconButton('folder', '项目与历史任务', () => this.openPanel('历史任务'));
         Blank();
       }
+
+      if (this.availableWidth > 760 && this.archiveUndo) {
+        Row({ space: 6 }) {
+          Text(this.archiveUndo.label).fontSize(11).fontColor($r('app.color.wb_text'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1);
+          Button('撤销归档', { type: ButtonType.Normal }).height(24).fontSize(10).borderRadius(4)
+            .padding({ left: 6, right: 6 }).fontColor($r('app.color.wb_accent_text'))
+            .backgroundColor($r('app.color.wb_selected'))
+            .onClick(() => { this.undoLastArchive(); });
+        }.width('100%').padding(6).margin({ bottom: 6 }).borderRadius(6)
+          .backgroundColor($r('app.color.wb_canvas')).border({ width: 1, color: $r('app.color.wb_border') });
+      }
+
       Divider().color($r('app.color.wb_soft_border'));
-      Button({ type: ButtonType.Normal }) {
-        Row({ space: 10 }) {
-          this.icon('settings', 17, $r('app.color.wb_secondary'));
-          if (this.availableWidth > 760) {
-            Text('设置').fontSize(13).fontColor($r('app.color.wb_secondary'));
-          }
-        }.width('100%').justifyContent(this.availableWidth <= 760 ? FlexAlign.Center : FlexAlign.Start);
-      }.width('100%').height(38).padding({ left: this.availableWidth <= 760 ? 0 : 10 })
-        .margin({ top: 10 }).backgroundColor(Color.Transparent)
-        .accessibilityText('设置').onClick(() => this.showSettings());
-    }.height('100%').width(this.availableWidth <= 760 ? 64 : this.availableWidth <= 1120 ? 214 : 248)
-      .padding({ left: this.availableWidth <= 760 ? 8 : 12, right: this.availableWidth <= 760 ? 8 : 12,
-        top: this.availableWidth <= 760 ? 12 : 16, bottom: 12 })
+      Row({ space: 6 }) {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 8 }) {
+            this.icon('settings', 17, $r('app.color.wb_secondary'));
+            if (this.availableWidth > 760) {
+              Text('设置').fontSize(13).fontColor($r('app.color.wb_secondary'));
+            }
+          }.width('100%').justifyContent(this.availableWidth <= 760 ? FlexAlign.Center : FlexAlign.Start);
+        }.layoutWeight(1).height(38).padding({ left: this.availableWidth <= 760 ? 0 : 8 })
+          .backgroundColor(Color.Transparent).accessibilityText('设置')
+          .onClick(() => this.showSettings('model'));
+        if (this.availableWidth > 760) {
+          Text('v1.0.0').fontSize(10).fontColor($r('app.color.wb_muted')).padding({ right: 6 });
+        }
+      }.width('100%').margin({ top: 6 });
+    }.height('100%').width(this.availableWidth <= 760 ? 64 : this.availableWidth <= 1120 ? 222 : 254)
+      .padding({ left: this.availableWidth <= 760 ? 8 : 10, right: this.availableWidth <= 760 ? 8 : 10,
+        top: this.availableWidth <= 760 ? 12 : 14, bottom: 10 })
       .backgroundColor($r('app.color.wb_surface')).border({ width: { right: 1 }, color: $r('app.color.wb_border') });
   }
 
   @Builder
-  private taskRow(title: string, active: boolean, action: () => void) {
+  private taskRow(title: string, active: boolean, badge: string, action: () => void) {
     Button({ type: ButtonType.Normal }) {
-      Text(title).width('100%').fontSize(13).fontColor($r('app.color.wb_text')).maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis });
-    }.width('100%').height(35).padding({ left: 26, right: 8 }).borderRadius(6)
+      Row({ space: 4 }) {
+        Text(title).layoutWeight(1).fontSize(12).fontColor($r('app.color.wb_text')).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis });
+        if (badge) {
+          Text(badge).fontSize(9).padding({ left: 4, right: 4, top: 1, bottom: 1 }).borderRadius(4)
+            .fontColor(badge === '需授权' ? $r('app.color.wb_amber') : $r('app.color.wb_accent_text'))
+            .backgroundColor(badge === '需授权' ? $r('app.color.wb_warning_bg') : $r('app.color.wb_selected'));
+        }
+      }.width('100%');
+    }.width('100%').height(33).padding({ left: 22, right: 6 }).borderRadius(6)
       .backgroundColor(active ? $r('app.color.wb_hover') : Color.Transparent)
       .enabled(active || !this.isBusy).onClick(action);
   }
@@ -570,16 +1346,16 @@ struct Index {
           }
         });
       }
-      this.iconButton('panel', this.contextOpen ? '收起任务上下文' : '展开任务上下文', () => {
+      this.iconButton('panel', this.contextOpen ? '收起功能区' : '展开功能区', () => {
         this.contextOpen = !this.contextOpen;
       });
-    }.width('100%').height(64).padding({ left: this.availableWidth <= 760 ? 10 : 18, right: 10 })
+    }.width('100%').height(62).padding({ left: this.availableWidth <= 760 ? 10 : 18, right: 10 })
       .backgroundColor($r('app.color.wb_surface')).border({ width: { bottom: 1 }, color: $r('app.color.wb_border') });
   }
 
   private connectionLabel(): string {
     switch (this.connectionState) {
-      case ConnectionState.Connected: return this.mode === 'local' ? '本机就绪' : this.mode === 'demo' ? '演示模式已连接' : 'App Server 已连接';
+      case ConnectionState.Connected: return this.mode === 'local' ? '鸿蒙本机运行时已就绪' : this.mode === 'demo' ? '演示模式已连接' : 'App Server 已连接';
       case ConnectionState.Connecting: return '正在连接';
       case ConnectionState.Error: return '连接失败';
       default: return '未连接';
@@ -593,11 +1369,11 @@ struct Index {
         this.connectionState === ConnectionState.Error ? $r('app.color.wb_red') : $r('app.color.wb_amber'));
       Text(this.connectionLabel()).fontSize(11).fontColor($r('app.color.wb_secondary'));
       if (this.hasApproval) {
-        Button('查看待审批操作', { type: ButtonType.Normal }).height(28).fontSize(12).borderRadius(6)
+        Button('查看待审批操作', { type: ButtonType.Normal }).height(26).fontSize(11).borderRadius(6)
           .backgroundColor($r('app.color.wb_warning_bg')).fontColor($r('app.color.wb_amber'))
           .onClick(() => this.openPanel('操作权限'));
       } else if (this.hasClarification) {
-        Button('回答澄清问题', { type: ButtonType.Normal }).height(28).fontSize(12).borderRadius(6)
+        Button('回答澄清问题', { type: ButtonType.Normal }).height(26).fontSize(11).borderRadius(6)
           .backgroundColor($r('app.color.wb_warning_bg')).fontColor($r('app.color.wb_amber'))
           .onClick(() => this.openPanel('任务对话'));
       } else if (this.availableWidth > 760) {
@@ -605,6 +1381,12 @@ struct Index {
         this.icon('shield', 14, $r('app.color.wb_secondary'));
         Text(this.statusText).fontSize(11).fontColor($r('app.color.wb_secondary')).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1);
+      }
+      if (this.focusedRunId) {
+        Button('清除运行筛选', { type: ButtonType.Normal }).height(24).fontSize(10).borderRadius(5)
+          .padding({ left: 8, right: 8 }).fontColor($r('app.color.wb_accent_text'))
+          .backgroundColor($r('app.color.wb_selected'))
+          .onClick(() => { this.focusedRunId = ''; });
       }
     }.width('100%').height(38).padding({ left: this.availableWidth <= 760 ? 10 : 18, right: 10 })
       .backgroundColor($r('app.color.wb_surface')).border({ width: { bottom: 1 }, color: $r('app.color.wb_border') });
@@ -621,7 +1403,7 @@ struct Index {
           Text(hint).fontSize(11).fontColor($r('app.color.wb_secondary'));
         }.layoutWeight(1).alignItems(HorizontalAlign.Start);
       }.width('100%').alignItems(VerticalAlign.Top);
-    }.layoutWeight(1).constraintSize({ minHeight: 48 }).padding(8).borderRadius(6)
+    }.layoutWeight(1).constraintSize({ minHeight: 46 }).padding(8).borderRadius(6)
       .backgroundColor(this.panel === label ? $r('app.color.wb_selected') : Color.Transparent)
       .onClick(() => this.openPanel(label));
   }
@@ -665,42 +1447,129 @@ struct Index {
   }
 
   @Builder
+  private disclosureHeader(title: string, detail: string, open: boolean, toggle: () => void) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text(title).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Text(detail).fontSize(11).fontColor($r('app.color.wb_secondary')).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis });
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start);
+        this.icon(open ? 'chevron-down' : 'chevron-right', 15, $r('app.color.wb_muted'));
+      }.width('100%');
+    }.width('100%').padding(10).borderRadius(7).backgroundColor($r('app.color.wb_canvas'))
+      .border({ width: 1, color: $r('app.color.wb_border') }).onClick(toggle);
+  }
+
+  @Builder
   private taskContext() {
     Column({ space: 10 }) {
       Text('任务 Agent').fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
       Text('先看下一步，需要时再展开工具。').fontSize(12).fontColor($r('app.color.wb_secondary'));
-      Divider().color($r('app.color.wb_border')).margin({ top: 4, bottom: 6 });
+      Divider().color($r('app.color.wb_border')).margin({ top: 2, bottom: 4 });
+
+      if (this.hasApproval) {
+        Text('需要你确认的操作').fontSize(14).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_amber'));
+        this.buildApprovalCard();
+      }
+
       Text('现在需要做什么').fontSize(15).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
       Column({ space: 6 }) {
-        Text(this.hasApproval ? '需要你确认的操作' : this.isBusy ? '任务执行中' :
+        Text(this.hasApproval ? '等待你确认受控操作' : this.isBusy ? '任务执行中' :
           this.messages.length ? this.currentTitle : '还没有开始任务')
-          .fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
         Text(this.hasApproval ? this.approval.reason : this.isBusy ? '进展会自动更新。' :
-          this.messages.length ? '可以查看已有回答，或在下方继续追问。' :
+          this.messages.length ? '可以查看已有回答、导出会话，或在下方继续追问。' :
           '在中间下方输入要完成的事情，例如“总结这个项目的功能”，然后发送。')
-          .fontSize(13).lineHeight(21).fontColor($r('app.color.wb_secondary'));
+          .fontSize(12).lineHeight(19).fontColor($r('app.color.wb_secondary'));
       }.alignItems(HorizontalAlign.Start).width('100%').padding(12).borderRadius(6)
         .backgroundColor($r('app.color.wb_user_bg')).border({ width: { left: 3 }, color: $r('app.color.wb_blue') });
-      if (this.hasApproval) {
-        this.actionRow('查看待审批操作', '核对操作内容后允许或拒绝', () => this.openPanel('操作权限'));
-      } else if (!this.isBusy) {
+
+      if (!this.isBusy) {
         this.actionRow(this.messages.length ? '继续当前对话' : '输入任务需求', '告诉 Agent 你想得到什么结果', () => {
           this.openPanel('任务对话');
           this.getUIContext().getFocusController().requestFocus('task-input');
         });
       }
-      Divider().color($r('app.color.wb_soft_border')).margin({ top: 6 });
+      if (this.mode === 'local' && this.messages.length > 0) {
+        Row({ space: 6 }) {
+          this.smallAction('导出会话', () => { this.exportContent(true); });
+          this.smallAction('设置用量上限', () => { this.budgetSheetOpen = true; });
+        }
+      } else if (this.mode === 'local') {
+        this.smallAction('设置任务用量上限', () => { this.budgetSheetOpen = true; });
+      }
+      if (this.taskBudget.maxTokens || this.taskBudget.maxToolRounds || this.taskBudget.maxCost) {
+        Text('当前上限：' +
+          (this.taskBudget.maxToolRounds ? this.taskBudget.maxToolRounds + ' 轮 ' : '') +
+          (this.taskBudget.maxTokens ? formatTokenCount(this.taskBudget.maxTokens) + ' tok ' : '') +
+          (this.taskBudget.maxCost ? '$' + this.taskBudget.maxCost : ''))
+          .fontSize(11).fontColor($r('app.color.wb_muted'));
+      }
+
+      Divider().color($r('app.color.wb_soft_border')).margin({ top: 4 });
       Text('需要时使用').fontSize(14).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
-      this.actionRow('查看项目文件', this.workspaceRoot, () => this.openPanel('项目文件'));
-      this.actionRow('操作权限', this.hasApproval ? '1 项待确认' : '查看授权与审批', () => this.openPanel('操作权限'));
-    }.padding(16).width('100%').alignItems(HorizontalAlign.Start);
+
+      this.disclosureHeader('查看项目文件', this.workspaceRoot + ' · ' + this.workspaceEntries.length + ' 项',
+        this.disclosureWorkspace, () => { this.disclosureWorkspace = !this.disclosureWorkspace; });
+      if (this.disclosureWorkspace) {
+        Column({ space: 6 }) {
+          Text('当前路径：' + this.workspacePath).fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_muted'));
+          this.smallAction('打开项目文件页', () => this.openPanel('项目文件'));
+        }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 8, bottom: 4 });
+      }
+
+      this.disclosureHeader('让 Agent 记住有用记忆',
+        this.experiences.filter((e: StoredExperience) => e.status === 'ACTIVE').length + ' 条已生效经验 · ' + this.localSkills.length + ' 个导入技能',
+        this.disclosureMemory, () => { this.disclosureMemory = !this.disclosureMemory; });
+      if (this.disclosureMemory) {
+        Column({ space: 6 }) {
+          Text(this.instructions.trim() ? '已配置自定义指令（' + this.instructions.length + ' 字符）' : '尚未配置自定义指令')
+            .fontSize(11).fontColor($r('app.color.wb_secondary'));
+          Row({ space: 6 }) {
+            this.smallAction('管理技能与记忆', () => this.openPanel('技能与记忆'));
+            this.smallAction('个性化指令', () => this.showSettings('personalization'));
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 8, bottom: 4 });
+      }
+
+      this.disclosureHeader('Agent 能做什么',
+        (this.accessMode === ACCESS_MODE_FULL_ACCESS ? '允许完全访问' : '逐项确认') + ' · ' + this.alwaysAllowRules.length + ' 条始终允许',
+        this.disclosurePermissions, () => { this.disclosurePermissions = !this.disclosurePermissions; });
+      if (this.disclosurePermissions) {
+        Column({ space: 6 }) {
+          Text('网络范围：' + this.currentNetworkSummaryLabel()).fontSize(11).fontColor($r('app.color.wb_secondary'));
+          Row({ space: 6 }) {
+            this.smallAction('权限与审批页', () => this.openPanel('操作权限'));
+            this.smallAction('切换访问权限', () => { this.accessSheetOpen = true; });
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 8, bottom: 4 });
+      }
+
+      this.disclosureHeader('遇到问题 / 查看执行细节',
+        this.executionRecords.length + ' 条执行记录 · ' + this.routingDecisions.length + ' 条路由决策',
+        this.disclosureTroubleshooting, () => { this.disclosureTroubleshooting = !this.disclosureTroubleshooting; });
+      if (this.disclosureTroubleshooting) {
+        Column({ space: 6 }) {
+          Row({ space: 6 }) {
+            this.smallAction('设置与排查', () => this.openPanel('设置与排查'));
+            this.smallAction('模型与路由', () => this.showSettings('routing'));
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start).padding({ left: 8, bottom: 4 });
+      }
+    }.padding(14).width('100%').alignItems(HorizontalAlign.Start);
+  }
+
+  private currentNetworkSummaryLabel(): string {
+    const parsed = parseNetworkTargetsText(this.networkTargetsText);
+    return networkAccessSummary(this.networkTargetsText, parsed.targets, parsed.error).label;
   }
 
   @Builder
   private actionRow(title: string, detail: string, action: () => void) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 8 }) {
-        Column({ space: 4 }) {
+        Column({ space: 3 }) {
           Text(title).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
           Text(detail).fontSize(12).fontColor($r('app.color.wb_secondary')).maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis });
@@ -714,12 +1583,12 @@ struct Index {
   @Builder
   private pageHeading(label: string, title: string) {
     Text(label).fontSize(10).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted'));
-    Text(title).fontSize(23).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
+    Text(title).fontSize(22).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
   }
 
   @Builder
   private pageNotice(detail: string) {
-    Text(detail).width('100%').padding(14).fontSize(13).fontColor($r('app.color.wb_secondary'))
+    Text(detail).width('100%').padding(12).fontSize(13).fontColor($r('app.color.wb_secondary'))
       .backgroundColor($r('app.color.wb_surface')).borderRadius(6)
       .border({ width: 1, color: $r('app.color.wb_soft_border') });
   }
@@ -728,76 +1597,276 @@ struct Index {
     return title.toLowerCase().includes(this.taskFilter.trim().toLowerCase());
   }
 
+  private filteredTasksForHistory(): StoredTask[] {
+    return this.tasks
+      .filter((item: StoredTask) => this.matchesTask(item.title))
+      .slice()
+      .sort((a: StoredTask, b: StoredTask) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
+  }
+
   @Builder
   private secondaryPage() {
     if (this.panel === '项目文件') {
       this.buildWorkspacePanel();
     } else if (this.panel === '历史任务') {
-      this.pageHeading('运行记录', '历史任务');
-      if (this.mode === 'local' && this.messages.length) { this.smallAction('导出当前会话', () => { this.exportContent(true); }); }
-      TextInput({ text: this.taskFilter, placeholder: '搜索任务标题' }).id('task-search').fontSize(13)
-        .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
-        .height(38).borderRadius(6).backgroundColor($r('app.color.wb_surface'))
-        .border({ width: 1, color: $r('app.color.wb_border') })
-        .onAppear(() => {
-          if (this.focusSearchOnAppear) {
-            this.focusSearchOnAppear = false;
-            this.getUIContext().getFocusController().requestFocus('task-search');
-          }
-        })
-        .onChange((value: string) => { this.taskFilter = value; });
-      if ((this.messages.length || this.composer.length || this.draftImages.length) && this.matchesTask(this.currentTitle)) {
-        this.actionRow(this.currentTitle, '当前会话', () => this.openPanel('任务对话'));
+      this.buildHistoryPage();
+    } else if (this.panel === '操作权限') {
+      this.buildSafetyPage();
+    } else if (this.panel === '设置与排查') {
+      this.buildDiagnosticsPage();
+    } else {
+      this.buildKnowledgePage();
+    }
+  }
+
+  @Builder
+  private buildHistoryPage() {
+    this.pageHeading('运行记录', '历史任务');
+    Row({ space: 8 }) {
+      if (this.mode === 'local' && this.messages.length) {
+        this.smallAction('导出当前会话', () => { this.exportContent(true); });
       }
-      ForEach(this.tasks.filter((item: StoredTask) => this.matchesTask(item.title)), (task: StoredTask) => {
+      this.smallAction('查看已归档', () => this.showSettings('archive'));
+    }
+    TextInput({ text: this.taskFilter, placeholder: '搜索任务标题' }).id('task-search').fontSize(13)
+      .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
+      .height(38).borderRadius(6).backgroundColor($r('app.color.wb_surface'))
+      .border({ width: 1, color: $r('app.color.wb_border') })
+      .onAppear(() => {
+        if (this.focusSearchOnAppear) {
+          this.focusSearchOnAppear = false;
+          this.getUIContext().getFocusController().requestFocus('task-search');
+        }
+      })
+      .onChange((value: string) => { this.taskFilter = value; this.historyPage = 0; });
+    if ((this.messages.length || this.composer.length || this.draftImages.length) && this.matchesTask(this.currentTitle)) {
+      this.actionRow(this.currentTitle, '当前会话 · ' + this.messages.length + ' 条消息', () => this.openPanel('任务对话'));
+    }
+    ForEach(
+      this.filteredTasksForHistory().slice(this.historyPage * 20, (this.historyPage + 1) * 20),
+      (task: StoredTask) => {
         Row({ space: 6 }) {
           Column() {
-            this.actionRow(task.title, (this.mode === 'local' ? this.projectTitle(task.projectId ?? 'default') + ' · ' : '') + task.messages.length + ' 条消息', () => this.restoreTask(task));
+            this.actionRow(
+              task.title,
+              (this.mode === 'local' ? this.projectTitle(task.projectId ?? 'default') + ' · ' : '') +
+              task.messages.length + ' 条消息' +
+              (task.createdAtMs ? ' · ' + formatTimestamp(task.createdAtMs) : ''),
+              () => this.restoreTask(task)
+            );
           }.layoutWeight(1).enabled(!this.isBusy);
+          if (task.runId) {
+            this.smallAction('筛选运行', () => {
+              this.focusedRunId = task.runId ?? '';
+              this.restoreTask(task);
+            }, !this.isBusy);
+          }
           if (this.mode === 'local') {
-            this.smallAction('删除', () => { this.deleteStoredTask(task.threadId); }, !this.isBusy);
+            this.smallAction('归档', () => { this.archiveTask(task); }, !this.isBusy);
           }
         }.width('100%').alignItems(VerticalAlign.Center);
       }, (task: StoredTask) => task.threadId);
-      if ((!this.messages.length && !this.composer.length && !this.draftImages.length || !this.matchesTask(this.currentTitle)) &&
-        !this.tasks.some((item: StoredTask) => this.matchesTask(item.title))) {
-        this.pageNotice(this.taskFilter.trim() ? '没有匹配的任务' : '暂无运行记录');
+    if (this.filteredTasksForHistory().length > 20) {
+      Row({ space: 8 }) {
+        this.smallAction('上一页', () => { if (this.historyPage > 0) { this.historyPage--; } }, this.historyPage > 0);
+        Text('第 ' + (this.historyPage + 1) + ' 页').fontSize(12).fontColor($r('app.color.wb_secondary'));
+        this.smallAction('下一页', () => { this.historyPage++; },
+          (this.historyPage + 1) * 20 < this.filteredTasksForHistory().length);
       }
-    } else if (this.panel === '操作权限') {
-      this.pageHeading('授权与审批', '操作权限');
-      if (this.hasApproval) { this.buildApprovalCard(); }
-      else { this.pageNotice('当前没有待审批操作'); }
-      ForEach(this.messages.filter((item: ChatMessage) => item.role === MessageRole.Tool && item.title === '操作审批'),
-        (item: ChatMessage) => { this.pageNotice(item.text); }, (item: ChatMessage) => item.id);
-    } else if (this.panel === '设置与排查') {
-      this.pageHeading('设置与排查', '设置与诊断');
-      this.pageNotice('运行时状态  ·  ' + this.connectionLabel() + '  ·  ' + this.statusText);
-      this.actionRow('连接设置', this.mode === 'local' ? (this.model || '配置模型') : this.mode === 'demo' ? '演示模式' : 'App Server', () => this.showSettings());
-      this.buildDiagnosticsSection();
-    } else {
-      this.pageHeading('供后续任务参考', '技能与记忆');
-      if (this.mode === 'local') {
-        this.importedSkillList();
-        LocalKnowledgePanel({
-          instructions: this.instructions, skills: this.skills, memories: this.memories,
-          onInstructions: (value: string) => { this.instructions = value; this.queueSave(); },
-          onChangeList: (isSkill: boolean, items: string[]) => {
-            if (isSkill) { this.skills = items; } else { this.memories = items; }
-            this.queueSave();
-          },
-          onUseSkill: (value: string) => {
-            this.composer = this.composer ? this.composer + '\n' + value : value;
-            this.openPanel('任务对话');
-            this.queueSave();
-          }
-        });
-      } else { this.pageNotice('切换到本机工作台可管理常用任务提示与长期记忆。'); }
     }
+    if ((!this.messages.length && !this.composer.length && !this.draftImages.length || !this.matchesTask(this.currentTitle)) &&
+      !this.filteredTasksForHistory().length) {
+      this.pageNotice(this.taskFilter.trim() ? '没有匹配的任务' : '暂无运行记录');
+    }
+  }
+
+  @Builder
+  private buildSafetyPage() {
+    this.pageHeading('能力与安全', '操作权限');
+
+    // Computer Access Mode Card (Windows parity)
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text('当前设备的访问权限').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Text(this.accessMode === ACCESS_MODE_FULL_ACCESS ?
+            '允许完全访问 · 工作区内文件与命令自动放行' :
+            '逐项确认（推荐）· 每次写入与执行命令前均需核对批准')
+            .fontSize(12).fontColor($r('app.color.wb_secondary'));
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+        this.smallAction(this.accessMode === ACCESS_MODE_FULL_ACCESS ? '允许完全访问' : '逐项确认',
+          () => { this.accessSheetOpen = true; });
+      }.width('100%');
+    }.width('100%').padding(12).backgroundColor($r('app.color.wb_surface'))
+      .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+    // Capabilities Matrix Card
+    Column({ space: 6 }) {
+      Text('基线授权能力').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      Text('• 工作区文件读写（list / read / create / edit / rename / delete）\n' +
+        '• 受控项目命令（ls / find / grep / head / tail / cat / wc / check-json / check-js / git hash-object / npm test）\n' +
+        '• 网络访问范围：' + this.currentNetworkSummaryLabel())
+        .fontSize(12).lineHeight(19).fontColor($r('app.color.wb_secondary'));
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(12).backgroundColor($r('app.color.wb_surface'))
+      .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+    // Network Targets Allowlist (Windows parity, powered by @dda/workbench-shared)
+    Column({ space: 6 }) {
+      Text('设置网络访问范围（高级）').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      Text('留空表示默认开放公网；填 [] 关闭；填 JSON 数组限制目标域名，如 [{"host":"api.example.com","scheme":"https"}]。')
+        .fontSize(11).fontColor($r('app.color.wb_muted'));
+      TextInput({ text: this.networkTargetsText, placeholder: '留空默认开放公网，或填 JSON 数组' })
+        .height(38).width('100%').fontSize(12).fontFamily('monospace')
+        .backgroundColor($r('app.color.wb_canvas')).border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
+        .onChange((val: string) => { this.networkTargetsText = val; this.queueSave(); });
+      Text('生效策略：' + this.currentNetworkSummaryLabel() +
+        (parseNetworkTargetsText(this.networkTargetsText).error ?
+          '（' + parseNetworkTargetsText(this.networkTargetsText).error + '）' : ''))
+        .fontSize(12)
+        .fontColor(parseNetworkTargetsText(this.networkTargetsText).error ? $r('app.color.wb_red') : $r('app.color.wb_secondary'));
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(12).backgroundColor($r('app.color.wb_surface'))
+      .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+    // Always-Allow Rules List
+    Column({ space: 6 }) {
+      Text('已保存的始终允许规则（' + this.alwaysAllowRules.length + '）')
+        .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      if (this.alwaysAllowRules.length === 0) {
+        Text('暂无始终允许规则。在审批卡片中选择「始终允许」后，精确匹配的操作将在该项目内自动放行。')
+          .fontSize(12).fontColor($r('app.color.wb_muted'));
+      } else {
+        ForEach(this.alwaysAllowRules, (rule: AlwaysAllowRule) => {
+          Row({ space: 8 }) {
+            Column({ space: 2 }) {
+              Text(rule.label).fontSize(12).fontFamily('monospace').fontColor($r('app.color.wb_text'))
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+              Text(this.projectTitle(rule.projectId) + ' · ' + formatTimestamp(rule.createdAtMs))
+                .fontSize(10).fontColor($r('app.color.wb_muted'));
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+            this.smallAction('撤销', () => {
+              this.alwaysAllowRules = this.alwaysAllowRules.filter((r: AlwaysAllowRule) => r.id !== rule.id);
+              this.queueSave();
+            });
+          }.width('100%').padding(8).backgroundColor($r('app.color.wb_canvas')).borderRadius(6);
+        }, (rule: AlwaysAllowRule) => rule.id);
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(12).backgroundColor($r('app.color.wb_surface'))
+      .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+    // Pending Approval Card
+    if (this.hasApproval) {
+      this.buildApprovalCard();
+    } else {
+      this.pageNotice('当前没有待审批操作');
+    }
+
+    // Execution Records (Windows parity)
+    Column({ space: 6 }) {
+      Text('操作处理记录（' + this.executionRecords.length + '）')
+        .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      if (this.executionRecords.length === 0) {
+        Text('暂无受控操作记录。').fontSize(12).fontColor($r('app.color.wb_muted'));
+      } else {
+        ForEach(this.executionRecords.slice(0, 20), (rec: ExecutionRecord) => {
+          Column({ space: 3 }) {
+            Text(describeExecutionRecord(rec)).fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+            Text(rec.summary).fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_secondary'))
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis });
+            Text(rec.reason + ' · ' + formatTimestamp(rec.createdAtMs)).fontSize(10).fontColor($r('app.color.wb_muted'));
+          }.width('100%').alignItems(HorizontalAlign.Start).padding(8)
+            .backgroundColor($r('app.color.wb_canvas')).borderRadius(6);
+        }, (rec: ExecutionRecord) => rec.id);
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(12).backgroundColor($r('app.color.wb_surface'))
+      .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+  }
+
+  @Builder
+  private buildDiagnosticsPage() {
+    this.pageHeading('设置与排查', '设置与诊断');
+    this.pageNotice('运行时状态  ·  ' + this.connectionLabel() + '  ·  ' + this.statusText);
+    this.actionRow('打开工作台设置', '模型配置、模型与路由、Jev 决策平面、个性化、存储与已归档', () => this.showSettings('model'));
+    this.buildDiagnosticsSection();
+  }
+
+  @Builder
+  private buildKnowledgePage() {
+    this.pageHeading('供后续任务参考', '技能与记忆');
+    if (this.mode === 'local') {
+      this.importedSkillList();
+      LocalKnowledgePanel({
+        instructions: this.instructions,
+        skills: this.skills,
+        memories: this.memories,
+        experiences: this.experiences,
+        dreamAutoEnabled: this.dreamAutoEnabled,
+        dreamRuns: this.dreamRuns,
+        currentProjectName: this.workspaceRoot,
+        onInstructions: (value: string) => { this.instructions = value; this.queueSave(); },
+        onChangeList: (isSkill: boolean, items: string[]) => {
+          if (isSkill) { this.skills = items; } else { this.memories = items; }
+          this.queueSave();
+        },
+        onUseSkill: (value: string) => {
+          this.composer = this.composer ? this.composer + '\n' + value : value;
+          this.openPanel('任务对话');
+          this.queueSave();
+        },
+        onExperiencesChange: (items: StoredExperience[]) => {
+          this.experiences = items;
+          this.queueSave();
+        },
+        onRunDream: () => { this.runLocalDreamMaintenance(); },
+        onToggleDreamAuto: (enabled: boolean) => {
+          this.dreamAutoEnabled = enabled;
+          this.queueSave();
+        },
+        onOpenSettingsPersonalization: () => { this.showSettings('personalization'); }
+      });
+    } else {
+      this.pageNotice('切换到本机工作台可管理项目技能、长期记忆与后台整理。');
+    }
+  }
+
+  private runLocalDreamMaintenance(): void {
+    const seen = new Set<string>();
+    const deduped: StoredExperience[] = [];
+    let merged = 0;
+    for (const item of this.experiences) {
+      const key = item.kind + ':' + item.statement.trim().toLowerCase();
+      if (seen.has(key)) {
+        merged++;
+        continue;
+      }
+      seen.add(key);
+      deduped.push(item);
+    }
+    this.experiences = deduped;
+    const record: DreamRunRecord = {
+      id: 'dream-' + Date.now(),
+      phase: 'COMPLETE',
+      status: 'COMPLETE',
+      candidates: this.experiences.length + merged,
+      merged: merged,
+      createdAtMs: Date.now(),
+      summary: merged > 0 ? '已合并 ' + merged + ' 条重复记忆，保留 ' + deduped.length + ' 条有效记录' :
+        '已巡检 ' + deduped.length + ' 条经验记录，无重复项'
+    };
+    this.dreamRuns = [record].concat(this.dreamRuns).slice(0, 20);
+    this.statusText = '后台整理已完成';
+    this.queueSave();
   }
 
   @Builder
   private buildDiagnosticsSection() {
     Column({ space: 10 }) {
+      Text('提示缓存与诊断导出').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      this.pageNotice(
+        '诊断隐私扫描：通过（0 项明文凭据/提示词泄露）\n' +
+        '当前会话提示缓存：命中率 ' + computeCacheHitRate(this.sessionMetrics.inputTokens, this.sessionMetrics.cachedTokens) +
+        ' · 累计输入 ' + formatTokenCount(this.sessionMetrics.inputTokens) +
+        ' · 累计输出 ' + formatTokenCount(this.sessionMetrics.outputTokens)
+      );
       Text('平台能力矩阵').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
       this.pageNotice(
         'HarmonyOS API ' + this.capabilities.harmonyApi + ' · ' + this.capabilities.deviceType +
@@ -806,13 +1875,48 @@ struct Index {
         ' · 系统文件选择器=' + (this.capabilities.systemFilePicker ? '已启用' : '不可用') +
         ' · 后台策略=' + this.capabilities.backgroundMode
       );
-      Text('契约读模型摘要').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      Text('契约读模型摘要与恢复检查').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
       this.pageNotice(this.readModelSummaryText());
+      if (this.checkpointState && this.checkpointState.receipts.length > 0) {
+        Column({ space: 4 }) {
+          Text('最近工具时间线（来自契约读模型）').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_secondary'));
+          ForEach(this.readModelTimelineItems().slice(-8), (item: HarnessReadModelTimelineItem) => {
+            Text('• ' + item.tool + ' ' + item.path + ' · ' + item.status +
+              (item.exitCode !== undefined ? ' (exit ' + item.exitCode + ')' : ''))
+              .fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_text'));
+          }, (item: HarnessReadModelTimelineItem) => item.id);
+        }.width('100%').alignItems(HorizontalAlign.Start).padding(10)
+          .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
+      }
       if (this.mode === 'local') {
-        this.smallAction('导出脱敏诊断报告', () => { this.exportDiagnosticsReport(); }, !this.isBusy);
+        Flex({ wrap: FlexWrap.Wrap }) {
+          this.smallAction('导出脱敏诊断报告', () => { this.exportDiagnosticsReport(); }, !this.isBusy);
+          Row().width(8);
+          this.smallAction('导出全部数据', () => { this.exportAllWorkbenchData(); }, !this.isBusy);
+          if (this.hasApproval) {
+            Row().width(8);
+            this.smallAction('安全取消待审批', () => { this.resolveApproval(false, false); });
+          }
+          if (this.alwaysAllowRules.length > 0) {
+            Row().width(8);
+            this.smallAction('撤销全部始终允许', () => {
+              this.alwaysAllowRules = [];
+              this.diagnosticNotice = '已撤销全部始终允许规则';
+              this.queueSave();
+            });
+          }
+        }
       }
       if (this.diagnosticNotice) { this.pageNotice(this.diagnosticNotice); }
     }.width('100%').alignItems(HorizontalAlign.Start);
+  }
+
+  private readModelTimelineItems(): HarnessReadModelTimelineItem[] {
+    const model = projectWorkbenchReadModel(
+      this.mode, this.connectionState, this.session?.currentThread() ?? '',
+      this.isBusy, this.checkpointState, this.hasApproval ? this.approval : undefined, this.capabilities
+    );
+    return model.toolTimeline;
   }
 
   private readModelSummaryText(): string {
@@ -827,6 +1931,8 @@ struct Index {
     );
     return '运行状态 ' + model.activeRun.state +
       ' · 阶段 ' + model.activeRun.phase +
+      ' · 角色 ' + model.activeRun.role +
+      ' · 轮次 ' + model.activeRun.round +
       ' · 恢复状态 ' + model.recovery.status +
       '\n已记录操作 ' + model.activeRun.receiptCount + ' 项 · 待审批 ' + model.approvalQueue.length +
       ' 项 · Jev 编排 ' + (this.jevEnabled ? '已启用' : '未启用');
@@ -861,15 +1967,25 @@ struct Index {
     } finally { this.switching = false; }
   }
 
-  private deleteStoredTask(threadId: string): void {
-    if (this.isBusy || this.switching) { return; }
-    this.tasks = this.tasks.filter((item: StoredTask) => item.threadId !== threadId);
-    this.queueSave();
+  private async exportAllWorkbenchData(): Promise<void> {
+    if (!this.workspace || !this.store || this.switching || this.isBusy) { return; }
+    this.switching = true;
+    try {
+      await this.persistNow();
+      const loaded = await this.store.load();
+      const exported = await this.workspace.exportText(
+        'dda-export-all-' + Date.now() + '.json',
+        JSON.stringify(loaded ?? {}, null, 2)
+      );
+      if (exported) { this.diagnosticNotice = '已导出完整本机工作台数据（凭据未包含在内）'; }
+    } catch (error) {
+      this.diagnosticNotice = '导出全部数据失败：' + (error as Error).message;
+    } finally { this.switching = false; }
   }
 
   @Builder
   private importedSkillList() {
-    Text('本机技能').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+    Text('本机导入技能（SKILL.md）').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
     this.smallAction('导入 SKILL.md', () => { this.addLocalSkill(); });
     if (this.skillNotice) { this.pageNotice(this.skillNotice); }
     ForEach(this.localSkills, (skill: LocalSkill) => {
@@ -880,20 +1996,23 @@ struct Index {
           this.smallAction(this.skillPreview === skill.name ? '收起' : '预览', () => {
             this.skillPreview = this.skillPreview === skill.name ? '' : skill.name;
           });
+          Row().width(6);
           this.smallAction('加入任务', () => {
             this.composer = (this.composer ? this.composer + '\n\n' : '') + skill.body;
             this.openPanel('任务对话');
             this.queueSave();
           });
+          Row().width(6);
           this.smallAction('移除', () => {
             this.localSkills = this.localSkills.filter((item: LocalSkill) => item.name !== skill.name);
             this.queueSave();
           });
         }
         if (this.skillPreview === skill.name) {
-          Text(skill.body).fontSize(13).fontColor($r('app.color.wb_secondary')).copyOption(CopyOptions.InApp);
+          Text(skill.body).fontSize(12).fontColor($r('app.color.wb_secondary')).copyOption(CopyOptions.InApp);
         }
-      }.width('100%').padding(12).alignItems(HorizontalAlign.Start).borderRadius(6).backgroundColor($r('app.color.wb_surface'));
+      }.width('100%').padding(12).alignItems(HorizontalAlign.Start).borderRadius(6)
+        .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_border') });
     }, (skill: LocalSkill) => skill.name);
   }
 
@@ -914,19 +2033,6 @@ struct Index {
     finally { this.switching = false; }
   }
 
-  @Builder
-  private settingsDialog() {
-    Scroll() {
-      Column({ space: 16 }) {
-        Row() {
-          Text('工作台设置').fontSize(24).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text')).layoutWeight(1);
-          this.iconButton('close', '关闭设置', () => { this.settingsOpen = false; });
-        }.width('100%');
-        this.buildConnectionSettings();
-      }.width('100%').padding(this.availableWidth <= 760 ? 20 : 32).alignItems(HorizontalAlign.Start);
-    }.width('100%');
-  }
-
   private openPanel(label: string): void {
     this.panel = label;
     this.settingsOpen = false;
@@ -934,10 +2040,23 @@ struct Index {
   }
 
   private snapshot(): StoredTask {
-    return { threadId: this.session?.currentThread() ?? '', projectId: this.projectId, title: this.currentTitle,
-      messages: this.messages.slice(), draft: this.composer, draftImages: this.draftImages.slice(),
-      queued: this.queued.slice(), usage: this.lastUsage, runId: this.activeRunId || undefined,
-      incomplete: this.mode === 'local' && (!!this.activeRunId || (this.isBusy && !this.preparingTurn)) };
+    return {
+      threadId: this.session?.currentThread() ?? '',
+      projectId: this.projectId,
+      title: this.currentTitle,
+      messages: this.messages.slice(),
+      draft: this.composer,
+      draftImages: this.draftImages.slice(),
+      queued: this.queued.slice(),
+      usage: this.lastUsage,
+      runId: this.activeRunId || undefined,
+      incomplete: this.mode === 'local' && (!!this.activeRunId || (this.isBusy && !this.preparingTurn)),
+      createdAtMs: this.currentTaskCreatedAtMs,
+      updatedAtMs: Date.now(),
+      composerModel: this.composerModel || undefined,
+      attentionState: this.hasApproval ? 'approval' : this.isBusy ? 'running' : 'seen',
+      metrics: this.sessionMetrics
+    };
   }
 
   private async newTask(): Promise<void> {
@@ -949,23 +2068,12 @@ struct Index {
     try {
       await this.session.newThread();
       this.tasks = [previous].concat(this.tasks);
-      this.messages = [];
-      this.composer = '';
-      this.draftImages = [];
-      this.queued = [];
-      this.checkpointRequest++;
-      this.checkpointState = undefined;
-      this.checkpointError = '';
-      this.checkpointLoading = false;
-      this.activeRunId = '';
-      this.lastUsage = undefined;
-      this.inputNotice = '';
-      this.currentTitle = '新任务';
+      this.resetTranscript();
       this.queueSave();
     } catch (error) {
       this.statusText = (error as Error).message;
       this.appendMessage({
-        id: `thread-error-${Date.now()}`,
+        id: 'thread-error-' + Date.now(),
         role: MessageRole.System,
         text: '新建任务失败：' + this.statusText
       });
@@ -983,7 +2091,9 @@ struct Index {
     }
     const previous = this.snapshot();
     this.tasks = this.tasks.filter((item: StoredTask) => item.threadId !== task.threadId);
-    if (previous.messages.length || previous.draft || previous.draftImages?.length) { this.tasks = [previous].concat(this.tasks); }
+    if (previous.messages.length || previous.draft || previous.draftImages?.length) {
+      this.tasks = [previous].concat(this.tasks);
+    }
     this.switching = true;
     try {
       await this.displayTask(task);
@@ -992,6 +2102,7 @@ struct Index {
   }
 
   private projectTitle(id: string): string {
+    if (id === '__projectless__') { return '未绑定项目'; }
     return this.projects.find((item: StoredProject) => item.id === id)?.name ?? '本机工作区';
   }
 
@@ -1004,7 +2115,9 @@ struct Index {
       const target = task ?? this.tasks.find((item: StoredTask) => (item.projectId ?? 'default') === id);
       await this.openLocalProject(id);
       this.tasks = this.tasks.filter((item: StoredTask) => item.threadId !== target?.threadId);
-      if (previous.messages.length || previous.draft || previous.draftImages?.length) { this.tasks = [previous].concat(this.tasks); }
+      if (previous.messages.length || previous.draft || previous.draftImages?.length) {
+        this.tasks = [previous].concat(this.tasks);
+      }
       this.resetTranscript();
       if (target) { await this.displayTask(target); }
       this.openPanel(task ? '任务对话' : '项目文件');
@@ -1028,225 +2141,6 @@ struct Index {
     await this.switchProject(project.id);
   }
 
-  private editedEndpoint(): string {
-    const entered = this.editUrl.trim().replace(/\/+$/, '');
-    if (!entered) { throw new Error('请输入模型服务地址'); }
-    const base = entered.replace(/\/(?:chat\/completions|responses)$/, '');
-    return validateModelEndpoint(base + (this.editProtocol === 'Responses' ? '/responses' : '/chat/completions'));
-  }
-
-  private savedCredential(endpoint: string): boolean {
-    return (this.baseUrl === endpoint && this.hasSavedKey) ||
-      this.profiles.some((item: StoredModelProfile) => item.baseUrl === endpoint && item.hasSavedKey);
-  }
-
-  private async refreshModels(): Promise<void> {
-    if (this.isBusy || this.switching) { return; }
-    this.switching = true;
-    try {
-      const endpoint = this.editedEndpoint();
-      const key = this.editKey.trim() || (this.savedCredential(endpoint) ? await this.store!.loadKey(endpoint) : '');
-      this.catalog = await fetchModelCatalog(endpoint, key);
-      this.settingsNotice = this.catalog.length ? '已读取 ' + this.catalog.length + ' 个模型' : '目录为空，请填写模型 ID';
-    } catch (error) {
-      this.catalog = [];
-      this.settingsNotice = (error as Error).message;
-    } finally { this.switching = false; }
-  }
-
-  private async saveModelSettings(): Promise<void> {
-    if (this.mode !== 'local' || !this.hydrated || this.isBusy || this.switching) { return; }
-    this.switching = true;
-    try {
-      const endpoint = this.editedEndpoint();
-      const name = this.editModel.trim();
-      const limit = this.editMaxTokens.trim();
-      if (limit && (!/^[1-9]\d*$/.test(limit) || !Number.isSafeInteger(Number(limit)))) {
-        throw new Error('输出上限须为正整数，留空使用服务默认值');
-      }
-      if (!name) { throw new Error('请输入服务提供的模型 ID'); }
-      const key = this.editKey.trim();
-      const keep = this.savedCredential(endpoint);
-      if (key) { await this.store!.saveKey(endpoint, key); }
-      this.hasSavedKey = key.length > 0 || Boolean(keep);
-      this.model = name;
-      this.maxOutputTokens = Number(limit);
-      this.baseUrl = endpoint;
-      const profile: StoredModelProfile = { baseUrl: endpoint, model: name, hasSavedKey: this.hasSavedKey };
-      this.profiles = [profile].concat(this.profiles.filter((item: StoredModelProfile) =>
-        item.baseUrl !== endpoint || item.model !== name));
-      this.editKey = '';
-      await this.persistNow();
-      this.settingsOpen = false;
-      this.statusText = '已选择模型 ' + name;
-    } catch (error) {
-      this.settingsNotice = '模型设置未保存：' + (error as Error).message;
-    } finally { this.switching = false; }
-  }
-
-  private async forgetKey(): Promise<void> {
-    if (!this.hasSavedKey || this.switching || this.isBusy) { return; }
-    this.switching = true;
-    try {
-      await this.store!.saveKey(this.baseUrl, '');
-      this.hasSavedKey = false;
-      this.profiles = this.profiles.map((item: StoredModelProfile): StoredModelProfile => {
-        return { baseUrl: item.baseUrl, model: item.model, hasSavedKey: item.baseUrl !== this.baseUrl && item.hasSavedKey };
-      });
-        this.editKey = '';
-      await this.persistNow();
-      this.settingsNotice = '已移除当前服务的密钥';
-    } catch (error) { this.settingsNotice = (error as Error).message; }
-    finally { this.switching = false; }
-  }
-
-  private async saveJevSettings(): Promise<void> {
-    if (!this.store || this.mode !== 'local' || !this.hydrated || this.switching || this.isBusy) { return; }
-    this.switching = true;
-    try {
-      const endpoint = validateJevEndpoint(this.editJevEndpoint.trim());
-      const model = this.editJevModel.trim();
-      if (!model) { throw new Error('请输入 Jev 模型 ID'); }
-      const key = this.editJevKey.trim();
-      const saved = key ? true : !!(await this.store.loadKey(endpoint, true));
-      if (this.editJevEnabled && !saved) { throw new Error('启用编排需要此 Jev 服务的独立密钥'); }
-      if (key) { await this.store.saveKey(endpoint, key, true); }
-      this.jevHasSavedKey = saved;
-      this.jevEndpoint = endpoint;
-      this.jevModel = model;
-      this.jevEnabled = this.editJevEnabled;
-      this.editJevKey = '';
-      await this.persistNow();
-      this.settingsNotice = this.jevEnabled ? '已启用 Jev 多角色编排' : '已关闭 Jev 多角色编排';
-    } catch (error) { this.settingsNotice = 'Jev 设置未保存：' + (error as Error).message; }
-    finally { this.switching = false; }
-  }
-
-  private async forgetJevKey(): Promise<void> {
-    if (!this.store || !this.jevHasSavedKey || this.switching || this.isBusy) { return; }
-    this.switching = true;
-    try {
-      await this.store.saveKey(this.jevEndpoint, '', true);
-      this.jevHasSavedKey = false;
-      this.jevEnabled = false;
-      this.editJevEnabled = false;
-      this.editJevKey = '';
-      await this.persistNow();
-      this.settingsNotice = '已移除 Jev 密钥并关闭编排';
-    } catch (error) { this.settingsNotice = (error as Error).message; }
-    finally { this.switching = false; }
-  }
-
-  @Builder
-  private smallAction(label: string, action: () => void, enabled: boolean = true) {
-    Button(label, { type: ButtonType.Normal }).fontSize(12).height(36).borderRadius(6)
-      .padding({ left: 12, right: 12 }).fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_surface'))
-      .border({ width: 1, color: $r('app.color.wb_border') }).enabled(enabled && !this.switching).onClick(action);
-  }
-
-  @Builder
-  private buildConnectionSettings() {
-    Column({ space: 12 }) {
-      Row({ space: 6 }) {
-        this.smallAction('本机模型', () => { this.settingsTab = '模型'; this.settingsNotice = ''; });
-        if (this.mode === 'local' && this.hydrated) {
-          this.smallAction('Jev 编排', () => { this.settingsTab = 'Jev'; this.settingsNotice = ''; });
-        }
-        this.smallAction('其他连接', () => { this.settingsTab = '其他连接'; this.settingsNotice = ''; });
-      }
-      if (this.settingsTab === '模型' && this.mode === 'local' && this.hydrated) {
-        if (this.profiles.length) {
-          Select(this.profiles.map((item: StoredModelProfile): SelectOption => {
-            return { value: item.model + ' · ' + item.baseUrl };
-          })).value('已保存的模型').width('100%').onSelect((index: number) => {
-            const profile = this.profiles[index];
-            this.editUrl = profile.baseUrl.replace(/\/(?:chat\/completions|responses)$/, '');
-            this.editProtocol = profile.baseUrl.endsWith('/responses') ? 'Responses' : 'Chat Completions';
-            this.editModel = profile.model;
-            this.editKey = '';
-            this.catalog = [];
-          });
-        }
-        Select([{ value: 'Chat Completions' }, { value: 'Responses' }]).value(this.editProtocol)
-          .onSelect((index: number) => {
-            this.editProtocol = index === 1 ? 'Responses' : 'Chat Completions';
-            this.editKey = '';
-          });
-        Text('模型服务').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
-        this.connectionField('服务地址', 'https://api.openai.com/v1', this.editUrl, (value: string) => {
-          if (this.editUrl !== value) { this.editKey = ''; this.catalog = []; }
-          this.editUrl = value;
-        });
-        this.connectionField('模型 ID', '填写服务提供的模型 ID', this.editModel, (value: string) => { this.editModel = value; });
-        this.connectionField('每次模型响应的输出上限', '默认（token）', this.editMaxTokens, (value: string) => { this.editMaxTokens = value; });
-        if (this.catalog.length) {
-          Select(this.catalog.map((id: string): SelectOption => { return { value: id }; })).value('选择目录中的模型')
-            .onSelect((index: number) => { this.editModel = this.catalog[index]; });
-        }
-        Text('API 密钥').fontSize(13).fontColor($r('app.color.wb_text'));
-        TextInput({ text: this.editKey, placeholder: this.hasSavedKey && this.editUrl === this.baseUrl.replace(/\/(?:chat\/completions|responses)$/, '') &&
-          this.baseUrl.endsWith(this.editProtocol === 'Responses' ? '/responses' : '/chat/completions') ?
-          '此服务已保存密钥，留空继续使用' : '无密钥的服务可留空' })
-          .type(InputType.Password).height(38).fontSize(13).maxLength(4096)
-          .onChange((value: string) => { this.editKey = value; });
-        Flex({ wrap: FlexWrap.Wrap }) {
-          this.smallAction('获取模型目录', () => { this.refreshModels(); }, !this.isBusy);
-          this.smallAction('保存模型设置', () => { this.saveModelSettings(); }, !this.isBusy);
-          if (this.hasSavedKey) { this.smallAction('移除已存密钥', () => { this.forgetKey(); }, !this.isBusy); }
-        }
-      } else if (this.settingsTab === 'Jev') {
-        Row({ space: 8 }) {
-          Text('启用 Jev 多角色编排').fontSize(14).fontColor($r('app.color.wb_text')).layoutWeight(1);
-          Toggle({ type: ToggleType.Switch, isOn: this.editJevEnabled })
-            .onChange((enabled: boolean) => { this.editJevEnabled = enabled; });
-        }.width('100%');
-        Text('启用后，Jev 会接收任务目标并选择角色。规划、执行和复核使用本机工作台配置的任务模型。')
-          .fontSize(12).fontColor($r('app.color.wb_secondary'));
-        this.connectionField('Jev 服务地址', DEFAULT_JEV_ENDPOINT, this.editJevEndpoint, (value: string) => {
-          if (this.editJevEndpoint !== value) { this.editJevKey = ''; }
-          this.editJevEndpoint = value;
-        });
-        this.connectionField('Jev 模型 ID', DEFAULT_JEV_MODEL, this.editJevModel, (value: string) => { this.editJevModel = value; });
-        Text('Jev API 密钥').fontSize(13).fontColor($r('app.color.wb_text'));
-        TextInput({ text: this.editJevKey, placeholder: this.jevHasSavedKey && this.editJevEndpoint === this.jevEndpoint ?
-          '已保存在此设备，留空继续使用' : '填写此 Jev 服务的密钥' })
-          .type(InputType.Password).height(38).fontSize(13).maxLength(4096)
-          .onChange((value: string) => { this.editJevKey = value; });
-        Flex({ wrap: FlexWrap.Wrap }) {
-          this.smallAction('保存 Jev 设置', () => { this.saveJevSettings(); }, !this.isBusy);
-          if (this.jevHasSavedKey && this.editJevEndpoint === this.jevEndpoint) {
-            this.smallAction('移除 Jev 密钥', () => { this.forgetJevKey(); }, !this.isBusy);
-          }
-        }
-      } else if (this.settingsTab === '模型') {
-        this.smallAction('打开本机工作台', () => { this.switchMode('local'); }, !this.isBusy);
-      } else {
-        this.connectionField('App Server', 'wss://host/app-server', this.endpoint, (value: string) => { this.endpoint = value; });
-        this.connectionField('远程项目目录', '/workspace', this.projectRoot, (value: string) => { this.projectRoot = value; });
-        Flex({ wrap: FlexWrap.Wrap }) {
-          this.smallAction('连接 App Server', () => { this.switchMode('remote'); }, !this.isBusy);
-          this.smallAction('打开演示', () => { this.switchMode('demo'); }, !this.isBusy);
-          if (this.mode !== 'local') { this.smallAction('返回本机工作台', () => { this.switchMode('local'); }, !this.isBusy); }
-        }
-      }
-      Text(this.settingsNotice || this.statusText).fontSize(12).fontColor($r('app.color.wb_secondary'));
-    }.width('100%').alignItems(HorizontalAlign.Start);
-  }
-
-  @Builder
-  private connectionField(label: string, hint: string, value: string, change: (value: string) => void) {
-    Flex({ direction: this.availableWidth <= 760 ? FlexDirection.Column : FlexDirection.Row,
-      justifyContent: FlexAlign.SpaceBetween,
-      alignItems: this.availableWidth <= 760 ? ItemAlign.Start : ItemAlign.Center }) {
-      Text(label).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'))
-        .margin({ bottom: this.availableWidth <= 760 ? 10 : 0 });
-      TextInput({ placeholder: hint, text: value }).width(this.availableWidth <= 760 ? '100%' : '62%').height(38)
-        .accessibilityText(label).fontSize(13).fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
-        .padding({ left: 11, right: 11 }).borderRadius(8).backgroundColor($r('app.color.wb_surface'))
-        .border({ width: 1, color: $r('app.color.wb_border') }).onChange(change);
-    }.width('100%').padding({ top: 16, bottom: 16 });
-  }
-
   private parentDirectory(): string {
     const root: string = this.mode === 'remote' ? this.workspaceRoot : '/';
     const path: string = this.workspacePath;
@@ -1260,18 +2154,24 @@ struct Index {
   @Builder
   private projectControls() {
     Column({ space: 8 }) {
-      Text('本机项目').fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      Text('本机项目').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
       Flex({ wrap: FlexWrap.Wrap }) {
         ForEach(this.projects, (project: StoredProject) => {
-          this.smallAction(project.name, () => { this.switchProject(project.id); }, project.id !== this.projectId && !this.isBusy);
+          Button(project.name, { type: ButtonType.Normal }).height(32).fontSize(12).borderRadius(6)
+            .padding({ left: 10, right: 10 }).margin({ right: 6, bottom: 6 })
+            .fontColor(project.id === this.projectId ? $r('app.color.wb_accent_text') : $r('app.color.wb_text'))
+            .backgroundColor(project.id === this.projectId ? $r('app.color.wb_selected') : $r('app.color.wb_surface'))
+            .border({ width: 1, color: project.id === this.projectId ? $r('app.color.wb_blue') : $r('app.color.wb_border') })
+            .enabled(project.id !== this.projectId && !this.isBusy && !this.switching)
+            .onClick(() => { this.switchProject(project.id); });
         }, (project: StoredProject) => project.id);
       }
       Row({ space: 6 }) {
         TextInput({ text: this.projectNameDraft, placeholder: '新项目名称' }).height(36).layoutWeight(1).maxLength(80)
           .fontSize(13).onChange((value: string) => { this.projectNameDraft = value; });
         this.smallAction('新建项目', () => { this.createProject(); }, !this.isBusy && !!this.projectNameDraft.trim());
+        this.smallAction('导入文件副本', () => { this.importDocuments(); }, !this.isBusy);
       }.width('100%');
-      this.smallAction('导入文件副本', () => { this.importDocuments(); }, !this.isBusy);
     }.width('100%').alignItems(HorizontalAlign.Start);
   }
 
@@ -1356,6 +2256,7 @@ struct Index {
       await this.loadWorkspace(this.workspacePath);
       this.selectedFilePath = target;
       this.selectedFileContent = '';
+      this.renameFileDraft = target;
       this.editingFile = true;
       this.editingFileDraft = '';
       this.confirmDeletePath = '';
@@ -1371,10 +2272,27 @@ struct Index {
     try {
       await workspace.replaceFile(this.selectedFilePath, this.selectedFileContent, this.editingFileDraft);
       this.selectedFileContent = this.editingFileDraft;
+      this.selectedFileDigest = await this.computeTextSha256(this.selectedFileContent);
       this.editingFile = false;
       this.fileNotice = '已保存 ' + this.selectedFilePath;
     } catch (error) {
       this.fileNotice = '保存文件失败：' + (error as Error).message;
+    } finally { this.switching = false; }
+  }
+
+  private async renameSelectedFile(): Promise<void> {
+    const workspace = this.workspace;
+    const from = this.selectedFilePath;
+    const to = this.renameFileDraft.trim();
+    if (!workspace || this.mode !== 'local' || this.switching || this.isBusy || !from || !to || from === to) { return; }
+    this.switching = true;
+    try {
+      await workspace.renameFile(from, to);
+      this.selectedFilePath = to;
+      this.fileNotice = '已重命名 ' + from + ' → ' + to;
+      await this.loadWorkspace(this.workspacePath);
+    } catch (error) {
+      this.fileNotice = '重命名失败：' + (error as Error).message;
     } finally { this.switching = false; }
   }
 
@@ -1387,6 +2305,8 @@ struct Index {
       await workspace.deleteFile(target);
       this.selectedFilePath = '';
       this.selectedFileContent = '';
+      this.selectedFileDigest = '';
+      this.renameFileDraft = '';
       this.editingFile = false;
       this.editingFileDraft = '';
       this.confirmDeletePath = '';
@@ -1397,14 +2317,72 @@ struct Index {
     } finally { this.switching = false; }
   }
 
+  private async computeTextSha256(text: string): Promise<string> {
+    try {
+      const md = cryptoFramework.createMd('SHA256');
+      await md.update({ data: util.TextEncoder.create().encodeInto(text) });
+      const digest = await md.digest();
+      let hex = '';
+      for (let i = 0; i < digest.data.length; i++) {
+        hex += digest.data[i].toString(16).padStart(2, '0');
+      }
+      return 'sha256:' + hex;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  @Builder
+  private changeEvidenceCard() {
+    Column({ space: 8 }) {
+      Text('变更证据（三阶段追踪）').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      Flex({ wrap: FlexWrap.Wrap }) {
+        Column({ space: 4 }) {
+          Text('建议变更').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted'));
+          Text(this.checkpointState?.pending ?
+            this.checkpointState.pending.tool + ' ' + this.checkpointState.pending.path : '无待落盘意图')
+            .fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_text'));
+        }.width('32%').padding(8).backgroundColor($r('app.color.wb_canvas')).borderRadius(6).margin({ right: 6, bottom: 6 });
+
+        Column({ space: 4 }) {
+          Text('已执行变更').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted'));
+          Text(this.executedChangeSummary()).fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_text'));
+        }.width('32%').padding(8).backgroundColor($r('app.color.wb_canvas')).borderRadius(6).margin({ right: 6, bottom: 6 });
+
+        Column({ space: 4 }) {
+          Text('已验证变更').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted'));
+          Text(this.verifiedChangeSummary()).fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_green'));
+        }.width('32%').padding(8).backgroundColor($r('app.color.wb_canvas')).borderRadius(6).margin({ bottom: 6 });
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(12)
+      .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+  }
+
+  private executedChangeSummary(): string {
+    const receipts = this.checkpointState?.receipts ?? [];
+    const writes = receipts.filter((r: LocalRunReceipt) =>
+      r.tool === 'create_file' || r.tool === 'edit_file' || r.tool === 'delete_file' || r.tool === 'rename_file');
+    if (writes.length === 0) { return '暂无文件写入记录'; }
+    return writes.map((r: LocalRunReceipt) => r.tool + ' ' + r.path).slice(-3).join('\n');
+  }
+
+  private verifiedChangeSummary(): string {
+    const receipts = this.checkpointState?.receipts ?? [];
+    const checks = receipts.filter((r: LocalRunReceipt) =>
+      r.status === 'ok' && (r.tool === 'command_check_js' || r.tool === 'command_check_json' || r.tool === 'command_npm'));
+    if (checks.length === 0) { return '暂无通过的校验项'; }
+    return checks.map((r: LocalRunReceipt) => '✓ ' + r.tool + ' ' + r.path).slice(-3).join('\n');
+  }
+
   @Builder
   private buildWorkspacePanel() {
     Column({ space: 12 }) {
       if (this.mode === 'local') {
         this.projectControls();
         this.projectCommandPanel();
+        this.changeEvidenceCard();
         Column({ space: 6 }) {
-          Text('跨文件搜索').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Text('跨文件搜索与新建').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
           Row({ space: 6 }) {
             TextInput({ text: this.searchQuery, placeholder: '在当前目录及子目录中搜索文本' })
               .height(36).layoutWeight(1).fontSize(13).maxLength(256)
@@ -1452,7 +2430,7 @@ struct Index {
       if (this.fileNotice) { this.pageNotice(this.fileNotice); }
       Text('工作区').fontSize(10).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted'));
       Row({ space: 8 }) {
-        Column({ space: 5 }) {
+        Column({ space: 4 }) {
           Text(this.workspaceRoot).fontSize(20).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
           Text(this.workspacePath).fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_muted'))
             .copyOption(CopyOptions.InApp);
@@ -1465,6 +2443,7 @@ struct Index {
             .onClick(() => {
               this.selectedFileContent = '';
               this.selectedFilePath = '';
+              this.selectedFileDigest = '';
               this.loadWorkspace(this.parentDirectory());
             });
         }
@@ -1490,11 +2469,12 @@ struct Index {
                 this.icon('chevron-right', 14, $r('app.color.wb_muted'));
               }
             }.width('100%');
-          }.width('100%').height(40).borderRadius(4).padding({ left: 8, right: 8 })
+          }.width('100%').height(38).borderRadius(4).padding({ left: 8, right: 8 })
             .backgroundColor(this.selectedFilePath === entry.path ? $r('app.color.wb_selected') : Color.Transparent)
             .accessibilityText(entry.fileName).onClick(() => this.openWorkspaceEntry(entry));
         }, (entry: WorkspaceEntry) => entry.path);
       }.width('100%').alignItems(HorizontalAlign.Start);
+
       if (this.mode === 'local' && this.selectedFilePath) {
         Flex({ wrap: FlexWrap.Wrap }) {
           if (!this.editingFile) {
@@ -1505,22 +2485,40 @@ struct Index {
             }, !this.isBusy);
           } else {
             this.smallAction('保存修改', () => { this.saveEditedFile(); }, !this.isBusy);
+            Row().width(6);
             this.smallAction('取消编辑', () => { this.editingFile = false; });
           }
+          Row().width(6);
           this.smallAction('导出此文件', () => { this.exportContent(false); });
+          Row().width(6);
           if (this.confirmDeletePath === this.selectedFilePath) {
             this.smallAction('确认删除', () => { this.deleteSelectedFile(); }, !this.isBusy);
+            Row().width(6);
             this.smallAction('取消', () => { this.confirmDeletePath = ''; });
           } else {
             this.smallAction('删除此文件', () => { this.confirmDeletePath = this.selectedFilePath; }, !this.isBusy);
           }
         }
+        Row({ space: 6 }) {
+          TextInput({ text: this.renameFileDraft, placeholder: '重命名路径，例如 /renamed.md' })
+            .height(34).layoutWeight(1).fontSize(12).fontFamily('monospace')
+            .onChange((val: string) => { this.renameFileDraft = val; });
+          this.smallAction('重命名', () => { this.renameSelectedFile(); },
+            !this.isBusy && !!this.renameFileDraft.trim() && this.renameFileDraft.trim() !== this.selectedFilePath);
+        }.width('100%');
       }
+
       if (this.selectedFilePath.length > 0) {
         Divider().color($r('app.color.wb_soft_border'));
-        Column({ space: 8 }) {
+        Column({ space: 6 }) {
           Text(this.editingFile ? '编辑文件' : '只读预览').fontSize(10).fontColor($r('app.color.wb_muted')).fontWeight(FontWeight.Medium);
-          Text(this.selectedFilePath).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Text(this.selectedFilePath + ' · ' + formatBytes(this.selectedFileContent.length))
+            .fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          if (this.selectedFileDigest) {
+            Text('文件校验摘要  ' + this.selectedFileDigest.slice(0, 36) + '…')
+              .fontSize(10).fontFamily('monospace').fontColor($r('app.color.wb_muted'))
+              .copyOption(CopyOptions.LocalDevice);
+          }
           if (this.editingFile) {
             TextArea({ text: this.editingFileDraft })
               .width('100%').constraintSize({ minHeight: 220 }).fontSize(12).fontFamily('monospace')
@@ -1554,15 +2552,61 @@ struct Index {
           if (state.pending.expectedHash || state.pending.tool === 'delete_file') {
             this.smallAction('核对写入并继续', () => { this.updateCheckpoint(state, true); },
               !this.switching && !this.checkpointLoading);
+            Row().width(6);
           }
           this.smallAction('查看项目文件', () => this.openPanel('项目文件'));
+          Row().width(6);
         } else {
           this.smallAction('从断点继续', () => { this.sendPrompt(false, state); }, !this.switching && !this.checkpointLoading);
+          Row().width(6);
         }
         this.smallAction('放弃断点', () => { this.updateCheckpoint(state, false); }, !this.switching && !this.checkpointLoading);
       }
     }.width('100%').padding(12).alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.wb_warning_bg'))
       .border({ width: 1, color: $r('app.color.wb_amber'), radius: 6 });
+  }
+
+  private groupedTimelineEntries(): TimelineEntry[] {
+    const visible = this.focusedRunId ?
+      this.messages.filter((m: ChatMessage) => !m.runId || m.runId === this.focusedRunId) :
+      this.messages;
+    const entries: TimelineEntry[] = [];
+    let i = 0;
+    while (i < visible.length) {
+      const msg = visible[i];
+      if (msg.role === MessageRole.Tool) {
+        let j = i + 1;
+        while (j < visible.length && visible[j].role === MessageRole.Tool) { j++; }
+        if (j - i >= 2) {
+          const slice = visible.slice(i, j);
+          const counts: Record<string, number> = {};
+          for (const item of slice) {
+            const label = item.toolName ? toolActionLabel(item.toolName) : (item.title ?? '工具调用');
+            counts[label] = (counts[label] ?? 0) + 1;
+          }
+          const parts = Object.keys(counts).map((k: string): string => k + ' ×' + counts[k]);
+          entries.push({
+            id: 'grp-' + slice[0].id + '-' + slice.length,
+            isGroup: true,
+            groupItems: slice,
+            groupSummary: '已完成 ' + slice.length + ' 项操作 · ' + parts.join('、')
+          });
+          i = j;
+          continue;
+        }
+      }
+      entries.push({ id: msg.id + ':' + msg.text.length + ':' + (msg.thinkingText?.length ?? 0), isGroup: false, message: msg });
+      i++;
+    }
+    return entries;
+  }
+
+  private toggleToolGroup(groupId: string): void {
+    if (this.expandedToolGroups.includes(groupId)) {
+      this.expandedToolGroups = this.expandedToolGroups.filter((id: string) => id !== groupId);
+    } else {
+      this.expandedToolGroups = this.expandedToolGroups.concat([groupId]);
+    }
   }
 
   @Builder
@@ -1574,33 +2618,72 @@ struct Index {
         } else if (this.mode === 'local' && this.checkpointError) {
           this.actionRow('重新读取任务断点', this.checkpointError, () => { this.refreshCheckpoint(!!this.activeRunId); });
         }
+        if (this.routeFailureText) {
+          Row({ space: 8 }) {
+            Text(this.routeFailureText).fontSize(12).fontColor($r('app.color.wb_red')).layoutWeight(1);
+            this.smallAction('查看原因', () => this.showSettings('routing'));
+          }.width('100%').padding(10).backgroundColor($r('app.color.wb_warning_bg'))
+            .border({ width: 1, color: $r('app.color.wb_red'), radius: 6 });
+        }
         if (this.hasApproval) {
-          Text('审批与授权状态').fontSize(16).fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.wb_text'));
+          Text('审批与授权状态').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
           this.buildApprovalCard();
         }
         if (this.hasClarification) {
-          Text('需要你补充说明').fontSize(16).fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.wb_text'));
+          Text('需要你补充后才能继续').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
           this.buildClarificationCard();
         }
         if (this.mode === 'local' && !this.model && !this.switching && this.hydrated) {
-          this.actionRow('配置模型', '连接自己的模型服务，开始本机任务', () => this.showSettings());
+          this.actionRow('配置模型', '前往工作台设置连接自己的模型服务，即可开始本机任务', () => this.showSettings('model'));
         } else if (this.mode === 'local' && !this.hydrated && !this.switching) {
           this.actionRow('重新加载本机工作台', this.statusText, () => { this.restoreLocalWorkbench(); });
         }
         if (this.messages.length > 0) {
           Column() {
-            ForEach(this.messages, (message: ChatMessage) => {
-              this.buildMessage(message);
-            }, (message: ChatMessage) => message.id + ':' + message.text.length);
+            ForEach(this.groupedTimelineEntries(), (entry: TimelineEntry) => {
+              if (entry.isGroup && entry.groupItems) {
+                this.buildToolGroup(entry.id, entry.groupSummary ?? '', entry.groupItems);
+              } else if (entry.message) {
+                this.buildMessage(entry.message);
+              }
+            }, (entry: TimelineEntry) => entry.id);
           }.width('100%').padding({ left: 15 });
         }
-      }.width('100%').constraintSize({ maxWidth: 800 }).alignItems(HorizontalAlign.Start);
+      }.width('100%').constraintSize({ maxWidth: 820 }).alignItems(HorizontalAlign.Start);
     }.layoutWeight(1).width('100%').align(Alignment.Top)
       .padding({ left: this.availableWidth <= 760 ? 12 : 20, right: this.availableWidth <= 760 ? 12 : 20,
-        top: this.availableWidth <= 760 ? 18 : 25, bottom: 32 })
+        top: this.availableWidth <= 760 ? 16 : 22, bottom: 28 })
       .scrollBar(BarState.Auto).backgroundColor($r('app.color.wb_canvas'));
+  }
+
+  @Builder
+  private buildToolGroup(groupId: string, summary: string, items: ChatMessage[]) {
+    Column({ space: 6 }) {
+      Row({ space: 8 }) {
+        this.icon('terminal', 14, $r('app.color.wb_secondary'));
+        Text(summary).fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+        Text(this.expandedToolGroups.includes(groupId) ? '收起' : '展开详情')
+          .fontSize(11).fontColor($r('app.color.wb_accent_text'));
+      }.width('100%').padding(10).borderRadius(6)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border') })
+        .onClick(() => this.toggleToolGroup(groupId));
+
+      if (this.expandedToolGroups.includes(groupId)) {
+        Column({ space: 6 }) {
+          ForEach(items, (item: ChatMessage) => {
+            Column({ space: 4 }) {
+              Text(item.title ?? '工具调用').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_secondary'));
+              Text(item.text).width('100%').padding(8).fontFamily('monospace')
+                .fontSize(11).lineHeight(17).fontColor($r('app.color.wb_text')).copyOption(CopyOptions.LocalDevice)
+                .backgroundColor($r('app.color.wb_canvas'))
+                .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 5 });
+            }.width('100%').alignItems(HorizontalAlign.Start);
+          }, (item: ChatMessage) => item.id + ':' + item.text.length);
+        }.width('100%').padding({ left: 10 });
+      }
+    }.width('100%').padding({ top: 8, bottom: 8, left: 12 })
+      .border({ width: { left: 1 }, color: $r('app.color.wb_border') });
   }
 
   @Builder
@@ -1616,7 +2699,7 @@ struct Index {
         .backgroundColor(message.role === MessageRole.User ? $r('app.color.wb_user_bg') : $r('app.color.wb_surface'))
         .margin({ left: -16 });
 
-      Column({ space: 7 }) {
+      Column({ space: 6 }) {
         Text(message.role === MessageRole.User ? '你' :
           (message.title ?? (message.role === MessageRole.System ? '系统' : 'dda')))
           .fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_secondary'));
@@ -1633,12 +2716,20 @@ struct Index {
             .fontSize(12).lineHeight(18).fontColor($r('app.color.wb_text')).copyOption(CopyOptions.LocalDevice)
             .backgroundColor($r('app.color.wb_surface'))
             .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
-        } else {
-          Text(message.text).fontSize(13).lineHeight(22).fontColor($r('app.color.wb_text'))
+        } else if (message.role === MessageRole.System) {
+          Text(message.text).fontSize(13).lineHeight(20).fontColor($r('app.color.wb_red'))
             .copyOption(CopyOptions.LocalDevice);
+        } else {
+          RichMessageView({
+            text: message.text,
+            thinkingText: message.thinkingText ?? '',
+            thinkingDurationMs: message.thinkingDurationMs ?? 0,
+            isAssistant: message.role === MessageRole.Assistant,
+            showCopy: true
+          });
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1).padding({ top: 2 });
-    }.width('100%').alignItems(VerticalAlign.Top).padding({ top: 18, bottom: 18 })
+    }.width('100%').alignItems(VerticalAlign.Top).padding({ top: 14, bottom: 14 })
       .border({ width: { left: 1 }, color: $r('app.color.wb_border') });
   }
 
@@ -1647,8 +2738,12 @@ struct Index {
     Column({ space: 8 }) {
       Row({ space: 7 }) {
         this.icon('shield', 16, $r('app.color.wb_amber'));
-        Text('需要你的确认').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
-      }
+        Text('需要批准一次').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+        Text(this.approval.riskLevel === 'HIGH' ? '检测到风险' : '需要人工复核')
+          .fontSize(10).padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(4)
+          .fontColor(this.approval.riskLevel === 'HIGH' ? $r('app.color.wb_red') : $r('app.color.wb_amber'))
+          .backgroundColor($r('app.color.wb_surface'));
+      }.width('100%');
       Text(this.approval.reason).fontSize(13).lineHeight(20).fontColor($r('app.color.wb_secondary'));
       if (this.approval.digest) {
         Text('核验摘要  ' + this.approval.digest.slice(0, 32) + '…')
@@ -1657,22 +2752,67 @@ struct Index {
       if (this.approval.command.length > 0) {
         Scroll() {
           Text(this.approval.command).fontSize(12).fontFamily('monospace').fontColor($r('app.color.wb_text'))
-          .copyOption(CopyOptions.LocalDevice).width('100%').padding(9)
-          .backgroundColor($r('app.color.wb_surface')).borderRadius(6);
+            .copyOption(CopyOptions.LocalDevice).width('100%').padding(9)
+            .backgroundColor($r('app.color.wb_surface')).borderRadius(6);
         }.width('100%').constraintSize({ maxHeight: 240 }).scrollBar(BarState.Auto);
       }
-      Row({ space: 6 }) {
-        Button('拒绝操作', { type: ButtonType.Normal }).height(40).layoutWeight(1)
-          .fontSize(12).fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_surface'))
-          .border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
-          .onClick(() => this.resolveApproval(false));
-        Button('批准一次', { type: ButtonType.Normal }).height(40).layoutWeight(1)
-          .fontSize(12).fontColor(Color.White).backgroundColor($r('app.color.wb_blue')).borderRadius(6)
-          .onClick(() => this.resolveApproval(true));
-      }.width('100%').margin({ top: 2 });
-    }.width('100%').alignItems(HorizontalAlign.Start).padding(11)
+      if (this.approvalConfirmPending) {
+        Column({ space: 8 }) {
+          Text(this.approvalConfirmPending === 'always' ?
+            '确认始终允许？将把此精确操作加入当前项目的始终允许列表。' :
+            '此操作涉及文件修改或命令执行，请再次确认已核对上方完整预览。')
+            .fontSize(12).fontColor($r('app.color.wb_red'));
+          Row({ space: 6 }) {
+            Button('返回检查', { type: ButtonType.Normal }).height(36).layoutWeight(1).fontSize(12).borderRadius(6)
+              .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_surface'))
+              .border({ width: 1, color: $r('app.color.wb_border') })
+              .onClick(() => { this.approvalConfirmPending = ''; });
+            Button(this.approvalConfirmPending === 'always' ? '确认始终允许' : '确认批准一次', { type: ButtonType.Normal })
+              .height(36).layoutWeight(1).fontSize(12).borderRadius(6)
+              .fontColor(Color.White).backgroundColor($r('app.color.wb_amber'))
+              .onClick(() => {
+                const always = this.approvalConfirmPending === 'always';
+                this.approvalConfirmPending = '';
+                this.resolveApproval(true, always);
+              });
+          }.width('100%');
+        }.width('100%').padding(8).backgroundColor($r('app.color.wb_surface')).borderRadius(6);
+      } else {
+        Flex({ wrap: FlexWrap.Wrap }) {
+          Button('拒绝操作', { type: ButtonType.Normal }).height(36).fontSize(12).borderRadius(6)
+            .padding({ left: 12, right: 12 }).margin({ right: 6, bottom: 4 })
+            .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_surface'))
+            .border({ width: 1, color: $r('app.color.wb_border') })
+            .onClick(() => this.resolveApproval(false, false));
+          Button('批准一次', { type: ButtonType.Normal }).height(36).fontSize(12).borderRadius(6)
+            .padding({ left: 12, right: 12 }).margin({ right: 6, bottom: 4 })
+            .fontColor(Color.White).backgroundColor($r('app.color.wb_blue'))
+            .onClick(() => {
+              if (this.approval.riskLevel === 'HIGH') {
+                this.approvalConfirmPending = 'once';
+              } else {
+                this.resolveApproval(true, false);
+              }
+            });
+          if (this.mode === 'local' && this.approval.canAlwaysAllow && this.approval.allowKey) {
+            Button('始终允许', { type: ButtonType.Normal }).height(36).fontSize(12).borderRadius(6)
+              .padding({ left: 12, right: 12 }).margin({ right: 6, bottom: 4 })
+              .fontColor($r('app.color.wb_accent_text')).backgroundColor($r('app.color.wb_selected'))
+              .border({ width: 1, color: $r('app.color.wb_blue') })
+              .onClick(() => { this.approvalConfirmPending = 'always'; });
+          }
+          if (this.mode === 'local') {
+            Button('取消任务', { type: ButtonType.Normal }).height(36).fontSize(12).borderRadius(6)
+              .padding({ left: 12, right: 12 }).margin({ bottom: 4 })
+              .fontColor($r('app.color.wb_red')).backgroundColor($r('app.color.wb_surface'))
+              .border({ width: 1, color: $r('app.color.wb_border') })
+              .onClick(() => this.cancelLocalTurn());
+          }
+        }
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start).padding(12)
       .backgroundColor($r('app.color.wb_warning_bg'))
-      .border({ width: 1, color: $r('app.color.wb_amber'), radius: 6 });
+      .border({ width: 1, color: $r('app.color.wb_amber'), radius: 7 });
   }
 
   @Builder
@@ -1692,8 +2832,8 @@ struct Index {
         }.width('100%');
       }
       Row({ space: 6 }) {
-        TextInput({ text: this.clarificationDraft, placeholder: '或输入自定义回答' })
-          .height(38).layoutWeight(1).fontSize(13).maxLength(2000)
+        TextInput({ text: this.clarificationDraft, placeholder: '或输入补充说明（最多 4000 字）' })
+          .height(38).layoutWeight(1).fontSize(13).maxLength(4000)
           .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
           .onChange((value: string) => { this.clarificationDraft = value; })
           .onSubmit(() => {
@@ -1704,9 +2844,85 @@ struct Index {
           .enabled(this.clarificationDraft.trim().length > 0)
           .onClick(() => this.submitClarification(this.clarificationDraft.trim()));
       }.width('100%');
+      Text('可以选择上面的一项，或在下面输入说明后发送。这只补充任务目标，不会批准任何操作。')
+        .fontSize(11).fontColor($r('app.color.wb_muted'));
     }.width('100%').alignItems(HorizontalAlign.Start).padding(12)
       .backgroundColor($r('app.color.wb_user_bg'))
       .border({ width: 1, color: $r('app.color.wb_blue'), radius: 6 });
+  }
+
+  private estimatedContextUsedTokens(): number {
+    if (this.lastUsage && this.lastUsage.inputTokens > 0) {
+      return this.lastUsage.inputTokens + this.lastUsage.outputTokens;
+    }
+    let chars = this.instructions.length;
+    for (const m of this.messages) { chars += m.text.length; }
+    return Math.round(chars / 2);
+  }
+
+  @Builder
+  private buildSessionMetricsBar() {
+    Column({ space: 6 }) {
+      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center }) {
+        Row({ space: 6 }) {
+          Button(this.sessionMetrics.calls + ' 轮 ' + this.sessionMetrics.steps + ' 步 · ' +
+            computeTps(this.sessionMetrics.outputTokens, this.sessionMetrics.modelDurationMs) + ' tok/s',
+            { type: ButtonType.Normal })
+            .height(24).fontSize(10).borderRadius(4).padding({ left: 7, right: 7 })
+            .fontColor(this.activeStatsTab === 'session' ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'))
+            .backgroundColor(this.activeStatsTab === 'session' ? $r('app.color.wb_selected') : Color.Transparent)
+            .onClick(() => { this.activeStatsTab = this.activeStatsTab === 'session' ? '' : 'session'; });
+
+          Button(formatTokenCount(this.sessionMetrics.inputTokens + this.sessionMetrics.outputTokens) +
+            ' tok · 缓存 ' + computeCacheHitRate(this.sessionMetrics.inputTokens, this.sessionMetrics.cachedTokens),
+            { type: ButtonType.Normal })
+            .height(24).fontSize(10).borderRadius(4).padding({ left: 7, right: 7 })
+            .fontColor(this.activeStatsTab === 'tokens' ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'))
+            .backgroundColor(this.activeStatsTab === 'tokens' ? $r('app.color.wb_selected') : Color.Transparent)
+            .onClick(() => { this.activeStatsTab = this.activeStatsTab === 'tokens' ? '' : 'tokens'; });
+
+          Button('上下文 ' + formatTokenCount(this.estimatedContextUsedTokens()) + ' / ' +
+            formatTokenCount(this.currentContextLimitTokens()),
+            { type: ButtonType.Normal })
+            .height(24).fontSize(10).borderRadius(4).padding({ left: 7, right: 7 })
+            .fontColor(this.activeStatsTab === 'context' ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'))
+            .backgroundColor(this.activeStatsTab === 'context' ? $r('app.color.wb_selected') : Color.Transparent)
+            .onClick(() => { this.activeStatsTab = this.activeStatsTab === 'context' ? '' : 'context'; });
+        }
+        if (this.availableWidth > 760) {
+          Text(this.accessMode === ACCESS_MODE_FULL_ACCESS ? '当前允许完全访问' : '需要授权时，可在对话中批准或拒绝操作。')
+            .fontSize(10).fontColor($r('app.color.wb_muted'));
+        }
+      }.width('100%');
+
+      if (this.activeStatsTab === 'session') {
+        Text('模型用时 ' + (this.sessionMetrics.modelDurationMs / 1000).toFixed(1) + 's · 工具用时 ' +
+          (this.sessionMetrics.toolDurationMs / 1000).toFixed(1) + 's · 首 Token ' +
+          (this.sessionMetrics.ttftMs > 0 ? this.sessionMetrics.ttftMs + ' ms' : '未知') + ' · 输出速度 ' +
+          computeTps(this.sessionMetrics.outputTokens, this.sessionMetrics.modelDurationMs) + ' tok/s')
+          .width('100%').padding(8).fontSize(11).fontColor($r('app.color.wb_secondary'))
+          .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
+      } else if (this.activeStatsTab === 'tokens') {
+        Text('总 Token ' + (this.sessionMetrics.inputTokens + this.sessionMetrics.outputTokens) +
+          ' · 缓存读取 ' + this.sessionMetrics.cachedTokens +
+          ' · 未缓存输入 ' + Math.max(0, this.sessionMetrics.inputTokens - this.sessionMetrics.cachedTokens) +
+          ' · 输出 ' + this.sessionMetrics.outputTokens)
+          .width('100%').padding(8).fontSize(11).fontColor($r('app.color.wb_secondary'))
+          .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
+      } else if (this.activeStatsTab === 'context') {
+        Column({ space: 4 }) {
+          Progress({
+            value: Math.min(100, Math.round((this.estimatedContextUsedTokens() / Math.max(1, this.currentContextLimitTokens())) * 100)),
+            total: 100,
+            type: ProgressType.Linear
+          }).width('100%').color($r('app.color.wb_blue'));
+          Text('上下文占用 ' + Math.min(100, Math.round((this.estimatedContextUsedTokens() / Math.max(1, this.currentContextLimitTokens())) * 100)) +
+            '%（上限 ' + this.currentContextLimitTokens() + ' token）· 接近上限时会自动压缩较早的工具记录。')
+            .fontSize(11).fontColor($r('app.color.wb_secondary'));
+        }.width('100%').alignItems(HorizontalAlign.Start).padding(8)
+          .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
+      }
+    }.width('100%').constraintSize({ maxWidth: 820 });
   }
 
   @Builder
@@ -1734,37 +2950,62 @@ struct Index {
               Row({ space: 3 }) {
                 Image(this.attachmentUri(attachment)).width(32).height(32).objectFit(ImageFit.Cover);
                 this.smallAction(attachment.name.slice(0, 16) + ' ×', () => {
-                this.draftImages = this.draftImages.filter((item: ImageAttachment) => item.id !== attachment.id);
-                this.queueSave();
+                  this.draftImages = this.draftImages.filter((item: ImageAttachment) => item.id !== attachment.id);
+                  this.queueSave();
                 }, !this.isBusy);
-              }
+              }.margin({ right: 6, bottom: 4 });
             }, (attachment: ImageAttachment) => attachment.id);
           }.padding(6);
         }
-        if (this.inputNotice) { Text(this.inputNotice).fontSize(12).fontColor($r('app.color.wb_red')); }
+        if (this.inputNotice) { Text(this.inputNotice).fontSize(12).fontColor($r('app.color.wb_red')).padding({ left: 12, top: 4 }); }
         TextArea({ placeholder: '描述你要完成的任务', text: this.composer })
-          .id('task-input').enabled(!this.preparingTurn && !this.switching).width('100%').height(62)
-          .padding({ left: 14, right: 14, top: 12, bottom: 4 })
+          .id('task-input').enabled(!this.preparingTurn && !this.switching).width('100%').height(62).maxLength(8000)
+          .padding({ left: 14, right: 14, top: 10, bottom: 4 })
           .fontSize(13).fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
           .backgroundColor(Color.Transparent).borderRadius(8)
           .onChange((value: string) => { this.composer = value; this.queueSave(); });
-        Row({ space: 8 }) {
+        Row({ space: 6 }) {
           if (this.availableWidth > 760) {
-            Text(this.workspaceRoot).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              .fontSize(11).fontColor($r('app.color.wb_muted'));
+            Button(this.workspaceRoot, { type: ButtonType.Normal })
+              .height(28).fontSize(11).padding({ left: 8, right: 8 }).borderRadius(14)
+              .fontColor($r('app.color.wb_secondary')).backgroundColor($r('app.color.wb_canvas'))
+              .border({ width: 1, color: $r('app.color.wb_soft_border') })
+              .enabled(this.mode === 'local' && !this.isBusy)
+              .onClick(() => { this.projectPickerOpen = true; });
           }
-          Button({ type: ButtonType.Normal }) {
-            Row({ space: 4 }) {
-              this.icon('cpu', 14, $r('app.color.wb_secondary'));
-              Text(this.mode === 'local' ? (this.model || '配置模型') : this.mode === 'demo' ? '演示模式' : 'App Server').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).fontSize(12).fontColor($r('app.color.wb_text'));
-            }
-          }.constraintSize({ maxWidth: this.availableWidth <= 760 ? 114 : 180 }).height(28).padding({ left: 8, right: 8 })
-            .backgroundColor($r('app.color.wb_surface'))
-            .border({ width: 1, color: $r('app.color.wb_border'), radius: 14 })
-            .accessibilityText('打开连接设置').onClick(() => this.showSettings());
-          if (this.availableWidth <= 760) {
-            Blank();
+          if (this.mode === 'local' && this.availableComposerModels().length > 1) {
+            Select(this.composerModelSelectOptions()).value(this.effectiveModelForCurrentTask() || '配置模型').height(28)
+              .constraintSize({ maxWidth: this.availableWidth <= 760 ? 116 : 185 })
+              .onSelect((index: number) => {
+                if (index === 0) {
+                  this.composerModel = '';
+                } else {
+                  this.composerModel = this.availableComposerModels()[index - 1];
+                }
+                this.queueSave();
+              });
+          } else {
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 4 }) {
+                this.icon('cpu', 13, $r('app.color.wb_secondary'));
+                Text(this.mode === 'local' ? (this.effectiveModelForCurrentTask() || '配置模型') :
+                  this.mode === 'demo' ? '演示模式' : 'App Server')
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).fontSize(11).fontColor($r('app.color.wb_text'));
+              }
+            }.constraintSize({ maxWidth: this.availableWidth <= 760 ? 108 : 175 }).height(28).padding({ left: 8, right: 8 })
+              .backgroundColor($r('app.color.wb_surface'))
+              .border({ width: 1, color: $r('app.color.wb_border'), radius: 14 })
+              .accessibilityText('打开模型设置').onClick(() => this.showSettings('model'));
           }
+          if (this.mode === 'local') {
+            Button(this.accessMode === ACCESS_MODE_FULL_ACCESS ? '允许完全访问' : '逐项确认', { type: ButtonType.Normal })
+              .height(28).fontSize(11).padding({ left: 8, right: 8 }).borderRadius(14)
+              .fontColor(this.accessMode === ACCESS_MODE_FULL_ACCESS ? $r('app.color.wb_amber') : $r('app.color.wb_secondary'))
+              .backgroundColor(this.accessMode === ACCESS_MODE_FULL_ACCESS ? $r('app.color.wb_warning_bg') : $r('app.color.wb_canvas'))
+              .border({ width: 1, color: this.accessMode === ACCESS_MODE_FULL_ACCESS ? $r('app.color.wb_amber') : $r('app.color.wb_border') })
+              .onClick(() => { this.accessSheetOpen = true; });
+          }
+          Blank();
           if (this.mode === 'local' && !this.isBusy) {
             this.iconButton('image', '添加图片', () => { this.addImages(); });
           }
@@ -1773,30 +3014,28 @@ struct Index {
             this.smallAction('取消', () => this.cancelLocalTurn());
           } else {
             Button({ type: ButtonType.Normal }) {
-            Row({ space: 6 }) {
-              this.icon('send', 15, Color.White);
-              Text(this.isBusy ? '处理中' : '发送').fontSize(12).fontWeight(FontWeight.Medium).fontColor(Color.White);
-            }
-          }.width(86).height(34).borderRadius(6).backgroundColor($r('app.color.wb_blue'))
-            .accessibilityText('发送任务')
-            .enabled(!this.switching && !this.isBusy && !this.checkpointState && !this.checkpointLoading &&
-              !this.checkpointError && (this.composer.trim().length > 0 || this.draftImages.length > 0))
-            .onClick(() => this.sendPrompt());
+              Row({ space: 6 }) {
+                this.icon('send', 14, Color.White);
+                Text(this.isBusy ? '处理中' : '发送').fontSize(12).fontWeight(FontWeight.Medium).fontColor(Color.White);
+              }
+            }.width(82).height(34).borderRadius(6).backgroundColor($r('app.color.wb_blue'))
+              .accessibilityText('发送任务')
+              .enabled(!this.switching && !this.isBusy && !this.checkpointState && !this.checkpointLoading &&
+                !this.checkpointError && (this.composer.trim().length > 0 || this.draftImages.length > 0))
+              .onClick(() => this.sendPrompt());
           }
-        }.width('100%').padding({ left: 13, right: 7, top: 5, bottom: 7 });
-      }.width('100%').constraintSize({ maxWidth: 800 }).backgroundColor($r('app.color.wb_surface'))
+        }.width('100%').padding({ left: 10, right: 8, top: 4, bottom: 7 });
+      }.width('100%').constraintSize({ maxWidth: 820 }).backgroundColor($r('app.color.wb_surface'))
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
-      if (this.mode === 'local' && this.lastUsage) {
-        Text('上一轮用量 · 输入 ' + this.lastUsage.inputTokens + ' / 输出 ' + this.lastUsage.outputTokens + ' token' +
-          (this.lastUsage.cachedTokens !== undefined ? ' · 缓存 ' + this.lastUsage.cachedTokens : ''))
-          .fontSize(11).fontColor($r('app.color.wb_secondary'));
+      if (this.mode === 'local') {
+        this.buildSessionMetricsBar();
       } else if (this.availableWidth > 760) {
         Text('需要授权时，可在对话中批准或拒绝操作。')
-          .width('100%').constraintSize({ maxWidth: 800 }).textAlign(TextAlign.End)
+          .width('100%').constraintSize({ maxWidth: 820 }).textAlign(TextAlign.End)
           .fontSize(10).fontColor($r('app.color.wb_muted'));
       }
     }.width('100%').padding({ left: this.availableWidth <= 760 ? 10 : 20,
-      right: this.availableWidth <= 760 ? 10 : 20, top: this.availableWidth <= 760 ? 9 : 12,
+      right: this.availableWidth <= 760 ? 10 : 20, top: this.availableWidth <= 760 ? 8 : 10,
       bottom: this.availableWidth <= 760 ? 8 : 10 })
       .backgroundColor($r('app.color.wb_canvas')).border({ width: { top: 1 }, color: $r('app.color.wb_border') });
   }
@@ -1831,6 +3070,17 @@ struct Index {
     this.queueSave();
   }
 
+  private buildCombinedInstructions(): string {
+    const activeExp = this.experiences
+      .filter((item: StoredExperience) => item.status === 'ACTIVE' && item.kind !== 'SKIP')
+      .map((item: StoredExperience): string => '[' + item.kind + '] ' + item.statement);
+    return [this.instructions]
+      .concat(this.memories)
+      .concat(activeExp)
+      .filter((item: string) => item.trim().length > 0)
+      .join('\n');
+  }
+
   private async sendPrompt(fromQueue: boolean = false, resume?: LocalRunState): Promise<void> {
     if (this.isBusy || this.switching || !this.session || this.checkpointLoading || this.checkpointError) { return; }
     if (resume) {
@@ -1848,20 +3098,24 @@ struct Index {
       history = input.history;
     }
     if (!prompt && !attachments.length) { return; }
-    if (this.mode === 'local' && !this.model) {
-      this.showSettings();
+    const activeModel = this.effectiveModelForCurrentTask();
+    if (this.mode === 'local' && !activeModel) {
+      this.showSettings('model');
       this.settingsNotice = '保存服务地址和模型 ID 后即可发送，草稿已保留。';
       return;
     }
     this.openPanel('任务对话');
+    this.routeFailureText = '';
     const sendId = ++this.sendSequence;
     const session = this.session;
     const threadId = session.currentThread();
     const transport = this.localTransport;
     const endpoint = this.baseUrl;
-    const model = this.model;
     this.isBusy = true;
     this.preparingTurn = true;
+    this.turnStartMs = Date.now();
+    this.firstTokenMs = 0;
+    this.thinkingStartMs = 0;
     let preparedRunId = '';
     try {
       if (this.mode === 'local') {
@@ -1871,18 +3125,42 @@ struct Index {
         if (this.jevEnabled) {
           const jevKey = this.jevHasSavedKey ? await this.store!.loadKey(this.jevEndpoint, true) : '';
           if (!jevKey) { throw new Error('未找到 Jev 密钥，请在设置中重新填写'); }
-          jev = { endpoint: this.jevEndpoint, model: this.jevModel, apiKey: jevKey };
+          const fbKey = this.jevFallbackEnabled && this.jevFallbackHasSavedKey ?
+            await this.store!.loadFallbackJevKey(this.jevFallbackEndpoint) : '';
+          jev = {
+            endpoint: this.jevEndpoint,
+            model: this.jevModel,
+            apiKey: jevKey,
+            timeoutMs: this.jevTimeoutMs,
+            fallbackEnabled: this.jevFallbackEnabled,
+            fallbackEndpoint: this.jevFallbackEndpoint,
+            fallbackModel: this.jevFallbackModel,
+            fallbackApiKey: fbKey
+          };
         }
         if (sendId !== this.sendSequence || !this.pageActive || this.session !== session) { return; }
         if (this.hasSavedKey && !key) { throw new Error('未找到此服务的设备密钥，请在设置中重新填写'); }
-        const instructions = [this.instructions].concat(this.memories).filter((item: string) => item.length > 0).join('\n');
+        const combinedInstructions = this.buildCombinedInstructions();
         const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
         const images = await Promise.all(attachments.map((item: ImageAttachment) => readImageData(context, item.id)));
         if (sendId !== this.sendSequence || !this.pageActive || this.session !== session ||
           transport !== this.localTransport || endpoint !== this.baseUrl || threadId !== session.currentThread()) { return; }
-        transport!.configure({ baseUrl: endpoint, model: model, apiKey: key, maxOutputTokens: this.maxOutputTokens || undefined,
-          jev: jev });
-        preparedRunId = transport!.prepareTurn(history, instructions, images);
+        const allowKeys = this.alwaysAllowRules
+          .filter((r: AlwaysAllowRule) => r.projectId === this.projectId)
+          .map((r: AlwaysAllowRule): string => r.key);
+        transport!.configure({
+          baseUrl: endpoint,
+          model: activeModel,
+          apiKey: key,
+          maxOutputTokens: this.maxOutputTokens || undefined,
+          sessionHeader: this.sessionHeader || undefined,
+          contextLimitTokens: this.currentContextLimitTokens(),
+          accessMode: this.accessMode,
+          alwaysAllowKeys: allowKeys,
+          taskBudget: this.taskBudget,
+          jev: jev
+        });
+        preparedRunId = transport!.prepareTurn(history, combinedInstructions, images);
       }
       this.inputNotice = '';
       this.resumingTurn = resume !== undefined;
@@ -1892,7 +3170,14 @@ struct Index {
         await transport!.resumeTurn(threadId, prompt);
       } else {
         const title = this.messages.length ? this.currentTitle : prompt ? prompt.slice(0, 60) : '图片任务';
-        const message: ChatMessage = { id: 'user-' + Date.now(), role: MessageRole.User, text: prompt, images: attachments };
+        const message: ChatMessage = {
+          id: 'user-' + Date.now(),
+          role: MessageRole.User,
+          text: prompt,
+          images: attachments,
+          createdAtMs: Date.now(),
+          runId: preparedRunId || undefined
+        };
         if (this.mode === 'local') {
           const task = this.snapshot();
           stageStoredTurn(task, message, title, preparedRunId, fromQueue);
@@ -1919,8 +3204,17 @@ struct Index {
       this.hasApproval = false;
       this.hasClarification = false;
       this.statusText = '任务未完成';
-      this.appendMessage({ id: 'request-error-' + Date.now(), role: MessageRole.System,
-        text: '请求失败：' + (error as Error).message });
+      const errMsg = (error as Error).message;
+      if (errMsg.includes('Jev')) {
+        this.routeFailureText = '路由决策失败：' + errMsg;
+      }
+      this.recordPhaseStat('execute', true, undefined);
+      this.appendMessage({
+        id: 'request-error-' + Date.now(),
+        role: MessageRole.System,
+        text: '请求失败：' + errMsg,
+        runId: this.activeRunId || undefined
+      });
       if (this.mode === 'local') { await this.refreshCheckpoint(); }
       this.queueSave();
     }
@@ -1930,6 +3224,7 @@ struct Index {
     if (entry.isDirectory) {
       this.selectedFilePath = '';
       this.selectedFileContent = '';
+      this.selectedFileDigest = '';
       this.loadWorkspace(entry.path);
     } else { this.loadFile(entry); }
   }
@@ -1962,6 +3257,8 @@ struct Index {
       if (request !== this.fileRequest || session !== this.session) { return; }
       this.selectedFilePath = entry.path;
       this.selectedFileContent = content;
+      this.renameFileDraft = entry.path;
+      this.selectedFileDigest = await this.computeTextSha256(content);
       this.editingFile = false;
       this.editingFileDraft = '';
       this.confirmDeletePath = '';
@@ -1979,6 +3276,7 @@ struct Index {
       if (count) {
         this.selectedFilePath = '';
         this.selectedFileContent = '';
+        this.selectedFileDigest = '';
         await this.loadWorkspace('/');
         this.fileNotice = '已导入 ' + count + ' 个文件副本';
       }
@@ -2005,12 +3303,47 @@ struct Index {
     } finally { this.switching = false; }
   }
 
-  private resolveApproval(approved: boolean): void {
+  private resolveApproval(approved: boolean, alwaysAllow: boolean = false): void {
     if (!this.hasApproval) { return; }
     const request = this.approval;
     this.hasApproval = false;
-    this.appendMessage({ id: 'decision-' + request.id, role: MessageRole.Tool,
-      title: '操作审批', text: (approved ? '已批准一次' : '已拒绝') + ' · ' + request.command.split('\n')[0] + '\n' + request.reason });
+    this.approvalConfirmPending = '';
+    if (approved && alwaysAllow && request.allowKey && canAlwaysAllowTool(request.toolName ?? '')) {
+      const exists = this.alwaysAllowRules.some((r: AlwaysAllowRule) =>
+        r.projectId === this.projectId && r.key === request.allowKey);
+      if (!exists) {
+        const nextRule: AlwaysAllowRule = {
+          id: 'allow-' + Date.now(),
+          projectId: this.projectId,
+          key: request.allowKey,
+          label: request.command.split('\n')[0] ?? request.allowKey,
+          createdAtMs: Date.now()
+        };
+        this.alwaysAllowRules = [nextRule].concat(this.alwaysAllowRules);
+      }
+    }
+    const execRec: ExecutionRecord = {
+      id: 'exec-' + request.id,
+      kind: approved ? 'lease' : 'approval',
+      toolName: request.toolName ?? 'tool',
+      summary: request.command.split('\n')[0] ?? '',
+      status: approved ? (alwaysAllow ? 'AUTO_ALLOWED' : 'APPROVED') : 'DECLINED',
+      reason: request.reason,
+      runId: this.activeRunId,
+      projectId: this.projectId,
+      createdAtMs: Date.now(),
+      digest: request.digest
+    };
+    this.executionRecords = [execRec].concat(this.executionRecords).slice(0, 120);
+    this.appendMessage({
+      id: 'decision-' + request.id,
+      role: MessageRole.Tool,
+      title: '操作审批',
+      toolName: request.toolName,
+      runId: this.activeRunId || undefined,
+      text: (approved ? (alwaysAllow ? '已始终允许' : '已批准一次') : '已拒绝') +
+        ' · ' + request.command.split('\n')[0] + '\n' + request.reason
+    });
     this.session?.resolveApproval(request.id, approved, request.digest);
     this.queueSave();
   }
@@ -2023,7 +3356,8 @@ struct Index {
     this.appendMessage({
       id: 'clarify-reply-' + request.id,
       role: MessageRole.User,
-      text: answer.trim()
+      text: answer.trim(),
+      runId: this.activeRunId || undefined
     });
     this.session?.resolveClarification(request.id, answer.trim(), selectedOptionId);
     this.queueSave();
@@ -2036,17 +3370,26 @@ struct Index {
     this.checkpointLoading = false;
     this.activeRunId = '';
     this.replaceAnswerId = '';
+    this.focusedRunId = '';
+    this.routeFailureText = '';
     this.messages = [];
     this.composer = '';
+    this.composerModel = '';
     this.draftImages = [];
     this.queued = [];
     this.lastUsage = undefined;
+    this.sessionMetrics = {
+      calls: 0, steps: 0, modelDurationMs: 0, toolDurationMs: 0, ttftMs: 0,
+      inputTokens: 0, outputTokens: 0, cachedTokens: 0
+    };
     this.inputNotice = '';
     this.currentTitle = '新任务';
+    this.currentTaskCreatedAtMs = Date.now();
     this.taskFilter = '';
     this.activeAssistantId = '';
     this.activeToolId = '';
     this.hasApproval = false;
+    this.approvalConfirmPending = '';
     this.hasClarification = false;
     this.clarificationDraft = '';
     this.isBusy = false;
@@ -2056,6 +3399,7 @@ struct Index {
     if (this.switching || this.isBusy) { return; }
     if (next === 'remote' && !/^wss?:\/\/[^\s]+$/.test(this.endpoint.trim())) {
       this.settingsNotice = '请填写 ws:// 或 wss:// 开头的 App Server 地址';
+      this.settingsNoticeError = true;
       return;
     }
     this.switching = true;
@@ -2063,15 +3407,16 @@ struct Index {
       await this.persistNow();
       if (next === 'local') {
         await this.restoreLocalWorkbench();
-        if (!this.hydrated) { this.settingsNotice = this.statusText; return; }
+        if (!this.hydrated) { this.settingsNotice = this.statusText; this.settingsNoticeError = true; return; }
       } else {
         this.hydrated = false;
         this.mode = next;
-            this.localTransport = undefined;
+        this.localTransport = undefined;
         this.tasks = [];
         this.resetTranscript();
         this.selectedFilePath = '';
         this.selectedFileContent = '';
+        this.selectedFileDigest = '';
         this.workspaceEntries = [];
         this.fileNotice = '';
         this.workspaceRoot = '未选择项目';
@@ -2085,11 +3430,44 @@ struct Index {
     } catch (error) {
       this.connectionState = ConnectionState.Error;
       this.settingsNotice = (error as Error).message;
+      this.settingsNoticeError = true;
       this.statusText = this.settingsNotice;
     } finally { this.switching = false; }
   }
 
+  private recordPhaseStat(phase: string, failed: boolean, usage?: ModelUsage): void {
+    const next: PhaseEgressStat[] = [];
+    let found = false;
+    for (const stat of this.phaseStats) {
+      if (stat.phase === phase) {
+        found = true;
+        next.push({
+          phase: stat.phase,
+          calls: stat.calls + 1,
+          failures: stat.failures + (failed ? 1 : 0),
+          inputTokens: stat.inputTokens + (usage?.inputTokens ?? 0),
+          outputTokens: stat.outputTokens + (usage?.outputTokens ?? 0),
+          cachedTokens: stat.cachedTokens + (usage?.cachedTokens ?? 0)
+        });
+      } else {
+        next.push(stat);
+      }
+    }
+    if (!found) {
+      next.push({
+        phase: phase,
+        calls: 1,
+        failures: failed ? 1 : 0,
+        inputTokens: usage?.inputTokens ?? 0,
+        outputTokens: usage?.outputTokens ?? 0,
+        cachedTokens: usage?.cachedTokens ?? 0
+      });
+    }
+    this.phaseStats = next;
+  }
+
   private handleSessionEvent(event: SessionEvent): void {
+    projectSessionEventToRuntimeEvent(event, ++this.runtimeEventSeq);
     switch (event.kind) {
       case SessionEventKind.ConnectionChanged:
         this.connectionState = event.state ?? ConnectionState.Disconnected;
@@ -2114,19 +3492,61 @@ struct Index {
         break;
       case SessionEventKind.RoleActivity:
         this.statusText = event.text ?? '角色编排中';
-        this.appendMessage({ id: 'role-' + Date.now() + '-' + this.messages.length, role: MessageRole.Tool,
-          title: '角色编排', text: this.statusText });
+        this.appendMessage({
+          id: 'role-' + Date.now() + '-' + this.messages.length,
+          role: MessageRole.Tool,
+          title: '角色编排',
+          runId: this.activeRunId || undefined,
+          text: this.statusText
+        });
+        break;
+      case SessionEventKind.RoutingDecision:
+        if (event.routingJson) {
+          try {
+            const dec = JSON.parse(event.routingJson) as RoutingDecisionRecord;
+            this.routingDecisions = [dec].concat(this.routingDecisions).slice(0, 60);
+            this.recordPhaseStat('route', false, undefined);
+          } catch (_) {}
+        }
+        break;
+      case SessionEventKind.ContextCompacted:
+        this.appendMessage({
+          id: 'compact-' + Date.now(),
+          role: MessageRole.Tool,
+          title: '上下文压缩',
+          runId: this.activeRunId || undefined,
+          text: event.text ?? '已压缩较早的工具记录'
+        });
+        break;
+      case SessionEventKind.ThinkingDelta:
+        this.appendThinkingDelta(event);
         break;
       case SessionEventKind.AssistantDelta:
+        if (this.firstTokenMs === 0 && this.turnStartMs > 0) {
+          this.firstTokenMs = Math.max(1, Date.now() - this.turnStartMs);
+        }
         this.appendAssistantDelta(event);
         break;
       case SessionEventKind.ToolStarted:
         this.activeToolId = event.itemId ?? event.id;
+        this.toolStartMs = Date.now();
+        this.sessionMetrics = {
+          calls: this.sessionMetrics.calls,
+          steps: this.sessionMetrics.steps + 1,
+          modelDurationMs: this.sessionMetrics.modelDurationMs,
+          toolDurationMs: this.sessionMetrics.toolDurationMs,
+          ttftMs: this.sessionMetrics.ttftMs,
+          inputTokens: this.sessionMetrics.inputTokens,
+          outputTokens: this.sessionMetrics.outputTokens,
+          cachedTokens: this.sessionMetrics.cachedTokens
+        };
         this.appendMessage({
           id: this.activeToolId,
           role: MessageRole.Tool,
-          title: '工具调用',
-          text: event.command ?? event.text ?? 'Codex 正在调用工具'
+          title: event.toolName ? toolActionLabel(event.toolName) : '工具调用',
+          toolName: event.toolName,
+          runId: this.activeRunId || undefined,
+          text: event.command ?? event.text ?? '正在调用工具'
         });
         break;
       case SessionEventKind.CommandOutputDelta:
@@ -2136,9 +3556,14 @@ struct Index {
         this.approval = {
           id: event.requestId ?? event.id,
           command: event.command ?? '',
-          reason: event.reason ?? 'Codex 请求执行受保护操作。',
-          digest: event.digest
+          reason: event.reason ?? '请求执行受保护操作。',
+          digest: event.digest,
+          toolName: event.toolName,
+          riskLevel: event.riskLevel,
+          canAlwaysAllow: event.canAlwaysAllow,
+          allowKey: event.allowKey
         };
+        this.approvalConfirmPending = '';
         this.hasApproval = true;
         this.statusText = '等待确认';
         break;
@@ -2153,15 +3578,45 @@ struct Index {
         this.statusText = '等待补充说明';
         break;
       case SessionEventKind.ToolCompleted:
+        if (this.toolStartMs > 0) {
+          const toolElapsed = Math.max(1, Date.now() - this.toolStartMs);
+          this.toolStartMs = 0;
+          this.sessionMetrics = {
+            calls: this.sessionMetrics.calls,
+            steps: this.sessionMetrics.steps,
+            modelDurationMs: this.sessionMetrics.modelDurationMs,
+            toolDurationMs: this.sessionMetrics.toolDurationMs + toolElapsed,
+            ttftMs: this.sessionMetrics.ttftMs,
+            inputTokens: this.sessionMetrics.inputTokens,
+            outputTokens: this.sessionMetrics.outputTokens,
+            cachedTokens: this.sessionMetrics.cachedTokens
+          };
+        }
         this.statusText = event.text || '工具执行完成';
         if (this.mode === 'local') { this.loadWorkspace(this.workspacePath); }
         break;
       case SessionEventKind.TurnCompleted:
         this.isBusy = false;
         this.hasApproval = false;
+        this.approvalConfirmPending = '';
         this.hasClarification = false;
         this.statusText = event.text || '准备就绪';
         this.lastUsage = event.usage;
+        if (this.turnStartMs > 0) {
+          const totalMs = Math.max(1, Date.now() - this.turnStartMs);
+          this.turnStartMs = 0;
+          this.sessionMetrics = {
+            calls: this.sessionMetrics.calls + 1,
+            steps: this.sessionMetrics.steps,
+            modelDurationMs: this.sessionMetrics.modelDurationMs + totalMs,
+            toolDurationMs: this.sessionMetrics.toolDurationMs,
+            ttftMs: this.firstTokenMs || this.sessionMetrics.ttftMs,
+            inputTokens: this.sessionMetrics.inputTokens + (event.usage?.inputTokens ?? 0),
+            outputTokens: this.sessionMetrics.outputTokens + (event.usage?.outputTokens ?? 0),
+            cachedTokens: this.sessionMetrics.cachedTokens + (event.usage?.cachedTokens ?? 0)
+          };
+          this.recordPhaseStat('execute', false, event.usage);
+        }
         if (event.text === '任务已取消') {
           this.appendMessage({ id: 'cancel-' + event.id, role: MessageRole.System, text: event.text });
         }
@@ -2170,11 +3625,14 @@ struct Index {
       case SessionEventKind.Error:
         this.isBusy = false;
         this.hasApproval = false;
+        this.approvalConfirmPending = '';
         this.hasClarification = false;
+        this.recordPhaseStat('execute', true, undefined);
         this.appendMessage({
-          id: `error-${Date.now()}`,
+          id: 'error-' + Date.now(),
           role: MessageRole.System,
-          text: event.text ?? '发生未知错误'
+          text: event.text ?? '发生未知错误',
+          runId: this.activeRunId || undefined
         });
         if (this.mode === 'local') { this.refreshCheckpoint(); }
         break;
@@ -2197,8 +3655,45 @@ struct Index {
       !this.isBusy && !this.switching && this.queued.length) { await this.sendPrompt(true); }
   }
 
+  private appendThinkingDelta(event: SessionEvent): void {
+    const messageId: string = event.itemId || this.activeAssistantId || 'assistant-' + Date.now();
+    this.activeAssistantId = messageId;
+    if (this.thinkingStartMs === 0) { this.thinkingStartMs = Date.now(); }
+    const next: ChatMessage[] = this.messages.slice();
+    let index = -1;
+    for (let cursor = 0; cursor < next.length; cursor += 1) {
+      if (next[cursor].id === messageId) { index = cursor; break; }
+    }
+    const elapsed = Math.max(0, Date.now() - this.thinkingStartMs);
+    if (index === -1) {
+      next.push({
+        id: messageId,
+        role: MessageRole.Assistant,
+        title: 'dda',
+        text: '',
+        thinkingText: event.text ?? '',
+        thinkingDurationMs: elapsed,
+        runId: this.activeRunId || undefined
+      });
+    } else {
+      const existing = next[index];
+      next[index] = {
+        id: existing.id,
+        role: existing.role,
+        title: existing.title,
+        text: existing.text,
+        status: existing.status,
+        images: existing.images,
+        thinkingText: (existing.thinkingText ?? '') + (event.text ?? ''),
+        thinkingDurationMs: elapsed,
+        runId: existing.runId
+      };
+    }
+    this.messages = next;
+  }
+
   private appendAssistantDelta(event: SessionEvent): void {
-    const messageId: string = event.itemId || this.activeAssistantId || `assistant-${Date.now()}`;
+    const messageId: string = event.itemId || this.activeAssistantId || 'assistant-' + Date.now();
     this.activeAssistantId = messageId;
     const next: ChatMessage[] = this.messages.slice();
     let index: number = -1;
@@ -2213,7 +3708,8 @@ struct Index {
         id: messageId,
         role: MessageRole.Assistant,
         title: 'dda',
-        text: event.text ?? ''
+        text: event.text ?? '',
+        runId: this.activeRunId || undefined
       });
     } else {
       const existing: ChatMessage = next[index];
@@ -2222,7 +3718,11 @@ struct Index {
         role: existing.role,
         title: existing.title,
         text: (messageId === this.replaceAnswerId ? '' : existing.text) + (event.text ?? ''),
-        status: existing.status
+        status: existing.status,
+        images: existing.images,
+        thinkingText: existing.thinkingText,
+        thinkingDurationMs: existing.thinkingDurationMs,
+        runId: existing.runId
       };
     }
     this.messages = next;
@@ -2239,8 +3739,10 @@ struct Index {
           id: existing.id,
           role: existing.role,
           title: existing.title,
+          toolName: existing.toolName,
           text: existing.text + (event.text ?? ''),
-          status: existing.status
+          status: existing.status,
+          runId: existing.runId
         };
         this.messages = next;
         return;

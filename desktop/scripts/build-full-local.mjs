@@ -5,6 +5,7 @@ import { realpath, rename, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { projectPaths } from './windows-path.mjs';
+import { ensureTauriBuildPrerequisites } from './ensure-build-deps.mjs';
 import { desktopBuildSourceExecutable, stageDesktopBuild } from './stage-desktop-build.mjs';
 
 export const fullLocalBuildEnvironment = (environment) => {
@@ -86,12 +87,30 @@ async function describeWorkspaceExecutable(path, root) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const fast = process.argv.includes('--fast');
-  const { desktopRoot, workspaceRoot } = projectPaths(import.meta.url);
+  const { desktopRoot, runtimeRoot, workspaceRoot } = projectPaths(import.meta.url);
   const profile = fast ? 'debug' : 'release';
   const cargoTargetDir = process.env.CARGO_TARGET_DIR?.trim() ? resolve(desktopRoot, 'src-tauri', process.env.CARGO_TARGET_DIR.trim()) : undefined;
   const source = desktopBuildSourceExecutable({ desktopRoot, cargoTargetDir, profile });
   const before = process.platform === 'win32' ? await describeWorkspaceExecutable(source, workspaceRoot) : undefined;
   const stageOnly = process.argv.includes('--stage-only');
+  const prereq = await ensureTauriBuildPrerequisites({
+    desktopRoot,
+    runtimeRoot,
+    includeDesktop: !stageOnly,
+    includeRuntime: true,
+    checkBundleResources: true
+  });
+  if (!prereq.ok) {
+    console.log(`DDA_BUILD_FAILURE ${JSON.stringify({
+      version: 1,
+      reason: prereq.reason,
+      exitCode: prereq.exitCode,
+      ...(prereq.missing?.length ? { missing: prereq.missing } : {}),
+      nextAction: 'check_build_prerequisites'
+    })}`);
+    process.exitCode = prereq.exitCode || 1;
+    process.exit();
+  }
   if (process.platform === 'win32' && !stageOnly) {
     try {
       await prepareBuildTarget({ path: source });

@@ -1,0 +1,1084 @@
+import {
+  computeCacheHitRate,
+  defaultProtocolForProvider,
+  deriveProviderKey,
+  formatBytes,
+  formatTimestamp,
+  formatTokenCount,
+  MAX_CONTEXT_LIMIT_TOKENS,
+  MIN_CONTEXT_LIMIT_TOKENS,
+  parseContextLimitTokens,
+  PhaseEgressStat,
+  phaseDisplayName,
+  PROTOCOL_OPTIONS,
+  protocolLabel,
+  PROVIDER_OPTIONS,
+  providerLabel,
+  resolveContextLimitTokens,
+  RoutingDecisionRecord,
+  RoutingOptionRecord
+} from '@dda/workbench-shared';
+import {
+  DEFAULT_JEV_ENDPOINT,
+  DEFAULT_JEV_FALLBACK_ENDPOINT,
+  DEFAULT_JEV_FALLBACK_MODEL,
+  DEFAULT_JEV_MODEL,
+  DEFAULT_JEV_TIMEOUT_MS
+} from '../services/LocalRoleOrchestrator';
+import { WorkbenchStorageSummary } from '../services/LocalStorageMaintenance';
+import {
+  ArchivedProject,
+  ArchivedTask,
+  StoredModelProfile,
+  StoredTask
+} from '../services/WorkbenchStore';
+
+export interface SettingsModelSavePayload {
+  provider: string;
+  protocol: string;
+  baseUrl: string;
+  endpointOverride: string;
+  model: string;
+  contextLimitTokens: number;
+  maxOutputTokens: number;
+  apiKey: string;
+  sessionHeader: string;
+  modelContextLimits: Record<string, number>;
+}
+
+export interface SettingsJevSavePayload {
+  enabled: boolean;
+  endpoint: string;
+  model: string;
+  apiKey: string;
+  timeoutMs: number;
+  fallbackEnabled: boolean;
+  fallbackEndpoint: string;
+  fallbackModel: string;
+  fallbackApiKey: string;
+}
+
+interface SettingsSectionMeta {
+  id: string;
+  label: string;
+  editable: boolean;
+  keywords: string;
+}
+
+const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
+  { id: 'model', label: '模型配置', editable: true,
+    keywords: '模型配置 provider 协议 protocol model 上下文上限 base url endpoint api key 会话 header 模型目录 获取可用模型 连接方式 app server 演示' },
+  { id: 'routing', label: '模型与路由', editable: false,
+    keywords: '模型与路由 全局默认模型 缓存命中率 成本 token 规划 执行 验证 决策 路由' },
+  { id: 'jev', label: 'Jev 决策平面', editable: true,
+    keywords: 'jev 决策平面 角色编排 endpoint 超时 timeout 降级 fallback google opencode go gemini' },
+  { id: 'personalization', label: '个性化', editable: true,
+    keywords: '个性化 自定义指令 回复 偏好 instructions' },
+  { id: 'storage', label: '存储', editable: false,
+    keywords: '存储 数据库 占用 路径 投影 时间线 归档旧记录 压缩 清理' },
+  { id: 'archive', label: '已归档', editable: false,
+    keywords: '已归档 项目 会话 恢复 查看' }
+];
+
+@Component
+export struct SettingsDialogView {
+  @Prop availableWidth: number = 1000;
+  @Prop mode: string = 'local';
+  @Prop hydrated: boolean = true;
+  @Prop isBusy: boolean = false;
+  @Prop switching: boolean = false;
+  @Prop initialSection: string = 'model';
+  @Prop currentProvider: string = 'openai-chat';
+  @Prop currentProtocol: string = 'chat-completions';
+  @Prop currentBaseUrl: string = 'https://api.openai.com/v1';
+  @Prop currentEndpointOverride: string = '';
+  @Prop currentModel: string = '';
+  @Prop currentMaxOutputTokens: number = 0;
+  @Prop currentSessionHeader: string = '';
+  @Prop hasSavedKey: boolean = false;
+  @Prop modelContextLimits: Record<string, number> = {};
+  @Prop providerCatalogs: Record<string, string[]> = {};
+  @Prop profiles: StoredModelProfile[] = [];
+  @Prop jevEnabled: boolean = false;
+  @Prop jevEndpoint: string = DEFAULT_JEV_ENDPOINT;
+  @Prop jevModel: string = DEFAULT_JEV_MODEL;
+  @Prop jevHasSavedKey: boolean = false;
+  @Prop jevTimeoutMs: number = DEFAULT_JEV_TIMEOUT_MS;
+  @Prop jevFallbackEnabled: boolean = true;
+  @Prop jevFallbackEndpoint: string = DEFAULT_JEV_FALLBACK_ENDPOINT;
+  @Prop jevFallbackModel: string = DEFAULT_JEV_FALLBACK_MODEL;
+  @Prop jevFallbackHasSavedKey: boolean = false;
+  @Prop instructions: string = '';
+  @Prop configFilePath: string = 'workbench-v1.json';
+  @Prop timelineCount: number = 0;
+  @Prop storageSummary: WorkbenchStorageSummary | undefined = undefined;
+  @Prop archivedProjects: ArchivedProject[] = [];
+  @Prop archivedTasks: ArchivedTask[] = [];
+  @Prop routingDecisions: RoutingDecisionRecord[] = [];
+  @Prop phaseStats: PhaseEgressStat[] = [];
+  @Prop remoteEndpoint: string = '';
+  @Prop remoteProjectRoot: string = '/workspace';
+  @Prop notice: string = '';
+  @Prop noticeIsError: boolean = false;
+
+  @State private activeSection: string = 'model';
+  @State private searchQuery: string = '';
+  @State private editProvider: string = 'openai-chat';
+  @State private editProtocol: string = 'chat-completions';
+  @State private editBaseUrl: string = '';
+  @State private editEndpointOverride: string = '';
+  @State private editModel: string = '';
+  @State private editContextLimit: string = '128000';
+  @State private editMaxOutputTokens: string = '';
+  @State private editApiKey: string = '';
+  @State private editSessionHeader: string = '';
+  @State private editLimitsMap: Record<string, string> = {};
+  @State private editJevEnabled: boolean = false;
+  @State private editJevEndpoint: string = DEFAULT_JEV_ENDPOINT;
+  @State private editJevModel: string = DEFAULT_JEV_MODEL;
+  @State private editJevKey: string = '';
+  @State private editJevTimeoutMs: string = String(DEFAULT_JEV_TIMEOUT_MS);
+  @State private editJevFallbackEnabled: boolean = true;
+  @State private editJevFallbackEndpoint: string = DEFAULT_JEV_FALLBACK_ENDPOINT;
+  @State private editJevFallbackModel: string = DEFAULT_JEV_FALLBACK_MODEL;
+  @State private editJevFallbackKey: string = '';
+  @State private editInstructions: string = '';
+  @State private editRemoteEndpoint: string = '';
+  @State private editRemoteProjectRoot: string = '/workspace';
+  @State private fetchedCatalog: string[] = [];
+  @State private catalogPickerOpen: boolean = false;
+  @State private catalogSelection: string[] = [];
+  @State private fetchingCatalog: boolean = false;
+  @State private selectedRunId: string = '';
+  @State private localNotice: string = '';
+  @State private localError: boolean = false;
+
+  onClose: () => void = () => {};
+  onSaveModel: (payload: SettingsModelSavePayload) => Promise<void> = async () => {};
+  onSaveJev: (payload: SettingsJevSavePayload) => Promise<void> = async () => {};
+  onSavePersonalization: (instructions: string) => Promise<void> = async () => {};
+  onFetchCatalog: (baseUrl: string, protocol: string, apiKey: string) => Promise<string[]> = async () => [];
+  onSaveProviderCatalog: (providerKey: string, models: string[]) => Promise<void> = async () => {};
+  onForgetKey: () => Promise<void> = async () => {};
+  onForgetJevKey: () => Promise<void> = async () => {};
+  onForgetFallbackJevKey: () => Promise<void> = async () => {};
+  onDeleteProfile: (baseUrl: string, model: string) => Promise<void> = async () => {};
+  onArchiveStale: () => Promise<string> = async () => '';
+  onRefreshStorage: () => Promise<void> = async () => {};
+  onRestoreProject: (id: string) => Promise<void> = async () => {};
+  onRestoreTask: (threadId: string) => Promise<void> = async () => {};
+  onViewArchivedTask: (task: StoredTask) => Promise<void> = async () => {};
+  onSwitchMode: (mode: string, remoteEndpoint: string, remoteProjectRoot: string) => Promise<void> = async () => {};
+
+  aboutToAppear(): void {
+    this.activeSection = this.initialSection || 'model';
+    this.editProvider = this.currentProvider || 'openai-chat';
+    this.editProtocol = this.currentProtocol || defaultProtocolForProvider(this.editProvider);
+    this.editBaseUrl = this.currentBaseUrl.replace(/\/(?:chat\/completions|responses)$/, '');
+    this.editEndpointOverride = this.currentEndpointOverride;
+    this.editModel = this.currentModel;
+    this.editContextLimit = String(resolveContextLimitTokens({
+      modelId: this.currentModel,
+      limits: this.modelContextLimits
+    }).tokens);
+    this.editMaxOutputTokens = this.currentMaxOutputTokens > 0 ? String(this.currentMaxOutputTokens) : '';
+    this.editApiKey = '';
+    this.editSessionHeader = this.currentSessionHeader;
+    const limitsCopy: Record<string, string> = {};
+    const keys = Object.keys(this.modelContextLimits);
+    for (const key of keys) {
+      limitsCopy[key] = String(this.modelContextLimits[key]);
+    }
+    this.editLimitsMap = limitsCopy;
+    this.editJevEnabled = this.jevEnabled;
+    this.editJevEndpoint = this.jevEndpoint || DEFAULT_JEV_ENDPOINT;
+    this.editJevModel = this.jevModel || DEFAULT_JEV_MODEL;
+    this.editJevKey = '';
+    this.editJevTimeoutMs = String(this.jevTimeoutMs || DEFAULT_JEV_TIMEOUT_MS);
+    this.editJevFallbackEnabled = this.jevFallbackEnabled;
+    this.editJevFallbackEndpoint = this.jevFallbackEndpoint || DEFAULT_JEV_FALLBACK_ENDPOINT;
+    this.editJevFallbackModel = this.jevFallbackModel || DEFAULT_JEV_FALLBACK_MODEL;
+    this.editJevFallbackKey = '';
+    this.editInstructions = this.instructions;
+    this.editRemoteEndpoint = this.remoteEndpoint;
+    this.editRemoteProjectRoot = this.remoteProjectRoot || '/workspace';
+    if (this.routingDecisions.length > 0) {
+      this.selectedRunId = this.routingDecisions[0].runId;
+    }
+  }
+
+  private currentProviderKey(): string {
+    return deriveProviderKey(this.editProvider, this.editBaseUrl);
+  }
+
+  private savedCatalogForCurrentProvider(): string[] {
+    const key = this.currentProviderKey();
+    return (this.providerCatalogs[key] ?? []).slice();
+  }
+
+  private matchesSearch(section: SettingsSectionMeta): boolean {
+    const q = this.searchQuery.trim().toLowerCase();
+    if (!q) { return true; }
+    return section.label.toLowerCase().includes(q) || section.keywords.toLowerCase().includes(q);
+  }
+
+  private visibleSections(): SettingsSectionMeta[] {
+    return SETTINGS_SECTIONS.filter((item: SettingsSectionMeta) => this.matchesSearch(item));
+  }
+
+  private showSaveBar(): boolean {
+    const q = this.searchQuery.trim();
+    if (q) {
+      return this.visibleSections().some((item: SettingsSectionMeta) => item.editable);
+    }
+    const current = SETTINGS_SECTIONS.find((item: SettingsSectionMeta) => item.id === this.activeSection);
+    return current ? current.editable : false;
+  }
+
+  private setFeedback(msg: string, isError: boolean = false): void {
+    this.localNotice = msg;
+    this.localError = isError;
+  }
+
+  private updateModelAndContext(modelId: string): void {
+    this.editModel = modelId;
+    const resolved = resolveContextLimitTokens({ modelId: modelId, limits: this.modelContextLimits });
+    this.editContextLimit = String(resolved.tokens);
+  }
+
+  private async handleFetchCatalog(): Promise<void> {
+    if (this.fetchingCatalog || this.switching) { return; }
+    this.fetchingCatalog = true;
+    this.setFeedback('正在获取可用模型…', false);
+    try {
+      const remote = await this.onFetchCatalog(this.editBaseUrl, this.editProtocol, this.editApiKey);
+      const saved = this.savedCatalogForCurrentProvider();
+      const merged: string[] = [];
+      for (const id of remote) {
+        if (!merged.includes(id)) { merged.push(id); }
+      }
+      for (const id of saved) {
+        if (!merged.includes(id)) { merged.push(id); }
+      }
+      this.fetchedCatalog = merged;
+      this.catalogSelection = saved.length > 0 ? saved.slice() : remote.slice(0, 12);
+      this.catalogPickerOpen = true;
+      this.setFeedback('已读取 ' + remote.length + ' 个远程模型，勾选需要加入模型目录的项目。', false);
+    } catch (error) {
+      this.setFeedback('获取可用模型失败：' + (error as Error).message, true);
+    } finally {
+      this.fetchingCatalog = false;
+    }
+  }
+
+  private toggleCatalogItem(modelId: string): void {
+    if (this.catalogSelection.includes(modelId)) {
+      this.catalogSelection = this.catalogSelection.filter((item: string) => item !== modelId);
+    } else {
+      this.catalogSelection = this.catalogSelection.concat([modelId]);
+    }
+  }
+
+  private async confirmCatalogPicker(): Promise<void> {
+    const key = this.currentProviderKey();
+    await this.onSaveProviderCatalog(key, this.catalogSelection.slice());
+    this.catalogPickerOpen = false;
+    this.setFeedback('已更新提供方模型目录（' + this.catalogSelection.length + ' 个模型）。', false);
+  }
+
+  private async handleSave(): Promise<void> {
+    if (this.switching || this.isBusy) { return; }
+    this.setFeedback('', false);
+    try {
+      const section = this.activeSection;
+      if (section === 'model') {
+        const parsedLimit = parseContextLimitTokens(this.editContextLimit);
+        if (parsedLimit === undefined) {
+          this.setFeedback('上下文上限须为 ' + MIN_CONTEXT_LIMIT_TOKENS + ' 至 ' + MAX_CONTEXT_LIMIT_TOKENS + ' 之间的整数。', true);
+          return;
+        }
+        const maxOutStr = this.editMaxOutputTokens.trim();
+        let maxOut = 0;
+        if (maxOutStr) {
+          if (!/^[1-9]\d*$/.test(maxOutStr) || !Number.isSafeInteger(Number(maxOutStr))) {
+            this.setFeedback('输出上限须为正整数，留空使用服务默认值。', true);
+            return;
+          }
+          maxOut = Number(maxOutStr);
+        }
+        const nextLimits: Record<string, number> = {};
+        const limitKeys = Object.keys(this.editLimitsMap);
+        for (const k of limitKeys) {
+          const parsed = parseContextLimitTokens(this.editLimitsMap[k]);
+          if (parsed !== undefined) { nextLimits[k] = parsed; }
+        }
+        if (this.editModel.trim()) {
+          nextLimits[this.editModel.trim()] = parsedLimit;
+        }
+        await this.onSaveModel({
+          provider: this.editProvider,
+          protocol: this.editProtocol,
+          baseUrl: this.editBaseUrl,
+          endpointOverride: this.editEndpointOverride,
+          model: this.editModel,
+          contextLimitTokens: parsedLimit,
+          maxOutputTokens: maxOut,
+          apiKey: this.editApiKey,
+          sessionHeader: this.editSessionHeader,
+          modelContextLimits: nextLimits
+        });
+        this.editApiKey = '';
+        this.setFeedback('配置已保存，下一次任务会使用新配置。', false);
+      } else if (section === 'jev') {
+        const timeoutNum = Number(this.editJevTimeoutMs.trim() || String(DEFAULT_JEV_TIMEOUT_MS));
+        if (!Number.isInteger(timeoutNum) || timeoutNum < 100 || timeoutNum > 10000) {
+          this.setFeedback('请求超时须在 100 至 10000 毫秒之间。', true);
+          return;
+        }
+        await this.onSaveJev({
+          enabled: this.editJevEnabled,
+          endpoint: this.editJevEndpoint,
+          model: this.editJevModel,
+          apiKey: this.editJevKey,
+          timeoutMs: timeoutNum,
+          fallbackEnabled: this.editJevFallbackEnabled,
+          fallbackEndpoint: this.editJevFallbackEndpoint,
+          fallbackModel: this.editJevFallbackModel,
+          fallbackApiKey: this.editJevFallbackKey
+        });
+        this.editJevKey = '';
+        this.editJevFallbackKey = '';
+        this.setFeedback('配置已保存，下一次任务会使用新配置。', false);
+      } else if (section === 'personalization') {
+        await this.onSavePersonalization(this.editInstructions);
+        this.setFeedback('配置已保存，下一次任务会使用新配置。', false);
+      }
+    } catch (error) {
+      this.setFeedback((error as Error).message, true);
+    }
+  }
+
+  private recentRunIds(): string[] {
+    const ids: string[] = [];
+    for (const dec of this.routingDecisions) {
+      if (!ids.includes(dec.runId)) { ids.push(dec.runId); }
+      if (ids.length >= 8) { break; }
+    }
+    return ids;
+  }
+
+  private totalUsageSummary(): string {
+    let input = 0;
+    let output = 0;
+    let cached = 0;
+    for (const stat of this.phaseStats) {
+      input += stat.inputTokens;
+      output += stat.outputTokens;
+      cached += stat.cachedTokens;
+    }
+    if (input === 0 && output === 0) { return '暂无累计调用统计'; }
+    return '输入 ' + formatTokenCount(input) + ' · 输出 ' + formatTokenCount(output) +
+      ' · 缓存命中率 ' + computeCacheHitRate(input, cached);
+  }
+
+  private totalCacheHitRate(): string {
+    let input = 0;
+    let cached = 0;
+    for (const stat of this.phaseStats) {
+      input += stat.inputTokens;
+      cached += stat.cachedTokens;
+    }
+    return input > 0 ? computeCacheHitRate(input, cached) : '未知';
+  }
+
+  @Builder
+  private fieldRow(label: string, hint: string, value: string, onChange: (val: string) => void,
+    isPassword: boolean = false, subHint: string = '') {
+    Column({ space: 5 }) {
+      Text(label).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      if (subHint) {
+        Text(subHint).fontSize(11).fontColor($r('app.color.wb_muted'));
+      }
+      TextInput({ text: value, placeholder: hint })
+        .type(isPassword ? InputType.Password : InputType.Normal)
+        .height(38).width('100%').fontSize(13)
+        .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
+        .padding({ left: 10, right: 10 }).borderRadius(7)
+        .backgroundColor($r('app.color.wb_canvas'))
+        .border({ width: 1, color: $r('app.color.wb_border') })
+        .onChange(onChange);
+    }.width('100%').alignItems(HorizontalAlign.Start);
+  }
+
+  @Builder
+  private sectionCard(title: string, subtitle: string = '') {
+    Column({ space: 4 }) {
+      Text(title).fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
+      if (subtitle) {
+        Text(subtitle).fontSize(12).fontColor($r('app.color.wb_secondary'));
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start);
+  }
+
+  @Builder
+  private smallBtn(label: string, action: () => void, primary: boolean = false, enabled: boolean = true) {
+    Button(label, { type: ButtonType.Normal })
+      .height(34).fontSize(12).borderRadius(6).padding({ left: 12, right: 12 })
+      .fontColor(primary ? Color.White : $r('app.color.wb_text'))
+      .backgroundColor(primary ? $r('app.color.wb_blue') : $r('app.color.wb_surface'))
+      .border({ width: primary ? 0 : 1, color: $r('app.color.wb_border') })
+      .enabled(enabled && !this.switching)
+      .onClick(action);
+  }
+
+  @Builder
+  private renderModelSection() {
+    Column({ space: 14 }) {
+      this.sectionCard('模型配置', '配置全局默认模型连接与提供方模型目录。API 密钥由鸿蒙 Asset Store 安全加密存储。');
+
+      Column({ space: 12 }) {
+        Text('模型连接').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        if (this.profiles.length > 0) {
+          Row({ space: 8 }) {
+            Select(this.profiles.map((p: StoredModelProfile): SelectOption => {
+              return { value: p.model + ' · ' + p.baseUrl };
+            })).value('从已保存配置快速切换').layoutWeight(1).height(36)
+              .onSelect((index: number) => {
+                const p = this.profiles[index];
+                this.editProvider = p.provider || (p.baseUrl.endsWith('/responses') ? 'openai' : 'openai-chat');
+                this.editProtocol = p.protocol || (p.baseUrl.endsWith('/responses') ? 'responses' : 'chat-completions');
+                this.editBaseUrl = p.baseUrl.replace(/\/(?:chat\/completions|responses)$/, '');
+                this.editEndpointOverride = p.endpointOverride ?? '';
+                this.editSessionHeader = p.sessionHeader ?? '';
+                this.updateModelAndContext(p.model);
+                this.editApiKey = '';
+              });
+            if (this.editModel) {
+              this.smallBtn('删除配置', () => {
+                this.onDeleteProfile(this.currentBaseUrl, this.editModel);
+              }, false, !this.isBusy);
+            }
+          }.width('100%');
+        }
+
+        Column({ space: 5 }) {
+          Text('Provider').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Select(PROVIDER_OPTIONS.map((item): SelectOption => { return { value: item.label }; }))
+            .value(providerLabel(this.editProvider)).width('100%').height(38)
+            .onSelect((index: number) => {
+              const selected = PROVIDER_OPTIONS[index];
+              this.editProvider = selected.id;
+              this.editProtocol = selected.defaultProtocol;
+            });
+        }.width('100%').alignItems(HorizontalAlign.Start);
+
+        Column({ space: 5 }) {
+          Text('协议').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Select(PROTOCOL_OPTIONS.map((item): SelectOption => { return { value: item.label }; }))
+            .value(protocolLabel(this.editProtocol)).width('100%').height(38)
+            .onSelect((index: number) => {
+              this.editProtocol = PROTOCOL_OPTIONS[index].id;
+            });
+        }.width('100%').alignItems(HorizontalAlign.Start);
+
+        Column({ space: 5 }) {
+          Row({ space: 6 }) {
+            Text('模型').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+            if (this.editModel.trim() && this.savedCatalogForCurrentProvider().length > 0 &&
+              !this.savedCatalogForCurrentProvider().includes(this.editModel.trim())) {
+              Text('不在目录').fontSize(11).fontColor($r('app.color.wb_amber'));
+            }
+          }.width('100%');
+          Row({ space: 6 }) {
+            TextInput({ text: this.editModel, placeholder: '例如 gpt-5.2-codex / deepseek-chat' })
+              .height(38).layoutWeight(1).fontSize(13)
+              .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
+              .padding({ left: 10, right: 10 }).borderRadius(7)
+              .backgroundColor($r('app.color.wb_canvas'))
+              .border({ width: 1, color: $r('app.color.wb_border') })
+              .onChange((val: string) => { this.updateModelAndContext(val); });
+            if (this.savedCatalogForCurrentProvider().length > 0) {
+              Select(this.savedCatalogForCurrentProvider().map((id: string): SelectOption => { return { value: id }; }))
+                .value('目录').height(38)
+                .onSelect((index: number) => {
+                  const list = this.savedCatalogForCurrentProvider();
+                  if (index >= 0 && index < list.length) { this.updateModelAndContext(list[index]); }
+                });
+            }
+          }.width('100%');
+        }.width('100%').alignItems(HorizontalAlign.Start);
+
+        Row({ space: 10 }) {
+          Column({ space: 4 }) {
+            Text('上下文上限（token）').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+            TextInput({ text: this.editContextLimit, placeholder: '128000' })
+              .type(InputType.Number).height(38).width('100%').fontSize(13)
+              .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_canvas'))
+              .border({ width: 1, color: $r('app.color.wb_border'), radius: 7 })
+              .onChange((val: string) => { this.editContextLimit = val; });
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start);
+          Column({ space: 4 }) {
+            Text('单次输出上限（可选）').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+            TextInput({ text: this.editMaxOutputTokens, placeholder: '留空默认' })
+              .type(InputType.Number).height(38).width('100%').fontSize(13)
+              .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_canvas'))
+              .border({ width: 1, color: $r('app.color.wb_border'), radius: 7 })
+              .onChange((val: string) => { this.editMaxOutputTokens = val; });
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start);
+        }.width('100%');
+
+        this.fieldRow('Base URL', '例如 https://api.openai.com/v1', this.editBaseUrl,
+          (val: string) => { this.editBaseUrl = val; });
+        this.fieldRow('完整 Endpoint（可选）', '留空时由 Base URL 和协议生成', this.editEndpointOverride,
+          (val: string) => { this.editEndpointOverride = val; });
+        this.fieldRow('API 密钥',
+          this.hasSavedKey ? '此服务已安全保存密钥，留空继续使用' : '填写 API Key（无鉴权服务可留空）',
+          this.editApiKey, (val: string) => { this.editApiKey = val; }, true,
+          '密钥独立存储在鸿蒙设备凭据库（Asset Store），不会写入明文配置。');
+        this.fieldRow('会话 Header（可选）', '例如 x-opencode-session', this.editSessionHeader,
+          (val: string) => { this.editSessionHeader = val; });
+
+        Flex({ wrap: FlexWrap.Wrap }) {
+          this.smallBtn(this.fetchingCatalog ? '正在获取…' : '获取可用模型', () => { this.handleFetchCatalog(); },
+            false, !this.isBusy && !this.fetchingCatalog);
+          if (this.hasSavedKey) {
+            Row().width(8);
+            this.smallBtn('移除已存密钥', () => { this.onForgetKey(); }, false, !this.isBusy);
+          }
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+      Column({ space: 10 }) {
+        Row() {
+          Column({ space: 2 }) {
+            Text('模型目录').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+            Text('当前提供方：' + this.currentProviderKey()).fontSize(11).fontColor($r('app.color.wb_muted'));
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+          this.smallBtn(this.fetchingCatalog ? '正在获取…' : '获取可用模型', () => { this.handleFetchCatalog(); },
+            false, !this.isBusy && !this.fetchingCatalog);
+        }.width('100%');
+
+        if (this.catalogPickerOpen) {
+          Column({ space: 8 }) {
+            Text('勾选要加入本地模型目录的模型（' + this.catalogSelection.length + ' 已选）')
+              .fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
+            Scroll() {
+              Column({ space: 4 }) {
+                ForEach(this.fetchedCatalog, (modelId: string) => {
+                  Row({ space: 8 }) {
+                    Checkbox({ name: modelId, group: 'catalog' })
+                      .select(this.catalogSelection.includes(modelId))
+                      .onChange(() => this.toggleCatalogItem(modelId));
+                    Text(modelId).fontSize(12).fontFamily('monospace').fontColor($r('app.color.wb_text')).layoutWeight(1);
+                  }.width('100%').padding({ top: 3, bottom: 3 });
+                }, (modelId: string) => 'pick-' + modelId);
+              }.width('100%');
+            }.width('100%').constraintSize({ maxHeight: 180 });
+            Row({ space: 8 }) {
+              this.smallBtn('确认', () => { this.confirmCatalogPicker(); }, true);
+              this.smallBtn('取消', () => { this.catalogPickerOpen = false; });
+            }
+          }.width('100%').padding(10).backgroundColor($r('app.color.wb_user_bg'))
+            .border({ width: 1, color: $r('app.color.wb_blue'), radius: 7 });
+        }
+
+        if (this.savedCatalogForCurrentProvider().length === 0) {
+          Text('当前提供方暂无已保存的模型目录。点击「获取可用模型」拉取并选择常用模型，即可在对话输入框中按任务切换。')
+            .fontSize(12).fontColor($r('app.color.wb_secondary'));
+        } else {
+          ForEach(this.savedCatalogForCurrentProvider(), (modelId: string) => {
+            Row({ space: 8 }) {
+              Text(modelId).fontSize(12).fontFamily('monospace').fontColor($r('app.color.wb_text')).layoutWeight(1)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+              if (modelId === this.editModel.trim()) {
+                Text('与上方当前模型相同').fontSize(11).fontColor($r('app.color.wb_muted'));
+              } else {
+                Text('上限').fontSize(11).fontColor($r('app.color.wb_muted'));
+                TextInput({
+                  text: this.editLimitsMap[modelId] ??
+                    String(resolveContextLimitTokens({ modelId: modelId, limits: this.modelContextLimits }).tokens)
+                }).type(InputType.Number).width(92).height(30).fontSize(11)
+                  .backgroundColor($r('app.color.wb_canvas'))
+                  .border({ width: 1, color: $r('app.color.wb_border'), radius: 5 })
+                  .onChange((val: string) => {
+                    const next: Record<string, string> = {};
+                    const ks = Object.keys(this.editLimitsMap);
+                    for (const k of ks) { next[k] = this.editLimitsMap[k]; }
+                    next[modelId] = val;
+                    this.editLimitsMap = next;
+                  });
+              }
+            }.width('100%').padding({ top: 4, bottom: 4 });
+          }, (modelId: string) => 'cat-' + modelId);
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+      Column({ space: 10 }) {
+        Text('运行模式与远程连接（鸿蒙扩展）').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        Text('当前模式：' + (this.mode === 'local' ? '鸿蒙本机工作台' : this.mode === 'demo' ? '鸿蒙演示模式' : '鸿蒙 App Server'))
+          .fontSize(12).fontColor($r('app.color.wb_secondary'));
+        this.fieldRow('App Server 地址', 'wss://your-codex-host/app-server', this.editRemoteEndpoint,
+          (val: string) => { this.editRemoteEndpoint = val; });
+        this.fieldRow('远程项目目录', '/workspace', this.editRemoteProjectRoot,
+          (val: string) => { this.editRemoteProjectRoot = val; });
+        Flex({ wrap: FlexWrap.Wrap }) {
+          if (this.mode !== 'local') {
+            this.smallBtn('切换回本机工作台', () => {
+              this.onSwitchMode('local', this.editRemoteEndpoint, this.editRemoteProjectRoot);
+            }, true, !this.isBusy);
+            Row().width(8);
+          }
+          this.smallBtn('连接 App Server', () => {
+            this.onSwitchMode('remote', this.editRemoteEndpoint, this.editRemoteProjectRoot);
+          }, false, !this.isBusy);
+          Row().width(8);
+          this.smallBtn('使用演示模式', () => {
+            this.onSwitchMode('demo', this.editRemoteEndpoint, this.editRemoteProjectRoot);
+          }, false, !this.isBusy);
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+    }.width('100%').alignItems(HorizontalAlign.Start);
+  }
+
+  @Builder
+  private renderRoutingSection() {
+    Column({ space: 14 }) {
+      this.sectionCard('模型与路由', '查看全局默认模型、累计缓存命中率、各阶段调用统计与 Jev 路由决策轨迹。');
+
+      Column({ space: 8 }) {
+        Row() {
+          Text('全局默认模型').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+          Text(this.currentModel || '未配置').fontSize(13).fontFamily('monospace').fontColor($r('app.color.wb_accent_text'));
+        }.width('100%');
+        Text('在「模型配置」中修改；任务里另选的模型只属于该任务。').fontSize(11).fontColor($r('app.color.wb_muted'));
+        Divider().color($r('app.color.wb_soft_border'));
+        Row() {
+          Text('累计缓存命中率（全部任务）').fontSize(13).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+          Text(this.totalCacheHitRate()).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        }.width('100%');
+        Row() {
+          Text('累计用量（全部任务）').fontSize(13).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+          Text(this.totalUsageSummary()).fontSize(12).fontColor($r('app.color.wb_text'));
+        }.width('100%');
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+      Column({ space: 8 }) {
+        Text('分阶段调用统计').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        if (this.phaseStats.length === 0) {
+          Text('运行任务后将按规划、执行、验证等阶段记录调用与失败次数。').fontSize(12).fontColor($r('app.color.wb_muted'));
+        } else {
+          ForEach(this.phaseStats, (stat: PhaseEgressStat) => {
+            Row({ space: 8 }) {
+              Text(phaseDisplayName(stat.phase)).fontSize(13).fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.wb_text')).layoutWeight(1);
+              Text('调用 ' + stat.calls + ' 次 · 失败 ' + stat.failures + ' 次 · ' +
+                formatTokenCount(stat.inputTokens + stat.outputTokens) + ' tok')
+                .fontSize(12).fontColor($r('app.color.wb_secondary'));
+            }.width('100%').padding({ top: 4, bottom: 4 });
+          }, (stat: PhaseEgressStat) => stat.phase);
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+      Column({ space: 10 }) {
+        Text('最近路由决策轨迹').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        if (this.routingDecisions.length === 0) {
+          Text('暂无路由决策记录。启用 Jev 决策平面并运行任务后可在此回看每轮候选方案与采用理由。')
+            .fontSize(12).fontColor($r('app.color.wb_muted'));
+        } else {
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(this.recentRunIds(), (runId: string) => {
+              Button(runId.slice(-10), { type: ButtonType.Normal })
+                .height(28).fontSize(11).borderRadius(5).padding({ left: 8, right: 8 }).margin({ right: 6, bottom: 6 })
+                .fontColor(this.selectedRunId === runId ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'))
+                .backgroundColor(this.selectedRunId === runId ? $r('app.color.wb_selected') : $r('app.color.wb_canvas'))
+                .border({ width: 1, color: this.selectedRunId === runId ? $r('app.color.wb_blue') : $r('app.color.wb_border') })
+                .onClick(() => { this.selectedRunId = runId; });
+            }, (runId: string) => 'run-' + runId);
+          }
+          ForEach(
+            this.routingDecisions.filter((d: RoutingDecisionRecord) => !this.selectedRunId || d.runId === this.selectedRunId).slice(0, 12),
+            (dec: RoutingDecisionRecord) => {
+              Column({ space: 6 }) {
+                Row({ space: 6 }) {
+                  Text(dec.decisionType + ' · ' + dec.role).fontSize(13).fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.wb_text')).layoutWeight(1);
+                  Text(dec.usedFallback ? '降级生效' : '已采用').fontSize(11)
+                    .fontColor(dec.usedFallback ? $r('app.color.wb_amber') : $r('app.color.wb_green'));
+                }.width('100%');
+                Text('耗时 ' + dec.latencyMs + ' ms · ' + formatTimestamp(dec.createdAtMs) + ' · ' + dec.endpointLabel)
+                  .fontSize(11).fontColor($r('app.color.wb_muted'));
+                ForEach(dec.options, (opt: RoutingOptionRecord) => {
+                  Row({ space: 6 }) {
+                    Text(opt.adopted ? '✓ 已采用' : '○ 未采用').fontSize(11)
+                      .fontColor(opt.adopted ? $r('app.color.wb_green') : $r('app.color.wb_muted'));
+                    Text(opt.label + ' · ' + opt.reason).fontSize(12).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+                  }.width('100%');
+                }, (opt: RoutingOptionRecord) => dec.id + '-' + opt.id);
+              }.width('100%').alignItems(HorizontalAlign.Start).padding(10)
+                .backgroundColor($r('app.color.wb_canvas'))
+                .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
+            },
+            (dec: RoutingDecisionRecord) => dec.id
+          );
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+    }.width('100%').alignItems(HorizontalAlign.Start);
+  }
+
+  @Builder
+  private renderJevSection() {
+    Column({ space: 14 }) {
+      this.sectionCard('Jev 决策平面', '配置 System One 角色路由、超时与主模型不可用时的 Google（OpenCode Go）降级通道。');
+
+      Column({ space: 12 }) {
+        Row({ space: 8 }) {
+          Column({ space: 2 }) {
+            Text('启用 Jev').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+            Text('启用后由 Jev 决定直接执行或启用规划 → 执行 → 复核多角色流程。')
+              .fontSize(11).fontColor($r('app.color.wb_secondary'));
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+          Toggle({ type: ToggleType.Switch, isOn: this.editJevEnabled })
+            .onChange((val: boolean) => { this.editJevEnabled = val; });
+        }.width('100%');
+
+        this.fieldRow('Jev 模型', DEFAULT_JEV_MODEL, this.editJevModel, (val: string) => { this.editJevModel = val; });
+        this.fieldRow('Jev Endpoint（含端口）', '例如 http://127.0.0.1:8787/decide', this.editJevEndpoint,
+          (val: string) => {
+            if (this.editJevEndpoint !== val) { this.editJevKey = ''; }
+            this.editJevEndpoint = val;
+          });
+        this.fieldRow('Jev API 密钥',
+          this.jevHasSavedKey && this.editJevEndpoint === this.jevEndpoint ? '已安全保存在此设备，留空继续使用' : '填写 Jev 独立 API 密钥',
+          this.editJevKey, (val: string) => { this.editJevKey = val; }, true);
+        this.fieldRow('请求超时（毫秒）', '100 - 10000（默认 1200）', this.editJevTimeoutMs,
+          (val: string) => { this.editJevTimeoutMs = val; });
+
+        if (this.jevHasSavedKey && this.editJevEndpoint === this.jevEndpoint) {
+          this.smallBtn('移除 Jev 密钥', () => { this.onForgetJevKey(); }, false, !this.isBusy);
+        }
+
+        Divider().color($r('app.color.wb_border')).margin({ top: 4, bottom: 4 });
+        Text('主模型不可用时降级到 Google（OpenCode Go）')
+          .fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
+
+        Row({ space: 8 }) {
+          Text('启用不可用降级').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+          Toggle({ type: ToggleType.Switch, isOn: this.editJevFallbackEnabled })
+            .onChange((val: boolean) => { this.editJevFallbackEnabled = val; });
+        }.width('100%');
+
+        this.fieldRow('降级模型', DEFAULT_JEV_FALLBACK_MODEL, this.editJevFallbackModel,
+          (val: string) => { this.editJevFallbackModel = val; });
+        this.fieldRow('降级 Endpoint（含端口）', DEFAULT_JEV_FALLBACK_ENDPOINT, this.editJevFallbackEndpoint,
+          (val: string) => {
+            if (this.editJevFallbackEndpoint !== val) { this.editJevFallbackKey = ''; }
+            this.editJevFallbackEndpoint = val;
+          });
+        this.fieldRow('降级 API 密钥',
+          this.jevFallbackHasSavedKey && this.editJevFallbackEndpoint === this.jevFallbackEndpoint ?
+            '已安全保存在此设备，留空继续使用' : '填写降级通道 API 密钥',
+          this.editJevFallbackKey, (val: string) => { this.editJevFallbackKey = val; }, true);
+
+        if (this.jevFallbackHasSavedKey && this.editJevFallbackEndpoint === this.jevFallbackEndpoint) {
+          this.smallBtn('移除降级密钥', () => { this.onForgetFallbackJevKey(); }, false, !this.isBusy);
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+    }.width('100%').alignItems(HorizontalAlign.Start);
+  }
+
+  @Builder
+  private renderPersonalizationSection() {
+    Column({ space: 14 }) {
+      this.sectionCard('个性化', '配置系统级回复风格与行为约定，从下一次任务起自动生效；清空并保存即可停用。');
+
+      Column({ space: 10 }) {
+        Text('自定义指令').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        Text('希望助手如何回复？').fontSize(13).fontColor($r('app.color.wb_text'));
+        Text('例如：每次回复都使用中文；先给结论，再解释原因。').fontSize(11).fontColor($r('app.color.wb_muted'));
+        TextArea({ text: this.editInstructions, placeholder: '每次回复都使用中文，保持简洁。' })
+          .width('100%').height(180).maxLength(8000).fontSize(13)
+          .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
+          .backgroundColor($r('app.color.wb_canvas'))
+          .border({ width: 1, color: $r('app.color.wb_border'), radius: 7 })
+          .onChange((val: string) => { this.editInstructions = val; });
+        Text(this.editInstructions.length + ' / 8000 字符').fontSize(11).fontColor($r('app.color.wb_muted'));
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+    }.width('100%').alignItems(HorizontalAlign.Start);
+  }
+
+  @Builder
+  private renderStorageSection() {
+    Column({ space: 14 }) {
+      this.sectionCard('存储', '查看本机工作台存储占用、配置文件路径，并归档 14 天前的旧会话与清理孤立图片。');
+
+      Column({ space: 10 }) {
+        Row() {
+          Text('数据库 / 工作台占用').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+          Text(this.storageSummary ?
+            formatBytes(this.storageSummary.usedBytes) + ' / ' + formatBytes(this.storageSummary.maxBytes) +
+            '（' + this.storageSummary.percent + '%）· ' + this.storageSummary.statusLabel :
+            '正在统计…')
+            .fontSize(12).fontColor($r('app.color.wb_secondary'));
+        }.width('100%');
+        if (this.storageSummary) {
+          Progress({ value: this.storageSummary.percent, total: 100, type: ProgressType.Linear })
+            .width('100%').color($r('app.color.wb_blue'));
+        }
+        Divider().color($r('app.color.wb_soft_border'));
+        Row() {
+          Text('模型配置路径').fontSize(13).fontColor($r('app.color.wb_secondary'));
+          Blank();
+          Text(this.configFilePath).fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_muted'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '65%' });
+        }.width('100%');
+        Row() {
+          Text('运行投影版本').fontSize(13).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+          Text('v1.0').fontSize(12).fontFamily('monospace').fontColor($r('app.color.wb_text'));
+        }.width('100%');
+        Row() {
+          Text('时间线').fontSize(13).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+          Text(this.timelineCount + ' 条当前窗口记录').fontSize(12).fontColor($r('app.color.wb_text'));
+        }.width('100%');
+        Row({ space: 8 }) {
+          this.smallBtn('归档旧记录并压缩', () => {
+            this.onArchiveStale().then((msg: string) => {
+              this.setFeedback(msg || '已完成旧记录归档与空间压缩。', false);
+            }).catch((err: Error) => {
+              this.setFeedback('归档失败：' + err.message, true);
+            });
+          }, true, !this.isBusy && this.mode === 'local');
+          this.smallBtn('刷新占用统计', () => { this.onRefreshStorage(); }, false, this.mode === 'local');
+        }.margin({ top: 6 });
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+    }.width('100%').alignItems(HorizontalAlign.Start);
+  }
+
+  @Builder
+  private renderArchiveSection() {
+    Column({ space: 14 }) {
+      this.sectionCard('已归档', '管理已隐藏的项目和历史会话；可随时恢复到侧边栏列表，或直接查看会话内容。');
+
+      Column({ space: 8 }) {
+        Text('已归档项目（' + this.archivedProjects.length + '）')
+          .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        if (this.archivedProjects.length === 0) {
+          Text('暂无已归档项目。').fontSize(12).fontColor($r('app.color.wb_muted'));
+        } else {
+          ForEach(this.archivedProjects, (proj: ArchivedProject) => {
+            Row({ space: 8 }) {
+              Column({ space: 2 }) {
+                Text(proj.name).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+                Text('归档于 ' + formatTimestamp(proj.archivedAtMs)).fontSize(11).fontColor($r('app.color.wb_muted'));
+              }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+              this.smallBtn('恢复项目', () => {
+                this.onRestoreProject(proj.id).then(() => {
+                  this.setFeedback('已恢复项目「' + proj.name + '」。', false);
+                });
+              }, false, !this.isBusy);
+            }.width('100%').padding(8).backgroundColor($r('app.color.wb_canvas')).borderRadius(6);
+          }, (proj: ArchivedProject) => proj.id + '-' + proj.archivedAtMs);
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+      Column({ space: 8 }) {
+        Text('已归档会话（' + this.archivedTasks.length + ' / ' + this.archivedTasks.length + '）')
+          .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        if (this.archivedTasks.length === 0) {
+          Text('暂无已归档会话。').fontSize(12).fontColor($r('app.color.wb_muted'));
+        } else {
+          ForEach(this.archivedTasks, (entry: ArchivedTask) => {
+            Row({ space: 8 }) {
+              Column({ space: 2 }) {
+                Text(entry.task.title).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'))
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+                Text(entry.task.messages.length + ' 条消息 · 归档于 ' + formatTimestamp(entry.archivedAtMs))
+                  .fontSize(11).fontColor($r('app.color.wb_muted'));
+              }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+              this.smallBtn('查看会话', () => { this.onViewArchivedTask(entry.task); }, false, !this.isBusy);
+              this.smallBtn('恢复到列表', () => {
+                this.onRestoreTask(entry.task.threadId).then(() => {
+                  this.setFeedback('已恢复会话「' + entry.task.title + '」。', false);
+                });
+              }, false, !this.isBusy);
+            }.width('100%').padding(8).backgroundColor($r('app.color.wb_canvas')).borderRadius(6);
+          }, (entry: ArchivedTask) => entry.task.threadId + '-' + entry.archivedAtMs);
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+    }.width('100%').alignItems(HorizontalAlign.Start);
+  }
+
+  @Builder
+  private renderSectionById(sectionId: string) {
+    if (sectionId === 'model') {
+      this.renderModelSection();
+    } else if (sectionId === 'routing') {
+      this.renderRoutingSection();
+    } else if (sectionId === 'jev') {
+      this.renderJevSection();
+    } else if (sectionId === 'personalization') {
+      this.renderPersonalizationSection();
+    } else if (sectionId === 'storage') {
+      this.renderStorageSection();
+    } else {
+      this.renderArchiveSection();
+    }
+  }
+
+  @Builder
+  private renderNavRail() {
+    Column({ space: 8 }) {
+      Button('← 返回应用', { type: ButtonType.Normal })
+        .width('100%').height(34).fontSize(13).fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_hover')).borderRadius(6)
+        .onClick(() => this.onClose());
+      TextInput({ text: this.searchQuery, placeholder: '搜索设置…' })
+        .height(34).width('100%').fontSize(12)
+        .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
+        .backgroundColor($r('app.color.wb_canvas')).border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
+        .onChange((val: string) => { this.searchQuery = val; });
+      Text('个人').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted')).margin({ top: 4 });
+      Column({ space: 3 }) {
+        ForEach(SETTINGS_SECTIONS, (sec: SettingsSectionMeta) => {
+          Button(sec.label, { type: ButtonType.Normal })
+            .width('100%').height(36).fontSize(13)
+            .fontWeight(this.activeSection === sec.id ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.activeSection === sec.id ? $r('app.color.wb_accent_text') : $r('app.color.wb_text'))
+            .backgroundColor(this.activeSection === sec.id ? $r('app.color.wb_selected') : Color.Transparent)
+            .borderRadius(6)
+            .onClick(() => {
+              this.activeSection = sec.id;
+              this.searchQuery = '';
+              this.localNotice = '';
+              if (sec.id === 'storage') { this.onRefreshStorage(); }
+            });
+        }, (sec: SettingsSectionMeta) => sec.id);
+      }.width('100%');
+      Blank();
+      Text('dda · 设置').fontSize(11).fontColor($r('app.color.wb_muted'));
+    }.width(204).height('100%').padding(14).alignItems(HorizontalAlign.Start)
+      .backgroundColor($r('app.color.wb_surface'))
+      .border({ width: { right: 1 }, color: $r('app.color.wb_border') });
+  }
+
+  @Builder
+  private renderSaveFooter() {
+    Column({ space: 6 }) {
+      if (this.localNotice || this.notice) {
+        Text(this.localNotice || this.notice)
+          .fontSize(12)
+          .fontColor(this.localError || this.noticeIsError ? $r('app.color.wb_red') : $r('app.color.wb_green'))
+          .width('100%');
+      }
+      Row({ space: 8 }) {
+        Text(this.configFilePath).fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_muted'))
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1);
+        this.smallBtn('取消', () => this.onClose());
+        this.smallBtn('保存配置', () => { this.handleSave(); }, true, !this.isBusy && this.mode === 'local');
+      }.width('100%');
+    }.width('100%').padding({ left: 18, right: 18, top: 10, bottom: 12 })
+      .backgroundColor($r('app.color.wb_surface'))
+      .border({ width: { top: 1 }, color: $r('app.color.wb_border') });
+  }
+
+  build() {
+    if (this.availableWidth > 760) {
+      Row() {
+        this.renderNavRail();
+        Column() {
+          Scroll() {
+            Column({ space: 16 }) {
+              if (this.searchQuery.trim().length > 0) {
+                if (this.visibleSections().length === 0) {
+                  Text('没有找到匹配的设置，请尝试“模型”“Jev”“个性化”或“已归档”。')
+                    .fontSize(13).fontColor($r('app.color.wb_secondary')).padding(20);
+                } else {
+                  ForEach(this.visibleSections(), (sec: SettingsSectionMeta) => {
+                    this.renderSectionById(sec.id);
+                  }, (sec: SettingsSectionMeta) => 'search-' + sec.id);
+                }
+              } else {
+                this.renderSectionById(this.activeSection);
+              }
+            }.width('100%').padding(20).alignItems(HorizontalAlign.Start);
+          }.layoutWeight(1).width('100%').align(Alignment.Top).scrollBar(BarState.Auto);
+          if (this.showSaveBar()) {
+            this.renderSaveFooter();
+          } else if (this.localNotice || this.notice) {
+            Text(this.localNotice || this.notice)
+              .fontSize(12).width('100%').padding({ left: 18, right: 18, top: 8, bottom: 10 })
+              .fontColor(this.localError || this.noticeIsError ? $r('app.color.wb_red') : $r('app.color.wb_green'));
+          }
+        }.layoutWeight(1).height('100%').backgroundColor($r('app.color.wb_canvas'));
+      }.width('100%').height('100%');
+    } else {
+      Column() {
+        Row({ space: 8 }) {
+          Button('← 返回', { type: ButtonType.Normal }).height(32).fontSize(12).borderRadius(6)
+            .padding({ left: 10, right: 10 }).fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_hover'))
+            .onClick(() => this.onClose());
+          TextInput({ text: this.searchQuery, placeholder: '搜索设置…' })
+            .height(32).layoutWeight(1).fontSize(12).backgroundColor($r('app.color.wb_canvas'))
+            .border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
+            .onChange((val: string) => { this.searchQuery = val; });
+        }.width('100%').padding({ left: 12, right: 12, top: 10, bottom: 6 })
+          .backgroundColor($r('app.color.wb_surface'));
+        Scroll() {
+          Row({ space: 6 }) {
+            ForEach(SETTINGS_SECTIONS, (sec: SettingsSectionMeta) => {
+              Button(sec.label, { type: ButtonType.Normal }).height(30).fontSize(12).borderRadius(6)
+                .padding({ left: 10, right: 10 })
+                .fontColor(this.activeSection === sec.id ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'))
+                .backgroundColor(this.activeSection === sec.id ? $r('app.color.wb_selected') : $r('app.color.wb_canvas'))
+                .onClick(() => {
+                  this.activeSection = sec.id;
+                  this.searchQuery = '';
+                  if (sec.id === 'storage') { this.onRefreshStorage(); }
+                });
+            }, (sec: SettingsSectionMeta) => 'm-' + sec.id);
+          }.padding({ left: 12, right: 12, bottom: 8 });
+        }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+          .backgroundColor($r('app.color.wb_surface'))
+          .border({ width: { bottom: 1 }, color: $r('app.color.wb_border') });
+        Scroll() {
+          Column({ space: 14 }) {
+            if (this.searchQuery.trim().length > 0 && this.visibleSections().length === 0) {
+              Text('没有找到匹配的设置，请尝试“模型”“Jev”“个性化”或“已归档”。')
+                .fontSize(13).fontColor($r('app.color.wb_secondary')).padding(16);
+            } else if (this.searchQuery.trim().length > 0) {
+              ForEach(this.visibleSections(), (sec: SettingsSectionMeta) => {
+                this.renderSectionById(sec.id);
+              }, (sec: SettingsSectionMeta) => 'ms-' + sec.id);
+            } else {
+              this.renderSectionById(this.activeSection);
+            }
+          }.width('100%').padding(14).alignItems(HorizontalAlign.Start);
+        }.layoutWeight(1).width('100%').align(Alignment.Top).backgroundColor($r('app.color.wb_canvas'));
+        if (this.showSaveBar()) {
+          this.renderSaveFooter();
+        }
+      }.width('100%').height('100%');
+    }
+  }
+}

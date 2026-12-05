@@ -94,7 +94,8 @@ const PATH_EVENT_TOOLS = new Set([
   'file.patch',
   'file.diff',
   'presentation.inspect_style',
-  'presentation.build'
+  'presentation.build',
+  'drama.build'
 ]);
 
 // Bounded display fields for process and workspace/file tools so the timeline can show the exact target.
@@ -171,6 +172,7 @@ const LARGE_ARGUMENT_TOOLS = new Set([
   'file.patch',
   'file.diff',
   'presentation.build',
+  'drama.build',
   'network.request',
   'shell.execute',
   'test.execute'
@@ -289,16 +291,18 @@ const maxToolArgumentCharsFor = (toolName) => {
   return MAX_TOOL_ARGUMENT_CHARS;
 };
 
-const parseToolArgument = (value, { toolName } = {}) => {
+const parseToolArgument = (value, { toolName, truncated = false } = {}) => {
   const maxChars = maxToolArgumentCharsFor(toolName);
   const label = toolName || 'tool';
   if (typeof value !== 'string' || value.length < 2) {
     return {
       ok: false,
       error: {
-        code: 'TOOL_CALL_ARGUMENTS_INVALID',
-        message: `Tool call arguments for ${label} were missing or malformed (expected a JSON object string). Retry with valid JSON arguments.`,
-        nextAction: 'FIX_TOOL_ARGUMENTS_JSON'
+        code: truncated ? 'TOOL_CALL_ARGUMENTS_INVALID_JSON' : 'TOOL_CALL_ARGUMENTS_INVALID',
+        message: truncated
+          ? `Tool call arguments for ${label} were truncated by the model output token limit before valid JSON completed. Retry with noticeably shorter, more compact JSON arguments or split large writes into smaller calls.`
+          : `Tool call arguments for ${label} were missing or malformed (expected a JSON object string). Retry with valid JSON arguments.`,
+        nextAction: truncated ? 'SPLIT_OR_SHRINK_ARGUMENTS' : 'FIX_TOOL_ARGUMENTS_JSON'
       }
     };
   }
@@ -320,8 +324,10 @@ const parseToolArgument = (value, { toolName } = {}) => {
       ok: false,
       error: {
         code: 'TOOL_CALL_ARGUMENTS_INVALID_JSON',
-        message: `Tool call arguments for ${label} were not valid JSON (possibly truncated by output token limit or containing malformed escapes). Retry with valid, shorter JSON arguments or split large writes into smaller calls.`,
-        nextAction: 'FIX_TOOL_ARGUMENTS_JSON'
+        message: truncated
+          ? `Tool call arguments for ${label} were truncated by the model output token limit before valid JSON completed. Retry with noticeably shorter, more compact JSON arguments or split large writes into smaller calls.`
+          : `Tool call arguments for ${label} were not valid JSON (possibly truncated by output token limit or containing malformed escapes). Retry with valid, shorter JSON arguments or split large writes into smaller calls.`,
+        nextAction: truncated ? 'SPLIT_OR_SHRINK_ARGUMENTS' : 'FIX_TOOL_ARGUMENTS_JSON'
       }
     };
   }
@@ -621,13 +627,38 @@ export const normalizeModelToolArguments = (toolName, args, definition) => {
         if (alias === 'regex' && !hasOwnKey(target, 'isRegex')) target.isRegex = true;
       }
     );
-    remapFirst('glob', ['include', 'fileGlob', 'filePattern'], (value) => typeof value === 'string' && value.length > 0);
-    remapFirst('maxMatches', ['maxResults', 'limit'], (value) => Number.isInteger(value));
-    remapFirst('contextLines', ['context'], (value) => Number.isInteger(value));
-    remapFirst('caseSensitive', ['ignoreCase', 'caseInsensitive'], (value) => typeof value === 'boolean', (value) => !value);
+    remapFirst('glob', ['include', 'fileGlob', 'filePattern', 'file_glob', 'file_pattern'], (value) => typeof value === 'string' && value.length > 0);
+    remapFirst('maxMatches', ['maxResults', 'maxLines', 'maxCount', 'maxHits', 'limit', 'headLimit', 'head_limit', 'max_matches', 'max_results', 'max_lines'], (value) => Number.isInteger(value));
+    remapFirst('contextLines', ['context', 'context_lines'], (value) => Number.isInteger(value));
+    remapFirst('isRegex', ['regex', 'useRegex', 'use_regex', 'is_regex'], (value) => typeof value === 'boolean');
+    remapFirst('caseSensitive', ['ignoreCase', 'caseInsensitive', 'ignore_case', 'case_insensitive'], (value) => typeof value === 'boolean', (value) => !value);
+    remapFirst('caseSensitive', ['case_sensitive'], (value) => typeof value === 'boolean');
+  } else if (toolName === 'workspace.read' || toolName === 'kernel.workspace_read') {
+    const supportsLineRange = !properties || (hasOwnKey(properties, 'startLine') && hasOwnKey(properties, 'endLine'));
+    if (supportsLineRange) {
+      for (const alias of ['maxLines', 'max_lines']) {
+        if (!hasOwnKey(nextArgs, alias)) continue;
+        if (properties && hasOwnKey(properties, alias)) continue;
+        const value = nextArgs[alias];
+        if (!Number.isInteger(value) || value < 1) continue;
+        const hasStart = hasOwnKey(nextArgs, 'startLine') && nextArgs.startLine !== undefined;
+        if (hasStart && (!Number.isInteger(nextArgs.startLine) || nextArgs.startLine < 1)) continue;
+        const target = ensureClone();
+        if (!hasOwnKey(target, 'endLine') || target.endLine === undefined) {
+          const startLine = hasStart ? target.startLine : 1;
+          if (!hasStart) target.startLine = startLine;
+          target.endLine = startLine + value - 1;
+          normalized.push(`${alias}->${hasStart ? 'endLine' : 'startLine/endLine'}`);
+        } else {
+          normalized.push(`drop:${alias}`);
+        }
+        delete target[alias];
+        break;
+      }
+    }
   } else if (toolName === 'workspace.find' || toolName === 'kernel.workspace_find') {
     remapFirst('pattern', ['query', 'glob', 'name'], (value) => typeof value === 'string');
-    remapFirst('maxResults', ['maxMatches', 'limit'], (value) => Number.isInteger(value));
+    remapFirst('maxResults', ['maxMatches', 'limit', 'max_results', 'max_matches'], (value) => Number.isInteger(value));
   } else if (toolName === 'shell.execute' || toolName === 'test.execute') {
     const isPositiveInt = (value) => Number.isInteger(value) && value >= 1;
     remapFirst('maxOutputChars', ['maxOutput', 'maxChars', 'maxOutputLength', 'maxInput'], isPositiveInt);
@@ -734,7 +765,7 @@ export const buildExposedToolNameResolver = (exposedTools) => {
   };
 };
 
-const collectToolCalls = (calls, resolveToolName = (name) => name) => {
+const collectToolCalls = (calls, resolveToolName = (name) => name, { streamFinishKind } = {}) => {
   const ordered = [...calls.values()].sort((left, right) => left.index - right.index);
   const maxCalls = resolveMaxToolCallsPerRound();
   if (maxCalls !== Infinity && ordered.length > maxCalls) throw new Error('TOOL_CALL_LIMIT');
@@ -749,7 +780,10 @@ const collectToolCalls = (calls, resolveToolName = (name) => name) => {
     if (canonicalName !== call.name) {
       logger.info(`tool name canonicalized | from=${call.name} | to=${canonicalName}`);
     }
-    const parsed = parseToolArgument(call.arguments ?? '{}', { toolName: canonicalName });
+    const parsed = parseToolArgument(call.arguments ?? '{}', {
+      toolName: canonicalName,
+      truncated: call.truncated === true || streamFinishKind === 'max-tokens'
+    });
     if (!parsed.ok) {
       return { id: call.id, name: canonicalName, arguments: '{}', argumentError: parsed.error };
     }
@@ -862,13 +896,6 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
       if (recoveryContinuation) messages.push(createUserMessage({
         content: [{ type: 'text', text: `${RECOVERY_CONTINUATION_INSTRUCTION}\n\n${recoveryContinuation}\n\nCurrent user goal and authorized step:\n${boundedPrompt}` }], source: { kind: 'user' }
       }));
-      const system = queryTask
-        ? `${executorSystemInstruction(filesystemAccess, { profile: 'query' })}\n\n${QUERY_INSTRUCTION}`
-        : readOnlyWorkspaceTask
-          ? `${executorSystemInstruction(filesystemAccess, { profile: 'readonly' })}\n\n${READONLY_WORKSPACE_INSTRUCTION}`
-          : researchTask
-            ? `${executorSystemInstruction(filesystemAccess, { profile: 'readonly' })}\n\n${RESEARCH_INSTRUCTION}`
-            : executorSystemInstruction(filesystemAccess);
       const toolDefinitions = new Map(activeToolRegistry.list().map((tool) => [tool.name, tool]));
       const allowedTool = (name) => (!executorTools || executorTools.includes(name)) && executionToolAllowed(executionProfileId, name, toolDefinitions.get(name)) && (!readOnlyStep
         || isNetworkUrlReviewTool(name) || name === 'shell.execute'
@@ -876,6 +903,14 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         || (toolDefinitions.get(name)?.readOnly === true
           && !['kernel.session_set', 'kernel.session_delete', 'kernel.host_request'].includes(name)));
       const tools = toolSchemas(activeToolRegistry).filter((tool) => allowedTool(tool.name));
+      const allowSubagents = tools.some((tool) => tool.name === 'subagent.run_parallel');
+      const system = queryTask
+        ? `${executorSystemInstruction(filesystemAccess, { profile: 'query' })}\n\n${QUERY_INSTRUCTION}`
+        : readOnlyWorkspaceTask
+          ? `${executorSystemInstruction(filesystemAccess, { profile: 'readonly', allowSubagents })}\n\n${READONLY_WORKSPACE_INSTRUCTION}`
+          : researchTask
+            ? `${executorSystemInstruction(filesystemAccess, { profile: 'readonly', allowSubagents })}\n\n${RESEARCH_INSTRUCTION}`
+            : executorSystemInstruction(filesystemAccess, { allowSubagents });
       const resolveToolName = buildExposedToolNameResolver(tools);
       let text = '';
       let reasoningChars = 0;
@@ -1080,6 +1115,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         const toolMarkers = ['<｜DSML｜ calls>', '<｜DSML｜ invoke', '<tool_call>', '<function_calls>'];
         let leakedToolCall = false;
         let streamAttempt = 0;
+        let streamFinishKind;
         const projectBuild = round === 1 && !readOnlyStep && !finishing && allowedTool('shell.execute')
           ? takeProjectBuildCommand?.() : undefined;
         const alternateUrl = recoverEmptyPage && recoveryAttempts < 2 && !finishing && allowedTool(WEB_FETCH)
@@ -1098,6 +1134,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             break;
           }
           callsByIndex = new Map();
+          streamFinishKind = undefined;
           turnText = '';
           turnReasoning = '';
           leakedToolCall = false;
@@ -1148,7 +1185,8 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   index: Number.isInteger(chunk.index) ? chunk.index : callsByIndex.size,
                   id: chunk.id,
                   name: chunk.name,
-                  arguments: chunk.arguments
+                  arguments: chunk.arguments,
+                  ...(chunk.truncated === true ? { truncated: true } : {})
                 });
                 await onEvent?.({
                   kind: 'tool.call_delta',
@@ -1178,6 +1216,9 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') {
                 const index = Number.isInteger(chunk.index) ? chunk.index : callsByIndex.size;
                 callsByIndex.set(index, { index, ...chunk.block });
+              }
+              if (chunk.type === 'finish') {
+                streamFinishKind = chunk.reason?.kind;
               }
               // Q-r2-6: finish_reason "error" without failure is still an error.
               if (chunk.type === 'finish' && chunk.reason?.kind === 'error') {
@@ -1225,7 +1266,8 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             // CONNECT/HTTP are owned by the fetch layer — never wrap again at round level.
             if (phase === 'CONNECT' || phase === 'HTTP') throw error;
             if (String(error?.message ?? '').startsWith('MODEL_PROVIDER_REJECTED')
-              || String(error?.message ?? '').startsWith('MODEL_REQUEST_REJECTED')) throw error;
+              || String(error?.message ?? '').startsWith('MODEL_REQUEST_REJECTED')
+              || error?.name === 'ToolCallNormalizationError') throw error;
             const streamPhase = phase === 'STREAM' || phase === undefined;
             const canRetry = streamPhase
               && executedToolsThisRound === 0
@@ -1236,7 +1278,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               if (streamPhase && (phase === 'STREAM' || /terminated|fetch failed|ECONN|UND_ERR|MODEL_STREAM_ERROR/i.test(String(error?.message ?? '')))) {
                 throw Object.assign(new Error('MODEL_TRANSPORT'), {
                   transportPhase: 'STREAM',
-                  transportCause: String(error?.message ?? error).slice(0, 40),
+                  transportCause: String(error?.message ?? error).slice(0, 160),
                   transportAttempts: streamAttempt + 1,
                   cause: error
                 });
@@ -1264,7 +1306,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             continue;
           }
         }
-        const calls = finishing ? [] : collectToolCalls(callsByIndex, resolveToolName);
+        const calls = finishing ? [] : collectToolCalls(callsByIndex, resolveToolName, { streamFinishKind });
         if (leakedToolCall) {
           turnText = turnText.slice(0, Math.min(...toolMarkers.map(tag => turnText.indexOf(tag)).filter(i => i >= 0)));
           if (!calls.length) {
@@ -1574,7 +1616,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               }
               if (output?.path && output.ok !== false) {
                 const currentDigest = isWorkspaceContentTool(call.name) ? output.digest
-                  : ['file.write', 'file.patch', 'presentation.build'].includes(call.name) ? output.contentDigest : undefined;
+                  : ['file.write', 'file.patch', 'presentation.build', 'drama.build'].includes(call.name) ? output.contentDigest : undefined;
                 if (currentDigest) observedFileDigests.set(pathKey(output.path), currentDigest);
                 if (['workspace.list', 'kernel.workspace_list', 'workspace.find', 'kernel.workspace_find', 'workspace.repo_overview'].includes(call.name)) {
                   rememberRecentDirectory(output.path);
@@ -1862,7 +1904,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               }
             }
           }
-          if (!isError && (call.name === 'file.write' || call.name === 'file.patch' || call.name === 'presentation.build')) {
+          if (!isError && (call.name === 'file.write' || call.name === 'file.patch' || call.name === 'presentation.build' || call.name === 'drama.build')) {
             repair?.observeEdit(call.name, output);
             successfulWritesThisRun += 1;
           }
@@ -1958,7 +2000,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                     }
                   }
                 : {}),
-              ...(!isError && ['file.write', 'file.patch', 'presentation.build'].includes(call.name)
+              ...(!isError && ['file.write', 'file.patch', 'presentation.build', 'drama.build'].includes(call.name)
                 ? { writtenFile: { path: output.path, contentDigest: output.contentDigest } } : {}),
               preview: encoded.slice(0, 2048), truncated: encoded.length > 2048,
               decisionClaim: toolResultDecisionClaim(call.name, !isError && call.name === WEB_FETCH

@@ -282,6 +282,15 @@ const finishKind = (reason) => {
 
 const asToolCallChunk = (call) => ({ type: 'tool-call', ...call });
 
+// Argument-level normalization failures are recoverable by task-runner, which
+// returns a structured tool-result error so the model can fix malformed JSON
+// or shrink truncated payloads instead of blindly retrying as MODEL_TRANSPORT.
+const RECOVERABLE_ARGUMENT_ERROR_CODES = new Set([
+  'TOOL_CALL_ARGUMENTS_INVALID_JSON',
+  'TOOL_CALL_ARGUMENTS_NOT_OBJECT',
+  'TOOL_CALL_INVALID_ARGUMENTS_TYPE'
+]);
+
 /*
  * Responses streams identify a function call with both an output-item id and
  * a call_id. Argument deltas are keyed by output item, so retain aliases for
@@ -335,7 +344,7 @@ const createResponsesToolState = () => {
     return state;
   };
 
-  const complete = (state) => {
+  const complete = (state, { truncated = false } = {}) => {
     if (!state || emitted.has(state)) return undefined;
     const item = {
       type: 'function_call',
@@ -344,7 +353,21 @@ const createResponsesToolState = () => {
       name: state.name,
       arguments: state.arguments
     };
-    const [normalizedCall] = normalizeResponsesToolCalls(item);
+    let normalizedCall;
+    try {
+      [normalizedCall] = normalizeResponsesToolCalls(item);
+    } catch (error) {
+      if (!(error instanceof ToolCallNormalizationError) || !RECOVERABLE_ARGUMENT_ERROR_CODES.has(error.code)) {
+        throw error;
+      }
+      const [header] = normalizeResponsesToolCalls({ ...item, arguments: '{}' });
+      normalizedCall = {
+        id: header.id,
+        name: header.name,
+        arguments: typeof state.arguments === 'string' ? state.arguments : '',
+        ...(truncated ? { truncated: true } : {})
+      };
+    }
     const call = { ...normalizedCall, name: decodeToolName(normalizedCall.name) };
     if (emittedIds.has(call.id)) {
       throw new ToolCallNormalizationError('TOOL_CALL_DUPLICATE_ID', '', call.id);
@@ -403,7 +426,7 @@ const createResponsesToolState = () => {
 
   return {
     consume,
-    flush: () => states.map(complete).filter(Boolean),
+    flush: (options) => states.map((state) => complete(state, options)).filter(Boolean),
     get size() { return emitted.size; }
   };
 };
@@ -411,22 +434,40 @@ const createResponsesToolState = () => {
 /* Chat Completions sends argument fragments keyed by tool-call index. */
 const createChatToolState = () => {
   const states = new Map();
+  const activeBySlot = new Map();
+  const bySlotAndId = new Map();
   const emitted = new Set();
   const emittedIds = new Set();
 
   const stateFor = (choice, item, fallbackIndex) => {
     const choiceIndex = choice?.index ?? 0;
     const toolIndex = item?.index ?? fallbackIndex;
-    const key = `${choiceIndex}:${toolIndex}`;
-    let state = states.get(key);
+    const slotKey = `${choiceIndex}:${toolIndex}`;
+    const itemId = typeof item?.id === 'string' && item.id ? item.id : undefined;
+    let state;
+    if (itemId) {
+      state = bySlotAndId.get(`${slotKey}:${itemId}`);
+      if (!state) {
+        const active = activeBySlot.get(slotKey);
+        if (active && !active.id) {
+          state = active;
+          bySlotAndId.set(`${slotKey}:${itemId}`, state);
+        }
+      }
+    } else {
+      state = activeBySlot.get(slotKey);
+    }
     if (!state) {
+      const key = `${slotKey}#${states.size}`;
       state = { id: undefined, name: undefined, type: undefined, arguments: '' };
       states.set(key, state);
+      activeBySlot.set(slotKey, state);
+      if (itemId) bySlotAndId.set(`${slotKey}:${itemId}`, state);
     }
     // OpenAI-compatible gateways send the id/name only on the first tool-call
     // delta and `null` on later argument fragments. Treat null the same as
     // absent so a valid id/name is never overwritten.
-    if (typeof item?.id === 'string' && item.id) state.id = item.id;
+    if (itemId) state.id = itemId;
     if (typeof item?.type === 'string' && item.type) state.type = item.type;
     const fn = item?.function;
     if (fn && typeof fn === 'object') {
@@ -470,17 +511,32 @@ const createChatToolState = () => {
     }
   };
 
-  const complete = (state) => {
+  const complete = (state, { truncated = false } = {}) => {
     if (!state || emitted.has(state)) return undefined;
-    const [normalizedCall] = normalizeChatCompletionsToolCalls({
-      choices: [{ message: {
-        tool_calls: [{
-          id: state.id,
-          ...(state.type === undefined ? {} : { type: state.type }),
-          function: { name: state.name, arguments: state.arguments }
-        }]
-      } }]
-    });
+    const rawCall = {
+      id: state.id,
+      ...(state.type === undefined ? {} : { type: state.type }),
+      function: { name: state.name, arguments: state.arguments }
+    };
+    let normalizedCall;
+    try {
+      [normalizedCall] = normalizeChatCompletionsToolCalls({
+        choices: [{ message: { tool_calls: [rawCall] } }]
+      });
+    } catch (error) {
+      if (!(error instanceof ToolCallNormalizationError) || !RECOVERABLE_ARGUMENT_ERROR_CODES.has(error.code)) {
+        throw error;
+      }
+      const [header] = normalizeChatCompletionsToolCalls({
+        choices: [{ message: { tool_calls: [{ ...rawCall, function: { ...rawCall.function, arguments: '{}' } }] } }]
+      });
+      normalizedCall = {
+        id: header.id,
+        name: header.name,
+        arguments: typeof state.arguments === 'string' ? state.arguments : '',
+        ...(truncated ? { truncated: true } : {})
+      };
+    }
     const call = { ...normalizedCall, name: decodeToolName(normalizedCall.name) };
     if (emittedIds.has(call.id)) {
       throw new ToolCallNormalizationError('TOOL_CALL_DUPLICATE_ID', '', call.id);
@@ -495,14 +551,14 @@ const createChatToolState = () => {
     choices.slice(0, 1).forEach(consumeChoice);
     const reason = choices[0]?.finish_reason;
     if (reason === 'tool_calls' || reason === 'function_call') {
-      return [...states.values()].map(complete).filter(Boolean);
+      return [...states.values()].map((state) => complete(state)).filter(Boolean);
     }
     return [];
   };
 
   return {
     consume,
-    flush: () => [...states.values()].map(complete).filter(Boolean),
+    flush: (options) => [...states.values()].map((state) => complete(state, options)).filter(Boolean),
     get size() { return emitted.size; }
   };
 };
@@ -564,6 +620,12 @@ const responseDelta = (event, payload) => {
       type: 'finish',
       reason: { kind: 'error', failure: { code: error.code ?? 'MODEL_ERROR', message: error.message ?? 'Model request failed' } }
     };
+  }
+  if (type === 'response.incomplete') {
+    const reason = payload?.response?.incomplete_details?.reason ?? payload?.incomplete_details?.reason;
+    if (reason === 'max_output_tokens') {
+      return { type: 'finish', reason: { kind: 'max-tokens' } };
+    }
   }
   if (type === 'response.completed' || type === 'response.done') {
     return { type: 'finish', reason: { kind: 'stop' } };
@@ -701,11 +763,15 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
         if (request.signal?.aborted || error?.name === 'AbortError') throw error;
         throw tagTransport(error instanceof Error ? error : new Error(String(error)), 'STREAM');
       }
+      const flushPendingToolCalls = (finishReasonKind) => {
+        if (finishReasonKind === 'error' || finishReasonKind === 'aborted') return [];
+        return toolState.flush({ truncated: finishReasonKind === 'max-tokens' });
+      };
       try {
       for await (const event of streamIter) {
         if (event.data === '[DONE]') {
           if (!finished) {
-            for (const toolCall of toolState.flush()) yield toolCall;
+            for (const toolCall of flushPendingToolCalls(pendingFinish?.reason?.kind)) yield toolCall;
             if (usage) yield { type: 'usage', usage };
             yield pendingFinish ?? { type: 'finish', reason: { kind: toolState.size > 0 ? 'tool-calls' : 'stop' } };
           }
@@ -731,11 +797,11 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
           ? [responseDelta(event.event, event.parsed)].filter(Boolean)
           : chatChunks(event.event, event.parsed);
         for (const chunk of emittedChunks) {
-          if (chunk.type === 'finish' && !['error', 'aborted', 'max-tokens'].includes(chunk.reason.kind)) {
-            // A gateway may report `stop` even when it streamed function-call
-            // fragments. Complete pending calls before publishing the terminal
-            // reason so consumers never observe a call after finish.
-            for (const toolCall of toolState.flush()) yield toolCall;
+          if (chunk.type === 'finish' && !['error', 'aborted'].includes(chunk.reason.kind)) {
+            // A gateway may report `stop` or `max-tokens` even when it streamed
+            // function-call fragments. Complete pending calls before publishing
+            // the terminal reason so consumers never observe a call after finish.
+            for (const toolCall of flushPendingToolCalls(chunk.reason.kind)) yield toolCall;
           }
           if (chunk.type === 'finish' && chunk.reason.kind === 'stop' && toolState.size > 0) {
             chunk.reason = { kind: 'tool-calls' };
@@ -748,12 +814,13 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
         }
       }
       if (!finished) {
-        for (const toolCall of toolState.flush()) yield toolCall;
+        for (const toolCall of flushPendingToolCalls(pendingFinish?.reason?.kind)) yield toolCall;
         if (usage) yield { type: 'usage', usage };
         yield pendingFinish ?? { type: 'finish', reason: { kind: toolState.size > 0 ? 'tool-calls' : 'stop' } };
       }
       } catch (error) {
         if (request.signal?.aborted || error?.name === 'AbortError') throw error;
+        if (error instanceof ToolCallNormalizationError) throw error;
         if (error?.transportPhase) throw error;
         throw tagTransport(error instanceof Error ? error : new Error(String(error)), 'STREAM');
       }

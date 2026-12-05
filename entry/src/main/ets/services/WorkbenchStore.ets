@@ -4,6 +4,14 @@ import { util } from '@kit.ArkTS';
 import { asset } from '@kit.AssetStoreKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import {
+  AlwaysAllowRule,
+  ExecutionRecord,
+  PhaseEgressStat,
+  RoutingDecisionRecord,
+  SessionMetrics,
+  TaskBudget
+} from '@dda/workbench-shared';
 import { ChatMessage, ImageAttachment, MessageRole, ModelUsage } from '../models/CodexTypes';
 import { publishText } from './LocalFileIO';
 import { validAttachments } from './LocalImages';
@@ -20,11 +28,51 @@ export interface StoredTask {
   queued?: string[];
   usage?: ModelUsage;
   projectId?: string;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+  composerModel?: string;
+  attentionState?: string; // 'approval' | 'running' | 'unseen' | 'seen'
+  metrics?: SessionMetrics;
 }
 
 export interface StoredProject {
   id: string;
   name: string;
+}
+
+export interface ArchivedProject {
+  id: string;
+  name: string;
+  archivedAtMs: number;
+}
+
+export interface ArchivedTask {
+  task: StoredTask;
+  archivedAtMs: number;
+}
+
+export interface StoredExperience {
+  id: string;
+  kind: string; // 'SKILL' | 'MEMORY' | 'SKIP'
+  statement: string;
+  scope: string;
+  confidence: number;
+  sensitivity: string; // 'PUBLIC' | 'INTERNAL' | 'SENSITIVE' | 'RESTRICTED'
+  status: string; // 'ACTIVE' | 'RETRACTED'
+  version: number;
+  projectId?: string;
+  sourceRunId?: string;
+  updatedAtMs: number;
+}
+
+export interface DreamRunRecord {
+  id: string;
+  phase: string;
+  status: string;
+  candidates: number;
+  merged: number;
+  createdAtMs: number;
+  summary: string;
 }
 
 export interface StoredTurnInput {
@@ -47,6 +95,8 @@ export function stageStoredTurn(task: StoredTask, message: ChatMessage, title: s
   task.runId = runId;
   task.incomplete = true;
   task.title = title;
+  task.updatedAtMs = Date.now();
+  if (!task.createdAtMs) { task.createdAtMs = task.updatedAtMs; }
   if (fromQueue) { task.queued = (task.queued ?? []).slice(1); }
   else { task.draft = ''; task.draftImages = []; }
 }
@@ -55,6 +105,10 @@ export interface StoredModelProfile {
   baseUrl: string;
   model: string;
   hasSavedKey: boolean;
+  provider?: string;
+  protocol?: string;
+  endpointOverride?: string;
+  sessionHeader?: string;
 }
 
 export interface WorkbenchState {
@@ -70,10 +124,36 @@ export interface WorkbenchState {
   baseUrl: string;
   model: string;
   hasSavedKey?: boolean;
+  provider?: string;
+  protocol?: string;
+  endpointOverride?: string;
+  sessionHeader?: string;
+  modelContextLimits?: Record<string, number>;
+  providerCatalogs?: Record<string, string[]>;
   jevEnabled?: boolean;
   jevEndpoint?: string;
   jevModel?: string;
   jevHasSavedKey?: boolean;
+  jevTimeoutMs?: number;
+  jevFallbackEnabled?: boolean;
+  jevFallbackEndpoint?: string;
+  jevFallbackModel?: string;
+  jevFallbackHasSavedKey?: boolean;
+  archivedProjects?: ArchivedProject[];
+  archivedTasks?: ArchivedTask[];
+  accessMode?: string;
+  alwaysAllowRules?: AlwaysAllowRule[];
+  networkTargetsText?: string;
+  experiences?: StoredExperience[];
+  routingDecisions?: RoutingDecisionRecord[];
+  phaseStats?: PhaseEgressStat[];
+  executionRecords?: ExecutionRecord[];
+  taskBudget?: TaskBudget;
+  remoteEndpoint?: string;
+  remoteProjectRoot?: string;
+  lastProjectId?: string;
+  dreamAutoEnabled?: boolean;
+  dreamRuns?: DreamRunRecord[];
 }
 
 function stringList(list: string[]): boolean {
@@ -81,7 +161,7 @@ function stringList(list: string[]): boolean {
 }
 
 function validProjectId(id: string): boolean {
-  return id === 'default' || /^p-\d+$/.test(id);
+  return id === 'default' || id === '__projectless__' || /^p-\d+$/.test(id);
 }
 
 function validCount(count: number): boolean {
@@ -125,7 +205,14 @@ export function decodeWorkbenchState(source: string): WorkbenchState {
     (state.jevEnabled !== undefined && typeof state.jevEnabled !== 'boolean') ||
     (state.jevEndpoint !== undefined && typeof state.jevEndpoint !== 'string') ||
     (state.jevModel !== undefined && typeof state.jevModel !== 'string') ||
-    (state.jevHasSavedKey !== undefined && typeof state.jevHasSavedKey !== 'boolean')) {
+    (state.jevHasSavedKey !== undefined && typeof state.jevHasSavedKey !== 'boolean') ||
+    (state.jevTimeoutMs !== undefined && !validCount(state.jevTimeoutMs)) ||
+    (state.jevFallbackEnabled !== undefined && typeof state.jevFallbackEnabled !== 'boolean') ||
+    (state.jevFallbackEndpoint !== undefined && typeof state.jevFallbackEndpoint !== 'string') ||
+    (state.jevFallbackModel !== undefined && typeof state.jevFallbackModel !== 'string') ||
+    (state.jevFallbackHasSavedKey !== undefined && typeof state.jevFallbackHasSavedKey !== 'boolean') ||
+    (state.archivedTasks !== undefined && (!Array.isArray(state.archivedTasks) ||
+      !state.archivedTasks.every((item: ArchivedTask) => !!item && validTask(item.task) && typeof item.archivedAtMs === 'number')))) {
     throw new Error('本机会话文件格式无效');
   }
   return state;
@@ -139,6 +226,10 @@ export class WorkbenchStore {
   constructor(context: common.UIAbilityContext) {
     this.directory = context.filesDir;
     this.filename = this.directory + '/workbench-v1.json';
+  }
+
+  configFilePath(): string {
+    return this.filename;
   }
 
   async load(): Promise<WorkbenchState | null> {
@@ -155,11 +246,48 @@ export class WorkbenchStore {
     // Snapshot the caller's state before scheduling I/O. Credentials are
     // handled separately; only these named fields belong in the history file.
     const snapshot: WorkbenchState = {
-      current: state.current, tasks: state.tasks, instructions: state.instructions,
-      memories: state.memories, skills: state.skills, localSkills: state.localSkills, projects: state.projects, profiles: state.profiles,
-      baseUrl: state.baseUrl, model: state.model, hasSavedKey: state.hasSavedKey, maxOutputTokens: state.maxOutputTokens,
-      jevEnabled: state.jevEnabled, jevEndpoint: state.jevEndpoint, jevModel: state.jevModel,
-      jevHasSavedKey: state.jevHasSavedKey
+      current: state.current,
+      tasks: state.tasks,
+      instructions: state.instructions,
+      memories: state.memories,
+      skills: state.skills,
+      localSkills: state.localSkills,
+      projects: state.projects,
+      profiles: state.profiles,
+      baseUrl: state.baseUrl,
+      model: state.model,
+      hasSavedKey: state.hasSavedKey,
+      maxOutputTokens: state.maxOutputTokens,
+      provider: state.provider,
+      protocol: state.protocol,
+      endpointOverride: state.endpointOverride,
+      sessionHeader: state.sessionHeader,
+      modelContextLimits: state.modelContextLimits,
+      providerCatalogs: state.providerCatalogs,
+      jevEnabled: state.jevEnabled,
+      jevEndpoint: state.jevEndpoint,
+      jevModel: state.jevModel,
+      jevHasSavedKey: state.jevHasSavedKey,
+      jevTimeoutMs: state.jevTimeoutMs,
+      jevFallbackEnabled: state.jevFallbackEnabled,
+      jevFallbackEndpoint: state.jevFallbackEndpoint,
+      jevFallbackModel: state.jevFallbackModel,
+      jevFallbackHasSavedKey: state.jevFallbackHasSavedKey,
+      archivedProjects: state.archivedProjects,
+      archivedTasks: state.archivedTasks,
+      accessMode: state.accessMode,
+      alwaysAllowRules: state.alwaysAllowRules,
+      networkTargetsText: state.networkTargetsText,
+      experiences: state.experiences,
+      routingDecisions: state.routingDecisions,
+      phaseStats: state.phaseStats,
+      executionRecords: state.executionRecords,
+      taskBudget: state.taskBudget,
+      remoteEndpoint: state.remoteEndpoint,
+      remoteProjectRoot: state.remoteProjectRoot,
+      lastProjectId: state.lastProjectId,
+      dreamAutoEnabled: state.dreamAutoEnabled,
+      dreamRuns: state.dreamRuns
     };
     const data = JSON.stringify(snapshot);
     const write = WorkbenchStore.writes.then(() => publishText(this.directory, this.filename, data, true));
@@ -167,11 +295,10 @@ export class WorkbenchStore {
     return write;
   }
 
-  private async keyQuery(baseUrl: string, jev: boolean): Promise<asset.AssetMap> {
+  private async keyQueryByPrefix(baseUrl: string, prefix: string): Promise<asset.AssetMap> {
     const endpoint = baseUrl.trim().replace(/\/+$/, '');
     if (!endpoint) { throw new Error('保存凭据需要模型服务地址'); }
     const hash = cryptoFramework.createMd('SHA256');
-    const prefix = jev ? 'dda-jev-key-v1:' : 'dda-provider-key-v1:';
     await hash.update({ data: util.TextEncoder.create().encodeInto(prefix + endpoint) });
     const digest = await hash.digest();
     const attrs: asset.AssetMap = new Map<asset.Tag, asset.Value>();
@@ -179,8 +306,8 @@ export class WorkbenchStore {
     return attrs;
   }
 
-  async loadKey(baseUrl: string, jev: boolean = false): Promise<string> {
-    const query = await this.keyQuery(baseUrl, jev);
+  private async loadKeyByPrefix(baseUrl: string, prefix: string): Promise<string> {
+    const query = await this.keyQueryByPrefix(baseUrl, prefix);
     query.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL);
     try {
       const records = await asset.query(query);
@@ -194,8 +321,8 @@ export class WorkbenchStore {
     }
   }
 
-  async saveKey(baseUrl: string, key: string, jev: boolean = false): Promise<void> {
-    const attrs = await this.keyQuery(baseUrl, jev);
+  private async saveKeyByPrefix(baseUrl: string, key: string, prefix: string): Promise<void> {
+    const attrs = await this.keyQueryByPrefix(baseUrl, prefix);
     if (!key) {
       try {
         await asset.remove(attrs);
@@ -208,5 +335,21 @@ export class WorkbenchStore {
     attrs.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
     attrs.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
     await asset.add(attrs);
+  }
+
+  async loadKey(baseUrl: string, jev: boolean = false): Promise<string> {
+    return this.loadKeyByPrefix(baseUrl, jev ? 'dda-jev-key-v1:' : 'dda-provider-key-v1:');
+  }
+
+  async saveKey(baseUrl: string, key: string, jev: boolean = false): Promise<void> {
+    await this.saveKeyByPrefix(baseUrl, key, jev ? 'dda-jev-key-v1:' : 'dda-provider-key-v1:');
+  }
+
+  async loadFallbackJevKey(endpoint: string): Promise<string> {
+    return this.loadKeyByPrefix(endpoint, 'dda-jev-fallback-key-v1:');
+  }
+
+  async saveFallbackJevKey(endpoint: string, key: string): Promise<void> {
+    await this.saveKeyByPrefix(endpoint, key, 'dda-jev-fallback-key-v1:');
   }
 }

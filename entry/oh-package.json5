@@ -5,5 +5,7 @@
   "main": "",
   "author": "",
   "license": "",
-  "dependencies": {}
+  "dependencies": {
+    "@dda/workbench-shared": "file:../packages/workbench-shared"
+  }
 }

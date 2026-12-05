@@ -150,6 +150,7 @@ describe('WORKSPACE_REASON_LABELS', () => {
     expect(toolActionLabel('workspace.repo_overview')).toBe('查看仓库结构概览');
     expect(toolActionLabel('presentation.build')).toBe('生成演示文稿');
     expect(toolActionLabel('presentation.inspect_style')).toBe('提取演示文稿样式');
+    expect(toolActionLabel('drama.build')).toBe('生成短剧视频');
   });
 });
 

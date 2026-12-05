@@ -199,6 +199,7 @@ export const TOOL_ACTION_LABELS: Record<string, string> = {
   'memory.write': '保存记忆',
   'presentation.build': '生成演示文稿',
   'presentation.inspect_style': '提取演示文稿样式',
+  'drama.build': '生成短剧视频',
   'kernel.exec': '代码 cell',
   'user.clarify': '询问你'
 };

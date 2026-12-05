@@ -1024,6 +1024,14 @@ let taskBudget: TaskBudget = (() => {
 let taskActionNotice = '';
 const desktopNoticePolicy = new DesktopNoticePolicy();
 let desktopNoticeFailed = false;
+const noticeTaskTitle = (targetRunId?: string, explicitTitle?: string): string | undefined => {
+  const threadId = (targetRunId ? runThreadIds.get(targetRunId) : undefined) ?? currentRunThreadId;
+  const threadTitle = threadId
+    ? model.threads.find((item) => item.id === threadId)?.title
+    : undefined;
+  return [explicitTitle, threadTitle, model.activeRun?.title, lastSubmitReceipt?.prompt]
+    .find((candidate) => !isGenericTaskTitle(candidate));
+};
 // Notification delivery is best-effort: a rejected invoke must never abort
 // the approval/task projection, and the in-app warning shows once per session.
 const sendDesktopNotice = (notice: DesktopNotice): void => {
@@ -2255,6 +2263,9 @@ const reasonDisplayLabel = (value: unknown): string => {
     BOUNDED_EXECUTION_REQUIRED: '需要限制执行范围', OUTCOME_NOT_VERIFIED_SUCCESS: '上次结果尚未验证成功',
     EVIDENCE_GAP_REMAINS: '仍缺少必要证据', JEV_ACTION_GATE_NOT_ALLOW: '安全决策未允许该动作',
     TOOL_NOT_FOUND: '未找到该工具', TOOL_NOT_ALLOWED_IN_MODE: '当前模式不允许该工具', TOOL_DUPLICATE_REQUEST: '同一轮重复请求',
+    TOOL_CALL_ARGUMENTS_INVALID_JSON: '模型生成的工具调用参数不是合法 JSON（可能因输出过长被截断），自动纠正后仍未恢复，请缩小任务范围或重试。',
+    TOOL_CALL_ARGUMENTS_INVALID: '模型生成的工具调用参数格式无效或超出长度上限，自动纠正后仍未恢复。',
+    TOOL_CALL_ARGUMENTS_NOT_OBJECT: '模型生成的工具调用参数不是 JSON 对象，自动纠正后仍未恢复。',
     TOOL_ACTION_REQUIRES_EVIDENCE: '等待补充证据', TOOL_ACTION_BLOCKED_BY_JEV: 'JEV 拒绝', TOOL_ACTION_BLOCKED_BY_POLICY: '运行时规则拒绝',
     TOOL_EXECUTION_FAILED: '工具执行失败', FIXTURE_UNKNOWN_OUTCOME: '执行结果无法确认',
     COUNCIL_ACCEPT_PLAN: '审议通过计划', JUDGE_RETURNED_DECISION: '比较阶段返回决定', PROBE_SELECTED: '已选择探查方案',
@@ -7375,7 +7386,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     // runCordisTask will project the returned text once the final response is
     // available.  When a stream exists, this only flips its status to complete.
     update(setCellsSession(completeStreamingResponses(model, event.runId), undefined));
-    const notice = desktopNoticePolicy.runFinished(event.runId, false);
+    const notice = desktopNoticePolicy.runFinished(event.runId, false, noticeTaskTitle(event.runId));
     if (notice) sendDesktopNotice(notice);
     return;
   }
@@ -7433,7 +7444,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       ),
       { kind: 'ERROR', title: 'Cordis runtime', status: 'ERROR', runId: event.runId, ...runtimeFailureItem(event) }
     ), undefined));
-    const failureNotice = desktopNoticePolicy.runFinished(event.runId, true);
+    const failureNotice = desktopNoticePolicy.runFinished(event.runId, true, noticeTaskTitle(event.runId));
     if (failureNotice) sendDesktopNotice(failureNotice);
     return;
   }
@@ -8873,7 +8884,8 @@ const runCordisTask = async (
       if (!runtimeFailureEvents.has(result.runId ?? activeRuntimeRunId ?? '')) next = appendErrorTimelineItem(setRunState(next, 'FAILED'), 'Cordis runtime', result.error);
       else next = setRunState(next, 'FAILED');
       update(next);
-      const resultNotice = desktopNoticePolicy.runFinished(result.runId ?? activeRuntimeRunId ?? runId ?? '', true);
+      const finishedRunId = result.runId ?? activeRuntimeRunId ?? runId ?? '';
+      const resultNotice = desktopNoticePolicy.runFinished(finishedRunId, true, noticeTaskTitle(finishedRunId));
       if (resultNotice) sendDesktopNotice(resultNotice);
       return;
     }
@@ -8989,7 +9001,8 @@ const runCordisTask = async (
     update(setRunState(next, verified ? 'SUCCEEDED' : 'FAILED'));
     // Providers that omit a run.completed frame still get one terminal notice;
     // the policy dedup keeps it exactly once when the frame did arrive.
-    const successNotice = desktopNoticePolicy.runFinished(result.runId ?? activeRuntimeRunId ?? runId ?? '', !verified);
+    const finishedRunId = result.runId ?? activeRuntimeRunId ?? runId ?? '';
+    const successNotice = desktopNoticePolicy.runFinished(finishedRunId, !verified, noticeTaskTitle(finishedRunId, result.thread?.title));
     if (successNotice) sendDesktopNotice(successNotice);
     });
   } catch (error) {
@@ -9006,7 +9019,8 @@ const runCordisTask = async (
     next = model;
     if (lastSubmitReceipt?.status === 'pending') lastSubmitReceipt.status = 'unconfirmed';
     update(appendErrorTimelineItem(setRunState(next, 'FAILED'), 'Cordis runtime', compactMessage));
-    const errorNotice = desktopNoticePolicy.runFinished(activeRuntimeRunId ?? runId ?? '', true);
+    const finishedRunId = activeRuntimeRunId ?? runId ?? '';
+    const errorNotice = desktopNoticePolicy.runFinished(finishedRunId, true, noticeTaskTitle(finishedRunId));
     if (errorNotice) sendDesktopNotice(errorNotice);
     });
   } finally {

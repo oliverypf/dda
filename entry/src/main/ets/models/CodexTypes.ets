@@ -17,7 +17,10 @@ export enum SessionEventKind {
   ThreadStarted = 'threadStarted',
   TurnStarted = 'turnStarted',
   AssistantDelta = 'assistantDelta',
+  ThinkingDelta = 'thinkingDelta',
   RoleActivity = 'roleActivity',
+  RoutingDecision = 'routingDecision',
+  ContextCompacted = 'contextCompacted',
   CommandOutputDelta = 'commandOutputDelta',
   ToolStarted = 'toolStarted',
   ToolCompleted = 'toolCompleted',
@@ -51,6 +54,11 @@ export interface ChatMessage {
   title?: string;
   status?: string;
   images?: ImageAttachment[];
+  thinkingText?: string;
+  thinkingDurationMs?: number;
+  toolName?: string;
+  createdAtMs?: number;
+  runId?: string;
 }
 
 export interface ApprovalRequest {
@@ -58,6 +66,10 @@ export interface ApprovalRequest {
   command: string;
   reason: string;
   digest?: string;
+  toolName?: string;
+  riskLevel?: string;
+  canAlwaysAllow?: boolean;
+  allowKey?: string;
 }
 
 export interface WorkspaceEntry {
@@ -85,9 +97,15 @@ export interface SessionEvent {
   reason?: string;
   requestId?: string;
   digest?: string;
+  toolName?: string;
+  riskLevel?: string;
+  canAlwaysAllow?: boolean;
+  allowKey?: string;
   question?: string;
   options?: ClarificationOption[];
   usage?: ModelUsage;
+  durationMs?: number;
+  routingJson?: string;
 }
 
 export type SessionEventListener = (event: SessionEvent) => void;

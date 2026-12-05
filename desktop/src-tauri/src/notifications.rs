@@ -1,6 +1,8 @@
 //! Native Windows balloon notifications via Shell_NotifyIconW.
 //!
-//! Privacy rule: notification title/body are fixed strings chosen per kind.
+//! Privacy rule: notification titles and approval/clarification copy are fixed
+//! strings chosen per kind. Terminal task notices may include a sanitized,
+//! single-line bounded task name so the user can tell which task finished.
 //! Command text, paths, prompts and model errors never leave the app.
 //! Clicking a balloon raises the window and emits
 //! `desktop-notification-activated`; it never approves or executes anything.
@@ -18,6 +20,7 @@ const COMPLETED_BODY: &str = "任务已完成。点击通知返回应用查看�
 const FAILED_TITLE: &str = "dda：任务未完成";
 const FAILED_BODY: &str = "任务停止或未通过验收。点击通知返回应用查看原因。";
 const DEDUP_LIMIT: usize = 512;
+const MAX_TASK_TITLE_CHARS: usize = 60;
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeKind {
@@ -37,6 +40,8 @@ pub struct DesktopNoticeRequest {
     pub kind: NoticeKind,
     pub run_id: String,
     pub request_id: Option<String>,
+    #[serde(default)]
+    pub task_title: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,7 +58,7 @@ struct NoticeTarget {
     run_id: String,
     request_id: Option<String>,
     title: &'static str,
-    body: &'static str,
+    body: String,
     warning: bool,
     dedup_key: String,
 }
@@ -67,16 +72,61 @@ fn valid_id(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
 }
 
+fn sanitize_task_title(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let mut normalized = String::new();
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !normalized.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            normalized.push(' ');
+            pending_space = false;
+        }
+        normalized.push(ch);
+    }
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut chars = normalized.chars();
+    let prefix: String = chars.by_ref().take(MAX_TASK_TITLE_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{}…", prefix.trim_end()))
+    } else {
+        Some(prefix)
+    }
+}
+
+fn format_body(kind: NoticeKind, task_title: Option<&str>) -> String {
+    match (kind, sanitize_task_title(task_title)) {
+        (NoticeKind::TaskCompleted, Some(title)) => {
+            format!("任务「{title}」已完成。点击通知返回应用查看结果。")
+        }
+        (NoticeKind::TaskCompleted, None) => COMPLETED_BODY.to_string(),
+        (NoticeKind::TaskFailed, Some(title)) => {
+            format!("任务「{title}」停止或未通过验收。点击通知返回应用查看原因。")
+        }
+        (NoticeKind::TaskFailed, None) => FAILED_BODY.to_string(),
+        (NoticeKind::ApprovalRequired, _) => APPROVAL_BODY.to_string(),
+        (NoticeKind::ClarificationRequired, _) => CLARIFICATION_BODY.to_string(),
+    }
+}
+
 fn validate(request: &DesktopNoticeRequest) -> Result<NoticeTarget, String> {
     if !valid_id(&request.run_id) {
         return Err("runId".to_string());
     }
-    let (title, body, warning, kind_label) = match request.kind {
-        NoticeKind::ApprovalRequired => (APPROVAL_TITLE, APPROVAL_BODY, true, "APPROVAL_REQUIRED"),
-        NoticeKind::ClarificationRequired => (CLARIFICATION_TITLE, CLARIFICATION_BODY, true, "CLARIFICATION_REQUIRED"),
-        NoticeKind::TaskCompleted => (COMPLETED_TITLE, COMPLETED_BODY, false, "TASK_COMPLETED"),
-        NoticeKind::TaskFailed => (FAILED_TITLE, FAILED_BODY, true, "TASK_FAILED"),
+    let (title, warning, kind_label) = match request.kind {
+        NoticeKind::ApprovalRequired => (APPROVAL_TITLE, true, "APPROVAL_REQUIRED"),
+        NoticeKind::ClarificationRequired => (CLARIFICATION_TITLE, true, "CLARIFICATION_REQUIRED"),
+        NoticeKind::TaskCompleted => (COMPLETED_TITLE, false, "TASK_COMPLETED"),
+        NoticeKind::TaskFailed => (FAILED_TITLE, true, "TASK_FAILED"),
     };
+    let body = format_body(request.kind, request.task_title.as_deref());
     let request_id = match &request.request_id {
         Some(value) => {
             if !valid_id(value) {
@@ -316,7 +366,7 @@ mod win {
             }
             data.uFlags |= NIF_INFO;
             bounded_utf16(target.title, &mut data.szInfoTitle);
-            bounded_utf16(target.body, &mut data.szInfo);
+            bounded_utf16(&target.body, &mut data.szInfo);
             data.dwInfoFlags = if target.warning { NIIF_WARNING } else { NIIF_INFO };
             if !Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() {
                 cleanup_if_current(hwnd, icon);
@@ -421,6 +471,21 @@ mod tests {
             kind,
             run_id: run_id.to_string(),
             request_id: request_id.map(str::to_string),
+            task_title: None,
+        }
+    }
+
+    fn request_with_title(
+        kind: NoticeKind,
+        run_id: &str,
+        request_id: Option<&str>,
+        task_title: Option<&str>,
+    ) -> DesktopNoticeRequest {
+        DesktopNoticeRequest {
+            kind,
+            run_id: run_id.to_string(),
+            request_id: request_id.map(str::to_string),
+            task_title: task_title.map(str::to_string),
         }
     }
 
@@ -460,6 +525,79 @@ mod tests {
         assert_eq!(t.title, FAILED_TITLE);
         assert_eq!(t.body, FAILED_BODY);
         assert!(!FAILED_BODY.contains("run-9"));
+        // Approval and clarification notifications always stay static even if a task title is supplied.
+        let approval = validate(&request_with_title(
+            NoticeKind::ApprovalRequired,
+            "run-9",
+            Some("req-1"),
+            Some("secret command"),
+        ))
+        .unwrap();
+        assert_eq!(approval.body, APPROVAL_BODY);
+        let clarify = validate(&request_with_title(
+            NoticeKind::ClarificationRequired,
+            "run-9",
+            Some("clarify-1"),
+            Some("secret prompt"),
+        ))
+        .unwrap();
+        assert_eq!(clarify.body, CLARIFICATION_BODY);
+    }
+
+    #[test]
+    fn terminal_notices_include_sanitized_task_title_when_provided() {
+        let completed = validate(&request_with_title(
+            NoticeKind::TaskCompleted,
+            "run-1",
+            None,
+            Some("  编译exe\n\t并验证  "),
+        ))
+        .unwrap();
+        assert_eq!(completed.title, COMPLETED_TITLE);
+        assert_eq!(completed.body, "任务「编译exe 并验证」已完成。点击通知返回应用查看结果。");
+
+        let failed = validate(&request_with_title(
+            NoticeKind::TaskFailed,
+            "run-2",
+            None,
+            Some("修复单测"),
+        ))
+        .unwrap();
+        assert_eq!(failed.title, FAILED_TITLE);
+        assert_eq!(failed.body, "任务「修复单测」停止或未通过验收。点击通知返回应用查看原因。");
+
+        let blank = validate(&request_with_title(
+            NoticeKind::TaskCompleted,
+            "run-3",
+            None,
+            Some(" \r\n\t\x00 "),
+        ))
+        .unwrap();
+        assert_eq!(blank.body, COMPLETED_BODY);
+
+        let long_title = "任".repeat(80);
+        let truncated = validate(&request_with_title(
+            NoticeKind::TaskCompleted,
+            "run-4",
+            None,
+            Some(&long_title),
+        ))
+        .unwrap();
+        let expected_prefix = format!("任务「{}…」已完成。", "任".repeat(MAX_TASK_TITLE_CHARS));
+        assert!(truncated.body.starts_with(&expected_prefix));
+        assert!(truncated.body.encode_utf16().count() < 256);
+
+        let with_title: DesktopNoticeRequest = serde_json::from_str(
+            r#"{"kind":"TASK_COMPLETED","runId":"run-5","taskTitle":"发布前检查"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            validate(&with_title).unwrap().body,
+            "任务「发布前检查」已完成。点击通知返回应用查看结果。"
+        );
+        let without_title: DesktopNoticeRequest =
+            serde_json::from_str(r#"{"kind":"TASK_COMPLETED","runId":"run-6"}"#).unwrap();
+        assert_eq!(validate(&without_title).unwrap().body, COMPLETED_BODY);
     }
 
     #[test]

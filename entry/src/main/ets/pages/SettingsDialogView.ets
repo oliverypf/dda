@@ -81,6 +81,51 @@ const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
 ];
 
 @Component
+struct SettingsFieldRow {
+  @Prop label: string = '';
+  @Prop hint: string = '';
+  @Prop value: string = '';
+  @Prop isPassword: boolean = false;
+  @Prop subHint: string = '';
+  onValueChange: (val: string) => void = () => {};
+
+  build() {
+    Column({ space: 5 }) {
+      Text(this.label).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      if (this.subHint) {
+        Text(this.subHint).fontSize(11).fontColor($r('app.color.wb_muted'));
+      }
+      TextInput({ text: this.value, placeholder: this.hint })
+        .type(this.isPassword ? InputType.Password : InputType.Normal)
+        .height(38).width('100%').fontSize(13)
+        .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
+        .padding({ left: 10, right: 10 }).borderRadius(7)
+        .backgroundColor($r('app.color.wb_canvas'))
+        .border({ width: 1, color: $r('app.color.wb_border') })
+        .onChange((val: string) => this.onValueChange(val));
+    }.width('100%').alignItems(HorizontalAlign.Start);
+  }
+}
+
+@Component
+struct SettingsSmallButton {
+  @Prop label: string = '';
+  @Prop primary: boolean = false;
+  @Prop isEnabled: boolean = true;
+  action: () => void = () => {};
+
+  build() {
+    Button(this.label, { type: ButtonType.Normal })
+      .height(34).fontSize(12).borderRadius(6).padding({ left: 12, right: 12 })
+      .fontColor(this.primary ? Color.White : $r('app.color.wb_text'))
+      .backgroundColor(this.primary ? $r('app.color.wb_blue') : $r('app.color.wb_surface'))
+      .border({ width: this.primary ? 0 : 1, color: $r('app.color.wb_border') })
+      .enabled(this.isEnabled)
+      .onClick(() => this.action());
+  }
+}
+
+@Component
 export struct SettingsDialogView {
   @Prop availableWidth: number = 1000;
   @Prop mode: string = 'local';
@@ -392,25 +437,6 @@ export struct SettingsDialogView {
   }
 
   @Builder
-  private fieldRow(label: string, hint: string, value: string, onChange: (val: string) => void,
-    isPassword: boolean = false, subHint: string = '') {
-    Column({ space: 5 }) {
-      Text(label).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
-      if (subHint) {
-        Text(subHint).fontSize(11).fontColor($r('app.color.wb_muted'));
-      }
-      TextInput({ text: value, placeholder: hint })
-        .type(isPassword ? InputType.Password : InputType.Normal)
-        .height(38).width('100%').fontSize(13)
-        .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
-        .padding({ left: 10, right: 10 }).borderRadius(7)
-        .backgroundColor($r('app.color.wb_canvas'))
-        .border({ width: 1, color: $r('app.color.wb_border') })
-        .onChange(onChange);
-    }.width('100%').alignItems(HorizontalAlign.Start);
-  }
-
-  @Builder
   private sectionCard(title: string, subtitle: string = '') {
     Column({ space: 4 }) {
       Text(title).fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
@@ -418,17 +444,6 @@ export struct SettingsDialogView {
         Text(subtitle).fontSize(12).fontColor($r('app.color.wb_secondary'));
       }
     }.width('100%').alignItems(HorizontalAlign.Start);
-  }
-
-  @Builder
-  private smallBtn(label: string, action: () => void, primary: boolean = false, enabled: boolean = true) {
-    Button(label, { type: ButtonType.Normal })
-      .height(34).fontSize(12).borderRadius(6).padding({ left: 12, right: 12 })
-      .fontColor(primary ? Color.White : $r('app.color.wb_text'))
-      .backgroundColor(primary ? $r('app.color.wb_blue') : $r('app.color.wb_surface'))
-      .border({ width: primary ? 0 : 1, color: $r('app.color.wb_border') })
-      .enabled(enabled && !this.switching)
-      .onClick(action);
   }
 
   @Builder
@@ -454,9 +469,11 @@ export struct SettingsDialogView {
                 this.editApiKey = '';
               });
             if (this.editModel) {
-              this.smallBtn('删除配置', () => {
-                this.onDeleteProfile(this.currentBaseUrl, this.editModel);
-              }, false, !this.isBusy);
+              SettingsSmallButton({
+                label: '删除配置',
+                isEnabled: !this.isBusy && !this.switching,
+                action: () => { this.onDeleteProfile(this.currentBaseUrl, this.editModel); }
+              });
             }
           }.width('100%');
         }
@@ -527,23 +544,46 @@ export struct SettingsDialogView {
           }.layoutWeight(1).alignItems(HorizontalAlign.Start);
         }.width('100%');
 
-        this.fieldRow('Base URL', '例如 https://api.openai.com/v1', this.editBaseUrl,
-          (val: string) => { this.editBaseUrl = val; });
-        this.fieldRow('完整 Endpoint（可选）', '留空时由 Base URL 和协议生成', this.editEndpointOverride,
-          (val: string) => { this.editEndpointOverride = val; });
-        this.fieldRow('API 密钥',
-          this.hasSavedKey ? '此服务已安全保存密钥，留空继续使用' : '填写 API Key（无鉴权服务可留空）',
-          this.editApiKey, (val: string) => { this.editApiKey = val; }, true,
-          '密钥独立存储在鸿蒙设备凭据库（Asset Store），不会写入明文配置。');
-        this.fieldRow('会话 Header（可选）', '例如 x-opencode-session', this.editSessionHeader,
-          (val: string) => { this.editSessionHeader = val; });
+        SettingsFieldRow({
+          label: 'Base URL',
+          hint: '例如 https://api.openai.com/v1',
+          value: this.editBaseUrl,
+          onValueChange: (val: string) => { this.editBaseUrl = val; }
+        });
+        SettingsFieldRow({
+          label: '完整 Endpoint（可选）',
+          hint: '留空时由 Base URL 和协议生成',
+          value: this.editEndpointOverride,
+          onValueChange: (val: string) => { this.editEndpointOverride = val; }
+        });
+        SettingsFieldRow({
+          label: 'API 密钥',
+          hint: this.hasSavedKey ? '此服务已安全保存密钥，留空继续使用' : '填写 API Key（无鉴权服务可留空）',
+          value: this.editApiKey,
+          isPassword: true,
+          subHint: '密钥独立存储在鸿蒙设备凭据库（Asset Store），不会写入明文配置。',
+          onValueChange: (val: string) => { this.editApiKey = val; }
+        });
+        SettingsFieldRow({
+          label: '会话 Header（可选）',
+          hint: '例如 x-opencode-session',
+          value: this.editSessionHeader,
+          onValueChange: (val: string) => { this.editSessionHeader = val; }
+        });
 
         Flex({ wrap: FlexWrap.Wrap }) {
-          this.smallBtn(this.fetchingCatalog ? '正在获取…' : '获取可用模型', () => { this.handleFetchCatalog(); },
-            false, !this.isBusy && !this.fetchingCatalog);
+          SettingsSmallButton({
+            label: this.fetchingCatalog ? '正在获取…' : '获取可用模型',
+            isEnabled: !this.isBusy && !this.fetchingCatalog && !this.switching,
+            action: () => { this.handleFetchCatalog(); }
+          });
           if (this.hasSavedKey) {
             Row().width(8);
-            this.smallBtn('移除已存密钥', () => { this.onForgetKey(); }, false, !this.isBusy);
+            SettingsSmallButton({
+              label: '移除已存密钥',
+              isEnabled: !this.isBusy && !this.switching,
+              action: () => { this.onForgetKey(); }
+            });
           }
         }
       }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
@@ -556,8 +596,11 @@ export struct SettingsDialogView {
             Text('模型目录').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
             Text('当前提供方：' + this.currentProviderKey()).fontSize(11).fontColor($r('app.color.wb_muted'));
           }.alignItems(HorizontalAlign.Start).layoutWeight(1);
-          this.smallBtn(this.fetchingCatalog ? '正在获取…' : '获取可用模型', () => { this.handleFetchCatalog(); },
-            false, !this.isBusy && !this.fetchingCatalog);
+          SettingsSmallButton({
+            label: this.fetchingCatalog ? '正在获取…' : '获取可用模型',
+            isEnabled: !this.isBusy && !this.fetchingCatalog && !this.switching,
+            action: () => { this.handleFetchCatalog(); }
+          });
         }.width('100%');
 
         if (this.catalogPickerOpen) {
@@ -577,8 +620,17 @@ export struct SettingsDialogView {
               }.width('100%');
             }.width('100%').constraintSize({ maxHeight: 180 });
             Row({ space: 8 }) {
-              this.smallBtn('确认', () => { this.confirmCatalogPicker(); }, true);
-              this.smallBtn('取消', () => { this.catalogPickerOpen = false; });
+              SettingsSmallButton({
+                label: '确认',
+                primary: true,
+                isEnabled: !this.switching,
+                action: () => { this.confirmCatalogPicker(); }
+              });
+              SettingsSmallButton({
+                label: '取消',
+                isEnabled: !this.switching,
+                action: () => { this.catalogPickerOpen = false; }
+              });
             }
           }.width('100%').padding(10).backgroundColor($r('app.color.wb_user_bg'))
             .border({ width: 1, color: $r('app.color.wb_blue'), radius: 7 });
@@ -621,24 +673,39 @@ export struct SettingsDialogView {
         Text('运行模式与远程连接（鸿蒙扩展）').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
         Text('当前模式：' + (this.mode === 'local' ? '鸿蒙本机工作台' : this.mode === 'demo' ? '鸿蒙演示模式' : '鸿蒙 App Server'))
           .fontSize(12).fontColor($r('app.color.wb_secondary'));
-        this.fieldRow('App Server 地址', 'wss://your-codex-host/app-server', this.editRemoteEndpoint,
-          (val: string) => { this.editRemoteEndpoint = val; });
-        this.fieldRow('远程项目目录', '/workspace', this.editRemoteProjectRoot,
-          (val: string) => { this.editRemoteProjectRoot = val; });
+        SettingsFieldRow({
+          label: 'App Server 地址',
+          hint: 'wss://your-codex-host/app-server',
+          value: this.editRemoteEndpoint,
+          onValueChange: (val: string) => { this.editRemoteEndpoint = val; }
+        });
+        SettingsFieldRow({
+          label: '远程项目目录',
+          hint: '/workspace',
+          value: this.editRemoteProjectRoot,
+          onValueChange: (val: string) => { this.editRemoteProjectRoot = val; }
+        });
         Flex({ wrap: FlexWrap.Wrap }) {
           if (this.mode !== 'local') {
-            this.smallBtn('切换回本机工作台', () => {
-              this.onSwitchMode('local', this.editRemoteEndpoint, this.editRemoteProjectRoot);
-            }, true, !this.isBusy);
+            SettingsSmallButton({
+              label: '切换回本机工作台',
+              primary: true,
+              isEnabled: !this.isBusy && !this.switching,
+              action: () => { this.onSwitchMode('local', this.editRemoteEndpoint, this.editRemoteProjectRoot); }
+            });
             Row().width(8);
           }
-          this.smallBtn('连接 App Server', () => {
-            this.onSwitchMode('remote', this.editRemoteEndpoint, this.editRemoteProjectRoot);
-          }, false, !this.isBusy);
+          SettingsSmallButton({
+            label: '连接 App Server',
+            isEnabled: !this.isBusy && !this.switching,
+            action: () => { this.onSwitchMode('remote', this.editRemoteEndpoint, this.editRemoteProjectRoot); }
+          });
           Row().width(8);
-          this.smallBtn('使用演示模式', () => {
-            this.onSwitchMode('demo', this.editRemoteEndpoint, this.editRemoteProjectRoot);
-          }, false, !this.isBusy);
+          SettingsSmallButton({
+            label: '使用演示模式',
+            isEnabled: !this.isBusy && !this.switching,
+            action: () => { this.onSwitchMode('demo', this.editRemoteEndpoint, this.editRemoteProjectRoot); }
+          });
         }
       }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
         .backgroundColor($r('app.color.wb_surface'))
@@ -753,20 +820,41 @@ export struct SettingsDialogView {
             .onChange((val: boolean) => { this.editJevEnabled = val; });
         }.width('100%');
 
-        this.fieldRow('Jev 模型', DEFAULT_JEV_MODEL, this.editJevModel, (val: string) => { this.editJevModel = val; });
-        this.fieldRow('Jev Endpoint（含端口）', '例如 http://127.0.0.1:8787/decide', this.editJevEndpoint,
-          (val: string) => {
+        SettingsFieldRow({
+          label: 'Jev 模型',
+          hint: DEFAULT_JEV_MODEL,
+          value: this.editJevModel,
+          onValueChange: (val: string) => { this.editJevModel = val; }
+        });
+        SettingsFieldRow({
+          label: 'Jev Endpoint（含端口）',
+          hint: '例如 http://127.0.0.1:8787/decide',
+          value: this.editJevEndpoint,
+          onValueChange: (val: string) => {
             if (this.editJevEndpoint !== val) { this.editJevKey = ''; }
             this.editJevEndpoint = val;
-          });
-        this.fieldRow('Jev API 密钥',
-          this.jevHasSavedKey && this.editJevEndpoint === this.jevEndpoint ? '已安全保存在此设备，留空继续使用' : '填写 Jev 独立 API 密钥',
-          this.editJevKey, (val: string) => { this.editJevKey = val; }, true);
-        this.fieldRow('请求超时（毫秒）', '100 - 10000（默认 1200）', this.editJevTimeoutMs,
-          (val: string) => { this.editJevTimeoutMs = val; });
+          }
+        });
+        SettingsFieldRow({
+          label: 'Jev API 密钥',
+          hint: this.jevHasSavedKey && this.editJevEndpoint === this.jevEndpoint ? '已安全保存在此设备，留空继续使用' : '填写 Jev 独立 API 密钥',
+          value: this.editJevKey,
+          isPassword: true,
+          onValueChange: (val: string) => { this.editJevKey = val; }
+        });
+        SettingsFieldRow({
+          label: '请求超时（毫秒）',
+          hint: '100 - 10000（默认 1200）',
+          value: this.editJevTimeoutMs,
+          onValueChange: (val: string) => { this.editJevTimeoutMs = val; }
+        });
 
         if (this.jevHasSavedKey && this.editJevEndpoint === this.jevEndpoint) {
-          this.smallBtn('移除 Jev 密钥', () => { this.onForgetJevKey(); }, false, !this.isBusy);
+          SettingsSmallButton({
+            label: '移除 Jev 密钥',
+            isEnabled: !this.isBusy && !this.switching,
+            action: () => { this.onForgetJevKey(); }
+          });
         }
 
         Divider().color($r('app.color.wb_border')).margin({ top: 4, bottom: 4 });
@@ -779,20 +867,36 @@ export struct SettingsDialogView {
             .onChange((val: boolean) => { this.editJevFallbackEnabled = val; });
         }.width('100%');
 
-        this.fieldRow('降级模型', DEFAULT_JEV_FALLBACK_MODEL, this.editJevFallbackModel,
-          (val: string) => { this.editJevFallbackModel = val; });
-        this.fieldRow('降级 Endpoint（含端口）', DEFAULT_JEV_FALLBACK_ENDPOINT, this.editJevFallbackEndpoint,
-          (val: string) => {
+        SettingsFieldRow({
+          label: '降级模型',
+          hint: DEFAULT_JEV_FALLBACK_MODEL,
+          value: this.editJevFallbackModel,
+          onValueChange: (val: string) => { this.editJevFallbackModel = val; }
+        });
+        SettingsFieldRow({
+          label: '降级 Endpoint（含端口）',
+          hint: DEFAULT_JEV_FALLBACK_ENDPOINT,
+          value: this.editJevFallbackEndpoint,
+          onValueChange: (val: string) => {
             if (this.editJevFallbackEndpoint !== val) { this.editJevFallbackKey = ''; }
             this.editJevFallbackEndpoint = val;
-          });
-        this.fieldRow('降级 API 密钥',
-          this.jevFallbackHasSavedKey && this.editJevFallbackEndpoint === this.jevFallbackEndpoint ?
+          }
+        });
+        SettingsFieldRow({
+          label: '降级 API 密钥',
+          hint: this.jevFallbackHasSavedKey && this.editJevFallbackEndpoint === this.jevFallbackEndpoint ?
             '已安全保存在此设备，留空继续使用' : '填写降级通道 API 密钥',
-          this.editJevFallbackKey, (val: string) => { this.editJevFallbackKey = val; }, true);
+          value: this.editJevFallbackKey,
+          isPassword: true,
+          onValueChange: (val: string) => { this.editJevFallbackKey = val; }
+        });
 
         if (this.jevFallbackHasSavedKey && this.editJevFallbackEndpoint === this.jevFallbackEndpoint) {
-          this.smallBtn('移除降级密钥', () => { this.onForgetFallbackJevKey(); }, false, !this.isBusy);
+          SettingsSmallButton({
+            label: '移除降级密钥',
+            isEnabled: !this.isBusy && !this.switching,
+            action: () => { this.onForgetFallbackJevKey(); }
+          });
         }
       }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
         .backgroundColor($r('app.color.wb_surface'))
@@ -856,14 +960,23 @@ export struct SettingsDialogView {
           Text(this.timelineCount + ' 条当前窗口记录').fontSize(12).fontColor($r('app.color.wb_text'));
         }.width('100%');
         Row({ space: 8 }) {
-          this.smallBtn('归档旧记录并压缩', () => {
-            this.onArchiveStale().then((msg: string) => {
-              this.setFeedback(msg || '已完成旧记录归档与空间压缩。', false);
-            }).catch((err: Error) => {
-              this.setFeedback('归档失败：' + err.message, true);
-            });
-          }, true, !this.isBusy && this.mode === 'local');
-          this.smallBtn('刷新占用统计', () => { this.onRefreshStorage(); }, false, this.mode === 'local');
+          SettingsSmallButton({
+            label: '归档旧记录并压缩',
+            primary: true,
+            isEnabled: !this.isBusy && !this.switching && this.mode === 'local',
+            action: () => {
+              this.onArchiveStale().then((msg: string) => {
+                this.setFeedback(msg || '已完成旧记录归档与空间压缩。', false);
+              }).catch((err: Error) => {
+                this.setFeedback('归档失败：' + err.message, true);
+              });
+            }
+          });
+          SettingsSmallButton({
+            label: '刷新占用统计',
+            isEnabled: !this.switching && this.mode === 'local',
+            action: () => { this.onRefreshStorage(); }
+          });
         }.margin({ top: 6 });
       }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
         .backgroundColor($r('app.color.wb_surface'))
@@ -888,11 +1001,15 @@ export struct SettingsDialogView {
                 Text(proj.name).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
                 Text('归档于 ' + formatTimestamp(proj.archivedAtMs)).fontSize(11).fontColor($r('app.color.wb_muted'));
               }.alignItems(HorizontalAlign.Start).layoutWeight(1);
-              this.smallBtn('恢复项目', () => {
-                this.onRestoreProject(proj.id).then(() => {
-                  this.setFeedback('已恢复项目「' + proj.name + '」。', false);
-                });
-              }, false, !this.isBusy);
+              SettingsSmallButton({
+                label: '恢复项目',
+                isEnabled: !this.isBusy && !this.switching,
+                action: () => {
+                  this.onRestoreProject(proj.id).then(() => {
+                    this.setFeedback('已恢复项目「' + proj.name + '」。', false);
+                  });
+                }
+              });
             }.width('100%').padding(8).backgroundColor($r('app.color.wb_canvas')).borderRadius(6);
           }, (proj: ArchivedProject) => proj.id + '-' + proj.archivedAtMs);
         }
@@ -914,12 +1031,20 @@ export struct SettingsDialogView {
                 Text(entry.task.messages.length + ' 条消息 · 归档于 ' + formatTimestamp(entry.archivedAtMs))
                   .fontSize(11).fontColor($r('app.color.wb_muted'));
               }.alignItems(HorizontalAlign.Start).layoutWeight(1);
-              this.smallBtn('查看会话', () => { this.onViewArchivedTask(entry.task); }, false, !this.isBusy);
-              this.smallBtn('恢复到列表', () => {
-                this.onRestoreTask(entry.task.threadId).then(() => {
-                  this.setFeedback('已恢复会话「' + entry.task.title + '」。', false);
-                });
-              }, false, !this.isBusy);
+              SettingsSmallButton({
+                label: '查看会话',
+                isEnabled: !this.isBusy && !this.switching,
+                action: () => { this.onViewArchivedTask(entry.task); }
+              });
+              SettingsSmallButton({
+                label: '恢复到列表',
+                isEnabled: !this.isBusy && !this.switching,
+                action: () => {
+                  this.onRestoreTask(entry.task.threadId).then(() => {
+                    this.setFeedback('已恢复会话「' + entry.task.title + '」。', false);
+                  });
+                }
+              });
             }.width('100%').padding(8).backgroundColor($r('app.color.wb_canvas')).borderRadius(6);
           }, (entry: ArchivedTask) => entry.task.threadId + '-' + entry.archivedAtMs);
         }
@@ -927,6 +1052,23 @@ export struct SettingsDialogView {
         .backgroundColor($r('app.color.wb_surface'))
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
     }.width('100%').alignItems(HorizontalAlign.Start);
+  }
+
+  @Builder
+  private renderActiveSection() {
+    if (this.activeSection === 'model') {
+      this.renderModelSection();
+    } else if (this.activeSection === 'routing') {
+      this.renderRoutingSection();
+    } else if (this.activeSection === 'jev') {
+      this.renderJevSection();
+    } else if (this.activeSection === 'personalization') {
+      this.renderPersonalizationSection();
+    } else if (this.activeSection === 'storage') {
+      this.renderStorageSection();
+    } else {
+      this.renderArchiveSection();
+    }
   }
 
   @Builder
@@ -994,8 +1136,17 @@ export struct SettingsDialogView {
       Row({ space: 8 }) {
         Text(this.configFilePath).fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_muted'))
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1);
-        this.smallBtn('取消', () => this.onClose());
-        this.smallBtn('保存配置', () => { this.handleSave(); }, true, !this.isBusy && this.mode === 'local');
+        SettingsSmallButton({
+          label: '取消',
+          isEnabled: !this.switching,
+          action: () => this.onClose()
+        });
+        SettingsSmallButton({
+          label: '保存配置',
+          primary: true,
+          isEnabled: !this.isBusy && !this.switching && this.mode === 'local',
+          action: () => { this.handleSave(); }
+        });
       }.width('100%');
     }.width('100%').padding({ left: 18, right: 18, top: 10, bottom: 12 })
       .backgroundColor($r('app.color.wb_surface'))
@@ -1019,7 +1170,7 @@ export struct SettingsDialogView {
                   }, (sec: SettingsSectionMeta) => 'search-' + sec.id);
                 }
               } else {
-                this.renderSectionById(this.activeSection);
+                this.renderActiveSection();
               }
             }.width('100%').padding(20).alignItems(HorizontalAlign.Start);
           }.layoutWeight(1).width('100%').align(Alignment.Top).scrollBar(BarState.Auto);
@@ -1071,7 +1222,7 @@ export struct SettingsDialogView {
                 this.renderSectionById(sec.id);
               }, (sec: SettingsSectionMeta) => 'ms-' + sec.id);
             } else {
-              this.renderSectionById(this.activeSection);
+              this.renderActiveSection();
             }
           }.width('100%').padding(14).alignItems(HorizontalAlign.Start);
         }.layoutWeight(1).width('100%').align(Alignment.Top).backgroundColor($r('app.color.wb_canvas'));

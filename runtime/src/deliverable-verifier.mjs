@@ -368,7 +368,16 @@ export async function prepareDeliverableVerification({ prompt, declaredSpecs, re
     if (!specs.length && !checkStaleReuse) return [];
     const reuseConfirmed = userConfirmedExistingReuse(clarificationAnswers);
     const writes = actions.filter(a => a.state === 'SUCCEEDED' && a.invocationAttempted !== false);
-    const fileWrites = writes.filter(a => ['file.write', 'file.patch', 'presentation.build', 'drama.build'].includes(a.name) && a.contentDigest && a.path);
+    const fileWrites = writes
+      .filter(a => ['file.write', 'file.patch', 'presentation.build', 'drama.build'].includes(a.name) && a.contentDigest && a.path)
+      .flatMap(a => [
+        a,
+        ...(Array.isArray(a.companionFiles)
+          ? a.companionFiles
+              .filter(c => typeof c?.path === 'string' && c.path && typeof c?.contentDigest === 'string' && c.contentDigest)
+              .map(c => ({ name: a.name, path: c.path, contentDigest: c.contentDigest }))
+          : [])
+      ]);
     const recorded = receipts.filter(r => r.exitCode === 0 && !r.aborted && !r.timedOut).flatMap(r => r.artifacts ?? []);
     const windows = writes.filter(a => ['shell.execute', 'test.execute'].includes(a.name) && a.processWindow)
       .map(a => a.processWindow);

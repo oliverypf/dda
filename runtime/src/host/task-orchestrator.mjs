@@ -349,6 +349,8 @@ export async function runTask() {
       };
       addTargetPath(request?.path);
       addTargetPath(request?.previewHtmlPath);
+      addTargetPath(request?.htmlPath);
+      addTargetPath(request?.srtPath);
       if (Array.isArray(request?.kernelBatchItems)) {
         for (const item of request.kernelBatchItems) addTargetPath(item?.path);
       }

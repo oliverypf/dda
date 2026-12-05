@@ -179,7 +179,7 @@ struct Index {
   @State historyPage: number = 0;
   @State projectExpanded: boolean = true;
   @State mode: string = 'local';
-  @State switching: boolean = true;
+  @State switching: boolean = false;
 
   // Model & Provider Settings (Windows aligned)
   @State provider: string = 'openai-chat';
@@ -365,8 +365,7 @@ struct Index {
     await this.loadWorkspace('/');
   }
 
-  private async restoreLocalWorkbench(): Promise<void> {
-    const wasSwitching = this.switching;
+  private async restoreLocalWorkbench(preserveSwitching: boolean = false): Promise<void> {
     this.switching = true;
     this.hydrated = false;
     try {
@@ -429,7 +428,7 @@ struct Index {
       this.connectionState = ConnectionState.Error;
       this.statusText = '本机工作台加载失败：' + (error as Error).message;
     } finally {
-      if (!wasSwitching) { this.switching = false; }
+      if (!preserveSwitching) { this.switching = false; }
     }
   }
 
@@ -3406,7 +3405,7 @@ struct Index {
     try {
       await this.persistNow();
       if (next === 'local') {
-        await this.restoreLocalWorkbench();
+        await this.restoreLocalWorkbench(true);
         if (!this.hydrated) { this.settingsNotice = this.statusText; this.settingsNoticeError = true; return; }
       } else {
         this.hydrated = false;

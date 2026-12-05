@@ -145,6 +145,9 @@ export function createToolResultHook({
     if (action?.state === 'SUCCEEDED' && evidence.writtenFile) {
       action.path = evidence.writtenFile.path;
       action.contentDigest = evidence.writtenFile.contentDigest;
+      if (Array.isArray(evidence.companionWrittenFiles) && evidence.companionWrittenFiles.length > 0) {
+        action.companionFiles = evidence.companionWrittenFiles;
+      }
       await trajectory.append({
         runId,
         kind: 'TaskFileWritten',
@@ -156,6 +159,21 @@ export function createToolResultHook({
         },
         sensitivity: 'INTERNAL'
       });
+      for (const companion of evidence.companionWrittenFiles ?? []) {
+        if (typeof companion?.path === 'string' && typeof companion?.contentDigest === 'string') {
+          await trajectory.append({
+            runId,
+            kind: 'TaskFileWritten',
+            payload: {
+              name: evidence.name,
+              path: companion.path,
+              contentDigest: companion.contentDigest,
+              outputDigest: evidence.outputDigest
+            },
+            sensitivity: 'INTERNAL'
+          });
+        }
+      }
     }
     if (action?.state === 'SUCCEEDED' && evidence.processWindow) {
       await verifyDeliverables({

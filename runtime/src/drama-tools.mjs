@@ -11,6 +11,7 @@ import { argValue, hasFlag, positionalOperation } from './host/cli-args-and-comm
 import {
   DEFAULT_DRAMA_ASPECT,
   DEFAULT_DRAMA_THEME,
+  DRAMA_ACTIONS,
   DRAMA_ASPECT_RATIOS,
   DRAMA_CAMERAS,
   DRAMA_EMOTIONS,
@@ -82,16 +83,22 @@ const beatSchema = {
   properties: {
     speaker: { type: 'string', maxLength: 40, description: 'Character id (from spec.characters) or "narrator".' },
     who: { type: 'string', maxLength: 40 },
+    target: { type: 'string', maxLength: 40, description: 'Optional character id being addressed (ensures speaker + addressee are framed together in two-shot/over-shoulder/split-screen).' },
+    to: { type: 'string', maxLength: 40 },
     speakerName: { type: 'string', maxLength: 32 },
     text: { type: 'string', minLength: 1, maxLength: 180, description: 'Concise spoken line (8-28 CJK chars recommended for snappy short-drama rhythm).' },
     line: { type: 'string', minLength: 1, maxLength: 180 },
     subtitle: { type: 'string', maxLength: 180 },
     emotion: { type: 'string', enum: [...DRAMA_EMOTIONS] },
+    action: { type: 'string', enum: [...DRAMA_ACTIONS], description: 'Character acting pose/gesture (e.g. typing, pointing, thinking, arms-crossed, phone, shocked-recoil, present, celebrate).' },
+    pose: { type: 'string', enum: [...DRAMA_ACTIONS] },
     shot: { type: 'string', enum: [...DRAMA_SHOTS] },
     camera: { type: 'string', enum: [...DRAMA_CAMERAS] },
     sfx: { type: 'string', enum: [...DRAMA_SFX] },
     callout: { type: 'string', maxLength: 48, description: 'Optional floating dramatic keyword badge (e.g. "READ_ONLY", "FAIL CLOSED", "反转").' },
     badge: { type: 'string', maxLength: 48 },
+    impactText: { type: 'string', maxLength: 24, description: 'Optional kinetic full-impact typography slam for climax beats (e.g. "驳回！", "FAIL CLOSED", "证据留痕").' },
+    impact: { type: 'string', maxLength: 24 },
     focusProp: { type: 'boolean' },
     pauseAfterSec: { type: 'number', minimum: 0.15, maximum: 2.5 },
     propUpdate: {
@@ -472,29 +479,49 @@ export function registerDramaTools(registry, {
           throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
         }
 
+        let htmlTarget;
+        if (resolvedHtml) {
+          htmlTarget = await monitor.canonicalPath(resolvedHtml.targetPath, { forWrite: true });
+          if (htmlTarget.exists && htmlTarget.metadata?.isDirectory()) {
+            throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'htmlPath is a directory');
+          }
+          if (htmlTarget.absolutePath !== resolvedHtml.canonical.absolutePath) {
+            throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
+          }
+        }
+
+        let srtTarget;
+        if (resolvedSrt) {
+          srtTarget = await monitor.canonicalPath(resolvedSrt.targetPath, { forWrite: true });
+          if (srtTarget.exists && srtTarget.metadata?.isDirectory()) {
+            throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'srtPath is a directory');
+          }
+          if (srtTarget.absolutePath !== resolvedSrt.canonical.absolutePath) {
+            throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
+          }
+        }
+
         await atomicWriteBytes(authorization.path.absolutePath, primaryBuffer, { exclusive: resolvedTarget.exclusive });
         createdPathsThisRun.add(normalizePathKey(authorization.path.absolutePath));
 
         let writtenHtmlPath;
-        if (resolvedHtml) {
-          const htmlCanonical = await monitor.canonicalPath(resolvedHtml.targetPath, { forWrite: true });
-          if (htmlCanonical.exists && htmlCanonical.metadata?.isDirectory()) {
-            throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'htmlPath is a directory');
-          }
-          await atomicWriteBytes(htmlCanonical.absolutePath, Buffer.from(html, 'utf8'), { exclusive: resolvedHtml.exclusive });
-          createdPathsThisRun.add(normalizePathKey(htmlCanonical.absolutePath));
-          writtenHtmlPath = htmlCanonical.path;
+        let writtenHtmlDigest;
+        if (htmlTarget) {
+          const htmlBuffer = Buffer.from(html, 'utf8');
+          await atomicWriteBytes(htmlTarget.absolutePath, htmlBuffer, { exclusive: resolvedHtml.exclusive });
+          createdPathsThisRun.add(normalizePathKey(htmlTarget.absolutePath));
+          writtenHtmlPath = htmlTarget.path;
+          writtenHtmlDigest = sha256(htmlBuffer);
         }
 
         let writtenSrtPath;
-        if (resolvedSrt) {
-          const srtCanonical = await monitor.canonicalPath(resolvedSrt.targetPath, { forWrite: true });
-          if (srtCanonical.exists && srtCanonical.metadata?.isDirectory()) {
-            throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'srtPath is a directory');
-          }
-          await atomicWriteBytes(srtCanonical.absolutePath, Buffer.from(compiled.srt, 'utf8'), { exclusive: resolvedSrt.exclusive });
-          createdPathsThisRun.add(normalizePathKey(srtCanonical.absolutePath));
-          writtenSrtPath = srtCanonical.path;
+        let writtenSrtDigest;
+        if (srtTarget) {
+          const srtBuffer = Buffer.from(compiled.srt, 'utf8');
+          await atomicWriteBytes(srtTarget.absolutePath, srtBuffer, { exclusive: resolvedSrt.exclusive });
+          createdPathsThisRun.add(normalizePathKey(srtTarget.absolutePath));
+          writtenSrtPath = srtTarget.path;
+          writtenSrtDigest = sha256(srtBuffer);
         }
 
         const result = {
@@ -506,8 +533,8 @@ export function registerDramaTools(registry, {
             version: resolvedTarget.version,
             versionedFrom: resolvedTarget.requestedPath
           } : {}),
-          ...(writtenHtmlPath ? { htmlPath: writtenHtmlPath } : {}),
-          ...(writtenSrtPath ? { srtPath: writtenSrtPath } : {}),
+          ...(writtenHtmlPath ? { htmlPath: writtenHtmlPath, htmlContentDigest: writtenHtmlDigest } : {}),
+          ...(writtenSrtPath ? { srtPath: writtenSrtPath, srtContentDigest: writtenSrtDigest } : {}),
           format: ext.slice(1),
           bytesWritten: primaryBuffer.byteLength,
           contentDigest: sha256(primaryBuffer),
@@ -558,6 +585,7 @@ export async function runDramaCommand() {
       shots: [...DRAMA_SHOTS],
       cameras: [...DRAMA_CAMERAS],
       emotions: [...DRAMA_EMOTIONS],
+      actions: [...DRAMA_ACTIONS],
       sfx: [...DRAMA_SFX],
       transitions: [...DRAMA_TRANSITIONS],
       propKinds: [...DRAMA_PROP_KINDS],

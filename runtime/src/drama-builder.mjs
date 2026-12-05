@@ -111,7 +111,9 @@ export const DRAMA_SETTINGS = Object.freeze([
   'morning-office',
   'terminal-hud',
   'street-night',
-  'home-desk'
+  'home-desk',
+  'coffee-shop',
+  'control-center'
 ]);
 export const DRAMA_MOODS = Object.freeze(['tense', 'alert', 'calm', 'dramatic', 'hopeful', 'triumph', 'comedy']);
 export const DRAMA_SHOTS = Object.freeze([
@@ -134,6 +136,17 @@ export const DRAMA_EMOTIONS = Object.freeze([
   'relieved',
   'determined',
   'proud'
+]);
+export const DRAMA_ACTIONS = Object.freeze([
+  'idle',
+  'typing',
+  'pointing',
+  'thinking',
+  'arms-crossed',
+  'phone',
+  'shocked-recoil',
+  'present',
+  'celebrate'
 ]);
 export const DRAMA_SFX = Object.freeze([
   'none',
@@ -314,16 +327,36 @@ export function normalizeDramaSpec(rawSpec) {
         } : {})
       } : null;
 
+      const emotion = pickEnum(b?.emotion, DRAMA_EMOTIONS, 'neutral');
+      const inferredAction = emotion === 'shocked'
+        ? 'shocked-recoil'
+        : emotion === 'thinking'
+          ? 'thinking'
+          : emotion === 'angry' || emotion === 'determined'
+            ? 'pointing'
+            : emotion === 'proud'
+              ? 'celebrate'
+              : sceneProp?.kind === 'chat-phone'
+                ? 'phone'
+                : (sceneProp && (b?.focusProp || b?.shot === 'prop-insert'))
+                  ? 'present'
+                  : 'idle';
+      const rawTarget = clampText(b?.target || b?.to || '', 32).toLowerCase();
+      const targetId = rawTarget && rawTarget !== speakerId && charMap.has(rawTarget) ? rawTarget : '';
+
       return {
         id: `s${sIdx + 1}b${bIdx + 1}`,
         speaker: speakerId,
+        target: targetId,
         text,
         subtitle: clampText(b?.subtitle || text, 160),
-        emotion: pickEnum(b?.emotion, DRAMA_EMOTIONS, 'neutral'),
+        emotion,
+        action: pickEnum(b?.action || b?.pose, DRAMA_ACTIONS, inferredAction),
         shot: pickEnum(b?.shot, DRAMA_SHOTS, defaultShot),
         camera: pickEnum(b?.camera, DRAMA_CAMERAS, bIdx === 0 ? 'push-in' : 'static'),
         sfx: pickEnum(b?.sfx, DRAMA_SFX, 'none'),
         callout: clampText(b?.callout || b?.badge || '', 36),
+        impactText: clampText(b?.impactText || b?.impact || '', 24),
         focusProp: Boolean(b?.focusProp),
         propUpdate,
         pauseAfterSec: Math.max(0.15, Math.min(2.5, Number(b?.pauseAfterSec ?? 0.38) || 0.38)),
@@ -395,28 +428,47 @@ export function auditDramaSpec(spec, timeline = null) {
   const totalBeats = spec.scenes.reduce((acc, s) => acc + s.beats.length, 0);
   const uniqueShots = new Set();
   const uniqueEmotions = new Set();
+  const uniqueActions = new Set();
   const uniqueSettings = new Set();
   const activeSpeakers = new Set();
   let longLines = 0;
   let propCount = 0;
+  let sparseProps = 0;
   let sfxCount = 0;
+  let maxConsecutiveSameShot = 1;
+  let prevShot = null;
+  let sameShotRun = 0;
 
   for (const scene of spec.scenes) {
     uniqueSettings.add(scene.setting);
-    if (scene.prop) propCount += 1;
+    if (scene.prop) {
+      propCount += 1;
+      const appended = scene.beats.reduce((sum, b) => sum + (b.propUpdate?.appendLines?.length || 0), 0);
+      if ((scene.prop.lines?.length || 0) + appended < 2) sparseProps += 1;
+    }
     for (const beat of scene.beats) {
       uniqueShots.add(beat.shot);
       uniqueEmotions.add(beat.emotion);
+      if (beat.action) uniqueActions.add(beat.action);
       activeSpeakers.add(beat.speaker);
       if (beat.sfx && beat.sfx !== 'none') sfxCount += 1;
       if (beat.text.length > 38) longLines += 1;
+      if (beat.shot === prevShot) {
+        sameShotRun += 1;
+        if (sameShotRun > maxConsecutiveSameShot) maxConsecutiveSameShot = sameShotRun;
+      } else {
+        prevShot = beat.shot;
+        sameShotRun = 1;
+      }
     }
   }
 
   if (spec.scenes.length < 2) warnings.push('Short drama has only 1 scene; 3-6 acts create stronger narrative arc and pacing.');
-  if (uniqueShots.size < 2 && totalBeats >= 4) warnings.push(`Low shot variety (${uniqueShots.size} shot type); mix establishing, two-shot, close-up, split-screen, and prop-insert.`);
+  if (uniqueShots.size < 2 && totalBeats >= 4) warnings.push(`Low shot variety (${uniqueShots.size} shot type); mix establishing, two-shot, close-up, over-shoulder, split-screen, and prop-insert.`);
+  if (maxConsecutiveSameShot >= 4 && totalBeats >= 6) warnings.push(`${maxConsecutiveSameShot} consecutive beats reuse the exact same shot; alternate framing (close-up, over-shoulder, two-shot, prop-insert) to sustain visual momentum.`);
   if (uniqueEmotions.size < 2 && totalBeats >= 4) warnings.push('Characters keep a single emotion throughout; vary expressions across conflict and resolution.');
   if (longLines > 0) warnings.push(`${longLines} dialogue line(s) exceed 38 characters; keep spoken short-drama lines punchy (8-28 chars).`);
+  if (sparseProps > 0) warnings.push(`${sparseProps} scene prop(s) have fewer than 2 lines; add concrete visual evidence lines or propUpdate entries.`);
   if (sfxCount === 0 && totalBeats >= 4) warnings.push('No sound effects (sfx) assigned; adding stingers like boom/alert/stamp/chime sharpens dramatic beats.');
   if (timeline && timeline.totalDurationSec > 160) warnings.push(`Duration is ${timeline.totalDurationSec.toFixed(1)}s (>160s); consider tightening lines for snappy short-drama retention.`);
 
@@ -428,6 +480,7 @@ export function auditDramaSpec(spec, timeline = null) {
     activeSpeakerCount: activeSpeakers.size,
     uniqueShots: [...uniqueShots],
     uniqueEmotions: [...uniqueEmotions],
+    uniqueActions: [...uniqueActions],
     uniqueSettings: [...uniqueSettings],
     propSceneCount: propCount,
     sfxBeatCount: sfxCount,
@@ -519,13 +572,16 @@ export async function compileDrama(rawSpec, { voiceMode = 'auto', ttsTimeoutMs =
         id: beat.id,
         sceneIndex: scene.index,
         speaker: beat.speaker,
+        target: beat.target,
         text: beat.text,
         subtitle: beat.subtitle,
         emotion: beat.emotion,
+        action: beat.action,
         shot: beat.shot,
         camera: beat.camera,
         sfx: beat.sfx,
         callout: beat.callout,
+        impactText: beat.impactText,
         focusProp: beat.focusProp,
         propUpdate: beat.propUpdate,
         startSec: beatStart,
@@ -1010,8 +1066,9 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
         const osc = audioCtx.createOscillator();
         osc.type = (mood === 'tense' || mood === 'alert') ? 'sawtooth' : (ni === 0 ? 'sine' : 'triangle');
         osc.frequency.setValueAtTime(freq, when);
+        osc.detune.setValueAtTime(ni % 2 === 0 ? -5 : 6, when);
         const ng = audioCtx.createGain();
-        ng.gain.value = ni === 0 ? 0.45 : 0.22;
+        ng.gain.value = ni === 0 ? 0.44 : 0.20;
         osc.connect(ng);
         ng.connect(filter);
         osc.start(when);
@@ -1019,8 +1076,27 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
         activeNodes.push(osc, ng);
       });
 
-      // Subtle rhythmic pulse for tense/alert/tech
-      if (mood === 'tense' || mood === 'alert' || mood === 'tech') {
+      // Melodic arpeggio / pluck motif for musical richness
+      const arpSteps = (mood === 'tense' || mood === 'alert') ? 6 : 4;
+      const arpInterval = stepSec / arpSteps;
+      for (let a = 0; a < arpSteps; a++) {
+        const at = when + a * arpInterval;
+        if (at >= baseAudioTime + (total - fromSec)) break;
+        const noteFreq = notes[(a + barIdx) % notes.length] * (mood === 'comedy' || mood === 'hopeful' || mood === 'triumph' ? 2 : 1);
+        const arp = audioCtx.createOscillator();
+        arp.type = (mood === 'tense' || mood === 'alert') ? 'triangle' : 'sine';
+        arp.frequency.setValueAtTime(noteFreq, at);
+        const ag = audioCtx.createGain();
+        ag.gain.setValueAtTime(0.001, at);
+        ag.gain.linearRampToValueAtTime(0.14, at + 0.015);
+        ag.gain.exponentialRampToValueAtTime(0.001, at + Math.min(0.45, arpInterval * 0.9));
+        arp.connect(ag); ag.connect(bgmBus);
+        arp.start(at); arp.stop(at + Math.min(0.5, arpInterval));
+        activeNodes.push(arp, ag);
+      }
+
+      // Subtle rhythmic sub-pulse for tense/alert/tech/dramatic
+      if (mood === 'tense' || mood === 'alert' || mood === 'tech' || mood === 'dramatic') {
         for (let p = 0; p < 4; p++) {
           const pt = when + p * 0.6;
           if (pt >= baseAudioTime + (total - fromSec)) break;
@@ -1029,8 +1105,8 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
           pulse.frequency.setValueAtTime(notes[0] * 0.5, pt);
           const pg = audioCtx.createGain();
           pg.gain.setValueAtTime(0.001, pt);
-          pg.gain.linearRampToValueAtTime(0.26, pt + 0.03);
-          pg.gain.exponentialRampToValueAtTime(0.001, pt + 0.25);
+          pg.gain.linearRampToValueAtTime(0.24, pt + 0.025);
+          pg.gain.exponentialRampToValueAtTime(0.001, pt + 0.24);
           pulse.connect(pg); pg.connect(bgmBus);
           pulse.start(pt); pulse.stop(pt + 0.28);
           activeNodes.push(pulse, pg);
@@ -1076,11 +1152,17 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
         if (beat.eq === 'ai') {
           const bp = audioCtx.createBiquadFilter();
           bp.type = 'peaking';
-          bp.frequency.value = 2400;
-          bp.gain.value = 4;
+          bp.frequency.value = 2600;
+          bp.Q.value = 1.4;
+          bp.gain.value = 4.5;
+          const hs = audioCtx.createBiquadFilter();
+          hs.type = 'highshelf';
+          hs.frequency.value = 4200;
+          hs.gain.value = 2.5;
           src.connect(bp);
-          tail = bp;
-          activeNodes.push(bp);
+          bp.connect(hs);
+          tail = hs;
+          activeNodes.push(bp, hs);
         } else if (beat.eq === 'cinema' || beat.eq === 'deep') {
           const low = audioCtx.createBiquadFilter();
           low.type = 'lowshelf';
@@ -1089,6 +1171,27 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
           src.connect(low);
           tail = low;
           activeNodes.push(low);
+        } else {
+          const pres = audioCtx.createBiquadFilter();
+          pres.type = 'peaking';
+          pres.frequency.value = 3100;
+          pres.gain.value = 2.0;
+          src.connect(pres);
+          tail = pres;
+          activeNodes.push(pres);
+        }
+        // Subtle spatial stereo panning by character index
+        if (typeof audioCtx.createStereoPanner === 'function') {
+          const charIdx = spec.characters.findIndex(c => c.id === beat.speaker);
+          const spkChar = CHAR_MAP[beat.speaker];
+          const panVal = (!spkChar || spkChar.type === 'ai' || beat.speaker === 'narrator')
+            ? 0
+            : (charIdx % 2 === 0 ? -0.22 : 0.22);
+          const panner = audioCtx.createStereoPanner();
+          panner.pan.setValueAtTime(panVal, when);
+          tail.connect(panner);
+          tail = panner;
+          activeNodes.push(panner);
         }
         tail.connect(voiceBus);
         src.start(when, offsetInClip);
@@ -1159,7 +1262,7 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
     return clamp((env[idx] || 0) / 100, 0, 1);
   }
 
-  // ==================== CINEMATIC BACKGROUNDS (CACHED STATIC LAYERS + LIVE FX) ====================
+  // ==================== CINEMATIC BACKGROUNDS (CACHED STATIC LAYERS + LIVE PARALLAX FX) ====================
   const bgLayerCache = new Map();
   let vignetteCanvas = null;
 
@@ -1169,9 +1272,9 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
     c.width = W;
     c.height = H;
     const g = c.getContext('2d');
-    const vig = g.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.34, W / 2, H / 2, Math.max(W, H) * 0.72);
+    const vig = g.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.36, W / 2, H / 2, Math.max(W, H) * 0.74);
     vig.addColorStop(0, 'rgba(0,0,0,0)');
-    vig.addColorStop(1, 'rgba(2,4,10,0.46)');
+    vig.addColorStop(1, 'rgba(2,4,10,0.44)');
     g.fillStyle = vig;
     g.fillRect(0, 0, W, H);
     vignetteCanvas = c;
@@ -1186,143 +1289,310 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
     c.height = H;
     const g = c.getContext('2d', { alpha: false });
 
-    const grad = g.createLinearGradient(0, 0, W * 0.4, H);
+    const grad = g.createLinearGradient(0, 0, W * 0.35, H);
     if (setting === 'morning-office') {
-      grad.addColorStop(0, '#18243d');
-      grad.addColorStop(0.55, '#3b2940');
-      grad.addColorStop(1, '#543227');
+      grad.addColorStop(0, '#1c2b4a');
+      grad.addColorStop(0.45, '#47314c');
+      grad.addColorStop(0.82, '#7c4333');
+      grad.addColorStop(1, '#261b24');
     } else if (setting === 'server-room') {
-      grad.addColorStop(0, '#050812');
-      grad.addColorStop(0.6, mood === 'alert' ? '#240912' : '#091628');
+      grad.addColorStop(0, '#040812');
+      grad.addColorStop(0.55, mood === 'alert' ? '#2a0914' : '#0a1930');
       grad.addColorStop(1, '#050810');
     } else if (setting === 'street-night') {
-      grad.addColorStop(0, '#070618');
-      grad.addColorStop(0.5, '#191038');
-      grad.addColorStop(1, '#091529');
+      grad.addColorStop(0, '#07061a');
+      grad.addColorStop(0.48, '#1a113c');
+      grad.addColorStop(0.82, '#13203d');
+      grad.addColorStop(1, '#070b18');
     } else if (setting === 'home-desk') {
-      grad.addColorStop(0, '#120e12');
-      grad.addColorStop(0.6, '#241a14');
-      grad.addColorStop(1, '#0f0c10');
+      grad.addColorStop(0, '#100d18');
+      grad.addColorStop(0.55, '#251a18');
+      grad.addColorStop(1, '#0e0b12');
+    } else if (setting === 'coffee-shop') {
+      grad.addColorStop(0, '#16100e');
+      grad.addColorStop(0.55, '#2d1d16');
+      grad.addColorStop(1, '#120d0c');
+    } else if (setting === 'control-center') {
+      grad.addColorStop(0, '#050b18');
+      grad.addColorStop(0.55, '#0c1c36');
+      grad.addColorStop(1, '#060c18');
     } else {
       grad.addColorStop(0, THEME.bg0);
-      grad.addColorStop(0.58, THEME.bg1);
+      grad.addColorStop(0.56, THEME.bg1);
       grad.addColorStop(1, THEME.bg2);
     }
     g.fillStyle = grad;
     g.fillRect(0, 0, W, H);
 
+    // Key atmospheric light pools
     const glowColor = mood === 'alert' ? THEME.danger : mood === 'hopeful' || mood === 'triumph' ? THEME.warm : THEME.accent;
-    const rg = g.createRadialGradient(W * 0.25, H * 0.22, 10, W * 0.25, H * 0.22, Math.max(W, H) * 0.65);
-    rg.addColorStop(0, hexToRgba(glowColor, 0.22));
+    const rg = g.createRadialGradient(W * 0.24, H * 0.22, 10, W * 0.24, H * 0.22, Math.max(W, H) * 0.65);
+    rg.addColorStop(0, hexToRgba(glowColor, 0.24));
     rg.addColorStop(1, 'rgba(0,0,0,0)');
     g.fillStyle = rg;
     g.fillRect(0, 0, W, H);
 
-    const rg2 = g.createRadialGradient(W * 0.82, H * 0.78, 10, W * 0.82, H * 0.78, Math.max(W, H) * 0.55);
-    rg2.addColorStop(0, hexToRgba(THEME.secondary, 0.16));
+    const rg2 = g.createRadialGradient(W * 0.80, H * 0.72, 10, W * 0.80, H * 0.72, Math.max(W, H) * 0.52);
+    rg2.addColorStop(0, hexToRgba(THEME.secondary, 0.18));
     rg2.addColorStop(1, 'rgba(0,0,0,0)');
     g.fillStyle = rg2;
     g.fillRect(0, 0, W, H);
 
     if (setting === 'night-office' || setting === 'meeting-room') {
-      for (let i = 0; i < 14; i++) {
-        const bw = W * (0.04 + hash(i * 3) * 0.06);
-        const bh = H * (0.22 + hash(i * 7) * 0.42);
-        const bx = (i / 14) * W;
-        g.fillStyle = 'rgba(255,255,255,0.035)';
-        g.fillRect(bx, H * 0.72 - bh, bw, bh);
-        g.fillStyle = i % 3 === 0 ? hexToRgba(THEME.warm, 0.16) : hexToRgba(THEME.accent, 0.14);
-        for (let wy = 12; wy < bh - 20; wy += 20) {
-          for (let wx = 8; wx < bw - 12; wx += 14) {
-            if (hash(i * 97 + wy + wx) > 0.58) g.fillRect(bx + wx, H * 0.72 - bh + wy, 6, 8);
+      // Far horizon mist
+      const mist = g.createLinearGradient(0, H * 0.42, 0, H * 0.78);
+      mist.addColorStop(0, 'rgba(56,189,248,0)');
+      mist.addColorStop(1, hexToRgba(THEME.accent, 0.14));
+      g.fillStyle = mist;
+      g.fillRect(0, H * 0.42, W, H * 0.36);
+
+      // Layered city skyline outside glass curtain wall
+      for (let layer = 0; layer < 2; layer++) {
+        const count = layer === 0 ? 18 : 13;
+        for (let i = 0; i < count; i++) {
+          const bw = W * (0.045 + hash(i * 5 + layer * 41) * 0.06);
+          const bh = H * ((layer === 0 ? 0.26 : 0.18) + hash(i * 9 + layer * 17) * (layer === 0 ? 0.42 : 0.30));
+          const bx = (i / count) * W - 10;
+          const by = H * 0.74 - bh;
+          g.fillStyle = layer === 0 ? 'rgba(10,17,34,0.68)' : 'rgba(15,24,46,0.88)';
+          g.fillRect(bx, by, bw, bh);
+          // Rooftop antenna/beacon on tall towers
+          if (layer === 0 && bh > H * 0.48 && i % 3 === 0) {
+            g.fillStyle = 'rgba(255,255,255,0.16)';
+            g.fillRect(bx + bw * 0.5, by - 22, 2, 22);
+            g.fillStyle = THEME.danger;
+            g.beginPath(); g.arc(bx + bw * 0.5 + 1, by - 23, 2.5, 0, Math.PI * 2); g.fill();
+          }
+          // Lit office windows
+          for (let wy = 10; wy < bh - 16; wy += 16) {
+            for (let wx = 7; wx < bw - 10; wx += 12) {
+              const r = hash(i * 97 + wy * 3 + wx + layer * 131);
+              if (r > 0.62) {
+                g.fillStyle = r > 0.88 ? hexToRgba(THEME.warm, 0.36) : hexToRgba(THEME.accent, 0.24);
+                g.fillRect(bx + wx, by + wy, 6, 7);
+              }
+            }
           }
         }
       }
-      g.strokeStyle = 'rgba(255,255,255,0.07)';
-      g.lineWidth = 3;
+      // Architectural glass mullions & horizontal transom
+      g.strokeStyle = 'rgba(148,175,215,0.12)';
+      g.lineWidth = 4;
       for (let m = 1; m <= 4; m++) {
-        g.beginPath();
-        g.moveTo((W / 5) * m, 0);
-        g.lineTo((W / 5) * m, H * 0.78);
-        g.stroke();
+        g.beginPath(); g.moveTo((W / 5) * m, 0); g.lineTo((W / 5) * m, H * 0.78); g.stroke();
       }
-    } else if (setting === 'server-room') {
-      for (let i = 0; i < 7; i++) {
-        const rx = W * 0.05 + i * (W * 0.135);
-        const rw = W * 0.105;
-        g.fillStyle = 'rgba(8,14,26,0.72)';
-        g.fillRect(rx, H * 0.08, rw, H * 0.75);
-        g.strokeStyle = 'rgba(255,255,255,0.07)';
-        g.strokeRect(rx, H * 0.08, rw, H * 0.75);
-        g.fillStyle = 'rgba(148,163,184,0.12)';
-        for (let row = 0; row < 12; row++) {
-          g.fillRect(rx + 26, H * 0.12 + row * (H * 0.055), rw - 38, 4);
+      g.lineWidth = 2;
+      g.beginPath(); g.moveTo(0, H * 0.74); g.lineTo(W, H * 0.74); g.stroke();
+
+      // Foreground desk / conference table silhouette
+      const deskY = H * 0.74;
+      const deskGrad = g.createLinearGradient(0, deskY, 0, H);
+      deskGrad.addColorStop(0, setting === 'meeting-room' ? '#131d33' : '#0d1526');
+      deskGrad.addColorStop(1, '#050812');
+      g.fillStyle = deskGrad;
+      g.fillRect(0, deskY, W, H - deskY);
+      g.strokeStyle = hexToRgba(THEME.accent, 0.25);
+      g.lineWidth = 2;
+      g.beginPath(); g.moveTo(0, deskY); g.lineTo(W, deskY); g.stroke();
+
+      if (setting === 'night-office') {
+        // Subtle glowing dual-monitor silhouette on far right desk
+        g.fillStyle = '#091122';
+        roundRectPath(g, W * 0.83, deskY - 68, 92, 54, 6); g.fill();
+        g.strokeStyle = hexToRgba(THEME.accent, 0.42); g.lineWidth = 1.6; g.stroke();
+        g.fillStyle = hexToRgba(THEME.accent, 0.14);
+        g.fillRect(W * 0.83 + 6, deskY - 62, 80, 42);
+        g.fillStyle = '#142038';
+        g.fillRect(W * 0.83 + 40, deskY - 14, 12, 14);
+        // Coffee mug silhouette on left desk
+        g.fillStyle = '#1b2740';
+        roundRectPath(g, W * 0.08, deskY - 26, 22, 26, 4); g.fill();
+        g.strokeStyle = 'rgba(255,255,255,0.16)'; g.lineWidth = 2;
+        g.beginPath(); g.arc(W * 0.08 + 23, deskY - 14, 6, -Math.PI * 0.5, Math.PI * 0.5); g.stroke();
+      } else {
+        // Meeting-room overhead linear ceiling lights
+        for (let l = 0; l < 3; l++) {
+          const lx = W * (0.18 + l * 0.26);
+          g.fillStyle = 'rgba(226,240,255,0.20)';
+          roundRectPath(g, lx, 44, W * 0.14, 5, 3); g.fill();
         }
       }
+    } else if (setting === 'server-room') {
+      // 3D-perspective server corridor floor & ceiling
+      const vx = W * 0.5, vy = H * 0.44;
+      g.strokeStyle = hexToRgba(mood === 'alert' ? THEME.danger : THEME.accent, 0.14);
+      g.lineWidth = 1.2;
+      for (let i = -6; i <= 6; i++) {
+        g.beginPath(); g.moveTo(vx + i * 32, vy + 90); g.lineTo(vx + i * 260, H); g.stroke();
+      }
+      // Server racks receding in depth
+      for (let i = 0; i < 7; i++) {
+        const rx = W * 0.04 + i * (W * 0.138);
+        const rw = W * 0.11;
+        const rackGrad = g.createLinearGradient(rx, H * 0.08, rx + rw, H * 0.80);
+        rackGrad.addColorStop(0, 'rgba(10,18,34,0.88)');
+        rackGrad.addColorStop(1, 'rgba(4,8,18,0.94)');
+        g.fillStyle = rackGrad;
+        g.fillRect(rx, H * 0.08, rw, H * 0.72);
+        g.strokeStyle = hexToRgba(mood === 'alert' ? THEME.danger : THEME.accent, 0.16);
+        g.lineWidth = 1.2;
+        g.strokeRect(rx, H * 0.08, rw, H * 0.72);
+        g.fillStyle = 'rgba(148,163,184,0.12)';
+        for (let row = 0; row < 12; row++) {
+          g.fillRect(rx + 26, H * 0.12 + row * (H * 0.054), rw - 38, 4);
+        }
+      }
+      // Reflective floor band
+      const fl = g.createLinearGradient(0, H * 0.78, 0, H);
+      fl.addColorStop(0, 'rgba(6,12,24,0.88)');
+      fl.addColorStop(1, 'rgba(2,5,12,0.98)');
+      g.fillStyle = fl;
+      g.fillRect(0, H * 0.78, W, H * 0.22);
     } else if (setting === 'morning-office') {
+      // Warm golden sunrise glow at horizon
+      const sun = g.createRadialGradient(W * 0.72, H * 0.56, 12, W * 0.72, H * 0.56, W * 0.52);
+      sun.addColorStop(0, 'rgba(254,240,138,0.42)');
+      sun.addColorStop(0.35, 'rgba(251,146,60,0.22)');
+      sun.addColorStop(1, 'rgba(251,146,60,0)');
+      g.fillStyle = sun;
+      g.fillRect(0, 0, W, H);
+      // Warm distant skyline silhouette
+      for (let i = 0; i < 15; i++) {
+        const bw = W * (0.045 + hash(i * 7) * 0.055);
+        const bh = H * (0.14 + hash(i * 11) * 0.28);
+        g.fillStyle = 'rgba(42,26,38,0.52)';
+        g.fillRect((i / 15) * W, H * 0.74 - bh, bw, bh);
+      }
+      // Volumetric morning god-rays
       for (let i = 0; i < 5; i++) {
-        const bx = W * (0.08 + i * 0.2);
-        const beamGrad = g.createLinearGradient(bx, 0, bx + W * 0.25, H);
-        beamGrad.addColorStop(0, 'rgba(253,224,71,0.15)');
-        beamGrad.addColorStop(0.6, 'rgba(251,146,60,0.06)');
+        const bx = W * (0.12 + i * 0.19);
+        const beamGrad = g.createLinearGradient(bx, 0, bx + W * 0.22, H);
+        beamGrad.addColorStop(0, 'rgba(254,240,138,0.18)');
+        beamGrad.addColorStop(0.55, 'rgba(251,146,60,0.07)');
         beamGrad.addColorStop(1, 'rgba(251,146,60,0)');
         g.fillStyle = beamGrad;
         g.beginPath();
-        g.moveTo(bx, 0);
-        g.lineTo(bx + W * 0.11, 0);
-        g.lineTo(bx + W * 0.34, H);
-        g.lineTo(bx + W * 0.18, H);
-        g.closePath();
-        g.fill();
+        g.moveTo(bx, 0); g.lineTo(bx + W * 0.10, 0);
+        g.lineTo(bx + W * 0.30, H); g.lineTo(bx + W * 0.15, H);
+        g.closePath(); g.fill();
       }
+      // Window frames + sunlit desk
+      g.strokeStyle = 'rgba(255,235,205,0.14)';
+      g.lineWidth = 3;
+      for (let m = 1; m <= 3; m++) {
+        g.beginPath(); g.moveTo((W / 4) * m, 0); g.lineTo((W / 4) * m, H * 0.75); g.stroke();
+      }
+      g.fillStyle = '#1d151d';
+      g.fillRect(0, H * 0.75, W, H * 0.25);
+      g.strokeStyle = 'rgba(253,224,71,0.30)';
+      g.lineWidth = 2;
+      g.beginPath(); g.moveTo(0, H * 0.75); g.lineTo(W, H * 0.75); g.stroke();
     } else if (setting === 'home-desk') {
-      const cone = g.createRadialGradient(W * 0.8, H * 0.18, 12, W * 0.72, H * 0.55, W * 0.55);
-      cone.addColorStop(0, 'rgba(251,191,36,0.22)');
+      // Moonlight window on left + warm lamp cone on right
+      g.fillStyle = 'rgba(14,24,48,0.65)';
+      roundRectPath(g, W * 0.06, H * 0.12, W * 0.24, H * 0.44, 8); g.fill();
+      g.strokeStyle = 'rgba(148,185,235,0.18)'; g.lineWidth = 3; g.stroke();
+      const cone = g.createRadialGradient(W * 0.82, H * 0.18, 12, W * 0.74, H * 0.56, W * 0.52);
+      cone.addColorStop(0, 'rgba(251,191,36,0.28)');
+      cone.addColorStop(0.5, 'rgba(245,158,11,0.09)');
       cone.addColorStop(1, 'rgba(251,191,36,0)');
       g.fillStyle = cone;
       g.fillRect(0, 0, W, H);
+      // Warm wooden desk
+      g.fillStyle = '#1a1210';
+      g.fillRect(0, H * 0.75, W, H * 0.25);
+      g.strokeStyle = 'rgba(251,191,36,0.28)'; g.lineWidth = 2;
+      g.beginPath(); g.moveTo(0, H * 0.75); g.lineTo(W, H * 0.75); g.stroke();
+    } else if (setting === 'coffee-shop') {
+      // Warm hanging pendant lamps
+      for (let i = 0; i < 3; i++) {
+        const px = W * (0.22 + i * 0.28);
+        const py = H * (0.16 + (i % 2) * 0.05);
+        g.strokeStyle = 'rgba(255,220,180,0.25)'; g.lineWidth = 2;
+        g.beginPath(); g.moveTo(px, 0); g.lineTo(px, py); g.stroke();
+        const lg = g.createRadialGradient(px, py + 8, 4, px, py + 8, 130);
+        lg.addColorStop(0, 'rgba(253,224,71,0.34)');
+        lg.addColorStop(0.5, 'rgba(251,146,60,0.10)');
+        lg.addColorStop(1, 'rgba(0,0,0,0)');
+        g.fillStyle = lg; g.fillRect(px - 130, py - 122, 260, 260);
+        g.fillStyle = '#fef08a';
+        g.beginPath(); g.arc(px, py + 4, 6, 0, Math.PI * 2); g.fill();
+      }
+      g.fillStyle = '#1b110d';
+      g.fillRect(0, H * 0.76, W, H * 0.24);
+    } else if (setting === 'control-center') {
+      // Curved multi-screen tactical command wall
+      for (let s = 0; s < 5; s++) {
+        const sx = W * (0.06 + s * 0.18);
+        const sw = W * 0.16;
+        g.fillStyle = 'rgba(9,20,40,0.82)';
+        roundRectPath(g, sx, H * 0.12, sw, H * 0.36, 8); g.fill();
+        g.strokeStyle = hexToRgba(s === 2 ? THEME.warm : THEME.accent, 0.34);
+        g.lineWidth = 1.5; g.stroke();
+        g.fillStyle = hexToRgba(THEME.accent, 0.12);
+        for (let r = 0; r < 5; r++) g.fillRect(sx + 10, H * 0.16 + r * 26, sw - 20, 8);
+      }
+      g.fillStyle = '#070e1d';
+      g.fillRect(0, H * 0.74, W, H * 0.26);
     }
 
     bgLayerCache.set(key, c);
     return c;
   }
 
-  function drawEnvironment(setting, mood, t) {
-    ctx.drawImage(getCachedBgLayer(setting, mood), 0, 0);
+  function drawEnvironment(setting, mood, t, parallaxX = 0, parallaxY = 0) {
+    ctx.save();
+    ctx.translate(parallaxX * 0.45, parallaxY * 0.45);
+    ctx.drawImage(getCachedBgLayer(setting, mood), -24, -14, W + 48, H + 28);
+    ctx.restore();
 
-    if (setting === 'night-office') {
+    if (setting === 'night-office' || setting === 'coffee-shop') {
+      // Animated rain streaks on window glass
       ctx.save();
-      ctx.strokeStyle = 'rgba(180,220,255,0.13)';
+      ctx.strokeStyle = setting === 'coffee-shop' ? 'rgba(255,220,180,0.12)' : 'rgba(180,220,255,0.14)';
       ctx.lineWidth = 1.2;
       ctx.beginPath();
-      for (let r = 0; r < 28; r++) {
-        const rx = ((hash(r * 13) * W) + t * 28) % W;
-        const ry = ((hash(r * 29) * H) + t * (260 + hash(r) * 160)) % H;
+      for (let r = 0; r < 30; r++) {
+        const rx = ((hash(r * 13) * W) + t * 24) % W;
+        const ry = ((hash(r * 29) * H * 0.74) + t * (240 + hash(r) * 150)) % (H * 0.74);
         ctx.moveTo(rx, ry);
-        ctx.lineTo(rx - 5, ry + 26);
+        ctx.lineTo(rx - 5, ry + 24);
       }
       ctx.stroke();
+      // Rising coffee steam on night-office desk
+      if (setting === 'night-office') {
+        ctx.strokeStyle = 'rgba(220,235,255,0.16)';
+        ctx.lineWidth = 2;
+        for (let s = 0; s < 2; s++) {
+          const sx = W * 0.08 + 7 + s * 8;
+          const sy = H * 0.74 - 30;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.quadraticCurveTo(sx + Math.sin(t * 2.4 + s) * 8, sy - 16, sx - Math.sin(t * 1.9 + s) * 6, sy - 34);
+          ctx.stroke();
+        }
+      }
       ctx.restore();
     } else if (setting === 'server-room') {
       ctx.save();
       for (let i = 0; i < 7; i++) {
-        const rx = W * 0.05 + i * (W * 0.135);
+        const rx = W * 0.04 + i * (W * 0.138);
         for (let row = 0; row < 12; row++) {
-          const blink = Math.sin(t * (3 + (i + row) % 4) + row * 1.7 + i) > 0.1;
+          const blink = Math.sin(t * (3.2 + (i + row) % 4) + row * 1.7 + i) > 0.08;
           const isRed = mood === 'alert' && (row + i) % 3 === 0;
           ctx.fillStyle = isRed ? (blink ? '#ff3b5c' : '#551220') : (blink ? '#34d399' : '#13322a');
-          ctx.fillRect(rx + 12, H * 0.12 + row * (H * 0.055), 8, 5);
+          ctx.fillRect(rx + 12, H * 0.12 + row * (H * 0.054), 8, 5);
         }
       }
       if (mood === 'alert') {
-        const pulse = 0.06 + 0.08 * Math.abs(Math.sin(t * 4.5));
+        const pulse = 0.07 + 0.09 * Math.abs(Math.sin(t * 5.0));
         ctx.fillStyle = 'rgba(239,68,68,' + pulse.toFixed(3) + ')';
         ctx.fillRect(0, 0, W, H);
       }
       ctx.restore();
-    } else if (setting === 'terminal-hud') {
+    } else if (setting === 'terminal-hud' || setting === 'control-center') {
       ctx.save();
-      ctx.strokeStyle = hexToRgba(THEME.accent, 0.12);
+      ctx.strokeStyle = hexToRgba(THEME.accent, 0.14);
       ctx.lineWidth = 1;
       const horizon = H * 0.62;
       ctx.beginPath();
@@ -1331,80 +1601,105 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
         ctx.lineTo(W * 0.5 + i * 240, H);
       }
       for (let r = 0; r < 6; r++) {
-        const y = horizon + Math.pow((r + ((t * 0.4) % 1)) / 6, 1.8) * (H - horizon);
+        const y = horizon + Math.pow((r + ((t * 0.42) % 1)) / 6, 1.8) * (H - horizon);
         ctx.moveTo(0, y);
         ctx.lineTo(W, y);
       }
       ctx.stroke();
+      // Rotating subtle HUD radar ring
+      ctx.save();
+      ctx.translate(W * 0.5, H * 0.44);
+      ctx.rotate(t * 0.25);
+      ctx.strokeStyle = hexToRgba(THEME.accent, 0.09);
+      ctx.setLineDash([28, 18]);
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(0, 0, Math.min(W, H) * 0.34, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
       ctx.restore();
     } else if (setting === 'street-night') {
       ctx.save();
-      for (let i = 0; i < 12; i++) {
+      for (let i = 0; i < 14; i++) {
         const bx = hash(i * 19) * W;
-        const by = H * (0.15 + hash(i * 37) * 0.55);
-        const br = 18 + hash(i * 53) * 40;
+        const by = H * (0.14 + hash(i * 37) * 0.52);
+        const br = 16 + hash(i * 53) * 38;
         const col = i % 3 === 0 ? THEME.accent : i % 3 === 1 ? THEME.secondary : THEME.warm;
-        ctx.fillStyle = hexToRgba(col, 0.10 + 0.04 * Math.sin(t * 2 + i));
+        ctx.fillStyle = hexToRgba(col, 0.11 + 0.04 * Math.sin(t * 2.2 + i));
         ctx.beginPath();
         ctx.arc(bx, by, br, 0, Math.PI * 2);
         ctx.fill();
       }
+      // Wet road horizontal shimmer reflections
+      for (let i = 0; i < 8; i++) {
+        const ry = H * (0.76 + (i / 8) * 0.22);
+        const col = i % 2 === 0 ? THEME.accent : THEME.secondary;
+        ctx.fillStyle = hexToRgba(col, 0.08 + 0.04 * Math.sin(t * 3 + i));
+        ctx.fillRect(W * (0.15 + hash(i * 17) * 0.5), ry, 80 + hash(i * 23) * 140, 3);
+      }
       ctx.restore();
     }
 
-    // Floating dust / cinema atmosphere motes (batched)
-    ctx.fillStyle = 'rgba(255,255,255,0.13)';
-    for (let i = 0; i < 16; i++) {
-      const px = ((hash(i * 11) * W) + Math.sin(t * 0.5 + i) * 24 + W) % W;
+    // Floating cinema atmosphere dust motes (foreground parallax)
+    ctx.fillStyle = mood === 'hopeful' || mood === 'triumph' ? 'rgba(254,240,138,0.22)' : 'rgba(255,255,255,0.14)';
+    for (let i = 0; i < 18; i++) {
+      const px = ((hash(i * 11) * W) + Math.sin(t * 0.5 + i) * 24 + parallaxX * 1.3 + W) % W;
       const py = ((hash(i * 23) * H) - t * (10 + hash(i) * 14) + H * 10) % H;
-      const pr = 1.4 + hash(i * 5) * 2.0;
+      const pr = 1.4 + hash(i * 5) * 2.2;
       ctx.fillRect(px, py, pr, pr);
     }
   }
 
-  // ==================== ILLUSTRATED CHARACTER RIGS ====================
-  function drawAiAvatar(char, cx, cy, scale, { speaking, mouthOpen, emotion, t, dimmed }) {
+  // ==================== ILLUSTRATED CHARACTER RIGS (CEL-SHADED + ACTING POSES) ====================
+  function drawAiAvatar(char, cx, cy, scale, { speaking, mouthOpen, emotion, t, dimmed, showNameplate = true }) {
     ctx.save();
-    ctx.translate(cx, cy + Math.sin(t * 2.4) * 7 * scale);
-    ctx.globalAlpha = dimmed ? 0.48 : 1;
+    const bob = Math.sin(t * 2.4) * 6 * scale;
+    ctx.translate(cx, cy + bob);
+    ctx.globalAlpha = dimmed ? 0.45 : 1;
 
     const col = emotion === 'angry' || emotion === 'shocked' ? THEME.danger
       : emotion === 'anxious' ? THEME.warm
       : char.accentColor || THEME.success;
 
-    // Outer aura
-    const aura = ctx.createRadialGradient(0, 0, 12 * scale, 0, 0, 145 * scale);
-    aura.addColorStop(0, hexToRgba(col, speaking ? 0.36 : 0.2));
+    // Volumetric holographic aura
+    const aura = ctx.createRadialGradient(0, 0, 14 * scale, 0, 0, 152 * scale);
+    aura.addColorStop(0, hexToRgba(col, speaking ? 0.40 : 0.22));
+    aura.addColorStop(0.55, hexToRgba(col, speaking ? 0.12 : 0.06));
     aura.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = aura;
     ctx.beginPath();
-    ctx.arc(0, 0, 145 * scale, 0, Math.PI * 2);
+    ctx.arc(0, 0, 152 * scale, 0, Math.PI * 2);
     ctx.fill();
 
-    // Rotating orbital rings
-    [1, -1.4, 0.65].forEach((spd, idx) => {
+    // Rotating orbital telemetry rings + micro nodes
+    [1, -1.35, 0.58].forEach((spd, idx) => {
+      const r = (64 + idx * 19) * scale;
       ctx.save();
-      ctx.rotate(t * spd + idx * 1.1);
-      ctx.strokeStyle = hexToRgba(col, idx === 0 ? 0.72 : 0.36);
-      ctx.lineWidth = (idx === 0 ? 3.2 : 1.8) * scale;
-      ctx.setLineDash(idx === 1 ? [18 * scale, 10 * scale] : [42 * scale, 14 * scale]);
+      ctx.rotate(t * spd + idx * 1.15);
+      ctx.strokeStyle = hexToRgba(col, idx === 0 ? 0.78 : idx === 1 ? 0.42 : 0.26);
+      ctx.lineWidth = (idx === 0 ? 3.0 : 1.7) * scale;
+      ctx.setLineDash(idx === 1 ? [14 * scale, 10 * scale] : idx === 2 ? [6 * scale, 12 * scale] : [46 * scale, 16 * scale]);
       ctx.beginPath();
-      ctx.arc(0, 0, (66 + idx * 20) * scale, 0, Math.PI * 2);
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
       ctx.stroke();
+      ctx.setLineDash([]);
+      // Orbital data node
+      ctx.fillStyle = '#eafff8';
+      ctx.beginPath();
+      ctx.arc(r, 0, (idx === 0 ? 4.2 : 2.8) * scale, 0, Math.PI * 2);
+      ctx.fill();
       ctx.restore();
     });
 
-    // Audio-reactive radial equalizer bars
-    const bars = 28;
+    // Audio-reactive radial spectrum bars (36 smooth bars)
+    const bars = 36;
     for (let i = 0; i < bars; i++) {
-      const ang = (i / bars) * Math.PI * 2 + t * 0.4;
+      const ang = (i / bars) * Math.PI * 2 + t * 0.35;
       const amp = speaking
-        ? (0.25 + mouthOpen * 0.85) * (0.55 + 0.45 * Math.abs(Math.sin(t * 14 + i * 0.9)))
-        : 0.12 + 0.06 * Math.sin(t * 3 + i);
-      const r0 = 54 * scale;
-      const r1 = r0 + (8 + amp * 34) * scale;
-      ctx.strokeStyle = hexToRgba(col, 0.82);
-      ctx.lineWidth = 3.2 * scale;
+        ? (0.22 + mouthOpen * 0.88) * (0.5 + 0.5 * Math.abs(Math.sin(t * 13 + i * 0.75)))
+        : 0.10 + 0.05 * Math.sin(t * 2.8 + i * 0.8);
+      const r0 = 51 * scale;
+      const r1 = r0 + (7 + amp * 30) * scale;
+      ctx.strokeStyle = hexToRgba(col, 0.55 + amp * 0.4);
+      ctx.lineWidth = 2.8 * scale;
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(Math.cos(ang) * r0, Math.sin(ang) * r0);
@@ -1412,322 +1707,561 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
       ctx.stroke();
     }
 
-    // Core dark glass disc + diamond emblem
-    ctx.fillStyle = '#07131e';
+    // Core dark glass disc + hexagonal energy lattice
+    const coreGrad = ctx.createRadialGradient(-12 * scale, -14 * scale, 4 * scale, 0, 0, 47 * scale);
+    coreGrad.addColorStop(0, '#12293e');
+    coreGrad.addColorStop(1, '#050c17');
+    ctx.fillStyle = coreGrad;
     ctx.beginPath();
-    ctx.arc(0, 0, 48 * scale, 0, Math.PI * 2);
+    ctx.arc(0, 0, 47 * scale, 0, Math.PI * 2);
     ctx.fill();
     ctx.strokeStyle = col;
-    ctx.lineWidth = 2.5 * scale;
+    ctx.lineWidth = 2.4 * scale;
     ctx.stroke();
 
-    const pulse = 1 + (speaking ? mouthOpen * 0.16 : 0.04 * Math.sin(t * 3));
+    // Inner rotating hexagonal prism + diamond core
+    const pulse = 1 + (speaking ? mouthOpen * 0.15 : 0.04 * Math.sin(t * 3));
     ctx.save();
     ctx.scale(pulse, pulse);
-    ctx.fillStyle = col;
+    ctx.save();
+    ctx.rotate(-t * 0.45);
+    ctx.strokeStyle = hexToRgba(col, 0.45);
+    ctx.lineWidth = 1.6 * scale;
     ctx.beginPath();
-    ctx.moveTo(0, -24 * scale);
-    ctx.lineTo(22 * scale, 0);
-    ctx.lineTo(0, 24 * scale);
-    ctx.lineTo(-22 * scale, 0);
+    for (let k = 0; k < 6; k++) {
+      const a = (k / 6) * Math.PI * 2;
+      const px = Math.cos(a) * 32 * scale, py = Math.sin(a) * 32 * scale;
+      if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+
+    const diaGrad = ctx.createLinearGradient(0, -24 * scale, 0, 24 * scale);
+    diaGrad.addColorStop(0, '#ffffff');
+    diaGrad.addColorStop(0.35, col);
+    diaGrad.addColorStop(1, hexToRgba(col, 0.72));
+    ctx.fillStyle = diaGrad;
+    ctx.beginPath();
+    ctx.moveTo(0, -23 * scale);
+    ctx.lineTo(20 * scale, 0);
+    ctx.lineTo(0, 23 * scale);
+    ctx.lineTo(-20 * scale, 0);
     ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = '#eafff8';
+    ctx.fillStyle = '#ffffff';
     ctx.beginPath();
-    ctx.arc(0, 0, 6 * scale, 0, Math.PI * 2);
+    ctx.arc(0, 0, 5.5 * scale, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
-    // Nameplate
-    ctx.fillStyle = hexToRgba('#060c18', 0.85);
-    roundRectPath(ctx, -64 * scale, 118 * scale, 128 * scale, 30 * scale, 15 * scale);
-    ctx.fill();
-    ctx.strokeStyle = hexToRgba(col, 0.7);
-    ctx.lineWidth = 1.5 * scale;
-    ctx.stroke();
-    ctx.fillStyle = '#eef7ff';
-    ctx.font = '700 ' + Math.round(15 * scale) + 'px "Microsoft YaHei",sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(char.name, 0, 133 * scale);
+    // Safe compact nameplate positioned cleanly above subtitle zone
+    if (showNameplate) {
+      const ny = Math.min(108 * scale, (IS_PORTRAIT ? H - 255 : H - 148) - (cy + bob) - 22);
+      ctx.fillStyle = hexToRgba('#060c18', 0.88);
+      roundRectPath(ctx, -58 * scale, ny, 116 * scale, 26 * scale, 13 * scale);
+      ctx.fill();
+      ctx.strokeStyle = hexToRgba(col, speaking ? 0.92 : 0.55);
+      ctx.lineWidth = 1.5 * scale;
+      ctx.stroke();
+      ctx.fillStyle = '#eef7ff';
+      ctx.font = '700 ' + Math.round(14 * scale) + 'px "Microsoft YaHei",sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(char.name, 0, ny + 13 * scale);
+    }
     ctx.restore();
   }
 
-  function drawHumanCharacter(char, cx, cy, scale, { facing = 1, speaking = false, mouthOpen = 0, emotion = 'neutral', t = 0, dimmed = false }) {
+  function drawHumanCharacter(char, cx, cy, scale, {
+    facing = 1,
+    speaking = false,
+    mouthOpen = 0,
+    emotion = 'neutral',
+    action = 'idle',
+    t = 0,
+    dimmed = false,
+    silhouette = false,
+    showNameplate = true
+  }) {
     ctx.save();
-    const breath = Math.sin(t * 2.2 + cx * 0.01) * 3.5 * scale;
-    const talkBob = speaking ? Math.sin(t * 11) * mouthOpen * 3.5 * scale : 0;
-    ctx.translate(cx, cy + breath - talkBob);
-    ctx.globalAlpha = dimmed ? 0.52 : 1;
+    const breath = Math.sin(t * 2.1 + cx * 0.01) * 3.0 * scale;
+    const talkBob = speaking ? Math.sin(t * 10.5) * mouthOpen * 3.0 * scale : 0;
+    const recoilX = action === 'shocked-recoil' ? -facing * 12 * scale : (action === 'pointing' || emotion === 'angry' ? facing * 8 * scale : 0);
+    const tilt = action === 'thinking' ? -facing * 0.045 : (action === 'shocked-recoil' ? -facing * 0.05 : (speaking ? Math.sin(t * 4.2) * 0.018 : 0));
+    ctx.translate(cx + recoilX, cy + breath - talkBob);
+    ctx.rotate(tilt);
+    ctx.globalAlpha = silhouette ? 0.82 : (dimmed ? 0.52 : 1);
 
     const accent = char.accentColor || THEME.accent;
-    const skin = char.gender === 'female' ? '#f8dfd2' : '#f0cfb9';
-    const skinShadow = char.gender === 'female' ? '#e3baa7' : '#d5aa90';
-    const hairCol = char.gender === 'female' ? '#1f1c2e' : '#181e2c';
-    const outfitColors = {
-      hoodie: '#1f2b44',
-      suit: '#151c2b',
-      shirt: '#253552',
-      lab: '#dbe5f4',
-      casual: '#262b3d'
+    const isFem = char.gender === 'female';
+    const skinLight = silhouette ? '#101624' : (isFem ? '#fde7dc' : '#f6d7c3');
+    const skinMid = silhouette ? '#0b101b' : (isFem ? '#f2cbb8' : '#e4b89c');
+    const skinShadow = silhouette ? '#080c15' : (isFem ? '#d9a48d' : '#c69376');
+    const hairDark = silhouette ? '#070b14' : (isFem ? '#191628' : '#141a28');
+    const hairMid = silhouette ? '#0b101d' : (isFem ? '#2b2442' : '#242e44');
+    const outfitPalettes = {
+      hoodie: ['#243454', '#162138'],
+      suit: ['#1b2336', '#0f1422'],
+      shirt: ['#2d4064', '#1b2944'],
+      lab: ['#eef4fc', '#cbd6e8'],
+      casual: ['#2e344b', '#1b1f30']
     };
-    const bodyCol = outfitColors[char.outfit] || '#1e293b';
+    const [bodyTop, bodyBot] = silhouette ? ['#0b101c', '#050811'] : (outfitPalettes[char.outfit] || ['#243047', '#131b2c']);
 
-    // Rim-light halo behind character
-    const halo = ctx.createRadialGradient(0, -30 * scale, 20 * scale, 0, -20 * scale, 175 * scale);
-    halo.addColorStop(0, hexToRgba(accent, speaking ? 0.30 : 0.14));
-    halo.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = halo;
-    ctx.beginPath();
-    ctx.arc(0, -20 * scale, 175 * scale, 0, Math.PI * 2);
-    ctx.fill();
+    // Soft rim-light halo behind character
+    if (!silhouette) {
+      const halo = ctx.createRadialGradient(0, -28 * scale, 18 * scale, 0, -18 * scale, 178 * scale);
+      halo.addColorStop(0, hexToRgba(accent, speaking ? 0.34 : 0.14));
+      halo.addColorStop(0.6, hexToRgba(accent, speaking ? 0.08 : 0.03));
+      halo.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(0, -18 * scale, 178 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
-    // Back hair (for long/bob/ponytail)
-    ctx.fillStyle = hairCol;
+    // Back hair layer with gentle sway
+    const hairSway = Math.sin(t * 2.2) * 3 * scale;
+    const hairGrad = ctx.createLinearGradient(-40 * scale, -112 * scale, 40 * scale, 70 * scale);
+    hairGrad.addColorStop(0, hairMid);
+    hairGrad.addColorStop(1, hairDark);
+    ctx.fillStyle = hairGrad;
     if (char.hairStyle === 'long') {
-      roundRectPath(ctx, -68 * scale, -110 * scale, 136 * scale, 195 * scale, 48 * scale);
+      ctx.beginPath();
+      ctx.moveTo(-62 * scale, -96 * scale);
+      ctx.quadraticCurveTo(-78 * scale + hairSway, -6 * scale, -66 * scale + hairSway, 92 * scale);
+      ctx.lineTo(66 * scale + hairSway, 92 * scale);
+      ctx.quadraticCurveTo(78 * scale + hairSway, -6 * scale, 62 * scale, -96 * scale);
+      ctx.closePath();
       ctx.fill();
     } else if (char.hairStyle === 'bob') {
-      roundRectPath(ctx, -64 * scale, -108 * scale, 128 * scale, 130 * scale, 44 * scale);
+      ctx.beginPath();
+      ctx.moveTo(-58 * scale, -96 * scale);
+      ctx.quadraticCurveTo(-72 * scale, -24 * scale, -54 * scale + hairSway * 0.5, 22 * scale);
+      ctx.lineTo(54 * scale + hairSway * 0.5, 22 * scale);
+      ctx.quadraticCurveTo(72 * scale, -24 * scale, 58 * scale, -96 * scale);
+      ctx.closePath();
       ctx.fill();
     } else if (char.hairStyle === 'ponytail') {
       ctx.beginPath();
-      ctx.ellipse(-facing * 58 * scale, -34 * scale, 24 * scale, 58 * scale, facing * 0.25, 0, Math.PI * 2);
+      ctx.moveTo(-facing * 36 * scale, -68 * scale);
+      ctx.quadraticCurveTo(-facing * 86 * scale + hairSway, -54 * scale, -facing * 72 * scale + hairSway * 1.4, 24 * scale);
+      ctx.quadraticCurveTo(-facing * 44 * scale, 2 * scale, -facing * 42 * scale, -34 * scale);
+      ctx.closePath();
       ctx.fill();
+      // Hair tie accent
+      if (!silhouette) {
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.ellipse(-facing * 44 * scale, -58 * scale, 7 * scale, 10 * scale, facing * 0.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
-    // Shoulders & Torso
-    ctx.fillStyle = bodyCol;
+    // Shoulders & Torso with cel-shaded gradient
+    const torsoGrad = ctx.createLinearGradient(-90 * scale, 34 * scale, 90 * scale, 180 * scale);
+    torsoGrad.addColorStop(0, bodyTop);
+    torsoGrad.addColorStop(1, bodyBot);
+    ctx.fillStyle = torsoGrad;
     ctx.beginPath();
-    ctx.moveTo(-104 * scale, 175 * scale);
-    ctx.quadraticCurveTo(-96 * scale, 52 * scale, -30 * scale, 36 * scale);
-    ctx.lineTo(30 * scale, 36 * scale);
-    ctx.quadraticCurveTo(96 * scale, 52 * scale, 104 * scale, 175 * scale);
+    ctx.moveTo(-108 * scale, 185 * scale);
+    ctx.bezierCurveTo(-102 * scale, 84 * scale, -84 * scale, 48 * scale, -26 * scale, 36 * scale);
+    ctx.lineTo(26 * scale, 36 * scale);
+    ctx.bezierCurveTo(84 * scale, 48 * scale, 102 * scale, 84 * scale, 108 * scale, 185 * scale);
     ctx.closePath();
     ctx.fill();
 
-    // Rim highlight on shoulder edge
-    ctx.strokeStyle = hexToRgba(accent, speaking ? 0.72 : 0.3);
-    ctx.lineWidth = 3 * scale;
+    // Subtle fabric fold shadow on far side
+    ctx.fillStyle = 'rgba(0,0,0,0.22)';
     ctx.beginPath();
-    ctx.moveTo(-98 * scale, 165 * scale);
-    ctx.quadraticCurveTo(-92 * scale, 54 * scale, -30 * scale, 38 * scale);
-    ctx.stroke();
-
-    // Outfit collar detail
-    if (char.outfit === 'suit') {
-      ctx.fillStyle = '#e8eef8';
-      ctx.beginPath();
-      ctx.moveTo(-22 * scale, 36 * scale);
-      ctx.lineTo(0, 95 * scale);
-      ctx.lineTo(22 * scale, 36 * scale);
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillStyle = accent;
-      ctx.beginPath();
-      ctx.moveTo(-6 * scale, 44 * scale);
-      ctx.lineTo(6 * scale, 44 * scale);
-      ctx.lineTo(9 * scale, 118 * scale);
-      ctx.lineTo(0, 128 * scale);
-      ctx.lineTo(-9 * scale, 118 * scale);
-      ctx.closePath();
-      ctx.fill();
-    } else if (char.outfit === 'hoodie') {
-      ctx.strokeStyle = hexToRgba(accent, 0.7);
-      ctx.lineWidth = 2.6 * scale;
-      ctx.beginPath();
-      ctx.moveTo(-14 * scale, 56 * scale); ctx.lineTo(-14 * scale, 106 * scale);
-      ctx.moveTo(14 * scale, 56 * scale); ctx.lineTo(14 * scale, 106 * scale);
-      ctx.stroke();
-    } else {
-      ctx.fillStyle = hexToRgba(accent, 0.28);
-      ctx.beginPath();
-      ctx.moveTo(-26 * scale, 36 * scale);
-      ctx.lineTo(0, 74 * scale);
-      ctx.lineTo(26 * scale, 36 * scale);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    // Neck
-    ctx.fillStyle = skinShadow;
-    roundRectPath(ctx, -18 * scale, 12 * scale, 36 * scale, 36 * scale, 12 * scale);
+    ctx.moveTo(facing * 24 * scale, 38 * scale);
+    ctx.bezierCurveTo(facing * 82 * scale, 50 * scale, facing * 100 * scale, 86 * scale, facing * 106 * scale, 185 * scale);
+    ctx.lineTo(facing * 56 * scale, 185 * scale);
+    ctx.quadraticCurveTo(facing * 52 * scale, 96 * scale, facing * 24 * scale, 38 * scale);
+    ctx.closePath();
     ctx.fill();
 
-    // Head shape
-    ctx.fillStyle = skin;
+    // Crisp rim highlight on lit shoulder
+    if (!silhouette) {
+      ctx.strokeStyle = hexToRgba(accent, speaking ? 0.85 : 0.36);
+      ctx.lineWidth = 3.2 * scale;
+      ctx.beginPath();
+      ctx.moveTo(-facing * 101 * scale, 170 * scale);
+      ctx.bezierCurveTo(-facing * 95 * scale, 86 * scale, -facing * 78 * scale, 50 * scale, -facing * 26 * scale, 38 * scale);
+      ctx.stroke();
+    }
+
+    // Detailed outfit collars & lapels
+    if (!silhouette) {
+      if (char.outfit === 'suit') {
+        ctx.fillStyle = '#eef4fc';
+        ctx.beginPath();
+        ctx.moveTo(-22 * scale, 36 * scale); ctx.lineTo(0, 96 * scale); ctx.lineTo(22 * scale, 36 * scale);
+        ctx.closePath(); ctx.fill();
+        // Tailored jacket lapels
+        ctx.fillStyle = '#25314a';
+        ctx.beginPath();
+        ctx.moveTo(-26 * scale, 36 * scale); ctx.lineTo(-42 * scale, 74 * scale); ctx.lineTo(-4 * scale, 104 * scale); ctx.lineTo(-14 * scale, 46 * scale);
+        ctx.closePath(); ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(26 * scale, 36 * scale); ctx.lineTo(42 * scale, 74 * scale); ctx.lineTo(4 * scale, 104 * scale); ctx.lineTo(14 * scale, 46 * scale);
+        ctx.closePath(); ctx.fill();
+        // Tie
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.moveTo(-5.5 * scale, 44 * scale); ctx.lineTo(5.5 * scale, 44 * scale);
+        ctx.lineTo(8.5 * scale, 118 * scale); ctx.lineTo(0, 128 * scale); ctx.lineTo(-8.5 * scale, 118 * scale);
+        ctx.closePath(); ctx.fill();
+      } else if (char.outfit === 'hoodie') {
+        // Layered hood collar
+        ctx.fillStyle = '#1b2842';
+        ctx.beginPath();
+        ctx.ellipse(0, 42 * scale, 42 * scale, 18 * scale, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = hexToRgba(accent, 0.72);
+        ctx.lineWidth = 2.6 * scale;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-14 * scale, 52 * scale); ctx.lineTo(-16 * scale, 104 * scale);
+        ctx.moveTo(14 * scale, 52 * scale); ctx.lineTo(16 * scale, 104 * scale);
+        ctx.stroke();
+      } else if (char.outfit === 'shirt') {
+        // Crisp open collar + lanyard badge
+        ctx.fillStyle = '#e2ecff';
+        ctx.beginPath();
+        ctx.moveTo(-28 * scale, 36 * scale); ctx.lineTo(-10 * scale, 62 * scale); ctx.lineTo(0, 48 * scale);
+        ctx.lineTo(10 * scale, 62 * scale); ctx.lineTo(28 * scale, 36 * scale);
+        ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = hexToRgba(accent, 0.65); ctx.lineWidth = 2 * scale;
+        ctx.beginPath(); ctx.moveTo(-12 * scale, 56 * scale); ctx.lineTo(0, 96 * scale); ctx.lineTo(12 * scale, 56 * scale); ctx.stroke();
+        ctx.fillStyle = hexToRgba(accent, 0.25);
+        roundRectPath(ctx, -10 * scale, 96 * scale, 20 * scale, 24 * scale, 4 * scale); ctx.fill();
+        ctx.strokeStyle = hexToRgba(accent, 0.8); ctx.lineWidth = 1.4 * scale; ctx.stroke();
+      } else {
+        ctx.fillStyle = hexToRgba(accent, 0.28);
+        ctx.beginPath();
+        ctx.moveTo(-26 * scale, 36 * scale); ctx.lineTo(0, 74 * scale); ctx.lineTo(26 * scale, 36 * scale);
+        ctx.closePath(); ctx.fill();
+      }
+    }
+
+    // Neck + under-chin cast shadow
+    ctx.fillStyle = skinMid;
+    roundRectPath(ctx, -16 * scale, 8 * scale, 32 * scale, 36 * scale, 11 * scale);
+    ctx.fill();
+    ctx.fillStyle = skinShadow;
     ctx.beginPath();
-    ctx.ellipse(0, -46 * scale, 52 * scale, 62 * scale, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, 14 * scale, 17 * scale, 11 * scale, 0, 0, Math.PI);
+    ctx.fill();
+
+    // Anatomical head & jawline contour with soft directional skin gradient
+    const headGrad = ctx.createRadialGradient(-facing * 18 * scale, -66 * scale, 8 * scale, 0, -42 * scale, 72 * scale);
+    headGrad.addColorStop(0, skinLight);
+    headGrad.addColorStop(0.68, skinMid);
+    headGrad.addColorStop(1, skinShadow);
+    ctx.fillStyle = headGrad;
+    ctx.beginPath();
+    ctx.moveTo(0, -106 * scale);
+    ctx.bezierCurveTo(46 * scale, -106 * scale, 53 * scale, -68 * scale, 48 * scale, -32 * scale);
+    ctx.bezierCurveTo(43 * scale, -6 * scale, 20 * scale, 14 * scale, 0, 15 * scale);
+    ctx.bezierCurveTo(-20 * scale, 14 * scale, -43 * scale, -6 * scale, -48 * scale, -32 * scale);
+    ctx.bezierCurveTo(-53 * scale, -68 * scale, -46 * scale, -106 * scale, 0, -106 * scale);
+    ctx.closePath();
     ctx.fill();
 
     // Ears
     ctx.fillStyle = skinShadow;
     ctx.beginPath();
-    ctx.ellipse(-51 * scale, -40 * scale, 7 * scale, 12 * scale, 0, 0, Math.PI * 2);
-    ctx.ellipse(51 * scale, -40 * scale, 7 * scale, 12 * scale, 0, 0, Math.PI * 2);
+    ctx.ellipse(-49 * scale, -40 * scale, 6.5 * scale, 11.5 * scale, -0.1, 0, Math.PI * 2);
+    ctx.ellipse(49 * scale, -40 * scale, 6.5 * scale, 11.5 * scale, 0.1, 0, Math.PI * 2);
     ctx.fill();
 
-    // Soft cheek shading
-    ctx.fillStyle = emotion === 'anxious' || emotion === 'angry' ? 'rgba(244,63,94,0.18)' : 'rgba(244,114,182,0.10)';
-    ctx.beginPath();
-    ctx.ellipse(-26 * scale, -26 * scale, 12 * scale, 6 * scale, 0, 0, Math.PI * 2);
-    ctx.ellipse(26 * scale, -26 * scale, 12 * scale, 6 * scale, 0, 0, Math.PI * 2);
-    ctx.fill();
+    if (!silhouette) {
+      // Soft cheek tint
+      ctx.fillStyle = emotion === 'anxious' || emotion === 'angry' ? 'rgba(244,63,94,0.22)' : 'rgba(244,114,182,0.12)';
+      ctx.beginPath();
+      ctx.ellipse(-25 * scale, -24 * scale, 12 * scale, 5.5 * scale, 0, 0, Math.PI * 2);
+      ctx.ellipse(25 * scale, -24 * scale, 12 * scale, 5.5 * scale, 0, 0, Math.PI * 2);
+      ctx.fill();
 
-    // Eyes with natural blink & emotion shape
-    const blinkCycle = (t + (char.id.charCodeAt(0) % 5) * 0.7) % 3.8;
-    const blinking = blinkCycle > 3.66;
-    const eyeY = -48 * scale;
-    const eyeShiftX = facing * 4 * scale;
-    const eyeOpenY = blinking ? 1.5 * scale : (emotion === 'shocked' ? 11.5 * scale : emotion === 'smirk' || emotion === 'relieved' ? 6.5 * scale : 9 * scale);
+      // Expressive Anime/Cel-Shaded Eyes
+      const blinkCycle = (t + (char.id.charCodeAt(0) % 5) * 0.7) % 3.7;
+      const blinking = blinkCycle > 3.56;
+      const eyeY = -46 * scale;
+      const eyeShiftX = facing * 4.5 * scale;
+      const eyeOpenY = blinking ? 1.5 * scale : (emotion === 'shocked' ? 11.5 * scale : emotion === 'smirk' || emotion === 'determined' ? 7.2 * scale : 9.4 * scale);
 
-    [-21, 21].forEach((exBase) => {
-      const ex = exBase * scale + eyeShiftX;
-      if (blinking || emotion === 'relieved') {
-        ctx.strokeStyle = '#191d2b';
-        ctx.lineWidth = 3.2 * scale;
-        ctx.lineCap = 'round';
+      [-20, 20].forEach((exBase) => {
+        const ex = exBase * scale + eyeShiftX;
+        if (blinking || emotion === 'relieved') {
+          ctx.strokeStyle = '#181c2c';
+          ctx.lineWidth = 3.2 * scale;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.arc(ex, eyeY + 3 * scale, 9.5 * scale, Math.PI * 1.12, Math.PI * 1.88);
+          ctx.stroke();
+        } else {
+          // Sclera
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.ellipse(ex, eyeY, 11 * scale, eyeOpenY, 0, 0, Math.PI * 2);
+          ctx.fill();
+          // Gradient Iris
+          const px = ex + facing * 1.8 * scale;
+          const pupilR = emotion === 'shocked' ? 4.4 * scale : 6.6 * scale;
+          const irisGrad = ctx.createRadialGradient(px, eyeY + 2 * scale, 1 * scale, px, eyeY, pupilR);
+          irisGrad.addColorStop(0, hexToRgba(accent, 0.92));
+          irisGrad.addColorStop(0.65, '#1d2740');
+          irisGrad.addColorStop(1, '#0d1322');
+          ctx.fillStyle = irisGrad;
+          ctx.beginPath();
+          ctx.arc(px, eyeY, pupilR, 0, Math.PI * 2);
+          ctx.fill();
+          // Dark pupil center
+          ctx.fillStyle = '#090d18';
+          ctx.beginPath();
+          ctx.arc(px, eyeY, pupilR * 0.45, 0, Math.PI * 2);
+          ctx.fill();
+          // Double catchlight
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(px - 2.4 * scale, eyeY - 2.6 * scale, 2.3 * scale, 0, Math.PI * 2);
+          ctx.arc(px + 2.2 * scale, eyeY + 2.2 * scale, 1.1 * scale, 0, Math.PI * 2);
+          ctx.fill();
+          // Upper lash / eyelid contour
+          ctx.strokeStyle = '#141826';
+          ctx.lineWidth = (isFem ? 3.4 : 2.6) * scale;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          if (emotion === 'angry' || emotion === 'determined') {
+            ctx.moveTo(ex - 11.5 * scale, eyeY - eyeOpenY * 0.55);
+            ctx.lineTo(ex + 11.5 * scale, eyeY - eyeOpenY * 0.35);
+          } else {
+            ctx.ellipse(ex, eyeY, 11.5 * scale, eyeOpenY, 0, Math.PI * 1.08, Math.PI * 1.92);
+          }
+          ctx.stroke();
+        }
+      });
+
+      // Eyebrows driven by emotion
+      ctx.strokeStyle = hairDark;
+      ctx.lineWidth = (isFem ? 3.0 : 3.8) * scale;
+      ctx.lineCap = 'round';
+      [-1, 1].forEach((side) => {
+        const bx = side * 20 * scale + eyeShiftX;
+        const by = -65 * scale;
+        let yInner = by, yOuter = by;
+        if (emotion === 'angry' || emotion === 'determined') { yInner += 6.5 * scale; yOuter -= 4.5 * scale; }
+        else if (emotion === 'anxious') { yInner -= 6 * scale; yOuter += 4.5 * scale; }
+        else if (emotion === 'shocked') { yInner -= 8.5 * scale; yOuter -= 7.5 * scale; }
+        else if (emotion === 'thinking' && side === 1) { yInner -= 6 * scale; yOuter -= 3 * scale; }
+        else if (emotion === 'smirk' && side === 1) { yInner -= 3 * scale; yOuter -= 6 * scale; }
         ctx.beginPath();
-        ctx.arc(ex, eyeY + 2 * scale, 9 * scale, Math.PI * 1.15, Math.PI * 1.85);
+        ctx.moveTo(bx - side * 12 * scale, yOuter);
+        ctx.lineTo(bx + side * 11 * scale, yInner);
+        ctx.stroke();
+      });
+
+      // Glasses (sleek semi-rimless with subtle lens reflection)
+      if (char.glasses) {
+        ctx.fillStyle = 'rgba(186,230,253,0.08)';
+        roundRectPath(ctx, -36 * scale + eyeShiftX, eyeY - 12 * scale, 30 * scale, 22 * scale, 6 * scale); ctx.fill();
+        roundRectPath(ctx, 6 * scale + eyeShiftX, eyeY - 12 * scale, 30 * scale, 22 * scale, 6 * scale); ctx.fill();
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 2.2 * scale;
+        roundRectPath(ctx, -36 * scale + eyeShiftX, eyeY - 12 * scale, 30 * scale, 22 * scale, 6 * scale); ctx.stroke();
+        roundRectPath(ctx, 6 * scale + eyeShiftX, eyeY - 12 * scale, 30 * scale, 22 * scale, 6 * scale); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(-6 * scale + eyeShiftX, eyeY - 2 * scale); ctx.lineTo(6 * scale + eyeShiftX, eyeY - 2 * scale); ctx.stroke();
+      }
+
+      // Subtle nose shadow
+      ctx.strokeStyle = skinShadow;
+      ctx.lineWidth = 2.0 * scale;
+      ctx.beginPath();
+      ctx.moveTo(eyeShiftX, -37 * scale);
+      ctx.lineTo(eyeShiftX + facing * 3.2 * scale, -27 * scale);
+      ctx.lineTo(eyeShiftX - facing * 1.2 * scale, -25.5 * scale);
+      ctx.stroke();
+
+      // Audio-RMS Lip-Sync Mouth
+      const mouthY = -10 * scale;
+      const mx = eyeShiftX;
+      if (speaking && mouthOpen > 0.08) {
+        const openH = (2.8 + mouthOpen * 12.5) * scale;
+        const openW = (8.5 + mouthOpen * 6.5) * scale;
+        ctx.fillStyle = '#5a1b2a';
+        ctx.beginPath();
+        ctx.ellipse(mx, mouthY + 2 * scale, openW, openH, 0, 0, Math.PI * 2);
+        ctx.fill();
+        // Tongue tint
+        ctx.fillStyle = '#c4586a';
+        ctx.beginPath();
+        ctx.ellipse(mx, mouthY + openH * 0.48 + 2 * scale, openW * 0.65, openH * 0.35, 0, 0, Math.PI);
+        ctx.fill();
+        if (mouthOpen > 0.30) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(mx - openW * 0.56, mouthY - openH * 0.64, openW * 1.12, 3.0 * scale);
+        }
+        ctx.strokeStyle = '#993e4e';
+        ctx.lineWidth = 1.8 * scale;
         ctx.stroke();
       } else {
-        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#823645';
+        ctx.lineWidth = 2.8 * scale;
+        ctx.lineCap = 'round';
         ctx.beginPath();
-        ctx.ellipse(ex, eyeY, 10.5 * scale, eyeOpenY, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = '#161d2f';
-        const pupilR = emotion === 'shocked' ? 4.4 * scale : 6.2 * scale;
-        ctx.beginPath();
-        ctx.arc(ex + facing * 1.8 * scale, eyeY, pupilR, 0, Math.PI * 2);
-        ctx.fill();
-        // Catchlight
-        ctx.fillStyle = '#ffffff';
-        ctx.beginPath();
-        ctx.arc(ex + facing * 1.8 * scale - 2.2 * scale, eyeY - 2.5 * scale, 2.2 * scale, 0, Math.PI * 2);
-        ctx.fill();
+        if (emotion === 'relieved' || emotion === 'proud' || emotion === 'smirk') {
+          ctx.moveTo(mx - 11 * scale, mouthY);
+          ctx.quadraticCurveTo(mx, mouthY + 8.5 * scale, mx + 13 * scale, mouthY - 2.5 * scale);
+        } else if (emotion === 'angry' || emotion === 'anxious') {
+          ctx.moveTo(mx - 11 * scale, mouthY + 4 * scale);
+          ctx.quadraticCurveTo(mx, mouthY - 4.5 * scale, mx + 11 * scale, mouthY + 4 * scale);
+        } else if (emotion === 'shocked') {
+          ctx.fillStyle = '#5a1b2a';
+          ctx.ellipse(mx, mouthY + 2 * scale, 6.5 * scale, 8.5 * scale, 0, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.moveTo(mx - 10 * scale, mouthY + 1 * scale);
+          ctx.quadraticCurveTo(mx, mouthY + 2.5 * scale, mx + 10 * scale, mouthY + 1 * scale);
+        }
+        ctx.stroke();
       }
-    });
 
-    // Eyebrows driven by emotion
-    ctx.strokeStyle = hairCol;
-    ctx.lineWidth = 3.6 * scale;
-    ctx.lineCap = 'round';
-    [-1, 1].forEach((side) => {
-      const bx = side * 21 * scale + eyeShiftX;
-      const by = -66 * scale;
-      let yInner = by;
-      let yOuter = by;
-      if (emotion === 'angry' || emotion === 'determined') { yInner += 6 * scale; yOuter -= 4 * scale; }
-      else if (emotion === 'anxious') { yInner -= 6 * scale; yOuter += 4 * scale; }
-      else if (emotion === 'shocked') { yInner -= 8 * scale; yOuter -= 7 * scale; }
-      else if (emotion === 'thinking' && side === 1) { yInner -= 6 * scale; yOuter -= 3 * scale; }
-      else if (emotion === 'smirk' && side === 1) { yInner -= 3 * scale; yOuter -= 6 * scale; }
-      ctx.beginPath();
-      ctx.moveTo(bx - side * 12 * scale, yOuter);
-      ctx.lineTo(bx + side * 11 * scale, yInner);
-      ctx.stroke();
-    });
-
-    // Glasses (optional)
-    if (char.glasses) {
-      ctx.strokeStyle = '#cbd5e1';
-      ctx.lineWidth = 2.4 * scale;
-      roundRectPath(ctx, -37 * scale + eyeShiftX, eyeY - 12 * scale, 31 * scale, 23 * scale, 6 * scale);
-      ctx.stroke();
-      roundRectPath(ctx, 6 * scale + eyeShiftX, eyeY - 12 * scale, 31 * scale, 23 * scale, 6 * scale);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(-6 * scale + eyeShiftX, eyeY - 1 * scale);
-      ctx.lineTo(6 * scale + eyeShiftX, eyeY - 1 * scale);
-      ctx.stroke();
+      // Sweat drop on anxious / comic shock lines on shocked-recoil
+      if (emotion === 'anxious') {
+        ctx.fillStyle = '#7dd3fc';
+        ctx.beginPath();
+        ctx.moveTo(40 * scale, -74 * scale);
+        ctx.quadraticCurveTo(46 * scale, -62 * scale, 40 * scale, -58 * scale);
+        ctx.quadraticCurveTo(34 * scale, -62 * scale, 40 * scale, -74 * scale);
+        ctx.fill();
+      } else if (emotion === 'shocked' || action === 'shocked-recoil') {
+        ctx.strokeStyle = hexToRgba(THEME.warm, 0.82);
+        ctx.lineWidth = 2.8 * scale;
+        ctx.lineCap = 'round';
+        [-58, -42, 42, 58].forEach((sx, idx) => {
+          const sy = idx % 2 === 0 ? -98 : -112;
+          ctx.beginPath();
+          ctx.moveTo(sx * scale, sy * scale);
+          ctx.lineTo(sx * 1.18 * scale, (sy - 16) * scale);
+          ctx.stroke();
+        });
+      }
     }
 
-    // Subtle nose
-    ctx.strokeStyle = skinShadow;
-    ctx.lineWidth = 2.2 * scale;
+    // Sculpted Front Hair / Bangs + glossy highlight arc
+    ctx.fillStyle = hairGrad;
     ctx.beginPath();
-    ctx.moveTo(eyeShiftX, -38 * scale);
-    ctx.lineTo(eyeShiftX + facing * 3 * scale, -28 * scale);
-    ctx.stroke();
-
-    // Audio-RMS Lip-Sync Mouth!
-    const mouthY = -12 * scale;
-    const mx = eyeShiftX;
-    if (speaking && mouthOpen > 0.08) {
-      const openH = (3 + mouthOpen * 13) * scale;
-      const openW = (9 + mouthOpen * 7) * scale;
-      ctx.fillStyle = '#5a1e2b';
-      ctx.beginPath();
-      ctx.ellipse(mx, mouthY + 2 * scale, openW, openH, 0, 0, Math.PI * 2);
-      ctx.fill();
-      if (mouthOpen > 0.35) {
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(mx - openW * 0.55, mouthY - openH * 0.65, openW * 1.1, 3.2 * scale);
-      }
-      ctx.strokeStyle = '#8f3946';
-      ctx.lineWidth = 2 * scale;
-      ctx.stroke();
-    } else {
-      ctx.strokeStyle = '#7d3440';
-      ctx.lineWidth = 3 * scale;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      if (emotion === 'relieved' || emotion === 'proud' || emotion === 'smirk') {
-        ctx.moveTo(mx - 12 * scale, mouthY);
-        ctx.quadraticCurveTo(mx, mouthY + 9 * scale, mx + 14 * scale, mouthY - 2 * scale);
-      } else if (emotion === 'angry' || emotion === 'anxious') {
-        ctx.moveTo(mx - 12 * scale, mouthY + 4 * scale);
-        ctx.quadraticCurveTo(mx, mouthY - 5 * scale, mx + 12 * scale, mouthY + 4 * scale);
-      } else if (emotion === 'shocked') {
-        ctx.fillStyle = '#5a1e2b';
-        ctx.ellipse(mx, mouthY + 2 * scale, 7 * scale, 9 * scale, 0, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.moveTo(mx - 11 * scale, mouthY + 1 * scale);
-        ctx.lineTo(mx + 11 * scale, mouthY + 1 * scale);
-      }
-      ctx.stroke();
-    }
-
-    // Sweat drop on anxious
-    if (emotion === 'anxious') {
-      ctx.fillStyle = '#7dd3fc';
-      ctx.beginPath();
-      ctx.moveTo(42 * scale, -72 * scale);
-      ctx.quadraticCurveTo(48 * scale, -60 * scale, 42 * scale, -56 * scale);
-      ctx.quadraticCurveTo(36 * scale, -60 * scale, 42 * scale, -72 * scale);
-      ctx.fill();
-    }
-
-    // Front hair / bangs
-    ctx.fillStyle = hairCol;
-    ctx.beginPath();
-    ctx.arc(0, -64 * scale, 56 * scale, Math.PI * 0.96, Math.PI * 2.04);
-    ctx.lineTo(54 * scale, -56 * scale);
-    ctx.quadraticCurveTo(22 * scale, -84 * scale, -4 * scale, -68 * scale);
-    ctx.quadraticCurveTo(-28 * scale, -80 * scale, -54 * scale, -54 * scale);
+    ctx.arc(0, -64 * scale, 54 * scale, Math.PI * 0.94, Math.PI * 2.06);
+    ctx.lineTo(52 * scale, -44 * scale);
+    ctx.quadraticCurveTo(34 * scale, -78 * scale, 14 * scale, -62 * scale);
+    ctx.quadraticCurveTo(0, -86 * scale, -18 * scale, -60 * scale);
+    ctx.quadraticCurveTo(-36 * scale, -78 * scale, -52 * scale, -44 * scale);
     ctx.closePath();
     ctx.fill();
 
-    // Hair highlight streak
-    ctx.strokeStyle = 'rgba(255,255,255,0.15)';
-    ctx.lineWidth = 4 * scale;
-    ctx.beginPath();
-    ctx.arc(-8 * scale, -72 * scale, 36 * scale, Math.PI * 1.15, Math.PI * 1.65);
-    ctx.stroke();
+    if (!silhouette) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+      ctx.lineWidth = 4.2 * scale;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(-8 * scale, -72 * scale, 35 * scale, Math.PI * 1.16, Math.PI * 1.62);
+      ctx.stroke();
+    }
 
-    // Character badge nameplate
-    ctx.fillStyle = hexToRgba('#060c18', 0.86);
-    roundRectPath(ctx, -64 * scale, 128 * scale, 128 * scale, 30 * scale, 15 * scale);
-    ctx.fill();
-    ctx.strokeStyle = hexToRgba(accent, speaking ? 0.95 : 0.4);
-    ctx.lineWidth = (speaking ? 2.2 : 1.3) * scale;
-    ctx.stroke();
-    ctx.fillStyle = '#f1f5ff';
-    ctx.font = '700 ' + Math.round(15 * scale) + 'px "Microsoft YaHei",sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(char.name, 0, 143 * scale);
+    // Expressive Acting Arms & Hand Poses (driven by beat.action!)
+    if (!silhouette) {
+      ctx.save();
+      const handWave = speaking ? Math.sin(t * 7.5) * 4 * scale : Math.sin(t * 2.2) * 1.5 * scale;
+      if (action === 'pointing' || action === 'present') {
+        const px = facing * (action === 'pointing' ? 88 : 78) * scale;
+        const py = (action === 'pointing' ? 56 : 74) * scale + handWave;
+        ctx.strokeStyle = bodyTop;
+        ctx.lineWidth = 22 * scale;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(facing * 52 * scale, 96 * scale);
+        ctx.quadraticCurveTo(facing * 70 * scale, 82 * scale, px - facing * 10 * scale, py + 6 * scale);
+        ctx.stroke();
+        ctx.fillStyle = skinLight;
+        ctx.beginPath(); ctx.arc(px, py, 11 * scale, 0, Math.PI * 2); ctx.fill();
+        if (action === 'pointing') {
+          ctx.strokeStyle = skinLight; ctx.lineWidth = 6 * scale;
+          ctx.beginPath(); ctx.moveTo(px, py - 2 * scale); ctx.lineTo(px + facing * 18 * scale, py - 8 * scale); ctx.stroke();
+        }
+      } else if (action === 'thinking') {
+        ctx.strokeStyle = bodyTop; ctx.lineWidth = 20 * scale; ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(facing * 46 * scale, 108 * scale);
+        ctx.quadraticCurveTo(facing * 40 * scale, 52 * scale, facing * 12 * scale, 12 * scale);
+        ctx.stroke();
+        ctx.fillStyle = skinLight;
+        ctx.beginPath(); ctx.arc(facing * 10 * scale, 10 * scale, 10 * scale, 0, Math.PI * 2); ctx.fill();
+      } else if (action === 'arms-crossed') {
+        ctx.strokeStyle = bodyTop; ctx.lineWidth = 22 * scale; ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-64 * scale, 108 * scale); ctx.lineTo(44 * scale, 100 * scale);
+        ctx.moveTo(64 * scale, 116 * scale); ctx.lineTo(-42 * scale, 112 * scale);
+        ctx.stroke();
+        ctx.strokeStyle = hexToRgba(accent, 0.35); ctx.lineWidth = 2 * scale;
+        ctx.beginPath(); ctx.moveTo(-44 * scale, 102 * scale); ctx.lineTo(44 * scale, 100 * scale); ctx.stroke();
+      } else if (action === 'phone') {
+        ctx.strokeStyle = bodyTop; ctx.lineWidth = 20 * scale; ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(facing * 56 * scale, 108 * scale);
+        ctx.quadraticCurveTo(facing * 64 * scale, 64 * scale, facing * 42 * scale, 22 * scale);
+        ctx.stroke();
+        ctx.fillStyle = '#0f172a';
+        roundRectPath(ctx, facing * 32 * scale, -10 * scale, 20 * scale, 36 * scale, 4 * scale); ctx.fill();
+        ctx.strokeStyle = THEME.accent; ctx.lineWidth = 1.6 * scale; ctx.stroke();
+        ctx.fillStyle = skinLight;
+        ctx.beginPath(); ctx.arc(facing * 42 * scale, 16 * scale, 9 * scale, 0, Math.PI * 2); ctx.fill();
+      } else if (action === 'typing') {
+        const tap = Math.sin(t * 22) * 3 * scale;
+        ctx.fillStyle = 'rgba(15,23,42,0.88)';
+        roundRectPath(ctx, -56 * scale, 96 * scale, 112 * scale, 22 * scale, 6 * scale); ctx.fill();
+        ctx.strokeStyle = hexToRgba(THEME.accent, 0.7); ctx.lineWidth = 1.6 * scale; ctx.stroke();
+        ctx.fillStyle = skinLight;
+        ctx.beginPath(); ctx.arc(-22 * scale, 96 * scale + tap, 9 * scale, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(22 * scale, 96 * scale - tap, 9 * scale, 0, Math.PI * 2); ctx.fill();
+      } else if (action === 'shocked-recoil') {
+        [-1, 1].forEach((side) => {
+          ctx.strokeStyle = bodyTop; ctx.lineWidth = 19 * scale; ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(side * 66 * scale, 104 * scale);
+          ctx.lineTo(side * 76 * scale, 42 * scale);
+          ctx.stroke();
+          ctx.fillStyle = skinLight;
+          ctx.beginPath(); ctx.arc(side * 76 * scale, 34 * scale, 10.5 * scale, 0, Math.PI * 2); ctx.fill();
+        });
+      } else if (action === 'celebrate') {
+        ctx.strokeStyle = bodyTop; ctx.lineWidth = 20 * scale; ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(facing * 58 * scale, 96 * scale);
+        ctx.lineTo(facing * 76 * scale, 12 * scale + handWave);
+        ctx.stroke();
+        ctx.fillStyle = skinLight;
+        ctx.beginPath(); ctx.arc(facing * 76 * scale, 6 * scale + handWave, 11 * scale, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.restore();
+
+      // Safe compact nameplate (never collides with subtitle bar!)
+      if (showNameplate) {
+        const ny = Math.min(116 * scale, (IS_PORTRAIT ? H - 255 : H - 148) - (cy + breath) - 22);
+        ctx.fillStyle = hexToRgba('#060c18', 0.88);
+        roundRectPath(ctx, -58 * scale, ny, 116 * scale, 26 * scale, 13 * scale);
+        ctx.fill();
+        ctx.strokeStyle = hexToRgba(accent, speaking ? 0.95 : 0.42);
+        ctx.lineWidth = (speaking ? 2.0 : 1.3) * scale;
+        ctx.stroke();
+        ctx.fillStyle = '#f1f5ff';
+        ctx.font = '700 ' + Math.round(14 * scale) + 'px "Microsoft YaHei",sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(char.name, 0, ny + 13 * scale);
+      }
+    }
 
     ctx.restore();
   }
@@ -1738,108 +2272,221 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
     else drawHumanCharacter(char, cx, cy, scale, opts);
   }
 
-  // ==================== DIEGETIC PROP PANEL ====================
-  function drawPropPanel(prop, x, y, w, h, stampAge, t) {
+  // ==================== DISTINCT, AUTO-SIZED DIEGETIC PROP RENDERERS ====================
+  function drawPropPanel(prop, x, y, w, maxH, stampAge, t, sceneLocalT = 99) {
     if (!prop) return;
     ctx.save();
+    const kind = prop.kind || 'terminal';
     const borderCol = prop.status === 'danger' ? THEME.danger
       : prop.status === 'ok' ? THEME.success
       : prop.status === 'warn' ? THEME.warm
       : THEME.accent;
 
-    // Frosted dark glass card
-    const bgGrad = ctx.createLinearGradient(x, y, x, y + h);
-    bgGrad.addColorStop(0, 'rgba(13,22,40,0.92)');
-    bgGrad.addColorStop(1, 'rgba(7,12,24,0.95)');
+    const lines = (prop.lines || []).slice(0, 7);
+    const isPhone = kind === 'chat-phone';
+    const pw = isPhone ? Math.min(w, IS_PORTRAIT ? 340 : 320) : w;
+    const px = isPhone ? x + (w - pw) / 2 : x;
+
+    // Auto-size height tightly to content so there is zero empty black void!
+    const rowH = isPhone ? 50 : 42;
+    const headerH = isPhone ? 52 : (prop.subtitle ? 64 : 46);
+    const footerH = kind === 'approval-card'
+      ? (prop.stamp ? 86 : 52)
+      : (prop.stamp ? 56 : 20);
+    const contentH = headerH + Math.max(1, lines.length) * rowH + footerH + 14;
+    const ph = Math.min(maxH, Math.max(175, contentH));
+    const py = y + Math.max(0, (maxH - ph) * 0.28);
+
+    // Subtle outer glow
+    ctx.shadowColor = hexToRgba(borderCol, prop.status === 'danger' ? 0.34 : 0.20);
+    ctx.shadowBlur = 24;
+
+    // Base card fill
+    const bgGrad = ctx.createLinearGradient(px, py, px, py + ph);
+    bgGrad.addColorStop(0, kind === 'evidence-stamp' ? 'rgba(18,26,44,0.95)' : 'rgba(11,19,36,0.94)');
+    bgGrad.addColorStop(1, 'rgba(5,10,20,0.97)');
     ctx.fillStyle = bgGrad;
-    roundRectPath(ctx, x, y, w, h, 16);
+    roundRectPath(ctx, px, py, pw, ph, isPhone ? 28 : 16);
     ctx.fill();
-    ctx.strokeStyle = hexToRgba(borderCol, 0.72);
-    ctx.lineWidth = 2;
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = hexToRgba(borderCol, kind === 'alert' ? (0.65 + 0.3 * Math.abs(Math.sin(t * 6))) : 0.76);
+    ctx.lineWidth = kind === 'alert' ? 2.4 : 1.8;
     ctx.stroke();
 
-    // Top bar chrome
-    ctx.fillStyle = hexToRgba(borderCol, 0.14);
-    roundRectPath(ctx, x + 2, y + 2, w - 4, 42, 14);
-    ctx.fill();
+    // Kind-specific header chrome
+    if (isPhone) {
+      // Smartphone top speaker notch + status bar
+      ctx.fillStyle = '#03060e';
+      roundRectPath(ctx, px + pw / 2 - 42, py + 8, 84, 14, 7); ctx.fill();
+      ctx.fillStyle = THEME.muted;
+      ctx.font = '700 12px "Consolas","Microsoft YaHei",sans-serif';
+      ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      ctx.fillText(prop.title || 'CHAT', px + 18, py + 36);
+      ctx.textAlign = 'right';
+      ctx.fillText('5G ●', px + pw - 18, py + 36);
+    } else if (kind === 'alert') {
+      // Hazard-striped alert banner header
+      ctx.save();
+      roundRectPath(ctx, px + 2, py + 2, pw - 4, 42, 14);
+      ctx.clip();
+      ctx.fillStyle = hexToRgba(THEME.danger, 0.22);
+      ctx.fillRect(px, py, pw, 44);
+      ctx.strokeStyle = hexToRgba(THEME.danger, 0.24);
+      ctx.lineWidth = 8;
+      for (let sx = -40; sx < pw + 40; sx += 24) {
+        ctx.beginPath(); ctx.moveTo(px + sx, py + 44); ctx.lineTo(px + sx + 22, py); ctx.stroke();
+      }
+      ctx.restore();
+      ctx.fillStyle = THEME.danger;
+      ctx.font = '900 15px "Microsoft YaHei","Consolas",sans-serif';
+      ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      ctx.fillText('▲  ' + (prop.title || 'ALERT'), px + 18, py + 23);
+    } else if (kind === 'approval-card' || kind === 'evidence-stamp') {
+      ctx.fillStyle = hexToRgba(borderCol, 0.16);
+      roundRectPath(ctx, px + 2, py + 2, pw - 4, 42, 14); ctx.fill();
+      ctx.fillStyle = borderCol;
+      ctx.font = '800 15px "Microsoft YaHei","Consolas",sans-serif';
+      ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      const icon = kind === 'approval-card' ? '◆ ' : '✓ ';
+      ctx.fillText(icon + (prop.title || 'APPROVAL'), px + 18, py + 23);
+      ctx.fillStyle = hexToRgba(borderCol, 0.24);
+      const pillTxt = prop.status === 'ok' ? 'VERIFIED' : prop.status === 'danger' ? 'DENIED' : 'LEASE';
+      roundRectPath(ctx, px + pw - 96, py + 11, 80, 24, 99); ctx.fill();
+      ctx.fillStyle = borderCol;
+      ctx.font = '800 11px "Consolas",sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(pillTxt, px + pw - 56, py + 23);
+    } else {
+      // terminal / diff / metric-board
+      ctx.fillStyle = hexToRgba(borderCol, 0.14);
+      roundRectPath(ctx, px + 2, py + 2, pw - 4, 42, 14); ctx.fill();
+      [THEME.danger, THEME.warm, THEME.success].forEach((c, i) => {
+        ctx.fillStyle = hexToRgba(c, 0.85);
+        ctx.beginPath(); ctx.arc(px + 20 + i * 16, py + 23, 4.5, 0, Math.PI * 2); ctx.fill();
+      });
+      ctx.fillStyle = borderCol;
+      ctx.font = '700 15px "Consolas","Microsoft YaHei",sans-serif';
+      ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      const prefix = kind === 'diff' ? 'DIFF · ' : kind === 'metric-board' ? 'KPI · ' : '$ ';
+      ctx.fillText(prefix + (prop.title || 'SYSTEM'), px + 70, py + 23);
+    }
 
-    // Traffic lights / indicator
-    [THEME.danger, THEME.warm, THEME.success].forEach((c, i) => {
-      ctx.fillStyle = hexToRgba(c, 0.85);
-      ctx.beginPath();
-      ctx.arc(x + 20 + i * 16, y + 23, 4.5, 0, Math.PI * 2);
-      ctx.fill();
-    });
-
-    ctx.fillStyle = borderCol;
-    ctx.font = '700 15px "Microsoft YaHei","Consolas",sans-serif';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(prop.title || 'SYSTEM', x + 72, y + 23);
+    if (prop.subtitle && !isPhone) {
+      ctx.fillStyle = THEME.muted;
+      ctx.font = '500 12px "Microsoft YaHei",sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(prop.subtitle, px + 18, py + 54);
+    }
 
     // Subtle animated scanline
-    const scanY = y + 46 + ((t * 55) % Math.max(40, h - 56));
-    ctx.fillStyle = hexToRgba(borderCol, 0.07);
-    ctx.fillRect(x + 6, scanY, w - 12, 3);
+    const scanY = py + headerH + ((t * 50) % Math.max(30, ph - headerH - 12));
+    ctx.fillStyle = hexToRgba(borderCol, 0.06);
+    ctx.fillRect(px + 6, scanY, pw - 12, 2.5);
 
-    // Lines
-    const padX = 20;
-    let cy = y + 66;
-    const rowH = Math.min(44, Math.max(30, (h - 90) / Math.max(1, prop.lines.length)));
-    const fontSize = Math.max(13, Math.min(17, Math.floor(w / 28)));
+    // Content lines with progressive entrance reveal
+    const padX = 16;
+    let cy = py + headerH + 14;
+    const fontSize = Math.max(13, Math.min(16, Math.floor(pw / 28)));
 
-    for (const line of prop.lines.slice(0, 7)) {
-      if (cy + rowH > y + h - 14) break;
+    lines.forEach((line, idx) => {
+      if (cy + rowH > py + ph - footerH + 14) return;
+      const revealP = clamp((sceneLocalT - idx * 0.12) / 0.25, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = 0.2 + 0.8 * revealP;
+
       const toneCol = line.tone === 'danger' ? '#fda4af'
         : line.tone === 'ok' ? '#6ee7b7'
         : line.tone === 'warn' ? '#fde68a'
         : line.tone === 'info' ? '#7dd3fc'
-        : line.tone === 'dim' ? '#7f91b0'
+        : line.tone === 'dim' ? '#8b9db8'
         : '#e2ecff';
 
-      ctx.fillStyle = line.tone === 'danger' ? 'rgba(244,63,94,0.14)'
-        : line.tone === 'ok' ? 'rgba(16,185,129,0.13)'
-        : 'rgba(255,255,255,0.04)';
-      roundRectPath(ctx, x + padX, cy - 12, w - padX * 2, rowH - 6, 8);
-      ctx.fill();
-
-      if (line.label) {
-        ctx.fillStyle = '#8fa4c7';
+      if (isPhone) {
+        const isRight = idx % 2 === 1;
+        const bw = pw - padX * 2 - 26;
+        const bx = isRight ? px + padX + 26 : px + padX;
+        ctx.fillStyle = isRight ? hexToRgba(THEME.accent, 0.22) : 'rgba(255,255,255,0.08)';
+        roundRectPath(ctx, bx, cy - 12, bw, rowH - 8, 12); ctx.fill();
+        ctx.fillStyle = toneCol;
         ctx.font = '600 ' + (fontSize - 1) + 'px "Microsoft YaHei",sans-serif';
-        ctx.textAlign = 'left';
-        ctx.fillText(line.label, x + padX + 12, cy + (rowH - 22) / 2);
-
-        ctx.fillStyle = toneCol;
-        ctx.font = '700 ' + fontSize + 'px "Consolas","Microsoft YaHei",monospace';
-        ctx.textAlign = 'right';
-        const maxValW = w - padX * 2 - 110;
-        let txt = line.text;
-        while (txt.length > 3 && ctx.measureText(txt).width > maxValW) txt = txt.slice(0, -2) + '…';
-        ctx.fillText(txt, x + w - padX - 12, cy + (rowH - 22) / 2);
+        ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+        const txt = (line.label ? line.label + '：' : '') + line.text;
+        ctx.fillText(txt, bx + 12, cy + (rowH - 28) / 2, bw - 22);
       } else {
-        ctx.fillStyle = toneCol;
-        ctx.font = '600 ' + fontSize + 'px "Consolas","Microsoft YaHei",monospace';
-        ctx.textAlign = 'left';
-        const maxLineW = w - padX * 2 - 24;
-        let txt = line.text;
-        while (txt.length > 3 && ctx.measureText(txt).width > maxLineW) txt = txt.slice(0, -2) + '…';
-        ctx.fillText(txt, x + padX + 12, cy + (rowH - 22) / 2);
+        ctx.fillStyle = line.tone === 'danger' ? 'rgba(244,63,94,0.16)'
+          : line.tone === 'ok' ? 'rgba(16,185,129,0.15)'
+          : line.tone === 'warn' ? 'rgba(251,191,36,0.12)'
+          : 'rgba(255,255,255,0.05)';
+        roundRectPath(ctx, px + padX, cy - 12, pw - padX * 2, rowH - 8, 8);
+        ctx.fill();
+
+        // Left accent gutter for diff / metric-board
+        if (kind === 'diff' || kind === 'metric-board') {
+          ctx.fillStyle = toneCol;
+          roundRectPath(ctx, px + padX, cy - 12, 4, rowH - 8, 2); ctx.fill();
+        }
+
+        if (line.label) {
+          ctx.fillStyle = '#9db2d4';
+          ctx.font = '600 ' + (fontSize - 1) + 'px "Microsoft YaHei",sans-serif';
+          ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+          ctx.fillText(line.label, px + padX + 14, cy + (rowH - 28) / 2);
+
+          ctx.fillStyle = toneCol;
+          ctx.font = '700 ' + fontSize + 'px "Consolas","Microsoft YaHei",monospace';
+          ctx.textAlign = 'right';
+          const maxValW = pw - padX * 2 - 110;
+          let txt = line.text;
+          while (txt.length > 3 && ctx.measureText(txt).width > maxValW) txt = txt.slice(0, -2) + '…';
+          ctx.fillText(txt, px + pw - padX - 12, cy + (rowH - 28) / 2);
+        } else {
+          ctx.fillStyle = toneCol;
+          ctx.font = '600 ' + fontSize + 'px "Consolas","Microsoft YaHei",monospace';
+          ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+          const maxLineW = pw - padX * 2 - 26;
+          let txt = (kind === 'terminal' ? '> ' : '') + line.text;
+          while (txt.length > 3 && ctx.measureText(txt).width > maxLineW) txt = txt.slice(0, -2) + '…';
+          ctx.fillText(txt, px + padX + 14, cy + (rowH - 28) / 2);
+          if (kind === 'terminal' && idx === lines.length - 1 && Math.floor(t * 2.5) % 2 === 0) {
+            const tw = ctx.measureText(txt).width;
+            ctx.fillStyle = borderCol;
+            ctx.fillRect(px + padX + 18 + tw, cy - 4, 8, fontSize);
+          }
+        }
       }
+      ctx.restore();
       cy += rowH;
+    });
+
+    // Approval-card action footer bar
+    if (kind === 'approval-card') {
+      const fy = py + ph - 40;
+      const halfW = (pw - padX * 2 - 10) / 2;
+      ctx.fillStyle = prop.status === 'danger' ? hexToRgba(THEME.danger, 0.34) : 'rgba(255,255,255,0.06)';
+      roundRectPath(ctx, px + padX, fy, halfW, 28, 7); ctx.fill();
+      ctx.fillStyle = prop.status === 'danger' ? '#fda4af' : '#94a8c8';
+      ctx.font = '700 12px "Microsoft YaHei",sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('驳回越界', px + padX + halfW / 2, fy + 14);
+
+      ctx.fillStyle = prop.status === 'ok' ? hexToRgba(THEME.success, 0.34) : hexToRgba(THEME.accent, 0.18);
+      roundRectPath(ctx, px + padX + halfW + 10, fy, halfW, 28, 7); ctx.fill();
+      ctx.fillStyle = prop.status === 'ok' ? '#6ee7b7' : '#bae6fd';
+      ctx.fillText(prop.status === 'ok' ? '✓ 已批准租约' : '批准一次性租约', px + padX + halfW + 10 + halfW / 2, fy + 14);
     }
 
     // Animated rubber stamp slam!
     if (prop.stamp) {
       const slamP = clamp(stampAge / 0.22, 0, 1);
-      const stampScale = lerp(1.9, 1.0, easeOutCubic(slamP));
+      const stampScale = lerp(1.95, 1.0, easeOutCubic(slamP));
       ctx.save();
-      ctx.translate(x + w - 96, y + h - 42);
+      ctx.translate(px + pw - 96, py + ph - (kind === 'approval-card' ? 66 : 34));
       ctx.rotate(-0.11);
       ctx.scale(stampScale, stampScale);
       ctx.globalAlpha = clamp(slamP * 1.4, 0.2, 0.96);
       ctx.strokeStyle = borderCol;
       ctx.lineWidth = 3;
-      ctx.fillStyle = hexToRgba(borderCol, 0.16);
+      ctx.fillStyle = hexToRgba(borderCol, 0.18);
       ctx.font = '800 15px "Consolas","Microsoft YaHei",sans-serif';
       const sw = Math.max(118, ctx.measureText(prop.stamp).width + 26);
       roundRectPath(ctx, -sw / 2, -18, sw, 36, 8);
@@ -1973,50 +2620,87 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
     }
     ctx.restore();
 
-    // Bottom Broadcast Subtitle Bar with Voice-Synced Highlight
+    // Kinetic Impact Text Slam (dramatic climax typography in upper safe band!)
+    if (beat.impactText && beatLocalT < 1.35) {
+      const inP = easeOutCubic(clamp(beatLocalT / 0.18, 0, 1));
+      const outP = beatLocalT > 1.0 ? 1 - clamp((beatLocalT - 1.0) / 0.35, 0, 1) : 1;
+      const slamScale = lerp(2.05, 1.0, inP);
+      const impactCol = beat.emotion === 'angry' || beat.emotion === 'shocked' ? THEME.danger
+        : beat.emotion === 'proud' || beat.emotion === 'relieved' ? THEME.success
+        : THEME.warm;
+      ctx.save();
+      ctx.globalAlpha = inP * outP * 0.96;
+      const impactX = state.prop && !IS_PORTRAIT ? W * 0.30 : W * 0.5;
+      const impactY = IS_PORTRAIT ? H * 0.13 : H * 0.145;
+      ctx.translate(impactX, impactY);
+      ctx.rotate(-0.035);
+      ctx.scale(slamScale, slamScale);
+      ctx.font = '900 ' + (IS_PORTRAIT ? 40 : 44) + 'px "Microsoft YaHei","PingFang SC",sans-serif';
+      const tw = ctx.measureText(beat.impactText).width;
+      // Angled slash plate behind kinetic text
+      ctx.fillStyle = 'rgba(4,8,18,0.88)';
+      roundRectPath(ctx, -tw / 2 - 28, -32, tw + 56, 64, 12);
+      ctx.fill();
+      ctx.strokeStyle = impactCol;
+      ctx.lineWidth = 2.8;
+      ctx.stroke();
+      ctx.shadowColor = hexToRgba(impactCol, 0.72);
+      ctx.shadowBlur = 22;
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(beat.impactText, 0, 2);
+      ctx.restore();
+    }
+
+    // Bottom Broadcast Subtitle Bar with Crisp Cinema Outline & Voice-Synced Highlight
     const speakerChar = CHAR_MAP[beat.speaker];
     const speakerName = speakerChar ? speakerChar.name : (beat.speaker === 'narrator' ? '旁白' : beat.speaker);
     const accentCol = speakerChar ? speakerChar.accentColor : THEME.accent;
 
     ctx.save();
-    const subW = IS_PORTRAIT ? W * 0.90 : W * 0.80;
-    const subFontSize = IS_PORTRAIT ? 28 : 25;
-    ctx.font = '700 ' + subFontSize + 'px "Microsoft YaHei","PingFang SC",sans-serif';
+    const subW = IS_PORTRAIT ? W * 0.90 : W * 0.78;
+    const subFontSize = IS_PORTRAIT ? 28 : 26;
+    ctx.font = '800 ' + subFontSize + 'px "Microsoft YaHei","PingFang SC",sans-serif';
     const lines = wrapLines(ctx, beat.subtitle, subW - 44, 2);
     const lineH = subFontSize + 10;
-    const boxH = lines.length * lineH + 26;
+    const boxH = lines.length * lineH + 24;
     const boxX = (W - subW) / 2;
-    const boxY = (IS_PORTRAIT ? H - 150 : H - 52) - boxH;
+    const boxY = (IS_PORTRAIT ? H - 146 : H - 48) - boxH;
 
-    // Frosted subtitle plate
-    ctx.fillStyle = 'rgba(4,8,18,0.82)';
+    // Frosted cinema subtitle plate
+    const plateGrad = ctx.createLinearGradient(boxX, boxY, boxX, boxY + boxH);
+    plateGrad.addColorStop(0, 'rgba(6,11,24,0.88)');
+    plateGrad.addColorStop(1, 'rgba(3,6,14,0.94)');
+    ctx.fillStyle = plateGrad;
     roundRectPath(ctx, boxX, boxY, subW, boxH, 14);
     ctx.fill();
-    ctx.strokeStyle = hexToRgba(accentCol, 0.55);
+    ctx.strokeStyle = hexToRgba(accentCol, 0.62);
     ctx.lineWidth = 1.6;
     ctx.stroke();
 
     // Speaker pill sitting on top-left of subtitle bar
-    ctx.font = '800 15px "Microsoft YaHei",sans-serif';
+    ctx.font = '800 14px "Microsoft YaHei",sans-serif';
     const pillW = Math.max(66, ctx.measureText(speakerName).width + 26);
     ctx.fillStyle = accentCol;
-    roundRectPath(ctx, boxX + 16, boxY - 15, pillW, 28, 99);
+    roundRectPath(ctx, boxX + 16, boxY - 14, pillW, 26, 99);
     ctx.fill();
     ctx.fillStyle = '#050814';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(speakerName, boxX + 16 + pillW / 2, boxY - 1);
 
-    // Progressive voice-synced highlight across subtitle characters
+    // Progressive voice-synced highlight across subtitle characters (crisp & readable)
     const progress = clamp(beatLocalT / Math.max(0.2, beat.speechDurationSec), 0, 1);
     const totalChars = lines.reduce((acc, l) => acc + Array.from(l).length, 0);
     const spokenChars = Math.ceil(progress * totalChars);
-    ctx.font = '700 ' + subFontSize + 'px "Microsoft YaHei","PingFang SC",sans-serif';
+    ctx.font = '800 ' + subFontSize + 'px "Microsoft YaHei","PingFang SC",sans-serif';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
     let seen = 0;
     lines.forEach((line, idx) => {
-      const ly = boxY + 22 + idx * lineH + subFontSize * 0.35;
+      const ly = boxY + 20 + idx * lineH + subFontSize * 0.36;
       const lw = ctx.measureText(line).width;
       const lx = boxX + (subW - lw) / 2;
       const chars = Array.from(line);
@@ -2024,10 +2708,14 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
       seen += chars.length;
       const spokenPart = chars.slice(0, split).join('');
       const remainPart = chars.slice(split).join('');
+      // Crisp dark outline for cinema legibility
+      ctx.strokeStyle = 'rgba(2,5,12,0.92)';
+      ctx.lineWidth = 4;
+      ctx.strokeText(line, lx, ly);
       ctx.fillStyle = '#ffffff';
       ctx.fillText(spokenPart, lx, ly);
       if (remainPart) {
-        ctx.fillStyle = 'rgba(205,220,245,0.52)';
+        ctx.fillStyle = 'rgba(226,238,255,0.82)';
         ctx.fillText(remainPart, lx + ctx.measureText(spokenPart).width, ly);
       }
     });
@@ -2046,18 +2734,21 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
     const { scene, beat, prop, stampAge, beatLocalT, sceneLocalT } = state;
     const beatP = clamp(beatLocalT / Math.max(0.25, beat.durationSec), 0, 1);
 
-    // Camera transform
+    // Camera transform + zoom-in scene transition
     let camScale = 1.0;
     let camX = 0;
     let camY = 0;
-    if (beat.camera === 'push-in') camScale = lerp(1.0, 1.09, easeInOut(beatP));
-    else if (beat.camera === 'pull-out') camScale = lerp(1.10, 1.0, easeInOut(beatP));
-    else if (beat.camera === 'pan-left') camX = lerp(24, -24, easeInOut(beatP));
-    else if (beat.camera === 'pan-right') camX = lerp(-24, 24, easeInOut(beatP));
+    if (beat.camera === 'push-in') camScale = lerp(1.0, 1.08, easeInOut(beatP));
+    else if (beat.camera === 'pull-out') camScale = lerp(1.09, 1.0, easeInOut(beatP));
+    else if (beat.camera === 'pan-left') camX = lerp(26, -26, easeInOut(beatP));
+    else if (beat.camera === 'pan-right') camX = lerp(-26, 26, easeInOut(beatP));
     else if (beat.camera === 'shake' && beatLocalT < 0.45) {
       const decay = 1 - beatLocalT / 0.45;
-      camX = Math.sin(beatLocalT * 65) * 10 * decay;
+      camX = Math.sin(beatLocalT * 65) * 11 * decay;
       camY = Math.cos(beatLocalT * 54) * 7 * decay;
+    }
+    if (sceneLocalT < 0.32 && scene.transition === 'zoom-in') {
+      camScale *= lerp(1.22, 1.0, easeOutCubic(sceneLocalT / 0.32));
     }
     if (stampAge < 0.25) {
       const d = 1 - stampAge / 0.25;
@@ -2065,62 +2756,106 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
       camY += Math.cos(stampAge * 72) * 5 * d;
     }
 
+    // 1. Background Environment with parallax offset
+    drawEnvironment(scene.setting, scene.mood, t, camX, camY);
+
     ctx.save();
     ctx.translate(W / 2 + camX, H / 2 + camY);
     ctx.scale(camScale, camScale);
     ctx.translate(-W / 2, -H / 2);
 
-    // 1. Background Environment
-    drawEnvironment(scene.setting, scene.mood, t);
-
-    // 2. Active speakers & characters in scene
+    // 2. Smart speaker + addressee pairing (fixes 3-character scenes!)
     const speakerChar = CHAR_MAP[beat.speaker] || spec.characters[0];
     const sceneCharIds = [...new Set(scene.beats.map(b => b.speaker).filter(id => CHAR_MAP[id]))];
-    const primaryChar = CHAR_MAP[sceneCharIds[0]] || spec.characters[0];
-    const secondaryChar = CHAR_MAP[sceneCharIds[1]] || spec.characters.find(c => c.id !== primaryChar?.id) || null;
-    const mouthOpen = sampleMouthOpen(beat, t);
+    let partnerChar = beat.target && CHAR_MAP[beat.target] ? CHAR_MAP[beat.target] : null;
+    if (!partnerChar && speakerChar) {
+      // Pick the most recent OTHER speaker in this scene, or next speaker
+      const beatIdx = scene.beats.indexOf(beat);
+      for (let i = beatIdx - 1; i >= 0; i--) {
+        const cid = scene.beats[i].speaker;
+        if (cid !== speakerChar.id && CHAR_MAP[cid]) { partnerChar = CHAR_MAP[cid]; break; }
+      }
+      if (!partnerChar) {
+        for (let i = beatIdx + 1; i < scene.beats.length; i++) {
+          const cid = scene.beats[i].speaker;
+          if (cid !== speakerChar.id && CHAR_MAP[cid]) { partnerChar = CHAR_MAP[cid]; break; }
+        }
+      }
+      if (!partnerChar) partnerChar = spec.characters.find(c => c.id !== speakerChar.id) || null;
+    }
+    // Keep consistent left/right screen geography between a pair
+    let primaryChar = speakerChar;
+    let secondaryChar = partnerChar;
+    if (primaryChar && secondaryChar) {
+      const idxA = spec.characters.findIndex(c => c.id === primaryChar.id);
+      const idxB = spec.characters.findIndex(c => c.id === secondaryChar.id);
+      if (idxA > idxB) { [primaryChar, secondaryChar] = [secondaryChar, primaryChar]; }
+    }
 
+    const mouthOpen = sampleMouthOpen(beat, t);
     const shot = beat.shot;
-    const scaleBase = IS_PORTRAIT ? 1.12 : 1.08;
+    const scaleBase = IS_PORTRAIT ? 1.08 : 1.04;
 
     if (shot === 'close-up' && speakerChar) {
       // Dramatic close-up with kinetic speed lines on strong emotions
       if (['angry', 'shocked', 'determined'].includes(beat.emotion)) {
         ctx.save();
-        ctx.strokeStyle = hexToRgba(speakerChar.accentColor, 0.16);
-        ctx.lineWidth = 2;
-        for (let i = 0; i < 28; i++) {
-          const ang = (i / 28) * Math.PI * 2 + Math.sin(t * 2) * 0.04;
+        ctx.strokeStyle = hexToRgba(speakerChar.accentColor, 0.20);
+        ctx.lineWidth = 2.2;
+        for (let i = 0; i < 32; i++) {
+          const ang = (i / 32) * Math.PI * 2 + Math.sin(t * 2.2) * 0.04;
           ctx.beginPath();
-          ctx.moveTo(W / 2 + Math.cos(ang) * 190, H * 0.46 + Math.sin(ang) * 190);
+          ctx.moveTo(W / 2 + Math.cos(ang) * 180, H * 0.46 + Math.sin(ang) * 180);
           ctx.lineTo(W / 2 + Math.cos(ang) * W, H * 0.46 + Math.sin(ang) * H);
           ctx.stroke();
         }
         ctx.restore();
       }
-      drawCharacter(speakerChar, W * 0.5, H * (IS_PORTRAIT ? 0.46 : 0.52), scaleBase * 1.48, {
+      drawCharacter(speakerChar, W * 0.5, H * (IS_PORTRAIT ? 0.45 : 0.50), scaleBase * 1.44, {
         facing: 1,
         speaking: true,
         mouthOpen,
         emotion: beat.emotion,
+        action: beat.action,
         t,
         dimmed: false
       });
+    } else if (shot === 'over-shoulder' && speakerChar && partnerChar) {
+      // True Over-The-Shoulder cinema framing: foreground dark listener shoulder + sharp speaker!
+      if (IS_PORTRAIT) {
+        drawCharacter(speakerChar, W * 0.54, H * 0.46, scaleBase * 1.18, {
+          facing: -1, speaking: true, mouthOpen, emotion: beat.emotion, action: beat.action, t, dimmed: false
+        });
+        if (partnerChar.type !== 'ai') {
+          drawCharacter(partnerChar, W * 0.14, H * 0.72, scaleBase * 1.55, {
+            facing: 1, speaking: false, mouthOpen: 0, emotion: 'neutral', action: 'idle', t, silhouette: true, showNameplate: false
+          });
+        }
+      } else {
+        drawCharacter(speakerChar, prop ? W * 0.44 : W * 0.62, H * 0.52, scaleBase * 1.24, {
+          facing: -1, speaking: true, mouthOpen, emotion: beat.emotion, action: beat.action, t, dimmed: false
+        });
+        if (prop) drawPropPanel(prop, W * 0.61, H * 0.16, W * 0.35, H * 0.54, stampAge, t, sceneLocalT);
+        if (partnerChar.type !== 'ai') {
+          drawCharacter(partnerChar, W * 0.12, H * 0.68, scaleBase * 1.68, {
+            facing: 1, speaking: false, mouthOpen: 0, emotion: 'neutral', action: 'idle', t, silhouette: true, showNameplate: false
+          });
+        } else {
+          drawCharacter(partnerChar, W * 0.16, H * 0.52, scaleBase * 0.85, {
+            facing: 1, speaking: false, mouthOpen: 0, emotion: 'neutral', t, dimmed: true, showNameplate: false
+          });
+        }
+      }
     } else if (shot === 'prop-insert' && prop) {
       // Hero Prop center + speaker PIP corner
       const pw = IS_PORTRAIT ? W * 0.88 : W * 0.56;
-      const ph = IS_PORTRAIT ? H * 0.36 : H * 0.56;
+      const ph = IS_PORTRAIT ? H * 0.38 : H * 0.56;
       const px = IS_PORTRAIT ? (W - pw) / 2 : W * 0.37;
       const py = IS_PORTRAIT ? H * 0.16 : H * 0.16;
-      drawPropPanel(prop, px, py, pw, ph, stampAge, t);
+      drawPropPanel(prop, px, py, pw, ph, stampAge, t, sceneLocalT);
       if (speakerChar) {
-        drawCharacter(speakerChar, IS_PORTRAIT ? W * 0.5 : W * 0.19, IS_PORTRAIT ? H * 0.68 : H * 0.56, scaleBase * 0.96, {
-          facing: 1,
-          speaking: true,
-          mouthOpen,
-          emotion: beat.emotion,
-          t,
-          dimmed: false
+        drawCharacter(speakerChar, IS_PORTRAIT ? W * 0.5 : W * 0.19, IS_PORTRAIT ? H * 0.67 : H * 0.54, scaleBase * 0.94, {
+          facing: 1, speaking: true, mouthOpen, emotion: beat.emotion, action: beat.action, t, dimmed: false
         });
       }
     } else if (shot === 'split-screen' && primaryChar && secondaryChar) {
@@ -2128,14 +2863,14 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
       const isLeftSpk = beat.speaker === primaryChar.id;
       const isRightSpk = beat.speaker === secondaryChar.id;
       if (IS_PORTRAIT) {
-        drawCharacter(primaryChar, W * 0.5, H * 0.30, 1.05, { facing: 1, speaking: isLeftSpk, mouthOpen: isLeftSpk ? mouthOpen : 0, emotion: isLeftSpk ? beat.emotion : 'neutral', t, dimmed: !isLeftSpk });
-        drawCharacter(secondaryChar, W * 0.5, H * 0.66, 1.05, { facing: -1, speaking: isRightSpk, mouthOpen: isRightSpk ? mouthOpen : 0, emotion: isRightSpk ? beat.emotion : 'neutral', t, dimmed: !isRightSpk });
+        drawCharacter(primaryChar, W * 0.5, H * 0.30, 1.02, { facing: 1, speaking: isLeftSpk, mouthOpen: isLeftSpk ? mouthOpen : 0, emotion: isLeftSpk ? beat.emotion : 'neutral', action: isLeftSpk ? beat.action : 'idle', t, dimmed: !isLeftSpk });
+        drawCharacter(secondaryChar, W * 0.5, H * 0.64, 1.02, { facing: -1, speaking: isRightSpk, mouthOpen: isRightSpk ? mouthOpen : 0, emotion: isRightSpk ? beat.emotion : 'neutral', action: isRightSpk ? beat.action : 'idle', t, dimmed: !isRightSpk });
         ctx.strokeStyle = THEME.accent;
         ctx.lineWidth = 4;
         ctx.beginPath(); ctx.moveTo(0, H * 0.48); ctx.lineTo(W, H * 0.46); ctx.stroke();
       } else {
-        drawCharacter(primaryChar, W * 0.25, H * 0.52, 1.22, { facing: 1, speaking: isLeftSpk, mouthOpen: isLeftSpk ? mouthOpen : 0, emotion: isLeftSpk ? beat.emotion : 'neutral', t, dimmed: !isLeftSpk });
-        drawCharacter(secondaryChar, W * 0.75, H * 0.52, 1.22, { facing: -1, speaking: isRightSpk, mouthOpen: isRightSpk ? mouthOpen : 0, emotion: isRightSpk ? beat.emotion : 'neutral', t, dimmed: !isRightSpk });
+        drawCharacter(primaryChar, W * 0.25, H * 0.52, 1.18, { facing: 1, speaking: isLeftSpk, mouthOpen: isLeftSpk ? mouthOpen : 0, emotion: isLeftSpk ? beat.emotion : 'neutral', action: isLeftSpk ? beat.action : 'idle', t, dimmed: !isLeftSpk });
+        drawCharacter(secondaryChar, W * 0.75, H * 0.52, 1.18, { facing: -1, speaking: isRightSpk, mouthOpen: isRightSpk ? mouthOpen : 0, emotion: isRightSpk ? beat.emotion : 'neutral', action: isRightSpk ? beat.action : 'idle', t, dimmed: !isRightSpk });
         ctx.strokeStyle = THEME.accent;
         ctx.lineWidth = 4;
         ctx.beginPath(); ctx.moveTo(W * 0.52, 38); ctx.lineTo(W * 0.48, H - 34); ctx.stroke();
@@ -2144,29 +2879,47 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
       const isLeftSpk = beat.speaker === primaryChar.id;
       const isRightSpk = beat.speaker === secondaryChar.id;
       if (prop && !IS_PORTRAIT) {
-        drawCharacter(primaryChar, W * 0.19, H * 0.55, 0.96, { facing: 1, speaking: isLeftSpk, mouthOpen: isLeftSpk ? mouthOpen : 0, emotion: isLeftSpk ? beat.emotion : 'neutral', t, dimmed: !isLeftSpk });
-        drawCharacter(secondaryChar, W * 0.44, H * 0.55, 0.96, { facing: -1, speaking: isRightSpk, mouthOpen: isRightSpk ? mouthOpen : 0, emotion: isRightSpk ? beat.emotion : 'neutral', t, dimmed: !isRightSpk });
-        drawPropPanel(prop, W * 0.60, H * 0.16, W * 0.36, H * 0.55, stampAge, t);
+        drawCharacter(primaryChar, W * 0.18, H * 0.54, 0.92, { facing: 1, speaking: isLeftSpk, mouthOpen: isLeftSpk ? mouthOpen : 0, emotion: isLeftSpk ? beat.emotion : 'neutral', action: isLeftSpk ? beat.action : 'idle', t, dimmed: !isLeftSpk });
+        drawCharacter(secondaryChar, W * 0.42, H * 0.54, 0.92, { facing: -1, speaking: isRightSpk, mouthOpen: isRightSpk ? mouthOpen : 0, emotion: isRightSpk ? beat.emotion : 'neutral', action: isRightSpk ? beat.action : 'idle', t, dimmed: !isRightSpk });
+        drawPropPanel(prop, W * 0.58, H * 0.16, W * 0.38, H * 0.55, stampAge, t, sceneLocalT);
       } else if (IS_PORTRAIT) {
-        if (prop) drawPropPanel(prop, W * 0.07, H * 0.14, W * 0.86, H * 0.28, stampAge, t);
-        const charY = prop ? H * 0.64 : H * 0.52;
-        drawCharacter(primaryChar, W * 0.28, charY, 0.92, { facing: 1, speaking: isLeftSpk, mouthOpen: isLeftSpk ? mouthOpen : 0, emotion: isLeftSpk ? beat.emotion : 'neutral', t, dimmed: !isLeftSpk });
-        drawCharacter(secondaryChar, W * 0.72, charY, 0.92, { facing: -1, speaking: isRightSpk, mouthOpen: isRightSpk ? mouthOpen : 0, emotion: isRightSpk ? beat.emotion : 'neutral', t, dimmed: !isRightSpk });
+        if (prop) drawPropPanel(prop, W * 0.07, H * 0.14, W * 0.86, H * 0.28, stampAge, t, sceneLocalT);
+        const charY = prop ? H * 0.63 : H * 0.51;
+        drawCharacter(primaryChar, W * 0.28, charY, 0.90, { facing: 1, speaking: isLeftSpk, mouthOpen: isLeftSpk ? mouthOpen : 0, emotion: isLeftSpk ? beat.emotion : 'neutral', action: isLeftSpk ? beat.action : 'idle', t, dimmed: !isLeftSpk });
+        drawCharacter(secondaryChar, W * 0.72, charY, 0.90, { facing: -1, speaking: isRightSpk, mouthOpen: isRightSpk ? mouthOpen : 0, emotion: isRightSpk ? beat.emotion : 'neutral', action: isRightSpk ? beat.action : 'idle', t, dimmed: !isRightSpk });
       } else {
-        drawCharacter(primaryChar, W * 0.30, H * 0.54, 1.12, { facing: 1, speaking: isLeftSpk, mouthOpen: isLeftSpk ? mouthOpen : 0, emotion: isLeftSpk ? beat.emotion : 'neutral', t, dimmed: !isLeftSpk });
-        drawCharacter(secondaryChar, W * 0.70, H * 0.54, 1.12, { facing: -1, speaking: isRightSpk, mouthOpen: isRightSpk ? mouthOpen : 0, emotion: isRightSpk ? beat.emotion : 'neutral', t, dimmed: !isRightSpk });
+        drawCharacter(primaryChar, W * 0.30, H * 0.53, 1.08, { facing: 1, speaking: isLeftSpk, mouthOpen: isLeftSpk ? mouthOpen : 0, emotion: isLeftSpk ? beat.emotion : 'neutral', action: isLeftSpk ? beat.action : 'idle', t, dimmed: !isLeftSpk });
+        drawCharacter(secondaryChar, W * 0.70, H * 0.53, 1.08, { facing: -1, speaking: isRightSpk, mouthOpen: isRightSpk ? mouthOpen : 0, emotion: isRightSpk ? beat.emotion : 'neutral', action: isRightSpk ? beat.action : 'idle', t, dimmed: !isRightSpk });
+      }
+    } else if (shot === 'establishing') {
+      // Wide cinematic establishing framing showing full environment + characters in space
+      const estScale = scaleBase * 0.84;
+      if (primaryChar && secondaryChar && !IS_PORTRAIT) {
+        const isLeftSpk = beat.speaker === primaryChar.id;
+        const isRightSpk = beat.speaker === secondaryChar.id;
+        drawCharacter(primaryChar, prop ? W * 0.18 : W * 0.32, H * 0.56, estScale, { facing: 1, speaking: isLeftSpk, mouthOpen: isLeftSpk ? mouthOpen : 0, emotion: isLeftSpk ? beat.emotion : 'neutral', action: isLeftSpk ? beat.action : 'idle', t, dimmed: !isLeftSpk && beat.speaker !== 'narrator' });
+        drawCharacter(secondaryChar, prop ? W * 0.38 : W * 0.68, H * 0.56, estScale, { facing: -1, speaking: isRightSpk, mouthOpen: isRightSpk ? mouthOpen : 0, emotion: isRightSpk ? beat.emotion : 'neutral', action: isRightSpk ? beat.action : 'idle', t, dimmed: !isRightSpk && beat.speaker !== 'narrator' });
+        if (prop) drawPropPanel(prop, W * 0.56, H * 0.16, W * 0.39, H * 0.54, stampAge, t, sceneLocalT);
+      } else if (prop && !IS_PORTRAIT) {
+        drawCharacter(speakerChar, W * 0.26, H * 0.55, estScale * 1.08, { facing: 1, speaking: beat.speaker !== 'narrator', mouthOpen, emotion: beat.emotion, action: beat.action, t, dimmed: false });
+        drawPropPanel(prop, W * 0.52, H * 0.16, W * 0.43, H * 0.54, stampAge, t, sceneLocalT);
+      } else if (prop && IS_PORTRAIT) {
+        drawPropPanel(prop, W * 0.07, H * 0.14, W * 0.86, H * 0.28, stampAge, t, sceneLocalT);
+        drawCharacter(speakerChar, W * 0.5, H * 0.64, estScale * 1.02, { facing: 1, speaking: beat.speaker !== 'narrator', mouthOpen, emotion: beat.emotion, action: beat.action, t, dimmed: false });
+      } else {
+        drawCharacter(speakerChar, W * 0.5, H * 0.55, estScale * 1.08, { facing: 1, speaking: beat.speaker !== 'narrator', mouthOpen, emotion: beat.emotion, action: beat.action, t, dimmed: false });
       }
     } else {
-      // establishing / medium / over-shoulder
+      // medium
       const showProp = Boolean(prop);
       if (showProp && !IS_PORTRAIT) {
-        drawCharacter(speakerChar, W * 0.28, H * 0.54, scaleBase * 1.06, { facing: 1, speaking: beat.speaker !== 'narrator', mouthOpen, emotion: beat.emotion, t, dimmed: false });
-        drawPropPanel(prop, W * 0.52, H * 0.16, W * 0.43, H * 0.55, stampAge, t);
+        drawCharacter(speakerChar, W * 0.27, H * 0.53, scaleBase * 1.06, { facing: 1, speaking: beat.speaker !== 'narrator', mouthOpen, emotion: beat.emotion, action: beat.action, t, dimmed: false });
+        drawPropPanel(prop, W * 0.52, H * 0.16, W * 0.43, H * 0.55, stampAge, t, sceneLocalT);
       } else if (showProp && IS_PORTRAIT) {
-        drawPropPanel(prop, W * 0.07, H * 0.14, W * 0.86, H * 0.30, stampAge, t);
-        drawCharacter(speakerChar, W * 0.5, H * 0.65, scaleBase * 1.0, { facing: 1, speaking: beat.speaker !== 'narrator', mouthOpen, emotion: beat.emotion, t, dimmed: false });
+        drawPropPanel(prop, W * 0.07, H * 0.14, W * 0.86, H * 0.30, stampAge, t, sceneLocalT);
+        drawCharacter(speakerChar, W * 0.5, H * 0.64, scaleBase * 0.98, { facing: 1, speaking: beat.speaker !== 'narrator', mouthOpen, emotion: beat.emotion, action: beat.action, t, dimmed: false });
       } else {
-        drawCharacter(speakerChar, W * 0.5, H * 0.52, scaleBase * 1.16, { facing: 1, speaking: beat.speaker !== 'narrator', mouthOpen, emotion: beat.emotion, t, dimmed: false });
+        drawCharacter(speakerChar, W * 0.5, H * 0.51, scaleBase * 1.14, { facing: 1, speaking: beat.speaker !== 'narrator', mouthOpen, emotion: beat.emotion, action: beat.action, t, dimmed: false });
       }
     }
 
@@ -2181,8 +2934,8 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
       if (scene.transition === 'fade') {
         ctx.fillStyle = 'rgba(3,6,14,' + (1 - tp).toFixed(3) + ')';
         ctx.fillRect(0, 0, W, H);
-      } else if (scene.transition === 'flash') {
-        ctx.fillStyle = 'rgba(255,255,255,' + ((1 - tp) * 0.72).toFixed(3) + ')';
+      } else if (scene.transition === 'flash' || scene.transition === 'zoom-in') {
+        ctx.fillStyle = 'rgba(255,255,255,' + ((1 - tp) * (scene.transition === 'zoom-in' ? 0.36 : 0.72)).toFixed(3) + ')';
         ctx.fillRect(0, 0, W, H);
       } else if (scene.transition === 'wipe') {
         ctx.fillStyle = '#03060e';
@@ -2190,7 +2943,7 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
       }
     }
 
-    // 5. Broadcast HUD + Subtitles
+    // 5. Broadcast HUD + Subtitles + Impact Text
     drawBroadcastHud(state, t);
   }
 

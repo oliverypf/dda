@@ -1,10 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createToolRegistry } from '../src/tool-registry.mjs';
-import { RuntimeSafetyMonitor } from '../src/runtime-safety-monitor.mjs';
+import { CAPABILITIES, RuntimeSafetyMonitor } from '../src/runtime-safety-monitor.mjs';
+import { assessRequestRisk } from '../src/controlled-tools.mjs';
+import { encodeToolName } from '../src/plugins/model-openai.mjs';
+import { listenOnFetchablePort } from './helpers/listen-loopback.mjs';
 import { needsProjectTool } from '../src/desktop-workspace.mjs';
 import { manifests } from '../src/host/session-environment.mjs';
 import {
@@ -132,8 +137,10 @@ test('analyzeAndTrimWav trims silence accurately and extracts lip-sync RMS envel
   assert.ok(trimmed.envelope.length >= 10);
   assert.ok(Math.max(...trimmed.envelope) >= 80);
 
-  const ssml = buildLineSsml('你好 **dda**', resolveVoicePreset('male-lead'), 'angry');
+  const ssml = buildLineSsml('你好，**dda**……准备好了吗？', resolveVoicePreset('male-lead'), 'angry');
   assert.match(ssml, /<prosody /);
+  assert.match(ssml, /<break time="120ms"\/>/);
+  assert.match(ssml, /<break time="220ms"\/>/);
   assert.doesNotMatch(ssml, /\*\*/);
 });
 
@@ -151,16 +158,39 @@ test('normalizeDramaSpec supports 16:9 and 9:16 portrait specs and auditDramaSpe
     title: '单调测试',
     scenes: [{
       title: '单幕',
+      setting: 'coffee-shop',
+      prop: { kind: 'terminal', title: '空面板', lines: [{ text: '只有一行' }] },
       beats: [
         { speaker: 'a', text: '这是一段非常非常非常非常非常非常非常非常长而且没有任何镜头切换和情绪变化的说明文字用来测试审核警告。', shot: 'medium', emotion: 'neutral' },
         { speaker: 'a', text: '第二句还是同一景别同一情绪。', shot: 'medium', emotion: 'neutral' },
         { speaker: 'a', text: '第三句依然没有任何音效。', shot: 'medium', emotion: 'neutral' },
-        { speaker: 'a', text: '第四句依旧平铺直叙。', shot: 'medium', emotion: 'neutral' }
+        { speaker: 'a', text: '第四句依旧平铺直叙。', shot: 'medium', emotion: 'neutral' },
+        { speaker: 'a', text: '第五句还是 medium。', shot: 'medium', emotion: 'neutral' },
+        { speaker: 'a', text: '第六句依旧如此。', shot: 'medium', emotion: 'neutral' }
       ]
     }]
   }));
   assert.equal(weakAudit.ok, false);
-  assert.ok(weakAudit.warnings.length >= 3);
+  assert.ok(weakAudit.warnings.length >= 5);
+  assert.ok(weakAudit.warnings.some((w) => /consecutive beats/i.test(w)));
+  assert.ok(weakAudit.warnings.some((w) => /fewer than 2 lines/i.test(w)));
+
+  const expressive = normalizeDramaSpec({
+    ...SAMPLE_SPEC,
+    scenes: [{
+      ...SAMPLE_SPEC.scenes[0],
+      setting: 'control-center',
+      transition: 'zoom-in',
+      beats: [
+        { speaker: 'lin', target: 'dda', text: '把差异给我看！', emotion: 'angry', action: 'pointing', shot: 'over-shoulder', impactText: '驳回！' }
+      ]
+    }]
+  });
+  assert.equal(expressive.scenes[0].setting, 'control-center');
+  assert.equal(expressive.scenes[0].transition, 'zoom-in');
+  assert.equal(expressive.scenes[0].beats[0].target, 'dda');
+  assert.equal(expressive.scenes[0].beats[0].action, 'pointing');
+  assert.equal(expressive.scenes[0].beats[0].impactText, '驳回！');
 });
 
 test('shortDramaWorkflow validates, matches drama prompts, and composes cleanly in builtin manifests', () => {
@@ -308,4 +338,198 @@ test('compileDrama + renderDramaMasterHtml compiles clean zero-external-request 
   assert.match(html, /window\.__dramaController/);
   assert.doesNotMatch(html, /https?:\/\//i);
   assert.match(compiled.srt, /林澈：/);
+});
+
+const runCli = (args, env = {}) => new Promise((resolve, reject) => {
+  const child = spawn(process.execPath, ['src/index.mjs', ...args], {
+    cwd: new URL('..', import.meta.url),
+    env: { ...process.env, ...env },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  child.once('error', reject);
+  child.once('close', (code) => resolve({ code, stdout, stderr }));
+});
+
+const runGit = (cwd, args) => new Promise((resolve, reject) => {
+  const child = spawn('git', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  child.once('error', reject);
+  child.once('close', (code) => {
+    if (code === 0) resolve();
+    else reject(new Error(`git ${args.join(' ')} failed (${code}): ${stderr}`));
+  });
+});
+
+test('runTask allows drama.build with companion .html and .srt inside a real git repository without SCOPE_VIOLATION', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-drama-git-scope-'));
+  const workspace = join(root, 'workspace');
+  await mkdir(join(workspace, 'out'), { recursive: true });
+  await writeFile(join(workspace, 'README.md'), '# Git Repo Drama Test\n', 'utf8');
+  await runGit(workspace, ['init']);
+  await runGit(workspace, ['config', 'user.email', 'test@example.com']);
+  await runGit(workspace, ['config', 'user.name', 'Test User']);
+  await runGit(workspace, ['add', 'README.md']);
+  await runGit(workspace, ['commit', '-m', 'init']);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const compactSpec = {
+    ...SAMPLE_SPEC,
+    scenes: [
+      {
+        ...SAMPLE_SPEC.scenes[0],
+        beats: [{ ...SAMPLE_SPEC.scenes[0].beats[0], pauseAfterSec: 0.25 }]
+      }
+    ]
+  };
+
+  let modelRound = 0;
+  const observedResults = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (request.url?.endsWith('/jev')) {
+      const preferredChoices = ['full-executor', 'ALLOW', 'SUFFICIENT', 'NONE', 'LOCAL_CONTINUE', 'PASS', 'STOP_SUCCESS'];
+      const answers = Object.fromEntries(Object.entries(body.questions ?? {}).map(([name, question]) => {
+        const criteria = question?.criteria ?? {};
+        const keys = Object.keys(criteria);
+        const choice = preferredChoices.find((candidate) => keys.includes(candidate)) ?? keys[0];
+        return [name, choice === undefined ? null : { choice }];
+      }));
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ answers }));
+      return;
+    }
+
+    const toolMsg = (body.messages ?? []).findLast((m) => m.role === 'tool');
+    if (toolMsg?.content) observedResults.push(JSON.parse(toolMsg.content));
+
+    modelRound += 1;
+    response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    const encodedName = encodeToolName('drama.build');
+    if (modelRound === 1) {
+      // Root-level .mp4 + companion .html + .srt in a real git repo (reproduces SCOPE_VIOLATION)
+      const args = JSON.stringify({
+        path: 'dda-short-drama-v6.mp4',
+        voiceMode: 'silent',
+        verify: false,
+        spec: compactSpec
+      });
+      response.write(`data: ${JSON.stringify({
+        choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_drama_root', type: 'function', function: { name: encodedName, arguments: args } }] }, finish_reason: null }]
+      })}\n\n`);
+      response.write('data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n');
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+    if (modelRound === 2) {
+      // Untracked subdirectory .mp4 + companion .html + .srt (git status emits `out/`)
+      const args = JSON.stringify({
+        path: 'out/nested-drama.mp4',
+        voiceMode: 'silent',
+        verify: false,
+        spec: compactSpec
+      });
+      response.write(`data: ${JSON.stringify({
+        choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_drama_nested', type: 'function', function: { name: encodedName, arguments: args } }] }, finish_reason: null }]
+      })}\n\n`);
+      response.write('data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n');
+      response.end('data: [DONE]\n\n');
+      return;
+    }
+
+    response.write('data: {"choices":[{"delta":{"content":"已成功生成 dda-short-drama-v6.mp4（含 html/srt）及 out/nested-drama.mp4（含 html/srt）。"},"finish_reason":null}]}\n\n');
+    response.write('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    response.end('data: [DONE]\n\n');
+  });
+  t.after(() => { server.closeAllConnections?.(); server.close(); });
+  await listenOnFetchablePort(server);
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+
+  const db = join(root, 'state.db');
+  const res = await runCli([
+    'task', '--provider', 'deepseek',
+    '--workspace', workspace,
+    '--harness-event-store', db,
+    '--lease-capabilities', 'file.write',
+    '--prompt', '在 Git 仓库根目录和 out 目录分别生成带 html 和 srt 的短剧视频。'
+  ], {
+    LOCALAPPDATA: root,
+    APPDATA: root,
+    XDG_CONFIG_HOME: root,
+    XDG_DATA_HOME: root,
+    DDA_DATA_DIR: root,
+    DEEPSEEK_API_KEY: 'test-key',
+    DEEPSEEK_BASE_URL: `http://127.0.0.1:${address.port}`,
+    DDA_TRAJECTORY_STORE: join(root, 'trajectory.jsonl'),
+    DDA_HARNESS_EVENT_STORE: db,
+    DDA_DECISION_TRACE_STORE: join(root, 'decision-trace.json'),
+    DDA_JEV_ENABLED: '1',
+    DDA_JEV_ENFORCE: '1',
+    DDA_JEV_ENDPOINT: `http://127.0.0.1:${address.port}/jev`,
+    DDA_JEV_API_KEY_ENV: 'DDA_TEST_JEV_KEY',
+    DDA_TEST_JEV_KEY: 'drama-git-scope-key'
+  });
+
+  assert.equal(res.code, 0, `${res.stderr}\n${res.stdout}`);
+  const payload = JSON.parse(res.stdout.trim());
+  assert.equal(payload.ok, true);
+  assert.equal(observedResults.length, 2, JSON.stringify(observedResults));
+  assert.equal(observedResults[0]?.ok, true, JSON.stringify(observedResults[0]));
+  assert.equal(observedResults[0]?.path, 'dda-short-drama-v6.mp4');
+  assert.equal(observedResults[0]?.htmlPath, 'dda-short-drama-v6.html');
+  assert.equal(observedResults[0]?.srtPath, 'dda-short-drama-v6.srt');
+  assert.equal(observedResults[1]?.ok, true, JSON.stringify(observedResults[1]));
+  assert.equal(observedResults[1]?.path, 'out/nested-drama.mp4');
+  assert.equal(observedResults[1]?.htmlPath, 'out/nested-drama.html');
+  assert.equal(observedResults[1]?.srtPath, 'out/nested-drama.srt');
+
+  const rootSrt = await readFile(join(workspace, 'dda-short-drama-v6.srt'), 'utf8');
+  assert.match(rootSrt, /苏敏：/);
+  const nestedHtml = await readFile(join(workspace, 'out/nested-drama.html'), 'utf8');
+  assert.match(nestedHtml, /window\.__dramaController/);
+});
+
+test('assessRequestRisk enforces workspace boundary and secret checks on htmlPath and srtPath', () => {
+  const workspaceRoot = join(tmpdir(), 'dda-risk-drama-workspace');
+  const safe = assessRequestRisk({
+    capability: CAPABILITIES.WRITE_FILE,
+    request: { path: 'drama.mp4', htmlPath: 'drama.html', srtPath: 'drama.srt' },
+    workspaceRoot,
+    accessMode: 'REQUIRE_APPROVAL'
+  });
+  assert.equal(safe.dangerous, false);
+
+  const escapedHtml = assessRequestRisk({
+    capability: CAPABILITIES.WRITE_FILE,
+    request: { path: 'drama.mp4', htmlPath: '../outside.html', srtPath: 'drama.srt' },
+    workspaceRoot,
+    accessMode: 'REQUIRE_APPROVAL'
+  });
+  assert.equal(escapedHtml.dangerous, true);
+  assert.ok(escapedHtml.reasons.includes('DANGEROUS_WRITE_OUTSIDE_WORKSPACE'));
+
+  const escapedSrt = assessRequestRisk({
+    capability: CAPABILITIES.WRITE_FILE,
+    request: { path: 'drama.mp4', htmlPath: 'drama.html', srtPath: '../outside.srt' },
+    workspaceRoot,
+    accessMode: 'REQUIRE_APPROVAL'
+  });
+  assert.equal(escapedSrt.dangerous, true);
+  assert.ok(escapedSrt.reasons.includes('DANGEROUS_WRITE_OUTSIDE_WORKSPACE'));
+
+  const secretSrt = assessRequestRisk({
+    capability: CAPABILITIES.WRITE_FILE,
+    request: { path: 'drama.mp4', htmlPath: 'drama.html', srtPath: '.env' },
+    workspaceRoot,
+    accessMode: 'FULL_ACCESS'
+  });
+  assert.equal(secretSrt.dangerous, true);
+  assert.ok(secretSrt.reasons.includes('DANGEROUS_SECRET_FILE_PATH'));
 });

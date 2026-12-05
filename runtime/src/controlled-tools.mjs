@@ -781,7 +781,7 @@ export const assessRequestRisk = ({ capability, request = {}, workspaceRoot, acc
     }
   }
   if (capability === CAPABILITIES.WRITE_FILE) {
-    const writePaths = [request.path, request.previewHtmlPath]
+    const writePaths = [request.path, request.previewHtmlPath, request.htmlPath, request.srtPath]
       .filter((value) => typeof value === 'string' && value.trim().length > 0);
     for (const path of writePaths) {
       // FULL_ACCESS intentionally relaxes the workspace boundary for ordinary

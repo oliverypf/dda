@@ -269,8 +269,8 @@ export async function renderDramaVideo(html, {
   height = 720,
   durationSec = 30,
   format = 'mp4',
-  videoBitsPerSecond = 3800000,
-  audioBitsPerSecond = 128000,
+  videoBitsPerSecond = 5200000,
+  audioBitsPerSecond = 160000,
   verify = true,
   signal
 } = {}) {

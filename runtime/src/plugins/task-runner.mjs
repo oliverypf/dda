@@ -2001,7 +2001,23 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   }
                 : {}),
               ...(!isError && ['file.write', 'file.patch', 'presentation.build', 'drama.build'].includes(call.name)
-                ? { writtenFile: { path: output.path, contentDigest: output.contentDigest } } : {}),
+                ? {
+                    writtenFile: { path: output.path, contentDigest: output.contentDigest },
+                    ...(() => {
+                      const companions = [];
+                      if (typeof output?.htmlPath === 'string' && typeof output?.htmlContentDigest === 'string') {
+                        companions.push({ path: output.htmlPath, contentDigest: output.htmlContentDigest });
+                      }
+                      if (typeof output?.srtPath === 'string' && typeof output?.srtContentDigest === 'string') {
+                        companions.push({ path: output.srtPath, contentDigest: output.srtContentDigest });
+                      }
+                      if (typeof output?.previewHtmlPath === 'string' && typeof output?.previewHtmlContentDigest === 'string') {
+                        companions.push({ path: output.previewHtmlPath, contentDigest: output.previewHtmlContentDigest });
+                      }
+                      return companions.length ? { companionWrittenFiles: companions } : {};
+                    })()
+                  }
+                : {}),
               preview: encoded.slice(0, 2048), truncated: encoded.length > 2048,
               decisionClaim: toolResultDecisionClaim(call.name, !isError && call.name === WEB_FETCH
                 ? { ...output, content: webPageEvidence(output, boundedPrompt) } : output),

@@ -1109,10 +1109,13 @@ export function registerPresentationTools(registry, {
         createdPathsThisRun.add(normalizePathKey(authorization.path.absolutePath));
 
         let writtenPreviewPath;
+        let writtenPreviewDigest;
         if (previewTarget) {
-          await atomicWriteBytes(previewTarget.absolutePath, Buffer.from(previewHtml, 'utf8'), { exclusive: resolvedPreview.exclusive });
+          const previewBuffer = Buffer.from(previewHtml, 'utf8');
+          await atomicWriteBytes(previewTarget.absolutePath, previewBuffer, { exclusive: resolvedPreview.exclusive });
           createdPathsThisRun.add(normalizePathKey(previewTarget.absolutePath));
           writtenPreviewPath = previewTarget.path;
+          writtenPreviewDigest = sha256(previewBuffer);
         }
 
         const result = {
@@ -1142,7 +1145,7 @@ export function registerPresentationTools(registry, {
             outOfBounds: visualCheck.outOfBounds,
             ...(visualCheck.note ? { note: visualCheck.note } : {})
           },
-          ...(writtenPreviewPath ? { previewHtmlPath: writtenPreviewPath } : {}),
+          ...(writtenPreviewPath ? { previewHtmlPath: writtenPreviewPath, previewHtmlContentDigest: writtenPreviewDigest } : {}),
           lease: authorization.lease?.id ?? null,
           state: 'OBSERVED'
         };

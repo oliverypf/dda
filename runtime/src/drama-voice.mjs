@@ -177,7 +177,10 @@ export function buildLineSsml(text, preset, emotion = 'neutral') {
     .replace(/\*\*([^*]+)\*\*/gu, '$1')
     .replace(/`([^`]+)`/gu, '$1')
     .trim();
-  return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${escapeXml(lang)}"><prosody rate="${rate.toFixed(2)}" pitch="${pitchStr}">${escapeXml(spoken)}</prosody></speak>`;
+  const escaped = escapeXml(spoken)
+    .replace(/(……|…|——|—)/gu, '$1<break time="220ms"/>')
+    .replace(/([，；])/gu, '$1<break time="120ms"/>');
+  return `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${escapeXml(lang)}"><prosody rate="${rate.toFixed(2)}" pitch="${pitchStr}">${escaped}</prosody></speak>`;
 }
 
 /**

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { CAPABILITIES, MAX_BOUNDED_OUTPUT, RuntimeSafetyMonitor, parseCommand } from './runtime-safety-monitor.mjs';
 import { createPlatformExecutor } from './platform/executor.mjs';
 import { executorDescriptor } from './platform/platform-identity.mjs';
@@ -482,7 +482,32 @@ export function createSubagentCoordinator({
     const subBuildScope = async ({ capability, request, operationId, bindingSnapshotDigest, accessMode }) => {
       const observation = await subGitObserver.observe().catch(() => ({ available: false }));
       const pathScope = resolveAllowedCommandPathScope({ capability, request });
-      const targetPath = typeof request?.path === 'string' && request.path.trim() ? request.path.trim() : undefined;
+      const normalizedPaths = [];
+      const addTargetPath = (candidatePath) => {
+        if (typeof candidatePath !== 'string' || !candidatePath.trim()) return;
+        const rawPath = candidatePath.trim();
+        normalizedPaths.push(rawPath);
+        if (worktree.workspace) {
+          const resolvedTarget = isAbsolute(rawPath) ? resolve(rawPath) : resolve(worktree.workspace, rawPath);
+          const rel = relative(resolve(worktree.workspace), resolvedTarget).replaceAll('\\', '/').replace(/^\.\//u, '');
+          if (rel && rel !== '.' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)) {
+            const normalizedRel = process.platform === 'win32' ? rel.toLowerCase() : rel;
+            normalizedPaths.push(normalizedRel);
+            const parts = normalizedRel.split('/').filter(Boolean);
+            for (let i = 1; i < parts.length; i += 1) {
+              normalizedPaths.push(`${parts.slice(0, i).join('/')}/`);
+            }
+          }
+        }
+      };
+      addTargetPath(request?.path);
+      addTargetPath(request?.previewHtmlPath);
+      addTargetPath(request?.htmlPath);
+      addTargetPath(request?.srtPath);
+      if (Array.isArray(request?.kernelBatchItems)) {
+        for (const item of request.kernelBatchItems) addTargetPath(item?.path);
+      }
+      const hasTargetPath = normalizedPaths.length > 0;
       return createExecutionScopeSnapshot({
         runId: `${runId}:${subagentId}`,
         operationId,
@@ -490,11 +515,11 @@ export function createSubagentCoordinator({
         canonicalRootDigest: sha256Digest(resolve(worktree.workspace)),
         repositoryRootDigest: observation.repositoryRootDigest ?? '',
         beforeHead: observation.headDigest ?? '',
-        allowedPathRoots: targetPath ? [targetPath] : [worktree.workspace],
+        allowedPathRoots: hasTargetPath ? normalizedPaths : [worktree.workspace],
         allowedCapabilities: [capability],
         allowedCommands: approvedCommands,
         allowedNetworkTargets: [],
-        allowedPathScope: pathScope.allowedPathScope ?? (targetPath ? 'TARGET_PATH' : 'WORKSPACE'),
+        allowedPathScope: pathScope.allowedPathScope ?? (hasTargetPath ? 'TARGET_PATH' : 'WORKSPACE'),
         executionMode: accessMode ?? 'REQUIRE_APPROVAL',
         releaseChannel,
         policyVersion: 'runtime-safety-1',

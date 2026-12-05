@@ -374,6 +374,8 @@ export const createApprovalSession = (deps) => {
       ...(typeof request?.command === 'string' ? { command: request.command.slice(0, 4096) } : {}),
       ...(typeof request?.path === 'string' ? { path: request.path.slice(0, 512) } : {}),
       ...(typeof request?.previewHtmlPath === 'string' ? { previewHtmlPath: request.previewHtmlPath.slice(0, 512) } : {}),
+      ...(typeof request?.htmlPath === 'string' ? { htmlPath: request.htmlPath.slice(0, 512) } : {}),
+      ...(typeof request?.srtPath === 'string' ? { srtPath: request.srtPath.slice(0, 512) } : {}),
       ...(typeof request?.cwd === 'string' ? { cwd: request.cwd.slice(0, 512) } : {}),
       ...(Array.isArray(request?.kernelBatchItems) ? {
         kernelBatch: {

@@ -84,68 +84,268 @@ export struct ProjectPickerSheet {
   @Prop projects: StoredProject[] = [];
   @Prop currentProjectId: string = 'default';
   @Prop lastProjectId: string = 'default';
-  @State private newName: string = '';
+  @Prop mode: string = 'switch';
   onSelectProject: (id: string) => void = () => {};
-  onCreateProject: (name: string) => void = () => {};
+  onRequestAddProject: () => void = () => {};
   onClose: () => void = () => {};
+
+  private preferredProject(): StoredProject | undefined {
+    if (!this.lastProjectId || this.lastProjectId === '__projectless__') {
+      return undefined;
+    }
+    return this.projects.find((proj: StoredProject) => proj.id === this.lastProjectId);
+  }
+
+  private otherProjects(): StoredProject[] {
+    const preferred = this.preferredProject();
+    if (!preferred) { return this.projects; }
+    return this.projects.filter((proj: StoredProject) => proj.id !== preferred.id);
+  }
 
   build() {
     Column({ space: 12 }) {
-      Row() {
-        Text('选择项目').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text')).layoutWeight(1);
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text(this.mode === 'new-task' ? '新建会话' : '切换项目')
+            .fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
+          Text('选择项目').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
+          Text(this.mode === 'new-task' ?
+            '会话会归入所选项目。下次新建任务会默认沿用本次选择。' :
+            '选择要切换的工作区项目，或添加新项目。')
+            .fontSize(12).fontColor($r('app.color.wb_secondary'));
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1);
         Button('关闭', { type: ButtonType.Normal }).height(30).fontSize(12).borderRadius(6)
           .padding({ left: 10, right: 10 }).fontColor($r('app.color.wb_secondary')).backgroundColor($r('app.color.wb_hover'))
           .onClick(() => this.onClose());
-      }.width('100%');
+      }.width('100%').alignItems(VerticalAlign.Top);
+
+      if (this.preferredProject()) {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 8 }) {
+            Column({ space: 2 }) {
+              Text('继续使用 ' + this.preferredProject()!.name)
+                .fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'))
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+              if (this.preferredProject()!.sourcePath) {
+                Text(this.preferredProject()!.sourcePath!)
+                  .fontSize(11).fontColor($r('app.color.wb_muted'))
+                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+              }
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+            Text('上次使用').fontSize(11).fontColor($r('app.color.wb_accent_text'));
+            if (this.preferredProject()!.id === this.currentProjectId) {
+              Text('当前').fontSize(11).fontColor($r('app.color.wb_green'));
+            }
+          }.width('100%');
+        }.width('100%').constraintSize({ minHeight: 44 }).padding({ left: 12, right: 12, top: 8, bottom: 8 }).borderRadius(8)
+          .backgroundColor($r('app.color.wb_selected'))
+          .border({ width: 1, color: $r('app.color.wb_blue') })
+          .onClick(() => { this.onSelectProject(this.preferredProject()!.id); this.onClose(); });
+      }
+
+      Text('已保存项目').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_secondary'));
+
+      Scroll() {
+        Column({ space: 6 }) {
+          if (this.otherProjects().length === 0 && !this.preferredProject()) {
+            Text('还没有保存的项目').fontSize(12).fontColor($r('app.color.wb_muted')).padding({ top: 6, bottom: 6 });
+          } else {
+            ForEach(this.otherProjects(), (proj: StoredProject) => {
+              Button({ type: ButtonType.Normal }) {
+                Row({ space: 8 }) {
+                  Column({ space: 2 }) {
+                    Text(proj.name).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'))
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+                    if (proj.sourcePath) {
+                      Text(proj.sourcePath).fontSize(11).fontColor($r('app.color.wb_muted'))
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+                    }
+                  }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+                  if (proj.id === this.currentProjectId) {
+                    Text('当前').fontSize(11).fontColor($r('app.color.wb_green'));
+                  }
+                }.width('100%');
+              }.width('100%').constraintSize({ minHeight: 42 }).padding({ left: 12, right: 12, top: 8, bottom: 8 }).borderRadius(6)
+                .backgroundColor(proj.id === this.currentProjectId ? $r('app.color.wb_selected') : $r('app.color.wb_canvas'))
+                .border({ width: 1, color: proj.id === this.currentProjectId ? $r('app.color.wb_blue') : $r('app.color.wb_border') })
+                .onClick(() => { this.onSelectProject(proj.id); this.onClose(); });
+            }, (proj: StoredProject) => proj.id);
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start);
+      }.width('100%').constraintSize({ maxHeight: 220 }).scrollBar(BarState.Auto);
+
+      Divider().color($r('app.color.wb_border'));
 
       Column({ space: 6 }) {
-        ForEach(this.projects, (proj: StoredProject) => {
-          Button({ type: ButtonType.Normal }) {
-            Row({ space: 8 }) {
-              Text(proj.name).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
-              if (proj.id === this.lastProjectId) {
-                Text('上次使用').fontSize(11).fontColor($r('app.color.wb_accent_text'));
-              }
-              if (proj.id === this.currentProjectId) {
-                Text('当前').fontSize(11).fontColor($r('app.color.wb_green'));
-              }
-            }.width('100%');
-          }.width('100%').height(40).padding({ left: 12, right: 12 }).borderRadius(6)
-            .backgroundColor(proj.id === this.currentProjectId ? $r('app.color.wb_selected') : $r('app.color.wb_canvas'))
-            .border({ width: 1, color: $r('app.color.wb_border') })
-            .onClick(() => { this.onSelectProject(proj.id); this.onClose(); });
-        }, (proj: StoredProject) => proj.id);
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 8 }) {
+            Text('+').fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_blue'));
+            Column({ space: 2 }) {
+              Text('添加项目').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+              Text('选择文件夹或新建本地工作区项目').fontSize(11).fontColor($r('app.color.wb_secondary'));
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+          }.width('100%');
+        }.width('100%').constraintSize({ minHeight: 44 }).padding({ left: 12, right: 12, top: 8, bottom: 8 }).borderRadius(6)
+          .backgroundColor($r('app.color.wb_canvas')).border({ width: 1, color: $r('app.color.wb_border') })
+          .onClick(() => { this.onRequestAddProject(); });
 
         Button({ type: ButtonType.Normal }) {
-          Row() {
-            Text('不选择项目（未绑定项目）').fontSize(13).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+          Row({ space: 8 }) {
+            Column({ space: 2 }) {
+              Text('不选择项目').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_secondary'));
+              Text('创建未绑定项目的会话').fontSize(11).fontColor($r('app.color.wb_muted'));
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+            if (this.lastProjectId === '__projectless__') {
+              Text('上次使用').fontSize(11).fontColor($r('app.color.wb_accent_text'));
+            }
             if (this.currentProjectId === '__projectless__') {
               Text('当前').fontSize(11).fontColor($r('app.color.wb_green'));
             }
           }.width('100%');
-        }.width('100%').height(38).padding({ left: 12, right: 12 }).borderRadius(6)
-          .backgroundColor($r('app.color.wb_canvas')).border({ width: 1, color: $r('app.color.wb_soft_border') })
+        }.width('100%').constraintSize({ minHeight: 42 }).padding({ left: 12, right: 12, top: 8, bottom: 8 }).borderRadius(6)
+          .backgroundColor(this.currentProjectId === '__projectless__' ? $r('app.color.wb_selected') : $r('app.color.wb_canvas'))
+          .border({ width: 1, color: this.currentProjectId === '__projectless__' ? $r('app.color.wb_blue') : $r('app.color.wb_soft_border') })
           .onClick(() => { this.onSelectProject('__projectless__'); this.onClose(); });
       }.width('100%');
-
-      Divider().color($r('app.color.wb_border'));
-      Text('添加项目').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
-      Row({ space: 8 }) {
-        TextInput({ text: this.newName, placeholder: '输入新项目名称' })
-          .height(36).layoutWeight(1).fontSize(13).maxLength(80)
-          .backgroundColor($r('app.color.wb_canvas')).border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
-          .onChange((val: string) => { this.newName = val; });
-        Button('创建并切换', { type: ButtonType.Normal }).height(36).fontSize(12).borderRadius(6)
-          .padding({ left: 12, right: 12 }).fontColor(Color.White).backgroundColor($r('app.color.wb_blue'))
-          .enabled(this.newName.trim().length > 0)
-          .onClick(() => {
-            const name = this.newName.trim();
-            this.newName = '';
-            this.onCreateProject(name);
-            this.onClose();
-          });
-      }.width('100%');
     }.width('100%').padding(20).alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.wb_surface'));
+  }
+}
+
+@Component
+export struct NewProjectSheet {
+  @Prop existingNames: string[] = [];
+  @Prop busy: boolean = false;
+  @Prop errorText: string = '';
+  @Prop selectedFolderPath: string = '';
+  @Prop @Watch('onSuggestedNameChanged') suggestedFolderName: string = '';
+  @State private draftName: string = '';
+  @State private localError: string = '';
+  onPickFolder: () => void = () => {};
+  onClearFolder: () => void = () => {};
+  onSubmitProject: (name: string) => void = () => {};
+  onClose: () => void = () => {};
+
+  aboutToAppear(): void {
+    if (this.suggestedFolderName && !this.draftName.trim()) {
+      this.draftName = this.suggestedFolderName;
+    }
+  }
+
+  private onSuggestedNameChanged(): void {
+    if (this.suggestedFolderName) {
+      this.draftName = this.suggestedFolderName;
+      this.localError = '';
+    }
+  }
+
+  private submitName(rawName: string): void {
+    if (this.busy) { return; }
+    const clean = rawName.trim().slice(0, 80);
+    if (!clean) {
+      this.localError = this.suggestedFolderName ?
+        '请输入项目名称，或点击“使用文件夹名”。' :
+        '请输入项目名称。';
+      return;
+    }
+    if (this.existingNames.includes(clean)) {
+      this.localError = '已有同名项目，请换一个名称。';
+      return;
+    }
+    this.localError = '';
+    this.onSubmitProject(clean);
+  }
+
+  build() {
+    Scroll() {
+      Column({ space: 12 }) {
+        Row({ space: 8 }) {
+          Column({ space: 2 }) {
+            Text('新建项目').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
+            Text('给项目起个名字').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+          Button('关闭', { type: ButtonType.Normal }).height(30).fontSize(12).borderRadius(6)
+            .padding({ left: 10, right: 10 }).fontColor($r('app.color.wb_secondary')).backgroundColor($r('app.color.wb_hover'))
+            .enabled(!this.busy)
+            .onClick(() => this.onClose());
+        }.width('100%').alignItems(VerticalAlign.Top);
+
+        Text('这个名称只用于 dda 中识别项目，不会修改系统文件夹名称。')
+          .fontSize(12).fontColor($r('app.color.wb_secondary'));
+
+        Column({ space: 6 }) {
+          Text('项目名称').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          TextInput({ text: this.draftName, placeholder: '例如：我的 Agent 项目' })
+            .height(38).width('100%').fontSize(13).maxLength(80).enabled(!this.busy)
+            .backgroundColor($r('app.color.wb_canvas'))
+            .border({ width: 1, color: (this.localError || this.errorText) ? $r('app.color.wb_red') : $r('app.color.wb_border'), radius: 6 })
+            .onChange((val: string) => {
+              this.draftName = val;
+              if (this.localError) { this.localError = ''; }
+            })
+            .onSubmit(() => { this.submitName(this.draftName); });
+        }.width('100%').alignItems(HorizontalAlign.Start);
+
+        Column({ space: 6 }) {
+          Text('项目目录（可选）').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          if (this.selectedFolderPath) {
+            Column({ space: 6 }) {
+              Text(this.selectedFolderPath)
+                .fontSize(12).fontColor($r('app.color.wb_text')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis });
+              Row({ space: 8 }) {
+                Button('更换文件夹', { type: ButtonType.Normal }).height(30).fontSize(12).borderRadius(6)
+                  .padding({ left: 10, right: 10 }).fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_surface'))
+                  .border({ width: 1, color: $r('app.color.wb_border') })
+                  .enabled(!this.busy)
+                  .onClick(() => this.onPickFolder());
+                Button('取消关联', { type: ButtonType.Normal }).height(30).fontSize(12).borderRadius(6)
+                  .padding({ left: 10, right: 10 }).fontColor($r('app.color.wb_secondary')).backgroundColor($r('app.color.wb_hover'))
+                  .enabled(!this.busy)
+                  .onClick(() => this.onClearFolder());
+              }
+            }.width('100%').alignItems(HorizontalAlign.Start).padding(10)
+              .backgroundColor($r('app.color.wb_canvas')).border({ width: 1, color: $r('app.color.wb_border'), radius: 6 });
+          } else {
+            Row({ space: 8 }) {
+              Button('选择文件夹', { type: ButtonType.Normal }).height(34).fontSize(12).borderRadius(6)
+                .padding({ left: 12, right: 12 }).fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_canvas'))
+                .border({ width: 1, color: $r('app.color.wb_border') })
+                .enabled(!this.busy)
+                .onClick(() => this.onPickFolder());
+              Text('不选则创建空白本地工作区，稍后可导入文件')
+                .fontSize(11).fontColor($r('app.color.wb_muted')).layoutWeight(1);
+            }.width('100%').alignItems(VerticalAlign.Center);
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start);
+
+        if (this.localError || this.errorText) {
+          Text(this.localError || this.errorText)
+            .fontSize(12).fontColor($r('app.color.wb_red')).width('100%');
+        }
+
+        if (this.busy) {
+          Text('正在创建项目…').fontSize(12).fontColor($r('app.color.wb_accent_text')).width('100%');
+        }
+
+        Row({ space: 8 }) {
+          Button('取消', { type: ButtonType.Normal }).height(36).layoutWeight(1).fontSize(12).borderRadius(6)
+            .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_surface'))
+            .border({ width: 1, color: $r('app.color.wb_border') })
+            .enabled(!this.busy)
+            .onClick(() => this.onClose());
+          if (this.suggestedFolderName) {
+            Button('使用文件夹名', { type: ButtonType.Normal }).height(36).layoutWeight(1).fontSize(12).borderRadius(6)
+              .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_surface'))
+              .border({ width: 1, color: $r('app.color.wb_border') })
+              .enabled(!this.busy)
+              .onClick(() => { this.submitName(this.suggestedFolderName); });
+          }
+          Button(this.busy ? '创建中…' : '保存项目', { type: ButtonType.Normal }).height(36).layoutWeight(1).fontSize(12).borderRadius(6)
+            .fontColor(Color.White).backgroundColor($r('app.color.wb_blue'))
+            .enabled(!this.busy)
+            .onClick(() => { this.submitName(this.draftName); });
+        }.width('100%');
+      }.width('100%').padding(20).alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.wb_surface'));
+    }.width('100%').constraintSize({ maxHeight: 540 }).scrollBar(BarState.Auto);
   }
 }
 

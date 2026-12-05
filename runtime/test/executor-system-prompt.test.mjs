@@ -28,6 +28,9 @@ test('executor prompts share evidence-driven rules and keep access modes apart',
     assert.match(text, /direct matching CSS rules/);
     assert.match(text, /groups two counterparts together/);
     assert.match(text, /getComputedStyle/);
+    assert.match(text, /pure writing or drafting requests/);
+    assert.match(text, /omit raw file telemetry/);
+    assert.match(text, /focused search before drafting/);
     assert.doesNotMatch(text, /You are Codex|Claude Code|DeepSeek Harness|pi, a coding agent/iu);
   }
   assert.match(WORKSPACE_SYSTEM_INSTRUCTION, /workspace-relative paths/);

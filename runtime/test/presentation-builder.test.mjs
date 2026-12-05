@@ -24,6 +24,7 @@ import {
   parseVersionedPresentationPath,
   registerPresentationTools
 } from '../src/presentation-tools.mjs';
+import { computeFlowchartLayout } from '../src/presentation-diagrams.mjs';
 import { TOOL_ERROR_CODES, createToolRegistry } from '../src/tool-registry.mjs';
 import { CAPABILITIES, RuntimeSafetyMonitor } from '../src/runtime-safety-monitor.mjs';
 import { needsProjectTool } from '../src/desktop-workspace.mjs';
@@ -3013,4 +3014,76 @@ test('bold-lead-in bullets emit valid single-pPr OOXML with bullet markers, VI r
     ]
   });
   assert.ok(brokenPromiseAudit.warnings.some((w) => w.code === 'PROMISE_DELIVERY_GAP'), JSON.stringify(brokenPromiseAudit.warnings));
+});
+
+
+test('computeFlowchartLayout keeps back-edges clear of sibling nodes and disjoint from bottom skip-rank channels', () => {
+  const slide = {
+    layout: 'flowchart',
+    direction: 'LR',
+    nodes: [
+      { id: 'submit', label: '结论提交', kind: 'start' },
+      { id: 'wrote', label: '本 run 新写入', kind: 'decision' },
+      { id: 'sem', label: '语义判失败', kind: 'decision' },
+      { id: 'digest', label: '摘要比对', kind: 'process' },
+      { id: 'undelivered', label: '判为未交付', kind: 'process' },
+      { id: 'uncertain', label: '降为不确定', kind: 'process' },
+      { id: 'pass', label: '核验通过', kind: 'end' }
+    ],
+    edges: [
+      { from: 'submit', to: 'wrote' },
+      { from: 'submit', to: 'sem' },
+      { from: 'wrote', to: 'digest', label: '是', condition: 'yes' },
+      { from: 'wrote', to: 'undelivered', label: '否', condition: 'no' },
+      { from: 'sem', to: 'uncertain', label: '无具体因', condition: 'no' },
+      { from: 'sem', to: 'pass', label: '有硬失败', condition: 'yes' },
+      { from: 'digest', to: 'pass', label: '一致', condition: 'yes' },
+      { from: 'undelivered', to: 'submit', label: '补齐', condition: 'loop' }
+    ],
+    callout: '防自锁验证'
+  };
+  const layout = computeFlowchartLayout(slide, 1.35, 5.2);
+  const uncertain = layout.placedNodes.find((n) => n.id === 'uncertain');
+  const backEdge = layout.routedEdges.find((e) => e.from === 'undelivered' && e.to === 'submit');
+  const skipEdge = layout.routedEdges.find((e) => e.from === 'sem' && e.to === 'pass');
+  assert.ok(uncertain && backEdge && skipEdge);
+
+  // Back-edge from middle node ("undelivered") must detour around sibling ("uncertain"), never slicing vertically through its interior.
+  for (let i = 0; i < backEdge.points.length - 1; i += 1) {
+    const a = backEdge.points[i];
+    const b = backEdge.points[i + 1];
+    if (Math.abs(a.x - b.x) < 0.01) {
+      const yMin = Math.min(a.y, b.y);
+      const yMax = Math.max(a.y, b.y);
+      const slicesInterior = a.x > uncertain.x + 0.04 && a.x < uncertain.x + uncertain.w - 0.04
+        && yMin < uncertain.y + uncertain.h - 0.04 && yMax > uncertain.y + 0.04;
+      assert.equal(slicesInterior, false, `back-edge vertical segment at x=${a.x} slices through uncertain box [${uncertain.x}, ${uncertain.x + uncertain.w}]`);
+    }
+  }
+
+  // Bottom skip-rank channel and back-edge channel must be vertically separated so tracks and labels never stack.
+  const backTrackY = backEdge.labelPos.y;
+  const skipTrackY = skipEdge.labelPos.y;
+  assert.ok(Math.abs(backTrackY - skipTrackY) >= 0.20, `expected disjoint tracks, got back=${backTrackY}, skip=${skipTrackY}`);
+});
+
+test('auditDeckSpec flags literal ** markdown markers in plain-text title and agenda fields', () => {
+  const audit = auditDeckSpec({
+    title: 'Demo',
+    slides: [
+      { layout: 'cover', title: 'Cover', subtitle: 'Sub' },
+      {
+        layout: 'agenda',
+        title: '目录',
+        items: [
+          { number: '01', title: '**架构机制**：五层单向依赖' },
+          { number: '02', title: '决策边界' }
+        ]
+      }
+    ]
+  });
+  assert.ok(
+    audit.warnings.some((w) => w.code === 'RAW_MARKDOWN_IN_PLAIN_TEXT' && w.slide === 2),
+    `expected RAW_MARKDOWN_IN_PLAIN_TEXT warning, got: ${JSON.stringify(audit.warnings)}`
+  );
 });

@@ -176,6 +176,10 @@ test('WorkbenchStore persists all Windows-aligned settings and isolates fallback
     await store.save({
       current: { threadId: 't1', title: '测试', messages: [], draft: '', projectId: '__projectless__', composerModel: 'gpt-4.1' },
       tasks: [],
+      projects: [
+        { id: 'default', name: '本机工作区' },
+        { id: 'p-100', name: '示例目录项目', sourcePath: '/storage/Users/currentUser/Documents/demo-repo' }
+      ],
       instructions: '始终用中文回复',
       memories: [],
       baseUrl: 'https://api.example.com/v1/chat/completions',
@@ -203,6 +207,8 @@ test('WorkbenchStore persists all Windows-aligned settings and isolates fallback
     assert.equal(reloaded.jevFallbackModel, 'gemini-decision-1');
     assert.equal(reloaded.current.projectId, '__projectless__');
     assert.equal(reloaded.current.composerModel, 'gpt-4.1');
+    assert.equal(reloaded.projects.length, 2);
+    assert.equal(reloaded.projects[1].sourcePath, '/storage/Users/currentUser/Documents/demo-repo');
     assert.equal(reloaded.archivedProjects.length, 1);
 
     await mkdir(join(filesDir, 'chat-images'));
@@ -215,5 +221,30 @@ test('WorkbenchStore persists all Windows-aligned settings and isolates fallback
     assert.equal(cleaned.freedBytes, 10);
   } finally {
     await rm(filesDir, { recursive: true, force: true });
+  }
+});
+
+test('LocalWorkspace.importFolder imports UTF-8 text tree and skips ignored directories', async () => {
+  const { LocalWorkspace } = loadArkTS('services/LocalWorkspace');
+  const filesDir = await mkdtemp(join(tmpdir(), 'dda-import-ws-'));
+  const srcDir = await mkdtemp(join(tmpdir(), 'dda-import-src-'));
+  try {
+    await mkdir(join(srcDir, 'src'));
+    await mkdir(join(srcDir, '.git'));
+    await mkdir(join(srcDir, 'node_modules'));
+    await writeFile(join(srcDir, 'README.md'), '# Demo Project\n');
+    await writeFile(join(srcDir, 'src', 'app.ts'), 'export const ok = true;\n');
+    await writeFile(join(srcDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    await writeFile(join(srcDir, 'node_modules', 'pkg.js'), 'module.exports = 1;\n');
+    const workspace = new LocalWorkspace({ filesDir }, 'p-200');
+    await workspace.initialize();
+    const res = await workspace.importFolder(srcDir);
+    assert.equal(res.imported, 2);
+    assert.ok(res.skipped >= 2);
+    assert.equal(await workspace.read('/README.md'), '# Demo Project\n');
+    assert.equal(await workspace.read('/src/app.ts'), 'export const ok = true;\n');
+  } finally {
+    await rm(filesDir, { recursive: true, force: true });
+    await rm(srcDir, { recursive: true, force: true });
   }
 });

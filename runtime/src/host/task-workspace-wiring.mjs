@@ -32,6 +32,7 @@ import { createPlaywrightWorkerHost, registerPlaywrightTools } from '../playwrig
 import { createSubagentCoordinator, registerSubagentTools, selectSubagentModelEntry, subagentsPlugin } from '../subagent-runtime.mjs';
 import { requestsRepair } from '../task-safety-precheck.mjs';
 import { isGitCommitOrPushRequest } from '../git-commit-scope.mjs';
+import { classifyReadOnlyGitCommand } from '../decision/workspace-context.mjs';
 import {
   acceptedChoice,
   choiceRequest,
@@ -537,11 +538,18 @@ export async function wireTaskWorkspaceAndPlugins({
         const context = approvalContexts.get(contextKey);
         if (!context?.leaseRecordId) return;
         const ok = event.result?.ok === true;
+        const readOnlyAction = event.capability === 'shell.execute'
+          && Boolean(classifyReadOnlyGitCommand(event.request));
         const executedAudit = await appendGitAuditCheckpoint(ok ? 'ACTION_EXECUTED' : 'ACTION_FAILED', {
           operationId: context.intent.operationId,
           intentId: context.intent.recordId,
           leaseId: context.leaseRecordId
-        }, { capability: event.capability, ok, scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest });
+        }, {
+          capability: event.capability,
+          ok,
+          scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest,
+          ...(readOnlyAction ? { readOnly: true } : {})
+        });
         const postObservation = executedAudit.checkpoint?.observation ?? executedAudit.event?.payload?.observation;
         const postExecutionCompletedAtMs = Date.now();
         let observed = compareGitObservations(

@@ -528,13 +528,14 @@ export function registerDramaTools(registry, {
           ok: true,
           action: 'build_drama',
           path: authorization.path.path,
+          absolutePath: authorization.path.absolutePath,
           ...(resolvedTarget.versioned ? {
             versioned: true,
             version: resolvedTarget.version,
             versionedFrom: resolvedTarget.requestedPath
           } : {}),
-          ...(writtenHtmlPath ? { htmlPath: writtenHtmlPath, htmlContentDigest: writtenHtmlDigest } : {}),
-          ...(writtenSrtPath ? { srtPath: writtenSrtPath, srtContentDigest: writtenSrtDigest } : {}),
+          ...(writtenHtmlPath ? { htmlPath: writtenHtmlPath, htmlAbsolutePath: htmlTarget.absolutePath, htmlContentDigest: writtenHtmlDigest } : {}),
+          ...(writtenSrtPath ? { srtPath: writtenSrtPath, srtAbsolutePath: srtTarget.absolutePath, srtContentDigest: writtenSrtDigest } : {}),
           format: ext.slice(1),
           bytesWritten: primaryBuffer.byteLength,
           contentDigest: sha256(primaryBuffer),

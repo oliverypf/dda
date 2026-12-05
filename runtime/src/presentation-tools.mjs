@@ -1122,6 +1122,7 @@ export function registerPresentationTools(registry, {
           ok: true,
           action: 'build_presentation',
           path: authorization.path.path,
+          absolutePath: authorization.path.absolutePath,
           ...(resolvedTarget.versioned ? {
             versioned: true,
             version: resolvedTarget.version,
@@ -1145,7 +1146,7 @@ export function registerPresentationTools(registry, {
             outOfBounds: visualCheck.outOfBounds,
             ...(visualCheck.note ? { note: visualCheck.note } : {})
           },
-          ...(writtenPreviewPath ? { previewHtmlPath: writtenPreviewPath, previewHtmlContentDigest: writtenPreviewDigest } : {}),
+          ...(writtenPreviewPath ? { previewHtmlPath: writtenPreviewPath, previewHtmlAbsolutePath: previewTarget.absolutePath, previewHtmlContentDigest: writtenPreviewDigest } : {}),
           lease: authorization.lease?.id ?? null,
           state: 'OBSERVED'
         };

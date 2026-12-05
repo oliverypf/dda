@@ -899,9 +899,13 @@ export function computeFlowchartLayout(slide, topY, contentH) {
     groups[ranks.get(node.id)].push(node);
   });
 
-  // Reserve a bottom/side channel if there are loop-back edges
+  // Reserve a bottom/side channel if there are loop-back edges (expand slightly for multiple loops)
   const hasBackEdges = backEdgeSet.size > 0;
-  const loopChannelReserve = hasBackEdges ? (direction === 'LR' ? 0.56 : 0.72) : 0;
+  const loopChannelReserve = hasBackEdges
+    ? (direction === 'LR'
+      ? Math.min(1.04, 0.56 + Math.max(0, backEdgeSet.size - 1) * 0.24)
+      : Math.min(1.24, 0.72 + Math.max(0, backEdgeSet.size - 1) * 0.26))
+    : 0;
   const laneHeaderW = lanes && direction === 'LR' ? 1.25 : 0;
   const laneHeaderH = lanes && direction === 'TB' ? 0.42 : 0;
 
@@ -1075,6 +1079,37 @@ export function computeFlowchartLayout(slide, topY, contentH) {
     });
   }
 
+  const lrRankCount = maxRank + 1;
+  const lrGapX = lrRankCount >= 6 ? 0.34 : 0.48;
+  const tbGapY = lrRankCount >= 5 ? 0.30 : 0.42;
+  const bottomSkipCount = skipBuckets.bottom.length;
+  const rightSkipCount = skipBuckets.right.length;
+
+  const hasNodeBlockingVertical = (node, towardBottom) => placedNodes.some((other) => (
+    other.id !== node.id
+    && other.x - 0.04 <= node.cx && other.x + other.w + 0.04 >= node.cx
+    && (towardBottom ? other.y >= node.y + node.h - 0.05 : other.y + other.h <= node.y + 0.05)
+  ));
+  const hasNodeBlockingHorizontal = (node, towardRight) => placedNodes.some((other) => (
+    other.id !== node.id
+    && other.y - 0.04 <= node.cy && other.y + other.h + 0.04 >= node.cy
+    && (towardRight ? other.x >= node.x + node.w - 0.05 : other.x + other.w <= node.x + 0.05)
+  ));
+  const lrSideGutterX = (node, preferRight) => {
+    const offset = Math.min(0.22, lrGapX * 0.42);
+    if (preferRight) {
+      return Math.min(areaX + areaW - 0.08, node.x + node.w + offset);
+    }
+    return Math.max(usableX - 0.14, node.x - offset);
+  };
+  const tbSideGutterY = (node, preferBottom) => {
+    const offset = Math.min(0.20, tbGapY * 0.42);
+    if (preferBottom) {
+      return Math.min(areaY + areaH - 0.08, node.y + node.h + offset);
+    }
+    return Math.max(usableY - 0.12, node.y - offset);
+  };
+
   edges.forEach((edge, idx) => {
     const src = placedMap.get(edge.from);
     const dst = placedMap.get(edge.to);
@@ -1087,23 +1122,67 @@ export function computeFlowchartLayout(slide, topY, contentH) {
     if (isBack) {
       loopIdx += 1;
       if (direction === 'LR') {
-        const channelY = usableY + usableH + 0.16 + (loopIdx - 1) * 0.24;
-        points = [
-          { x: src.cx, y: src.y + src.h },
-          { x: src.cx, y: channelY },
-          { x: dst.cx, y: channelY },
-          { x: dst.cx, y: dst.y + dst.h }
-        ];
-        labelPos = { x: (src.cx + dst.cx) / 2, y: channelY };
+        const baseLoopY = bottomSkipCount > 0
+          ? allMaxY + 0.22 + bottomSkipCount * 0.28
+          : Math.max(usableY + usableH + 0.16, allMaxY + 0.22);
+        const channelY = Math.min(areaY + areaH + 0.06, baseLoopY + (loopIdx - 1) * 0.26);
+        const srcBlocked = hasNodeBlockingVertical(src, true);
+        const dstBlocked = hasNodeBlockingVertical(dst, true);
+        const srcGoRight = dst.cx > src.cx;
+        const dstEnterFromRight = src.cx > dst.cx;
+        const startPts = srcBlocked
+          ? [
+              { x: srcGoRight ? src.x + src.w : src.x, y: src.cy },
+              { x: lrSideGutterX(src, srcGoRight), y: src.cy },
+              { x: lrSideGutterX(src, srcGoRight), y: channelY }
+            ]
+          : [
+              { x: src.cx, y: src.y + src.h },
+              { x: src.cx, y: channelY }
+            ];
+        const endPts = dstBlocked
+          ? [
+              { x: lrSideGutterX(dst, dstEnterFromRight), y: channelY },
+              { x: lrSideGutterX(dst, dstEnterFromRight), y: dst.cy },
+              { x: dstEnterFromRight ? dst.x + dst.w : dst.x, y: dst.cy }
+            ]
+          : [
+              { x: dst.cx, y: channelY },
+              { x: dst.cx, y: dst.y + dst.h }
+            ];
+        points = [...startPts, ...endPts];
+        const spanLeft = startPts[startPts.length - 1].x;
+        const spanRight = endPts[0].x;
+        labelPos = { x: (spanLeft + spanRight) / 2, y: channelY };
       } else {
-        const channelX = usableX + usableW + 0.22 + (loopIdx - 1) * 0.26;
-        points = [
-          { x: src.x + src.w, y: src.cy },
-          { x: channelX, y: src.cy },
-          { x: channelX, y: dst.cy },
-          { x: dst.x + dst.w, y: dst.cy }
-        ];
-        labelPos = { x: channelX, y: (src.cy + dst.cy) / 2 };
+        const baseLoopX = rightSkipCount > 0
+          ? allMaxX + 0.26 + rightSkipCount * 0.28
+          : Math.max(usableX + usableW + 0.22, allMaxX + 0.26);
+        const channelX = Math.min(areaX + areaW + 0.08, baseLoopX + (loopIdx - 1) * 0.26);
+        const srcBlocked = hasNodeBlockingHorizontal(src, true);
+        const dstBlocked = hasNodeBlockingHorizontal(dst, true);
+        const startPts = srcBlocked
+          ? [
+              { x: src.cx, y: src.y + src.h },
+              { x: src.cx, y: tbSideGutterY(src, true) },
+              { x: channelX, y: tbSideGutterY(src, true) }
+            ]
+          : [
+              { x: src.x + src.w, y: src.cy },
+              { x: channelX, y: src.cy }
+            ];
+        const endPts = dstBlocked
+          ? [
+              { x: channelX, y: tbSideGutterY(dst, false) },
+              { x: dst.cx, y: tbSideGutterY(dst, false) },
+              { x: dst.cx, y: dst.y }
+            ]
+          : [
+              { x: channelX, y: dst.cy },
+              { x: dst.x + dst.w, y: dst.cy }
+            ];
+        points = [...startPts, ...endPts];
+        labelPos = { x: channelX, y: (startPts[startPts.length - 1].y + endPts[0].y) / 2 };
       }
     } else if (direction === 'LR') {
       if (src.rank === dst.rank) {
@@ -1118,18 +1197,35 @@ export function computeFlowchartLayout(slide, topY, contentH) {
         const slot = skipChannelByEdgeIdx.get(idx) ?? 0;
         const gutterY = useTop
           ? Math.max(areaY + 0.10, allMinY - 0.24 - slot * 0.26)
-          : Math.min(areaY + areaH - 0.10, allMaxY + 0.24 + slot * 0.26);
+          : Math.min(areaY + areaH - 0.14 - (hasBackEdges ? 0.26 : 0), allMaxY + 0.20 + slot * 0.26);
         const exitY = useTop ? src.y : src.y + src.h;
         const enterY = useTop ? dst.y : dst.y + dst.h;
         const portFrac = skipPortOffsetByEdgeIdx.get(idx);
         const enterX = portFrac !== undefined ? dst.x + dst.w * portFrac : dst.cx;
-        points = [
-          { x: src.cx, y: exitY },
-          { x: src.cx, y: gutterY },
-          { x: enterX, y: gutterY },
-          { x: enterX, y: enterY }
-        ];
-        labelPos = { x: (src.cx + enterX) / 2, y: gutterY };
+        const srcBlocked = hasNodeBlockingVertical(src, !useTop);
+        const dstBlocked = hasNodeBlockingVertical(dst, !useTop);
+        const startPts = srcBlocked
+          ? [
+              { x: src.x + src.w, y: src.cy },
+              { x: lrSideGutterX(src, true), y: src.cy },
+              { x: lrSideGutterX(src, true), y: gutterY }
+            ]
+          : [
+              { x: src.cx, y: exitY },
+              { x: src.cx, y: gutterY }
+            ];
+        const endPts = dstBlocked
+          ? [
+              { x: lrSideGutterX(dst, false), y: gutterY },
+              { x: lrSideGutterX(dst, false), y: dst.cy },
+              { x: dst.x, y: dst.cy }
+            ]
+          : [
+              { x: enterX, y: gutterY },
+              { x: enterX, y: enterY }
+            ];
+        points = [...startPts, ...endPts];
+        labelPos = { x: (startPts[startPts.length - 1].x + endPts[0].x) / 2, y: gutterY };
       } else {
         const x1 = src.x + src.w;
         const y1 = src.cy;
@@ -1237,12 +1333,14 @@ export function computeFlowchartLayout(slide, topY, contentH) {
       const topClearY = src && dst ? Math.min(src.y, dst.y) - 0.18 : ly - 0.36;
       const botClearY = src && dst ? Math.max(src.y + src.h, dst.y + dst.h) + 0.18 : ly + 0.36;
       const candidates = [
+        { x: lx + pillW * 0.72, y: ly },
+        { x: lx - pillW * 0.72, y: ly },
+        { x: lx + pillW * 1.45, y: ly },
+        { x: lx - pillW * 1.45, y: ly },
         { x: lx, y: topClearY },
         { x: lx, y: botClearY },
         { x: lx, y: topClearY - 0.26 },
         { x: lx, y: botClearY + 0.26 },
-        { x: lx + pillW * 0.65, y: ly },
-        { x: lx - pillW * 0.65, y: ly },
         { x: lx + pillW * 0.65, y: topClearY },
         { x: lx - pillW * 0.65, y: topClearY }
       ];

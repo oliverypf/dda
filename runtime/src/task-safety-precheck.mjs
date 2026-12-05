@@ -1,6 +1,16 @@
 import { EXECUTION_MODES } from './runtime-safety-monitor.mjs';
 
-export const TASK_CLASSES = Object.freeze(['inspect', 'modify', 'test', 'query', 'unknown']);
+export const TASK_CLASSES = Object.freeze([
+  'inspect',
+  'modify',
+  'test',
+  'query',
+  'git_delivery',
+  'desktop_build',
+  'build',
+  'deliverable',
+  'unknown'
+]);
 
 export const requestsRepair = (prompt) => {
   const clauses = String(prompt ?? '').toLowerCase().replaceAll('\u2019', "'").split(/[，,。.;；!！?？:\n]+/u);

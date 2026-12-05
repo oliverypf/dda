@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 
 const DEFAULT_TIMEOUT_MS = 8000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
-const MAX_FORMATTED_CHARS = 2400;
+const MAX_FORMATTED_CHARS = 3200;
 
 const GIT_COMMIT_PUSH_RE = /(?:\bgit\s+(?:add|stage|commit|push)\b|\b(?:commit|stage)\s+(?:and\s+)?push\b|\bcommit\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|files|work)\b|\bpush\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|commits?|branch)\b|(?:提交|暂存|推送).{0,12}(?:代码|改动|变更|修改|文件|仓库|分支|git)|(?:提交并推送|推送代码|提交代码))/iu;
 const GIT_PUSH_NEGATED_RE = /(?:(?:不|不要|别|暂不|无需|不用)\s*(?:推|推送)|\b(?:do\s+not|don't|without)\s+push(?:ing)?\b)/iu;
@@ -498,6 +498,12 @@ export const formatGitCommitScopeSummary = (summary) => {
   if (samples.unstagedDeleted.length) {
     optionalLines.push(`- Unstaged deleted (D) samples: ${samples.unstagedDeleted.join(', ')}`);
   }
+  if (typeof summary.diffStat === 'string' && summary.diffStat.trim()) {
+    optionalLines.push(`- Tracked diff stat (host-observed):\n${summary.diffStat.trim()}`);
+  }
+  if (Array.isArray(summary.recentCommits) && summary.recentCommits.length > 0) {
+    optionalLines.push(`- Recent commits (style reference): ${summary.recentCommits.join(' | ')}`);
+  }
   const convergenceSuffix = ' Complete this snapshot in one commit/push cycle and stop immediately once done—do not chase concurrent edits that appear afterward, and do not run unrequested tests or edit files.';
   let footerLine = '';
   if (!summary.hasCommittableCandidate && counts.conflicted === 0) {
@@ -537,57 +543,93 @@ export const formatGitCommitScopeSummary = (summary) => {
   return result.join('\n').slice(0, MAX_FORMATTED_CHARS);
 };
 
-export const collectGitCommitScopeContext = (
+const runReadOnlyGitText = (workspaceRoot, args, { timeoutMs = DEFAULT_TIMEOUT_MS, maxBytes = 64 * 1024 } = {}) => new Promise((resolveText) => {
+  const command = process.platform === 'win32' ? 'git.exe' : 'git';
+  let child;
+  try {
+    child = spawn(command, ['--no-optional-locks', ...args], {
+      cwd: workspaceRoot,
+      env: safeGitEnv(),
+      shell: false,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+  } catch {
+    resolveText('');
+    return;
+  }
+  let settled = false;
+  let bytes = 0;
+  const chunks = [];
+  const finish = (text = '') => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    resolveText(text);
+  };
+  const timer = setTimeout(() => {
+    try { child.kill(); } catch { /* ignore */ }
+    finish('');
+  }, timeoutMs);
+  timer.unref?.();
+  child.stdout.on('data', (chunk) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buf.byteLength;
+    if (bytes <= maxBytes) chunks.push(buf);
+    else try { child.kill(); } catch { /* ignore */ }
+  });
+  child.once('error', () => finish(''));
+  child.once('close', (code) => {
+    if (code !== 0 || bytes > maxBytes) {
+      finish('');
+      return;
+    }
+    finish(Buffer.concat(chunks).toString('utf8'));
+  });
+});
+
+const compactDiffStat = (raw, maxLines = 18) => {
+  const lines = String(raw ?? '').split(/\r?\n/u).map((line) => line.trimEnd()).filter(Boolean);
+  if (lines.length <= maxLines) return lines.join('\n');
+  const summaryLine = lines.at(-1);
+  return [...lines.slice(0, maxLines - 2), `  ... (${lines.length - maxLines + 1} more files)`, summaryLine].join('\n');
+};
+
+const compactRecentCommits = (raw, maxItems = 5) => String(raw ?? '')
+  .split(/\r?\n/u)
+  .map((line) => line.trim())
+  .filter(Boolean)
+  .slice(0, maxItems)
+  .map((line) => (line.length > 96 ? `${line.slice(0, 95)}…` : line));
+
+export const collectGitCommitScopeContext = async (
   workspaceRoot,
   { timeoutMs = DEFAULT_TIMEOUT_MS, prompt, sessionWrittenPaths } = {}
 ) => {
-  if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim()) return Promise.resolve('');
-  return new Promise((resolveResult) => {
-    const command = process.platform === 'win32' ? 'git.exe' : 'git';
-    let child;
-    try {
-      child = spawn(command, ['--no-optional-locks', 'status', '--porcelain=v1', '-b', '--untracked-files=normal'], {
-        cwd: workspaceRoot,
-        env: safeGitEnv(),
-        shell: false,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'ignore']
-      });
-    } catch {
-      resolveResult('');
-      return;
-    }
-    let settled = false;
-    let bytes = 0;
-    const chunks = [];
-    const finish = (text = '') => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolveResult(text);
-    };
-    const timer = setTimeout(() => {
-      try { child.kill(); } catch { /* ignore */ }
-      finish('');
-    }, timeoutMs);
-    timer.unref?.();
-    child.stdout.on('data', (chunk) => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      bytes += buf.byteLength;
-      if (bytes <= MAX_OUTPUT_BYTES) chunks.push(buf);
-      else try { child.kill(); } catch { /* ignore */ }
-    });
-    child.once('error', () => finish(''));
-    child.once('close', (code) => {
-      if (code !== 0 || bytes > MAX_OUTPUT_BYTES) {
-        finish('');
-        return;
-      }
-      const summary = summarizeGitPorcelainStatus(Buffer.concat(chunks).toString('utf8'), {
-        prompt,
-        sessionWrittenPaths
-      });
-      finish(formatGitCommitScopeSummary(summary));
-    });
+  if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim()) return '';
+  const statusOutput = await runReadOnlyGitText(
+    workspaceRoot,
+    ['status', '--porcelain=v1', '-b', '--untracked-files=normal'],
+    { timeoutMs, maxBytes: MAX_OUTPUT_BYTES }
+  );
+  if (!statusOutput) return '';
+  const summary = summarizeGitPorcelainStatus(statusOutput, {
+    prompt,
+    sessionWrittenPaths
   });
+  if (!summary || summary.totalChanged === 0) return '';
+  if (summary.hasCommittableCandidate) {
+    const extraTimeout = Math.min(timeoutMs, 4000);
+    const [diffStatRaw, recentLogRaw] = await Promise.all([
+      summary.trackedChanged > 0
+        ? runReadOnlyGitText(workspaceRoot, ['diff', '--stat', 'HEAD'], { timeoutMs: extraTimeout })
+        : Promise.resolve(''),
+      runReadOnlyGitText(workspaceRoot, ['log', '--oneline', '-n', '5'], { timeoutMs: extraTimeout })
+    ]);
+    const diffStat = compactDiffStat(diffStatRaw);
+    const recentCommits = compactRecentCommits(recentLogRaw);
+    if (diffStat) summary.diffStat = diffStat;
+    if (recentCommits.length > 0) summary.recentCommits = recentCommits;
+  }
+  return formatGitCommitScopeSummary(summary);
 };

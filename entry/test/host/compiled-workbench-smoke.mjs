@@ -110,8 +110,33 @@ try {
   await page.displayTask(original);
   assert.equal(page.messages.at(-1).text, 'Final answer');
   assert.equal(page.checkpointState, undefined);
+  assert(source.includes('enterKeyType(EnterKeyType.Send)') && source.includes('submitComposer'),
+    'Composer TextArea must configure EnterKeyType.Send and onSubmit -> submitComposer');
+  let keptEditable = 0;
+  const submitEvent = { keepEditableState() { keptEditable++; } };
+  page.composer = '   ';
+  page.draftImages = [];
+  page.isBusy = false;
+  let enterSent = [];
+  page.session = { currentThread: () => 'thread', selectThread() {}, async sendPrompt(prompt) { enterSent.push(prompt); } };
+  page.localTransport = { configure() {}, async latestCheckpoint() { return undefined; },
+    prepareTurn() { return 'enter-run'; } };
+  page.submitComposer(submitEvent);
+  assert.equal(keptEditable, 1);
+  assert.deepEqual(enterSent, []);
+  page.composer = 'hello enter';
+  page.submitComposer(submitEvent);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(enterSent, ['hello enter']);
+  page.isBusy = true;
+  page.preparingTurn = false;
+  page.composer = 'queued by enter';
+  page.submitComposer(submitEvent);
+  assert.equal(keptEditable, 2);
+  assert.equal(page.composer, '');
+  assert.equal(page.queued.at(-1), 'queued by enter');
   assert(!JSON.stringify(snapshots).includes('real local file'));
-  console.log('Compiled page callbacks passed: manual command, durable submission, gated recovery, role activity and final-answer reconciliation.');
+  console.log('Compiled page callbacks passed: manual command, durable submission, gated recovery, role activity, enter-to-send and final-answer reconciliation.');
 } finally {
   clearTimeout(page.saveTimer);
   await rm(filesDir, { recursive: true, force: true });

@@ -39,6 +39,9 @@ test('requestedDeliverables and isFreshCreationPrompt recognize open-ended deliv
     '介绍一下dda的架构',
     '总结一下 runtime/src/verdict-policy.mjs',
     '写一首关于春天的诗',
+    '写一篇范文参考一下',
+    '写一篇红色革命主题征文作文',
+    'Write a sample essay about Dongguan',
     '修复 desktop/src/main.ts 的滚动 bug',
     '提交并推送代码',
     'Explain how to make a short drama video.'

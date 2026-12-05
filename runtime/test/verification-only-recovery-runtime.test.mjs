@@ -78,7 +78,7 @@ for (const legacyPlan of [false, true]) {
       }
       const scan = JSON.stringify(body.input).includes('Current validated plan step: scan-local-docs.');
       const outputs = body.input.filter(item => item.type === 'function_call_output');
-      executorTurns.push({ scan, tools: (body.tools ?? []).map(tool => decodeToolName(tool.name)), output: outputs.at(-1)?.output });
+      executorTurns.push({ scan, tools: (body.tools ?? []).map(tool => decodeToolName(tool.name)), toolChoice: body.tool_choice, output: outputs.at(-1)?.output });
       if (outputs.length) {
         sendText(scan ? '本地 README 未记录 GLM 5.3 性能。' : partialAnswer);
         return;
@@ -124,7 +124,7 @@ for (const legacyPlan of [false, true]) {
     const lookupTurns = executorTurns.filter(turn => !turn.scan);
     assert.equal(lookupTurns.length, 2, JSON.stringify(executorTurns));
     if (legacyPlan) {
-      assert.equal(lookupTurns.at(-1).tools.length, 0, 'the legacy read step concludes on its existing evidence');
+      assert.equal(lookupTurns.at(-1).toolChoice, 'none', 'the legacy read step concludes on its existing evidence');
     } else {
       assert.ok(lookupTurns.at(-1).tools.includes('web.search') && lookupTurns.at(-1).tools.includes('web.fetch'),
         'the query executor can switch sources after the first request is denied');

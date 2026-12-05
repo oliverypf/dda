@@ -6,6 +6,7 @@ import { CAPABILITIES, parseCommand } from '../runtime-safety-monitor.mjs';
 import { currentAccessMode } from '../filesystem-access.mjs';
 import { sha256Digest } from '../trajectory-store.mjs';
 import { APPROVAL_ERROR_CODES, APPROVAL_OUTCOMES, resolveApprovalOutcome, assessRequestRisk, classifySessionCommand, COMMAND_OUTSIDE_SESSION_LEASE } from '../controlled-tools.mjs';
+import { classifyReadOnlyGitCommand } from '../decision/workspace-context.mjs';
 
 
 const requireDirectory = async (path) => {
@@ -690,11 +691,16 @@ export const createApprovalSession = (deps) => {
         snapshotDigest: activeSnapshot,
         policyVersion: 'runtime-safety-1'
       });
+      const readOnlyAction = capability === CAPABILITIES.SHELL && Boolean(classifyReadOnlyGitCommand(request));
       await effectiveAppendGitAuditCheckpoint('ACTION_REQUESTED', {
         operationId: intentRecord.operationId,
         intentId: intentRecord.recordId,
         approvalId: approvalRecord.recordId
-      }, { capability, scopeSnapshotDigest: scopeSnapshot.snapshotDigest });
+      }, {
+        capability,
+        scopeSnapshotDigest: scopeSnapshot.snapshotDigest,
+        ...(readOnlyAction ? { readOnly: true } : {})
+      });
       if (await checkpoint('audit')) return false;
       await deps.appendActionEvent('ActionRequested', {
         operationId: intentRecord.operationId,

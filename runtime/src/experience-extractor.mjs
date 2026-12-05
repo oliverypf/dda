@@ -65,11 +65,18 @@ const cleanTitle = (title, taskClass) => {
   return map[String(taskClass ?? '').toLowerCase()] ?? '';
 };
 
+const NON_PROJECT_WRITING_FILE_RE = /(?:^|\/)[^/]*(?:范文|作文|征文|读后感|观后感|演讲稿|发言稿|周记|日记|散文|essay|composition|speech)[^/]*\.(?:md|txt)$/iu;
+const NON_PROJECT_WRITING_TITLE_RE = /(?:作文比赛|征文比赛|征文|范文|读后感|观后感|演讲稿|发言稿|写一篇(?:作文|范文|散文|文章)|essay\s+contest|sample\s+essay)/iu;
+
 const isScratchFile = (filePath) => {
   const normalized = clean(filePath, 200).replaceAll('\\', '/');
   if (!normalized || FIXTURE_PATH_RE.test(normalized)) return true;
+  if (NON_PROJECT_WRITING_FILE_RE.test(normalized)) return true;
   return /(?:^|\/)(?:\.codex-tmp|node_modules|target|dist|\.git)(?:\/|$)|\.tmp\./iu.test(normalized);
 };
+
+const isOnlyStandaloneDocs = (filePaths) => filePaths.length > 0
+  && filePaths.every((p) => !p.includes('/') && /\.(?:md|txt)$/iu.test(p));
 
 const makeCandidate = ({ runId, statement, sourceEventIds, key, confidence = 0.85, kind = 'PROJECT', scope = 'workspace' }) => {
   const text = String(statement ?? '').replace(/[\u0000-\u001f\u007f\r\n]+/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 1200);
@@ -285,7 +292,10 @@ export const extractRunReusableExperience = ({
   }
 
   // 3. Verified modified project files mapped to task goal.
-  if (writtenFiles.size > 0) {
+  // Skip standalone one-off writing/essay drafts so they don't pollute code-workspace skills.
+  const writtenPaths = [...writtenFiles.keys()];
+  const isNonProjectWritingTask = NON_PROJECT_WRITING_TITLE_RE.test(label) && isOnlyStandaloneDocs(writtenPaths);
+  if (writtenFiles.size > 0 && !isNonProjectWritingTask) {
     const entries = [...writtenFiles.entries()].slice(0, 6);
     const fileNames = entries.map(([p]) => `\`${p}\``).join('、');
     const candidate = makeCandidate({

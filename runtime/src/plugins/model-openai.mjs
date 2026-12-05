@@ -702,6 +702,7 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
               input: responseInput(request.messages),
               ...(request.logprobs === true ? { include: ['message.output_text.logprobs'], top_logprobs: 20 } : {}),
               ...(tools === undefined ? {} : { tools }),
+              ...(tools !== undefined && request.toolChoice !== undefined ? { tool_choice: request.toolChoice } : {}),
               stream: true
             };
           })()
@@ -713,6 +714,7 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
                 ? [{ role: 'system', content: request.system }, ...chatMessages(request.messages)]
                 : chatMessages(request.messages),
               ...(tools === undefined ? {} : { tools }),
+              ...(tools !== undefined && request.toolChoice !== undefined ? { tool_choice: request.toolChoice } : {}),
               stream: true
             };
           })();

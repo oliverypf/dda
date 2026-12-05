@@ -501,7 +501,25 @@ export async function runTask() {
     trajectory,
     gitObserverTimeoutMs: Number(arg('--git-observer-timeout-ms', process.env.DDA_GIT_OBSERVER_TIMEOUT_MS ?? '60000')),
     gitObserverUntracked: arg('--git-observer-untracked', process.env.DDA_GIT_OBSERVER_UNTRACKED ?? 'normal'),
-    onInitialObservation: (observation) => { initialGitObservation = observation; }
+    onInitialObservation: (observation) => {
+      initialGitObservation = observation;
+      if (observation?.repositoryRootDigest) {
+        concurrentGitLedger.listOverlapping({
+          repositoryRootDigest: observation.repositoryRootDigest,
+          excludeRunId: runId
+        }).then(({ active }) => {
+          if (Array.isArray(active) && active.length > 0) {
+            const activeRunIds = [...new Set(active.map((entry) => entry.runId))];
+            emitEvent('workspace.concurrent_activity', {
+              taskClass: currentTaskClass,
+              activeRunIds,
+              activeLeaseCount: active.length,
+              message: `同工作区存在 ${activeRunIds.length} 个并发活动任务，可能引发磁盘 I/O 竞争或工作区状态交错。`
+            });
+          }
+        }).catch(() => {});
+      }
+    }
   });
   // Keep explicitly scoped runs self-contained.  Test workers, project
   // sandboxes, and multiple runtime instances commonly provide a unique
@@ -994,8 +1012,18 @@ export async function runTask() {
   };
   const executableBuildRequest = requestedBuildTest.build && requestedBuildTest.artifact
     && /^(?:(?:请|帮我|重新|再)?\s*(?:编译|构建|打包)\s*(?:这个项目的|项目的)?\s*(?:exe|可执行文件)|(?:please\s+)?(?:build|compile)\s+(?:the\s+)?exe)[。.!！\s]*$/iu.test(prompt);
-  const ruleTaskClass = 'unknown';
-  const taskClass = 'unknown';
+  const ruleTaskClass = executableBuildRequest
+    ? 'desktop_build'
+    : isGitCommitOrPushRequest(prompt)
+      ? 'git_delivery'
+      : requestedBuildTest.build
+        ? 'build'
+        : requestedBuildTest.test
+          ? 'test'
+          : requiresDeliverableCreation
+            ? 'deliverable'
+            : 'unknown';
+  const taskClass = ruleTaskClass;
   currentTaskClass = taskClass;
   let executionProfileId = EXECUTION_PROFILE_FULL;
   setDecisionSnapshot('feature', { promptDigest: sha256Digest(prompt), mode, taskClass });

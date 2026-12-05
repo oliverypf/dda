@@ -1555,6 +1555,27 @@ export function auditDeckSpec(rawDeck) {
     if (visualUnits(slide.title) > (slide.layout === 'cover' ? 32 : titleLimit)) {
       addWarning(slide.index, 'TITLE_TOO_LONG', `Slide ${slide.index} title may wrap or feel dense (${slide.title.length} chars).`);
     }
+    const plainTextFields = [
+      ['title', slide.title],
+      ['subtitle', slide.subtitle],
+      ['kicker', slide.kicker],
+      ...(slide.layout === 'agenda' && Array.isArray(slide.items)
+        ? slide.items.map((it, idx) => [`agenda.items[${idx}].title`, it?.title])
+        : []),
+      ...(slide.layout === 'flowchart' && Array.isArray(slide.nodes)
+        ? slide.nodes.map((n, idx) => [`flowchart.nodes[${idx}].label`, n?.label])
+        : []),
+      ...(slide.layout === 'architecture' && Array.isArray(slide.layers)
+        ? slide.layers.flatMap((l, li) => [
+            [`architecture.layers[${li}].title`, l?.title],
+            ...(Array.isArray(l?.nodes) ? l.nodes.map((n, ni) => [`architecture.layers[${li}].nodes[${ni}].label`, n?.label]) : [])
+          ])
+        : [])
+    ];
+    const rawMdHit = plainTextFields.find(([, val]) => typeof val === 'string' && /\*\*[^*\n]+\*\*/u.test(val));
+    if (rawMdHit) {
+      addWarning(slide.index, 'RAW_MARKDOWN_IN_PLAIN_TEXT', `Slide ${slide.index} ${rawMdHit[0]} contains literal "**...**" markdown which is not parsed in plain-text fields; remove the asterisks.`);
+    }
     if (slide.layout !== 'cover' && slide.layout !== 'section' && slide.layout !== 'agenda' && slide.layout !== 'sources') {
       if (slide.layout === streakLayout) {
         streakCount += 1;

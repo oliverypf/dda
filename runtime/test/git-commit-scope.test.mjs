@@ -368,16 +368,18 @@ async function runGitDeliveryFixture(t, { prompt, turns, commandResults = {} }) 
   t.after(() => root.fiber.dispose());
   await root.plugin(toolRegistryPlugin(registry));
   const seenToolCounts = [];
+  const seenToolChoices = [];
   const events = [];
   let req = 0;
   await root.plugin(cordisPlugin(ctx => ctx.provide('modelProvider', {
     provider: 'fixture',
     model: 'fixture',
-    async *stream({ messages, tools }) {
+    async *stream({ messages, tools, toolChoice }) {
       seenToolCounts.push(tools.length);
+      seenToolChoices.push(toolChoice);
       const turn = turns[req++];
       assert.ok(turn, `unexpected model turn #${req}`);
-      const response = typeof turn === 'function' ? turn({ messages, tools, turnIndex: req }) : turn;
+      const response = typeof turn === 'function' ? turn({ messages, tools, toolChoice, turnIndex: req }) : turn;
       if (typeof response === 'string') {
         yield { type: 'text-delta', text: response };
         yield { type: 'finish', reason: { kind: 'stop' } };
@@ -396,22 +398,24 @@ async function runGitDeliveryFixture(t, { prompt, turns, commandResults = {} }) 
     taskClass: 'execution',
     onEvent: (event) => { events.push(event); }
   });
-  return { result, seenToolCounts, events, requests: req };
+  return { result, seenToolCounts, seenToolChoices, events, requests: req };
 }
 
 test('taskRunner converges immediately after git push succeeds for pure commit-and-push requests', async (t) => {
-  const { result, seenToolCounts, events, requests } = await runGitDeliveryFixture(t, {
+  const { result, seenToolCounts, seenToolChoices, events, requests } = await runGitDeliveryFixture(t, {
     prompt: '提交并推送代码',
     turns: [
       ['shell.execute', { command: 'git', args: ['commit', '-m', 'feat: initial'] }],
-      ({ tools }) => {
+      ({ tools, toolChoice }) => {
         // After commit, push is still required so tools must remain enabled.
         assert.ok(tools.length > 0);
+        assert.equal(toolChoice, undefined);
         return ['shell.execute', { command: 'git', args: ['push', 'origin', 'main'] }];
       },
-      ({ messages, tools }) => {
-        // After push succeeds, host disables tools and injects conclusion prompt.
-        assert.equal(tools.length, 0);
+      ({ messages, tools, toolChoice }) => {
+        // After push succeeds, host keeps tools intact (KV cache prefix) and disables calls via toolChoice='none'.
+        assert.ok(tools.length > 0);
+        assert.equal(toolChoice, 'none');
         const recentText = messages.slice(-2).flatMap((m) => m.content.map((p) => p.text ?? '')).join('\n');
         assert.match(recentText, /HOST_TASK_CONCLUSION: The requested git delivery command succeeded/);
         return '已提交并推送完成。';
@@ -419,7 +423,8 @@ test('taskRunner converges immediately after git push succeeds for pure commit-a
     ]
   });
   assert.equal(requests, 3);
-  assert.deepEqual(seenToolCounts, [1, 1, 0]);
+  assert.deepEqual(seenToolCounts, [1, 1, 1]);
+  assert.deepEqual(seenToolChoices, [undefined, undefined, 'none']);
   assert.equal(result.text, '已提交并推送完成。');
   assert.ok(events.some((e) => e.kind === 'harness.git_delivery_converged' && e.action === 'push' && e.round === 2));
 });
@@ -432,9 +437,10 @@ test('taskRunner does not converge prematurely on failed push and converges on c
     },
     turns: [
       ['shell.execute', { command: 'git', args: ['push', 'origin', 'main'] }],
-      ({ tools }) => {
+      ({ tools, toolChoice }) => {
         // Failed push must keep tools enabled so the agent can inspect/handle it.
         assert.ok(tools.length > 0);
+        assert.equal(toolChoice, undefined);
         return '推送被远端拒绝（non-fast-forward）。';
       }
     ]
@@ -445,8 +451,9 @@ test('taskRunner does not converge prematurely on failed push and converges on c
     prompt: '仅提交已暂存的文件',
     turns: [
       ['shell.execute', { command: 'git', args: ['commit', '-m', 'chore: staged only'] }],
-      ({ tools }) => {
-        assert.equal(tools.length, 0);
+      ({ tools, toolChoice }) => {
+        assert.ok(tools.length > 0);
+        assert.equal(toolChoice, 'none');
         return '已完成本地提交（未推送）。';
       }
     ]
@@ -458,8 +465,9 @@ test('taskRunner does not converge prematurely on failed push and converges on c
     prompt: '修复 bug、跑测试，然后提交并推送代码',
     turns: [
       ['shell.execute', { command: 'git', args: ['push', 'origin', 'main'] }],
-      ({ tools }) => {
+      ({ tools, toolChoice }) => {
         assert.ok(tools.length > 0);
+        assert.equal(toolChoice, undefined);
         return '复合任务已完成。';
       }
     ]

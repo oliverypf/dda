@@ -1,12 +1,80 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
-import { realpath, rename, stat } from 'node:fs/promises';
+import { readdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { projectPaths } from './windows-path.mjs';
 import { ensureTauriBuildPrerequisites } from './ensure-build-deps.mjs';
 import { desktopBuildSourceExecutable, stageDesktopBuild } from './stage-desktop-build.mjs';
+
+const DESKTOP_BINARY_INPUT_ENTRIES = [
+  'package.json',
+  'package-lock.json',
+  'index.html',
+  'vite.config.ts',
+  'tsconfig.json',
+  'src',
+  'src-tauri/Cargo.toml',
+  'src-tauri/Cargo.lock',
+  'src-tauri/build.rs',
+  'src-tauri/tauri.conf.json',
+  'src-tauri/src',
+  'src-tauri/capabilities',
+  'src-tauri/icons'
+];
+
+const emitBuildStage = (stage, status, extra = {}) => {
+  console.log(`DDA_BUILD_STAGE ${JSON.stringify({ version: 1, stage, status, ...extra })}`);
+};
+
+const collectInputEntries = async (root, relPath, out) => {
+  const full = join(root, relPath);
+  let info;
+  try {
+    info = await stat(full);
+  } catch {
+    return;
+  }
+  if (info.isDirectory()) {
+    const children = (await readdir(full)).sort();
+    for (const child of children) {
+      await collectInputEntries(root, `${relPath}/${child}`, out);
+    }
+    return;
+  }
+  if (info.isFile()) {
+    out.push(`${relPath}:${info.size}:${Math.trunc(info.mtimeMs)}`);
+  }
+};
+
+export async function computeDesktopBinaryInputFingerprint({ desktopRoot, profile = 'release' } = {}) {
+  const entries = [`profile:${profile}`];
+  for (const rel of DESKTOP_BINARY_INPUT_ENTRIES) {
+    await collectInputEntries(desktopRoot, rel, entries);
+  }
+  return `sha256:${createHash('sha256').update(entries.join('\n')).digest('hex')}`;
+}
+
+const fingerprintMetadataPath = (executablePath) => `${executablePath}.build-fingerprint.json`;
+
+const readFingerprintMetadata = async (executablePath) => {
+  try {
+    const raw = await readFile(fingerprintMetadataPath(executablePath), 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const writeFingerprintMetadata = async (executablePath, metadata) => {
+  try {
+    await writeFile(fingerprintMetadataPath(executablePath), JSON.stringify(metadata, null, 2), 'utf8');
+  } catch {
+    // Non-fatal: incremental cache is best-effort.
+  }
+};
 
 export const fullLocalBuildEnvironment = (environment) => {
   const next = { ...environment };
@@ -86,13 +154,33 @@ async function describeWorkspaceExecutable(path, root) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const buildStartedAt = Date.now();
   const fast = process.argv.includes('--fast');
+  const forceFullBuild = process.argv.includes('--force') || process.env.DDA_FORCE_FULL_BUILD === '1';
   const { desktopRoot, runtimeRoot, workspaceRoot } = projectPaths(import.meta.url);
   const profile = fast ? 'debug' : 'release';
   const cargoTargetDir = process.env.CARGO_TARGET_DIR?.trim() ? resolve(desktopRoot, 'src-tauri', process.env.CARGO_TARGET_DIR.trim()) : undefined;
   const source = desktopBuildSourceExecutable({ desktopRoot, cargoTargetDir, profile });
   const before = process.platform === 'win32' ? await describeWorkspaceExecutable(source, workspaceRoot) : undefined;
-  const stageOnly = process.argv.includes('--stage-only');
+  let stageOnly = process.argv.includes('--stage-only');
+  let inputFingerprint;
+  let autoIncrementalStageOnly = false;
+  if (!stageOnly && !forceFullBuild && process.platform === 'win32' && before?.sha256) {
+    inputFingerprint = await computeDesktopBinaryInputFingerprint({ desktopRoot, profile });
+    const saved = await readFingerprintMetadata(source);
+    if (saved?.fingerprint === inputFingerprint && saved?.exeSha256 === before.sha256 && saved?.profile === profile) {
+      stageOnly = true;
+      autoIncrementalStageOnly = true;
+      console.log(`DDA_BUILD_STAGE_ONLY ${JSON.stringify({
+        version: 1,
+        executable: source,
+        autoIncremental: true,
+        reason: 'desktop_binary_inputs_unchanged'
+      })}`);
+    }
+  }
+  const prereqStart = Date.now();
+  emitBuildStage('prereq', 'started', { stageOnly, autoIncremental: autoIncrementalStageOnly });
   const prereq = await ensureTauriBuildPrerequisites({
     desktopRoot,
     runtimeRoot,
@@ -100,6 +188,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     includeRuntime: true,
     checkBundleResources: true
   });
+  emitBuildStage('prereq', prereq.ok ? 'completed' : 'failed', { durationMs: Date.now() - prereqStart });
   if (!prereq.ok) {
     console.log(`DDA_BUILD_FAILURE ${JSON.stringify({
       version: 1,
@@ -112,23 +201,52 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit();
   }
   if (process.platform === 'win32' && !stageOnly) {
+    const prepStart = Date.now();
+    emitBuildStage('target_prep', 'started');
     try {
       await prepareBuildTarget({ path: source });
+      emitBuildStage('target_prep', 'completed', { durationMs: Date.now() - prepStart });
     } catch (error) {
+      emitBuildStage('target_prep', 'failed', { durationMs: Date.now() - prepStart });
       console.log(`DDA_BUILD_FAILURE ${JSON.stringify({ version: 1, reason: 'locked_target_unresolved', message: error.message, nextAction: 'close_the_running_desktop_instance_or_free_the_target' })}`);
       process.exitCode = 2;
       process.exit();
     }
   }
+  const compileStart = Date.now();
+  const compileStage = stageOnly ? 'stage_only' : 'tauri_build';
+  emitBuildStage(compileStage, 'started', { profile, fast, autoIncremental: autoIncrementalStageOnly });
   process.exitCode = runFullLocalBuild({ desktopRoot, fast, stageOnly, targetExecutable: source });
+  emitBuildStage(compileStage, process.exitCode === 0 ? 'completed' : 'failed', {
+    durationMs: Date.now() - compileStart,
+    exitCode: process.exitCode
+  });
   if (process.exitCode === 0 && process.platform === 'win32') {
+    const stageStart = Date.now();
+    emitBuildStage('stage_desktop', 'started');
     const staged = await stageDesktopBuild({ desktopRoot, workspaceRoot, cargoTargetDir, profile });
+    emitBuildStage('stage_desktop', 'completed', { durationMs: Date.now() - stageStart });
     const after = await describeWorkspaceExecutable(source, workspaceRoot);
     if (after) {
       const reused = before?.sha256 === after.sha256 && before.identity.every((value, index) => value === after.identity[index]);
+      if (!stageOnly) {
+        const finalFingerprint = inputFingerprint ?? await computeDesktopBinaryInputFingerprint({ desktopRoot, profile });
+        await writeFingerprintMetadata(source, {
+          version: 1,
+          profile,
+          fingerprint: finalFingerprint,
+          exeSha256: after.sha256,
+          updatedAtMs: Date.now()
+        });
+      }
       console.log(`DDA_BUILD_ARTIFACT ${JSON.stringify({ version: 1, path: after.path, sha256: after.sha256,
         disposition: reused ? 'REUSED' : 'GENERATED' })}`);
     }
+    emitBuildStage('build_total', 'completed', {
+      durationMs: Date.now() - buildStartedAt,
+      stageOnly,
+      autoIncremental: autoIncrementalStageOnly
+    });
     console.log(`staged runnable desktop: ${staged.executable}`);
   }
 }

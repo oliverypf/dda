@@ -533,3 +533,66 @@ test('assessRequestRisk enforces workspace boundary and secret checks on htmlPat
   assert.equal(secretSrt.dangerous, true);
   assert.ok(secretSrt.reasons.includes('DANGEROUS_SECRET_FILE_PATH'));
 });
+
+
+test('auditDramaSpec flags prop-vs-dialogue numeric contradictions and scene title vs clock mismatches', () => {
+  const spec = normalizeDramaSpec({
+    title: '一致性测试',
+    characters: [
+      { id: 'dev', name: '林珂', role: '工程师', gender: 'female' },
+      { id: 'dda', name: 'DDA', role: '运行时', type: 'ai', gender: 'ai' }
+    ],
+    scenes: [
+      {
+        title: 'ACT 05 · 验收回执',
+        setting: 'control-room',
+        clock: '00:44',
+        prop: {
+          title: 'Verifier 独立验收',
+          lines: [
+            { label: '原测试', value: '3/3 通过' },
+            { label: '独立验收', value: '2/5 失败' }
+          ]
+        },
+        beats: [
+          { speaker: 'dda', text: 'Verifier 回来了。独立验收，五条错三条。', shot: 'close-up', emotion: 'serious', sfx: 'alert' }
+        ]
+      },
+      {
+        title: 'ACT 06 · 早上八点',
+        setting: 'office',
+        clock: '08:30',
+        beats: [
+          { speaker: 'dev', text: '复盘完了，零事故。', shot: 'two-shot', emotion: 'calm', sfx: 'chime' }
+        ]
+      }
+    ]
+  });
+  const audit = auditDramaSpec(spec);
+  assert.equal(audit.ok, false);
+  assert.ok(audit.warnings.some((w) => w.includes('2/5 失败') && w.includes('五条错三条')), JSON.stringify(audit.warnings));
+  assert.ok(audit.warnings.some((w) => w.includes('早上八点') && w.includes('08:30')), JSON.stringify(audit.warnings));
+});
+
+test('renderDramaMasterHtml paces recordVideo frames strictly to targetFps', async () => {
+  const compiled = await compileDrama({
+    title: '帧率锁定测试',
+    fps: 30,
+    characters: [{ id: 'a', name: '甲', gender: 'male' }],
+    scenes: [
+      {
+        title: '第一幕',
+        setting: 'office',
+        beats: [{ speaker: 'a', text: '帧率锁定三十帧。', shot: 'close-up', emotion: 'calm', sfx: 'chime' }]
+      },
+      {
+        title: '第二幕',
+        setting: 'war-room',
+        beats: [{ speaker: 'a', text: '不再漂移到五十三帧。', shot: 'two-shot', emotion: 'determined', sfx: 'stamp' }]
+      }
+    ]
+  }, { voiceMode: 'silent' });
+  const html = renderDramaMasterHtml(compiled);
+  assert.match(html, /const targetFps = Math\.max\(24, Math\.min\(30, Number\(spec\.fps\) \|\| 30\)\);/);
+  assert.match(html, /const slot = Math\.floor\(clamped \* targetFps\);/);
+});

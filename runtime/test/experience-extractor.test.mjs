@@ -78,6 +78,22 @@ test('extractRunReusableExperience distills verified commands, files, binary ins
   assert.ok(verified.every((r) => r.verification.accepted === true), 'every extracted candidate passes MemoryVerifier');
 });
 
+test('extractRunReusableExperience skips one-off writing/essay drafts from workspace project-file skills', () => {
+  const events = [
+    { eventId: 'ev-essay', runId: 'run-essay', kind: 'TaskFileWritten', payload: { name: 'file.write', path: '红色征文范文-纸上东江.md' } },
+    { eventId: 'ev-done', runId: 'run-essay', kind: 'TaskRunCompleted', payload: { outcomeStatus: 'SUCCEEDED' } }
+  ];
+  const extracted = extractRunReusableExperience({
+    runId: 'run-essay',
+    taskClass: 'unknown',
+    threadTitle: '初二学生要参加作文比赛，主题是红色革命征文比赛',
+    threadCwd: 'C:\\repo\\project',
+    events,
+    terminalEventId: 'ev-done'
+  });
+  assert.equal(extracted.filter((c) => c.statement.includes('项目改动经验')).length, 0);
+});
+
 test('a verified workflow outranks a diagnosed launcher error, and neither prohibits a retry', () => {
   const events = [
     { eventId: 'ev-install', runId: 'run-build', kind: 'ToolInvocationCompleted', payload: { name: 'shell.execute', ok: false, command: 'npm', args: ['run', 'runtime:install'], cwd: 'desktop', outputTail: 'spawnSync npm.cmd EINVAL', exitCode: 1 } },

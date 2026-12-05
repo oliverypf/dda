@@ -38,6 +38,7 @@ export interface StoredTask {
 export interface StoredProject {
   id: string;
   name: string;
+  sourcePath?: string;
 }
 
 export interface ArchivedProject {
@@ -195,7 +196,8 @@ export function decodeWorkbenchState(source: string): WorkbenchState {
     (state.skills !== undefined && !stringList(state.skills)) ||
     (state.localSkills !== undefined && (!Array.isArray(state.localSkills) || !state.localSkills.every(validLocalSkill))) ||
     (state.projects !== undefined && (!Array.isArray(state.projects) ||
-      !state.projects.every((p: StoredProject) => !!p && validProjectId(p.id) && typeof p.name === 'string'))) ||
+      !state.projects.every((p: StoredProject) => !!p && validProjectId(p.id) && typeof p.name === 'string' &&
+        (p.sourcePath === undefined || typeof p.sourcePath === 'string')))) ||
     (state.profiles !== undefined && (!Array.isArray(state.profiles) ||
       !state.profiles.every((p: StoredModelProfile) => !!p && typeof p.baseUrl === 'string' &&
         typeof p.model === 'string' && typeof p.hasSavedKey === 'boolean'))) ||

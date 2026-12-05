@@ -439,12 +439,82 @@ export function auditDramaSpec(spec, timeline = null) {
   let prevShot = null;
   let sameShotRun = 0;
 
+  const zhNumMap = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
+  const parseSmallNum = (token) => {
+    if (!token) return null;
+    if (/^\d+$/u.test(token)) return Number.parseInt(token, 10);
+    if (token in zhNumMap) return zhNumMap[token];
+    if (token.startsWith('十') && token.length === 2 && token[1] in zhNumMap) return 10 + zhNumMap[token[1]];
+    return null;
+  };
+  const extractPropRatios = (scene) => {
+    const texts = [];
+    if (scene.prop?.lines) {
+      for (const line of scene.prop.lines) {
+        texts.push(`${line.label || ''} ${line.text || line.value || ''}`);
+      }
+    }
+    for (const beat of scene.beats) {
+      for (const line of beat.propUpdate?.appendLines || []) {
+        texts.push(`${line.label || ''} ${line.text || line.value || ''}`);
+      }
+    }
+    const ratios = [];
+    for (const text of texts) {
+      for (const match of text.matchAll(/(\d+)\s*\/\s*(\d+)\s*(失败|错误|通过|成功)/gu)) {
+        const num = Number.parseInt(match[1], 10);
+        const den = Number.parseInt(match[2], 10);
+        const kind = (match[3] === '失败' || match[3] === '错误') ? 'fail' : 'pass';
+        if (den > 0 && num <= den) ratios.push({ num, den, kind, raw: match[0] });
+      }
+    }
+    return ratios;
+  };
+
   for (const scene of spec.scenes) {
     uniqueSettings.add(scene.setting);
     if (scene.prop) {
       propCount += 1;
       const appended = scene.beats.reduce((sum, b) => sum + (b.propUpdate?.appendLines?.length || 0), 0);
       if ((scene.prop.lines?.length || 0) + appended < 2) sparseProps += 1;
+    }
+    // Cross-check scene title time vs clock/timecode badge (e.g. "早上八点" vs "08:30")
+    const sceneClock = scene.timecode || scene.clock || '';
+    if (scene.title && sceneClock) {
+      const clockMatch = /^(\d{1,2}):(\d{2})$/u.exec(String(sceneClock).trim());
+      const titleHourMatch = /(?:早上|上午|清晨|凌晨|中午|下午|晚上)?([零一二两三四五六七八九十\d]{1,2})点(半)?/u.exec(scene.title);
+      if (clockMatch && titleHourMatch) {
+        const titleHour = parseSmallNum(titleHourMatch[1]);
+        const titleHalf = Boolean(titleHourMatch[2]);
+        const clockHour = Number.parseInt(clockMatch[1], 10);
+        const clockMin = Number.parseInt(clockMatch[2], 10);
+        if (titleHour !== null) {
+          const hourMatches = (clockHour % 12) === (titleHour % 12);
+          const expectedMin = titleHalf ? 30 : 0;
+          if (!hourMatches || Math.abs(clockMin - expectedMin) >= 15) {
+            warnings.push(`Scene "${scene.title}" mentions ${titleHourMatch[0]} but clock badge shows "${sceneClock}"; align scene title and clock.`);
+          }
+        }
+      }
+    }
+    // Cross-check prop card ratios vs spoken dialogue counts in the same scene
+    const propRatios = extractPropRatios(scene);
+    if (propRatios.length > 0) {
+      for (const beat of scene.beats) {
+        for (const m of beat.text.matchAll(/([零一二两三四五六七八九十\d]{1,2})条(?:里|中)?(?:错|失败|挂|过|通过)(?:了)?([零一二两三四五六七八九十\d]{1,2})条/gu)) {
+          const den = parseSmallNum(m[1]);
+          const num = parseSmallNum(m[2]);
+          const isFail = /错|失败|挂/u.test(m[0]);
+          if (den === null || num === null || num > den) continue;
+          const mismatch = propRatios.find((r) => r.den === den && (
+            (isFail && r.kind === 'fail' && r.num !== num)
+            || (!isFail && r.kind === 'pass' && r.num !== num)
+          ));
+          if (mismatch) {
+            warnings.push(`Scene "${scene.title}" prop shows "${mismatch.raw}" but dialogue says "${m[0]}"; reconcile on-screen prop numbers with spoken lines.`);
+          }
+        }
+      }
     }
     for (const beat of scene.beats) {
       uniqueShots.add(beat.shot);
@@ -3081,23 +3151,33 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
       rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
       const stopped = new Promise(resolve => { rec.onstop = resolve; });
 
-      // Start clock-locked playback & recording
+      // Start clock-locked playback & recording, paced strictly to targetFps
+      const targetFps = Math.max(24, Math.min(30, Number(spec.fps) || 30));
       renderFrame(0);
       rec.start(250);
       const baseAudio = scheduleAllAudioFrom(0);
       const total = timeline.totalDurationSec;
-      let renderedFrames = 0;
+      let renderedFrames = 1;
+      let lastFrameSlot = 0;
 
       await new Promise(resolve => {
         const startPerf = performance.now();
         function step() {
           const elapsed = audioCtx ? Math.max(0, audioCtx.currentTime - baseAudio) : (performance.now() - startPerf) / 1000;
           const clamped = Math.min(total, elapsed);
-          renderFrame(clamped);
-          renderedFrames += 1;
+          const slot = Math.floor(clamped * targetFps);
+          if (slot > lastFrameSlot) {
+            renderFrame(clamped);
+            renderedFrames += 1;
+            lastFrameSlot = slot;
+          }
           if (elapsed < total + 0.12) {
             requestAnimationFrame(step);
           } else {
+            if (clamped < total || lastFrameSlot < Math.floor(total * targetFps)) {
+              renderFrame(total);
+              renderedFrames += 1;
+            }
             resolve();
           }
         }

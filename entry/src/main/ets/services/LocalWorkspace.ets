@@ -31,6 +31,40 @@ export interface WorkspaceLineRange {
   content: string;
 }
 
+export interface SelectedFolder {
+  uri: string;
+  path: string;
+  name: string;
+}
+
+export interface FolderImportResult {
+  imported: number;
+  skipped: number;
+}
+
+const IGNORED_IMPORT_DIRS: string[] = ['.git', 'node_modules', 'oh_modules', '.hvigor', '.idea', 'build', 'dist'];
+
+export async function pickLocalFolder(context: common.UIAbilityContext): Promise<SelectedFolder | undefined> {
+  if (!canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')) {
+    throw new Error('当前设备不支持选择系统文件夹，请直接输入项目名称创建后导入文件');
+  }
+  const view = new picker.DocumentViewPicker(context);
+  const options = new picker.DocumentSelectOptions();
+  options.selectMode = picker.DocumentSelectMode.FOLDER;
+  options.maxSelectNumber = 1;
+  const uris = await view.select(options);
+  if (!uris.length) { return undefined; }
+  const uri = uris[0];
+  const parsed = new fileUri.FileUri(uri);
+  const path = parsed.path || uri;
+  const rawName = parsed.name || path.substring(path.lastIndexOf('/') + 1);
+  return {
+    uri: uri,
+    path: path,
+    name: rawName || '新项目'
+  };
+}
+
 export function workspaceParts(path: string): string[] {
   if (path === '/') { return []; }
   if (!path.startsWith('/') || path.length > 4096 || /[\\\u0000-\u001F\u007F]/.test(path)) {
@@ -365,6 +399,67 @@ export class LocalWorkspace {
       }
     }
     return count;
+  }
+
+  async importFolder(folderPath: string, maxFiles: number = 128): Promise<FolderImportResult> {
+    const cleanRoot = folderPath.replace(/\/+$/, '');
+    if (!cleanRoot) { throw new Error('无效的文件夹路径'); }
+    let imported = 0;
+    let skipped = 0;
+    let visitedDirs = 0;
+    const queue: Array<[string, string, number]> = [[cleanRoot, '', 0]];
+    while (queue.length > 0 && imported < maxFiles && visitedDirs < MAX_WALK_DIRS) {
+      const next = queue.shift();
+      if (!next) { break; }
+      const srcDir = next[0];
+      const relPrefix = next[1];
+      const depth = next[2];
+      visitedDirs++;
+      let names: string[];
+      try {
+        names = await fs.listFile(srcDir);
+      } catch (_) {
+        skipped++;
+        continue;
+      }
+      names.sort();
+      for (const name of names) {
+        if (imported >= maxFiles) { break; }
+        if (!name || name === '.' || name === '..' || name.startsWith('.pending-')) { continue; }
+        const childSrc = srcDir + '/' + name;
+        const childRel = relPrefix ? relPrefix + '/' + name : '/' + name;
+        try {
+          const stat = await fs.lstat(childSrc);
+          if (stat.isSymbolicLink()) { skipped++; continue; }
+          if (stat.isDirectory()) {
+            if (IGNORED_IMPORT_DIRS.includes(name) || depth >= MAX_WALK_DEPTH) {
+              skipped++;
+              continue;
+            }
+            queue.push([childSrc, childRel, depth + 1]);
+            continue;
+          }
+          if (!stat.isFile() || stat.size > MAX_FILE_BYTES) {
+            skipped++;
+            continue;
+          }
+          if (workspaceParts(childRel).length === 0) { skipped++; continue; }
+          const file = await fs.open(childSrc, fs.OpenMode.READ_ONLY);
+          let text: string;
+          try {
+            text = await readDocument(file.fd);
+          } finally {
+            await fs.close(file);
+          }
+          await this.createFile(childRel, text);
+          imported++;
+        } catch (err) {
+          if ((err as BusinessError).code === 13900015) { continue; }
+          skipped++;
+        }
+      }
+    }
+    return { imported: imported, skipped: skipped };
   }
 
   async exportFile(path: string): Promise<boolean> {

@@ -45,7 +45,7 @@ import { LocalModelTransport, validateModelEndpoint } from '../services/LocalMod
 import { fetchModelCatalog } from '../services/ModelCatalog';
 import { chooseImages, imageLocalUri, readImageData } from '../services/LocalImages';
 import { importSkill, LocalSkill } from '../services/LocalSkills';
-import { LocalWorkspace, WorkspaceSearchMatch } from '../services/LocalWorkspace';
+import { LocalWorkspace, pickLocalFolder, WorkspaceSearchMatch } from '../services/LocalWorkspace';
 import { LOCAL_COMMAND_HELP, LocalCommandResult, parseProjectCommand, runProjectCommand } from '../services/LocalCommandExecutor';
 import { LocalRunReceipt, LocalRunState } from '../services/LocalRunJournal';
 import {
@@ -90,7 +90,7 @@ import {
   SettingsJevSavePayload,
   SettingsModelSavePayload
 } from './SettingsDialogView';
-import { AccessModeSheet, BudgetDialogSheet, ProjectPickerSheet } from './AccessAndDialogsView';
+import { AccessModeSheet, BudgetDialogSheet, NewProjectSheet, ProjectPickerSheet } from './AccessAndDialogsView';
 
 interface TimelineEntry {
   id: string;
@@ -108,6 +108,8 @@ interface ArchiveUndoAction {
 
 const ICON_PATHS: Record<string, string> = {
   'image': 'M3 3h18v18H3zM3 17l6-6 4 4 3-3 5 5M16 7h.1',
+  'image-plus': 'M3 5q0-2 2-2h7M21 12v7q0 2-2 2H5q-2 0-2-2V5M16 5h6M19 2v6M11 9a2 2 0 1 1-4 0a2 2 0 1 1 4 0M21 15l-4-4-11 10',
+  'square': 'M5 5h14v14H5z',
   'plus': 'M12 5v14M5 12h14',
   'close': 'M6 6l12 12M18 6L6 18',
   'search': 'M18 10a8 8 0 1 1-16 0a8 8 0 0 1 16 0M16 16l5 5',
@@ -173,6 +175,12 @@ struct Index {
   @State settingsInitialSection: string = 'model';
   @State accessSheetOpen: boolean = false;
   @State projectPickerOpen: boolean = false;
+  @State projectPickerMode: string = 'switch';
+  @State newProjectOpen: boolean = false;
+  @State newProjectBusy: boolean = false;
+  @State newProjectError: string = '';
+  @State newProjectFolderPath: string = '';
+  @State newProjectFolderName: string = '';
   @State budgetSheetOpen: boolean = false;
   @State taskFilter: string = '';
   @State focusedRunId: string = '';
@@ -667,7 +675,7 @@ struct Index {
           }
           this.buildComposer();
         }.layoutWeight(1).height('100%').backgroundColor($r('app.color.wb_canvas'));
-        if (this.availableWidth > 1120) {
+        if (this.availableWidth > 1120 && this.contextOpen) {
           this.contextPanel();
         }
       }.width('100%').height('100%').alignItems(VerticalAlign.Top);
@@ -676,24 +684,40 @@ struct Index {
           .onClick(() => { this.contextOpen = false; }).accessibilityText('关闭任务上下文');
         this.contextPanel();
       }
-      // Hidden sheet anchors for Access Mode, Project Picker and Task Budget
+      // Hidden sheet anchors for Access Mode, Project Picker, New Project and Task Budget
       Row() {}
         .width(0).height(0)
         .bindSheet($$this.accessSheetOpen, this.accessModeSheetBuilder(), {
-          preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT, width: Math.min(520, this.availableWidth - 24),
-          dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface')
+          preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT,
+          width: Math.min(520, Math.max(300, (this.availableWidth || 520) - 24)),
+          dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface'),
+          onDisappear: () => { this.accessSheetOpen = false; }
         });
       Row() {}
         .width(0).height(0)
         .bindSheet($$this.projectPickerOpen, this.projectPickerSheetBuilder(), {
-          preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT, width: Math.min(480, this.availableWidth - 24),
-          dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface')
+          preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT,
+          width: Math.min(480, Math.max(300, (this.availableWidth || 480) - 24)),
+          dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface'),
+          onDisappear: () => { this.projectPickerOpen = false; }
+        });
+      Row() {}
+        .width(0).height(0)
+        .bindSheet($$this.newProjectOpen, this.newProjectSheetBuilder(), {
+          preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT,
+          width: Math.min(480, Math.max(300, (this.availableWidth || 480) - 24)),
+          dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface'),
+          onDisappear: () => {
+            if (!this.newProjectBusy) { this.newProjectOpen = false; }
+          }
         });
       Row() {}
         .width(0).height(0)
         .bindSheet($$this.budgetSheetOpen, this.budgetSheetBuilder(), {
-          preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT, width: Math.min(460, this.availableWidth - 24),
-          dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface')
+          preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT,
+          width: Math.min(460, Math.max(300, (this.availableWidth || 460) - 24)),
+          dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface'),
+          onDisappear: () => { this.budgetSheetOpen = false; }
         });
     }.width('100%').height('100%')
       .bindSheet($$this.settingsOpen, this.settingsDialog(), {
@@ -706,8 +730,8 @@ struct Index {
       })
       .onAreaChange((_old: Area, area: Area) => {
         const width = Number(area.width);
-        if ((width > 1120) !== (this.availableWidth > 1120)) {
-          this.contextOpen = width > 1120;
+        if (width <= 1120 && this.availableWidth > 1120) {
+          this.contextOpen = false;
         }
         this.availableWidth = width;
       });
@@ -716,6 +740,10 @@ struct Index {
   onBackPress(): boolean {
     if (this.settingsOpen) { this.settingsOpen = false; return true; }
     if (this.accessSheetOpen) { this.accessSheetOpen = false; return true; }
+    if (this.newProjectOpen) {
+      if (!this.newProjectBusy) { this.newProjectOpen = false; }
+      return true;
+    }
     if (this.projectPickerOpen) { this.projectPickerOpen = false; return true; }
     if (this.budgetSheetOpen) { this.budgetSheetOpen = false; return true; }
     if (this.availableWidth <= 1120 && this.contextOpen) { this.contextOpen = false; return true; }
@@ -742,12 +770,34 @@ struct Index {
       projects: this.projects,
       currentProjectId: this.projectId,
       lastProjectId: this.lastProjectId,
+      mode: this.projectPickerMode,
       onSelectProject: (id: string) => { this.switchProject(id); },
-      onCreateProject: (name: string) => {
-        this.projectNameDraft = name;
-        this.createProject();
+      onRequestAddProject: () => {
+        this.projectPickerOpen = false;
+        this.openNewProjectSheet();
       },
       onClose: () => { this.projectPickerOpen = false; }
+    });
+  }
+
+  @Builder
+  private newProjectSheetBuilder() {
+    NewProjectSheet({
+      existingNames: this.projects.map((item: StoredProject) => item.name),
+      busy: this.newProjectBusy,
+      errorText: this.newProjectError,
+      selectedFolderPath: this.newProjectFolderPath,
+      suggestedFolderName: this.newProjectFolderName,
+      onPickFolder: () => { this.pickFolderForNewProject(); },
+      onClearFolder: () => {
+        this.newProjectFolderPath = '';
+        this.newProjectFolderName = '';
+        this.newProjectError = '';
+      },
+      onSubmitProject: (name: string) => { this.createProjectWithName(name); },
+      onClose: () => {
+        if (!this.newProjectBusy) { this.newProjectOpen = false; }
+      }
     });
   }
 
@@ -1114,7 +1164,7 @@ struct Index {
     this.renamingProjectId = '';
     if (!name || !id) { return; }
     this.projects = this.projects.map((p: StoredProject): StoredProject =>
-      p.id === id ? { id: p.id, name: name } : p);
+      p.id === id ? { id: p.id, name: name, sourcePath: p.sourcePath } : p);
     if (this.projectId === id) { this.workspaceRoot = name; }
     this.queueSave();
   }
@@ -1185,7 +1235,8 @@ struct Index {
             Button({ type: ButtonType.Normal }) {
               this.icon('plus', 14, $r('app.color.wb_secondary'));
             }.width(26).height(26).padding(0).borderRadius(5).backgroundColor(Color.Transparent)
-              .accessibilityText('添加项目').onClick(() => { this.projectPickerOpen = true; });
+              .enabled(!this.isBusy && !this.switching)
+              .accessibilityText('新建项目').onClick(() => { this.openNewProjectSheet(); });
           }
         }.height(32).width('100%').padding({ left: 6, right: 2 });
 
@@ -1409,15 +1460,10 @@ struct Index {
 
   @Builder
   private navPair(a: string, ah: string, ai: string, b: string, bh: string, bi: string) {
-    if (this.availableWidth > 1120 && !this.contextOpen) {
-      Row() { this.navItem(a, ah, ai); }.width('100%');
-      Row() { this.navItem(b, bh, bi); }.width('100%');
-    } else {
-      Row({ space: 4 }) {
-        this.navItem(a, ah, ai);
-        this.navItem(b, bh, bi);
-      }.width('100%');
-    }
+    Row({ space: 4 }) {
+      this.navItem(a, ah, ai);
+      this.navItem(b, bh, bi);
+    }.width('100%');
   }
 
   @Builder
@@ -1435,12 +1481,10 @@ struct Index {
         this.navPair('操作权限', '查看授权与审批', 'shield', '设置与排查', '配置连接、查故障', 'pulse');
       }.padding({ left: 12, right: 12, top: 10, bottom: 10 }).width('100%');
       Divider().color($r('app.color.wb_border'));
-      if (this.contextOpen) {
-        Scroll() {
-          this.taskContext();
-        }.layoutWeight(1).width('100%').align(Alignment.TopStart);
-      }
-    }.width(this.availableWidth > 1120 ? (this.contextOpen ? 380 : 184) : Math.min(360, this.availableWidth * 0.92))
+      Scroll() {
+        this.taskContext();
+      }.layoutWeight(1).width('100%').align(Alignment.TopStart);
+    }.width(this.availableWidth > 1120 ? 380 : Math.min(360, this.availableWidth * 0.92))
       .height('100%').backgroundColor($r('app.color.wb_surface'))
       .border({ width: { left: 1 }, color: $r('app.color.wb_border') });
   }
@@ -2127,17 +2171,69 @@ struct Index {
     } finally { this.switching = false; }
   }
 
-  private async createProject(): Promise<void> {
-    const name = this.projectNameDraft.trim();
-    if (!name || this.switching || this.isBusy || !this.hydrated) { return; }
+  private openNewProjectSheet(): void {
+    if (this.mode !== 'local' || this.switching || this.isBusy || !this.hydrated) { return; }
+    this.newProjectError = '';
+    this.newProjectFolderPath = '';
+    this.newProjectFolderName = '';
+    this.newProjectBusy = false;
+    this.newProjectOpen = true;
+  }
+
+  private async pickFolderForNewProject(): Promise<void> {
+    if (this.newProjectBusy) { return; }
+    this.newProjectError = '';
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const folder = await pickLocalFolder(context);
+      if (!folder || !this.pageActive) { return; }
+      this.newProjectFolderPath = folder.path;
+      this.newProjectFolderName = folder.name;
+    } catch (error) {
+      this.newProjectError = (error as Error).message || '无法选择文件夹';
+    }
+  }
+
+  private async createProjectWithName(rawName: string): Promise<void> {
+    const name = rawName.trim().slice(0, 80);
+    if (!name || this.newProjectBusy || this.switching || this.isBusy || !this.hydrated) { return; }
     if (this.projects.some((item: StoredProject) => item.name === name)) {
-      this.fileNotice = '已有同名项目';
+      this.newProjectError = '已有同名项目，请换一个名称。';
       return;
     }
-    const project: StoredProject = { id: 'p-' + Date.now(), name: name };
-    this.projects = this.projects.concat([project]);
-    this.projectNameDraft = '';
-    await this.switchProject(project.id);
+    const folderPath = this.newProjectFolderPath;
+    this.newProjectBusy = true;
+    this.newProjectError = '';
+    try {
+      const project: StoredProject = folderPath ?
+        { id: 'p-' + Date.now(), name: name, sourcePath: folderPath } :
+        { id: 'p-' + Date.now(), name: name };
+      this.projects = this.projects.concat([project]);
+      this.projectNameDraft = '';
+      await this.switchProject(project.id);
+      if (folderPath && this.workspace && this.projectId === project.id) {
+        const result = await this.workspace.importFolder(folderPath);
+        await this.loadWorkspace('/');
+        this.fileNotice = result.imported > 0 ?
+          '已导入 ' + result.imported + ' 个文本文件' + (result.skipped > 0 ? '（跳过 ' + result.skipped + ' 个非文本或超大项）' : '') :
+          '已创建项目（所选目录中未找到可导入的文本文件）';
+        this.statusText = '已新建项目「' + name + '」';
+      } else {
+        this.statusText = '已新建项目「' + name + '」';
+      }
+      this.newProjectFolderPath = '';
+      this.newProjectFolderName = '';
+      this.newProjectOpen = false;
+      await this.persistNow();
+    } catch (error) {
+      this.newProjectError = '创建项目失败：' + (error as Error).message;
+    } finally {
+      this.newProjectBusy = false;
+    }
+  }
+
+  private async createProject(): Promise<void> {
+    await this.createProjectWithName(this.projectNameDraft);
   }
 
   private parentDirectory(): string {
@@ -2166,9 +2262,7 @@ struct Index {
         }, (project: StoredProject) => project.id);
       }
       Row({ space: 6 }) {
-        TextInput({ text: this.projectNameDraft, placeholder: '新项目名称' }).height(36).layoutWeight(1).maxLength(80)
-          .fontSize(13).onChange((value: string) => { this.projectNameDraft = value; });
-        this.smallAction('新建项目', () => { this.createProject(); }, !this.isBusy && !!this.projectNameDraft.trim());
+        this.smallAction('新建项目', () => { this.openNewProjectSheet(); }, !this.isBusy && !this.switching);
         this.smallAction('导入文件副本', () => { this.importDocuments(); }, !this.isBusy);
       }.width('100%');
     }.width('100%').alignItems(HorizontalAlign.Start);
@@ -2889,7 +2983,9 @@ struct Index {
             .onClick(() => { this.activeStatsTab = this.activeStatsTab === 'context' ? '' : 'context'; });
         }
         if (this.availableWidth > 760) {
-          Text(this.accessMode === ACCESS_MODE_FULL_ACCESS ? '当前允许完全访问' : '需要授权时，可在对话中批准或拒绝操作。')
+          Text(this.queued.length > 0
+            ? ('已排队 ' + this.queued.length + ' 条，当前任务结束后继续。')
+            : (this.accessMode === ACCESS_MODE_FULL_ACCESS ? '允许完全访问 · 极高危操作仍需确认' : '执行命令或修改文件前，会先询问你是否同意。'))
             .fontSize(10).fontColor($r('app.color.wb_muted'));
         }
       }.width('100%');
@@ -2962,68 +3058,115 @@ struct Index {
           .padding({ left: 14, right: 14, top: 10, bottom: 4 })
           .fontSize(13).fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
           .backgroundColor(Color.Transparent).borderRadius(8)
+          .enterKeyType(EnterKeyType.Send)
+          .onSubmit((_enterKey: EnterKeyType, event?: SubmitEvent) => { this.submitComposer(event); })
           .onChange((value: string) => { this.composer = value; this.queueSave(); });
-        Row({ space: 6 }) {
-          if (this.availableWidth > 760) {
-            Button(this.workspaceRoot, { type: ButtonType.Normal })
-              .height(28).fontSize(11).padding({ left: 8, right: 8 }).borderRadius(14)
-              .fontColor($r('app.color.wb_secondary')).backgroundColor($r('app.color.wb_canvas'))
-              .border({ width: 1, color: $r('app.color.wb_soft_border') })
-              .enabled(this.mode === 'local' && !this.isBusy)
-              .onClick(() => { this.projectPickerOpen = true; });
-          }
-          if (this.mode === 'local' && this.availableComposerModels().length > 1) {
-            Select(this.composerModelSelectOptions()).value(this.effectiveModelForCurrentTask() || '配置模型').height(28)
-              .constraintSize({ maxWidth: this.availableWidth <= 760 ? 116 : 185 })
-              .onSelect((index: number) => {
-                if (index === 0) {
-                  this.composerModel = '';
-                } else {
-                  this.composerModel = this.availableComposerModels()[index - 1];
-                }
-                this.queueSave();
-              });
-          } else {
-            Button({ type: ButtonType.Normal }) {
-              Row({ space: 4 }) {
-                this.icon('cpu', 13, $r('app.color.wb_secondary'));
-                Text(this.mode === 'local' ? (this.effectiveModelForCurrentTask() || '配置模型') :
-                  this.mode === 'demo' ? '演示模式' : 'App Server')
-                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).fontSize(11).fontColor($r('app.color.wb_text'));
-              }
-            }.constraintSize({ maxWidth: this.availableWidth <= 760 ? 108 : 175 }).height(28).padding({ left: 8, right: 8 })
-              .backgroundColor($r('app.color.wb_surface'))
-              .border({ width: 1, color: $r('app.color.wb_border'), radius: 14 })
-              .accessibilityText('打开模型设置').onClick(() => this.showSettings('model'));
-          }
-          if (this.mode === 'local') {
-            Button(this.accessMode === ACCESS_MODE_FULL_ACCESS ? '允许完全访问' : '逐项确认', { type: ButtonType.Normal })
-              .height(28).fontSize(11).padding({ left: 8, right: 8 }).borderRadius(14)
-              .fontColor(this.accessMode === ACCESS_MODE_FULL_ACCESS ? $r('app.color.wb_amber') : $r('app.color.wb_secondary'))
-              .backgroundColor(this.accessMode === ACCESS_MODE_FULL_ACCESS ? $r('app.color.wb_warning_bg') : $r('app.color.wb_canvas'))
-              .border({ width: 1, color: this.accessMode === ACCESS_MODE_FULL_ACCESS ? $r('app.color.wb_amber') : $r('app.color.wb_border') })
-              .onClick(() => { this.accessSheetOpen = true; });
-          }
+        Row({ space: 12 }) {
+          Row({ space: this.availableWidth <= 760 ? 6 : 10 }) {
+            if (this.availableWidth > 760) {
+              Button({ type: ButtonType.Normal }) {
+                Row({ space: 4 }) {
+                  this.icon('folder', 13, $r('app.color.wb_secondary'));
+                  Text(this.workspaceRoot)
+                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .fontSize(12).fontColor($r('app.color.wb_text'))
+                    .constraintSize({ maxWidth: 140 });
+                  this.icon('chevron-down', 12, $r('app.color.wb_secondary'));
+                }.alignItems(VerticalAlign.Center);
+              }.height(28).padding({ left: 8, right: 8 }).borderRadius(14)
+                .backgroundColor($r('app.color.wb_surface'))
+                .border({ width: 1, color: $r('app.color.wb_border'), radius: 14 })
+                .enabled(this.mode === 'local' && !this.isBusy)
+                .accessibilityText('切换项目：' + this.workspaceRoot)
+                .onClick(() => {
+                  this.projectPickerMode = 'switch';
+                  this.projectPickerOpen = true;
+                });
+            }
+            if (this.mode === 'local' && this.availableComposerModels().length > 1) {
+              Select(this.composerModelSelectOptions()).value(this.effectiveModelForCurrentTask() || '配置模型')
+                .height(28).font({ size: 12 }).fontColor($r('app.color.wb_text'))
+                .backgroundColor($r('app.color.wb_surface')).borderRadius(14)
+                .border({ width: 1, color: $r('app.color.wb_border'), radius: 14 })
+                .padding({ left: 8, right: 8 })
+                .constraintSize({ maxWidth: this.availableWidth <= 760 ? 116 : 185 })
+                .onSelect((index: number) => {
+                  if (index === 0) {
+                    this.composerModel = '';
+                  } else {
+                    this.composerModel = this.availableComposerModels()[index - 1];
+                  }
+                  this.queueSave();
+                });
+            } else {
+              Button({ type: ButtonType.Normal }) {
+                Row({ space: 4 }) {
+                  this.icon('cpu', 13, $r('app.color.wb_secondary'));
+                  Text(this.mode === 'local' ? (this.effectiveModelForCurrentTask() || '配置模型') :
+                    this.mode === 'demo' ? '演示模式' : 'App Server')
+                    .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .fontSize(12).fontColor($r('app.color.wb_text'))
+                    .constraintSize({ maxWidth: this.availableWidth <= 760 ? 72 : 136 });
+                  this.icon('chevron-down', 12, $r('app.color.wb_secondary'));
+                }.alignItems(VerticalAlign.Center);
+              }.height(28).padding({ left: 8, right: 8 }).borderRadius(14)
+                .backgroundColor($r('app.color.wb_surface'))
+                .border({ width: 1, color: $r('app.color.wb_border'), radius: 14 })
+                .accessibilityText('打开模型设置').onClick(() => this.showSettings('model'));
+            }
+            if (this.mode === 'local') {
+              Button(this.accessMode === ACCESS_MODE_FULL_ACCESS ? '允许完全访问' : '逐项确认', { type: ButtonType.Normal })
+                .height(28).fontSize(11).fontWeight(FontWeight.Medium)
+                .padding({ left: 10, right: 10 }).borderRadius(14)
+                .fontColor(this.accessMode === ACCESS_MODE_FULL_ACCESS ? $r('app.color.wb_amber') : $r('app.color.wb_muted'))
+                .backgroundColor(this.accessMode === ACCESS_MODE_FULL_ACCESS ? $r('app.color.wb_warning_bg') : $r('app.color.wb_canvas'))
+                .border({ width: 1, color: this.accessMode === ACCESS_MODE_FULL_ACCESS ? $r('app.color.wb_amber') : $r('app.color.wb_border'), radius: 14 })
+                .onClick(() => { this.accessSheetOpen = true; });
+            }
+          }.alignItems(VerticalAlign.Center);
           Blank();
-          if (this.mode === 'local' && !this.isBusy) {
-            this.iconButton('image', '添加图片', () => { this.addImages(); });
-          }
-          if (this.mode === 'local' && this.isBusy) {
-            if (this.composer.trim() && !this.preparingTurn) { this.smallAction('排队', () => this.queueFollowUp()); }
-            this.smallAction('取消', () => this.cancelLocalTurn());
-          } else {
+          Row({ space: 8 }) {
             Button({ type: ButtonType.Normal }) {
               Row({ space: 6 }) {
-                this.icon('send', 14, Color.White);
-                Text(this.isBusy ? '处理中' : '发送').fontSize(12).fontWeight(FontWeight.Medium).fontColor(Color.White);
-              }
-            }.width(82).height(34).borderRadius(6).backgroundColor($r('app.color.wb_blue'))
-              .accessibilityText('发送任务')
-              .enabled(!this.switching && !this.isBusy && !this.checkpointState && !this.checkpointLoading &&
-                !this.checkpointError && (this.composer.trim().length > 0 || this.draftImages.length > 0))
-              .onClick(() => this.sendPrompt());
-          }
-        }.width('100%').padding({ left: 10, right: 8, top: 4, bottom: 7 });
+                this.icon('image-plus', 15, $r('app.color.wb_secondary'));
+                if (this.availableWidth > 760) {
+                  Text('图片').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_secondary'));
+                }
+              }.alignItems(VerticalAlign.Center);
+            }.height(34).padding(this.availableWidth > 760 ? { left: 11, right: 11 } : { left: 9, right: 9 })
+              .borderRadius(6).backgroundColor($r('app.color.wb_surface'))
+              .border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
+              .accessibilityText('添加图片')
+              .enabled(this.canAttachComposerImage())
+              .onClick(() => { this.addImages(); });
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 6 }) {
+                this.icon('square', 13, this.canCancelComposerRun() ? $r('app.color.wb_red') : '#9AA4B1');
+                if (this.availableWidth > 760) {
+                  Text('取消任务').fontSize(12).fontWeight(FontWeight.Medium)
+                    .fontColor(this.canCancelComposerRun() ? $r('app.color.wb_red') : '#9AA4B1');
+                }
+              }.alignItems(VerticalAlign.Center);
+            }.height(34).padding(this.availableWidth > 760 ? { left: 12, right: 12 } : { left: 10, right: 10 })
+              .borderRadius(6)
+              .backgroundColor(this.canCancelComposerRun() ? '#FFF5F5' : '#F4F6F8')
+              .border({ width: 1, color: this.canCancelComposerRun() ? '#F0C2C2' : '#DFE3E8', radius: 6 })
+              .accessibilityText('取消任务')
+              .enabled(this.canCancelComposerRun())
+              .onClick(() => this.cancelLocalTurn());
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 6 }) {
+                this.icon('send', 15, Color.White);
+                Text('发送').fontSize(12).fontWeight(FontWeight.Medium).fontColor(Color.White);
+              }.alignItems(VerticalAlign.Center);
+            }.width(this.availableWidth > 760 ? 86 : 74).height(34).borderRadius(6)
+              .backgroundColor(this.canSendComposer() ? $r('app.color.wb_blue') : '#AAB3BF')
+              .accessibilityText(this.mode === 'local' && this.isBusy ? '排队发送' : '发送任务')
+              .enabled(this.canSendComposer())
+              .onClick(() => this.submitComposer());
+          }.alignItems(VerticalAlign.Center);
+        }.width('100%').constraintSize({ minHeight: 44 }).alignItems(VerticalAlign.Center)
+          .padding({ left: 13, right: 7, top: 5, bottom: 7 });
       }.width('100%').constraintSize({ maxWidth: 820 }).backgroundColor($r('app.color.wb_surface'))
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
       if (this.mode === 'local') {
@@ -3037,6 +3180,24 @@ struct Index {
       right: this.availableWidth <= 760 ? 10 : 20, top: this.availableWidth <= 760 ? 8 : 10,
       bottom: this.availableWidth <= 760 ? 8 : 10 })
       .backgroundColor($r('app.color.wb_canvas')).border({ width: { top: 1 }, color: $r('app.color.wb_border') });
+  }
+
+  private canAttachComposerImage(): boolean {
+    return this.mode === 'local' && !this.switching && !this.isBusy && !this.preparingTurn &&
+      !this.checkpointState && !this.checkpointLoading && !this.checkpointError && this.draftImages.length < 4;
+  }
+
+  private canCancelComposerRun(): boolean {
+    return this.mode === 'local' && this.isBusy;
+  }
+
+  private canSendComposer(): boolean {
+    if (this.switching || this.preparingTurn) { return false; }
+    if (this.mode === 'local' && this.isBusy) {
+      return this.composer.trim().length > 0;
+    }
+    return !this.isBusy && !this.checkpointState && !this.checkpointLoading &&
+      !this.checkpointError && (this.composer.trim().length > 0 || this.draftImages.length > 0);
   }
 
   private async addImages(): Promise<void> {
@@ -3067,6 +3228,27 @@ struct Index {
     this.queued = this.queued.concat([value]);
     this.composer = '';
     this.queueSave();
+  }
+
+  private submitComposer(event?: SubmitEvent): void {
+    if (this.switching || this.preparingTurn) {
+      event?.keepEditableState();
+      return;
+    }
+    if (this.mode === 'local' && this.isBusy) {
+      if (this.composer.trim().length > 0) {
+        this.queueFollowUp();
+      }
+      event?.keepEditableState();
+      return;
+    }
+    const canSend = !this.isBusy && !this.checkpointState && !this.checkpointLoading &&
+      !this.checkpointError && (this.composer.trim().length > 0 || this.draftImages.length > 0);
+    if (!canSend) {
+      event?.keepEditableState();
+      return;
+    }
+    this.sendPrompt();
   }
 
   private buildCombinedInstructions(): string {

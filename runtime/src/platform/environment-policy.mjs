@@ -24,7 +24,13 @@ const RUNTIME_ALLOW = [
   /^TEMP$/u,
   /^TMP$/u,
   /^PATHEXT$/u,
-  /^COMSPEC$/u
+  /^COMSPEC$/u,
+  /^ProgramFiles(?:\(x86\))?$/iu,
+  /^DEVECO_(?!.*(?:KEY|TOKEN|SECRET|PASSWORD))[A-Z0-9_]+$/u,
+  /^OHOS_SDK_HOME$/u,
+  /^OHPM_HOME$/u,
+  /^HVIGOR_USER_HOME$/u,
+  /^JAVA_HOME$/u
 ];
 
 const SECRET_KEY = /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTHORIZATION)(?:_|$)/iu;

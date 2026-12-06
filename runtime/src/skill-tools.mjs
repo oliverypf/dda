@@ -7,6 +7,7 @@ import { readFile } from 'node:fs/promises';
 import { CAPABILITIES, SAFETY_ERROR_CODES, SafetyError } from './runtime-safety-monitor.mjs';
 import {
   architectureGroundingPluginManifest,
+  devecoCliPluginManifest,
   expertCouncilPluginManifest,
   presentationPluginManifest,
   shortDramaPluginManifest,
@@ -42,7 +43,8 @@ const BUILTIN_SKILL_MANIFEST_FACTORIES = [
   architectureGroundingPluginManifest,
   strategicPlanningPluginManifest,
   skillAuthoringPluginManifest,
-  expertCouncilPluginManifest
+  expertCouncilPluginManifest,
+  devecoCliPluginManifest
 ];
 
 const BUILTIN_SKILL_METADATA = Object.freeze({
@@ -73,6 +75,10 @@ const BUILTIN_SKILL_METADATA = Object.freeze({
   'expert-council': {
     name: '专家团多视角会诊与评审',
     description: '使用内置 council.convene 召集多专家并行独立提案、定向交叉质疑并由主席输出结构化裁决包。'
+  },
+  'deveco-cli': {
+    name: '鸿蒙 DevEco CLI 开发工具链',
+    description: '使用 devecocli 完成 HarmonyOS 工程脚手架、编译打包、离线文档检索、真机/模拟器管理、运行部署与日志排查。'
   }
 });
 

@@ -977,3 +977,21 @@ npm run build:windows:full-local # 完整本地构建：Tauri CLI build --target
   - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
 - Rust 警告 3 条：`runtime_process_is_active`（lib.rs:1090）、`runtime_last_phase`（lib.rs:4109）未使用（dead_code）与链接器 stdout 非 UTF-8，均不影响构建。
 - 说明：本轮为裸 exe 路线（`--no-bundle`），未产出 NSIS 安装包；未启动 exe 做 GUI 冒烟。
+
+## 第四十九次编译（2026-12-06，裸 exe + staged runtime，本会话最新产物）
+
+- 首次执行 `npm run build:windows:full-local`（`desktop/`）**失败**，退出码 1，Vite 阶段正常（90 模块、`dist/assets/index-D7TBr9i2.js` 561.17 kB / CSS 91.39 kB），Rust 阶段报 2 处编译错误：
+  - `error: cannot find macro json in this scope --> src\lib.rs:3819:8`（`Ok(json!({`，位于 `get_runtime_info`）
+  - `error: cannot find macro json in this scope --> src\lib.rs:3847:53`（`serde_json::to_string_pretty(&json!({`，位于 `set_runtime_override`）
+  - 根因：`src/lib.rs` 只 `use serde_json::Value;`（第 3 行），未导入 `json` 宏；文件中其余 21 处均写作全路径 `serde_json::json!`，仅这 2 处漏了前缀所以无法编译。
+- 修复：把这两处改为全路径 `serde_json::json!` / `serde_json::to_string_pretty(&serde_json::json!(`，仅 2 行、不引入新 import、不改变语义（`desktop/src-tauri/src/lib.rs`，SHA-256 由 `5be4306e…` → `c7d9bea3b0e65c3cc12c573b46a82709be98693a8b1b0c2996975e00ac8a3b40`）。
+- 重跑 `npm run build:windows:full-local`（`desktop/`），**退出码 0**，`build_total` 178,452 ms（tauri_build 172,803 ms / stage_desktop 5,233 ms；Rust `Finished release profile [optimized] target(s) in 2m 46s`）。
+- 前端产物本轮重建：`dist/index.html` 0.50 kB、`dist/assets/index-BlcKtiXZ.css` 91.39 kB、`dist/assets/index-D7TBr9i2.js` 561.17 kB（map 1,668.66 kB，90 个模块，构建 272ms）。
+- 裸 exe：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe`
+  - 12,500,480 字节，SHA-256 `fa347a04ecc452eb781dccc449846895051400f101f95fd1715d1a811b374de3`（脚本标记 `DDA_BUILD_ARTIFACT` / `GENERATED`）
+  - PE 头（`workspace.inspect_binary`）：`format=PE`、`mz=MZ`、`peSignature=PE`、`machineHex=0x8664`、`architecture=X64`、`bits=64`、`subsystem=WINDOWS_GUI`、`dll=false`、`sectionCount=6`
+- 含 runtime 的可运行版（推荐）：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-Z5LajD\dda-desktop.exe`（脚本打印 `staged runnable desktop`）。
+  - staged exe 与裸 exe 同为 12,500,480 字节，PE 头一致（`0x8664` / X64 / 64 位 / `WINDOWS_GUI` / 6 section）
+  - 全量递归比对：`runtime/src` 192 个文件与 staged 目录 `runtime/src` SHA-256 全部一致（`missingInStaged:0`、`contentDiff:0`、`dstFiles:192`，2026-12-06 即时验证）
+- Rust 警告 5 条：`runtime_process_is_active`（lib.rs:1099）、`runtime_last_phase`（lib.rs:4601）、`should_isolate_in_worktree`（task_worktree.rs:59）、`prune_stale_clean_worktrees`（task_worktree.rs:73）未使用（dead_code）与链接器 stdout 非 UTF-8，均不影响构建。
+- 未覆盖：本轮为裸 exe 路线（`bundle.targets: []`，日志无 `Running makensis`），未产出 NSIS 安装包；未启动 exe 做 GUI 冒烟；未单独执行 `cargo test`。

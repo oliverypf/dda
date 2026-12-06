@@ -45,8 +45,10 @@ test('@dda/workbench-shared domain rules work identically through ArkTS host loa
   assert.equal(thinkParsed.visible, '最终答案');
   assert.equal(thinkParsed.inThinking, false);
 
-  const blocks = shared.parseMarkdownBlocks('# 标题\n\n- 条目一\n\n```ts\nconst x = 1;\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |');
-  assert.deepEqual(blocks.map(b => b.kind), ['heading', 'list', 'code', 'table']);
+  const blocks = shared.parseMarkdownBlocks('# 标题\n\n##### 五级标题\n\n> [!WARNING]\n> 注意风险\n\n- 条目一\n\n```ts\nconst x = 1;\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |');
+  assert.deepEqual(blocks.map(b => b.kind), ['heading', 'heading', 'quote', 'list', 'code', 'table']);
+  assert.equal(blocks[1].level, 5);
+  assert.equal(blocks[2].text, '【注意】\n注意风险');
   assert.equal(shared.computeCacheHitRate(1000, 750), '75%');
   assert.equal(shared.formatTokenCount(128000), '128k');
 });

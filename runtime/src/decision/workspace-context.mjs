@@ -127,6 +127,129 @@ export const classifyReadOnlyGitCommand = ({ command, args, cwd = '', env } = {}
   return undefined;
 };
 
+const DEVECO_DOCS_SEARCH_VALUE_FLAGS = new Set(['--catalog', '--format', '--limit']);
+const DEVECO_LOG_VALUE_FLAGS = new Set(['--device', '--level', '--bundle-name', '--keyword', '--tail', '--from', '--to']);
+const DEVECO_EMULATOR_IMAGE_LIST_VALUE_FLAGS = new Set(['--device-type', '--format']);
+
+const hasBalancedFlagValues = (tokens, { valueFlags = new Set(), boolFlags = new Set(), allowPositionals = false, minPositionals = 0, maxPositionals = 0 } = {}) => {
+  let positionals = 0;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (!token) return false;
+    if (token.startsWith('-')) {
+      const eq = token.indexOf('=');
+      const flag = eq >= 0 ? token.slice(0, eq) : token;
+      const inlineValue = eq >= 0 ? token.slice(eq + 1) : undefined;
+      if (boolFlags.has(flag) && inlineValue === undefined) continue;
+      if (valueFlags.has(flag)) {
+        if (inlineValue !== undefined) {
+          if (!inlineValue) return false;
+          continue;
+        }
+        index += 1;
+        if (index >= tokens.length || !tokens[index] || tokens[index].startsWith('-')) return false;
+        continue;
+      }
+      return false;
+    }
+    if (!allowPositionals) return false;
+    positionals += 1;
+    if (positionals > maxPositionals) return false;
+  }
+  return positionals >= minPositionals;
+};
+
+export const classifyReadOnlyDevecoCliCommand = ({ command, args, cwd = '', env } = {}) => {
+  if (env !== undefined || typeof command !== 'string' || !/^devecocli(?:\.cmd)?$/iu.test(command)
+    || !Array.isArray(args) || args.length === 0 || args.length > 24
+    || args.some(arg => typeof arg !== 'string' || arg.length > 512 || /[\u0000-\u001f\u007f]/u.test(arg))) {
+    return undefined;
+  }
+  if (cwd === '.') cwd = '';
+  if (cwd !== '' && !literalGitPath(cwd)) return undefined;
+  const [subcommand, ...rest] = args;
+
+  if (args.length === 1 && ['-V', '--version', '-h', '--help'].includes(subcommand)) {
+    return { operation: `devecocli ${subcommand}`, cwd, paths: [] };
+  }
+  if (subcommand === 'help' && rest.length <= 3 && rest.every(tok => /^[a-z0-9-]+$/iu.test(tok))) {
+    return { operation: 'devecocli help', cwd, paths: [] };
+  }
+  if (subcommand === 'docs') {
+    const [action, ...opts] = rest;
+    if (action === 'catalog' && hasBalancedFlagValues(opts, { valueFlags: new Set(['--format']) })) {
+      return { operation: 'devecocli docs catalog', cwd, paths: [] };
+    }
+    if (action === 'search' && hasBalancedFlagValues(opts, {
+      valueFlags: DEVECO_DOCS_SEARCH_VALUE_FLAGS,
+      allowPositionals: true,
+      minPositionals: 1,
+      maxPositionals: 12
+    })) {
+      return { operation: 'devecocli docs search', cwd, paths: [] };
+    }
+    if (action === 'read' && opts.length === 1 && !opts[0].startsWith('-')) {
+      return { operation: 'devecocli docs read', cwd, paths: [] };
+    }
+    return undefined;
+  }
+  if (subcommand === 'device') {
+    const [action, ...opts] = rest;
+    if (action === 'list' && opts.length === 0) {
+      return { operation: 'devecocli device list', cwd, paths: [] };
+    }
+    if (action === 'view' && hasBalancedFlagValues(opts, { valueFlags: new Set(['-t', '--target']) })) {
+      return { operation: 'devecocli device view', cwd, paths: [] };
+    }
+    return undefined;
+  }
+  if (subcommand === 'emulator') {
+    const [action, ...opts] = rest;
+    if (action === 'list' && opts.length === 0) {
+      return { operation: 'devecocli emulator list', cwd, paths: [] };
+    }
+    if (action === 'image' && opts[0] === 'list' && hasBalancedFlagValues(opts.slice(1), {
+      valueFlags: DEVECO_EMULATOR_IMAGE_LIST_VALUE_FLAGS,
+      boolFlags: new Set(['--all'])
+    })) {
+      return { operation: 'devecocli emulator image list', cwd, paths: [] };
+    }
+    if (action === 'license' && opts.length === 1 && opts[0] === 'view') {
+      return { operation: 'devecocli emulator license view', cwd, paths: [] };
+    }
+    return undefined;
+  }
+  if (subcommand === 'skills') {
+    const [action, ...opts] = rest;
+    if (action === 'list' && hasBalancedFlagValues(opts, { boolFlags: new Set(['-l', '--long']) })) {
+      return { operation: 'devecocli skills list', cwd, paths: [] };
+    }
+    if (action === 'find' && opts.length === 1 && !opts[0].startsWith('-')) {
+      return { operation: 'devecocli skills find', cwd, paths: [] };
+    }
+    return undefined;
+  }
+  if (subcommand === 'auth') {
+    if (rest.length === 1 && rest[0] === 'status') {
+      return { operation: 'devecocli auth status', cwd, paths: [] };
+    }
+    if (rest[0] === 'team' && rest[1] === 'list' && hasBalancedFlagValues(rest.slice(2), { boolFlags: new Set(['--json']) })) {
+      return { operation: 'devecocli auth team list', cwd, paths: [] };
+    }
+    return undefined;
+  }
+  if (subcommand === 'log' && hasBalancedFlagValues(rest, {
+    valueFlags: DEVECO_LOG_VALUE_FLAGS,
+    boolFlags: new Set(['--crash'])
+  })) {
+    return { operation: 'devecocli log', cwd, paths: [] };
+  }
+  return undefined;
+};
+
+export const classifyReadOnlyShellCommand = (request = {}) =>
+  classifyReadOnlyGitCommand(request) ?? classifyReadOnlyDevecoCliCommand(request);
+
 export const readOnlyCommandDecisionEvidence = async ({ workspace, inspection }) => {
   if (!inspection) return undefined;
   const cwdCheck = await workspace.checkPathScope(inspection.cwd);
@@ -137,8 +260,11 @@ export const readOnlyCommandDecisionEvidence = async ({ workspace, inspection })
   }
   const claim = { operation: inspection.operation, expectedEffect: 'READ_ONLY', cwdCheck,
     explicitPathsChecked: inspection.paths.length };
+  const source = String(inspection.operation ?? '').startsWith('devecocli ')
+    ? 'host-deveco-argv-and-workspace-preflight'
+    : 'host-git-argv-and-workspace-preflight';
   return { id: 'host-command-inspection', type: 'runtime_state', claim: JSON.stringify({ hostCommandInspection: claim }),
-    source: 'host-git-argv-and-workspace-preflight', confidence: 1 };
+    source, confidence: 1 };
 };
 
 export const workspaceReadScopeDecisionEvidence = async ({ workspace, name, path, accessMode }) => {

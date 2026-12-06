@@ -7,6 +7,8 @@ const VALUE_FLAGS = new Set([
   '--source-event-ids', '--supersedes-memory-id', '--access-mode', '--session-id',
   '--skill-id', '--name', '--description', '--instructions', '--instructions-file',
   '--matches', '--roles', '--enabled', '--source', '--file', '--markdown', '--skills-dir',
+  '--council-id', '--councils-dir', '--rounds', '--model-diversity', '--model-ids',
+  '--chair-model-id', '--chair-model-tier', '--experts', '--experts-file',
   '--connector-id', '--connector-type', '--template', '--base-url', '--url', '--transport',
   '--command', '--args', '--cwd', '--env', '--secret-env', '--headers',
   '--auth-type', '--secret-ref', '--secret-value', '--header-name',

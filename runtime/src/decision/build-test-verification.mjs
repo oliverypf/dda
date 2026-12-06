@@ -4,7 +4,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { parseCommand, sanitizeOutput } from '../runtime-safety-monitor.mjs';
 
 const MAX_CLAIMS = 16;
-const ARTIFACT_EXTENSION = '(?:exe|msi|dll|zip|tar\\.gz|tgz|jar|whl|apk|aab|deb|rpm|dmg|pkg|appimage|pptx)';
+const ARTIFACT_EXTENSION = '(?:exe|msi|dll|zip|tar\\.gz|tgz|jar|whl|apk|aab|hap|hsp|har|app|deb|rpm|dmg|pkg|appimage|pptx)';
 const artifactFile = new RegExp(`\\.${ARTIFACT_EXTENSION}$`, 'iu');
 const artifactNames = new RegExp(String.raw`[^\s\x60"'<>|()[\]：，。；]+\.${ARTIFACT_EXTENSION}\b`, 'giu');
 const buildScripts = /^(?:build|compile|bundle|package)(?:$|[:-])/iu;
@@ -81,6 +81,8 @@ function operationKind(tool, executable, args) {
     || ['cargo', 'go', 'dotnet'].includes(executable) && subcommand === 'test'
     || /^python(?:[\d.]+)?$/u.test(executable) && subcommand === '-m' && ['pytest', 'unittest'].includes(script)) return 'TEST';
   if (['cargo', 'go', 'dotnet', 'tauri', 'vite'].includes(executable) && subcommand === 'build'
+    || executable === 'devecocli' && subcommand === 'build' && String(args[1] ?? '').toLowerCase() !== 'clean'
+    || executable === 'hvigorw' && args.some((arg) => /^assemble(?:hap|app|hsp|har)$/iu.test(arg))
     || executable === 'cmake' && subcommand === '--build'
     || executable === 'node' && /(?:^|[/\\])build(?:[-.][^/\\]+)?\.[cm]?js$/iu.test(subcommand ?? '')) return 'BUILD';
   return tool === 'test.execute' ? 'TEST' : undefined;
@@ -323,6 +325,9 @@ const testConclusion = /(?:退出码|exit(?:ed| code)|超时|timed out|中止|ab
 const testInvocation = /`[^`]*(?:node|npm|pnpm|yarn|pytest|python|go|cargo|mvn|gradle|test|测试)[^`]*`|\b(?:node|npm|pnpm|yarn|pytest|python|go|cargo|mvn|gradle)\b[^\r\n]{0,160}(?:--test|\btests?\b|测试)/iu;
 const testCountConclusion = /(?:\b(?:tests?|pass(?:ed)?|fail(?:ed)?|skipped?|todo)\s*(?:[:=]\s*|\s+)\d+\b|(?:所有|全部|all|every)\s*\d+\s*(?:个|项|条)?\s*(?:测试|用例|检查|tests?)\s*(?:全部\s*)?(?:通过|失败|跳过|全过|全通过|passed|failed|skipped)|\d+\s*(?:个|项|条)?\s*(?:测试|用例|检查)\s*(?:全部\s*)?(?:通过|失败|跳过|全过|全通过|passed|failed|skipped)|(?:所有|全部|all|every).{0,16}(?:相关)?(?:测试|用例|检查|tests?).{0,16}(?:通过|失败|跳过|全过|全通过|passed|failed|skipped)|(?<![一二三四五六七八九十\d])(?:测试|用例|检查)\s*(?:全部|均)\s*(?:通过|失败|跳过|全过|全通过|passed|failed|skipped))$/iu;
 const reportNote = /(?:尚未验证|未验证(?:的)?(?:部分|项)|未核实|未覆盖|没有专门(?:的)?(?:失败|测试)|证据链(?:中|的)|过程记录|中间过程记录|中途一次失败|(?:首次|第一次|第二次|第三次|第\s*\d+\s*次)(?:\s*`[^`]+`\s*)?(?:运行|执行|跑|测试|尝试|改动)?[^，。；]{0,160}(?:改|失败|退出码|覆盖|修订|据此)|(?:据此|因此)[^，。；]{0,80}(?:改动|修改)|(?:只|仅)改[^，。；]{0,80}(?:仍失败|失败))/iu;
+const unverifiedDisclosure = /^(?:未覆盖(?:项|部分|范围|内容)?|尚未验证(?:的)?(?:部分|项)?|未验证(?:的)?(?:部分|项)?|未核实(?:的)?(?:部分|项)?)\s*[:：]/iu;
+const negatedArtifactClause = /(?:没有|未能|尚未|并未|未|不再|不要|无需|不必|不)\s*(?:新|重新)?\s*(?:生成|产出|输出|打包|存在)[^，,。；;]{0,40}|\b(?:did\s+not|didn['’]t|not|no)\s+(?:generate|produce|create|bundle|build)\b[^,.;]{0,40}|\b(?:not|never)\s+(?:generated|produced|created|bundled|available\s+at)\b/giu;
+const positiveArtifactText = statement => statement.replace(negatedArtifactClause, '');
 // Explicitly deferred validation is process narration, not a current-step claim.
 const deferredVerificationNote = /(?:核验|验证).{0,24}(?:留给|安排在|放到|由).{0,12}(?:后续|下一步)|(?:后续|下一步).{0,20}(?:核验|验证).{0,24}(?:留给|尚未|未(?:执行|进行|发生))/iu;
 const installerClaim = /安装包|\b(?:installers?|msi)\b/iu;
@@ -445,7 +450,7 @@ function claimArtifacts(claim, receipt) {
     && Number.isSafeInteger(file.pptx?.slideCount) && file.pptx.slideCount > 0
     && Number.isSafeInteger(file.pptx.entryCount) && file.pptx.entryCount >= file.pptx.slideCount);
   if (claim.paths.length) return files;
-  if (claim.kind === 'ARTIFACT') return files.filter(file => !installerClaim.test(claim.statement) || file.installer);
+  if (claim.kind === 'ARTIFACT') return files.filter(file => !installerClaim.test(positiveArtifactText(claim.statement)) || file.installer);
   return claim.kind === 'BUILD' ? files : [];
 }
 
@@ -464,6 +469,7 @@ function extractClaims(text) {
   for (const fragment of String(text ?? '').split(/[\r\n。！？；]+|(?<=[.!?;])\s+/u)) {
     const statement = clean(fragment.replace(/^\s*[-*#>]+\s*/u, ''), 400);
     if (!statement || skipped.test(statement) || prospective.test(statement) || deferredVerificationNote.test(statement)
+      || unverifiedDisclosure.test(normalizedStatement(statement))
       || reportNote.test(statement) && testTopic.test(statement) || /[?？]\s*$/u.test(fragment)) continue;
     const add = (kind, paths = []) => claims.set(`${kind}:${statement}`, { kind, statement, paths,
       ...(statement.length === 400 ? { possiblyTruncated: true } : {}) });
@@ -471,7 +477,8 @@ function extractClaims(text) {
     const named = namedPresentation.exec(statement);
     const namedPath = named?.[1] ?? named?.[2];
     if (namedPath && !paths.includes(namedPath)) paths.push(namedPath);
-    if ((artifactTopic.test(statement) || paths.length || genericPresentation.test(statement)) && artifactResult.test(statement)
+    const positiveArtifact = positiveArtifactText(statement);
+    if ((artifactTopic.test(positiveArtifact) || paths.length || genericPresentation.test(positiveArtifact)) && artifactResult.test(positiveArtifact)
       || paths.length && artifactField.test(statement)) {
       add('ARTIFACT', paths);
     }
@@ -783,23 +790,74 @@ function literalReceiptCheck(claim, evidence, completedSteps, history) {
 function exactClaimConflict(claim, evidence) {
   if (evidence.length !== 1) return undefined;
   const receipt = evidence[0];
-  const exit = /(?:退出码\s*(?:为|是|[:：=])?|\bexit(?:ed)?\s+(?:with\s+)?code\s*[:=]?)\s*(-?\d+)/iu.exec(claim.statement);
+  const statement = normalizedStatement(claim.statement);
+  const exit = /(?:退出码\s*(?:为|是|[:：=])?|\bexit(?:ed)?\s+(?:with\s+)?code\s*[:=]?)\s*(-?\d+)/iu.exec(statement);
   if (exit && Number.isInteger(receipt.exitCode) && Number(exit[1]) !== receipt.exitCode) {
     return { detail: `记录中的退出码为 ${receipt.exitCode}`, receipt };
   }
   if (claim.kind === 'TEST_RESULT' && receipt.testCounts) {
     const labels = { 通过: 'pass', 失败: 'fail', 跳过: 'skipped', 全过: 'pass', 全通过: 'pass', passed: 'pass', failed: 'fail', skipped: 'skipped' };
-    for (const match of claim.statement.matchAll(/(\d+)\s*(?:项|个|条)?\s*(?:测试|用例|tests?\b)?\s*(?:全部\s*)?(通过|失败|跳过|全过|全通过|passed\b|failed\b|skipped\b)/giu)) {
-      const prefix = claim.statement.slice(Math.max(0, match.index - 12), match.index);
+    for (const match of statement.matchAll(/(\d+)\s*(?:项|个|条)?\s*(?:测试|用例|tests?\b)?\s*(?:全部\s*)?(通过|失败|跳过|全过|全通过|passed\b|failed\b|skipped\b)/giu)) {
+      const prefix = statement.slice(Math.max(0, match.index - 12), match.index);
       if (/(?:exit|退出码)[^，,；;（）()]{0,8}$/iu.test(prefix)) continue;
       const [, value, label] = match;
       const actual = receipt.testCounts[labels[label.toLowerCase()]];
       if (Number.isInteger(actual) && Number(value) !== actual) return { detail: `对应测试计数为 ${actual}`, receipt };
     }
   }
-  if (claim.kind === 'ARTIFACT' && /新生成|重新生成|\bnewly (?:generated|produced|created)\b/iu.test(claim.statement)
+  if (claim.kind === 'ARTIFACT' && /新生成|重新生成|\bnewly (?:generated|produced|created)\b/iu.test(statement)
     && receipt.artifacts.every(artifact => artifact.disposition === 'REUSED')) {
     return { detail: '本次构建记录确认复用了已有产物', receipt };
+  }
+  return undefined;
+}
+
+const pureBuildOutcome = /^(?:(?:(?:本次|本轮|当前|最终|重新|再次|完整)\s*)?(?:(?:(?:windows|macos|linux|desktop|桌面端?|前端|后端|rust|tauri|release|debug|裸|应用|程序|项目|客户端)\s*)*(?:exe|msi|apk|hap|dmg|zip|pptx|安装包|产物|可执行文件|项目|应用|程序|桌面端?)\s*)?(?:构建|编译|打包)\s*(?:已|已经|均已|全部)?\s*(?:完成|成功|通过)|(?:the\s+)?(?:(?:desktop|windows|release|debug|exe|app|project)\s+)*(?:build|compilation|bundle)\s+(?:has\s+)?(?:succeeded|completed|passed|finished))$/iu;
+const retryBuildOutcome = /^(?:最初|首次|第一次|初次|先前|之前|此前|前一轮|上一次)(?:执行|运行)?(?:构建|编译|打包|命令)?[^，,；;]{0,60}(?:失败|报错|出错|退出码\s*(?:为|是|[:：=])?\s*[1-9]\d*)[^，,；;]{0,60}[，,；;]\s*(?:(?:经|在)?(?:修复|修正|修改|解决|调整|补全|更正)[^，,；;]{0,20}后|随后|之后|接着)?\s*(?:重跑|重新执行|重新运行|重新构建|重新编译|重试|再次执行|再次运行|再次构建|再次编译)\s*(?:`([^`]+)`\s*)?(?:[，,]\s*)?(?:(?:退出码\s*(?:为|是|[:：=])?\s*(-?\d+))|(?:exit(?:ed)?(?:\s+with)?\s+code\s*[:=]?\s*(-?\d+))|(?:(?:构建|编译|打包)?(?:已)?(?:成功|通过|完成)))$/iu;
+
+function deterministicBuildClaimCheck(claim, evidence) {
+  if (claim.kind !== 'BUILD' || claim.possiblyTruncated || claim.remainingFields?.length || !evidence.length) return undefined;
+  const text = normalizedStatement(claim.statement).trim().replace(/[。！!.]+$/u, '');
+  if (pureBuildOutcome.test(text)) {
+    const ext = /\b(exe|msi|apk|hap|dmg|zip|pptx)\b/iu.exec(text)?.[1]?.toLowerCase();
+    const needsInstaller = installerClaim.test(text);
+    const refs = [...new Set(evidence.flatMap(r => [...citation(r), ...(r.artifacts ?? []).map(f => f.id)]))];
+    if (evidence.every(r => executionStatus(r) === 'SUCCEEDED')) {
+      if (ext && !evidence.some(r => (r.artifacts ?? []).some(f => f.path.toLowerCase().endsWith(`.${ext}`)))) return undefined;
+      if (needsInstaller && !evidence.some(r => (r.artifacts ?? []).some(f => f.installer))) return undefined;
+      return { status: 'PASS', message: `已通过执行记录核对（${claim.statement}）`, evidence: refs };
+    }
+    if (evidence.every(r => executionStatus(r) === 'FAILED')) {
+      return { status: 'FAIL', code: 'BUILD_TEST_CONCLUSION_CONFLICT', message: `构建执行失败（${claim.statement}）`, evidence: refs };
+    }
+    return undefined;
+  }
+  const retry = retryBuildOutcome.exec(text);
+  if (retry) {
+    const cmd = retry[1];
+    const claimedExit = retry[2] ?? retry[3];
+    const matching = cmd ? evidence.filter(r => matchesInvocation(r, cmd)) : evidence;
+    if (matching.length < 2) return undefined;
+    const earlierFailed = matching.slice(0, -1).find(r => executionStatus(r) === 'FAILED');
+    if (!earlierFailed) return undefined;
+    const latest = matching.at(-1);
+    const refs = [...new Set([earlierFailed, latest].flatMap(r => [...citation(r), ...(r.artifacts ?? []).map(f => f.id)]))];
+    if (claimedExit !== undefined) {
+      const expected = Number(claimedExit);
+      if (latest.exitCode === expected) {
+        return { status: 'PASS', message: `已通过执行记录核对（${claim.statement}）`, evidence: refs };
+      }
+      if (Number.isInteger(latest.exitCode)) {
+        return { status: 'FAIL', code: 'BUILD_TEST_CONCLUSION_CONFLICT', message: `最新构建退出码实际记录为 ${latest.exitCode}（${claim.statement}）`, evidence: refs };
+      }
+      return undefined;
+    }
+    if (executionStatus(latest) === 'SUCCEEDED') {
+      return { status: 'PASS', message: `已通过执行记录核对（${claim.statement}）`, evidence: refs };
+    }
+    if (executionStatus(latest) === 'FAILED') {
+      return { status: 'FAIL', code: 'BUILD_TEST_CONCLUSION_CONFLICT', message: `最新构建执行失败（${claim.statement}）`, evidence: refs };
+    }
   }
   return undefined;
 }
@@ -848,7 +906,7 @@ export function prepareBuildTestVerification(text, receipts, { completedSteps = 
         continue;
       }
     }
-    const invoked = [...claim.statement.matchAll(/(?:执行|运行|\b(?:ran|run|executed))\s*`([^`]+)`/giu)].map(match => match[1]);
+    const invoked = [...claim.statement.matchAll(/(?:执行|运行|重跑|重新执行|重新运行|重试|再次执行|再次运行|\b(?:ran|run|executed|reran|re-ran|re-executed))\s*`([^`]+)`/giu)].map(match => match[1]);
     const stepId = passStepHeader.exec(normalizedStatement(claim.statement))?.[1];
     const acceptedStep = stepId && completedSteps.includes(stepId);
     const scoped = chronological.filter(receipt => receipt.kind === commandKind(claim)
@@ -899,7 +957,8 @@ export function prepareBuildTestVerification(text, receipts, { completedSteps = 
         message: `${conflict.detail}（${claim.statement}）`, evidence: citation(conflict.receipt) });
       continue;
     }
-    claims.push({ ...claim, evidence: evidence.slice(-8).map(({ artifacts, ...receipt }) => {
+    const deterministicCheck = deterministicBuildClaimCheck(claim, evidence);
+    claims.push({ ...claim, ...(deterministicCheck ? { deterministicCheck } : {}), evidence: evidence.slice(-8).map(({ artifacts, ...receipt }) => {
       const citedFiles = claimArtifacts(claim, { artifacts });
       return { ...receipt, artifacts: citedFiles.map(({ absolutePath, ...file }) => file) };
     }) });

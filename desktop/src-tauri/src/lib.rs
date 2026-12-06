@@ -3735,7 +3735,27 @@ fn cancel_all_runtime_processes(state: &AppState) -> Result<RuntimeCancellation,
     })
 }
 
-fn runtime_entrypoint(app: &AppHandle) -> Result<PathBuf, String> {
+fn runtime_override_path() -> Option<PathBuf> {
+    local_app_data_dir().map(|root| root.join("hmCodex").join("runtime-override.json"))
+}
+
+fn load_runtime_override_entrypoint() -> Option<PathBuf> {
+    let path = runtime_override_path()?;
+    let raw = fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let entry = value.get("entrypoint").and_then(Value::as_str)?.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(entry);
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn runtime_entrypoint_with_mode(app: &AppHandle) -> Result<(PathBuf, &'static str), String> {
     let resolve_entry = |candidate: PathBuf| {
         let resolved = normalize_existing_file(candidate);
         append_desktop_log(&(String::from("runtime entrypoint=") + &resolved.display().to_string()));
@@ -3744,53 +3764,95 @@ fn runtime_entrypoint(app: &AppHandle) -> Result<PathBuf, String> {
     if let Ok(path) = std::env::var("DDA_RUNTIME_ENTRY") {
         let candidate = PathBuf::from(path);
         if candidate.is_file() {
-            return Ok(resolve_entry(candidate));
+            return Ok((resolve_entry(candidate), "env"));
         }
         return Err("DDA_RUNTIME_ENTRY 不是有效文件".to_string());
     }
+    if let Some(override_entry) = load_runtime_override_entrypoint() {
+        return Ok((resolve_entry(override_entry), "override"));
+    }
     let current = std::env::current_dir().map_err(|error| format!("无法读取当前目录: {error}"))?;
-    // Directly launched debug binaries must use their enclosing checkout,
-    // rather than a stale resource copy from the last desktop build.
     if cfg!(debug_assertions) {
         if let Ok(executable) = std::env::current_exe() {
             for ancestor in executable.ancestors().skip(1) {
                 let candidate = ancestor.join("runtime/src/index.mjs");
                 if ancestor.join("desktop/src-tauri/Cargo.toml").is_file() && candidate.is_file() {
-                    return Ok(resolve_entry(candidate));
+                    return Ok((resolve_entry(candidate), "workspace"));
                 }
             }
         }
     }
     let mut candidates = Vec::with_capacity(8);
-    // In development, prefer the caller's mapped-drive checkout. Tauri's
-    // resource_dir may already be canonicalized to UNC and is slower.
-    candidates.push(current.join("runtime/src/index.mjs"));
-    // During `tauri dev` the resource directory can be laid out relative to
-    // the target directory; keep the executable-relative lookup as a fallback
-    // so launching the binary from a shortcut or installer still finds the
-    // bundled runtime regardless of the process working directory.
+    candidates.push((current.join("runtime/src/index.mjs"), "workspace"));
     if let Ok(executable) = std::env::current_exe() {
         if let Some(parent) = executable.parent() {
             candidates.extend([
-                parent.join("runtime/src/index.mjs"),
-                parent.join("_up_/_up_/runtime/src/index.mjs"),
-                parent.join("../../../../runtime/src/index.mjs"),
+                (parent.join("runtime/src/index.mjs"), "bundled"),
+                (parent.join("_up_/_up_/runtime/src/index.mjs"), "bundled"),
+                (parent.join("../../../../runtime/src/index.mjs"), "workspace"),
             ]);
         }
     }
     if let Ok(resource_dir) = app.path().resource_dir() {
-        candidates.push(resource_dir.join("runtime/src/index.mjs"));
+        candidates.push((resource_dir.join("runtime/src/index.mjs"), "bundled"));
     }
     candidates.extend([
-        current.join("../runtime/src/index.mjs"),
-        current.join("../../runtime/src/index.mjs"),
-        current.join("../../../runtime/src/index.mjs"),
+        (current.join("../runtime/src/index.mjs"), "workspace"),
+        (current.join("../../runtime/src/index.mjs"), "workspace"),
+        (current.join("../../../runtime/src/index.mjs"), "workspace"),
     ]);
     candidates
         .into_iter()
-        .find(|candidate| candidate.is_file())
-        .map(resolve_entry)
+        .find(|(candidate, _)| candidate.is_file())
+        .map(|(candidate, mode)| (resolve_entry(candidate), mode))
         .ok_or_else(|| "找不到 runtime/src/index.mjs，请设置 DDA_RUNTIME_ENTRY".to_string())
+}
+
+fn runtime_entrypoint(app: &AppHandle) -> Result<PathBuf, String> {
+    runtime_entrypoint_with_mode(app).map(|(path, _)| path)
+}
+
+#[tauri::command]
+fn get_runtime_info(app: AppHandle) -> Result<Value, String> {
+    let (entrypoint, mode) = runtime_entrypoint_with_mode(&app)?;
+    let override_path = load_runtime_override_entrypoint().map(|p| p.display().to_string());
+    Ok(serde_json::json!({
+        "ok": true,
+        "entrypoint": entrypoint.display().to_string(),
+        "mode": mode,
+        "overridePath": override_path
+    }))
+}
+
+#[tauri::command]
+fn set_runtime_override(app: AppHandle, path: Option<String>) -> Result<Value, String> {
+    let Some(override_file) = runtime_override_path() else {
+        return Err("无法解析 LOCALAPPDATA 目录".to_string());
+    };
+    let trimmed = path.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    if let Some(raw_target) = trimmed {
+        let raw_path = PathBuf::from(raw_target);
+        let candidate = if raw_path.is_dir() {
+            raw_path.join("runtime").join("src").join("index.mjs")
+        } else {
+            raw_path
+        };
+        if !candidate.is_file() || candidate.file_name().and_then(|n| n.to_str()) != Some("index.mjs") {
+            return Err("开发期 Runtime 路径必须是有效的 runtime/src/index.mjs 文件或其所在仓库根目录".to_string());
+        }
+        if let Some(parent) = override_file.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("创建配置目录失败: {error}"))?;
+        }
+        let resolved = normalize_existing_file(candidate);
+        let payload = serde_json::to_string_pretty(&serde_json::json!({
+            "entrypoint": resolved.display().to_string()
+        }))
+        .map_err(|error| format!("序列化 runtime override 失败: {error}"))?;
+        fs::write(&override_file, payload).map_err(|error| format!("写入 runtime-override.json 失败: {error}"))?;
+    } else if override_file.is_file() {
+        fs::remove_file(&override_file).map_err(|error| format!("清除 runtime-override.json 失败: {error}"))?;
+    }
+    get_runtime_info(app)
 }
 
 fn normalize_existing_file(candidate: PathBuf) -> PathBuf {
@@ -5354,6 +5416,8 @@ pub fn run() {
             save_provider_model_catalog,
             configured_model_ids,
             runtime_process_status,
+            get_runtime_info,
+            set_runtime_override,
             context_sidecar_status,
             choose_workspace,
             set_workspace,

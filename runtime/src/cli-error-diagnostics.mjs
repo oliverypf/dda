@@ -3,13 +3,16 @@ const CLI_ARG_SYNTAX_RE = /(?:unknown switch|unknown option|unrecognized option|
 const AUTH_PERMISSION_RE = /(?:authentication failed|permission denied|publickey|could not read username|no anonymous write access|http(?:s)?\s+(?:401|403)\b|unauthorized|forbidden|access is denied)/iu;
 const GIT_CONFLICT_LOCK_RE = /(?:non-fast-forward|updates were rejected|failed to push some refs|automatic merge failed|merge conflict|index\.lock|another git process seems to be running)/iu;
 const MISSING_DEP_RE = /(?:is not recognized as an internal or external command|command not found|cannot find module|err_module_not_found|modulenotfounderror|no such file or directory)/iu;
+const DEVECO_LICENSE_RE = /(?:devecocli\s+emulator\s+license\s+accept|HarmonyOS_Software_Service_Agreement|license\s+agreement\s+must\s+be\s+accepted|please\s+accept\s+the\s+.*license)/iu;
+const DEVECO_SIGN_INCONSISTENT_RE = /install\s+sign\s+info\s+inconsistent/iu;
+const DEVECO_DEVICE_SELECTION_RE = /(?:no\s+active\s+devices|multiple\s+devices\s+connected|specify\s+a\s+target\s+device)/iu;
 
 const GIT_GLOBAL_VALUE_FLAGS = new Set([
   '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path'
 ]);
 
 const normalizeCommandKey = (command, args = []) => {
-  const base = String(command ?? '').trim().replaceAll('\\', '/').split('/').pop()?.replace(/\.exe$/iu, '').toLowerCase() || 'command';
+  const base = String(command ?? '').trim().replaceAll('\\', '/').split('/').pop()?.replace(/\.(?:exe|cmd|bat)$/iu, '').toLowerCase() || 'command';
   const argList = Array.isArray(args) ? args.map(String) : [];
   if (base === 'git') {
     for (let i = 0; i < argList.length; i += 1) {
@@ -32,6 +35,32 @@ export const classifyCliFailure = ({ command, args = [], exitCode, stdout = '', 
   const combined = `${stderr}\n${stdout}`.trim();
   const commandKey = normalizeCommandKey(command, args);
 
+  if (commandKey.startsWith('devecocli')) {
+    if (DEVECO_LICENSE_RE.test(combined)) {
+      return {
+        category: 'DEVECO_LICENSE_REQUIRED',
+        commandKey,
+        circuitBreakable: true,
+        hint: 'DevEco emulator/SDK license agreement requires interactive TTY confirmation. Do NOT retry; instruct the user to run `devecocli emulator license accept` in their terminal first.'
+      };
+    }
+    if (DEVECO_SIGN_INCONSISTENT_RE.test(combined)) {
+      return {
+        category: 'DEVECO_SIGN_INCONSISTENT',
+        commandKey,
+        circuitBreakable: false,
+        hint: 'Existing app on the device has a different signing key (`install sign info inconsistent`). Re-run with `devecocli run --uninstall`.'
+      };
+    }
+    if (DEVECO_DEVICE_SELECTION_RE.test(combined)) {
+      return {
+        category: 'DEVECO_DEVICE_SELECTION',
+        commandKey,
+        circuitBreakable: true,
+        hint: 'Target HarmonyOS device is missing or ambiguous. Run `devecocli device list` / `devecocli emulator list`, ensure an emulator or USB device is active, and pass `--device <name|serial>` (or `-t <serial>` for `device view`).'
+      };
+    }
+  }
   if (AUTH_PERMISSION_RE.test(combined)) {
     return {
       category: 'AUTH_OR_PERMISSION',

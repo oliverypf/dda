@@ -27,7 +27,7 @@ const requestsRepair = (prompt) => {
       || ['修复', '修正', '修好', '修改实现'].some(word => text.includes(word));
   });
 };
-import { classifyReadOnlyGitCommand } from '../decision/workspace-context.mjs';
+import { classifyReadOnlyShellCommand } from '../decision/workspace-context.mjs';
 import { nodeProcessIntent } from '../decision/process-intent.mjs';
 import { validateTaskPrompt, MAX_INTERNAL_PROMPT_CHARS } from '../task-harness.mjs';
 import { RECOVERABLE_TOOL_ERROR_CODES, isRecoverableToolError } from '../rule-verifier.mjs';
@@ -1254,7 +1254,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
       };
       const reviewCall = async (call, hostCallId, round, effectView, toolDefinition) => {
         const commandInspection = call.name === 'shell.execute' && toolDefinition && toolDefinition.metadata?.available !== false
-          ? classifyReadOnlyGitCommand(effectView.request) : undefined;
+          ? classifyReadOnlyShellCommand(effectView.request) : undefined;
         const readRequest = readOnlyStep || queryTask || executionProfileId === EXECUTION_PROFILE_RESEARCH;
         const networkMutation = readRequest && effectView.name === 'network.request'
           && !['GET', 'HEAD'].includes(String(effectView.request.method ?? 'GET').toUpperCase());

@@ -96,6 +96,20 @@ export const CONNECTOR_TEMPLATES = Object.freeze([
     secretEnv: Object.freeze({}),
     readOnlyTools: Object.freeze([]),
     allowWrite: false
+  }),
+  Object.freeze({
+    templateId: 'deveco-mcp',
+    id: 'deveco-mcp',
+    name: '鸿蒙 DevEco MCP（语法检查）',
+    description: '通过 devecocli serve mcp 启动本地 HarmonyOS MCP 服务，为智能体提供 ArkTS / C++ 只读语法检查（check）能力。',
+    type: 'mcp',
+    transport: 'stdio',
+    command: 'devecocli',
+    args: Object.freeze(['serve', 'mcp']),
+    env: Object.freeze({}),
+    secretEnv: Object.freeze({}),
+    readOnlyTools: Object.freeze(['check']),
+    allowWrite: false
   })
 ]);
 

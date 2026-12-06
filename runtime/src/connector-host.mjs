@@ -1,6 +1,7 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { CAPABILITIES, SAFETY_ERROR_CODES, SafetyError } from './runtime-safety-monitor.mjs';
+import { resolveWindowsProcessCommand } from './platform/windows-command.mjs';
 import {
   MAX_CONNECTOR_TOOLS,
   connectorSecretStatus,
@@ -46,7 +47,14 @@ const safeSchema = (schema, depth = 0) => {
 
 const safeStdioBaseEnv = (env = process.env) => {
   const result = {};
-  for (const key of ['PATH', 'Path', 'PATHEXT', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'ComSpec', 'HOME', 'USERPROFILE']) {
+  for (const key of [
+    'PATH', 'Path', 'PATHEXT', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'ComSpec',
+    'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CACHE_HOME',
+    'ProgramFiles', 'ProgramFiles(x86)',
+    'DEVECO_HOME', 'DEVECO_PATH', 'DEVECO_CLI_STUDIO_PATH',
+    'DEVECO_CLI_CLT_PATH', 'DEVECO_SDK_HOME', 'DEVECO_CLI_SKIP_VERSION_CHECK',
+    'OHOS_SDK_HOME', 'OHPM_HOME', 'HVIGOR_USER_HOME', 'JAVA_HOME'
+  ]) {
     if (typeof env[key] === 'string') result[key] = env[key];
   }
   return result;
@@ -868,12 +876,19 @@ function registerHttpConnectorTools({
   return registered;
 }
 
-function createMcpClientTransport(connector, { env, secrets, fetchImpl = globalThis.fetch, allowPrivateHostsForTest = false }) {
+async function createMcpClientTransport(connector, { env, secrets, fetchImpl = globalThis.fetch, allowPrivateHostsForTest = false }) {
   if (connector.transport === 'stdio') {
     const { childEnv, secretValues } = resolveStdioEnv(connector, { env, secrets });
-    const transport = new StdioClientTransport({
+    const resolved = await resolveWindowsProcessCommand({
       command: connector.command,
-      args: connector.args ?? [],
+      args: connector.args ?? []
+    }, { appDataDir: env?.APPDATA ?? process.env.APPDATA }).catch(() => ({
+      command: connector.command,
+      args: connector.args ?? []
+    }));
+    const transport = new StdioClientTransport({
+      command: resolved.command,
+      args: resolved.args ?? [],
       cwd: connector.cwd,
       env: childEnv,
       stderr: 'pipe'
@@ -1040,7 +1055,7 @@ export class ConnectorHost {
     onLeaseFailed
   }) {
     const client = new Client({ name: 'dda', version: '0.1.0' });
-    const { transport, secretValues, targetHost, targetScheme } = createMcpClientTransport(connector, {
+    const { transport, secretValues, targetHost, targetScheme } = await createMcpClientTransport(connector, {
       env: this.#env,
       secrets: this.#secrets,
       fetchImpl: this.#fetchImpl,
@@ -1257,7 +1272,7 @@ export async function testConnectorConnection(connector, {
   const client = new Client({ name: 'dda-probe', version: '0.1.0' });
   let secretValues = [];
   try {
-    const created = createMcpClientTransport(connector, {
+    const created = await createMcpClientTransport(connector, {
       env,
       secrets,
       fetchImpl,

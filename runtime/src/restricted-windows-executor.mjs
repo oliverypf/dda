@@ -25,7 +25,11 @@ const SECRET_ENV = /(?:key|token|secret|password|credential|private|authorizatio
 const INHERITED_ENV_KEYS = Object.freeze([
   'PATH', 'Path', 'PATHEXT', 'SystemRoot', 'WINDIR',
   'TEMP', 'TMP', 'ComSpec', 'USERPROFILE', 'HOME',
-  'APPDATA', 'LOCALAPPDATA',
+  'APPDATA', 'LOCALAPPDATA', 'XDG_CACHE_HOME',
+  'ProgramFiles', 'ProgramFiles(x86)',
+  'DEVECO_HOME', 'DEVECO_PATH', 'DEVECO_CLI_STUDIO_PATH',
+  'DEVECO_CLI_CLT_PATH', 'DEVECO_SDK_HOME', 'DEVECO_CLI_SKIP_VERSION_CHECK',
+  'OHOS_SDK_HOME', 'OHPM_HOME', 'HVIGOR_USER_HOME', 'JAVA_HOME',
   'PROCESSOR_ARCHITECTURE', 'PROCESSOR_ARCHITEW6432',
   'NO_PROXY', 'no_proxy'
 ]);

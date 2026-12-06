@@ -449,9 +449,8 @@ const parseExpertsArg = async () => {
 const resolveCouncilOperation = () => {
   const explicit = argValue('--operation');
   if (explicit) return explicit.trim().toLowerCase();
-  const positional = currentArgs()[1];
-  if (positional && !positional.startsWith('-')) return positional.trim().toLowerCase();
-  return 'list';
+  const firstPositional = currentArgs().find((token) => !token.startsWith('--'));
+  return (firstPositional ?? 'list').trim().toLowerCase();
 };
 
 export async function runCouncilCommand() {

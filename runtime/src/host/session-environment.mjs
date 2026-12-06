@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { PluginRegistry, pluginManifest } from '../plugins/registry.mjs';
 import {
   architectureGroundingPluginManifest,
+  devecoCliPluginManifest,
   expertCouncilPluginManifest,
   presentationPluginManifest,
   shortDramaPluginManifest,
@@ -250,6 +251,7 @@ export const manifests = () => {
   registry.register(strategicPlanningPluginManifest());
   registry.register(skillAuthoringPluginManifest());
   registry.register(expertCouncilPluginManifest());
+  registry.register(devecoCliPluginManifest());
   const executorAgent = pluginManifest('task-runner', 'Cordis Task Runner', 'agent', ['task.run.readonly', 'task.run.controlled'], ['workspace.read.snapshot', 'tool.invoke.readonly', 'tool.invoke.controlled']);
   executorAgent.contributions[0].workflow = {
     roles: ['executor'],

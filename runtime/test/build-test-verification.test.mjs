@@ -475,3 +475,53 @@ test('recognizes package manager build and test invocations with leading options
   });
   assert.deepEqual(fallbackReceipt.artifacts.map(file => file.path), ['desktop/target/dda.exe']);
 });
+
+test('ignores unverified coverage notes and negated artifact clauses while deterministically checking pure and retry build summaries when Jev is disabled', async () => {
+  const exePath = 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe';
+  const failed = await recordBuildTestReceipt(processReceipt('shell.execute', {
+    command: 'npm', args: ['run', 'build:windows:full-local'], cwd: 'desktop'
+  }, '', { ok: false, exitCode: 1, cwd: 'desktop', stderr: 'error: cannot find macro `json`' }), 'build-fail-1', async () => undefined);
+  const succeeded = await recordBuildTestReceipt({
+    ...processReceipt('shell.execute', {
+      command: 'npm', args: ['run', 'build:windows:full-local'], cwd: 'desktop'
+    }, `DDA_BUILD_ARTIFACT ${JSON.stringify({ version: 1, path: exePath, disposition: 'GENERATED', sha256: digest })}`, { cwd: 'desktop' }),
+    startedAtMs: 300, endedAtMs: 400
+  }, 'build-ok-2', async () => ({ path: exePath, absolutePath: `/work/${exePath}`, sizeBytes: 12500480, modifiedAtMs: 350, sha256: digest }));
+
+  const reportText = [
+    'exe 编译已完成。首次构建失败于源码编译错误，修复后重跑 `npm run build:windows:full-local`，退出码为 **0**。',
+    '> 未覆盖项：本轮为裸 exe 路线（`bundle.targets: []`，日志无 `Running makensis`），因此没有生成 NSIS 安装包。',
+    '本轮仅产出裸 exe，未生成 NSIS 安装包。'
+  ].join('\n');
+
+  const prepared = prepareBuildTestVerification(reportText, [failed, succeeded]);
+  assert.deepEqual(prepared.checks, []);
+  const engine = createDecisionEngine({ enabled: false });
+  const judged = await engine.judgeBuildTestClaims({ claims: prepared.claims, runId: 'run-retry-exe' });
+  assert.equal(judged.length, 2);
+  assert.deepEqual(judged.map(c => c.status), ['PASS', 'PASS']);
+  assert.ok(judged[0].evidence.includes('build-ok-2'));
+  assert.ok(judged[1].evidence.includes('build-fail-1') && judged[1].evidence.includes('build-ok-2'));
+
+  // Extra unverified assertions must still remain UNKNOWN when Jev is disabled.
+  const extra = prepareBuildTestVerification('exe 编译已完成并已发布到公网。', [succeeded]);
+  const [extraCheck] = await engine.judgeBuildTestClaims({ claims: extra.claims, runId: 'run-extra' });
+  assert.equal(extraCheck.status, 'UNKNOWN');
+  assert.equal(extraCheck.code, 'BUILD_TEST_VERIFIER_UNAVAILABLE');
+
+  // Claiming exe completion without an observed .exe artifact stays UNKNOWN.
+  const noArtifact = { ...succeeded, artifacts: [] };
+  const missingExe = prepareBuildTestVerification('exe 编译已完成。', [noArtifact]);
+  const [missingExeCheck] = await engine.judgeBuildTestClaims({ claims: missingExe.claims, runId: 'run-no-exe' });
+  assert.equal(missingExeCheck.status, 'UNKNOWN');
+
+  // Lying about exit code 0 when the retry actually failed must FAIL.
+  const failedRetry = { ...failed, id: 'build-fail-2', startedAtMs: 300, endedAtMs: 400 };
+  const falseRetry = prepareBuildTestVerification(
+    '首次构建失败于源码编译错误，修复后重跑 `npm run build:windows:full-local`，退出码为 **0**。',
+    [failed, failedRetry]
+  );
+  const [falseRetryCheck] = await engine.judgeBuildTestClaims({ claims: falseRetry.claims, runId: 'run-false-retry' });
+  assert.equal(falseRetryCheck.status, 'FAIL');
+  assert.equal(falseRetryCheck.code, 'BUILD_TEST_CONCLUSION_CONFLICT');
+});

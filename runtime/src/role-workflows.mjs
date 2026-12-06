@@ -72,7 +72,7 @@ export function validateWorkflow(contribution) {
   }
 }
 
-export function resolveRoleWorkflows({ manifests = [], bindings = {}, prompt = '', toolNames = new Set() } = {}) {
+export function resolveRoleWorkflows({ manifests = [], bindings = {}, prompt = '', toolNames = new Set(), workspaceEntries = [] } = {}) {
   const normalizedTools = toolNames instanceof Set ? toolNames : new Set(toolNames ?? []);
   const available = (Array.isArray(manifests) ? manifests : []).flatMap((manifest) =>
     (Array.isArray(manifest?.contributions) ? manifest.contributions : [])
@@ -116,7 +116,8 @@ export function resolveRoleWorkflows({ manifests = [], bindings = {}, prompt = '
           && !explicitMentions.some((picked) => picked.ref === item.ref)
           && (matchesWorkflowPrompt(prompt, item.workflow.matches)
             || (item.ref === 'skill-workflows:skill-authoring' && isSkillManagementPrompt(prompt))
-            || (item.ref === 'council-workflows:expert-council' && isCouncilManagementPrompt(prompt))))
+            || (item.ref === 'council-workflows:expert-council' && isCouncilManagementPrompt(prompt))
+            || (item.ref === 'deveco-workflows:deveco-cli' && isHarmonyOsWorkspacePrompt(prompt, workspaceEntries))))
         .sort((left, right) => left.ref.localeCompare(right.ref));
       const matching = [...explicitMentions, ...keywordMatches].slice(0, MAX_AUTO_SKILLS_PER_ROLE);
       for (const item of matching) {
@@ -489,6 +490,104 @@ export const expertCouncilPluginManifest = () => ({
   ...pluginManifest('council-workflows', 'Expert Council Workflows', 'skill', []),
   contributions: [structuredClone(expertCouncilWorkflow)]
 });
+
+export const devecoCliWorkflow = Object.freeze({
+  id: 'deveco-cli',
+  type: 'skill',
+  capabilities: [],
+  permissions: [],
+  permissionCeiling: 'OBSERVE',
+  workflow: Object.freeze({
+    roles: ['planner', 'executor', 'critic'],
+    matches: [
+      'devecocli',
+      'deveco cli',
+      'deveco-cli',
+      'deveco',
+      'harmonyos',
+      'openharmony',
+      '鸿蒙',
+      'arkts',
+      'arkui',
+      'hvigor',
+      'hvigorw',
+      'ohpm',
+      'hdc',
+      'hilog',
+      'build-profile.json5',
+      'oh-package.json5',
+      'module.json5',
+      'entryability',
+      '鸿蒙文档',
+      '鸿蒙开发',
+      '鸿蒙应用',
+      '鸿蒙工程',
+      '鸿蒙模拟器',
+      '鸿蒙编译',
+      '鸿蒙构建',
+      '鸿蒙打包',
+      '鸿蒙日志',
+      'assemblehap',
+      '.hap',
+      '.hsp',
+      '.har'
+    ],
+    instructions: [
+      'HarmonyOS DevEco CLI (`devecocli`) workflow:',
+      '1. Prefer `devecocli` via `shell.execute` with separate argv (never wrap in `cmd /c`, `powershell`, or scratch scripts) over invoking raw `hvigorw`, `ohpm`, `hdc`, or emulator binaries directly. On Windows, DDA resolves bare `devecocli` directly to Node + `@deveco/deveco-cli/dist/cli.js` (`shell: false`).',
+      '2. Local HarmonyOS docs (READ-ONLY — query FIRST before guessing ArkTS/ArkUI APIs or configs):',
+      '   - `devecocli docs catalog [--format default|json]` (`harmonyos-guides`, `harmonyos-references`, `best-practices`, `harmonyos-faqs`, `harmonyos-releases`, `harmonyos-roadmap`).',
+      '   - `devecocli docs search <keywords...> [--catalog <name>] [--format default|json] [--limit <n>]`.',
+      '   - `devecocli docs read <documentId>` to read the full article by ID.',
+      '3. Project scaffold, build & clean:',
+      '   - Scaffold Empty Ability app: `devecocli create --app-name <Name> [--project-path <dir>] [--bundle-name <com.example.app>] [--api-level <>=17>]` (`--app-name`: `^[a-zA-Z][a-zA-Z0-9_]*$`; target dir must be empty if existing).',
+      '   - Build (set `timeoutMs` to `300000`–`900000` ms): `devecocli build` (single-module/single-`entry`, default `--product default --build-mode debug`), `devecocli build --modules <m1> <m2>@<target>` (`.hap`/`.hsp`/`.har`), `devecocli build --product <name> [--build-mode release]` (`.app`), `devecocli build clean`.',
+      '4. Devices, emulators, run & logs:',
+      '   - Devices (READ-ONLY): `devecocli device list`, `devecocli device view [-t <name|serial>]` (`-t` required on multi-device hosts).',
+      '   - Emulators: `devecocli emulator list`, `start <names...>`, `stop <names|serial...>`, `create <name> --device-type <phone|foldable|widefold|triplefold|tablet|2in1|2in1 foldable|wearable|tv> --os-version <ver> [--force]`, `delete <name>`, `image list [--device-type <type>] [--all] [--format table|json]`, `image download|remove --device-type <type> --os-version <ver>`, `license view`.',
+      '   - Deploy & launch (`timeoutMs`: `300000`–`600000` ms): `devecocli run [--module <m[@target]>] [--device <name|serial>] [--product <p>] [--build-mode <m>] [--ability <a>] [--uninstall] [--skip-build]`.',
+      '   - Logs: `devecocli log [--device <name|serial>] [--crash] [--level D|I|W|E|F] [--bundle-name <pkg>] [--keyword <kw>] [--from <30s|5m>] [--to <10s|2m>] [--tail <n>]`. Avoid `--follow` unless explicitly bounded by a short `timeoutMs`.',
+      '5. Skills, MCP & maintenance:',
+      '   - `devecocli skills list [-l]`, `find <kw>`, `add (--all | --skill <name>) [--agent <a,b>] [--project <path>] [--path <path>] [-f]`, `remove --skill <name> [...]`.',
+      '   - `devecocli init [--skill|--mcp] [--agent <a,b>] [--project <path>] [--path <path>] [-f]` (`--skill` and `--mcp` are mutually exclusive).',
+      '   - `devecocli serve mcp` hosts stdio MCP with the ArkTS/C++ `check` tool (available via DDA Connectors `deveco-mcp` template). Also `devecocli update`, `devecocli auth status|team list|login|logout` (v1.3+).',
+      '6. Troubleshooting guardrails (never loop blindly):',
+      '   - `error:install sign info inconsistent` -> re-run `devecocli run --uninstall`.',
+      '   - "Product/Build mode not found" or "Multiple/No entry module" -> check `build-profile.json5` and pass `--product` / `--modules` / `--module`.',
+      '   - "No active devices" / "Multiple devices connected" -> run `devecocli device list` / `emulator list`, then pass `--device` or `-t`.',
+      '   - `emulator start` / `image download` blocked on license -> NEVER auto-retry; tell user to run `devecocli emulator license accept` in an interactive TTY first.',
+      '   - `image download` (30+ min) or `emulator create` timeout -> NEVER auto-retry or edit SDK files; give user the manual command or DevEco Studio -> Device Manager step (`phone`/`foldable`/`widefold`/`triplefold` share one OS image).',
+      '   - Missing `devecocli` (`ENOENT`) -> tell user to install `npm install -g @deveco/deveco-cli@latest` (Node >= 18, DevEco Studio >= 6.1.0).'
+    ].join('\n')
+  })
+});
+
+export const devecoCliPluginManifest = () => ({
+  ...pluginManifest('deveco-workflows', 'DevEco CLI Workflows', 'skill', []),
+  contributions: [structuredClone(devecoCliWorkflow)]
+});
+
+const HARMONY_WORKSPACE_MARKERS = new Set(['build-profile.json5', 'oh-package.json5']);
+const HARMONY_WORKSPACE_ACTION_RE = /(?:编译|构建|打包|清理构建|运行(?:到|一下|应用|app)|部署|安装(?:到|应用|hap)|模拟器|真机|设备列表|设备信息|查看设备|崩溃日志|报错日志|运行日志|entry\s*模块|\b(?:build\s+clean|emulator|simulator|crash\s+log|run\s+(?:the\s+)?app|assemble\s*hap|entry\s+module)\b)/iu;
+const NON_HARMONY_BUILD_EXCLUSION_RE = /(?:\b(?:tauri|cargo|rustc|vitest|jest|pytest|webpack|vite|electron|msi|exe|dmg|rpm|deb|linux-cli|desktop|runtime)\b|单测|单元测试|桌面端|安装包|演示文稿|\bpptx?\b|短剧)/iu;
+
+export function hasHarmonyOsWorkspaceMarkers(workspaceEntries = []) {
+  if (!Array.isArray(workspaceEntries) || workspaceEntries.length === 0) return false;
+  return workspaceEntries.some((entry) => {
+    const raw = typeof entry === 'string' ? entry : entry?.path;
+    if (typeof raw !== 'string') return false;
+    const normalized = raw.replaceAll('\\', '/').replace(/^\.\//u, '').toLowerCase();
+    return HARMONY_WORKSPACE_MARKERS.has(normalized);
+  });
+}
+
+export function isHarmonyOsWorkspacePrompt(prompt, workspaceEntries = []) {
+  const text = String(prompt ?? '');
+  if (!text.trim() || !hasHarmonyOsWorkspaceMarkers(workspaceEntries)) return false;
+  if (!HARMONY_WORKSPACE_ACTION_RE.test(text)) return false;
+  if (NON_HARMONY_BUILD_EXCLUSION_RE.test(text)) return false;
+  return true;
+}
 
 const COUNCIL_MANAGEMENT_NOUN_RE = /(?:专家团|评审团|专家组|会诊团|\b(?:expert\s+council|expert\s+panel|agent\s+council|council)\b)/iu;
 const COUNCIL_MANAGEMENT_VERB_RE = /(?:创建|新建|组建并保存|保存|配置|制作|建立|编辑|更新|修改|删除|移除|管理|\b(?:create|new|save|register|update|edit|delete|remove|manage)\b)/iu;

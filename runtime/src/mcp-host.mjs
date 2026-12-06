@@ -3,6 +3,7 @@ import { isIP } from 'node:net';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { CAPABILITIES, SAFETY_ERROR_CODES, SafetyError } from './runtime-safety-monitor.mjs';
+import { resolveWindowsProcessCommand } from './platform/windows-command.mjs';
 
 const MAX_SERVERS = 16;
 const MAX_TOOLS_PER_SERVER = 64;
@@ -106,7 +107,14 @@ const contentText = (result) => {
 
 const safeStdioEnv = (provided, envRefs = []) => {
   const env = {};
-  for (const key of ['PATH', 'Path', 'PATHEXT', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'ComSpec']) {
+  for (const key of [
+    'PATH', 'Path', 'PATHEXT', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'ComSpec',
+    'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CACHE_HOME',
+    'ProgramFiles', 'ProgramFiles(x86)',
+    'DEVECO_HOME', 'DEVECO_PATH', 'DEVECO_CLI_STUDIO_PATH',
+    'DEVECO_CLI_CLT_PATH', 'DEVECO_SDK_HOME', 'DEVECO_CLI_SKIP_VERSION_CHECK',
+    'OHOS_SDK_HOME', 'OHPM_HOME', 'HVIGOR_USER_HOME', 'JAVA_HOME'
+  ]) {
     if (typeof process.env[key] === 'string') env[key] = process.env[key];
   }
   for (const key of Array.isArray(envRefs) ? envRefs : []) {
@@ -136,7 +144,11 @@ export class McpGovernedHost {
       const client = new Client({ name: 'dda', version: '0.1.0' });
       let transport;
       if (config.transport === 'stdio') {
-        transport = new StdioClientTransport({ command: config.command, args: config.args, cwd: config.cwd, env: safeStdioEnv(config.env, config.envRefs), stderr: 'pipe' });
+        const resolved = await resolveWindowsProcessCommand({
+          command: config.command,
+          args: config.args
+        }).catch(() => ({ command: config.command, args: config.args }));
+        transport = new StdioClientTransport({ command: resolved.command, args: resolved.args, cwd: config.cwd, env: safeStdioEnv(config.env, config.envRefs), stderr: 'pipe' });
       } else {
         const url = new URL(config.url);
         transport = new StreamableHTTPClientTransport(url, { fetch: serverFetch(url) });

@@ -26,7 +26,7 @@ const CLI_VERSION = '0.1.0';
 const PROTOCOL_VERSION = '1.0';
 const COMMANDS = new Set([
   'health', 'task', 'thread', 'thread-events', 'recovery', 'tools',
-  'cancel', 'memory', 'skill', 'connector', 'git-audit', 'diagnose', 'execution-state',
+  'cancel', 'memory', 'skill', 'council', 'connector', 'git-audit', 'diagnose', 'execution-state',
   'harness-events', 'model-profile', 'plugin',
   'support-info', 'support-bundle', 'dashboard', 'metrics', 'capacity', 'migrate-data'
 ]);
@@ -35,6 +35,7 @@ const SUBCOMMANDS = Object.freeze({
   cancel: new Set(['request', 'list']),
   memory: new Set(['list', 'get', 'add', 'verify', 'activate', 'deprecate', 'conflicts']),
   skill: new Set(['list', 'get', 'create', 'update', 'delete', 'import']),
+  council: new Set(['list', 'get', 'create', 'update', 'delete']),
   connector: new Set(['list', 'get', 'templates', 'create', 'add', 'update', 'delete', 'enable', 'disable', 'test', 'set-secret', 'clear-secret']),
   'git-audit': new Set(['list', 'snapshot', 'export', 'verify']),
   'execution-state': new Set(['list', 'get', 'cancel-approval']),
@@ -55,6 +56,7 @@ const HELP = `dda <command> [subcommand] [options]
   tools --workspace PATH [--tool NAME] [--input JSON]
   memory list|get|add|verify|activate|deprecate|conflicts
   skill list|get|create|update|delete|import [--skill-id ID] [--name NAME] [--description TEXT]
+  council list|get|create|update|delete [--council-id ID] [--name NAME] [--experts JSON|--experts-file PATH]
   connector list|get|templates|add|update|delete|enable|disable|test|set-secret|clear-secret [--connector-id ID]
   git-audit list|snapshot|export|verify [--run-id ID] [--workspace PATH]
   diagnose --thread-id ID | --run-id ID | --title TEXT
@@ -211,6 +213,11 @@ export async function main(argv, io = {}) {
   const stderr = io.stderr ?? process.stderr;
   const env = io.env ?? process.env;
   const isTTY = io.isTTY ?? Boolean(stderr.isTTY);
+  const stdoutIsTTY = io.stdoutIsTTY ?? Boolean(stdout.isTTY);
+  const colorAllowed = !env.NO_COLOR && env.TERM !== 'dumb';
+  const stderrColor = isTTY && colorAllowed;
+  const stdoutColor = stdoutIsTTY && colorAllowed;
+  const terminalWidth = Number.isInteger(stdout.columns) && stdout.columns > 20 ? stdout.columns : 84;
   // Terminal approval needs a human on both ends: questions go to stderr and
   // answers come from stdin. A piped stdin can never answer a y/N prompt.
   const stdin = io.stdin ?? process.stdin;
@@ -413,6 +420,15 @@ export async function main(argv, io = {}) {
   if (parsed.options.file) runtimeArgs.push('--file', parsed.options.file);
   if (parsed.options.markdown) runtimeArgs.push('--markdown', parsed.options.markdown);
   if (parsed.options.skillsDir) runtimeArgs.push('--skills-dir', parsed.options.skillsDir);
+  if (parsed.options.councilId) runtimeArgs.push('--council-id', parsed.options.councilId);
+  if (parsed.options.councilsDir) runtimeArgs.push('--councils-dir', parsed.options.councilsDir);
+  if (parsed.options.rounds) runtimeArgs.push('--rounds', parsed.options.rounds);
+  if (parsed.options.modelDiversity) runtimeArgs.push('--model-diversity', parsed.options.modelDiversity);
+  if (parsed.options.modelIds) runtimeArgs.push('--model-ids', parsed.options.modelIds);
+  if (parsed.options.chairModelId) runtimeArgs.push('--chair-model-id', parsed.options.chairModelId);
+  if (parsed.options.chairModelTier) runtimeArgs.push('--chair-model-tier', parsed.options.chairModelTier);
+  if (parsed.options.experts) runtimeArgs.push('--experts', parsed.options.experts);
+  if (parsed.options.expertsFile) runtimeArgs.push('--experts-file', parsed.options.expertsFile);
   if (parsed.options.connectorId) runtimeArgs.push('--connector-id', parsed.options.connectorId);
   if (parsed.options.connectorType) runtimeArgs.push('--connector-type', parsed.options.connectorType);
   if (parsed.options.template) runtimeArgs.push('--template', parsed.options.template);
@@ -472,6 +488,7 @@ export async function main(argv, io = {}) {
 
   const seen = new Set();
   let finalResult;
+  let emittedHumanEvents = false;
   // A CONTROLLED task that fails after a declined or expired approval exits
   // with the contract's approval code (5), not a generic runtime error.
   let approvalDeclined = false;
@@ -513,7 +530,10 @@ export async function main(argv, io = {}) {
             if (classification.unsupported) unsupportedEvent = classification;
           }
           if (format === 'jsonl') emitJson(event);
-          else if (!parsed.options.quiet && event.kind !== 'runtime.heartbeat') stderr.write(`${humanEventLine(event)}\n`);
+          else if (!parsed.options.quiet && event.kind !== 'runtime.heartbeat') {
+            emittedHumanEvents = true;
+            stderr.write(`${humanEventLine(event, { color: stderrColor })}\n`);
+          }
           if (event.kind === 'approval.requested' && approvalMode === 'prompt') stderr.write(`${describeApproval(event)}\n`);
           if (event.kind === 'clarification.requested' && approvalMode === 'prompt') stderr.write(`${describeClarification(event)}\n`);
           return;
@@ -590,7 +610,10 @@ export async function main(argv, io = {}) {
         if (permission.wide && !parsed.options.quiet) stderr.write('警告  数据目录权限过宽\n');
         stdout.write(`健康检查通过  ${result.model?.provider ?? ''} ${result.model?.model ?? ''}\n`);
       } else {
-        stdout.write(formatHumanCommandResult(parsed.command, parsed.subcommand, result));
+        if (parsed.command === 'task' && emittedHumanEvents && !parsed.options.quiet) {
+          stderr.write('\n');
+        }
+        stdout.write(formatHumanCommandResult(parsed.command, parsed.subcommand, result, { color: stdoutColor, width: terminalWidth }));
       }
     } else if (parsed.command === 'health') {
       const permission = await directoryPermission(paths.dataDir());

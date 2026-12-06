@@ -164,7 +164,7 @@ import type { RuntimeEvent, WorkspaceGrant } from './domain/models';
 import { syncKeyedList, syncKeyedListIncrementally, syncRegionContent } from './ui/keyed-list';
 import { LiveTimeline } from './ui/live-timeline';
 import { renderMarkdown } from './ui/markdown';
-import { createTimelineCopyController } from './ui/timeline-copy';
+import { copyTimelineText, createTimelineCopyController } from './ui/timeline-copy';
 import { ComputerAccessController } from './domain/computer-access-controller';
 import { createComputerAccessControls } from './ui/computer-access-controls';
 import { ACCESS_PILL_ON, ACCESS_PILL_OFF, ACCESS_COMPOSER_NOTE_ON } from './domain/computer-access';
@@ -606,6 +606,57 @@ let skillEditId = '';
 let skillFormBusy = false;
 let skillFormNotice = '';
 let skillFormError = '';
+let customCouncils: RuntimeCouncilDefinition[] = [];
+let builtinCouncils: RuntimeCouncilDefinition[] = [];
+let councilListLoading = false;
+let councilListError = '';
+let councilFormOpen = false;
+let councilEditId = '';
+let councilFormBusy = false;
+let councilFormNotice = '';
+let councilFormError = '';
+let councilDraftMeta = {
+  councilId: '',
+  name: '',
+  description: '',
+  matches: '',
+  rounds: 2,
+  modelDiversity: 'auto' as 'auto' | 'single' | 'prefer_distinct',
+  modelIds: '',
+  chairModelId: ''
+};
+let councilDraftExperts: RuntimeCouncilExpertSpec[] = [];
+const defaultCouncilDraftExperts = (): RuntimeCouncilExpertSpec[] => [
+  { name: '架构与方案专家', role: 'Architecture Specialist', lens: '从整体架构、边界清晰度与可维护性维度独立评审方案并指出结构性缺陷。' },
+  { name: '安全与反方专家', role: 'Security & Risk Critic', lens: '主动寻找风险漏洞、隐藏假设、边界反例与权限/数据安全隐患。' },
+  { name: '工程落地专家', role: 'Pragmatic Implementer', lens: '评估实现复杂度、迁移成本、性能开销与最小验证探针，提出务实落地建议。' }
+];
+const captureCouncilFormDraft = (): void => {
+  const form = app.querySelector<HTMLFormElement>('[data-form="council-editor"]');
+  if (!form) return;
+  const data = new FormData(form);
+  councilDraftMeta = {
+    councilId: String(data.get('councilId') ?? '').trim(),
+    name: String(data.get('name') ?? ''),
+    description: String(data.get('description') ?? ''),
+    matches: String(data.get('matches') ?? ''),
+    rounds: Number(data.get('rounds') ?? 2) === 1 ? 1 : 2,
+    modelDiversity: (['auto', 'single', 'prefer_distinct'].includes(String(data.get('modelDiversity') ?? ''))
+      ? String(data.get('modelDiversity'))
+      : 'auto') as 'auto' | 'single' | 'prefer_distinct',
+    modelIds: String(data.get('modelIds') ?? ''),
+    chairModelId: String(data.get('chairModelId') ?? '')
+  };
+  const rows = [...form.querySelectorAll<HTMLElement>('[data-council-expert-row]')];
+  if (rows.length > 0) {
+    councilDraftExperts = rows.map((row) => ({
+      name: row.querySelector<HTMLInputElement>('input[data-expert-field="name"]')?.value ?? '',
+      role: row.querySelector<HTMLInputElement>('input[data-expert-field="role"]')?.value ?? '',
+      modelId: row.querySelector<HTMLInputElement>('input[data-expert-field="modelId"]')?.value ?? '',
+      lens: row.querySelector<HTMLTextAreaElement>('textarea[data-expert-field="lens"]')?.value ?? ''
+    }));
+  }
+};
 let governanceReadFailed = false;
 // Only an explicit server BLOCKED status counts; an older server without the
 // field is treated as having no status rather than as a blocked chain.
@@ -5068,7 +5119,7 @@ const renderMemoryPageContent = (): string => {
     : '<div class="memory-status-summary" aria-label="技能与记忆分类"><span>技能 ' + placed.skill.filter(experienceInEffect).length + ' 条已生效</span><span>记忆 ' + placed.memory.filter(experienceInEffect).length + ' 条已生效</span><span>已停止 ' + counts.retracted + '</span></div>'
       + (memoryListError ? '<div class="page-status memory-action-error" role="alert"><strong>记忆库没有读出来</strong><span>' + escapeHtml(memoryListError) + '</span></div>' : '');
   const editHint = memoryEditState ? '<div class="page-status memory-edit-hint"><strong>正在编辑 ' + escapeHtml(memoryEditState.memoryId) + '</strong><span>编辑会创建新版本，提交前请核对来源和敏感性。</span></div>' : '';
-  const dreamActions = '<div class="governance-actions"><button class="governance-button governance-button-primary" data-action="open-create-skill" ' + (desktopBridge.isNative() ? '' : 'disabled') + '>新建技能</button><button class="governance-button" data-action="run-dream" ' + (desktopBridge.isNative() ? '' : 'disabled') + '>运行一次整理</button>' + dreamMaintenanceToggle('停止后台', '启动后台') + '</div>';
+  const dreamActions = '<div class="governance-actions"><button class="governance-button governance-button-primary" data-action="open-create-council" ' + (desktopBridge.isNative() ? '' : 'disabled') + '>新建专家团</button><button class="governance-button governance-button-primary" data-action="open-create-skill" ' + (desktopBridge.isNative() ? '' : 'disabled') + '>新建技能</button><button class="governance-button" data-action="run-dream" ' + (desktopBridge.isNative() ? '' : 'disabled') + '>运行一次整理</button>' + dreamMaintenanceToggle('停止后台', '启动后台') + '</div>';
   const editingSkill = skillEditId ? customSkills.find((item) => item.id === skillEditId) : undefined;
   const skillEditorForm = skillFormOpen
     ? `<form class="memory-edit-form" data-form="skill-editor" data-skill-id="${escapeHtml(editingSkill?.id ?? '')}">
@@ -5104,6 +5155,103 @@ const renderMemoryPageContent = (): string => {
       </div>
     </article>`;
   };
+  const editingCouncil = councilEditId ? customCouncils.find((item) => item.id === councilEditId) : undefined;
+  const councilEditorForm = councilFormOpen
+    ? `<form class="memory-edit-form" data-form="council-editor" data-council-id="${escapeHtml(editingCouncil?.id ?? '')}">
+        <div class="route-heading"><div><span class="eyebrow">${editingCouncil ? '编辑自定义专家团' : '创建自定义专家团'}</span><h2>${editingCouncil ? escapeHtml(editingCouncil.name) : '新建可复用专家团（Expert Council）'}</h2></div></div>
+        <label>专家团标识（可选，小写字母/数字/连字符，如 harmony-security）<input type="text" name="councilId" value="${escapeHtml(councilDraftMeta.councilId)}" ${editingCouncil ? 'readonly' : ''} placeholder="留空则按名称自动生成" maxlength="64" /></label>
+        <label>专家团名称<input type="text" name="name" value="${escapeHtml(councilDraftMeta.name)}" placeholder="例如：鸿蒙安全红蓝评审团" maxlength="120" required /></label>
+        <label>一句话说明<input type="text" name="description" value="${escapeHtml(councilDraftMeta.description)}" placeholder="说明该专家团适用的评审或会诊场景" maxlength="500" required /></label>
+        <label>自动触发词（逗号分隔，命中后自动挂载；也可随时用 $id 调用）<input type="text" name="matches" value="${escapeHtml(councilDraftMeta.matches)}" placeholder="例如：鸿蒙安全评审, 星盾评审, harmony security" maxlength="600" /></label>
+        <div class="council-editor-grid">
+          <label>审议轮数
+            <select name="rounds">
+              <option value="2" ${councilDraftMeta.rounds === 2 ? 'selected' : ''}>2 轮（独立提案 → 交叉质疑 → 主席裁决）</option>
+              <option value="1" ${councilDraftMeta.rounds === 1 ? 'selected' : ''}>1 轮（快速独立会诊 → 主席裁决）</option>
+            </select>
+          </label>
+          <label>模型多样性策略
+            <select name="modelDiversity">
+              <option value="auto" ${councilDraftMeta.modelDiversity === 'auto' ? 'selected' : ''}>自动（遵循专家绑定与默认模型）</option>
+              <option value="prefer_distinct" ${councilDraftMeta.modelDiversity === 'prefer_distinct' ? 'selected' : ''}>优先多模型并发（从已配置模型轮询分配）</option>
+              <option value="single" ${councilDraftMeta.modelDiversity === 'single' ? 'selected' : ''}>单模型多视角</option>
+            </select>
+          </label>
+        </div>
+        <div class="council-editor-grid">
+          <label>模型池（可选，逗号分隔 modelId）<input type="text" name="modelIds" value="${escapeHtml(councilDraftMeta.modelIds)}" placeholder="留空使用默认模型，如 deepseek-reasoner, mimo-v2.5-pro" maxlength="320" /></label>
+          <label>主席模型（可选，modelId）<input type="text" name="chairModelId" value="${escapeHtml(councilDraftMeta.chairModelId)}" placeholder="留空使用当前主模型" maxlength="120" /></label>
+        </div>
+        <div class="council-editor-experts">
+          <div class="route-heading"><div><span class="eyebrow">专家阵容（2–5 位独立只读专家）</span><h3>成员角色与评审视角</h3></div>
+            <button type="button" class="governance-button" data-action="council-add-expert" ${councilDraftExperts.length >= 5 || councilFormBusy ? 'disabled' : ''}>+ 添加专家</button>
+          </div>
+          ${councilDraftExperts.map((expert, idx) => `<div class="council-editor-expert-row" data-council-expert-row="${idx}">
+            <div class="council-editor-expert-head">
+              <strong>专家 ${idx + 1}</strong>
+              <button type="button" class="governance-button governance-button-danger" data-action="council-remove-expert" data-expert-index="${idx}" ${councilDraftExperts.length <= 2 || councilFormBusy ? 'disabled' : ''}>移除</button>
+            </div>
+            <div class="council-editor-grid">
+              <label>专家名称<input type="text" data-expert-field="name" value="${escapeHtml(expert.name ?? '')}" placeholder="例如：红队攻击专家" maxlength="64" required /></label>
+              <label>角色定位<input type="text" data-expert-field="role" value="${escapeHtml(expert.role ?? '')}" placeholder="例如：Red Team Adversary" maxlength="80" /></label>
+              <label>绑定模型（可选）<input type="text" data-expert-field="modelId" value="${escapeHtml(expert.modelId ?? '')}" placeholder="留空按默认/模型池分配" maxlength="120" /></label>
+            </div>
+            <label>评审视角（lens）<textarea data-expert-field="lens" rows="2" maxlength="1200" required placeholder="说明这位专家独立审查的重点维度、质疑角度和关注风险">${escapeHtml(expert.lens ?? '')}</textarea></label>
+          </div>`).join('')}
+        </div>
+        ${councilFormError ? `<p class="panel-error" role="alert">${escapeHtml(councilFormError)}</p>` : ''}
+        <div class="governance-actions">
+          <button type="submit" class="governance-button governance-button-primary" ${councilFormBusy || !desktopBridge.isNative() ? 'disabled' : ''}>${councilFormBusy ? '保存中…' : (editingCouncil ? '保存更新' : '创建专家团')}</button>
+          <button type="button" class="governance-button" data-action="cancel-council-form" ${councilFormBusy ? 'disabled' : ''}>取消</button>
+        </div>
+      </form>`
+    : '';
+  const renderUserCouncilRow = (council: RuntimeCouncilDefinition): string => {
+    const triggers = council.matches.length ? `触发词：${council.matches.join('、')}` : `通过 $${council.id} 或 preset="${council.id}" 调用`;
+    const stateLabel = council.enabled ? '已启用' : '已停用';
+    const toggleLabel = council.enabled ? '停用' : '启用';
+    const diversityLabel = council.modelDiversity === 'prefer_distinct'
+      ? '优先多模型'
+      : council.modelDiversity === 'single'
+        ? '单模型多视角'
+        : '自动模型';
+    const expertSummary = council.experts.map((e) => `${e.name}${e.modelId ? ` (${e.modelId})` : ''}`).join(' / ');
+    return `<article class="run-history-row memory-row" data-council-def-id="${escapeHtml(council.id)}">
+      <div class="run-history-copy">
+        <strong>${escapeHtml(council.name)} <code>$${escapeHtml(council.id)}</code></strong>
+        <span>${escapeHtml(stateLabel)} · ${council.experts.length} 位专家 · ${council.rounds} 轮审议 · ${escapeHtml(diversityLabel)} · ${escapeHtml(triggers)}</span>
+        <p class="panel-note">${escapeHtml(council.description)}</p>
+        <p class="panel-note">阵容：${escapeHtml(expertSummary)}</p>
+        ${panelDetails('council-def:' + council.id, '查看专家详情与路径', panelFields([
+          ['路径', council.path ?? `councils/${council.id}.json`],
+          ...(council.modelIds?.length ? [['模型池', council.modelIds.join(', ')] as [string, unknown]] : []),
+          ...(council.chairModelId ? [['主席模型', council.chairModelId] as [string, unknown]] : []),
+          ...council.experts.map((e, i) => [`专家 ${i + 1} · ${e.name}`, `${e.role || e.name}${e.modelId ? ` [${e.modelId}]` : ''} — ${e.lens}`] as [string, unknown])
+        ]), true)}
+      </div>
+      <div class="governance-actions">
+        <button class="governance-button governance-button-primary" data-action="use-council-in-composer" data-council-id="${escapeHtml(council.id)}">对话中使用</button>
+        <button class="governance-button" data-action="edit-council" data-council-id="${escapeHtml(council.id)}" ${councilFormBusy || !desktopBridge.isNative() ? 'disabled' : ''}>编辑</button>
+        <button class="governance-button" data-action="toggle-council-enabled" data-council-id="${escapeHtml(council.id)}" data-next-enabled="${council.enabled ? 'false' : 'true'}" ${councilFormBusy || !desktopBridge.isNative() ? 'disabled' : ''}>${toggleLabel}</button>
+        <button class="governance-button governance-button-danger" data-action="delete-council" data-council-id="${escapeHtml(council.id)}" ${councilFormBusy || !desktopBridge.isNative() ? 'disabled' : ''}>删除</button>
+      </div>
+    </article>`;
+  };
+  const customCouncilsSection = `<section class="memory-placement" data-section="custom-councils">
+    <div class="route-heading"><div><span class="eyebrow">防锚定独立提案 · 交叉质疑 · 主席裁决</span><h2>自定义专家团</h2></div><span class="route-count">${customCouncils.length} 个</span></div>
+    <p class="panel-purpose">把常用评审阵容保存为可复用专家团（2–5 位独立只读专家），命中触发词或输入 <code>$专家团ID</code> 即可直接召集；也可以直接在对话里让 DDA 帮你创建。</p>
+    ${councilFormNotice ? `<div class="page-status"><strong>${escapeHtml(councilFormNotice)}</strong></div>` : ''}
+    ${councilListError ? `<div class="page-status memory-action-error" role="alert"><strong>专家团列表读取失败</strong><span>${escapeHtml(councilListError)}</span></div>` : ''}
+    ${councilEditorForm}
+    <div class="run-history-list">${
+      customCouncils.length
+        ? customCouncils.map(renderUserCouncilRow).join('')
+        : (councilListLoading
+            ? '<div class="page-status page-status-loading"><i data-lucide="loader-circle" class="spin"></i><span>正在读取专家团库…</span></div>'
+            : '<div class="page-status page-status-empty"><strong>还没有自定义专家团</strong><span>点击上方“新建专家团”，或在对话中告诉 DDA“帮我创建一个由 … 组成的专家团”。</span></div>')
+    }</div>
+    ${builtinCouncils.length ? panelDetails('builtin-councils-catalog', `查看 DDA 内置专家团（${builtinCouncils.length} 套）`, '<div class="run-history-list">' + builtinCouncils.map((council) => `<article class="run-history-row"><div class="run-history-copy"><strong>${escapeHtml(council.name)} <code>${escapeHtml(council.id)}</code></strong><span>内置 · ${council.experts.length} 位专家 · ${escapeHtml(council.experts.map((e) => e.name).join(' / '))}</span><p class="panel-note">${escapeHtml(council.description)}</p></div><div class="governance-actions"><button class="governance-button" data-action="use-builtin-council-in-composer" data-council-id="${escapeHtml(council.id)}" data-council-name="${escapeHtml(council.name)}">对话中使用</button></div></article>`).join('') + '</div>', true) : ''}
+  </section>`;
   const customSkillsSection = `<section class="memory-placement" data-section="custom-skills">
     <div class="route-heading"><div><span class="eyebrow">标准 SKILL.md · 自动挂载</span><h2>自定义技能</h2></div><span class="route-count">${customSkills.length} 个</span></div>
     <p class="panel-purpose">把固定流程、规范或模板保存成可复用技能。命中触发词或输入 <code>$技能ID</code> 时会自动注入执行上下文；也可以直接在对话里让 DDA 帮你创建。</p>
@@ -5122,6 +5270,7 @@ const renderMemoryPageContent = (): string => {
   return '<div class="page-placeholder"><div class="memory-page-heading"><div><span class="eyebrow">供后续任务参考</span><h1>技能与记忆</h1></div>' + dreamActions + '</div><p class="panel-purpose">自定义技能以标准 SKILL.md 保存在 DDA 技能库中，支持触发词自动挂载或 $id 显式调用。和具体项目绑在一起的经验记成项目技能，通用规则留在记忆里。</p>'
     + (governanceReadFailed ? '<div class="page-status memory-action-error" role="alert"><strong>刷新未完成</strong><span>无法读取最新治理状态，当前显示上次读取的记录。请重新读取后核对。</span><button class="secondary-button" data-action="refresh-governance">重新读取</button></div>' : '')
     + (memoryActionError ? '<div class="page-status memory-action-error" role="alert"><strong>操作未完成</strong><span>请求未成功返回，结果尚未确认。请先刷新治理状态核对，再决定是否重试；页面保留上次读取的记录。</span><button class="secondary-button" data-action="refresh-governance">刷新治理状态</button></div>' : '')
+    + customCouncilsSection
     + customSkillsSection
     + statusSummary + editHint
     + section('skill', '项目技能', '已经跑通的做法会写明属于哪个项目。之后在那个项目里做同类任务时会直接参考。', placed.skill)
@@ -6337,6 +6486,28 @@ const refreshSkillList = async (): Promise<void> => {
   }
 };
 
+let councilListSeq = 0;
+const refreshCouncilList = async (): Promise<void> => {
+  if (!desktopBridge.isNative()) return;
+  const seq = ++councilListSeq;
+  councilListLoading = true;
+  councilListError = '';
+  if (activePage === 'memory') renderWithFallback();
+  try {
+    const councils = await desktopBridge.listCouncils('all');
+    if (seq !== councilListSeq) return;
+    councilListLoading = false;
+    customCouncils = councils.filter((item) => item.source === 'user');
+    builtinCouncils = councils.filter((item) => item.source === 'builtin');
+    if (activePage === 'memory') renderWithFallback();
+  } catch (error) {
+    if (seq !== councilListSeq) return;
+    councilListLoading = false;
+    councilListError = compactError(error);
+    if (activePage === 'memory') renderWithFallback();
+  }
+};
+
 const loadPageDetails = async (): Promise<void> => {
   if (!contextVisible && !['runs', 'memory', 'safety', 'diagnostics'].includes(activePage)) return;
   // Recovery must own the command slot before optional dashboard rebuilds.
@@ -6344,6 +6515,7 @@ const loadPageDetails = async (): Promise<void> => {
   if (activePage === 'memory') {
     void refreshMemoryList();
     void refreshSkillList();
+    void refreshCouncilList();
   }
   if (anyTaskRunning()) return;
   if (!dashboardDetailsLoaded) await refreshDashboard();
@@ -9565,6 +9737,35 @@ app.addEventListener('click', (event) => {
     void copyTimelineItem(actionElement.dataset.itemId ?? '', actionElement);
     return;
   }
+  if (action === 'copy-code-block' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    const codeText = actionElement.closest('.markdown-code-block')?.querySelector('pre code')?.textContent ?? '';
+    if (!codeText) return;
+    void copyTimelineText(codeText).then(() => {
+      if (!actionElement.isConnected) return;
+      actionElement.dataset.copyState = 'copied';
+      actionElement.textContent = '已复制';
+      actionElement.title = '已复制代码';
+      actionElement.setAttribute('aria-label', '已复制代码');
+      window.setTimeout(() => {
+        if (!actionElement.isConnected) return;
+        delete actionElement.dataset.copyState;
+        actionElement.textContent = '复制';
+        actionElement.title = '复制代码';
+        actionElement.setAttribute('aria-label', '复制代码');
+      }, 1500);
+    }).catch(() => {
+      if (!actionElement.isConnected) return;
+      actionElement.dataset.copyState = 'error';
+      actionElement.textContent = '失败';
+      window.setTimeout(() => {
+        if (!actionElement.isConnected) return;
+        delete actionElement.dataset.copyState;
+        actionElement.textContent = '复制';
+      }, 1500);
+    });
+    return;
+  }
   if (sessionStatsPanel && !target?.closest('[data-model-cache="composer"]')) {
     sessionStatsPanel = '';
     refreshComposerCache();
@@ -10216,6 +10417,127 @@ app.addEventListener('click', (event) => {
   if (action === 'select-thread') { captureSettingsDraft(); if (settingsVisible) closeSettings(); void selectThread(actionElement?.dataset.threadId ?? ''); }
   if (action === 'refresh-execution-state') void refreshExecutionState();
   if (action === 'refresh-governance') void refreshGovernance();
+  if (action === 'open-create-council') {
+    councilEditId = '';
+    councilFormError = '';
+    councilFormNotice = '';
+    councilDraftMeta = {
+      councilId: '',
+      name: '',
+      description: '',
+      matches: '',
+      rounds: 2,
+      modelDiversity: 'auto',
+      modelIds: '',
+      chairModelId: ''
+    };
+    councilDraftExperts = defaultCouncilDraftExperts();
+    councilFormOpen = true;
+    render();
+    return;
+  }
+  if (action === 'cancel-council-form') {
+    councilFormOpen = false;
+    councilEditId = '';
+    councilFormError = '';
+    render();
+    return;
+  }
+  if (action === 'council-add-expert') {
+    captureCouncilFormDraft();
+    if (councilDraftExperts.length < 5) {
+      councilDraftExperts.push({ name: '', role: '', modelId: '', lens: '' });
+      render();
+    }
+    return;
+  }
+  if (action === 'council-remove-expert') {
+    captureCouncilFormDraft();
+    const index = Number(actionElement?.dataset.expertIndex ?? -1);
+    if (councilDraftExperts.length > 2 && index >= 0 && index < councilDraftExperts.length) {
+      councilDraftExperts.splice(index, 1);
+      render();
+    }
+    return;
+  }
+  if (action === 'edit-council') {
+    const id = actionElement?.dataset.councilId ?? '';
+    const found = customCouncils.find((item) => item.id === id);
+    if (!found) return;
+    councilEditId = found.id;
+    councilFormError = '';
+    councilFormNotice = '';
+    councilDraftMeta = {
+      councilId: found.id,
+      name: found.name,
+      description: found.description,
+      matches: (found.matches ?? []).join(', '),
+      rounds: found.rounds === 1 ? 1 : 2,
+      modelDiversity: found.modelDiversity ?? 'auto',
+      modelIds: (found.modelIds ?? []).join(', '),
+      chairModelId: found.chairModelId ?? ''
+    };
+    councilDraftExperts = found.experts.map((expert) => ({
+      name: expert.name,
+      role: expert.role ?? '',
+      modelId: expert.modelId ?? '',
+      lens: expert.lens
+    }));
+    councilFormOpen = true;
+    render();
+    return;
+  }
+  if (action === 'use-council-in-composer' || action === 'use-builtin-council-in-composer') {
+    const id = actionElement?.dataset.councilId ?? '';
+    const councilName = actionElement?.dataset.councilName ?? '';
+    if (!id) return;
+    activePage = 'workbench';
+    localStorage.setItem('hmcodex.activePage', activePage);
+    render();
+    const promptInput = app.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+    if (promptInput) {
+      const prefix = action === 'use-council-in-composer'
+        ? `$${id} `
+        : `请使用「${councilName || id}」(preset=${id}) 专家团会诊：`;
+      const existing = promptInput.value;
+      if (!existing.includes(prefix.trim())) {
+        promptInput.value = existing.trim() ? `${prefix}${existing}` : prefix;
+      }
+      promptInput.focus();
+    }
+    return;
+  }
+  if (action === 'toggle-council-enabled' || action === 'delete-council') {
+    const id = actionElement?.dataset.councilId ?? '';
+    if (!id || councilFormBusy || !desktopBridge.isNative()) return;
+    councilFormBusy = true;
+    councilFormError = '';
+    councilFormNotice = '';
+    render();
+    void (async () => {
+      try {
+        if (action === 'toggle-council-enabled') {
+          const enabled = actionElement?.dataset.nextEnabled === 'true';
+          await desktopBridge.councilAction('update', { councilId: id, enabled });
+          councilFormNotice = enabled ? `已启用专家团 ${id}` : `已停用专家团 ${id}`;
+        } else {
+          await desktopBridge.councilAction('delete', { councilId: id });
+          if (councilEditId === id) {
+            councilFormOpen = false;
+            councilEditId = '';
+          }
+          councilFormNotice = `已删除专家团 ${id}`;
+        }
+        await refreshCouncilList();
+      } catch (error) {
+        councilFormError = compactError(error);
+      } finally {
+        councilFormBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
   if (action === 'open-create-skill') {
     skillEditId = '';
     skillFormError = '';
@@ -10304,6 +10626,10 @@ app.addEventListener('click', (event) => {
   const openFileButton = target?.closest<HTMLElement>('[data-open-workspace-file]');
   if (openFileButton?.dataset.openWorkspaceFile) {
     const targetPath = openFileButton.dataset.openWorkspaceFile;
+    if (!contextVisible) {
+      contextVisible = true;
+      render();
+    }
     void openWorkspaceEntry({ name: targetPath.split('/').pop() ?? targetPath, relativePath: targetPath, kind: 'FILE', sizeBytes: 0 });
   }
 });
@@ -10649,6 +10975,87 @@ app.addEventListener('submit', (event) => {
       } finally {
         pendingMemoryActions.delete(memoryId);
         syncMemoryActionControls();
+        render();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="council-editor"]')) {
+    event.preventDefault();
+    if (!desktopBridge.isNative() || councilFormBusy) return;
+    if (!form.reportValidity()) return;
+    captureCouncilFormDraft();
+    const editingId = (form.dataset.councilId ?? '').trim();
+    const councilId = editingId || councilDraftMeta.councilId.trim();
+    const name = councilDraftMeta.name.trim();
+    const description = councilDraftMeta.description.trim();
+    const matches = councilDraftMeta.matches
+      .split(/[,，;\n]+/u)
+      .map((item) => item.trim())
+      .filter((item) => item.length >= 2);
+    const modelIds = councilDraftMeta.modelIds
+      .split(/[,，;\n]+/u)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const chairModelId = councilDraftMeta.chairModelId.trim();
+    const experts: RuntimeCouncilExpertSpec[] = councilDraftExperts
+      .map((expert) => ({
+        name: expert.name.trim(),
+        ...(expert.role?.trim() ? { role: expert.role.trim() } : {}),
+        ...(expert.modelId?.trim() ? { modelId: expert.modelId.trim() } : {}),
+        lens: expert.lens.trim()
+      }))
+      .filter((expert) => expert.name && expert.lens);
+    if (!name || !description) {
+      councilFormError = '专家团名称和说明不能为空。';
+      render();
+      return;
+    }
+    if (experts.length < 2 || experts.length > 5) {
+      councilFormError = '专家团需要配置 2–5 位有效专家（每位专家需填写名称与评审视角）。';
+      render();
+      return;
+    }
+    councilFormBusy = true;
+    councilFormError = '';
+    councilFormNotice = '';
+    render();
+    void (async () => {
+      try {
+        if (editingId) {
+          await desktopBridge.councilAction('update', {
+            councilId: editingId,
+            name,
+            description,
+            matches,
+            rounds: councilDraftMeta.rounds,
+            modelDiversity: councilDraftMeta.modelDiversity,
+            modelIds,
+            chairModelId,
+            experts
+          });
+          councilFormNotice = `已更新专家团 ${editingId}`;
+        } else {
+          const created = await desktopBridge.councilAction('create', {
+            ...(councilId ? { councilId } : {}),
+            name,
+            description,
+            matches,
+            rounds: councilDraftMeta.rounds,
+            modelDiversity: councilDraftMeta.modelDiversity,
+            ...(modelIds.length > 0 ? { modelIds } : {}),
+            ...(chairModelId ? { chairModelId } : {}),
+            experts
+          });
+          councilFormNotice = `已创建专家团 ${created.council?.id ?? (councilId || name)}`;
+        }
+        councilFormOpen = false;
+        councilEditId = '';
+        await refreshCouncilList();
+      } catch (error) {
+        councilFormError = compactError(error);
+      } finally {
+        councilFormBusy = false;
         render();
       }
     })();
@@ -11122,4 +11529,7 @@ runtimeHydrationReady = (async () => {
 void Promise.all([historyStartupReady, runtimeHydrationReady, workspaceReady]).then(async () => {
   app.dataset.startupHydration = 'complete';
   if (desktopBridge.isNative() && model.runtime.runtimeReady) {
-    ensureDreamMaintenanceStar
+    ensureDreamMaintenanceStarted();
+    scheduleBackgroundDetails();
+  }
+});

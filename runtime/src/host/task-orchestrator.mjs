@@ -1292,29 +1292,6 @@ export async function runTask() {
   dynamicPluginLoader = wired.dynamicPluginLoader;
   dynamicPluginResults = wired.dynamicPluginResults;
   activeModelProvider = wired.activeModelProvider;
-  const roleWorkflows = resolveRoleWorkflows({
-    manifests: [
-      ...manifests(),
-      ...(wired.loadedDynamicManifests ?? []),
-      ...(wired.loadedUserSkillManifests ?? []),
-      ...(wired.loadedUserCouncilManifests ?? [])
-    ],
-    bindings: modelConfig.roleBindings ?? {},
-    prompt,
-    toolNames: new Set(toolRegistry.list().map((tool) => tool.name))
-  });
-  const selectedRoleWorkflows = Object.keys(roleWorkflows).length > 0
-    ? Object.fromEntries(Object.entries(roleWorkflows).map(([role, workflow]) => [role, workflow.refs]))
-    : undefined;
-  if (selectedRoleWorkflows) {
-    await trajectory.append({
-      runId,
-      kind: 'RoleWorkflowsSelected',
-      payload: { roles: selectedRoleWorkflows },
-      sensitivity: 'INTERNAL'
-    });
-    emitEvent('role.workflows_selected', { roles: selectedRoleWorkflows });
-  }
   const gitCommitOrPushRequested = isGitCommitOrPushRequest(prompt);
   const eagerWorkspaceForGitScope = gitCommitOrPushRequested
     && ![EXECUTION_PROFILE_READONLY, EXECUTION_PROFILE_LOOKUP, EXECUTION_PROFILE_RESEARCH].includes(executionProfileId);
@@ -1327,6 +1304,30 @@ export async function runTask() {
     || (resumeRequested && priorEvents.some(event => lineage.has(event.runId) && event.kind === 'TaskFileWritten'))) {
     // Manifest discovery, git commit-scope pre-collection, named-deliverable baselines, and plan reconciliation read project files here.
     await ensureProjectWorkspace();
+  }
+  const roleWorkflows = resolveRoleWorkflows({
+    manifests: [
+      ...manifests(),
+      ...(wired.loadedDynamicManifests ?? []),
+      ...(wired.loadedUserSkillManifests ?? []),
+      ...(wired.loadedUserCouncilManifests ?? [])
+    ],
+    bindings: modelConfig.roleBindings ?? {},
+    prompt,
+    toolNames: new Set(toolRegistry.list().map((tool) => tool.name)),
+    workspaceEntries: snapshot?.entries ?? []
+  });
+  const selectedRoleWorkflows = Object.keys(roleWorkflows).length > 0
+    ? Object.fromEntries(Object.entries(roleWorkflows).map(([role, workflow]) => [role, workflow.refs]))
+    : undefined;
+  if (selectedRoleWorkflows) {
+    await trajectory.append({
+      runId,
+      kind: 'RoleWorkflowsSelected',
+      payload: { roles: selectedRoleWorkflows },
+      sensitivity: 'INTERNAL'
+    });
+    emitEvent('role.workflows_selected', { roles: selectedRoleWorkflows });
   }
   const projectBuildCommand = (executableBuildRequest && !resumeRequested)
     ? await discoverProjectBuildCommand({ workspace, snapshot })

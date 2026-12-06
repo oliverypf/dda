@@ -192,7 +192,7 @@ export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
       });
       continue;
     }
-    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
       blocks.push({
         id: 'b-' + (blockId++),
@@ -213,6 +213,18 @@ export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
       while (index < lines.length && lines[index].trim().startsWith('>')) {
         quoteLines.push(cleanInlineMarkdown(lines[index].trim().replace(/^>\s?/, '')));
         index++;
+      }
+      if (quoteLines.length > 0) {
+        const calloutMatch = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$/i.exec(quoteLines[0]);
+        if (calloutMatch) {
+          const kind = calloutMatch[1].toUpperCase();
+          const label = kind === 'NOTE' ? '说明'
+            : kind === 'TIP' ? '提示'
+              : kind === 'IMPORTANT' ? '重要'
+                : kind === 'WARNING' ? '注意' : '警告';
+          const restFirst = calloutMatch[2] ? calloutMatch[2].trim() : '';
+          quoteLines[0] = restFirst ? `【${label}】${restFirst}` : `【${label}】`;
+        }
       }
       blocks.push({ id: 'b-' + (blockId++), kind: 'quote', text: quoteLines.join('\n') });
       continue;
@@ -240,7 +252,7 @@ export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
     const paraLines: string[] = [];
     while (index < lines.length) {
       const cur = lines[index].trim();
-      if (!cur || cur.startsWith('```') || /^(#{1,4})\s+/.test(cur) || cur.startsWith('>') ||
+      if (!cur || cur.startsWith('```') || /^(#{1,6})\s+/.test(cur) || cur.startsWith('>') ||
         /^(?:[-*+]\s+|\d+\.\s+)/.test(cur) || /^(?:---|\*\*\*|___)$/.test(cur)) {
         break;
       }

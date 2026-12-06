@@ -31,7 +31,291 @@ const PHASE_LABELS = Object.freeze({
   'run.cancelled': '取消'
 });
 
-export function humanEventLine(event) {
+const ANSI = Object.freeze({
+  reset: '\x1b[0m',
+  bold: '\x1b[1m',
+  dim: '\x1b[2m',
+  italic: '\x1b[3m',
+  underline: '\x1b[4m',
+  strike: '\x1b[9m',
+  red: '\x1b[31m',
+  green: '\x1b[32m',
+  yellow: '\x1b[33m',
+  blue: '\x1b[34m',
+  magenta: '\x1b[35m',
+  cyan: '\x1b[36m',
+  gray: '\x1b[90m'
+});
+
+const CALLOUT_STYLES = Object.freeze({
+  note: { label: '说明', color: ANSI.blue },
+  tip: { label: '提示', color: ANSI.green },
+  important: { label: '重要', color: ANSI.magenta },
+  warning: { label: '注意', color: ANSI.yellow },
+  caution: { label: '警告', color: ANSI.red }
+});
+
+const ANSI_STRIP_RE = /\x1b\[[0-9;]*m/gu;
+
+const paint = (text, codes, enabled) => (enabled && codes ? `${codes}${text}${ANSI.reset}` : text);
+
+const isWideCodePoint = (cp) => (
+  (cp >= 0x1100 && cp <= 0x115f)
+  || cp === 0x2329 || cp === 0x232a
+  || (cp >= 0x2e80 && cp <= 0x303e)
+  || (cp >= 0x3040 && cp <= 0xa4cf)
+  || (cp >= 0xac00 && cp <= 0xd7a3)
+  || (cp >= 0xf900 && cp <= 0xfaff)
+  || (cp >= 0xfe10 && cp <= 0xfe19)
+  || (cp >= 0xfe30 && cp <= 0xfe6f)
+  || (cp >= 0xff00 && cp <= 0xff60)
+  || (cp >= 0xffe0 && cp <= 0xffe6)
+  || (cp >= 0x1f300 && cp <= 0x1f9ff)
+  || (cp >= 0x20000 && cp <= 0x3fffd)
+);
+
+export function terminalDisplayWidth(value) {
+  const plain = String(value ?? '').replace(ANSI_STRIP_RE, '');
+  let width = 0;
+  for (const ch of plain) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) continue;
+    width += isWideCodePoint(cp) ? 2 : 1;
+  }
+  return width;
+}
+
+const padTerminalCell = (text, targetWidth, align = 'left') => {
+  const w = terminalDisplayWidth(text);
+  const gap = Math.max(0, targetWidth - w);
+  if (align === 'right') return `${' '.repeat(gap)}${text}`;
+  if (align === 'center') {
+    const left = Math.floor(gap / 2);
+    return `${' '.repeat(left)}${text}${' '.repeat(gap - left)}`;
+  }
+  return `${text}${' '.repeat(gap)}`;
+};
+
+const renderInlineMarkdown = (line, color) => {
+  const codeSpans = [];
+  let text = String(line ?? '').replace(/`([^`\n]+)`/gu, (_m, code) => {
+    const idx = codeSpans.length;
+    codeSpans.push(paint(` ${code} `, `${ANSI.cyan}`, color));
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/gu, (_m, label, href) => {
+    const styledLabel = paint(label, `${ANSI.underline}${ANSI.blue}`, color);
+    const styledHref = paint(` (${href})`, ANSI.dim, color);
+    return `${styledLabel}${styledHref}`;
+  });
+  text = text.replace(/\*\*([^*\n]+)\*\*/gu, (_m, inner) => paint(inner, ANSI.bold, color));
+  text = text.replace(/__([^_\n]+)__/gu, (_m, inner) => paint(inner, ANSI.bold, color));
+  text = text.replace(/~~([^~\n]+)~~/gu, (_m, inner) => paint(inner, ANSI.strike, color));
+  text = text.replace(/(^|[\s(（\[])\*([^*\n]+)\*(?=[\s).,，。；：!?\]）]|$)/gu, (_m, pre, inner) => `${pre}${paint(inner, ANSI.italic, color)}`);
+
+  return text.replace(/\u0000CODE(\d+)\u0000/gu, (_m, idx) => codeSpans[Number(idx)] ?? '');
+};
+
+const isTableSeparatorLine = (line) => /^\|?[\s:-]+\|[\s|:-]*$/u.test(line.trim());
+
+const splitMarkdownTableRow = (line) => line.trim().replace(/^\|/u, '').replace(/\|$/u, '').split('|').map((cell) => cell.trim());
+
+const parseTableAlignments = (separatorLine) => splitMarkdownTableRow(separatorLine).map((cell) => {
+  const left = cell.startsWith(':');
+  const right = cell.endsWith(':');
+  if (left && right) return 'center';
+  if (right) return 'right';
+  return 'left';
+});
+
+const renderMarkdownTable = (headerLine, separatorLine, bodyLines, color) => {
+  const alignments = parseTableAlignments(separatorLine);
+  const rawRows = [splitMarkdownTableRow(headerLine), ...bodyLines.map(splitMarkdownTableRow)];
+  const colCount = Math.max(...rawRows.map((row) => row.length));
+  const renderedRows = rawRows.map((row, rowIndex) => {
+    const cells = [];
+    for (let c = 0; c < colCount; c += 1) {
+      const cellText = renderInlineMarkdown(row[c] ?? '', color);
+      cells.push(rowIndex === 0 ? paint(cellText, ANSI.bold, color) : cellText);
+    }
+    return cells;
+  });
+  const colWidths = Array.from({ length: colCount }, (_, c) =>
+    Math.max(3, ...renderedRows.map((row) => terminalDisplayWidth(row[c])))
+  );
+  const borderColor = (s) => paint(s, ANSI.gray, color);
+  const top = borderColor(`┌${colWidths.map((w) => '─'.repeat(w + 2)).join('┬')}┐`);
+  const mid = borderColor(`├${colWidths.map((w) => '─'.repeat(w + 2)).join('┼')}┤`);
+  const bot = borderColor(`└${colWidths.map((w) => '─'.repeat(w + 2)).join('┴')}┘`);
+  const bar = borderColor('│');
+
+  const lines = [top];
+  renderedRows.forEach((row, rowIndex) => {
+    const content = row.map((cell, c) => ` ${padTerminalCell(cell, colWidths[c], alignments[c] ?? 'left')} `).join(bar);
+    lines.push(`${bar}${content}${bar}`);
+    if (rowIndex === 0) lines.push(mid);
+  });
+  lines.push(bot);
+  return lines;
+};
+
+/**
+ * Format Markdown into scannable terminal output with aligned CJK-aware tables,
+ * framed code blocks, callouts, and optional ANSI styling.
+ */
+export function renderTerminalMarkdown(source, { color = true, width = 84 } = {}) {
+  const text = String(source ?? '').replace(/\r\n?/gu, '\n');
+  if (!text.trim()) return '';
+  const lines = text.split('\n');
+  const ruleWidth = Math.max(36, Math.min(100, Number(width) || 84));
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    if (!trimmed) {
+      if (out.length > 0 && out[out.length - 1] !== '') out.push('');
+      i += 1;
+      continue;
+    }
+
+    // Fenced code block
+    const fenceMatch = /^```([A-Za-z0-9_+-]*)\s*$/u.exec(trimmed);
+    if (fenceMatch) {
+      const lang = fenceMatch[1].toLowerCase();
+      const label = lang ? ` ${lang} ` : ' code ';
+      const isDiff = lang === 'diff' || lang === 'patch';
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      const topRule = `╭─${label}${'─'.repeat(Math.max(4, ruleWidth - terminalDisplayWidth(label) - 3))}`;
+      const botRule = `╰${'─'.repeat(Math.max(6, ruleWidth - 1))}`;
+      out.push(paint(topRule, ANSI.gray, color));
+      for (const codeLine of codeLines) {
+        let styled = codeLine;
+        if (color && isDiff) {
+          if (codeLine.startsWith('+++') || codeLine.startsWith('---') || codeLine.startsWith('diff --git ')) {
+            styled = paint(codeLine, `${ANSI.bold}${ANSI.gray}`, true);
+          } else if (codeLine.startsWith('@@')) {
+            styled = paint(codeLine, `${ANSI.bold}${ANSI.cyan}`, true);
+          } else if (codeLine.startsWith('+')) {
+            styled = paint(codeLine, ANSI.green, true);
+          } else if (codeLine.startsWith('-')) {
+            styled = paint(codeLine, ANSI.red, true);
+          }
+        }
+        out.push(`${paint('│', ANSI.gray, color)} ${styled}`);
+      }
+      out.push(paint(botRule, ANSI.gray, color));
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(?:---+|\*\*\*+|___+)$/u.test(trimmed)) {
+      out.push(paint('─'.repeat(Math.min(60, ruleWidth)), ANSI.gray, color));
+      i += 1;
+      continue;
+    }
+
+    // Headings
+    const headingMatch = /^(#{1,6})\s+(.+)$/u.exec(trimmed);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const headingText = renderInlineMarkdown(headingMatch[2].trim(), color);
+      if (out.length > 0 && out[out.length - 1] !== '') out.push('');
+      if (level === 1) {
+        out.push(paint(headingText, `${ANSI.bold}${ANSI.cyan}`, color));
+        out.push(paint('═'.repeat(Math.min(ruleWidth, Math.max(12, terminalDisplayWidth(headingText) + 4))), ANSI.cyan, color));
+      } else if (level === 2) {
+        out.push(paint(`▸ ${headingText}`, `${ANSI.bold}${ANSI.cyan}`, color));
+      } else {
+        out.push(paint(headingText, ANSI.bold, color));
+      }
+      i += 1;
+      continue;
+    }
+
+    // Markdown table
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      const headerLine = trimmed;
+      const sepLine = lines[i + 1];
+      const bodyLines = [];
+      i += 2;
+      while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim()) {
+        bodyLines.push(lines[i]);
+        i += 1;
+      }
+      out.push(...renderMarkdownTable(headerLine, sepLine, bodyLines, color));
+      continue;
+    }
+
+    // Blockquote & GitHub Callout alerts
+    if (trimmed.startsWith('>')) {
+      const quoteLines = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/u, ''));
+        i += 1;
+      }
+      const firstLine = quoteLines[0] ?? '';
+      const calloutMatch = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$/iu.exec(firstLine);
+      if (calloutMatch) {
+        const style = CALLOUT_STYLES[calloutMatch[1].toLowerCase()] ?? CALLOUT_STYLES.note;
+        const bar = paint('┃', style.color, color);
+        out.push(`${bar} ${paint(style.label, `${ANSI.bold}${style.color}`, color)}`);
+        const rest = [
+          ...(calloutMatch[2] ? [calloutMatch[2]] : []),
+          ...quoteLines.slice(1)
+        ];
+        for (const q of rest) {
+          out.push(`${bar} ${renderInlineMarkdown(q, color)}`);
+        }
+      } else {
+        const bar = paint('│', ANSI.gray, color);
+        for (const q of quoteLines) {
+          out.push(`${bar} ${paint(renderInlineMarkdown(q, color), ANSI.dim, color)}`);
+        }
+      }
+      continue;
+    }
+
+    // Lists & task checkboxes
+    const listMatch = /^(\s*)(?:([-*+])\s+(?:\[( |x|X)\]\s+)?|(\d+)\.\s+)(.*)$/u.exec(raw);
+    if (listMatch) {
+      const indent = ' '.repeat(Math.min(8, listMatch[1].length));
+      const checkbox = listMatch[3];
+      const orderedNum = listMatch[4];
+      const body = renderInlineMarkdown(listMatch[5], color);
+      if (checkbox !== undefined) {
+        const mark = checkbox.toLowerCase() === 'x'
+          ? paint('☑', ANSI.green, color)
+          : paint('☐', ANSI.gray, color);
+        out.push(`${indent}${mark} ${body}`);
+      } else if (orderedNum) {
+        out.push(`${indent}${paint(`${orderedNum}.`, ANSI.cyan, color)} ${body}`);
+      } else {
+        out.push(`${indent}${paint('•', ANSI.cyan, color)} ${body}`);
+      }
+      i += 1;
+      continue;
+    }
+
+    // Normal paragraph line
+    out.push(renderInlineMarkdown(raw, color));
+    i += 1;
+  }
+
+  while (out.length > 0 && out[out.length - 1] === '') out.pop();
+  return out.join('\n');
+}
+
+function plainHumanEventLine(event) {
   const kind = event?.kind ?? 'event';
   const label = PHASE_LABELS[kind] ?? kind;
   const payload = event?.payload ?? {};
@@ -111,13 +395,34 @@ export function humanEventLine(event) {
   return `${label}  ${event.runId ?? ''}`.trim();
 }
 
+export function humanEventLine(event, { color = false } = {}) {
+  const plain = plainHumanEventLine(event);
+  if (!color) return plain;
+  const kind = event?.kind ?? 'event';
+  if (kind === 'run.completed') return paint(`✓ ${plain}`, ANSI.green, true);
+  if (kind === 'runtime.error' || kind === 'run.failed') return paint(`✗ ${plain}`, ANSI.red, true);
+  if (kind === 'run.cancelled') return paint(`⚠ ${plain}`, ANSI.yellow, true);
+  if (kind === 'approval.requested' || kind === 'clarification.requested') return paint(`⚠ ${plain}`, ANSI.yellow, true);
+  if (kind === 'verification.completed') {
+    const passed = String(event?.payload?.status ?? '').toUpperCase() === 'PASS';
+    return paint(`${passed ? '✓' : '⚠'} ${plain}`, passed ? ANSI.green : ANSI.yellow, true);
+  }
+  return paint(`· ${plain}`, ANSI.gray, true);
+}
+
 export function isRuntimeEvent(value) {
   return Boolean(value && value.type === 'runtime_event' && typeof value.kind === 'string');
 }
 
-export function formatHumanCommandResult(command, subcommand, result) {
+export function formatHumanCommandResult(command, subcommand, result, { color = false, width = 84 } = {}) {
   if (!result || typeof result !== 'object') return `${String(result ?? '')}\n`;
-  if (typeof result.text === 'string' && result.text) return `${result.text}\n`;
+  if (typeof result.text === 'string' && result.text) {
+    if (color && command === 'task') {
+      const formatted = renderTerminalMarkdown(result.text, { color: true, width });
+      return `${formatted}\n`;
+    }
+    return `${result.text}\n`;
+  }
   if (command === 'thread') {
     const op = subcommand ?? 'list';
     if (op === 'list' && Array.isArray(result.threads)) {
@@ -168,6 +473,25 @@ export function formatHumanCommandResult(command, subcommand, result) {
       const s = result.skill;
       const matches = Array.isArray(s.matches) && s.matches.length ? `  triggers=${s.matches.join(',')}` : '';
       return `技能  ${s.id ?? ''}  [${s.source ?? 'user'}${s.enabled === false ? ':disabled' : ''}]  ${s.name ?? ''}${matches}\n${s.description ?? ''}\n`;
+    }
+  }
+  if (command === 'council') {
+    if (Array.isArray(result.councils)) {
+      if (result.councils.length === 0) return '暂无专家团记录\n';
+      return `${result.councils.map((c) => {
+        const tag = c.source === 'builtin' ? 'builtin' : (c.enabled === false ? 'user:disabled' : 'user');
+        const count = Array.isArray(c.experts) ? c.experts.length : (c.expertCount ?? 0);
+        return `${c.id ?? ''}  [${tag}]  ${c.name ?? ''}  (${count} 位专家, ${c.rounds ?? 2} 轮)  ${String(c.description ?? '').slice(0, 72)}`.trim();
+      }).join('\n')}\n`;
+    }
+    if (result.deleted && result.council) {
+      return `已删除专家团  ${result.council.id ?? ''}  ${result.council.name ?? ''}\n`;
+    }
+    if (result.council) {
+      const c = result.council;
+      const matches = Array.isArray(c.matches) && c.matches.length ? `  triggers=${c.matches.join(',')}` : '';
+      const roster = Array.isArray(c.experts) ? c.experts.map((e) => e.name).join(' / ') : '';
+      return `专家团  ${c.id ?? ''}  [${c.source ?? 'user'}${c.enabled === false ? ':disabled' : ''}]  ${c.name ?? ''}  rounds=${c.rounds ?? 2}${matches}\n${c.description ?? ''}${roster ? `\n阵容：${roster}` : ''}\n`;
     }
   }
   if (command === 'connector') {

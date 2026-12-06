@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { renderMarkdown } from './markdown';
+import { highlightCodeHtml, renderMarkdown } from './markdown';
 
 describe('renderMarkdown', () => {
   it('renders GFM headings, emphasis, lists, task checkboxes, code blocks and scrollable tables', () => {
@@ -35,8 +35,18 @@ describe('renderMarkdown', () => {
     expect(checkboxes[0]?.checked).toBe(true);
     expect(checkboxes[1]?.checked).toBe(false);
 
+    const codeBlock = root.querySelector('.markdown-code-block');
+    expect(codeBlock?.getAttribute('data-language')).toBe('ts');
+    expect(codeBlock?.querySelector('.markdown-code-lang')?.textContent).toBe('TypeScript');
+    const copyBtn = codeBlock?.querySelector<HTMLButtonElement>('.markdown-code-copy');
+    expect(copyBtn?.getAttribute('data-action')).toBe('copy-code-block');
+    expect(copyBtn?.getAttribute('aria-label')).toBe('复制代码');
+
     const pre = root.querySelector('pre');
     expect(pre?.tabIndex).toBe(0);
+    expect(pre?.querySelector('.tok-kw')?.textContent).toBe('const');
+    expect(pre?.querySelector('.tok-num')?.textContent).toBe('1');
+    expect(pre?.textContent).toContain('const x = 1;');
 
     const tableWrap = root.querySelector('.markdown-table-scroll');
     expect(tableWrap?.getAttribute('role')).toBe('region');
@@ -83,6 +93,64 @@ describe('renderMarkdown', () => {
     expect(links[3]?.getAttribute('href')).toBe('mailto:user@example.com');
     expect(links[3]?.getAttribute('target')).toBe('_blank');
     expect(links[3]?.getAttribute('rel')).toBe('noopener noreferrer');
+  });
+
+  it('turns safe workspace-relative links into preview buttons while rejecting traversal and file:// URLs', () => {
+    const html = renderMarkdown([
+      '[markdown.ts](desktop/src/ui/markdown.ts#L10-L20)',
+      '[escape](../secret.env)',
+      '[file-url](file:///C:/Windows/win.ini)'
+    ].join('\n'));
+    const root = document.createElement('div');
+    root.innerHTML = html;
+
+    const btn = root.querySelector<HTMLButtonElement>('button.markdown-file-link');
+    expect(btn?.textContent).toBe('markdown.ts');
+    expect(btn?.getAttribute('data-open-workspace-file')).toBe('desktop/src/ui/markdown.ts');
+
+    const unsafeLinks = [...root.querySelectorAll('a')];
+    expect(unsafeLinks).toHaveLength(2);
+    expect(unsafeLinks.every((a) => !a.hasAttribute('href'))).toBe(true);
+  });
+
+  it('renders GitHub-style callout blockquotes with localized titles', () => {
+    const html = renderMarkdown([
+      '> [!WARNING]',
+      '> 未运行端到端测试，请在合并前补跑。',
+      '',
+      '> [!TIP] 可以直接点击文件名在右侧预览。'
+    ].join('\n'));
+    const root = document.createElement('div');
+    root.innerHTML = html;
+
+    const callouts = [...root.querySelectorAll('blockquote.markdown-callout')];
+    expect(callouts).toHaveLength(2);
+    expect(callouts[0]?.classList.contains('markdown-callout-warning')).toBe(true);
+    expect(callouts[0]?.querySelector('.markdown-callout-title')?.textContent).toBe('注意');
+    expect(callouts[0]?.textContent).not.toContain('[!WARNING]');
+    expect(callouts[0]?.textContent).toContain('未运行端到端测试');
+
+    expect(callouts[1]?.classList.contains('markdown-callout-tip')).toBe(true);
+    expect(callouts[1]?.querySelector('.markdown-callout-title')?.textContent).toBe('提示');
+    expect(callouts[1]?.textContent).toContain('可以直接点击文件名');
+  });
+
+  it('highlights diff blocks and escapes HTML inside syntax-highlighted code', () => {
+    const html = renderMarkdown([
+      '```diff',
+      '@@ -1,2 +1,2 @@',
+      '-const old = "<script>";',
+      '+const next = "safe";',
+      '```'
+    ].join('\n'));
+    const root = document.createElement('div');
+    root.innerHTML = html;
+
+    expect(root.querySelector('script')).toBeNull();
+    expect(root.querySelector('.tok-diff-hunk')?.textContent).toBe('@@ -1,2 +1,2 @@');
+    expect(root.querySelector('.tok-diff-del')?.textContent).toBe('-const old = "<script>";');
+    expect(root.querySelector('.tok-diff-add')?.textContent).toBe('+const next = "safe";');
+    expect(highlightCodeHtml('const x = "<img onerror=1>";', 'ts')).not.toContain('<img');
   });
 
   it('returns identical output on repeated cached inputs', () => {

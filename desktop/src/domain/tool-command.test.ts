@@ -158,6 +158,11 @@ describe('WORKSPACE_REASON_LABELS', () => {
     expect(toolActionLabel('skill.delete')).toBe('删除技能');
     expect(toolActionLabel('council.convene')).toBe('召集专家团会诊');
     expect(toolActionLabel('council.read_transcript')).toBe('查阅专家团记录');
+    expect(toolActionLabel('council.list')).toBe('查看专家团列表');
+    expect(toolActionLabel('council.get')).toBe('读取专家团详情');
+    expect(toolActionLabel('council.create')).toBe('创建专家团');
+    expect(toolActionLabel('council.update')).toBe('更新专家团');
+    expect(toolActionLabel('council.delete')).toBe('删除专家团');
     expect(toolActionLabel('subagent.run_parallel')).toBe('并行子代理');
   });
 });

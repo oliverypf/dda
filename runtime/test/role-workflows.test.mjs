@@ -11,6 +11,7 @@ import {
   presentationWorkflow,
   resolveRoleWorkflows,
   roleWorkflowRefs,
+  strategicPlanningWorkflow,
   validateWorkflow
 } from '../src/role-workflows.mjs';
 import { validateModelConfig } from '../src/model-config.mjs';
@@ -175,6 +176,9 @@ test('resolveRoleWorkflows auto-matches built-in PPT skill even without explicit
   assert.match(autoPpt.executor.instructions, /SECTION_NUMBERING_CONFLICT/);
   assert.match(autoPpt.executor.instructions, /DIAGRAM_SVG_LEGIBILITY/);
   assert.match(autoPpt.executor.instructions, /NEVER plot raw directory\/file\/module counts/);
+  assert.match(autoPpt.executor.instructions, /General vs\. Repo-specific/);
+  assert.match(autoPpt.executor.instructions, /ONLY for repo-specific decks/);
+  assert.match(autoPpt.executor.instructions, /updates this run's file in place/);
 
   // 胶片 wording auto-matches presentation-authoring with default Huawei style instructions
   const jiaopianPpt = resolveRoleWorkflows({
@@ -417,4 +421,42 @@ test('runTask injects matched PPT skill instructions and emits RoleWorkflowsSele
   });
   const boundPromptText = JSON.stringify(capturedModelRequests.at(-1)?.messages ?? []);
   assert.match(boundPromptText, /presentation-workflows:presentation-authoring/);
+});
+
+test('strategic-planning workflow validates and auto-composes with Huawei PPT skills without false positives', () => {
+  assert.doesNotThrow(() => validateWorkflow(strategicPlanningWorkflow));
+  const builtinManifests = manifests();
+  assert.ok(builtinManifests.some((m) => m.id === 'planning-workflows'));
+
+  const toolNames = new Set(['workspace.read', 'web.search', 'presentation.build', 'user.clarify']);
+  const executivePpt = resolveRoleWorkflows({
+    manifests: builtinManifests,
+    bindings: {},
+    prompt: '写一个agent身份、数据和权限的安全规划ppt，按华为风格写，要有深度，要给领导讲明年要做什么',
+    toolNames
+  });
+  assert.deepEqual(executivePpt.executor?.refs, [
+    'planning-workflows:strategic-planning',
+    'presentation-workflows:huawei-presentation-style',
+    'presentation-workflows:presentation-authoring'
+  ]);
+  assert.match(executivePpt.executor.instructions, /SP\/BP/);
+  assert.match(executivePpt.executor.instructions, /NEVER hijack/);
+  assert.match(executivePpt.executor.instructions, /RACI/);
+
+  const xiaoyiPlan = resolveRoleWorkflows({
+    manifests: builtinManifests,
+    bindings: {},
+    prompt: '结合华为小艺做一个2027安全路线图，给领导汇报',
+    toolNames
+  });
+  assert.deepEqual(xiaoyiPlan.executor?.refs, ['planning-workflows:strategic-planning']);
+
+  const nonPlan = resolveRoleWorkflows({
+    manifests: builtinManifests,
+    bindings: {},
+    prompt: '修复 runtime-safety-monitor.mjs 的 lease bug',
+    toolNames
+  });
+  assert.deepEqual(nonPlan, {});
 });

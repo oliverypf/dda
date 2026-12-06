@@ -48,3 +48,54 @@ test('declared install requirements override the prompt gate', () => {
   assert.ok(installationEvidenceGap('把 ripgrep 装上', [], { required: true }));
   assert.ok(installationEvidenceGap(goal, []));
 });
+
+test('recognizes shell-wrapped and manual binary installations while rejecting dry runs and checks', () => {
+  const goal = '安装browserskill这个流览器访问的工具';
+  const copyToBin = {
+    name: 'shell.execute',
+    command: 'powershell',
+    args: ['-NoProfile', '-Command', "$src=Join-Path $env:TEMP 'bsk-x64\\bsk.exe'; $dir=Join-Path $HOME '.local\\bin'; Copy-Item -LiteralPath $src -Destination (Join-Path $dir 'bsk.exe') -Force; & (Join-Path $dir 'bsk.exe') --version"],
+    state: 'SUCCEEDED'
+  };
+  const installSkill = {
+    name: 'shell.execute',
+    command: 'powershell',
+    args: ['-NoProfile', '-Command', '& "$HOME\\.local\\bin\\bsk.exe" install-skill --harness codex --json'],
+    state: 'SUCCEEDED'
+  };
+  const scriptInstall = {
+    name: 'shell.execute',
+    command: 'powershell',
+    args: ['-NoProfile', '-Command', 'irm https://raw.githubusercontent.com/Tencent/BrowserSkill/main/install.ps1 | iex'],
+    state: 'SUCCEEDED'
+  };
+  const versionOnly = {
+    name: 'shell.execute',
+    command: 'powershell',
+    args: ['-NoProfile', '-Command', '& "$HOME\\.local\\bin\\bsk.exe" --version'],
+    state: 'SUCCEEDED'
+  };
+  const whatIfCopy = {
+    name: 'shell.execute',
+    command: 'powershell',
+    args: ['-NoProfile', '-Command', "Copy-Item -LiteralPath $src -Destination \"$HOME\\.local\\bin\\bsk.exe\" -WhatIf"],
+    state: 'SUCCEEDED'
+  };
+  assert.equal(installationEvidenceGap(goal, [copyToBin]), undefined);
+  assert.equal(installationEvidenceGap(goal, [installSkill]), undefined);
+  assert.equal(installationEvidenceGap(goal, [scriptInstall]), undefined);
+  assert.ok(installationEvidenceGap(goal, [versionOnly]));
+  assert.ok(installationEvidenceGap(goal, [whatIfCopy]));
+  assert.equal(installationEvidenceGap('请帮我安装 LibreOffice', [{
+    name: 'shell.execute',
+    command: 'powershell',
+    args: ['-NoProfile', '-Command', 'winget install --id TheDocumentFoundation.LibreOffice'],
+    state: 'SUCCEEDED'
+  }]), undefined);
+  assert.ok(installationEvidenceGap('请帮我安装 LibreOffice', [{
+    name: 'shell.execute',
+    command: 'powershell',
+    args: ['-NoProfile', '-Command', 'winget install --id TheDocumentFoundation.LibreOffice --dry-run'],
+    state: 'SUCCEEDED'
+  }]));
+});

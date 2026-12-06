@@ -114,7 +114,9 @@ const slideSchema = {
     slideType: { type: 'string', maxLength: 32, description: 'Optional alias for layout.' },
     title: { type: 'string', minLength: 1, maxLength: 200 },
     subtitle: { type: 'string', maxLength: 260 },
+    tagline: { type: 'string', maxLength: 260, description: 'Optional alias for subtitle (e.g. cover tagline).' },
     kicker: { type: 'string', maxLength: 60 },
+    eyebrow: { type: 'string', maxLength: 60, description: 'Optional alias for kicker.' },
     number: { type: 'string', maxLength: 16, description: 'For layout="section": optional large chapter numeral (e.g. "01", "02").' },
     badge: { type: 'string', maxLength: 60 },
     tag: { type: 'string', maxLength: 60 },
@@ -749,6 +751,7 @@ const buildInputSchema = {
       properties: {
         title: { type: 'string', minLength: 1, maxLength: 180 },
         subtitle: { type: 'string', maxLength: 240 },
+        tagline: { type: 'string', maxLength: 240, description: 'Optional alias for deck.subtitle.' },
         theme: {
           ...themeNameSchema,
           description: `Optional built-in theme name or alias (defaults to "${DEFAULT_THEME}" Huawei executive style unless another theme, customTheme, or referenceStylePath is specified).`
@@ -777,6 +780,252 @@ const buildInputSchema = {
     }
   }
 };
+
+const slidePatchFieldsSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ...slideSchema.properties
+  }
+};
+
+const deckMetaPatchSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    title: { type: 'string', minLength: 1, maxLength: 180 },
+    subtitle: { type: 'string', maxLength: 240 },
+    tagline: { type: 'string', maxLength: 240 },
+    theme: themeNameSchema,
+    customTheme: customThemeSchema,
+    style: styleSchema,
+    author: { type: 'string', maxLength: 100 },
+    date: { type: 'string', maxLength: 60 },
+    footer: { type: 'string', maxLength: 120 }
+  }
+};
+
+const patchOpSchema = {
+  type: 'object',
+  required: ['op'],
+  additionalProperties: false,
+  properties: {
+    op: {
+      type: 'string',
+      enum: ['update_slide', 'replace_slide', 'insert_slide', 'remove_slide', 'move_slide', 'update_meta'],
+      description: 'Incremental deck edit operation. Slide indices are 1-based (matching layoutAudit.warnings[].slide and visualCheck slide numbers).'
+    },
+    slideIndex: {
+      type: 'integer',
+      minimum: 1,
+      maximum: 41,
+      description: '1-based target slide index for update_slide, replace_slide, insert_slide (defaults to append at end), or remove_slide.'
+    },
+    fromIndex: {
+      type: 'integer',
+      minimum: 1,
+      maximum: 40,
+      description: '1-based source slide index for move_slide.'
+    },
+    toIndex: {
+      type: 'integer',
+      minimum: 1,
+      maximum: 40,
+      description: '1-based destination slide index for move_slide.'
+    },
+    slide: {
+      ...slidePatchFieldsSchema,
+      description: 'Slide object for replace_slide or insert_slide (title required), or partial slide fields to merge for update_slide (alias: set).'
+    },
+    meta: {
+      ...deckMetaPatchSchema,
+      description: 'Partial deck metadata fields to merge for update_meta (alias: set).'
+    },
+    unset: {
+      type: 'array',
+      maxItems: 20,
+      items: { type: 'string', minLength: 1, maxLength: 48 },
+      description: 'Field names to delete from the slide (update_slide, e.g. ["takeaway"]) or deck metadata (update_meta).'
+    }
+  }
+};
+
+export function normalizePresentationPatchInput(rawInput) {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return rawInput;
+  if (!Array.isArray(rawInput.ops)) return rawInput;
+  let changed = false;
+  const ops = rawInput.ops.map((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    if (item.set === undefined) return item;
+    const nextOp = { ...item };
+    if (nextOp.op === 'update_meta') {
+      if (nextOp.meta === undefined) nextOp.meta = nextOp.set;
+      delete nextOp.set;
+      changed = true;
+    } else if (nextOp.op === 'update_slide') {
+      if (nextOp.slide === undefined) nextOp.slide = nextOp.set;
+      delete nextOp.set;
+      changed = true;
+    }
+    return nextOp;
+  });
+  return changed ? { ...rawInput, ops } : rawInput;
+}
+
+const patchInputSchema = {
+  type: 'object',
+  required: ['path', 'ops'],
+  additionalProperties: false,
+  properties: {
+    path: {
+      type: 'string',
+      minLength: 6,
+      maxLength: 512,
+      description: 'Exact workspace-relative .pptx path returned by presentation.build earlier in this run.'
+    },
+    ops: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 32,
+      items: patchOpSchema,
+      description: 'Ordered list of targeted slide/metadata patch operations applied sequentially before re-compiling and re-verifying the deck in place.'
+    },
+    previewHtmlPath: {
+      type: 'string',
+      minLength: 6,
+      maxLength: 512,
+      description: 'Optional workspace-relative .html path to update alongside the .pptx (defaults to the previewHtmlPath from the previous build, if any).'
+    },
+    checkLayout: {
+      type: 'boolean',
+      description: 'Run static layout audit and Playwright 16:9 DOM overflow/overlap/edge-label-affinity check (default: true).'
+    }
+  }
+};
+
+export function applyPresentationPatchOps(rawDeck, ops) {
+  if (!rawDeck || typeof rawDeck !== 'object' || !Array.isArray(rawDeck.slides)) {
+    throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'cached presentation spec is invalid');
+  }
+  if (!Array.isArray(ops) || ops.length === 0) {
+    throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'presentation.patch ops must be a non-empty array');
+  }
+  const next = structuredClone(rawDeck);
+  const slides = next.slides;
+  const ALLOWED_META_KEYS = new Set(['title', 'subtitle', 'tagline', 'theme', 'customTheme', 'style', 'author', 'date', 'footer']);
+
+  for (let i = 0; i < ops.length; i += 1) {
+    const item = ops[i];
+    const op = item?.op;
+    const prefix = `ops[${i}] (${op || 'unknown'})`;
+    if (op === 'update_slide') {
+      const idx = item.slideIndex;
+      if (!Number.isInteger(idx) || idx < 1 || idx > slides.length) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slideIndex ${idx} out of range 1..${slides.length}`);
+      }
+      const target = { ...slides[idx - 1] };
+      const patchFields = item.slide ?? item.set;
+      if (patchFields && typeof patchFields === 'object' && !Array.isArray(patchFields)) {
+        for (const [k, v] of Object.entries(patchFields)) {
+          target[k] = structuredClone(v);
+        }
+      }
+      if (Array.isArray(item.unset)) {
+        for (const key of item.unset) {
+          delete target[key];
+        }
+      }
+      slides[idx - 1] = target;
+    } else if (op === 'replace_slide') {
+      const idx = item.slideIndex;
+      if (!Number.isInteger(idx) || idx < 1 || idx > slides.length) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slideIndex ${idx} out of range 1..${slides.length}`);
+      }
+      if (!item.slide || typeof item.slide !== 'object' || typeof item.slide.title !== 'string' || !item.slide.title.trim()) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slide object with title is required`);
+      }
+      slides[idx - 1] = structuredClone(item.slide);
+    } else if (op === 'insert_slide') {
+      if (!item.slide || typeof item.slide !== 'object' || typeof item.slide.title !== 'string' || !item.slide.title.trim()) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slide object with title is required`);
+      }
+      if (slides.length >= 40) {
+        throw new SafetyError(SAFETY_ERROR_CODES.CONTENT_TOO_LARGE, `${prefix}: deck already has maximum 40 slides`);
+      }
+      const idx = item.slideIndex === undefined ? slides.length + 1 : item.slideIndex;
+      if (!Number.isInteger(idx) || idx < 1 || idx > slides.length + 1) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slideIndex ${idx} out of range 1..${slides.length + 1}`);
+      }
+      slides.splice(idx - 1, 0, structuredClone(item.slide));
+    } else if (op === 'remove_slide') {
+      const idx = item.slideIndex;
+      if (slides.length <= 1) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: cannot remove the last remaining slide`);
+      }
+      if (!Number.isInteger(idx) || idx < 1 || idx > slides.length) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slideIndex ${idx} out of range 1..${slides.length}`);
+      }
+      slides.splice(idx - 1, 1);
+    } else if (op === 'move_slide') {
+      const from = item.fromIndex;
+      const to = item.toIndex;
+      if (!Number.isInteger(from) || from < 1 || from > slides.length || !Number.isInteger(to) || to < 1 || to > slides.length) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: fromIndex/toIndex must be within 1..${slides.length}`);
+      }
+      const [moved] = slides.splice(from - 1, 1);
+      slides.splice(to - 1, 0, moved);
+    } else if (op === 'update_meta') {
+      const metaFields = item.meta ?? item.set;
+      if (metaFields && typeof metaFields === 'object' && !Array.isArray(metaFields)) {
+        for (const [k, v] of Object.entries(metaFields)) {
+          if (!ALLOWED_META_KEYS.has(k)) {
+            throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: metadata key "${k}" is not allowed`);
+          }
+          if ((k === 'customTheme' || k === 'style') && v && typeof v === 'object' && !Array.isArray(v) && next[k] && typeof next[k] === 'object') {
+            next[k] = { ...next[k], ...structuredClone(v) };
+          } else {
+            next[k] = structuredClone(v);
+          }
+        }
+      }
+      if (Array.isArray(item.unset)) {
+        for (const key of item.unset) {
+          if (ALLOWED_META_KEYS.has(key) && key !== 'title') delete next[key];
+        }
+      }
+    } else {
+      throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: unsupported op`);
+    }
+  }
+  return next;
+}
+
+const TOP_LEVEL_DECK_ALIAS_KEYS = ['title', 'subtitle', 'tagline', 'theme', 'customTheme', 'style', 'author', 'date', 'footer', 'slides'];
+
+export function normalizePresentationBuildInput(rawInput) {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return rawInput;
+  const hasTopDeckField = TOP_LEVEL_DECK_ALIAS_KEYS.some((key) => rawInput[key] !== undefined);
+  if (!hasTopDeckField) return rawInput;
+  const next = { ...rawInput };
+  const existingDeck = next.deck && typeof next.deck === 'object' && !Array.isArray(next.deck)
+    ? { ...next.deck }
+    : (next.deck === undefined ? {} : null);
+  if (!existingDeck) return rawInput;
+  for (const key of TOP_LEVEL_DECK_ALIAS_KEYS) {
+    if (next[key] === undefined) continue;
+    if ((key === 'customTheme' || key === 'style') && next[key] && typeof next[key] === 'object' && !Array.isArray(next[key])) {
+      const deckObj = existingDeck[key] && typeof existingDeck[key] === 'object' && !Array.isArray(existingDeck[key])
+        ? existingDeck[key]
+        : {};
+      existingDeck[key] = { ...next[key], ...deckObj };
+    } else if (existingDeck[key] === undefined) {
+      existingDeck[key] = next[key];
+    }
+    delete next[key];
+  }
+  next.deck = existingDeck;
+  return next;
+}
 
 const mergeReferenceStyleIntoDeck = (rawDeck, extracted) => {
   if (!extracted?.recommendedStyle) return rawDeck;
@@ -939,8 +1188,163 @@ export function registerPresentationTools(registry, {
     ? leaseProvider.canLease(CAPABILITIES.WRITE_FILE)
     : true;
   // Track canonical absolute paths created during this run so layout-fix retries
-  // can update the run's own new version without clobbering any pre-existing file.
+  // can update the run's own new version without clobbering any pre-existing file,
+  // and cache the latest effective raw Deck Spec per built path so presentation.patch
+  // can apply targeted slide/field edits without resending the full deck JSON.
   const createdPathsThisRun = new Set();
+  const builtDecksThisRun = new Map();
+
+  const compileAndWritePresentation = async ({
+    actionName,
+    targetPath,
+    previewHtmlPath,
+    allowOverwrite,
+    effectiveRawDeck,
+    resolvedRefStylePath,
+    checkLayout,
+    context
+  }) => {
+    const signal = context?.signal;
+    const browserSession = createHeadlessBrowserSession({ signal });
+    let deck;
+    let buffer;
+    let audit;
+    let ooxml;
+    let previewHtml;
+    let visualCheck;
+    try {
+      ({ deck, buffer, audit } = await buildPresentationBuffer(effectiveRawDeck, { browserSession, signal }));
+      if (buffer.byteLength > MAX_PPTX_BYTES) {
+        throw new SafetyError(SAFETY_ERROR_CODES.CONTENT_TOO_LARGE, `pptx exceeds ${MAX_PPTX_BYTES} bytes`);
+      }
+      ooxml = await readPptxMetadata(buffer, { includeSlideText: true, includeSourceLinks: true });
+      previewHtml = renderDeckPreviewHtml(deck);
+      visualCheck = checkLayout === false
+        ? { status: 'SKIPPED', engine: 'skipped', checkedSlides: 0, overflows: [], overlaps: [], outOfBounds: [], edgeLabelIssues: [], screenshots: [] }
+        : await checkDeckPreviewLayout(previewHtml, { browserSession, signal });
+    } finally {
+      await browserSession.close();
+    }
+
+    const resolvedTarget = await resolveNextVersionedMonitorTarget(monitor, targetPath, {
+      allowOverwrite,
+      createdPathsThisRun
+    });
+    const resolvedPreview = previewHtmlPath
+      ? await resolveNextVersionedMonitorTarget(monitor, previewHtmlPath, {
+          allowOverwrite,
+          createdPathsThisRun
+        })
+      : undefined;
+
+    const leaseRequest = {
+      path: resolvedTarget.targetPath,
+      slideCount: deck.slides.length,
+      theme: deck.themeId,
+      bytes: buffer.byteLength,
+      ...(resolvedPreview ? { previewHtmlPath: resolvedPreview.targetPath } : {})
+    };
+    let lease;
+    let effectStarted = false;
+    try {
+      lease = await getLease({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, context });
+      if (typeof leaseProvider === 'function' && !lease) throw new SafetyError(SAFETY_ERROR_CODES.LEASE_REQUIRED);
+      await onLeaseStarted?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, context });
+      effectStarted = true;
+
+      const authorization = await monitor.authorize(ACTIONS.WRITE_FILE, { path: resolvedTarget.targetPath, content: '' }, lease);
+      if (authorization.path.exists && authorization.path.metadata?.isDirectory()) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'target is a directory');
+      }
+      const refreshed = await monitor.canonicalPath(resolvedTarget.targetPath, { forWrite: true });
+      if (refreshed.absolutePath !== authorization.path.absolutePath) {
+        throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
+      }
+      let previewTarget;
+      if (resolvedPreview) {
+        previewTarget = await monitor.canonicalPath(resolvedPreview.targetPath, { forWrite: true });
+        if (previewTarget.exists && previewTarget.metadata?.isDirectory()) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'previewHtmlPath is a directory');
+        }
+        if (previewTarget.absolutePath !== resolvedPreview.canonical.absolutePath) {
+          throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
+        }
+      }
+      await atomicWriteBytes(authorization.path.absolutePath, buffer, { exclusive: resolvedTarget.exclusive });
+      const targetKey = normalizePathKey(authorization.path.absolutePath);
+      createdPathsThisRun.add(targetKey);
+
+      let writtenPreviewPath;
+      let writtenPreviewDigest;
+      if (previewTarget) {
+        const previewBuffer = Buffer.from(previewHtml, 'utf8');
+        await atomicWriteBytes(previewTarget.absolutePath, previewBuffer, { exclusive: resolvedPreview.exclusive });
+        createdPathsThisRun.add(normalizePathKey(previewTarget.absolutePath));
+        writtenPreviewPath = previewTarget.path;
+        writtenPreviewDigest = sha256(previewBuffer);
+      }
+
+      builtDecksThisRun.set(targetKey, {
+        rawDeck: structuredClone(effectiveRawDeck),
+        previewHtmlPath: writtenPreviewPath,
+        referenceStylePath: resolvedRefStylePath
+      });
+
+      const edgeLabelIssues = Array.isArray(visualCheck?.edgeLabelIssues) ? visualCheck.edgeLabelIssues : [];
+      const hasRefineIssues = (Array.isArray(audit?.warnings) && audit.warnings.length > 0)
+        || (Array.isArray(visualCheck?.overflows) && visualCheck.overflows.length > 0)
+        || (Array.isArray(visualCheck?.overlaps) && visualCheck.overlaps.length > 0)
+        || (Array.isArray(visualCheck?.outOfBounds) && visualCheck.outOfBounds.length > 0)
+        || edgeLabelIssues.length > 0;
+      const result = {
+        ok: true,
+        action: actionName,
+        path: authorization.path.path,
+        absolutePath: authorization.path.absolutePath,
+        ...(resolvedTarget.versioned ? {
+          versioned: true,
+          version: resolvedTarget.version,
+          versionedFrom: resolvedTarget.requestedPath
+        } : {}),
+        ...(hasRefineIssues ? {
+          refineInPlacePath: authorization.path.path,
+          refineHint: `To fix layout/visual warnings in place without resending the full deck JSON, call presentation.patch({ path: "${authorization.path.path}", ops: [...] })${writtenPreviewPath ? ` (preview "${writtenPreviewPath}" updates automatically)` : ''}.`
+        } : {}),
+        bytesWritten: buffer.byteLength,
+        contentDigest: sha256(buffer),
+        slideCount: ooxml.slideCount,
+        entryCount: ooxml.entryCount,
+        theme: deck.themeId,
+        style: deck.style,
+        ...(resolvedRefStylePath ? { referenceStylePath: resolvedRefStylePath } : {}),
+        layouts: deck.slides.map((s) => s.layout),
+        layoutAudit: audit,
+        visualCheck: {
+          status: visualCheck.status,
+          engine: visualCheck.engine,
+          checkedSlides: visualCheck.checkedSlides,
+          overflows: visualCheck.overflows,
+          overlaps: visualCheck.overlaps,
+          outOfBounds: visualCheck.outOfBounds,
+          edgeLabelIssues,
+          ...(visualCheck.note ? { note: visualCheck.note } : {})
+        },
+        ...(writtenPreviewPath ? { previewHtmlPath: writtenPreviewPath, previewHtmlAbsolutePath: previewTarget.absolutePath, previewHtmlContentDigest: writtenPreviewDigest } : {}),
+        lease: authorization.lease?.id ?? null,
+        state: 'OBSERVED'
+      };
+      await onLeaseConsumed?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, result, context });
+      return result;
+    } catch (error) {
+      try {
+        await onLeaseFailed?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, error, context });
+      } catch {
+        // Preserve original error
+      }
+      if (!effectStarted && !error?.code) throw new Error('Lease preparation failed', { cause: error });
+      throw error;
+    }
+  };
 
   registry.register({
     name: 'presentation.inspect_style',
@@ -976,11 +1380,12 @@ export function registerPresentationTools(registry, {
       'When matching a reference file style, pass referenceStylePath (and optionally customize deck.customTheme / deck.style).',
       'Use layout="architecture" for layered system/component diagrams with directional arrows and optional cross-cutting sidebar (populate sidebar.items[].detail; prefer adjacent-layer edges), layout="flowchart" for branching/decision/loop flowcharts with auto-layout (keep box labels <=6 CJK chars and draw every branch promised in the title), layout="sequence" for actor interaction lifelines (keep message labels <=22 weighted units so pills stay crisp single-line), layout="diagram" for custom offline SVG visuals (include viewBox="0 0 740 480" with right panel or "0 0 1140 480" full width, text >=13px, and pair right panel with 3-4 insights + callout), and layout="chart" ONLY for meaningful comparative/trend data (never raw file-count vanity charts or >6x extreme-skew single-series bar charts).',
       'Avoid sparse empty cards/panels: populate layout="cards" with body + 2-3 concrete bullets (or badge + multi-line mechanism/code evidence—never a single short line floating above a bottom tag); populate layout="two-column" with 3-5 "**关键词**：" bullets per side (or switch to comparison); never stack both callout and takeaway on the same slide; omit redundant leading numbers in agenda item.title, redundant step.title prefixes in flow detail, and redundant kicker prefixes in slide.title; keep agenda, section dividers, and slide kickers on one unified chapter numbering scheme; deliver a dedicated slide for any tradeoffs/costs/limitations promised in the cover or agenda.',
-      'Inspect and fix layoutAudit.warnings (including CHART_VANITY_COUNT, CHART_EXTREME_SKEW, PANEL_SPARSE_VOID, DOUBLE_BOTTOM_BANNER, PROMISE_DELIVERY_GAP, REDUNDANT_PREFIX, SEQUENCE_LABEL_TOO_LONG, SECTION_NUMBERING_CONFLICT, DIAGRAM_SVG_LEGIBILITY, TAKEAWAY_OVERUSE, MISSING_SECTION_KICKERS, TABLE_MISSING_COLWIDTHS, FLOWCHART_LABEL_WRAP_RISK) and visualCheck.overflows/overlaps/outOfBounds before delivery.',
-      'By default (overwrite=false), if path already exists before the current run, this tool preserves the original file and automatically creates a new versioned filename (e.g. name-v2.pptx, name-v3.pptx); pass the returned versioned path when refining layout warnings within the same run.',
+      'Inspect and fix layoutAudit.warnings (including CHART_VANITY_COUNT, CHART_EXTREME_SKEW, PANEL_SPARSE_VOID, DOUBLE_BOTTOM_BANNER, PROMISE_DELIVERY_GAP, REDUNDANT_PREFIX, SEQUENCE_LABEL_TOO_LONG, SECTION_NUMBERING_CONFLICT, DIAGRAM_SVG_LEGIBILITY, TAKEAWAY_OVERUSE, MISSING_SECTION_KICKERS, TABLE_MISSING_COLWIDTHS, FLOWCHART_LABEL_WRAP_RISK) and visualCheck.overflows/overlaps/outOfBounds/edgeLabelIssues before delivery—prefer presentation.patch({ path, ops }) for targeted slide/field fixes instead of resending the full deck JSON.',
+      'By default (overwrite=false), if path already exists before the current run, this tool preserves the original file and automatically creates a new versioned filename (e.g. name-v2.pptx, name-v3.pptx); any file created during THIS run can be updated in place via presentation.patch (or presentation.build with the exact returned path) without creating extra -vN files.',
       'Prefer this tool over hand-writing OOXML scripts whenever creating or redesigning a .pptx deck.'
     ].join(' '),
     inputSchema: buildInputSchema,
+    normalizeInput: normalizePresentationBuildInput,
     readOnly: false,
     metadata: {
       actionClass: 'SIDE_EFFECT',
@@ -1003,7 +1408,7 @@ export function registerPresentationTools(registry, {
         : undefined;
       const allowOverwrite = input?.overwrite === true;
 
-      // 1. Normalize top-level theme/customTheme/style aliases into deck (deck.* takes precedence),
+      // Normalize top-level theme/customTheme/style aliases into deck (deck.* takes precedence),
       // then apply optional reference-file style extraction (authorized read path via SafetyMonitor).
       const mergedTopCustomTheme = (input.customTheme && typeof input.customTheme === 'object') || (input.deck?.customTheme && typeof input.deck.customTheme === 'object')
         ? {
@@ -1030,137 +1435,68 @@ export function registerPresentationTools(registry, {
           throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'referenceStylePath must be an existing file');
         }
         const extracted = await inspectReferenceStyleFile(canonicalRef.absolutePath, { displayPath: canonicalRef.path });
-        effectiveRawDeck = mergeReferenceStyleIntoDeck(input.deck, extracted);
+        effectiveRawDeck = mergeReferenceStyleIntoDeck(effectiveRawDeck, extracted);
         resolvedRefStylePath = canonicalRef.path;
       }
 
-      // 2. Validate spec, compile editable .pptx in memory, and verify OOXML before requesting a write lease.
-      // Share at most one lazy headless browser across SVG rasterization and layout checks so Windows
-      // fallback channels (Chrome/Edge) never launch/close twice or stall the build.
-      const signal = context?.signal;
-      const browserSession = createHeadlessBrowserSession({ signal });
-      let deck;
-      let buffer;
-      let audit;
-      let ooxml;
-      let previewHtml;
-      let visualCheck;
-      try {
-        ({ deck, buffer, audit } = await buildPresentationBuffer(effectiveRawDeck, { browserSession, signal }));
-        if (buffer.byteLength > MAX_PPTX_BYTES) {
-          throw new SafetyError(SAFETY_ERROR_CODES.CONTENT_TOO_LARGE, `pptx exceeds ${MAX_PPTX_BYTES} bytes`);
-        }
-        ooxml = await readPptxMetadata(buffer, { includeSlideText: true, includeSourceLinks: true });
-        previewHtml = renderDeckPreviewHtml(deck);
-        visualCheck = input?.checkLayout === false
-          ? { status: 'SKIPPED', engine: 'skipped', checkedSlides: 0, overflows: [], overlaps: [], outOfBounds: [], screenshots: [] }
-          : await checkDeckPreviewLayout(previewHtml, { browserSession, signal });
-      } finally {
-        await browserSession.close();
-      }
-
-      // 2. Resolve non-overwriting versioned target path before requesting lease so approval & authorization cover the actual output file.
-      const resolvedTarget = await resolveNextVersionedMonitorTarget(monitor, targetPath, {
+      return compileAndWritePresentation({
+        actionName: 'build_presentation',
+        targetPath,
+        previewHtmlPath,
         allowOverwrite,
-        createdPathsThisRun
+        effectiveRawDeck,
+        resolvedRefStylePath,
+        checkLayout: input?.checkLayout,
+        context
       });
-      const resolvedPreview = previewHtmlPath
-        ? await resolveNextVersionedMonitorTarget(monitor, previewHtmlPath, {
-            allowOverwrite,
-            createdPathsThisRun
-          })
-        : undefined;
+    }
+  });
 
-      // 3. Acquire host WRITE_FILE lease and authorize canonical write path via RuntimeSafetyMonitor.
-      const leaseRequest = {
-        path: resolvedTarget.targetPath,
-        slideCount: deck.slides.length,
-        theme: deck.themeId,
-        bytes: buffer.byteLength,
-        ...(resolvedPreview ? { previewHtmlPath: resolvedPreview.targetPath } : {})
-      };
-      let lease;
-      let effectStarted = false;
-      try {
-        lease = await getLease({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, context });
-        if (typeof leaseProvider === 'function' && !lease) throw new SafetyError(SAFETY_ERROR_CODES.LEASE_REQUIRED);
-        await onLeaseStarted?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, context });
-        effectStarted = true;
-
-        const authorization = await monitor.authorize(ACTIONS.WRITE_FILE, { path: resolvedTarget.targetPath, content: '' }, lease);
-        if (authorization.path.exists && authorization.path.metadata?.isDirectory()) {
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'target is a directory');
-        }
-        const refreshed = await monitor.canonicalPath(resolvedTarget.targetPath, { forWrite: true });
-        if (refreshed.absolutePath !== authorization.path.absolutePath) {
-          throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
-        }
-        let previewTarget;
-        if (resolvedPreview) {
-          previewTarget = await monitor.canonicalPath(resolvedPreview.targetPath, { forWrite: true });
-          if (previewTarget.exists && previewTarget.metadata?.isDirectory()) {
-            throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'previewHtmlPath is a directory');
-          }
-          if (previewTarget.absolutePath !== resolvedPreview.canonical.absolutePath) {
-            throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
-          }
-        }
-        await atomicWriteBytes(authorization.path.absolutePath, buffer, { exclusive: resolvedTarget.exclusive });
-        createdPathsThisRun.add(normalizePathKey(authorization.path.absolutePath));
-
-        let writtenPreviewPath;
-        let writtenPreviewDigest;
-        if (previewTarget) {
-          const previewBuffer = Buffer.from(previewHtml, 'utf8');
-          await atomicWriteBytes(previewTarget.absolutePath, previewBuffer, { exclusive: resolvedPreview.exclusive });
-          createdPathsThisRun.add(normalizePathKey(previewTarget.absolutePath));
-          writtenPreviewPath = previewTarget.path;
-          writtenPreviewDigest = sha256(previewBuffer);
-        }
-
-        const result = {
-          ok: true,
-          action: 'build_presentation',
-          path: authorization.path.path,
-          absolutePath: authorization.path.absolutePath,
-          ...(resolvedTarget.versioned ? {
-            versioned: true,
-            version: resolvedTarget.version,
-            versionedFrom: resolvedTarget.requestedPath
-          } : {}),
-          bytesWritten: buffer.byteLength,
-          contentDigest: sha256(buffer),
-          slideCount: ooxml.slideCount,
-          entryCount: ooxml.entryCount,
-          theme: deck.themeId,
-          style: deck.style,
-          ...(resolvedRefStylePath ? { referenceStylePath: resolvedRefStylePath } : {}),
-          layouts: deck.slides.map((s) => s.layout),
-          layoutAudit: audit,
-          visualCheck: {
-            status: visualCheck.status,
-            engine: visualCheck.engine,
-            checkedSlides: visualCheck.checkedSlides,
-            overflows: visualCheck.overflows,
-            overlaps: visualCheck.overlaps,
-            outOfBounds: visualCheck.outOfBounds,
-            ...(visualCheck.note ? { note: visualCheck.note } : {})
-          },
-          ...(writtenPreviewPath ? { previewHtmlPath: writtenPreviewPath, previewHtmlAbsolutePath: previewTarget.absolutePath, previewHtmlContentDigest: writtenPreviewDigest } : {}),
-          lease: authorization.lease?.id ?? null,
-          state: 'OBSERVED'
-        };
-        await onLeaseConsumed?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, result, context });
-        return result;
-      } catch (error) {
-        try {
-          await onLeaseFailed?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, error, context });
-        } catch {
-          // Preserve original error
-        }
-        if (!effectStarted && !error?.code) throw new Error('Lease preparation failed', { cause: error });
-        throw error;
+  registry.register({
+    name: 'presentation.patch',
+    description: [
+      'Apply targeted incremental edits (update_slide, replace_slide, insert_slide, remove_slide, move_slide, update_meta) to a .pptx deck built earlier in THIS run via presentation.build, then re-compile, re-verify OOXML + Playwright layout/edge-label-affinity, and update the same .pptx (and its companion previewHtmlPath) in place without resending the full deck JSON.',
+      'Slide indices in ops[] are 1-based, matching layoutAudit.warnings[].slide and visualCheck slide numbers. Always prefer presentation.patch over resending the whole deck to presentation.build when fixing warnings, removing extra takeaways, splitting a dense slide, or inserting a new slide.'
+    ].join(' '),
+    inputSchema: patchInputSchema,
+    normalizeInput: normalizePresentationPatchInput,
+    readOnly: false,
+    metadata: {
+      actionClass: 'SIDE_EFFECT',
+      capability: CAPABILITIES.WRITE_FILE,
+      available
+    },
+    handler: async (input, context) => {
+      const targetPath = typeof input?.path === 'string' ? input.path.trim() : '';
+      if (!targetPath || extname(targetPath).toLowerCase() !== '.pptx') {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'presentation.patch path must end with .pptx');
       }
+      const explicitPreviewHtmlPath = typeof input?.previewHtmlPath === 'string' && input.previewHtmlPath.trim()
+        ? input.previewHtmlPath.trim()
+        : undefined;
+      if (explicitPreviewHtmlPath && extname(explicitPreviewHtmlPath).toLowerCase() !== '.html') {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'previewHtmlPath must end with .html');
+      }
+      const canonical = await monitor.canonicalPath(targetPath, { forWrite: true });
+      const targetKey = normalizePathKey(canonical.absolutePath);
+      const cached = builtDecksThisRun.get(targetKey);
+      if (!cached) {
+        throw new SafetyError(
+          SAFETY_ERROR_CODES.PATH_INVALID,
+          `presentation.patch requires a .pptx built earlier in this run via presentation.build (no cached spec for "${targetPath}")`
+        );
+      }
+      const patchedRawDeck = applyPresentationPatchOps(cached.rawDeck, input.ops);
+      return compileAndWritePresentation({
+        actionName: 'patch_presentation',
+        targetPath: canonical.path,
+        previewHtmlPath: explicitPreviewHtmlPath ?? cached.previewHtmlPath,
+        allowOverwrite: false,
+        effectiveRawDeck: patchedRawDeck,
+        resolvedRefStylePath: cached.referenceStylePath,
+        checkLayout: input?.checkLayout,
+        context
+      });
     }
   });
 }

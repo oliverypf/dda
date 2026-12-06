@@ -330,4 +330,9 @@ describe('Codex-style consecutive tool-step grouping', () => {
     expect(entries[0].status).toBe('COMPLETE');
     expect(entries[0].summaryLabel).not.toContain('1 项失败');
   });
+
+  it('localizes TOOL_INVALID_INPUT and TOOL_INVALID_INPUT_JSON labels cleanly', () => {
+    expect(WORKSPACE_REASON_LABELS.TOOL_INVALID_INPUT).toBe('工具参数无效');
+    expect(WORKSPACE_REASON_LABELS.TOOL_INVALID_INPUT_JSON).toBe('工具参数不是合法 JSON');
+  });
 });

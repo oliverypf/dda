@@ -332,6 +332,15 @@ fn unix_time_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Authoritative OS wall clock in Unix epoch milliseconds. WebView2's
+/// `Date.now()` extrapolates from a cached QPC baseline for up to ~60s after
+/// Windows sleep/hibernate or VM clock steps, whereas `SystemTime::now()`
+/// reads the OS wall clock directly.
+#[tauri::command]
+fn host_now_ms() -> u64 {
+    unix_time_ms()
+}
+
 /// Resolve `%LOCALAPPDATA%\hmCodex\logs` (the same data root the runtime uses
 /// for model-config.json / harness-events.json). Falls back to %APPDATA%.
 fn desktop_log_dir() -> Option<PathBuf> {
@@ -4915,6 +4924,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            host_now_ms,
             runtime_snapshot,
             model_config,
             save_model_config,

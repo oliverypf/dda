@@ -22,7 +22,7 @@ const inspections = new Set([
   'workspace.git_log', 'workspace.repo_overview',
   'kernel.workspace_read', 'kernel.workspace_list', 'kernel.workspace_focus', 'kernel.workspace_grep', 'kernel.workspace_find'
 ]);
-const writes = new Set(['file.patch', 'file.write', 'presentation.build', 'drama.build']);
+const writes = new Set(['file.patch', 'file.write', 'presentation.build', 'presentation.patch', 'drama.build']);
 
 // A plan that still has a mutation step must not stay in read-only inspection.
 // Analysis-only plans (INSPECT, DIAGNOSE, VERIFY, …) are not in this set.

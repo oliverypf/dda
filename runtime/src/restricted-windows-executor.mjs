@@ -19,17 +19,45 @@ import { DEFAULT_PROCESS_TIMEOUT_MS, MAX_PROCESS_TIMEOUT_MS } from './process-li
 
 const MAX_TIMEOUT_MS = MAX_PROCESS_TIMEOUT_MS;
 const MAX_INPUT_BYTES = 64 * 1024;
+const EXIT_CLOSE_GRACE_MS = 250;
 const SECRET_ENV = /(?:key|token|secret|password|credential|private|authorization)/i;
+const INHERITED_ENV_KEYS = Object.freeze([
+  'PATH', 'Path', 'PATHEXT', 'SystemRoot', 'WINDIR',
+  'TEMP', 'TMP', 'ComSpec', 'USERPROFILE', 'HOME',
+  'APPDATA', 'LOCALAPPDATA',
+  'PROCESSOR_ARCHITECTURE', 'PROCESSOR_ARCHITEW6432',
+  'NO_PROXY', 'no_proxy'
+]);
+const PROXY_ENV_KEYS = Object.freeze([
+  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+  'http_proxy', 'https_proxy', 'all_proxy'
+]);
 export const SELF_TERMINATION_ERROR = 'SELF_TERMINATION_TARGET_INVALID';
 
 const fail = (code, message = '') => { throw new SafetyError(code, message); };
 
+const isSafeProxyValue = (value) => {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 1024 || /[\0\r\n]/u.test(trimmed) || trimmed.includes('@')) return false;
+  try {
+    const parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed) ? trimmed : `http://${trimmed}`);
+    return Boolean(parsed.hostname) && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+};
+
 const safeEnvironment = (provided) => {
   const inherited = {};
-  // Keep only process-discovery and temporary-directory variables. In
-  // particular, API keys and arbitrary user configuration are not inherited.
-  for (const key of ['PATH', 'Path', 'PATHEXT', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'ComSpec', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA']) {
+  // Keep only process-discovery, architecture, non-credential proxy, and
+  // temporary-directory variables. API keys and arbitrary user configuration
+  // are never inherited.
+  for (const key of INHERITED_ENV_KEYS) {
     if (typeof process.env[key] === 'string') inherited[key] = process.env[key];
+  }
+  for (const key of PROXY_ENV_KEYS) {
+    if (isSafeProxyValue(process.env[key])) inherited[key] = process.env[key].trim();
   }
   if (provided === undefined) return inherited;
   if (!provided || typeof provided !== 'object' || Array.isArray(provided) || Object.keys(provided).length > 32) {
@@ -153,38 +181,22 @@ const collectProcessOutput = ({ command, args, cwd, env, timeoutMs, input, signa
   let truncated = false;
   let timedOut = false;
   let aborted = false;
+  let exited = false;
   let settled = false;
+  let exitCodeResult = null;
+  let exitSignalResult = null;
+  let exitCloseTimer = null;
   let cleanupPromise;
   const startProcessTreeCleanup = () => {
     cleanupPromise ??= terminateProcessTree(child.pid);
     return cleanupPromise;
   };
-  const timer = setTimeout(() => {
-    timedOut = true;
-    truncated = true;
-    void startProcessTreeCleanup();
-  }, timeoutMs);
-  const onAbort = () => {
-    aborted = true;
-    truncated = true;
-    void startProcessTreeCleanup();
-  };
-  signal?.addEventListener('abort', onAbort, { once: true });
-  if (signal?.aborted) onAbort();
-  child.stdout.on('data', (chunk) => { stdoutStream.append(chunk); });
-  child.stderr.on('data', (chunk) => { stderrStream.append(chunk); });
-  child.once('error', (error) => {
+  const settle = async (exitCode, terminationSignal) => {
     if (settled) return;
     settled = true;
     clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
-    reject(new SafetyError('EXECUTOR_SPAWN_FAILED', spawnErrorReason(error)));
-  });
-  child.once('close', async (exitCode, terminationSignal) => {
-    if (settled) return;
-    clearTimeout(timer);
+    if (exitCloseTimer) clearTimeout(exitCloseTimer);
     if (cleanupPromise) await cleanupPromise.catch(() => {});
-    settled = true;
     signal?.removeEventListener('abort', onAbort);
     const stdoutBound = boundOutput(stdoutStream.toString(), { maxOutputBytes, maxOutputChars, strategy: 'head-tail' });
     const stderrBound = boundOutput(stderrStream.toString(), { maxOutputBytes, maxOutputChars, strategy: 'head-tail' });
@@ -199,6 +211,52 @@ const collectProcessOutput = ({ command, args, cwd, env, timeoutMs, input, signa
       stderr: stderrBound.text,
       durationMs: Math.max(0, Math.round(performance.now() - startedAt))
     });
+  };
+  const timer = setTimeout(() => {
+    if (exited || settled) return;
+    timedOut = true;
+    truncated = true;
+    void startProcessTreeCleanup();
+  }, timeoutMs);
+  const onAbort = () => {
+    if (settled) return;
+    aborted = true;
+    truncated = true;
+    void startProcessTreeCleanup();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) onAbort();
+  child.stdout.on('data', (chunk) => { stdoutStream.append(chunk); });
+  child.stderr.on('data', (chunk) => { stderrStream.append(chunk); });
+  child.once('error', (error) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    if (exitCloseTimer) clearTimeout(exitCloseTimer);
+    signal?.removeEventListener('abort', onAbort);
+    reject(new SafetyError('EXECUTOR_SPAWN_FAILED', spawnErrorReason(error)));
+  });
+  child.once('exit', (exitCode, terminationSignal) => {
+    exited = true;
+    exitCodeResult = exitCode;
+    exitSignalResult = terminationSignal;
+    if (!timedOut && !aborted) clearTimeout(timer);
+    if (settled) return;
+    exitCloseTimer = setTimeout(() => {
+      if (settled) return;
+      // If a detached/background descendant kept an inherited stdio handle open
+      // after the direct child already exited, release our pipe ends and settle
+      // with the direct child's real exit code instead of hanging until timeout.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.stdin?.destroy();
+      child.unref?.();
+      void settle(exitCodeResult, exitSignalResult);
+    }, EXIT_CLOSE_GRACE_MS);
+    exitCloseTimer.unref?.();
+  });
+  child.once('close', (exitCode, terminationSignal) => {
+    void settle(exitCode, terminationSignal);
   });
   if (input !== undefined) {
     child.stdin.end(input);

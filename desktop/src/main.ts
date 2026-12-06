@@ -90,6 +90,7 @@ import {
   type TimelineRenderEntry
 } from './domain/tool-command';
 import { TaskSessionController, newestTaskFirst, sessionIsPristineDraft, sessionStatusText, sessionStillExecuting, sessionThreadActivity, threadRowMetaText, type ScopedRunState, type TaskSession } from './domain/task-session';
+import { createHostClock } from './domain/host-clock';
 import { reconcileUnseenTasks, taskAttentionLabel, taskAttentionState, type AttentionObservation, type AttentionSnapshot } from './domain/task-attention';
 import { appendValidatedImages, DEFAULT_IMAGE_ONLY_PROMPT, extractClipboardFiles, formatAttachmentSize, MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGES, MAX_COMPOSER_TOTAL_IMAGE_BYTES, nextImageAttachmentId, resolveImageMediaType, type ComposerImageAttachment } from './domain/image-attachments';
 import { DesktopNoticePolicy, deliverDesktopNotice, desktopNoticeActivation, type DesktopNotice } from './domain/desktop-notifications';
@@ -99,6 +100,7 @@ import type { HarnessReadModel, ModelConfig, ApprovalReadModel, CellExecRow,
 import {
   appendTimelineItem,
   beginRun,
+  reconcileRunStartTimestamp,
   cancelPendingApprovals,
   clearWorkspace,
   completeAllStreamingThinking,
@@ -668,12 +670,26 @@ const runThreadIds = new Map<string, string | undefined>();
 let currentRunThreadId: string | undefined;
 let pinMigrationReady: Promise<void> = Promise.resolve();
 
+const hostClock = createHostClock();
+const syncHostClock = async (): Promise<number> => {
+  if (!desktopBridge.isNative()) return hostClock.now();
+  try {
+    const hostMs = await desktopBridge.hostNowMs();
+    if (typeof hostMs === 'number' && Number.isFinite(hostMs) && hostMs > 0) {
+      return hostClock.sync(hostMs);
+    }
+  } catch {
+    // Fall back to the local clock estimate if IPC is unavailable.
+  }
+  return hostClock.now();
+};
+
 // Task sessions
 // Each session owns the per-invocation fields that used to be singletons.
 // The module-level `let`s above always hold the SELECTED session's live state;
 // withSession() swaps another session's state in for a synchronous projection
 // and restores it afterwards, so existing reducers keep working untouched.
-const sessionController = new TaskSessionController({ model });
+const sessionController = new TaskSessionController({ model, now: () => hostClock.now() });
 
 const captureScopedState = (): ScopedRunState => ({
   running,
@@ -3514,7 +3530,7 @@ const maybePresentCommandAuthorization = (): void => {
     && presentsCommandAuthorization(item.reasonCodes)
     && !approvalReviewBlock(item)
     && !presentedCommandAuthorizations.has(item.requestId)
-    && (item.approvalExpiresAt === undefined || item.approvalExpiresAt > Date.now()));
+    && (item.approvalExpiresAt === undefined || item.approvalExpiresAt > hostClock.now()));
   if (approval) presentCommandAuthorization(approval);
 };
 
@@ -5915,22 +5931,23 @@ const scheduleApprovalExpiry = (): void => {
     .map((approval) => approval.approvalExpiresAt!);
   if (!deadlines.length) { approvalExpiryTimer = undefined; return; }
   approvalExpiryTimer = window.setTimeout(() => {
+    const nowMs = hostClock.now();
     for (const session of sessionController.sessions.values()) {
       const pending = session.model.approvals.some((approval) => approval.state === 'REQUESTED'
-        && approval.approvalExpiresAt !== undefined && approval.approvalExpiresAt <= Date.now());
+        && approval.approvalExpiresAt !== undefined && approval.approvalExpiresAt <= nowMs);
       if (!pending) continue;
       withSession(session.clientSessionId, () => {
-        const next = expireRequestedApprovals(model);
+        const next = expireRequestedApprovals(model, nowMs);
         if (next !== model) update(next);
       });
     }
     scheduleApprovalExpiry();
-  }, Math.min(2147483647, Math.max(0, Math.min(...deadlines) - Date.now())));
+  }, Math.min(2147483647, Math.max(0, Math.min(...deadlines) - hostClock.now())));
 };
 
 // Preserve event order in the model while sharing one DOM update per frame.
 const update = (next: HarnessReadModel, { coalesce = false }: { coalesce?: boolean } = {}): void => {
-  next = expireRequestedApprovals(next);
+  next = expireRequestedApprovals(next, hostClock.now());
   if (next === model) return;
   const approvalsChanged = next.approvals !== model.approvals;
   if (approvalsChanged) {
@@ -6554,8 +6571,8 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
       const isEvidenceDeferred = errorCode.toUpperCase() === 'TOOL_ACTION_REQUIRES_EVIDENCE';
       const failureLabel = isEvidenceDeferred ? '需补充信息' : failureClass === 'EXPECTED_MISS' ? '未命中' : failureClass === 'BLOCKED' ? '已拦截' : '失败';
       const detail = failure
-        ? payload.timedOut === true ? toolTimeoutText(rawToolName, payload.timeoutMs) : [failureLabel, reasonLabel, extraMessage].filter(Boolean).join('：')
-        : ['已完成', outputChars === undefined ? '' : `输出 ${outputChars.toLocaleString('zh-CN')} 字符`].filter(Boolean).join(' · ');
+        ? payload.timedOut === true ? toolTimeoutText(rawToolName, payload.timeoutMs) : [reasonLabel, extraMessage].filter(Boolean).join('：')
+        : (outputChars === undefined ? '' : `输出 ${outputChars.toLocaleString('zh-CN')} 字符`);
       return {
         ...common,
         kind: failure ? 'ERROR' : 'STATUS',
@@ -6758,7 +6775,8 @@ const applyClarificationClear = (
       kind: 'USER',
       title: '你',
       body: answerText,
-      status: 'COMPLETE'
+      status: 'COMPLETE',
+      createdAtMs: hostClock.now()
     });
   }
   return next === current ? { ...current, projectionVersion: current.projectionVersion + 1 } : next;
@@ -6941,7 +6959,8 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     && event.kind !== 'clarification.resolved'
   ) return;
   if (event.kind === 'run.started') {
-    if (event.emittedAtMs < runtimeEventFloorMs) return;
+    const taggedForSession = typeof event.clientSessionId === 'string' && event.clientSessionId.length > 0;
+    if (!taggedForSession && event.emittedAtMs < runtimeEventFloorMs) return;
     if (activeRuntimeRunId && activeRuntimeRunId !== event.runId) return;
     activeRuntimeRunId = event.runId;
     runThreadIds.set(event.runId, currentRunThreadId);
@@ -6964,9 +6983,13 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     touchSessionUsage(usageOwnerId);
     return;
   }
-  if (event.kind === 'run.started' && lastSubmitReceipt) {
-    lastSubmitReceipt.status = 'accepted';
-    scheduleRender();
+  if (event.kind === 'run.started') {
+    const aligned = reconcileRunStartTimestamp(model, event.emittedAtMs);
+    if (aligned !== model) update(aligned);
+    if (lastSubmitReceipt) {
+      lastSubmitReceipt.status = 'accepted';
+      scheduleRender();
+    }
   }
   if (event.kind === 'thread.created' || event.kind === 'thread.resumed') {
     const threadId = typeof payload.threadId === 'string' && payload.threadId.trim() ? payload.threadId.trim() : '';
@@ -7093,7 +7116,8 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       const thinkingId = streamingThinkingItemId(event.runId, roundNum, scope);
       model = upsertStreamingThinking(model, thinkingId, delta, {
         runId: event.runId,
-        label: '思考过程'
+        label: '思考过程',
+        nowMs: event.emittedAtMs
       });
       scheduleRender();
     }
@@ -7110,16 +7134,17 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     if (thinkingDelta) {
       model = upsertStreamingThinking(model, thinkingId, thinkingDelta, {
         runId: event.runId,
-        label: '思考过程'
+        label: '思考过程',
+        nowMs: event.emittedAtMs
       });
     }
     if (visibleDelta) {
       if (!thinkState.inThink) {
-        model = upsertStreamingThinking(model, thinkingId, '', { complete: true, runId: event.runId });
+        model = upsertStreamingThinking(model, thinkingId, '', { complete: true, runId: event.runId, nowMs: event.emittedAtMs });
       }
       const streamId = streamingResponseItemId(event.runId, roundNum, scope);
       model = completeStreamingResponses(model, event.runId, streamId);
-      model = upsertStreamingAgent(model, streamId, visibleDelta, false, event.runId);
+      model = upsertStreamingAgent(model, streamId, visibleDelta, false, event.runId, event.emittedAtMs);
     }
     scheduleRender();
     return;
@@ -7303,13 +7328,14 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       kind: 'STATUS',
       title: '等待审批',
       body: `${toolDisplayLabel(typeof payload.capability === 'string' ? payload.capability : '受控操作')} 请求授权`,
-      status: 'PENDING'
+      status: 'PENDING',
+      createdAtMs: event.emittedAtMs
     }));
     // Only notify when the projected model actually holds this request as
     // pending: a re-emitted or already-resolved request must not re-notify.
     const currentApproval = model.approvals.find((item) => item.requestId === requestId);
     if (currentApproval?.state === 'REQUESTED'
-      && (currentApproval.approvalExpiresAt === undefined || currentApproval.approvalExpiresAt > Date.now())) {
+      && (currentApproval.approvalExpiresAt === undefined || currentApproval.approvalExpiresAt > hostClock.now())) {
       const notice = desktopNoticePolicy.approvalRequested(event.runId, requestId);
       if (notice) sendDesktopNotice(notice);
     }
@@ -7371,16 +7397,16 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       const tail = flushInlineThinkState(thinkState);
       const { round: roundNum, scope } = parseInlineThinkStateKey(key, event.runId);
       if (tail.thinkingDelta) {
-        model = upsertStreamingThinking(model, streamingThinkingItemId(event.runId, roundNum, scope), tail.thinkingDelta, { runId: event.runId });
+        model = upsertStreamingThinking(model, streamingThinkingItemId(event.runId, roundNum, scope), tail.thinkingDelta, { runId: event.runId, nowMs: event.emittedAtMs });
       }
       if (tail.visibleDelta) {
         const streamId = streamingResponseItemId(event.runId, roundNum, scope);
         model = completeStreamingResponses(model, event.runId, streamId);
-        model = upsertStreamingAgent(model, streamId, tail.visibleDelta, false, event.runId);
+        model = upsertStreamingAgent(model, streamId, tail.visibleDelta, false, event.runId, event.emittedAtMs);
       }
       inlineThinkStates.delete(key);
     }
-    model = completeAllStreamingThinking(model, event.runId);
+    model = completeAllStreamingThinking(model, event.runId, event.emittedAtMs);
     // A provider may finish without emitting any text deltas (for example a
     // non-streaming gateway fallback).  Do not create an empty timeline row;
     // runCordisTask will project the returned text once the final response is
@@ -7394,14 +7420,14 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     for (const key of [...inlineThinkStates.keys()]) {
       if (key.startsWith(`${event.runId}:`)) inlineThinkStates.delete(key);
     }
-    model = completeAllStreamingThinking(model, event.runId);
+    model = completeAllStreamingThinking(model, event.runId, event.emittedAtMs);
     update(setCellsSession(appendTimelineItem(
       applyClarificationClear(
         cancelPendingApprovals(setRunState(appendVerificationChecks(model, payload.checks, event.runId), 'PAUSED')),
         event.runId,
         'CLOSED'
       ),
-      { kind: 'STATUS', title: '任务已暂停', status: 'PENDING', runId: event.runId, ...runtimeFailureItem(event) }
+      { kind: 'STATUS', title: '任务已暂停', status: 'PENDING', runId: event.runId, createdAtMs: event.emittedAtMs, ...runtimeFailureItem(event) }
     ), undefined));
     return;
   }
@@ -7409,7 +7435,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     for (const key of [...inlineThinkStates.keys()]) {
       if (key.startsWith(`${event.runId}:`)) inlineThinkStates.delete(key);
     }
-    model = completeAllStreamingThinking(model, event.runId);
+    model = completeAllStreamingThinking(model, event.runId, event.emittedAtMs);
     runtimeFailureEvents.add(event.runId);
     logRuntimeFailure(event, 'run.failed');
     const failureCode = typeof payload.errorCode === 'string'
@@ -7578,7 +7604,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
   }
   if (event.kind === 'tool.call_requested' || event.kind === 'tool.result' || event.kind === 'workspace.snapshot') {
     if (event.kind === 'tool.call_requested') {
-      model = completeAllStreamingThinking(model, event.runId);
+      model = completeAllStreamingThinking(model, event.runId, event.emittedAtMs);
       model = completeStreamingResponses(model, event.runId);
     }
     if (event.kind === 'tool.call_requested' || event.kind === 'tool.result') {
@@ -7602,7 +7628,8 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
         kind: 'WORKSPACE',
         title: '工作区快照',
         body: runtimeEventText(event),
-        status: 'COMPLETE'
+        status: 'COMPLETE',
+        createdAtMs: event.emittedAtMs
       }));
     }
   }
@@ -8774,9 +8801,16 @@ const runCordisTask = async (
       clientSessionId: ownerSessionId,
       workspacePath: launchedWorkspacePath
     };
+    // Sync with the OS wall clock before stamping the user message, session
+    // creation time, and runtime event floor — WebView2 Date.now() can lag
+    // behind by hours right after Windows sleep/VM resume.
+    const launchNowMs = await syncHostClock();
     const started = withSession(ownerSessionId, () => {
       const ownerSession = sessionController.forClientSessionId(ownerSessionId);
       if (!ownerSession) return false;
+      if (!ownerSession.threadId && !ownerSession.currentRunThreadId && !ownerSession.model.activeRun) {
+        ownerSession.createdAtMs = launchNowMs;
+      }
       ownerSession.workspacePath = taskOptions.workspacePath ?? '';
       if (!ownerSession.workspacePath.trim()) ownerSession.unboundProject = true;
       ownerSession.threadId = taskOptions.threadId;
@@ -8800,11 +8834,12 @@ const runCordisTask = async (
       runtimeStreamObserved = false;
       activeRuntimeRunId = undefined;
       routeFailure = undefined;
-      runtimeEventFloorMs = Date.now();
+      runtimeEventFloorMs = Math.max(0, launchNowMs - 5_000);
+      if (lastSubmitReceipt) lastSubmitReceipt.atMs = launchNowMs;
       lastRuntimeEventSequence = 0;
       observedRuntimeEvents.clear();
       if (sessionController.selectedId === ownerSessionId) enterLiveWorkbench();
-      next = beginRun(model, modelPrompt, images, shownBody);
+      next = beginRun(model, modelPrompt, images, shownBody, launchNowMs);
       runId = next.activeRun?.runId;
       if (!runId) {
         running = false;
@@ -8897,7 +8932,8 @@ const runCordisTask = async (
     next = setRunState(next, 'VERIFYING');
     update(next);
 
-    next = completeAllStreamingThinking(next, activeRuntimeRunId);
+    const settledNowMs = hostClock.now();
+    next = completeAllStreamingThinking(next, activeRuntimeRunId, settledNowMs);
     next = completeStreamingResponses(next, activeRuntimeRunId);
     const splitFinal = splitCompleteInlineThinking(result.text);
     const finalVisibleText = (splitFinal.visibleText || result.text).trim();
@@ -8906,11 +8942,12 @@ const runCordisTask = async (
         next = upsertStreamingThinking(next, `${runId}-thinking-final`, splitFinal.thinkingText, {
           complete: true,
           runId: activeRuntimeRunId,
-          label: '思考过程'
+          label: '思考过程',
+          nowMs: settledNowMs
         });
       }
       const streamId = `${runId}-response`;
-      next = upsertStreamingAgent(next, streamId, splitFinal.visibleText || result.text, true, activeRuntimeRunId);
+      next = upsertStreamingAgent(next, streamId, splitFinal.visibleText || result.text, true, activeRuntimeRunId, settledNowMs);
     } else if (finalVisibleText) {
       let lastNonAgentIndex = -1;
       let lastVisibleAgentIndex = -1;
@@ -8924,7 +8961,7 @@ const runCordisTask = async (
         }
       }
       if (lastVisibleAgentIndex < 0 || lastVisibleAgentIndex < lastNonAgentIndex) {
-        next = upsertStreamingAgent(next, `${runId}-response-final`, finalVisibleText, true, activeRuntimeRunId);
+        next = upsertStreamingAgent(next, `${runId}-response-final`, finalVisibleText, true, activeRuntimeRunId, settledNowMs);
       }
     }
     if (result.context?.status === 'DEGRADED') {
@@ -10173,7 +10210,8 @@ app.addEventListener('submit', (event) => {
       kind: 'USER',
       title: '你',
       body: `${receiptPrompt}\n（已排队，当前任务结束后继续）`,
-      status: 'COMPLETE'
+      status: 'COMPLETE',
+      createdAtMs: hostClock.now()
     }));
     taskActionNotice = `已排队 ${queue.length} 条，当前任务结束后继续。`;
     render();
@@ -10182,7 +10220,8 @@ app.addEventListener('submit', (event) => {
   composerPromptError = '';
   taskActionNotice = '';
   historyView = undefined;
-  lastSubmitReceipt = { id: `cmd-${Date.now().toString(36)}`, prompt: receiptPrompt, status: 'pending', atMs: Date.now() };
+  const submitNowMs = hostClock.now();
+  lastSubmitReceipt = { id: `cmd-${submitNowMs.toString(36)}`, prompt: receiptPrompt, status: 'pending', atMs: submitNowMs };
   setSelectedImageAttachments([]);
   form.reset();
   syncComposerAttachments();
@@ -10195,9 +10234,17 @@ app.addEventListener('submit', (event) => {
 });
 
 render();
-if (desktopBridge.isNative()) void accessController.load();
+if (desktopBridge.isNative()) {
+  void syncHostClock();
+  void accessController.load();
+}
 window.addEventListener('focus', () => {
-  if (desktopBridge.isNative() && !accessController.state.saving && !accessControls.modalOpen()) void accessController.load();
+  if (!desktopBridge.isNative()) return;
+  void syncHostClock();
+  if (!accessController.state.saving && !accessControls.modalOpen()) void accessController.load();
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && desktopBridge.isNative()) void syncHostClock();
 });
 
 // Events are attributed to exactly one session. A host-tagged clientSessionId
@@ -10209,6 +10256,9 @@ const routeRuntimeEvent = (event: RuntimeEvent): void => {
     || typeof event.runId !== 'string' || !event.runId
     || !Number.isInteger(event.sequence) || event.sequence < 1
     || !Number.isFinite(event.emittedAtMs)) return;
+  if (hostClock.observeRuntimeTime(event.emittedAtMs) && desktopBridge.isNative()) {
+    void syncHostClock();
+  }
   const tagged = typeof event.clientSessionId === 'string' && event.clientSessionId
     ? event.clientSessionId : undefined;
   let session: TaskSession | undefined;
@@ -10258,7 +10308,7 @@ void desktopBridge.listenTaskWorktree((notice) => {
         title: '独立工作树',
         body: `这个任务在独立 git worktree 中运行，避免和正在占用工作区的任务互相挡住。\n目录：${notice.path}\n分支：${notice.branch}\n没有改动时，任务结束后会删掉这个目录；有改动或新提交会保留。${dirtyWarning}`,
         status: 'COMPLETE',
-        createdAtMs: Date.now()
+        createdAtMs: hostClock.now()
       }));
     });
   } catch {

@@ -104,6 +104,7 @@ const PATH_EVENT_TOOLS = new Set([
   'file.diff',
   'presentation.inspect_style',
   'presentation.build',
+  'presentation.patch',
   'drama.build'
 ]);
 
@@ -181,6 +182,7 @@ const LARGE_ARGUMENT_TOOLS = new Set([
   'file.patch',
   'file.diff',
   'presentation.build',
+  'presentation.patch',
   'drama.build',
   'network.request',
   'shell.execute',
@@ -673,6 +675,103 @@ export const normalizeModelToolArguments = (toolName, args, definition) => {
     remapFirst('maxOutputChars', ['maxOutput', 'maxChars', 'maxOutputLength', 'maxInput'], isPositiveInt);
     remapFirst('maxOutputBytes', ['maxBytes'], isPositiveInt);
     remapFirst('timeoutMs', ['timeout'], isPositiveInt);
+  } else if (toolName === 'presentation.build') {
+    const supportsDeckWrapper = !properties || hasOwnKey(properties, 'deck');
+    const topDeckKeys = ['title', 'subtitle', 'tagline', 'theme', 'customTheme', 'style', 'author', 'date', 'footer', 'slides'];
+    const hasHoistableDeckField = supportsDeckWrapper && topDeckKeys.some((key) => hasOwnKey(nextArgs, key) && nextArgs[key] !== undefined);
+    if (hasHoistableDeckField && (nextArgs.deck === undefined || (nextArgs.deck && typeof nextArgs.deck === 'object' && !Array.isArray(nextArgs.deck)))) {
+      const target = ensureClone();
+      const mergedDeck = target.deck ? { ...target.deck } : {};
+      for (const key of topDeckKeys) {
+        if (!hasOwnKey(target, key) || target[key] === undefined) continue;
+        if ((key === 'customTheme' || key === 'style') && target[key] && typeof target[key] === 'object' && !Array.isArray(target[key])) {
+          const deckObj = mergedDeck[key] && typeof mergedDeck[key] === 'object' && !Array.isArray(mergedDeck[key])
+            ? mergedDeck[key]
+            : {};
+          mergedDeck[key] = { ...target[key], ...deckObj };
+          normalized.push(`${key}->deck.${key}`);
+        } else if (!hasOwnKey(mergedDeck, key) || mergedDeck[key] === undefined) {
+          mergedDeck[key] = target[key];
+          normalized.push(`${key}->deck.${key}`);
+        } else {
+          normalized.push(`drop:${key}`);
+        }
+        delete target[key];
+      }
+      target.deck = mergedDeck;
+    }
+    if (!nextArgs.deck || typeof nextArgs.deck !== 'object' || Array.isArray(nextArgs.deck)) {
+      return { args: nextArgs, normalized };
+    }
+    const deckProps = properties?.deck?.properties;
+    const slideProps = deckProps?.slides?.items?.properties;
+    const isNonEmptyString = (value) => typeof value === 'string';
+    const isStringArray = (value) => Array.isArray(value) && value.every((item) => typeof item === 'string');
+    const normalizeObjectAliases = (obj, allowedProps, prefix, specs, droppableMeta = []) => {
+      let cloned = obj;
+      const cloneObj = () => {
+        if (cloned === obj) cloned = { ...obj };
+        return cloned;
+      };
+      for (const { targetKey, aliases, predicate } of specs) {
+        if (allowedProps && !hasOwnKey(allowedProps, targetKey)) continue;
+        for (const alias of aliases) {
+          if (!hasOwnKey(cloned, alias)) continue;
+          if (allowedProps && hasOwnKey(allowedProps, alias)) continue;
+          const value = cloned[alias];
+          if (!predicate(value)) continue;
+          const target = cloneObj();
+          if (!hasOwnKey(target, targetKey) || target[targetKey] === undefined) {
+            target[targetKey] = value;
+            normalized.push(`${prefix}${alias}->${targetKey}`);
+          } else {
+            normalized.push(`drop:${prefix}${alias}`);
+          }
+          delete target[alias];
+        }
+      }
+      for (const metaKey of droppableMeta) {
+        if (!hasOwnKey(cloned, metaKey)) continue;
+        if (allowedProps && hasOwnKey(allowedProps, metaKey)) continue;
+        const val = cloned[metaKey];
+        if (typeof val === 'string' || typeof val === 'number') {
+          const target = cloneObj();
+          delete target[metaKey];
+          normalized.push(`drop:${prefix}${metaKey}`);
+        }
+      }
+      return cloned;
+    };
+    let nextDeck = normalizeObjectAliases(nextArgs.deck, deckProps, 'deck.', [
+      { targetKey: 'subtitle', aliases: ['tagline', 'slogan', 'subTitle', 'description'], predicate: isNonEmptyString },
+      { targetKey: 'author', aliases: ['presenter', 'speaker', 'department', 'organization', 'team', 'meta'], predicate: isNonEmptyString },
+      { targetKey: 'date', aliases: ['version'], predicate: isNonEmptyString }
+    ]);
+    if (Array.isArray(nextDeck.slides)) {
+      let slidesChanged = false;
+      const nextSlides = nextDeck.slides.map((slide, idx) => {
+        if (!slide || typeof slide !== 'object' || Array.isArray(slide)) return slide;
+        const isCover = String(slide.layout ?? slide.type ?? slide.kind ?? '').toLowerCase() === 'cover' || idx === 0 && !slide.layout && !slide.bullets && !slide.items && !slide.cards;
+        const updated = normalizeObjectAliases(slide, slideProps, `deck.slides[${idx}].`, [
+          { targetKey: 'subtitle', aliases: isCover ? ['tagline', 'slogan', 'subTitle', 'coverSubtitle', 'description'] : ['tagline', 'slogan', 'subTitle', 'coverSubtitle'], predicate: isNonEmptyString },
+          { targetKey: 'kicker', aliases: ['eyebrow', 'section', 'chapter', 'category', 'superTitle'], predicate: isNonEmptyString },
+          { targetKey: 'takeaway', aliases: ['keyTakeaway', 'conclusion', 'bottomNote'], predicate: isNonEmptyString },
+          { targetKey: 'notes', aliases: ['speakerNotes', 'note'], predicate: isNonEmptyString },
+          { targetKey: 'author', aliases: ['presenter', 'speaker', 'department', 'organization', 'team', 'meta'], predicate: isNonEmptyString },
+          { targetKey: 'date', aliases: ['version'], predicate: isNonEmptyString },
+          { targetKey: 'tags', aliases: ['meta'], predicate: isStringArray },
+          { targetKey: 'body', aliases: isCover ? ['text', 'content'] : ['description', 'text', 'content'], predicate: isNonEmptyString }
+        ], ['id', 'slideNumber', 'page']);
+        if (updated !== slide) slidesChanged = true;
+        return updated;
+      });
+      if (slidesChanged) {
+        nextDeck = nextDeck === nextArgs.deck ? { ...nextDeck, slides: nextSlides } : (nextDeck.slides = nextSlides, nextDeck);
+      }
+    }
+    if (nextDeck !== nextArgs.deck) {
+      ensureClone().deck = nextDeck;
+    }
   }
 
   return { args: nextArgs, normalized };
@@ -699,6 +798,65 @@ const clampReadonlyWorkspaceBounds = (toolName, args, definition) => {
     }
   }
   return { args: nextArgs, clamped };
+};
+
+const pickObjectSchemaBranch = (schema) => {
+  if (!schema || typeof schema !== 'object') return null;
+  if (schema.properties && typeof schema.properties === 'object') return schema;
+  for (const key of ['anyOf', 'oneOf', 'allOf']) {
+    if (!Array.isArray(schema[key])) continue;
+    const found = schema[key].find((branch) => branch && typeof branch === 'object' && branch.properties && typeof branch.properties === 'object');
+    if (found) return found;
+  }
+  return null;
+};
+
+const resolveNestedSchemaHint = (rootSchema, errorMessage, errorPath) => {
+  if (!rootSchema || typeof rootSchema !== 'object') return '';
+  const nestedMatch = typeof errorMessage === 'string'
+    ? errorMessage.match(/\((input(?:\.[A-Za-z0-9_$]+|\[\d+\])+)/u)
+    : null;
+  const rawPath = nestedMatch?.[1]
+    || (typeof errorPath === 'string' && errorPath.startsWith('input') ? errorPath : '')
+    || (typeof errorMessage === 'string' ? (errorMessage.match(/^(input(?:\.[A-Za-z0-9_$]+|\[\d+\])+)/u)?.[1] ?? '') : '');
+  if (!rawPath || rawPath === 'input') return '';
+  const tokens = [];
+  const rest = rawPath.slice('input'.length);
+  for (const match of rest.matchAll(/\.([A-Za-z0-9_$]+)|\[(\d+)\]/gu)) {
+    if (match[1] !== undefined) tokens.push({ kind: 'prop', key: match[1] });
+    else if (match[2] !== undefined) tokens.push({ kind: 'index', index: match[2] });
+  }
+  if (tokens.length === 0) return '';
+  let node = rootSchema;
+  let resolvedPath = 'input';
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.kind === 'index') {
+      const itemSchema = node?.items;
+      const next = pickObjectSchemaBranch(itemSchema) ?? itemSchema;
+      if (!next || typeof next !== 'object') break;
+      node = next;
+      resolvedPath += `[${token.index}]`;
+    } else {
+      const objNode = pickObjectSchemaBranch(node);
+      if (objNode?.properties && hasOwnKey(objNode.properties, token.key)) {
+        const next = objNode.properties[token.key];
+        node = next;
+        resolvedPath += `.${token.key}`;
+      } else {
+        if (objNode) node = objNode;
+        break;
+      }
+    }
+  }
+  if (resolvedPath === 'input') return '';
+  const targetSchema = pickObjectSchemaBranch(node);
+  if (!targetSchema?.properties) return '';
+  const allowedKeys = Object.keys(targetSchema.properties);
+  if (allowedKeys.length === 0) return '';
+  const reqKeys = Array.isArray(targetSchema.required) ? targetSchema.required : [];
+  const preview = allowedKeys.length > 48 ? `${allowedKeys.slice(0, 48).join(', ')}, ...` : allowedKeys.join(', ');
+  return ` At ${resolvedPath}: ${reqKeys.length ? `required=[${reqKeys.join(', ')}], ` : ''}allowed=[${preview}].`;
 };
 
 const normalizeWorkspacePathArg = (rawPath, workspaceRoot, allowOutside = false) => {
@@ -1631,7 +1789,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               }
               if (output?.path && output.ok !== false) {
                 const currentDigest = isWorkspaceContentTool(call.name) ? output.digest
-                  : ['file.write', 'file.patch', 'presentation.build', 'drama.build'].includes(call.name) ? output.contentDigest : undefined;
+                  : ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build'].includes(call.name) ? output.contentDigest : undefined;
                 if (currentDigest) observedFileDigests.set(pathKey(output.path), currentDigest);
                 if (['workspace.list', 'kernel.workspace_list', 'workspace.find', 'kernel.workspace_find', 'workspace.repo_overview'].includes(call.name)) {
                   rememberRecentDirectory(output.path);
@@ -1736,7 +1894,8 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               if (errorCode === 'TOOL_INVALID_INPUT' && definition?.inputSchema?.properties) {
                 const reqKeys = Array.isArray(definition.inputSchema.required) ? definition.inputSchema.required : [];
                 const allowedKeys = Object.keys(definition.inputSchema.properties);
-                const schemaHint = ` Expected parameters for ${call.name}: ${reqKeys.length ? `required=[${reqKeys.join(', ')}], ` : ''}allowed=[${allowedKeys.join(', ')}].`;
+                const nestedHint = resolveNestedSchemaHint(definition.inputSchema, baseMessage, error?.details?.path);
+                const schemaHint = ` Expected parameters for ${call.name}: ${reqKeys.length ? `required=[${reqKeys.join(', ')}], ` : ''}allowed=[${allowedKeys.join(', ')}].${nestedHint}`;
                 output = {
                   ...output,
                   nextAction: 'FIX_ARGS',
@@ -1919,9 +2078,10 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               }
             }
           }
-          if (!isError && (call.name === 'file.write' || call.name === 'file.patch' || call.name === 'presentation.build' || call.name === 'drama.build')) {
+          if (!isError && (call.name === 'file.write' || call.name === 'file.patch' || call.name === 'presentation.build' || call.name === 'presentation.patch' || call.name === 'drama.build')) {
             repair?.observeEdit(call.name, output);
             successfulWritesThisRun += 1;
+            lookupFollowup = undefined;
           }
           let ordinaryFact;
           if (!isError) {
@@ -1952,9 +2112,11 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
           if (call.name === WEB_FETCH) {
             const url = String(output?.url ?? JSON.parse(call.arguments).url).split('#')[0];
             attemptedPages.add(url);
-            recoverEmptyPage = output?.errorCode === 'WEB_PAGE_EMPTY' && searchUrls.includes(url);
+            recoverEmptyPage = queryTask && output?.errorCode === 'WEB_PAGE_EMPTY' && searchUrls.includes(url);
             if (output?.errorCode === 'WEB_PAGE_EMPTY') {
-              lookupFollowup = 'HOST_LOOKUP_FOLLOWUP: Find another relevant public source with web.search and read it before answering.';
+              if (queryTask) {
+                lookupFollowup = 'HOST_LOOKUP_FOLLOWUP: Find another relevant public source with web.search and read it before answering.';
+              }
             } else if (!isError) {
               lookupFollowup = undefined;
             }
@@ -2015,7 +2177,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                     }
                   }
                 : {}),
-              ...(!isError && ['file.write', 'file.patch', 'presentation.build', 'drama.build'].includes(call.name)
+              ...(!isError && ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build'].includes(call.name)
                 ? {
                     writtenFile: { path: output.path, contentDigest: output.contentDigest },
                     ...(() => {

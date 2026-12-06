@@ -74,6 +74,12 @@ export interface ThreadEventPage {
 export const desktopBridge = {
   isNative: isTauriRuntime,
 
+  async hostNowMs(): Promise<number | undefined> {
+    if (!isTauriRuntime()) return undefined;
+    const value = await invoke<number>('host_now_ms');
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+  },
+
   async runtimeSnapshot(): Promise<RuntimeSnapshot | undefined> {
     if (!isTauriRuntime()) return undefined;
     return invoke<RuntimeSnapshot>('runtime_snapshot');

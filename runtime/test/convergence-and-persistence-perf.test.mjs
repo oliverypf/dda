@@ -125,10 +125,47 @@ test('ExecutionStateStore coalesces intermediate JSON mirror writes when eventSt
     assert.equal(raw.trim().includes('\n'), false);
     assert.equal(JSON.parse(raw).records[0].state, 'WAITING_APPROVAL');
 
+    const approval = await store.createApproval({
+      runId: 'run-exec',
+      intentId: intent.recordId,
+      capability: 'shell.execute',
+      requestDigest: intent.requestDigest,
+      displayedDigest: intent.requestDigest
+    });
+    await store.transition(approval.recordId, 'PRESENTED');
+    await store.transition(approval.recordId, 'APPROVED');
     await store.transition(intent.recordId, 'APPROVED');
+    await store.transition(intent.recordId, 'EXECUTING');
+    const lease = await store.createLease({
+      runId: 'run-exec',
+      intentId: intent.recordId,
+      approvalId: approval.recordId,
+      capability: 'shell.execute',
+      requestDigest: intent.requestDigest,
+      commands: ['node'],
+      expiresAt: Date.now() + 30_000
+    });
+    const mtimeBeforeActive = (await stat(jsonPath)).mtimeMs;
+    await store.transition(lease.recordId, 'ACTIVE');
+    // Transient ACTIVE does not trigger an immediate JSON rewrite when SQLite is durable.
+    assert.equal((await stat(jsonPath)).mtimeMs, mtimeBeforeActive);
+    assert.equal(JSON.parse(await readFile(jsonPath, 'utf8')).records.some((r) => r.recordId === lease.recordId), false);
+
+    // Crash-recovery boundary CONSUMING writes immediately so hard-kill recovery sees the live lease.
+    await store.claimLease(lease.recordId, { requestDigest: intent.requestDigest, operationId: intent.operationId });
+    const afterClaim = JSON.parse(await readFile(jsonPath, 'utf8'));
+    assert.equal(afterClaim.records.find((r) => r.recordId === lease.recordId)?.state, 'CONSUMING');
+
+    // Transient CONSUMED defers until COMPLETED (or flush) immediately afterward.
+    await store.completeLease(lease.recordId, { ok: true });
+    assert.equal(JSON.parse(await readFile(jsonPath, 'utf8')).records.find((r) => r.recordId === lease.recordId)?.state, 'CONSUMING');
+
+    await store.transition(intent.recordId, 'COMPLETED');
+    const afterComplete = JSON.parse(await readFile(jsonPath, 'utf8'));
+    assert.equal(afterComplete.records.find((r) => r.recordId === lease.recordId)?.state, 'CONSUMED');
+    assert.equal(afterComplete.records.find((r) => r.recordId === intent.recordId)?.state, 'COMPLETED');
+
     await store.flush();
-    const afterFlush = JSON.parse(await readFile(jsonPath, 'utf8'));
-    assert.equal(afterFlush.records[0].state, 'APPROVED');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

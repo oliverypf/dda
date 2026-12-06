@@ -171,9 +171,10 @@ const addPptxEdgeLabel = (slideObj, theme, { x, y, text, color, pillH = 0.22 }) 
 const svgMarkerDef = (id, color) =>
   `<marker id="${escapeHtml(id)}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="${hexCss(color)}"/></marker>`;
 
-const svgPolyline = (points, { color, width = 2, dashed = false, markerId, bidirectional = false, scaleX, scaleY }) => {
+const svgPolyline = (points, { color, width = 2, dashed = false, markerId, bidirectional = false, scaleX, scaleY, edgeIndex } = {}) => {
   const d = points.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${(pt.x * scaleX).toFixed(1)} ${(pt.y * scaleY).toFixed(1)}`).join(' ');
   const attrs = [
+    edgeIndex !== undefined ? `data-svg-edge="${escapeHtml(edgeIndex)}"` : '',
     `d="${d}"`,
     'fill="none"',
     `stroke="${hexCss(color)}"`,
@@ -185,7 +186,7 @@ const svgPolyline = (points, { color, width = 2, dashed = false, markerId, bidir
   return `<path ${attrs}/>`;
 };
 
-const svgEdgeLabel = (theme, { x, y, text, color, scaleX, scaleY }) => {
+const svgEdgeLabel = (theme, { x, y, text, color, scaleX, scaleY, edgeIndex } = {}) => {
   if (!text) return '';
   const w = Math.min(240, Math.max(54, Math.round(visualUnits(text) * 12.0 + 26)));
   const h = 21;
@@ -193,10 +194,31 @@ const svgEdgeLabel = (theme, { x, y, text, color, scaleX, scaleY }) => {
   const rectTop = Math.max(16, Math.min(700 - h, y * scaleY - h / 2));
   const cx = rectLeft + w / 2;
   const cy = rectTop + h / 2;
+  const edgeAttr = edgeIndex !== undefined ? ` data-edge-index="${escapeHtml(edgeIndex)}"` : '';
   return `<g>
-    <rect data-svg-box="edge-label" x="${rectLeft.toFixed(1)}" y="${rectTop.toFixed(1)}" width="${w}" height="${h}" rx="10.5" fill="${hexCss(theme.bg)}" stroke="${hexCss(color || theme.border)}" stroke-width="1"/>
+    <rect data-svg-box="edge-label" x="${rectLeft.toFixed(1)}" y="${rectTop.toFixed(1)}" width="${w}" height="${h}" rx="10.5"${edgeAttr} fill="${hexCss(theme.bg)}" stroke="${hexCss(color || theme.border)}" stroke-width="1"/>
     <text x="${cx.toFixed(1)}" y="${(cy + 4).toFixed(1)}" text-anchor="middle" fill="${hexCss(color || theme.title)}" font-size="11.5" font-weight="700">${escapeHtml(text)}</text>
   </g>`;
+};
+
+const pointToSegmentDist = (px, py, ax, ay, bx, by) => {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-9) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+};
+
+const pointToPolylineDist = (px, py, points) => {
+  if (!Array.isArray(points) || points.length === 0) return Number.POSITIVE_INFINITY;
+  if (points.length === 1) return Math.hypot(px - points[0].x, py - points[0].y);
+  let best = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const d = pointToSegmentDist(px, py, points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
+    if (d < best) best = d;
+  }
+  return best;
 };
 
 // =========================================================================
@@ -819,8 +841,8 @@ export function renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx,
     const color = edge.tone ? resolveDiagramTone(edge.tone, theme).stroke : defaultEdgeColor;
     const markerId = `arch-arr-${slide.index}-${idx}`;
     defs.push(svgMarkerDef(markerId, color));
-    paths.push(svgPolyline(edge.points, { color, width: 2.2, dashed: edge.style === 'dashed', markerId, bidirectional: Boolean(edge.bidirectional), scaleX, scaleY }));
-    if (edge.label) labels.push(svgEdgeLabel(theme, { ...edge.labelPos, text: edge.label, color, scaleX, scaleY }));
+    paths.push(svgPolyline(edge.points, { color, width: 2.2, dashed: edge.style === 'dashed', markerId, bidirectional: Boolean(edge.bidirectional), scaleX, scaleY, edgeIndex: idx }));
+    if (edge.label) labels.push(svgEdgeLabel(theme, { ...edge.labelPos, text: edge.label, color, scaleX, scaleY, edgeIndex: idx }));
   });
   layout.autoTierArrows.forEach((arrow, idx) => {
     const markerId = `arch-tier-${slide.index}-${idx}`;
@@ -1033,6 +1055,27 @@ export function computeFlowchartLayout(slide, topY, contentH) {
     });
   };
 
+  const hasNodeBlockingVertical = (node, towardBottom) => placedNodes.some((other) => (
+    other.id !== node.id
+    && other.x - 0.04 <= node.cx && other.x + other.w + 0.04 >= node.cx
+    && (towardBottom ? other.y >= node.y + node.h - 0.05 : other.y + other.h <= node.y + 0.05)
+  ));
+  const hasNodeBlockingHorizontal = (node, towardRight) => placedNodes.some((other) => (
+    other.id !== node.id
+    && other.y - 0.04 <= node.cy && other.y + other.h + 0.04 >= node.cy
+    && (towardRight ? other.x >= node.x + node.w - 0.05 : other.x + other.w <= node.x + 0.05)
+  ));
+  const chooseLrSkipTop = (src, dst) => {
+    const midY = usableY + usableH * 0.5;
+    const dstBlockedAbove = hasNodeBlockingVertical(dst, false);
+    const dstBlockedBelow = hasNodeBlockingVertical(dst, true);
+    if (dstBlockedAbove && !dstBlockedBelow) return false;
+    if (dstBlockedBelow && !dstBlockedAbove) return true;
+    if (dst.cy > midY + 0.12) return false;
+    if (dst.cy < midY - 0.12) return true;
+    return src.cy <= midY;
+  };
+
   // Pre-assign concentric skip-rank channel slots (shorter rank spans inner, wider spans outer -> zero crossings)
   // and distribute shared entry ports on destination nodes so converging arrows never pile onto the same point.
   const skipChannelByEdgeIdx = new Map();
@@ -1047,7 +1090,7 @@ export function computeFlowchartLayout(slide, topY, contentH) {
     if (!src || !dst || src.rank === dst.rank || !hasIntermediateBlock(src, dst)) return;
     const span = Math.abs(dst.rank - src.rank);
     if (direction === 'LR') {
-      const useTop = src.cy <= usableY + usableH * 0.5;
+      const useTop = chooseLrSkipTop(src, dst);
       const side = useTop ? 'top' : 'bottom';
       skipBuckets[side].push({ idx, span, srcCx: src.cx });
       const portKey = `${dst.id}:${side}`;
@@ -1085,16 +1128,6 @@ export function computeFlowchartLayout(slide, topY, contentH) {
   const bottomSkipCount = skipBuckets.bottom.length;
   const rightSkipCount = skipBuckets.right.length;
 
-  const hasNodeBlockingVertical = (node, towardBottom) => placedNodes.some((other) => (
-    other.id !== node.id
-    && other.x - 0.04 <= node.cx && other.x + other.w + 0.04 >= node.cx
-    && (towardBottom ? other.y >= node.y + node.h - 0.05 : other.y + other.h <= node.y + 0.05)
-  ));
-  const hasNodeBlockingHorizontal = (node, towardRight) => placedNodes.some((other) => (
-    other.id !== node.id
-    && other.y - 0.04 <= node.cy && other.y + other.h + 0.04 >= node.cy
-    && (towardRight ? other.x >= node.x + node.w - 0.05 : other.x + other.w <= node.x + 0.05)
-  ));
   const lrSideGutterX = (node, preferRight) => {
     const offset = Math.min(0.22, lrGapX * 0.42);
     if (preferRight) {
@@ -1118,6 +1151,8 @@ export function computeFlowchartLayout(slide, topY, contentH) {
     const isBack = backEdgeSet.has(idx);
     let points;
     let labelPos;
+    let branchSide = null;
+    let branchAnchorY = null;
 
     if (isBack) {
       loopIdx += 1;
@@ -1193,7 +1228,7 @@ export function computeFlowchartLayout(slide, topY, contentH) {
         labelPos = { x: src.cx + 0.36, y: (y1 + y2) / 2 };
       } else if (hasIntermediateBlock(src, dst)) {
         // Concentric detour above or below intermediate ranks so arrows never cut behind nodes or cross each other!
-        const useTop = src.cy <= usableY + usableH * 0.5;
+        const useTop = chooseLrSkipTop(src, dst);
         const slot = skipChannelByEdgeIdx.get(idx) ?? 0;
         const gutterY = useTop
           ? Math.max(areaY + 0.10, allMinY - 0.24 - slot * 0.26)
@@ -1233,7 +1268,11 @@ export function computeFlowchartLayout(slide, topY, contentH) {
         const y2 = dst.cy;
         if (Math.abs(y1 - y2) < 0.08) {
           points = [{ x: x1, y: y1 }, { x: x2, y: y2 }];
-          labelPos = { x: (x1 + x2) / 2, y: y1 - 0.22 };
+          const gapW = x2 - x1;
+          const neededW = edge.label ? estimateEdgePillW(edge.label) + 0.08 : 0;
+          labelPos = neededW > gapW
+            ? { x: (x1 + x2) / 2, y: Math.min(src.y, dst.y) - 0.17 }
+            : { x: (x1 + x2) / 2, y: y1 - 0.22 };
         } else if (src.kind === 'decision' && Math.abs(dst.rank - src.rank) === 1 && groups[src.rank].length === 1) {
           // Exit from top/bottom tip of diamond only when no sibling node occupies the same rank!
           const goingDown = y2 > y1;
@@ -1243,7 +1282,10 @@ export function computeFlowchartLayout(slide, topY, contentH) {
             { x: src.cx, y: y2 },
             { x: x2, y: y2 }
           ];
-          labelPos = { x: (src.cx + x2) / 2, y: y2 + (goingDown ? -0.14 : 0.14) };
+          branchSide = goingDown ? 'bottom' : 'top';
+          branchAnchorY = src.cy;
+          // Center cleanly on the horizontal branch segment so it stays clear of the diamond and preserves branch polarity
+          labelPos = { x: (src.cx + x2) / 2, y: y2 };
         } else {
           const midX = (x1 + x2) / 2;
           points = [
@@ -1300,18 +1342,22 @@ export function computeFlowchartLayout(slide, topY, contentH) {
       }
     }
 
-    routedEdges.push({ ...edge, index: idx, isBack, points, labelPos });
+    routedEdges.push({ ...edge, index: idx, isBack, points, labelPos, branchSide, branchAnchorY });
   });
 
-  // De-conflict flowchart edge-label pills against both placed nodes and sibling edge labels
+  // De-conflict flowchart edge-label pills against placed nodes, sibling labels, and OTHER edges
+  // while strictly preserving branch polarity (top decision branches stay above the diamond midline,
+  // bottom decision branches stay below) and choosing the closest non-colliding slot to the edge's own polyline.
   const placedFlowLabels = [];
   const pillH = 0.24;
-  const pillHitsNodes = (cx, cy, pillW) => placedNodes.some((n) => (
-    cx + pillW / 2 > n.x + 0.02
-    && cx - pillW / 2 < n.x + n.w - 0.02
-    && cy + pillH / 2 > n.y + 0.02
-    && cy - pillH / 2 < n.y + n.h - 0.02
+  const nodePad = 0.04;
+  const hitNodes = (cx, cy, pillW) => placedNodes.filter((n) => (
+    cx + pillW / 2 > n.x - nodePad
+    && cx - pillW / 2 < n.x + n.w + nodePad
+    && cy + pillH / 2 > n.y - nodePad
+    && cy - pillH / 2 < n.y + n.h + nodePad
   ));
+  const pillHitsNodes = (cx, cy, pillW) => hitNodes(cx, cy, pillW).length > 0;
   const pillHitsLabels = (cx, cy, pillW) => placedFlowLabels.some((r) => (
     Math.abs(cx - r.cx) < (pillW + r.w) / 2 + 0.06
     && Math.abs(cy - r.cy) < (pillH + r.h) / 2 + 0.04
@@ -1319,39 +1365,110 @@ export function computeFlowchartLayout(slide, topY, contentH) {
   const inBounds = (cx, cy, pillW) => (
     cx - pillW / 2 >= 0.30
     && cx + pillW / 2 <= 13.02
-    && cy - pillH / 2 >= areaY - 0.06
-    && cy + pillH / 2 <= areaY + areaH + 0.18
+    && cy - pillH / 2 >= areaY - 0.14
+    && cy + pillH / 2 <= areaY + areaH + 0.20
   );
+  const respectsBranchSide = (edge, cy) => {
+    if (!edge.branchSide || edge.branchAnchorY === null || edge.branchAnchorY === undefined) return true;
+    return edge.branchSide === 'top'
+      ? cy <= edge.branchAnchorY - 0.08
+      : cy >= edge.branchAnchorY + 0.08;
+  };
+  const scoreCandidate = (edge, cx, cy, initX, initY) => {
+    const ownDist = pointToPolylineDist(cx, cy, edge.points);
+    let minOtherDist = Number.POSITIVE_INFINITY;
+    for (const other of routedEdges) {
+      if (other.index === edge.index || !other.points?.length) continue;
+      const d = pointToPolylineDist(cx, cy, other.points);
+      if (d < minOtherDist) minOtherDist = d;
+    }
+    const closerToOtherPenalty = minOtherDist < ownDist - 0.06 ? 12.0 + (ownDist - minOtherDist) * 4.0 : 0;
+    const onOtherEdgePenalty = minOtherDist < 0.20 && ownDist > 0.22 ? 8.0 : 0;
+    const driftPenalty = Math.hypot(cx - initX, cy - initY) * 0.25;
+    return ownDist + closerToOtherPenalty + onOtherEdgePenalty + driftPenalty;
+  };
+
+  const sitsOnOtherEdge = (edge, cx, cy) => {
+    const ownDist = pointToPolylineDist(cx, cy, edge.points);
+    for (const other of routedEdges) {
+      if (other.index === edge.index || !other.points?.length) continue;
+      const d = pointToPolylineDist(cx, cy, other.points);
+      if (d < ownDist - 0.12 && d < 0.36) return true;
+    }
+    return false;
+  };
 
   for (const edge of routedEdges) {
     if (!edge.label || !edge.labelPos) continue;
     const pillW = estimateEdgePillW(edge.label);
-    let { x: lx, y: ly } = edge.labelPos;
-    if (pillHitsNodes(lx, ly, pillW) || pillHitsLabels(lx, ly, pillW)) {
+    const { x: initX, y: initY } = edge.labelPos;
+    let lx = initX;
+    let ly = initY;
+    const initialBlockers = hitNodes(lx, ly, pillW);
+    if (initialBlockers.length > 0 || pillHitsLabels(lx, ly, pillW) || !inBounds(lx, ly, pillW) || sitsOnOtherEdge(edge, lx, ly)) {
       const src = placedMap.get(edge.from);
       const dst = placedMap.get(edge.to);
-      const topClearY = src && dst ? Math.min(src.y, dst.y) - 0.18 : ly - 0.36;
-      const botClearY = src && dst ? Math.max(src.y + src.h, dst.y + dst.h) + 0.18 : ly + 0.36;
-      const candidates = [
-        { x: lx + pillW * 0.72, y: ly },
-        { x: lx - pillW * 0.72, y: ly },
-        { x: lx + pillW * 1.45, y: ly },
-        { x: lx - pillW * 1.45, y: ly },
-        { x: lx, y: topClearY },
-        { x: lx, y: botClearY },
-        { x: lx, y: topClearY - 0.26 },
-        { x: lx, y: botClearY + 0.26 },
-        { x: lx + pillW * 0.65, y: topClearY },
-        { x: lx - pillW * 0.65, y: topClearY }
-      ];
-      for (const cand of candidates) {
-        if (inBounds(cand.x, cand.y, pillW)
-          && !pillHitsNodes(cand.x, cand.y, pillW)
-          && !pillHitsLabels(cand.x, cand.y, pillW)) {
-          lx = cand.x;
-          ly = cand.y;
-          break;
+      const topClearY = src && dst ? Math.min(src.y, dst.y) - pillH / 2 - 0.08 : initY - 0.36;
+      const botClearY = src && dst ? Math.max(src.y + src.h, dst.y + dst.h) + pillH / 2 + 0.08 : initY + 0.36;
+      const preferTopFirst = edge.branchSide === 'top' || (!edge.branchSide && initY <= (src ? src.cy : initY));
+      const blockerCandidates = initialBlockers.flatMap((b) => {
+        const above = { x: initX, y: b.y - pillH / 2 - 0.06 };
+        const below = { x: initX, y: b.y + b.h + pillH / 2 + 0.06 };
+        const left = { x: b.x - pillW / 2 - 0.08, y: initY };
+        const right = { x: b.x + b.w + pillW / 2 + 0.08, y: initY };
+        return preferTopFirst ? [above, right, left, below] : [below, right, left, above];
+      });
+      // Sample points directly along the edge's own segments so labels cling to their wire
+      const segmentSamples = [];
+      for (let i = 0; i < edge.points.length - 1; i += 1) {
+        const a = edge.points[i];
+        const b = edge.points[i + 1];
+        for (const frac of [0.25, 0.5, 0.75]) {
+          const sx = a.x + (b.x - a.x) * frac;
+          const sy = a.y + (b.y - a.y) * frac;
+          segmentSamples.push(
+            { x: sx, y: sy },
+            { x: sx, y: sy - 0.20 },
+            { x: sx, y: sy + 0.20 }
+          );
         }
+      }
+      const candidates = [
+        ...segmentSamples,
+        ...blockerCandidates,
+        { x: initX, y: topClearY },
+        { x: initX, y: botClearY },
+        { x: initX, y: initY - 0.22 },
+        { x: initX, y: initY + 0.22 },
+        { x: initX, y: initY - 0.38 },
+        { x: initX, y: initY + 0.38 },
+        { x: initX + pillW * 0.65, y: initY },
+        { x: initX - pillW * 0.65, y: initY },
+        { x: initX + pillW * 0.65, y: topClearY },
+        { x: initX - pillW * 0.65, y: topClearY },
+        { x: initX + pillW * 0.65, y: botClearY },
+        { x: initX - pillW * 0.65, y: botClearY },
+        { x: initX, y: topClearY - 0.24 },
+        { x: initX, y: botClearY + 0.24 },
+        { x: initX, y: allMinY - pillH / 2 - 0.08 },
+        { x: initX, y: allMaxY + pillH / 2 + 0.08 }
+      ];
+      let bestCand = null;
+      let bestScore = Number.POSITIVE_INFINITY;
+      for (const cand of candidates) {
+        if (!respectsBranchSide(edge, cand.y)) continue;
+        if (!inBounds(cand.x, cand.y, pillW)) continue;
+        if (pillHitsNodes(cand.x, cand.y, pillW)) continue;
+        if (pillHitsLabels(cand.x, cand.y, pillW)) continue;
+        const score = scoreCandidate(edge, cand.x, cand.y, initX, initY);
+        if (score < bestScore) {
+          bestScore = score;
+          bestCand = cand;
+        }
+      }
+      if (bestCand) {
+        lx = bestCand.x;
+        ly = bestCand.y;
       }
     }
     edge.labelPos = { x: lx, y: ly };
@@ -1536,9 +1653,9 @@ export function renderFlowchartHtml(slide, deck, topIn, contentHIn, { inToPx, bo
     defs.push(svgMarkerDef(markerId, color));
     edgePaths.push(svgPolyline(edge.points, {
       color, width: 2.3, dashed: edge.style === 'dashed' || edge.isBack,
-      markerId, bidirectional: Boolean(edge.bidirectional), scaleX, scaleY
+      markerId, bidirectional: Boolean(edge.bidirectional), scaleX, scaleY, edgeIndex: idx
     }));
-    if (edge.label) edgeLabels.push(svgEdgeLabel(theme, { ...edge.labelPos, text: edge.label, color, scaleX, scaleY }));
+    if (edge.label) edgeLabels.push(svgEdgeLabel(theme, { ...edge.labelPos, text: edge.label, color, scaleX, scaleY, edgeIndex: idx }));
   });
   parts.push(`<svg class="diag-overlay under" viewBox="0 0 1280 720" width="1280" height="720"><defs>${defs.join('')}</defs>${edgePaths.join('')}</svg>`);
 

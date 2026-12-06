@@ -46,13 +46,61 @@ const assertHost = async (value) => {
   return url;
 };
 
+const DEFAULT_DESKTOP_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const TRIVIAL_PAGE_TEXT_RE = /^(?:loading(?:\.{1,3}|…)?|加载中[.…]*|enable javascript|please enable javascript(?: to (?:run|view|use) (?:this|the) (?:app|site))?[.!]?)$/iu;
+const MIN_HYDRATED_TEXT_CHARS = 80;
+
+const desktopUserAgentFor = (launchedBrowser) => {
+  const version = typeof launchedBrowser?.version === 'function' ? String(launchedBrowser.version() || '') : '';
+  const major = /^(\d+)/u.exec(version)?.[1];
+  return major
+    ? `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`
+    : DEFAULT_DESKTOP_USER_AGENT;
+};
+
+const launchBrowser = async () => {
+  const { chromium } = await import('playwright');
+  const attempts = [
+    { headless: true },
+    { headless: true, channel: 'chrome' },
+    { headless: true, channel: 'msedge' }
+  ];
+  let lastError;
+  for (const options of attempts) {
+    try {
+      return await chromium.launch(options);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError ?? new Error('BROWSER_LAUNCH_FAILED');
+};
+
+const readRenderedPageText = async (page, maxChars) => {
+  const raw = await page.evaluate((minChars) => {
+    const clean = (value) => String(value ?? '')
+      .replace(/[^\S\n]+/gu, ' ')
+      .replace(/ *\n */gu, '\n')
+      .replace(/\n{3,}/gu, '\n\n')
+      .trim();
+    const primary = document.querySelector('main, article, [role="main"]');
+    const primaryText = primary ? clean(primary.innerText) : '';
+    if (primaryText.length >= minChars) return primaryText;
+    return clean(document.body?.innerText);
+  }, MIN_HYDRATED_TEXT_CHARS).catch(() => '');
+  return String(raw ?? '').slice(0, maxChars);
+};
+
 const contextFor = async (runId) => {
   if (!contexts.has(runId)) {
     if (!browser) {
-      const { chromium } = await import('playwright');
-      browser = await chromium.launch({ headless: true });
+      browser = await launchBrowser();
     }
-    const context = await browser.newContext({ serviceWorkers: 'block' });
+    const context = await browser.newContext({
+      serviceWorkers: 'block',
+      userAgent: desktopUserAgentFor(browser),
+      viewport: { width: 1280, height: 800 }
+    });
     await context.route('**/*', async (route) => {
       try {
         const url = new URL(route.request().url());
@@ -97,13 +145,38 @@ const handle = async (message) => {
   const url = await assertHost(message.url);
   const context = await contextFor(message.runId);
   const page = await context.newPage();
-  const response = await page.goto(url.toString(), { waitUntil: 'domcontentloaded', timeout: Math.min(Math.max(Number(message.timeoutMs) || 15000, 1000), 60000) });
-  const finalUrl = await assertHost(page.url());
-  const maxChars = Math.min(Math.max(Number(message.maxChars) || 32768, 1), 65536);
-  const text = (await page.locator('body').innerText().catch(() => '')).slice(0, maxChars);
-  const title = await page.title().catch(() => '');
-  await page.close().catch(() => {});
-  return { ok: true, url: finalUrl.toString(), title: title.slice(0, 512), text, status: response?.status?.() ?? null };
+  const totalTimeoutMs = Math.min(Math.max(Number(message.timeoutMs) || 15000, 1000), 60000);
+  const deadline = Date.now() + totalTimeoutMs;
+  const remainingMs = (capMs) => Math.max(0, Math.min(capMs, deadline - Date.now()));
+  try {
+    const response = await page.goto(url.toString(), { waitUntil: 'domcontentloaded', timeout: totalTimeoutMs });
+    const finalUrl = await assertHost(page.url());
+    const maxChars = Math.min(Math.max(Number(message.maxChars) || 32768, 1), 65536);
+    let text = await readRenderedPageText(page, maxChars);
+    if (!text || text.length < MIN_HYDRATED_TEXT_CHARS || TRIVIAL_PAGE_TEXT_RE.test(text)) {
+      const hydrateWaitMs = remainingMs(8000);
+      if (hydrateWaitMs >= 200) {
+        await page.waitForFunction(
+          (minChars) => {
+            const content = (document.body?.innerText || '').trim();
+            if (content.length < minChars) return false;
+            return !/^(?:loading(?:\.{1,3}|…)?|加载中[.…]*)$/iu.test(content);
+          },
+          MIN_HYDRATED_TEXT_CHARS,
+          { timeout: hydrateWaitMs }
+        ).catch(() => {});
+      }
+      const settleWaitMs = remainingMs(2500);
+      if (settleWaitMs >= 200) {
+        await page.waitForLoadState('networkidle', { timeout: settleWaitMs }).catch(() => {});
+      }
+      text = await readRenderedPageText(page, maxChars);
+    }
+    const title = await page.title().catch(() => '');
+    return { ok: true, url: finalUrl.toString(), title: title.slice(0, 512), text, status: response?.status?.() ?? null };
+  } finally {
+    await page.close().catch(() => {});
+  }
 };
 
 const lines = createInterface({ input: process.stdin });

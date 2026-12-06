@@ -310,3 +310,73 @@ test('allows ..notes.txt inside workspace while blocking cross-drive escapes on 
     await assert.rejects(monitor.canonicalPath(otherDrive), { code: SAFETY_ERROR_CODES.PATH_INVALID });
   }
 });
+
+test('inherits non-credential proxy env vars while filtering proxy URLs with credentials', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'hmcodex-safety-proxy-env-'));
+  const monitor = new RuntimeSafetyMonitor({ mode: EXECUTION_MODES.CONTROLLED, workspaceRoot: workspace, commandAllowlist: ['node'] });
+  const executor = new RestrictedWindowsExecutor({ monitor });
+  const prev = {
+    HTTP_PROXY: process.env.HTTP_PROXY,
+    HTTPS_PROXY: process.env.HTTPS_PROXY,
+    ALL_PROXY: process.env.ALL_PROXY,
+    NO_PROXY: process.env.NO_PROXY
+  };
+  process.env.HTTP_PROXY = 'http://127.0.0.1:10808';
+  process.env.HTTPS_PROXY = 'http://user:secret@127.0.0.1:10808';
+  process.env.ALL_PROXY = 'socks5://127.0.0.1:10809';
+  process.env.NO_PROXY = 'localhost,127.0.0.1';
+  try {
+    const lease = monitor.issueLease({ capabilities: [CAPABILITIES.SHELL], commands: ['node'] });
+    const result = await executor.shell({
+      command: nodeCommand,
+      args: ['-e', 'console.log(JSON.stringify({http:process.env.HTTP_PROXY||null,https:process.env.HTTPS_PROXY||null,all:process.env.ALL_PROXY||null,no:process.env.NO_PROXY||null}))']
+    }, { lease });
+    assert.equal(result.ok, true);
+    assert.deepEqual(JSON.parse(result.stdout.trim()), {
+      http: 'http://127.0.0.1:10808',
+      https: null,
+      all: 'socks5://127.0.0.1:10809',
+      no: 'localhost,127.0.0.1'
+    });
+  } finally {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('settles cleanly after direct child exits even when a background descendant holds stdio handles', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'hmcodex-safety-inherited-stdio-'));
+  const monitor = new RuntimeSafetyMonitor({ mode: EXECUTION_MODES.CONTROLLED, workspaceRoot: workspace, commandAllowlist: ['node'] });
+  const executor = new RestrictedWindowsExecutor({ monitor });
+  const lease = monitor.issueLease({ capabilities: [CAPABILITIES.SHELL], commands: ['node'] });
+  const childSource = `
+    import { spawn } from 'node:child_process';
+    const bg = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], {
+      detached: true,
+      stdio: ['ignore', 'inherit', 'inherit'],
+      windowsHide: true
+    });
+    bg.unref();
+    console.log(bg.pid);
+    process.exit(0);
+  `;
+  const result = await executor.shell({
+    command: nodeCommand,
+    args: ['--input-type=module', '-e', childSource],
+    timeoutMs: 10000
+  }, { lease });
+  const bgPid = Number(result.stdout.trim());
+  try {
+    assert.equal(result.ok, true);
+    assert.equal(result.timedOut, false);
+    assert.equal(result.exitCode, 0);
+    assert.ok(result.durationMs < 5000, `expected quick settle, got ${result.durationMs}ms`);
+    assert.ok(Number.isInteger(bgPid) && bgPid > 0);
+  } finally {
+    if (Number.isInteger(bgPid) && bgPid > 0) {
+      try { process.kill(bgPid, 'SIGKILL'); } catch {}
+    }
+  }
+});

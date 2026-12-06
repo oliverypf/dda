@@ -498,3 +498,34 @@ test('taskRunner bounds pure git delivery tasks to 16 tool rounds by default ins
   assert.equal(result.loopLimitConverged, true);
   assert.ok(events.some((e) => e.kind === 'harness.loop_limit_converged' && e.round === 17));
 });
+
+test('summarizeGitPorcelainStatus auto-excludes media deliverables and bulk loose artifact files while highlighting untracked new code', () => {
+  const porcelain = [
+    '## fix/scope...origin/fix/scope',
+    ' M runtime/src/git-commit-scope.mjs',
+    '?? dda-short-drama-final.mp4',
+    '?? dda-short-drama-final.srt',
+    '?? deck.pptx',
+    '?? docs/artifacts/run-1.html',
+    '?? docs/artifacts/run-2.html',
+    '?? docs/artifacts/run-3.html',
+    '?? docs/artifacts/run-4.html',
+    '?? docs/artifacts/run-5.html',
+    '?? runtime/src/new-feature.mjs'
+  ].join('\n');
+
+  const summary = summarizeGitPorcelainStatus(porcelain, { prompt: '提交并推送代码' });
+  assert.equal(summary.untrackedCounts.generatedMedia, 3);
+  assert.equal(summary.untrackedCounts.bulkArtifacts, 5);
+  assert.equal(summary.untrackedCounts.greyAreaDirs, 0);
+  assert.equal(summary.untrackedCounts.sourceOrDocs, 1);
+  assert.equal(summary.untrackedCounts.sourceCode, 1);
+  assert.deepEqual(summary.untrackedCodePaths, ['runtime/src/new-feature.mjs']);
+  assert.equal(summary.needsClarification, false);
+
+  const formatted = formatGitCommitScopeSummary(summary);
+  assert.match(formatted, /Untracked media\/binary deliverables \(3, AUTO-EXCLUDE by default\)/);
+  assert.match(formatted, /Untracked bulk generated artifact dirs \(5, AUTO-EXCLUDE by default\)/);
+  assert.match(formatted, /Untracked new code\/config files \(1, do not silently drop with `git add -u` if intended\): runtime\/src\/new-feature\.mjs/);
+  assert.match(formatted, /skip redundant `git diff --cached --stat` after staging/);
+});

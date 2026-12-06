@@ -107,28 +107,36 @@ const make = async (t, { live = true, commands = ['node'], gateDecisionFor } = {
   return { base, project, outside, events, kinds, registry, session, store, approvalContexts, monitor, modeRef, effects, leaseIds, consumedLeaseIds, decline };
 };
 
-test('FULL_ACCESS still opens an authorization for an executable outside the session lease', async (t) => {
-  const { project, kinds, registry, session, modeRef, effects, leaseIds } = await make(t, { commands: ['git'] });
+test('FULL_ACCESS auto-approves ordinary outside executables with one-shot leases and revocation restores authorization cards', async (t) => {
+  const { project, kinds, registry, session, modeRef, effects, leaseIds, consumedLeaseIds } = await make(t, { commands: ['git'] });
   modeRef.value = 'FULL_ACCESS';
   await writeFile(join(project, 'script.js'), 'process.stdout.write("ran")', 'utf8');
+  const first = await registry.invoke('shell.execute', { command: process.execPath, args: ['script.js'], cwd: '.' });
+  assert.equal(first.ok, true);
+  assert.equal(first.stdout, 'ran');
+  assert.equal(kinds('approval.requested').length, 0);
+  assert.equal(kinds('approval.auto_approved').length, 1);
+  assert.equal(kinds('approval.auto_approved')[0].payload.mode, 'FULL_ACCESS');
+  assert.equal(effects.length, 1);
+  assert.equal(leaseIds.size, 1);
+  assert.ok([...leaseIds].every((id) => consumedLeaseIds.has(id)));
+  // Revoking FULL_ACCESS immediately restores human authorization for outside executables.
+  modeRef.value = 'REQUIRE_APPROVAL';
   const pending = registry.invoke('shell.execute', { command: process.execPath, args: ['script.js'], cwd: '.' });
   await waitFor(() => kinds('approval.requested').length === 1);
   const card = kinds('approval.requested')[0];
   assert.ok(card.payload.reasonCodes.includes('COMMAND_OUTSIDE_SESSION_LEASE'));
-  assert.equal(kinds('approval.auto_approved').length, 0);
-  assert.equal(effects.length, 0);
-  assert.equal(leaseIds.size, 0);
   session.handleLine(JSON.stringify({
     type: 'approval_response',
     requestId: card.payload.requestId,
     approved: true,
     displayedDigest: card.payload.requestDigest
   }));
-  const result = await pending;
-  assert.equal(result.ok, true);
-  assert.equal(result.stdout, 'ran');
-  assert.equal(effects.length, 1);
-  assert.equal(leaseIds.size, 1);
+  const approvedOnce = await pending;
+  assert.equal(approvedOnce.ok, true);
+  assert.equal(approvedOnce.stdout, 'ran');
+  assert.equal(effects.length, 2);
+  // Approving once under REQUIRE_APPROVAL does not permanently widen the session lease.
   const again = registry.invoke('shell.execute', { command: process.execPath, args: ['script.js'], cwd: '.' });
   await waitFor(() => kinds('approval.requested').length === 2);
   const second = kinds('approval.requested')[1];
@@ -141,39 +149,46 @@ test('FULL_ACCESS still opens an authorization for an executable outside the ses
   }));
   const declined = await again.catch((error) => error);
   assert.ok(declined instanceof Error || declined?.ok === false);
-  assert.equal(effects.length, 1);
+  assert.equal(effects.length, 2);
 });
 
-test('FULL_ACCESS runs an outside executable once when Jev allows that call', async (t) => {
+test('FULL_ACCESS git workspace auto-approves ordinary outside powershell -Command without prompting', async (t) => {
+  if (process.platform !== 'win32') return;
+  const { project, kinds, registry, modeRef, effects, leaseIds, consumedLeaseIds } = await make(t, { commands: ['git'] });
+  await mkdir(join(project, '.git'));
+  modeRef.value = 'FULL_ACCESS';
+  const result = await registry.invoke('shell.execute', {
+    command: 'powershell',
+    args: ['-NoProfile', '-Command', 'Write-Output "ps-ok"'],
+    cwd: '.'
+  });
+  assert.equal(result.ok, true);
+  assert.match(result.stdout, /ps-ok/);
+  assert.equal(kinds('approval.requested').length, 0);
+  assert.equal(kinds('approval.auto_approved').length, 1);
+  assert.equal(effects.length, 1);
+  assert.equal(leaseIds.size, 1);
+  assert.ok([...leaseIds].every((id) => consumedLeaseIds.has(id)));
+});
+
+test('REQUIRE_APPROVAL runs an outside executable once without a live approver only when Jev allows that call', async (t) => {
   const allow = new Set(['call-version']);
   const gateDecisionFor = ({ context }) => allow.has(context?.toolCallId)
     ? { decision: 'ALLOW', source: 'jev', fallbackUsed: false }
     : undefined;
-  const { project, kinds, registry, session, modeRef, effects } = await make(t, { commands: ['git'], gateDecisionFor });
-  modeRef.value = 'FULL_ACCESS';
+  const { project, kinds, registry, effects } = await make(t, { live: false, commands: ['git'], gateDecisionFor });
   await writeFile(join(project, 'script.js'), 'process.stdout.write("ran")', 'utf8');
   const result = await registry.invoke('shell.execute', { command: process.execPath, args: ['script.js'], cwd: '.' }, { toolCallId: 'call-version' });
   assert.equal(result.ok, true);
   assert.equal(result.stdout, 'ran');
-  assert.equal(kinds('approval.requested').length, 0);
-  assert.equal(kinds('approval.auto_approved').length, 1);
   assert.equal(effects.length, 1);
-  const again = registry.invoke('shell.execute', { command: process.execPath, args: ['script.js'], cwd: '.' }, { toolCallId: 'call-again' });
-  await waitFor(() => kinds('approval.requested').length === 1);
-  const card = kinds('approval.requested')[0];
-  assert.ok(card.payload.reasonCodes.includes('COMMAND_OUTSIDE_SESSION_LEASE'));
-  session.handleLine(JSON.stringify({
-    type: 'approval_response',
-    requestId: card.payload.requestId,
-    approved: false,
-    displayedDigest: card.payload.requestDigest
-  }));
-  const declined = await again.catch((error) => error);
-  assert.ok(declined instanceof Error || declined?.ok === false);
+  const again = await registry.invoke('shell.execute', { command: process.execPath, args: ['script.js'], cwd: '.' }, { toolCallId: 'call-again' }).catch((error) => error);
+  assert.ok(again instanceof Error || again?.ok === false);
+  assert.equal(kinds('approval.refused').length, 1);
   assert.equal(effects.length, 1);
 });
 
-test('a Jev ALLOW does not cover a dangerous outside command', async (t) => {
+test('a Jev ALLOW does not cover a dangerous outside command even under FULL_ACCESS', async (t) => {
   const gateDecisionFor = () => ({ decision: 'ALLOW', source: 'jev', fallbackUsed: false });
   const { kinds, registry, session, modeRef, effects } = await make(t, { commands: ['git'], gateDecisionFor });
   modeRef.value = 'FULL_ACCESS';
@@ -195,17 +210,24 @@ test('a Jev ALLOW does not cover a dangerous outside command', async (t) => {
   assert.equal(effects.length, 0);
 });
 
-test('a fallback ALLOW still asks before an outside executable', async (t) => {
+test('a fallback ALLOW auto-approves an ordinary outside executable under FULL_ACCESS but still asks under REQUIRE_APPROVAL', async (t) => {
   const gateDecisionFor = () => ({ decision: 'ALLOW', source: 'rule', fallbackUsed: true });
   const { project, kinds, registry, session, modeRef, effects } = await make(t, { commands: ['git'], gateDecisionFor });
-  modeRef.value = 'FULL_ACCESS';
   await writeFile(join(project, 'script.js'), 'process.stdout.write("ran")', 'utf8');
-  const pending = registry.invoke('shell.execute', { command: process.execPath, args: ['script.js'], cwd: '.' }, { toolCallId: 'call-fallback' });
+  modeRef.value = 'FULL_ACCESS';
+  const fullRes = await registry.invoke('shell.execute', { command: process.execPath, args: ['script.js'], cwd: '.' }, { toolCallId: 'call-fallback-full' });
+  assert.equal(fullRes.ok, true);
+  assert.equal(fullRes.stdout, 'ran');
+  assert.equal(kinds('approval.auto_approved').length, 1);
+  assert.equal(kinds('approval.requested').length, 0);
+  assert.equal(effects.length, 1);
+
+  modeRef.value = 'REQUIRE_APPROVAL';
+  const pending = registry.invoke('shell.execute', { command: process.execPath, args: ['script.js'], cwd: '.' }, { toolCallId: 'call-fallback-req' });
   await waitFor(() => kinds('approval.requested').length === 1);
   const card = kinds('approval.requested')[0];
   assert.ok(card.payload.reasonCodes.includes('COMMAND_OUTSIDE_SESSION_LEASE'));
-  assert.equal(kinds('approval.auto_approved').length, 0);
-  assert.equal(effects.length, 0);
+  assert.equal(effects.length, 1);
   session.handleLine(JSON.stringify({
     type: 'approval_response',
     requestId: card.payload.requestId,
@@ -214,17 +236,18 @@ test('a fallback ALLOW still asks before an outside executable', async (t) => {
   }));
   const declined = await pending.catch((error) => error);
   assert.ok(declined instanceof Error || declined?.ok === false);
+  assert.equal(effects.length, 1);
 });
 
-test('Jev REQUIRE_APPROVAL still asks for an outside executable under FULL_ACCESS', async (t) => {
-  const gateDecisionFor = () => ({ decision: 'REQUIRE_APPROVAL', source: 'jev', fallbackUsed: false, requireApproval: true });
+test('mandatoryApproval still asks for an outside executable under FULL_ACCESS', async (t) => {
+  const gateDecisionFor = () => ({ mandatoryApproval: true, reasonCodes: ['VERIFIER_UNCERTAIN'] });
   const { project, kinds, registry, session, modeRef, effects } = await make(t, { commands: ['git'], gateDecisionFor });
   modeRef.value = 'FULL_ACCESS';
   await writeFile(join(project, 'script.js'), 'process.stdout.write("ran")', 'utf8');
-  const pending = registry.invoke('shell.execute', { command: process.execPath, args: ['script.js'], cwd: '.' }, { toolCallId: 'call-ask' });
+  const pending = registry.invoke('shell.execute', { command: process.execPath, args: ['script.js'], cwd: '.' }, { toolCallId: 'call-mandatory' });
   await waitFor(() => kinds('approval.requested').length === 1);
   const card = kinds('approval.requested')[0];
-  assert.ok(card.payload.reasonCodes.includes('COMMAND_OUTSIDE_SESSION_LEASE'));
+  assert.ok(card.payload.reasonCodes.includes('VERIFIER_UNCERTAIN'));
   assert.equal(kinds('approval.auto_approved').length, 0);
   session.handleLine(JSON.stringify({
     type: 'approval_response',

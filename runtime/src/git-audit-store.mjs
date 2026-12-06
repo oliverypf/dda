@@ -6,7 +6,7 @@ export const GIT_AUDIT_SCHEMA_VERSION = '1.0';
 const MAX_CHECKPOINTS = 100_000;
 // Keep the live JSON mirror bounded when trajectory SQLite already retains the
 // full audit history; older checkpoints are rotated cleanly.
-const MAX_LIVE_CHECKPOINTS = 4_000;
+const MAX_LIVE_CHECKPOINTS = 500;
 const AUDIT_STATUSES = new Set(['READY', 'AUDIT_DEGRADED', 'SCOPE_VIOLATION', 'QUARANTINED']);
 const FORBIDDEN_KEYS = /(?:prompt|reasoning|credential|secret|authorization|apiKey|stdout|stderr|command$|path$|content$)/iu;
 const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/u;

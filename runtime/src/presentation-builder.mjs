@@ -720,23 +720,41 @@ export function normalizeDeckSpec(rawDeck) {
       index: index + 1,
       layout,
       title: slideTitle,
-      subtitle: cleanText(rawSlide.subtitle, 260),
-      kicker: cleanText(rawSlide.kicker ?? rawSlide.badge ?? rawSlide.tag, 60),
+      subtitle: cleanText(
+        rawSlide.subtitle ?? rawSlide.tagline ?? rawSlide.slogan ?? rawSlide.subTitle ?? rawSlide.coverSubtitle,
+        260
+      ),
+      kicker: cleanText(
+        rawSlide.kicker ?? rawSlide.eyebrow ?? rawSlide.section ?? rawSlide.chapter ?? rawSlide.category ?? rawSlide.superTitle ?? rawSlide.badge ?? rawSlide.tag,
+        60
+      ),
       tone: cleanText(rawSlide.tone, 32).toLowerCase(),
       emphasis: Boolean(rawSlide.emphasis),
-      takeaway: layout !== 'cover' ? cleanText(rawSlide.takeaway, 220) : '',
+      takeaway: layout !== 'cover'
+        ? cleanText(rawSlide.takeaway ?? rawSlide.keyTakeaway ?? rawSlide.conclusion ?? rawSlide.bottomNote, 220)
+        : '',
       footer: cleanText(rawSlide.footer, 120),
-      notes: cleanText(rawSlide.notes, 2000)
+      notes: cleanText(rawSlide.notes ?? rawSlide.speakerNotes ?? rawSlide.note, 2000)
     };
 
     switch (layout) {
-      case 'cover':
+      case 'cover': {
+        const slideMetaString = typeof rawSlide.meta === 'string' ? rawSlide.meta : undefined;
+        const deckMetaString = typeof rawDeck.meta === 'string' ? rawDeck.meta : undefined;
+        const slideMetaTags = Array.isArray(rawSlide.meta) ? rawSlide.meta : undefined;
+        const deckMetaTags = Array.isArray(rawDeck.meta) ? rawDeck.meta : undefined;
         return {
           ...base,
-          author: cleanText(rawSlide.author ?? rawDeck.author, 100),
-          date: cleanText(rawSlide.date ?? rawDeck.date, 60),
-          tags: cleanStringList(rawSlide.tags, 6, 40)
+          subtitle: base.subtitle || cleanText(rawSlide.description ?? rawSlide.lead, 260),
+          author: cleanText(
+            rawSlide.author ?? rawSlide.presenter ?? rawSlide.speaker ?? rawSlide.department ?? rawSlide.organization ?? rawSlide.team ?? slideMetaString
+            ?? rawDeck.author ?? rawDeck.presenter ?? rawDeck.speaker ?? rawDeck.department ?? rawDeck.organization ?? rawDeck.team ?? deckMetaString,
+            100
+          ),
+          date: cleanText(rawSlide.date ?? rawSlide.version ?? rawDeck.date ?? rawDeck.version, 60),
+          tags: cleanStringList(rawSlide.tags ?? slideMetaTags ?? deckMetaTags, 6, 40)
         };
+      }
       case 'section': {
         return {
           ...base,
@@ -829,14 +847,21 @@ export function normalizeDeckSpec(rawDeck) {
         if (pairs.length < 2) fail(`${label}.pairs requires 2 to 6 comparison rows for comparison layout`);
         const leftHeading = cleanText(rawSlide.leftHeading ?? rawSlide.left?.heading ?? rawSlide.left?.title, 60) || '支持 / 收益';
         const rightHeading = cleanText(rawSlide.rightHeading ?? rawSlide.right?.heading ?? rawSlide.right?.title, 60) || '边界 / 代价';
+        const legacySideRe = /(传统|现状|旧|痛点|问题|之前|原方案|触控|上一代|语音助手|单应用|静态|早期|legacy|before|as-is|old|current|touch)/iu;
+        const targetSideRe = /(目标|新|治理|升级|之后|新方案|智能体|零信任|target|after|to-be|new|proposed|agent)/iu;
+        const autoFlipLegacyToTarget = legacySideRe.test(leftHeading) && targetSideRe.test(rightHeading) && !legacySideRe.test(rightHeading);
+        const explicitLeftTone = cleanText(rawSlide.leftTone ?? rawSlide.left?.tone, 32).toLowerCase();
+        const explicitRightTone = cleanText(rawSlide.rightTone ?? rawSlide.right?.tone, 32).toLowerCase();
+        const explicitLeftMark = rawSlide.leftMark ?? rawSlide.leftIcon;
+        const explicitRightMark = rawSlide.rightMark ?? rawSlide.rightIcon;
         return {
           ...base,
           leftHeading,
           rightHeading,
-          leftTone: cleanText(rawSlide.leftTone ?? rawSlide.left?.tone, 32).toLowerCase() || 'success',
-          rightTone: cleanText(rawSlide.rightTone ?? rawSlide.right?.tone, 32).toLowerCase() || 'danger',
-          leftMark: iconGlyphOf(rawSlide.leftMark ?? rawSlide.leftIcon ?? 'check', '✓'),
-          rightMark: iconGlyphOf(rawSlide.rightMark ?? rawSlide.rightIcon ?? 'x', '✕'),
+          leftTone: explicitLeftTone || (autoFlipLegacyToTarget ? 'danger' : 'success'),
+          rightTone: explicitRightTone || (autoFlipLegacyToTarget ? 'success' : 'danger'),
+          leftMark: iconGlyphOf(explicitLeftMark ?? (autoFlipLegacyToTarget ? 'x' : 'check'), autoFlipLegacyToTarget ? '✕' : '✓'),
+          rightMark: iconGlyphOf(explicitRightMark ?? (autoFlipLegacyToTarget ? 'check' : 'x'), autoFlipLegacyToTarget ? '✓' : '✕'),
           pairs
         };
       }
@@ -1220,7 +1245,7 @@ export function normalizeDeckSpec(rawDeck) {
       case 'bullets':
       default: {
         let bullets = firstNonEmptyStringList([rawSlide.bullets, rawSlide.items, rawSlide.insights, rawSlide.takeaways], 8, 240);
-        const body = cleanText(rawSlide.body ?? rawSlide.summary ?? rawSlide.lead, 500);
+        const body = cleanText(rawSlide.body ?? rawSlide.description ?? rawSlide.text ?? rawSlide.content ?? rawSlide.summary ?? rawSlide.lead, 500);
         let slideTakeaway = base.takeaway;
         if (bullets.length === 0 && !body && slideTakeaway) {
           bullets = splitInlineTextItems(slideTakeaway, 8, 240);
@@ -1237,9 +1262,13 @@ export function normalizeDeckSpec(rawDeck) {
 
   return {
     title,
-    subtitle: cleanText(rawDeck.subtitle, 240),
-    author: cleanText(rawDeck.author, 100),
-    date: cleanText(rawDeck.date, 60),
+    subtitle: cleanText(rawDeck.subtitle ?? rawDeck.tagline ?? rawDeck.slogan ?? rawDeck.subTitle ?? rawDeck.description, 240),
+    author: cleanText(
+      rawDeck.author ?? rawDeck.presenter ?? rawDeck.speaker ?? rawDeck.department ?? rawDeck.organization ?? rawDeck.team
+      ?? (typeof rawDeck.meta === 'string' ? rawDeck.meta : ''),
+      100
+    ),
+    date: cleanText(rawDeck.date ?? rawDeck.version, 60),
     footer: cleanText(rawDeck.footer, 120) || title,
     themeId: theme.id,
     theme,
@@ -1642,6 +1671,20 @@ export function auditDeckSpec(rawDeck) {
       if (totalUnits > 260) {
         addWarning(slide.index, 'SLIDE_TOO_WORDY', `Slide ${slide.index} comparison rows are dense (${Math.round(totalUnits)} visual units); keep each cell concise (<=24 CJK chars).`);
       }
+      const legacySideRe = /(传统|现状|旧|痛点|问题|之前|原方案|触控|上一代|语音助手|单应用|静态|早期|legacy|before|as-is|old|current|touch)/iu;
+      const targetSideRe = /(目标|新|治理|升级|之后|新方案|智能体|零信任|target|after|to-be|new|proposed|agent)/iu;
+      if (
+        legacySideRe.test(slide.leftHeading)
+        && targetSideRe.test(slide.rightHeading)
+        && !legacySideRe.test(slide.rightHeading)
+        && (slide.leftTone === 'success' || slide.rightTone === 'danger')
+      ) {
+        addWarning(
+          slide.index,
+          'COMPARISON_POLARITY_INVERTED',
+          `Slide ${slide.index} compares "${slide.leftHeading}" (left) vs "${slide.rightHeading}" (right) with inverted success/danger polarity; set leftTone="danger"/leftMark="x" and rightTone="success"/rightMark="check".`
+        );
+      }
     } else if (slide.layout === 'qa-grid') {
       const cols = slide.items.length >= 5 ? 3 : 2;
       const rows = Math.ceil(slide.items.length / cols);
@@ -1835,6 +1878,43 @@ export function auditDeckSpec(rawDeck) {
           break;
         }
       }
+      const segCrossesBox = (a, b, box) => {
+        const pad = 0.04;
+        const left = box.x + pad;
+        const right = box.x + box.w - pad;
+        const top = box.y + pad;
+        const bottom = box.y + box.h - pad;
+        if (left >= right || top >= bottom) return false;
+        if (Math.abs(a.x - b.x) < 1e-4) {
+          const minY = Math.min(a.y, b.y);
+          const maxY = Math.max(a.y, b.y);
+          return a.x > left && a.x < right && maxY > top && minY < bottom;
+        }
+        if (Math.abs(a.y - b.y) < 1e-4) {
+          const minX = Math.min(a.x, b.x);
+          const maxX = Math.max(a.x, b.x);
+          return a.y > top && a.y < bottom && maxX > left && minX < right;
+        }
+        return false;
+      };
+      let flaggedCrossing = false;
+      for (const rEdge of flowLayout.routedEdges) {
+        if (flaggedCrossing || !Array.isArray(rEdge.points) || rEdge.points.length < 2) break;
+        for (let i = 0; i < rEdge.points.length - 1; i += 1) {
+          const p1 = rEdge.points[i];
+          const p2 = rEdge.points[i + 1];
+          const hit = flowLayout.placedNodes.find((n) => n.id !== rEdge.from && n.id !== rEdge.to && segCrossesBox(p1, p2, n));
+          if (hit) {
+            addWarning(
+              slide.index,
+              'FLOWCHART_EDGE_CROSSES_NODE',
+              `Slide ${slide.index} flowchart edge "${rEdge.from} -> ${rEdge.to}" crosses through node "${hit.id}"; reorder branches or simplify skip-rank edges.`
+            );
+            flaggedCrossing = true;
+            break;
+          }
+        }
+      }
     } else if (slide.layout === 'sequence') {
       const actorIds = new Set(slide.actors.map((a) => a.id));
       let flaggedLongMsg = false;
@@ -1910,6 +1990,39 @@ export function auditDeckSpec(rawDeck) {
       }
     }
   }
+
+  // Catch explicit title-vs-item count contradictions (e.g. "三句话讲完" above 4 summary takeaways)
+  const CJK_COUNT_MAP = { '两': 2, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8 };
+  const parseLeadingCount = (token) => CJK_COUNT_MAP[token] ?? Number.parseInt(token, 10);
+  deck.slides.forEach((slide, idx) => {
+    const num = idx + 1;
+    const title = String(slide.title || '');
+    if (slide.layout === 'summary' && Array.isArray(slide.takeaways)) {
+      const m = /(?:^|[\s，,])([两二三四五六七八2-8])\s*(?:句话|条(?:核心)?(?:结论|要点|总结)|个(?:核心)?(?:结论|要点|总结))/u.exec(title);
+      if (m) {
+        const expected = parseLeadingCount(m[1]);
+        if (expected >= 2 && expected !== slide.takeaways.length) {
+          addWarning(num, 'TITLE_COUNT_MISMATCH', `Slide ${num} title promises ${expected} summary items ("${m[0].trim()}") but takeaways[] has ${slide.takeaways.length}; align title wording with item count.`);
+        }
+      }
+    } else if (slide.layout === 'agenda' && Array.isArray(slide.items)) {
+      const m = /(?:^|[\s，,]|汇报)([两二三四五六七八2-8])\s*(?:个部分|大部分|个章节|大模块)/u.exec(title);
+      if (m) {
+        const expected = parseLeadingCount(m[1]);
+        if (expected >= 2 && expected !== slide.items.length) {
+          addWarning(num, 'TITLE_COUNT_MISMATCH', `Slide ${num} agenda title promises ${expected} sections ("${m[0].trim()}") but items[] has ${slide.items.length}; align title wording with agenda count.`);
+        }
+      }
+    } else if (slide.layout === 'cards' && Array.isArray(slide.cards)) {
+      const m = /(?:^|[\s，,])([两二三四五六七八2-8])\s*(?:项(?:核心)?(?:差距|短板|能力|支柱)|条(?:核心)?主线|大(?:核心)?(?:差距|支柱|维度|挑战))/u.exec(title);
+      if (m) {
+        const expected = parseLeadingCount(m[1]);
+        if (expected >= 2 && expected !== slide.cards.length) {
+          addWarning(num, 'TITLE_COUNT_MISMATCH', `Slide ${num} cards title promises ${expected} items ("${m[0].trim()}") but cards[] has ${slide.cards.length}; align title wording with card count.`);
+        }
+      }
+    }
+  });
 
   return {
     ok: warnings.filter((w) => w.code === 'ESTIMATED_OVERFLOW').length === 0,
@@ -3018,8 +3131,8 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
           }
         })))
       ];
-      const maxTableH = slide.summary ? contentH - 0.98 : contentH;
-      const rowH = Math.min(0.56, maxTableH / tableRows.length);
+      const maxTableH = slide.summary ? contentH - 1.02 : contentH;
+      const rowH = Math.min(0.66, maxTableH / tableRows.length);
       const colW = Array.isArray(slide.colWidths)
         ? slide.colWidths.map((ratio) => Math.round(11.88 * ratio * 1000) / 1000)
         : undefined;
@@ -3036,8 +3149,8 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
         });
       }
       if (slide.summary) {
-        const sumY = Math.min(contentBottomY - 0.72, topY + rowH * tableRows.length + 0.20);
-        const sumH = Math.max(0.56, contentBottomY - 0.04 - sumY);
+        const sumY = Math.min(contentBottomY - 0.76, topY + rowH * tableRows.length + 0.24);
+        const sumH = Math.min(0.86, Math.max(0.56, contentBottomY - 0.04 - sumY));
         panel({ x: 0.72, y: sumY, w: 11.88, h: sumH, accentLeft: true, fill: theme.surfaceAlt });
         slideObj.addText(slide.summary, {
           x: 0.98, y: sumY + 0.08, w: 11.35, h: sumH - 0.16,
@@ -3084,7 +3197,7 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
         catGridLine: { style: 'none' },
         dataLabelColor: theme.title,
         dataLabelFontSize: 10,
-        showValue: slide.chart.type === 'bar'
+        showValue: slide.chart.type === 'bar' || (slide.chart.type === 'line' && slide.chart.categories.length <= 6 && slide.chart.series.length <= 3)
       });
 
       if (hasRight) {
@@ -3632,14 +3745,19 @@ const renderSlideHtml = (slide, deck) => {
         `));
       }
     } else if (slide.layout === 'table') {
-      const tableH = slide.summary ? contentHIn - 0.98 : contentHIn;
+      const tableH = slide.summary ? contentHIn - 1.02 : contentHIn;
+      const tableRowsCount = slide.rows.length + 1;
+      const estRowH = Math.min(0.66, tableH / Math.max(1, tableRowsCount));
+      const tableBoxH = slide.summary
+        ? Math.min(tableH, Math.max(1.8, estRowH * tableRowsCount + 0.20))
+        : tableH;
       const centeredCols = slide.columns.map((_, ci) => (
         ci > 0 && slide.rows.length > 0 && slide.rows.every((r) => visualUnits(r[ci] ?? '') <= 6)
       ));
       const colGroupHtml = Array.isArray(slide.colWidths)
         ? `<colgroup>${slide.colWidths.map((ratio) => `<col style="width:${(ratio * 100).toFixed(1)}%;">`).join('')}</colgroup>`
         : '';
-      parts.push(box('table', 0.72, topIn, 11.88, tableH, 'padding:0;overflow:hidden;border:none;background:transparent;', `
+      parts.push(box('table', 0.72, topIn, 11.88, tableBoxH, 'padding:0;overflow:hidden;border:none;background:transparent;', `
         <table class="data-table" style="border:1px solid var(--border);background:${isExec && !theme.isDark ? '#FFFFFF' : 'var(--surface)'};">
           ${colGroupHtml}
           <thead><tr>${slide.columns.map((c, ci) => `<th${centeredCols[ci] ? ' style="text-align:center;"' : ''}>${escapeHtml(c)}</th>`).join('')}</tr></thead>
@@ -3652,8 +3770,9 @@ const renderSlideHtml = (slide, deck) => {
         </table>
       `));
       if (slide.summary) {
-        const sumY = Math.min(contentBottomIn - 0.72, topIn + tableH + 0.16);
-        parts.push(box('table-summary', 0.72, sumY, 11.88, Math.max(0.56, contentBottomIn - 0.04 - sumY), panelStyle('background:var(--surface-alt);', { accentLeft: true }), `<div class="body-sm">${escapeHtml(slide.summary)}</div>`));
+        const sumY = Math.min(contentBottomIn - 0.76, topIn + tableBoxH + 0.18);
+        const sumH = Math.min(0.86, Math.max(0.56, contentBottomIn - 0.04 - sumY));
+        parts.push(box('table-summary', 0.72, sumY, 11.88, sumH, panelStyle('background:var(--surface-alt);display:flex;align-items:center;', { accentLeft: true }), `<div class="body-sm">${escapeHtml(slide.summary)}</div>`));
       }
     } else if (slide.layout === 'chart') {
       const hasRight = slide.bullets.length > 0 || Boolean(slide.callout);
@@ -3984,6 +4103,7 @@ export async function checkDeckPreviewLayout(html, {
       overflows: [],
       overlaps: [],
       outOfBounds: [],
+      edgeLabelIssues: [],
       screenshots: [],
       note: 'Headless browser unavailable; static layout audit only.'
     };
@@ -4003,6 +4123,35 @@ export async function checkDeckPreviewLayout(html, {
         const overflows = [];
         const overlaps = [];
         const outOfBounds = [];
+        const edgeLabelIssues = [];
+
+        const parsePolylinePath = (d) => {
+          const pts = [];
+          const re = /[ML]\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)/gi;
+          let m;
+          while ((m = re.exec(String(d || ''))) !== null) {
+            pts.push({ x: Number(m[1]), y: Number(m[2]) });
+          }
+          return pts;
+        };
+        const distPointToPolyline = (px, py, pts) => {
+          if (!pts || pts.length === 0) return Number.POSITIVE_INFINITY;
+          if (pts.length === 1) return Math.hypot(px - pts[0].x, py - pts[0].y);
+          let best = Number.POSITIVE_INFINITY;
+          for (let i = 0; i < pts.length - 1; i += 1) {
+            const ax = pts[i].x;
+            const ay = pts[i].y;
+            const bx = pts[i + 1].x;
+            const by = pts[i + 1].y;
+            const dx = bx - ax;
+            const dy = by - ay;
+            const lenSq = dx * dx + dy * dy;
+            const t = lenSq < 1e-9 ? 0 : Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+            const d = Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+            if (d < best) best = d;
+          }
+          return best;
+        };
 
         for (const slideEl of slides) {
           const slideIndex = Number(slideEl.getAttribute('data-slide')) || 0;
@@ -4027,7 +4176,7 @@ export async function checkDeckPreviewLayout(html, {
             const rect = svgEl.getBoundingClientRect();
             const name = svgEl.getAttribute('data-svg-box') || 'svg-box';
             if (rect.width > 0 && rect.height > 0) {
-              svgBoxes.push({ name, rect });
+              svgBoxes.push({ name, rect, el: svgEl });
               if (
                 rect.left < slideRect.left - 2 || rect.top < slideRect.top - 2
                 || rect.right > slideRect.right + 2 || rect.bottom > slideRect.bottom + 2
@@ -4069,9 +4218,62 @@ export async function checkDeckPreviewLayout(html, {
               }
             }
           }
+
+          // Edge-to-label affinity check: detect edge-label pills detached from their own path or swapped onto another edge
+          const edgeMap = new Map();
+          for (const pathEl of slideEl.querySelectorAll('path[data-svg-edge]')) {
+            const key = pathEl.getAttribute('data-svg-edge');
+            const pts = parsePolylinePath(pathEl.getAttribute('d'));
+            if (key !== null && pts.length >= 2) edgeMap.set(key, pts);
+          }
+          if (edgeMap.size > 0) {
+            for (const item of svgBoxes) {
+              if (item.name !== 'edge-label') continue;
+              const edgeKey = item.el.getAttribute('data-edge-index');
+              if (edgeKey === null || !edgeMap.has(edgeKey)) continue;
+              const rx = Number(item.el.getAttribute('x'));
+              const ry = Number(item.el.getAttribute('y'));
+              const rw = Number(item.el.getAttribute('width'));
+              const rh = Number(item.el.getAttribute('height'));
+              if (![rx, ry, rw, rh].every(Number.isFinite)) continue;
+              const cx = rx + rw / 2;
+              const cy = ry + rh / 2;
+              const ownDist = distPointToPolyline(cx, cy, edgeMap.get(edgeKey));
+              let closestOtherKey = null;
+              let minOtherDist = Number.POSITIVE_INFINITY;
+              for (const [otherKey, otherPts] of edgeMap.entries()) {
+                if (otherKey === edgeKey) continue;
+                const d = distPointToPolyline(cx, cy, otherPts);
+                if (d < minOtherDist) {
+                  minOtherDist = d;
+                  closestOtherKey = otherKey;
+                }
+              }
+              const labelText = item.el.nextElementSibling?.textContent?.trim() || '';
+              if (minOtherDist < ownDist - 14 && minOtherDist < 36) {
+                edgeLabelIssues.push({
+                  slide: slideIndex,
+                  edgeIndex: Number(edgeKey),
+                  label: labelText,
+                  kind: 'SWAPPED_ONTO_OTHER_EDGE',
+                  ownDistPx: Math.round(ownDist),
+                  otherEdgeIndex: Number(closestOtherKey),
+                  otherDistPx: Math.round(minOtherDist)
+                });
+              } else if (ownDist > 144) {
+                edgeLabelIssues.push({
+                  slide: slideIndex,
+                  edgeIndex: Number(edgeKey),
+                  label: labelText,
+                  kind: 'DETACHED_FROM_EDGE',
+                  ownDistPx: Math.round(ownDist)
+                });
+              }
+            }
+          }
         }
 
-        return { checkedSlides: slides.length, overflows, overlaps, outOfBounds };
+        return { checkedSlides: slides.length, overflows, overlaps, outOfBounds, edgeLabelIssues };
       });
 
       const screenshots = [];
@@ -4086,10 +4288,14 @@ export async function checkDeckPreviewLayout(html, {
         }
       }
 
-      const hasIssues = report.overflows.length > 0 || report.overlaps.length > 0 || report.outOfBounds.length > 0;
+      const hasIssues = (report.overflows?.length ?? 0) > 0
+        || (report.overlaps?.length ?? 0) > 0
+        || (report.outOfBounds?.length ?? 0) > 0
+        || (report.edgeLabelIssues?.length ?? 0) > 0;
       return {
         status: hasIssues ? 'ISSUES_FOUND' : 'PASS',
         engine,
+        edgeLabelIssues: [],
         ...report,
         screenshots
       };
@@ -4105,6 +4311,7 @@ export async function checkDeckPreviewLayout(html, {
       overflows: [],
       overlaps: [],
       outOfBounds: [],
+      edgeLabelIssues: [],
       screenshots: [],
       note: `Headless browser layout check skipped (${reason}); static layout audit only.`
     };

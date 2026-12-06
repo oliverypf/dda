@@ -467,3 +467,48 @@ test('end-to-end controlled run fails honestly when model keeps recycling stale 
   );
 });
 
+test('deliverable verifier checks the latest reported file when multiple versions were written in one run', async (t) => {
+  const { buildPresentationBuffer } = await import('../src/presentation-builder.mjs');
+  const { RuntimeSafetyMonitor } = await import('../src/runtime-safety-monitor.mjs');
+  const workspace = await mkdtemp(join(tmpdir(), 'dda-deliverable-latest-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  await mkdir(join(workspace, 'docs'), { recursive: true });
+
+  const { buffer: bufV3 } = await buildPresentationBuffer({
+    title: 'Draft V3',
+    slides: [{ layout: 'cover', title: 'Draft V3' }]
+  });
+  const { buffer: bufV6 } = await buildPresentationBuffer({
+    title: 'Final V6',
+    slides: [{ layout: 'cover', title: 'Final V6' }, { layout: 'bullets', title: 'Body', bullets: ['Item 1'] }]
+  });
+  const v3Path = join(workspace, 'docs', 'plan-v3.pptx');
+  const v6Path = join(workspace, 'docs', 'plan-v6.pptx');
+  await writeFile(v3Path, bufV3);
+  await writeFile(v6Path, bufV6);
+  const digestV3 = `sha256:${createHash('sha256').update(bufV3).digest('hex')}`;
+  const digestV6 = `sha256:${createHash('sha256').update(bufV6).digest('hex')}`;
+
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: workspace, mode: 'CONTROLLED' });
+  const recorded = [];
+  const verify = await prepareDeliverableVerification({
+    prompt: '写一个安全规划ppt',
+    startedAtMs: Date.now() - 5000,
+    recordFile: async (path, digest) => { recorded.push({ path, digest }); },
+    resolveFile: async (path) => monitor.canonicalPath(path)
+  });
+
+  const checks = await verify({
+    actions: [
+      { name: 'presentation.build', state: 'SUCCEEDED', path: 'docs/plan-v3.pptx', contentDigest: digestV3 },
+      { name: 'presentation.build', state: 'SUCCEEDED', path: 'docs/plan-v6.pptx', contentDigest: digestV6 }
+    ],
+    answer: '已生成最终版：`docs/plan-v6.pptx`。'
+  });
+
+  assert.equal(checks.length, 1);
+  assert.equal(checks[0].status, 'PASS');
+  assert.match(checks[0].message, /docs\/plan-v6\.pptx/);
+  assert.deepEqual(recorded, [{ path: 'docs/plan-v6.pptx', digest: digestV6 }]);
+});
+

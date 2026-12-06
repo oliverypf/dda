@@ -599,10 +599,13 @@ export const createApprovalSession = (deps) => {
       })();
       const outsideLease = (capability === CAPABILITIES.SHELL || capability === CAPABILITIES.TEST)
         && classifySessionCommand(snapshotCommands, request).outside === true;
-      // The lease provider sets this only after a real Jev ALLOW. Danger is
-      // rechecked here; a caller flag cannot cover a dangerous command.
+      // Under FULL_ACCESS, an ordinary (independently non-dangerous) executable
+      // outside the session list is covered without a human card. Under
+      // REQUIRE_APPROVAL, only a real Jev ALLOW covers it. Danger is always
+      // rechecked independently here; a caller flag cannot cover a dangerous command.
       const jevCoversOutside = jevAllowsOutsideCommand === true && independent?.dangerous === false;
-      const outsideNeedsHuman = outsideLease && !jevCoversOutside;
+      const fullAccessCoversOutside = liveMode === 'FULL_ACCESS' && independent?.dangerous === false;
+      const outsideNeedsHuman = outsideLease && !jevCoversOutside && !fullAccessCoversOutside;
       const fullAccessAuto = !batchGranted && requireApproval !== true && mandatoryApproval !== true && !outsideNeedsHuman
         && meaningfulRequest()
         && independent?.dangerous === false
@@ -758,7 +761,7 @@ export const createApprovalSession = (deps) => {
         }
       }
       if (!live) {
-        if (resolveApprovalOutcome({ requireApproval, hasLiveApprover: false }) === APPROVAL_OUTCOMES.REFUSE) {
+        if (resolveApprovalOutcome({ requireApproval: requireApproval || outsideNeedsHuman, hasLiveApprover: false }) === APPROVAL_OUTCOMES.REFUSE) {
           await executionState().transition(approvalRecord.recordId, 'DECLINED', { reason: 'APPROVAL_REQUIRED_NO_LIVE_APPROVER' });
           approvalState = 'DECLINED';
           if (await checkpoint('noLiveDeclined')) return false;

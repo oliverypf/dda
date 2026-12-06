@@ -1,3 +1,23 @@
+const DIRECT_PACKAGE_MANAGERS = new Set([
+  'winget', 'choco', 'scoop', 'apt', 'apt-get', 'brew', 'dnf', 'yum', 'zypper',
+  'pip', 'pip3', 'pipx', 'uv', 'npm', 'pnpm', 'yarn', 'bun', 'gem', 'cargo', 'go', 'dotnet', 'conda', 'mamba'
+]);
+const SHELL_WRAPPERS = new Set(['powershell', 'pwsh', 'cmd', 'bash', 'sh']);
+const DRY_RUN_FLAG_RE = /(?:^|[\s"'`])(?:--(?:help|dry-run|simulate|what-if|download-only)|-whatif|-h|\/\?)(?=$|[\s"'`])/iu;
+const SHELL_PACKAGE_MANAGER_INSTALL_RE = /\b(?:winget|choco|scoop|apt(?:-get)?|brew|dnf|yum|zypper|pip3?|pipx|uv(?:\s+(?:tool|pip))?|npm|pnpm|yarn(?:\s+global)?|bun|gem|cargo|go|dotnet\s+tool|conda|mamba)(?:\.exe)?\s+(?:install|add)\b|\bmsiexec(?:\.exe)?\b[^\r\n]*\s\/i\b/iu;
+const SHELL_SCRIPT_INSTALL_RE = /\b(?:irm|invoke-restmethod|invoke-webrequest|iwr|curl(?:\.exe)?|wget(?:\.exe)?)\b[^\r\n]*install[^\r\n]*\|\s*(?:iex|invoke-expression|sh|bash|pwsh|powershell)\b|(?:^|[\\/\s"'`&])install\.(?:ps1|sh|cmd|bat)\b|\binstall-skill\b/iu;
+const SHELL_BINARY_INSTALL_RE = /\b(?:copy-item|move-item|expand-archive|extracttodirectory|cp|mv|install)\b[\s\S]*(?:\.local[\\/]bin\b|program files|appdata[\\/](?:local|roaming)[\\/]|\/usr\/local\/bin\b|\/opt\/|bin[\\/][^\\/\s"'`]+\.exe\b)/iu;
+
+const isShellInstallCommand = (cmd, args, namedPackage) => {
+  if (!SHELL_WRAPPERS.has(cmd)) return false;
+  const script = args.join(' ');
+  if (!script.trim() || DRY_RUN_FLAG_RE.test(script)) return false;
+  if (namedPackage && !script.toLowerCase().includes(namedPackage)) return false;
+  if (SHELL_PACKAGE_MANAGER_INSTALL_RE.test(script)) return true;
+  if (SHELL_SCRIPT_INSTALL_RE.test(script)) return true;
+  return SHELL_BINARY_INSTALL_RE.test(script);
+};
+
 // Only tool receipts from this run can establish that an installation occurred.
 export function installationEvidenceGap(goal, actions, { required } = {}) {
   if (required === false) return undefined;
@@ -14,8 +34,9 @@ export function installationEvidenceGap(goal, actions, { required } = {}) {
     if (args.some(arg => /^(?:--(?:help|dry-run|simulate|what-if|download-only)|-h|\/\?)$/iu.test(arg))) return false;
     if (['apt', 'apt-get'].includes(cmd) && args.includes('-s')) return false;
     if (args.at(-1) === '--version') return false;
+    if (isShellInstallCommand(cmd, args, namedPackage)) return true;
     if (namedPackage && !args.some(arg => arg.toLowerCase().includes(namedPackage))) return false;
-    return (['winget', 'choco', 'scoop', 'apt', 'apt-get', 'brew', 'dnf', 'yum', 'zypper', 'pip', 'pip3', 'npm', 'pnpm', 'gem'].includes(cmd) && args.includes('install'))
+    return (DIRECT_PACKAGE_MANAGERS.has(cmd) && (args.includes('install') || (['yarn', 'bun'].includes(cmd) && args.includes('add'))))
       || (cmd === 'msiexec' && args.some(arg => /^\/i$/iu.test(arg)));
   });
   return installed ? undefined : 'No successful software installation was observed.';

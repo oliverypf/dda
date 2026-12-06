@@ -59,6 +59,7 @@ const DEFINITION_KEYS = new Set([
   'description',
   'inputSchema',
   'outputSchema',
+  'normalizeInput',
   'handler',
   'invoke',
   'execute',
@@ -460,6 +461,9 @@ const normalizeDefinition = (definition) => {
     fail(TOOL_ERROR_CODES.INVALID_SCHEMA, 'inputSchema root must include object type');
   }
   const outputSchema = definition.outputSchema === undefined ? undefined : normalizeSchema(definition.outputSchema, 'outputSchema');
+  if (hasOwn(definition, 'normalizeInput') && definition.normalizeInput !== undefined && typeof definition.normalizeInput !== 'function') {
+    fail(TOOL_ERROR_CODES.INVALID_DEFINITION, 'normalizeInput must be a function');
+  }
   if (hasOwn(definition, 'metadata') && (!isPlainObject(definition.metadata) || !isJsonValue(definition.metadata))) {
     fail(TOOL_ERROR_CODES.INVALID_DEFINITION, 'metadata must be a JSON object');
   }
@@ -470,6 +474,7 @@ const normalizeDefinition = (definition) => {
     ...(outputSchema === undefined ? {} : { outputSchema }),
     readOnly: definition.readOnly !== false,
     ...(definition.metadata === undefined ? {} : { metadata: clone(definition.metadata, TOOL_ERROR_CODES.INVALID_DEFINITION, 'metadata cannot be cloned') }),
+    ...(typeof definition.normalizeInput === 'function' ? { normalizeInput: definition.normalizeInput } : {}),
     handler: definition[handlers[0]]
   };
 };
@@ -565,12 +570,16 @@ export class ToolRegistry {
       const safeInput = clone(input, TOOL_ERROR_CODES.INVALID_INPUT, 'input must be cloneable');
       if (!isJsonValue(safeInput)) fail(TOOL_ERROR_CODES.INVALID_INPUT, 'input must be JSON data');
       inputDigest = digest(safeInput);
-      const inputError = validateValue(safeInput, tool.inputSchema, 'input');
+      const effectiveInput = typeof tool.normalizeInput === 'function'
+        ? clone(tool.normalizeInput(safeInput), TOOL_ERROR_CODES.INVALID_INPUT, 'normalized input must be cloneable')
+        : safeInput;
+      if (!isJsonValue(effectiveInput)) fail(TOOL_ERROR_CODES.INVALID_INPUT, 'input must be JSON data');
+      const inputError = validateValue(effectiveInput, tool.inputSchema, 'input');
       if (inputError) fail(TOOL_ERROR_CODES.INVALID_INPUT, inputError, { name, path: inputError.split(' ')[0] });
 
       let value;
       try {
-        value = await tool.handler(safeInput, context);
+        value = await tool.handler(effectiveInput, context);
       } catch (error) {
         if (error instanceof ToolRegistryError) throw error;
         // Preserve structured probe/domain codes (WORKSPACE_*, EXCERPT_*, SAFETY_*, …).

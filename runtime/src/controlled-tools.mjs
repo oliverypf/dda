@@ -854,13 +854,19 @@ export const createExplicitLeaseProvider = ({ monitor, capabilities = [], comman
     const sessionCommand = (capability === CAPABILITIES.SHELL || capability === CAPABILITIES.TEST)
       ? classifySessionCommand(approvedCommands, request)
       : { outside: false };
-    // An executable outside the session list is Jev's judgment: a real ALLOW
-    // may run once. No Jev opinion, a fallback, or a dangerous assessment
-    // still asks. With nobody to ask, keep the static lease so the executor
-    // denies the command instead of running it.
+    // Under FULL_ACCESS, an ordinary (non-dangerous, non-mandatory) executable
+    // outside the session command list may run via the audited approval session
+    // with a one-shot lease without interrupting the user. Under
+    // REQUIRE_APPROVAL, an executable outside the session list is Jev's
+    // judgment: only a real ALLOW may run once; no Jev opinion, a fallback, or
+    // a dangerous assessment still asks. With nobody to ask, keep the static
+    // lease so the executor denies the command instead of running it.
     const outside = sessionCommand.outside === true;
     const jevAllowedOutside = outside && assessment.dangerous !== true && isJevOutsideCommandAllow(gate);
-    const askForOutsideCommand = outside && !jevAllowedOutside && typeof requestApproval === 'function';
+    const fullAccessAllowedOutside = outside && fullAccess && assessment.dangerous !== true
+      && gate?.mandatoryApproval !== true && typeof requestApproval === 'function';
+    const askForOutsideCommand = outside && !jevAllowedOutside && !fullAccessAllowedOutside
+      && typeof requestApproval === 'function';
     const requireApproval = assessment.dangerous || askForOutsideCommand || gate?.mandatoryApproval === true
       || (!fullAccess && gate?.requireApproval === true);
     const mandatoryApproval = gate?.mandatoryApproval === true || askForOutsideCommand;
@@ -894,7 +900,7 @@ export const createExplicitLeaseProvider = ({ monitor, capabilities = [], comman
       }
     }
     const oneShotOutside = outside && sessionCommand.commandName
-      && (jevAllowedOutside || askForOutsideCommand);
+      && (jevAllowedOutside || fullAccessAllowedOutside || askForOutsideCommand);
     const leaseCommands = oneShotOutside
       ? [sessionCommand.commandName]
       : approvedCommands;
@@ -1218,32 +1224,33 @@ export const registerExecutorTools = (registry, executor, {
         for (let hops = 0; ; hops += 1) {
           const hopCacheKey = normalizeWebLookupCacheKey(WEB_FETCH, { url: currentUrl });
           try {
-            let outcome = await executeWithLease(CAPABILITIES.NETWORK, currentRequest, async (lease) => {
+            const outcome = await executeWithLease(CAPABILITIES.NETWORK, currentRequest, async (lease) => {
               const cached = cachedLookupResult(hopCacheKey) ?? (hops === 0 ? cachedLookupResult(cacheKey) : undefined);
               if (cached) return cached;
-              return webLookupResult(WEB_FETCH, { ...input, url: currentUrl },
+              let fresh = webLookupResult(WEB_FETCH, { ...input, url: currentUrl },
                 await networkAdapter.request(currentRequest, { lease, signal: context?.signal }));
-            }, context);
-            if (outcome?.ok === false && outcome.errorCode === 'WEB_PAGE_EMPTY' && typeof browserFallback === 'function') {
-              try {
-                const rendered = await browserFallback({ url: currentUrl, timeoutMs: 15_000, maxChars: 16_000 });
-                const renderedText = typeof rendered?.text === 'string' ? rendered.text.trim() : '';
-                if (renderedText && !/^(?:verify (?:that )?you are (?:a )?human|checking your browser|just a moment|loading[.…]*|加载中[.…]*)$/iu.test(renderedText)) {
-                  outcome = {
-                    ok: true,
-                    status: 200,
-                    url: currentUrl,
-                    ...(typeof rendered?.title === 'string' && rendered.title.trim() ? { title: rendered.title.trim().slice(0, 240) } : {}),
-                    text: renderedText.slice(0, 16_000),
-                    truncated: rendered?.truncated === true || renderedText.length > 16_000
-                  };
+              if (fresh?.ok === false && fresh.errorCode === 'WEB_PAGE_EMPTY' && typeof browserFallback === 'function') {
+                try {
+                  const rendered = await browserFallback({ url: currentUrl, timeoutMs: 20_000, maxChars: 16_000 });
+                  const renderedText = typeof rendered?.text === 'string' ? rendered.text.trim() : '';
+                  if (renderedText && !/^(?:verify (?:that )?you are (?:a )?human|checking your browser|just a moment|loading[.…]*|加载中[.…]*)$/iu.test(renderedText)) {
+                    fresh = {
+                      ok: true,
+                      status: Number.isInteger(rendered?.status) ? rendered.status : 200,
+                      url: typeof rendered?.url === 'string' && rendered.url.trim() ? rendered.url.trim() : currentUrl,
+                      ...(typeof rendered?.title === 'string' && rendered.title.trim() ? { title: rendered.title.trim().slice(0, 240) } : {}),
+                      text: renderedText.slice(0, 16_000),
+                      truncated: rendered?.truncated === true || renderedText.length > 16_000
+                    };
+                  }
+                } catch {
+                  // Keep original WEB_PAGE_EMPTY outcome if headless browser fallback fails.
                 }
-              } catch {
-                // Keep original WEB_PAGE_EMPTY outcome if headless browser fallback fails.
               }
-            }
-            cacheSet(hopCacheKey, outcome);
-            if (hops === 0 && cacheKey && cacheKey !== hopCacheKey) cacheSet(cacheKey, outcome);
+              cacheSet(hopCacheKey, fresh);
+              if (hops === 0 && cacheKey && cacheKey !== hopCacheKey) cacheSet(cacheKey, fresh);
+              return fresh;
+            }, context);
             return outcome;
           } catch (error) {
             if (error instanceof SafetyError && error.code === SAFETY_ERROR_CODES.NETWORK_REDIRECT_FORBIDDEN

@@ -12,8 +12,8 @@ import type {
 import type { ComposerImageAttachment } from './image-attachments';
 import { sameWorkspaceRoot } from './workspace';
 
-const makeId = (prefix: string): string =>
-  `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+const makeId = (prefix: string, nowMs = Date.now()): string =>
+  `${prefix}-${nowMs}-${Math.random().toString(36).slice(2, 9)}`;
 
 export const createInitialReadModel = (): HarnessReadModel => ({
   schemaVersion: '1.0',
@@ -209,15 +209,18 @@ export const setDreamMaintenanceStatus = (
 export const appendTimelineItem = (
   model: HarnessReadModel,
   item: Omit<TimelineItem, 'itemId' | 'createdAtMs'> & Partial<Pick<TimelineItem, 'itemId' | 'createdAtMs'>>
-): HarnessReadModel => ({
-  ...model,
-  projectionVersion: model.projectionVersion + 1,
-  timeline: model.timeline.concat({
-    ...item,
-    itemId: item.itemId ?? makeId('item'),
-    createdAtMs: item.createdAtMs ?? Date.now()
-  })
-});
+): HarnessReadModel => {
+  const createdAtMs = item.createdAtMs ?? Date.now();
+  return {
+    ...model,
+    projectionVersion: model.projectionVersion + 1,
+    timeline: model.timeline.concat({
+      ...item,
+      itemId: item.itemId ?? makeId('item', createdAtMs),
+      createdAtMs
+    })
+  };
+};
 
 export const isGenericTaskTitle = (value: string | undefined): boolean => {
   const trimmed = value?.trim() ?? '';
@@ -230,9 +233,13 @@ export const beginRun = (
   model: HarnessReadModel,
   prompt: string,
   images?: ComposerImageAttachment[],
-  displayBody?: string
+  displayBody?: string,
+  nowMs?: number
 ): HarnessReadModel => {
-  const runId = makeId('run');
+  const startedAtMs = typeof nowMs === 'number' && Number.isFinite(nowMs) && nowMs > 0
+    ? Math.round(nowMs)
+    : Date.now();
+  const runId = makeId('run', startedAtMs);
   const userBody = displayBody !== undefined ? displayBody : prompt;
   const activeThread = model.activeThreadId
     ? model.threads.find((item) => item.id === model.activeThreadId)
@@ -250,6 +257,7 @@ export const beginRun = (
     title: '你',
     body: userBody,
     status: 'COMPLETE',
+    createdAtMs: startedAtMs,
     ...(images?.length ? { images: images.slice() } : {})
   });
   return {
@@ -259,11 +267,51 @@ export const beginRun = (
       runId,
       title: runTitleSource.length > 52 ? `${runTitleSource.slice(0, 52)}...` : runTitleSource,
       state: 'PLANNING',
-      startedAtMs: Date.now()
+      startedAtMs
     },
     subAgents: [],
     // A follow-up is typed while this run is still going, then queued.
     composer: { ...withUser.composer, enabled: true }
+  };
+};
+
+/**
+ * Align the active run's launch timestamp and matching leading USER item when
+ * the runtime's `run.started` OS timestamp diverges significantly from the
+ * local WebView timestamp (e.g. Chromium/WebView2 post-sleep QPC lag).
+ */
+export const reconcileRunStartTimestamp = (
+  model: HarnessReadModel,
+  runtimeStartedAtMs: number,
+  maxSkewMs = 60_000
+): HarnessReadModel => {
+  if (!Number.isFinite(runtimeStartedAtMs) || runtimeStartedAtMs <= 0 || !model.activeRun) {
+    return model;
+  }
+  const activeStartMs = model.activeRun.startedAtMs;
+  if (!Number.isFinite(activeStartMs) || Math.abs(runtimeStartedAtMs - activeStartMs) <= maxSkewMs) {
+    return model;
+  }
+  const alignedMs = Math.round(runtimeStartedAtMs);
+  let userIndex = -1;
+  for (let index = model.timeline.length - 1; index >= 0; index -= 1) {
+    const item = model.timeline[index];
+    if (item.kind === 'USER' && item.createdAtMs === activeStartMs) {
+      userIndex = index;
+      break;
+    }
+  }
+  const nextTimeline = userIndex >= 0
+    ? model.timeline.map((item, index) => (index === userIndex ? { ...item, createdAtMs: alignedMs } : item))
+    : model.timeline;
+  return {
+    ...model,
+    projectionVersion: model.projectionVersion + 1,
+    activeRun: {
+      ...model.activeRun,
+      startedAtMs: alignedMs
+    },
+    timeline: nextTimeline
   };
 };
 
@@ -290,7 +338,8 @@ export const upsertStreamingAgent = (
   itemId: string,
   delta: string,
   complete = false,
-  runId?: string
+  runId?: string,
+  createdAtMs?: number
 ): HarnessReadModel => {
   const index = model.timeline.findIndex((item) => item.itemId === itemId);
   const nextTimeline = model.timeline.slice();
@@ -302,7 +351,9 @@ export const upsertStreamingAgent = (
       title: 'dda',
       body: delta,
       status: complete ? 'COMPLETE' : 'STREAMING',
-      createdAtMs: Date.now()
+      createdAtMs: typeof createdAtMs === 'number' && Number.isFinite(createdAtMs) && createdAtMs > 0
+        ? createdAtMs
+        : Date.now()
     });
   } else {
     const current = nextTimeline[index];
@@ -323,13 +374,15 @@ export const upsertStreamingThinking = (
   model: HarnessReadModel,
   itemId: string,
   delta: string,
-  options: { complete?: boolean; runId?: string; label?: string } = {}
+  options: { complete?: boolean; runId?: string; label?: string; nowMs?: number } = {}
 ): HarnessReadModel => {
   const complete = Boolean(options.complete);
   const index = model.timeline.findIndex((item) => item.itemId === itemId);
   if (index < 0 && !delta && complete) return model;
   const nextTimeline = model.timeline.slice();
-  const now = Date.now();
+  const now = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) && options.nowMs > 0
+    ? options.nowMs
+    : Date.now();
   if (index < 0) {
     nextTimeline.push({
       itemId,
@@ -363,10 +416,11 @@ export const upsertStreamingThinking = (
 
 export const completeAllStreamingThinking = (
   model: HarnessReadModel,
-  runId?: string
+  runId?: string,
+  nowMs?: number
 ): HarnessReadModel => {
   let changed = false;
-  const now = Date.now();
+  const now = typeof nowMs === 'number' && Number.isFinite(nowMs) && nowMs > 0 ? nowMs : Date.now();
   const nextTimeline = model.timeline.map((item) => {
     if (!item.thinking || item.status !== 'STREAMING') return item;
     if (runId && item.runId && item.runId !== runId) return item;

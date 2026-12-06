@@ -319,7 +319,9 @@ export const WORKSPACE_REASON_LABELS: Record<string, string> = {
   SEARCH_NO_MATCH: '未找到匹配内容。',
   TEST_CHECK_FAILED: '测试未通过，请查看输出中的失败项目。',
   EXECUTOR_RESULT_FAILED: '命令未成功完成。',
-  NETWORK_HTTP_STATUS: '网站返回了失败的 HTTP 状态。'
+  NETWORK_HTTP_STATUS: '网站返回了失败的 HTTP 状态。',
+  TOOL_INVALID_INPUT: '工具参数无效',
+  TOOL_INVALID_INPUT_JSON: '工具参数不是合法 JSON'
 };
 
 /** Compact target chip text for a tool step (command line or workspace path). */

@@ -190,6 +190,7 @@ const FILE_OR_PATH_TOOLS = new Set([
   'file.diff',
   'presentation.inspect_style',
   'presentation.build',
+  'presentation.patch',
   'drama.build'
 ]);
 

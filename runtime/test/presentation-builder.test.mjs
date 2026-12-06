@@ -20,6 +20,7 @@ import {
   renderDeckPreviewHtml
 } from '../src/presentation-builder.mjs';
 import {
+  applyPresentationPatchOps,
   formatVersionedPresentationPath,
   parseVersionedPresentationPath,
   registerPresentationTools
@@ -31,6 +32,7 @@ import { needsProjectTool } from '../src/desktop-workspace.mjs';
 import { assessRequestRisk } from '../src/controlled-tools.mjs';
 import { readPptxMetadata } from '../src/decision/pptx-metadata.mjs';
 import { encodeToolName } from '../src/plugins/model-openai.mjs';
+import { normalizeModelToolArguments } from '../src/plugins/task-runner.mjs';
 import { listenOnFetchablePort } from './helpers/listen-loopback.mjs';
 
 const run = (args, env = {}) => new Promise((resolve, reject) => {
@@ -3086,4 +3088,546 @@ test('auditDeckSpec flags literal ** markdown markers in plain-text title and ag
     audit.warnings.some((w) => w.code === 'RAW_MARKDOWN_IN_PLAIN_TEXT' && w.slide === 2),
     `expected RAW_MARKDOWN_IN_PLAIN_TEXT warning, got: ${JSON.stringify(audit.warnings)}`
   );
+});
+
+test('comparison auto-flips legacy-vs-target polarity and flags explicit inverted polarity', () => {
+  const autoDeck = normalizeDeckSpec({
+    title: '安全规划',
+    slides: [
+      { layout: 'cover', title: '安全规划' },
+      {
+        layout: 'comparison',
+        title: '传统 vs 智能体',
+        leftHeading: '传统账号体系',
+        rightHeading: '智能体主体治理',
+        pairs: [
+          { topic: '凭据', left: '长期静态密钥', right: '短期凭证 + 租约' },
+          { topic: '权限', left: '宽作用域', right: '最小必要' }
+        ]
+      }
+    ]
+  });
+  assert.equal(autoDeck.slides[1].leftTone, 'danger');
+  assert.equal(autoDeck.slides[1].rightTone, 'success');
+  assert.equal(autoDeck.slides[1].leftMark, '✕');
+  assert.equal(autoDeck.slides[1].rightMark, '✓');
+
+  const invertedAudit = auditDeckSpec({
+    title: '安全规划',
+    slides: [
+      { layout: 'cover', title: '安全规划' },
+      {
+        layout: 'comparison',
+        title: '传统 vs 智能体',
+        leftHeading: '传统账号体系',
+        rightHeading: '智能体主体治理',
+        leftTone: 'success',
+        rightTone: 'danger',
+        pairs: [
+          { topic: '凭据', left: '长期静态密钥', right: '短期凭证 + 租约' },
+          { topic: '权限', left: '宽作用域', right: '最小必要' }
+        ]
+      }
+    ]
+  });
+  assert.ok(
+    invertedAudit.warnings.some((w) => w.code === 'COMPARISON_POLARITY_INVERTED' && w.slide === 2),
+    `expected COMPARISON_POLARITY_INVERTED, got: ${JSON.stringify(invertedAudit.warnings)}`
+  );
+});
+
+test('LR flowchart skip-rank edge to lower reject node routes via bottom channel without crossing upper sibling', () => {
+  const slide = {
+    layout: 'flowchart',
+    direction: 'LR',
+    nodes: [
+      { id: 'req', label: '调用请求', kind: 'start' },
+      { id: 'idv', label: '身份核验', kind: 'process' },
+      { id: 'trust', label: '身份可信?', kind: 'decision' },
+      { id: 'pol', label: '策略判定', kind: 'process' },
+      { id: 'risk', label: '高危动作?', kind: 'decision' },
+      { id: 'appr', label: '审批确认', kind: 'process' },
+      { id: 'lease', label: '签发租约', kind: 'process' },
+      { id: 'reject', label: '拒绝告警', kind: 'end' },
+      { id: 'sbx', label: '沙箱执行', kind: 'process' },
+      { id: 'audit', label: '留痕返回', kind: 'end' }
+    ],
+    edges: [
+      { from: 'req', to: 'idv' },
+      { from: 'idv', to: 'trust' },
+      { from: 'trust', to: 'pol', condition: 'yes' },
+      { from: 'trust', to: 'reject', label: '不通过', condition: 'no' },
+      { from: 'pol', to: 'risk' },
+      { from: 'risk', to: 'appr', condition: 'yes' },
+      { from: 'risk', to: 'lease', label: '否', condition: 'no' },
+      { from: 'appr', to: 'lease', condition: 'yes' },
+      { from: 'appr', to: 'reject', label: '驳回', condition: 'no' },
+      { from: 'lease', to: 'sbx' },
+      { from: 'sbx', to: 'audit' }
+    ]
+  };
+  const layout = computeFlowchartLayout(slide, 1.35, 5.1);
+  const lease = layout.placedNodes.find((n) => n.id === 'lease');
+  const rejectEdge = layout.routedEdges.find((e) => e.from === 'trust' && e.to === 'reject');
+  assert.ok(lease && rejectEdge);
+  // Must not slice vertically through "lease"
+  for (let i = 0; i < rejectEdge.points.length - 1; i += 1) {
+    const a = rejectEdge.points[i];
+    const b = rejectEdge.points[i + 1];
+    if (Math.abs(a.x - b.x) < 0.01) {
+      const yMin = Math.min(a.y, b.y);
+      const yMax = Math.max(a.y, b.y);
+      const crosses = a.x > lease.x + 0.04 && a.x < lease.x + lease.w - 0.04
+        && yMin < lease.y + lease.h - 0.04 && yMax > lease.y + 0.04;
+      assert.equal(crosses, false, `reject edge must not cross lease box [${lease.x}, ${lease.x + lease.w}]`);
+    }
+  }
+  const audit = auditDeckSpec({
+    title: 'Flowchart Check',
+    slides: [{ layout: 'cover', title: 'Flowchart Check' }, { ...slide, title: '五道闸' }]
+  });
+  assert.equal(
+    audit.warnings.some((w) => w.code === 'FLOWCHART_EDGE_CROSSES_NODE'),
+    false,
+    `unexpected crossing warning: ${JSON.stringify(audit.warnings)}`
+  );
+});
+
+test('table summary panel height is capped instead of stretching into a giant empty box', () => {
+  const html = renderDeckPreviewHtml({
+    title: 'Table Summary Cap',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: 'Table Summary Cap' },
+      {
+        layout: 'table',
+        title: '分级表',
+        columns: ['级别', '说明'],
+        rows: [
+          ['L0', '公开'],
+          ['L1', '内部'],
+          ['L2', '敏感'],
+          ['L3', '机密']
+        ],
+        summary: '分级是前提。'
+      }
+    ]
+  });
+  const m = html.match(/data-box="table-summary"[^>]*style="[^"]*height:([0-9.]+)px/);
+  assert.ok(m, 'expected table-summary box in preview HTML');
+  assert.ok(Number(m[1]) <= 86, `expected table-summary height <= 86px, got ${m[1]}px`);
+});
+
+test('presentation.build accepts slide/deck tagline & eyebrow aliases and returns refineInPlacePath on warnings', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-tagline-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const registry = createToolRegistry({ allowSideEffects: true });
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root, mode: 'CONTROLLED' });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+  const res = await registry.invoke('presentation.build', {
+    path: 'security-plan.pptx',
+    checkLayout: false,
+    deck: {
+      title: 'Agent 安全规划',
+      tagline: '顶层副标题别名',
+      slides: [
+        { layout: 'cover', title: 'Agent 安全规划', tagline: '2027 企业级安全路线图' },
+        { layout: 'bullets', eyebrow: '01 / 风险态势', title: '**单页要点**', bullets: ['**身份**：建立非人身份体系'] }
+      ]
+    }
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.path, 'security-plan.pptx');
+  assert.ok(Array.isArray(res.layoutAudit?.warnings) && res.layoutAudit.warnings.length > 0, 'expected layoutAudit warning on raw markdown title');
+  assert.equal(res.refineInPlacePath, 'security-plan.pptx');
+  assert.match(res.refineHint, /security-plan\.pptx/);
+  const normalized = normalizeDeckSpec({
+    title: 'Agent 安全规划',
+    tagline: '顶层副标题别名',
+    slides: [
+      { layout: 'cover', title: 'Agent 安全规划', tagline: '2027 企业级安全路线图' },
+      { layout: 'bullets', eyebrow: '01 / 风险态势', title: '单页要点', bullets: ['**身份**：建立非人身份体系'] }
+    ]
+  });
+  assert.equal(normalized.subtitle, '顶层副标题别名');
+  assert.equal(normalized.slides[0].subtitle, '2027 企业级安全路线图');
+  assert.equal(normalized.slides[1].kicker, '01 / 风险态势');
+});
+
+test('LR flowchart edge-label de-confliction clears intermediate sibling nodes on skip-rank edges', () => {
+  const html = renderDeckPreviewHtml({
+    title: 'Flowchart Label Clear',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: 'Flowchart Label Clear' },
+      {
+        layout: 'flowchart',
+        title: '单次动作逐关判定链',
+        direction: 'LR',
+        nodes: [
+          { id: 'n1', label: '意图成形', kind: 'start' },
+          { id: 'n2', label: '规范校验', kind: 'process' },
+          { id: 'n3', label: '风险分级', kind: 'process' },
+          { id: 'n4', label: '门控判定', kind: 'decision' },
+          { id: 'n5', label: '硬规则拒', kind: 'end' },
+          { id: 'n6', label: '人工审批', kind: 'process' },
+          { id: 'n7', label: '签发租约', kind: 'process' },
+          { id: 'n8', label: '执行落盘', kind: 'process' },
+          { id: 'n9', label: '事后审计', kind: 'end' }
+        ],
+        edges: [
+          { from: 'n1', to: 'n2' },
+          { from: 'n2', to: 'n3' },
+          { from: 'n3', to: 'n4' },
+          { from: 'n4', to: 'n5', label: '越界', condition: 'no' },
+          { from: 'n4', to: 'n6', label: '高风险', condition: 'yes' },
+          { from: 'n4', to: 'n7', label: '低风险' },
+          { from: 'n6', to: 'n7', label: '批准' },
+          { from: 'n7', to: 'n8' },
+          { from: 'n8', to: 'n9' }
+        ]
+      }
+    ]
+  });
+  const nodes = [...html.matchAll(/data-box="(flow-n\d+)"[^>]*style="[^"]*left:([0-9.]+)px;top:([0-9.]+)px;width:([0-9.]+)px;height:([0-9.]+)px/g)]
+    .map((m) => ({ id: m[1], x: Number(m[2]), y: Number(m[3]), w: Number(m[4]), h: Number(m[5]) }));
+  const labels = [...html.matchAll(/<rect data-svg-box="edge-label" x="([0-9.]+)" y="([0-9.]+)" width="([0-9.]+)" height="([0-9.]+)"/g)]
+    .map((m) => ({ x: Number(m[1]), y: Number(m[2]), w: Number(m[3]), h: Number(m[4]) }));
+  assert.equal(nodes.length, 9);
+  assert.equal(labels.length, 4);
+  for (const pill of labels) {
+    for (const node of nodes) {
+      const ix = Math.max(0, Math.min(pill.x + pill.w, node.x + node.w) - Math.max(pill.x, node.x));
+      const iy = Math.max(0, Math.min(pill.y + pill.h, node.y + node.h) - Math.max(pill.y, node.y));
+      assert.equal(ix * iy, 0, `edge-label (${pill.x},${pill.y},${pill.w}x${pill.h}) overlapped ${node.id} (${node.x},${node.y},${node.w}x${node.h}) by ${(ix * iy).toFixed(1)}px²`);
+    }
+  }
+});
+
+test('auditDeckSpec flags TITLE_COUNT_MISMATCH when title count contradicts rendered items', () => {
+  const mismatched = auditDeckSpec({
+    title: 'Count Mismatch',
+    slides: [
+      { layout: 'cover', title: 'Count Mismatch' },
+      {
+        layout: 'summary',
+        title: '三句话讲完：机制已成、短板明确、明年落地',
+        takeaways: [
+          { title: '第一条', detail: '内容 1' },
+          { title: '第二条', detail: '内容 2' },
+          { title: '第三条', detail: '内容 3' },
+          { title: '第四条', detail: '内容 4' }
+        ]
+      }
+    ]
+  });
+  assert.equal(
+    mismatched.warnings.some((w) => w.code === 'TITLE_COUNT_MISMATCH' && w.slide === 2),
+    true,
+    `expected TITLE_COUNT_MISMATCH warning, got ${JSON.stringify(mismatched.warnings)}`
+  );
+
+  const aligned = auditDeckSpec({
+    title: 'Count Aligned',
+    slides: [
+      { layout: 'cover', title: 'Count Aligned' },
+      {
+        layout: 'summary',
+        title: '四条核心结论与需要管理层今天拍板的三项决策',
+        takeaways: [
+          { title: '第一条', detail: '内容 1' },
+          { title: '第二条', detail: '内容 2' },
+          { title: '第三条', detail: '内容 3' },
+          { title: '第四条', detail: '内容 4' }
+        ]
+      }
+    ]
+  });
+  assert.equal(
+    aligned.warnings.some((w) => w.code === 'TITLE_COUNT_MISMATCH'),
+    false,
+    `unexpected TITLE_COUNT_MISMATCH warning: ${JSON.stringify(aligned.warnings)}`
+  );
+});
+
+test('presentation.build accepts extended natural cover/slide/deck metadata aliases without schema errors', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-ext-aliases-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const registry = createToolRegistry({ allowSideEffects: true });
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root, mode: 'CONTROLLED' });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+  const deck = {
+    title: 'Agent 安全治理 2027',
+    slogan: '面向企业级智能体的身份、数据与权限零信任体系',
+    department: '安全架构部',
+    version: '2026 Q4',
+    slides: [
+      {
+        id: 's1',
+        slideNumber: 1,
+        layout: 'cover',
+        title: 'Agent 安全治理 2027',
+        coverSubtitle: '身份可验、数据可控、权限最小',
+        presenter: '架构治理组',
+        version: 'v2027.1',
+        meta: ['身份治理', '数据安全', '最小权限']
+      },
+      {
+        page: 2,
+        layout: 'bullets',
+        section: '01 / 顶层判断',
+        title: '明年必须补齐的三条硬边界',
+        description: '以执行态策略拦截替代事后人工审计。',
+        bullets: ['**身份**：短生命周期凭证与委托链签名', '**权限**：按动作风险动态签发最小租约'],
+        keyTakeaway: '安全边界前移到执行前门控，才能放手规模化部署。',
+        speakerNotes: '汇报时重点强调明年 Q1-Q2 的里程碑。'
+      }
+    ]
+  };
+  const rawInput = {
+    path: 'extended-aliases.pptx',
+    checkLayout: false,
+    deck
+  };
+  const definition = registry.list().find((tool) => tool.name === 'presentation.build');
+  const { args: normalizedArgs, normalized: remapped } = normalizeModelToolArguments('presentation.build', rawInput, definition);
+  assert.ok(remapped.length > 0, 'expected task-runner normalizer to remap extended presentation aliases');
+  const res = await registry.invoke('presentation.build', normalizedArgs);
+  assert.equal(res.ok, true);
+  assert.equal(res.slideCount, 2);
+  const normalized = normalizeDeckSpec(deck);
+  assert.equal(normalized.subtitle, '面向企业级智能体的身份、数据与权限零信任体系');
+  assert.equal(normalized.author, '安全架构部');
+  assert.equal(normalized.date, '2026 Q4');
+  assert.equal(normalized.slides[0].subtitle, '身份可验、数据可控、权限最小');
+  assert.equal(normalized.slides[0].author, '架构治理组');
+  assert.equal(normalized.slides[0].date, 'v2027.1');
+  assert.deepEqual(normalized.slides[0].tags, ['身份治理', '数据安全', '最小权限']);
+  assert.equal(normalized.slides[1].kicker, '01 / 顶层判断');
+  assert.equal(normalized.slides[1].takeaway, '安全边界前移到执行前门控，才能放手规模化部署。');
+  assert.equal(normalized.slides[1].notes, '汇报时重点强调明年 Q1-Q2 的里程碑。');
+});
+
+test('presentation.build accepts top-level title/slides deck fields while still rejecting unknown top-level keys', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-toplevel-'));
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root });
+  const registry = createToolRegistry({ allowSideEffects: true });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+
+  // 1. Flattened top-level title + slides without explicit deck wrapper (direct invoke)
+  const flattened = await registry.invoke('presentation.build', {
+    path: 'flattened-deck.pptx',
+    checkLayout: false,
+    title: '顶层平铺标题测试',
+    subtitle: '自动归拢到 deck',
+    slides: [
+      { layout: 'cover', title: '顶层平铺标题测试', subtitle: '自动归拢到 deck' },
+      { layout: 'bullets', title: '关键举措', bullets: ['**身份**：短生命周期凭证', '**权限**：最小权限租约'] }
+    ]
+  });
+  assert.equal(flattened.ok, true);
+  assert.equal(flattened.slideCount, 2);
+
+  // 2. Redundant top-level title alongside deck (deck.title takes precedence)
+  const redundant = await registry.invoke('presentation.build', {
+    path: 'redundant-title.pptx',
+    checkLayout: false,
+    title: '外层冗余标题',
+    deck: {
+      title: '内层正式标题',
+      slides: [
+        { layout: 'cover', title: '内层正式标题' }
+      ]
+    }
+  });
+  assert.equal(redundant.ok, true);
+  assert.equal(redundant.slideCount, 1);
+
+  // 3. Task-runner normalizer also hoists top-level fields and normalizes nested slide aliases
+  const definition = registry.list().find((tool) => tool.name === 'presentation.build');
+  const { args: normalizedFlattened } = normalizeModelToolArguments('presentation.build', {
+    path: 'normalized-flat.pptx',
+    checkLayout: false,
+    title: '小艺 Agent 安全规划',
+    slides: [
+      { layout: 'bullets', title: '结论', bullets: ['条目 A'], keyTakeaway: '安全边界前置' }
+    ]
+  }, definition);
+  assert.equal(normalizedFlattened.title, undefined);
+  assert.equal(normalizedFlattened.deck.title, '小艺 Agent 安全规划');
+  assert.equal(normalizedFlattened.deck.slides[0].takeaway, '安全边界前置');
+  const builtNormalized = await registry.invoke('presentation.build', normalizedFlattened);
+  assert.equal(builtNormalized.ok, true);
+
+  // 4. Unknown top-level property must still fail strict schema validation
+  await assert.rejects(
+    registry.invoke('presentation.build', {
+      path: 'bad-top-level.pptx',
+      checkLayout: false,
+      unknownTopProp: true,
+      deck: { title: 'Bad', slides: [{ layout: 'cover', title: 'Bad' }] }
+    }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.unknownTopProp is not allowed/);
+      return true;
+    }
+  );
+});
+
+test('flowchart decision branch labels preserve top/bottom polarity and checkDeckPreviewLayout catches swapped edge labels', async () => {
+  const slide = {
+    layout: 'flowchart',
+    kicker: '01 / 威胁与紧迫性',
+    title: '从一句注入到静默越权，只差一个并不存在的确认点',
+    direction: 'LR',
+    nodes: [
+      { id: 'n1', kind: 'start', label: '注入诱导' },
+      { id: 'n2', kind: 'process', label: '意图劫持' },
+      { id: 'n3', kind: 'process', label: '越权取数' },
+      { id: 'n4', kind: 'process', label: '跨域调度' },
+      { id: 'd1', kind: 'decision', label: '人类确认?' },
+      { id: 'n5', kind: 'process', label: '高危执行' },
+      { id: 'n7', kind: 'end', label: '风险阻断' },
+      { id: 'n6', kind: 'end', label: '静默完成' }
+    ],
+    edges: [
+      { from: 'n1', to: 'n2', label: '网页与语音' },
+      { from: 'n2', to: 'n3' },
+      { from: 'n3', to: 'n4', label: '携带令牌' },
+      { from: 'n4', to: 'd1' },
+      { from: 'd1', to: 'n5', condition: 'no', label: '未拦截' },
+      { from: 'n5', to: 'n6' },
+      { from: 'd1', to: 'n7', condition: 'yes', label: '强确认' }
+    ],
+    takeaway: '每一跳的缺失点都能在现网架构里定位，需要新增三个策略点'
+  };
+
+  const layout = computeFlowchartLayout(slide, 1.35, 5.15);
+  const diamond = layout.placedNodes.find((n) => n.id === 'd1');
+  const topBranch = layout.routedEdges.find((e) => e.from === 'd1' && e.to === 'n5');
+  const bottomBranch = layout.routedEdges.find((e) => e.from === 'd1' && e.to === 'n7');
+  assert.ok(diamond && topBranch && bottomBranch);
+  // Top red branch ("未拦截") MUST stay above the diamond midline; bottom green branch ("强确认") MUST stay below
+  assert.ok(topBranch.labelPos.y < diamond.cy, `expected topBranch label above diamond.cy (${topBranch.labelPos.y} < ${diamond.cy})`);
+  assert.ok(bottomBranch.labelPos.y > diamond.cy, `expected bottomBranch label below diamond.cy (${bottomBranch.labelPos.y} > ${diamond.cy})`);
+
+  // Full HTML preview check must pass with zero overlaps and zero edgeLabelIssues
+  const deck = normalizeDeckSpec({ title: 'Flowchart Polarity Regression', theme: 'huawei-exec', slides: [slide] });
+  const html = renderDeckPreviewHtml(deck);
+  const check = await checkDeckPreviewLayout(html);
+  if (check.status !== 'UNAVAILABLE') {
+    assert.equal(check.status, 'PASS', JSON.stringify(check));
+    assert.deepEqual(check.edgeLabelIssues, []);
+
+    // Synthetic swapped edge-label pill (edge 4 label sitting directly on edge 6) MUST be caught as SWAPPED_ONTO_OTHER_EDGE
+    const swappedHtml = html.replace(
+      /(<rect data-svg-box="edge-label"[^>]*\by=")[^"]+("[^>]*data-edge-index="4")/,
+      `$1${Math.round(bottomBranch.labelPos.y * (720 / 7.5) - 10.5)}$2`
+    );
+    assert.notEqual(swappedHtml, html, 'expected regex to mutate edge 4 label y coordinate');
+    const swappedCheck = await checkDeckPreviewLayout(swappedHtml);
+    assert.equal(swappedCheck.status, 'ISSUES_FOUND', JSON.stringify(swappedCheck));
+    assert.ok(
+      swappedCheck.edgeLabelIssues.some((issue) => issue.edgeIndex === 4 && issue.kind === 'SWAPPED_ONTO_OTHER_EDGE'),
+      JSON.stringify(swappedCheck.edgeLabelIssues)
+    );
+  }
+});
+
+test('presentation.patch applies incremental ops and updates .pptx + preview HTML in place without full deck resend', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-patch-'));
+  try {
+    // 1. Pure op unit checks
+    const patchedSpec = applyPresentationPatchOps({
+      title: '初始标题',
+      theme: 'huawei-exec',
+      slides: [
+        { layout: 'cover', title: '封面' },
+        { layout: 'bullets', title: '旧结论', bullets: ['条目一'], takeaway: '多余底栏' },
+        { layout: 'summary', title: '总结', takeaways: ['点一', '点二'] }
+      ]
+    }, [
+      { op: 'update_meta', set: { title: '更新后标题', footer: '内部规划稿' } },
+      { op: 'update_slide', slideIndex: 2, set: { title: '新结论' }, unset: ['takeaway'] },
+      { op: 'insert_slide', slideIndex: 3, slide: { layout: 'bullets', title: '插入页', bullets: ['补齐事实'] } },
+      { op: 'move_slide', fromIndex: 4, toIndex: 3 },
+      { op: 'remove_slide', slideIndex: 4 }
+    ]);
+    assert.equal(patchedSpec.title, '更新后标题');
+    assert.equal(patchedSpec.footer, '内部规划稿');
+    assert.equal(patchedSpec.slides.length, 3);
+    assert.equal(patchedSpec.slides[1].title, '新结论');
+    assert.equal(patchedSpec.slides[1].takeaway, undefined);
+    assert.equal(patchedSpec.slides[2].title, '总结');
+
+    // 2. Governed build -> patch roundtrip through ToolRegistry
+    const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root });
+    const registry = createToolRegistry({ allowSideEffects: true });
+    registerPresentationTools(registry, {
+      monitor,
+      leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+    });
+
+    const built = await registry.invoke('presentation.build', {
+      path: 'sp-plan.pptx',
+      previewHtmlPath: 'sp-plan-preview.html',
+      checkLayout: false,
+      deck: {
+        title: '2027 规划初稿',
+        theme: 'huawei-exec',
+        slides: [
+          { layout: 'cover', title: '2027 规划初稿', subtitle: '初版副标题' },
+          { layout: 'bullets', title: '第一页正文', bullets: ['**身份**：NHI 台账'], takeaway: '待删除底栏' }
+        ]
+      }
+    });
+    assert.equal(built.ok, true);
+    assert.equal(built.slideCount, 2);
+
+    const patched = await registry.invoke('presentation.patch', {
+      path: built.path,
+      checkLayout: false,
+      ops: [
+        { op: 'update_slide', slideIndex: 2, set: { title: '第一页正文（已精修）', notes: '汇报备注：建议口径待 Q1 校准' }, unset: ['takeaway'] },
+        { op: 'insert_slide', slideIndex: 3, slide: { layout: 'summary', title: '决策请求', takeaways: ['拍板红线', '拍板预算'] } }
+      ]
+    });
+    assert.equal(patched.ok, true);
+    assert.equal(patched.action, 'patch_presentation');
+    assert.equal(patched.path, built.path);
+    assert.equal(patched.versioned, undefined);
+    assert.equal(patched.slideCount, 3);
+    assert.notEqual(patched.contentDigest, built.contentDigest);
+    assert.equal(patched.previewHtmlPath, built.previewHtmlPath);
+
+    const html = await readFile(join(root, 'sp-plan-preview.html'), 'utf8');
+    assert.match(html, /第一页正文（已精修）/);
+    assert.match(html, /决策请求/);
+    assert.doesNotMatch(html, /待删除底栏/);
+
+    // 3. Patching an unbuilt path fails clearly
+    await assert.rejects(
+      registry.invoke('presentation.patch', {
+        path: 'never-built.pptx',
+        checkLayout: false,
+        ops: [{ op: 'update_meta', set: { title: 'x' } }]
+      }),
+      (error) => {
+        assert.match(error.message, /built earlier in this run/);
+        return true;
+      }
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

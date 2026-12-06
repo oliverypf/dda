@@ -75,3 +75,50 @@ test('web.fetch falls back to headless browser rendering on empty SPA HTML', asy
   assert.equal(result.title, 'OpenCode Go Pricing');
   assert.match(result.text, /1000 requests/);
 });
+
+test('web.fetch browserFallback runs inside the network lease so onLeaseConsumed sees ok=true and caches the rendered page', async () => {
+  const registry = createToolRegistry({ allowSideEffects: true });
+  const consumedOutcomes = [];
+  let fallbackCalls = 0;
+  let httpCalls = 0;
+  registerExecutorTools(registry, noopExecutor, {
+    webLookupCache: new Map(),
+    leaseProvider: async () => ({ id: 'lease-spa-1' }),
+    onLeaseConsumed: async ({ result }) => {
+      consumedOutcomes.push(result?.ok);
+    },
+    networkAdapter: {
+      request: async () => {
+        httpCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          body: '<html><head><title>文档中心</title></head><body><app-root></app-root></body></html>'
+        };
+      }
+    },
+    browserFallback: async ({ url }) => {
+      fallbackCalls += 1;
+      return {
+        ok: true,
+        status: 200,
+        url,
+        title: '小艺开放平台简介 - 华为HarmonyOS开发者',
+        text: '小艺开放平台支持端侧 A2A 与云侧 A2A 模式智能体开发，提供统一意图框架与安全治理能力。'
+      };
+    }
+  });
+  const first = await registry.invoke(WEB_FETCH, { url: 'https://developer.huawei.com/consumer/cn/doc/doccenter-celia/platform-concepts-0000002625401382' });
+  assert.equal(first.ok, true);
+  assert.match(first.title, /小艺开放平台/);
+  assert.match(first.text, /A2A/);
+  assert.equal(httpCalls, 1);
+  assert.equal(fallbackCalls, 1);
+  assert.deepEqual(consumedOutcomes, [true]);
+
+  const second = await registry.invoke(WEB_FETCH, { url: 'https://developer.huawei.com/consumer/cn/doc/doccenter-celia/platform-concepts-0000002625401382' });
+  assert.equal(second.ok, true);
+  assert.equal(httpCalls, 1);
+  assert.equal(fallbackCalls, 1);
+  assert.deepEqual(consumedOutcomes, [true, true]);
+});

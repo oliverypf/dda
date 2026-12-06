@@ -1727,7 +1727,7 @@ export async function runTask() {
               && JSON.stringify(Array.isArray(call.requestSummary?.args) ? call.requestSummary.args : []) === JSON.stringify(projectBuildCommand.args)
               && String(call.requestSummary?.cwd ?? '.').replaceAll('\\', '/') === String(projectBuildCommand.cwd ?? '.').replaceAll('\\', '/')
             );
-            const writeCheck = consultJev && ['file.write', 'file.patch', 'presentation.build', 'drama.build'].includes(call.name)
+            const writeCheck = consultJev && ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build'].includes(call.name)
               ? await workspaceWriteDecisionEvidence({
                 name: call.name,
                 path: call.requestSummary?.path,
@@ -2145,7 +2145,7 @@ export async function runTask() {
               evidence: Array.isArray(buildTestFailure.evidence) ? buildTestFailure.evidence.slice(0, 8) : []
             },
             previousPatches: (result.actions ?? [])
-              .filter(action => ['file.patch', 'file.write', 'presentation.build', 'drama.build'].includes(action.name))
+              .filter(action => ['file.patch', 'file.write', 'presentation.build', 'presentation.patch', 'drama.build'].includes(action.name))
               .slice(-8)
               .map(action => ({
                 name: action.name,

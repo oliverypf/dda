@@ -35,6 +35,7 @@ describe('desktopBridge', () => {
     mockedIsTauri.mockReturnValue(false);
 
     expect(desktopBridge.isNative()).toBe(false);
+    expect(await desktopBridge.hostNowMs()).toBeUndefined();
     expect(await desktopBridge.runtimeSnapshot()).toBeUndefined();
     expect(await desktopBridge.listWorkspace('')).toHaveLength(4);
     expect(await desktopBridge.accessMode()).toEqual({ mode: 'REQUIRE_APPROVAL', scope: 'USER_FILESYSTEM' });
@@ -146,5 +147,14 @@ describe('desktopBridge', () => {
         primaryDirtyCount: 3
       }
     ]);
+  });
+
+  it('reads authoritative host wall clock timestamps when running in Tauri', async () => {
+    mockedInvoke.mockResolvedValueOnce(1796531391508);
+    expect(await desktopBridge.hostNowMs()).toBe(1796531391508);
+    expect(mockedInvoke).toHaveBeenLastCalledWith('host_now_ms');
+
+    mockedInvoke.mockResolvedValueOnce(0);
+    expect(await desktopBridge.hostNowMs()).toBeUndefined();
   });
 });

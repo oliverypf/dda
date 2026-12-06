@@ -1821,3 +1821,167 @@ test('task-runner normalizes workspace.grep pattern and shell.execute maxInput w
   assert.match(seenToolResults[3].message, /input\.env is not allowed/);
   assert.match(seenToolResults[3].message, /allowed=\[command, args, cwd, input, timeoutMs, maxOutputBytes, maxOutputChars\]/);
 });
+
+test('task-runner includes nested schema allowed keys on deep TOOL_INVALID_INPUT errors', async (t) => {
+  const registry = createReadonlyToolRegistry({
+    async list(path) { return { path, entries: [] }; },
+    async read() { return { path: 'x', content: '', truncated: false, digest: 'sha256:0' }; },
+    async grep() { return { path: '', query: '', matches: [] }; }
+  }, { allowSideEffects: true });
+  registry.register({
+    name: 'presentation.build',
+    description: 'Fixture presentation builder with nested slide schema',
+    inputSchema: {
+      type: 'object',
+      required: ['path', 'deck'],
+      additionalProperties: false,
+      properties: {
+        path: { type: 'string' },
+        deck: {
+          type: 'object',
+          required: ['title', 'slides'],
+          additionalProperties: false,
+          properties: {
+            title: { type: 'string' },
+            slides: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['title'],
+                additionalProperties: false,
+                properties: {
+                  layout: { type: 'string' },
+                  title: { type: 'string' },
+                  subtitle: { type: 'string' }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    handler: async () => ({ ok: true })
+  });
+
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+  let turn = 0;
+  const seenToolResults = [];
+  await root.plugin(cordisPlugin((ctx) => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages }) {
+      turn += 1;
+      const toolResultMsgs = messages.filter((msg) => msg?.source?.kind === 'tool');
+      if (toolResultMsgs.length > seenToolResults.length) {
+        for (const msg of toolResultMsgs.slice(seenToolResults.length)) {
+          seenToolResults.push(JSON.parse(msg.content[0].content[0].text));
+        }
+      }
+      if (turn === 1) {
+        yield {
+          type: 'tool-call',
+          id: 'nested-bad-slide-prop',
+          name: 'presentation.build',
+          arguments: JSON.stringify({
+            path: 'out/demo.pptx',
+            deck: {
+              title: 'Demo',
+              slides: [{ layout: 'cover', title: 'Demo', unknownCoverProp: 'oops' }]
+            }
+          })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', text: 'Handled nested schema error.' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'nested-schema-hint-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const result = await root.taskRunner.run({
+    prompt: 'Build demo presentation.',
+    workspace,
+    maxToolRounds: 4
+  });
+  assert.equal(result.text, 'Handled nested schema error.');
+  assert.equal(seenToolResults.length, 1);
+  assert.equal(seenToolResults[0].errorCode, 'TOOL_INVALID_INPUT');
+  assert.equal(seenToolResults[0].nextAction, 'FIX_ARGS');
+  assert.match(seenToolResults[0].message, /input\.deck\.slides\[0\]\.unknownCoverProp is not allowed/);
+  assert.match(seenToolResults[0].message, /At input\.deck\.slides\[0\]: required=\[title\], allowed=\[layout, title, subtitle\]\./);
+});
+
+test('deliverable task does not latch stale WEB_PAGE_EMPTY lookupFollowup after writing the deliverable', async (t) => {
+  const monitor = new RuntimeSafetyMonitor({
+    mode: 'CONTROLLED',
+    workspaceRoot: process.cwd(),
+    networkTargets: [{ host: 'spa.example.com' }]
+  });
+  const registry = new ToolRegistry({ allowSideEffects: true });
+  const stubExecutor = {
+    shell: async () => ({ ok: true }),
+    writeFile: async ({ path }) => ({ ok: true, action: 'write_file', path, bytesWritten: 28, contentDigest: `sha256:${'c'.repeat(64)}` }),
+    test: async () => ({ ok: true })
+  };
+  registerExecutorTools(registry, stubExecutor, {
+    webLookupCache: new Map(),
+    networkAdapter: new RestrictedNetworkAdapter({
+      monitor,
+      lookup: async () => [{ address: '93.184.216.34' }],
+      fetch: async () => new Response('<html><body><div id="app">Loading...</div></body></html>')
+    }),
+    leaseProvider: createExplicitLeaseProvider({
+      monitor,
+      capabilities: ['network.request', 'file.write'],
+      networkTargets: [{ host: 'spa.example.com' }],
+      requestApproval: async () => true
+    })
+  });
+
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+  let turns = 0;
+  await root.plugin(cordisPlugin((ctx) => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages }) {
+      turns += 1;
+      const serialized = JSON.stringify(messages);
+      assert.doesNotMatch(serialized, /HOST_LOOKUP_FOLLOWUP/);
+      if (turns === 1) {
+        yield {
+          type: 'tool-call',
+          id: 'fetch-empty',
+          name: 'web.fetch',
+          arguments: JSON.stringify({ url: 'https://spa.example.com/doc' })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else if (turns === 2) {
+        yield {
+          type: 'tool-call',
+          id: 'write-plan',
+          name: 'file.write',
+          arguments: JSON.stringify({ path: 'plan.md', content: '# Agent Security Plan 2027\n', expectedDigest: null })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', text: 'Deliverable plan.md created.' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'deliverable-empty-fetch-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const result = await root.taskRunner.run({
+    prompt: 'Write plan.md for agent security.',
+    workspace,
+    taskClass: 'deliverable',
+    maxToolRounds: 6
+  });
+  assert.equal(turns, 3);
+  assert.equal(result.text, 'Deliverable plan.md created.');
+});

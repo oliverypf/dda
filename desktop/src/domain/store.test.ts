@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   appendTimelineItem,
   beginRun,
+  reconcileRunStartTimestamp,
   cancelPendingApprovals,
   expireRequestedApprovals,
   completeStreamingAgent,
@@ -457,5 +458,32 @@ describe('HarnessReadModel store', () => {
       integrated: true
     });
     expect(completed.projectionVersion).toBeGreaterThan(started.projectionVersion);
+  });
+
+  it('stamps beginRun with the supplied host timestamp and reconciles skewed user turns on run.started', () => {
+    const staleMs = Date.parse('2026-12-06T00:26:38.000Z'); // 08:26+08:00
+    const runtimeMs = Date.parse('2026-12-06T04:29:51.000Z'); // 12:29+08:00
+    const priorTurnMs = Date.parse('2026-12-05T10:06:42.000Z');
+
+    const withPriorTurn = appendTimelineItem(createInitialReadModel(), {
+      kind: 'USER',
+      title: '你',
+      body: '上一轮任务',
+      status: 'COMPLETE',
+      createdAtMs: priorTurnMs
+    });
+
+    const launched = beginRun(withPriorTurn, '编译exe', undefined, undefined, staleMs);
+    expect(launched.activeRun?.startedAtMs).toBe(staleMs);
+    expect(launched.timeline.at(-1)).toMatchObject({ kind: 'USER', body: '编译exe', createdAtMs: staleMs });
+
+    // Small drift within threshold is left untouched.
+    expect(reconcileRunStartTimestamp(launched, staleMs + 3_000)).toBe(launched);
+
+    // Large post-sleep skew aligns both activeRun.startedAtMs and the launch USER item without altering earlier turns.
+    const reconciled = reconcileRunStartTimestamp(launched, runtimeMs);
+    expect(reconciled.activeRun?.startedAtMs).toBe(runtimeMs);
+    expect(reconciled.timeline.at(-1)).toMatchObject({ kind: 'USER', body: '编译exe', createdAtMs: runtimeMs });
+    expect(reconciled.timeline.find((item) => item.body === '上一轮任务')?.createdAtMs).toBe(priorTurnMs);
   });
 });

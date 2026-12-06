@@ -283,4 +283,12 @@ describe('TaskSessionController', () => {
     expect(nextClientSessionId()).not.toBe(nextClientSessionId());
     expect(nextClientSessionId(0)).toMatch(/^ui-/u);
   });
+
+  it('uses an injected host clock for session createdAtMs and generated clientSessionId', () => {
+    const hostNowMs = Date.parse('2026-12-06T04:29:43.000Z');
+    const controller = new TaskSessionController({ workspacePath: 'C:/a', now: () => hostNowMs });
+    const session = controller.selected()!;
+    expect(session.createdAtMs).toBe(hostNowMs);
+    expect(session.clientSessionId.startsWith(`ui-${hostNowMs.toString(36)}-`)).toBe(true);
+  });
 });

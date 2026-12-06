@@ -175,8 +175,10 @@ export class TaskSessionController {
   readonly sessions = new Map<string, TaskSession>();
   selectedId: string;
   readonly #runIdToSession = new Map<string, string>();
+  readonly #now: () => number;
 
-  constructor(initial?: { workspacePath?: string; model?: HarnessReadModel }) {
+  constructor(initial?: { workspacePath?: string; model?: HarnessReadModel; now?: () => number }) {
+    this.#now = initial?.now ?? (() => Date.now());
     const session = this.create({
       workspacePath: initial?.workspacePath ?? '',
       model: initial?.model
@@ -195,11 +197,12 @@ export class TaskSessionController {
     composerModelId?: string;
     model?: HarnessReadModel;
   }): TaskSession {
-    const clientSessionId = options.clientSessionId?.trim() || nextClientSessionId();
+    const createdAtMs = options.createdAtMs ?? this.#now();
+    const clientSessionId = options.clientSessionId?.trim() || nextClientSessionId(createdAtMs);
     const session: TaskSession = {
       clientSessionId,
       workspacePath: options.workspacePath,
-      createdAtMs: options.createdAtMs ?? Date.now(),
+      createdAtMs,
       promptDraft: options.promptDraft ?? '',
       imageAttachments: options.imageAttachments ? options.imageAttachments.slice() : [],
       threadId: options.threadId,

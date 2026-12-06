@@ -42,6 +42,41 @@ describe('HarnessReadModel v1 contract', () => {
     expect(validate(fixture), JSON.stringify(validate.errors, null, 2)).toBe(true);
   });
 
+  it('accepts optional councils projection in its strict shape', () => {
+    const validate = new Ajv2020({ allErrors: true }).compile(schema);
+    const council = {
+      councilId: 'council-1-abc',
+      runId: 'run-1',
+      topic: '评审系统架构',
+      preset: 'architecture',
+      presetLabel: '架构评审专家团',
+      state: 'COMPLETED',
+      phase: 'COMPLETED',
+      roundsPlanned: 2,
+      roundsCompleted: 2,
+      outcome: 'RECOMMEND_WITH_CAVEATS',
+      confidence: 'HIGH',
+      verdictPreview: '采用受控分层架构',
+      expertCount: 3,
+      succeededCount: 3,
+      failedCount: 0,
+      distinctModels: ['model-a', 'model-b'],
+      isMultiModel: true,
+      consensusCount: 2,
+      disagreementCount: 1,
+      totalTokens: 1200,
+      durationMs: 4200,
+      experts: [
+        { id: 'architect', name: '系统架构师', role: 'System Architect', model: 'model-a', status: 'SUCCEEDED', roundsParticipated: 2, totalTokens: 400 }
+      ],
+      startedAtMs: 1000,
+      updatedAtMs: 5200
+    };
+    expect(validate({ ...fixture, councils: [council] }), JSON.stringify(validate.errors)).toBe(true);
+    expect(validate({ ...fixture, councils: [{ ...council, outcome: 'INVALID_OUTCOME' }] })).toBe(false);
+    expect(validate({ ...fixture, councils: [{ ...council, unexpected: true }] })).toBe(false);
+  });
+
   it('accepts the optional plugin governance status only in its discriminated forms', () => {
     const validate = new Ajv2020({ allErrors: true }).compile(schema);
     expect(validate(fixture)).toBe(true);

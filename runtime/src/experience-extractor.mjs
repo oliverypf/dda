@@ -30,11 +30,14 @@ const formatCommandLine = (command, args = []) => {
   return clean([base, ...parts].join(' '), 320);
 };
 
+const SCRATCH_BROWSER_ARTIFACT_RE = /(?:^|[\\/\s"'])(?:bsk-open-url\.[a-z]+|bsk-[a-z0-9_-]*-cmds\.json|bsk-cmds\.json|bsk-out-[a-z0-9_.-]+)(?:$|[\\/\s"'])/iu;
+
 const isReusableCommand = (cmdLine) => {
   if (!cmdLine || cmdLine.length < 3) return false;
   if (SECRET_TEXT.test(cmdLine) || FIXTURE_PATH_RE.test(cmdLine)) return false;
   if (TRIVIAL_SHELL_RE.test(cmdLine) || INLINE_INTERPRETER_RE.test(cmdLine)) return false;
   if (/\.codex-tmp/i.test(cmdLine)) return false;
+  if (SCRATCH_BROWSER_ARTIFACT_RE.test(cmdLine)) return false;
   return true;
 };
 
@@ -72,6 +75,7 @@ const isScratchFile = (filePath) => {
   const normalized = clean(filePath, 200).replaceAll('\\', '/');
   if (!normalized || FIXTURE_PATH_RE.test(normalized)) return true;
   if (NON_PROJECT_WRITING_FILE_RE.test(normalized)) return true;
+  if (SCRATCH_BROWSER_ARTIFACT_RE.test(normalized)) return true;
   return /(?:^|\/)(?:\.codex-tmp|node_modules|target|dist|\.git)(?:\/|$)|\.tmp\./iu.test(normalized);
 };
 

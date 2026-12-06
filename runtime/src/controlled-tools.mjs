@@ -376,10 +376,39 @@ const isSecretPath = (path) => {
   return SECRET_PATH_EXTENSION.test(basename) || /(^|[._-])secret/i.test(basename);
 };
 
+const stripExtendedWindowsPrefix = (value) => {
+  if (typeof value !== 'string') return '';
+  if (/^\\\\\?\\UNC\\/iu.test(value)) return `\\\\${value.slice(8)}`;
+  if (/^\\\\\?\\[A-Za-z]:/u.test(value)) return value.slice(4);
+  if (/^\/\/\?\/[A-Za-z]:/u.test(value)) return value.slice(4);
+  return value;
+};
+
+const normalizeRiskPath = (value) => {
+  const stripped = stripExtendedWindowsPrefix(typeof value === 'string' ? value.trim() : '');
+  return stripped ? resolvePath(stripped) : '';
+};
+
+const comparableRiskPath = (resolved) => {
+  if (!resolved) return '';
+  return (process.platform === 'win32' || /^[A-Za-z]:[\\/]/u.test(resolved))
+    ? resolved.replace(/\//gu, '\\').toLowerCase()
+    : resolved;
+};
+
+const resolveAgainstRoot = (root, candidate) => {
+  const cleanCandidate = stripExtendedWindowsPrefix(typeof candidate === 'string' ? candidate.trim() : '');
+  if (!cleanCandidate) return root;
+  return isAbsolute(cleanCandidate) ? resolvePath(cleanCandidate) : resolvePath(root, cleanCandidate);
+};
+
 const pathEscapesWorkspace = (path, workspaceRoot) => {
-  if (!workspaceRoot) return isAbsolute(path) || String(path).split(/[\\/]+/).includes('..');
-  const resolved = resolvePath(workspaceRoot, path);
-  const rel = relativePath(workspaceRoot, resolved);
+  const cleanPath = stripExtendedWindowsPrefix(String(path ?? ''));
+  if (!workspaceRoot) return isAbsolute(cleanPath) || cleanPath.split(/[\\/]+/).includes('..');
+  const root = normalizeRiskPath(workspaceRoot);
+  if (!root) return isAbsolute(cleanPath) || cleanPath.split(/[\\/]+/).includes('..');
+  const resolved = resolveAgainstRoot(root, cleanPath);
+  const rel = relativePath(comparableRiskPath(root), comparableRiskPath(resolved));
   return rel === '..' || rel.startsWith(`..${pathSep}`) || rel.startsWith('../') || isAbsolute(rel);
 };
 
@@ -405,17 +434,18 @@ const stripQuotePair = (value) => {
 // list comes pre-filtered so POSIX paths like /etc/x are not lost as flags.
 const deletionTargetDangerous = (operands, cwd, workspaceRoot) => {
   if (!operands.length) return true;
-  const root = workspaceRoot ? resolvePath(workspaceRoot) : undefined;
+  const root = workspaceRoot ? normalizeRiskPath(workspaceRoot) : undefined;
   if (!root) return true;
-  const cwdText = typeof cwd === 'string' ? cwd : '';
-  const base = cwdText ? (isAbsolute(cwdText) ? resolvePath(cwdText) : resolvePath(root, cwdText)) : root;
+  const base = resolveAgainstRoot(root, cwd);
+  const comparableRoot = comparableRiskPath(root);
   for (const operand of operands) {
     const value = stripQuotePair(operand.trim());
     if (!value) return true;
     if (/[*?]|%[^%]+%|\$\(|^\$|\$\{/.test(value)) return true;
-    const resolved = resolvePath(base, value);
-    const rel = relativePath(root, resolved);
-    if (resolved === root || rel === '..' || rel.startsWith(`..${pathSep}`) || isAbsolute(rel)) return true;
+    const resolved = resolveAgainstRoot(base, value);
+    const comparableResolved = comparableRiskPath(resolved);
+    const rel = relativePath(comparableRoot, comparableResolved);
+    if (comparableResolved === comparableRoot || rel === '..' || rel.startsWith(`..${pathSep}`) || rel.startsWith('../') || isAbsolute(rel)) return true;
   }
   return false;
 };
@@ -428,9 +458,10 @@ const hasRecursiveForceRemove = (line) => /\brm\b/.test(line)
 // A `.git` directory or worktree file at the workspace root. Parent repositories
 // do not count: the grant is the working tree the user opened, not an ancestor.
 const workspaceOwnsGit = (workspaceRoot) => {
-  if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim()) return false;
+  const root = normalizeRiskPath(workspaceRoot);
+  if (!root) return false;
   try {
-    const git = statSync(resolvePath(workspaceRoot, '.git'));
+    const git = statSync(resolvePath(root, '.git'));
     return git.isDirectory() || git.isFile();
   } catch {
     return false;
@@ -438,19 +469,19 @@ const workspaceOwnsGit = (workspaceRoot) => {
 };
 
 const pathInsideWorkspace = (target, workspaceRoot) => {
-  if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim()) return false;
-  const root = resolvePath(workspaceRoot);
-  const rel = relativePath(root, target);
+  const root = normalizeRiskPath(workspaceRoot);
+  const resolvedTarget = normalizeRiskPath(target);
+  if (!root || !resolvedTarget) return false;
+  const rel = relativePath(comparableRiskPath(root), comparableRiskPath(resolvedTarget));
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${pathSep}`) && !rel.startsWith('../') && !isAbsolute(rel));
 };
 
 // Omitted cwd is the workspace root. An absolute or `..` cwd that leaves the
 // workspace does not inherit the git-workspace inline exemption.
 const cwdInsideWorkspace = (cwd, workspaceRoot) => {
-  if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim()) return false;
-  const root = resolvePath(workspaceRoot);
-  const cwdText = typeof cwd === 'string' ? cwd.trim() : '';
-  const base = cwdText ? (isAbsolute(cwdText) ? resolvePath(cwdText) : resolvePath(root, cwdText)) : root;
+  const root = normalizeRiskPath(workspaceRoot);
+  if (!root) return false;
+  const base = resolveAgainstRoot(root, cwd);
   return pathInsideWorkspace(base, root);
 };
 
@@ -510,9 +541,9 @@ const parseGitConfigPushInfo = (configText, branchName) => {
 };
 
 const resolveGitDirInWorkspace = (workspaceRoot, effectiveCwd) => {
-  if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim() || !effectiveCwd) return undefined;
-  const root = resolvePath(workspaceRoot);
-  let current = resolvePath(effectiveCwd);
+  const root = normalizeRiskPath(workspaceRoot);
+  let current = normalizeRiskPath(effectiveCwd);
+  if (!root || !current) return undefined;
   if (!pathInsideWorkspace(current, root)) return undefined;
   while (pathInsideWorkspace(current, root)) {
     const dotGit = resolvePath(current, '.git');
@@ -570,11 +601,8 @@ const resolveGitHeadInfo = (workspaceRoot, effectiveCwd) => {
 // (main/master), raw URLs, shell wrappers, or unresolved targets stay dangerous.
 const isDangerousGitPush = ({ base, args, lower, cwd, workspaceRoot, fullAccess }) => {
   if (base !== 'git') return /\bgit\s+push\b/.test(lower);
-  const root = typeof workspaceRoot === 'string' && workspaceRoot.trim() ? resolvePath(workspaceRoot) : undefined;
-  const cwdText = typeof cwd === 'string' ? cwd.trim() : '';
-  let effectiveCwd = root
-    ? (cwdText ? (isAbsolute(cwdText) ? resolvePath(cwdText) : resolvePath(root, cwdText)) : root)
-    : undefined;
+  const root = normalizeRiskPath(workspaceRoot) || undefined;
+  let effectiveCwd = root ? resolveAgainstRoot(root, cwd) : undefined;
   let unsafeGlobalFlag = !root || !effectiveCwd || !pathInsideWorkspace(effectiveCwd, root);
   let idx = 0;
   while (idx < args.length) {
@@ -595,7 +623,7 @@ const isDangerousGitPush = ({ base, args, lower, cwd, workspaceRoot, fullAccess 
       if (!dirVal || !effectiveCwd || !root) {
         unsafeGlobalFlag = true;
       } else {
-        effectiveCwd = isAbsolute(dirVal) ? resolvePath(dirVal) : resolvePath(effectiveCwd, dirVal);
+        effectiveCwd = resolveAgainstRoot(effectiveCwd, dirVal);
         if (!pathInsideWorkspace(effectiveCwd, root)) unsafeGlobalFlag = true;
       }
       idx += inlineDir ? 1 : 2;
@@ -867,9 +895,12 @@ export const createExplicitLeaseProvider = ({ monitor, capabilities = [], comman
       && gate?.mandatoryApproval !== true && typeof requestApproval === 'function';
     const askForOutsideCommand = outside && !jevAllowedOutside && !fullAccessAllowedOutside
       && typeof requestApproval === 'function';
-    const requireApproval = assessment.dangerous || askForOutsideCommand || gate?.mandatoryApproval === true
+    const connectorSideEffect = capability === CAPABILITIES.NETWORK
+      && typeof request?.connectorId === 'string'
+      && request.connectorId.trim().length > 0;
+    const requireApproval = assessment.dangerous || askForOutsideCommand || connectorSideEffect || gate?.mandatoryApproval === true
       || (!fullAccess && gate?.requireApproval === true);
-    const mandatoryApproval = gate?.mandatoryApproval === true || askForOutsideCommand;
+    const mandatoryApproval = gate?.mandatoryApproval === true || askForOutsideCommand || connectorSideEffect;
     // Fail closed: a risky action may never receive a lease when there is no
     // approval mechanism at all to answer for it.
     if (requireApproval && typeof requestApproval !== 'function') return undefined;
@@ -878,14 +909,18 @@ export const createExplicitLeaseProvider = ({ monitor, capabilities = [], comman
       const approvalFailure = (failure) => {
         approvalErrorCode ??= normalizeApprovalErrorCode(failure);
       };
+      const basePolicyReasons = gate?.reasonCodes ?? (gate?.reasonCode ? [gate.reasonCode] : []);
+      const policyReasonCodes = connectorSideEffect && !basePolicyReasons.includes('CONNECTOR_SIDE_EFFECT_APPROVAL_REQUIRED')
+        ? [...basePolicyReasons, 'CONNECTOR_SIDE_EFFECT_APPROVAL_REQUIRED']
+        : basePolicyReasons;
       const approvalResult = await requestApproval({
         capability,
         request,
         context,
         requireApproval,
         mandatoryApproval,
-        allowRememberedCommand: gate?.mandatoryApproval !== true,
-        policyReasonCodes: gate?.reasonCodes ?? (gate?.reasonCode ? [gate.reasonCode] : []),
+        allowRememberedCommand: gate?.mandatoryApproval !== true && !connectorSideEffect,
+        policyReasonCodes,
         ...(jevAllowedOutside ? { jevAllowsOutsideCommand: true } : {}),
         risk: assessment.risk,
         dangerReasons: assessment.reasons,

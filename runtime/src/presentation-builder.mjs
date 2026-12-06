@@ -847,21 +847,30 @@ export function normalizeDeckSpec(rawDeck) {
         if (pairs.length < 2) fail(`${label}.pairs requires 2 to 6 comparison rows for comparison layout`);
         const leftHeading = cleanText(rawSlide.leftHeading ?? rawSlide.left?.heading ?? rawSlide.left?.title, 60) || '支持 / 收益';
         const rightHeading = cleanText(rawSlide.rightHeading ?? rawSlide.right?.heading ?? rawSlide.right?.title, 60) || '边界 / 代价';
+        const eraEvolutionRe = /(时代|范式|代际|阶段|演进|era|paradigm|generation)/iu;
         const legacySideRe = /(传统|现状|旧|痛点|问题|之前|原方案|触控|上一代|语音助手|单应用|静态|早期|legacy|before|as-is|old|current|touch)/iu;
         const targetSideRe = /(目标|新|治理|升级|之后|新方案|智能体|零信任|target|after|to-be|new|proposed|agent)/iu;
-        const autoFlipLegacyToTarget = legacySideRe.test(leftHeading) && targetSideRe.test(rightHeading) && !legacySideRe.test(rightHeading);
+        const autoNeutralEvolution = eraEvolutionRe.test(leftHeading) && eraEvolutionRe.test(rightHeading);
+        const autoFlipLegacyToTarget = !autoNeutralEvolution
+          && legacySideRe.test(leftHeading)
+          && targetSideRe.test(rightHeading)
+          && !legacySideRe.test(rightHeading);
         const explicitLeftTone = cleanText(rawSlide.leftTone ?? rawSlide.left?.tone, 32).toLowerCase();
         const explicitRightTone = cleanText(rawSlide.rightTone ?? rawSlide.right?.tone, 32).toLowerCase();
         const explicitLeftMark = rawSlide.leftMark ?? rawSlide.leftIcon;
         const explicitRightMark = rawSlide.rightMark ?? rawSlide.rightIcon;
+        const defaultLeftTone = autoNeutralEvolution ? 'neutral' : (autoFlipLegacyToTarget ? 'danger' : 'success');
+        const defaultRightTone = autoNeutralEvolution ? 'accent' : (autoFlipLegacyToTarget ? 'success' : 'danger');
+        const defaultLeftMark = autoNeutralEvolution ? '●' : (autoFlipLegacyToTarget ? 'x' : 'check');
+        const defaultRightMark = autoNeutralEvolution ? '▸' : (autoFlipLegacyToTarget ? 'check' : 'x');
         return {
           ...base,
           leftHeading,
           rightHeading,
-          leftTone: explicitLeftTone || (autoFlipLegacyToTarget ? 'danger' : 'success'),
-          rightTone: explicitRightTone || (autoFlipLegacyToTarget ? 'success' : 'danger'),
-          leftMark: iconGlyphOf(explicitLeftMark ?? (autoFlipLegacyToTarget ? 'x' : 'check'), autoFlipLegacyToTarget ? '✕' : '✓'),
-          rightMark: iconGlyphOf(explicitRightMark ?? (autoFlipLegacyToTarget ? 'check' : 'x'), autoFlipLegacyToTarget ? '✓' : '✕'),
+          leftTone: explicitLeftTone || defaultLeftTone,
+          rightTone: explicitRightTone || defaultRightTone,
+          leftMark: iconGlyphOf(explicitLeftMark ?? defaultLeftMark, autoNeutralEvolution ? '●' : (autoFlipLegacyToTarget ? '✕' : '✓')),
+          rightMark: iconGlyphOf(explicitRightMark ?? defaultRightMark, autoNeutralEvolution ? '▸' : (autoFlipLegacyToTarget ? '✓' : '✕')),
           pairs
         };
       }
@@ -1584,6 +1593,12 @@ export function auditDeckSpec(rawDeck) {
     if (visualUnits(slide.title) > (slide.layout === 'cover' ? 32 : titleLimit)) {
       addWarning(slide.index, 'TITLE_TOO_LONG', `Slide ${slide.index} title may wrap or feel dense (${slide.title.length} chars).`);
     }
+    if (slide.layout === 'cover' && deck.style.coverStyle === 'executive') {
+      const coverUnits = visualUnits(slide.title);
+      if (coverUnits > 18.7 && coverUnits <= 21.5) {
+        addWarning(slide.index, 'COVER_TITLE_ORPHAN_WRAP', `Slide ${slide.index} executive cover title (${coverUnits.toFixed(1)} visual units) risks wrapping 1-2 orphan chars onto line 2; tighten to <=16 CJK chars and place qualifiers in subtitle.`);
+      }
+    }
     const plainTextFields = [
       ['title', slide.title],
       ['subtitle', slide.subtitle],
@@ -1928,6 +1943,36 @@ export function auditDeckSpec(rawDeck) {
           flaggedLongMsg = true;
         }
       });
+      // Detect unclosed authorization/confirmation handoff: actor C asks B for approval, B confirms with A,
+      // then C reports execution/result without B ever handing execution/credentials back to C.
+      const SEQ_AUTH_REQ_RE = /(请求|申请|授权|确认|审批|校验|request|auth|confirm|approve)/iu;
+      const SEQ_EXEC_DONE_RE = /(执行|回写|完成|结果|提交|上报|审计|result|done|exec|commit|report|audit)/iu;
+      let flaggedUnclosedSeq = false;
+      for (let i = 0; i < slide.messages.length && !flaggedUnclosedSeq; i += 1) {
+        const req = slide.messages[i];
+        if (req.from === req.to || !SEQ_AUTH_REQ_RE.test(req.label)) continue;
+        let sawThirdPartyConfirm = false;
+        let returnedToRequester = false;
+        for (let k = i + 1; k < slide.messages.length; k += 1) {
+          const next = slide.messages[k];
+          if (next.to === req.from) {
+            returnedToRequester = true;
+            break;
+          }
+          if ((next.from === req.to || next.to === req.to) && next.from !== req.from && next.to !== req.from) {
+            sawThirdPartyConfirm = true;
+          }
+          if (sawThirdPartyConfirm && !returnedToRequester && next.from === req.from && next.to !== req.to && SEQ_EXEC_DONE_RE.test(next.label)) {
+            addWarning(
+              slide.index,
+              'SEQUENCE_UNCLOSED_HANDOFF',
+              `Slide ${slide.index} sequence jumps from #${k} to #${k + 1} ("${next.from} -> ${next.to}: ${next.label}") without returning execution/credentials from "${req.to}" back to "${req.from}" after confirmation; insert the missing return hop.`
+            );
+            flaggedUnclosedSeq = true;
+            break;
+          }
+        }
+      }
     } else if (slide.layout === 'sources') {
       const lines = sourceLinesOf(slide.sources);
       const spec = sourcesLayoutSpec(lines.length);
@@ -2023,6 +2068,45 @@ export function auditDeckSpec(rawDeck) {
       }
     }
   });
+
+  // Executive deck craft checks on full decks (>=10 slides): speaker notes + SP/BP Non-Goals & RACI
+  if (deck.slides.length >= 10) {
+    const deckFrontText = [
+      deck.title,
+      deck.subtitle,
+      ...deck.slides.filter((s) => s.layout === 'cover' || s.layout === 'agenda').map((s) => `${s.title} ${s.subtitle}`)
+    ].join(' ');
+    const isSpBpDeck = /(SP\/BP|年度规划|战略规划|安全规划|BP\s*路线|roadmap)/iu.test(deckFrontText);
+    const notesCount = deck.slides.filter((s) => typeof s.notes === 'string' && s.notes.trim().length > 0).length;
+    if (notesCount === 0 && (isSpBpDeck || deck.themeId === 'huawei-exec')) {
+      addWarning(0, 'MISSING_SPEAKER_NOTES', `All ${deck.slides.length} slides omit speaker notes; add concise talk tracks and Q1 calibration disclaimers in slide.notes (patchable via presentation.patch).`);
+    }
+    if (isSpBpDeck) {
+      const fullDeckText = deck.slides.map((s) => [
+        s.title, s.subtitle, s.callout, s.takeaway,
+        s.left?.heading, s.right?.heading,
+        ...(s.left?.bullets || []), ...(s.right?.bullets || []),
+        ...(s.bullets || []),
+        ...(s.cards || []).map((c) => `${c.title} ${c.body}`),
+        ...(s.items || []).map((i) => `${i.title || i.question || ''} ${i.detail || i.answer || ''}`)
+      ].filter(Boolean).join(' ')).join(' ');
+      if (!/(明确不做|不做清单|明确.*不做|non-?goals?|不做什么|战略取舍)/iu.test(fullDeckText)) {
+        addWarning(0, 'SP_BP_MISSING_NON_GOALS', 'SP/BP planning deck omits explicit Non-Goals ("明确不做"); add a tradeoffs/Non-Goals section so leadership can review scope boundaries.');
+      }
+      const quarterlyTable = deck.slides.find((s) => {
+        if (s.layout !== 'table' || !Array.isArray(s.columns)) return false;
+        const colsJoined = s.columns.join(' ');
+        return /\bQ1\b/i.test(colsJoined) && /\bQ2\b/i.test(colsJoined) && /\bQ3\b/i.test(colsJoined) && /\bQ4\b/i.test(colsJoined);
+      });
+      if (quarterlyTable && !/(主责|负责|牵头|协同|owner|lead|raci|团队|部门)/iu.test(quarterlyTable.columns.join(' '))) {
+        addWarning(
+          quarterlyTable.index,
+          'SP_BP_MISSING_RACI',
+          `Slide ${quarterlyTable.index} quarterly BP table lacks an owner/RACI column ("主责 / 协同"); add accountable lead & collaborator teams per workstream.`
+        );
+      }
+    }
+  }
 
   return {
     ok: warnings.filter((w) => w.code === 'ESTIMATED_OVERFLOW').length === 0,

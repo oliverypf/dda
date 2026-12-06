@@ -50,7 +50,9 @@ export const BOOLEAN_ARGS = new Set([
   '--auto-evolution-proposal',
   '--purge-expired',
   '--require-holdout',
-  '--requires-workspace-mutation'
+  '--requires-workspace-mutation',
+  '--overwrite',
+  '--disabled'
 ]);
 
 export const APPROVAL_TTL_MS = 900_000;

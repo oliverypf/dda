@@ -34,6 +34,16 @@ export function matchesWorkflowPrompt(prompt, terms) {
   });
 }
 
+export function matchesExplicitSkillMention(prompt, item) {
+  const text = String(prompt ?? '');
+  if (!text.trim() || item?.type !== 'skill') return false;
+  const ids = [item.id, item.ref].filter((value) => typeof value === 'string' && value.trim().length >= 2);
+  return ids.some((id) => {
+    const escaped = escapeRegex(id.trim());
+    return new RegExp(`(?<![a-z0-9_./:-])(?:\\$|\\/|skill:)${escaped}(?![a-z0-9_-])`, 'iu').test(text);
+  });
+}
+
 export function roleWorkflowRefs(binding = {}, role) {
   const refs = {};
   for (const [key, type] of Object.entries(WORKFLOW_TYPES)) {
@@ -98,10 +108,17 @@ export function resolveRoleWorkflows({ manifests = [], bindings = {}, prompt = '
     }
 
     if (!binding.skill) {
-      const matching = eligible
-        .filter((item) => item.type === 'skill' && !selectedRefs.has(item.ref) && matchesWorkflowPrompt(prompt, item.workflow.matches))
-        .sort((left, right) => left.ref.localeCompare(right.ref))
-        .slice(0, MAX_AUTO_SKILLS_PER_ROLE);
+      const explicitMentions = eligible
+        .filter((item) => item.type === 'skill' && !selectedRefs.has(item.ref) && matchesExplicitSkillMention(prompt, item))
+        .sort((left, right) => left.ref.localeCompare(right.ref));
+      const keywordMatches = eligible
+        .filter((item) => item.type === 'skill' && !selectedRefs.has(item.ref)
+          && !explicitMentions.some((picked) => picked.ref === item.ref)
+          && (matchesWorkflowPrompt(prompt, item.workflow.matches)
+            || (item.ref === 'skill-workflows:skill-authoring' && isSkillManagementPrompt(prompt))
+            || (item.ref === 'council-workflows:expert-council' && isCouncilManagementPrompt(prompt))))
+        .sort((left, right) => left.ref.localeCompare(right.ref));
+      const matching = [...explicitMentions, ...keywordMatches].slice(0, MAX_AUTO_SKILLS_PER_ROLE);
       for (const item of matching) {
         selected.push(item);
         selectedRefs.add(item.ref);
@@ -150,12 +167,12 @@ export const presentationWorkflow = Object.freeze({
     ],
     instructions: [
       'PowerPoint (.pptx) authoring workflow:',
-      '1. Target-scoped versioning & fresh authoring: Never overwrite or replace an existing .pptx file by default—presentation.build auto-versions existing paths (e.g. name-v2.pptx) unless overwrite=true. Do not scan the workspace for unrelated .pptx files or mention them in replies; only note version preservation on collision. Never silently re-run a hardcoded legacy build script; author fresh slides with presentation.build.',
-      '2. Default to Huawei corporate style: Use theme="huawei-exec" by default (70/20/8 VI restraint: white/cool-gray cover, white body, slate #2B303A headers, restrained Huawei Red #C7000B <=8% area, compact density, muted diagram tones); use "huawei-keynote" for dark keynotes. When matching a local reference file, call presentation.inspect_style({ path }) FIRST and pass referenceStylePath.',
-      '3. High-craft scannable slides (结论先行 + 导航 + 防空洞 + 去重 + 承诺兑现): Use Action Titles (14-26 CJK chars). On 10+ slide decks, include an agenda and chapter kickers ("01 / 架构机制") on ONE unified numbering scheme across agenda, sections, and kickers; never duplicate prefixes. Deliver on every cover/agenda promise (include a dedicated tradeoffs/limitations slide when promising "代价/边界/风险"); never recycle the same 4 points across slides. Keep bullets <=22 CJK chars ("**关键词**：精简事实"). Avoid empty voids: populate cards[] (body + 2-3 bullets), two-column (3-5 bullets/side), metrics[] (2-4 bullets), summary.highlight (body + 2-4 bullets), flow steps (action+output), sidebar.items[].detail, and diagram/chart right panels (3-4 insights + callout). Keep bottom banners <=60% of body slides, NEVER stack callout + takeaway (or table.summary + takeaway), use emphasis: true on 1 focal KPI/card without conflicting tone, and pass table.colWidths (<=7 rows).',
-      '4. Scope grounding — General vs. Repo-specific: First check whether the user asked about the active repo/product. ONLY for repo-specific decks should you call workspace.git_log and workspace.repo_overview (with lineCountPaths) in parallel, cross-check docs vs source, note drift, and verify derived code/client ratios. For general industry, domain, strategy, or executive-planning decks (that do not name the open repo), author from general domain best practices instead of auditing the open workspace or citing internal repo paths; if scope (general vs. this repo) is ambiguous, call user.clarify once promptly before scanning.',
-      '5. Meaningful charts & engineering diagrams (绝不凑无用柱状图): Include >=2 visual slides in 5+ slide decks (architecture, flowchart, sequence, custom <svg>, or chart). Use layout="chart" ONLY for real comparisons/trends/distributions—NEVER plot raw directory/file/module counts (extreme >6x skew flattens bars; use architecture, SVG, or table instead). Draw every branch promised by the title; keep flowchart labels <=6 CJK chars, sequence labels <=22 weighted units, direction="LR" for >4 ranks, and adjacent-layer architecture edges; keep custom <svg> in corporate palette with viewBox="0 0 740 480" (right panel) or "0 0 1140 480" (full width), text >=13px, no duplicate outer box.',
-      '6. Compile, patch in-place & stop cleanly: Call presentation.build({ path, referenceStylePath?, deck, previewHtmlPath?, checkLayout: true }). When fixing layoutAudit.warnings (CHART_VANITY_COUNT, CHART_EXTREME_SKEW, PANEL_SPARSE_VOID, DOUBLE_BOTTOM_BANNER, PROMISE_DELIVERY_GAP, REDUNDANT_PREFIX, SEQUENCE_LABEL_TOO_LONG, SECTION_NUMBERING_CONFLICT, DIAGRAM_SVG_LEGIBILITY, TAKEAWAY_OVERUSE, MISSING_SECTION_KICKERS, TABLE_MISSING_COLWIDTHS, FLOWCHART_LABEL_WRAP_RISK) or visualCheck issues (overflows/overlaps/outOfBounds/edgeLabelIssues), or inserting/editing slides, prefer presentation.patch({ path, ops }) using the exact returned path (updates this run\'s file in place without resending the entire deck JSON—do NOT manually bump -v4/-v5). Once clean (0 warnings + visualCheck PASS), STOP and report directly without calling workspace.read on the built .pptx.'
+      '1. Versioning & fresh authoring: Never overwrite or replace an existing .pptx file by default—presentation.build auto-versions collisions (e.g. name-v2.pptx) unless overwrite=true. Do not scan the workspace for unrelated .pptx files or mention them; Never silently re-run a hardcoded legacy build script; author fresh slides with presentation.build.',
+      '2. Default Huawei style: Use theme="huawei-exec" by default (70/20/8 VI restraint: white/cool-gray cover, slate #2B303A headers, restrained Huawei Red #C7000B <=8%, compact density, muted diagram tones); use "huawei-keynote" for dark keynotes. Match local references via presentation.inspect_style({ path }) first + referenceStylePath.',
+      '3. High-craft scannable slides (结论先行 + 导航 + 防空洞 + 去重 + 演讲备注): Keep executive cover titles crisp (<=16 CJK chars, qualifiers in subtitle to avoid orphan wrap) and use Action Titles (14-26 CJK chars). On 10+ slide decks, include agenda, unified chapter kickers ("01 / 架构机制", no duplicate prefixes), and concise slide.notes on every slide. Deliver every cover/agenda promise (add tradeoffs/Non-Goals for "代价/边界/风险"); never stack 3+ consecutive table slides (interleave cards/flow/comparison) or recycle the same 4 points. Keep bullets <=22 CJK chars ("**关键词**：精简事实"), avoid empty voids (cards: body+2-4 bullets; two-column: 3-5/side; metrics: 2-4 bullets; summary.highlight: body+2-4 bullets; flow: action+output; sidebar.items[].detail; chart/diagram right panel: 3+ insights+callout), keep bottom banners <=60% of body slides without stacking callout+takeaway, use emphasis: true selectively, and pass table.colWidths (<=7 rows).',
+      '4. Scope grounding — General vs. Repo-specific: ONLY for repo-specific decks call workspace.git_log and workspace.repo_overview (with lineCountPaths) in parallel. For general domain/strategy/external-ecosystem decks, ground from domain/web facts instead of auditing the open workspace; call user.clarify once if ambiguous.',
+      '5. Meaningful charts & diagrams (绝不凑无用柱状图): Include >=2 visual slides in 5+ slide decks. Use layout="chart" ONLY for real comparisons/trends/distributions—NEVER plot raw directory/file/module counts (>6x skew). Draw every promised branch and close every sequence confirmation/credential handoff back to the executing actor before logging completion; keep flowchart labels <=6 CJK chars, sequence labels <=22 weighted units, direction="LR" for >4 ranks, adjacent-layer architecture edges, and corporate <svg> with viewBox ("0 0 740 480" or "0 0 1140 480") and text >=13px.',
+      '6. Compile, patch in-place & stop cleanly: Call presentation.build({ path, referenceStylePath?, deck, previewHtmlPath?, checkLayout: true }). Fix layoutAudit.warnings (COVER_TITLE_ORPHAN_WRAP, SEQUENCE_UNCLOSED_HANDOFF, MISSING_SPEAKER_NOTES, SP_BP_MISSING_NON_GOALS, SP_BP_MISSING_RACI, CHART_VANITY_COUNT, CHART_EXTREME_SKEW, PANEL_SPARSE_VOID, DOUBLE_BOTTOM_BANNER, PROMISE_DELIVERY_GAP, REDUNDANT_PREFIX, SEQUENCE_LABEL_TOO_LONG, SECTION_NUMBERING_CONFLICT, DIAGRAM_SVG_LEGIBILITY, TAKEAWAY_OVERUSE, MISSING_SECTION_KICKERS, TABLE_MISSING_COLWIDTHS, FLOWCHART_LABEL_WRAP_RISK) and visualCheck issues (overflows/overlaps/outOfBounds/edgeLabelIssues) via presentation.patch({ path, ops }) using the exact returned path (updates this run\'s file in place without resending full deck JSON—never bump -v4/-v5). Once 0 warnings + PASS, STOP without workspace.read on the .pptx.'
     ].join('\n')
   })
 });
@@ -185,19 +202,19 @@ export const huaweiPresentationWorkflow = Object.freeze({
     instructions: [
       'Built-in Huawei-style PowerPoint (.pptx) authoring specification:',
       '1. Visual System & Theme Selection (70/20/8 VI Restraint):',
-      '   - Internal briefing / architecture review / security insight (default): use theme="huawei-exec" (white/cool-gray cover #FFFFFF/#F4F6F9, white body, slate #2B303A headers, restrained Huawei Red #C7000B <=8% area, subtle corners, compact density, footer rule, muted diagram tones).',
-      '   - External keynote: use theme="huawei-keynote" (matte dark grey #1D1F24 + red #E60012 + white/silver type). For a local reference file, call presentation.inspect_style({ path }) first and pass referenceStylePath.',
+      '   - Internal briefing / architecture / security review (default): theme="huawei-exec" (white/cool-gray cover #FFFFFF/#F4F6F9, white body, slate #2B303A headers, Huawei Red #C7000B <=8%, subtle corners, compact density, footer rule, muted diagram tones).',
+      '   - External keynote: theme="huawei-keynote" (matte dark grey #1D1F24 + red #E60012 + white/silver type). For a local reference file, call presentation.inspect_style({ path }) first and pass referenceStylePath.',
       '2. Pyramid Principle & Conclusion-First Narrative (结论先行 + 总分总 + MECE):',
-      '   - Action Titles (观点句标题): Every content title states a self-contained judgment or quantified outcome (16-28 CJK chars)—never generic labels or cross-slide pronouns.',
-      '   - Unified Navigation & No Duplicate Prefixes: Include an agenda on 10+ slide decks and chapter kickers ("01 / 架构机制") on ONE unified numbering system across agenda, section dividers, and kickers; never repeat agenda numbers in item.title, flow titles in detail, or kickers in slide titles.',
-      '   - Restrained Bottom Takeaway Bar & Promise Delivery: Reserve slide.takeaway / table.summary for <=60% of body slides and NEVER stack callout + takeaway (or table.summary + takeaway) on one slide. If cover/agenda promises tradeoffs, costs, or limitations ("代价/边界/风险"), include an explicit tradeoffs/cost slide; never recycle the same 4 points across two-column, comparison, and cards. Only verify live code ratios or cite repo file paths when the presentation is explicitly about the active codebase—keep general domain/strategy decks focused on industry/enterprise substance.',
-      '3. Anti-Void Layout Craftsmanship & Micro-Typography:',
-      '   - Never leave tall voids inside cards/panels: give every cards[] item body + 2-3 bullets (never 1 short line floating above a bottom tag); populate two-column with 3-5 "**关键词**：" bullets per side (or switch to comparison); pair metrics[] with 2-4 bullets; give flow steps concrete action+output details (or callout); populate summary.highlight with lead body + 2-4 highlight.bullets; populate architecture sidebar.items[].detail; pair chart/diagram right panels with 3+ insights + callout.',
-      '   - Selective Red Emphasis, Neutral Evolution Comparisons & Proportional Tables: Use emphasis: true on 1 focal KPI/card per slide (avoid pairing emphasis: true with a conflicting semantic tone like success) so Huawei Red stands out against charcoal slate. When layout="comparison" contrasts paradigm/era evolution (e.g. Touch Era vs. Agent Era) rather than good-vs-bad, explicitly set neutral/accent styling (leftTone="neutral", leftMark="●", rightTone="accent", rightMark="▸") instead of leaving default check/cross marks. Pass table.colWidths (<=7 rows) and keep cell paths/labels consistent.',
+      '   - Cover & Action Titles (封面防孤字 + 观点句标题): Keep executive cover titles crisp (<=16 CJK chars, qualifiers in subtitle so 1-2 orphan chars never wrap). Every content title states a self-contained judgment or quantified outcome (16-28 CJK chars)—never generic labels or cross-slide pronouns.',
+      '   - Unified Navigation & No Duplicate Prefixes: On 10+ slide decks include agenda + chapter kickers ("01 / 架构机制") on ONE unified numbering system across agenda, sections, and kickers; never repeat numbers in agenda item.title, flow titles in detail, or kickers in slide titles.',
+      '   - Restrained Bottom Takeaway & Promise Delivery: Keep slide.takeaway / table.summary <=60% of body slides, NEVER stack callout + takeaway. Deliver explicit tradeoffs/Non-Goals when cover/agenda promises "代价/边界/风险"; never recycle the same 4 points across slides. Cite repo paths only when the deck is about the active codebase.',
+      '3. Layout Rhythm, Anti-Void Craftsmanship & Micro-Typography:',
+      '   - Never stack 3+ consecutive tables—interleave 4-card grids (peer benchmarks / multi-mode breakdowns) and flow ladders. Avoid tall voids: cards[] need body + 2-4 bullets; two-column needs 3-5 "**关键词**：" bullets/side; metrics[] needs 2-4 bullets; flow needs action+output details; summary.highlight needs body + 2-4 highlight.bullets; architecture sidebar needs items[].detail; chart/diagram right panels need 3+ insights + callout.',
+      '   - Selective Red Emphasis, Neutral Evolution Comparisons & Tables: Use emphasis: true on 1 focal KPI/card without conflicting tone. When layout="comparison" contrasts paradigm/era evolution (e.g. Touch Era vs. Agent Era) rather than good-vs-bad, set leftTone="neutral", leftMark="●", rightTone="accent", rightMark="▸" instead of default check/cross marks. Pass table.colWidths (<=7 rows).',
       '4. High-Value Charts & Engineering-Grade Diagrams:',
-      '   - Chart Discipline (严禁无意义凑图): Use layout="chart" ONLY for real comparisons, trends, or distributions. NEVER plot raw directory/file/module counts (extreme >6x skew flattens bars); use architecture, SVG diagram, or LOC+responsibility table instead.',
-      '   - Diagram Completeness & Legibility: Draw every exit/branch named in the title; ensure sequence diagrams close every handoff/return hop end-to-end without skipped actors; use direction="LR" for >4-rank flowcharts; keep flowchart box labels <=6 CJK chars, diamond labels <=12 CJK chars, and sequence labels <=22 weighted units so pills never wrap; prefer adjacent-layer architecture edges.',
-      '   - Custom SVG & Verification: Keep offline <svg> in corporate palette (#FFFFFF, #F7F8FA, #DFE4EC, #191919, #2B303A, #5A6577, #1E4E79, #1F6F5B, #9A5B13, #C7000B) with viewBox="0 0 740 480" (with right panel) or "0 0 1140 480" (full width), text >=13px, and no duplicate outer box; cite exact sources and fix every layoutAudit warning and visualCheck issue (including edgeLabelIssues) via presentation.patch before delivery.'
+      '   - Chart Discipline (严禁无意义凑图): Use layout="chart" ONLY for real comparisons/trends/distributions—NEVER plot raw file/module counts (>6x skew).',
+      '   - Diagram Completeness & Legibility: Draw every promised branch; close every sequence confirmation/credential handoff back to the executing actor; use direction="LR" for >4-rank flowcharts; keep flowchart labels <=6 CJK chars, diamond labels <=12 CJK chars, sequence labels <=22 weighted units; prefer adjacent-layer architecture edges.',
+      '   - Custom SVG & Patch Verification: Keep offline <svg> in corporate palette with viewBox="0 0 740 480" (right panel) or "0 0 1140 480" (full width), text >=13px, no duplicate outer box; fix all layoutAudit warnings and visualCheck issues (including edgeLabelIssues) via presentation.patch before delivery.'
     ].join('\n')
   })
 });
@@ -354,3 +371,138 @@ export const strategicPlanningPluginManifest = () => ({
   ...pluginManifest('planning-workflows', 'Strategic Planning Workflows', 'skill', []),
   contributions: [structuredClone(strategicPlanningWorkflow)]
 });
+
+export const skillAuthoringWorkflow = Object.freeze({
+  id: 'skill-authoring',
+  type: 'skill',
+  capabilities: [],
+  permissions: [],
+  permissionCeiling: 'OBSERVE',
+  workflow: Object.freeze({
+    roles: ['planner', 'executor', 'critic'],
+    matches: [
+      '创建skill',
+      '创建 skill',
+      '新建skill',
+      '新建 skill',
+      '写个skill',
+      '写一个skill',
+      '做个skill',
+      '做一个skill',
+      '封装成skill',
+      '封装成 skill',
+      '封装为skill',
+      '保存为skill',
+      '更新skill',
+      '修改skill',
+      '删除skill',
+      '创建技能',
+      '新建技能',
+      '制作技能',
+      '封装成技能',
+      '封装为技能',
+      '保存为技能',
+      '更新技能',
+      '修改技能',
+      '删除技能',
+      'create a skill',
+      'create skill',
+      'new skill',
+      'author a skill',
+      'edit skill',
+      'delete skill',
+      'skill.md'
+    ],
+    instructions: [
+      'Reusable DDA skill authoring & management workflow (SKILL.md):',
+      '1. Always use DDA\'s built-in governed skill tools (skill.list, skill.get, skill.create, skill.update, skill.delete) to store and manage reusable skills in DDA\'s governed skill library—never attempt to write directly into DDA\'s protected data directory via file.write or shell commands.',
+      '2. Inspect first: Call skill.list before creating a new skill so you avoid ID collisions or duplicate triggers; when modifying an existing skill, call skill.get first and apply targeted updates with skill.update.',
+      '3. Author high-craft, reusable SKILL.md definitions:',
+      '   - id: concise lowercase kebab-case slug (2-64 chars, [a-z0-9_-], e.g. code-review, release-checklist).',
+      '   - name & description: clear title plus a one-sentence description of purpose and when to apply it.',
+      '   - matches: 3-10 specific Chinese/English trigger phrases that match intended future tasks without false positives on unrelated prompts.',
+      '   - roles: default to ["planner", "executor", "critic"] unless intentionally restricted to one role.',
+      '   - instructions: crisp, actionable Markdown procedure (<=4000 chars) covering concrete steps, guardrails, verification criteria, and expected outputs; never embed credentials, tokens, or fragile machine-specific absolute paths.',
+      '4. Clarify only when genuinely ambiguous: If the user\'s request already gives a clear topic/workflow, draft a solid v1 skill directly and save it via skill.create; call user.clarify once only if the target workflow or trigger scope is genuinely unclear.',
+      '5. Workspace copy only on explicit request: Only write an additional SKILL.md inside the open workspace (via file.write) if the user explicitly asks for a repository-local file in addition to DDA\'s skill library.',
+      '6. Confirm cleanly after saving: Report the saved skill id, ref (user-skills:<id>), path, trigger matches, and note that future prompts can activate it automatically via those keywords or explicitly via $<id> / /<id>, and manage it in Desktop "技能与记忆" or `dda skill list`.'
+    ].join('\n')
+  })
+});
+
+export const skillAuthoringPluginManifest = () => ({
+  ...pluginManifest('skill-workflows', 'Skill Authoring Workflows', 'skill', []),
+  contributions: [structuredClone(skillAuthoringWorkflow)]
+});
+
+export const expertCouncilWorkflow = Object.freeze({
+  id: 'expert-council',
+  type: 'skill',
+  capabilities: [],
+  permissions: [],
+  permissionCeiling: 'OBSERVE',
+  workflow: Object.freeze({
+    roles: ['planner', 'executor', 'critic'],
+    matches: [
+      '专家团',
+      '专家会诊',
+      '专家评审',
+      '评审团',
+      '多专家',
+      '专家组',
+      '集体会诊',
+      '多视角评审',
+      '多角色评审',
+      '交叉评审',
+      '红蓝对抗评审',
+      '会诊',
+      'expert council',
+      'expert panel',
+      'agent council',
+      'multi-expert',
+      'panel review',
+      'council review',
+      'second opinion',
+      'architecture council',
+      'red team review'
+    ],
+    instructions: [
+      'Multi-expert deliberation workflow (专家团 · 防锚定独立提案 → 定向交叉质疑 → 主席综合裁决):',
+      '1. Always use the built-in council.convene tool rather than role-playing multiple experts sequentially in a single prompt: council.convene dispatches 2–5 isolated read-only expert subagents in parallel so Round 0 proposals are genuinely independent (anti-anchored), optionally runs Round 1 targeted cross-critique, and produces a structured Chair DecisionPacket.',
+      '2. Pick the best-fitting preset or custom panel:',
+      '   - preset="architecture" (系统架构师 / 安全与风控专家 / 工程交付专家) for architecture & design tradeoffs.',
+      '   - preset="security" (红队攻击专家 / 安全架构师 / 体验与运维专家) for security, threat modeling & permission reviews.',
+      '   - preset="debugging" (主因定位专家 / 替代假设专家 / 验证与回归专家) for competing root-cause diagnosis.',
+      '   - preset="code_review" (正确性与边界专家 / 安全与契约专家 / 架构与测试专家) for patch & code reviews.',
+      '   - preset="strategy" (战略规划专家 / 质疑与反方专家 / 落地与度量专家) for SP/BP, product & roadmap evaluations.',
+      '   - preset="general" or custom experts[] (2–5 specialists with distinct name, role, lens, optional focusPaths/modelId/modelTier) when the topic spans specialized domains.',
+      '3. Round depth & model diversity: Use rounds=2 (default) for high-stakes reviews so experts cross-examine each other\'s blind spots; use rounds=1 only for quick lightweight opinions. When the user requests multi-model deliberation or distinct models are configured, pass modelIds / expert.modelId or modelDiversity="prefer_distinct" (gracefully falls back to single-model multi-perspective roles if only one model is available).',
+      '4. Ground context cleanly before convening: Pass concise background context, targeted questions[], and relevant focusPaths[] when inspecting the active workspace; for general domain or external strategy questions unrelated to the open repository, do NOT force workspace file audits.',
+      '5. Present the DecisionPacket transparently: Clearly structure your reply into (a) 主席综合裁决 (verdict, outcome, confidence), (b) 核心共识 (consensusPoints), (c) 关键分歧与少数派异议 (disagreements — never hide high-severity security/correctness objections), (d) 风险与盲区 (risksAndBlindSpots), (e) 建议行动与最小验证探针 (recommendedActions & verificationProbes), and (f) 专家阵容与模型多样性说明. Call council.read_transcript only if specific full quotes are needed.',
+      '6. Creating & managing reusable custom councils: When the user asks to create, save, edit, list, or delete a custom Expert Council (创建/新建/保存/编辑/删除专家团), ALWAYS use DDA\'s governed council management tools (council.list, council.get, council.create, council.update, council.delete)—never write directly into DDA\'s protected data directory. Call council.list first to avoid ID collisions, define 2–5 distinct specialists (name, role, lens, optional modelId/modelTier/focusPaths), optional trigger matches[], rounds (1 or 2), and modelDiversity, then report the saved id so the user can reuse it anytime via $<id>, keyword triggers, council.convene({ preset: "<id>" }), Desktop "技能与记忆", or `dda council list`.',
+      '7. Evidence & safety discipline: Never treat agent consensus as proof of correctness—always highlight verificationProbes or deterministic checks needed, and remember council verdicts are advisory and never bypass host safety gates or user approval.'
+    ].join('\n')
+  })
+});
+
+export const expertCouncilPluginManifest = () => ({
+  ...pluginManifest('council-workflows', 'Expert Council Workflows', 'skill', []),
+  contributions: [structuredClone(expertCouncilWorkflow)]
+});
+
+const COUNCIL_MANAGEMENT_NOUN_RE = /(?:专家团|评审团|专家组|会诊团|\b(?:expert\s+council|expert\s+panel|agent\s+council|council)\b)/iu;
+const COUNCIL_MANAGEMENT_VERB_RE = /(?:创建|新建|组建并保存|保存|配置|制作|建立|编辑|更新|修改|删除|移除|管理|\b(?:create|new|save|register|update|edit|delete|remove|manage)\b)/iu;
+
+export function isCouncilManagementPrompt(prompt) {
+  const text = String(prompt ?? '');
+  return COUNCIL_MANAGEMENT_NOUN_RE.test(text) && COUNCIL_MANAGEMENT_VERB_RE.test(text);
+}
+
+const SKILL_MANAGEMENT_NOUN_RE = /(?:\bskill(?:\.md)?s?\b|技能)/iu;
+const SKILL_MANAGEMENT_VERB_RE = /(?:创建|新建|制作|编写|写个|写一个|做个|做一个|封装|保存|生成|更新|修改|编辑|删除|移除|导入|管理|\b(?:create|new|author|build|make|write|update|edit|delete|remove|import|package|save)\b)/iu;
+
+export function isSkillManagementPrompt(prompt) {
+  const text = String(prompt ?? '');
+  return matchesWorkflowPrompt(text, skillAuthoringWorkflow.workflow.matches)
+    || (SKILL_MANAGEMENT_NOUN_RE.test(text) && SKILL_MANAGEMENT_VERB_RE.test(text));
+}

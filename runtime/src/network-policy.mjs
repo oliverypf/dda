@@ -4,11 +4,11 @@ import { isWebLookupTool } from './web-lookup.mjs';
 
 export const PUBLIC_NETWORK_TARGET = Object.freeze({ host: '*' });
 
-export const isNetworkUrlReviewTool = name => name === 'network.request' || name === 'browser.open' || isWebLookupTool(name);
+export const isNetworkUrlReviewTool = name => name === 'network.request' || name === 'browser.open' || name === 'browser.interact' || isWebLookupTool(name);
 
 export const networkUrlForReview = (name, request = {}) => {
   let value;
-  if (name === 'browser.open') {
+  if (name === 'browser.open' || name === 'browser.interact') {
     value = request.url;
   } else if (name === 'network.request' || isWebLookupTool(name)) {
     const { host, scheme = 'https', port, path = '/' } = request;

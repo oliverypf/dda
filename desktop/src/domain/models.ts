@@ -208,6 +208,47 @@ export interface SubAgentReadModel {
   activityStopped?: boolean;
 }
 
+export type CouncilPhase = 'PROPOSALS' | 'CRITIQUE' | 'SYNTHESIS' | 'COMPLETED';
+export type CouncilOutcome = 'CONSENSUS' | 'RECOMMEND_WITH_CAVEATS' | 'SPLIT_NEEDS_VERIFICATION' | 'ABSTAIN';
+
+export interface CouncilExpertReadModel {
+  id: string;
+  name: string;
+  role: string;
+  model?: string;
+  status?: string;
+  roundsParticipated?: number;
+  totalTokens?: number;
+}
+
+export interface CouncilReadModel {
+  councilId: string;
+  runId?: string;
+  topic: string;
+  preset: string;
+  presetLabel?: string;
+  state: 'RUNNING' | 'COMPLETED' | 'FAILED';
+  phase: CouncilPhase;
+  roundsPlanned?: number;
+  roundsCompleted?: number;
+  outcome?: CouncilOutcome;
+  confidence?: 'HIGH' | 'MEDIUM' | 'LOW';
+  verdictPreview?: string;
+  chairModel?: string;
+  expertCount?: number;
+  succeededCount?: number;
+  failedCount?: number;
+  distinctModels?: string[];
+  isMultiModel?: boolean;
+  consensusCount?: number;
+  disagreementCount?: number;
+  totalTokens?: number;
+  durationMs?: number;
+  experts: CouncilExpertReadModel[];
+  startedAtMs: number;
+  updatedAtMs: number;
+}
+
 export interface TimelineItem {
   itemId: string;
   runId?: string;
@@ -319,6 +360,9 @@ export interface ApprovalReadModel {
   port?: number;
   scheme?: string;
   method?: string;
+  connectorId?: string;
+  connectorType?: string;
+  connectorTool?: string;
   state: 'REQUESTED' | 'APPROVED' | 'DECLINED' | 'EXPIRED' | 'CANCELLED';
   createdAtMs: number;
   cellOpIndex?: number;
@@ -386,6 +430,7 @@ export interface HarnessReadModel {
   resumeThreadId?: string;
   threads: ThreadReadModel[];
   subAgents: SubAgentReadModel[];
+  councils?: CouncilReadModel[];
   approvals: ApprovalReadModel[];
   feedback: RuntimeFeedbackSummary[];
   memories: RuntimeMemoryRecord[];
@@ -803,6 +848,126 @@ export interface EvolutionControlState {
   actor?: string;
   changedAtMs: number;
   commandId?: string;
+}
+
+export interface RuntimeSkillRecord {
+  id: string;
+  ref: string;
+  name: string;
+  description: string;
+  source: 'user' | 'builtin';
+  enabled: boolean;
+  matches: string[];
+  roles: string[];
+  instructions?: string;
+  markdown?: string;
+  path?: string;
+  contentDigest?: string;
+  bytes?: number;
+  updatedAtMs?: number;
+}
+
+export interface RuntimeCouncilExpertSpec {
+  id?: string;
+  name: string;
+  role?: string;
+  lens: string;
+  modelId?: string;
+  modelTier?: 'fast' | 'default' | 'reasoning';
+  focusPaths?: string[];
+}
+
+export interface RuntimeCouncilDefinition {
+  id: string;
+  ref: string;
+  name: string;
+  description: string;
+  source: 'user' | 'builtin';
+  enabled: boolean;
+  matches: string[];
+  rounds: number;
+  modelDiversity: 'auto' | 'single' | 'prefer_distinct';
+  modelIds?: string[];
+  chairModelId?: string;
+  chairModelTier?: 'fast' | 'default' | 'reasoning';
+  expertCount?: number;
+  experts: RuntimeCouncilExpertSpec[];
+  path?: string;
+  contentDigest?: string;
+  bytes?: number;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+}
+
+export type RuntimeConnectorType = 'github' | 'http' | 'mcp';
+export type RuntimeConnectorAuthType = 'none' | 'bearer' | 'header' | 'basic';
+
+export interface RuntimeConnectorAuth {
+  type: RuntimeConnectorAuthType;
+  secretRef?: string;
+  headerName?: string;
+}
+
+export interface RuntimeConnectorRecord {
+  id: string;
+  name: string;
+  description: string;
+  type: RuntimeConnectorType;
+  enabled: boolean;
+  allowWrite: boolean;
+  baseUrl?: string;
+  defaultOwner?: string;
+  defaultRepo?: string;
+  healthPath?: string;
+  headers?: Record<string, string>;
+  transport?: 'stdio' | 'http';
+  url?: string;
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  secretEnv?: Record<string, string>;
+  readOnlyTools?: string[];
+  allowedTools?: string[];
+  auth?: RuntimeConnectorAuth;
+  secretStatus?: 'none' | 'configured' | 'missing';
+  hasSecret?: boolean;
+  missingSecretRefs?: string[];
+  createdAtMs?: number;
+  updatedAtMs?: number;
+}
+
+export interface RuntimeConnectorTemplate {
+  templateId: string;
+  id: string;
+  name: string;
+  description: string;
+  type: RuntimeConnectorType;
+  baseUrl?: string;
+  url?: string;
+  transport?: 'stdio' | 'http';
+  command?: string;
+  args?: string[];
+  defaultOwner?: string;
+  defaultRepo?: string;
+  healthPath?: string;
+  auth?: RuntimeConnectorAuth;
+  readOnlyTools?: string[];
+  allowWrite: boolean;
+}
+
+export interface RuntimeConnectorTestResult {
+  ok: boolean;
+  connectorId: string;
+  type: RuntimeConnectorType;
+  transport?: 'stdio' | 'http';
+  status?: number;
+  latencyMs: number;
+  secretStatus?: string;
+  summary: string;
+  toolCount?: number;
+  tools?: Array<{ name: string; readOnly: boolean; exposed?: boolean; description?: string }>;
+  error?: string;
 }
 
 export interface RuntimeMemoryRecord {

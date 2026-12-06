@@ -19,10 +19,10 @@ export function uniqueExcerptOffset(source, findText, offsetChars = 0) {
 
 const inspections = new Set([
   'workspace.read', 'workspace.read_many', 'workspace.list', 'workspace.focus', 'workspace.grep', 'workspace.find',
-  'workspace.git_log', 'workspace.repo_overview',
+  'workspace.git_log', 'workspace.repo_overview', 'skill.list', 'skill.get', 'council.list', 'council.get',
   'kernel.workspace_read', 'kernel.workspace_list', 'kernel.workspace_focus', 'kernel.workspace_grep', 'kernel.workspace_find'
 ]);
-const writes = new Set(['file.patch', 'file.write', 'presentation.build', 'presentation.patch', 'drama.build']);
+const writes = new Set(['file.patch', 'file.write', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch', 'skill.create', 'skill.update', 'skill.delete', 'council.create', 'council.update', 'council.delete']);
 
 // A plan that still has a mutation step must not stay in read-only inspection.
 // Analysis-only plans (INSPECT, DIAGNOSE, VERIFY, …) are not in this set.

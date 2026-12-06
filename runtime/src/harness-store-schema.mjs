@@ -98,6 +98,9 @@ export function openHarnessDatabase(storagePath, { readOnly = false, verifyInteg
     db.prepare('SELECT command_id, request_digest, receipt FROM command_dedup LIMIT 0').all();
     db.prepare('SELECT run_id, envelope FROM run_tombstones LIMIT 0').all();
     validateSchemaConstraints(db);
+    if (!readOnly) {
+      db.exec("CREATE INDEX IF NOT EXISTS idx_trajectory_events_kind_run_seq ON trajectory_events (json_extract(envelope, '$.kind'), run_id, sequence);");
+    }
     return db;
   } catch (error) {
     db.close();
@@ -177,15 +180,17 @@ export function readHarnessDatabase(db) {
   } catch (error) { rollbackAfterFailure(db, 'ROLLBACK TO harness_read; RELEASE harness_read'); throw error; }
 }
 
-const eventFilter = ({ runId, aggregateType, aggregateId, kinds } = {}) => {
+const eventFilter = ({ runId, aggregateType, aggregateId, kinds, minSequence } = {}) => {
   const clauses = [];
   const params = [];
   if (typeof runId === 'string' && runId) { clauses.push('run_id=?'); params.push(runId); }
   if (typeof aggregateType === 'string' && aggregateType) { clauses.push('aggregate_type=?'); params.push(aggregateType); }
   if (typeof aggregateId === 'string' && aggregateId) { clauses.push('aggregate_id=?'); params.push(aggregateId); }
+  if (Number.isInteger(minSequence) && minSequence > 0) { clauses.push('sequence>?'); params.push(minSequence); }
   if (Array.isArray(kinds) && kinds.length > 0) {
-    clauses.push("json_extract(envelope, '$.kind') IN (SELECT value FROM json_each(?))");
-    params.push(JSON.stringify(kinds));
+    const placeholders = kinds.map(() => '?').join(',');
+    clauses.push(`json_extract(envelope, '$.kind') IN (${placeholders})`);
+    params.push(...kinds);
   }
   return { where: clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '', params };
 };
@@ -246,14 +251,18 @@ export function readRecentHarnessRunsEvents(db, { excludeRunId, maxRuns = 4 } = 
 export function readHarnessEventTail(db, { runIds = [], kinds = [], before, limit = 100 } = {}) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new Error('THREAD_HISTORY_LIMIT_INVALID');
   if (!runIds.length) return { events: [], hasMore: false };
-  const params = [JSON.stringify(runIds), JSON.stringify(kinds)];
+  const runPlaceholders = runIds.map(() => '?').join(',');
+  const kindClause = Array.isArray(kinds) && kinds.length > 0
+    ? `AND json_extract(envelope, '$.kind') IN (${kinds.map(() => '?').join(',')})`
+    : '';
+  const params = [...runIds, ...(Array.isArray(kinds) && kinds.length > 0 ? kinds : [])];
   const cursor = before
     ? "AND (json_extract(envelope, '$.emittedAtMs'), run_id, sequence) < (?, ?, ?)"
     : '';
   if (before) params.push(before.emittedAtMs, before.runId, before.sequence);
   const rows = db.prepare(`SELECT * FROM trajectory_events
-    WHERE run_id IN (SELECT value FROM json_each(?))
-    AND json_extract(envelope, '$.kind') IN (SELECT value FROM json_each(?))
+    WHERE run_id IN (${runPlaceholders})
+    ${kindClause}
     ${cursor}
     ORDER BY json_extract(envelope, '$.emittedAtMs') DESC, run_id DESC, sequence DESC LIMIT ?`)
     .all(...params, limit + 1);

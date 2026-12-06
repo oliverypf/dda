@@ -52,6 +52,99 @@ pub fn directory_is_occupied(requested: &Path, occupied: &[PathBuf]) -> bool {
     occupied.iter().any(|path| directory_key(path).as_deref() == Some(requested_key.as_str()))
 }
 
+/// Decide whether a task should be isolated in its own git worktree.
+/// Isolates whenever the directory is already occupied by another running task
+/// OR when strict per-task isolation is requested (`always_isolate = true` or
+/// `DDA_ISOLATE_ALL_TASKS=1`).
+pub fn should_isolate_in_worktree(
+    requested: &Path,
+    occupied: &[PathBuf],
+    always_isolate: bool,
+) -> bool {
+    if directory_is_occupied(requested, occupied) {
+        return true;
+    }
+    always_isolate || std::env::var("DDA_ISOLATE_ALL_TASKS").as_deref() == Ok("1")
+}
+
+/// Remove leftover clean `dda/*` managed worktrees whose HEAD has no unique
+/// commits relative to the primary checkout's current HEAD and that are not
+/// currently occupied by an active task.
+pub fn prune_stale_clean_worktrees(repo: &Path, occupied: &[PathBuf]) -> usize {
+    let Ok(primary) = primary_worktree(repo) else {
+        return 0;
+    };
+    let Ok(primary_head) = git(&primary, &["rev-parse", "HEAD"]) else {
+        return 0;
+    };
+    let primary_head = primary_head.trim().to_string();
+    let Ok(listing) = git(&primary, &["worktree", "list", "--porcelain"]) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    let mut current_path: Option<PathBuf> = None;
+    let mut current_branch: Option<String> = None;
+    let mut current_head: Option<String> = None;
+    let flush = |path: &mut Option<PathBuf>,
+                 branch: &mut Option<String>,
+                 head: &mut Option<String>,
+                 removed: &mut usize| {
+        let Some(wt_path) = path.take() else {
+            branch.take();
+            head.take();
+            return;
+        };
+        let wt_branch = branch.take();
+        let wt_head = head.take();
+        let Some(ref full_ref) = wt_branch else {
+            return;
+        };
+        let Some(short_branch) = full_ref.strip_prefix("refs/heads/") else {
+            return;
+        };
+        if !short_branch.starts_with("dda/") {
+            return;
+        }
+        if directory_key(&wt_path) == directory_key(&primary)
+            || directory_is_occupied(&wt_path, occupied)
+        {
+            return;
+        }
+        if wt_head.as_deref() != Some(primary_head.as_str()) {
+            return;
+        }
+        let Ok(status) = git(
+            &wt_path,
+            &["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"],
+        ) else {
+            return;
+        };
+        if !status.trim().is_empty() {
+            return;
+        }
+        if git(&primary, &["worktree", "remove", &wt_path.to_string_lossy()]).is_ok() {
+            let _ = git(&primary, &["update-ref", "-d", full_ref, &primary_head]);
+            *removed += 1;
+        }
+    };
+
+    for line in listing.lines() {
+        if line.trim().is_empty() {
+            flush(&mut current_path, &mut current_branch, &mut current_head, &mut removed);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            current_path = Some(PathBuf::from(unquote_git_path(rest)));
+        } else if let Some(rest) = line.strip_prefix("HEAD ") {
+            current_head = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            current_branch = Some(rest.trim().to_string());
+        }
+    }
+    flush(&mut current_path, &mut current_branch, &mut current_head, &mut removed);
+    removed
+}
+
 pub fn allocate_worktree(requested: &Path, session_id: &str) -> Result<TaskWorktree, String> {
     let inside = git(requested, &["rev-parse", "--is-inside-work-tree"]).unwrap_or_default();
     if inside.trim() != "true" {
@@ -317,6 +410,27 @@ mod tests {
         let dirty = allocate_worktree(&root, "session-dirty-primary").expect("dirty primary worktree");
         assert_eq!(dirty.primary_dirty_count, 2);
         assert_eq!(release_worktree_if_unchanged(&dirty), WorktreeDisposition::Removed);
+        if let Some(parent) = dirty.path.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_stale_clean_worktrees_removes_idle_clean_dda_worktrees_only() {
+        let root = temp_repo("prune-stale");
+        assert!(should_isolate_in_worktree(&root, &[], true));
+        let clean = allocate_worktree(&root, "stale-clean").expect("clean");
+        let dirty = allocate_worktree(&root, "stale-dirty").expect("dirty");
+        fs::write(dirty.path.join("keep.txt"), "unsaved\n").unwrap();
+
+        let pruned = prune_stale_clean_worktrees(&root, &[]);
+        assert_eq!(pruned, 1);
+        assert!(!clean.path.exists());
+        assert!(dirty.path.exists());
+
+        git_ok(&root, &["worktree", "remove", "--force", &dirty.path.to_string_lossy()]);
+        git_ok(&root, &["branch", "-D", &dirty.branch]);
         if let Some(parent) = dirty.path.parent() {
             let _ = fs::remove_dir_all(parent);
         }

@@ -117,15 +117,41 @@ const READONLY_SAFE_SUBAGENT_TOOLS = Object.freeze([
   'subagent.integrate'
 ]);
 
+const READONLY_SAFE_SKILL_TOOLS = Object.freeze([
+  'skill.list',
+  'skill.get'
+]);
+
+const READONLY_SAFE_COUNCIL_TOOLS = Object.freeze([
+  'council.convene',
+  'council.read_transcript',
+  'council.list',
+  'council.get'
+]);
+
+const isReadOnlyConnectorTool = (toolName, definition) => definition?.readOnly === true
+  && (toolName === 'connector.list' || toolName.startsWith('connector.'));
+
 export const executionToolAllowed = (profile, toolName, definition) => {
   if (profile === EXECUTION_PROFILE_RESEARCH) {
     return READONLY_WORKSPACE_TOOLS.includes(toolName) || LOOKUP_TOOLS.includes(toolName)
       || READONLY_SAFE_SUBAGENT_TOOLS.includes(toolName)
+      || READONLY_SAFE_SKILL_TOOLS.includes(toolName)
+      || READONLY_SAFE_COUNCIL_TOOLS.includes(toolName)
+      || isReadOnlyConnectorTool(toolName, definition)
       || (definition?.readOnly === true && (toolName === 'browser.open' || toolName.startsWith('mcp.')));
   }
-  if (profile === EXECUTION_PROFILE_LOOKUP) return LOOKUP_TOOLS.includes(toolName);
+  if (profile === EXECUTION_PROFILE_LOOKUP) {
+    return LOOKUP_TOOLS.includes(toolName)
+      || READONLY_SAFE_SKILL_TOOLS.includes(toolName)
+      || READONLY_SAFE_COUNCIL_TOOLS.includes(toolName)
+      || isReadOnlyConnectorTool(toolName, definition);
+  }
   if (profile === EXECUTION_PROFILE_READONLY) {
-    return READONLY_WORKSPACE_TOOLS.includes(toolName) || READONLY_SAFE_SUBAGENT_TOOLS.includes(toolName);
+    return READONLY_WORKSPACE_TOOLS.includes(toolName) || READONLY_SAFE_SUBAGENT_TOOLS.includes(toolName)
+      || READONLY_SAFE_SKILL_TOOLS.includes(toolName)
+      || READONLY_SAFE_COUNCIL_TOOLS.includes(toolName)
+      || isReadOnlyConnectorTool(toolName, definition);
   }
   return true;
 };

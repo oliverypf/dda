@@ -151,6 +151,14 @@ describe('WORKSPACE_REASON_LABELS', () => {
     expect(toolActionLabel('presentation.build')).toBe('生成演示文稿');
     expect(toolActionLabel('presentation.inspect_style')).toBe('提取演示文稿样式');
     expect(toolActionLabel('drama.build')).toBe('生成短剧视频');
+    expect(toolActionLabel('skill.list')).toBe('查看技能列表');
+    expect(toolActionLabel('skill.get')).toBe('读取技能详情');
+    expect(toolActionLabel('skill.create')).toBe('创建技能');
+    expect(toolActionLabel('skill.update')).toBe('更新技能');
+    expect(toolActionLabel('skill.delete')).toBe('删除技能');
+    expect(toolActionLabel('council.convene')).toBe('召集专家团会诊');
+    expect(toolActionLabel('council.read_transcript')).toBe('查阅专家团记录');
+    expect(toolActionLabel('subagent.run_parallel')).toBe('并行子代理');
   });
 });
 

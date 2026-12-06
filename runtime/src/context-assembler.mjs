@@ -191,7 +191,15 @@ const FILE_OR_PATH_TOOLS = new Set([
   'presentation.inspect_style',
   'presentation.build',
   'presentation.patch',
-  'drama.build'
+  'presentation.visual_review',
+  'drama.build',
+  'drama.patch',
+  'skill.create',
+  'skill.update',
+  'skill.delete',
+  'council.create',
+  'council.update',
+  'council.delete'
 ]);
 
 const cleanMultiline = (value) => String(value ?? '')

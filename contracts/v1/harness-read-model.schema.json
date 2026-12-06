@@ -34,6 +34,11 @@
       "maxItems": 32,
       "items": { "$ref": "#/$defs/subAgent" }
     },
+    "councils": {
+      "type": "array",
+      "maxItems": 32,
+      "items": { "$ref": "#/$defs/council" }
+    },
     "approvals": {
       "type": "array",
       "maxItems": 128,
@@ -249,6 +254,59 @@
         "turn": { "type": "integer", "minimum": 1 },
         "totalTokens": { "type": "integer", "minimum": 0 },
         "errorCode": { "type": "string", "maxLength": 96 },
+        "startedAtMs": { "type": "integer", "minimum": 0 },
+        "updatedAtMs": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "council": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["councilId", "topic", "preset", "state", "startedAtMs", "updatedAtMs"],
+      "properties": {
+        "councilId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "runId": { "type": "string", "maxLength": 160 },
+        "topic": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "preset": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "presetLabel": { "type": "string", "maxLength": 80 },
+        "state": { "enum": ["RUNNING", "COMPLETED", "FAILED"] },
+        "phase": { "enum": ["PROPOSALS", "CRITIQUE", "SYNTHESIS", "COMPLETED"] },
+        "roundsPlanned": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "roundsCompleted": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "outcome": { "enum": ["CONSENSUS", "RECOMMEND_WITH_CAVEATS", "SPLIT_NEEDS_VERIFICATION", "ABSTAIN"] },
+        "confidence": { "enum": ["HIGH", "MEDIUM", "LOW"] },
+        "verdictPreview": { "type": "string", "maxLength": 360 },
+        "chairModel": { "type": "string", "maxLength": 120 },
+        "expertCount": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "succeededCount": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "failedCount": { "type": "integer", "minimum": 0, "maximum": 16 },
+        "distinctModels": {
+          "type": "array",
+          "maxItems": 8,
+          "items": { "type": "string", "maxLength": 120 }
+        },
+        "isMultiModel": { "type": "boolean" },
+        "consensusCount": { "type": "integer", "minimum": 0 },
+        "disagreementCount": { "type": "integer", "minimum": 0 },
+        "totalTokens": { "type": "integer", "minimum": 0 },
+        "durationMs": { "type": "integer", "minimum": 0 },
+        "experts": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "name", "role"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1, "maxLength": 40 },
+              "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "role": { "type": "string", "minLength": 1, "maxLength": 80 },
+              "model": { "type": "string", "maxLength": 120 },
+              "status": { "type": "string", "maxLength": 24 },
+              "roundsParticipated": { "type": "integer", "minimum": 0 },
+              "totalTokens": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
         "startedAtMs": { "type": "integer", "minimum": 0 },
         "updatedAtMs": { "type": "integer", "minimum": 0 }
       }

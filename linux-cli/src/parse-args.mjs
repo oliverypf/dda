@@ -4,9 +4,16 @@ const VALUE_FLAGS = new Set([
   '--title', '--tool', '--input', '--output', '--from', '--strategy',
   '--run-id', '--reason', '--status', '--limit', '--before',
   '--record-type', '--record-id', '--memory-id', '--statement',
-  '--source-event-ids', '--supersedes-memory-id', '--access-mode', '--session-id'
+  '--source-event-ids', '--supersedes-memory-id', '--access-mode', '--session-id',
+  '--skill-id', '--name', '--description', '--instructions', '--instructions-file',
+  '--matches', '--roles', '--enabled', '--source', '--file', '--markdown', '--skills-dir',
+  '--connector-id', '--connector-type', '--template', '--base-url', '--url', '--transport',
+  '--command', '--args', '--cwd', '--env', '--secret-env', '--headers',
+  '--auth-type', '--secret-ref', '--secret-value', '--header-name',
+  '--default-owner', '--default-repo', '--health-path', '--allow-write',
+  '--read-only-tools', '--allowed-tools', '--connectors-config', '--config-json'
 ]);
-const BOOLEAN_FLAGS = new Set(['--help', '--version', '--quiet', '--verbose', '--resume', '--apply', '--verification-only']);
+const BOOLEAN_FLAGS = new Set(['--help', '--version', '--quiet', '--verbose', '--resume', '--apply', '--verification-only', '--overwrite', '--disabled', '--clear-secret']);
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const camel = (flag) => flag.slice(2).replace(/-([a-z])/gu, (_, letter) => letter.toUpperCase());

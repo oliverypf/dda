@@ -1,4 +1,5 @@
 import type {
+  CouncilReadModel,
   HarnessReadModel,
   RunState,
   RuntimeSnapshot,
@@ -33,6 +34,7 @@ export const createInitialReadModel = (): HarnessReadModel => ({
   },
   threads: [],
   subAgents: [],
+  councils: [],
   approvals: [],
   feedback: [],
   memories: [],
@@ -270,6 +272,7 @@ export const beginRun = (
       startedAtMs
     },
     subAgents: [],
+    councils: [],
     // A follow-up is typed while this run is still going, then queued.
     composer: { ...withUser.composer, enabled: true }
   };
@@ -535,6 +538,7 @@ export const setWorkspace = (
       activeRun: undefined,
       timeline: [],
       subAgents: [],
+      councils: [],
       approvals: [],
       decisions: [],
       continuousVerification: [],
@@ -614,5 +618,56 @@ export const upsertSubAgent = (
     ...model,
     projectionVersion: model.projectionVersion + 1,
     subAgents: nextSubAgents
+  };
+};
+
+export const upsertCouncil = (
+  model: HarnessReadModel,
+  patch: Partial<CouncilReadModel> & Pick<CouncilReadModel, 'councilId'>
+): HarnessReadModel => {
+  const existingList = Array.isArray(model.councils) ? model.councils : [];
+  const index = existingList.findIndex((item) => item.councilId === patch.councilId);
+  const now = Date.now();
+  const nextCouncils = [...existingList];
+  if (index >= 0) {
+    nextCouncils[index] = {
+      ...nextCouncils[index],
+      ...patch,
+      experts: patch.experts ?? nextCouncils[index].experts,
+      updatedAtMs: patch.updatedAtMs ?? now
+    };
+  } else {
+    nextCouncils.push({
+      councilId: patch.councilId,
+      topic: patch.topic ?? patch.councilId,
+      preset: patch.preset ?? 'general',
+      presetLabel: patch.presetLabel ?? '专家团',
+      state: patch.state ?? 'RUNNING',
+      phase: patch.phase ?? 'PROPOSALS',
+      experts: patch.experts ?? [],
+      startedAtMs: patch.startedAtMs ?? now,
+      updatedAtMs: patch.updatedAtMs ?? now,
+      ...(patch.runId ? { runId: patch.runId } : {}),
+      ...(patch.roundsPlanned !== undefined ? { roundsPlanned: patch.roundsPlanned } : {}),
+      ...(patch.roundsCompleted !== undefined ? { roundsCompleted: patch.roundsCompleted } : {}),
+      ...(patch.outcome ? { outcome: patch.outcome } : {}),
+      ...(patch.confidence ? { confidence: patch.confidence } : {}),
+      ...(patch.verdictPreview ? { verdictPreview: patch.verdictPreview } : {}),
+      ...(patch.chairModel ? { chairModel: patch.chairModel } : {}),
+      ...(patch.expertCount !== undefined ? { expertCount: patch.expertCount } : {}),
+      ...(patch.succeededCount !== undefined ? { succeededCount: patch.succeededCount } : {}),
+      ...(patch.failedCount !== undefined ? { failedCount: patch.failedCount } : {}),
+      ...(patch.distinctModels ? { distinctModels: patch.distinctModels } : {}),
+      ...(patch.isMultiModel !== undefined ? { isMultiModel: patch.isMultiModel } : {}),
+      ...(patch.consensusCount !== undefined ? { consensusCount: patch.consensusCount } : {}),
+      ...(patch.disagreementCount !== undefined ? { disagreementCount: patch.disagreementCount } : {}),
+      ...(patch.totalTokens !== undefined ? { totalTokens: patch.totalTokens } : {}),
+      ...(patch.durationMs !== undefined ? { durationMs: patch.durationMs } : {})
+    });
+  }
+  return {
+    ...model,
+    projectionVersion: model.projectionVersion + 1,
+    councils: nextCouncils
   };
 };

@@ -16,6 +16,10 @@ export interface ApprovalReviewLike {
   cwd?: string;
   path?: string;
   host?: string;
+  connectorId?: string;
+  connectorType?: string;
+  connectorTool?: string;
+  method?: string;
 }
 
 const REASON_LABELS: Record<string, string> = {
@@ -40,7 +44,8 @@ const REASON_LABELS: Record<string, string> = {
   JEV_ACTION_GATE_REQUIRE_APPROVAL: '本次操作的安全评估要求人工确认。',
   DANGEROUS_RECURSIVE_REMOVE: '递归或强制删除可能造成批量数据丢失。',
   COMMAND_OUTSIDE_SESSION_LEASE: 'Jev 没有放行这个会话名单外的命令，需要你授权后才会执行这一次。',
-  COMMAND_INVALID: '命令语法无法解析，需要人工复核。'
+  COMMAND_INVALID: '命令语法无法解析，需要人工复核。',
+  CONNECTOR_SIDE_EFFECT_APPROVAL_REQUIRED: '连接器外部写入操作涉及外部系统变更，需要人工确认后才执行。'
 };
 
 export const COMMAND_OUTSIDE_SESSION_LEASE = 'COMMAND_OUTSIDE_SESSION_LEASE';
@@ -60,11 +65,14 @@ export const approvalReasonLabels = (codes: string[] | undefined): string[] =>
 export const approvalMissingReviewText = '此请求未提供具体审批原因和完整参数；不能仅凭程序名或工作目录判断风险。';
 export const approvalTruncatedText = '命令预览已截断，尚不能完整核对。';
 
+const isConnectorReview = (a: ApprovalReviewLike): boolean =>
+  Boolean(a.connectorId);
+
 const isFileReview = (a: ApprovalReviewLike): boolean =>
-  a.capability === 'file.write' || a.capability === 'file.patch' || Boolean(a.path);
+  !isConnectorReview(a) && (a.capability === 'file.write' || a.capability === 'file.patch' || Boolean(a.path));
 
 const isCommandReview = (a: ApprovalReviewLike): boolean =>
-  a.capability === 'shell.execute' || a.capability === 'test.execute' || Boolean(a.command || a.commandPreview);
+  !isConnectorReview(a) && (a.capability === 'shell.execute' || a.capability === 'test.execute' || Boolean(a.command || a.commandPreview));
 
 export const approvalReviewBlock = (a: ApprovalReviewLike): string => {
   const truncated = '预览已截断，无法批准。请拒绝并让任务缩小本次操作的范围。';
@@ -88,7 +96,7 @@ export const approvalRiskLabel = (a: ApprovalReviewLike): string =>
   approvalHasDetectedRisk(a) ? '检测到风险' : '需要人工复核';
 
 export const approvalPreviewTitle = (a: ApprovalReviewLike): string =>
-  isFileReview(a) ? '文件与修改内容' : isCommandReview(a) ? '命令和参数' : '操作详情';
+  isConnectorReview(a) ? '连接器外部写入' : isFileReview(a) ? '文件与修改内容' : isCommandReview(a) ? '命令和参数' : '操作详情';
 
 export const approvalPreviewTruncation = (a: ApprovalReviewLike): string =>
   isFileReview(a) ? '修改内容预览已截断，尚不能完整核对。' : approvalTruncatedText;

@@ -17,6 +17,12 @@ import type {
   RuntimeExecutionStateResponse,
   RuntimeDashboardResponse,
   RuntimeMemoryRecord,
+  RuntimeSkillRecord,
+  RuntimeCouncilDefinition,
+  RuntimeCouncilExpertSpec,
+  RuntimeConnectorRecord,
+  RuntimeConnectorTemplate,
+  RuntimeConnectorTestResult,
   RuntimeDreamRun,
   RuntimeDreamMaintenanceStatus,
   RuntimePluginGovernanceRecord,
@@ -325,6 +331,174 @@ export const desktopBridge = {
     if (!isTauriRuntime()) return undefined;
     const response = await invoke<{ record?: RuntimeExecutionRecord }>('revoke_execution_lease', { recordId, expectedDigest });
     return response.record;
+  },
+
+  async listSkills(source?: 'all' | 'user' | 'builtin'): Promise<RuntimeSkillRecord[]> {
+    if (!isTauriRuntime()) return [];
+    const response = await invoke<{ skills?: RuntimeSkillRecord[] }>('list_skills', { source });
+    return Array.isArray(response.skills) ? response.skills : [];
+  },
+
+  async skillAction(operation: 'create' | 'update' | 'delete' | 'import', options: {
+    skillId?: string;
+    name?: string;
+    description?: string;
+    instructions?: string;
+    matches?: string[];
+    roles?: string[];
+    enabled?: boolean;
+    overwrite?: boolean;
+    markdown?: string;
+  } = {}): Promise<{ skill?: RuntimeSkillRecord; deleted?: boolean }> {
+    if (!isTauriRuntime()) return {};
+    return invoke<{ skill?: RuntimeSkillRecord; deleted?: boolean }>('skill_action', {
+      operation,
+      skillId: options.skillId,
+      name: options.name,
+      description: options.description,
+      instructions: options.instructions,
+      matches: options.matches,
+      roles: options.roles,
+      enabled: options.enabled,
+      overwrite: options.overwrite,
+      markdown: options.markdown
+    });
+  },
+
+  async listCouncils(source?: 'all' | 'user' | 'builtin'): Promise<RuntimeCouncilDefinition[]> {
+    if (!isTauriRuntime()) return [];
+    const response = await invoke<{ councils?: RuntimeCouncilDefinition[] }>('list_councils', { source });
+    return Array.isArray(response.councils) ? response.councils : [];
+  },
+
+  async councilAction(operation: 'create' | 'update' | 'delete', options: {
+    councilId?: string;
+    name?: string;
+    description?: string;
+    matches?: string[];
+    rounds?: number;
+    modelDiversity?: 'auto' | 'single' | 'prefer_distinct';
+    modelIds?: string[];
+    chairModelId?: string;
+    chairModelTier?: 'fast' | 'default' | 'reasoning';
+    experts?: RuntimeCouncilExpertSpec[];
+    enabled?: boolean;
+    overwrite?: boolean;
+  } = {}): Promise<{ council?: RuntimeCouncilDefinition; deleted?: boolean }> {
+    if (!isTauriRuntime()) return {};
+    return invoke<{ council?: RuntimeCouncilDefinition; deleted?: boolean }>('council_action', {
+      operation,
+      councilId: options.councilId,
+      name: options.name,
+      description: options.description,
+      matches: options.matches,
+      rounds: options.rounds,
+      modelDiversity: options.modelDiversity,
+      modelIds: options.modelIds,
+      chairModelId: options.chairModelId,
+      chairModelTier: options.chairModelTier,
+      experts: options.experts,
+      enabled: options.enabled,
+      overwrite: options.overwrite
+    });
+  },
+
+  async listConnectors(): Promise<{ connectors: RuntimeConnectorRecord[]; configPath?: string }> {
+    if (!isTauriRuntime()) {
+      return { connectors: [] };
+    }
+    const response = await invoke<{ connectors?: RuntimeConnectorRecord[]; configPath?: string }>('list_connectors');
+    return {
+      connectors: Array.isArray(response.connectors) ? response.connectors : [],
+      configPath: response.configPath
+    };
+  },
+
+  async listConnectorTemplates(): Promise<RuntimeConnectorTemplate[]> {
+    if (!isTauriRuntime()) {
+      return [
+        {
+          templateId: 'github',
+          id: 'github',
+          name: 'GitHub',
+          description: '查询 GitHub 仓库、Issue 与搜索问题；开启写权限后可在人工审批下创建 Issue 或发表评论。',
+          type: 'github',
+          baseUrl: 'https://api.github.com',
+          auth: { type: 'bearer', secretRef: 'env:GITHUB_TOKEN' },
+          allowWrite: true
+        },
+        {
+          templateId: 'http-rest',
+          id: 'rest-api',
+          name: '通用 REST API',
+          description: '连接任意公开 HTTPS/HTTP REST 接口，支持只读 GET 查询及审批后的 POST/PUT/PATCH/DELETE 写入。',
+          type: 'http',
+          baseUrl: 'https://api.example.com',
+          healthPath: '/',
+          auth: { type: 'bearer', secretRef: 'env:API_TOKEN' },
+          allowWrite: false
+        },
+        {
+          templateId: 'webhook',
+          id: 'webhook',
+          name: 'Webhook 通知推送',
+          description: '接入飞书、钉钉、企业微信或 Slack 等自定义 Webhook 机器人，发送消息前强制经过人工审批。',
+          type: 'http',
+          baseUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook',
+          auth: { type: 'none' },
+          allowWrite: true
+        },
+        {
+          templateId: 'mcp-http',
+          id: 'remote-mcp',
+          name: '远程 MCP 连接器',
+          description: '通过 Streamable HTTP 协议连接外部 MCP 服务，支持 Bearer/Header 认证与读写分离治理。',
+          type: 'mcp',
+          transport: 'http',
+          url: 'https://mcp.example.com/mcp',
+          auth: { type: 'bearer', secretRef: 'env:MCP_API_TOKEN' },
+          allowWrite: false
+        },
+        {
+          templateId: 'mcp-stdio',
+          id: 'local-mcp',
+          name: '本地 MCP 连接器',
+          description: '通过 Stdio 子进程运行本地 MCP Server，支持隔离环境变量与凭据映射，写工具默认需人工审批。',
+          type: 'mcp',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['-y', '@modelcontextprotocol/server-everything'],
+          allowWrite: false
+        }
+      ];
+    }
+    const response = await invoke<{ templates?: RuntimeConnectorTemplate[] }>('list_connector_templates');
+    return Array.isArray(response.templates) ? response.templates : [];
+  },
+
+  async connectorAction(
+    operation: 'create' | 'update' | 'delete' | 'enable' | 'disable' | 'test' | 'set-secret' | 'clear-secret',
+    options: {
+      connectorId?: string;
+      config?: Record<string, unknown>;
+      secretValue?: string;
+      clearSecret?: boolean;
+      overwrite?: boolean;
+    } = {}
+  ): Promise<{ connector?: RuntimeConnectorRecord; deleted?: boolean; test?: RuntimeConnectorTestResult }> {
+    if (!isTauriRuntime()) {
+      throw new Error('请在桌面客户端中管理连接器');
+    }
+    return invoke<{ connector?: RuntimeConnectorRecord; deleted?: boolean; test?: RuntimeConnectorTestResult }>('connector_action', {
+      payload: {
+        operation,
+        connectorId: options.connectorId,
+        configJson: options.config ? JSON.stringify(options.config) : undefined,
+        secretValue: options.secretValue,
+        clearSecret: options.clearSecret,
+        overwrite: options.overwrite
+      }
+    });
   },
 
   async listMemories(status?: string): Promise<RuntimeMemoryRecord[]> {

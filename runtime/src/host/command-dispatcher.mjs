@@ -2,6 +2,9 @@ import { resolveReleaseChannel } from '../release-channel.mjs';
 import { runHistoryCommand } from '../history-cli.mjs';
 import { runPresentationCommand } from '../presentation-tools.mjs';
 import { runDramaCommand } from '../drama-tools.mjs';
+import { runSkillCommand } from '../skill-tools.mjs';
+import { runCouncilCommand } from '../council-tools.mjs';
+import { runConnectorCommand } from '../connector-tools.mjs';
 import { runSupervisionCommand } from '../task-supervision.mjs';
 import {
   currentArgs,
@@ -58,6 +61,12 @@ export const IN_PROCESS_SAFE_COMMANDS = Object.freeze(new Set([
   'dream',
   'plugin',
   'plugins',
+  'skill',
+  'skills',
+  'council',
+  'councils',
+  'connector',
+  'connectors',
   'evolution',
   'evolutions',
   'snapshot'
@@ -69,6 +78,9 @@ async function executeHostCommand(cmd) {
   if (cmd === 'supervise') return runSupervisionCommand();
   if (cmd === 'presentation') return runPresentationCommand();
   if (cmd === 'drama') return runDramaCommand();
+  if (cmd === 'skill' || cmd === 'skills') return runSkillCommand();
+  if (cmd === 'council' || cmd === 'councils') return runCouncilCommand();
+  if (cmd === 'connector' || cmd === 'connectors') return runConnectorCommand();
   if (cmd === 'task') {
     const { runTask } = await import('./task-orchestrator.mjs');
     return runTask();

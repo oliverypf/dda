@@ -651,3 +651,31 @@ export const collectGitCommitScopeContext = async (
   }
   return formatGitCommitScopeSummary(summary);
 };
+
+const GIT_PUSH_QUESTION_OR_GUIDE_RE = /(?:[?？]$|(?:如何|怎么|怎样)\s*(?:推送|push)|推送(?:说明|教程|指南|方法|步骤|失败原因|报错原因|了吗)|\bhow\s+(?:to|do\s+i|can\s+i)\s+push\b)/iu;
+
+export const gitPushEvidenceGap = (goal, actions = []) => {
+  const instruction = String(goal ?? '').trim();
+  if (!instruction) return undefined;
+  if (!isGitCommitOrPushRequest(instruction) || !requestsGitPush(instruction)) return undefined;
+  if (GIT_PUSH_QUESTION_OR_GUIDE_RE.test(instruction)) return undefined;
+  let attemptedFailed = false;
+  for (const action of Array.isArray(actions) ? actions : []) {
+    if (!action || action.invocationAttempted === false || action.name !== 'shell.execute') continue;
+    if (inspectGitDeliveryShellCommand(action.command, action.args) !== 'push') continue;
+    if (action.state === 'SUCCEEDED') return undefined;
+    if (action.state === 'FAILED') attemptedFailed = true;
+  }
+  if (attemptedFailed) {
+    return {
+      status: 'FAIL',
+      reasonCode: 'GIT_PUSH_FAILED',
+      message: 'Requested git push failed and no subsequent git push succeeded.'
+    };
+  }
+  return {
+    status: 'UNCERTAIN',
+    reasonCode: 'GIT_PUSH_UNVERIFIED',
+    message: 'No successful git push was observed.'
+  };
+};

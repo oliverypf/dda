@@ -1,5 +1,5 @@
 const SENSITIVE_VALUE_FLAGS = new Set([
-  '--prompt', '--title', '--input', '--manifest', '--config-json', '--lease-network-targets'
+  '--prompt', '--title', '--input', '--manifest', '--config-json', '--lease-network-targets', '--secret-value'
 ]);
 
 export const redactRuntimeArgv = (argv) => {

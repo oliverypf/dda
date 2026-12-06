@@ -96,6 +96,8 @@ const KNOWN_EVENT_KINDS = new Set([
   'SubagentCompleted',
   'SubagentIntegrated',
   'SubagentGitAuditCheckpoint',
+  'CouncilStarted',
+  'CouncilCompleted',
   'CandidateVerificationSample', 'CandidateVerificationCompleted',
   'PlanStateChanged',
   'TaskContinuationStarted',
@@ -332,6 +334,7 @@ const emptyProjection = () => ({
   runCount: 0,
   runs: [],
   subAgents: [],
+  councils: [],
   approvals: [],
   timeline: [],
   workspace: { granted: false, rootLabel: 'Default workspace', currentPath: '', entryCount: 0, stale: false },
@@ -705,6 +708,89 @@ const applyEvent = (projection, event, runs, indexes) => {
       }
     }
   }
+  if (event.kind === 'CouncilStarted' || event.kind === 'CouncilCompleted') {
+    const councilId = text(payload.councilId, '', 120);
+    if (councilId) {
+      const key = `${event.runId}:${councilId}`;
+      const existing = indexes?.councils?.get(key) ?? projection.councils.find((item) => item.councilId === councilId && item.runId === event.runId);
+      const isCompleted = event.kind === 'CouncilCompleted';
+      const rawExperts = Array.isArray(payload.experts) ? payload.experts.slice(0, 8) : undefined;
+      const experts = rawExperts
+        ? rawExperts.map((expert) => ({
+            id: text(expert?.id, 'expert', 40),
+            name: text(expert?.name, '专家', 64),
+            role: text(expert?.role, 'Expert', 80),
+            ...(typeof expert?.model === 'string' && expert.model ? { model: text(expert.model, '', 120) } : {}),
+            ...(typeof expert?.status === 'string' && expert.status ? { status: text(expert.status, '', 24).toUpperCase() } : {}),
+            ...(Number.isInteger(expert?.roundsParticipated) && expert.roundsParticipated >= 0 ? { roundsParticipated: expert.roundsParticipated } : {}),
+            ...(Number.isInteger(expert?.totalTokens) && expert.totalTokens >= 0 ? { totalTokens: expert.totalTokens } : {})
+          }))
+        : (existing?.experts ?? []);
+      const distinctModels = Array.isArray(payload.distinctModels)
+        ? payload.distinctModels.filter((m) => typeof m === 'string' && m.trim()).slice(0, 8).map((m) => m.slice(0, 120))
+        : (existing?.distinctModels ?? []);
+      const summary = {
+        councilId,
+        runId: event.runId,
+        topic: text(payload.topic ?? existing?.topic, councilId, 240),
+        preset: text(payload.preset ?? existing?.preset, 'general', 40),
+        presetLabel: text(payload.presetLabel ?? existing?.presetLabel, '专家团', 80),
+        state: isCompleted ? 'COMPLETED' : 'RUNNING',
+        phase: isCompleted ? 'COMPLETED' : (existing?.phase ?? 'PROPOSALS'),
+        roundsPlanned: Number.isInteger(payload.roundsPlanned) && payload.roundsPlanned >= 1
+          ? payload.roundsPlanned
+          : (existing?.roundsPlanned ?? 2),
+        ...(Number.isInteger(payload.roundsCompleted) && payload.roundsCompleted >= 1
+          ? { roundsCompleted: payload.roundsCompleted }
+          : (existing?.roundsCompleted !== undefined ? { roundsCompleted: existing.roundsCompleted } : {})),
+        ...(typeof payload.outcome === 'string' && payload.outcome
+          ? { outcome: text(payload.outcome, '', 40).toUpperCase() }
+          : (existing?.outcome ? { outcome: existing.outcome } : {})),
+        ...(typeof payload.confidence === 'string' && payload.confidence
+          ? { confidence: text(payload.confidence, '', 20).toUpperCase() }
+          : (existing?.confidence ? { confidence: existing.confidence } : {})),
+        ...(typeof payload.verdictPreview === 'string' && payload.verdictPreview
+          ? { verdictPreview: text(payload.verdictPreview, '', 360) }
+          : (existing?.verdictPreview ? { verdictPreview: existing.verdictPreview } : {})),
+        ...(typeof payload.chairModel === 'string' && payload.chairModel
+          ? { chairModel: text(payload.chairModel, '', 120) }
+          : (existing?.chairModel ? { chairModel: existing.chairModel } : {})),
+        ...(Number.isInteger(payload.expertCount) && payload.expertCount >= 0
+          ? { expertCount: payload.expertCount }
+          : (existing?.expertCount !== undefined ? { expertCount: existing.expertCount } : { expertCount: experts.length })),
+        ...(Number.isInteger(payload.succeededCount) && payload.succeededCount >= 0
+          ? { succeededCount: payload.succeededCount }
+          : (existing?.succeededCount !== undefined ? { succeededCount: existing.succeededCount } : {})),
+        ...(Number.isInteger(payload.failedCount) && payload.failedCount >= 0
+          ? { failedCount: payload.failedCount }
+          : (existing?.failedCount !== undefined ? { failedCount: existing.failedCount } : {})),
+        ...(distinctModels.length ? { distinctModels } : {}),
+        ...(typeof payload.isMultiModel === 'boolean'
+          ? { isMultiModel: payload.isMultiModel }
+          : (existing?.isMultiModel !== undefined ? { isMultiModel: existing.isMultiModel } : {})),
+        ...(Number.isInteger(payload.consensusCount) && payload.consensusCount >= 0
+          ? { consensusCount: payload.consensusCount }
+          : (existing?.consensusCount !== undefined ? { consensusCount: existing.consensusCount } : {})),
+        ...(Number.isInteger(payload.disagreementCount) && payload.disagreementCount >= 0
+          ? { disagreementCount: payload.disagreementCount }
+          : (existing?.disagreementCount !== undefined ? { disagreementCount: existing.disagreementCount } : {})),
+        ...(Number.isInteger(payload.totalTokens) && payload.totalTokens >= 0
+          ? { totalTokens: payload.totalTokens }
+          : (existing?.totalTokens !== undefined ? { totalTokens: existing.totalTokens } : {})),
+        ...(Number.isInteger(payload.durationMs) && payload.durationMs >= 0
+          ? { durationMs: payload.durationMs }
+          : (existing?.durationMs !== undefined ? { durationMs: existing.durationMs } : {})),
+        experts,
+        startedAtMs: existing ? existing.startedAtMs : safeNumber(payload.startedAtMs, eventTime(event)),
+        updatedAtMs: safeNumber(payload.updatedAtMs, eventTime(event))
+      };
+      if (existing) Object.assign(existing, summary);
+      else {
+        projection.councils.push(summary);
+        indexes?.councils?.set(key, summary);
+      }
+    }
+  }
   addTimeline(projection, event, run);
 };
 
@@ -714,6 +800,7 @@ export const rebuildReadModel = async ({ events, eventStore, storagePath, runId,
   const indexes = {
     approvals: new Map(),
     subAgents: new Map(),
+    councils: new Map(),
     outcomes: new Map(),
     decisions: new Map(),
     memories: new Map(),
@@ -774,6 +861,100 @@ export const loadFreshReadModel = async ({ eventStore, storagePath } = {}) => {
   return clone(persisted);
 };
 
+const isValidPersistedProjection = (persisted) => (
+  isObject(persisted)
+  && persisted.schemaVersion === SCHEMA_VERSION
+  && persisted.projectionVersion === PROJECTION_VERSION
+  && Array.isArray(persisted.timeline)
+  && Array.isArray(persisted.runs)
+  && Array.isArray(persisted.approvals)
+  && Array.isArray(persisted.subAgents)
+  && Array.isArray(persisted.outcomes)
+  && Array.isArray(persisted.decisions)
+  && Array.isArray(persisted.memories)
+  && Array.isArray(persisted.executionRecords)
+  && Array.isArray(persisted.unknownEventKinds)
+  && isObject(persisted.lastEventSequence)
+  && Number.isInteger(persisted.sourceEventCount)
+  && persisted.projectionChecksum === digest(projectionUnsigned(persisted))
+);
+
+/**
+ * Load a persisted read-model projection and incrementally catch up only newly
+ * appended run sequences (`sequence > persistedSeq`) instead of replaying the
+ * entire historical event store on every dashboard refresh. Falls back to a
+ * full rebuild whenever the cache is missing, invalid, or non-append-only.
+ */
+export const loadOrCatchUpReadModel = async ({ eventStore, storagePath, now = Date.now } = {}) => {
+  if (!eventStore) throw new Error('READ_MODEL_EVENT_SOURCE_REQUIRED');
+  if (!storagePath) return rebuildReadModel({ eventStore, now });
+  await eventStore.load?.();
+  const persisted = await readPersistentJsonFile(storagePath);
+  const summary = eventStore.summary?.();
+  if (!isValidPersistedProjection(persisted) || !isObject(summary) || !isObject(summary.lastSequenceByRun)) {
+    return rebuildReadModel({ eventStore, storagePath, now });
+  }
+  if (persisted.sourceEventCount === summary.eventCount
+    && canonical(persisted.lastEventSequence) === canonical(summary.lastSequenceByRun)) {
+    return persisted;
+  }
+  if (typeof eventStore.iterate !== 'function' || summary.eventCount < persisted.sourceEventCount) {
+    return rebuildReadModel({ eventStore, storagePath, now });
+  }
+  const summarySeqs = summary.lastSequenceByRun;
+  for (const [existingRunId, prevSeq] of Object.entries(persisted.lastEventSequence)) {
+    const nextSeq = summarySeqs[existingRunId];
+    if (!Number.isInteger(nextSeq) || nextSeq < prevSeq) {
+      return rebuildReadModel({ eventStore, storagePath, now });
+    }
+  }
+  const changedRuns = Object.entries(summarySeqs)
+    .filter(([candidateRunId, nextSeq]) => Number.isInteger(nextSeq) && nextSeq > (persisted.lastEventSequence[candidateRunId] ?? 0))
+    .sort(([left], [right]) => left.localeCompare(right));
+  if (!changedRuns.length) {
+    return rebuildReadModel({ eventStore, storagePath, now });
+  }
+
+  const projection = clone(persisted);
+  const runs = new Map(projection.runs.map((run) => [run.runId, run]));
+  const indexes = {
+    approvals: new Map(projection.approvals.map((item) => [item.requestId, item])),
+    subAgents: new Map(projection.subAgents.map((item) => [`${item.runId}:${item.agentId}`, item])),
+    outcomes: new Map(projection.outcomes.map((item) => [item.outcomeId, item])),
+    decisions: new Map(projection.decisions.map((item) => [item.decisionId, item])),
+    memories: new Map(projection.memories.map((item) => [item.memoryId, item])),
+    executionRecords: new Map(projection.executionRecords.map((item) => [item.recordId, item]))
+  };
+  for (const [changedRunId, targetSeq] of changedRuns) {
+    const prevSeq = persisted.lastEventSequence[changedRunId] ?? 0;
+    let expectedSeq = prevSeq + 1;
+    for await (const event of eventStore.iterate({ runId: changedRunId, minSequence: prevSeq, limit: 1000 })) {
+      if (event.runId !== changedRunId || event.sequence !== expectedSeq) {
+        return rebuildReadModel({ eventStore, storagePath, now });
+      }
+      applyEvent(projection, event, runs, indexes);
+      projection.lastEventSequence[changedRunId] = event.sequence;
+      expectedSeq += 1;
+    }
+    if (expectedSeq - 1 !== targetSeq) {
+      return rebuildReadModel({ eventStore, storagePath, now });
+    }
+  }
+  projection.runs = [...runs.values()].sort((left, right) => left.runId.localeCompare(right.runId));
+  projection.runCount = projection.runs.length;
+  projection.timeline.sort((left, right) => left.createdAtMs - right.createdAtMs || left.eventId.localeCompare(right.eventId));
+  projection.unknownEventKinds.sort();
+  projection.sourceEventCount = Object.values(projection.lastEventSequence)
+    .reduce((total, sequence) => total + safeNumber(sequence), 0);
+  if (projection.sourceEventCount !== summary.eventCount) {
+    return rebuildReadModel({ eventStore, storagePath, now });
+  }
+  projection.rebuiltAtMs = safeNumber(now(), 0);
+  projection.projectionChecksum = digest(projectionUnsigned(projection));
+  await persistJsonFile(storagePath, projection);
+  return clone(projection);
+};
+
 export const replayRun = async ({ runId, events, eventStore, storagePath, now = Date.now } = {}) => {
   if (typeof runId !== 'string' || !runId.trim()) throw new Error('READ_MODEL_RUN_ID_REQUIRED');
   if (events === undefined && !eventStore) throw new Error('READ_MODEL_EVENT_SOURCE_REQUIRED');
@@ -820,6 +1001,7 @@ export const pageProjectionTimeline = (projection, { cursor = 0, limit = 200 } =
 export const createReadModelRebuilder = (options = {}) => ({
   rebuild: (input = {}) => rebuildReadModel({ ...options, ...input }),
   loadFresh: (input = {}) => loadFreshReadModel({ ...options, ...input }),
+  loadOrCatchUp: (input = {}) => loadOrCatchUpReadModel({ ...options, ...input }),
   replayRun: (input = {}) => replayRun({ ...options, ...input }),
   projectionCheck: (input = {}) => projectionCheck({ ...options, ...input }),
   pageTimeline: (projection, input = {}) => pageProjectionTimeline(projection, input)

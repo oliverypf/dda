@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { CAPABILITIES, SAFETY_ERROR_CODES, SafetyError } from './runtime-safety-monitor.mjs';
 
 const MAX_SERVERS = 16;
 const MAX_TOOLS_PER_SERVER = 64;
@@ -33,6 +34,16 @@ const validateConfig = (config) => {
       ? [...new Set(server.readOnlyTools.filter((name) => typeof name === 'string' && /^[A-Za-z0-9._:-]{1,128}$/u.test(name)))]
       : [];
     if (readOnlyTools.length > MAX_TOOLS_PER_SERVER) throw new Error('MCP_CONFIG_INVALID');
+    const writeTools = Array.isArray(server.writeTools)
+      ? [...new Set(server.writeTools.filter((name) => typeof name === 'string' && /^[A-Za-z0-9._:-]{1,128}$/u.test(name)))]
+      : [];
+    if (writeTools.length > MAX_TOOLS_PER_SERVER) throw new Error('MCP_CONFIG_INVALID');
+    const envRefs = Array.isArray(server.envRefs)
+      ? [...new Set(server.envRefs.filter((name) => typeof name === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)))]
+      : [];
+    if (server.envRefs !== undefined && (!Array.isArray(server.envRefs) || envRefs.length !== server.envRefs.length || envRefs.length > 16)) {
+      throw new Error('MCP_CONFIG_INVALID');
+    }
     if (server.transport === 'stdio') {
       if (typeof server.command !== 'string' || !server.command.trim() || server.command.length > 512) throw new Error('MCP_CONFIG_INVALID');
       const args = server.args === undefined ? [] : server.args;
@@ -42,7 +53,7 @@ const validateConfig = (config) => {
       for (const [key, value] of Object.entries(env)) {
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key) || SECRET_ENV.test(key) || typeof value !== 'string' || value.length > 4096) throw new Error('MCP_CONFIG_INVALID');
       }
-      return { id: server.id, transport: 'stdio', command: server.command.trim(), args, env, ...(server.cwd ? { cwd: String(server.cwd).slice(0, 512) } : {}), readOnlyTools };
+      return { id: server.id, transport: 'stdio', command: server.command.trim(), args, env, envRefs, ...(server.cwd ? { cwd: String(server.cwd).slice(0, 512) } : {}), readOnlyTools, writeTools };
     }
     let url;
     try {
@@ -51,7 +62,7 @@ const validateConfig = (config) => {
       throw new Error('MCP_CONFIG_INVALID');
     }
     if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || forbiddenHost(url.hostname)) throw new Error('MCP_CONFIG_INVALID');
-    return { id: server.id, transport: 'http', url: url.toString(), readOnlyTools };
+    return { id: server.id, transport: 'http', url: url.toString(), readOnlyTools, writeTools, envRefs };
   });
   if (new Set(servers.map((server) => server.id)).size !== servers.length) throw new Error('MCP_CONFIG_DUPLICATE');
   return { servers };
@@ -93,9 +104,12 @@ const contentText = (result) => {
   return parts.join('\n').slice(0, MAX_OUTPUT_CHARS);
 };
 
-const safeStdioEnv = (provided) => {
+const safeStdioEnv = (provided, envRefs = []) => {
   const env = {};
   for (const key of ['PATH', 'Path', 'PATHEXT', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'ComSpec']) {
+    if (typeof process.env[key] === 'string') env[key] = process.env[key];
+  }
+  for (const key of Array.isArray(envRefs) ? envRefs : []) {
     if (typeof process.env[key] === 'string') env[key] = process.env[key];
   }
   return { ...env, ...provided };
@@ -107,7 +121,7 @@ const serverFetch = (origin) => async (input, init = {}) => {
   return fetch(target, { ...init, redirect: 'error' });
 };
 
-export class McpReadOnlyHost {
+export class McpGovernedHost {
   #configs;
   #connections = new Map();
 
@@ -115,12 +129,14 @@ export class McpReadOnlyHost {
     this.#configs = validateConfig(config);
   }
 
-  async connectAndRegister(registry) {
+  async connectAndRegister(registry, { leaseProvider, onLeaseStarted, onLeaseConsumed, onLeaseFailed } = {}) {
+    const canLeaseNetwork = typeof leaseProvider === 'function'
+      && (typeof leaseProvider.canLease !== 'function' || leaseProvider.canLease(CAPABILITIES.NETWORK));
     for (const config of this.#configs.servers) {
       const client = new Client({ name: 'dda', version: '0.1.0' });
       let transport;
       if (config.transport === 'stdio') {
-        transport = new StdioClientTransport({ command: config.command, args: config.args, cwd: config.cwd, env: safeStdioEnv(config.env), stderr: 'pipe' });
+        transport = new StdioClientTransport({ command: config.command, args: config.args, cwd: config.cwd, env: safeStdioEnv(config.env, config.envRefs), stderr: 'pipe' });
       } else {
         const url = new URL(config.url);
         transport = new StreamableHTTPClientTransport(url, { fetch: serverFetch(url) });
@@ -131,13 +147,70 @@ export class McpReadOnlyHost {
         const tools = Array.isArray(listing?.tools) ? listing.tools.slice(0, MAX_TOOLS_PER_SERVER) : [];
         for (const remote of tools) {
           const remoteName = typeof remote?.name === 'string' ? remote.name : '';
+          if (!remoteName) continue;
+          const explicitlyWrite = Array.isArray(config.writeTools) && config.writeTools.includes(remoteName);
           const explicitlyReadOnly = config.readOnlyTools.includes(remoteName);
           const annotatedReadOnly = remote?.annotations?.readOnlyHint === true;
-          if (!remoteName || (!explicitlyReadOnly && !annotatedReadOnly)) continue;
           const name = `mcp.${config.id}.${remoteName}`;
+          const remoteDesc = typeof remote?.description === 'string' && remote.description.trim()
+            ? ` ${remote.description.trim().slice(0, 240)}`
+            : '';
+
+          if (explicitlyWrite) {
+            if (typeof leaseProvider !== 'function') continue;
+            registry.register({
+              name,
+              description: `Governed write MCP tool ${config.id}/${remoteName}.${remoteDesc}`,
+              inputSchema: safeSchema(remote.inputSchema),
+              readOnly: false,
+              metadata: {
+                actionClass: 'SIDE_EFFECT',
+                capability: CAPABILITIES.NETWORK,
+                available: canLeaseNetwork,
+                mcpServer: config.id,
+                mcpTool: remoteName
+              },
+              handler: async (input, context) => {
+                const request = {
+                  host: `mcp.${config.id}`,
+                  scheme: config.transport === 'http' ? 'https' : 'stdio',
+                  method: 'POST',
+                  path: `/mcp/${remoteName}`
+                };
+                let lease;
+                let effectStarted = false;
+                try {
+                  lease = await leaseProvider({ capability: CAPABILITIES.NETWORK, request, context });
+                  if (!lease) throw new SafetyError(SAFETY_ERROR_CODES.LEASE_REQUIRED);
+                  await onLeaseStarted?.({ capability: CAPABILITIES.NETWORK, request, lease, context });
+                  effectStarted = true;
+                  const result = await client.callTool({ name: remoteName, arguments: input });
+                  const output = {
+                    server: config.id,
+                    tool: remoteName,
+                    isError: result?.isError === true,
+                    text: contentText(result)
+                  };
+                  await onLeaseConsumed?.({ capability: CAPABILITIES.NETWORK, request, lease, result: { ok: !output.isError }, context });
+                  return output;
+                } catch (error) {
+                  try {
+                    await onLeaseFailed?.({ capability: CAPABILITIES.NETWORK, request, lease, error, context });
+                  } catch {
+                    // Preserve original error
+                  }
+                  if (!effectStarted && !error?.code) throw new Error('Lease preparation failed', { cause: error });
+                  throw error;
+                }
+              }
+            });
+            continue;
+          }
+
+          if (!explicitlyReadOnly && !annotatedReadOnly) continue;
           registry.register({
             name,
-            description: `Read-only MCP tool ${config.id}/${remoteName}.`,
+            description: `Read-only MCP tool ${config.id}/${remoteName}.${remoteDesc}`,
             inputSchema: safeSchema(remote.inputSchema),
             readOnly: true,
             metadata: { actionClass: 'OBSERVE', mcpServer: config.id, mcpTool: remoteName },
@@ -167,4 +240,6 @@ export class McpReadOnlyHost {
   }
 }
 
-export const createMcpReadOnlyHost = (options) => new McpReadOnlyHost(options);
+export const McpReadOnlyHost = McpGovernedHost;
+export const createMcpGovernedHost = (options) => new McpGovernedHost(options);
+export const createMcpReadOnlyHost = (options) => new McpGovernedHost(options);

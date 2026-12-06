@@ -1,7 +1,7 @@
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PluginRegistry } from '../plugins/registry.mjs';
-import { MAX_BOUNDED_OUTPUT, RuntimeSafetyMonitor } from '../runtime-safety-monitor.mjs';
+import { ACTIONS, CAPABILITIES, MAX_BOUNDED_OUTPUT, RuntimeSafetyMonitor } from '../runtime-safety-monitor.mjs';
 import { createPlatformExecutor } from '../platform/executor.mjs';
 import { executorDescriptor } from '../platform/platform-identity.mjs';
 import { createPlatformPaths } from '../platform/paths.mjs';
@@ -26,10 +26,18 @@ import { isClassifiedLeaseFailure } from '../lease-failure.mjs';
 import { executionDigest } from '../execution-state-store.mjs';
 import { sha256Digest } from '../trajectory-store.mjs';
 import { createMcpReadOnlyHost, loadMcpConfig } from '../mcp-host.mjs';
+import { loadAndCreateConnectorHost } from '../connector-host.mjs';
+import { buildConnectorPromptGuidance } from '../connector-tools.mjs';
+import { defaultConnectorSecretsPath, defaultConnectorsConfigPath } from '../connector-store.mjs';
 import { registerPresentationTools } from '../presentation-tools.mjs';
 import { registerDramaTools } from '../drama-tools.mjs';
+import { registerSkillTools } from '../skill-tools.mjs';
+import { loadUserSkillManifests } from '../skill-store.mjs';
+import { registerCouncilManagementTools } from '../council-tools.mjs';
+import { loadUserCouncilManifests } from '../council-store.mjs';
 import { createPlaywrightWorkerHost, registerPlaywrightTools } from '../playwright-host.mjs';
 import { createSubagentCoordinator, registerSubagentTools, selectSubagentModelEntry, subagentsPlugin } from '../subagent-runtime.mjs';
+import { councilPlugin, createExpertCouncilCoordinator, registerCouncilTools } from '../expert-council.mjs';
 import { requestsRepair } from '../task-safety-precheck.mjs';
 import { isGitCommitOrPushRequest } from '../git-commit-scope.mjs';
 import { classifyReadOnlyGitCommand } from '../decision/workspace-context.mjs';
@@ -180,10 +188,14 @@ export function buildHostProtectedPaths({
       join(hostConfigDir, 'computer-access.json'),
       join(hostConfigDir, 'model-config.json'),
       join(hostConfigDir, 'mcp.json'),
+      join(hostConfigDir, 'connectors.json'),
+      join(hostConfigDir, 'connector-secrets.json'),
       join(hostConfigDir, 'secrets.json'),
       join(hostConfigDir, 'provider-secrets.json'),
       join(hostConfigDir, 'journal'),
-      join(hostConfigDir, 'plugins')
+      join(hostConfigDir, 'plugins'),
+      join(hostConfigDir, 'skills'),
+      join(hostConfigDir, 'councils')
     ] : []),
     ...runtimeStorePaths,
     ...runtimeStorePaths.flatMap((value) => [`${value}-wal`, `${value}-shm`, `${value}.lock`])
@@ -257,6 +269,7 @@ export async function wireTaskWorkspaceAndPlugins({
   decisionEngine,
   decisionConfig,
   mcpConfigPath,
+  connectorsConfigPath,
   leaseTtlMs,
   requestApproval,
   cancelSubagentApproval,
@@ -280,6 +293,8 @@ export async function wireTaskWorkspaceAndPlugins({
   evolutionVerificationToken,
   pluginGovernanceStore,
   pluginRoot,
+  skillsDir,
+  councilsDir,
   logger
 }) {
   const workspaceExcludedPaths = [...runtimeStorePaths, ...runtimeStorePaths.map((value) => `${value}.lock`)];
@@ -479,7 +494,6 @@ export async function wireTaskWorkspaceAndPlugins({
   if (approvalInterface) registerUserClarificationTool(toolRegistry, clarificationSession);
 
   const mcpHost = createMcpReadOnlyHost({ config: await loadMcpConfig(mcpConfigPath) });
-  await mcpHost.connectAndRegister(toolRegistry);
 
   let playwrightHost;
   if (approvedNetworkTargets.length > 0) {
@@ -506,7 +520,7 @@ export async function wireTaskWorkspaceAndPlugins({
           intentId: context.intent.recordId,
           leaseId: context.leaseRecordId
         }, { capability: event.capability, scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest });
-        context.preExecutionObservation = leasedAudit.checkpoint?.observation ?? leasedAudit.event?.payload?.observation;
+        context.preExecutionObservation = leasedAudit.observation ?? leasedAudit.checkpoint?.observation ?? leasedAudit.event?.payload?.observation;
         context.preExecutionStartedAtMs = Number.isFinite(context.preExecutionObservation?.observedAtMs)
           ? Math.min(leaseStartedAtMs, context.preExecutionObservation.observedAtMs)
           : leaseStartedAtMs;
@@ -538,8 +552,8 @@ export async function wireTaskWorkspaceAndPlugins({
         const context = approvalContexts.get(contextKey);
         if (!context?.leaseRecordId) return;
         const ok = event.result?.ok === true;
-        const readOnlyAction = event.capability === 'shell.execute'
-          && Boolean(classifyReadOnlyGitCommand(event.request));
+        const readOnlyAction = event.capability === CAPABILITIES.NETWORK
+          || (event.capability === 'shell.execute' && Boolean(classifyReadOnlyGitCommand(event.request)));
         const executedAudit = await appendGitAuditCheckpoint(ok ? 'ACTION_EXECUTED' : 'ACTION_FAILED', {
           operationId: context.intent.operationId,
           intentId: context.intent.recordId,
@@ -550,7 +564,7 @@ export async function wireTaskWorkspaceAndPlugins({
           scopeSnapshotDigest: context.scopeSnapshot?.snapshotDigest,
           ...(readOnlyAction ? { readOnly: true } : {})
         });
-        const postObservation = executedAudit.checkpoint?.observation ?? executedAudit.event?.payload?.observation;
+        const postObservation = executedAudit.observation ?? executedAudit.checkpoint?.observation ?? executedAudit.event?.payload?.observation;
         const postExecutionCompletedAtMs = Date.now();
         let observed = compareGitObservations(
           context.preExecutionObservation,
@@ -612,6 +626,41 @@ export async function wireTaskWorkspaceAndPlugins({
           }).catch(() => null);
           if (attributed) observed = attributed;
         }
+        const isAuthorizedInProcessFileWrite = () => {
+          if (event.capability !== CAPABILITIES.WRITE_FILE) return false;
+          if (event.result?.ok !== true || event.result?.action !== ACTIONS.WRITE_FILE) return false;
+          if (typeof event.result?.path !== 'string' || !event.result.path.trim()) return false;
+          const allowedRoots = context.scopeSnapshot?.allowedPathRoots;
+          if (!Array.isArray(allowedRoots) || allowedRoots.length === 0) return false;
+          const currentWorkspaceRoot = getWorkspaceRoot();
+          if (!currentWorkspaceRoot) return false;
+          const resolvedTarget = resolve(currentWorkspaceRoot, event.result.path);
+          const rel = relative(resolve(currentWorkspaceRoot), resolvedTarget).replaceAll('\\', '/').replace(/^\.\//u, '');
+          if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return false;
+          const normalizedRel = process.platform === 'win32' ? rel.toLowerCase() : rel;
+          return allowedRoots.includes(sha256Digest(normalizedRel));
+        };
+        if (
+          !observed.ok
+          && observed.observationComplete
+          && !observed.metadataChanged
+          && !observed.securityMetadataChanged
+          && observed.outOfScopePathDigests.length > 0
+          && isAuthorizedInProcessFileWrite()
+        ) {
+          // RestrictedWindowsExecutor.#write performs an in-process single-path
+          // fs write to an authorized, canonicalized target and cannot spawn
+          // subprocesses or mutate other repository files. When Git metadata is
+          // untouched and only unrelated working-tree paths changed during the
+          // pre/post snapshot window, attribute them as external workspace drift
+          // rather than falsely failing the write with SCOPE_VIOLATION.
+          observed = {
+            ...observed,
+            ok: true,
+            externalWorkspaceDriftObserved: true,
+            externalWorkspaceDriftCount: observed.outOfScopePathDigests.length
+          };
+        }
         if (observed.auditDegraded) {
           await appendGitAuditCheckpoint('ACTION_OBSERVATION_DEGRADED', {
             operationId: context.intent.operationId,
@@ -645,8 +694,19 @@ export async function wireTaskWorkspaceAndPlugins({
             auditStatus: 'SCOPE_VIOLATION',
             scopeResult: observed
           });
-          const scopeErr = new Error('SCOPE_VIOLATION');
+          const scopeReasons = [];
+          if (observed.outOfScopePathDigests.length > 0) scopeReasons.push(`outOfScopePaths=${observed.outOfScopePathDigests.length}`);
+          if (observed.securityMetadataChanged) scopeReasons.push('gitSecurityMetadataChanged=true');
+          else if (observed.metadataChanged) scopeReasons.push('gitMetadataChanged=true');
+          if (ok) scopeReasons.push('effectApplied=true');
+          const scopeErr = new Error(scopeReasons.length > 0 ? `SCOPE_VIOLATION: ${scopeReasons.join(', ')}` : 'SCOPE_VIOLATION');
           scopeErr.code = 'SCOPE_VIOLATION';
+          scopeErr.scopeDetails = {
+            outOfScopePathCount: observed.outOfScopePathDigests.length,
+            metadataChanged: observed.metadataChanged === true,
+            securityMetadataChanged: observed.securityMetadataChanged === true,
+            effectApplied: ok
+          };
           throw scopeErr;
         }
         const outcomeDigest = sha256Digest(JSON.stringify(event.result ?? {}));
@@ -660,6 +720,10 @@ export async function wireTaskWorkspaceAndPlugins({
           ...(observed.concurrentGitMutationAttributed === true ? {
             concurrentGitMutationAttributed: true,
             attributedLeaseIds: observed.attributedLeaseIds
+          } : {}),
+          ...(observed.externalWorkspaceDriftObserved === true ? {
+            externalWorkspaceDriftObserved: true,
+            externalWorkspaceDriftCount: observed.externalWorkspaceDriftCount
           } : {}),
           ...(event.result?.timedOut === true ? { timedOut: true } : {}),
           ...(event.result?.aborted === true ? { aborted: true } : {}),
@@ -741,6 +805,11 @@ export async function wireTaskWorkspaceAndPlugins({
       }
   };
 
+  await mcpHost.connectAndRegister(toolRegistry, {
+    leaseProvider,
+    ...leaseHooks
+  });
+
   registerPresentationTools(toolRegistry, {
     leaseProvider,
     monitor,
@@ -751,6 +820,47 @@ export async function wireTaskWorkspaceAndPlugins({
     monitor,
     ...leaseHooks
   });
+  registerSkillTools(toolRegistry, {
+    skillsDir,
+    leaseProvider,
+    ...leaseHooks
+  });
+  registerCouncilManagementTools(toolRegistry, {
+    councilsDir,
+    leaseProvider,
+    ...leaseHooks
+  });
+
+  const resolvedConnectorsPath = connectorsConfigPath || defaultConnectorsConfigPath();
+  const resolvedConnectorSecretsPath = defaultConnectorSecretsPath();
+  let connectorHost;
+  let connectorStatuses = [];
+  try {
+    connectorHost = await loadAndCreateConnectorHost({
+      configPath: resolvedConnectorsPath,
+      secretsPath: resolvedConnectorSecretsPath
+    });
+    const connected = await connectorHost.connectAndRegister(toolRegistry, {
+      leaseProvider,
+      ...leaseHooks
+    });
+    connectorStatuses = connected.statuses;
+    if (connectorStatuses.length > 0) {
+      emitEvent('connectors.loaded', {
+        count: connectorStatuses.length,
+        ready: connectorStatuses.filter((item) => item.state === 'READY').length,
+        connectors: connectorStatuses.map((item) => ({
+          id: item.id,
+          type: item.type,
+          state: item.state,
+          toolCount: item.tools.length,
+          ...(item.error ? { error: item.error } : {})
+        }))
+      });
+    }
+  } catch (error) {
+    logger?.warn?.(`connectors load warning | runId=${runId} | error=${error instanceof Error ? error.message : String(error)}`);
+  }
 
   const plugins = [
     readonlyWorkspacePlugin(workspace),
@@ -930,6 +1040,8 @@ export async function wireTaskWorkspaceAndPlugins({
   const loadedDynamicManifests = dynamicRecords
     .filter((record) => loadedPluginIds.has(record.pluginId) && record.manifest)
     .map((record) => record.manifest);
+  const loadedUserSkillManifests = await loadUserSkillManifests(skillsDir);
+  const loadedUserCouncilManifests = await loadUserCouncilManifests(councilsDir);
 
   const modelUsageScope = getWorkspaceRoot() || 'default-workspace';
   const recordModelUsage = async (sample) => {
@@ -960,11 +1072,15 @@ export async function wireTaskWorkspaceAndPlugins({
       sensitivity: 'INTERNAL'
     });
   };
+  const connectorGuidance = buildConnectorPromptGuidance(connectorStatuses);
+  const effectiveCustomInstructions = [modelConfig.customInstructions, connectorGuidance]
+    .filter((part) => typeof part === 'string' && part.trim())
+    .join('\n\n') || undefined;
   const activeModelProvider = withCustomInstructions(withModelUsage(root.modelProvider, {
     scope: modelUsageScope,
     onUsage: recordModelUsage,
     onRecordingError: (code) => logger.warn(`model usage telemetry gap | runId=${runId} | modelId=${defaultModelId} | code=${code}`)
-  }), modelConfig.customInstructions);
+  }), effectiveCustomInstructions);
   if (activeModelProvider?.model) {
     setCurrentModelIdentity({
       provider: activeModelProvider.provider,
@@ -1039,6 +1155,21 @@ export async function wireTaskWorkspaceAndPlugins({
   await root.plugin(subagentsPlugin(subagentCoordinator));
   registerSubagentTools(toolRegistry, subagentCoordinator);
 
+  const councilCoordinator = createExpertCouncilCoordinator({
+    runId,
+    subagentCoordinator,
+    modelProvider: activeModelProvider,
+    resolveModelProvider: resolveSubagentModelProvider,
+    modelConfig,
+    councilsDir,
+    emitEvent,
+    trajectory,
+    parentSignal: taskAbortController.signal,
+    logger
+  });
+  await root.plugin(councilPlugin(councilCoordinator));
+  registerCouncilTools(toolRegistry, councilCoordinator);
+
   return {
     root,
     getAccessMode,
@@ -1054,14 +1185,19 @@ export async function wireTaskWorkspaceAndPlugins({
     leaseProvider,
     toolRegistry,
     mcpHost,
+    connectorHost,
+    connectorStatuses,
     playwrightHost,
     subagentCoordinator,
+    councilCoordinator,
     evolutionEvaluator,
     evolutionEvaluationError,
     pluginGovernance,
     dynamicPluginLoader,
     dynamicPluginResults,
     loadedDynamicManifests,
+    loadedUserSkillManifests,
+    loadedUserCouncilManifests,
     activeModelProvider
   };
 }

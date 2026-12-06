@@ -120,6 +120,16 @@ export function createPlatformPaths(env = process.env, options = {}) {
     return data ? joinPlatform(data, 'plugins') : undefined;
   };
 
+  const skillsDir = () => {
+    const data = dataDir();
+    return data ? joinPlatform(data, 'skills') : undefined;
+  };
+
+  const councilsDir = () => {
+    const data = dataDir();
+    return data ? joinPlatform(data, 'councils') : undefined;
+  };
+
   const modelConfigPath = () => {
     if (portable && configOverride) return resolvePlatform(configOverride, true);
     if (!portable) {
@@ -130,6 +140,21 @@ export function createPlatformPaths(env = process.env, options = {}) {
     }
     const dir = configDir();
     return dir ? joinPlatform(dir, 'model-config.json') : undefined;
+  };
+
+  const connectorsOverride = typeof options.connectorsConfigPath === 'string' && options.connectorsConfigPath.trim()
+    ? options.connectorsConfigPath.trim()
+    : (typeof env.DDA_CONNECTORS_CONFIG === 'string' ? env.DDA_CONNECTORS_CONFIG.trim() : '');
+
+  const connectorsConfigPath = () => {
+    if (connectorsOverride) return resolvePlatform(connectorsOverride, portable);
+    const dir = configDir();
+    return dir ? joinPlatform(dir, 'connectors.json') : undefined;
+  };
+
+  const connectorSecretsPath = () => {
+    const dir = configDir();
+    return dir ? joinPlatform(dir, 'connector-secrets.json') : undefined;
   };
 
   const resolveStore = (name) => {
@@ -148,7 +173,11 @@ export function createPlatformPaths(env = process.env, options = {}) {
     cacheDir,
     logDir,
     pluginDir,
+    skillsDir,
+    councilsDir,
     modelConfigPath,
+    connectorsConfigPath,
+    connectorSecretsPath,
     resolveStore
   };
 }

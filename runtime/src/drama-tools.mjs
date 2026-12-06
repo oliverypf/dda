@@ -335,6 +335,178 @@ function siblingPathWithExt(basePath, newExt) {
   return `${basePath.slice(0, basePath.length - ext.length)}${newExt}`;
 }
 
+export function applyDramaPatchOps(baseSpec, ops) {
+  if (!baseSpec || typeof baseSpec !== 'object' || Array.isArray(baseSpec)) {
+    throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama.patch base spec is missing');
+  }
+  if (!Array.isArray(ops) || ops.length === 0) {
+    throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama.patch ops must be a non-empty array');
+  }
+  const next = structuredClone(baseSpec);
+  if (!Array.isArray(next.scenes)) next.scenes = [];
+  if (!Array.isArray(next.characters)) next.characters = [];
+  const applied = [];
+
+  for (let i = 0; i < ops.length; i += 1) {
+    const op = ops[i];
+    const kind = typeof op?.op === 'string' ? op.op.trim() : '';
+    if (kind === 'update_meta') {
+      const patch = op.meta ?? op.patch;
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] update_meta requires meta/patch object`);
+      for (const [k, v] of Object.entries(patch)) {
+        if (k === 'scenes' || k === 'characters') continue;
+        if (v === null) delete next[k];
+        else next[k] = structuredClone(v);
+      }
+      applied.push('update_meta');
+      continue;
+    }
+    if (kind === 'update_character') {
+      const charId = typeof op.characterId === 'string' ? op.characterId.trim() : '';
+      const patch = op.characterData ?? op.patch;
+      if (!charId || !patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] update_character requires characterId and characterData/patch`);
+      }
+      const idx = next.characters.findIndex((c) => c?.id === charId);
+      if (idx < 0) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] character "${charId}" not found`);
+      }
+      next.characters[idx] = { ...next.characters[idx], ...structuredClone(patch), id: charId };
+      applied.push(`update_character:${charId}`);
+      continue;
+    }
+    if (kind === 'update_scene' || kind === 'replace_scene' || kind === 'remove_scene') {
+      const sceneNum = Number(op.scene);
+      if (!Number.isInteger(sceneNum) || sceneNum < 1 || sceneNum > next.scenes.length) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] scene index ${op.scene} out of range 1..${next.scenes.length}`);
+      }
+      const idx = sceneNum - 1;
+      if (kind === 'remove_scene') {
+        if (next.scenes.length <= 1) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama.patch cannot remove the last remaining scene');
+        }
+        next.scenes.splice(idx, 1);
+        applied.push(`remove_scene:${sceneNum}`);
+      } else if (kind === 'replace_scene') {
+        const scenePayload = op.sceneData ?? op.data;
+        if (!scenePayload || typeof scenePayload !== 'object' || Array.isArray(scenePayload)) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] replace_scene requires sceneData/data object`);
+        }
+        next.scenes[idx] = structuredClone(scenePayload);
+        applied.push(`replace_scene:${sceneNum}`);
+      } else {
+        const patch = op.sceneData ?? op.patch;
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] update_scene requires sceneData/patch object`);
+        }
+        const merged = { ...next.scenes[idx] };
+        for (const [k, v] of Object.entries(patch)) {
+          if (v === null) delete merged[k];
+          else merged[k] = structuredClone(v);
+        }
+        next.scenes[idx] = merged;
+        applied.push(`update_scene:${sceneNum}`);
+      }
+      continue;
+    }
+    if (kind === 'insert_scene') {
+      const scenePayload = op.sceneData ?? op.data;
+      if (!scenePayload || typeof scenePayload !== 'object' || Array.isArray(scenePayload)) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] insert_scene requires sceneData/data object`);
+      }
+      const insertAt = op.index === undefined ? next.scenes.length : Number(op.index) - 1;
+      if (!Number.isInteger(insertAt) || insertAt < 0 || insertAt > next.scenes.length) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] insert_scene index ${op.index} out of range 1..${next.scenes.length + 1}`);
+      }
+      next.scenes.splice(insertAt, 0, structuredClone(scenePayload));
+      applied.push(`insert_scene:${insertAt + 1}`);
+      continue;
+    }
+    throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] unsupported op "${kind}"`);
+  }
+  return { spec: next, applied };
+}
+
+const dramaScenePatchSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: dramaSpecSchema.properties.scenes.items.properties
+};
+
+const dramaCharacterPatchSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: dramaSpecSchema.properties.characters.items.properties
+};
+
+const dramaMetaPatchSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: Object.fromEntries(
+    Object.entries(dramaSpecSchema.properties).filter(([k]) => k !== 'scenes' && k !== 'characters')
+  )
+};
+
+const dramaPatchInputSchema = {
+  type: 'object',
+  required: ['path', 'ops'],
+  additionalProperties: false,
+  properties: {
+    path: {
+      type: 'string',
+      minLength: 5,
+      maxLength: 512,
+      description: 'Exact workspace-relative path of the .mp4, .webm, or .html drama built earlier in THIS run via drama.build.'
+    },
+    ops: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 24,
+      description: 'Ordered incremental patch operations (1-based scene indices).',
+      items: {
+        type: 'object',
+        required: ['op'],
+        additionalProperties: false,
+        properties: {
+          op: { type: 'string', enum: ['update_scene', 'replace_scene', 'insert_scene', 'remove_scene', 'update_character', 'update_meta'] },
+          scene: { type: 'integer', minimum: 1, maximum: 24 },
+          index: { type: 'integer', minimum: 1, maximum: 25 },
+          characterId: { type: 'string', minLength: 1, maxLength: 64 },
+          sceneData: dramaScenePatchSchema,
+          characterData: dramaCharacterPatchSchema,
+          meta: dramaMetaPatchSchema
+        }
+      }
+    },
+    voiceMode: { type: 'string', enum: ['auto', 'tts', 'silent'] },
+    verify: { type: 'boolean' }
+  }
+};
+
+export function normalizeDramaPatchInput(rawInput) {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return rawInput;
+  if (!Array.isArray(rawInput.ops)) return rawInput;
+  let changed = false;
+  const ops = rawInput.ops.map((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    const next = { ...item };
+    if (next.op === 'update_meta' && next.patch !== undefined) {
+      next.meta ??= next.patch;
+      delete next.patch;
+      changed = true;
+    } else if (next.op === 'update_character' && next.patch !== undefined) {
+      next.characterData ??= next.patch;
+      delete next.patch;
+      changed = true;
+    } else if (['update_scene', 'replace_scene', 'insert_scene'].includes(next.op)) {
+      if (next.patch !== undefined) { next.sceneData ??= next.patch; delete next.patch; changed = true; }
+      if (next.data !== undefined) { next.sceneData ??= next.data; delete next.data; changed = true; }
+    }
+    return next;
+  });
+  return changed ? { ...rawInput, ops } : rawInput;
+}
+
 export function registerDramaTools(registry, {
   leaseProvider,
   monitor,
@@ -347,6 +519,222 @@ export function registerDramaTools(registry, {
     ? leaseProvider.canLease(CAPABILITIES.WRITE_FILE)
     : true;
   const createdPathsThisRun = new Set();
+  const cachedSpecsThisRun = new Map();
+
+  const executeDramaBuild = async ({
+    targetPath,
+    mergedSpec,
+    voiceMode = 'auto',
+    shouldVerify = true,
+    allowOverwrite = false,
+    writeHtml = true,
+    writeSrt = true,
+    htmlPath,
+    srtPath,
+    actionName = 'build_drama',
+    appliedOps,
+    context
+  }) => {
+    const ext = extname(targetPath).toLowerCase();
+    if (!targetPath || !['.mp4', '.webm', '.html'].includes(ext)) {
+      throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama path must end with .mp4, .webm, or .html');
+    }
+    const signal = context?.signal;
+    const compiled = await compileDrama(mergedSpec, { voiceMode, signal });
+    const html = renderDramaMasterHtml(compiled);
+
+    const isVideoTarget = ext === '.mp4' || ext === '.webm';
+    let rendered = null;
+    let primaryBuffer;
+    let mediaCheck;
+
+    if (isVideoTarget) {
+      rendered = await renderDramaVideo(html, {
+        width: compiled.spec.width,
+        height: compiled.spec.height,
+        durationSec: compiled.timeline.totalDurationSec,
+        format: ext === '.webm' ? 'webm' : 'mp4',
+        verify: shouldVerify,
+        signal
+      });
+      if (rendered.buffer.byteLength > MAX_DRAMA_VIDEO_BYTES) {
+        throw new SafetyError(SAFETY_ERROR_CODES.CONTENT_TOO_LARGE, `drama video exceeds ${MAX_DRAMA_VIDEO_BYTES} bytes`);
+      }
+      primaryBuffer = rendered.buffer;
+      mediaCheck = rendered.mediaCheck;
+    } else {
+      primaryBuffer = Buffer.from(html, 'utf8');
+      mediaCheck = shouldVerify
+        ? await verifyDramaMasterHtml(html, {
+            width: compiled.spec.width,
+            height: compiled.spec.height,
+            durationSec: compiled.timeline.totalDurationSec,
+            signal
+          })
+        : { status: 'SKIPPED', engine: 'skipped' };
+    }
+
+    const resolvedTarget = await resolveNextVersionedMonitorTarget(monitor, targetPath, {
+      allowOverwrite,
+      createdPathsThisRun
+    });
+
+    const requestedHtmlPath = isVideoTarget && writeHtml !== false
+      ? (typeof htmlPath === 'string' && htmlPath.trim()
+          ? htmlPath.trim()
+          : siblingPathWithExt(resolvedTarget.targetPath, '.html'))
+      : undefined;
+    if (requestedHtmlPath && extname(requestedHtmlPath).toLowerCase() !== '.html') {
+      throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'htmlPath must end with .html');
+    }
+
+    const requestedSrtPath = isVideoTarget && writeSrt !== false
+      ? (typeof srtPath === 'string' && srtPath.trim()
+          ? srtPath.trim()
+          : siblingPathWithExt(resolvedTarget.targetPath, '.srt'))
+      : undefined;
+    if (requestedSrtPath && extname(requestedSrtPath).toLowerCase() !== '.srt') {
+      throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'srtPath must end with .srt');
+    }
+
+    const resolvedHtml = requestedHtmlPath
+      ? await resolveNextVersionedMonitorTarget(monitor, requestedHtmlPath, { allowOverwrite, createdPathsThisRun })
+      : undefined;
+    const resolvedSrt = requestedSrtPath
+      ? await resolveNextVersionedMonitorTarget(monitor, requestedSrtPath, { allowOverwrite, createdPathsThisRun })
+      : undefined;
+
+    const leaseRequest = {
+      path: resolvedTarget.targetPath,
+      format: ext.slice(1),
+      sceneCount: compiled.timeline.scenes.length,
+      beatCount: compiled.timeline.beats.length,
+      durationSec: compiled.timeline.totalDurationSec,
+      aspectRatio: compiled.spec.aspectRatio,
+      theme: compiled.spec.themeId,
+      bytes: primaryBuffer.byteLength,
+      ...(resolvedHtml ? { htmlPath: resolvedHtml.targetPath } : {}),
+      ...(resolvedSrt ? { srtPath: resolvedSrt.targetPath } : {})
+    };
+
+    let lease;
+    let effectStarted = false;
+    try {
+      lease = await getLease({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, context });
+      if (typeof leaseProvider === 'function' && !lease) throw new SafetyError(SAFETY_ERROR_CODES.LEASE_REQUIRED);
+      await onLeaseStarted?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, context });
+      effectStarted = true;
+
+      const authorization = await monitor.authorize(ACTIONS.WRITE_FILE, { path: resolvedTarget.targetPath, content: '' }, lease);
+      if (authorization.path.exists && authorization.path.metadata?.isDirectory()) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'target is a directory');
+      }
+      const refreshed = await monitor.canonicalPath(resolvedTarget.targetPath, { forWrite: true });
+      if (refreshed.absolutePath !== authorization.path.absolutePath) {
+        throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
+      }
+
+      let htmlTarget;
+      if (resolvedHtml) {
+        htmlTarget = await monitor.canonicalPath(resolvedHtml.targetPath, { forWrite: true });
+        if (htmlTarget.exists && htmlTarget.metadata?.isDirectory()) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'htmlPath is a directory');
+        }
+        if (htmlTarget.absolutePath !== resolvedHtml.canonical.absolutePath) {
+          throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
+        }
+      }
+
+      let srtTarget;
+      if (resolvedSrt) {
+        srtTarget = await monitor.canonicalPath(resolvedSrt.targetPath, { forWrite: true });
+        if (srtTarget.exists && srtTarget.metadata?.isDirectory()) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'srtPath is a directory');
+        }
+        if (srtTarget.absolutePath !== resolvedSrt.canonical.absolutePath) {
+          throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
+        }
+      }
+
+      await atomicWriteBytes(authorization.path.absolutePath, primaryBuffer, { exclusive: resolvedTarget.exclusive });
+      const targetKey = normalizePathKey(authorization.path.absolutePath);
+      createdPathsThisRun.add(targetKey);
+
+      let writtenHtmlPath;
+      let writtenHtmlDigest;
+      if (htmlTarget) {
+        const htmlBuffer = Buffer.from(html, 'utf8');
+        await atomicWriteBytes(htmlTarget.absolutePath, htmlBuffer, { exclusive: resolvedHtml.exclusive });
+        createdPathsThisRun.add(normalizePathKey(htmlTarget.absolutePath));
+        writtenHtmlPath = htmlTarget.path;
+        writtenHtmlDigest = sha256(htmlBuffer);
+      }
+
+      let writtenSrtPath;
+      let writtenSrtDigest;
+      if (srtTarget) {
+        const srtBuffer = Buffer.from(compiled.srt, 'utf8');
+        await atomicWriteBytes(srtTarget.absolutePath, srtBuffer, { exclusive: resolvedSrt.exclusive });
+        createdPathsThisRun.add(normalizePathKey(srtTarget.absolutePath));
+        writtenSrtPath = srtTarget.path;
+        writtenSrtDigest = sha256(srtBuffer);
+      }
+
+      cachedSpecsThisRun.set(targetKey, {
+        spec: structuredClone(mergedSpec),
+        voiceMode,
+        writeHtml,
+        writeSrt,
+        htmlPath: writtenHtmlPath ?? htmlPath,
+        srtPath: writtenSrtPath ?? srtPath
+      });
+
+      const result = {
+        ok: true,
+        action: actionName,
+        path: authorization.path.path,
+        absolutePath: authorization.path.absolutePath,
+        ...(appliedOps ? { appliedOps } : {}),
+        ...(resolvedTarget.versioned ? {
+          versioned: true,
+          version: resolvedTarget.version,
+          versionedFrom: resolvedTarget.requestedPath
+        } : {}),
+        ...(writtenHtmlPath ? { htmlPath: writtenHtmlPath, htmlAbsolutePath: htmlTarget.absolutePath, htmlContentDigest: writtenHtmlDigest } : {}),
+        ...(writtenSrtPath ? { srtPath: writtenSrtPath, srtAbsolutePath: srtTarget.absolutePath, srtContentDigest: writtenSrtDigest } : {}),
+        format: ext.slice(1),
+        bytesWritten: primaryBuffer.byteLength,
+        contentDigest: sha256(primaryBuffer),
+        title: compiled.spec.title,
+        aspectRatio: compiled.spec.aspectRatio,
+        width: compiled.spec.width,
+        height: compiled.spec.height,
+        fps: rendered ? rendered.effectiveFps : compiled.spec.fps,
+        durationSec: compiled.timeline.totalDurationSec,
+        theme: compiled.spec.themeId,
+        sceneCount: compiled.timeline.scenes.length,
+        beatCount: compiled.timeline.beats.length,
+        characterCount: compiled.spec.characters.length,
+        hasAudioTrack: rendered ? rendered.hasAudioTrack : compiled.timeline.voiceSummary.synthesizedCount > 0,
+        ...(rendered ? { mime: rendered.mime, renderedFrames: rendered.renderedFrames, renderEngine: rendered.engine } : {}),
+        voiceSummary: compiled.timeline.voiceSummary,
+        dramaAudit: compiled.audit,
+        mediaCheck,
+        lease: authorization.lease?.id ?? null,
+        state: 'OBSERVED'
+      };
+      await onLeaseConsumed?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, result, context });
+      return result;
+    } catch (error) {
+      try {
+        await onLeaseFailed?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, error, context });
+      } catch {
+        // Preserve original error
+      }
+      if (!effectStarted && !error?.code) throw new Error('Lease preparation failed', { cause: error });
+      throw error;
+    }
+  };
 
   registry.register({
     name: 'drama.build',
@@ -355,7 +743,7 @@ export function registerDramaTools(registry, {
       'Built-in multi-role offline Chinese/English TTS voice acting (distinct voices & SSML prosody per character/emotion with automatic silence trimming & real audio-RMS lip-sync), procedural mood-adaptive WebAudio BGM with voice auto-ducking, dramatic SFX, 7 illustrated Canvas2D environments, animated vector human & AI characters, 7 cinematic shot types (establishing, two-shot, medium, close-up, over-shoulder, split-screen, prop-insert), camera moves, dynamic diegetic props with mid-scene propUpdate & slamming stamps, and automated media container/decode/seek/motion verification.',
       `Aspect ratios: 16:9 (1280x720, default) or 9:16 (720x1280 vertical short drama). Themes: ${DRAMA_THEME_IDS.join(', ')} (default ${DEFAULT_DRAMA_THEME}).`,
       `Settings: ${DRAMA_SETTINGS.join(', ')}. Voice presets: ${VOICE_PRESET_IDS.join(', ')}.`,
-      'Always prefer drama.build over hand-writing static chat-bubble HTML or slow Playwright screenshot scripts whenever creating a short drama, animated skit, or promo video.'
+      'Always prefer drama.build over hand-writing static chat-bubble HTML or slow Playwright screenshot scripts whenever creating a short drama, animated skit, or promo video. For targeted follow-up edits to scenes/characters/metadata built in this run, use drama.patch instead of resending the full screenplay JSON.'
     ].join(' '),
     inputSchema: dramaBuildInputSchema,
     readOnly: false,
@@ -366,208 +754,67 @@ export function registerDramaTools(registry, {
     },
     handler: async (input, context) => {
       const targetPath = typeof input?.path === 'string' ? input.path.trim() : '';
-      const ext = extname(targetPath).toLowerCase();
-      if (!targetPath || !['.mp4', '.webm', '.html'].includes(ext)) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama.build path must end with .mp4, .webm, or .html');
-      }
-      const allowOverwrite = input?.overwrite === true;
-      const shouldVerify = input?.verify !== false;
-      const voiceMode = input?.voiceMode || 'auto';
-      const signal = context?.signal;
-
       const mergedSpec = {
         ...(input?.theme !== undefined ? { theme: input.theme } : {}),
         ...(input?.aspectRatio !== undefined ? { aspectRatio: input.aspectRatio } : {}),
         ...input.spec
       };
-
-      // 1. Compile screenplay, synthesize multi-role voices, build self-contained HTML master & SRT.
-      const compiled = await compileDrama(mergedSpec, { voiceMode, signal });
-      const html = renderDramaMasterHtml(compiled);
-
-      // 2. Render video (if .mp4 / .webm) or run HTML keyframe verification (if .html).
-      const isVideoTarget = ext === '.mp4' || ext === '.webm';
-      let rendered = null;
-      let primaryBuffer;
-      let mediaCheck;
-
-      if (isVideoTarget) {
-        rendered = await renderDramaVideo(html, {
-          width: compiled.spec.width,
-          height: compiled.spec.height,
-          durationSec: compiled.timeline.totalDurationSec,
-          format: ext === '.webm' ? 'webm' : 'mp4',
-          verify: shouldVerify,
-          signal
-        });
-        if (rendered.buffer.byteLength > MAX_DRAMA_VIDEO_BYTES) {
-          throw new SafetyError(SAFETY_ERROR_CODES.CONTENT_TOO_LARGE, `drama video exceeds ${MAX_DRAMA_VIDEO_BYTES} bytes`);
-        }
-        primaryBuffer = rendered.buffer;
-        mediaCheck = rendered.mediaCheck;
-      } else {
-        primaryBuffer = Buffer.from(html, 'utf8');
-        mediaCheck = shouldVerify
-          ? await verifyDramaMasterHtml(html, {
-              width: compiled.spec.width,
-              height: compiled.spec.height,
-              durationSec: compiled.timeline.totalDurationSec,
-              signal
-            })
-          : { status: 'SKIPPED', engine: 'skipped' };
-      }
-
-      // 3. Resolve versioned target paths before requesting host WRITE_FILE lease.
-      const resolvedTarget = await resolveNextVersionedMonitorTarget(monitor, targetPath, {
-        allowOverwrite,
-        createdPathsThisRun
+      return executeDramaBuild({
+        targetPath,
+        mergedSpec,
+        voiceMode: input?.voiceMode || 'auto',
+        shouldVerify: input?.verify !== false,
+        allowOverwrite: input?.overwrite === true,
+        writeHtml: input?.writeHtml !== false,
+        writeSrt: input?.writeSrt !== false,
+        htmlPath: input?.htmlPath,
+        srtPath: input?.srtPath,
+        actionName: 'build_drama',
+        context
       });
+    }
+  });
 
-      const requestedHtmlPath = isVideoTarget && input?.writeHtml !== false
-        ? (typeof input?.htmlPath === 'string' && input.htmlPath.trim()
-            ? input.htmlPath.trim()
-            : siblingPathWithExt(resolvedTarget.targetPath, '.html'))
-        : undefined;
-      if (requestedHtmlPath && extname(requestedHtmlPath).toLowerCase() !== '.html') {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'htmlPath must end with .html');
+  registry.register({
+    name: 'drama.patch',
+    description: 'Apply targeted incremental scene/character/meta edits (update_scene, replace_scene, insert_scene, remove_scene, update_character, update_meta) to a short drama built earlier in THIS run via drama.build, updating the same .mp4/.webm/.html (and companion .html/.srt) in place without resending the full screenplay JSON. Scene indices are 1-based.',
+    inputSchema: dramaPatchInputSchema,
+    normalizeInput: normalizeDramaPatchInput,
+    readOnly: false,
+    metadata: {
+      actionClass: 'SIDE_EFFECT',
+      capability: CAPABILITIES.WRITE_FILE,
+      available
+    },
+    handler: async (input, context) => {
+      const targetPath = typeof input?.path === 'string' ? input.path.trim() : '';
+      const ext = extname(targetPath).toLowerCase();
+      if (!targetPath || !['.mp4', '.webm', '.html'].includes(ext)) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama.patch path must end with .mp4, .webm, or .html');
       }
-
-      const requestedSrtPath = isVideoTarget && input?.writeSrt !== false
-        ? (typeof input?.srtPath === 'string' && input.srtPath.trim()
-            ? input.srtPath.trim()
-            : siblingPathWithExt(resolvedTarget.targetPath, '.srt'))
-        : undefined;
-      if (requestedSrtPath && extname(requestedSrtPath).toLowerCase() !== '.srt') {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'srtPath must end with .srt');
+      const canonical = await monitor.canonicalPath(targetPath, { forWrite: true });
+      const cached = cachedSpecsThisRun.get(normalizePathKey(canonical.absolutePath));
+      if (!cached) {
+        throw new SafetyError(
+          SAFETY_ERROR_CODES.PATH_INVALID,
+          `drama.patch requires a drama built earlier in this run via drama.build (no cached spec for "${targetPath}")`
+        );
       }
-
-      const resolvedHtml = requestedHtmlPath
-        ? await resolveNextVersionedMonitorTarget(monitor, requestedHtmlPath, { allowOverwrite, createdPathsThisRun })
-        : undefined;
-      const resolvedSrt = requestedSrtPath
-        ? await resolveNextVersionedMonitorTarget(monitor, requestedSrtPath, { allowOverwrite, createdPathsThisRun })
-        : undefined;
-
-      // 4. Acquire host WRITE_FILE lease & authorize canonical write paths.
-      const leaseRequest = {
-        path: resolvedTarget.targetPath,
-        format: ext.slice(1),
-        sceneCount: compiled.timeline.scenes.length,
-        beatCount: compiled.timeline.beats.length,
-        durationSec: compiled.timeline.totalDurationSec,
-        aspectRatio: compiled.spec.aspectRatio,
-        theme: compiled.spec.themeId,
-        bytes: primaryBuffer.byteLength,
-        ...(resolvedHtml ? { htmlPath: resolvedHtml.targetPath } : {}),
-        ...(resolvedSrt ? { srtPath: resolvedSrt.targetPath } : {})
-      };
-
-      let lease;
-      let effectStarted = false;
-      try {
-        lease = await getLease({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, context });
-        if (typeof leaseProvider === 'function' && !lease) throw new SafetyError(SAFETY_ERROR_CODES.LEASE_REQUIRED);
-        await onLeaseStarted?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, context });
-        effectStarted = true;
-
-        const authorization = await monitor.authorize(ACTIONS.WRITE_FILE, { path: resolvedTarget.targetPath, content: '' }, lease);
-        if (authorization.path.exists && authorization.path.metadata?.isDirectory()) {
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'target is a directory');
-        }
-        const refreshed = await monitor.canonicalPath(resolvedTarget.targetPath, { forWrite: true });
-        if (refreshed.absolutePath !== authorization.path.absolutePath) {
-          throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
-        }
-
-        let htmlTarget;
-        if (resolvedHtml) {
-          htmlTarget = await monitor.canonicalPath(resolvedHtml.targetPath, { forWrite: true });
-          if (htmlTarget.exists && htmlTarget.metadata?.isDirectory()) {
-            throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'htmlPath is a directory');
-          }
-          if (htmlTarget.absolutePath !== resolvedHtml.canonical.absolutePath) {
-            throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
-          }
-        }
-
-        let srtTarget;
-        if (resolvedSrt) {
-          srtTarget = await monitor.canonicalPath(resolvedSrt.targetPath, { forWrite: true });
-          if (srtTarget.exists && srtTarget.metadata?.isDirectory()) {
-            throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'srtPath is a directory');
-          }
-          if (srtTarget.absolutePath !== resolvedSrt.canonical.absolutePath) {
-            throw new SafetyError('EXECUTOR_WRITE_TARGET_CHANGED');
-          }
-        }
-
-        await atomicWriteBytes(authorization.path.absolutePath, primaryBuffer, { exclusive: resolvedTarget.exclusive });
-        createdPathsThisRun.add(normalizePathKey(authorization.path.absolutePath));
-
-        let writtenHtmlPath;
-        let writtenHtmlDigest;
-        if (htmlTarget) {
-          const htmlBuffer = Buffer.from(html, 'utf8');
-          await atomicWriteBytes(htmlTarget.absolutePath, htmlBuffer, { exclusive: resolvedHtml.exclusive });
-          createdPathsThisRun.add(normalizePathKey(htmlTarget.absolutePath));
-          writtenHtmlPath = htmlTarget.path;
-          writtenHtmlDigest = sha256(htmlBuffer);
-        }
-
-        let writtenSrtPath;
-        let writtenSrtDigest;
-        if (srtTarget) {
-          const srtBuffer = Buffer.from(compiled.srt, 'utf8');
-          await atomicWriteBytes(srtTarget.absolutePath, srtBuffer, { exclusive: resolvedSrt.exclusive });
-          createdPathsThisRun.add(normalizePathKey(srtTarget.absolutePath));
-          writtenSrtPath = srtTarget.path;
-          writtenSrtDigest = sha256(srtBuffer);
-        }
-
-        const result = {
-          ok: true,
-          action: 'build_drama',
-          path: authorization.path.path,
-          absolutePath: authorization.path.absolutePath,
-          ...(resolvedTarget.versioned ? {
-            versioned: true,
-            version: resolvedTarget.version,
-            versionedFrom: resolvedTarget.requestedPath
-          } : {}),
-          ...(writtenHtmlPath ? { htmlPath: writtenHtmlPath, htmlAbsolutePath: htmlTarget.absolutePath, htmlContentDigest: writtenHtmlDigest } : {}),
-          ...(writtenSrtPath ? { srtPath: writtenSrtPath, srtAbsolutePath: srtTarget.absolutePath, srtContentDigest: writtenSrtDigest } : {}),
-          format: ext.slice(1),
-          bytesWritten: primaryBuffer.byteLength,
-          contentDigest: sha256(primaryBuffer),
-          title: compiled.spec.title,
-          aspectRatio: compiled.spec.aspectRatio,
-          width: compiled.spec.width,
-          height: compiled.spec.height,
-          fps: rendered ? rendered.effectiveFps : compiled.spec.fps,
-          durationSec: compiled.timeline.totalDurationSec,
-          theme: compiled.spec.themeId,
-          sceneCount: compiled.timeline.scenes.length,
-          beatCount: compiled.timeline.beats.length,
-          characterCount: compiled.spec.characters.length,
-          hasAudioTrack: rendered ? rendered.hasAudioTrack : compiled.timeline.voiceSummary.synthesizedCount > 0,
-          ...(rendered ? { mime: rendered.mime, renderedFrames: rendered.renderedFrames, renderEngine: rendered.engine } : {}),
-          voiceSummary: compiled.timeline.voiceSummary,
-          dramaAudit: compiled.audit,
-          mediaCheck,
-          lease: authorization.lease?.id ?? null,
-          state: 'OBSERVED'
-        };
-        await onLeaseConsumed?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, result, context });
-        return result;
-      } catch (error) {
-        try {
-          await onLeaseFailed?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, error, context });
-        } catch {
-          // Preserve original error
-        }
-        if (!effectStarted && !error?.code) throw new Error('Lease preparation failed', { cause: error });
-        throw error;
-      }
+      const { spec: patchedSpec, applied } = applyDramaPatchOps(cached.spec, input.ops);
+      return executeDramaBuild({
+        targetPath: canonical.path,
+        mergedSpec: patchedSpec,
+        voiceMode: input?.voiceMode ?? cached.voiceMode,
+        shouldVerify: input?.verify !== false,
+        allowOverwrite: false,
+        writeHtml: cached.writeHtml,
+        writeSrt: cached.writeSrt,
+        htmlPath: cached.htmlPath,
+        srtPath: cached.srtPath,
+        actionName: 'patch_drama',
+        appliedOps: applied,
+        context
+      });
     }
   });
 }

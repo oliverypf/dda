@@ -52,8 +52,11 @@ export function describeApproval(event) {
     `digest=${payload.requestDigest ?? ''}`
   ];
   if (payload.risk) lines.push(`风险 ${payload.risk}`);
+  if (payload.connectorId) lines.push(`连接器 ${payload.connectorId}${payload.connectorTool ? ` / ${payload.connectorTool}` : ''}`);
   if (payload.command) lines.push(`命令 ${payload.command}`);
   if (payload.path) lines.push(`路径 ${payload.path}`);
+  if (payload.host) lines.push(`目标 ${payload.method ? `${payload.method} ` : ''}${payload.host}${payload.path ?? ''}`);
+  if (payload.codePreview) lines.push(payload.codePreview);
   if (payload.expiresAtMs) lines.push(`过期 ${payload.expiresAtMs}`);
   lines.push('批准请输入 y，其他输入都会拒绝');
   return lines.join('\n');

@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  expertCouncilWorkflow,
   matchesWorkflowPrompt,
   presentationPluginManifest,
   presentationWorkflow,
@@ -14,6 +15,7 @@ import {
   strategicPlanningWorkflow,
   validateWorkflow
 } from '../src/role-workflows.mjs';
+import { listBuiltinSkills } from '../src/skill-tools.mjs';
 import { validateModelConfig } from '../src/model-config.mjs';
 import { validatePluginManifest } from '../src/plugin-loader.mjs';
 import { manifests } from '../src/host/session-environment.mjs';
@@ -426,6 +428,11 @@ test('runTask injects matched PPT skill instructions and emits RoleWorkflowsSele
 test('strategic-planning workflow validates and auto-composes with Huawei PPT skills without false positives', () => {
   assert.doesNotThrow(() => validateWorkflow(strategicPlanningWorkflow));
   const builtinManifests = manifests();
+  for (const manifest of builtinManifests) {
+    for (const contribution of manifest.contributions) {
+      if (contribution.workflow) assert.doesNotThrow(() => validateWorkflow(contribution));
+    }
+  }
   assert.ok(builtinManifests.some((m) => m.id === 'planning-workflows'));
 
   const toolNames = new Set(['workspace.read', 'web.search', 'presentation.build', 'user.clarify']);
@@ -443,6 +450,15 @@ test('strategic-planning workflow validates and auto-composes with Huawei PPT sk
   assert.match(executivePpt.executor.instructions, /SP\/BP/);
   assert.match(executivePpt.executor.instructions, /NEVER hijack/);
   assert.match(executivePpt.executor.instructions, /RACI/);
+  assert.match(executivePpt.executor.instructions, /presentation\.patch/);
+  assert.match(executivePpt.executor.instructions, /COVER_TITLE_ORPHAN_WRAP/);
+  assert.match(executivePpt.executor.instructions, /SEQUENCE_UNCLOSED_HANDOFF/);
+  assert.match(executivePpt.executor.instructions, /SP_BP_MISSING_NON_GOALS/);
+  assert.match(executivePpt.executor.instructions, /leftMark="●"/);
+  assert.match(executivePpt.executor.instructions, /consumer C-end UX/);
+  assert.match(executivePpt.executor.instructions, /3-year SP capability ladder/);
+  assert.match(executivePpt.executor.instructions, /itemized budget breakdown/);
+  assert.match(executivePpt.executor.instructions, /slide\.notes/);
 
   const xiaoyiPlan = resolveRoleWorkflows({
     manifests: builtinManifests,
@@ -459,4 +475,37 @@ test('strategic-planning workflow validates and auto-composes with Huawei PPT sk
     toolNames
   });
   assert.deepEqual(nonPlan, {});
+});
+
+test('expert-council workflow validates, registers in manifests & builtin skills, and auto-matches council prompts', () => {
+  assert.doesNotThrow(() => validateWorkflow(expertCouncilWorkflow));
+  const builtinManifests = manifests();
+  assert.ok(builtinManifests.some((m) => m.id === 'council-workflows'));
+  assert.ok(listBuiltinSkills().some((skill) => skill.id === 'expert-council' && skill.ref === 'council-workflows:expert-council'));
+
+  const toolNames = new Set(['workspace.read', 'council.convene', 'council.read_transcript']);
+  const zhCouncil = resolveRoleWorkflows({
+    manifests: builtinManifests,
+    bindings: {},
+    prompt: '请召集专家团会诊这个多租户鉴权方案的安全边界',
+    toolNames
+  });
+  assert.deepEqual(zhCouncil.executor?.refs, ['council-workflows:expert-council']);
+  assert.match(zhCouncil.executor.instructions, /council\.convene/u);
+
+  const enCouncil = resolveRoleWorkflows({
+    manifests: builtinManifests,
+    bindings: {},
+    prompt: 'Please run an expert council panel review on our caching architecture',
+    toolNames
+  });
+  assert.deepEqual(enCouncil.executor?.refs, ['council-workflows:expert-council']);
+
+  const ordinaryPrompt = resolveRoleWorkflows({
+    manifests: builtinManifests,
+    bindings: {},
+    prompt: '读取 package.json 的版本号',
+    toolNames
+  });
+  assert.deepEqual(ordinaryPrompt, {});
 });

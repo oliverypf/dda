@@ -92,6 +92,45 @@ test('rejects a CLI path that exists but is not a regular file', async () => {
   }
 });
 
+test('maps bare bsk/bsk.exe to ~/.local/bin/bsk.exe when present and falls back cleanly otherwise', async () => {
+  const fakeHome = await mkdtemp(join(tmpdir(), 'dda-bsk-home-'));
+  try {
+    const missing = await resolveWindowsProcessCommand(
+      { command: 'bsk', args: ['status', '--json'] },
+      { platform: 'win32', homeDir: fakeHome }
+    );
+    assert.deepEqual(missing, { command: 'bsk', args: ['status', '--json'] });
+
+    const localBin = join(fakeHome, '.local', 'bin');
+    await mkdir(localBin, { recursive: true });
+    const fakeBsk = join(localBin, 'bsk.exe');
+    await writeFile(fakeBsk, 'not-a-real-binary');
+
+    for (const command of ['bsk', 'bsk.exe', 'BSK.EXE']) {
+      const resolved = await resolveWindowsProcessCommand(
+        { command, args: ['open', 'https://example.com'] },
+        { platform: 'win32', homeDir: fakeHome }
+      );
+      assert.equal(resolved.command, fakeBsk, command);
+      assert.deepEqual(resolved.args, ['open', 'https://example.com'], command);
+    }
+
+    const nonBare = await resolveWindowsProcessCommand(
+      { command: 'C:\\custom\\bsk.exe', args: ['--version'] },
+      { platform: 'win32', homeDir: fakeHome }
+    );
+    assert.deepEqual(nonBare, { command: 'C:\\custom\\bsk.exe', args: ['--version'] });
+
+    const nonWin = await resolveWindowsProcessCommand(
+      { command: 'bsk', args: ['--version'] },
+      { platform: 'linux', homeDir: fakeHome }
+    );
+    assert.deepEqual(nonWin, { command: 'bsk', args: ['--version'] });
+  } finally {
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
 test('spawnErrorReason exposes only a bounded OS error code', () => {
   assert.equal(spawnErrorReason({ code: 'EINVAL', message: 'spawn C:\\secret\\dir EINVAL' }), 'EINVAL');
   assert.equal(spawnErrorReason({ code: 'ENOENT' }), 'ENOENT');

@@ -182,3 +182,51 @@ test('createRecoveryTelemetryHooks and createTaskRunnerEventHook project events 
   assert.equal(actions[0].outputDigest, 'sha256:abc');
   assert.ok(emitted.some((e) => e.kind === 'harness.progress'));
 });
+
+test('createTaskGitAudit deduplicates unchanged observation payloads and reuses snapshots for network.request', async (t) => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const workspace = await mkdtemp(join(tmpdir(), 'dda-git-audit-dedup-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const appendedEvents = [];
+  const appendedCheckpoints = [];
+  let seq = 0;
+  const audit = createTaskGitAudit({
+    runId: 'run-dedup-1',
+    getWorkspaceRoot: () => workspace,
+    isDeferredWorkspace: () => false,
+    gitAudit: {
+      load: async () => {},
+      append: async (cp) => { appendedCheckpoints.push(cp); return cp; }
+    },
+    trajectory: {
+      append: async (ev) => {
+        seq += 1;
+        const stored = { ...ev, eventId: `ev-${seq}`, sequence: seq, recordDigest: `sha256:${String(seq).padStart(64, '0')}` };
+        appendedEvents.push(stored);
+        return stored;
+      }
+    }
+  });
+
+  const first = await audit.appendGitAuditCheckpoint('RUN_STARTED', { threadId: 'thr-1' });
+  assert.ok(first.observation?.observationDigest);
+  assert.ok(appendedEvents[0].payload.observation, 'first checkpoint persists full observation');
+  assert.ok(appendedCheckpoints[0].observation, 'first audit record persists full observation');
+
+  const req = await audit.appendGitAuditCheckpoint('ACTION_REQUESTED', { operationId: 'op-net-1' }, { capability: 'network.request' });
+  const auth = await audit.appendGitAuditCheckpoint('ACTION_AUTHORIZED', { operationId: 'op-net-1' }, { capability: 'network.request' });
+  const leased = await audit.appendGitAuditCheckpoint('ACTION_LEASED', { operationId: 'op-net-1' }, { capability: 'network.request' });
+  const exec = await audit.appendGitAuditCheckpoint('ACTION_EXECUTED', { operationId: 'op-net-1' }, { capability: 'network.request', ok: true });
+
+  for (const res of [req, auth, leased, exec]) {
+    assert.equal(res.observation?.observationDigest, first.observation.observationDigest, 'callers still receive full in-memory observation');
+  }
+  for (let i = 1; i < appendedEvents.length; i += 1) {
+    assert.equal(appendedEvents[i].payload.observation, undefined, `checkpoint #${i} omits duplicate observation blob`);
+    assert.equal(appendedEvents[i].payload.observationDigest, first.observation.observationDigest);
+    assert.equal(appendedEvents[i].payload.reusedFromEventId, 'ev-1');
+    assert.equal(appendedCheckpoints[i].observation, undefined);
+    assert.equal(appendedCheckpoints[i].observationDigest, first.observation.observationDigest);
+  }
+});

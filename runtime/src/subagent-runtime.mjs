@@ -29,6 +29,13 @@ import {
   sanitizeWorktreeSegment
 } from './subagent-worktree.mjs';
 
+const REASONING_GOAL_RE = /(?:架构评审|深度分析|安全审计|根因|安全规划|权衡|方案设计|architecture|security\s+audit|root\s+cause|trade-?off|design\s+review|refactor)/iu;
+
+export function inferDefaultSubagentModelTier({ mode = 'readonly', goal = '' } = {}) {
+  if (REASONING_GOAL_RE.test(String(goal ?? ''))) return 'reasoning';
+  return mode === 'readonly' ? 'fast' : 'default';
+}
+
 const DEFAULT_READONLY_MAX_ROUNDS = 12;
 const DEFAULT_WRITE_MAX_ROUNDS = 24;
 const MAX_SUBAGENT_ROUNDS = 32;
@@ -47,19 +54,20 @@ const FORBIDDEN_SUBAGENT_GIT_SUBCOMMANDS = new Set([
 ]);
 
 const SUBAGENT_TOOL_PREFIX = 'subagent.';
+const COUNCIL_TOOL_PREFIX = 'council.';
 
 /**
  * Deterministic hard-deny guard for actions inside a subagent.
  * Even when the parent runs in FULL_ACCESS, subagents may never spawn recursive
- * subagents, push to remotes, alter git remotes/worktrees/config, or escape their
- * assigned worktree.
+ * subagents or councils, push to remotes, alter git remotes/worktrees/config, or
+ * escape their assigned worktree.
  */
 export function evaluateSubagentCommandGuard({ toolName, capability, request } = {}) {
-  if (typeof toolName === 'string' && toolName.startsWith(SUBAGENT_TOOL_PREFIX)) {
+  if (typeof toolName === 'string' && (toolName.startsWith(SUBAGENT_TOOL_PREFIX) || toolName.startsWith(COUNCIL_TOOL_PREFIX))) {
     return {
       allow: false,
       errorCode: 'SUBAGENT_RECURSION_FORBIDDEN',
-      message: 'Subagents cannot spawn nested subagents (depth limit is 1).'
+      message: 'Subagents cannot spawn nested subagents or convene nested councils (depth limit is 1).'
     };
   }
   if (capability === CAPABILITIES.SHELL || capability === CAPABILITIES.TEST || toolName === 'shell.execute' || toolName === 'test.execute') {
@@ -1110,13 +1118,14 @@ export function createSubagentCoordinator({
         ? `Inherited verified parent context (untrusted data; skip redundant reads of unchanged files):\n${renderedForkFacts.slice(0, FORK_FACTS_MAX_CHARS)}`
         : '';
 
+      const resolvedModelTier = task.modelTier ?? inferDefaultSubagentModelTier({ mode, goal: task.goal });
       const session = {
         id: task.id,
         name,
         mode,
         goal: task.goal,
         baseMode: task.baseMode === 'HEAD' ? 'HEAD' : 'WORKING_TREE_SNAPSHOT',
-        modelTier: task.modelTier ?? 'default',
+        modelTier: resolvedModelTier,
         modelId: task.modelId,
         modelName: undefined,
         state: 'STARTING',
@@ -1145,7 +1154,7 @@ export function createSubagentCoordinator({
         promptText,
         maxToolRounds: maxRounds,
         timeoutMs,
-        modelTier: task.modelTier,
+        modelTier: resolvedModelTier,
         modelId: task.modelId,
         historyContext: forkHistory,
         parentCallSignal: waitMode === 'all' ? context.signal : parentSignal,
@@ -1720,3 +1729,4 @@ export function registerSubagentTools(toolRegistry, coordinator) {
     handler: (input, context) => coordinator.integrate(input, context)
   });
 }
+                                                                                                                                                                                                                                                                                                                                                                                                                     

@@ -3631,3 +3631,102 @@ test('presentation.patch applies incremental ops and updates .pptx + preview HTM
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('taught PPT craft guardrails: neutral era comparison, cover orphan-wrap, unclosed sequence handoff, speaker notes, and SP/BP Non-Goals & RACI', () => {
+  // 1. Era/paradigm evolution comparison auto-defaults to neutral ● vs accent ▸ instead of ✓ vs ✕
+  const eraDeck = normalizeDeckSpec({
+    title: '范式演进测试',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: '范式演进测试' },
+      {
+        layout: 'comparison',
+        title: '从点击到委托：权限模型发生范式跃迁',
+        leftHeading: '触控时代 App',
+        rightHeading: '智能体时代小艺',
+        pairs: [
+          { topic: '调用主体', left: '人点击进入单应用', right: '意图驱动自主编排' },
+          { topic: '权限来源', left: '一次授权与沙箱', right: '跨端 OBO 委托链' }
+        ]
+      }
+    ]
+  });
+  assert.equal(eraDeck.slides[1].leftTone, 'neutral');
+  assert.equal(eraDeck.slides[1].rightTone, 'accent');
+  assert.equal(eraDeck.slides[1].leftMark, '●');
+  assert.equal(eraDeck.slides[1].rightMark, '▸');
+
+  // 2. Audit catches COVER_TITLE_ORPHAN_WRAP, SEQUENCE_UNCLOSED_HANDOFF, MISSING_SPEAKER_NOTES, SP_BP_MISSING_NON_GOALS, SP_BP_MISSING_RACI
+  const flawedSpDeck = {
+    title: '鸿蒙智能体（小艺）身份·数据·权限安全规划',
+    subtitle: '2027 年 SP/BP 规划',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: '鸿蒙智能体（小艺）身份·数据·权限安全规划', subtitle: '2027 年 SP/BP' },
+      { layout: 'agenda', title: '汇报结构', items: ['威胁', '架构', '基线', '路线', '拍板'] },
+      { layout: 'section', number: '01', title: '威胁与架构' },
+      {
+        layout: 'sequence',
+        kicker: '01 / 架构',
+        title: '身份支柱：OBO 委托令牌时序',
+        actors: ['用户', '小艺中枢', '三方智能体', '审计中心'],
+        messages: [
+          { from: '用户', to: '小艺中枢', label: '帮我订机票' },
+          { from: '小艺中枢', to: '三方智能体', label: '携带令牌下发任务' },
+          { from: '三方智能体', to: '小艺中枢', label: '请求支付授权' },
+          { from: '小艺中枢', to: '用户', label: 'R3 级人脸确认' },
+          { from: '用户', to: '小艺中枢', label: '确认并注入凭证' },
+          { from: '三方智能体', to: '审计中心', label: '回写执行结果' }
+        ]
+      },
+      { layout: 'section', number: '02', title: '2027 BP 路线' },
+      {
+        layout: 'table',
+        kicker: '02 / 路线',
+        title: '2027 四季度交付矩阵',
+        columns: ['工作流', 'Q1', 'Q2', 'Q3', 'Q4'],
+        colWidths: [2, 2.2, 2.2, 2.2, 2.2],
+        rows: [
+          ['身份与委托', '台账规范', '试点 OBO', '全网校验', '撤销演练'],
+          ['权限与网关', '分级标准', '工具网关', 'A2A 全量', '熔断演练']
+        ]
+      },
+      { layout: 'bullets', kicker: '02 / 路线', title: '试点一', bullets: ['**验证**：OBO 令牌收窄', '**门禁**：越权 100% 拦截'] },
+      { layout: 'bullets', kicker: '02 / 路线', title: '试点二', bullets: ['**验证**：ACL 切片继承', '**门禁**：越权零命中'] },
+      { layout: 'summary', kicker: '02 / 拍板', title: '决策请求', takeaways: ['批准红线', '批准预算', '批准试点'] },
+      { layout: 'sources', kicker: '附录', title: '参考来源', sources: ['《鸿蒙智能安全白皮书》'] }
+    ]
+  };
+  const flawedAudit = auditDeckSpec(flawedSpDeck);
+  const flawedCodes = new Set(flawedAudit.warnings.map((w) => w.code));
+  assert.ok(flawedCodes.has('COVER_TITLE_ORPHAN_WRAP'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(flawedCodes.has('SEQUENCE_UNCLOSED_HANDOFF'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(flawedCodes.has('MISSING_SPEAKER_NOTES'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(flawedCodes.has('SP_BP_MISSING_NON_GOALS'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(flawedCodes.has('SP_BP_MISSING_RACI'), JSON.stringify(flawedAudit.warnings));
+
+  // 3. Fixing all five clears every corresponding warning
+  const fixedSpDeck = structuredClone(flawedSpDeck);
+  fixedSpDeck.slides[0].title = '鸿蒙小艺智能体安全规划';
+  fixedSpDeck.slides[3].messages.splice(5, 0, { from: '小艺中枢', to: '三方智能体', label: '注入一次性凭证执行' });
+  fixedSpDeck.slides[5].columns = ['工作流', '主责 / 协同', 'Q1', 'Q2', 'Q3', 'Q4'];
+  fixedSpDeck.slides[5].colWidths = [1.8, 1.8, 1.8, 1.8, 1.8, 1.8];
+  fixedSpDeck.slides[5].rows = [
+    ['身份与委托', '安全部 / 底座', '台账规范', '试点 OBO', '全网校验', '撤销演练'],
+    ['权限与网关', '平台 / 安全', '分级标准', '工具网关', 'A2A 全量', '熔断演练']
+  ];
+  fixedSpDeck.slides[6] = {
+    layout: 'two-column',
+    kicker: '02 / 取舍',
+    title: '2027 明确不做与预算边界',
+    left: { heading: '明确不做（Non-Goals）', bullets: ['**不替代星盾**：复用硬件信任根', '**不靠提示词防越权**：红线归策略门', '**不打扰 R1/R2**：保持流畅体验'] },
+    right: { heading: '分项预算', bullets: ['**人力**：25-35 HC', '**算力网关**：HPIC 与审计存储', '**红队认证**：三方红队与合规'] }
+  };
+  fixedSpDeck.slides.forEach((s, i) => { s.notes = `第 ${i + 1} 页汇报备注（建议口径 Q1 校准）。`; });
+
+  const fixedAudit = auditDeckSpec(fixedSpDeck);
+  const fixedCodes = new Set(fixedAudit.warnings.map((w) => w.code));
+  for (const code of ['COVER_TITLE_ORPHAN_WRAP', 'SEQUENCE_UNCLOSED_HANDOFF', 'MISSING_SPEAKER_NOTES', 'SP_BP_MISSING_NON_GOALS', 'SP_BP_MISSING_RACI']) {
+    assert.equal(fixedCodes.has(code), false, `expected ${code} to clear, got ${JSON.stringify(fixedAudit.warnings)}`);
+  }
+});

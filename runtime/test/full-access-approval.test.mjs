@@ -724,3 +724,53 @@ test('FULL_ACCESS approval session auto-approves ordinary feature-branch git pus
   }
   assert.equal(kinds('approval.auto_approved').length, 1, 'force/main pushes were never auto-approved');
 });
+
+test('extended-length Windows workspaceRoot (\\\\?\\) matches normal paths in assessRequestRisk', { skip: process.platform !== 'win32' }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'git-win-ext-'));
+  const child = join(root, 'sub');
+  const outside = await mkdtemp(join(tmpdir(), 'git-win-outside-'));
+  try {
+    await mkdir(join(root, '.git'));
+    await mkdir(child);
+    const extRoot = `\\\\?\\${root}`;
+    assert.equal(assessRequestRisk({
+      capability: CAPABILITIES.SHELL,
+      request: { command: 'powershell', args: ['-NoProfile', '-Command', 'Get-Process'], cwd: root },
+      workspaceRoot: extRoot,
+      accessMode: 'FULL_ACCESS'
+    }).dangerous, false);
+    assert.equal(assessRequestRisk({
+      capability: CAPABILITIES.SHELL,
+      request: { command: 'powershell', args: ['-NoProfile', '-Command', 'Get-Process'], cwd: child },
+      workspaceRoot: extRoot,
+      accessMode: 'FULL_ACCESS'
+    }).dangerous, false);
+    assert.equal(assessRequestRisk({
+      capability: CAPABILITIES.SHELL,
+      request: { command: 'powershell', args: ['-NoProfile', '-Command', 'Get-Process'], cwd: outside },
+      workspaceRoot: extRoot,
+      accessMode: 'FULL_ACCESS'
+    }).reasons.includes('DANGEROUS_INLINE_INTERPRETER'), true);
+    assert.equal(assessRequestRisk({
+      capability: CAPABILITIES.WRITE_FILE,
+      request: { path: join(child, 'ok.txt') },
+      workspaceRoot: extRoot,
+      accessMode: 'REQUIRE_APPROVAL'
+    }).dangerous, false);
+    assert.equal(assessRequestRisk({
+      capability: CAPABILITIES.WRITE_FILE,
+      request: { path: join(outside, 'escape.txt') },
+      workspaceRoot: extRoot,
+      accessMode: 'REQUIRE_APPROVAL'
+    }).reasons.includes('DANGEROUS_WRITE_OUTSIDE_WORKSPACE'), true);
+    assert.equal(assessRequestRisk({
+      capability: CAPABILITIES.SHELL,
+      request: { command: 'git', args: ['push', 'origin', 'feature/test'], cwd: root },
+      workspaceRoot: extRoot,
+      accessMode: 'FULL_ACCESS'
+    }).dangerous, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});

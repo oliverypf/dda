@@ -12,11 +12,19 @@ const PHASE_LABELS = Object.freeze({
   'model.route_resolved': '模型路由',
   'model.stream_retry': '流式重试',
   'workspace.snapshot': '工作区快照',
+  'connectors.loaded': '连接器就绪',
   'thread.created': '新建会话',
   'execution_profile.selected': '执行画像',
   'verification.started': '开始验收',
   'verification.completed': '验收完成',
   'harness.progress': '运行进度',
+  'subagent.started': '子代理启动',
+  'subagent.progress': '子代理进度',
+  'subagent.completed': '子代理完成',
+  'subagent.integrated': '子代理合并',
+  'council.started': '专家团启动',
+  'council.phase': '专家团阶段',
+  'council.completed': '专家团裁决',
   'runtime.error': '错误',
   'run.completed': '完成',
   'run.failed': '失败',
@@ -49,6 +57,9 @@ export function humanEventLine(event) {
   if (kind === 'workspace.snapshot') {
     return `${label}  ${payload.rootLabel ?? ''}  entries=${payload.entryCount ?? 0}`.trim();
   }
+  if (kind === 'connectors.loaded') {
+    return `${label}  ready=${payload.ready ?? 0}/${payload.count ?? 0}`.trim();
+  }
   if (kind === 'thread.created') {
     return `${label}  ${payload.threadId ?? ''}  ${payload.title ?? ''}`.trim();
   }
@@ -60,6 +71,39 @@ export function humanEventLine(event) {
   }
   if (kind === 'harness.progress') {
     return `${label}  tools=${payload.toolResults ?? 0}  writes=${payload.writesApplied ?? 0}`.trim();
+  }
+  if (kind === 'subagent.started' || kind === 'subagent.completed') {
+    const state = payload.state ? `  ${payload.state}` : '';
+    const model = payload.model ? `  model=${payload.model}` : '';
+    return `${label}  ${payload.name ?? payload.agentId ?? ''}${state}${model}`.trim();
+  }
+  if (kind === 'subagent.progress') {
+    return `${label}  ${payload.name ?? payload.agentId ?? ''}  ${payload.toolName ?? ''}`.trim();
+  }
+  if (kind === 'subagent.integrated') {
+    return `${label}  ${payload.agentId ?? ''}  action=${payload.action ?? ''}`.trim();
+  }
+  if (kind === 'council.started') {
+    const count = Array.isArray(payload.experts) ? payload.experts.length : (payload.expertCount ?? 0);
+    const topic = payload.topic ? `  ${String(payload.topic).replace(/\s+/gu, ' ').slice(0, 90)}` : '';
+    return `${label}  ${payload.presetLabel ?? payload.preset ?? '专家团'}  ${count} 位专家${topic}`.trim();
+  }
+  if (kind === 'council.phase') {
+    const phaseName = payload.phase === 'PROPOSALS' ? '独立提案'
+      : payload.phase === 'CRITIQUE' ? '交叉质疑'
+        : payload.phase === 'SYNTHESIS' ? '主席综合'
+          : (payload.phase ?? '');
+    const roundText = payload.round && payload.roundsPlanned ? ` (${payload.round}/${payload.roundsPlanned})` : '';
+    return `${label}  ${phaseName}${roundText}`.trim();
+  }
+  if (kind === 'council.completed') {
+    const outcome = payload.outcome ?? 'COMPLETED';
+    const conf = payload.confidence ? ` (${payload.confidence})` : '';
+    const tally = Number.isInteger(payload.succeededCount) && Number.isInteger(payload.expertCount)
+      ? `  ${payload.succeededCount}/${payload.expertCount} 成功`
+      : '';
+    const verdict = payload.verdictPreview ? `  ${String(payload.verdictPreview).replace(/\s+/gu, ' ').slice(0, 110)}` : '';
+    return `${label}  ${outcome}${conf}${tally}${verdict}`.trim();
   }
   if (kind === 'runtime.error' || kind === 'run.failed') return `${label}  ${payload.code ?? payload.message ?? ''}`.trim();
   if (kind === 'run.completed') return '完成  SUCCEEDED';
@@ -111,6 +155,52 @@ export function formatHumanCommandResult(command, subcommand, result) {
   if (command === 'memory' && Array.isArray(result.memories)) {
     if (result.memories.length === 0) return '暂无记忆记录\n';
     return `${result.memories.map((m) => `${m.id ?? m.memoryId ?? ''}  [${m.status ?? ''}]  ${String(m.statement ?? '').slice(0, 100)}`).join('\n')}\n`;
+  }
+  if (command === 'skill') {
+    if (Array.isArray(result.skills)) {
+      if (result.skills.length === 0) return '暂无技能记录\n';
+      return `${result.skills.map((s) => `${s.id ?? ''}  [${s.source === 'builtin' ? 'builtin' : (s.enabled === false ? 'user:disabled' : 'user')}]  ${s.name ?? ''}  ${String(s.description ?? '').slice(0, 80)}`.trim()).join('\n')}\n`;
+    }
+    if (result.deleted && result.skill) {
+      return `已删除技能  ${result.skill.id ?? ''}  ${result.skill.name ?? ''}\n`;
+    }
+    if (result.skill) {
+      const s = result.skill;
+      const matches = Array.isArray(s.matches) && s.matches.length ? `  triggers=${s.matches.join(',')}` : '';
+      return `技能  ${s.id ?? ''}  [${s.source ?? 'user'}${s.enabled === false ? ':disabled' : ''}]  ${s.name ?? ''}${matches}\n${s.description ?? ''}\n`;
+    }
+  }
+  if (command === 'connector') {
+    if (Array.isArray(result.templates)) {
+      if (result.templates.length === 0) return '暂无连接器模板\n';
+      return `${result.templates.map((t) => `${t.templateId ?? ''}  [${t.type ?? ''}]  ${t.name ?? ''}  ${String(t.description ?? '').slice(0, 80)}`.trim()).join('\n')}\n`;
+    }
+    if (Array.isArray(result.connectors)) {
+      if (result.connectors.length === 0) return '暂无已配置的连接器\n';
+      return `${result.connectors.map((c) => {
+        const status = c.enabled === false ? 'disabled' : 'enabled';
+        const mode = c.allowWrite ? 'read+write(approval)' : 'read-only';
+        const secret = c.secretStatus && c.secretStatus !== 'none' ? `  secret=${c.secretStatus}` : '';
+        return `${c.id ?? ''}  [${c.type ?? ''}:${status}]  [${mode}]${secret}  ${c.name ?? ''}`.trim();
+      }).join('\n')}\n`;
+    }
+    if (result.test) {
+      const t = result.test;
+      const status = t.ok ? 'OK' : 'FAILED';
+      const detail = t.error ? `\n错误  ${t.error}` : '';
+      const tools = Array.isArray(t.tools) && t.tools.length
+        ? `\n工具  ${t.tools.map((tool) => `${tool.name}(${tool.readOnly ? 'read' : 'write'})`).join(', ')}`
+        : '';
+      return `连接测试  ${t.connectorId ?? ''}  [${status}]  ${t.latencyMs ?? 0}ms  ${t.summary ?? ''}${tools}${detail}\n`;
+    }
+    if (result.deleted && result.connector) {
+      return `已删除连接器  ${result.connector.id ?? ''}  ${result.connector.name ?? ''}\n`;
+    }
+    if (result.connector) {
+      const c = result.connector;
+      const mode = c.allowWrite ? 'read+write(approval)' : 'read-only';
+      return `连接器  ${c.id ?? ''}  [${c.type ?? ''}:${c.enabled === false ? 'disabled' : 'enabled'}]  [${mode}]  secret=${c.secretStatus ?? 'none'}  ${c.name ?? ''}\n`;
+    }
   }
   if (command === 'git-audit' && Array.isArray(result.checkpoints)) {
     if (result.checkpoints.length === 0) return '暂无 Git 审计记录\n';

@@ -235,27 +235,31 @@ const readMetadataEntry = async (filePath, { volatileContent = false } = {}) => 
   return entry;
 };
 
-const readGitMetadata = async (root, timeoutMs) => {
-  const result = await runReadOnlyGit(root, ['rev-parse', '--git-dir'], { timeoutMs, maxBytes: 4096 });
-  if (!result.ok) throw new Error('GIT_METADATA_PATH_FAILED');
-  const gitDirText = result.stdout.toString('utf8').trim();
+const readGitMetadataFromDir = async (root, gitDirText) => {
   if (!gitDirText) throw new Error('GIT_METADATA_PATH_FAILED');
   const gitDir = await realpath(resolve(root, gitDirText)).catch(() => resolve(root, gitDirText));
+  const hooksDirectory = resolve(gitDir, 'hooks');
+  const [metadataEntries, hookNames] = await Promise.all([
+    Promise.all(METADATA_FILES.map(async (name) => [
+      name,
+      await readMetadataEntry(resolve(gitDir, name), {
+        volatileContent: VOLATILE_METADATA_FILES.has(name)
+      })
+    ])),
+    readdir(hooksDirectory).catch(() => [])
+  ]);
   const entries = {};
   let linkDetected = false;
-  for (const name of METADATA_FILES) {
-    const entry = await readMetadataEntry(resolve(gitDir, name), {
-      volatileContent: VOLATILE_METADATA_FILES.has(name)
-    });
+  for (const [name, entry] of metadataEntries) {
     entries[name] = entry;
     linkDetected ||= entry.type === 'link';
   }
-  const hooksDirectory = resolve(gitDir, 'hooks');
-  const hookNames = await readdir(hooksDirectory).catch(() => []);
   const boundedHookNames = hookNames.filter((name) => typeof name === 'string').sort().slice(0, MAX_PATH_DIGESTS);
+  const hookEntries = await Promise.all(
+    boundedHookNames.map(async (name) => [name, await readMetadataEntry(resolve(hooksDirectory, name))])
+  );
   entries.hooks = {};
-  for (const name of boundedHookNames) {
-    const entry = await readMetadataEntry(resolve(hooksDirectory, name));
+  for (const [name, entry] of hookEntries) {
     entries.hooks[digestText(name)] = entry;
     linkDetected ||= entry.type === 'link';
   }
@@ -270,6 +274,15 @@ const readGitMetadata = async (root, timeoutMs) => {
     securityMetadataDigest: digestText(stableStringify(securityEntries)),
     metadataLinkDetected: linkDetected
   };
+};
+
+const readGitMetadata = async (root, timeoutMs, gitDirText) => {
+  if (typeof gitDirText === 'string' && gitDirText.trim()) {
+    return readGitMetadataFromDir(root, gitDirText.trim());
+  }
+  const result = await runReadOnlyGit(root, ['rev-parse', '--git-dir'], { timeoutMs, maxBytes: 4096 });
+  if (!result.ok) throw new Error('GIT_METADATA_PATH_FAILED');
+  return readGitMetadataFromDir(root, result.stdout.toString('utf8').trim());
 };
 
 const createObservation = ({ root, repositoryRoot, head, status, index, workingTree, untracked, metadata, now, reason }) => {
@@ -306,7 +319,7 @@ export class GitObserver {
 
   async snapshot({ reason, now = this.#now() } = {}) {
     const root = await safeRoot(this.#workspaceRoot);
-    const repository = await runReadOnlyGit(root, ['rev-parse', '--show-toplevel'], { timeoutMs: this.#timeoutMs, maxBytes: 4096 });
+    const repository = await runReadOnlyGit(root, ['rev-parse', '--show-toplevel', '--git-dir'], { timeoutMs: this.#timeoutMs, maxBytes: 8192 });
     if (!repository.ok) {
       if (repository.exitCode === 128) {
         const unsigned = { status: 'NOT_A_REPOSITORY', workspaceRootDigest: digestText(root), observedAtMs: now };
@@ -314,16 +327,19 @@ export class GitObserver {
       }
       throw new Error('GIT_REPOSITORY_UNAVAILABLE');
     }
-    const repositoryRoot = await realpath(repository.stdout.toString('utf8').trim()).catch(() => root);
-    const head = await readHead(root, this.#timeoutMs).catch(() => undefined);
-    const metadata = await readGitMetadata(root, this.#timeoutMs);
-    const statusResult = await runReadOnlyGit(root, ['status', '--porcelain=v2', '-z', `--untracked-files=${this.#untrackedFiles}`], { timeoutMs: this.#timeoutMs, maxBytes: MAX_STATUS_BYTES });
-    if (!statusResult.ok) throw new Error('GIT_STATUS_FAILED');
-    const status = parseStatus(root, statusResult.stdout);
-    const [index, workingTree] = await Promise.all([
+    const revLines = repository.stdout.toString('utf8').split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+    const toplevelText = revLines[0] ?? '';
+    const gitDirText = revLines[1];
+    const [repositoryRoot, head, metadata, statusResult, index, workingTree] = await Promise.all([
+      toplevelText ? realpath(toplevelText).catch(() => root) : Promise.resolve(root),
+      readHead(root, this.#timeoutMs).catch(() => undefined),
+      readGitMetadata(root, this.#timeoutMs, gitDirText),
+      runReadOnlyGit(root, ['status', '--porcelain=v2', '-z', `--untracked-files=${this.#untrackedFiles}`], { timeoutMs: this.#timeoutMs, maxBytes: MAX_STATUS_BYTES }),
       runReadOnlyGit(root, ['diff', '--no-ext-diff', '--no-textconv', '--raw', '-z', '--no-color', '--cached'], { timeoutMs: this.#timeoutMs, maxBytes: MAX_DIFF_BYTES }),
       runReadOnlyGit(root, ['diff', '--no-ext-diff', '--no-textconv', '--raw', '-z', '--no-color'], { timeoutMs: this.#timeoutMs, maxBytes: MAX_DIFF_BYTES })
     ]);
+    if (!statusResult.ok) throw new Error('GIT_STATUS_FAILED');
+    const status = parseStatus(root, statusResult.stdout);
     const untracked = statusResult;
     if (!index.ok || !workingTree.ok || !untracked.ok) throw new Error('GIT_DIFF_OBSERVATION_FAILED');
     return {

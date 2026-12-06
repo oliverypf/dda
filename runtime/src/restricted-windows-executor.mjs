@@ -14,6 +14,7 @@ import {
   nodeSpawnCommand
 } from './runtime-safety-monitor.mjs';
 import { resolveWindowsProcessCommand } from './platform/windows-command.mjs';
+import { PROXY_ENV_KEYS, isSafeProxyValue, resolveWindowsSystemProxyEnv } from './platform/windows-proxy.mjs';
 import { spawnErrorReason } from './platform/process-error.mjs';
 import { DEFAULT_PROCESS_TIMEOUT_MS, MAX_PROCESS_TIMEOUT_MS } from './process-limits.mjs';
 
@@ -28,27 +29,15 @@ const INHERITED_ENV_KEYS = Object.freeze([
   'PROCESSOR_ARCHITECTURE', 'PROCESSOR_ARCHITEW6432',
   'NO_PROXY', 'no_proxy'
 ]);
-const PROXY_ENV_KEYS = Object.freeze([
-  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
-  'http_proxy', 'https_proxy', 'all_proxy'
-]);
 export const SELF_TERMINATION_ERROR = 'SELF_TERMINATION_TARGET_INVALID';
 
 const fail = (code, message = '') => { throw new SafetyError(code, message); };
 
-const isSafeProxyValue = (value) => {
-  if (typeof value !== 'string') return false;
-  const trimmed = value.trim();
-  if (!trimmed || trimmed.length > 1024 || /[\0\r\n]/u.test(trimmed) || trimmed.includes('@')) return false;
-  try {
-    const parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed) ? trimmed : `http://${trimmed}`);
-    return Boolean(parsed.hostname) && !parsed.username && !parsed.password;
-  } catch {
-    return false;
-  }
-};
+const hasDeclaredProxyEnv = (env) => Boolean(
+  env && typeof env === 'object' && PROXY_ENV_KEYS.some((key) => typeof env[key] === 'string' && env[key].trim().length > 0)
+);
 
-const safeEnvironment = (provided) => {
+const safeEnvironment = (provided, systemProxyEnv = undefined) => {
   const inherited = {};
   // Keep only process-discovery, architecture, non-credential proxy, and
   // temporary-directory variables. API keys and arbitrary user configuration
@@ -59,9 +48,29 @@ const safeEnvironment = (provided) => {
   for (const key of PROXY_ENV_KEYS) {
     if (isSafeProxyValue(process.env[key])) inherited[key] = process.env[key].trim();
   }
-  if (provided === undefined) return inherited;
+  if (provided === undefined) {
+    if (systemProxyEnv && !hasDeclaredProxyEnv(process.env)) {
+      for (const key of PROXY_ENV_KEYS) {
+        if (isSafeProxyValue(systemProxyEnv[key])) inherited[key] = systemProxyEnv[key].trim();
+      }
+      if (!inherited.NO_PROXY && !inherited.no_proxy) {
+        if (typeof systemProxyEnv.NO_PROXY === 'string' && systemProxyEnv.NO_PROXY.trim()) inherited.NO_PROXY = systemProxyEnv.NO_PROXY.trim();
+        if (typeof systemProxyEnv.no_proxy === 'string' && systemProxyEnv.no_proxy.trim()) inherited.no_proxy = systemProxyEnv.no_proxy.trim();
+      }
+    }
+    return inherited;
+  }
   if (!provided || typeof provided !== 'object' || Array.isArray(provided) || Object.keys(provided).length > 32) {
     fail(SAFETY_ERROR_CODES.COMMAND_INVALID, 'env');
+  }
+  if (systemProxyEnv && !hasDeclaredProxyEnv(process.env) && !hasDeclaredProxyEnv(provided)) {
+    for (const key of PROXY_ENV_KEYS) {
+      if (isSafeProxyValue(systemProxyEnv[key])) inherited[key] = systemProxyEnv[key].trim();
+    }
+    if (!inherited.NO_PROXY && !inherited.no_proxy) {
+      if (typeof systemProxyEnv.NO_PROXY === 'string' && systemProxyEnv.NO_PROXY.trim()) inherited.NO_PROXY = systemProxyEnv.NO_PROXY.trim();
+      if (typeof systemProxyEnv.no_proxy === 'string' && systemProxyEnv.no_proxy.trim()) inherited.no_proxy = systemProxyEnv.no_proxy.trim();
+    }
   }
   for (const [key, value] of Object.entries(provided)) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || SECRET_ENV.test(key) || typeof value !== 'string' || value.length > 4096 || value.includes('\0')) {
@@ -273,14 +282,18 @@ const collectProcessOutput = ({ command, args, cwd, env, timeoutMs, input, signa
 export class RestrictedWindowsExecutor extends ExecutorPort {
   #monitor;
   #onSelfTerminationRequested;
+  #resolveSystemProxyEnv;
 
-  constructor({ monitor, workspaceRoot, onSelfTerminationRequested, ...options } = {}) {
+  constructor({ monitor, workspaceRoot, onSelfTerminationRequested, resolveSystemProxyEnv = resolveWindowsSystemProxyEnv, ...options } = {}) {
     super();
     this.#monitor = monitor instanceof RuntimeSafetyMonitor
       ? monitor
       : new RuntimeSafetyMonitor({ workspaceRoot, ...options });
     this.#onSelfTerminationRequested = typeof onSelfTerminationRequested === 'function'
       ? onSelfTerminationRequested
+      : undefined;
+    this.#resolveSystemProxyEnv = typeof resolveSystemProxyEnv === 'function'
+      ? resolveSystemProxyEnv
       : undefined;
   }
 
@@ -389,11 +402,14 @@ export class RestrictedWindowsExecutor extends ExecutorPort {
           owner: selfTermination.pid === process.pid ? 'runtime' : 'desktop' }
       };
     }
+    const systemProxyEnv = (!hasDeclaredProxyEnv(process.env) && !hasDeclaredProxyEnv(request.env) && this.#resolveSystemProxyEnv)
+      ? await this.#resolveSystemProxyEnv({ env: process.env }).catch(() => ({}))
+      : undefined;
     const result = await collectProcessOutput({
       command: nodeSpawnCommand(resolved.command),
       args: resolved.args,
       cwd: authorization.cwd.absolutePath,
-      env: safeEnvironment(request.env),
+      env: safeEnvironment(request.env, systemProxyEnv),
       timeoutMs,
       input: request.input,
       signal: options.signal,

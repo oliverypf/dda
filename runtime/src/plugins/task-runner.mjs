@@ -36,6 +36,7 @@ import { normalizeClarifyToolInput } from '../kernel/clarification-session.mjs';
 import { precheckShellExecuteInput } from '../acceptance-match.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { formatProcessFailureSummary, processFailureOutputTail } from '../process-output-tail.mjs';
+import { createCliFailureTracker } from '../cli-error-diagnostics.mjs';
 import { classifyToolFailure, isSearchCommandNoMatch } from '../tool-outcome.mjs';
 import { toImageContentBlocks } from '../image-inputs.mjs';
 import { createContextCompactor, estimateMessagesChars } from '../context-compaction.mjs';
@@ -105,7 +106,8 @@ const PATH_EVENT_TOOLS = new Set([
   'presentation.inspect_style',
   'presentation.build',
   'presentation.patch',
-  'drama.build'
+  'drama.build',
+  'drama.patch'
 ]);
 
 // Bounded display fields for process and workspace/file tools so the timeline can show the exact target.
@@ -184,6 +186,7 @@ const LARGE_ARGUMENT_TOOLS = new Set([
   'presentation.build',
   'presentation.patch',
   'drama.build',
+  'drama.patch',
   'network.request',
   'shell.execute',
   'test.execute'
@@ -932,6 +935,62 @@ export const buildExposedToolNameResolver = (exposedTools) => {
   };
 };
 
+const DEFERRED_HEAVY_TOOL_GROUPS = Object.freeze({
+  presentation: Object.freeze({
+    tools: Object.freeze(['presentation.inspect_style', 'presentation.build', 'presentation.patch', 'presentation.visual_review']),
+    intent: /(?:ppt|pptx|slide|slides|deck|keynote|pitch|幻灯片|演示文稿|胶片|汇报材料|战略规划|路线图|路演|宣讲|规划报告|presentation\.(?:build|patch|inspect_style|visual_review))/iu
+  }),
+  drama: Object.freeze({
+    tools: Object.freeze(['drama.build', 'drama.patch']),
+    intent: /(?:短剧|漫剧|分镜|剧集|配音|预告片|视频|动画|剧本|short\s*drama|storyboard|\.mp4\b|drama\.(?:build|patch))/iu
+  })
+});
+
+const TOOL_LOAD_GROUP_NAME = 'tool.load_group';
+
+const buildLoadGroupToolSchema = (groupIds) => ({
+  name: TOOL_LOAD_GROUP_NAME,
+  description: `Load deferred specialized tool schemas on demand (${groupIds.join(', ')}). Only call this if the task genuinely requires PowerPoint deck authoring (presentation) or short-drama video production (drama).`,
+  parameters: {
+    type: 'object',
+    properties: {
+      group: { type: 'string', enum: [...groupIds], description: 'Deferred tool group to activate for the rest of this run.' }
+    },
+    required: ['group'],
+    additionalProperties: false
+  }
+});
+
+/**
+ * Defer large domain-specific tool schemas (PPT/drama) on unrelated tasks to
+ * save ~15-21 KB of static tool definitions per turn while preserving KV cache
+ * stability across rounds and allowing on-demand activation via tool.load_group.
+ */
+export const selectDeferredToolGroups = ({ allTools = [], prompt = '', stepPrompt = '', conversationText = '' } = {}) => {
+  const list = Array.isArray(allTools) ? allTools : [];
+  if (list.length < 10) {
+    return { activeTools: list, deferredGroups: new Map() };
+  }
+  const combined = `${prompt}\n${stepPrompt}\n${conversationText}`;
+  const deferredToolNames = new Set();
+  const deferredGroups = new Map();
+  for (const [groupId, spec] of Object.entries(DEFERRED_HEAVY_TOOL_GROUPS)) {
+    const present = list.filter((tool) => spec.tools.includes(tool?.name));
+    if (!present.length) continue;
+    if (spec.intent.test(combined)) continue;
+    deferredGroups.set(groupId, present);
+    for (const tool of present) deferredToolNames.add(tool.name);
+  }
+  if (!deferredGroups.size) {
+    return { activeTools: list, deferredGroups };
+  }
+  const activeTools = [
+    ...list.filter((tool) => !deferredToolNames.has(tool?.name)),
+    buildLoadGroupToolSchema([...deferredGroups.keys()])
+  ];
+  return { activeTools, deferredGroups };
+};
+
 const collectToolCalls = (calls, resolveToolName = (name) => name, { streamFinishKind } = {}) => {
   const ordered = [...calls.values()].sort((left, right) => left.index - right.index);
   const maxCalls = resolveMaxToolCallsPerRound();
@@ -988,7 +1047,7 @@ const runtimeEnvironmentLine = () => {
 
 export const taskRunnerPlugin = cordisPlugin((ctx) => {
   ctx.provide('taskRunner', {
-    async run({ prompt, originalGoal, stepObjective, hostCallPrefix, executorTools, workflowInstructions, images = [], workspace, historyContext = '', recentThreadDirectories = [], priorMessages, recovery, signal, onToolCall, onToolResult, onEvent, mode = 'CONTROLLED', modelProvider, toolRegistry: overrideToolRegistry, maxToolRounds, maxTokens, filesystemAccess = 'WORKSPACE', requiresWorkspaceMutation = false, taskContextFacts = [], taskClass = '', executionProfile, readOnlyStep = false, buildProcessPending, takeProjectBuildCommand, modelContextLimits, readObservedAssertion, repairWorkspace, candidateAcceptance } = {}) {
+    async run({ prompt, originalGoal, stepObjective, hostCallPrefix, executorTools, workflowInstructions, images = [], workspace, historyContext = '', recentThreadDirectories = [], priorMessages, recovery, signal, onToolCall, onToolResult, onEvent, mode = 'CONTROLLED', modelProvider, toolRegistry: overrideToolRegistry, maxToolRounds, maxTokens, filesystemAccess = 'WORKSPACE', requiresWorkspaceMutation = false, taskContextFacts = [], taskClass = '', executionProfile, readOnlyStep = false, buildProcessPending, takeProjectBuildCommand, modelContextLimits, readObservedAssertion, repairWorkspace, candidateAcceptance, consumeSteeringMessages } = {}) {
       if (mode !== 'CONTROLLED') throw new Error('EXECUTION_MODE_INVALID');
       const provider = modelProvider ?? ctx.modelProvider;
       const activeToolRegistry = overrideToolRegistry ?? ctx.toolRegistry;
@@ -1066,19 +1125,39 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
       const toolDefinitions = new Map(activeToolRegistry.list().map((tool) => [tool.name, tool]));
       const allowedTool = (name) => (!executorTools || executorTools.includes(name)) && executionToolAllowed(executionProfileId, name, toolDefinitions.get(name)) && (!readOnlyStep
         || isNetworkUrlReviewTool(name) || name === 'shell.execute'
-        || ['subagent.run_parallel', 'subagent.wait', 'subagent.followup', 'subagent.interrupt', 'subagent.integrate'].includes(name)
+        || ['subagent.run_parallel', 'subagent.wait', 'subagent.followup', 'subagent.interrupt', 'subagent.integrate', 'council.convene', 'council.read_transcript', 'council.list', 'council.get'].includes(name)
         || (toolDefinitions.get(name)?.readOnly === true
           && !['kernel.session_set', 'kernel.session_delete', 'kernel.host_request'].includes(name)));
-      const tools = toolSchemas(activeToolRegistry).filter((tool) => allowedTool(tool.name));
-      const allowSubagents = tools.some((tool) => tool.name === 'subagent.run_parallel');
+      const allAllowedTools = toolSchemas(activeToolRegistry).filter((tool) => allowedTool(tool.name));
+      const { activeTools: initialActiveTools, deferredGroups } = selectDeferredToolGroups({
+        allTools: allAllowedTools,
+        prompt: boundedPrompt,
+        conversationText: messages.map((msg) => JSON.stringify(msg?.content ?? '')).join('\n').slice(0, 8000)
+      });
+      let tools = [...initialActiveTools];
+      const allowSubagents = allAllowedTools.some((tool) => tool.name === 'subagent.run_parallel');
+      const allowCouncil = allAllowedTools.some((tool) => tool.name === 'council.convene');
       const system = queryTask
-        ? `${executorSystemInstruction(filesystemAccess, { profile: 'query' })}\n\n${QUERY_INSTRUCTION}`
+        ? `${executorSystemInstruction(filesystemAccess, { profile: 'query', allowCouncil })}\n\n${QUERY_INSTRUCTION}`
         : readOnlyWorkspaceTask
-          ? `${executorSystemInstruction(filesystemAccess, { profile: 'readonly', allowSubagents })}\n\n${READONLY_WORKSPACE_INSTRUCTION}`
+          ? `${executorSystemInstruction(filesystemAccess, { profile: 'readonly', allowSubagents, allowCouncil })}\n\n${READONLY_WORKSPACE_INSTRUCTION}`
           : researchTask
-            ? `${executorSystemInstruction(filesystemAccess, { profile: 'readonly', allowSubagents })}\n\n${RESEARCH_INSTRUCTION}`
-            : executorSystemInstruction(filesystemAccess, { allowSubagents });
-      const resolveToolName = buildExposedToolNameResolver(tools);
+            ? `${executorSystemInstruction(filesystemAccess, { profile: 'readonly', allowSubagents, allowCouncil })}\n\n${RESEARCH_INSTRUCTION}`
+            : executorSystemInstruction(filesystemAccess, { allowSubagents, allowCouncil });
+      let resolveToolName = buildExposedToolNameResolver(tools);
+      const activateDeferredGroup = (groupId) => {
+        const loaded = deferredGroups.get(groupId);
+        if (!loaded) return null;
+        deferredGroups.delete(groupId);
+        const existingNames = new Set(tools.map((tool) => tool.name));
+        tools = [
+          ...tools.filter((tool) => tool.name !== TOOL_LOAD_GROUP_NAME),
+          ...loaded.filter((tool) => !existingNames.has(tool.name)),
+          ...(deferredGroups.size > 0 ? [buildLoadGroupToolSchema([...deferredGroups.keys()])] : [])
+        ];
+        resolveToolName = buildExposedToolNameResolver(tools);
+        return loaded.map((tool) => tool.name);
+      };
       let text = '';
       let reasoningChars = 0;
       let toolRounds = 0;
@@ -1143,6 +1222,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
       let successfulWritesThisRun = 0;
       let contentReadsThisRun = 0;
       const repeatedContentCounts = new Map();
+      const cliFailureTracker = createCliFailureTracker();
       const recentRecoverableProbeCodes = [];
       const repair = mode === 'CONTROLLED' && !readOnlyStep && !queryTask && !readOnlyWorkspaceTask
         && tools.some(tool => tool.name === 'file.patch' || tool.name === 'file.write')
@@ -1231,8 +1311,31 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
           })()
         });
       };
+      const drainSteeringIntoMessages = async (round) => {
+        if (typeof consumeSteeringMessages !== 'function') return 0;
+        let queued;
+        try {
+          queued = await consumeSteeringMessages();
+        } catch {
+          return 0;
+        }
+        const texts = (Array.isArray(queued) ? queued : (queued ? [queued] : []))
+          .map((item) => (typeof item === 'string' ? item : item?.text))
+          .map((value) => String(value ?? '').trim())
+          .filter(Boolean);
+        if (!texts.length) return 0;
+        concludeNextRound = false;
+        const combined = texts.map((entry, idx) => (texts.length > 1 ? `${idx + 1}. ${entry}` : entry)).join('\n');
+        messages.push(createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: `HOST_USER_STEERING: Live mid-run user course correction received. Prioritize and apply these instructions before concluding:\n\n${combined.slice(0, 4000)}` }]
+        }));
+        await onEvent?.({ kind: 'harness.user_steering_applied', round, count: texts.length });
+        return texts.length;
+      };
       for (let round = 1; roundsLeft(round); round += 1) {
         const roundId = `${Date.now().toString(36)}-${round}-${Math.random().toString(36).slice(2, 10)}`;
+        await drainSteeringIntoMessages(round);
         taskContextMessage(facts);
         const finishing = concludeNextRound || (queryTask && round === effectiveMaxToolRounds);
         // Keep one current observation after the tool batch, even when the
@@ -1541,6 +1644,9 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
           return { text: answer, conclusionText: finalTurn || answer, reasoningChars, toolRounds, toolCallCount, taskContextFacts: facts, messages: withFinalAssistant(finalTurn || answer) };
         }
         if (!calls.length) {
+          if (!finishing && round < effectiveMaxToolRounds && (await drainSteeringIntoMessages(round)) > 0) {
+            continue;
+          }
           if (!text.trim()) throw new Error('EMPTY_MODEL_RESPONSE');
           const finalTurn = turnText.trim();
           const finalAnswer = (toolRounds > 0 && finalTurn) ? finalTurn : text;
@@ -1570,7 +1676,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         let roundCompletedGitDelivery = false;
         const isParallelReadOnlyCall = (candidate) => {
           if (!candidate || candidate.argumentError) return false;
-          if (candidate.name === 'user.clarify' || candidate.name.startsWith('kernel.')) return false;
+          if (candidate.name === 'user.clarify' || candidate.name === 'council.convene' || candidate.name.startsWith('kernel.')) return false;
           return toolDefinitions.get(candidate.name)?.readOnly === true;
         };
         const prepareToolArguments = (callName, rawArguments, definition) => {
@@ -1757,6 +1863,25 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               errorCode: 'TOOL_DUPLICATE_REQUEST',
               message: 'This exact tool request was already made in the current round; use the previous result and choose a different path.'
             };
+          } else if (call.name === TOOL_LOAD_GROUP_NAME) {
+            const rawArguments = JSON.parse(call.arguments);
+            const groupId = typeof rawArguments?.group === 'string' ? rawArguments.group.trim() : '';
+            const loadedTools = activateDeferredGroup(groupId);
+            if (!loadedTools) {
+              isError = true;
+              output = {
+                errorCode: 'TOOL_INVALID_INPUT',
+                message: `Unknown or already-loaded tool group "${groupId}". Available deferred groups: [${[...deferredGroups.keys()].join(', ')}].`,
+                nextAction: 'FIX_ARGS'
+              };
+            } else {
+              output = {
+                ok: true,
+                group: groupId,
+                loadedTools,
+                message: `Activated ${loadedTools.join(', ')} for subsequent rounds.`
+              };
+            }
           } else {
             const rawArguments = JSON.parse(call.arguments);
             const definition = toolDefinitions.get(call.name);
@@ -1789,7 +1914,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               }
               if (output?.path && output.ok !== false) {
                 const currentDigest = isWorkspaceContentTool(call.name) ? output.digest
-                  : ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build'].includes(call.name) ? output.contentDigest : undefined;
+                  : ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch'].includes(call.name) ? output.contentDigest : undefined;
                 if (currentDigest) observedFileDigests.set(pathKey(output.path), currentDigest);
                 if (['workspace.list', 'kernel.workspace_list', 'workspace.find', 'kernel.workspace_find', 'workspace.repo_overview'].includes(call.name)) {
                   rememberRecentDirectory(output.path);
@@ -1798,6 +1923,12 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   && await markFailureLessonResolved(failureLessons, call.name, finalArguments.path)) {
                   await persistFailureLessons(workspace, failureLessons);
                 }
+              }
+              if (output?.ok !== false && PROCESS_COMMAND_TOOLS.has(call.name)) {
+                cliFailureTracker.observeSuccess({
+                  command: finalArguments?.command,
+                  args: finalArguments?.args
+                });
               }
               if (output?.ok === false) {
                 isError = true;
@@ -1820,6 +1951,25 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   : call.name === 'test.execute' && Number.isInteger(output.exitCode)
                     && output.exitCode !== 0 && !output.timedOut && !output.aborted
                     ? 'TEST_CHECK_FAILED' : 'EXECUTOR_RESULT_FAILED';
+                if (PROCESS_COMMAND_TOOLS.has(call.name) && !searchNoMatch) {
+                  const cliDiag = cliFailureTracker.observeFailure({
+                    command: finalArguments?.command,
+                    args: finalArguments?.args,
+                    exitCode: output.exitCode,
+                    stdout: output.stdout,
+                    stderr: output.stderr,
+                    timedOut: output.timedOut === true
+                  });
+                  if (cliDiag) {
+                    output = {
+                      ...output,
+                      diagnosticCategory: cliDiag.category,
+                      diagnosticHint: cliDiag.hint,
+                      ...(cliDiag.circuitBroken ? { nextAction: 'STOP_REPEATED_CLI_FAILURE' } : {})
+                    };
+                    if (cliDiag.circuitBroken) concludeNextRound = true;
+                  }
+                }
               }
             } catch (error) {
               isError = true;
@@ -1937,6 +2087,17 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                 nextAction: 'READ_CURRENT_FILE_DO_NOT_RESEND',
                 message: 'The write already landed, but the tool output failed validation. Read the current file; do not resend the same write or patch.'
               };
+              if (errorCode === 'SCOPE_VIOLATION') {
+                const isWriteTool = ['file.write', 'file.patch'].includes(call.name);
+                const detail = baseMessage ? ` (${baseMessage})` : '';
+                output = {
+                  ...output,
+                  nextAction: isWriteTool ? 'INSPECT_TARGET_AND_WORKSPACE_STATE' : 'STOP_AND_INSPECT_SCOPE_DRIFT',
+                  message: isWriteTool
+                    ? `Post-execution Git scope verification failed${detail}. This is NOT a filename keyword blocklist—it means unexpected repository files or Git metadata changed during the write window (for example from a concurrent editor or another agent in the same workspace). The target file may already exist on disk; inspect it with workspace.read before deciding next steps instead of blindly renaming and creating a duplicate file.`
+                    : `Post-execution Git scope verification failed${detail}. Repository files outside the authorized scope or Git metadata changed during execution (possibly from a concurrent process in the same workspace). Do not assume a filename restriction; inspect workspace state before retrying.`
+                };
+              }
               if (errorCode === 'SAFETY_COMMAND_NOT_ALLOWED' && ['test.execute', 'shell.execute'].includes(call.name)) {
                 const approvedCommands = definition?.metadata?.approvedCommands;
                 output = { ...output, nextAction: 'USE_APPROVED_COMMAND_OR_WORKSPACE_TOOL',
@@ -2078,7 +2239,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               }
             }
           }
-          if (!isError && (call.name === 'file.write' || call.name === 'file.patch' || call.name === 'presentation.build' || call.name === 'presentation.patch' || call.name === 'drama.build')) {
+          if (!isError && (call.name === 'file.write' || call.name === 'file.patch' || call.name === 'presentation.build' || call.name === 'presentation.patch' || call.name === 'drama.build' || call.name === 'drama.patch')) {
             repair?.observeEdit(call.name, output);
             successfulWritesThisRun += 1;
             lookupFollowup = undefined;
@@ -2177,7 +2338,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                     }
                   }
                 : {}),
-              ...(!isError && ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build'].includes(call.name)
+              ...(!isError && ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch'].includes(call.name)
                 ? {
                     writtenFile: { path: output.path, contentDigest: output.contentDigest },
                     ...(() => {

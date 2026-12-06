@@ -341,7 +341,7 @@ export function checkpointDeliverables({ events = [], sourceRunId, checkpointDig
     if (checkpointIndex <= run.indexOf(creations[0])) break;
     for (const event of run.slice(run.indexOf(creations[0]) + 1, checkpointIndex).reverse()) {
       const data = payload(event);
-      if (event.kind === 'TaskFileWritten' && ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build'].includes(data.name) && validDigest(data.outputDigest)) add(data.path, data.contentDigest);
+      if (event.kind === 'TaskFileWritten' && ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch'].includes(data.name) && validDigest(data.outputDigest)) add(data.path, data.contentDigest);
       if (event.kind === 'DeliverableFileVerified' && data.goalDigest === goalDigest) add(data.path, data.contentDigest);
       if (event.kind === 'BuildTestProcessObserved' && data.receipt?.exitCode === 0 && !data.receipt.aborted && !data.receipt.timedOut) {
         for (const file of data.receipt.artifacts ?? []) if (file.disposition === 'GENERATED') {
@@ -369,7 +369,7 @@ export async function prepareDeliverableVerification({ prompt, declaredSpecs, re
     const reuseConfirmed = userConfirmedExistingReuse(clarificationAnswers);
     const writes = actions.filter(a => a.state === 'SUCCEEDED' && a.invocationAttempted !== false);
     const fileWrites = writes
-      .filter(a => ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build'].includes(a.name) && a.contentDigest && a.path)
+      .filter(a => ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch'].includes(a.name) && a.contentDigest && a.path)
       .flatMap(a => [
         a,
         ...(Array.isArray(a.companionFiles)
@@ -409,6 +409,7 @@ export async function prepareDeliverableVerification({ prompt, declaredSpecs, re
     };
     if (checkStaleReuse) {
       if (reuseConfirmed) return [];
+      if (writes.some(a => ['skill.create', 'skill.update', 'skill.delete'].includes(a.name))) return [];
       const primaryCandidates = candidates.filter(path => !isVerificationSidecar(path));
       const staleFiles = [];
       const staleEvidence = [];
@@ -482,7 +483,7 @@ export async function prepareDeliverableVerification({ prompt, declaredSpecs, re
       }
       const versionedFallbacks = spec.path && (baseline.get(key(spec.path))
         || (extname(spec.path).toLowerCase() === '.pptx' && fileWrites.some(a => a.name === 'presentation.build' || a.name === 'presentation.patch'))
-        || (['.mp4', '.webm', '.html'].includes(extname(spec.path).toLowerCase()) && fileWrites.some(a => a.name === 'drama.build')))
+        || (['.mp4', '.webm', '.html'].includes(extname(spec.path).toLowerCase()) && fileWrites.some(a => a.name === 'drama.build' || a.name === 'drama.patch')))
         ? versionedDeliverableSiblings(spec.path, candidates).filter(path => !samePath(path, spec.path))
         : [];
       const options = spec.path

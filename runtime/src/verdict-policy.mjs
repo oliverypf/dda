@@ -61,7 +61,7 @@ export const formatAdvisoryNotes = (checks) => {
 };
 
 export const settleStepVerification = ({ verification, failedDeliverable, deliverableRepairContinuation = false, deliveryGap,
-  buildTestFailure, buildTestRepairContinuation, buildTestFailureCodes,
+  gitPushGap, buildTestFailure, buildTestRepairContinuation, buildTestFailureCodes,
   missingExternalEvidence, externalEvidence, workspaceReadVerified, sourceCoverage,
   semanticStatus, behaviorReason, behaviorDecision, stopForBehaviorConflict,
   providerFailure, behaviorEvidenceRefs, readOnlyStep = false }) => {
@@ -84,6 +84,16 @@ export const settleStepVerification = ({ verification, failedDeliverable, delive
   if (deliveryGap) {
     return { ...verification, status: 'UNCERTAIN', stopRecovery: true,
       failureCodes: ['INSTALLATION_UNVERIFIED'], nextAction: 'REVIEW_INSTALLATION', summary: deliveryGap };
+  }
+  if (gitPushGap) {
+    return {
+      ...verification,
+      status: gitPushGap.status === 'FAIL' ? 'FAIL' : 'UNCERTAIN',
+      stopRecovery: true,
+      failureCodes: [gitPushGap.reasonCode],
+      nextAction: gitPushGap.nextAction ?? 'RETRY_GIT_PUSH',
+      summary: gitPushGap.message
+    };
   }
   if (buildTestFailure) {
     return {

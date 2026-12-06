@@ -1014,16 +1014,23 @@ export class HarnessEventStore {
       try {
         const events = [];
         let cursor;
+        let lastYieldAt = Date.now();
         for (;;) {
-          const page = readHarnessEventPage(db, { runId, aggregateType, aggregateId, ...(kindSet ? { kinds: [...kindSet] } : {}), ...(cursor ?? {}), limit: 200 });
+          const page = readHarnessEventPage(db, { runId, aggregateType, aggregateId, ...(kindSet ? { kinds: [...kindSet] } : {}), ...(cursor ?? {}), limit: 500 });
           for (const event of page.events) {
             if (this.#validateOnRead) validateEvent(event, events.length);
             events.push(clone(event));
-            if (events.length % 20 === 0) await yieldToEventLoop();
+            if (events.length % 100 === 0 && (Date.now() - lastYieldAt) >= 25) {
+              await yieldToEventLoop();
+              lastYieldAt = Date.now();
+            }
           }
           if (!page.hasMore) break;
           cursor = page.nextCursor;
-          await yieldToEventLoop();
+          if ((Date.now() - lastYieldAt) >= 25) {
+            await yieldToEventLoop();
+            lastYieldAt = Date.now();
+          }
         }
         return events;
       } finally {
@@ -1064,26 +1071,30 @@ export class HarnessEventStore {
   }
 
   // Paged reads let callers rebuild or export a store larger than memory.
-  async listPage({ runId, aggregateType, aggregateId, afterRunId, afterSequence, limit = 500 } = {}) {
+  async listPage({ runId, aggregateType, aggregateId, kinds, minSequence, afterRunId, afterSequence, limit = 500 } = {}) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error('HARNESS_STORE_PAGE_LIMIT_INVALID');
     try { await this.#queue; } catch { /* a failed write must not poison reads */ }
     await this.load();
     if (this.#sqlite) {
       const db = openHarnessDatabase(this.#storagePath, { readOnly: true, verifyIntegrity: false });
       try {
-        const page = readHarnessEventPage(db, { runId, aggregateType, aggregateId, afterRunId, afterSequence, limit });
+        const page = readHarnessEventPage(db, { runId, aggregateType, aggregateId, kinds, minSequence, afterRunId, afterSequence, limit });
         return {
           ...page,
           events: this.#checkedEvents(page.events),
-          total: countHarnessEvents(db, { runId, aggregateType, aggregateId })
+          total: countHarnessEvents(db, { runId, aggregateType, aggregateId, kinds, minSequence })
         };
       } finally {
         db.close();
       }
     }
+    const kindSet = Array.isArray(kinds) && kinds.length > 0 ? new Set(kinds) : undefined;
+    const minSeq = Number.isInteger(minSequence) && minSequence > 0 ? minSequence : 0;
     const filtered = this.#events.filter((event) => (!runId || event.runId === runId)
       && (!aggregateType || event.aggregateType === aggregateType)
-      && (!aggregateId || event.aggregateId === aggregateId));
+      && (!aggregateId || event.aggregateId === aggregateId)
+      && (!kindSet || kindSet.has(event.kind))
+      && (minSeq === 0 || event.sequence > minSeq));
     const start = typeof afterRunId === 'string' && afterRunId
       ? filtered.findIndex((event) => event.runId > afterRunId
         || (event.runId === afterRunId && event.sequence > (Number.isInteger(afterSequence) ? afterSequence : 0)))
@@ -1101,7 +1112,7 @@ export class HarnessEventStore {
     };
   }
 
-  async *iterate({ runId, aggregateType, aggregateId, limit = 500 } = {}) {
+  async *iterate({ runId, aggregateType, aggregateId, kinds, minSequence, limit = 500 } = {}) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error('HARNESS_STORE_PAGE_LIMIT_INVALID');
     try { await this.#queue; } catch { /* a failed write must not poison reads */ }
     await this.load();
@@ -1109,12 +1120,16 @@ export class HarnessEventStore {
       const db = openHarnessDatabase(this.#storagePath, { readOnly: true, verifyIntegrity: false });
       try {
         let cursor;
+        let lastYieldAt = Date.now();
         for (;;) {
-          const page = readHarnessEventPage(db, { runId, aggregateType, aggregateId, ...(cursor ?? {}), limit });
+          const page = readHarnessEventPage(db, { runId, aggregateType, aggregateId, kinds, minSequence, ...(cursor ?? {}), limit });
           for (const event of this.#checkedEvents(page.events)) yield event;
           if (!page.hasMore) return;
           cursor = page.nextCursor;
-          await yieldToEventLoop();
+          if ((Date.now() - lastYieldAt) >= 25) {
+            await yieldToEventLoop();
+            lastYieldAt = Date.now();
+          }
         }
       } finally {
         db.close();
@@ -1122,7 +1137,7 @@ export class HarnessEventStore {
     }
     let cursor;
     for (;;) {
-      const page = await this.listPage({ runId, aggregateType, aggregateId, ...(cursor ?? {}), limit });
+      const page = await this.listPage({ runId, aggregateType, aggregateId, kinds, minSequence, ...(cursor ?? {}), limit });
       for (const event of page.events) yield event;
       if (!page.hasMore) return;
       cursor = page.nextCursor;

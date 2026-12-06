@@ -13,12 +13,14 @@ import {
   detectGitCommitScopeIntent,
   extractSessionWrittenPaths,
   formatGitCommitScopeSummary,
+  gitPushEvidenceGap,
   inspectGitDeliveryShellCommand,
   isGitCommitOrPushRequest,
   isPureGitDeliveryRequest,
   requestsGitPush,
   summarizeGitPorcelainStatus
 } from '../src/git-commit-scope.mjs';
+import { settleStepVerification } from '../src/verdict-policy.mjs';
 
 test('isGitCommitOrPushRequest matches commit/push intents in Chinese and English without broad false positives', () => {
   assert.equal(isGitCommitOrPushRequest('提交并推送代码'), true);
@@ -528,4 +530,50 @@ test('summarizeGitPorcelainStatus auto-excludes media deliverables and bulk loos
   assert.match(formatted, /Untracked bulk generated artifact dirs \(5, AUTO-EXCLUDE by default\)/);
   assert.match(formatted, /Untracked new code\/config files \(1, do not silently drop with `git add -u` if intended\): runtime\/src\/new-feature\.mjs/);
   assert.match(formatted, /skip redundant `git diff --cached --stat` after staging/);
+});
+
+test('gitPushEvidenceGap and settleStepVerification reject false-positive success when requested git push fails', () => {
+  const failedPushActions = [
+    { name: 'shell.execute', command: 'git', args: ['commit', '-m', 'feat: x'], state: 'SUCCEEDED' },
+    { name: 'shell.execute', command: 'git', args: ['push', 'origin', 'main'], state: 'FAILED' },
+    { name: 'shell.execute', command: 'git', args: ['-c', 'http.version=HTTP/1.1', 'push', 'origin', 'main'], state: 'FAILED' }
+  ];
+  const gap = gitPushEvidenceGap('提交并推送代码', failedPushActions);
+  assert.deepEqual(gap, {
+    status: 'FAIL',
+    reasonCode: 'GIT_PUSH_FAILED',
+    message: 'Requested git push failed and no subsequent git push succeeded.'
+  });
+
+  const settled = settleStepVerification({
+    verification: { status: 'PASS', failureCodes: [], checks: [] },
+    gitPushGap: gap,
+    semanticStatus: 'FAIL',
+    behaviorReason: gap.reasonCode,
+    behaviorDecision: { decision: 'FAIL', source: 'rule', reasonCode: gap.reasonCode },
+    behaviorEvidenceRefs: []
+  });
+  assert.equal(settled.status, 'FAIL');
+  assert.equal(settled.stopRecovery, true);
+  assert.deepEqual(settled.failureCodes, ['GIT_PUSH_FAILED']);
+  assert.equal(settled.nextAction, 'RETRY_GIT_PUSH');
+
+  // Subsequent successful push clears the gap.
+  assert.equal(gitPushEvidenceGap('提交并推送代码', [
+    ...failedPushActions,
+    { name: 'shell.execute', command: 'git', args: ['push', 'origin', 'main'], state: 'SUCCEEDED' }
+  ]), undefined);
+
+  // Dry-run push does not satisfy real push requirement.
+  const dryRunGap = gitPushEvidenceGap('提交并推送代码', [
+    { name: 'shell.execute', command: 'git', args: ['push', '--dry-run', 'origin', 'main'], state: 'SUCCEEDED' }
+  ]);
+  assert.equal(dryRunGap?.reasonCode, 'GIT_PUSH_UNVERIFIED');
+  assert.equal(dryRunGap?.status, 'UNCERTAIN');
+
+  // Commit-only or negated push prompts do not require push.
+  assert.equal(gitPushEvidenceGap('只提交代码不要推送', [
+    { name: 'shell.execute', command: 'git', args: ['commit', '-m', 'feat: x'], state: 'SUCCEEDED' }
+  ]), undefined);
+  assert.equal(gitPushEvidenceGap('如何推送代码？', []), undefined);
 });

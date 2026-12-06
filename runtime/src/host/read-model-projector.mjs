@@ -258,7 +258,11 @@ export async function runFeedbackCommand() {
   if (operation === 'list') return { ok: true, operation, feedback: await durableSummaries() };
   if (operation === 'events') {
     const runId = argValue('--run-id');
-    const events = (await eventStore.list({ aggregateType: 'TaskRun' }))
+    const events = (await eventStore.list({
+      aggregateType: 'TaskRun',
+      ...(runId ? { runId } : {}),
+      kinds: ['FeedbackFactRecorded']
+    }))
       .filter((event) => event.kind === 'FeedbackFactRecorded' && (!runId || event.runId === runId));
     return { ok: true, operation, events };
   }
@@ -1163,7 +1167,12 @@ export async function runRecoveryCommand() {
   const scopedTrajectory = argValue('--trajectory-store') !== undefined
     || Boolean(process.env.DDA_TRAJECTORY_STORE?.trim());
   const harnessEventStorePath = taskHarnessEventStore(trajectoryPath, scopedTrajectory);
-  const trajectory = createTrajectoryStore(trajectoryPath, harnessEventStorePath ? { harnessStoragePath: harnessEventStorePath } : {});
+  const trajectory = createTrajectoryStore(
+    trajectoryPath,
+    harnessEventStorePath
+      ? { harnessEventStore: createHarnessEventStore({ storagePath: harnessEventStorePath, validateOnRead: true }) }
+      : {}
+  );
   const recoveryRunId = arg('--run-id', 'recovery-' + randomUUID());
   // An explicitly selected event database owns its recovery sidecars. Never
   // fall back to a different installation's thread cache or process owners.
@@ -1813,7 +1822,7 @@ export async function runThreadCommand() {
   // reports as THREAD_NOT_FOUND after a history refresh. An explicitly
   // selected legacy --thread-store remains supported for compatibility.
   const harnessEventStore = harnessEventStorePath && !explicitThreadStore
-    ? createHarnessEventStore({ storagePath: harnessEventStorePath })
+    ? createHarnessEventStore({ storagePath: harnessEventStorePath, validateOnRead: true })
     : undefined;
   const threads = harnessEventStore
     ? createThreadStore({ storagePath: threadPath, eventStore: harnessEventStore })
@@ -1924,7 +1933,7 @@ export async function runDashboardCommand() {
   const executionStatePath = arg('--execution-state-store', process.env.DDA_EXECUTION_STATE_STORE
     ?? (harnessEventStorePath ? `${harnessEventStorePath}.execution-read-model.json` : (scopedTrajectory && trajectoryPath ? `${trajectoryPath}.execution.json` : undefined)));
   const feedbackPath = arg('--feedback-store', process.env.DDA_FEEDBACK_STORE ?? scopedStorePath('feedback.json', defaultFeedbackStore));
-  const dashboardEventStore = createHarnessEventStore({ storagePath: harnessEventStorePath });
+  const dashboardEventStore = createHarnessEventStore({ storagePath: harnessEventStorePath, validateOnRead: true });
   const feedback = createFeedbackRegistry({ storagePath: feedbackPath, eventStore: dashboardEventStore });
   const memoryPath = arg('--memory-store', process.env.DDA_MEMORY_STORE ?? scopedStorePath('memory.json', defaultMemoryStore));
   const dreamPath = arg('--dream-store', process.env.DDA_DREAM_STORE ?? defaultDreamStore());
@@ -1965,37 +1974,66 @@ export async function runDashboardCommand() {
     modelEgress.load(),
     evaluator.load()
   ]);
-  const modelUsage = await readModelUsage(dashboardEventStore);
-  let projection;
-  let projectionError;
-  let deletedRunIds;
-  if (harnessEventStorePath && readModelPath) {
+  const loadProjection = async () => {
+    if (!harnessEventStorePath || !readModelPath) {
+      return { projection: undefined, projectionError: undefined, deletedRunIds: undefined };
+    }
     try {
       const rebuilder = createReadModelRebuilder({ eventStore: dashboardEventStore });
       // Empty authoritative history must replace stale UI state after purge.
       await assertProjectionOutput(readModelPath, [harnessEventStorePath]);
-      projection = await loadFreshReadModel({ eventStore: dashboardEventStore, storagePath: readModelPath })
-        ?? await rebuilder.rebuild({ storagePath: readModelPath });
+      let nextProjection = await rebuilder.loadOrCatchUp({ storagePath: readModelPath });
       const timelineLimit = Number(argValue('--timeline-limit') ?? 200);
       if (!Number.isInteger(timelineLimit) || timelineLimit < 0 || timelineLimit > 1_000) {
         throw new Error('READ_MODEL_TIMELINE_LIMIT_INVALID');
       }
       const timelinePage = timelineLimit === 0
         ? {
-            items: [], cursor: 0, limit: 0, total: projection.timeline.length,
-            hasMore: projection.timeline.length > 0,
-            ...(projection.timeline.length > 0 ? { nextCursor: 0 } : {})
+            items: [], cursor: 0, limit: 0, total: nextProjection.timeline.length,
+            hasMore: nextProjection.timeline.length > 0,
+            ...(nextProjection.timeline.length > 0 ? { nextCursor: 0 } : {})
           }
-        : pageProjectionTimeline(projection, { cursor: 0, limit: timelineLimit }).timelinePage;
-      projection = { ...projection, timeline: timelinePage.items, timelinePage };
-      deletedRunIds = await dashboardEventStore.listDeletedRunIds();
+        : pageProjectionTimeline(nextProjection, { cursor: 0, limit: timelineLimit }).timelinePage;
+      const totalDecisions = Array.isArray(nextProjection.decisions) ? nextProjection.decisions.length : 0;
+      const totalExecutionRecords = Array.isArray(nextProjection.executionRecords) ? nextProjection.executionRecords.length : 0;
+      const boundedDecisions = timelineLimit === 0 && totalDecisions > 300
+        ? nextProjection.decisions.slice(-300)
+        : nextProjection.decisions;
+      const boundedExecutionRecords = timelineLimit === 0 && totalExecutionRecords > 200
+        ? nextProjection.executionRecords.slice(-200)
+        : nextProjection.executionRecords;
+      nextProjection = {
+        ...nextProjection,
+        timeline: timelinePage.items,
+        timelinePage,
+        decisions: boundedDecisions,
+        decisionsTotal: totalDecisions,
+        executionRecords: boundedExecutionRecords,
+        executionRecordsTotal: totalExecutionRecords
+      };
+      const nextDeletedRunIds = await dashboardEventStore.listDeletedRunIds();
+      return { projection: nextProjection, projectionError: undefined, deletedRunIds: nextDeletedRunIds };
     } catch (error) {
-      projectionError = error instanceof Error ? error.message.slice(0, 120) : 'READ_MODEL_REBUILD_FAILED';
+      return {
+        projection: undefined,
+        projectionError: error instanceof Error ? error.message.slice(0, 120) : 'READ_MODEL_REBUILD_FAILED',
+        deletedRunIds: undefined
+      };
     }
-  }
-  const { threads: threadList } = await readThreadHistory({ harnessPath: harnessEventStorePath, threadPath, trajectoryPath,
-    explicitThreadStore: argValue('--thread-store') !== undefined || Boolean(process.env.DDA_THREAD_STORE?.trim()), listOnly: true });
-  const feedbackList = await feedback.listDurableSummaries().catch(() => []);
+  };
+  const [modelUsage, projectionResult, { threads: threadList }, feedbackList] = await Promise.all([
+    readModelUsage(dashboardEventStore),
+    loadProjection(),
+    readThreadHistory({
+      harnessPath: harnessEventStorePath,
+      threadPath,
+      trajectoryPath,
+      explicitThreadStore: argValue('--thread-store') !== undefined || Boolean(process.env.DDA_THREAD_STORE?.trim()),
+      listOnly: true
+    }),
+    feedback.listDurableSummaries().catch(() => [])
+  ]);
+  const { projection, projectionError, deletedRunIds } = projectionResult;
   // A blocked chain was only partly replayed, so no plugin or version facts are
   // read from it. The dashboard shows the block instead of an empty healthy list.
   const pluginList = pluginGovernanceStatus.state === 'AVAILABLE' ? governance.list() : [];
@@ -2037,7 +2075,7 @@ export async function runDashboardCommand() {
         ? { status: 'BLOCKED', errorCode: pluginGovernanceStatus.errorCode, count: 0 }
         : { status: 'AVAILABLE', count: pluginList.length },
       evolution: { proposals: proposalList.length, reports: reportList.length },
-      decisions: { count: (projection?.decisions ?? []).length },
+      decisions: { count: projection?.decisionsTotal ?? (projection?.decisions ?? []).length },
       modelEgress: modelEgress.summarize(),
       modelUsage: {
         status: modelUsage.status,

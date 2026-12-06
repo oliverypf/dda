@@ -606,7 +606,10 @@ export const createApprovalSession = (deps) => {
       const jevCoversOutside = jevAllowsOutsideCommand === true && independent?.dangerous === false;
       const fullAccessCoversOutside = liveMode === 'FULL_ACCESS' && independent?.dangerous === false;
       const outsideNeedsHuman = outsideLease && !jevCoversOutside && !fullAccessCoversOutside;
-      const fullAccessAuto = !batchGranted && requireApproval !== true && mandatoryApproval !== true && !outsideNeedsHuman
+      const connectorSideEffect = capability === CAPABILITIES.NETWORK
+        && typeof request?.connectorId === 'string'
+        && request.connectorId.trim().length > 0;
+      const fullAccessAuto = !batchGranted && !connectorSideEffect && requireApproval !== true && mandatoryApproval !== true && !outsideNeedsHuman
         && meaningfulRequest()
         && independent?.dangerous === false
         && liveMode === 'FULL_ACCESS'
@@ -616,6 +619,7 @@ export const createApprovalSession = (deps) => {
       // JSON argv for human review, never re-evaluated as a shell line.
       const reasonCodes = (() => {
         const codes = [];
+        if (connectorSideEffect) codes.push('CONNECTOR_SIDE_EFFECT_APPROVAL_REQUIRED');
         if (outsideNeedsHuman) codes.push(COMMAND_OUTSIDE_SESSION_LEASE);
         if (independent?.dangerous === true && Array.isArray(independent.reasons)) {
           for (const code of independent.reasons) {
@@ -650,6 +654,23 @@ export const createApprovalSession = (deps) => {
         safeRequest.filePreview = preview.slice(0, 16384);
         safeRequest.filePreviewTruncated = preview.length > 16384 || (matches && fileReview.diffTruncated === true);
         safeRequest.contentBytes = Buffer.byteLength(request.content, 'utf8');
+      }
+      if (connectorSideEffect) {
+        safeRequest.connectorId = String(request.connectorId).slice(0, 80);
+        if (typeof request.connectorType === 'string') safeRequest.connectorType = request.connectorType.slice(0, 40);
+        if (typeof request.connectorTool === 'string') safeRequest.connectorTool = request.connectorTool.slice(0, 128);
+        if (typeof request.method === 'string') safeRequest.method = request.method.slice(0, 32);
+        if (typeof request.host === 'string') safeRequest.host = request.host.slice(0, 253);
+        if (typeof request.path === 'string') safeRequest.path = request.path.slice(0, 512);
+        const lines = [
+          `连接器：${safeRequest.connectorId}${safeRequest.connectorType ? ` (${safeRequest.connectorType})` : ''}`,
+          ...(safeRequest.connectorTool ? [`工具：${safeRequest.connectorTool}`] : []),
+          `目标：${safeRequest.method ?? 'POST'} ${safeRequest.host ?? ''}${safeRequest.path ?? ''}`.trim(),
+          ...(typeof request.argumentsPreview === 'string' && request.argumentsPreview.trim()
+            ? ['参数摘要（已脱敏）：', request.argumentsPreview.slice(0, 4096)]
+            : [])
+        ];
+        safeRequest.codePreview = lines.join('\n').slice(0, 16384);
       }
       if (capability === CAPABILITIES.SHELL || capability === CAPABILITIES.TEST) {
         try {
@@ -694,7 +715,8 @@ export const createApprovalSession = (deps) => {
         snapshotDigest: activeSnapshot,
         policyVersion: 'runtime-safety-1'
       });
-      const readOnlyAction = capability === CAPABILITIES.SHELL && Boolean(classifyReadOnlyGitCommand(request));
+      const readOnlyAction = capability === CAPABILITIES.NETWORK
+        || (capability === CAPABILITIES.SHELL && Boolean(classifyReadOnlyGitCommand(request)));
       await effectiveAppendGitAuditCheckpoint('ACTION_REQUESTED', {
         operationId: intentRecord.operationId,
         intentId: intentRecord.recordId,

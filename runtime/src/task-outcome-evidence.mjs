@@ -6,7 +6,8 @@ const SHELL_WRAPPERS = new Set(['powershell', 'pwsh', 'cmd', 'bash', 'sh']);
 const DRY_RUN_FLAG_RE = /(?:^|[\s"'`])(?:--(?:help|dry-run|simulate|what-if|download-only)|-whatif|-h|\/\?)(?=$|[\s"'`])/iu;
 const SHELL_PACKAGE_MANAGER_INSTALL_RE = /\b(?:winget|choco|scoop|apt(?:-get)?|brew|dnf|yum|zypper|pip3?|pipx|uv(?:\s+(?:tool|pip))?|npm|pnpm|yarn(?:\s+global)?|bun|gem|cargo|go|dotnet\s+tool|conda|mamba)(?:\.exe)?\s+(?:install|add)\b|\bmsiexec(?:\.exe)?\b[^\r\n]*\s\/i\b/iu;
 const SHELL_SCRIPT_INSTALL_RE = /\b(?:irm|invoke-restmethod|invoke-webrequest|iwr|curl(?:\.exe)?|wget(?:\.exe)?)\b[^\r\n]*install[^\r\n]*\|\s*(?:iex|invoke-expression|sh|bash|pwsh|powershell)\b|(?:^|[\\/\s"'`&])install\.(?:ps1|sh|cmd|bat)\b|\binstall-skill\b/iu;
-const SHELL_BINARY_INSTALL_RE = /\b(?:copy-item|move-item|expand-archive|extracttodirectory|cp|mv|install)\b[\s\S]*(?:\.local[\\/]bin\b|program files|appdata[\\/](?:local|roaming)[\\/]|\/usr\/local\/bin\b|\/opt\/|bin[\\/][^\\/\s"'`]+\.exe\b)/iu;
+const SHELL_BINARY_COPY_RE = /\b(?:copy-item|move-item|expand-archive|extracttodirectory|cp|mv|install)\b/iu;
+const SHELL_INSTALL_TARGET_RE = /(?:\.local[\\/]bin\b|program files|appdata[\\/](?:local|roaming)[\\/]|\/usr\/local\/bin\b|\/opt\/|bin[\\/][^\\/\s"'`]+\.exe\b)/iu;
 
 const isShellInstallCommand = (cmd, args, namedPackage) => {
   if (!SHELL_WRAPPERS.has(cmd)) return false;
@@ -15,7 +16,7 @@ const isShellInstallCommand = (cmd, args, namedPackage) => {
   if (namedPackage && !script.toLowerCase().includes(namedPackage)) return false;
   if (SHELL_PACKAGE_MANAGER_INSTALL_RE.test(script)) return true;
   if (SHELL_SCRIPT_INSTALL_RE.test(script)) return true;
-  return SHELL_BINARY_INSTALL_RE.test(script);
+  return SHELL_BINARY_COPY_RE.test(script) && SHELL_INSTALL_TARGET_RE.test(script);
 };
 
 // Only tool receipts from this run can establish that an installation occurred.

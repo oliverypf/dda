@@ -284,7 +284,11 @@ export class FeedbackRegistry {
   listEvents({ runId } = {}) { return this.#events.filter((event) => !runId || event.feedback.runId === runId).map(clone); }
   async listDurableSummaries({ runId } = {}) {
     if (!this.#eventStore?.list) throw new Error('HARNESS_EVENT_STORE_REQUIRED');
-    const events = (await this.#eventStore.list({ aggregateType: 'TaskRun' }))
+    const events = (await this.#eventStore.list({
+      aggregateType: 'TaskRun',
+      ...(runId ? { runId } : {}),
+      kinds: ['FeedbackFactRecorded']
+    }))
       .filter((event) => event.kind === 'FeedbackFactRecorded' && (!runId || event.aggregateId === runId))
       .sort((left, right) => left.sequence - right.sequence || left.eventId.localeCompare(right.eventId));
     const summaries = new Map();

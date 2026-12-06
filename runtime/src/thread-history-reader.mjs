@@ -265,7 +265,7 @@ export async function readThreadHistory({ harnessPath, threadPath, trajectoryPat
         import('./harness-event-store.mjs')
       ]);
       threads = createThreadStore(!explicitThreadStore && harnessPath
-        ? { storagePath: threadPath, eventStore: createHarnessEventStore({ storagePath: harnessPath }) }
+        ? { storagePath: threadPath, eventStore: createHarnessEventStore({ storagePath: harnessPath, validateOnRead: true }) }
         : { storagePath: threadPath });
       if (listOnly) return { ok: true, threads: (await threads.list()).map(summary) };
       const fullThread = await threads.get(threadId);

@@ -19,6 +19,7 @@ import {
   shouldAutoStartDreamMaintenance,
   setWorkspace,
   setWorkspaceFile,
+  upsertCouncil,
   upsertSubAgent,
   upsertStreamingAgent,
   discardStreamingTail
@@ -458,6 +459,60 @@ describe('HarnessReadModel store', () => {
       integrated: true
     });
     expect(completed.projectionVersion).toBeGreaterThan(started.projectionVersion);
+  });
+
+  it('tracks Expert Council lifecycle via upsertCouncil and clears councils on beginRun', () => {
+    const initial = createInitialReadModel();
+    const started = upsertCouncil(initial, {
+      councilId: 'council-1-abc',
+      topic: '评审架构方案',
+      preset: 'architecture',
+      presetLabel: '架构评审专家团',
+      state: 'RUNNING',
+      phase: 'PROPOSALS',
+      roundsPlanned: 2,
+      experts: [
+        { id: 'architect', name: '系统架构师', role: 'System Architect' },
+        { id: 'security', name: '安全与风控专家', role: 'Security & Risk Critic' }
+      ],
+      startedAtMs: 100,
+      updatedAtMs: 100
+    });
+    const critiquing = upsertCouncil(started, {
+      councilId: 'council-1-abc',
+      phase: 'CRITIQUE',
+      updatedAtMs: 150
+    });
+    const completed = upsertCouncil(critiquing, {
+      councilId: 'council-1-abc',
+      state: 'COMPLETED',
+      phase: 'COMPLETED',
+      roundsCompleted: 2,
+      outcome: 'RECOMMEND_WITH_CAVEATS',
+      confidence: 'HIGH',
+      verdictPreview: '采用分层方案并补充探针。',
+      isMultiModel: true,
+      distinctModels: ['deepseek-reasoner', 'mimo-v2.5-pro'],
+      succeededCount: 2,
+      expertCount: 2,
+      consensusCount: 2,
+      disagreementCount: 1,
+      totalTokens: 1800,
+      updatedAtMs: 250
+    });
+
+    expect(completed.councils).toHaveLength(1);
+    expect(completed.councils?.[0]).toMatchObject({
+      councilId: 'council-1-abc',
+      state: 'COMPLETED',
+      phase: 'COMPLETED',
+      outcome: 'RECOMMEND_WITH_CAVEATS',
+      isMultiModel: true,
+      totalTokens: 1800
+    });
+
+    const nextRun = beginRun(completed, '下一轮任务');
+    expect(nextRun.councils).toEqual([]);
   });
 
   it('stamps beginRun with the supplied host timestamp and reconciles skewed user turns on run.started', () => {

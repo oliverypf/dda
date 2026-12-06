@@ -81,11 +81,18 @@ test('recognizes shell-wrapped and manual binary installations while rejecting d
     args: ['-NoProfile', '-Command', "Copy-Item -LiteralPath $src -Destination \"$HOME\\.local\\bin\\bsk.exe\" -WhatIf"],
     state: 'SUCCEEDED'
   };
+  const tempExtractOnly = {
+    name: 'shell.execute',
+    command: 'powershell',
+    args: ['-NoProfile', '-Command', "Expand-Archive -Path \"$env:TEMP\\bsk.zip\" -DestinationPath \"$env:TEMP\\bsk-x64\" -Force"],
+    state: 'SUCCEEDED'
+  };
   assert.equal(installationEvidenceGap(goal, [copyToBin]), undefined);
   assert.equal(installationEvidenceGap(goal, [installSkill]), undefined);
   assert.equal(installationEvidenceGap(goal, [scriptInstall]), undefined);
   assert.ok(installationEvidenceGap(goal, [versionOnly]));
   assert.ok(installationEvidenceGap(goal, [whatIfCopy]));
+  assert.ok(installationEvidenceGap(goal, [tempExtractOnly]));
   assert.equal(installationEvidenceGap('请帮我安装 LibreOffice', [{
     name: 'shell.execute',
     command: 'powershell',

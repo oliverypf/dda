@@ -22,6 +22,7 @@ import LayoutDashboard from 'lucide/dist/esm/icons/layout-dashboard.mjs';
 import ListTree from 'lucide/dist/esm/icons/list-tree.mjs';
 import LoaderCircle from 'lucide/dist/esm/icons/loader-circle.mjs';
 import PanelRight from 'lucide/dist/esm/icons/panel-right.mjs';
+import Plug from 'lucide/dist/esm/icons/plug.mjs';
 import Plus from 'lucide/dist/esm/icons/plus.mjs';
 import Search from 'lucide/dist/esm/icons/search.mjs';
 import Send from 'lucide/dist/esm/icons/send.mjs';
@@ -96,7 +97,15 @@ import { appendValidatedImages, DEFAULT_IMAGE_ONLY_PROMPT, extractClipboardFiles
 import { DesktopNoticePolicy, deliverDesktopNotice, desktopNoticeActivation, type DesktopNotice } from './domain/desktop-notifications';
 import { approvalFailureHint } from './domain/approval-failure';
 import type { HarnessReadModel, ModelConfig, ApprovalReadModel, CellExecRow,
-  ProcessVerificationReadModel, NetworkTargetOption, RunState, RuntimeContextSidecarStatus, RuntimeRecoveryResponse, RuntimeRemoteRecoveryStatus, RuntimeDecisionNode, RuntimeDecisionOption, RuntimeExecutionRecord, RuntimePluginGovernanceRecord, RuntimePluginVersionLifecycleSnapshot, RuntimePluginVersionSummary, RuntimeTaskOptions, TimelineItem, WorkspaceEntry, RuntimeDreamMaintenanceStatus } from './domain/models';
+  ProcessVerificationReadModel, NetworkTargetOption, RunState, RuntimeContextSidecarStatus, RuntimeRecoveryResponse, RuntimeRemoteRecoveryStatus, RuntimeDecisionNode, RuntimeDecisionOption, RuntimeExecutionRecord, RuntimePluginGovernanceRecord, RuntimePluginVersionLifecycleSnapshot, RuntimePluginVersionSummary, RuntimeSkillRecord, RuntimeCouncilDefinition, RuntimeCouncilExpertSpec, RuntimeConnectorRecord, RuntimeConnectorTemplate, RuntimeConnectorTestResult, RuntimeTaskOptions, TimelineItem, WorkspaceEntry, RuntimeDreamMaintenanceStatus } from './domain/models';
+import {
+  buildConnectorPayloadFromDraft,
+  createDraftFromRecord,
+  createDraftFromTemplate,
+  createEmptyConnectorDraft,
+  renderSettingsConnectorsPanel,
+  type ConnectorEditorDraft
+} from './ui/connectors-panel';
 import {
   appendTimelineItem,
   beginRun,
@@ -123,6 +132,7 @@ import {
   setWorkspace,
   setWorkspaceFile,
   upsertApproval,
+  upsertCouncil,
   upsertSubAgent,
   upsertStreamingAgent,
   upsertStreamingThinking,
@@ -573,7 +583,7 @@ let observedRuntimeEvents = new Set<string>();
 // network.request is always offered. A blank target box means public internet
 // and the model chooses the URL. Typed JSON replaces that default; [] closes it.
 const controlledCapabilities = ['shell.execute', 'file.write', 'test.execute', 'network.request'];
-const controlledCommands = ['node', 'npm', 'npx', 'cargo', 'rustc', 'git'];
+const controlledCommands = ['node', 'npm', 'npx', 'cargo', 'rustc', 'git', 'bsk'];
 // The runtime still rejects private addresses, secrets, and redirects.
 const controlledNetworkTargets = {
   text: '',
@@ -587,6 +597,15 @@ let lastSubmitReceipt: SubmitReceipt | undefined;
 let memoryActionError = '';
 let memoryListLoading = false;
 let memoryListError = '';
+let customSkills: RuntimeSkillRecord[] = [];
+let builtinSkills: RuntimeSkillRecord[] = [];
+let skillListLoading = false;
+let skillListError = '';
+let skillFormOpen = false;
+let skillEditId = '';
+let skillFormBusy = false;
+let skillFormNotice = '';
+let skillFormError = '';
 let governanceReadFailed = false;
 // Only an explicit server BLOCKED status counts; an older server without the
 // field is treated as having no status rather than as a blocked chain.
@@ -986,6 +1005,7 @@ const parkForNewDraft = (): void => {
     resumeThreadId: undefined,
     timeline: [],
     subAgents: [],
+    councils: [],
     approvals: [],
     decisions: [],
     continuousVerification: [],
@@ -1079,6 +1099,7 @@ let settingsConfig: ModelConfig | undefined;
 const settingsSections = {
   model: { title: '模型配置', description: '选择模型服务与连接方式，并管理这一家的模型目录。这里保存的是全局默认模型；某个任务在输入框里另选过模型时，仍使用那个任务自己的模型。', icon: 'cpu' },
   routing: { title: '模型与路由', description: '查看每次任务的路由决策、候选方案与未采用原因，以及累计缓存命中率和成本。', icon: 'list-tree' },
+  connectors: { title: '连接器', description: '接入 GitHub、REST/Webhook 与 MCP 外部服务。凭据隔离存储，外部写入自动触发人工审批门禁。', icon: 'plug' },
   jev: { title: 'Jev 决策平面', description: '配置真实 Jev endpoint、端口、模型和认证环境变量。', icon: 'waypoints' },
   personalization: { title: '个性化', description: '设置全局回复习惯与自定义指令。', icon: 'user-round' },
   storage: { title: '存储', description: '查看数据库占用、配置路径，并归档旧运行记录以回收空间。', icon: 'file-cog' },
@@ -1094,6 +1115,17 @@ let storageCapacityAssessment: { level?: string; totalBytes?: number; maxBytes?:
 let storageCapacityLoading = false;
 let storageCompacting = false;
 let storageActionNotice: { text: string; error?: boolean } | undefined;
+let connectorsList: RuntimeConnectorRecord[] = [];
+let connectorTemplates: RuntimeConnectorTemplate[] = [];
+let connectorsConfigPath = '';
+let connectorsLoading = false;
+let connectorsLoaded = false;
+let connectorsSaving = false;
+let connectorsTestingId: string | undefined;
+let connectorsError = '';
+let connectorsNotice = '';
+let connectorTestResults: Record<string, RuntimeConnectorTestResult> = {};
+let connectorEditor: ConnectorEditorDraft | undefined;
 let catalogSession: CatalogSession = emptyCatalogSession();
 let composerModelOpen = false;
 const loadTaskComposerModels = (): Record<string, string> => {
@@ -1566,9 +1598,9 @@ const syncSettingsView = (): void => {
   });
   const modelStack = dialog.querySelector<HTMLElement>('[data-settings-model-form]');
   if (modelStack) {
-    // 归档是本机列表数据：模型配置读取失败或尚未配置时也必须能进入。
+    // 归档与连接器是独立本机配置：模型配置读取失败或尚未配置时也必须能进入。
     const modelPanels = [...modelStack.querySelectorAll<HTMLElement>('[data-settings-panel]')];
-    modelStack.hidden = query ? modelPanels.every((panel) => panel.hidden) : settingsSection === 'archive';
+    modelStack.hidden = query ? modelPanels.every((panel) => panel.hidden) : (settingsSection === 'archive' || settingsSection === 'connectors');
   }
   const saveArea = dialog.querySelector<HTMLElement>('.settings-save-area');
   if (saveArea) {
@@ -2025,10 +2057,55 @@ const renderSettingsModal = (): string => {
               </footer></div>
             </form>`}
         </div>
+        <div class="settings-form settings-connectors">${renderConnectorsSettingsSection()}</div>
         <div class="settings-form settings-archive">${renderSettingsArchivePanel()}</div>
-        <p class="settings-empty" data-settings-empty hidden>没有找到匹配的设置，请尝试“模型”“Jev”“个性化”或“已归档”。</p>
+        <p class="settings-empty" data-settings-empty hidden>没有找到匹配的设置，请尝试“模型”“连接器”“Jev”“个性化”或“已归档”。</p>
       </div></section>
     </div>`;
+};
+
+const renderConnectorsSettingsSection = (): string => renderSettingsConnectorsPanel({
+  native: desktopBridge.isNative(),
+  loading: connectorsLoading,
+  saving: connectorsSaving,
+  testingId: connectorsTestingId,
+  configPath: connectorsConfigPath || undefined,
+  error: connectorsError || undefined,
+  notice: connectorsNotice || undefined,
+  connectors: connectorsList,
+  templates: connectorTemplates,
+  testResults: connectorTestResults,
+  editor: connectorEditor
+});
+
+const patchConnectorsSettingsPanel = (): void => {
+  const panel = app?.querySelector<HTMLElement>('#settings-panel-connectors');
+  if (!panel) return;
+  panel.outerHTML = renderConnectorsSettingsSection();
+  const fresh = app?.querySelector<HTMLElement>('#settings-panel-connectors');
+  if (fresh) historyIcons(fresh);
+  syncSettingsView();
+};
+
+const refreshConnectorsPanel = async (): Promise<void> => {
+  connectorsLoading = true;
+  connectorsError = '';
+  patchConnectorsSettingsPanel();
+  try {
+    const [listResult, templates] = await Promise.all([
+      desktopBridge.listConnectors(),
+      connectorTemplates.length > 0 ? Promise.resolve(connectorTemplates) : desktopBridge.listConnectorTemplates()
+    ]);
+    connectorsList = listResult.connectors;
+    connectorsConfigPath = listResult.configPath ?? '';
+    connectorTemplates = templates;
+    connectorsLoaded = true;
+  } catch (error) {
+    connectorsError = compactError(error);
+  } finally {
+    connectorsLoading = false;
+    patchConnectorsSettingsPanel();
+  }
 };
 
 const patchStorageSettingsPanel = (): void => {
@@ -4605,14 +4682,26 @@ const renderWorkspaceEntries = (): string => {
 const renderSelectedFile = (): string => {
   const file = model.workspace.selectedFile;
   if (!file) return '';
-  const preview = file.binary
-    ? '<div class="binary-notice">二进制文件仅显示元数据，未载入正文。</div>'
-    : `<pre>${escapeHtml(file.content)}</pre>`;
+  const lowerPath = file.relativePath.toLowerCase();
+  const isHtmlPreview = !file.binary && !file.truncated && (lowerPath.endsWith('.html') || lowerPath.endsWith('.htm'));
+  const isPptx = lowerPath.endsWith('.pptx');
+  const companionHtmlPath = isPptx ? file.relativePath.replace(/\.pptx$/iu, '-preview.html') : '';
+  const hasCompanionPreview = Boolean(
+    companionHtmlPath && model.workspace.entries.some((entry) => entry.kind === 'FILE' && entry.relativePath.toLowerCase() === companionHtmlPath.toLowerCase())
+  );
+  const preview = isHtmlPreview
+    ? `<div class="artifact-preview-frame-wrap">
+        <iframe class="artifact-html-preview" sandbox="allow-scripts" referrerpolicy="no-referrer" title="${escapeHtml(file.relativePath)}" srcdoc="${escapeHtml(file.content)}" style="width:100%;min-height:420px;border:1px solid var(--border-subtle,#d7dde8);border-radius:8px;background:#fff;"></iframe>
+      </div>
+      <details class="artifact-source-toggle"><summary>查看 HTML 源码</summary><pre>${escapeHtml(file.content)}</pre></details>`
+    : file.binary
+      ? `<div class="binary-notice">二进制文件仅显示元数据，未载入正文。${hasCompanionPreview ? ` <button type="button" class="secondary-action" data-open-workspace-file="${escapeHtml(companionHtmlPath)}">打开内置幻灯片预览（${escapeHtml(companionHtmlPath)}）</button>` : ''}</div>`
+      : `<pre>${escapeHtml(file.content)}</pre>`;
   return `
     <section class="file-preview" aria-label="文件预览">
       <div class="section-heading file-heading">
         <div>
-          <span class="section-kicker">只读预览</span>
+          <span class="section-kicker">${isHtmlPreview ? '交互产物预览' : '只读预览'}</span>
           <h3>${escapeHtml(file.relativePath)}</h3>
         </div>
         <span class="file-size">${formatBytes(file.totalBytes)}${file.truncated ? ' · 已截断' : ''}</span>
@@ -4979,10 +5068,61 @@ const renderMemoryPageContent = (): string => {
     : '<div class="memory-status-summary" aria-label="技能与记忆分类"><span>技能 ' + placed.skill.filter(experienceInEffect).length + ' 条已生效</span><span>记忆 ' + placed.memory.filter(experienceInEffect).length + ' 条已生效</span><span>已停止 ' + counts.retracted + '</span></div>'
       + (memoryListError ? '<div class="page-status memory-action-error" role="alert"><strong>记忆库没有读出来</strong><span>' + escapeHtml(memoryListError) + '</span></div>' : '');
   const editHint = memoryEditState ? '<div class="page-status memory-edit-hint"><strong>正在编辑 ' + escapeHtml(memoryEditState.memoryId) + '</strong><span>编辑会创建新版本，提交前请核对来源和敏感性。</span></div>' : '';
-  const dreamActions = '<div class="governance-actions"><button class="governance-button governance-button-primary" data-action="run-dream" ' + (desktopBridge.isNative() ? '' : 'disabled') + '>运行一次</button>' + dreamMaintenanceToggle('停止后台', '启动后台') + '</div>';
-  return '<div class="page-placeholder"><div class="memory-page-heading"><div><span class="eyebrow">供后续任务参考</span><h1>技能与记忆</h1></div>' + dreamActions + '</div><p class="panel-purpose">和某个具体项目绑在一起的做法是技能，标题会写明是哪个项目。换个项目也成立的规则是记忆。写下来就生效，不用先核验。想看的时候再打开；不对的点“停止使用”。临时核对命令两边都不收。</p>'
+  const dreamActions = '<div class="governance-actions"><button class="governance-button governance-button-primary" data-action="open-create-skill" ' + (desktopBridge.isNative() ? '' : 'disabled') + '>新建技能</button><button class="governance-button" data-action="run-dream" ' + (desktopBridge.isNative() ? '' : 'disabled') + '>运行一次整理</button>' + dreamMaintenanceToggle('停止后台', '启动后台') + '</div>';
+  const editingSkill = skillEditId ? customSkills.find((item) => item.id === skillEditId) : undefined;
+  const skillEditorForm = skillFormOpen
+    ? `<form class="memory-edit-form" data-form="skill-editor" data-skill-id="${escapeHtml(editingSkill?.id ?? '')}">
+        <div class="route-heading"><div><span class="eyebrow">${editingSkill ? '编辑自定义技能' : '创建自定义技能'}</span><h2>${editingSkill ? escapeHtml(editingSkill.name) : '新建可复用技能（SKILL.md）'}</h2></div></div>
+        <label>技能标识（可选，小写字母/数字/连字符，如 code-review）<input type="text" name="skillId" value="${escapeHtml(editingSkill?.id ?? '')}" ${editingSkill ? 'readonly' : ''} placeholder="留空则按名称自动生成" maxlength="64" /></label>
+        <label>技能名称<input type="text" name="name" value="${escapeHtml(editingSkill?.name ?? '')}" placeholder="例如：代码安全审查清单" maxlength="120" required /></label>
+        <label>一句话说明<input type="text" name="description" value="${escapeHtml(editingSkill?.description ?? '')}" placeholder="说明技能用途和适用场景" maxlength="500" required /></label>
+        <label>自动触发词（逗号分隔，命中后自动挂载；也可随时用 $id 调用）<input type="text" name="matches" value="${escapeHtml((editingSkill?.matches ?? []).join(', '))}" placeholder="例如：代码审查, 安全评审, code review" maxlength="600" /></label>
+        <label>技能指令正文（Markdown，最多 4000 字）<textarea name="instructions" rows="6" maxlength="4000" required placeholder="写明执行步骤、规范约束、验证标准和输出格式">${escapeHtml(editingSkill?.instructions ?? '')}</textarea></label>
+        ${skillFormError ? `<p class="panel-error" role="alert">${escapeHtml(skillFormError)}</p>` : ''}
+        <div class="governance-actions">
+          <button type="submit" class="governance-button governance-button-primary" ${skillFormBusy || !desktopBridge.isNative() ? 'disabled' : ''}>${skillFormBusy ? '保存中…' : (editingSkill ? '保存更新' : '创建技能')}</button>
+          <button type="button" class="governance-button" data-action="cancel-skill-form" ${skillFormBusy ? 'disabled' : ''}>取消</button>
+        </div>
+      </form>`
+    : '';
+  const renderUserSkillRow = (skill: RuntimeSkillRecord): string => {
+    const triggers = skill.matches.length ? `触发词：${skill.matches.join('、')}` : '仅通过 $' + skill.id + ' 显式调用';
+    const stateLabel = skill.enabled ? '已启用' : '已停用';
+    const toggleLabel = skill.enabled ? '停用' : '启用';
+    return `<article class="run-history-row memory-row" data-skill-id="${escapeHtml(skill.id)}">
+      <div class="run-history-copy">
+        <strong>${escapeHtml(skill.name)} <code>$${escapeHtml(skill.id)}</code></strong>
+        <span>${escapeHtml(stateLabel)} · ${escapeHtml(triggers)}</span>
+        <p class="panel-note">${escapeHtml(skill.description)}</p>
+        ${skill.instructions ? panelDetails('skill-body:' + skill.id, '查看技能指令与路径', panelFields([['路径', skill.path ?? `skills/${skill.id}/SKILL.md`], ['适用角色', skill.roles.join(', ')], ['指令内容', skill.instructions]]), true) : ''}
+      </div>
+      <div class="governance-actions">
+        <button class="governance-button governance-button-primary" data-action="use-skill-in-composer" data-skill-id="${escapeHtml(skill.id)}">对话中使用</button>
+        <button class="governance-button" data-action="edit-skill" data-skill-id="${escapeHtml(skill.id)}" ${skillFormBusy || !desktopBridge.isNative() ? 'disabled' : ''}>编辑</button>
+        <button class="governance-button" data-action="toggle-skill-enabled" data-skill-id="${escapeHtml(skill.id)}" data-next-enabled="${skill.enabled ? 'false' : 'true'}" ${skillFormBusy || !desktopBridge.isNative() ? 'disabled' : ''}>${toggleLabel}</button>
+        <button class="governance-button governance-button-danger" data-action="delete-skill" data-skill-id="${escapeHtml(skill.id)}" ${skillFormBusy || !desktopBridge.isNative() ? 'disabled' : ''}>删除</button>
+      </div>
+    </article>`;
+  };
+  const customSkillsSection = `<section class="memory-placement" data-section="custom-skills">
+    <div class="route-heading"><div><span class="eyebrow">标准 SKILL.md · 自动挂载</span><h2>自定义技能</h2></div><span class="route-count">${customSkills.length} 个</span></div>
+    <p class="panel-purpose">把固定流程、规范或模板保存成可复用技能。命中触发词或输入 <code>$技能ID</code> 时会自动注入执行上下文；也可以直接在对话里让 DDA 帮你创建。</p>
+    ${skillFormNotice ? `<div class="page-status"><strong>${escapeHtml(skillFormNotice)}</strong></div>` : ''}
+    ${skillListError ? `<div class="page-status memory-action-error" role="alert"><strong>技能列表读取失败</strong><span>${escapeHtml(skillListError)}</span></div>` : ''}
+    ${skillEditorForm}
+    <div class="run-history-list">${
+      customSkills.length
+        ? customSkills.map(renderUserSkillRow).join('')
+        : (skillListLoading
+            ? '<div class="page-status page-status-loading"><i data-lucide="loader-circle" class="spin"></i><span>正在读取技能库…</span></div>'
+            : '<div class="page-status page-status-empty"><strong>还没有自定义技能</strong><span>点击上方“新建技能”，或在对话中告诉 DDA“帮我创建一个 … 的 skill”。</span></div>')
+    }</div>
+    ${builtinSkills.length ? panelDetails('builtin-skills-catalog', `查看 DDA 内置技能（${builtinSkills.length} 个）`, '<div class="run-history-list">' + builtinSkills.map((skill) => `<article class="run-history-row"><div class="run-history-copy"><strong>${escapeHtml(skill.name)} <code>${escapeHtml(skill.id)}</code></strong><span>内置 · ${escapeHtml(skill.matches.slice(0, 5).join('、'))}</span><p class="panel-note">${escapeHtml(skill.description)}</p></div></article>`).join('') + '</div>', true) : ''}
+  </section>`;
+  return '<div class="page-placeholder"><div class="memory-page-heading"><div><span class="eyebrow">供后续任务参考</span><h1>技能与记忆</h1></div>' + dreamActions + '</div><p class="panel-purpose">自定义技能以标准 SKILL.md 保存在 DDA 技能库中，支持触发词自动挂载或 $id 显式调用。和具体项目绑在一起的经验记成项目技能，通用规则留在记忆里。</p>'
     + (governanceReadFailed ? '<div class="page-status memory-action-error" role="alert"><strong>刷新未完成</strong><span>无法读取最新治理状态，当前显示上次读取的记录。请重新读取后核对。</span><button class="secondary-button" data-action="refresh-governance">重新读取</button></div>' : '')
     + (memoryActionError ? '<div class="page-status memory-action-error" role="alert"><strong>操作未完成</strong><span>请求未成功返回，结果尚未确认。请先刷新治理状态核对，再决定是否重试；页面保留上次读取的记录。</span><button class="secondary-button" data-action="refresh-governance">刷新治理状态</button></div>' : '')
+    + customSkillsSection
     + statusSummary + editHint
     + section('skill', '项目技能', '已经跑通的做法会写明属于哪个项目。之后在那个项目里做同类任务时会直接参考。', placed.skill)
     + section('memory', '记忆', '不绑定某一次项目命令的事实和工具规则，后续任务会直接参考。', placed.memory)
@@ -5550,6 +5690,81 @@ const renderSubAgentsPanel = (): string => {
   </details>`;
 };
 
+const renderCouncilsPanel = (): string => {
+  const councils = model.councils ?? [];
+  if (!councils.length) return '';
+  const runningCount = councils.filter((item) => item.state === 'RUNNING').length;
+  const phaseLabel = (phase: string): string => {
+    if (phase === 'PROPOSALS') return '独立提案中';
+    if (phase === 'CRITIQUE') return '交叉质疑中';
+    if (phase === 'SYNTHESIS') return '主席综合中';
+    if (phase === 'COMPLETED') return '已完成';
+    return phase;
+  };
+  const outcomeLabel = (outcome?: string): string => {
+    if (outcome === 'CONSENSUS') return '达成共识';
+    if (outcome === 'RECOMMEND_WITH_CAVEATS') return '附条件建议';
+    if (outcome === 'SPLIT_NEEDS_VERIFICATION') return '分歧待验证';
+    if (outcome === 'ABSTAIN') return '弃权 / 证据不足';
+    return '';
+  };
+  const outcomeClass = (state: string, outcome?: string): string => {
+    if (state === 'RUNNING') return 'council-state-running';
+    if (outcome === 'CONSENSUS') return 'council-state-consensus';
+    if (outcome === 'RECOMMEND_WITH_CAVEATS') return 'council-state-caveats';
+    if (outcome === 'SPLIT_NEEDS_VERIFICATION' || outcome === 'ABSTAIN' || state === 'FAILED') return 'council-state-split';
+    return '';
+  };
+  const cards = councils.map((council) => {
+    const statusText = council.state === 'RUNNING'
+      ? phaseLabel(council.phase)
+      : (outcomeLabel(council.outcome) || '已完成');
+    const diversityTag = council.isMultiModel
+      ? `多模型 (${council.distinctModels?.length ?? 2})`
+      : '多视角专家团';
+    const metaParts = [
+      council.presetLabel || council.preset,
+      council.roundsCompleted
+        ? `${council.roundsCompleted} 轮审议`
+        : (council.roundsPlanned ? `计划 ${council.roundsPlanned} 轮` : ''),
+      typeof council.succeededCount === 'number' && typeof council.expertCount === 'number'
+        ? `${council.succeededCount}/${council.expertCount} 位专家完成`
+        : `${council.experts.length} 位专家`,
+      typeof council.consensusCount === 'number' ? `共识 ${council.consensusCount}` : '',
+      typeof council.disagreementCount === 'number' && council.disagreementCount > 0 ? `分歧 ${council.disagreementCount}` : '',
+      typeof council.totalTokens === 'number' && council.totalTokens > 0 ? `${council.totalTokens.toLocaleString()} tok` : ''
+    ].filter(Boolean).join(' · ');
+    const expertRows = council.experts.map((expert) => {
+      const expertMeta = [
+        expert.role,
+        expert.model || '',
+        typeof expert.roundsParticipated === 'number' && expert.roundsParticipated > 0 ? `${expert.roundsParticipated} 轮` : '',
+        typeof expert.totalTokens === 'number' && expert.totalTokens > 0 ? `${expert.totalTokens.toLocaleString()} tok` : ''
+      ].filter(Boolean).join(' · ');
+      return `<div class="council-expert-row">
+        <span class="council-expert-name">${escapeHtml(expert.name)}</span>
+        <span class="council-expert-meta">${escapeHtml(expertMeta)}</span>
+      </div>`;
+    }).join('');
+    return `<div class="council-card" data-council-id="${escapeHtml(council.councilId)}">
+      <div class="council-card-head">
+        <div class="council-card-title">
+          <span>${escapeHtml(council.topic)}</span>
+          <span class="subagent-pill">${escapeHtml(diversityTag)}</span>
+        </div>
+        <span class="subagent-pill ${outcomeClass(council.state, council.outcome)}">${escapeHtml(statusText)}</span>
+      </div>
+      <div class="council-card-meta">${escapeHtml(metaParts)}</div>
+      ${council.verdictPreview ? `<div class="council-verdict">${escapeHtml(council.verdictPreview)}</div>` : ''}
+      ${expertRows ? `<div class="council-experts">${expertRows}</div>` : ''}
+    </div>`;
+  }).join('');
+  return `<details class="workbench-councils" ${runningCount > 0 ? 'open' : ''}>
+    <summary>专家团会诊（${runningCount > 0 ? `${runningCount} 进行中 / ` : ''}共 ${councils.length} 场）</summary>
+    <div class="council-list">${cards}</div>
+  </details>`;
+};
+
 const renderLiveView = (): void => {
   syncExperienceNavCount();
   syncCellsSessionBanner();
@@ -5564,6 +5779,7 @@ const renderLiveView = (): void => {
   inLiveViewTransaction = true;
   try {
     patchLiveRegion(slot('route-notice'), [routeFailure, model.decisions, model.activeThreadId], renderRouteFailureNotice);
+    patchLiveRegion(slot('councils'), [model.councils], renderCouncilsPanel);
     patchLiveRegion(slot('subagents'), [model.subAgents], renderSubAgentsPanel);
     patchLiveRegion(slot('approvals'), [model.approvals, [...pendingApprovalResolutions].join(',')], () => {
       // Only show actionable pending approvals in the main transcript so resolved,
@@ -5620,7 +5836,7 @@ const renderSecondaryPageLive = (): void => {
     const pageInputs = activePage === 'safety'
       ? [activePage, model.approvals, [...pendingApprovalResolutions].join(','), executionRecords, model.composer.mode, accessController.mode, accessController.state.saving, accessController.state.loading, accessController.state.error, controlledNetworkTargets.text]
       : activePage === 'memory'
-        ? [activePage, model.memories, model.dreamRuns, model.runtime.dreamMaintenance, dreamMaintenanceUserStopped, dreamMaintenanceAutoStartFailed, dreamMaintenanceStarting, memoryPage, memoryRecordPage, memoryEditState, memoryEditError, governanceReadFailed, memoryActionError, governanceActionNotice, memoryListLoading, memoryListError]
+        ? [activePage, model.memories, model.dreamRuns, model.runtime.dreamMaintenance, dreamMaintenanceUserStopped, dreamMaintenanceAutoStartFailed, dreamMaintenanceStarting, memoryPage, memoryRecordPage, memoryEditState, memoryEditError, governanceReadFailed, memoryActionError, governanceActionNotice, memoryListLoading, memoryListError, customSkills, builtinSkills, skillListLoading, skillListError, skillFormOpen, skillEditId, skillFormBusy, skillFormNotice, skillFormError]
         : activePage === 'workspace'
           ? [activePage, model.workspace, running, workspaceChanging, executionRecords, model.processVerification, lastRecovery]
           : activePage === 'runs'
@@ -5743,6 +5959,7 @@ const render = (): void => {
             ${activePage === 'workbench' ? `
             <div data-live-workbench>
               <div class="live-region" data-live-region="route-notice"></div>
+              <div class="live-region" data-live-region="councils"></div>
               <div class="live-region" data-live-region="subagents"></div>
               <div class="live-region" data-live-region="heading"></div>
               <div class="timeline">
@@ -5850,6 +6067,7 @@ const render = (): void => {
       ListTree,
       LoaderCircle,
       PanelRight,
+      Plug,
       Plus,
       Search,
       Send,
@@ -6097,11 +6315,36 @@ const refreshMemoryList = async (): Promise<void> => {
   }
 };
 
+let skillListSeq = 0;
+const refreshSkillList = async (): Promise<void> => {
+  if (!desktopBridge.isNative()) return;
+  const seq = ++skillListSeq;
+  skillListLoading = true;
+  skillListError = '';
+  if (activePage === 'memory') renderWithFallback();
+  try {
+    const skills = await desktopBridge.listSkills('all');
+    if (seq !== skillListSeq) return;
+    skillListLoading = false;
+    customSkills = skills.filter((item) => item.source === 'user');
+    builtinSkills = skills.filter((item) => item.source === 'builtin');
+    if (activePage === 'memory') renderWithFallback();
+  } catch (error) {
+    if (seq !== skillListSeq) return;
+    skillListLoading = false;
+    skillListError = compactError(error);
+    if (activePage === 'memory') renderWithFallback();
+  }
+};
+
 const loadPageDetails = async (): Promise<void> => {
   if (!contextVisible && !['runs', 'memory', 'safety', 'diagnostics'].includes(activePage)) return;
   // Recovery must own the command slot before optional dashboard rebuilds.
   await Promise.all([historyStartupReady, runtimeHydrationReady]);
-  if (activePage === 'memory') void refreshMemoryList();
+  if (activePage === 'memory') {
+    void refreshMemoryList();
+    void refreshSkillList();
+  }
   if (anyTaskRunning()) return;
   if (!dashboardDetailsLoaded) await refreshDashboard();
 };
@@ -7264,6 +7507,98 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     }));
     return;
   }
+  if (event.kind === 'council.started') {
+    const councilId = typeof payload.councilId === 'string' ? payload.councilId : '';
+    if (!councilId) return;
+    const rawExperts = Array.isArray(payload.experts) ? payload.experts : [];
+    const experts = rawExperts
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item) => ({
+        id: typeof item.id === 'string' ? item.id : 'expert',
+        name: typeof item.name === 'string' ? item.name : '专家',
+        role: typeof item.role === 'string' ? item.role : 'Expert',
+        ...(typeof item.model === 'string' ? { model: item.model } : {})
+      }));
+    update(upsertCouncil(model, {
+      councilId,
+      runId: event.runId,
+      topic: typeof payload.topic === 'string' && payload.topic ? payload.topic : councilId,
+      preset: typeof payload.preset === 'string' && payload.preset ? payload.preset : 'general',
+      presetLabel: typeof payload.presetLabel === 'string' && payload.presetLabel ? payload.presetLabel : '专家团',
+      state: 'RUNNING',
+      phase: 'PROPOSALS',
+      ...(typeof payload.roundsPlanned === 'number' ? { roundsPlanned: payload.roundsPlanned } : {}),
+      expertCount: experts.length,
+      experts,
+      startedAtMs: typeof payload.startedAtMs === 'number' ? payload.startedAtMs : event.emittedAtMs,
+      updatedAtMs: event.emittedAtMs
+    }));
+    return;
+  }
+  if (event.kind === 'council.phase') {
+    const councilId = typeof payload.councilId === 'string' ? payload.councilId : '';
+    if (!councilId) return;
+    const rawPhase = typeof payload.phase === 'string' ? payload.phase.toUpperCase() : 'PROPOSALS';
+    const phase = (rawPhase === 'PROPOSALS' || rawPhase === 'CRITIQUE' || rawPhase === 'SYNTHESIS' || rawPhase === 'COMPLETED')
+      ? rawPhase
+      : 'PROPOSALS';
+    update(upsertCouncil(model, {
+      councilId,
+      state: 'RUNNING',
+      phase,
+      updatedAtMs: typeof payload.updatedAtMs === 'number' ? payload.updatedAtMs : event.emittedAtMs
+    }));
+    return;
+  }
+  if (event.kind === 'council.completed') {
+    const councilId = typeof payload.councilId === 'string' ? payload.councilId : '';
+    if (!councilId) return;
+    const rawExperts = Array.isArray(payload.experts) ? payload.experts : undefined;
+    const experts = rawExperts
+      ? rawExperts
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            id: typeof item.id === 'string' ? item.id : 'expert',
+            name: typeof item.name === 'string' ? item.name : '专家',
+            role: typeof item.role === 'string' ? item.role : 'Expert',
+            ...(typeof item.model === 'string' ? { model: item.model } : {}),
+            ...(typeof item.status === 'string' ? { status: item.status } : {}),
+            ...(typeof item.roundsParticipated === 'number' ? { roundsParticipated: item.roundsParticipated } : {}),
+            ...(typeof item.totalTokens === 'number' ? { totalTokens: item.totalTokens } : {})
+          }))
+      : undefined;
+    const rawOutcome = typeof payload.outcome === 'string' ? payload.outcome.toUpperCase() : undefined;
+    const outcome = (rawOutcome === 'CONSENSUS' || rawOutcome === 'RECOMMEND_WITH_CAVEATS' || rawOutcome === 'SPLIT_NEEDS_VERIFICATION' || rawOutcome === 'ABSTAIN')
+      ? rawOutcome
+      : undefined;
+    const rawConf = typeof payload.confidence === 'string' ? payload.confidence.toUpperCase() : undefined;
+    const confidence = (rawConf === 'HIGH' || rawConf === 'MEDIUM' || rawConf === 'LOW') ? rawConf : undefined;
+    update(upsertCouncil(model, {
+      councilId,
+      ...(typeof payload.topic === 'string' && payload.topic ? { topic: payload.topic } : {}),
+      ...(typeof payload.preset === 'string' && payload.preset ? { preset: payload.preset } : {}),
+      ...(typeof payload.presetLabel === 'string' && payload.presetLabel ? { presetLabel: payload.presetLabel } : {}),
+      state: 'COMPLETED',
+      phase: 'COMPLETED',
+      ...(typeof payload.roundsCompleted === 'number' ? { roundsCompleted: payload.roundsCompleted } : {}),
+      ...(outcome ? { outcome } : {}),
+      ...(confidence ? { confidence } : {}),
+      ...(typeof payload.verdictPreview === 'string' ? { verdictPreview: payload.verdictPreview } : {}),
+      ...(typeof payload.chairModel === 'string' ? { chairModel: payload.chairModel } : {}),
+      ...(typeof payload.expertCount === 'number' ? { expertCount: payload.expertCount } : {}),
+      ...(typeof payload.succeededCount === 'number' ? { succeededCount: payload.succeededCount } : {}),
+      ...(typeof payload.failedCount === 'number' ? { failedCount: payload.failedCount } : {}),
+      ...(Array.isArray(payload.distinctModels) ? { distinctModels: payload.distinctModels.filter((m): m is string => typeof m === 'string') } : {}),
+      ...(typeof payload.isMultiModel === 'boolean' ? { isMultiModel: payload.isMultiModel } : {}),
+      ...(typeof payload.consensusCount === 'number' ? { consensusCount: payload.consensusCount } : {}),
+      ...(typeof payload.disagreementCount === 'number' ? { disagreementCount: payload.disagreementCount } : {}),
+      ...(typeof payload.totalTokens === 'number' ? { totalTokens: payload.totalTokens } : {}),
+      ...(typeof payload.durationMs === 'number' ? { durationMs: payload.durationMs } : {}),
+      ...(experts ? { experts } : {}),
+      updatedAtMs: typeof payload.updatedAtMs === 'number' ? payload.updatedAtMs : event.emittedAtMs
+    }));
+    return;
+  }
   if (event.kind === 'approval.requested') {
     const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
     if (!requestId) return;
@@ -7300,6 +7635,9 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       ...(typeof payload.port === 'number' ? { port: payload.port } : {}),
       ...(typeof payload.scheme === 'string' ? { scheme: payload.scheme } : {}),
       ...(typeof payload.method === 'string' ? { method: payload.method } : {}),
+      ...(typeof payload.connectorId === 'string' ? { connectorId: payload.connectorId } : {}),
+      ...(typeof payload.connectorType === 'string' ? { connectorType: payload.connectorType } : {}),
+      ...(typeof payload.connectorTool === 'string' ? { connectorTool: payload.connectorTool } : {}),
       ...(typeof payload.cellOpIndex === 'number' ? { cellOpIndex: payload.cellOpIndex } : {}),
       ...(typeof payload.fingerprint === 'string' ? { fingerprint: payload.fingerprint } : {}),
       ...(typeof payload.codePreview === 'string' ? { codePreview: payload.codePreview } : {}),
@@ -7813,6 +8151,7 @@ const continueProjectPickerAction = async (projectId: string): Promise<void> => 
         resumeThreadId: undefined,
         timeline: [],
         subAgents: [],
+        councils: [],
         approvals: [],
         decisions: [],
         continuousVerification: [],
@@ -8199,6 +8538,7 @@ const restoreParkedHistory = (
     ...setActiveThread(model, threadId, isThreadAutoResumable(thread)),
     activeRun: undefined,
     subAgents: [],
+    councils: [],
     approvals: [],
     continuousVerification: [],
     processVerification: undefined,
@@ -8314,6 +8654,7 @@ const selectThread = async (threadId: string): Promise<void> => {
         ...setActiveThread(model, threadId, isThreadAutoResumable(warmed.page.thread)),
         activeRun: undefined,
         subAgents: [],
+        councils: [],
         approvals: [],
         continuousVerification: [],
         processVerification: undefined,
@@ -8335,7 +8676,7 @@ const selectThread = async (threadId: string): Promise<void> => {
       return;
     }
   }
-  model = { ...setActiveThread(model, threadId), activeRun: undefined, subAgents: [], approvals: [],
+  model = { ...setActiveThread(model, threadId), activeRun: undefined, subAgents: [], councils: [], approvals: [],
     continuousVerification: [], processVerification: undefined, decisions: [], timeline: [],
     composer: { ...model.composer, enabled: false } };
   renderHistoryView();
@@ -8388,6 +8729,7 @@ const selectThread = async (threadId: string): Promise<void> => {
           activeRun: undefined,
           timeline: [],
           subAgents: [],
+          councils: [],
           approvals: [],
           composer: { ...model.composer, enabled: true }
         };
@@ -9313,10 +9655,156 @@ app.addEventListener('click', (event) => {
       if (settingsSection === 'storage') {
         void refreshStorageCapacity();
       }
+      if (settingsSection === 'connectors' && !connectorsLoading) {
+        if (!connectorsLoaded || connectorsList.length === 0) void refreshConnectorsPanel();
+        else patchConnectorsSettingsPanel();
+      }
       syncSettingsView();
       const content = app.querySelector('.settings-main');
       if (content) content.scrollTop = 0;
     }
+    return;
+  }
+  if (action === 'connector-refresh') {
+    void refreshConnectorsPanel();
+    return;
+  }
+  if (action === 'connector-new') {
+    connectorsError = '';
+    connectorsNotice = '';
+    connectorEditor = createEmptyConnectorDraft('github');
+    patchConnectorsSettingsPanel();
+    return;
+  }
+  if (action === 'connector-template') {
+    const templateId = actionElement?.dataset.templateId ?? '';
+    const found = connectorTemplates.find((item) => item.templateId === templateId);
+    if (found) {
+      connectorsError = '';
+      connectorsNotice = '';
+      connectorEditor = createDraftFromTemplate(found);
+      patchConnectorsSettingsPanel();
+    }
+    return;
+  }
+  if (action === 'connector-edit') {
+    const connectorId = actionElement?.dataset.connectorId ?? '';
+    const found = connectorsList.find((item) => item.id === connectorId);
+    if (found) {
+      connectorsError = '';
+      connectorsNotice = '';
+      connectorEditor = createDraftFromRecord(found);
+      patchConnectorsSettingsPanel();
+    }
+    return;
+  }
+  if (action === 'connector-cancel') {
+    connectorEditor = undefined;
+    connectorsError = '';
+    patchConnectorsSettingsPanel();
+    return;
+  }
+  if (action === 'connector-save') {
+    if (!connectorEditor || connectorsSaving) return;
+    void (async () => {
+      connectorsError = '';
+      connectorsNotice = '';
+      let built;
+      try {
+        built = buildConnectorPayloadFromDraft(connectorEditor!);
+      } catch (error) {
+        connectorsError = error instanceof Error ? error.message : String(error);
+        patchConnectorsSettingsPanel();
+        return;
+      }
+      connectorsSaving = true;
+      patchConnectorsSettingsPanel();
+      try {
+        const op = connectorEditor!.mode === 'edit' ? 'update' : 'create';
+        await desktopBridge.connectorAction(op, {
+          connectorId: connectorEditor!.mode === 'edit' ? connectorEditor!.originalId : String(built.config.id ?? ''),
+          config: built.config,
+          secretValue: built.secretValue
+        });
+        connectorEditor = undefined;
+        connectorsNotice = op === 'create' ? '连接器已添加，下一次任务将自动加载。' : '连接器配置已更新。';
+        await refreshConnectorsPanel();
+      } catch (error) {
+        connectorsError = compactError(error);
+      } finally {
+        connectorsSaving = false;
+        patchConnectorsSettingsPanel();
+      }
+    })();
+    return;
+  }
+  if (action === 'connector-toggle') {
+    const connectorId = actionElement?.dataset.connectorId ?? '';
+    const currentlyEnabled = actionElement?.dataset.connectorEnabled !== 'false';
+    if (!connectorId || connectorsSaving) return;
+    void (async () => {
+      connectorsSaving = true;
+      connectorsError = '';
+      connectorsNotice = '';
+      patchConnectorsSettingsPanel();
+      try {
+        await desktopBridge.connectorAction(currentlyEnabled ? 'disable' : 'enable', { connectorId });
+        connectorsNotice = currentlyEnabled ? `已停用连接器 ${connectorId}。` : `已启用连接器 ${connectorId}。`;
+        await refreshConnectorsPanel();
+      } catch (error) {
+        connectorsError = compactError(error);
+      } finally {
+        connectorsSaving = false;
+        patchConnectorsSettingsPanel();
+      }
+    })();
+    return;
+  }
+  if (action === 'connector-test') {
+    const connectorId = actionElement?.dataset.connectorId ?? '';
+    if (!connectorId || connectorsTestingId) return;
+    void (async () => {
+      connectorsTestingId = connectorId;
+      connectorsError = '';
+      connectorsNotice = '';
+      patchConnectorsSettingsPanel();
+      try {
+        const res = await desktopBridge.connectorAction('test', { connectorId });
+        if (res.test) {
+          connectorTestResults = { ...connectorTestResults, [connectorId]: res.test };
+        }
+      } catch (error) {
+        connectorsError = compactError(error);
+      } finally {
+        connectorsTestingId = undefined;
+        patchConnectorsSettingsPanel();
+      }
+    })();
+    return;
+  }
+  if (action === 'connector-delete') {
+    const connectorId = actionElement?.dataset.connectorId ?? '';
+    if (!connectorId || connectorsSaving) return;
+    void (async () => {
+      connectorsSaving = true;
+      connectorsError = '';
+      connectorsNotice = '';
+      patchConnectorsSettingsPanel();
+      try {
+        await desktopBridge.connectorAction('delete', { connectorId });
+        if (connectorEditor?.originalId === connectorId) connectorEditor = undefined;
+        const nextResults = { ...connectorTestResults };
+        delete nextResults[connectorId];
+        connectorTestResults = nextResults;
+        connectorsNotice = `已删除连接器 ${connectorId} 及其本地凭据。`;
+        await refreshConnectorsPanel();
+      } catch (error) {
+        connectorsError = compactError(error);
+      } finally {
+        connectorsSaving = false;
+        patchConnectorsSettingsPanel();
+      }
+    })();
     return;
   }
   if (action === 'close-project-picker') {
@@ -9728,6 +10216,79 @@ app.addEventListener('click', (event) => {
   if (action === 'select-thread') { captureSettingsDraft(); if (settingsVisible) closeSettings(); void selectThread(actionElement?.dataset.threadId ?? ''); }
   if (action === 'refresh-execution-state') void refreshExecutionState();
   if (action === 'refresh-governance') void refreshGovernance();
+  if (action === 'open-create-skill') {
+    skillEditId = '';
+    skillFormError = '';
+    skillFormNotice = '';
+    skillFormOpen = true;
+    render();
+    return;
+  }
+  if (action === 'cancel-skill-form') {
+    skillFormOpen = false;
+    skillEditId = '';
+    skillFormError = '';
+    render();
+    return;
+  }
+  if (action === 'edit-skill') {
+    const id = actionElement?.dataset.skillId ?? '';
+    if (!id) return;
+    skillEditId = id;
+    skillFormError = '';
+    skillFormNotice = '';
+    skillFormOpen = true;
+    render();
+    return;
+  }
+  if (action === 'use-skill-in-composer') {
+    const id = actionElement?.dataset.skillId ?? '';
+    if (!id) return;
+    activePage = 'workbench';
+    localStorage.setItem('hmcodex.activePage', activePage);
+    render();
+    const promptInput = app.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+    if (promptInput) {
+      const prefix = `$${id} `;
+      const existing = promptInput.value;
+      if (!existing.includes(`$${id}`)) {
+        promptInput.value = existing.trim() ? `${prefix}${existing}` : prefix;
+      }
+      promptInput.focus();
+    }
+    return;
+  }
+  if (action === 'toggle-skill-enabled' || action === 'delete-skill') {
+    const id = actionElement?.dataset.skillId ?? '';
+    if (!id || skillFormBusy || !desktopBridge.isNative()) return;
+    skillFormBusy = true;
+    skillFormError = '';
+    skillFormNotice = '';
+    render();
+    void (async () => {
+      try {
+        if (action === 'toggle-skill-enabled') {
+          const enabled = actionElement?.dataset.nextEnabled === 'true';
+          await desktopBridge.skillAction('update', { skillId: id, enabled });
+          skillFormNotice = enabled ? `已启用技能 ${id}` : `已停用技能 ${id}`;
+        } else {
+          await desktopBridge.skillAction('delete', { skillId: id });
+          if (skillEditId === id) {
+            skillFormOpen = false;
+            skillEditId = '';
+          }
+          skillFormNotice = `已删除技能 ${id}`;
+        }
+        await refreshSkillList();
+      } catch (error) {
+        skillFormError = compactError(error);
+      } finally {
+        skillFormBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
   if (action === 'memory-action' || action === 'run-dream' || action === 'start-dream-maintenance' || action === 'stop-dream-maintenance' || action === 'plugin-action' || action === 'evolution-action') {
     if (actionElement && !actionElement.hasAttribute('disabled')) void runGovernanceAction(action, actionElement);
   }
@@ -9738,6 +10299,12 @@ app.addEventListener('click', (event) => {
       (candidate) => candidate.relativePath === entryElement.dataset.entryPath
     );
     if (entry) void openWorkspaceEntry(entry);
+    return;
+  }
+  const openFileButton = target?.closest<HTMLElement>('[data-open-workspace-file]');
+  if (openFileButton?.dataset.openWorkspaceFile) {
+    const targetPath = openFileButton.dataset.openWorkspaceFile;
+    void openWorkspaceEntry({ name: targetPath.split('/').pop() ?? targetPath, relativePath: targetPath, kind: 'FILE', sizeBytes: 0 });
   }
 });
 
@@ -9794,6 +10361,14 @@ app.addEventListener('input', (event) => {
   if (target.matches('.settings-search')) {
     settingsSearch = target.value;
     syncSettingsView();
+    return;
+  }
+  const connectorField = target.dataset?.connectorField as keyof ConnectorEditorDraft | undefined;
+  if (connectorField && connectorEditor) {
+    connectorEditor = {
+      ...connectorEditor,
+      [connectorField]: target.value
+    };
     return;
   }
   const memoryEditForm = target.closest<HTMLFormElement>('[data-form="memory-edit"]');
@@ -10001,6 +10576,21 @@ app.addEventListener('change', (event) => {
     captureSettingsDraft();
     return;
   }
+  const connectorSelectField = target?.dataset?.connectorField as keyof ConnectorEditorDraft | undefined;
+  if (connectorSelectField && connectorEditor) {
+    if (connectorSelectField === 'allowWrite') {
+      connectorEditor = { ...connectorEditor, allowWrite: target.value === 'true' };
+    } else {
+      connectorEditor = {
+        ...connectorEditor,
+        [connectorSelectField]: target.value
+      } as ConnectorEditorDraft;
+    }
+    if (['type', 'transport', 'authType', 'authSource'].includes(connectorSelectField)) {
+      patchConnectorsSettingsPanel();
+    }
+    return;
+  }
   if (target?.dataset?.role === 'model-provider') {
     const protocol = document.querySelector<HTMLSelectElement>('[data-role="model-protocol"]');
     if (protocol) {
@@ -10059,6 +10649,56 @@ app.addEventListener('submit', (event) => {
       } finally {
         pendingMemoryActions.delete(memoryId);
         syncMemoryActionControls();
+        render();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="skill-editor"]')) {
+    event.preventDefault();
+    if (!desktopBridge.isNative() || skillFormBusy) return;
+    if (!form.reportValidity()) return;
+    const data = new FormData(form);
+    const editingId = (form.dataset.skillId ?? '').trim();
+    const skillId = editingId || String(data.get('skillId') ?? '').trim();
+    const name = String(data.get('name') ?? '').trim();
+    const description = String(data.get('description') ?? '').trim();
+    const instructions = String(data.get('instructions') ?? '').trim();
+    const matches = String(data.get('matches') ?? '')
+      .split(/[,，;\n]+/u)
+      .map((item) => item.trim())
+      .filter((item) => item.length >= 2);
+    if (!name || !description || !instructions) {
+      skillFormError = '技能名称、说明和指令正文不能为空。';
+      render();
+      return;
+    }
+    skillFormBusy = true;
+    skillFormError = '';
+    skillFormNotice = '';
+    render();
+    void (async () => {
+      try {
+        if (editingId) {
+          await desktopBridge.skillAction('update', { skillId: editingId, name, description, instructions, matches });
+          skillFormNotice = `已更新技能 ${editingId}`;
+        } else {
+          const created = await desktopBridge.skillAction('create', {
+            ...(skillId ? { skillId } : {}),
+            name,
+            description,
+            instructions,
+            matches
+          });
+          skillFormNotice = `已创建技能 ${created.skill?.id ?? (skillId || name)}`;
+        }
+        skillFormOpen = false;
+        skillEditId = '';
+        await refreshSkillList();
+      } catch (error) {
+        skillFormError = compactError(error);
+      } finally {
+        skillFormBusy = false;
         render();
       }
     })();
@@ -10482,7 +11122,4 @@ runtimeHydrationReady = (async () => {
 void Promise.all([historyStartupReady, runtimeHydrationReady, workspaceReady]).then(async () => {
   app.dataset.startupHydration = 'complete';
   if (desktopBridge.isNative() && model.runtime.runtimeReady) {
-    ensureDreamMaintenanceStarted();
-    scheduleBackgroundDetails();
-  }
-});
+    ensureDreamMaintenanceStar

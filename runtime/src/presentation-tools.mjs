@@ -23,6 +23,7 @@ import {
   renderDeckPreviewHtml
 } from './presentation-builder.mjs';
 import { inspectReferenceStyleFile } from './presentation-style-extractor.mjs';
+import { reviewPresentationVisuals } from './presentation-visual-review.mjs';
 import { argValue, hasFlag, positionalOperation } from './host/cli-args-and-commands.mjs';
 
 const sha256 = (value) => `sha256:${createHash('sha256').update(value).digest('hex')}`;
@@ -1181,7 +1182,8 @@ export function registerPresentationTools(registry, {
   monitor,
   onLeaseStarted,
   onLeaseConsumed,
-  onLeaseFailed
+  onLeaseFailed,
+  visionReviewer
 } = {}) {
   const getLease = typeof leaseProvider === 'function' ? leaseProvider : () => undefined;
   const available = typeof leaseProvider?.canLease === 'function'
@@ -1286,6 +1288,10 @@ export function registerPresentationTools(registry, {
 
       builtDecksThisRun.set(targetKey, {
         rawDeck: structuredClone(effectiveRawDeck),
+        deck,
+        previewHtml,
+        audit,
+        visualCheck,
         previewHtmlPath: writtenPreviewPath,
         referenceStylePath: resolvedRefStylePath
       });
@@ -1380,7 +1386,7 @@ export function registerPresentationTools(registry, {
       'When matching a reference file style, pass referenceStylePath (and optionally customize deck.customTheme / deck.style).',
       'Use layout="architecture" for layered system/component diagrams with directional arrows and optional cross-cutting sidebar (populate sidebar.items[].detail; prefer adjacent-layer edges), layout="flowchart" for branching/decision/loop flowcharts with auto-layout (keep box labels <=6 CJK chars and draw every branch promised in the title), layout="sequence" for actor interaction lifelines (keep message labels <=22 weighted units so pills stay crisp single-line), layout="diagram" for custom offline SVG visuals (include viewBox="0 0 740 480" with right panel or "0 0 1140 480" full width, text >=13px, and pair right panel with 3-4 insights + callout), and layout="chart" ONLY for meaningful comparative/trend data (never raw file-count vanity charts or >6x extreme-skew single-series bar charts).',
       'Avoid sparse empty cards/panels: populate layout="cards" with body + 2-3 concrete bullets (or badge + multi-line mechanism/code evidence—never a single short line floating above a bottom tag); populate layout="two-column" with 3-5 "**关键词**：" bullets per side (or switch to comparison); never stack both callout and takeaway on the same slide; omit redundant leading numbers in agenda item.title, redundant step.title prefixes in flow detail, and redundant kicker prefixes in slide.title; keep agenda, section dividers, and slide kickers on one unified chapter numbering scheme; deliver a dedicated slide for any tradeoffs/costs/limitations promised in the cover or agenda.',
-      'Inspect and fix layoutAudit.warnings (including CHART_VANITY_COUNT, CHART_EXTREME_SKEW, PANEL_SPARSE_VOID, DOUBLE_BOTTOM_BANNER, PROMISE_DELIVERY_GAP, REDUNDANT_PREFIX, SEQUENCE_LABEL_TOO_LONG, SECTION_NUMBERING_CONFLICT, DIAGRAM_SVG_LEGIBILITY, TAKEAWAY_OVERUSE, MISSING_SECTION_KICKERS, TABLE_MISSING_COLWIDTHS, FLOWCHART_LABEL_WRAP_RISK) and visualCheck.overflows/overlaps/outOfBounds/edgeLabelIssues before delivery—prefer presentation.patch({ path, ops }) for targeted slide/field fixes instead of resending the full deck JSON.',
+      'Inspect and fix layoutAudit.warnings (including COVER_TITLE_ORPHAN_WRAP, SEQUENCE_UNCLOSED_HANDOFF, MISSING_SPEAKER_NOTES, SP_BP_MISSING_NON_GOALS/RACI, PANEL_SPARSE_VOID, DOUBLE_BOTTOM_BANNER, PROMISE_DELIVERY_GAP, TAKEAWAY_OVERUSE, FLOWCHART_LABEL_WRAP_RISK) and visualCheck issues (overflows/overlaps/outOfBounds/edgeLabelIssues) before delivery—prefer presentation.patch({ path, ops }) for targeted fixes instead of resending the full deck JSON.',
       'By default (overwrite=false), if path already exists before the current run, this tool preserves the original file and automatically creates a new versioned filename (e.g. name-v2.pptx, name-v3.pptx); any file created during THIS run can be updated in place via presentation.patch (or presentation.build with the exact returned path) without creating extra -vN files.',
       'Prefer this tool over hand-writing OOXML scripts whenever creating or redesigning a .pptx deck.'
     ].join(' '),
@@ -1497,6 +1503,68 @@ export function registerPresentationTools(registry, {
         checkLayout: input?.checkLayout,
         context
       });
+    }
+  });
+
+  registry.register({
+    name: 'presentation.visual_review',
+    description: 'Read-only multimodal visual self-check for a .pptx built earlier in THIS run via presentation.build/patch. Renders key slides (cover, diagram/chart/table, and warned slides) to PNG via Playwright and runs an aesthetic/density/contrast review when a vision model is configured, returning slide-indexed findings directly patchable via presentation.patch.',
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      additionalProperties: false,
+      properties: {
+        path: {
+          type: 'string',
+          minLength: 6,
+          maxLength: 512,
+          description: 'Exact workspace-relative .pptx path built earlier in THIS run.'
+        },
+        slides: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 12,
+          items: { type: 'integer', minimum: 1, maximum: 40 },
+          description: 'Optional 1-based slide indices to visually inspect (auto-selects key slides if omitted).'
+        },
+        maxSlides: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 12,
+          description: 'Maximum slides to capture and inspect (default 6).'
+        }
+      }
+    },
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: async (input, context) => {
+      const targetPath = typeof input?.path === 'string' ? input.path.trim() : '';
+      if (!targetPath || extname(targetPath).toLowerCase() !== '.pptx') {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'presentation.visual_review path must end with .pptx');
+      }
+      const canonical = await monitor.canonicalPath(targetPath, { forWrite: false });
+      const cached = builtDecksThisRun.get(normalizePathKey(canonical.absolutePath));
+      if (!cached?.previewHtml) {
+        throw new SafetyError(
+          SAFETY_ERROR_CODES.PATH_INVALID,
+          `presentation.visual_review requires a .pptx built earlier in this run via presentation.build (no cached preview for "${targetPath}")`
+        );
+      }
+      const review = await reviewPresentationVisuals({
+        deck: cached.deck,
+        previewHtml: cached.previewHtml,
+        layoutAudit: cached.audit,
+        visualCheck: cached.visualCheck,
+        visionReviewer,
+        explicitSlides: input?.slides,
+        maxSlides: input?.maxSlides,
+        signal: context?.signal
+      });
+      return {
+        ok: true,
+        path: canonical.path,
+        ...review
+      };
     }
   });
 }

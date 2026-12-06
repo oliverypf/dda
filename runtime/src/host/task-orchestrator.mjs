@@ -24,7 +24,7 @@ import { createInterface } from 'node:readline';
 import { basename, join, resolve, isAbsolute, relative } from 'node:path';
 import { planFailureFacts } from '../plan-failure-facts.mjs';
 import { defaultModelConfigPath, isDecisionPlaneConfigured, loadModelConfig, resolveDecisionConfig, resolveModelConfig } from '../model-config.mjs';
-import { resolveRoleWorkflows } from '../role-workflows.mjs';
+import { isCouncilManagementPrompt, isSkillManagementPrompt, resolveRoleWorkflows } from '../role-workflows.mjs';
 import { logger } from '../logger.mjs';
 import { createTrajectoryStore, sha256Digest } from '../trajectory-store.mjs';
 import { createGitAuditStore } from '../git-audit-store.mjs';
@@ -54,6 +54,7 @@ import { executorDescriptor } from '../platform/platform-identity.mjs';
 import { createApprovalSession } from '../kernel/approval-session.mjs';
 import { createClarificationSession, findUnsafeClarificationOption } from '../kernel/clarification-session.mjs';
 import { collectGitCommitScopeContext, extractSessionWrittenPaths, isGitCommitOrPushRequest } from '../git-commit-scope.mjs';
+import { evaluateDeliveryContracts } from '../delivery-contracts.mjs';
 import { isNetworkUrlReviewTool, resolveApprovedNetworkTargets } from '../network-policy.mjs';
 import { isWebLookupTool, WEB_FETCH } from '../web-lookup.mjs';
 import { verifierStateRequiresReapproval, assessRequestRisk, classifySessionCommand, isJevOutsideCommandAllow } from '../controlled-tools.mjs';
@@ -77,7 +78,7 @@ import { assessStorageCapacity, DEFAULT_MAX_BYTES } from '../storage-capacity.mj
 import { createDecisionEngine } from '../decision/engine.mjs';
 import { createJevClient } from '../decision/jev-client.mjs';
 import { arg, argValue, argValuesAll, capabilityNames, command, csv, currentEventOutput, executionMode, hasFlag, hostRunState, modelOverridesFromArgs, normalizeTaskSessionId, parseBoolean, parseNetworkTargets, writeStdout } from './cli-args-and-commands.mjs';
-import { auditSigningOptions, boundedBuildTestReport, boundedReconciledRecords, boundedToolCommandFields, boundedVerificationChecks, defaultDecisionTraceStore, defaultEvolutionEvaluationStore, defaultEvolutionStore, defaultFeedbackStore, defaultGitAuditStore, defaultHarnessEventStore, defaultMemoryStore, defaultModelEgressStore, defaultModelRegistryStore, defaultPluginGovernanceStore, defaultPluginRoot, defaultProfileStore, defaultThreadStore, defaultTrajectoryStore, manifests, safeRuntimeMessage, taskHarnessEventStore, trajectoryErrorPayload } from './session-environment.mjs';
+import { auditSigningOptions, boundedBuildTestReport, boundedReconciledRecords, boundedToolCommandFields, boundedVerificationChecks, defaultDecisionTraceStore, defaultEvolutionEvaluationStore, defaultEvolutionStore, defaultFeedbackStore, defaultGitAuditStore, defaultHarnessEventStore, defaultMemoryStore, defaultModelEgressStore, defaultModelRegistryStore, defaultPluginGovernanceStore, defaultPluginRoot, defaultProfileStore, defaultSkillsDir, defaultCouncilsDir, defaultThreadStore, defaultTrajectoryStore, manifests, safeRuntimeMessage, taskHarnessEventStore, trajectoryErrorPayload } from './session-environment.mjs';
 import { formatActionGateDenialDetail, resolveAllowedCommandPathScope, resolveEffectiveToolGate } from './deterministic-gate.mjs';
 import { createTaskGitAudit } from './task-git-audit.mjs';
 import { createTaskDecisionRecorder } from './task-decision-recorder.mjs';
@@ -120,6 +121,7 @@ export async function runTask() {
     parseTargets: parseNetworkTargets
   });
   const mcpConfigPath = arg('--mcp-config', process.env.DDA_MCP_CONFIG);
+  const connectorsConfigPath = arg('--connectors-config', process.env.DDA_CONNECTORS_CONFIG);
   // freeze-harness-preflight-require-write-r1: explicit marker only (lease alone never opens).
   // CLI --requires-workspace-mutation[=true|false] / env DDA_REQUIRES_WORKSPACE_MUTATION; absent → fail-open false.
   const requiresWorkspaceMutationCli = argValue('--requires-workspace-mutation')
@@ -865,6 +867,7 @@ export async function runTask() {
   setDecisionSnapshot('binding', { status: 'UNBOUND' });
   let root;
   let mcpHost;
+  let connectorHost;
   let playwrightHost;
   let subagentCoordinator;
   let currentTaskClass;
@@ -1043,6 +1046,10 @@ export async function runTask() {
     emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'BUILD_TEST_EXECUTION_REQUIRED' });
   } else if (requiresDeliverableCreation) {
     emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'DELIVERABLE_CREATION_REQUIRED' });
+  } else if (isSkillManagementPrompt(prompt)) {
+    emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'SKILL_MANAGEMENT_REQUIRED' });
+  } else if (isCouncilManagementPrompt(prompt)) {
+    emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'COUNCIL_MANAGEMENT_REQUIRED' });
   } else if (decisionEngine?.enabled && decisionConfig?.executionProfileEnabled !== false) {
     const profileChoice = choiceRequest({
       kind: 'SELECT_EXECUTION_PROFILE',
@@ -1177,6 +1184,8 @@ export async function runTask() {
       ?? scopedStorePath('plugin-governance.json', defaultPluginGovernanceStore))
   );
   const pluginRoot = arg('--plugin-root', process.env.DDA_PLUGIN_ROOT ?? defaultPluginRoot());
+  const skillsDir = arg('--skills-dir', process.env.DDA_SKILLS_DIR ?? defaultSkillsDir());
+  const councilsDir = arg('--councils-dir', process.env.DDA_COUNCILS_DIR ?? defaultCouncilsDir());
   const runtimeStorePaths = [
     trajectoryPath,
     ...(attachmentStorePath ? ['goals', 'responses', 'images', 'thinking'].map(kind => attachmentStorePath + '.' + kind) : []),
@@ -1192,7 +1201,9 @@ export async function runTask() {
     evolutionStore,
     evolutionEvaluationStore,
     pluginGovernanceStore,
-    pluginRoot
+    pluginRoot,
+    skillsDir,
+    councilsDir
   ].filter((value) => typeof value === 'string' && value.trim());
   const leaseTtlRaw = arg('--lease-ttl-ms', process.env.DDA_LEASE_TTL_MS);
   const leaseTtlMs = leaseTtlRaw === undefined ? undefined : Number(leaseTtlRaw);
@@ -1228,6 +1239,7 @@ export async function runTask() {
     decisionEngine,
     decisionConfig,
     mcpConfigPath,
+    connectorsConfigPath,
     leaseTtlMs,
     requestApproval,
     cancelSubagentApproval: (subagentId) => approvalSession.cancelSubagent(subagentId),
@@ -1251,6 +1263,8 @@ export async function runTask() {
     evolutionVerificationToken,
     pluginGovernanceStore,
     pluginRoot,
+    skillsDir,
+    councilsDir,
     logger
   });
   root = wired.root;
@@ -1269,6 +1283,7 @@ export async function runTask() {
     toolRegistry
   } = wired;
   mcpHost = wired.mcpHost;
+  connectorHost = wired.connectorHost;
   playwrightHost = wired.playwrightHost;
   subagentCoordinator = wired.subagentCoordinator;
   evolutionEvaluator = wired.evolutionEvaluator;
@@ -1278,7 +1293,12 @@ export async function runTask() {
   dynamicPluginResults = wired.dynamicPluginResults;
   activeModelProvider = wired.activeModelProvider;
   const roleWorkflows = resolveRoleWorkflows({
-    manifests: [...manifests(), ...(wired.loadedDynamicManifests ?? [])],
+    manifests: [
+      ...manifests(),
+      ...(wired.loadedDynamicManifests ?? []),
+      ...(wired.loadedUserSkillManifests ?? []),
+      ...(wired.loadedUserCouncilManifests ?? [])
+    ],
     bindings: modelConfig.roleBindings ?? {},
     prompt,
     toolNames: new Set(toolRegistry.list().map((tool) => tool.name))
@@ -1584,7 +1604,9 @@ export async function runTask() {
               }
               return { allow: true };
             }
-            if (call.name === 'subagent.wait' || call.name === 'subagent.followup' || call.name === 'subagent.interrupt') {
+            if (call.name === 'subagent.wait' || call.name === 'subagent.followup' || call.name === 'subagent.interrupt'
+              || call.name === 'council.convene' || call.name === 'council.read_transcript'
+              || call.name === 'council.list' || call.name === 'council.get') {
               return { allow: true };
             }
             if (call.name === 'subagent.integrate') {
@@ -1727,7 +1749,7 @@ export async function runTask() {
               && JSON.stringify(Array.isArray(call.requestSummary?.args) ? call.requestSummary.args : []) === JSON.stringify(projectBuildCommand.args)
               && String(call.requestSummary?.cwd ?? '.').replaceAll('\\', '/') === String(projectBuildCommand.cwd ?? '.').replaceAll('\\', '/')
             );
-            const writeCheck = consultJev && ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build'].includes(call.name)
+            const writeCheck = consultJev && ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch'].includes(call.name)
               ? await workspaceWriteDecisionEvidence({
                 name: call.name,
                 path: call.requestSummary?.path,
@@ -2145,7 +2167,7 @@ export async function runTask() {
               evidence: Array.isArray(buildTestFailure.evidence) ? buildTestFailure.evidence.slice(0, 8) : []
             },
             previousPatches: (result.actions ?? [])
-              .filter(action => ['file.patch', 'file.write', 'presentation.build', 'presentation.patch', 'drama.build'].includes(action.name))
+              .filter(action => ['file.patch', 'file.write', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch'].includes(action.name))
               .slice(-8)
               .map(action => ({
                 name: action.name,
@@ -2244,9 +2266,10 @@ export async function runTask() {
           actions: observedActions
         });
         const deliveryGap = installationEvidenceGap(prompt, observedActions, { required: undefined });
+        const gitPushGap = evaluateDeliveryContracts({ prompt, actions: observedActions });
         const verificationDisabled = !decisionEngine.enabled;
         const conclusion = result.conclusionText ?? result.text;
-        const citedEvidence = decisionEngine.enabled && !buildTestFailure && !deliveryGap
+        const citedEvidence = decisionEngine.enabled && !buildTestFailure && !deliveryGap && !gitPushGap
           ? await verificationSourceEvidence({ workspace, snapshot, conclusion, receipts: buildTestReceipts,
               actions: observedActions })
           : [];
@@ -2268,6 +2291,7 @@ export async function runTask() {
           && verification.status === 'PASS'
           && !failedDeliverable
           && !deliveryGap
+          && !gitPushGap
           && !buildTestFailure
           && !webLookupIncomplete
           && !(sourceCoverage.required && !sourceCoverage.complete)
@@ -2278,6 +2302,7 @@ export async function runTask() {
           && verification.status === 'PASS'
           && !failedDeliverable
           && !deliveryGap
+          && !gitPushGap
           && !buildTestFailure
           && !requiresWorkspaceMutation
           && !requiresVerifiedBuildTest()
@@ -2289,6 +2314,8 @@ export async function runTask() {
           ? { decision: 'FAIL', source: 'rule', reasonCode: 'DELIVERABLE_UNVERIFIED' }
           : deliveryGap
           ? { decision: 'UNCERTAIN', source: 'rule', reasonCode: 'INSTALLATION_UNVERIFIED' }
+          : gitPushGap
+          ? { decision: gitPushGap.status, source: 'rule', reasonCode: gitPushGap.reasonCode }
           : deterministicBuildTestPass
           ? { decision: 'PASS', source: 'rule', fallbackUsed: false, reasonCode: 'BUILD_TEST_VERIFIED' }
           : desktopDeterministicPass || cliReadOnlyDeterministicPass
@@ -2337,18 +2364,18 @@ export async function runTask() {
         const semanticSource = buildTestFailure && (buildTestFailure.code !== 'BUILD_TEST_CONCLUSION_CONFLICT'
           || buildTest.checks.includes(buildTestFailure))
           ? 'HOST_BUILD_TEST_VERIFICATION'
-          : failedDeliverable || deliveryGap || behaviorReason === 'DIRECT_RESPONSE_DELIVERED' ? 'HOST_DELIVERY_EVIDENCE'
+          : failedDeliverable || deliveryGap || gitPushGap || behaviorReason === 'DIRECT_RESPONSE_DELIVERED' ? 'HOST_DELIVERY_EVIDENCE'
           : preventLookupPass ? 'HOST_WEB_EVIDENCE' : 'JEV_DECISION_PLANE';
         semanticVerifierTurn = {
           verdict: {
             status: semanticVerificationStatus,
             summary: sourceCoverageIncomplete
               ? 'Implementation source coverage is incomplete for this design review.'
-              : failedDeliverable?.message || deliveryGap || (behaviorReason === 'DIRECT_RESPONSE_DELIVERED' ? 'The requested response was delivered' : undefined)
+              : failedDeliverable?.message || deliveryGap || gitPushGap?.message || (behaviorReason === 'DIRECT_RESPONSE_DELIVERED' ? 'The requested response was delivered' : undefined)
                 || (preventLookupPass ? 'No usable webpage evidence was obtained' : `Jev behavior judgment: ${semanticStatus}`),
             progress: semanticVerificationStatus === 'PASS' ? 1 : 0,
             evidenceRefs: behaviorEvidenceRefs,
-            failureCodes: failedDeliverable || deliveryGap ? [behaviorReason] : buildTestFailure ? [...new Set(buildTestChecks.flatMap(check => check.code ? [check.code] : []))]
+            failureCodes: failedDeliverable || deliveryGap || gitPushGap ? [behaviorReason] : buildTestFailure ? [...new Set(buildTestChecks.flatMap(check => check.code ? [check.code] : []))]
               : missingExternalEvidence ? ['EXTERNAL_EVIDENCE_MISSING']
               : sourceCoverageIncomplete ? ['SOURCE_COVERAGE_INCOMPLETE']
               : semanticStatus === 'FAIL' ? ['JEV_BEHAVIOR_REJECTED']
@@ -2360,7 +2387,7 @@ export async function runTask() {
           decision: behaviorDecision
         };
         verification = settleStepVerification({
-          verification, failedDeliverable, deliverableRepairContinuation, deliveryGap, buildTestFailure,
+          verification, failedDeliverable, deliverableRepairContinuation, deliveryGap, gitPushGap, buildTestFailure,
           buildTestRepairContinuation,
           buildTestFailureCodes: semanticVerifierTurn.verdict.failureCodes,
           missingExternalEvidence, externalEvidence, workspaceReadVerified, sourceCoverage,
@@ -3615,6 +3642,7 @@ export async function runTask() {
       }
       await Promise.resolve(subagentCoordinator?.cleanupOnRunExit?.()).catch(() => {});
       await Promise.resolve(mcpHost?.close?.()).catch(() => {});
+      await Promise.resolve(connectorHost?.close?.()).catch(() => {});
       await Promise.resolve(playwrightHost?.close?.()).catch(() => {});
       if (root) await root.fiber.dispose();
       // Proactive hot->cold migration: after the run has settled and flushed,

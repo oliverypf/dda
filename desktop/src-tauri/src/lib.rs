@@ -1925,6 +1925,427 @@ fn required_runtime_argument(value: Option<String>, name: &str) -> Result<String
     Ok(value)
 }
 
+fn required_multiline_runtime_argument(value: Option<String>, name: &str) -> Result<String, String> {
+    let value = value.ok_or_else(|| format!("{name} 不能为空"))?;
+    let value = value.trim().to_string();
+    if value.is_empty() {
+        return Err(format!("{name} 不能为空"));
+    }
+    if value.len() > 64 * 1024
+        || value
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err(format!("{name} 无效"));
+    }
+    Ok(value)
+}
+
+#[tauri::command]
+async fn list_skills(app: AppHandle, source: Option<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || list_skills_blocking(app, source))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn list_skills_blocking(app: AppHandle, source: Option<String>) -> Result<Value, String> {
+    let mut args = vec![
+        "skill".to_string(),
+        "--operation".to_string(),
+        "list".to_string(),
+    ];
+    if let Some(source) = source.filter(|value| !value.trim().is_empty()) {
+        let source = required_runtime_argument(Some(source), "source")?.to_ascii_lowercase();
+        if !["all", "user", "builtin"].contains(&source.as_str()) {
+            return Err("source 无效".to_string());
+        }
+        args.extend(["--source".to_string(), source]);
+    }
+    run_runtime_json_owned(&app, &args)
+}
+
+#[tauri::command]
+async fn skill_action(
+    app: AppHandle,
+    operation: String,
+    skill_id: Option<String>,
+    name: Option<String>,
+    description: Option<String>,
+    instructions: Option<String>,
+    matches: Option<Vec<String>>,
+    roles: Option<Vec<String>>,
+    enabled: Option<bool>,
+    overwrite: Option<bool>,
+    markdown: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        skill_action_blocking(
+            app,
+            operation,
+            skill_id,
+            name,
+            description,
+            instructions,
+            matches,
+            roles,
+            enabled,
+            overwrite,
+            markdown,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn skill_action_blocking(
+    app: AppHandle,
+    operation: String,
+    skill_id: Option<String>,
+    name: Option<String>,
+    description: Option<String>,
+    instructions: Option<String>,
+    matches: Option<Vec<String>>,
+    roles: Option<Vec<String>>,
+    enabled: Option<bool>,
+    overwrite: Option<bool>,
+    markdown: Option<String>,
+) -> Result<Value, String> {
+    let operation = required_runtime_argument(Some(operation), "operation")?.to_ascii_lowercase();
+    if !["create", "update", "delete", "import"].contains(&operation.as_str()) {
+        return Err("不支持的技能操作".to_string());
+    }
+    let mut args = vec!["skill".to_string(), "--operation".to_string(), operation.clone()];
+    match operation.as_str() {
+        "create" => {
+            optional_runtime_argument(&mut args, "--skill-id", skill_id, "skillId")?;
+            args.extend([
+                "--name".to_string(),
+                required_runtime_argument(name, "name")?,
+                "--description".to_string(),
+                required_runtime_argument(description, "description")?,
+                "--instructions".to_string(),
+                required_multiline_runtime_argument(instructions, "instructions")?,
+            ]);
+            if let Some(matches) = matches {
+                let encoded = serde_json::to_string(&matches).map_err(|_| "matches 无效".to_string())?;
+                args.extend(["--matches".to_string(), encoded]);
+            }
+            if let Some(roles) = roles {
+                let encoded = serde_json::to_string(&roles).map_err(|_| "roles 无效".to_string())?;
+                args.extend(["--roles".to_string(), encoded]);
+            }
+            if let Some(enabled) = enabled {
+                args.extend(["--enabled".to_string(), enabled.to_string()]);
+            }
+            if overwrite == Some(true) {
+                args.push("--overwrite".to_string());
+            }
+        }
+        "update" => {
+            args.extend([
+                "--skill-id".to_string(),
+                required_runtime_argument(skill_id, "skillId")?,
+            ]);
+            optional_runtime_argument(&mut args, "--name", name, "name")?;
+            optional_runtime_argument(&mut args, "--description", description, "description")?;
+            if let Some(instructions) = instructions.filter(|value| !value.trim().is_empty()) {
+                args.extend([
+                    "--instructions".to_string(),
+                    required_multiline_runtime_argument(Some(instructions), "instructions")?,
+                ]);
+            }
+            if let Some(matches) = matches {
+                let encoded = serde_json::to_string(&matches).map_err(|_| "matches 无效".to_string())?;
+                args.extend(["--matches".to_string(), encoded]);
+            }
+            if let Some(roles) = roles {
+                let encoded = serde_json::to_string(&roles).map_err(|_| "roles 无效".to_string())?;
+                args.extend(["--roles".to_string(), encoded]);
+            }
+            if let Some(enabled) = enabled {
+                args.extend(["--enabled".to_string(), enabled.to_string()]);
+            }
+        }
+        "delete" => {
+            args.extend([
+                "--skill-id".to_string(),
+                required_runtime_argument(skill_id, "skillId")?,
+            ]);
+        }
+        "import" => {
+            optional_runtime_argument(&mut args, "--skill-id", skill_id, "skillId")?;
+            args.extend([
+                "--markdown".to_string(),
+                required_multiline_runtime_argument(markdown, "markdown")?,
+            ]);
+            if overwrite == Some(true) {
+                args.push("--overwrite".to_string());
+            }
+        }
+        _ => unreachable!(),
+    }
+    run_runtime_json_owned(&app, &args)
+}
+
+#[tauri::command]
+async fn list_councils(app: AppHandle, source: Option<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || list_councils_blocking(app, source))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn list_councils_blocking(app: AppHandle, source: Option<String>) -> Result<Value, String> {
+    let mut args = vec![
+        "council".to_string(),
+        "--operation".to_string(),
+        "list".to_string(),
+    ];
+    if let Some(source) = source.filter(|value| !value.trim().is_empty()) {
+        let source = required_runtime_argument(Some(source), "source")?.to_ascii_lowercase();
+        if !["all", "user", "builtin"].contains(&source.as_str()) {
+            return Err("source 无效".to_string());
+        }
+        args.extend(["--source".to_string(), source]);
+    }
+    run_runtime_json_owned(&app, &args)
+}
+
+#[tauri::command]
+async fn council_action(
+    app: AppHandle,
+    operation: String,
+    council_id: Option<String>,
+    name: Option<String>,
+    description: Option<String>,
+    matches: Option<Vec<String>>,
+    rounds: Option<u32>,
+    model_diversity: Option<String>,
+    model_ids: Option<Vec<String>>,
+    chair_model_id: Option<String>,
+    chair_model_tier: Option<String>,
+    experts: Option<Value>,
+    enabled: Option<bool>,
+    overwrite: Option<bool>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        council_action_blocking(
+            app,
+            operation,
+            council_id,
+            name,
+            description,
+            matches,
+            rounds,
+            model_diversity,
+            model_ids,
+            chair_model_id,
+            chair_model_tier,
+            experts,
+            enabled,
+            overwrite,
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn council_action_blocking(
+    app: AppHandle,
+    operation: String,
+    council_id: Option<String>,
+    name: Option<String>,
+    description: Option<String>,
+    matches: Option<Vec<String>>,
+    rounds: Option<u32>,
+    model_diversity: Option<String>,
+    model_ids: Option<Vec<String>>,
+    chair_model_id: Option<String>,
+    chair_model_tier: Option<String>,
+    experts: Option<Value>,
+    enabled: Option<bool>,
+    overwrite: Option<bool>,
+) -> Result<Value, String> {
+    let operation = required_runtime_argument(Some(operation), "operation")?.to_ascii_lowercase();
+    if !["create", "update", "delete"].contains(&operation.as_str()) {
+        return Err("不支持的专家团操作".to_string());
+    }
+    let mut args = vec!["council".to_string(), "--operation".to_string(), operation.clone()];
+    match operation.as_str() {
+        "create" => {
+            optional_runtime_argument(&mut args, "--council-id", council_id, "councilId")?;
+            args.extend([
+                "--name".to_string(),
+                required_runtime_argument(name, "name")?,
+                "--description".to_string(),
+                required_runtime_argument(description, "description")?,
+            ]);
+            let experts_value = experts.ok_or_else(|| "experts 不能为空".to_string())?;
+            if !experts_value.is_array() {
+                return Err("experts 必须为数组".to_string());
+            }
+            let encoded_experts = serde_json::to_string(&experts_value).map_err(|_| "experts 无效".to_string())?;
+            args.extend(["--experts".to_string(), encoded_experts]);
+            if let Some(matches) = matches {
+                let encoded = serde_json::to_string(&matches).map_err(|_| "matches 无效".to_string())?;
+                args.extend(["--matches".to_string(), encoded]);
+            }
+            if let Some(rounds) = rounds {
+                args.extend(["--rounds".to_string(), rounds.to_string()]);
+            }
+            optional_runtime_argument(&mut args, "--model-diversity", model_diversity, "modelDiversity")?;
+            if let Some(model_ids) = model_ids {
+                let encoded = serde_json::to_string(&model_ids).map_err(|_| "modelIds 无效".to_string())?;
+                args.extend(["--model-ids".to_string(), encoded]);
+            }
+            optional_runtime_argument(&mut args, "--chair-model-id", chair_model_id, "chairModelId")?;
+            optional_runtime_argument(&mut args, "--chair-model-tier", chair_model_tier, "chairModelTier")?;
+            if let Some(enabled) = enabled {
+                args.extend(["--enabled".to_string(), enabled.to_string()]);
+            }
+            if overwrite == Some(true) {
+                args.push("--overwrite".to_string());
+            }
+        }
+        "update" => {
+            args.extend([
+                "--council-id".to_string(),
+                required_runtime_argument(council_id, "councilId")?,
+            ]);
+            optional_runtime_argument(&mut args, "--name", name, "name")?;
+            optional_runtime_argument(&mut args, "--description", description, "description")?;
+            if let Some(experts_value) = experts {
+                if !experts_value.is_array() {
+                    return Err("experts 必须为数组".to_string());
+                }
+                let encoded_experts = serde_json::to_string(&experts_value).map_err(|_| "experts 无效".to_string())?;
+                args.extend(["--experts".to_string(), encoded_experts]);
+            }
+            if let Some(matches) = matches {
+                let encoded = serde_json::to_string(&matches).map_err(|_| "matches 无效".to_string())?;
+                args.extend(["--matches".to_string(), encoded]);
+            }
+            if let Some(rounds) = rounds {
+                args.extend(["--rounds".to_string(), rounds.to_string()]);
+            }
+            optional_runtime_argument(&mut args, "--model-diversity", model_diversity, "modelDiversity")?;
+            if let Some(model_ids) = model_ids {
+                let encoded = serde_json::to_string(&model_ids).map_err(|_| "modelIds 无效".to_string())?;
+                args.extend(["--model-ids".to_string(), encoded]);
+            }
+            optional_runtime_argument(&mut args, "--chair-model-id", chair_model_id, "chairModelId")?;
+            optional_runtime_argument(&mut args, "--chair-model-tier", chair_model_tier, "chairModelTier")?;
+            if let Some(enabled) = enabled {
+                args.extend(["--enabled".to_string(), enabled.to_string()]);
+            }
+        }
+        "delete" => {
+            args.extend([
+                "--council-id".to_string(),
+                required_runtime_argument(council_id, "councilId")?,
+            ]);
+        }
+        _ => unreachable!(),
+    }
+    run_runtime_json_owned(&app, &args)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectorActionPayload {
+    operation: String,
+    connector_id: Option<String>,
+    config_json: Option<String>,
+    secret_value: Option<String>,
+    clear_secret: Option<bool>,
+    overwrite: Option<bool>,
+}
+
+#[tauri::command]
+async fn list_connectors(app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let args = vec![
+            "connector".to_string(),
+            "--operation".to_string(),
+            "list".to_string(),
+        ];
+        run_runtime_json_owned(&app, &args)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn list_connector_templates(app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let args = vec![
+            "connector".to_string(),
+            "--operation".to_string(),
+            "templates".to_string(),
+        ];
+        run_runtime_json_owned(&app, &args)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn connector_action(app: AppHandle, payload: ConnectorActionPayload) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let operation = required_runtime_argument(Some(payload.operation), "operation")?.to_ascii_lowercase();
+        if ![
+            "create",
+            "update",
+            "delete",
+            "enable",
+            "disable",
+            "test",
+            "set-secret",
+            "clear-secret",
+        ]
+        .contains(&operation.as_str())
+        {
+            return Err("不支持的连接器操作".to_string());
+        }
+        let mut args = vec![
+            "connector".to_string(),
+            "--operation".to_string(),
+            operation.clone(),
+        ];
+        if matches!(
+            operation.as_str(),
+            "update" | "delete" | "enable" | "disable" | "test" | "set-secret" | "clear-secret"
+        ) {
+            args.extend([
+                "--connector-id".to_string(),
+                required_runtime_argument(payload.connector_id, "connectorId")?,
+            ]);
+        } else {
+            optional_runtime_argument(&mut args, "--connector-id", payload.connector_id, "connectorId")?;
+        }
+        if let Some(config_json) = payload.config_json.filter(|value| !value.trim().is_empty()) {
+            args.extend([
+                "--config-json".to_string(),
+                required_multiline_runtime_argument(Some(config_json), "configJson")?,
+            ]);
+        }
+        if let Some(secret_value) = payload.secret_value.filter(|value| !value.trim().is_empty()) {
+            args.extend([
+                "--secret-value".to_string(),
+                required_runtime_argument(Some(secret_value), "secretValue")?,
+            ]);
+        }
+        if payload.clear_secret == Some(true) {
+            args.push("--clear-secret".to_string());
+        }
+        if payload.overwrite == Some(true) {
+            args.push("--overwrite".to_string());
+        }
+        run_runtime_json_owned(&app, &args)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn optional_runtime_argument(
     args: &mut Vec<String>,
     flag: &str,
@@ -4958,6 +5379,13 @@ pub fn run() {
             reconcile_runtime_state,
             export_data,
             save_task_result,
+            list_skills,
+            skill_action,
+            list_councils,
+            council_action,
+            list_connectors,
+            list_connector_templates,
+            connector_action,
             list_memories,
             memory_action,
             list_dream_runs,

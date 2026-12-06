@@ -246,3 +246,26 @@ test('older skills are labeled from the thread that produced the run', () => {
   );
   assert.equal(kept[0].workspacePath, 'D:\\Kept');
 });
+
+test('skips one-off bsk scratch wrapper scripts and dump files from reusable experience', () => {
+  const extracted = extractRunReusableExperience({
+    runId: 'run-bsk-scratch',
+    taskClass: 'unknown',
+    threadTitle: '用bsk.exe查看网页怎么退订',
+    threadCwd: 'C:\\Users\\User\\hmCodex-local',
+    terminalEventId: 'ev-end',
+    events: [
+      {
+        eventId: 'ev-1',
+        kind: 'ToolInvocationCompleted',
+        payload: { name: 'shell.execute', ok: true, command: 'node', args: ['bsk-open-url.mjs', 'bsk-see-services-cmds.json'], cwd: '.', durationMs: 12000 }
+      }
+    ],
+    actions: [
+      { name: 'file.write', state: 'SUCCEEDED', path: 'bsk-see-services-cmds.json' },
+      { name: 'file.write', state: 'SUCCEEDED', path: 'bsk-out-services.html' },
+      { name: 'shell.execute', state: 'SUCCEEDED', command: 'node', args: ['bsk-open-url.mjs', 'bsk-see-services-cmds.json'], cwd: '.', durationMs: 12000 }
+    ]
+  });
+  assert.equal(extracted.length, 0, JSON.stringify(extracted));
+});

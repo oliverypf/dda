@@ -26,7 +26,7 @@ const CLI_VERSION = '0.1.0';
 const PROTOCOL_VERSION = '1.0';
 const COMMANDS = new Set([
   'health', 'task', 'thread', 'thread-events', 'recovery', 'tools',
-  'cancel', 'memory', 'git-audit', 'diagnose', 'execution-state',
+  'cancel', 'memory', 'skill', 'connector', 'git-audit', 'diagnose', 'execution-state',
   'harness-events', 'model-profile', 'plugin',
   'support-info', 'support-bundle', 'dashboard', 'metrics', 'capacity', 'migrate-data'
 ]);
@@ -34,6 +34,8 @@ const SUBCOMMANDS = Object.freeze({
   thread: new Set(['list', 'get', 'create', 'fork']),
   cancel: new Set(['request', 'list']),
   memory: new Set(['list', 'get', 'add', 'verify', 'activate', 'deprecate', 'conflicts']),
+  skill: new Set(['list', 'get', 'create', 'update', 'delete', 'import']),
+  connector: new Set(['list', 'get', 'templates', 'create', 'add', 'update', 'delete', 'enable', 'disable', 'test', 'set-secret', 'clear-secret']),
   'git-audit': new Set(['list', 'snapshot', 'export', 'verify']),
   'execution-state': new Set(['list', 'get', 'cancel-approval']),
   'harness-events': new Set(['summary', 'list', 'verify']),
@@ -52,6 +54,8 @@ const HELP = `dda <command> [subcommand] [options]
   recovery [--workspace PATH]
   tools --workspace PATH [--tool NAME] [--input JSON]
   memory list|get|add|verify|activate|deprecate|conflicts
+  skill list|get|create|update|delete|import [--skill-id ID] [--name NAME] [--description TEXT]
+  connector list|get|templates|add|update|delete|enable|disable|test|set-secret|clear-secret [--connector-id ID]
   git-audit list|snapshot|export|verify [--run-id ID] [--workspace PATH]
   diagnose --thread-id ID | --run-id ID | --title TEXT
   execution-state list|get|cancel-approval [--record-type TYPE] [--record-id ID]
@@ -168,6 +172,33 @@ export async function providerKeyNames(configPath, env = {}) {
     if (KEY_ENV_POINTER_PATTERN.test(key) && typeof value === 'string' && value.trim()) names.push(value.trim());
   }
 
+  return [...new Set(names.filter((name) => KEY_NAME_PATTERN.test(name)))];
+}
+
+export async function connectorKeyNames(connectorsPath) {
+  if (!connectorsPath) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(await readFile(connectorsPath, 'utf8'));
+  } catch {
+    return [];
+  }
+  const names = [];
+  const connectors = Array.isArray(parsed?.connectors) ? parsed.connectors : [];
+  for (const connector of connectors) {
+    if (connector?.enabled === false) continue;
+    const authRef = connector?.auth?.secretRef;
+    if (typeof authRef === 'string' && authRef.startsWith('env:')) {
+      names.push(authRef.slice('env:'.length));
+    }
+    if (connector?.secretEnv && typeof connector.secretEnv === 'object' && !Array.isArray(connector.secretEnv)) {
+      for (const ref of Object.values(connector.secretEnv)) {
+        if (typeof ref === 'string' && ref.startsWith('env:')) {
+          names.push(ref.slice('env:'.length));
+        }
+      }
+    }
+  }
   return [...new Set(names.filter((name) => KEY_NAME_PATTERN.test(name)))];
 }
 
@@ -327,13 +358,19 @@ export async function main(argv, io = {}) {
   }
 
   const configPath = parsed.options.config ?? (env.DDA_MODEL_CONFIG?.trim() || undefined);
-  const keyNames = await providerKeyNames(configPath ?? paths.modelConfigPath(), env);
+  const connectorsConfigPath = parsed.options.connectorsConfig ?? (env.DDA_CONNECTORS_CONFIG?.trim() || paths.connectorsConfigPath());
+  const [modelKeys, connKeys] = await Promise.all([
+    providerKeyNames(configPath ?? paths.modelConfigPath(), env),
+    connectorKeyNames(connectorsConfigPath)
+  ]);
+  const keyNames = [...new Set([...modelKeys, ...connKeys])];
   const childEnv = buildRuntimeEnv(env, { extraKeys: keyNames });
   childEnv.DDA_PLATFORM = host;
   childEnv.DDA_RELEASE_CHANNEL = releaseChannelForPolicy('CONTROLLED');
   childEnv.DDA_DATA_DIR = paths.dataDir();
   delete childEnv.DDA_BAKED_RELEASE_CHANNEL;
   if (configPath) childEnv.DDA_MODEL_CONFIG = configPath;
+  if (parsed.options.connectorsConfig) childEnv.DDA_CONNECTORS_CONFIG = parsed.options.connectorsConfig;
 
   const runtimeArgs = [];
   if (parsed.subcommand && SUBCOMMANDS[parsed.command]) runtimeArgs.push(parsed.subcommand);
@@ -362,6 +399,45 @@ export async function main(argv, io = {}) {
   if (parsed.options.tool) runtimeArgs.push('--tool', parsed.options.tool);
   if (parsed.options.input) runtimeArgs.push('--input', parsed.options.input);
   if (parsed.options.output) runtimeArgs.push('--output', parsed.options.output);
+  if (parsed.options.skillId) runtimeArgs.push('--skill-id', parsed.options.skillId);
+  if (parsed.options.name) runtimeArgs.push('--name', parsed.options.name);
+  if (parsed.options.description) runtimeArgs.push('--description', parsed.options.description);
+  if (parsed.options.instructions) runtimeArgs.push('--instructions', parsed.options.instructions);
+  if (parsed.options.instructionsFile) runtimeArgs.push('--instructions-file', parsed.options.instructionsFile);
+  if (parsed.options.matches) runtimeArgs.push('--matches', parsed.options.matches);
+  if (parsed.options.roles) runtimeArgs.push('--roles', parsed.options.roles);
+  if (parsed.options.enabled !== undefined) runtimeArgs.push('--enabled', parsed.options.enabled);
+  if (parsed.options.disabled) runtimeArgs.push('--disabled');
+  if (parsed.options.overwrite) runtimeArgs.push('--overwrite');
+  if (parsed.options.source) runtimeArgs.push('--source', parsed.options.source);
+  if (parsed.options.file) runtimeArgs.push('--file', parsed.options.file);
+  if (parsed.options.markdown) runtimeArgs.push('--markdown', parsed.options.markdown);
+  if (parsed.options.skillsDir) runtimeArgs.push('--skills-dir', parsed.options.skillsDir);
+  if (parsed.options.connectorId) runtimeArgs.push('--connector-id', parsed.options.connectorId);
+  if (parsed.options.connectorType) runtimeArgs.push('--connector-type', parsed.options.connectorType);
+  if (parsed.options.template) runtimeArgs.push('--template', parsed.options.template);
+  if (parsed.options.baseUrl) runtimeArgs.push('--base-url', parsed.options.baseUrl);
+  if (parsed.options.url) runtimeArgs.push('--url', parsed.options.url);
+  if (parsed.options.transport) runtimeArgs.push('--transport', parsed.options.transport);
+  if (parsed.options.command) runtimeArgs.push('--command', parsed.options.command);
+  if (parsed.options.args) runtimeArgs.push('--args', parsed.options.args);
+  if (parsed.options.cwd) runtimeArgs.push('--cwd', parsed.options.cwd);
+  if (parsed.options.env) runtimeArgs.push('--env', parsed.options.env);
+  if (parsed.options.secretEnv) runtimeArgs.push('--secret-env', parsed.options.secretEnv);
+  if (parsed.options.headers) runtimeArgs.push('--headers', parsed.options.headers);
+  if (parsed.options.authType) runtimeArgs.push('--auth-type', parsed.options.authType);
+  if (parsed.options.secretRef) runtimeArgs.push('--secret-ref', parsed.options.secretRef);
+  if (parsed.options.secretValue) runtimeArgs.push('--secret-value', parsed.options.secretValue);
+  if (parsed.options.headerName) runtimeArgs.push('--header-name', parsed.options.headerName);
+  if (parsed.options.defaultOwner) runtimeArgs.push('--default-owner', parsed.options.defaultOwner);
+  if (parsed.options.defaultRepo) runtimeArgs.push('--default-repo', parsed.options.defaultRepo);
+  if (parsed.options.healthPath) runtimeArgs.push('--health-path', parsed.options.healthPath);
+  if (parsed.options.allowWrite !== undefined) runtimeArgs.push('--allow-write', parsed.options.allowWrite);
+  if (parsed.options.readOnlyTools) runtimeArgs.push('--read-only-tools', parsed.options.readOnlyTools);
+  if (parsed.options.allowedTools) runtimeArgs.push('--allowed-tools', parsed.options.allowedTools);
+  if (parsed.options.connectorsConfig) runtimeArgs.push('--connectors-config', parsed.options.connectorsConfig);
+  if (parsed.options.configJson) runtimeArgs.push('--config-json', parsed.options.configJson);
+  if (parsed.options.clearSecret) runtimeArgs.push('--clear-secret');
   if (configPath) runtimeArgs.push('--config', configPath);
 
   const registryPath = join(paths.stateDir(), 'processes.json');

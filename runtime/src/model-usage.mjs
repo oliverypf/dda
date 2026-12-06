@@ -129,7 +129,11 @@ export const readModelUsage = async (eventStore, { runId } = {}) => {
   const totals = emptyUsageSummary();
   const byModel = Object.create(null);
   let legacyEgressRecords = 0;
-  for await (const event of eventStore.iterate({ ...(runId ? { runId } : {}) })) {
+  for await (const event of eventStore.iterate({
+    ...(runId ? { runId } : {}),
+    kinds: ['ModelUsageRecorded', 'ModelEgressRecorded'],
+    limit: 1000
+  })) {
     if (event.kind === 'ModelEgressRecorded') legacyEgressRecords += Array.isArray(event.payload?.records) ? event.payload.records.length : 0;
     if (event.kind !== 'ModelUsageRecorded') continue;
     addUsageSample(totals, event.payload);

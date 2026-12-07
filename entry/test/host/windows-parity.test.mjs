@@ -180,7 +180,7 @@ test('WorkbenchStore persists all Windows-aligned settings and isolates fallback
       tasks: [],
       projects: [
         { id: 'default', name: '本机工作区' },
-        { id: 'p-100', name: '示例目录项目', sourcePath: '/storage/Users/currentUser/Documents/demo-repo' }
+        { id: 'p-100', name: '示例目录项目', sourcePath: '/storage/Users/currentUser/Documents/demo-repo', sourceUri: 'file://docs/storage/Users/currentUser/Documents/demo-repo' }
       ],
       instructions: '始终用中文回复',
       memories: [],
@@ -211,6 +211,7 @@ test('WorkbenchStore persists all Windows-aligned settings and isolates fallback
     assert.equal(reloaded.current.composerModel, 'gpt-4.1');
     assert.equal(reloaded.projects.length, 2);
     assert.equal(reloaded.projects[1].sourcePath, '/storage/Users/currentUser/Documents/demo-repo');
+    assert.equal(reloaded.projects[1].sourceUri, 'file://docs/storage/Users/currentUser/Documents/demo-repo');
     assert.equal(reloaded.archivedProjects.length, 1);
 
     await mkdir(join(filesDir, 'chat-images'));
@@ -245,6 +246,49 @@ test('LocalWorkspace.importFolder imports UTF-8 text tree and skips ignored dire
     assert.ok(res.skipped >= 2);
     assert.equal(await workspace.read('/README.md'), '# Demo Project\n');
     assert.equal(await workspace.read('/src/app.ts'), 'export const ok = true;\n');
+  } finally {
+    await rm(filesDir, { recursive: true, force: true });
+    await rm(srcDir, { recursive: true, force: true });
+  }
+});
+
+test('LocalWorkspace binds directly to accessible sourcePath, skips ignored dirs in findFiles, and falls back when missing', async () => {
+  const { LocalWorkspace } = loadArkTS('services/LocalWorkspace');
+  const filesDir = await mkdtemp(join(tmpdir(), 'dda-ext-ws-'));
+  const srcDir = await mkdtemp(join(tmpdir(), 'dda-ext-src-'));
+  try {
+    await mkdir(join(srcDir, 'entry', 'src', 'main', 'ets'), { recursive: true });
+    await mkdir(join(srcDir, 'packages', 'workbench-shared'), { recursive: true });
+    await mkdir(join(srcDir, 'node_modules', 'dep'), { recursive: true });
+    await mkdir(join(srcDir, '.git', 'objects'), { recursive: true });
+    await writeFile(join(srcDir, 'build-profile.json5'), '{ "app": {} }\n');
+    await writeFile(join(srcDir, 'entry', 'src', 'main', 'ets', 'Index.ets'), 'export struct Index {}\n');
+    await writeFile(join(srcDir, 'packages', 'workbench-shared', 'Index.ets'), 'export const v = 1;\n');
+    await writeFile(join(srcDir, 'node_modules', 'dep', 'index.js'), 'module.exports = 1;\n');
+    await writeFile(join(srcDir, '.git', 'objects', 'x'), 'git-obj\n');
+
+    const liveWs = new LocalWorkspace({ filesDir }, 'p-300', srcDir);
+    await liveWs.initialize();
+    assert.equal(liveWs.isExternalRoot(), true);
+    assert.equal(await liveWs.read('/entry/src/main/ets/Index.ets'), 'export struct Index {}\n');
+    assert.equal(await liveWs.read('/packages/workbench-shared/Index.ets'), 'export const v = 1;\n');
+
+    const found = await liveWs.findFiles('/', '', 100);
+    assert.ok(found.includes('/entry/src/main/ets/Index.ets'));
+    assert.ok(found.includes('/packages/workbench-shared/Index.ets'));
+    assert.ok(!found.some(f => f.startsWith('/node_modules/') || f.startsWith('/.git/')));
+
+    // Checkpoint stays in filesDir, outside external sourcePath.
+    await liveWs.writeCheckpoint('thread-1', '{"ok":true}');
+    assert.equal(await liveWs.readCheckpoint('thread-1'), '{"ok":true}');
+    assert.ok(!(await liveWs.list('/')).some(e => e.fileName.startsWith('checkpoint.')));
+
+    // Missing sourcePath falls back cleanly to sandbox directory.
+    const fallbackWs = new LocalWorkspace({ filesDir }, 'p-301', join(srcDir, 'does-not-exist'));
+    await fallbackWs.initialize();
+    assert.equal(fallbackWs.isExternalRoot(), false);
+    await fallbackWs.createFile('/sandbox.txt', 'ok');
+    assert.equal(await fallbackWs.read('/sandbox.txt'), 'ok');
   } finally {
     await rm(filesDir, { recursive: true, force: true });
     await rm(srcDir, { recursive: true, force: true });

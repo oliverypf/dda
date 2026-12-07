@@ -458,6 +458,8 @@ test('strategic-planning workflow validates and auto-composes with Huawei PPT sk
   assert.match(executivePpt.executor.instructions, /consumer C-end UX/);
   assert.match(executivePpt.executor.instructions, /3-year SP capability ladder/);
   assert.match(executivePpt.executor.instructions, /itemized budget breakdown/);
+  assert.match(executivePpt.executor.instructions, /SP_BP_MISSING_BUDGET_BREAKDOWN/);
+  assert.match(executivePpt.executor.instructions, /TIER_LABEL_COLLISION/);
   assert.match(executivePpt.executor.instructions, /slide\.notes/);
 
   const xiaoyiPlan = resolveRoleWorkflows({

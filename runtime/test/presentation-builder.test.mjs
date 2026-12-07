@@ -3730,3 +3730,97 @@ test('taught PPT craft guardrails: neutral era comparison, cover orphan-wrap, un
     assert.equal(fixedCodes.has(code), false, `expected ${code} to clear, got ${JSON.stringify(fixedAudit.warnings)}`);
   }
 });
+
+test('taught SP 2027 craft guardrails: unlabeled arch layer refs, L1-L4 tier collision, missing budget breakdown, and dense sources wall', () => {
+  const longNote = '涵盖智能体身份与访问控制、CLI 命令风险分级、用户级专属沙箱、Skill 上架签名与扫描、HPIC 三级隐私测评与外部复测全链路规范要求。';
+  const flawedSp2027 = {
+    title: '小艺智能体安全 SP 2027',
+    subtitle: '身份·数据·权限三线一体',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: '小艺智能体安全 SP 2027', subtitle: '三线一体' },
+      { layout: 'agenda', title: '汇报结构', items: ['威胁', '架构', '基线', '路线', '拍板'] },
+      { layout: 'section', number: '01', title: '目标架构' },
+      {
+        layout: 'architecture',
+        kicker: '01 / 架构',
+        title: '五层控制面架构',
+        layers: [
+          { title: '用户与设备', nodes: ['华为账号', 'SL1-SL5'] },
+          { title: '入口与调度', nodes: ['小艺对话', '负一屏'] },
+          { title: '身份与凭证', nodes: ['AgentID', '委托令牌'] }
+        ],
+        callout: 'L3 是 2027 年唯一需要新建的层'
+      },
+      {
+        layout: 'table',
+        kicker: '01 / 权限线',
+        title: '权限风险分级矩阵',
+        columns: ['风险等级', '典型能力', 'C端策略'],
+        colWidths: [1.5, 3, 3],
+        rows: [
+          ['L1 低危', '查询提醒', '免打扰放行'],
+          ['L3 高危', '转账证件', '人工完成关键步']
+        ]
+      },
+      { layout: 'section', number: '02', title: '投入与拍板' },
+      {
+        layout: 'two-column',
+        kicker: '02 / 边界与代价',
+        title: '明确不做与投入代价',
+        left: { heading: '明确不做（Non-Goals）', bullets: ['模型评测：复用现有平台', '跨生态互认：暂不做', 'C端双审批：不下放'] },
+        right: { heading: '要认的代价', bullets: ['人力：28-36 HC', '预算：0.86 亿，四项拆分', '时延：P95 增量 <=60ms'] }
+      },
+      { layout: 'bullets', kicker: '02 / 试点', title: '试点一', bullets: ['**行程**：跨应用改签', '**验收**：越权 0 漏检'] },
+      { layout: 'summary', kicker: '02 / 拍板', title: '请领导拍板', takeaways: ['红线政策', '资源包：0.86 亿预算', '试点范围'] },
+      {
+        layout: 'sources',
+        kicker: '附录',
+        title: '参考来源',
+        sources: Array.from({ length: 12 }, (_, i) => ({
+          label: `官方白皮书与规范文档条目 #${i + 1}`,
+          ref: `https://developer.huawei.com/consumer/cn/doc/doccenter-celia/platform-concepts-000000262540138${i}`,
+          note: longNote
+        }))
+      }
+    ].map((s, i) => ({ ...s, notes: `第 ${i + 1} 页备注。` }))
+  };
+
+  const flawedAudit = auditDeckSpec(flawedSp2027);
+  const flawedCodes = new Set(flawedAudit.warnings.map((w) => w.code));
+  assert.ok(flawedCodes.has('ARCH_LAYER_REF_UNLABELED'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(flawedCodes.has('TIER_LABEL_COLLISION'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(flawedCodes.has('SP_BP_MISSING_BUDGET_BREAKDOWN'), JSON.stringify(flawedAudit.warnings));
+  assert.ok(flawedCodes.has('SOURCES_DENSE_WALL'), JSON.stringify(flawedAudit.warnings));
+
+  // Fixing all four clears every corresponding warning
+  const fixedSp2027 = structuredClone(flawedSp2027);
+  fixedSp2027.slides[3].layers[0].title = 'P1 用户与设备';
+  fixedSp2027.slides[3].layers[1].title = 'P2 入口与调度';
+  fixedSp2027.slides[3].layers[2].title = 'P3 身份与凭证（新建）';
+  fixedSp2027.slides[3].callout = 'P3 是 2027 年唯一需要新建的层';
+  fixedSp2027.slides[7] = {
+    layout: 'chart',
+    kicker: '02 / 资源拆解',
+    title: '0.86 亿四项预算与团队 HC 拆分',
+    chart: {
+      type: 'bar',
+      title: '2027 预算四项拆分（亿元）',
+      categories: ['身份委托链', '数据护栏', '生态工具链', '红队认证'],
+      series: [{ name: '预算', values: [0.34, 0.24, 0.16, 0.12] }]
+    },
+    bullets: ['**身份平台部**：8-10 HC', '**数据安全部**：6-8 HC', '**系统安全部**：5-6 HC'],
+    callout: '建议口径，Q1 盘点后校准',
+    notes: '预算四项拆解备注。'
+  };
+  fixedSp2027.slides[9].sources = Array.from({ length: 8 }, (_, i) => ({
+    label: `依据文档 #${i + 1}`,
+    note: '精简核心依据说明'
+  }));
+
+  const fixedAudit = auditDeckSpec(fixedSp2027);
+  const fixedCodes = new Set(fixedAudit.warnings.map((w) => w.code));
+  for (const code of ['ARCH_LAYER_REF_UNLABELED', 'TIER_LABEL_COLLISION', 'SP_BP_MISSING_BUDGET_BREAKDOWN', 'SOURCES_DENSE_WALL']) {
+    assert.equal(fixedCodes.has(code), false, `expected ${code} to clear, got ${JSON.stringify(fixedAudit.warnings)}`);
+  }
+});

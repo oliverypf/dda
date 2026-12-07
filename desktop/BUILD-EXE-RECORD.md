@@ -995,3 +995,20 @@ npm run build:windows:full-local # 完整本地构建：Tauri CLI build --target
   - 全量递归比对：`runtime/src` 192 个文件与 staged 目录 `runtime/src` SHA-256 全部一致（`missingInStaged:0`、`contentDiff:0`、`dstFiles:192`，2026-12-06 即时验证）
 - Rust 警告 5 条：`runtime_process_is_active`（lib.rs:1099）、`runtime_last_phase`（lib.rs:4601）、`should_isolate_in_worktree`（task_worktree.rs:59）、`prune_stale_clean_worktrees`（task_worktree.rs:73）未使用（dead_code）与链接器 stdout 非 UTF-8，均不影响构建。
 - 未覆盖：本轮为裸 exe 路线（`bundle.targets: []`，日志无 `Running makensis`），未产出 NSIS 安装包；未启动 exe 做 GUI 冒烟；未单独执行 `cargo test`。
+
+## 2026-12-07 NSIS 安装包（已验证）
+
+- 需求：生成 Windows 安装包（此前记录均为裸 exe 路线，`bundle.targets: []`，未产出安装包）。
+- 命令：在 `desktop/` 执行 `node node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --bundles nsis`，**退出码 0**，总耗时 222,860 ms。
+- 前置检查：`runtime/node_modules`（44 个条目）、`desktop/node_modules/@tauri-apps/cli`、`@tauri-apps/cli-win32-x64-msvc` 均存在，无需补装原生绑定或 runtime 依赖。
+- 前端产物本轮重建：`dist/index.html` 0.50 kB、`dist/assets/index-BhKADdu0.css` 91.51 kB、`dist/assets/index-BlcVpYXG.js` 561.60 kB（map 1,670.67 kB，90 个模块，299ms）。
+- Rust：`Finished release profile [optimized] target(s) in 2m 22s`，5 条警告（`runtime_process_is_active`、`runtime_last_phase`、`should_isolate_in_worktree`、`prune_stale_clean_worktrees` dead_code，链接器 stdout 非 UTF-8），不影响构建。
+- 打包：`Info Patching ... with bundle type information: nsis` → `Running makensis` → `Finished 1 bundle at:`
+- **安装包**：`desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/dda_0.1.0_x64-setup.exe`
+  - 8,681,140 字节（约 8.3 MB），文件时间 2026-12-07T02:02:17Z
+  - PE 头（`workspace.inspect_binary`）：`format=PE`、`mz=MZ`、`peSignature=PE`、`machineHex=0x014c`、`architecture=X86`、`subsystem=WINDOWS_GUI`、`dll=false`、`sectionCount=5`（NSIS 安装器桩为 32 位自解压引导程序，属正常；内部载荷应用为 x64）
+  - SHA-256 `215a1612b45817da2c61f1aa88a1aca54085d03c6c374215527bbb4d375ca709`
+- 同轮裸 exe：`desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe`，12,504,064 字节，SHA-256 `387b0517fa158119d24e90aa2683b93c7b8d98f53deb496fe385821b804c2d3e`。
+- 安装包内容（由生成的 `nsis/x64/installer.nsi` 与打包资源目录核对）：已按 `tauri.conf.json` 的 `bundle.resources` 收录 `runtime/`（2,261 个文件，约 51.1 MB，含 `runtime/node_modules`）、`packages/harness-model`（5 个文件）、`resources`（1 个文件）。
+- 目录内另有陈旧的历史安装包（非本轮产物）：`dda_0.1.0_arm64-setup.exe`（2026-10-12）、`hmCodex_0.1.0_x64-setup.exe`（2026-10-03），请勿与本轮 x64 包混用。
+- 未覆盖：未执行安装包静默安装/卸载冒烟测试，未启动安装后的 GUI。

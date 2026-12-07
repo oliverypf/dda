@@ -110,6 +110,10 @@ try {
   await page.displayTask(original);
   assert.equal(page.messages.at(-1).text, 'Final answer');
   assert.equal(page.checkpointState, undefined);
+  assert(source.includes('this.activeTaskRow(') && source.includes('Text(this.currentTitle)'),
+    'Sidebar active task row must bind directly to reactive @State currentTitle instead of value-passed @Builder params');
+  assert(source.includes("task.threadId + '|' + task.title"),
+    'Sidebar ForEach key must include task.title so renamed tasks refresh');
   assert(source.includes('enterKeyType(EnterKeyType.Send)') && source.includes('submitComposer'),
     'Composer TextArea must configure EnterKeyType.Send and onSubmit -> submitComposer');
   let keptEditable = 0;

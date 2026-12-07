@@ -1868,6 +1868,19 @@ export function auditDeckSpec(rawDeck) {
           `Slide ${slide.index} architecture node "${archOverflow.nodeLabel}" in "${archOverflow.layerTitle}" may overflow (est. ${archOverflow.estH.toFixed(2)}in > ${archOverflow.availH.toFixed(2)}in); tighten node details, omit callout, or merge layers.`
         );
       }
+      const archFooterRef = [slide.callout, slide.takeaway].filter(Boolean).join(' ');
+      const layerRefMatch = /\b([LP])([1-7])\b/u.exec(archFooterRef);
+      if (layerRefMatch) {
+        const prefix = layerRefMatch[1];
+        const hasLayerLabels = slide.layers.some((l) => new RegExp(`\\b${prefix}[1-7]\\b`, 'u').test(l.title || ''));
+        if (!hasLayerLabels) {
+          addWarning(
+            slide.index,
+            'ARCH_LAYER_REF_UNLABELED',
+            `Slide ${slide.index} callout/takeaway references "${layerRefMatch[0]}" but architecture layers omit "${prefix}1–${prefix}${slide.layers.length}" labels; add explicit layer prefixes (prefer P1–P${slide.layers.length} to avoid colliding with L1–L4 risk tiers).`
+          );
+        }
+      }
     } else if (slide.layout === 'flowchart') {
       const nodeIds = new Set(slide.nodes.map((n) => n.id));
       for (const edge of slide.edges) {
@@ -1988,6 +2001,10 @@ export function auditDeckSpec(rawDeck) {
       if (estimated > maxH) {
         addWarning(slide.index, 'ESTIMATED_OVERFLOW', `Slide ${slide.index} sources may overflow content area (est. ${estimated.toFixed(1)}in > ${maxH.toFixed(1)}in); tighten notes or split across two sources slides.`);
       }
+      const maxColUnits = Math.max(...columns.map((colLines) => colLines.reduce((acc, l) => acc + visualUnits(l), 0)));
+      if (maxColUnits > 420) {
+        addWarning(slide.index, 'SOURCES_DENSE_WALL', `Slide ${slide.index} sources column is overly dense (${Math.round(maxColUnits)} visual units); shorten URLs/notes to <=1 concise line per source for projection legibility.`);
+      }
     }
   }
 
@@ -2069,14 +2086,38 @@ export function auditDeckSpec(rawDeck) {
     }
   });
 
-  // Executive deck craft checks on full decks (>=10 slides): speaker notes + SP/BP Non-Goals & RACI
+  // Detect cross-slide L1-L5 naming collision between architecture layers and risk/severity tiers
+  const archUsingL = deck.slides.find((s) => {
+    if (s.layout !== 'architecture') return false;
+    const archText = [s.callout, s.takeaway, ...(s.layers || []).map((l) => l.title)].filter(Boolean).join(' ');
+    return /\bL[1-5]\b/u.test(archText);
+  });
+  const riskUsingL = deck.slides.find((s) => {
+    if (s.layout !== 'table' && s.layout !== 'cards') return false;
+    const slideText = [
+      s.title,
+      ...(s.columns || []),
+      ...(s.rows || []).flat(),
+      ...(s.cards || []).map((c) => `${c.title} ${c.body}`)
+    ].filter(Boolean).join(' ');
+    return /(?:风险等级|低危|中危|高危|极高危)/u.test(slideText) && /\bL[1-4]\b/u.test(slideText);
+  });
+  if (archUsingL && riskUsingL) {
+    addWarning(
+      archUsingL.index,
+      'TIER_LABEL_COLLISION',
+      `Slide ${archUsingL.index} architecture uses L1–L5 while Slide ${riskUsingL.index} uses L1–L4 for risk levels; relabel architecture layers as P1–P${archUsingL.layers.length} (or 第1层–第${archUsingL.layers.length}层) to avoid naming collision.`
+    );
+  }
+
+  // Executive deck craft checks on full decks (>=10 slides): speaker notes + SP/BP Non-Goals, RACI & budget breakdown
   if (deck.slides.length >= 10) {
     const deckFrontText = [
       deck.title,
       deck.subtitle,
       ...deck.slides.filter((s) => s.layout === 'cover' || s.layout === 'agenda').map((s) => `${s.title} ${s.subtitle}`)
     ].join(' ');
-    const isSpBpDeck = /(SP\/BP|年度规划|战略规划|安全规划|BP\s*路线|roadmap)/iu.test(deckFrontText);
+    const isSpBpDeck = /(SP\/BP|\bSP\s*20\d{2}\b|SP\s*规划|年度规划|战略规划|安全规划|BP\s*路线|roadmap)/iu.test(deckFrontText);
     const notesCount = deck.slides.filter((s) => typeof s.notes === 'string' && s.notes.trim().length > 0).length;
     if (notesCount === 0 && (isSpBpDeck || deck.themeId === 'huawei-exec')) {
       addWarning(0, 'MISSING_SPEAKER_NOTES', `All ${deck.slides.length} slides omit speaker notes; add concise talk tracks and Q1 calibration disclaimers in slide.notes (patchable via presentation.patch).`);
@@ -2087,6 +2128,7 @@ export function auditDeckSpec(rawDeck) {
         s.left?.heading, s.right?.heading,
         ...(s.left?.bullets || []), ...(s.right?.bullets || []),
         ...(s.bullets || []),
+        ...(s.takeaways || []),
         ...(s.cards || []).map((c) => `${c.title} ${c.body}`),
         ...(s.items || []).map((i) => `${i.title || i.question || ''} ${i.detail || i.answer || ''}`)
       ].filter(Boolean).join(' ')).join(' ');
@@ -2104,6 +2146,21 @@ export function auditDeckSpec(rawDeck) {
           'SP_BP_MISSING_RACI',
           `Slide ${quarterlyTable.index} quarterly BP table lacks an owner/RACI column ("主责 / 协同"); add accountable lead & collaborator teams per workstream.`
         );
+      }
+      const asksForBudget = /(预算\s*[:：]?\s*\d|资源包|\d+(?:\.\d+)?\s*(?:亿|千万|万)\s*(?:预算|投入)|[三四五六]项拆分)/u.test(fullDeckText);
+      if (asksForBudget) {
+        const hasBudgetBreakdown = deck.slides.some((s) => {
+          if (s.layout !== 'chart' && s.layout !== 'table') return false;
+          const headText = [s.title, s.kicker, s.chart?.title, ...(s.columns || [])].filter(Boolean).join(' ');
+          return /(预算|投入|资源|经费|费用|HC)/iu.test(headText) && /(拆|分|结构|明细|投入|预算|资源)/iu.test(headText);
+        });
+        if (!hasBudgetBreakdown) {
+          addWarning(
+            0,
+            'SP_BP_MISSING_BUDGET_BREAKDOWN',
+            'SP/BP deck asks for budget/resource approval without a dedicated budget & HC breakdown chart/table; add a chart or table slide showing itemized budget and team HC allocation matching the BP RACI.'
+          );
+        }
       }
     }
   }

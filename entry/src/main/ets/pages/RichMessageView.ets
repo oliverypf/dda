@@ -8,7 +8,8 @@ export struct RichMessageView {
   @Prop thinkingDurationMs: number = 0;
   @Prop isAssistant: boolean = true;
   @Prop showCopy: boolean = true;
-  @State private thinkingExpanded: boolean = false;
+  @Prop thinkingExpanded: boolean = true;
+  onToggleThinking: () => void = () => {};
   @State private copied: boolean = false;
   private copyResetTimer: number = -1;
 
@@ -138,7 +139,7 @@ export struct RichMessageView {
             Text(this.thinkingExpanded ? '收起' : '展开')
               .fontSize(11)
               .fontColor($r('app.color.wb_accent_text'));
-          }.width('100%').onClick(() => { this.thinkingExpanded = !this.thinkingExpanded; });
+          }.width('100%').onClick(() => { this.onToggleThinking(); });
           if (this.thinkingExpanded) {
             Text(this.resolvedThinking())
               .fontSize(12)

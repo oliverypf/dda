@@ -525,3 +525,68 @@ test('ignores unverified coverage notes and negated artifact clauses while deter
   assert.equal(falseRetryCheck.status, 'FAIL');
   assert.equal(falseRetryCheck.code, 'BUILD_TEST_CONCLUSION_CONFLICT');
 });
+
+test('recognizes node-invoked and wrapped tauri/vite builds and Tauri 2 NSIS bundle output', async () => {
+  const exePath = 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe';
+  const setupPath = 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/dda_0.1.0_x64-setup.exe';
+  const msiPath = 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/dda_0.1.0_x64_en-US.msi';
+  const tauriStdout = [
+    '    Finished `release` profile [optimized] target(s) in 2m 22s',
+    `       Built application at: ${exePath}`,
+    '        Info Target: x64',
+    '        Info Patching binary with bundle type information: nsis',
+    `     Running makensis to produce ${setupPath}`,
+    '    Finished 1 bundle at:',
+    `        ${setupPath}`,
+    '        Info Done'
+  ].join('\n');
+
+  const invocation = processReceipt('shell.execute', {
+    command: 'node',
+    args: ['node_modules/@tauri-apps/cli/tauri.js', 'build', '--target', 'x86_64-pc-windows-msvc', '--bundles', 'nsis'],
+    cwd: 'desktop'
+  }, tauriStdout, { cwd: 'desktop' });
+  assert.equal(invocation?.kind, 'BUILD');
+  const receipt = await recordBuildTestReceipt(invocation, 'build-nsis-1', observe);
+  assert.deepEqual(
+    receipt.artifacts.map(file => [file.path, file.installer]),
+    [[exePath, false], [setupPath, true]]
+  );
+
+  const requested = requestedBuildTestItems('生成windows安装包');
+  assert.deepEqual(requested, { build: true, test: false, artifact: true, installer: true });
+  const report = fixedBuildTestReport([receipt], requested);
+  assert.deepEqual(report.pending, []);
+  assert.deepEqual(report.items.map(item => [item.id, item.status]), [
+    ['build-command-result', 'VERIFIED'],
+    ['test-result', 'NOT_REQUESTED'],
+    ['build-artifact-origin', 'VERIFIED']
+  ]);
+  assert.deepEqual(report.items[2].results.map(file => file.path), [setupPath]);
+
+  const multiBundle = processReceipt('shell.execute', {
+    command: 'npx', args: ['tauri', 'build', '--bundles', 'msi,nsis']
+  }, `    Finished 2 bundles at:\n        ${msiPath}\n        ${setupPath}\n`);
+  const multiReceipt = await recordBuildTestReceipt(multiBundle, 'build-multi-1', observe);
+  assert.deepEqual(
+    multiReceipt.artifacts.map(file => [file.path, file.installer]),
+    [[msiPath, true], [setupPath, true]]
+  );
+
+  const commandCases = [
+    [['node', ['--no-warnings', 'node_modules/@tauri-apps/cli/tauri.js', 'build', '--bundles', 'nsis']], 'BUILD'],
+    [['node', ['node_modules/@tauri-apps/cli/tauri.js', '--version']], undefined],
+    [['node', ['node_modules/vite/bin/vite.js', 'build']], 'BUILD'],
+    [['npx', ['--no-install', 'tauri', 'build', '--bundles', 'nsis']], 'BUILD'],
+    [['bunx', ['tauri', 'build']], 'BUILD'],
+    [['npm', ['run', 'tauri', '--', 'build', '--bundles', 'nsis']], 'BUILD'],
+    [['npm', ['--prefix', 'desktop', 'run', 'tauri', '--', 'build', '--bundles', 'nsis']], 'BUILD'],
+    [['npm', ['exec', 'tauri', '--', 'build']], 'BUILD'],
+    [['pnpm', ['tauri', 'build']], 'BUILD'],
+    [['npm', ['run', 'tauri', '--', '--version']], undefined]
+  ];
+  for (const [[command, args], expected] of commandCases) {
+    const actual = processReceipt('shell.execute', { command, args }, '');
+    assert.equal(actual?.kind, expected, `${command} ${args.join(' ')}`);
+  }
+});

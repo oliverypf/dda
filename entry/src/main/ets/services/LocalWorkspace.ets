@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
+import { fileIo as fs, fileShare, fileUri, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { WorkspaceEntry } from '../models/CodexTypes';
@@ -7,8 +7,8 @@ import { publishText, readBoundedFile, writeUtf8 } from './LocalFileIO';
 
 const MAX_FILE_BYTES: number = 256 * 1024;
 const MAX_WALK_DEPTH: number = 16;
-const MAX_WALK_DIRS: number = 256;
-const MAX_SEARCH_FILES: number = 200;
+const MAX_WALK_DIRS: number = 1024;
+const MAX_SEARCH_FILES: number = 400;
 const MAX_SEARCH_LINE_CHARS: number = 240;
 
 export interface WorkspaceSearchMatch {
@@ -44,6 +44,64 @@ export interface FolderImportResult {
 
 const IGNORED_IMPORT_DIRS: string[] = ['.git', 'node_modules', 'oh_modules', '.hvigor', '.idea', 'build', 'dist'];
 
+function supportsFolderAuthorization(): boolean {
+  try {
+    return canIUse('SystemCapability.FileManagement.AppFileService.FolderAuthorization');
+  } catch (_) {
+    return false;
+  }
+}
+
+async function persistFolderPermission(uri: string): Promise<void> {
+  if (!uri || !supportsFolderAuthorization()) {
+    return;
+  }
+  const rwPolicy: fileShare.PolicyInfo = {
+    uri: uri,
+    operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
+  };
+  try {
+    await fileShare.persistPermission([rwPolicy]);
+    return;
+  } catch (_) {
+    // Fall back to read-only persistence if write mode is not granted by the picker.
+  }
+  const roPolicy: fileShare.PolicyInfo = {
+    uri: uri,
+    operationMode: fileShare.OperationMode.READ_MODE
+  };
+  try {
+    await fileShare.persistPermission([roPolicy]);
+  } catch (_) {
+    // Best-effort persistence; temporary grant still works in the current session.
+  }
+}
+
+async function activateFolderPermission(uri: string): Promise<void> {
+  if (!uri || !supportsFolderAuthorization()) {
+    return;
+  }
+  const rwPolicy: fileShare.PolicyInfo = {
+    uri: uri,
+    operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
+  };
+  try {
+    await fileShare.activatePermission([rwPolicy]);
+    return;
+  } catch (_) {
+    // Fall back to read-only activation.
+  }
+  const roPolicy: fileShare.PolicyInfo = {
+    uri: uri,
+    operationMode: fileShare.OperationMode.READ_MODE
+  };
+  try {
+    await fileShare.activatePermission([roPolicy]);
+  } catch (_) {
+    // Best-effort activation; caller will verify direct directory readability.
+  }
+}
+
 export async function pickLocalFolder(context: common.UIAbilityContext): Promise<SelectedFolder | undefined> {
   if (!canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')) {
     throw new Error('当前设备不支持选择系统文件夹，请直接输入项目名称创建后导入文件');
@@ -55,6 +113,7 @@ export async function pickLocalFolder(context: common.UIAbilityContext): Promise
   const uris = await view.select(options);
   if (!uris.length) { return undefined; }
   const uri = uris[0];
+  await persistFolderPermission(uri);
   const parsed = new fileUri.FileUri(uri);
   const path = parsed.path || uri;
   const rawName = parsed.name || path.substring(path.lastIndexOf('/') + 1);
@@ -118,21 +177,60 @@ async function ensureDirectory(path: string, create: boolean): Promise<void> {
 export class LocalWorkspace {
   private readonly context: common.UIAbilityContext;
   readonly projectId: string;
-  private readonly root: string;
+  readonly sourcePath: string;
+  readonly sourceUri: string;
+  private readonly sandboxRoot: string;
+  private root: string;
+  private externalRootActive: boolean = false;
   // All project writes pass through this queue, including writes from another
   // view of the same project. Model text is compared again while holding it.
   private static writes: Promise<void> = Promise.resolve();
 
-  constructor(context: common.UIAbilityContext, projectId: string = 'default') {
+  constructor(context: common.UIAbilityContext, projectId: string = 'default', sourcePath: string = '', sourceUri: string = '') {
     if (projectId !== 'default' && !/^p-\d+$/.test(projectId)) { throw new Error('无效的项目标识'); }
     this.context = context;
     this.projectId = projectId;
-    this.root = context.filesDir + (projectId === 'default' ? '/workspace' : '/projects/' + projectId);
+    this.sourcePath = sourcePath.trim().replace(/\/+$/, '');
+    this.sourceUri = sourceUri.trim();
+    this.sandboxRoot = context.filesDir + (projectId === 'default' ? '/workspace' : '/projects/' + projectId);
+    this.root = this.sandboxRoot;
+  }
+
+  isExternalRoot(): boolean {
+    return this.externalRootActive;
+  }
+
+  activeRoot(): string {
+    return this.root;
   }
 
   async initialize(): Promise<void> {
     if (this.projectId !== 'default') { await ensureDirectory(this.context.filesDir + '/projects', true); }
-    await ensureDirectory(this.root, true);
+    await ensureDirectory(this.sandboxRoot, true);
+    this.root = this.sandboxRoot;
+    this.externalRootActive = false;
+    if (this.sourcePath) {
+      let uri = this.sourceUri;
+      if (!uri) {
+        try {
+          uri = fileUri.getUriFromPath(this.sourcePath);
+        } catch (_) {
+          uri = '';
+        }
+      }
+      if (uri) { await activateFolderPermission(uri); }
+      try {
+        const stat = await fs.lstat(this.sourcePath);
+        if (stat.isDirectory() && !stat.isSymbolicLink()) {
+          await fs.listFile(this.sourcePath);
+          this.root = this.sourcePath;
+          this.externalRootActive = true;
+        }
+      } catch (_) {
+        this.root = this.sandboxRoot;
+        this.externalRootActive = false;
+      }
+    }
   }
 
   // Journal files are siblings of the project roots, outside every virtual
@@ -171,6 +269,18 @@ export class LocalWorkspace {
     await syncDirectory(this.context.filesDir);
   }
 
+  private async syncWorkspaceDirectory(path: string): Promise<void> {
+    if (!this.externalRootActive) {
+      await syncDirectory(path);
+      return;
+    }
+    try {
+      await syncDirectory(path);
+    } catch (_) {
+      // External user-storage filesystems may reject directory fsync.
+    }
+  }
+
   private async directory(parts: string[], create: boolean = false): Promise<string> {
     let path = this.root;
     await ensureDirectory(path, false);
@@ -187,12 +297,16 @@ export class LocalWorkspace {
     const names = await fs.listFile(directory);
     for (const name of names) {
       if (name.startsWith('.pending-')) { continue; }
-      const stat = await fs.lstat(directory + '/' + name);
-      if (stat.isFile() || stat.isDirectory()) {
-        result.push({
-          path: (path === '/' ? '/' : path + '/') + name, fileName: name,
-          isDirectory: stat.isDirectory(), isFile: stat.isFile()
-        });
+      try {
+        const stat = await fs.lstat(directory + '/' + name);
+        if (stat.isFile() || stat.isDirectory()) {
+          result.push({
+            path: (path === '/' ? '/' : path + '/') + name, fileName: name,
+            isDirectory: stat.isDirectory(), isFile: stat.isFile()
+          });
+        }
+      } catch (_) {
+        continue;
       }
     }
     return result.sort((a: WorkspaceEntry, b: WorkspaceEntry) =>
@@ -233,7 +347,7 @@ export class LocalWorkspace {
       const target = await this.filePath(path, true);
       const directory = target.slice(0, target.lastIndexOf('/'));
       await publishText(directory, target, content, false);
-      await syncDirectory(directory);
+      await this.syncWorkspaceDirectory(directory);
     });
   }
 
@@ -244,7 +358,7 @@ export class LocalWorkspace {
       const target = await this.filePath(path);
       const directory = target.slice(0, target.lastIndexOf('/'));
       await publishText(directory, target, replacement, true);
-      await syncDirectory(directory);
+      await this.syncWorkspaceDirectory(directory);
     });
   }
 
@@ -254,7 +368,7 @@ export class LocalWorkspace {
       const stat = await fs.lstat(target);
       if (!stat.isFile() || stat.isSymbolicLink()) { throw new Error('只能删除项目内的普通文件'); }
       await fs.unlink(target);
-      await syncDirectory(target.slice(0, target.lastIndexOf('/')));
+      await this.syncWorkspaceDirectory(target.slice(0, target.lastIndexOf('/')));
     });
   }
 
@@ -266,9 +380,9 @@ export class LocalWorkspace {
       if (!stat.isFile() || stat.isSymbolicLink()) { throw new Error('只能重命名项目内的普通文件'); }
       const destination = await this.filePath(toPath, true);
       await fs.moveFile(source, destination, 1);
-      await syncDirectory(source.slice(0, source.lastIndexOf('/')));
+      await this.syncWorkspaceDirectory(source.slice(0, source.lastIndexOf('/')));
       const destDir = destination.slice(0, destination.lastIndexOf('/'));
-      if (destDir !== source.slice(0, source.lastIndexOf('/'))) { await syncDirectory(destDir); }
+      if (destDir !== source.slice(0, source.lastIndexOf('/'))) { await this.syncWorkspaceDirectory(destDir); }
     });
   }
 
@@ -309,7 +423,9 @@ export class LocalWorkspace {
       const entries = await this.list(current);
       for (const entry of entries) {
         if (entry.isDirectory) {
-          if (depth < MAX_WALK_DEPTH) { queue.push([entry.path, depth + 1]); }
+          if (depth < MAX_WALK_DEPTH && !IGNORED_IMPORT_DIRS.includes(entry.fileName)) {
+            queue.push([entry.path, depth + 1]);
+          }
         } else if (entry.isFile) {
           if (!needle || entry.path.toLowerCase().includes(needle)) {
             results.push(entry.path);
@@ -401,7 +517,7 @@ export class LocalWorkspace {
     return count;
   }
 
-  async importFolder(folderPath: string, maxFiles: number = 128): Promise<FolderImportResult> {
+  async importFolder(folderPath: string, maxFiles: number = 2000): Promise<FolderImportResult> {
     const cleanRoot = folderPath.replace(/\/+$/, '');
     if (!cleanRoot) { throw new Error('无效的文件夹路径'); }
     let imported = 0;

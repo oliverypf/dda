@@ -31,14 +31,27 @@ const packageManagerValueFlags = new Set([
   '--reporter', '--config', '-c', '--env-file', '--tag'
 ]);
 const packageManagerDirFlags = new Set(['--prefix', '-C', '--dir', '--cwd']);
+const nodeValueFlags = new Set([
+  '-r', '--require', '--import', '--loader', '--experimental-loader',
+  '--conditions', '-C', '--env-file', '--env-file-if-exists',
+  '--diagnostic-dir', '--heapsnapshot-signal', '--redirect-warnings',
+  '--title', '--icu-data-dir', '--openssl-config', '--input-type',
+  '--max-old-space-size', '--v8-pool-size', '--test-name-pattern', '--test-reporter'
+]);
+const wrapperValueFlags = new Set(['-p', '--package', '-c', '--call', '--prefix', '-C', '--dir', '--cwd']);
+const jsBuildTools = /^(?:tauri|vite)$/iu;
 
 function packageManagerCommand(executable, args) {
-  if (!packageManagers.test(executable)) return { args, dir: undefined };
+  if (!packageManagers.test(executable)) return { args, dir: undefined, afterSeparator: [] };
   const positionals = [];
   let dir;
+  let afterSeparator = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === '--') break;
+    if (arg === '--') {
+      afterSeparator = args.slice(i + 1);
+      break;
+    }
     const isLeadingFlag = positionals.length === 0 && arg.startsWith('-');
     const isRunOption = positionals.length === 1 && ['run', 'run-script', 'exec'].includes(positionals[0]) && arg.startsWith('-');
     if (isLeadingFlag || isRunOption) {
@@ -62,29 +75,72 @@ function packageManagerCommand(executable, args) {
     if (positionals.length >= 4) break;
   }
   if (executable === 'yarn' && positionals[0] === 'workspace' && positionals.length >= 3) {
-    return { args: positionals.slice(2), dir };
+    return { args: positionals.slice(2), dir, afterSeparator };
   }
-  return { args: positionals, dir };
+  return { args: positionals, dir, afterSeparator };
+}
+
+function wrapperCommand(args) {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') return [args[i + 1], args[i + 2]];
+    if (arg.startsWith('-')) {
+      const eq = arg.indexOf('=');
+      const flag = eq >= 0 ? arg.slice(0, eq) : arg;
+      if (eq < 0 && wrapperValueFlags.has(flag) && i + 1 < args.length) i++;
+      continue;
+    }
+    return [arg, args[i + 1]];
+  }
+  return [];
+}
+
+function nodeScriptCommand(args) {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') return [args[i + 1], args[i + 2]];
+    if (arg.startsWith('-')) {
+      if (/^(?:-e|-p|--eval|--print)$/u.test(arg)) return [];
+      const eq = arg.indexOf('=');
+      const flag = eq >= 0 ? arg.slice(0, eq) : arg;
+      if (eq < 0 && nodeValueFlags.has(flag) && i + 1 < args.length) i++;
+      continue;
+    }
+    return [arg, args[i + 1]];
+  }
+  return [];
 }
 
 function operationKind(tool, executable, args) {
   const pm = packageManagerCommand(executable, args);
-  const [subcommand, script] = pm.args;
+  const [subcommand, script, scriptArg] = pm.args;
   if (packageManagers.test(executable)) {
-    const entry = ['run', 'run-script'].includes(subcommand) ? script : subcommand;
+    const isRunOrExec = ['run', 'run-script', 'exec'].includes(subcommand);
+    const entry = isRunOrExec ? script : subcommand;
+    const entryArg = (isRunOrExec ? scriptArg : script) ?? pm.afterSeparator[0];
     if (testScripts.test(entry ?? '')) return 'TEST';
     if (buildScripts.test(entry ?? '')) return 'BUILD';
+    if (jsBuildTools.test(executableName(entry ?? '')) && entryArg === 'build') return 'BUILD';
   }
-  const wrapperTarget = ['npx', 'bunx'].includes(executable) ? subcommand
-    : ['npm', 'pnpm', 'yarn', 'bun', 'uv'].includes(executable) && ['exec', 'run'].includes(subcommand) ? script : '';
-  if (testRunners.test(executable) || testRunners.test(wrapperTarget ?? '') || executable === 'node' && args.includes('--test')
+  const [wrappedTarget, wrappedSubcommand] = ['npx', 'bunx'].includes(executable)
+    ? wrapperCommand(args)
+    : ['npm', 'pnpm', 'yarn', 'bun', 'uv'].includes(executable) && ['exec', 'run'].includes(subcommand)
+      ? [script, scriptArg ?? pm.afterSeparator[0]]
+      : [];
+  const wrapperTarget = wrappedTarget ?? '';
+  if (testRunners.test(executable) || testRunners.test(wrapperTarget) || executable === 'node' && args.includes('--test')
     || ['cargo', 'go', 'dotnet'].includes(executable) && subcommand === 'test'
     || /^python(?:[\d.]+)?$/u.test(executable) && subcommand === '-m' && ['pytest', 'unittest'].includes(script)) return 'TEST';
+  const [nodeScript, nodeSubcommand] = executable === 'node' ? nodeScriptCommand(args) : [];
   if (['cargo', 'go', 'dotnet', 'tauri', 'vite'].includes(executable) && subcommand === 'build'
+    || jsBuildTools.test(executableName(wrapperTarget)) && wrappedSubcommand === 'build'
     || executable === 'devecocli' && subcommand === 'build' && String(args[1] ?? '').toLowerCase() !== 'clean'
     || executable === 'hvigorw' && args.some((arg) => /^assemble(?:hap|app|hsp|har)$/iu.test(arg))
     || executable === 'cmake' && subcommand === '--build'
-    || executable === 'node' && /(?:^|[/\\])build(?:[-.][^/\\]+)?\.[cm]?js$/iu.test(subcommand ?? '')) return 'BUILD';
+    || executable === 'node' && (
+      /(?:^|[/\\])build(?:[-.][^/\\]+)?\.[cm]?js$/iu.test(nodeScript ?? '')
+      || /(?:^|[/\\])(?:tauri|vite)\.[cm]?js$/iu.test(nodeScript ?? '') && nodeSubcommand === 'build'
+    )) return 'BUILD';
   return tool === 'test.execute' ? 'TEST' : undefined;
 }
 
@@ -203,25 +259,47 @@ export function extractTestFailures(text, maxItems = 12) {
 
 function reportedArtifacts(text) {
   const paths = new Map();
+  let inBundleList = false;
   for (const line of text.split(/\r?\n/u)) {
     if (paths.size >= 12) break;
     if (line.startsWith('DDA_BUILD_ARTIFACT {') && line.length <= 2048) {
+      inBundleList = false;
       let record;
       try { record = JSON.parse(line.slice('DDA_BUILD_ARTIFACT '.length)); } catch { continue; }
       const { path, disposition, sha256, installer } = record ?? {};
       if (record?.version === 1 && typeof path === 'string' && path.length <= 512 && !/[\u0000-\u001f\u007f]/u.test(path)
         && artifactFile.test(path) && ['GENERATED', 'REUSED'].includes(disposition) && /^sha256:[a-f0-9]{64}$/u.test(sha256 ?? '')) {
-        paths.set(path, { path, disposition, sha256, installer: installer === true || /\.msi$/iu.test(path) || paths.get(path)?.installer === true });
+        paths.set(path, {
+          path, disposition, sha256,
+          installer: installer === true || /\.msi$/iu.test(path) || /(?:setup|installer)\.exe$/iu.test(path) || paths.get(path)?.installer === true
+        });
       }
+      continue;
+    }
+    if (/^\s*Finished\s+\d+\s+bundles?\s+at:\s*$/iu.test(line)) {
+      inBundleList = true;
       continue;
     }
     const marker = /^\s*(?:DDA_BUILD_ARTIFACT\s+|artifact=|(?:staged runnable desktop|built application at):\s*)(.+?)\s*$/iu.exec(line);
     const bundle = /^\s*Bundling\s+.+?\s+\((.+)\)\s*$/iu.exec(line);
-    const path = (marker?.[1] ?? bundle?.[1])?.trim().replace(/^["']|["']$/gu, '');
+    const makensis = /^\s*Running\s+makensis\s+to\s+produce\s+(.+?)\s*$/iu.exec(line);
+    let finishedBundlePath;
+    if (inBundleList) {
+      const trimmed = line.trim().replace(/^["']|["']$/gu, '');
+      if (trimmed && artifactFile.test(trimmed) && !/^(?:Info|Warn|Warning|Error|Running|Compiling|Finished)\b/u.test(trimmed)) {
+        finishedBundlePath = trimmed;
+      } else {
+        inBundleList = false;
+      }
+    }
+    const path = (marker?.[1] ?? bundle?.[1] ?? makensis?.[1] ?? finishedBundlePath)?.trim().replace(/^["']|["']$/gu, '');
     if (path && path.length <= 512 && !/[\u0000-\u001f\u007f]/u.test(path) && artifactFile.test(path)) {
       const previous = paths.get(path);
-      paths.set(path, { path, ...previous,
-        installer: previous?.installer === true || Boolean(bundle) || /\.msi$/iu.test(path) || /(?:setup|installer)\.exe$/iu.test(path) });
+      const isBundle = Boolean(bundle || makensis || finishedBundlePath);
+      paths.set(path, {
+        path, ...previous,
+        installer: previous?.installer === true || isBundle || /\.msi$/iu.test(path) || /(?:setup|installer)\.exe$/iu.test(path)
+      });
     }
   }
   return [...paths.values()];

@@ -95,6 +95,7 @@ import { AccessModeSheet, BudgetDialogSheet, NewProjectSheet, ProjectPickerSheet
 interface TimelineEntry {
   id: string;
   isGroup: boolean;
+  groupKey?: string;
   message?: ChatMessage;
   groupItems?: ChatMessage[];
   groupSummary?: string;
@@ -164,6 +165,10 @@ struct Index {
   private toolStartMs: number = 0;
   private toolStartMap: Map<string, number> = new Map();
   private roundUsageReported: boolean = false;
+  private transcriptScroller: Scroller = new Scroller();
+  private transcriptAutoScroll: boolean = true;
+  private scrollBottomTimer: number = -1;
+  private isProgrammaticScroll: boolean = false;
   private currentTaskCreatedAtMs: number = Date.now();
   private capabilities: PlatformCapabilitySnapshot = buildHarmonyCapabilitySnapshot('2in1', 24);
 
@@ -182,7 +187,9 @@ struct Index {
   @State newProjectBusy: boolean = false;
   @State newProjectError: string = '';
   @State newProjectFolderPath: string = '';
+  @State newProjectFolderUri: string = '';
   @State newProjectFolderName: string = '';
+  @State workspaceExternalActive: boolean = false;
   @State budgetSheetOpen: boolean = false;
   @State taskFilter: string = '';
   @State focusedRunId: string = '';
@@ -285,7 +292,8 @@ struct Index {
     inputTokens: 0, outputTokens: 0, cachedTokens: 0
   };
   @State activeStatsTab: string = ''; // '' | 'session' | 'tokens' | 'context'
-  @State expandedToolGroups: string[] = [];
+  @State collapsedToolGroups: string[] = [];
+  @State collapsedThinkingIds: string[] = [];
   @State inputNotice: string = '';
   @State settingsNotice: string = '';
   @State settingsNoticeError: boolean = false;
@@ -317,6 +325,10 @@ struct Index {
 
   aboutToDisappear(): void {
     this.sendSequence++;
+    if (this.scrollBottomTimer >= 0) {
+      clearTimeout(this.scrollBottomTimer);
+      this.scrollBottomTimer = -1;
+    }
     this.localTransport?.cancelTurn();
     this.pageActive = false;
     this.persistNow().catch((error: Error) => { this.statusText = error.message; });
@@ -348,10 +360,12 @@ struct Index {
   private async openLocalProject(id: string): Promise<void> {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const workspaceId = id === '__projectless__' ? 'default' : id;
-    const workspace = new LocalWorkspace(context, workspaceId);
+    const project = this.projects.find((item: StoredProject) => item.id === id);
+    const workspace = new LocalWorkspace(context, workspaceId, project?.sourcePath ?? '', project?.sourceUri ?? '');
     await workspace.initialize();
     const transport = new LocalModelTransport(workspace);
     this.workspace = workspace;
+    this.workspaceExternalActive = workspace.isExternalRoot();
     this.commandInput = 'ls /';
     this.commandResult = undefined;
     this.commandRunning = false;
@@ -361,7 +375,8 @@ struct Index {
     await this.attach(transport);
     this.projectId = id;
     if (id !== '__projectless__') { this.lastProjectId = id; }
-    this.fileNotice = '';
+    this.fileNotice = project?.sourcePath && !workspace.isExternalRoot() ?
+      '当前未获得原目录直接访问权限，正在显示本地副本；点击「重新授权目录」可直连真实工作区。' : '';
     this.selectedFilePath = '';
     this.selectedFileContent = '';
     this.selectedFileDigest = '';
@@ -475,11 +490,14 @@ struct Index {
       latestInputTokens: task.metrics.latestInputTokens
     } : { calls: 0, steps: 0, modelDurationMs: 0, toolDurationMs: 0, ttftMs: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
     this.messages = task.messages.slice();
+    this.collapsedToolGroups = [];
+    this.collapsedThinkingIds = [];
     this.composer = task.draft;
     this.draftImages = (task.draftImages ?? []).slice();
     this.inputNotice = '';
     this.routeFailureText = '';
     this.activeRunId = task.runId ?? '';
+    this.scheduleScrollToBottom(true);
     await this.refreshCheckpoint(task.incomplete === true);
   }
 
@@ -798,6 +816,7 @@ struct Index {
       onPickFolder: () => { this.pickFolderForNewProject(); },
       onClearFolder: () => {
         this.newProjectFolderPath = '';
+        this.newProjectFolderUri = '';
         this.newProjectFolderName = '';
         this.newProjectError = '';
       },
@@ -1171,7 +1190,7 @@ struct Index {
     this.renamingProjectId = '';
     if (!name || !id) { return; }
     this.projects = this.projects.map((p: StoredProject): StoredProject =>
-      p.id === id ? { id: p.id, name: name, sourcePath: p.sourcePath } : p);
+      p.id === id ? { id: p.id, name: name, sourcePath: p.sourcePath, sourceUri: p.sourceUri } : p);
     if (this.projectId === id) { this.workspaceRoot = name; }
     this.queueSave();
   }
@@ -1289,8 +1308,7 @@ struct Index {
                         .backgroundColor(proj.id === this.projectId ? $r('app.color.wb_selected') : Color.Transparent);
                     }
                     if (proj.id === this.projectId && (this.messages.length || this.composer.length || this.draftImages.length)) {
-                      this.taskRow(this.currentTitle, true, this.hasApproval ? '需授权' : this.isBusy ? '执行中' : '',
-                        () => this.openPanel('任务对话'));
+                      this.activeTaskRow(true);
                     }
                     ForEach(this.sortedProjectTasks(proj.id), (task: StoredTask) => {
                       Row({ space: 2 }) {
@@ -1304,7 +1322,7 @@ struct Index {
                             .onClick(() => this.archiveTask(task));
                         }
                       }.width('100%');
-                    }, (task: StoredTask) => task.threadId);
+                    }, (task: StoredTask) => task.threadId + '|' + task.title + '|' + this.attentionBadgeText(task));
                   }.width('100%');
                 }, (proj: StoredProject) => proj.id + '-' + proj.name);
 
@@ -1314,11 +1332,11 @@ struct Index {
                   Text('未绑定项目').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted'))
                     .padding({ left: 8, top: 6 });
                   if (this.projectId === '__projectless__' && (this.messages.length || this.composer.length)) {
-                    this.taskRow(this.currentTitle, true, this.isBusy ? '执行中' : '', () => this.openPanel('任务对话'));
+                    this.activeTaskRow(false);
                   }
                   ForEach(this.sortedProjectTasks('__projectless__'), (task: StoredTask) => {
                     this.taskRow(task.title, false, this.attentionBadgeText(task), () => this.restoreTask(task));
-                  }, (task: StoredTask) => 'unbound-' + task.threadId);
+                  }, (task: StoredTask) => 'unbound-' + task.threadId + '|' + task.title + '|' + this.attentionBadgeText(task));
                 }.width('100%');
               }
 
@@ -1365,6 +1383,24 @@ struct Index {
       .padding({ left: this.availableWidth <= 760 ? 8 : 10, right: this.availableWidth <= 760 ? 8 : 10,
         top: this.availableWidth <= 760 ? 12 : 14, bottom: 10 })
       .backgroundColor($r('app.color.wb_surface')).border({ width: { right: 1 }, color: $r('app.color.wb_border') });
+  }
+
+  @Builder
+  private activeTaskRow(showApproval: boolean) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 4 }) {
+        Text(this.currentTitle).layoutWeight(1).fontSize(12).fontColor($r('app.color.wb_text')).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis });
+        if ((showApproval && this.hasApproval) || this.isBusy) {
+          Text(showApproval && this.hasApproval ? '需授权' : '执行中')
+            .fontSize(9).padding({ left: 4, right: 4, top: 1, bottom: 1 }).borderRadius(4)
+            .fontColor(showApproval && this.hasApproval ? $r('app.color.wb_amber') : $r('app.color.wb_accent_text'))
+            .backgroundColor(showApproval && this.hasApproval ? $r('app.color.wb_warning_bg') : $r('app.color.wb_selected'));
+        }
+      }.width('100%');
+    }.width('100%').height(33).padding({ left: 22, right: 6 }).borderRadius(6)
+      .backgroundColor($r('app.color.wb_hover'))
+      .enabled(true).onClick(() => this.openPanel('任务对话'));
   }
 
   @Builder
@@ -1690,7 +1726,15 @@ struct Index {
       })
       .onChange((value: string) => { this.taskFilter = value; this.historyPage = 0; });
     if ((this.messages.length || this.composer.length || this.draftImages.length) && this.matchesTask(this.currentTitle)) {
-      this.actionRow(this.currentTitle, '当前会话 · ' + this.messages.length + ' 条消息', () => this.openPanel('任务对话'));
+      Button({ type: ButtonType.Normal }) {
+        Column({ space: 2 }) {
+          Text(this.currentTitle).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+          Text('当前会话 · ' + this.messages.length + ' 条消息').fontSize(11).fontColor($r('app.color.wb_muted'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+        }.width('100%').alignItems(HorizontalAlign.Start);
+      }.width('100%').padding(10).borderRadius(6).backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border') }).onClick(() => this.openPanel('任务对话'));
     }
     ForEach(
       this.filteredTasksForHistory().slice(this.historyPage * 20, (this.historyPage + 1) * 20),
@@ -1715,7 +1759,7 @@ struct Index {
             this.smallAction('归档', () => { this.archiveTask(task); }, !this.isBusy);
           }
         }.width('100%').alignItems(VerticalAlign.Center);
-      }, (task: StoredTask) => task.threadId);
+      }, (task: StoredTask) => task.threadId + '|' + task.title + '|' + task.messages.length);
     if (this.filteredTasksForHistory().length > 20) {
       Row({ space: 8 }) {
         this.smallAction('上一页', () => { if (this.historyPage > 0) { this.historyPage--; } }, this.historyPage > 0);
@@ -2182,6 +2226,7 @@ struct Index {
     if (this.mode !== 'local' || this.switching || this.isBusy || !this.hydrated) { return; }
     this.newProjectError = '';
     this.newProjectFolderPath = '';
+    this.newProjectFolderUri = '';
     this.newProjectFolderName = '';
     this.newProjectBusy = false;
     this.newProjectOpen = true;
@@ -2195,9 +2240,39 @@ struct Index {
       const folder = await pickLocalFolder(context);
       if (!folder || !this.pageActive) { return; }
       this.newProjectFolderPath = folder.path;
+      this.newProjectFolderUri = folder.uri;
       this.newProjectFolderName = folder.name;
     } catch (error) {
       this.newProjectError = (error as Error).message || '无法选择文件夹';
+    }
+  }
+
+  private currentProjectSourcePath(): string {
+    const proj = this.projects.find((item: StoredProject) => item.id === this.projectId);
+    return proj?.sourcePath ?? '';
+  }
+
+  private async reauthorizeProjectFolder(): Promise<void> {
+    if (this.mode !== 'local' || this.switching || this.isBusy || !this.hydrated) { return; }
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const folder = await pickLocalFolder(context);
+      if (!folder || !this.pageActive) { return; }
+      this.projects = this.projects.map((p: StoredProject): StoredProject =>
+        p.id === this.projectId ? { id: p.id, name: p.name, sourcePath: folder.path, sourceUri: folder.uri } : p);
+      await this.openLocalProject(this.projectId);
+      if (this.workspace && !this.workspace.isExternalRoot()) {
+        const result = await this.workspace.importFolder(folder.path);
+        await this.loadWorkspace('/');
+        this.fileNotice = result.imported > 0 ?
+          '已同步 ' + result.imported + ' 个文本文件' + (result.skipped > 0 ? '（跳过 ' + result.skipped + ' 个非文本或超大项）' : '') :
+          '所选目录中未找到可导入的文本文件';
+      } else {
+        this.fileNotice = '已直连本机目录：' + folder.path;
+      }
+      await this.persistNow();
+    } catch (error) {
+      this.fileNotice = '重新授权目录失败：' + (error as Error).message;
     }
   }
 
@@ -2209,26 +2284,33 @@ struct Index {
       return;
     }
     const folderPath = this.newProjectFolderPath;
+    const folderUri = this.newProjectFolderUri;
     this.newProjectBusy = true;
     this.newProjectError = '';
     try {
       const project: StoredProject = folderPath ?
-        { id: 'p-' + Date.now(), name: name, sourcePath: folderPath } :
+        { id: 'p-' + Date.now(), name: name, sourcePath: folderPath, sourceUri: folderUri || undefined } :
         { id: 'p-' + Date.now(), name: name };
       this.projects = this.projects.concat([project]);
       this.projectNameDraft = '';
       await this.switchProject(project.id);
       if (folderPath && this.workspace && this.projectId === project.id) {
-        const result = await this.workspace.importFolder(folderPath);
-        await this.loadWorkspace('/');
-        this.fileNotice = result.imported > 0 ?
-          '已导入 ' + result.imported + ' 个文本文件' + (result.skipped > 0 ? '（跳过 ' + result.skipped + ' 个非文本或超大项）' : '') :
-          '已创建项目（所选目录中未找到可导入的文本文件）';
+        if (this.workspace.isExternalRoot()) {
+          await this.loadWorkspace('/');
+          this.fileNotice = '已直连本机目录：' + folderPath;
+        } else {
+          const result = await this.workspace.importFolder(folderPath);
+          await this.loadWorkspace('/');
+          this.fileNotice = result.imported > 0 ?
+            '已导入 ' + result.imported + ' 个文本文件' + (result.skipped > 0 ? '（跳过 ' + result.skipped + ' 个非文本或超大项）' : '') :
+            '已创建项目（所选目录中未找到可导入的文本文件）';
+        }
         this.statusText = '已新建项目「' + name + '」';
       } else {
         this.statusText = '已新建项目「' + name + '」';
       }
       this.newProjectFolderPath = '';
+      this.newProjectFolderUri = '';
       this.newProjectFolderName = '';
       this.newProjectOpen = false;
       await this.persistNow();
@@ -2528,6 +2610,13 @@ struct Index {
         }.width('100%').alignItems(HorizontalAlign.Start);
       }
       if (this.fileNotice) { this.pageNotice(this.fileNotice); }
+      if (this.mode === 'local' && this.currentProjectSourcePath() && !this.workspaceExternalActive) {
+        Row({ space: 8 }) {
+          Text('原目录：' + this.currentProjectSourcePath()).fontSize(11).fontColor($r('app.color.wb_muted'))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1);
+          this.smallAction('重新授权目录', () => { this.reauthorizeProjectFolder(); }, !this.isBusy && !this.switching);
+        }.width('100%').alignItems(VerticalAlign.Center);
+      }
       Text('工作区').fontSize(10).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted'));
       Row({ space: 8 }) {
         Column({ space: 4 }) {
@@ -2680,14 +2769,18 @@ struct Index {
         if (j - i >= 2) {
           const slice = visible.slice(i, j);
           const counts: Record<string, number> = {};
+          let totalChars = 0;
           for (const item of slice) {
             const label = item.toolName ? toolActionLabel(item.toolName) : (item.title ?? '工具调用');
             counts[label] = (counts[label] ?? 0) + 1;
+            totalChars += item.text.length;
           }
           const parts = Object.keys(counts).map((k: string): string => k + ' ×' + counts[k]);
+          const stableGroupKey = 'grp-' + slice[0].id;
           entries.push({
-            id: 'grp-' + slice[0].id + '-' + slice.length,
+            id: stableGroupKey + '-' + slice.length + '-' + totalChars,
             isGroup: true,
+            groupKey: stableGroupKey,
             groupItems: slice,
             groupSummary: '已完成 ' + slice.length + ' 项操作 · ' + parts.join('、')
           });
@@ -2701,17 +2794,50 @@ struct Index {
     return entries;
   }
 
-  private toggleToolGroup(groupId: string): void {
-    if (this.expandedToolGroups.includes(groupId)) {
-      this.expandedToolGroups = this.expandedToolGroups.filter((id: string) => id !== groupId);
+  private toggleToolGroup(groupKey: string): void {
+    if (this.collapsedToolGroups.includes(groupKey)) {
+      this.collapsedToolGroups = this.collapsedToolGroups.filter((id: string) => id !== groupKey);
     } else {
-      this.expandedToolGroups = this.expandedToolGroups.concat([groupId]);
+      this.collapsedToolGroups = this.collapsedToolGroups.concat([groupKey]);
     }
+  }
+
+  private toggleThinking(messageId: string): void {
+    if (this.collapsedThinkingIds.includes(messageId)) {
+      this.collapsedThinkingIds = this.collapsedThinkingIds.filter((id: string) => id !== messageId);
+    } else {
+      this.collapsedThinkingIds = this.collapsedThinkingIds.concat([messageId]);
+    }
+  }
+
+  private scheduleScrollToBottom(force: boolean = false): void {
+    if (force) {
+      this.transcriptAutoScroll = true;
+    }
+    if (!this.transcriptAutoScroll) {
+      return;
+    }
+    if (this.scrollBottomTimer >= 0) {
+      clearTimeout(this.scrollBottomTimer);
+    }
+    this.scrollBottomTimer = setTimeout(() => {
+      this.scrollBottomTimer = -1;
+      if (!this.pageActive || !this.transcriptAutoScroll) {
+        return;
+      }
+      this.isProgrammaticScroll = true;
+      try {
+        this.transcriptScroller.scrollEdge(Edge.Bottom);
+      } catch (_) {}
+      setTimeout(() => {
+        this.isProgrammaticScroll = false;
+      }, 120);
+    }, 16);
   }
 
   @Builder
   private buildTranscript() {
-    Scroll() {
+    Scroll(this.transcriptScroller) {
       Column({ space: 12 }) {
         if (this.mode === 'local' && !this.isBusy && this.checkpointState) {
           this.recoveryActions(this.checkpointState);
@@ -2742,7 +2868,7 @@ struct Index {
           Column() {
             ForEach(this.groupedTimelineEntries(), (entry: TimelineEntry) => {
               if (entry.isGroup && entry.groupItems) {
-                this.buildToolGroup(entry.id, entry.groupSummary ?? '', entry.groupItems);
+                this.buildToolGroup(entry.groupKey ?? entry.id, entry.groupSummary ?? '', entry.groupItems);
               } else if (entry.message) {
                 this.buildMessage(entry.message);
               }
@@ -2753,23 +2879,33 @@ struct Index {
     }.layoutWeight(1).width('100%').align(Alignment.Top)
       .padding({ left: this.availableWidth <= 760 ? 12 : 20, right: this.availableWidth <= 760 ? 12 : 20,
         top: this.availableWidth <= 760 ? 16 : 22, bottom: 28 })
-      .scrollBar(BarState.Auto).backgroundColor($r('app.color.wb_canvas'));
+      .scrollBar(BarState.Auto).backgroundColor($r('app.color.wb_canvas'))
+      .onWillScroll((_xOffset: number, yOffset: number) => {
+        if (!this.isProgrammaticScroll && yOffset < -2) {
+          this.transcriptAutoScroll = false;
+        }
+      })
+      .onScrollEdge((side: Edge) => {
+        if (side === Edge.Bottom) {
+          this.transcriptAutoScroll = true;
+        }
+      });
   }
 
   @Builder
-  private buildToolGroup(groupId: string, summary: string, items: ChatMessage[]) {
+  private buildToolGroup(groupKey: string, summary: string, items: ChatMessage[]) {
     Column({ space: 6 }) {
       Row({ space: 8 }) {
         this.icon('terminal', 14, $r('app.color.wb_secondary'));
         Text(summary).fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
-        Text(this.expandedToolGroups.includes(groupId) ? '收起' : '展开详情')
+        Text(!this.collapsedToolGroups.includes(groupKey) ? '收起' : '展开详情')
           .fontSize(11).fontColor($r('app.color.wb_accent_text'));
       }.width('100%').padding(10).borderRadius(6)
         .backgroundColor($r('app.color.wb_surface'))
         .border({ width: 1, color: $r('app.color.wb_border') })
-        .onClick(() => this.toggleToolGroup(groupId));
+        .onClick(() => this.toggleToolGroup(groupKey));
 
-      if (this.expandedToolGroups.includes(groupId)) {
+      if (!this.collapsedToolGroups.includes(groupKey)) {
         Column({ space: 6 }) {
           ForEach(items, (item: ChatMessage) => {
             Column({ space: 4 }) {
@@ -2825,7 +2961,9 @@ struct Index {
             thinkingText: message.thinkingText ?? '',
             thinkingDurationMs: message.thinkingDurationMs ?? 0,
             isAssistant: message.role === MessageRole.Assistant,
-            showCopy: true
+            showCopy: true,
+            thinkingExpanded: !this.collapsedThinkingIds.includes(message.id),
+            onToggleThinking: () => { this.toggleThinking(message.id); }
           });
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1).padding({ top: 2 });
@@ -3585,6 +3723,9 @@ struct Index {
     this.focusedRunId = '';
     this.routeFailureText = '';
     this.messages = [];
+    this.collapsedToolGroups = [];
+    this.collapsedThinkingIds = [];
+    this.transcriptAutoScroll = true;
     this.composer = '';
     this.composerModel = '';
     this.draftImages = [];
@@ -3695,6 +3836,7 @@ struct Index {
         this.isBusy = true;
         this.roundUsageReported = false;
         this.toolStartMap.clear();
+        this.transcriptAutoScroll = true;
         this.statusText = event.text ?? 'dda 工作中';
         if (this.mode === 'local') {
           this.activeRunId = event.turnId ?? '';
@@ -3926,11 +4068,13 @@ struct Index {
   private appendThinkingDelta(event: SessionEvent): void {
     const messageId: string = event.itemId || this.activeAssistantId || 'assistant-' + Date.now();
     this.activeAssistantId = messageId;
-    if (this.thinkingStartMs === 0) { this.thinkingStartMs = Date.now(); }
     const next: ChatMessage[] = this.messages.slice();
     let index = -1;
     for (let cursor = 0; cursor < next.length; cursor += 1) {
       if (next[cursor].id === messageId) { index = cursor; break; }
+    }
+    if (index === -1 || this.thinkingStartMs === 0) {
+      this.thinkingStartMs = Date.now();
     }
     const elapsed = Math.max(0, Date.now() - this.thinkingStartMs);
     if (index === -1) {
@@ -3958,6 +4102,7 @@ struct Index {
       };
     }
     this.messages = next;
+    this.scheduleScrollToBottom();
   }
 
   private appendAssistantDelta(event: SessionEvent): void {
@@ -3995,6 +4140,7 @@ struct Index {
     }
     this.messages = next;
     if (messageId === this.replaceAnswerId) { this.replaceAnswerId = ''; }
+    this.scheduleScrollToBottom();
   }
 
   private appendToolDelta(event: SessionEvent): void {
@@ -4013,6 +4159,7 @@ struct Index {
           runId: existing.runId
         };
         this.messages = next;
+        this.scheduleScrollToBottom();
         return;
       }
     }
@@ -4020,5 +4167,6 @@ struct Index {
 
   private appendMessage(message: ChatMessage): void {
     this.messages = this.messages.concat([message]);
+    this.scheduleScrollToBottom();
   }
 }

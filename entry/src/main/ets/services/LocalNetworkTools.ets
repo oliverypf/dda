@@ -9,7 +9,9 @@ import {
 import { LocalWorkspace, workspaceParts } from './LocalWorkspace';
 
 const WEB_TIMEOUT_MS: number = 15000;
+const SYNC_TREE_TIMEOUT_MS: number = 30000;
 const MAX_RESPONSE_BYTES: number = 512 * 1024;
+const MAX_SYNC_TREE_BYTES: number = 16 * 1024 * 1024;
 const PAGE_TEXT_LIMIT: number = 16000;
 const SEARCH_RESULT_LIMIT: number = 6;
 const MAX_SYNC_FILE_BYTES: number = 200 * 1024;
@@ -91,6 +93,18 @@ interface RemoteTreeResponse {
   truncated?: boolean;
   tree?: RemoteTreeItem[];
   message?: string;
+}
+
+interface RemoteRepoMetadata {
+  default_branch?: string;
+}
+
+interface RemoteTreeFetchResult {
+  ok: boolean;
+  status: number;
+  apiTruncated: boolean;
+  items: RemoteTreeItem[];
+  errorMessage: string;
 }
 
 interface ExaRpcContentItem {
@@ -210,7 +224,9 @@ async function performHttpRequest(
   endpoint: string,
   method: http.RequestMethod,
   headers: Record<string, string>,
-  body?: string
+  body?: string,
+  maxBytes: number = MAX_RESPONSE_BYTES,
+  timeoutMs: number = WEB_TIMEOUT_MS
 ): Promise<HttpCallResult> {
   const client = http.createHttp();
   const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
@@ -220,11 +236,11 @@ async function performHttpRequest(
   try {
     client.on('dataReceive', (chunk: ArrayBuffer) => {
       if (truncated) { return; }
-      const remaining = MAX_RESPONSE_BYTES - bytesReceived;
+      const remaining = maxBytes - bytesReceived;
       if (chunk.byteLength > remaining) {
         const slice = new Uint8Array(chunk, 0, Math.max(0, remaining));
         text += decoder.decodeToString(slice, { stream: false });
-        bytesReceived = MAX_RESPONSE_BYTES;
+        bytesReceived = maxBytes;
         truncated = true;
       } else {
         text += decoder.decodeToString(new Uint8Array(chunk), { stream: true });
@@ -234,8 +250,8 @@ async function performHttpRequest(
     const options: http.HttpRequestOptions = {
       method: method,
       header: headers,
-      connectTimeout: WEB_TIMEOUT_MS,
-      readTimeout: WEB_TIMEOUT_MS
+      connectTimeout: timeoutMs,
+      readTimeout: timeoutMs
     };
     if (body !== undefined) {
       options.extraData = body;
@@ -663,6 +679,225 @@ function encodeRepoPath(relPath: string): string {
   return relPath.split('/').map((part: string): string => encodeURIComponent(part)).join('/');
 }
 
+async function fetchDefaultBranch(
+  remote: ParsedGitRemote,
+  networkTargets: NetworkTargetOption[],
+  apiHeaders: Record<string, string>
+): Promise<string> {
+  const repoCheck = validateNetworkRequestUrl(remote.apiBase, 'GET', networkTargets);
+  if (repoCheck.error || !repoCheck.parsed) {
+    return '';
+  }
+  try {
+    const res = await performHttpRequest(
+      repoCheck.parsed.href,
+      http.RequestMethod.GET,
+      apiHeaders,
+      undefined,
+      MAX_RESPONSE_BYTES,
+      WEB_TIMEOUT_MS
+    );
+    if (res.status < 200 || res.status >= 300 || res.truncated) {
+      return '';
+    }
+    const meta = JSON.parse(res.body) as RemoteRepoMetadata;
+    return typeof meta.default_branch === 'string' ? meta.default_branch.trim() : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+async function fetchSubtreeByPrefix(
+  remote: ParsedGitRemote,
+  encodedBranch: string,
+  prefix: string,
+  networkTargets: NetworkTargetOption[],
+  apiHeaders: Record<string, string>
+): Promise<RemoteTreeFetchResult | undefined> {
+  const segments = prefix.split('/').filter((seg: string): boolean => seg.length > 0);
+  if (!segments.length) {
+    return undefined;
+  }
+  let currentRef = encodedBranch;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const dirEndpoint = remote.apiBase + '/git/trees/' + currentRef;
+    const dirCheck = validateNetworkRequestUrl(dirEndpoint, 'GET', networkTargets);
+    if (dirCheck.error || !dirCheck.parsed) {
+      return undefined;
+    }
+    let dirRes: HttpCallResult;
+    try {
+      dirRes = await performHttpRequest(
+        dirCheck.parsed.href,
+        http.RequestMethod.GET,
+        apiHeaders,
+        undefined,
+        MAX_SYNC_TREE_BYTES,
+        SYNC_TREE_TIMEOUT_MS
+      );
+    } catch (_) {
+      return undefined;
+    }
+    if (dirRes.status < 200 || dirRes.status >= 300 || dirRes.truncated) {
+      return undefined;
+    }
+    let dirData: RemoteTreeResponse;
+    try {
+      dirData = JSON.parse(dirRes.body) as RemoteTreeResponse;
+    } catch (_) {
+      return undefined;
+    }
+    const entries = dirData.tree ?? [];
+    const matched = entries.find((item: RemoteTreeItem): boolean => item.path === seg);
+    if (!matched) {
+      return {
+        ok: true,
+        status: dirRes.status,
+        apiTruncated: false,
+        items: [],
+        errorMessage: ''
+      };
+    }
+    if (matched.type === 'blob' && i === segments.length - 1) {
+      const singleItem: RemoteTreeItem = {
+        path: prefix,
+        type: 'blob',
+        sha: matched.sha,
+        size: matched.size
+      };
+      return {
+        ok: true,
+        status: dirRes.status,
+        apiTruncated: false,
+        items: [singleItem],
+        errorMessage: ''
+      };
+    }
+    if (matched.type !== 'tree' || !matched.sha) {
+      return undefined;
+    }
+    currentRef = encodeURIComponent(matched.sha);
+  }
+  const subTreeEndpoint = remote.apiBase + '/git/trees/' + currentRef + '?recursive=1';
+  const subCheck = validateNetworkRequestUrl(subTreeEndpoint, 'GET', networkTargets);
+  if (subCheck.error || !subCheck.parsed) {
+    return undefined;
+  }
+  try {
+    const subRes = await performHttpRequest(
+      subCheck.parsed.href,
+      http.RequestMethod.GET,
+      apiHeaders,
+      undefined,
+      MAX_SYNC_TREE_BYTES,
+      SYNC_TREE_TIMEOUT_MS
+    );
+    if (subRes.status < 200 || subRes.status >= 300) {
+      return undefined;
+    }
+    if (subRes.truncated) {
+      return {
+        ok: false,
+        status: subRes.status,
+        apiTruncated: true,
+        items: [],
+        errorMessage: '子目录 ' + prefix + ' 的远端文件树响应超出大小限制，请缩小 pathPrefix 范围后重试。'
+      };
+    }
+    const subData = JSON.parse(subRes.body) as RemoteTreeResponse;
+    const prefixedItems: RemoteTreeItem[] = (subData.tree ?? []).map((item: RemoteTreeItem): RemoteTreeItem => {
+      return {
+        path: item.path ? prefix + '/' + item.path : prefix,
+        type: item.type,
+        sha: item.sha,
+        size: item.size
+      };
+    });
+    return {
+      ok: true,
+      status: subRes.status,
+      apiTruncated: Boolean(subData.truncated),
+      items: prefixedItems,
+      errorMessage: ''
+    };
+  } catch (_) {
+    return undefined;
+  }
+}
+
+async function fetchRemoteTreeForBranch(
+  remote: ParsedGitRemote,
+  branch: string,
+  prefix: string,
+  networkTargets: NetworkTargetOption[],
+  apiHeaders: Record<string, string>
+): Promise<RemoteTreeFetchResult> {
+  const encodedBranch = encodeRepoPath(branch);
+  if (prefix) {
+    const subResult = await fetchSubtreeByPrefix(remote, encodedBranch, prefix, networkTargets, apiHeaders);
+    if (subResult) {
+      return subResult;
+    }
+  }
+  const treeEndpoint = remote.apiBase + '/git/trees/' + encodedBranch + '?recursive=1';
+  const treeCheck = validateNetworkRequestUrl(treeEndpoint, 'GET', networkTargets);
+  if (treeCheck.error || !treeCheck.parsed) {
+    return {
+      ok: false,
+      status: 0,
+      apiTruncated: false,
+      items: [],
+      errorMessage: treeCheck.error || '远端 API 地址被网络策略拦截。'
+    };
+  }
+  try {
+    const res = await performHttpRequest(
+      treeCheck.parsed.href,
+      http.RequestMethod.GET,
+      apiHeaders,
+      undefined,
+      MAX_SYNC_TREE_BYTES,
+      SYNC_TREE_TIMEOUT_MS
+    );
+    if (res.status < 200 || res.status >= 300) {
+      return {
+        ok: false,
+        status: res.status,
+        apiTruncated: false,
+        items: [],
+        errorMessage: '拉取远端文件树失败（HTTP ' + res.status + '），请检查分支名 ' + branch + ' 或仓库访问权限。'
+      };
+    }
+    if (res.truncated) {
+      return {
+        ok: false,
+        status: res.status,
+        apiTruncated: true,
+        items: [],
+        errorMessage: '远端文件树响应超出大小限制（超过 ' + Math.round(MAX_SYNC_TREE_BYTES / (1024 * 1024)) +
+          'MB），请通过 pathPrefix 指定需要同步的子目录（例如 entry 或 docs）。'
+      };
+    }
+    const treeData = JSON.parse(res.body) as RemoteTreeResponse;
+    return {
+      ok: true,
+      status: res.status,
+      apiTruncated: Boolean(treeData.truncated),
+      items: treeData.tree ?? [],
+      errorMessage: ''
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      apiTruncated: false,
+      items: [],
+      errorMessage: '请求远端文件树失败：' + ((err as Error).message || '未知错误')
+    };
+  }
+}
+
 export async function runSyncRepo(
   workspace: LocalWorkspace,
   networkTargets: NetworkTargetOption[],
@@ -677,7 +912,8 @@ export async function runSyncRepo(
   const maxFiles = Math.max(1, Math.min(HARD_SYNC_MAX_FILES, Number.isSafeInteger(maxFilesArg) ? maxFilesArg : DEFAULT_SYNC_MAX_FILES));
   const detected = await detectWorkspaceGitRemote(workspace);
   const effectiveRepoUrl = repoUrlArg.trim() || detected.repoUrl;
-  const branch = branchArg.trim() || detected.branch || 'main';
+  const hasExplicitBranch = branchArg.trim().length > 0;
+  let branch = branchArg.trim() || detected.branch || 'main';
   if (!effectiveRepoUrl) {
     const sandboxHint = !workspace.isExternalRoot() && workspace.sourcePath ?
       ' 当前工作区正在使用本地副本，建议在文件面板点击「重新授权目录」直连原目录，或直接提供仓库地址（同步成功后会自动记住，无需重复提供）。' :
@@ -696,44 +932,32 @@ export async function runSyncRepo(
       message: '无法解析远程仓库地址（支持 GitHub / Gitee / HTTP(S) 仓库 URL）：' + effectiveRepoUrl
     };
   }
-  const encodedBranch = encodeRepoPath(branch);
-  const treeEndpoint = remote.apiBase + '/git/trees/' + encodedBranch + '?recursive=1';
-  const treeCheck = validateNetworkRequestUrl(treeEndpoint, 'GET', networkTargets);
-  if (treeCheck.error || !treeCheck.parsed) {
-    return {
-      ok: false, provider: remote.provider, repo: remote.owner + '/' + remote.repo, branch: branch, mode: mode,
-      totalRemoteFiles: 0, added: [], updated: [], unchangedCount: 0, skipped: [], errors: [],
-      message: treeCheck.error || '远端 API 地址被网络策略拦截。'
-    };
-  }
   const apiHeaders: Record<string, string> = {
     'Accept': 'application/json',
     'User-Agent': 'dda-harmonyos/1.0'
   };
   if (token.trim()) {
-    apiHeaders['Authorization'] = remote.provider === 'gitee' ? 'Bearer ' + token.trim() : 'Bearer ' + token.trim();
+    apiHeaders['Authorization'] = 'Bearer ' + token.trim();
   }
-  let treeData: RemoteTreeResponse;
-  try {
-    const res = await performHttpRequest(treeCheck.parsed.href, http.RequestMethod.GET, apiHeaders);
-    if (res.status < 200 || res.status >= 300) {
-      return {
-        ok: false, provider: remote.provider, repo: remote.owner + '/' + remote.repo, branch: branch, mode: mode,
-        totalRemoteFiles: 0, added: [], updated: [], unchangedCount: 0, skipped: [], errors: [],
-        message: '拉取远端文件树失败（HTTP ' + res.status + '），请检查分支名 ' + branch + ' 或仓库访问权限。'
-      };
+  const prefix = pathPrefixArg.trim().replace(/^\/+/, '').replace(/\/+$/, '');
+  let treeResult = await fetchRemoteTreeForBranch(remote, branch, prefix, networkTargets, apiHeaders);
+  if (!treeResult.ok && treeResult.status === 404 && !hasExplicitBranch) {
+    const defaultBranch = await fetchDefaultBranch(remote, networkTargets, apiHeaders);
+    if (defaultBranch && defaultBranch !== branch) {
+      branch = defaultBranch;
+      treeResult = await fetchRemoteTreeForBranch(remote, branch, prefix, networkTargets, apiHeaders);
     }
-    treeData = JSON.parse(res.body) as RemoteTreeResponse;
-    await workspace.saveGitRemote(effectiveRepoUrl, branch);
-  } catch (err) {
+  }
+  if (!treeResult.ok) {
     return {
       ok: false, provider: remote.provider, repo: remote.owner + '/' + remote.repo, branch: branch, mode: mode,
       totalRemoteFiles: 0, added: [], updated: [], unchangedCount: 0, skipped: [], errors: [],
-      message: '请求远端文件树失败：' + ((err as Error).message || '未知错误')
+      message: treeResult.errorMessage
     };
   }
-  const prefix = pathPrefixArg.trim().replace(/^\/+/, '').replace(/\/+$/, '');
-  const allBlobs = (treeData.tree ?? []).filter((item: RemoteTreeItem): boolean => {
+  await workspace.saveGitRemote(effectiveRepoUrl, branch);
+  const encodedBranch = encodeRepoPath(branch);
+  const allBlobs = treeResult.items.filter((item: RemoteTreeItem): boolean => {
     if (item.type !== 'blob' || !item.path) { return false; }
     if (item.path.startsWith('.git/') || item.path.includes('/.git/')) { return false; }
     if (prefix && item.path !== prefix && !item.path.startsWith(prefix + '/')) { return false; }

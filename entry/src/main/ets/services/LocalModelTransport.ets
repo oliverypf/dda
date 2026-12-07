@@ -1007,7 +1007,8 @@ export class LocalModelTransport implements CodexTransport {
       } catch (err) {
         const msg = (err as Error).message ?? '';
         const isRetryableHttp = RETRYABLE_HTTP_STATUSES.some((code: number) => msg.includes('HTTP ' + code));
-        const isTransientNet = msg.includes('无法连接模型服务') || msg.includes('模型响应提前中断');
+        const isTransientNet = msg.includes('无法连接模型服务') || msg.includes('模型响应提前中断') ||
+          msg.includes('模型请求超时');
         if (!turn.cancelled && !emittedAny && attempt < MAX_HTTP_RETRIES && (isRetryableHttp || isTransientNet)) {
           attempt++;
           await this.delayMs(turn, attempt === 1 ? 1000 : 2500);
@@ -1053,7 +1054,7 @@ export class LocalModelTransport implements CodexTransport {
           }
         };
         turn.abortHttp = () => reject(new Error('任务已取消'));
-        timer = setTimeout(() => reject(new Error('模型请求超时，请重试。')), 180000);
+        timer = setTimeout(() => reject(new Error('模型请求超时，请重试。')), 240000);
         req.on('dataReceive', (data: ArrayBuffer) => {
           if (turn.cancelled || parseError) { return; }
           try { stream.push(decoder.decodeToString(new Uint8Array(data), { stream: true })); }
@@ -1062,7 +1063,7 @@ export class LocalModelTransport implements CodexTransport {
         req.on('dataEnd', () => { ended = true; finish(); });
         req.requestInStream(endpoint, {
           method: http.RequestMethod.POST, header: headers, extraData: requestBody(config, messages, responses, withTools),
-          usingCache: false, connectTimeout: 15000, readTimeout: 120000, maxRedirects: 0
+          usingCache: false, connectTimeout: 25000, readTimeout: 180000, maxRedirects: 0
         }).then((code: number) => { status = code; finish(); }).catch((error: Error) => {
           reject(new Error('无法连接模型服务：' + error.message));
         });

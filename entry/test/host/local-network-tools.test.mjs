@@ -364,3 +364,92 @@ test('importFolder preserves .git/config and .git/HEAD without copying .git/obje
   assert.equal(secondStatus.branch, branch);
   assert.equal(secondStatus.unchangedCount, 1);
 });
+
+test('runSyncRepo handles >512KB recursive git tree, auto-detects default_branch on 404, and resolves pathPrefix via subtree API', async (t) => {
+  const targetContent = 'export const fromLargeRepo = true;\n';
+  const targetSha = gitBlobSha(targetContent);
+  // Build a >700KB tree JSON payload (well above the old 512KB MAX_RESPONSE_BYTES limit)
+  const largeTreeEntries = [
+    { path: 'entry/src/main/ets/app.ets', type: 'blob', sha: targetSha, size: Buffer.byteLength(targetContent) }
+  ];
+  for (let i = 0; i < 6500; i++) {
+    largeTreeEntries.push({
+      path: `docs/generated/artifact-record-${String(i).padStart(5, '0')}.bin`,
+      type: 'blob',
+      sha: '0123456789abcdef0123456789abcdef01234567',
+      size: 128
+    });
+  }
+  const largeTreeJson = JSON.stringify({ sha: 'master-root', tree: largeTreeEntries });
+  assert.ok(Buffer.byteLength(largeTreeJson, 'utf8') > 600 * 1024, 'fixture tree must exceed 512KB');
+
+  const seenUrls = [];
+  const { server, port, baseUrl } = await startServer((req, res) => {
+    seenUrls.push(req.url);
+    if (req.url === '/repos/acme/bigrepo') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ default_branch: 'master' }));
+      return;
+    }
+    if (req.url === '/repos/acme/bigrepo/git/trees/master?recursive=1') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(largeTreeJson);
+      return;
+    }
+    if (req.url === '/repos/acme/bigrepo/git/trees/master') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        sha: 'master-root',
+        tree: [
+          { path: 'entry', type: 'tree', sha: 'sha-entry-tree' },
+          { path: 'README.md', type: 'blob', sha: targetSha, size: 10 }
+        ]
+      }));
+      return;
+    }
+    if (req.url === '/repos/acme/bigrepo/git/trees/sha-entry-tree?recursive=1') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        sha: 'sha-entry-tree',
+        tree: [
+          { path: 'src/main/ets/app.ets', type: 'blob', sha: targetSha, size: Buffer.byteLength(targetContent) }
+        ]
+      }));
+      return;
+    }
+    if (req.url === '/raw/acme/bigrepo/master/entry/src/main/ets/app.ets') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(targetContent);
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+  t.after(() => server.close());
+
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-big-sync-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: tmpRoot }, 'p-404');
+  await workspace.initialize();
+  const allow = [{ host: '127.0.0.1', port, scheme: 'http' }];
+
+  // 1. Omitting branch triggers 404 on 'main' -> fetches default_branch 'master' -> parses >512KB tree cleanly
+  const fullStatus = await runSyncRepo(workspace, allow, `${baseUrl}/acme/bigrepo.git`, '', 'status');
+  assert.equal(fullStatus.ok, true, fullStatus.message);
+  assert.equal(fullStatus.branch, 'master');
+  assert.ok(fullStatus.added.includes('/entry/src/main/ets/app.ets'));
+  assert.ok(seenUrls.includes('/repos/acme/bigrepo/git/trees/main?recursive=1'));
+  assert.ok(seenUrls.includes('/repos/acme/bigrepo'));
+  assert.ok(seenUrls.includes('/repos/acme/bigrepo/git/trees/master?recursive=1'));
+
+  // 2. Subsequent sync with pathPrefix='entry' remembers 'master' and uses subtree SHA instead of full recursive tree
+  seenUrls.length = 0;
+  const subPull = await runSyncRepo(workspace, allow, '', '', 'pull', 'entry');
+  assert.equal(subPull.ok, true, subPull.message);
+  assert.equal(subPull.branch, 'master');
+  assert.deepEqual(subPull.added, ['/entry/src/main/ets/app.ets']);
+  assert.equal(await workspace.read('/entry/src/main/ets/app.ets'), targetContent);
+  assert.ok(seenUrls.includes('/repos/acme/bigrepo/git/trees/master'));
+  assert.ok(seenUrls.includes('/repos/acme/bigrepo/git/trees/sha-entry-tree?recursive=1'));
+  assert.ok(!seenUrls.includes('/repos/acme/bigrepo/git/trees/master?recursive=1'));
+});

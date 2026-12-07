@@ -295,6 +295,7 @@ struct Index {
   @State activeStatsTab: string = ''; // '' | 'session' | 'tokens' | 'context'
   @State collapsedToolGroups: string[] = [];
   @State collapsedThinkingIds: string[] = [];
+  @State expandedToolIds: string[] = [];
   @State inputNotice: string = '';
   @State settingsNotice: string = '';
   @State settingsNoticeError: boolean = false;
@@ -493,6 +494,7 @@ struct Index {
     this.messages = task.messages.slice();
     this.collapsedToolGroups = [];
     this.collapsedThinkingIds = [];
+    this.expandedToolIds = [];
     this.composer = task.draft;
     this.draftImages = (task.draftImages ?? []).slice();
     this.inputNotice = '';
@@ -2812,6 +2814,30 @@ struct Index {
     }
   }
 
+  private toggleToolOutput(messageId: string): void {
+    if (this.expandedToolIds.includes(messageId)) {
+      this.expandedToolIds = this.expandedToolIds.filter((id: string) => id !== messageId);
+    } else {
+      this.expandedToolIds = this.expandedToolIds.concat([messageId]);
+    }
+  }
+
+  private isLongToolOutput(text: string): boolean {
+    return text.length > 600 || text.split('\n').length > 14;
+  }
+
+  private toolDisplayText(message: ChatMessage): string {
+    if (!this.isLongToolOutput(message.text) || this.expandedToolIds.includes(message.id)) {
+      return message.text;
+    }
+    const lines = message.text.split('\n');
+    let preview = lines.slice(0, 12).join('\n');
+    if (preview.length > 600) {
+      preview = preview.slice(0, 600);
+    }
+    return preview + '\n…（已折叠，共 ' + lines.length + ' 行）';
+  }
+
   private scheduleScrollToBottom(force: boolean = false): void {
     if (force) {
       this.transcriptAutoScroll = true;
@@ -2942,8 +2968,17 @@ struct Index {
           }, (attachment: ImageAttachment) => attachment.id);
         }
         if (message.role === MessageRole.Tool) {
-          Text(message.text).width('100%').padding(9).fontFamily('monospace')
-            .fontSize(12).lineHeight(18).fontColor($r('app.color.wb_text')).copyOption(CopyOptions.LocalDevice)
+          Column({ space: 6 }) {
+            Text(this.toolDisplayText(message)).width('100%').fontFamily('monospace')
+              .fontSize(12).lineHeight(18).fontColor($r('app.color.wb_text')).copyOption(CopyOptions.LocalDevice);
+            if (this.isLongToolOutput(message.text)) {
+              Row() {
+                Text(this.expandedToolIds.includes(message.id) ? '收起输出' : '展开全部输出')
+                  .fontSize(11).fontColor($r('app.color.wb_accent_text'))
+                  .onClick(() => { this.toggleToolOutput(message.id); });
+              }.width('100%').justifyContent(FlexAlign.End);
+            }
+          }.width('100%').alignItems(HorizontalAlign.Start).padding(9)
             .backgroundColor($r('app.color.wb_surface'))
             .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
         } else if (message.role === MessageRole.System) {
@@ -3820,6 +3855,7 @@ struct Index {
     this.messages = [];
     this.collapsedToolGroups = [];
     this.collapsedThinkingIds = [];
+    this.expandedToolIds = [];
     this.transcriptAutoScroll = true;
     this.composer = '';
     this.composerModel = '';

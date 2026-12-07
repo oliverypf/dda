@@ -369,3 +369,108 @@ test('LocalModelTransport.steerTurn injects mid-run steering messages into the n
   assert.ok(steerMsg, 'Expected HOST_USER_STEERING user message in round 2');
   assert.match(String(steerMsg.content), /改用只读摘要，不要修改文件/u);
 });
+
+test('read-only command failures (cat/grep/validation) do not trigger 本机检查尚未通过 and large cat output is bounded in UI summary', async (t) => {
+  const { workspace } = await freshWorkspace(t);
+  const longLines = Array.from({ length: 40 }, (_v, idx) => `line-${idx + 1}: markdown report content`).join('\n');
+  await workspace.createFile('/report.md', longLines);
+
+  let callCount = 0;
+  let round2ToolResults = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) { chunks.push(chunk); }
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    callCount += 1;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (callCount === 1) {
+      res.end(sse([
+        {
+          choices: [{
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_cat_missing',
+                  type: 'function',
+                  function: { name: 'run_command', arguments: JSON.stringify({ command: 'cat', args: ['/.git/config'] }) }
+                },
+                {
+                  index: 1,
+                  id: 'call_grep_miss',
+                  type: 'function',
+                  function: { name: 'run_command', arguments: JSON.stringify({ command: 'grep', args: ['nonexistent_symbol', '/'] }) }
+                },
+                {
+                  index: 2,
+                  id: 'call_invalid_cmd',
+                  type: 'function',
+                  function: { name: 'run_command', arguments: JSON.stringify({ command: 'git', args: ['status'] }) }
+                },
+                {
+                  index: 3,
+                  id: 'call_cat_long',
+                  type: 'function',
+                  function: { name: 'run_command', arguments: JSON.stringify({ command: 'cat', args: ['/report.md'] }) }
+                }
+              ]
+            }
+          }]
+        },
+        { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }
+      ]));
+      return;
+    }
+    round2ToolResults = body.messages.filter((m) => m.role === 'tool').map((m) => m.content);
+    res.end(sse([
+      { choices: [{ index: 0, delta: { content: '未检测到 /.git/config，且已读取报告。' } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }
+    ]));
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    model: 'test-model',
+    apiKey: '',
+    accessMode: 'FULL_ACCESS'
+  });
+
+  const events = [];
+  await transport.connect((event) => {
+    events.push(event);
+    if (event.kind === SessionEventKind.ApprovalRequired) {
+      transport.resolveApproval(event.requestId, true, event.digest);
+    }
+  });
+
+  const threadId = await transport.startThread();
+  transport.prepareTurn([], '');
+  await transport.sendTurn(threadId, '同步代码');
+
+  assert.equal(callCount, 2);
+  const assistantText = events
+    .filter((e) => e.kind === SessionEventKind.AssistantDelta)
+    .map((e) => e.text ?? '')
+    .join('');
+  assert.match(assistantText, /未检测到 \/\.git\/config/u);
+  assert.ok(events.some((e) => e.kind === SessionEventKind.TurnCompleted));
+
+  // Model still receives the complete stdout of /report.md
+  const longCatResult = JSON.parse(round2ToolResults[3]);
+  assert.equal(longCatResult.exitCode, 0);
+  assert.ok(longCatResult.stdout.includes('line-40: markdown report content'));
+
+  // UI CommandOutputDelta summary is bounded so large cat output does not flood the chat timeline
+  const longCatDelta = events.find((e) =>
+    e.kind === SessionEventKind.CommandOutputDelta && String(e.text ?? '').includes('line-1: markdown report content'));
+  assert.ok(longCatDelta, 'Expected bounded CommandOutputDelta for long cat');
+  assert.match(String(longCatDelta.text), /输出较长已省略/u);
+  assert.ok(!String(longCatDelta.text).includes('line-40: markdown report content'));
+
+  await transport.disconnect();
+});

@@ -579,7 +579,9 @@ export class ExecutionStateStore {
       this.#dirty = false;
       const payload = payloadOf(this.list());
       await this.#writeRecords({ payload });
-      for (const item of payload.records) this.#persistedDigests.set(item.recordId, item.recordDigest);
+      for (const item of payload.records) {
+        if (this.#records.has(item.recordId)) this.#persistedDigests.set(item.recordId, item.recordDigest);
+      }
     };
     this.#queue = this.#queue.then(write, write);
     await this.#queue;
@@ -672,7 +674,9 @@ export class ExecutionStateStore {
         if (compactSize(payload.records) > this.#maxJsonChars) throw new Error('EXECUTION_STATE_TOO_LARGE');
       }
       await this.#writeRecords({ payload, expectedRecordId: frozen.recordId, expectedDigest: effectiveExpectedDigest, drop: aged });
-      for (const item of payload.records) this.#persistedDigests.set(item.recordId, item.recordDigest);
+      for (const item of payload.records) {
+        if (this.#records.has(item.recordId)) this.#persistedDigests.set(item.recordId, item.recordDigest);
+      }
     };
     this.#queue = this.#queue.then(write, write);
     try {
@@ -688,9 +692,8 @@ export class ExecutionStateStore {
 
   // Drop oldest finished clusters until a new record fits and the live file
   // is back under the aging target. In-flight intents, approvals, and leases stay.
-  #selectForArchive({ reserveSlot = false, protectIds = new Set() } = {}) {
+  #selectForArchive({ records = [...this.#records.values()], reserveSlot = false, protectIds = new Set() } = {}) {
     if (!this.#storagePath) return [];
-    const records = [...this.#records.values()];
     const size = compactSize(records);
     const countPressure = records.length + (reserveSlot ? 1 : 0) > this.#maxRecords;
     const sizePressure = size > this.#maxJsonChars;
@@ -763,26 +766,73 @@ export class ExecutionStateStore {
   async #writeRecords({ payload, expectedRecordId, expectedDigest, drop = [] } = {}) {
     const body = payload ?? payloadOf(this.list());
     const dropUpdated = new Map(drop.map((record) => [record.recordId, record.updatedAtMs ?? 0]));
+    let externallyAgedIds = [];
+    let mergeArchived = [];
     await persistJsonFile(this.#storagePath, body, {
       compact: Boolean(this.#eventStore),
-      merge: (existing, incoming) => {
+      merge: async (existing, incoming) => {
         const prior = expectedRecordId && Array.isArray(existing?.records)
           ? existing.records.find((candidate) => candidate?.recordId === expectedRecordId)
           : undefined;
         if (expectedDigest && prior && prior.recordDigest !== expectedDigest) throw new Error('EXECUTION_STATE_CONFLICT');
-        const merged = mergeRecordsById(existing, incoming, { collection: 'records', id: 'recordId' });
+        // If a concurrent process already archived and removed an unchanged
+        // record from disk, skip it here instead of resurrecting it from our
+        // stale in-memory snapshot.
+        let filteredIncoming = incoming;
+        const removedByPeer = [];
+        if (Array.isArray(existing?.records) && Array.isArray(incoming?.records)) {
+          const existingIds = new Set(existing.records.map((record) => record?.recordId));
+          const kept = [];
+          for (const record of incoming.records) {
+            const persistedDigest = this.#persistedDigests.get(record?.recordId);
+            if (persistedDigest && persistedDigest === record?.recordDigest && !existingIds.has(record.recordId)) {
+              removedByPeer.push(record.recordId);
+              continue;
+            }
+            kept.push(record);
+          }
+          if (removedByPeer.length > 0) filteredIncoming = payloadOf(kept);
+        }
+        const merged = mergeRecordsById(existing, filteredIncoming, { collection: 'records', id: 'recordId' });
         // The live snapshot is a union, so a record backed up here has to be
         // removed again or the next load pulls it straight back in.
-        const records = merged.records.filter((record) => {
+        let records = merged.records.filter((record) => {
           const archivedUpdated = dropUpdated.get(record?.recordId);
           if (archivedUpdated === undefined) return true;
           return (record?.updatedAtMs ?? 0) > archivedUpdated;
         });
+        let archivedInMerge = [];
+        if (records.length > this.#maxRecords || compactSize(records) > this.#maxJsonChars) {
+          const protectIds = expectedRecordId ? new Set([expectedRecordId]) : new Set();
+          const selected = this.#selectForArchive({ records, protectIds });
+          if (selected.length > 0) {
+            await this.#writeArchive(selected);
+            const selectedIds = new Set(selected.map((record) => record.recordId));
+            records = records.filter((record) => !selectedIds.has(record.recordId));
+            archivedInMerge = selected;
+          }
+        }
         if (records.length > this.#maxRecords) throw new Error('EXECUTION_STATE_FULL');
         if (compactSize(records) > this.#maxJsonChars) throw new Error('EXECUTION_STATE_TOO_LARGE');
+        externallyAgedIds = removedByPeer;
+        mergeArchived = archivedInMerge;
         return payloadOf(records);
       }
     });
+    for (const recordId of externallyAgedIds) {
+      const current = this.#records.get(recordId);
+      if (current && this.#persistedDigests.get(recordId) === current.recordDigest) {
+        this.#records.delete(recordId);
+        this.#persistedDigests.delete(recordId);
+      }
+    }
+    for (const item of mergeArchived) {
+      const current = this.#records.get(item.recordId);
+      if (current && current.recordDigest === item.recordDigest) {
+        this.#records.delete(item.recordId);
+      }
+      this.#persistedDigests.delete(item.recordId);
+    }
   }
 }
 

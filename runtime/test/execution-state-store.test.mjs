@@ -539,3 +539,66 @@ test('refuses another memory-only record when the count cap is already full', as
   );
   assert.equal(store.list().length, 2);
 });
+
+test('does not resurrect peer-archived records or fail with EXECUTION_STATE_TOO_LARGE across concurrent stores', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'hmcodex-execution-concurrent-age-'));
+  const probePath = join(directory, 'probe.json');
+  const probe = createExecutionStateStore({ storagePath: probePath });
+  await rejectIntent(probe, 'probe');
+  const oneRecord = JSON.stringify(JSON.parse(await readFile(probePath, 'utf8'))).length;
+  const storagePath = join(directory, 'execution.json');
+  const maxJsonChars = oneRecord * 4;
+
+  const storeA = createExecutionStateStore({ storagePath, maxJsonChars, maxRecords: 30 });
+  const initial = [];
+  for (let index = 0; index < 3; index += 1) initial.push(await rejectIntent(storeA, `init-${index}`));
+
+  // Store B loads before Store A archives.
+  const storeB = createExecutionStateStore({ storagePath, maxJsonChars, maxRecords: 30 });
+  await storeB.load();
+  assert.equal(storeB.list().length, 3);
+
+  // Store A adds enough records to trigger archiving of the oldest closed records.
+  const peerAdded = [];
+  for (let index = 0; index < 3; index += 1) peerAdded.push(await rejectIntent(storeA, `peer-${index}`));
+  const archivesAfterA = await readArchives(storagePath);
+  const archivedByA = new Set(archivesAfterA.flatMap((archive) => archive.records.map((record) => record.recordId)));
+  assert.equal(archivedByA.has(initial[0].recordId), true);
+
+  // Store B writes from its stale snapshot; must not resurrect initial[0] or throw EXECUTION_STATE_TOO_LARGE.
+  const openB = await storeB.createIntent({ runId: 'run-b', capability: 'shell.execute', request: { command: 'npm', args: ['run', 'build'] } });
+  assert.equal(storeB.get(openB.recordId).state, 'PROPOSED');
+  assert.equal(storeB.get(initial[0].recordId), undefined);
+
+  const live = JSON.parse(await readFile(storagePath, 'utf8'));
+  const liveIds = new Set(live.records.map((record) => record.recordId));
+  assert.equal(JSON.stringify(live).length <= maxJsonChars, true);
+  assert.equal(liveIds.has(openB.recordId), true);
+  assert.equal(liveIds.has(initial[0].recordId), false);
+});
+
+test('archives closed records during merge when concurrent writes combine past capacity', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'hmcodex-execution-concurrent-merge-'));
+  const storagePath = join(directory, 'execution.json');
+  const storeA = createExecutionStateStore({ storagePath, maxRecords: 4 });
+  const closedA0 = await rejectIntent(storeA, 'seed-0');
+  await rejectIntent(storeA, 'seed-1');
+
+  const storeB = createExecutionStateStore({ storagePath, maxRecords: 4 });
+  await storeB.load();
+
+  // Store A writes 2 more records (4 total, right at cap, no archive yet).
+  await rejectIntent(storeA, 'peer-a-1');
+  await rejectIntent(storeA, 'peer-a-2');
+
+  // Store B only has 2 records in memory, so its local pre-check passes, but
+  // merging with Store A's 4 records on disk exceeds maxRecords=4.
+  const openB = await storeB.createIntent({ runId: 'run-b-merge', capability: 'shell.execute', request: { command: 'node' } });
+  assert.equal(storeB.get(openB.recordId).state, 'PROPOSED');
+
+  const live = JSON.parse(await readFile(storagePath, 'utf8'));
+  const liveIds = new Set(live.records.map((record) => record.recordId));
+  assert.equal(live.records.length <= 4, true);
+  assert.equal(liveIds.has(openB.recordId), true);
+  assert.equal(liveIds.has(closedA0.recordId), false);
+});

@@ -220,6 +220,9 @@ const MAX_FILE_TOOL_CHARS: number = 262144;
 const MAX_READ_FILE_CHARS: number = 49152;
 const MAX_HTTP_RETRIES: number = 2;
 const RETRYABLE_HTTP_STATUSES: number[] = [408, 429, 500, 502, 503, 504];
+const VERIFICATION_COMMAND_TOOLS: string[] = ['command_check_json', 'command_check_js', 'command_npm'];
+const MAX_TOOL_UI_SUMMARY_CHARS: number = 800;
+const MAX_TOOL_UI_SUMMARY_LINES: number = 14;
 const LEAKED_TOOL_MARKERS: string[] = ['<｜DSML｜ calls>', '<｜DSML｜ invoke', '<tool_call>', '<function_calls>'];
 const HOST_LOOP_LIMIT_SYNTHESIS: string =
   'HOST_TASK_CONCLUSION: Tool-round budget reached. Tools are disabled for this final turn. ' +
@@ -718,26 +721,52 @@ export class LocalModelTransport implements CodexTransport {
     const passedChecks = new Set<string>();
     const packageTest = 'command_npm /package.json';
     for (const receipt of state.receipts) {
-      if (receipt.tool.startsWith('command_')) {
+      if (VERIFICATION_COMMAND_TOOLS.includes(receipt.tool)) {
         const action = receipt.tool + ' ' + receipt.path;
-        if (receipt.tool !== 'command_validation' && receipt.status === 'ok') { failed.delete('command_validation '); }
         if (receipt.status === 'failed') { failed.add(action); }
         if (receipt.status === 'ok') {
           failed.delete(action);
-          if (['command_check_json', 'command_check_js', 'command_npm'].includes(receipt.tool)) { passedChecks.add(action); }
+          passedChecks.add(action);
         }
       } else if (receipt.tool === 'create_file' || receipt.tool === 'edit_file' || receipt.tool === 'delete_file') {
         const action = receipt.tool + ' ' + receipt.path;
         if (receipt.status === 'failed') { failed.add(action); }
         if (receipt.status === 'ok') {
-          failed.delete(action);
-          for (const check of ['command_check_json ' + receipt.path, 'command_check_js ' + receipt.path, packageTest]) {
-            if (passedChecks.has(check)) { failed.add(check); }
+          failed.delete('create_file ' + receipt.path);
+          failed.delete('edit_file ' + receipt.path);
+          failed.delete('delete_file ' + receipt.path);
+          if (receipt.tool === 'delete_file') {
+            for (const check of ['command_check_json ' + receipt.path, 'command_check_js ' + receipt.path]) {
+              failed.delete(check);
+              passedChecks.delete(check);
+            }
+            if (passedChecks.has(packageTest)) { failed.add(packageTest); }
+          } else {
+            for (const check of ['command_check_json ' + receipt.path, 'command_check_js ' + receipt.path, packageTest]) {
+              if (passedChecks.has(check)) { failed.add(check); }
+            }
           }
         }
       }
     }
     return Array.from(failed);
+  }
+
+  private formatCommandSummary(cmdOutput: LocalCommandResult): string {
+    const header = '退出码 ' + cmdOutput.exitCode + (cmdOutput.truncated ? '（输出已截断）' : '');
+    const combined = [cmdOutput.stdout, cmdOutput.stderr].filter((part: string) => part.length > 0).join('\n');
+    if (!combined) { return header; }
+    const lines = combined.split('\n');
+    const overLines = lines.length > MAX_TOOL_UI_SUMMARY_LINES;
+    let preview = overLines ? lines.slice(0, MAX_TOOL_UI_SUMMARY_LINES).join('\n') : combined;
+    const overChars = preview.length > MAX_TOOL_UI_SUMMARY_CHARS;
+    if (overChars) {
+      preview = preview.slice(0, MAX_TOOL_UI_SUMMARY_CHARS);
+    }
+    if (overLines || overChars) {
+      preview += '\n…（输出较长已省略，共 ' + lines.length + ' 行 / ' + combined.length + ' 字符）';
+    }
+    return header + '\n' + preview;
   }
 
   private compactMessages(turn: Turn, messages: ModelMessage[], config: LocalModelConfig): void {
@@ -1301,8 +1330,7 @@ export class LocalModelTransport implements CodexTransport {
             await runProjectCommand(this.workspace, cmd, argv, packageChecks);
           receipt.status = cmdOutput.exitCode === 0 ? 'ok' : 'failed';
           receipt.exitCode = cmdOutput.exitCode;
-          summary = '退出码 ' + cmdOutput.exitCode + (cmdOutput.truncated ? '（输出已截断）' : '') +
-            (cmdOutput.stdout ? '\n' + cmdOutput.stdout : '') + (cmdOutput.stderr ? '\n' + cmdOutput.stderr : '');
+          summary = this.formatCommandSummary(cmdOutput);
           result = JSON.stringify(cmdOutput);
         } else if (name === 'web_search') {
           const targets = this.config.networkTargets ?? [PUBLIC_NETWORK_TARGET];

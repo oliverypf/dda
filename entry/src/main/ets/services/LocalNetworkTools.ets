@@ -513,7 +513,7 @@ export async function runWebSearch(
 export function parseGitRemoteUrl(rawUrl: string): ParsedGitRemote | undefined {
   const cleaned = rawUrl.trim().replace(/\/+$/, '');
   if (!cleaned) { return undefined; }
-  const sshMatch = /^git@(github\.com|gitee\.com):([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i.exec(cleaned);
+  const sshMatch = /^(?:ssh:\/\/)?git@(github\.com|gitee\.com)(?::\d+)?[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i.exec(cleaned);
   if (sshMatch) {
     const host = sshMatch[1].toLowerCase();
     const owner = sshMatch[2];
@@ -582,25 +582,56 @@ export function parseGitRemoteUrl(rawUrl: string): ParsedGitRemote | undefined {
   };
 }
 
+function parseGitConfigRemoteUrl(configText: string): string {
+  const remoteSection = /\[remote\s+"origin"\]([\s\S]*?)(?=\n\[|$)/.exec(configText);
+  const searchBlock = remoteSection ? remoteSection[1] : configText;
+  const urlMatch = /^\s*url\s*=\s*(.+)$/m.exec(searchBlock);
+  return urlMatch ? urlMatch[1].trim() : '';
+}
+
+function parseGitHeadBranch(headText: string): string {
+  const refMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(headText.trim());
+  return refMatch ? refMatch[1].trim() : '';
+}
+
 export async function detectWorkspaceGitRemote(workspace: LocalWorkspace): Promise<DetectedGitRemote> {
   let repoUrl = '';
   let branch = '';
+  let detectedFromGit = false;
   try {
     const configText = await workspace.read('/.git/config');
-    const remoteSection = /\[remote\s+"origin"\]([\s\S]*?)(?=\n\[|$)/.exec(configText);
-    const searchBlock = remoteSection ? remoteSection[1] : configText;
-    const urlMatch = /^\s*url\s*=\s*(.+)$/m.exec(searchBlock);
-    if (urlMatch) {
-      repoUrl = urlMatch[1].trim();
-    }
+    repoUrl = parseGitConfigRemoteUrl(configText);
+    if (repoUrl) { detectedFromGit = true; }
   } catch (_) {}
   try {
-    const headText = (await workspace.read('/.git/HEAD')).trim();
-    const refMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(headText);
-    if (refMatch) {
-      branch = refMatch[1].trim();
-    }
+    const headText = await workspace.read('/.git/HEAD');
+    branch = parseGitHeadBranch(headText);
   } catch (_) {}
+  if ((!repoUrl || !branch) && !workspace.isExternalRoot() && workspace.sourcePath) {
+    if (!repoUrl) {
+      const srcConfig = await workspace.readSourceGitFile('config');
+      if (srcConfig) {
+        repoUrl = parseGitConfigRemoteUrl(srcConfig);
+        if (repoUrl) { detectedFromGit = true; }
+      }
+    }
+    if (!branch) {
+      const srcHead = await workspace.readSourceGitFile('HEAD');
+      if (srcHead) {
+        branch = parseGitHeadBranch(srcHead);
+      }
+    }
+  }
+  if (!repoUrl || !branch) {
+    const saved = await workspace.readSavedGitRemote();
+    if (saved) {
+      if (!repoUrl && saved.repoUrl) { repoUrl = saved.repoUrl; }
+      if (!branch && saved.branch) { branch = saved.branch; }
+    }
+  }
+  if (detectedFromGit && repoUrl) {
+    await workspace.saveGitRemote(repoUrl, branch);
+  }
   return { repoUrl: repoUrl, branch: branch };
 }
 
@@ -648,10 +679,13 @@ export async function runSyncRepo(
   const effectiveRepoUrl = repoUrlArg.trim() || detected.repoUrl;
   const branch = branchArg.trim() || detected.branch || 'main';
   if (!effectiveRepoUrl) {
+    const sandboxHint = !workspace.isExternalRoot() && workspace.sourcePath ?
+      ' 当前工作区正在使用本地副本，建议在文件面板点击「重新授权目录」直连原目录，或直接提供仓库地址（同步成功后会自动记住，无需重复提供）。' :
+      ' 请提供 GitHub/Gitee 仓库地址（同步成功后会自动记住，无需重复提供）。';
     return {
       ok: false, provider: '', repo: '', branch: branch, mode: mode, totalRemoteFiles: 0,
       added: [], updated: [], unchangedCount: 0, skipped: [], errors: [],
-      message: '未提供 repoUrl，且当前工作区 /.git/config 中未检测到 origin 远程仓库地址。'
+      message: '未提供 repoUrl，且当前工作区 /.git/config 及已保存配置中未检测到远程仓库地址。' + sandboxHint
     };
   }
   const remote = parseGitRemoteUrl(effectiveRepoUrl);
@@ -662,7 +696,8 @@ export async function runSyncRepo(
       message: '无法解析远程仓库地址（支持 GitHub / Gitee / HTTP(S) 仓库 URL）：' + effectiveRepoUrl
     };
   }
-  const treeEndpoint = remote.apiBase + '/git/trees/' + encodeURIComponent(branch) + '?recursive=1';
+  const encodedBranch = encodeRepoPath(branch);
+  const treeEndpoint = remote.apiBase + '/git/trees/' + encodedBranch + '?recursive=1';
   const treeCheck = validateNetworkRequestUrl(treeEndpoint, 'GET', networkTargets);
   if (treeCheck.error || !treeCheck.parsed) {
     return {
@@ -689,6 +724,7 @@ export async function runSyncRepo(
       };
     }
     treeData = JSON.parse(res.body) as RemoteTreeResponse;
+    await workspace.saveGitRemote(effectiveRepoUrl, branch);
   } catch (err) {
     return {
       ok: false, provider: remote.provider, repo: remote.owner + '/' + remote.repo, branch: branch, mode: mode,
@@ -750,7 +786,7 @@ export async function runSyncRepo(
       skipped.push(virtualPath + ' (超过单次同步上限 ' + maxFiles + ')');
       continue;
     }
-    const rawEndpoint = remote.rawBase + '/' + encodeURIComponent(branch) + '/' + encodeRepoPath(relPath);
+    const rawEndpoint = remote.rawBase + '/' + encodedBranch + '/' + encodeRepoPath(relPath);
     const rawCheck = validateNetworkRequestUrl(rawEndpoint, 'GET', networkTargets);
     if (rawCheck.error || !rawCheck.parsed) {
       errors.push(virtualPath + ': ' + (rawCheck.error || '被网络策略拦截'));

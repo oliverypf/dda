@@ -42,7 +42,13 @@ export interface FolderImportResult {
   skipped: number;
 }
 
+export interface SavedGitRemote {
+  repoUrl: string;
+  branch: string;
+}
+
 const IGNORED_IMPORT_DIRS: string[] = ['.git', 'node_modules', 'oh_modules', '.hvigor', '.idea', 'build', 'dist'];
+const GIT_METADATA_FILES: string[] = ['config', 'HEAD'];
 
 function supportsFolderAuthorization(): boolean {
   try {
@@ -267,6 +273,70 @@ export class LocalWorkspace {
     await publishText(this.context.filesDir, this.checkpointFile(threadId), text, true);
     // Persist the rename before an approved project write can begin.
     await syncDirectory(this.context.filesDir);
+  }
+
+  private gitRemoteFile(): string {
+    return this.context.filesDir + '/git-remote.' + this.projectId + '.json';
+  }
+
+  async readSavedGitRemote(): Promise<SavedGitRemote | undefined> {
+    const path = this.gitRemoteFile();
+    try {
+      const stat = await fs.lstat(path);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16 * 1024) {
+        return undefined;
+      }
+      const file = await fs.open(path, fs.OpenMode.READ_ONLY | fs.OpenMode.NOFOLLOW | fs.OpenMode.NONBLOCK);
+      try {
+        const data = await readBoundedFile(file.fd, 16 * 1024);
+        const text = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(data);
+        const parsed = JSON.parse(text) as SavedGitRemote;
+        if (parsed && typeof parsed.repoUrl === 'string' && parsed.repoUrl.trim()) {
+          return {
+            repoUrl: parsed.repoUrl.trim(),
+            branch: typeof parsed.branch === 'string' ? parsed.branch.trim() : ''
+          };
+        }
+      } finally {
+        await fs.close(file);
+      }
+    } catch (_) {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  async saveGitRemote(repoUrl: string, branch: string): Promise<void> {
+    const cleanUrl = repoUrl.trim();
+    if (!cleanUrl) { return; }
+    const payload: SavedGitRemote = { repoUrl: cleanUrl, branch: branch.trim() };
+    try {
+      await publishText(this.context.filesDir, this.gitRemoteFile(), JSON.stringify(payload), true);
+      await syncDirectory(this.context.filesDir);
+    } catch (_) {
+      // Best-effort metadata cache; never fail sync on cache write error.
+    }
+  }
+
+  async readSourceGitFile(name: string): Promise<string | undefined> {
+    if (!this.sourcePath || !GIT_METADATA_FILES.includes(name)) {
+      return undefined;
+    }
+    const target = this.sourcePath + '/.git/' + name;
+    try {
+      const stat = await fs.lstat(target);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_FILE_BYTES) {
+        return undefined;
+      }
+      const file = await fs.open(target, fs.OpenMode.READ_ONLY | fs.OpenMode.NOFOLLOW | fs.OpenMode.NONBLOCK);
+      try {
+        return await readDocument(file.fd);
+      } finally {
+        await fs.close(file);
+      }
+    } catch (_) {
+      return undefined;
+    }
   }
 
   private async syncWorkspaceDirectory(path: string): Promise<void> {
@@ -574,6 +644,35 @@ export class LocalWorkspace {
           skipped++;
         }
       }
+    }
+    // Preserve minimal Git remote/branch metadata so sync_repo can auto-detect
+    // origin and current branch even when the workspace runs on a sandbox copy.
+    for (const metaName of GIT_METADATA_FILES) {
+      const srcMeta = cleanRoot + '/.git/' + metaName;
+      const dstMeta = '/.git/' + metaName;
+      try {
+        const metaStat = await fs.lstat(srcMeta);
+        if (!metaStat.isFile() || metaStat.isSymbolicLink() || metaStat.size > MAX_FILE_BYTES) { continue; }
+        const file = await fs.open(srcMeta, fs.OpenMode.READ_ONLY);
+        let text: string;
+        try {
+          text = await readDocument(file.fd);
+        } finally {
+          await fs.close(file);
+        }
+        try {
+          await this.createFile(dstMeta, text);
+        } catch (createErr) {
+          if ((createErr as BusinessError).code === 13900015) {
+            try {
+              const existing = await this.read(dstMeta);
+              if (existing !== text) {
+                await this.replaceFile(dstMeta, existing, text);
+              }
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
     }
     return { imported: imported, skipped: skipped };
   }

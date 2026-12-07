@@ -8,7 +8,8 @@ export struct RichMessageView {
   @Prop thinkingDurationMs: number = 0;
   @Prop isAssistant: boolean = true;
   @Prop showCopy: boolean = true;
-  @Prop thinkingExpanded: boolean = true;
+  @Prop thinkingExpanded: boolean = false;
+  @Prop isThinkingActive: boolean = false;
   onToggleThinking: () => void = () => {};
   @State private copied: boolean = false;
   private copyResetTimer: number = -1;
@@ -48,7 +49,7 @@ export struct RichMessageView {
 
   private thinkingHeader(): string {
     const parsed = splitInlineThinking(this.text);
-    if (parsed.inThinking) { return '思考过程…'; }
+    if (this.isThinkingActive || parsed.inThinking) { return '思考过程…'; }
     if (this.thinkingDurationMs >= 1000) {
       return '已思考过程（' + Math.round(this.thinkingDurationMs / 1000) + ' 秒）';
     }

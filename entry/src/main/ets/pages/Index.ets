@@ -22,6 +22,7 @@ import {
   resolveContextLimitTokens,
   RoutingDecisionRecord,
   SessionMetrics,
+  splitInlineThinking,
   TaskBudget,
   toolActionLabel
 } from '@dda/workbench-shared';
@@ -294,6 +295,8 @@ struct Index {
   };
   @State activeStatsTab: string = ''; // '' | 'session' | 'tokens' | 'context'
   @State collapsedToolGroups: string[] = [];
+  @State activeThinkingId: string = '';
+  @State expandedThinkingIds: string[] = [];
   @State collapsedThinkingIds: string[] = [];
   @State expandedToolIds: string[] = [];
   @State inputNotice: string = '';
@@ -493,7 +496,10 @@ struct Index {
     } : { calls: 0, steps: 0, modelDurationMs: 0, toolDurationMs: 0, ttftMs: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
     this.messages = task.messages.slice();
     this.collapsedToolGroups = [];
+    this.activeThinkingId = '';
+    this.expandedThinkingIds = [];
     this.collapsedThinkingIds = [];
+    this.thinkingStartMs = 0;
     this.expandedToolIds = [];
     this.composer = task.draft;
     this.draftImages = (task.draftImages ?? []).slice();
@@ -2792,7 +2798,9 @@ struct Index {
           continue;
         }
       }
-      entries.push({ id: msg.id + ':' + msg.text.length + ':' + (msg.thinkingText?.length ?? 0), isGroup: false, message: msg });
+      const thinkingSuffix = msg.role === MessageRole.Assistant ?
+        ':' + (this.isThinkingExpanded(msg) ? '1' : '0') + ':' + (this.isThinkingActive(msg) ? '1' : '0') : '';
+      entries.push({ id: msg.id + ':' + msg.text.length + ':' + (msg.thinkingText?.length ?? 0) + thinkingSuffix, isGroup: false, message: msg });
       i++;
     }
     return entries;
@@ -2806,11 +2814,40 @@ struct Index {
     }
   }
 
+  private isThinkingActive(message: ChatMessage): boolean {
+    if (!this.isBusy) { return false; }
+    if (this.activeThinkingId === message.id) { return true; }
+    return message.id === this.activeAssistantId && splitInlineThinking(message.text).inThinking;
+  }
+
+  private isThinkingExpanded(message: ChatMessage): boolean {
+    if (this.isThinkingActive(message)) {
+      return !this.collapsedThinkingIds.includes(message.id);
+    }
+    return this.expandedThinkingIds.includes(message.id);
+  }
+
+  private finishActiveThinking(): void {
+    if (this.activeThinkingId) {
+      this.activeThinkingId = '';
+    }
+    this.thinkingStartMs = 0;
+  }
+
   private toggleThinking(messageId: string): void {
-    if (this.collapsedThinkingIds.includes(messageId)) {
-      this.collapsedThinkingIds = this.collapsedThinkingIds.filter((id: string) => id !== messageId);
+    const target = this.messages.find((m: ChatMessage) => m.id === messageId);
+    if (target && this.isThinkingActive(target)) {
+      if (this.collapsedThinkingIds.includes(messageId)) {
+        this.collapsedThinkingIds = this.collapsedThinkingIds.filter((id: string) => id !== messageId);
+      } else {
+        this.collapsedThinkingIds = this.collapsedThinkingIds.concat([messageId]);
+      }
+      return;
+    }
+    if (this.expandedThinkingIds.includes(messageId)) {
+      this.expandedThinkingIds = this.expandedThinkingIds.filter((id: string) => id !== messageId);
     } else {
-      this.collapsedThinkingIds = this.collapsedThinkingIds.concat([messageId]);
+      this.expandedThinkingIds = this.expandedThinkingIds.concat([messageId]);
     }
   }
 
@@ -2991,7 +3028,8 @@ struct Index {
             thinkingDurationMs: message.thinkingDurationMs ?? 0,
             isAssistant: message.role === MessageRole.Assistant,
             showCopy: true,
-            thinkingExpanded: !this.collapsedThinkingIds.includes(message.id),
+            thinkingExpanded: this.isThinkingExpanded(message),
+            isThinkingActive: this.isThinkingActive(message),
             onToggleThinking: () => { this.toggleThinking(message.id); }
           });
         }
@@ -3854,7 +3892,10 @@ struct Index {
     this.routeFailureText = '';
     this.messages = [];
     this.collapsedToolGroups = [];
+    this.activeThinkingId = '';
+    this.expandedThinkingIds = [];
     this.collapsedThinkingIds = [];
+    this.thinkingStartMs = 0;
     this.expandedToolIds = [];
     this.transcriptAutoScroll = true;
     this.composer = '';
@@ -4015,6 +4056,7 @@ struct Index {
         this.appendAssistantDelta(event);
         break;
       case SessionEventKind.ToolStarted:
+        this.finishActiveThinking();
         this.activeToolId = event.itemId ?? event.id;
         this.toolStartMs = Date.now();
         this.toolStartMap.set(this.activeToolId, this.toolStartMs);
@@ -4046,6 +4088,7 @@ struct Index {
         this.appendToolDelta(event);
         break;
       case SessionEventKind.ApprovalRequired:
+        this.finishActiveThinking();
         this.approval = {
           id: event.requestId ?? event.id,
           command: event.command ?? '',
@@ -4062,6 +4105,7 @@ struct Index {
         this.scheduleScrollToBottom(true);
         break;
       case SessionEventKind.ClarificationRequired:
+        this.finishActiveThinking();
         this.clarification = {
           id: event.requestId ?? event.id,
           question: event.question ?? event.text ?? '',
@@ -4128,6 +4172,7 @@ struct Index {
         }
         break;
       case SessionEventKind.TurnCompleted:
+        this.finishActiveThinking();
         this.isBusy = false;
         this.hasApproval = false;
         this.approvalConfirmPending = '';
@@ -4166,6 +4211,7 @@ struct Index {
         if (this.mode === 'local') { this.settleLocalTurn(event.text !== '任务已取消'); }
         break;
       case SessionEventKind.Error:
+        this.finishActiveThinking();
         this.isBusy = false;
         this.hasApproval = false;
         this.approvalConfirmPending = '';
@@ -4201,12 +4247,14 @@ struct Index {
   private appendThinkingDelta(event: SessionEvent): void {
     const messageId: string = event.itemId || this.activeAssistantId || 'assistant-' + Date.now();
     this.activeAssistantId = messageId;
+    const switchedMessage = this.activeThinkingId !== messageId;
+    this.activeThinkingId = messageId;
     const next: ChatMessage[] = this.messages.slice();
     let index = -1;
     for (let cursor = 0; cursor < next.length; cursor += 1) {
       if (next[cursor].id === messageId) { index = cursor; break; }
     }
-    if (index === -1 || this.thinkingStartMs === 0) {
+    if (index === -1 || switchedMessage || this.thinkingStartMs === 0) {
       this.thinkingStartMs = Date.now();
     }
     const elapsed = Math.max(0, Date.now() - this.thinkingStartMs);
@@ -4249,27 +4297,35 @@ struct Index {
         break;
       }
     }
+    let updatedText: string = event.text ?? '';
     if (index === -1) {
       next.push({
         id: messageId,
         role: MessageRole.Assistant,
         title: 'dda',
-        text: event.text ?? '',
+        text: updatedText,
         runId: this.activeRunId || undefined
       });
     } else {
       const existing: ChatMessage = next[index];
+      updatedText = (messageId === this.replaceAnswerId ? '' : existing.text) + (event.text ?? '');
       next[index] = {
         id: existing.id,
         role: existing.role,
         title: existing.title,
-        text: (messageId === this.replaceAnswerId ? '' : existing.text) + (event.text ?? ''),
+        text: updatedText,
         status: existing.status,
         images: existing.images,
         thinkingText: existing.thinkingText,
         thinkingDurationMs: existing.thinkingDurationMs,
         runId: existing.runId
       };
+    }
+    const inlineState = splitInlineThinking(updatedText);
+    if (inlineState.inThinking) {
+      this.activeThinkingId = messageId;
+    } else if ((event.text ?? '').length > 0 && this.activeThinkingId === messageId) {
+      this.finishActiveThinking();
     }
     this.messages = next;
     if (messageId === this.replaceAnswerId) { this.replaceAnswerId = ''; }

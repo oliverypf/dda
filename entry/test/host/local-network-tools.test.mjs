@@ -296,3 +296,71 @@ test('LocalModelTransport executes sync_repo and web_fetch end-to-end under FULL
   assert.deepEqual(parsedToolResult.added, ['/synced.ets']);
   assert.ok(events.some((e) => e.toolName === 'sync_repo'));
 });
+
+test('importFolder preserves .git/config and .git/HEAD without copying .git/objects, and runSyncRepo supports slash branches and remote persistence', async (t) => {
+  const sshUrl = parseGitRemoteUrl('ssh://git@github.com/acme/hmCodex.git');
+  assert.equal(sshUrl?.provider, 'github');
+  assert.equal(sshUrl?.owner, 'acme');
+  assert.equal(sshUrl?.repo, 'hmCodex');
+
+  const branch = 'fix/multi-session-isolation-and-git-scope';
+  const updatedContent = 'export const syncedFromSlashBranch = true;\n';
+  const seenUrls = [];
+  const { server, port, baseUrl } = await startServer((req, res) => {
+    seenUrls.push(req.url);
+    if (req.url === `/repos/acme/hmCodex/git/trees/${branch}?recursive=1`) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        sha: 'tree-slash',
+        tree: [{ path: 'README.md', type: 'blob', sha: gitBlobSha(updatedContent), size: Buffer.byteLength(updatedContent) }]
+      }));
+      return;
+    }
+    if (req.url === `/raw/acme/hmCodex/${branch}/README.md`) {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(updatedContent);
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+  t.after(() => server.close());
+
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-import-git-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+  const srcFolder = path.join(tmpRoot, 'external-repo');
+  const filesDir = path.join(tmpRoot, 'sandbox');
+  await fs.mkdir(filesDir, { recursive: true });
+  await fs.mkdir(path.join(srcFolder, '.git', 'objects'), { recursive: true });
+  await fs.writeFile(path.join(srcFolder, '.git', 'config'), `[remote "origin"]\n\turl = ${baseUrl}/acme/hmCodex.git\n`);
+  await fs.writeFile(path.join(srcFolder, '.git', 'HEAD'), `ref: refs/heads/${branch}\n`);
+  await fs.writeFile(path.join(srcFolder, '.git', 'objects', 'dummy'), 'should-not-import');
+  await fs.writeFile(path.join(srcFolder, 'README.md'), '# old\n');
+
+  // 1. importFolder copies .git/config and .git/HEAD while skipping .git/objects
+  const workspace = new LocalWorkspace({ filesDir }, 'p-403');
+  await workspace.initialize();
+  const imported = await workspace.importFolder(srcFolder);
+  assert.equal(imported.imported, 1);
+  assert.match(await workspace.read('/.git/config'), /acme\/hmCodex\.git/);
+  assert.equal((await workspace.read('/.git/HEAD')).trim(), `ref: refs/heads/${branch}`);
+  await assert.rejects(() => workspace.read('/.git/objects/dummy'));
+
+  // 2. runSyncRepo auto-detects slash branch and syncs without %2F encoding errors
+  const allow = [{ host: '127.0.0.1', port, scheme: 'http' }];
+  const syncRes = await runSyncRepo(workspace, allow);
+  assert.equal(syncRes.ok, true, syncRes.message);
+  assert.equal(syncRes.branch, branch);
+  assert.deepEqual(syncRes.updated, ['/README.md']);
+  assert.equal(await workspace.read('/README.md'), updatedContent);
+  assert.ok(seenUrls.includes(`/repos/acme/hmCodex/git/trees/${branch}?recursive=1`));
+  assert.ok(seenUrls.includes(`/raw/acme/hmCodex/${branch}/README.md`));
+
+  // 3. Even if /.git/config is deleted later, saved remote metadata allows automatic sync
+  await workspace.deleteFile('/.git/config');
+  await workspace.deleteFile('/.git/HEAD');
+  const secondStatus = await runSyncRepo(workspace, allow, '', '', 'status');
+  assert.equal(secondStatus.ok, true, secondStatus.message);
+  assert.equal(secondStatus.branch, branch);
+  assert.equal(secondStatus.unchangedCount, 1);
+});

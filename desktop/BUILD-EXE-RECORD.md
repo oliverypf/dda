@@ -1012,3 +1012,25 @@ npm run build:windows:full-local # 完整本地构建：Tauri CLI build --target
 - 安装包内容（由生成的 `nsis/x64/installer.nsi` 与打包资源目录核对）：已按 `tauri.conf.json` 的 `bundle.resources` 收录 `runtime/`（2,261 个文件，约 51.1 MB，含 `runtime/node_modules`）、`packages/harness-model`（5 个文件）、`resources`（1 个文件）。
 - 目录内另有陈旧的历史安装包（非本轮产物）：`dda_0.1.0_arm64-setup.exe`（2026-10-12）、`hmCodex_0.1.0_x64-setup.exe`（2026-10-03），请勿与本轮 x64 包混用。
 - 未覆盖：未执行安装包静默安装/卸载冒烟测试，未启动安装后的 GUI。
+
+## 2026-12-07 19:48 NSIS 安装包重打（本轮最新产物）
+
+- 需求：生成 Windows 安装包。`tauri.conf.json` 的 `bundle.targets` 仍为空数组，因此必须显式指定 NSIS 目标。
+- 命令（在 `desktop/` 执行）：`node node_modules/@tauri-apps/cli/tauri.js build --target x86_64-pc-windows-msvc --bundles nsis`
+  - 退出码 0，总耗时 270,837 ms（约 4 分 31 秒）
+  - 日志关键行：`Finished \`release\` profile [optimized] target(s) in 3m 10s` → `Built application at: ...\release\dda-desktop.exe` → `Patching ... with bundle type information: nsis` → `Target: x64` → `Running makensis to produce ...\bundle\nsis\dda_0.1.0_x64-setup.exe` → `Finished 1 bundle at:`
+- 前端产物本轮由 `beforeBuildCommand` 重建：`dist/index.html` 0.50 kB、`dist/assets/index-BhKADdu0.css` 91.51 kB、`dist/assets/index-BlcVpYXG.js` 561.60 kB（map 1,672.68 kB，90 个模块，537ms）。
+- Rust：5 条警告，与上一轮同源，不影响构建 —— `runtime_process_is_active`（lib.rs:1099）、`runtime_last_phase`（lib.rs:4601）、`should_isolate_in_worktree`（task_worktree.rs:59）、`prune_stale_clean_worktrees`（task_worktree.rs:73）均为 dead_code，另有链接器 stdout 非 UTF-8。
+- **安装包**：`desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/dda_0.1.0_x64-setup.exe`
+  - 8,683,030 字节（约 8.3 MB），文件时间 2026-12-07T11:48:40.529Z（本地 19:48）
+  - SHA-256 `59e024c36c2a5ab9a826338b5a22cd79212f3c19a60e8c3f26b27b403b0eebe4`
+  - PE 头（`workspace.inspect_binary`）：`format=PE`、`mz=MZ`、`peSignature=PE`、`machineHex=0x014c`、`architecture=X86`、`bits=32`、`subsystem=WINDOWS_GUI`、`dll=false`、`sectionCount=5`、`executable=true`（NSIS 自解压桩为 32 位引导程序，属正常；载荷应用为 x64）
+- 同轮裸 exe：`desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe`
+  - 12,501,504 字节，文件时间 2026-12-07T11:48:40.592Z，SHA-256 `ac235160a01fb81fdb10e988c6daa5d5d1309cf4520692096ba63a2894e5e13d`
+  - 内嵌前端校验：`dist/index.html` 声明 `assets/index-BlcVpYXG.js`，exe 内检索命中（`embedded=true`），即本轮安装包载荷与当前前端构建同源。
+- 安装包内容核对（生成脚本 `release/nsis/x64/installer.nsi`，627,668 字节）：
+  - `File` / `File /a` 指令共 2,208 条；`SetCompressor /SOLID "lzma"`
+  - 已收录 `packages/harness-model`（`package.json`、`src/event-kinds.mjs`、`src/exit-codes.mjs` 等）与 `runtime/src`（脚本内 `hasRuntimeRes=true`、`hasHarness=true`），与 `tauri.conf.json` 的 `bundle.resources` 一致
+  - 因 LZMA solid 压缩，安装包二进制内无法直接检索到 `index-BlcVpYXG.js` 明文（`chunkInSetup=false` 属压缩所致，不是缺件）；载荷同源性以上述裸 exe 内嵌 chunk 命中为准
+- 目录内另有陈旧历史安装包，非本轮产物，请勿混用：`dda_0.1.0_arm64-setup.exe`（6,776,870 字节）、`hmCodex_0.1.0_x64-setup.exe`（6,571,401 字节）。
+- 未覆盖：未执行安装包静默安装/卸载冒烟测试，未启动安装后的 GUI；安装包未做代码签名（`bundle.targets` 与签名配置未改）。

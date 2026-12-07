@@ -41,7 +41,9 @@ const pageModule = specifier => {
   return {};
 };
 const Page = compileFunction(outputText + '\nreturn Index;', ['exports', 'require', 'ViewPU', 'registerNamedRoute',
-  'ObservedPropertyObjectPU', 'ObservedPropertySimplePU'], { filename: file })({}, pageModule, class {}, () => {}, ObservedValue, ObservedValue);
+  'ObservedPropertyObjectPU', 'ObservedPropertySimplePU', 'Scroller'], { filename: file })(
+  {}, pageModule, class {}, () => {}, ObservedValue, ObservedValue, class { scrollEdge() {} }
+);
 const page = new Page(undefined, {});
 const filesDir = await mkdtemp(join(tmpdir(), 'dda-page-'));
 try {
@@ -139,8 +141,44 @@ try {
   assert.equal(keptEditable, 2);
   assert.equal(page.composer, '');
   assert.equal(page.queued.at(-1), 'queued by enter');
+
+  // Clarification submission via main composer resolves clarification instead of queueing.
+  const resolvedClarifications = [];
+  const steeredMessages = [];
+  page.session = {
+    currentThread: () => 'thread',
+    selectThread() {},
+    resolveClarification(id, answer) { resolvedClarifications.push({ id, answer }); },
+    steerTurn(text) { steeredMessages.push(text); return true; }
+  };
+  page.handleSessionEvent({
+    kind: SessionEventKind.ClarificationRequired,
+    id: 'clarify-1',
+    requestId: 'clarify-1',
+    question: '同步代码指哪一种操作？',
+    options: [{ optionId: 'option-1', label: 'git pull' }]
+  });
+  assert.equal(page.hasClarification, true);
+  page.composer = '这个项目的代码';
+  page.submitComposer(submitEvent);
+  assert.equal(page.hasClarification, false);
+  assert.equal(page.composer, '');
+  assert.deepEqual(resolvedClarifications, [{ id: 'clarify-1', answer: '这个项目的代码' }]);
+
+  // Mid-run steering from composer and from queued items.
+  page.composer = '先只检查 entry 目录';
+  page.steerComposer();
+  assert.equal(page.composer, '');
+  assert.equal(steeredMessages[0], '先只检查 entry 目录');
+  assert.equal(page.messages.at(-1).title, '插队消息');
+
+  const queuedBeforeSteer = page.queued.length;
+  page.steerFromQueue();
+  assert.equal(page.queued.length, queuedBeforeSteer - 1);
+  assert.equal(steeredMessages.at(-1), 'queued by enter');
+
   assert(!JSON.stringify(snapshots).includes('real local file'));
-  console.log('Compiled page callbacks passed: manual command, durable submission, gated recovery, role activity, enter-to-send and final-answer reconciliation.');
+  console.log('Compiled page callbacks passed: manual command, durable submission, gated recovery, role activity, clarification reply, mid-run steering, enter-to-send and final-answer reconciliation.');
 } finally {
   clearTimeout(page.saveTimer);
   await rm(filesDir, { recursive: true, force: true });

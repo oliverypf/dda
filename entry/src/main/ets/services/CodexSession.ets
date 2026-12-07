@@ -168,4 +168,11 @@ export class CodexSession {
       this.transport.resolveClarification(requestId, answer, selectedOptionId);
     }
   }
+
+  steerTurn(input: string): boolean {
+    if (this.connected && this.transport.steerTurn) {
+      return this.transport.steerTurn(input);
+    }
+    return false;
+  }
 }

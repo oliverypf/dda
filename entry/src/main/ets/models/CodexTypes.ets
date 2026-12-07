@@ -124,4 +124,5 @@ export interface CodexTransport {
   readFile(path: string): Promise<string>;
   resolveApproval(requestId: string, approved: boolean, displayedDigest?: string): void;
   resolveClarification?(requestId: string, answer: string, selectedOptionId?: string): void;
+  steerTurn?(input: string): boolean;
 }

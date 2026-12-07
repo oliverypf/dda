@@ -1464,11 +1464,11 @@ struct Index {
       if (this.hasApproval) {
         Button('查看待审批操作', { type: ButtonType.Normal }).height(26).fontSize(11).borderRadius(6)
           .backgroundColor($r('app.color.wb_warning_bg')).fontColor($r('app.color.wb_amber'))
-          .onClick(() => this.openPanel('操作权限'));
+          .onClick(() => { this.openPanel('任务对话'); this.scheduleScrollToBottom(true); });
       } else if (this.hasClarification) {
         Button('回答澄清问题', { type: ButtonType.Normal }).height(26).fontSize(11).borderRadius(6)
           .backgroundColor($r('app.color.wb_warning_bg')).fontColor($r('app.color.wb_amber'))
-          .onClick(() => this.openPanel('任务对话'));
+          .onClick(() => { this.openPanel('任务对话'); this.scheduleScrollToBottom(true); });
       } else if (this.availableWidth > 760) {
         Divider().vertical(true).height(14).color($r('app.color.wb_border')).margin({ left: 4, right: 4 });
         this.icon('shield', 14, $r('app.color.wb_secondary'));
@@ -2851,14 +2851,6 @@ struct Index {
           }.width('100%').padding(10).backgroundColor($r('app.color.wb_warning_bg'))
             .border({ width: 1, color: $r('app.color.wb_red'), radius: 6 });
         }
-        if (this.hasApproval) {
-          Text('审批与授权状态').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
-          this.buildApprovalCard();
-        }
-        if (this.hasClarification) {
-          Text('需要你补充后才能继续').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
-          this.buildClarificationCard();
-        }
         if (this.mode === 'local' && !this.model && !this.switching && this.hydrated) {
           this.actionRow('配置模型', '前往工作台设置连接自己的模型服务，即可开始本机任务', () => this.showSettings('model'));
         } else if (this.mode === 'local' && !this.hydrated && !this.switching) {
@@ -3056,6 +3048,10 @@ struct Index {
   @Builder
   private buildClarificationCard() {
     Column({ space: 8 }) {
+      Row({ space: 6 }) {
+        Circle().width(7).height(7).fill($r('app.color.wb_amber'));
+        Text('需要你补充后才能继续').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
+      }.alignItems(VerticalAlign.Center);
       Text(this.clarification.question).fontSize(13).lineHeight(21).fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.wb_text'));
       if (this.clarification.options.length > 0) {
@@ -3082,11 +3078,11 @@ struct Index {
           .enabled(this.clarificationDraft.trim().length > 0)
           .onClick(() => this.submitClarification(this.clarificationDraft.trim()));
       }.width('100%');
-      Text('可以选择上面的一项，或在下面输入说明后发送。这只补充任务目标，不会批准任何操作。')
+      Text('可以选择上面的一项，或在下面输入框直接回复。这只补充任务目标，不会批准任何操作。')
         .fontSize(11).fontColor($r('app.color.wb_muted'));
     }.width('100%').alignItems(HorizontalAlign.Start).padding(12)
       .backgroundColor($r('app.color.wb_user_bg'))
-      .border({ width: 1, color: $r('app.color.wb_blue'), radius: 6 });
+      .border({ width: 1, color: $r('app.color.wb_blue'), radius: 8 });
   }
 
   private estimatedContextUsedTokens(): number {
@@ -3192,12 +3188,28 @@ struct Index {
   @Builder
   private buildComposer() {
     Column({ space: 6 }) {
+      if (this.hasApproval) {
+        Column() {
+          this.buildApprovalCard();
+        }.width('100%').constraintSize({ maxWidth: 820 });
+      }
+      if (this.hasClarification) {
+        Column() {
+          this.buildClarificationCard();
+        }.width('100%').constraintSize({ maxWidth: 820 });
+      }
       Column() {
         if (this.mode === 'local' && this.queued.length) {
           Row({ space: 6 }) {
             Text('等待发送 ' + this.queued.length + ' 条 · ' + this.queued[0]).fontSize(12).layoutWeight(1)
               .fontColor($r('app.color.wb_secondary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
-            if (!this.isBusy) {
+            if (this.isBusy && !this.preparingTurn) {
+              if (this.hasClarification) {
+                this.smallAction('回复澄清', () => { this.useQueuedForClarification(); });
+              } else {
+                this.smallAction('立即插队', () => { this.steerFromQueue(); });
+              }
+            } else if (!this.isBusy) {
               this.smallAction('发送下一条', () => { this.sendPrompt(true); },
                 !this.checkpointState && !this.checkpointError && !this.checkpointLoading);
             }
@@ -3222,7 +3234,12 @@ struct Index {
           }.padding(6);
         }
         if (this.inputNotice) { Text(this.inputNotice).fontSize(12).fontColor($r('app.color.wb_red')).padding({ left: 12, top: 4 }); }
-        TextArea({ placeholder: '描述你要完成的任务', text: this.composer })
+        TextArea({
+          placeholder: this.hasClarification
+            ? '回答上面的澄清问题，发送后当前任务会继续'
+            : (this.mode === 'local' && this.isBusy ? '任务运行中：点“插队”立即干预，或发送排队' : '描述你要完成的任务'),
+          text: this.composer
+        })
           .id('task-input').enabled(!this.preparingTurn && !this.switching).width('100%').height(62).maxLength(8000)
           .padding({ left: 14, right: 14, top: 10, bottom: 4 })
           .fontSize(13).fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
@@ -3323,14 +3340,26 @@ struct Index {
               .accessibilityText('取消任务')
               .enabled(this.canCancelComposerRun())
               .onClick(() => this.cancelLocalTurn());
+            if (this.mode === 'local' && this.isBusy && !this.hasClarification) {
+              Button({ type: ButtonType.Normal }) {
+                Text('插队').fontSize(12).fontWeight(FontWeight.Medium)
+                  .fontColor(this.canSteerComposer() ? $r('app.color.wb_accent_text') : '#9AA4B1');
+              }.height(34).padding({ left: 12, right: 12 }).borderRadius(6)
+                .backgroundColor(this.canSteerComposer() ? $r('app.color.wb_selected') : '#F4F6F8')
+                .border({ width: 1, color: this.canSteerComposer() ? $r('app.color.wb_blue') : '#DFE3E8', radius: 6 })
+                .accessibilityText('插队发送给当前任务')
+                .enabled(this.canSteerComposer())
+                .onClick(() => this.steerComposer());
+            }
             Button({ type: ButtonType.Normal }) {
               Row({ space: 6 }) {
                 this.icon('send', 15, Color.White);
-                Text('发送').fontSize(12).fontWeight(FontWeight.Medium).fontColor(Color.White);
+                Text(this.hasClarification ? '回复' : (this.mode === 'local' && this.isBusy ? '排队' : '发送'))
+                  .fontSize(12).fontWeight(FontWeight.Medium).fontColor(Color.White);
               }.alignItems(VerticalAlign.Center);
             }.width(this.availableWidth > 760 ? 86 : 74).height(34).borderRadius(6)
               .backgroundColor(this.canSendComposer() ? $r('app.color.wb_blue') : '#AAB3BF')
-              .accessibilityText(this.mode === 'local' && this.isBusy ? '排队发送' : '发送任务')
+              .accessibilityText(this.hasClarification ? '发送澄清回复' : (this.mode === 'local' && this.isBusy ? '排队发送' : '发送任务'))
               .enabled(this.canSendComposer())
               .onClick(() => this.submitComposer());
           }.alignItems(VerticalAlign.Center);
@@ -3362,11 +3391,19 @@ struct Index {
 
   private canSendComposer(): boolean {
     if (this.switching || this.preparingTurn) { return false; }
+    if (this.hasClarification) {
+      return this.composer.trim().length > 0;
+    }
     if (this.mode === 'local' && this.isBusy) {
       return this.composer.trim().length > 0;
     }
     return !this.isBusy && !this.checkpointState && !this.checkpointLoading &&
       !this.checkpointError && (this.composer.trim().length > 0 || this.draftImages.length > 0);
+  }
+
+  private canSteerComposer(): boolean {
+    return this.mode === 'local' && this.isBusy && !this.preparingTurn && !this.switching &&
+      !this.hasClarification && this.composer.trim().length > 0;
   }
 
   private async addImages(): Promise<void> {
@@ -3399,8 +3436,61 @@ struct Index {
     this.queueSave();
   }
 
+  private steerCurrentTurn(text: string): boolean {
+    const value = text.trim();
+    if (!value || !this.isBusy || this.mode !== 'local') { return false; }
+    const accepted = this.session?.steerTurn(value) ?? this.localTransport?.steerTurn(value) ?? false;
+    if (!accepted) { return false; }
+    this.appendMessage({
+      id: 'steer-' + Date.now() + '-' + this.messages.length,
+      role: MessageRole.User,
+      title: '插队消息',
+      text: value,
+      runId: this.activeRunId || undefined
+    });
+    this.statusText = '已发送插队消息，将在下一轮优先处理';
+    this.queueSave();
+    return true;
+  }
+
+  private steerComposer(): void {
+    const value = this.composer.trim();
+    if (!this.canSteerComposer() || !value) { return; }
+    if (this.steerCurrentTurn(value)) {
+      this.composer = '';
+      this.queueSave();
+    } else {
+      this.queueFollowUp();
+    }
+  }
+
+  private steerFromQueue(): void {
+    if (!this.queued.length || !this.isBusy || this.preparingTurn || this.mode !== 'local') { return; }
+    const next = this.queued[0];
+    if (this.steerCurrentTurn(next)) {
+      this.queued = this.queued.slice(1);
+      this.queueSave();
+    }
+  }
+
+  private useQueuedForClarification(): void {
+    if (!this.queued.length || !this.hasClarification) { return; }
+    const next = this.queued[0];
+    this.queued = this.queued.slice(1);
+    this.submitClarification(next);
+  }
+
   private submitComposer(event?: SubmitEvent): void {
     if (this.switching || this.preparingTurn) {
+      event?.keepEditableState();
+      return;
+    }
+    if (this.hasClarification) {
+      const reply = this.composer.trim();
+      if (reply.length > 0) {
+        this.composer = '';
+        this.submitClarification(reply);
+      }
       event?.keepEditableState();
       return;
     }
@@ -3928,6 +4018,7 @@ struct Index {
         this.approvalConfirmPending = '';
         this.hasApproval = true;
         this.statusText = '等待确认';
+        this.scheduleScrollToBottom(true);
         break;
       case SessionEventKind.ClarificationRequired:
         this.clarification = {
@@ -3938,6 +4029,7 @@ struct Index {
         this.clarificationDraft = '';
         this.hasClarification = true;
         this.statusText = '等待补充说明';
+        this.scheduleScrollToBottom(true);
         break;
       case SessionEventKind.ToolCompleted:
         {

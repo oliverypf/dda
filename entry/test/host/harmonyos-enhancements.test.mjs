@@ -294,3 +294,78 @@ test('HarnessContract projects HarmonyOS events and read model conforming to con
   assert.equal(report.statusText.includes('abcdefgh12345678'), false);
   assert.equal(report.statusText.includes('sk-secretvalue123456'), false);
 });
+
+test('LocalModelTransport.steerTurn injects mid-run steering messages into the next round', async (t) => {
+  const dir = await fs.mkdtemp(join(tmpdir(), 'hm-steer-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: dir });
+  await workspace.initialize();
+  await workspace.createFile('/note.txt', 'hello steer');
+
+  let callCount = 0;
+  const receivedBodies = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    receivedBodies.push(body);
+    callCount += 1;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (callCount === 1) {
+      res.end(sse([
+        {
+          choices: [{
+            index: 0,
+            delta: {
+              tool_calls: [{
+                index: 0,
+                id: 'call_read',
+                type: 'function',
+                function: { name: 'read_file', arguments: JSON.stringify({ path: '/note.txt' }) }
+              }]
+            }
+          }]
+        },
+        { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }
+      ]));
+      return;
+    }
+    res.end(sse([
+      { choices: [{ index: 0, delta: { content: '已按插队要求处理完成。' } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }
+    ]));
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({ baseUrl: `http://127.0.0.1:${port}/v1`, model: 'test-model', apiKey: '' });
+  assert.equal(transport.steerTurn('idle message'), false);
+
+  const steeringNotices = [];
+  let steered = false;
+  await transport.connect((event) => {
+    if (event.kind === SessionEventKind.ApprovalRequired) {
+      transport.resolveApproval(event.requestId, true, event.digest);
+    }
+    if (event.kind === SessionEventKind.ToolStarted && !steered) {
+      steered = true;
+      assert.equal(transport.steerTurn('改用只读摘要，不要修改文件'), true);
+    }
+    if (event.kind === SessionEventKind.RoleActivity && /插队消息/u.test(event.text ?? '')) {
+      steeringNotices.push(event.text);
+    }
+  });
+
+  const threadId = await transport.startThread();
+  transport.prepareTurn([], '');
+  await transport.sendTurn(threadId, 'inspect note');
+
+  assert.equal(callCount, 2);
+  assert.equal(steeringNotices.length, 1);
+  const secondRoundMessages = receivedBodies[1].messages;
+  const steerMsg = secondRoundMessages.find((m) => m.role === 'user' && String(m.content).includes('HOST_USER_STEERING'));
+  assert.ok(steerMsg, 'Expected HOST_USER_STEERING user message in round 2');
+  assert.match(String(steerMsg.content), /改用只读摘要，不要修改文件/u);
+});

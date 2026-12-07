@@ -180,6 +180,7 @@ interface Turn {
   clarificationId?: string;
   answerClarification?: (reply: ClarificationAnswer) => void;
   clarificationCount: number;
+  steeringQueue: string[];
   routing?: LocalRoleOrchestrator;
   usage?: ModelUsage;
 }
@@ -455,6 +456,14 @@ export class LocalModelTransport implements CodexTransport {
     }
   }
 
+  steerTurn(input: string): boolean {
+    const turn = this.current;
+    const cleaned = input.trim();
+    if (!turn || turn.cancelled || !cleaned) { return false; }
+    turn.steeringQueue.push(cleaned.slice(0, 4000));
+    return true;
+  }
+
   cancelTurn(): void {
     const turn = this.current;
     if (!turn) { return; }
@@ -533,6 +542,7 @@ export class LocalModelTransport implements CodexTransport {
     this.images = [];
     const turn: Turn = { id: this.preparedRunId || 'local-turn-' + util.generateRandomUUID(), threadId: threadId, cancelled: false,
       clarificationCount: 0,
+      steeringQueue: [],
       usage: resume ? undefined : { inputTokens: 0, outputTokens: 0, cachedTokens: 0 } };
     this.preparedRunId = '';
     const journal = new LocalRunJournal(this.workspace, threadId);
@@ -749,6 +759,23 @@ export class LocalModelTransport implements CodexTransport {
     }
   }
 
+  private drainSteeringMessages(turn: Turn, messages: ModelMessage[]): number {
+    if (!turn.steeringQueue.length) { return 0; }
+    const texts = turn.steeringQueue.splice(0, turn.steeringQueue.length)
+      .map((item: string) => item.trim())
+      .filter((item: string) => item.length > 0);
+    if (!texts.length) { return 0; }
+    const combined = texts.map((entry: string, idx: number) =>
+      (texts.length > 1 ? (idx + 1) + '. ' + entry : entry)).join('\n');
+    messages.push({
+      role: 'user',
+      content: 'HOST_USER_STEERING: Live mid-run user course correction received. Prioritize and apply these instructions before concluding:\n\n' + combined.slice(0, 4000)
+    });
+    this.emit(turn, SessionEventKind.RoleActivity,
+      '已收到插队消息（' + texts.length + ' 条），正在优先处理：' + combined.slice(0, 120));
+    return texts.length;
+  }
+
   private async executeStage(turn: Turn, ctx: RunContext, config: LocalModelConfig, messages: ModelMessage[],
     origin: string): Promise<void> {
     const maxRounds = config.taskBudget?.maxToolRounds && config.taskBudget.maxToolRounds > 0 ?
@@ -760,6 +787,7 @@ export class LocalModelTransport implements CodexTransport {
       if (maxTokens > 0 && turn.usage && (turn.usage.inputTokens + turn.usage.outputTokens) >= maxTokens) {
         throw new Error('已达到任务 Token 用量上限（' + maxTokens + '），任务已停止。');
       }
+      this.drainSteeringMessages(turn, messages);
       this.compactMessages(turn, messages, config);
       const itemId = turn.id + '-answer-' + (ctx.state.round + 1);
       const failedChecks = this.unverified(ctx.state);
@@ -775,6 +803,12 @@ export class LocalModelTransport implements CodexTransport {
       this.ensureActive(turn);
       ctx.state.round++;
       if (!answer.tool_calls?.length) {
+        if (turn.steeringQueue.length > 0 && ctx.state.round < maxRounds) {
+          messages.push(answer);
+          this.drainSteeringMessages(turn, messages);
+          ctx.state = await ctx.journal.save(ctx.state);
+          continue;
+        }
         ctx.state.draft = this.publicText(answer.content, config);
         if (ctx.state.role === 'executor-only' && failedChecks.length) {
           ctx.state.feedback = '本机检查尚未通过：' + failedChecks.join('、');
@@ -796,6 +830,7 @@ export class LocalModelTransport implements CodexTransport {
     // Graceful loop-limit convergence: run one final synthesis round with tools disabled (aligned with Windows task-runner).
     this.ensureActive(turn);
     try {
+      this.drainSteeringMessages(turn, messages);
       this.compactMessages(turn, messages, config);
       messages.push({ role: 'user', content: HOST_LOOP_LIMIT_SYNTHESIS });
       const synthesisItemId = turn.id + '-answer-synthesis';

@@ -12,7 +12,60 @@ const GIT_GLOBAL_VALUE_FLAGS = new Set([
 ]);
 
 const GIT_COMMIT_MESSAGE_FLAGS = new Set(['-m', '--message']);
-const STRAY_BULLET_ARG_RE = /^-[ \t]+\S/u;
+const GIT_COMMIT_VALUE_FLAGS = new Set([
+  '-F', '--file',
+  '-C', '--reuse-message',
+  '-c', '--reedit-message',
+  '--fixup', '--squash',
+  '-t', '--template',
+  '--author', '--date',
+  '--cleanup', '--trailer',
+  '--pathspec-from-file'
+]);
+const DASH_BULLET_ARG_RE = /^-[ \t]+\S/u;
+const OTHER_BULLET_ARG_RE = /^(?:\*[ \t]+\S|[•·▪▸‣◦][ \t]*\S)/u;
+const NUMBERED_LIST_ARG_RE = /^(?:\(\d+\)|\d+[)）、])[ \t]*\S/u;
+const DOT_NUMBERED_LIST_ARG_RE = /^\d+\.[ \t]+\S/u;
+const DOT_NUMBERED_LIST_PREFIX_RE = /^\d+\.[ \t]+/u;
+const PATHSPEC_PREFIX_RE = /^(?:\.\.?[/\\]|[/\\]|[A-Za-z]:[/\\]|:\()/u;
+const SIMPLE_FILE_EXT_RE = /\.[A-Za-z0-9]{1,8}$/u;
+const PROSE_PUNCTUATION_RE = /(?:[。；：]|(?:^|[^\s])[;:][ \t]+\S|[A-Za-z\u4e00-\u9fff]\.[ \t]+[A-Z\u4e00-\u9fff])/u;
+
+const isCommitMessageFlagToken = (token) => (
+  GIT_COMMIT_MESSAGE_FLAGS.has(token)
+  || token.startsWith('--message=')
+  || (token.startsWith('-m') && token.length > 2)
+);
+
+const classifyStrayCommitMessageArg = (token, { prevMessage = '', hasFollowingMessageFlag = false } = {}) => {
+  if (DASH_BULLET_ARG_RE.test(token) || OTHER_BULLET_ARG_RE.test(token)) {
+    return 'bullet';
+  }
+  if (!token || token.startsWith('-') || PATHSPEC_PREFIX_RE.test(token)) {
+    return null;
+  }
+  if (/[\r\n]/u.test(token)) {
+    return 'paragraph';
+  }
+  if (NUMBERED_LIST_ARG_RE.test(token)) {
+    return 'paragraph';
+  }
+  if (DOT_NUMBERED_LIST_ARG_RE.test(token)) {
+    const prevIsDotNumbered = /^\s*\d+\.[ \t]+\S/mu.test(prevMessage);
+    const body = token.replace(DOT_NUMBERED_LIST_PREFIX_RE, '');
+    if (hasFollowingMessageFlag || prevIsDotNumbered || PROSE_PUNCTUATION_RE.test(body) || !SIMPLE_FILE_EXT_RE.test(token)) {
+      return 'paragraph';
+    }
+    return null;
+  }
+  if (PROSE_PUNCTUATION_RE.test(token) && (!SIMPLE_FILE_EXT_RE.test(token) || /\s/u.test(token))) {
+    return 'paragraph';
+  }
+  if (hasFollowingMessageFlag && /\s/u.test(token) && !SIMPLE_FILE_EXT_RE.test(token)) {
+    return 'paragraph';
+  }
+  return null;
+};
 
 const parseGitCommandArgv = (command, args = []) => {
   const base = String(command ?? '').trim().replaceAll('\\', '/').split('/').pop()?.replace(/\.(?:exe|cmd|bat)$/iu, '').toLowerCase() || '';
@@ -31,15 +84,18 @@ const parseGitCommandArgv = (command, args = []) => {
 };
 
 /**
- * Repair an unambiguous `git commit -m` argv mistake where a model emits
- * markdown bullet lines (`"- item"`) as standalone argv entries after `-m <msg>`
- * instead of joining them with `\n` or prefixing each with `-m`.
+ * Repair unambiguous `git commit -m` argv mistakes where a model emits extra
+ * bullet lines (`"- item"`, `"* item"`, `"• item"`), numbered list items
+ * (`"2) ..."`, `"2. ..."`), or stray prose paragraphs as standalone positional
+ * argv entries after `-m <msg>` instead of joining them with `\n` or prefixing
+ * each with `-m`.
  *
- * Before `--`, a token starting with `"- "` (dash + whitespace) is NEVER a valid
- * Git flag or pathspec — Git unconditionally aborts with exit code 129
- * (`error: unknown switch ' '`). Folding such bullet tokens into the preceding
- * `-m` message preserves user intent safely without touching valid flags,
- * `--` pathspecs, or non-dash positional pathspecs.
+ * Without normalization, Git aborts with exit code 129 (`unknown switch ' '`)
+ * for dash bullets or exit code 1 (`error: pathspec '...' did not match any
+ * file(s) known to git`) for numbered/prose paragraphs. Folding such tokens
+ * into the preceding `-m` message preserves user intent safely without touching
+ * valid flags, flag values (`--author`, `--trailer`, `-F`, etc.), `--`
+ * pathspecs, or ordinary file pathspecs.
  */
 export const normalizeShellCommandArgs = (command, args) => {
   if (!Array.isArray(args) || args.length < 4 || !args.every((item) => typeof item === 'string')) {
@@ -50,10 +106,29 @@ export const normalizeShellCommandArgs = (command, args) => {
     return { args, normalized: [] };
   }
 
+  let lastMessageFlagIndex = -1;
+  for (let i = parsed.subIndex + 1; i < args.length; i += 1) {
+    const tok = args[i];
+    if (tok === '--') break;
+    if (GIT_COMMIT_MESSAGE_FLAGS.has(tok) && i + 1 < args.length) {
+      lastMessageFlagIndex = i;
+      i += 1;
+      continue;
+    }
+    if (GIT_COMMIT_VALUE_FLAGS.has(tok) && i + 1 < args.length) {
+      i += 1;
+      continue;
+    }
+    if (isCommitMessageFlagToken(tok)) {
+      lastMessageFlagIndex = i;
+    }
+  }
+
   const nextArgs = [];
   let lastMessageValueIndex = -1;
   let lastMessageInlinePrefix = '';
   let mergedBullets = 0;
+  let mergedParagraphs = 0;
   let afterDoubleDash = false;
 
   for (let i = 0; i < args.length; i += 1) {
@@ -91,26 +166,45 @@ export const normalizeShellCommandArgs = (command, args) => {
       lastMessageInlinePrefix = '-m';
       continue;
     }
-    if (lastMessageValueIndex >= 0 && STRAY_BULLET_ARG_RE.test(token)) {
-      const prev = nextArgs[lastMessageValueIndex];
-      if (lastMessageInlinePrefix) {
-        const body = prev.slice(lastMessageInlinePrefix.length);
-        nextArgs[lastMessageValueIndex] = `${lastMessageInlinePrefix}${body}\n${token}`;
-      } else {
-        nextArgs[lastMessageValueIndex] = `${prev}\n${token}`;
-      }
-      mergedBullets += 1;
+    if (GIT_COMMIT_VALUE_FLAGS.has(token) && i + 1 < args.length) {
+      nextArgs.push(token);
+      i += 1;
+      nextArgs.push(args[i]);
       continue;
+    }
+    if (lastMessageValueIndex >= 0) {
+      const prevRaw = nextArgs[lastMessageValueIndex];
+      const prevMessage = lastMessageInlinePrefix ? prevRaw.slice(lastMessageInlinePrefix.length) : prevRaw;
+      const strayKind = classifyStrayCommitMessageArg(token, {
+        prevMessage,
+        hasFollowingMessageFlag: i < lastMessageFlagIndex
+      });
+      if (strayKind) {
+        if (lastMessageInlinePrefix) {
+          nextArgs[lastMessageValueIndex] = `${lastMessageInlinePrefix}${prevMessage}\n${token}`;
+        } else {
+          nextArgs[lastMessageValueIndex] = `${prevRaw}\n${token}`;
+        }
+        if (strayKind === 'bullet') {
+          mergedBullets += 1;
+        } else {
+          mergedParagraphs += 1;
+        }
+        continue;
+      }
     }
     nextArgs.push(token);
   }
 
-  if (mergedBullets === 0) {
+  if (mergedBullets === 0 && mergedParagraphs === 0) {
     return { args, normalized: [] };
   }
+  const normalized = [];
+  if (mergedBullets > 0) normalized.push(`git-commit-merge-bullets:${mergedBullets}`);
+  if (mergedParagraphs > 0) normalized.push(`git-commit-merge-paragraphs:${mergedParagraphs}`);
   return {
     args: nextArgs,
-    normalized: [`git-commit-merge-bullets:${mergedBullets}`]
+    normalized
   };
 };
 

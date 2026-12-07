@@ -139,6 +139,55 @@ test('CLI diagnostics classify git syntax/network failures and circuit-break rep
   assert.deepEqual(untouched.normalized, []);
   assert.deepEqual(untouched.args, ['commit', '-m', 'feat: x', 'src/index.mjs']);
 
+  // Folds stray numbered list items (e.g. "2) ...") omitted without -m into the preceding -m paragraph,
+  // reproducing the real-world pathspec failure from multi-paragraph git commit calls.
+  const repairedNumbered = normalizeShellCommandArgs('git', [
+    'commit',
+    '-m', 'fix(harmonyos): 修复思考过程流式折叠切换与 sync_repo 远程地址自动检测',
+    '-m', '1) 思考过程：新增 activeThinkingId/expandedThinkingIds。',
+    '2) sync_repo：importFolder 保留 .git/config 与 .git/HEAD；提示语同步更新。',
+    '-m', '测试：新增导入保真与远端缓存回退用例。'
+  ]);
+  assert.deepEqual(repairedNumbered.normalized, ['git-commit-merge-paragraphs:1']);
+  assert.deepEqual(repairedNumbered.args, [
+    'commit',
+    '-m', 'fix(harmonyos): 修复思考过程流式折叠切换与 sync_repo 远程地址自动检测',
+    '-m', '1) 思考过程：新增 activeThinkingId/expandedThinkingIds。\n2) sync_repo：importFolder 保留 .git/config 与 .git/HEAD；提示语同步更新。',
+    '-m', '测试：新增导入保真与远端缓存回退用例。'
+  ]);
+
+  // Folds dot-numbered continuations, unicode/star bullets, and prose paragraphs sandwiched before another -m.
+  const repairedMixed = normalizeShellCommandArgs('git', [
+    'commit',
+    '-m', '1. first change',
+    '2. second change',
+    '* third bullet',
+    'extra summary paragraph without flag',
+    '-m', 'footer: done'
+  ]);
+  assert.deepEqual(repairedMixed.normalized, ['git-commit-merge-bullets:1', 'git-commit-merge-paragraphs:2']);
+  assert.deepEqual(repairedMixed.args, [
+    'commit',
+    '-m', '1. first change\n2. second change\n* third bullet\nextra summary paragraph without flag',
+    '-m', 'footer: done'
+  ]);
+
+  // Preserves valid file pathspecs (including spaces, git magic, Windows paths, and `--` args) and flag values.
+  const untouchedSafeCases = [
+    ['commit', '-m', 'feat: x', 'docs/my report.md'],
+    ['commit', '-m', 'feat: x', '2. Notes.md'],
+    ['commit', '-m', 'feat: x', ':(exclude)dist/bundle.js'],
+    ['commit', '-m', 'feat: x', 'C:\\Users\\User\\repo\\file.txt'],
+    ['commit', '-m', 'feat: x', '--author', 'John Doe <john@example.com>'],
+    ['commit', '-m', 'feat: x', '--trailer', 'Co-authored-by: Alice <alice@example.com>'],
+    ['commit', '-m', 'feat: x', '--', '2) literal file.txt']
+  ];
+  for (const argv of untouchedSafeCases) {
+    const res = normalizeShellCommandArgs('git', argv);
+    assert.deepEqual(res.normalized, [], `expected untouched for ${JSON.stringify(argv)}`);
+    assert.deepEqual(res.args, argv);
+  }
+
   const modelNorm = normalizeModelToolArguments('shell.execute', {
     command: 'git.exe',
     args: ['-C', 'sub', 'commit', '--message=feat: title', '- bullet 1', '- bullet 2']

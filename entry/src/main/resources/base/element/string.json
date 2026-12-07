@@ -11,6 +11,18 @@
     {
       "name": "EntryAbility_label",
       "value": "dda"
+    },
+    {
+      "name": "reason_read_write_documents",
+      "value": "用于直接读写「文档」目录中的本机代码工作区与 Git 配置"
+    },
+    {
+      "name": "reason_read_write_download",
+      "value": "用于直接读写「下载」目录中的本机代码工作区与 Git 配置"
+    },
+    {
+      "name": "reason_read_write_desktop",
+      "value": "用于直接读写「桌面」目录中的本机代码工作区与 Git 配置"
     }
   ]
 }

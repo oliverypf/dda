@@ -1,4 +1,4 @@
-import { common } from '@kit.AbilityKit';
+import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 import { fileIo as fs, fileShare, fileUri, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -105,6 +105,47 @@ async function activateFolderPermission(uri: string): Promise<void> {
     await fileShare.activatePermission([roPolicy]);
   } catch (_) {
     // Best-effort activation; caller will verify direct directory readability.
+  }
+}
+
+function publicDirectoryPermissionForPath(sourcePath: string): Permissions | undefined {
+  const normalized = sourcePath.trim().replace(/\/+$/, '');
+  if (/\/Documents(?:\/|$)/.test(normalized)) {
+    return 'ohos.permission.READ_WRITE_DOCUMENTS_DIRECTORY';
+  }
+  if (/\/Download(?:\/|$)/.test(normalized)) {
+    return 'ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY';
+  }
+  if (/\/Desktop(?:\/|$)/.test(normalized)) {
+    return 'ohos.permission.READ_WRITE_DESKTOP_DIRECTORY';
+  }
+  return undefined;
+}
+
+async function requestPublicDirectoryPermission(context: common.UIAbilityContext, sourcePath: string): Promise<boolean> {
+  const permission = publicDirectoryPermissionForPath(sourcePath);
+  if (!permission || !context) {
+    return false;
+  }
+  try {
+    const manager = abilityAccessCtrl.createAtManager();
+    const result = await manager.requestPermissionsFromUser(context, [permission]);
+    return Array.isArray(result.authResults) && result.authResults.length > 0 && result.authResults[0] === 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function canReadExternalDirectory(dirPath: string): Promise<boolean> {
+  try {
+    const stat = await fs.lstat(dirPath);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) {
+      return false;
+    }
+    await fs.listFile(dirPath);
+    return true;
+  } catch (_) {
+    return false;
   }
 }
 
@@ -225,14 +266,17 @@ export class LocalWorkspace {
         }
       }
       if (uri) { await activateFolderPermission(uri); }
-      try {
-        const stat = await fs.lstat(this.sourcePath);
-        if (stat.isDirectory() && !stat.isSymbolicLink()) {
-          await fs.listFile(this.sourcePath);
-          this.root = this.sourcePath;
-          this.externalRootActive = true;
+      let accessible = await canReadExternalDirectory(this.sourcePath);
+      if (!accessible) {
+        const granted = await requestPublicDirectoryPermission(this.context, this.sourcePath);
+        if (granted) {
+          accessible = await canReadExternalDirectory(this.sourcePath);
         }
-      } catch (_) {
+      }
+      if (accessible) {
+        this.root = this.sourcePath;
+        this.externalRootActive = true;
+      } else {
         this.root = this.sandboxRoot;
         this.externalRootActive = false;
       }

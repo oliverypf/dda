@@ -2921,6 +2921,12 @@ struct Index {
         } else if (this.mode === 'local' && !this.hydrated && !this.switching) {
           this.actionRow('重新加载本机工作台', this.statusText, () => { this.restoreLocalWorkbench(); });
         }
+        if (this.mode === 'local' && this.hydrated && !this.switching &&
+          this.currentProjectSourcePath() && !this.workspaceExternalActive) {
+          this.actionRow('授权直连原目录',
+            '当前项目正在使用本地副本（未直连 ' + this.currentProjectSourcePath() + '），点击授权后可直接读取 .git 配置并同步代码',
+            () => { this.reauthorizeProjectFolder(); });
+        }
         if (this.messages.length > 0) {
           Column() {
             ForEach(this.groupedTimelineEntries(), (entry: TimelineEntry) => {

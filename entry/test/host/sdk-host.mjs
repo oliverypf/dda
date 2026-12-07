@@ -108,6 +108,13 @@ const asset = {
 };
 
 const kits = {
+  '@kit.AbilityKit': {
+    abilityAccessCtrl: {
+      createAtManager: () => ({
+        requestPermissionsFromUser: async () => ({ authResults: [-1] })
+      })
+    }
+  },
   '@kit.NetworkKit': { http: { RequestMethod: { GET: 'GET', POST: 'POST' }, createHttp: () => new HttpRequest() } },
   '@kit.CoreFileKit': { fileIo },
   '@kit.ArkTS': {

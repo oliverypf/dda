@@ -1,0 +1,298 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { loadArkTS } from './sdk-host.mjs';
+
+const shared = loadArkTS('@dda/workbench-shared');
+const { LocalWorkspace } = loadArkTS('services/LocalWorkspace');
+const { LocalModelTransport } = loadArkTS('services/LocalModelTransport');
+const {
+  runWebFetch,
+  runWebSearch,
+  runSyncRepo,
+  parseGitRemoteUrl,
+  extractReadableText
+} = loadArkTS('services/LocalNetworkTools');
+
+function gitBlobSha(text) {
+  const bytes = Buffer.from(text, 'utf8');
+  return createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+}
+
+function startServer(handler) {
+  return new Promise((resolve) => {
+    const server = http.createServer(handler);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve({ server, port: addr.port, baseUrl: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+test('network target allowlist matching covers wildcard, exact host, subdomain, scheme, port and methods', () => {
+  assert.equal(shared.isNetworkTargetAllowed([{ host: '*' }], { host: 'example.com', scheme: 'https', method: 'GET' }), true);
+  assert.equal(shared.isNetworkTargetAllowed([], { host: 'example.com', scheme: 'https', method: 'GET' }), false);
+  assert.equal(
+    shared.isNetworkTargetAllowed([{ host: 'api.github.com', scheme: 'https', methods: ['GET'] }],
+      { host: 'api.github.com', scheme: 'https', method: 'GET' }),
+    true
+  );
+  assert.equal(
+    shared.isNetworkTargetAllowed([{ host: 'api.github.com', scheme: 'https', methods: ['GET'] }],
+      { host: 'api.github.com', scheme: 'https', method: 'POST' }),
+    false
+  );
+  assert.equal(
+    shared.isNetworkTargetAllowed([{ host: '*.github.com' }],
+      { host: 'api.github.com', scheme: 'https', method: 'GET' }),
+    true
+  );
+  assert.equal(shared.isExplicitlyAllowlistedHost([{ host: '*' }], '127.0.0.1'), false);
+  assert.equal(shared.isExplicitlyAllowlistedHost([{ host: '127.0.0.1' }], '127.0.0.1'), true);
+});
+
+test('parseGitRemoteUrl parses GitHub, Gitee, SSH and custom HTTP repositories', () => {
+  const gh = parseGitRemoteUrl('git@github.com:acme/hmCodex.git');
+  assert.equal(gh.provider, 'github');
+  assert.equal(gh.apiBase, 'https://api.github.com/repos/acme/hmCodex');
+  assert.equal(gh.rawBase, 'https://raw.githubusercontent.com/acme/hmCodex');
+
+  const gitee = parseGitRemoteUrl('https://gitee.com/acme/hmCodex.git');
+  assert.equal(gitee.provider, 'gitee');
+  assert.equal(gitee.apiBase, 'https://gitee.com/api/v5/repos/acme/hmCodex');
+  assert.equal(gitee.rawBase, 'https://gitee.com/acme/hmCodex/raw');
+
+  const custom = parseGitRemoteUrl('http://127.0.0.1:9999/acme/hmCodex.git');
+  assert.equal(custom.provider, 'custom');
+  assert.equal(custom.apiBase, 'http://127.0.0.1:9999/repos/acme/hmCodex');
+  assert.equal(custom.rawBase, 'http://127.0.0.1:9999/raw/acme/hmCodex');
+});
+
+test('runWebFetch respects networkTargets, blocks loopback under wildcard *, and extracts HTML text', async (t) => {
+  const { server, port, baseUrl } = await startServer((req, res) => {
+    if (req.url === '/doc') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<html><head><title>HarmonyOS Doc</title><style>body{color:red}</style></head><body><h1>Hello</h1><script>evil()</script><p>World &amp; ArkTS</p></body></html>');
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+  t.after(() => server.close());
+
+  // Wildcard * must still block loopback SSRF
+  const blockedSsrf = await runWebFetch(`${baseUrl}/doc`, [{ host: '*' }]);
+  assert.equal(blockedSsrf.ok, false);
+  assert.equal(blockedSsrf.errorCode, 'NETWORK_POLICY_BLOCKED');
+
+  // Empty allowlist [] blocks all network
+  const blockedClosed = await runWebFetch(`${baseUrl}/doc`, []);
+  assert.equal(blockedClosed.ok, false);
+  assert.equal(blockedClosed.errorCode, 'NETWORK_POLICY_BLOCKED');
+
+  // Explicitly allowlisted loopback succeeds and strips scripts/styles
+  const allowed = await runWebFetch(`${baseUrl}/doc`, [{ host: '127.0.0.1', port, scheme: 'http', methods: ['GET'] }]);
+  assert.equal(allowed.ok, true);
+  assert.equal(allowed.status, 200);
+  assert.equal(allowed.title, 'HarmonyOS Doc');
+  assert.match(allowed.text, /Hello/);
+  assert.match(allowed.text, /World & ArkTS/);
+  assert.doesNotMatch(allowed.text, /evil\(\)/);
+});
+
+test('runWebSearch parses Exa JSON-RPC results via configured endpoint', async (t) => {
+  const { server, port, baseUrl } = await startServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body);
+      assert.equal(parsed.params.name, 'web_search_exa');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          content: [{
+            type: 'text',
+            text: 'Title: ArkTS Guide\nURL: https://example.com/arkts\nText: HarmonyOS ArkTS overview.\n\nTitle: NetworkKit\nURL: https://example.com/net\nText: HTTP request API.'
+          }]
+        }
+      }));
+    });
+  });
+  t.after(() => server.close());
+
+  const result = await runWebSearch('HarmonyOS ArkTS', 'exa', [{ host: '127.0.0.1', port, scheme: 'http' }], `${baseUrl}/mcp`);
+  assert.equal(result.ok, true);
+  assert.equal(result.engine, 'exa');
+  assert.equal(result.results.length, 2);
+  assert.equal(result.results[0].title, 'ArkTS Guide');
+  assert.equal(result.results[0].url, 'https://example.com/arkts');
+});
+
+test('runSyncRepo auto-detects /.git/config and /.git/HEAD, checks status, and pulls changed/new files', async (t) => {
+  const remoteFiles = {
+    'README.md': '# Updated README\n',
+    'src/app.ets': 'export const version = 2;\n',
+    'src/same.ets': 'export const same = true;\n'
+  };
+  const { server, port, baseUrl } = await startServer((req, res) => {
+    if (req.url === '/repos/acme/demo/git/trees/main?recursive=1') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        sha: 'abc123',
+        tree: Object.entries(remoteFiles).map(([filePath, content]) => ({
+          path: filePath,
+          type: 'blob',
+          sha: gitBlobSha(content),
+          size: Buffer.byteLength(content, 'utf8')
+        }))
+      }));
+      return;
+    }
+    const rawPrefix = '/raw/acme/demo/main/';
+    if (req.url.startsWith(rawPrefix)) {
+      const relPath = decodeURIComponent(req.url.slice(rawPrefix.length));
+      if (Object.hasOwn(remoteFiles, relPath)) {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(remoteFiles[relPath]);
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+  t.after(() => server.close());
+
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-sync-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: root }, 'p-401');
+  await workspace.initialize();
+  await workspace.createFile('/.git/config', `[remote "origin"]\n\turl = ${baseUrl}/acme/demo.git\n`);
+  await workspace.createFile('/.git/HEAD', 'ref: refs/heads/main\n');
+  await workspace.createFile('/README.md', '# Old README\n');
+  await workspace.createFile('/src/same.ets', 'export const same = true;\n');
+
+  const allow = [{ host: '127.0.0.1', port, scheme: 'http' }];
+
+  // Status mode: detects 1 added (src/app.ets), 1 updated (README.md), 1 unchanged (src/same.ets) without writing
+  const statusRes = await runSyncRepo(workspace, allow, '', '', 'status');
+  assert.equal(statusRes.ok, true);
+  assert.equal(statusRes.branch, 'main');
+  assert.deepEqual(statusRes.added, ['/src/app.ets']);
+  assert.deepEqual(statusRes.updated, ['/README.md']);
+  assert.equal(statusRes.unchangedCount, 1);
+  assert.equal(await workspace.read('/README.md'), '# Old README\n');
+
+  // Pull mode: applies added & updated files atomically
+  const pullRes = await runSyncRepo(workspace, allow, '', '', 'pull');
+  assert.equal(pullRes.ok, true);
+  assert.deepEqual(pullRes.added, ['/src/app.ets']);
+  assert.deepEqual(pullRes.updated, ['/README.md']);
+  assert.equal(pullRes.unchangedCount, 1);
+  assert.equal(await workspace.read('/README.md'), '# Updated README\n');
+  assert.equal(await workspace.read('/src/app.ets'), 'export const version = 2;\n');
+
+  // Second status check: everything unchanged
+  const afterRes = await runSyncRepo(workspace, allow, '', '', 'status');
+  assert.equal(afterRes.ok, true);
+  assert.deepEqual(afterRes.added, []);
+  assert.deepEqual(afterRes.updated, []);
+  assert.equal(afterRes.unchangedCount, 3);
+});
+
+test('LocalModelTransport executes sync_repo and web_fetch end-to-end under FULL_ACCESS', async (t) => {
+  const remoteFile = 'export const synced = true;\n';
+  let modelRound = 0;
+  let capturedToolOutputs = [];
+
+  const { server, port, baseUrl } = await startServer((req, res) => {
+    if (req.url === '/v1/chat/completions') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        const payload = JSON.parse(body);
+        const toolMsgs = payload.messages.filter((m) => m.role === 'tool');
+        capturedToolOutputs = toolMsgs.map((m) => m.content);
+        modelRound++;
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (modelRound === 1) {
+          const chunk = {
+            choices: [{
+              index: 0,
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'call-sync-1',
+                  type: 'function',
+                  function: { name: 'sync_repo', arguments: JSON.stringify({}) }
+                }]
+              },
+              finish_reason: 'tool_calls'
+            }]
+          };
+          res.write(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+          res.end();
+          return;
+        }
+        const finalChunk = {
+          choices: [{
+            index: 0,
+            delta: { content: '代码已同步完成。' },
+            finish_reason: 'stop'
+          }]
+        };
+        res.write(`data: ${JSON.stringify(finalChunk)}\n\ndata: [DONE]\n\n`);
+        res.end();
+      });
+      return;
+    }
+    if (req.url === '/repos/acme/hmCodex/git/trees/main?recursive=1') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        sha: 'tree1',
+        tree: [{ path: 'synced.ets', type: 'blob', sha: gitBlobSha(remoteFile), size: Buffer.byteLength(remoteFile) }]
+      }));
+      return;
+    }
+    if (req.url === '/raw/acme/hmCodex/main/synced.ets') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(remoteFile);
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+  t.after(() => server.close());
+
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-transport-sync-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: root }, 'p-402');
+  await workspace.initialize();
+  await workspace.createFile('/.git/config', `[remote "origin"]\n\turl = ${baseUrl}/acme/hmCodex.git\n`);
+  await workspace.createFile('/.git/HEAD', 'ref: refs/heads/main\n');
+
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({
+    baseUrl: `${baseUrl}/v1`,
+    model: 'test-model',
+    apiKey: 'test-key',
+    accessMode: shared.ACCESS_MODE_FULL_ACCESS,
+    networkTargets: [{ host: '127.0.0.1', port, scheme: 'http' }]
+  });
+  const events = [];
+  await transport.connect((evt) => { events.push(evt); });
+  transport.prepareTurn([], '');
+  await transport.sendTurn('thread-1', '同步代码');
+
+  assert.equal(await workspace.read('/synced.ets'), remoteFile);
+  assert.equal(capturedToolOutputs.length, 1);
+  const parsedToolResult = JSON.parse(capturedToolOutputs[0]);
+  assert.equal(parsedToolResult.ok, true);
+  assert.deepEqual(parsedToolResult.added, ['/synced.ets']);
+  assert.ok(events.some((e) => e.toolName === 'sync_repo'));
+});

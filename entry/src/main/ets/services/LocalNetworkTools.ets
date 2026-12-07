@@ -1,0 +1,806 @@
+import { http } from '@kit.NetworkKit';
+import { url, util } from '@kit.ArkTS';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import {
+  isExplicitlyAllowlistedHost,
+  isNetworkTargetAllowed,
+  NetworkTargetOption
+} from '@dda/workbench-shared';
+import { LocalWorkspace, workspaceParts } from './LocalWorkspace';
+
+const WEB_TIMEOUT_MS: number = 15000;
+const MAX_RESPONSE_BYTES: number = 512 * 1024;
+const PAGE_TEXT_LIMIT: number = 16000;
+const SEARCH_RESULT_LIMIT: number = 6;
+const MAX_SYNC_FILE_BYTES: number = 200 * 1024;
+const DEFAULT_SYNC_MAX_FILES: number = 60;
+const HARD_SYNC_MAX_FILES: number = 200;
+
+const BINARY_EXTENSIONS: string[] = [
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.svgz',
+  '.pdf', '.zip', '.tar', '.gz', '.7z', '.rar', '.mp4', '.mp3', '.wav', '.mov',
+  '.wasm', '.so', '.dll', '.exe', '.dylib', '.class', '.jar', '.har', '.hap',
+  '.pptx', '.docx', '.xlsx', '.ttf', '.otf', '.woff', '.woff2', '.eot'
+];
+
+export interface NetworkFetchResult {
+  ok: boolean;
+  status: number;
+  url: string;
+  title?: string;
+  text: string;
+  truncated: boolean;
+  errorCode?: string;
+  message?: string;
+}
+
+export interface SearchHit {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+export interface WebSearchResult {
+  ok: boolean;
+  engine: string;
+  query: string;
+  results: SearchHit[];
+  errorCode?: string;
+  message?: string;
+}
+
+export interface ParsedGitRemote {
+  provider: string; // 'github' | 'gitee' | 'custom'
+  owner: string;
+  repo: string;
+  apiBase: string;
+  rawBase: string;
+  displayUrl: string;
+}
+
+export interface SyncRepoResult {
+  ok: boolean;
+  provider: string;
+  repo: string;
+  branch: string;
+  mode: string;
+  totalRemoteFiles: number;
+  added: string[];
+  updated: string[];
+  unchangedCount: number;
+  skipped: string[];
+  errors: string[];
+  message: string;
+}
+
+interface HttpCallResult {
+  status: number;
+  body: string;
+  truncated: boolean;
+}
+
+interface RemoteTreeItem {
+  path?: string;
+  type?: string;
+  sha?: string;
+  size?: number;
+}
+
+interface RemoteTreeResponse {
+  sha?: string;
+  truncated?: boolean;
+  tree?: RemoteTreeItem[];
+  message?: string;
+}
+
+interface ExaRpcContentItem {
+  type?: string;
+  text?: string;
+}
+
+interface ExaRpcResult {
+  content?: ExaRpcContentItem[];
+  isError?: boolean;
+}
+
+interface ExaRpcEnvelope {
+  id?: number;
+  result?: ExaRpcResult;
+}
+
+interface ExaRpcRequestArgs {
+  query: string;
+  numResults: number;
+}
+
+interface ExaRpcRequestParams {
+  name: string;
+  arguments: ExaRpcRequestArgs;
+}
+
+interface ExaRpcRequest {
+  jsonrpc: string;
+  id: number;
+  method: string;
+  params: ExaRpcRequestParams;
+}
+
+export interface ValidatedNetworkUrl {
+  parsed?: url.URL;
+  error: string;
+}
+
+export interface ReadableTextResult {
+  title: string;
+  text: string;
+}
+
+export interface DetectedGitRemote {
+  repoUrl: string;
+  branch: string;
+}
+
+function isPrivateOrLocalHost(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) { return true; }
+  if (host === 'localhost' || host === '::1' || host === '0.0.0.0' || host === '::') {
+    return true;
+  }
+  if (host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.localhost')) {
+    return true;
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 10 || a === 127 || a === 0) { return true; }
+    if (a === 169 && b === 254) { return true; }
+    if (a === 192 && b === 168) { return true; }
+    if (a === 172 && b >= 16 && b <= 31) { return true; }
+    if (a === 100 && b >= 64 && b <= 127) { return true; }
+  }
+  if (host.includes(':')) {
+    if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function validateNetworkRequestUrl(
+  rawUrl: string,
+  method: string,
+  networkTargets: NetworkTargetOption[]
+): ValidatedNetworkUrl {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) {
+    return { error: 'URL 长度无效或为空。' };
+  }
+  let parsed: url.URL;
+  try {
+    parsed = url.URL.parseURL(trimmed);
+  } catch (_) {
+    return { error: 'URL 格式无效：' + trimmed };
+  }
+  const scheme = parsed.protocol.replace(/:$/, '').toLowerCase();
+  if (scheme !== 'https' && scheme !== 'http') {
+    return { error: '仅支持 http/https 协议。' };
+  }
+  if (parsed.username || parsed.password) {
+    return { error: '不允许在 URL 中携带用户名或密码。' };
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host) {
+    return { error: 'URL 缺少有效主机名。' };
+  }
+  const port = parsed.port ? Number(parsed.port) : (scheme === 'http' ? 80 : 443);
+  if (!isNetworkTargetAllowed(networkTargets, { host: host, scheme: scheme, port: port, method: method })) {
+    if (!networkTargets.length) {
+      return { error: '当前网络访问已关闭（设置中的网络访问范围为空数组 [] 或无效）。' };
+    }
+    return { error: '目标主机 ' + host + ' 不在当前网络访问允许名单中。' };
+  }
+  if (isPrivateOrLocalHost(host) && !isExplicitlyAllowlistedHost(networkTargets, host)) {
+    return { error: '出于安全限制，默认禁止访问本机或内网地址：' + host + '（如需访问请在网络白名单中显式配置）。' };
+  }
+  return { parsed: parsed, error: '' };
+}
+
+async function performHttpRequest(
+  endpoint: string,
+  method: http.RequestMethod,
+  headers: Record<string, string>,
+  body?: string
+): Promise<HttpCallResult> {
+  const client = http.createHttp();
+  const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
+  let text = '';
+  let bytesReceived = 0;
+  let truncated = false;
+  try {
+    client.on('dataReceive', (chunk: ArrayBuffer) => {
+      if (truncated) { return; }
+      const remaining = MAX_RESPONSE_BYTES - bytesReceived;
+      if (chunk.byteLength > remaining) {
+        const slice = new Uint8Array(chunk, 0, Math.max(0, remaining));
+        text += decoder.decodeToString(slice, { stream: false });
+        bytesReceived = MAX_RESPONSE_BYTES;
+        truncated = true;
+      } else {
+        text += decoder.decodeToString(new Uint8Array(chunk), { stream: true });
+        bytesReceived += chunk.byteLength;
+      }
+    });
+    const options: http.HttpRequestOptions = {
+      method: method,
+      header: headers,
+      connectTimeout: WEB_TIMEOUT_MS,
+      readTimeout: WEB_TIMEOUT_MS
+    };
+    if (body !== undefined) {
+      options.extraData = body;
+    }
+    const status = await client.requestInStream(endpoint, options);
+    if (!truncated) {
+      text += decoder.decodeToString(new Uint8Array(0), { stream: false });
+    }
+    return { status: status, body: text, truncated: truncated };
+  } finally {
+    try { client.destroy(); } catch (_) {}
+  }
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m: string, hex: string): string => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 ? String.fromCharCode(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_m: string, dec: string): string => {
+      const code = parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 ? String.fromCharCode(code) : '';
+    });
+}
+
+function extractHtmlTitle(html: string): string {
+  const match = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  if (!match) { return ''; }
+  return decodeHtmlEntities(match[1]).replace(/\s+/g, ' ').trim();
+}
+
+export function extractReadableText(raw: string): ReadableTextResult {
+  const trimmed = raw.trim();
+  const looksHtml = /^<!doctype\s+html/i.test(trimmed) || /<html[\s>]/i.test(trimmed) ||
+    /<body[\s>]/i.test(trimmed) || /<(?:div|p|article|main|head|title)[\s>]/i.test(trimmed);
+  if (!looksHtml) {
+    return { title: '', text: raw };
+  }
+  const title = extractHtmlTitle(raw);
+  let cleaned = raw
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript|template|svg)[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<\/?(?:p|div|section|article|h[1-6]|tr|li|br|pre|blockquote|dt|dd|header|footer|nav)[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ');
+  cleaned = decodeHtmlEntities(cleaned)
+    .replace(/[^\S\n]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return { title: title, text: cleaned };
+}
+
+export async function runWebFetch(
+  targetUrl: string,
+  networkTargets: NetworkTargetOption[]
+): Promise<NetworkFetchResult> {
+  const checked = validateNetworkRequestUrl(targetUrl, 'GET', networkTargets);
+  if (checked.error || !checked.parsed) {
+    return {
+      ok: false,
+      status: 0,
+      url: targetUrl,
+      text: '',
+      truncated: false,
+      errorCode: 'NETWORK_POLICY_BLOCKED',
+      message: checked.error || 'URL 校验失败'
+    };
+  }
+  try {
+    const res = await performHttpRequest(checked.parsed.href, http.RequestMethod.GET, {
+      'Accept': 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5',
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      'User-Agent': 'dda-harmonyos/1.0'
+    });
+    if (res.status < 200 || res.status >= 400) {
+      return {
+        ok: false,
+        status: res.status,
+        url: checked.parsed.href,
+        text: '',
+        truncated: false,
+        errorCode: 'HTTP_ERROR',
+        message: '请求返回状态码 ' + res.status
+      };
+    }
+    const extracted = extractReadableText(res.body);
+    const overLimit = extracted.text.length > PAGE_TEXT_LIMIT;
+    const finalText = overLimit ? extracted.text.substring(0, PAGE_TEXT_LIMIT) : extracted.text;
+    return {
+      ok: true,
+      status: res.status,
+      url: checked.parsed.href,
+      title: extracted.title || undefined,
+      text: finalText,
+      truncated: res.truncated || overLimit
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      url: checked.parsed.href,
+      text: '',
+      truncated: false,
+      errorCode: 'NETWORK_REQUEST_FAILED',
+      message: (err as Error).message || '网络请求失败'
+    };
+  }
+}
+
+function parseExaResults(body: string): SearchHit[] {
+  const chunks = body.trimStart().startsWith('{') ? [body] :
+    body.split(/\r?\n\r?\n/).map((event: string): string =>
+      event.split(/\r?\n/)
+        .filter((line: string): boolean => line.startsWith('data:'))
+        .map((line: string): string => line.substring(5).trimStart())
+        .join('\n')
+    );
+  let textPayload = '';
+  for (const chunk of chunks) {
+    if (!chunk.trim()) { continue; }
+    try {
+      const env = JSON.parse(chunk) as ExaRpcEnvelope;
+      if (env.id === 1 && env.result && !env.result.isError && Array.isArray(env.result.content)) {
+        for (const item of env.result.content) {
+          if (item.type === 'text' && typeof item.text === 'string') {
+            textPayload += item.text + '\n';
+          }
+        }
+      }
+    } catch (_) {}
+  }
+  if (!textPayload.trim()) { return []; }
+  const hits: SearchHit[] = [];
+  const blocks = textPayload.split(/\n(?=Title:\s*)/);
+  for (const block of blocks) {
+    const titleMatch = /^Title:\s*(.+)$/m.exec(block);
+    const urlMatch = /^URL:\s*(https?:\/\/\S+)$/m.exec(block);
+    const textMatch = /^Text:\s*([\s\S]+)$/m.exec(block);
+    if (titleMatch && urlMatch) {
+      const snippet = textMatch ? textMatch[1].replace(/\s+/g, ' ').trim().slice(0, 320) : '';
+      hits.push({ title: titleMatch[1].trim(), url: urlMatch[1].trim(), snippet: snippet });
+      if (hits.length >= SEARCH_RESULT_LIMIT) { break; }
+    }
+  }
+  return hits;
+}
+
+function parseSimpleHtmlSearchResults(html: string): SearchHit[] {
+  const hits: SearchHit[] = [];
+  const anchorPattern = /<a[^>]+href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+  let match: RegExpExecArray | null = anchorPattern.exec(html);
+  const seen: string[] = [];
+  while (match !== null && hits.length < SEARCH_RESULT_LIMIT) {
+    const href = decodeHtmlEntities(match[1]).trim();
+    const title = decodeHtmlEntities(match[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    if (title.length >= 4 && !seen.includes(href) && !href.includes('bing.com/ck/') &&
+      !href.includes('microsoft.com') && !href.includes('duckduckgo.com')) {
+      seen.push(href);
+      hits.push({ title: title.slice(0, 140), url: href, snippet: '' });
+    }
+    match = anchorPattern.exec(html);
+  }
+  return hits;
+}
+
+export async function runWebSearch(
+  query: string,
+  preferredEngine: string,
+  networkTargets: NetworkTargetOption[],
+  customExaEndpoint: string = ''
+): Promise<WebSearchResult> {
+  const trimmed = query.trim();
+  if (!trimmed || trimmed.length > 180) {
+    return { ok: false, engine: preferredEngine || 'exa', query: trimmed, results: [],
+      errorCode: 'INVALID_QUERY', message: '搜索关键词需为 1-180 字符。' };
+  }
+  const order: string[] = preferredEngine === 'bing' ? ['bing', 'duckduckgo', 'exa'] :
+    preferredEngine === 'duckduckgo' ? ['duckduckgo', 'bing', 'exa'] : ['exa', 'bing', 'duckduckgo'];
+  let lastError = '未能从任何搜索引擎获取结果';
+  for (const engine of order) {
+    if (engine === 'exa') {
+      const endpoint = customExaEndpoint || 'https://mcp.exa.ai/mcp';
+      const checked = validateNetworkRequestUrl(endpoint, 'POST', networkTargets);
+      if (checked.error || !checked.parsed) {
+        lastError = checked.error;
+        continue;
+      }
+      try {
+        const rpcArgs: ExaRpcRequestArgs = { query: trimmed, numResults: SEARCH_RESULT_LIMIT };
+        const rpcParams: ExaRpcRequestParams = { name: 'web_search_exa', arguments: rpcArgs };
+        const rpcPayload: ExaRpcRequest = {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: rpcParams
+        };
+        const rpcBody = JSON.stringify(rpcPayload);
+        const res = await performHttpRequest(checked.parsed.href, http.RequestMethod.POST, {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json, text/event-stream',
+          'User-Agent': 'dda-harmonyos/1.0'
+        }, rpcBody);
+        if (res.status >= 200 && res.status < 300) {
+          const hits = parseExaResults(res.body);
+          if (hits.length > 0) {
+            return { ok: true, engine: 'exa', query: trimmed, results: hits };
+          }
+        }
+        lastError = 'Exa 返回状态 ' + res.status;
+      } catch (err) {
+        lastError = (err as Error).message || 'Exa 请求失败';
+      }
+    } else if (engine === 'bing') {
+      const endpoint = 'https://www.bing.com/search?q=' + encodeURIComponent(trimmed);
+      const checked = validateNetworkRequestUrl(endpoint, 'GET', networkTargets);
+      if (checked.error || !checked.parsed) {
+        lastError = checked.error;
+        continue;
+      }
+      try {
+        const res = await performHttpRequest(checked.parsed.href, http.RequestMethod.GET, {
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          'User-Agent': 'Mozilla/5.0 (compatible; dda-harmonyos/1.0)'
+        });
+        if (res.status >= 200 && res.status < 300) {
+          const hits = parseSimpleHtmlSearchResults(res.body);
+          if (hits.length > 0) {
+            return { ok: true, engine: 'bing', query: trimmed, results: hits };
+          }
+        }
+        lastError = 'Bing 返回状态 ' + res.status;
+      } catch (err) {
+        lastError = (err as Error).message || 'Bing 请求失败';
+      }
+    } else {
+      const endpoint = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(trimmed);
+      const checked = validateNetworkRequestUrl(endpoint, 'GET', networkTargets);
+      if (checked.error || !checked.parsed) {
+        lastError = checked.error;
+        continue;
+      }
+      try {
+        const res = await performHttpRequest(checked.parsed.href, http.RequestMethod.GET, {
+          'User-Agent': 'Mozilla/5.0 (compatible; dda-harmonyos/1.0)'
+        });
+        if (res.status >= 200 && res.status < 300) {
+          const hits = parseSimpleHtmlSearchResults(res.body);
+          if (hits.length > 0) {
+            return { ok: true, engine: 'duckduckgo', query: trimmed, results: hits };
+          }
+        }
+        lastError = 'DuckDuckGo 返回状态 ' + res.status;
+      } catch (err) {
+        lastError = (err as Error).message || 'DuckDuckGo 请求失败';
+      }
+    }
+  }
+  return {
+    ok: false,
+    engine: order[0],
+    query: trimmed,
+    results: [],
+    errorCode: 'SEARCH_FAILED',
+    message: lastError
+  };
+}
+
+export function parseGitRemoteUrl(rawUrl: string): ParsedGitRemote | undefined {
+  const cleaned = rawUrl.trim().replace(/\/+$/, '');
+  if (!cleaned) { return undefined; }
+  const sshMatch = /^git@(github\.com|gitee\.com):([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i.exec(cleaned);
+  if (sshMatch) {
+    const host = sshMatch[1].toLowerCase();
+    const owner = sshMatch[2];
+    const repo = sshMatch[3];
+    if (host === 'github.com') {
+      return {
+        provider: 'github',
+        owner: owner,
+        repo: repo,
+        apiBase: 'https://api.github.com/repos/' + owner + '/' + repo,
+        rawBase: 'https://raw.githubusercontent.com/' + owner + '/' + repo,
+        displayUrl: 'https://github.com/' + owner + '/' + repo
+      };
+    }
+    return {
+      provider: 'gitee',
+      owner: owner,
+      repo: repo,
+      apiBase: 'https://gitee.com/api/v5/repos/' + owner + '/' + repo,
+      rawBase: 'https://gitee.com/' + owner + '/' + repo + '/raw',
+      displayUrl: 'https://gitee.com/' + owner + '/' + repo
+    };
+  }
+  let parsed: url.URL;
+  try {
+    parsed = url.URL.parseURL(cleaned);
+  } catch (_) {
+    return undefined;
+  }
+  const scheme = parsed.protocol.replace(/:$/, '').toLowerCase();
+  if (scheme !== 'https' && scheme !== 'http') { return undefined; }
+  const host = parsed.hostname.toLowerCase();
+  const segments = parsed.pathname.split('/').filter((seg: string): boolean => seg.length > 0);
+  if (segments.length < 2) { return undefined; }
+  const owner = segments[0];
+  const repo = segments[1].replace(/\.git$/i, '');
+  if (!owner || !repo) { return undefined; }
+  if (host === 'github.com') {
+    return {
+      provider: 'github',
+      owner: owner,
+      repo: repo,
+      apiBase: 'https://api.github.com/repos/' + owner + '/' + repo,
+      rawBase: 'https://raw.githubusercontent.com/' + owner + '/' + repo,
+      displayUrl: 'https://github.com/' + owner + '/' + repo
+    };
+  }
+  if (host === 'gitee.com') {
+    return {
+      provider: 'gitee',
+      owner: owner,
+      repo: repo,
+      apiBase: 'https://gitee.com/api/v5/repos/' + owner + '/' + repo,
+      rawBase: 'https://gitee.com/' + owner + '/' + repo + '/raw',
+      displayUrl: 'https://gitee.com/' + owner + '/' + repo
+    };
+  }
+  const origin = parsed.protocol + '//' + parsed.host;
+  return {
+    provider: 'custom',
+    owner: owner,
+    repo: repo,
+    apiBase: origin + '/repos/' + owner + '/' + repo,
+    rawBase: origin + '/raw/' + owner + '/' + repo,
+    displayUrl: origin + '/' + owner + '/' + repo
+  };
+}
+
+export async function detectWorkspaceGitRemote(workspace: LocalWorkspace): Promise<DetectedGitRemote> {
+  let repoUrl = '';
+  let branch = '';
+  try {
+    const configText = await workspace.read('/.git/config');
+    const remoteSection = /\[remote\s+"origin"\]([\s\S]*?)(?=\n\[|$)/.exec(configText);
+    const searchBlock = remoteSection ? remoteSection[1] : configText;
+    const urlMatch = /^\s*url\s*=\s*(.+)$/m.exec(searchBlock);
+    if (urlMatch) {
+      repoUrl = urlMatch[1].trim();
+    }
+  } catch (_) {}
+  try {
+    const headText = (await workspace.read('/.git/HEAD')).trim();
+    const refMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(headText);
+    if (refMatch) {
+      branch = refMatch[1].trim();
+    }
+  } catch (_) {}
+  return { repoUrl: repoUrl, branch: branch };
+}
+
+async function gitBlobSha1(text: string): Promise<string> {
+  const encoder = util.TextEncoder.create();
+  const bytes = encoder.encodeInto(text);
+  const hash = cryptoFramework.createMd('SHA1');
+  await hash.update({ data: encoder.encodeInto('blob ' + bytes.length + '\x00') });
+  if (bytes.length > 0) {
+    await hash.update({ data: bytes });
+  }
+  const digest = await hash.digest();
+  let hex = '';
+  for (const byte of digest.data) {
+    hex += byte.toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+function isBinaryPath(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  for (const ext of BINARY_EXTENSIONS) {
+    if (lower.endsWith(ext)) { return true; }
+  }
+  return false;
+}
+
+function encodeRepoPath(relPath: string): string {
+  return relPath.split('/').map((part: string): string => encodeURIComponent(part)).join('/');
+}
+
+export async function runSyncRepo(
+  workspace: LocalWorkspace,
+  networkTargets: NetworkTargetOption[],
+  repoUrlArg: string = '',
+  branchArg: string = '',
+  modeArg: string = 'pull',
+  pathPrefixArg: string = '',
+  maxFilesArg: number = DEFAULT_SYNC_MAX_FILES,
+  token: string = ''
+): Promise<SyncRepoResult> {
+  const mode = modeArg === 'status' ? 'status' : 'pull';
+  const maxFiles = Math.max(1, Math.min(HARD_SYNC_MAX_FILES, Number.isSafeInteger(maxFilesArg) ? maxFilesArg : DEFAULT_SYNC_MAX_FILES));
+  const detected = await detectWorkspaceGitRemote(workspace);
+  const effectiveRepoUrl = repoUrlArg.trim() || detected.repoUrl;
+  const branch = branchArg.trim() || detected.branch || 'main';
+  if (!effectiveRepoUrl) {
+    return {
+      ok: false, provider: '', repo: '', branch: branch, mode: mode, totalRemoteFiles: 0,
+      added: [], updated: [], unchangedCount: 0, skipped: [], errors: [],
+      message: '未提供 repoUrl，且当前工作区 /.git/config 中未检测到 origin 远程仓库地址。'
+    };
+  }
+  const remote = parseGitRemoteUrl(effectiveRepoUrl);
+  if (!remote) {
+    return {
+      ok: false, provider: '', repo: effectiveRepoUrl, branch: branch, mode: mode, totalRemoteFiles: 0,
+      added: [], updated: [], unchangedCount: 0, skipped: [], errors: [],
+      message: '无法解析远程仓库地址（支持 GitHub / Gitee / HTTP(S) 仓库 URL）：' + effectiveRepoUrl
+    };
+  }
+  const treeEndpoint = remote.apiBase + '/git/trees/' + encodeURIComponent(branch) + '?recursive=1';
+  const treeCheck = validateNetworkRequestUrl(treeEndpoint, 'GET', networkTargets);
+  if (treeCheck.error || !treeCheck.parsed) {
+    return {
+      ok: false, provider: remote.provider, repo: remote.owner + '/' + remote.repo, branch: branch, mode: mode,
+      totalRemoteFiles: 0, added: [], updated: [], unchangedCount: 0, skipped: [], errors: [],
+      message: treeCheck.error || '远端 API 地址被网络策略拦截。'
+    };
+  }
+  const apiHeaders: Record<string, string> = {
+    'Accept': 'application/json',
+    'User-Agent': 'dda-harmonyos/1.0'
+  };
+  if (token.trim()) {
+    apiHeaders['Authorization'] = remote.provider === 'gitee' ? 'Bearer ' + token.trim() : 'Bearer ' + token.trim();
+  }
+  let treeData: RemoteTreeResponse;
+  try {
+    const res = await performHttpRequest(treeCheck.parsed.href, http.RequestMethod.GET, apiHeaders);
+    if (res.status < 200 || res.status >= 300) {
+      return {
+        ok: false, provider: remote.provider, repo: remote.owner + '/' + remote.repo, branch: branch, mode: mode,
+        totalRemoteFiles: 0, added: [], updated: [], unchangedCount: 0, skipped: [], errors: [],
+        message: '拉取远端文件树失败（HTTP ' + res.status + '），请检查分支名 ' + branch + ' 或仓库访问权限。'
+      };
+    }
+    treeData = JSON.parse(res.body) as RemoteTreeResponse;
+  } catch (err) {
+    return {
+      ok: false, provider: remote.provider, repo: remote.owner + '/' + remote.repo, branch: branch, mode: mode,
+      totalRemoteFiles: 0, added: [], updated: [], unchangedCount: 0, skipped: [], errors: [],
+      message: '请求远端文件树失败：' + ((err as Error).message || '未知错误')
+    };
+  }
+  const prefix = pathPrefixArg.trim().replace(/^\/+/, '').replace(/\/+$/, '');
+  const allBlobs = (treeData.tree ?? []).filter((item: RemoteTreeItem): boolean => {
+    if (item.type !== 'blob' || !item.path) { return false; }
+    if (item.path.startsWith('.git/') || item.path.includes('/.git/')) { return false; }
+    if (prefix && item.path !== prefix && !item.path.startsWith(prefix + '/')) { return false; }
+    return true;
+  });
+
+  const added: string[] = [];
+  const updated: string[] = [];
+  const skipped: string[] = [];
+  const errors: string[] = [];
+  let unchangedCount = 0;
+  let syncedCount = 0;
+
+  for (const item of allBlobs) {
+    const relPath = item.path ?? '';
+    const virtualPath = '/' + relPath;
+    try {
+      workspaceParts(virtualPath);
+    } catch (_) {
+      skipped.push(virtualPath + ' (路径不合法)');
+      continue;
+    }
+    if (isBinaryPath(relPath)) {
+      skipped.push(virtualPath + ' (二进制文件)');
+      continue;
+    }
+    if (item.size !== undefined && item.size > MAX_SYNC_FILE_BYTES) {
+      skipped.push(virtualPath + ' (超过 200KB)');
+      continue;
+    }
+    let existingContent: string | undefined = undefined;
+    try {
+      existingContent = await workspace.read(virtualPath);
+    } catch (_) {
+      existingContent = undefined;
+    }
+    if (existingContent !== undefined && item.sha) {
+      const localSha = await gitBlobSha1(existingContent);
+      if (localSha === item.sha) {
+        unchangedCount++;
+        continue;
+      }
+    }
+    if (mode === 'status') {
+      if (existingContent === undefined) { added.push(virtualPath); }
+      else { updated.push(virtualPath); }
+      continue;
+    }
+    if (syncedCount >= maxFiles) {
+      skipped.push(virtualPath + ' (超过单次同步上限 ' + maxFiles + ')');
+      continue;
+    }
+    const rawEndpoint = remote.rawBase + '/' + encodeURIComponent(branch) + '/' + encodeRepoPath(relPath);
+    const rawCheck = validateNetworkRequestUrl(rawEndpoint, 'GET', networkTargets);
+    if (rawCheck.error || !rawCheck.parsed) {
+      errors.push(virtualPath + ': ' + (rawCheck.error || '被网络策略拦截'));
+      continue;
+    }
+    try {
+      const rawHeaders: Record<string, string> = { 'User-Agent': 'dda-harmonyos/1.0' };
+      if (token.trim()) {
+        rawHeaders['Authorization'] = 'Bearer ' + token.trim();
+      }
+      const fileRes = await performHttpRequest(rawCheck.parsed.href, http.RequestMethod.GET, rawHeaders);
+      if (fileRes.status < 200 || fileRes.status >= 300) {
+        errors.push(virtualPath + ': HTTP ' + fileRes.status);
+        continue;
+      }
+      if (fileRes.truncated || fileRes.body.includes('\u0000')) {
+        skipped.push(virtualPath + ' (二进制或超出大小限制)');
+        continue;
+      }
+      if (existingContent === undefined) {
+        await workspace.createFile(virtualPath, fileRes.body);
+        added.push(virtualPath);
+      } else {
+        await workspace.replaceFile(virtualPath, existingContent, fileRes.body);
+        updated.push(virtualPath);
+      }
+      syncedCount++;
+    } catch (err) {
+      errors.push(virtualPath + ': ' + ((err as Error).message || '写入失败'));
+    }
+  }
+
+  const summary = mode === 'status'
+    ? '已对比远端 ' + remote.owner + '/' + remote.repo + '@' + branch + '：新增 ' + added.length +
+      '，变更 ' + updated.length + '，一致 ' + unchangedCount + '，跳过 ' + skipped.length
+    : '已从 ' + remote.owner + '/' + remote.repo + '@' + branch + ' 同步：新增 ' + added.length +
+      '，更新 ' + updated.length + '，一致 ' + unchangedCount + '，跳过 ' + skipped.length +
+      (errors.length ? '，失败 ' + errors.length : '');
+  return {
+    ok: errors.length === 0,
+    provider: remote.provider,
+    repo: remote.owner + '/' + remote.repo,
+    branch: branch,
+    mode: mode,
+    totalRemoteFiles: allBlobs.length,
+    added: added,
+    updated: updated,
+    unchangedCount: unchangedCount,
+    skipped: skipped,
+    errors: errors,
+    message: summary
+  };
+}

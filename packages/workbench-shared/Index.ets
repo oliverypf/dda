@@ -27,10 +27,13 @@ export {
   NetworkTargetOption,
   NetworkTargetParseResult,
   NetworkAccessSummary,
+  NetworkTargetRequest,
   PUBLIC_NETWORK_TARGET,
   parseNetworkTargetsText,
   networkAccessSummary,
-  effectiveLeaseNetworkTargets
+  effectiveLeaseNetworkTargets,
+  isNetworkTargetAllowed,
+  isExplicitlyAllowlistedHost
 } from './src/main/ets/network-targets';
 
 export {

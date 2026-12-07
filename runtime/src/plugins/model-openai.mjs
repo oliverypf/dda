@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { stableToolDefinitions, cacheSessionId } from '../prompt-cache.mjs';
 import { providerTokenUsage } from '../model-usage.mjs';
 import { acquireModelSlot } from '../model-concurrency-gate.mjs';
+import { redactPromptRequest } from '../prompt-secret-redactor.mjs';
 import { cordisPlugin } from './cordis-plugin.mjs';
 import {
   ToolCallNormalizationError,
@@ -684,7 +685,8 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
     provider: options.provider ?? 'openai',
     protocol,
     model,
-    async *stream(request) {
+    async *stream(rawRequest) {
+      const { request } = redactPromptRequest(rawRequest);
       const apiKey = process.env[apiKeyEnv]?.trim();
       if (!apiKey) throw new Error(`MISSING_CREDENTIAL:${apiKeyEnv}`);
       const cacheEnabled = process.env.DDA_PROMPT_CACHE !== 'off';

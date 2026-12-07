@@ -15,6 +15,13 @@ export interface NetworkAccessSummary {
   label: string;
 }
 
+export interface NetworkTargetRequest {
+  host: string;
+  scheme?: string;
+  port?: number;
+  method?: string;
+}
+
 export const PUBLIC_NETWORK_TARGET: NetworkTargetOption = { host: '*' };
 
 const NETWORK_TARGET_METHODS: string[] = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'];
@@ -127,4 +134,56 @@ export function parseNetworkTargetsText(value: string): NetworkTargetParseResult
     targets.push(option);
   }
   return { targets: targets, error: '' };
+}
+
+function normalizeHost(raw: string): string {
+  return raw.trim().toLowerCase().replace(/^\[|\]$/g, '');
+}
+
+function hostMatchesTarget(targetHost: string, requestHost: string): boolean {
+  if (targetHost === '*') { return true; }
+  if (targetHost === requestHost) { return true; }
+  if (targetHost.startsWith('*.') && targetHost.length > 2) {
+    const suffix = targetHost.substring(1);
+    return requestHost.endsWith(suffix) && requestHost.length > suffix.length;
+  }
+  return false;
+}
+
+export function isNetworkTargetAllowed(
+  targets: NetworkTargetOption[],
+  request: NetworkTargetRequest
+): boolean {
+  if (!Array.isArray(targets) || targets.length === 0) {
+    return false;
+  }
+  const host = normalizeHost(request.host);
+  if (!host) { return false; }
+  const scheme = (request.scheme ?? 'https').toLowerCase().replace(/:$/, '');
+  const port = request.port ?? (scheme === 'http' ? 80 : 443);
+  const method = (request.method ?? 'GET').toUpperCase();
+  for (const target of targets) {
+    const targetHost = normalizeHost(target.host);
+    if (!hostMatchesTarget(targetHost, host)) { continue; }
+    if (target.scheme && target.scheme !== scheme) { continue; }
+    if (target.port !== undefined && target.port !== port) { continue; }
+    if (target.methods && target.methods.length > 0 && !target.methods.includes(method)) { continue; }
+    return true;
+  }
+  return false;
+}
+
+export function isExplicitlyAllowlistedHost(targets: NetworkTargetOption[], host: string): boolean {
+  if (!Array.isArray(targets) || targets.length === 0) {
+    return false;
+  }
+  const normalized = normalizeHost(host);
+  if (!normalized) { return false; }
+  for (const target of targets) {
+    const targetHost = normalizeHost(target.host);
+    if (targetHost !== '*' && targetHost === normalized) {
+      return true;
+    }
+  }
+  return false;
 }

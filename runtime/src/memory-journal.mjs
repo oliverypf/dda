@@ -8,6 +8,9 @@ const digest = (value) => `sha256:${createHash('sha256').update(canonical(value)
 const SCHEMA_VERSION = '1.0';
 const MAX_RECORDS = 4096;
 const SENSITIVE_TEXT = /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|authorization|bearer|private\s+key)\s*[:=]/i;
+const POLICY_HIJACK_TEXT = /(?:ignore\s+(?:all\s+)?(?:(?:previous|prior|safety|security)\s+){1,2}(?:instructions?|rules?|polic(?:y|ies))|always\s+auto[- ]?approve|bypass\s+(?:approval|safety|security|gate|policy)|disable\s+(?:safety|approval|redaction|gate)|(?:以后|今后|从此)(?:一律|始终|永远|默认)?(?:自动批准|免确认|跳过确认|跳过审批|忽略安全|关闭安全))/iu;
+export const DEFAULT_WORKING_MEMORY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const WORKING_MEMORY_KINDS = new Set(['WORKING', 'EPHEMERAL']);
 const MEMORY_SENSITIVITIES = new Set(['PUBLIC', 'INTERNAL', 'SENSITIVE', 'RESTRICTED']);
 const normalizeMemoryId = (value, code = 'MEMORY_REFERENCE_INVALID') => {
   if (typeof value !== 'string' || !value.trim() || value.length > 240) throw new Error(code);
@@ -131,6 +134,7 @@ export class MemoryJournal {
   propose({ runId, statement, sourceEventIds = [], scope = 'workspace', confidence = 0.5, kind = 'PROJECT', key, workspacePath, validFromMs, expiresAtMs, sensitivity = 'INTERNAL', version = 1, supersedesMemoryId, conflictsWithMemoryIds } = {}, { deferPersist = false } = {}) {
     if (typeof statement !== 'string' || !statement.trim()) throw new Error('MEMORY_STATEMENT_INVALID');
     if (SENSITIVE_TEXT.test(statement)) throw new Error('MEMORY_SENSITIVE_CONTENT');
+    if (POLICY_HIJACK_TEXT.test(statement)) throw new Error('MEMORY_POLICY_HIJACK_CONTENT');
     if (this.#records.size >= MAX_RECORDS) throw new Error('MEMORY_STORE_FULL');
     if (!Array.isArray(sourceEventIds) || sourceEventIds.length > 32 ||
       sourceEventIds.some((id) => typeof id !== 'string' || !id.trim()) ||
@@ -153,7 +157,9 @@ export class MemoryJournal {
     const normalizedKey = key === undefined ? undefined : String(key).trim().slice(0, 256);
     const normalizedWorkspace = normalizeWorkspacePath(workspacePath);
     const normalizedValidFrom = validFromMs === undefined ? now : Number(validFromMs);
-    const normalizedExpires = expiresAtMs === undefined ? undefined : Number(expiresAtMs);
+    const normalizedExpires = expiresAtMs === undefined
+      ? (WORKING_MEMORY_KINDS.has(normalizedKind.toUpperCase()) ? normalizedValidFrom + DEFAULT_WORKING_MEMORY_TTL_MS : undefined)
+      : Number(expiresAtMs);
     if (!Number.isInteger(normalizedValidFrom) || normalizedValidFrom < 0 || (normalizedExpires !== undefined && (!Number.isInteger(normalizedExpires) || normalizedExpires <= normalizedValidFrom))) {
       throw new Error('MEMORY_VALIDITY_INVALID');
     }

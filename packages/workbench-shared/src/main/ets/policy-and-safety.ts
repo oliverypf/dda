@@ -30,7 +30,7 @@ export interface ExecutionRecord {
 
 export function toolRiskLevel(toolName: string): string {
   if (toolName === 'delete_file' || toolName === 'run_command' || toolName === 'edit_file' ||
-    toolName === 'create_file' || toolName === 'rename_file') {
+    toolName === 'create_file' || toolName === 'rename_file' || toolName === 'sync_repo') {
     return 'HIGH';
   }
   return 'NORMAL';
@@ -51,6 +51,9 @@ export function toolActionLabel(toolName: string): string {
     case 'search_files': return '搜索文件内容';
     case 'find_files': return '查找工作区文件';
     case 'run_command': return '执行命令';
+    case 'web_search': return '联网搜索';
+    case 'web_fetch': return '抓取网页';
+    case 'sync_repo': return '同步远端代码';
     case 'ask_user': return '向用户澄清';
     default: return toolName || '工具调用';
   }

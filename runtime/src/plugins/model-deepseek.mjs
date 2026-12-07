@@ -3,6 +3,7 @@ import { DeepSeekAdapter, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-dee
 import { cordisPlugin } from './cordis-plugin.mjs';
 import { createOpenAICompatiblePlugin, encodeToolName, decodeToolName } from './model-openai.mjs';
 import { resolveModelConfig } from '../model-config.mjs';
+import { redactPromptRequest } from '../prompt-secret-redactor.mjs';
 import { stableToolDefinitions } from '../prompt-cache.mjs';
 
 
@@ -95,7 +96,8 @@ const modelPlugin = (options) => cordisPlugin((ctx) => {
     provider,
     protocol: 'deepseek-harness',
     model: options.model,
-    async *stream(request) {
+    async *stream(rawRequest) {
+      const { request } = redactPromptRequest(rawRequest);
       try {
         for await (const chunk of ctx.llm.stream({
           provider,

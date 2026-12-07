@@ -108,7 +108,7 @@ const asset = {
 };
 
 const kits = {
-  '@kit.NetworkKit': { http: { RequestMethod: { POST: 'POST' }, createHttp: () => new HttpRequest() } },
+  '@kit.NetworkKit': { http: { RequestMethod: { GET: 'GET', POST: 'POST' }, createHttp: () => new HttpRequest() } },
   '@kit.CoreFileKit': { fileIo },
   '@kit.ArkTS': {
     url: { URL: { parseURL: input => new URL(input) } },

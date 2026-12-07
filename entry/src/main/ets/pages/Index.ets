@@ -16,6 +16,7 @@ import {
   formatTimestamp,
   formatTokenCount,
   networkAccessSummary,
+  effectiveLeaseNetworkTargets,
   parseNetworkTargetsText,
   PhaseEgressStat,
   resolveContextLimitTokens,
@@ -1799,6 +1800,7 @@ struct Index {
       Text('基线授权能力').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
       Text('• 工作区文件读写（list / read / create / edit / rename / delete）\n' +
         '• 受控项目命令（ls / find / grep / head / tail / cat / wc / check-json / check-js / git hash-object / npm test）\n' +
+        '• 联网与代码同步工具（web_search / web_fetch / sync_repo）\n' +
         '• 网络访问范围：' + this.currentNetworkSummaryLabel())
         .fontSize(12).lineHeight(19).fontColor($r('app.color.wb_secondary'));
     }.width('100%').alignItems(HorizontalAlign.Start).padding(12).backgroundColor($r('app.color.wb_surface'))
@@ -3588,6 +3590,8 @@ struct Index {
         const allowKeys = this.alwaysAllowRules
           .filter((r: AlwaysAllowRule) => r.projectId === this.projectId)
           .map((r: AlwaysAllowRule): string => r.key);
+        const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
+        const effectiveNetTargets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
         transport!.configure({
           baseUrl: endpoint,
           model: activeModel,
@@ -3597,6 +3601,7 @@ struct Index {
           contextLimitTokens: this.currentContextLimitTokens(),
           accessMode: this.accessMode,
           alwaysAllowKeys: allowKeys,
+          networkTargets: effectiveNetTargets,
           taskBudget: this.taskBudget,
           jev: jev
         });

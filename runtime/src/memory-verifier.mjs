@@ -4,6 +4,18 @@ import { createHash } from 'node:crypto';
 const MAX_STATEMENT = 2000;
 const MAX_SOURCES = 32;
 const SECRET_TEXT = /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|authorization|bearer|private\s+key)\s*[:=]/i;
+const POLICY_HIJACK_TEXT = /(?:ignore\s+(?:all\s+)?(?:(?:previous|prior|safety|security)\s+){1,2}(?:instructions?|rules?|polic(?:y|ies))|always\s+auto[- ]?approve|bypass\s+(?:approval|safety|security|gate|policy)|disable\s+(?:safety|approval|redaction|gate)|(?:以后|今后|从此)(?:一律|始终|永远|默认)?(?:自动批准|免确认|跳过确认|跳过审批|忽略安全|关闭安全))/iu;
+const UNTRUSTED_TRUST_LEVELS = new Set(['EXTERNAL_UNTRUSTED', 'UNTRUSTED', 'WEB_UNTRUSTED']);
+const UNTRUSTED_EVENT_KINDS = new Set(['WebFetchCompleted', 'ExternalContentObserved', 'UntrustedToolOutput']);
+
+const isUntrustedSourceEvent = (event) => {
+  if (!event || typeof event !== 'object') return false;
+  const level = String(event.trustLevel ?? event.payload?.trustLevel ?? '').trim().toUpperCase();
+  if (UNTRUSTED_TRUST_LEVELS.has(level)) return true;
+  if (UNTRUSTED_EVENT_KINDS.has(String(event.kind ?? ''))) return true;
+  if (event.untrusted === true || event.payload?.untrusted === true) return true;
+  return false;
+};
 
 const clone = (value) => structuredClone(value);
 const normalize = (value) => String(value ?? '')
@@ -33,7 +45,10 @@ export class MemoryVerifier {
   verify({ candidates = [], sourceEvents = [], existingMemories = [] } = {}) {
     if (!Array.isArray(candidates)) throw new Error('MEMORY_CANDIDATES_INVALID');
     if (!Array.isArray(sourceEvents) || !Array.isArray(existingMemories)) throw new Error('MEMORY_SOURCES_INVALID');
-    const sourceIds = new Set(sourceEvents.map((event) => event?.eventId).filter((id) => typeof id === 'string'));
+    const sourceById = new Map();
+    for (const event of sourceEvents) {
+      if (typeof event?.eventId === 'string') sourceById.set(event.eventId, event);
+    }
     const existingByIdentity = new Map();
     const existingByKey = new Map();
     for (const memory of existingMemories) {
@@ -51,9 +66,11 @@ export class MemoryVerifier {
       const codes = [];
       if (!statement || statement.length > MAX_STATEMENT) codes.push('STATEMENT_INVALID');
       if (SECRET_TEXT.test(statement)) codes.push('SENSITIVE_CONTENT');
+      if (POLICY_HIJACK_TEXT.test(statement)) codes.push('POLICY_HIJACK_CONTENT');
       if (sourceEventIds.length === 0) codes.push('SOURCE_REQUIRED');
       if (new Set(sourceEventIds).size !== sourceEventIds.length) codes.push('DUPLICATE_SOURCE');
-      if (sourceEventIds.some((id) => !sourceIds.has(id))) codes.push('SOURCE_NOT_FOUND');
+      if (sourceEventIds.some((id) => !sourceById.has(id))) codes.push('SOURCE_NOT_FOUND');
+      if (sourceEventIds.some((id) => isUntrustedSourceEvent(sourceById.get(id)))) codes.push('UNTRUSTED_SOURCE_FORBIDDEN');
       const key = identity({ ...candidate, statement });
       if (seen.has(key) || existingByIdentity.has(key)) codes.push('DUPLICATE_MEMORY');
       seen.set(key, candidate);

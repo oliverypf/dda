@@ -79,7 +79,7 @@ import { createDecisionEngine } from '../decision/engine.mjs';
 import { createJevClient } from '../decision/jev-client.mjs';
 import { arg, argValue, argValuesAll, capabilityNames, command, csv, currentEventOutput, executionMode, hasFlag, hostRunState, modelOverridesFromArgs, normalizeTaskSessionId, parseBoolean, parseNetworkTargets, writeStdout } from './cli-args-and-commands.mjs';
 import { auditSigningOptions, boundedBuildTestReport, boundedReconciledRecords, boundedToolCommandFields, boundedVerificationChecks, defaultDecisionTraceStore, defaultEvolutionEvaluationStore, defaultEvolutionStore, defaultFeedbackStore, defaultGitAuditStore, defaultHarnessEventStore, defaultMemoryStore, defaultModelEgressStore, defaultModelRegistryStore, defaultPluginGovernanceStore, defaultPluginRoot, defaultProfileStore, defaultSkillsDir, defaultCouncilsDir, defaultThreadStore, defaultTrajectoryStore, manifests, safeRuntimeMessage, taskHarnessEventStore, trajectoryErrorPayload } from './session-environment.mjs';
-import { formatActionGateDenialDetail, resolveAllowedCommandPathScope, resolveEffectiveToolGate } from './deterministic-gate.mjs';
+import { createRunTaintState, formatActionGateDenialDetail, resolveAllowedCommandPathScope, resolveEffectiveToolGate } from './deterministic-gate.mjs';
 import { createTaskGitAudit } from './task-git-audit.mjs';
 import { createTaskDecisionRecorder } from './task-decision-recorder.mjs';
 import { createTaskContextFinalizer } from './task-context-finalizer.mjs';
@@ -1541,6 +1541,7 @@ export async function runTask() {
           };
         }
         const verificationActions = [];
+        const runTaintState = createRunTaintState();
         const recordedToolCallRequestIds = new Set();
         const recoveryText = recovery
           ? [
@@ -1852,26 +1853,37 @@ export async function runTask() {
             // A host-declared executableBuildScript under FULL_ACCESS already has
             // verified scope and entry point; do not let JEV REQUEST_EVIDENCE
             // stall the first build round. Explicit BLOCK still stops execution.
+            runTaintState.observeToolCall({
+              toolName: call.name,
+              capability: call.toolPolicyFacts?.capability,
+              requestSummary: call.requestSummary
+            });
             const effectiveToolGateRaw = resolveEffectiveToolGate({
               matchesHostProjectBuild,
               currentMode,
               topologyBudgetBlock: undefined,
               strictActionGate,
               toolGateRaw,
-              capability: call.toolPolicyFacts?.capability
+              capability: call.toolPolicyFacts?.capability,
+              taintState: runTaintState.snapshot(),
+              request: call.requestSummary,
+              toolName: call.name
             });
             const toolGate = effectiveToolGateRaw;
+            runTaintState.recordGateOutcome(toolGate.decision);
             const fastPathTaken = toolGate.reasonCode === READONLY_FAST_PATH_REASON && Boolean(fastPathDecision);
             if (fastPathTaken) emitEvent('jev.action_gate_skipped', { id: call.id, name: call.name, reasonCode: READONLY_FAST_PATH_REASON });
             // Persist the gate for this exact call. FULL_ACCESS covers ordinary
-            // workspace effects, including a Jev REQUIRE_APPROVAL signal.
+            // workspace effects, EXCEPT mandatory security escalations (e.g. secret-read -> exfil).
             const workspaceEffect = !toolReadOnly
               && [CAPABILITIES.SHELL, CAPABILITIES.TEST, CAPABILITIES.WRITE_FILE].includes(call.toolPolicyFacts?.capability);
             const fullAccessWorkspace = workspaceEffect
+              && effectiveToolGateRaw.mandatoryEscalation !== true
               && await currentAccessMode(getAccessMode) === 'FULL_ACCESS';
             const jevRequireApproval = effectiveToolGateRaw.decision === 'REQUIRE_APPROVAL'
               && (
-                (toolGateRaw.source === 'jev' && toolGateRaw.fallbackUsed !== true)
+                effectiveToolGateRaw.mandatoryEscalation === true
+                || (toolGateRaw.source === 'jev' && toolGateRaw.fallbackUsed !== true)
                 || effectiveToolGateRaw.reasonCode === 'HOST_APPROVAL_REQUIRED'
               )
               && !fullAccessWorkspace;

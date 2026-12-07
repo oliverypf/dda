@@ -44,4 +44,33 @@ export const readAccessMode = async ({
   }
 };
 
-export const computerAccessInternals = { configDir, parseMode, FILE_NAME, MAX_BYTES };
+const CLI_PLATFORMS = new Set(['linux-cli', 'windows-cli', 'harmonyos-cli']);
+
+/**
+ * Create the per-task access mode reader.
+ *
+ * Explicit `--access-mode CONTROLLED` (or `REQUIRE_APPROVAL`) always narrows
+ * the task to workspace-scoped approval regardless of any persisted desktop
+ * `computer-access.json`. CLI hosts (`linux-cli`, `windows-cli`, `harmonyos-cli`)
+ * also fail closed to `REQUIRE_APPROVAL` unless the caller explicitly opts in
+ * with `--access-mode FULL_ACCESS` (which still requires a valid persisted
+ * `FULL_ACCESS` grant on disk).
+ */
+export const createAccessModeReader = ({
+  explicitMode,
+  env = process.env,
+  policyPath,
+  readFileImpl = readFile,
+  lstatImpl = lstat
+} = {}) => {
+  const requested = String(explicitMode ?? env?.DDA_ACCESS_MODE ?? '').trim().toUpperCase();
+  if (requested === 'CONTROLLED' || requested === 'REQUIRE_APPROVAL') {
+    return async () => 'REQUIRE_APPROVAL';
+  }
+  if (CLI_PLATFORMS.has(env?.DDA_PLATFORM) && requested !== 'FULL_ACCESS') {
+    return async () => 'REQUIRE_APPROVAL';
+  }
+  return () => readAccessMode({ env, policyPath, readFileImpl, lstatImpl });
+};
+
+export const computerAccessInternals = { configDir, parseMode, FILE_NAME, MAX_BYTES, CLI_PLATFORMS };

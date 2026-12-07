@@ -27,6 +27,13 @@ const requestsRepair = (prompt) => {
       || ['修复', '修正', '修好', '修改实现'].some(word => text.includes(word));
   });
 };
+const requestsCodeChange = (prompt) => {
+  if (requestsRepair(prompt)) return true;
+  const text = String(prompt ?? '').toLowerCase().replaceAll('\u2019', "'");
+  if (/\b(?:read-?only|do not (?:edit|modify|write|change)|只读|不要修改)\b/u.test(text)) return false;
+  return /\b(?:implement\b.{0,40}\b(?:fix|solution|feature|change|patch)|fix\s+(?:the|this|a)\s+(?:bug|issue|problem|error|regression)|solving\s+a\s+(?:real\s+)?github\s+issue|apply\s+(?:a\s+)?(?:fix|patch)|complete\s+the\s+(?:python|javascript|function|exercise))\b/u.test(text)
+    || /(?:实现|修改|改造|重构|编写代码|补丁)/u.test(text);
+};
 import { classifyReadOnlyShellCommand } from '../decision/workspace-context.mjs';
 import { nodeProcessIntent } from '../decision/process-intent.mjs';
 import { validateTaskPrompt, MAX_INTERNAL_PROMPT_CHARS } from '../task-harness.mjs';
@@ -36,7 +43,7 @@ import { normalizeClarifyToolInput } from '../kernel/clarification-session.mjs';
 import { precheckShellExecuteInput } from '../acceptance-match.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { formatProcessFailureSummary, processFailureOutputTail } from '../process-output-tail.mjs';
-import { createCliFailureTracker } from '../cli-error-diagnostics.mjs';
+import { createCliFailureTracker, normalizeShellCommandArgs } from '../cli-error-diagnostics.mjs';
 import { classifyToolFailure, isSearchCommandNoMatch } from '../tool-outcome.mjs';
 import { toImageContentBlocks } from '../image-inputs.mjs';
 import { createContextCompactor, estimateMessagesChars } from '../context-compaction.mjs';
@@ -678,6 +685,14 @@ export const normalizeModelToolArguments = (toolName, args, definition) => {
     remapFirst('maxOutputChars', ['maxOutput', 'maxChars', 'maxOutputLength', 'maxInput'], isPositiveInt);
     remapFirst('maxOutputBytes', ['maxBytes'], isPositiveInt);
     remapFirst('timeoutMs', ['timeout'], isPositiveInt);
+    if (toolName === 'shell.execute' && typeof nextArgs.command === 'string' && Array.isArray(nextArgs.args)) {
+      const normalizedCmd = normalizeShellCommandArgs(nextArgs.command, nextArgs.args);
+      if (normalizedCmd.normalized.length > 0) {
+        const target = ensureClone();
+        target.args = normalizedCmd.args;
+        normalized.push(...normalizedCmd.normalized);
+      }
+    }
   } else if (toolName === 'presentation.build') {
     const supportsDeckWrapper = !properties || hasOwnKey(properties, 'deck');
     const topDeckKeys = ['title', 'subtitle', 'tagline', 'theme', 'customTheme', 'style', 'author', 'date', 'footer', 'slides'];
@@ -1060,6 +1075,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
       const readOnlyWorkspaceTask = executionProfileId === EXECUTION_PROFILE_READONLY;
       const researchTask = executionProfileId === EXECUTION_PROFILE_RESEARCH;
       const repairGoal = requiresWorkspaceMutation || requestsRepair(originalGoal || prompt);
+      const codeChangeGoal = repairGoal || requestsCodeChange(originalGoal || prompt);
       const imageBlocks = toImageContentBlocks(images);
       const imageGroundingText = imageBlocks.length ? IMAGE_GROUNDING_INSTRUCTION : '';
       const failureLessons = await readFailureLessons(workspace);
@@ -1219,6 +1235,8 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
       let consecutiveInvalidArgRounds = 0;
       let focusVacuumEscapes = 0;
       let focusProbeEscapes = 0;
+      let consecutiveExploreOnlyRounds = 0;
+      let exploreConvergenceNudges = 0;
       let successfulWritesThisRun = 0;
       let contentReadsThisRun = 0;
       const repeatedContentCounts = new Map();
@@ -1962,10 +1980,10 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   });
                   if (cliDiag) {
                     output = {
-                      ...output,
                       diagnosticCategory: cliDiag.category,
                       diagnosticHint: cliDiag.hint,
-                      ...(cliDiag.circuitBroken ? { nextAction: 'STOP_REPEATED_CLI_FAILURE' } : {})
+                      ...(cliDiag.circuitBroken ? { nextAction: 'STOP_REPEATED_CLI_FAILURE' } : {}),
+                      ...output
                     };
                     if (cliDiag.circuitBroken) concludeNextRound = true;
                   }
@@ -2193,6 +2211,8 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   ...(typeof output?.mode === 'string' ? { mode: output.mode } : {}),
                    ...(typeof output?.gateReason === 'string' ? { gateReason: output.gateReason } : {}),
                   ...(typeof output?.nextAction === 'string' ? { nextAction: output.nextAction } : {}),
+                  ...(typeof output?.diagnosticCategory === 'string' ? { diagnosticCategory: output.diagnosticCategory } : {}),
+                  ...(typeof output?.diagnosticHint === 'string' ? { diagnosticHint: output.diagnosticHint } : {}),
                   ...(output?.effectApplied === true ? { effectApplied: true } : {})
                 }
               : {
@@ -2504,6 +2524,54 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         } else {
           noNewWorkspaceEvidenceRounds = 0;
           recoverableProbeOnlyRounds = 0;
+        }
+        const canNudgeRepairExploration = mode === 'CONTROLLED'
+          && !readOnlyStep
+          && !queryTask
+          && !readOnlyWorkspaceTask
+          && !researchTask
+          && !pureGitDeliveryTask
+          && codeChangeGoal
+          && successfulWritesThisRun === 0
+          && !concludeNextRound
+          && process.env.DDA_DISABLE_LOOP_CONVERGENCE !== '1'
+          && tools.some((tool) => tool.name === 'file.patch' || tool.name === 'file.write');
+        const roundHadWrite = calls.some((call) => call.name === 'file.patch' || call.name === 'file.write');
+        if (canNudgeRepairExploration && calls.length > 0 && !roundHadWrite) {
+          consecutiveExploreOnlyRounds += 1;
+          if (consecutiveExploreOnlyRounds === 5 && exploreConvergenceNudges === 0) {
+            exploreConvergenceNudges = 1;
+            messages.push(createUserMessage({
+              source: { kind: 'user' },
+              content: [{
+                type: 'text',
+                text: 'HOST_EXPLORATION_CONVERGENCE_HINT: You have spent 5 consecutive rounds inspecting or probing without applying any file.patch or file.write. Synthesize your current root-cause hypothesis right now and apply a minimal targeted file.patch to the primary suspect file, then verify it with one focused test instead of continuing broad sweeps.'
+              }]
+            }));
+            await onEvent?.({
+              kind: 'harness.exploration_convergence_nudge',
+              round,
+              consecutiveExploreOnlyRounds,
+              nudgeIndex: 1
+            });
+          } else if (consecutiveExploreOnlyRounds === 8 && exploreConvergenceNudges === 1) {
+            exploreConvergenceNudges = 2;
+            messages.push(createUserMessage({
+              source: { kind: 'user' },
+              content: [{
+                type: 'text',
+                text: 'HOST_EXPLORATION_CONVERGENCE_HINT: You have spent 8 consecutive rounds with zero edits applied. Stop scanning additional files immediately, apply your best minimal file.patch now, and run a targeted test to iterate on real execution feedback.'
+              }]
+            }));
+            await onEvent?.({
+              kind: 'harness.exploration_convergence_nudge',
+              round,
+              consecutiveExploreOnlyRounds,
+              nudgeIndex: 2
+            });
+          }
+        } else if (roundHadWrite) {
+          consecutiveExploreOnlyRounds = 0;
         }
       }
       if (process.env.DDA_DISABLE_LOOP_CONVERGENCE !== '1') {

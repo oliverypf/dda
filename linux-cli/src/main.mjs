@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { release } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createTaskCancelRegistry } from '../../runtime/src/task-cancel-registry.mjs';
 import { buildRuntimeEnv, redactText } from '../../runtime/src/platform/environment-policy.mjs';
@@ -382,8 +382,13 @@ export async function main(argv, io = {}) {
   const runtimeArgs = [];
   if (parsed.subcommand && SUBCOMMANDS[parsed.command]) runtimeArgs.push(parsed.subcommand);
   if (workspace) runtimeArgs.push('--workspace', workspace);
-  if (taskPrompt) runtimeArgs.push('--prompt', taskPrompt);
-  else if (parsed.options.prompt) runtimeArgs.push('--prompt', parsed.options.prompt);
+  if (taskPrompt && parsed.options.promptFile && taskPrompt.length > 8000) {
+    runtimeArgs.push('--prompt-file', resolve(parsed.options.promptFile));
+  } else if (taskPrompt) {
+    runtimeArgs.push('--prompt', taskPrompt);
+  } else if (parsed.options.prompt) {
+    runtimeArgs.push('--prompt', parsed.options.prompt);
+  }
   if (parsed.command === 'task') runtimeArgs.push('--execution-mode', executionMode, '--events', 'stdout');
   if (parsed.options.model) runtimeArgs.push('--model', parsed.options.model);
   if (parsed.options.resume) runtimeArgs.push('--resume');
@@ -401,6 +406,7 @@ export async function main(argv, io = {}) {
   if (parsed.options.sourceEventIds) runtimeArgs.push('--source-event-ids', parsed.options.sourceEventIds);
   if (parsed.options.supersedesMemoryId) runtimeArgs.push('--supersedes-memory-id', parsed.options.supersedesMemoryId);
   if (parsed.options.accessMode) runtimeArgs.push('--access-mode', parsed.options.accessMode);
+  if (parsed.options.strictLeaseCommands) runtimeArgs.push('--strict-lease-commands');
   if (parsed.options.sessionId) runtimeArgs.push('--session-id', parsed.options.sessionId);
   if (parsed.options.title) runtimeArgs.push('--title', parsed.options.title);
   if (parsed.options.tool) runtimeArgs.push('--tool', parsed.options.tool);

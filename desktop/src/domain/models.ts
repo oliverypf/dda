@@ -268,6 +268,8 @@ export interface TimelineItem {
   commandText?: string;
   /** Concise single-line failure summary (test counts, error codes, first error) shown above raw outputTail. */
   failureSummary?: string;
+  /** Actionable runtime diagnostic hint (e.g. CLI argument fix or network/proxy guidance). */
+  diagnosticHint?: string;
   /** Bounded stderr/stdout tail shown under a failed process tool's message. */
   outputTail?: string;
   /** Process exit code. Null means the process ended without a numeric code. */

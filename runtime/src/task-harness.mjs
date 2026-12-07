@@ -1,11 +1,18 @@
 // Shared by ordinary desktop/CLI tasks and the isolated supervision command.
 // These helpers observe execution; none can grant a lease or accept a task.
-export const MAX_TASK_PROMPT_CHARS = 8000;
-export const MAX_INTERNAL_PROMPT_CHARS = 64 * 1024;
-export function validateTaskPrompt(value, maxChars = MAX_TASK_PROMPT_CHARS) {
+export const MAX_TASK_PROMPT_CHARS = 128 * 1024;
+export const MAX_INTERNAL_PROMPT_CHARS = 256 * 1024;
+function resolveMaxTaskPromptChars(explicitMaxChars) {
+  if (explicitMaxChars !== undefined) return explicitMaxChars;
+  const fromEnv = Number(process.env.DDA_MAX_PROMPT_CHARS);
+  if (Number.isInteger(fromEnv) && fromEnv >= 256 && fromEnv <= 1024 * 1024) return fromEnv;
+  return MAX_TASK_PROMPT_CHARS;
+}
+export function validateTaskPrompt(value, maxChars) {
+  const limit = resolveMaxTaskPromptChars(maxChars);
   const prompt = String(value ?? '').trim();
   if (!prompt) throw new Error('TASK_EMPTY');
-  if (prompt.length > maxChars) throw new Error(`TASK_PROMPT_TOO_LONG:${prompt.length}:${maxChars}`);
+  if (prompt.length > limit) throw new Error(`TASK_PROMPT_TOO_LONG:${prompt.length}:${limit}`);
   return prompt;
 }
 

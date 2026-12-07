@@ -210,6 +210,17 @@ export function projectSessionEventToRuntimeEvent(
       payload['question'] = event.question ?? event.text ?? '';
       if (event.options) { payload['options'] = event.options; }
       break;
+    case SessionEventKind.ModelUsage:
+      kind = 'model.usage';
+      if (event.usage) {
+        payload['inputTokens'] = event.usage.inputTokens;
+        payload['outputTokens'] = event.usage.outputTokens;
+        if (event.usage.cachedTokens !== undefined) { payload['cachedInputTokens'] = event.usage.cachedTokens; }
+        if (event.usage.cacheReported !== undefined) { payload['cacheReported'] = event.usage.cacheReported; }
+        if (event.usage.latencyMs !== undefined) { payload['latencyMs'] = event.usage.latencyMs; }
+        if (event.usage.ttftMs !== undefined) { payload['ttftMs'] = event.usage.ttftMs; }
+      }
+      break;
     case SessionEventKind.TurnCompleted:
       kind = event.text === '任务已取消' ? 'run.cancelled' : 'run.completed';
       if (event.text) { payload['summary'] = event.text; }

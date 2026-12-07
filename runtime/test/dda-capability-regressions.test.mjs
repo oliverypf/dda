@@ -7,12 +7,12 @@ import { Context } from '@deepseek-ai/cordis';
 import { createHarnessEventStore } from '../src/harness-event-store.mjs';
 import { loadOrCatchUpReadModel, rebuildReadModel } from '../src/read-model-rebuilder.mjs';
 import { readModelUsage } from '../src/model-usage.mjs';
-import { classifyCliFailure, createCliFailureTracker } from '../src/cli-error-diagnostics.mjs';
+import { classifyCliFailure, createCliFailureTracker, normalizeShellCommandArgs } from '../src/cli-error-diagnostics.mjs';
 import { evaluateDeliveryContracts } from '../src/delivery-contracts.mjs';
 import { registerPlaywrightTools } from '../src/playwright-host.mjs';
 import { isNetworkUrlReviewTool } from '../src/network-policy.mjs';
 import { cordisPlugin } from '../src/plugins/cordis-plugin.mjs';
-import { taskRunnerPlugin } from '../src/plugins/task-runner.mjs';
+import { taskRunnerPlugin, normalizeModelToolArguments } from '../src/plugins/task-runner.mjs';
 import { ToolRegistry, toolRegistryPlugin } from '../src/tool-registry.mjs';
 
 test('loadOrCatchUpReadModel incrementally catches up only newly appended runs with exact parity to full rebuild', async () => {
@@ -101,6 +101,50 @@ test('CLI diagnostics classify git syntax/network failures and circuit-break rep
   });
   assert.equal(syntax?.category, 'CLI_ARGUMENT_SYNTAX');
   assert.equal(syntax?.circuitBreakable, false);
+  assert.match(syntax?.hint ?? '', /bullet line starting with `- `/);
+
+  const pathspecMistake = classifyCliFailure({
+    command: 'git',
+    args: ['commit', '-m', 'feat: x', 'extra paragraph without -m'],
+    exitCode: 1,
+    stderr: "error: pathspec 'extra paragraph without -m' did not match any file(s) known to git"
+  });
+  assert.equal(pathspecMistake?.category, 'CLI_ARGUMENT_SYNTAX');
+  assert.match(pathspecMistake?.hint ?? '', /pathspec/i);
+
+  // normalizeShellCommandArgs folds stray `"- ..."` bullet argv items into the preceding `-m` message
+  // while leaving valid flags, `--` pathspecs, and non-dash pathspecs untouched.
+  const repaired = normalizeShellCommandArgs('git', [
+    'commit',
+    '-m', 'feat: 完善多会话隔离',
+    '-m', '- runtime: item 1',
+    '- runtime: item 2',
+    '- desktop: item 3',
+    '--no-verify',
+    '--',
+    '- literal-file.txt'
+  ]);
+  assert.deepEqual(repaired.normalized, ['git-commit-merge-bullets:2']);
+  assert.deepEqual(repaired.args, [
+    'commit',
+    '-m', 'feat: 完善多会话隔离',
+    '-m', '- runtime: item 1\n- runtime: item 2\n- desktop: item 3',
+    '--no-verify',
+    '--',
+    '- literal-file.txt'
+  ]);
+
+  // Does not alter non-dash pathspecs or commands without -m.
+  const untouched = normalizeShellCommandArgs('git', ['commit', '-m', 'feat: x', 'src/index.mjs']);
+  assert.deepEqual(untouched.normalized, []);
+  assert.deepEqual(untouched.args, ['commit', '-m', 'feat: x', 'src/index.mjs']);
+
+  const modelNorm = normalizeModelToolArguments('shell.execute', {
+    command: 'git.exe',
+    args: ['-C', 'sub', 'commit', '--message=feat: title', '- bullet 1', '- bullet 2']
+  });
+  assert.deepEqual(modelNorm.args.args, ['-C', 'sub', 'commit', '--message=feat: title\n- bullet 1\n- bullet 2']);
+  assert.ok(modelNorm.normalized.includes('git-commit-merge-bullets:2'));
 
   const tracker = createCliFailureTracker({ circuitBreakThreshold: 3 });
   for (let i = 1; i <= 3; i += 1) {
@@ -246,4 +290,105 @@ test('interactive browser tools enforce session lifecycle, persistent profile va
   const interacted = await registry.invoke('browser.interact', { action: 'click', text: 'Next' });
   assert.equal(interacted.text, 'Updated');
   assert.equal(calls[1].payload.action, 'click');
+});
+
+test('taskRunner repairs stray git commit bullet argv before execution and front-loads diagnosticHint on CLI failures', async (t) => {
+  const executed = [];
+  const events = [];
+  const seenToolResultTexts = [];
+  const registry = new ToolRegistry({ allowSideEffects: true });
+  registry.register({
+    name: 'shell.execute',
+    description: 'Run shell command',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: { command: { type: 'string' }, args: { type: 'array', items: { type: 'string' } } },
+      required: ['command']
+    },
+    handler: ({ command, args = [] }) => {
+      executed.push({ command, args });
+      if (args[0] === 'commit' && args.includes('stray non-bullet')) {
+        return {
+          ok: false,
+          exitCode: 1,
+          cwd: '.',
+          stdout: '',
+          stderr: `error: pathspec 'stray non-bullet' did not match any file(s) known to git\n${'usage-line\n'.repeat(6000)}`
+        };
+      }
+      return { ok: true, exitCode: 0, cwd: '.', stdout: '[main abc1234] ok', stderr: '' };
+    }
+  });
+
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+  let req = 0;
+  await root.plugin(cordisPlugin((ctx) => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages }) {
+      req += 1;
+      for (const msg of messages) {
+        for (const block of msg.content ?? []) {
+          if (block?.type === 'tool-result') {
+            for (const item of block.content ?? []) {
+              if (typeof item?.text === 'string') seenToolResultTexts.push(item.text);
+            }
+          } else if (typeof block?.text === 'string') {
+            seenToolResultTexts.push(block.text);
+          }
+        }
+      }
+      if (req === 1) {
+        // Stray bullet lines after `-m` are repaired automatically before reaching the handler.
+        yield {
+          type: 'tool-call',
+          id: 'call-1',
+          name: 'shell.execute',
+          arguments: JSON.stringify({
+            command: 'git',
+            args: ['commit', '-m', 'feat: subject', '-m', '- item 1', '- item 2', '- item 3']
+          })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else if (req === 2) {
+        // Non-dash stray argument triggers CLI_ARGUMENT_SYNTAX diagnosticHint at the front of the tool result.
+        yield {
+          type: 'tool-call',
+          id: 'call-2',
+          name: 'shell.execute',
+          arguments: JSON.stringify({
+            command: 'git',
+            args: ['commit', '-m', 'feat: subject', 'stray non-bullet']
+          })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', text: '完成验证。' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'git-commit-repair-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const result = await root.taskRunner.run({
+    prompt: '运行自定义 git 校验任务',
+    originalGoal: '运行自定义 git 校验任务',
+    workspace: { granted: true, rootLabel: 'fixture', snapshotDigest: 'sha256:snap', entries: [], sections: [] },
+    taskClass: 'execution',
+    onEvent: (event) => { events.push(event); }
+  });
+  assert.equal(result.text, '完成验证。');
+  assert.deepEqual(executed[0], {
+    command: 'git',
+    args: ['commit', '-m', 'feat: subject', '-m', '- item 1\n- item 2\n- item 3']
+  });
+  const failedEvent = events.find((e) => e.kind === 'tool.result' && e.ok === false);
+  assert.equal(failedEvent?.diagnosticCategory, 'CLI_ARGUMENT_SYNTAX');
+  assert.match(failedEvent?.diagnosticHint ?? '', /pathspec/i);
+  const failedToolMsg = seenToolResultTexts.find((txt) => txt.includes('CLI_ARGUMENT_SYNTAX'));
+  assert.ok(failedToolMsg, 'diagnosticHint must survive truncation at the front of the tool result even with huge stderr');
+  assert.ok(failedToolMsg.indexOf('diagnosticHint') < 250);
 });

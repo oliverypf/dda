@@ -258,7 +258,9 @@ export async function wireTaskWorkspaceAndPlugins({
   runtimeStorePaths,
   approvedCapabilities,
   approvedCommands,
+  strictLeaseCommands = false,
   approvedNetworkTargets,
+  getAccessMode: providedGetAccessMode,
   requiresWorkspaceMutation,
   requiresBuildTestExecution,
   requiresDeliverableCreation = false,
@@ -317,7 +319,7 @@ export async function wireTaskWorkspaceAndPlugins({
   ]);
 
   const root = new Context();
-  const getAccessMode = () => readAccessMode();
+  const getAccessMode = typeof providedGetAccessMode === 'function' ? providedGetAccessMode : () => readAccessMode();
   const { hostReadProtectedPaths, hostProtectedPaths } = buildHostProtectedPaths({
     requestedWorkspace,
     runtimeStorePaths,
@@ -422,11 +424,12 @@ export async function wireTaskWorkspaceAndPlugins({
     monitor,
     capabilities: approvedCapabilities,
     commands: approvedCommands,
+    strictCommands: strictLeaseCommands,
     ...(approvedNetworkTargets.length ? { networkTargets: approvedNetworkTargets } : {}),
     ...(leaseTtlMs === undefined ? {} : { ttlMs: leaseTtlMs }),
     requestApproval,
     gateDecisionFor,
-    getWorkspaceAccessMode: () => readAccessMode(),
+    getWorkspaceAccessMode: getAccessMode,
     onLeaseIssued: async ({ capability, request, lease }) => {
       const context = approvalContexts.get(executionDigest({ capability, request }));
       if (!context?.intent) return;

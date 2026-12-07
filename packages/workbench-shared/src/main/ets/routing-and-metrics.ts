@@ -38,6 +38,11 @@ export interface SessionMetrics {
   inputTokens: number;
   outputTokens: number;
   cachedTokens: number;
+  generationDurationMs?: number;
+  ttftSamples?: number;
+  cacheReportedCalls?: number;
+  cacheEligibleInputTokens?: number;
+  latestInputTokens?: number;
 }
 
 export interface MarkdownBlock {
@@ -78,14 +83,16 @@ export function formatTokenCount(tokens: number): string {
   return String(Math.round(tokens));
 }
 
-export function computeCacheHitRate(inputTokens: number, cachedTokens: number): string {
-  if (inputTokens <= 0 || cachedTokens <= 0) { return '0%'; }
-  const pct = Math.min(100, Math.round((cachedTokens / inputTokens) * 100));
-  return pct + '%';
+export function computeCacheHitRate(inputTokens: number, cachedTokens: number, cacheReported?: boolean): string {
+  if (cacheReported === false) { return '未知'; }
+  if (inputTokens <= 0) { return cacheReported ? '0%' : '未知'; }
+  if (cachedTokens <= 0) { return '0%'; }
+  const pct = Math.min(100, (cachedTokens / inputTokens) * 100);
+  return (pct >= 10 || pct === Math.round(pct) ? Math.round(pct).toString() : pct.toFixed(1)) + '%';
 }
 
 export function computeTps(outputTokens: number, modelDurationMs: number): string {
-  if (outputTokens <= 0 || modelDurationMs <= 0) { return '0.0'; }
+  if (outputTokens <= 0 || modelDurationMs <= 0) { return '—'; }
   return (outputTokens / (modelDurationMs / 1000)).toFixed(1);
 }
 

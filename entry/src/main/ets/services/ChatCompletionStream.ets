@@ -14,6 +14,7 @@ export interface ModelToolCall {
 export interface ModelMessage {
   role: string;
   content: string;
+  reasoning_content?: string;
   tool_call_id?: string;
   tool_calls?: ModelToolCall[];
   images?: string[];
@@ -56,14 +57,22 @@ interface ChatUsage {
   prompt_tokens?: number;
   completion_tokens?: number;
   prompt_tokens_details?: InputTokenDetails;
+  prompt_cache_hit_tokens?: number;
+  prompt_cache_miss_tokens?: number;
 }
 
-export function reportedUsage(input?: number, output?: number, cached?: number): ModelUsage | undefined {
+export const MAX_TOOL_CALLS_PER_ROUND: number = 64;
+
+export function reportedUsage(input?: number, output?: number, cached?: number, cacheReported?: boolean): ModelUsage | undefined {
   if (typeof input !== 'number' || !Number.isSafeInteger(input) || input < 0 ||
     typeof output !== 'number' || !Number.isSafeInteger(output) || output < 0) { return undefined; }
   const usage: ModelUsage = { inputTokens: input, outputTokens: output };
   if (typeof cached === 'number' && Number.isSafeInteger(cached) && cached >= 0 && cached <= input) {
     usage.cachedTokens = cached;
+    usage.cacheReported = true;
+  } else if (cacheReported) {
+    usage.cachedTokens = 0;
+    usage.cacheReported = true;
   }
   return usage;
 }
@@ -135,22 +144,27 @@ export abstract class ModelEventStream {
 export class ChatCompletionStream extends ModelEventStream {
   private finishReason: string = '';
   private text: string = '';
+  private reasoning: string = '';
   private calls: ModelToolCall[] = [];
   private usage?: ModelUsage;
   private readonly onText: (value: string) => void;
   private readonly onThinking?: (value: string) => void;
+  private readonly onToolCallDelta?: () => void;
 
-  constructor(onText: (value: string) => void, onThinking?: (value: string) => void) {
+  constructor(onText: (value: string) => void, onThinking?: (value: string) => void, onToolCallDelta?: () => void) {
     super();
     this.onText = onText;
     this.onThinking = onThinking;
+    this.onToolCallDelta = onToolCallDelta;
   }
 
   protected frame(payload: string, _eventName: string): void {
     const data = JSON.parse(payload) as CompletionFrame;
     if (!data || data.error) { throw new Error('模型服务返回了错误，任务未完成。'); }
     if (data.usage) {
-      this.usage = reportedUsage(data.usage.prompt_tokens, data.usage.completion_tokens, data.usage.prompt_tokens_details?.cached_tokens);
+      const cached = data.usage.prompt_tokens_details?.cached_tokens ?? data.usage.prompt_cache_hit_tokens;
+      const cacheReported = cached !== undefined || typeof data.usage.prompt_cache_miss_tokens === 'number';
+      this.usage = reportedUsage(data.usage.prompt_tokens, data.usage.completion_tokens, cached, cacheReported);
     }
     const choices = data.choices;
     if (!Array.isArray(choices) || !choices.length) { return; }
@@ -158,8 +172,9 @@ export class ChatCompletionStream extends ModelEventStream {
     if (choice.index !== undefined && choice.index !== 0) { return; }
     const part = choice.delta ?? choice.message;
     const reasoning = part?.reasoning_content || part?.reasoning;
-    if (typeof reasoning === 'string' && reasoning.length && this.onThinking) {
-      this.onThinking(reasoning);
+    if (typeof reasoning === 'string' && reasoning.length) {
+      this.reasoning += reasoning;
+      if (this.onThinking) { this.onThinking(reasoning); }
     }
     const text = part?.content || part?.refusal;
     if (typeof text === 'string' && text.length) {
@@ -167,10 +182,11 @@ export class ChatCompletionStream extends ModelEventStream {
       this.onText(text);
     }
     if (part?.tool_calls) {
+      if (part.tool_calls.length > 0 && this.onToolCallDelta) { this.onToolCallDelta(); }
       for (let i = 0; i < part.tool_calls.length; i++) {
         const fragment = part.tool_calls[i];
         const index = fragment.index ?? i;
-        if (!Number.isInteger(index) || index < 0 || index >= 16 || index > this.calls.length) {
+        if (!Number.isInteger(index) || index < 0 || index >= MAX_TOOL_CALLS_PER_ROUND || index > this.calls.length) {
           throw new Error('模型返回了无效的工具调用顺序。');
         }
         if (index === this.calls.length) {
@@ -193,11 +209,20 @@ export class ChatCompletionStream extends ModelEventStream {
     }
     if (this.calls.length) {
       for (const call of this.calls) {
-        if (!call.id || !call.function.name || !call.function.arguments) {
+        if (!call.id || !call.function.name) {
           throw new Error('模型返回了不完整的工具调用。');
         }
+        if (!call.function.arguments) {
+          call.function.arguments = '{}';
+        }
       }
-      return { role: 'assistant', content: this.text, tool_calls: this.calls, usage: this.usage };
+      return {
+        role: 'assistant',
+        content: this.text,
+        reasoning_content: this.reasoning || undefined,
+        tool_calls: this.calls,
+        usage: this.usage
+      };
     }
     if (!this.text.trim()) { throw new Error('模型没有返回可显示的回答。'); }
     return { role: 'assistant', content: this.text, usage: this.usage };

@@ -353,29 +353,29 @@ export struct NewProjectSheet {
 export struct BudgetDialogSheet {
   @Prop budget: TaskBudget = {};
   @State private maxTokensText: string = '';
-  @State private maxRoundsText: string = '12';
+  @State private maxRoundsText: string = '';
   @State private maxCostText: string = '';
   onSaveBudget: (next: TaskBudget) => void = () => {};
   onClose: () => void = () => {};
 
   aboutToAppear(): void {
     this.maxTokensText = this.budget.maxTokens ? String(this.budget.maxTokens) : '';
-    this.maxRoundsText = this.budget.maxToolRounds ? String(this.budget.maxToolRounds) : '12';
+    this.maxRoundsText = this.budget.maxToolRounds ? String(this.budget.maxToolRounds) : '';
     this.maxCostText = this.budget.maxCost ? String(this.budget.maxCost) : '';
   }
 
   build() {
     Column({ space: 12 }) {
       Text('设置任务用量上限').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
-      Text('留空表示不设额外限制（工具执行轮次默认 12 轮，最高 24 轮）。')
+      Text('留空表示不设额外限制（工具执行轮次默认 64 轮，最高 128 轮）。')
         .fontSize(12).fontColor($r('app.color.wb_secondary'));
       Text('单任务最大 Token 数（可选）').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
       TextInput({ text: this.maxTokensText, placeholder: '例如 200000' }).type(InputType.Number)
         .height(36).width('100%').fontSize(13).backgroundColor($r('app.color.wb_canvas'))
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
         .onChange((val: string) => { this.maxTokensText = val; });
-      Text('最大工具执行轮次（1 - 24）').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
-      TextInput({ text: this.maxRoundsText, placeholder: '12' }).type(InputType.Number)
+      Text('最大工具执行轮次（1 - 128，默认 64）').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      TextInput({ text: this.maxRoundsText, placeholder: '64' }).type(InputType.Number)
         .height(36).width('100%').fontSize(13).backgroundColor($r('app.color.wb_canvas'))
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
         .onChange((val: string) => { this.maxRoundsText = val; });
@@ -396,7 +396,7 @@ export struct BudgetDialogSheet {
             const t = Number(this.maxTokensText.trim());
             if (Number.isInteger(t) && t > 0) { next.maxTokens = t; }
             const r = Number(this.maxRoundsText.trim());
-            if (Number.isInteger(r) && r >= 1 && r <= 24) { next.maxToolRounds = r; }
+            if (Number.isInteger(r) && r >= 1 && r <= 128) { next.maxToolRounds = r; }
             const c = Number(this.maxCostText.trim());
             if (Number.isFinite(c) && c > 0) { next.maxCost = c; }
             this.onSaveBudget(next);

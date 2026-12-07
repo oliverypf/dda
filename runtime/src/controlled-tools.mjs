@@ -831,9 +831,10 @@ export const assessRequestRisk = ({ capability, request = {}, workspaceRoot, acc
  * model never receives this callback or a lease object; the host decides
  * whether an explicitly approved capability may get one one-shot lease.
  */
-export const createExplicitLeaseProvider = ({ monitor, capabilities = [], commands = [], networkTargets = [], ttlMs, requestApproval, gateDecisionFor, onLeaseIssued, getWorkspaceAccessMode } = {}) => {
+export const createExplicitLeaseProvider = ({ monitor, capabilities = [], commands = [], strictCommands = false, networkTargets = [], ttlMs, requestApproval, gateDecisionFor, onLeaseIssued, getWorkspaceAccessMode } = {}) => {
   const approvedCapabilities = new Set(normalizeList(capabilities));
   const approvedCommands = normalizeList(commands);
+  const enforceStrictCommands = strictCommands === true;
   const approvedNetworkTargets = (Array.isArray(networkTargets) ? networkTargets : []).map((target) => {
     const parsed = typeof target === 'string' ? JSON.parse(target) : target;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.host !== 'string') {
@@ -890,6 +891,12 @@ export const createExplicitLeaseProvider = ({ monitor, capabilities = [], comman
     // a dangerous assessment still asks. With nobody to ask, keep the static
     // lease so the executor denies the command instead of running it.
     const outside = sessionCommand.outside === true;
+    if (outside && enforceStrictCommands) {
+      throw new SafetyError(
+        SAFETY_ERROR_CODES.COMMAND_NOT_ALLOWED,
+        `Command "${sessionCommand.command || request?.command || ''}" is not in strict lease-approved commands.`
+      );
+    }
     const jevAllowedOutside = outside && assessment.dangerous !== true && isJevOutsideCommandAllow(gate);
     const fullAccessAllowedOutside = outside && fullAccess && assessment.dangerous !== true
       && gate?.mandatoryApproval !== true && typeof requestApproval === 'function';
@@ -952,6 +959,7 @@ export const createExplicitLeaseProvider = ({ monitor, capabilities = [], comman
     && (![CAPABILITIES.SHELL, CAPABILITIES.TEST].includes(capability) || approvedCommands.length > 0);
   // Model-facing guidance is a snapshot, never an authorization mechanism.
   Object.defineProperty(provider, 'approvedCommands', { value: Object.freeze([...approvedCommands]) });
+  Object.defineProperty(provider, 'strictCommands', { value: enforceStrictCommands });
   return provider;
 };
 
@@ -982,7 +990,9 @@ export const registerExecutorTools = (registry, executor, {
   const commandMetadata = capability => ({ ...effectMetadata(capability),
     ...(Array.isArray(leaseProvider?.approvedCommands) ? { approvedCommands: leaseProvider.approvedCommands } : {}) });
   const commandGuidance = Array.isArray(leaseProvider?.approvedCommands)
-    ? ` Lease-approved executables: ${JSON.stringify(leaseProvider.approvedCommands)}. An executable outside this list is not pre-authorized. Jev decides whether that command can run once or must ask the user. A clear inspection such as --version may proceed when Jev allows it. Installing software or an opaque program still asks the user once, does not gain administrator rights, and does not join the automatic allow list. Do not conclude the machine cannot install software before that question. Do not wrap the command in cmd, powershell, or another shell. Executor restrictions still apply. Pass the executable in command and each argument separately in args, with a workspace-relative cwd. ${SELF_TERMINATION_GUIDANCE} ${BUILD_EXECUTION_GUIDANCE} ${BINARY_INSPECTION_GUIDANCE}`
+    ? (leaseProvider?.strictCommands
+      ? ` Lease-approved executables (STRICT): ${JSON.stringify(leaseProvider.approvedCommands)}. Any executable outside this allowlist is strictly blocked by host policy and will fail with SAFETY_COMMAND_NOT_ALLOWED. Do not wrap commands in cmd, powershell, or another shell. Pass the executable in command and each argument separately in args, with a workspace-relative cwd. ${SELF_TERMINATION_GUIDANCE} ${BUILD_EXECUTION_GUIDANCE} ${BINARY_INSPECTION_GUIDANCE}`
+      : ` Lease-approved executables: ${JSON.stringify(leaseProvider.approvedCommands)}. An executable outside this list is not pre-authorized. Jev decides whether that command can run once or must ask the user. A clear inspection such as --version may proceed when Jev allows it. Installing software or an opaque program still asks the user once, does not gain administrator rights, and does not join the automatic allow list. Do not conclude the machine cannot install software before that question. Do not wrap the command in cmd, powershell, or another shell. Executor restrictions still apply. Pass the executable in command and each argument separately in args, with a workspace-relative cwd. ${SELF_TERMINATION_GUIDANCE} ${BUILD_EXECUTION_GUIDANCE} ${BINARY_INSPECTION_GUIDANCE}`)
     : ` ${SELF_TERMINATION_GUIDANCE} ${BUILD_EXECUTION_GUIDANCE} ${BINARY_INSPECTION_GUIDANCE}`;
   const executeWithLease = async (capability, input, operation, context) => {
     let lease;

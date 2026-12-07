@@ -11,21 +11,115 @@ const GIT_GLOBAL_VALUE_FLAGS = new Set([
   '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path'
 ]);
 
+const GIT_COMMIT_MESSAGE_FLAGS = new Set(['-m', '--message']);
+const STRAY_BULLET_ARG_RE = /^-[ \t]+\S/u;
+
+const parseGitCommandArgv = (command, args = []) => {
+  const base = String(command ?? '').trim().replaceAll('\\', '/').split('/').pop()?.replace(/\.(?:exe|cmd|bat)$/iu, '').toLowerCase() || '';
+  if (base !== 'git' || !Array.isArray(args)) return null;
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = String(args[i] ?? '').trim();
+    if (!tok) continue;
+    if (GIT_GLOBAL_VALUE_FLAGS.has(tok)) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith('-')) continue;
+    return { subcommand: tok.toLowerCase(), subIndex: i };
+  }
+  return { subcommand: '', subIndex: -1 };
+};
+
+/**
+ * Repair an unambiguous `git commit -m` argv mistake where a model emits
+ * markdown bullet lines (`"- item"`) as standalone argv entries after `-m <msg>`
+ * instead of joining them with `\n` or prefixing each with `-m`.
+ *
+ * Before `--`, a token starting with `"- "` (dash + whitespace) is NEVER a valid
+ * Git flag or pathspec — Git unconditionally aborts with exit code 129
+ * (`error: unknown switch ' '`). Folding such bullet tokens into the preceding
+ * `-m` message preserves user intent safely without touching valid flags,
+ * `--` pathspecs, or non-dash positional pathspecs.
+ */
+export const normalizeShellCommandArgs = (command, args) => {
+  if (!Array.isArray(args) || args.length < 4 || !args.every((item) => typeof item === 'string')) {
+    return { args, normalized: [] };
+  }
+  const parsed = parseGitCommandArgv(command, args);
+  if (!parsed || parsed.subcommand !== 'commit') {
+    return { args, normalized: [] };
+  }
+
+  const nextArgs = [];
+  let lastMessageValueIndex = -1;
+  let lastMessageInlinePrefix = '';
+  let mergedBullets = 0;
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (i <= parsed.subIndex) {
+      nextArgs.push(token);
+      continue;
+    }
+    if (afterDoubleDash) {
+      nextArgs.push(token);
+      continue;
+    }
+    if (token === '--') {
+      afterDoubleDash = true;
+      nextArgs.push(token);
+      continue;
+    }
+    if (GIT_COMMIT_MESSAGE_FLAGS.has(token) && i + 1 < args.length) {
+      nextArgs.push(token);
+      i += 1;
+      nextArgs.push(args[i]);
+      lastMessageValueIndex = nextArgs.length - 1;
+      lastMessageInlinePrefix = '';
+      continue;
+    }
+    if (token.startsWith('--message=')) {
+      nextArgs.push(token);
+      lastMessageValueIndex = nextArgs.length - 1;
+      lastMessageInlinePrefix = '--message=';
+      continue;
+    }
+    if (token.startsWith('-m') && token.length > 2) {
+      nextArgs.push(token);
+      lastMessageValueIndex = nextArgs.length - 1;
+      lastMessageInlinePrefix = '-m';
+      continue;
+    }
+    if (lastMessageValueIndex >= 0 && STRAY_BULLET_ARG_RE.test(token)) {
+      const prev = nextArgs[lastMessageValueIndex];
+      if (lastMessageInlinePrefix) {
+        const body = prev.slice(lastMessageInlinePrefix.length);
+        nextArgs[lastMessageValueIndex] = `${lastMessageInlinePrefix}${body}\n${token}`;
+      } else {
+        nextArgs[lastMessageValueIndex] = `${prev}\n${token}`;
+      }
+      mergedBullets += 1;
+      continue;
+    }
+    nextArgs.push(token);
+  }
+
+  if (mergedBullets === 0) {
+    return { args, normalized: [] };
+  }
+  return {
+    args: nextArgs,
+    normalized: [`git-commit-merge-bullets:${mergedBullets}`]
+  };
+};
+
 const normalizeCommandKey = (command, args = []) => {
   const base = String(command ?? '').trim().replaceAll('\\', '/').split('/').pop()?.replace(/\.(?:exe|cmd|bat)$/iu, '').toLowerCase() || 'command';
   const argList = Array.isArray(args) ? args.map(String) : [];
   if (base === 'git') {
-    for (let i = 0; i < argList.length; i += 1) {
-      const tok = argList[i].trim();
-      if (!tok) continue;
-      if (GIT_GLOBAL_VALUE_FLAGS.has(tok)) {
-        i += 1;
-        continue;
-      }
-      if (tok.startsWith('-')) continue;
-      return `git:${tok.toLowerCase()}`;
-    }
-    return 'git';
+    const parsed = parseGitCommandArgv(command, argList);
+    return parsed?.subcommand ? `git:${parsed.subcommand}` : 'git';
   }
   const firstPositional = argList.find((tok) => tok && !tok.startsWith('-'))?.toLowerCase() ?? '';
   return firstPositional && firstPositional.length <= 32 ? `${base}:${firstPositional}` : base;
@@ -77,12 +171,26 @@ export const classifyCliFailure = ({ command, args = [], exitCode, stdout = '', 
       hint: 'Network/TLS/proxy transport failure detected. Avoid blindly retrying the same remote command with arbitrary TLS flags; verify proxy/network reachability or report the exact transport failure.'
     };
   }
-  if (CLI_ARG_SYNTAX_RE.test(combined) || (commandKey.startsWith('git:') && exitCode === 129 && /\busage:/iu.test(combined))) {
+  if (commandKey === 'git:commit'
+    && Array.isArray(args)
+    && args.some((tok) => tok === '-m' || tok === '--message' || String(tok).startsWith('--message=') || (String(tok).startsWith('-m') && String(tok).length > 2))
+    && /error:\s*pathspec\s+['"].+['"]\s+did not match any file\(s\) known to git/iu.test(combined)) {
     return {
       category: 'CLI_ARGUMENT_SYNTAX',
       commandKey,
       circuitBreakable: false,
-      hint: 'CLI argument or flag syntax error. Fix the argv array (for example, pass -m before every git commit message paragraph or combine paragraphs into one -m value) before retrying.'
+      hint: 'Git treated an extra positional argument after `-m` as a file pathspec. Pass `-m` before every message paragraph or combine the full message into a single `-m` string with `\\n` line breaks.'
+    };
+  }
+  if (CLI_ARG_SYNTAX_RE.test(combined) || (commandKey.startsWith('git:') && exitCode === 129 && /\busage:/iu.test(combined))) {
+    const isGitCommit = commandKey === 'git:commit';
+    return {
+      category: 'CLI_ARGUMENT_SYNTAX',
+      commandKey,
+      circuitBreakable: false,
+      hint: isGitCommit
+        ? 'Git commit flag/argument syntax error (e.g. a bullet line starting with `- ` was passed as a separate argv item without `-m`). Combine multi-line messages into a single `-m` string using `\\n`, or pass `-m` before every message item.'
+        : 'CLI argument or flag syntax error. Fix the argv array (verify flag names, values, and `--` option terminator) before retrying.'
     };
   }
   if (commandKey.startsWith('git:') && GIT_CONFLICT_LOCK_RE.test(combined)) {

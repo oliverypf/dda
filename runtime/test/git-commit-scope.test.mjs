@@ -577,3 +577,41 @@ test('gitPushEvidenceGap and settleStepVerification reject false-positive succes
   ]), undefined);
   assert.equal(gitPushEvidenceGap('如何推送代码？', []), undefined);
 });
+
+test('summarizeGitPorcelainStatus decodes UTF-8 octal paths, auto-excludes preview/companion HTML deliverables, and preserves full diffStat', () => {
+  const porcelain = [
+    '## fix/scope...origin/fix/scope',
+    ...Array.from({ length: 33 }, (_, idx) => ` M runtime/src/mod-${String(idx + 1).padStart(2, '0')}.mjs`),
+    '?? "\\347\\272\\242\\350\\211\\262\\345\\276\\201\\346\\226\\207\\350\\214\\203\\346\\226\\207-\\347\\272\\270\\344\\270\\212\\344\\270\\234\\346\\261\\237.md"',
+    '?? docs/dda-harness-intro-preview.html',
+    '?? docs/dda-harness-intro.pptx',
+    '?? dda-short-drama-v3.mp4',
+    '?? dda-short-drama-v3.html',
+    '?? docs/dda-architecture-briefing-huawei.pptx',
+    '?? docs/dda-architecture-briefing-huawei.html',
+    '?? runtime/test/new-unit.test.mjs'
+  ].join('\n');
+
+  const summary = summarizeGitPorcelainStatus(porcelain, { prompt: '提交并推送代码' });
+  // Preview HTML and companion HTML matching .pptx/.mp4 stems are auto-excluded as generatedMedia.
+  assert.equal(summary.untrackedCounts.generatedMedia, 6);
+  assert.equal(summary.untrackedCounts.sourceOrDocs, 2);
+  assert.equal(summary.untrackedCounts.sourceCode, 1);
+  assert.deepEqual(summary.groupedUntracked.sourceOrDocs, [
+    'runtime/test/new-unit.test.mjs',
+    '红色征文范文-纸上东江.md'
+  ]);
+  assert.equal(summary.groupedUntracked.sourceOrDocs.some((p) => p.includes('/347/')), false);
+
+  // Even with 33 modified files in diffStat, formatGitCommitScopeSummary preserves all 33 entries and recentCommits.
+  summary.diffStat = [
+    ...Array.from({ length: 33 }, (_, idx) => ` runtime/src/mod-${String(idx + 1).padStart(2, '0')}.mjs | 10 +++`),
+    ' 33 files changed, 330 insertions(+)'
+  ].join('\n');
+  summary.recentCommits = ['6e2ef67 feat: example commit'];
+  const formatted = formatGitCommitScopeSummary(summary);
+  assert.match(formatted, /runtime\/src\/mod-33\.mjs/);
+  assert.match(formatted, /33 files changed, 330 insertions\(\+\)/);
+  assert.match(formatted, /Recent commits \(style reference\): 6e2ef67/);
+  assert.match(formatted, /红色征文范文-纸上东江\.md/);
+});

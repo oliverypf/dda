@@ -162,6 +162,8 @@ struct Index {
   private firstTokenMs: number = 0;
   private thinkingStartMs: number = 0;
   private toolStartMs: number = 0;
+  private toolStartMap: Map<string, number> = new Map();
+  private roundUsageReported: boolean = false;
   private currentTaskCreatedAtMs: number = Date.now();
   private capabilities: PlatformCapabilitySnapshot = buildHarmonyCapabilitySnapshot('2in1', 24);
 
@@ -465,7 +467,12 @@ struct Index {
       ttftMs: task.metrics.ttftMs,
       inputTokens: task.metrics.inputTokens,
       outputTokens: task.metrics.outputTokens,
-      cachedTokens: task.metrics.cachedTokens
+      cachedTokens: task.metrics.cachedTokens,
+      generationDurationMs: task.metrics.generationDurationMs,
+      ttftSamples: task.metrics.ttftSamples,
+      cacheReportedCalls: task.metrics.cacheReportedCalls,
+      cacheEligibleInputTokens: task.metrics.cacheEligibleInputTokens,
+      latestInputTokens: task.metrics.latestInputTokens
     } : { calls: 0, steps: 0, modelDurationMs: 0, toolDurationMs: 0, ttftMs: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
     this.messages = task.messages.slice();
     this.composer = task.draft;
@@ -1906,7 +1913,7 @@ struct Index {
       Text('提示缓存与诊断导出').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
       this.pageNotice(
         '诊断隐私扫描：通过（0 项明文凭据/提示词泄露）\n' +
-        '当前会话提示缓存：命中率 ' + computeCacheHitRate(this.sessionMetrics.inputTokens, this.sessionMetrics.cachedTokens) +
+        '当前会话提示缓存：命中率 ' + this.sessionCacheRateText() +
         ' · 累计输入 ' + formatTokenCount(this.sessionMetrics.inputTokens) +
         ' · 累计输出 ' + formatTokenCount(this.sessionMetrics.outputTokens)
       );
@@ -2945,12 +2952,36 @@ struct Index {
   }
 
   private estimatedContextUsedTokens(): number {
+    if (this.sessionMetrics.latestInputTokens && this.sessionMetrics.latestInputTokens > 0) {
+      return this.sessionMetrics.latestInputTokens;
+    }
     if (this.lastUsage && this.lastUsage.inputTokens > 0) {
-      return this.lastUsage.inputTokens + this.lastUsage.outputTokens;
+      return this.lastUsage.inputTokens;
     }
     let chars = this.instructions.length;
     for (const m of this.messages) { chars += m.text.length; }
     return Math.round(chars / 2);
+  }
+
+  private sessionCacheRateText(): string {
+    const reported = (this.sessionMetrics.cacheReportedCalls ?? 0) > 0;
+    const eligible = reported ? (this.sessionMetrics.cacheEligibleInputTokens ?? this.sessionMetrics.inputTokens) : this.sessionMetrics.inputTokens;
+    return computeCacheHitRate(eligible, this.sessionMetrics.cachedTokens, reported);
+  }
+
+  private sessionTpsText(): string {
+    const duration = this.sessionMetrics.generationDurationMs && this.sessionMetrics.generationDurationMs > 0
+      ? this.sessionMetrics.generationDurationMs
+      : this.sessionMetrics.modelDurationMs;
+    return computeTps(this.sessionMetrics.outputTokens, duration);
+  }
+
+  private sessionAverageTtftMs(): number {
+    const samples = this.sessionMetrics.ttftSamples ?? 0;
+    if (samples > 0 && this.sessionMetrics.ttftMs > 0) {
+      return Math.round(this.sessionMetrics.ttftMs / samples);
+    }
+    return this.sessionMetrics.ttftMs;
   }
 
   @Builder
@@ -2959,7 +2990,7 @@ struct Index {
       Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center }) {
         Row({ space: 6 }) {
           Button(this.sessionMetrics.calls + ' 轮 ' + this.sessionMetrics.steps + ' 步 · ' +
-            computeTps(this.sessionMetrics.outputTokens, this.sessionMetrics.modelDurationMs) + ' tok/s',
+            this.sessionTpsText() + ' tok/s',
             { type: ButtonType.Normal })
             .height(24).fontSize(10).borderRadius(4).padding({ left: 7, right: 7 })
             .fontColor(this.activeStatsTab === 'session' ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'))
@@ -2967,7 +2998,7 @@ struct Index {
             .onClick(() => { this.activeStatsTab = this.activeStatsTab === 'session' ? '' : 'session'; });
 
           Button(formatTokenCount(this.sessionMetrics.inputTokens + this.sessionMetrics.outputTokens) +
-            ' tok · 缓存 ' + computeCacheHitRate(this.sessionMetrics.inputTokens, this.sessionMetrics.cachedTokens),
+            ' tok · 缓存 ' + this.sessionCacheRateText(),
             { type: ButtonType.Normal })
             .height(24).fontSize(10).borderRadius(4).padding({ left: 7, right: 7 })
             .fontColor(this.activeStatsTab === 'tokens' ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'))
@@ -2993,8 +3024,8 @@ struct Index {
       if (this.activeStatsTab === 'session') {
         Text('模型用时 ' + (this.sessionMetrics.modelDurationMs / 1000).toFixed(1) + 's · 工具用时 ' +
           (this.sessionMetrics.toolDurationMs / 1000).toFixed(1) + 's · 首 Token ' +
-          (this.sessionMetrics.ttftMs > 0 ? this.sessionMetrics.ttftMs + ' ms' : '未知') + ' · 输出速度 ' +
-          computeTps(this.sessionMetrics.outputTokens, this.sessionMetrics.modelDurationMs) + ' tok/s')
+          (this.sessionAverageTtftMs() > 0 ? this.sessionAverageTtftMs() + ' ms' : '未知') + ' · 输出速度 ' +
+          this.sessionTpsText() + ' tok/s')
           .width('100%').padding(8).fontSize(11).fontColor($r('app.color.wb_secondary'))
           .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
       } else if (this.activeStatsTab === 'tokens') {
@@ -3662,6 +3693,8 @@ struct Index {
         break;
       case SessionEventKind.TurnStarted:
         this.isBusy = true;
+        this.roundUsageReported = false;
+        this.toolStartMap.clear();
         this.statusText = event.text ?? 'dda 工作中';
         if (this.mode === 'local') {
           this.activeRunId = event.turnId ?? '';
@@ -3711,6 +3744,7 @@ struct Index {
       case SessionEventKind.ToolStarted:
         this.activeToolId = event.itemId ?? event.id;
         this.toolStartMs = Date.now();
+        this.toolStartMap.set(this.activeToolId, this.toolStartMs);
         this.sessionMetrics = {
           calls: this.sessionMetrics.calls,
           steps: this.sessionMetrics.steps + 1,
@@ -3719,7 +3753,12 @@ struct Index {
           ttftMs: this.sessionMetrics.ttftMs,
           inputTokens: this.sessionMetrics.inputTokens,
           outputTokens: this.sessionMetrics.outputTokens,
-          cachedTokens: this.sessionMetrics.cachedTokens
+          cachedTokens: this.sessionMetrics.cachedTokens,
+          generationDurationMs: this.sessionMetrics.generationDurationMs,
+          ttftSamples: this.sessionMetrics.ttftSamples,
+          cacheReportedCalls: this.sessionMetrics.cacheReportedCalls,
+          cacheEligibleInputTokens: this.sessionMetrics.cacheEligibleInputTokens,
+          latestInputTokens: this.sessionMetrics.latestInputTokens
         };
         this.appendMessage({
           id: this.activeToolId,
@@ -3759,22 +3798,59 @@ struct Index {
         this.statusText = '等待补充说明';
         break;
       case SessionEventKind.ToolCompleted:
-        if (this.toolStartMs > 0) {
-          const toolElapsed = Math.max(1, Date.now() - this.toolStartMs);
-          this.toolStartMs = 0;
-          this.sessionMetrics = {
-            calls: this.sessionMetrics.calls,
-            steps: this.sessionMetrics.steps,
-            modelDurationMs: this.sessionMetrics.modelDurationMs,
-            toolDurationMs: this.sessionMetrics.toolDurationMs + toolElapsed,
-            ttftMs: this.sessionMetrics.ttftMs,
-            inputTokens: this.sessionMetrics.inputTokens,
-            outputTokens: this.sessionMetrics.outputTokens,
-            cachedTokens: this.sessionMetrics.cachedTokens
-          };
+        {
+          const completedToolId = event.itemId ?? event.id ?? this.activeToolId;
+          const startedAt = this.toolStartMap.get(completedToolId) ?? this.toolStartMs;
+          this.toolStartMap.delete(completedToolId);
+          if (startedAt > 0) {
+            const toolElapsed = Math.max(1, Date.now() - startedAt);
+            this.toolStartMs = 0;
+            this.sessionMetrics = {
+              calls: this.sessionMetrics.calls,
+              steps: this.sessionMetrics.steps,
+              modelDurationMs: this.sessionMetrics.modelDurationMs,
+              toolDurationMs: this.sessionMetrics.toolDurationMs + toolElapsed,
+              ttftMs: this.sessionMetrics.ttftMs,
+              inputTokens: this.sessionMetrics.inputTokens,
+              outputTokens: this.sessionMetrics.outputTokens,
+              cachedTokens: this.sessionMetrics.cachedTokens,
+              generationDurationMs: this.sessionMetrics.generationDurationMs,
+              ttftSamples: this.sessionMetrics.ttftSamples,
+              cacheReportedCalls: this.sessionMetrics.cacheReportedCalls,
+              cacheEligibleInputTokens: this.sessionMetrics.cacheEligibleInputTokens,
+              latestInputTokens: this.sessionMetrics.latestInputTokens
+            };
+          }
         }
         this.statusText = event.text || '工具执行完成';
         if (this.mode === 'local') { this.loadWorkspace(this.workspacePath); }
+        break;
+      case SessionEventKind.ModelUsage:
+        if (event.usage) {
+          this.roundUsageReported = true;
+          const u = event.usage;
+          this.lastUsage = u;
+          const prev = this.sessionMetrics;
+          const cacheHit = u.cacheReported === true && u.cachedTokens !== undefined
+            ? Math.min(u.cachedTokens, u.inputTokens) : 0;
+          const genDelta = u.outputTokens > 0 ? (u.generationMs ?? u.latencyMs ?? 0) : 0;
+          this.sessionMetrics = {
+            calls: prev.calls + 1,
+            steps: prev.steps,
+            modelDurationMs: prev.modelDurationMs + (u.latencyMs ?? 0),
+            toolDurationMs: prev.toolDurationMs,
+            ttftMs: u.ttftMs !== undefined ? prev.ttftMs + u.ttftMs : prev.ttftMs,
+            inputTokens: prev.inputTokens + u.inputTokens,
+            outputTokens: prev.outputTokens + u.outputTokens,
+            cachedTokens: prev.cachedTokens + cacheHit,
+            generationDurationMs: (prev.generationDurationMs ?? 0) + genDelta,
+            ttftSamples: u.ttftMs !== undefined ? (prev.ttftSamples ?? 0) + 1 : (prev.ttftSamples ?? 0),
+            cacheReportedCalls: (prev.cacheReportedCalls ?? 0) + (u.cacheReported === true ? 1 : 0),
+            cacheEligibleInputTokens: (prev.cacheEligibleInputTokens ?? 0) + (u.cacheReported === true ? u.inputTokens : 0),
+            latestInputTokens: u.inputTokens > 0 ? u.inputTokens : prev.latestInputTokens
+          };
+          this.recordPhaseStat('execute', false, u);
+        }
         break;
       case SessionEventKind.TurnCompleted:
         this.isBusy = false;
@@ -3782,21 +3858,32 @@ struct Index {
         this.approvalConfirmPending = '';
         this.hasClarification = false;
         this.statusText = event.text || '准备就绪';
-        this.lastUsage = event.usage;
-        if (this.turnStartMs > 0) {
-          const totalMs = Math.max(1, Date.now() - this.turnStartMs);
+        if (!this.roundUsageReported) {
+          this.lastUsage = event.usage;
+          if (this.turnStartMs > 0) {
+            const totalMs = Math.max(1, Date.now() - this.turnStartMs);
+            this.turnStartMs = 0;
+            const prev = this.sessionMetrics;
+            const cacheReported = event.usage?.cacheReported === true || event.usage?.cachedTokens !== undefined;
+            this.sessionMetrics = {
+              calls: prev.calls + 1,
+              steps: prev.steps,
+              modelDurationMs: prev.modelDurationMs + totalMs,
+              toolDurationMs: prev.toolDurationMs,
+              ttftMs: this.firstTokenMs || prev.ttftMs,
+              inputTokens: prev.inputTokens + (event.usage?.inputTokens ?? 0),
+              outputTokens: prev.outputTokens + (event.usage?.outputTokens ?? 0),
+              cachedTokens: prev.cachedTokens + (event.usage?.cachedTokens ?? 0),
+              generationDurationMs: (prev.generationDurationMs ?? 0) + totalMs,
+              ttftSamples: this.firstTokenMs > 0 ? (prev.ttftSamples ?? 0) + 1 : prev.ttftSamples,
+              cacheReportedCalls: (prev.cacheReportedCalls ?? 0) + (cacheReported ? 1 : 0),
+              cacheEligibleInputTokens: (prev.cacheEligibleInputTokens ?? 0) + (cacheReported ? (event.usage?.inputTokens ?? 0) : 0),
+              latestInputTokens: event.usage?.inputTokens && event.usage.inputTokens > 0 ? event.usage.inputTokens : prev.latestInputTokens
+            };
+            this.recordPhaseStat('execute', false, event.usage);
+          }
+        } else {
           this.turnStartMs = 0;
-          this.sessionMetrics = {
-            calls: this.sessionMetrics.calls + 1,
-            steps: this.sessionMetrics.steps,
-            modelDurationMs: this.sessionMetrics.modelDurationMs + totalMs,
-            toolDurationMs: this.sessionMetrics.toolDurationMs,
-            ttftMs: this.firstTokenMs || this.sessionMetrics.ttftMs,
-            inputTokens: this.sessionMetrics.inputTokens + (event.usage?.inputTokens ?? 0),
-            outputTokens: this.sessionMetrics.outputTokens + (event.usage?.outputTokens ?? 0),
-            cachedTokens: this.sessionMetrics.cachedTokens + (event.usage?.cachedTokens ?? 0)
-          };
-          this.recordPhaseStat('execute', false, event.usage);
         }
         if (event.text === '任务已取消') {
           this.appendMessage({ id: 'cancel-' + event.id, role: MessageRole.System, text: event.text });

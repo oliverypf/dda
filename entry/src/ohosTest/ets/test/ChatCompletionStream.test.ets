@@ -85,6 +85,21 @@ export default function chatCompletionStreamTest() {
       expect(usage?.cachedTokens === undefined).assertTrue();
     });
 
+    it('reads DeepSeek prompt_cache_hit_tokens and preserves reasoning_content on tool calls', 0, () => {
+      let thinking = '';
+      const stream = new ChatCompletionStream(() => {}, (part: string) => { thinking += part; });
+      stream.push('data: {"choices":[{"delta":{"reasoning_content":"先检查目录"}}]}\n\n');
+      stream.push('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"find_files","arguments":""}}]},"finish_reason":"tool_calls"}]}\n\n');
+      stream.push('data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_cache_hit_tokens":80,"prompt_cache_miss_tokens":20}}\n\n');
+      stream.push('data: [DONE]\n\n');
+      const answer = stream.finish();
+      expect(thinking).assertEqual('先检查目录');
+      expect(answer.reasoning_content).assertEqual('先检查目录');
+      expect(answer.tool_calls?.[0].function.arguments).assertEqual('{}');
+      expect(answer.usage?.cachedTokens).assertEqual(80);
+      expect(answer.usage?.cacheReported).assertTrue();
+    });
+
     it('rejects truncated event streams before executing tools', 0, () => {
       const stream = new ChatCompletionStream(() => {});
       stream.push('data: {"choices":[{"delta":{"tool_calls":[' +

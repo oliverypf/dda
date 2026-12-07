@@ -17,7 +17,7 @@ export interface ProjectCommand {
   args: string[];
 }
 
-const OUTPUT_LIMIT: number = 16384;
+const OUTPUT_LIMIT: number = 49152;
 
 export const LOCAL_COMMAND_HELP: string =
   'pwd, ls [path], find [path], grep pattern [path], head [-n N] path, tail [-n N] path, ' +

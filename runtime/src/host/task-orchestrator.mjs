@@ -58,7 +58,7 @@ import { evaluateDeliveryContracts } from '../delivery-contracts.mjs';
 import { isNetworkUrlReviewTool, resolveApprovedNetworkTargets } from '../network-policy.mjs';
 import { isWebLookupTool, WEB_FETCH } from '../web-lookup.mjs';
 import { verifierStateRequiresReapproval, assessRequestRisk, classifySessionCommand, isJevOutsideCommandAllow } from '../controlled-tools.mjs';
-import { readAccessMode, computerAccessInternals } from '../computer-access.mjs';
+import { createAccessModeReader, computerAccessInternals } from '../computer-access.mjs';
 import { currentAccessMode, insideRoot } from '../filesystem-access.mjs';
 import { actionDecisionEvidence, pathScopeEvidence, resolveRequiresWorkspaceMutation, isOpenPlanContinuation, isPlanContinueReplanEligible, planContinueReplanHostNote, createRecoveryContext, runVerifierRecovery } from '../task-recovery-controller.mjs';
 import { createProfileRegistry } from '../profile-registry.mjs';
@@ -70,7 +70,7 @@ import { installationEvidenceGap, directResponseSatisfied } from '../task-outcom
 import { adviseReportClaimChecks, formatAdvisoryNotes, isAdvisoryCheck, runFailureReport, settleBehaviorDecision, settleStepVerification } from '../verdict-policy.mjs';
 import { checkpointDeliverables, isFreshCreationPrompt, prepareDeliverableVerification, requestedDeliverables } from '../deliverable-verifier.mjs';
 import { resolveBuildTestRequirements } from '../task-requirements.mjs';
-import { open, stat } from 'node:fs/promises';
+import { open, readFile, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { canonicalWorkspacePath } from '../platform/workspace-path.mjs';
 import { sameThreadWorkspace, threadHomeForWorkspace } from '../thread-workspace.mjs';
@@ -103,7 +103,8 @@ export async function runTask() {
   const resumeRequested = hasFlag('--resume');
   const verificationOnlyRequested = hasFlag('--verification-only');
   if (verificationOnlyRequested && !resumeRequested) throw new Error('VERIFICATION_ONLY_REQUIRES_RESUME');
-  const rawPromptArg = arg('--prompt', '');
+  const promptFileArg = arg('--prompt-file', '');
+  const rawPromptArg = promptFileArg ? await readFile(promptFileArg, 'utf8') : arg('--prompt', '');
   const defaultPrompt = inputImages.length ? DEFAULT_IMAGE_ONLY_PROMPT : resumeRequested ? '继续' : '';
   let prompt = validateTaskPrompt(rawPromptArg.trim() || defaultPrompt);
   const requestedWorkspace = canonicalWorkspacePath(arg('--workspace', ''));
@@ -113,6 +114,12 @@ export async function runTask() {
   const releaseChannel = resolveReleaseChannel();
   const approvedCapabilities = capabilityNames(arg('--lease-capabilities', process.env.DDA_LEASE_CAPABILITIES ?? ''));
   const approvedCommands = csv(arg('--lease-commands', process.env.DDA_LEASE_COMMANDS ?? ''));
+  const strictLeaseCommands = parseBoolean(
+    hasFlag('--strict-lease-commands') ? 'true' : argValue('--strict-lease-commands'),
+    parseBoolean(process.env.DDA_LEASE_COMMANDS_STRICT, false)
+  );
+  const explicitAccessMode = arg('--access-mode', process.env.DDA_ACCESS_MODE ?? '');
+  const taskAccessModeReader = createAccessModeReader({ explicitMode: explicitAccessMode, env: process.env });
   // Omitted targets plus network.request means public internet. An explicit
   // list, including [], is the operator's restriction and is not widened.
   const approvedNetworkTargets = resolveApprovedNetworkTargets({
@@ -305,12 +312,12 @@ export async function runTask() {
     cellOpSinks,
     get workspaceRoot() { return workspaceRoot; },
     commandApprovalDirectory: commandApprovalConfigDir && join(commandApprovalConfigDir, 'command-approvals'),
-    getWorkspaceAccessMode: () => readAccessMode(),
+    getWorkspaceAccessMode: taskAccessModeReader,
     isSafeKernelBatchItem: async (item) => !assessRequestRisk({
       capability: CAPABILITIES.WRITE_FILE,
       request: { path: item?.path },
       workspaceRoot,
-      accessMode: await getAccessMode()
+      accessMode: await taskAccessModeReader()
     }).dangerous,
     hasLiveApprover: () => Boolean(approvalInterface),
     executionState: () => executionState,
@@ -326,7 +333,7 @@ export async function runTask() {
       ...(approvedNetworkTargets.length ? { networkTargets: approvedNetworkTargets } : {})
     }),
     buildScope: async ({ capability, request, operationId, bindingSnapshotDigest, accessMode }) => {
-      void (accessMode ?? await readAccessMode());
+      void (accessMode ?? await taskAccessModeReader());
       const normalizedPaths = [];
       const addTargetPath = (candidatePath) => {
         if (typeof candidatePath !== 'string' || !candidatePath.trim()) return;
@@ -1228,7 +1235,9 @@ export async function runTask() {
     runtimeStorePaths,
     approvedCapabilities,
     approvedCommands,
+    strictLeaseCommands,
     approvedNetworkTargets,
+    getAccessMode: taskAccessModeReader,
     requiresWorkspaceMutation,
     requiresBuildTestExecution,
     requiresDeliverableCreation,
@@ -2311,6 +2320,19 @@ export async function runTask() {
           && !(sourceCoverage.required && !sourceCoverage.complete)
           && !observedActions.some(action => action.readOnly !== true)
           && String(conclusion ?? '').trim().length > 0;
+        const cliControlledDeterministicPass = verificationDisabled
+          && ['linux-cli', 'windows-cli', 'harmonyos-cli'].includes(process.env.DDA_PLATFORM)
+          && process.env.DDA_STRICT_SEMANTIC_VERIFIER !== '1'
+          && verification.status === 'PASS'
+          && !failedDeliverable
+          && !deliveryGap
+          && !gitPushGap
+          && !buildTestFailure
+          && (!requiresWorkspaceMutation || Number(progressSnapshot().successfulWrites ?? 0) > 0)
+          && (!requiresVerifiedBuildTest() || verifiedBuildTest.build || verifiedBuildTest.test)
+          && !webLookupIncomplete
+          && !(sourceCoverage.required && !sourceCoverage.complete)
+          && String(conclusion ?? '').trim().length > 0;
         const behaviorDecision = settleBehaviorDecision(failedDeliverable
           ? { decision: 'FAIL', source: 'rule', reasonCode: 'DELIVERABLE_UNVERIFIED' }
           : deliveryGap
@@ -2319,7 +2341,7 @@ export async function runTask() {
           ? { decision: gitPushGap.status, source: 'rule', reasonCode: gitPushGap.reasonCode }
           : deterministicBuildTestPass
           ? { decision: 'PASS', source: 'rule', fallbackUsed: false, reasonCode: 'BUILD_TEST_VERIFIED' }
-          : desktopDeterministicPass || cliReadOnlyDeterministicPass
+          : desktopDeterministicPass || cliReadOnlyDeterministicPass || cliControlledDeterministicPass
           ? { decision: 'PASS', source: 'rule', fallbackUsed: false, reasonCode: 'DETERMINISTIC_HOST_VERIFIED' }
           : verificationDisabled && !buildTestFailure && !requiresWorkspaceMutation && !requiresVerifiedBuildTest()
             && directResponseSatisfied(prompt, result.conclusionText ?? result.text, inputImages, observedActions)

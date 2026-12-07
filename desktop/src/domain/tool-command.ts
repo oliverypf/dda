@@ -265,6 +265,21 @@ export const failureSummaryForToolEvent = (
   limit = 280
 ): string => (typeof payload.failureSummary === 'string' ? payload.failureSummary.trim().slice(0, limit) : '');
 
+/** Actionable CLI diagnostic hint attached to a failed process tool event. */
+export const diagnosticHintForToolEvent = (
+  payload: Record<string, unknown>,
+  limit = 280
+): string => (typeof payload.diagnosticHint === 'string' ? payload.diagnosticHint.trim().slice(0, limit) : '');
+
+/**
+ * Suppress generic English executor boilerplate when the UI already displays
+ * the localized error label (`命令未成功完成。`) and structured exit code (`退出码 N`).
+ */
+export const isRedundantProcessFailureMessage = (
+  message: string,
+  exitCode?: number | null
+): boolean => exitCode !== undefined && /^The process returned an unsuccessful result \(exit code (?:\d+|unknown)\)\.?$/iu.test(message.trim());
+
 /** Bounded process output tail shown under the failure message. */
 export const outputTailForToolEvent = (
   payload: Record<string, unknown>,

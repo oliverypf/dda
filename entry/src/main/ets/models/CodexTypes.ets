@@ -26,6 +26,7 @@ export enum SessionEventKind {
   ToolCompleted = 'toolCompleted',
   ApprovalRequired = 'approvalRequired',
   ClarificationRequired = 'clarificationRequired',
+  ModelUsage = 'modelUsage',
   TurnCompleted = 'turnCompleted',
   Error = 'error'
 }
@@ -83,6 +84,10 @@ export interface ModelUsage {
   inputTokens: number;
   outputTokens: number;
   cachedTokens?: number;
+  cacheReported?: boolean;
+  latencyMs?: number;
+  ttftMs?: number;
+  generationMs?: number;
 }
 
 export interface SessionEvent {

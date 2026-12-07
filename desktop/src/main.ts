@@ -75,10 +75,12 @@ import {
   TOOL_ACTION_LABELS,
   WORKSPACE_REASON_LABELS,
   commandLineForToolEvent,
+  diagnosticHintForToolEvent,
   exitCodeForToolEvent,
   exitCodeLabelForToolEvent,
   failureSummaryForToolEvent,
   groupConversationTimelineEntries,
+  isRedundantProcessFailureMessage,
   isSearchCommandNoMatchEvent,
   normalizeToolDisplayKey,
   outputTailForToolEvent,
@@ -3720,6 +3722,9 @@ const processResultHtml = (item: TimelineItem, grouped = false): string => {
   const summary = item.failureSummary
     ? `<div class="timeline-process-summary">${escapeHtml(item.failureSummary)}</div>`
     : '';
+  const hint = item.diagnosticHint
+    ? `<div class="timeline-process-hint">${escapeHtml(item.diagnosticHint)}</div>`
+    : '';
   const disclosure = processOutputDisclosure(item.outputTail, {
     hasSummary: Boolean(item.failureSummary),
     grouped
@@ -3729,7 +3734,7 @@ const processResultHtml = (item: TimelineItem, grouped = false): string => {
       ? `<details class="timeline-output-details" data-detail-key="out:${escapeHtml(item.itemId)}"><summary>${escapeHtml(disclosure.summaryLabel)}</summary><pre class="timeline-command timeline-output-tail"><code>${escapeHtml(item.outputTail)}</code></pre></details>`
       : `<div class="timeline-output-label">输出</div><pre class="timeline-command timeline-output-tail"><code>${escapeHtml(item.outputTail)}</code></pre>`
     : '';
-  return exit || summary || output ? `<div class="timeline-process-result">${exit}${summary}${output}</div>` : '';
+  return exit || summary || hint || output ? `<div class="timeline-process-result">${exit}${summary}${hint}${output}</div>` : '';
 };
 
 const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
@@ -6853,9 +6858,12 @@ const harnessProgressText = (payload: Record<string, unknown>): string => {
   }
   const successfulWrites = count(payload.successfulWrites);
   const inspections = count(payload.inspectionsSinceWrite);
+  const toolResults = count(payload.toolResults);
   const progress = successfulWrites > 0
-    ? `已完成 ${count(payload.toolResults)} 次工具调用，其中 ${successfulWrites} 次受控文件写入成功；最近一次成功文件写入后又读取 ${inspections} 次。`
-    : `已完成 ${count(payload.toolResults)} 次工具调用，尚未记录成功的受控文件写入；本轮已读取 ${inspections} 次。`;
+    ? `已完成 ${toolResults} 次工具调用，其中 ${successfulWrites} 次受控文件写入成功；最近一次成功文件写入后又读取 ${inspections} 次。`
+    : inspections > 0
+      ? `已完成 ${toolResults} 次工具调用，尚未记录成功的受控文件写入；本轮已读取 ${inspections} 次。`
+      : `已完成 ${toolResults} 次工具调用。`;
   const verification = payload.verification && typeof payload.verification === 'object'
     ? payload.verification as Record<string, unknown> : undefined;
   const providerErrors = Array.isArray(verification?.providerErrors)
@@ -6979,10 +6987,16 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
       const { commandLine, display: commandDisplay } = commandLineForToolEvent(rawToolName, payload);
       const outputTail = failure ? outputTailForToolEvent(payload) : '';
       const failureSummary = failure ? failureSummaryForToolEvent(payload) : '';
+      const diagnosticHint = failure ? diagnosticHintForToolEvent(payload) : '';
       const exitCode = failure ? exitCodeForToolEvent(payload) : undefined;
       const completedTargetPath = pathForToolEvent(payload);
       const reasonLabel = errorCode ? reasonDisplayLabel(errorCode) : '';
-      const extraMessage = message && message !== 'handler failed' && message !== errorCode && message !== reasonLabel ? message : '';
+      const extraMessage = message
+        && message !== 'handler failed'
+        && message !== errorCode
+        && message !== reasonLabel
+        && !isRedundantProcessFailureMessage(message, exitCode)
+        ? message : '';
       const isEvidenceDeferred = errorCode.toUpperCase() === 'TOOL_ACTION_REQUIRES_EVIDENCE';
       const failureLabel = isEvidenceDeferred ? '需补充信息' : failureClass === 'EXPECTED_MISS' ? '未命中' : failureClass === 'BLOCKED' ? '已拦截' : '失败';
       const detail = failure
@@ -6997,6 +7011,7 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
         toolName: rawToolName,
         commandText: commandLine || (typeof payload.command === 'string' ? payload.command : undefined),
         ...(failureSummary ? { failureSummary } : {}),
+        ...(diagnosticHint ? { diagnosticHint } : {}),
         ...(outputTail ? { outputTail } : {}),
         ...(exitCode !== undefined ? { exitCode } : {}),
         ...(completedTargetPath ? { targetPath: completedTargetPath } : {}),
@@ -7256,12 +7271,18 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
   const { commandLine, display: commandDisplay } = commandLineForToolEvent(rawName, toolPayload);
   const outputTail = failed ? outputTailForToolEvent(toolPayload) : '';
   const failureSummary = failed ? failureSummaryForToolEvent(toolPayload) : '';
+  const diagnosticHint = failed ? diagnosticHintForToolEvent(toolPayload) : '';
   const exitCode = failed ? exitCodeForToolEvent(toolPayload) : undefined;
   const targetPath = pathForToolEvent(toolPayload);
   const reasonLabel = errorCode ? reasonDisplayLabel(errorCode) : '';
   const isEvidenceDeferred = errorCode.toUpperCase() === 'TOOL_ACTION_REQUIRES_EVIDENCE';
   const failureLabel = isEvidenceDeferred ? '需补充信息' : failureClass === 'EXPECTED_MISS' ? '未命中' : failureClass === 'BLOCKED' ? '已拦截' : '失败';
-  const distinctMessage = message && message.trim() !== 'handler failed' && message.trim() !== errorCode.trim() && message.trim() !== reasonLabel.trim() ? message : '';
+  const distinctMessage = message
+    && message.trim() !== 'handler failed'
+    && message.trim() !== errorCode.trim()
+    && message.trim() !== reasonLabel.trim()
+    && !isRedundantProcessFailureMessage(message, exitCode)
+    ? message : '';
   const body = !isResult
     ? `正在${toolName.replace(/^查看|^读取|^执行|^运行|^发送/, '')}${commandDisplay ? ` · ${commandDisplay}` : ''}`
     : failed
@@ -7290,6 +7311,7 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
     truncated: payload.truncated === true,
     commandText: commandLine || (typeof payload.command === 'string' ? payload.command : undefined),
     ...(failureSummary ? { failureSummary } : {}),
+    ...(diagnosticHint ? { diagnosticHint } : {}),
     ...(outputTail ? { outputTail } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
     ...(targetPath ? { targetPath } : {}),

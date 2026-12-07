@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import type { TimelineItem } from './models';
 import {
   commandLineForToolEvent,
+  diagnosticHintForToolEvent,
   exitCodeLabelForToolEvent,
   failureSummaryForToolEvent,
   groupConversationTimelineEntries,
+  isRedundantProcessFailureMessage,
   isSearchCommandNoMatchEvent,
   outputTailForToolEvent,
   pathBadgeText,
@@ -204,6 +206,13 @@ describe('tool outcome classification', () => {
     expect(failureSummaryForToolEvent({ failureSummary: '  测试 3 项（通过 0，失败 3）  ' })).toBe('测试 3 项（通过 0，失败 3）');
     expect(failureSummaryForToolEvent({ failureSummary: 'x'.repeat(400) }).length).toBe(280);
     expect(failureSummaryForToolEvent({})).toBe('');
+    expect(diagnosticHintForToolEvent({ diagnosticHint: '  Pass -m before every message  ' })).toBe('Pass -m before every message');
+    expect(diagnosticHintForToolEvent({ diagnosticHint: 'y'.repeat(400) }).length).toBe(280);
+    expect(diagnosticHintForToolEvent({})).toBe('');
+    expect(isRedundantProcessFailureMessage('The process returned an unsuccessful result (exit code 129).', 129)).toBe(true);
+    expect(isRedundantProcessFailureMessage('The process returned an unsuccessful result (exit code unknown).', null)).toBe(true);
+    expect(isRedundantProcessFailureMessage('The process returned an unsuccessful result (exit code 129).', undefined)).toBe(false);
+    expect(isRedundantProcessFailureMessage('Permission denied', 1)).toBe(false);
     expect(isSearchCommandNoMatchEvent({ command: 'rg', args: ['needle'], exitCode: 1 }, 'shell.execute')).toBe(true);
     expect(isSearchCommandNoMatchEvent({ command: 'rg', args: ['needle'], exitCode: 1 }, 'test.execute')).toBe(false);
     expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'TOOL_ACTION_BLOCKED_BY_POLICY', invocationAttempted: false })).toBe('BLOCKED');

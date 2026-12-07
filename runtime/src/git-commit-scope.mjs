@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 const DEFAULT_TIMEOUT_MS = 8000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_FORMATTED_CHARS = 3200;
+const MAX_FORMATTED_CHARS_WITH_DIFF_STAT = 4800;
 
 const GIT_COMMIT_PUSH_RE = /(?:\bgit\s+(?:add|stage|commit|push)\b|\b(?:commit|stage)\s+(?:and\s+)?push\b|\bcommit\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|files|work)\b|\bpush\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|commits?|branch)\b|(?:提交|暂存|推送).{0,12}(?:代码|改动|变更|修改|文件|仓库|分支|git)|(?:提交并推送|推送代码|提交代码))/iu;
 const GIT_PUSH_NEGATED_RE = /(?:(?:不|不要|别|暂不|无需|不用)\s*(?:推|推送)|\b(?:do\s+not|don't|without)\s+push(?:ing)?\b)/iu;
@@ -19,6 +20,8 @@ const SENSITIVE_NAME_RE = /^(?:\.env(?:\.[A-Za-z0-9._-]+)?|cookies?(?:\.[A-Za-z0
 const BUILD_OR_TEMP_SEGMENT_RE = /^(?:target(?:-[A-Za-z0-9._-]+)?|dist|build|out|outputs?|node_modules|\.cache|\.pytest_cache|__pycache__|coverage|\.tmp(?:-[A-Za-z0-9._-]+)?|\.[A-Za-z0-9_-]*test-[A-Za-z0-9_-]+|scratch|traces?|logs?|runs?|benchmarks?)$/iu;
 const BUILD_OR_TEMP_FILE_RE = /^(?:debug-[A-Za-z0-9._-]+\.(?:json|log|txt)|diagnose-[A-Za-z0-9._-]+\.(?:json|log|txt)|\.ds_store|thumbs\.db|\.(?:eslint|stylelint)cache|\.~lock\..+#|.*\.(?:log|tmp|bak|swp|swo|dmp|tsbuildinfo))$/iu;
 const MEDIA_OR_BINARY_ARTIFACT_FILE_RE = /\.(?:mp4|mov|avi|mkv|webm|mp3|wav|m4a|srt|vtt|pptx|docx|xlsx|pdf|zip|tar|gz|7z|exe|msi|dmg|pkg)$/iu;
+const GENERATED_PREVIEW_HTML_RE = /(?:^|[-_.])preview\.html?$/iu;
+const COMPANION_DELIVERABLE_HTML_RE = /\.html?$/iu;
 const SOURCE_CODE_FILE_RE = /\.(?:[cm]?[jt]sx?|ets|rs|py|go|java|kt|kts|c|cc|cpp|h|hpp|cs|rb|php|swift|sh|ps1|sql|toml|yaml|yml)$/iu;
 const PROJECT_DOT_DIR_RE = /^(?:\.github|\.gitlab|\.githooks|\.circleci|\.husky|\.devcontainer|\.changeset|\.storybook|\.well-known)$/iu;
 const LOCAL_TOOL_DOT_DIR_RE = /^(?:\.workbuddy(?:-ai)?|\.cursor|\.claude|\.windsurf|\.codex(?:-tmp)?|\.pi|\.decision|\.idea|\.vscode|\.vs|\.trae|\.roo|\.cline|\.aider(?:\.[A-Za-z0-9._-]+)?|\.opencode|\.gemini|\.antigravity|\.agents|\.kiro|\.qoder|\.junie|\.continue|\.zed|\.fleet)$/iu;
@@ -39,7 +42,29 @@ const safeGitEnv = () => {
 const unquoteGitPath = (raw) => {
   const trimmed = String(raw ?? '').trim();
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed.slice(1, -1).replace(/\\(["\\])/gu, '$1');
+    const inner = trimmed.slice(1, -1);
+    const bytes = [];
+    const escapeMap = { a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11, '"': 34, '\\': 92 };
+    for (let i = 0; i < inner.length; i += 1) {
+      const ch = inner[i];
+      if (ch === '\\' && i + 1 < inner.length) {
+        const oct = inner.slice(i + 1, i + 4);
+        if (/^[0-3][0-7]{2}$/u.test(oct)) {
+          bytes.push(parseInt(oct, 8));
+          i += 3;
+          continue;
+        }
+        const next = inner[i + 1];
+        if (Object.hasOwn(escapeMap, next)) {
+          bytes.push(escapeMap[next]);
+          i += 1;
+          continue;
+        }
+      }
+      const encoded = Buffer.from(ch, 'utf8');
+      for (const b of encoded) bytes.push(b);
+    }
+    return Buffer.from(bytes).toString('utf8');
   }
   return trimmed;
 };
@@ -48,6 +73,15 @@ const normalizeEntryPath = (raw) => {
   const unquoted = unquoteGitPath(raw).replaceAll('\\', '/');
   const arrowIndex = unquoted.indexOf(' -> ');
   return arrowIndex === -1 ? unquoted : unquoteGitPath(unquoted.slice(arrowIndex + 4)).replaceAll('\\', '/');
+};
+
+const pathDirAndStem = (filePath) => {
+  const slash = filePath.lastIndexOf('/');
+  const dir = slash === -1 ? '' : filePath.slice(0, slash + 1);
+  const name = slash === -1 ? filePath : filePath.slice(slash + 1);
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0) return '';
+  return `${dir}${name.slice(0, dot)}`.toLowerCase();
 };
 
 const classifyUntrackedPath = (rawPath) => {
@@ -68,7 +102,7 @@ const classifyUntrackedPath = (rawPath) => {
       return PROJECT_DOT_DIR_RE.test(segments[0]) ? 'sourceOrDocs' : 'localToolState';
     }
   }
-  if (!isDir && MEDIA_OR_BINARY_ARTIFACT_FILE_RE.test(leaf)) {
+  if (!isDir && (MEDIA_OR_BINARY_ARTIFACT_FILE_RE.test(leaf) || GENERATED_PREVIEW_HTML_RE.test(leaf))) {
     return 'generatedMedia';
   }
   if (segments.some((segment) => GREY_AREA_DIR_SEGMENT_RE.test(segment))) {
@@ -336,6 +370,21 @@ export const summarizeGitPorcelainStatus = (rawText, { prompt, sessionWrittenPat
   untracked.greyAreaDirs = promoted.greyAreaDirs;
   untracked.bulkArtifacts = promoted.bulkArtifacts;
 
+  // Companion HTML renders generated alongside media/binary deliverables
+  // (e.g. `foo.html` paired with `foo.pptx` or `foo.mp4`) belong in generatedMedia.
+  if (untracked.generatedMedia.length > 0 && untracked.sourceOrDocs.length > 0) {
+    const mediaStems = new Set(untracked.generatedMedia.map(pathDirAndStem).filter(Boolean));
+    const keptSourceOrDocs = [];
+    for (const entry of untracked.sourceOrDocs) {
+      if (!entry.endsWith('/') && COMPANION_DELIVERABLE_HTML_RE.test(entry) && mediaStems.has(pathDirAndStem(entry))) {
+        untracked.generatedMedia.push(entry);
+      } else {
+        keptSourceOrDocs.push(entry);
+      }
+    }
+    untracked.sourceOrDocs = keptSourceOrDocs;
+  }
+
   const trackedChanged = counts.stagedOnly + counts.stagedAndModified + counts.stagedThenDeleted
     + counts.unstagedModified + counts.unstagedDeleted;
   const totalChanged = trackedChanged + counts.untracked + counts.conflicted;
@@ -507,9 +556,6 @@ export const formatGitCommitScopeSummary = (summary) => {
   if (Array.isArray(summary.untrackedCodePaths) && summary.untrackedCodePaths.length > 0) {
     optionalLines.push(`- Untracked new code/config files (${untrackedCounts.sourceCode}, do not silently drop with \`git add -u\` if intended): ${summary.untrackedCodePaths.join(', ')}`);
   }
-  if (groupedUntracked.sourceOrDocs.length) {
-    optionalLines.push(`- Untracked source/docs entries (${untrackedCounts.sourceOrDocs}): ${groupedUntracked.sourceOrDocs.join(', ')}`);
-  }
   if (samples.stagedThenDeleted.length) {
     optionalLines.push(`- Staged-then-deleted (MD) samples: ${samples.stagedThenDeleted.join(', ')}`);
   }
@@ -521,6 +567,9 @@ export const formatGitCommitScopeSummary = (summary) => {
   }
   if (Array.isArray(summary.recentCommits) && summary.recentCommits.length > 0) {
     optionalLines.push(`- Recent commits (style reference): ${summary.recentCommits.join(' | ')}`);
+  }
+  if (groupedUntracked.sourceOrDocs.length) {
+    optionalLines.push(`- Untracked source/docs entries (${untrackedCounts.sourceOrDocs}): ${groupedUntracked.sourceOrDocs.join(', ')}`);
   }
   const convergenceSuffix = ' Use at most 1 consolidated `git diff` if hunk details are needed, skip redundant `git diff --cached --stat` after staging, complete this snapshot in one commit/push cycle and stop immediately—do not chase later edits or run unrequested tests.';
   let footerLine = '';
@@ -547,18 +596,21 @@ export const formatGitCommitScopeSummary = (summary) => {
   } else {
     footerLine = `- Action guidance: commit scope is clear. Stage only the intended tracked/source paths explicitly and proceed without unnecessary clarification.${convergenceSuffix}`;
   }
+  const maxFormattedChars = typeof summary.diffStat === 'string' && summary.diffStat.trim()
+    ? MAX_FORMATTED_CHARS_WITH_DIFF_STAT
+    : MAX_FORMATTED_CHARS;
   const result = [...headerLines];
   const reserved = footerLine ? footerLine.length + 1 : 0;
   let used = result.join('\n').length;
   for (const line of optionalLines) {
-    const remaining = MAX_FORMATTED_CHARS - reserved - used - 1;
+    const remaining = maxFormattedChars - reserved - used - 1;
     if (remaining <= 24) break;
     const fitted = line.length <= remaining ? line : `${line.slice(0, remaining - 1)}…`;
     result.push(fitted);
     used += fitted.length + 1;
   }
   if (footerLine) result.push(footerLine);
-  return result.join('\n').slice(0, MAX_FORMATTED_CHARS);
+  return result.join('\n').slice(0, maxFormattedChars);
 };
 
 const runReadOnlyGitText = (workspaceRoot, args, { timeoutMs = DEFAULT_TIMEOUT_MS, maxBytes = 64 * 1024 } = {}) => new Promise((resolveText) => {
@@ -606,7 +658,7 @@ const runReadOnlyGitText = (workspaceRoot, args, { timeoutMs = DEFAULT_TIMEOUT_M
   });
 });
 
-const compactDiffStat = (raw, maxLines = 18) => {
+const compactDiffStat = (raw, maxLines = 40) => {
   const lines = String(raw ?? '').split(/\r?\n/u).map((line) => line.trimEnd()).filter(Boolean);
   if (lines.length <= maxLines) return lines.join('\n');
   const summaryLine = lines.at(-1);
@@ -627,7 +679,7 @@ export const collectGitCommitScopeContext = async (
   if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim()) return '';
   const statusOutput = await runReadOnlyGitText(
     workspaceRoot,
-    ['status', '--porcelain=v1', '-b', '--untracked-files=normal'],
+    ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-b', '--untracked-files=normal'],
     { timeoutMs, maxBytes: MAX_OUTPUT_BYTES }
   );
   if (!statusOutput) return '';
@@ -640,7 +692,7 @@ export const collectGitCommitScopeContext = async (
     const extraTimeout = Math.min(timeoutMs, 4000);
     const [diffStatRaw, recentLogRaw] = await Promise.all([
       summary.trackedChanged > 0
-        ? runReadOnlyGitText(workspaceRoot, ['diff', '--stat', 'HEAD'], { timeoutMs: extraTimeout })
+        ? runReadOnlyGitText(workspaceRoot, ['-c', 'core.quotepath=false', 'diff', '--stat', 'HEAD'], { timeoutMs: extraTimeout })
         : Promise.resolve(''),
       runReadOnlyGitText(workspaceRoot, ['log', '--oneline', '-n', '5'], { timeoutMs: extraTimeout })
     ]);

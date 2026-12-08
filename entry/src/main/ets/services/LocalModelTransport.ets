@@ -1058,44 +1058,71 @@ export class LocalModelTransport implements CodexTransport {
     if (config.sessionHeader && /^[A-Za-z0-9-]+$/.test(config.sessionHeader)) {
       headers[config.sessionHeader] = turn.threadId;
     }
-    let timer: number = -1;
+    let idleTimer: number = -1;
+    let totalTimer: number = -1;
+    const idleTimeoutMs = 120000;
+    const totalTimeoutMs = 900000;
     try {
       return await new Promise<ModelMessage>((resolve, reject) => {
         let status = 0;
         let ended = false;
         let parseError: Error | undefined = undefined;
+        let settled = false;
+        const settleReject = (err: Error): void => {
+          if (settled) { return; }
+          settled = true;
+          reject(err);
+        };
+        const settleResolve = (msg: ModelMessage): void => {
+          if (settled) { return; }
+          settled = true;
+          resolve(msg);
+        };
+        const resetIdleTimer = (): void => {
+          if (idleTimer >= 0) { clearTimeout(idleTimer); }
+          idleTimer = setTimeout(() => settleReject(new Error('模型请求超时（超过 120 秒未收到新数据），请重试。')),
+            idleTimeoutMs);
+        };
         const finish = (): void => {
           if (!status) { return; }
           if (status < 200 || status >= 300) {
-            reject(new Error('模型服务返回 HTTP ' + status + '，请检查地址、模型名称、凭据和配额。'));
+            settleReject(new Error('模型服务返回 HTTP ' + status + '，请检查地址、模型名称、凭据和配额。'));
             return;
           }
           if (!ended) { return; }
           try {
             if (parseError !== undefined) { throw new Error(parseError.message); }
             stream.push(decoder.decodeToString(new Uint8Array(0)));
-            resolve(stream.finish());
+            settleResolve(stream.finish());
           } catch (error) {
-            reject(new Error('模型响应无效：' + (error as Error).message));
+            settleReject(new Error('模型响应无效：' + (error as Error).message));
           }
         };
-        turn.abortHttp = () => reject(new Error('任务已取消'));
-        timer = setTimeout(() => reject(new Error('模型请求超时，请重试。')), 240000);
+        turn.abortHttp = () => settleReject(new Error('任务已取消'));
+        resetIdleTimer();
+        totalTimer = setTimeout(() => settleReject(new Error('模型请求总时长超时，请重试。')), totalTimeoutMs);
         req.on('dataReceive', (data: ArrayBuffer) => {
           if (turn.cancelled || parseError) { return; }
+          resetIdleTimer();
           try { stream.push(decoder.decodeToString(new Uint8Array(data), { stream: true })); }
           catch (error) { parseError = error as Error; }
         });
         req.on('dataEnd', () => { ended = true; finish(); });
         req.requestInStream(endpoint, {
           method: http.RequestMethod.POST, header: headers, extraData: requestBody(config, messages, responses, withTools),
-          usingCache: false, connectTimeout: 25000, readTimeout: 180000, maxRedirects: 0
+          usingCache: false, connectTimeout: 25000, readTimeout: totalTimeoutMs, maxRedirects: 0
         }).then((code: number) => { status = code; finish(); }).catch((error: Error) => {
-          reject(new Error('无法连接模型服务：' + error.message));
+          const msg = error.message ?? '';
+          if (msg.toLowerCase().includes('timeout')) {
+            settleReject(new Error('模型请求超时：' + msg));
+          } else {
+            settleReject(new Error('无法连接模型服务：' + msg));
+          }
         });
       });
     } finally {
-      clearTimeout(timer);
+      if (idleTimer >= 0) { clearTimeout(idleTimer); }
+      if (totalTimer >= 0) { clearTimeout(totalTimer); }
       turn.abortHttp = undefined;
       req.destroy();
     }

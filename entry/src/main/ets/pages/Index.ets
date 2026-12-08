@@ -176,7 +176,10 @@ struct Index {
   private transcriptScroller: Scroller = new Scroller();
   private transcriptAutoScroll: boolean = true;
   private scrollBottomTimer: number = -1;
+  private programmaticScrollResetTimer: number = -1;
   private isProgrammaticScroll: boolean = false;
+  private composerFocused: boolean = false;
+  private restoreComposerFocusTimer: number = -1;
   private currentTaskCreatedAtMs: number = Date.now();
   private capabilities: PlatformCapabilitySnapshot = buildHarmonyCapabilitySnapshot('2in1', 24);
 
@@ -342,11 +345,25 @@ struct Index {
       clearTimeout(this.scrollBottomTimer);
       this.scrollBottomTimer = -1;
     }
+    if (this.programmaticScrollResetTimer >= 0) {
+      clearTimeout(this.programmaticScrollResetTimer);
+      this.programmaticScrollResetTimer = -1;
+    }
+    if (this.restoreComposerFocusTimer >= 0) {
+      clearTimeout(this.restoreComposerFocusTimer);
+      this.restoreComposerFocusTimer = -1;
+    }
     this.localTransport?.cancelTurn();
     this.pageActive = false;
     this.persistNow().catch((error: Error) => { this.statusText = error.message; });
     this.preparingTurn = false;
     this.session?.disconnect().catch((error: Error) => { this.statusText = error.message; });
+  }
+
+  onPageShow(): void {
+    if (this.panel === '任务对话' && this.composerFocused) {
+      this.requestComposerFocus(40);
+    }
   }
 
   onPageHide(): void {
@@ -482,7 +499,10 @@ struct Index {
       this.connectionState = ConnectionState.Error;
       this.statusText = '本机工作台加载失败：' + (error as Error).message;
     } finally {
-      if (!preserveSwitching) { this.switching = false; }
+      if (!preserveSwitching) {
+        this.switching = false;
+        this.requestComposerFocus(40);
+      }
     }
   }
 
@@ -2245,7 +2265,10 @@ struct Index {
   private async newTask(): Promise<void> {
     if (this.isBusy || this.switching || !this.session) { return; }
     this.openPanel('任务对话');
-    if (!this.messages.length && !this.composer.trim() && !this.draftImages.length) { return; }
+    if (!this.messages.length && !this.composer.trim() && !this.draftImages.length) {
+      this.requestComposerFocus(20);
+      return;
+    }
     const previous = this.snapshot();
     this.isBusy = true;
     try {
@@ -2262,6 +2285,7 @@ struct Index {
       });
     } finally {
       this.isBusy = false;
+      this.requestComposerFocus(40);
     }
   }
 
@@ -2281,7 +2305,11 @@ struct Index {
     try {
       await this.displayTask(task);
       this.openPanel('任务对话');
-    } finally { this.switching = false; this.queueSave(); }
+    } finally {
+      this.switching = false;
+      this.queueSave();
+      this.requestComposerFocus(40);
+    }
   }
 
   private projectTitle(id: string): string {
@@ -2980,6 +3008,56 @@ struct Index {
     return preview + '\n…（已折叠，共 ' + lines.length + ' 行）';
   }
 
+  private requestComposerFocus(delayMs: number = 0): void {
+    const run = (): void => {
+      if (!this.pageActive || this.switching || this.settingsOpen || this.accessSheetOpen ||
+        this.projectPickerOpen || this.newProjectOpen || this.budgetSheetOpen || this.renamingProjectId !== '') {
+        return;
+      }
+      try {
+        this.getUIContext().getFocusController().requestFocus('task-input');
+      } catch (_) {}
+    };
+    if (this.restoreComposerFocusTimer >= 0) {
+      clearTimeout(this.restoreComposerFocusTimer);
+      this.restoreComposerFocusTimer = -1;
+    }
+    if (delayMs <= 0) {
+      run();
+      return;
+    }
+    this.restoreComposerFocusTimer = setTimeout(() => {
+      this.restoreComposerFocusTimer = -1;
+      run();
+    }, delayMs);
+  }
+
+  private isUserScrollSource(source: ScrollSource): boolean {
+    return source === ScrollSource.DRAG ||
+      source === ScrollSource.FLING ||
+      source === ScrollSource.SCROLL_BAR ||
+      source === ScrollSource.SCROLL_BAR_FLING ||
+      source === ScrollSource.OTHER_USER_INPUT;
+  }
+
+  private performScrollToBottom(): void {
+    if (!this.pageActive || !this.transcriptAutoScroll) {
+      return;
+    }
+    if (this.programmaticScrollResetTimer >= 0) {
+      clearTimeout(this.programmaticScrollResetTimer);
+      this.programmaticScrollResetTimer = -1;
+    }
+    this.isProgrammaticScroll = true;
+    try {
+      this.transcriptScroller.scrollEdge(Edge.Bottom);
+    } catch (_) {}
+    this.programmaticScrollResetTimer = setTimeout(() => {
+      this.programmaticScrollResetTimer = -1;
+      this.isProgrammaticScroll = false;
+    }, 160);
+  }
+
   private scheduleScrollToBottom(force: boolean = false): void {
     if (force) {
       this.transcriptAutoScroll = true;
@@ -2988,32 +3066,23 @@ struct Index {
       return;
     }
     if (this.scrollBottomTimer >= 0) {
-      clearTimeout(this.scrollBottomTimer);
-    }
-    this.scrollBottomTimer = setTimeout(() => {
-      this.scrollBottomTimer = -1;
-      if (!this.pageActive || !this.transcriptAutoScroll) {
+      if (!force) {
         return;
       }
-      this.isProgrammaticScroll = true;
-      try {
-        this.transcriptScroller.scrollEdge(Edge.Bottom);
-      } catch (_) {}
-      setTimeout(() => {
-        this.isProgrammaticScroll = false;
-      }, 120);
-    }, 16);
+      clearTimeout(this.scrollBottomTimer);
+      this.scrollBottomTimer = -1;
+    }
+    const delayMs = force ? 16 : 32;
+    this.scrollBottomTimer = setTimeout(() => {
+      this.scrollBottomTimer = -1;
+      this.performScrollToBottom();
+    }, delayMs);
   }
 
   @Builder
   private buildTranscript() {
     Scroll(this.transcriptScroller) {
       Column({ space: 12 }) {
-        if (this.mode === 'local' && !this.isBusy && this.checkpointState) {
-          this.recoveryActions(this.checkpointState);
-        } else if (this.mode === 'local' && this.checkpointError) {
-          this.actionRow('重新读取任务断点', this.checkpointError, () => { this.refreshCheckpoint(!!this.activeRunId); });
-        }
         if (this.routeFailureText) {
           Row({ space: 8 }) {
             Text(this.routeFailureText).fontSize(12).fontColor($r('app.color.wb_red')).layoutWeight(1);
@@ -3051,8 +3120,8 @@ struct Index {
       .padding({ left: this.availableWidth <= 760 ? 12 : 20, right: this.availableWidth <= 760 ? 12 : 20,
         top: this.availableWidth <= 760 ? 16 : 22, bottom: 28 })
       .scrollBar(BarState.Auto).backgroundColor($r('app.color.wb_canvas'))
-      .onWillScroll((_xOffset: number, yOffset: number) => {
-        if (!this.isProgrammaticScroll && yOffset < -2) {
+      .onWillScroll((_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource) => {
+        if (!this.isProgrammaticScroll && yOffset < -2 && this.isUserScrollSource(scrollSource)) {
           this.transcriptAutoScroll = false;
         }
       })
@@ -3060,6 +3129,13 @@ struct Index {
         if (side === Edge.Bottom) {
           this.transcriptAutoScroll = true;
         }
+      })
+      .onScrollStop(() => {
+        try {
+          if (this.transcriptScroller.isAtEnd()) {
+            this.transcriptAutoScroll = true;
+          }
+        } catch (_) {}
       });
   }
 
@@ -3388,6 +3464,15 @@ struct Index {
           this.buildClarificationCard();
         }.width('100%').constraintSize({ maxWidth: 820 });
       }
+      if (this.mode === 'local' && !this.isBusy && this.checkpointState) {
+        Column() {
+          this.recoveryActions(this.checkpointState);
+        }.width('100%').constraintSize({ maxWidth: 820 });
+      } else if (this.mode === 'local' && !this.isBusy && this.checkpointError) {
+        Column() {
+          this.actionRow('重新读取任务断点', this.checkpointError, () => { this.refreshCheckpoint(!!this.activeRunId); });
+        }.width('100%').constraintSize({ maxWidth: 820 });
+      }
       Column() {
         if (this.mode === 'local' && this.queued.length) {
           Row({ space: 6 }) {
@@ -3407,6 +3492,7 @@ struct Index {
               this.composer = [this.queued[0], this.composer].filter((value: string) => !!value).join('\n');
               this.queued = this.queued.slice(1);
               this.queueSave();
+              this.requestComposerFocus(20);
             }, !this.preparingTurn);
           }.width('100%').padding(5);
         }
@@ -3427,14 +3513,20 @@ struct Index {
         TextArea({
           placeholder: this.hasClarification
             ? '回答上面的澄清问题，发送后当前任务会继续'
-            : (this.mode === 'local' && this.isBusy ? '任务运行中：点“插队”立即干预，或发送排队' : '描述你要完成的任务'),
+            : (this.mode === 'local' && this.isBusy
+              ? '任务运行中：点“插队”立即干预，或发送排队'
+              : (this.hasPendingCheckpoint()
+                ? '请先处理上方的文件写入断点，再继续发送'
+                : (this.checkpointState ? '可点上方“从断点继续”，或直接输入新指令发送' : '描述你要完成的任务'))),
           text: this.composer
         })
-          .id('task-input').enabled(!this.preparingTurn && !this.switching).width('100%').height(62).maxLength(8000)
+          .id('task-input').defaultFocus(true).enabled(!this.switching).width('100%').height(62).maxLength(8000)
           .padding({ left: 14, right: 14, top: 10, bottom: 4 })
           .fontSize(13).fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
           .backgroundColor(Color.Transparent).borderRadius(8)
           .enterKeyType(EnterKeyType.Send)
+          .onFocus(() => { this.composerFocused = true; })
+          .onBlur(() => { this.composerFocused = false; })
           .onSubmit((_enterKey: EnterKeyType, event?: SubmitEvent) => { this.submitComposer(event); })
           .onChange((value: string) => { this.composer = value; this.queueSave(); });
         Row({ space: 12 }) {
@@ -3570,9 +3662,13 @@ struct Index {
       .backgroundColor($r('app.color.wb_canvas')).border({ width: { top: 1 }, color: $r('app.color.wb_border') });
   }
 
+  private hasPendingCheckpoint(): boolean {
+    return this.checkpointState !== undefined && this.checkpointState.pending !== undefined;
+  }
+
   private canAttachComposerImage(): boolean {
     return this.mode === 'local' && !this.switching && !this.isBusy && !this.preparingTurn &&
-      !this.checkpointState && !this.checkpointLoading && !this.checkpointError && this.draftImages.length < 4;
+      !this.hasPendingCheckpoint() && !this.checkpointLoading && !this.checkpointError && this.draftImages.length < 4;
   }
 
   private canCancelComposerRun(): boolean {
@@ -3587,7 +3683,7 @@ struct Index {
     if (this.mode === 'local' && this.isBusy) {
       return this.composer.trim().length > 0;
     }
-    return !this.isBusy && !this.checkpointState && !this.checkpointLoading &&
+    return !this.isBusy && !this.hasPendingCheckpoint() && !this.checkpointLoading &&
       !this.checkpointError && (this.composer.trim().length > 0 || this.draftImages.length > 0);
   }
 
@@ -3652,6 +3748,7 @@ struct Index {
     } else {
       this.queueFollowUp();
     }
+    this.requestComposerFocus(20);
   }
 
   private steerFromQueue(): void {
@@ -3682,6 +3779,9 @@ struct Index {
         this.submitClarification(reply);
       }
       event?.keepEditableState();
+      if (!event) {
+        this.requestComposerFocus(20);
+      }
       return;
     }
     if (this.mode === 'local' && this.isBusy) {
@@ -3689,15 +3789,22 @@ struct Index {
         this.queueFollowUp();
       }
       event?.keepEditableState();
+      if (!event) {
+        this.requestComposerFocus(20);
+      }
       return;
     }
-    const canSend = !this.isBusy && !this.checkpointState && !this.checkpointLoading &&
+    const canSend = !this.isBusy && !this.hasPendingCheckpoint() && !this.checkpointLoading &&
       !this.checkpointError && (this.composer.trim().length > 0 || this.draftImages.length > 0);
     if (!canSend) {
       event?.keepEditableState();
       return;
     }
+    event?.keepEditableState();
     this.sendPrompt();
+    if (!event) {
+      this.requestComposerFocus(20);
+    }
   }
 
   private buildCombinedInstructions(): string {
@@ -3716,7 +3823,7 @@ struct Index {
     if (resume) {
       if (resume.pending || !this.checkpointState || resume.runId !== this.checkpointState.runId ||
         resume.revision !== this.checkpointState.revision) { return; }
-    } else if (this.checkpointState) { return; }
+    } else if (this.hasPendingCheckpoint()) { return; }
     let history = this.messages.slice();
     let prompt = fromQueue ? (this.queued[0] ?? '') : this.composer.trim();
     let attachments: ImageAttachment[] = fromQueue ? [] : this.draftImages.slice();
@@ -3737,6 +3844,7 @@ struct Index {
     this.openPanel('任务对话');
     this.routeFailureText = '';
     const sendId = ++this.sendSequence;
+    const keepFocus = this.composerFocused;
     const session = this.session;
     const threadId = session.currentThread();
     const transport = this.localTransport;
@@ -3750,6 +3858,10 @@ struct Index {
     try {
       if (this.mode === 'local') {
         if (!this.hydrated) { throw new Error('本机工作台尚未就绪'); }
+        if (!resume && this.checkpointState && !this.checkpointState.pending && transport && threadId) {
+          await transport.discardCheckpoint(threadId, this.checkpointState.runId, this.checkpointState.revision);
+          this.checkpointState = undefined;
+        }
         const key = this.hasSavedKey ? await this.store!.loadKey(endpoint) : '';
         let jev: LocalJevConfig | undefined = undefined;
         if (this.jevEnabled) {
@@ -3835,11 +3947,13 @@ struct Index {
         }
         this.replaceAnswerId = '';
         this.preparingTurn = false;
+        if (keepFocus) { this.requestComposerFocus(20); }
         await session.sendPrompt(prompt);
       }
     } catch (error) {
       if (sendId !== this.sendSequence || !this.pageActive) { return; }
       this.preparingTurn = false;
+      if (keepFocus) { this.requestComposerFocus(20); }
       this.isBusy = false;
       this.hasApproval = false;
       this.hasClarification = false;
@@ -4259,6 +4373,7 @@ struct Index {
         this.hasClarification = true;
         this.statusText = '等待补充说明';
         this.scheduleScrollToBottom(true);
+        this.requestComposerFocus(40);
         break;
       case SessionEventKind.ToolCompleted:
         {

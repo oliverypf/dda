@@ -6,22 +6,24 @@ import {
   isNetworkTargetAllowed,
   NetworkTargetOption
 } from '@dda/workbench-shared';
+import { encodeUtf8 } from './LocalFileIO';
 import { LocalWorkspace, workspaceParts } from './LocalWorkspace';
 
-const WEB_TIMEOUT_MS: number = 15000;
+const WEB_TIMEOUT_MS: number = 25000;
 const SYNC_TREE_TIMEOUT_MS: number = 30000;
+const SYNC_FILE_TIMEOUT_MS: number = 30000;
 const MAX_RESPONSE_BYTES: number = 512 * 1024;
 const MAX_SYNC_TREE_BYTES: number = 16 * 1024 * 1024;
 const PAGE_TEXT_LIMIT: number = 16000;
 const SEARCH_RESULT_LIMIT: number = 6;
-const MAX_SYNC_FILE_BYTES: number = 200 * 1024;
 const DEFAULT_SYNC_MAX_FILES: number = 60;
 const HARD_SYNC_MAX_FILES: number = 200;
 
 const BINARY_EXTENSIONS: string[] = [
-  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.svgz',
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.icns', '.svgz',
   '.pdf', '.zip', '.tar', '.gz', '.7z', '.rar', '.mp4', '.mp3', '.wav', '.mov',
-  '.wasm', '.so', '.dll', '.exe', '.dylib', '.class', '.jar', '.har', '.hap',
+  '.wasm', '.so', '.dll', '.exe', '.msi', '.dmg', '.dylib', '.class', '.jar', '.har', '.hap',
+  '.apk', '.ipa', '.db', '.sqlite', '.sqlite3',
   '.pptx', '.docx', '.xlsx', '.ttf', '.otf', '.woff', '.woff2', '.eot'
 ];
 
@@ -236,16 +238,18 @@ async function performHttpRequest(
   try {
     client.on('dataReceive', (chunk: ArrayBuffer) => {
       if (truncated) { return; }
-      const remaining = maxBytes - bytesReceived;
-      if (chunk.byteLength > remaining) {
-        const slice = new Uint8Array(chunk, 0, Math.max(0, remaining));
-        text += decoder.decodeToString(slice, { stream: false });
-        bytesReceived = maxBytes;
-        truncated = true;
-      } else {
-        text += decoder.decodeToString(new Uint8Array(chunk), { stream: true });
-        bytesReceived += chunk.byteLength;
+      if (maxBytes > 0) {
+        const remaining = maxBytes - bytesReceived;
+        if (chunk.byteLength > remaining) {
+          const slice = new Uint8Array(chunk, 0, Math.max(0, remaining));
+          text += decoder.decodeToString(slice, { stream: false });
+          bytesReceived = maxBytes;
+          truncated = true;
+          return;
+        }
       }
+      text += decoder.decodeToString(new Uint8Array(chunk), { stream: true });
+      bytesReceived += chunk.byteLength;
     });
     const options: http.HttpRequestOptions = {
       method: method,
@@ -652,10 +656,9 @@ export async function detectWorkspaceGitRemote(workspace: LocalWorkspace): Promi
 }
 
 async function gitBlobSha1(text: string): Promise<string> {
-  const encoder = util.TextEncoder.create();
-  const bytes = encoder.encodeInto(text);
+  const bytes = encodeUtf8(text);
   const hash = cryptoFramework.createMd('SHA1');
-  await hash.update({ data: encoder.encodeInto('blob ' + bytes.length + '\x00') });
+  await hash.update({ data: encodeUtf8('blob ' + bytes.length + '\x00') });
   if (bytes.length > 0) {
     await hash.update({ data: bytes });
   }
@@ -665,6 +668,77 @@ async function gitBlobSha1(text: string): Promise<string> {
     hex += byte.toString(16).padStart(2, '0');
   }
   return hex;
+}
+
+async function fetchRemoteBlobContent(
+  remote: ParsedGitRemote,
+  encodedBranch: string,
+  relPath: string,
+  sha: string,
+  networkTargets: NetworkTargetOption[],
+  token: string
+): Promise<HttpCallResult> {
+  const rawEndpoint = remote.rawBase + '/' + encodedBranch + '/' + encodeRepoPath(relPath);
+  const rawCheck = validateNetworkRequestUrl(rawEndpoint, 'GET', networkTargets);
+  const rawHeaders: Record<string, string> = { 'User-Agent': 'dda-harmonyos/1.0' };
+  if (token.trim()) {
+    rawHeaders['Authorization'] = 'Bearer ' + token.trim();
+  }
+  let primaryError: Error | undefined = undefined;
+  let primaryRes: HttpCallResult | undefined = undefined;
+  if (!rawCheck.error && rawCheck.parsed) {
+    try {
+      primaryRes = await performHttpRequest(
+        rawCheck.parsed.href,
+        http.RequestMethod.GET,
+        rawHeaders,
+        undefined,
+        0,
+        SYNC_FILE_TIMEOUT_MS
+      );
+      if (primaryRes.status >= 200 && primaryRes.status < 300) {
+        return primaryRes;
+      }
+    } catch (err) {
+      primaryError = err instanceof Error ? err : new Error(String(err));
+    }
+  } else {
+    primaryError = new Error(rawCheck.error || '被网络策略拦截');
+  }
+  // When raw.githubusercontent.com times out or fails, fall back to the GitHub Git Blobs API
+  // (api.github.com already succeeded for the tree request and returns raw blob bytes with raw+json Accept).
+  if (remote.provider === 'github' && sha) {
+    const blobEndpoint = remote.apiBase + '/git/blobs/' + encodeURIComponent(sha);
+    const blobCheck = validateNetworkRequestUrl(blobEndpoint, 'GET', networkTargets);
+    if (!blobCheck.error && blobCheck.parsed) {
+      const blobHeaders: Record<string, string> = {
+        'Accept': 'application/vnd.github.raw+json',
+        'User-Agent': 'dda-harmonyos/1.0'
+      };
+      if (token.trim()) {
+        blobHeaders['Authorization'] = 'Bearer ' + token.trim();
+      }
+      try {
+        const blobRes = await performHttpRequest(
+          blobCheck.parsed.href,
+          http.RequestMethod.GET,
+          blobHeaders,
+          undefined,
+          0,
+          SYNC_FILE_TIMEOUT_MS
+        );
+        if (blobRes.status >= 200 && blobRes.status < 300) {
+          return blobRes;
+        }
+      } catch (_) {
+        // Fall through to report the primary error/response.
+      }
+    }
+  }
+  if (primaryRes) {
+    return primaryRes;
+  }
+  throw primaryError ?? new Error('下载远端文件失败');
 }
 
 function isBinaryPath(filePath: string): boolean {
@@ -985,10 +1059,6 @@ export async function runSyncRepo(
       skipped.push(virtualPath + ' (二进制文件)');
       continue;
     }
-    if (item.size !== undefined && item.size > MAX_SYNC_FILE_BYTES) {
-      skipped.push(virtualPath + ' (超过 200KB)');
-      continue;
-    }
     let existingContent: string | undefined = undefined;
     try {
       existingContent = await workspace.read(virtualPath);
@@ -1011,23 +1081,20 @@ export async function runSyncRepo(
       skipped.push(virtualPath + ' (超过单次同步上限 ' + maxFiles + ')');
       continue;
     }
-    const rawEndpoint = remote.rawBase + '/' + encodedBranch + '/' + encodeRepoPath(relPath);
-    const rawCheck = validateNetworkRequestUrl(rawEndpoint, 'GET', networkTargets);
-    if (rawCheck.error || !rawCheck.parsed) {
-      errors.push(virtualPath + ': ' + (rawCheck.error || '被网络策略拦截'));
-      continue;
-    }
     try {
-      const rawHeaders: Record<string, string> = { 'User-Agent': 'dda-harmonyos/1.0' };
-      if (token.trim()) {
-        rawHeaders['Authorization'] = 'Bearer ' + token.trim();
-      }
-      const fileRes = await performHttpRequest(rawCheck.parsed.href, http.RequestMethod.GET, rawHeaders);
+      const fileRes = await fetchRemoteBlobContent(
+        remote,
+        encodedBranch,
+        relPath,
+        item.sha ?? '',
+        networkTargets,
+        token
+      );
       if (fileRes.status < 200 || fileRes.status >= 300) {
         errors.push(virtualPath + ': HTTP ' + fileRes.status);
         continue;
       }
-      if (fileRes.truncated || fileRes.body.includes('\u0000')) {
+      if (fileRes.truncated || /[\u0000-\u0008\u000B\u000E-\u001F\u007F]/.test(fileRes.body)) {
         skipped.push(virtualPath + ' (二进制或超出大小限制)');
         continue;
       }

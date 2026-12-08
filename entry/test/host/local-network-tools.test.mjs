@@ -491,3 +491,60 @@ test('runSyncRepo persists git remote even when initial tree fetch fails', async
   assert.equal(retry.ok, true, retry.message);
   assert.equal(retry.branch, 'main');
 });
+
+test('runSyncRepo syncs 0-byte files and >300KB text files without size cap or encodeInto crash', async (t) => {
+  const bigContent = 'export const line = "' + 'x'.repeat(320 * 1024) + '";\n';
+  const emptyContent = '';
+  const shaOf = (text) => {
+    const buf = Buffer.from(text, 'utf8');
+    return createHash('sha1').update(`blob ${buf.length}\0`).update(buf).digest('hex');
+  };
+  const bigSha = shaOf(bigContent);
+  const emptySha = shaOf(emptyContent);
+
+  const server = await startServer((req, res) => {
+    if (req.url === '/repos/acme/big/git/trees/main?recursive=1') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        tree: [
+          { path: 'entry/src/main/ets/pages/Index.ets', type: 'blob', sha: bigSha, size: Buffer.byteLength(bigContent) },
+          { path: 'docs/artifacts/empty.log', type: 'blob', sha: emptySha, size: 0 }
+        ]
+      }));
+      return;
+    }
+    if (req.url === '/raw/acme/big/main/entry/src/main/ets/pages/Index.ets') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(bigContent);
+      return;
+    }
+    if (req.url === '/raw/acme/big/main/docs/artifacts/empty.log') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(emptyContent);
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+  t.after(() => server.close());
+
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-sync-unbounded-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: tmpRoot }, 'p-503');
+  await workspace.initialize();
+  const allow = [{ host: '127.0.0.1', port: server.port, scheme: 'http' }];
+
+  const pulled = await runSyncRepo(workspace, allow, `${server.baseUrl}/acme/big.git`, 'main', 'pull');
+  assert.equal(pulled.ok, true, JSON.stringify(pulled));
+  assert.deepEqual(pulled.added.sort(), ['/docs/artifacts/empty.log', '/entry/src/main/ets/pages/Index.ets']);
+  assert.equal(pulled.errors.length, 0);
+  assert.equal(await workspace.read('/entry/src/main/ets/pages/Index.ets'), bigContent);
+  assert.equal(await workspace.read('/docs/artifacts/empty.log'), '');
+
+  // Second run sees both files (including 0-byte file) as unchanged
+  const statusAgain = await runSyncRepo(workspace, allow, '', '', 'status');
+  assert.equal(statusAgain.ok, true, statusAgain.message);
+  assert.equal(statusAgain.unchangedCount, 2);
+  assert.equal(statusAgain.added.length, 0);
+  assert.equal(statusAgain.updated.length, 0);
+});

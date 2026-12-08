@@ -3,9 +3,8 @@ import { fileIo as fs, fileShare, fileUri, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { WorkspaceEntry } from '../models/CodexTypes';
-import { cleanupStalePendingFiles, publishText, readBoundedFile, writeUtf8 } from './LocalFileIO';
+import { cleanupStalePendingFiles, encodeUtf8, publishText, readBoundedFile, writeUtf8 } from './LocalFileIO';
 
-const MAX_FILE_BYTES: number = 256 * 1024;
 const MAX_WALK_DEPTH: number = 16;
 const MAX_WALK_DIRS: number = 1024;
 const MAX_SEARCH_FILES: number = 400;
@@ -45,6 +44,15 @@ export interface FolderImportResult {
 export interface SavedGitRemote {
   repoUrl: string;
   branch: string;
+}
+
+export interface WorkspaceStat {
+  path: string;
+  isFile: boolean;
+  isDirectory: boolean;
+  isSymbolicLink: boolean;
+  size: number;
+  mtime: number;
 }
 
 const IGNORED_IMPORT_DIRS: string[] = ['.git', 'node_modules', 'oh_modules', '.hvigor', '.idea', 'build', 'dist'];
@@ -218,13 +226,10 @@ function validateText(text: string): void {
   if (/[\u0000-\u0008\u000B\u000E-\u001F\u007F]/.test(text)) {
     throw new Error('仅支持 UTF-8 文本文件');
   }
-  if (util.TextEncoder.create().encodeInto(text).length > MAX_FILE_BYTES) {
-    throw new Error('单个项目文件不能超过 256 KiB');
-  }
 }
 
 async function readDocument(fd: number): Promise<string> {
-  const bytes = await readBoundedFile(fd, MAX_FILE_BYTES);
+  const bytes = await readBoundedFile(fd, 0);
   const text = util.TextDecoder.create('utf-8', { fatal: true, ignoreBOM: true }).decodeToString(bytes);
   validateText(text);
   return text;
@@ -343,7 +348,7 @@ export class LocalWorkspace {
   }
 
   async writeCheckpoint(threadId: string, text: string): Promise<void> {
-    if (util.TextEncoder.create().encodeInto(text).length > 2 * 1024 * 1024) {
+    if (encodeUtf8(text).length > 2 * 1024 * 1024) {
       throw new Error('任务断点超过大小上限');
     }
     await publishText(this.context.filesDir, this.checkpointFile(threadId), text, true);
@@ -401,7 +406,7 @@ export class LocalWorkspace {
     const target = this.sourcePath + '/.git/' + name;
     try {
       const stat = await fs.lstat(target);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_FILE_BYTES) {
+      if (!stat.isFile() || stat.isSymbolicLink()) {
         return undefined;
       }
       const file = await fs.open(target, fs.OpenMode.READ_ONLY | fs.OpenMode.NOFOLLOW | fs.OpenMode.NONBLOCK);
@@ -464,6 +469,21 @@ export class LocalWorkspace {
     const name = parts.pop();
     if (!name) { throw new Error('请指定文件名'); }
     return await this.directory(parts, createParents) + '/' + name;
+  }
+
+  async stat(path: string): Promise<WorkspaceStat> {
+    const parts = workspaceParts(path);
+    const target = parts.length === 0 ? await this.directory([], false) : await this.filePath(path);
+    const info = await fs.lstat(target);
+    const rawMtime = Number(info.mtime);
+    return {
+      path: path,
+      isFile: info.isFile(),
+      isDirectory: info.isDirectory(),
+      isSymbolicLink: info.isSymbolicLink(),
+      size: Number(info.size) || 0,
+      mtime: Number.isFinite(rawMtime) ? rawMtime : 0
+    };
   }
 
   async read(path: string, confirmPublication: boolean = false): Promise<string> {
@@ -710,7 +730,7 @@ export class LocalWorkspace {
             queue.push([childSrc, childRel, depth + 1]);
             continue;
           }
-          if (!stat.isFile() || stat.size > MAX_FILE_BYTES) {
+          if (!stat.isFile()) {
             skipped++;
             continue;
           }
@@ -737,7 +757,7 @@ export class LocalWorkspace {
       const dstMeta = '/.git/' + metaName;
       try {
         const metaStat = await fs.lstat(srcMeta);
-        if (!metaStat.isFile() || metaStat.isSymbolicLink() || metaStat.size > MAX_FILE_BYTES) { continue; }
+        if (!metaStat.isFile() || metaStat.isSymbolicLink()) { continue; }
         const file = await fs.open(srcMeta, fs.OpenMode.READ_ONLY);
         let text: string;
         try {

@@ -1,6 +1,7 @@
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { encodeUtf8 } from './LocalFileIO';
 import { LocalWorkspace, workspaceParts } from './LocalWorkspace';
 import { PackageChecks, readPackageChecks } from './LocalPackageChecks';
 import { checkProjectJavaScript } from './LocalJavaScriptCheck';
@@ -604,14 +605,16 @@ function validateGitArgs(args: string[]): string {
   if (!args.length) { return '用法：git <status|branch|remote|rev-parse|config|hash-object>'; }
   const sub = args[0];
   if (sub === 'hash-object') {
-    if (args.length !== 2) { return '用法：git hash-object 项目文件'; }
-    try {
-      const path = normalizeCommandPath(args[1]);
-      if (path === '/') { return '请指定项目文件'; }
-      return '';
-    } catch (err) {
-      return (err as Error).message;
+    if (args.length < 2) { return '用法：git hash-object 项目文件...'; }
+    for (let i = 1; i < args.length; i++) {
+      try {
+        const path = normalizeCommandPath(args[i]);
+        if (path === '/') { return '请指定项目文件'; }
+      } catch (err) {
+        return (err as Error).message;
+      }
     }
+    return '';
   }
   if (sub === 'status') {
     for (let i = 1; i < args.length; i++) {
@@ -691,7 +694,7 @@ export function projectCommandPath(args: string[], command: string = ''): string
     return parsed.left || '/';
   }
   if (command === 'git') {
-    if (args.length === 2 && args[0] === 'hash-object') {
+    if (args.length >= 2 && args[0] === 'hash-object') {
       return normalizeCommandPath(args[1]);
     }
     return '/';
@@ -777,7 +780,7 @@ export function validateProjectCommand(command: string, args: string[]): string 
 }
 
 function commandResult(exitCode: number, output: string, truncated: boolean = false): LocalCommandResult {
-  const bytes = util.TextEncoder.create().encodeInto(output);
+  const bytes = encodeUtf8(output);
   if (bytes.length > OUTPUT_LIMIT) {
     let end = OUTPUT_LIMIT;
     while ((bytes[end] & 0xC0) === 0x80) { end--; }
@@ -1145,7 +1148,7 @@ export async function runProjectCommand(workspace: LocalWorkspace, command: stri
         const text = await workspace.read(target);
         const l = text.split('\n').length - 1;
         const w = (text.match(/\S+/g) ?? []).length;
-        const c = util.TextEncoder.create().encodeInto(text).length;
+        const c = encodeUtf8(text).length;
         totalL += l; totalW += w; totalC += c;
         const counts: number[] = [];
         if (opts.lines) { counts.push(l); }
@@ -1168,14 +1171,22 @@ export async function runProjectCommand(workspace: LocalWorkspace, command: stri
       const outLines: string[] = [];
       for (const target of parsed.paths) {
         currentPath = target;
-        try {
-          const text = await workspace.read(target);
-          const bytes = util.TextEncoder.create().encodeInto(text).length;
-          const lineCount = text.split('\n').length;
-          outLines.push('File: ' + target + '\nType: file\nSize: ' + bytes + ' bytes\nLines: ' + lineCount);
-        } catch (_) {
+        const info = await workspace.stat(target);
+        if (info.isDirectory) {
           const entries = await workspace.list(target);
           outLines.push('File: ' + target + '\nType: directory\nEntries: ' + entries.length);
+        } else if (info.isFile) {
+          let lineSuffix = '';
+          try {
+            const text = await workspace.read(target);
+            const lineCount = text.length === 0 ? 0 : text.split('\n').length;
+            lineSuffix = '\nLines: ' + lineCount;
+          } catch (_) {
+            // Binary or oversized file: still report exact byte size from lstat.
+          }
+          outLines.push('File: ' + target + '\nType: file\nSize: ' + info.size + ' bytes' + lineSuffix);
+        } else {
+          outLines.push('File: ' + target + '\nType: other\nSize: ' + info.size + ' bytes');
         }
       }
       return commandResult(0, outLines.join('\n\n') + '\n');
@@ -1358,19 +1369,22 @@ export async function runProjectCommand(workspace: LocalWorkspace, command: stri
     if (command === 'git') {
       const sub = args[0];
       if (sub === 'hash-object') {
-        const target = normalizeCommandPath(args[1]);
-        currentPath = target;
-        const text = await workspace.read(target);
-        // Git's unfiltered SHA-1 object format includes the byte count and NUL.
-        const encoder = util.TextEncoder.create();
-        const bytes = encoder.encodeInto(text);
-        const hash = cryptoFramework.createMd('SHA1');
-        await hash.update({ data: encoder.encodeInto('blob ' + bytes.length + '\x00') });
-        if (bytes.length) { await hash.update({ data: bytes }); }
-        const digest = await hash.digest();
-        let hex = '';
-        for (const byte of digest.data) { hex += byte.toString(16).padStart(2, '0'); }
-        return commandResult(0, hex + '\n');
+        const hashes: string[] = [];
+        for (let i = 1; i < args.length; i++) {
+          const target = normalizeCommandPath(args[i]);
+          currentPath = target;
+          const text = await workspace.read(target);
+          // Git's unfiltered SHA-1 object format includes the byte count and NUL.
+          const bytes = encodeUtf8(text);
+          const hash = cryptoFramework.createMd('SHA1');
+          await hash.update({ data: encodeUtf8('blob ' + bytes.length + '\x00') });
+          if (bytes.length) { await hash.update({ data: bytes }); }
+          const digest = await hash.digest();
+          let hex = '';
+          for (const byte of digest.data) { hex += byte.toString(16).padStart(2, '0'); }
+          hashes.push(hex);
+        }
+        return commandResult(0, hashes.join('\n') + '\n');
       }
       const headText = await readGitMetaFile(workspace, 'HEAD');
       const configText = await readGitMetaFile(workspace, 'config');
@@ -1429,8 +1443,9 @@ export async function runProjectCommand(workspace: LocalWorkspace, command: stri
     return commandResult(2, '鸿蒙本机内置命令不支持「' + command + '」。可用内置命令：' + LOCAL_COMMAND_HELP);
   } catch (err) {
     const code = (err as BusinessError).code;
+    const rawMsg = err instanceof Error ? err.message : '';
     const reason = code === 13900002 ? '项目路径不存在' : code === 13900013 || code === 201 ?
-      '没有读取权限' : '无法访问项目路径';
+      '没有读取权限' : (!code && rawMsg ? rawMsg : '无法访问项目路径');
     return commandResult(1, reason + '：' + currentPath);
   }
 }

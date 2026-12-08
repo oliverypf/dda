@@ -1,6 +1,6 @@
-import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { parse } from '../vendor/acorn/acorn.js';
+import { encodeUtf8 } from './LocalFileIO';
 import { LocalWorkspace, workspaceParts } from './LocalWorkspace';
 
 interface ParserLocation {
@@ -21,7 +21,7 @@ interface PackageManifest {
 // File-local syntax only: imports are parsed without resolving or loading.
 export function checkJavaScript(path: string, source: string, declaredModule: boolean = false): string {
   if (!/\.(?:js|cjs|mjs)$/.test(path)) { return path + ': 请指定 .js、.cjs 或 .mjs 文件\n'; }
-  if (util.TextEncoder.create().encodeInto(source).length > 64 * 1024) {
+  if (encodeUtf8(source).length > 64 * 1024) {
     return path + ': 单次语法检查最多支持 64 KiB UTF-8 文本\n';
   }
   try {

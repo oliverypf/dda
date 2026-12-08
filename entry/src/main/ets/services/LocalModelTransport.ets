@@ -219,7 +219,6 @@ const DEFAULT_MAX_TOOL_ROUNDS: number = 64;
 const MAX_TOOL_ROUNDS: number = 128;
 const MAX_TOOL_CONTEXT_CHARS: number = 96000;
 const COMPACTED_TOOL_SNIPPET_CHARS: number = 600;
-const MAX_FILE_TOOL_CHARS: number = 262144;
 const MAX_READ_FILE_CHARS: number = 49152;
 const MAX_HTTP_RETRIES: number = 2;
 const RETRYABLE_HTTP_STATUSES: number[] = [408, 429, 500, 502, 503, 504];
@@ -1282,14 +1281,14 @@ export class LocalModelTransport implements CodexTransport {
       return 'read_file startLine and endLine must be positive integers with endLine >= startLine.';
     }
     const content = args.content;
-    if (name === 'create_file' && (typeof content !== 'string' || content.length > MAX_FILE_TOOL_CHARS)) {
-      return 'New file content must be text of at most ' + MAX_FILE_TOOL_CHARS + ' characters.';
+    if (name === 'create_file' && typeof content !== 'string') {
+      return 'New file content must be a text string.';
     }
     const oldText = args.oldText;
     const newText = args.newText;
-    if (name === 'edit_file' && (typeof oldText !== 'string' || !oldText.length || oldText.length > MAX_FILE_TOOL_CHARS ||
-      typeof newText !== 'string' || newText.length > MAX_FILE_TOOL_CHARS || oldText === newText)) {
-      return 'Editing requires non-empty oldText and a different newText, up to ' + MAX_FILE_TOOL_CHARS + ' characters each.';
+    if (name === 'edit_file' && (typeof oldText !== 'string' || !oldText.length ||
+      typeof newText !== 'string' || oldText === newText)) {
+      return 'Editing requires non-empty oldText and a different newText.';
     }
     if (turn.cancelled) { return 'Cancelled.'; }
     const id = 'tool-' + util.generateRandomUUID();
@@ -1401,6 +1400,9 @@ export class LocalModelTransport implements CodexTransport {
               )
             : (packageError ? { exitCode: 2, stderr: packageError, stdout: '', truncated: false } :
               await runProjectCommand(this.workspace, cmd, argv, packageChecks));
+          if (useExecBridge && cmdOutput.exitCode !== 0 && cmdOutput.stderr.startsWith('调用本机命令桥失败：')) {
+            this.resolvedBridge = undefined;
+          }
           receipt.status = cmdOutput.exitCode === 0 ? 'ok' : 'failed';
           receipt.exitCode = cmdOutput.exitCode;
           summary = this.formatCommandSummary(cmdOutput);

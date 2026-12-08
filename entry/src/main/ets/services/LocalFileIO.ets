@@ -1,20 +1,23 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 
-// Enforce the bound even when a picker-supplied file changes after stat.
+// Enforce the bound when limit > 0, even if a picker-supplied file changes after stat.
+// Pass limit <= 0 for unbounded reads.
 export async function readBoundedFile(fd: number, limit: number): Promise<Uint8Array> {
   const stat = await fs.stat(fd);
-  if (!stat.isFile() || stat.size > limit) { throw new Error('请选择不超过 ' + (limit / 1024) + ' KiB 的文件'); }
+  if (!stat.isFile()) { throw new Error('项目文件类型无效'); }
+  if (limit > 0 && stat.size > limit) { throw new Error('请选择不超过 ' + (limit / 1024) + ' KiB 的文件'); }
   const blocks: Uint8Array[] = [];
   let size = 0;
-  while (size <= limit) {
-    const block = new ArrayBuffer(Math.min(64 * 1024, limit + 1 - size));
+  while (limit <= 0 || size <= limit) {
+    const chunkSize = limit > 0 ? Math.min(64 * 1024, limit + 1 - size) : 64 * 1024;
+    const block = new ArrayBuffer(chunkSize);
     const length = await fs.read(fd, block);
     if (length === 0) { break; }
     blocks.push(new Uint8Array(block, 0, length));
     size += length;
   }
-  if (size > limit) { throw new Error('文件超过 ' + (limit / 1024) + ' KiB'); }
+  if (limit > 0 && size > limit) { throw new Error('文件超过 ' + (limit / 1024) + ' KiB'); }
   const bytes = new Uint8Array(size);
   let offset = 0;
   for (const block of blocks) {
@@ -37,15 +40,23 @@ async function writeBytes(fd: number, bytes: Uint8Array): Promise<void> {
   await fs.fsync(fd);
 }
 
+export function encodeUtf8(text: string): Uint8Array {
+  if (!text) {
+    return new Uint8Array(0);
+  }
+  const encoded = util.TextEncoder.create().encodeInto(text);
+  return encoded ?? new Uint8Array(0);
+}
+
 export async function writeUtf8(fd: number, text: string): Promise<void> {
-  await writeBytes(fd, util.TextEncoder.create().encodeInto(text));
+  await writeBytes(fd, encodeUtf8(text));
 }
 
 // The caller chooses create-only publication or replacement. The temporary
 // file and destination are in the same application-private filesystem.
 export async function publishText(stagingDir: string, destination: string, text: string,
   replace: boolean): Promise<void> {
-  await publishBytes(stagingDir, destination, util.TextEncoder.create().encodeInto(text), replace);
+  await publishBytes(stagingDir, destination, encodeUtf8(text), replace);
 }
 
 export async function publishBytes(stagingDir: string, destination: string, bytes: Uint8Array,

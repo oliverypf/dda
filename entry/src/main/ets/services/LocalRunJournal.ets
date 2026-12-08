@@ -1,6 +1,6 @@
-import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { encodeUtf8 } from './LocalFileIO';
 import { LocalWorkspace, workspaceParts } from './LocalWorkspace';
 
 export interface LocalRunPending {
@@ -102,7 +102,10 @@ function checkpoint(input: LocalRunState): LocalRunState {
 
 export async function runFingerprint(text: string): Promise<string> {
   const md = cryptoFramework.createMd('SHA256');
-  await md.update({ data: util.TextEncoder.create().encodeInto(text) });
+  const bytes = encodeUtf8(text);
+  if (bytes.length > 0) {
+    await md.update({ data: bytes });
+  }
   const result = await md.digest();
   let hex = '';
   for (const value of result.data) { hex += value.toString(16).padStart(2, '0'); }

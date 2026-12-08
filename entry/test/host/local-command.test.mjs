@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -159,4 +159,28 @@ test('unavailable files and unsupported command forms cannot access host resourc
     assert.equal(result.stdout, '');
   }
   assert.equal(reads, 1);
+});
+
+test('stat reports exact size for large and binary files and git hash-object accepts multiple files including empty files', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-hm-stat-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: dir }, 'p-504');
+  await workspace.initialize();
+  const bigText = 'const a = "' + 'z'.repeat(300 * 1024) + '";\n';
+  await workspace.createFile('/big.ts', bigText);
+  await workspace.createFile('/empty.log', '');
+  const binPath = join(workspace.activeRoot(), 'sample.bin');
+  await writeFile(binPath, Buffer.from([0x00, 0x01, 0x02, 0xff, 0x10]));
+
+  const statBig = await runProjectCommand(workspace, 'stat', ['/big.ts', '/sample.bin', '/empty.log']);
+  assert.equal(statBig.exitCode, 0, statBig.stderr);
+  assert.match(statBig.stdout, new RegExp('Size: ' + Buffer.byteLength(bigText) + ' bytes'));
+  assert.match(statBig.stdout, /File: \/sample\.bin\nType: file\nSize: 5 bytes/);
+  assert.match(statBig.stdout, /File: \/empty\.log\nType: file\nSize: 0 bytes\nLines: 0/);
+
+  const multiHash = await runProjectCommand(workspace, 'git', ['hash-object', '/empty.log', '/big.ts']);
+  assert.equal(multiHash.exitCode, 0, multiHash.stderr);
+  const hashLines = multiHash.stdout.trim().split('\n');
+  assert.equal(hashLines.length, 2);
+  assert.equal(hashLines[0], 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391');
 });

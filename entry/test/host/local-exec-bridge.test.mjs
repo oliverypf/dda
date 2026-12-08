@@ -228,3 +228,29 @@ test('LocalModelTransport auto-discovers .dda-bridge.json with zero manual setti
   assert.equal(parsedTool.exitCode, 0);
   assert.equal(parsedTool.stdout.trim(), process.version);
 });
+
+test('discoverExecBridge probes manual URL and rejects dead bridge or falls back to .dda-bridge.json', async (t) => {
+  const { LocalWorkspace } = loadArkTS('services/LocalWorkspace');
+  const { discoverExecBridge } = loadArkTS('services/LocalExecBridge');
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-bridge-dead-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: tmpRoot }, 'p-505');
+  await workspace.initialize();
+
+  // Closed port: manual URL must NOT be reported as connected
+  const probeDead = await discoverExecBridge(workspace, 'http://127.0.0.1:1', 'stale-token');
+  assert.equal(probeDead, undefined);
+
+  // Start a real bridge and write .dda-bridge.json; dead manual URL should fall back to live auto-discovery
+  const liveToken = 'live-fallback-token';
+  const bridgeServer = createExecBridgeServer({ root: workspace.activeRoot(), token: liveToken });
+  const { baseUrl: liveUrl } = await listenServer(bridgeServer);
+  t.after(() => bridgeServer.close());
+  writeDiscoveryFile(workspace.activeRoot(), { url: liveUrl, token: liveToken });
+
+  const resolved = await discoverExecBridge(workspace, 'http://127.0.0.1:1', 'stale-token');
+  assert.ok(resolved);
+  assert.equal(resolved.url, liveUrl);
+  assert.equal(resolved.token, liveToken);
+  assert.equal(resolved.source, 'auto-discovered');
+});

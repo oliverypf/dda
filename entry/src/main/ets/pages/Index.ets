@@ -42,6 +42,7 @@ import {
 } from '../models/CodexTypes';
 import { AppServerWebSocketTransport } from '../services/AppServerWebSocketTransport';
 import { CodexSession } from '../services/CodexSession';
+import { encodeUtf8 } from '../services/LocalFileIO';
 import { MockCodexTransport } from '../services/MockCodexTransport';
 import { LocalModelTransport, validateModelEndpoint } from '../services/LocalModelTransport';
 import { fetchModelCatalog } from '../services/ModelCatalog';
@@ -2645,7 +2646,10 @@ struct Index {
   private async computeTextSha256(text: string): Promise<string> {
     try {
       const md = cryptoFramework.createMd('SHA256');
-      await md.update({ data: util.TextEncoder.create().encodeInto(text) });
+      const bytes = encodeUtf8(text);
+      if (bytes.length > 0) {
+        await md.update({ data: bytes });
+      }
       const digest = await md.digest();
       let hex = '';
       for (let i = 0; i < digest.data.length; i++) {

@@ -13,7 +13,7 @@ import {
   TaskBudget
 } from '@dda/workbench-shared';
 import { ChatMessage, ImageAttachment, MessageRole, ModelUsage } from '../models/CodexTypes';
-import { cleanupStalePendingFiles, publishText } from './LocalFileIO';
+import { cleanupStalePendingFiles, encodeUtf8, publishText } from './LocalFileIO';
 import { validAttachments } from './LocalImages';
 import { LocalSkill, validLocalSkill } from './LocalSkills';
 
@@ -308,7 +308,7 @@ export class WorkbenchStore {
     const endpoint = baseUrl.trim().replace(/\/+$/, '');
     if (!endpoint) { throw new Error('保存凭据需要模型服务地址'); }
     const hash = cryptoFramework.createMd('SHA256');
-    await hash.update({ data: util.TextEncoder.create().encodeInto(prefix + endpoint) });
+    await hash.update({ data: encodeUtf8(prefix + endpoint) });
     const digest = await hash.digest();
     const attrs: asset.AssetMap = new Map<asset.Tag, asset.Value>();
     attrs.set(asset.Tag.ALIAS, digest.data);
@@ -340,7 +340,7 @@ export class WorkbenchStore {
       }
       return;
     }
-    attrs.set(asset.Tag.SECRET, util.TextEncoder.create().encodeInto(key));
+    attrs.set(asset.Tag.SECRET, encodeUtf8(key));
     attrs.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
     attrs.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
     await asset.add(attrs);

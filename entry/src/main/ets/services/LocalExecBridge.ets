@@ -195,10 +195,19 @@ export async function discoverExecBridge(
     try {
       const clean = validateExecBridgeUrl(manualUrl);
       if (clean) {
-        return { url: clean, token: configuredToken.trim(), source: 'settings' };
+        const probe = await probeExecBridge(clean, configuredToken.trim(), BRIDGE_DISCOVERY_TIMEOUT_MS);
+        if (probe.ok) {
+          return {
+            url: clean,
+            token: configuredToken.trim(),
+            source: 'settings',
+            nodeVersion: probe.nodeVersion,
+            root: probe.root
+          };
+        }
       }
     } catch (_) {
-      return undefined;
+      // Fall through to auto-discovery if manual URL is invalid or unreachable.
     }
   }
   let rawDiscovery = '';

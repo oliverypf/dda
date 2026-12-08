@@ -502,7 +502,7 @@ test('runSyncRepo syncs 0-byte files and >300KB text files without size cap or e
   const bigSha = shaOf(bigContent);
   const emptySha = shaOf(emptyContent);
 
-  const server = await startServer((req, res) => {
+  const { server, port, baseUrl } = await startServer((req, res) => {
     if (req.url === '/repos/acme/big/git/trees/main?recursive=1') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
@@ -532,9 +532,9 @@ test('runSyncRepo syncs 0-byte files and >300KB text files without size cap or e
   t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
   const workspace = new LocalWorkspace({ filesDir: tmpRoot }, 'p-503');
   await workspace.initialize();
-  const allow = [{ host: '127.0.0.1', port: server.port, scheme: 'http' }];
+  const allow = [{ host: '127.0.0.1', port, scheme: 'http' }];
 
-  const pulled = await runSyncRepo(workspace, allow, `${server.baseUrl}/acme/big.git`, 'main', 'pull');
+  const pulled = await runSyncRepo(workspace, allow, `${baseUrl}/acme/big.git`, 'main', 'pull');
   assert.equal(pulled.ok, true, JSON.stringify(pulled));
   assert.deepEqual(pulled.added.sort(), ['/docs/artifacts/empty.log', '/entry/src/main/ets/pages/Index.ets']);
   assert.equal(pulled.errors.length, 0);

@@ -163,6 +163,8 @@ export struct SettingsDialogView {
   @Prop phaseStats: PhaseEgressStat[] = [];
   @Prop remoteEndpoint: string = '';
   @Prop remoteProjectRoot: string = '/workspace';
+  @Prop execBridgeUrl: string = '';
+  @Prop execBridgeToken: string = '';
   @Prop notice: string = '';
   @Prop noticeIsError: boolean = false;
 
@@ -190,6 +192,9 @@ export struct SettingsDialogView {
   @State private editInstructions: string = '';
   @State private editRemoteEndpoint: string = '';
   @State private editRemoteProjectRoot: string = '/workspace';
+  @State private editExecBridgeUrl: string = '';
+  @State private editExecBridgeToken: string = '';
+  @State private testingBridge: boolean = false;
   @State private fetchedCatalog: string[] = [];
   @State private catalogPickerOpen: boolean = false;
   @State private catalogSelection: string[] = [];
@@ -214,6 +219,8 @@ export struct SettingsDialogView {
   onRestoreTask: (threadId: string) => Promise<void> = async () => {};
   onViewArchivedTask: (task: StoredTask) => Promise<void> = async () => {};
   onSwitchMode: (mode: string, remoteEndpoint: string, remoteProjectRoot: string) => Promise<void> = async () => {};
+  onSaveExecBridge: (bridgeUrl: string, bridgeToken: string) => Promise<void> = async () => {};
+  onTestExecBridge: (bridgeUrl: string, bridgeToken: string) => Promise<string> = async () => '';
 
   aboutToAppear(): void {
     this.activeSection = this.initialSection || 'model';
@@ -247,6 +254,8 @@ export struct SettingsDialogView {
     this.editInstructions = this.instructions;
     this.editRemoteEndpoint = this.remoteEndpoint;
     this.editRemoteProjectRoot = this.remoteProjectRoot || '/workspace';
+    this.editExecBridgeUrl = this.execBridgeUrl;
+    this.editExecBridgeToken = this.execBridgeToken;
     if (this.routingDecisions.length > 0) {
       this.selectedRunId = this.routingDecisions[0].runId;
     }
@@ -664,6 +673,69 @@ export struct SettingsDialogView {
               }
             }.width('100%').padding({ top: 4, bottom: 4 });
           }, (modelId: string) => 'cat-' + modelId);
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+      Column({ space: 10 }) {
+        Text('本机命令执行桥（执行 node / hvigor / git）').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        Text('在鸿蒙 PC 终端运行 sh gateway/start-harmony-bridge.sh 启动本机桥接服务后，填入地址和 Token，即可在本机模式下直接调用 node、hvigorw.js、git 等真实命令（留空则仅使用内置沙箱命令）。')
+          .fontSize(12).lineHeight(18).fontColor($r('app.color.wb_secondary'));
+        SettingsFieldRow({
+          label: '命令桥地址',
+          hint: 'http://127.0.0.1:18765',
+          value: this.editExecBridgeUrl,
+          onValueChange: (val: string) => { this.editExecBridgeUrl = val; }
+        });
+        SettingsFieldRow({
+          label: '命令桥 Token',
+          hint: '粘贴终端启动时打印的 Token',
+          value: this.editExecBridgeToken,
+          isPassword: true,
+          onValueChange: (val: string) => { this.editExecBridgeToken = val; }
+        });
+        Flex({ wrap: FlexWrap.Wrap }) {
+          SettingsSmallButton({
+            label: '保存命令桥',
+            primary: true,
+            isEnabled: !this.isBusy && !this.switching && !this.testingBridge,
+            action: () => {
+              this.onSaveExecBridge(this.editExecBridgeUrl, this.editExecBridgeToken);
+            }
+          });
+          Row().width(8);
+          SettingsSmallButton({
+            label: this.testingBridge ? '检测中...' : '测试连接',
+            isEnabled: !this.testingBridge && !!this.editExecBridgeUrl.trim(),
+            action: async () => {
+              this.testingBridge = true;
+              this.localNotice = '';
+              this.localError = false;
+              try {
+                const msg = await this.onTestExecBridge(this.editExecBridgeUrl, this.editExecBridgeToken);
+                this.localNotice = msg;
+                this.localError = msg.startsWith('无法') || msg.startsWith('Token') || msg.startsWith('命令桥');
+              } catch (err) {
+                this.localNotice = '测试失败：' + (err as Error).message;
+                this.localError = true;
+              } finally {
+                this.testingBridge = false;
+              }
+            }
+          });
+          if (this.editExecBridgeUrl.trim()) {
+            Row().width(8);
+            SettingsSmallButton({
+              label: '清空关闭',
+              isEnabled: !this.isBusy && !this.switching && !this.testingBridge,
+              action: () => {
+                this.editExecBridgeUrl = '';
+                this.editExecBridgeToken = '';
+                this.onSaveExecBridge('', '');
+              }
+            });
+          }
         }
       }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
         .backgroundColor($r('app.color.wb_surface'))

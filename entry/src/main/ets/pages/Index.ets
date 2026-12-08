@@ -54,6 +54,7 @@ import {
   WorkspaceSearchMatch
 } from '../services/LocalWorkspace';
 import { LOCAL_COMMAND_HELP, LocalCommandResult, parseProjectCommand, runProjectCommand } from '../services/LocalCommandExecutor';
+import { probeExecBridge, validateExecBridgeUrl } from '../services/LocalExecBridge';
 import { LocalRunReceipt, LocalRunState } from '../services/LocalRunJournal';
 import {
   DEFAULT_JEV_ENDPOINT,
@@ -243,6 +244,8 @@ struct Index {
   @State accessMode: string = ACCESS_MODE_REQUIRE_APPROVAL;
   @State alwaysAllowRules: AlwaysAllowRule[] = [];
   @State networkTargetsText: string = '';
+  @State execBridgeUrl: string = '';
+  @State execBridgeToken: string = '';
   @State executionRecords: ExecutionRecord[] = [];
   @State taskBudget: TaskBudget = {};
   @State approvalConfirmPending: string = ''; // '' | 'once' | 'always'
@@ -446,6 +449,8 @@ struct Index {
         this.taskBudget = saved.taskBudget ?? {};
         this.endpoint = saved.remoteEndpoint ?? '';
         this.projectRoot = saved.remoteProjectRoot ?? '/workspace';
+        this.execBridgeUrl = saved.execBridgeUrl ?? '';
+        this.execBridgeToken = saved.execBridgeToken ?? '';
         this.lastProjectId = saved.lastProjectId ?? 'default';
       }
       await this.openLocalProject(saved?.current.projectId ?? 'default');
@@ -630,6 +635,8 @@ struct Index {
       taskBudget: this.taskBudget,
       remoteEndpoint: this.endpoint,
       remoteProjectRoot: this.projectRoot,
+      execBridgeUrl: this.execBridgeUrl,
+      execBridgeToken: this.execBridgeToken,
       lastProjectId: this.lastProjectId,
       dreamAutoEnabled: this.dreamAutoEnabled,
       dreamRuns: this.dreamRuns.slice(0, 20)
@@ -894,6 +901,8 @@ struct Index {
       phaseStats: this.phaseStats,
       remoteEndpoint: this.endpoint,
       remoteProjectRoot: this.projectRoot,
+      execBridgeUrl: this.execBridgeUrl,
+      execBridgeToken: this.execBridgeToken,
       notice: this.settingsNotice,
       noticeIsError: this.settingsNoticeError,
       onClose: () => { this.settingsOpen = false; },
@@ -915,8 +924,32 @@ struct Index {
         this.endpoint = remoteUrl;
         this.projectRoot = remoteRoot;
         return this.switchMode(nextMode);
-      }
+      },
+      onSaveExecBridge: (bridgeUrl: string, bridgeToken: string) => this.saveExecBridgeSettings(bridgeUrl, bridgeToken),
+      onTestExecBridge: (bridgeUrl: string, bridgeToken: string) => this.testExecBridgeSettings(bridgeUrl, bridgeToken)
     });
+  }
+
+  private async saveExecBridgeSettings(bridgeUrl: string, bridgeToken: string): Promise<void> {
+    if (this.switching || this.isBusy) { return; }
+    try {
+      const normalizedUrl = validateExecBridgeUrl(bridgeUrl);
+      this.execBridgeUrl = normalizedUrl;
+      this.execBridgeToken = normalizedUrl ? bridgeToken.trim() : '';
+      await this.persistNow();
+      this.settingsNoticeError = false;
+      this.settingsNotice = normalizedUrl
+        ? '已保存本机命令桥：' + normalizedUrl
+        : '已关闭本机命令桥（仅使用内置沙箱命令）';
+    } catch (error) {
+      this.settingsNoticeError = true;
+      this.settingsNotice = (error as Error).message || '保存本机命令桥失败';
+    }
+  }
+
+  private async testExecBridgeSettings(bridgeUrl: string, bridgeToken: string): Promise<string> {
+    const result = await probeExecBridge(bridgeUrl, bridgeToken);
+    return result.message;
   }
 
   private resolveSettingsEndpoint(baseUrlText: string, protocolId: string, overrideText: string): string {
@@ -3717,6 +3750,8 @@ struct Index {
           accessMode: this.accessMode,
           alwaysAllowKeys: allowKeys,
           networkTargets: effectiveNetTargets,
+          execBridgeUrl: this.execBridgeUrl || undefined,
+          execBridgeToken: this.execBridgeToken || undefined,
           taskBudget: this.taskBudget,
           jev: jev
         });

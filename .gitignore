@@ -52,6 +52,8 @@ target-unlimited/
 
 # ---- Transient artifacts ----
 .tmp-release-check.json
+.dda-bridge.json
+.dda-bridge.log
 *.tmp
 
 # ---- Agent harness session state ----

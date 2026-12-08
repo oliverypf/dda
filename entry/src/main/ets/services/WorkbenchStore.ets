@@ -153,6 +153,8 @@ export interface WorkbenchState {
   taskBudget?: TaskBudget;
   remoteEndpoint?: string;
   remoteProjectRoot?: string;
+  execBridgeUrl?: string;
+  execBridgeToken?: string;
   lastProjectId?: string;
   dreamAutoEnabled?: boolean;
   dreamRuns?: DreamRunRecord[];
@@ -290,6 +292,8 @@ export class WorkbenchStore {
       taskBudget: state.taskBudget,
       remoteEndpoint: state.remoteEndpoint,
       remoteProjectRoot: state.remoteProjectRoot,
+      execBridgeUrl: state.execBridgeUrl,
+      execBridgeToken: state.execBridgeToken,
       lastProjectId: state.lastProjectId,
       dreamAutoEnabled: state.dreamAutoEnabled,
       dreamRuns: state.dreamRuns

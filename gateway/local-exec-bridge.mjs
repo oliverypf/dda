@@ -1,0 +1,420 @@
+#!/usr/bin/env node
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const DEFAULT_HOST = '127.0.0.1';
+const DEFAULT_PORT = 18765;
+const DEFAULT_TIMEOUT_MS = 120000;
+const MAX_TIMEOUT_MS = 600000;
+const MAX_BODY_BYTES = 256 * 1024;
+const MAX_OUTPUT_BYTES = 128 * 1024;
+export const DISCOVERY_FILENAME = '.dda-bridge.json';
+
+export function writeDiscoveryFile(rootDir, info) {
+  const filePath = path.join(path.resolve(rootDir), DISCOVERY_FILENAME);
+  const payload = JSON.stringify({
+    version: 1,
+    url: info.url,
+    token: info.token || '',
+    pid: process.pid,
+    root: path.resolve(rootDir),
+    nodeVersion: process.version,
+    platform: process.platform,
+    startedAtMs: Date.now()
+  }, null, 2) + '\n';
+  fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+  return filePath;
+}
+
+export function removeDiscoveryFile(rootDir, expectedPid = process.pid) {
+  const filePath = path.join(path.resolve(rootDir), DISCOVERY_FILENAME);
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.pid && parsed.pid !== expectedPid) {
+      return;
+    }
+    fs.unlinkSync(filePath);
+  } catch (_) {
+    // Ignore missing or already-removed discovery file.
+  }
+}
+
+function constantTimeEqual(a, b) {
+  const bufA = Buffer.from(String(a ?? ''), 'utf8');
+  const bufB = Buffer.from(String(b ?? ''), 'utf8');
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function buildExecutionEnv(extraPathPrefixes = []) {
+  const env = { ...process.env };
+  const sep = process.platform === 'win32' ? ';' : ':';
+  const candidates = [
+    ...extraPathPrefixes,
+    '/data/service/hnp/bin',
+    path.join(os.homedir(), 'deveco-linux', 'tools', 'node', 'bin')
+  ];
+  const existing = (env.PATH || '').split(sep).filter(Boolean);
+  const prepended = [];
+  for (const dir of candidates) {
+    if (!dir) { continue; }
+    try {
+      if (fs.existsSync(dir) && fs.statSync(dir).isDirectory() && !existing.includes(dir) && !prepended.includes(dir)) {
+        prepended.push(dir);
+      }
+    } catch (_) {
+      // Ignore inaccessible candidate paths.
+    }
+  }
+  if (prepended.length > 0) {
+    env.PATH = [...prepended, ...existing].join(sep);
+  }
+  return env;
+}
+
+function resolveSafeCwd(rootDir, requestedCwd) {
+  const realRoot = path.resolve(rootDir);
+  if (!requestedCwd || typeof requestedCwd !== 'string' || !requestedCwd.trim()) {
+    return realRoot;
+  }
+  const trimmed = requestedCwd.trim();
+  const candidate = path.isAbsolute(trimmed)
+    ? path.resolve(trimmed)
+    : path.resolve(realRoot, trimmed);
+  const rel = path.relative(realRoot, candidate);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    return null;
+  }
+  try {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+      return candidate;
+    }
+  } catch (_) {
+    // Fall through to null.
+  }
+  return null;
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        reject(new Error('Request body exceeds limit'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8').trim();
+      if (!text) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(text));
+      } catch (err) {
+        reject(new Error('Invalid JSON body: ' + err.message));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function writeJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body, 'utf8'),
+    'Cache-Control': 'no-store'
+  });
+  res.end(body);
+}
+
+function executeProcess(command, args, cwd, env, timeoutMs, maxOutputBytes) {
+  return new Promise((resolve) => {
+    const startMs = Date.now();
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let truncated = false;
+    let timedOut = false;
+    let settled = false;
+
+    const finish = (exitCode, extraStderr = '') => {
+      if (settled) { return; }
+      settled = true;
+      clearTimeout(timer);
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      let stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (extraStderr) {
+        stderr = stderr ? `${stderr}\n${extraStderr}` : extraStderr;
+      }
+      resolve({
+        ok: true,
+        exitCode,
+        stdout,
+        stderr,
+        truncated,
+        durationMs: Math.max(1, Date.now() - startMs)
+      });
+    };
+
+    let child;
+    try {
+      child = spawn(command, args, {
+        cwd,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true
+      });
+    } catch (err) {
+      finish(127, `Failed to spawn ${command}: ${err.message}`);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGTERM');
+      } catch (_) {}
+      setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch (_) {}
+      }, 2000).unref();
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk) => {
+      if (stdoutBytes >= maxOutputBytes) {
+        truncated = true;
+        return;
+      }
+      const remaining = maxOutputBytes - stdoutBytes;
+      if (chunk.length > remaining) {
+        stdoutChunks.push(chunk.subarray(0, remaining));
+        stdoutBytes = maxOutputBytes;
+        truncated = true;
+      } else {
+        stdoutChunks.push(chunk);
+        stdoutBytes += chunk.length;
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      if (stderrBytes >= maxOutputBytes) {
+        truncated = true;
+        return;
+      }
+      const remaining = maxOutputBytes - stderrBytes;
+      if (chunk.length > remaining) {
+        stderrChunks.push(chunk.subarray(0, remaining));
+        stderrBytes = maxOutputBytes;
+        truncated = true;
+      } else {
+        stderrChunks.push(chunk);
+        stderrBytes += chunk.length;
+      }
+    });
+
+    child.on('error', (err) => {
+      const code = err && err.code === 'ENOENT' ? 127 : 1;
+      finish(code, `Command error (${command}): ${err.message}`);
+    });
+
+    child.on('close', (code, signal) => {
+      if (timedOut) {
+        finish(124, `Command timed out after ${timeoutMs}ms`);
+        return;
+      }
+      const exitCode = typeof code === 'number' ? code : (signal ? 128 : 1);
+      finish(exitCode, signal ? `Terminated by signal ${signal}` : '');
+    });
+  });
+}
+
+export function createExecBridgeServer(options = {}) {
+  const rootDir = path.resolve(options.root || process.cwd());
+  const token = options.token !== undefined ? String(options.token) : '';
+  const maxOutputBytes = Number.isSafeInteger(options.maxOutputBytes) && options.maxOutputBytes > 0
+    ? options.maxOutputBytes
+    : MAX_OUTPUT_BYTES;
+  const env = buildExecutionEnv(options.prependPath || []);
+
+  const checkAuth = (req) => {
+    if (!token) {
+      return true;
+    }
+    const authHeader = String(req.headers.authorization || '');
+    if (!authHeader.startsWith('Bearer ')) {
+      return false;
+    }
+    return constantTimeEqual(authHeader.slice(7).trim(), token);
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    if (req.method === 'GET' && reqUrl.pathname === '/health') {
+      const hasAuthHeader = Boolean(req.headers.authorization);
+      const authValid = checkAuth(req);
+      if (token && hasAuthHeader && !authValid) {
+        writeJson(res, 401, { ok: false, error: 'Invalid bridge token' });
+        return;
+      }
+      writeJson(res, 200, {
+        ok: true,
+        service: 'dda-local-exec-bridge',
+        version: '1.0.0',
+        nodeVersion: process.version,
+        platform: process.platform,
+        root: rootDir,
+        pid: process.pid,
+        authRequired: Boolean(token),
+        authValid: token ? (hasAuthHeader ? authValid : false) : true
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && reqUrl.pathname === '/exec') {
+      if (!checkAuth(req)) {
+        writeJson(res, 401, { ok: false, error: 'Unauthorized: missing or invalid Bearer token' });
+        return;
+      }
+      let payload;
+      try {
+        payload = await readJsonBody(req);
+      } catch (err) {
+        writeJson(res, 400, { ok: false, error: err.message });
+        return;
+      }
+      const command = typeof payload.command === 'string' ? payload.command.trim() : '';
+      const args = Array.isArray(payload.args) ? payload.args.map((item) => String(item)) : [];
+      if (!command) {
+        writeJson(res, 400, { ok: false, error: 'command must be a non-empty string' });
+        return;
+      }
+      const cwd = resolveSafeCwd(rootDir, payload.cwd);
+      if (!cwd) {
+        // If requested cwd is a sandbox copy path outside rootDir, fall back to rootDir safely.
+        const fallbackCwd = resolveSafeCwd(rootDir, '');
+        if (!fallbackCwd) {
+          writeJson(res, 400, { ok: false, error: 'Workspace root directory does not exist' });
+          return;
+        }
+        const timeoutMs = Number.isSafeInteger(payload.timeoutMs) && payload.timeoutMs > 0
+          ? Math.min(MAX_TIMEOUT_MS, payload.timeoutMs)
+          : DEFAULT_TIMEOUT_MS;
+        const result = await executeProcess(command, args, fallbackCwd, env, timeoutMs, maxOutputBytes);
+        writeJson(res, 200, result);
+        return;
+      }
+      const timeoutMs = Number.isSafeInteger(payload.timeoutMs) && payload.timeoutMs > 0
+        ? Math.min(MAX_TIMEOUT_MS, payload.timeoutMs)
+        : DEFAULT_TIMEOUT_MS;
+      const result = await executeProcess(command, args, cwd, env, timeoutMs, maxOutputBytes);
+      writeJson(res, 200, result);
+      return;
+    }
+
+    writeJson(res, 404, { ok: false, error: 'Not found' });
+  });
+
+  return server;
+}
+
+function parseCliArgs(argv) {
+  const opts = {
+    host: process.env.DDA_BRIDGE_HOST || DEFAULT_HOST,
+    port: Number(process.env.DDA_BRIDGE_PORT || DEFAULT_PORT),
+    root: process.env.DDA_BRIDGE_ROOT || process.cwd(),
+    token: process.env.DDA_BRIDGE_TOKEN,
+    noAuth: false,
+    prependPath: []
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--host' && argv[i + 1]) { opts.host = argv[++i]; }
+    else if (arg === '--port' && argv[i + 1]) { opts.port = Number(argv[++i]); }
+    else if (arg === '--root' && argv[i + 1]) { opts.root = argv[++i]; }
+    else if (arg === '--token' && argv[i + 1]) { opts.token = argv[++i]; }
+    else if (arg === '--prepend-path' && argv[i + 1]) { opts.prependPath.push(argv[++i]); }
+    else if (arg === '--no-auth') { opts.noAuth = true; }
+    else if (arg === '--help' || arg === '-h') {
+      console.log([
+        'Usage: node gateway/local-exec-bridge.mjs [options]',
+        '',
+        'Options:',
+        '  --host <ip>           Listen host (default: 127.0.0.1)',
+        '  --port <port>         Listen port (default: 18765)',
+        '  --root <dir>          Project root directory (default: cwd)',
+        '  --token <secret>      Bearer token (default: auto-generated)',
+        '  --no-auth             Disable token auth (loopback only)',
+        '  --prepend-path <dir>  Prepend directory to child PATH'
+      ].join('\n'));
+      process.exit(0);
+    }
+  }
+  if (!Number.isSafeInteger(opts.port) || opts.port < 1 || opts.port > 65535) {
+    throw new Error('Invalid --port value');
+  }
+  if (opts.noAuth) {
+    if (opts.host !== '127.0.0.1' && opts.host !== 'localhost' && opts.host !== '::1') {
+      throw new Error('--no-auth is only allowed on loopback hosts');
+    }
+    opts.token = '';
+  } else if (!opts.token) {
+    opts.token = crypto.randomBytes(16).toString('hex');
+  }
+  return opts;
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  const opts = parseCliArgs(process.argv.slice(2));
+  const server = createExecBridgeServer(opts);
+  server.listen(opts.port, opts.host, () => {
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : opts.port;
+    const url = `http://${opts.host}:${port}`;
+    let discoveryPath = '';
+    try {
+      discoveryPath = writeDiscoveryFile(opts.root, { url, token: opts.token });
+    } catch (err) {
+      console.error('Warning: failed to write discovery file:', err.message);
+    }
+    console.log('======================================================');
+    console.log('dda Local Exec Bridge is running');
+    console.log(`  URL   : ${url}`);
+    console.log(`  Root  : ${path.resolve(opts.root)}`);
+    console.log(`  Node  : ${process.version} (${process.platform})`);
+    if (opts.token) {
+      console.log(`  Token : ${opts.token}`);
+    } else {
+      console.log('  Token : (disabled - loopback only)');
+    }
+    if (discoveryPath) {
+      console.log(`  State : ${discoveryPath} (auto-discovered by HarmonyOS dda)`);
+    }
+    console.log('======================================================');
+    console.log('HarmonyOS dda will auto-discover this bridge when the project is open.');
+  });
+  const cleanup = () => {
+    removeDiscoveryFile(opts.root, process.pid);
+    try { server.close(); } catch (_) {}
+    process.exit(0);
+  };
+  process.on('SIGINT', cleanup);
+  process.on('SIGTERM', cleanup);
+}

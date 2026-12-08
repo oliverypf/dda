@@ -1318,7 +1318,9 @@ export async function runProjectCommand(workspace: LocalWorkspace, command: stri
         try {
           await workspace.deleteFile(target);
         } catch (err) {
-          if (!force) { throw err; }
+          if (!force) {
+            throw err instanceof Error ? err : new Error((err as BusinessError).message ?? '删除文件失败');
+          }
         }
       }
       return commandResult(0, '');

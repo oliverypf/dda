@@ -1072,7 +1072,7 @@ export class LocalModelTransport implements CodexTransport {
           }
           if (!ended) { return; }
           try {
-            if (parseError) { throw parseError; }
+            if (parseError !== undefined) { throw new Error(parseError.message); }
             stream.push(decoder.decodeToString(new Uint8Array(0)));
             resolve(stream.finish());
           } catch (error) {

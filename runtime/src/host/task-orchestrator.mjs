@@ -401,9 +401,36 @@ export async function runTask() {
       if (!duplicate) clarificationAnswers.push(item);
     }
   });
+  const MAX_PENDING_STEERING_MESSAGES = 32;
+  const pendingSteeringMessages = [];
+  const handleSteeringLine = (line) => {
+    if (typeof line !== 'string' || !line.trim()) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (parsed?.type !== 'user_steering') return;
+    const text = String(parsed.text ?? '').trim().slice(0, 4000);
+    if (!text) return;
+    if (pendingSteeringMessages.length >= MAX_PENDING_STEERING_MESSAGES) {
+      pendingSteeringMessages.shift();
+    }
+    pendingSteeringMessages.push({ text, receivedAtMs: Date.now() });
+    emitEvent('harness.user_steering_queued', {
+      pendingCount: pendingSteeringMessages.length,
+      chars: text.length
+    });
+  };
+  const consumeSteeringMessages = () => {
+    if (!pendingSteeringMessages.length) return [];
+    return pendingSteeringMessages.splice(0, pendingSteeringMessages.length);
+  };
   approvalInterface?.on('line', (line) => {
     approvalSession.handleLine(line);
     clarificationSession.handleLine(line);
+    handleSteeringLine(line);
   });
   setRuntimePhase('STORAGE_CONFIGURATION');
   const trajectoryPath = arg('--trajectory-store', process.env.DDA_TRAJECTORY_STORE ?? defaultTrajectoryStore());
@@ -2060,7 +2087,7 @@ export async function runTask() {
             discardReasoningText: (chars) => { stepReasoningText = stepReasoningText.slice(0, Math.max(0, stepReasoningText.length - chars)); }
           })
         };
-        const result = await root.taskRunner.run({ ...executorOptions, signal: taskAbortController.signal });
+        const result = await root.taskRunner.run({ ...executorOptions, consumeSteeringMessages, signal: taskAbortController.signal });
         if (Array.isArray(result?.taskContextFacts)) stepFacts = result.taskContextFacts;
         return { ...result, actions: verificationActions };
       }),

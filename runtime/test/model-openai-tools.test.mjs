@@ -416,3 +416,43 @@ test('does not wrap structural ToolCallNormalizationError as STREAM transport er
   );
   assert.equal(requests, 1);
 });
+
+test('forwards maxTokens and deduplicates placeholder/replayed Chat Completions tool argument deltas', async (t) => {
+  const seenBodies = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    seenBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    // Gateway sends placeholder `{}` first, then real arguments, then replays full arguments in a final delta.
+    response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_patch_1', type: 'function', function: { name: 'hmc_presentation_x2e_patch', arguments: '{}' } }] }, finish_reason: null }] })}\n\n`);
+    response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"path":"docs/demo.pptx","ops":[]}' } }] }, finish_reason: null }] })}\n\n`);
+    response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '{"path":"docs/demo.pptx","ops":[]}' } }] }, finish_reason: null }] })}\n\n`);
+    response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
+  });
+  t.after(() => server.close());
+  await listenOnFetchablePort(server);
+  const address = server.address();
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(createOpenAICompatiblePlugin({
+    protocol: 'chat-completions',
+    endpoint: `http://127.0.0.1:${address.port}/chat/completions`,
+    apiKeyEnv: 'DDA_TEST_OPENAI_MAXTOK_KEY'
+  }));
+  process.env.DDA_TEST_OPENAI_MAXTOK_KEY = 'key';
+  t.after(() => { delete process.env.DDA_TEST_OPENAI_MAXTOK_KEY; });
+  const chunks = [];
+  for await (const chunk of root.modelProvider.stream({
+    system: 'test',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'patch' }] }],
+    maxTokens: 16384
+  })) {
+    chunks.push(chunk);
+  }
+  assert.equal(seenBodies[0].max_tokens, 16384);
+  const toolChunk = chunks.find((chunk) => chunk.type === 'tool-call');
+  assert.ok(toolChunk);
+  assert.equal(toolChunk.name, 'presentation.patch');
+  assert.equal(toolChunk.arguments, '{"ops":[],"path":"docs/demo.pptx"}');
+});

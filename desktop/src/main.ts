@@ -4681,7 +4681,7 @@ const renderHistoryView = (timelineItems = model.timeline): void => {
     // even when the run projection has marked the composer disabled.
     setDisabledIfChanged(composer, !model.composer.enabled && !composerFollowUpOpen());
     const placeholder = showLiveTaskCopy()
-      ? '可以继续补充。发送后会在当前任务结束后接着做。'
+      ? '可以继续补充：点「插队」立即注入当前任务，点「发送」在任务结束后继续。'
       : model.composer.placeholder;
     if (composer.placeholder !== placeholder) composer.placeholder = placeholder;
   }
@@ -4693,6 +4693,8 @@ const renderHistoryView = (timelineItems = model.timeline): void => {
   });
   const stop = app.querySelector<HTMLButtonElement>('.composer-stop');
   if (stop) stop.disabled = true;
+  const steer = app.querySelector<HTMLButtonElement>('.composer-steer');
+  if (steer) { steer.hidden = true; steer.disabled = true; }
   const status = app.querySelector<HTMLElement>('.run-status');
   if (status) status.textContent = (showLiveTaskCopy() ? taskProgressMessage : '') || (clarificationRunEnded(model.activeRun?.state) ? runStateLabel(model.activeRun?.state) : '') || (view.loading ? '正在加载历史会话…' : '历史会话');
   const connection = app.querySelector<HTMLElement>('.connection-status');
@@ -5736,12 +5738,18 @@ const renderRunControls = (): void => {
     const placeholder = waiting
       ? '回答上面的问题。发送后当前任务会继续。'
       : showLiveTaskCopy()
-        ? '可以继续补充。发送后会在当前任务结束后接着做。'
+        ? '可以继续补充：点「插队」立即注入当前任务，点「发送」在任务结束后继续。'
         : model.composer.placeholder;
     if (composer.placeholder !== placeholder) composer.placeholder = placeholder;
   }
   const stop = app.querySelector<HTMLButtonElement>('.composer-stop');
   if (stop) { setDisabledIfChanged(stop, !liveTaskRunning()); stop.title = liveTaskRunning() ? '取消任务' : '当前没有运行中的任务'; }
+  const steer = app.querySelector<HTMLButtonElement>('.composer-steer');
+  const canSteerNow = (running || liveTaskRunning()) && !waiting;
+  if (steer) {
+    steer.hidden = !canSteerNow;
+    setDisabledIfChanged(steer, !canSteerNow || composerInputLocked());
+  }
   const send = app.querySelector<HTMLButtonElement>('.send-button');
   if (send) {
     setDisabledIfChanged(send, composerInputLocked());
@@ -6129,7 +6137,7 @@ const render = (): void => {
           <form class="composer" data-form="composer">
             <div data-clarification-host>${activeClarification() ? clarificationCardHtml(activeClarification()!, escapeHtml) : ''}</div>
             <div class="composer-attachments" data-composer-attachments ${selectedImageAttachments().length ? '' : 'hidden'}>${renderComposerAttachmentsInnerHtml(selectedImageAttachments())}</div>
-            <textarea name="prompt" rows="2" aria-describedby="composer-prompt-error" placeholder="${escapeHtml(activeClarification() ? '回答上面的问题。发送后当前任务会继续。' : showLiveTaskCopy() ? '可以继续补充。发送后会在当前任务结束后接着做。' : model.composer.placeholder)}" ${canCompose ? '' : 'disabled'}></textarea>
+            <textarea name="prompt" rows="2" aria-describedby="composer-prompt-error" placeholder="${escapeHtml(activeClarification() ? '回答上面的问题。发送后当前任务会继续。' : showLiveTaskCopy() ? '可以继续补充：点「插队」立即注入当前任务，点「发送」在任务结束后继续。' : model.composer.placeholder)}" ${canCompose ? '' : 'disabled'}></textarea>
             <div class="composer-bottom">
               <div class="composer-context">
                 ${model.activeThreadId
@@ -6141,6 +6149,7 @@ const render = (): void => {
                 <input type="file" data-role="composer-image-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
                 <button class="composer-attach-button" type="button" data-action="attach-image" ${canSend ? '' : 'disabled'} title="添加或粘贴图片（Ctrl+V）" aria-label="添加图片"><i data-lucide="image-plus"></i><span>图片</span></button>
                 <button class="stop-button composer-stop" type="button" data-action="cancel-run" ${taskRunning ? '' : 'disabled'} title="${taskRunning ? '取消任务' : '当前没有运行中的任务'}" aria-label="取消任务"><i data-lucide="square"></i><span>取消任务</span></button>
+                <button class="composer-steer" type="button" data-action="steer-run" ${taskRunning && !activeClarification() ? '' : 'hidden'} ${canSend && taskRunning && !activeClarification() ? '' : 'disabled'} title="立即插队注入当前运行中的任务（下一轮模型调用前生效）" aria-label="插队"><i data-lucide="waypoints"></i><span>插队</span></button>
                 <button class="send-button" type="submit" ${canSend ? '' : 'disabled'} title="${workspaceChanging ? '目录切换中，请稍候' : activeClarification() ? '发送回答并继续当前任务' : taskRunning ? '发送后会在当前任务结束后继续' : '发送任务'}"><i data-lucide="send"></i><span>发送</span></button>
               </div>
             </div>
@@ -6992,10 +7001,14 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
       const exitCode = failure ? exitCodeForToolEvent(payload) : undefined;
       const completedTargetPath = pathForToolEvent(payload);
       const isPatchMatchCount = errorCode.toUpperCase() === 'PATCH_MATCH_COUNT';
+      const isArgFormatRetry = ['TOOL_CALL_ARGUMENTS_INVALID_JSON', 'TOOL_CALL_ARGUMENTS_INVALID', 'TOOL_CALL_ARGUMENTS_NOT_OBJECT'].includes(errorCode.toUpperCase());
       const reasonLabel = isPatchMatchCount
         ? formatPatchMatchCountReason(payload, message)
-        : errorCode ? reasonDisplayLabel(errorCode) : '';
+        : isArgFormatRetry
+          ? '模型生成的工具调用参数不是合法 JSON（可能因输出过长或引号转义异常），已退回模型缩小范围并自动重试'
+          : errorCode ? reasonDisplayLabel(errorCode) : '';
       const extraMessage = !isPatchMatchCount
+        && !isArgFormatRetry
         && message
         && message !== 'handler failed'
         && message !== errorCode
@@ -7003,14 +7016,14 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
         && !isRedundantProcessFailureMessage(message, exitCode)
         ? message : '';
       const isEvidenceDeferred = errorCode.toUpperCase() === 'TOOL_ACTION_REQUIRES_EVIDENCE';
-      const failureLabel = isEvidenceDeferred ? '需补充信息' : failureClass === 'EXPECTED_MISS' ? '未命中' : failureClass === 'BLOCKED' ? '已拦截' : '失败';
+      const failureLabel = isEvidenceDeferred ? '需补充信息' : isArgFormatRetry ? '参数重试' : failureClass === 'EXPECTED_MISS' ? '未命中' : failureClass === 'BLOCKED' ? '已拦截' : '失败';
       const detail = failure
         ? payload.timedOut === true ? toolTimeoutText(rawToolName, payload.timeoutMs) : [reasonLabel, extraMessage].filter(Boolean).join('：')
         : (outputChars === undefined ? '' : `输出 ${outputChars.toLocaleString('zh-CN')} 字符`);
       return {
         ...common,
         kind: failure ? 'ERROR' : 'STATUS',
-        title: failure ? (isEvidenceDeferred ? '工具待补充信息' : payload.invocationAttempted === false ? '工具未执行' : `工具${failureLabel}`) : '工具结果',
+        title: failure ? (isEvidenceDeferred ? '工具待补充信息' : isArgFormatRetry ? '参数格式异常，正在自动纠正' : payload.invocationAttempted === false ? '工具未执行' : `工具${failureLabel}`) : '工具结果',
         body: `${failure ? failureLabel : '已完成'}：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''}${detail ? ` · ${detail}` : ''}`,
         status: failure ? 'ERROR' : 'COMPLETE',
         toolName: rawToolName,
@@ -7251,6 +7264,58 @@ const sendClarification = async (
   });
 };
 
+const sendSteering = async (rawText: string, form?: HTMLFormElement | null): Promise<void> => {
+  const text = rawText.trim();
+  const attachments = selectedImageAttachments();
+  if (!text) {
+    composerPromptError = attachments.length > 0
+      ? '插队指令需要输入文字说明（带图片请点「发送」排队）。'
+      : '请输入要插队的补充指令。';
+    render();
+    return;
+  }
+  if (text.length > 4000) {
+    composerPromptError = `插队指令共有 ${text.length} 字符，超过 4000 字符上限。`;
+    render();
+    return;
+  }
+  if (!(running || liveTaskRunning()) || activeClarification()) {
+    composerPromptError = '当前没有运行中的任务可插队。';
+    render();
+    return;
+  }
+  const ownerSessionId = sessionController.selectedId;
+  const runtimeRunId = activeRuntimeRunId;
+  composerPromptError = '';
+  try {
+    if (desktopBridge.isNative()) {
+      await desktopBridge.steerRuntimeTask(text, {
+        sessionId: ownerSessionId,
+        ...(runtimeRunId ? { runId: runtimeRunId } : {})
+      });
+    }
+  } catch (error) {
+    composerPromptError = error instanceof Error && error.message
+      ? `插队发送失败：${error.message}`
+      : '插队指令没有送到当前任务，请重试或改点「发送」排队。';
+    render();
+    return;
+  }
+  form?.reset();
+  syncComposerAttachments();
+  withSession(ownerSessionId, () => {
+    update(appendTimelineItem(model, {
+      kind: 'USER',
+      title: '你',
+      body: `${text}\n（已插队，下一轮模型调用立即生效）`,
+      status: 'COMPLETE',
+      createdAtMs: hostClock.now()
+    }));
+    taskActionNotice = '已插队发送，将在当前任务下一轮模型调用前生效。';
+    render();
+  });
+};
+
 const toolTimelineItemId = (event: RuntimeEvent, callId: string): string => `tool-${event.runId}-${callId}`;
 
 const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined => {
@@ -7280,12 +7345,16 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
   const exitCode = failed ? exitCodeForToolEvent(toolPayload) : undefined;
   const targetPath = pathForToolEvent(toolPayload);
   const isPatchMatchCount = errorCode.toUpperCase() === 'PATCH_MATCH_COUNT';
+  const isArgFormatRetry = ['TOOL_CALL_ARGUMENTS_INVALID_JSON', 'TOOL_CALL_ARGUMENTS_INVALID', 'TOOL_CALL_ARGUMENTS_NOT_OBJECT'].includes(errorCode.toUpperCase());
   const reasonLabel = isPatchMatchCount
     ? formatPatchMatchCountReason(toolPayload, message)
-    : errorCode ? reasonDisplayLabel(errorCode) : '';
+    : isArgFormatRetry
+      ? '模型生成的工具调用参数不是合法 JSON（可能因输出过长或引号转义异常），已退回模型缩小范围并自动重试'
+      : errorCode ? reasonDisplayLabel(errorCode) : '';
   const isEvidenceDeferred = errorCode.toUpperCase() === 'TOOL_ACTION_REQUIRES_EVIDENCE';
-  const failureLabel = isEvidenceDeferred ? '需补充信息' : failureClass === 'EXPECTED_MISS' ? '未命中' : failureClass === 'BLOCKED' ? '已拦截' : '失败';
+  const failureLabel = isEvidenceDeferred ? '需补充信息' : isArgFormatRetry ? '参数重试' : failureClass === 'EXPECTED_MISS' ? '未命中' : failureClass === 'BLOCKED' ? '已拦截' : '失败';
   const distinctMessage = !isPatchMatchCount
+    && !isArgFormatRetry
     && message
     && message.trim() !== 'handler failed'
     && message.trim() !== errorCode.trim()
@@ -7307,7 +7376,7 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
     operationId: callId || undefined,
     toolCallId: callId || undefined,
     kind: failed ? 'ERROR' : 'STATUS',
-    title: failed ? (isEvidenceDeferred ? '工具待补充信息' : payload.invocationAttempted === false ? '工具未执行' : `工具${failureLabel}`) : isResult ? '工具执行完成' : '正在调用工具',
+    title: failed ? (isEvidenceDeferred ? '工具待补充信息' : isArgFormatRetry ? '参数格式异常，正在自动纠正' : payload.invocationAttempted === false ? '工具未执行' : `工具${failureLabel}`) : isResult ? '工具执行完成' : '正在调用工具',
     body,
     status: failed ? 'ERROR' : isResult ? 'COMPLETE' : 'STREAMING',
     createdAtMs: Number.isFinite(event.emittedAtMs) ? event.emittedAtMs : Date.now(),
@@ -7609,6 +7678,11 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     if (reasoningChars > 0) {
       model = discardStreamingTail(model, streamingThinkingItemId(event.runId, roundNum, scope), reasoningChars);
     }
+    scheduleRender();
+    return;
+  }
+  if (event.kind === 'harness.user_steering_applied') {
+    taskProgressMessage = '已收到插队指令，正在按新指示调整执行…';
     scheduleRender();
     return;
   }
@@ -10327,6 +10401,12 @@ app.addEventListener('click', (event) => {
       if (seed) textarea.value = seed;
       textarea.focus();
     }
+    return;
+  }
+  if (action === 'steer-run') {
+    const form = app.querySelector<HTMLFormElement>('form[data-form="composer"]');
+    const textarea = form?.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+    void sendSteering(textarea?.value ?? '', form);
     return;
   }
   if (action === 'cancel-run') {

@@ -110,6 +110,13 @@ describe('desktopBridge', () => {
       runId: 'r1'
     });
 
+    await desktopBridge.steerRuntimeTask('bsk已经启动了', { sessionId: 's1', runId: 'r1' });
+    expect(mockedInvoke).toHaveBeenLastCalledWith('steer_runtime_task', {
+      text: 'bsk已经启动了',
+      sessionId: 's1',
+      runId: 'r1'
+    });
+
     let capturedHandler: ((event: { payload: unknown }) => void) | undefined;
     mockedListen.mockImplementationOnce(async (_event, cb) => {
       capturedHandler = cb as (event: { payload: unknown }) => void;

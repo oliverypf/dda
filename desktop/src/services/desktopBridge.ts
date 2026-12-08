@@ -698,6 +698,15 @@ export const desktopBridge = {
     });
   },
 
+  async steerRuntimeTask(text: string, target?: { sessionId?: string; runId?: string }): Promise<void> {
+    if (!isTauriRuntime()) throw new Error('STEERING_UNAVAILABLE');
+    await invoke('steer_runtime_task', {
+      text,
+      ...(target?.sessionId ? { sessionId: target.sessionId } : {}),
+      ...(target?.runId ? { runId: target.runId } : {})
+    });
+  },
+
   async cancelModelTask(target?: { sessionId?: string; runId?: string }): Promise<RuntimeCancellation> {
     if (!isTauriRuntime()) return { cancelled: false };
     return invoke<RuntimeCancellation>('cancel_model_task', {

@@ -359,6 +359,7 @@ export function createTaskRunnerEventHook({
       } : {}),
       ...(event.candidatePreview ? { candidatePreview: true } : {}),
       ...(event.baselinePreview ? { baselinePreview: true } : {}),
+      ...(event.kind === 'harness.user_steering_applied' && Number.isFinite(event.count) ? { count: event.count } : {}),
       ...(event.kind === 'harness.repair_continued' ? {
         repairAttempt: event.repairAttempt,
         discardedTextChars: event.discardedTextChars,

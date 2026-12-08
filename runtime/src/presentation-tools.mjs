@@ -1462,7 +1462,8 @@ export function registerPresentationTools(registry, {
     name: 'presentation.patch',
     description: [
       'Apply targeted incremental edits (update_slide, replace_slide, insert_slide, remove_slide, move_slide, update_meta) to a .pptx deck built earlier in THIS run via presentation.build, then re-compile, re-verify OOXML + Playwright layout/edge-label-affinity, and update the same .pptx (and its companion previewHtmlPath) in place without resending the full deck JSON.',
-      'Slide indices in ops[] are 1-based, matching layoutAudit.warnings[].slide and visualCheck slide numbers. Always prefer presentation.patch over resending the whole deck to presentation.build when fixing warnings, removing extra takeaways, splitting a dense slide, or inserting a new slide.'
+      'Slide indices in ops[] are 1-based, matching layoutAudit.warnings[].slide and visualCheck slide numbers. Always prefer presentation.patch over resending the whole deck to presentation.build when fixing warnings, removing extra takeaways, splitting a dense slide, or inserting a new slide.',
+      'Keep each call compact (1-3 ops per call, or 1-2 ops when inserting/replacing slides with tables or inline <svg>; set checkLayout: false on intermediate calls). For inline <svg> strings, prefer single quotes on XML attributes (e.g. viewBox=\'0 0 740 480\') to avoid JSON escaping errors.'
     ].join(' '),
     inputSchema: patchInputSchema,
     normalizeInput: normalizePresentationPatchInput,

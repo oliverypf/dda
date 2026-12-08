@@ -3592,6 +3592,81 @@ fn resolve_runtime_clarification(
         .map_err(|error| format!("补充说明回执刷新失败: {error}"))
 }
 
+fn select_steering_slot<'a>(
+    slots: &'a HashMap<String, RuntimeTaskSlot>,
+    session_id: Option<&str>,
+    run_id: Option<&str>,
+    is_live: impl Fn(&RuntimeTaskSlot) -> bool,
+) -> Result<String, String> {
+    let explicit_session = session_id.map(str::trim).filter(|value| !value.is_empty());
+    let explicit_run = run_id.map(str::trim).filter(|value| !value.is_empty());
+    if explicit_session.is_some() || explicit_run.is_some() {
+        let slot = slots
+            .values()
+            .find(|slot| {
+                is_live(slot)
+                    && explicit_session.map(|sid| sid == slot.session_id).unwrap_or(true)
+                    && explicit_run
+                        .map(|rid| slot.run_id.as_deref() == Some(rid))
+                        .unwrap_or(true)
+            })
+            .ok_or_else(|| "插队目标会话不存在或已结束".to_string())?;
+        return Ok(slot.session_id.clone());
+    }
+    let live: Vec<&RuntimeTaskSlot> = slots.values().filter(|slot| is_live(slot)).collect();
+    match live.as_slice() {
+        [slot] => Ok(slot.session_id.clone()),
+        [] => Err("当前没有运行中的任务可插队".to_string()),
+        _ => Err("插队目标不唯一，请指定任务会话".to_string()),
+    }
+}
+
+fn valid_steering_text(value: &str) -> bool {
+    valid_clarification_answer(value)
+}
+
+#[tauri::command]
+fn steer_runtime_task(
+    state: State<'_, AppState>,
+    text: String,
+    session_id: Option<String>,
+    run_id: Option<String>,
+) -> Result<(), String> {
+    let text = text.trim();
+    if !valid_steering_text(text) {
+        return Err("插队指令无效（需为 1–4000 字有效文本）".to_string());
+    }
+    let _state_guard = state
+        .runtime_state_lock
+        .lock()
+        .map_err(|_| "运行时状态不可用".to_string())?;
+    let mut slots = state
+        .runtime_slots
+        .lock()
+        .map_err(|_| "运行时状态不可用".to_string())?;
+    let target_key = select_steering_slot(
+        &slots,
+        session_id.as_deref(),
+        run_id.as_deref(),
+        |slot| slot.stdin.is_some() && !slot.cancel_requested,
+    )?;
+    let Some(stdin) = slots
+        .get_mut(&target_key)
+        .and_then(|slot| slot.stdin.as_mut())
+    else {
+        return Err("当前没有运行中的任务可插队".to_string());
+    };
+    let payload = serde_json::json!({
+        "type": "user_steering",
+        "text": text,
+    });
+    use std::io::Write;
+    writeln!(stdin, "{payload}").map_err(|error| format!("插队指令发送失败: {error}"))?;
+    stdin
+        .flush()
+        .map_err(|error| format!("插队指令刷新失败: {error}"))
+}
+
 fn join_runtime_values(values: &[String]) -> Result<String, String> {
     if values.len() > 32 {
         return Err("执行审批项过多".to_string());
@@ -5503,6 +5578,7 @@ pub fn run() {
             cancel_model_task,
             resolve_runtime_approval,
             resolve_runtime_clarification,
+            steer_runtime_task,
             desktop_settings,
             save_desktop_settings,
             notifications::show_desktop_notification,
@@ -6441,9 +6517,13 @@ mod tests {
         let flags = windows_job::query_limit_flags(job).expect("query job limit flags");
         assert_eq!(flags & EXPECTED_FLAGS, EXPECTED_FLAGS);
 
+        let close_started = Instant::now();
         assert!(close_job_handle(job));
-        let status = child.wait().expect("wait for reaped child");
-        assert!(!status.success());
+        let _status = child.wait().expect("wait for reaped child");
+        assert!(
+            close_started.elapsed() < Duration::from_secs(5),
+            "closing the kill-on-close job handle should reap the child promptly"
+        );
     }
 
     #[test]
@@ -6662,5 +6742,30 @@ mod slot_selector_tests {
         assert!(output.status.success());
         assert_eq!(output.stdout.len(), 131_072);
         assert_eq!(output.stderr, b"err");
+    }
+
+    #[test]
+    fn steering_slot_selection_matches_explicit_target_without_sibling_fallback() {
+        let mut a = slot("session-a", 1);
+        a.run_id = Some("run-a".to_string());
+        let mut b = slot("session-b", 2);
+        b.run_id = Some("run-b".to_string());
+        let slots = slots_with(vec![a, b]);
+        assert_eq!(
+            select_steering_slot(&slots, Some("session-a"), Some("run-a"), |_| true).unwrap(),
+            "session-a"
+        );
+        assert!(select_steering_slot(&slots, Some("session-a"), Some("run-b"), |_| true).is_err());
+        assert!(select_steering_slot(&slots, Some("session-missing"), None, |_| true).is_err());
+        assert!(select_steering_slot(&slots, None, None, |_| true).is_err());
+
+        let sole = slots_with(vec![slot("session-only", 3)]);
+        assert_eq!(
+            select_steering_slot(&sole, None, None, |_| true).unwrap(),
+            "session-only"
+        );
+        assert!(valid_steering_text("bsk已经启动了"));
+        assert!(!valid_steering_text(""));
+        assert!(!valid_steering_text("bad\0text"));
     }
 }

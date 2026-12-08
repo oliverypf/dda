@@ -316,23 +316,113 @@ const maxToolArgumentCharsFor = (toolName) => {
 const VALID_JSON_SIMPLE_ESCAPES = new Set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']);
 const HEX_4_RE = /^[0-9a-fA-F]{4}$/;
 
-/**
- * Lossless JSON syntax repair for common non-truncated model/Windows quirks:
- * - UTF-8 BOM or outer markdown ```json fences
- * - Invalid backslash escapes inside string literals (e.g. Windows paths like C:\Users\...)
- * - Raw unescaped control characters (newline, CR, tab) inside string literals
- * - Trailing commas immediately before `}` or `]`
- *
- * Fail-closed: never auto-closes truncated strings, objects, or arrays.
- */
-export const repairMalformedToolJson = (raw) => {
-  if (typeof raw !== 'string') return null;
-  let source = raw.replace(/^\uFEFF/, '').trim();
-  if (source.length < 2) return null;
-  const fenced = source.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i);
-  if (fenced) source = fenced[1].trim();
-  if (source.length < 2) return null;
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+const nextNonWhitespaceIndex = (text, start) => {
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '\n') return i;
+  }
+  return -1;
+};
+
+const looksLikeJsonObjectKey = (text, quoteStart) => {
+  if (text[quoteStart] !== '"') return false;
+  let escape = false;
+  const limit = Math.min(text.length, quoteStart + 160);
+  for (let i = quoteStart + 1; i < limit; i += 1) {
+    const ch = text[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escape = true;
+      continue;
+    }
+    if (ch === '"') {
+      const next = nextNonWhitespaceIndex(text, i + 1);
+      return next !== -1 && text[next] === ':';
+    }
+    if (ch === '\n' || ch === '\r') return false;
+  }
+  return false;
+};
+
+const findBalancedObjectEnd = (text, start = 0) => {
+  if (text[start] !== '{') return -1;
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+};
+
+const tryParseBalancedObject = (text) => {
+  try {
+    const parsed = JSON.parse(text);
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    // Fall through to bounded structural suffix/prefix recovery below.
+  }
+  const trimmed = text.trim();
+  const endIdx = findBalancedObjectEnd(trimmed, 0);
+  if (endIdx < 0) return null;
+  const first = trimmed.slice(0, endIdx + 1);
+  const rest = trimmed.slice(endIdx + 1).trim();
+  if (!rest) return null;
+
+  // Extra trailing closing brace(s) emitted by models on deeply nested JSON (e.g. presentation.patch ops).
+  if (/^\}{1,2}$/.test(rest)) {
+    try {
+      const parsed = JSON.parse(first);
+      return isPlainObject(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // Gateway prepended empty placeholder `{}` before actual arguments `{...}`.
+  if (first === '{}' && rest.startsWith('{')) {
+    return tryParseBalancedObject(rest);
+  }
+
+  // Gateway replayed identical full arguments `{...}{...}`.
+  if (rest.startsWith('{')) {
+    try {
+      const firstObj = JSON.parse(first);
+      const restObj = tryParseBalancedObject(rest);
+      if (isPlainObject(firstObj) && isPlainObject(restObj) && canonicalJson(firstObj) === canonicalJson(restObj)) {
+        return firstObj;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+};
+
+const repairJsonPass1 = (source) => {
   let out = '';
   let inString = false;
   let escape = false;
@@ -370,11 +460,8 @@ export const repairMalformedToolJson = (raw) => {
       inString = true;
       out += '"';
     } else if (ch === ',') {
-      let nextIdx = i + 1;
-      while (nextIdx < source.length && (source[nextIdx] === ' ' || source[nextIdx] === '\t' || source[nextIdx] === '\r' || source[nextIdx] === '\n')) {
-        nextIdx += 1;
-      }
-      if (nextIdx < source.length && (source[nextIdx] === '}' || source[nextIdx] === ']')) {
+      const nextIdx = nextNonWhitespaceIndex(source, i + 1);
+      if (nextIdx >= 0 && (source[nextIdx] === '}' || source[nextIdx] === ']')) {
         continue;
       }
       out += ',';
@@ -383,33 +470,190 @@ export const repairMalformedToolJson = (raw) => {
     }
   }
   if (inString || escape) return null;
-  try {
-    return JSON.parse(out);
-  } catch {
-    return null;
-  }
+  return tryParseBalancedObject(out);
 };
 
-const toolInvalidJsonGuidance = (toolName) => {
+const repairJsonPass2UnescapedQuotes = (source) => {
+  let out = '';
+  const stack = [];
+  let expectKey = false;
+  let inString = false;
+  let stringIsKey = false;
+  let escape = false;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (inString) {
+      if (escape) {
+        escape = false;
+        if (VALID_JSON_SIMPLE_ESCAPES.has(ch)) {
+          out += `\\${ch}`;
+        } else if (ch === 'u' && i + 4 < source.length && HEX_4_RE.test(source.slice(i + 1, i + 5))) {
+          out += '\\u';
+        } else {
+          out += `\\\\${ch}`;
+        }
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === '"') {
+        const nextIdx = nextNonWhitespaceIndex(source, i + 1);
+        const nextCh = nextIdx === -1 ? '' : source[nextIdx];
+        let isClosing = false;
+        if (stringIsKey) {
+          isClosing = nextCh === ':';
+        } else if (nextCh === '}' || nextCh === ']' || nextCh === '') {
+          isClosing = true;
+        } else if (nextCh === ',') {
+          const afterCommaIdx = nextNonWhitespaceIndex(source, nextIdx + 1);
+          const afterComma = afterCommaIdx === -1 ? '' : source[afterCommaIdx];
+          const top = stack[stack.length - 1];
+          if (top === '{') {
+            isClosing = afterComma === '}' || (afterComma === '"' && looksLikeJsonObjectKey(source, afterCommaIdx));
+          } else if (top === '[') {
+            isClosing = afterComma === ']'
+              || afterComma === '"'
+              || afterComma === '{'
+              || afterComma === '['
+              || afterComma === '-'
+              || afterComma === 't'
+              || afterComma === 'f'
+              || afterComma === 'n'
+              || (afterComma >= '0' && afterComma <= '9');
+          }
+        }
+        if (isClosing) {
+          inString = false;
+          out += '"';
+        } else {
+          out += '\\"';
+        }
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else if (ch.charCodeAt(0) < 0x20) {
+        out += `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`;
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+    if (ch === '{') {
+      stack.push('{');
+      expectKey = true;
+      out += '{';
+    } else if (ch === '[') {
+      stack.push('[');
+      expectKey = false;
+      out += '[';
+    } else if (ch === '}') {
+      stack.pop();
+      expectKey = false;
+      out += '}';
+    } else if (ch === ']') {
+      stack.pop();
+      expectKey = false;
+      out += ']';
+    } else if (ch === ':') {
+      expectKey = false;
+      out += ':';
+    } else if (ch === ',') {
+      const nextIdx = nextNonWhitespaceIndex(source, i + 1);
+      if (nextIdx >= 0 && (source[nextIdx] === '}' || source[nextIdx] === ']')) {
+        continue;
+      }
+      expectKey = stack[stack.length - 1] === '{';
+      out += ',';
+    } else if (ch === '"') {
+      inString = true;
+      stringIsKey = expectKey;
+      expectKey = false;
+      out += '"';
+    } else {
+      out += ch;
+    }
+  }
+  if (inString || escape) return null;
+  return tryParseBalancedObject(out);
+};
+
+/**
+ * Lossless JSON syntax repair for common non-truncated model/Windows/gateway quirks:
+ * - UTF-8 BOM or outer markdown ```json fences
+ * - Invalid backslash escapes inside string literals (e.g. Windows paths like C:\Users\...)
+ * - Raw unescaped control characters (newline, CR, tab) inside string literals
+ * - Trailing commas immediately before `}` or `]`
+ * - Unescaped inner double quotes inside string values (e.g. inline `<svg viewBox="0 0 740 480">` or quoted text)
+ * - Extra trailing closing brace(s) `}` or gateway-concatenated `{}{...}` / duplicate `{...}{...}`
+ *
+ * Fail-closed: never auto-closes truncated strings, objects, or arrays.
+ */
+export const repairMalformedToolJson = (raw) => {
+  if (typeof raw !== 'string') return null;
+  let source = raw.replace(/^\uFEFF/, '').trim();
+  if (source.length < 2) return null;
+  const fenced = source.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i);
+  if (fenced) source = fenced[1].trim();
+  if (source.length < 2) return null;
+
+  return repairJsonPass1(source) ?? repairJsonPass2UnescapedQuotes(source);
+};
+
+const toolInvalidJsonGuidance = (toolName, attempt = 1) => {
   if (toolName === 'presentation.build') {
+    if (attempt >= 2) {
+      return ' CRITICAL: Previous retry also produced invalid/truncated JSON. Build a minimal 2-3 slide starter deck with concise text, no inline <svg> yet, checkLayout: false, then append remaining slides 1-2 at a time via presentation.patch.';
+    }
     return ' For presentation.build, build a compact starter deck of 3-5 slides first (set checkLayout: false on intermediate calls and keep bullets/notes concise), then append the remaining slides in batches of 2-4 slides via presentation.patch (op="insert_slide", setting checkLayout: true on the final batch).';
   }
   if (toolName === 'presentation.patch') {
-    return ' For presentation.patch, split the edits into smaller batches of 1-3 ops per call (set checkLayout: false until the final patch).';
+    if (attempt >= 2) {
+      return ' CRITICAL: Previous retry also produced invalid/truncated JSON. Send ONLY 1 single op (ops: [oneOp]) in this call, keep bullets/notes concise, avoid large inline <svg> (or use single quotes for SVG attributes like viewBox=\'0 0 740 480\'), and set checkLayout: false until the final patch.';
+    }
+    return ' For presentation.patch, split the edits into smaller batches of 1-3 ops per call (set checkLayout: false until the final patch) and use single quotes for any inline SVG attributes (e.g. viewBox=\'0 0 740 480\').';
   }
   if (toolName === 'drama.build') {
+    if (attempt >= 2) {
+      return ' CRITICAL: Previous retry also produced invalid/truncated JSON. Build a minimal 1-2 scene starter script first, then append remaining scenes 1 at a time via drama.patch.';
+    }
     return ' For drama.build, build a compact starter script with fewer scenes first, then append or refine remaining scenes in smaller batches via drama.patch.';
   }
   if (toolName === 'drama.patch') {
+    if (attempt >= 2) {
+      return ' CRITICAL: Previous retry also produced invalid/truncated JSON. Send ONLY 1 single op per drama.patch call.';
+    }
     return ' For drama.patch, split the edits into smaller batches of 1-3 ops per call.';
   }
   return '';
 };
 
-const parseToolArgument = (value, { toolName, truncated = false } = {}) => {
+const formatJsonParseErrorDetail = (value, parseError) => {
+  const errMsg = typeof parseError?.message === 'string' ? parseError.message.trim().slice(0, 120) : '';
+  const posMatch = errMsg.match(/position\s+(\d+)/i);
+  let excerpt = '';
+  if (posMatch) {
+    const pos = Number(posMatch[1]);
+    if (Number.isInteger(pos) && pos >= 0 && pos < value.length) {
+      const start = Math.max(0, pos - 24);
+      const end = Math.min(value.length, pos + 24);
+      const snippet = value.slice(start, end)
+        .replace(/\\/g, '\\\\')
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n')
+        .replace(/\t/g, '\\t');
+      excerpt = `; near="${snippet}"`;
+    }
+  }
+  return errMsg
+    ? ` (receivedChars=${value.length}; ${errMsg}${excerpt})`
+    : ` (receivedChars=${value.length})`;
+};
+
+const parseToolArgument = (value, { toolName, truncated = false, attempt = 1 } = {}) => {
   const maxChars = maxToolArgumentCharsFor(toolName);
   const label = toolName || 'tool';
-  const guidance = toolInvalidJsonGuidance(toolName);
+  const guidance = toolInvalidJsonGuidance(toolName, attempt);
   if (typeof value !== 'string' || value.length < 2) {
     return {
       ok: false,
@@ -441,9 +685,7 @@ const parseToolArgument = (value, { toolName, truncated = false } = {}) => {
       parsed = repaired;
       logger.info(`tool arguments JSON syntax repaired losslessly | tool=${label} | chars=${value.length}`);
     } else {
-      const detail = typeof parseError?.message === 'string' && parseError.message.trim()
-        ? ` (receivedChars=${value.length}; ${parseError.message.trim().slice(0, 120)})`
-        : ` (receivedChars=${value.length})`;
+      const detail = formatJsonParseErrorDetail(value, parseError);
       return {
         ok: false,
         error: {
@@ -1126,7 +1368,7 @@ export const selectDeferredToolGroups = ({ allTools = [], prompt = '', stepPromp
   return { activeTools, deferredGroups };
 };
 
-const collectToolCalls = (calls, resolveToolName = (name) => name, { streamFinishKind } = {}) => {
+const collectToolCalls = (calls, resolveToolName = (name) => name, { streamFinishKind, invalidArgAttempt = 1 } = {}) => {
   const ordered = [...calls.values()].sort((left, right) => left.index - right.index);
   const maxCalls = resolveMaxToolCallsPerRound();
   if (maxCalls !== Infinity && ordered.length > maxCalls) throw new Error('TOOL_CALL_LIMIT');
@@ -1143,7 +1385,8 @@ const collectToolCalls = (calls, resolveToolName = (name) => name, { streamFinis
     }
     const parsed = parseToolArgument(call.arguments ?? '{}', {
       toolName: canonicalName,
-      truncated: call.truncated === true || streamFinishKind === 'max-tokens'
+      truncated: call.truncated === true || streamFinishKind === 'max-tokens',
+      attempt: invalidArgAttempt
     });
     if (!parsed.ok) {
       return { id: call.id, name: canonicalName, arguments: '{}', argumentError: parsed.error };
@@ -1719,7 +1962,10 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             continue;
           }
         }
-        const calls = finishing ? [] : collectToolCalls(callsByIndex, resolveToolName, { streamFinishKind });
+        const calls = finishing ? [] : collectToolCalls(callsByIndex, resolveToolName, {
+          streamFinishKind,
+          invalidArgAttempt: consecutiveInvalidArgRounds + 1
+        });
         if (leakedToolCall) {
           turnText = turnText.slice(0, Math.min(...toolMarkers.map(tag => turnText.indexOf(tag)).filter(i => i >= 0)));
           if (!calls.length) {

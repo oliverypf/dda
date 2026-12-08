@@ -491,8 +491,17 @@ const createChatToolState = () => {
     if (fn && typeof fn === 'object') {
       if (typeof fn.name === 'string' && fn.name) state.name = fn.name;
       if (typeof fn.arguments === 'string') {
-        if (item.__replaceArguments) state.arguments = fn.arguments;
-        else state.arguments += fn.arguments;
+        if (item.__replaceArguments) {
+          state.arguments = fn.arguments;
+        } else if (state.arguments === '{}' && fn.arguments.trimStart().startsWith('{')) {
+          // Some OpenAI-compatible gateways send a placeholder `{}` in the first
+          // tool_calls delta before streaming the real JSON argument chunks.
+          state.arguments = fn.arguments;
+        } else if (state.arguments.length >= 2 && fn.arguments === state.arguments && parseJson(state.arguments) !== undefined) {
+          // Some gateways replay the complete arguments string in a final delta.
+        } else {
+          state.arguments += fn.arguments;
+        }
       }
     }
     return state;
@@ -712,6 +721,9 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
         system: request.system ?? '', tools: request.tools
       }) : sessionId;
       const requestTools = cacheEnabled ? stableToolDefinitions(request.tools) : request.tools;
+      const requestedMaxTokens = Number.isInteger(request.maxTokens) && request.maxTokens > 0
+        ? request.maxTokens
+        : undefined;
       const body = protocol === 'responses'
         ? (() => {
             const tools = responsesTools(requestTools);
@@ -719,6 +731,7 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
               model,
               instructions: request.system,
               input: responseInput(request.messages),
+              ...(requestedMaxTokens !== undefined ? { max_output_tokens: requestedMaxTokens } : {}),
               ...(request.logprobs === true ? { include: ['message.output_text.logprobs'], top_logprobs: 20 } : {}),
               ...(tools === undefined ? {} : { tools }),
               ...(tools !== undefined && request.toolChoice !== undefined ? { tool_choice: request.toolChoice } : {}),
@@ -732,6 +745,7 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
               messages: request.system
                 ? [{ role: 'system', content: request.system }, ...chatMessages(request.messages)]
                 : chatMessages(request.messages),
+              ...(requestedMaxTokens !== undefined ? { max_tokens: requestedMaxTokens } : {}),
               ...(tools === undefined ? {} : { tools }),
               ...(tools !== undefined && request.toolChoice !== undefined ? { tool_choice: request.toolChoice } : {}),
               stream: true

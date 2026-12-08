@@ -741,6 +741,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .composer-stop { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 34px; padding: 0 12px; border: 1px solid #f0c2c2; border-radius: 6px; cursor: pointer; color: var(--red); background: #fff5f5; font-size: 12px; font-weight: 600; }
 .composer-stop:hover:not(:disabled) { background: #ffecec; }
 .composer-stop:disabled { cursor: not-allowed; border-color: #dfe3e8; color: #9aa4b1; background: #f4f6f8; }
+.composer-steer { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 34px; padding: 0 12px; border: 1px solid #f0cfa0; border-radius: 6px; cursor: pointer; color: #9a5b00; background: #fff8eb; font-size: 12px; font-weight: 600; }
+.composer-steer[hidden] { display: none; }
+.composer-steer svg { flex: 0 0 15px; width: 15px; height: 15px; }
+.composer-steer:hover:not(:disabled) { background: #ffefd2; }
+.composer-steer:disabled { cursor: not-allowed; border-color: #dfe3e8; color: #9aa4b1; background: #f4f6f8; }
 .composer-footer-line { display: flex; align-items: center; gap: 12px; width: min(800px, 100%); min-width: 0; margin: 6px auto 0; }
 .composer-note { flex: 0 1 auto; min-width: 0; margin: 0; overflow: hidden; color: var(--text-muted); font-size: 10px; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -1319,7 +1324,7 @@ svg { width: 16px; height: 16px; stroke-width: 1.8; }
 }
 
 @media (pointer: coarse) {
-  .nav-item, .primary-action, .secondary-button, .send-button, .composer-stop, .workspace-entry, .governance-button { min-height: 40px; }
+  .nav-item, .primary-action, .secondary-button, .send-button, .composer-stop, .composer-steer, .workspace-entry, .governance-button { min-height: 40px; }
   .workspace-entry { padding-top: 4px; padding-bottom: 4px; }
 }
 

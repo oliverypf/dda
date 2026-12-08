@@ -2010,6 +2010,128 @@ test('repairMalformedToolJson repairs lossless Windows/model JSON quirks while f
   assert.equal(repairMalformedToolJson('{"path":"out.pptx","deck":{"title":"unterminated'), null);
   assert.equal(repairMalformedToolJson('{"path":"out.pptx","deck":{"slides":[{"title":"ok"}'), null);
   assert.equal(repairMalformedToolJson('{"path":"C:\\'), null);
+
+  // Unescaped double quotes inside inline SVG attributes and quoted Chinese text (presentation.patch)
+  const svgPatchRepaired = repairMalformedToolJson(
+    '{"path":"docs/demo.pptx","ops":[{"op":"update_slide","slideIndex":3,"slide":{"title":"构建"可信", "可控"代理","svg":"<svg viewBox="0 0 740 480" xmlns="http://www.w3.org/2000/svg"><rect x="10" y="20" width="200" height="80" fill="#1E293B"/></svg>"}}]}'
+  );
+  assert.deepEqual(svgPatchRepaired, {
+    path: 'docs/demo.pptx',
+    ops: [{
+      op: 'update_slide',
+      slideIndex: 3,
+      slide: {
+        title: '构建"可信", "可控"代理',
+        svg: '<svg viewBox="0 0 740 480" xmlns="http://www.w3.org/2000/svg"><rect x="10" y="20" width="200" height="80" fill="#1E293B"/></svg>'
+      }
+    }]
+  });
+
+  // Extra trailing closing brace on nested ops JSON
+  assert.deepEqual(
+    repairMalformedToolJson('{"path":"docs/demo.pptx","ops":[{"op":"remove_slide","slideIndex":2}]}}'),
+    { path: 'docs/demo.pptx', ops: [{ op: 'remove_slide', slideIndex: 2 }] }
+  );
+
+  // Gateway placeholder `{}` prefix and identical duplicate concatenated JSON
+  assert.deepEqual(
+    repairMalformedToolJson('{}{"path":"docs/demo.pptx","ops":[{"op":"remove_slide","slideIndex":2}]}'),
+    { path: 'docs/demo.pptx', ops: [{ op: 'remove_slide', slideIndex: 2 }] }
+  );
+  assert.deepEqual(
+    repairMalformedToolJson('{"path":"docs/demo.pptx","ops":[]}{"path":"docs/demo.pptx","ops":[]}'),
+    { path: 'docs/demo.pptx', ops: [] }
+  );
+
+  // Fail-closed on two DIFFERENT concatenated JSON objects
+  assert.equal(repairMalformedToolJson('{"path":"a.pptx","ops":[]}{"path":"b.pptx","ops":[]}'), null);
+});
+
+test('task-runner escalates presentation.patch retry guidance on second invalid JSON attempt and repairs unescaped SVG quotes', async (t) => {
+  const receivedPatches = [];
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'presentation.patch',
+    description: 'Fixture presentation patcher',
+    inputSchema: {
+      type: 'object',
+      required: ['path', 'ops'],
+      additionalProperties: false,
+      properties: {
+        path: { type: 'string' },
+        ops: { type: 'array' }
+      }
+    },
+    handler: async (input) => {
+      receivedPatches.push(input);
+      return { ok: true, path: input.path, opCount: input.ops.length };
+    }
+  });
+
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+
+  let turn = 0;
+  const seenErrors = [];
+  await root.plugin(cordisPlugin((ctx) => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages }) {
+      turn += 1;
+      const toolMsgs = messages.filter((msg) => msg?.source?.kind === 'tool');
+      const lastTool = toolMsgs.at(-1);
+      if (lastTool?.content?.[0]?.content?.[0]?.text) {
+        const parsed = JSON.parse(lastTool.content[0].content[0].text);
+        if (parsed.errorCode) seenErrors.push(parsed);
+      }
+      if (turn === 1) {
+        yield {
+          type: 'tool-call',
+          id: 'patch-trunc-1',
+          name: 'presentation.patch',
+          truncated: true,
+          arguments: '{"path":"docs/demo.pptx","ops":[{"op":"insert_slide","slide":{"title":"截断1"'
+        };
+        yield { type: 'finish', reason: { kind: 'max-tokens' } };
+      } else if (turn === 2) {
+        yield {
+          type: 'tool-call',
+          id: 'patch-trunc-2',
+          name: 'presentation.patch',
+          truncated: true,
+          arguments: '{"path":"docs/demo.pptx","ops":[{"op":"insert_slide","slide":{"title":"截断2"'
+        };
+        yield { type: 'finish', reason: { kind: 'max-tokens' } };
+      } else if (turn === 3) {
+        // Third attempt has valid single op with unescaped SVG quotes -> repaired losslessly!
+        yield {
+          type: 'tool-call',
+          id: 'patch-svg-ok',
+          name: 'presentation.patch',
+          arguments: '{"path":"docs/demo.pptx","ops":[{"op":"update_slide","slideIndex":2,"slide":{"svg":"<svg viewBox="0 0 740 480"></svg>"}}]}'
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', text: '局部微调已完成。' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'presentation-patch-escalation-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const result = await root.taskRunner.run({
+    prompt: '微调 docs/demo.pptx 第 2 页',
+    workspace,
+    maxToolRounds: 6
+  });
+  assert.equal(result.text, '局部微调已完成。');
+  assert.equal(receivedPatches.length, 1);
+  assert.equal(receivedPatches[0].ops[0].slide.svg, '<svg viewBox="0 0 740 480"></svg>');
+  assert.equal(seenErrors.length, 2);
+  assert.match(seenErrors[0].message, /1-3 ops/);
+  assert.match(seenErrors[1].message, /CRITICAL: Previous retry also produced invalid\/truncated JSON/);
+  assert.match(seenErrors[1].message, /ONLY 1 single op/);
 });
 
 test('task-runner losslessly repairs malformed presentation.build JSON and returns incremental patch guidance when truncated', async (t) => {

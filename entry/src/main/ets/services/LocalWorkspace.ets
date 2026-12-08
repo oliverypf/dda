@@ -487,6 +487,15 @@ export class LocalWorkspace {
     return pending;
   }
 
+  createDirectory(path: string): Promise<void> {
+    return this.write(async () => {
+      const parts = workspaceParts(path);
+      if (!parts.length) { return; }
+      const target = await this.directory(parts, true);
+      await this.syncWorkspaceDirectory(target);
+    });
+  }
+
   createFile(path: string, content: string): Promise<void> {
     return this.write(async () => {
       validateText(content);

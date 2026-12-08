@@ -261,8 +261,8 @@ test('accepts operator verifier thresholds and rejects an unusable window', asyn
 
 test('resolves Jev decision settings without changing the model route', () => {
   assert.deepEqual(resolveDecisionConfig({ env: {} }), {
-    enabled: true,
-    enforce: true,
+    enabled: false,
+    enforce: false,
     endpoint: 'https://api.typesafe.ai/v1/systemone',
     apiKeyEnv: 'JEV_API_KEY',
     model: 'jev-latest',
@@ -383,8 +383,8 @@ test('resolves extended Jev decision flags independently', () => {
       DDA_JEV_CONTEXT_PACK_ENABLED: 'on'
     }
   }), {
-    enabled: true,
-    enforce: true,
+    enabled: false,
+    enforce: false,
     endpoint: 'https://api.typesafe.ai/v1/systemone',
     apiKeyEnv: 'JEV_API_KEY',
     model: 'jev-latest',

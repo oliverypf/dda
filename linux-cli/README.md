@@ -82,7 +82,7 @@ Jev 需要每个部署显式开启，满足下面任一条件才算“已配置�
 - 部署本地的 `model-config.json` 里有 `decision` 块；
 - 环境里设置了任意 `DDA_JEV_*` 变量，例如 `DDA_JEV_ENABLED=1`，或 `DDA_JEV_ENDPOINT` + `DDA_JEV_API_KEY_ENV`。
 
-已配置后 `enabled` 默认为 true，再加上对应密钥变量有值，runtime 才会真正调用 Jev。只设置 `JEV_API_KEY` 不会开启 Jev。`DDA_JEV_ENABLED=0` 或 `decision.enabled: false` 可以在已配置的部署里关掉它。没开启、缺密钥、超时或返回无效时，决策层记为规则兜底（`source: rule`），保持保守：只读工具可以继续，副作用仍走审批，行为判定为 `UNCERTAIN`。任务结果里的 `decisionLayer.enabled` / `configured` 反映实际状态。
+`enabled` 默认为 false（停用）。只有在已配置的基础上显式设置 `DDA_JEV_ENABLED=1` 或 `decision.enabled: true`，并且对应密钥变量有值，runtime 才会真正调用 Jev。只设置 `JEV_API_KEY` 或仅配置端点不会开启 Jev。没开启、缺密钥、超时或返回无效时，决策层记为规则兜底（`source: rule`），保持保守：只读工具可以继续，副作用仍走审批，行为判定为 `UNCERTAIN`。任务结果里的 `decisionLayer.enabled` / `configured` 反映实际状态。
 
 未改写端点时，默认直连 TypeSafe 官方 System One 接口（`https://api.typesafe.ai/v1/systemone`，密钥变量 `JEV_API_KEY`）。密钥和端点由各自部署的环境在本地提供，仓库不预置具体部署的密钥配置。
 

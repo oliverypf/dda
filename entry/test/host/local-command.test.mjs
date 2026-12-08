@@ -31,7 +31,8 @@ test('git hash-object returns the same unfiltered text blob ID as Windows Git', 
       exitCode: 0, stdout: stdout.trim() + '\n', stderr: '', truncated: false
     });
   }
-  assert.equal((await runProjectCommand(workspace, 'git', ['status'])).exitCode, 2);
+  assert.equal((await runProjectCommand(workspace, 'git', ['status'])).exitCode, 0);
+  assert.equal((await runProjectCommand(workspace, 'git', ['push'])).exitCode, 2);
   assert.equal((await runProjectCommand(workspace, 'git', ['hash-object', '-w'])).exitCode, 2);
 });
 
@@ -62,9 +63,84 @@ test('project commands inspect the current project and return real exit status',
   const other = new LocalWorkspace({ filesDir }, 'p-2');
   await other.initialize();
   assert.equal((await runProjectCommand(other, 'cat', ['/settings.json'])).exitCode, 1);
-  const prefix = 'a'.repeat(16383);
+  const prefix = 'a'.repeat(49151);
   await workspace.createFile('/long.txt', prefix + '🙂tail');
   assert.deepEqual(await run('cat', '/long.txt'), { exitCode: 0, stdout: prefix, stderr: '', truncated: true });
+});
+
+test('expanded built-in commands support common flags, file operations, and read-only git metadata', async t => {
+  const filesDir = await mkdtemp(join(tmpdir(), 'dda-expanded-'));
+  t.after(() => rm(filesDir, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir }, 'p-3');
+  await workspace.initialize();
+  await workspace.createFile('/src/app.js', 'alpha\nbeta\nAlpha\ngamma\n');
+  await workspace.createFile('/src/sub/util.ts', 'export const x = 1;\n');
+  await workspace.createFile('/.git/HEAD', 'ref: refs/heads/feat/test\n');
+  await workspace.createFile('/.git/config', '[remote "origin"]\n\turl = https://github.com/org/repo.git\n');
+
+  const run = (command, ...args) => runProjectCommand(workspace, command, args);
+
+  // ls with flags
+  const lsAll = await run('ls', '-la', '/');
+  assert.equal(lsAll.exitCode, 0);
+  assert.match(lsAll.stdout, /\.git\//);
+  assert.match(lsAll.stdout, /drwxr-xr-x\s+src\//);
+  const lsRec = await run('ls', '-R', '/src');
+  assert.equal(lsRec.exitCode, 0);
+  assert.match(lsRec.stdout, /util\.ts/);
+
+  // tree
+  const treeRes = await run('tree', '-L', '2', '/');
+  assert.equal(treeRes.exitCode, 0);
+  assert.match(treeRes.stdout, /src\//);
+  assert.match(treeRes.stdout, /app\.js/);
+
+  // find with -name, -type, -maxdepth
+  const findJs = await run('find', '/src', '-name', '*.js', '-type', 'f', '-maxdepth', '2');
+  assert.equal(findJs.exitCode, 0);
+  assert.equal(findJs.stdout, '/src/app.js\n');
+
+  // grep / rg with flags
+  const grepIn = await run('grep', '-rni', 'alpha', '/src');
+  assert.equal(grepIn.exitCode, 0);
+  assert.match(grepIn.stdout, /\/src\/app\.js:1:alpha/);
+  assert.match(grepIn.stdout, /\/src\/app\.js:3:Alpha/);
+  const grepCount = await run('rg', '-ic', 'alpha', '/src');
+  assert.equal(grepCount.exitCode, 0);
+  assert.equal(grepCount.stdout, '/src/app.js:2\n');
+
+  // cat -n, head -2, tail -n2, sed -n
+  assert.match((await run('cat', '-n', '/src/app.js')).stdout, /1\talpha/);
+  assert.equal((await run('head', '-2', '/src/app.js')).stdout, 'alpha\nbeta\n');
+  assert.equal((await run('tail', '-n2', '/src/app.js')).stdout, 'gamma\n\n');
+  assert.equal((await run('sed', '-n', '2,3p', '/src/app.js')).stdout, 'beta\nAlpha\n');
+
+  // stat, sort, uniq, echo
+  assert.match((await run('stat', '/src/app.js')).stdout, /Type: file/);
+  assert.equal((await run('sort', '-fu', '/src/app.js')).stdout, 'alpha\nbeta\ngamma\n');
+  assert.equal((await run('echo', 'hello', 'harmony')).stdout, 'hello harmony\n');
+
+  // mkdir, touch, cp, diff, mv, rm
+  assert.equal((await run('mkdir', '-p', '/tmp/nested')).exitCode, 0);
+  assert.equal((await run('touch', '/tmp/nested/empty.txt')).exitCode, 0);
+  assert.equal((await run('cp', '/src/app.js', '/tmp/copy.js')).exitCode, 0);
+  assert.equal((await run('diff', '-u', '/src/app.js', '/tmp/copy.js')).exitCode, 0);
+  assert.equal((await run('diff', '-q', '/src/app.js', '/tmp/nested/empty.txt')).exitCode, 1);
+  assert.equal((await run('mv', '/tmp/copy.js', '/tmp/moved.js')).exitCode, 0);
+  assert.equal((await run('rm', '/tmp/moved.js')).exitCode, 0);
+  assert.equal((await run('rm', '-f', '/tmp/does-not-exist.js')).exitCode, 0);
+
+  // read-only git metadata
+  assert.match((await run('git', 'status')).stdout, /On branch feat\/test/);
+  assert.equal((await run('git', 'branch', '--show-current')).stdout, 'feat/test\n');
+  assert.equal((await run('git', 'rev-parse', '--abbrev-ref', 'HEAD')).stdout, 'feat/test\n');
+  assert.match((await run('git', 'remote', '-v')).stdout, /https:\/\/github\.com\/org\/repo\.git/);
+  assert.equal((await run('git', 'config', '--get', 'remote.origin.url')).stdout, 'https://github.com/org/repo.git\n');
+
+  // host-only binaries explain HarmonyOS sandbox limitation clearly
+  const nodeRes = await run('node', '--version');
+  assert.equal(nodeRes.exitCode, 2);
+  assert.match(nodeRes.stderr, /鸿蒙本机沙箱不支持直接运行外部宿主程序「node」/);
 });
 
 test('unavailable files and unsupported command forms cannot access host resources', async () => {

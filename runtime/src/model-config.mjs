@@ -568,14 +568,12 @@ const parseBoolean = (value) => {
 };
 
 /**
- * Jev is an explicit opt-in per deployment. The decision plane counts as
- * configured when the model config file has a `decision` block or the
- * environment sets any DDA_JEV_* variable (for example
- * DDA_JEV_ENABLED=1 or DDA_JEV_ENDPOINT + DDA_JEV_API_KEY_ENV).
- * A bare JEV_API_KEY in the environment is not a configuration: it does not
- * by itself turn Jev on. Jev then runs only when the resolved `enabled` is
- * true and the named credential variable is set; otherwise the engine records
- * a rule fallback and stays conservative.
+ * Jev is an explicit opt-in per deployment and defaults to disabled. The
+ * decision plane counts as configured when the model config file has a
+ * `decision` block or the environment sets any DDA_JEV_* variable, and only
+ * runs when `enabled` is explicitly set to true (`DDA_JEV_ENABLED=1` or
+ * `decision.enabled: true`) and the named credential variable is set;
+ * otherwise the engine records a rule fallback and stays conservative.
  */
 export const isDecisionPlaneConfigured = ({ fileConfig = {}, env = process.env } = {}) => {
   const decision = fileConfig?.decision;
@@ -591,12 +589,11 @@ export const resolveDecisionConfig = ({ fileConfig = {}, env = process.env } = {
     const value = env?.[name];
     return typeof value === 'string' && value.trim() ? value.trim() : undefined;
   };
-  // `enabled` defaults to true once the deployment configured the decision
-  // plane (see isDecisionPlaneConfigured); the runtime still requires that
-  // explicit configuration and a credential before Jev is consulted. Without
-  // them the engine fails closed to its bounded conservative fallbacks; it
-  // never revives the removed LLM verifier path.
-  const enabled = parseBoolean(envValue('DDA_JEV_ENABLED')) ?? configured.enabled ?? true;
+  // `enabled` defaults to false so the Jev decision plane stays disabled
+  // unless explicitly opted in via `DDA_JEV_ENABLED=1` / `decision.enabled: true`.
+  // Without explicit enablement and a credential, the engine fails closed to
+  // its bounded conservative fallbacks; it never revives the removed LLM verifier path.
+  const enabled = parseBoolean(envValue('DDA_JEV_ENABLED')) ?? configured.enabled ?? false;
   const enforce = parseBoolean(envValue('DDA_JEV_ENFORCE')) ?? configured.enforce ?? enabled;
   const endpoint = configured.endpoint ?? envValue('DDA_JEV_ENDPOINT') ?? 'https://api.typesafe.ai/v1/systemone';
   const apiKeyEnv = configured.apiKeyEnv ?? envValue('DDA_JEV_API_KEY_ENV') ?? 'JEV_API_KEY';

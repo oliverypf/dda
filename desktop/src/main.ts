@@ -2078,7 +2078,7 @@ const renderSettingsModal = (): string => {
               <section class="settings-group" id="settings-panel-jev" data-settings-panel="jev" aria-label="Jev 决策平面">
                 <h3>Jev 决策平面</h3><div class="settings-card">
                 <div class="settings-grid">
-                  <label class="settings-field"><span>启用 Jev</span><select name="decisionEnabled"><option value="true" ${decision.enabled !== false ? 'selected' : ''}>启用</option><option value="false" ${decision.enabled === false ? 'selected' : ''}>停用</option></select></label>
+                  <label class="settings-field"><span>启用 Jev</span><select name="decisionEnabled"><option value="true" ${decision.enabled === true ? 'selected' : ''}>启用</option><option value="false" ${decision.enabled !== true ? 'selected' : ''}>停用</option></select></label>
                   <label class="settings-field"><span>Jev 模型</span><input name="decisionModel" value="${escapeHtml(decision.model ?? 'jev-latest')}" required maxlength="200" spellcheck="false"></label>
                 </div>
                 <label class="settings-field"><span>Jev Endpoint（含端口）</span><input name="decisionEndpoint" value="${escapeHtml(decision.endpoint ?? 'https://api.typesafe.ai/v1/systemone')}" required maxlength="2000" placeholder="例如 http://127.0.0.1:8787/decide"></label>
@@ -11251,8 +11251,8 @@ app.addEventListener('submit', (event) => {
     };
     config.decision = {
       ...settingsConfig?.decision,
-      enabled: String(data.get('decisionEnabled') ?? 'true') === 'true',
-      enforce: String(data.get('decisionEnabled') ?? 'true') === 'true',
+      enabled: String(data.get('decisionEnabled') ?? 'false') === 'true',
+      enforce: String(data.get('decisionEnabled') ?? 'false') === 'true',
       endpoint: optional('decisionEndpoint'),
       apiKeyEnv: String(data.get('decisionApiKeyEnv') ?? '').trim(),
       model: String(data.get('decisionModel') ?? '').trim(),

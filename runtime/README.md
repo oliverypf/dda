@@ -111,15 +111,15 @@ decision model such as `jev-latest` / `typesafe/jev-1.13`. Do not use
 `typesafe/jev-router`: it is a chat-completions router that forwards to other
 models, and the System One endpoint rejects it with HTTP 400.
 
-Jev is an explicit per-deployment opt-in. The decision plane counts as
-configured when the local `model-config.json` has a `decision` block or the
-environment sets any `DDA_JEV_*` variable (for example
-`DDA_JEV_ENABLED=1`, or `DDA_JEV_ENDPOINT` plus
-`DDA_JEV_API_KEY_ENV`). Once configured, `enabled` defaults to true and Jev
-runs when the named credential variable is set. A bare `JEV_API_KEY` alone does
-not enable Jev, and `DDA_JEV_ENABLED=0` / `decision.enabled: false` turns a
-configured deployment off. The task result reports the effective state in
-`decisionLayer.enabled` and `decisionLayer.configured`.
+Jev is disabled by default and requires explicit per-deployment opt-in. The
+decision plane counts as configured when the local `model-config.json` has a
+`decision` block or the environment sets any `DDA_JEV_*` variable, and runs
+only when `enabled` is explicitly set to true (`DDA_JEV_ENABLED=1` or
+`decision.enabled: true`) and the named credential variable is set. A bare
+`JEV_API_KEY` alone does not enable Jev, and `DDA_JEV_ENABLED=0` /
+`decision.enabled: false` keeps a configured deployment off. The task result
+reports the effective state in `decisionLayer.enabled` and
+`decisionLayer.configured`.
 
 Without an endpoint override the runtime targets TypeSafe direct with
 `JEV_API_KEY`. The `dda` CLI forwards the credential variable each plane

@@ -125,6 +125,8 @@ try {
   const saved = await page.evaluate(() => window.__settingsTest.saved.at(-1));
   assert.equal(saved.customInstructions, instructions);
   assert.equal(saved.model, 'draft-model');
+  assert.equal(saved.decision?.enabled, false);
+  assert.equal(saved.decision?.enforce, false);
   assert.deepEqual(saved.verifier, { criteria: ['提供证据'], repetitions: 2, maxComparisons: 32 });
   await page.locator('.settings-back').click();
   await assertFocusReturned('Back button');

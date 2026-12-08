@@ -114,10 +114,12 @@ export function resolveRoleWorkflows({ manifests = [], bindings = {}, prompt = '
       const keywordMatches = eligible
         .filter((item) => item.type === 'skill' && !selectedRefs.has(item.ref)
           && !explicitMentions.some((picked) => picked.ref === item.ref)
-          && (matchesWorkflowPrompt(prompt, item.workflow.matches)
-            || (item.ref === 'skill-workflows:skill-authoring' && isSkillManagementPrompt(prompt))
-            || (item.ref === 'council-workflows:expert-council' && isCouncilManagementPrompt(prompt))
-            || (item.ref === 'deveco-workflows:deveco-cli' && isHarmonyOsWorkspacePrompt(prompt, workspaceEntries))))
+          && (item.ref === 'deveco-workflows:deveco-cli'
+            ? ((matchesWorkflowPrompt(prompt, item.workflow.matches) && !isHarmonyOsDataOnlyDiagnosisPrompt(prompt))
+              || isHarmonyOsWorkspacePrompt(prompt, workspaceEntries))
+            : (matchesWorkflowPrompt(prompt, item.workflow.matches)
+              || (item.ref === 'skill-workflows:skill-authoring' && isSkillManagementPrompt(prompt))
+              || (item.ref === 'council-workflows:expert-council' && isCouncilManagementPrompt(prompt)))))
         .sort((left, right) => left.ref.localeCompare(right.ref));
       const matching = [...explicitMentions, ...keywordMatches].slice(0, MAX_AUTO_SKILLS_PER_ROLE);
       for (const item of matching) {
@@ -579,6 +581,15 @@ export function hasHarmonyOsWorkspaceMarkers(workspaceEntries = []) {
     const normalized = raw.replaceAll('\\', '/').replace(/^\.\//u, '').toLowerCase();
     return HARMONY_WORKSPACE_MARKERS.has(normalized);
   });
+}
+
+const HARMONY_CLI_INTENT_RE = /(?:devecocli|deveco|hvigor|ohpm|hdc|arkts|arkui|\.hap\b|\.hsp\b|\.har\b|\.app\b|build-profile\.json5|oh-package\.json5|hilog|模拟器|真机|编译|打包|构建|签名|(?:鸿蒙|官方|开发|api|sdk)文档|查.{0,8}文档|组件|安装|脚手架|创建工程|新建工程|\b(?:build|compile|emulator|device|docs?|scaffold|install|hilog)\b)/iu;
+const HARMONY_DATA_DIAGNOSIS_RE = /(?:执行的数据|运行数据|历史数据|定位.*问题|排查.*问题|分析.*(?:日志|数据|轨迹|记录|问题)|hmcodex\.db|trajectory)/iu;
+
+export function isHarmonyOsDataOnlyDiagnosisPrompt(prompt) {
+  const text = String(prompt ?? '');
+  if (!text.trim()) return false;
+  return HARMONY_DATA_DIAGNOSIS_RE.test(text) && !HARMONY_CLI_INTENT_RE.test(text);
 }
 
 export function isHarmonyOsWorkspacePrompt(prompt, workspaceEntries = []) {

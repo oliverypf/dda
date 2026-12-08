@@ -290,7 +290,7 @@ struct Index {
   @State queued: string[] = [];
   @State lastUsage: ModelUsage | undefined = undefined;
   @State sessionMetrics: SessionMetrics = {
-    calls: 0, steps: 0, modelDurationMs: 0, toolDurationMs: 0, ttftMs: 0,
+    calls: 0, steps: 0, failures: 0, modelDurationMs: 0, toolDurationMs: 0, ttftMs: 0,
     inputTokens: 0, outputTokens: 0, cachedTokens: 0
   };
   @State activeStatsTab: string = ''; // '' | 'session' | 'tokens' | 'context'
@@ -482,6 +482,7 @@ struct Index {
     this.sessionMetrics = task.metrics ? {
       calls: task.metrics.calls,
       steps: task.metrics.steps,
+      failures: task.metrics.failures ?? 0,
       modelDurationMs: task.metrics.modelDurationMs,
       toolDurationMs: task.metrics.toolDurationMs,
       ttftMs: task.metrics.ttftMs,
@@ -493,7 +494,7 @@ struct Index {
       cacheReportedCalls: task.metrics.cacheReportedCalls,
       cacheEligibleInputTokens: task.metrics.cacheEligibleInputTokens,
       latestInputTokens: task.metrics.latestInputTokens
-    } : { calls: 0, steps: 0, modelDurationMs: 0, toolDurationMs: 0, ttftMs: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+    } : { calls: 0, steps: 0, failures: 0, modelDurationMs: 0, toolDurationMs: 0, ttftMs: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
     this.messages = task.messages.slice();
     this.collapsedToolGroups = [];
     this.activeThinkingId = '';
@@ -3240,7 +3241,8 @@ struct Index {
         Text('模型用时 ' + (this.sessionMetrics.modelDurationMs / 1000).toFixed(1) + 's · 工具用时 ' +
           (this.sessionMetrics.toolDurationMs / 1000).toFixed(1) + 's · 首 Token ' +
           (this.sessionAverageTtftMs() > 0 ? this.sessionAverageTtftMs() + ' ms' : '未知') + ' · 输出速度 ' +
-          this.sessionTpsText() + ' tok/s')
+          this.sessionTpsText() + ' tok/s' +
+          ((this.sessionMetrics.failures ?? 0) > 0 ? (' · 失败 ' + (this.sessionMetrics.failures ?? 0) + ' 次') : ''))
           .width('100%').padding(8).fontSize(11).fontColor($r('app.color.wb_secondary'))
           .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
       } else if (this.activeStatsTab === 'tokens') {
@@ -3733,6 +3735,7 @@ struct Index {
         this.routeFailureText = '路由决策失败：' + errMsg;
       }
       this.recordPhaseStat('execute', true, undefined);
+      this.recordSessionFailure();
       this.appendMessage({
         id: 'request-error-' + Date.now(),
         role: MessageRole.System,
@@ -3910,7 +3913,7 @@ struct Index {
     this.queued = [];
     this.lastUsage = undefined;
     this.sessionMetrics = {
-      calls: 0, steps: 0, modelDurationMs: 0, toolDurationMs: 0, ttftMs: 0,
+      calls: 0, steps: 0, failures: 0, modelDurationMs: 0, toolDurationMs: 0, ttftMs: 0,
       inputTokens: 0, outputTokens: 0, cachedTokens: 0
     };
     this.inputNotice = '';
@@ -3964,6 +3967,26 @@ struct Index {
       this.settingsNoticeError = true;
       this.statusText = this.settingsNotice;
     } finally { this.switching = false; }
+  }
+
+  private recordSessionFailure(): void {
+    const prev = this.sessionMetrics;
+    this.sessionMetrics = {
+      calls: prev.calls,
+      steps: prev.steps,
+      failures: (prev.failures ?? 0) + 1,
+      modelDurationMs: prev.modelDurationMs,
+      toolDurationMs: prev.toolDurationMs,
+      ttftMs: prev.ttftMs,
+      inputTokens: prev.inputTokens,
+      outputTokens: prev.outputTokens,
+      cachedTokens: prev.cachedTokens,
+      generationDurationMs: prev.generationDurationMs,
+      ttftSamples: prev.ttftSamples,
+      cacheReportedCalls: prev.cacheReportedCalls,
+      cacheEligibleInputTokens: prev.cacheEligibleInputTokens,
+      latestInputTokens: prev.latestInputTokens
+    };
   }
 
   private recordPhaseStat(phase: string, failed: boolean, usage?: ModelUsage): void {
@@ -4069,6 +4092,7 @@ struct Index {
         this.sessionMetrics = {
           calls: this.sessionMetrics.calls,
           steps: this.sessionMetrics.steps + 1,
+          failures: this.sessionMetrics.failures ?? 0,
           modelDurationMs: this.sessionMetrics.modelDurationMs,
           toolDurationMs: this.sessionMetrics.toolDurationMs,
           ttftMs: this.sessionMetrics.ttftMs,
@@ -4133,6 +4157,7 @@ struct Index {
             this.sessionMetrics = {
               calls: this.sessionMetrics.calls,
               steps: this.sessionMetrics.steps,
+              failures: this.sessionMetrics.failures ?? 0,
               modelDurationMs: this.sessionMetrics.modelDurationMs,
               toolDurationMs: this.sessionMetrics.toolDurationMs + toolElapsed,
               ttftMs: this.sessionMetrics.ttftMs,
@@ -4162,6 +4187,7 @@ struct Index {
           this.sessionMetrics = {
             calls: prev.calls + 1,
             steps: prev.steps,
+            failures: prev.failures ?? 0,
             modelDurationMs: prev.modelDurationMs + (u.latencyMs ?? 0),
             toolDurationMs: prev.toolDurationMs,
             ttftMs: u.ttftMs !== undefined ? prev.ttftMs + u.ttftMs : prev.ttftMs,
@@ -4194,6 +4220,7 @@ struct Index {
             this.sessionMetrics = {
               calls: prev.calls + 1,
               steps: prev.steps,
+              failures: prev.failures ?? 0,
               modelDurationMs: prev.modelDurationMs + totalMs,
               toolDurationMs: prev.toolDurationMs,
               ttftMs: this.firstTokenMs || prev.ttftMs,
@@ -4223,6 +4250,7 @@ struct Index {
         this.approvalConfirmPending = '';
         this.hasClarification = false;
         this.recordPhaseStat('execute', true, undefined);
+      this.recordSessionFailure();
         this.appendMessage({
           id: 'error-' + Date.now(),
           role: MessageRole.System,

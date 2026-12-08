@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
-import { copyFile } from 'node:fs/promises';
+import { copyFile, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 
 // All runtime stores use the same lock protocol.  A lock file is acquired with
 // O_EXCL, so independent Node processes cannot enter the replacement section
@@ -109,6 +108,38 @@ export const acquirePersistentLock = async (filePath, options = {}) => {
 };
 
 /**
+ * Remove orphaned temporary files left behind by a hard-killed persistJsonFile
+ * writer for the same target path.
+ */
+export const cleanupStaleTempFiles = async (filePath, staleMs = DEFAULTS.staleLockMs) => {
+  if (!filePath) return 0;
+  const dir = dirname(filePath);
+  const prefix = `${basename(filePath)}.`;
+  const cutoff = Date.now() - Math.max(0, staleMs);
+  let removed = 0;
+  try {
+    const names = await readdir(dir);
+    for (const name of names) {
+      if (!name.startsWith(prefix) || !name.endsWith('.tmp')) continue;
+      const fullPath = join(dir, name);
+      try {
+        const details = await stat(fullPath);
+        if (!details.isFile()) continue;
+        if (staleMs <= 0 || details.mtimeMs <= cutoff) {
+          await unlink(fullPath);
+          removed += 1;
+        }
+      } catch {
+        // Ignore racing deletions or permission glitches on sibling files.
+      }
+    }
+  } catch {
+    // Directory may not exist yet.
+  }
+  return removed;
+};
+
+/**
  * Persist a JSON value while coordinating independent runtime processes.
  * Writes are made to a unique temporary file and replaced under a lock.
  */
@@ -118,6 +149,7 @@ export const persistJsonFile = async (filePath, value, options = {}) => {
   const release = await acquire(filePath, settings);
   const temporaryPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
+    await cleanupStaleTempFiles(filePath, settings.staleLockMs);
     // Re-read while holding the lock.  This lets callers merge changes from
     // independent processes instead of silently replacing a newer snapshot.
     let valueToWrite = value;

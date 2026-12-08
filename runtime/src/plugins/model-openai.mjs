@@ -18,6 +18,23 @@ const DEFAULT_RESPONSES_MODEL = 'gpt-4.1-mini';
 const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
 
 const RETRYABLE_HTTP = new Set([408, 429, 500, 502, 503, 504]);
+const TRANSIENT_FETCH_CODES = new Set([
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET'
+]);
+const isRetryableFetchError = (error) => {
+  if (!error) return false;
+  if (error instanceof TypeError) return true;
+  if (error.name === 'TimeoutError') return true;
+  if (TRANSIENT_FETCH_CODES.has(error.code) || TRANSIENT_FETCH_CODES.has(error.cause?.code)) return true;
+  return false;
+};
 const PROVIDER_REJECTED_HTTP = new Set([401, 402, 403, 404]);
 
 const tagTransport = (error, phase, extra = {}) => {
@@ -74,7 +91,7 @@ const fetchModelStream = async (endpoint, init, { retries, retryDelayMs, transpo
       response = await fetch(endpoint, init);
     } catch (error) {
       if (init.signal?.aborted || error?.name === 'AbortError') throw error;
-      const canRetry = attempt < retries && error instanceof TypeError
+      const canRetry = attempt < retries && isRetryableFetchError(error)
         && (!transportBudget || transportBudget.remaining > 0);
       if (!canRetry) {
         throw tagTransport(new Error('MODEL_TRANSPORT'), 'CONNECT', {

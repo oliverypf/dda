@@ -82,7 +82,7 @@ function checkpoint(input: LocalRunState): LocalRunState {
     !Number.isSafeInteger(input.revision) || input.revision < 0 || !PHASES.includes(input.phase) ||
     !publicText(input.role, 160) || !publicText(input.plan, 32768) || !publicText(input.draft, 131072) ||
     !publicText(input.feedback, 32768) ||
-    !Number.isSafeInteger(input.round) || input.round < 0 || input.round > 128 ||
+    !Number.isSafeInteger(input.round) || input.round < 0 || input.round > 1024 ||
     !Array.isArray(input.receipts) || input.receipts.length > MAX_RECEIPTS) {
     throw new Error('任务断点无效，或公开记录超过保存上限');
   }

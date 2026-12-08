@@ -32,6 +32,7 @@ export interface PhaseEgressStat {
 export interface SessionMetrics {
   calls: number;
   steps: number;
+  failures?: number;
   modelDurationMs: number;
   toolDurationMs: number;
   ttftMs: number;

@@ -60,7 +60,7 @@ export function createTaskGitAudit({
       && lastPreActionGitObservation.observation
       && (now - lastPreActionGitObservation.capturedAtMs) <= PRE_ACTION_GIT_REUSE_TTL_MS;
     const canReuseReadOnlyRecent = !errorCode
-      && isReadOnlyAction
+      && (isReadOnlyAction || details?.capability === 'shell.execute')
       && checkpointKind === 'ACTION_REQUESTED'
       && lastFreshGitObservation?.observation
       && (now - lastFreshGitObservation.capturedAtMs) <= READONLY_GIT_REUSE_TTL_MS;

@@ -3,7 +3,7 @@ import { fileIo as fs, fileShare, fileUri, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { WorkspaceEntry } from '../models/CodexTypes';
-import { publishText, readBoundedFile, writeUtf8 } from './LocalFileIO';
+import { cleanupStalePendingFiles, publishText, readBoundedFile, writeUtf8 } from './LocalFileIO';
 
 const MAX_FILE_BYTES: number = 256 * 1024;
 const MAX_WALK_DEPTH: number = 16;
@@ -254,6 +254,7 @@ export class LocalWorkspace {
   async initialize(): Promise<void> {
     if (this.projectId !== 'default') { await ensureDirectory(this.context.filesDir + '/projects', true); }
     await ensureDirectory(this.sandboxRoot, true);
+    await cleanupStalePendingFiles(this.sandboxRoot);
     this.root = this.sandboxRoot;
     this.externalRootActive = false;
     if (this.sourcePath) {

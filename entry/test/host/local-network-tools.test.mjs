@@ -453,3 +453,41 @@ test('runSyncRepo handles >512KB recursive git tree, auto-detects default_branch
   assert.ok(seenUrls.includes('/repos/acme/bigrepo/git/trees/sha-entry-tree?recursive=1'));
   assert.ok(!seenUrls.includes('/repos/acme/bigrepo/git/trees/master?recursive=1'));
 });
+
+test('runSyncRepo persists git remote even when initial tree fetch fails', async (t) => {
+  let failNext = true;
+  const { server, port, baseUrl } = await startServer((req, res) => {
+    if (req.url === '/repos/acme/flaky/git/trees/main?recursive=1') {
+      if (failNext) {
+        failNext = false;
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end('temporary upstream failure');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ sha: 'sha-ok', tree: [] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+  t.after(() => server.close());
+
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-save-remote-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: tmpRoot }, 'p-502');
+  await workspace.initialize();
+  const allow = [{ host: '127.0.0.1', port, scheme: 'http' }];
+
+  const first = await runSyncRepo(workspace, allow, `${baseUrl}/acme/flaky.git`, 'main', 'status');
+  assert.equal(first.ok, false);
+
+  const saved = await workspace.readSavedGitRemote();
+  assert.equal(saved?.repoUrl, `${baseUrl}/acme/flaky.git`);
+  assert.equal(saved?.branch, 'main');
+
+  // Retry without passing repoUrl/branch reuses the saved remote immediately
+  const retry = await runSyncRepo(workspace, allow, '', '', 'status');
+  assert.equal(retry.ok, true, retry.message);
+  assert.equal(retry.branch, 'main');
+});

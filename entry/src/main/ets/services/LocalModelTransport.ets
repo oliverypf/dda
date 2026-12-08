@@ -611,6 +611,14 @@ export class LocalModelTransport implements CodexTransport {
           throw new Error('任务内容或模型配置与断点不符。请恢复原配置后继续。');
         }
         state = previous;
+        if (state.feedback.startsWith('本机检查尚未通过：')) {
+          const remainingChecks = this.unverified(state);
+          const refreshedFeedback = remainingChecks.length ? '本机检查尚未通过：' + remainingChecks.join('、') : '';
+          if (refreshedFeedback !== state.feedback) {
+            state.feedback = refreshedFeedback;
+            state = await journal.save(state);
+          }
+        }
         turn.id = state.runId;
       } else {
         state = await journal.start(turn.id, boundInput, endpoint.href, config.model, jevIdentity);
@@ -857,7 +865,8 @@ export class LocalModelTransport implements CodexTransport {
       Math.min(MAX_TOOL_ROUNDS, Math.max(1, config.taskBudget.maxToolRounds)) : DEFAULT_MAX_TOOL_ROUNDS;
     const maxTokens = config.taskBudget?.maxTokens && config.taskBudget.maxTokens > 0 ?
       config.taskBudget.maxTokens : 0;
-    while (ctx.state.round < maxRounds) {
+    let sessionRounds = 0;
+    while (sessionRounds < maxRounds) {
       this.ensureActive(turn);
       if (maxTokens > 0 && turn.usage && (turn.usage.inputTokens + turn.usage.outputTokens) >= maxTokens) {
         throw new Error('已达到任务 Token 用量上限（' + maxTokens + '），任务已停止。');
@@ -876,9 +885,10 @@ export class LocalModelTransport implements CodexTransport {
         }
       });
       this.ensureActive(turn);
+      sessionRounds++;
       ctx.state.round++;
       if (!answer.tool_calls?.length) {
-        if (turn.steeringQueue.length > 0 && ctx.state.round < maxRounds) {
+        if (turn.steeringQueue.length > 0 && sessionRounds < maxRounds) {
           messages.push(answer);
           this.drainSteeringMessages(turn, messages);
           ctx.state = await ctx.journal.save(ctx.state);

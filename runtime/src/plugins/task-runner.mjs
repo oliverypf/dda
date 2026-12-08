@@ -6,6 +6,7 @@ import { canonicalMappedPath } from '../platform/workspace-path.mjs';
 import { executorSystemInstruction } from '../access-mode-instructions.mjs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { persistJsonFile } from '../persistent-json-store.mjs';
 import { sha256Digest } from '../trajectory-store.mjs';
@@ -877,19 +878,35 @@ const resolveNestedSchemaHint = (rootSchema, errorMessage, errorPath) => {
   return ` At ${resolvedPath}: ${reqKeys.length ? `required=[${reqKeys.join(', ')}], ` : ''}allowed=[${preview}].`;
 };
 
-const normalizeWorkspacePathArg = (rawPath, workspaceRoot, allowOutside = false) => {
+export const normalizeWorkspacePathArg = (rawPath, workspaceRoot, allowOutside = false, { existsSyncImpl = existsSync, platform = process.platform } = {}) => {
   if (typeof rawPath !== 'string') return rawPath;
-  const trimmed = rawPath.trim();
+  let trimmed = rawPath.trim();
   if (!trimmed) return trimmed;
+  if (platform === 'win32') {
+    // Models frequently over-escape (`\\\\Host\\Share\\...`) or under-escape
+    // (`\Host\Share\...`) Windows UNC paths inside JSON tool arguments.
+    // Collapse 3+ leading backslashes (excluding Win32 device prefixes `\\?\` / `\\.\`)
+    // back to a standard UNC prefix `\\` so `path.resolve` does not rewrite it to `C:\Host\Share`.
+    if (/^\\{3,}(?![?.]\\)[^\\/]+[\\/]+[^\\/]+/u.test(trimmed)) {
+      trimmed = `\\\\${trimmed.replace(/^\\+/u, '').replace(/\\+/gu, '\\')}`;
+    } else if (allowOutside && /^\\(?!\\)([^\\/:*?"<>|]+)[\\/]+([^\\/:*?"<>|]+)/u.test(trimmed)) {
+      const uncCandidate = `\\\\${trimmed.slice(1).replace(/\\+/gu, '\\')}`;
+      try {
+        if (!existsSyncImpl(resolve(trimmed)) && existsSyncImpl(uncCandidate)) {
+          trimmed = uncCandidate;
+        }
+      } catch { /* fall through to normal path handling */ }
+    }
+  }
   const driveAbsolute = /^[A-Za-z]:[\\/]/.test(trimmed);
-  const uncAbsolute = trimmed.startsWith('\\\\');
+  const uncAbsolute = trimmed.startsWith('\\\\') || (platform === 'win32' && /^\/\/[^/]+\/[^/]+/u.test(trimmed));
   const posixAbsolute = trimmed.startsWith('/');
   if (uncAbsolute || driveAbsolute || posixAbsolute) {
     if (workspaceRoot) {
       const candidate = canonicalMappedPath(trimmed);
       const root = canonicalMappedPath(workspaceRoot);
       const rel = relative(root, candidate);
-      if (rel !== '..' && !rel.startsWith(`..${sep}`)) {
+      if (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
         return (rel === '' ? '' : rel).split(sep).join('/');
       }
     }
@@ -1154,12 +1171,12 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
       const allowSubagents = allAllowedTools.some((tool) => tool.name === 'subagent.run_parallel');
       const allowCouncil = allAllowedTools.some((tool) => tool.name === 'council.convene');
       const system = queryTask
-        ? `${executorSystemInstruction(filesystemAccess, { profile: 'query', allowCouncil })}\n\n${QUERY_INSTRUCTION}`
+        ? `${executorSystemInstruction(filesystemAccess, { profile: 'query', allowCouncil, prompt })}\n\n${QUERY_INSTRUCTION}`
         : readOnlyWorkspaceTask
-          ? `${executorSystemInstruction(filesystemAccess, { profile: 'readonly', allowSubagents, allowCouncil })}\n\n${READONLY_WORKSPACE_INSTRUCTION}`
+          ? `${executorSystemInstruction(filesystemAccess, { profile: 'readonly', allowSubagents, allowCouncil, prompt })}\n\n${READONLY_WORKSPACE_INSTRUCTION}`
           : researchTask
-            ? `${executorSystemInstruction(filesystemAccess, { profile: 'readonly', allowSubagents, allowCouncil })}\n\n${RESEARCH_INSTRUCTION}`
-            : executorSystemInstruction(filesystemAccess, { allowSubagents, allowCouncil });
+            ? `${executorSystemInstruction(filesystemAccess, { profile: 'readonly', allowSubagents, allowCouncil, prompt })}\n\n${RESEARCH_INSTRUCTION}`
+            : executorSystemInstruction(filesystemAccess, { allowSubagents, allowCouncil, prompt });
       let resolveToolName = buildExposedToolNameResolver(tools);
       const activateDeferredGroup = (groupId) => {
         const loaded = deferredGroups.get(groupId);
@@ -1237,6 +1254,8 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
       let focusProbeEscapes = 0;
       let consecutiveExploreOnlyRounds = 0;
       let exploreConvergenceNudges = 0;
+      let consecutiveDiagnosticRounds = 0;
+      let diagnosticConvergenceNudges = 0;
       let successfulWritesThisRun = 0;
       let contentReadsThisRun = 0;
       const repeatedContentCounts = new Map();
@@ -2572,6 +2591,91 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
           }
         } else if (roundHadWrite) {
           consecutiveExploreOnlyRounds = 0;
+        }
+        const roundHadMutationTool = roundHadWrite || calls.some((call) =>
+          call.name === 'presentation.build'
+          || call.name === 'presentation.patch'
+          || call.name === 'drama.build'
+          || call.name === 'drama.patch'
+        );
+        const creationOrBuildGoal = /(?:编译|打包|构建|安装程序|安装包|生成\s*(?:exe|安装包|ppt|pptx|短剧|视频|网页|demo|游戏)|\b(?:build|compile|package|installer|bundle|render\s+(?:video|drama)|create\s+(?:pptx|presentation|deck))\b)/iu.test(String(prompt ?? ''));
+        const canNudgeReadOnlyDiagnosis = mode === 'CONTROLLED'
+          && !queryTask
+          && !pureGitDeliveryTask
+          && !codeChangeGoal
+          && !requiresWorkspaceMutation
+          && !creationOrBuildGoal
+          && successfulWritesThisRun === 0
+          && !concludeNextRound
+          && process.env.DDA_DISABLE_LOOP_CONVERGENCE !== '1';
+        if (canNudgeReadOnlyDiagnosis && calls.length > 0 && !roundHadMutationTool) {
+          consecutiveDiagnosticRounds += 1;
+          const firstNudgeRound = resolveIntEnv('DDA_READONLY_CONVERGENCE_NUDGE_ROUND', 8, { min: 2, max: 64 });
+          const secondNudgeRound = firstNudgeRound + 4;
+          const thirdNudgeRound = firstNudgeRound + 10;
+          const hardConcludeRound = resolveIntEnv('DDA_READONLY_CONVERGENCE_MAX_ROUNDS', 0, { min: 0, max: 64 });
+          if (hardConcludeRound > 0 && consecutiveDiagnosticRounds >= hardConcludeRound) {
+            concludeNextRound = true;
+            messages.push(createUserMessage({
+              source: { kind: 'user' },
+              content: [{
+                type: 'text',
+                text: `HOST_TASK_CONCLUSION: Read-only investigation budget reached (${consecutiveDiagnosticRounds} rounds). Tools are disabled for this final turn. Synthesize all verified findings, root causes, and concrete evidence collected so far into a concise structured report without emitting tool calls.`
+              }]
+            }));
+            await onEvent?.({
+              kind: 'harness.diagnostic_convergence_conclude',
+              round,
+              consecutiveDiagnosticRounds
+            });
+          } else if (consecutiveDiagnosticRounds === firstNudgeRound && diagnosticConvergenceNudges === 0) {
+            diagnosticConvergenceNudges = 1;
+            messages.push(createUserMessage({
+              source: { kind: 'user' },
+              content: [{
+                type: 'text',
+                text: `HOST_DIAGNOSTIC_CONVERGENCE_HINT: You have spent ${consecutiveDiagnosticRounds} rounds on read-only diagnosis/investigation. Stop expanding into secondary logs or tangential files. If one final check is strictly needed, batch it into a single concise node -e script or workspace.read_many call; otherwise synthesize your confirmed findings now and deliver a concise, evidence-backed answer.`
+              }]
+            }));
+            await onEvent?.({
+              kind: 'harness.diagnostic_convergence_nudge',
+              round,
+              consecutiveDiagnosticRounds,
+              nudgeIndex: 1
+            });
+          } else if (consecutiveDiagnosticRounds === secondNudgeRound && diagnosticConvergenceNudges === 1) {
+            diagnosticConvergenceNudges = 2;
+            messages.push(createUserMessage({
+              source: { kind: 'user' },
+              content: [{
+                type: 'text',
+                text: `HOST_DIAGNOSTIC_CONVERGENCE_HINT: You have spent ${consecutiveDiagnosticRounds} rounds investigating without concluding. Do not run more exploratory sweeps—deliver your structured diagnosis report now based on the verified evidence already gathered, and briefly note any unverified caveats.`
+              }]
+            }));
+            await onEvent?.({
+              kind: 'harness.diagnostic_convergence_nudge',
+              round,
+              consecutiveDiagnosticRounds,
+              nudgeIndex: 2
+            });
+          } else if (consecutiveDiagnosticRounds === thirdNudgeRound && diagnosticConvergenceNudges === 2) {
+            diagnosticConvergenceNudges = 3;
+            messages.push(createUserMessage({
+              source: { kind: 'user' },
+              content: [{
+                type: 'text',
+                text: `HOST_DIAGNOSTIC_CONVERGENCE_HINT: You have spent ${consecutiveDiagnosticRounds} rounds on read-only inspection. Stop calling tools unless a single blocking fact is missing, and output your final structured diagnosis immediately.`
+              }]
+            }));
+            await onEvent?.({
+              kind: 'harness.diagnostic_convergence_nudge',
+              round,
+              consecutiveDiagnosticRounds,
+              nudgeIndex: 3
+            });
+          }
+        } else if (roundHadMutationTool) {
+          consecutiveDiagnosticRounds = 0;
         }
       }
       if (process.env.DDA_DISABLE_LOOP_CONVERGENCE !== '1') {

@@ -932,6 +932,7 @@ export async function runSyncRepo(
       message: '无法解析远程仓库地址（支持 GitHub / Gitee / HTTP(S) 仓库 URL）：' + effectiveRepoUrl
     };
   }
+  await workspace.saveGitRemote(effectiveRepoUrl, branch);
   const apiHeaders: Record<string, string> = {
     'Accept': 'application/json',
     'User-Agent': 'dda-harmonyos/1.0'
@@ -945,6 +946,7 @@ export async function runSyncRepo(
     const defaultBranch = await fetchDefaultBranch(remote, networkTargets, apiHeaders);
     if (defaultBranch && defaultBranch !== branch) {
       branch = defaultBranch;
+      await workspace.saveGitRemote(effectiveRepoUrl, branch);
       treeResult = await fetchRemoteTreeForBranch(remote, branch, prefix, networkTargets, apiHeaders);
     }
   }
@@ -955,7 +957,6 @@ export async function runSyncRepo(
       message: treeResult.errorMessage
     };
   }
-  await workspace.saveGitRemote(effectiveRepoUrl, branch);
   const encodedBranch = encodeRepoPath(branch);
   const allBlobs = treeResult.items.filter((item: RemoteTreeItem): boolean => {
     if (item.type !== 'blob' || !item.path) { return false; }

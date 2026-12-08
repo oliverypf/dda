@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, utimes, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { persistJsonFile } from '../src/persistent-json-store.mjs';
+import { cleanupStaleTempFiles, persistJsonFile } from '../src/persistent-json-store.mjs';
 
 const directoryFor = (prefix) => mkdtemp(join(tmpdir(), prefix));
 
@@ -85,4 +85,30 @@ test('retries cleanly without stealing a live lock when a prior lock vanishes be
   await releaseMiddle();
   await pendingSecond;
   assert.deepEqual(JSON.parse(await readFile(storagePath, 'utf8')), { schemaVersion: 'test', value: 2 });
+});
+
+test('reclaims orphaned stale temporary files while preserving fresh temp files', async () => {
+  const directory = await directoryFor('hmcodex-persistence-tmp-');
+  const storagePath = join(directory, 'state.json');
+  const staleTmp = `${storagePath}.999.deadbeef.tmp`;
+  const freshTmp = `${storagePath}.999.livecafe.tmp`;
+  await writeFile(staleTmp, '{"partial":true}', 'utf8');
+  await writeFile(freshTmp, '{"inflight":true}', 'utf8');
+  const old = new Date(Date.now() - 60_000);
+  await utimes(staleTmp, old, old);
+
+  const removed = await cleanupStaleTempFiles(storagePath, 1_000);
+  assert.equal(removed, 1);
+  const afterCleanup = await readdir(directory);
+  assert.ok(!afterCleanup.includes('state.json.999.deadbeef.tmp'));
+  assert.ok(afterCleanup.includes('state.json.999.livecafe.tmp'));
+
+  // persistJsonFile also sweeps stale tmp files automatically under the lock
+  const secondStale = `${storagePath}.888.orphan.tmp`;
+  await writeFile(secondStale, '{"partial":2}', 'utf8');
+  await utimes(secondStale, old, old);
+  await persistJsonFile(storagePath, { schemaVersion: 'test', ok: true }, { staleLockMs: 1_000 });
+  const afterPersist = await readdir(directory);
+  assert.ok(!afterPersist.includes('state.json.888.orphan.tmp'));
+  assert.deepEqual(JSON.parse(await readFile(storagePath, 'utf8')), { schemaVersion: 'test', ok: true });
 });

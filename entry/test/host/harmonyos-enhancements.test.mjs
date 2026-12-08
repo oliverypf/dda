@@ -474,3 +474,97 @@ test('read-only command failures (cat/grep/validation) do not trigger 本机检�
 
   await transport.disconnect();
 });
+
+test('cleanupStalePendingFiles removes old orphaned staging files without touching fresh or normal files', async (t) => {
+  const { cleanupStalePendingFiles } = loadArkTS('services/LocalFileIO');
+  const tmpDir = await fs.mkdtemp(join(tmpdir(), 'dda-pending-clean-'));
+  t.after(() => fs.rm(tmpDir, { recursive: true, force: true }));
+
+  const oldPending = join(tmpDir, '.pending-old-orphan');
+  const freshPending = join(tmpDir, '.pending-fresh-active');
+  const normalFile = join(tmpDir, 'workbench-v1.json');
+  await fs.writeFile(oldPending, 'stale', 'utf8');
+  await fs.writeFile(freshPending, 'active', 'utf8');
+  await fs.writeFile(normalFile, '{}', 'utf8');
+  const staleDate = new Date(Date.now() - 120_000);
+  await fs.utimes(oldPending, staleDate, staleDate);
+
+  const removed = await cleanupStalePendingFiles(tmpDir, 60_000);
+  assert.equal(removed, 1);
+  const remaining = await fs.readdir(tmpDir);
+  assert.ok(!remaining.includes('.pending-old-orphan'));
+  assert.ok(remaining.includes('.pending-fresh-active'));
+  assert.ok(remaining.includes('workbench-v1.json'));
+});
+
+test('LocalModelTransport resume self-heals stale read-only feedback and isolates per-resume round budget', async (t) => {
+  const { LocalRunJournal } = loadArkTS('services/LocalRunJournal');
+
+  const tmpDir = await fs.mkdtemp(join(tmpdir(), 'dda-resume-heal-'));
+  t.after(() => fs.rm(tmpDir, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: tmpDir }, 'p-501');
+  await workspace.initialize();
+
+  let seenMessages = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) { chunks.push(chunk); }
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    seenMessages = body.messages;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(sse([
+      { choices: [{ index: 0, delta: { content: '续跑已自愈并完成。' } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }
+    ]));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+  const endpoint = `http://127.0.0.1:${port}/v1/chat/completions`;
+
+  // Seed a legacy checkpoint with round=17 (> maxToolRounds=2) and stale read-only feedback
+  const threadId = 'thread-legacy-stuck';
+  const journal = new LocalRunJournal(workspace, threadId);
+  let state = await journal.start('run-legacy-1', '同步代码', endpoint, 'test-model', '');
+  state.phase = 'execute';
+  state.role = 'executor-only';
+  state.round = 17;
+  state.receipts = [{ id: 'r1', tool: 'command_cat', path: '/.git/config', status: 'failed', exitCode: 1 }];
+  state = await journal.save(state);
+  state.receipts = state.receipts.concat([
+    { id: 'r2', tool: 'command_grep', path: '/', status: 'failed', exitCode: 1 }
+  ]);
+  state.feedback = '本机检查尚未通过：command_cat /.git/config、command_grep /';
+  await journal.save(state);
+
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({
+    baseUrl: endpoint,
+    apiKey: '',
+    model: 'test-model',
+    protocol: 'chat-completions',
+    accessMode: 'FULL_ACCESS',
+    taskBudget: { maxToolRounds: 2 }
+  });
+  const events = [];
+  await transport.connect((event) => events.push(event));
+  transport.prepareTurn([], '');
+  await transport.resumeTurn(threadId, '同步代码');
+
+  // Must not inject stale read-only feedback into the prompt
+  assert.ok(!seenMessages.some((m) => String(m.content ?? '').includes('The verifier requested changes:')),
+    'Stale read-only feedback should be cleared on resume');
+  // Must succeed despite previous round=17 > maxToolRounds=2, and stream assistant delta cleanly
+  const assistantText = events
+    .filter((e) => e.kind === SessionEventKind.AssistantDelta)
+    .map((e) => e.text)
+    .join('');
+  assert.match(assistantText, /续跑已自愈并完成/u);
+
+  const saved = await journal.load();
+  assert.equal(saved.phase, 'done');
+  assert.equal(saved.feedback, '');
+  assert.equal(saved.round, 18);
+
+  await transport.disconnect();
+});

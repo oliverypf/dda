@@ -10,17 +10,23 @@ const EVIDENCE_DRIVEN_EXECUTOR_INSTRUCTION = [
   'Response readability and scannable Markdown: structure every reply so the user can grasp the answer in seconds. Start with a crisp 1-2 sentence direct conclusion or outcome before supporting details. For simple questions, keep the reply short without forcing boilerplate headings; for multi-part analyses, debugging, or implementation summaries, organize with clear `##`/`###` headings, concise bold-lead bullets (`- **要点**：精简事实`), and compact Markdown tables whenever comparing files, options, statuses, or metrics. Keep prose paragraphs short (2-4 lines) and avoid unbroken walls of text. Wrap file paths (`path/to/file.ts:42`), symbols, commands, flags, and error codes in inline backticks, or link workspace files concisely as `[basename](relative/path.ts)`; always specify a language tag on fenced code blocks (such as `ts`, `bash`, `json`, `diff`). Synthesize findings instead of narrating step-by-step tool traces or pasting raw logs/JSON. For engineering or code-change tasks, group details cleanly into what changed, verification commands and pass/fail results, and any remaining caveats or unverified items (skipping empty sections); use callout blockquotes (`> [!WARNING]`, `> [!NOTE]`, `> [!TIP]`) sparingly for critical blockers, caveats, or next steps.'
 ].join('\n\n');
 
-const TOOL_DISCOVERY_INSTRUCTION = [
+const DELIVERABLE_CONSISTENCY_CLAUSE = 'Before finalizing any structured deliverable (presentation deck, short drama, or technical report), verify internal numeric and factual consistency across every slide/scene: KPI subtotals must sum to their headline total, on-screen prop cards/tables must match spoken dialogue and prose, and plain-text titles/labels must not contain raw `**` markdown markers.';
+const BSK_BROWSER_CLAUSE = 'When using the `bsk` browser CLI (`bsk` / `bsk.exe`) to inspect or interact with web pages, invoke `bsk` directly via `shell.execute` (`open`, `snapshot`, `observe`, `read`, `extract`, `click`, `fill`, `plan`) reusing its persistent background daemon instead of writing temporary Node wrapper scripts (`bsk-open-url.mjs`), per-step JSON command files, or dumping raw `get-html` files into the repository root; write any temporary screenshots or downloads to the OS temp directory unless the user asked for a workspace artifact.';
+const DEVECO_CLI_CLAUSE = 'For HarmonyOS / OpenHarmony app tasks (scaffolding, building `.hap`/`.hsp`/`.har`/`.app`, offline HarmonyOS docs lookup via `docs search`/`docs read`, device/emulator control, running, or fetching hilog/crash logs), prefer `devecocli` directly via `shell.execute` with separate argv over raw `hvigorw`/`ohpm`/`hdc` commands or temporary shell wrapper scripts.';
+
+const TOOL_DISCOVERY_BASE_CLAUSES = [
   'For workspace inspection, use workspace.git_log (recent commits, touched files, dirty worktree) and workspace.repo_overview (directory map, file totals, extensions, key entrypoints, and batch lineCountPaths) in parallel once at the start—do not re-call workspace.repo_overview on subdirectories already covered unless you need a focused lineCountPaths batch. Then batch 4–8 related files per turn with workspace.read_many (alongside parallel workspace.grep / workspace.find calls) instead of serializing 1–2 single-file workspace.read calls across 15+ turns; or list the relevant parent directory first and use the exact relative path and casing returned by that listing.',
-  'Before finalizing any structured deliverable (presentation deck, short drama, or technical report), verify internal numeric and factual consistency across every slide/scene: KPI subtotals must sum to their headline total, on-screen prop cards/tables must match spoken dialogue and prose, and plain-text titles/labels must not contain raw `**` markdown markers.',
+  DELIVERABLE_CONSISTENCY_CLAUSE,
   'When Recent thread conversation or Recent directories inspected in this thread is provided, use it to resolve follow-up references (such as a bare filename, "this file", or a previously listed directory) by combining the filename with the relevant directory path from the prior turn (for example `<recent-directory>/<filename>`) before calling workspace.read/workspace.list/workspace.find; never assume a bare filename lives at the workspace root or report it missing without checking the recently inspected directory or searching with workspace.find.',
   'contentsOmitted:true means the directory exists and its children were not expanded. List, find, grep, or read that exact path before treating it as missing.',
   'For large files, search with workspace.grep first, then use workspace.read with startLine/endLine (1-based line numbers) or a unique literal with workspace.read findText / workspace.focus. offsetChars counts characters, not bytes.',
   'When a locator is missing or ambiguous, switch to workspace.grep or workspace.read with startLine/endLine, or use a longer unique literal, then follow the returned errorCode and nextAction. Do not stop and ask the user to search or read a workspace file when workspace.grep or workspace.read can inspect it directly. After the same tool, error, and path combination fails twice, change the path or method.',
-  'When using the `bsk` browser CLI (`bsk` / `bsk.exe`) to inspect or interact with web pages, invoke `bsk` directly via `shell.execute` (`open`, `snapshot`, `observe`, `read`, `extract`, `click`, `fill`, `plan`) reusing its persistent background daemon instead of writing temporary Node wrapper scripts (`bsk-open-url.mjs`), per-step JSON command files, or dumping raw `get-html` files into the repository root; write any temporary screenshots or downloads to the OS temp directory unless the user asked for a workspace artifact.',
-  'For HarmonyOS / OpenHarmony app tasks (scaffolding, building `.hap`/`.hsp`/`.har`/`.app`, offline HarmonyOS docs lookup via `docs search`/`docs read`, device/emulator control, running, or fetching hilog/crash logs), prefer `devecocli` directly via `shell.execute` with separate argv over raw `hvigorw`/`ohpm`/`hdc` commands or temporary shell wrapper scripts.',
+  BSK_BROWSER_CLAUSE,
+  DEVECO_CLI_CLAUSE,
   'For design reviews, architecture audits, codebase introductions, status reports, or technical decks about the active repository/codebase, treat live source code and recent Git commits as authoritative for current implementation status—never repeat status or architecture claims from README, status docs, or legacy scripts without verifying them against actual entrypoints, module directories, exports, registries, and platform implementations. Read at least one implementation source file before concluding, and explicitly distinguish design targets, verified current code, and any doc-vs-code drift (skip this codebase audit when the user asked a general industry/domain question unrelated to the open repository).'
-].join(' ');
+];
+
+const TOOL_DISCOVERY_INSTRUCTION = TOOL_DISCOVERY_BASE_CLAUSES.join(' ');
 
 export const PROACTIVE_SUBAGENT_INSTRUCTION = [
   'Benefit-driven parallel subagent delegation (first evaluate whether parallelism brings a clear net speedup or context-isolation benefit over setup, cache-miss, and merge overhead; if there is no clear benefit, do NOT parallelize and execute directly in the main loop):',
@@ -37,16 +43,47 @@ export const EXPERT_COUNCIL_INSTRUCTION = [
   'Do NOT convene a council for simple factual lookups, routine single-file edits, builds, or unambiguous tasks. Council outputs are read-only advisory evidence: surface consensus, minority objections, and verification probes transparently, and never treat consensus as permission or proof.'
 ].join(' ');
 
-const DIAGNOSTIC_INVESTIGATION_INSTRUCTION = [
+const UI_SCROLL_STATE_CLAUSE = 'For sticky-flag, scroll, focus, or event-driven state bugs, audit the full state machine and no-op boundaries: grep every write site of the state variable (including wheel, keydown, pointerdown, scroll, timers, and observers); check capture-phase filter order so outer state is not mutated before nested-container checks; check two-phase state-recovery deadlocks where event A clears state expecting event B to restore it even when event B may not fire at no-op boundaries (already at top/bottom, no overflow, or consumed by a nested scroller); and check layout/resize sources such as ResizeObserver, sticky headers, or dynamic inputs.';
+const UI_STYLE_COMPARE_CLAUSE = 'For UI styling, typography, or layout inconsistency bugs comparing two similar elements or variants, extract both full DOM/template structures and build a slot-by-slot comparison table across every paired slot (e.g. title, meta/subtitle, icon/mark, badge, container padding/gap) rather than comparing only the single most obvious node: start from the direct matching CSS rules and inheritance chain (including root/element defaults) before expanding to global !important, media-query, or runtime-injection sweeps only when direct rules do not explain the symptom or an override is suspected; whenever a selector groups two counterparts together (such as `A, B { ... }`), also compare their individual declarations instead of dismissing a sibling slot as irrelevant; and when test execution or a browser/DOM harness is authorized, verify rendered `getComputedStyle` properties (`fontSize`, `fontWeight`, `lineHeight`, `color`, spacing) across all paired slots.';
+const BROAD_TEST_SUITE_CLAUSE = 'When a broad test suite reports many failures, cluster them by file and error code and test failures touching recent commits or uncommitted edits before attributing them to pre-existing baseline debt; for slow suites (>30s), capture raw stdout/stderr once to a temporary file or inspect the saved process log rather than re-running the full suite repeatedly just to re-slice counts.';
+
+const DIAGNOSTIC_BASE_CLAUSES = [
   'When diagnosing a UI or runtime bug, align versions before concluding: check whether the active workspace has uncommitted edits (e.g. git status / git diff when available) and inspect the exact files in the active workspace so findings match the code actually running.',
-  'For sticky-flag, scroll, focus, or event-driven state bugs, audit the full state machine and no-op boundaries: grep every write site of the state variable (including wheel, keydown, pointerdown, scroll, timers, and observers); check capture-phase filter order so outer state is not mutated before nested-container checks; check two-phase state-recovery deadlocks where event A clears state expecting event B to restore it even when event B may not fire at no-op boundaries (already at top/bottom, no overflow, or consumed by a nested scroller); and check layout/resize sources such as ResizeObserver, sticky headers, or dynamic inputs.',
-  'For UI styling, typography, or layout inconsistency bugs comparing two similar elements or variants, extract both full DOM/template structures and build a slot-by-slot comparison table across every paired slot (e.g. title, meta/subtitle, icon/mark, badge, container padding/gap) rather than comparing only the single most obvious node: start from the direct matching CSS rules and inheritance chain (including root/element defaults) before expanding to global !important, media-query, or runtime-injection sweeps only when direct rules do not explain the symptom or an override is suspected; whenever a selector groups two counterparts together (such as `A, B { ... }`), also compare their individual declarations instead of dismissing a sibling slot as irrelevant; and when test execution or a browser/DOM harness is authorized, verify rendered `getComputedStyle` properties (`fontSize`, `fontWeight`, `lineHeight`, `color`, spacing) across all paired slots.',
+  UI_SCROLL_STATE_CLAUSE,
+  UI_STYLE_COMPARE_CLAUSE,
   'When test execution is authorized, prefer running an existing UI/unit test or minimal reproduction probe and inspecting any runtime diagnostic trace over stopping at read-only static speculation.',
   'For bug-fix or implementation tasks in large repositories, converge promptly: batch initial search/reads in 2–4 parallel turns (preferring workspace.repo_overview, workspace.read_many, and workspace.focus), reproduce or confirm the primary root cause, and apply a minimal targeted file.patch plus a focused test run early rather than spending 10+ consecutive turns on exhaustive read-only sweeps.',
   'When diagnosing a previous or concurrent dda task/run from local history, run `node runtime/src/history-cli.mjs diagnose` with `--thread-id`, `--run-id`, or `--title` first instead of issuing multi-turn ad-hoc SQLite queries: inspect every run in the thread lineage (including `sourceRunId` predecessors), check `isLive`/`warnings` before stating final failure counts (re-check if the target run is still `EXECUTING`), and read any `processLogPath` or `responsePreview` already captured.',
   'Treat screenshots as point-in-time snapshots only, never as proof of final state (for example, a visible cancel button means the run was still active when captured, not that the user cancelled it); always verify cancellations, command failures, and exit codes against the trajectory event stream, and check before answering that your table and caveats do not contradict each other on the same command.',
-  'When a broad test suite reports many failures, cluster them by file and error code and test failures touching recent commits or uncommitted edits before attributing them to pre-existing baseline debt; for slow suites (>30s), capture raw stdout/stderr once to a temporary file or inspect the saved process log rather than re-running the full suite repeatedly just to re-slice counts.'
-].join(' ');
+  BROAD_TEST_SUITE_CLAUSE
+];
+
+const DIAGNOSTIC_INVESTIGATION_INSTRUCTION = DIAGNOSTIC_BASE_CLAUSES.join(' ');
+
+const PROMPT_DELIVERABLE_RE = /(?:ppt|pptx|slide|deck|drama|短剧|视频|汇报|演示|方案|报告|文档|演讲|\breport\b|\bpresentation\b)/iu;
+const PROMPT_BROWSER_RE = /(?:bsk|browser|playwright|chromium|https?:\/\/|网页|浏览器|网站|页面|抓取|抓包|爬虫|打开.*网)/iu;
+const PROMPT_DEVECO_RE = /(?:devecocli|deveco|harmonyos|openharmony|hvigor|ohpm|hdc|arkts|arkui|\.hap\b|模拟器|真机|鸿蒙.*(?:编译|打包|构建|文档|组件|工程|运行|设备|模拟器))/iu;
+const PROMPT_UI_STYLE_RE = /(?:ui|css|dom|html|scroll|focus|layout|style|font|sticky|resize|样式|排版|布局|滚动|焦点|字体|按钮|弹窗|界面|页面|组件|对齐|宽度|高度|颜色)/iu;
+const PROMPT_TEST_SUITE_RE = /(?:test|vitest|pytest|jest|cargo\s+test|npm\s+test|单测|测试|用例|回归)/iu;
+
+const buildScopedToolDiscovery = (prompt) => {
+  if (!prompt) return TOOL_DISCOVERY_INSTRUCTION;
+  return TOOL_DISCOVERY_BASE_CLAUSES.filter((clause) => {
+    if (clause === DELIVERABLE_CONSISTENCY_CLAUSE) return PROMPT_DELIVERABLE_RE.test(prompt);
+    if (clause === BSK_BROWSER_CLAUSE) return PROMPT_BROWSER_RE.test(prompt);
+    if (clause === DEVECO_CLI_CLAUSE) return PROMPT_DEVECO_RE.test(prompt);
+    return true;
+  }).join(' ');
+};
+
+const buildScopedDiagnosticInstruction = (prompt) => {
+  if (!prompt) return DIAGNOSTIC_INVESTIGATION_INSTRUCTION;
+  return DIAGNOSTIC_BASE_CLAUSES.filter((clause) => {
+    if (clause === UI_SCROLL_STATE_CLAUSE || clause === UI_STYLE_COMPARE_CLAUSE) return PROMPT_UI_STYLE_RE.test(prompt);
+    if (clause === BROAD_TEST_SUITE_CLAUSE) return PROMPT_TEST_SUITE_RE.test(prompt);
+    return true;
+  }).join(' ');
+};
 
 const WORKSPACE_ACCESS_INSTRUCTION = 'Use workspace-relative paths for workspace tools. Relative paths resolve from the current workspace. Stay inside the authorized workspace, including for secrets.';
 
@@ -61,13 +98,19 @@ export const QUERY_FULL_ACCESS_SYSTEM_INSTRUCTION = `${EVIDENCE_DRIVEN_EXECUTOR_
 export const READONLY_WORKSPACE_SYSTEM_INSTRUCTION = `${EVIDENCE_DRIVEN_EXECUTOR_INSTRUCTION}\n\n${TOOL_DISCOVERY_INSTRUCTION}\n\n${WORKSPACE_ACCESS_INSTRUCTION}`;
 export const READONLY_FULL_ACCESS_SYSTEM_INSTRUCTION = `${EVIDENCE_DRIVEN_EXECUTOR_INSTRUCTION}\n\n${TOOL_DISCOVERY_INSTRUCTION}\n\n${FULL_ACCESS_CLAUSE}`;
 
-export const executorSystemInstruction = (filesystemAccess, { profile = 'full', allowSubagents = false, allowCouncil = false } = {}) => {
+export const executorSystemInstruction = (filesystemAccess, { profile = 'full', allowSubagents = false, allowCouncil = false, prompt = '' } = {}) => {
   const fullAccess = filesystemAccess === 'USER_FILESYSTEM';
+  const accessClause = fullAccess ? FULL_ACCESS_CLAUSE : WORKSPACE_ACCESS_INSTRUCTION;
+  const trimmedPrompt = typeof prompt === 'string' ? prompt.trim() : '';
   const base = profile === 'query'
     ? (fullAccess ? QUERY_FULL_ACCESS_SYSTEM_INSTRUCTION : QUERY_WORKSPACE_SYSTEM_INSTRUCTION)
     : profile === 'readonly'
-      ? (fullAccess ? READONLY_FULL_ACCESS_SYSTEM_INSTRUCTION : READONLY_WORKSPACE_SYSTEM_INSTRUCTION)
-      : (fullAccess ? FULL_ACCESS_SYSTEM_INSTRUCTION : WORKSPACE_SYSTEM_INSTRUCTION);
+      ? (trimmedPrompt
+        ? `${EVIDENCE_DRIVEN_EXECUTOR_INSTRUCTION}\n\n${buildScopedToolDiscovery(trimmedPrompt)}\n\n${accessClause}`
+        : (fullAccess ? READONLY_FULL_ACCESS_SYSTEM_INSTRUCTION : READONLY_WORKSPACE_SYSTEM_INSTRUCTION))
+      : (trimmedPrompt
+        ? `${EVIDENCE_DRIVEN_EXECUTOR_INSTRUCTION}\n\n${buildScopedToolDiscovery(trimmedPrompt)}\n\n${buildScopedDiagnosticInstruction(trimmedPrompt)}\n\n${accessClause}`
+        : (fullAccess ? FULL_ACCESS_SYSTEM_INSTRUCTION : WORKSPACE_SYSTEM_INSTRUCTION));
   const parts = [base];
   if (allowSubagents && profile !== 'query') {
     parts.push(PROACTIVE_SUBAGENT_INSTRUCTION);

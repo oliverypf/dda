@@ -40,7 +40,7 @@ import { createSubagentCoordinator, registerSubagentTools, selectSubagentModelEn
 import { councilPlugin, createExpertCouncilCoordinator, registerCouncilTools } from '../expert-council.mjs';
 import { requestsRepair } from '../task-safety-precheck.mjs';
 import { isGitCommitOrPushRequest } from '../git-commit-scope.mjs';
-import { classifyReadOnlyShellCommand } from '../decision/workspace-context.mjs';
+import { isReadOnlyGitAuditShellCommand } from '../decision/workspace-context.mjs';
 import {
   acceptedChoice,
   choiceRequest,
@@ -556,7 +556,7 @@ export async function wireTaskWorkspaceAndPlugins({
         if (!context?.leaseRecordId) return;
         const ok = event.result?.ok === true;
         const readOnlyAction = event.capability === CAPABILITIES.NETWORK
-          || (event.capability === 'shell.execute' && Boolean(classifyReadOnlyShellCommand(event.request)));
+          || (event.capability === 'shell.execute' && isReadOnlyGitAuditShellCommand(event.request));
         const executedAudit = await appendGitAuditCheckpoint(ok ? 'ACTION_EXECUTED' : 'ACTION_FAILED', {
           operationId: context.intent.operationId,
           intentId: context.intent.recordId,

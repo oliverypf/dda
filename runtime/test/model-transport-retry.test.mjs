@@ -117,3 +117,23 @@ test('windows model requests prefer IPv4 and do not use happy eyeballs', {
     net.setDefaultAutoSelectFamily(previousAuto);
   }
 });
+
+test('retries transient TimeoutError fetch failures before succeeding', async t => {
+  const provider = await setup(t, (_req, res) => { success(res); });
+  const realFetch = globalThis.fetch;
+  let attempts = 0;
+  globalThis.fetch = async (...args) => {
+    attempts += 1;
+    if (attempts === 1) {
+      const err = new Error('The operation timed out');
+      err.name = 'TimeoutError';
+      throw err;
+    }
+    return realFetch(...args);
+  };
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  const chunks = await collect(provider);
+  assert.equal(attempts, 2);
+  assert.deepEqual(chunks, [{ type: 'text-delta', text: 'done' }, { type: 'finish', reason: { kind: 'stop' } }]);
+});

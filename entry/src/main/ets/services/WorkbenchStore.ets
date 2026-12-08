@@ -13,7 +13,7 @@ import {
   TaskBudget
 } from '@dda/workbench-shared';
 import { ChatMessage, ImageAttachment, MessageRole, ModelUsage } from '../models/CodexTypes';
-import { publishText } from './LocalFileIO';
+import { cleanupStalePendingFiles, publishText } from './LocalFileIO';
 import { validAttachments } from './LocalImages';
 import { LocalSkill, validLocalSkill } from './LocalSkills';
 
@@ -238,6 +238,7 @@ export class WorkbenchStore {
 
   async load(): Promise<WorkbenchState | null> {
     await WorkbenchStore.writes;
+    await cleanupStalePendingFiles(this.directory);
     try {
       return decodeWorkbenchState(await fs.readText(this.filename));
     } catch (err) {

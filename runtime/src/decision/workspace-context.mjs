@@ -250,6 +250,31 @@ export const classifyReadOnlyDevecoCliCommand = ({ command, args, cwd = '', env 
 export const classifyReadOnlyShellCommand = (request = {}) =>
   classifyReadOnlyGitCommand(request) ?? classifyReadOnlyDevecoCliCommand(request);
 
+const NODE_WRITE_OR_EXEC_HINT_RE = /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|unlink|unlinkSync|rm|rmSync|rmdir|rmdirSync|rename|renameSync|mkdir|mkdirSync|mkdtemp|mkdtempSync|copyFile|copyFileSync|cp|cpSync|truncate|truncateSync|chmod|chmodSync|chown|chownSync|link|linkSync|symlink|symlinkSync|openSync|child_process|execSync|execFileSync|spawnSync|spawn|fork|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE|CREATE\s+TABLE|REPLACE\s+INTO|VACUUM|PRAGMA\s+\w+\s*=)\b/iu;
+
+/**
+ * Conservative read-only hint strictly for Git audit snapshot cache reuse
+ * (NEVER for bypassing approval or safety policy). Recognizes built-in
+ * read-only commands plus inline `node -e` / `node -p` inspection scripts
+ * that contain no filesystem-mutation, subprocess, or SQL-write calls.
+ */
+export const isReadOnlyGitAuditShellCommand = (request = {}) => {
+  if (classifyReadOnlyShellCommand(request)) return true;
+  const command = typeof request?.command === 'string' ? request.command.trim().toLowerCase() : '';
+  const args = Array.isArray(request?.args) ? request.args : [];
+  if (command === 'node' || command === 'node.exe') {
+    if (args.length === 1 && (args[0] === '-v' || args[0] === '--version')) return true;
+    const evalIdx = args.findIndex((arg) => arg === '-e' || arg === '--eval' || arg === '-p' || arg === '--print');
+    if (evalIdx >= 0 && typeof args[evalIdx + 1] === 'string') {
+      const script = args[evalIdx + 1];
+      if (script.length <= 16384 && !NODE_WRITE_OR_EXEC_HINT_RE.test(script)) {
+        return true;
+      }
+    }
+  }
+  return false;
+};
+
 export const readOnlyCommandDecisionEvidence = async ({ workspace, inspection }) => {
   if (!inspection) return undefined;
   const cwdCheck = await workspace.checkPathScope(inspection.cwd);

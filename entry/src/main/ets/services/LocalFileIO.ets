@@ -71,3 +71,30 @@ export async function publishBytes(stagingDir: string, destination: string, byte
     }
   }
 }
+
+export async function cleanupStalePendingFiles(directory: string, maxAgeMs: number = 60000): Promise<number> {
+  let removed = 0;
+  try {
+    const names = await fs.listFile(directory);
+    const cutoff = Date.now() - Math.max(0, maxAgeMs);
+    for (const name of names) {
+      if (!name.startsWith('.pending-')) { continue; }
+      const fullPath = directory + '/' + name;
+      try {
+        const stat = await fs.lstat(fullPath);
+        if (!stat.isFile() || stat.isSymbolicLink()) { continue; }
+        const rawMtime: number = Number(stat.mtime);
+        const mtimeMs: number = Number.isFinite(rawMtime) ? (rawMtime > 1e12 ? rawMtime : rawMtime * 1000) : 0;
+        if (maxAgeMs <= 0 || (mtimeMs > 0 && mtimeMs <= cutoff)) {
+          await fs.unlink(fullPath);
+          removed++;
+        }
+      } catch (_) {
+        // Best-effort cleanup of orphaned staging files.
+      }
+    }
+  } catch (_) {
+    // Directory may not exist yet.
+  }
+  return removed;
+}

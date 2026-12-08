@@ -381,6 +381,7 @@ export struct SettingsDialogView {
           sessionHeader: this.editSessionHeader,
           modelContextLimits: nextLimits
         });
+        await this.onSaveExecBridge(this.editExecBridgeUrl, this.editExecBridgeToken);
         this.editApiKey = '';
         this.setFeedback('配置已保存，下一次任务会使用新配置。', false);
       } else if (section === 'jev') {
@@ -700,8 +701,15 @@ export struct SettingsDialogView {
             label: '保存命令桥',
             primary: true,
             isEnabled: !this.isBusy && !this.switching && !this.testingBridge,
-            action: () => {
-              this.onSaveExecBridge(this.editExecBridgeUrl, this.editExecBridgeToken);
+            action: async () => {
+              this.localNotice = '';
+              this.localError = false;
+              try {
+                await this.onSaveExecBridge(this.editExecBridgeUrl, this.editExecBridgeToken);
+                this.setFeedback(this.editExecBridgeUrl.trim() ? '已保存本机命令桥配置。' : '已关闭本机命令桥。', false);
+              } catch (err) {
+                this.setFeedback((err as Error).message || '保存本机命令桥失败', true);
+              }
             }
           });
           Row().width(8);
@@ -729,10 +737,15 @@ export struct SettingsDialogView {
             SettingsSmallButton({
               label: '清空关闭',
               isEnabled: !this.isBusy && !this.switching && !this.testingBridge,
-              action: () => {
+              action: async () => {
                 this.editExecBridgeUrl = '';
                 this.editExecBridgeToken = '';
-                this.onSaveExecBridge('', '');
+                try {
+                  await this.onSaveExecBridge('', '');
+                  this.setFeedback('已清空并关闭本机命令桥。', false);
+                } catch (err) {
+                  this.setFeedback((err as Error).message || '关闭失败', true);
+                }
               }
             });
           }

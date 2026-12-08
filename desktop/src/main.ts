@@ -6813,7 +6813,11 @@ const runtimeFailureText = (event: RuntimeEvent, diagnostic = false): string => 
     : [];
   const tool = typeof payload.toolName === 'string' ? `工具：${payload.toolName}` : typeof payload.name === 'string' ? `工具：${payload.name}` : '';
   const approvalHint = approvalFailureHint(payload);
-  const codeLabel = code === 'HARNESS_EVENT_TOO_LARGE' || code === 'MODEL_TRANSPORT' ? reasonDisplayLabel(code) : '';
+  const codeLabel = code === 'MODEL_TRANSPORT' && payload.httpStatus === 429
+    ? (payload.retryAfterLong === true
+      ? '模型服务触发限流（HTTP 429），服务端要求较长冷却时间，请稍后重试或切换其他模型。'
+      : '模型服务触发限流（HTTP 429），自动退避重试后仍未恢复，请稍后重试或切换其他模型。')
+    : (code === 'HARNESS_EVENT_TOO_LARGE' || code === 'MODEL_TRANSPORT' ? reasonDisplayLabel(code) : '');
   const parts = [approvalHint, phase && `阶段：${phase}`, tool, codeLabel, code && `错误码：${code}`, displayReason, displaySummary, ...details, ...failedChecks].filter(Boolean);
   if (parts.length) return parts.join(' · ');
   return details.length ? details.join(' · ') : '任务运行失败：运行时未提供具体原因，请检查对应工具结果和计划步骤。';

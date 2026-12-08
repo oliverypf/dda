@@ -64,9 +64,12 @@ interface BridgeHttpResult {
 }
 
 export function validateExecBridgeUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim().replace(/\/+$/, '');
+  let trimmed = rawUrl.trim().replace(/\/+$/, '');
   if (!trimmed) {
     return '';
+  }
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(trimmed)) {
+    trimmed = 'http://' + trimmed;
   }
   if (trimmed.length > 512) {
     throw new Error('本机命令桥地址过长');

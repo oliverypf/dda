@@ -226,6 +226,8 @@ export const trajectoryErrorPayload = (error) => {
     ...(error?.transportCause ? { transportCause: String(error.transportCause).slice(0, 160) } : {}),
     ...(error?.transportAttempts !== undefined ? { transportAttempts: error.transportAttempts } : {}),
     ...(error?.httpStatus !== undefined ? { httpStatus: error.httpStatus } : {}),
+    ...(error?.retryAfterLong ? { retryAfterLong: true } : {}),
+    ...(error?.retryAfterMs ? { retryAfterMs: error.retryAfterMs } : {}),
     ...(error?.toolCallEmitted !== undefined ? { toolCallEmitted: error.toolCallEmitted } : {})
   };
 };

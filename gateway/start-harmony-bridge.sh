@@ -89,6 +89,7 @@ if [ "$DAEMON" = "1" ]; then
   sleep 1
   if pid="$(is_running)"; then
     echo "Started dda Local Exec Bridge in background (pid=$pid, log=$LOG_FILE)."
+    "$NODE_BIN" -e "try{const d=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));console.log('  URL   : ' + (d.url||''));console.log('  Token : ' + (d.token||''));}catch{}" "$STATE_FILE" 2>/dev/null || true
     echo "HarmonyOS dda will auto-discover it via $STATE_FILE."
     exit 0
   else

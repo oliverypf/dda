@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { acquireModelSlot, isLoopbackHost } from '../src/model-concurrency-gate.mjs';
+import { acquireModelSlot, isLoopbackHost, noteModelRateLimit } from '../src/model-concurrency-gate.mjs';
 
 test('enforces maxConcurrency across concurrent acquisitions', async t => {
   const slotDir = await mkdtemp(join(tmpdir(), 'dda-model-gate-'));
@@ -96,4 +96,19 @@ test('bypasses loopback hosts unless forceLoopback is enabled', async t => {
     acquireModelSlot('http://localhost:4321/responses', { maxConcurrency: 1 })
   ]);
   for (const release of releases) await release();
+});
+
+test('noteModelRateLimit pauses subsequent acquisitions for the same host', async t => {
+  const slotDir = await mkdtemp(join(tmpdir(), 'dda-model-cooldown-'));
+  t.after(() => rm(slotDir, { recursive: true, force: true }));
+
+  const endpoint = 'https://api.example.com/v1/chat/completions';
+  await noteModelRateLimit(endpoint, 80, { slotDir });
+
+  const startedAt = Date.now();
+  const release = await acquireModelSlot(endpoint, { slotDir, maxConcurrency: 2, pollMinMs: 10, pollMaxMs: 20 });
+  const elapsedMs = Date.now() - startedAt;
+  await release();
+
+  assert.ok(elapsedMs >= 50, `expected cooldown wait >= 50ms, got ${elapsedMs}ms`);
 });

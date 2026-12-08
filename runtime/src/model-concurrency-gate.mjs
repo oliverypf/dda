@@ -98,6 +98,56 @@ const tryReclaimStaleSlot = async (slotPath, staleMs) => {
 const noopRelease = async () => {};
 
 const DEFAULT_MODEL_MAX_CONCURRENCY = 4;
+const MAX_RATE_LIMIT_COOLDOWN_MS = 60_000;
+
+const readCooldownRemainingMs = async (slotDir) => {
+  try {
+    const raw = await readFile(join(slotDir, 'cooldown.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    const until = Number(parsed?.cooldownUntilMs);
+    if (!Number.isFinite(until)) return 0;
+    return Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(0, until - Date.now()));
+  } catch {
+    return 0;
+  }
+};
+
+/**
+ * Record a short cross-process cooldown for an endpoint host after an HTTP 429
+ * so concurrent tasks pause instead of piling onto a rate-limited gateway.
+ */
+export async function noteModelRateLimit(endpoint, waitMs, options = {}) {
+  const durationMs = Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, Math.max(0, Math.round(Number(waitMs) || 0)));
+  if (durationMs <= 0) return;
+
+  const { hostname, dirName, hostPort } = hostKeyForEndpoint(endpoint);
+  const hasExplicitSlotDir = Boolean(options.slotDir || (typeof process.env.DDA_MODEL_SLOT_DIR === 'string' && process.env.DDA_MODEL_SLOT_DIR.trim()));
+  if (isLoopbackHost(hostname) && !options.forceLoopback && !hasExplicitSlotDir) {
+    return;
+  }
+
+  const slotDir = join(options.slotDir || defaultSlotRoot(), dirName);
+  const cooldownPath = join(slotDir, 'cooldown.json');
+  const nextUntil = Date.now() + durationMs;
+  try {
+    await mkdir(slotDir, { recursive: true });
+    const currentRemaining = await readCooldownRemainingMs(slotDir);
+    if (Date.now() + currentRemaining >= nextUntil) return;
+    const handle = await open(cooldownPath, 'w');
+    try {
+      await handle.writeFile(JSON.stringify({
+        cooldownUntilMs: nextUntil,
+        host: hostPort,
+        pid: process.pid,
+        updatedAtMs: Date.now()
+      }), 'utf8');
+    } finally {
+      await handle.close().catch(() => {});
+    }
+  } catch {
+    // Cooldown coordination is best-effort; never fail a request if disk write fails.
+  }
+}
 
 export const resolveModelMaxConcurrency = (options = {}) => (
   options.maxConcurrency !== undefined
@@ -126,6 +176,10 @@ export async function acquireModelSlot(endpoint, options = {}) {
   const pollMaxMs = clampInt(options.pollMaxMs, 260, { min: pollMinMs, max: 10_000 });
 
   await mkdir(slotDir, { recursive: true });
+  const cooldownMs = await readCooldownRemainingMs(slotDir);
+  if (cooldownMs > 0) {
+    await delay(cooldownMs, undefined, { signal });
+  }
   const token = randomUUID();
   let consecutiveEperm = 0;
 

@@ -931,20 +931,18 @@ struct Index {
   }
 
   private async saveExecBridgeSettings(bridgeUrl: string, bridgeToken: string): Promise<void> {
-    if (this.switching || this.isBusy) { return; }
-    try {
-      const normalizedUrl = validateExecBridgeUrl(bridgeUrl);
-      this.execBridgeUrl = normalizedUrl;
-      this.execBridgeToken = normalizedUrl ? bridgeToken.trim() : '';
-      await this.persistNow();
-      this.settingsNoticeError = false;
-      this.settingsNotice = normalizedUrl
-        ? '已保存本机命令桥：' + normalizedUrl
-        : '已关闭本机命令桥（仅使用内置沙箱命令）';
-    } catch (error) {
-      this.settingsNoticeError = true;
-      this.settingsNotice = (error as Error).message || '保存本机命令桥失败';
+    if (this.isBusy) {
+      throw new Error('当前有任务正在执行，请等待完成后再保存命令桥。');
     }
+    const normalizedUrl = validateExecBridgeUrl(bridgeUrl);
+    this.execBridgeUrl = normalizedUrl;
+    this.execBridgeToken = normalizedUrl ? bridgeToken.trim() : '';
+    await this.persistNow();
+    this.settingsNoticeError = false;
+    this.settingsNotice = normalizedUrl
+      ? '已保存本机命令桥：' + normalizedUrl
+      : '已关闭本机命令桥（仅使用内置沙箱命令）';
+    this.statusText = this.settingsNotice;
   }
 
   private async testExecBridgeSettings(bridgeUrl: string, bridgeToken: string): Promise<string> {

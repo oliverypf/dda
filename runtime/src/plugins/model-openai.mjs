@@ -4,7 +4,7 @@ import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stableToolDefinitions, cacheSessionId } from '../prompt-cache.mjs';
 import { providerTokenUsage } from '../model-usage.mjs';
-import { acquireModelSlot } from '../model-concurrency-gate.mjs';
+import { acquireModelSlot, noteModelRateLimit } from '../model-concurrency-gate.mjs';
 import { redactPromptRequest } from '../prompt-secret-redactor.mjs';
 import { cordisPlugin } from './cordis-plugin.mjs';
 import {
@@ -73,6 +73,57 @@ export const classifyModelHttpStatus = (status) => {
   return 'MODEL_TRANSPORT';
 };
 
+const RATE_LIMIT_MAX_RETRY_AFTER_MS = 60_000;
+const RATE_LIMIT_MIN_BACKOFF_MS = 2_000;
+const RATE_LIMIT_MAX_BACKOFF_MS = 20_000;
+const RATE_LIMIT_MIN_RETRIES = 4;
+
+const parseDurationMs = (raw) => {
+  const value = String(raw ?? '').trim();
+  if (!value) return 0;
+  if (/^\d+(?:\.\d+)?$/.test(value)) return Math.max(0, Math.round(Number(value) * 1000));
+  let totalMs = 0;
+  let matched = false;
+  for (const match of value.matchAll(/(\d+(?:\.\d+)?)\s*(ms|s|m|h)/gi)) {
+    matched = true;
+    const amount = Number(match[1]);
+    const unit = match[2].toLowerCase();
+    if (unit === 'ms') totalMs += amount;
+    else if (unit === 's') totalMs += amount * 1000;
+    else if (unit === 'm') totalMs += amount * 60_000;
+    else if (unit === 'h') totalMs += amount * 3_600_000;
+  }
+  return matched ? Math.max(0, Math.round(totalMs)) : 0;
+};
+
+const parseRateLimitResetMs = (headers) => {
+  const retryAfterMsHeader = headers?.get?.('retry-after-ms');
+  if (retryAfterMsHeader && String(retryAfterMsHeader).trim() !== '') {
+    const parsedMs = Number(retryAfterMsHeader);
+    if (Number.isFinite(parsedMs) && parsedMs > 0) return Math.round(parsedMs);
+  }
+  const retryAfter = headers?.get?.('retry-after');
+  if (retryAfter && String(retryAfter).trim() !== '') {
+    const numeric = Number(retryAfter);
+    if (Number.isFinite(numeric)) return Math.max(0, Math.round(numeric * 1000));
+    const parsedDate = Date.parse(retryAfter);
+    if (Number.isFinite(parsedDate)) return Math.max(0, parsedDate - Date.now());
+  }
+  const resetReq = parseDurationMs(headers?.get?.('x-ratelimit-reset-requests'));
+  const resetTok = parseDurationMs(headers?.get?.('x-ratelimit-reset-tokens'));
+  return Math.max(resetReq, resetTok, 0);
+};
+
+const httpFailureCauseText = (raw, parsed, retryAfterMs) => {
+  const candidate = parsed?.error?.message ?? parsed?.message ?? parsed?.error ?? raw;
+  const text = (typeof candidate === 'string' ? candidate : '').replace(/\s+/g, ' ').trim();
+  const retryHint = Number.isFinite(retryAfterMs) && retryAfterMs > 0
+    ? `retryAfter=${Math.ceil(retryAfterMs / 1000)}s`
+    : '';
+  const combined = [text, retryHint].filter(Boolean).join(' · ');
+  return combined ? combined.slice(0, 160) : '';
+};
+
 // Retry only before receiving a successful stream. Replaying a partial stream
 // could duplicate tool calls or output, so streaming errors still propagate.
 // transportBudget.remaining is decremented only at this fetch() call site (NIT-2).
@@ -82,7 +133,9 @@ const fetchModelStream = async (endpoint, init, { retries, retryDelayMs, transpo
     init.signal?.throwIfAborted();
     if (transportBudget) {
       if (transportBudget.remaining <= 0) {
-        throw tagTransport(new Error('MODEL_TRANSPORT'), attempt === 0 ? 'CONNECT' : 'HTTP');
+        throw tagTransport(new Error('MODEL_TRANSPORT'), attempt === 0 ? 'CONNECT' : 'HTTP', {
+          transportAttempts: attempt
+        });
       }
       transportBudget.remaining -= 1;
     }
@@ -101,26 +154,34 @@ const fetchModelStream = async (endpoint, init, { retries, retryDelayMs, transpo
       }
     }
     if (response) {
-      const retryAfter = response.headers.get('retry-after');
-      const retryAfterMs = retryAfter ? Math.max(0, Number.isFinite(Number(retryAfter))
-        ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now()) : 0;
-      const retryAfterLong = response.status === 429 && retryAfterMs > 30_000;
+      const isRateLimit = response.status === 429;
+      const retryAfterMs = parseRateLimitResetMs(response.headers);
+      const retryAfterLong = isRateLimit && retryAfterMs > RATE_LIMIT_MAX_RETRY_AFTER_MS;
+      const effectiveRetries = isRateLimit && retries > 0 ? Math.max(retries, RATE_LIMIT_MIN_RETRIES) : retries;
       // A long quota wait belongs to the caller; do not ignore its Retry-After.
-      const giveUp = !RETRYABLE_HTTP.has(response.status) || attempt >= retries
+      const giveUp = !RETRYABLE_HTTP.has(response.status) || attempt >= effectiveRetries
         || retryAfterLong
         || (transportBudget && transportBudget.remaining <= 0 && RETRYABLE_HTTP.has(response.status));
       if (giveUp) {
+        response._transportAttempts = attempt + 1;
+        if (retryAfterMs > 0) response._retryAfterMs = retryAfterMs;
         if (retryAfterLong) response._retryAfterLong = true;
         return response;
       }
       await response.body?.cancel().catch(() => {});
-      const baseDelay = retryDelayMs * 2 ** attempt;
-      const jitter = retryDelayMs >= 50 ? Math.floor(Math.random() * Math.min(500, baseDelay)) : 0;
-      await delay(Math.max(baseDelay + jitter, Number.isFinite(retryAfterMs) ? retryAfterMs : 0), undefined,
-        { signal: init.signal });
+      const baseDelay = isRateLimit && retryDelayMs >= 50
+        ? Math.min(RATE_LIMIT_MAX_BACKOFF_MS, Math.max(retryDelayMs, RATE_LIMIT_MIN_BACKOFF_MS) * (2 ** attempt))
+        : retryDelayMs * (2 ** attempt);
+      const maxJitter = isRateLimit ? 1000 : 500;
+      const jitter = retryDelayMs >= 50 ? Math.floor(Math.random() * Math.min(maxJitter, baseDelay)) : 0;
+      const waitMs = Math.max(baseDelay + jitter, Number.isFinite(retryAfterMs) ? retryAfterMs : 0);
+      if (isRateLimit && waitMs > 0) {
+        await noteModelRateLimit(endpoint, waitMs);
+      }
+      await delay(waitMs, undefined, { signal: init.signal });
       continue;
     }
-    const baseDelay = retryDelayMs * 2 ** attempt;
+    const baseDelay = retryDelayMs * (2 ** attempt);
     const jitter = retryDelayMs >= 50 ? Math.floor(Math.random() * Math.min(500, baseDelay)) : 0;
     await delay(baseDelay + jitter, undefined, { signal: init.signal });
   }
@@ -781,9 +842,13 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
         const raw = await response.text().catch(() => '');
         const status = response.status;
         const parsed = parseJson(raw);
+        const transportCause = httpFailureCauseText(raw, parsed, response._retryAfterMs);
         throw tagTransport(new Error(classifyModelHttpStatus(status)), 'HTTP', {
           httpStatus: status,
+          ...(transportCause ? { transportCause } : {}),
+          ...(response._transportAttempts !== undefined ? { transportAttempts: response._transportAttempts } : {}),
           ...(response._retryAfterLong ? { retryAfterLong: true } : {}),
+          ...(response._retryAfterMs ? { retryAfterMs: response._retryAfterMs } : {}),
           ...(isHttpContextLengthOverflow(status, raw, parsed) ? { contextLengthExceeded: true } : {})
         });
       }

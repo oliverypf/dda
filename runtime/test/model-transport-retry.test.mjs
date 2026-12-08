@@ -137,3 +137,53 @@ test('retries transient TimeoutError fetch failures before succeeding', async t 
   assert.equal(attempts, 2);
   assert.deepEqual(chunks, [{ type: 'text-delta', text: 'done' }, { type: 'finish', reason: { kind: 'stop' } }]);
 });
+
+test('HTTP 429 retries up to 5 attempts and recovers when rate limit clears', async t => {
+  let calls = 0;
+  const provider = await setup(t, (_req, res) => {
+    calls += 1;
+    if (calls < 5) {
+      res.writeHead(429, { 'retry-after-ms': '2' });
+      res.end('{"error":{"message":"Rate limit exceeded"}}');
+      return;
+    }
+    success(res);
+  });
+  const chunks = await collect(provider);
+  assert.equal(calls, 5);
+  assert.deepEqual(chunks, [{ type: 'text-delta', text: 'done' }, { type: 'finish', reason: { kind: 'stop' } }]);
+});
+
+test('HTTP 429 exhaustion preserves transportCause, transportAttempts and rate-limit metadata', async t => {
+  let calls = 0;
+  const provider = await setup(t, (_req, res) => {
+    calls += 1;
+    res.writeHead(429, { 'x-ratelimit-reset-requests': '10ms' });
+    res.end('{"error":{"message":"TPM limit reached"}}');
+  });
+  await assert.rejects(collect(provider), (error) => {
+    assert.equal(error.message, 'MODEL_TRANSPORT');
+    assert.equal(error.transportPhase, 'HTTP');
+    assert.equal(error.httpStatus, 429);
+    assert.equal(error.transportAttempts, 5);
+    assert.match(error.transportCause, /TPM limit reached/);
+    return true;
+  });
+  assert.equal(calls, 5);
+});
+
+test('HTTP 429 respects transportRetries=0 without retrying', async t => {
+  let calls = 0;
+  const provider = await setup(t, (_req, res) => {
+    calls += 1;
+    res.writeHead(429);
+    res.end('{"error":{"message":"Too many requests"}}');
+  }, { transportRetries: 0 });
+  await assert.rejects(collect(provider), (error) => {
+    assert.equal(error.message, 'MODEL_TRANSPORT');
+    assert.equal(error.httpStatus, 429);
+    assert.equal(error.transportAttempts, 1);
+    return true;
+  });
+  assert.equal(calls, 1);
+});

@@ -313,17 +313,111 @@ const maxToolArgumentCharsFor = (toolName) => {
   return MAX_TOOL_ARGUMENT_CHARS;
 };
 
+const VALID_JSON_SIMPLE_ESCAPES = new Set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']);
+const HEX_4_RE = /^[0-9a-fA-F]{4}$/;
+
+/**
+ * Lossless JSON syntax repair for common non-truncated model/Windows quirks:
+ * - UTF-8 BOM or outer markdown ```json fences
+ * - Invalid backslash escapes inside string literals (e.g. Windows paths like C:\Users\...)
+ * - Raw unescaped control characters (newline, CR, tab) inside string literals
+ * - Trailing commas immediately before `}` or `]`
+ *
+ * Fail-closed: never auto-closes truncated strings, objects, or arrays.
+ */
+export const repairMalformedToolJson = (raw) => {
+  if (typeof raw !== 'string') return null;
+  let source = raw.replace(/^\uFEFF/, '').trim();
+  if (source.length < 2) return null;
+  const fenced = source.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i);
+  if (fenced) source = fenced[1].trim();
+  if (source.length < 2) return null;
+
+  let out = '';
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (inString) {
+      if (escape) {
+        escape = false;
+        if (VALID_JSON_SIMPLE_ESCAPES.has(ch)) {
+          out += `\\${ch}`;
+        } else if (ch === 'u' && i + 4 < source.length && HEX_4_RE.test(source.slice(i + 1, i + 5))) {
+          out += '\\u';
+        } else {
+          out += `\\\\${ch}`;
+        }
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+        out += '"';
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else if (ch.charCodeAt(0) < 0x20) {
+        out += `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`;
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += '"';
+    } else if (ch === ',') {
+      let nextIdx = i + 1;
+      while (nextIdx < source.length && (source[nextIdx] === ' ' || source[nextIdx] === '\t' || source[nextIdx] === '\r' || source[nextIdx] === '\n')) {
+        nextIdx += 1;
+      }
+      if (nextIdx < source.length && (source[nextIdx] === '}' || source[nextIdx] === ']')) {
+        continue;
+      }
+      out += ',';
+    } else {
+      out += ch;
+    }
+  }
+  if (inString || escape) return null;
+  try {
+    return JSON.parse(out);
+  } catch {
+    return null;
+  }
+};
+
+const toolInvalidJsonGuidance = (toolName) => {
+  if (toolName === 'presentation.build') {
+    return ' For presentation.build, build a compact starter deck of 3-5 slides first (set checkLayout: false on intermediate calls and keep bullets/notes concise), then append the remaining slides in batches of 2-4 slides via presentation.patch (op="insert_slide", setting checkLayout: true on the final batch).';
+  }
+  if (toolName === 'presentation.patch') {
+    return ' For presentation.patch, split the edits into smaller batches of 1-3 ops per call (set checkLayout: false until the final patch).';
+  }
+  if (toolName === 'drama.build') {
+    return ' For drama.build, build a compact starter script with fewer scenes first, then append or refine remaining scenes in smaller batches via drama.patch.';
+  }
+  if (toolName === 'drama.patch') {
+    return ' For drama.patch, split the edits into smaller batches of 1-3 ops per call.';
+  }
+  return '';
+};
+
 const parseToolArgument = (value, { toolName, truncated = false } = {}) => {
   const maxChars = maxToolArgumentCharsFor(toolName);
   const label = toolName || 'tool';
+  const guidance = toolInvalidJsonGuidance(toolName);
   if (typeof value !== 'string' || value.length < 2) {
     return {
       ok: false,
       error: {
         code: truncated ? 'TOOL_CALL_ARGUMENTS_INVALID_JSON' : 'TOOL_CALL_ARGUMENTS_INVALID',
         message: truncated
-          ? `Tool call arguments for ${label} were truncated by the model output token limit before valid JSON completed. Retry with noticeably shorter, more compact JSON arguments or split large writes into smaller calls.`
-          : `Tool call arguments for ${label} were missing or malformed (expected a JSON object string). Retry with valid JSON arguments.`,
+          ? `Tool call arguments for ${label} were truncated by the model output token limit before valid JSON completed. Retry with noticeably shorter, more compact JSON arguments or split large writes into smaller calls.${guidance}`
+          : `Tool call arguments for ${label} were missing or malformed (expected a JSON object string). Retry with valid JSON arguments.${guidance}`,
         nextAction: truncated ? 'SPLIT_OR_SHRINK_ARGUMENTS' : 'FIX_TOOL_ARGUMENTS_JSON'
       }
     };
@@ -333,7 +427,7 @@ const parseToolArgument = (value, { toolName, truncated = false } = {}) => {
       ok: false,
       error: {
         code: 'TOOL_CALL_ARGUMENTS_INVALID',
-        message: `Tool call arguments for ${label} exceeded the maximum length (${value.length} > ${maxChars} chars). Split large file writes, patches, or specs into smaller tool calls.`,
+        message: `Tool call arguments for ${label} exceeded the maximum length (${value.length} > ${maxChars} chars). Split large file writes, patches, or specs into smaller tool calls.${guidance}`,
         nextAction: 'SPLIT_OR_SHRINK_ARGUMENTS'
       }
     };
@@ -341,17 +435,26 @@ const parseToolArgument = (value, { toolName, truncated = false } = {}) => {
   let parsed;
   try {
     parsed = JSON.parse(value);
-  } catch {
-    return {
-      ok: false,
-      error: {
-        code: 'TOOL_CALL_ARGUMENTS_INVALID_JSON',
-        message: truncated
-          ? `Tool call arguments for ${label} were truncated by the model output token limit before valid JSON completed. Retry with noticeably shorter, more compact JSON arguments or split large writes into smaller calls.`
-          : `Tool call arguments for ${label} were not valid JSON (possibly truncated by output token limit or containing malformed escapes). Retry with valid, shorter JSON arguments or split large writes into smaller calls.`,
-        nextAction: truncated ? 'SPLIT_OR_SHRINK_ARGUMENTS' : 'FIX_TOOL_ARGUMENTS_JSON'
-      }
-    };
+  } catch (parseError) {
+    const repaired = repairMalformedToolJson(value);
+    if (repaired !== null) {
+      parsed = repaired;
+      logger.info(`tool arguments JSON syntax repaired losslessly | tool=${label} | chars=${value.length}`);
+    } else {
+      const detail = typeof parseError?.message === 'string' && parseError.message.trim()
+        ? ` (receivedChars=${value.length}; ${parseError.message.trim().slice(0, 120)})`
+        : ` (receivedChars=${value.length})`;
+      return {
+        ok: false,
+        error: {
+          code: 'TOOL_CALL_ARGUMENTS_INVALID_JSON',
+          message: truncated
+            ? `Tool call arguments for ${label} were truncated by the model output token limit before valid JSON completed${detail}. Retry with noticeably shorter, more compact JSON arguments or split large writes into smaller calls.${guidance}`
+            : `Tool call arguments for ${label} were not valid JSON (possibly truncated by output token limit or containing malformed escapes)${detail}. Retry with valid, shorter JSON arguments or split large writes into smaller calls.${guidance}`,
+          nextAction: truncated ? 'SPLIT_OR_SHRINK_ARGUMENTS' : 'FIX_TOOL_ARGUMENTS_JSON'
+        }
+      };
+    }
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return {
@@ -2118,6 +2221,34 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                 errorCode, nextAction: 'READ_CURRENT_FILE_AND_REPLAN',
                 message: 'The file changed since the observed source or approval request. This write was refused. Read the current file with workspace.focus/read, preserve the other edits and prepare a new small patch; do not repeat the stale write.'
               };
+              if (errorCode === 'PATCH_MATCH_COUNT') {
+                const details = error?.details && typeof error.details === 'object' ? error.details : {};
+                const rawDigits = /^\d+$/u.test(baseMessage.trim()) ? Number(baseMessage.trim()) : undefined;
+                const matchCount = Number.isInteger(details.matchCount) ? details.matchCount : rawDigits;
+                const expectedCount = Number.isInteger(details.expectedCount) ? details.expectedCount : 1;
+                const matchLines = Array.isArray(details.matchLines)
+                  ? details.matchLines.filter((line) => Number.isInteger(line) && line > 0)
+                  : [];
+                const lineEndingMismatch = details.lineEndingMismatch === true;
+                const lineHint = matchLines.length > 0 ? ` Matched lines: ${matchLines.join(', ')}.` : '';
+                const eolHint = lineEndingMismatch
+                  ? ' The text exists with different line endings (CRLF vs LF); preserve the file\'s exact line endings.'
+                  : '';
+                const guidance = matchCount === 0
+                  ? `oldText was not found in the current file (expected ${expectedCount}, found 0).${eolHint} Read the current file with workspace.focus/read and copy the exact text before retrying.`
+                  : matchCount !== undefined && matchCount > expectedCount
+                    ? `oldText matched ${matchCount} locations in the current file (expected ${expectedCount}).${lineHint} Include more unique surrounding context lines in oldText so it matches once, or set expectedCount=${matchCount} to replace all occurrences.`
+                    : `oldText matched ${matchCount ?? 'an unexpected number of'} times (expected ${expectedCount}).${lineHint} Read the current file and adjust oldText or expectedCount.`;
+                output = {
+                  ...output,
+                  ...(matchCount !== undefined ? { matchCount } : {}),
+                  expectedCount,
+                  ...(matchLines.length > 0 ? { matchLines } : {}),
+                  ...(lineEndingMismatch ? { lineEndingMismatch: true } : {}),
+                  nextAction: matchCount === 0 ? 'READ_CURRENT_FILE_AND_REPLAN' : 'NARROW_OLD_TEXT_OR_SET_EXPECTED_COUNT',
+                  message: guidance
+                };
+              }
               if (errorCode === 'TOOL_OUTPUT_AFTER_EFFECT') output = {
                 errorCode,
                 effectApplied: true,
@@ -2232,6 +2363,10 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   ...(typeof output?.nextAction === 'string' ? { nextAction: output.nextAction } : {}),
                   ...(typeof output?.diagnosticCategory === 'string' ? { diagnosticCategory: output.diagnosticCategory } : {}),
                   ...(typeof output?.diagnosticHint === 'string' ? { diagnosticHint: output.diagnosticHint } : {}),
+                  ...(Number.isInteger(output?.matchCount) ? { matchCount: output.matchCount } : {}),
+                  ...(Number.isInteger(output?.expectedCount) ? { expectedCount: output.expectedCount } : {}),
+                  ...(Array.isArray(output?.matchLines) && output.matchLines.length > 0 ? { matchLines: output.matchLines } : {}),
+                  ...(output?.lineEndingMismatch === true ? { lineEndingMismatch: true } : {}),
                   ...(output?.effectApplied === true ? { effectApplied: true } : {})
                 }
               : {

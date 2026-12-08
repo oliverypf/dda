@@ -149,6 +149,37 @@ async function canReadExternalDirectory(dirPath: string): Promise<boolean> {
   }
 }
 
+export async function reauthorizeDirectoryAccess(
+  context: common.UIAbilityContext,
+  sourcePath: string
+): Promise<boolean> {
+  const normalized = sourcePath.trim().replace(/\/+$/, '');
+  if (!normalized) {
+    return false;
+  }
+  if (await canReadExternalDirectory(normalized)) {
+    return true;
+  }
+  const permission = publicDirectoryPermissionForPath(normalized);
+  if (!permission || !context) {
+    return false;
+  }
+  const granted = await requestPublicDirectoryPermission(context, normalized);
+  if (granted && await canReadExternalDirectory(normalized)) {
+    return true;
+  }
+  try {
+    const manager = abilityAccessCtrl.createAtManager();
+    const settingResults = await manager.requestPermissionOnSetting(context, [permission]);
+    if (Array.isArray(settingResults) && settingResults.length > 0 && settingResults[0] === 0) {
+      return await canReadExternalDirectory(normalized);
+    }
+  } catch (_) {
+    // Setting dialog may be unsupported on some devices; caller will fall back to folder picker.
+  }
+  return await canReadExternalDirectory(normalized);
+}
+
 export async function pickLocalFolder(context: common.UIAbilityContext): Promise<SelectedFolder | undefined> {
   if (!canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')) {
     throw new Error('当前设备不支持选择系统文件夹，请直接输入项目名称创建后导入文件');

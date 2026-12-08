@@ -79,7 +79,7 @@ const modelPlugin = (options) => cordisPlugin((ctx) => {
     baseURL: options.baseURL,
     thinking: 'disabled',
     reasoningEffort: 'off',
-    maxTokens: options.maxTokens ?? 4096,
+    maxTokens: options.maxTokens ?? 8192,
     models: [{ id: options.model }]
   });
   const adapter = new DeepSeekAdapter({

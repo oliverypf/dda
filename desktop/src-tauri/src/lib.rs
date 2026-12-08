@@ -4273,7 +4273,10 @@ mod windows_job {
     use std::ffi::c_void;
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0800;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const SESSION_KEEP_JOB_LIMIT_FLAGS: u32 =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     const PROCESS_SET_QUOTA: u32 = 0x0100;
     const PROCESS_TERMINATE: u32 = 0x0001;
 
@@ -4325,6 +4328,14 @@ mod windows_job {
         fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
+        #[cfg(test)]
+        fn QueryInformationJobObject(
+            job: *mut c_void,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
     }
 
     pub fn close_raw(handle: usize) -> bool {
@@ -4334,6 +4345,29 @@ mod windows_job {
         unsafe { CloseHandle(handle as *mut c_void) != 0 }
     }
 
+    #[cfg(test)]
+    pub fn query_limit_flags(handle: usize) -> Option<u32> {
+        if handle == 0 {
+            return None;
+        }
+        unsafe {
+            let mut info: ExtendedLimit = std::mem::zeroed();
+            let ok = QueryInformationJobObject(
+                handle as *mut c_void,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &mut info as *mut ExtendedLimit as *mut c_void,
+                std::mem::size_of::<ExtendedLimit>() as u32,
+                std::ptr::null_mut(),
+            );
+            (ok != 0).then_some(info.basic.limit_flags)
+        }
+    }
+
+    #[cfg(test)]
+    pub fn configured_limit_flags() -> u32 {
+        SESSION_KEEP_JOB_LIMIT_FLAGS
+    }
+
     pub fn create_and_assign(pid: u32) -> Option<usize> {
         unsafe {
             let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
@@ -4341,7 +4375,10 @@ mod windows_job {
                 return None;
             }
             let mut info: ExtendedLimit = std::mem::zeroed();
-            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // Keep kill-on-close reaping for task subprocess trees while allowing
+            // persistent background daemons (e.g. `bsk daemon`) that explicitly pass
+            // `CREATE_BREAKAWAY_FROM_JOB` to detach from the per-task Job Object.
+            info.basic.limit_flags = SESSION_KEEP_JOB_LIMIT_FLAGS;
             let configured = SetInformationJobObject(
                 job,
                 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -6384,6 +6421,29 @@ mod tests {
             assert_eq!(runtime_creation_flags(DesktopSpawnMode::PerInvoke), 0);
             assert_eq!(runtime_creation_flags(DesktopSpawnMode::SessionKeep), 0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn session_keep_job_object_allows_breakaway_while_reaping_on_close() {
+        const EXPECTED_FLAGS: u32 = 0x2000 | 0x0800;
+        assert_eq!(windows_job::configured_limit_flags(), EXPECTED_FLAGS);
+
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy child");
+        let job = assign_kill_on_job_close_handle(child.id(), DesktopSpawnMode::SessionKeep)
+            .expect("assign session-keep job");
+        let flags = windows_job::query_limit_flags(job).expect("query job limit flags");
+        assert_eq!(flags & EXPECTED_FLAGS, EXPECTED_FLAGS);
+
+        assert!(close_job_handle(job));
+        let status = child.wait().expect("wait for reaped child");
+        assert!(!status.success());
     }
 
     #[test]

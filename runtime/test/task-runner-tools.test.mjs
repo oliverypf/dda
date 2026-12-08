@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
 import { cordisPlugin } from '../src/plugins/cordis-plugin.mjs';
-import { taskRunnerPlugin, buildExposedToolNameResolver, normalizeModelToolArguments } from '../src/plugins/task-runner.mjs';
+import { taskRunnerPlugin, buildExposedToolNameResolver, normalizeModelToolArguments, repairMalformedToolJson } from '../src/plugins/task-runner.mjs';
 import { encodeDeepSeekMessages } from '../src/plugins/model-deepseek.mjs';
 import { ToolRegistry, createReadonlyToolRegistry, toolRegistryPlugin } from '../src/tool-registry.mjs';
 import { createRuleVerifier } from '../src/rule-verifier.mjs';
@@ -1984,4 +1984,119 @@ test('deliverable task does not latch stale WEB_PAGE_EMPTY lookupFollowup after 
   });
   assert.equal(turns, 3);
   assert.equal(result.text, 'Deliverable plan.md created.');
+});
+
+test('repairMalformedToolJson repairs lossless Windows/model JSON quirks while failing closed on truncated JSON', () => {
+  // Windows unescaped backslashes (e.g. \U, \A, \p, \d) + trailing comma
+  const winRepaired = repairMalformedToolJson('{"path":"docs/demo.pptx","source":"C:\\Users\\Admin\\project\\docs\\spec.md",}');
+  assert.deepEqual(winRepaired, {
+    path: 'docs/demo.pptx',
+    source: 'C:\\Users\\Admin\\project\\docs\\spec.md'
+  });
+
+  // Raw unescaped newlines/tabs inside string literals + markdown code fence + BOM + valid escapes preserved
+  const fencedRepaired = repairMalformedToolJson(
+    '\uFEFF```json\n{"path":"out.pptx","deck":{"title":"演示\\u4e2d\\n副标题","notes":"line1\nline2\tindented",},}\n```'
+  );
+  assert.deepEqual(fencedRepaired, {
+    path: 'out.pptx',
+    deck: {
+      title: '演示中\n副标题',
+      notes: 'line1\nline2\tindented'
+    }
+  });
+
+  // Fail-closed: genuinely truncated JSON must return null
+  assert.equal(repairMalformedToolJson('{"path":"out.pptx","deck":{"title":"unterminated'), null);
+  assert.equal(repairMalformedToolJson('{"path":"out.pptx","deck":{"slides":[{"title":"ok"}'), null);
+  assert.equal(repairMalformedToolJson('{"path":"C:\\'), null);
+});
+
+test('task-runner losslessly repairs malformed presentation.build JSON and returns incremental patch guidance when truncated', async (t) => {
+  const receivedCalls = [];
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'presentation.build',
+    description: 'Fixture presentation builder',
+    inputSchema: {
+      type: 'object',
+      required: ['path', 'deck'],
+      additionalProperties: false,
+      properties: {
+        path: { type: 'string' },
+        deck: {
+          type: 'object',
+          required: ['title', 'slides'],
+          properties: {
+            title: { type: 'string' },
+            slides: { type: 'array' }
+          }
+        }
+      }
+    },
+    handler: async (input) => {
+      receivedCalls.push(input);
+      return { ok: true, path: input.path, slideCount: input.deck.slides.length };
+    }
+  });
+
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+
+  let turn = 0;
+  const seenToolErrors = [];
+  await root.plugin(cordisPlugin((ctx) => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages }) {
+      turn += 1;
+      const toolMsgs = messages.filter((msg) => msg?.source?.kind === 'tool');
+      const lastTool = toolMsgs.at(-1);
+      if (lastTool?.content?.[0]?.content?.[0]?.text) {
+        const parsed = JSON.parse(lastTool.content[0].content[0].text);
+        if (parsed.errorCode) seenToolErrors.push(parsed);
+      }
+      if (turn === 1) {
+        // Truncated presentation.build arguments (max-tokens)
+        yield {
+          type: 'tool-call',
+          id: 'pres-truncated',
+          name: 'presentation.build',
+          truncated: true,
+          arguments: '{"path":"docs/demo.pptx","deck":{"title":"架构方案","slides":[{"layout":"cover","title":"封面"'
+        };
+        yield { type: 'finish', reason: { kind: 'max-tokens' } };
+      } else if (turn === 2) {
+        // Non-truncated presentation.build with Windows path backslash + raw newline + trailing comma
+        yield {
+          type: 'tool-call',
+          id: 'pres-win-quirk',
+          name: 'presentation.build',
+          arguments: '{"path":"docs/demo.pptx","deck":{"title":"架构方案","slides":[{"layout":"cover","title":"封面","notes":"来源：C:\\Users\\Admin\\project\\src\\app.ts\n第二行",},],},}'
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', text: '演示文稿已生成。' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'presentation-json-recovery-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const result = await root.taskRunner.run({
+    prompt: '生成演示文稿 docs/demo.pptx',
+    workspace,
+    maxToolRounds: 6
+  });
+  assert.equal(result.text, '演示文稿已生成。');
+  assert.equal(receivedCalls.length, 1);
+  assert.equal(receivedCalls[0].path, 'docs/demo.pptx');
+  assert.equal(receivedCalls[0].deck.slides[0].notes, '来源：C:\\Users\\Admin\\project\\src\\app.ts\n第二行');
+  assert.equal(seenToolErrors.length, 1);
+  assert.equal(seenToolErrors[0].errorCode, 'TOOL_CALL_ARGUMENTS_INVALID_JSON');
+  assert.equal(seenToolErrors[0].nextAction, 'SPLIT_OR_SHRINK_ARGUMENTS');
+  assert.match(seenToolErrors[0].message, /receivedChars=/);
+  assert.match(seenToolErrors[0].message, /presentation\.patch/);
+  assert.match(seenToolErrors[0].message, /insert_slide/);
 });

@@ -1125,7 +1125,7 @@ export const registerExecutorTools = (registry, executor, {
     }
     registry.register({
       name: 'file.patch',
-      description: 'Apply small exact replacements to a complete authorized workspace file (source and result up to 1 MiB UTF-8; each replacement up to 256 KiB). Prefer small separate patches within tool-call argument limits. Optional expectedDigest accepts sha256:hex or the same 64 hex digits and rejects stale content. ' + FULL_ACCESS_PATH_GUIDANCE,
+      description: 'Apply small exact replacements to a complete authorized workspace file (source and result up to 1 MiB UTF-8; each replacement up to 256 KiB). Prefer small separate patches within tool-call argument limits. Each oldText must match expectedCount (default 1) exact occurrences: in files with repeated sections or logs, include enough unique surrounding lines in oldText so it matches once (or set expectedCount when replacing all identical occurrences). Optional expectedDigest accepts sha256:hex or the same 64 hex digits and rejects stale content. ' + FULL_ACCESS_PATH_GUIDANCE,
       inputSchema: patchInputSchema,
       outputSchema: patchOutputSchema,
       readOnly: false,

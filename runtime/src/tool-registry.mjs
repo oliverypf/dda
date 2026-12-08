@@ -592,7 +592,8 @@ export class ToolRegistry {
           ? error.message.match(/^([A-Z][A-Z0-9_]{1,96})(?::|$)/)?.[1]
           : undefined;
         const code = fromCode ?? fromMessage;
-        if (code) throw new ToolRegistryError(code, error.message.includes(':') ? error.message.slice(code.length + 1) : '');
+        const details = isPlainObject(error?.details) ? error.details : undefined;
+        if (code) throw new ToolRegistryError(code, error.message.includes(':') ? error.message.slice(code.length + 1) : '', details);
         throw new ToolRegistryError(TOOL_ERROR_CODES.HANDLER_FAILED, 'handler failed', { name });
       }
       const failAfterEffect = (code, message, details = {}) => {

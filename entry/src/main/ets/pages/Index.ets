@@ -47,7 +47,12 @@ import { LocalModelTransport, validateModelEndpoint } from '../services/LocalMod
 import { fetchModelCatalog } from '../services/ModelCatalog';
 import { chooseImages, imageLocalUri, readImageData } from '../services/LocalImages';
 import { importSkill, LocalSkill } from '../services/LocalSkills';
-import { LocalWorkspace, pickLocalFolder, WorkspaceSearchMatch } from '../services/LocalWorkspace';
+import {
+  LocalWorkspace,
+  pickLocalFolder,
+  reauthorizeDirectoryAccess,
+  WorkspaceSearchMatch
+} from '../services/LocalWorkspace';
 import { LOCAL_COMMAND_HELP, LocalCommandResult, parseProjectCommand, runProjectCommand } from '../services/LocalCommandExecutor';
 import { LocalRunReceipt, LocalRunState } from '../services/LocalRunJournal';
 import {
@@ -2264,9 +2269,30 @@ struct Index {
   }
 
   private async reauthorizeProjectFolder(): Promise<void> {
-    if (this.mode !== 'local' || this.switching || this.isBusy || !this.hydrated) { return; }
+    if (this.mode !== 'local' || !this.hydrated) { return; }
+    if (this.switching || this.isBusy) {
+      const busyTip = '当前有任务或切换操作正在进行，请等待完成后再授权目录。';
+      this.fileNotice = busyTip;
+      this.statusText = busyTip;
+      return;
+    }
+    this.switching = true;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const existingSourcePath = this.currentProjectSourcePath();
+      if (existingSourcePath) {
+        const directGranted = await reauthorizeDirectoryAccess(context, existingSourcePath);
+        if (!this.pageActive) { return; }
+        if (directGranted) {
+          await this.openLocalProject(this.projectId);
+          if (this.workspace && this.workspace.isExternalRoot()) {
+            this.fileNotice = '已直连本机目录：' + existingSourcePath;
+            this.statusText = this.fileNotice;
+            await this.persistNow();
+            return;
+          }
+        }
+      }
       const folder = await pickLocalFolder(context);
       if (!folder || !this.pageActive) { return; }
       this.projects = this.projects.map((p: StoredProject): StoredProject =>
@@ -2281,9 +2307,14 @@ struct Index {
       } else {
         this.fileNotice = '已直连本机目录：' + folder.path;
       }
+      this.statusText = this.fileNotice;
       await this.persistNow();
     } catch (error) {
-      this.fileNotice = '重新授权目录失败：' + (error as Error).message;
+      const errMsg = '重新授权目录失败：' + (error as Error).message;
+      this.fileNotice = errMsg;
+      this.statusText = errMsg;
+    } finally {
+      this.switching = false;
     }
   }
 
@@ -2927,6 +2958,9 @@ struct Index {
           this.actionRow('授权直连原目录',
             '当前项目正在使用本地副本（未直连 ' + this.currentProjectSourcePath() + '），点击授权后可直接读取 .git 配置并同步代码',
             () => { this.reauthorizeProjectFolder(); });
+          if (this.fileNotice.startsWith('重新授权目录失败')) {
+            this.pageNotice(this.fileNotice);
+          }
         }
         if (this.messages.length > 0) {
           Column() {

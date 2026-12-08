@@ -5,6 +5,7 @@ import {
   diagnosticHintForToolEvent,
   exitCodeLabelForToolEvent,
   failureSummaryForToolEvent,
+  formatPatchMatchCountReason,
   groupConversationTimelineEntries,
   isRedundantProcessFailureMessage,
   isSearchCommandNoMatchEvent,
@@ -172,6 +173,7 @@ describe('WORKSPACE_REASON_LABELS', () => {
 describe('tool outcome classification', () => {
   it('distinguishes expected workspace misses and blocked actions from hard failures', () => {
     expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'WORKSPACE_NOT_FOUND' })).toBe('EXPECTED_MISS');
+    expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'PATCH_MATCH_COUNT' })).toBe('EXPECTED_MISS');
     expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'SEARCH_NO_MATCH' })).toBe('EXPECTED_MISS');
     expect(toolOutcomeClassForEvent({
       name: 'shell.execute',
@@ -229,6 +231,15 @@ describe('limit/failure reason labels', () => {
     expect(WORKSPACE_REASON_LABELS.TEST_CHECK_FAILED).toBe('测试未通过，请查看输出中的失败项目。');
     expect(WORKSPACE_REASON_LABELS.EXECUTOR_RESULT_FAILED).toBe('命令未成功完成。');
     expect(WORKSPACE_REASON_LABELS.NETWORK_HTTP_STATUS).toBe('网站返回了失败的 HTTP 状态。');
+  });
+
+  it('formats PATCH_MATCH_COUNT for both legacy bare counts and structured diagnostics', () => {
+    expect(formatPatchMatchCountReason({}, '2')).toBe('待替换片段在文件中匹配到 2 处，无法唯一定位（期望 1 处）');
+    expect(formatPatchMatchCountReason({ matchCount: 2, expectedCount: 1, matchLines: [1035, 1055] }, 'oldText matched 2 locations'))
+      .toBe('待替换片段在文件中匹配到 2 处（第 1035、1055 行），无法唯一定位（期望 1 处）');
+    expect(formatPatchMatchCountReason({ matchCount: 0, expectedCount: 1, lineEndingMismatch: true }, ''))
+      .toBe('当前文件中未找到待替换片段（可能是换行符 CRLF/LF 不一致）');
+    expect(formatPatchMatchCountReason({}, '0')).toBe('当前文件中未找到待替换片段');
   });
 });
 

@@ -17,6 +17,35 @@ test('text patch is exact, digest guarded, and produces a unified diff', () => {
   assert.throws(() => applyTextPatch(before, [{ oldText: 'two', newText: 'three' }], 'sha256:stale'), /PATCH_STALE_DIGEST/);
 });
 
+test('text patch reports structured line numbers and CRLF hints on PATCH_MATCH_COUNT', () => {
+  const repeated = 'header\n- note\nmiddle\n- note\n';
+  assert.throws(
+    () => applyTextPatch(repeated, [{ oldText: '- note', newText: '- updated' }]),
+    (err) => {
+      assert.equal(err.code, 'PATCH_MATCH_COUNT');
+      assert.match(err.message, /expected 1, found 2 \(lines 2, 4\)/u);
+      assert.deepEqual(err.details, {
+        replacementIndex: 0,
+        matchCount: 2,
+        expectedCount: 1,
+        matchLines: [2, 4]
+      });
+      return true;
+    }
+  );
+  const crlf = 'line1\r\nline2\r\n';
+  assert.throws(
+    () => applyTextPatch(crlf, [{ oldText: 'line1\nline2', newText: 'line1\nline3' }]),
+    (err) => {
+      assert.equal(err.code, 'PATCH_MATCH_COUNT');
+      assert.match(err.message, /CRLF vs LF/u);
+      assert.equal(err.details.matchCount, 0);
+      assert.equal(err.details.lineEndingMismatch, true);
+      return true;
+    }
+  );
+});
+
 test('file.patch and file.diff stay behind the existing executor lease path', async () => {
   let content = 'alpha\nbeta\n';
   const workspace = { read: async (path) => ({ path, content, digest: textDigest(content) }) };

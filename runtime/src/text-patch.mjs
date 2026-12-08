@@ -6,8 +6,23 @@ export const MAX_PATCH_TEXT = 256 * 1024;
 // bounded separately from the executor's existing 1 MiB file-write ceiling.
 export const MAX_PATCH_FILE_BYTES = 1024 * 1024;
 export class TextPatchError extends Error {
-  constructor(message) { super(message); this.name = 'TextPatchError'; this.code = message.split(':', 1)[0]; }
+  constructor(message, details = undefined) {
+    super(message);
+    this.name = 'TextPatchError';
+    this.code = message.split(':', 1)[0];
+    if (details !== undefined) this.details = details;
+  }
 }
+
+const lineNumberAtOffset = (text, offset) => {
+  let line = 1;
+  for (let i = 0; i < offset; i += 1) {
+    if (text.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+};
+
+const MAX_REPORTED_MATCH_LINES = 16;
 
 const digest = (value) => `sha256:${createHash('sha256').update(value, 'utf8').digest('hex')}`;
 
@@ -28,7 +43,8 @@ export const applyTextPatch = (before, replacements, expectedDigest) => {
     ? `sha256:${expectedDigest.toLowerCase()}` : expectedDigest;
   if (expectedDigest !== undefined && normalizedDigest !== digest(before)) throw new TextPatchError('PATCH_STALE_DIGEST');
   let current = before;
-  for (const replacement of replacements) {
+  for (let replacementIndex = 0; replacementIndex < replacements.length; replacementIndex += 1) {
+    const replacement = replacements[replacementIndex];
     if (!replacement || typeof replacement !== 'object' || Array.isArray(replacement)
       || typeof replacement.oldText !== 'string' || replacement.oldText.length < 1
       || typeof replacement.newText !== 'string') throw new TextPatchError('PATCH_INVALID');
@@ -37,12 +53,39 @@ export const applyTextPatch = (before, replacements, expectedDigest) => {
     const expectedCount = replacement.expectedCount === undefined ? 1 : replacement.expectedCount;
     if (!Number.isInteger(expectedCount) || expectedCount < 1 || expectedCount > 32) throw new TextPatchError('PATCH_INVALID');
     let count = 0;
+    const matchLines = [];
     let index = current.indexOf(replacement.oldText);
     while (index >= 0) {
       count += 1;
+      if (matchLines.length < MAX_REPORTED_MATCH_LINES) {
+        matchLines.push(lineNumberAtOffset(current, index));
+      }
       index = current.indexOf(replacement.oldText, index + replacement.oldText.length);
     }
-    if (count !== expectedCount) throw new TextPatchError(`PATCH_MATCH_COUNT:${count}`);
+    if (count !== expectedCount) {
+      let lineEndingMismatch = false;
+      if (count === 0 && (current.includes('\r\n') || replacement.oldText.includes('\r\n'))) {
+        const normalizedCurrent = current.replace(/\r\n/gu, '\n');
+        const normalizedOld = replacement.oldText.replace(/\r\n/gu, '\n');
+        if (normalizedOld !== replacement.oldText || normalizedCurrent !== current) {
+          lineEndingMismatch = normalizedCurrent.includes(normalizedOld);
+        }
+      }
+      const linesSuffix = matchLines.length > 0
+        ? ` (lines ${matchLines.join(', ')}${count > matchLines.length ? ', ...' : ''})`
+        : '';
+      const eolSuffix = lineEndingMismatch ? ' (line ending mismatch: CRLF vs LF)' : '';
+      throw new TextPatchError(
+        `PATCH_MATCH_COUNT:expected ${expectedCount}, found ${count}${linesSuffix}${eolSuffix}`,
+        {
+          replacementIndex,
+          matchCount: count,
+          expectedCount,
+          ...(matchLines.length > 0 ? { matchLines } : {}),
+          ...(lineEndingMismatch ? { lineEndingMismatch: true } : {})
+        }
+      );
+    }
     if (expectedCount === 1) {
       current = current.replace(replacement.oldText, replacement.newText);
     } else {

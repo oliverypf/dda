@@ -16,6 +16,7 @@ const EXPECTED_MISS_CODES = new Set([
   'EXCERPT_NOT_FOUND',
   'EXCERPT_AMBIGUOUS',
   'EXCERPT_INVALID_LOCATOR',
+  'PATCH_MATCH_COUNT',
   'SEARCH_NO_MATCH',
   'TOOL_DUPLICATE_REQUEST',
   'TOOL_ACTION_REQUIRES_EVIDENCE'
@@ -141,6 +142,54 @@ const BLOCKED_CODES = new Set([
   'TOOL_ACTION_BLOCKED_BY_POLICY',
   'TOOL_ACTION_BLOCKED_BY_JEV'
 ]);
+
+export const formatPatchMatchCountReason = (
+  payload: Record<string, unknown>,
+  rawMessage = ''
+): string => {
+  const trimmed = rawMessage.trim();
+  const payloadMatchCount = typeof payload.matchCount === 'number' && Number.isInteger(payload.matchCount) && payload.matchCount >= 0
+    ? payload.matchCount
+    : undefined;
+  const parsedMatchCount = payloadMatchCount
+    ?? (/^\d+$/u.test(trimmed) ? Number(trimmed) : undefined)
+    ?? (() => {
+      const m = trimmed.match(/(?:found|matched)\s+(\d+)/iu);
+      return m ? Number(m[1]) : undefined;
+    })();
+  const payloadExpectedCount = typeof payload.expectedCount === 'number' && Number.isInteger(payload.expectedCount) && payload.expectedCount >= 1
+    ? payload.expectedCount
+    : undefined;
+  const expectedCount = payloadExpectedCount
+    ?? (() => {
+      const m = trimmed.match(/expected\s+(\d+)/iu);
+      return m ? Number(m[1]) : 1;
+    })();
+  const payloadLines = Array.isArray(payload.matchLines)
+    ? payload.matchLines.filter((line): line is number => typeof line === 'number' && Number.isInteger(line) && line > 0)
+    : [];
+  const parsedLines = payloadLines.length > 0
+    ? payloadLines
+    : (() => {
+        const m = trimmed.match(/(?:Matched lines:|lines)\s+([\d,\s]+)/iu);
+        if (!m) return [];
+        return m[1].split(',').map((part) => Number(part.trim())).filter((n) => Number.isInteger(n) && n > 0);
+      })();
+  const lineSuffix = parsedLines.length > 0 ? `（第 ${parsedLines.slice(0, 6).join('、')} 行）` : '';
+  const lineEndingMismatch = payload.lineEndingMismatch === true || /line ending/iu.test(trimmed);
+  if (parsedMatchCount === 0) {
+    return lineEndingMismatch
+      ? '当前文件中未找到待替换片段（可能是换行符 CRLF/LF 不一致）'
+      : '当前文件中未找到待替换片段';
+  }
+  if (parsedMatchCount !== undefined && parsedMatchCount > expectedCount) {
+    return `待替换片段在文件中匹配到 ${parsedMatchCount} 处${lineSuffix}，无法唯一定位（期望 ${expectedCount} 处）`;
+  }
+  if (parsedMatchCount !== undefined && parsedMatchCount !== expectedCount) {
+    return `待替换片段实际匹配 ${parsedMatchCount} 处${lineSuffix}（期望 ${expectedCount} 处）`;
+  }
+  return '补丁没有对上当前文件内容';
+};
 
 export const toolOutcomeClassForEvent = (payload: Record<string, unknown>): ToolOutcomeClass | undefined => {
   const explicit = typeof payload.outcomeClass === 'string' ? payload.outcomeClass.toUpperCase() : '';

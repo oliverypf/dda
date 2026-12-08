@@ -79,6 +79,7 @@ import {
   exitCodeForToolEvent,
   exitCodeLabelForToolEvent,
   failureSummaryForToolEvent,
+  formatPatchMatchCountReason,
   groupConversationTimelineEntries,
   isRedundantProcessFailureMessage,
   isSearchCommandNoMatchEvent,
@@ -2443,7 +2444,7 @@ const reasonDisplayLabel = (value: unknown): string => {
     EXCERPT_AMBIGUOUS: '这段文字在文件里出现了多次，无法唯一定位。',
     EXCERPT_NOT_FOUND: '文件里没有找到这段文字。',
     KERNEL_OP_FAILED: '内核读取这一步没有完成。',
-    PATCH_MATCH_COUNT: '补丁没有对上当前文件内容。',
+    PATCH_MATCH_COUNT: '补丁没有对上当前文件内容',
     SAFETY_WORKSPACE_LEASE_BUSY: '工作区正在被其他操作占用，这次命令没有执行。',
     ...WORKSPACE_REASON_LABELS
   };
@@ -6990,8 +6991,12 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
       const diagnosticHint = failure ? diagnosticHintForToolEvent(payload) : '';
       const exitCode = failure ? exitCodeForToolEvent(payload) : undefined;
       const completedTargetPath = pathForToolEvent(payload);
-      const reasonLabel = errorCode ? reasonDisplayLabel(errorCode) : '';
-      const extraMessage = message
+      const isPatchMatchCount = errorCode.toUpperCase() === 'PATCH_MATCH_COUNT';
+      const reasonLabel = isPatchMatchCount
+        ? formatPatchMatchCountReason(payload, message)
+        : errorCode ? reasonDisplayLabel(errorCode) : '';
+      const extraMessage = !isPatchMatchCount
+        && message
         && message !== 'handler failed'
         && message !== errorCode
         && message !== reasonLabel
@@ -7274,10 +7279,14 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
   const diagnosticHint = failed ? diagnosticHintForToolEvent(toolPayload) : '';
   const exitCode = failed ? exitCodeForToolEvent(toolPayload) : undefined;
   const targetPath = pathForToolEvent(toolPayload);
-  const reasonLabel = errorCode ? reasonDisplayLabel(errorCode) : '';
+  const isPatchMatchCount = errorCode.toUpperCase() === 'PATCH_MATCH_COUNT';
+  const reasonLabel = isPatchMatchCount
+    ? formatPatchMatchCountReason(toolPayload, message)
+    : errorCode ? reasonDisplayLabel(errorCode) : '';
   const isEvidenceDeferred = errorCode.toUpperCase() === 'TOOL_ACTION_REQUIRES_EVIDENCE';
   const failureLabel = isEvidenceDeferred ? '需补充信息' : failureClass === 'EXPECTED_MISS' ? '未命中' : failureClass === 'BLOCKED' ? '已拦截' : '失败';
-  const distinctMessage = message
+  const distinctMessage = !isPatchMatchCount
+    && message
     && message.trim() !== 'handler failed'
     && message.trim() !== errorCode.trim()
     && message.trim() !== reasonLabel.trim()
@@ -7288,7 +7297,7 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
     : failed
       ? (timedOut
           ? `无法完成：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''} · ${timeoutText}`
-          : `${failureLabel}：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''}${errorCode ? ` · ${reasonDisplayLabel(errorCode)}` : ''}${distinctMessage ? ` · ${distinctMessage}` : ''}`)
+          : `${failureLabel}：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''}${reasonLabel ? ` · ${reasonLabel}` : ''}${distinctMessage ? ` · ${distinctMessage}` : ''}`)
       : `已完成：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''}${outputChars !== undefined ? ` · 输出 ${outputChars.toLocaleString('zh-CN')} 字符` : ''}`;
   return {
     itemId: toolTimelineItemId(event, callId || rawName),

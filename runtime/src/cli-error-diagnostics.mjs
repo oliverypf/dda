@@ -83,12 +83,55 @@ const parseGitCommandArgv = (command, args = []) => {
   return { subcommand: '', subIndex: -1 };
 };
 
+const GIT_REV_PARSE_VALUE_FLAGS = new Set([
+  '--default', '--prefix', '--exclude', '--git-path', '--resolve-git-dir'
+]);
+const GIT_REV_PARSE_SHORT_FLAG_RE = /^--short(?:=\d+)?$/u;
+
+const normalizeGitRevParseArgs = (args, subIndex) => {
+  const shortIndices = new Set();
+  let revisionCount = 0;
+
+  for (let i = subIndex + 1; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === '--') break;
+    if (token === '--verify' || token === '--parseopt' || token === '--sq-quote') {
+      return { args, normalized: [] };
+    }
+    if (GIT_REV_PARSE_VALUE_FLAGS.has(token) && i + 1 < args.length) {
+      i += 1;
+      continue;
+    }
+    if (GIT_REV_PARSE_SHORT_FLAG_RE.test(token)) {
+      shortIndices.add(i);
+      continue;
+    }
+    if (!token || token.startsWith('-')) continue;
+    revisionCount += 1;
+  }
+
+  if (shortIndices.size === 0 || revisionCount < 2) {
+    return { args, normalized: [] };
+  }
+
+  const nextArgs = args.filter((_, index) => !shortIndices.has(index));
+  return {
+    args: nextArgs,
+    normalized: ['git-rev-parse-drop-short-multi-rev']
+  };
+};
+
 /**
- * Repair unambiguous `git commit -m` argv mistakes where a model emits extra
- * bullet lines (`"- item"`, `"* item"`, `"• item"`), numbered list items
- * (`"2) ..."`, `"2. ..."`), or stray prose paragraphs as standalone positional
- * argv entries after `-m <msg>` instead of joining them with `\n` or prefixing
- * each with `-m`.
+ * Repair unambiguous Git argv mistakes emitted by models before execution:
+ * 1. `git rev-parse --short <rev1> <rev2> ...`: in Git, `--short` implies
+ *    `--verify` and fails with exit 128 (`fatal: Needed a single revision`)
+ *    when given multiple revisions. Dropping `--short` when `--verify` was not
+ *    explicitly requested lets Git resolve every requested revision cleanly.
+ * 2. `git commit -m` argv mistakes where a model emits extra
+ *    bullet lines (`"- item"`, `"* item"`, `"• item"`), numbered list items
+ *    (`"2) ..."`, `"2. ..."`), or stray prose paragraphs as standalone positional
+ *    argv entries after `-m <msg>` instead of joining them with `\n` or prefixing
+ *    each with `-m`.
  *
  * Without normalization, Git aborts with exit code 129 (`unknown switch ' '`)
  * for dash bullets or exit code 1 (`error: pathspec '...' did not match any
@@ -102,7 +145,13 @@ export const normalizeShellCommandArgs = (command, args) => {
     return { args, normalized: [] };
   }
   const parsed = parseGitCommandArgv(command, args);
-  if (!parsed || parsed.subcommand !== 'commit') {
+  if (!parsed) {
+    return { args, normalized: [] };
+  }
+  if (parsed.subcommand === 'rev-parse') {
+    return normalizeGitRevParseArgs(args, parsed.subIndex);
+  }
+  if (parsed.subcommand !== 'commit') {
     return { args, normalized: [] };
   }
 
@@ -274,6 +323,14 @@ export const classifyCliFailure = ({ command, args = [], exitCode, stdout = '', 
       commandKey,
       circuitBreakable: false,
       hint: 'Git treated an extra positional argument after `-m` as a file pathspec. Pass `-m` before every message paragraph or combine the full message into a single `-m` string with `\\n` line breaks.'
+    };
+  }
+  if (commandKey === 'git:rev-parse' && /fatal:\s*needed a single revision/iu.test(combined)) {
+    return {
+      category: 'CLI_ARGUMENT_SYNTAX',
+      commandKey,
+      circuitBreakable: false,
+      hint: '`git rev-parse --short` implies `--verify` and only accepts a single revision. Drop `--short`/`--verify` when resolving multiple revisions in one command, or query one revision per call and verify the ref exists.'
     };
   }
   if (CLI_ARG_SYNTAX_RE.test(combined) || (commandKey.startsWith('git:') && exitCode === 129 && /\busage:/iu.test(combined))) {

@@ -460,9 +460,23 @@ struct Index {
         await this.displayTask(saved.current);
       }
       this.tasks = saved?.tasks ?? [];
+      let keyStateCorrected = false;
+      if (this.hasSavedKey && this.baseUrl.trim()) {
+        try {
+          const existingKey = await this.store!.loadKey(this.baseUrl);
+          if (!this.pageActive) { return; }
+          if (!existingKey) {
+            keyStateCorrected = this.clearMissingKeyFlag(this.baseUrl);
+          }
+        } catch (_err) {
+          // 启动恢复阶段忽略瞬态凭据库异常（例如设备锁定），避免误清标记。
+        }
+      }
       this.hydrated = true;
-      this.statusText = this.model ? '本机工作台已就绪' : '先配置模型，即可发送真实任务';
-      if (saved?.current.incomplete) { await this.persistNow(); }
+      this.statusText = keyStateCorrected
+        ? '设备密钥已失效，请在设置中重新填写 API Key'
+        : (this.model ? '本机工作台已就绪' : '先配置模型，即可发送真实任务');
+      if (saved?.current.incomplete || keyStateCorrected) { await this.persistNow(); }
       this.refreshStorageSummary().catch(() => {});
     } catch (error) {
       this.connectionState = ConnectionState.Error;
@@ -962,14 +976,39 @@ struct Index {
     return validateModelEndpoint(base + suffix);
   }
 
-  private savedCredential(endpoint: string): boolean {
-    return (this.baseUrl === endpoint && this.hasSavedKey) ||
-      this.profiles.some((item: StoredModelProfile) => item.baseUrl === endpoint && item.hasSavedKey);
+  private clearMissingKeyFlag(endpoint: string): boolean {
+    const normalized = endpoint.trim().replace(/\/+$/, '');
+    let changed = false;
+    if (this.hasSavedKey && this.baseUrl.trim().replace(/\/+$/, '') === normalized) {
+      this.hasSavedKey = false;
+      changed = true;
+    }
+    let profilesChanged = false;
+    const nextProfiles = this.profiles.map((item: StoredModelProfile): StoredModelProfile => {
+      if (item.hasSavedKey && item.baseUrl.trim().replace(/\/+$/, '') === normalized) {
+        profilesChanged = true;
+        return {
+          baseUrl: item.baseUrl,
+          model: item.model,
+          hasSavedKey: false,
+          provider: item.provider,
+          protocol: item.protocol,
+          endpointOverride: item.endpointOverride,
+          sessionHeader: item.sessionHeader
+        };
+      }
+      return item;
+    });
+    if (profilesChanged) {
+      this.profiles = nextProfiles;
+      changed = true;
+    }
+    return changed;
   }
 
   private async fetchCatalogForSettings(baseUrlText: string, protocolId: string, enteredKey: string): Promise<string[]> {
     const endpoint = this.resolveSettingsEndpoint(baseUrlText, protocolId, '');
-    const key = enteredKey.trim() || (this.savedCredential(endpoint) ? await this.store!.loadKey(endpoint) : '');
+    const key = enteredKey.trim() || await this.store!.loadKey(endpoint);
     return fetchModelCatalog(endpoint, key);
   }
 
@@ -992,9 +1031,12 @@ struct Index {
       const name = payload.model.trim();
       if (!name) { throw new Error('请输入服务提供的模型 ID'); }
       const key = payload.apiKey.trim();
-      const keep = this.savedCredential(endpoint);
+      const keep = key ? false : !!(await this.store!.loadKey(endpoint));
       if (key) { await this.store!.saveKey(endpoint, key); }
-      this.hasSavedKey = key.length > 0 || Boolean(keep);
+      this.hasSavedKey = key.length > 0 || keep;
+      if (!this.hasSavedKey) {
+        this.clearMissingKeyFlag(endpoint);
+      }
       this.provider = payload.provider || 'openai-chat';
       this.protocol = payload.protocol || defaultProtocolForProvider(this.provider);
       this.endpointOverride = payload.endpointOverride.trim();
@@ -3727,7 +3769,12 @@ struct Index {
           };
         }
         if (sendId !== this.sendSequence || !this.pageActive || this.session !== session) { return; }
-        if (this.hasSavedKey && !key) { throw new Error('未找到此服务的设备密钥，请在设置中重新填写'); }
+        if (this.hasSavedKey && !key) {
+          if (this.clearMissingKeyFlag(endpoint)) {
+            await this.persistNow().catch(() => {});
+          }
+          throw new Error('未找到 ' + endpoint + ' 的设备密钥（可能因重装应用或更换签名已失效），请在设置中重新填写');
+        }
         const combinedInstructions = this.buildCombinedInstructions();
         const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
         const images = await Promise.all(attachments.map((item: ImageAttachment) => readImageData(context, item.id)));

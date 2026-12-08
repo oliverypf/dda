@@ -78,8 +78,11 @@ const isReadOnlyGitStash = options => options.length >= 1 && (options[0] === 'li
 const isReadOnlyGitRevParse = (options, separator) => {
   if (separator !== -1 || options.length === 0 || options.length > 4) return false;
   if (options.some(arg => arg === '--parseopt' || arg === '--sq-quote')) return false;
-  return options.every(arg => GIT_REV_PARSE_FLAGS.has(arg) || /^--short(?:=\d+)?$/u.test(arg) || /^[A-Za-z0-9_./@^~-]+$/u.test(arg))
-    && options.some(arg => GIT_REV_PARSE_FLAGS.has(arg) || /^--short(?:=\d+)?$/u.test(arg));
+  return options.every(arg => (
+    arg.startsWith('-')
+      ? GIT_REV_PARSE_FLAGS.has(arg) || /^--short(?:=\d+)?$/u.test(arg)
+      : /^[A-Za-z0-9_./@^~-]+$/u.test(arg)
+  ));
 };
 
 const hasReadOnlyGrepPattern = args => {

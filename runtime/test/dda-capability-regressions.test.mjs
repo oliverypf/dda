@@ -195,6 +195,55 @@ test('CLI diagnostics classify git syntax/network failures and circuit-break rep
   assert.deepEqual(modelNorm.args.args, ['-C', 'sub', 'commit', '--message=feat: title\n- bullet 1\n- bullet 2']);
   assert.ok(modelNorm.normalized.includes('git-commit-merge-bullets:2'));
 
+  // Drops `--short` / `--short=<n>` when `git rev-parse` is given multiple revisions without `--verify`
+  // (Git makes `--short` imply `--verify`, which aborts with exit 128: `fatal: Needed a single revision`).
+  const repairedRevParse = normalizeShellCommandArgs('git', [
+    'rev-parse',
+    '--short',
+    'HEAD',
+    'origin/fix/multi-session-isolation-and-git-scope'
+  ]);
+  assert.deepEqual(repairedRevParse.normalized, ['git-rev-parse-drop-short-multi-rev']);
+  assert.deepEqual(repairedRevParse.args, [
+    'rev-parse',
+    'HEAD',
+    'origin/fix/multi-session-isolation-and-git-scope'
+  ]);
+
+  const repairedRevParseLen = normalizeShellCommandArgs('git.exe', [
+    '-C', 'sub',
+    'rev-parse',
+    '--short=8',
+    'HEAD',
+    'origin/main'
+  ]);
+  assert.deepEqual(repairedRevParseLen.normalized, ['git-rev-parse-drop-short-multi-rev']);
+  assert.deepEqual(repairedRevParseLen.args, ['-C', 'sub', 'rev-parse', 'HEAD', 'origin/main']);
+
+  // Preserves single-revision `--short`, explicit `--verify`, value-taking flags, and `--` separators.
+  const untouchedRevParseCases = [
+    ['rev-parse', '--short', 'HEAD'],
+    ['rev-parse', '--short=7', 'HEAD'],
+    ['rev-parse', '--verify', '--short', 'HEAD', 'origin/main'],
+    ['rev-parse', '--short', '--default', 'HEAD', 'origin/main'],
+    ['rev-parse', '--short', 'HEAD', '--', 'src/index.mjs'],
+    ['rev-parse', '--parseopt', '--short', 'HEAD', 'origin/main']
+  ];
+  for (const argv of untouchedRevParseCases) {
+    const res = normalizeShellCommandArgs('git', argv);
+    assert.deepEqual(res.normalized, [], `expected untouched for ${JSON.stringify(argv)}`);
+    assert.deepEqual(res.args, argv);
+  }
+
+  const revParseDiag = classifyCliFailure({
+    command: 'git',
+    args: ['rev-parse', '--verify', '--short', 'HEAD', 'origin/main'],
+    exitCode: 128,
+    stderr: 'fatal: Needed a single revision'
+  });
+  assert.equal(revParseDiag?.category, 'CLI_ARGUMENT_SYNTAX');
+  assert.match(revParseDiag?.hint ?? '', /--short.*--verify|single revision/i);
+
   const tracker = createCliFailureTracker({ circuitBreakThreshold: 3 });
   for (let i = 1; i <= 3; i += 1) {
     const diag = tracker.observeFailure({

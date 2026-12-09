@@ -22,6 +22,7 @@ import { LocalWorkspace, workspaceParts } from './LocalWorkspace';
 import { LOCAL_COMMAND_HELP, LocalCommandResult, parseProjectCommand, projectCommandPath, runProjectCommand,
   validateProjectCommand } from './LocalCommandExecutor';
 import { PackageChecks, describePackageChecks, readPackageChecks } from './LocalPackageChecks';
+import { isSupportedJavaScriptPath } from './LocalJavaScriptCheck';
 import { LocalRoleOrchestrator, LocalJevConfig, validateJevEndpoint } from './LocalRoleOrchestrator';
 import { LocalRunJournal, LocalRunReceipt, LocalRunState, runFingerprint } from './LocalRunJournal';
 import { DetectedGitRemote, detectWorkspaceGitRemote, runSyncRepo, runWebFetch, runWebSearch } from './LocalNetworkTools';
@@ -746,7 +747,13 @@ export class LocalModelTransport implements CodexTransport {
     for (const receipt of state.receipts) {
       if (VERIFICATION_COMMAND_TOOLS.includes(receipt.tool)) {
         const action = receipt.tool + ' ' + receipt.path;
-        if (receipt.status === 'failed') { failed.add(action); }
+        if (receipt.status === 'failed') {
+          const unsupported = receipt.exitCode === 2 ||
+            (receipt.tool === 'command_check_js' && !isSupportedJavaScriptPath(receipt.path));
+          if (!unsupported) {
+            failed.add(action);
+          }
+        }
         if (receipt.status === 'ok') {
           failed.delete(action);
           passedChecks.add(action);

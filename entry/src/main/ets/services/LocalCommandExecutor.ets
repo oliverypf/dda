@@ -4,7 +4,11 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { encodeUtf8 } from './LocalFileIO';
 import { LocalWorkspace, workspaceParts } from './LocalWorkspace';
 import { PackageChecks, readPackageChecks } from './LocalPackageChecks';
-import { checkProjectJavaScript } from './LocalJavaScriptCheck';
+import {
+  checkProjectJavaScript,
+  isJavaScriptCheckUnsupportedDiagnostic,
+  isSupportedJavaScriptPath
+} from './LocalJavaScriptCheck';
 import { WorkspaceEntry } from '../models/CodexTypes';
 
 export interface LocalCommandResult {
@@ -132,8 +136,8 @@ export const LOCAL_COMMAND_HELP: string =
   'grep/rg [-inrlcvwF] [-m N] pattern [path...], cat [-n] file..., head/tail [-n N] file..., ' +
   'wc [-lwc] file..., stat path..., diff [-uq] file1 file2, sed -n start[,end]p file..., ' +
   'sort [-rufn] file..., uniq [-ci] file, echo text..., mkdir [-p] dir..., touch file..., ' +
-  'cp [-f] src dst, mv src dst, rm [-f] file..., check-json file..., check-js file..., ' +
-  'git <status|branch|remote|rev-parse|config|hash-object>, npm test';
+  'cp [-f] src dst, mv src dst, rm [-f] file..., check-json file..., check-js <.js|.cjs|.mjs>..., ' +
+  'git <status|branch|remote|rev-parse|config|hash-object>, npm test (root /package.json check scripts only)';
 
 // The manual input accepts quoted arguments. Expansion, escapes, redirection
 // and command separators have no interpretation here.
@@ -1342,9 +1346,15 @@ export async function runProjectCommand(workspace: LocalWorkspace, command: stri
       const outLines: string[] = [];
       for (const target of parsed.paths) {
         currentPath = target;
+        if (!isSupportedJavaScriptPath(target)) {
+          return commandResult(2, target + ': 请指定 .js、.cjs 或 .mjs 文件\n');
+        }
         const text = await workspace.read(target);
         const diagnostic = await checkProjectJavaScript(workspace, target, text);
-        if (diagnostic) { return commandResult(1, diagnostic); }
+        if (diagnostic) {
+          const exitCode = isJavaScriptCheckUnsupportedDiagnostic(diagnostic) ? 2 : 1;
+          return commandResult(exitCode, diagnostic);
+        }
         outLines.push(target + ': JavaScript syntax OK');
       }
       return commandResult(0, outLines.join('\n') + '\n');

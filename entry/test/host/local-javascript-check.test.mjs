@@ -56,8 +56,9 @@ test('module mode, language edition, extension and UTF-8 work bound are explicit
   assert.equal(checkJavaScript('/module.mjs', 'export default await Promise.resolve(1);'), '');
   assert.match(checkJavaScript('/old.mjs', 'using x = resource;'), /:1:\d+:/);
   assert.match(checkJavaScript('/unsupported.ts', 'let x: number = 1;'), /请指定/);
-  assert.equal(checkJavaScript('/limit.js', ' '.repeat(65536)), '');
-  assert.match(checkJavaScript('/large.js', '中'.repeat(21846)), /64 KiB/);
+  assert.equal(checkJavaScript('/large-valid.mjs', 'export const s = "' + 'a'.repeat(200 * 1024) + '";\n'), '');
+  assert.equal(checkJavaScript('/limit.js', ' '.repeat(1024 * 1024)), '');
+  assert.match(checkJavaScript('/large.js', '中'.repeat(349526)), /1 MiB/);
 });
 
 test('nearest in-project manifest controls .js mode; explicit extensions and malformed manifests are handled locally', async t => {

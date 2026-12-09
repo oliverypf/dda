@@ -568,3 +568,148 @@ test('LocalModelTransport resume self-heals stale read-only feedback and isolate
 
   await transport.disconnect();
 });
+
+test('capability refusals (missing /package.json npm test, check-js on .ts, >64KiB valid .mjs) do not block task completion', async (t) => {
+  const { workspace } = await freshWorkspace(t);
+  await workspace.createFile('/runtime/src/plugins/task-runner.mjs',
+    'export const payload = "' + 'x'.repeat(180 * 1024) + '";\n');
+  await workspace.createFile('/desktop/src/main.ts', 'export const answer: number = 42;\n');
+
+  let callCount = 0;
+  let round2ToolResults = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) { chunks.push(chunk); }
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    callCount += 1;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (callCount === 1) {
+      res.end(sse([
+        {
+          choices: [{
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_npm_missing_pkg',
+                  type: 'function',
+                  function: { name: 'run_command', arguments: JSON.stringify({ command: 'npm', args: ['test'] }) }
+                },
+                {
+                  index: 1,
+                  id: 'call_check_ts',
+                  type: 'function',
+                  function: { name: 'run_command', arguments: JSON.stringify({ command: 'check-js', args: ['/desktop/src/main.ts'] }) }
+                },
+                {
+                  index: 2,
+                  id: 'call_check_large_mjs',
+                  type: 'function',
+                  function: { name: 'run_command', arguments: JSON.stringify({ command: 'check-js', args: ['/runtime/src/plugins/task-runner.mjs'] }) }
+                }
+              ]
+            }
+          }]
+        },
+        { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }
+      ]));
+      return;
+    }
+    round2ToolResults = body.messages.filter((m) => m.role === 'tool').map((m) => JSON.parse(m.content));
+    res.end(sse([
+      { choices: [{ index: 0, delta: { content: '代码同步完成，大文件语法校验通过。' } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }
+    ]));
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    model: 'test-model',
+    apiKey: '',
+    accessMode: 'FULL_ACCESS'
+  });
+
+  const events = [];
+  await transport.connect((event) => {
+    events.push(event);
+    if (event.kind === SessionEventKind.ApprovalRequired) {
+      transport.resolveApproval(event.requestId, true, event.digest);
+    }
+  });
+
+  const threadId = await transport.startThread();
+  transport.prepareTurn([], '');
+  await transport.sendTurn(threadId, '同步代码');
+
+  assert.equal(callCount, 2);
+  assert.equal(round2ToolResults[0].exitCode, 2);
+  assert.equal(round2ToolResults[1].exitCode, 2);
+  assert.equal(round2ToolResults[2].exitCode, 0);
+  const assistantText = events
+    .filter((e) => e.kind === SessionEventKind.AssistantDelta)
+    .map((e) => e.text ?? '')
+    .join('');
+  assert.match(assistantText, /代码同步完成/u);
+  assert.ok(events.some((e) => e.kind === SessionEventKind.TurnCompleted));
+  await transport.disconnect();
+});
+
+test('LocalModelTransport resume self-heals legacy checkpoint with npm exit=2 and check-js on .ts exit=1', async (t) => {
+  const { LocalRunJournal } = loadArkTS('services/LocalRunJournal');
+  const tmpDir = await fs.mkdtemp(join(tmpdir(), 'dda-resume-heal-checks-'));
+  t.after(() => fs.rm(tmpDir, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: tmpDir }, 'p-502');
+  await workspace.initialize();
+
+  let seenMessages = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) { chunks.push(chunk); }
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    seenMessages = body.messages;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(sse([
+      { choices: [{ index: 0, delta: { content: '旧断点已清理并完成。' } }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }
+    ]));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const endpoint = `http://127.0.0.1:${server.address().port}/v1/chat/completions`;
+
+  const threadId = 'thread-legacy-unsupported-checks';
+  const journal = new LocalRunJournal(workspace, threadId);
+  let state = await journal.start('run-legacy-checks-1', '同步代码', endpoint, 'test-model', '');
+  state.phase = 'execute';
+  state.role = 'executor-only';
+  state.receipts = [{ id: 'r1', tool: 'command_npm', path: '/package.json', status: 'failed', exitCode: 2 }];
+  state = await journal.save(state);
+  state.receipts = state.receipts.concat([
+    { id: 'r2', tool: 'command_check_js', path: '/desktop/src/main.ts', status: 'failed', exitCode: 1 }
+  ]);
+  state.feedback = '本机检查尚未通过：command_npm /package.json、command_check_js /desktop/src/main.ts';
+  await journal.save(state);
+
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({
+    baseUrl: endpoint,
+    apiKey: '',
+    model: 'test-model',
+    accessMode: 'FULL_ACCESS'
+  });
+  await transport.connect(() => {});
+  transport.prepareTurn([], '');
+  await transport.resumeTurn(threadId, '同步代码');
+
+  assert.ok(!seenMessages.some((m) => String(m.content ?? '').includes('The verifier requested changes:')),
+    'Legacy unsupported checks feedback should be cleared on resume');
+  const saved = await journal.load();
+  assert.equal(saved.phase, 'done');
+  assert.equal(saved.feedback, '');
+  await transport.disconnect();
+});

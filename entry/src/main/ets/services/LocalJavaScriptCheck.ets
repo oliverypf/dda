@@ -16,16 +16,28 @@ interface PackageManifest {
   type?: string;
 }
 
+export const MAX_JS_CHECK_BYTES: number = 1024 * 1024;
+
+export function isSupportedJavaScriptPath(path: string): boolean {
+  return /\.(?:js|cjs|mjs)$/i.test(path);
+}
+
+export function isJavaScriptCheckUnsupportedDiagnostic(diagnostic: string): boolean {
+  return diagnostic.includes('请指定 .js、.cjs 或 .mjs 文件') ||
+    diagnostic.includes('单次语法检查最多支持');
+}
+
 // Parse ECMAScript 2024, including a leading hashbang. .cjs always uses
 // Script grammar; .mjs uses Module grammar (including top-level await).
 // File-local syntax only: imports are parsed without resolving or loading.
 export function checkJavaScript(path: string, source: string, declaredModule: boolean = false): string {
-  if (!/\.(?:js|cjs|mjs)$/.test(path)) { return path + ': 请指定 .js、.cjs 或 .mjs 文件\n'; }
-  if (encodeUtf8(source).length > 64 * 1024) {
-    return path + ': 单次语法检查最多支持 64 KiB UTF-8 文本\n';
+  if (!isSupportedJavaScriptPath(path)) { return path + ': 请指定 .js、.cjs 或 .mjs 文件\n'; }
+  if (encodeUtf8(source).length > MAX_JS_CHECK_BYTES) {
+    return path + ': 单次语法检查最多支持 1 MiB UTF-8 文本\n';
   }
   try {
-    const isModule = path.endsWith('.mjs') || (path.endsWith('.js') && declaredModule);
+    const lower = path.toLowerCase();
+    const isModule = lower.endsWith('.mjs') || (lower.endsWith('.js') && declaredModule);
     parse(source, { ecmaVersion: 2024, sourceType: isModule ? 'module' : 'script' });
     return '';
   } catch (err) {
@@ -38,7 +50,7 @@ export function checkJavaScript(path: string, source: string, declaredModule: bo
 }
 
 export async function checkProjectJavaScript(workspace: LocalWorkspace, path: string, source: string): Promise<string> {
-  if (!path.endsWith('.js')) { return checkJavaScript(path, source); }
+  if (!path.toLowerCase().endsWith('.js')) { return checkJavaScript(path, source); }
   // Only the closest in-project manifest supplies the grammar for .js.
   // A manifest without a type starts a fresh Script scope.
   const parts = workspaceParts(path);

@@ -54,8 +54,65 @@ function constantTimeEqual(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+const SENSITIVE_ENV_NAMES = new Set([
+  'DDA_BRIDGE_TOKEN',
+  'OPENAI_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'OPENCODE_GO_API_KEY',
+  'AWS_SECRET_ACCESS_KEY',
+  'GITHUB_TOKEN',
+  'GH_TOKEN'
+]);
+const SENSITIVE_ENV_PATTERN = /(?:_API_KEY|_SECRET_KEY|_ACCESS_TOKEN)$/i;
+const HARMONY_SANDBOX_CWD_PATTERN = /^\/data\/storage\//;
+
+function isLoopbackHost(host) {
+  const normalized = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1';
+}
+
+function extractHostWithoutPort(hostHeader) {
+  const raw = String(hostHeader || '').trim().toLowerCase();
+  if (!raw) { return ''; }
+  if (raw.startsWith('[')) {
+    const closeBracket = raw.indexOf(']');
+    if (closeBracket < 0) { return ''; }
+    return raw.slice(1, closeBracket);
+  }
+  const colonIndex = raw.indexOf(':');
+  return colonIndex >= 0 ? raw.slice(0, colonIndex) : raw;
+}
+
+function killProcessTree(child, signal = 'SIGTERM') {
+  if (!child || !child.pid) { return; }
+  if (process.platform === 'win32') {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true
+      });
+      killer.unref();
+    } catch (_) {
+      try { child.kill(); } catch (_) {}
+    }
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal);
+  } catch (_) {
+    try { child.kill(signal); } catch (_) {}
+  }
+}
+
 function buildExecutionEnv(extraPathPrefixes = []) {
-  const env = { ...process.env };
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (SENSITIVE_ENV_NAMES.has(key.toUpperCase()) || SENSITIVE_ENV_PATTERN.test(key)) {
+      continue;
+    }
+    env[key] = value;
+  }
   const sep = process.platform === 'win32' ? ';' : ':';
   const candidates = [
     ...extraPathPrefixes,
@@ -81,7 +138,12 @@ function buildExecutionEnv(extraPathPrefixes = []) {
 }
 
 function resolveSafeCwd(rootDir, requestedCwd) {
-  const realRoot = path.resolve(rootDir);
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(path.resolve(rootDir));
+  } catch (_) {
+    return null;
+  }
   if (!requestedCwd || typeof requestedCwd !== 'string' || !requestedCwd.trim()) {
     return realRoot;
   }
@@ -89,18 +151,20 @@ function resolveSafeCwd(rootDir, requestedCwd) {
   const candidate = path.isAbsolute(trimmed)
     ? path.resolve(trimmed)
     : path.resolve(realRoot, trimmed);
-  const rel = path.relative(realRoot, candidate);
+  let realCandidate;
+  try {
+    if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) {
+      return null;
+    }
+    realCandidate = fs.realpathSync(candidate);
+  } catch (_) {
+    return null;
+  }
+  const rel = path.relative(realRoot, realCandidate);
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
     return null;
   }
-  try {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
-      return candidate;
-    }
-  } catch (_) {
-    // Fall through to null.
-  }
-  return null;
+  return realCandidate;
 }
 
 function readJsonBody(req) {
@@ -142,7 +206,7 @@ function writeJson(res, statusCode, payload) {
   res.end(body);
 }
 
-function executeProcess(command, args, cwd, env, timeoutMs, maxOutputBytes) {
+function executeProcess(command, args, cwd, env, timeoutMs, maxOutputBytes, abortSignal) {
   return new Promise((resolve) => {
     const startMs = Date.now();
     let stdoutBytes = 0;
@@ -151,12 +215,18 @@ function executeProcess(command, args, cwd, env, timeoutMs, maxOutputBytes) {
     const stderrChunks = [];
     let truncated = false;
     let timedOut = false;
+    let aborted = false;
     let settled = false;
+    let killTimer = null;
 
     const finish = (exitCode, extraStderr = '') => {
       if (settled) { return; }
       settled = true;
       clearTimeout(timer);
+      if (killTimer) { clearTimeout(killTimer); }
+      if (abortSignal) {
+        abortSignal.removeEventListener('abort', onAbort);
+      }
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       let stderr = Buffer.concat(stderrChunks).toString('utf8');
       if (extraStderr) {
@@ -172,11 +242,30 @@ function executeProcess(command, args, cwd, env, timeoutMs, maxOutputBytes) {
       });
     };
 
+    const terminateTree = () => {
+      killProcessTree(child, 'SIGTERM');
+      killTimer = setTimeout(() => {
+        killProcessTree(child, 'SIGKILL');
+      }, 2000);
+      killTimer.unref();
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      terminateTree();
+    };
+
+    if (abortSignal && abortSignal.aborted) {
+      finish(130, 'Request aborted by client');
+      return;
+    }
+
     let child;
     try {
       child = spawn(command, args, {
         cwd,
         env,
+        detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true
       });
@@ -185,16 +274,13 @@ function executeProcess(command, args, cwd, env, timeoutMs, maxOutputBytes) {
       return;
     }
 
+    if (abortSignal) {
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+    }
+
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill('SIGTERM');
-      } catch (_) {}
-      setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch (_) {}
-      }, 2000).unref();
+      terminateTree();
     }, timeoutMs);
 
     child.stdout.on('data', (chunk) => {
@@ -235,6 +321,10 @@ function executeProcess(command, args, cwd, env, timeoutMs, maxOutputBytes) {
     });
 
     child.on('close', (code, signal) => {
+      if (aborted) {
+        finish(130, 'Request aborted by client');
+        return;
+      }
       if (timedOut) {
         finish(124, `Command timed out after ${timeoutMs}ms`);
         return;
@@ -248,6 +338,8 @@ function executeProcess(command, args, cwd, env, timeoutMs, maxOutputBytes) {
 export function createExecBridgeServer(options = {}) {
   const rootDir = path.resolve(options.root || process.cwd());
   const token = options.token !== undefined ? String(options.token) : '';
+  const listenHost = options.host || DEFAULT_HOST;
+  const loopbackOnly = isLoopbackHost(listenHost);
   const maxOutputBytes = Number.isSafeInteger(options.maxOutputBytes) && options.maxOutputBytes > 0
     ? options.maxOutputBytes
     : MAX_OUTPUT_BYTES;
@@ -265,6 +357,14 @@ export function createExecBridgeServer(options = {}) {
   };
 
   const server = http.createServer(async (req, res) => {
+    if (loopbackOnly && req.headers.host) {
+      const reqHost = extractHostWithoutPort(req.headers.host);
+      if (!isLoopbackHost(reqHost)) {
+        writeJson(res, 403, { ok: false, error: 'Forbidden: invalid Host header' });
+        return;
+      }
+    }
+
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
     if (req.method === 'GET' && reqUrl.pathname === '/health') {
       const hasAuthHeader = Boolean(req.headers.authorization);
@@ -273,21 +373,38 @@ export function createExecBridgeServer(options = {}) {
         writeJson(res, 401, { ok: false, error: 'Invalid bridge token' });
         return;
       }
-      writeJson(res, 200, {
+      const healthPayload = {
         ok: true,
         service: 'dda-local-exec-bridge',
         version: '1.0.0',
         nodeVersion: process.version,
         platform: process.platform,
-        root: rootDir,
-        pid: process.pid,
         authRequired: Boolean(token),
         authValid: token ? (hasAuthHeader ? authValid : false) : true
-      });
+      };
+      if (!token || authValid) {
+        healthPayload.root = rootDir;
+        healthPayload.pid = process.pid;
+      }
+      writeJson(res, 200, healthPayload);
       return;
     }
 
     if (req.method === 'POST' && reqUrl.pathname === '/exec') {
+      if (req.headers.origin !== undefined) {
+        writeJson(res, 403, { ok: false, error: 'Forbidden: Origin header is not allowed' });
+        return;
+      }
+      const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+      if (secFetchSite === 'cross-site' || secFetchSite === 'same-site') {
+        writeJson(res, 403, { ok: false, error: 'Forbidden: cross-site/same-site browser requests are not allowed' });
+        return;
+      }
+      const contentType = String(req.headers['content-type'] || '').trim().toLowerCase();
+      if (!contentType.startsWith('application/json')) {
+        writeJson(res, 415, { ok: false, error: 'Unsupported Media Type: Content-Type must be application/json' });
+        return;
+      }
       if (!checkAuth(req)) {
         writeJson(res, 401, { ok: false, error: 'Unauthorized: missing or invalid Bearer token' });
         return;
@@ -305,26 +422,38 @@ export function createExecBridgeServer(options = {}) {
         writeJson(res, 400, { ok: false, error: 'command must be a non-empty string' });
         return;
       }
-      const cwd = resolveSafeCwd(rootDir, payload.cwd);
-      if (!cwd) {
-        // If requested cwd is a sandbox copy path outside rootDir, fall back to rootDir safely.
-        const fallbackCwd = resolveSafeCwd(rootDir, '');
-        if (!fallbackCwd) {
-          writeJson(res, 400, { ok: false, error: 'Workspace root directory does not exist' });
+      let effectiveCwd = resolveSafeCwd(rootDir, payload.cwd);
+      if (!effectiveCwd) {
+        const rawCwd = typeof payload.cwd === 'string' ? payload.cwd.trim() : '';
+        if (HARMONY_SANDBOX_CWD_PATTERN.test(rawCwd)) {
+          effectiveCwd = resolveSafeCwd(rootDir, '');
+          if (!effectiveCwd) {
+            writeJson(res, 400, { ok: false, error: 'Workspace root directory does not exist' });
+            return;
+          }
+        } else {
+          writeJson(res, 400, { ok: false, error: 'Invalid cwd outside workspace root' });
           return;
         }
-        const timeoutMs = Number.isSafeInteger(payload.timeoutMs) && payload.timeoutMs > 0
-          ? Math.min(MAX_TIMEOUT_MS, payload.timeoutMs)
-          : DEFAULT_TIMEOUT_MS;
-        const result = await executeProcess(command, args, fallbackCwd, env, timeoutMs, maxOutputBytes);
-        writeJson(res, 200, result);
-        return;
       }
       const timeoutMs = Number.isSafeInteger(payload.timeoutMs) && payload.timeoutMs > 0
         ? Math.min(MAX_TIMEOUT_MS, payload.timeoutMs)
         : DEFAULT_TIMEOUT_MS;
-      const result = await executeProcess(command, args, cwd, env, timeoutMs, maxOutputBytes);
-      writeJson(res, 200, result);
+      const abortController = new AbortController();
+      const onClientClose = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      res.on('close', onClientClose);
+      try {
+        const result = await executeProcess(command, args, effectiveCwd, env, timeoutMs, maxOutputBytes, abortController.signal);
+        if (!res.writableEnded) {
+          writeJson(res, 200, result);
+        }
+      } finally {
+        res.off('close', onClientClose);
+      }
       return;
     }
 
@@ -341,6 +470,7 @@ function parseCliArgs(argv) {
     root: process.env.DDA_BRIDGE_ROOT || process.cwd(),
     token: process.env.DDA_BRIDGE_TOKEN,
     noAuth: false,
+    allowRemoteHttp: false,
     prependPath: []
   };
   for (let i = 0; i < argv.length; i++) {
@@ -351,6 +481,7 @@ function parseCliArgs(argv) {
     else if (arg === '--token' && argv[i + 1]) { opts.token = argv[++i]; }
     else if (arg === '--prepend-path' && argv[i + 1]) { opts.prependPath.push(argv[++i]); }
     else if (arg === '--no-auth') { opts.noAuth = true; }
+    else if (arg === '--allow-remote-http') { opts.allowRemoteHttp = true; }
     else if (arg === '--help' || arg === '-h') {
       console.log([
         'Usage: node gateway/local-exec-bridge.mjs [options]',
@@ -361,6 +492,7 @@ function parseCliArgs(argv) {
         '  --root <dir>          Project root directory (default: cwd)',
         '  --token <secret>      Bearer token (default: auto-generated)',
         '  --no-auth             Disable token auth (loopback only)',
+        '  --allow-remote-http   Explicitly allow cleartext HTTP on non-loopback host',
         '  --prepend-path <dir>  Prepend directory to child PATH'
       ].join('\n'));
       process.exit(0);
@@ -369,8 +501,11 @@ function parseCliArgs(argv) {
   if (!Number.isSafeInteger(opts.port) || opts.port < 1 || opts.port > 65535) {
     throw new Error('Invalid --port value');
   }
+  if (!isLoopbackHost(opts.host) && !opts.allowRemoteHttp) {
+    throw new Error('Refusing to listen on non-loopback host over cleartext HTTP without --allow-remote-http');
+  }
   if (opts.noAuth) {
-    if (opts.host !== '127.0.0.1' && opts.host !== 'localhost' && opts.host !== '::1') {
+    if (!isLoopbackHost(opts.host)) {
       throw new Error('--no-auth is only allowed on loopback hosts');
     }
     opts.token = '';
@@ -400,7 +535,14 @@ if (isMain) {
     console.log(`  Root  : ${path.resolve(opts.root)}`);
     console.log(`  Node  : ${process.version} (${process.platform})`);
     if (opts.token) {
-      console.log(`  Token : ${opts.token}`);
+      if (process.stdout.isTTY) {
+        console.log(`  Token : ${opts.token}`);
+      } else {
+        const masked = opts.token.length >= 8
+          ? `${opts.token.slice(0, 4)}...${opts.token.slice(-4)} (redacted in non-TTY output; see ${DISCOVERY_FILENAME})`
+          : `(redacted in non-TTY output; see ${DISCOVERY_FILENAME})`;
+        console.log(`  Token : ${masked}`);
+      }
     } else {
       console.log('  Token : (disabled - loopback only)');
     }

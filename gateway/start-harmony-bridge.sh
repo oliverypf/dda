@@ -70,6 +70,13 @@ fi
 
 if [ "$ACTION" = "stop" ]; then
   if pid="$(is_running)"; then
+    if [ -d "/proc" ]; then
+      if [ ! -r "/proc/$pid/cmdline" ] || ! tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "local-exec-bridge"; then
+        echo "Refusing to kill pid=$pid: /proc/$pid/cmdline does not match local-exec-bridge." >&2
+        rm -f "$STATE_FILE"
+        exit 1
+      fi
+    fi
     kill "$pid" 2>/dev/null || true
     rm -f "$STATE_FILE"
     echo "Stopped dda Local Exec Bridge (pid=$pid)."
@@ -85,6 +92,7 @@ if [ "$DAEMON" = "1" ]; then
     echo "dda Local Exec Bridge is already running (pid=$pid, state=$STATE_FILE)."
     exit 0
   fi
+  umask 077
   nohup "$NODE_BIN" "$SCRIPT_DIR/local-exec-bridge.mjs" --host 127.0.0.1 --port "$PORT" --root "$PROJECT_ROOT" >"$LOG_FILE" 2>&1 &
   sleep 1
   if pid="$(is_running)"; then

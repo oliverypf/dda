@@ -767,30 +767,69 @@ export const assessRequestRisk = ({ capability, request = {}, workspaceRoot, acc
         || /\|\s*(sudo\s+)?(sh|bash|zsh|dash)\b/.test(lower)) reasons.push('DANGEROUS_PIPE_TO_SHELL');
       const argLowers = args.map((a) => a.toLowerCase());
       const isPython = /^python(?:\d+(?:\.\d+)*)?$/u.test(base);
+      const isPowerShell = base === 'powershell' || base === 'pwsh';
+      const isInterpreterOrShell = INLINE_INTERPRETERS.has(base) || isPython
+        || base === 'py' || base === 'node' || base === 'bun' || base === 'deno'
+        || base === 'bash' || base === 'sh' || base === 'zsh' || base === 'dash'
+        || base === 'cmd' || isPowerShell;
+      const stdinText = typeof request.input === 'string' && request.input.trim().length > 0 ? request.input : '';
+      if (stdinText && isInterpreterOrShell) {
+        const stdinLower = stdinText.toLowerCase();
+        if (hasRecursiveForceRemove(stdinLower) && !reasons.includes('DANGEROUS_RECURSIVE_REMOVE')) {
+          reasons.push('DANGEROUS_RECURSIVE_REMOVE');
+        }
+        if (/(^|\s|[\\/])sudo(\s|$)/.test(stdinLower) && !reasons.includes('DANGEROUS_PRIVILEGE_ESCALATION')) {
+          reasons.push('DANGEROUS_PRIVILEGE_ESCALATION');
+        }
+        if (/\bgit\s+reset\b[\s\S]*--hard\b/.test(stdinLower) && !reasons.includes('DANGEROUS_GIT_RESET_HARD')) {
+          reasons.push('DANGEROUS_GIT_RESET_HARD');
+        }
+        if (/\bgit\s+clean\b[\s\S]*(^|\s)-[a-z]*f/.test(stdinLower) && !reasons.includes('DANGEROUS_GIT_CLEAN_FORCE')) {
+          reasons.push('DANGEROUS_GIT_CLEAN_FORCE');
+        }
+        if ((/\b(curl|wget|fetch)\b[\s\S]*\|\s*(sudo\s+)?(sh|bash|zsh|dash|python[0-9.]*|node|ruby|perl)\b/.test(stdinLower)
+          || /\|\s*(sudo\s+)?(sh|bash|zsh|dash)\b/.test(stdinLower)) && !reasons.includes('DANGEROUS_PIPE_TO_SHELL')) {
+          reasons.push('DANGEROUS_PIPE_TO_SHELL');
+        }
+      }
       if (DELETE_COMMANDS.has(base)) {
         if (args.some((a) => DELETE_RECURSIVE_FLAGS.has(a.toLowerCase()))) reasons.push('DANGEROUS_RECURSIVE_DELETE');
         const operands = args.filter((a) => !DELETE_FLAG_TOKENS.has(a.toLowerCase()));
         if (deletionTargetDangerous(operands, request.cwd, workspaceRoot)) reasons.push('DANGEROUS_DELETE_TARGET');
       }
       // Node inline-code flags (-e/-p/--eval/--print, incl. attached forms
-      // like -eCODE/-pCODE/-peCODE/-epCODE) are only interpreter flags while
-      // Node is still parsing its own options. A direct script entrypoint —
-      // the first argv token being a non-option path (not '-' stdin), or an
-      // explicit '--' followed by a non-stdin token — ends Node's option
-      // processing, so script arguments like `tsc -p tsconfig.json` are not
-      // eval flags. Option-prefixed/ambiguous invocations keep scanning every
-      // arg so option operands can't be misclassified as a script boundary.
+      // like -eCODE/-pCODE/-peCODE/-epCODE, or --import/--loader data:...) are
+      // only interpreter flags while Node is still parsing its own options. A
+      // direct script entrypoint — the first argv token being a non-option path
+      // (not '-' stdin), or an explicit '--' followed by a non-stdin token —
+      // ends Node's option processing, so script arguments like `tsc -p tsconfig.json`
+      // are not eval flags. Option-prefixed/ambiguous invocations keep scanning
+      // every arg so option operands can't be misclassified as a script boundary.
       const nodeInlineDangerous = base === 'node' && (() => {
         let scanEnd = args.length;
         if (args[0] === '--' && args[1] !== undefined && args[1] !== '-') scanEnd = 1;
         else if (args[0] !== undefined && !args[0].startsWith('-')) scanEnd = 0;
-        return argLowers.slice(0, scanEnd).some((a) => INLINE_FLAGS.node.includes(a)
+        const scanned = argLowers.slice(0, scanEnd);
+        return scanned.some((a, idx) => INLINE_FLAGS.node.includes(a)
           || a.startsWith('--eval=') || a.startsWith('--print=')
-          || /^-[ep]{1,2}\S/u.test(a));
+          || /^-[ep]{1,2}\S/u.test(a)
+          || a.startsWith('--import=data:') || a.startsWith('--loader=data:')
+          || ((a === '--import' || a === '--loader') && (scanned[idx + 1] ?? '').startsWith('data:')));
       })();
+      const powershellInlineDangerous = isPowerShell && argLowers.some((a) =>
+        /^-+(?:c|co|com|comm|comma|comman|command|e|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand|f|fi|fil|file)$/u.test(a)
+        || a === '/c' || a === '/command');
+      const bunInlineDangerous = base === 'bun' && argLowers.some((a) =>
+        a === '-e' || a === '--eval' || a.startsWith('--eval=')
+        || a === '-p' || a === '--print' || a.startsWith('--print='));
+      const denoInlineDangerous = base === 'deno' && argLowers[0] === 'eval';
       const inlineFlags = INLINE_FLAGS.default;
-      const inlineInterpreter = nodeInlineDangerous
-        || ((INLINE_INTERPRETERS.has(base) || isPython)
+      const inlineInterpreter = Boolean(stdinText && isInterpreterOrShell)
+        || nodeInlineDangerous
+        || powershellInlineDangerous
+        || bunInlineDangerous
+        || denoInlineDangerous
+        || ((INLINE_INTERPRETERS.has(base) || isPython || base === 'py' || base === 'dash')
           && argLowers.some((a) => inlineFlags.includes(a) || a.startsWith('--eval=')));
       // FULL_ACCESS plus a git work tree replaces the human review for opaque
       // inline scripts. The card cannot establish scope either, and the opened

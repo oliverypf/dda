@@ -129,7 +129,8 @@ const runReadOnlyGit = (cwd, args, { timeoutMs = GIT_READONLY_TIMEOUT_MS, maxByt
 });
 const MAX_MATCH_PREVIEWS = 5;
 const MATCH_PREVIEW_CHARS = 160;
-const SENSITIVE_PATH = /(^|[\\/])(?:\.env(?:\.[^\\/]+)?|credentials?(?:\.[^\\/]+)?|secrets?(?:\.[^\\/]+)?|tokens?(?:\.[^\\/]+)?|passwords?(?:\.[^\\/]+)?|private(?:\.[^\\/]+)?|id_rsa(?:\.[^\\/]+)?)(?:[\\/]|$)/i;
+const SENSITIVE_PATH = /(?:(^|[\\/])(?:\.env(?:\.[^\\/]+)?|\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.netrc|\.npmrc|\.pypirc|\.pgpass|\.git-credentials|credentials?(?:\.[^\\/]+)?|secrets?(?:\.[^\\/]+)?|tokens?(?:\.[^\\/]+)?|passwords?(?:\.[^\\/]+)?|private(?:\.[^\\/]+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.[^\\/]+)?)(?:[\\/]|$)|\.(?:pem|key|p12|pfx|keystore|jks|asc|ppk)$)/iu;
+const isGitMetadataPath = (value) => String(value ?? '').split(/[\\/]/u).some((part) => part.toLowerCase() === '.git');
 
 const contractPath = (value) => value.split(sep).join('/');
 const logWorkspaceFailure = (operation, requestedPath, root, error) => {
@@ -164,7 +165,7 @@ const sameOrChildPath = (base, candidate) => {
 
 const inside = (root, candidate) => {
   const rel = relative(root, candidate);
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('..'));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 };
 
 const digest = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
@@ -563,11 +564,13 @@ export class ReadonlyWorkspace {
     }
     const root = await mappedRealpath(this.root).catch(() => { throw new Error('WORKSPACE_NOT_FOUND'); });
     const normalized = normalizeRelativePath(relativePath);
+    if (isGitMetadataPath(normalized)) throw new Error('SAFETY_WORKSPACE_GIT_METADATA');
     const candidate = resolve(root, normalized || '.');
     const real = await mappedRealpath(candidate).catch(() => null);
     if (!real) throw new Error(`WORKSPACE_NOT_FOUND:${contractPath(normalized || '.')}`);
     if (!inside(root, real)) throw new Error('WORKSPACE_PATH_FORBIDDEN');
     const path = contractPath(relative(root, real));
+    if (isGitMetadataPath(path)) throw new Error('SAFETY_WORKSPACE_GIT_METADATA');
     if (this.#isExcluded(real, path)) throw new Error(`WORKSPACE_EXCLUDED_PATH:${path}`);
     if (SENSITIVE_PATH.test(path)) throw new Error('WORKSPACE_SENSITIVE_PATH');
     const metadata = await stat(real).catch(() => { throw new Error(`WORKSPACE_NOT_FOUND:${path}`); });

@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
 import { readdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { projectPaths } from './windows-path.mjs';
 import { ensureTauriBuildPrerequisites } from './ensure-build-deps.mjs';
@@ -103,7 +103,21 @@ export async function prepareBuildTarget({ path, platform = process.platform, sp
   return { path, backup, disposition: 'RENAMED_LOCKED_TARGET' };
 }
 
-export function runFullLocalBuild({ desktopRoot = projectPaths(import.meta.url).desktopRoot, environment = process.env, spawn = spawnSync, fast = false, stageOnly = false, targetExecutable } = {}) {
+export function parseBuildBundles(argv = []) {
+  const bundles = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === '--bundles' && typeof argv[i + 1] === 'string') {
+      bundles.push(...argv[i + 1].split(','));
+      i += 1;
+    } else if (typeof token === 'string' && token.startsWith('--bundles=')) {
+      bundles.push(...token.slice('--bundles='.length).split(','));
+    }
+  }
+  return [...new Set(bundles.map((item) => item.trim().toLowerCase()).filter(Boolean))];
+}
+
+export function runFullLocalBuild({ desktopRoot = projectPaths(import.meta.url).desktopRoot, environment = process.env, spawn = spawnSync, fast = false, stageOnly = false, bundles = [], targetExecutable } = {}) {
   const target = targetExecutable ?? join(desktopRoot, 'src-tauri', 'target', 'x86_64-pc-windows-msvc', fast ? 'debug' : 'release', 'dda-desktop.exe');
   if (stageOnly) {
     if (!existsSync(target)) {
@@ -113,11 +127,15 @@ export function runFullLocalBuild({ desktopRoot = projectPaths(import.meta.url).
     console.log(`DDA_BUILD_STAGE_ONLY ${JSON.stringify({ version: 1, executable: target })}`);
     return 0;
   }
+  const normalizedBundles = Array.isArray(bundles)
+    ? [...new Set(bundles.map((item) => String(item).trim().toLowerCase()).filter(Boolean))]
+    : [];
   const args = [
     join(desktopRoot, 'node_modules/@tauri-apps/cli/tauri.js'),
     'build', '--target', 'x86_64-pc-windows-msvc'
   ];
   if (fast) args.push('--debug', '--no-bundle');
+  else if (normalizedBundles.length > 0) args.push('--bundles', normalizedBundles.join(','));
   const result = spawn(process.execPath, args, {
     cwd: desktopRoot,
     stdio: 'inherit',
@@ -153,19 +171,46 @@ async function describeWorkspaceExecutable(path, root) {
   } catch { return undefined; }
 }
 
+async function describeBundleInstallers(sourceExecutable, workspaceRoot, bundles) {
+  const profileDir = dirname(sourceExecutable);
+  const found = new Map();
+  const folderSpec = [
+    { kind: 'nsis', dir: join(profileDir, 'bundle', 'nsis'), pattern: /\.exe$/iu },
+    { kind: 'msi', dir: join(profileDir, 'bundle', 'msi'), pattern: /\.msi$/iu }
+  ];
+  for (const { kind, dir, pattern } of folderSpec) {
+    if (bundles.length > 0 && !bundles.includes(kind)) continue;
+    let names;
+    try {
+      names = (await readdir(dir)).filter((name) => pattern.test(name)).sort();
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const info = await describeWorkspaceExecutable(join(dir, name), workspaceRoot);
+      if (info) found.set(info.path, info);
+    }
+  }
+  return found;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const buildStartedAt = Date.now();
   const fast = process.argv.includes('--fast');
+  const bundles = fast ? [] : parseBuildBundles(process.argv.slice(2));
   const forceFullBuild = process.argv.includes('--force') || process.env.DDA_FORCE_FULL_BUILD === '1';
   const { desktopRoot, runtimeRoot, workspaceRoot } = projectPaths(import.meta.url);
   const profile = fast ? 'debug' : 'release';
   const cargoTargetDir = process.env.CARGO_TARGET_DIR?.trim() ? resolve(desktopRoot, 'src-tauri', process.env.CARGO_TARGET_DIR.trim()) : undefined;
   const source = desktopBuildSourceExecutable({ desktopRoot, cargoTargetDir, profile });
   const before = process.platform === 'win32' ? await describeWorkspaceExecutable(source, workspaceRoot) : undefined;
+  const beforeInstallers = process.platform === 'win32' && bundles.length > 0
+    ? await describeBundleInstallers(source, workspaceRoot, bundles)
+    : new Map();
   let stageOnly = process.argv.includes('--stage-only');
   let inputFingerprint;
   let autoIncrementalStageOnly = false;
-  if (!stageOnly && !forceFullBuild && process.platform === 'win32' && before?.sha256) {
+  if (!stageOnly && !forceFullBuild && bundles.length === 0 && process.platform === 'win32' && before?.sha256) {
     inputFingerprint = await computeDesktopBinaryInputFingerprint({ desktopRoot, profile });
     const saved = await readFingerprintMetadata(source);
     if (saved?.fingerprint === inputFingerprint && saved?.exeSha256 === before.sha256 && saved?.profile === profile) {
@@ -215,8 +260,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   const compileStart = Date.now();
   const compileStage = stageOnly ? 'stage_only' : 'tauri_build';
-  emitBuildStage(compileStage, 'started', { profile, fast, autoIncremental: autoIncrementalStageOnly });
-  process.exitCode = runFullLocalBuild({ desktopRoot, fast, stageOnly, targetExecutable: source });
+  emitBuildStage(compileStage, 'started', { profile, fast, bundles, autoIncremental: autoIncrementalStageOnly });
+  process.exitCode = runFullLocalBuild({ desktopRoot, fast, stageOnly, bundles, targetExecutable: source });
   emitBuildStage(compileStage, process.exitCode === 0 ? 'completed' : 'failed', {
     durationMs: Date.now() - compileStart,
     exitCode: process.exitCode
@@ -241,6 +286,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       }
       console.log(`DDA_BUILD_ARTIFACT ${JSON.stringify({ version: 1, path: after.path, sha256: after.sha256,
         disposition: reused ? 'REUSED' : 'GENERATED' })}`);
+    }
+    if (bundles.length > 0) {
+      const afterInstallers = await describeBundleInstallers(source, workspaceRoot, bundles);
+      for (const [installerPath, info] of afterInstallers.entries()) {
+        const prev = beforeInstallers.get(installerPath);
+        const installerReused = Boolean(prev && prev.sha256 === info.sha256
+          && prev.identity.every((value, index) => value === info.identity[index]));
+        console.log(`DDA_BUILD_ARTIFACT ${JSON.stringify({
+          version: 1,
+          path: info.path,
+          sha256: info.sha256,
+          disposition: installerReused ? 'REUSED' : 'GENERATED',
+          installer: true
+        })}`);
+      }
     }
     emitBuildStage('build_total', 'completed', {
       durationMs: Date.now() - buildStartedAt,

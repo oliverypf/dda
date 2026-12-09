@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { controlledBuildEnvironment, runControlledBuild } from './build-controlled.mjs';
-import { fullLocalBuildEnvironment, prepareBuildTarget, runFullLocalBuild } from './build-full-local.mjs';
+import { fullLocalBuildEnvironment, parseBuildBundles, prepareBuildTarget, runFullLocalBuild } from './build-full-local.mjs';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename } from 'node:path';
@@ -50,6 +50,13 @@ test('full local build fixes the release channel without mutating caller environ
   };
   assert.equal(runFullLocalBuild({ desktopRoot, environment: {}, spawn, fast: true }), 3);
   assert.equal(spawnCalls[0].options.env.DDA_BUILD_RELEASE_CHANNEL, 'WINDOWS_FULL_LOCAL');
+  assert.deepEqual(parseBuildBundles(['--bundles', 'nsis', '--bundles=msi,nsis']), ['nsis', 'msi']);
+  assert.equal(runFullLocalBuild({ desktopRoot, environment: {}, spawn, bundles: ['nsis'] }), 3);
+  assert.deepEqual(spawnCalls[1].args, [
+    join(desktopRoot, 'node_modules/@tauri-apps/cli/tauri.js'),
+    'build', '--target', 'x86_64-pc-windows-msvc', '--bundles', 'nsis'
+  ]);
+  assert.equal(spawnCalls[1].options.env.DDA_BUILD_RELEASE_CHANNEL, 'WINDOWS_FULL_LOCAL');
 });
 
 test('stage-only reuses an existing executable without invoking Tauri', async () => {

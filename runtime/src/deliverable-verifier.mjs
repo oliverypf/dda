@@ -19,6 +19,7 @@ const artifactKind = /(?:微?短剧|短视频|宣传片|宣传视频|介绍视�
 const nonDeliverableQuestionOrInspect = /(?:[?？]\s*$|^\s*(?:请|帮我|帮忙)?\s*(?:检查|核验|校验|验证|查看|看看|看一下|读取|分析|总结|梳理|评估|审查|评审|评价|解释|说明|回答|列出|比较|对比|排查|诊断|定位|修复|修好|修正|提交|推送|合并|拉取|编译|构建|打包|运行|执行|测试|安装)\b|^\s*(?:please\s+)?(?:check|verify|inspect|read|review|audit|explain|summari[sz]e|analy[sz]e|compare|diagnose|debug|fix|repair|commit|push|merge|pull|build|compile|run|test|install|what\s+is|why\s+|can\s+you\s+explain)\b)/iu;
 const freshCreationCue = /(?:(?:重新|再)?(?:制作|生成|创建|新建|产出|重做|重写|开发|打造|搭建|渲染)|(?:做|写|画|拍|录|编|出|整)(?:一|新|另)?(?:个|份|部|套|版|篇|段|支|张|页|款)|\b(?:create|generate|produce|make|build|author|develop|render|write)\s+(?:a|an|the|my|our|one|new|another)\s+)/iu;
 const chatOnlyObjectCue = /(?:总结|摘要|分析|说明|解释|回复|回答|问题|建议|意见|评论|评价|审查|清单|列表|诗|诗歌|邮件草稿|文案|话术|范文|作文|征文|文章|散文|记叙文|议论文|读后感|观后感|演讲稿|发言稿|主持稿|心得|体会|周记|日记|故事|提纲|大纲|草稿|书信|信件|\b(?:summary|analysis|explanation|reply|answer|response|review|comment|list|question|poem|essay|composition|article|speech|outline|draft|letter|story|fix|patch|commit\s+message)\b)/iu;
+const buildArtifactObjectCue = /^\s*(?:(?:一个|一份|一下|新版|新的|最新的|可运行的)\s*)*(?:(?:本|这个|当前|该)?(?:项目|仓库|应用|桌面|客户端|软件|程序)(?:的)?\s*)?(?:(?:windows|win(?:32|64)?|macos|darwin|linux|x64|x86_64|arm64|aarch64|release|debug|nsis|msi|wix|dmg|appimage|deb|rpm|tauri|桌面|本地|正式|发行|最新)(?:版)?\s*){0,4}(?:安装包|安装程序|可执行文件|可执行程序|二进制(?:文件)?|发行包|构建产物|编译产物|\b(?:installers?|setup(?:\.exe)?|exe|msi|nsis|dmg|deb|rpm|appimage|binar(?:y|ies)|executables?|build\s+artifacts?|bundles?)\b)\s*$/iu;
 const verificationSidecarPath = /(?:^|\/)\.codex-tmp\/|\.(?:verify|check|audit|lint|test-report)\.json$|\.(?:log|tmp)$/iu;
 const deliverableFilePath = /\.(?:mp4|webm|mov|mkv|avi|mp3|wav|ogg|m4a|html?|svg|png|jpe?g|webp|gif|pdf|pptx?|docx?|xlsx?|csv|tsv|md|txt)$/iu;
 const deliverableDirPath = /(?:^|\/)(?:docs|artifacts|output|outputs|deliverables|dist|public|slides|demos?)\//iu;
@@ -84,7 +85,7 @@ export function isFreshCreationPrompt(prompt) {
     const prefix = trimmed.slice(0, match.index);
     if (documentationRequest.test(prefix)) continue;
     const tail = trimmed.slice(match.index + match[0].length).split(inputCue, 1)[0];
-    if (chatOnlyObjectCue.test(tail)) continue;
+    if (chatOnlyObjectCue.test(tail) || buildArtifactObjectCue.test(tail)) continue;
     return true;
   }
   return false;

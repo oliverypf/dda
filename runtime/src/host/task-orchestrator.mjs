@@ -1047,9 +1047,12 @@ export async function runTask() {
     const r = verifiedBuildTestRequirements(extractAcceptanceCommands({ prompt, envValue: '' }));
     return r.build || r.test;
   };
-  const executableBuildRequest = requestedBuildTest.build && requestedBuildTest.artifact
-    && /^(?:(?:请|帮我|重新|再)?\s*(?:编译|构建|打包)\s*(?:这个项目的|项目的)?\s*(?:exe|可执行文件)|(?:please\s+)?(?:build|compile)\s+(?:the\s+)?exe)[。.!！\s]*$/iu.test(prompt);
-  const ruleTaskClass = executableBuildRequest
+  const executableBuildRequest = requestedBuildTest.build && requestedBuildTest.artifact && !requestedBuildTest.installer
+    && /^(?:(?:请|帮我|重新|再)?\s*(?:编译|构建|打包|生成)\s*(?:这个项目的|项目的)?\s*(?:exe|可执行文件)|(?:please\s+)?(?:build|compile)\s+(?:the\s+)?exe)[。.!！\s]*$/iu.test(prompt);
+  const installerBuildRequest = requestedBuildTest.build && requestedBuildTest.installer
+    && /^(?:(?:请|帮我|重新|再)?\s*(?:生成|打包|构建|编译|制作)\s*(?:这个项目的|项目的|一下)?\s*(?:windows|win(?:32|64)?|x64|nsis|msi|桌面|本地)?\s*(?:安装包|安装程序)|(?:please\s+)?(?:build|package|generate|create)\s+(?:the\s+|a\s+)?(?:windows\s+|nsis\s+|msi\s+)?installer)[。.!！\s]*$/iu.test(prompt);
+  const directBuildRequest = executableBuildRequest || installerBuildRequest;
+  const ruleTaskClass = directBuildRequest
     ? 'desktop_build'
     : isGitCommitOrPushRequest(prompt)
       ? 'git_delivery'
@@ -1268,7 +1271,7 @@ export async function runTask() {
     requiresWorkspaceMutation,
     requiresBuildTestExecution,
     requiresDeliverableCreation,
-    executableBuildRequest,
+    executableBuildRequest: directBuildRequest,
     taskClass,
     recentThreadContext: conversationContext.recentCompactSummary,
     imageCount: inputImages.length,
@@ -1334,7 +1337,7 @@ export async function runTask() {
   if (!deferredWorkspace) {
     setRuntimePhase('WORKSPACE_SNAPSHOT');
     Object.assign(snapshot, await workspace.snapshot(snapshotOptions));
-  } else if (executableBuildRequest
+  } else if (directBuildRequest
     || eagerWorkspaceForGitScope
     || requestedDeliverableSpecs.some(spec => Boolean(spec.path))
     || (resumeRequested && priorEvents.some(event => lineage.has(event.runId) && event.kind === 'TaskFileWritten'))) {
@@ -1365,8 +1368,8 @@ export async function runTask() {
     });
     emitEvent('role.workflows_selected', { roles: selectedRoleWorkflows });
   }
-  const projectBuildCommand = (executableBuildRequest && !resumeRequested)
-    ? await discoverProjectBuildCommand({ workspace, snapshot })
+  const projectBuildCommand = (directBuildRequest && !resumeRequested)
+    ? await discoverProjectBuildCommand({ workspace, snapshot, installer: installerBuildRequest })
     : undefined;
     activeSnapshotDigest = snapshot.snapshotDigest;
     const interruptedResume = resumeRequested && resumeCheckpointStep?.status === 'RUNNING';
@@ -1509,10 +1512,12 @@ export async function runTask() {
         : undefined;
       const stepPrompt = [
         stepGoal,
-        executableBuildRequest
+        directBuildRequest
           ? (buildTestReceipts.some(receipt => receipt.kind === 'BUILD')
               ? 'Use the build process result already observed in this run.'
-              : 'Locate the project build entry in the manifest or build instructions and invoke it with shell.execute in its working directory. Run it even when an executable already exists. Allow enough time for the build. Report its actual exit status and executable path.')
+              : installerBuildRequest
+                ? 'Locate the project installer build entry in the manifest or build instructions and invoke it with shell.execute in its working directory. Run it even when an installer already exists. Allow enough time for the build. Report its actual exit status and installer path.'
+                : 'Locate the project build entry in the manifest or build instructions and invoke it with shell.execute in its working directory. Run it even when an executable already exists. Allow enough time for the build. Report its actual exit status and executable path.')
           : undefined,
         readOnlyStep
           ? 'Use read-only tools. Report supported findings and identify unavailable evidence. If external sources are unavailable, give a qualified answer without searching unrelated files or changing configuration.'
@@ -1619,10 +1624,11 @@ export async function runTask() {
           taskClass: currentTaskClass,
           executionProfile: stepProfile,
           readOnlyStep,
-          buildProcessPending: executableBuildRequest
+          buildProcessPending: directBuildRequest
             ? () => !buildTestReceipts.some(receipt => receipt.kind === 'BUILD') : undefined,
+          buildExpectsInstaller: installerBuildRequest,
           takeProjectBuildCommand: () => {
-            if (!projectBuildCommand || offeredProjectBuild || !executableBuildRequest
+            if (!projectBuildCommand || offeredProjectBuild || !directBuildRequest
               || buildTestReceipts.some(receipt => receipt.kind === 'BUILD')) return undefined;
             offeredProjectBuild = true;
             return projectBuildCommand;
@@ -1780,7 +1786,7 @@ export async function runTask() {
             const consultJev = decisionEngine.enabled && !fastPathDecision && !networkUrlReview;
             const matchesHostProjectBuild = Boolean(
               projectBuildCommand
-              && executableBuildRequest
+              && directBuildRequest
               && call.name === 'shell.execute'
               && call.requestSummary?.env === undefined
               && call.requestSummary?.command === projectBuildCommand.command
@@ -1857,7 +1863,7 @@ export async function runTask() {
                   type: 'runtime_state',
                   claim: JSON.stringify({
                     hostProjectBuildDeclaration: {
-                      source: 'package.json#dda.executableBuildScript',
+                      source: installerBuildRequest ? 'package.json#dda.installerBuildScript' : 'package.json#dda.executableBuildScript',
                       command: projectBuildCommand.command,
                       args: projectBuildCommand.args,
                       cwd: projectBuildCommand.cwd,
@@ -2160,7 +2166,7 @@ export async function runTask() {
         const proposal = canClarify
           ? receiptReportClarification({ text: draft, step, plan: singlePlan, completedSteps,
               claims: buildTest.claims, checks: buildTestChecks, receipts: buildTestReceipts, ruleStatus: verification.status,
-              declaredCommand: projectBuildCommand && executableBuildRequest ? { ...projectBuildCommand, stepId: step.stepId } : undefined }) : undefined;
+              declaredCommand: projectBuildCommand && directBuildRequest ? { ...projectBuildCommand, stepId: step.stepId } : undefined }) : undefined;
         if (proposal) {
           clarifiedReportSteps.add(step.stepId);
           const selection = await decisionEngine.selectCandidates({
@@ -2298,14 +2304,18 @@ export async function runTask() {
             source: `model-answer-${attempt}`, confidence: 0.2 }
         ];
         const ruleVerificationStatus = verification.status;
-        const declaredReceipt = projectBuildCommand && executableBuildRequest
+        const declaredReceipt = projectBuildCommand && directBuildRequest
           ? buildTestReceipts.findLast(receipt => receipt.kind === 'BUILD' && receipt.command === projectBuildCommand.command
             && receipt.cwd === projectBuildCommand.cwd && JSON.stringify(receipt.args) === JSON.stringify(projectBuildCommand.args)) : undefined;
         const executableBuild = declaredReceipt && {
           id: declaredReceipt.id, command: declaredReceipt.command, args: declaredReceipt.args, cwd: declaredReceipt.cwd,
           exitCode: declaredReceipt.exitCode, timedOut: declaredReceipt.timedOut, aborted: declaredReceipt.aborted,
           outputDigest: declaredReceipt.outputDigest,
-          artifacts: declaredReceipt.artifacts.filter(file => !file.installer && /\.exe$/iu.test(file.path))
+          artifacts: declaredReceipt.artifacts.filter(file => (
+            installerBuildRequest
+              ? file.installer === true
+              : (!file.installer && /\.exe$/iu.test(file.path))
+          ))
             .map(({ path, sizeBytes, disposition, sha256 }) => ({ path, sizeBytes, disposition, sha256 }))
         };
         const workspaceRead = undefined;

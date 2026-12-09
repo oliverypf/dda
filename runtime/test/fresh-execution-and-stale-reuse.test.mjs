@@ -44,6 +44,10 @@ test('requestedDeliverables and isFreshCreationPrompt recognize open-ended deliv
     'Write a sample essay about Dongguan',
     '修复 desktop/src/main.ts 的滚动 bug',
     '提交并推送代码',
+    '生成windows安装包',
+    '重新生成 Windows 安装包',
+    '生成 exe',
+    'Generate a Windows installer',
     'Explain how to make a short drama video.'
   ]) {
     assert.deepEqual(requestedDeliverables(nonCreation), [], `requestedDeliverables(${nonCreation})`);

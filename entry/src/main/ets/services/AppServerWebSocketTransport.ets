@@ -433,6 +433,8 @@ export class AppServerWebSocketTransport implements CodexTransport {
         });
         this.emit({ kind: SessionEventKind.ToolStarted, id: requestId, itemId: requestId, threadId: threadId,
           turnId: params.turnId, command: '已拒绝额外权限：鸿蒙端只支持逐项显示的项目内读写路径。' });
+        this.emit({ kind: SessionEventKind.ToolCompleted, id: requestId, itemId: requestId, threadId: threadId,
+          turnId: params.turnId, text: '已拒绝额外权限' });
         return;
       }
     }

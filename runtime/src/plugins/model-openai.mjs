@@ -550,7 +550,13 @@ const createChatToolState = () => {
     if (typeof item?.type === 'string' && item.type) state.type = item.type;
     const fn = item?.function;
     if (fn && typeof fn === 'object') {
-      if (typeof fn.name === 'string' && fn.name) state.name = fn.name;
+      if (typeof fn.name === 'string' && fn.name) {
+        if (item.__replaceArguments || !state.name || fn.name.startsWith(state.name)) {
+          state.name = fn.name;
+        } else {
+          state.name += fn.name;
+        }
+      }
       if (typeof fn.arguments === 'string') {
         if (item.__replaceArguments) {
           state.arguments = fn.arguments;

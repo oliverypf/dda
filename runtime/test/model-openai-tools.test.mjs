@@ -456,3 +456,33 @@ test('forwards maxTokens and deduplicates placeholder/replayed Chat Completions 
   assert.equal(toolChunk.name, 'presentation.patch');
   assert.equal(toolChunk.arguments, '{"ops":[],"path":"docs/demo.pptx"}');
 });
+
+test('reassembles chunked Chat Completions tool-call function.name deltas without duplicating repeated names', async (t) => {
+  const server = createServer(async (request, response) => {
+    for await (const _chunk of request) { /* drain */ }
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_split_1', type: 'function', function: { name: 'hmc_workspace', arguments: '' } }] }, finish_reason: null }] })}\n\n`);
+    response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: '_x2e_list', arguments: '{}' } }] }, finish_reason: null }] })}\n\n`);
+    response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { name: 'hmc_workspace_x2e_list', arguments: '' } }] }, finish_reason: null }] })}\n\n`);
+    response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
+  });
+  t.after(() => server.close());
+  await listenOnFetchablePort(server);
+  const address = server.address();
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(createOpenAICompatiblePlugin({
+    protocol: 'chat-completions',
+    endpoint: `http://127.0.0.1:${address.port}/chat/completions`,
+    apiKeyEnv: 'DDA_TEST_OPENAI_SPLIT_NAME_KEY'
+  }));
+  process.env.DDA_TEST_OPENAI_SPLIT_NAME_KEY = 'key';
+  t.after(() => { delete process.env.DDA_TEST_OPENAI_SPLIT_NAME_KEY; });
+  const chunks = await readChunks(root.modelProvider, {
+    messages: [{ role: 'user', content: 'list workspace' }]
+  });
+  const toolChunk = chunks.find((chunk) => chunk.type === 'tool-call');
+  assert.ok(toolChunk);
+  assert.equal(toolChunk.name, 'workspace.list');
+  assert.equal(toolChunk.arguments, '{}');
+});

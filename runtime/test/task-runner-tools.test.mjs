@@ -1493,6 +1493,7 @@ test('task-runner clamps over-maximum readonly workspace bounds while still reje
 
 test('buildExposedToolNameResolver canonicalizes separator variants only for exposed unambiguous tools', () => {
   const resolve = buildExposedToolNameResolver([
+    { name: 'workspace.list' },
     { name: 'workspace.read' },
     { name: 'workspace.read_many' },
     { name: 'workspace.git_log' },
@@ -1503,15 +1504,29 @@ test('buildExposedToolNameResolver canonicalizes separator variants only for exp
   assert.equal(resolve('workspace_read'), 'workspace.read');
   assert.equal(resolve('hmc_workspace_read'), 'workspace.read');
   assert.equal(resolve('hmc_workspace_x2e_read'), 'workspace.read');
+  assert.equal(resolve('workspace_x2e_list'), 'workspace.list');
+  assert.equal(resolve('hmc_hmc_workspace_x2e_list'), 'workspace.list');
+  assert.equal(resolve('workspace_wo_list'), 'workspace.list');
+  assert.equal(resolve('workspace.wo.list'), 'workspace.list');
+  assert.equal(resolve('hmc_workspace_wo_list'), 'workspace.list');
+  assert.equal(resolve('hmc_workspace_x2e_wo_list'), 'workspace.list');
+  assert.equal(resolve('workspaceWoList'), 'workspace.list');
+  assert.equal(resolve('workspace_x2_e_list'), 'workspace.list');
+  assert.equal(resolve('workspace_workspace_list'), 'workspace.list');
+  assert.equal(resolve('wo_workspace_list'), 'workspace.list');
+  assert.equal(resolve('workspace_wo_read_many'), 'workspace.read_many');
   assert.equal(resolve('workspace-read'), 'workspace.read');
   assert.equal(resolve('WORKSPACE_READ'), 'workspace.read');
   assert.equal(resolve('workspace_read_many'), 'workspace.read_many');
   assert.equal(resolve('workspace_git_log'), 'workspace.git_log');
   // Hidden / unexposed tools are never synthesized or matched.
   assert.equal(resolve('file_write'), 'file_write');
+  assert.equal(resolve('file_wo_write'), 'file_wo_write');
   assert.equal(resolve('kernel_workspace_read'), 'kernel_workspace_read');
+  assert.equal(resolve('workspace_delete_list'), 'workspace_delete_list');
   // Ambiguous separator collisions are never remapped.
   assert.equal(resolve('a_b'), 'a_b');
+  assert.equal(resolve('a_wo_b'), 'a_wo_b');
 });
 
 test('task-runner canonicalizes workspace_read to workspace.read and lists available tools on genuine TOOL_NOT_FOUND', async t => {

@@ -14,14 +14,17 @@
 ## 构建命令（在 `desktop/` 目录执行）
 
 ```powershell
-npm install                      # 前端/CLI 依赖（首次）
-npm run runtime:install          # 随包 runtime 依赖（首次，缺失 runtime/node_modules 时）
-npm run build:windows:full-local # 完整本地构建：Tauri CLI build --target x86_64-pc-windows-msvc（release + bundle）
+npm install                       # 前端/CLI 依赖（首次）
+npm run runtime:install           # 随包 runtime 依赖（首次，缺失 runtime/node_modules 时）
+npm run build:windows:full-local  # 完整本地构建：生成 release exe 并 stage 可运行目录（tauri.conf.json bundle.targets=[]）
+npm run build:windows:installer   # 生成 Windows NSIS 安装包（build-full-local.mjs --bundles nsis）
 ```
 
-- `build:windows:full-local`（`desktop/scripts/build-full-local.mjs`）：设置 `DDA_BUILD_RELEASE_CHANNEL=WINDOWS_FULL_LOCAL`，成功后 `stage-desktop-build.mjs` 输出可运行目录并打印 `staged runnable desktop: <path>`。
+- `build:windows:full-local`（`desktop/scripts/build-full-local.mjs`）：设置 `DDA_BUILD_RELEASE_CHANNEL=WINDOWS_FULL_LOCAL`，自动检查依赖、处理被占用 exe 改名让位，成功后 `stage-desktop-build.mjs` 输出可运行目录并打印 `staged runnable desktop: <path>`。
+- `build:windows:installer`：复用 `build-full-local.mjs --bundles nsis`，在产出 exe 与 staged 目录的同时生成 `release/bundle/nsis/dda_0.1.0_x64-setup.exe`。
 - `npm run build:exe`：仅生成 release exe（`tauri build --no-bundle`，经 VsDevCmd 初始化）。
 - `npm run build:windows:full-local:fast`：`--debug --no-bundle` 快速变体，产物为 debug exe。
+- **Windows ARM64 说明**：若当前 Node 为 ARM64（`process.arch === 'arm64'`），`npm install` 会自动安装 `@tauri-apps/cli-win32-arm64-msvc`，该原生绑定可直接交叉编译 `--target x86_64-pc-windows-msvc`，**不要**再执行 `npm install @tauri-apps/cli-win32-x64-msvc`（会触发 `EBADPLATFORM` 报错）。下方 2026-11-13 历史记录仅对应 x64 Node 环境。
 
 ## 依赖版本（desktop/package.json）
 

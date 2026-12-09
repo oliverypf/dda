@@ -2392,9 +2392,13 @@ const statusDisplayLabel = (value: unknown, fallback = '状态未读取'): strin
   return labels[key] ?? (key ? humanizeCode(value, fallback) : fallback);
 };
 
-const toolDisplayLabel = (value: unknown): string => {
+const toolDisplayLabel = (value: unknown, errorCode?: unknown): string => {
   const key = normalizeToolDisplayKey(value);
-  return TOOL_ACTION_LABELS[key] ?? humanizeCode(value, '受控工具');
+  if (TOOL_ACTION_LABELS[key]) return TOOL_ACTION_LABELS[key];
+  if (typeof errorCode === 'string' && errorCode.toUpperCase() === 'TOOL_NOT_FOUND' && typeof value === 'string' && value.trim()) {
+    return value.trim();
+  }
+  return humanizeCode(value, '受控工具');
 };
 
 const reasonDisplayLabel = (value: unknown): string => {
@@ -3740,7 +3744,7 @@ const processResultHtml = (item: TimelineItem, grouped = false): string => {
 
 const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
   const toolName = item.toolName ?? 'tool';
-  const toolLabel = toolDisplayLabel(toolName);
+  const toolLabel = toolDisplayLabel(toolName, item.failureReasonCode);
   const isRunning = item.status === 'STREAMING' || item.status === 'PENDING';
   const awaitingApproval = isRunning && Boolean(item.awaitingApproval);
   const isSuccess = item.status === 'COMPLETE';
@@ -6851,7 +6855,7 @@ const runtimeEventText = (event: RuntimeEvent): string => {
     const reason = typeof payload.error === 'string' ? payload.error : typeof payload.message === 'string' ? payload.message : typeof payload.reason === 'string' ? payload.reason : '';
     const code = typeof payload.errorCode === 'string' ? payload.errorCode : '';
     const detail = [code ? reasonDisplayLabel(code) : '', reason].filter(Boolean).join('：');
-    if (typeof payload.name === 'string') return detail ? `${toolDisplayLabel(payload.name)}失败：${detail}` : `${toolDisplayLabel(payload.name)}失败`;
+    if (typeof payload.name === 'string') return detail ? `${toolDisplayLabel(payload.name, code)}失败：${detail}` : `${toolDisplayLabel(payload.name, code)}失败`;
     if (detail) return detail;
   }
   if (typeof payload.name === 'string') {
@@ -6991,10 +6995,10 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
     case 'ToolActionNotExecuted':
     case 'ToolInvocationCompleted': {
       const rawToolName = text(payload.toolName, text(payload.name, '受控工具'));
-      const toolName = toolDisplayLabel(rawToolName);
       const failure = payload.ok === false || text(payload.status, '').toUpperCase() === 'FAILED';
       const rawErrorCode = text(payload.errorCode, '');
       const errorCode = rawErrorCode || (failure && isSearchCommandNoMatchEvent(payload, rawToolName) ? 'SEARCH_NO_MATCH' : '');
+      const toolName = toolDisplayLabel(rawToolName, errorCode);
       const failureClass = failure ? toolOutcomeClassForEvent({ ...payload, name: rawToolName, ...(errorCode ? { errorCode } : {}) }) : undefined;
       const message = text(payload.message, '');
       const outputChars = number(payload.outputChars);
@@ -7327,7 +7331,6 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
   const callId = typeof payload.id === 'string' ? payload.id : '';
   const rawName = typeof payload.name === 'string' ? payload.name : typeof payload.toolName === 'string' ? payload.toolName : '';
   if (!callId && !rawName) return undefined;
-  const toolName = toolDisplayLabel(rawName);
   const isResult = event.kind === 'tool.result';
   const failed = isResult && payload.ok === false;
   const outputChars = typeof payload.outputChars === 'number' && Number.isFinite(payload.outputChars) ? payload.outputChars : undefined;
@@ -7335,6 +7338,7 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
   const toolPayload = payload as Record<string, unknown>;
   const rawErrorCode = typeof payload.errorCode === 'string' ? payload.errorCode : '';
   const errorCode = rawErrorCode || (failed && isSearchCommandNoMatchEvent(toolPayload, rawName) ? 'SEARCH_NO_MATCH' : '');
+  const toolName = toolDisplayLabel(rawName, errorCode);
   const failureClass = failed ? toolOutcomeClassForEvent({ ...toolPayload, name: rawName, ...(errorCode ? { errorCode } : {}) }) : undefined;
   const digest = typeof payload.outputDigest === 'string' ? payload.outputDigest : undefined;
   const timedOut = failed && payload.timedOut === true;

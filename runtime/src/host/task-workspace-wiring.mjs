@@ -213,15 +213,17 @@ export function buildHostProtectedPaths({
 
 /**
  * Inspect top-level / single-nested package.json manifests for an explicit
- * `dda.executableBuildScript` declaration.
+ * `dda.executableBuildScript` (or `dda.installerBuildScript` when building an
+ * installer) declaration.
  */
-export async function discoverProjectBuildCommand({ workspace, snapshot }) {
+export async function discoverProjectBuildCommand({ workspace, snapshot, installer = false }) {
   const targets = [];
+  const field = installer ? 'installerBuildScript' : 'executableBuildScript';
   for (const entry of (snapshot?.entries ?? []).filter((item) => /^(?:[^/\\]+[/\\])?package\.json$/u.test(item.path))) {
     if (await workspace.checkPathScope(entry.path) !== 'IN_WORKSPACE') continue;
     try {
       const manifest = JSON.parse((await workspace.read(entry.path)).content);
-      const script = manifest?.dda?.executableBuildScript;
+      const script = manifest?.dda?.[field];
       if (typeof script === 'string' && /^build(?:$|:[\w:-]{1,80}$)/u.test(script)
         && typeof manifest.scripts?.[script] === 'string') {
         targets.push({ command: 'npm', args: ['run', script], cwd: dirname(entry.path), timeoutMs: 1200000 });

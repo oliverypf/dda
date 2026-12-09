@@ -105,6 +105,7 @@ interface TimelineEntry {
   id: string;
   isGroup: boolean;
   groupKey?: string;
+  groupExpanded?: boolean;
   message?: ChatMessage;
   groupItems?: ChatMessage[];
   groupSummary?: string;
@@ -306,7 +307,11 @@ struct Index {
     inputTokens: 0, outputTokens: 0, cachedTokens: 0
   };
   @State activeStatsTab: string = ''; // '' | 'session' | 'tokens' | 'context'
+  @State activeToolIds: string[] = [];
+  @State expandedToolGroups: string[] = [];
   @State collapsedToolGroups: string[] = [];
+  @State expandedSingleToolIds: string[] = [];
+  @State collapsedSingleToolIds: string[] = [];
   @State activeThinkingId: string = '';
   @State expandedThinkingIds: string[] = [];
   @State collapsedThinkingIds: string[] = [];
@@ -541,7 +546,11 @@ struct Index {
       latestInputTokens: task.metrics.latestInputTokens
     } : { calls: 0, steps: 0, failures: 0, modelDurationMs: 0, toolDurationMs: 0, ttftMs: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
     this.messages = task.messages.slice();
+    this.activeToolIds = [];
+    this.expandedToolGroups = [];
     this.collapsedToolGroups = [];
+    this.expandedSingleToolIds = [];
+    this.collapsedSingleToolIds = [];
     this.activeThinkingId = '';
     this.expandedThinkingIds = [];
     this.collapsedThinkingIds = [];
@@ -2924,30 +2933,149 @@ struct Index {
           }
           const parts = Object.keys(counts).map((k: string): string => k + ' ×' + counts[k]);
           const stableGroupKey = 'grp-' + slice[0].id;
+          const groupActive = this.isToolGroupActive(slice);
+          const groupExpanded = this.isToolGroupExpanded(stableGroupKey, slice);
           entries.push({
-            id: stableGroupKey + '-' + slice.length + '-' + totalChars,
+            id: stableGroupKey + '-' + slice.length + '-' + totalChars + ':' + (groupExpanded ? '1' : '0') + ':' + (groupActive ? '1' : '0'),
             isGroup: true,
             groupKey: stableGroupKey,
+            groupExpanded: groupExpanded,
             groupItems: slice,
-            groupSummary: '已完成 ' + slice.length + ' 项操作 · ' + parts.join('、')
+            groupSummary: this.toolGroupSummary(slice, parts, groupActive)
           });
           i = j;
           continue;
         }
       }
-      const thinkingSuffix = msg.role === MessageRole.Assistant ?
-        ':' + (this.isThinkingExpanded(msg) ? '1' : '0') + ':' + (this.isThinkingActive(msg) ? '1' : '0') : '';
-      entries.push({ id: msg.id + ':' + msg.text.length + ':' + (msg.thinkingText?.length ?? 0) + thinkingSuffix, isGroup: false, message: msg });
+      const stateSuffix = msg.role === MessageRole.Assistant ?
+        ':' + (this.isThinkingExpanded(msg) ? '1' : '0') + ':' + (this.isThinkingActive(msg) ? '1' : '0') :
+        msg.role === MessageRole.Tool ?
+          ':' + (this.isSingleToolExpanded(msg) ? '1' : '0') + ':' + (this.isToolActive(msg) ? '1' : '0') + ':' +
+          (this.expandedToolIds.includes(msg.id) ? '1' : '0') : '';
+      entries.push({ id: msg.id + ':' + msg.text.length + ':' + (msg.thinkingText?.length ?? 0) + stateSuffix, isGroup: false, message: msg });
       i++;
     }
     return entries;
   }
 
-  private toggleToolGroup(groupKey: string): void {
-    if (this.collapsedToolGroups.includes(groupKey)) {
-      this.collapsedToolGroups = this.collapsedToolGroups.filter((id: string) => id !== groupKey);
+  private isToolActive(message: ChatMessage): boolean {
+    if (!this.isBusy) { return false; }
+    return this.activeToolIds.includes(message.id);
+  }
+
+  private isToolGroupActive(items: ChatMessage[]): boolean {
+    if (!this.isBusy || this.activeToolIds.length === 0) { return false; }
+    for (const item of items) {
+      if (this.activeToolIds.includes(item.id)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isToolGroupExpanded(groupKey: string, items: ChatMessage[]): boolean {
+    if (this.isToolGroupActive(items)) {
+      return !this.collapsedToolGroups.includes(groupKey);
+    }
+    return this.expandedToolGroups.includes(groupKey);
+  }
+
+  private isSingleToolExpanded(message: ChatMessage): boolean {
+    if (this.isToolActive(message)) {
+      return !this.collapsedSingleToolIds.includes(message.id);
+    }
+    return this.expandedSingleToolIds.includes(message.id);
+  }
+
+  private startActiveTool(toolId: string): void {
+    if (!toolId) { return; }
+    if (!this.activeToolIds.includes(toolId)) {
+      this.activeToolIds = this.activeToolIds.concat([toolId]);
+    }
+  }
+
+  private finishActiveTool(toolId: string): void {
+    if (toolId && this.activeToolIds.includes(toolId)) {
+      this.activeToolIds = this.activeToolIds.filter((id: string) => id !== toolId);
+    }
+    if (toolId && this.activeToolId === toolId) {
+      this.activeToolId = '';
+    }
+  }
+
+  private finishActiveTools(): void {
+    if (this.activeToolIds.length > 0) {
+      this.activeToolIds = [];
+    }
+    this.activeToolId = '';
+  }
+
+  private toolGroupSummary(items: ChatMessage[], parts: string[], active: boolean): string {
+    if (active) {
+      let runningItem: ChatMessage | undefined = undefined;
+      for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+        if (this.activeToolIds.includes(items[idx].id)) {
+          runningItem = items[idx];
+          break;
+        }
+      }
+      const label = runningItem?.toolName ? toolActionLabel(runningItem.toolName) : (runningItem?.title ?? '执行操作');
+      const runningLabel = label.startsWith('正在') ? label : '正在' + label;
+      return runningLabel + ' · 共 ' + items.length + ' 项操作';
+    }
+    return '已完成 ' + items.length + ' 项操作 · ' + parts.join('、');
+  }
+
+  private toolPreviewLine(text: string): string {
+    const lines = text.split('\n');
+    for (const raw of lines) {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0) {
+        return trimmed.length > 48 ? trimmed.slice(0, 48) + '…' : trimmed;
+      }
+    }
+    return '';
+  }
+
+  private singleToolSummary(message: ChatMessage): string {
+    const label = message.toolName ? toolActionLabel(message.toolName) : (message.title ?? '工具调用');
+    const preview = this.toolPreviewLine(message.text);
+    const prefix = this.isToolActive(message) ?
+      (label.startsWith('正在') ? label : '正在' + label) :
+      '已完成 · ' + label;
+    return preview ? prefix + ' · ' + preview : prefix;
+  }
+
+  private toggleToolGroup(groupKey: string, items: ChatMessage[]): void {
+    if (this.isToolGroupActive(items)) {
+      if (this.collapsedToolGroups.includes(groupKey)) {
+        this.collapsedToolGroups = this.collapsedToolGroups.filter((id: string) => id !== groupKey);
+      } else {
+        this.collapsedToolGroups = this.collapsedToolGroups.concat([groupKey]);
+      }
+      return;
+    }
+    if (this.expandedToolGroups.includes(groupKey)) {
+      this.expandedToolGroups = this.expandedToolGroups.filter((id: string) => id !== groupKey);
     } else {
-      this.collapsedToolGroups = this.collapsedToolGroups.concat([groupKey]);
+      this.expandedToolGroups = this.expandedToolGroups.concat([groupKey]);
+    }
+  }
+
+  private toggleSingleTool(messageId: string): void {
+    const target = this.messages.find((m: ChatMessage) => m.id === messageId);
+    if (target && this.isToolActive(target)) {
+      if (this.collapsedSingleToolIds.includes(messageId)) {
+        this.collapsedSingleToolIds = this.collapsedSingleToolIds.filter((id: string) => id !== messageId);
+      } else {
+        this.collapsedSingleToolIds = this.collapsedSingleToolIds.concat([messageId]);
+      }
+      return;
+    }
+    if (this.expandedSingleToolIds.includes(messageId)) {
+      this.expandedSingleToolIds = this.expandedSingleToolIds.filter((id: string) => id !== messageId);
+    } else {
+      this.expandedSingleToolIds = this.expandedSingleToolIds.concat([messageId]);
     }
   }
 
@@ -3112,7 +3240,8 @@ struct Index {
           Column() {
             ForEach(this.groupedTimelineEntries(), (entry: TimelineEntry) => {
               if (entry.isGroup && entry.groupItems) {
-                this.buildToolGroup(entry.groupKey ?? entry.id, entry.groupSummary ?? '', entry.groupItems);
+                this.buildToolGroup(entry.groupKey ?? entry.id, entry.groupSummary ?? '', entry.groupItems,
+                  entry.groupExpanded === true);
               } else if (entry.message) {
                 this.buildMessage(entry.message);
               }
@@ -3144,19 +3273,19 @@ struct Index {
   }
 
   @Builder
-  private buildToolGroup(groupKey: string, summary: string, items: ChatMessage[]) {
+  private buildToolGroup(groupKey: string, summary: string, items: ChatMessage[], expanded: boolean) {
     Column({ space: 6 }) {
       Row({ space: 8 }) {
         this.icon('terminal', 14, $r('app.color.wb_secondary'));
         Text(summary).fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
-        Text(!this.collapsedToolGroups.includes(groupKey) ? '收起' : '展开详情')
+        Text(expanded ? '收起' : '展开详情')
           .fontSize(11).fontColor($r('app.color.wb_accent_text'));
       }.width('100%').padding(10).borderRadius(6)
         .backgroundColor($r('app.color.wb_surface'))
         .border({ width: 1, color: $r('app.color.wb_border') })
-        .onClick(() => this.toggleToolGroup(groupKey));
+        .onClick(() => this.toggleToolGroup(groupKey, items));
 
-      if (!this.collapsedToolGroups.includes(groupKey)) {
+      if (expanded) {
         Column({ space: 6 }) {
           ForEach(items, (item: ChatMessage) => {
             Column({ space: 4 }) {
@@ -3200,18 +3329,33 @@ struct Index {
         }
         if (message.role === MessageRole.Tool) {
           Column({ space: 6 }) {
-            Text(this.toolDisplayText(message)).width('100%').fontFamily('monospace')
-              .fontSize(12).lineHeight(18).fontColor($r('app.color.wb_text')).copyOption(CopyOptions.LocalDevice);
-            if (this.isLongToolOutput(message.text)) {
-              Row() {
-                Text(this.expandedToolIds.includes(message.id) ? '收起输出' : '展开全部输出')
-                  .fontSize(11).fontColor($r('app.color.wb_accent_text'))
-                  .onClick(() => { this.toggleToolOutput(message.id); });
-              }.width('100%').justifyContent(FlexAlign.End);
+            Row({ space: 8 }) {
+              Text(this.singleToolSummary(message))
+                .fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'))
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1);
+              Text(this.isSingleToolExpanded(message) ? '收起' : '展开详情')
+                .fontSize(11).fontColor($r('app.color.wb_accent_text'));
+            }.width('100%').padding(9).borderRadius(6)
+              .backgroundColor($r('app.color.wb_surface'))
+              .border({ width: 1, color: $r('app.color.wb_border') })
+              .onClick(() => { this.toggleSingleTool(message.id); });
+
+            if (this.isSingleToolExpanded(message)) {
+              Column({ space: 6 }) {
+                Text(this.toolDisplayText(message)).width('100%').fontFamily('monospace')
+                  .fontSize(12).lineHeight(18).fontColor($r('app.color.wb_text')).copyOption(CopyOptions.LocalDevice);
+                if (this.isLongToolOutput(message.text)) {
+                  Row() {
+                    Text(this.expandedToolIds.includes(message.id) ? '收起输出' : '展开全部输出')
+                      .fontSize(11).fontColor($r('app.color.wb_accent_text'))
+                      .onClick(() => { this.toggleToolOutput(message.id); });
+                  }.width('100%').justifyContent(FlexAlign.End);
+                }
+              }.width('100%').alignItems(HorizontalAlign.Start).padding(9)
+                .backgroundColor($r('app.color.wb_surface'))
+                .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
             }
-          }.width('100%').alignItems(HorizontalAlign.Start).padding(9)
-            .backgroundColor($r('app.color.wb_surface'))
-            .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
+          }.width('100%').alignItems(HorizontalAlign.Start);
         } else if (message.role === MessageRole.System) {
           Text(message.text).fontSize(13).lineHeight(20).fontColor($r('app.color.wb_red'))
             .copyOption(CopyOptions.LocalDevice);
@@ -3712,6 +3856,8 @@ struct Index {
     if (this.preparingTurn) {
       this.sendSequence++;
       this.preparingTurn = false;
+      this.finishActiveThinking();
+      this.finishActiveTools();
       this.isBusy = false;
       this.statusText = '任务已取消';
       this.queueSave();
@@ -3958,6 +4104,8 @@ struct Index {
       if (sendId !== this.sendSequence || !this.pageActive) { return; }
       this.preparingTurn = false;
       if (keepFocus) { this.requestComposerFocus(20); }
+      this.finishActiveThinking();
+      this.finishActiveTools();
       this.isBusy = false;
       this.hasApproval = false;
       this.hasClarification = false;
@@ -4132,7 +4280,11 @@ struct Index {
     this.focusedRunId = '';
     this.routeFailureText = '';
     this.messages = [];
+    this.activeToolIds = [];
+    this.expandedToolGroups = [];
     this.collapsedToolGroups = [];
+    this.expandedSingleToolIds = [];
+    this.collapsedSingleToolIds = [];
     this.activeThinkingId = '';
     this.expandedThinkingIds = [];
     this.collapsedThinkingIds = [];
@@ -4259,6 +4411,8 @@ struct Index {
         this.connectionState = event.state ?? ConnectionState.Disconnected;
         this.statusText = event.text ?? this.connectionState;
         if (this.connectionState === ConnectionState.Error || this.connectionState === ConnectionState.Disconnected) {
+          this.finishActiveThinking();
+          this.finishActiveTools();
           this.isBusy = false; this.hasApproval = false; this.hasClarification = false;
         }
         break;
@@ -4277,7 +4431,7 @@ struct Index {
           this.persistNow().catch((error: Error) => { this.inputNotice = '本机记录保存失败：' + error.message; });
         }
         this.activeAssistantId = '';
-        this.activeToolId = '';
+        this.finishActiveTools();
         break;
       case SessionEventKind.RoleActivity:
         this.statusText = event.text ?? '角色编排中';
@@ -4308,9 +4462,11 @@ struct Index {
         });
         break;
       case SessionEventKind.ThinkingDelta:
+        this.finishActiveTools();
         this.appendThinkingDelta(event);
         break;
       case SessionEventKind.AssistantDelta:
+        this.finishActiveTools();
         if (this.firstTokenMs === 0 && this.turnStartMs > 0) {
           this.firstTokenMs = Math.max(1, Date.now() - this.turnStartMs);
         }
@@ -4319,6 +4475,7 @@ struct Index {
       case SessionEventKind.ToolStarted:
         this.finishActiveThinking();
         this.activeToolId = event.itemId ?? event.id;
+        this.startActiveTool(this.activeToolId);
         this.toolStartMs = Date.now();
         this.toolStartMap.set(this.activeToolId, this.toolStartMs);
         this.sessionMetrics = {
@@ -4381,7 +4538,8 @@ struct Index {
         break;
       case SessionEventKind.ToolCompleted:
         {
-          const completedToolId = event.itemId ?? event.id ?? this.activeToolId;
+          const completedToolId = event.itemId ?? (this.activeToolIds.includes(event.id) ? event.id : this.activeToolId);
+          this.finishActiveTool(completedToolId);
           const startedAt = this.toolStartMap.get(completedToolId) ?? this.toolStartMs;
           this.toolStartMap.delete(completedToolId);
           if (startedAt > 0) {
@@ -4438,6 +4596,7 @@ struct Index {
         break;
       case SessionEventKind.TurnCompleted:
         this.finishActiveThinking();
+        this.finishActiveTools();
         this.isBusy = false;
         this.hasApproval = false;
         this.approvalConfirmPending = '';
@@ -4478,6 +4637,7 @@ struct Index {
         break;
       case SessionEventKind.Error:
         this.finishActiveThinking();
+        this.finishActiveTools();
         this.isBusy = false;
         this.hasApproval = false;
         this.approvalConfirmPending = '';

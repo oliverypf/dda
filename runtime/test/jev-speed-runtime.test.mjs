@@ -501,6 +501,43 @@ test('the declared executable build runs once through the process gate with an e
   assert.equal(payload.buildTest.items[2].results[0].sizeBytes, 7);
 });
 
+test('the declared installer build runs directly in round 1 for 生成windows安装包', async (t) => {
+  const { result, jev } = await scenario(t, {
+    env: await buildTestFixtureAccess(), agentMode: 'multi', prompt: '生成windows安装包',
+    leaseCapabilities: 'shell.execute', leaseCommands: 'npm', answerText: '不应走到模型总结。',
+    plan: JSON.stringify({ steps: [{ stepId: 'inspect-old', summary: 'Check installer', actionKind: 'READ' }] }),
+    toolCalls: async workspace => {
+      await writeFile(join(workspace, 'package.json'), JSON.stringify({
+        scripts: {
+          'build:exe': 'node build-exe.mjs',
+          'build:installer': 'node build-installer.mjs'
+        },
+        dda: {
+          executableBuildScript: 'build:exe',
+          installerBuildScript: 'build:installer'
+        }
+      }));
+      await writeFile(join(workspace, 'build-installer.mjs'), [
+        "import { createHash } from 'node:crypto';",
+        "import { writeFileSync } from 'node:fs';",
+        "const body = 'installer-binary';",
+        "writeFileSync('dda_0.1.0_x64-setup.exe', body);",
+        "const sha256 = 'sha256:' + createHash('sha256').update(body).digest('hex');",
+        "console.log('DDA_BUILD_ARTIFACT ' + JSON.stringify({ version: 1, path: 'dda_0.1.0_x64-setup.exe', sha256, disposition: 'GENERATED', installer: true }));"
+      ].join('\n'));
+      return [];
+    }
+  });
+  const payload = lastJsonLine(result.stdout);
+  assert.equal(payload.ok, true, JSON.stringify({ error: payload.error, verification: payload.verification }));
+  assert.match(payload.text, /退出码：0/u);
+  assert.match(payload.text, /安装包：dda_0\.1\.0_x64-setup\.exe/u);
+  assert.deepEqual(jev.actionGateTools.filter(tool => tool === 'shell.execute'), ['shell.execute']);
+  assert.deepEqual(payload.buildTest.items[0].results[0].args, ['run', 'build:installer']);
+  assert.equal(payload.buildTest.items[0].results[0].exitCode, 0);
+  assert.equal(payload.buildTest.items[2].results[0].path, 'dda_0.1.0_x64-setup.exe');
+});
+
 test('declared executable build proceeds under FULL_ACCESS even when JEV returns REQUEST_EVIDENCE', async (t) => {
   const { result, jev, model } = await scenario(t, {
     env: await buildTestFixtureAccess(), agentMode: 'multi', prompt: '编译exe',

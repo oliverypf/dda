@@ -1263,10 +1263,29 @@ export const normalizeWorkspacePathArg = (rawPath, workspaceRoot, allowOutside =
   return trimmed.replace(/^[\\/]+/, '');
 };
 
+const decodeBareHexEscapes = (value) => value.replace(/_x([0-9a-f]{2,4})_/gi, (match, code) => {
+  try {
+    return String.fromCodePoint(Number.parseInt(code, 16));
+  } catch {
+    return match;
+  }
+});
+
+const isEncodingGlitchToken = (token) => /^(?:x[0-9a-f]{0,4}|[0-9a-f]{1,2}|hmc|dot)$/iu.test(token);
+
+const isPlausibleToolNameGlitchToken = (token, namespace) => {
+  if (!token) return false;
+  if (namespace && namespace.startsWith(token)) return true;
+  if (isEncodingGlitchToken(token)) return true;
+  return /^[a-z0-9]{1,3}$/iu.test(token);
+};
+
 /**
  * Resolve model-emitted tool-name variants (such as `workspace_read`,
- * `hmc_workspace_read`, or un-decoded `hmc_workspace_x2e_read`) back to the
- * canonical name in the currently exposed tool list.
+ * `hmc_workspace_read`, un-decoded `hmc_workspace_x2e_read`, bare
+ * `workspace_x2e_read`, or fast-model token stutters like `workspace_wo_list` /
+ * `workspace.wo.list`) back to the canonical name in the currently exposed tool
+ * list.
  *
  * Security invariant: only tools explicitly present in `exposedTools` can be
  * matched, and ambiguous aliases are never remapped. Hidden or disallowed tools
@@ -1275,6 +1294,7 @@ export const normalizeWorkspacePathArg = (rawPath, workspaceRoot, allowOutside =
 export const buildExposedToolNameResolver = (exposedTools) => {
   const exact = new Set();
   const aliases = new Map();
+  const namespaces = new Set();
   const registerAlias = (key, canonical) => {
     if (!key || exact.has(key)) return;
     const existing = aliases.get(key);
@@ -1292,21 +1312,61 @@ export const buildExposedToolNameResolver = (exposedTools) => {
     registerAlias(underscored, name);
     registerAlias(lower.replace(/[.:_/-]+/gu, '-'), name);
     registerAlias(`hmc_${underscored}`, name);
+    const sepIndex = lower.search(/[.:/-]/u);
+    if (sepIndex > 0) namespaces.add(lower.slice(0, sepIndex));
   }
+  const lookupAlias = (candidate) => {
+    if (!candidate) return undefined;
+    if (exact.has(candidate)) return candidate;
+    const direct = aliases.get(candidate);
+    if (typeof direct === 'string') return direct;
+    return undefined;
+  };
   return (rawName) => {
     if (typeof rawName !== 'string' || !rawName) return rawName;
-    if (exact.has(rawName)) return rawName;
-    const decoded = decodeToolName(rawName);
+    const trimmed = rawName.trim();
+    if (!trimmed) return rawName;
+    if (exact.has(trimmed)) return trimmed;
+    const decoded = decodeToolName(trimmed);
     if (exact.has(decoded)) return decoded;
-    const lowerDecoded = decoded.toLowerCase();
-    const direct = aliases.get(lowerDecoded);
-    if (typeof direct === 'string') return direct;
-    const normalized = lowerDecoded.replace(/[.:/-]+/gu, '_');
-    const bySep = aliases.get(normalized);
-    if (typeof bySep === 'string') return bySep;
-    if (normalized.startsWith('hmc_')) {
-      const stripped = aliases.get(normalized.slice(4));
-      if (typeof stripped === 'string') return stripped;
+    const bareDecoded = decodeBareHexEscapes(decoded.replace(/^(?:hmc_)+/iu, ''));
+    if (exact.has(bareDecoded)) return bareDecoded;
+
+    const candidates = [decoded, bareDecoded];
+    for (const candidate of candidates) {
+      const lower = candidate.toLowerCase();
+      const direct = lookupAlias(lower);
+      if (direct) return direct;
+      const normalized = lower.replace(/[.:/-]+/gu, '_').replace(/^_+|_+$/gu, '');
+      const bySep = lookupAlias(normalized);
+      if (bySep) return bySep;
+      const strippedHmc = normalized.replace(/^(?:hmc_)+/iu, '');
+      const withoutHmc = lookupAlias(strippedHmc);
+      if (withoutHmc) return withoutHmc;
+      const camelSplit = candidate
+        .replace(/([a-z0-9])([A-Z])/gu, '$1_$2')
+        .toLowerCase()
+        .replace(/[.:/-]+/gu, '_')
+        .replace(/^_+|_+$/gu, '')
+        .replace(/^(?:hmc_)+/iu, '');
+      const byCamel = lookupAlias(camelSplit);
+      if (byCamel) return byCamel;
+
+      const tokens = camelSplit.split('_').filter(Boolean);
+      if (tokens.length >= 3 && namespaces.has(tokens[0])) {
+        if (isPlausibleToolNameGlitchToken(tokens[1], tokens[0])) {
+          const repaired = lookupAlias([tokens[0], ...tokens.slice(2)].join('_'));
+          if (repaired) return repaired;
+        }
+        if (tokens.length >= 4 && isEncodingGlitchToken(tokens[1]) && isEncodingGlitchToken(tokens[2])) {
+          const repaired = lookupAlias([tokens[0], ...tokens.slice(3)].join('_'));
+          if (repaired) return repaired;
+        }
+      }
+      if (tokens.length >= 3 && namespaces.has(tokens[1]) && tokens[1].startsWith(tokens[0])) {
+        const repaired = lookupAlias(tokens.slice(1).join('_'));
+        if (repaired) return repaired;
+      }
     }
     return decoded;
   };
@@ -1425,7 +1485,7 @@ const runtimeEnvironmentLine = () => {
 
 export const taskRunnerPlugin = cordisPlugin((ctx) => {
   ctx.provide('taskRunner', {
-    async run({ prompt, originalGoal, stepObjective, hostCallPrefix, executorTools, workflowInstructions, images = [], workspace, historyContext = '', recentThreadDirectories = [], priorMessages, recovery, signal, onToolCall, onToolResult, onEvent, mode = 'CONTROLLED', modelProvider, toolRegistry: overrideToolRegistry, maxToolRounds, maxTokens, filesystemAccess = 'WORKSPACE', requiresWorkspaceMutation = false, taskContextFacts = [], taskClass = '', executionProfile, readOnlyStep = false, buildProcessPending, takeProjectBuildCommand, modelContextLimits, readObservedAssertion, repairWorkspace, candidateAcceptance, consumeSteeringMessages } = {}) {
+    async run({ prompt, originalGoal, stepObjective, hostCallPrefix, executorTools, workflowInstructions, images = [], workspace, historyContext = '', recentThreadDirectories = [], priorMessages, recovery, signal, onToolCall, onToolResult, onEvent, mode = 'CONTROLLED', modelProvider, toolRegistry: overrideToolRegistry, maxToolRounds, maxTokens, filesystemAccess = 'WORKSPACE', requiresWorkspaceMutation = false, taskContextFacts = [], taskClass = '', executionProfile, readOnlyStep = false, buildProcessPending, buildExpectsInstaller = false, takeProjectBuildCommand, modelContextLimits, readObservedAssertion, repairWorkspace, candidateAcceptance, consumeSteeringMessages } = {}) {
       if (mode !== 'CONTROLLED') throw new Error('EXECUTION_MODE_INVALID');
       const provider = modelProvider ?? ctx.modelProvider;
       const activeToolRegistry = overrideToolRegistry ?? ctx.toolRegistry;
@@ -1857,8 +1917,8 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                 const current = callsByIndex.get(index) ?? { index, id: chunk.id, name: '', arguments: '' };
                 callsByIndex.set(index, {
                   ...current,
-                  id: chunk.id ?? current.id,
-                  name: chunk.name ?? current.name,
+                  id: chunk.id || current.id,
+                  name: chunk.name || current.name,
                   arguments: `${current.arguments}${chunk.argumentsDelta ?? ''}`
                 });
                 await onEvent?.({
@@ -2791,8 +2851,12 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             // Report those facts verbatim for the normal step and task verifiers.
             if (projectBuild && !isError && !stopAfterResult && receipt?.kind === 'BUILD'
               && receipt.exitCode === 0 && !receipt.timedOut && !receipt.aborted) {
+              const installer = buildExpectsInstaller
+                ? receipt.artifacts.find(file => file.installer && file.sizeBytes > 0)
+                : undefined;
               const executable = receipt.artifacts.find(file => !file.installer && /\.exe$/iu.test(file.path) && file.sizeBytes > 0);
-              if (executable) {
+              const primaryArtifact = buildExpectsInstaller ? installer : executable;
+              if (primaryArtifact) {
                 const stdoutText = typeof output?.stdout === 'string' ? output.stdout : '';
                 const stagedMatch = /^\s*staged runnable desktop:\s*(.+?)\s*$/imu.exec(stdoutText);
                 const stagedPath = stagedMatch?.[1]?.trim();
@@ -2802,9 +2866,10 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   `命令：${receipt.command} ${receipt.args.join(' ')}`,
                   `工作目录：${receipt.cwd}`,
                   `退出码：${receipt.exitCode}${durationSec ? `（耗时 ${durationSec}${autoIncremental ? '，增量复用已编译 exe 仅同步 runtime' : ''}）` : ''}`,
-                  `可执行文件：${executable.path}`,
+                  ...(installer ? [`安装包：${installer.path}`] : []),
+                  ...(executable ? [`可执行文件：${executable.path}`] : []),
                   ...(stagedPath ? [`可直接运行目录产物：${stagedPath}`] : []),
-                  ...(executable.sha256 ? [`SHA-256：${executable.sha256.replace(/^sha256:/u, '')}`] : [])
+                  ...(primaryArtifact.sha256 ? [`SHA-256：${primaryArtifact.sha256.replace(/^sha256:/u, '')}`] : [])
                 ].join('\n');
                 return { text: summary, reasoningChars, toolRounds, toolCallCount, taskContextFacts: facts, messages: withFinalAssistant(summary) };
               }

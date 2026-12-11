@@ -117,6 +117,117 @@ export function parseBuildBundles(argv = []) {
   return [...new Set(bundles.map((item) => item.trim().toLowerCase()).filter(Boolean))];
 }
 
+export function incrementPatchVersion(version) {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/u.exec(String(version ?? '').trim());
+  if (!match) {
+    throw new Error(`Unsupported desktop version format "${version}"; expected major.minor.patch`);
+  }
+  const [, major, minor, patch] = match;
+  return `${major}.${minor}.${Number(patch) + 1}`;
+}
+
+export function shouldAutoBumpVersion({ bundles = [], stageOnly = false, fast = false, argv = [] } = {}) {
+  if (stageOnly || fast || !Array.isArray(bundles) || bundles.length === 0) return false;
+  if (argv.includes('--no-bump-version') || process.env.DDA_NO_BUMP_VERSION === '1') return false;
+  return true;
+}
+
+function replaceCargoPackageVersion(raw, nextVersion) {
+  const lineEnding = raw.includes('\r\n') ? '\r\n' : '\n';
+  const lines = raw.split(/\r?\n/u);
+  let inPackage = false;
+  let replaced = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (/^\[.+\]$/u.test(trimmed)) {
+      inPackage = trimmed === '[package]';
+      continue;
+    }
+    if (inPackage && /^version\s*=\s*"[^"]+"/u.test(trimmed)) {
+      lines[i] = lines[i].replace(/(version\s*=\s*")[^"]+(")/u, `$1${nextVersion}$2`);
+      replaced = true;
+      break;
+    }
+  }
+  if (!replaced) {
+    throw new Error('Could not locate [package] version in Cargo.toml');
+  }
+  return lines.join(lineEnding);
+}
+
+function replaceJsonTopLevelVersion(raw, nextVersion, { updateRootPackage = false } = {}) {
+  const parsed = JSON.parse(raw);
+  const previousVersion = String(parsed.version ?? '');
+  if (!previousVersion) {
+    throw new Error('Could not locate top-level version in JSON manifest');
+  }
+  const escapedPrev = previousVersion.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  let updated = raw.replace(
+    new RegExp(`(^  "version"\\s*:\\s*")${escapedPrev}(")`, 'mu'),
+    `$1${nextVersion}$2`
+  );
+  if (updated === raw) {
+    throw new Error(`Could not update top-level version "${previousVersion}" in JSON manifest`);
+  }
+  if (updateRootPackage && parsed.packages && typeof parsed.packages === 'object' && parsed.packages['']) {
+    const rootPkgPrev = String(parsed.packages[''].version ?? previousVersion).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    updated = updated.replace(
+      new RegExp(`("packages"\\s*:\\s*\\{\\s*""\\s*:\\s*\\{[\\s\\S]*?"version"\\s*:\\s*")${rootPkgPrev}(")`, 'u'),
+      `$1${nextVersion}$2`
+    );
+  }
+  return updated;
+}
+
+export async function bumpDesktopInstallerVersion({ desktopRoot } = {}) {
+  const tauriConfPath = join(desktopRoot, 'src-tauri', 'tauri.conf.json');
+  const cargoTomlPath = join(desktopRoot, 'src-tauri', 'Cargo.toml');
+  const packageJsonPath = join(desktopRoot, 'package.json');
+  const packageLockPath = join(desktopRoot, 'package-lock.json');
+
+  const originalFiles = new Map();
+  const readOriginal = async (filePath, required = true) => {
+    try {
+      const content = await readFile(filePath, 'utf8');
+      originalFiles.set(filePath, content);
+      return content;
+    } catch (error) {
+      if (!required && error?.code === 'ENOENT') return undefined;
+      throw error;
+    }
+  };
+
+  const tauriConfRaw = await readOriginal(tauriConfPath, true);
+  const cargoTomlRaw = await readOriginal(cargoTomlPath, true);
+  const packageJsonRaw = await readOriginal(packageJsonPath, true);
+  const packageLockRaw = await readOriginal(packageLockPath, false);
+
+  const tauriConf = JSON.parse(tauriConfRaw);
+  const previousVersion = String(tauriConf.version ?? '').trim();
+  const nextVersion = incrementPatchVersion(previousVersion);
+
+  const updates = [
+    [tauriConfPath, replaceJsonTopLevelVersion(tauriConfRaw, nextVersion)],
+    [cargoTomlPath, replaceCargoPackageVersion(cargoTomlRaw, nextVersion)],
+    [packageJsonPath, replaceJsonTopLevelVersion(packageJsonRaw, nextVersion)]
+  ];
+  if (packageLockRaw !== undefined) {
+    updates.push([packageLockPath, replaceJsonTopLevelVersion(packageLockRaw, nextVersion, { updateRootPackage: true })]);
+  }
+
+  for (const [filePath, content] of updates) {
+    await writeFile(filePath, content, 'utf8');
+  }
+
+  const rollback = async () => {
+    for (const [filePath, content] of originalFiles.entries()) {
+      await writeFile(filePath, content, 'utf8');
+    }
+  };
+
+  return { previousVersion, nextVersion, rollback };
+}
+
 export function runFullLocalBuild({ desktopRoot = projectPaths(import.meta.url).desktopRoot, environment = process.env, spawn = spawnSync, fast = false, stageOnly = false, bundles = [], targetExecutable } = {}) {
   const target = targetExecutable ?? join(desktopRoot, 'src-tauri', 'target', 'x86_64-pc-windows-msvc', fast ? 'debug' : 'release', 'dda-desktop.exe');
   if (stageOnly) {
@@ -258,10 +369,42 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       process.exit();
     }
   }
+  let versionBump;
+  if (shouldAutoBumpVersion({ bundles, stageOnly, fast, argv: process.argv.slice(2) })) {
+    versionBump = await bumpDesktopInstallerVersion({ desktopRoot });
+    console.log(`DDA_BUILD_VERSION ${JSON.stringify({
+      version: 1,
+      previous: versionBump.previousVersion,
+      next: versionBump.nextVersion,
+      bumped: true
+    })}`);
+  }
   const compileStart = Date.now();
   const compileStage = stageOnly ? 'stage_only' : 'tauri_build';
   emitBuildStage(compileStage, 'started', { profile, fast, bundles, autoIncremental: autoIncrementalStageOnly });
-  process.exitCode = runFullLocalBuild({ desktopRoot, fast, stageOnly, bundles, targetExecutable: source });
+  try {
+    process.exitCode = runFullLocalBuild({ desktopRoot, fast, stageOnly, bundles, targetExecutable: source });
+  } catch (error) {
+    if (versionBump) {
+      await versionBump.rollback();
+      console.log(`DDA_BUILD_VERSION ${JSON.stringify({
+        version: 1,
+        previous: versionBump.previousVersion,
+        next: versionBump.nextVersion,
+        reverted: true
+      })}`);
+    }
+    throw error;
+  }
+  if (process.exitCode !== 0 && versionBump) {
+    await versionBump.rollback();
+    console.log(`DDA_BUILD_VERSION ${JSON.stringify({
+      version: 1,
+      previous: versionBump.previousVersion,
+      next: versionBump.nextVersion,
+      reverted: true
+    })}`);
+  }
   emitBuildStage(compileStage, process.exitCode === 0 ? 'completed' : 'failed', {
     durationMs: Date.now() - compileStart,
     exitCode: process.exitCode

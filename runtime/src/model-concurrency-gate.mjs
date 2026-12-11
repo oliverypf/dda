@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, unlinkSync } from 'node:fs';
-import { mkdir, open, readFile, stat, unlink, utimes } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, stat, unlink, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -133,7 +133,8 @@ export async function noteModelRateLimit(endpoint, waitMs, options = {}) {
     await mkdir(slotDir, { recursive: true });
     const currentRemaining = await readCooldownRemainingMs(slotDir);
     if (Date.now() + currentRemaining >= nextUntil) return;
-    const handle = await open(cooldownPath, 'w');
+    const tempPath = `${cooldownPath}.${process.pid}.${randomUUID()}.tmp`;
+    const handle = await open(tempPath, 'wx');
     try {
       await handle.writeFile(JSON.stringify({
         cooldownUntilMs: nextUntil,
@@ -143,6 +144,12 @@ export async function noteModelRateLimit(endpoint, waitMs, options = {}) {
       }), 'utf8');
     } finally {
       await handle.close().catch(() => {});
+    }
+    try {
+      await rename(tempPath, cooldownPath);
+    } catch (renameError) {
+      await unlink(tempPath).catch(() => {});
+      throw renameError;
     }
   } catch {
     // Cooldown coordination is best-effort; never fail a request if disk write fails.

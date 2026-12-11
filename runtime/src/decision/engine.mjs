@@ -476,8 +476,11 @@ export class DecisionEngine {
    * registry is invoked. Hard policy remains outside this method; this is the
    * semantic gate for suitability and safety.
    */
-  async #reviewNetworkUrl({ tool, url, signal }) {
-    const state = createDecisionState({ tool, action: { kind: tool } });
+  async #reviewNetworkUrl({ tool, url, signal, method }) {
+    const state = createDecisionState({ tool, action: { kind: tool, ...(method ? { method } : {}) } });
+    const normalizedMethod = String(method ?? '').toUpperCase();
+    const isMutatingMethod = Boolean(normalizedMethod) && !['GET', 'HEAD', 'OPTIONS'].includes(normalizedMethod);
+    const failClosed = this.#enforce && (tool === 'network.request' || isMutatingMethod);
     const finish = ({ decision = 'ALLOW', reasonCode, source = 'rule', fallbackUsed = true, fallbackReason, fallbackProvider, fallbackModel, jevLatencyMs = 0 } = {}) => ({
       decisionType: 'ACTION_GATE', decision, reasonCode, source, fallbackUsed, jevLatencyMs, state,
       ...(fallbackReason ? { fallbackReason } : {}),
@@ -503,7 +506,11 @@ export class DecisionEngine {
       const jevLatencyMs = Number(response.latencyMs) || 0;
       const responseMeta = requestDecisionMeta(response);
       if (typeof choice !== 'string' || !Object.hasOwn(networkUrlCriteria, choice)) {
-        return finish({ reasonCode: 'NETWORK_URL_UNKNOWN', jevLatencyMs });
+        return finish({
+          decision: failClosed ? 'REQUIRE_APPROVAL' : 'ALLOW',
+          reasonCode: 'NETWORK_URL_UNKNOWN',
+          jevLatencyMs
+        });
       }
       const confidence = answer?.confidence ?? answer?.score ?? answer?.probability;
       const probability = Number(confidence);
@@ -520,14 +527,18 @@ export class DecisionEngine {
         jevLatencyMs
       });
     } catch {
-      return finish({ reasonCode: 'NETWORK_URL_REVIEW_UNAVAILABLE' });
+      return finish({
+        decision: failClosed ? 'REQUIRE_APPROVAL' : 'ALLOW',
+        reasonCode: 'NETWORK_URL_REVIEW_UNAVAILABLE'
+      });
     }
   }
 
   async #decideActionGate({ state = {}, signal, hardDecision, networkUrl } = {}) {
     const startedAtMs = this.#now();
     if (!hardDecision && isNetworkUrlReviewTool(state.tool)) {
-      const result = await this.#reviewNetworkUrl({ tool: state.tool, url: networkUrl, signal });
+      const method = (state.action ?? state.toolRequest)?.method;
+      const result = await this.#reviewNetworkUrl({ tool: state.tool, url: networkUrl, signal, method });
       return { ...result, latencyMs: Math.max(0, this.#now() - startedAtMs) };
     }
     const normalizedState = createDecisionState({ ...state, action: state.action ?? state.toolRequest }, { maxStateChars: this.#config.maxStateChars });

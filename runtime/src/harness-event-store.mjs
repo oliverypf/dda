@@ -725,35 +725,6 @@ export class HarnessEventStore {
         status: 'COMMITTED',
         committedAtMs: now
       };
-      if (this.#sqlite) {
-        return runWithSqliteBusyRetry(() => {
-          const db = openHarnessDatabase(this.#storagePath);
-          try {
-            // Acquire the write lock up front via BEGIN IMMEDIATE so concurrent
-            // connections honor PRAGMA busy_timeout instead of failing with an
-            // immediate SQLITE_BUSY lock-upgrade deadlock.
-            db.exec('BEGIN IMMEDIATE');
-            try {
-              // Validate the durable state before making another change, including
-              // changes made by another process since this facade was loaded.
-              validateStore(readHarnessDatabase(db));
-              const committed = commitHarnessEvent(db, event, receipt, validateStore);
-              const snapshot = readHarnessDatabase(db);
-              validateStore(snapshot);
-              db.exec('COMMIT');
-              this.#events = snapshot.events.map(clone);
-              this.#receipts = new Map(snapshot.receipts.map((item) => [item.commandId, clone(item)]));
-              this.#tombstones = new Map(snapshot.tombstones.map((item) => [item.runId, clone(item)]));
-              const saved = this.#receipts.get(committed.commandId);
-              const savedEvent = this.#events.find((item) => item.eventId === saved.eventIds[0]);
-              return { event: clone(savedEvent), receipt: clone(saved), idempotent: committed.idempotent };
-            } catch (error) {
-              try { db.exec('ROLLBACK'); } catch { /* preserve original failure */ }
-              throw error;
-            }
-          } finally { db.close(); }
-        });
-      }
       const nextEvents = [...this.#events, event];
       const nextReceipts = new Map(this.#receipts);
       nextReceipts.set(receiptCommandId, receipt);

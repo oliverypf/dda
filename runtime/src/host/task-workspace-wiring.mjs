@@ -500,17 +500,6 @@ export async function wireTaskWorkspaceAndPlugins({
 
   const mcpHost = createMcpReadOnlyHost({ config: await loadMcpConfig(mcpConfigPath) });
 
-  let playwrightHost;
-  if (approvedNetworkTargets.length > 0) {
-    playwrightHost = createPlaywrightWorkerHost({ targets: approvedNetworkTargets });
-    registerPlaywrightTools(toolRegistry, playwrightHost, {
-      leaseProvider,
-      monitor,
-      runId,
-      targets: approvedNetworkTargets
-    });
-  }
-
   const leaseHooks = {
     onLeaseStarted: async (event) => {
         const context = approvalContexts.get(executionDigest({ capability: event.capability, request: event.request }));
@@ -810,8 +799,21 @@ export async function wireTaskWorkspaceAndPlugins({
       }
   };
 
+  let playwrightHost;
+  if (approvedNetworkTargets.length > 0) {
+    playwrightHost = createPlaywrightWorkerHost({ targets: approvedNetworkTargets });
+    registerPlaywrightTools(toolRegistry, playwrightHost, {
+      leaseProvider,
+      monitor,
+      ...leaseHooks,
+      runId,
+      targets: approvedNetworkTargets
+    });
+  }
+
   await mcpHost.connectAndRegister(toolRegistry, {
     leaseProvider,
+    monitor,
     ...leaseHooks
   });
 
@@ -847,6 +849,7 @@ export async function wireTaskWorkspaceAndPlugins({
     });
     const connected = await connectorHost.connectAndRegister(toolRegistry, {
       leaseProvider,
+      monitor,
       ...leaseHooks
     });
     connectorStatuses = connected.statuses;

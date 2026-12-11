@@ -3699,14 +3699,14 @@ export async function runTask() {
       await coordinator.flush().catch(() => {});
       await decisionTrace.flush().catch(() => {});
       await gitAudit.flush().catch(() => {});
+      clarificationSession.failAll();
+      await Promise.resolve(approvalSession.failAllPending()).catch(() => {});
       await executionState.flush().catch(() => {});
       await profileRegistry.flush().catch(() => {});
       await modelRegistry?.flush?.().catch(() => {});
       await evolutionEvaluator?.flush?.().catch(() => {});
       await modelEgressLedger.flush().catch(() => {});
       await Promise.resolve(pluginGovernance?.flush?.()).catch(() => {});
-      clarificationSession.failAll();
-      approvalSession.failAllPending();
       approvalInterface?.close();
       if (approvalInterface) {
         process.stdin.unref?.();

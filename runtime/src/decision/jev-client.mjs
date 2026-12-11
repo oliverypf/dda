@@ -136,6 +136,32 @@ export class JevClient {
       });
       let response;
       let raw = '';
+      const readBoundedBody = async (res) => {
+        if (!res?.body || typeof res.body.getReader !== 'function') {
+          const text = typeof res?.text === 'function' ? await res.text() : '';
+          if (text.length > MAX_RESPONSE_CHARS) throw errorWithCode('JEV_RESPONSE_TOO_LARGE');
+          return text;
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let text = '';
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            text += decoder.decode(value, { stream: true });
+            if (text.length > MAX_RESPONSE_CHARS) {
+              await reader.cancel().catch(() => {});
+              throw errorWithCode('JEV_RESPONSE_TOO_LARGE');
+            }
+          }
+          text += decoder.decode();
+          if (text.length > MAX_RESPONSE_CHARS) throw errorWithCode('JEV_RESPONSE_TOO_LARGE');
+          return text;
+        } finally {
+          reader.releaseLock?.();
+        }
+      };
       for (let attempt = 0; ; attempt += 1) {
         if (controller.signal.aborted) throw controller.signal.reason;
         preferStableConnect();
@@ -149,11 +175,14 @@ export class JevClient {
           body: requestBody,
           signal: controller.signal
         });
-        raw = await response.text();
+        raw = await readBoundedBody(response);
         if (controller.signal.aborted) throw controller.signal.reason;
         if (response.status === 429 && attempt < this.#retry429Limit) {
+          const remainingBudgetMs = timeoutMs - (Date.now() - startedAtMs);
+          if (remainingBudgetMs <= 150) break;
           const fallbackDelayMs = Math.min(2000, this.#retry429BaseDelayMs * (2 ** attempt));
-          const delayMs = parseRetryAfterMs(response.headers, fallbackDelayMs);
+          const retryAfterMs = parseRetryAfterMs(response.headers, fallbackDelayMs);
+          const delayMs = Math.min(retryAfterMs, remainingBudgetMs - 150);
           await sleepWithAbort(delayMs, controller.signal);
           continue;
         }

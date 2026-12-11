@@ -51,6 +51,15 @@ function publicText(value: string, limit: number): boolean {
     !/(?:data:image\/[^,]*;base64,|<\/?(?:think|thinking|reasoning)\b|-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----)/i.test(value);
 }
 
+function validReceiptPath(path: string): boolean {
+  if (path === '/') { return true; }
+  if (!path.startsWith('/') || path.length > 4096 || /[\\\u0000-\u001F\u007F]/.test(path)) {
+    return false;
+  }
+  const parts = path.slice(1).split('/');
+  return !parts.some((part: string) => !part || part === '.' || part === '..' || part.startsWith('.pending-'));
+}
+
 // Whitelist each field at runtime too. Neither raw command arguments nor
 // tool output, attachment bytes, API settings or protocol items belong here.
 function action(input: LocalRunPending): LocalRunPending {
@@ -61,7 +70,9 @@ function action(input: LocalRunPending): LocalRunPending {
       !['create_file', 'edit_file', 'delete_file'].includes(input.tool)))) {
     throw new Error('断点中的工具记录无效');
   }
-  if (input.path) { workspaceParts(input.path); }
+  if (input.path && !validReceiptPath(input.path)) {
+    throw new Error('断点中的工具路径无效');
+  }
   return { id: input.id, tool: input.tool, path: input.path, fingerprint: input.fingerprint, expectedHash: input.expectedHash };
 }
 

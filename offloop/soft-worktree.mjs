@@ -5,6 +5,7 @@
  * Never edits oliverypf/dda runtime.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -338,7 +339,7 @@ export function hashSoftFileList(files) {
  */
 export function prepareSoftWorktree(hypothesis, opts = {}) {
   const write = opts.write !== false;
-  const rootDir = opts.rootDir || path.join('/tmp', 'dda-offloop-soft-worktrees');
+  const rootDir = opts.rootDir || path.join(os.tmpdir(), 'dda-offloop-soft-worktrees');
   const dir =
     opts.dir ||
     path.join(

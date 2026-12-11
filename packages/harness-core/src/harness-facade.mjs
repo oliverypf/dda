@@ -1,4 +1,4 @@
-import { spawn as nodeSpawn } from 'node:child_process';
+import { spawn as nodeSpawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
@@ -14,6 +14,7 @@ const DEFAULT_RUNTIME_ENTRY = resolve(HERE, '../../../runtime/src/index.mjs');
 const DEFAULT_HOST_DISPATCHER = resolve(HERE, '../../../runtime/src/host/command-dispatcher.mjs');
 
 const MAX_BUFFER_BYTES = 32 * 1024 * 1024;
+const MAX_STDERR_BYTES = 1024 * 1024;
 const VALID_MODES = new Set(['auto', 'in-process', 'subprocess']);
 
 const toFlag = (key) => `--${key.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`)}`;
@@ -258,6 +259,7 @@ export class HarnessFacade {
       let stdout = '';
       let stderr = '';
       let stdoutBytes = 0;
+      let stderrBytes = 0;
       let settled = false;
       let timedOut = false;
 
@@ -290,7 +292,12 @@ export class HarnessFacade {
         if (stdoutBytes <= MAX_BUFFER_BYTES) stdout += chunk.toString('utf8');
       });
       child.stderr?.on('data', (chunk) => {
-        stderr += chunk.toString('utf8');
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (stderrBytes < MAX_STDERR_BYTES) {
+          const remaining = MAX_STDERR_BYTES - stderrBytes;
+          stderr += (buf.length <= remaining ? buf : buf.subarray(0, remaining)).toString('utf8');
+        }
+        stderrBytes += buf.length;
       });
       child.on('error', (error) => {
         // Spawn failure (e.g. missing node/runtime) is a dependency problem.
@@ -318,8 +325,15 @@ export class HarnessFacade {
         ? setTimeout(() => {
             timedOut = true;
             // A CLI timeout does not mean the action was cancelled; we stop the
-            // child but the caller must treat side-effect state as unknown.
-            child.kill('SIGKILL');
+            // child process tree so grandchildren don't outlive the timed-out run.
+            if (Number.isInteger(child.pid) && child.pid > 0) {
+              if (process.platform === 'win32') {
+                try { spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore', timeout: 5000 }); } catch { /* ignore */ }
+              } else {
+                try { process.kill(-child.pid, 'SIGKILL'); } catch { /* ignore */ }
+              }
+            }
+            try { child.kill('SIGKILL'); } catch { /* ignore */ }
           }, timeoutMs)
         : null;
       timer?.unref?.();

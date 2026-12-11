@@ -9,6 +9,7 @@ export struct LocalKnowledgePanel {
   @Prop experiences: StoredExperience[] = [];
   @Prop dreamAutoEnabled: boolean = true;
   @Prop dreamRuns: DreamRunRecord[] = [];
+  @Prop currentProjectId: string = 'default';
   @Prop currentProjectName: string = '本机工作区';
   @State private draftInstructions: string = '';
   @State private newKind: string = 'MEMORY';
@@ -34,7 +35,11 @@ export struct LocalKnowledgePanel {
   }
 
   private activeByKind(kind: string): StoredExperience[] {
-    return this.experiences.filter((item: StoredExperience) => item.status === 'ACTIVE' && item.kind === kind);
+    return this.experiences.filter((item: StoredExperience) => {
+      if (item.status !== 'ACTIVE' || item.kind !== kind) { return false; }
+      if (kind === 'SKILL' && item.projectId && item.projectId !== this.currentProjectId) { return false; }
+      return true;
+    });
   }
 
   private retiredItems(): StoredExperience[] {
@@ -110,6 +115,7 @@ export struct LocalKnowledgePanel {
       sensitivity: 'INTERNAL',
       status: 'ACTIVE',
       version: 1,
+      projectId: this.newKind === 'SKILL' ? this.currentProjectId : undefined,
       updatedAtMs: Date.now()
     };
     this.newStatement = '';

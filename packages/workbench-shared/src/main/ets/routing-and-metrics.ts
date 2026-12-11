@@ -125,25 +125,32 @@ export function splitInlineThinking(raw: string): ParsedThinkingContent {
   let visible = '';
   let cursor = 0;
   let inThinking = false;
+  let currentTag = '';
+  const openRe = /<(think|thinking|reasoning)>/gi;
   while (cursor < raw.length) {
     if (!inThinking) {
-      const open = raw.indexOf('<think>', cursor);
-      if (open < 0) {
+      openRe.lastIndex = cursor;
+      const match = openRe.exec(raw);
+      if (!match) {
         visible += raw.slice(cursor);
         break;
       }
-      visible += raw.slice(cursor, open);
-      cursor = open + 7;
+      visible += raw.slice(cursor, match.index);
+      currentTag = match[1].toLowerCase();
+      cursor = match.index + match[0].length;
       inThinking = true;
     } else {
-      const close = raw.indexOf('</think>', cursor);
-      if (close < 0) {
+      const closeTag = '</' + currentTag + '>';
+      const lowerSlice = raw.slice(cursor).toLowerCase();
+      const relClose = lowerSlice.indexOf(closeTag);
+      if (relClose < 0) {
         thinking += raw.slice(cursor);
         break;
       }
-      thinking += raw.slice(cursor, close);
-      cursor = close + 8;
+      thinking += raw.slice(cursor, cursor + relClose);
+      cursor = cursor + relClose + closeTag.length;
       inThinking = false;
+      currentTag = '';
     }
   }
   return {
@@ -154,11 +161,20 @@ export function splitInlineThinking(raw: string): ParsedThinkingContent {
 }
 
 function cleanInlineMarkdown(text: string): string {
-  return text
+  const codeSpans: string[] = [];
+  const withPlaceholders = text.replace(/`([^`]+)`/g, (_m: string, code: string): string => {
+    const idx = codeSpans.length;
+    codeSpans.push(code);
+    return '\u0000CODE_' + idx + '\u0000';
+  });
+  const cleaned = withPlaceholders
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
-    .replace(/`([^`]+)`/g, '「$1」')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1 ($2)');
+  return cleaned.replace(/\u0000CODE_(\d+)\u0000/g, (_m: string, idxStr: string): string => {
+    const idx = Number(idxStr);
+    return '「' + (codeSpans[idx] ?? '') + '」';
+  });
 }
 
 function isTableSeparator(line: string): boolean {

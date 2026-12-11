@@ -10,7 +10,7 @@ import { projectPaths } from './scripts/windows-path.mjs';
 const { desktopRoot } = projectPaths(import.meta.url);
 const indexPath = join(desktopRoot, 'index.html');
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   clearScreen: false,
   // Prefer the active mapped drive when the repository is opened from a UNC
   // share. Keeping the root dynamic also makes packaged/local checkouts work.
@@ -59,6 +59,6 @@ export default defineConfig({
   envPrefix: ['VITE_', 'TAURI_'],
   build: {
     target: 'es2022',
-    sourcemap: true
+    sourcemap: mode !== 'production'
   }
-});
+}));

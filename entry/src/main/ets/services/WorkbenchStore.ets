@@ -14,6 +14,7 @@ import {
 } from '@dda/workbench-shared';
 import { ChatMessage, ImageAttachment, MessageRole, ModelUsage } from '../models/CodexTypes';
 import { cleanupStalePendingFiles, encodeUtf8, publishText } from './LocalFileIO';
+import { resolveDataRoot } from './LocalDataRoot';
 import { validAttachments } from './LocalImages';
 import { LocalSkill, validLocalSkill } from './LocalSkills';
 
@@ -46,6 +47,8 @@ export interface ArchivedProject {
   id: string;
   name: string;
   archivedAtMs: number;
+  sourcePath?: string;
+  sourceUri?: string;
 }
 
 export interface ArchivedTask {
@@ -155,6 +158,7 @@ export interface WorkbenchState {
   remoteProjectRoot?: string;
   execBridgeUrl?: string;
   execBridgeToken?: string;
+  execBridgeHasSavedToken?: boolean;
   lastProjectId?: string;
   dreamAutoEnabled?: boolean;
   dreamRuns?: DreamRunRecord[];
@@ -217,6 +221,7 @@ export function decodeWorkbenchState(source: string): WorkbenchState {
     (state.jevFallbackEndpoint !== undefined && typeof state.jevFallbackEndpoint !== 'string') ||
     (state.jevFallbackModel !== undefined && typeof state.jevFallbackModel !== 'string') ||
     (state.jevFallbackHasSavedKey !== undefined && typeof state.jevFallbackHasSavedKey !== 'boolean') ||
+    (state.execBridgeHasSavedToken !== undefined && typeof state.execBridgeHasSavedToken !== 'boolean') ||
     (state.archivedTasks !== undefined && (!Array.isArray(state.archivedTasks) ||
       !state.archivedTasks.every((item: ArchivedTask) => !!item && validTask(item.task) && typeof item.archivedAtMs === 'number')))) {
     throw new Error('本机会话文件格式无效');
@@ -225,24 +230,31 @@ export function decodeWorkbenchState(source: string): WorkbenchState {
 }
 
 export class WorkbenchStore {
-  private readonly directory: string;
-  private readonly filename: string;
+  private readonly context: common.UIAbilityContext;
   private static writes: Promise<void> = Promise.resolve();
 
   constructor(context: common.UIAbilityContext) {
-    this.directory = context.filesDir;
-    this.filename = this.directory + '/workbench-v1.json';
+    this.context = context;
+  }
+
+  private directory(): string {
+    return resolveDataRoot(this.context);
+  }
+
+  private filename(): string {
+    return this.directory() + '/workbench-v1.json';
   }
 
   configFilePath(): string {
-    return this.filename;
+    return this.filename();
   }
 
   async load(): Promise<WorkbenchState | null> {
     await WorkbenchStore.writes;
-    await cleanupStalePendingFiles(this.directory);
+    const dir = this.directory();
+    await cleanupStalePendingFiles(dir);
     try {
-      return decodeWorkbenchState(await fs.readText(this.filename));
+      return decodeWorkbenchState(await fs.readText(dir + '/workbench-v1.json'));
     } catch (err) {
       if ((err as BusinessError).code === 13900002) { return null; }
       throw err as Error;
@@ -293,13 +305,15 @@ export class WorkbenchStore {
       remoteEndpoint: state.remoteEndpoint,
       remoteProjectRoot: state.remoteProjectRoot,
       execBridgeUrl: state.execBridgeUrl,
-      execBridgeToken: state.execBridgeToken,
+      execBridgeHasSavedToken: state.execBridgeHasSavedToken,
       lastProjectId: state.lastProjectId,
       dreamAutoEnabled: state.dreamAutoEnabled,
       dreamRuns: state.dreamRuns
     };
     const data = JSON.stringify(snapshot);
-    const write = WorkbenchStore.writes.then(() => publishText(this.directory, this.filename, data, true));
+    const dir = this.directory();
+    const targetFile = dir + '/workbench-v1.json';
+    const write = WorkbenchStore.writes.then(() => publishText(dir, targetFile, data, true));
     WorkbenchStore.writes = write.catch(() => {});
     return write;
   }
@@ -360,5 +374,20 @@ export class WorkbenchStore {
 
   async saveFallbackJevKey(endpoint: string, key: string): Promise<void> {
     await this.saveKeyByPrefix(endpoint, key, 'dda-jev-fallback-key-v1:');
+  }
+
+  async loadExecBridgeToken(bridgeUrl: string = 'default'): Promise<string> {
+    const keyTarget = bridgeUrl.trim() || 'default';
+    return this.loadKeyByPrefix(keyTarget, 'dda-exec-bridge-token-v1:');
+  }
+
+  async saveExecBridgeToken(token: string, bridgeUrl: string = 'default'): Promise<void> {
+    const keyTarget = bridgeUrl.trim() || 'default';
+    await this.saveKeyByPrefix(keyTarget, token.trim(), 'dda-exec-bridge-token-v1:');
+  }
+
+  async clearExecBridgeToken(bridgeUrl: string = 'default'): Promise<void> {
+    const keyTarget = bridgeUrl.trim() || 'default';
+    await this.saveKeyByPrefix(keyTarget, '', 'dda-exec-bridge-token-v1:');
   }
 }

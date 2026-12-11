@@ -48,12 +48,23 @@ export class ResponsesStream extends ModelEventStream {
   private completed: boolean = false;
   private usage?: ModelUsage;
   private items: Map<number, OutputItem> = new Map();
+  private itemsById: Map<string, OutputItem> = new Map();
+  private nextSyntheticIndex: number = 10000;
 
   constructor(onText: (text: string) => void, onThinking?: (text: string) => void, onToolCallDelta?: () => void) {
     super();
     this.onText = onText;
     this.onThinking = onThinking;
     this.onToolCallDelta = onToolCallDelta;
+  }
+
+  private mergeItem(existing: OutputItem | undefined, incoming: OutputItem): OutputItem {
+    if (!existing) { return incoming; }
+    if (incoming.type === 'function_call' && (!incoming.arguments || !incoming.arguments.length) &&
+      existing.arguments && existing.arguments.length > 0) {
+      incoming.arguments = existing.arguments;
+    }
+    return incoming;
   }
 
   protected frame(payload: string, eventName: string): void {
@@ -73,16 +84,27 @@ export class ResponsesStream extends ModelEventStream {
         this.onText(frame.delta);
       }
     } else if (type === 'response.output_item.added' || type === 'response.output_item.done') {
-      if (frame.item && frame.output_index !== undefined) {
-        this.items.set(frame.output_index, frame.item);
-        if (frame.item.type === 'function_call' && this.onToolCallDelta) { this.onToolCallDelta(); }
+      if (frame.item) {
+        const idx = frame.output_index !== undefined ? frame.output_index : this.nextSyntheticIndex++;
+        const existing = this.items.get(idx) ?? (frame.item.id ? this.itemsById.get(frame.item.id) : undefined);
+        const merged = this.mergeItem(existing, frame.item);
+        this.items.set(idx, merged);
+        if (merged.id) { this.itemsById.set(merged.id, merged); }
+        if (merged.call_id) { this.itemsById.set(merged.call_id, merged); }
+        if (merged.type === 'function_call' && this.onToolCallDelta) { this.onToolCallDelta(); }
       }
     } else if (type === 'response.function_call_arguments.delta' || type === 'response.function_call_arguments.done') {
-      const item = frame.output_index !== undefined ? this.items.get(frame.output_index) : undefined;
+      const item = (frame.output_index !== undefined ? this.items.get(frame.output_index) : undefined) ??
+        (frame.item_id ? this.itemsById.get(frame.item_id) : undefined);
       if (item?.type === 'function_call') {
         if (this.onToolCallDelta) { this.onToolCallDelta(); }
-        if (type.endsWith('.done')) { item.arguments = frame.arguments ?? item.arguments; }
-        else { item.arguments = (item.arguments ?? '') + (frame.delta ?? ''); }
+        if (type.endsWith('.done')) {
+          if (typeof frame.arguments === 'string' && frame.arguments.length > 0) {
+            item.arguments = frame.arguments;
+          }
+        } else {
+          item.arguments = (item.arguments ?? '') + (frame.delta ?? '');
+        }
       }
     } else if (type === 'response.completed' || type === 'response.done' || frame.object === 'response') {
       const final = frame.response ?? frame;
@@ -90,8 +112,18 @@ export class ResponsesStream extends ModelEventStream {
         throw new Error('模型响应尚未完成。');
       }
       if (final.output?.length) {
+        const previousById = new Map<string, OutputItem>(this.itemsById);
         this.items.clear();
-        for (let n = 0; n < final.output.length; n++) { this.items.set(n, final.output[n]); }
+        this.itemsById.clear();
+        for (let n = 0; n < final.output.length; n++) {
+          const outItem = final.output[n];
+          const prev = (outItem.id ? previousById.get(outItem.id) : undefined) ??
+            (outItem.call_id ? previousById.get(outItem.call_id) : undefined);
+          const merged = this.mergeItem(prev, outItem);
+          this.items.set(n, merged);
+          if (merged.id) { this.itemsById.set(merged.id, merged); }
+          if (merged.call_id) { this.itemsById.set(merged.call_id, merged); }
+        }
       }
       const cached = final.usage?.input_tokens_details?.cached_tokens;
       this.usage = reportedUsage(final.usage?.input_tokens, final.usage?.output_tokens, cached, cached !== undefined);

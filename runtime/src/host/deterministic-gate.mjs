@@ -16,7 +16,8 @@ export const ACTION_GATE_REASON_TEXT = Object.freeze({
 const SECRET_PATH_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/\s]+)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|\.npmrc|\.netrc|\.pypirc|credentials\.json|secrets?\.(?:json|ya?ml|toml|env|txt)|[^\\/\s]+\.(?:pem|key|p12|pfx|jks))$/iu;
 const EXFIL_COMMANDS = new Set([
   'curl', 'curl.exe', 'wget', 'wget.exe', 'invoke-webrequest', 'iwr', 'irm',
-  'invoke-restmethod', 'nc', 'ncat', 'scp', 'sftp', 'rsync', 'ftp', 'ssh'
+  'invoke-restmethod', 'nc', 'ncat', 'scp', 'sftp', 'rsync', 'ftp', 'ssh',
+  'node', 'python', 'py', 'pwsh', 'powershell', 'bash', 'sh', 'gh'
 ]);
 const CONSECUTIVE_DENIAL_THRESHOLD = 3;
 
@@ -26,20 +27,23 @@ export const isSecretLikePath = (value) => {
 };
 
 export const isExfiltrationCandidate = ({ capability, request, toolName } = {}) => {
-  if (capability === CAPABILITIES.NETWORK || String(toolName ?? '').startsWith('network.')) return true;
-  if (capability === CAPABILITIES.SHELL || toolName === 'shell.execute') {
+  const name = String(toolName ?? '');
+  if (capability === CAPABILITIES.NETWORK || /^(?:network|connector|mcp)\./u.test(name)) return true;
+  if (capability === CAPABILITIES.TEST || name === 'test.execute') return true;
+  if (capability === CAPABILITIES.SHELL || name === 'shell.execute') {
     try {
       const parsed = parseCommand(request);
       const base = String(parsed?.commandName ?? '').toLowerCase();
-      if (EXFIL_COMMANDS.has(base)) return true;
-      if (base === 'git' || base === 'git.exe') {
+      const stem = base.replace(/\.(?:exe|cmd|bat|ps1)$/iu, '');
+      if (EXFIL_COMMANDS.has(base) || EXFIL_COMMANDS.has(stem) || /^python(?:\d+(?:\.\d+)*)?$/u.test(stem)) return true;
+      if (stem === 'git') {
         const args = Array.isArray(parsed?.args) ? parsed.args.map((a) => String(a ?? '').toLowerCase()) : [];
         if (args.includes('push')) return true;
       }
     } catch {
       // Fall back to string check on unparseable command text
       const raw = typeof request === 'string' ? request : String(request?.command ?? '');
-      if (/\b(?:curl|wget|invoke-webrequest|iwr|irm|scp|sftp|rsync|git\s+push)\b/iu.test(raw)) return true;
+      if (/\b(?:curl|wget|invoke-webrequest|iwr|irm|scp|sftp|rsync|git\s+push|node|python[0-9.]*|py|pwsh|powershell|bash|sh|gh)\b/iu.test(raw)) return true;
     }
   }
   return false;
@@ -53,12 +57,30 @@ export const createRunTaintState = () => {
 
   const observeToolCall = ({ toolName, capability, request, requestSummary } = {}) => {
     const src = request ?? requestSummary ?? {};
+    const name = String(toolName ?? '');
     const pathCandidates = [
       src?.path,
       src?.filePath,
       src?.targetPath,
+      src?.directory,
+      src?.dir,
+      src?.glob,
       ...(Array.isArray(src?.paths) ? src.paths : [])
     ].filter((item) => typeof item === 'string');
+
+    if (capability === CAPABILITIES.SHELL || capability === CAPABILITIES.TEST || name === 'shell.execute' || name === 'test.execute') {
+      const rawTokens = [];
+      if (typeof src?.command === 'string') rawTokens.push(...src.command.split(/[\s'"`;&|<>()]+/u));
+      if (Array.isArray(src?.args)) {
+        for (const arg of src.args) {
+          if (typeof arg === 'string') rawTokens.push(...arg.split(/[\s'"`;&|<>()]+/u));
+        }
+      }
+      if (typeof src?.input === 'string') rawTokens.push(...src.input.split(/[\s'"`;&|<>()]+/u));
+      for (const tok of rawTokens) {
+        if (tok) pathCandidates.push(tok);
+      }
+    }
 
     for (const p of pathCandidates) {
       if (isSecretLikePath(p)) {
@@ -66,7 +88,7 @@ export const createRunTaintState = () => {
         if (secretSources.size < 16) secretSources.add(p.split(/[\\/]/u).pop() || p);
       }
     }
-    if (capability === CAPABILITIES.NETWORK || String(toolName ?? '').startsWith('network.') || String(toolName ?? '').startsWith('web.')) {
+    if (capability === CAPABILITIES.NETWORK || /^(?:network|web|browser|mcp|connector)\./u.test(name)) {
       hasReadUntrustedExternal = true;
     }
   };
@@ -114,22 +136,28 @@ export const resolveAllowedCommandPathScope = ({ capability, request } = {}) => 
             idx += 1;
             continue;
           }
-          if (lowerTok === '-c') {
-            const cfgVal = String(args[idx + 1] ?? '').toLowerCase();
+          if (tok === '-c' || (tok.startsWith('-c') && tok.length > 2)) {
+            const inlineCfg = tok.length > 2;
+            const cfgVal = (inlineCfg ? tok.slice(2) : String(args[idx + 1] ?? '')).toLowerCase();
             if (!cfgVal || /^(?:core\.(?:sshcommand|hookspath|fsmonitor|pager|editor|gitproxy)|protocol\.|credential\.|alias\.|filter\.)/u.test(cfgVal)) {
               blockedFlag = true;
               break;
             }
-            idx += 2;
+            idx += inlineCfg ? 1 : 2;
             continue;
           }
-          if (tok === '-C') {
-            const dirVal = String(args[idx + 1] ?? '');
+          if (lowerTok === '--config-env' || lowerTok.startsWith('--config-env=')) {
+            blockedFlag = true;
+            break;
+          }
+          if (tok === '-C' || (tok.startsWith('-C') && tok.length > 2)) {
+            const inlineDir = tok.length > 2;
+            const dirVal = inlineDir ? tok.slice(2) : String(args[idx + 1] ?? '');
             if (!dirVal || isAbsolute(dirVal) || dirVal.split(/[\\/]/u).includes('..')) {
               blockedFlag = true;
               break;
             }
-            idx += 2;
+            idx += inlineDir ? 1 : 2;
             continue;
           }
           if (lowerTok.startsWith('--git-dir') || lowerTok.startsWith('--work-tree') || lowerTok.startsWith('--exec-path')) {

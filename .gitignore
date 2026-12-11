@@ -95,3 +95,15 @@ runtime/native/kernel-sandbox/build/Makefile
 runtime/native/kernel-sandbox/build/binding.Makefile
 runtime/native/kernel-sandbox/build/config.gypi
 runtime/native/kernel-sandbox/build/*.target.mk
+
+# ---- Security, local scratch & large media guards ----
+Cookies*
+target-*/
+.~lock.*
+.workbuddy-ai/
+runtime/.binding-test-*/
+debug-*.json
+diagnose-*.json
+docs/artifacts/repair-*/
+*.mp4
+*.webm

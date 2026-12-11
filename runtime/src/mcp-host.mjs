@@ -1,8 +1,9 @@
+import { lookup } from 'node:dns/promises';
 import { readFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { CAPABILITIES, SAFETY_ERROR_CODES, SafetyError } from './runtime-safety-monitor.mjs';
+import { ACTIONS, CAPABILITIES, SAFETY_ERROR_CODES, SafetyError, isPrivateNetworkAddress } from './runtime-safety-monitor.mjs';
 import { resolveWindowsProcessCommand } from './platform/windows-command.mjs';
 
 const MAX_SERVERS = 16;
@@ -15,7 +16,8 @@ const plainObject = (value) => value !== null && typeof value === 'object' && !A
 
 const forbiddenHost = (host) => {
   const normalized = String(host).toLowerCase().replace(/^\[|\]$/gu, '');
-  if (normalized === 'localhost' || normalized.endsWith('.localhost') || normalized === 'metadata.google.internal') return true;
+  if (!normalized || normalized === 'localhost' || normalized.endsWith('.localhost') || normalized.endsWith('.local') || normalized.endsWith('.internal') || normalized === 'metadata.google.internal') return true;
+  if (isPrivateNetworkAddress(normalized)) return true;
   if (isIP(normalized) === 4) {
     const octets = normalized.split('.').map(Number);
     return octets[0] === 10 || octets[0] === 127 || (octets[0] === 169 && octets[1] === 254)
@@ -24,6 +26,18 @@ const forbiddenHost = (host) => {
   }
   if (isIP(normalized) === 6) return normalized === '::1' || normalized.startsWith('fc') || normalized.startsWith('fd') || normalized.startsWith('fe8') || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb');
   return false;
+};
+
+const assertPublicMcpHost = async (hostname, lookupImpl = lookup) => {
+  const normalized = String(hostname ?? '').toLowerCase().replace(/^\[|\]$/gu, '');
+  if (forbiddenHost(normalized)) throw new Error('MCP_NETWORK_TARGET_FORBIDDEN');
+  const records = await lookupImpl(normalized, { all: true }).catch(() => null);
+  const addresses = (Array.isArray(records) ? records : [records])
+    .map((record) => (typeof record === 'string' ? record : record?.address))
+    .filter((value) => typeof value === 'string' && value);
+  if (addresses.length === 0 || addresses.some((address) => isPrivateNetworkAddress(address))) {
+    throw new Error('MCP_NETWORK_TARGET_FORBIDDEN');
+  }
 };
 
 const validateConfig = (config) => {
@@ -123,10 +137,11 @@ const safeStdioEnv = (provided, envRefs = []) => {
   return { ...env, ...provided };
 };
 
-const serverFetch = (origin) => async (input, init = {}) => {
+const serverFetch = (origin, { lookupImpl = lookup, fetchImpl = globalThis.fetch } = {}) => async (input, init = {}) => {
   const target = new URL(typeof input === 'string' ? input : input.url, origin);
   if (target.origin !== origin.origin || !['https:', 'http:'].includes(target.protocol)) throw new Error('MCP_NETWORK_TARGET_FORBIDDEN');
-  return fetch(target, { ...init, redirect: 'error' });
+  await assertPublicMcpHost(target.hostname, lookupImpl);
+  return fetchImpl(target, { ...init, redirect: 'error' });
 };
 
 export class McpGovernedHost {
@@ -137,7 +152,7 @@ export class McpGovernedHost {
     this.#configs = validateConfig(config);
   }
 
-  async connectAndRegister(registry, { leaseProvider, onLeaseStarted, onLeaseConsumed, onLeaseFailed } = {}) {
+  async connectAndRegister(registry, { leaseProvider, monitor, onLeaseStarted, onLeaseConsumed, onLeaseFailed } = {}) {
     const canLeaseNetwork = typeof leaseProvider === 'function'
       && (typeof leaseProvider.canLease !== 'function' || leaseProvider.canLease(CAPABILITIES.NETWORK));
     for (const config of this.#configs.servers) {
@@ -194,6 +209,9 @@ export class McpGovernedHost {
                 try {
                   lease = await leaseProvider({ capability: CAPABILITIES.NETWORK, request, context });
                   if (!lease) throw new SafetyError(SAFETY_ERROR_CODES.LEASE_REQUIRED);
+                  if (monitor && typeof monitor.authorize === 'function') {
+                    await monitor.authorize(ACTIONS.NETWORK, request, lease);
+                  }
                   await onLeaseStarted?.({ capability: CAPABILITIES.NETWORK, request, lease, context });
                   effectStarted = true;
                   const result = await client.callTool({ name: remoteName, arguments: input });

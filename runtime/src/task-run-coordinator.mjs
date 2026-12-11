@@ -199,7 +199,15 @@ async function acquireLock(lockPath) {
       // A process killed while writing must not permanently wedge the store.
       try {
         const metadata = await stat(lockPath);
-        if (Date.now() - metadata.mtimeMs > LOCK_MAX_AGE_MS) await unlink(lockPath);
+        if (Date.now() - metadata.mtimeMs > LOCK_MAX_AGE_MS) {
+          const stalePath = `${lockPath}.stale.${randomUUID()}`;
+          await rename(lockPath, stalePath).catch((renameError) => {
+            if (renameError?.code !== 'ENOENT') throw renameError;
+          });
+          await unlink(stalePath).catch((unlinkError) => {
+            if (unlinkError?.code !== 'ENOENT') throw unlinkError;
+          });
+        }
       } catch (statError) {
         if (statError?.code !== 'ENOENT') throw statError;
       }

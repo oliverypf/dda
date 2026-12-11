@@ -14,6 +14,7 @@ const SYNC_TREE_TIMEOUT_MS: number = 30000;
 const SYNC_FILE_TIMEOUT_MS: number = 30000;
 const MAX_RESPONSE_BYTES: number = 512 * 1024;
 const MAX_SYNC_TREE_BYTES: number = 16 * 1024 * 1024;
+const MAX_SYNC_BLOB_BYTES: number = 2 * 1024 * 1024;
 const PAGE_TEXT_LIMIT: number = 16000;
 const SEARCH_RESULT_LIMIT: number = 6;
 const DEFAULT_SYNC_MAX_FILES: number = 60;
@@ -156,8 +157,19 @@ export interface DetectedGitRemote {
   branch: string;
 }
 
+function isPrivateOrLocalIpv4(a: number, b: number): boolean {
+  if (a === 10 || a === 127 || a === 0) { return true; }
+  if (a === 169 && b === 254) { return true; }
+  if (a === 192 && b === 168) { return true; }
+  if (a === 172 && b >= 16 && b <= 31) { return true; }
+  if (a === 100 && b >= 64 && b <= 127) { return true; }
+  if (a >= 224 && a <= 239) { return true; }
+  if (a >= 240) { return true; }
+  return false;
+}
+
 function isPrivateOrLocalHost(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const host = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!host) { return true; }
   if (host === 'localhost' || host === '::1' || host === '0.0.0.0' || host === '::') {
     return true;
@@ -167,16 +179,29 @@ function isPrivateOrLocalHost(rawHost: string): boolean {
   }
   const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (ipv4Match) {
-    const a = Number(ipv4Match[1]);
-    const b = Number(ipv4Match[2]);
-    if (a === 10 || a === 127 || a === 0) { return true; }
-    if (a === 169 && b === 254) { return true; }
-    if (a === 192 && b === 168) { return true; }
-    if (a === 172 && b >= 16 && b <= 31) { return true; }
-    if (a === 100 && b >= 64 && b <= 127) { return true; }
+    return isPrivateOrLocalIpv4(Number(ipv4Match[1]), Number(ipv4Match[2]));
   }
   if (host.includes(':')) {
-    if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) {
+    // Loopback / unspecified in expanded or compressed IPv6 forms (e.g. 0:0:0:0:0:0:0:1, 0::1, ::0)
+    if (/^(?:0{1,4}:)*0{0,3}[01]$/.test(host) || /^0*::0*[01]?$/.test(host)) {
+      return true;
+    }
+    // IPv4-mapped or IPv4-compatible IPv6 with dotted-quad suffix (::ffff:127.0.0.1, 0:0:0:0:0:ffff:10.0.0.1, ::127.0.0.1)
+    const mappedDotted = /(?:^|:)(?:ffff:)?(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (mappedDotted) {
+      return isPrivateOrLocalIpv4(Number(mappedDotted[1]), Number(mappedDotted[2]));
+    }
+    // IPv4-mapped IPv6 normalized to hex hextets by URL parser (e.g. ::ffff:7f00:1, 0:0:0:0:0:ffff:a9fe:a9fe)
+    const mappedHex = /(?:^|:)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const a = (hi >> 8) & 0xff;
+      const b = hi & 0xff;
+      return isPrivateOrLocalIpv4(a, b);
+    }
+    // Unique local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
+    if (/^(?:f[cd]|fe[89ab]|ff)[0-9a-f]{2}:/.test(host) || /^fe[89ab][0-9a-f]:/.test(host) ||
+      host.startsWith('fc') || host.startsWith('fd') || host.startsWith('ff')) {
       return true;
     }
   }
@@ -228,16 +253,35 @@ async function performHttpRequest(
   headers: Record<string, string>,
   body?: string,
   maxBytes: number = MAX_RESPONSE_BYTES,
-  timeoutMs: number = WEB_TIMEOUT_MS
+  timeoutMs: number = WEB_TIMEOUT_MS,
+  onAbort?: (fn: () => void) => void
 ): Promise<HttpCallResult> {
   const client = http.createHttp();
   const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
   let text = '';
   let bytesReceived = 0;
   let truncated = false;
+  let aborted = false;
+  let dataEnded = false;
+  let resolveDataEnd: () => void = () => {};
+  const dataEndPromise = new Promise<void>((resolve) => {
+    resolveDataEnd = () => {
+      if (!dataEnded) {
+        dataEnded = true;
+        resolve();
+      }
+    };
+  });
+  if (onAbort) {
+    onAbort(() => {
+      aborted = true;
+      resolveDataEnd();
+      try { client.destroy(); } catch (_) {}
+    });
+  }
   try {
     client.on('dataReceive', (chunk: ArrayBuffer) => {
-      if (truncated) { return; }
+      if (truncated || aborted) { return; }
       if (maxBytes > 0) {
         const remaining = maxBytes - bytesReceived;
         if (chunk.byteLength > remaining) {
@@ -245,27 +289,44 @@ async function performHttpRequest(
           text += decoder.decodeToString(slice, { stream: false });
           bytesReceived = maxBytes;
           truncated = true;
+          resolveDataEnd();
+          try { client.destroy(); } catch (_) {}
           return;
         }
       }
       text += decoder.decodeToString(new Uint8Array(chunk), { stream: true });
       bytesReceived += chunk.byteLength;
     });
+    client.on('dataEnd', () => {
+      resolveDataEnd();
+    });
     const options: http.HttpRequestOptions = {
       method: method,
       header: headers,
       connectTimeout: timeoutMs,
-      readTimeout: timeoutMs
+      readTimeout: timeoutMs,
+      maxRedirects: 0
     };
     if (body !== undefined) {
       options.extraData = body;
     }
-    const status = await client.requestInStream(endpoint, options);
+    let status: number;
+    try {
+      status = await client.requestInStream(endpoint, options);
+    } catch (err) {
+      resolveDataEnd();
+      if (truncated && !aborted) {
+        return { status: 200, body: text, truncated: true };
+      }
+      throw err instanceof Error ? err : new Error(String(err));
+    }
+    await dataEndPromise;
     if (!truncated) {
       text += decoder.decodeToString(new Uint8Array(0), { stream: false });
     }
     return { status: status, body: text, truncated: truncated };
   } finally {
+    resolveDataEnd();
     try { client.destroy(); } catch (_) {}
   }
 }
@@ -619,29 +680,18 @@ export async function detectWorkspaceGitRemote(workspace: LocalWorkspace): Promi
   let branch = '';
   let detectedFromGit = false;
   try {
-    const configText = await workspace.read('/.git/config');
-    repoUrl = parseGitConfigRemoteUrl(configText);
-    if (repoUrl) { detectedFromGit = true; }
+    const configText = await workspace.readWorkspaceGitMetadata('config');
+    if (configText) {
+      repoUrl = parseGitConfigRemoteUrl(configText);
+      if (repoUrl) { detectedFromGit = true; }
+    }
   } catch (_) {}
   try {
-    const headText = await workspace.read('/.git/HEAD');
-    branch = parseGitHeadBranch(headText);
+    const headText = await workspace.readWorkspaceGitMetadata('HEAD');
+    if (headText) {
+      branch = parseGitHeadBranch(headText);
+    }
   } catch (_) {}
-  if ((!repoUrl || !branch) && !workspace.isExternalRoot() && workspace.sourcePath) {
-    if (!repoUrl) {
-      const srcConfig = await workspace.readSourceGitFile('config');
-      if (srcConfig) {
-        repoUrl = parseGitConfigRemoteUrl(srcConfig);
-        if (repoUrl) { detectedFromGit = true; }
-      }
-    }
-    if (!branch) {
-      const srcHead = await workspace.readSourceGitFile('HEAD');
-      if (srcHead) {
-        branch = parseGitHeadBranch(srcHead);
-      }
-    }
-  }
   if (!repoUrl || !branch) {
     const saved = await workspace.readSavedGitRemote();
     if (saved) {
@@ -676,7 +726,8 @@ async function fetchRemoteBlobContent(
   relPath: string,
   sha: string,
   networkTargets: NetworkTargetOption[],
-  token: string
+  token: string,
+  onAbort?: (fn: () => void) => void
 ): Promise<HttpCallResult> {
   const rawEndpoint = remote.rawBase + '/' + encodedBranch + '/' + encodeRepoPath(relPath);
   const rawCheck = validateNetworkRequestUrl(rawEndpoint, 'GET', networkTargets);
@@ -693,8 +744,9 @@ async function fetchRemoteBlobContent(
         http.RequestMethod.GET,
         rawHeaders,
         undefined,
-        0,
-        SYNC_FILE_TIMEOUT_MS
+        MAX_SYNC_BLOB_BYTES,
+        SYNC_FILE_TIMEOUT_MS,
+        onAbort
       );
       if (primaryRes.status >= 200 && primaryRes.status < 300) {
         return primaryRes;
@@ -724,8 +776,9 @@ async function fetchRemoteBlobContent(
           http.RequestMethod.GET,
           blobHeaders,
           undefined,
-          0,
-          SYNC_FILE_TIMEOUT_MS
+          MAX_SYNC_BLOB_BYTES,
+          SYNC_FILE_TIMEOUT_MS,
+          onAbort
         );
         if (blobRes.status >= 200 && blobRes.status < 300) {
           return blobRes;
@@ -980,10 +1033,19 @@ export async function runSyncRepo(
   modeArg: string = 'pull',
   pathPrefixArg: string = '',
   maxFilesArg: number = DEFAULT_SYNC_MAX_FILES,
-  token: string = ''
+  token: string = '',
+  isCancelled?: () => boolean,
+  onAbort?: (fn: () => void) => void
 ): Promise<SyncRepoResult> {
   const mode = modeArg === 'status' ? 'status' : 'pull';
   const maxFiles = Math.max(1, Math.min(HARD_SYNC_MAX_FILES, Number.isSafeInteger(maxFilesArg) ? maxFilesArg : DEFAULT_SYNC_MAX_FILES));
+  if (isCancelled && isCancelled()) {
+    return {
+      ok: false, provider: '', repo: '', branch: branchArg.trim() || 'main', mode: mode, totalRemoteFiles: 0,
+      added: [], updated: [], unchangedCount: 0, skipped: [], errors: [],
+      message: '仓库同步已取消。'
+    };
+  }
   const detected = await detectWorkspaceGitRemote(workspace);
   const effectiveRepoUrl = repoUrlArg.trim() || detected.repoUrl;
   const hasExplicitBranch = branchArg.trim().length > 0;
@@ -1035,6 +1097,7 @@ export async function runSyncRepo(
   const allBlobs = treeResult.items.filter((item: RemoteTreeItem): boolean => {
     if (item.type !== 'blob' || !item.path) { return false; }
     if (item.path.startsWith('.git/') || item.path.includes('/.git/')) { return false; }
+    if (item.path.startsWith('.dda-bridge') || item.path.includes('/.dda-bridge')) { return false; }
     if (prefix && item.path !== prefix && !item.path.startsWith(prefix + '/')) { return false; }
     return true;
   });
@@ -1047,6 +1110,22 @@ export async function runSyncRepo(
   let syncedCount = 0;
 
   for (const item of allBlobs) {
+    if (isCancelled && isCancelled()) {
+      return {
+        ok: false,
+        provider: remote.provider,
+        repo: remote.owner + '/' + remote.repo,
+        branch: branch,
+        mode: mode,
+        totalRemoteFiles: allBlobs.length,
+        added: added,
+        updated: updated,
+        unchangedCount: unchangedCount,
+        skipped: skipped,
+        errors: errors,
+        message: '仓库同步已取消。'
+      };
+    }
     const relPath = item.path ?? '';
     const virtualPath = '/' + relPath;
     try {
@@ -1088,7 +1167,8 @@ export async function runSyncRepo(
         relPath,
         item.sha ?? '',
         networkTargets,
-        token
+        token,
+        onAbort
       );
       if (fileRes.status < 200 || fileRes.status >= 300) {
         errors.push(virtualPath + ': HTTP ' + fileRes.status);

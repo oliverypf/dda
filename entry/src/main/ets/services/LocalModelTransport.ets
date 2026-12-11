@@ -25,11 +25,12 @@ import { PackageChecks, describePackageChecks, readPackageChecks } from './Local
 import { isSupportedJavaScriptPath } from './LocalJavaScriptCheck';
 import { LocalRoleOrchestrator, LocalJevConfig, validateJevEndpoint } from './LocalRoleOrchestrator';
 import { LocalRunJournal, LocalRunReceipt, LocalRunState, runFingerprint } from './LocalRunJournal';
-import { DetectedGitRemote, detectWorkspaceGitRemote, runSyncRepo, runWebFetch, runWebSearch } from './LocalNetworkTools';
+import { DetectedGitRemote, detectWorkspaceGitRemote, runSyncRepo, runWebFetch, runWebSearch, SyncRepoResult } from './LocalNetworkTools';
 import { discoverExecBridge, ResolvedExecBridge, runBridgeCommand } from './LocalExecBridge';
 
 export interface LocalModelConfig {
   baseUrl: string;
+  endpointOverride?: string;
   model: string;
   apiKey: string;
   maxOutputTokens?: number;
@@ -117,7 +118,7 @@ interface ChatRequestBody {
   model: string;
   stream: boolean;
   messages: WireMessage[];
-  tools: ModelTool[];
+  tools?: ModelTool[];
   max_completion_tokens?: number;
   stream_options: StreamOptions;
 }
@@ -143,7 +144,7 @@ interface ResponsesRequestBody {
   store: boolean;
   include: string[];
   input: Object[];
-  tools: ResponseTool[];
+  tools?: ResponseTool[];
   max_output_tokens?: number;
 }
 
@@ -313,7 +314,7 @@ const TOOLS: ModelTool[] = [
     }, required: [], additionalProperties: false } } }
 ];
 
-export function validateModelEndpoint(baseUrl: string): string {
+export function validateModelEndpoint(baseUrl: string, preservePath: boolean = false): string {
   let base: url.URL;
   try {
     base = url.URL.parseURL(baseUrl.trim());
@@ -321,9 +322,13 @@ export function validateModelEndpoint(baseUrl: string): string {
     throw new Error('模型服务地址无效，请填写完整的 HTTP 或 HTTPS 地址。');
   }
   const loopback = ['localhost', '127.0.0.1', '[::1]', '::1'].includes(base.hostname.toLowerCase());
+  const disallowQuery = !preservePath && baseUrl.includes('?');
   if ((base.protocol !== 'https:' && !(base.protocol === 'http:' && loopback)) || !base.hostname ||
-    base.username || base.password || baseUrl.includes('?') || baseUrl.includes('#')) {
+    base.username || base.password || disallowQuery || baseUrl.includes('#')) {
     throw new Error('模型服务须使用 HTTPS，本机回环地址也可用 HTTP。地址不能包含登录信息、查询参数或片段。');
+  }
+  if (preservePath) {
+    return base.href;
   }
   const path = base.pathname.replace(/\/+$/, '');
   base.pathname = path.endsWith('/chat/completions') || path.endsWith('/responses') ? path : path + '/chat/completions';
@@ -382,9 +387,16 @@ function wireMessage(message: ModelMessage, responses: boolean): WireMessage {
 function requestBody(config: LocalModelConfig, messages: ModelMessage[], responses: boolean, withTools: boolean): string {
   const tools: ModelTool[] = withTools ? TOOLS : [];
   if (!responses) {
-    const body: ChatRequestBody = { model: config.model, stream: true, stream_options: { include_usage: true },
-      messages: messages.map((m: ModelMessage) => wireMessage(m, false)), tools: tools,
-      max_completion_tokens: config.maxOutputTokens };
+    const body: ChatRequestBody = {
+      model: config.model,
+      stream: true,
+      stream_options: { include_usage: true },
+      messages: messages.map((m: ModelMessage) => wireMessage(m, false)),
+      max_completion_tokens: config.maxOutputTokens
+    };
+    if (withTools && tools.length > 0) {
+      body.tools = tools;
+    }
     return JSON.stringify(body);
   }
   const input: Object[] = [];
@@ -405,9 +417,43 @@ function requestBody(config: LocalModelConfig, messages: ModelMessage[], respons
     return { type: 'function', name: tool.function.name, description: tool.function.description,
       parameters: tool.function.parameters, strict: allRequired };
   });
-  const body: ResponsesRequestBody = { model: config.model, input: input, tools: responseTools, store: false,
-    include: ['reasoning.encrypted_content'], stream: true, max_output_tokens: config.maxOutputTokens };
+  const body: ResponsesRequestBody = {
+    model: config.model,
+    input: input,
+    store: false,
+    include: ['reasoning.encrypted_content'],
+    stream: true,
+    max_output_tokens: config.maxOutputTokens
+  };
+  if (withTools && responseTools.length > 0) {
+    body.tools = responseTools;
+  }
   return JSON.stringify(body);
+}
+
+const HIGH_RISK_BRIDGE_COMMANDS: string[] = [
+  'sh', 'bash', 'zsh', 'dash', 'ash', 'cmd', 'powershell', 'pwsh',
+  'rm', 'rmdir', 'del', 'erase', 'format', 'mkfs', 'dd',
+  'sudo', 'su', 'chmod', 'chown', 'kill', 'pkill', 'taskkill', 'shutdown', 'reboot',
+  'curl', 'wget'
+];
+
+const HIGH_RISK_GIT_SUBCOMMANDS: string[] = [
+  'push', 'reset', 'clean', 'checkout', 'rebase', 'merge', 'cherry-pick', 'branch'
+];
+
+function isHighRiskCommand(cmd: string, argv: string[], useExecBridge: boolean): boolean {
+  const base = cmd.trim().toLowerCase().replace(/^.*[\\/]/, '').replace(/\.exe$/i, '');
+  if (!useExecBridge) {
+    return base === 'rm';
+  }
+  if (HIGH_RISK_BRIDGE_COMMANDS.includes(base)) {
+    return true;
+  }
+  if (base === 'git' && argv.length > 0 && HIGH_RISK_GIT_SUBCOMMANDS.includes(argv[0].trim().toLowerCase())) {
+    return true;
+  }
+  return false;
 }
 
 export class LocalModelTransport implements CodexTransport {
@@ -428,7 +474,11 @@ export class LocalModelTransport implements CodexTransport {
   }
 
   configure(config: LocalModelConfig): void {
-    const endpoint = config.baseUrl.trim() ? validateModelEndpoint(config.baseUrl) : '';
+    const override = config.endpointOverride?.trim() ?? '';
+    const hasCustomQuery = !override && config.baseUrl.includes('?');
+    const endpoint = override
+      ? validateModelEndpoint(override, true)
+      : (config.baseUrl.trim() ? validateModelEndpoint(config.baseUrl, hasCustomQuery) : '');
     if (config.maxOutputTokens !== undefined && (!Number.isSafeInteger(config.maxOutputTokens) || config.maxOutputTokens <= 0)) {
       throw new Error('输出 Token 上限须为正整数');
     }
@@ -444,6 +494,7 @@ export class LocalModelTransport implements CodexTransport {
     } : undefined;
     this.config = {
       baseUrl: endpoint,
+      endpointOverride: override || undefined,
       model: config.model.trim(),
       apiKey: config.apiKey.trim(),
       maxOutputTokens: config.maxOutputTokens,
@@ -582,10 +633,31 @@ export class LocalModelTransport implements CodexTransport {
 
   private publicText(text: string, config: LocalModelConfig): string {
     let result = text;
-    for (const key of [config.apiKey, config.jev?.apiKey ?? '', config.jev?.fallbackApiKey ?? '']) {
+    const secrets: string[] = [
+      config.apiKey,
+      config.jev?.apiKey ?? '',
+      config.jev?.fallbackApiKey ?? '',
+      config.execBridgeToken ?? '',
+      this.resolvedBridge?.token ?? ''
+    ];
+    for (const key of secrets) {
       if (key) { result = result.split(key).join('[已隐藏凭据]'); }
     }
     return result;
+  }
+
+  private sanitizeForJournal(text: string, limit: number, config: LocalModelConfig): string {
+    let cleaned = this.publicText(text, config);
+    cleaned = cleaned
+      .replace(/<(think|thinking|reasoning)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+      .replace(/<\/?(?:think|thinking|reasoning)\b[^>]*>/gi, '')
+      .replace(/data:image\/[^,]*;base64,[A-Za-z0-9+/=]*/gi, '[已省略内联图片数据]')
+      .replace(/-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z]+ )*PRIVATE KEY-----/gi, '[已隐藏私钥]')
+      .replace(/-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----/gi, '[已隐藏私钥]');
+    if (cleaned.length > limit) {
+      cleaned = cleaned.slice(0, Math.max(0, limit - 12)) + '\n[内容已截断]';
+    }
+    return cleaned;
   }
 
   private async run(threadId: string, input: string, resume: boolean): Promise<string> {
@@ -595,7 +667,7 @@ export class LocalModelTransport implements CodexTransport {
     if (!config.model || !config.baseUrl) {
       throw new Error('请先在设置中填写模型服务地址和模型名称，需要鉴权的服务还需填写 API Key。');
     }
-    const endpoint = url.URL.parseURL(validateModelEndpoint(config.baseUrl));
+    const endpoint = url.URL.parseURL(validateModelEndpoint(config.baseUrl, Boolean(config.endpointOverride) || config.baseUrl.includes('?')));
     this.resolvedBridge = await discoverExecBridge(
       this.workspace,
       config.execBridgeUrl ?? '',
@@ -667,7 +739,18 @@ export class LocalModelTransport implements CodexTransport {
     };
     if (ctx.state.phase === 'route') {
       if (roles) { this.emit(turn, SessionEventKind.RoleActivity, 'Jev 正在选择角色'); }
-      ctx.state.role = roles ? await roles.selectRoles(turn.id, input) : 'executor-only';
+      if (roles) {
+        const routeStartMs = Date.now();
+        try {
+          ctx.state.role = await roles.selectRoles(turn.id, input);
+        } catch (routeErr) {
+          this.ensureActive(turn);
+          ctx.state.role = 'executor-only';
+          roles.recordDegradedDecision(turn.id, (routeErr as Error).message || 'routing error', Date.now() - routeStartMs);
+        }
+      } else {
+        ctx.state.role = 'executor-only';
+      }
       this.ensureActive(turn);
       if (roles && roles.lastDecision) {
         roles.lastDecision.threadId = turn.threadId;
@@ -686,7 +769,7 @@ export class LocalModelTransport implements CodexTransport {
     if (ctx.state.phase === 'plan') {
       if (!roles) { throw new Error('无法恢复规划角色，请检查 Jev 配置。'); }
       this.emit(turn, SessionEventKind.RoleActivity, '规划者正在制定计划');
-      ctx.state.plan = await roles.plan(input, ask);
+      ctx.state.plan = this.sanitizeForJournal(await roles.plan(input, ask), 32768, config);
       ctx.state.phase = 'execute';
       ctx.state = await ctx.journal.save(ctx.state);
     }
@@ -721,7 +804,7 @@ export class LocalModelTransport implements CodexTransport {
           review.accepted = false;
           review.summary = '本机检查尚未通过：' + missing.join('、');
         }
-        ctx.state.feedback = review.summary;
+        ctx.state.feedback = this.sanitizeForJournal(review.summary, 32768, config);
         ctx.state.phase = review.accepted ? 'done' : 'execute';
         ctx.state = await ctx.journal.save(ctx.state);
         this.emit(turn, SessionEventKind.RoleActivity, (review.accepted ? '复核通过\n' : '复核要求补做\n') + review.summary);
@@ -758,13 +841,10 @@ export class LocalModelTransport implements CodexTransport {
           failed.delete(action);
           passedChecks.add(action);
         }
+      } else if (receipt.tool === 'command_bridge' && receipt.status === 'ok') {
+        failed.clear();
       } else if (receipt.tool === 'create_file' || receipt.tool === 'edit_file' || receipt.tool === 'delete_file') {
-        const action = receipt.tool + ' ' + receipt.path;
-        if (receipt.status === 'failed') { failed.add(action); }
         if (receipt.status === 'ok') {
-          failed.delete('create_file ' + receipt.path);
-          failed.delete('edit_file ' + receipt.path);
-          failed.delete('delete_file ' + receipt.path);
           if (receipt.tool === 'delete_file') {
             for (const check of ['command_check_json ' + receipt.path, 'command_check_js ' + receipt.path]) {
               failed.delete(check);
@@ -799,19 +879,47 @@ export class LocalModelTransport implements CodexTransport {
     return header + '\n' + preview;
   }
 
+  private findTurnAnchorEnd(messages: ModelMessage[]): number {
+    let currentUserIdx = 1;
+    for (let i = messages.length - 1; i >= 1; i--) {
+      const m = messages[i];
+      if (m.role !== 'user') { continue; }
+      const c = m.content;
+      const isHostInjected = c.startsWith('Planner proposal:\n') ||
+        c.startsWith('Resuming this task.') ||
+        c.startsWith('The verifier requested changes:\n') ||
+        c.startsWith('HOST_USER_STEERING:') ||
+        c.startsWith('HOST_CONTEXT_COMPACTION_SUMMARY:') ||
+        c.startsWith('HOST_TASK_CONCLUSION:');
+      if (!isHostInjected) {
+        currentUserIdx = i;
+        break;
+      }
+    }
+    let anchorEnd = Math.min(messages.length, currentUserIdx + 1);
+    if (anchorEnd < messages.length && messages[anchorEnd].role === 'user' &&
+      messages[anchorEnd].content.startsWith('Planner proposal:\n')) {
+      anchorEnd++;
+    }
+    return anchorEnd;
+  }
+
   private compactMessages(turn: Turn, messages: ModelMessage[], config: LocalModelConfig): void {
     const toolsOverhead = 2800;
     const budget = Math.max(8000, (config.contextLimitTokens ?
       contextCompactionBudget(config.contextLimitTokens, 0) : MAX_TOOL_CONTEXT_CHARS) - toolsOverhead);
     let total = 0;
     for (const msg of messages) {
-      total += msg.content.length + (msg.reasoning_content ? msg.reasoning_content.length : 0);
+      total += msg.content.length +
+        (msg.reasoning_content ? msg.reasoning_content.length : 0) +
+        (msg.responseItems?.length ? JSON.stringify(msg.responseItems).length : 0);
     }
     if (total <= budget) { return; }
     const initialTotal = total;
     let compactedCount = 0;
-    const protectedStart = Math.max(2, messages.length - 6);
-    for (let i = 2; i < protectedStart && total > budget; i++) {
+    const anchorEnd = this.findTurnAnchorEnd(messages);
+    const protectedStart = Math.max(anchorEnd, messages.length - 6);
+    for (let i = 1; i < protectedStart && total > budget; i++) {
       const msg = messages[i];
       if (msg.role === 'tool' && msg.content.length > COMPACTED_TOOL_SNIPPET_CHARS + 32) {
         const before = msg.content.length;
@@ -824,21 +932,22 @@ export class LocalModelTransport implements CodexTransport {
         msg.reasoning_content = undefined;
       }
     }
-    // Stage 2: If still over budget, evict oldest middle rounds into a structured summary while preserving recent turns.
+    // Stage 2: If still over budget, evict oldest middle rounds AFTER the current user prompt (and optional Planner proposal)
+    // so the current user prompt and attached images are NEVER evicted.
     let evictedCount = 0;
-    if (total > budget && messages.length > 10) {
+    if (total > budget && messages.length > anchorEnd + 6) {
       const keepTail = 6;
-      let evictEnd = Math.max(2, messages.length - keepTail);
+      let evictEnd = Math.max(anchorEnd, messages.length - keepTail);
       // Avoid splitting an assistant tool_calls message from its following tool results.
-      while (evictEnd > 2 && evictEnd < messages.length && messages[evictEnd].role === 'tool') {
+      while (evictEnd > anchorEnd && evictEnd < messages.length && messages[evictEnd].role === 'tool') {
         evictEnd--;
       }
-      if (evictEnd > 3) {
+      if (evictEnd > anchorEnd + 1) {
         const summaryLines: string[] = [];
         let evictedChars = 0;
-        for (let i = 2; i < evictEnd; i++) {
+        for (let i = anchorEnd; i < evictEnd; i++) {
           const msg = messages[i];
-          evictedChars += msg.content.length;
+          evictedChars += msg.content.length + (msg.responseItems?.length ? JSON.stringify(msg.responseItems).length : 0);
           if (msg.role === 'assistant' && msg.tool_calls?.length) {
             const names = msg.tool_calls.map((c: ModelToolCall) => c.function.name).join(', ');
             summaryLines.push('- 调用工具: ' + names);
@@ -850,8 +959,8 @@ export class LocalModelTransport implements CodexTransport {
           }
         }
         const summaryText = 'HOST_CONTEXT_COMPACTION_SUMMARY:\n' + summaryLines.slice(-24).join('\n');
-        evictedCount = evictEnd - 2;
-        messages.splice(2, evictedCount, { role: 'user', content: summaryText });
+        evictedCount = evictEnd - anchorEnd;
+        messages.splice(anchorEnd, evictedCount, { role: 'user', content: summaryText });
         total = Math.max(0, total - evictedChars + summaryText.length);
       }
     }
@@ -916,9 +1025,9 @@ export class LocalModelTransport implements CodexTransport {
           ctx.state = await ctx.journal.save(ctx.state);
           continue;
         }
-        ctx.state.draft = this.publicText(answer.content, config);
+        ctx.state.draft = this.sanitizeForJournal(answer.content, 131072, config);
         if (ctx.state.role === 'executor-only' && failedChecks.length) {
-          ctx.state.feedback = '本机检查尚未通过：' + failedChecks.join('、');
+          ctx.state.feedback = this.sanitizeForJournal('本机检查尚未通过：' + failedChecks.join('、'), 32768, config);
           ctx.state = await ctx.journal.save(ctx.state);
           throw new Error(ctx.state.feedback + '。断点已保存。');
         }
@@ -957,7 +1066,7 @@ export class LocalModelTransport implements CodexTransport {
       const cleanSynthesis = this.publicText(synthesisAnswer.content, config).trim();
       const leakedMarkup = LEAKED_TOOL_MARKERS.some((tag: string) => cleanSynthesis.includes(tag));
       if (!synthesisAnswer.tool_calls?.length && !leakedMarkup && cleanSynthesis.length > 0) {
-        ctx.state.draft = cleanSynthesis;
+        ctx.state.draft = this.sanitizeForJournal(cleanSynthesis, 131072, config);
         ctx.state.phase = ctx.state.role === 'full-roles' ? 'review' : 'done';
         ctx.state = await ctx.journal.save(ctx.state);
         return;
@@ -1374,8 +1483,10 @@ export class LocalModelTransport implements CodexTransport {
       '将此' + (name === 'list_directory' ? '目录的条目名称' : '文件的文本') + '发送至模型服务 ' + origin + '。';
     const requestDigest = 'sha256:' + await runFingerprint(JSON.stringify([approvalId, name, path, preview, reason]));
     const allowKey = name + ':' + command;
-    const autoApproved = (this.config.accessMode === ACCESS_MODE_FULL_ACCESS && canAlwaysAllowTool(name)) ||
-      (canAlwaysAllowTool(name) && (this.config.alwaysAllowKeys ?? []).includes(allowKey));
+    const highRiskCmd = name === 'run_command' && isHighRiskCommand(cmd, argv, useExecBridge);
+    const canAutoApprove = canAlwaysAllowTool(name) && !highRiskCmd;
+    const autoApproved = (this.config.accessMode === ACCESS_MODE_FULL_ACCESS && canAutoApprove) ||
+      (canAutoApprove && (this.config.alwaysAllowKeys ?? []).includes(allowKey));
     const approved = autoApproved ? true : await new Promise<boolean>((resolve) => {
       turn.approvalId = approvalId;
       turn.approvalDigest = requestDigest;
@@ -1383,7 +1494,7 @@ export class LocalModelTransport implements CodexTransport {
       this.listener?.({ kind: SessionEventKind.ApprovalRequired, id: approvalId, threadId: turn.threadId,
         turnId: turn.id, requestId: approvalId, reason: reason,
         command: preview, digest: requestDigest, toolName: name,
-        riskLevel: toolRiskLevel(name), canAlwaysAllow: canAlwaysAllowTool(name), allowKey: allowKey });
+        riskLevel: highRiskCmd ? 'high' : toolRiskLevel(name), canAlwaysAllow: canAutoApprove, allowKey: allowKey });
     });
     if (turn.cancelled) { return 'Cancelled.'; }
     let result: string = '';
@@ -1397,16 +1508,25 @@ export class LocalModelTransport implements CodexTransport {
       try {
         if (name === 'run_command') {
           const bridge = this.resolvedBridge;
-          const cmdOutput: LocalCommandResult = useExecBridge && bridge
-            ? await runBridgeCommand(
+          let cmdOutput: LocalCommandResult;
+          if (useExecBridge && bridge) {
+            try {
+              cmdOutput = await runBridgeCommand(
                 bridge.url,
                 bridge.token,
                 cmd.trim(),
                 argv,
-                this.workspace.activeRoot()
-              )
-            : (packageError ? { exitCode: 2, stderr: packageError, stdout: '', truncated: false } :
-              await runProjectCommand(this.workspace, cmd, argv, packageChecks));
+                this.workspace.activeRoot(),
+                120000,
+                (abortFn: () => void) => { turn.abortHttp = abortFn; }
+              );
+            } finally {
+              turn.abortHttp = undefined;
+            }
+          } else {
+            cmdOutput = packageError ? { exitCode: 2, stderr: packageError, stdout: '', truncated: false } :
+              await runProjectCommand(this.workspace, cmd, argv, packageChecks);
+          }
           if (useExecBridge && cmdOutput.exitCode !== 0 && cmdOutput.stderr.startsWith('调用本机命令桥失败：')) {
             this.resolvedBridge = undefined;
           }
@@ -1432,7 +1552,23 @@ export class LocalModelTransport implements CodexTransport {
             '网页抓取失败：' + (fetchResult.message ?? '未知错误');
         } else if (name === 'sync_repo') {
           const targets = this.config.networkTargets ?? [PUBLIC_NETWORK_TARGET];
-          const syncResult = await runSyncRepo(this.workspace, targets, repoUrl, syncBranch, syncMode, syncPrefix, syncMaxFiles, syncToken);
+          let syncResult: SyncRepoResult;
+          try {
+            syncResult = await runSyncRepo(
+              this.workspace,
+              targets,
+              repoUrl,
+              syncBranch,
+              syncMode,
+              syncPrefix,
+              syncMaxFiles,
+              syncToken,
+              () => turn.cancelled,
+              (abortFn: () => void) => { turn.abortHttp = abortFn; }
+            );
+          } finally {
+            turn.abortHttp = undefined;
+          }
           receipt.status = syncResult.ok ? 'ok' : 'failed';
           result = JSON.stringify(syncResult);
           summary = syncResult.message;

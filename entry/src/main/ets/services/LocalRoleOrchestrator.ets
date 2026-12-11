@@ -112,7 +112,7 @@ export function validateJevEndpoint(input: string): string {
 }
 
 export function normalizeJevTimeoutMs(value: number | undefined): number {
-  if (value === undefined || !Number.isInteger(value)) { return 30000; }
+  if (value === undefined || !Number.isInteger(value)) { return DEFAULT_JEV_TIMEOUT_MS; }
   return Math.max(100, Math.min(10000, value));
 }
 
@@ -281,6 +281,37 @@ export class LocalRoleOrchestrator {
       createdAtMs: Date.now()
     };
     return role;
+  }
+
+  recordDegradedDecision(taskId: string, reason: string, latencyMs: number = 1): void {
+    const options: RoutingOptionRecord[] = [
+      {
+        id: 'executor-only',
+        label: '直接执行（executor-only，降级）',
+        adopted: true,
+        reason: 'Jev 路由不可用，已降级为直接执行：' + reason.slice(0, 120)
+      },
+      {
+        id: 'full-roles',
+        label: '完整多角色（full-roles）',
+        adopted: false,
+        reason: 'Jev 路由失败时未启用多角色'
+      }
+    ];
+    this.lastDecision = {
+      id: 'dec-' + Date.now(),
+      runId: taskId,
+      threadId: '',
+      decisionType: 'SELECT_ROLE_SET',
+      role: 'executor-only',
+      chosenId: 'executor-only',
+      status: 'FALLBACK_ADOPTED',
+      latencyMs: Math.max(1, latencyMs),
+      usedFallback: true,
+      endpointLabel: 'local-degraded',
+      options: options,
+      createdAtMs: Date.now()
+    };
   }
 
   async plan(goal: string, ask: RoleModelCall): Promise<string> {

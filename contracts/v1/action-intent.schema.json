@@ -32,6 +32,8 @@
     "operationId": { "type": "string", "minLength": 1, "maxLength": 240 },
     "scopeDigest": { "$ref": "#/$defs/digest" },
     "bindingSnapshotDigest": { "$ref": "#/$defs/digest" },
+    "capabilitySnapshotDigest": { "$ref": "#/$defs/digest" },
+    "releaseChannel": { "type": "string", "minLength": 1, "maxLength": 64 },
     "executorIdentity": { "type": "string", "minLength": 1, "maxLength": 240 },
     "ownerPid": { "type": "integer", "minimum": 1 },
     "runtimeInstanceId": { "type": "string", "minLength": 1, "maxLength": 240 },

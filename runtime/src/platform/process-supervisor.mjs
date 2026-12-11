@@ -13,36 +13,43 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  */
 export function createProcessSupervisor({ platform = process.platform, registryPath } = {}) {
   const records = new Map();
+  const exitedResults = new Map();
   const ownerId = randomUUID();
+  let persistChain = Promise.resolve();
 
-  const persist = async () => {
-    if (!registryPath) return;
-    const snapshot = [...records.values()].map((record) => ({
-      ownerId,
-      processId: record.processId,
-      pid: record.pid,
-      pgid: record.pgid,
-      startedAtMs: record.startedAtMs,
-      marker: record.marker,
-      commandDigest: record.commandDigest,
-      workspace: record.workspace,
-      runId: record.runId,
-      cancelState: record.cancelState
-    }));
-    await mkdir(dirname(registryPath), { recursive: true, mode: 0o700 });
-    await persistJsonFile(registryPath, { schemaVersion: '1.0', processes: snapshot }, {
-      merge: (existing, incoming) => {
-        const prior = Array.isArray(existing?.processes) ? existing.processes : [];
-        const ownIds = new Set(snapshot.map((record) => record.processId));
-        return {
-          schemaVersion: '1.0',
-          processes: [
-            ...prior.filter((record) => record?.ownerId !== ownerId && !ownIds.has(record?.processId)),
-            ...incoming.processes
-          ]
-        };
-      }
-    });
+  const persist = () => {
+    if (!registryPath) return Promise.resolve();
+    const run = async () => {
+      const snapshot = [...records.values()].map((record) => ({
+        ownerId,
+        processId: record.processId,
+        pid: record.pid,
+        pgid: record.pgid,
+        startedAtMs: record.startedAtMs,
+        marker: record.marker,
+        commandDigest: record.commandDigest,
+        workspace: record.workspace,
+        runId: record.runId,
+        cancelState: record.cancelState
+      }));
+      await mkdir(dirname(registryPath), { recursive: true, mode: 0o700 });
+      await persistJsonFile(registryPath, { schemaVersion: '1.0', processes: snapshot }, {
+        merge: (existing, incoming) => {
+          const prior = Array.isArray(existing?.processes) ? existing.processes : [];
+          const ownIds = new Set(snapshot.map((record) => record.processId));
+          return {
+            schemaVersion: '1.0',
+            processes: [
+              ...prior.filter((record) => record?.ownerId !== ownerId && !ownIds.has(record?.processId)),
+              ...incoming.processes
+            ]
+          };
+        }
+      });
+    };
+    const next = persistChain.then(run, run);
+    persistChain = next.catch(() => undefined);
+    return next;
   };
 
   return {
@@ -77,8 +84,13 @@ export function createProcessSupervisor({ platform = process.platform, registryP
         child
       };
       records.set(record.processId, record);
-      child.once('exit', () => {
+      child.once('exit', (exitCode, signal) => {
         if (record.cancelState === 'RUNNING') record.cancelState = 'EXITED';
+        exitedResults.set(record.processId, { exitCode, signal });
+        while (exitedResults.size > 64) exitedResults.delete(exitedResults.keys().next().value);
+        if (records.delete(record.processId)) {
+          void persist().catch(() => undefined);
+        }
       });
       void persist().catch(() => undefined);
       return record;
@@ -120,14 +132,23 @@ export function createProcessSupervisor({ platform = process.platform, registryP
     },
     wait(processId) {
       const record = records.get(processId);
-      if (!record) return Promise.reject(new Error('PROCESS_NOT_FOUND'));
+      if (!record) {
+        const exited = exitedResults.get(processId);
+        if (exited) return persistChain.then(() => exited);
+        return Promise.reject(new Error('PROCESS_NOT_FOUND'));
+      }
       if (record.child.exitCode !== null || record.child.signalCode !== null) {
-        return Promise.resolve({ exitCode: record.child.exitCode, signal: record.child.signalCode });
+        return persistChain.then(() => ({ exitCode: record.child.exitCode, signal: record.child.signalCode }));
       }
       return new Promise((resolve, reject) => {
-        record.child.once('exit', (exitCode, signal) => resolve({ exitCode, signal }));
+        record.child.once('exit', (exitCode, signal) => {
+          void persistChain.then(() => resolve({ exitCode, signal }));
+        });
         record.child.once('error', reject);
       });
+    },
+    flush() {
+      return persistChain;
     }
   };
 }
@@ -148,6 +169,15 @@ async function processIdentityMatches(pid, marker) {
   }
 }
 
+const isPidAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+};
+
 export async function reclaimRecordedProcesses(registryPath, {
   graceMs = 500,
   now = Date.now(),
@@ -162,40 +192,49 @@ export async function reclaimRecordedProcesses(registryPath, {
   }
   const processes = Array.isArray(parsed?.processes) ? parsed.processes : [];
   const reclaimed = [];
+  const prunedIds = new Set();
   const remaining = [];
   for (const record of processes) {
     if (!Number.isInteger(record?.pid) || record.pid <= 1 || typeof record.marker !== 'string' || !record.marker) {
-      remaining.push(record);
+      if (record?.processId) prunedIds.add(record.processId);
       continue;
     }
     if (!Number.isInteger(record.startedAtMs) || now - record.startedAtMs > maxAgeMs || now + 60_000 < record.startedAtMs) {
-      remaining.push(record);
+      if (record?.processId) prunedIds.add(record.processId);
       continue;
     }
     if (platform !== 'linux') {
+      if (!isPidAlive(record.pid)) {
+        if (record?.processId) prunedIds.add(record.processId);
+        continue;
+      }
       remaining.push(record);
       continue;
     }
     if (!await processIdentityMatches(record.pid, record.marker)) {
+      if (!isPidAlive(record.pid)) {
+        if (record?.processId) prunedIds.add(record.processId);
+        continue;
+      }
       remaining.push(record);
       continue;
     }
     const signalTarget = record.pgid && record.pgid === record.pid ? -record.pid : record.pid;
     try { process.kill(signalTarget, 'SIGTERM'); } catch {
-      remaining.push(record);
+      if (record?.processId) prunedIds.add(record.processId);
       continue;
     }
     await delay(graceMs);
     try { process.kill(signalTarget, 0); process.kill(signalTarget, 'SIGKILL'); } catch { /* exited */ }
     reclaimed.push({ pid: record.pid, processId: record.processId });
+    prunedIds.add(record.processId);
   }
-  if (reclaimed.length > 0) {
-    const reclaimedIds = new Set(reclaimed.map((record) => record.processId));
+  if (reclaimed.length > 0 || prunedIds.size > 0 || remaining.length !== processes.length) {
     await persistJsonFile(registryPath, { schemaVersion: '1.0', processes: remaining }, {
       merge: (existing) => ({
         schemaVersion: '1.0',
         processes: (Array.isArray(existing?.processes) ? existing.processes : [])
-          .filter((record) => !reclaimedIds.has(record?.processId))
+          .filter((record) => record?.processId && !prunedIds.has(record.processId) && Number.isInteger(record?.pid) && record.pid > 1)
       })
     }).catch(() => undefined);
   }

@@ -5,6 +5,7 @@ import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { ImageAttachment } from '../models/CodexTypes';
 import { publishBytes, readBoundedFile } from './LocalFileIO';
+import { resolveDataRoot } from './LocalDataRoot';
 
 const MAX_IMAGE_BYTES: number = 4 * 1024 * 1024;
 
@@ -47,7 +48,7 @@ export function detectImageMime(bytes: Uint8Array): string {
 }
 
 async function imageDirectory(context: common.UIAbilityContext): Promise<string> {
-  const dir = context.filesDir + '/chat-images';
+  const dir = resolveDataRoot(context) + '/chat-images';
   try {
     await fs.mkdir(dir);
   } catch (err) {
@@ -94,7 +95,7 @@ export async function chooseImages(context: common.UIAbilityContext, remaining: 
 
 export function imageLocalUri(context: common.UIAbilityContext, id: string): string {
   if (!validImageId(id)) { throw new Error('图片标识无效'); }
-  return fileUri.getUriFromPath(context.filesDir + '/chat-images/' + id);
+  return fileUri.getUriFromPath(resolveDataRoot(context) + '/chat-images/' + id);
 }
 
 export async function readImageData(context: common.UIAbilityContext, id: string): Promise<string> {

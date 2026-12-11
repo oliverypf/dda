@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { CAPABILITIES, MAX_BOUNDED_OUTPUT, RuntimeSafetyMonitor, parseCommand } from './runtime-safety-monitor.mjs';
+import { ACTIONS, CAPABILITIES, MAX_BOUNDED_OUTPUT, RuntimeSafetyMonitor, parseCommand } from './runtime-safety-monitor.mjs';
 import { createPlatformExecutor } from './platform/executor.mjs';
 import { executorDescriptor } from './platform/platform-identity.mjs';
 import { createGitObserver } from './git-observer.mjs';
@@ -86,16 +86,15 @@ export function evaluateSubagentCommandGuard({ toolName, capability, request } =
         const lower = tok.toLowerCase();
         if (!tok.startsWith('-') || tok === '-') break;
         if (tok === '--') { idx += 1; break; }
-        if (tok === '-C' || lower.startsWith('--git-dir') || lower.startsWith('--work-tree') || lower.startsWith('--exec-path')) {
+        if (tok === '-C' || (tok.startsWith('-C') && tok.length > 2)
+          || lower === '-c' || (lower.startsWith('-c') && lower.length > 2)
+          || lower.startsWith('--config-env')
+          || lower.startsWith('--git-dir') || lower.startsWith('--work-tree') || lower.startsWith('--exec-path')) {
           return {
             allow: false,
             errorCode: 'SUBAGENT_ACTION_FORBIDDEN',
-            message: 'Subagents may only run git inside their assigned worktree (global -C/--git-dir/--work-tree flags are forbidden).'
+            message: 'Subagents may only run git inside their assigned worktree (global -C/-c/--config-env/--git-dir/--work-tree flags are forbidden).'
           };
-        }
-        if (lower === '-c') {
-          idx += 2;
-          continue;
         }
         idx += 1;
       }
@@ -468,7 +467,7 @@ export function createSubagentCoordinator({
     };
 
     const subAppendGitAuditCheckpoint = async (phase, ids = {}, meta = {}) => {
-      const observation = await subGitObserver.observe().catch(() => ({ available: false }));
+      const observation = await subGitObserver.snapshot({ reason: phase }).catch(() => ({ available: false }));
       if (trajectory && typeof trajectory.append === 'function') {
         await trajectory.append({
           runId,
@@ -488,7 +487,7 @@ export function createSubagentCoordinator({
     };
 
     const subBuildScope = async ({ capability, request, operationId, bindingSnapshotDigest, accessMode }) => {
-      const observation = await subGitObserver.observe().catch(() => ({ available: false }));
+      const observation = await subGitObserver.snapshot({ reason: 'ACTION_SCOPE' }).catch(() => ({ available: false }));
       const pathScope = resolveAllowedCommandPathScope({ capability, request });
       const normalizedPaths = [];
       const addTargetPath = (candidatePath) => {
@@ -645,10 +644,8 @@ export function createSubagentCoordinator({
             throw new Error('SCOPE_VIOLATION:Subagent git security metadata changed unexpectedly.');
           }
         }
-        await executionState?.consumeLease(context.leaseRecordId, {
-          requestDigest: context.intent?.requestDigest,
-          operationId: context.intent?.operationId,
-          executionOk: true
+        await executionState?.completeLease(context.leaseRecordId, {
+          ok: true
         }).catch(() => {});
         subApprovalContexts.delete(key);
       },
@@ -656,10 +653,13 @@ export function createSubagentCoordinator({
         const key = executionDigest({ capability: event.capability, request: event.request });
         const context = subApprovalContexts.get(key);
         if (context?.leaseRecordId) {
-          await executionState?.failLease(context.leaseRecordId, {
-            errorCode: event.errorCode ?? 'EXECUTION_FAILED',
-            operationId: context.intent?.operationId
-          }).catch(() => {});
+          const errorCode = event.errorCode ?? 'EXECUTION_FAILED';
+          await executionState?.completeLease(context.leaseRecordId, {
+            ok: false,
+            errorCode
+          }).catch(async () => {
+            await executionState?.revokeLease(context.leaseRecordId, errorCode).catch(() => {});
+          });
         }
         subApprovalContexts.delete(key);
       }
@@ -1451,6 +1451,17 @@ export function createSubagentCoordinator({
     if (action === 'merge') {
       const targetCwd = (typeof getWorkspaceRoot === 'function' ? getWorkspaceRoot() : undefined) || worktree.checkout || worktree.primary;
       const details = await inspectSubagentWorktree(worktree, { maxDiffChars: 16384, signal: context.signal ?? parentSignal });
+      if (/(?:^|\n)(?:new file mode|new mode|old mode) 120000(?:\r?\n|$)/u.test(String(details.diff ?? ''))) {
+        return {
+          ok: false,
+          action,
+          subagentId,
+          applied: false,
+          dryRun,
+          errorCode: 'SUBAGENT_SYMLINK_FORBIDDEN',
+          message: `Subagent "${subagentId}" patch contains symlink entries (mode 120000) and cannot be integrated.`
+        };
+      }
       if (parentMonitor && Array.isArray(details.changedFiles)) {
         for (const relPath of details.changedFiles) {
           await parentMonitor.canonicalPath(relPath, { forWrite: true });
@@ -1483,6 +1494,9 @@ export function createSubagentCoordinator({
             errorCode: 'APPROVAL_DENIED',
             message: `Parent authorization denied for integrating subagent "${subagentId}" (${worktree.branch}).`
           };
+        }
+        if (parentMonitor && details.changedFiles?.length > 0) {
+          await parentMonitor.authorize(ACTIONS.WRITE_FILE, { path: previewPath }, lease);
         }
       }
 

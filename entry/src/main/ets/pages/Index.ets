@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
-import { util } from '@kit.ArkTS';
+import { url, util } from '@kit.ArkTS';
 import {
   ACCESS_MODE_FULL_ACCESS,
   ACCESS_MODE_REQUIRE_APPROVAL,
@@ -87,6 +87,15 @@ import {
   projectSessionEventToRuntimeEvent,
   projectWorkbenchReadModel
 } from '../services/HarnessContract';
+import {
+  DataRootStatus,
+  initializeDataRoot,
+  reauthorizeConfiguredDataRoot,
+  resolveDataRoot,
+  switchDataRootToPickedFolder,
+  switchDataRootToPublicDocuments,
+  switchDataRootToSandbox
+} from '../services/LocalDataRoot';
 import {
   calculateWorkbenchStorage,
   cleanupOrphanImages,
@@ -241,6 +250,7 @@ struct Index {
   @State archivedTasks: ArchivedTask[] = [];
   @State archiveUndo: ArchiveUndoAction | undefined = undefined;
   @State storageSummary: WorkbenchStorageSummary | undefined = undefined;
+  @State dataRootStatus: DataRootStatus | undefined = undefined;
   @State routingDecisions: RoutingDecisionRecord[] = [];
   @State phaseStats: PhaseEgressStat[] = [];
   @State routeFailureText: string = '';
@@ -251,6 +261,8 @@ struct Index {
   @State networkTargetsText: string = '';
   @State execBridgeUrl: string = '';
   @State execBridgeToken: string = '';
+  @State execBridgeHasSavedToken: boolean = false;
+  @State privacyScanSummary: string = '尚未执行导出扫描（导出时将自动剥离凭据与敏感记忆）';
   @State executionRecords: ExecutionRecord[] = [];
   @State taskBudget: TaskBudget = {};
   @State approvalConfirmPending: string = ''; // '' | 'once' | 'always'
@@ -430,6 +442,9 @@ struct Index {
     this.switching = true;
     this.hydrated = false;
     try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.dataRootStatus = await initializeDataRoot(context);
+      if (!this.pageActive) { return; }
       const saved = await this.store!.load();
       if (!this.pageActive) { return; }
       if (saved) {
@@ -473,7 +488,8 @@ struct Index {
         this.endpoint = saved.remoteEndpoint ?? '';
         this.projectRoot = saved.remoteProjectRoot ?? '/workspace';
         this.execBridgeUrl = saved.execBridgeUrl ?? '';
-        this.execBridgeToken = saved.execBridgeToken ?? '';
+        this.execBridgeToken = '';
+        this.execBridgeHasSavedToken = saved.execBridgeHasSavedToken === true;
         this.lastProjectId = saved.lastProjectId ?? 'default';
       }
       await this.openLocalProject(saved?.current.projectId ?? 'default');
@@ -484,6 +500,30 @@ struct Index {
       }
       this.tasks = saved?.tasks ?? [];
       let keyStateCorrected = false;
+      if (saved?.execBridgeToken && saved.execBridgeToken.trim()) {
+        const legacyToken = saved.execBridgeToken.trim();
+        try {
+          await this.store!.saveExecBridgeToken(legacyToken, this.execBridgeUrl);
+          this.execBridgeToken = legacyToken;
+          this.execBridgeHasSavedToken = true;
+          keyStateCorrected = true;
+        } catch (_err) {
+          this.execBridgeToken = legacyToken;
+        }
+      } else if (this.execBridgeHasSavedToken) {
+        try {
+          this.execBridgeToken = await this.store!.loadExecBridgeToken(this.execBridgeUrl);
+          if (!this.execBridgeToken && this.execBridgeUrl.trim()) {
+            this.execBridgeToken = await this.store!.loadExecBridgeToken('default');
+          }
+          if (!this.execBridgeToken) {
+            this.execBridgeHasSavedToken = false;
+            keyStateCorrected = true;
+          }
+        } catch (_err) {
+          // 启动恢复阶段忽略瞬态凭据库异常。
+        }
+      }
       if (this.hasSavedKey && this.baseUrl.trim()) {
         try {
           const existingKey = await this.store!.loadKey(this.baseUrl);
@@ -496,9 +536,11 @@ struct Index {
         }
       }
       this.hydrated = true;
-      this.statusText = keyStateCorrected
-        ? '设备密钥已失效，请在设置中重新填写 API Key'
-        : (this.model ? '本机工作台已就绪' : '先配置模型，即可发送真实任务');
+      this.statusText = this.dataRootStatus?.fallbackReason
+        ? this.dataRootStatus.fallbackReason
+        : (keyStateCorrected
+          ? '设备密钥已失效，请在设置中重新填写 API Key'
+          : (this.model ? '本机工作台已就绪' : '先配置模型，即可发送真实任务'));
       if (saved?.current.incomplete || keyStateCorrected) { await this.persistNow(); }
       this.refreshStorageSummary().catch(() => {});
     } catch (error) {
@@ -516,7 +558,7 @@ struct Index {
     if (this.mode !== 'local') { return; }
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      this.storageSummary = await calculateWorkbenchStorage(context.filesDir);
+      this.storageSummary = await calculateWorkbenchStorage(resolveDataRoot(context));
     } catch (_) {
       // Non-fatal storage stat error.
     }
@@ -680,7 +722,7 @@ struct Index {
       remoteEndpoint: this.endpoint,
       remoteProjectRoot: this.projectRoot,
       execBridgeUrl: this.execBridgeUrl,
-      execBridgeToken: this.execBridgeToken,
+      execBridgeHasSavedToken: this.execBridgeHasSavedToken,
       lastProjectId: this.lastProjectId,
       dreamAutoEnabled: this.dreamAutoEnabled,
       dreamRuns: this.dreamRuns.slice(0, 20)
@@ -939,6 +981,7 @@ struct Index {
       configFilePath: this.store?.configFilePath() ?? 'workbench-v1.json',
       timelineCount: this.messages.length,
       storageSummary: this.storageSummary,
+      dataRootStatus: this.dataRootStatus,
       archivedProjects: this.archivedProjects,
       archivedTasks: this.archivedTasks,
       routingDecisions: this.routingDecisions,
@@ -961,6 +1004,10 @@ struct Index {
       onDeleteProfile: (urlText: string, modelId: string) => this.deleteProfile(urlText, modelId),
       onArchiveStale: () => this.archiveStaleRecords(),
       onRefreshStorage: () => this.refreshStorageSummary(),
+      onUsePublicDocumentsDir: () => this.switchDataRootToDocuments(),
+      onPickPublicDataDir: () => this.switchDataRootToPicked(),
+      onReauthorizeDataDir: () => this.reauthorizeDataRoot(),
+      onResetDataDirToSandbox: () => this.resetDataRootToSandbox(),
       onRestoreProject: (id: string) => this.restoreArchivedProject(id),
       onRestoreTask: (threadId: string) => this.restoreArchivedTask(threadId),
       onViewArchivedTask: (task: StoredTask) => this.viewArchivedTask(task),
@@ -979,8 +1026,21 @@ struct Index {
       throw new Error('当前有任务正在执行，请等待完成后再保存命令桥。');
     }
     const normalizedUrl = validateExecBridgeUrl(bridgeUrl);
+    const normalizedToken = normalizedUrl ? bridgeToken.trim() : '';
+    const previousUrl = this.execBridgeUrl;
     this.execBridgeUrl = normalizedUrl;
-    this.execBridgeToken = normalizedUrl ? bridgeToken.trim() : '';
+    this.execBridgeToken = normalizedToken;
+    this.execBridgeHasSavedToken = Boolean(normalizedToken);
+    if (this.store) {
+      if (previousUrl && previousUrl !== normalizedUrl) {
+        try { await this.store.clearExecBridgeToken(previousUrl); } catch (_) {}
+      }
+      if (normalizedToken) {
+        await this.store.saveExecBridgeToken(normalizedToken, normalizedUrl);
+      } else {
+        await this.store.clearExecBridgeToken(normalizedUrl || previousUrl || 'default');
+      }
+    }
     await this.persistNow();
     this.settingsNoticeError = false;
     this.settingsNotice = normalizedUrl
@@ -997,7 +1057,7 @@ struct Index {
   private resolveSettingsEndpoint(baseUrlText: string, protocolId: string, overrideText: string): string {
     const override = overrideText.trim();
     if (override) {
-      return validateModelEndpoint(override);
+      return validateModelEndpoint(override, true);
     }
     const entered = baseUrlText.trim().replace(/\/+$/, '');
     if (!entered) { throw new Error('请输入模型服务地址（Base URL）'); }
@@ -1225,7 +1285,7 @@ struct Index {
       for (const t of this.tasks) { collectImages(t.messages, t.draftImages); }
       for (const a of this.archivedTasks) { collectImages(a.task.messages, a.task.draftImages); }
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const cleaned = await cleanupOrphanImages(context.filesDir, referenced);
+      const cleaned = await cleanupOrphanImages(resolveDataRoot(context), referenced);
       await this.persistNow();
       await this.refreshStorageSummary();
       return '已归档 ' + newlyArchived.length + ' 条超过 14 天的旧会话，清理 ' +
@@ -1235,12 +1295,71 @@ struct Index {
     }
   }
 
+  private async switchDataRootToDocuments(): Promise<string> {
+    if (this.isBusy || this.switching || this.mode !== 'local') {
+      throw new Error('当前有任务正在执行，请等待完成后再切换数据目录。');
+    }
+    await this.persistNow();
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const result = await switchDataRootToPublicDocuments(context);
+    this.dataRootStatus = result.status;
+    await this.restoreLocalWorkbench();
+    return result.reusedExisting
+      ? '已切换到个人文档目录并复用已有数据：' + result.status.activePath
+      : '已切换到个人文档目录（迁移 ' + result.copiedFiles + ' 个文件）：' + result.status.activePath;
+  }
+
+  private async switchDataRootToPicked(): Promise<string> {
+    if (this.isBusy || this.switching || this.mode !== 'local') {
+      throw new Error('当前有任务正在执行，请等待完成后再切换数据目录。');
+    }
+    await this.persistNow();
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const result = await switchDataRootToPickedFolder(context);
+    if (!result) {
+      return '';
+    }
+    this.dataRootStatus = result.status;
+    await this.restoreLocalWorkbench();
+    return result.reusedExisting
+      ? '已切换到所选公共目录并复用已有数据：' + result.status.activePath
+      : '已切换到所选公共目录（迁移 ' + result.copiedFiles + ' 个文件）：' + result.status.activePath;
+  }
+
+  private async reauthorizeDataRoot(): Promise<string> {
+    if (this.isBusy || this.switching || this.mode !== 'local') {
+      throw new Error('当前有任务正在执行，请等待完成后再重新授权。');
+    }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.dataRootStatus = await reauthorizeConfiguredDataRoot(context);
+    await this.restoreLocalWorkbench();
+    return '已重新授权个人公共目录：' + this.dataRootStatus.activePath;
+  }
+
+  private async resetDataRootToSandbox(): Promise<string> {
+    if (this.isBusy || this.switching || this.mode !== 'local') {
+      throw new Error('当前有任务正在执行，请等待完成后再切回应用沙箱。');
+    }
+    await this.persistNow();
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const result = await switchDataRootToSandbox(context);
+    this.dataRootStatus = result.status;
+    await this.restoreLocalWorkbench();
+    return '已恢复使用应用沙箱目录（同步 ' + result.copiedFiles + ' 个文件）。';
+  }
+
   private archiveProject(id: string): void {
     if (this.isBusy || this.switching || id === 'default' || id === '__projectless__') { return; }
     const target = this.projects.find((p: StoredProject) => p.id === id);
     if (!target) { return; }
     this.projects = this.projects.filter((p: StoredProject) => p.id !== id);
-    const archived: ArchivedProject = { id: target.id, name: target.name, archivedAtMs: Date.now() };
+    const archived: ArchivedProject = {
+      id: target.id,
+      name: target.name,
+      archivedAtMs: Date.now(),
+      sourcePath: target.sourcePath,
+      sourceUri: target.sourceUri
+    };
     this.archivedProjects = [archived].concat(this.archivedProjects);
     this.archiveUndo = { kind: 'project', id: target.id, label: '已归档项目「' + target.name + '」' };
     if (this.projectId === id) {
@@ -1255,7 +1374,13 @@ struct Index {
     if (!target) { return; }
     this.archivedProjects = this.archivedProjects.filter((p: ArchivedProject) => p.id !== id);
     if (!this.projects.some((p: StoredProject) => p.id === target.id)) {
-      this.projects = this.projects.concat([{ id: target.id, name: target.name }]);
+      const restored: StoredProject = {
+        id: target.id,
+        name: target.name,
+        sourcePath: target.sourcePath,
+        sourceUri: target.sourceUri
+      };
+      this.projects = this.projects.concat([restored]);
     }
     this.archiveUndo = undefined;
     await this.persistNow();
@@ -2014,6 +2139,7 @@ struct Index {
         experiences: this.experiences,
         dreamAutoEnabled: this.dreamAutoEnabled,
         dreamRuns: this.dreamRuns,
+        currentProjectId: this.projectId,
         currentProjectName: this.workspaceRoot,
         onInstructions: (value: string) => { this.instructions = value; this.queueSave(); },
         onChangeList: (isSkill: boolean, items: string[]) => {
@@ -2042,16 +2168,23 @@ struct Index {
   }
 
   private runLocalDreamMaintenance(): void {
-    const seen = new Set<string>();
+    const byKey = new Map<string, number>();
     const deduped: StoredExperience[] = [];
     let merged = 0;
     for (const item of this.experiences) {
-      const key = item.kind + ':' + item.statement.trim().toLowerCase();
-      if (seen.has(key)) {
+      const scopePart = item.kind === 'SKILL' ? (item.projectId ?? '') : '';
+      const key = item.kind + ':' + scopePart + ':' + item.statement.trim().toLowerCase();
+      const existingIdx = byKey.get(key);
+      if (existingIdx !== undefined) {
         merged++;
+        const existing = deduped[existingIdx];
+        // Prefer ACTIVE entries over RETRACTED entries during deduplication.
+        if (existing.status !== 'ACTIVE' && item.status === 'ACTIVE') {
+          deduped[existingIdx] = item;
+        }
         continue;
       }
-      seen.add(key);
+      byKey.set(key, deduped.length);
       deduped.push(item);
     }
     this.experiences = deduped;
@@ -2075,7 +2208,7 @@ struct Index {
     Column({ space: 10 }) {
       Text('提示缓存与诊断导出').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
       this.pageNotice(
-        '诊断隐私扫描：通过（0 项明文凭据/提示词泄露）\n' +
+        '诊断隐私扫描：' + this.privacyScanSummary + '\n' +
         '当前会话提示缓存：命中率 ' + this.sessionCacheRateText() +
         ' · 累计输入 ' + formatTokenCount(this.sessionMetrics.inputTokens) +
         ' · 累计输出 ' + formatTokenCount(this.sessionMetrics.outputTokens)
@@ -2180,17 +2313,60 @@ struct Index {
     } finally { this.switching = false; }
   }
 
+  private redactExportPayload(rawJson: string): [string, number] {
+    let redacted = rawJson;
+    let hits = 0;
+    const patterns: RegExp[] = [
+      /Bearer\s+[A-Za-z0-9._\-]{8,}/g,
+      /\bsk-[A-Za-z0-9_\-]{16,}\b/g,
+      /\bgh[pousr]_[A-Za-z0-9]{16,}\b/g,
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
+    ];
+    for (const pattern of patterns) {
+      const matches = redacted.match(pattern);
+      if (matches && matches.length > 0) {
+        hits += matches.length;
+        redacted = redacted.replace(pattern, '[REDACTED]');
+      }
+    }
+    const knownToken = this.execBridgeToken.trim();
+    if (knownToken.length >= 6 && redacted.includes(knownToken)) {
+      hits += redacted.split(knownToken).length - 1;
+      redacted = redacted.split(knownToken).join('[REDACTED]');
+    }
+    return [redacted, hits];
+  }
+
   private async exportAllWorkbenchData(): Promise<void> {
     if (!this.workspace || !this.store || this.switching || this.isBusy) { return; }
     this.switching = true;
     try {
       await this.persistNow();
       const loaded = await this.store.load();
+      let strippedSensitive = 0;
+      if (loaded) {
+        loaded.execBridgeToken = undefined;
+        if (Array.isArray(loaded.experiences)) {
+          const before = loaded.experiences.length;
+          loaded.experiences = loaded.experiences.filter((item: StoredExperience) =>
+            item.sensitivity !== 'SENSITIVE' && item.sensitivity !== 'RESTRICTED');
+          strippedSensitive = before - loaded.experiences.length;
+        }
+      }
+      const rawText = JSON.stringify(loaded ?? {}, null, 2);
+      const scanResult = this.redactExportPayload(rawText);
+      const safeText = scanResult[0];
+      const redactedSecrets = scanResult[1];
+      this.privacyScanSummary = redactedSecrets > 0 || strippedSensitive > 0
+        ? '已脱敏导出（拦截 ' + redactedSecrets + ' 处疑似凭据，剔除 ' + strippedSensitive + ' 条敏感/受限记忆）'
+        : '通过（最近一次导出扫描：0 处明文凭据，已排除敏感/受限记忆）';
       const exported = await this.workspace.exportText(
         'dda-export-all-' + Date.now() + '.json',
-        JSON.stringify(loaded ?? {}, null, 2)
+        safeText
       );
-      if (exported) { this.diagnosticNotice = '已导出完整本机工作台数据（凭据未包含在内）'; }
+      if (exported) {
+        this.diagnosticNotice = '已导出脱敏工作台数据（已剥离凭据及敏感/受限记忆，拦截 ' + redactedSecrets + ' 处潜在泄露）';
+      }
     } catch (error) {
       this.diagnosticNotice = '导出全部数据失败：' + (error as Error).message;
     } finally { this.switching = false; }
@@ -3959,7 +4135,12 @@ struct Index {
 
   private buildCombinedInstructions(): string {
     const activeExp = this.experiences
-      .filter((item: StoredExperience) => item.status === 'ACTIVE' && item.kind !== 'SKIP')
+      .filter((item: StoredExperience) => {
+        if (item.status !== 'ACTIVE' || item.kind === 'SKIP') { return false; }
+        if (item.sensitivity === 'RESTRICTED') { return false; }
+        if (item.kind === 'SKILL' && item.projectId && item.projectId !== this.projectId) { return false; }
+        return true;
+      })
       .map((item: StoredExperience): string => '[' + item.kind + '] ' + item.statement);
     return [this.instructions]
       .concat(this.memories)
@@ -4049,6 +4230,7 @@ struct Index {
         const effectiveNetTargets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
         transport!.configure({
           baseUrl: endpoint,
+          endpointOverride: this.endpointOverride || undefined,
           model: activeModel,
           apiKey: key,
           maxOutputTokens: this.maxOutputTokens || undefined,
@@ -4315,10 +4497,28 @@ struct Index {
 
   private async switchMode(next: string): Promise<void> {
     if (this.switching || this.isBusy) { return; }
-    if (next === 'remote' && !/^wss?:\/\/[^\s]+$/.test(this.endpoint.trim())) {
-      this.settingsNotice = '请填写 ws:// 或 wss:// 开头的 App Server 地址';
-      this.settingsNoticeError = true;
-      return;
+    if (next === 'remote') {
+      const trimmedRemote = this.endpoint.trim();
+      if (!/^wss?:\/\/[^\s]+$/.test(trimmedRemote)) {
+        this.settingsNotice = '请填写 ws:// 或 wss:// 开头的 App Server 地址';
+        this.settingsNoticeError = true;
+        return;
+      }
+      try {
+        const parsedRemote = url.URL.parseURL(trimmedRemote);
+        const remoteScheme = parsedRemote.protocol.replace(/:$/, '').toLowerCase();
+        const remoteHost = parsedRemote.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+        const isLoopback = remoteHost === '127.0.0.1' || remoteHost === 'localhost' || remoteHost === '::1';
+        if (remoteScheme === 'ws' && !isLoopback) {
+          this.settingsNotice = '出于安全限制，非本机地址必须使用加密连接 wss://';
+          this.settingsNoticeError = true;
+          return;
+        }
+      } catch (_) {
+        this.settingsNotice = 'App Server 地址格式无效，请检查后重试';
+        this.settingsNoticeError = true;
+        return;
+      }
     }
     this.switching = true;
     try {
@@ -4633,7 +4833,12 @@ struct Index {
         if (event.text === '任务已取消') {
           this.appendMessage({ id: 'cancel-' + event.id, role: MessageRole.System, text: event.text });
         }
-        if (this.mode === 'local') { this.settleLocalTurn(event.text !== '任务已取消'); }
+        if (this.mode === 'local') {
+          this.settleLocalTurn(event.text !== '任务已取消');
+          if (event.text !== '任务已取消' && this.dreamAutoEnabled && this.experiences.length > 0) {
+            this.runLocalDreamMaintenance();
+          }
+        }
         break;
       case SessionEventKind.Error:
         this.finishActiveThinking();

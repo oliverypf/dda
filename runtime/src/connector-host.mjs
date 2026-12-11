@@ -1,6 +1,7 @@
+import { lookup } from 'node:dns/promises';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { CAPABILITIES, SAFETY_ERROR_CODES, SafetyError } from './runtime-safety-monitor.mjs';
+import { ACTIONS, CAPABILITIES, SAFETY_ERROR_CODES, SafetyError, isPrivateNetworkAddress } from './runtime-safety-monitor.mjs';
 import { resolveWindowsProcessCommand } from './platform/windows-command.mjs';
 import {
   MAX_CONNECTOR_TOOLS,
@@ -176,6 +177,7 @@ async function performConnectorHttp({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   secretValues = [],
   fetchImpl = globalThis.fetch,
+  lookupImpl,
   allowPrivateHostsForTest = false,
   signal
 }) {
@@ -183,8 +185,23 @@ async function performConnectorHttp({
   if (!['https:', 'http:'].includes(parsed.protocol) || parsed.username || parsed.password) {
     throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_INVALID, 'connector request URL invalid');
   }
-  if (!allowPrivateHostsForTest && isForbiddenConnectorHost(parsed.hostname)) {
-    throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_TARGET_FORBIDDEN, `host "${parsed.hostname}" is forbidden`);
+  const normalizedHost = String(parsed.hostname ?? '').toLowerCase().replace(/^\[|\]$/gu, '');
+  if (!allowPrivateHostsForTest) {
+    if (isForbiddenConnectorHost(normalizedHost) || isPrivateNetworkAddress(normalizedHost)) {
+      throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_TARGET_FORBIDDEN, `host "${parsed.hostname}" is forbidden`);
+    }
+    const effectiveLookup = typeof lookupImpl === 'function'
+      ? lookupImpl
+      : (fetchImpl === globalThis.fetch ? lookup : undefined);
+    if (effectiveLookup) {
+      const records = await effectiveLookup(normalizedHost, { all: true }).catch(() => null);
+      const addresses = (Array.isArray(records) ? records : [records])
+        .map((record) => (typeof record === 'string' ? record : record?.address))
+        .filter((value) => typeof value === 'string' && value);
+      if (addresses.length === 0 || addresses.some((address) => isPrivateNetworkAddress(address))) {
+        throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_TARGET_FORBIDDEN, `host "${parsed.hostname}" resolved to a forbidden address`);
+      }
+    }
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('CONNECTOR_REQUEST_TIMEOUT')), timeoutMs);
@@ -262,6 +279,7 @@ function buildRedactedPreview(args, secretValues) {
 
 async function withConnectorWriteLease({
   leaseProvider,
+  monitor,
   onLeaseStarted,
   onLeaseConsumed,
   onLeaseFailed,
@@ -278,6 +296,9 @@ async function withConnectorWriteLease({
     lease = await leaseProvider({ capability: CAPABILITIES.NETWORK, request: leaseRequest, context });
     if (!lease) {
       throw new SafetyError(SAFETY_ERROR_CODES.LEASE_REQUIRED, 'connector side effect was not leased');
+    }
+    if (monitor && typeof monitor.authorize === 'function') {
+      await monitor.authorize(ACTIONS.NETWORK, leaseRequest, lease);
     }
     await onLeaseStarted?.({ capability: CAPABILITIES.NETWORK, request: leaseRequest, lease, context });
     effectStarted = true;
@@ -314,6 +335,7 @@ function registerGithubConnectorTools({
   fetchImpl,
   allowPrivateHostsForTest,
   leaseProvider,
+  monitor,
   onLeaseStarted,
   onLeaseConsumed,
   onLeaseFailed
@@ -619,6 +641,7 @@ function registerGithubConnectorTools({
       };
       return withConnectorWriteLease({
         leaseProvider,
+        monitor,
         onLeaseStarted,
         onLeaseConsumed,
         onLeaseFailed,
@@ -684,6 +707,7 @@ function registerGithubConnectorTools({
       };
       return withConnectorWriteLease({
         leaseProvider,
+        monitor,
         onLeaseStarted,
         onLeaseConsumed,
         onLeaseFailed,
@@ -728,6 +752,7 @@ function registerHttpConnectorTools({
   fetchImpl,
   allowPrivateHostsForTest,
   leaseProvider,
+  monitor,
   onLeaseStarted,
   onLeaseConsumed,
   onLeaseFailed
@@ -842,6 +867,7 @@ function registerHttpConnectorTools({
         };
         return withConnectorWriteLease({
           leaseProvider,
+          monitor,
           onLeaseStarted,
           onLeaseConsumed,
           onLeaseFailed,
@@ -949,6 +975,7 @@ export class ConnectorHost {
 
   async connectAndRegister(registry, {
     leaseProvider,
+    monitor,
     onLeaseStarted,
     onLeaseConsumed,
     onLeaseFailed
@@ -969,6 +996,7 @@ export class ConnectorHost {
             fetchImpl: this.#fetchImpl,
             allowPrivateHostsForTest: this.#allowPrivateHostsForTest,
             leaseProvider,
+            monitor,
             onLeaseStarted,
             onLeaseConsumed,
             onLeaseFailed
@@ -982,6 +1010,7 @@ export class ConnectorHost {
             fetchImpl: this.#fetchImpl,
             allowPrivateHostsForTest: this.#allowPrivateHostsForTest,
             leaseProvider,
+            monitor,
             onLeaseStarted,
             onLeaseConsumed,
             onLeaseFailed
@@ -989,6 +1018,7 @@ export class ConnectorHost {
         } else if (connector.type === 'mcp') {
           tools = await this.#connectMcpConnector(registry, connector, {
             leaseProvider,
+            monitor,
             onLeaseStarted,
             onLeaseConsumed,
             onLeaseFailed
@@ -1050,6 +1080,7 @@ export class ConnectorHost {
 
   async #connectMcpConnector(registry, connector, {
     leaseProvider,
+    monitor,
     onLeaseStarted,
     onLeaseConsumed,
     onLeaseFailed
@@ -1135,6 +1166,7 @@ export class ConnectorHost {
               };
               return withConnectorWriteLease({
                 leaseProvider,
+                monitor,
                 onLeaseStarted,
                 onLeaseConsumed,
                 onLeaseFailed,

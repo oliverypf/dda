@@ -64,6 +64,14 @@ export interface RpcDirectoryEntry {
   isFile: boolean;
 }
 
+export interface RpcFileChange {
+  path?: string;
+  filePath?: string;
+  targetPath?: string;
+  kind?: string;
+  type?: string;
+}
+
 export interface RpcParams {
   permissions?: PermissionProfile;
   threadId?: string;
@@ -75,6 +83,7 @@ export interface RpcParams {
   delta?: string;
   conversationId?: string;
   command?: string | Array<string> | null;
+  changes?: Record<string, RpcFileChange> | Array<RpcFileChange>;
   availableDecisions?: Array<string>;
   cwd?: string;
   reason?: string | null;

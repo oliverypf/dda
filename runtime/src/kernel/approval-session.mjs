@@ -865,15 +865,31 @@ export const createApprovalSession = (deps) => {
     reopenCell(cellId) {
       gate.reopen(cellId);
     },
-    failAllPending() {
-      for (const pending of pendingApprovals.values()) {
+    async failAllPending() {
+      const pendingList = [...pendingApprovals.values()];
+      pendingApprovals.clear();
+      const stateStore = executionState();
+      for (const pending of pendingList) {
         clearTimeout(pending.timer);
         if (!pending.settled) {
           pending.settled = true;
           pending.resolve(false);
         }
+        const approvalId = pending.context?.approval?.recordId;
+        if (approvalId && stateStore) {
+          const current = stateStore.get(approvalId);
+          if (current?.state === 'PRESENTED') {
+            await stateStore.transition(approvalId, 'DECLINED', { reason: 'RUN_TERMINATED' }).catch(() => {});
+          }
+        }
+        const intentId = pending.context?.intent?.recordId;
+        if (intentId && stateStore) {
+          const current = stateStore.get(intentId);
+          if (current?.state === 'WAITING_APPROVAL') {
+            await stateStore.transition(intentId, 'REJECTED', { reason: 'RUN_TERMINATED' }).catch(() => {});
+          }
+        }
       }
-      pendingApprovals.clear();
     }
   };
 };

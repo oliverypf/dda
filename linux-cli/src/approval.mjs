@@ -1,3 +1,8 @@
+import { stripVTControlCharacters } from 'node:util';
+
+const sanitizeTerminalText = (value) =>
+  stripVTControlCharacters(String(value ?? '')).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/gu, '');
+
 /**
  * Turn a terminal decision into the runtime approval_response JSONL message.
  * A mismatched digest never becomes an approval; it becomes an explicit denial
@@ -48,16 +53,16 @@ export function describeApproval(event) {
   const payload = event?.payload ?? {};
   const lines = [
     '需要审批',
-    `requestId=${payload.requestId ?? ''}`,
-    `digest=${payload.requestDigest ?? ''}`
+    `requestId=${sanitizeTerminalText(payload.requestId ?? '')}`,
+    `digest=${sanitizeTerminalText(payload.requestDigest ?? '')}`
   ];
-  if (payload.risk) lines.push(`风险 ${payload.risk}`);
-  if (payload.connectorId) lines.push(`连接器 ${payload.connectorId}${payload.connectorTool ? ` / ${payload.connectorTool}` : ''}`);
-  if (payload.command) lines.push(`命令 ${payload.command}`);
-  if (payload.path) lines.push(`路径 ${payload.path}`);
-  if (payload.host) lines.push(`目标 ${payload.method ? `${payload.method} ` : ''}${payload.host}${payload.path ?? ''}`);
-  if (payload.codePreview) lines.push(payload.codePreview);
-  if (payload.expiresAtMs) lines.push(`过期 ${payload.expiresAtMs}`);
+  if (payload.risk) lines.push(`风险 ${sanitizeTerminalText(payload.risk)}`);
+  if (payload.connectorId) lines.push(`连接器 ${sanitizeTerminalText(payload.connectorId)}${payload.connectorTool ? ` / ${sanitizeTerminalText(payload.connectorTool)}` : ''}`);
+  if (payload.command) lines.push(`命令 ${sanitizeTerminalText(payload.command)}`);
+  if (payload.path) lines.push(`路径 ${sanitizeTerminalText(payload.path)}`);
+  if (payload.host) lines.push(`目标 ${payload.method ? `${sanitizeTerminalText(payload.method)} ` : ''}${sanitizeTerminalText(payload.host)}${sanitizeTerminalText(payload.path ?? '')}`);
+  if (payload.codePreview) lines.push(sanitizeTerminalText(payload.codePreview));
+  if (payload.expiresAtMs) lines.push(`过期 ${sanitizeTerminalText(payload.expiresAtMs)}`);
   lines.push('批准请输入 y，其他输入都会拒绝');
   return lines.join('\n');
 }

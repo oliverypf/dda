@@ -1,4 +1,4 @@
-import { access, cp, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { access, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { projectPaths } from './windows-path.mjs';
@@ -19,6 +19,37 @@ const isInside = (parent, child) => {
   const path = relative(parent, child);
   return path === '' || (!path.startsWith('..') && !isAbsolute(path));
 };
+
+async function pruneOldStagedBuilds(outputRoot, keepBuildDirectory, maxKeep = 3) {
+  let entries;
+  try {
+    entries = await readdir(outputRoot, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const candidates = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith('build-')) continue;
+    const fullPath = join(outputRoot, entry.name);
+    let mtimeMs = 0;
+    try {
+      mtimeMs = (await stat(fullPath)).mtimeMs;
+    } catch {
+      continue;
+    }
+    candidates.push({ fullPath, mtimeMs });
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const kept = new Set([keepBuildDirectory]);
+  for (const item of candidates) {
+    if (kept.size < maxKeep) {
+      kept.add(item.fullPath);
+      continue;
+    }
+    if (kept.has(item.fullPath)) continue;
+    await rm(item.fullPath, { recursive: true, force: true }).catch(() => {});
+  }
+}
 
 export async function stageDesktopBuild({
   desktopRoot,
@@ -91,6 +122,7 @@ export async function stageDesktopBuild({
   const temporaryPath = `${manifestPath}.${process.pid}.${Date.now()}.tmp`;
   await writeFile(temporaryPath, `${JSON.stringify(result, null, 2)}\n`, 'utf8');
   await rename(temporaryPath, manifestPath);
+  await pruneOldStagedBuilds(realOutputRoot, buildDirectory, 3);
   return result;
 }
 

@@ -78,7 +78,11 @@ export async function publishBytes(stagingDir: string, destination: string, byte
     published = true;
   } finally {
     if (!published) {
-      await fs.unlink(stage);
+      try {
+        await fs.unlink(stage);
+      } catch (_) {
+        // Never mask the original publication error (e.g. 13900015 EEXIST).
+      }
     }
   }
 }

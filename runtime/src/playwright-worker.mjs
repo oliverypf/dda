@@ -52,9 +52,12 @@ const namedLocalHost = (hostname) => {
   return !host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal');
 };
 
+const PUBLIC_VERDICT_TTL_MS = 5_000;
+
 const publicHostAllowed = async (hostname) => {
   const host = String(hostname ?? '').trim().toLowerCase();
-  if (publicVerdicts.has(host)) return publicVerdicts.get(host);
+  const cached = publicVerdicts.get(host);
+  if (cached && cached.expiresAt > Date.now()) return cached.allowed;
   const allowed = await (async () => {
     if (namedLocalHost(host) || isPrivateNetworkAddress(host)) return false;
     const records = await lookup(host, { all: true }).catch(() => null);
@@ -63,7 +66,7 @@ const publicHostAllowed = async (hostname) => {
       .filter((value) => typeof value === 'string' && value);
     return addresses.length > 0 && addresses.every((address) => !isPrivateNetworkAddress(address));
   })();
-  publicVerdicts.set(host, allowed);
+  publicVerdicts.set(host, { allowed, expiresAt: Date.now() + PUBLIC_VERDICT_TTL_MS });
   return allowed;
 };
 

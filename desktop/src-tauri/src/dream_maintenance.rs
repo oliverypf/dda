@@ -116,31 +116,36 @@ pub fn status(state: &DreamMaintenanceState) -> DreamMaintenanceStatus {
         })
 }
 
-fn write_active_runs(path: &Path, active_runs: &Arc<dyn Fn() -> u32 + Send + Sync>) {
-    let value = active_runs().min(1024);
+fn write_active_runs_value(path: &Path, value: u32) -> bool {
+    let clamped = value.min(1024);
     let Some(parent) = path.parent() else {
-        return;
+        return false;
     };
     let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) else {
-        return;
+        return false;
     };
-    if tmp.write_all(format!("{value}\n").as_bytes()).is_err() || tmp.flush().is_err() {
-        return;
+    if tmp.write_all(format!("{clamped}\n").as_bytes()).is_err() || tmp.flush().is_err() {
+        return false;
     }
-    let _ = tmp.persist(path);
+    tmp.persist(path).is_ok()
 }
 
 fn monitor_active_runs(
     path: PathBuf,
     stop: Arc<Mutex<bool>>,
     active_runs: Arc<dyn Fn() -> u32 + Send + Sync>,
+    initial_written: Option<u32>,
 ) {
+    let mut last_written_count = initial_written;
     loop {
         let should_stop = stop.lock().map(|value| *value).unwrap_or(true);
         if should_stop {
             break;
         }
-        write_active_runs(&path, &active_runs);
+        let current = active_runs().min(1024);
+        if last_written_count != Some(current) && write_active_runs_value(&path, current) {
+            last_written_count = Some(current);
+        }
         thread::sleep(Duration::from_millis(250));
     }
     let _ = fs::remove_file(path);
@@ -204,6 +209,7 @@ pub fn start(
     failure_limit: u32,
     active_runs_file: PathBuf,
     active_runs: Arc<dyn Fn() -> u32 + Send + Sync>,
+    on_spawn: impl FnOnce(u32),
 ) -> Result<DreamMaintenanceStatus, String> {
     let _start_guard = DREAM_START_LOCK
         .lock()
@@ -215,12 +221,14 @@ pub fn start(
     if let Some(parent) = active_runs_file.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("无法创建 Dream 状态目录: {error}"))?;
     }
-    write_active_runs(&active_runs_file, &active_runs);
+    let initial_count = active_runs().min(1024);
+    let initial_written = write_active_runs_value(&active_runs_file, initial_count).then_some(initial_count);
     let mut command =
         Command::new(std::env::var_os("DDA_NODE").unwrap_or_else(|| "node".into()));
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
     command.env("DDA_RELEASE_CHANNEL", crate::desktop_release_channel()?);
+    crate::windows_proxy::apply_windows_system_proxy_env(&mut command);
     if let Some(parent) = runtime.parent().and_then(Path::parent) {
         command.current_dir(parent);
     }
@@ -245,6 +253,7 @@ pub fn start(
         .spawn()
         .map_err(|error| format!("无法启动 Dream maintenance: {error}"))?;
     let pid = child.id();
+    on_spawn(pid);
     let started_at_ms = now_ms();
     let snapshot = with_status(state, app, |status| {
         status.enabled = true;
@@ -275,7 +284,7 @@ pub fn start(
     let monitor_path = active_runs_file.clone();
     let active_stop = Arc::new(Mutex::new(false));
     let active_stop_for_thread = active_stop.clone();
-    thread::spawn(move || monitor_active_runs(monitor_path, active_stop_for_thread, active_runs));
+    thread::spawn(move || monitor_active_runs(monitor_path, active_stop_for_thread, active_runs, initial_written));
     thread::spawn(move || {
         let result = child.wait();
         if let Ok(mut value) = active_stop.lock() {

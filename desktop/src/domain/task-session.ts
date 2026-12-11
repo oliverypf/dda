@@ -23,6 +23,8 @@ export interface ScopedRunState {
   observedRuntimeEvents: Set<string>;
   lastSubmitReceipt: { id: string; prompt: string; status: string; atMs: number } | undefined;
   routeFailure: (RouteFailureNotice & { threadId?: string }) | undefined;
+  pendingUncertainRecovery: { runtimeRunId?: string; threadId?: string } | undefined;
+  recoveryWorkspaceConflictThreadId: string | undefined;
   model: HarnessReadModel;
 }
 
@@ -39,6 +41,8 @@ export const emptyScopedRunState = (model: HarnessReadModel): ScopedRunState => 
   observedRuntimeEvents: new Set<string>(),
   lastSubmitReceipt: undefined,
   routeFailure: undefined,
+  pendingUncertainRecovery: undefined,
+  recoveryWorkspaceConflictThreadId: undefined,
   model
 });
 

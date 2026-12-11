@@ -33,15 +33,20 @@ const COMMANDS = new Set([
 const SUBCOMMANDS = Object.freeze({
   thread: new Set(['list', 'get', 'create', 'fork']),
   cancel: new Set(['request', 'list']),
-  memory: new Set(['list', 'get', 'add', 'verify', 'activate', 'deprecate', 'conflicts']),
+  memory: new Set(['list', 'get', 'propose', 'add', 'verify', 'activate', 'retract', 'deprecate', 'edit', 'delete', 'resolve-conflict', 'expire', 'decay', 'prune', 'conflicts']),
   skill: new Set(['list', 'get', 'create', 'update', 'delete', 'import']),
   council: new Set(['list', 'get', 'create', 'update', 'delete']),
   connector: new Set(['list', 'get', 'templates', 'create', 'add', 'update', 'delete', 'enable', 'disable', 'test', 'set-secret', 'clear-secret']),
   'git-audit': new Set(['list', 'snapshot', 'export', 'verify']),
   'execution-state': new Set(['list', 'get', 'cancel-approval']),
   'harness-events': new Set(['summary', 'list', 'verify']),
-  'model-profile': new Set(['list', 'evaluate']),
-  plugin: new Set(['list', 'status'])
+  'model-profile': new Set(['list', 'rebuild', 'rank', 'evaluate']),
+  plugin: new Set(['list', 'status', 'versions', 'discover', 'validate', 'transition', 'load', 'revoke', 'install-version', 'activate-version', 'rollback-version'])
+});
+const SUBCOMMAND_ALIASES = Object.freeze({
+  memory: Object.freeze({ add: 'propose', deprecate: 'retract' }),
+  'model-profile': Object.freeze({ evaluate: 'rank' }),
+  plugin: Object.freeze({ status: 'list' })
 });
 
 const HELP = `dda <command> [subcommand] [options]
@@ -380,7 +385,9 @@ export async function main(argv, io = {}) {
   if (parsed.options.connectorsConfig) childEnv.DDA_CONNECTORS_CONFIG = parsed.options.connectorsConfig;
 
   const runtimeArgs = [];
-  if (parsed.subcommand && SUBCOMMANDS[parsed.command]) runtimeArgs.push(parsed.subcommand);
+  if (parsed.subcommand && SUBCOMMANDS[parsed.command]) {
+    runtimeArgs.push(SUBCOMMAND_ALIASES[parsed.command]?.[parsed.subcommand] ?? parsed.subcommand);
+  }
   if (workspace) runtimeArgs.push('--workspace', workspace);
   if (taskPrompt && parsed.options.promptFile && taskPrompt.length > 8000) {
     runtimeArgs.push('--prompt-file', resolve(parsed.options.promptFile));

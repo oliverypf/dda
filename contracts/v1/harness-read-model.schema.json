@@ -165,6 +165,8 @@
       "required": ["id", "title", "cwd", "turnCount", "createdAtMs", "updatedAtMs"],
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "runIds": { "type": "array", "maxItems": 512, "items": { "type": "string", "minLength": 1, "maxLength": 240 } },
         "title": { "type": "string", "minLength": 1, "maxLength": 240 },
         "cwd": { "type": "string", "maxLength": 2000 },
         "turnCount": { "type": "integer", "minimum": 0 },
@@ -359,6 +361,11 @@
         "scope": { "type": "string", "minLength": 1, "maxLength": 256 },
         "kind": { "type": "string", "minLength": 1, "maxLength": 64 },
         "key": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "sensitivity": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "version": { "type": "integer", "minimum": 1 },
+        "workspacePath": { "type": "string", "maxLength": 2000 },
+        "supersedesMemoryId": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "conflictsWithMemoryIds": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1, "maxLength": 240 } },
         "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
         "status": { "enum": ["PROPOSED", "VERIFIED", "REJECTED", "ACTIVE", "RETRACTED", "EXPIRED", "PRUNED"] },
         "validFromMs": { "type": "integer", "minimum": 0 },
@@ -499,9 +506,12 @@
             "required": ["id", "status", "message"],
             "properties": {
               "id": { "type": "string", "minLength": 1, "maxLength": 120 },
+              "code": { "type": "string", "minLength": 1, "maxLength": 120 },
               "status": { "type": "string", "minLength": 1, "maxLength": 24 },
               "message": { "type": "string", "maxLength": 640 },
-              "evidence": { "type": "array", "maxItems": 8, "items": { "type": "string", "maxLength": 200 } }
+              "evidence": { "type": "array", "maxItems": 8, "items": { "type": "string", "maxLength": 200 } },
+              "remainingFields": { "type": "array", "maxItems": 64, "items": { "type": "string", "maxLength": 120 } },
+              "staleReuse": { "type": "boolean" }
             }
           }
         },

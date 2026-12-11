@@ -127,19 +127,6 @@ const runCleanupProcess = (command, args) => new Promise((resolve) => {
   child.once('close', () => resolve(stdout));
 });
 
-const listDescendantPids = async (pid) => {
-  if (process.platform !== 'win32' || !Number.isInteger(pid) || pid <= 0) return [];
-  const stdout = await runCleanupProcess('powershell.exe', [
-    '-NoProfile',
-    '-NonInteractive',
-    '-Command',
-    `Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" | Select-Object -ExpandProperty ProcessId`
-  ]);
-  return stdout.split(/\r?\n/u)
-    .map((line) => Number.parseInt(line.trim(), 10))
-    .filter((value) => Number.isInteger(value) && value > 0);
-};
-
 const killPid = async (pid) => {
   if (process.platform !== 'win32' || !Number.isInteger(pid) || pid <= 0) return;
   await runCleanupProcess('taskkill', ['/PID', String(pid), '/F']);
@@ -147,18 +134,11 @@ const killPid = async (pid) => {
 
 const terminateProcessTree = async (rootPid) => {
   if (process.platform !== 'win32' || !Number.isInteger(rootPid) || rootPid <= 0) return;
-  const discovered = new Set([rootPid]);
-  const queue = [rootPid];
-  while (queue.length > 0) {
-    const pid = queue.shift();
-    for (const descendant of await listDescendantPids(pid)) {
-      if (!discovered.has(descendant)) {
-        discovered.add(descendant);
-        queue.push(descendant);
-      }
-    }
+  try {
+    await runCleanupProcess('taskkill', ['/PID', String(rootPid), '/T', '/F']);
+  } catch {
+    await killPid(rootPid);
   }
-  for (const pid of [...discovered].reverse()) await killPid(pid);
 };
 
 const collectProcessOutput = ({ command, args, cwd, env, timeoutMs, input, signal, maxOutputBytes, maxOutputChars }) => new Promise((resolve, reject) => {
@@ -258,8 +238,9 @@ const collectProcessOutput = ({ command, args, cwd, env, timeoutMs, input, signa
     exitCloseTimer = setTimeout(() => {
       if (settled) return;
       // If a detached/background descendant kept an inherited stdio handle open
-      // after the direct child already exited, release our pipe ends and settle
-      // with the direct child's real exit code instead of hanging until timeout.
+      // after the direct child already exited, terminate surviving descendants,
+      // release our pipe ends, and settle with the direct child's real exit code.
+      void startProcessTreeCleanup();
       child.stdout?.destroy();
       child.stderr?.destroy();
       child.stdin?.destroy();

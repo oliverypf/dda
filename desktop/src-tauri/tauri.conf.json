@@ -11,7 +11,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "withGlobalTauri": true,
+    "withGlobalTauri": false,
     "windows": [
       {
         "label": "main",
@@ -52,7 +52,7 @@
       "../../runtime/model-config.example.json": "runtime/model-config.example.json"
     },
     "icon": ["icons/app-icon.png", "icons/icon.ico"],
-    "shortDescription": "Local read-only dda workbench",
-    "longDescription": "A Windows-first local workbench for read-only project inspection and task timelines."
+    "shortDescription": "Local controlled dda workbench",
+    "longDescription": "A Windows-first local workbench for controlled workspace inspection, execution, and task timelines."
   }
 }

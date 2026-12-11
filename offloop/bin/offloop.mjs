@@ -74,6 +74,7 @@ export function parseCliArgs(argv) {
     fixture: false,
     tipSha: { set: false, value: '' },
     tipPath: { set: false, value: '' },
+    allowTipDrift: false,
     outDir: { set: false, value: '' },
     experienceDir: { set: false, value: '' },
     passthrough: [],
@@ -110,6 +111,10 @@ export function parseCliArgs(argv) {
       const taken = valueAfter(argv, index);
       parsed.tipSha = { set: true, value: taken.value };
       index = taken.next;
+      continue;
+    }
+    if (arg === '--allow-tip-drift') {
+      parsed.allowTipDrift = true;
       continue;
     }
     if (arg === '--tip-path') {
@@ -185,14 +190,15 @@ export function resolveTip(opts = {}) {
   }
 
   const pinEqual = Boolean(tipSha) && tipSha === TIP_PIN;
+  const allowTipDrift = Boolean(opts.allowTipDrift);
   if (!tipSha) error ||= 'tipSha is missing or empty';
-  else if (!pinEqual) error ||= `tipSha does not equal fixed pin ${TIP_PIN}`;
+  else if (!pinEqual && !allowTipDrift) error ||= `tipSha does not equal fixed pin ${TIP_PIN}`;
   return {
     tipSha,
     tipSource,
     tipPin: TIP_PIN,
     pinEqual,
-    ok: Boolean(tipSha) && pinEqual,
+    ok: Boolean(tipSha) && (pinEqual || allowTipDrift),
     error,
   };
 }
@@ -273,6 +279,7 @@ export function main(argv = process.argv.slice(2)) {
   const tip = resolveTip({
     tipSha: parsed.tipSha,
     tipPath: parsed.tipPath,
+    allowTipDrift: parsed.allowTipDrift,
   });
   console.log(JSON.stringify({
     phase: 'tip-check',

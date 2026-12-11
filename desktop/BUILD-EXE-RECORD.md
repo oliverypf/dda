@@ -1074,3 +1074,23 @@ npm run build:windows:installer   # 生成 Windows NSIS 安装包（build-full-l
   - 12,501,504 字节，文件时间 2026-12-08T03:56:00.234Z，SHA-256 `340a3a92092f69de7b0a51e9e818ad41ca05333ae41154bda6145c52826bcc4f`
 - 安装包内容核对（重新生成的本轮脚本 `release/nsis/x64/installer.nsi`，627,668 字节，mtime 2026-12-08T03:55:21.861Z）：`File` / `File /a` 指令 2,208 条；`hasRuntimeRes=true`、`hasHarness=true`，与 `bundle.resources` 一致。
 - 未覆盖：未执行安装包静默安装/卸载冒烟，未启动安装后的 GUI；安装包未做代码签名。
+
+## 2026-12-09 16:4x 本地 NSIS 安装包重打（本轮最新产物）
+
+- 需求：生成 Windows 安装包。入口沿用 `desktop/package.json` 的 `build:windows:installer`（`build-full-local.mjs --bundles nsis`），在 `desktop/` 执行 `npm run build:windows:installer`，最终退出码 0，耗时 525,311 ms（约 8 分 45 秒；其中 tauri_build 405,121 ms、stage_desktop 116,378 ms）。
+- 前两次尝试均失败并暴露了工作区未完成的重构（`desktop/src-tauri/src/lib.rs`、`dream_maintenance.rs` 处于未提交修改状态）：
+  - 第 1 次：`error[E0433]: cannot find windows_proxy in crate` + `error[E0061]: 9 arguments but 8 supplied`（`dream_maintenance::start` 新增 `on_spawn` 参数）。重试时源码已包含 `mod windows_proxy;`（lib.rs:27）与 `on_spawn` 闭包（lib.rs:2719），确认为旧快照编译。
+  - 第 2 次：`error[E0425]: cannot find value stdout_text`（lib.rs:3396）。
+- 本轮修复（仅改动编译错误点，未改行为语义）：`BoundedLineTail` 增加 `#[derive(Clone)]`；`BoundedTaskOutput` 增加 `tail_text()` 从有界 tail 缓冲导出文本；监督器终态分支改用 `terminal_stdout_error(&stdout_output.tail_text())`。修复后 `lib.rs` digest `sha256:356848915ba2356c58cb104cb57fd33cc721e8d700add8f79dbef0efd2f2b440`。
+- 前端由 `beforeBuildCommand` 本轮重建：`dist/index.html` 0.50 kB、`dist/assets/index-DAItpEu-.css` 92.01 kB（gzip 16.89 kB）、`dist/assets/index-Db88_9xe.js` 566.41 kB（gzip 187.04 kB，map 1,684.00 kB，90 个模块，440ms）。
+- Rust：4 条警告，不影响构建 —— `ChildStdout` 未使用导入（lib.rs:11）、`runtime_process_is_active`（lib.rs:1233）与 `runtime_last_phase`（lib.rs:4882）为 dead_code，另有链接器 stdout 非 UTF-8。
+- **安装包**：`desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/dda_0.1.0_x64-setup.exe`
+  - 8,350,640 字节（约 7.96 MiB），disposition `GENERATED`
+  - SHA-256 `bcafcaded811a2f8f4f8108cb52df6367ee421c40b37b02b0025b148708fe3af`
+  - PE 头（`workspace.inspect_binary`）：`format=PE`、`mz=MZ`、`peSignature=PE`、`machineHex=0x014c`、`architecture=X86`、`bits=32`、`subsystem=WINDOWS_GUI`、`dll=false`、`sectionCount=5`、`executable=true`（NSIS 自解压桩固定 32 位，属正常；载荷应用为 x64）
+- 同轮裸 exe：`desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe`
+  - 12,222,464 字节（约 11.66 MiB），SHA-256 `cedae6e1d5a19d3ae02aa9dec8e93838bf297b7df2aaf978daf6e5a8a88296e4`
+  - PE 头：`format=PE`、`machineHex=0x8664`、`architecture=X64`、`bits=64`、`subsystem=WINDOWS_GUI`、`dll=false`、`sectionCount=6`、`executable=true`
+- staged 可运行目录：`C:\\Users\\User\\AppData\\Local\\dda\\desktop-builds\\build-x86_64-pc-windows-msvc-OliB89\\dda-desktop.exe`（构建脚本打印）。
+- 目录内另有陈旧历史安装包，非本轮产物，请勿混用：`dda_0.1.0_arm64-setup.exe`（6,776,870 字节，`REUSED`）、`hmCodex_0.1.0_x64-setup.exe`（6,571,401 字节，`REUSED`）。
+- 未覆盖：未执行安装包静默安装/卸载冒烟，未启动安装后的 GUI；安装包未做代码签名；未运行 `cargo test` 或前端测试套件。

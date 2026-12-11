@@ -65,7 +65,7 @@ export function parseCli(argv) {
   if (options.approvalMode !== undefined && !['prompt', 'deny', 'jsonl'].includes(options.approvalMode)) {
     throw Object.assign(new Error('APPROVAL_MODE_INVALID'), { code: 'APPROVAL_MODE_INVALID' });
   }
-  if (options.accessMode !== undefined && !['CONTROLLED', 'FULL_ACCESS'].includes(options.accessMode)) {
+  if (options.accessMode !== undefined && !['CONTROLLED', 'REQUIRE_APPROVAL', 'FULL_ACCESS'].includes(options.accessMode)) {
     throw Object.assign(new Error('ARGUMENT_INVALID'), { code: 'ARGUMENT_INVALID' });
   }
   if (options.limit !== undefined && !/^[1-9][0-9]*$/u.test(options.limit)) {

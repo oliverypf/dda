@@ -904,10 +904,11 @@ function buildLineMatcher(options: ParsedGrepOptions): (line: string) => boolean
 
 async function readGitMetaFile(workspace: LocalWorkspace, name: string): Promise<string> {
   try {
-    return await workspace.read('/.git/' + name);
-  } catch (_) {
-    // Fall back to linked source folder metadata when available.
-  }
+    if (typeof workspace.readWorkspaceGitMetadata === 'function') {
+      const text = await workspace.readWorkspaceGitMetadata(name);
+      if (text !== undefined) { return text; }
+    }
+  } catch (_) {}
   try {
     if (typeof workspace.readSourceGitFile === 'function') {
       const text = await workspace.readSourceGitFile(name);
@@ -1057,8 +1058,8 @@ export async function runProjectCommand(workspace: LocalWorkspace, command: stri
         let isFile = false;
         if (target !== '/') {
           try {
-            await workspace.read(target);
-            isFile = true;
+            const info = await workspace.stat(target);
+            isFile = info.isFile && !info.isSymbolicLink;
           } catch (_) {
             isFile = false;
           }
@@ -1204,7 +1205,8 @@ export async function runProjectCommand(workspace: LocalWorkspace, command: stri
       const rightText = await workspace.read(opts.right);
       const diff = computeSimpleDiff(opts.left, opts.right, leftText, rightText, opts.ignoreCase, opts.brief);
       if (diff.equal) { return commandResult(0, ''); }
-      return { exitCode: 1, stdout: diff.output, stderr: '', truncated: false };
+      const boundedDiff = commandResult(0, diff.output);
+      return { exitCode: 1, stdout: boundedDiff.stdout, stderr: '', truncated: boundedDiff.truncated };
     }
 
     if (command === 'sed') {
@@ -1291,7 +1293,7 @@ export async function runProjectCommand(workspace: LocalWorkspace, command: stri
       for (const target of parsed.paths) {
         currentPath = target;
         try {
-          await workspace.read(target);
+          await workspace.stat(target);
         } catch (_) {
           await workspace.createFile(target, '');
         }

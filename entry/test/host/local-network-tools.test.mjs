@@ -172,8 +172,8 @@ test('runSyncRepo auto-detects /.git/config and /.git/HEAD, checks status, and p
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const workspace = new LocalWorkspace({ filesDir: root }, 'p-401');
   await workspace.initialize();
-  await workspace.createFile('/.git/config', `[remote "origin"]\n\turl = ${baseUrl}/acme/demo.git\n`);
-  await workspace.createFile('/.git/HEAD', 'ref: refs/heads/main\n');
+  await workspace.writeWorkspaceGitMetadata('config', `[remote "origin"]\n\turl = ${baseUrl}/acme/demo.git\n`);
+  await workspace.writeWorkspaceGitMetadata('HEAD', 'ref: refs/heads/main\n');
   await workspace.createFile('/README.md', '# Old README\n');
   await workspace.createFile('/src/same.ets', 'export const same = true;\n');
 
@@ -273,8 +273,8 @@ test('LocalModelTransport executes sync_repo and web_fetch end-to-end under FULL
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const workspace = new LocalWorkspace({ filesDir: root }, 'p-402');
   await workspace.initialize();
-  await workspace.createFile('/.git/config', `[remote "origin"]\n\turl = ${baseUrl}/acme/hmCodex.git\n`);
-  await workspace.createFile('/.git/HEAD', 'ref: refs/heads/main\n');
+  await workspace.writeWorkspaceGitMetadata('config', `[remote "origin"]\n\turl = ${baseUrl}/acme/hmCodex.git\n`);
+  await workspace.writeWorkspaceGitMetadata('HEAD', 'ref: refs/heads/main\n');
 
   const transport = new LocalModelTransport(workspace);
   transport.configure({
@@ -342,8 +342,9 @@ test('importFolder preserves .git/config and .git/HEAD without copying .git/obje
   await workspace.initialize();
   const imported = await workspace.importFolder(srcFolder);
   assert.equal(imported.imported, 1);
-  assert.match(await workspace.read('/.git/config'), /acme\/hmCodex\.git/);
-  assert.equal((await workspace.read('/.git/HEAD')).trim(), `ref: refs/heads/${branch}`);
+  assert.match(await workspace.readWorkspaceGitMetadata('config'), /acme\/hmCodex\.git/);
+  assert.equal((await workspace.readWorkspaceGitMetadata('HEAD')).trim(), `ref: refs/heads/${branch}`);
+  await assert.rejects(() => workspace.read('/.git/config'));
   await assert.rejects(() => workspace.read('/.git/objects/dummy'));
 
   // 2. runSyncRepo auto-detects slash branch and syncs without %2F encoding errors
@@ -357,8 +358,8 @@ test('importFolder preserves .git/config and .git/HEAD without copying .git/obje
   assert.ok(seenUrls.includes(`/raw/acme/hmCodex/${branch}/README.md`));
 
   // 3. Even if /.git/config is deleted later, saved remote metadata allows automatic sync
-  await workspace.deleteFile('/.git/config');
-  await workspace.deleteFile('/.git/HEAD');
+  await fs.rm(path.join(workspace.activeRoot(), '.git', 'config'), { force: true });
+  await fs.rm(path.join(workspace.activeRoot(), '.git', 'HEAD'), { force: true });
   const secondStatus = await runSyncRepo(workspace, allow, '', '', 'status');
   assert.equal(secondStatus.ok, true, secondStatus.message);
   assert.equal(secondStatus.branch, branch);

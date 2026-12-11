@@ -87,6 +87,10 @@ export function validateExecBridgeUrl(rawUrl: string): string {
   if (parsed.username || parsed.password) {
     throw new Error('本机命令桥地址不能包含用户名或密码');
   }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
+    throw new Error('本机命令桥仅允许连接本机回环地址（127.0.0.1 / localhost / ::1）');
+  }
   return trimmed;
 }
 
@@ -95,26 +99,50 @@ async function callBridgeHttp(
   method: http.RequestMethod,
   token: string,
   body: string | undefined,
-  timeoutMs: number
+  timeoutMs: number,
+  onAbort?: (fn: () => void) => void
 ): Promise<BridgeHttpResult> {
   const client = http.createHttp();
   const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
   let text = '';
   let bytesReceived = 0;
   let truncated = false;
+  let aborted = false;
+  let dataEnded = false;
+  let resolveDataEnd: () => void = () => {};
+  const dataEndPromise = new Promise<void>((resolve) => {
+    resolveDataEnd = () => {
+      if (!dataEnded) {
+        dataEnded = true;
+        resolve();
+      }
+    };
+  });
+  if (onAbort) {
+    onAbort(() => {
+      aborted = true;
+      resolveDataEnd();
+      try { client.destroy(); } catch (_) {}
+    });
+  }
   try {
     client.on('dataReceive', (chunk: ArrayBuffer) => {
-      if (truncated) { return; }
+      if (truncated || aborted) { return; }
       const remaining = MAX_BRIDGE_RESPONSE_BYTES - bytesReceived;
       if (chunk.byteLength > remaining) {
         const slice = new Uint8Array(chunk, 0, Math.max(0, remaining));
         text += decoder.decodeToString(slice, { stream: false });
         bytesReceived = MAX_BRIDGE_RESPONSE_BYTES;
         truncated = true;
+        resolveDataEnd();
+        try { client.destroy(); } catch (_) {}
       } else {
         text += decoder.decodeToString(new Uint8Array(chunk), { stream: true });
         bytesReceived += chunk.byteLength;
       }
+    });
+    client.on('dataEnd', () => {
+      resolveDataEnd();
     });
     const headers: Record<string, string> = {
       'Accept': 'application/json'
@@ -129,17 +157,29 @@ async function callBridgeHttp(
       method: method,
       header: headers,
       connectTimeout: Math.min(timeoutMs, 15000),
-      readTimeout: timeoutMs
+      readTimeout: timeoutMs,
+      maxRedirects: 0
     };
     if (body !== undefined) {
       options.extraData = body;
     }
-    const status = await client.requestInStream(endpoint, options);
+    let status: number;
+    try {
+      status = await client.requestInStream(endpoint, options);
+    } catch (err) {
+      resolveDataEnd();
+      if (truncated && !aborted) {
+        return { status: 200, body: text };
+      }
+      throw err instanceof Error ? err : new Error(String(err));
+    }
+    await dataEndPromise;
     if (!truncated) {
       text += decoder.decodeToString(new Uint8Array(0), { stream: false });
     }
     return { status: status, body: text };
   } finally {
+    resolveDataEnd();
     try { client.destroy(); } catch (_) {}
   }
 }
@@ -212,7 +252,7 @@ export async function discoverExecBridge(
   }
   let rawDiscovery = '';
   try {
-    rawDiscovery = await workspace.read(BRIDGE_DISCOVERY_PATH);
+    rawDiscovery = (await workspace.readBridgeDiscoveryFile()) ?? '';
   } catch (_) {
     return undefined;
   }
@@ -230,12 +270,21 @@ export async function discoverExecBridge(
   if (!candidateUrl) {
     return undefined;
   }
-  const probe = await probeExecBridge(candidateUrl, candidateToken, BRIDGE_DISCOVERY_TIMEOUT_MS);
+  let validatedCandidateUrl: string;
+  try {
+    validatedCandidateUrl = validateExecBridgeUrl(candidateUrl);
+  } catch (_) {
+    return undefined;
+  }
+  if (!validatedCandidateUrl) {
+    return undefined;
+  }
+  const probe = await probeExecBridge(validatedCandidateUrl, candidateToken, BRIDGE_DISCOVERY_TIMEOUT_MS);
   if (!probe.ok) {
     return undefined;
   }
   return {
-    url: candidateUrl.replace(/\/+$/, ''),
+    url: validatedCandidateUrl,
     token: candidateToken,
     source: 'auto-discovered',
     nodeVersion: probe.nodeVersion,
@@ -249,7 +298,8 @@ export async function runBridgeCommand(
   command: string,
   args: string[],
   cwd: string = '',
-  timeoutMs: number = 120000
+  timeoutMs: number = 120000,
+  onAbort?: (fn: () => void) => void
 ): Promise<LocalCommandResult> {
   const cleanUrl = validateExecBridgeUrl(bridgeUrl);
   if (!cleanUrl) {
@@ -267,7 +317,8 @@ export async function runBridgeCommand(
       http.RequestMethod.POST,
       token,
       JSON.stringify(reqBody),
-      Math.max(BRIDGE_EXEC_TIMEOUT_MS, timeoutMs + 15000)
+      Math.max(BRIDGE_EXEC_TIMEOUT_MS, timeoutMs + 15000),
+      onAbort
     );
     if (res.status === 401) {
       return {

@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(windows)]
@@ -24,7 +24,11 @@ mod dream_maintenance;
 mod notifications;
 mod computer_access;
 mod task_worktree;
-use task_worktree::{allocate_worktree, directory_is_occupied, release_worktree_if_unchanged, TaskWorktree, WorktreeDisposition};
+mod windows_proxy;
+use task_worktree::{
+    allocate_worktree, prune_stale_clean_worktrees, release_worktree_if_unchanged,
+    should_isolate_in_worktree, TaskWorktree, WorktreeDisposition,
+};
 use dream_maintenance::{
     start as start_dream_maintenance_impl, status as dream_maintenance_status_impl,
     stop as stop_dream_maintenance_impl, DreamMaintenanceState, DreamMaintenanceStatus,
@@ -79,12 +83,135 @@ struct RuntimeTaskSlot {
     worktree: Option<TaskWorktree>,
 }
 
+const TASK_OUTPUT_TAIL_MAX_BYTES: usize = 256 * 1024;
+const TASK_OUTPUT_TAIL_MAX_LINES: usize = 128;
+const QUERY_WORKER_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Clone)]
+struct BoundedLineTail {
+    lines: VecDeque<String>,
+    bytes: usize,
+    max_bytes: usize,
+    max_lines: usize,
+}
+
+impl BoundedLineTail {
+    fn new(max_bytes: usize, max_lines: usize) -> Self {
+        Self {
+            lines: VecDeque::new(),
+            bytes: 0,
+            max_bytes,
+            max_lines,
+        }
+    }
+
+    fn push(&mut self, line: &str) {
+        let owned = if line.len() > self.max_bytes {
+            let mut start = line.len().saturating_sub(self.max_bytes);
+            while start < line.len() && !line.is_char_boundary(start) {
+                start += 1;
+            }
+            line[start..].to_string()
+        } else {
+            line.to_string()
+        };
+        self.bytes += owned.len();
+        self.lines.push_back(owned);
+        while self.lines.len() > self.max_lines || (self.bytes > self.max_bytes && self.lines.len() > 1) {
+            if let Some(removed) = self.lines.pop_front() {
+                self.bytes = self.bytes.saturating_sub(removed.len());
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn into_string(self) -> String {
+        let mut out = String::with_capacity(self.bytes);
+        for line in self.lines {
+            out.push_str(&line);
+        }
+        out
+    }
+}
+
+struct BoundedTaskOutput {
+    total_bytes: usize,
+    total_lines: usize,
+    last_non_empty_line: Option<String>,
+    tail: BoundedLineTail,
+}
+
+impl BoundedTaskOutput {
+    fn new() -> Self {
+        Self {
+            total_bytes: 0,
+            total_lines: 0,
+            last_non_empty_line: None,
+            tail: BoundedLineTail::new(TASK_OUTPUT_TAIL_MAX_BYTES, TASK_OUTPUT_TAIL_MAX_LINES),
+        }
+    }
+
+    fn push_line(&mut self, line: &str) {
+        self.total_bytes = self.total_bytes.saturating_add(line.len());
+        self.total_lines = self.total_lines.saturating_add(1);
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            self.last_non_empty_line = Some(trimmed.to_string());
+        }
+        self.tail.push(line);
+    }
+
+    /// 供监督器在进程已退出但 stdout 管道未关闭时提取终态错误文本。
+    fn tail_text(&self) -> String {
+        self.tail.clone().into_string()
+    }
+}
+
+struct AppLifetimeJob {
+    handle: Option<usize>,
+}
+
+impl Default for AppLifetimeJob {
+    fn default() -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                handle: windows_job::create_kill_on_close_job(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self { handle: None }
+        }
+    }
+}
+
+impl AppLifetimeJob {
+    fn assign_pid(&self, pid: u32) {
+        #[cfg(windows)]
+        if let Some(handle) = self.handle {
+            let _ = windows_job::assign_pid(handle, pid);
+        }
+        #[cfg(not(windows))]
+        let _ = pid;
+    }
+}
+
+impl Drop for AppLifetimeJob {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = close_job_handle(handle);
+        }
+    }
+}
+
 struct RuntimeQueryWorker {
     runtime: PathBuf,
     worker_script: PathBuf,
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout_rx: mpsc::Receiver<std::io::Result<String>>,
     next_id: u64,
 }
 
@@ -105,6 +232,13 @@ struct AppState {
     dream_maintenance: DreamMaintenanceState,
     history_worker: Arc<Mutex<Option<RuntimeQueryWorker>>>,
     query_worker: Arc<Mutex<Option<RuntimeQueryWorker>>>,
+    app_job: Arc<AppLifetimeJob>,
+}
+
+impl AppState {
+    fn assign_resident_pid(&self, pid: u32) {
+        self.app_job.assign_pid(pid);
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1113,9 +1247,9 @@ fn handle_runtime_stdout_line(
     session_id: &str,
     pid: u32,
     line: &str,
-    stdout_text: &mut String,
+    stdout_output: &mut BoundedTaskOutput,
 ) {
-    stdout_text.push_str(line);
+    stdout_output.push_line(line);
     let Ok(mut value) = serde_json::from_str::<Value>(line.trim()) else {
         return;
     };
@@ -1287,7 +1421,7 @@ fn claim_task_workspace(
 ) -> Result<PathBuf, String> {
     let requested = requested.canonicalize()
         .map_err(|error| format!("无法解析工作区路径: {error}"))?;
-    let needs_worktree = {
+    let (needs_worktree, occupied_for_prune) = {
         let _state_guard = state.runtime_state_lock.lock()
             .map_err(|_| "运行时状态不可用".to_string())?;
         let mut slots = state.runtime_slots.lock()
@@ -1300,18 +1434,18 @@ fn claim_task_workspace(
                 slot.workspace_root = Some(requested.clone());
                 slot.read_only_workspace = read_only;
             }
-            false
+            (false, Vec::new())
         } else {
             let occupied: Vec<PathBuf> = slots.values()
                 .filter(|other| other.session_id != session_id && !other.cancel_requested && !other.read_only_workspace)
                 .filter_map(|other| other.workspace_root.clone())
                 .collect();
-            if directory_is_occupied(&requested, &occupied) {
-                true
+            if should_isolate_in_worktree(&requested, &occupied, false) {
+                (true, occupied)
             } else if let Some(slot) = slots.get_mut(session_id) {
                 slot.workspace_root = Some(requested.clone());
                 slot.read_only_workspace = false;
-                false
+                (false, Vec::new())
             } else {
                 return Err("Cordis runtime 已在启动前取消".to_string());
             }
@@ -1320,6 +1454,7 @@ fn claim_task_workspace(
     if !needs_worktree {
         return Ok(requested);
     }
+    let _ = prune_stale_clean_worktrees(&requested, &occupied_for_prune);
     let worktree = allocate_worktree(&requested, session_id)?;
     let path = worktree.workspace.clone();
     let attach = {
@@ -1428,7 +1563,7 @@ fn parse_runtime_health_line(line: &str) -> Result<RuntimeHealthResponse, String
 #[tauri::command]
 fn choose_workspace(state: State<'_, AppState>) -> Result<WorkspaceGrant, String> {
     let selected = rfd::FileDialog::new()
-        .set_title("选择只读项目目录")
+        .set_title("选择项目目录")
         .pick_folder()
         .ok_or_else(|| "cancelled".to_string())?;
     let root =
@@ -2575,7 +2710,9 @@ fn start_dream_maintenance(
             .map(|slots| slots.len() as u32)
             .unwrap_or(1)
     });
-    let active_runs_file = std::env::temp_dir().join("hmcodex-dream-active-runs.txt");
+    let active_runs_file = local_app_data_dir()
+        .map(|root| root.join("hmCodex").join("dream-active-runs.txt"))
+        .unwrap_or_else(|| std::env::temp_dir().join("hmcodex-dream-active-runs.txt"));
     start_dream_maintenance_impl(
         &app,
         &state.dream_maintenance,
@@ -2585,6 +2722,7 @@ fn start_dream_maintenance(
         failure_limit,
         active_runs_file,
         active_runs,
+        |pid| state.assign_resident_pid(pid),
     )
 }
 
@@ -3086,9 +3224,9 @@ fn run_model_task_blocking(
     let stderr_session = session_id.clone();
     let stderr_pid = pid;
     let stderr_thread = std::thread::spawn(move || {
-        let mut text = String::new();
+        let mut tail = BoundedLineTail::new(TASK_OUTPUT_TAIL_MAX_BYTES, TASK_OUTPUT_TAIL_MAX_LINES);
         let Some(stderr) = stderr else {
-            return text;
+            return String::new();
         };
         let mut reader = BufReader::new(stderr);
         let mut line = String::new();
@@ -3100,16 +3238,16 @@ fn run_model_task_blocking(
                     if process_heartbeat_line(&line) {
                         note_process_heartbeat(&stderr_state, &stderr_session, stderr_pid);
                     } else {
-                        text.push_str(&line);
+                        tail.push(&line);
                     }
                 }
                 Err(error) => {
-                    text.push_str(&format!("读取 Cordis runtime 错误输出失败: {error}\n"));
+                    tail.push(&format!("读取 Cordis runtime 错误输出失败: {error}\n"));
                     break;
                 }
             }
         }
-        text
+        tail.into_string()
     });
     let stdout = child.stdout.take();
     let (stdout_sender, stdout_receiver) = mpsc::channel::<Result<Option<String>, String>>();
@@ -3136,7 +3274,7 @@ fn run_model_task_blocking(
         }
         let _ = stdout_sender.send(Ok(None));
     });
-    let mut stdout_text = String::new();
+    let mut stdout_output = BoundedTaskOutput::new();
     let mut stdout_error = None;
     let mut last_phase: Option<String> = None;
     let mut claimed_workspace: Option<PathBuf> = None;
@@ -3201,7 +3339,7 @@ fn run_model_task_blocking(
                         }
                     }
                 }
-                handle_runtime_stdout_line(&app, &state, &session_id, pid, &line, &mut stdout_text);
+                handle_runtime_stdout_line(&app, &state, &session_id, pid, &line, &mut stdout_output);
                 if let Some(phase) = runtime_line_phase(&line) {
                     last_phase = Some(phase);
                 }
@@ -3261,7 +3399,7 @@ fn run_model_task_blocking(
                 if runtime_watchdog_should_stop(stale, terminal_for_ms) {
                     let exited = child.try_wait().map_or(false, |status| status.is_some());
                     let terminal_error = if exited {
-                        terminal_stdout_error(&stdout_text)
+                        terminal_stdout_error(&stdout_output.tail_text())
                     } else {
                         None
                     };
@@ -3346,16 +3484,14 @@ fn run_model_task_blocking(
         return Err(error);
     }
     status?;
-    let stdout = stdout_text;
     append_desktop_log(&format!(
         "runtime task stdout bytes={} lines={}",
-        stdout.len(),
-        stdout.lines().count()
+        stdout_output.total_bytes,
+        stdout_output.total_lines
     ));
-    let line = stdout
-        .lines()
-        .rev()
-        .find(|value| !value.trim().is_empty())
+    let line = stdout_output
+        .last_non_empty_line
+        .as_deref()
         .ok_or_else(|| {
             format!(
                 "Cordis runtime 没有返回结果{}",
@@ -3815,6 +3951,9 @@ fn runtime_override_path() -> Option<PathBuf> {
 }
 
 fn load_runtime_override_entrypoint() -> Option<PathBuf> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
     let path = runtime_override_path()?;
     let raw = fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
@@ -3847,6 +3986,7 @@ fn runtime_entrypoint_with_mode(app: &AppHandle) -> Result<(PathBuf, &'static st
         return Ok((resolve_entry(override_entry), "override"));
     }
     let current = std::env::current_dir().map_err(|error| format!("无法读取当前目录: {error}"))?;
+    let mut candidates = Vec::with_capacity(8);
     if cfg!(debug_assertions) {
         if let Ok(executable) = std::env::current_exe() {
             for ancestor in executable.ancestors().skip(1) {
@@ -3856,20 +3996,37 @@ fn runtime_entrypoint_with_mode(app: &AppHandle) -> Result<(PathBuf, &'static st
                 }
             }
         }
-    }
-    let mut candidates = Vec::with_capacity(8);
-    candidates.push((current.join("runtime/src/index.mjs"), "workspace"));
-    if let Ok(executable) = std::env::current_exe() {
-        if let Some(parent) = executable.parent() {
-            candidates.extend([
-                (parent.join("runtime/src/index.mjs"), "bundled"),
-                (parent.join("_up_/_up_/runtime/src/index.mjs"), "bundled"),
-                (parent.join("../../../../runtime/src/index.mjs"), "workspace"),
-            ]);
+        candidates.push((current.join("runtime/src/index.mjs"), "workspace"));
+        if let Ok(executable) = std::env::current_exe() {
+            if let Some(parent) = executable.parent() {
+                candidates.extend([
+                    (parent.join("runtime/src/index.mjs"), "bundled"),
+                    (parent.join("_up_/_up_/runtime/src/index.mjs"), "bundled"),
+                    (parent.join("../../../../runtime/src/index.mjs"), "workspace"),
+                ]);
+            }
         }
-    }
-    if let Ok(resource_dir) = app.path().resource_dir() {
-        candidates.push((resource_dir.join("runtime/src/index.mjs"), "bundled"));
+        if let Ok(resource_dir) = app.path().resource_dir() {
+            candidates.push((resource_dir.join("runtime/src/index.mjs"), "bundled"));
+        }
+    } else {
+        if let Ok(executable) = std::env::current_exe() {
+            if let Some(parent) = executable.parent() {
+                candidates.extend([
+                    (parent.join("runtime/src/index.mjs"), "bundled"),
+                    (parent.join("_up_/_up_/runtime/src/index.mjs"), "bundled"),
+                ]);
+            }
+        }
+        if let Ok(resource_dir) = app.path().resource_dir() {
+            candidates.push((resource_dir.join("runtime/src/index.mjs"), "bundled"));
+        }
+        candidates.push((current.join("runtime/src/index.mjs"), "workspace"));
+        if let Ok(executable) = std::env::current_exe() {
+            if let Some(parent) = executable.parent() {
+                candidates.push((parent.join("../../../../runtime/src/index.mjs"), "workspace"));
+            }
+        }
     }
     candidates.extend([
         (current.join("../runtime/src/index.mjs"), "workspace"),
@@ -3901,6 +4058,9 @@ fn get_runtime_info(app: AppHandle) -> Result<Value, String> {
 
 #[tauri::command]
 fn set_runtime_override(app: AppHandle, path: Option<String>) -> Result<Value, String> {
+    if !cfg!(debug_assertions) {
+        return Err("正式构建禁用开发期 Runtime 覆盖".to_string());
+    }
     let Some(override_file) = runtime_override_path() else {
         return Err("无法解析 LOCALAPPDATA 目录".to_string());
     };
@@ -4348,10 +4508,8 @@ mod windows_job {
     use std::ffi::c_void;
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
-    const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0800;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
-    const SESSION_KEEP_JOB_LIMIT_FLAGS: u32 =
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    const SESSION_KEEP_JOB_LIMIT_FLAGS: u32 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     const PROCESS_SET_QUOTA: u32 = 0x0100;
     const PROCESS_TERMINATE: u32 = 0x0001;
 
@@ -4443,16 +4601,13 @@ mod windows_job {
         SESSION_KEEP_JOB_LIMIT_FLAGS
     }
 
-    pub fn create_and_assign(pid: u32) -> Option<usize> {
+    pub fn create_kill_on_close_job() -> Option<usize> {
         unsafe {
             let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
             if job.is_null() {
                 return None;
             }
             let mut info: ExtendedLimit = std::mem::zeroed();
-            // Keep kill-on-close reaping for task subprocess trees while allowing
-            // persistent background daemons (e.g. `bsk daemon`) that explicitly pass
-            // `CREATE_BREAKAWAY_FROM_JOB` to detach from the per-task Job Object.
             info.basic.limit_flags = SESSION_KEEP_JOB_LIMIT_FLAGS;
             let configured = SetInformationJobObject(
                 job,
@@ -4464,19 +4619,32 @@ mod windows_job {
                 CloseHandle(job);
                 return None;
             }
-            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
-            if process.is_null() {
-                CloseHandle(job);
-                return None;
-            }
-            let assigned = AssignProcessToJobObject(job, process);
-            CloseHandle(process);
-            if assigned == 0 {
-                CloseHandle(job);
-                return None;
-            }
             Some(job as usize)
         }
+    }
+
+    pub fn assign_pid(job: usize, pid: u32) -> bool {
+        if job == 0 {
+            return false;
+        }
+        unsafe {
+            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if process.is_null() {
+                return false;
+            }
+            let assigned = AssignProcessToJobObject(job as *mut c_void, process);
+            CloseHandle(process);
+            assigned != 0
+        }
+    }
+
+    pub fn create_and_assign(pid: u32) -> Option<usize> {
+        let job = create_kill_on_close_job()?;
+        if !assign_pid(job, pid) {
+            close_raw(job);
+            return None;
+        }
+        Some(job)
     }
 }
 
@@ -4542,6 +4710,7 @@ fn runtime_command_for(
         "DDA_RELEASE_CHANNEL",
         desktop_release_channel().unwrap_or_else(|_| "INVALID_CHANNEL".to_string()),
     );
+    windows_proxy::apply_windows_system_proxy_env(&mut command);
     let cells_enabled = load_desktop_settings()
         .map(|settings| settings.experimental_code_cells)
         .unwrap_or(false);
@@ -4922,6 +5091,7 @@ fn spawn_query_worker(
     runtime: &Path,
     worker_script: &Path,
     resource_dir: Option<&Path>,
+    state: &AppState,
 ) -> Result<RuntimeQueryWorker, String> {
     let mut command = runtime_command(runtime, resource_dir);
     command
@@ -4932,6 +5102,7 @@ fn spawn_query_worker(
     let mut child = command
         .spawn()
         .map_err(|error| format!("无法启动统一查询 worker: {error}"))?;
+    state.assign_resident_pid(child.id());
     let stdin = child
         .stdin
         .take()
@@ -4940,12 +5111,32 @@ fn spawn_query_worker(
         .stdout
         .take()
         .ok_or_else(|| "统一查询 worker stdout 不可用".to_string())?;
+    let (stdout_tx, stdout_rx) = mpsc::channel::<std::io::Result<String>>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if stdout_tx.send(Ok(line.clone())).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = stdout_tx.send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
     Ok(RuntimeQueryWorker {
         runtime: runtime.to_path_buf(),
         worker_script: worker_script.to_path_buf(),
         child,
         stdin: Some(stdin),
-        stdout: BufReader::new(stdout),
+        stdout_rx,
         next_id: 1,
     })
 }
@@ -4966,14 +5157,18 @@ fn query_worker_request(
     if let Err(error) = writeln!(stdin, "{request}").and_then(|_| stdin.flush()) {
         return QueryWorkerOutcome::TransportError(format!("write failed: {error}"));
     }
-    let mut line = String::new();
-    match worker.stdout.read_line(&mut line) {
-        Ok(0) => return QueryWorkerOutcome::TransportError("worker eof".to_string()),
-        Ok(_) => {}
-        Err(error) => {
+    let line = match worker.stdout_rx.recv_timeout(QUERY_WORKER_TIMEOUT) {
+        Ok(Ok(line)) => line,
+        Ok(Err(error)) => {
             return QueryWorkerOutcome::TransportError(format!("read failed: {error}"));
         }
-    }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return QueryWorkerOutcome::TransportError("query worker timed out".to_string());
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return QueryWorkerOutcome::TransportError("worker eof".to_string());
+        }
+    };
     let response: Value = match serde_json::from_str(line.trim()) {
         Ok(value) => value,
         Err(error) => {
@@ -5028,7 +5223,7 @@ fn run_query_worker_json(
         };
         if needs_spawn {
             *guard = None;
-            match spawn_query_worker(runtime, &worker_script, resource_dir) {
+            match spawn_query_worker(runtime, &worker_script, resource_dir, state.inner()) {
                 Ok(worker) => *guard = Some(worker),
                 Err(error) => {
                     append_desktop_log(&format!(
@@ -5500,6 +5695,7 @@ pub fn run() {
             }
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
+                sweep_stale_task_image_files();
                 if runtime_entrypoint(&app_handle).is_ok() {
                     let status = local_context_status();
                     let _ = app_handle.emit("context-sidecar-status", &status);
@@ -5596,6 +5792,36 @@ pub fn run() {
             notifications::shutdown();
         }
     });
+}
+
+fn sweep_stale_task_image_files() {
+    let Some(app_data) = local_app_data_dir() else {
+        return;
+    };
+    let dirs = [
+        app_data.join("hmCodex").join("tmp"),
+        app_data
+            .join("hmCodex")
+            .join("journal")
+            .join("windows-desktop"),
+    ];
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with("task-images-") && name.ends_with(".json") {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6501,8 +6727,9 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn session_keep_job_object_allows_breakaway_while_reaping_on_close() {
-        const EXPECTED_FLAGS: u32 = 0x2000 | 0x0800;
+    fn session_keep_job_object_reaps_on_close_without_breakaway() {
+        const EXPECTED_FLAGS: u32 = 0x2000;
+        const BREAKAWAY_FLAG: u32 = 0x0800;
         assert_eq!(windows_job::configured_limit_flags(), EXPECTED_FLAGS);
 
         let mut child = Command::new("cmd.exe")
@@ -6516,6 +6743,7 @@ mod tests {
             .expect("assign session-keep job");
         let flags = windows_job::query_limit_flags(job).expect("query job limit flags");
         assert_eq!(flags & EXPECTED_FLAGS, EXPECTED_FLAGS);
+        assert_eq!(flags & BREAKAWAY_FLAG, 0);
 
         let close_started = Instant::now();
         assert!(close_job_handle(job));
@@ -6594,7 +6822,7 @@ mod webview_failure_capture_tests {
 #[cfg(test)]
 mod slot_selector_tests {
     use super::*;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
 
     fn slot(session_id: &str, order: u64) -> RuntimeTaskSlot {
         RuntimeTaskSlot {

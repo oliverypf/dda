@@ -39,10 +39,19 @@ export class PlaywrightWorkerHost {
     if (!this.#publicNetwork && !this.#allowedHosts.length) throw new Error('BROWSER_ALLOWLIST_INVALID');
   }
 
+  #failAll(error) {
+    const err = error instanceof Error ? error : new Error(String(error ?? 'BROWSER_WORKER_EXITED'));
+    for (const pending of this.#pending.values()) pending.reject(err);
+    this.#pending.clear();
+    this.#buffer = '';
+    this.#child = undefined;
+  }
+
   async #ensure() {
     if (this.#child) return;
-    this.#child = spawn(process.execPath, [WORKER_PATH], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
-    this.#child.stdout.on('data', (chunk) => {
+    const child = spawn(process.execPath, [WORKER_PATH], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    this.#child = child;
+    child.stdout.on('data', (chunk) => {
       this.#buffer += chunk.toString('utf8');
       let newline;
       while ((newline = this.#buffer.indexOf('\n')) >= 0) {
@@ -53,7 +62,13 @@ export class PlaywrightWorkerHost {
         if (message.error) pending.reject(new Error(message.error)); else pending.resolve(message.result);
       }
     });
-    this.#child.once('error', (error) => { for (const pending of this.#pending.values()) pending.reject(error); this.#pending.clear(); });
+    child.once('error', (error) => { if (this.#child === child) this.#failAll(error); });
+    child.once('exit', (code, signal) => {
+      if (this.#child === child) this.#failAll(new Error(`BROWSER_WORKER_EXITED:${signal ?? code ?? 'unknown'}`));
+    });
+    child.once('close', (code, signal) => {
+      if (this.#child === child) this.#failAll(new Error(`BROWSER_WORKER_CLOSED:${signal ?? code ?? 'unknown'}`));
+    });
     await this.#request('init', {
       ...(this.#publicNetwork ? { publicNetwork: true } : { allowedHosts: this.#allowedHosts }),
       ...(this.#profileRoot ? { profileRoot: this.#profileRoot } : {})

@@ -51,13 +51,19 @@ export const showsCellsSessionBanner = (session: CellsSessionReadModel | undefin
 export const truncateCellCode = (code: string): string =>
   code.length <= CELL_CODE_PREVIEW_LIMIT ? code : `${code.slice(0, CELL_CODE_PREVIEW_LIMIT)}…`;
 
-const escapeHtml = (value: string): string =>
-  value
+const escapeHtml = (value: unknown): string =>
+  String(value ?? '')
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#039;');
+
+const safeAttrInt = (value: unknown, fallback = ''): string => {
+  if (value === undefined || value === null || value === '') return fallback;
+  const num = Number(value);
+  return Number.isFinite(num) ? String(Math.trunc(num)) : fallback;
+};
 
 export const sandboxBadgeHtml = (payload: { warning?: string; sandbox?: string } | undefined): string =>
   showsWindowsNoOsSandboxBadge(payload)
@@ -266,7 +272,7 @@ const rowHtml = (row: CellExecRow, now: number): string => {
     <div class="cell-op-title">${escapeHtml(row.title)}</div>
     <div class="cell-op-meta">
       <span>${escapeHtml(ROW_STATE_LABEL[row.state] ?? row.state)}</span>
-      <time class="cell-op-timer" data-cell-op-timer="1" data-started-at="${row.startedAtMs ?? ''}" data-approval-wait-ms="${row.approvalWaitMs ?? 0}" data-approval-paused="${row.approvalWaiting === true ? 'true' : 'false'}" data-approval-started-at="${row.approvalStartedAt ?? ''}" data-duration-ms="${row.durationMs ?? ''}">${elapsed} ms</time>
+      <time class="cell-op-timer" data-cell-op-timer="1" data-started-at="${safeAttrInt(row.startedAtMs)}" data-approval-wait-ms="${safeAttrInt(row.approvalWaitMs, '0')}" data-approval-paused="${row.approvalWaiting === true ? 'true' : 'false'}" data-approval-started-at="${safeAttrInt(row.approvalStartedAt)}" data-duration-ms="${safeAttrInt(row.durationMs)}">${safeAttrInt(elapsed, '0')} ms</time>
       ${row.truncated ? '<span>输出已截断</span>' : ''}
     </div>
     ${journal}

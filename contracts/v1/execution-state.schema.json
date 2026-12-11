@@ -9,7 +9,7 @@
   "properties": {
     "schemaVersion": { "const": "1.0" },
     "records": {
-      "type": "array", "maxItems": 4096,
+      "type": "array", "maxItems": 8192,
       "items": {
         "oneOf": [
           { "$ref": "execution-approval.schema.json" },

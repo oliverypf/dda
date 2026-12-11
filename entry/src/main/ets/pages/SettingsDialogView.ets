@@ -25,6 +25,7 @@ import {
   DEFAULT_JEV_MODEL,
   DEFAULT_JEV_TIMEOUT_MS
 } from '../services/LocalRoleOrchestrator';
+import { DataRootStatus } from '../services/LocalDataRoot';
 import { WorkbenchStorageSummary } from '../services/LocalStorageMaintenance';
 import {
   ArchivedProject,
@@ -157,6 +158,7 @@ export struct SettingsDialogView {
   @Prop configFilePath: string = 'workbench-v1.json';
   @Prop timelineCount: number = 0;
   @Prop storageSummary: WorkbenchStorageSummary | undefined = undefined;
+  @Prop dataRootStatus: DataRootStatus | undefined = undefined;
   @Prop archivedProjects: ArchivedProject[] = [];
   @Prop archivedTasks: ArchivedTask[] = [];
   @Prop routingDecisions: RoutingDecisionRecord[] = [];
@@ -215,6 +217,10 @@ export struct SettingsDialogView {
   onDeleteProfile: (baseUrl: string, model: string) => Promise<void> = async () => {};
   onArchiveStale: () => Promise<string> = async () => '';
   onRefreshStorage: () => Promise<void> = async () => {};
+  onUsePublicDocumentsDir: () => Promise<string> = async () => '';
+  onPickPublicDataDir: () => Promise<string> = async () => '';
+  onReauthorizeDataDir: () => Promise<string> = async () => '';
+  onResetDataDirToSandbox: () => Promise<string> = async () => '';
   onRestoreProject: (id: string) => Promise<void> = async () => {};
   onRestoreTask: (threadId: string) => Promise<void> = async () => {};
   onViewArchivedTask: (task: StoredTask) => Promise<void> = async () => {};
@@ -1014,7 +1020,80 @@ export struct SettingsDialogView {
   @Builder
   private renderStorageSection() {
     Column({ space: 14 }) {
-      this.sectionCard('存储', '查看本机工作台存储占用、配置文件路径，并归档 14 天前的旧会话与清理孤立图片。');
+      this.sectionCard('存储', '管理运行数据目录（支持存放到个人公共目录，卸载重装不丢数据）、查看存储占用，并归档旧会话与清理孤立图片。');
+
+      Column({ space: 10 }) {
+        Row() {
+          Text('运行数据目录').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+          Text(this.dataRootStatus?.isPublicActive ? '个人公共目录' :
+            (this.dataRootStatus?.mode === 'public' ? '公共目录（待重新授权，已回退沙箱）' : '应用沙箱'))
+            .fontSize(12)
+            .fontColor(this.dataRootStatus?.isPublicActive ? $r('app.color.wb_blue') : $r('app.color.wb_secondary'));
+        }.width('100%');
+        Text(this.dataRootStatus?.activePath || this.configFilePath)
+          .fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_muted'))
+          .width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis });
+        if (this.dataRootStatus?.fallbackReason) {
+          Text(this.dataRootStatus.fallbackReason)
+            .fontSize(12).fontColor($r('app.color.wb_red')).lineHeight(18).width('100%');
+        }
+        Text('会话记录、记忆、图片附件与断点数据存放在此目录；API 密钥与命令桥 Token 始终保留在系统加密凭据库（Asset Store），不会明文写入公共目录。')
+          .fontSize(11).fontColor($r('app.color.wb_muted')).lineHeight(17).width('100%');
+        Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 8, unit: 1 }, cross: { value: 8, unit: 1 } } }) {
+          if (this.dataRootStatus?.mode === 'public' && !this.dataRootStatus?.isPublicActive) {
+            SettingsSmallButton({
+              label: '重新授权目录',
+              primary: true,
+              isEnabled: !this.isBusy && !this.switching && this.mode === 'local',
+              action: () => {
+                this.onReauthorizeDataDir().then((msg: string) => {
+                  this.setFeedback(msg || '已恢复个人公共目录访问权限。', false);
+                }).catch((err: Error) => {
+                  this.setFeedback('重新授权失败：' + err.message, true);
+                });
+              }
+            });
+          }
+          SettingsSmallButton({
+            label: '使用个人文档目录 (Documents/DDA)',
+            primary: !(this.dataRootStatus?.isPublicActive),
+            isEnabled: !this.isBusy && !this.switching && this.mode === 'local',
+            action: () => {
+              this.onUsePublicDocumentsDir().then((msg: string) => {
+                if (msg) { this.setFeedback(msg, false); }
+              }).catch((err: Error) => {
+                this.setFeedback('切换失败：' + err.message, true);
+              });
+            }
+          });
+          SettingsSmallButton({
+            label: '自选公共目录…',
+            isEnabled: !this.isBusy && !this.switching && this.mode === 'local',
+            action: () => {
+              this.onPickPublicDataDir().then((msg: string) => {
+                if (msg) { this.setFeedback(msg, false); }
+              }).catch((err: Error) => {
+                this.setFeedback('切换失败：' + err.message, true);
+              });
+            }
+          });
+          if (this.dataRootStatus?.mode === 'public') {
+            SettingsSmallButton({
+              label: '恢复应用沙箱',
+              isEnabled: !this.isBusy && !this.switching && this.mode === 'local',
+              action: () => {
+                this.onResetDataDirToSandbox().then((msg: string) => {
+                  if (msg) { this.setFeedback(msg, false); }
+                }).catch((err: Error) => {
+                  this.setFeedback('切回沙箱失败：' + err.message, true);
+                });
+              }
+            });
+          }
+        }.width('100%').margin({ top: 4 });
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
 
       Column({ space: 10 }) {
         Row() {

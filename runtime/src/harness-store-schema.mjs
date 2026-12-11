@@ -32,6 +32,8 @@ function validateSchemaConstraints(db) {
   }
 }
 
+const verifiedDbPaths = new Set();
+
 // Opening an existing database must never silently migrate or repair it.
 export function openHarnessDatabase(storagePath, { readOnly = false, verifyIntegrity = true } = {}) {
   if (typeof storagePath !== 'string' || !storagePath.trim()) throw new Error('HARNESS_DATABASE_PATH_REQUIRED');
@@ -41,6 +43,14 @@ export function openHarnessDatabase(storagePath, { readOnly = false, verifyInteg
     // secure_delete keeps purged prompt/source bytes out of freed pages; a
     // plain DELETE only unlinks rows and leaves the payload on disk.
     db.exec('PRAGMA busy_timeout=30000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;');
+    const alreadyVerified = !verifyIntegrity && storagePath !== ':memory:' && verifiedDbPaths.has(storagePath);
+    if (alreadyVerified) {
+      const version = db.prepare('PRAGMA user_version').get().user_version;
+      if (version === HARNESS_DATABASE_VERSION) {
+        return db;
+      }
+      verifiedDbPaths.delete(storagePath);
+    }
     // Enable WAL mode for writable file-backed stores so concurrent tasks
     // (readers + writers across multiple runtime processes) do not contend
     // on rollback-journal locks.
@@ -101,8 +111,10 @@ export function openHarnessDatabase(storagePath, { readOnly = false, verifyInteg
     if (!readOnly) {
       db.exec("CREATE INDEX IF NOT EXISTS idx_trajectory_events_kind_run_seq ON trajectory_events (json_extract(envelope, '$.kind'), run_id, sequence);");
     }
+    if (storagePath !== ':memory:') verifiedDbPaths.add(storagePath);
     return db;
   } catch (error) {
+    if (storagePath !== ':memory:') verifiedDbPaths.delete(storagePath);
     db.close();
     throw error;
   }

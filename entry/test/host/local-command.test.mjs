@@ -75,15 +75,15 @@ test('expanded built-in commands support common flags, file operations, and read
   await workspace.initialize();
   await workspace.createFile('/src/app.js', 'alpha\nbeta\nAlpha\ngamma\n');
   await workspace.createFile('/src/sub/util.ts', 'export const x = 1;\n');
-  await workspace.createFile('/.git/HEAD', 'ref: refs/heads/feat/test\n');
-  await workspace.createFile('/.git/config', '[remote "origin"]\n\turl = https://github.com/org/repo.git\n');
+  await workspace.writeWorkspaceGitMetadata('HEAD', 'ref: refs/heads/feat/test\n');
+  await workspace.writeWorkspaceGitMetadata('config', '[remote "origin"]\n\turl = https://github.com/org/repo.git\n');
 
   const run = (command, ...args) => runProjectCommand(workspace, command, args);
 
-  // ls with flags
+  // ls with flags (sensitive .git directory is hidden from model-callable listing)
   const lsAll = await run('ls', '-la', '/');
   assert.equal(lsAll.exitCode, 0);
-  assert.match(lsAll.stdout, /\.git\//);
+  assert.doesNotMatch(lsAll.stdout, /\.git\//);
   assert.match(lsAll.stdout, /drwxr-xr-x\s+src\//);
   const lsRec = await run('ls', '-R', '/src');
   assert.equal(lsRec.exitCode, 0);

@@ -52,7 +52,12 @@ export function createStdioApprovalIO({ stdin = process.stdin, stderr = process.
   };
 
   const askPrompt = (promptText, fallback) => new Promise((resolve) => {
-    if (bufferedLines.length > 0) {
+    const interactiveTTY = Boolean(stdin?.isTTY && stderr?.isTTY);
+    if (interactiveTTY) {
+      // Discard any stale pre-buffered lines typed before the prompt appeared
+      // so accidental buffered input can never auto-approve an interactive TTY prompt.
+      bufferedLines.length = 0;
+    } else if (bufferedLines.length > 0) {
       const nextLine = bufferedLines.shift();
       try { stderr?.write?.(promptText); } catch { /* ignore */ }
       resolve(typeof nextLine === 'string' ? nextLine : fallback);

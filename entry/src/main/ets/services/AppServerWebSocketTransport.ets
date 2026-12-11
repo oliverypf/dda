@@ -296,6 +296,15 @@ export class AppServerWebSocketTransport implements CodexTransport {
   }
 
   private handleIncoming(raw: string): void {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      return;
+    }
+    const wholeMessage: RpcEnvelope | null = CodexProtocol.parse(trimmed);
+    if (wholeMessage !== null) {
+      this.dispatchEnvelope(wholeMessage);
+      return;
+    }
     const lines: Array<string> = raw.split('\n');
     for (let index = 0; index < lines.length; index += 1) {
       const line: string = lines[index].trim();
@@ -307,22 +316,26 @@ export class AppServerWebSocketTransport implements CodexTransport {
         this.emitError('收到无法解析的 App Server 消息');
         continue;
       }
-      if (message.id !== undefined && message.method === undefined) {
-        const pending: PendingRequest | undefined = this.pending.get(message.id.toString());
-        if (pending !== undefined) {
-          clearTimeout(pending.timer);
-          this.pending.delete(message.id.toString());
-          if (message.error !== undefined) {
-            pending.reject(new Error(message.error.message));
-          } else {
-            pending.resolve(message);
-          }
+      this.dispatchEnvelope(message);
+    }
+  }
+
+  private dispatchEnvelope(message: RpcEnvelope): void {
+    if (message.id !== undefined && message.method === undefined) {
+      const pending: PendingRequest | undefined = this.pending.get(message.id.toString());
+      if (pending !== undefined) {
+        clearTimeout(pending.timer);
+        this.pending.delete(message.id.toString());
+        if (message.error !== undefined) {
+          pending.reject(new Error(message.error.message));
+        } else {
+          pending.resolve(message);
         }
-        continue;
       }
-      if (message.method !== undefined) {
-        this.handleMethod(message);
-      }
+      return;
+    }
+    if (message.method !== undefined) {
+      this.handleMethod(message);
     }
   }
 
@@ -388,6 +401,10 @@ export class AppServerWebSocketTransport implements CodexTransport {
       this.handleApprovalRequest(message, params, threadId);
     } else if (method === 'item/started') {
       const item: RpcItem | undefined = params.item;
+      const itemType: string = item?.type ?? '';
+      if (itemType === 'agentMessage' || itemType === 'reasoning' || itemType === 'userMessage') {
+        return;
+      }
       const itemId: string = item?.id ?? params.itemId ?? `item-${Date.now()}`;
       this.emit({
         kind: SessionEventKind.ToolStarted,
@@ -400,6 +417,10 @@ export class AppServerWebSocketTransport implements CodexTransport {
       });
     } else if (method === 'item/completed') {
       const item: RpcItem | undefined = params.item;
+      const itemType: string = item?.type ?? '';
+      if (itemType === 'agentMessage' || itemType === 'reasoning' || itemType === 'userMessage') {
+        return;
+      }
       const itemId: string = item?.id ?? params.itemId ?? `item-${Date.now()}`;
       this.emit({
         kind: SessionEventKind.ToolCompleted,
@@ -438,9 +459,23 @@ export class AppServerWebSocketTransport implements CodexTransport {
         return;
       }
     }
+    const legacy: boolean = method === 'execCommandApproval' || method === 'applyPatchApproval';
+    let approvalCommand: string = review ? review.display : this.commandText(params.command);
+    if (method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval') {
+      const preview = this.fileChangePreview(params);
+      if (!preview) {
+        const socket = this.socket;
+        this.sendRaw(CodexProtocol.approvalResponse(message.id, false, legacy)).catch((error: Error) => {
+          if (this.socket === socket) { this.emitError(error.message); }
+        });
+        this.emitError('已自动拒绝缺少目标文件路径的文件修改审批请求。');
+        return;
+      }
+      approvalCommand = preview;
+    }
     this.approvalIds.set(requestId, {
       rpcId: message.id,
-      legacy: method === 'execCommandApproval' || method === 'applyPatchApproval',
+      legacy: legacy,
       permissionReview: review ?? undefined
     });
     this.emit({
@@ -449,9 +484,40 @@ export class AppServerWebSocketTransport implements CodexTransport {
       threadId: threadId,
       turnId: params.turnId,
       requestId: requestId,
-      command: review ? review.display : this.commandText(params.command),
+      command: approvalCommand,
       reason: params.reason ?? 'Codex 请求执行受保护操作。'
     });
+  }
+
+  private fileChangePreview(params: RpcParams): string {
+    const paths: Array<string> = [];
+    const changes = params.changes;
+    if (Array.isArray(changes)) {
+      for (let i = 0; i < changes.length; i += 1) {
+        const entry = changes[i];
+        const filePath = (entry?.path ?? entry?.filePath ?? entry?.targetPath ?? '').trim();
+        if (filePath && !paths.includes(filePath)) {
+          paths.push(filePath);
+        }
+      }
+    } else if (changes && typeof changes === 'object') {
+      const keys = Object.keys(changes);
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i].trim();
+        if (key && !paths.includes(key)) {
+          paths.push(key);
+        }
+      }
+    }
+    const grantRoot = typeof params.grantRoot === 'string' ? params.grantRoot.trim() : '';
+    if (paths.length > 0) {
+      const summary = paths.slice(0, 12).join(', ') + (paths.length > 12 ? ` 等 ${paths.length} 个文件` : '');
+      return grantRoot ? `修改文件 (${grantRoot}): ${summary}` : `修改文件: ${summary}`;
+    }
+    if (grantRoot) {
+      return `修改目录范围: ${grantRoot}`;
+    }
+    return '';
   }
 
   private commandText(command: string | Array<string> | null | undefined): string {

@@ -8,6 +8,8 @@
   "required": ["id", "title", "cwd", "turns", "state", "createdAtMs", "updatedAtMs"],
   "properties": {
     "id": { "type": "string", "minLength": 1, "maxLength": 160 },
+    "sessionId": { "type": "string", "minLength": 1, "maxLength": 240 },
+    "runIds": { "type": "array", "maxItems": 512, "items": { "type": "string", "minLength": 1, "maxLength": 240 } },
     "title": { "type": "string", "minLength": 1, "maxLength": 240 },
     "cwd": { "type": "string", "maxLength": 2000 },
     "turns": { "type": "array", "maxItems": 512, "items": { "$ref": "#/$defs/turn" } },

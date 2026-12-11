@@ -49,6 +49,18 @@ const isDirectory = async (targetPath) => {
   }
 };
 
+const SENSITIVE_ENV_KEY_RE = /(?:_API_KEY$|_SECRET|_TOKEN$)/iu;
+const sanitizeGitEnv = (extra = {}) => {
+  const sanitized = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (SENSITIVE_ENV_KEY_RE.test(key)) continue;
+    sanitized[key] = value;
+  }
+  sanitized.GIT_TERMINAL_PROMPT = '0';
+  return { ...sanitized, ...extra };
+};
+
 const runGit = (cwd, args, { env = {}, input, timeoutMs = DEFAULT_GIT_TIMEOUT_MS, signal, allowNonZero = false, rawStdout = false } = {}) => new Promise((resolvePromise, rejectPromise) => {
   if (signal?.aborted) {
     rejectPromise(codedError('SUBAGENT_ABORTED', 'Git operation aborted before start.'));
@@ -56,11 +68,7 @@ const runGit = (cwd, args, { env = {}, input, timeoutMs = DEFAULT_GIT_TIMEOUT_MS
   }
   const child = spawn('git', ['-c', 'core.quotepath=false', ...args], {
     cwd,
-    env: {
-      ...process.env,
-      GIT_TERMINAL_PROMPT: '0',
-      ...env
-    },
+    env: sanitizeGitEnv(env),
     stdio: [input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     windowsHide: true
   });
@@ -456,6 +464,18 @@ export async function integrateSubagentWorktree(worktree, {
       reason: 'EMPTY_PATCH',
       mergedFiles: [],
       diffStat: statRes.stdout,
+      worktreeRemoved: false
+    };
+  }
+
+  if (/(?:^|\n)(?:new file mode|new mode|old mode) 120000(?:\r?\n|$)/u.test(patchBuffer.toString('latin1'))) {
+    return {
+      ok: false,
+      applied: false,
+      dryRun,
+      errorCode: 'SUBAGENT_SYMLINK_FORBIDDEN',
+      message: `Patch from subagent branch ${worktree.branch} contains symlink entries (mode 120000) and was not applied.`,
+      changedFiles,
       worktreeRemoved: false
     };
   }

@@ -777,6 +777,8 @@ const captureScopedState = (): ScopedRunState => ({
   observedRuntimeEvents,
   lastSubmitReceipt,
   routeFailure,
+  pendingUncertainRecovery,
+  recoveryWorkspaceConflictThreadId,
   model
 });
 
@@ -793,6 +795,8 @@ const installScopedState = (state: ScopedRunState): void => {
   observedRuntimeEvents = state.observedRuntimeEvents;
   lastSubmitReceipt = state.lastSubmitReceipt as SubmitReceipt | undefined;
   routeFailure = state.routeFailure;
+  pendingUncertainRecovery = state.pendingUncertainRecovery;
+  recoveryWorkspaceConflictThreadId = state.recoveryWorkspaceConflictThreadId;
   model = state.model;
 };
 
@@ -3813,7 +3817,7 @@ const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
       : '';
 
   return `
-        <${tag} class="${rowClass}"${roleAttr}${keyAttr} data-status="${item.status}"${outcomeAttr} data-item-id="${escapeHtml(item.itemId)}" data-tool-name="${escapeHtml(toolName)}">
+        <${tag} class="${rowClass}"${roleAttr}${keyAttr} data-status="${escapeHtml(item.status)}"${outcomeAttr} data-item-id="${escapeHtml(item.itemId)}" data-tool-name="${escapeHtml(toolName)}">
           <div class="timeline-tool-line">
             <span class="timeline-step-indicator" aria-hidden="true">
               <i data-lucide="${stepIcon}" class="${isRunning && !awaitingApproval ? 'spin' : ''}"></i>
@@ -3908,7 +3912,7 @@ const timelineEntryHtml = (entry: TimelineRenderEntry): string => {
         ? 'x-circle'
         : 'square-terminal';
   return `
-        <article class="timeline-item timeline-tool-group" data-status="${entry.status}" data-item-id="${escapeHtml(entry.key)}" data-tool-group-count="${entry.items.length}">
+        <article class="timeline-item timeline-tool-group" data-status="${escapeHtml(entry.status)}" data-item-id="${escapeHtml(entry.key)}" data-tool-group-count="${entry.items.length}">
           <details class="timeline-tool-group-details" data-auto-open="${entry.autoOpen ? 'true' : 'false'}" ${entry.autoOpen ? 'open' : ''}>
             <summary class="timeline-tool-group-summary">
               <span class="timeline-tool-group-icon" data-icon="${groupIcon}" data-spin="${isRunning ? '1' : '0'}" aria-hidden="true">
@@ -10772,11 +10776,14 @@ document.addEventListener('keydown', (event) => {
     if (!settingsVisible && !projectPickerVisible && !projectNameDialog && !projectEditDialog && activePage === 'workbench') {
       const isOtherField = target instanceof HTMLInputElement || (target instanceof HTMLTextAreaElement && target.name !== 'prompt') || target?.isContentEditable;
       if (!isOtherField) {
+        cancelNativeClipboardFallback();
+        const myNonce = clipboardPasteNonce;
         const keydownAt = Date.now();
-        window.setTimeout(() => {
+        nativeClipboardFallbackTimer = window.setTimeout(() => {
+          nativeClipboardFallbackTimer = undefined;
           // Only fall back when WebView2 did not deliver a DOM paste event (for
           // example CF_HDROP image files copied in Windows File Explorer).
-          if (lastClipboardDomPasteAtMs < keydownAt) {
+          if (clipboardPasteNonce === myNonce && lastClipboardDomPasteAtMs < keydownAt) {
             void tryPasteNativeClipboardImages();
           }
         }, 45);
@@ -10897,7 +10904,17 @@ document.addEventListener('keydown', (event) => {
 });
 
 let lastClipboardDomPasteAtMs = 0;
+let nativeClipboardFallbackTimer: number | undefined;
+let clipboardPasteNonce = 0;
 let nativeClipboardReadInFlight = false;
+
+const cancelNativeClipboardFallback = (): void => {
+  if (nativeClipboardFallbackTimer !== undefined) {
+    window.clearTimeout(nativeClipboardFallbackTimer);
+    nativeClipboardFallbackTimer = undefined;
+  }
+  clipboardPasteNonce += 1;
+};
 
 const tryPasteNativeClipboardImages = async (): Promise<void> => {
   if (!desktopBridge.isNative() || nativeClipboardReadInFlight) return;
@@ -10956,6 +10973,8 @@ document.addEventListener('paste', (event) => {
   if (target instanceof HTMLInputElement || (target instanceof HTMLTextAreaElement && target.name !== 'prompt') || target?.isContentEditable) {
     return;
   }
+  cancelNativeClipboardFallback();
+  lastClipboardDomPasteAtMs = Date.now();
   const files = extractClipboardFiles(event.clipboardData);
   const imageFiles = files.filter((file) => Boolean(resolveImageMediaType(file.type, file.name)));
   const plainText = event.clipboardData?.getData('text/plain') ?? '';

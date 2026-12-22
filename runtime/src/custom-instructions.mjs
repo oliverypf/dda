@@ -9,12 +9,14 @@ export const normalizeCustomInstructions = (value) => {
   return text || undefined;
 };
 
+const MODEL_USAGE_WRAPPED = Symbol.for('dda.modelUsage.wrapped');
+
 // Wrap before usage tracking so cache-prefix telemetry describes the actual
 // system prompt. Each request gets one copy, including tool rounds and roles.
 export const withCustomInstructions = (provider, value) => {
   const instructions = normalizeCustomInstructions(value);
   if (!instructions) return provider;
-  return {
+  const wrapped = {
     ...provider,
     stream(request) {
       const system = [request.system,
@@ -23,4 +25,8 @@ export const withCustomInstructions = (provider, value) => {
       return provider.stream({ ...request, system });
     }
   };
+  if (provider?.[MODEL_USAGE_WRAPPED] === true) {
+    Object.defineProperty(wrapped, MODEL_USAGE_WRAPPED, { value: true, enumerable: false });
+  }
+  return wrapped;
 };

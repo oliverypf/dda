@@ -25,6 +25,7 @@ export interface ScopedRunState {
   routeFailure: (RouteFailureNotice & { threadId?: string }) | undefined;
   pendingUncertainRecovery: { runtimeRunId?: string; threadId?: string } | undefined;
   recoveryWorkspaceConflictThreadId: string | undefined;
+  recoveryEvidenceConflictThreadId: string | undefined;
   model: HarnessReadModel;
 }
 
@@ -43,6 +44,7 @@ export const emptyScopedRunState = (model: HarnessReadModel): ScopedRunState => 
   routeFailure: undefined,
   pendingUncertainRecovery: undefined,
   recoveryWorkspaceConflictThreadId: undefined,
+  recoveryEvidenceConflictThreadId: undefined,
   model
 });
 
@@ -63,6 +65,8 @@ export interface TaskSession extends ScopedRunState {
   unboundProject: boolean;
   /** Model last chosen for this task in the composer. Unset follows the global default. */
   composerModelId?: string;
+  /** Reasoning effort overrides chosen in the composer, keyed by normalized model id. */
+  composerReasoningEfforts?: Record<string, string>;
 }
 
 export interface SessionSummary {
@@ -107,6 +111,56 @@ export const sessionThreadActivity = (
   return '';
 };
 
+export const formatRelativeThreadTime = (timestampMs: number | undefined, nowMs = Date.now()): string => {
+  if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs) || timestampMs <= 0) return '';
+  const diffMs = Math.max(0, nowMs - timestampMs);
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) return '刚刚';
+  if (diffMin < 60) return `${diffMin}分钟前`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours}小时前`;
+  const date = new Date(timestampMs);
+  const now = new Date(nowMs);
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (timestampMs >= startOfToday - 86_400_000) return '昨天';
+  if (date.getFullYear() === now.getFullYear()) {
+    return `${date.getMonth() + 1}月${date.getDate()}日`;
+  }
+  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
+};
+
+const formatDiagnosisPrefix = (target: string): string =>
+  /^问题定位[：:]/u.test(target)
+    ? `问题定位：${target.replace(/^问题定位[：:]\s*/u, '')}`
+    : `问题定位：${target}`;
+
+const RAW_DIAGNOSIS_TITLE_BOILERPLATE_RE = /^(?:请使用问题定位子Agent|问题定位[：:]\s*[「“"]?请使用问题定位子Agent)/iu;
+
+export const normalizeDisplayTaskTitle = (raw: string | undefined, fallback = '未命名会话'): string => {
+  const normalized = String(raw ?? '').replace(/\r\n?/gu, '\n');
+  const lines = normalized
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const firstLine = lines[0]?.replace(/\s+/gu, ' ').trim() ?? '';
+  if (firstLine && lines.length > 1 && /(?:^请使用问题定位子Agent|请使用问题定位子Agent\s*[（(]diagnostics\.diagnose_task[）)])/iu.test(firstLine)) {
+    const targetCandidates: string[] = [];
+    for (const match of normalized.matchAll(/^\s*-\s*目标任务标题[：:]\s*(.+)$/gmu)) {
+      const cleaned = match[1]?.replace(/\s+/gu, ' ').trim();
+      if (cleaned) targetCandidates.push(cleaned);
+    }
+    const chosenTarget = targetCandidates.find((candidate) => !RAW_DIAGNOSIS_TITLE_BOILERPLATE_RE.test(candidate))
+      ?? targetCandidates[targetCandidates.length - 1];
+    if (chosenTarget) return formatDiagnosisPrefix(chosenTarget);
+  }
+  const prefixedDiagnosisMatch = /^问题定位[：:]\s*[「“"]?(.+?)[」”"]?\s*[—-]{1,2}\s*请使用问题定位子Agent/iu.exec(firstLine);
+  if (prefixedDiagnosisMatch?.[1]) {
+    const cleanedTarget = prefixedDiagnosisMatch[1].replace(/\s+/gu, ' ').trim();
+    if (cleanedTarget) return formatDiagnosisPrefix(cleanedTarget);
+  }
+  return firstLine || fallback;
+};
+
 /**
  * Meta line on a saved thread row. While a live session is actively executing
  * (or settling a terminal state before the post-run thread list refresh lands),
@@ -120,8 +174,9 @@ export const threadRowMetaText = (options: {
   executing: boolean;
   settling?: boolean;
   liveParts: string[];
+  relativeTime?: string;
 }): string => {
-  const { turnCount, recoveryMode, recoveryBlocked, executing, settling = false, liveParts } = options;
+  const { turnCount, recoveryMode, recoveryBlocked, executing, settling = false, liveParts, relativeTime } = options;
   if (executing || settling) {
     const parts: string[] = [];
     if (turnCount > 0) parts.push(`${turnCount} 次 Turn`);
@@ -141,8 +196,24 @@ export const threadRowMetaText = (options: {
         : recoveryMode === 'INVALID'
           ? '恢复进度无效'
           : '';
-  return [base, recovery, ...liveParts].filter(Boolean).join(' · ');
+  return [base, recovery, ...liveParts, relativeTime].filter(Boolean).join(' · ');
 };
+
+/**
+ * A draft that has not been launched or bound to a thread yet (it may already
+ * hold typed prompt text or attached images). Changing its project updates the
+ * draft in place rather than parking and wiping the user's input.
+ */
+export const sessionIsUnlaunchedDraft = (session: TaskSession | undefined): boolean => Boolean(
+  session
+  && !session.running
+  && !session.model.activeRun
+  && !session.lastSubmitReceipt
+  && !session.threadId
+  && !session.currentRunThreadId
+  && !session.model.activeThreadId
+  && !session.model.approvals.some((approval) => approval.state === 'REQUESTED')
+);
 
 /**
  * A draft that has never been typed into, launched or bound to a thread —
@@ -199,6 +270,7 @@ export class TaskSessionController {
     unboundProject?: boolean;
     createdAtMs?: number;
     composerModelId?: string;
+    composerReasoningEfforts?: Record<string, string>;
     model?: HarnessReadModel;
   }): TaskSession {
     const createdAtMs = options.createdAtMs ?? this.#now();
@@ -212,6 +284,7 @@ export class TaskSessionController {
       threadId: options.threadId,
       unboundProject: options.unboundProject === true,
       composerModelId: options.composerModelId?.trim() || undefined,
+      composerReasoningEfforts: options.composerReasoningEfforts ? { ...options.composerReasoningEfforts } : undefined,
       ...emptyScopedRunState(options.model ?? createInitialReadModel())
     };
     this.sessions.set(clientSessionId, session);

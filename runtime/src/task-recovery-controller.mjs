@@ -1,3 +1,5 @@
+import { WRITTEN_FILE_TOOL_NAMES, isSafeWrittenFilePath } from './task-file-harness.mjs';
+
 /**
  * Bounded recovery policy for verifier-driven task execution.
  *
@@ -504,9 +506,8 @@ const actionObservations = (actions, { includeWrittenFiles = false } = {}) => (A
       ? action.state : 'UNKNOWN',
     ...(safeIdentifier(action?.argumentsDigest, 80) ? { argumentsDigest: safeIdentifier(action.argumentsDigest, 80) } : {}),
     ...(safeIdentifier(action?.outputDigest, 80) ? { outputDigest: safeIdentifier(action.outputDigest, 80) } : {}),
-    ...(includeWrittenFiles && ['file.write', 'file.patch'].includes(action?.name) && action?.state === 'SUCCEEDED'
-      && typeof action.path === 'string' && action.path.length <= 512 && !/[:\u0000-\u001f\u007f]/.test(action.path)
-      && !/^[\\/]/.test(action.path) && !action.path.replaceAll('\\', '/').split('/').includes('..')
+    ...(includeWrittenFiles && WRITTEN_FILE_TOOL_NAMES.includes(action?.name) && action?.state === 'SUCCEEDED'
+      && isSafeWrittenFilePath(action.path)
       && /^sha256:[a-f0-9]{64}$/.test(action.contentDigest ?? '')
       ? { path: action.path, contentDigest: action.contentDigest } : {}),
     ...(safeIdentifier(action?.errorCode) ? { errorCode: safeIdentifier(action.errorCode) } : {}),

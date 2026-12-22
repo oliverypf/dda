@@ -318,7 +318,7 @@ export class DecisionEngine {
         return { ...claim.deterministicCheck, id: claim.id };
       }
       return { id: claim.id, status: 'UNKNOWN',
-        code: 'BUILD_TEST_VERIFIER_UNAVAILABLE', message: `Jev 未返回可核对的判断（${claim.statement}）`,
+        code: 'BUILD_TEST_VERIFIER_UNAVAILABLE', message: `独立核验服务未返回判断（${claim.statement}）`,
         evidence: [...new Set(claim.evidence.flatMap(receiptRefs))],
         ...(claim.remainingFields?.length ? { remainingFields: claim.remainingFields } : {}) };
     };

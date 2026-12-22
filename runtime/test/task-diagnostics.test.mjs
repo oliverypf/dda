@@ -1,0 +1,1153 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHarnessEventStore } from '../src/harness-event-store.mjs';
+import { createTrajectoryStore } from '../src/trajectory-store.mjs';
+import { createThreadStore } from '../src/thread-store.mjs';
+import {
+  saveProcessOutputLog,
+  saveRunContinuationState,
+  saveRunGoal,
+  saveRunResponse
+} from '../src/run-response-store.mjs';
+import { runHistoryCommand } from '../src/history-cli.mjs';
+import {
+  assessDiagnosticEvidence,
+  classifyFailureTaxonomy,
+  collectTaskDiagnosticBundle,
+  deriveRsiSuggestions,
+  FAILURE_TAXONOMY,
+  listDiagnosableTasks,
+  readTaskDiagnosticEventDetail,
+  readTaskDiagnosticHostLogs,
+  readTaskDiagnosticProcessLog,
+  redactDiagnosticText,
+  validateAndNormalizeDiagnosisReport
+} from '../src/task-diagnostics.mjs';
+import { createToolRegistry } from '../src/tool-registry.mjs';
+
+const createFixtureStore = async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-task-diag-'));
+  const dbPath = join(dir, 'hmcodex.db');
+  const threadPath = join(dir, 'threads.json');
+  const trajectoryPath = join(dir, 'trajectory.jsonl');
+  const logDir = join(dir, 'logs');
+  await mkdir(logDir, { recursive: true });
+
+  const eventStore = createHarnessEventStore({ storagePath: dbPath });
+  const trajectory = createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
+  const threads = createThreadStore({ storagePath: threadPath, eventStore });
+
+  const threadFailed = await threads.create({
+    title: '构建 Windows 安装包失败',
+    cwd: 'C:\\Projects\\sample-app'
+  });
+  await threads.setState(threadFailed.id, 'FAILED', { reason: 'MODEL_HTTP_429' });
+  const threadOk = await threads.create({
+    title: '总结仓库文档结构',
+    cwd: 'C:\\Projects\\other-app'
+  });
+  await threads.setState(threadOk.id, 'COMPLETED');
+
+  const run1 = 'run-diag-predecessor-001';
+  const run2 = 'run-diag-failed-002';
+  await threads.attachRun(threadFailed.id, { runId: run2, sessionId: 'sess-diag-1' });
+
+  const goalDigest1 = await saveRunGoal(dbPath, run1, '打包安装程序，API Key 是 sk-secret1234567890abcdef');
+  await trajectory.append({
+    runId: run1,
+    kind: 'TaskRunCreated',
+    payload: { threadId: threadFailed.id, promptDigest: goalDigest1 }
+  });
+  await trajectory.append({
+    runId: run1,
+    kind: 'RunStateChanged',
+    payload: { from: 'CREATED', to: 'EXECUTING' }
+  });
+
+  const goalDigest2 = await saveRunGoal(dbPath, run2, '继续排查打包报错并验证 Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig');
+  await trajectory.append({
+    runId: run2,
+    kind: 'TaskRunCreated',
+    payload: { threadId: threadFailed.id, sourceRunId: run1, promptDigest: goalDigest2 }
+  });
+  await trajectory.append({
+    runId: run2,
+    kind: 'ModelRouteResolved',
+    payload: { provider: 'openai-chat', model: 'deepseek-reasoner', protocol: 'chat-completions' }
+  });
+  await trajectory.append({
+    runId: run2,
+    kind: 'ActionFailed',
+    payload: { capability: 'shell.execute', exitCode: 1, errorCode: 'EXECUTOR_RESULT_FAILED' }
+  });
+  const procDigest = 'sha256:proc-log-digest-001';
+  await trajectory.append({
+    runId: run2,
+    kind: 'ToolInvocationCompleted',
+    payload: {
+      name: 'shell.execute',
+      ok: false,
+      status: 'FAILED',
+      command: 'npm',
+      args: ['run', 'build:installer'],
+      exitCode: 1,
+      errorCode: 'EXECUTOR_RESULT_FAILED',
+      failureSummary: 'NSIS makensis exited with code 1',
+      outputDigest: procDigest
+    }
+  });
+  await saveProcessOutputLog(dbPath, run2, procDigest, {
+    command: 'npm',
+    args: ['run', 'build:installer', '--secret-value', 'top-secret-token'],
+    cwd: 'C:\\Projects\\sample-app',
+    exitCode: 1,
+    failureSummary: 'makensis not found',
+    stderr: 'Error: makensis.exe missing\nAuthorization: Bearer supersecretbearertoken1234567890\nFatal: build aborted\n',
+    stdout: 'Building frontend bundle...\nDone in 2.1s\n'
+  });
+  await saveRunContinuationState(dbPath, run2, {
+    originalGoal: '打包安装程序',
+    model: 'deepseek-reasoner',
+    provider: 'openai-chat',
+    failureCode: 'MODEL_HTTP_429',
+    failureDetail: 'rate limited with api_key=sk-testsecretkey998877665544',
+    failurePhase: 'MODEL_STREAM',
+    failedRound: 3,
+    toolRounds: 3,
+    toolCallCount: 4,
+    taskContextFacts: [{ key: 'build', value: 'makensis missing' }]
+  });
+  const responseText = '打包阶段遇到错误，请检查 makensis 与限流状态。';
+  await saveRunResponse(dbPath, run2, responseText);
+  await trajectory.append({
+    runId: run2,
+    kind: 'TaskRunFailed',
+    payload: {
+      code: 'MODEL_HTTP_429',
+      message: 'Rate limit exceeded when calling upstream model with sk-proj-abcdefghijklmnop1234',
+      phase: 'MODEL_STREAM',
+      httpStatus: 429,
+      transportPhase: 'headers',
+      transportCause: 'TOO_MANY_REQUESTS',
+      runtimeBuildId: 'build-x86_64-pc-windows-msvc-test123'
+    }
+  });
+
+  const nowIso = new Date().toISOString();
+  await writeFile(
+    join(logDir, 'desktop-20261215.log'),
+    [
+      `[${nowIso}] [INFO] runtime query start command=dashboard`,
+      `[${nowIso}] [ERROR] task failed runId=${run2} threadId=${threadFailed.id} Authorization: Bearer leakedtokenvalue12345678901234`,
+      `[${nowIso}] [WARN] unrelated warning line`
+    ].join('\n') + '\n',
+    'utf8'
+  );
+  await writeFile(
+    join(logDir, 'runtime-20261215.log'),
+    `[${nowIso}] [ERROR] model stream aborted runId=${run2} api_key=sk-live-secretvalue1234567890\n`,
+    'utf8'
+  );
+
+  return { dir, dbPath, threadPath, trajectoryPath, logDir, threadFailed, threadOk, run1, run2, procDigest };
+};
+
+test('redactDiagnosticText removes API keys, Bearer tokens, and Authorization headers', () => {
+  const raw = 'Error calling API sk-proj-1234567890abcdefghij Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def Cookie: sessionid=xyz123456789';
+  const redacted = redactDiagnosticText(raw);
+  assert.doesNotMatch(redacted, /sk-proj-1234567890/);
+  assert.doesNotMatch(redacted, /eyJhbGciOiJIUzI1Ni/);
+  assert.doesNotMatch(redacted, /sessionid=xyz123456789/);
+});
+
+test('listDiagnosableTasks lists and filters tasks by state and search query', async () => {
+  const fx = await createFixtureStore();
+  try {
+    const all = await listDiagnosableTasks({
+      harnessPath: fx.dbPath,
+      threadPath: fx.threadPath,
+      trajectoryPath: fx.trajectoryPath
+    });
+    assert.equal(all.ok, true);
+    assert.equal(all.total, 2);
+
+    const attention = await listDiagnosableTasks({
+      harnessPath: fx.dbPath,
+      threadPath: fx.threadPath,
+      trajectoryPath: fx.trajectoryPath,
+      stateFilter: 'ATTENTION'
+    });
+    assert.equal(attention.total, 1);
+    assert.equal(attention.tasks[0].threadId, fx.threadFailed.id);
+    assert.equal(attention.tasks[0].needsAttention, true);
+    assert.equal(attention.tasks[0].workspaceLabel, 'sample-app');
+
+    const queried = await listDiagnosableTasks({
+      harnessPath: fx.dbPath,
+      threadPath: fx.threadPath,
+      trajectoryPath: fx.trajectoryPath,
+      query: '安装包'
+    });
+    assert.equal(queried.total, 1);
+    assert.equal(queried.tasks[0].threadId, fx.threadFailed.id);
+  } finally {
+    await rm(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test('collectTaskDiagnosticBundle aggregates lineage, failures, process logs, continuation, host logs, and redacts secrets', async () => {
+  const fx = await createFixtureStore();
+  try {
+    const bundle = await collectTaskDiagnosticBundle({
+      harnessPath: fx.dbPath,
+      threadPath: fx.threadPath,
+      trajectoryPath: fx.trajectoryPath,
+      logDir: fx.logDir,
+      threadId: fx.threadFailed.id
+    });
+
+    assert.equal(bundle.ok, true);
+    assert.equal(bundle.redactionApplied, true);
+    assert.equal(bundle.threadId, fx.threadFailed.id);
+    assert.equal(bundle.runCount, 2);
+    assert.equal(bundle.runs[0].runId, fx.run1);
+    assert.equal(bundle.runs[0].supersededBy, fx.run2);
+
+    const failedRun = bundle.runs[1];
+    assert.equal(failedRun.runId, fx.run2);
+    assert.equal(failedRun.taskFailed?.code, 'MODEL_HTTP_429');
+    assert.equal(failedRun.taskFailed?.httpStatus, 429);
+    assert.equal(failedRun.continuation?.failureCode, 'MODEL_HTTP_429');
+    assert.equal(failedRun.modelRoute?.model, 'deepseek-reasoner');
+    assert.equal(failedRun.processLogs?.length, 1);
+    assert.match(failedRun.processLogs[0].stderrTail, /makensis\.exe missing/);
+
+    // Host logs correlated across desktop & runtime
+    assert.equal(bundle.hostLogs.logDirAvailable, true);
+    assert.ok(bundle.hostLogs.matchedCount >= 2);
+
+    // Preliminary signals detected
+    const signalCodes = bundle.preliminarySignals.map((s) => s.code);
+    assert.ok(signalCodes.includes('MODEL_OR_TRANSPORT_FAILURE'));
+    assert.ok(signalCodes.includes('TOOL_OR_COMMAND_HARD_FAILURE'));
+    assert.ok(signalCodes.includes('HOST_LOG_ERRORS'));
+
+    // Structured RSI suggestions and <=50-char hand-typeable RSI note are derived from failure signals
+    assert.ok(Array.isArray(bundle.rsiSuggestions) && bundle.rsiSuggestions.length >= 2);
+    assert.ok(bundle.rsiSuggestions.some((item) => item.dimension === 'HARNESS_GUARD'));
+    assert.ok(bundle.rsiSuggestions.some((item) => item.dimension === 'TOOL_CONTRACT'));
+    assert.equal(typeof bundle.rsiShortNote, 'string');
+    assert.ok(bundle.rsiShortNote.length > 0 && bundle.rsiShortNote.length <= 50, `expected bundle.rsiShortNote <= 50 chars, got ${bundle.rsiShortNote.length}: ${bundle.rsiShortNote}`);
+
+    // Offline handoff report is generated, includes RSI suggestions + fixability verdict + hand-typeable summary, and is free of raw secrets
+    assert.equal(typeof bundle.offlineHandoffMarkdown, 'string');
+    assert.match(bundle.offlineHandoffMarkdown, /MODEL_HTTP_429/);
+    assert.match(bundle.offlineHandoffMarkdown, /makensis\.exe missing/);
+    assert.match(bundle.offlineHandoffMarkdown, /## 6\. RSI 改进建议（递归自我改进，离线初筛）/);
+    assert.match(bundle.offlineHandoffMarkdown, /最小验证探针/);
+    assert.match(bundle.offlineHandoffMarkdown, /## 最终结论（手打速记版）/);
+    assert.ok(
+      bundle.offlineHandoffMarkdown.indexOf('## 6. RSI 改进建议') < bundle.offlineHandoffMarkdown.indexOf('## 最终结论（手打速记版）'),
+      'expected RSI section before final hand-typeable summary'
+    );
+    assert.match(bundle.offlineHandoffMarkdown, /不可代码修复（外部\/网络\/上游模型服务问题）/);
+    assert.match(bundle.offlineHandoffMarkdown, /手打定位结论.*无需改代码/);
+    const offlineShortMatch = bundle.offlineHandoffMarkdown.match(/- \*\*手打定位结论\*\*：([^\r\n]+)/);
+    assert.ok(offlineShortMatch, 'expected offline hand-typeable summary line');
+    assert.ok(offlineShortMatch[1].length < 50, `expected offline hand-typeable summary < 50 chars, got ${offlineShortMatch[1].length}: ${offlineShortMatch[1]}`);
+    const offlineRsiShortMatch = bundle.offlineHandoffMarkdown.match(/- \*\*手打 RSI 改进\*\*：([^\r\n]+)/);
+    assert.ok(offlineRsiShortMatch, 'expected offline hand-typeable RSI improvement line');
+    assert.ok(offlineRsiShortMatch[1].length > 0 && offlineRsiShortMatch[1].length <= 50, `expected offline hand-typeable RSI line <= 50 chars, got ${offlineRsiShortMatch[1].length}: ${offlineRsiShortMatch[1]}`);
+
+    const serialized = JSON.stringify(bundle);
+    assert.doesNotMatch(serialized, /sk-secret1234567890abcdef/);
+    assert.doesNotMatch(serialized, /sk-proj-abcdefghijklmnop1234/);
+    assert.doesNotMatch(serialized, /sk-live-secretvalue1234567890/);
+    assert.doesNotMatch(serialized, /sk-testsecretkey998877665544/);
+    assert.doesNotMatch(serialized, /supersecretbearertoken1234567890/);
+    assert.doesNotMatch(serialized, /leakedtokenvalue12345678901234/);
+    assert.doesNotMatch(serialized, /top-secret-token/);
+
+    // Paginated process log reader
+    const procPage = await readTaskDiagnosticProcessLog({
+      harnessPath: fx.dbPath,
+      runId: fx.run2,
+      outputDigest: fx.procDigest,
+      stream: 'stderr'
+    });
+    assert.equal(procPage.ok, true);
+    assert.match(procPage.content, /makensis\.exe missing/);
+    assert.doesNotMatch(procPage.content, /supersecretbearertoken/);
+
+    // Host log filter tool
+    const logRes = await readTaskDiagnosticHostLogs({
+      logDir: fx.logDir,
+      runIds: [fx.run2],
+      level: 'ERROR'
+    });
+    assert.equal(logRes.ok, true);
+    assert.ok(logRes.entries.length >= 2);
+    assert.doesNotMatch(JSON.stringify(logRes), /sk-live-secretvalue/);
+
+    // history-cli diagnose --full true
+    const cliFull = await runHistoryCommand('diagnose', [
+      '--harness-event-store', fx.dbPath,
+      '--thread-store', fx.threadPath,
+      '--thread-id', fx.threadFailed.id,
+      '--full', 'true'
+    ]);
+    assert.equal(cliFull.ok, true);
+    assert.equal(cliFull.schemaVersion, 'dda.task_diagnostics.v1');
+    assert.equal(typeof cliFull.offlineHandoffMarkdown, 'string');
+  } finally {
+    await rm(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test('scanThreadDiagnosticErrors and HAS_ERRORS filter surface completed tasks with internal errors while ignoring expected misses', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-task-diag-errors-'));
+  const dbPath = join(dir, 'hmcodex.db');
+  const threadPath = join(dir, 'threads.json');
+  const trajectoryPath = join(dir, 'trajectory.jsonl');
+  try {
+    const eventStore = createHarnessEventStore({ storagePath: dbPath });
+    const trajectory = createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
+    const threads = createThreadStore({ storagePath: threadPath, eventStore });
+
+    // 1. COMPLETED thread with internal tool hard failure + subagent failure
+    const threadCompletedWithErrors = await threads.create({
+      title: '编译exe并修复依赖',
+      cwd: 'C:\\Projects\\sample-app'
+    });
+    await threads.setState(threadCompletedWithErrors.id, 'COMPLETED');
+    const runErr = 'run-completed-with-internal-err';
+    await threads.attachRun(threadCompletedWithErrors.id, { runId: runErr, sessionId: 'sess-err-1' });
+    await trajectory.append({
+      runId: runErr,
+      kind: 'TaskRunCreated',
+      payload: { threadId: threadCompletedWithErrors.id }
+    });
+    await trajectory.append({
+      runId: runErr,
+      kind: 'ActionFailed',
+      payload: { capability: 'shell.execute', exitCode: 1, errorCode: 'EXECUTOR_RESULT_FAILED' }
+    });
+    await trajectory.append({
+      runId: runErr,
+      kind: 'ToolInvocationCompleted',
+      payload: {
+        name: 'shell.execute',
+        ok: false,
+        status: 'FAILED',
+        command: 'cargo',
+        args: ['build'],
+        exitCode: 1,
+        errorCode: 'EXECUTOR_RESULT_FAILED'
+      }
+    });
+    await trajectory.append({
+      runId: runErr,
+      kind: 'SubagentCompleted',
+      payload: {
+        agentId: 'sub-1',
+        state: 'FAILED',
+        ok: false,
+        errorCode: 'SUBAGENT_TIMEOUT'
+      }
+    });
+    await trajectory.append({
+      runId: runErr,
+      kind: 'TaskRunCompleted',
+      payload: { outcomeStatus: 'SUCCEEDED' }
+    });
+
+    // 2. COMPLETED thread whose predecessor run failed via sourceRunId + verification/lease failures
+    const threadPredecessorFail = await threads.create({
+      title: '重试后完成的发布任务',
+      cwd: 'C:\\Projects\\sample-app'
+    });
+    await threads.setState(threadPredecessorFail.id, 'COMPLETED');
+    const runPred = 'run-pred-failed-001';
+    const runRetry = 'run-retry-ok-002';
+    await threads.attachRun(threadPredecessorFail.id, { runId: runRetry, sessionId: 'sess-retry-1' });
+    await trajectory.append({
+      runId: runPred,
+      kind: 'TaskRunCreated',
+      payload: {}
+    });
+    await trajectory.append({
+      runId: runPred,
+      kind: 'LeaseFailed',
+      payload: { capability: 'file.write', errorCode: 'SCOPE_VIOLATION' }
+    });
+    await trajectory.append({
+      runId: runPred,
+      kind: 'VerificationCompleted',
+      payload: { status: 'FAILED', failureCodes: ['TEST_FAILED'] }
+    });
+    await trajectory.append({
+      runId: runPred,
+      kind: 'TaskRunFailed',
+      payload: { code: 'VERIFICATION_GATE_FAILED' }
+    });
+    await trajectory.append({
+      runId: runRetry,
+      kind: 'TaskRunCreated',
+      payload: { threadId: threadPredecessorFail.id, sourceRunId: runPred }
+    });
+    await trajectory.append({
+      runId: runRetry,
+      kind: 'TaskRunCompleted',
+      payload: { outcomeStatus: 'SUCCEEDED' }
+    });
+
+    // 3. Clean COMPLETED thread with only an EXPECTED_MISS (git grep no match)
+    const threadClean = await threads.create({
+      title: '正常的只读搜索任务',
+      cwd: 'C:\\Projects\\sample-app'
+    });
+    await threads.setState(threadClean.id, 'COMPLETED');
+    const runClean = 'run-clean-expected-miss';
+    await threads.attachRun(threadClean.id, { runId: runClean, sessionId: 'sess-clean-1' });
+    await trajectory.append({
+      runId: runClean,
+      kind: 'TaskRunCreated',
+      payload: { threadId: threadClean.id }
+    });
+    await trajectory.append({
+      runId: runClean,
+      kind: 'ActionFailed',
+      payload: { capability: 'shell.execute', exitCode: 1 }
+    });
+    await trajectory.append({
+      runId: runClean,
+      kind: 'ToolInvocationCompleted',
+      payload: {
+        name: 'shell.execute',
+        ok: false,
+        status: 'FAILED',
+        command: 'git',
+        args: ['grep', 'nonexistent_symbol_xyz'],
+        exitCode: 1,
+        stderr: '',
+        outputTail: ''
+      }
+    });
+    await trajectory.append({
+      runId: runClean,
+      kind: 'TaskRunCompleted',
+      payload: { outcomeStatus: 'SUCCEEDED' }
+    });
+
+    // 4. PAUSED thread with zero internal errors
+    const threadPausedNoErr = await threads.create({
+      title: '等待确认的暂停任务',
+      cwd: 'C:\\Projects\\sample-app'
+    });
+    await threads.setState(threadPausedNoErr.id, 'PAUSED');
+
+    // history-cli diagnose --list-errors true
+    const cliErrors = await runHistoryCommand('diagnose', [
+      '--harness-event-store', dbPath,
+      '--thread-store', threadPath,
+      '--list-errors', 'true'
+    ]);
+    assert.equal(cliErrors.ok, true);
+    assert.equal(cliErrors.threads[threadCompletedWithErrors.id]?.hasErrors, true);
+    assert.equal(cliErrors.threads[threadCompletedWithErrors.id]?.hardFailureCount, 1);
+    assert.equal(cliErrors.threads[threadCompletedWithErrors.id]?.subagentFailureCount, 1);
+    assert.equal(cliErrors.threads[threadCompletedWithErrors.id]?.errorCount, 2);
+    assert.deepEqual(
+      new Set(cliErrors.threads[threadCompletedWithErrors.id]?.errorCodes ?? []),
+      new Set(['EXECUTOR_RESULT_FAILED', 'SUBAGENT_TIMEOUT'])
+    );
+
+    assert.equal(cliErrors.threads[threadPredecessorFail.id]?.hasErrors, true);
+    assert.equal(cliErrors.threads[threadPredecessorFail.id]?.failedRunCount, 1);
+    assert.equal(cliErrors.threads[threadPredecessorFail.id]?.leaseFailureCount, 1);
+    assert.equal(cliErrors.threads[threadPredecessorFail.id]?.verificationFailureCount, 1);
+    assert.equal(cliErrors.threads[threadPredecessorFail.id]?.errorCount, 3);
+    assert.deepEqual(
+      new Set(cliErrors.threads[threadPredecessorFail.id]?.errorCodes ?? []),
+      new Set(['SCOPE_VIOLATION', 'TEST_FAILED', 'VERIFICATION_GATE_FAILED'])
+    );
+
+    assert.equal(cliErrors.threads[threadClean.id], undefined);
+    assert.equal(cliErrors.threads[threadPausedNoErr.id], undefined);
+
+    // listDiagnosableTasks stateFilter=HAS_ERRORS
+    const hasErrorsList = await listDiagnosableTasks({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      stateFilter: 'HAS_ERRORS'
+    });
+    assert.equal(hasErrorsList.ok, true);
+    assert.deepEqual(
+      new Set(hasErrorsList.tasks.map((t) => t.threadId)),
+      new Set([threadCompletedWithErrors.id, threadPredecessorFail.id])
+    );
+
+    // listDiagnosableTasks query matches non-latest errorCodes as well
+    const byNonLatestCode = await listDiagnosableTasks({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      query: 'SCOPE_VIOLATION'
+    });
+    assert.deepEqual(
+      byNonLatestCode.tasks.map((t) => t.threadId),
+      [threadPredecessorFail.id]
+    );
+    assert.ok(byNonLatestCode.tasks[0].errorCodes?.includes('SCOPE_VIOLATION'));
+
+    // listDiagnosableTasks stateFilter=ATTENTION includes both internal-error completed tasks AND paused thread
+    const attentionList = await listDiagnosableTasks({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      stateFilter: 'ATTENTION'
+    });
+    assert.deepEqual(
+      new Set(attentionList.tasks.map((t) => t.threadId)),
+      new Set([threadCompletedWithErrors.id, threadPredecessorFail.id, threadPausedNoErr.id])
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('deriveRsiSuggestions covers clean path-anomaly fallback and multi-dimension failure signals', () => {
+  const cleanSuggestions = deriveRsiSuggestions({
+    runs: [{ runId: 'run-clean-long', eventCount: 55, modelUsage: { calls: 10 } }],
+    preliminarySignals: []
+  });
+  assert.ok(cleanSuggestions.length >= 2);
+  assert.ok(cleanSuggestions.some((item) => item.dimension === 'OFFLOOP_CANDIDATE' && /path-anomaly/.test(item.title)));
+  assert.ok(cleanSuggestions.some((item) => item.dimension === 'MEMORY_SKILL'));
+
+  const scopeAndVerify = deriveRsiSuggestions({
+    runs: [{ runId: 'run-sv', taskFailed: { code: 'VERIFICATION_GATE_FAILED', failureCodes: ['TEST_FAILED'] } }],
+    preliminarySignals: [
+      { code: 'SCOPE_VIOLATION', severity: 'HIGH', summary: '越界' },
+      { code: 'VERIFICATION_FAILED', severity: 'HIGH', summary: '验收失败' }
+    ]
+  });
+  assert.ok(scopeAndVerify.some((item) => item.dimension === 'HARNESS_GUARD'));
+  assert.ok(scopeAndVerify.some((item) => item.dimension === 'VERIFIER_EVAL'));
+  assert.ok(scopeAndVerify.every((item) => item.title && item.suggestion && item.verificationProbe && item.shortNote && item.shortNote.length <= 50));
+  assert.ok(cleanSuggestions.every((item) => item.shortNote && item.shortNote.length <= 50));
+});
+
+test('non-throwing web.fetch failures persist structured error details, classify as WEB_NETWORK_FAILURE without shell RSI noise, support event drill-down, and render continuous 1..6 offline sections', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-task-diag-web-'));
+  const dbPath = join(dir, 'hmcodex.db');
+  const threadPath = join(dir, 'threads.json');
+  const trajectoryPath = join(dir, 'trajectory.jsonl');
+  const logDir = join(dir, 'logs');
+  await mkdir(logDir, { recursive: true });
+  try {
+    const eventStore = createHarnessEventStore({ storagePath: dbPath });
+    const trajectory = createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
+    const threads = createThreadStore({ storagePath: threadPath, eventStore });
+
+    const thread = await threads.create({
+      title: 'workbuddy包月每月能调gpt-6.3-astra多少额度',
+      cwd: 'C:\\Projects\\hmCodex-local'
+    });
+    await threads.setState(thread.id, 'COMPLETED');
+    const runId = 'run-web-fetch-4x';
+    await threads.attachRun(thread.id, { runId, sessionId: 'sess-web-1' });
+    await trajectory.append({ runId, kind: 'TaskRunCreated', payload: { threadId: thread.id } });
+
+    const registry = createToolRegistry({
+      allowSideEffects: false,
+      onInvocation: (summary) => trajectory.append({
+        runId,
+        kind: 'ToolInvocationCompleted',
+        payload: summary,
+        sensitivity: 'SECURITY_AUDIT'
+      })
+    });
+    registry.register({
+      name: 'web.search',
+      description: 'mock web search',
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'], additionalProperties: false },
+      readOnly: true,
+      handler: async () => ({ ok: true, status: 200, engine: 'exa', results: [] })
+    });
+    registry.register({
+      name: 'web.fetch',
+      description: 'mock web fetch',
+      inputSchema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'], additionalProperties: false },
+      readOnly: true,
+      handler: async ({ url }) => ({
+        ok: false,
+        status: 403,
+        url,
+        errorCode: 'WEB_SOURCE_UNAVAILABLE',
+        message: 'The source returned HTTP 403. Switch to another source.',
+        nextAction: 'TRY_ANOTHER_WEB_SOURCE'
+      })
+    });
+
+    for (let i = 1; i <= 4; i += 1) {
+      await registry.invoke('web.search', { query: `workbuddy quota ${i}` });
+      await registry.invoke('web.fetch', { url: `https://example.com/pricing/${i}?token=secret_query_token_999` });
+    }
+    await registry.invoke('web.search', { query: 'workbuddy quota final' });
+    await trajectory.append({ runId, kind: 'TaskRunCompleted', payload: { outcomeStatus: 'SUCCEEDED' } });
+
+    const bundle = await collectTaskDiagnosticBundle({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      logDir,
+      threadId: thread.id
+    });
+
+    assert.equal(bundle.ok, true);
+    assert.equal(bundle.failureEvents?.length, 4);
+    for (const evt of bundle.failureEvents) {
+      assert.equal(evt.tool, 'web.fetch');
+      assert.equal(evt.taxonomy, FAILURE_TAXONOMY.WEB_NETWORK_FAILURE);
+      assert.equal(evt.errorCode, 'WEB_SOURCE_UNAVAILABLE');
+      assert.equal(evt.httpStatus, 403);
+      assert.match(evt.errorMessage, /HTTP 403/);
+      assert.match(evt.sanitizedArgs?.url ?? '', /\[REDACTED\]/);
+      assert.doesNotMatch(evt.sanitizedArgs?.url ?? '', /secret_query_token_999/);
+      assert.equal(evt.neighborSummary?.prev, 'ToolInvocationCompleted:web.search:OK');
+      assert.equal(evt.neighborSummary?.next, 'ToolInvocationCompleted:web.search:OK');
+    }
+
+    assert.equal(bundle.evidenceAssessment?.level, 'CONFIRMED');
+    assert.equal(bundle.evidenceAssessment?.canAssertCodeFixable, true);
+    assert.equal(bundle.failureStats?.byTaxonomy?.[FAILURE_TAXONOMY.WEB_NETWORK_FAILURE], 4);
+    assert.ok(bundle.toolSourceIndex?.['web.fetch']?.includes('runtime/src/web-lookup.mjs'));
+
+    const signalCodes = bundle.preliminarySignals.map((s) => s.code);
+    assert.ok(signalCodes.includes(FAILURE_TAXONOMY.WEB_NETWORK_FAILURE));
+    assert.equal(signalCodes.includes(FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE), false);
+
+    // RSI routing must NOT emit shell command pre-probe suggestions when zero shell commands failed
+    assert.equal(bundle.rsiSuggestions.some((s) => s.id === 'rsi-command-budget-memory'), false);
+    assert.ok(bundle.rsiSuggestions.some((s) => s.id === 'rsi-web-lookup-resilience'));
+
+    // Continuous 1..6 headings even when hostLogs is empty
+    const report = bundle.offlineHandoffMarkdown;
+    for (const num of [1, 2, 3, 4, 5, 6]) {
+      assert.match(report, new RegExp(`^## ${num}\\. `, 'm'), `expected section ## ${num}.`);
+    }
+    assert.match(report, /脱敏最小复现样本/);
+    assert.doesNotMatch(report, /secret_query_token_999/);
+
+    // Event drill-down returns exact event + prev/next neighbors redacted
+    const targetEvt = bundle.failureEvents[0];
+    const detail = await readTaskDiagnosticEventDetail({
+      harnessPath: dbPath,
+      runId,
+      sequence: targetEvt.sequence
+    });
+    assert.equal(detail.ok, true);
+    assert.equal(detail.event.sequence, targetEvt.sequence);
+    assert.equal(detail.event.payload.errorCode, 'WEB_SOURCE_UNAVAILABLE');
+    assert.equal(detail.event.payload.httpStatus, 403);
+    assert.doesNotMatch(JSON.stringify(detail), /secret_query_token_999/);
+    assert.equal(detail.prevEvent?.payload?.name, 'web.search');
+    assert.equal(detail.nextEvent?.payload?.name, 'web.search');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('evidence gate blocks premature code-fixable verdicts when failure events lack error details and validator normalizes report hygiene', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-task-diag-gate-'));
+  const dbPath = join(dir, 'hmcodex.db');
+  const threadPath = join(dir, 'threads.json');
+  const trajectoryPath = join(dir, 'trajectory.jsonl');
+  const logDir = join(dir, 'logs');
+  await mkdir(logDir, { recursive: true });
+  try {
+    const eventStore = createHarnessEventStore({ storagePath: dbPath });
+    const trajectory = createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
+    const threads = createThreadStore({ storagePath: threadPath, eventStore });
+
+    const thread = await threads.create({ title: '缺失报错原文的任务', cwd: 'C:\\Projects\\demo' });
+    await threads.setState(thread.id, 'COMPLETED');
+    const runId = 'run-insufficient-evidence';
+    await threads.attachRun(thread.id, { runId, sessionId: 'sess-insuff-1' });
+    await trajectory.append({ runId, kind: 'TaskRunCreated', payload: { threadId: thread.id } });
+    await trajectory.append({ runId, kind: 'ActionFailed', payload: { capability: 'web.fetch' } });
+    await trajectory.append({ runId, kind: 'TaskRunCompleted', payload: { outcomeStatus: 'SUCCEEDED' } });
+
+    const bundle = await collectTaskDiagnosticBundle({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      logDir,
+      threadId: thread.id
+    });
+
+    assert.equal(bundle.evidenceAssessment?.level, 'INSUFFICIENT');
+    assert.equal(bundle.evidenceAssessment?.canAssertCodeFixable, false);
+    assert.ok((bundle.evidenceAssessment?.recommendedDrillDownCalls?.length ?? 0) >= 1);
+    assert.match(bundle.offlineHandoffMarkdown, /证据不足（待补采/);
+
+    // Test validator against a draft that violates the Evidence Gate, skips section 5, makes unverified consecutive claim, and leaks footnotes
+    const badDraft = [
+      '# DDA 任务问题根因定位报告',
+      '',
+      '## 1. 概况',
+      '连续 4 次硬失败。',
+      '',
+      '## 4. 修复建议',
+      '- **可修复性判定**：可代码修复（DDA 缺陷）',
+      '',
+      '## 6. RSI 改进建议',
+      '（本次诊断的子Agent初筛另给出“命令前置探测经验”一条 MEDIUM，归入处理。）',
+      '',
+      '## 最终结论（手打速记版）',
+      '- **问题性质**：可代码修复',
+      '- **手打定位结论**：web.fetch 失败',
+      '- **手打 RSI 改进**：加熔断',
+      '（字数核对：定位结论 33 个字符）'
+    ].join('\n');
+
+    const validated = validateAndNormalizeDiagnosisReport(badDraft, bundle);
+    assert.equal(validated.gateApplied, true);
+    assert.ok(validated.warnings.includes('EVIDENCE_GATE_DOWNGRADED_FIXABLE_VERDICT'));
+    assert.ok(validated.warnings.includes('SECTION_NUMBER_GAP:2,3,5'));
+    assert.ok(validated.warnings.includes('STRIPPED_INTERNAL_META_FOOTNOTE'));
+    assert.ok(validated.warnings.includes('UNVERIFIED_CONSECUTIVE_CLAIM'));
+    assert.match(validated.markdown, /证据门禁提示/);
+    assert.match(validated.markdown, /累计 4 次硬失败/);
+    assert.match(validated.markdown, /- \*\*问题性质\*\*：证据不足/);
+    assert.doesNotMatch(validated.markdown, /字数核对/);
+    assert.doesNotMatch(validated.markdown, /本次诊断的子Agent初筛另给出/);
+
+    // Verify taxonomy classification for policy denial
+    const policyTax = classifyFailureTaxonomy({ tool: 'web.fetch', decisionReason: 'NETWORK_URL_NOT_REVIEWED' });
+    assert.equal(policyTax.taxonomy, FAILURE_TAXONOMY.POLICY_OR_APPROVAL_DENIED);
+    assert.equal(policyTax.isPolicyBlock, true);
+    assert.equal(assessDiagnosticEvidence({ runs: [], failureEvents: [], preliminarySignals: [] }).level, 'NONE');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('ActionFailed(network.request) pairs with web.fetch without double counting and surfaces multi-host, repeated-target, and observability-gap signals', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-task-diag-web-pair-'));
+  const dbPath = join(dir, 'hmcodex.db');
+  const threadPath = join(dir, 'threads.json');
+  const trajectoryPath = join(dir, 'trajectory.jsonl');
+  const logDir = join(dir, 'logs');
+  await mkdir(logDir, { recursive: true });
+  try {
+    const eventStore = createHarnessEventStore({ storagePath: dbPath });
+    const trajectory = createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
+    const threads = createThreadStore({ storagePath: threadPath, eventStore });
+
+    const thread = await threads.create({
+      title: '多站点联网超时排查任务',
+      cwd: 'C:\\Projects\\hmCodex-local'
+    });
+    await threads.setState(thread.id, 'COMPLETED');
+    const runId = 'run-web-pair-multi-host';
+    await threads.attachRun(thread.id, { runId, sessionId: 'sess-web-pair' });
+    await trajectory.append({ runId, kind: 'TaskRunCreated', payload: { threadId: thread.id } });
+
+    // Failure 1 & 2: repeated URL on codingplan.fyi with legacy ActionFailed(network.request) + ToolInvocationCompleted(web.fetch)
+    for (let i = 0; i < 2; i += 1) {
+      await trajectory.append({
+        runId,
+        kind: 'ActionFailed',
+        payload: { capability: 'network.request', host: 'codingplan.fyi', errorCode: 'EXECUTION_TIMED_OUT', timedOut: true }
+      });
+      await trajectory.append({
+        runId,
+        kind: 'ToolInvocationCompleted',
+        payload: {
+          name: 'web.fetch',
+          ok: false,
+          url: 'https://codingplan.fyi/pricing',
+          errorCode: 'WEB_REQUEST_TIMEOUT',
+          timedOut: true,
+          timeoutMs: 12000,
+          message: '网页读取超时（12000ms），未取得完整响应。'
+        }
+      });
+    }
+
+    // Failure 3: second distinct host with explicit toolName + generic errorCode lacking underlying cause/timeout
+    await trajectory.append({
+      runId,
+      kind: 'ActionFailed',
+      payload: { capability: 'network.request', toolName: 'web.fetch', host: 'docs.other-site.example', errorCode: 'EXECUTOR_RESULT_FAILED' }
+    });
+    await trajectory.append({
+      runId,
+      kind: 'ToolInvocationCompleted',
+      payload: {
+        name: 'web.fetch',
+        ok: false,
+        url: 'https://docs.other-site.example/limits',
+        errorCode: 'EXECUTOR_RESULT_FAILED',
+        message: 'request failed'
+      }
+    });
+
+    await trajectory.append({ runId, kind: 'TaskRunCompleted', payload: { outcomeStatus: 'SUCCEEDED' } });
+
+    const bundle = await collectTaskDiagnosticBundle({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      logDir,
+      threadId: thread.id
+    });
+
+    // Must be 3 paired failures, NOT 6 double-counted failures!
+    assert.equal(bundle.totalHardFailures, 3);
+    assert.equal(bundle.failureStats?.hardFailureCount, 3);
+    assert.equal(bundle.failureStats?.actionFailedCount, 3);
+    assert.equal(bundle.failureStats?.unmatchedToolFailureCount, 0);
+    assert.equal(bundle.failureEvents?.length, 3);
+    assert.equal(bundle.failureEvents[0].tool, 'web.fetch');
+    assert.equal(bundle.failureEvents[0].timeoutMs, 12000);
+
+    // Source index includes restricted-network-adapter & task-workspace-wiring
+    assert.ok(bundle.toolSourceIndex?.['web.fetch']?.includes('runtime/src/restricted-network-adapter.mjs'));
+    assert.ok(bundle.toolSourceIndex?.['web.fetch']?.includes('runtime/src/host/task-workspace-wiring.mjs'));
+
+    // Web diagnostics highlight multi-host, repeated target, and observability gap
+    const webDiag = bundle.evidenceAssessment?.webNetworkDiagnostics;
+    assert.equal(webDiag?.totalWebFailures, 3);
+    assert.equal(webDiag?.distinctHostCount, 2);
+    assert.equal(webDiag?.timedOutCount, 2);
+    assert.equal(webDiag?.missingUnderlyingCauseCount, 1);
+    assert.equal(webDiag?.multiHostFailureSuspected, true);
+    assert.equal(webDiag?.observabilityGapSuspected, true);
+    assert.equal(webDiag?.repeatedTargets?.[0]?.target, 'https://codingplan.fyi/pricing');
+    assert.equal(webDiag?.repeatedTargets?.[0]?.count, 2);
+
+    const signalCodes = bundle.preliminarySignals.map((s) => s.code);
+    assert.ok(signalCodes.includes('WEB_MULTI_HOST_FAILURE_PATTERN'));
+    assert.ok(signalCodes.includes('WEB_FAILURE_OBSERVABILITY_GAP'));
+    assert.ok(signalCodes.includes('WEB_REPEATED_TARGET_RETRY'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('web.search internal degraded fallback is excluded from hardFailureCount and historical digest-only rows skip pointless drilldown', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-task-diag-degraded-'));
+  const dbPath = join(dir, 'hmcodex.db');
+  const threadPath = join(dir, 'threads.json');
+  const trajectoryPath = join(dir, 'trajectory.jsonl');
+  const logDir = join(dir, 'logs');
+  await mkdir(logDir, { recursive: true });
+  try {
+    const eventStore = createHarnessEventStore({ storagePath: dbPath });
+    const trajectory = createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
+    const threads = createThreadStore({ storagePath: threadPath, eventStore });
+
+    const thread = await threads.create({
+      title: '联网主引擎超时自动降级与历史摘要事件测试',
+      cwd: 'C:\\Projects\\hmCodex-local'
+    });
+    await threads.setState(thread.id, 'COMPLETED');
+    const runId = 'run-web-degraded-digest';
+    await threads.attachRun(thread.id, { runId, sessionId: 'sess-web-degraded' });
+    await trajectory.append({ runId, kind: 'TaskRunCreated', payload: { threadId: thread.id } });
+
+    // Orphan ActionFailed(network.request, timedOut: true) immediately recovered by web.search OK
+    await trajectory.append({
+      runId,
+      kind: 'ActionFailed',
+      payload: { capability: 'network.request', ok: false, timedOut: true, outcomeDigest: 'sha256:aaa' }
+    });
+    await trajectory.append({
+      runId,
+      kind: 'ToolInvocationCompleted',
+      payload: { name: 'web.search', ok: true, query: 'workbuddy quota', durationMs: 3200 }
+    });
+
+    // Historical digest-only web.fetch failure (no errorCode/httpStatus/message in SQLite row)
+    await trajectory.append({
+      runId,
+      kind: 'ActionFailed',
+      payload: { capability: 'network.request', ok: false, outcomeDigest: 'sha256:bbb' }
+    });
+    await trajectory.append({
+      runId,
+      kind: 'ToolInvocationCompleted',
+      payload: {
+        name: 'web.fetch',
+        ok: false,
+        inputDigest: 'sha256:in1',
+        outputDigest: 'sha256:out1',
+        url: 'https://codingplan.fyi/models/gpt-6.3-astra/',
+        durationMs: 7751
+      }
+    });
+    await trajectory.append({ runId, kind: 'TaskRunCompleted', payload: { outcomeStatus: 'SUCCEEDED' } });
+
+    const bundle = await collectTaskDiagnosticBundle({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      logDir,
+      threadId: thread.id
+    });
+
+    // Only the real web.fetch failure counts as hardFailure; web.search primary-engine timeout is degradedFallback
+    assert.equal(bundle.totalHardFailures, 1);
+    assert.equal(bundle.failureStats?.hardFailureCount, 1);
+    assert.equal(bundle.failureStats?.degradedFallbackCount, 1);
+    assert.equal(bundle.failureEvents?.length, 1);
+    assert.equal(bundle.failureEvents[0].tool, 'web.fetch');
+    assert.equal(bundle.failureEvents[0].digestOnlyUnrecoverable, true);
+    assert.equal(bundle.evidenceAssessment?.historicalDigestOnlyCount, 1);
+    assert.equal(bundle.evidenceAssessment?.recommendedDrillDownCalls, undefined);
+    assert.match(bundle.evidenceAssessment?.historicalSchemaNote ?? '', /tool-registry\.mjs/);
+    assert.ok(bundle.toolSourceIndex?.['web.fetch']?.includes('runtime/src/tool-registry.mjs'));
+    assert.ok(typeof bundle.toolSourceHints?.['runtime/src/tool-registry.mjs'] === 'string');
+
+    // listDiagnosableTasks (via scanThreadDiagnosticErrors) agrees on hardFailureCount = 1
+    const listed = await listDiagnosableTasks({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath
+    });
+    assert.equal(listed.tasks[0].hardFailureCount, 1);
+
+    // Validator strips misleading retroactive drill-down advice for unrecoverable digest-only rows
+    const validated = validateAndNormalizeDiagnosisReport(
+      '# 报告\n\n## 最终结论（手打速记版）\n- **问题性质**：证据不足\n\n**待补采证据（唯一不确定项）**：建议补采 seq 5 原文。',
+      bundle
+    );
+    assert.ok(validated.warnings.includes('STRIPPED_UNRECOVERABLE_DRILLDOWN_SUGGESTION'));
+    assert.doesNotMatch(validated.markdown, /建议补采 seq 5/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('multi-hop WINDOWS_FULL_LOCAL degraded fallback (+20/+40 seq gap) is excluded from hardFailureCount and legacy SHA-256 web.fetch digests recover exact status/errorCode', async () => {
+  const { createHash } = await import('node:crypto');
+  const canonicalJson = (v) => Array.isArray(v) ? `[${v.map(canonicalJson).join(',')}]`
+    : v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`
+      : JSON.stringify(v) ?? 'null';
+  const sha = (obj) => `sha256:${createHash('sha256').update(canonicalJson(obj)).digest('hex')}`;
+
+  const dir = await mkdtemp(join(tmpdir(), 'dda-task-diag-20seq-'));
+  const dbPath = join(dir, 'hmcodex.db');
+  const threadPath = join(dir, 'threads.json');
+  const trajectoryPath = join(dir, 'trajectory.jsonl');
+  const logDir = join(dir, 'logs');
+  await mkdir(logDir, { recursive: true });
+  try {
+    const eventStore = createHarnessEventStore({ storagePath: dbPath });
+    const trajectory = createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
+    const threads = createThreadStore({ storagePath: threadPath, eventStore });
+
+    const thread = await threads.create({
+      title: 'WINDOWS_FULL_LOCAL 20序号降级配对与历史摘要还原回归',
+      cwd: 'C:\\Projects\\hmCodex-local'
+    });
+    await threads.setState(thread.id, 'COMPLETED');
+    const runId = 'run-win-full-local-fallback-20';
+    await threads.attachRun(thread.id, { runId, sessionId: 'sess-win-20' });
+    await trajectory.append({ runId, kind: 'TaskRunCreated', payload: { threadId: thread.id } });
+
+    // 1. 1-hop web.search fallback separated by 20 events (like WINDOWS_FULL_LOCAL Intent/Approval/Lease)
+    await trajectory.append({
+      runId,
+      kind: 'ActionFailed',
+      payload: { capability: 'network.request', ok: false, timedOut: true, outcomeDigest: 'sha256:c213c74126c65e2a072933b446d4284df7c61c0432a23684dac0c527c9c28b76' }
+    });
+    for (let i = 0; i < 19; i += 1) {
+      await trajectory.append({ runId, kind: 'ExecutionStateChanged', payload: { state: 'ACTIVE', step: i } });
+    }
+    await trajectory.append({
+      runId,
+      kind: 'ToolInvocationCompleted',
+      payload: { name: 'web.search', ok: true, query: 'workbuddy quota', durationMs: 19169 }
+    });
+
+    // 2. 2-hop web.search fallback (Exa fails -> +18 events -> Bing fails -> +18 events -> DuckDuckGo succeeds)
+    await trajectory.append({
+      runId,
+      kind: 'ActionFailed',
+      payload: { capability: 'network.request', ok: false, timedOut: true, outcomeDigest: 'sha256:c213c74126c65e2a072933b446d4284df7c61c0432a23684dac0c527c9c28b76' }
+    });
+    for (let i = 0; i < 18; i += 1) {
+      await trajectory.append({ runId, kind: 'ExecutionStateChanged', payload: { state: 'ACTIVE', hop: 1, step: i } });
+    }
+    await trajectory.append({
+      runId,
+      kind: 'ActionFailed',
+      payload: { capability: 'network.request', ok: false, timedOut: true, outcomeDigest: 'sha256:c213c74126c65e2a072933b446d4284df7c61c0432a23684dac0c527c9c28b76' }
+    });
+    for (let i = 0; i < 18; i += 1) {
+      await trajectory.append({ runId, kind: 'ExecutionStateChanged', payload: { state: 'ACTIVE', hop: 2, step: i } });
+    }
+    await trajectory.append({
+      runId,
+      kind: 'ToolInvocationCompleted',
+      payload: { name: 'web.search', ok: true, query: 'workbuddy international', durationMs: 26400 }
+    });
+
+    // 3. Three legacy digest-only web.fetch failures (timeout, HTTP 404, HTTP 403 challenge)
+    const legacyTimeout = {
+      ok: false, status: null, url: 'https://raw.githubusercontent.com/wmpeng/codingplan/main/README.md',
+      errorCode: 'WEB_REQUEST_TIMEOUT', message: '网页读取超时，未取得完整响应。', nextAction: 'TRY_ANOTHER_WEB_SOURCE', timedOut: true
+    };
+    const legacy404 = {
+      ok: false, status: 404, url: 'https://codingplan.fyi/models/gpt-6.3-astra/',
+      errorCode: 'WEB_SOURCE_UNAVAILABLE', message: 'The source returned HTTP 404. Switch to another source.', nextAction: 'TRY_ANOTHER_WEB_SOURCE'
+    };
+    const legacy403 = {
+      ok: false, status: 403, url: 'https://linux.do/t/topic/3375947',
+      errorCode: 'WEB_SOURCE_CHALLENGE', message: 'The source returned a verification page. Switch to another source.', nextAction: 'TRY_ANOTHER_WEB_SOURCE'
+    };
+
+    for (const [item, timedOut, durationMs] of [[legacyTimeout, true, 12777], [legacy404, false, 7751], [legacy403, false, 3247]]) {
+      await trajectory.append({
+        runId,
+        kind: 'ActionFailed',
+        payload: { capability: 'network.request', ok: false, ...(timedOut ? { timedOut: true } : {}), outcomeDigest: 'sha256:0000000000000000000000000000000000000000000000000000000000000000' }
+      });
+      await trajectory.append({
+        runId,
+        kind: 'ToolInvocationCompleted',
+        payload: {
+          name: 'web.fetch',
+          ok: false,
+          url: item.url,
+          outputDigest: sha(item),
+          ...(timedOut ? { timedOut: true } : {}),
+          durationMs
+        }
+      });
+    }
+    await trajectory.append({ runId, kind: 'TaskRunCompleted', payload: { outcomeStatus: 'SUCCEEDED' } });
+
+    const bundle = await collectTaskDiagnosticBundle({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      logDir,
+      threadId: thread.id
+    });
+
+    assert.equal(bundle.failureStats?.actionFailedCount, 6);
+    assert.equal(bundle.failureStats?.degradedFallbackCount, 3);
+    assert.equal(bundle.failureStats?.hardFailureCount, 3);
+    assert.equal(bundle.evidenceAssessment?.level, 'CONFIRMED');
+    assert.equal(bundle.evidenceAssessment?.webNetworkDiagnostics?.missingUnderlyingCauseCount, 0);
+    assert.equal(bundle.evidenceAssessment?.webNetworkDiagnostics?.timedOutCount, 1);
+
+    const byUrl = new Map(bundle.failureEvents.map((e) => [e.sanitizedArgs?.url, e]));
+    assert.equal(byUrl.get(legacyTimeout.url)?.errorCode, 'WEB_REQUEST_TIMEOUT');
+    assert.equal(byUrl.get(legacy404.url)?.errorCode, 'WEB_SOURCE_UNAVAILABLE');
+    assert.equal(byUrl.get(legacy404.url)?.httpStatus, 404);
+    assert.equal(byUrl.get(legacy403.url)?.errorCode, 'WEB_SOURCE_CHALLENGE');
+    assert.equal(byUrl.get(legacy403.url)?.httpStatus, 403);
+
+    const listed = await listDiagnosableTasks({ harnessPath: dbPath, threadPath, trajectoryPath });
+    assert.equal(listed.tasks[0].hardFailureCount, 3);
+
+    // Validator flags contradiction when body verifies current source has error fields/circuit breaker but final block claims otherwise
+    const contradicted = validateAndNormalizeDiagnosisReport(
+      [
+        '# DDA 任务问题根因定位报告',
+        '## 3. 根因定位结论',
+        '当前源码均已具备字段透出与同 URL 熔断。',
+        '## 最终结论（手打速记版）',
+        '- **手打定位结论**：web.fetch 12s 超时且缺 errorCode，多站失败无熔断降级'
+      ].join('\n'),
+      bundle
+    );
+    assert.ok(contradicted.warnings.includes('FINAL_SUMMARY_CONTRADICTS_SOURCE_VERIFICATION'));
+    // Multi-host distinct single failures route to multihost timeout probe rather than repeated-URL circuit breaker
+    assert.ok(bundle.rsiSuggestions.some((s) => s.id === 'rsi-web-multihost-timeout-probe'));
+    assert.equal(bundle.rsiSuggestions.some((s) => s.id === 'rsi-web-lookup-resilience'), false);
+    assert.ok(bundle.failureEvents.every((evt) => evt.noExtraDetailInStore === true));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('collectTaskDiagnosticBundle pre-slices governed workspace toolSourceSnippets and detects post-run source drift', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-task-diag-drift-'));
+  const dbPath = join(dir, 'hmcodex.db');
+  const threadPath = join(dir, 'threads.json');
+  const trajectoryPath = join(dir, 'trajectory.jsonl');
+  const logDir = join(dir, 'logs');
+  const workspaceDir = join(dir, 'repo');
+  await mkdir(logDir, { recursive: true });
+  await mkdir(join(workspaceDir, 'runtime', 'src'), { recursive: true });
+  try {
+    await writeFile(
+      join(workspaceDir, 'runtime', 'src', 'tool-registry.mjs'),
+      [
+        '// synthetic runtime tool-registry',
+        'export const findFirstInvalidJsonIssue = (value) => value === undefined ? { path: "$" } : null;',
+        'const failAfterEffect = (code, msg) => ({ code, msg });'
+      ].join('\n'),
+      'utf8'
+    );
+
+    const eventStore = createHarnessEventStore({ storagePath: dbPath });
+    const trajectory = createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
+    const threads = createThreadStore({ storagePath: threadPath, eventStore });
+
+    const thread = await threads.create({
+      title: '旧版诊断工具输出非JSON测试',
+      cwd: workspaceDir
+    });
+    await threads.setState(thread.id, 'FAILED');
+    const runId = 'run-diag-drift-001';
+    await threads.attachRun(thread.id, { runId, sessionId: 'sess-drift-1' });
+    // Timestamp clearly in the past so the newly written workspace file has mtime > lastEventAtMs
+    const oldTs = Date.now() - 120_000;
+    await trajectory.append({ runId, kind: 'TaskRunCreated', emittedAtMs: oldTs, appVersion: '0.1.0', payload: { threadId: thread.id } });
+    await trajectory.append({
+      runId,
+      kind: 'ToolInvocationCompleted',
+      emittedAtMs: oldTs + 500,
+      appVersion: '0.1.0',
+      payload: {
+        name: 'diagnostics.diagnose_task',
+        ok: false,
+        errorCode: 'TOOL_INVALID_OUTPUT',
+        message: 'output must be JSON data'
+      }
+    });
+
+    const { utimesSync } = await import('node:fs');
+    const futureSec = Math.floor((Date.now() + 10_000) / 1000);
+    utimesSync(join(workspaceDir, 'runtime', 'src', 'tool-registry.mjs'), futureSec, futureSec);
+
+    const bundle = await collectTaskDiagnosticBundle({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      logDir,
+      threadId: thread.id
+    });
+
+    assert.equal(bundle.environment?.sourceDriftDetected, true);
+    assert.ok(bundle.environment?.modifiedSinceRunFiles?.includes('runtime/src/tool-registry.mjs'));
+    assert.match(bundle.environment?.sourceDriftWarning ?? '', /版本或源码漂移/);
+    assert.ok(Array.isArray(bundle.toolSourceSnippets?.['runtime/src/tool-registry.mjs']));
+    assert.match(bundle.toolSourceSnippets['runtime/src/tool-registry.mjs'][0].excerpt, /findFirstInvalidJsonIssue/);
+    assert.match(bundle.offlineHandoffMarkdown ?? '', /版本\/源码漂移提示/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

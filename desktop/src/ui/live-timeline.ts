@@ -163,7 +163,28 @@ export class LiveTimeline {
             this.initialize(element);
             if (entry.kind === 'tool-group') this.bindToolGroupRows(element, entry.items);
             if (row) {
-              preserveDisclosureStates(row.element, element);
+              if (row.entry.kind === entry.kind) {
+                preserveDisclosureStates(row.element, element);
+              } else if (row.entry.kind === 'item' && entry.kind === 'tool-group') {
+                const previousKeyed = new Map<string, HTMLDetailsElement>();
+                for (const detail of row.element.querySelectorAll<HTMLDetailsElement>('details[data-detail-key]')) {
+                  if (detail.dataset.detailKey) previousKeyed.set(detail.dataset.detailKey, detail);
+                }
+                const thinkingPrior = row.entry.item.thinking
+                  ? row.element.querySelector<HTMLDetailsElement>('.timeline-thinking-details')
+                  : null;
+                const thinkingKey = row.entry.item.thinking ? `think:${row.entry.item.itemId}` : undefined;
+                for (const detail of element.querySelectorAll<HTMLDetailsElement>('details[data-detail-key]')) {
+                  const key = detail.dataset.detailKey;
+                  if (!key) continue;
+                  const prior = previousKeyed.get(key);
+                  if (prior) {
+                    detail.open = prior.open;
+                  } else if (thinkingKey && key === thinkingKey && thinkingPrior?.dataset.userToggled === '1' && thinkingPrior.open) {
+                    detail.open = true;
+                  }
+                }
+              }
               if (position === row.element) position = element;
               row.element.replaceWith(element);
             }
@@ -235,13 +256,16 @@ export class LiveTimeline {
     const isRunning = next.status === 'STREAMING';
     const isWaiting = next.awaitingApproval;
     const isFailed = next.status === 'ERROR';
+    const allThinking = next.items.length > 0 && next.items.every((item) => Boolean(item.thinking));
     const groupIcon = isWaiting
       ? 'circle-alert'
       : isRunning
         ? 'loader-circle'
         : isFailed
           ? 'x-circle'
-          : 'square-terminal';
+          : allThinking
+            ? 'brain'
+            : 'square-terminal';
     const nextSpin = isRunning ? '1' : '0';
     if (iconWrap.dataset.icon !== groupIcon || iconWrap.dataset.spin !== nextSpin) {
       iconWrap.dataset.icon = groupIcon;
@@ -292,6 +316,7 @@ export class LiveTimeline {
   private patchStream(element: HTMLElement, previous: TimelineItem, next: TimelineItem): boolean {
     if (previous.kind !== 'AGENT' || next.kind !== 'AGENT'
       || Boolean(previous.thinking) !== Boolean(next.thinking)
+      || (!next.thinking && previous.status !== 'COMPLETE' && next.status === 'COMPLETE')
       || Object.keys({ ...previous, ...next }).some((key) =>
         key !== 'body' && key !== 'status' && key !== 'thinkingCompletedAtMs' && key !== 'thinkingLabel'
         && previous[key as keyof TimelineItem] !== next[key as keyof TimelineItem])) return false;

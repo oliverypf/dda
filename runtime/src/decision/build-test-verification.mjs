@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { basename, isAbsolute, join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { parseCommand, sanitizeOutput } from '../runtime-safety-monitor.mjs';
+import { isReadonlyTaskDiagnosticsPrompt } from '../role-workflows.mjs';
 
 const MAX_CLAIMS = 16;
 const ARTIFACT_EXTENSION = '(?:exe|msi|dll|zip|tar\\.gz|tgz|jar|whl|apk|aab|hap|hsp|har|app|deb|rpm|dmg|pkg|appimage|pptx)';
@@ -422,7 +423,12 @@ export function requestedBuildTestItems(prompt, commands = []) {
   }
   let artifact = false;
   let installer = false;
+  if (isReadonlyTaskDiagnosticsPrompt(prompt)) {
+    return { build: kinds.has('BUILD'), test: kinds.has('TEST'), artifact, installer };
+  }
+  const metadataLabelClause = /^\s*[-*•]?\s*(?:目标任务(?:标题)?|任务标题|原始任务|诊断目标|排查目标|用户补充(?:的)?(?:现场)?现象|现场现象|titleQuery)\s*[:：]/iu;
   for (const clause of String(prompt ?? '').split(/[。；;!?！？\n]+/u)) {
+    if (metadataLabelClause.test(clause)) continue;
     if (/如何|怎么|为什么|示例|(?:查看|报告)(?:上次|上一轮|历史)|\b(?:how to|why|explain|example)\b/iu.test(clause)) continue;
     const buildCommand = /(?:^|[\s，,])(?:build|compile|package)(?:\s+(?:the\s+)?(?:app|project|exe|desktop)|\s+(?:and|then)\b|\s*$)/iu;
     const buildRequest = /(?:执行|运行|重新|请|帮我|先|再)(?:本次)?(?:构建|编译|打包)|(?:构建|编译|打包)\s*(?:项目|程序|应用|桌面|exe|安装包|结果|成)|^\s*(?:构建|编译|打包)\s*$/iu;
@@ -455,6 +461,27 @@ function latestCommandReceipts(chronological) {
     latestByCommand.set(key, receipt);
   }
   return [...latestByCommand.values()];
+}
+
+const artifactDispositionRank = disposition => (
+  disposition === 'GENERATED' ? 0 : disposition === 'REUSED' ? 2 : 1
+);
+
+export function prioritizeBuildArtifacts(artifacts = []) {
+  if (!Array.isArray(artifacts) || artifacts.length <= 1) return Array.isArray(artifacts) ? [...artifacts] : [];
+  return artifacts
+    .map((file, index) => ({ file, index }))
+    .sort((a, b) => {
+      const stagedDiff = (a.file?.staged === true ? 1 : 0) - (b.file?.staged === true ? 1 : 0);
+      if (stagedDiff !== 0) return stagedDiff;
+      const rankDiff = artifactDispositionRank(a.file?.disposition) - artifactDispositionRank(b.file?.disposition);
+      if (rankDiff !== 0) return rankDiff;
+      const mtimeA = Number.isFinite(a.file?.modifiedAtMs) ? a.file.modifiedAtMs : -Infinity;
+      const mtimeB = Number.isFinite(b.file?.modifiedAtMs) ? b.file.modifiedAtMs : -Infinity;
+      if (mtimeB !== mtimeA) return mtimeB - mtimeA;
+      return a.index - b.index;
+    })
+    .map(({ file }) => file);
 }
 
 export function fixedBuildTestReport(receipts, required = {}) {
@@ -490,18 +517,27 @@ export function fixedBuildTestReport(receipts, required = {}) {
     return { id, label, status: code ? 'PENDING' : observed.length ? 'VERIFIED' : 'NOT_REQUESTED',
       ...(code ? { code } : {}), detail: [...details, ...(reason ? [`待核验，${reason}`] : [])].join('；') || '本次未要求', results };
   });
-  const artifacts = builds.flatMap(receipt => (receipt.artifacts ?? []).map(file => ({
+  const rawArtifacts = builds.flatMap(receipt => (receipt.artifacts ?? []).map(file => ({
     path: file.path, disposition: file.disposition, installer: file.installer, sizeBytes: file.sizeBytes,
+    ...(file.staged === true ? { staged: true } : {}),
+    ...(file.runtimeSynced === true ? { runtimeSynced: true } : {}),
+    ...(Number.isFinite(file.modifiedAtMs) ? { modifiedAtMs: file.modifiedAtMs } : {}),
     ...(file.sha256 ? { sha256: file.sha256 } : {}), evidence: [...citation(receipt), file.id]
   })));
-  const relevant = required.installer ? artifacts.filter(file => file.installer) : artifacts;
+  const scoped = required.installer ? rawArtifacts.filter(file => file.installer) : rawArtifacts;
+  const freshScoped = scoped.filter(file => file.disposition !== 'REUSED');
+  const relevant = prioritizeBuildArtifacts(required.installer && freshScoped.length ? freshScoped : scoped)
+    .map(({ modifiedAtMs: _modifiedAtMs, ...file }) => file);
   const pendingArtifact = !relevant.length && (required.artifact || builds.some(receipt => receipt.reportedArtifactCount));
   const disposition = { GENERATED: '本次生成', REUSED: '本次复用', OBSERVED: '本次构建期间观测' };
+  const describeArtifact = file => file.staged === true
+    ? `${file.path}，本次同步可运行目录${file.runtimeSynced ? '（含 runtime）' : ''}`
+    : `${file.path}，${disposition[file.disposition] ?? disposition.OBSERVED}`;
   items.push({ id: 'build-artifact-origin', label: '产物归属',
     status: pendingArtifact ? 'PENDING' : relevant.length ? 'VERIFIED' : 'NOT_REQUESTED',
     ...(pendingArtifact ? { code: 'BUILD_ARTIFACT_RECORD_MISSING' } : {}),
     detail: pendingArtifact ? `待核验，缺少与本次构建关联的${required.installer ? '安装包' : '产物'}记录`
-      : relevant.map(file => `${file.path}，${disposition[file.disposition] ?? disposition.OBSERVED}`).join('；') || '本次未要求', results: relevant });
+      : relevant.map(describeArtifact).join('；') || '本次未要求', results: relevant });
   return { items, pending: items.filter(item => item.status === 'PENDING') };
 }
 
@@ -513,8 +549,19 @@ export function fixedBuildTestChecks(report) {
   })) ?? [];
 }
 
-export const formatBuildTestReport = report => ['**运行时核验**', ...report.items.map(item =>
-  `- **${item.label}** ${item.detail.replace(/[\r\n]/gu, ' ')}`)].join('\n');
+export const formatBuildTestReport = (report, options = {}) => {
+  const activeItems = (report?.items ?? []).filter(item => item.status !== 'NOT_REQUESTED');
+  let visibleItems = activeItems.length ? activeItems : (report?.items ?? []);
+  if (options?.omitDuplicateBuildCommand === true) {
+    const commandItem = visibleItems.find(item => item.id === 'build-command-result');
+    const artifactItem = visibleItems.find(item => item.id === 'build-artifact-origin');
+    if (commandItem?.status === 'VERIFIED' && artifactItem?.status === 'VERIFIED') {
+      visibleItems = visibleItems.filter(item => item.id !== 'build-command-result');
+    }
+  }
+  return ['**运行时核验**', ...visibleItems.map(item =>
+    `- **${item.label}** ${item.detail.replace(/[\r\n]/gu, ' ')}`)].join('\n');
+};
 
 const genericPresentation = /(?:生成|产出|输出|created?|generated?|produced?)\s*(?:一份|一个|an?\s+)?\s*pptx(?:\s*(?:文件|演示文稿|file|presentation))?(?![\w./\\-])/iu;
 const genericPresentationClause = new RegExp(`^(?:已)?${genericPresentation.source}$`, 'iu');
@@ -830,6 +877,12 @@ function literalReceiptCheck(claim, evidence, completedSteps, history) {
       check('租约', part, actual && (actual === part || actual.startsWith(part + '-') ? part : actual));
     } else if ((match = /^(?:耗时|duration)\s*[:：]?\s*(\d+)\s*(?:ms|毫秒)$/iu.exec(part))) {
       check('进程耗时（毫秒）', Number(match[1]), receipt.durationMs);
+    } else if ((match = /^(?:耗时|duration)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(?:s|sec|秒)$/iu.exec(part))) {
+      check('进程耗时（秒）', Number(match[1]).toFixed(1), Number.isFinite(receipt.durationMs) ? (receipt.durationMs / 1000).toFixed(1) : undefined);
+    } else if (/^增量复用已编译\s*exe(?:\s*(?:仅同步\s*runtime|仅重新打包(?:安装包)?|仅打包安装包))?$/iu.test(part)) {
+      const reusedExe = (receipt.artifacts ?? []).find(a => !a.installer && !a.staged && /\.exe$/iu.test(a.path));
+      if (reusedExe) citedFiles.add(reusedExe.id);
+      check('增量复用产物', 'REUSED', reusedExe?.disposition);
     } else if (part === '一次成功' && receipt.invocationKey && receipt.stepAttempt === 1) {
       check('调用次数', 1, history.filter(r => r.stepId === receipt.stepId && r.invocationKey === receipt.invocationKey).length);
       check('进程结果', 'SUCCEEDED', executionStatus(receipt));
@@ -940,6 +993,25 @@ function deterministicBuildClaimCheck(claim, evidence) {
   return undefined;
 }
 
+const pureArtifactPathDeclaration = /^(?:可执行文件|安装包|可直接运行目录产物|构建产物|产物(?:路径)?)\s*[:：]\s*`?([^`]+?)`?$/iu;
+
+function deterministicArtifactClaimCheck(claim, evidence) {
+  if (claim.kind !== 'ARTIFACT' || claim.possiblyTruncated || claim.remainingFields?.length
+    || claim.paths.length !== 1 || !evidence.length) return undefined;
+  const text = normalizedStatement(claim.statement).trim().replace(/[。！!.]+$/u, '');
+  const match = pureArtifactPathDeclaration.exec(text);
+  if (!match) return undefined;
+  const requiresInstaller = /^安装包/u.test(text);
+  const matchedFiles = evidence.flatMap(receipt =>
+    (receipt.artifacts ?? [])
+      .filter(file => matchesPath(file, claim.paths[0]) && (!requiresInstaller || file.installer === true))
+      .map(file => ({ receipt, file }))
+  );
+  if (!matchedFiles.length) return undefined;
+  const refs = [...new Set(matchedFiles.flatMap(({ receipt, file }) => [...citation(receipt), file.id]))];
+  return { status: 'PASS', message: `已通过执行记录核对（${claim.statement}）`, evidence: refs };
+}
+
 const verifiedDeliveryHeader = /^(?:✅\s*)?(?:目标达成\s*(?:[—–-]+|[:：])\s*)?`([^`]+\.pptx)`\s*已生成并验证\s*[:：]?$/iu;
 
 export function prepareBuildTestVerification(text, receipts, { completedSteps = [], currentStepId, actions = [], verifiedFiles = [], previousGeneratedFiles = [], onClaim } = {}) {
@@ -1035,7 +1107,8 @@ export function prepareBuildTestVerification(text, receipts, { completedSteps = 
         message: `${conflict.detail}（${claim.statement}）`, evidence: citation(conflict.receipt) });
       continue;
     }
-    const deterministicCheck = deterministicBuildClaimCheck(claim, evidence);
+    const deterministicCheck = deterministicBuildClaimCheck(claim, evidence)
+      ?? deterministicArtifactClaimCheck(claim, evidence);
     claims.push({ ...claim, ...(deterministicCheck ? { deterministicCheck } : {}), evidence: evidence.slice(-8).map(({ artifacts, ...receipt }) => {
       const citedFiles = claimArtifacts(claim, { artifacts });
       return { ...receipt, artifacts: citedFiles.map(({ absolutePath, ...file }) => file) };

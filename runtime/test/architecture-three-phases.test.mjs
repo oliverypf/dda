@@ -190,6 +190,61 @@ test('Phase 2: workspace claim passes preferPrimary and readOnly directly', asyn
   assert.equal(emitted[0].payload.readOnly, true);
 });
 
+test('Phase 2: workspace claim attaches occupant details on failure and shared primary fallback', async () => {
+  const occupants = [{
+    sessionId: 'sess-alpha',
+    runId: 'run-alpha-1',
+    pid: 9012,
+    startedAtMs: Date.now() - 12_000,
+    promptPreview: '生成周报'
+  }];
+
+  // Error path appends occupant info when not already in error text and attaches structured occupants.
+  {
+    const stream = new PassThrough();
+    const rl = createInterface({ input: stream });
+    const claimPromise = claimDesktopWorkspace(rl, (_kind, payload) => {
+      stream.write(`${JSON.stringify({
+        type: 'workspace.claim_result',
+        requestId: payload.requestId,
+        error: '这个目录已有任务在运行，而且它不是 git 工作区，无法另开 worktree。',
+        occupants
+      })}\n`);
+    }, new AbortController().signal);
+    await assert.rejects(claimPromise, (error) => {
+      assert.equal(error.code, 'WORKSPACE_CLAIM_FAILED');
+      assert.match(error.message, /WORKSPACE_CLAIM_FAILED:/u);
+      assert.match(error.message, /占用方：会话 sess-alpha（run=run-alpha-1, pid=9012/u);
+      assert.match(error.message, /任务="生成周报"/u);
+      assert.equal(error.occupants?.length, 1);
+      assert.equal(error.occupants[0].sessionId, 'sess-alpha');
+      return true;
+    });
+    rl.close();
+  }
+
+  // Shared primary path carries normalized sharedWithOccupants + sharedReason.
+  {
+    const stream = new PassThrough();
+    const rl = createInterface({ input: stream });
+    const claimPromise = claimDesktopWorkspace(rl, (_kind, payload) => {
+      stream.write(`${JSON.stringify({
+        type: 'workspace.claim_result',
+        requestId: payload.requestId,
+        path: process.cwd(),
+        sharedWithOccupants: occupants,
+        sharedReason: '非 git 工作区共享主目录'
+      })}\n`);
+    }, new AbortController().signal);
+    const claimed = await claimPromise;
+    rl.close();
+    assert.equal(claimed.path, process.cwd());
+    assert.equal(claimed.sharedReason, '非 git 工作区共享主目录');
+    assert.equal(claimed.sharedWithOccupants?.length, 1);
+    assert.equal(claimed.sharedWithOccupants[0].runId, 'run-alpha-1');
+  }
+});
+
 test('Phase 3: runtime error tombstones are excluded from extracted lessons, placement, and assembled prompt context', () => {
   const failedEvents = [
     { eventId: 'ev-fail-1', runId: 'run-clarify', kind: 'TaskRunFailed', payload: { outcomeStatus: 'FAILED', code: 'CLARIFICATION_EXPIRED' } }

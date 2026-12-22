@@ -329,6 +329,38 @@ const filterReachableProxies = async (mapped, probeTcp) => {
   return live;
 };
 
+const isLoopbackPacUrl = (autoConfigUrl) => {
+  try {
+    const parsed = new URL(String(autoConfigUrl ?? '').trim());
+    return parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+};
+
+const toLoopbackFallbackProxyUrl = (proxyUrl) => {
+  if (!proxyUrl) return undefined;
+  try {
+    const parsed = new URL(proxyUrl);
+    if (!parsed.port || LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return undefined;
+    const scheme = parsed.protocol.replace(/:$/u, '').toLowerCase();
+    return `${scheme}://127.0.0.1:${parsed.port}`;
+  } catch {
+    return undefined;
+  }
+};
+
+const toLoopbackFallbackMapped = (mapped) => {
+  const out = {};
+  const http = toLoopbackFallbackProxyUrl(mapped.http);
+  const https = toLoopbackFallbackProxyUrl(mapped.https);
+  const all = toLoopbackFallbackProxyUrl(mapped.all);
+  if (http) out.http = http;
+  if (https) out.https = https;
+  if (all) out.all = all;
+  return out;
+};
+
 /**
  * Discover active Windows system proxy (manual ProxyServer or loopback PAC
  * AutoConfigURL) when no explicit proxy environment variable is configured.
@@ -374,6 +406,16 @@ export const resolveWindowsSystemProxyEnv = async ({
         if (Object.keys(live).length > 0) {
           resolvedEnv = toProxyEnvRecord(live, settings.proxyOverride);
           break;
+        }
+      }
+      if (Object.keys(resolvedEnv).length === 0 && settings.proxyServer) {
+        const mapped = parseWindowsProxyServer(settings.proxyServer);
+        let live = await filterReachableProxies(mapped, probeTcp);
+        if (Object.keys(live).length === 0 && isLoopbackPacUrl(settings.autoConfigUrl)) {
+          live = await filterReachableProxies(toLoopbackFallbackMapped(mapped), probeTcp);
+        }
+        if (Object.keys(live).length > 0) {
+          resolvedEnv = toProxyEnvRecord(live, settings.proxyOverride);
         }
       }
     }

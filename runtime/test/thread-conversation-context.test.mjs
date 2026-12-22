@@ -163,12 +163,17 @@ test('restores prior directory listing context across turns in the same thread a
   assert.match(toolMessagesSeen[1], /Revenue grew 42%/);
 
   // Verify Turn 2 model prompt received full verified prior conversation & listed directory
+  // (either via append-only prior message prefix for KV cache reuse or fallback summary).
   const turn2FirstRequestText = JSON.stringify(modelRequests[2]);
-  assert.match(turn2FirstRequestText, /Recent thread conversation/);
   assert.match(turn2FirstRequestText, /Recent directories inspected in this thread \(newest first\): reports\/2026\/q4/);
   assert.match(turn2FirstRequestText, /帮我看看 reports\/2026\/q4 这个目录/);
-  assert.match(turn2FirstRequestText, /workspace\.list\(reports\/2026\/q4\)/);
+  assert.match(turn2FirstRequestText, /(?:workspace\.list\(reports\/2026\/q4\)|workspace__list[\s\S]*reports\/2026\/q4)/);
   assert.match(turn2FirstRequestText, /summary-note\.md/);
+  // Verify append-only KV prefix reuse: Turn 1's messages stay intact at the head of Turn 2's messages.
+  assert.deepEqual(
+    modelRequests[2].messages.slice(0, modelRequests[1].messages.length),
+    modelRequests[1].messages
+  );
 
   // Verify SELECT_EXECUTION_PROFILE in Turn 2 received prior thread context in observation.summary
   const profileRequests = jevRequests.filter((req) => req.state?.action?.kind === 'SELECT_EXECUTION_PROFILE');

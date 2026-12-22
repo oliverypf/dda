@@ -3,9 +3,13 @@
 //! The first task keeps the checkout the user opened. A worktree with no
 //! edits and no new commits is removed when that task exits.
 
+use sha2::{Digest, Sha256};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
@@ -28,6 +32,65 @@ pub struct TaskWorktree {
 pub enum WorktreeDisposition {
     Removed,
     Kept { reason: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeReadiness {
+    Ready,
+    NotGitWorktree,
+    UnbornRepository,
+}
+
+impl WorktreeReadiness {
+    pub fn unavailable_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Ready => None,
+            Self::NotGitWorktree => Some(
+                "这个目录已有任务在运行，而且它不是 git 工作区，无法另开 worktree。请等当前任务结束。",
+            ),
+            Self::UnbornRepository => Some(
+                "这个 git 仓库还没有提交，无法为并行任务创建 worktree。请等当前任务结束，或先提交一次。",
+            ),
+        }
+    }
+}
+
+/// Lightweight check for whether `requested` can allocate a linked git worktree
+/// right now. Intended for startup preflight when the directory is already
+/// occupied (or strict isolation is requested) so failures happen before model
+/// inference.
+pub fn check_worktree_readiness(requested: &Path) -> WorktreeReadiness {
+    let requested_clean = strip_windows_verbatim_prefix(requested);
+    let requested = requested_clean.as_path();
+    let inside = git(requested, &["rev-parse", "--is-inside-work-tree"]).unwrap_or_default();
+    if inside.trim() != "true" {
+        return WorktreeReadiness::NotGitWorktree;
+    }
+    let head = git(requested, &["rev-parse", "HEAD"]).unwrap_or_default();
+    if head.trim().is_empty() {
+        return WorktreeReadiness::UnbornRepository;
+    }
+    WorktreeReadiness::Ready
+}
+
+static WORKTREE_ALLOC_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && rest.len() < 248 {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+pub fn strict_worktree_isolation_requested() -> bool {
+    std::env::var("DDA_ISOLATE_ALL_TASKS").as_deref() == Ok("1")
 }
 
 pub fn directory_key(path: &Path) -> Option<String> {
@@ -64,7 +127,7 @@ pub fn should_isolate_in_worktree(
     if directory_is_occupied(requested, occupied) {
         return true;
     }
-    always_isolate || std::env::var("DDA_ISOLATE_ALL_TASKS").as_deref() == Ok("1")
+    always_isolate || strict_worktree_isolation_requested()
 }
 
 /// Remove leftover clean `dda/*` managed worktrees whose HEAD has no unique
@@ -146,32 +209,33 @@ pub fn prune_stale_clean_worktrees(repo: &Path, occupied: &[PathBuf]) -> usize {
 }
 
 pub fn allocate_worktree(requested: &Path, session_id: &str) -> Result<TaskWorktree, String> {
+    let requested_clean = strip_windows_verbatim_prefix(requested);
+    let requested = requested_clean.as_path();
     let inside = git(requested, &["rev-parse", "--is-inside-work-tree"]).unwrap_or_default();
     if inside.trim() != "true" {
-        return Err("这个目录已有任务在运行，而且它不是 git 工作区，无法另开 worktree。请等当前任务结束。".to_string());
+        return Err(WorktreeReadiness::NotGitWorktree.unavailable_reason().unwrap().to_string());
     }
     let base_commit = git(requested, &["rev-parse", "HEAD"])
-        .map_err(|_| "这个 git 仓库还没有提交，无法为并行任务创建 worktree。请等当前任务结束，或先提交一次。".to_string())?;
+        .map_err(|_| WorktreeReadiness::UnbornRepository.unavailable_reason().unwrap().to_string())?;
     let base_commit = base_commit.trim().to_string();
     if base_commit.is_empty() {
-        return Err("这个 git 仓库还没有提交，无法为并行任务创建 worktree。请等当前任务结束，或先提交一次。".to_string());
+        return Err(WorktreeReadiness::UnbornRepository.unavailable_reason().unwrap().to_string());
     }
-    let primary = primary_worktree(requested)?;
+    let primary = strip_windows_verbatim_prefix(&primary_worktree(requested)?);
     let primary_dirty_count = git(&primary, &["status", "--porcelain"])
         .unwrap_or_default()
         .lines()
         .filter(|line| !line.trim().is_empty())
         .count();
     let branch = unique_branch(&primary, session_id)?;
-    let checkout = PathBuf::from(git(requested, &["rev-parse", "--show-toplevel"])?);
+    let checkout = strip_windows_verbatim_prefix(&PathBuf::from(git(requested, &["rev-parse", "--show-toplevel"])?));
     let prefix = git(requested, &["rev-parse", "--show-prefix"])?;
-    let path = unique_destination(&checkout, session_id);
+    let path = unique_destination(&checkout, session_id)?;
     let workspace = path.join(prefix);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| format!("无法创建 worktree 目录: {error}"))?;
+    if let Err(error) = git(&primary, &["worktree", "add", "-b", &branch, &path.to_string_lossy(), &base_commit]) {
+        let _ = git(&primary, &["branch", "-D", &branch]);
+        return Err(format!("无法创建 worktree: {error}"));
     }
-    git(&primary, &["worktree", "add", "-b", &branch, &path.to_string_lossy(), &base_commit])
-        .map_err(|error| format!("无法创建 worktree: {error}"))?;
     let worktree = TaskWorktree {
         path,
         workspace,
@@ -227,25 +291,82 @@ fn primary_worktree(repo: &Path) -> Result<PathBuf, String> {
 fn unique_branch(primary: &Path, session_id: &str) -> Result<String, String> {
     let base = format!("dda/{}", sanitize_id(session_id));
     let mut candidate = base.clone();
-    for _ in 0..8 {
+    for _ in 0..12 {
         let exists = git(primary, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{candidate}")]);
         if exists.is_err() {
             return Ok(candidate);
         }
-        candidate = format!("{base}-{}", unix_millis());
+        let seq = WORKTREE_ALLOC_SEQ.fetch_add(1, Ordering::Relaxed);
+        candidate = format!("{base}-{}-{seq}", unix_millis());
     }
     Err("无法分配 worktree 分支名。".to_string())
 }
 
-fn unique_destination(primary: &Path, session_id: &str) -> PathBuf {
-    let repo_name = primary.file_name().and_then(|name| name.to_str()).unwrap_or("workspace");
-    let parent = primary.parent().unwrap_or(primary);
-    let root = parent.join(format!("{repo_name}.worktrees"));
-    let mut path = root.join(sanitize_id(session_id));
-    if path.exists() {
-        path = root.join(format!("{}-{}", sanitize_id(session_id), unix_millis()));
+fn ensure_writable_worktree_root(root: &Path) -> bool {
+    if fs::create_dir_all(root).is_err() {
+        return false;
     }
-    path
+    let seq = WORKTREE_ALLOC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = root.join(format!(".dda-write-probe-{}-{seq}", std::process::id()));
+    match fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn fallback_worktree_roots(checkout: &Path, repo_name: &str) -> Vec<PathBuf> {
+    let key = directory_key(checkout).unwrap_or_else(|| checkout.to_string_lossy().into_owned());
+    let mut hasher = Sha256::new();
+    hasher.update(key.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    let short_hash = &digest[..10];
+    let folder = format!("{repo_name}-{short_hash}.worktrees");
+    let mut roots = Vec::with_capacity(2);
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        if !home.is_empty() {
+            roots.push(PathBuf::from(home).join(".dda-worktrees").join(&folder));
+        }
+    }
+    roots.push(std::env::temp_dir().join("dda-worktrees").join(folder));
+    roots
+}
+
+fn select_worktree_root(checkout: &Path) -> Result<PathBuf, String> {
+    let repo_name = checkout
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(sanitize_id)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "workspace".to_string());
+    if checkout.file_name().is_some() {
+        if let Some(parent) = checkout.parent().filter(|p| !p.as_os_str().is_empty() && *p != checkout) {
+            let raw_name = checkout.file_name().and_then(|n| n.to_str()).unwrap_or(&repo_name);
+            let sibling_root = parent.join(format!("{raw_name}.worktrees"));
+            if ensure_writable_worktree_root(&sibling_root) {
+                return Ok(sibling_root);
+            }
+        }
+    }
+    for fallback in fallback_worktree_roots(checkout, &repo_name) {
+        if ensure_writable_worktree_root(&fallback) {
+            return Ok(fallback);
+        }
+    }
+    Err("无法创建可写的 worktree 目录。".to_string())
+}
+
+fn unique_destination(primary: &Path, session_id: &str) -> Result<PathBuf, String> {
+    let root = select_worktree_root(primary)?;
+    let safe_session = sanitize_id(session_id);
+    let mut path = root.join(&safe_session);
+    while path.exists() {
+        let seq = WORKTREE_ALLOC_SEQ.fetch_add(1, Ordering::Relaxed);
+        path = root.join(format!("{safe_session}-{}-{seq}", unix_millis()));
+    }
+    Ok(path)
 }
 
 fn sanitize_id(value: &str) -> String {
@@ -274,11 +395,68 @@ fn unix_millis() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|value| value.as_millis()).unwrap_or(0)
 }
 
+fn git_binary_works(program: &OsStr) -> bool {
+    let mut cmd = Command::new(program);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.status().map_or(false, |status| status.success())
+}
+
+fn resolve_git_program() -> &'static OsStr {
+    static GIT_BIN: OnceLock<OsString> = OnceLock::new();
+    GIT_BIN
+        .get_or_init(|| {
+            if let Some(configured) = std::env::var_os("DDA_GIT") {
+                if !configured.is_empty() && git_binary_works(&configured) {
+                    return configured;
+                }
+            }
+            let default = OsString::from("git");
+            if git_binary_works(&default) {
+                return default;
+            }
+            #[cfg(windows)]
+            {
+                let mut candidates = Vec::new();
+                for env_key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+                    if let Some(base) = std::env::var_os(env_key) {
+                        let base = PathBuf::from(base);
+                        candidates.push(base.join("Git").join("cmd").join("git.exe"));
+                        candidates.push(base.join("Git").join("bin").join("git.exe"));
+                    }
+                }
+                if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                    let local = PathBuf::from(local);
+                    candidates.push(local.join("Programs").join("Git").join("cmd").join("git.exe"));
+                    candidates.push(local.join("Programs").join("Git").join("bin").join("git.exe"));
+                }
+                candidates.push(PathBuf::from(r"C:\Program Files\Git\cmd\git.exe"));
+                candidates.push(PathBuf::from(r"C:\Program Files (x86)\Git\cmd\git.exe"));
+                for candidate in candidates {
+                    if candidate.is_file() && git_binary_works(candidate.as_os_str()) {
+                        return candidate.into_os_string();
+                    }
+                }
+            }
+            default
+        })
+        .as_os_str()
+}
+
 fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("git");
-    command.arg("-c").arg("core.quotepath=false");
+    let clean_cwd = strip_windows_verbatim_prefix(cwd);
+    let mut command = Command::new(resolve_git_program());
+    command
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .arg("-c")
+        .arg("core.longpaths=true");
     command.args(args);
-    command.current_dir(cwd);
+    command.current_dir(&clean_cwd);
     command.env("GIT_TERMINAL_PROMPT", "0");
     command.stdin(std::process::Stdio::null());
     command.stdout(std::process::Stdio::piped());
@@ -435,5 +613,65 @@ mod tests {
             let _ = fs::remove_dir_all(parent);
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_and_allocate_multiple_concurrent_worktrees() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\Alice\repo")),
+            PathBuf::from(r"C:\Users\Alice\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\repo")),
+            PathBuf::from(r"\\srv\share\repo")
+        );
+
+        let root = temp_repo("multi-concurrent");
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let w1 = allocate_worktree(&canonical, "multi-1").expect("worktree 1");
+        let w2 = allocate_worktree(&canonical, "multi-1").expect("worktree 2 with same base session");
+        let w3 = allocate_worktree(&canonical, "multi-3").expect("worktree 3");
+        assert_ne!(directory_key(&w1.path), directory_key(&w2.path));
+        assert_ne!(directory_key(&w1.path), directory_key(&w3.path));
+        assert_ne!(w1.branch, w2.branch);
+        assert!(w1.workspace.is_dir());
+        assert!(w2.workspace.is_dir());
+        assert!(w3.workspace.is_dir());
+
+        // Pruning while w1/w2/w3 are recorded as occupied must keep all three alive.
+        let occupied = vec![root.clone(), w1.workspace.clone(), w2.workspace.clone(), w3.workspace.clone()];
+        assert_eq!(prune_stale_clean_worktrees(&canonical, &occupied), 0);
+        assert!(w1.workspace.is_dir());
+        assert!(w2.workspace.is_dir());
+        assert!(w3.workspace.is_dir());
+
+        assert_eq!(release_worktree_if_unchanged(&w1), WorktreeDisposition::Removed);
+        assert_eq!(release_worktree_if_unchanged(&w2), WorktreeDisposition::Removed);
+        assert_eq!(release_worktree_if_unchanged(&w3), WorktreeDisposition::Removed);
+        if let Some(parent) = w1.path.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_worktree_readiness_distinguishes_non_git_unborn_and_committed_repos() {
+        let non_git = std::env::temp_dir().join(format!("dda-readiness-nongit-{}", unix_millis()));
+        fs::create_dir_all(&non_git).unwrap();
+        assert_eq!(check_worktree_readiness(&non_git), WorktreeReadiness::NotGitWorktree);
+        assert!(WorktreeReadiness::NotGitWorktree.unavailable_reason().unwrap().contains("不是 git 工作区"));
+        let _ = fs::remove_dir_all(&non_git);
+
+        let unborn = std::env::temp_dir().join(format!("dda-readiness-unborn-{}", unix_millis()));
+        fs::create_dir_all(&unborn).unwrap();
+        git_ok(&unborn, &["init", "-b", "main"]);
+        assert_eq!(check_worktree_readiness(&unborn), WorktreeReadiness::UnbornRepository);
+        assert!(WorktreeReadiness::UnbornRepository.unavailable_reason().unwrap().contains("还没有提交"));
+        let _ = fs::remove_dir_all(&unborn);
+
+        let committed = temp_repo("readiness-ready");
+        assert_eq!(check_worktree_readiness(&committed), WorktreeReadiness::Ready);
+        assert_eq!(WorktreeReadiness::Ready.unavailable_reason(), None);
+        let _ = fs::remove_dir_all(&committed);
     }
 }

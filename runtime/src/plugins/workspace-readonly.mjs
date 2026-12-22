@@ -32,8 +32,14 @@ const MAX_OVERVIEW_LINE_COUNT_BYTES = 2 * 1024 * 1024;
 const MAX_GIT_LOG_LIMIT = 30;
 const MAX_GIT_STATUS_ENTRIES = 60;
 const MAX_GIT_COMMIT_FILES = 12;
+const MAX_GIT_SUMMARY_MONTHS = 24;
+const MAX_GIT_SUMMARY_AREAS = 12;
+const MAX_OVERVIEW_PLANNING_DOCS = 20;
 const MAX_GIT_OUTPUT_BYTES = 512 * 1024;
 const GIT_READONLY_TIMEOUT_MS = 10_000;
+const GIT_ISO_DATE_RE = /^\d{4}-\d{2}(?:-\d{2})?$/u;
+const PLANNING_DOC_EXT_RE = /\.(?:md|markdown|txt|rst|org)$/iu;
+const PLANNING_DOC_NAME_RE = /(?:^|\/)(?:roadmap|changelog|todo|todos|backlog|milestones?|status|progress|summary|review|retrospective|annual|sp[-_]?bp|next[-_]?year|planning|plan|gaps?|acceptance|design[-_]?index|feature[-_]?implementation[-_]?gaps)[^/]*$|\/adr\/[^/]+$|(?:规划|总结|复盘|路线图|进度|计划|差距|验收|设计|待办)/iu;
 const KEY_ENTRY_FILE_NAMES = new Set([
   'package.json',
   'cargo.toml',
@@ -633,6 +639,14 @@ export class ReadonlyWorkspace {
         getAccessMode: this.#getAccessMode,
         protectedPaths: [...this.#protectedPaths, ...this.#excludedPaths],
         allowEmpty: false
+      }).catch((error) => {
+        // Mirror #resolvePath: a missing binary path is a normal miss, not a
+        // safety block. Keep every actual security denial (protected, forbidden,
+        // sensitive, git metadata, symlink) intact.
+        if (error?.code === 'SAFETY_WORKSPACE_NOT_FOUND') {
+          throw new Error(`WORKSPACE_NOT_FOUND:${path}`);
+        }
+        throw error;
       });
       const key = resolved.path ?? path;
       if (this.#isExcluded(resolved.absolutePath, key)) throw new Error(`WORKSPACE_EXCLUDED_PATH:${key}`);
@@ -1112,12 +1126,21 @@ export class ReadonlyWorkspace {
     };
   }
 
-  async gitLog({ path: relativePath = '', limit = 12, includeStats = false, includeStatus = true } = {}) {
+  async gitLog({ path: relativePath = '', limit = 12, since, until, includeStats = false, includeStatus = true, includeSummary = false } = {}) {
     const rootTarget = await this.#resolvePath('', { directory: true });
     const root = rootTarget.root;
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_GIT_LOG_LIMIT) {
       throw new Error('WORKSPACE_INVALID_GIT_LIMIT');
     }
+    const validateDateBound = (value, code) => {
+      if (value === undefined || value === null || value === '') return undefined;
+      if (typeof value !== 'string') throw new Error(code);
+      const trimmed = value.trim();
+      if (!GIT_ISO_DATE_RE.test(trimmed)) throw new Error(code);
+      return trimmed;
+    };
+    const sinceBound = validateDateBound(since, 'WORKSPACE_INVALID_GIT_DATE');
+    const untilBound = validateDateBound(until, 'WORKSPACE_INVALID_GIT_DATE');
     let filterPath = '';
     if (typeof relativePath === 'string' && relativePath.trim()) {
       const target = await this.#resolvePath(relativePath.trim());
@@ -1148,6 +1171,11 @@ export class ReadonlyWorkspace {
       return true;
     };
 
+    const dateFilterArgs = [
+      ...(sinceBound ? [`--since=${sinceBound}`] : []),
+      ...(untilBound ? [`--until=${untilBound}`] : [])
+    ];
+
     const commits = [];
     if (hasHead) {
       const recordPrefix = '<<<DDA_COMMIT>>>';
@@ -1155,6 +1183,7 @@ export class ReadonlyWorkspace {
         'log',
         `-n`,
         String(limit),
+        ...dateFilterArgs,
         '--date=short',
         `--format=${recordPrefix}%H%x1f%h%x1f%ad%x1f%s`,
         ...(includeStats ? ['--numstat'] : []),
@@ -1200,6 +1229,78 @@ export class ReadonlyWorkspace {
       if (current) commits.push(current);
     }
 
+    let summary;
+    if (includeSummary && hasHead) {
+      const summaryPrefix = '<<<DDA_SUM>>>';
+      const summaryArgs = [
+        'log',
+        ...dateFilterArgs,
+        '--date=short',
+        `--format=${summaryPrefix}%ad`,
+        '--name-only',
+        ...(filterPath ? ['--', filterPath] : [])
+      ];
+      const summaryRes = await runReadOnlyGit(root, summaryArgs);
+      if (summaryRes.exitCode === 0 || summaryRes.truncated) {
+        const monthCounts = new Map();
+        const areaCounts = new Map();
+        let totalCommits = 0;
+        let firstCommitDate = null;
+        let lastCommitDate = null;
+        let currentCommitAreas = null;
+        const flushCommitAreas = () => {
+          if (!currentCommitAreas) return;
+          for (const area of currentCommitAreas) {
+            areaCounts.set(area, (areaCounts.get(area) ?? 0) + 1);
+          }
+          currentCommitAreas = null;
+        };
+        for (const rawLine of summaryRes.stdout.replace(/\r\n/gu, '\n').split('\n')) {
+          if (rawLine.startsWith(summaryPrefix)) {
+            flushCommitAreas();
+            const date = rawLine.slice(summaryPrefix.length).trim();
+            totalCommits += 1;
+            if (date) {
+              if (!lastCommitDate || date > lastCommitDate) lastCommitDate = date;
+              if (!firstCommitDate || date < firstCommitDate) firstCommitDate = date;
+              const month = date.slice(0, 7);
+              if (/^\d{4}-\d{2}$/u.test(month)) {
+                monthCounts.set(month, (monthCounts.get(month) ?? 0) + 1);
+              }
+            }
+            currentCommitAreas = new Set();
+            continue;
+          }
+          const trimmed = rawLine.trim();
+          if (!trimmed || !currentCommitAreas) continue;
+          if (!isSafeRepoPath(trimmed)) continue;
+          const cleanRel = trimmed.replace(/^"(.*)"$/u, '$1').replaceAll('\\', '/');
+          const slashIdx = cleanRel.indexOf('/');
+          const area = slashIdx > 0 ? cleanRel.slice(0, slashIdx) : '(root)';
+          currentCommitAreas.add(area);
+        }
+        flushCommitAreas();
+        const byMonth = [...monthCounts.entries()]
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .slice(-MAX_GIT_SUMMARY_MONTHS)
+          .map(([month, count]) => ({ month, commits: count }));
+        const topAreas = [...areaCounts.entries()]
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .slice(0, MAX_GIT_SUMMARY_AREAS)
+          .map(([area, count]) => ({ area, commits: count }));
+        summary = {
+          ...(sinceBound ? { since: sinceBound } : {}),
+          ...(untilBound ? { until: untilBound } : {}),
+          totalCommits,
+          firstCommitDate,
+          lastCommitDate,
+          truncated: Boolean(summaryRes.truncated),
+          byMonth,
+          topAreas
+        };
+      }
+    }
+
     let status;
     if (includeStatus) {
       const statusArgs = ['status', '--short', '--branch', '--untracked-files=normal', ...(filterPath ? ['--', filterPath] : [])];
@@ -1231,8 +1332,11 @@ export class ReadonlyWorkspace {
       path: filterPath,
       branch,
       head,
+      ...(sinceBound ? { since: sinceBound } : {}),
+      ...(untilBound ? { until: untilBound } : {}),
       commitCount: commits.length,
       commits,
+      ...(summary ? { summary } : {}),
       ...(status ? { status } : {})
     };
   }
@@ -1275,6 +1379,7 @@ export class ReadonlyWorkspace {
     ensureDir('');
 
     const omittedDirectories = [];
+    const planningDocs = [];
     const totalExtensions = new Map();
     let totalFiles = 0;
     let totalDirectories = 0;
@@ -1345,6 +1450,14 @@ export class ReadonlyWorkspace {
             if (KEY_ENTRY_FILE_NAMES.has(child.name.toLowerCase()) && parentRecord.keyFiles.length < 6) {
               parentRecord.keyFiles.push(child.name);
             }
+          }
+          if (
+            planningDocs.length < MAX_OVERVIEW_PLANNING_DOCS
+            && PLANNING_DOC_EXT_RE.test(child.name)
+            && PLANNING_DOC_NAME_RE.test(verifiedWorkspaceRel)
+            && !/(?:^|\/)artifacts\//iu.test(verifiedWorkspaceRel)
+          ) {
+            planningDocs.push(verifiedWorkspaceRel);
           }
           recordFileForAncestors(current.rel, ext);
         }
@@ -1421,6 +1534,7 @@ export class ReadonlyWorkspace {
       },
       directories,
       omittedDirectories,
+      ...(planningDocs.length ? { planningDocs } : {}),
       ...(lineCounts ? { lineCounts } : {})
     };
   }

@@ -26,7 +26,7 @@ describe('desktopBridge', () => {
   });
 
   it('passes the model chosen for this submission and its session to the desktop host', async () => {
-    const options = { threadId: 'thread-A', clientSessionId: 'session-A' };
+    const options = { threadId: 'thread-A', clientSessionId: 'session-A', resume: true, forceResume: true };
     await desktopBridge.runModelTask('继续', 'composer-model', options);
     expect(mockedInvoke).toHaveBeenCalledWith('run_model_task', { prompt: '继续', model: 'composer-model', ...options });
   });
@@ -163,5 +163,97 @@ describe('desktopBridge', () => {
 
     mockedInvoke.mockResolvedValueOnce(0);
     expect(await desktopBridge.hostNowMs()).toBeUndefined();
+  });
+
+  it('forwards task workspace occupancy notices with normalized occupant details', async () => {
+    let capturedHandler: ((event: { payload?: unknown }) => void) | undefined;
+    mockedListen.mockImplementationOnce(async (_eventName, handler) => {
+      capturedHandler = handler as (event: { payload?: unknown }) => void;
+      return () => undefined;
+    });
+
+    const received: Array<{
+      clientSessionId: string;
+      workspace: string;
+      mode: 'shared_primary' | 'blocked';
+      stage: 'startup_preflight' | 'workspace_claim';
+      reason: string;
+      occupants: Array<{ sessionId: string; runId?: string; pid?: number; promptPreview?: string }>;
+    }> = [];
+    await desktopBridge.listenTaskWorkspaceOccupancy((notice) => received.push(notice));
+    capturedHandler?.({ payload: { clientSessionId: 's1', workspace: '' } });
+    capturedHandler?.({
+      payload: {
+        clientSessionId: 's2',
+        workspace: 'D:/notes',
+        mode: 'shared_primary',
+        stage: 'startup_preflight',
+        reason: '非 git 目录',
+        occupants: [
+          { sessionId: 'holder-1', runId: 'run-1', pid: 1234, promptPreview: '整理笔记' },
+          { sessionId: '' }
+        ]
+      }
+    });
+    expect(received).toEqual([
+      {
+        clientSessionId: 's2',
+        workspace: 'D:/notes',
+        mode: 'shared_primary',
+        stage: 'startup_preflight',
+        reason: '非 git 目录',
+        occupants: [
+          { sessionId: 'holder-1', runId: 'run-1', pid: 1234, promptPreview: '整理笔记' }
+        ]
+      }
+    ]);
+  });
+
+  it('invokes reveal_in_file_manager in native mode and rejects in web preview', async () => {
+    mockedInvoke.mockResolvedValueOnce(undefined);
+    await desktopBridge.revealInFileManager('C:\\Users\\User\\hmCodex-local\\dda.exe');
+    expect(mockedInvoke).toHaveBeenLastCalledWith('reveal_in_file_manager', {
+      path: 'C:\\Users\\User\\hmCodex-local\\dda.exe'
+    });
+
+    mockedIsTauri.mockReturnValue(false);
+    await expect(desktopBridge.revealInFileManager('C:\\Users\\User\\dda.exe')).rejects.toThrow('请在桌面应用中打开产物所在目录');
+  });
+
+  it('invokes open_artifact_path and requests 12MB limit for HTML workspace previews', async () => {
+    mockedIsTauri.mockReturnValue(true);
+    mockedInvoke.mockResolvedValueOnce(undefined);
+    await desktopBridge.openArtifactPath('C:\\Users\\User\\hmCodex-local\\docs\\artifacts\\demo.mp4');
+    expect(mockedInvoke).toHaveBeenLastCalledWith('open_artifact_path', {
+      path: 'C:\\Users\\User\\hmCodex-local\\docs\\artifacts\\demo.mp4'
+    });
+
+    mockedInvoke.mockResolvedValueOnce({
+      relativePath: 'docs/artifacts/demo.html',
+      content: '<html></html>',
+      contentDigest: 'sha256:abc',
+      totalBytes: 13,
+      truncated: false,
+      binary: false
+    });
+    await desktopBridge.readWorkspaceFile('docs/artifacts/demo.html');
+    expect(mockedInvoke).toHaveBeenLastCalledWith('read_workspace_file', {
+      relativePath: 'docs/artifacts/demo.html',
+      maxBytes: 12 * 1024 * 1024
+    });
+
+    mockedInvoke.mockResolvedValueOnce({
+      relativePath: 'README.md',
+      content: '# hi',
+      contentDigest: 'sha256:def',
+      totalBytes: 4,
+      truncated: false,
+      binary: false
+    });
+    await desktopBridge.readWorkspaceFile('README.md');
+    expect(mockedInvoke).toHaveBeenLastCalledWith('read_workspace_file', {
+      relativePath: 'README.md',
+      maxBytes: 262144
+    });
   });
 });

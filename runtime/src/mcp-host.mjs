@@ -204,10 +204,15 @@ export class McpGovernedHost {
                   method: 'POST',
                   path: `/mcp/${remoteName}`
                 };
+                const leaseContext = {
+                  ...context,
+                  toolName: name,
+                  ...(input && typeof input === 'object' ? { mcpArguments: input } : {})
+                };
                 let lease;
                 let effectStarted = false;
                 try {
-                  lease = await leaseProvider({ capability: CAPABILITIES.NETWORK, request, context });
+                  lease = await leaseProvider({ capability: CAPABILITIES.NETWORK, request, context: leaseContext });
                   if (!lease) throw new SafetyError(SAFETY_ERROR_CODES.LEASE_REQUIRED);
                   if (monitor && typeof monitor.authorize === 'function') {
                     await monitor.authorize(ACTIONS.NETWORK, request, lease);

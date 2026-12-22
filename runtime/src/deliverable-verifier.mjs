@@ -13,12 +13,27 @@ const prefixPresentationStyleCue = /(?:pptx?|powerpoint|演示文稿|幻灯片|�
 const inputCue = /(?:\b(?:from|based on|using|by reading|read|inspect|about|explaining|summarizing|without changing)\b|基于|根据|参照|读取|使用(?!的)|不要修改|不改动|(?:已有|现有|既有)(?:的)?\s*(?:生成|导出|构建)?脚本|(?:运行|执行|调用)\s*(?:生成|导出|构建)脚本)/iu;
 const destinationCue = /(?:\b(?:as|into|named|called|save to|output to)\b|另存为|保存到|保存为|输出到|命名为|文件名为)/giu;
 const names = /[`“"']([^`”"'<>|\r\n]+?\.[a-z][a-z0-9]{0,11})[`”"']|((?:[a-z]:[\\/]|[\\/]{1,2})?(?:[\p{L}\p{N}_.@+-]+[\\/])*[\p{L}\p{N}_.@+-]+\.[a-z][a-z0-9]{0,11})(?![\p{Script=Latin}\d_])/giu;
-const documentationRequest = /(?:\b(?:how (?:do|to|can)|explain|instructions? (?:on|for)|do not|don't|without|never)\b|如何|怎样|怎么|请勿|不要|不用|无需|不必|示例命令|命令示例)/iu;
+const metadataLabelClause = /^\s*[-*•]?\s*(?:目标任务(?:标题)?|任务标题|原始任务|诊断目标|排查目标|用户补充(?:的)?(?:现场)?现象|现场现象|titleQuery)\s*[:：]/iu;
+const documentationRequest = /(?:\b(?:how (?:do|to|can)|why|whether|what\s+if|explain|instructions? (?:on|for)|do not|don't|without|never)\b|如何|怎样|怎么|为什么|为何|是否|有没有|请勿|不要|不用|无需|不必|示例命令|命令示例)/iu;
 const presentationKind = /(?:\b(?:pptx?|slide decks?|slides|powerpoint|presentations?)\b|演示文稿|幻灯片|胶片|PPTX?)/iu;
 const artifactKind = /(?:微?短剧|短视频|宣传片|宣传视频|介绍视频|演示视频|教学视频|视频|动画|网页|网站|前端页面|交互页面|演示页面|单页应用|小游戏|网页游戏|互动游戏|游戏|海报|交互(?:式)?(?:演示|demo|原型)|演示\s*demo|原型页|看板|仪表盘|\b(?:short\s+dramas?|micro[- ]?dramas?|promo\s+videos?|demo\s+videos?|videos?|animations?|web\s*pages?|websites?|web\s*apps?|landing\s+pages?|html\s+pages?|mini[- ]?games?|games?|posters?|interactive\s+demos?|prototypes?|dashboards?)\b)/iu;
-const nonDeliverableQuestionOrInspect = /(?:[?？]\s*$|^\s*(?:请|帮我|帮忙)?\s*(?:检查|核验|校验|验证|查看|看看|看一下|读取|分析|总结|梳理|评估|审查|评审|评价|解释|说明|回答|列出|比较|对比|排查|诊断|定位|修复|修好|修正|提交|推送|合并|拉取|编译|构建|打包|运行|执行|测试|安装)\b|^\s*(?:please\s+)?(?:check|verify|inspect|read|review|audit|explain|summari[sz]e|analy[sz]e|compare|diagnose|debug|fix|repair|commit|push|merge|pull|build|compile|run|test|install|what\s+is|why\s+|can\s+you\s+explain)\b)/iu;
-const freshCreationCue = /(?:(?:重新|再)?(?:制作|生成|创建|新建|产出|重做|重写|开发|打造|搭建|渲染)|(?:做|写|画|拍|录|编|出|整)(?:一|新|另)?(?:个|份|部|套|版|篇|段|支|张|页|款)|\b(?:create|generate|produce|make|build|author|develop|render|write)\s+(?:a|an|the|my|our|one|new|another)\s+)/iu;
-const chatOnlyObjectCue = /(?:总结|摘要|分析|说明|解释|回复|回答|问题|建议|意见|评论|评价|审查|清单|列表|诗|诗歌|邮件草稿|文案|话术|范文|作文|征文|文章|散文|记叙文|议论文|读后感|观后感|演讲稿|发言稿|主持稿|心得|体会|周记|日记|故事|提纲|大纲|草稿|书信|信件|\b(?:summary|analysis|explanation|reply|answer|response|review|comment|list|question|poem|essay|composition|article|speech|outline|draft|letter|story|fix|patch|commit\s+message)\b)/iu;
+const analysisPrefixVerb = /(?:(?:分析|解析|剖析|调研|研究|拆解|梳理|盘点|评估|评测|评审|审查|审计|评价|检视|核查|核对|核验|校验|检查|排查|诊断|定位|追踪|复盘|总结|归纳|概括|对比|比较|解读|解释|说明)(?!报告|结果|结论|文档|总结|内容|数据|清单|表格|意见|建议|说明|摘要|稿)|了解|查看|看看|看一下|看下|查一下|查下|阅读|读取|\b(?:analy[sz]e|analy[sz]ing|investigate|investigating|research|researching|inspect|inspecting|audit|auditing|review|reviewing|evaluate|evaluating|assess|assessing|compare|comparing|contrast|diagnose|diagnosing|debug|debugging|trace|tracing|examine|examining|explain|explaining|describe|describing|summari[sz]e|summari[sz]ing|understand|check|checking|verify|verifying)\b)/giu;
+const sequentialTransitionCue = /(?:[,，]|(?:并且|并|然后|接着|顺便|顺手|同时|另外|之后|完成后|完后|完再)(?:请|帮我|直接)?|\b(?:and\s+then|and|then)\b)/iu;
+const negatedOrComponentPrefix = /(?:\b(?:script|function|tool|example|instructions?|code|module|service|handler|pipeline|workflow|class|method|component|process|step|stage|logic|system|command|job|task|agent|gate|check|verifier|builder)\s+(?:that|to|which)\s*$|(?:脚本|函数|程序|工具|模块|代码|逻辑|流程|链路|组件|服务|系统|机制|门禁|规则|方法|类|任务|步骤).{0,16}(?:用于|用来|能够|可以|会|如何|怎么|为什么)\s*$|(?:没有|未|未能|无法|不能|不会|没法)\s*$|\b(?:not|doesn't|does\s+not|didn't|did\s+not|cannot|can't|failed\s+to|failing\s+to|unable\s+to|won't|will\s+not|refuses?\s+to)\s*$)/iu;
+const attributiveVerbTail = /^\s*(?:的|后|时|中|前|过程|流程|逻辑|原理|机制|链路|代码|源码|实现|失败|报错|异常|错误|问题|卡顿|慢|耗时|日志|结果)/u;
+const metaProcessObjectTail = /(?:的\s*(?:[\u4e00-\u9fff]{0,4})?(?:流程|逻辑|原理|机制|链路|过程|步骤|代码|源码|实现|问题|原因|根因|报错|错误|异常|失败|故障|瓶颈|性能|耗时|质量|效果|行为|规则|门禁|策略|方式|方法|情况|现状|差异|区别|风险|架构|设计)|(?:失败|报错|异常|出错|卡顿|乱码|崩了|崩溃|很慢|太慢|没(?:有)?生效|不生效|不工作|打不开|有没有问题)(?:了|吗|的原因|的问题)?|\b(?:fails?|failed|failing|errors?|throws?|crashes?|hangs?|broken|bug|issue|problem|reason|cause|logic|flow|pipeline|mechanism|behavior|behaviour))\s*(?:吗|呢|是什么|在哪里|怎么回事|[?？])*\s*$/iu;
+const subjectFileBefore = /(?:关于|针对|对于|有关|介绍|分析|解析|剖析|排查|检查|审查|审计|评审|评估|对比|比较|阅读|读取|\b(?:of|about|regarding|for|on)\b)\s*$/iu;
+const subjectFileAfter = /^\s*(?:的\s*(?:[\u4e00-\u9fff]{0,6})?(?:分析|解析|剖析|审查|审计|评审|评估|评测|诊断|排查|复盘|总结|摘要|对比|比较|解读|解释|说明|报告|意见|建议|结论|洞察|方案|问题|原因|根因|流程|逻辑|原理|机制|链路|结构|架构|设计|实现|代码|性能|质量|风险|差异|区别|状态|内容|字段|结果)|(?:中|里|内)的)/u;
+const analysisReportHeadZh = /(?:分析|解析|剖析|调研|研究|评估|评测|评审|审查|审计|评价|诊断|排查|复盘|总结|摘要|归纳|概括|对比|比较|解读|解释|说明|结论|建议|意见|洞察|方案|报告|清单|列表|指南|教程|文章|文档)(?:报告|结论|总结|结果|建议|意见|清单|说明|文章)?\s*(?:给我|出来|看看|一下|吧)?\s*$/u;
+const analysisTopicBeforeEn = /\b(?:analysis|review|audit|assessment|evaluation|diagnosis|diagnostic|summary|report|comparison|explanation|breakdown|overview|study|investigation|critique|findings|recommendations?)\b.{0,30}\b(?:of|about|for|on|regarding)\b/iu;
+const nonDeliverableQuestionOrInspect = /(?:[?？]\s*$|^\s*(?:(?:请|帮我|帮忙|麻烦)?\s*(?:先|再)?\s*)?(?:检查|核验|校验|验证|核查|核对|查看|看看|看一下|看下|查一下|查下|读取|读一下|阅读|分析|解析|剖析|调研|研究|拆解|总结|归纳|概括|梳理|盘点|评估|评测|审查|审计|评审|评价|检视|解读|解释|说明|介绍|了解|回答|列出|比较|对比|排查|诊断|定位|追踪|复盘|修复|修好|修正|提交|推送|合并|拉取|编译|构建|打包|运行|执行|测试|安装)|^\s*(?:please\s+)?(?:check|verify|inspect|read|review|audit|explain|describe|summari[sz]e|analy[sz]e|investigate|research|evaluate|assess|compare|contrast|diagnose|debug|trace|examine|understand|fix|repair|commit|push|merge|pull|build|compile|run|test|install|what\s+is|why\s+|how\s+(?:does|do|is|are|can|to)|can\s+you\s+(?:explain|analy[sz]e|check|review|inspect))\b)/iu;
+const freshCreationCue = /(?:(?:重新|再)?(?:制作|生成|创建|新建|产出|重做|重写|开发|打造|搭建|渲染)|(?:做|写|画|拍|录|编|(?<!给)出|整)(?:一|新|另)?(?:个|份|部|套|版|篇|段|支|张|页|款)|\b(?:create|generate|produce|make|build|author|develop|render|write)\s+(?:a|an|the|my|our|one|new|another)\s+)/iu;
+const chatOnlyObjectCue = /(?:总结|摘要|分析|说明|解释|回复|回答|问题|建议|意见|评论|评价|审查|审计|评审|评估|评测|诊断|排查|复盘|调研|对比|比较|结论|洞察|方案|报告|计划|规划|路线图|思路|指南|教程|解读|剖析|盘点|梳理|概览|总览|备忘|纪要|清单|列表|诗|诗歌|邮件草稿|文案|话术|范文|作文|征文|文章|散文|记叙文|议论文|读后感|观后感|演讲稿|发言稿|主持稿|心得|体会|周记|日记|故事|提纲|大纲|草稿|书信|信件|\b(?:summary|analysis|explanation|reply|answer|response|review|audit|assessment|evaluation|diagnosis|diagnostic|investigation|research|comparison|conclusion|findings|recommendation|insight|proposal|report|plan|roadmap|guide|overview|breakdown|notes|memo|minutes|comment|list|question|poem|essay|composition|article|speech|outline|draft|letter|story|fix|patch|commit\s+message)\b)/iu;
+const concreteNonChatObjectCue = /(?:脚本|工具|程序|插件|播客|音频|视频|短剧|网页|网站|游戏|海报|图表|看板|仪表盘|原型|\b(?:scripts?|tools?|programs?|plugins?|podcasts?|audio|videos?|dramas?|web\s*pages?|websites?|games?|posters?|diagrams?|dashboards?|prototypes?|apps?|bots?|cli|servers?|apis?)\b)\s*$/iu;
+const explicitMutationCue = /(?:修复|修好|修正|修改|改动|改一下|改代码|重构|打补丁|新增|添加|删除|移除|替换|更新|提交|推送|合并|拉取|编译|构建|打包|安装|部署|运行(?!流程|逻辑|机制|原理|状态|环境|日志|时)|执行(?!流程|逻辑|路径|链路|顺序|过程|结果|状态|日志|记录|模型|机制|细节|原理)|测试(?!用例|覆盖率|报告|结果|日志|逻辑|框架|文件)|写(?:一个|个)?(?:脚本|测试|单测|函数|类|组件|模块|接口)|\b(?:fix|repair|patch|edit|modify|update|change|refactor|implement|add|remove|delete|commit|push|merge|build|compile|package|install|deploy|run|execute|test)\b)/iu;
+const analysisIntentCue = /(?:分析|解析|剖析|调研|研究|拆解|梳理|盘点|评估|评测|评审|审查|审计|评价|检视|核查|核对|核验|校验|检查|排查|诊断|定位|追踪|复盘|总结|归纳|概括|对比|比较|解读|解释|说明|洞察|了解|查看|看看|看一下|看下|查一下|查下|\b(?:analy[sz]e|analy[sz]ing|analysis|investigate|investigating|investigation|research|researching|inspect|inspecting|audit|auditing|review|reviewing|evaluate|evaluating|evaluation|assess|assessing|assessment|compare|comparing|comparison|contrast|diagnose|diagnosing|diagnosis|diagnostic|trace|tracing|examine|examining|explain|explaining|explanation|describe|summari[sz]e|summary|understand|check|checking|verify|verifying|findings|insights?)\b)/iu;
+const READONLY_EXECUTION_PROFILES = new Set(['workspace-readonly', 'external-lookup', 'mixed-source-readonly']);
+const NON_DELIVERABLE_TASK_INTENTS = new Set(['analysis', 'inspect', 'query', 'readonly', 'diagnostics']);
 const buildArtifactObjectCue = /^\s*(?:(?:一个|一份|一下|新版|新的|最新的|可运行的)\s*)*(?:(?:本|这个|当前|该)?(?:项目|仓库|应用|桌面|客户端|软件|程序)(?:的)?\s*)?(?:(?:windows|win(?:32|64)?|macos|darwin|linux|x64|x86_64|arm64|aarch64|release|debug|nsis|msi|wix|dmg|appimage|deb|rpm|tauri|桌面|本地|正式|发行|最新)(?:版)?\s*){0,4}(?:安装包|安装程序|可执行文件|可执行程序|二进制(?:文件)?|发行包|构建产物|编译产物|\b(?:installers?|setup(?:\.exe)?|exe|msi|nsis|dmg|deb|rpm|appimage|binar(?:y|ies)|executables?|build\s+artifacts?|bundles?)\b)\s*$/iu;
 const verificationSidecarPath = /(?:^|\/)\.codex-tmp\/|\.(?:verify|check|audit|lint|test-report)\.json$|\.(?:log|tmp)$/iu;
 const deliverableFilePath = /\.(?:mp4|webm|mov|mkv|avi|mp3|wav|ogg|m4a|html?|svg|png|jpe?g|webp|gif|pdf|pptx?|docx?|xlsx?|csv|tsv|md|txt)$/iu;
@@ -40,13 +55,28 @@ function quantity(token) {
   return total + digit;
 }
 
+function isSubordinateToAnalysis(prefix) {
+  let lastEnd = -1;
+  for (const match of prefix.matchAll(analysisPrefixVerb)) {
+    lastEnd = match.index + match[0].length;
+  }
+  if (lastEnd < 0) return false;
+  return !sequentialTransitionCue.test(prefix.slice(lastEnd));
+}
+
 function outputPaths(clause) {
   const cues = [...clause.matchAll(destinationCue)];
-  const tail = cues.length ? clause.slice(cues.at(-1).index + cues.at(-1)[0].length) : clause;
+  const hasExplicitDestination = cues.length > 0;
+  const tail = hasExplicitDestination ? clause.slice(cues.at(-1).index + cues.at(-1)[0].length) : clause;
   const outputs = tail.split(inputCue, 1)[0];
   const paths = [];
   let previousEnd;
   for (const match of outputs.matchAll(names)) {
+    if (!hasExplicitDestination) {
+      const before = outputs.slice(0, match.index);
+      const after = outputs.slice(match.index + match[0].length);
+      if (subjectFileBefore.test(before) || subjectFileAfter.test(after)) continue;
+    }
     const gap = previousEnd === undefined ? '' : outputs.slice(previousEnd, match.index).replace(/（[^（）]*）|\([^()]*\)/gu, '');
     if (previousEnd !== undefined && !/^[\s,，、]*(?:(?:and|also|和|与|以及|及)\s*)*[\s,，、]*$/iu.test(gap)) break;
     paths.push((match[1] ?? match[2]).replaceAll('\\', '/').replace(/^\.\//u, ''));
@@ -76,19 +106,79 @@ function slideRequirements(prompt) {
 
 export function isFreshCreationPrompt(prompt) {
   const cleaned = String(prompt ?? '').replace(/```[\s\S]*?```/gu, '').trim();
-  if (!cleaned || nonDeliverableQuestionOrInspect.test(cleaned)) return false;
+  if (!cleaned || /[?？]\s*$/u.test(cleaned)) return false;
   for (const clause of cleaned.split(/[。；;！？\n]|(?<=\w)\.\s+/u)) {
     const trimmed = clause.trim();
-    if (!trimmed) continue;
+    if (!trimmed || metadataLabelClause.test(trimmed)) continue;
     const match = freshCreationCue.exec(trimmed);
     if (!match) continue;
     const prefix = trimmed.slice(0, match.index);
-    if (documentationRequest.test(prefix)) continue;
+    if (documentationRequest.test(prefix)
+      || negatedOrComponentPrefix.test(prefix)
+      || isSubordinateToAnalysis(prefix)) continue;
+    if (nonDeliverableQuestionOrInspect.test(trimmed) && !sequentialTransitionCue.test(prefix)) continue;
     const tail = trimmed.slice(match.index + match[0].length).split(inputCue, 1)[0];
-    if (chatOnlyObjectCue.test(tail) || buildArtifactObjectCue.test(tail)) continue;
+    if (attributiveVerbTail.test(tail) || metaProcessObjectTail.test(tail)) continue;
+    if (buildArtifactObjectCue.test(tail)) continue;
+    const headTail = tail.split(/\b(?:of|about|for|on|regarding)\b/iu, 1)[0].trim();
+    if (chatOnlyObjectCue.test(headTail) && !concreteNonChatObjectCue.test(headTail)) continue;
     return true;
   }
   return false;
+}
+
+export function isAnalysisPrompt(prompt) {
+  const cleaned = String(prompt ?? '').replace(/```[\s\S]*?```/gu, '').trim();
+  if (!cleaned) return false;
+  const body = cleaned
+    .split(/\r?\n/u)
+    .filter((line) => !metadataLabelClause.test(line))
+    .join('\n')
+    .trim();
+  if (!body) return false;
+  return analysisIntentCue.test(body);
+}
+
+export function classifyTaskDeliverableIntent(prompt) {
+  const cleaned = String(prompt ?? '').replace(/```[\s\S]*?```/gu, '').trim();
+  const specs = requestedDeliverables(cleaned);
+  if (specs.length > 0) {
+    return {
+      intent: 'deliverable',
+      skipDeliverableCheck: false,
+      specs,
+      checkStaleReuse: false,
+      reasonCode: 'EXPLICIT_DELIVERABLE_REQUEST'
+    };
+  }
+  const freshCreation = isFreshCreationPrompt(cleaned);
+  const analysisIntent = isAnalysisPrompt(cleaned);
+  const textWithoutNames = cleaned.replace(names, ' ');
+  if (analysisIntent && !freshCreation && !explicitMutationCue.test(textWithoutNames)) {
+    return {
+      intent: 'analysis',
+      skipDeliverableCheck: true,
+      specs: [],
+      checkStaleReuse: false,
+      reasonCode: 'ANALYSIS_INTENT_SKIP_DELIVERABLE'
+    };
+  }
+  if (freshCreation) {
+    return {
+      intent: 'deliverable',
+      skipDeliverableCheck: false,
+      specs: [],
+      checkStaleReuse: true,
+      reasonCode: 'FRESH_CREATION_REQUEST'
+    };
+  }
+  return {
+    intent: 'general',
+    skipDeliverableCheck: true,
+    specs: [],
+    checkStaleReuse: false,
+    reasonCode: 'NO_DELIVERABLE_REQUESTED'
+  };
 }
 
 const isVerificationSidecar = (filePath) => verificationSidecarPath.test(key(filePath));
@@ -117,6 +207,7 @@ export function requestedDeliverables(prompt) {
   const strippedPrompt = String(prompt ?? '').replace(/```[\s\S]*?```/gu, '');
   const promptIsQuestion = /[?？]\s*$/u.test(strippedPrompt.trim());
   for (const clause of strippedPrompt.split(/[。；;！？\n]|(?<=\w)\.\s+/u)) {
+    if (metadataLabelClause.test(clause)) continue;
     // In 已有生成脚本 and 新建生成脚本, 生成 describes the script. Keep
     // the outer creation verb (if any) and the name in its object.
     const commands = [...clause.matchAll(makeOutput)].filter(match => {
@@ -127,26 +218,41 @@ export function requestedDeliverables(prompt) {
     for (const [i, match] of commands.entries()) {
       const prefix = clause.slice(0, match.index);
       if (documentationRequest.test(prefix)
-        || /\b(?:script|function|tool|example|instructions?)\s+(?:that|to|which)\s*$|(?:脚本|函数|程序|工具).{0,16}(?:用于|用来|能够|可以)\s*$/iu.test(prefix)) continue;
+        || negatedOrComponentPrefix.test(prefix)
+        || isSubordinateToAnalysis(prefix)) continue;
       let tail = clause.slice(match.index + match[0].length, commands[i + 1]?.index);
+      if (attributiveVerbTail.test(tail)) continue;
       if (/^convert$/iu.test(match[0])) {
         const target = /\b(?:to|into)\b\s+(.+)$/iu.exec(tail);
         if (!target) continue;
         tail = target[1];
       }
       if (/^\s*(?:a |an |the )?(?:script|function|tool|example|instructions?)\s+(?:that|to|which)\b|^(?:一个|一段|个)?(?:脚本|函数|程序|工具)[，,\s]*(?:用于|用来|能够|可以)/iu.test(tail)) continue;
+      const hasDestinationCue = destinationCue.test(tail);
+      destinationCue.lastIndex = 0;
+      if (!hasDestinationCue && metaProcessObjectTail.test(tail.split(inputCue, 1)[0])) continue;
       const named = outputPaths(tail);
       for (const path of named) paths.add(path);
       activeDecks = named.filter(path => extname(path).toLowerCase() === '.pptx');
       const object = tail.split(inputCue, 1)[0].replace(names, ' ');
       const formatNames = new Set();
-      if (presentationKind.test(object)
+      const presMatch = presentationKind.exec(object);
+      const presBefore = presMatch ? object.slice(0, presMatch.index) : '';
+      const presIsTopic = Boolean(presMatch) && (
+        /(?:关于|针对|对于|有关)\s*$/iu.test(presBefore)
+        || (/(?:介绍|解释)\s*$/iu.test(presBefore)
+          && /(?:的|中|里).*?(?:分析|解析|调研|评估|审查|审计|诊断|排查|总结|对比|解读|解释|说明|报告|问题|流程|逻辑|原理|机制|结构|代码|质量|性能)\s*$/u.test(clause.slice(match.index + match[0].length)))
+        || analysisTopicBeforeEn.test(presBefore)
+      );
+      if ((presMatch && !presIsTopic)
         || (/\bdeck\b/iu.test(object) && /\bslides?\b/iu.test(tail))
         || (named.length === 0 && prefixPresentationStyleCue.test(prefix))) formatNames.add('pptx');
       for (const token of object.matchAll(/\b(json|csv|tsv|txt|md|pdf|docx|xlsx|excel|word|html|svg|mp4|webm)\b/giu)) {
         const term = token[1].toLowerCase();
         const after = object.slice(token.index + term.length);
         const before = object.slice(0, token.index);
+        if (analysisTopicBeforeEn.test(before)) continue;
+        if (/(?:关于|针对|对于|有关)\s*$/iu.test(before)) continue;
         const fileNoun = /^\s*(?:files?\b|documents?\b|reports?\b|workbooks?\b|spreadsheets?\b|pages?\b|videos?\b|diagrams?\b|文件|文档|报告|工作簿|表格|页面|网页|视频|短剧|成片|动画|图|图表|架构图|流程图|矢量图)/iu.test(after);
         const listEnd = /^\s*(?:$|[,.，。]|各一[份个]|and\b|和|与)/iu.test(after);
         if (!fileNoun && (!listEnd || /(?:介绍|解释|关于|\b(?:about|for))\s*$/iu.test(before))) continue;
@@ -159,10 +265,16 @@ export function requestedDeliverables(prompt) {
         formats.set(format, Math.max(formats.get(format) ?? 1, count ? quantity(count[1]) : 1));
         if (format === 'pptx' && !activeDecks.length) activeDecks.push('.pptx');
       }
-      if (!promptIsQuestion && !nonDeliverableQuestionOrInspect.test(clause.trim())
+      if (!promptIsQuestion && (!nonDeliverableQuestionOrInspect.test(clause.trim()) || sequentialTransitionCue.test(prefix))
         && named.length === 0 && formatNames.size === 0 && !artifactLabel) {
         const artifactMatch = artifactKind.exec(object);
-        if (artifactMatch) artifactLabel = artifactMatch[0].trim();
+        if (artifactMatch) {
+          const artBefore = object.slice(0, artifactMatch.index);
+          const artAfter = object.slice(artifactMatch.index + artifactMatch[0].length);
+          const artIsTopic = (/(?:的|中|里)/u.test(artAfter) && analysisReportHeadZh.test(artAfter))
+            || analysisTopicBeforeEn.test(artBefore);
+          if (!artIsTopic) artifactLabel = artifactMatch[0].trim();
+        }
       }
       appendRules(tail);
     }
@@ -357,9 +469,34 @@ export function checkpointDeliverables({ events = [], sourceRunId, checkpointDig
   return [...facts.values()];
 }
 
-export async function prepareDeliverableVerification({ prompt, declaredSpecs, resolveFile, startedAtMs, recoveredFiles = [], recordFile }) {
-  const specs = Array.isArray(declaredSpecs) ? declaredSpecs : requestedDeliverables(prompt);
-  const checkStaleReuse = !Array.isArray(declaredSpecs) && specs.length === 0 && isFreshCreationPrompt(prompt);
+export async function prepareDeliverableVerification({
+  prompt,
+  declaredSpecs,
+  taskIntent,
+  executionProfile,
+  skipDeliverableCheck = false,
+  resolveFile,
+  startedAtMs,
+  recoveredFiles = [],
+  recordFile
+}) {
+  const skipByIntent = skipDeliverableCheck === true
+    || NON_DELIVERABLE_TASK_INTENTS.has(String(taskIntent ?? '').toLowerCase())
+    || READONLY_EXECUTION_PROFILES.has(String(executionProfile ?? '').toLowerCase());
+  const classified = Array.isArray(declaredSpecs) || skipByIntent
+    ? undefined
+    : classifyTaskDeliverableIntent(prompt);
+  const specs = skipByIntent
+    ? []
+    : Array.isArray(declaredSpecs)
+      ? declaredSpecs
+      : classified?.skipDeliverableCheck
+        ? []
+        : (classified?.specs ?? []);
+  const checkStaleReuse = !skipByIntent
+    && !Array.isArray(declaredSpecs)
+    && specs.length === 0
+    && classified?.checkStaleReuse === true;
   const promptPaths = [...String(prompt ?? '').matchAll(names)].map(match => key(match[1] ?? match[2]));
   const baseline = new Map();
   for (const { path } of specs) {

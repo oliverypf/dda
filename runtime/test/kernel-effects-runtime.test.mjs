@@ -156,7 +156,7 @@ test('kernel unavailable (non-Linux identity): read-only tools only, no discrete
   assert.ok(advertised.length > 0, result.stderr);
   // Only read-only inspection tools are advertised; no kernel bridge, no
   // discrete write/patch/test/shell/network.
-  assert.ok(advertised.every((name) => /^hmc_(workspace_x2e_(list|read|focus)|file_x2e_diff)$/u.test(name)), names);
+  assert.ok(advertised.every((name) => /^(workspace__(list|read|focus)|file__diff)$/u.test(name)), names);
   assert.match(JSON.stringify(payload.harness?.errors ?? []), /TOOL_NOT_FOUND/);
   assert.equal(await exists(join(workspace, 'notes.txt')), false);
 });
@@ -168,9 +168,9 @@ test('kernel effects stay unavailable when the resident kernel attach is disable
   });
   const names = advertised.join(',');
   assert.ok(advertised.length > 0, result.stderr);
-  assert.doesNotMatch(names, /kernel_x2e_host_request/u, names);
-  assert.ok(advertised.every((name) => /^hmc_workspace_x2e_(list|read|focus)$/u.test(name)
-    || name === 'hmc_file_x2e_diff'), names);
+  assert.doesNotMatch(names, /kernel__host_request|kernel_x2e_host_request/u, names);
+  assert.ok(advertised.every((name) => /^workspace__(list|read|focus)$/u.test(name)
+    || name === 'file__diff'), names);
   assert.match(JSON.stringify(lastJsonLine(result.stdout).harness?.errors ?? []), /TOOL_NOT_FOUND/u);
   assert.equal(await exists(join(workspace, 'notes.txt')), false);
 });

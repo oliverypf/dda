@@ -1,6 +1,6 @@
 const VALUE_FLAGS = new Set([
   '--format', '--config', '--data-dir', '--workspace', '--timeout-ms', '--prompt', '--prompt-file',
-  '--execution-mode', '--approval-mode', '--model', '--thread-id',
+  '--execution-mode', '--approval-mode', '--model', '--vision-model', '--reasoning-effort', '--thread-id',
   '--title', '--tool', '--input', '--output', '--from', '--strategy',
   '--run-id', '--reason', '--status', '--limit', '--before',
   '--record-type', '--record-id', '--memory-id', '--statement',
@@ -15,7 +15,7 @@ const VALUE_FLAGS = new Set([
   '--default-owner', '--default-repo', '--health-path', '--allow-write',
   '--read-only-tools', '--allowed-tools', '--connectors-config', '--config-json'
 ]);
-const BOOLEAN_FLAGS = new Set(['--help', '--version', '--quiet', '--verbose', '--resume', '--apply', '--verification-only', '--overwrite', '--disabled', '--clear-secret', '--strict-lease-commands']);
+const BOOLEAN_FLAGS = new Set(['--help', '--version', '--quiet', '--verbose', '--resume', '--force-resume', '--strict-recovery', '--apply', '--verification-only', '--overwrite', '--disabled', '--clear-secret', '--strict-lease-commands']);
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const camel = (flag) => flag.slice(2).replace(/-([a-z])/gu, (_, letter) => letter.toUpperCase());
@@ -67,6 +67,14 @@ export function parseCli(argv) {
   }
   if (options.accessMode !== undefined && !['CONTROLLED', 'REQUIRE_APPROVAL', 'FULL_ACCESS'].includes(options.accessMode)) {
     throw Object.assign(new Error('ARGUMENT_INVALID'), { code: 'ARGUMENT_INVALID' });
+  }
+  if (options.reasoningEffort !== undefined) {
+    const normalizedEffort = String(options.reasoningEffort).trim().toLowerCase();
+    const mappedEffort = normalizedEffort === 'none' ? 'off' : normalizedEffort;
+    if (!['auto', 'off', 'low', 'medium', 'high', 'max'].includes(mappedEffort)) {
+      throw Object.assign(new Error('ARGUMENT_INVALID'), { code: 'ARGUMENT_INVALID' });
+    }
+    options.reasoningEffort = mappedEffort;
   }
   if (options.limit !== undefined && !/^[1-9][0-9]*$/u.test(options.limit)) {
     throw Object.assign(new Error('ARGUMENT_INVALID'), { code: 'ARGUMENT_INVALID' });

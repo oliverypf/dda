@@ -90,4 +90,45 @@ describe('approval review formatting', () => {
     expect(approvalPreviewText({ ...review, filePreview: '+partial', filePreviewTruncated: true }).truncated).toBe(true);
     expect(approvalPreviewTruncation(review)).toContain('修改内容预览已截断');
   });
+
+  it('formats network request approvals with URL, headers/body preview, and never misclassifies URL path as file write', () => {
+    const withPreview = {
+      capability: 'network.request',
+      toolName: 'network.request',
+      scheme: 'https',
+      host: 'api.example.com',
+      port: 8443,
+      method: 'POST',
+      path: '/v1/search?q=hello',
+      networkUrl: 'https://api.example.com:8443/v1/search?q=hello',
+      networkPreview: '请求：POST https://api.example.com:8443/v1/search?q=hello\n请求体（15 字节）：\n{\n  "q": "hello"\n}'
+    };
+    expect(approvalPreviewTitle(withPreview)).toBe('网络请求详情');
+    expect(approvalReviewBlock(withPreview)).toBe('');
+    expect(approvalPreviewText(withPreview)).toEqual({
+      text: withPreview.networkPreview,
+      truncated: false,
+      missing: false
+    });
+
+    const legacyHostPath = {
+      capability: 'network.request',
+      scheme: 'https',
+      host: 'docs.example.com',
+      method: 'GET',
+      path: '/guide/intro'
+    };
+    expect(approvalPreviewTitle(legacyHostPath)).toBe('网络请求详情');
+    expect(approvalReviewBlock(legacyHostPath)).toBe('');
+    expect(approvalPreviewText(legacyHostPath)).toEqual({
+      text: '请求：GET https://docs.example.com/guide/intro',
+      truncated: false,
+      missing: false
+    });
+
+    expect(approvalReviewBlock({ capability: 'network.request' })).toContain('缺少网络请求目标地址');
+    expect(approvalPreviewText({ capability: 'network.request' }).missing).toBe(true);
+    expect(approvalReviewBlock({ ...withPreview, networkPreviewTruncated: true })).toContain('预览已截断');
+    expect(approvalPreviewTruncation(withPreview)).toContain('网络请求预览已截断');
+  });
 });

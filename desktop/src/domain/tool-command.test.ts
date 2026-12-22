@@ -4,11 +4,14 @@ import {
   commandLineForToolEvent,
   diagnosticHintForToolEvent,
   exitCodeLabelForToolEvent,
+  extractDeliverableArtifacts,
   failureSummaryForToolEvent,
   formatPatchMatchCountReason,
+  formatToolStepDuration,
   groupConversationTimelineEntries,
   isRedundantProcessFailureMessage,
   isSearchCommandNoMatchEvent,
+  networkTargetForToolEvent,
   outputTailForToolEvent,
   pathBadgeText,
   pathForToolEvent,
@@ -139,7 +142,13 @@ describe('pathBadgeText', () => {
 
 describe('WORKSPACE_REASON_LABELS', () => {
   it('localizes the path failure codes', () => {
+    expect(WORKSPACE_REASON_LABELS.WORKSPACE_CLAIM_FAILED).toContain('工作区准备失败');
+    expect(WORKSPACE_REASON_LABELS.WORKSPACE_CLAIM_TIMEOUT).toContain('超时');
+    expect(WORKSPACE_REASON_LABELS.WORKSPACE_HOST_UNAVAILABLE).toContain('工作区宿主');
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_NOT_FOUND).toBe('工作区中未找到该路径，请先查看目录并使用实际相对路径。');
+    expect(WORKSPACE_REASON_LABELS.SAFETY_WORKSPACE_NOT_FOUND).toBe('工作区中未找到该路径，请先查看目录并使用实际相对路径。');
+    expect(WORKSPACE_REASON_LABELS.SAFETY_WORKSPACE_PARENT_NOT_FOUND).toContain('上级目录不存在');
+    expect(WORKSPACE_REASON_LABELS.SAFETY_PROTECTED_PATH).toContain('受保护');
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_PATH_FORBIDDEN).toContain('相对路径');
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_INVALID_PATH).toContain('..');
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_EXCLUDED_PATH).toContain('排除');
@@ -154,6 +163,8 @@ describe('WORKSPACE_REASON_LABELS', () => {
     expect(toolActionLabel('presentation.build')).toBe('生成演示文稿');
     expect(toolActionLabel('presentation.inspect_style')).toBe('提取演示文稿样式');
     expect(toolActionLabel('drama.build')).toBe('生成短剧视频');
+    expect(toolActionLabel('drama.character_bible')).toBe('查阅短剧角色档案');
+    expect(toolActionLabel('drama.visual_review')).toBe('视觉审校人物一致性');
     expect(toolActionLabel('skill.list')).toBe('查看技能列表');
     expect(toolActionLabel('skill.get')).toBe('读取技能详情');
     expect(toolActionLabel('skill.create')).toBe('创建技能');
@@ -173,6 +184,10 @@ describe('WORKSPACE_REASON_LABELS', () => {
 describe('tool outcome classification', () => {
   it('distinguishes expected workspace misses and blocked actions from hard failures', () => {
     expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'WORKSPACE_NOT_FOUND' })).toBe('EXPECTED_MISS');
+    expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'SAFETY_WORKSPACE_NOT_FOUND' })).toBe('EXPECTED_MISS');
+    expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'SAFETY_WORKSPACE_PARENT_NOT_FOUND' })).toBe('EXPECTED_MISS');
+    expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'SAFETY_PROTECTED_PATH' })).toBe('BLOCKED');
+    expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'SAFETY_WORKSPACE_PATH_FORBIDDEN' })).toBe('BLOCKED');
     expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'PATCH_MATCH_COUNT' })).toBe('EXPECTED_MISS');
     expect(toolOutcomeClassForEvent({ ok: false, errorCode: 'SEARCH_NO_MATCH' })).toBe('EXPECTED_MISS');
     expect(toolOutcomeClassForEvent({
@@ -313,6 +328,100 @@ describe('Codex-style consecutive tool-step grouping', () => {
     expect(endedRun[0].kind === 'tool-group' && endedRun[0].autoOpen).toBe(false);
   });
 
+  it('merges multi-round completed thinking and tool steps into one collapsed bar while keeping active thinking open', () => {
+    const thinkingItem = (id: string, startMs: number, endMs?: number, status: TimelineItem['status'] = 'COMPLETE'): TimelineItem => ({
+      itemId: id,
+      runId: 'run-1',
+      kind: 'AGENT',
+      title: '思考过程',
+      body: `reasoning ${id}`,
+      status,
+      createdAtMs: startMs,
+      thinking: true,
+      thinkingLabel: '思考过程',
+      ...(endMs !== undefined ? { thinkingCompletedAtMs: endMs } : {})
+    });
+
+    const items: TimelineItem[] = [
+      thinkingItem('think-r1', 1_000, 5_000),
+      toolItem({ itemId: 's1', toolName: 'workspace.list', createdAtMs: 5_100 }),
+      toolItem({ itemId: 's2', toolName: 'workspace.list', targetPath: 'docs', createdAtMs: 5_200 }),
+      thinkingItem('think-r2', 6_000, 8_000),
+      toolItem({ itemId: 's3', toolName: 'workspace.read', targetPath: 'README.md', createdAtMs: 8_100 }),
+      toolItem({ itemId: 's4', toolName: 'workspace.read', targetPath: 'package.json', createdAtMs: 8_200 }),
+      toolItem({ itemId: 's5', toolName: 'workspace.find', targetPath: 'src', createdAtMs: 8_300 }),
+      thinkingItem('think-r3', 9_000, 11_000),
+      toolItem({ itemId: 's6', toolName: 'workspace.read', targetPath: 'desktop/package.json', createdAtMs: 11_100 }),
+      toolItem({ itemId: 's7', toolName: 'workspace.find', targetPath: 'desktop', createdAtMs: 11_200 }),
+      toolItem({ itemId: 's8', toolName: 'workspace.search', targetPath: 'dda', createdAtMs: 11_300 }),
+      thinkingItem('think-r4', 12_000, undefined, 'STREAMING')
+    ];
+
+    const entries = groupConversationTimelineEntries(items, { liveTaskActive: true });
+    expect(entries).toHaveLength(2);
+    expect(entries[0].kind).toBe('tool-group');
+    if (entries[0].kind !== 'tool-group') throw new Error('expected tool-group');
+    expect(entries[0].key).toBe('think-r1');
+    expect(entries[0].autoOpen).toBe(false);
+    expect(entries[0].status).toBe('COMPLETE');
+    expect(entries[0].items).toHaveLength(11);
+    expect(entries[0].summaryLabel).toBe('已完成 8 项操作 · 思考 3 次（8 秒） · 查看工作区目录 ×2、读取工作区文件 ×3、查找工作区文件 ×2 等');
+    expect(entries[0].summaryLabel).not.toContain('tool');
+    expect(entries[1]).toEqual({ kind: 'item', key: 'think-r4', item: items[11] });
+  });
+
+  it('keeps active trailing tool batch separate from earlier completed rounds and preserves single-round standalone items', () => {
+    const t1: TimelineItem = {
+      itemId: 't1', runId: 'run-1', kind: 'AGENT', title: '思考过程', body: 'r1',
+      status: 'COMPLETE', createdAtMs: 1_000, thinking: true, thinkingCompletedAtMs: 5_000
+    };
+    const s1 = toolItem({ itemId: 's1', toolName: 'workspace.read', status: 'STREAMING', createdAtMs: 5_100 });
+    const singleRound = groupConversationTimelineEntries([t1, s1], { liveTaskActive: true });
+    expect(singleRound.map((e) => `${e.kind}:${e.key}`)).toEqual(['item:t1', 'item:s1']);
+
+    const t2: TimelineItem = {
+      itemId: 't2', runId: 'run-1', kind: 'AGENT', title: '思考过程', body: 'r2',
+      status: 'COMPLETE', createdAtMs: 6_000, thinking: true, thinkingCompletedAtMs: 8_000
+    };
+    const multiRound = groupConversationTimelineEntries([
+      t1,
+      toolItem({ itemId: 's1', toolName: 'workspace.list', createdAtMs: 5_100 }),
+      toolItem({ itemId: 's2', toolName: 'workspace.read', createdAtMs: 5_200 }),
+      t2,
+      toolItem({ itemId: 's3', toolName: 'workspace.read', createdAtMs: 8_100 }),
+      toolItem({ itemId: 's4', toolName: 'workspace.search', status: 'STREAMING', createdAtMs: 8_200 })
+    ], { liveTaskActive: true });
+    expect(multiRound.map((e) => `${e.kind}:${e.key}`)).toEqual(['tool-group:t1', 'tool-group:s3']);
+    if (multiRound[0].kind === 'tool-group' && multiRound[1].kind === 'tool-group') {
+      expect(multiRound[0].autoOpen).toBe(false);
+      expect(multiRound[0].summaryLabel).toBe('已完成 2 项操作 · 思考 2 次（6 秒） · 查看工作区目录、读取工作区文件');
+      expect(multiRound[1].autoOpen).toBe(true);
+      expect(multiRound[1].stepProgressLabel).toBe('2/2');
+    }
+
+    const reply: TimelineItem = {
+      itemId: 'agent-1', runId: 'run-1', kind: 'AGENT', title: 'dda', body: '完成。',
+      status: 'STREAMING', createdAtMs: 9_000
+    };
+    const afterReply = groupConversationTimelineEntries([
+      t1,
+      toolItem({ itemId: 's1', toolName: 'workspace.list', createdAtMs: 5_100 }),
+      t2,
+      toolItem({ itemId: 's2', toolName: 'workspace.read', createdAtMs: 8_100 }),
+      reply
+    ], { liveTaskActive: true });
+    expect(afterReply.map((e) => `${e.kind}:${e.key}`)).toEqual(['tool-group:t1', 'item:agent-1']);
+    if (afterReply[0].kind === 'tool-group') {
+      expect(afterReply[0].autoOpen).toBe(false);
+      expect(afterReply[0].items).toHaveLength(4);
+    }
+
+    const pureThinking = groupConversationTimelineEntries([t1, t2], { liveTaskActive: false });
+    expect(pureThinking).toHaveLength(1);
+    expect(pureThinking[0].kind === 'tool-group' && pureThinking[0].summaryLabel).toBe('已思考 2 次（6 秒）');
+    expect(pureThinking[0].kind === 'tool-group' && pureThinking[0].autoOpen).toBe(false);
+  });
+
   it('surfaces awaiting-approval and error counts without merging across different runIds or kernel.exec', () => {
     const s1 = toolItem({ itemId: 't1', toolName: 'workspace.read', targetPath: 'package.json', runId: 'run-a' });
     const s2 = toolItem({ itemId: 't2', toolName: 'shell.execute', commandText: 'npm test', status: 'PENDING', awaitingApproval: true, runId: 'run-a' });
@@ -367,5 +476,107 @@ describe('Codex-style consecutive tool-step grouping', () => {
   it('localizes TOOL_INVALID_INPUT and TOOL_INVALID_INPUT_JSON labels cleanly', () => {
     expect(WORKSPACE_REASON_LABELS.TOOL_INVALID_INPUT).toBe('工具参数无效');
     expect(WORKSPACE_REASON_LABELS.TOOL_INVALID_INPUT_JSON).toBe('工具参数不是合法 JSON');
+  });
+
+  it('extracts and surfaces network request targets in timeline badges and group summaries', () => {
+    expect(networkTargetForToolEvent('network.request', {
+      scheme: 'https',
+      host: 'api.example.com',
+      port: 8443,
+      method: 'POST',
+      path: '/v1/items?limit=10'
+    })).toEqual({
+      target: 'POST https://api.example.com:8443/v1/items?limit=10',
+      display: 'POST https://api.example.com:8443/v1/items?limit=10'
+    });
+    expect(networkTargetForToolEvent('web.fetch', { url: 'https://docs.example.com/start' }).target)
+      .toBe('https://docs.example.com/start');
+    expect(networkTargetForToolEvent('web.search', { query: 'HarmonyOS ArkTS', engine: 'bing' }).target)
+      .toBe('HarmonyOS ArkTS [bing]');
+    expect(networkTargetForToolEvent('browser.interact', { browserAction: 'click e3' }).target)
+      .toBe('click e3');
+
+    const netStep = toolItem({
+      itemId: 't-net',
+      toolName: 'network.request',
+      status: 'STREAMING',
+      awaitingApproval: true,
+      networkTarget: 'GET https://api.example.com/status'
+    });
+    expect(toolStepTargetBadge(netStep)).toBe('GET https://api.example.com/status');
+    const grouped = groupConversationTimelineEntries([
+      toolItem({ itemId: 't-prev', toolName: 'workspace.list' }),
+      netStep
+    ], { liveTaskActive: true });
+    expect(grouped[0].kind).toBe('tool-group');
+    if (grouped[0].kind === 'tool-group') {
+      expect(grouped[0].summaryLabel).toBe('等待批准 · 发送网络请求 GET https://api.example.com/status');
+    }
+  });
+
+  it('formats tool step duration alongside output character count', () => {
+    expect(formatToolStepDuration(undefined)).toBe('');
+    expect(formatToolStepDuration(42)).toBe('42ms');
+    expect(formatToolStepDuration(2210)).toBe('2.2s');
+    expect(formatToolStepDuration(125000)).toBe('2m 5s');
+    expect(toolStepOutputMeta(toolItem({
+      itemId: 't-dur',
+      toolName: 'shell.execute',
+      status: 'COMPLETE',
+      body: '已完成：执行命令 · 输出 2,788 字符',
+      durationMs: 2210
+    }))).toBe('2.2s · 2,788 字符');
+  });
+
+  it('extracts deliverable artifact links prioritizing runnable staged output and resolving relative paths', () => {
+    const body = [
+      '- 命令：`npm run build:windows:full-local`（工作目录：`desktop`）',
+      '- 可执行文件：`desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe`',
+      '- 可直接运行目录产物：`C:\\Users\\User\\AppData\\Local\\dda\\desktop-builds\\build-1\\dda-desktop.exe`'
+    ].join('\n');
+    const artifacts = extractDeliverableArtifacts(body, 'C:\\Users\\User\\hmCodex-local');
+    expect(artifacts).toEqual([
+      {
+        label: '可直接运行目录产物',
+        path: 'C:\\Users\\User\\AppData\\Local\\dda\\desktop-builds\\build-1\\dda-desktop.exe',
+        resolvedPath: 'C:\\Users\\User\\AppData\\Local\\dda\\desktop-builds\\build-1\\dda-desktop.exe',
+        fileName: 'dda-desktop.exe'
+      },
+      {
+        label: '可执行文件',
+        path: 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe',
+        resolvedPath: 'C:\\Users\\User\\hmCodex-local\\desktop\\src-tauri\\target\\x86_64-pc-windows-msvc\\release\\dda-desktop.exe',
+        fileName: 'dda-desktop.exe'
+      }
+    ]);
+  });
+
+  it('extracts drama deliverable artifacts from Markdown tables and promotes drama.build in collapsed summary', () => {
+    const tableBody = [
+      '| 产物 | 路径 | 说明 |',
+      '| --- | --- | --- |',
+      '| 成片 | `docs/artifacts/dda-short-drama-intro.mp4` | 1280×720, 16:9 |',
+      '| 交互母带 | `docs/artifacts/dda-short-drama-intro.html` | 离线可播放 |',
+      '| 字幕 | `docs/artifacts/dda-short-drama-intro.srt` | 同步时间轴 |'
+    ].join('\n');
+    const artifacts = extractDeliverableArtifacts(tableBody, 'C:\\Users\\User\\hmCodex-local');
+    expect(artifacts.map((a) => `${a.label}:${a.fileName}`)).toEqual([
+      '成片:dda-short-drama-intro.mp4',
+      '交互母带:dda-short-drama-intro.html',
+      '字幕:dda-short-drama-intro.srt'
+    ]);
+
+    const items: TimelineItem[] = [
+      toolItem({ itemId: 's1', toolName: 'workspace.repo_overview', createdAtMs: 100 }),
+      toolItem({ itemId: 's2', toolName: 'workspace.find', createdAtMs: 200 }),
+      toolItem({ itemId: 's3', toolName: 'workspace.read_many', createdAtMs: 300 }),
+      toolItem({ itemId: 's4', toolName: 'workspace.read', createdAtMs: 400 }),
+      toolItem({ itemId: 's5', toolName: 'drama.build', targetPath: 'docs/artifacts/dda-short-drama-intro.mp4', createdAtMs: 500 })
+    ];
+    const grouped = groupConversationTimelineEntries(items, { liveTaskActive: false });
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0].kind).toBe('tool-group');
+    if (grouped[0].kind !== 'tool-group') throw new Error('expected tool-group');
+    expect(grouped[0].summaryLabel).toContain('生成短剧视频');
   });
 });

@@ -58,13 +58,20 @@ export const READONLY_WORKSPACE_TOOLS = Object.freeze([
   'workspace.inspect_binary',
   'workspace.git_log',
   'workspace.repo_overview',
+  'presentation.inspect',
   'presentation.inspect_style',
+  'presentation.plan_storyline',
+  'presentation.content_review',
+  'drama.plan_script',
+  'drama.character_bible',
+  'drama.script_review',
   'kernel.workspace_list',
   'kernel.workspace_read',
   'kernel.workspace_focus',
   'kernel.workspace_grep',
   'kernel.workspace_find',
   'kernel.workspace_inspect_binary',
+  'ocr.extract_text',
   'user.clarify'
 ]);
 
@@ -129,6 +136,15 @@ const READONLY_SAFE_COUNCIL_TOOLS = Object.freeze([
   'council.get'
 ]);
 
+const READONLY_SAFE_DIAGNOSTICS_TOOLS = Object.freeze([
+  'diagnostics.list_tasks',
+  'diagnostics.inspect_task',
+  'diagnostics.get_event_detail',
+  'diagnostics.read_process_log',
+  'diagnostics.read_host_logs',
+  'diagnostics.diagnose_task'
+]);
+
 const isReadOnlyConnectorTool = (toolName, definition) => definition?.readOnly === true
   && (toolName === 'connector.list' || toolName.startsWith('connector.'));
 
@@ -138,6 +154,7 @@ export const executionToolAllowed = (profile, toolName, definition) => {
       || READONLY_SAFE_SUBAGENT_TOOLS.includes(toolName)
       || READONLY_SAFE_SKILL_TOOLS.includes(toolName)
       || READONLY_SAFE_COUNCIL_TOOLS.includes(toolName)
+      || READONLY_SAFE_DIAGNOSTICS_TOOLS.includes(toolName)
       || isReadOnlyConnectorTool(toolName, definition)
       || (definition?.readOnly === true && (toolName === 'browser.open' || toolName.startsWith('mcp.')));
   }
@@ -145,12 +162,14 @@ export const executionToolAllowed = (profile, toolName, definition) => {
     return LOOKUP_TOOLS.includes(toolName)
       || READONLY_SAFE_SKILL_TOOLS.includes(toolName)
       || READONLY_SAFE_COUNCIL_TOOLS.includes(toolName)
+      || READONLY_SAFE_DIAGNOSTICS_TOOLS.includes(toolName)
       || isReadOnlyConnectorTool(toolName, definition);
   }
   if (profile === EXECUTION_PROFILE_READONLY) {
     return READONLY_WORKSPACE_TOOLS.includes(toolName) || READONLY_SAFE_SUBAGENT_TOOLS.includes(toolName)
       || READONLY_SAFE_SKILL_TOOLS.includes(toolName)
       || READONLY_SAFE_COUNCIL_TOOLS.includes(toolName)
+      || READONLY_SAFE_DIAGNOSTICS_TOOLS.includes(toolName)
       || isReadOnlyConnectorTool(toolName, definition);
   }
   return true;

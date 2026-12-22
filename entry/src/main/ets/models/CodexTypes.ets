@@ -48,6 +48,11 @@ export interface ImageAttachment {
   mime: string;
 }
 
+export interface MessageWebSource {
+  url: string;
+  title?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: MessageRole;
@@ -60,6 +65,10 @@ export interface ChatMessage {
   toolName?: string;
   createdAtMs?: number;
   runId?: string;
+  durationMs?: number;
+  networkTarget?: string;
+  webSources?: MessageWebSource[];
+  modelLabel?: string;
 }
 
 export interface ApprovalRequest {
@@ -111,6 +120,8 @@ export interface SessionEvent {
   usage?: ModelUsage;
   durationMs?: number;
   routingJson?: string;
+  networkTarget?: string;
+  webSourcesJson?: string;
 }
 
 export type SessionEventListener = (event: SessionEvent) => void;

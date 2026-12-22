@@ -115,4 +115,74 @@ describe('LiveTimeline', () => {
     second.update([makeItem('new-1')]);
     expect(container.querySelector('.second')?.textContent).toBe('new-1');
   });
+
+  it('keeps merged completed group collapsed even if standalone thinking item was user-toggled open', () => {
+    const timeline = new LiveTimeline(
+      container,
+      (entry) => {
+        if (entry.kind === 'item') {
+          if (entry.item.thinking) {
+            return `<article class="timeline-item timeline-thinking-item" data-item-id="${entry.item.itemId}"><details class="timeline-thinking-details" data-auto-open="false"><summary class="timeline-thinking-summary">${entry.item.title}</summary><div class="timeline-thinking-body">${entry.item.body}</div></details></article>`;
+          }
+          return `<article class="timeline-item timeline-tool-step" data-item-id="${entry.item.itemId}">${entry.item.body}</article>`;
+        }
+        return `<article class="timeline-item timeline-tool-group" data-item-id="${entry.key}"><details class="timeline-tool-group-details" data-auto-open="${entry.autoOpen ? 'true' : 'false'}" ${entry.autoOpen ? 'open' : ''}><summary class="timeline-tool-group-summary">${entry.summaryLabel}</summary><div class="timeline-tool-group-list">${entry.items.map((item) => (
+          item.thinking
+            ? `<div class="timeline-tool-row timeline-thinking-row" data-item-id="${item.itemId}"><details class="timeline-thinking-row-details" data-detail-key="think:${item.itemId}"><summary>${item.title}</summary><div>${item.body}</div></details></div>`
+            : `<div class="timeline-tool-row" data-item-id="${item.itemId}">${item.body}</div>`
+        )).join('')}</div></details></article>`;
+      },
+      () => {},
+      () => {},
+      () => true
+    );
+
+    const t1: TimelineItem = {
+      itemId: 'think-1',
+      runId: 'run-1',
+      kind: 'AGENT',
+      title: '思考过程',
+      body: 'Round 1 reasoning',
+      status: 'COMPLETE',
+      createdAtMs: 1_000,
+      thinking: true,
+      thinkingCompletedAtMs: 4_000
+    };
+    const s1: TimelineItem = {
+      itemId: 'step-1',
+      runId: 'run-1',
+      kind: 'STATUS',
+      title: '读取工作区文件',
+      body: '读取 README.md',
+      toolName: 'workspace.read',
+      status: 'STREAMING',
+      createdAtMs: 4_100
+    };
+
+    timeline.update([t1, s1]);
+    const standaloneDetails = container.querySelector<HTMLDetailsElement>('.timeline-thinking-details');
+    expect(standaloneDetails).not.toBeNull();
+    standaloneDetails!.dataset.userToggled = '1';
+    standaloneDetails!.open = true;
+
+    const s1Done: TimelineItem = { ...s1, status: 'COMPLETE' };
+    const t2Streaming: TimelineItem = {
+      itemId: 'think-2',
+      runId: 'run-1',
+      kind: 'AGENT',
+      title: '思考过程',
+      body: 'Round 2 reasoning',
+      status: 'STREAMING',
+      createdAtMs: 5_000,
+      thinking: true
+    };
+    timeline.update([t1, s1Done, t2Streaming]);
+
+    const groupDetails = container.querySelector<HTMLDetailsElement>('.timeline-tool-group-details');
+    expect(groupDetails).not.toBeNull();
+    expect(groupDetails!.open).toBe(false);
+    expect(groupDetails!.dataset.userToggled).toBeUndefined();
+    const innerThinking = container.querySelector<HTMLDetailsElement>('details[data-detail-key="think:think-1"]');
+    expect(innerThinking?.open).toBe(true);
+  });
 });

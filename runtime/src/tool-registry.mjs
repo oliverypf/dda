@@ -19,7 +19,7 @@ import { TOOL_OUTCOME_CLASSES, classifyToolFailure, isSearchCommandNoMatch } fro
 
 const OBJECT_TAG = '[object Object]';
 const MAX_SCHEMA_DEPTH = 24;
-const MAX_SCHEMA_NODES = 512;
+const MAX_SCHEMA_NODES = 2048;
 const DEFAULT_MAX_OUTPUT_BYTES = MAX_BOUNDED_OUTPUT;
 const DEFAULT_MAX_OUTPUT_CHARS = MAX_BOUNDED_OUTPUT;
 
@@ -58,6 +58,7 @@ const DEFINITION_KEYS = new Set([
   'id',
   'description',
   'inputSchema',
+  'promptSchema',
   'outputSchema',
   'normalizeInput',
   'handler',
@@ -111,22 +112,65 @@ const freeze = (value, seen = new WeakSet()) => {
   return Object.freeze(value);
 };
 
-const isJsonValue = (value, seen = new WeakSet()) => {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
-  if (typeof value === 'number') return Number.isFinite(value);
-  if (typeof value !== 'object') return false;
-  if (seen.has(value)) return false;
+const formatSafeDiagKey = (key) => {
+  const clean = String(key ?? '').replace(/[\u0000-\u001f\u007f\r\n]+/gu, ' ').slice(0, 64);
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(clean) ? `.${clean}` : `[${JSON.stringify(clean)}]`;
+};
+
+export const findFirstInvalidJsonIssue = (value, path = '$', seen = new WeakSet()) => {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return null;
+  if (typeof value === 'number') {
+    return Number.isFinite(value)
+      ? null
+      : { path, valueType: 'number', reason: Number.isNaN(value) ? 'NaN' : 'non-finite number' };
+  }
+  if (typeof value !== 'object') {
+    return { path, valueType: typeof value, reason: `unsupported type ${typeof value}` };
+  }
+  if (seen.has(value)) {
+    return { path, valueType: Array.isArray(value) ? 'array' : 'object', reason: 'circular reference' };
+  }
   seen.add(value);
   if (Array.isArray(value)) {
-    const valid = value.every((child) => isJsonValue(child, seen));
+    for (let i = 0; i < value.length; i += 1) {
+      if (!(i in value)) {
+        seen.delete(value);
+        return { path: `${path}[${i}]`, valueType: 'undefined', reason: 'sparse array hole' };
+      }
+      const childIssue = findFirstInvalidJsonIssue(value[i], `${path}[${i}]`, seen);
+      if (childIssue) {
+        seen.delete(value);
+        return childIssue;
+      }
+    }
     seen.delete(value);
-    return valid;
+    return null;
   }
-  if (!isPlainObject(value)) return false;
-  const valid = ownKeys(value).every((key) => isSafePropertyName(key) && isJsonValue(value[key], seen));
+  if (!isPlainObject(value)) {
+    seen.delete(value);
+    const rawCtor = value?.constructor?.name;
+    const ctorName = typeof rawCtor === 'string' && /^[A-Za-z0-9_$]{1,64}$/u.test(rawCtor)
+      ? rawCtor
+      : 'NonPlainObject';
+    return { path, valueType: ctorName, reason: `non-plain object (${ctorName})` };
+  }
+  for (const key of ownKeys(value)) {
+    const childPath = `${path}${formatSafeDiagKey(key)}`;
+    if (!isSafePropertyName(key)) {
+      seen.delete(value);
+      return { path: childPath, valueType: 'unsafe_key', reason: `unsafe property name ${key}` };
+    }
+    const childIssue = findFirstInvalidJsonIssue(value[key], childPath, seen);
+    if (childIssue) {
+      seen.delete(value);
+      return childIssue;
+    }
+  }
   seen.delete(value);
-  return valid;
+  return null;
 };
+
+const isJsonValue = (value) => findFirstInvalidJsonIssue(value) === null;
 
 const jsonEqual = (left, right) => {
   try {
@@ -460,6 +504,17 @@ const normalizeDefinition = (definition) => {
   if (!inputSchema.type || (Array.isArray(inputSchema.type) ? !inputSchema.type.includes('object') : inputSchema.type !== 'object')) {
     fail(TOOL_ERROR_CODES.INVALID_SCHEMA, 'inputSchema root must include object type');
   }
+  let promptSchema;
+  if (definition.promptSchema !== undefined) {
+    if (!isPlainObject(definition.promptSchema) || !isJsonValue(definition.promptSchema)) {
+      fail(TOOL_ERROR_CODES.INVALID_SCHEMA, 'promptSchema must be a JSON object');
+    }
+    const rootTypes = Array.isArray(definition.promptSchema.type) ? definition.promptSchema.type : [definition.promptSchema.type];
+    if (!rootTypes.includes('object')) {
+      fail(TOOL_ERROR_CODES.INVALID_SCHEMA, 'promptSchema root must include object type');
+    }
+    promptSchema = clone(definition.promptSchema, TOOL_ERROR_CODES.INVALID_SCHEMA, 'promptSchema cannot be cloned');
+  }
   const outputSchema = definition.outputSchema === undefined ? undefined : normalizeSchema(definition.outputSchema, 'outputSchema');
   if (hasOwn(definition, 'normalizeInput') && definition.normalizeInput !== undefined && typeof definition.normalizeInput !== 'function') {
     fail(TOOL_ERROR_CODES.INVALID_DEFINITION, 'normalizeInput must be a function');
@@ -471,6 +526,7 @@ const normalizeDefinition = (definition) => {
     name,
     description: definition.description ?? '',
     inputSchema,
+    ...(promptSchema === undefined ? {} : { promptSchema }),
     ...(outputSchema === undefined ? {} : { outputSchema }),
     readOnly: definition.readOnly !== false,
     ...(definition.metadata === undefined ? {} : { metadata: clone(definition.metadata, TOOL_ERROR_CODES.INVALID_DEFINITION, 'metadata cannot be cloned') }),
@@ -484,6 +540,7 @@ const publicDefinition = (definition) => {
     name: definition.name,
     description: definition.description,
     inputSchema: clone(definition.inputSchema, TOOL_ERROR_CODES.INVALID_DEFINITION, 'schema cannot be cloned'),
+    ...(definition.promptSchema === undefined ? {} : { promptSchema: clone(definition.promptSchema, TOOL_ERROR_CODES.INVALID_DEFINITION, 'promptSchema cannot be cloned') }),
     ...(definition.outputSchema === undefined ? {} : { outputSchema: clone(definition.outputSchema, TOOL_ERROR_CODES.INVALID_DEFINITION, 'schema cannot be cloned') }),
     readOnly: definition.readOnly,
     ...(definition.metadata === undefined ? {} : { metadata: clone(definition.metadata, TOOL_ERROR_CODES.INVALID_DEFINITION, 'metadata cannot be cloned') })
@@ -561,6 +618,13 @@ export class ToolRegistry {
 
   async #invoke(name, input = {}, context = undefined, { allowHidden = false } = {}) {
     const startedAt = Date.now();
+    const suppressOnInvocation = context?.suppressOnInvocation === true;
+    const handlerContext = context && typeof context === 'object' && 'suppressOnInvocation' in context
+      ? (() => {
+          const { suppressOnInvocation: _ignored, ...rest } = context;
+          return rest;
+        })()
+      : context;
     let inputDigest;
     let invocationCallbackFailed = false;
     try {
@@ -579,7 +643,7 @@ export class ToolRegistry {
 
       let value;
       try {
-        value = await tool.handler(effectiveInput, context);
+        value = await tool.handler(effectiveInput, handlerContext);
       } catch (error) {
         if (error instanceof ToolRegistryError) throw error;
         // Preserve structured probe/domain codes (WORKSPACE_*, EXCERPT_*, SAFETY_*, …).
@@ -593,7 +657,24 @@ export class ToolRegistry {
           : undefined;
         const code = fromCode ?? fromMessage;
         const details = isPlainObject(error?.details) ? error.details : undefined;
-        if (code) throw new ToolRegistryError(code, error.message.includes(':') ? error.message.slice(code.length + 1) : '', details);
+        if (code) {
+          const rawMsg = typeof error?.message === 'string' ? error.message : '';
+          const causeCode = typeof error?.causeCode === 'string' && /^[A-Z0-9_]{2,64}$/u.test(error.causeCode.trim())
+            ? error.causeCode.trim()
+            : typeof error?.cause?.code === 'string' && /^[A-Z0-9_]{2,64}$/u.test(error.cause.code.trim())
+              ? error.cause.code.trim()
+              : undefined;
+          const detailMsg = rawMsg.startsWith(`${code}:`)
+            ? rawMsg.slice(code.length + 1)
+            : rawMsg.includes(':')
+              ? rawMsg.slice(rawMsg.indexOf(':') + 1)
+              : (causeCode ?? '');
+          const wrapped = new ToolRegistryError(code, detailMsg, details);
+          if (causeCode) wrapped.causeCode = causeCode;
+          if (error?.timedOut === true) wrapped.timedOut = true;
+          if (Number.isInteger(error?.timeoutMs) && error.timeoutMs >= 1) wrapped.timeoutMs = error.timeoutMs;
+          throw wrapped;
+        }
         throw new ToolRegistryError(TOOL_ERROR_CODES.HANDLER_FAILED, 'handler failed', { name });
       }
       const failAfterEffect = (code, message, details = {}) => {
@@ -602,7 +683,14 @@ export class ToolRegistry {
         }
         fail(code, message, { name, ...details });
       };
-      if (!isJsonValue(value)) failAfterEffect(TOOL_ERROR_CODES.INVALID_OUTPUT, 'output must be JSON data');
+      const invalidJson = findFirstInvalidJsonIssue(value);
+      if (invalidJson) {
+        failAfterEffect(
+          TOOL_ERROR_CODES.INVALID_OUTPUT,
+          `output must be JSON data (at ${invalidJson.path}: ${invalidJson.reason})`,
+          { path: invalidJson.path, valueType: invalidJson.valueType, reason: invalidJson.reason }
+        );
+      }
       let serialized;
       try {
         serialized = JSON.stringify(value);
@@ -633,7 +721,7 @@ export class ToolRegistry {
         }
         throw error;
       }
-      if (this.#onInvocation) {
+      if (this.#onInvocation && !suppressOnInvocation) {
         // A valid result with ok:false (e.g. a timed-out process) is an
         // operation failure — never record it as a successful invocation.
         const processTool = ['shell.execute', 'test.execute'].includes(name);
@@ -662,6 +750,32 @@ export class ToolRegistry {
         const failureSummary = processTool && value?.ok === false && !searchNoMatch
           ? formatProcessFailureSummary(value, processFailureReceipt ?? {})
           : '';
+        const valueErrorCode = value?.ok === false && typeof value?.errorCode === 'string' && /^[A-Z][A-Z0-9_]{1,96}$/u.test(value.errorCode)
+          ? value.errorCode
+          : undefined;
+        const resolvedErrorCode = searchNoMatch ? 'SEARCH_NO_MATCH' : valueErrorCode;
+        const resolvedOutcomeClass = searchNoMatch
+          ? TOOL_OUTCOME_CLASSES.EXPECTED_MISS
+          : value?.ok === false
+            ? (typeof value?.outcomeClass === 'string' && value.outcomeClass
+                ? value.outcomeClass
+                : classifyToolFailure({ errorCode: resolvedErrorCode }))
+            : undefined;
+        const valueMessage = value?.ok === false && typeof value?.message === 'string' && value.message.trim()
+          ? value.message.trim().slice(0, 400)
+          : undefined;
+        const valueNextAction = value?.ok === false && typeof value?.nextAction === 'string' && value.nextAction.trim()
+          ? value.nextAction.trim().slice(0, 120)
+          : undefined;
+        const valueHttpStatus = value?.ok === false && Number.isInteger(value?.status) && value.status >= 100 && value.status <= 599
+          ? value.status
+          : undefined;
+        const valueReason = value?.ok === false && typeof value?.reason === 'string' && value.reason.trim()
+          ? value.reason.trim().slice(0, 200)
+          : undefined;
+        const valueCauseCode = value?.ok === false && typeof value?.causeCode === 'string' && /^[A-Z0-9_]{2,64}$/u.test(value.causeCode.trim())
+          ? value.causeCode.trim()
+          : undefined;
         const summary = Object.freeze({
           name,
           ok: value?.ok === false ? false : true,
@@ -676,11 +790,21 @@ export class ToolRegistry {
           ...(processTool && typeof safeInput?.cwd === 'string' && safeInput.cwd
             ? { cwd: safeInput.cwd.slice(0, 300) } : {}),
           ...(typeof safeInput?.path === 'string' && safeInput.path ? { path: safeInput.path.slice(0, 512) } : {}),
-          ...(searchNoMatch ? { errorCode: 'SEARCH_NO_MATCH', outcomeClass: TOOL_OUTCOME_CLASSES.EXPECTED_MISS } : {}),
+          ...networkSummaryFields(name, safeInput),
+          ...(resolvedErrorCode ? { errorCode: resolvedErrorCode } : {}),
+          ...(valueCauseCode ? { causeCode: valueCauseCode } : {}),
+          ...(resolvedOutcomeClass ? { outcomeClass: resolvedOutcomeClass } : {}),
+          ...(valueMessage ? { message: valueMessage } : {}),
+          ...(valueNextAction ? { nextAction: valueNextAction } : {}),
+          ...(valueHttpStatus !== undefined ? { httpStatus: valueHttpStatus } : {}),
+          ...(valueReason ? { reason: valueReason } : {}),
           ...(failureSummary ? { failureSummary } : {}),
           ...(outputTail ? { outputTail } : {}),
           ...(value?.timedOut === true ? { timedOut: true } : {}),
           ...(value?.aborted === true ? { aborted: true } : {}),
+          ...(value?.circuitBroken === true ? { circuitBroken: true } : {}),
+          ...(Number.isInteger(value?.consecutiveFailures) && value.consecutiveFailures >= 1
+            ? { consecutiveFailures: value.consecutiveFailures } : {}),
           ...(Number.isInteger(value?.timeoutMs) && value.timeoutMs >= 1 ? { timeoutMs: value.timeoutMs } : {}),
           ...(Number.isInteger(value?.exitCode) ? { exitCode: value.exitCode } : {}),
           ...(Number.isInteger(value?.processDurationMs) && value.processDurationMs >= 0 ? { processDurationMs: value.processDurationMs } : {}),
@@ -693,8 +817,13 @@ export class ToolRegistry {
       }
       return result;
     } catch (error) {
-      if (this.#onInvocation && !invocationCallbackFailed) {
+      if (this.#onInvocation && !invocationCallbackFailed && !suppressOnInvocation) {
         const processTool = ['shell.execute', 'test.execute'].includes(name);
+        const errorCauseCode = typeof error?.causeCode === 'string' && /^[A-Z0-9_]{2,64}$/u.test(error.causeCode.trim())
+          ? error.causeCode.trim()
+          : typeof error?.cause?.code === 'string' && /^[A-Z0-9_]{2,64}$/u.test(error.cause.code.trim())
+            ? error.cause.code.trim()
+            : undefined;
         const summary = Object.freeze({
           name: typeof name === 'string' ? name : String(name),
           ok: false,
@@ -706,7 +835,11 @@ export class ToolRegistry {
           ...(processTool && typeof input?.cwd === 'string' && input.cwd
             ? { cwd: input.cwd.slice(0, 300) } : {}),
           ...(typeof input?.path === 'string' && input.path ? { path: input.path.slice(0, 512) } : {}),
+          ...networkSummaryFields(name, input),
           errorCode: safeInvocationErrorCode(error),
+          ...(errorCauseCode ? { causeCode: errorCauseCode } : {}),
+          ...(error?.timedOut === true ? { timedOut: true } : {}),
+          ...(Number.isInteger(error?.timeoutMs) && error.timeoutMs >= 1 ? { timeoutMs: error.timeoutMs } : {}),
           ...(safeInvocationErrorMessage(error) ? { message: safeInvocationErrorMessage(error) } : {}),
           ...(typeof error?.details?.path === 'string' ? { path: error.details.path.slice(0, 512) } : {}),
           outcomeClass: classifyToolFailure({ errorCode: safeInvocationErrorCode(error) }),
@@ -728,6 +861,45 @@ export class ToolRegistry {
     return typeof name === 'string' && this.#tools.has(name);
   }
 }
+
+const networkSummaryFields = (name, input) => {
+  if (!input || typeof input !== 'object') return {};
+  if (name === 'network.request') {
+    const host = typeof input.host === 'string' && input.host.trim() ? input.host.trim().slice(0, 253) : '';
+    if (!host) return {};
+    const scheme = typeof input.scheme === 'string' && input.scheme.trim() ? input.scheme.trim().slice(0, 16) : 'https';
+    const port = Number.isInteger(input.port) && input.port >= 1 && input.port <= 65535 ? input.port : undefined;
+    const method = typeof input.method === 'string' && input.method.trim() ? input.method.trim().toUpperCase().slice(0, 16) : 'GET';
+    const rawPath = typeof input.path === 'string' && input.path.trim() ? input.path.trim().slice(0, 2048) : '/';
+    const normalizedPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+    return {
+      host,
+      ...(port ? { port } : {}),
+      scheme,
+      method,
+      path: normalizedPath,
+      url: `${scheme}://${host}${port ? `:${port}` : ''}${normalizedPath}`.slice(0, 2048)
+    };
+  }
+  if ((name === 'web.fetch' || name === 'browser.open') && typeof input.url === 'string' && input.url.trim()) {
+    return { url: input.url.trim().slice(0, 2048) };
+  }
+  if (name === 'web.search' && typeof input.query === 'string' && input.query.trim()) {
+    return {
+      query: input.query.trim().slice(0, 240),
+      ...(typeof input.engine === 'string' && input.engine.trim() ? { engine: input.engine.trim().slice(0, 40) } : {})
+    };
+  }
+  if (name === 'browser.interact') {
+    const browserAction = [input.action, input.ref || input.selector || input.text || input.key]
+      .filter((part) => typeof part === 'string' && part.trim())
+      .join(' ')
+      .trim()
+      .slice(0, 160);
+    return browserAction ? { browserAction } : {};
+  }
+  return {};
+};
 
 export const createToolRegistry = (options) => new ToolRegistry(options);
 
@@ -874,7 +1046,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   if (typeof workspace.gitLog === 'function') registry.register({
     name: 'workspace.git_log',
-    description: 'Read-only Git history and working-tree summary for the authorized workspace repository (no shell execution or approval required). Returns branch, HEAD short hash, recent commits (date, subject, and optional per-commit file stats), and bounded dirty worktree status (sensitive/excluded paths omitted). Use this early when auditing current architecture, verifying whether docs lag behind recent refactors, or checking active uncommitted edits.',
+    description: 'Read-only Git history and working-tree summary for the authorized workspace repository (no shell execution or approval required). Returns branch, HEAD short hash, recent commits (date, subject, and optional per-commit file stats), optional date-bounded period summary (since/until in YYYY-MM or YYYY-MM-DD + includeSummary=true returning totalCommits, firstCommitDate, lastCommitDate, monthly commit cadence byMonth, and topAreas touched), and bounded dirty worktree status (sensitive/excluded paths omitted). Use this early when auditing current architecture, summarizing annual/yearly project deliverables, verifying whether docs lag behind recent refactors, or checking active uncommitted edits.',
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     inputSchema: {
@@ -882,8 +1054,11 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
       properties: {
         path: { type: 'string', maxLength: 512 },
         limit: { type: 'integer', minimum: 1, maximum: 30 },
+        since: { type: 'string', pattern: '^\\d{4}-\\d{2}(?:-\\d{2})?$', maxLength: 16 },
+        until: { type: 'string', pattern: '^\\d{4}-\\d{2}(?:-\\d{2})?$', maxLength: 16 },
         includeStats: { type: 'boolean' },
-        includeStatus: { type: 'boolean' }
+        includeStatus: { type: 'boolean' },
+        includeSummary: { type: 'boolean' }
       },
       required: [],
       additionalProperties: false
@@ -892,7 +1067,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   if (typeof workspace.repoOverview === 'function') registry.register({
     name: 'workspace.repo_overview',
-    description: 'Read-only structural map of the workspace or a subdirectory in one call: returns directory counts, recursive file totals, top extensions, key entry/manifest files up to maxDepth (1-4), omitted build/cache dirs, and optional exact line counts & SHA-256 digests for up to 20 files via lineCountPaths. Prefer this over many sequential workspace.list calls when mapping live architecture or verifying doc claims (such as entrypoint size or module splits). ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'Read-only structural map of the workspace or a subdirectory in one call: returns directory counts, recursive file totals, top extensions, key entry/manifest files up to maxDepth (1-4), planning/progress/gap/roadmap/ADR docs (planningDocs when present), omitted build/cache dirs, and optional exact line counts & SHA-256 digests for up to 20 files via lineCountPaths. Prefer this over many sequential workspace.list calls when mapping live architecture, inventorying project plans/gaps for annual reviews, or verifying doc claims (such as entrypoint size or module splits). ' + FULL_ACCESS_PATH_GUIDANCE,
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     inputSchema: {

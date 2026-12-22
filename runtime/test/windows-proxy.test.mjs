@@ -122,6 +122,49 @@ test('resolveWindowsSystemProxyEnv resolves live PAC and manual proxies while sk
     readSettings: async () => { throw new Error('should not query registry on linux'); }
   });
   assert.deepEqual(linuxEnv, {});
+
+  // PAC mode with dead PAC HTTP port falls back to live ProxyServer (or loopback 127.0.0.1:<port>).
+  const pacDeadServerLive = await resolveWindowsSystemProxyEnv({
+    platform: 'win32',
+    env: {},
+    readSettings: async () => ({
+      proxyEnable: 0,
+      proxyServer: '172.16.100.2:10808',
+      proxyOverride: 'localhost;127.*;<local>',
+      autoConfigUrl: 'http://127.0.0.1:10811/pac?t=1'
+    }),
+    fetchPac: async () => '',
+    probeTcp: async (host, port) => host === '172.16.100.2' && port === 10808
+  });
+  assert.equal(pacDeadServerLive.HTTPS_PROXY, 'http://172.16.100.2:10808');
+
+  const pacDeadLoopbackLive = await resolveWindowsSystemProxyEnv({
+    platform: 'win32',
+    env: {},
+    readSettings: async () => ({
+      proxyEnable: 0,
+      proxyServer: '172.16.100.2:10808',
+      proxyOverride: 'localhost;127.*;<local>',
+      autoConfigUrl: 'http://127.0.0.1:10811/pac?t=1'
+    }),
+    fetchPac: async () => '',
+    probeTcp: async (host, port) => host === '127.0.0.1' && port === 10808
+  });
+  assert.equal(pacDeadLoopbackLive.HTTPS_PROXY, 'http://127.0.0.1:10808');
+
+  // Proxy explicitly disabled (proxyEnable=0 and empty autoConfigUrl) must never use stale ProxyServer.
+  const proxyDisabled = await resolveWindowsSystemProxyEnv({
+    platform: 'win32',
+    env: {},
+    readSettings: async () => ({
+      proxyEnable: 0,
+      proxyServer: '172.16.100.2:10808',
+      proxyOverride: '',
+      autoConfigUrl: ''
+    }),
+    probeTcp: async () => true
+  });
+  assert.deepEqual(proxyDisabled, {});
 });
 
 test('RestrictedWindowsExecutor injects resolved system proxy env into child processes when process.env has none', async () => {

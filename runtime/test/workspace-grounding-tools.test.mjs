@@ -153,6 +153,9 @@ test('readonly fast-path and READONLY_WORKSPACE_TOOLS guard workspace.git_log an
   });
 
   assert.equal(check('workspace.git_log', { limit: 10, path: 'runtime/src' })?.reasonCode, READONLY_FAST_PATH_REASON);
+  assert.equal(check('workspace.git_log', { since: '2026-01-01', until: '2026-12-31', includeSummary: true })?.reasonCode, READONLY_FAST_PATH_REASON);
+  assert.equal(check('workspace.git_log', { since: '--exec=evil' }), undefined);
+  assert.equal(check('workspace.git_log', { until: '2026/12/31' }), undefined);
   assert.equal(check('workspace.git_log', { path: '../outside' }), undefined);
   assert.equal(check('workspace.git_log', { path: 'C:/outside' }, true), undefined);
 
@@ -235,4 +238,76 @@ test('architecture-grounding workflow auto-matches architecture audits and compo
     'architecture-workflows:architecture-grounding',
     'presentation-workflows:presentation-authoring'
   ]);
+});
+
+test('workspace.git_log supports since/until date filters with annual summary and repo_overview discovers planningDocs', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-annual-grounding-'));
+  await mkdir(join(root, 'docs', 'adr'), { recursive: true });
+  await mkdir(join(root, 'docs', 'artifacts'), { recursive: true });
+  await mkdir(join(root, 'runtime', 'src'), { recursive: true });
+  await writeFile(join(root, 'README.md'), '# Project\n', 'utf8');
+  await writeFile(join(root, 'docs', 'ROADMAP.md'), '# Roadmap\n- [x] Ship runtime\n- [ ] Multi-region sync\n', 'utf8');
+  await writeFile(join(root, 'docs', 'FEATURE_IMPLEMENTATION_GAPS_2026-11-21.md'), '# Gaps\n- Pending offline cache\n', 'utf8');
+  await writeFile(join(root, 'docs', 'adr', '0001-core.md'), '# ADR 0001\n', 'utf8');
+  await writeFile(join(root, 'docs', 'artifacts', 'old-plan.md'), '# Ignored artifact\n', 'utf8');
+  await writeFile(join(root, 'runtime', 'src', 'engine.mjs'), 'export const v = 1;\n', 'utf8');
+
+  const gitAt = (args, isoDate) => execFileSync(process.platform === 'win32' ? 'git.exe' : 'git', args, {
+    cwd: root,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_DATE: isoDate,
+      GIT_COMMITTER_DATE: isoDate
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+
+  git(root, ['init']);
+  git(root, ['config', 'user.email', 'test@example.com']);
+  git(root, ['config', 'user.name', 'Test User']);
+  git(root, ['add', 'README.md']);
+  gitAt(['commit', '-m', 'chore: 2025 initial bootstrap'], '2025-11-15T10:00:00+08:00');
+
+  git(root, ['add', 'docs/ROADMAP.md', 'docs/adr/0001-core.md']);
+  gitAt(['commit', '-m', 'docs: add 2026 roadmap and adr'], '2026-02-10T10:00:00+08:00');
+
+  git(root, ['add', 'runtime/src/engine.mjs', 'docs/FEATURE_IMPLEMENTATION_GAPS_2026-11-21.md']);
+  gitAt(['commit', '-m', 'feat(runtime): ship core engine and gap audit'], '2026-11-21T10:00:00+08:00');
+
+  const workspace = new ReadonlyWorkspace(root);
+  const registry = createReadonlyToolRegistry(workspace);
+
+  const annual = await registry.call('workspace.git_log', {
+    since: '2026-01-01',
+    until: '2026-12-31',
+    limit: 1,
+    includeSummary: true,
+    includeStatus: false
+  });
+  assert.equal(annual.granted, true);
+  assert.equal(annual.since, '2026-01-01');
+  assert.equal(annual.until, '2026-12-31');
+  assert.equal(annual.commitCount, 1); // capped by limit=1
+  assert.equal(annual.summary.totalCommits, 2); // full-year count across 2026!
+  assert.equal(annual.summary.firstCommitDate, '2026-02-10');
+  assert.equal(annual.summary.lastCommitDate, '2026-11-21');
+  assert.deepEqual(annual.summary.byMonth, [
+    { month: '2026-02', commits: 1 },
+    { month: '2026-11', commits: 1 }
+  ]);
+  assert.ok(annual.summary.topAreas.some((entry) => entry.area === 'docs' && entry.commits === 2));
+  assert.ok(annual.summary.topAreas.some((entry) => entry.area === 'runtime' && entry.commits === 1));
+
+  // Invalid date format rejected fail-closed
+  await assert.rejects(() => registry.call('workspace.git_log', { since: '--all' }), /TOOL_INVALID_INPUT|WORKSPACE_INVALID_GIT_DATE/);
+  await assert.rejects(() => workspace.gitLog({ since: '--all' }), /WORKSPACE_INVALID_GIT_DATE/);
+
+  // repo_overview discovers planning/gap/ADR docs while excluding docs/artifacts/*
+  const overview = await registry.call('workspace.repo_overview', { maxDepth: 2 });
+  assert.ok(Array.isArray(overview.planningDocs));
+  assert.ok(overview.planningDocs.includes('docs/ROADMAP.md'));
+  assert.ok(overview.planningDocs.includes('docs/FEATURE_IMPLEMENTATION_GAPS_2026-11-21.md'));
+  assert.ok(overview.planningDocs.includes('docs/adr/0001-core.md'));
+  assert.equal(overview.planningDocs.includes('docs/artifacts/old-plan.md'), false);
 });

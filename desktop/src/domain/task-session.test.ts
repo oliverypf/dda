@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { TaskSessionController, newestTaskFirst, nextClientSessionId, sessionStatusText, sessionStillExecuting, sessionThreadActivity, threadRowMetaText, type TaskSession } from './task-session';
+import { TaskSessionController, formatRelativeThreadTime, newestTaskFirst, nextClientSessionId, normalizeDisplayTaskTitle, sessionIsPristineDraft, sessionIsUnlaunchedDraft, sessionStatusText, sessionStillExecuting, sessionThreadActivity, threadRowMetaText, type TaskSession } from './task-session';
 
 const runningSession = (controller: TaskSessionController, workspace: string): TaskSession => {
   const session = controller.create({ workspacePath: workspace });
@@ -290,5 +290,68 @@ describe('TaskSessionController', () => {
     const session = controller.selected()!;
     expect(session.createdAtMs).toBe(hostNowMs);
     expect(session.clientSessionId.startsWith(`ui-${hostNowMs.toString(36)}-`)).toBe(true);
+  });
+
+  it('treats typed unlaunched drafts as unlaunched (preserving input on project change) but not pristine', () => {
+    const controller = new TaskSessionController({ workspacePath: 'C:/a' });
+    const draft = controller.selected()!;
+    expect(sessionIsUnlaunchedDraft(undefined)).toBe(false);
+    expect(sessionIsUnlaunchedDraft(draft)).toBe(true);
+    expect(sessionIsPristineDraft(draft)).toBe(true);
+
+    draft.promptDraft = 'fix login bug';
+    expect(sessionIsUnlaunchedDraft(draft)).toBe(true);
+    expect(sessionIsPristineDraft(draft)).toBe(false);
+
+    draft.model = { ...draft.model, activeThreadId: 'thread-1' };
+    expect(sessionIsUnlaunchedDraft(draft)).toBe(false);
+    draft.model = { ...draft.model, activeThreadId: undefined };
+
+    draft.running = true;
+    expect(sessionIsUnlaunchedDraft(draft)).toBe(false);
+    draft.running = false;
+
+    draft.threadId = 'thread-2';
+    expect(sessionIsUnlaunchedDraft(draft)).toBe(false);
+  });
+
+  it('formats relative thread timestamps and normalizes multi-line task titles', () => {
+    const now = new Date(2026, 11, 17, 21, 15, 0).getTime();
+    expect(formatRelativeThreadTime(now - 20_000, now)).toBe('刚刚');
+    expect(formatRelativeThreadTime(now - 4 * 60_000, now)).toBe('4分钟前');
+    expect(formatRelativeThreadTime(now - 3 * 3_600_000, now)).toBe('3小时前');
+    expect(formatRelativeThreadTime(new Date(2026, 11, 16, 10, 0, 0).getTime(), now)).toBe('昨天');
+    expect(formatRelativeThreadTime(new Date(2026, 11, 4, 10, 0, 0).getTime(), now)).toBe('12月4日');
+    expect(formatRelativeThreadTime(0, now)).toBe('');
+
+    expect(normalizeDisplayTaskTitle('  \n  workbuddy   包月额度 \n 第二行  ')).toBe('workbuddy 包月额度');
+    expect(normalizeDisplayTaskTitle('   ')).toBe('未命名会话');
+    expect(normalizeDisplayTaskTitle(
+      '请使用问题定位子Agent（diagnostics.diagnose_task）对指定任务做本机错误根因定位。\n\n- 目标任务标题：workbuddy包月每月能调gpt-6.3-astra多少额度\n- 目标 threadId：thread-1'
+    )).toBe('问题定位：workbuddy包月每月能调gpt-6.3-astra多少额度');
+    expect(normalizeDisplayTaskTitle(
+      '问题定位：「workbuddy包月每月能调gpt-6.3-astra多少额度」 — 请使用问题定位子Agent（diagnostics.diagnose_task）对指定任务做本机错误根因定位。\n\n- 目标任务标题：workbuddy包月每月能调gpt-6.3-astra多少额度\n- 目标 threadId：thread-1'
+    )).toBe('问题定位：workbuddy包月每月能调gpt-6.3-astra多少额度');
+    expect(normalizeDisplayTaskTitle(
+      '问题定位：「workbuddy包月每月能调gpt-6.3-astra多少额度」 — 请使用问题定位子Agent（diagnostics.diagnose_task）对指定任务...'
+    )).toBe('问题定位：workbuddy包月每月能调gpt-6.3-astra多少额度');
+    expect(normalizeDisplayTaskTitle(
+      '请使用问题定位子Agent (diagnostics.diagnose_task) 对指定任务做本机错误根因定位'
+    )).toBe('请使用问题定位子Agent (diagnostics.diagnose_task) 对指定任务做本机错误根因定位');
+    expect(normalizeDisplayTaskTitle(
+      '问题定位：「请使用问题定位子Agent（diagnostics.diagnose_task）对指定任务做本机错误根因定位。\n\n- 目标任务标题：请使用问题定位子Agent（diagnostics.diagnose_task）\n- 目标任务标题：编译exe\n- 目标 threadId：thread-old\n- 定位深度：standard（标准问题定位子Agent）'
+    )).toBe('问题定位：编译exe');
+    expect(normalizeDisplayTaskTitle(
+      '问题定位：「问题定位：编译exe」 — 请使用问题定位子Agent（diagnostics.diagnose_task）对指定任务做本机错误根因定位'
+    )).toBe('问题定位：编译exe');
+
+    expect(threadRowMetaText({
+      turnCount: 2,
+      recoveryMode: 'NONE',
+      recoveryBlocked: false,
+      executing: false,
+      liveParts: [],
+      relativeTime: '4分钟前'
+    })).toBe('2 次 Turn · 4分钟前');
   });
 });

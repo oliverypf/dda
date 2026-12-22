@@ -12,7 +12,27 @@ import {
 const MAX_TIMEOUT_MS = 60 * 1000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const TRANSIENT_DNS_CODES = new Set(['EAI_AGAIN', 'ETIMEDOUT', 'SERVFAIL']);
+const TIMEOUT_CAUSE_CODES = new Set([
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT'
+]);
 const DNS_RETRY_DELAYS_MS = [150, 350];
+
+const extractErrorCauseCode = (error) => {
+  const candidates = [
+    error?.cause?.code,
+    error?.cause?.cause?.code,
+    error?.code
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && /^[A-Z0-9_]{2,64}$/u.test(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+};
 
 const boundedLimit = (value, maximum, fallback) => {
   if (value === undefined) return fallback;
@@ -94,14 +114,31 @@ export class RestrictedNetworkAdapter {
     await this.#assertResolvable(target.host);
     const limits = this.#monitor.limits;
     const timeoutMs = boundedLimit(request.timeoutMs, MAX_TIMEOUT_MS, 15 * 1000);
+    const headersTimeoutMs = request.headersTimeoutMs !== undefined
+      ? boundedLimit(request.headersTimeoutMs, timeoutMs, timeoutMs)
+      : undefined;
     const maxResponseBytes = boundedLimit(request.maxResponseBytes, limits.maxOutputBytes, limits.maxOutputBytes);
     const maxResponseChars = boundedLimit(request.maxResponseChars, limits.maxOutputChars, limits.maxOutputChars);
     const controller = new AbortController();
+    let responseReceived = false;
     let timedOut = false;
+    let timedOutPhase;
+    let effectiveTimeoutMs = timeoutMs;
     const timer = setTimeout(() => {
       timedOut = true;
+      timedOutPhase ??= responseReceived ? 'BODY_READ_TIMEOUT' : 'HEADERS_WAIT_TIMEOUT';
+      effectiveTimeoutMs = timeoutMs;
       controller.abort(new SafetyError('EXECUTOR_NETWORK_TIMEOUT'));
     }, timeoutMs);
+    const headersTimer = headersTimeoutMs !== undefined && headersTimeoutMs < timeoutMs
+      ? setTimeout(() => {
+          if (responseReceived) return;
+          timedOut = true;
+          timedOutPhase = 'HEADERS_WAIT_TIMEOUT';
+          effectiveTimeoutMs = headersTimeoutMs;
+          controller.abort(new SafetyError('EXECUTOR_NETWORK_TIMEOUT'));
+        }, headersTimeoutMs)
+      : undefined;
     const onOuterAbort = () => controller.abort(signal.reason instanceof Error ? signal.reason : new SafetyError('EXECUTOR_ABORTED'));
     signal?.addEventListener('abort', onOuterAbort, { once: true });
     if (signal?.aborted) onOuterAbort();
@@ -115,6 +152,8 @@ export class RestrictedNetworkAdapter {
         redirect: 'manual',
         signal: controller.signal
       });
+      responseReceived = true;
+      if (headersTimer) clearTimeout(headersTimer);
       if (REDIRECT_STATUSES.has(response.status)) {
         const redirectError = new SafetyError(SAFETY_ERROR_CODES.NETWORK_REDIRECT_FORBIDDEN, `${target.scheme}://${target.host}${target.path}`);
         redirectError.redirectStatus = response.status;
@@ -150,11 +189,18 @@ export class RestrictedNetworkAdapter {
       }, maxResponseBytes, maxResponseChars);
     } catch (error) {
       if (timedOut) {
+        const causeCode = extractErrorCauseCode(error)
+          ?? timedOutPhase
+          ?? (responseReceived ? 'BODY_READ_TIMEOUT' : 'HEADERS_WAIT_TIMEOUT');
         return {
           ok: false,
           status: null,
           aborted: signal?.aborted === true,
           timedOut: true,
+          timeoutMs: effectiveTimeoutMs,
+          errorCode: 'EXECUTOR_NETWORK_TIMEOUT',
+          causeCode,
+          message: `网络请求超时（${effectiveTimeoutMs}ms），未取得响应。`,
           truncated: true,
           body: '',
           durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
@@ -170,6 +216,9 @@ export class RestrictedNetworkAdapter {
           status: null,
           aborted,
           timedOut,
+          timeoutMs,
+          errorCode: aborted ? 'EXECUTOR_ABORTED' : 'EXECUTOR_NETWORK_ABORTED',
+          message: aborted ? '网络请求已被任务中止。' : '网络请求被中断，未取得响应。',
           truncated: true,
           body: '',
           durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
@@ -177,11 +226,17 @@ export class RestrictedNetworkAdapter {
           lease: authorization.lease?.id ?? null
         };
       }
-      const cause = error?.cause?.code;
-      const detail = typeof cause === 'string' && /^[A-Z0-9_]{2,48}$/u.test(cause) ? `（${cause}）` : '';
-      throw new SafetyError('EXECUTOR_NETWORK_FAILED', `网络请求失败，未取得响应。${detail}`);
+      const cause = extractErrorCauseCode(error);
+      const causeTimedOut = Boolean(cause && TIMEOUT_CAUSE_CODES.has(cause));
+      const detail = cause ? `（${cause}）` : '';
+      const networkError = new SafetyError('EXECUTOR_NETWORK_FAILED', `网络请求失败，未取得响应。${detail}`);
+      if (cause) networkError.causeCode = cause;
+      if (causeTimedOut) networkError.timedOut = true;
+      networkError.timeoutMs = timeoutMs;
+      throw networkError;
     } finally {
       clearTimeout(timer);
+      if (headersTimer) clearTimeout(headersTimer);
       signal?.removeEventListener('abort', onOuterAbort);
     }
   }
@@ -198,7 +253,11 @@ export class RestrictedNetworkAdapter {
           await new Promise((resolve) => setTimeout(resolve, DNS_RETRY_DELAYS_MS[attempt]));
           continue;
         }
-        throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_RESOLVED_FORBIDDEN, host);
+        const dnsError = new SafetyError(SAFETY_ERROR_CODES.NETWORK_RESOLVED_FORBIDDEN, host);
+        const dnsCode = extractErrorCauseCode(error);
+        if (dnsCode) dnsError.causeCode = dnsCode;
+        if (dnsCode && TIMEOUT_CAUSE_CODES.has(dnsCode)) dnsError.timedOut = true;
+        throw dnsError;
       }
     }
     const addresses = (Array.isArray(records) ? records : [records])
@@ -207,7 +266,9 @@ export class RestrictedNetworkAdapter {
     if (!addresses.length) throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_RESOLVED_FORBIDDEN, host);
     for (const address of addresses) {
       if (isPrivateNetworkAddress(address)) {
-        throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_RESOLVED_FORBIDDEN, host);
+        const privateIpError = new SafetyError(SAFETY_ERROR_CODES.NETWORK_RESOLVED_FORBIDDEN, host);
+        privateIpError.causeCode = 'PRIVATE_IP_BLOCKED';
+        throw privateIpError;
       }
     }
   }

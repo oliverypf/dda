@@ -6,7 +6,10 @@ import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  annualReviewPlanningWorkflow,
   expertCouncilWorkflow,
+  isAnnualReviewPlanningPrompt,
+  isStrategicPlanningPrompt,
   matchesWorkflowPrompt,
   presentationPluginManifest,
   presentationWorkflow,
@@ -15,6 +18,7 @@ import {
   strategicPlanningWorkflow,
   validateWorkflow
 } from '../src/role-workflows.mjs';
+import { classifyDeepThinkingTask } from '../src/plugins/task-runner.mjs';
 import { listBuiltinSkills } from '../src/skill-tools.mjs';
 import { validateModelConfig } from '../src/model-config.mjs';
 import { validatePluginManifest } from '../src/plugin-loader.mjs';
@@ -219,6 +223,9 @@ test('resolveRoleWorkflows auto-matches built-in PPT skill even without explicit
   assert.match(huaweiPpt.executor.instructions, /Anti-Void/);
   assert.match(huaweiPpt.executor.instructions, /direction="LR"/);
   assert.match(huaweiPpt.executor.instructions, /highlight\.bullets/);
+  assert.match(huaweiPpt.executor.instructions, /不含实施计划/);
+  assert.match(huaweiPpt.executor.instructions, /No Implementation Plan/);
+  assert.doesNotMatch(huaweiPpt.executor.instructions, /visualize quarterly\/phased execution with `roadmap`/);
 
   // Non-PPT prompt selects nothing by default
   const nonPpt = resolveRoleWorkflows({
@@ -477,6 +484,41 @@ test('strategic-planning workflow validates and auto-composes with Huawei PPT sk
     toolNames
   });
   assert.deepEqual(nonPlan, {});
+
+  // Broader planning PPT prompts (R&D/platform/year/approval plans) also activate strategic-planning + deep thinking guidance
+  for (const planningPrompt of [
+    '写一份2027研发规划ppt',
+    '帮我做个AI平台规划胶片',
+    '写一个立项汇报PPT',
+    '做一份三年演进规划给管理层看'
+  ]) {
+    assert.equal(isStrategicPlanningPrompt(planningPrompt), true, `Expected strategic planning match for: ${planningPrompt}`);
+  }
+  const rdPlanPpt = resolveRoleWorkflows({
+    manifests: builtinManifests,
+    bindings: {},
+    prompt: '写一份2027研发规划ppt',
+    toolNames
+  });
+  assert.deepEqual(rdPlanPpt.executor?.refs, [
+    'planning-workflows:strategic-planning',
+    'presentation-workflows:presentation-authoring'
+  ]);
+  assert.match(rdPlanPpt.executor.instructions, /Deep Thinking First/);
+  assert.match(rdPlanPpt.executor.instructions, /Storyline Blueprint/);
+  assert.match(rdPlanPpt.executor.instructions, /`composite`/);
+  assert.match(rdPlanPpt.executor.instructions, /never pad filler/i);
+  assert.match(rdPlanPpt.executor.instructions, /presentation\.visual_review/);
+  assert.match(rdPlanPpt.executor.instructions, /council\.convene/);
+  assert.match(rdPlanPpt.executor.instructions, /SP_BP_MISSING_STRATEGIC_CHOICE/);
+  assert.match(rdPlanPpt.executor.instructions, /SP_BP_MISSING_RISK_MITIGATION/);
+  assert.match(rdPlanPpt.executor.instructions, /SP_BP_MISSING_QUANTIFIED_METRICS/);
+  assert.match(rdPlanPpt.executor.instructions, /触发阈值/);
+  assert.match(rdPlanPpt.executor.instructions, /领导最可能追问什么/);
+
+  // Non-planning intro decks and code-debug planning prompts must NOT false-trigger strategic-planning
+  assert.equal(isStrategicPlanningPrompt('写一个介绍dda的ppt'), false);
+  assert.equal(isStrategicPlanningPrompt('帮我规划一下修复 auth.ts bug 的步骤'), false);
 });
 
 test('expert-council workflow validates, registers in manifests & builtin skills, and auto-matches council prompts', () => {
@@ -510,4 +552,64 @@ test('expert-council workflow validates, registers in manifests & builtin skills
     toolNames
   });
   assert.deepEqual(ordinaryPrompt, {});
+});
+
+test('annual-review-planning workflow validates, registers, auto-composes with PPT & strategic skills, and enables deep thinking', () => {
+  assert.doesNotThrow(() => validateWorkflow(annualReviewPlanningWorkflow));
+  const builtinManifests = manifests();
+  assert.ok(listBuiltinSkills().some((skill) => skill.id === 'annual-review-planning' && skill.ref === 'planning-workflows:annual-review-planning'));
+
+  for (const positive of [
+    '基于项目里的文件写一份今年总结和明年规划的胶片',
+    '帮我做一份2026年度总结与2027工作计划PPT',
+    '总结今年做了哪些、哪些还没完成明年要继续，并结合行业趋势写胶片',
+    '做一份年终复盘与明年路线图汇报',
+    'Create an annual review and next-year planning slide deck for this repo'
+  ]) {
+    assert.equal(isAnnualReviewPlanningPrompt(positive), true, `Expected annual review match for: ${positive}`);
+  }
+
+  for (const negative of [
+    '写一个介绍dda的ppt',
+    '写一份2027研发规划ppt',
+    '修复 runtime-safety-monitor.mjs 的 lease bug',
+    '帮我规划一下修复 auth.ts bug 的步骤'
+  ]) {
+    assert.equal(isAnnualReviewPlanningPrompt(negative), false, `Unexpected annual review match for: ${negative}`);
+  }
+
+  const toolNames = new Set([
+    'workspace.read', 'workspace.read_many', 'workspace.git_log', 'workspace.repo_overview',
+    'web.search', 'presentation.build', 'user.clarify'
+  ]);
+  // Composes cleanly with strategic-planning, Huawei style, architecture-grounding, and presentation-authoring without evicting presentation-authoring
+  const fullAnnualDeck = resolveRoleWorkflows({
+    manifests: builtinManifests,
+    bindings: {},
+    prompt: '按华为风格基于当前项目架构和项目里的文件，写一份今年总结和明年规划的胶片，讲清楚今年做了哪些、哪些没完成明年要继续以及行业趋势',
+    toolNames
+  });
+  assert.deepEqual(fullAnnualDeck.executor?.refs, [
+    'architecture-workflows:architecture-grounding',
+    'planning-workflows:annual-review-planning',
+    'planning-workflows:strategic-planning',
+    'presentation-workflows:huawei-presentation-style',
+    'presentation-workflows:presentation-authoring'
+  ]);
+  assert.match(fullAnnualDeck.executor.instructions, /includeSummary:\s*true/);
+  assert.match(fullAnnualDeck.executor.instructions, /planningDocs/);
+  assert.match(fullAnnualDeck.executor.instructions, /已闭环交付/);
+  assert.match(fullAnnualDeck.executor.instructions, /未完成与根因复盘/);
+  assert.match(fullAnnualDeck.executor.instructions, /行业趋势/);
+  assert.match(fullAnnualDeck.executor.instructions, /ANNUAL_MISSING_UNFINISHED_CARRYOVER/);
+  assert.match(fullAnnualDeck.executor.instructions, /ANNUAL_MISSING_INDUSTRY_TRENDS/);
+
+  const deep = classifyDeepThinkingTask({
+    prompt: '基于项目文件写一份今年总结和明年计划的胶片',
+    workflowInstructions: fullAnnualDeck.executor.instructions
+  });
+  assert.equal(deep.deepThinking, true);
+  assert.equal(deep.reason, 'DEEP_STRATEGIC_PLANNING');
+  assert.equal(deep.isStrategicPlanning, true);
+  assert.equal(deep.isPresentation, true);
 });

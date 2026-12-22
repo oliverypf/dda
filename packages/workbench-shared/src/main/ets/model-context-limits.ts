@@ -1,6 +1,7 @@
 export const MIN_CONTEXT_LIMIT_TOKENS: number = 8192;
 export const MAX_CONTEXT_LIMIT_TOKENS: number = 2000000;
 export const DEFAULT_CONTEXT_LIMIT_TOKENS: number = 128000;
+export const DEFAULT_COMPACT_EFFECTIVE_TOKENS: number = 40960;
 export const DEFAULT_CHARS_PER_TOKEN: number = 2;
 
 export interface ProviderOption {
@@ -12,6 +13,25 @@ export interface ProviderOption {
 export interface ProtocolOption {
   id: string;
   label: string;
+}
+
+export interface ReasoningEffortOption {
+  id: string;
+  label: string;
+  shortLabel: string;
+  description: string;
+}
+
+export interface ResolvedReasoningEffort {
+  effort: string;
+  source: string;
+}
+
+export interface ResolveReasoningEffortInput {
+  modelId?: string;
+  efforts?: Record<string, string>;
+  defaultEffort?: string;
+  defaultModelId?: string;
 }
 
 export interface BuiltinContextRule {
@@ -41,6 +61,15 @@ export const PROTOCOL_OPTIONS: ProtocolOption[] = [
   { id: 'responses', label: 'Responses API' },
   { id: 'chat-completions', label: 'Chat Completions' },
   { id: 'deepseek-harness', label: 'DeepSeek Harness' }
+];
+
+export const REASONING_EFFORT_OPTIONS: ReasoningEffortOption[] = [
+  { id: 'auto', label: '自动（默认）', shortLabel: '自动', description: '按任务复杂度自动调节思考强度' },
+  { id: 'off', label: '关闭思考', shortLabel: '关闭', description: '不启用深度思考，响应最快' },
+  { id: 'low', label: '低', shortLabel: '低', description: '轻量思考，兼顾速度与准确度' },
+  { id: 'medium', label: '中', shortLabel: '中', description: '均衡思考，适合常规开发与分析' },
+  { id: 'high', label: '高', shortLabel: '高', description: '深度思考，适合复杂架构与排错' },
+  { id: 'max', label: '极高', shortLabel: '极高', description: '最大思考预算，适合最难推理任务' }
 ];
 
 const BUILTIN_CONTEXT_LIMITS: BuiltinContextRule[] = [
@@ -89,6 +118,70 @@ export function protocolLabel(protocol: string): string {
     }
   }
   return 'Chat Completions';
+}
+
+export function normalizeReasoningEffort(value?: string): string {
+  if (!value) {
+    return 'auto';
+  }
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'none') {
+    return 'off';
+  }
+  for (const item of REASONING_EFFORT_OPTIONS) {
+    if (item.id === normalized) {
+      return item.id;
+    }
+  }
+  return 'auto';
+}
+
+export function reasoningEffortLabel(effort?: string): string {
+  const normalized = normalizeReasoningEffort(effort);
+  for (const item of REASONING_EFFORT_OPTIONS) {
+    if (item.id === normalized) {
+      return item.label;
+    }
+  }
+  return '自动（默认）';
+}
+
+export function reasoningEffortShortLabel(effort?: string): string {
+  const normalized = normalizeReasoningEffort(effort);
+  for (const item of REASONING_EFFORT_OPTIONS) {
+    if (item.id === normalized) {
+      return item.shortLabel;
+    }
+  }
+  return '自动';
+}
+
+export function resolveModelReasoningEffort(input?: ResolveReasoningEffortInput): ResolvedReasoningEffort {
+  const modelId = input?.modelId ? input.modelId.trim() : '';
+  const efforts = input?.efforts;
+  if (efforts && modelId) {
+    const directRaw = efforts[modelId];
+    if (directRaw) {
+      return { effort: normalizeReasoningEffort(directRaw), source: 'configured' };
+    }
+    const wanted = normalizeContextModelId(modelId);
+    if (wanted) {
+      const keys = Object.keys(efforts);
+      for (const key of keys) {
+        if (normalizeContextModelId(key) === wanted && efforts[key]) {
+          return { effort: normalizeReasoningEffort(efforts[key]), source: 'configured' };
+        }
+      }
+    }
+  }
+  const hasPerModel = Boolean(efforts && Object.keys(efforts).length > 0);
+  const defaultModelId = input?.defaultModelId ? input.defaultModelId.trim() : '';
+  const matchesDefault = !modelId || !defaultModelId ||
+    normalizeContextModelId(modelId) === normalizeContextModelId(defaultModelId);
+  if ((!hasPerModel || matchesDefault) && input?.defaultEffort) {
+    return { effort: normalizeReasoningEffort(input.defaultEffort), source: 'default' };
+  }
+  return { effort: 'auto', source: 'default' };
 }
 
 export function deriveProviderKey(provider: string, baseUrl: string): string {
@@ -159,20 +252,76 @@ export function resolveContextLimitTokens(input?: ResolveContextLimitInput): Res
   return { tokens: DEFAULT_CONTEXT_LIMIT_TOKENS, source: 'default' };
 }
 
+const COMPACT_PROMPT_MODEL_RE: RegExp = /(?:^|[-_/:.])(flash|mini|nano|lite|haiku|small|tiny|fast|instant|air|7b|8b|9b|14b)(?:$|[-_/:.\d])/i;
+
+export function isCompactPromptModel(modelId?: string): boolean {
+  const id = normalizeContextModelId(modelId ?? '');
+  return id.length > 0 && COMPACT_PROMPT_MODEL_RE.test(id);
+}
+
+export function effectiveCompactionTokens(limitTokens: number, modelId?: string): number {
+  const limit = parseContextLimitTokens(limitTokens) ?? DEFAULT_CONTEXT_LIMIT_TOKENS;
+  if (isCompactPromptModel(modelId) && limit > DEFAULT_COMPACT_EFFECTIVE_TOKENS) {
+    return DEFAULT_COMPACT_EFFECTIVE_TOKENS;
+  }
+  return limit;
+}
+
 export function reservedOutputTokens(limitTokens: number): number {
   const limit = parseContextLimitTokens(limitTokens) ?? DEFAULT_CONTEXT_LIMIT_TOKENS;
   if (limit >= 1000000) { return 131072; }
   return Math.min(32768, Math.max(1024, Math.floor(limit * 0.2)));
 }
 
-export function compactionTriggerTokens(limitTokens: number): number {
-  const limit = parseContextLimitTokens(limitTokens) ?? DEFAULT_CONTEXT_LIMIT_TOKENS;
+export function compactionTriggerTokens(limitTokens: number, modelId?: string): number {
+  const limit = effectiveCompactionTokens(limitTokens, modelId);
   const reserved = Math.min(Math.max(0, limit - 4096), reservedOutputTokens(limit));
   const usable = Math.max(4096, limit - reserved);
   return Math.max(4096, Math.floor(usable * 0.9));
 }
 
-export function contextCompactionBudget(limitTokens: number, overheadChars: number = 0): number {
-  const total = Math.floor(compactionTriggerTokens(limitTokens) * DEFAULT_CHARS_PER_TOKEN);
+export function contextCompactionBudget(limitTokens: number, overheadChars: number = 0, modelId?: string): number {
+  const total = Math.floor(compactionTriggerTokens(limitTokens, modelId) * DEFAULT_CHARS_PER_TOKEN);
   return Math.max(8000, Math.min(360000, total - Math.max(0, Math.trunc(overheadChars))));
+}
+
+export function visionModelHintText(
+  visionModel: string,
+  primaryModel: string,
+  primarySupportsVision: boolean
+): string {
+  const configured = (visionModel ?? '').trim();
+  const primary = (primaryModel ?? '').trim();
+  if (configured) {
+    return '已配置默认视觉模型 ' + configured + '：当主模型不支持图片或发送多模态请求被拒时，将自动用其识别图片并交接给主模型。';
+  }
+  if (primary && !primarySupportsVision) {
+    return '当前主模型 ' + primary + ' 不支持图片输入。建议配置支持视觉的模型（如 gpt-4o / gemini-2.5-flash / qwen2.5-vl），否则带图任务将无法直接识图。';
+  }
+  return '留空表示跟随当前主模型处理图片；若主模型为纯文本模型，可在此指定专用视觉模型。';
+}
+
+const SHARED_KNOWN_TEXT_ONLY_MODEL_RE: RegExp = /(?:^|[/:_-])(?:deepseek-(?:chat|reasoner|r1|v3|v4)(?:$|[-.])|o[13]-mini|qwen[0-9.]*-coder(?!.*vl)|codestral|embedding|rerank|whisper|tts)/i;
+const SHARED_KNOWN_VISION_MODEL_RE: RegExp = /(?:gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|chatgpt-4o|\bo[134](?:[-.]|$)|gemini|claude-(?:3|4|sonnet|opus|haiku)|qwen[0-9.]*-?(?:vl|omni)|qvq|pixtral|llava|glm-[0-9.]+v|kimi.*vl|doubao.*vision|step-1v|minicpm-v|internvl|mimo.*(?:vl|omni)|grok-2-vision|grok-4|llama-4|vision|multimodal|\bvl\b|\bvlm\b)/i;
+const SHARED_VISION_UNSUPPORTED_ERROR_RE: RegExp = /(?:image_url|input_image|multimodal|vision|image\s+inputs?|images?\s+(?:are|is)\s+not\s+supported|does\s+not\s+support\s+(?:image|images|vision|multimodal)|unsupported\s+(?:content|message|part)\s+type.*image|cannot\s+(?:process|read|accept)\s+image|only\s+supports?\s+text|unknown\s+variant\s+`?image_url`?|不支持多模态|不支持视觉|不支持图片|不支持图像|非多模态|仅支持(?:纯)?文本|不接受(?:图片|图像)|无法(?:处理|识别|读取)(?:图片|图像)|模型不支持.*(?:多模态|视觉|图片|图像)|\bMODEL_REQUEST_REJECTED:406\b|\bHTTP\s*406\b)/i;
+
+export function supportsVisionModelId(modelId: string, provider?: string, protocol?: string): boolean {
+  const normalizedProvider = (provider ?? '').trim().toLowerCase();
+  const normalizedProtocol = (protocol ?? '').trim().toLowerCase();
+  if (normalizedProvider === 'deepseek' || normalizedProtocol === 'deepseek-harness') {
+    return false;
+  }
+  const trimmed = (modelId ?? '').trim();
+  if (!trimmed || SHARED_KNOWN_TEXT_ONLY_MODEL_RE.test(trimmed)) {
+    return false;
+  }
+  return SHARED_KNOWN_VISION_MODEL_RE.test(trimmed);
+}
+
+export function isVisionUnsupportedErrorMessage(message: string): boolean {
+  const text = (message ?? '').trim();
+  if (!text) {
+    return false;
+  }
+  return SHARED_VISION_UNSUPPORTED_ERROR_RE.test(text);
 }

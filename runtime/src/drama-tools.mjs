@@ -11,30 +11,58 @@ import { argValue, hasFlag, positionalOperation } from './host/cli-args-and-comm
 import {
   DEFAULT_DRAMA_ASPECT,
   DEFAULT_DRAMA_THEME,
+  DEFAULT_DRAMA_VISUAL_STYLE,
+  DRAMA_ACCESSORIES,
   DRAMA_ACTIONS,
+  DRAMA_AGE_GROUPS,
   DRAMA_ASPECT_RATIOS,
+  DRAMA_BLOCKING,
   DRAMA_CAMERAS,
   DRAMA_EMOTIONS,
+  DRAMA_EYE_COLORS,
+  DRAMA_FACE_SHAPES,
+  DRAMA_HAIR_COLORS,
   DRAMA_HAIR_STYLES,
+  DRAMA_MODES,
   DRAMA_MOODS,
   DRAMA_OUTFITS,
   DRAMA_PROP_KINDS,
   DRAMA_SETTINGS,
   DRAMA_SFX,
   DRAMA_SHOTS,
+  DRAMA_SKIN_TONES,
   DRAMA_THEMES,
   DRAMA_THEME_IDS,
   DRAMA_TRANSITIONS,
+  DRAMA_VISUAL_STYLES,
   MAX_DRAMA_BEATS_PER_SCENE,
   MAX_DRAMA_CHARACTERS,
   MAX_DRAMA_SCENES,
   auditDramaSpec,
+  canonicalizeDramaAlias,
   compileDrama,
   normalizeDramaSpec,
   renderDramaMasterHtml
 } from './drama-builder.mjs';
-import { VOICE_PRESETS, VOICE_PRESET_IDS, listLocalTtsVoices } from './drama-voice.mjs';
+import { resolveDramaImageTarget } from './drama-image.mjs';
+import {
+  DEFAULT_CHARACTER_BIBLE_PATH,
+  auditCharactersAgainstBible,
+  hydrateSpecFromCharacterBible,
+  mergeCharactersIntoBible,
+  normalizeCharacterBibleData
+} from './drama-character-bible.mjs';
+import { reviewDramaVisualConsistency } from './drama-visual-review.mjs';
+import {
+  VOICE_PRESETS,
+  VOICE_PRESET_IDS,
+  listLocalTtsVoices,
+  resolveNeuralTtsTarget,
+  resolveVoicePreset,
+  seedVoiceClipCache
+} from './drama-voice.mjs';
 import { renderDramaVideo, verifyDramaMasterHtml } from './drama-renderer.mjs';
+import { DRAMA_GENRES, planDramaScript, reviewDramaScript } from './drama-script-review.mjs';
 
 const MAX_DRAMA_VIDEO_BYTES = 160 * 1024 * 1024;
 const sha256 = (value) => `sha256:${createHash('sha256').update(value).digest('hex')}`;
@@ -59,6 +87,54 @@ const propLineSchema = {
   ]
 };
 
+const propNodeSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', maxLength: 32 },
+    label: { type: 'string', maxLength: 40 },
+    name: { type: 'string', maxLength: 40 },
+    title: { type: 'string', maxLength: 40 },
+    sublabel: { type: 'string', maxLength: 56 },
+    detail: { type: 'string', maxLength: 56 },
+    text: { type: 'string', maxLength: 56 },
+    layer: { type: 'integer', minimum: 0, maximum: 3 },
+    tone: { type: 'string', enum: ['neutral', 'ok', 'danger', 'warn', 'info', 'dim'] },
+    status: { type: 'string', enum: ['neutral', 'ok', 'danger', 'warn', 'info', 'dim'] }
+  }
+};
+
+const propEdgeSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    from: { type: 'string', maxLength: 32 },
+    to: { type: 'string', maxLength: 32 },
+    label: { type: 'string', maxLength: 32 }
+  }
+};
+
+const propStepSchema = {
+  anyOf: [
+    { type: 'string', maxLength: 60 },
+    {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        id: { type: 'string', maxLength: 32 },
+        label: { type: 'string', maxLength: 40 },
+        title: { type: 'string', maxLength: 40 },
+        name: { type: 'string', maxLength: 40 },
+        detail: { type: 'string', maxLength: 64 },
+        text: { type: 'string', maxLength: 64 },
+        subtitle: { type: 'string', maxLength: 64 },
+        tone: { type: 'string', enum: ['neutral', 'ok', 'danger', 'warn', 'info', 'dim'] },
+        status: { type: 'string', enum: ['neutral', 'ok', 'danger', 'warn', 'info', 'dim'] }
+      }
+    }
+  ]
+};
+
 const propSchema = {
   type: 'object',
   additionalProperties: false,
@@ -69,8 +145,21 @@ const propSchema = {
     heading: { type: 'string', maxLength: 60 },
     subtitle: { type: 'string', maxLength: 80 },
     status: { type: 'string', enum: ['info', 'ok', 'danger', 'warn'] },
-    tone: { type: 'string', enum: ['info', 'ok', 'danger', 'warn'] },
+    tone: { type: 'string', enum: ['info', 'ok', 'danger', 'warn', 'neutral', 'dim'] },
     stamp: { type: 'string', maxLength: 40 },
+    language: { type: 'string', maxLength: 24 },
+    lang: { type: 'string', maxLength: 24 },
+    code: {
+      anyOf: [
+        { type: 'string', maxLength: 1600 },
+        { type: 'array', maxItems: 14, items: { type: 'string', maxLength: 140 } }
+      ]
+    },
+    nodes: { type: 'array', maxItems: 8, items: propNodeSchema },
+    edges: { type: 'array', maxItems: 10, items: propEdgeSchema },
+    steps: { type: 'array', maxItems: 7, items: propStepSchema },
+    activeNode: { type: 'string', maxLength: 32 },
+    activeStep: { anyOf: [{ type: 'integer', minimum: 1, maximum: 7 }, { type: 'string', maxLength: 32 }] },
     lines: { type: 'array', maxItems: 8, items: propLineSchema },
     items: { type: 'array', maxItems: 8, items: propLineSchema }
   }
@@ -90,8 +179,11 @@ const beatSchema = {
     line: { type: 'string', minLength: 1, maxLength: 180 },
     subtitle: { type: 'string', maxLength: 180 },
     emotion: { type: 'string', enum: [...DRAMA_EMOTIONS] },
-    action: { type: 'string', enum: [...DRAMA_ACTIONS], description: 'Character acting pose/gesture (e.g. typing, pointing, thinking, arms-crossed, phone, shocked-recoil, present, celebrate).' },
+    action: { type: 'string', enum: [...DRAMA_ACTIONS], description: 'Character acting pose/gesture (e.g. typing, pointing, thinking, arms-crossed, phone, shocked-recoil, present, celebrate, walk, slam-desk, hand-over, look-away, hold-document, drink-coffee).' },
     pose: { type: 'string', enum: [...DRAMA_ACTIONS] },
+    blocking: { type: 'string', enum: [...DRAMA_BLOCKING], description: 'Character stage movement during this beat: hold, enter-left, enter-right, step-closer, step-back, turn-away, lean-in, pace.' },
+    movement: { type: 'string', enum: [...DRAMA_BLOCKING] },
+    imagePath: { type: 'string', maxLength: 320, description: 'Optional workspace-relative PNG/JPG/WebP keyframe image for this beat.' },
     shot: { type: 'string', enum: [...DRAMA_SHOTS] },
     camera: { type: 'string', enum: [...DRAMA_CAMERAS] },
     sfx: { type: 'string', enum: [...DRAMA_SFX] },
@@ -99,16 +191,33 @@ const beatSchema = {
     badge: { type: 'string', maxLength: 48 },
     impactText: { type: 'string', maxLength: 24, description: 'Optional kinetic full-impact typography slam for climax beats (e.g. "驳回！", "FAIL CLOSED", "证据留痕").' },
     impact: { type: 'string', maxLength: 24 },
+    interrupt: { type: 'boolean', description: 'When true, cuts tightly (0.10s pause) into the next speaker for rapid-fire interruptions and heated exchanges.' },
+    emphasis: {
+      anyOf: [
+        { type: 'string', maxLength: 32 },
+        { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 24 } }
+      ],
+      description: 'Optional dramatic keywords to highlight in warm gold inside the cinema subtitle.'
+    },
+    subtext: { type: 'string', maxLength: 120, description: 'Optional unspoken acting subtext / inner motivation for Script Doctor review (not shown on screen).' },
     focusProp: { type: 'boolean' },
-    pauseAfterSec: { type: 'number', minimum: 0.15, maximum: 2.5 },
+    pauseAfterSec: { type: 'number', minimum: 0.05, maximum: 2.5 },
     propUpdate: {
       type: 'object',
       additionalProperties: false,
       properties: {
         title: { type: 'string', maxLength: 60 },
+        heading: { type: 'string', maxLength: 60 },
+        subtitle: { type: 'string', maxLength: 80 },
         status: { type: 'string', enum: ['info', 'ok', 'danger', 'warn'] },
+        tone: { type: 'string', enum: ['info', 'ok', 'danger', 'warn', 'neutral', 'dim'] },
         stamp: { type: 'string', maxLength: 40 },
-        appendLines: { type: 'array', maxItems: 4, items: propLineSchema }
+        activeNode: { type: 'string', maxLength: 32 },
+        activeStep: { anyOf: [{ type: 'integer', minimum: 1, maximum: 7 }, { type: 'string', maxLength: 32 }] },
+        appendLines: { type: 'array', maxItems: 4, items: propLineSchema },
+        lines: { type: 'array', maxItems: 4, items: propLineSchema },
+        items: { type: 'array', maxItems: 4, items: propLineSchema },
+        replaceLines: { type: 'array', maxItems: 8, items: propLineSchema }
       }
     }
   }
@@ -124,6 +233,7 @@ const cardSchema = {
         kicker: { type: 'string', maxLength: 48 },
         title: { type: 'string', maxLength: 72 },
         subtitle: { type: 'string', maxLength: 96 },
+        cliffhanger: { type: 'string', maxLength: 140, description: 'Optional series cliffhanger teaser displayed on the end card.' },
         credits: { type: 'string', maxLength: 96 },
         durationSec: { type: 'number', minimum: 1.0, maximum: 4.5 }
       }
@@ -139,20 +249,31 @@ const dramaSpecSchema = {
     title: { type: 'string', minLength: 1, maxLength: 100 },
     subtitle: { type: 'string', maxLength: 120 },
     tagline: { type: 'string', maxLength: 96 },
+    cliffhanger: { type: 'string', maxLength: 140, description: 'Optional series cliffhanger / next-episode hook rendered on the end card.' },
     aspectRatio: { type: 'string', enum: ['16:9', '9:16'], description: '"16:9" (1280x720 cinema widescreen, default) or "9:16" (720x1280 vertical short drama for mobile/Douyin).' },
     orientation: { type: 'string', enum: ['landscape', 'portrait', 'vertical', 'horizontal'] },
     theme: { type: 'string', enum: [...DRAMA_THEME_IDS] },
+    visualStyle: { type: 'string', enum: [...DRAMA_VISUAL_STYLES], description: 'Switchable visual art style: "cinematic-real" (default, realistic film drama), "anime-cinema" (国漫电影感), "urban-webtoon" (都市情感条漫), or "cyber-neon" (赛博霓虹悬疑).' },
+    dramaMode: { type: 'string', enum: [...DRAMA_MODES], description: 'Staging mode: "pure-human" (default, 100% real-human actors with scene-adaptive beat-scoped text/evidence cards ONLY on key proof/verdict beats + brief 2.4s time/location supers), "character" (actor-first with compact clues), "hybrid" (actors + panels), or "explainer" (diagram/code presentation).' },
+    genre: { type: 'string', enum: [...DRAMA_GENRES], description: 'Optional drama genre archetype (workplace-reversal, cyber-thriller, tech-comedy, product-story, concept-explainer, general-drama).' },
     fps: { type: 'integer', minimum: 24, maximum: 30 },
+    targetDurationSec: { type: 'number', minimum: 20, maximum: 240, description: 'Optional target total duration budget in seconds (e.g. 60). Tightens card durations, scene lead-ins, and inter-beat pauses automatically and flags over-budget dialogue.' },
     bgmMood: { type: 'string', enum: [...DRAMA_MOODS, 'cinematic', 'tech', 'emotional', 'none'] },
     bgm: { type: 'string', enum: [...DRAMA_MOODS, 'cinematic', 'tech', 'emotional', 'none'] },
     introCard: cardSchema,
     endCard: cardSchema,
+    characterIds: {
+      type: 'array',
+      maxItems: MAX_DRAMA_CHARACTERS,
+      items: { type: 'string', minLength: 1, maxLength: 32 },
+      description: 'Optional list of recurring character IDs to hydrate automatically from the workspace Character Bible.'
+    },
     characters: {
       type: 'array',
       maxItems: MAX_DRAMA_CHARACTERS,
       items: {
         type: 'object',
-        required: ['id', 'name'],
+        required: ['id'],
         additionalProperties: false,
         properties: {
           id: { type: 'string', minLength: 1, maxLength: 32 },
@@ -163,8 +284,22 @@ const dramaSpecSchema = {
           voice: { type: 'string', enum: [...VOICE_PRESET_IDS] },
           accentColor: { type: 'string', maxLength: 16 },
           hairStyle: { type: 'string', enum: [...DRAMA_HAIR_STYLES] },
+          hairColor: { type: 'string', maxLength: 24, description: `Hair color preset (${DRAMA_HAIR_COLORS.join(', ')}) or #rrggbb hex.` },
+          skinTone: { type: 'string', enum: [...DRAMA_SKIN_TONES] },
+          eyeColor: { type: 'string', enum: [...DRAMA_EYE_COLORS] },
+          ageGroup: { type: 'string', enum: [...DRAMA_AGE_GROUPS] },
+          faceShape: { type: 'string', enum: [...DRAMA_FACE_SHAPES] },
           outfit: { type: 'string', enum: [...DRAMA_OUTFITS] },
-          glasses: { type: 'boolean' }
+          outfitColor: { type: 'string', maxLength: 24, description: 'Optional outfit color preset (ivory, white, sky, charcoal, navy, camel, burgundy, slate, black, emerald) or #rrggbb hex.' },
+          glasses: { type: 'boolean' },
+          accessory: { type: 'string', enum: [...DRAMA_ACCESSORIES] },
+          seed: { type: 'integer', minimum: 1, maximum: 2147483647, description: 'Deterministic seed locking this character across scenes/episodes.' },
+          referenceImagePath: { type: 'string', maxLength: 260, description: 'Optional workspace-relative portrait PNG/JPG/WebP anchoring this character face & wardrobe.' },
+          appearance: { type: 'string', maxLength: 200, description: 'Visual character sheet prompt (age, wardrobe, hairstyle, lighting) for consistent AI storyboard generation.' },
+          avatarStyle: { type: 'string', enum: ['humanoid', 'orb'], description: 'For AI characters: "humanoid" (digital human co-star) or "orb" (holographic AI core).' },
+          desire: { type: 'string', maxLength: 120 },
+          flawOrStance: { type: 'string', maxLength: 120 },
+          voiceHabit: { type: 'string', maxLength: 100 }
         }
       }
     },
@@ -179,6 +314,7 @@ const dramaSpecSchema = {
         properties: {
           id: { type: 'string', maxLength: 40 },
           title: { type: 'string', minLength: 1, maxLength: 64 },
+          dramaticGoal: { type: 'string', maxLength: 120, description: 'Optional dramatic turn / narrative goal of this scene (used by Script Doctor review).' },
           location: { type: 'string', maxLength: 64 },
           timecode: { type: 'string', maxLength: 32 },
           clock: { type: 'string', maxLength: 32 },
@@ -186,6 +322,8 @@ const dramaSpecSchema = {
           mood: { type: 'string', enum: [...DRAMA_MOODS] },
           bgm: { type: 'string', enum: [...DRAMA_MOODS, 'cinematic', 'tech', 'emotional', 'none'] },
           transition: { type: 'string', enum: [...DRAMA_TRANSITIONS] },
+          imagePrompt: { type: 'string', maxLength: 420, description: 'Optional English/Chinese cinematic keyframe visual prompt for AI image generation when DDA_IMAGE_* is configured.' },
+          imagePath: { type: 'string', maxLength: 320, description: 'Optional workspace-relative PNG/JPG/WebP keyframe image for this scene.' },
           prop: propSchema,
           chapterCard: {
             type: 'object',
@@ -240,11 +378,46 @@ const dramaBuildInputSchema = {
     },
     voiceMode: {
       type: 'string',
-      enum: ['auto', 'tts', 'silent'],
-      description: 'Voice synthesis mode: "auto" (default, uses native Windows multi-role TTS with graceful fallback), "tts" (require real voice synthesis), or "silent" (visual + BGM/SFX only).'
+      enum: ['auto', 'offline', 'neural', 'tts', 'silent'],
+      description: 'Voice synthesis mode: "auto" (default: local offline Windows TTS with technical pronunciation dictionary, unless DDA_TTS_PROVIDER is configured), "offline" (strictly local offline), "neural" (optional high-naturalness online Edge/OpenAI Neural TTS under governed network lease, with automatic offline fallback), "tts" (require voice synthesis), or "silent" (visual + BGM/SFX only).'
+    },
+    voiceProvider: {
+      type: 'string',
+      enum: ['auto', 'offline', 'edge', 'openai'],
+      description: 'Optional neural TTS provider preference when voiceMode is "neural" or "auto": "auto" (default), "edge" (Microsoft Edge Neural TTS), "openai" (OpenAI-compatible /audio/speech), or "offline".'
     },
     theme: { type: 'string', enum: [...DRAMA_THEME_IDS] },
+    visualStyle: { type: 'string', enum: [...DRAMA_VISUAL_STYLES] },
+    dramaMode: { type: 'string', enum: [...DRAMA_MODES] },
+    imageMode: {
+      type: 'string',
+      enum: ['auto', 'ai', 'illustrated', 'off'],
+      description: 'Visual keyframe mode: "auto" (use workspace imagePath + AI image endpoint if DDA_IMAGE_* is configured, else multi-style character stage), "ai" (prefer AI storyboard images), "illustrated" / "off" (local multi-style character stage only).'
+    },
+    generateCharacterSheets: {
+      type: 'string',
+      enum: ['auto', 'on', 'off'],
+      description: 'When AI image generation is active, generate deterministic 3/4 character reference portrait anchors before scene keyframes ("auto" default for >=2-scene dramas, "on", or "off").'
+    },
+    useCharacterBible: {
+      type: 'boolean',
+      description: 'Hydrate recurring characters automatically from workspace Character Bible if present (default true).'
+    },
+    lockCharacterBible: {
+      type: 'boolean',
+      description: 'When true, lock recurring characters visual/voice fields strictly to the workspace Character Bible.'
+    },
+    saveToCharacterBible: {
+      type: 'boolean',
+      description: 'When true, persist this drama cast (and any generated character reference portraits) into the workspace Character Bible for multi-episode consistency.'
+    },
+    characterBiblePath: {
+      type: 'string',
+      maxLength: 320,
+      description: `Optional workspace-relative Character Bible JSON path (defaults to "${DEFAULT_CHARACTER_BIBLE_PATH}" or sibling character-bible.json).`
+    },
     aspectRatio: { type: 'string', enum: ['16:9', '9:16'] },
+    targetDurationSec: { type: 'number', minimum: 20, maximum: 240 },
     verify: {
       type: 'boolean',
       description: 'Run automated media container, decode, seek, brightness, and frame-motion verification (default true).'
@@ -422,6 +595,53 @@ export function applyDramaPatchOps(baseSpec, ops) {
       applied.push(`insert_scene:${insertAt + 1}`);
       continue;
     }
+    if (kind === 'update_beat' || kind === 'insert_beat' || kind === 'remove_beat') {
+      const sceneNum = Number(op.scene);
+      if (!Number.isInteger(sceneNum) || sceneNum < 1 || sceneNum > next.scenes.length) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] scene index ${op.scene} out of range 1..${next.scenes.length}`);
+      }
+      const sceneObj = next.scenes[sceneNum - 1];
+      if (!Array.isArray(sceneObj.beats)) sceneObj.beats = [];
+      if (kind === 'insert_beat') {
+        const beatPayload = op.beatData ?? op.data ?? op.patch;
+        if (!beatPayload || typeof beatPayload !== 'object' || Array.isArray(beatPayload)) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] insert_beat requires beatData/data object`);
+        }
+        const rawPos = op.beat !== undefined ? op.beat : op.index;
+        const insertAt = rawPos === undefined ? sceneObj.beats.length : Number(rawPos) - 1;
+        if (!Number.isInteger(insertAt) || insertAt < 0 || insertAt > sceneObj.beats.length) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] insert_beat index ${rawPos} out of range 1..${sceneObj.beats.length + 1}`);
+        }
+        sceneObj.beats.splice(insertAt, 0, structuredClone(beatPayload));
+        applied.push(`insert_beat:${sceneNum}:${insertAt + 1}`);
+        continue;
+      }
+      const beatNum = Number(op.beat);
+      if (!Number.isInteger(beatNum) || beatNum < 1 || beatNum > sceneObj.beats.length) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] beat index ${op.beat} out of range 1..${sceneObj.beats.length}`);
+      }
+      const bIdx = beatNum - 1;
+      if (kind === 'remove_beat') {
+        if (sceneObj.beats.length <= 1) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch cannot remove the last remaining beat of scene ${sceneNum}`);
+        }
+        sceneObj.beats.splice(bIdx, 1);
+        applied.push(`remove_beat:${sceneNum}:${beatNum}`);
+      } else {
+        const patch = op.beatData ?? op.patch ?? op.data;
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] update_beat requires beatData/patch object`);
+        }
+        const merged = { ...sceneObj.beats[bIdx] };
+        for (const [k, v] of Object.entries(patch)) {
+          if (v === null) delete merged[k];
+          else merged[k] = structuredClone(v);
+        }
+        sceneObj.beats[bIdx] = merged;
+        applied.push(`update_beat:${sceneNum}:${beatNum}`);
+      }
+      continue;
+    }
     throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] unsupported op "${kind}"`);
   }
   return { spec: next, applied };
@@ -447,6 +667,12 @@ const dramaMetaPatchSchema = {
   )
 };
 
+const dramaBeatPatchSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: beatSchema.properties
+};
+
 const dramaPatchInputSchema = {
   type: 'object',
   required: ['path', 'ops'],
@@ -456,32 +682,121 @@ const dramaPatchInputSchema = {
       type: 'string',
       minLength: 5,
       maxLength: 512,
-      description: 'Exact workspace-relative path of the .mp4, .webm, or .html drama built earlier in THIS run via drama.build.'
+      description: 'Workspace-relative path of the .mp4, .webm, or .html drama built earlier in this run or in a prior run (recovers screenplay automatically from the companion .html master).'
     },
     ops: {
       type: 'array',
       minItems: 1,
       maxItems: 24,
-      description: 'Ordered incremental patch operations (1-based scene indices).',
+      description: 'Ordered incremental patch operations (1-based scene and beat indices).',
       items: {
         type: 'object',
         required: ['op'],
         additionalProperties: false,
         properties: {
-          op: { type: 'string', enum: ['update_scene', 'replace_scene', 'insert_scene', 'remove_scene', 'update_character', 'update_meta'] },
+          op: { type: 'string', enum: ['update_scene', 'replace_scene', 'insert_scene', 'remove_scene', 'update_beat', 'insert_beat', 'remove_beat', 'update_character', 'update_meta'] },
           scene: { type: 'integer', minimum: 1, maximum: 24 },
+          beat: { type: 'integer', minimum: 1, maximum: 24 },
           index: { type: 'integer', minimum: 1, maximum: 25 },
           characterId: { type: 'string', minLength: 1, maxLength: 64 },
           sceneData: dramaScenePatchSchema,
+          beatData: dramaBeatPatchSchema,
           characterData: dramaCharacterPatchSchema,
           meta: dramaMetaPatchSchema
         }
       }
     },
-    voiceMode: { type: 'string', enum: ['auto', 'tts', 'silent'] },
+    voiceMode: { type: 'string', enum: ['auto', 'offline', 'neural', 'tts', 'silent'] },
+    voiceProvider: { type: 'string', enum: ['auto', 'offline', 'edge', 'openai'] },
+    imageMode: { type: 'string', enum: ['auto', 'ai', 'illustrated', 'off'] },
+    generateCharacterSheets: { type: 'string', enum: ['auto', 'on', 'off'] },
+    regenerateScenes: {
+      type: 'array',
+      maxItems: MAX_DRAMA_SCENES,
+      items: { type: 'integer', minimum: 1, maximum: MAX_DRAMA_SCENES },
+      description: 'Optional 1-based scene numbers whose AI keyframes should be re-generated with a fresh seed (e.g. after drama.visual_review flags drift).'
+    },
+    saveToCharacterBible: { type: 'boolean' },
+    characterBiblePath: { type: 'string', maxLength: 320 },
+    overwrite: { type: 'boolean', description: 'When patching a drama from a previous run, default false creates a new versioned file (<stem>-vN.<ext>); set true to overwrite in place.' },
     verify: { type: 'boolean' }
   }
 };
+
+function sanitizeObjectKeys(obj, allowedKeys) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (allowedKeys.has(k)) out[k] = v;
+  }
+  return out;
+}
+
+const PROP_ALLOWED_KEYS = new Set(Object.keys(propSchema.properties));
+const PROP_UPDATE_ALLOWED_KEYS = new Set(Object.keys(beatSchema.properties.propUpdate.properties));
+const BEAT_ALLOWED_KEYS = new Set(Object.keys(beatSchema.properties));
+const SCENE_ALLOWED_KEYS = new Set(Object.keys(dramaSpecSchema.properties.scenes.items.properties));
+
+function normalizeBeatInput(rawBeat) {
+  if (!rawBeat || typeof rawBeat !== 'object' || Array.isArray(rawBeat)) return rawBeat;
+  const b = sanitizeObjectKeys(rawBeat, BEAT_ALLOWED_KEYS);
+  if (typeof b.shot === 'string') b.shot = canonicalizeDramaAlias('shot', b.shot);
+  if (b.propUpdate && typeof b.propUpdate === 'object' && !Array.isArray(b.propUpdate)) {
+    const pu = sanitizeObjectKeys(b.propUpdate, PROP_UPDATE_ALLOWED_KEYS);
+    if (typeof pu.status === 'string') pu.status = canonicalizeDramaAlias('status', pu.status);
+    if (typeof pu.tone === 'string') {
+      if (!pu.status) pu.status = canonicalizeDramaAlias('status', pu.tone);
+      delete pu.tone;
+    }
+    if (pu.heading && !pu.title) { pu.title = pu.heading; delete pu.heading; }
+    if (Array.isArray(pu.lines) && !pu.appendLines) { pu.appendLines = pu.lines; delete pu.lines; }
+    if (Array.isArray(pu.items) && !pu.appendLines) { pu.appendLines = pu.items; delete pu.items; }
+    b.propUpdate = pu;
+  }
+  return b;
+}
+
+function normalizeSceneInput(rawScene) {
+  if (!rawScene || typeof rawScene !== 'object' || Array.isArray(rawScene)) return rawScene;
+  const next = sanitizeObjectKeys(rawScene, SCENE_ALLOWED_KEYS);
+  if (typeof next.transition === 'string') {
+    next.transition = canonicalizeDramaAlias('transition', next.transition);
+  }
+  if (next.prop && typeof next.prop === 'object' && !Array.isArray(next.prop)) {
+    const p = sanitizeObjectKeys(next.prop, PROP_ALLOWED_KEYS);
+    if (typeof p.kind === 'string') p.kind = canonicalizeDramaAlias('propKind', p.kind);
+    if (typeof p.type === 'string') p.type = canonicalizeDramaAlias('propKind', p.type);
+    if (typeof p.status === 'string') p.status = canonicalizeDramaAlias('status', p.status);
+    if (typeof p.tone === 'string' && !p.status) {
+      p.status = canonicalizeDramaAlias('status', p.tone);
+      delete p.tone;
+    }
+    next.prop = p;
+  }
+  if (Array.isArray(next.beats)) {
+    next.beats = next.beats.map(normalizeBeatInput);
+  }
+  return next;
+}
+
+export function normalizeDramaBuildInput(rawInput) {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return rawInput;
+  if (!rawInput.spec || typeof rawInput.spec !== 'object' || Array.isArray(rawInput.spec)) return rawInput;
+  const spec = { ...rawInput.spec };
+  if (Array.isArray(spec.characters)) {
+    spec.characters = spec.characters.map((ch) => {
+      if (!ch || typeof ch !== 'object' || Array.isArray(ch)) return ch;
+      if (typeof ch.hairStyle === 'string') {
+        return { ...ch, hairStyle: canonicalizeDramaAlias('hairStyle', ch.hairStyle) };
+      }
+      return ch;
+    });
+  }
+  if (Array.isArray(spec.scenes)) {
+    spec.scenes = spec.scenes.map(normalizeSceneInput);
+  }
+  return { ...rawInput, spec };
+}
 
 export function normalizeDramaPatchInput(rawInput) {
   if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return rawInput;
@@ -494,13 +809,30 @@ export function normalizeDramaPatchInput(rawInput) {
       next.meta ??= next.patch;
       delete next.patch;
       changed = true;
-    } else if (next.op === 'update_character' && next.patch !== undefined) {
-      next.characterData ??= next.patch;
-      delete next.patch;
-      changed = true;
+    } else if (next.op === 'update_character') {
+      if (next.patch !== undefined) {
+        next.characterData ??= next.patch;
+        delete next.patch;
+        changed = true;
+      }
+      if (next.characterData && typeof next.characterData === 'object' && typeof next.characterData.hairStyle === 'string') {
+        next.characterData = { ...next.characterData, hairStyle: canonicalizeDramaAlias('hairStyle', next.characterData.hairStyle) };
+        changed = true;
+      }
     } else if (['update_scene', 'replace_scene', 'insert_scene'].includes(next.op)) {
       if (next.patch !== undefined) { next.sceneData ??= next.patch; delete next.patch; changed = true; }
       if (next.data !== undefined) { next.sceneData ??= next.data; delete next.data; changed = true; }
+      if (next.sceneData && typeof next.sceneData === 'object') {
+        next.sceneData = normalizeSceneInput(next.sceneData);
+        changed = true;
+      }
+    } else if (['update_beat', 'insert_beat'].includes(next.op)) {
+      if (next.patch !== undefined) { next.beatData ??= next.patch; delete next.patch; changed = true; }
+      if (next.data !== undefined) { next.beatData ??= next.data; delete next.data; changed = true; }
+      if (next.beatData && typeof next.beatData === 'object') {
+        next.beatData = normalizeBeatInput(next.beatData);
+        changed = true;
+      }
     }
     return next;
   });
@@ -512,7 +844,12 @@ export function registerDramaTools(registry, {
   monitor,
   onLeaseStarted,
   onLeaseConsumed,
-  onLeaseFailed
+  onLeaseFailed,
+  contentReviewer,
+  visionReviewer,
+  getImageConfig,
+  getModelConfig,
+  resolveSecret
 } = {}) {
   const getLease = typeof leaseProvider === 'function' ? leaseProvider : () => undefined;
   const available = typeof leaseProvider?.canLease === 'function'
@@ -521,10 +858,121 @@ export function registerDramaTools(registry, {
   const createdPathsThisRun = new Set();
   const cachedSpecsThisRun = new Map();
 
+  const readWorkspaceCharacterBible = async (explicitPath = '') => {
+    const candidates = explicitPath && explicitPath.trim()
+      ? [explicitPath.trim()]
+      : [DEFAULT_CHARACTER_BIBLE_PATH, 'docs/artifacts/character-bible.json', 'character-bible.json'];
+    for (const relPath of candidates) {
+      try {
+        const canonical = await monitor.canonicalPath(relPath, { forWrite: false });
+        if (canonical.exists && !canonical.metadata?.isDirectory()) {
+          const raw = JSON.parse(await readFile(canonical.absolutePath, 'utf8'));
+          return {
+            found: true,
+            path: canonical.path,
+            absolutePath: canonical.absolutePath,
+            data: normalizeCharacterBibleData(raw)
+          };
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+    return {
+      found: false,
+      path: (explicitPath && explicitPath.trim()) || DEFAULT_CHARACTER_BIBLE_PATH,
+      data: normalizeCharacterBibleData(null)
+    };
+  };
+
+  const resolveOrRecoverDramaState = async (targetPath, { seedVoiceCache = false } = {}) => {
+    const ext = extname(targetPath).toLowerCase();
+    const canonical = await monitor.canonicalPath(targetPath, { forWrite: true });
+    const targetKey = normalizePathKey(canonical.absolutePath);
+    const cached = cachedSpecsThisRun.get(targetKey);
+    if (cached) {
+      return { canonical, cached, recoveredFromDisk: false };
+    }
+    const masterHtmlRel = ext === '.html' ? canonical.path : siblingPathWithExt(canonical.path, '.html');
+    try {
+      const masterCanonical = await monitor.canonicalPath(masterHtmlRel, { forWrite: false });
+      if (masterCanonical.exists && !masterCanonical.metadata?.isDirectory()) {
+        const rawHtml = await readFile(masterCanonical.absolutePath, 'utf8');
+        const marker = '<script id="drama-data" type="application/json">';
+        const startIdx = rawHtml.indexOf(marker);
+        const endIdx = startIdx >= 0 ? rawHtml.indexOf('</script>', startIdx + marker.length) : -1;
+        if (startIdx >= 0 && endIdx > startIdx) {
+          const parsed = JSON.parse(rawHtml.slice(startIdx + marker.length, endIdx));
+          if (parsed?.spec && typeof parsed.spec === 'object' && Array.isArray(parsed.spec.scenes)) {
+            const { width, height, theme, themeId, ...restSpec } = parsed.spec;
+            const recoveredSpec = {
+              ...restSpec,
+              ...(themeId ? { theme: themeId } : {})
+            };
+            const engineKey = parsed.timeline?.voiceSummary?.engine;
+            if (seedVoiceCache && engineKey && parsed.audioClips && Array.isArray(parsed.timeline?.beats)) {
+              const charMap = new Map((recoveredSpec.characters || []).map((c) => [c.id, c]));
+              const seedEntries = [];
+              for (const beat of parsed.timeline.beats) {
+                const b64 = parsed.audioClips[beat.id];
+                if (!b64) continue;
+                const ch = charMap.get(beat.speaker);
+                const preset = beat.speaker === 'narrator'
+                  ? resolveVoicePreset('narrator', { gender: 'male', type: 'human', role: 'narrator' })
+                  : resolveVoicePreset(ch?.voice, { gender: ch?.gender, type: ch?.type, role: ch?.role });
+                seedEntries.push({
+                  id: beat.id,
+                  text: beat.text,
+                  emotion: beat.emotion,
+                  preset,
+                  wavBase64: b64,
+                  durationSec: beat.speechDurationSec,
+                  envelope: beat.envelope,
+                  voiceName: beat.voiceName,
+                  eq: beat.eq
+                });
+              }
+              if (seedEntries.length > 0) seedVoiceClipCache(engineKey, seedEntries);
+            }
+            const inferredVoiceMode = engineKey === 'edge-neural-tts' || engineKey === 'openai-neural-tts'
+              ? 'neural'
+              : (engineKey === 'silent' ? 'silent' : 'auto');
+            return {
+              canonical,
+              recoveredFromDisk: true,
+              cached: {
+                spec: recoveredSpec,
+                timeline: parsed.timeline || null,
+                html: rawHtml,
+                characterRefs: parsed.characterRefs || {},
+                audit: auditDramaSpec(normalizeDramaSpec(recoveredSpec), parsed.timeline || null),
+                voiceMode: inferredVoiceMode,
+                voiceProvider: 'auto',
+                writeHtml: ext !== '.html',
+                writeSrt: ext !== '.html'
+              }
+            };
+          }
+        }
+      }
+    } catch {
+      // Fall through
+    }
+    return { canonical, cached: null, recoveredFromDisk: false };
+  };
+
   const executeDramaBuild = async ({
     targetPath,
     mergedSpec,
     voiceMode = 'auto',
+    voiceProvider = 'auto',
+    imageMode = 'auto',
+    generateCharacterSheets = 'auto',
+    regenerateSceneIds = [],
+    useCharacterBible = true,
+    lockCharacterBible = false,
+    saveToCharacterBible = false,
+    characterBiblePath,
     shouldVerify = true,
     allowOverwrite = false,
     writeHtml = true,
@@ -540,7 +988,136 @@ export function registerDramaTools(registry, {
       throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama path must end with .mp4, .webm, or .html');
     }
     const signal = context?.signal;
-    const compiled = await compileDrama(mergedSpec, { voiceMode, signal });
+    const toolName = actionName === 'patch_drama' ? 'drama.patch' : 'drama.build';
+
+    // Optional automatic Character Bible hydration for cross-episode consistency
+    let effectiveSpec = mergedSpec;
+    let loadedBible = null;
+    let hydratedInfo = { matchedIds: [], hydratedCount: 0 };
+    if (useCharacterBible !== false) {
+      loadedBible = await readWorkspaceCharacterBible(characterBiblePath || '');
+      if (loadedBible.found) {
+        const hyd = hydrateSpecFromCharacterBible(mergedSpec, loadedBible.data, { lockVisualIdentity: lockCharacterBible === true });
+        effectiveSpec = hyd.spec;
+        hydratedInfo = { matchedIds: hyd.matchedIds, hydratedCount: hyd.hydratedCount };
+      }
+    }
+
+    // Helper for governed one-shot NETWORK lease (used by optional Neural TTS & optional AI Storyboard Image Gen)
+    const requestGovernedNetLease = async (target) => {
+      if (!target || typeof leaseProvider !== 'function') {
+        return { authorized: undefined, lease: null, request: null, started: false };
+      }
+      const canNet = typeof leaseProvider.canLease === 'function' ? leaseProvider.canLease(CAPABILITIES.NETWORK) : true;
+      if (!canNet) return { authorized: false, lease: null, request: null, started: false };
+      const req = {
+        scheme: target.scheme,
+        host: target.host,
+        port: target.port,
+        method: target.method,
+        path: target.path
+      };
+      const netContext = { ...context, toolName };
+      let lease;
+      let started = false;
+      try {
+        lease = await getLease({ capability: CAPABILITIES.NETWORK, request: req, context: netContext });
+        if (!lease) return { authorized: false, lease: null, request: req, started: false };
+        await onLeaseStarted?.({ capability: CAPABILITIES.NETWORK, request: req, lease, context: netContext });
+        started = true;
+        await monitor.authorize(ACTIONS.NETWORK, req, lease);
+        return { authorized: true, lease, request: req, started: true };
+      } catch (netError) {
+        if (started) {
+          await onLeaseFailed?.({ capability: CAPABILITIES.NETWORK, request: req, lease, error: netError, context: netContext }).catch(() => {});
+        }
+        return { authorized: false, lease: null, request: req, started: false };
+      }
+    };
+
+    const resolvedImageConfig = typeof getImageConfig === 'function' ? getImageConfig() : null;
+    const resolvedFallbackModelConfig = typeof getModelConfig === 'function' ? getModelConfig() : null;
+    const neuralTarget = resolveNeuralTtsTarget({ voiceMode, voiceProvider });
+    const imageTarget = resolveDramaImageTarget({
+      imageMode,
+      imageConfig: resolvedImageConfig,
+      fallbackModelConfig: resolvedFallbackModelConfig,
+      resolveSecret
+    });
+    const ttsNet = await requestGovernedNetLease(neuralTarget);
+    const imgNet = await requestGovernedNetLease(imageTarget);
+
+    // Fail-closed workspace image reader for explicit scene.imagePath / beat.imagePath
+    const resolveWorkspaceImage = async (relPath) => {
+      const clean = String(relPath || '').trim();
+      if (!clean) return null;
+      const canonical = await monitor.canonicalPath(clean, { forWrite: false });
+      if (!canonical.exists || canonical.metadata?.isDirectory()) return null;
+      const lower = canonical.absolutePath.toLowerCase();
+      const mimeType = lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+        ? 'image/jpeg'
+        : lower.endsWith('.webp')
+          ? 'image/webp'
+          : 'image/png';
+      const bytes = await readFile(canonical.absolutePath);
+      return { bytes, mimeType, path: canonical.path };
+    };
+
+    let compiled;
+    try {
+      compiled = await compileDrama(effectiveSpec, {
+        voiceMode,
+        voiceProvider,
+        imageMode,
+        imageConfig: resolvedImageConfig,
+        fallbackModelConfig: resolvedFallbackModelConfig,
+        resolveSecret,
+        generateCharacterSheets,
+        regenerateSceneIds,
+        networkAuthorized: ttsNet.authorized,
+        imageNetworkAuthorized: imgNet.authorized,
+        resolveWorkspaceImage,
+        signal
+      });
+      if (ttsNet.started && ttsNet.request) {
+        await onLeaseConsumed?.({
+          capability: CAPABILITIES.NETWORK,
+          request: ttsNet.request,
+          lease: ttsNet.lease,
+          result: { ok: true, engine: compiled.timeline.voiceSummary.engine },
+          context: { ...context, toolName }
+        }).catch(() => {});
+      }
+      if (imgNet.started && imgNet.request) {
+        await onLeaseConsumed?.({
+          capability: CAPABILITIES.NETWORK,
+          request: imgNet.request,
+          lease: imgNet.lease,
+          result: { ok: true, engine: compiled.timeline.imageSummary?.engine },
+          context: { ...context, toolName }
+        }).catch(() => {});
+      }
+    } catch (compileErr) {
+      if (ttsNet.started && ttsNet.request) {
+        await onLeaseFailed?.({
+          capability: CAPABILITIES.NETWORK,
+          request: ttsNet.request,
+          lease: ttsNet.lease,
+          error: compileErr,
+          context: { ...context, toolName }
+        }).catch(() => {});
+      }
+      if (imgNet.started && imgNet.request) {
+        await onLeaseFailed?.({
+          capability: CAPABILITIES.NETWORK,
+          request: imgNet.request,
+          lease: imgNet.lease,
+          error: compileErr,
+          context: { ...context, toolName }
+        }).catch(() => {});
+      }
+      throw compileErr;
+    }
     const html = renderDramaMasterHtml(compiled);
 
     const isVideoTarget = ext === '.mp4' || ext === '.webm';
@@ -604,6 +1181,49 @@ export function registerDramaTools(registry, {
       ? await resolveNextVersionedMonitorTarget(monitor, requestedSrtPath, { allowOverwrite, createdPathsThisRun })
       : undefined;
 
+    const imagePaths = [];
+    for (const ch of compiled.spec.characters || []) {
+      if (ch.referenceImagePath) imagePaths.push(ch.referenceImagePath);
+    }
+    for (const sc of compiled.spec.scenes || []) {
+      if (sc.imagePath) imagePaths.push(sc.imagePath);
+      for (const b of sc.beats || []) {
+        if (b.imagePath) imagePaths.push(b.imagePath);
+      }
+    }
+
+    // Determine optional governed Character Bible save path (respects existing parent directory)
+    let resolvedBibleRel = null;
+    let resolvedBibleCanonical = null;
+    const extraWritePaths = [];
+    if (saveToCharacterBible === true) {
+      const explicitBible = typeof characterBiblePath === 'string' && characterBiblePath.trim() ? characterBiblePath.trim() : '';
+      if (explicitBible) {
+        resolvedBibleCanonical = await monitor.canonicalPath(explicitBible, { forWrite: true });
+        resolvedBibleRel = resolvedBibleCanonical.path;
+      } else if (loadedBible?.found) {
+        resolvedBibleCanonical = await monitor.canonicalPath(loadedBible.path, { forWrite: true });
+        resolvedBibleRel = resolvedBibleCanonical.path;
+      } else {
+        // Prefer docs/characters/character-bible.json if parent exists, else sibling of drama output
+        try {
+          resolvedBibleCanonical = await monitor.canonicalPath(DEFAULT_CHARACTER_BIBLE_PATH, { forWrite: true });
+          resolvedBibleRel = resolvedBibleCanonical.path;
+        } catch {
+          const targetDir = dirname(resolvedTarget.targetPath).replace(/\\/g, '/');
+          const fallbackRel = targetDir && targetDir !== '.' ? `${targetDir}/character-bible.json` : 'character-bible.json';
+          resolvedBibleCanonical = await monitor.canonicalPath(fallbackRel, { forWrite: true });
+          resolvedBibleRel = resolvedBibleCanonical.path;
+        }
+      }
+      extraWritePaths.push(resolvedBibleRel);
+      const bibleDir = dirname(resolvedBibleRel).replace(/\\/g, '/');
+      for (const refFile of compiled.generatedCharacterRefFiles || []) {
+        const refRel = bibleDir && bibleDir !== '.' ? `${bibleDir}/${refFile.charId}-ref.png` : `${refFile.charId}-ref.png`;
+        extraWritePaths.push(refRel);
+      }
+    }
+
     const leaseRequest = {
       path: resolvedTarget.targetPath,
       format: ext.slice(1),
@@ -612,7 +1232,11 @@ export function registerDramaTools(registry, {
       durationSec: compiled.timeline.totalDurationSec,
       aspectRatio: compiled.spec.aspectRatio,
       theme: compiled.spec.themeId,
+      visualStyle: compiled.spec.visualStyle,
+      dramaMode: compiled.spec.dramaMode,
       bytes: primaryBuffer.byteLength,
+      ...(imagePaths.length > 0 ? { imagePaths } : {}),
+      ...(extraWritePaths.length > 0 ? { extraWritePaths } : {}),
       ...(resolvedHtml ? { htmlPath: resolvedHtml.targetPath } : {}),
       ...(resolvedSrt ? { srtPath: resolvedSrt.targetPath } : {})
     };
@@ -680,9 +1304,55 @@ export function registerDramaTools(registry, {
         writtenSrtDigest = sha256(srtBuffer);
       }
 
+      let characterBibleSummary = hydratedInfo.matchedIds.length > 0
+        ? { path: loadedBible?.path, matchedIds: hydratedInfo.matchedIds, hydratedCount: hydratedInfo.hydratedCount, saved: false }
+        : undefined;
+      if (saveToCharacterBible === true && resolvedBibleCanonical) {
+        const bibleDir = dirname(resolvedBibleRel).replace(/\\/g, '/');
+        const writtenRefPathsByCharId = {};
+        const savedRefPaths = [];
+        for (const refFile of compiled.generatedCharacterRefFiles || []) {
+          if (!refFile?.bytes?.byteLength) continue;
+          const refRel = bibleDir && bibleDir !== '.' ? `${bibleDir}/${refFile.charId}-ref.png` : `${refFile.charId}-ref.png`;
+          const refCan = await monitor.canonicalPath(refRel, { forWrite: true });
+          if (!refCan.exists || !refCan.metadata?.isDirectory()) {
+            await atomicWriteBytes(refCan.absolutePath, refFile.bytes, { exclusive: false });
+            createdPathsThisRun.add(normalizePathKey(refCan.absolutePath));
+            writtenRefPathsByCharId[refFile.charId] = refCan.path;
+            savedRefPaths.push(refCan.path);
+          }
+        }
+        const refreshedBible = await monitor.canonicalPath(resolvedBibleRel, { forWrite: true });
+        let prevBibleData = loadedBible?.found ? loadedBible.data : null;
+        if (!prevBibleData && refreshedBible.exists && !refreshedBible.metadata?.isDirectory()) {
+          try {
+            prevBibleData = normalizeCharacterBibleData(JSON.parse(await readFile(refreshedBible.absolutePath, 'utf8')));
+          } catch {}
+        }
+        const mergedBible = mergeCharactersIntoBible(prevBibleData, compiled.spec, { writtenRefPathsByCharId });
+        const bibleBuf = Buffer.from(`${JSON.stringify(mergedBible, null, 2)}\n`, 'utf8');
+        await atomicWriteBytes(refreshedBible.absolutePath, bibleBuf, { exclusive: false });
+        createdPathsThisRun.add(normalizePathKey(refreshedBible.absolutePath));
+        characterBibleSummary = {
+          path: refreshedBible.path,
+          characterCount: mergedBible.characters.length,
+          matchedIds: hydratedInfo.matchedIds,
+          hydratedCount: hydratedInfo.hydratedCount,
+          saved: true,
+          ...(savedRefPaths.length > 0 ? { savedRefPaths } : {})
+        };
+      }
+
       cachedSpecsThisRun.set(targetKey, {
-        spec: structuredClone(mergedSpec),
+        spec: structuredClone(effectiveSpec),
+        timeline: compiled.timeline,
+        html,
+        characterRefs: compiled.characterRefs || {},
+        audit: compiled.audit,
         voiceMode,
+        voiceProvider,
+        imageMode,
+        generateCharacterSheets,
         writeHtml,
         writeSrt,
         htmlPath: writtenHtmlPath ?? htmlPath,
@@ -712,14 +1382,26 @@ export function registerDramaTools(registry, {
         fps: rendered ? rendered.effectiveFps : compiled.spec.fps,
         durationSec: compiled.timeline.totalDurationSec,
         theme: compiled.spec.themeId,
+        visualStyle: compiled.spec.visualStyle,
+        dramaMode: compiled.spec.dramaMode,
         sceneCount: compiled.timeline.scenes.length,
         beatCount: compiled.timeline.beats.length,
         characterCount: compiled.spec.characters.length,
         hasAudioTrack: rendered ? rendered.hasAudioTrack : compiled.timeline.voiceSummary.synthesizedCount > 0,
         ...(rendered ? { mime: rendered.mime, renderedFrames: rendered.renderedFrames, renderEngine: rendered.engine } : {}),
         voiceSummary: compiled.timeline.voiceSummary,
+        imageSummary: compiled.timeline.imageSummary,
+        ...(compiled.timeline.imageSummary?.fallbackReason ? {
+          imageWarning: `生图模型调用失败并已回退本地兜底（${compiled.timeline.imageSummary.fallbackReason}）。请检查「设置 → 模型 → 短剧与视觉生图模型」中的 Base URL、模型名与 API Key。`
+        } : compiled.timeline.imageSummary?.engine === 'illustrated' ? {
+          imageHint: '当前未配置生图模型，已使用本地纯真人舞台渲染；如需 35mm 真人实拍级画面，请在 dda「设置 → 模型 → 短剧与视觉生图模型」配置硅基流动 / 豆包 Seedream / 阿里百炼 / OpenAI。'
+        } : {}),
+        ...(characterBibleSummary ? { characterBible: characterBibleSummary } : {}),
         dramaAudit: compiled.audit,
         mediaCheck,
+        ...(actionName === 'build_drama' ? {
+          scriptReviewHint: `Call drama.script_review({ path: "${authorization.path.path}" }) once to audit dramatic tension, narrator ratio, and spoken dialogue naturalness, then apply any high-impact lineRewrites via drama.patch (op="update_beat").`
+        } : {}),
         lease: authorization.lease?.id ?? null,
         state: 'OBSERVED'
       };
@@ -739,13 +1421,14 @@ export function registerDramaTools(registry, {
   registry.register({
     name: 'drama.build',
     description: [
-      'Compile a structured Short-Drama Screenplay JSON into a complete audio-visual micro-drama: 30fps H.264+AAC .mp4 (or VP9+Opus .webm) video + self-contained interactive HTML5 master + synced .srt subtitles.',
-      'Built-in multi-role offline Chinese/English TTS voice acting (distinct voices & SSML prosody per character/emotion with automatic silence trimming & real audio-RMS lip-sync), procedural mood-adaptive WebAudio BGM with voice auto-ducking, dramatic SFX, 7 illustrated Canvas2D environments, animated vector human & AI characters, 7 cinematic shot types (establishing, two-shot, medium, close-up, over-shoulder, split-screen, prop-insert), camera moves, dynamic diegetic props with mid-scene propUpdate & slamming stamps, and automated media container/decode/seek/motion verification.',
-      `Aspect ratios: 16:9 (1280x720, default) or 9:16 (720x1280 vertical short drama). Themes: ${DRAMA_THEME_IDS.join(', ')} (default ${DEFAULT_DRAMA_THEME}).`,
-      `Settings: ${DRAMA_SETTINGS.join(', ')}. Voice presets: ${VOICE_PRESET_IDS.join(', ')}.`,
-      'Always prefer drama.build over hand-writing static chat-bubble HTML or slow Playwright screenshot scripts whenever creating a short drama, animated skit, or promo video. For targeted follow-up edits to scenes/characters/metadata built in this run, use drama.patch instead of resending the full screenplay JSON.'
+      'Compile a structured Short-Drama / Motion-Graphics Video Screenplay JSON into a complete audio-visual video: 30fps H.264+AAC .mp4 (or VP9+Opus .webm) + self-contained interactive HTML5 master + synced .srt subtitles.',
+      'Built-in multi-role voice acting (pass voiceMode="neural" for natural human-like online Edge/OpenAI Neural TTS under governed network lease with automatic local offline fallback, or voiceMode="auto"/"offline" for local Windows TTS with technical pronunciation dictionary for dda/SHA-256/READ_ONLY/build.yml/CamelCase/acronyms), real audio-RMS lip-sync, warm cinematic WebAudio BGM with voice auto-ducking & auto-SFX, rich differentiated Canvas2D visual components (architecture diagrams with animated data pulses, flowchart pipelines, IDE code-editor & syntax diff, KPI metric-board tiles, audit timelines, terminal, approval-card, alert, chat-phone), 11 cinematic shot types including full-stage (zero-avatar full-screen diagram/code), spotlight, picture-in-picture, and kinetic-title, smooth cross-dissolve/iris/glitch-cut transitions, fast offline WebCodecs MP4 encoding, and automated mediaCheck verification.',
+      `Aspect ratios: 16:9 (1280x720, default) or 9:16 (720x1280 vertical). Themes: ${DRAMA_THEME_IDS.join(', ')} (default ${DEFAULT_DRAMA_THEME}).`,
+      `Settings: ${DRAMA_SETTINGS.join(', ')}. Prop kinds: ${DRAMA_PROP_KINDS.join(', ')}. Shots: ${DRAMA_SHOTS.join(', ')}. Voice presets: ${VOICE_PRESET_IDS.join(', ')}.`,
+      'Always prefer drama.build over hand-writing static chat-bubble HTML or slow Playwright screenshot scripts whenever creating a short drama, explainer, or promo video. For targeted follow-up edits in this run, use drama.patch.'
     ].join(' '),
     inputSchema: dramaBuildInputSchema,
+    normalizeInput: normalizeDramaBuildInput,
     readOnly: false,
     metadata: {
       actionClass: 'SIDE_EFFECT',
@@ -756,13 +1439,23 @@ export function registerDramaTools(registry, {
       const targetPath = typeof input?.path === 'string' ? input.path.trim() : '';
       const mergedSpec = {
         ...(input?.theme !== undefined ? { theme: input.theme } : {}),
+        ...(input?.visualStyle !== undefined ? { visualStyle: input.visualStyle } : {}),
+        ...(input?.dramaMode !== undefined ? { dramaMode: input.dramaMode } : {}),
         ...(input?.aspectRatio !== undefined ? { aspectRatio: input.aspectRatio } : {}),
+        ...(input?.targetDurationSec !== undefined ? { targetDurationSec: input.targetDurationSec } : {}),
         ...input.spec
       };
       return executeDramaBuild({
         targetPath,
         mergedSpec,
         voiceMode: input?.voiceMode || 'auto',
+        voiceProvider: input?.voiceProvider || 'auto',
+        imageMode: input?.imageMode || 'auto',
+        generateCharacterSheets: input?.generateCharacterSheets || 'auto',
+        useCharacterBible: input?.useCharacterBible !== false,
+        lockCharacterBible: input?.lockCharacterBible === true,
+        saveToCharacterBible: input?.saveToCharacterBible === true,
+        characterBiblePath: input?.characterBiblePath,
         shouldVerify: input?.verify !== false,
         allowOverwrite: input?.overwrite === true,
         writeHtml: input?.writeHtml !== false,
@@ -777,7 +1470,7 @@ export function registerDramaTools(registry, {
 
   registry.register({
     name: 'drama.patch',
-    description: 'Apply targeted incremental scene/character/meta edits (update_scene, replace_scene, insert_scene, remove_scene, update_character, update_meta) to a short drama built earlier in THIS run via drama.build, updating the same .mp4/.webm/.html (and companion .html/.srt) in place without resending the full screenplay JSON. Scene indices are 1-based.',
+    description: 'Apply targeted incremental scene/beat/character/meta edits (update_scene, replace_scene, insert_scene, remove_scene, update_beat, insert_beat, remove_beat, update_character, update_meta) to a short drama built earlier in this run or in a prior run (automatically recovering the screenplay and cached voice clips from the companion .html master). Scene and beat indices are 1-based.',
     inputSchema: dramaPatchInputSchema,
     normalizeInput: normalizeDramaPatchInput,
     readOnly: false,
@@ -792,12 +1485,12 @@ export function registerDramaTools(registry, {
       if (!targetPath || !['.mp4', '.webm', '.html'].includes(ext)) {
         throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama.patch path must end with .mp4, .webm, or .html');
       }
-      const canonical = await monitor.canonicalPath(targetPath, { forWrite: true });
-      const cached = cachedSpecsThisRun.get(normalizePathKey(canonical.absolutePath));
+      const { canonical, cached, recoveredFromDisk } = await resolveOrRecoverDramaState(targetPath, { seedVoiceCache: true });
+
       if (!cached) {
         throw new SafetyError(
           SAFETY_ERROR_CODES.PATH_INVALID,
-          `drama.patch requires a drama built earlier in this run via drama.build (no cached spec for "${targetPath}")`
+          `drama.patch requires a drama built earlier in this run or a companion .html master on disk (no cached spec or readable HTML master for "${targetPath}")`
         );
       }
       const { spec: patchedSpec, applied } = applyDramaPatchOps(cached.spec, input.ops);
@@ -805,16 +1498,279 @@ export function registerDramaTools(registry, {
         targetPath: canonical.path,
         mergedSpec: patchedSpec,
         voiceMode: input?.voiceMode ?? cached.voiceMode,
+        voiceProvider: input?.voiceProvider ?? cached.voiceProvider ?? 'auto',
+        imageMode: input?.imageMode ?? cached.imageMode ?? 'auto',
+        generateCharacterSheets: input?.generateCharacterSheets ?? cached.generateCharacterSheets ?? 'auto',
+        regenerateSceneIds: Array.isArray(input?.regenerateScenes) ? input.regenerateScenes : [],
+        useCharacterBible: false,
+        saveToCharacterBible: input?.saveToCharacterBible === true,
+        characterBiblePath: input?.characterBiblePath,
         shouldVerify: input?.verify !== false,
-        allowOverwrite: false,
+        allowOverwrite: recoveredFromDisk ? input?.overwrite === true : false,
         writeHtml: cached.writeHtml,
         writeSrt: cached.writeSrt,
-        htmlPath: cached.htmlPath,
-        srtPath: cached.srtPath,
+        htmlPath: recoveredFromDisk ? undefined : cached.htmlPath,
+        srtPath: recoveredFromDisk ? undefined : cached.srtPath,
         actionName: 'patch_drama',
         appliedOps: applied,
         context
       });
+    }
+  });
+
+  registry.register({
+    name: 'drama.plan_script',
+    description: [
+      'Stage 1 read-only Short-Drama Beat-Sheet & Character-Conflict Planner + Linter. Call BEFORE drama.build on >=3-act short dramas to lock genre, 3-second concrete incitingHook, desire-vs-obstacle coreConflict, climaxTwist, contrasting character personas (desire, flawOrStance, voiceHabit), and per-act conflictTurn + visualAction.',
+      'Rejects dry feature-brochure act lists, lecture/webinar cold opens, hollow corporate slogans, and mouthpiece characters before compiling video. Returns lint issues, 0-100 score, recommendedSpine, and blueprintMarkdown.'
+    ].join(' '),
+    inputSchema: {
+      type: 'object',
+      required: ['title', 'acts'],
+      additionalProperties: false,
+      properties: {
+        title: { type: 'string', minLength: 1, maxLength: 100 },
+        genre: { type: 'string', enum: [...DRAMA_GENRES], description: 'workplace-reversal, cyber-thriller, tech-comedy, product-story, concept-explainer, or general-drama.' },
+        visualStyle: { type: 'string', enum: [...DRAMA_VISUAL_STYLES], description: 'Switchable visual style: cinematic-real (default), anime-cinema, urban-webtoon, or cyber-neon.' },
+        targetDurationSec: { type: 'number', minimum: 20, maximum: 240 },
+        logline: { type: 'string', maxLength: 220, description: 'One-sentence story spine: protagonist + concrete stake + obstacle + reversal.' },
+        incitingHook: { type: 'string', maxLength: 200, description: 'Concrete 3-second cold-open crisis, anomaly, or tense line (never a lecture greeting).' },
+        coreConflict: { type: 'string', maxLength: 240, description: 'Protagonist desire/shortcut vs. hard boundary, antagonist, or hidden truth.' },
+        climaxTwist: { type: 'string', maxLength: 240, description: 'Unexpected reveal, caught-red-handed interception, or emotional reversal.' },
+        powerReversal: { type: 'string', maxLength: 200, description: 'How the power balance flips between protagonist and antagonist at the climax.' },
+        payoffLine: { type: 'string', maxLength: 140, description: 'Earned final human callback / punchline (not a dry ad slogan).' },
+        cliffhanger: { type: 'string', maxLength: 140, description: 'Optional next-episode cliffhanger hook for multi-episode series.' },
+        characters: {
+          type: 'array',
+          maxItems: MAX_DRAMA_CHARACTERS,
+          items: {
+            type: 'object',
+            required: ['name'],
+            additionalProperties: false,
+            properties: {
+              id: { type: 'string', maxLength: 32 },
+              name: { type: 'string', minLength: 1, maxLength: 32 },
+              role: { type: 'string', maxLength: 48 },
+              desire: { type: 'string', maxLength: 120 },
+              flawOrStance: { type: 'string', maxLength: 120 },
+              voiceHabit: { type: 'string', maxLength: 100 },
+              appearance: { type: 'string', maxLength: 200 }
+            }
+          }
+        },
+        acts: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_DRAMA_SCENES,
+          items: {
+            type: 'object',
+            required: ['title'],
+            additionalProperties: false,
+            properties: {
+              title: { type: 'string', minLength: 1, maxLength: 64 },
+              dramaticGoal: { type: 'string', maxLength: 160 },
+              conflictTurn: { type: 'string', maxLength: 160 },
+              visualAction: { type: 'string', maxLength: 160 },
+              blockingAndStaging: { type: 'string', maxLength: 160 },
+              hookToNext: { type: 'string', maxLength: 140 }
+            }
+          }
+        }
+      }
+    },
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: async (input) => ({
+      ok: true,
+      ...planDramaScript(input)
+    })
+  });
+
+  registry.register({
+    name: 'drama.script_review',
+    description: [
+      'Stage 2 read-only Chief Short-Drama Script Doctor & Dialogue Polish Critic for a .mp4, .webm, or .html drama built via drama.build (or existing on disk with a companion .html master). Works across all text-only and multimodal models.',
+      'Audits 3-second hook power, desire-vs-obstacle conflict escalation, narrator overuse (Show Don\'t Tell), brochure/bullet recitation, character distinctness, and ending payoff.',
+      'Returns exact scene/beat findings plus concrete ready-to-patch lineRewrites that can be applied directly via drama.patch (op="update_beat").'
+    ].join(' '),
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      additionalProperties: false,
+      properties: {
+        path: {
+          type: 'string',
+          minLength: 5,
+          maxLength: 512,
+          description: 'Workspace-relative path of the .mp4, .webm, or .html drama to review.'
+        },
+        genre: { type: 'string', enum: [...DRAMA_GENRES] },
+        focus: { type: 'string', maxLength: 600, description: 'Optional specific scene, character voice, or pacing concern to critique.' }
+      }
+    },
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: async (input, context) => {
+      const targetPath = typeof input?.path === 'string' ? input.path.trim() : '';
+      const ext = extname(targetPath).toLowerCase();
+      if (!targetPath || !['.mp4', '.webm', '.html'].includes(ext)) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama.script_review path must end with .mp4, .webm, or .html');
+      }
+      const { canonical, cached } = await resolveOrRecoverDramaState(targetPath, { seedVoiceCache: false });
+      if (!cached?.spec) {
+        throw new SafetyError(
+          SAFETY_ERROR_CODES.PATH_INVALID,
+          `drama.script_review requires a drama built earlier in this run or a companion .html master on disk (no cached spec or readable HTML master for "${targetPath}")`
+        );
+      }
+      const normalized = normalizeDramaSpec(cached.spec);
+      const review = await reviewDramaScript({
+        spec: normalized,
+        timeline: cached.timeline || null,
+        audit: cached.audit || auditDramaSpec(normalized, cached.timeline || null),
+        contentReviewer,
+        genre: input?.genre,
+        focus: input?.focus,
+        signal: context?.signal
+      });
+      return {
+        ok: true,
+        path: canonical.path,
+        ...review
+      };
+    }
+  });
+
+  registry.register({
+    name: 'drama.character_bible',
+    description: [
+      'Read-only workspace Short-Drama Character Bible inspector & cross-episode consistency checker.',
+      'Lists saved recurring characters (appearance, hairColor, skinTone, eyeColor, ageGroup, faceShape, outfit, accessory, voice, seed, referenceImagePath, episodes) from docs/characters/character-bible.json (or custom biblePath), gets a single character card, or audits a draft characters array for CHARACTER_BIBLE_DRIFT before calling drama.build.'
+    ].join(' '),
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['list', 'get', 'check'], description: '"list" (default), "get" (single characterId), or "check" (audit draft characters against the Bible).' },
+        characterId: { type: 'string', maxLength: 32 },
+        biblePath: { type: 'string', maxLength: 320 },
+        characters: {
+          type: 'array',
+          maxItems: MAX_DRAMA_CHARACTERS,
+          items: dramaCharacterPatchSchema
+        }
+      }
+    },
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: async (input) => {
+      const action = String(input?.action || 'list').trim().toLowerCase();
+      const loaded = await readWorkspaceCharacterBible(input?.biblePath || '');
+      if (action === 'get') {
+        const cid = String(input?.characterId || '').trim().toLowerCase();
+        const card = loaded.data.characters.find((c) => c.id === cid || c.name.toLowerCase() === cid) || null;
+        return {
+          ok: true,
+          found: loaded.found && Boolean(card),
+          biblePath: loaded.path,
+          character: card
+        };
+      }
+      if (action === 'check') {
+        const drifts = auditCharactersAgainstBible(input?.characters || [], loaded.data);
+        return {
+          ok: true,
+          found: loaded.found,
+          biblePath: loaded.path,
+          consistent: drifts.length === 0,
+          driftCount: drifts.length,
+          drifts
+        };
+      }
+      return {
+        ok: true,
+        found: loaded.found,
+        biblePath: loaded.path,
+        characterCount: loaded.data.characters.length,
+        characters: loaded.data.characters
+      };
+    }
+  });
+
+  registry.register({
+    name: 'drama.visual_review',
+    description: [
+      'Read-only Multimodal VLM & Deterministic Short-Drama Character Consistency Critic.',
+      'Captures representative scene keyframes from the compiled .html master via Playwright, runs layoutAudit + deterministic character contrast & Character Bible drift checks, and (when a vision model such as deepseek-v4.1-flash is available) audits cross-scene face/hair/costume consistency and actor framing. Returns exact findings and regenerateScenes indices to patch via drama.patch.'
+    ].join(' '),
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      additionalProperties: false,
+      properties: {
+        path: {
+          type: 'string',
+          minLength: 5,
+          maxLength: 512,
+          description: 'Workspace-relative path of the .mp4, .webm, or .html drama to visually audit.'
+        },
+        scenes: {
+          type: 'array',
+          maxItems: 10,
+          items: { type: 'integer', minimum: 1, maximum: MAX_DRAMA_SCENES },
+          description: 'Optional 1-based scene numbers to inspect (defaults to first 6 scenes).'
+        },
+        maxScenes: { type: 'integer', minimum: 1, maximum: 10 },
+        focus: { type: 'string', maxLength: 600, description: 'Optional consistency or framing concern to inspect closely.' },
+        biblePath: { type: 'string', maxLength: 320 },
+        includeCapturedImages: { type: 'boolean' }
+      }
+    },
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: async (input, context) => {
+      const targetPath = typeof input?.path === 'string' ? input.path.trim() : '';
+      const ext = extname(targetPath).toLowerCase();
+      if (!targetPath || !['.mp4', '.webm', '.html'].includes(ext)) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama.visual_review path must end with .mp4, .webm, or .html');
+      }
+      const { canonical, cached } = await resolveOrRecoverDramaState(targetPath, { seedVoiceCache: false });
+      if (!cached?.spec) {
+        throw new SafetyError(
+          SAFETY_ERROR_CODES.PATH_INVALID,
+          `drama.visual_review requires a drama built earlier in this run or a companion .html master on disk (no cached spec or readable HTML master for "${targetPath}")`
+        );
+      }
+      const normalized = normalizeDramaSpec(cached.spec);
+      let html = cached.html || '';
+      if (!html) {
+        const masterHtmlRel = ext === '.html' ? canonical.path : siblingPathWithExt(canonical.path, '.html');
+        try {
+          const masterCan = await monitor.canonicalPath(masterHtmlRel, { forWrite: false });
+          if (masterCan.exists && !masterCan.metadata?.isDirectory()) {
+            html = await readFile(masterCan.absolutePath, 'utf8');
+          }
+        } catch {}
+      }
+      const loadedBible = await readWorkspaceCharacterBible(input?.biblePath || '');
+      const review = await reviewDramaVisualConsistency({
+        spec: normalized,
+        timeline: cached.timeline || null,
+        html,
+        characterRefs: cached.characterRefs || {},
+        bibleData: loadedBible.found ? loadedBible.data : null,
+        visionReviewer,
+        focus: input?.focus || '',
+        maxScenes: input?.maxScenes || 6,
+        explicitScenes: input?.scenes,
+        includeCapturedImages: input?.includeCapturedImages === true,
+        signal: context?.signal
+      });
+      return {
+        ok: true,
+        path: canonical.path,
+        ...review
+      };
     }
   });
 }
@@ -825,7 +1781,11 @@ export async function runDramaCommand() {
     return {
       ok: true,
       defaultTheme: DEFAULT_DRAMA_THEME,
+      defaultVisualStyle: DEFAULT_DRAMA_VISUAL_STYLE,
       defaultAspectRatio: DEFAULT_DRAMA_ASPECT,
+      visualStyles: [...DRAMA_VISUAL_STYLES],
+      dramaModes: [...DRAMA_MODES],
+      blocking: [...DRAMA_BLOCKING],
       aspectRatios: Object.values(DRAMA_ASPECT_RATIOS),
       themes: Object.values(DRAMA_THEMES).map(({ id, name, bg0, accent, secondary }) => ({ id, name, bg0, accent, secondary })),
       settings: [...DRAMA_SETTINGS],
@@ -854,6 +1814,25 @@ export async function runDramaCommand() {
     throw new Error(`DRAMA_SPEC_READ_FAILED:${error instanceof Error ? error.message : String(error)}`);
   }
 
+  if (operation === 'plan') {
+    return {
+      ok: true,
+      ...planDramaScript(rawSpec)
+    };
+  }
+
+  if (operation === 'review') {
+    const spec = normalizeDramaSpec(rawSpec);
+    const audit = auditDramaSpec(spec);
+    const review = await reviewDramaScript({ spec, audit });
+    return {
+      ok: true,
+      title: spec.title,
+      dramaAudit: audit,
+      scriptReview: review
+    };
+  }
+
   if (operation === 'validate') {
     const spec = normalizeDramaSpec(rawSpec);
     const audit = auditDramaSpec(spec);
@@ -875,9 +1854,18 @@ export async function runDramaCommand() {
       throw new Error('DRAMA_OUTPUT_MUST_BE_MP4_WEBM_OR_HTML');
     }
     const voiceMode = argValue('--voice-mode') || 'auto';
+    const voiceProvider = argValue('--voice-provider') || 'auto';
+    const imageMode = argValue('--image-mode') || 'auto';
+    const visualStyle = argValue('--visual-style');
+    const dramaMode = argValue('--drama-mode');
     const verify = !hasFlag('--no-verify');
 
-    const compiled = await compileDrama(rawSpec, { voiceMode });
+    const effectiveSpec = {
+      ...rawSpec,
+      ...(visualStyle ? { visualStyle } : {}),
+      ...(dramaMode ? { dramaMode } : {})
+    };
+    const compiled = await compileDrama(effectiveSpec, { voiceMode, voiceProvider, imageMode });
     const html = renderDramaMasterHtml(compiled);
 
     let rendered = null;

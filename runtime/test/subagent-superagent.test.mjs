@@ -64,6 +64,29 @@ test('selectSubagentModelEntry routes readonly to fast tier and reasoning to rea
   assert.equal(selectSubagentModelEntry(cfg, { modelId: 'main' })?.id, 'main');
   assert.equal(selectSubagentModelEntry(cfg, { tier: 'default', mode: 'workspace_write' }), undefined);
 
+  // Explicit modelId from active model or provider catalog is honored even when
+  // reasoning tier would otherwise pick a different entry in modelConfig.models.
+  const catalogCfg = {
+    provider: 'openai-chat',
+    protocol: 'chat-completions',
+    model: 'gpt-4.1',
+    baseURL: 'https://example.test/v1',
+    apiKeyEnv: 'OPENAI_API_KEY',
+    modelReasoningEfforts: { 'claude-sonnet-4': 'high' },
+    providerModelCatalogs: [
+      { providerKey: 'gateway', models: [{ id: 'gpt-4.1' }, { id: 'claude-sonnet-4' }] }
+    ],
+    models: [
+      { modelId: 'deep', provider: 'deepseek', model: 'deepseek-reasoner', state: 'ACTIVE' }
+    ]
+  };
+  assert.equal(selectSubagentModelEntry(catalogCfg, { tier: 'reasoning', modelId: 'deep', mode: 'readonly' })?.model, 'deepseek-reasoner');
+  assert.equal(selectSubagentModelEntry(catalogCfg, { tier: 'reasoning', modelId: 'gpt-4.1', mode: 'readonly' })?.model, 'gpt-4.1');
+  const catalogMatch = selectSubagentModelEntry(catalogCfg, { tier: 'reasoning', modelId: 'claude-sonnet-4', mode: 'readonly' });
+  assert.equal(catalogMatch?.model, 'claude-sonnet-4');
+  assert.equal(catalogMatch?.provider, 'openai-chat');
+  assert.equal(catalogMatch?.reasoningEffort, 'high');
+
   // Proactive subagent policy is injected only when allowSubagents=true and profile!='query'.
   assert.equal(executorSystemInstruction('WORKSPACE', { allowSubagents: true }).includes(PROACTIVE_SUBAGENT_INSTRUCTION), true);
   assert.equal(executorSystemInstruction('WORKSPACE', { profile: 'readonly', allowSubagents: true }).includes(PROACTIVE_SUBAGENT_INSTRUCTION), true);

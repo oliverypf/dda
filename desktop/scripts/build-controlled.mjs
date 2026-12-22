@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { projectPaths } from './windows-path.mjs';
 import { ensureTauriBuildPrerequisites } from './ensure-build-deps.mjs';
+import { resolveNativeCrossLinker } from './build-full-local.mjs';
 import { stageDesktopBuild } from './stage-desktop-build.mjs';
 
 // Phase 1.5 fixes the controlled channel at compile time. A release build must
@@ -15,13 +16,18 @@ export const controlledBuildEnvironment = (environment) => {
   return next;
 };
 
-export function runControlledBuild({ desktopRoot = projectPaths(import.meta.url).desktopRoot, environment = process.env, spawn = spawnSync, fast = false } = {}) {
+export function runControlledBuild({ desktopRoot = projectPaths(import.meta.url).desktopRoot, workspaceRoot = dirname(desktopRoot), environment = process.env, spawn = spawnSync, fast = false, linker } = {}) {
   const args = [
     join(desktopRoot, 'node_modules/@tauri-apps/cli/tauri.js'),
     'build', '--target', 'x86_64-pc-windows-msvc'
   ];
   if (fast) args.push('--debug', '--no-bundle');
-  const result = spawn(process.execPath, args, { cwd: desktopRoot, stdio: 'inherit', windowsHide: true, env: controlledBuildEnvironment(environment) });
+  const buildEnv = controlledBuildEnvironment(environment);
+  const resolvedLinker = linker ?? resolveNativeCrossLinker({ workspaceRoot, environment: buildEnv });
+  if (resolvedLinker) {
+    buildEnv.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = resolvedLinker;
+  }
+  const result = spawn(process.execPath, args, { cwd: desktopRoot, stdio: 'inherit', windowsHide: true, env: buildEnv });
   if (result.error) throw result.error;
   if (result.status === -1073741818) {
     throw new Error('Tauri CLI crashed while loading its native Windows binding. Run the build from a local NTFS checkout (not a UNC/mapped share).');

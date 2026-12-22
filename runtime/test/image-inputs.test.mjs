@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -19,10 +19,11 @@ const TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR
 const TINY_PNG_DATA_URL = `data:image/png;base64,${TINY_PNG_BASE64}`;
 
 const runCli = (args, env) => new Promise((resolve, reject) => {
-  const trajectoryStore = join(tmpdir(), `hmcodex-img-test-${randomUUID()}.jsonl`);
+  const dataDir = join(tmpdir(), `hmcodex-img-test-data-${randomUUID()}`);
+  const trajectoryStore = join(dataDir, 'trajectory.jsonl');
   const child = spawn(process.execPath, ['src/index.mjs', ...args], {
     cwd: new URL('..', import.meta.url),
-    env: { ...process.env, DDA_TRAJECTORY_STORE: trajectoryStore, DDA_JEV_ENABLED: '0', ...env },
+    env: { ...process.env, DDA_DATA_DIR: dataDir, DDA_TRAJECTORY_STORE: trajectoryStore, DDA_JEV_ENABLED: '0', ...env },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let stdout = '';
@@ -30,7 +31,10 @@ const runCli = (args, env) => new Promise((resolve, reject) => {
   child.stdout.on('data', (chunk) => { stdout += chunk; });
   child.stderr.on('data', (chunk) => { stderr += chunk; });
   child.once('error', reject);
-  child.once('close', (code) => resolve({ code, stdout, stderr }));
+  child.once('close', (code) => {
+    void rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    resolve({ code, stdout, stderr });
+  });
 });
 
 test('normalizeImageInputs validates media types, count and canonical data URLs', () => {

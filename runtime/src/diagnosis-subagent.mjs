@@ -1,0 +1,841 @@
+import { randomUUID } from 'node:crypto';
+import { cordisPlugin } from './plugins/cordis-plugin.mjs';
+import {
+  collectTaskDiagnosticBundle,
+  listDiagnosableTasks,
+  readTaskDiagnosticEventDetail,
+  readTaskDiagnosticHostLogs,
+  readTaskDiagnosticProcessLog,
+  redactDiagnosticText,
+  renderOfflineHandoffReport,
+  sanitizeDiagnosticJson,
+  validateAndNormalizeDiagnosisReport
+} from './task-diagnostics.mjs';
+
+const DEFAULT_DIAGNOSIS_TIMEOUT_MS = 180_000;
+const MAX_DIAGNOSIS_TIMEOUT_MS = 300_000;
+const BUNDLE_PROMPT_MAX_CHARS = 28_000;
+const STANDARD_DIAGNOSIS_MAX_TOOL_ROUNDS = 3;
+const STANDARD_DIAGNOSIS_SLICED_MAX_TOOL_ROUNDS = 2;
+const DEEP_DIAGNOSIS_MAX_TOOL_ROUNDS = 6;
+const DEEP_DIAGNOSIS_SLICED_MAX_TOOL_ROUNDS = 3;
+const TARGET_FAILURE_CIRCUIT_THRESHOLD = 2;
+
+const toJsonSafeDiagnosticOutput = (payload) => sanitizeDiagnosticJson(payload) ?? {
+  ok: false,
+  errorCode: 'DIAGNOSIS_EMPTY_OUTPUT',
+  message: '诊断输出为空。'
+};
+
+export const DIAGNOSTICS_TOOL_NAMES = Object.freeze([
+  'diagnostics.list_tasks',
+  'diagnostics.inspect_task',
+  'diagnostics.get_event_detail',
+  'diagnostics.read_process_log',
+  'diagnostics.read_host_logs',
+  'diagnostics.diagnose_task'
+]);
+
+export const DIAGNOSTICS_READONLY_SUBAGENT_TOOLS = Object.freeze([
+  'diagnostics.list_tasks',
+  'diagnostics.inspect_task',
+  'diagnostics.get_event_detail',
+  'diagnostics.read_process_log',
+  'diagnostics.read_host_logs'
+]);
+
+const prioritizeBundleKeys = (bundle) => {
+  const {
+    offlineHandoffMarkdown: _offline,
+    snapshotAtMs: _volatileSnapshotAtMs,
+    environment,
+    evidenceAssessment,
+    failureStats,
+    failureEvents,
+    omittedFailureCount,
+    toolSourceIndex,
+    toolSourceHints,
+    toolSourceSnippets,
+    preliminarySignals,
+    rsiSuggestions,
+    rsiShortNote,
+    ...rest
+  } = bundle ?? {};
+  return {
+    ...(environment ? { environment } : {}),
+    ...(evidenceAssessment ? { evidenceAssessment } : {}),
+    ...(failureStats ? { failureStats } : {}),
+    ...(Array.isArray(failureEvents) && failureEvents.length > 0 ? { failureEvents } : {}),
+    ...(omittedFailureCount ? { omittedFailureCount } : {}),
+    ...(toolSourceIndex ? { toolSourceIndex } : {}),
+    ...(toolSourceHints ? { toolSourceHints } : {}),
+    ...(toolSourceSnippets ? { toolSourceSnippets } : {}),
+    ...(Array.isArray(preliminarySignals) ? { preliminarySignals } : {}),
+    ...(Array.isArray(rsiSuggestions) ? { rsiSuggestions } : {}),
+    ...(rsiShortNote ? { rsiShortNote } : {}),
+    ...rest
+  };
+};
+
+const compactBundleForPrompt = (bundle) => {
+  const prioritized = prioritizeBundleKeys(bundle);
+  const serialized = JSON.stringify(prioritized, null, 2);
+  if (serialized.length <= BUNDLE_PROMPT_MAX_CHARS) return serialized;
+
+  const trimPass = (highlightCap, responseCap, hostCap, dropHighlights = false, dropSnippets = false) => {
+    const { toolSourceSnippets, ...withoutSnippets } = prioritized;
+    return {
+      ...withoutSnippets,
+      ...(!dropSnippets && toolSourceSnippets ? { toolSourceSnippets } : {}),
+      runs: (prioritized.runs ?? []).map((run) => {
+        const {
+          timelineHighlights,
+          responsePreview,
+          thinkingTailPreview,
+          processLogs,
+          actionFailures: _dupActionFailures,
+          otherToolFailures: _dupOtherFailures,
+          ...runRest
+        } = run;
+        return {
+          ...runRest,
+          ...(!dropHighlights && Array.isArray(timelineHighlights)
+            ? { timelineHighlights: timelineHighlights.slice(-highlightCap) }
+            : {}),
+          ...(typeof responsePreview === 'string' && responseCap > 0
+            ? { responsePreview: responsePreview.slice(-responseCap) }
+            : {}),
+          ...(typeof thinkingTailPreview === 'string' && responseCap > 0
+            ? { thinkingTailPreview: thinkingTailPreview.slice(-Math.min(300, responseCap)) }
+            : {}),
+          ...(Array.isArray(processLogs)
+            ? {
+                processLogs: processLogs.slice(0, 4).map((p) => ({
+                  ...p,
+                  stderrTail: typeof p.stderrTail === 'string' ? p.stderrTail.slice(-900) : undefined,
+                  stdoutTail: typeof p.stdoutTail === 'string' ? p.stdoutTail.slice(-400) : undefined
+                }))
+              }
+            : {})
+        };
+      }),
+      hostLogs: prioritized.hostLogs
+        ? { ...prioritized.hostLogs, entries: (prioritized.hostLogs.entries ?? []).slice(-hostCap) }
+        : undefined
+    };
+  };
+
+  const pass1 = JSON.stringify(trimPass(30, 600, 30, false, false), null, 2);
+  if (pass1.length <= BUNDLE_PROMPT_MAX_CHARS) return pass1;
+
+  const pass2 = JSON.stringify(trimPass(0, 200, 15, true, false), null, 2);
+  if (pass2.length <= BUNDLE_PROMPT_MAX_CHARS) return pass2;
+
+  const pass3 = JSON.stringify(trimPass(0, 200, 15, true, true), null, 2);
+  if (pass3.length <= BUNDLE_PROMPT_MAX_CHARS) return pass3;
+
+  return `${pass3.slice(0, BUNDLE_PROMPT_MAX_CHARS)}\n... [truncated; failureEvents/evidenceAssessment/toolSourceIndex preserved at top; use diagnostics.get_event_detail / diagnostics.read_process_log / diagnostics.read_host_logs for deeper inspection]`;
+};
+
+const buildForensicsSubagentGoal = ({ bundle, symptom, deep = false }) => {
+  const symptomBlock = symptom
+    ? `用户补充的现场现象 / 截图描述：\n${symptom}`
+    : '用户未补充额外现象描述（请以本地轨迹、进程日志和宿主日志为准）。';
+  const taskContext = [
+    '你是一个严格只读的「DDA 任务问题定位子Agent」。你的任务是在本机对指定历史/异常任务做根因取证，并输出一份【可直接复制发给外部开发/AI 修复】的脱敏根因定位报告。',
+    '核心原则：',
+    '1. 事实第一与证据门禁：优先依据证据包顶部的 `evidenceAssessment`、`failureStats` 与 `failureEvents`（保留了每次硬失败的 taxonomy、脱敏参数、错误码、HTTP 状态、报错原文及邻接事件）下结论，严禁猜测或编造日志行、文件路径、错误码或“同址/连续失败”时序。仅对缺失关键报错原文且 `digestOnlyUnrecoverable !== true` 且 `noExtraDetailInStore !== true` 的失败事件调用 `diagnostics.get_event_detail` 下钻（已具备 `errorCode`/`httpStatus`/`message`、或已标记 `digestOnlyUnrecoverable: true` / `noExtraDetailInStore: true` 的事件在底层 SQLite 中已无更多错因字段，严禁重复拉取，也严禁在报告中建议用户“补采”仅含摘要的历史事件）；仅当证据包存在 `shell.execute`/`test.execute` 失败或 `processLogs` 非空时才调用 `diagnostics.read_process_log`，纯 `WEB_NETWORK_FAILURE`/`MODEL_TRANSPORT`/`POLICY_OR_APPROVAL_DENIED` 任务严禁空查进程日志浪费轮次；若出现无配对外层工具失败的孤立 `ActionFailed(network.request)` 或 `failureStats.degradedFallbackCount > 0`，请核对其邻近事件判断是否为 `web.search` 主引擎超时后自动降级成功，严禁把租约能力名 `network.request` 误判为模型调用了 `network.request` 工具。若补查后 `evidenceAssessment.level` 仍为 `INSUFFICIENT`（未拿到原始错误码或报错文本），**严禁**判定为「可代码修复」，必须判为「证据不足（待补采）」并列出缺失证据清单。',
+    '2. 精准归因、口径对齐与可修复性判定：明确区分 (A) DDA Runtime 逻辑/状态机/工具/安全门禁缺陷、(B) DDA Desktop 前端/Tauri 宿主缺陷、(C) 模型服务/网络/代理/限流传输故障、(D) 审批/权限策略拦截（`POLICY_OR_APPROVAL_DENIED`），还是 (E) 目标项目自身代码/环境/依赖问题。必须在报告中对齐 `failureStats`（如 `hardFailureCount`、`actionFailedCount`、`unmatchedToolFailureCount`、`policyBlockCount`）口径，禁止无解释地并列冲突计数。针对 `WEB_NETWORK_FAILURE` 必须核查 `evidenceAssessment.webNetworkDiagnostics`：(i) 若 `missingUnderlyingCauseCount > 0`（部分失败缺底层 `causeCode`/HTTP 状态/超时标记），必须明确指出工具层可观测性缺口，禁止在缺失底层错因时武断宣称“100% 属远端站点问题”；(ii) 若 `distinctHostCount >= 2`（多站共性失败/超时），必须在“替代假设”中显式评估本机代理未透传、DNS/TLS 异常或默认超时阈值（12s）偏短等共性配置因素，不能只归咎远端站点；(iii) 若 `repeatedTargets` 非空（同 URL 重复失败），须同时分析工具层局部熔断是否缺失以及失败反馈文案/nextAction 是否误导模型重复重试；反之若 `repeatedTargets` 为空且 `degradedToSearchAndSucceeded === true`，则**严禁**在正文或手打结论中声称“多站失败无熔断降级”或把已存在的 `web.fetch` 同 URL 熔断当作缺失功能重复建设。若存在 `evidenceAssessment.historicalLegacyOutcomeNote` 或 `environment.versionMismatch === true`，须明确区分「旧运行版本历史落盘缺口」与「当前源码待修缺陷」。明确给出【可修复性判定】：有实证支撑属 DDA 侧可改代码解决的判为「可代码修复」；纯外部网络/代理/上游 429/5xx/配额/人工审批拒放/外部反爬或目标项目环境问题判为「不可代码修复（外部/环境问题）」；缺关键报错原文判为「证据不足（待补采）」。',
+    '3. 源码取证闭环、轮次节制与版本漂移核验：先查看证据包顶部的 `toolSourceSnippets`（宿主已按 `toolSourceIndex` 预切片并带行号）与 `toolSourceHints`；若 `toolSourceSnippets` 已覆盖待核实的错误传播链行段，直接引用其中行号与代码完成实证（0 轮工具调用），**严禁对已覆盖行段重复调用 `workspace.read` 或全仓 `workspace.grep`**；仅在未覆盖关键分支时，在第 1 轮按 `toolSourceHints` 提示行段（每文件 1 次、每次 ≤ 160 行）并行发起 `workspace.read(path, startLine, endLine)`。若 `environment.sourceDriftDetected === true`（`versionMismatch === true` 或 `modifiedSinceRunFiles` 非空），说明目标历史 Run 运行后源码已演进，必须在核对当前源码后明确区分「可代码修复（当前源码仍存在该缺陷或残留未覆盖分支）」与「历史旧版运行缺陷（当前源码已修复，指出已修复位置与回归验证点）」，严禁把当前源码中已经实现的修复（如 `sanitizeDiagnosticJson`、`isReadonlyTaskDiagnosticsPrompt`、`web.fetch` 同 URL 熔断、`ToolInvocationCompleted` 错误字段透出等）当成“当前源码缺失功能”重复提议！核查“当前代码是否丢失错误码/字段”时，必须同时核对 `runtime/src/tool-registry.mjs`（`ToolInvocationCompleted` 落盘）与 `runtime/src/host/task-workspace-wiring.mjs`（`buildActionOutcomeFields`），严禁仅凭旧版历史轨迹缺字段（`historicalDigestOnlyCount > 0` 或 `historicalLegacyOutcomeCount > 0`）断言当前源码未修复；核对超时错误码时必须区分 `RestrictedNetworkAdapter`（返回 `EXECUTOR_NETWORK_TIMEOUT`，仅裸调 `network.request` 直接透出）与 `web.fetch`/`web.search`（经 `web-lookup.mjs` `readLookupResponse` 映射为 `WEB_REQUEST_TIMEOUT`）；对于 `digestOnlyUnrecoverable: true` 且无 `timedOut: true` 的事件（尤其是 `durationMs` 远小于 `12000ms` 或租约原因为 `EXECUTOR_RESULT_FAILED`），**严禁**臆断为超时，其可能是 HTTP 404（`WEB_SOURCE_UNAVAILABLE`）或 HTTP 403 反爬挑战（`WEB_SOURCE_CHALLENGE`）；若证据包中的 `failureEvents` 与 `evidenceAssessment` 已给出完整报错明细且无需额外源码验证，请尽量在 0~2 轮工具调用内收束输出；注意 `workspace.grep` 默认 `isRegex=false`（字面量匹配）且受文件数上限截断，若返回 `truncated: true` 或 `matchCount: 0`，**严禁据此断言“当前工作区不含相关源码”**，必须改用 `workspace.read` 按路径直读核实。凡要断言“某工具未区分或未向模型返回某错误”，必须核对完整 4 节点错误传播链：(i) 入参 schema、(ii) 策略/租约校验点、(iii) 底层执行返回字段、(iv) 工具封装层的 catch/序列化返回代码行。给出修复建议时：熔断必须限定在「同规范化目标（同 URL/同域名同错误类/同参数哈希）连续失败 ≥2 次 + 任务总失败预算」，禁止建议按工具名全局 2 次一刀切熔断（会误杀多源检索）；重试策略应由运行时受控执行，不要建议向模型开放自由 `retry` 参数。',
+    '4. 严守脱敏与外部交付洁净：禁止输出任何密钥、Token、Cookie、密码、Authorization 头或无关业务源码全文；保留错误码、事件序号、时间戳、命令/脱敏 URL、退出码/HTTP 状态与脱敏最小复现样本。禁止在最终报告中夹带内部子Agent调试注脚（如“子Agent初筛另给出…”）或手算字数自检行。',
+    deep
+      ? '5. 深度取证职责：你负责深挖 `failureEvents`、轨迹时间线、终态报错、续跑快照、进程输出日志、租约/审批记录与宿主日志（desktop/runtime），梳理完整因果链并列出需要另一位代码排查子Agent验证的假设。'
+      : '5. 如当前打开的工作区包含相关代码（如目标项目或 DDA 源码），优先按 `toolSourceIndex` 用只读 `workspace.read(startLine, endLine)` / `workspace.focus` / `workspace.grep` 核对具体文件与错误传播链；如工作区不相关则不要强行扫无关文件。',
+    '6. RSI（递归自我改进）系统性演进建议：不能只停留在「这次单点 Bug 怎么修」，还必须站在 DDA Agent Harness 长期自我演进的视角，明确区分【单次问题修复】与【防同类问题复发的系统性 RSI 改进】。结合证据包中的 `rsiSuggestions`（已按 `taxonomy` 精确路由，禁止为无 shell 失败的任务硬塞命令探测建议），从 6 个维度中精选最相关的 2~4 条可执行建议（写明维度、目标改造面、具体改法与最小验证探针）：(1) Harness 护栏/容错；(2) Prompt / Workflow 策略；(3) 工具契约与可观测性；(4) 验证门禁与回归用例；(5) Skill / Memory 经验沉淀（人工审核启用）；(6) Offloop / 进化候选方向（只读建议，人工 PR 闸）。',
+    '7. 手打友好短结论与严格连续编号：必须严格按 `## 1.` ~ `## 6.` 连续编号（不得跳号），末尾输出独立的 `## 最终结论（手打速记版）`（**必须与第 3 节源码核查结论严格一致**：若第 3 节已证实当前源码具备 `errorCode` 透出或 `web.fetch` 同 URL 熔断，严禁在手打速记中继续写“缺 errorCode”或“无熔断”）：先明确标注「可代码修复」「不可代码修复（外部/环境问题）」或「证据不足（待补采）」；然后给出两段极简电报体速记：①【手打定位结论】（严格 < 50 字，单句电报体，只保留核心模块/短文件名 + 错误码或状态码 + 一句话根因，严禁塞入目录路径、函数名、长 threadId/runId/UUID、时间戳和客套话；不可代码修复写“无需改代码：…”；证据不足写“证据不足：…”）；②【手打 RSI 改进】（严格 ≤ 50 字，单句电报体，只保留目标改造模块/层面 + 具体系统性改进动作 + 防复发/验证点，不含路径/UUID/时间戳；若无则写“无需 RSI 改造：<简短原因>”）。',
+    '',
+    symptomBlock,
+    '',
+    '请严格按以下 6 节连续编号 Markdown 模板（加末尾手打速记版，严禁跳号）输出最终报告（中文，简洁、信息密度高，可直接复制发给开发者修复与规划自改进）：',
+    '```markdown',
+    '# DDA 任务问题根因定位报告（已脱敏）',
+    '',
+    '## 1. 任务与环境信息',
+    '- 任务标题 / Thread ID / Run ID 链 / 最终状态',
+    '- DDA 通道与版本 / 平台 / 模型与协议 / 耗时 / 失败口径统计（`failureStats`）与证据充分度（`evidenceAssessment.level`）',
+    '',
+    '## 2. 问题现象与直接报错',
+    '- 用户现场现象（如有）与直接触发点',
+    '- 失败阶段 / Taxonomy 分类 / 错误码 / HTTP状态或退出码 / 关键报错摘要',
+    '',
+    '## 3. 根因定位结论',
+    '- **问题归属**：<DDA Runtime / DDA Desktop / 模型与网络传输 / 权限与审批 / 目标项目代码或环境>',
+    '- **可修复性判定**：<可代码修复（DDA 缺陷） / 可代码修复（外部触发，DDA 侧可改进） / 不可代码修复（外部/网络/限流/环境问题） / 证据不足（待补采）>',
+    '- **置信度**：<HIGH / MEDIUM / LOW>',
+    '- **核心根因链**：逐跳说明触发原因 -> 中间状态 -> 最终失败（引用具体 runId、seq、事件类型、模块/文件/函数及完整错误传播链）',
+    '- **已排除的干扰/替代假设**：说明为什么不是其他原因（如存在未完成 run、策略拦截或 EXPECTED_MISS 需明确标注）',
+    '',
+    '## 4. 关键证据链（已脱敏）',
+    '- 关键失败事件明细与时间线（seq / taxonomy / tool / 脱敏参数 / 错误码 / HTTP或退出码 / 邻接事件）',
+    '- 失败工具/命令与脱敏进程日志关键行',
+    '- 关联 desktop/runtime 宿主日志摘录（如无命中写“未命中”）',
+    '',
+    '## 5. 最小复现线索与修复建议',
+    '- 脱敏最小复现样本（失败入参 + 脱敏返回 + 期望返回）与触发路径',
+    '- 建议外部开发者重点排查的模块/文件/函数（来自源码实证）',
+    '- 具体修复方向建议（或用户本机可立即执行的临时规避）',
+    '',
+    '## 6. RSI 改进建议（递归自我改进 / 防复发演进）',
+    '- **单点修复 vs. RSI 演进边界**：一句话区分本次单点修复与可沉淀的系统性自我改进',
+    '- **高优先级演进建议（2~4 条，严禁使用 ≥4 列宽 Markdown 表格，统一使用紧凑分项列表避免窄屏横向滚动）**：每条按 `- **[优先级][维度] 标题**：具体改法｜目标改造面｜最小验证探针` 输出（维度涵盖 Harness 护栏/容错、Prompt/Workflow、工具契约、验证门禁/回归用例、Skill/Memory 沉淀、Offloop 候选方向）',
+    '- **经验与候选沉淀建议（人工审阅闸）**：是否建议沉淀为项目 Skill / 记忆条目，或归档为 `offloop` EXPERIENCE / CANDIDATE 候选供人工 PR 评审（只读建议，不自动修改线上策略）',
+    '',
+    '## 最终结论（手打速记版）',
+    '- **问题性质**：<可代码修复（说明属 DDA Runtime/Desktop 缺陷，或外部触发+DDA侧可修） / 不可代码修复（说明属网络/代理/上游429限流/配额/环境等外部问题） / 证据不足（待补采原始失败事件）>',
+    '- **手打定位结论**（严格 < 50 字，单句电报体，不含路径/threadId/runId/UUID 与时间戳，只留模块或短文件名+错误码+根因）：<极简手打定位句；若不可代码修复则写“无需改代码：<极简外部原因与重试/切换建议>”>',
+    '- **手打 RSI 改进**（严格 ≤ 50 字，单句电报体，不含路径/threadId/runId/UUID 与时间戳，只留目标模块/层面+系统性改法+验证点）：<极简手打 RSI 改进指令，方便直接输入给开发/AI 落地改进；若确实无系统性改进入口则写“无需 RSI 改造：<简短原因>”>',
+    '```',
+    '',
+    '以下是由宿主预先采集并已脱敏的本地任务诊断证据包（JSON，核心 `evidenceAssessment` / `failureStats` / `failureEvents` / `toolSourceIndex` 已置顶保真）：',
+    '```json',
+    compactBundleForPrompt(bundle),
+    '```'
+  ].join('\n');
+  return taskContext;
+};
+
+const buildCorrelatorSubagentGoal = ({ bundle, symptom }) => {
+  const focusedEvidence = sanitizeDiagnosticJson({
+    ...(bundle.environment ? { environment: bundle.environment } : {}),
+    ...(bundle.evidenceAssessment ? { evidenceAssessment: bundle.evidenceAssessment } : {}),
+    ...(bundle.failureStats ? { failureStats: bundle.failureStats } : {}),
+    ...(Array.isArray(bundle.failureEvents) && bundle.failureEvents.length > 0
+      ? { failureEvents: bundle.failureEvents.slice(0, 12) }
+      : {}),
+    ...(bundle.toolSourceIndex ? { toolSourceIndex: bundle.toolSourceIndex } : {}),
+    ...(bundle.toolSourceHints ? { toolSourceHints: bundle.toolSourceHints } : {}),
+    ...(bundle.toolSourceSnippets ? { toolSourceSnippets: bundle.toolSourceSnippets } : {})
+  });
+  return [
+    '你是「DDA 代码与替代假设排查子Agent」（严格只读）。',
+    '你的职责是从反方视角与代码视角交叉核验目标任务的失败原因：',
+    '1. 优先依据下方的结构化证据摘要（`environment` / `evidenceAssessment` / `failureStats` / `failureEvents` / `toolSourceIndex` / `toolSourceHints` / `toolSourceSnippets`）：若 `toolSourceSnippets` 已包含目标传播链行段，直接引用行号核验（0 轮读取），**严禁重复调用 `workspace.read` 读取已预切片行段**；仅对未覆盖分支在第 1 轮按 `toolSourceHints` 并行补读（每文件 1 次、每次 ≤ 160 行）；仅对缺失错误详情且 `digestOnlyUnrecoverable !== true` 且 `noExtraDetailInStore !== true` 的失败事件调用 `diagnostics.get_event_detail` 下钻，无 shell/test 失败时不要空查 `diagnostics.read_process_log`，不要盲目全仓搜索或跨轮反复补读同一文件；若 `workspace.grep` 返回 `truncated: true` 或 0 命中（注意默认 `isRegex=false`），**严禁据此断言“工作区不含源码”**，必须改用 `workspace.read` 直读路径确认。',
+    '2. 源码取证必须核对完整 4 节点错误传播链（schema -> 策略/租约校验 -> 底层执行输出 -> 工具层 catch/返回序列化，务必核对 `runtime/src/tool-registry.mjs` 与 `runtime/src/host/task-workspace-wiring.mjs`），不得仅凭旧版历史轨迹缺字段就断言当前源码未修复或工具吞错；若 `environment.sourceDriftDetected === true`（版本差异或相关源码文件在目标 Run 后已有修改），务必逐项核实哪些故障是“旧版已修复历史问题”、哪些是“当前源码仍残留的未覆盖漏口”；同时区分 `RestrictedNetworkAdapter` 的 `EXECUTOR_NETWORK_TIMEOUT` 与 `web.fetch`/`web.search` 经 `readLookupResponse` 映射后的 `WEB_REQUEST_TIMEOUT`，且严禁把无 `timedOut: true` 的仅摘要历史事件（如 HTTP 404/403）臆断为超时。',
+    '3. 主动提出并核查 1-2 个最容易被忽略的替代假设（例如：并发会话状态串扰、Windows 路径/编码/权限差异、多站点共性失败背后的本机代理未透传/DNS/TLS/默认超时偏短、部分失败缺底层 causeCode 是否属历史旧构建轨迹而非当前源码缺陷、同 URL 重复失败暴露的熔断缺失或模糊报错文案误导模型重试、模型流式超时/429 限流、工作区缓存/锁冲突、受控策略拦截 `POLICY_OR_APPROVAL_DENIED` 与真实故障混淆、前端与 runtime 协议失配、或历史 checkpoint 脏状态）。',
+    '4. 证据门禁与建议护栏：若 `evidenceAssessment.level === "INSUFFICIENT"` 且下钻后仍缺原始报错文本，必须明确标注「证据不足（待补采）」不得断言「可代码修复」；给出熔断建议时必须限定为同规范化目标（同 URL/同域名同错误类）+ 任务失败预算，避免按工具名一刀切熔断或暴露自由 `retry` 参数。',
+    '5. 输出精炼的增量交叉核验结论（300~650 字，直接以紧凑分项列表开头，**严禁再写 `## 交叉核验` 二级标题**、严禁宽表格、严禁重复整篇报告或再输出独立的 `## 最终结论` 章节或重复的手打短句行）：确认或修正主因、明确核验该问题属于「可代码修复」「历史旧版缺陷（当前源码已修复）」「不可代码修复（外部/网络/限流/环境问题）」还是「证据不足（待补采）」，给出精确的文件/符号定位、最小复现步骤与修复建议；并从架构与防复发视角补充 1-2 条高杠杆 RSI（递归自我改进）演进建议（区分单点修复与系统性自改进），核查主报告最终结论中的手打定位结论（< 50 字）与手打 RSI 改进（≤ 50 字）是否存在与源码矛盾之处。',
+    ...(symptom ? ['', `用户补充现场现象：${symptom}`] : []),
+    '',
+    '结构化失败证据与源码索引（JSON）：',
+    '```json',
+    JSON.stringify(focusedEvidence, null, 2),
+    '```',
+    '',
+    '脱敏离线诊断摘要：',
+    bundle.offlineHandoffMarkdown || renderOfflineHandoffReport(bundle)
+  ].join('\n');
+};
+
+const isSubagentResultOk = (item) => Boolean(item)
+  && (item.status === 'SUCCEEDED' || item.ok === true);
+
+const resolveSubagentResultState = (item) => {
+  if (typeof item?.status === 'string' && item.status) return item.status;
+  if (typeof item?.state === 'string' && item.state) return item.state;
+  return isSubagentResultOk(item) ? 'SUCCEEDED' : 'FAILED';
+};
+
+const extractFullSubagentSummary = async (subagentCoordinator, item) => {
+  if (!item || !isSubagentResultOk(item)) return '';
+  if (item.spill && typeof subagentCoordinator?.integrate === 'function' && item.id) {
+    try {
+      const readRes = await subagentCoordinator.integrate({
+        action: 'read_report',
+        subagentId: item.id,
+        offsetChars: 0,
+        maxChars: 24_000
+      });
+      if (readRes?.ok === true && typeof readRes.content === 'string' && readRes.content.trim()) {
+        const raw = readRes.content.trim();
+        const stripped = raw.replace(/^# Subagent Report:[^\r\n]*[\s\S]*?\r?\n---\r?\n+/u, '').trim();
+        if (stripped) return stripped;
+      }
+    } catch {
+      // Fall back to inline summary when spill read fails.
+    }
+  }
+  return typeof item.summary === 'string' ? item.summary.trim() : '';
+};
+
+const cleanCorrelatorSection = (rawSummary) => {
+  if (typeof rawSummary !== 'string' || !rawSummary.trim()) return '';
+  return rawSummary
+    .trim()
+    .replace(/(?:\r?\n|^)##\s*最终结论[^\r\n]*[\s\S]*$/u, '')
+    .replace(/^(?:#{1,4}\s*(?:\d+\.\s*)?(?:交叉核验|增量交叉核验|反方视角|代码与替代假设排查)[^\r\n]*\r?\n+)+/iu, '')
+    .replace(/^\s*(?:[-*•]|\d+\.)?\s*\*{0,2}手打\s*(?:定位|RSI)[^：\r\n]*\*{0,2}\s*[：:][^\r\n]*$/gimu, '')
+    .replace(/\n{3,}/gu, '\n\n')
+    .trim();
+};
+
+const synthesizeDeepHandoffReport = ({ bundle, forensicsSummary, correlatorSummary, symptom }) => {
+  const baseReport = forensicsSummary?.trim()
+    ? forensicsSummary.trim()
+    : (bundle.offlineHandoffMarkdown || renderOfflineHandoffReport(bundle));
+  const cleanCorrelator = cleanCorrelatorSection(correlatorSummary);
+  const parts = [];
+  const finalConclusionRe = /(\r?\n|^)(##\s*最终结论[^\r\n]*[\s\S]*)$/u;
+  const finalMatch = cleanCorrelator ? finalConclusionRe.exec(baseReport) : null;
+
+  if (finalMatch && typeof finalMatch.index === 'number') {
+    const beforeFinal = baseReport.slice(0, finalMatch.index).trimEnd();
+    const finalBlock = finalMatch[2].trim();
+    if (beforeFinal) parts.push(beforeFinal);
+    parts.push('');
+    parts.push('---');
+    parts.push('');
+    parts.push('## 7. 交叉核验与替代假设补充（代码/机制子Agent）');
+    parts.push(cleanCorrelator);
+    parts.push('');
+    parts.push('---');
+    parts.push('');
+    parts.push(finalBlock);
+  } else {
+    parts.push(baseReport);
+    if (cleanCorrelator) {
+      parts.push('');
+      parts.push('---');
+      parts.push('');
+      parts.push('## 7. 交叉核验与替代假设补充（代码/机制子Agent）');
+      parts.push(cleanCorrelator);
+    }
+  }
+  if (symptom && !baseReport.includes(symptom.slice(0, 24))) {
+    parts.push('');
+    parts.push(`> 附：用户补充现场现象 — ${symptom}`);
+  }
+  return redactDiagnosticText(parts.join('\n'));
+};
+
+export function createDiagnosisSubagentCoordinator({
+  runId = `run-${randomUUID().slice(0, 8)}`,
+  subagentCoordinator,
+  stores = {},
+  ensureReadonlyWorkspace,
+  emitEvent = () => {},
+  trajectory,
+  logger = console
+} = {}) {
+  let diagnosisSeq = 0;
+  const targetFailureCounts = new Map();
+
+  const buildTargetCircuitKey = (toolName, input = {}, resolvedDepth = '') => [
+    toolName,
+    typeof input.threadId === 'string' ? input.threadId.trim() : '',
+    typeof input.runId === 'string' ? input.runId.trim() : '',
+    typeof input.titleQuery === 'string' ? input.titleQuery.trim().toLowerCase() : '',
+    resolvedDepth
+  ].join('::');
+
+  const withTargetCircuitBreaker = async (toolName, targetKey, fn) => {
+    const priorFailures = targetFailureCounts.get(targetKey) ?? 0;
+    if (priorFailures >= TARGET_FAILURE_CIRCUIT_THRESHOLD) {
+      return toJsonSafeDiagnosticOutput({
+        ok: false,
+        errorCode: 'DIAGNOSIS_TARGET_CIRCUIT_OPEN',
+        circuitBroken: true,
+        consecutiveFailures: priorFailures,
+        message: `同一诊断目标连续失败已达 ${priorFailures} 次，已触发局部熔断；请改用只读日志/工作区工具或检查目标参数，勿重复调用相同目标。`
+      });
+    }
+    try {
+      const clean = toJsonSafeDiagnosticOutput(await fn());
+      if (clean.ok === false && clean.errorCode !== 'DIAGNOSIS_TARGET_REQUIRED') {
+        targetFailureCounts.set(targetKey, priorFailures + 1);
+      } else if (clean.ok === true) {
+        targetFailureCounts.delete(targetKey);
+      }
+      return clean;
+    } catch (error) {
+      targetFailureCounts.set(targetKey, priorFailures + 1);
+      throw error;
+    }
+  };
+
+  const emitDiagnosisEvent = (kind, payload) => {
+    try {
+      emitEvent(kind, payload);
+    } catch {
+      // Telemetry emission must never break diagnosis.
+    }
+    if (trajectory && typeof trajectory.append === 'function' && kind === 'diagnosis.completed') {
+      void trajectory.append({
+        runId,
+        aggregateType: 'TaskRun',
+        aggregateId: runId,
+        kind: 'TaskDiagnosisCompleted',
+        payload,
+        sensitivity: 'INTERNAL'
+      }).catch(() => {});
+    }
+  };
+
+  const listTasks = async (input = {}) => toJsonSafeDiagnosticOutput(await listDiagnosableTasks({
+    ...stores,
+    limit: input.limit,
+    query: input.query,
+    stateFilter: input.stateFilter
+  }));
+
+  const inspectTask = async (input = {}) => {
+    if (!input.threadId && !input.runId && !input.titleQuery) {
+      const listed = await listTasks({ limit: 10 });
+      return toJsonSafeDiagnosticOutput({
+        ok: false,
+        errorCode: 'DIAGNOSIS_TARGET_REQUIRED',
+        message: '请提供 threadId、runId 或 titleQuery 指定要定位的任务。',
+        recentTasks: listed.tasks
+      });
+    }
+    const circuitKey = buildTargetCircuitKey('diagnostics.inspect_task', input);
+    return withTargetCircuitBreaker('diagnostics.inspect_task', circuitKey, () => collectTaskDiagnosticBundle({
+      ...stores,
+      threadId: input.threadId,
+      runId: input.runId,
+      titleQuery: input.titleQuery,
+      maxEventsPerRun: input.maxEventsPerRun,
+      maxLogLines: input.maxLogLines,
+      includeOfflineReport: true
+    }));
+  };
+
+  const getEventDetail = async (input = {}) => toJsonSafeDiagnosticOutput(await readTaskDiagnosticEventDetail({
+    ...stores,
+    runId: input.runId,
+    eventId: input.eventId,
+    sequence: input.sequence,
+    toolCallId: input.toolCallId,
+    maxChars: input.maxChars
+  }));
+
+  const readProcessLog = async (input = {}) => toJsonSafeDiagnosticOutput(await readTaskDiagnosticProcessLog({
+    ...stores,
+    runId: input.runId,
+    outputDigest: input.outputDigest,
+    stream: input.stream,
+    offsetChars: input.offsetChars,
+    maxChars: input.maxChars
+  }));
+
+  const readHostLogs = async (input = {}) => toJsonSafeDiagnosticOutput(await readTaskDiagnosticHostLogs({
+    logDir: stores.logDir,
+    runIds: input.runId ? [input.runId] : input.runIds,
+    threadId: input.threadId,
+    startMs: input.startMs,
+    endMs: input.endMs,
+    query: input.query,
+    level: input.level,
+    maxLines: input.maxLines
+  }));
+
+  const resolveAutoDepth = (bundle) => {
+    if (bundle?.evidenceAssessment?.level !== 'CONFIRMED') return 'deep';
+    const signals = Array.isArray(bundle?.preliminarySignals) ? bundle.preliminarySignals : [];
+    if (signals.some((s) => s.code === 'RUN_STILL_LIVE_OR_CRASHED' || s.code === 'SUBAGENT_FAILURE')) return 'deep';
+    const taxonomyCount = Object.keys(bundle?.failureStats?.byTaxonomy ?? {}).length;
+    if (taxonomyCount >= 2) return 'deep';
+    return 'standard';
+  };
+
+  const diagnoseTask = async (input = {}, context = {}) => {
+    const threadId = typeof input.threadId === 'string' && input.threadId.trim() ? input.threadId.trim() : undefined;
+    const targetRunId = typeof input.runId === 'string' && input.runId.trim() ? input.runId.trim() : undefined;
+    const titleQuery = typeof input.titleQuery === 'string' && input.titleQuery.trim() ? input.titleQuery.trim() : undefined;
+    if (!threadId && !targetRunId && !titleQuery) {
+      const listed = await listTasks({ limit: 10 });
+      return toJsonSafeDiagnosticOutput({
+        ok: false,
+        errorCode: 'DIAGNOSIS_TARGET_REQUIRED',
+        message: '未指定要定位的目标任务。请通过 threadId、runId 或 titleQuery 指定，或先用 user.clarify 让用户从 recentTasks 中选择。',
+        recentTasks: listed.tasks
+      });
+    }
+
+    const requestedDepth = input.depth === 'deep' ? 'deep' : input.depth === 'auto' ? 'auto' : 'standard';
+    const circuitKey = buildTargetCircuitKey('diagnostics.diagnose_task', { threadId, runId: targetRunId, titleQuery }, requestedDepth);
+    return withTargetCircuitBreaker('diagnostics.diagnose_task', circuitKey, async () => {
+      diagnosisSeq += 1;
+      const diagnosisId = `diag-${diagnosisSeq}-${randomUUID().slice(0, 6)}`;
+      const symptom = typeof input.symptom === 'string' && input.symptom.trim()
+        ? redactDiagnosticText(input.symptom.trim().slice(0, 2000))
+        : '';
+      const modelTier = ['fast', 'default', 'reasoning'].includes(input.modelTier) ? input.modelTier : 'reasoning';
+      const modelId = typeof input.modelId === 'string' && input.modelId.trim() ? input.modelId.trim() : undefined;
+      const timeoutMs = Number.isInteger(input.timeoutMs)
+        ? Math.min(Math.max(15_000, input.timeoutMs), MAX_DIAGNOSIS_TIMEOUT_MS)
+        : DEFAULT_DIAGNOSIS_TIMEOUT_MS;
+
+      const bundle = await collectTaskDiagnosticBundle({
+        ...stores,
+        threadId,
+        runId: targetRunId,
+        titleQuery,
+        includeOfflineReport: true
+      });
+      const depth = requestedDepth === 'auto' ? resolveAutoDepth(bundle) : requestedDepth;
+      const hasPreSlicedSnippets = Boolean(bundle?.toolSourceSnippets && Object.keys(bundle.toolSourceSnippets).length > 0);
+      const standardMaxRounds = hasPreSlicedSnippets ? STANDARD_DIAGNOSIS_SLICED_MAX_TOOL_ROUNDS : STANDARD_DIAGNOSIS_MAX_TOOL_ROUNDS;
+      const deepMaxRounds = hasPreSlicedSnippets ? DEEP_DIAGNOSIS_SLICED_MAX_TOOL_ROUNDS : DEEP_DIAGNOSIS_MAX_TOOL_ROUNDS;
+
+      emitDiagnosisEvent('diagnosis.started', {
+        diagnosisId,
+        targetThreadId: bundle.threadId,
+        targetTitle: bundle.thread?.title,
+        targetRunCount: bundle.runCount,
+        depth,
+        ...(requestedDepth === 'auto' ? { requestedDepth: 'auto' } : {}),
+        ...(modelId ? { requestedModelId: modelId } : {}),
+        preliminarySignalCodes: (bundle.preliminarySignals ?? []).map((s) => s.code)
+      });
+
+      const targetMeta = sanitizeDiagnosticJson({
+        ...(bundle.threadId ? { threadId: bundle.threadId } : {}),
+        ...(bundle.thread?.title !== undefined ? { title: bundle.thread.title } : {}),
+        ...(bundle.thread?.state !== undefined ? { state: bundle.thread.state } : {}),
+        ...(bundle.thread?.workspaceLabel !== undefined ? { workspaceLabel: bundle.thread.workspaceLabel } : {}),
+        runCount: bundle.runCount,
+        runIds: (bundle.runs ?? []).map((r) => r.runId),
+        totalHardFailures: bundle.totalHardFailures,
+        warnings: Array.isArray(bundle.warnings) ? bundle.warnings : [],
+        preliminarySignals: Array.isArray(bundle.preliminarySignals) ? bundle.preliminarySignals : []
+      });
+      const topRsiSuggestions = sanitizeDiagnosticJson(Array.isArray(bundle.rsiSuggestions) ? bundle.rsiSuggestions : []);
+      const topRsiShortNote = typeof bundle.rsiShortNote === 'string' && bundle.rsiShortNote ? bundle.rsiShortNote : undefined;
+
+      if (!subagentCoordinator || typeof subagentCoordinator.runParallel !== 'function') {
+        const fallbackMarkdown = redactDiagnosticText(bundle.offlineHandoffMarkdown || renderOfflineHandoffReport(bundle));
+        emitDiagnosisEvent('diagnosis.completed', {
+          diagnosisId,
+          targetThreadId: bundle.threadId,
+          depth,
+          fallbackUsed: true,
+          reason: 'SUBAGENT_COORDINATOR_UNAVAILABLE'
+        });
+        return toJsonSafeDiagnosticOutput({
+          ok: true,
+          diagnosisId,
+          depth,
+          target: targetMeta,
+          ...(bundle.evidenceAssessment ? { evidenceAssessment: bundle.evidenceAssessment } : {}),
+          ...(bundle.failureStats ? { failureStats: bundle.failureStats } : {}),
+          ...(Array.isArray(bundle.failureEvents) && bundle.failureEvents.length > 0 ? { failureEvents: bundle.failureEvents } : {}),
+          rsiSuggestions: topRsiSuggestions,
+          ...(topRsiShortNote ? { rsiShortNote: topRsiShortNote } : {}),
+          fallbackUsed: true,
+          redactionApplied: true,
+          handoffMarkdown: fallbackMarkdown,
+          offlineSummaryMarkdown: fallbackMarkdown
+        });
+      }
+
+      if (typeof ensureReadonlyWorkspace === 'function') {
+        try {
+          await ensureReadonlyWorkspace();
+        } catch (error) {
+          logger?.warn?.(`diagnosis readonly workspace prep failed | diagnosisId=${diagnosisId} | error=${error?.message ?? error}`);
+        }
+      }
+
+      const tasks = [
+        {
+          id: `diag_rc_${diagnosisSeq}`,
+          name: depth === 'deep' ? '日志与轨迹取证子Agent' : '问题定位子Agent',
+          mode: 'readonly',
+          skipWorkspaceClaim: true,
+          goal: buildForensicsSubagentGoal({ bundle, symptom, deep: depth === 'deep' }),
+          contextMode: 'fresh',
+          modelTier,
+          ...(modelId ? { modelId } : {}),
+          maxToolRounds: depth === 'deep' ? deepMaxRounds : standardMaxRounds,
+          timeoutMs
+        }
+      ];
+      if (depth === 'deep') {
+        tasks.push({
+          id: `diag_corr_${diagnosisSeq}`,
+          name: '代码与替代假设排查子Agent',
+          mode: 'readonly',
+          skipWorkspaceClaim: true,
+          goal: buildCorrelatorSubagentGoal({ bundle, symptom }),
+          contextMode: 'fresh',
+          modelTier,
+          ...(modelId ? { modelId } : {}),
+          maxToolRounds: deepMaxRounds,
+          timeoutMs
+        });
+      }
+
+      let parallelResult;
+      try {
+        parallelResult = await subagentCoordinator.runParallel(
+          {
+            tasks,
+            maxConcurrency: depth === 'deep' ? 2 : 1,
+            waitMode: 'all'
+          },
+          context
+        );
+      } catch (error) {
+        logger?.warn?.(`diagnosis subagent fallback | diagnosisId=${diagnosisId} | error=${error?.message ?? error}`);
+        const fallbackMarkdown = redactDiagnosticText(bundle.offlineHandoffMarkdown || renderOfflineHandoffReport(bundle));
+        emitDiagnosisEvent('diagnosis.completed', {
+          diagnosisId,
+          targetThreadId: bundle.threadId,
+          depth,
+          fallbackUsed: true,
+          error: error instanceof Error ? error.message : String(error)
+        });
+        return toJsonSafeDiagnosticOutput({
+          ok: true,
+          diagnosisId,
+          depth,
+          target: targetMeta,
+          ...(bundle.evidenceAssessment ? { evidenceAssessment: bundle.evidenceAssessment } : {}),
+          ...(bundle.failureStats ? { failureStats: bundle.failureStats } : {}),
+          ...(Array.isArray(bundle.failureEvents) && bundle.failureEvents.length > 0 ? { failureEvents: bundle.failureEvents } : {}),
+          rsiSuggestions: topRsiSuggestions,
+          ...(topRsiShortNote ? { rsiShortNote: topRsiShortNote } : {}),
+          fallbackUsed: true,
+          fallbackReason: error instanceof Error ? error.message : String(error),
+          redactionApplied: true,
+          handoffMarkdown: fallbackMarkdown,
+          offlineSummaryMarkdown: fallbackMarkdown
+        });
+      }
+
+      const subResults = Array.isArray(parallelResult?.results) ? parallelResult.results : [];
+      const forensicsRes = subResults.find((item) => item.id === `diag_rc_${diagnosisSeq}`) ?? subResults[0];
+      const correlatorRes = depth === 'deep'
+        ? subResults.find((item) => item.id === `diag_corr_${diagnosisSeq}`)
+        : undefined;
+
+      const [forensicsSummary, correlatorSummary] = await Promise.all([
+        extractFullSubagentSummary(subagentCoordinator, forensicsRes),
+        extractFullSubagentSummary(subagentCoordinator, correlatorRes)
+      ]);
+      const forensicsOk = forensicsSummary.length > 0;
+      const correlatorOk = correlatorSummary.length > 0;
+      const fallbackUsed = !forensicsOk && !correlatorOk;
+
+      const rawHandoffMarkdown = fallbackUsed
+        ? redactDiagnosticText(bundle.offlineHandoffMarkdown || renderOfflineHandoffReport(bundle))
+        : depth === 'deep'
+          ? synthesizeDeepHandoffReport({
+              bundle,
+              forensicsSummary,
+              correlatorSummary,
+              symptom
+            })
+          : redactDiagnosticText(forensicsSummary);
+
+      const validated = validateAndNormalizeDiagnosisReport(rawHandoffMarkdown, bundle);
+      const handoffMarkdown = validated.markdown;
+
+      const subagentSummaries = subResults.map((item) => ({
+        id: String(item.id ?? ''),
+        name: String(item.name ?? item.id ?? ''),
+        ok: isSubagentResultOk(item),
+        state: resolveSubagentResultState(item),
+        ...(item.model ? { model: item.model } : {}),
+        ...(item.errorCode ? { errorCode: item.errorCode } : {}),
+        ...(Number.isFinite(item.durationMs) ? { durationMs: item.durationMs } : {})
+      }));
+
+      emitDiagnosisEvent('diagnosis.completed', {
+        diagnosisId,
+        targetThreadId: bundle.threadId,
+        depth,
+        ...(modelId ? { requestedModelId: modelId } : {}),
+        fallbackUsed,
+        ...(bundle.evidenceAssessment?.level ? { evidenceLevel: bundle.evidenceAssessment.level } : {}),
+        ...(validated.gateApplied ? { evidenceGateApplied: true } : {}),
+        ...(validated.warnings.length > 0 ? { reportValidationWarnings: validated.warnings } : {}),
+        subagents: subagentSummaries
+      });
+
+      return toJsonSafeDiagnosticOutput({
+        ok: true,
+        diagnosisId,
+        depth,
+        target: targetMeta,
+        ...(bundle.evidenceAssessment ? { evidenceAssessment: bundle.evidenceAssessment } : {}),
+        ...(bundle.failureStats ? { failureStats: bundle.failureStats } : {}),
+        ...(Array.isArray(bundle.failureEvents) && bundle.failureEvents.length > 0
+          ? { failureEvents: fallbackUsed ? bundle.failureEvents : bundle.failureEvents.slice(0, 8) }
+          : {}),
+        ...(validated.warnings.length > 0 ? { reportValidationWarnings: validated.warnings } : {}),
+        ...(validated.gateApplied ? { evidenceGateApplied: true } : {}),
+        rsiSuggestions: topRsiSuggestions,
+        ...(topRsiShortNote ? { rsiShortNote: topRsiShortNote } : {}),
+        fallbackUsed,
+        redactionApplied: true,
+        subagents: subagentSummaries,
+        handoffMarkdown,
+        ...(fallbackUsed ? { offlineSummaryMarkdown: redactDiagnosticText(bundle.offlineHandoffMarkdown || '') } : {})
+      });
+    });
+  };
+
+  return {
+    listTasks,
+    inspectTask,
+    getEventDetail,
+    readProcessLog,
+    readHostLogs,
+    diagnoseTask
+  };
+}
+
+export const diagnosisPlugin = (coordinator) => cordisPlugin((ctx) => {
+  ctx.provide('diagnosis', coordinator);
+}, 'task-diagnosis');
+
+export const DIAGNOSTICS_LIST_TASKS_SCHEMA = Object.freeze({
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    query: { type: 'string', maxLength: 160 },
+    stateFilter: { type: 'string', enum: ['ALL', 'HAS_ERRORS', 'ATTENTION', 'FAILED', 'PAUSED', 'RUNNING', 'COMPLETED', 'IDLE'] },
+    limit: { type: 'integer', minimum: 1, maximum: 50 }
+  }
+});
+
+export const DIAGNOSTICS_INSPECT_TASK_SCHEMA = Object.freeze({
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    threadId: { type: 'string', minLength: 1, maxLength: 240 },
+    runId: { type: 'string', minLength: 1, maxLength: 240 },
+    titleQuery: { type: 'string', minLength: 1, maxLength: 240 },
+    maxEventsPerRun: { type: 'integer', minimum: 20, maximum: 300 },
+    maxLogLines: { type: 'integer', minimum: 10, maximum: 200 }
+  }
+});
+
+export const DIAGNOSTICS_GET_EVENT_DETAIL_SCHEMA = Object.freeze({
+  type: 'object',
+  required: ['runId'],
+  additionalProperties: false,
+  properties: {
+    runId: { type: 'string', minLength: 1, maxLength: 240 },
+    eventId: { type: 'string', minLength: 1, maxLength: 240 },
+    sequence: { type: 'integer', minimum: 0 },
+    toolCallId: { type: 'string', minLength: 1, maxLength: 240 },
+    maxChars: { type: 'integer', minimum: 512, maximum: 16000 }
+  }
+});
+
+export const DIAGNOSTICS_READ_PROCESS_LOG_SCHEMA = Object.freeze({
+  type: 'object',
+  required: ['runId'],
+  additionalProperties: false,
+  properties: {
+    runId: { type: 'string', minLength: 1, maxLength: 240 },
+    outputDigest: { type: 'string', minLength: 1, maxLength: 240 },
+    stream: { type: 'string', enum: ['both', 'stderr', 'stdout'] },
+    offsetChars: { type: 'integer', minimum: 0 },
+    maxChars: { type: 'integer', minimum: 256, maximum: 24000 }
+  }
+});
+
+export const DIAGNOSTICS_READ_HOST_LOGS_SCHEMA = Object.freeze({
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    runId: { type: 'string', minLength: 1, maxLength: 240 },
+    threadId: { type: 'string', minLength: 1, maxLength: 240 },
+    query: { type: 'string', minLength: 1, maxLength: 160 },
+    level: { type: 'string', enum: ['ALL', 'WARN_OR_ERROR', 'ERROR', 'WARN', 'INFO', 'FATAL'] },
+    startMs: { type: 'integer', minimum: 0 },
+    endMs: { type: 'integer', minimum: 0 },
+    maxLines: { type: 'integer', minimum: 1, maximum: 200 }
+  }
+});
+
+export const DIAGNOSTICS_DIAGNOSE_TASK_SCHEMA = Object.freeze({
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    threadId: { type: 'string', minLength: 1, maxLength: 240 },
+    runId: { type: 'string', minLength: 1, maxLength: 240 },
+    titleQuery: { type: 'string', minLength: 1, maxLength: 240 },
+    symptom: { type: 'string', maxLength: 2000 },
+    depth: { type: 'string', enum: ['auto', 'standard', 'deep'] },
+    modelTier: { type: 'string', enum: ['fast', 'default', 'reasoning'] },
+    modelId: { type: 'string', maxLength: 200 },
+    timeoutMs: { type: 'integer', minimum: 15000, maximum: MAX_DIAGNOSIS_TIMEOUT_MS }
+  }
+});
+
+/**
+ * Register governed, strictly read-only task-diagnosis tools on the parent
+ * ToolRegistry. Safe to expose in read-only steps and never relaxes host
+ * protected path guards.
+ */
+export function registerDiagnosisTools(toolRegistry, coordinator) {
+  if (!toolRegistry || !coordinator) return;
+
+  toolRegistry.register({
+    name: 'diagnostics.list_tasks',
+    description: 'List local DDA tasks/threads (title, state, project, updatedAt, internal error counts, recovery/failure status) so the user or agent can filter tasks that contain errors (stateFilter="HAS_ERRORS" or "ATTENTION") and choose which task to diagnose.',
+    inputSchema: DIAGNOSTICS_LIST_TASKS_SCHEMA,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: (input) => coordinator.listTasks(input)
+  });
+
+  toolRegistry.register({
+    name: 'diagnostics.inspect_task',
+    description: 'Collect a governed, secret-redacted local forensic evidence bundle for a DDA task (threadId, runId, or titleQuery): full sourceRunId run lineage, TaskRunFailed details, continuation snapshots, failed tool/command/lease/approval/verification events, saved process log tails, correlated desktop/runtime host logs, and rule-based RSI (Recursive Self-Improvement) suggestions.',
+    inputSchema: DIAGNOSTICS_INSPECT_TASK_SCHEMA,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: (input) => coordinator.inspectTask(input)
+  });
+
+  toolRegistry.register({
+    name: 'diagnostics.get_event_detail',
+    description: 'Read a single secret-redacted trajectory event payload (plus immediate prev/next neighbor events) by runId + eventId/sequence/toolCallId to drill down into exact tool failure parameters, error codes, HTTP status, and error messages.',
+    inputSchema: DIAGNOSTICS_GET_EVENT_DETAIL_SCHEMA,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: (input) => coordinator.getEventDetail(input)
+  });
+
+  toolRegistry.register({
+    name: 'diagnostics.read_process_log',
+    description: 'Read a paginated, secret-redacted excerpt of a saved process stdout/stderr log captured during a previous DDA run.',
+    inputSchema: DIAGNOSTICS_READ_PROCESS_LOG_SCHEMA,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: (input) => coordinator.readProcessLog(input)
+  });
+
+  toolRegistry.register({
+    name: 'diagnostics.read_host_logs',
+    description: 'Search and filter secret-redacted local DDA host logs (desktop-*.log and runtime-*.log) by runId, threadId, time window, level, or keyword.',
+    inputSchema: DIAGNOSTICS_READ_HOST_LOGS_SCHEMA,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: (input) => coordinator.readHostLogs(input)
+  });
+
+  toolRegistry.register({
+    name: 'diagnostics.diagnose_task',
+    description: 'Launch an isolated read-only Issue-Diagnosis Subagent (问题定位子Agent) for a selected DDA task (threadId, runId, or titleQuery). Automatically collects secret-redacted local trajectory, process logs, continuation snapshots, execution state, and desktop/runtime host logs, performs root-cause analysis (standard=1 forensics subagent, deep=2 parallel forensics+code correlator subagents), and returns a copy-ready redacted Root-Cause Handoff Report with systemic RSI (Recursive Self-Improvement) suggestions.',
+    inputSchema: DIAGNOSTICS_DIAGNOSE_TASK_SCHEMA,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: (input, context) => coordinator.diagnoseTask(input, context)
+  });
+}

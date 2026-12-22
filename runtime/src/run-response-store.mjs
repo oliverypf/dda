@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { persistJsonFile } from './persistent-json-store.mjs';
+import { createPromptSecretRedactor, redactPromptRequest } from './prompt-secret-redactor.mjs';
 
 const digest = (text) => `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
 const responsePath = (storagePath, runId) => storagePath
@@ -35,7 +36,9 @@ export async function deleteRunResponse(storagePath, runId) {
     runContentPath(storagePath, runId, 'council'),
     runContentPath(storagePath, runId, 'findings'),
     runContentPath(storagePath, runId, 'verification-contexts'),
-    runContentPath(storagePath, runId, 'process-logs')
+    runContentPath(storagePath, runId, 'process-logs'),
+    runContentPath(storagePath, runId, 'turn-prefixes'),
+    runContentPath(storagePath, runId, 'continuations')
   ]) {
     if (path) try { await unlink(path); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
   }
@@ -228,4 +231,158 @@ export async function readProcessOutputLogs(storagePath, runId) {
 
 export function processOutputLogPath(storagePath, runId) {
   return runContentPath(storagePath, runId, 'process-logs');
+}
+
+const MAX_PREFIX_STATE_MESSAGES = 48;
+const MAX_PREFIX_STATE_BYTES = 200_000;
+
+const hasImageContentBlock = (messages) => Array.isArray(messages) && messages.some((msg) =>
+  Array.isArray(msg?.content) && msg.content.some((block) =>
+    block?.type === 'image' || block?.type === 'image_url' || typeof block?.image_url === 'string'
+  )
+);
+
+/**
+ * Persist a redacted, bounded local conversation prefix snapshot for a completed
+ * run so the next turn on the same thread can append to the exact prior message
+ * prefix and keep provider KV prompt caches hot. Stored strictly beside local
+ * responses/goals (never in the digest-only audit/export stream).
+ */
+export async function saveRunPrefixState(storagePath, runId, state) {
+  const path = runContentPath(storagePath, runId, 'turn-prefixes');
+  if (!path || !state || typeof state !== 'object') return undefined;
+  if (!Array.isArray(state.messages) || state.messages.length === 0 || state.messages.length > MAX_PREFIX_STATE_MESSAGES) {
+    return undefined;
+  }
+  if (hasImageContentBlock(state.messages)) return undefined;
+  const lastRole = state.messages[state.messages.length - 1]?.role;
+  if (lastRole !== 'assistant') return undefined;
+  const redacted = redactPromptRequest({ messages: state.messages }).request.messages;
+  const sanitized = {
+    model: typeof state.model === 'string' ? state.model.slice(0, 240) : '',
+    executionProfileId: typeof state.executionProfileId === 'string' ? state.executionProfileId.slice(0, 80) : '',
+    filesystemAccess: typeof state.filesystemAccess === 'string' ? state.filesystemAccess.slice(0, 40) : '',
+    workspaceDeferred: state.workspaceDeferred === true,
+    workspaceRoot: typeof state.workspaceRoot === 'string' ? state.workspaceRoot.slice(0, 512) : '',
+    snapshotDigest: typeof state.snapshotDigest === 'string' ? state.snapshotDigest.slice(0, 128) : '',
+    systemDigest: typeof state.systemDigest === 'string' ? state.systemDigest.slice(0, 128) : '',
+    activeToolNames: Array.isArray(state.activeToolNames)
+      ? state.activeToolNames.filter((name) => typeof name === 'string' && name.length > 0).slice(0, 128)
+      : [],
+    messages: redacted
+  };
+  const serialized = JSON.stringify(sanitized);
+  if (serialized.length > MAX_PREFIX_STATE_BYTES) return undefined;
+  const stateDigest = digest(serialized);
+  await persistJsonFile(path, { schemaVersion: '1.0', runId, state: sanitized, stateDigest });
+  return stateDigest;
+}
+
+export async function readRunPrefixState(storagePath, runId) {
+  const path = runContentPath(storagePath, runId, 'turn-prefixes');
+  if (!path || typeof runId !== 'string' || !runId) return undefined;
+  try {
+    const saved = JSON.parse(await readFile(path, 'utf8'));
+    if (saved?.schemaVersion !== '1.0' || saved.runId !== runId || !saved.state || typeof saved.state !== 'object') {
+      return undefined;
+    }
+    if (!Array.isArray(saved.state.messages) || saved.state.messages.length === 0) return undefined;
+    const serialized = JSON.stringify(saved.state);
+    if (saved.stateDigest !== digest(serialized)) return undefined;
+    return saved.state;
+  } catch {
+    return undefined;
+  }
+}
+
+const MAX_CONTINUATION_STATE_MESSAGES = 48;
+const MAX_CONTINUATION_STATE_BYTES = 220_000;
+
+const redactDeepStrings = (value, redactor, depth = 0) => {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactor.redactText(value).text;
+  if (Array.isArray(value)) return value.map((item) => redactDeepStrings(item, redactor, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v === undefined) continue;
+      out[k] = redactDeepStrings(v, redactor, depth + 1);
+    }
+    return out;
+  }
+  return value;
+};
+
+/**
+ * Persist a redacted, bounded local continuation snapshot for an interrupted
+ * or failed run (e.g., after a model error) so the next resumed/continued run
+ * knows exactly what was already done and what to do next. Stored strictly
+ * beside local responses/goals, never in the digest-only audit/export stream.
+ */
+export async function saveRunContinuationState(storagePath, runId, state) {
+  const path = runContentPath(storagePath, runId, 'continuations');
+  if (!path || !state || typeof state !== 'object') return undefined;
+  const redactor = createPromptSecretRedactor({ enabled: process.env.DDA_PROMPT_REDACT !== 'off' });
+  const rawMessages = Array.isArray(state.messages) ? state.messages : [];
+  const messages = rawMessages.length > 0 && rawMessages.length <= MAX_CONTINUATION_STATE_MESSAGES
+    && !hasImageContentBlock(rawMessages)
+    ? redactor.redactMessages(rawMessages).messages
+    : [];
+  const sanitized = {
+    ...(typeof state.sourceRunId === 'string' && state.sourceRunId ? { sourceRunId: state.sourceRunId.slice(0, 160) } : {}),
+    originalGoal: typeof state.originalGoal === 'string'
+      ? redactor.redactText(state.originalGoal).text.slice(0, 2000)
+      : '',
+    model: typeof state.model === 'string' ? state.model.slice(0, 240) : '',
+    provider: typeof state.provider === 'string' ? state.provider.slice(0, 80) : '',
+    executionProfileId: typeof state.executionProfileId === 'string' ? state.executionProfileId.slice(0, 80) : '',
+    filesystemAccess: typeof state.filesystemAccess === 'string' ? state.filesystemAccess.slice(0, 40) : '',
+    workspaceDeferred: state.workspaceDeferred === true,
+    workspaceRoot: typeof state.workspaceRoot === 'string' ? state.workspaceRoot.slice(0, 512) : '',
+    snapshotDigest: typeof state.snapshotDigest === 'string' ? state.snapshotDigest.slice(0, 128) : '',
+    systemDigest: typeof state.systemDigest === 'string' ? state.systemDigest.slice(0, 128) : '',
+    activeToolNames: Array.isArray(state.activeToolNames)
+      ? state.activeToolNames.filter((name) => typeof name === 'string' && name.length > 0).slice(0, 128)
+      : [],
+    failureCode: typeof state.failureCode === 'string' ? state.failureCode.slice(0, 120) : '',
+    ...(typeof state.failureDetail === 'string' && state.failureDetail
+      ? { failureDetail: redactor.redactText(state.failureDetail).text.slice(0, 320) } : {}),
+    failurePhase: typeof state.failurePhase === 'string' ? state.failurePhase.slice(0, 48) : '',
+    failedRound: Number.isInteger(state.failedRound) && state.failedRound >= 0 ? state.failedRound : 0,
+    toolRounds: Number.isInteger(state.toolRounds) && state.toolRounds >= 0 ? state.toolRounds : 0,
+    toolCallCount: Number.isInteger(state.toolCallCount) && state.toolCallCount >= 0 ? state.toolCallCount : 0,
+    taskContextFacts: Array.isArray(state.taskContextFacts)
+      ? redactDeepStrings(state.taskContextFacts.slice(-24), redactor)
+      : [],
+    ...(state.handoffSummary && typeof state.handoffSummary === 'object'
+      ? { handoffSummary: redactDeepStrings(state.handoffSummary, redactor) } : {}),
+    messages,
+    savedAtMs: Number.isFinite(state.savedAtMs) ? state.savedAtMs : Date.now()
+  };
+  let serialized = JSON.stringify(sanitized);
+  if (serialized.length > MAX_CONTINUATION_STATE_BYTES && sanitized.messages.length > 0) {
+    // Always preserve handoffSummary and taskContextFacts even if messages exceed byte cap.
+    sanitized.messages = [];
+    serialized = JSON.stringify(sanitized);
+  }
+  if (serialized.length > MAX_CONTINUATION_STATE_BYTES) return undefined;
+  const stateDigest = digest(serialized);
+  await persistJsonFile(path, { schemaVersion: '1.0', runId, state: sanitized, stateDigest });
+  return stateDigest;
+}
+
+export async function readRunContinuationState(storagePath, runId) {
+  const path = runContentPath(storagePath, runId, 'continuations');
+  if (!path || typeof runId !== 'string' || !runId) return undefined;
+  try {
+    const saved = JSON.parse(await readFile(path, 'utf8'));
+    if (saved?.schemaVersion !== '1.0' || saved.runId !== runId || !saved.state || typeof saved.state !== 'object') {
+      return undefined;
+    }
+    const serialized = JSON.stringify(saved.state);
+    if (saved.stateDigest !== digest(serialized)) return undefined;
+    return saved.state;
+  } catch {
+    return undefined;
+  }
 }

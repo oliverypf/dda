@@ -7,7 +7,9 @@
 // 4. diagram: offline-sanitized custom SVG rasterized at 2x DPI into PNG for PPTX
 //    and embedded directly in the 16:9 HTML preview.
 
-import { mixHex } from './presentation-style-extractor.mjs';
+import { isDarkColor, mixHex } from './presentation-style-extractor.mjs';
+
+const onColorFor = (hex) => (isDarkColor(hex) ? 'FFFFFF' : '111827');
 
 const FONT_SANS_CJK = 'Microsoft YaHei';
 const FONT_SANS_LATIN = 'Segoe UI';
@@ -137,29 +139,35 @@ const addPptxPolyline = (slideObj, points, { color, width = 1.5, dashType = 'sol
   }
 };
 
-const estimateEdgePillW = (text) => (text ? Math.min(2.6, Math.max(0.58, visualUnits(text) * 0.128 + 0.30)) : 0);
+const estimateEdgePillW = (text, compact = false) => {
+  if (!text) return 0;
+  return compact
+    ? Math.min(2.3, Math.max(0.50, visualUnits(text) * 0.112 + 0.24))
+    : Math.min(2.6, Math.max(0.58, visualUnits(text) * 0.128 + 0.30));
+};
 
-const addPptxEdgeLabel = (slideObj, theme, { x, y, text, color, pillH = 0.22 }) => {
+const addPptxEdgeLabel = (slideObj, theme, { x, y, text, color, pillH = 0.22, compact = false }) => {
   if (!text) return;
-  const pillW = estimateEdgePillW(text);
+  const effH = compact ? Math.min(pillH, 0.19) : pillH;
+  const pillW = estimateEdgePillW(text, compact);
   const pillX = Math.max(0.28, Math.min(13.05 - pillW, x - pillW / 2));
-  const pillY = Math.max(0.18, Math.min(7.20 - pillH, y - pillH / 2));
+  const pillY = Math.max(0.18, Math.min(7.20 - effH, y - effH / 2));
   slideObj.addShape('roundRect', {
     x: pillX,
     y: pillY,
     w: pillW,
-    h: pillH,
-    rectRadius: 0.11,
+    h: effH,
+    rectRadius: effH / 2,
     fill: { color: theme.bg },
     line: { color: color || theme.border, width: 0.75 }
   });
   slideObj.addText(text, {
-    x: pillX + 0.04,
+    x: pillX + 0.03,
     y: pillY,
-    w: pillW - 0.08,
-    h: pillH,
+    w: pillW - 0.06,
+    h: effH,
     fontFace: fontCjkOf(theme),
-    fontSize: 8.5,
+    fontSize: compact ? 7.8 : 8.5,
     bold: true,
     color: color || theme.title,
     align: 'center',
@@ -186,18 +194,20 @@ const svgPolyline = (points, { color, width = 2, dashed = false, markerId, bidir
   return `<path ${attrs}/>`;
 };
 
-const svgEdgeLabel = (theme, { x, y, text, color, scaleX, scaleY, edgeIndex } = {}) => {
+const svgEdgeLabel = (theme, { x, y, text, color, scaleX, scaleY, edgeIndex, compact = false } = {}) => {
   if (!text) return '';
-  const w = Math.min(240, Math.max(54, Math.round(visualUnits(text) * 12.0 + 26)));
-  const h = 21;
+  const w = compact
+    ? Math.min(220, Math.max(48, Math.round(visualUnits(text) * 10.6 + 22)))
+    : Math.min(240, Math.max(54, Math.round(visualUnits(text) * 12.0 + 26)));
+  const h = compact ? 18 : 21;
   const rectLeft = Math.max(24, Math.min(1256 - w, x * scaleX - w / 2));
   const rectTop = Math.max(16, Math.min(700 - h, y * scaleY - h / 2));
   const cx = rectLeft + w / 2;
   const cy = rectTop + h / 2;
   const edgeAttr = edgeIndex !== undefined ? ` data-edge-index="${escapeHtml(edgeIndex)}"` : '';
   return `<g>
-    <rect data-svg-box="edge-label" x="${rectLeft.toFixed(1)}" y="${rectTop.toFixed(1)}" width="${w}" height="${h}" rx="10.5"${edgeAttr} fill="${hexCss(theme.bg)}" stroke="${hexCss(color || theme.border)}" stroke-width="1"/>
-    <text x="${cx.toFixed(1)}" y="${(cy + 4).toFixed(1)}" text-anchor="middle" fill="${hexCss(color || theme.title)}" font-size="11.5" font-weight="700">${escapeHtml(text)}</text>
+    <rect data-svg-box="edge-label" x="${rectLeft.toFixed(1)}" y="${rectTop.toFixed(1)}" width="${w}" height="${h}" rx="${(h / 2).toFixed(1)}"${edgeAttr} fill="${hexCss(theme.bg)}" stroke="${hexCss(color || theme.border)}" stroke-width="1"/>
+    <text x="${cx.toFixed(1)}" y="${(cy + (compact ? 3.5 : 4)).toFixed(1)}" text-anchor="middle" fill="${hexCss(color || theme.title)}" font-size="${compact ? '10.5' : '11.5'}" font-weight="700">${escapeHtml(text)}</text>
   </g>`;
 };
 
@@ -222,122 +232,460 @@ const pointToPolylineDist = (px, py, points) => {
 };
 
 // =========================================================================
-// 1. ARCHITECTURE DIAGRAM LAYOUT ENGINE
+// 1. ARCHITECTURE DIAGRAM LAYOUT ENGINE (Layered + Domain-Grouped + Dual Pillars)
 // =========================================================================
 
+const ARCH_KIND_BADGE = Object.freeze({
+  database: 'DB',
+  store: 'DB',
+  gateway: 'GW',
+  queue: 'MQ',
+  mq: 'MQ',
+  bus: 'BUS',
+  external: 'EXT',
+  thirdparty: 'EXT',
+  ai: 'AI',
+  model: 'AI',
+  agent: 'AI'
+});
+
+const archKindCategory = (kind) => {
+  const k = String(kind || 'service').trim().toLowerCase();
+  if (k === 'database' || k === 'store') return 'store';
+  if (k === 'gateway') return 'gateway';
+  if (k === 'queue' || k === 'mq' || k === 'bus') return 'queue';
+  if (k === 'external' || k === 'thirdparty') return 'external';
+  if (k === 'client' || k === 'portal' || k === 'channel') return 'client';
+  if (k === 'ai' || k === 'model' || k === 'agent') return 'ai';
+  return 'service';
+};
+
+const resolveStatusTone = (status, theme) => {
+  const raw = String(status || '').trim().toLowerCase();
+  if (!raw) return null;
+  if (/^(?:新建|新增|new|build|首建|待建)$/u.test(raw)) return resolveDiagramTone('rose', theme);
+  if (/^(?:升级|改造|增强|重构|演进|upgrade|refactor|enhance)$/u.test(raw)) return resolveDiagramTone('amber', theme);
+  if (/^(?:核心|重点|关键|主干|core|key|primary)$/u.test(raw)) return resolveDiagramTone('accent', theme);
+  if (/^(?:已有|复用|现网|底座|existing|reuse|base)$/u.test(raw)) return resolveDiagramTone('emerald', theme);
+  if (/^(?:规划|远期|试验|pilot|planned|beta)$/u.test(raw)) return resolveDiagramTone('violet', theme);
+  return resolveDiagramTone('secondary', theme);
+};
+
+const pickGroupColumns = (group, groupW, estAvailH) => {
+  const count = Math.max(1, group.nodes.length);
+  if (Number.isInteger(group.columns) && group.columns >= 1) {
+    return Math.min(count, Math.max(1, group.columns));
+  }
+  if (count <= 1) return 1;
+  const maxLabelUnits = Math.max(...group.nodes.map((n) => visualUnits(n.label || '')));
+  const minColW = maxLabelUnits > 6.5 ? 1.12 : 0.86;
+  const maxColsByW = Math.max(1, Math.min(3, Math.floor((groupW - 0.14) / minColW)));
+  if (count === 2) {
+    if (maxColsByW >= 2 && (groupW >= 2.55 || estAvailH < 0.95)) return 2;
+    return 1;
+  }
+  if (count <= 4) {
+    if (maxColsByW >= 2 && (estAvailH < 1.55 || groupW >= 1.85)) return 2;
+    return 1;
+  }
+  if (count <= 6) {
+    if (maxColsByW >= 3 && estAvailH < 1.10) return 3;
+    return Math.min(2, maxColsByW);
+  }
+  return Math.min(3, maxColsByW);
+};
+
+const estimateLayerRowCount = (layer, estInnerW) => {
+  if (Array.isArray(layer.groups) && layer.groups.length > 0) {
+    const groupCount = layer.groups.length;
+    const totalWeight = layer.groups.reduce((acc, g) => acc + (g.weight > 0 ? g.weight : Math.sqrt(Math.max(1, g.nodes.length))), 0);
+    let maxRows = 1;
+    for (const g of layer.groups) {
+      const gw = (estInnerW - 0.12 * (groupCount - 1)) * ((g.weight > 0 ? g.weight : Math.sqrt(Math.max(1, g.nodes.length))) / totalWeight);
+      const cols = pickGroupColumns(g, gw, 1.35);
+      const rows = Math.ceil(g.nodes.length / cols);
+      if (rows > maxRows) maxRows = rows;
+    }
+    return { hasGroups: true, rows: maxRows };
+  }
+  const count = Array.isArray(layer.nodes) ? layer.nodes.length : 0;
+  if (Number.isInteger(layer.columns) && layer.columns >= 1 && count > layer.columns) {
+    return { hasGroups: false, rows: Math.ceil(count / layer.columns) };
+  }
+  if (count > 6) {
+    const cols = Math.ceil(count / 2);
+    return { hasGroups: false, rows: Math.ceil(count / cols) };
+  }
+  return { hasGroups: false, rows: 1 };
+};
+
 export function computeArchitectureLayout(slide, topY, contentH) {
+  const hasLegend = Array.isArray(slide.legend) && slide.legend.length > 0;
   const hasCallout = Boolean(slide.callout);
-  const hasSidebar = Boolean(slide.sidebar);
-  const calloutH = hasCallout ? 0.68 : 0;
-  const diagramH = contentH - (hasCallout ? calloutH + 0.18 : 0);
+  const hasLeftSidebar = Boolean(slide.leftSidebar);
+  const hasRightSidebar = Boolean(slide.sidebar);
+
+  const legendH = hasLegend ? 0.24 : 0;
+  const legendGap = hasLegend ? 0.08 : 0;
+  const calloutH = hasCallout ? 0.62 : 0;
+  const calloutGap = hasCallout ? 0.16 : 0;
+  const diagramTopY = topY + legendH + legendGap;
+  const diagramH = Math.max(2.2, contentH - (hasLegend ? legendH + legendGap : 0) - (hasCallout ? calloutH + calloutGap : 0));
+
   const totalX = 0.72;
   const totalW = 11.88;
-  const sidebarW = hasSidebar ? 2.42 : 0;
-  const sidebarGap = hasSidebar ? 0.26 : 0;
-  const mainW = totalW - sidebarW - sidebarGap;
+  const dualSidebars = hasLeftSidebar && hasRightSidebar;
+  const leftSidebarW = hasLeftSidebar ? (dualSidebars ? 1.88 : 2.24) : 0;
+  const rightSidebarW = hasRightSidebar ? (dualSidebars ? 1.88 : 2.24) : 0;
+  const leftSidebarGap = hasLeftSidebar ? (dualSidebars ? 0.18 : 0.24) : 0;
+  const rightSidebarGap = hasRightSidebar ? (dualSidebars ? 0.18 : 0.24) : 0;
+  const mainX = totalX + leftSidebarW + leftSidebarGap;
+  const mainW = totalW - leftSidebarW - leftSidebarGap - rightSidebarW - rightSidebarGap;
 
   const layerCount = slide.layers.length;
-  const layerGap = layerCount >= 7 ? 0.11 : (layerCount >= 6 ? 0.14 : (layerCount >= 4 ? 0.24 : 0.30));
-  const layerH = (diagramH - layerGap * (layerCount - 1)) / layerCount;
-  const labelColW = 1.72;
+  const labelColW = dualSidebars ? 1.44 : (layerCount >= 6 ? 1.56 : 1.70);
+  const estInnerW = mainW - labelColW - 0.24;
+
+  // Pre-map ids to layer index so we can allocate per-gap vertical clearance intelligently
+  const idToLayerIdx = new Map();
+  slide.layers.forEach((layer, li) => {
+    if (layer.id) idToLayerIdx.set(layer.id, li);
+    if (Array.isArray(layer.groups) && layer.groups.length > 0) {
+      layer.groups.forEach((group) => {
+        if (group.id) idToLayerIdx.set(group.id, li);
+        group.nodes.forEach((n) => { if (n.id) idToLayerIdx.set(n.id, li); });
+      });
+    } else if (Array.isArray(layer.nodes)) {
+      layer.nodes.forEach((n) => { if (n.id) idToLayerIdx.set(n.id, li); });
+    }
+  });
+
+  const rawEdges = Array.isArray(slide.edges) ? slide.edges : [];
+  const gapMeta = Array.from({ length: Math.max(0, layerCount - 1) }, () => ({ labeled: 0, edges: 0, layerToLayerLabeled: 0 }));
+  for (const edge of rawEdges) {
+    const srcLi = idToLayerIdx.get(edge.from);
+    const dstLi = idToLayerIdx.get(edge.to);
+    if (typeof srcLi === 'number' && typeof dstLi === 'number' && srcLi !== dstLi) {
+      const span = Math.abs(dstLi - srcLi);
+      const isLayerEdge = slide.layers[srcLi]?.id === edge.from || slide.layers[dstLi]?.id === edge.to;
+      if (span === 1) {
+        const gi = Math.min(srcLi, dstLi);
+        if (gapMeta[gi]) {
+          gapMeta[gi].edges += 1;
+          if (edge.label) {
+            gapMeta[gi].labeled += 1;
+            if (isLayerEdge) gapMeta[gi].layerToLayerLabeled += 1;
+          }
+        }
+      } else {
+        const goingDown = srcLi < dstLi;
+        const exitGi = goingDown ? srcLi : srcLi - 1;
+        const enterGi = goingDown ? dstLi - 1 : dstLi;
+        if (gapMeta[exitGi]) {
+          gapMeta[exitGi].edges += 1;
+          if (edge.label) gapMeta[exitGi].labeled += 1;
+        }
+        if (gapMeta[enterGi] && enterGi !== exitGi) {
+          gapMeta[enterGi].edges += 1;
+        }
+      }
+    }
+  }
+
+  // Dynamic per-gap height: generous where labeled/multi edges pass, compact where unused
+  const baseGap = layerCount >= 7 ? 0.11 : (layerCount === 6 ? 0.14 : (layerCount === 5 ? 0.21 : 0.27));
+  const gapHeights = gapMeta.map((m) => {
+    if (rawEdges.length === 0) return baseGap;
+    if (m.layerToLayerLabeled > 0) {
+      return layerCount >= 7 ? 0.22 : (layerCount === 6 ? 0.26 : 0.36);
+    }
+    if (m.labeled > 0) {
+      const extra = m.edges >= 3 ? 0.04 : 0;
+      return layerCount >= 7 ? 0.18 : (layerCount === 6 ? 0.22 : Math.min(0.38, 0.31 + extra));
+    }
+    if (m.edges >= 2) {
+      return layerCount >= 7 ? 0.14 : (layerCount === 6 ? 0.17 : 0.24);
+    }
+    if (m.edges === 1) return baseGap;
+    return Math.max(0.11, baseGap - 0.05);
+  });
+
+  // Cap total gap budget so layers never starve on dense 6-7 layer decks
+  const maxGapBudget = diagramH * (layerCount >= 6 ? 0.22 : 0.28);
+  const rawGapSum = gapHeights.reduce((a, b) => a + b, 0);
+  if (rawGapSum > maxGapBudget && rawGapSum > 0) {
+    const scale = maxGapBudget / rawGapSum;
+    for (let i = 0; i < gapHeights.length; i += 1) {
+      gapHeights[i] *= scale;
+    }
+  }
+  const totalGapH = gapHeights.reduce((a, b) => a + b, 0);
+  const availLayersH = Math.max(1.6, diagramH - totalGapH);
+
+  // Content-aware weighted layer heights (equal when all layers are flat single-row without explicit weights)
+  const layerWeights = slide.layers.map((layer) => {
+    if (Number.isFinite(layer.weight) && layer.weight > 0) {
+      return Math.max(0.5, Math.min(3.5, layer.weight));
+    }
+    const { hasGroups, rows } = estimateLayerRowCount(layer, estInnerW);
+    if (hasGroups) {
+      const hasAnyDetail = layer.groups.some((g) => g.nodes.some((n) => Boolean(n.detail)));
+      return Math.min(2.65, 1.18 + (rows - 1) * (hasAnyDetail ? 0.62 : 0.46));
+    }
+    if (rows > 1) {
+      return Math.min(2.3, 1.0 + (rows - 1) * 0.56);
+    }
+    return 1.0;
+  });
+
+  const minLayerH = layerCount >= 7 ? 0.42 : (layerCount === 6 ? 0.48 : (layerCount === 5 ? 0.58 : 0.68));
+  const weightSum = layerWeights.reduce((a, b) => a + b, 0);
+  const layerHeights = layerWeights.map((w) => (availLayersH * w) / weightSum);
+  if (minLayerH * layerCount <= availLayersH) {
+    let deficit = 0;
+    let surplusWeight = 0;
+    for (let i = 0; i < layerCount; i += 1) {
+      if (layerHeights[i] < minLayerH) {
+        deficit += minLayerH - layerHeights[i];
+        layerHeights[i] = minLayerH;
+      } else {
+        surplusWeight += layerHeights[i] - minLayerH;
+      }
+    }
+    if (deficit > 0.001 && surplusWeight > 0.001) {
+      for (let i = 0; i < layerCount; i += 1) {
+        if (layerHeights[i] > minLayerH) {
+          layerHeights[i] -= deficit * ((layerHeights[i] - minLayerH) / surplusWeight);
+        }
+      }
+    }
+  }
 
   const nodeMap = new Map();
+  let curY = diagramTopY;
   const layerBoxes = slide.layers.map((layer, layerIdx) => {
-    const y = topY + layerIdx * (layerH + layerGap);
-    const innerX = totalX + labelColW + 0.14;
-    const innerW = mainW - labelColW - 0.28;
-    const nodeCount = layer.nodes.length;
-    const nodeGap = nodeCount >= 5 ? 0.14 : 0.20;
-    const nodeW = (innerW - nodeGap * (nodeCount - 1)) / nodeCount;
-    const nodePadY = layerH > 1.35 ? 0.16 : (layerH >= 0.85 ? 0.11 : Math.max(0.035, layerH * 0.08));
-    const maxNodeH = Math.max(0.30, layerH - nodePadY * 2);
-    const nodeH = layerH >= 0.85 ? Math.max(0.62, maxNodeH) : maxNodeH;
-    const nodeY = y + (layerH - nodeH) / 2;
+    const layerH = layerHeights[layerIdx];
+    const y = curY;
+    curY += layerH + (gapHeights[layerIdx] || 0);
 
-    const nodes = layer.nodes.map((node, nodeIdx) => {
-      const x = innerX + nodeIdx * (nodeW + nodeGap);
-      const placed = {
-        ...node,
-        layerIndex: layerIdx,
-        nodeIndex: nodeIdx,
-        x,
-        y: nodeY,
-        w: nodeW,
-        h: nodeH,
-        cx: x + nodeW / 2,
-        cy: nodeY + nodeH / 2,
-        tone: node.tone || layer.tone
-      };
-      if (node.id) nodeMap.set(node.id, placed);
-      return placed;
-    });
+    const innerX = mainX + labelColW + 0.14;
+    const innerW = mainW - labelColW - 0.24;
+    const hasGroups = Array.isArray(layer.groups) && layer.groups.length > 0;
+    let placedGroups = [];
+    let placedNodes = [];
+
+    if (hasGroups) {
+      const groupCount = layer.groups.length;
+      const groupGap = groupCount >= 4 ? 0.10 : 0.14;
+      const groupPadY = layerH >= 1.35 ? 0.10 : (layerH >= 0.90 ? 0.07 : 0.045);
+      const groupY = y + groupPadY;
+      const groupH = Math.max(0.50, layerH - groupPadY * 2);
+      const rawWeights = layer.groups.map((g) => (
+        Number.isFinite(g.weight) && g.weight > 0
+          ? g.weight
+          : Math.max(0.85, Math.min(1.85, Math.sqrt(Math.max(1, g.nodes.length))))
+      ));
+      const gWeightSum = rawWeights.reduce((a, b) => a + b, 0);
+      const usableGroupsW = innerW - groupGap * (groupCount - 1);
+
+      let gx = innerX;
+      placedGroups = layer.groups.map((group, groupIdx) => {
+        const gw = (usableGroupsW * rawWeights[groupIdx]) / gWeightSum;
+        const headerH = groupH < 0.92 ? 0.23 : 0.27;
+        const padX = gw < 1.7 ? 0.06 : 0.08;
+        const padTop = headerH + (groupH < 0.95 ? 0.05 : 0.07);
+        const padBot = groupH < 0.95 ? 0.05 : 0.07;
+        const gInnerX = gx + padX;
+        const gInnerY = groupY + padTop;
+        const gInnerW = Math.max(0.6, gw - padX * 2);
+        const gInnerH = Math.max(0.28, groupH - padTop - padBot);
+
+        const cols = pickGroupColumns(group, gw, gInnerH);
+        const rows = Math.max(1, Math.ceil(group.nodes.length / cols));
+        const colGap = cols >= 3 ? 0.055 : 0.075;
+        const rowGap = rows >= 4 ? 0.045 : (rows >= 3 ? 0.055 : 0.075);
+        // Strictly fit all rows inside gInnerH so cards NEVER protrude past the group container
+        const cellH = Math.max(0.18, (gInnerH - rowGap * (rows - 1)) / rows);
+        const actualNodeH = rows === 1 ? Math.min(0.82, cellH) : cellH;
+        const rowStartY = rows === 1 ? gInnerY + (gInnerH - actualNodeH) / 2 : gInnerY;
+
+        const groupNodes = group.nodes.map((node, idx) => {
+          const row = Math.floor(idx / cols);
+          const col = idx % cols;
+          const itemsInThisRow = row === rows - 1 ? group.nodes.length - row * cols : cols;
+          const rowCols = Math.max(1, itemsInThisRow);
+          const nodeW = (gInnerW - colGap * (rowCols - 1)) / rowCols;
+          const nx = gInnerX + col * (nodeW + colGap);
+          const ny = rowStartY + row * (actualNodeH + rowGap);
+          const placed = {
+            ...node,
+            layerIndex: layerIdx,
+            groupIndex: groupIdx,
+            nodeIndex: placedNodes.length,
+            inGroup: true,
+            x: nx,
+            y: ny,
+            w: nodeW,
+            h: actualNodeH,
+            cx: nx + nodeW / 2,
+            cy: ny + actualNodeH / 2,
+            tone: node.tone || group.tone || layer.tone
+          };
+          if (node.id) nodeMap.set(node.id, placed);
+          placedNodes.push(placed);
+          return placed;
+        });
+
+        const groupBox = {
+          ...group,
+          layerIndex: layerIdx,
+          groupIndex: groupIdx,
+          x: gx,
+          y: groupY,
+          w: gw,
+          h: groupH,
+          headerH,
+          cx: gx + gw / 2,
+          cy: groupY + groupH / 2,
+          tone: group.tone || layer.tone,
+          nodes: groupNodes,
+          isGroup: true
+        };
+        if (group.id) nodeMap.set(group.id, groupBox);
+        gx += gw + groupGap;
+        return groupBox;
+      });
+    } else {
+      const nodeCount = layer.nodes.length;
+      const cols = Number.isInteger(layer.columns) && layer.columns >= 1
+        ? Math.min(nodeCount, layer.columns)
+        : (nodeCount > 6 ? Math.ceil(nodeCount / 2) : nodeCount);
+      const rows = Math.max(1, Math.ceil(nodeCount / cols));
+      const nodeGapX = cols >= 5 ? 0.12 : 0.18;
+      const nodeGapY = rows >= 2 ? 0.08 : 0;
+      const nodePadY = layerH > 1.35 ? 0.15 : (layerH >= 0.85 ? 0.10 : Math.max(0.035, layerH * 0.075));
+      const availInnerH = Math.max(0.30, layerH - nodePadY * 2);
+      const rawRowH = (availInnerH - nodeGapY * (rows - 1)) / rows;
+      const nodeH = rows === 1
+        ? (layerH >= 0.85 ? Math.min(1.18, Math.max(0.58, rawRowH)) : rawRowH)
+        : Math.max(0.30, rawRowH);
+      const totalRowsH = rows * nodeH + nodeGapY * (rows - 1);
+      const startNodeY = y + (layerH - totalRowsH) / 2;
+
+      placedNodes = layer.nodes.map((node, nodeIdx) => {
+        const row = Math.floor(nodeIdx / cols);
+        const col = nodeIdx % cols;
+        const itemsInRow = row === rows - 1 ? nodeCount - row * cols : cols;
+        const rowCols = Math.max(1, itemsInRow);
+        const nodeW = (innerW - nodeGapX * (rowCols - 1)) / rowCols;
+        const nx = innerX + col * (nodeW + nodeGapX);
+        const ny = startNodeY + row * (nodeH + nodeGapY);
+        const placed = {
+          ...node,
+          layerIndex: layerIdx,
+          nodeIndex: nodeIdx,
+          rowIndex: row,
+          colIndex: col,
+          inGroup: false,
+          x: nx,
+          y: ny,
+          w: nodeW,
+          h: nodeH,
+          cx: nx + nodeW / 2,
+          cy: ny + nodeH / 2,
+          tone: node.tone || layer.tone
+        };
+        if (node.id) nodeMap.set(node.id, placed);
+        return placed;
+      });
+    }
 
     const box = {
       ...layer,
       layerIndex: layerIdx,
-      x: totalX,
+      x: mainX,
       y,
       w: mainW,
       h: layerH,
       labelW: labelColW,
-      nodes
+      groups: placedGroups,
+      nodes: placedNodes
     };
-    if (layer.id) nodeMap.set(layer.id, { ...box, cx: box.x + box.w / 2, cy: box.y + box.h / 2, isLayer: true });
+    if (layer.id) nodeMap.set(layer.id, { ...box, cx: box.x + box.labelW + (box.w - box.labelW) / 2, cy: box.y + box.h / 2, isLayer: true });
     return box;
   });
 
-  let sidebarBox = null;
-  if (hasSidebar) {
-    const sx = totalX + mainW + sidebarGap;
-    const headerH = 0.56;
-    const itemCount = Math.max(1, slide.sidebar.items.length);
-    const itemGap = itemCount <= 3 ? 0.20 : 0.14;
-    const availH = diagramH - headerH - 0.24;
-    const itemH = Math.min(1.12, (availH - itemGap * (itemCount - 1)) / itemCount);
+  // Helper to lay out left or right cross-cutting sidebar with unified header strip
+  const buildSidebarLayout = (sbSpec, sx, sw, side) => {
+    if (!sbSpec) return null;
+    const headerH = 0.42;
+    const padX = dualSidebars ? 0.10 : 0.13;
+    const padTop = 0.12;
+    const padBot = 0.12;
+    const itemCount = Math.max(1, sbSpec.items.length);
+    const itemGap = itemCount <= 3 ? 0.14 : (itemCount <= 4 ? 0.11 : 0.08);
+    const availH = Math.max(0.8, diagramH - headerH - padTop - padBot);
+    const rawItemH = (availH - itemGap * (itemCount - 1)) / itemCount;
+    const itemH = Math.min(1.18, Math.max(0.38, rawItemH));
     const totalItemsH = itemH * itemCount + itemGap * (itemCount - 1);
-    const startItemY = topY + headerH + 0.08 + Math.max(0, (availH - totalItemsH) * 0.35);
-    const items = slide.sidebar.items.map((item, idx) => {
+    const startItemY = diagramTopY + headerH + padTop + Math.max(0, (availH - totalItemsH) * 0.42);
+    const items = sbSpec.items.map((item, idx) => {
       const iy = startItemY + idx * (itemH + itemGap);
       const placed = {
         ...item,
-        x: sx + 0.16,
+        sidebarSide: side,
+        x: sx + padX,
         y: iy,
-        w: sidebarW - 0.32,
+        w: sw - padX * 2,
         h: itemH,
-        cx: sx + sidebarW / 2,
+        cx: sx + sw / 2,
         cy: iy + itemH / 2
       };
       if (item.id) nodeMap.set(item.id, placed);
       return placed;
     });
-    sidebarBox = {
-      ...slide.sidebar,
+    const placedSb = {
+      ...sbSpec,
+      sidebarSide: side,
+      headerH,
       x: sx,
-      y: topY,
-      w: sidebarW,
+      y: diagramTopY,
+      w: sw,
       h: diagramH,
       items
     };
-    if (slide.sidebar.id) {
-      nodeMap.set(slide.sidebar.id, { ...sidebarBox, cx: sx + sidebarW / 2, cy: topY + diagramH / 2, isSidebar: true });
+    if (sbSpec.id) {
+      nodeMap.set(sbSpec.id, { ...placedSb, cx: sx + sw / 2, cy: diagramTopY + diagramH / 2, isSidebar: true });
     }
-  }
+    return placedSb;
+  };
 
-  // Compute obstacle-avoiding orthogonal edges between nodes/layers/sidebar
+  const leftSidebarBox = hasLeftSidebar ? buildSidebarLayout(slide.leftSidebar, totalX, leftSidebarW, 'left') : null;
+  const sidebarBox = hasRightSidebar ? buildSidebarLayout(slide.sidebar, mainX + mainW + rightSidebarGap, rightSidebarW, 'right') : null;
+
+  // ---------- Obstacle-Avoiding, Port-Spread, Track-Separated Orthogonal Edge Router ----------
   const edges = [];
-  const rawEdges = Array.isArray(slide.edges) ? slide.edges : [];
-  let channelUse = 0;
-  const usedSkipCorridors = new Map();
-  const interLayerGapY = (upperIdx) => {
+  const interLayerGapBounds = (upperIdx) => {
     const upper = layerBoxes[upperIdx];
     const lower = layerBoxes[upperIdx + 1];
-    if (!upper || !lower) return topY;
-    return (upper.y + upper.h + lower.y) / 2;
+    if (!upper || !lower) return { top: diagramTopY, bottom: diagramTopY + 0.16, mid: diagramTopY + 0.08, h: 0.16 };
+    const top = upper.y + upper.h;
+    const bottom = lower.y;
+    return { top, bottom, mid: (top + bottom) / 2, h: Math.max(0.08, bottom - top) };
   };
+
+  const isSidebarEntity = (entity) => Boolean(entity?.isSidebar || entity?.sidebarSide);
+  const sidebarSideOf = (entity) => entity?.sidebarSide || (sidebarBox && entity.x >= sidebarBox.x - 0.05 ? 'right' : (leftSidebarBox && entity.x + entity.w <= leftSidebarBox.x + leftSidebarBox.w + 0.05 ? 'left' : null));
+
+  let channelUse = 0;
+  const usedSkipCorridors = new Map();
   const isVerticalCorridorClear = (x, minLayerIdx, maxLayerIdx, margin = 0.05) => {
     for (let li = minLayerIdx + 1; li < maxLayerIdx; li += 1) {
       const layer = layerBoxes[li];
       if (!layer) continue;
+      for (const group of layer.groups || []) {
+        if (x >= group.x - margin && x <= group.x + group.w + margin) return false;
+      }
       for (const node of layer.nodes) {
         if (x >= node.x - margin && x <= node.x + node.w + margin) return false;
       }
@@ -346,29 +694,36 @@ export function computeArchitectureLayout(slide, topY, contentH) {
   };
   const pickSkipCorridorX = (src, dst, minLayerIdx, maxLayerIdx) => {
     const candidates = [];
-    const innerLeft = totalX + labelColW + 0.07;
-    if (isVerticalCorridorClear(innerLeft, minLayerIdx, maxLayerIdx)) candidates.push({ x: innerLeft, innerNodeGap: false });
+    const innerLeft = mainX + labelColW + 0.07;
+    if (isVerticalCorridorClear(innerLeft, minLayerIdx, maxLayerIdx, 0.03)) {
+      candidates.push({ x: innerLeft, innerNodeGap: false });
+    }
+    const rightGutterX = hasRightSidebar
+      ? mainX + mainW + rightSidebarGap * 0.48
+      : mainX + mainW - 0.06;
+    candidates.push({ x: rightGutterX, innerNodeGap: false });
+    if (hasLeftSidebar) {
+      candidates.push({ x: mainX - leftSidebarGap * 0.48, innerNodeGap: false });
+    }
     const firstMidLayer = layerBoxes[minLayerIdx + 1];
-    if (firstMidLayer && firstMidLayer.nodes.length >= 2) {
-      for (let i = 0; i < firstMidLayer.nodes.length - 1; i += 1) {
-        const leftNode = firstMidLayer.nodes[i];
-        const rightNode = firstMidLayer.nodes[i + 1];
-        const gapMidX = (leftNode.x + leftNode.w + rightNode.x) / 2;
-        if (isVerticalCorridorClear(gapMidX, minLayerIdx, maxLayerIdx)) candidates.push({ x: gapMidX, innerNodeGap: true });
+    const midItems = firstMidLayer?.groups?.length >= 2 ? firstMidLayer.groups : firstMidLayer?.nodes;
+    if (midItems && midItems.length >= 2) {
+      for (let i = 0; i < midItems.length - 1; i += 1) {
+        const leftItem = midItems[i];
+        const rightItem = midItems[i + 1];
+        const gapMidX = (leftItem.x + leftItem.w + rightItem.x) / 2;
+        if (isVerticalCorridorClear(gapMidX, minLayerIdx, maxLayerIdx, 0.04)) {
+          candidates.push({ x: gapMidX, innerNodeGap: true });
+        }
       }
     }
-    const rightGutterX = hasSidebar
-      ? totalX + mainW + sidebarGap * 0.48
-      : totalX + mainW - 0.07;
-    candidates.push({ x: rightGutterX, innerNodeGap: false });
 
     const targetX = (src.cx + dst.cx) / 2;
     let bestX = candidates[0].x;
     let bestScore = Number.POSITIVE_INFINITY;
     for (const cand of candidates) {
       const key = Math.round(cand.x * 20);
-      const reusePenalty = (usedSkipCorridors.get(key) || 0) * 1.8;
-      // Prefer clean outer gutters over slicing vertically through narrow gaps between intermediate-layer cards.
+      const reusePenalty = (usedSkipCorridors.get(key) || 0) * 1.6;
       const slicePenalty = cand.innerNodeGap ? 2.4 : 0;
       const dist = Math.abs(cand.x - targetX) + reusePenalty + slicePenalty;
       if (dist < bestScore) {
@@ -379,49 +734,162 @@ export function computeArchitectureLayout(slide, topY, contentH) {
     const chosenKey = Math.round(bestX * 20);
     const usage = usedSkipCorridors.get(chosenKey) || 0;
     usedSkipCorridors.set(chosenKey, usage + 1);
-    const nudge = usage > 0 ? ((usage % 2 === 1 ? 1 : -1) * Math.min(0.05, usage * 0.03)) : 0;
+    const nudge = usage > 0 ? ((usage % 2 === 1 ? 1 : -1) * Math.min(0.08, usage * 0.045)) : 0;
     return bestX + nudge;
+  };
+
+  // Pass 1: resolve edges, pre-assign skip corridors so port ordering prevents X-crossings, and group shared ports
+  const resolvedEdges = [];
+  const verticalPortBuckets = new Map();
+  const horizontalPortBuckets = new Map();
+  const gapTrackBuckets = new Map();
+
+  const addPortBucket = (map, key, entry) => {
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(entry);
   };
 
   rawEdges.forEach((edge, idx) => {
     const src = nodeMap.get(edge.from);
     const dst = nodeMap.get(edge.to);
     if (!src || !dst) return;
+    const srcSide = isSidebarEntity(src) ? sidebarSideOf(src) : null;
+    const dstSide = isSidebarEntity(dst) ? sidebarSideOf(dst) : null;
+    const sameLayer = !srcSide && !dstSide
+      && typeof src.layerIndex === 'number' && src.layerIndex === dst.layerIndex;
+    const hasLayerIndices = typeof src.layerIndex === 'number' && typeof dst.layerIndex === 'number';
+    const isSkipLayer = !sameLayer && !srcSide && !dstSide && hasLayerIndices && Math.abs(dst.layerIndex - src.layerIndex) > 1;
+    const corridorX = isSkipLayer
+      ? pickSkipCorridorX(src, dst, Math.min(src.layerIndex, dst.layerIndex), Math.max(src.layerIndex, dst.layerIndex))
+      : null;
 
+    const slot = { edge, idx, src, dst, srcSide, dstSide, sameLayer, corridorX, srcX: src.cx, dstX: dst.cx, srcY: src.cy, dstY: dst.cy };
+    const edgeSlot = resolvedEdges.length;
+    resolvedEdges.push(slot);
+
+    if (!sameLayer && !srcSide && !dstSide) {
+      const goingDown = src.cy < dst.cy;
+      const srcPortSide = goingDown ? 'bottom' : 'top';
+      const dstPortSide = goingDown ? 'top' : 'bottom';
+      // Order skip-layer ports by their actual corridorX so they never cross adjacent-layer edges at the node face
+      const srcSortX = corridorX !== null ? corridorX : dst.cx;
+      const dstSortX = corridorX !== null ? corridorX : src.cx;
+      if (!src.isLayer) addPortBucket(verticalPortBuckets, `${edge.from}:${srcPortSide}`, { edgeSlot, isSrc: true, otherX: srcSortX });
+      if (!dst.isLayer) addPortBucket(verticalPortBuckets, `${edge.to}:${dstPortSide}`, { edgeSlot, isSrc: false, otherX: dstSortX });
+    } else if (srcSide || dstSide) {
+      const sbKey = srcSide ? edge.from : edge.to;
+      const mainEntity = srcSide ? dst : src;
+      const sbAttachSide = (srcSide || dstSide) === 'right' ? 'left' : 'right';
+      addPortBucket(horizontalPortBuckets, `${sbKey}:${sbAttachSide}`, { edgeSlot, isSrc: Boolean(srcSide), otherY: mainEntity.cy });
+    }
+  });
+
+  // Spread vertical ports cleanly across [0.26, 0.74] of node width (sorted by bend target X to eliminate crossings)
+  for (const bucket of verticalPortBuckets.values()) {
+    if (bucket.length <= 1) continue;
+    bucket.sort((a, b) => a.otherX - b.otherX || a.edgeSlot - b.edgeSlot);
+    bucket.forEach((item, pos) => {
+      const slot = resolvedEdges[item.edgeSlot];
+      const entity = item.isSrc ? slot.src : slot.dst;
+      const frac = 0.26 + (0.48 * pos) / (bucket.length - 1);
+      const px = entity.x + entity.w * frac;
+      if (item.isSrc) slot.srcX = px;
+      else slot.dstX = px;
+    });
+  }
+  for (const bucket of horizontalPortBuckets.values()) {
+    if (bucket.length <= 1) continue;
+    bucket.sort((a, b) => a.otherY - b.otherY || a.edgeSlot - b.edgeSlot);
+    bucket.forEach((item, pos) => {
+      const slot = resolvedEdges[item.edgeSlot];
+      const entity = item.isSrc ? slot.src : slot.dst;
+      const frac = 0.30 + (0.40 * pos) / (bucket.length - 1);
+      const py = entity.y + entity.h * frac;
+      if (item.isSrc) slot.srcY = py;
+      else slot.dstY = py;
+    });
+  }
+
+  // Pass 2: Pre-register inter-layer horizontal tracks so parallel edges in the same gap NEVER merge collinearly
+  resolvedEdges.forEach((slot, edgeSlot) => {
+    const { src, dst, srcSide, dstSide, sameLayer } = slot;
+    if (sameLayer || srcSide || dstSide) return;
+    const hasLayerIndices = typeof src.layerIndex === 'number' && typeof dst.layerIndex === 'number';
+    if (!hasLayerIndices) return;
+    const span = Math.abs(dst.layerIndex - src.layerIndex);
+    const goingDown = src.cy < dst.cy;
+    if (span === 1) {
+      if (Math.abs(slot.srcX - slot.dstX) >= 0.10) {
+        const gi = Math.min(src.layerIndex, dst.layerIndex);
+        addPortBucket(gapTrackBuckets, gi, {
+          edgeSlot,
+          kind: 'adj',
+          minX: Math.min(slot.srcX, slot.dstX),
+          maxX: Math.max(slot.srcX, slot.dstX),
+          span: Math.abs(slot.srcX - slot.dstX)
+        });
+      }
+    } else if (span > 1) {
+      const exitGi = goingDown ? src.layerIndex : src.layerIndex - 1;
+      const enterGi = goingDown ? dst.layerIndex - 1 : dst.layerIndex;
+      addPortBucket(gapTrackBuckets, exitGi, { edgeSlot, kind: 'skip-exit', minX: Math.min(slot.srcX, slot.corridorX), maxX: Math.max(slot.srcX, slot.corridorX), span: 99 });
+      addPortBucket(gapTrackBuckets, enterGi, { edgeSlot, kind: 'skip-enter', minX: Math.min(slot.dstX, slot.corridorX), maxX: Math.max(slot.dstX, slot.corridorX), span: 99 });
+    }
+  });
+
+  // Assign distinct vertical trackY per (gapIdx, edgeSlot, kind)
+  const trackYLookup = new Map();
+  for (const [gi, list] of gapTrackBuckets.entries()) {
+    const bounds = interLayerGapBounds(gi);
+    if (list.length <= 1) {
+      if (list.length === 1) trackYLookup.set(`${gi}:${list[0].edgeSlot}:${list[0].kind}`, bounds.mid);
+      continue;
+    }
+    list.sort((a, b) => a.span - b.span || a.minX - b.minX);
+    const pad = Math.min(0.06, bounds.h * 0.22);
+    const usable = Math.max(0.04, bounds.h - pad * 2);
+    list.forEach((item, pos) => {
+      const ty = bounds.top + pad + (usable * pos) / (list.length - 1);
+      trackYLookup.set(`${gi}:${item.edgeSlot}:${item.kind}`, ty);
+    });
+  }
+
+  resolvedEdges.forEach((slot, edgeSlot) => {
+    const { edge, idx, src, dst, srcSide, dstSide, sameLayer } = slot;
     let points;
     let labelPos;
-    const isSrcSidebar = Boolean(src.isSidebar || (sidebarBox && src.x >= sidebarBox.x - 0.05));
-    const isDstSidebar = Boolean(dst.isSidebar || (sidebarBox && dst.x >= sidebarBox.x - 0.05));
-    const sameLayer = !isSrcSidebar && !isDstSidebar
-      && typeof src.layerIndex === 'number' && src.layerIndex === dst.layerIndex;
 
     if (sameLayer) {
-      const adjacent = Math.abs(src.nodeIndex - dst.nodeIndex) <= 1;
-      if (adjacent) {
+      const layer = layerBoxes[src.layerIndex];
+      const sameRow = Math.abs(src.cy - dst.cy) < 0.12;
+      const horizontalClear = sameRow && !layer.nodes.some((other) => (
+        other !== src && other !== dst
+        && other.y < Math.max(src.cy, dst.cy) + 0.05 && other.y + other.h > Math.min(src.cy, dst.cy) - 0.05
+        && other.cx > Math.min(src.cx, dst.cx) && other.cx < Math.max(src.cx, dst.cx)
+      ));
+      if (horizontalClear) {
         const leftToRight = src.cx <= dst.cx;
         const x1 = leftToRight ? src.x + src.w : src.x;
         const x2 = leftToRight ? dst.x : dst.x + dst.w;
         const y = (src.cy + dst.cy) / 2;
         points = [{ x: x1, y }, { x: x2, y }];
-        const pillW = estimateEdgePillW(edge.label);
-        const layer = layerBoxes[src.layerIndex];
+        const pillW = estimateEdgePillW(edge.label, true);
         if (edge.label && Math.abs(x2 - x1) < pillW + 0.08 && layer) {
           const labelY = src.layerIndex > 0
-            ? interLayerGapY(src.layerIndex - 1)
-            : (src.layerIndex < layerBoxes.length - 1 ? interLayerGapY(src.layerIndex) : layer.y - 0.14);
+            ? interLayerGapBounds(src.layerIndex - 1).mid
+            : (src.layerIndex < layerBoxes.length - 1 ? interLayerGapBounds(src.layerIndex).mid : layer.y - 0.14);
           labelPos = { x: (x1 + x2) / 2, y: labelY };
         } else {
-          labelPos = { x: (x1 + x2) / 2, y: y - 0.18 };
+          labelPos = { x: (x1 + x2) / 2, y: y - 0.17 };
         }
       } else {
-        // Non-adjacent nodes in the same tier: detour cleanly via the gap channel above/below the tier
-        const layer = layerBoxes[src.layerIndex];
         const useTopGap = src.layerIndex > 0;
-        const offset = (channelUse % 2) * Math.min(0.06, layerGap * 0.25);
+        const gapBounds = useTopGap
+          ? interLayerGapBounds(src.layerIndex - 1)
+          : interLayerGapBounds(src.layerIndex);
+        const offset = (channelUse % 2) * Math.min(0.05, gapBounds.h * 0.22);
         channelUse += 1;
-        const channelY = useTopGap
-          ? layer.y - layerGap * 0.45 - offset
-          : layer.y + layer.h + layerGap * 0.45 + offset;
+        const channelY = useTopGap ? gapBounds.mid - offset : gapBounds.mid + offset;
         const exitY = useTopGap ? src.y : src.y + src.h;
         const enterY = useTopGap ? dst.y : dst.y + dst.h;
         points = [
@@ -432,63 +900,67 @@ export function computeArchitectureLayout(slide, topY, contentH) {
         ];
         labelPos = { x: (src.cx + dst.cx) / 2, y: channelY };
       }
-    } else if (isSrcSidebar || isDstSidebar) {
-      // Connection into/from right sidebar: avoid crossing nodes to the right of a non-rightmost node
-      const mainNode = isSrcSidebar ? dst : src;
-      const sbNode = isSrcSidebar ? src : dst;
+    } else if (srcSide || dstSide) {
+      const isRightSide = (srcSide || dstSide) === 'right';
+      const isSrcSb = Boolean(srcSide);
+      const mainNode = isSrcSb ? dst : src;
+      const sbNode = isSrcSb ? src : dst;
+      const sbAttachY = isSrcSb ? slot.srcY : slot.dstY;
       const layer = typeof mainNode.layerIndex === 'number' ? layerBoxes[mainNode.layerIndex] : null;
-      const hasBlockingRightNode = Boolean(layer && typeof mainNode.nodeIndex === 'number'
-        && mainNode.nodeIndex < layer.nodes.length - 1);
+      const hasBlockingNode = Boolean(layer && !mainNode.isLayer && layer.nodes.some((other) => (
+        other !== mainNode
+        && Math.abs(other.cy - mainNode.cy) < (mainNode.h + other.h) * 0.45
+        && (isRightSide ? other.x > mainNode.x + mainNode.w - 0.02 : other.x + other.w < mainNode.x + 0.02)
+      )));
+      const gutterX = isRightSide
+        ? mainX + mainW + rightSidebarGap * 0.50
+        : mainX - leftSidebarGap * 0.50;
+      const sbEdgeX = isRightSide ? sbNode.x : sbNode.x + sbNode.w;
 
-      if (!hasBlockingRightNode) {
-        const srcOnRight = src.cx > dst.cx;
-        const x1 = srcOnRight ? src.x : src.x + src.w;
-        const x2 = srcOnRight ? dst.x + dst.w : dst.x;
-        const y1 = src.cy;
-        const y2 = dst.cy;
-        const mx = totalX + mainW + sidebarGap * 0.5;
-        points = Math.abs(y1 - y2) < 0.08
-          ? [{ x: x1, y: y1 }, { x: x2, y: y2 }]
-          : [{ x: x1, y: y1 }, { x: mx, y: y1 }, { x: mx, y: y2 }, { x: x2, y: y2 }];
-        labelPos = { x: mx, y: (y1 + y2) / 2 - (Math.abs(y1 - y2) < 0.08 ? 0.18 : 0) };
+      if (!hasBlockingNode) {
+        const mainEdgeX = isRightSide ? mainNode.x + mainNode.w : mainNode.x;
+        const rawPts = Math.abs(mainNode.cy - sbAttachY) < 0.08
+          ? [{ x: mainEdgeX, y: sbAttachY }, { x: sbEdgeX, y: sbAttachY }]
+          : [
+              { x: mainEdgeX, y: mainNode.cy },
+              { x: gutterX, y: mainNode.cy },
+              { x: gutterX, y: sbAttachY },
+              { x: sbEdgeX, y: sbAttachY }
+            ];
+        points = isSrcSb ? rawPts.reverse() : rawPts;
+        labelPos = { x: gutterX, y: (mainNode.cy + sbAttachY) / 2 - (Math.abs(mainNode.cy - sbAttachY) < 0.08 ? 0.16 : 0) };
       } else {
-        // Route out into the inter-layer gap channel, over to the sidebar gutter, then horizontally into sidebar!
         const useBottomGap = mainNode.layerIndex < layerBoxes.length - 1;
-        const channelY = useBottomGap
-          ? layer.y + layer.h + layerGap * 0.48
-          : layer.y - layerGap * 0.48;
+        const gapBounds = useBottomGap
+          ? interLayerGapBounds(mainNode.layerIndex)
+          : interLayerGapBounds(mainNode.layerIndex - 1);
+        const channelY = gapBounds.mid;
         const exitY = useBottomGap ? mainNode.y + mainNode.h : mainNode.y;
-        const gutterX = totalX + mainW + sidebarGap * 0.48;
-        const sbEdgeX = sbNode.x;
         const rawPts = [
           { x: mainNode.cx, y: exitY },
           { x: mainNode.cx, y: channelY },
           { x: gutterX, y: channelY },
-          { x: gutterX, y: sbNode.cy },
-          { x: sbEdgeX, y: sbNode.cy }
+          { x: gutterX, y: sbAttachY },
+          { x: sbEdgeX, y: sbAttachY }
         ];
-        points = isSrcSidebar ? rawPts.reverse() : rawPts;
+        points = isSrcSb ? rawPts.reverse() : rawPts;
         labelPos = { x: (mainNode.cx + gutterX) / 2, y: channelY };
       }
     } else {
       const goingDown = src.cy < dst.cy;
       const y1 = goingDown ? src.y + src.h : src.y;
       const y2 = goingDown ? dst.y : dst.y + dst.h;
-      const x1 = src.cx;
-      const x2 = dst.cx;
+      const x1 = slot.srcX;
+      const x2 = slot.dstX;
       const hasLayerIndices = typeof src.layerIndex === 'number' && typeof dst.layerIndex === 'number';
       const layerSpan = hasLayerIndices ? Math.abs(dst.layerIndex - src.layerIndex) : 1;
 
       if (hasLayerIndices && layerSpan > 1) {
-        // Skip-layer edge: NEVER cut through intermediate layer nodes or place labels on top of them.
-        // Route out into the adjacent inter-layer gap, traverse a clear vertical corridor, then enter target gap.
-        const minLayerIdx = Math.min(src.layerIndex, dst.layerIndex);
-        const maxLayerIdx = Math.max(src.layerIndex, dst.layerIndex);
         const exitGapIdx = goingDown ? src.layerIndex : src.layerIndex - 1;
         const enterGapIdx = goingDown ? dst.layerIndex - 1 : dst.layerIndex;
-        const exitGapY = interLayerGapY(exitGapIdx);
-        const enterGapY = interLayerGapY(enterGapIdx);
-        const corridorX = pickSkipCorridorX(src, dst, minLayerIdx, maxLayerIdx);
+        const exitGapY = trackYLookup.get(`${exitGapIdx}:${edgeSlot}:skip-exit`) ?? interLayerGapBounds(exitGapIdx).mid;
+        const enterGapY = trackYLookup.get(`${enterGapIdx}:${edgeSlot}:skip-enter`) ?? interLayerGapBounds(enterGapIdx).mid;
+        const corridorX = slot.corridorX ?? pickSkipCorridorX(src, dst, Math.min(src.layerIndex, dst.layerIndex), Math.max(src.layerIndex, dst.layerIndex));
         points = [
           { x: x1, y: y1 },
           { x: x1, y: exitGapY },
@@ -499,53 +971,96 @@ export function computeArchitectureLayout(slide, topY, contentH) {
         ];
         const exitSpan = Math.abs(corridorX - x1);
         const enterSpan = Math.abs(corridorX - x2);
-        if (exitSpan >= enterSpan) {
-          labelPos = { x: (x1 + corridorX) / 2, y: exitGapY };
-        } else {
-          labelPos = { x: (x2 + corridorX) / 2, y: enterGapY };
-        }
+        const exitMid = { x: (x1 + corridorX) / 2, y: exitGapY };
+        const enterMid = { x: (x2 + corridorX) / 2, y: enterGapY };
+        labelPos = enterSpan >= exitSpan ? enterMid : exitMid;
+        slot.altLabelPositions = enterSpan >= exitSpan ? [exitMid] : [enterMid];
       } else {
-        const gapY = hasLayerIndices
-          ? interLayerGapY(Math.min(src.layerIndex, dst.layerIndex))
-          : (y1 + y2) / 2;
-        if (Math.abs(x1 - x2) < 0.15) {
+        const gi = hasLayerIndices ? Math.min(src.layerIndex, dst.layerIndex) : 0;
+        const gapBounds = hasLayerIndices ? interLayerGapBounds(gi) : { top: Math.min(y1, y2), bottom: Math.max(y1, y2), mid: (y1 + y2) / 2, h: Math.abs(y2 - y1) };
+        if (Math.abs(x1 - x2) < 0.10) {
           const xm = (x1 + x2) / 2;
           points = [{ x: xm, y: y1 }, { x: xm, y: y2 }];
-          labelPos = { x: xm, y: gapY };
+          const spanH = Math.abs(y2 - y1);
+          const pillW = estimateEdgePillW(edge.label, true);
+          if (spanH >= 0.34) {
+            const ly = goingDown ? y1 + (spanH - 0.13) * 0.44 : y1 - (spanH - 0.13) * 0.44;
+            labelPos = { x: xm, y: ly };
+          } else if (edge.label) {
+            const sideX = xm + pillW / 2 + 0.09;
+            const maxX = mainX + mainW - pillW / 2 - 0.04;
+            const lx = sideX <= maxX ? sideX : xm - pillW / 2 - 0.09;
+            labelPos = { x: lx, y: gapBounds.mid };
+          } else {
+            labelPos = { x: xm, y: gapBounds.mid };
+          }
         } else {
+          const trackY = trackYLookup.get(`${gi}:${edgeSlot}:adj`) ?? gapBounds.mid;
           points = [
             { x: x1, y: y1 },
-            { x: x1, y: gapY },
-            { x: x2, y: gapY },
+            { x: x1, y: trackY },
+            { x: x2, y: trackY },
             { x: x2, y: y2 }
           ];
-          labelPos = { x: (x1 + x2) / 2, y: gapY };
+          labelPos = { x: (x1 + x2) / 2, y: trackY };
         }
       }
     }
 
-    edges.push({ ...edge, index: idx, points, labelPos });
+    edges.push({ ...edge, index: idx, points, labelPos, altLabelPositions: slot.altLabelPositions || [] });
   });
 
-  // De-conflict edge label pills that land near each other on the same inter-layer gap
+  // Collect all leaf node rects so edge label pills never collide with nodes OR with each other
+  const allNodeRects = [];
+  for (const layer of layerBoxes) {
+    for (const node of layer.nodes) allNodeRects.push(node);
+  }
+  if (sidebarBox) {
+    for (const item of sidebarBox.items) allNodeRects.push(item);
+  }
+  if (leftSidebarBox) {
+    for (const item of leftSidebarBox.items) allNodeRects.push(item);
+  }
+
   const placedLabelRects = [];
   for (const edge of edges) {
     if (!edge.label || !edge.labelPos) continue;
-    const pillW = Math.min(2.1, Math.max(0.58, visualUnits(edge.label) * 0.12 + 0.28));
-    const pillH = 0.24;
+    const pillW = estimateEdgePillW(edge.label, true);
+    const pillH = 0.20;
     let lx = edge.labelPos.x;
-    const ly = edge.labelPos.y;
-    const collides = (cx, cy) => placedLabelRects.some((r) => (
-      Math.abs(cx - r.cx) < (pillW + r.w) / 2 + 0.08
-      && Math.abs(cy - r.cy) < (pillH + r.h) / 2 + 0.04
+    let ly = edge.labelPos.y;
+    const collidesLabel = (cx, cy) => placedLabelRects.some((r) => (
+      Math.abs(cx - r.cx) < (pillW + r.w) / 2 + 0.07
+      && Math.abs(cy - r.cy) < (pillH + r.h) / 2 + 0.03
     ));
-    if (collides(lx, ly)) {
-      const step = pillW * 0.65 + 0.18;
-      for (const delta of [step, -step, step * 2, -step * 2]) {
-        const candidateX = Math.max(totalX + labelColW + pillW / 2, Math.min(totalX + mainW - pillW / 2, lx + delta));
-        if (!collides(candidateX, ly)) {
-          lx = candidateX;
+    const collidesNode = (cx, cy) => allNodeRects.some((n) => (
+      cx + pillW / 2 > n.x + 0.02 && cx - pillW / 2 < n.x + n.w - 0.02
+      && cy + pillH / 2 > n.y + 0.02 && cy - pillH / 2 < n.y + n.h - 0.02
+    ));
+    const isNearOwnEdge = (cx, cy) => pointToPolylineDist(cx, cy, edge.points) <= Math.max(0.32, pillW * 0.55);
+
+    if (collidesLabel(lx, ly) || collidesNode(lx, ly)) {
+      let resolved = false;
+      // First try alternate segments on the SAME edge (e.g. enterGapY vs exitGapY on skip-layer edges)
+      for (const alt of edge.altLabelPositions || []) {
+        if (!collidesLabel(alt.x, alt.y) && !collidesNode(alt.x, alt.y)) {
+          lx = alt.x;
+          ly = alt.y;
+          resolved = true;
           break;
+        }
+      }
+      if (!resolved) {
+        const step = pillW * 0.55 + 0.14;
+        const minBound = mainX + labelColW + pillW / 2 + 0.04;
+        const maxBound = mainX + mainW - pillW / 2 - 0.04;
+        for (const delta of [step, -step, step * 1.6, -step * 1.6]) {
+          const candidateX = Math.max(minBound, Math.min(maxBound, lx + delta));
+          if (!collidesLabel(candidateX, ly) && !collidesNode(candidateX, ly) && isNearOwnEdge(candidateX, ly)) {
+            lx = candidateX;
+            resolved = true;
+            break;
+          }
         }
       }
     }
@@ -553,37 +1068,275 @@ export function computeArchitectureLayout(slide, topY, contentH) {
     placedLabelRects.push({ cx: lx, cy: ly, w: pillW, h: pillH });
   }
 
-  // If no explicit edges were supplied, draw subtle vertical tier flow arrows between adjacent layers
+  // Subtle balanced tier-flow connectors when no explicit edges are supplied
   const autoTierArrows = [];
-  if (edges.length === 0 && layerBoxes.length >= 2) {
+  const flowDir = String(slide.flowDirection || 'down').toLowerCase();
+  if (edges.length === 0 && layerBoxes.length >= 2 && flowDir !== 'none') {
     for (let i = 0; i < layerBoxes.length - 1; i += 1) {
       const upper = layerBoxes[i];
       const lower = layerBoxes[i + 1];
-      const cx = upper.x + upper.labelW + (upper.w - upper.labelW) / 2;
-      autoTierArrows.push({
-        points: [{ x: cx, y: upper.y + upper.h + 0.02 }, { x: cx, y: lower.y - 0.02 }]
-      });
+      const innerStart = upper.x + upper.labelW + 0.14;
+      const innerSpan = upper.w - upper.labelW - 0.24;
+      const yTop = upper.y + upper.h + 0.025;
+      const yBot = lower.y - 0.025;
+      const anchors = innerSpan >= 6.4 ? [0.22, 0.50, 0.78] : [0.30, 0.70];
+      for (const frac of anchors) {
+        const ax = innerStart + innerSpan * frac;
+        const pts = flowDir === 'up'
+          ? [{ x: ax, y: yBot }, { x: ax, y: yTop }]
+          : [{ x: ax, y: yTop }, { x: ax, y: yBot }];
+        autoTierArrows.push({
+          points: pts,
+          bidirectional: flowDir === 'bidirectional'
+        });
+      }
     }
   }
 
   return {
     layerBoxes,
+    leftSidebarBox,
     sidebarBox,
     edges,
     autoTierArrows,
-    calloutBox: hasCallout ? { x: totalX, y: topY + diagramH + 0.18, w: totalW, h: calloutH } : null
+    legendBox: hasLegend ? { x: totalX, y: topY, w: totalW, h: legendH } : null,
+    calloutBox: hasCallout ? { x: totalX, y: diagramTopY + diagramH + calloutGap, w: totalW, h: calloutH } : null
   };
 }
 
-const NODE_SHAPE_MAP = {
-  service: 'roundRect',
-  component: 'roundRect',
-  client: 'roundRect',
-  gateway: 'hexagon',
-  store: 'flowChartMagneticDisk',
-  database: 'flowChartMagneticDisk',
-  external: 'cloud',
-  queue: 'parallelogram'
+const renderArchNodePptx = (slideObj, node, theme, deck, layerIdx, nodeBox, isCorporateDiagram) => {
+  const cjk = fontCjkOf(theme);
+  const latin = fontLatinOf(theme);
+  const nodeTone = resolveDiagramTone(node.tone, theme, layerIdx);
+  const kindCat = archKindCategory(node.kind);
+  const inGroup = Boolean(node.inGroup);
+
+  const nodeFill = node.emphasis
+    ? nodeTone.fill
+    : (kindCat === 'ai'
+      ? (theme.isDark ? mixHex(theme.surfaceAlt, nodeTone.stroke, 0.18) : mixHex('FFFFFF', nodeTone.fill, 0.65))
+      : (inGroup
+        ? (theme.isDark ? theme.surfaceAlt : 'F8FAFC')
+        : (isCorporateDiagram && !theme.isDark ? 'FFFFFF' : theme.surfaceAlt)));
+  const nodeBorderColor = node.emphasis
+    ? nodeTone.stroke
+    : (kindCat === 'external'
+      ? nodeTone.stroke
+      : (isCorporateDiagram ? theme.border : mixHex(theme.border, nodeTone.stroke, 0.45)));
+  const borderWidth = node.emphasis ? 1.4 : (kindCat === 'external' ? 1.0 : (isCorporateDiagram ? 0.85 : 1.0));
+
+  slideObj.addShape(nodeBox.shape, {
+    x: node.x, y: node.y, w: node.w, h: node.h,
+    ...nodeBox.extra,
+    fill: { color: nodeFill },
+    line: {
+      color: nodeBorderColor,
+      width: borderWidth,
+      ...(kindCat === 'external' ? { dashType: 'dash' } : {})
+    }
+  });
+
+  const inset = nodeBox.shape === 'rect' ? 0 : 0.02;
+  if (inGroup) {
+    slideObj.addShape('rect', {
+      x: node.x, y: node.y + 0.03, w: 0.04, h: Math.max(0.14, node.h - 0.06),
+      fill: { color: nodeTone.stroke }, line: { type: 'none' }
+    });
+  } else if (kindCat === 'store') {
+    const capH = Math.min(0.085, node.h * 0.16);
+    slideObj.addShape('rect', {
+      x: node.x + inset, y: node.y, w: node.w - inset * 2, h: capH,
+      fill: { color: nodeTone.fill }, line: { type: 'none' }
+    });
+    slideObj.addShape('rect', {
+      x: node.x + inset, y: node.y, w: node.w - inset * 2, h: 0.03,
+      fill: { color: nodeTone.stroke }, line: { type: 'none' }
+    });
+    slideObj.addShape('rect', {
+      x: node.x + inset, y: node.y + capH, w: node.w - inset * 2, h: 0.014,
+      fill: { color: nodeTone.stroke }, line: { type: 'none' }
+    });
+  } else if (kindCat === 'queue') {
+    slideObj.addShape('rect', {
+      x: node.x, y: node.y + 0.03, w: 0.045, h: Math.max(0.14, node.h - 0.06),
+      fill: { color: nodeTone.stroke }, line: { type: 'none' }
+    });
+    slideObj.addShape('rect', {
+      x: node.x + node.w - 0.045, y: node.y + 0.03, w: 0.045, h: Math.max(0.14, node.h - 0.06),
+      fill: { color: nodeTone.stroke }, line: { type: 'none' }
+    });
+  } else if (kindCat === 'gateway') {
+    slideObj.addShape('rect', {
+      x: node.x + inset, y: node.y, w: node.w - inset * 2, h: 0.045,
+      fill: { color: nodeTone.stroke }, line: { type: 'none' }
+    });
+    slideObj.addShape('rect', {
+      x: node.x + inset + 0.04, y: node.y + 0.062, w: Math.max(0.2, node.w - inset * 2 - 0.08), h: 0.015,
+      fill: { color: mixHex(nodeTone.stroke, theme.bg, 0.45) }, line: { type: 'none' }
+    });
+  } else if (kindCat === 'client') {
+    slideObj.addShape('rect', {
+      x: node.x + inset, y: node.y, w: node.w - inset * 2, h: Math.min(0.065, node.h * 0.12),
+      fill: { color: mixHex(nodeTone.stroke, theme.bg, 0.72) }, line: { type: 'none' }
+    });
+    slideObj.addShape('rect', {
+      x: node.x + inset, y: node.y, w: node.w - inset * 2, h: 0.025,
+      fill: { color: nodeTone.stroke }, line: { type: 'none' }
+    });
+  } else if (kindCat !== 'external') {
+    slideObj.addShape('rect', {
+      x: node.x + inset, y: node.y, w: node.w - inset * 2, h: isCorporateDiagram ? 0.032 : 0.045,
+      fill: { color: nodeTone.stroke }, line: { type: 'none' }
+    });
+  }
+
+  const compactNode = node.h < 0.62;
+  const veryCompactNode = node.h < 0.46;
+  const statusTone = resolveStatusTone(node.status, theme);
+  const kindBadge = ARCH_KIND_BADGE[String(node.kind || '').toLowerCase()] || '';
+  const showTopMetaRow = node.h >= 0.72 && (Boolean(node.status) || Boolean(node.tag) || Boolean(kindBadge));
+  const showInlineStatus = !showTopMetaRow && Boolean(node.status) && node.w >= 1.35 && node.h >= 0.40;
+
+  const padTop = kindCat === 'store'
+    ? Math.max(0.09, Math.min(0.14, node.h * 0.20))
+    : (veryCompactNode ? 0.03 : (compactNode ? 0.05 : 0.075));
+  const padBottom = veryCompactNode ? 0.025 : (compactNode ? 0.04 : 0.055);
+  let cursorY = node.y + padTop;
+
+  if (showTopMetaRow) {
+    const metaH = 0.17;
+    if (node.status && statusTone) {
+      const stW = Math.min(node.w - 0.16, Math.max(0.36, visualUnits(node.status) * 0.105 + 0.16));
+      const stX = inGroup ? node.x + node.w - stW - 0.07 : node.x + (node.w - stW) / 2;
+      slideObj.addShape('roundRect', {
+        x: stX, y: cursorY, w: stW, h: metaH, rectRadius: 0.08,
+        fill: { color: statusTone.stroke }, line: { type: 'none' }
+      });
+      slideObj.addText(node.status, {
+        x: stX + 0.02, y: cursorY, w: stW - 0.04, h: metaH,
+        fontFace: cjk, fontSize: 6.8, bold: true, color: onColorFor(statusTone.stroke), align: 'center', valign: 'middle', margin: 0
+      });
+      if (kindBadge && !inGroup && node.w >= 1.75) {
+        slideObj.addText(kindBadge, {
+          x: node.x + 0.08, y: cursorY, w: 0.34, h: metaH,
+          fontFace: latin, fontSize: 6.8, bold: true, color: nodeTone.badge, align: 'left', valign: 'middle', margin: 0
+        });
+      }
+    } else if (node.tag || kindBadge) {
+      const badgeText = (node.tag || kindBadge).toUpperCase();
+      slideObj.addText(badgeText, {
+        x: node.x + 0.08, y: cursorY, w: node.w - 0.16, h: metaH,
+        fontFace: latin, fontSize: 7.2, bold: true, color: nodeTone.badge, align: inGroup ? 'left' : 'center', valign: 'middle', margin: 0
+      });
+    }
+    cursorY += metaH + 0.02;
+  }
+
+  const hasDetail = Boolean(node.detail) && node.h >= 0.38;
+  const availNodeH = Math.max(0.18, node.y + node.h - cursorY - padBottom);
+  const titleH = hasDetail ? Math.min(compactNode ? 0.22 : 0.32, availNodeH * 0.52) : availNodeH;
+  const nodeTitleSize = veryCompactNode
+    ? (node.w < 1.35 ? 7.8 : (node.w < 1.8 ? 8.5 : 9.2))
+    : (compactNode
+      ? (node.w < 1.35 ? 8.6 : (node.w < 1.8 ? 9.5 : 10.4))
+      : (node.w < 1.5 ? 9.8 : (node.w < 1.9 ? 10.5 : 11.5)));
+  const nodeDetailSize = veryCompactNode
+    ? (node.w < 1.5 ? 6.8 : 7.4)
+    : (compactNode ? (node.w < 1.6 ? 7.5 : 8.2) : (node.w < 1.7 ? 8.2 : 9.0));
+
+  const padL = inGroup ? 0.10 : 0.08;
+  const statusReserveR = showInlineStatus ? Math.min(0.50, Math.max(0.36, visualUnits(node.status) * 0.095 + 0.14)) : 0;
+  const titleW = Math.max(0.4, node.w - padL - 0.08 - statusReserveR);
+  slideObj.addText(node.label, {
+    x: node.x + padL, y: cursorY, w: titleW, h: Math.max(0.16, titleH),
+    fontFace: cjk, fontSize: nodeTitleSize, bold: true, color: theme.title,
+    align: inGroup || showInlineStatus ? 'left' : 'center',
+    valign: hasDetail ? 'bottom' : 'middle',
+    margin: 0
+  });
+  if (showInlineStatus && statusTone) {
+    const stH = 0.15;
+    const stW = Math.max(0.32, statusReserveR - 0.04);
+    const stX = node.x + node.w - stW - 0.06;
+    const stY = cursorY + Math.max(0, (titleH - stH) / 2);
+    slideObj.addShape('roundRect', {
+      x: stX, y: stY, w: stW, h: stH, rectRadius: 0.07,
+      fill: { color: statusTone.stroke }, line: { type: 'none' }
+    });
+    slideObj.addText(node.status, {
+      x: stX + 0.01, y: stY, w: stW - 0.02, h: stH,
+      fontFace: cjk, fontSize: 6.4, bold: true, color: onColorFor(statusTone.stroke), align: 'center', valign: 'middle', margin: 0
+    });
+  }
+  if (hasDetail) {
+    slideObj.addText(node.detail, {
+      x: node.x + padL,
+      y: cursorY + titleH + (compactNode ? 0.01 : 0.02),
+      w: node.w - padL - 0.08,
+      h: Math.max(0.14, node.y + node.h - cursorY - titleH - padBottom - (compactNode ? 0.01 : 0.02)),
+      fontFace: cjk, fontSize: nodeDetailSize, color: theme.muted,
+      align: inGroup ? 'left' : 'center', valign: 'top', margin: 0
+    });
+  }
+};
+
+const renderArchSidebarPptx = (slideObj, sb, theme, sbBox, itemBox, isCorporateDiagram) => {
+  const cjk = fontCjkOf(theme);
+  const sbTone = resolveDiagramTone(sb.tone || (isCorporateDiagram ? 'secondary' : 'amber'), theme, 3);
+  const headerH = sb.headerH || 0.42;
+  const sbFill = theme.isDark ? mixHex(theme.surface, sbTone.stroke, 0.10) : mixHex('FFFFFF', sbTone.fill, 0.55);
+
+  slideObj.addShape(sbBox.shape, {
+    x: sb.x, y: sb.y, w: sb.w, h: sb.h, ...sbBox.extra,
+    fill: { color: sbFill },
+    line: { color: mixHex(theme.border, sbTone.stroke, 0.45), width: 1.0, dashType: 'dash' }
+  });
+  slideObj.addShape('rect', {
+    x: sb.x + 0.01, y: sb.y + 0.01, w: sb.w - 0.02, h: headerH,
+    fill: { color: theme.isDark ? mixHex(theme.surfaceAlt, sbTone.stroke, 0.28) : sbTone.fill },
+    line: { type: 'none' }
+  });
+  slideObj.addShape('rect', {
+    x: sb.x + 0.01, y: sb.y + 0.01, w: sb.w - 0.02, h: 0.04,
+    fill: { color: sbTone.stroke }, line: { type: 'none' }
+  });
+  slideObj.addShape('rect', {
+    x: sb.x + 0.01, y: sb.y + headerH, w: sb.w - 0.02, h: 0.012,
+    fill: { color: mixHex(theme.border, sbTone.stroke, 0.35) }, line: { type: 'none' }
+  });
+  slideObj.addText(sb.title, {
+    x: sb.x + 0.10, y: sb.y + 0.05, w: sb.w - 0.20, h: headerH - 0.06,
+    fontFace: cjk, fontSize: sb.w < 2.0 ? 10.5 : 11.5, bold: true, color: sbTone.badge,
+    align: 'center', valign: 'middle', margin: 0
+  });
+
+  for (const item of sb.items) {
+    const itemTone = item.tone ? resolveDiagramTone(item.tone, theme, 3) : sbTone;
+    slideObj.addShape(itemBox.shape, {
+      x: item.x, y: item.y, w: item.w, h: item.h, ...itemBox.extra,
+      fill: { color: item.emphasis ? itemTone.fill : (isCorporateDiagram && !theme.isDark ? 'FFFFFF' : theme.surface) },
+      line: { color: item.emphasis ? itemTone.stroke : theme.border, width: item.emphasis ? 1.2 : 0.85 }
+    });
+    slideObj.addShape('rect', {
+      x: item.x, y: item.y + 0.03, w: 0.04, h: Math.max(0.14, item.h - 0.06),
+      fill: { color: itemTone.stroke }, line: { type: 'none' }
+    });
+    const compactItem = item.h < 0.62;
+    const hasDetail = Boolean(item.detail);
+    const titleH = hasDetail ? item.h * 0.48 : item.h - 0.10;
+    slideObj.addText(item.label, {
+      x: item.x + 0.11, y: item.y + 0.05, w: item.w - 0.18, h: titleH,
+      fontFace: cjk, fontSize: compactItem ? 9.2 : (sb.w < 2.0 ? 9.8 : 10.5), bold: true, color: theme.title,
+      align: 'left', valign: hasDetail ? 'bottom' : 'middle', margin: 0
+    });
+    if (hasDetail) {
+      slideObj.addText(item.detail, {
+        x: item.x + 0.11, y: item.y + 0.05 + titleH + 0.01, w: item.w - 0.18, h: Math.max(0.16, item.h - titleH - 0.10),
+        fontFace: cjk, fontSize: compactItem ? 7.8 : 8.5, color: theme.muted,
+        align: 'left', valign: 'top', margin: 0
+      });
+    }
+  }
 };
 
 export function renderArchitectureToPptx(slideObj, slide, deck, topY, contentH) {
@@ -591,164 +1344,185 @@ export function renderArchitectureToPptx(slideObj, slide, deck, topY, contentH) 
   const layout = computeArchitectureLayout(slide, topY, contentH);
   const cjk = fontCjkOf(theme);
   const latin = fontLatinOf(theme);
-  const layerBox = diagramBoxShape(deck, 0.06);
-  const labelBox = diagramBoxShape(deck, 0.05);
-  const nodeBox = diagramBoxShape(deck, 0.08);
-  const sbBox = diagramBoxShape(deck, 0.08);
-  const itemBox = diagramBoxShape(deck, 0.06);
+  const layerBox = diagramBoxShape(deck, 0.05);
+  const groupBoxShape = diagramBoxShape(deck, 0.05);
+  const nodeBox = diagramBoxShape(deck, 0.06);
+  const sbBox = diagramBoxShape(deck, 0.06);
+  const itemBox = diagramBoxShape(deck, 0.05);
+  const isCorporateDiagram = Boolean(theme.diagramTones);
 
-  // 1. Layer containers + left tier badge
+  // 0. Optional Legend Strip
+  if (layout.legendBox && Array.isArray(slide.legend) && slide.legend.length > 0) {
+    const lb = layout.legendBox;
+    const items = slide.legend.map((entry) => ({
+      ...entry,
+      w: Math.min(2.0, Math.max(0.75, visualUnits(entry.label) * 0.11 + 0.34))
+    }));
+    const gap = 0.14;
+    const totalLegW = items.reduce((acc, it) => acc + it.w, 0) + gap * Math.max(0, items.length - 1);
+    let lx = lb.x + lb.w - totalLegW;
+    for (const item of items) {
+      const tone = resolveDiagramTone(item.tone || 'accent', theme, 0);
+      if (item.style === 'dashed') {
+        addPptxSegment(slideObj, lx, lb.y + lb.h / 2, lx + 0.22, lb.y + lb.h / 2, { color: tone.stroke, width: 1.5, dashType: 'dash', endArrow: true });
+      } else {
+        slideObj.addShape('roundRect', {
+          x: lx, y: lb.y + (lb.h - 0.13) / 2, w: 0.16, h: 0.13, rectRadius: 0.03,
+          fill: { color: tone.stroke }, line: { type: 'none' }
+        });
+      }
+      slideObj.addText(item.label, {
+        x: lx + (item.style === 'dashed' ? 0.25 : 0.20), y: lb.y, w: item.w - 0.22, h: lb.h,
+        fontFace: cjk, fontSize: 8.5, bold: true, color: theme.muted, align: 'left', valign: 'middle', margin: 0
+      });
+      lx += item.w + gap;
+    }
+  }
+
+  // 1. Layer containers + flush left tier header + domain groups or nodes
   for (const layer of layout.layerBoxes) {
     const tone = resolveDiagramTone(layer.tone, theme, layer.layerIndex);
+    const layerBg = theme.isDark
+      ? mixHex(theme.surface, tone.stroke, 0.08)
+      : mixHex('FFFFFF', tone.fill, 0.42);
+    const layerBorder = mixHex(theme.border, tone.stroke, 0.22);
+
     slideObj.addShape(layerBox.shape, {
       x: layer.x, y: layer.y, w: layer.w, h: layer.h, ...layerBox.extra,
-      fill: { color: theme.surface },
-      line: { color: theme.border, width: 1 }
+      fill: { color: layerBg },
+      line: { color: layerBorder, width: 0.9 }
     });
-    // Left tier header band
-    const labelInset = layer.h < 0.72 ? 0.04 : 0.06;
-    slideObj.addShape(labelBox.shape, {
-      x: layer.x + labelInset, y: layer.y + labelInset, w: layer.labelW - 0.10, h: Math.max(0.20, layer.h - labelInset * 2), ...labelBox.extra,
-      fill: { color: tone.fill },
-      line: { color: tone.stroke, width: 1 }
+
+    const headerFill = theme.isDark ? mixHex(theme.surfaceAlt, tone.stroke, 0.24) : tone.fill;
+    slideObj.addShape('rect', {
+      x: layer.x + 0.01, y: layer.y + 0.01, w: layer.labelW - 0.01, h: Math.max(0.20, layer.h - 0.02),
+      fill: { color: headerFill }, line: { type: 'none' }
     });
     slideObj.addShape('rect', {
-      x: layer.x + labelInset, y: layer.y + labelInset * 1.5, w: 0.06, h: Math.max(0.14, layer.h - labelInset * 3),
+      x: layer.x, y: layer.y + 0.01, w: 0.065, h: Math.max(0.20, layer.h - 0.02),
       fill: { color: tone.stroke }, line: { type: 'none' }
     });
-    const hasBadge = Boolean(layer.badge) && layer.h >= 0.62;
+    slideObj.addShape('rect', {
+      x: layer.x + layer.labelW, y: layer.y + 0.01, w: 0.012, h: Math.max(0.20, layer.h - 0.02),
+      fill: { color: mixHex(theme.border, tone.stroke, 0.35) }, line: { type: 'none' }
+    });
+
+    const hasBadge = Boolean(layer.badge) && layer.h >= 0.56;
+    const hasSub = Boolean(layer.subtitle) && layer.h >= 0.90;
+    const textX = layer.x + 0.14;
+    const textW = layer.labelW - 0.22;
+    let curLabelY = layer.y + (layer.h < 0.72 ? 0.05 : 0.10);
+
     if (hasBadge) {
+      const badgeW = Math.min(textW, Math.max(0.36, visualUnits(layer.badge) * 0.105 + 0.18));
+      const badgeH = layer.h < 0.78 ? 0.16 : 0.19;
+      slideObj.addShape('roundRect', {
+        x: textX, y: curLabelY, w: badgeW, h: badgeH, rectRadius: 0.06,
+        fill: { color: tone.stroke }, line: { type: 'none' }
+      });
       slideObj.addText(layer.badge.toUpperCase(), {
-        x: layer.x + 0.18, y: layer.y + (layer.h < 0.80 ? 0.07 : 0.14), w: layer.labelW - 0.30, h: layer.h < 0.80 ? 0.17 : 0.22,
-        fontFace: latin, fontSize: layer.h < 0.80 ? 7.5 : 8.5, bold: true, color: tone.badge, margin: 0
+        x: textX + 0.02, y: curLabelY, w: badgeW - 0.04, h: badgeH,
+        fontFace: latin, fontSize: layer.h < 0.78 ? 6.8 : 7.5, bold: true, color: onColorFor(tone.stroke),
+        align: 'center', valign: 'middle', margin: 0
       });
+      curLabelY += badgeH + 0.04;
     }
-    const layerTitleSize = layer.h < 0.65 ? 9.5 : (layer.h < 0.85 ? 10.5 : (layer.h < 1.1 ? 11.5 : 13));
+
+    const titleUnits = visualUnits(layer.title);
+    const layerTitleSize = layer.h < 0.56
+      ? 9.0
+      : (layer.h < 0.78 || titleUnits > 10.5 ? 10.0 : (layer.h < 1.05 || titleUnits > 8.5 ? 11.0 : 12.0));
+    const remLabelH = Math.max(0.20, layer.y + layer.h - curLabelY - (layer.h < 0.72 ? 0.05 : 0.08));
+    const titleH = hasSub ? Math.min(0.42, remLabelH * 0.58) : remLabelH;
     slideObj.addText(layer.title, {
-      x: layer.x + 0.18,
-      y: hasBadge ? layer.y + (layer.h < 0.80 ? 0.24 : 0.34) : layer.y + (layer.h < 0.80 ? 0.05 : 0.12),
-      w: layer.labelW - 0.30,
-      h: hasBadge ? Math.max(0.22, layer.h - (layer.h < 0.80 ? 0.30 : 0.44)) : Math.max(0.22, layer.h - (layer.h < 0.80 ? 0.10 : 0.24)),
-      fontFace: cjk,
-      fontSize: layerTitleSize,
-      bold: true,
-      color: theme.title,
-      valign: 'middle',
-      margin: 0
+      x: textX, y: curLabelY, w: textW, h: titleH,
+      fontFace: cjk, fontSize: layerTitleSize, bold: true, color: theme.title,
+      valign: hasBadge || hasSub ? 'top' : 'middle', margin: 0
     });
-
-    // 2. Component nodes inside the layer
-    const isCorporateDiagram = Boolean(theme.diagramTones);
-    for (const node of layer.nodes) {
-      const nodeTone = resolveDiagramTone(node.tone, theme, layer.layerIndex);
-      const mappedShape = NODE_SHAPE_MAP[node.kind] || 'roundRect';
-      const isBox = mappedShape === 'roundRect';
-      const shapeName = isBox ? nodeBox.shape : mappedShape;
-      const isStore = shapeName === 'flowChartMagneticDisk';
-      const nodeFill = node.emphasis
-        ? nodeTone.fill
-        : (isCorporateDiagram && !theme.isDark ? 'FFFFFF' : theme.surfaceAlt);
-      const nodeBorderColor = isCorporateDiagram && !node.emphasis ? theme.border : nodeTone.stroke;
-      slideObj.addShape(shapeName, {
-        x: node.x, y: node.y, w: node.w, h: node.h,
-        ...(isBox ? nodeBox.extra : {}),
-        fill: { color: nodeFill },
-        line: { color: nodeBorderColor, width: node.emphasis ? 1.5 : (isCorporateDiagram ? 0.9 : 1.1) }
+    if (hasSub) {
+      slideObj.addText(layer.subtitle, {
+        x: textX, y: curLabelY + titleH + 0.02, w: textW, h: Math.max(0.18, remLabelH - titleH - 0.02),
+        fontFace: cjk, fontSize: 8.0, color: theme.muted, valign: 'top', margin: 0
       });
-      if (isBox) {
+    }
+
+    if (layer.groups.length > 0) {
+      for (const group of layer.groups) {
+        const gTone = resolveDiagramTone(group.tone, theme, layer.layerIndex);
+        const gHeaderH = group.headerH || 0.26;
+        slideObj.addShape(groupBoxShape.shape, {
+          x: group.x, y: group.y, w: group.w, h: group.h, ...groupBoxShape.extra,
+          fill: { color: theme.isDark ? theme.surface : 'FFFFFF' },
+          line: { color: group.emphasis ? gTone.stroke : mixHex(theme.border, gTone.stroke, 0.35), width: group.emphasis ? 1.25 : 0.9 }
+        });
         slideObj.addShape('rect', {
-          x: node.x + (shapeName === 'rect' ? 0 : 0.03), y: node.y, w: node.w - (shapeName === 'rect' ? 0 : 0.06), h: isCorporateDiagram ? 0.032 : 0.05,
-          fill: { color: nodeTone.stroke }, line: { type: 'none' }
+          x: group.x + 0.01, y: group.y + 0.01, w: group.w - 0.02, h: gHeaderH,
+          fill: { color: theme.isDark ? mixHex(theme.surfaceAlt, gTone.stroke, 0.24) : gTone.fill },
+          line: { type: 'none' }
         });
+        slideObj.addShape('rect', {
+          x: group.x + 0.01, y: group.y + 0.01, w: 0.045, h: gHeaderH,
+          fill: { color: gTone.stroke }, line: { type: 'none' }
+        });
+        slideObj.addShape('rect', {
+          x: group.x + 0.01, y: group.y + gHeaderH, w: group.w - 0.02, h: 0.01,
+          fill: { color: mixHex(theme.border, gTone.stroke, 0.28) }, line: { type: 'none' }
+        });
+        const badgeW = group.badge ? Math.min(0.85, Math.max(0.36, visualUnits(group.badge) * 0.095 + 0.14)) : 0;
+        slideObj.addText(group.title, {
+          x: group.x + 0.10, y: group.y + 0.02, w: group.w - 0.16 - badgeW, h: gHeaderH - 0.02,
+          fontFace: cjk, fontSize: group.w < 2.0 ? 8.8 : 9.6, bold: true, color: gTone.badge,
+          align: 'left', valign: 'middle', margin: 0
+        });
+        if (group.badge) {
+          slideObj.addText(group.badge, {
+            x: group.x + group.w - badgeW - 0.05, y: group.y + 0.02, w: badgeW, h: gHeaderH - 0.02,
+            fontFace: latin, fontSize: 7.2, bold: true, color: theme.muted,
+            align: 'right', valign: 'middle', margin: 0
+          });
+        }
+        for (const node of group.nodes) {
+          renderArchNodePptx(slideObj, node, theme, deck, layer.layerIndex, nodeBox, isCorporateDiagram);
+        }
       }
-      const compactNode = node.h < 0.62;
-      const veryCompactNode = node.h < 0.50;
-      const padTop = isStore ? Math.max(0.18, node.h * 0.28) : (veryCompactNode ? 0.04 : (compactNode ? 0.055 : 0.09));
-      const padBottom = veryCompactNode ? 0.03 : (compactNode ? 0.045 : 0.06);
-      const hasDetail = Boolean(node.detail);
-      const hasTag = Boolean(node.tag) && node.h >= 0.95;
-      let cursorY = node.y + padTop;
-      if (hasTag) {
-        slideObj.addText(node.tag.toUpperCase(), {
-          x: node.x + 0.10, y: cursorY, w: node.w - 0.20, h: 0.20,
-          fontFace: latin, fontSize: 8, bold: true, color: nodeTone.badge, align: 'center', margin: 0
-        });
-        cursorY += 0.20;
-      }
-      const availNodeH = Math.max(0.20, node.y + node.h - cursorY - padBottom);
-      const titleH = hasDetail ? Math.min(compactNode ? 0.24 : 0.36, availNodeH * 0.50) : availNodeH;
-      const nodeTitleSize = veryCompactNode
-        ? (node.w < 1.8 ? 8.5 : 9.5)
-        : (compactNode ? (node.w < 1.8 ? 9.5 : 10.5) : (node.w < 1.8 ? 10.5 : 12));
-      const nodeDetailSize = veryCompactNode
-        ? (node.w < 1.8 ? 7.2 : 7.8)
-        : (compactNode ? (node.w < 1.8 ? 7.8 : 8.5) : (node.w < 1.8 ? 8.5 : 9.5));
-      slideObj.addText(node.label, {
-        x: node.x + 0.08, y: cursorY, w: node.w - 0.16, h: Math.max(0.18, titleH),
-        fontFace: cjk, fontSize: nodeTitleSize, bold: true, color: theme.title,
-        align: 'center', valign: hasDetail ? 'bottom' : 'middle', margin: 0
-      });
-      if (hasDetail) {
-        slideObj.addText(node.detail, {
-          x: node.x + 0.08, y: cursorY + titleH + (compactNode ? 0.01 : 0.02), w: node.w - 0.16, h: Math.max(0.16, node.y + node.h - cursorY - titleH - padBottom - (compactNode ? 0.01 : 0.02)),
-          fontFace: cjk, fontSize: nodeDetailSize, color: theme.muted,
-          align: 'center', valign: 'top', margin: 0
-        });
+    } else {
+      for (const node of layer.nodes) {
+        renderArchNodePptx(slideObj, node, theme, deck, layer.layerIndex, nodeBox, isCorporateDiagram);
       }
     }
   }
 
-  // 3. Optional cross-cutting vertical sidebar
+  // 3. Optional left & right cross-cutting sidebars
+  if (layout.leftSidebarBox) {
+    renderArchSidebarPptx(slideObj, layout.leftSidebarBox, theme, sbBox, itemBox, isCorporateDiagram);
+  }
   if (layout.sidebarBox) {
-    const sb = layout.sidebarBox;
-    const isCorporateDiagram = Boolean(theme.diagramTones);
-    const sbTone = resolveDiagramTone(sb.tone || (isCorporateDiagram ? 'secondary' : 'amber'), theme, 3);
-    slideObj.addShape(sbBox.shape, {
-      x: sb.x, y: sb.y, w: sb.w, h: sb.h, ...sbBox.extra,
-      fill: { color: isCorporateDiagram ? theme.surface : sbTone.fill },
-      line: { color: isCorporateDiagram ? theme.border : sbTone.stroke, width: 1.1, dashType: 'dash' }
-    });
-    slideObj.addText(sb.title, {
-      x: sb.x + 0.14, y: sb.y + 0.14, w: sb.w - 0.28, h: 0.36,
-      fontFace: cjk, fontSize: 12.5, bold: true, color: sbTone.badge, align: 'center', valign: 'middle', margin: 0
-    });
-    for (const item of sb.items) {
-      slideObj.addShape(itemBox.shape, {
-        x: item.x, y: item.y, w: item.w, h: item.h, ...itemBox.extra,
-        fill: { color: isCorporateDiagram && !theme.isDark ? 'FFFFFF' : theme.surface },
-        line: { color: isCorporateDiagram ? theme.border : sbTone.stroke, width: 0.85 }
-      });
-      slideObj.addText(item.label, {
-        x: item.x + 0.10, y: item.y + 0.06, w: item.w - 0.20, h: item.detail ? item.h * 0.46 : item.h - 0.12,
-        fontFace: cjk, fontSize: 10.5, bold: true, color: theme.title, align: 'center', valign: 'middle', margin: 0
-      });
-      if (item.detail) {
-        slideObj.addText(item.detail, {
-          x: item.x + 0.10, y: item.y + item.h * 0.48, w: item.w - 0.20, h: item.h * 0.46,
-          fontFace: cjk, fontSize: 8.8, color: theme.muted, align: 'center', valign: 'top', margin: 0
-        });
-      }
-    }
+    renderArchSidebarPptx(slideObj, layout.sidebarBox, theme, sbBox, itemBox, isCorporateDiagram);
   }
 
-  // 4. Explicit edges or auto tier arrows (polylines first, then label pills on top)
+  // 4. Explicit edges or refined auto tier arrows
   const defaultEdgeColor = defaultEdgeColorOf(theme);
   for (const edge of layout.edges) {
     const edgeTone = edge.tone ? resolveDiagramTone(edge.tone, theme).stroke : defaultEdgeColor;
     addPptxPolyline(slideObj, edge.points, {
       color: edgeTone,
-      width: 1.6,
+      width: 1.5,
       dashType: edge.style === 'dashed' ? 'dash' : 'solid',
       bidirectional: Boolean(edge.bidirectional)
     });
   }
+  const autoArrowColor = mixHex(defaultEdgeColor, theme.bg, theme.isDark ? 0.20 : 0.28);
   for (const arrow of layout.autoTierArrows) {
-    addPptxPolyline(slideObj, arrow.points, { color: defaultEdgeColor, width: 1.8 });
+    addPptxPolyline(slideObj, arrow.points, {
+      color: autoArrowColor,
+      width: 1.4,
+      bidirectional: Boolean(arrow.bidirectional)
+    });
   }
   for (const edge of layout.edges) {
     if (!edge.label) continue;
     const edgeTone = edge.tone ? resolveDiagramTone(edge.tone, theme).stroke : defaultEdgeColor;
-    addPptxEdgeLabel(slideObj, theme, { x: edge.labelPos.x, y: edge.labelPos.y, text: edge.label, color: edgeTone });
+    addPptxEdgeLabel(slideObj, theme, { x: edge.labelPos.x, y: edge.labelPos.y, text: edge.label, color: edgeTone, compact: true });
   }
 
   // 5. Optional bottom callout strip
@@ -764,10 +1538,124 @@ export function renderArchitectureToPptx(slideObj, slide, deck, topY, contentH) 
     });
     slideObj.addText(slide.callout, {
       x: cb.x + 0.22, y: cb.y + 0.08, w: cb.w - 0.36, h: cb.h - 0.16,
-      fontFace: cjk, fontSize: 12, color: theme.title, valign: 'middle', margin: 0
+      fontFace: cjk, fontSize: 11.5, color: theme.title, valign: 'middle', margin: 0
     });
   }
 }
+
+const renderArchNodeHtml = (node, theme, layerIdx, isCorporateDiagram, box) => {
+  const nodeTone = resolveDiagramTone(node.tone, theme, layerIdx);
+  const kindCat = archKindCategory(node.kind);
+  const inGroup = Boolean(node.inGroup);
+  const radius = isCorporateDiagram ? '4px' : '7px';
+  const nodeBg = node.emphasis
+    ? nodeTone.fill
+    : (kindCat === 'ai'
+      ? (theme.isDark ? mixHex(theme.surfaceAlt, nodeTone.stroke, 0.18) : mixHex('FFFFFF', nodeTone.fill, 0.65))
+      : (inGroup
+        ? (theme.isDark ? theme.surfaceAlt : 'F8FAFC')
+        : (isCorporateDiagram && !theme.isDark ? 'FFFFFF' : theme.surfaceAlt)));
+  const nodeBorderColor = node.emphasis
+    ? nodeTone.stroke
+    : (kindCat === 'external'
+      ? nodeTone.stroke
+      : (isCorporateDiagram ? theme.border : mixHex(theme.border, nodeTone.stroke, 0.45)));
+  const borderW = node.emphasis ? 1.6 : (kindCat === 'external' ? 1.3 : 1);
+  const borderStyle = kindCat === 'external' ? 'dashed' : 'solid';
+
+  let motifStyle = '';
+  let capHtml = '';
+  if (inGroup) {
+    motifStyle = `border-left:3.5px solid ${hexCss(nodeTone.stroke)};`;
+  } else if (kindCat === 'store') {
+    motifStyle = `border-top:3px solid ${hexCss(nodeTone.stroke)};`;
+    capHtml = `<div style="position:absolute;left:0;right:0;top:0;height:6px;background:${hexCss(nodeTone.fill)};border-bottom:1.2px solid ${hexCss(nodeTone.stroke)};pointer-events:none;"></div>`;
+  } else if (kindCat === 'queue') {
+    motifStyle = `border-left:4px solid ${hexCss(nodeTone.stroke)};border-right:4px solid ${hexCss(nodeTone.stroke)};`;
+  } else if (kindCat === 'gateway') {
+    motifStyle = `border-top:4px solid ${hexCss(nodeTone.stroke)};box-shadow:inset 0 2px 0 0 ${hexCss(mixHex(nodeTone.stroke, theme.bg, 0.55))};`;
+  } else if (kindCat === 'client') {
+    motifStyle = `border-top:2.5px solid ${hexCss(nodeTone.stroke)};`;
+    capHtml = `<div style="position:absolute;left:0;right:0;top:0;height:5px;background:${hexCss(mixHex(nodeTone.stroke, theme.bg, 0.72))};pointer-events:none;"></div>`;
+  } else if (kindCat !== 'external') {
+    motifStyle = `border-top:${isCorporateDiagram ? 3 : 4}px solid ${hexCss(nodeTone.stroke)};`;
+  }
+
+  const compactNode = node.h < 0.62;
+  const veryCompactNode = node.h < 0.46;
+  const statusTone = resolveStatusTone(node.status, theme);
+  const kindBadge = ARCH_KIND_BADGE[String(node.kind || '').toLowerCase()] || '';
+  const showTopMetaRow = node.h >= 0.72 && (Boolean(node.status) || Boolean(node.tag) || Boolean(kindBadge));
+  const showInlineStatus = !showTopMetaRow && Boolean(node.status) && node.w >= 1.35 && node.h >= 0.40;
+  const hasDetail = Boolean(node.detail) && node.h >= 0.38;
+
+  const padTopPx = kindCat === 'store' ? 8 : (veryCompactNode ? 2 : (compactNode ? 4 : 6));
+  const padSidePx = inGroup ? 8 : (veryCompactNode ? 5 : 8);
+  const alignCss = inGroup ? 'align-items:flex-start;text-align:left;' : 'align-items:center;text-align:center;';
+
+  const titleFontPx = veryCompactNode
+    ? (node.w < 1.35 ? 10.5 : (node.w < 1.8 ? 11.2 : 12))
+    : (compactNode
+      ? (node.w < 1.35 ? 11.5 : (node.w < 1.8 ? 12.5 : 13.5))
+      : (node.w < 1.5 ? 13 : (node.w < 1.9 ? 13.8 : 14.8)));
+  const detailFontPx = veryCompactNode
+    ? (node.w < 1.5 ? 9 : 9.8)
+    : (compactNode ? (node.w < 1.6 ? 10 : 10.8) : (node.w < 1.7 ? 10.8 : 11.6));
+
+  let topMetaHtml = '';
+  if (showTopMetaRow) {
+    const statusPillHtml = node.status && statusTone
+      ? `<span class="diag-status-pill" style="background:${hexCss(statusTone.stroke)};color:${hexCss(onColorFor(statusTone.stroke))};">${escapeHtml(node.status)}</span>`
+      : '';
+    const badgeText = node.tag || (!node.status ? kindBadge : (node.w >= 1.75 && !inGroup ? kindBadge : ''));
+    const kindTagHtml = badgeText
+      ? `<span class="diag-kind-tag" style="color:${hexCss(nodeTone.badge)};">${escapeHtml(badgeText)}</span>`
+      : '';
+    if (statusPillHtml && kindTagHtml) {
+      topMetaHtml = `<div class="diag-node-meta-row" style="justify-content:space-between;width:100%;">${kindTagHtml}${statusPillHtml}</div>`;
+    } else {
+      topMetaHtml = `<div class="diag-node-meta-row" style="justify-content:${inGroup ? 'flex-start' : 'center'};width:100%;">${statusPillHtml || kindTagHtml}</div>`;
+    }
+  }
+
+  const titleRowHtml = showInlineStatus && statusTone
+    ? `<div class="diag-node-title-row"><span class="diag-node-title" style="font-size:${titleFontPx}px;line-height:1.14;">${escapeHtml(node.label)}</span><span class="diag-status-pill sm" style="background:${hexCss(statusTone.stroke)};color:${hexCss(onColorFor(statusTone.stroke))};">${escapeHtml(node.status)}</span></div>`
+    : `<div class="diag-node-title" style="font-size:${titleFontPx}px;line-height:1.15;">${escapeHtml(node.label)}</div>`;
+
+  const detailHtml = hasDetail
+    ? `<div class="diag-node-detail" style="font-size:${detailFontPx}px;line-height:1.2;margin-top:${veryCompactNode ? 1 : 2}px;">${escapeHtml(node.detail)}</div>`
+    : '';
+
+  return box(
+    `arch-${node.id || `${layerIdx}-${node.nodeIndex}`}`,
+    node.x, node.y, node.w, node.h,
+    `padding:${padTopPx}px ${padSidePx}px ${veryCompactNode ? 2 : 4}px;border-radius:${radius};background:${hexCss(nodeBg)};border:${borderW}px ${borderStyle} ${hexCss(nodeBorderColor)};${motifStyle}display:flex;flex-direction:column;justify-content:center;${alignCss}`,
+    `${capHtml}${topMetaHtml}${titleRowHtml}${detailHtml}`
+  );
+};
+
+const renderArchSidebarHtml = (sb, theme, isCorporateDiagram, inToPx, box, prefix) => {
+  const sbTone = resolveDiagramTone(sb.tone || (isCorporateDiagram ? 'secondary' : 'amber'), theme, 3);
+  const headerH = sb.headerH || 0.42;
+  const sbBg = theme.isDark ? mixHex(theme.surface, sbTone.stroke, 0.10) : mixHex('FFFFFF', sbTone.fill, 0.55);
+  const sbBorder = mixHex(theme.border, sbTone.stroke, 0.45);
+  const headerBg = theme.isDark ? mixHex(theme.surfaceAlt, sbTone.stroke, 0.28) : sbTone.fill;
+  const out = [];
+
+  out.push(`<div class="diag-sidebar" style="left:${inToPx(sb.x)}px;top:${inToPx(sb.y)}px;width:${inToPx(sb.w)}px;height:${inToPx(sb.h)}px;background:${hexCss(sbBg)};border:1.3px dashed ${hexCss(sbBorder)};overflow:hidden;">
+    <div class="diag-sidebar-head" style="height:${inToPx(headerH)}px;background:${hexCss(headerBg)};border-top:4px solid ${hexCss(sbTone.stroke)};border-bottom:1px solid ${hexCss(mixHex(theme.border, sbTone.stroke, 0.35))};color:${hexCss(sbTone.badge)};font-size:${sb.w < 2.0 ? '13.5px' : '14.5px'};">${escapeHtml(sb.title)}</div>
+  </div>`);
+
+  for (const item of sb.items) {
+    const itemTone = item.tone ? resolveDiagramTone(item.tone, theme, 3) : sbTone;
+    const compactItem = item.h < 0.62;
+    const itemBg = item.emphasis ? itemTone.fill : (isCorporateDiagram && !theme.isDark ? 'FFFFFF' : theme.surface);
+    out.push(box(`${prefix}-${item.id || item.label}`, item.x, item.y, item.w, item.h,
+      `padding:${compactItem ? '4px 8px 4px 11px' : '6px 10px 6px 12px'};background:${hexCss(itemBg)};border:1px solid ${hexCss(item.emphasis ? itemTone.stroke : theme.border)};border-left:4px solid ${hexCss(itemTone.stroke)};display:flex;flex-direction:column;justify-content:center;align-items:flex-start;text-align:left;`,
+      `<div class="diag-node-title" style="font-size:${compactItem ? '12px' : (sb.w < 2.0 ? '12.8px' : '13.8px')};line-height:1.18;">${escapeHtml(item.label)}</div>${item.detail ? `<div class="diag-node-detail" style="font-size:${compactItem ? '10.2px' : '11.2px'};line-height:1.22;margin-top:2px;">${escapeHtml(item.detail)}</div>` : ''}`));
+  }
+  return out.join('');
+};
 
 export function renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx, box }) {
   const { theme } = deck;
@@ -775,64 +1663,77 @@ export function renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx,
   const scaleX = 1280 / 13.333;
   const scaleY = 720 / 7.5;
   const parts = [];
-
   const isCorporateDiagram = Boolean(theme.diagramTones);
+
+  // 0. Optional Legend Strip
+  if (layout.legendBox && Array.isArray(slide.legend) && slide.legend.length > 0) {
+    const lb = layout.legendBox;
+    const legendItems = slide.legend.map((entry) => {
+      const tone = resolveDiagramTone(entry.tone || 'accent', theme, 0);
+      const swatch = entry.style === 'dashed'
+        ? `<span class="diag-legend-line" style="border-top:2px dashed ${hexCss(tone.stroke)};"></span>`
+        : `<span class="diag-legend-swatch" style="background:${hexCss(tone.stroke)};"></span>`;
+      return `<span class="diag-legend-item">${swatch}<span>${escapeHtml(entry.label)}</span></span>`;
+    }).join('');
+    parts.push(`<div class="diag-legend" style="left:${inToPx(lb.x)}px;top:${inToPx(lb.y)}px;width:${inToPx(lb.w)}px;height:${inToPx(lb.h)}px;">${legendItems}</div>`);
+  }
+
+  // 1. Layers + Flush Left Header + Domain Groups / Nodes
   for (const layer of layout.layerBoxes) {
     const tone = resolveDiagramTone(layer.tone, theme, layer.layerIndex);
-    const compactLayer = layer.h < 0.85;
-    const veryCompactLayer = layer.h < 0.65;
-    const labelStyle = veryCompactLayer
-      ? 'left:4px;top:4px;bottom:4px;padding:3px 8px;'
-      : (compactLayer ? 'left:5px;top:5px;bottom:5px;padding:4px 9px;' : '');
+    const layerBg = theme.isDark
+      ? mixHex(theme.surface, tone.stroke, 0.08)
+      : mixHex('FFFFFF', tone.fill, 0.42);
+    const layerBorder = mixHex(theme.border, tone.stroke, 0.22);
+    const headerBg = theme.isDark ? mixHex(theme.surfaceAlt, tone.stroke, 0.24) : tone.fill;
+    const compactLayer = layer.h < 0.78;
+    const veryCompactLayer = layer.h < 0.56;
+    const titleUnits = visualUnits(layer.title);
+    const showLayerBadge = Boolean(layer.badge) && layer.h >= 0.56;
+    const showLayerSub = Boolean(layer.subtitle) && layer.h >= 0.90;
     const layerTitleStyle = veryCompactLayer
-      ? 'font-size:12.5px;line-height:1.15;'
-      : (compactLayer ? 'font-size:14px;line-height:1.18;' : '');
-    const layerBadgeStyle = compactLayer ? 'font-size:9.5px;margin-bottom:1px;' : '';
-    const showLayerBadge = Boolean(layer.badge) && layer.h >= 0.62;
-    parts.push(`<div class="diag-layer" style="left:${inToPx(layer.x)}px;top:${inToPx(layer.y)}px;width:${inToPx(layer.w)}px;height:${inToPx(layer.h)}px;">
-      <div class="diag-layer-label" style="${labelStyle}width:${inToPx(layer.labelW - 0.10)}px;background:${hexCss(tone.fill)};border-color:${hexCss(tone.stroke)};border-left:5px solid ${hexCss(tone.stroke)};">
-        ${showLayerBadge ? `<div class="diag-badge" style="color:${hexCss(tone.badge)};${layerBadgeStyle}">${escapeHtml(layer.badge)}</div>` : ''}
+      ? 'font-size:12px;line-height:1.14;'
+      : (compactLayer || titleUnits > 10.5 ? 'font-size:13.2px;line-height:1.18;' : (titleUnits > 8.5 ? 'font-size:14.2px;line-height:1.2;' : 'font-size:15px;line-height:1.22;'));
+
+    parts.push(`<div class="diag-layer" style="left:${inToPx(layer.x)}px;top:${inToPx(layer.y)}px;width:${inToPx(layer.w)}px;height:${inToPx(layer.h)}px;background:${hexCss(layerBg)};border-color:${hexCss(layerBorder)};overflow:hidden;">
+      <div class="diag-layer-head" style="width:${inToPx(layer.labelW)}px;background:${hexCss(headerBg)};border-left:6px solid ${hexCss(tone.stroke)};border-right:1px solid ${hexCss(mixHex(theme.border, tone.stroke, 0.35))};padding:${veryCompactLayer ? '3px 8px' : (compactLayer ? '5px 10px' : '8px 12px')};">
+        ${showLayerBadge ? `<span class="diag-tier-pill" style="background:${hexCss(tone.stroke)};color:${hexCss(onColorFor(tone.stroke))};">${escapeHtml(layer.badge)}</span>` : ''}
         <div class="diag-layer-title" style="${layerTitleStyle}">${escapeHtml(layer.title)}</div>
+        ${showLayerSub ? `<div class="diag-layer-sub">${escapeHtml(layer.subtitle)}</div>` : ''}
       </div>
     </div>`);
-    for (const node of layer.nodes) {
-      const nodeTone = resolveDiagramTone(node.tone, theme, layer.layerIndex);
-      const radius = node.kind === 'store' || node.kind === 'database' ? '14px / 8px' : node.kind === 'external' ? '20px' : (isCorporateDiagram ? '4px' : '8px');
-      const nodeBg = node.emphasis ? nodeTone.fill : (isCorporateDiagram && !theme.isDark ? 'FFFFFF' : theme.surfaceAlt);
-      const nodeBorderColor = isCorporateDiagram && !node.emphasis ? theme.border : nodeTone.stroke;
-      const borderW = node.emphasis ? 1.8 : (isCorporateDiagram ? 1 : 1.5);
-      const topW = isCorporateDiagram ? 3 : 4;
-      const compactNode = node.h < 0.62;
-      const veryCompactNode = node.h < 0.50;
-      const nodePadding = veryCompactNode ? '2px 6px' : (compactNode ? '4px 8px' : '8px 10px');
-      const nodeTitleStyle = veryCompactNode
-        ? 'font-size:11.5px;line-height:1.12;'
-        : (compactNode ? 'font-size:13px;line-height:1.16;' : '');
-      const nodeDetailStyle = veryCompactNode
-        ? 'font-size:9.5px;line-height:1.14;margin-top:1px;'
-        : (compactNode ? 'font-size:10.5px;line-height:1.18;margin-top:2px;' : '');
-      parts.push(box(`arch-${node.id || `${layer.layerIndex}-${node.nodeIndex}`}`, node.x, node.y, node.w, node.h,
-        `padding:${nodePadding};border-radius:${radius};background:${hexCss(nodeBg)};border:${borderW}px solid ${hexCss(nodeBorderColor)};border-top:${topW}px solid ${hexCss(nodeTone.stroke)};display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;`,
-        `${node.tag && node.h >= 0.95 ? `<div class="diag-badge" style="color:${hexCss(nodeTone.badge)};">${escapeHtml(node.tag)}</div>` : ''}
-         <div class="diag-node-title" style="${nodeTitleStyle}">${escapeHtml(node.label)}</div>
-         ${node.detail ? `<div class="diag-node-detail" style="${nodeDetailStyle}">${escapeHtml(node.detail)}</div>` : ''}`));
+
+    if (layer.groups.length > 0) {
+      for (const group of layer.groups) {
+        const gTone = resolveDiagramTone(group.tone, theme, layer.layerIndex);
+        const gHeaderH = group.headerH || 0.26;
+        const gHeaderBg = theme.isDark ? mixHex(theme.surfaceAlt, gTone.stroke, 0.24) : gTone.fill;
+        parts.push(`<div class="diag-group" style="left:${inToPx(group.x)}px;top:${inToPx(group.y)}px;width:${inToPx(group.w)}px;height:${inToPx(group.h)}px;background:${hexCss(theme.isDark ? theme.surface : 'FFFFFF')};border:${group.emphasis ? 1.5 : 1}px solid ${hexCss(group.emphasis ? gTone.stroke : mixHex(theme.border, gTone.stroke, 0.35))};">
+          <div class="diag-group-head" style="height:${inToPx(gHeaderH)}px;background:${hexCss(gHeaderBg)};border-left:4px solid ${hexCss(gTone.stroke)};border-bottom:1px solid ${hexCss(mixHex(theme.border, gTone.stroke, 0.28))};">
+            <span class="diag-group-title" style="color:${hexCss(gTone.badge)};font-size:${group.w < 2.0 ? '11.5px' : '12.5px'};">${escapeHtml(group.title)}</span>
+            ${group.badge ? `<span class="diag-group-badge">${escapeHtml(group.badge)}</span>` : ''}
+          </div>
+        </div>`);
+        for (const node of group.nodes) {
+          parts.push(renderArchNodeHtml(node, theme, layer.layerIndex, isCorporateDiagram, box));
+        }
+      }
+    } else {
+      for (const node of layer.nodes) {
+        parts.push(renderArchNodeHtml(node, theme, layer.layerIndex, isCorporateDiagram, box));
+      }
     }
   }
 
+  // 2. Sidebars
+  if (layout.leftSidebarBox) {
+    parts.push(renderArchSidebarHtml(layout.leftSidebarBox, theme, isCorporateDiagram, inToPx, box, 'arch-lsb'));
+  }
   if (layout.sidebarBox) {
-    const sb = layout.sidebarBox;
-    const sbTone = resolveDiagramTone(sb.tone || (isCorporateDiagram ? 'secondary' : 'amber'), theme, 3);
-    parts.push(`<div class="diag-sidebar" style="left:${inToPx(sb.x)}px;top:${inToPx(sb.y)}px;width:${inToPx(sb.w)}px;height:${inToPx(sb.h)}px;background:${hexCss(isCorporateDiagram ? theme.surface : sbTone.fill)};border:1.5px dashed ${hexCss(isCorporateDiagram ? theme.border : sbTone.stroke)};">
-      <div class="diag-sidebar-title" style="color:${hexCss(sbTone.badge)};">${escapeHtml(sb.title)}</div>
-    </div>`);
-    for (const item of sb.items) {
-      parts.push(box(`arch-sb-${item.id || item.label}`, item.x, item.y, item.w, item.h,
-        `padding:6px 10px;background:${hexCss(isCorporateDiagram && !theme.isDark ? 'FFFFFF' : theme.surface)};border:1px solid ${hexCss(isCorporateDiagram ? theme.border : sbTone.stroke)};display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;`,
-        `<div class="diag-node-title">${escapeHtml(item.label)}</div>${item.detail ? `<div class="diag-node-detail">${escapeHtml(item.detail)}</div>` : ''}`));
-    }
+    parts.push(renderArchSidebarHtml(layout.sidebarBox, theme, isCorporateDiagram, inToPx, box, 'arch-sb'));
   }
 
-  // SVG overlay for connectors
+  // 3. SVG overlay for connectors
   const defs = [];
   const paths = [];
   const labels = [];
@@ -841,13 +1742,14 @@ export function renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx,
     const color = edge.tone ? resolveDiagramTone(edge.tone, theme).stroke : defaultEdgeColor;
     const markerId = `arch-arr-${slide.index}-${idx}`;
     defs.push(svgMarkerDef(markerId, color));
-    paths.push(svgPolyline(edge.points, { color, width: 2.2, dashed: edge.style === 'dashed', markerId, bidirectional: Boolean(edge.bidirectional), scaleX, scaleY, edgeIndex: idx }));
-    if (edge.label) labels.push(svgEdgeLabel(theme, { ...edge.labelPos, text: edge.label, color, scaleX, scaleY, edgeIndex: idx }));
+    paths.push(svgPolyline(edge.points, { color, width: 2.0, dashed: edge.style === 'dashed', markerId, bidirectional: Boolean(edge.bidirectional), scaleX, scaleY, edgeIndex: idx }));
+    if (edge.label) labels.push(svgEdgeLabel(theme, { ...edge.labelPos, text: edge.label, color, scaleX, scaleY, edgeIndex: idx, compact: true }));
   });
+  const autoArrowColor = mixHex(defaultEdgeColor, theme.bg, theme.isDark ? 0.20 : 0.28);
   layout.autoTierArrows.forEach((arrow, idx) => {
     const markerId = `arch-tier-${slide.index}-${idx}`;
-    defs.push(svgMarkerDef(markerId, defaultEdgeColor));
-    paths.push(svgPolyline(arrow.points, { color: defaultEdgeColor, width: 2.4, markerId, scaleX, scaleY }));
+    defs.push(svgMarkerDef(markerId, autoArrowColor));
+    paths.push(svgPolyline(arrow.points, { color: autoArrowColor, width: 1.9, markerId, bidirectional: Boolean(arrow.bidirectional), scaleX, scaleY }));
   });
   if (paths.length) {
     parts.push(`<svg class="diag-overlay" viewBox="0 0 1280 720" width="1280" height="720"><defs>${defs.join('')}</defs>${paths.join('')}${labels.join('')}</svg>`);
@@ -879,17 +1781,36 @@ export function computeFlowchartLayout(slide, topY, contentH) {
   const edges = slide.edges;
   const nodeIndexById = new Map(nodes.map((n, i) => [n.id, i]));
 
-  // Assign topological ranks (ignoring back-edges so cycles/loops lay out cleanly!)
+  // Assign topological ranks via true cycle detection (preserving explicit loop
+  // edges and self-loops) so appending/reordering nodes during diagram patches
+  // never misclassifies legitimate forward edges as dashed loop-backs.
   const ranks = new Map(nodes.map((n) => [n.id, 0]));
   const forwardAdj = new Map(nodes.map((n) => [n.id, []]));
   const backEdgeSet = new Set();
+
+  const canReachForward = (startId, targetId) => {
+    if (startId === targetId) return true;
+    const visited = new Set([startId]);
+    const queue = [startId];
+    while (queue.length > 0) {
+      const curr = queue.shift();
+      for (const nxt of forwardAdj.get(curr) || []) {
+        if (nxt === targetId) return true;
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+    return false;
+  };
 
   edges.forEach((edge, idx) => {
     const fromIdx = nodeIndexById.get(edge.from);
     const toIdx = nodeIndexById.get(edge.to);
     if (fromIdx === undefined || toIdx === undefined) return;
-    const explicitLoop = edge.condition === 'loop' || toIdx <= fromIdx;
-    if (explicitLoop) {
+    const isSelfOrExplicitLoop = edge.condition === 'loop' || edge.from === edge.to;
+    if (isSelfOrExplicitLoop || canReachForward(edge.to, edge.from)) {
       backEdgeSet.add(idx);
     } else {
       forwardAdj.get(edge.from).push(edge.to);
@@ -1510,6 +2431,7 @@ export function renderFlowchartToPptx(slideObj, slide, deck, topY, contentH) {
   const cbBox = diagramBoxShape(deck, 0.06);
 
   // 1. Optional swimlanes background
+  const laneTone = resolveDiagramTone('accent', theme, 0);
   layout.laneBands.forEach((band, idx) => {
     slideObj.addShape(laneBox.shape, {
       x: band.x, y: band.y, w: band.w, h: band.h, ...laneBox.extra,
@@ -1519,20 +2441,20 @@ export function renderFlowchartToPptx(slideObj, slide, deck, topY, contentH) {
     if (layout.direction === 'LR') {
       slideObj.addShape('rect', {
         x: band.x, y: band.y, w: band.headerW, h: band.h,
-        fill: { color: theme.accentSoft }, line: { color: theme.border, width: 0.75 }
+        fill: { color: laneTone.fill }, line: { color: theme.border, width: 0.75 }
       });
       slideObj.addText(band.title, {
         x: band.x + 0.08, y: band.y + 0.08, w: band.headerW - 0.16, h: band.h - 0.16,
-        fontFace: cjk, fontSize: 11, bold: true, color: theme.accent, align: 'center', valign: 'middle', margin: 0
+        fontFace: cjk, fontSize: 11, bold: true, color: laneTone.badge, align: 'center', valign: 'middle', margin: 0
       });
     } else {
       slideObj.addShape('rect', {
         x: band.x, y: band.y, w: band.w, h: band.headerH,
-        fill: { color: theme.accentSoft }, line: { color: theme.border, width: 0.75 }
+        fill: { color: laneTone.fill }, line: { color: theme.border, width: 0.75 }
       });
       slideObj.addText(band.title, {
         x: band.x + 0.08, y: band.y + 0.04, w: band.w - 0.16, h: band.headerH - 0.08,
-        fontFace: cjk, fontSize: 11, bold: true, color: theme.accent, align: 'center', valign: 'middle', margin: 0
+        fontFace: cjk, fontSize: 11, bold: true, color: laneTone.badge, align: 'center', valign: 'middle', margin: 0
       });
     }
   });
@@ -1636,10 +2558,11 @@ export function renderFlowchartHtml(slide, deck, topIn, contentHIn, { inToPx, bo
   const scaleY = 720 / 7.5;
   const parts = [];
 
+  const laneTone = resolveDiagramTone('accent', theme, 0);
   layout.laneBands.forEach((band, idx) => {
     const bg = idx % 2 === 0 ? theme.surface : theme.surfaceAlt;
     parts.push(`<div class="diag-lane" style="left:${inToPx(band.x)}px;top:${inToPx(band.y)}px;width:${inToPx(band.w)}px;height:${inToPx(band.h)}px;background:${hexCss(bg)};">
-      <div class="diag-lane-head" style="${layout.direction === 'LR' ? `width:${inToPx(band.headerW)}px;height:100%;` : `width:100%;height:${inToPx(band.headerH)}px;`}">${escapeHtml(band.title)}</div>
+      <div class="diag-lane-head" style="background:${hexCss(laneTone.fill)};color:${hexCss(laneTone.badge)};${layout.direction === 'LR' ? `width:${inToPx(band.headerW)}px;height:100%;` : `width:100%;height:${inToPx(band.headerH)}px;`}">${escapeHtml(band.title)}</div>
     </div>`);
   });
 
@@ -1702,6 +2625,13 @@ export function renderFlowchartHtml(slide, deck, topIn, contentHIn, { inToPx, bo
 // 3. SEQUENCE DIAGRAM LAYOUT ENGINE
 // =========================================================================
 
+export const stripLeadingSequencePrefix = (label) => {
+  const raw = String(label ?? '').trim();
+  if (!raw) return '';
+  const stripped = raw.replace(/^(?:(?:step|步骤)\s*\d{1,2}\s*[:：.、\-—]\s*|\d{1,2}\s*[.、:：)\]]\s*|[①②③④⑤⑥⑦⑧⑨⑩]\s*)/iu, '').trim();
+  return stripped || raw;
+};
+
 export function computeSequenceLayout(slide, topY, contentH) {
   const hasCallout = Boolean(slide.callout);
   const calloutH = hasCallout ? 0.64 : 0;
@@ -1730,6 +2660,7 @@ export function computeSequenceLayout(slide, topY, contentH) {
   const msgStepY = msgCount > 1 ? msgAreaH / (msgCount - 1) : 0;
 
   const messages = slide.messages.map((msg, idx) => {
+    const cleanLabel = stripLeadingSequencePrefix(msg.label);
     const src = actorMap.get(msg.from);
     const dst = actorMap.get(msg.to);
     const y = msgCount === 1 ? msgAreaTop + msgAreaH * 0.4 : msgAreaTop + idx * msgStepY;
@@ -1740,7 +2671,7 @@ export function computeSequenceLayout(slide, topY, contentH) {
       if (isSelf) {
         const loopW = Math.min(0.85, stepX * 0.42 || 0.78);
         const loopH = Math.min(0.28, (msgStepY || 0.4) * 0.45);
-        const labelText = `${idx + 1}. ${msg.label}`;
+        const labelText = `${idx + 1}. ${cleanLabel}`;
         const estPillW = Math.min(4.6, Math.max(1.15, visualUnits(labelText) * 0.132 + 0.40));
         const flipLeft = (src.cx + loopW + 0.08 + estPillW > 12.92) && (src.cx - loopW - 0.08 - estPillW >= 0.38);
         if (flipLeft) {
@@ -1765,7 +2696,7 @@ export function computeSequenceLayout(slide, topY, contentH) {
         labelPos = { x: (src.cx + dst.cx) / 2, y: y - 0.19, align: 'center' };
       }
     }
-    return { ...msg, number: idx + 1, src, dst, isSelf, y, points, labelPos };
+    return { ...msg, label: cleanLabel, number: idx + 1, src, dst, isSelf, y, points, labelPos };
   }).filter((m) => m.src && m.dst);
 
   return {
@@ -1983,9 +2914,33 @@ export async function rasterizeSvgMap(slides, {
   timeoutMs = 15000,
   theme
 } = {}) {
-  const svgSlides = slides.filter((s) => s.layout === 'diagram' && s.svg);
+  const svgTasks = [];
+  for (const slide of slides) {
+    if (slide.layout === 'diagram' && slide.svg) {
+      const hasRight = slide.bullets.length > 0 || Boolean(slide.callout);
+      svgTasks.push({
+        key: slide.index,
+        svg: slide.svg,
+        boxW: hasRight ? 740 : 1140,
+        boxH: 490
+      });
+    } else if (slide.layout === 'composite' && Array.isArray(slide.zones)) {
+      slide.zones.forEach((zone, zIdx) => {
+        if (zone?.kind === 'svg' && zone.svg) {
+          const colRatio = Math.max(0.25, Math.min(1, (zone.colSpan || 6) / 12));
+          const rowRatio = Math.max(0.35, Math.min(1, (zone.rowSpan || 1) / 2));
+          svgTasks.push({
+            key: `${slide.index}:${zIdx}`,
+            svg: zone.svg,
+            boxW: Math.round(Math.max(300, Math.min(1120, 1140 * colRatio))),
+            boxH: Math.round(Math.max(200, Math.min(500, 480 * rowRatio)))
+          });
+        }
+      });
+    }
+  }
   const rendered = new Map();
-  if (svgSlides.length === 0 || signal?.aborted) return rendered;
+  if (svgTasks.length === 0 || signal?.aborted) return rendered;
 
   const ownsBrowser = !browserSession;
   const launched = ownsBrowser
@@ -1995,7 +2950,7 @@ export async function rasterizeSvgMap(slides, {
 
   const { browser } = launched;
   const perSlideTimeoutMs = Math.max(2000, Math.min(10000, Number(timeoutMs) || 8000));
-  const deadlineMs = Date.now() + Math.max(perSlideTimeoutMs, Number(timeoutMs) || 15000) * Math.min(4, Math.max(1, svgSlides.length));
+  const deadlineMs = Date.now() + Math.max(perSlideTimeoutMs, Number(timeoutMs) || 15000) * Math.min(4, Math.max(1, svgTasks.length));
   let context;
   try {
     context = await browser.newContext({
@@ -2004,21 +2959,19 @@ export async function rasterizeSvgMap(slides, {
     });
     const page = await context.newPage();
     page.setDefaultTimeout(perSlideTimeoutMs);
-    for (const slide of svgSlides) {
+    for (const task of svgTasks) {
       if (signal?.aborted || Date.now() > deadlineMs) break;
-      const hasRight = slide.bullets.length > 0 || Boolean(slide.callout);
-      const boxW = hasRight ? 740 : 1140;
-      const boxH = 490;
+      const { key, svg, boxW, boxH } = task;
       const html = `<!doctype html><html><head><meta charset="utf-8"><style>
         *{box-sizing:border-box;}
         html,body{margin:0;padding:0;background:${hexCss(theme.surface)};width:${boxW}px;height:${boxH}px;overflow:hidden;display:flex;align-items:center;justify-content:center;font-family:"Microsoft YaHei","Segoe UI",sans-serif;}
         svg{max-width:100%;max-height:100%;width:100%;height:100%;display:block;}
-      </style></head><body>${slide.svg}</body></html>`;
+      </style></head><body>${svg}</body></html>`;
       try {
         await page.setViewportSize({ width: boxW, height: boxH });
         await page.setContent(html, { waitUntil: 'domcontentloaded', timeout: perSlideTimeoutMs });
         const pngBuffer = await page.screenshot({ type: 'png', animations: 'disabled', timeout: perSlideTimeoutMs });
-        rendered.set(slide.index, {
+        rendered.set(key, {
           dataUri: `image/png;base64,${pngBuffer.toString('base64')}`,
           widthPx: boxW * 2,
           heightPx: boxH * 2
@@ -2045,13 +2998,28 @@ export async function rasterizeSvgMap(slides, {
 
 export const DIAGRAM_PREVIEW_CSS = `
   .diag-layer { position: absolute; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
-  .diag-layer-label { position: absolute; left: 6px; top: 6px; bottom: 6px; border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 10px; display: flex; flex-direction: column; justify-content: center; }
-  .diag-layer-title { font-size: 16px; font-weight: 700; color: var(--title); line-height: 1.25; }
+  .diag-layer-head { position: absolute; left: 0; top: 0; bottom: 0; display: flex; flex-direction: column; justify-content: center; gap: 3px; }
+  .diag-tier-pill { display: inline-flex; align-self: flex-start; align-items: center; justify-content: center; padding: 1px 7px; border-radius: 999px; font-size: 9.5px; font-weight: 700; letter-spacing: 0.04em; line-height: 1.3; text-transform: uppercase; }
+  .diag-layer-title { font-size: 15px; font-weight: 700; color: var(--title); line-height: 1.22; }
+  .diag-layer-sub { font-size: 10.5px; color: var(--muted); line-height: 1.22; }
+  .diag-group { position: absolute; border-radius: var(--radius); overflow: hidden; z-index: 1; }
+  .diag-group-head { display: flex; align-items: center; justify-content: space-between; padding: 0 9px; gap: 6px; }
+  .diag-group-title { font-size: 12.5px; font-weight: 700; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .diag-group-badge { font-size: 9.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; flex: none; }
+  .diag-node-meta-row { display: flex; align-items: center; gap: 4px; margin-bottom: 2px; }
+  .diag-node-title-row { display: flex; align-items: center; justify-content: space-between; gap: 4px; width: 100%; }
+  .diag-kind-tag { font-size: 9px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; line-height: 1.1; }
+  .diag-status-pill { display: inline-flex; align-items: center; justify-content: center; padding: 1px 6px; border-radius: 999px; font-size: 9px; font-weight: 700; line-height: 1.25; white-space: nowrap; flex: none; }
+  .diag-status-pill.sm { padding: 0 5px; font-size: 8.5px; }
+  .diag-legend { position: absolute; display: flex; align-items: center; justify-content: flex-end; gap: 16px; font-size: 11px; font-weight: 600; color: var(--muted); }
+  .diag-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .diag-legend-swatch { display: inline-block; width: 12px; height: 10px; border-radius: 2px; flex: none; }
+  .diag-legend-line { display: inline-block; width: 18px; height: 0; flex: none; }
   .diag-badge { font-size: 10.5px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; margin-bottom: 3px; }
-  .diag-node-title { font-size: 15px; font-weight: 700; color: var(--title); line-height: 1.22; }
-  .diag-node-detail { font-size: 12px; color: var(--muted); line-height: 1.3; margin-top: 3px; }
+  .diag-node-title { font-size: 14.5px; font-weight: 700; color: var(--title); line-height: 1.2; }
+  .diag-node-detail { font-size: 11.5px; color: var(--muted); line-height: 1.25; margin-top: 2px; }
   .diag-sidebar { position: absolute; border-radius: var(--radius); }
-  .diag-sidebar-title { padding: 12px 10px 6px; text-align: center; font-size: 15.5px; font-weight: 700; }
+  .diag-sidebar-head { display: flex; align-items: center; justify-content: center; text-align: center; padding: 0 10px; font-size: 14.5px; font-weight: 700; line-height: 1.2; }
   .diag-overlay { position: absolute; left: 0; top: 0; width: 1280px; height: 720px; pointer-events: none; z-index: 4; }
   .diag-overlay.under { z-index: 1; }
   .diag-lane { position: absolute; border: 1px solid var(--border); border-radius: var(--radius); z-index: 0; }
@@ -2062,3 +3030,269 @@ export const DIAGRAM_PREVIEW_CSS = `
   .diagram-svg-frame { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
   .diagram-svg-frame svg { max-width: 100%; max-height: 100%; width: 100%; height: 100%; }
 `;
+
+// =========================================================================
+// 5. DETERMINISTIC DIAGRAM GEOMETRY & TOPOLOGY SUMMARY (FOR INSPECT/REVIEW)
+// =========================================================================
+
+const SCALE_X_PX = 1280 / 13.333;
+const SCALE_Y_PX = 720 / 7.5;
+
+const roundPx = (inches, scale) => Math.round(inches * scale);
+
+const describeGridRegion = (cx, cy, { minX = 0.72, maxX = 12.60, minY = 1.40, maxY = 6.80 } = {}) => {
+  const rx = maxX > minX ? (cx - minX) / (maxX - minX) : 0.5;
+  const ry = maxY > minY ? (cy - minY) / (maxY - minY) : 0.5;
+  const horiz = rx < 0.34 ? '左' : (rx > 0.66 ? '右' : '中');
+  const vert = ry < 0.34 ? '上' : (ry > 0.66 ? '下' : '中');
+  if (horiz === '中' && vert === '中') return '中央';
+  return `${horiz}${vert}`;
+};
+
+const describeVectorDirection = (src, dst) => {
+  if (!src || !dst) return 'unknown';
+  if (src.id && dst.id && src.id === dst.id) return '自调用 (self-loop)';
+  const dx = dst.cx - src.cx;
+  const dy = dst.cy - src.cy;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx >= 0 ? '向右 (left->right)' : '向左 (right->left)';
+  }
+  return dy >= 0 ? '向下 (top->bottom)' : '向上 (bottom->top)';
+};
+
+/**
+ * Produces a compact, deterministic spatial & topological inventory for any
+ * diagram slide (architecture, flowchart, sequence, custom SVG diagram) so
+ * both text-only models and VLMs can map visual user feedback ("the arrow on
+ * the right points backwards") directly onto exact node IDs, edge indices,
+ * and SVG text elements before issuing presentation.patch.
+ */
+export function describeSlideDiagramGeometry(slide, { topY = 1.46, contentH = 5.26 } = {}) {
+  if (!slide || typeof slide !== 'object') return null;
+  const bounds = { minX: 0.72, maxX: 12.60, minY: topY, maxY: topY + contentH };
+
+  if (slide.layout === 'architecture' && Array.isArray(slide.layers) && slide.layers.length > 0) {
+    const layout = computeArchitectureLayout(slide, topY, contentH);
+    const refById = new Map();
+    const layers = layout.layerBoxes.map((layer) => {
+      if (layer.id) refById.set(layer.id, { id: layer.id, label: layer.title, cx: layer.x + layer.w / 2, cy: layer.y + layer.h / 2 });
+      const groups = (layer.groups || []).map((group) => {
+        if (group.id) refById.set(group.id, { id: group.id, label: group.title, cx: group.cx, cy: group.cy });
+        return {
+          ...(group.id ? { id: group.id } : {}),
+          title: group.title,
+          region: describeGridRegion(group.cx, group.cy, bounds),
+          nodeIds: group.nodes.map((n) => n.id)
+        };
+      });
+      const nodes = layer.nodes.map((node) => {
+        if (node.id) refById.set(node.id, node);
+        return {
+          id: node.id,
+          label: node.label,
+          ...(node.detail ? { detail: node.detail } : {}),
+          ...(node.kind ? { kind: node.kind } : {}),
+          ...(node.status ? { status: node.status } : {}),
+          region: describeGridRegion(node.cx, node.cy, bounds),
+          px: { x: roundPx(node.x, SCALE_X_PX), y: roundPx(node.y, SCALE_Y_PX), w: roundPx(node.w, SCALE_X_PX), h: roundPx(node.h, SCALE_Y_PX) }
+        };
+      });
+      return {
+        layerIndex: layer.layerIndex,
+        ...(layer.id ? { id: layer.id } : {}),
+        title: layer.title,
+        ...(groups.length ? { groups } : {}),
+        nodes
+      };
+    });
+    const describeSb = (sbBox, regionLabel) => {
+      if (!sbBox) return null;
+      if (sbBox.id) {
+        refById.set(sbBox.id, {
+          id: sbBox.id,
+          label: sbBox.title,
+          cx: sbBox.x + sbBox.w / 2,
+          cy: sbBox.y + sbBox.h / 2
+        });
+      }
+      return {
+        ...(sbBox.id ? { id: sbBox.id } : {}),
+        title: sbBox.title,
+        region: regionLabel,
+        items: sbBox.items.map((item) => {
+          if (item.id) refById.set(item.id, item);
+          return {
+            id: item.id,
+            label: item.label,
+            ...(item.detail ? { detail: item.detail } : {}),
+            region: describeGridRegion(item.cx, item.cy, bounds)
+          };
+        })
+      };
+    };
+    const leftSidebar = describeSb(layout.leftSidebarBox, '左侧栏');
+    const sidebar = describeSb(layout.sidebarBox, '右侧栏');
+
+    const rawEdges = Array.isArray(slide.edges) ? slide.edges : [];
+    const danglingEdges = [];
+    const edges = rawEdges.map((edge, idx) => {
+      const src = refById.get(edge.from);
+      const dst = refById.get(edge.to);
+      if (!src || !dst) {
+        danglingEdges.push({ index: idx, from: edge.from, to: edge.to, missing: [!src ? edge.from : null, !dst ? edge.to : null].filter(Boolean) });
+      }
+      return {
+        index: idx,
+        from: edge.from,
+        fromLabel: src?.label ?? null,
+        fromRegion: src ? describeGridRegion(src.cx, src.cy, bounds) : null,
+        to: edge.to,
+        toLabel: dst?.label ?? null,
+        toRegion: dst ? describeGridRegion(dst.cx, dst.cy, bounds) : null,
+        ...(edge.label ? { label: edge.label } : {}),
+        direction: src && dst ? describeVectorDirection(src, dst) : 'dangling',
+        ...(edge.bidirectional ? { bidirectional: true } : {}),
+        ...(edge.style === 'dashed' ? { dashed: true } : {})
+      };
+    });
+
+    return {
+      layout: 'architecture',
+      layers,
+      ...(leftSidebar ? { leftSidebar } : {}),
+      ...(sidebar ? { sidebar } : {}),
+      edges,
+      ...(danglingEdges.length ? { danglingEdges } : {})
+    };
+  }
+
+  if (slide.layout === 'flowchart' && Array.isArray(slide.nodes) && slide.nodes.length > 0) {
+    const layout = computeFlowchartLayout(slide, topY, contentH);
+    const byId = new Map(layout.placedNodes.map((n) => [n.id, n]));
+    const nodes = layout.placedNodes.map((node) => ({
+      id: node.id,
+      label: node.label,
+      ...(node.detail ? { detail: node.detail } : {}),
+      kind: node.kind || 'process',
+      rank: node.rank,
+      ...(node.lane ? { lane: node.lane } : {}),
+      region: describeGridRegion(node.cx, node.cy, bounds),
+      px: { x: roundPx(node.x, SCALE_X_PX), y: roundPx(node.y, SCALE_Y_PX), w: roundPx(node.w, SCALE_X_PX), h: roundPx(node.h, SCALE_Y_PX) }
+    }));
+    const routedByIndex = new Map(layout.routedEdges.map((e) => [e.index, e]));
+    const rawEdges = Array.isArray(slide.edges) ? slide.edges : [];
+    const danglingEdges = [];
+    const edges = rawEdges.map((edge, idx) => {
+      const src = byId.get(edge.from);
+      const dst = byId.get(edge.to);
+      const routed = routedByIndex.get(idx);
+      if (!src || !dst) {
+        danglingEdges.push({ index: idx, from: edge.from, to: edge.to, missing: [!src ? edge.from : null, !dst ? edge.to : null].filter(Boolean) });
+      }
+      return {
+        index: idx,
+        from: edge.from,
+        fromLabel: src?.label ?? null,
+        fromRegion: src ? describeGridRegion(src.cx, src.cy, bounds) : null,
+        to: edge.to,
+        toLabel: dst?.label ?? null,
+        toRegion: dst ? describeGridRegion(dst.cx, dst.cy, bounds) : null,
+        ...(edge.label ? { label: edge.label } : {}),
+        ...(edge.condition ? { condition: edge.condition } : {}),
+        isBackLoop: Boolean(routed?.isBack),
+        direction: src && dst ? describeVectorDirection(src, dst) : 'dangling'
+      };
+    });
+
+    return {
+      layout: 'flowchart',
+      direction: layout.direction,
+      ...(Array.isArray(slide.lanes) && slide.lanes.length ? { lanes: slide.lanes } : {}),
+      nodes,
+      edges,
+      ...(danglingEdges.length ? { danglingEdges } : {})
+    };
+  }
+
+  if (slide.layout === 'sequence' && Array.isArray(slide.actors) && slide.actors.length > 0) {
+    const layout = computeSequenceLayout(slide, topY, contentH);
+    const byId = new Map(layout.actors.map((a) => [a.id, a]));
+    const actors = layout.actors.map((actor) => ({
+      order: actor.index + 1,
+      id: actor.id,
+      label: actor.label,
+      ...(actor.detail ? { detail: actor.detail } : {}),
+      region: describeGridRegion(actor.cx, actor.y + actor.h / 2, bounds)
+    }));
+    const rawMessages = Array.isArray(slide.messages) ? slide.messages : [];
+    const danglingMessages = [];
+    const messages = rawMessages.map((msg, idx) => {
+      const src = byId.get(msg.from);
+      const dst = byId.get(msg.to);
+      if (!src || !dst) {
+        danglingMessages.push({ step: idx + 1, from: msg.from, to: msg.to, missing: [!src ? msg.from : null, !dst ? msg.to : null].filter(Boolean) });
+      }
+      const dir = !src || !dst
+        ? 'dangling'
+        : (src.id === dst.id ? '自调用 (self)' : (dst.index > src.index ? '向右 (left->right)' : '向左 (right->left)'));
+      return {
+        step: idx + 1,
+        from: msg.from,
+        fromLabel: src?.label ?? null,
+        to: msg.to,
+        toLabel: dst?.label ?? null,
+        ...(msg.label ? { label: msg.label } : {}),
+        direction: dir,
+        ...(msg.style === 'dashed' ? { dashed: true } : {}),
+        ...(msg.bidirectional ? { bidirectional: true } : {})
+      };
+    });
+
+    return {
+      layout: 'sequence',
+      actors,
+      messages,
+      ...(danglingMessages.length ? { danglingMessages } : {})
+    };
+  }
+
+  if (slide.layout === 'diagram' && typeof slide.svg === 'string' && slide.svg.trim()) {
+    const svg = slide.svg;
+    const viewBoxMatch = /viewBox\s*=\s*["']([^"']+)["']/iu.exec(svg);
+    const countTag = (tag) => (svg.match(new RegExp(`<\\s*${tag}\\b`, 'giu')) || []).length;
+    const texts = [];
+    const textRegex = /<text\b([^>]*)>([\s\S]*?)<\/text>/giu;
+    let m;
+    while ((m = textRegex.exec(svg)) !== null && texts.length < 40) {
+      const attrs = m[1] || '';
+      const rawContent = m[2].replace(/<[^>]+>/gu, ' ').replace(/\s+/gu, ' ').trim();
+      if (!rawContent) continue;
+      const xMatch = /\bx\s*=\s*["'](-?\d+(?:\.\d+)?)["']/iu.exec(attrs);
+      const yMatch = /\by\s*=\s*["'](-?\d+(?:\.\d+)?)["']/iu.exec(attrs);
+      const fsMatch = /font-size\s*[:=]\s*["']?(\d+(?:\.\d+)?)/iu.exec(attrs);
+      texts.push({
+        text: rawContent.slice(0, 120),
+        ...(xMatch ? { x: Number(xMatch[1]) } : {}),
+        ...(yMatch ? { y: Number(yMatch[1]) } : {}),
+        ...(fsMatch ? { fontSize: Number(fsMatch[1]) } : {})
+      });
+    }
+    return {
+      layout: 'diagram',
+      viewBox: viewBoxMatch?.[1] ?? null,
+      svgChars: svg.length,
+      elementCounts: {
+        rect: countTag('rect'),
+        polygon: countTag('polygon'),
+        circle: countTag('circle'),
+        ellipse: countTag('ellipse'),
+        path: countTag('path'),
+        line: countTag('line'),
+        text: countTag('text')
+      },
+      texts
+    };
+  }
+
+  return null;
+}

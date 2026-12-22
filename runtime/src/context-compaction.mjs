@@ -3,7 +3,9 @@ import { createAssistantMessage, createToolResultMessage, createUserMessage } fr
 export const COMPACTION_MARKER = 'HOST_CONTEXT_COMPACTION_SUMMARY';
 export const DEFAULT_COMPACT_MAX_CHARS = 280_000;
 export const DEFAULT_KEEP_RECENT_ROUNDS = 6;
+export const COMPACT_KEEP_RECENT_ROUNDS = 4;
 export const EMERGENCY_KEEP_RECENT_ROUNDS = 2;
+export const STALE_TOOL_RESULT_MASK_CHARS = 3_000;
 const RETEST_KEEP_RECENT_ROUNDS = 3;
 const MAX_SUMMARY_CHARS = 14_000;
 const EMERGENCY_TOOL_RESULT_MAX_CHARS = 4_000;
@@ -11,6 +13,7 @@ const MAX_TRACKED_WRITES = 64;
 const MAX_TRACKED_INSPECTIONS = 64;
 const MAX_TRACKED_COMMANDS = 24;
 const MAX_TRACKED_NOTES = 16;
+const MAX_TRACKED_FAILED_ATTEMPTS = 8;
 
 const cleanInline = (value, max = 220) => String(value ?? '')
   .replace(/[\u0000-\u001f\u007f\r\n]+/gu, ' ')
@@ -132,6 +135,28 @@ export const createContextCompactor = (options = {}) => {
   const inspectionsByPath = new Map();
   const commandHistory = [];
   const assistantNotes = [];
+  const failedAttempts = [];
+
+  const recordFailedAttempt = (entry) => {
+    const clean = cleanInline(entry, 220);
+    if (!clean) return;
+    if (failedAttempts.at(-1) === clean) return;
+    failedAttempts.push(clean);
+    while (failedAttempts.length > MAX_TRACKED_FAILED_ATTEMPTS) failedAttempts.shift();
+  };
+
+  const extractFailureSnippet = (parsedOut) => {
+    if (!parsedOut || typeof parsedOut !== 'object') return '';
+    const combined = [parsedOut.stderr, parsedOut.stdout, parsedOut.message]
+      .filter((part) => typeof part === 'string' && part.trim())
+      .join('\n');
+    if (!combined) return '';
+    const lines = combined.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+    const keyLine = lines.find((line) => /AssertionError|ERR_ASSERTION|FAIL|Error:|TypeError:|ReferenceError:|SyntaxError:|expected\b/i.test(line))
+      ?? lines.at(-1)
+      ?? '';
+    return cleanInline(keyLine, 140);
+  };
 
   const touchBoundedMap = (map, key, value, limit) => {
     if (map.has(key)) map.delete(key);
@@ -187,21 +212,29 @@ export const createContextCompactor = (options = {}) => {
             ...(digest ? { digest } : {}),
             ...(errorCode ? { errorCode } : {})
           }, MAX_TRACKED_WRITES);
+          if (!ok) {
+            recordFailedAttempt(`${toolName} ${targetPath}: ${errorCode || 'FAILED'}${parsedOut?.message ? ` (${cleanInline(parsedOut.message, 120)})` : ''}`);
+          }
         }
       } else if (toolName === 'shell.execute' || toolName === 'test.execute') {
         const cmd = cleanInline(req.command, 80);
         const args = Array.isArray(req.args) ? cleanInline(req.args.join(' '), 120) : '';
         const cwd = cleanInline(req.cwd || parsedOut?.cwd || '.', 100);
         const exitCode = Number.isInteger(parsedOut?.exitCode) ? parsedOut.exitCode : null;
+        const cmdLine = [cmd, args].filter(Boolean).join(' ');
         commandHistory.push({
           tool: toolName,
-          cmd: [cmd, args].filter(Boolean).join(' '),
+          cmd: cmdLine,
           cwd,
           ok,
           exitCode,
           ...(errorCode ? { errorCode } : {})
         });
         while (commandHistory.length > MAX_TRACKED_COMMANDS) commandHistory.shift();
+        if (!ok) {
+          const snippet = extractFailureSnippet(parsedOut);
+          recordFailedAttempt(`${toolName} \`${cmdLine}\` exit=${exitCode ?? '?'}${snippet ? `: ${snippet}` : ''}`);
+        }
       } else if (toolName.startsWith('workspace.') || toolName === 'file.diff') {
         const targetPath = cleanInline(parsedOut?.path ?? req.path ?? '(root)', 220);
         const digest = cleanInline(parsedOut?.digest ?? parsedOut?.afterDigest ?? '', 80);
@@ -244,6 +277,9 @@ export const createContextCompactor = (options = {}) => {
       }
       sections.push(lines.join('\n'));
     }
+    if (failedAttempts.length > 0) {
+      sections.push(`Failed attempts / errors (do not repeat unchanged):\n${failedAttempts.map((item) => `- ${item}`).join('\n')}`);
+    }
     if (assistantNotes.length > 0) {
       sections.push(`Earlier progress notes:\n${assistantNotes.map((note) => `- ${note}`).join('\n')}`);
     }
@@ -283,7 +319,7 @@ export const createContextCompactor = (options = {}) => {
     return { round: { assistant: nextAssistant, followUps: nextFollowUps }, changed: true };
   };
 
-  const compact = (messages, { emergency = false, failedRetest = false, maxChars } = {}) => {
+  const compact = (messages, { emergency = false, failedRetest = false, maxChars, maskStale = false, keepRecentRounds: keepOverride } = {}) => {
     if (!Array.isArray(messages)) return { compacted: false, beforeChars: 0, afterChars: 0, savedChars: 0, evictedRounds: 0 };
     if (!config.enabled && !emergency) {
       const chars = estimateMessagesChars(messages);
@@ -291,18 +327,15 @@ export const createContextCompactor = (options = {}) => {
     }
     const beforeChars = estimateMessagesChars(messages);
     const activeMaxChars = Number.isFinite(maxChars) && maxChars >= 4_000 ? Math.trunc(maxChars) : config.maxChars;
-    if (!emergency && !failedRetest && beforeChars <= activeMaxChars) {
-      return { compacted: false, beforeChars, afterChars: beforeChars, savedChars: 0, evictedRounds: 0 };
-    }
-
     const { head, rounds } = segmentMessages(messages);
     if (rounds.length === 0) {
       return { compacted: false, beforeChars, afterChars: beforeChars, savedChars: 0, evictedRounds: 0 };
     }
 
+    const baseKeep = Number.isInteger(keepOverride) && keepOverride >= 1 ? keepOverride : config.keepRecentRounds;
     let keepCount = emergency
       ? Math.min(EMERGENCY_KEEP_RECENT_ROUNDS, Math.max(1, rounds.length - 1))
-      : config.keepRecentRounds;
+      : baseKeep;
     // The just-delivered assertion and patch are in the latest round. Keep that
     // round and its immediate inputs verbatim, even on a large-window model.
     // Summarize the old prefix only if it outweighs even our largest summary.
@@ -315,21 +348,37 @@ export const createContextCompactor = (options = {}) => {
         keepCount = RETEST_KEEP_RECENT_ROUNDS;
       }
     }
-    if (!emergency && !compactForRetest && beforeChars <= activeMaxChars) {
+    const shouldMaskStale = maskStale === true && !emergency && rounds.length > 2;
+    if (!emergency && !compactForRetest && !shouldMaskStale && beforeChars <= activeMaxChars) {
       return { compacted: false, beforeChars, afterChars: beforeChars, savedChars: 0, evictedRounds: 0 };
     }
-    const evictCount = rounds.length > keepCount ? rounds.length - keepCount : 0;
+    const evictCount = (emergency || compactForRetest || beforeChars > activeMaxChars) && rounds.length > keepCount
+      ? rounds.length - keepCount
+      : 0;
 
     for (let i = 0; i < evictCount; i += 1) {
       absorbRound(rounds[i]);
     }
     let keptRounds = rounds.slice(evictCount);
     let trimmedKept = false;
+    let maskedStaleRounds = 0;
 
     if (emergency) {
       keptRounds = keptRounds.map((round) => {
         const shrunk = shrinkRoundToolResults(round, EMERGENCY_TOOL_RESULT_MAX_CHARS);
         if (shrunk.changed) trimmedKept = true;
+        return shrunk.round;
+      });
+    } else if (shouldMaskStale) {
+      // Mask oversized tool outputs in kept rounds older than the latest 2
+      // rounds so weak models keep high signal-to-noise without losing active code.
+      keptRounds = keptRounds.map((round, index) => {
+        if (index >= keptRounds.length - 2) return round;
+        const shrunk = shrinkRoundToolResults(round, STALE_TOOL_RESULT_MASK_CHARS);
+        if (shrunk.changed) {
+          trimmedKept = true;
+          maskedStaleRounds += 1;
+        }
         return shrunk.round;
       });
     } else if (evictCount === 0 && beforeChars > activeMaxChars) {
@@ -360,11 +409,12 @@ export const createContextCompactor = (options = {}) => {
     messages.splice(0, messages.length, ...rebuilt);
     return {
       compacted: true,
-      ...(compactForRetest ? { reason: 'FAILED_RETEST_HISTORY' } : {}),
+      ...(compactForRetest ? { reason: 'FAILED_RETEST_HISTORY' } : maskedStaleRounds > 0 && evictCount === 0 ? { reason: 'STALE_OBSERVATION_MASKING' } : {}),
       beforeChars,
       afterChars,
       savedChars: Math.max(0, beforeChars - afterChars),
       evictedRounds: evictCount,
+      ...(maskedStaleRounds > 0 ? { maskedStaleRounds } : {}),
       totalCompactedRounds: compactedRoundCount,
       keptRounds: keptRounds.length
     };

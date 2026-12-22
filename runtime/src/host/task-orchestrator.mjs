@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { hostToolPolicyDecisionClaim, modelAnswerDecisionClaim, sessionCommandLeaseDecisionClaim, sourceCoverageEvidence, verifiedToolDecisionEvidence } from '../decision/evidence-claim.mjs';
 import { readOnlyCommandDecisionEvidence, toolWorkspaceDecisionEvidence, verificationSourceEvidence, workspaceReadScopeDecisionEvidence, workspaceWriteDecisionEvidence } from '../decision/workspace-context.mjs';
 import { readonlyRegistryObservation } from '../decision/registry-observation.mjs';
-import { fixedBuildTestChecks, fixedBuildTestReport, formatBuildTestReport, prepareBuildTestVerification, requestedBuildTestItems } from '../decision/build-test-verification.mjs';
+import { fixedBuildTestChecks, fixedBuildTestReport, formatBuildTestReport, prepareBuildTestVerification, prioritizeBuildArtifacts, requestedBuildTestItems } from '../decision/build-test-verification.mjs';
 import { hashBuildArtifact } from '../decision/pptx-metadata.mjs';
 import { receiptReportClarification } from '../decision/receipt-report-clarification.mjs';
 import { requestedProcessDecisionClaim } from '../decision/process-intent.mjs';
@@ -21,10 +21,10 @@ import { READONLY_FAST_PATH_REASON, isBinaryInspection, isRelativeWorkspacePath,
 import { assembleToolActionReasonCodes } from '../decision/reason-codes.mjs';
 import { resolveReleaseChannel } from '../release-channel.mjs';
 import { createInterface } from 'node:readline';
-import { basename, join, resolve, isAbsolute, relative } from 'node:path';
+import { basename, dirname, join, resolve, isAbsolute, relative } from 'node:path';
 import { planFailureFacts } from '../plan-failure-facts.mjs';
-import { defaultModelConfigPath, isDecisionPlaneConfigured, loadModelConfig, resolveDecisionConfig, resolveModelConfig } from '../model-config.mjs';
-import { isCouncilManagementPrompt, isSkillManagementPrompt, resolveRoleWorkflows } from '../role-workflows.mjs';
+import { defaultModelConfigPath, isDecisionPlaneConfigured, loadModelConfig, resolveDecisionConfig, resolveModelConfig, resolveModelReasoningEffort } from '../model-config.mjs';
+import { isCouncilManagementPrompt, isReadonlyTaskDiagnosticsPrompt, isSkillManagementPrompt, isTaskDiagnosticsPrompt, resolveRoleWorkflows } from '../role-workflows.mjs';
 import { logger } from '../logger.mjs';
 import { createTrajectoryStore, sha256Digest } from '../trajectory-store.mjs';
 import { createGitAuditStore } from '../git-audit-store.mjs';
@@ -36,7 +36,7 @@ import { createConcurrentGitLedger, concurrentGitLedgerPathForAuditStore } from 
 import { createExecutionStateStore } from '../execution-state-store.mjs';
 import { createThreadStore, checkpointResumeMode, recoverableThreadGoal } from '../thread-store.mjs';
 import { reconcileInterruptedThreads } from '../thread-reconciliation.mjs';
-import { saveRunGoal, readRunGoal, saveRunImages, saveRunResponse, readRunResponse, saveRunThinking, saveVerificationContext, readVerificationContext } from '../run-response-store.mjs';
+import { saveRunGoal, readRunGoal, saveRunImages, saveRunResponse, readRunResponse, saveRunThinking, readRunThinking, saveRunPrefixState, readRunPrefixState, saveRunContinuationState, readRunContinuationState, saveVerificationContext, readVerificationContext } from '../run-response-store.mjs';
 import { createRuleVerifier } from '../rule-verifier.mjs';
 import { createTaskRunCoordinator } from '../task-run-coordinator.mjs';
 import { createTaskCancelRegistry, taskCancelStorePath } from '../task-cancel-registry.mjs';
@@ -65,12 +65,20 @@ import { createProfileRegistry } from '../profile-registry.mjs';
 import { createModelRegistry } from '../model-registry.mjs';
 import { createModelEgressLedger } from '../model-egress-ledger.mjs';
 import { rememberTaskFact, renderTaskContext } from '../task-context.mjs';
+import {
+  buildInterruptedHandoffSummary,
+  fallbackHandoffFromTrajectory,
+  isContinuationControlPrompt,
+  isStrictResumeControlPrompt,
+  renderInterruptedContinuationPrompt,
+  sanitizeMessagesForContinuation
+} from '../interrupted-continuation.mjs';
 import { DEFAULT_IMAGE_ONLY_PROMPT, loadImageFileAttachment, loadImageInputsFile, normalizeImageInputs } from '../image-inputs.mjs';
 import { installationEvidenceGap, directResponseSatisfied } from '../task-outcome-evidence.mjs';
 import { adviseReportClaimChecks, formatAdvisoryNotes, isAdvisoryCheck, runFailureReport, settleBehaviorDecision, settleStepVerification } from '../verdict-policy.mjs';
-import { checkpointDeliverables, isFreshCreationPrompt, prepareDeliverableVerification, requestedDeliverables } from '../deliverable-verifier.mjs';
+import { checkpointDeliverables, classifyTaskDeliverableIntent, prepareDeliverableVerification } from '../deliverable-verifier.mjs';
 import { resolveBuildTestRequirements } from '../task-requirements.mjs';
-import { open, readFile, stat } from 'node:fs/promises';
+import { open, readFile, realpath, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { canonicalWorkspacePath } from '../platform/workspace-path.mjs';
 import { sameThreadWorkspace, threadHomeForWorkspace } from '../thread-workspace.mjs';
@@ -100,7 +108,10 @@ export async function runTask() {
   const inputImages = (fileImages.length || cliImages.length)
     ? normalizeImageInputs([...fileImages, ...cliImages])
     : [];
-  const resumeRequested = hasFlag('--resume');
+  const explicitForceResume = hasFlag('--force-resume');
+  const resumeRequested = hasFlag('--resume') || explicitForceResume;
+  const forceResumeRequested = resumeRequested && (explicitForceResume || parseBoolean(process.env.DDA_FORCE_RESUME, false));
+  const strictRecoveryRequested = hasFlag('--strict-recovery') || parseBoolean(process.env.DDA_STRICT_RECOVERY, false);
   const verificationOnlyRequested = hasFlag('--verification-only');
   if (verificationOnlyRequested && !resumeRequested) throw new Error('VERIFICATION_ONLY_REQUIRES_RESUME');
   const promptFileArg = arg('--prompt-file', '');
@@ -153,7 +164,7 @@ export async function runTask() {
     : 0;
   const requestedMaxToolRounds = Number(arg('--max-tool-rounds', '0'));
   const maxToolRounds = Number.isInteger(requestedMaxToolRounds) && requestedMaxToolRounds > 0
-    ? Math.min(64, requestedMaxToolRounds) : undefined;
+    ? requestedMaxToolRounds : undefined;
   const requestedMaxTokens = Number(arg('--max-tokens', '0'));
   const maxTokens = Number.isInteger(requestedMaxTokens) && requestedMaxTokens >= 256
     ? Math.min(1_000_000, requestedMaxTokens) : undefined;
@@ -221,10 +232,11 @@ export async function runTask() {
     logger.info(`run phase | runId=${runId} | phase=${phase}${Object.keys(details).length ? ` | details=${JSON.stringify(details)}` : ''}`);
     emitEvent('runtime.phase', { phase, ...details });
   };
-  logger.info(`run started | runId=${runId} | sessionId=${sessionId ?? ''} | mode=${mode} | resume=${resumeRequested} | workspace=${workspaceRoot}`);
+  logger.info(`run started | runId=${runId} | sessionId=${sessionId ?? ''} | mode=${mode} | resume=${resumeRequested} | forceResume=${forceResumeRequested} | workspace=${workspaceRoot}`);
   emitEvent('run.started', {
     executionMode: mode,
     resumed: resumeRequested,
+    ...(forceResumeRequested ? { forceResume: true } : {}),
     ...(sessionId ? { sessionId } : {})
   });
   setRuntimePhase('INITIALIZING');
@@ -575,33 +587,63 @@ export async function runTask() {
   if (thread?.cwd && requestedWorkspace && !sameThreadWorkspace(thread.cwd, requestedWorkspace)) {
     throw new Error('THREAD_WORKSPACE_MISMATCH');
   }
+  const recoveryDegradations = [];
   const resumeSourceRunId = resumeRequested ? thread?.checkpoint?.runId : undefined;
   const resumeSourceCheckpointDigest = resumeRequested ? thread?.checkpoint?.checkpointDigest : undefined;
-  if (resumeRequested && (!thread || !thread.checkpoint)) {
+  if (resumeRequested && (!thread || (!thread.checkpoint && !forceResumeRequested))) {
     throw new Error('THREAD_RESUME_CHECKPOINT_UNAVAILABLE');
   }
   // Preparation markers are not executable plans. Validate before saving a
   // new checkpoint, scanning the workspace, or allocating model contexts.
-  const resumeMode = resumeRequested ? checkpointResumeMode(thread.checkpoint) : 'NONE';
-  const resumeCheckpointPlan = resumeMode === 'PLAN' && thread.checkpoint.plan && typeof thread.checkpoint.plan === 'object'
+  const resumeMode = resumeRequested && thread?.checkpoint ? checkpointResumeMode(thread.checkpoint) : 'NONE';
+  const resumeCheckpointPlan = resumeMode === 'PLAN' && thread.checkpoint?.plan && typeof thread.checkpoint.plan === 'object'
     ? thread.checkpoint.plan
     : undefined;
   const resumeCheckpointStep = Array.isArray(resumeCheckpointPlan?.steps)
     ? (resumeCheckpointPlan.steps.find((candidate) => candidate?.status === 'RUNNING' || candidate?.verificationPending === true) ?? resumeCheckpointPlan.steps[0])
     : undefined;
   if (resumeRequested && (resumeMode === 'INVALID' || resumeMode === 'NONE')) {
-    throw new Error(typeof thread.checkpoint.plan !== 'object'
-      ? 'THREAD_RESUME_CHECKPOINT_UNAVAILABLE'
-      : 'THREAD_RESUME_PLAN_INVALID');
+    if (forceResumeRequested) {
+      recoveryDegradations.push({
+        code: !thread.checkpoint || typeof thread.checkpoint.plan !== 'object'
+          ? 'THREAD_RESUME_CHECKPOINT_UNAVAILABLE'
+          : 'THREAD_RESUME_PLAN_INVALID',
+        forced: true,
+        degraded: true,
+        phase: 'CHECKPOINT_LOAD'
+      });
+    } else {
+      throw new Error(typeof thread.checkpoint.plan !== 'object'
+        ? 'THREAD_RESUME_CHECKPOINT_UNAVAILABLE'
+        : 'THREAD_RESUME_PLAN_INVALID');
+    }
   }
   const attachmentStorePath = harnessEventStorePath ?? trajectoryPath ?? threadPath;
-  const goalAnchor = resumeSourceRunId && thread.checkpoint.goalDigest;
-  const runGoal = goalAnchor ? await readRunGoal(attachmentStorePath, resumeSourceRunId, goalAnchor) : undefined;
+  const rawUserPrompt = prompt;
+  const userPromptIsStrictControl = isStrictResumeControlPrompt(rawUserPrompt);
+  const userPromptIsControl = isContinuationControlPrompt(rawUserPrompt);
+  const userPromptHasContinuationCue = userPromptIsControl
+    || /^(?:继续|接着|重试|重新|换个模型|换模型|continue|retry|resume)\b/iu.test(rawUserPrompt.trim());
+  const nonResumeInterruptedRunId = (!resumeRequested && thread?.checkpoint?.runId
+    && ['FAILED', 'PAUSED', 'RUNNING'].includes(thread.checkpoint?.state ?? thread.state))
+    ? thread.checkpoint.runId
+    : undefined;
+  const goalAnchorRunId = resumeSourceRunId ?? nonResumeInterruptedRunId;
+  const goalAnchor = goalAnchorRunId && thread?.checkpoint?.goalDigest;
+  const runGoal = goalAnchor ? await readRunGoal(attachmentStorePath, goalAnchorRunId, goalAnchor) : undefined;
   const legacyGoal = recoverableThreadGoal(thread);
   const savedGoal = runGoal ?? (goalAnchor && sha256Digest(legacyGoal) !== goalAnchor ? undefined : legacyGoal);
-  if (resumeRequested && /^(?:继续|重试|continue|retry)$/iu.test(prompt)) {
+  const preloadedInterruptedState = (resumeSourceRunId ?? nonResumeInterruptedRunId)
+    ? await readRunContinuationState(attachmentStorePath, resumeSourceRunId ?? nonResumeInterruptedRunId)
+    : undefined;
+  if (resumeRequested && userPromptIsStrictControl) {
     if (!savedGoal) throw new Error('THREAD_RESUME_GOAL_REQUIRED');
     prompt = savedGoal;
+  } else if (resumeRequested && userPromptIsControl && (savedGoal || preloadedInterruptedState?.originalGoal)) {
+    prompt = savedGoal || preloadedInterruptedState.originalGoal;
+  } else if (!resumeRequested && nonResumeInterruptedRunId && userPromptIsControl) {
+    const recoveredGoal = preloadedInterruptedState?.originalGoal || savedGoal;
+    if (recoveredGoal) prompt = recoveredGoal;
   }
   if (thread && harnessEventStorePath?.endsWith('.db')) {
     setRuntimePhase('THREAD_ARCHIVE_RESTORE');
@@ -609,8 +651,9 @@ export async function runTask() {
     const restored = await restoreThreadEvents({ harnessPath: harnessEventStorePath, threadId: thread.id, onlyIfArchived: true });
     if (restored.restoredRunCount > 0) await trajectory.harnessEventStore.reload();
   }
+  const earlyReadonlyDiagnostics = isReadonlyTaskDiagnosticsPrompt(prompt);
   const startGitAudit = () => runInitialGitAudit({ setRuntimePhase, resumeRequested, thread, resumeSourceRunId });
-  if (!deferredWorkspace) await startGitAudit();
+  if (!deferredWorkspace && !earlyReadonlyDiagnostics) await startGitAudit();
   if (!thread) {
     thread = await threads.create({ cwd: deferredWorkspace ? requestedWorkspace : threadHomeForWorkspace(workspaceRoot), title: prompt || 'dda task' });
     emitEvent('thread.created', { threadId: thread.id, title: thread.title });
@@ -642,6 +685,7 @@ export async function runTask() {
     ...(thread.turns ?? []).map(turn => turn.runId), ...(thread.runIds ?? [])
   ].filter(id => id && id !== runId))].slice(-6) : [];
   if (resumeSourceRunId && !priorRunIds.includes(resumeSourceRunId)) priorRunIds.push(resumeSourceRunId);
+  if (nonResumeInterruptedRunId && !priorRunIds.includes(nonResumeInterruptedRunId)) priorRunIds.push(nonResumeInterruptedRunId);
   const coordinatorPath = arg('--run-store', process.env.DDA_RUN_STORE ?? (trajectoryPath ? `${trajectoryPath}.runs/${runId}.json` : undefined));
   const coordinatorEventStore = trajectory.harnessEventStore;
   const coordinator = createTaskRunCoordinator({
@@ -696,7 +740,7 @@ export async function runTask() {
     chars: 0
   };
   let contextRecallError;
-  const [reconciliation, priorRunEntries, goalDigest] = await Promise.all([
+  let [reconciliation, priorRunEntries, goalDigest] = await Promise.all([
     timedLoad('executionState', () => executionState.load().then(() => executionState.reconcile())),
     timedLoad('priorTrajectories', () => Promise.all(priorRunIds.map(async id => [id, await trajectory.list(id)]))),
     timedLoad('runGoal', () => saveRunGoal(attachmentStorePath, runId, prompt)),
@@ -741,13 +785,39 @@ export async function runTask() {
   let ancestor = resumeSourceRunId;
   const lineage = new Set();
   while (ancestor) {
-    if (lineage.has(ancestor) || lineage.size >= RECOVERY_LINEAGE_RUN_LIMIT) throw new Error('RECOVERY_LINEAGE_INVALID');
+    if (lineage.has(ancestor) || lineage.size >= RECOVERY_LINEAGE_RUN_LIMIT) {
+      if (forceResumeRequested) {
+        recoveryDegradations.push({
+          code: 'RECOVERY_LINEAGE_INVALID',
+          reason: lineage.has(ancestor) ? 'LINEAGE_CYCLE' : 'LINEAGE_DEPTH_LIMIT',
+          runId: ancestor,
+          forced: true,
+          degraded: true,
+          phase: 'LINEAGE_LOAD'
+        });
+        break;
+      }
+      throw new Error('RECOVERY_LINEAGE_INVALID');
+    }
     lineage.add(ancestor);
     const created = byRun.get(ancestor)?.find(event => event.kind === 'TaskRunCreated')?.payload;
     ancestor = (created?.payload ?? created)?.sourceRunId;
     if (ancestor && !byRun.has(ancestor)) {
       if (!threads.hasCheckpointRun(ancestor) && !thread.runIds?.includes(ancestor)
-        && !thread.turns.some(turn => turn.runId === ancestor)) throw new Error('RECOVERY_LINEAGE_INVALID');
+        && !thread.turns.some(turn => turn.runId === ancestor)) {
+        if (forceResumeRequested) {
+          recoveryDegradations.push({
+            code: 'RECOVERY_LINEAGE_INVALID',
+            reason: 'LINEAGE_ANCESTOR_MISSING',
+            runId: ancestor,
+            forced: true,
+            degraded: true,
+            phase: 'LINEAGE_LOAD'
+          });
+          break;
+        }
+        throw new Error('RECOVERY_LINEAGE_INVALID');
+      }
       byRun.set(ancestor, await trajectory.list(ancestor));
     }
   }
@@ -784,12 +854,15 @@ export async function runTask() {
             const ts = Number(event.emittedAtMs) || 0;
             return ts > 0 ? Math.min(earliest, ts) : earliest;
           }, Number.POSITIVE_INFINITY);
-          const [promptText, responseText] = await Promise.all([
+          const [promptText, responseText, thinkingText] = await Promise.all([
             typeof createdPayload.promptDigest === 'string'
               ? readRunGoal(attachmentStorePath, priorId, createdPayload.promptDigest)
               : Promise.resolve(undefined),
             typeof terminalPayload.outputDigest === 'string'
               ? readRunResponse(attachmentStorePath, priorId, terminalPayload.outputDigest)
+              : Promise.resolve(undefined),
+            typeof terminalPayload.reasoningDigest === 'string'
+              ? readRunThinking(attachmentStorePath, priorId, terminalPayload.reasoningDigest)
               : Promise.resolve(undefined)
           ]);
           const toolObs = extractPriorRunToolObservations(ordered);
@@ -800,6 +873,8 @@ export async function runTask() {
             emittedAtMs: Number.isFinite(emittedAtMs) ? emittedAtMs : 0,
             ...(promptText ? { promptText } : {}),
             ...(responseText ? { responseText } : {}),
+            ...(thinkingText ? { thinkingText } : {}),
+            ...(typeof terminalPayload.code === 'string' ? { failureCode: terminalPayload.code } : {}),
             tools: toolObs.tools,
             directories: toolObs.directories,
             paths: toolObs.paths
@@ -809,11 +884,97 @@ export async function runTask() {
         .filter(Boolean)
         .sort((left, right) => left.emittedAtMs - right.emittedAtMs)
     : [];
+  const latestNonSupersededPrior = [...priorConversationTurns]
+    .reverse()
+    .find((turn) => !turn.superseded);
+  const activeInterruptedRunId = resumeSourceRunId
+    ?? nonResumeInterruptedRunId
+    ?? (requestedThreadId && userPromptHasContinuationCue && latestNonSupersededPrior
+      && (latestNonSupersededPrior.state === 'FAILED' || latestNonSupersededPrior.state === 'INCOMPLETE')
+      ? latestNonSupersededPrior.runId
+      : undefined);
+  let activeInterruptedContinuation;
+  if (activeInterruptedRunId) {
+    const savedState = activeInterruptedRunId === (resumeSourceRunId ?? nonResumeInterruptedRunId)
+      ? preloadedInterruptedState
+      : await readRunContinuationState(attachmentStorePath, activeInterruptedRunId);
+    const interruptedTurn = priorConversationTurns.find((turn) => turn.runId === activeInterruptedRunId);
+    const interruptedEvents = byRun.get(activeInterruptedRunId) ?? [];
+    const fallbackHandoff = !savedState?.handoffSummary
+      ? fallbackHandoffFromTrajectory({
+          events: interruptedEvents,
+          promptText: interruptedTurn?.promptText || savedGoal || '',
+          responseText: interruptedTurn?.responseText || '',
+          thinkingText: interruptedTurn?.thinkingText || '',
+          failureCode: interruptedTurn?.failureCode || '',
+          checkpoint: thread?.checkpoint?.runId === activeInterruptedRunId ? thread.checkpoint : undefined
+        })
+      : undefined;
+    const handoffSummary = savedState?.handoffSummary ?? fallbackHandoff;
+    const originalGoal = savedState?.originalGoal
+      || savedGoal
+      || interruptedTurn?.promptText
+      || handoffSummary?.originalGoal
+      || '';
+    if (handoffSummary || savedState) {
+      activeInterruptedContinuation = {
+        runId: activeInterruptedRunId,
+        savedState,
+        handoffSummary,
+        originalGoal
+      };
+    }
+  }
+  const activeContinuationMode = Boolean(activeInterruptedContinuation?.handoffSummary)
+    && (resumeRequested || userPromptHasContinuationCue);
+  if (!resumeRequested && activeContinuationMode && userPromptIsControl
+    && activeInterruptedContinuation?.originalGoal && isContinuationControlPrompt(prompt)) {
+    prompt = activeInterruptedContinuation.originalGoal;
+    goalDigest = await saveRunGoal(attachmentStorePath, runId, prompt);
+  }
+  const effectiveOriginalGoal = (activeContinuationMode && activeInterruptedContinuation?.originalGoal)
+    ? activeInterruptedContinuation.originalGoal
+    : prompt;
+  const userContinuationGuidance = (activeContinuationMode && !userPromptIsControl)
+    ? rawUserPrompt
+    : '';
   const conversationContext = assembleThreadConversationContext({
     turns: priorConversationTurns,
     maxTurns: 6,
     maxChars: 10000
   });
+  const effectiveRecentDirectories = (() => {
+    const dirs = activeContinuationMode && Array.isArray(activeInterruptedContinuation?.handoffSummary?.directories)
+      ? [...activeInterruptedContinuation.handoffSummary.directories, ...conversationContext.recentDirectories]
+      : [...conversationContext.recentDirectories];
+    const seen = new Set();
+    const out = [];
+    for (const dir of dirs) {
+      const clean = String(dir ?? '').trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+      if (out.length >= 12) break;
+    }
+    return out;
+  })();
+  const effectiveRecentCompactSummary = (() => {
+    if (!activeContinuationMode || !activeInterruptedContinuation?.handoffSummary) {
+      return conversationContext.recentCompactSummary;
+    }
+    const h = activeInterruptedContinuation.handoffSummary;
+    const parts = [];
+    if (h.originalGoal) parts.push(`interrupted_goal=${h.originalGoal.replace(/[\r\n]+/gu, ' ').slice(0, 180)}`);
+    if (h.failure?.code) parts.push(`interrupted_by=${h.failure.code}`);
+    const touched = [
+      ...(h.writes ?? []).slice(-3).map((w) => `${w.tool}(${w.path})`),
+      ...(h.inspections ?? []).slice(-3).map((i) => `${i.tool}(${i.path})`)
+    ].slice(0, 4);
+    if (touched.length) parts.push(`prior_tools=${touched.join(',')}`);
+    return [conversationContext.recentCompactSummary, parts.join(' | ')].filter(Boolean).join(' ; ').slice(0, 600);
+  })();
   const threadContext = [
     conversationContext.text,
     savedGoal ? `Saved task goal from this thread: ${savedGoal}` : '',
@@ -838,7 +999,17 @@ export async function runTask() {
   const memoryContext = assembleMemoryContext({
     memories: recalled.filter(item => !pitfalls.includes(item))
   });
-  let historyContext = [pitfallContext, checkpointContext.text, threadContext, continuation.text, memoryContext.text].filter(Boolean).join('\n\n').slice(0, MAX_HISTORY_CONTEXT_CHARS);
+  const passiveInterruptedHandoffText = (!activeContinuationMode
+    && activeInterruptedContinuation?.handoffSummary
+    && thread?.checkpoint?.runId === activeInterruptedRunId)
+    ? renderInterruptedContinuationPrompt({
+        handoff: activeInterruptedContinuation.handoffSummary,
+        isControlPrompt: false,
+        hasDirectTranscript: false,
+        maxChars: 3000
+      })
+    : '';
+  let historyContext = [passiveInterruptedHandoffText, pitfallContext, checkpointContext.text, threadContext, continuation.text, memoryContext.text].filter(Boolean).join('\n\n').slice(0, MAX_HISTORY_CONTEXT_CHARS);
   let currentPlanCheckpoint = resumeCheckpointPlan ?? (resumeRequested ? thread.checkpoint?.plan : undefined);
   let interruptedResumeDetected = false;
   const saveThreadCheckpoint = async (phase, details = {}) => {
@@ -925,7 +1096,13 @@ export async function runTask() {
   // Keep the provider's reasoning stream separate from the visible answer so
   // it can be restored as an expandable history row after a restart.
   let streamedReasoningText = "";
-  let taskContextFacts = [];
+  let taskContextFacts = (activeContinuationMode && Array.isArray(activeInterruptedContinuation?.savedState?.taskContextFacts))
+    ? activeInterruptedContinuation.savedState.taskContextFacts.filter((item) => item?.key).slice(-24)
+    : [];
+  let latestPartialExecutionState;
+  let latestExecutionProfileId = EXECUTION_PROFILE_FULL;
+  let latestFilesystemAccess = 'WORKSPACE';
+  let latestSnapshotState = { deferred: Boolean(deferredWorkspace), snapshotDigest: '' };
   // Semantic verification is a Jev decision over normalized evidence.
   let semanticVerifierTurn;
   let finalVerification;
@@ -970,8 +1147,11 @@ export async function runTask() {
   try {
   if (resumeRequested) {
     await coordinator.transitionAndFlush('RECOVERING', {
-      reason: 'EXPLICIT_RESUME',
-      metadata: { sourceRunId: resumeSourceRunId }
+      reason: forceResumeRequested ? 'EXPLICIT_FORCE_RESUME' : 'EXPLICIT_RESUME',
+      metadata: {
+        sourceRunId: resumeSourceRunId,
+        ...(forceResumeRequested ? { forceResume: true } : {})
+      }
     });
   }
   await coordinator.transitionAndFlush('PRECHECKING');
@@ -1037,18 +1217,27 @@ export async function runTask() {
   }
   // Pre-plan uses keep the prompt-regex guess: they run before any planner
   // output exists and only select the more thorough path.
-  const requestedBuildTest = requestedBuildTestItems(prompt, extractAcceptanceCommands({ prompt, envValue: '' }));
+  const readonlyTaskDiagnostics = isReadonlyTaskDiagnosticsPrompt(prompt);
+  const requirementPrompt = readonlyTaskDiagnostics ? '' : prompt;
+  const requestedBuildTest = requestedBuildTestItems(requirementPrompt, extractAcceptanceCommands({ prompt: requirementPrompt, envValue: '' }));
   const requiresBuildTestExecution = requestedBuildTest.build || requestedBuildTest.test;
-  const requestedDeliverableSpecs = requestedDeliverables(prompt);
-  const requiresDeliverableCreation = requestedDeliverableSpecs.length > 0 || isFreshCreationPrompt(prompt);
+  const deliverableIntent = readonlyTaskDiagnostics
+    ? { intent: 'analysis', skipDeliverableCheck: true, specs: [], checkStaleReuse: false, reasonCode: 'TASK_DIAGNOSTICS_READONLY' }
+    : classifyTaskDeliverableIntent(prompt);
+  const requestedDeliverableSpecs = deliverableIntent.specs;
+  const requiresDeliverableCreation = !deliverableIntent.skipDeliverableCheck
+    && (requestedDeliverableSpecs.length > 0 || deliverableIntent.checkStaleReuse);
   const verifiedBuildTestRequirements = (commands = []) => resolveBuildTestRequirements(undefined,
-    requestedBuildTestItems(prompt, commands), requestedBuildTestItems('', commands));
+    requestedBuildTestItems(requirementPrompt, commands), requestedBuildTestItems('', commands));
   const requiresVerifiedBuildTest = () => {
-    const r = verifiedBuildTestRequirements(extractAcceptanceCommands({ prompt, envValue: '' }));
+    const r = verifiedBuildTestRequirements(extractAcceptanceCommands({ prompt: requirementPrompt, envValue: '' }));
     return r.build || r.test;
   };
-  const executableBuildRequest = requestedBuildTest.build && requestedBuildTest.artifact && !requestedBuildTest.installer
-    && /^(?:(?:请|帮我|重新|再)?\s*(?:编译|构建|打包|生成)\s*(?:这个项目的|项目的)?\s*(?:exe|可执行文件)|(?:please\s+)?(?:build|compile)\s+(?:the\s+)?exe)[。.!！\s]*$/iu.test(prompt);
+  const fastExecutableBuildRequest = requestedBuildTest.build && requestedBuildTest.artifact && !requestedBuildTest.installer
+    && /^(?:(?:请|帮我|重新|再)?\s*(?:快速|本地快速|debug|调试|开发)\s*(?:编译|构建|打包|生成)\s*(?:这个项目的|项目的)?\s*(?:exe|可执行文件)|(?:请|帮我|重新|再)?\s*(?:编译|构建|打包|生成)\s*(?:这个项目的|项目的)?\s*(?:快速|debug|调试)\s*(?:exe|可执行文件)|(?:please\s+)?(?:fast|debug)\s+(?:build|compile)\s+(?:the\s+)?exe)[。.!！\s]*$/iu.test(prompt);
+  const executableBuildRequest = fastExecutableBuildRequest
+    || (requestedBuildTest.build && requestedBuildTest.artifact && !requestedBuildTest.installer
+      && /^(?:(?:请|帮我|重新|再)?\s*(?:编译|构建|打包|生成)\s*(?:这个项目的|项目的)?\s*(?:exe|可执行文件)|(?:please\s+)?(?:build|compile)\s+(?:the\s+)?exe)[。.!！\s]*$/iu.test(prompt));
   const installerBuildRequest = requestedBuildTest.build && requestedBuildTest.installer
     && /^(?:(?:请|帮我|重新|再)?\s*(?:生成|打包|构建|编译|制作)\s*(?:这个项目的|项目的|一下)?\s*(?:windows|win(?:32|64)?|x64|nsis|msi|桌面|本地)?\s*(?:安装包|安装程序)|(?:please\s+)?(?:build|package|generate|create)\s+(?:the\s+|a\s+)?(?:windows\s+|nsis\s+|msi\s+)?installer)[。.!！\s]*$/iu.test(prompt);
   const directBuildRequest = executableBuildRequest || installerBuildRequest;
@@ -1062,10 +1251,16 @@ export async function runTask() {
           ? 'test'
           : requiresDeliverableCreation
             ? 'deliverable'
-            : 'unknown';
+            : deliverableIntent.intent === 'analysis'
+              ? 'inspect'
+              : 'unknown';
   const taskClass = ruleTaskClass;
   currentTaskClass = taskClass;
-  let executionProfileId = EXECUTION_PROFILE_FULL;
+  let executionProfileId = (activeContinuationMode
+    && EXECUTION_PROFILES.includes(activeInterruptedContinuation?.savedState?.executionProfileId))
+    ? activeInterruptedContinuation.savedState.executionProfileId
+    : EXECUTION_PROFILE_FULL;
+  latestExecutionProfileId = executionProfileId;
   setDecisionSnapshot('feature', { promptDigest: sha256Digest(prompt), mode, taskClass });
   const precheck = createTaskSafetyPrecheck().evaluate({ prompt, taskClass, mode, workspaceRoot: requestedWorkspace, workspaceDeferred: deferredWorkspace });
   setDecisionSnapshot('constraint', {
@@ -1079,7 +1274,10 @@ export async function runTask() {
     constraints: precheck.constraints
   });
   if (precheck.status !== 'ALLOWED') throw new Error(`TASK_PRECHECK_BLOCKED:${precheck.reason}`);
-  if (requiresBuildTestExecution) {
+  if (readonlyTaskDiagnostics) {
+    executionProfileId = EXECUTION_PROFILE_READONLY;
+    emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'TASK_DIAGNOSTICS_READONLY' });
+  } else if (requiresBuildTestExecution) {
     emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'BUILD_TEST_EXECUTION_REQUIRED' });
   } else if (requiresDeliverableCreation) {
     emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'DELIVERABLE_CREATION_REQUIRED' });
@@ -1087,16 +1285,22 @@ export async function runTask() {
     emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'SKILL_MANAGEMENT_REQUIRED' });
   } else if (isCouncilManagementPrompt(prompt)) {
     emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'COUNCIL_MANAGEMENT_REQUIRED' });
+  } else if (isTaskDiagnosticsPrompt(prompt)) {
+    executionProfileId = EXECUTION_PROFILE_READONLY;
+    emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'TASK_DIAGNOSTICS_READONLY' });
+  } else if (activeContinuationMode && EXECUTION_PROFILES.includes(activeInterruptedContinuation?.savedState?.executionProfileId)) {
+    executionProfileId = activeInterruptedContinuation.savedState.executionProfileId;
+    emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'INTERRUPTED_CONTINUATION_PRESERVED' });
   } else if (decisionEngine?.enabled && decisionConfig?.executionProfileEnabled !== false) {
     const profileChoice = choiceRequest({
       kind: 'SELECT_EXECUTION_PROFILE',
       summary: 'Choose the executor tool profile based on whether the goal targets an external subject, the open workspace, both (mixed-source), or file/command execution. Do not invent a profile.',
-      prompt,
+      prompt: effectiveOriginalGoal,
       taskClass,
       preferredId: executionProfileId,
       ids: EXECUTION_PROFILES,
       criteria: executionProfileCriteria,
-      recentThreadContext: conversationContext.recentCompactSummary,
+      recentThreadContext: effectiveRecentCompactSummary,
       workspaceName: requestedWorkspace ? basename(requestedWorkspace) : '',
       imageCount: inputImages.length
     });
@@ -1104,10 +1308,12 @@ export async function runTask() {
     executionProfileId = acceptedChoice(profilePick, profileChoice.ordered) ?? profileChoice.preferredId;
     emitEvent('execution_profile.selected', { executionProfileId, source: executionProfileId === acceptedChoice(profilePick, profileChoice.ordered) ? 'jev' : 'rule' });
   }
+  latestExecutionProfileId = executionProfileId;
   setRuntimePhase('MODEL_RESOLUTION');
+  const cliModelOverrides = modelOverridesFromArgs();
   const baseModelConfig = resolveModelConfig({
     fileConfig,
-    overrides: modelOverridesFromArgs()
+    overrides: cliModelOverrides
   });
   const requestedExecutorModel = arg('--executor-model');
   const requestedExecutorRecord = requestedExecutorModel
@@ -1116,6 +1322,16 @@ export async function runTask() {
   if (requestedExecutorModel && !requestedExecutorRecord && requestedExecutorModel !== baseModelConfig.model) {
     throw new Error('MODEL_RESOLUTION_BLOCKED:UNKNOWN_EXECUTOR_MODEL');
   }
+  const resolvedExecutorModelName = requestedExecutorRecord?.model ?? baseModelConfig.model;
+  const executorPerModelEffort = resolveModelReasoningEffort({
+    modelId: resolvedExecutorModelName,
+    efforts: baseModelConfig.modelReasoningEfforts
+  });
+  const effectiveReasoningEffort = cliModelOverrides.reasoningEffort !== undefined
+    ? baseModelConfig.reasoningEffort
+    : (requestedExecutorRecord?.reasoningEffort
+      ?? (executorPerModelEffort.source === 'configured' ? executorPerModelEffort.effort : undefined)
+      ?? baseModelConfig.reasoningEffort);
   modelConfig = requestedExecutorRecord
     ? {
         ...baseModelConfig,
@@ -1124,7 +1340,8 @@ export async function runTask() {
         model: requestedExecutorRecord.model ?? baseModelConfig.model,
         ...(requestedExecutorRecord.baseURL ? { baseURL: requestedExecutorRecord.baseURL } : {}),
         ...(requestedExecutorRecord.endpoint ? { endpoint: requestedExecutorRecord.endpoint } : {}),
-        ...(requestedExecutorRecord.apiKeyEnv ? { apiKeyEnv: requestedExecutorRecord.apiKeyEnv } : {})
+        ...(requestedExecutorRecord.apiKeyEnv ? { apiKeyEnv: requestedExecutorRecord.apiKeyEnv } : {}),
+        ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {})
       }
     : baseModelConfig;
   if (decisionEngine.enabled && decisionConfig.contextPackEnabled === true) {
@@ -1185,7 +1402,9 @@ export async function runTask() {
   emitEvent('model.route_resolved', {
     provider: modelConfig.provider,
     protocol: modelConfig.protocol,
-    model: modelConfig.model
+    model: modelConfig.model,
+    ...(modelConfig.visionModel ? { visionModel: modelConfig.visionModel } : {}),
+    ...(modelConfig.reasoningEffort ? { reasoningEffort: modelConfig.reasoningEffort } : {})
   });
   await coordinator.recordEventAndFlush('ModelRouteResolved', {
     provider: modelConfig.provider,
@@ -1225,7 +1444,7 @@ export async function runTask() {
   const councilsDir = arg('--councils-dir', process.env.DDA_COUNCILS_DIR ?? defaultCouncilsDir());
   const runtimeStorePaths = [
     trajectoryPath,
-    ...(attachmentStorePath ? ['goals', 'responses', 'images', 'thinking'].map(kind => attachmentStorePath + '.' + kind) : []),
+    ...(attachmentStorePath ? ['goals', 'responses', 'images', 'thinking', 'turn-prefixes', 'continuations'].map(kind => attachmentStorePath + '.' + kind) : []),
     cancelRegistryPath,
     ...(trajectoryPath ? [`${trajectoryPath}.runs`] : []),
     threadPath,
@@ -1273,7 +1492,7 @@ export async function runTask() {
     requiresDeliverableCreation,
     executableBuildRequest: directBuildRequest,
     taskClass,
-    recentThreadContext: conversationContext.recentCompactSummary,
+    recentThreadContext: effectiveRecentCompactSummary,
     imageCount: inputImages.length,
     decisionEngine,
     decisionConfig,
@@ -1304,6 +1523,14 @@ export async function runTask() {
     pluginRoot,
     skillsDir,
     councilsDir,
+    diagnosticStores: {
+      harnessPath: harnessEventStorePath,
+      threadPath,
+      trajectoryPath,
+      executionStatePath,
+      decisionTracePath,
+      explicitThreadStore: arg('--thread-store') !== undefined || Boolean(process.env.DDA_THREAD_STORE?.trim())
+    },
     logger
   });
   root = wired.root;
@@ -1353,6 +1580,7 @@ export async function runTask() {
     ],
     bindings: modelConfig.roleBindings ?? {},
     prompt,
+    recentThreadContext: effectiveRecentCompactSummary,
     toolNames: new Set(toolRegistry.list().map((tool) => tool.name)),
     workspaceEntries: snapshot?.entries ?? []
   });
@@ -1369,9 +1597,10 @@ export async function runTask() {
     emitEvent('role.workflows_selected', { roles: selectedRoleWorkflows });
   }
   const projectBuildCommand = (directBuildRequest && !resumeRequested)
-    ? await discoverProjectBuildCommand({ workspace, snapshot, installer: installerBuildRequest })
+    ? await discoverProjectBuildCommand({ workspace, snapshot, installer: installerBuildRequest, fast: fastExecutableBuildRequest })
     : undefined;
     activeSnapshotDigest = snapshot.snapshotDigest;
+    latestSnapshotState = { deferred: Boolean(snapshot.deferred), snapshotDigest: snapshot.snapshotDigest ?? '' };
     const interruptedResume = resumeRequested && resumeCheckpointStep?.status === 'RUNNING';
     interruptedResumeDetected = interruptedResume;
     const step = {
@@ -1416,12 +1645,38 @@ export async function runTask() {
         workspaceSnapshotDigest: snapshot.snapshotDigest
       });
     }
+    const recordRecoveryDegradation = async (details) => {
+      const payload = {
+        code: String(details?.code ?? 'RECOVERY_FILE_EVIDENCE_INVALID'),
+        degraded: true,
+        forced: details?.forced === true || forceResumeRequested,
+        ...(typeof details?.reason === 'string' && details.reason ? { reason: details.reason } : {}),
+        ...(typeof details?.phase === 'string' && details.phase ? { phase: details.phase } : {}),
+        ...(typeof details?.runId === 'string' && details.runId
+          ? { sourceRunId: details.runId }
+          : resumeSourceRunId ? { sourceRunId: resumeSourceRunId } : {}),
+        ...(Number.isInteger(details?.skippedInvalidCount) ? { skippedInvalidCount: details.skippedInvalidCount } : {}),
+        ...(Number.isInteger(details?.truncatedFileCount) ? { truncatedFileCount: details.truncatedFileCount } : {}),
+        ...(Number.isInteger(details?.restoredCount) ? { restoredCount: details.restoredCount } : {}),
+        ...(Array.isArray(details?.skippedEvents) && details.skippedEvents.length
+          ? { skippedEvents: details.skippedEvents.slice(0, 16) } : {})
+      };
+      logger.warn(`recovery degraded | runId=${runId} | details=${JSON.stringify(payload)}`);
+      emitEvent('recovery.degraded', payload);
+      await coordinator.recordEventAndFlush('RecoveryEvidenceDegraded', payload);
+    };
+    for (const degradation of recoveryDegradations) {
+      await recordRecoveryDegradation(degradation);
+    }
     const resumedReadonlyActions = resumeRequested ? readonlyResumeObservations({ events: priorEvents,
       sourceRunId: resumeSourceRunId, checkpointDigest: resumeSourceCheckpointDigest, threadId: thread.id,
       promptDigest: sha256Digest(prompt), mode }) : [];
     const resumedWrites = resumeRequested ? await resumeWrittenFiles({ events: priorEvents,
       sourceRunId: resumeSourceRunId, checkpointDigest: resumeSourceCheckpointDigest, threadId: thread.id,
-      promptDigest: sha256Digest(prompt), mode, workspace }) : [];
+      promptDigest: sha256Digest(prompt), mode, workspace,
+      degradeOnInvalidEvidence: !strictRecoveryRequested,
+      forceResume: forceResumeRequested,
+      onDegraded: recordRecoveryDegradation }) : [];
     const resumedActions = [...resumedReadonlyActions, ...resumedWrites];
     const resumedReadonlyEventIds = new Set(resumedReadonlyActions.map(action => action.sourceEventId));
     const resumedReadonlyEvents = priorEvents.filter(event => resumedReadonlyEventIds.has(event.eventId));
@@ -1464,7 +1719,37 @@ export async function runTask() {
     let buildTestProcessCount = 0;
     const observeBuildArtifact = async (path, cwd, { sha256: expectedDigest } = {}) => {
       const candidate = resolve(workspaceRoot, cwd, path);
-      if (!insideRoot(workspaceRoot, candidate)) return undefined;
+      if (!insideRoot(workspaceRoot, candidate)) {
+        const localAppData = process.env.LOCALAPPDATA?.trim();
+        if (!isAbsolute(path) || !localAppData || !/\.exe$/iu.test(path)) return undefined;
+        const desktopBuildsRoot = resolve(localAppData, 'dda', 'desktop-builds');
+        if (!insideRoot(desktopBuildsRoot, resolve(path))) return undefined;
+        const [realBuildsRoot, realTarget] = await Promise.all([
+          realpath(desktopBuildsRoot).catch(() => undefined),
+          realpath(resolve(path)).catch(() => undefined)
+        ]);
+        if (!realBuildsRoot || !realTarget || !insideRoot(realBuildsRoot, realTarget)) return undefined;
+        const metadata = await stat(realTarget).catch(() => undefined);
+        if (!metadata?.isFile()) return undefined;
+        const runtimeSynced = await stat(join(dirname(realTarget), 'runtime', 'src'))
+          .then((info) => info.isDirectory(), () => false);
+        const observed = {
+          path: realTarget,
+          absolutePath: realTarget,
+          sizeBytes: metadata.size,
+          modifiedAtMs: metadata.mtimeMs,
+          staged: true,
+          ...(runtimeSynced ? { runtimeSynced: true } : {})
+        };
+        if (!expectedDigest) return observed;
+        const file = await open(realTarget, 'r');
+        try {
+          const content = await hashBuildArtifact(file, observed.path, metadata.size, expectedDigest);
+          return { ...observed, ...content };
+        } finally {
+          await file.close();
+        }
+      }
       const targetPath = relative(workspaceRoot, candidate);
       if (await workspace.checkPathScope(targetPath) !== 'IN_WORKSPACE') return undefined;
       const target = await monitor.canonicalPath(targetPath);
@@ -1600,25 +1885,147 @@ export async function runTask() {
             ].filter(Boolean).join('\n').slice(0, MAX_HISTORY_CONTEXT_CHARS)
           : stepHistoryContext;
         const recoveryModelProvider = activeModelProvider;
+        const currentFilesystemAccess = await getAccessMode() === 'FULL_ACCESS' ? 'USER_FILESYSTEM' : 'WORKSPACE';
+        latestExecutionProfileId = stepProfile;
+        latestFilesystemAccess = currentFilesystemAccess;
+        latestSnapshotState = { deferred: Boolean(snapshot.deferred), snapshotDigest: snapshot.snapshotDigest ?? '' };
+        const priorUserPrompts = [
+          ...priorConversationTurns
+            .filter((turn) => !turn.superseded && typeof turn.promptText === 'string' && turn.promptText.trim())
+            .map((turn) => turn.promptText),
+          ...(activeContinuationMode && activeInterruptedContinuation?.originalGoal
+            ? [activeInterruptedContinuation.originalGoal]
+            : [])
+        ];
+        let reusablePriorPrefix;
+        let resumedInterruptedMessages;
+        let resumedInterruptedToolNames = [];
+        let resumedInterruptedContinuationPrompt = '';
+        let effectiveStepHistoryContext = recoveryText;
+        const savedInterrupted = activeContinuationMode ? activeInterruptedContinuation?.savedState : undefined;
+        const interruptedHandoff = activeContinuationMode ? activeInterruptedContinuation?.handoffSummary : undefined;
+        if (activeContinuationMode && interruptedHandoff && attempt === 1) {
+          const sameModel = Boolean(savedInterrupted?.model) && savedInterrupted.model === modelConfig.model;
+          const modelChanged = Boolean(savedInterrupted?.model) && !sameModel;
+          const sameProfile = savedInterrupted?.executionProfileId === stepProfile;
+          const sameAccess = savedInterrupted?.filesystemAccess === currentFilesystemAccess;
+          const sameWorkspaceRoot = savedInterrupted?.workspaceDeferred === Boolean(snapshot.deferred)
+            && (snapshot.deferred ? true : savedInterrupted?.workspaceRoot === workspaceRoot);
+          const workspaceChanged = !snapshot.deferred
+            && Boolean(savedInterrupted?.snapshotDigest)
+            && savedInterrupted.snapshotDigest !== snapshot.snapshotDigest;
+          if (Array.isArray(savedInterrupted?.activeToolNames) && savedInterrupted.activeToolNames.length > 0) {
+            resumedInterruptedToolNames = savedInterrupted.activeToolNames;
+          }
+          if (Array.isArray(savedInterrupted?.messages) && savedInterrupted.messages.length > 0
+            && sameProfile && sameAccess && sameWorkspaceRoot) {
+            const sanitized = sanitizeMessagesForContinuation(savedInterrupted.messages, {
+              stripReasoning: modelChanged
+            });
+            if (sanitized.messages.length > 0) {
+              resumedInterruptedMessages = sanitized.messages;
+              resumedInterruptedContinuationPrompt = renderInterruptedContinuationPrompt({
+                handoff: interruptedHandoff,
+                userGuidance: userContinuationGuidance,
+                isControlPrompt: userPromptIsControl,
+                hasDirectTranscript: true,
+                workspaceChanged,
+                modelChanged
+              });
+              emitEvent('harness.continuation_restored', {
+                sourceRunId: activeInterruptedRunId,
+                mode: 'transcript',
+                restoredMessages: sanitized.messages.length,
+                restoredFacts: stepFacts.length,
+                priorToolRounds: Number(savedInterrupted.toolRounds ?? 0),
+                priorFailureCode: String(savedInterrupted.failureCode ?? ''),
+                modelChanged,
+                workspaceChanged
+              });
+            }
+          }
+          if (!resumedInterruptedMessages) {
+            const handoffText = renderInterruptedContinuationPrompt({
+              handoff: interruptedHandoff,
+              userGuidance: userContinuationGuidance,
+              isControlPrompt: userPromptIsControl,
+              hasDirectTranscript: false,
+              workspaceChanged,
+              modelChanged
+            });
+            if (handoffText) {
+              effectiveStepHistoryContext = [handoffText, recoveryText]
+                .filter(Boolean)
+                .join('\n\n')
+                .slice(0, MAX_HISTORY_CONTEXT_CHARS);
+            }
+            emitEvent('harness.continuation_restored', {
+              sourceRunId: activeInterruptedRunId,
+              mode: 'handoff',
+              restoredMessages: 0,
+              restoredFacts: stepFacts.length,
+              priorToolRounds: Number(interruptedHandoff.failure?.toolRounds ?? 0),
+              priorFailureCode: String(interruptedHandoff.failure?.code ?? ''),
+              modelChanged,
+              workspaceChanged
+            });
+          }
+        } else if (requestedThreadId && !resumeRequested && !recovery && process.env.DDA_PROMPT_CACHE !== 'off') {
+          const latestSucceededPrior = [...priorConversationTurns]
+            .reverse()
+            .find((turn) => !turn.superseded && turn.state === 'SUCCEEDED' && typeof turn.runId === 'string');
+          if (latestSucceededPrior) {
+            const candidate = await readRunPrefixState(attachmentStorePath, latestSucceededPrior.runId);
+            const sameModel = candidate?.model === modelConfig.model;
+            const sameProfile = candidate?.executionProfileId === stepProfile;
+            const sameAccess = candidate?.filesystemAccess === currentFilesystemAccess;
+            const sameWorkspace = candidate?.workspaceDeferred === Boolean(snapshot.deferred)
+              && (snapshot.deferred
+                ? true
+                : candidate?.workspaceRoot === workspaceRoot && candidate?.snapshotDigest === snapshot.snapshotDigest);
+            if (candidate && sameModel && sameProfile && sameAccess && sameWorkspace) {
+              reusablePriorPrefix = candidate;
+            }
+          }
+        }
+        const recentDirectoriesHint = effectiveRecentDirectories.length > 0
+          ? `Recent directories inspected in this thread (newest first): ${effectiveRecentDirectories.join(', ')}`
+          : undefined;
+        const turnDeltaContext = (reusablePriorPrefix || resumedInterruptedMessages)
+          ? [recentDirectoriesHint, clarificationNote, gitCommitScopeContext || undefined, taskContextText, pitfallContext, memoryContext.text, planContinueHostNote || undefined]
+              .filter(Boolean).join('\n\n').slice(0, 8000)
+          : '';
+        const activePriorMessages = resumedInterruptedMessages ?? reusablePriorPrefix?.messages;
+        const activePriorToolNames = resumedInterruptedToolNames.length > 0
+          ? resumedInterruptedToolNames
+          : (reusablePriorPrefix?.activeToolNames ?? []);
         const executorOptions = {
           ...(roleWorkflows.executor?.tools ? { executorTools: roleWorkflows.executor.tools } : {}),
           ...(roleWorkflows.executor?.instructions ? { workflowInstructions: roleWorkflows.executor.instructions } : {}),
-          originalGoal: prompt,
+          originalGoal: effectiveOriginalGoal,
           stepObjective: step.summary,
           prompt: stepPrompt,
           ...(inputImages.length ? { images: inputImages } : {}),
           workspace: snapshot,
-          historyContext: recoveryText,
-          ...(conversationContext.recentDirectories.length ? { recentThreadDirectories: conversationContext.recentDirectories } : {}),
+          historyContext: effectiveStepHistoryContext,
+          ...(activePriorMessages ? {
+            priorMessages: activePriorMessages,
+            turnDeltaContext,
+            ...(resumedInterruptedContinuationPrompt ? { interruptedContinuationPrompt: resumedInterruptedContinuationPrompt } : {})
+          } : {}),
+          ...(activePriorToolNames.length > 0 ? { priorActiveToolNames: activePriorToolNames } : {}),
+          ...(priorUserPrompts.length ? { priorUserPrompts } : {}),
+          ...(effectiveRecentDirectories.length ? { recentThreadDirectories: effectiveRecentDirectories } : {}),
           readObservedAssertion: (observation, line) => workspace.readObservedLines(observation, line),
           repairWorkspace: workspace,
           recovery,
           mode,
           modelProvider: recoveryModelProvider,
-          filesystemAccess: await getAccessMode() === 'FULL_ACCESS' ? 'USER_FILESYSTEM' : 'WORKSPACE',
+          filesystemAccess: currentFilesystemAccess,
           ...(maxToolRounds ? { maxToolRounds } : {}),
           ...(maxTokens ? { maxTokens } : {}),
           ...(modelConfig.modelContextLimits ? { modelContextLimits: modelConfig.modelContextLimits } : {}),
+          ...(modelConfig.reasoningEffort ? { reasoningEffort: modelConfig.reasoningEffort } : {}),
           ...(maxCost !== undefined ? { maxCost } : {}),
           requiresWorkspaceMutation: stepRequiresMutation,
           taskClass: currentTaskClass,
@@ -1650,7 +2057,11 @@ export async function runTask() {
             }
             if (call.name === 'subagent.wait' || call.name === 'subagent.followup' || call.name === 'subagent.interrupt'
               || call.name === 'council.convene' || call.name === 'council.read_transcript'
-              || call.name === 'council.list' || call.name === 'council.get') {
+              || call.name === 'council.list' || call.name === 'council.get'
+              || call.name === 'diagnostics.list_tasks' || call.name === 'diagnostics.inspect_task'
+              || call.name === 'diagnostics.get_event_detail'
+              || call.name === 'diagnostics.read_process_log' || call.name === 'diagnostics.read_host_logs'
+              || call.name === 'diagnostics.diagnose_task') {
               return { allow: true };
             }
             if (call.name === 'subagent.integrate') {
@@ -1863,7 +2274,11 @@ export async function runTask() {
                   type: 'runtime_state',
                   claim: JSON.stringify({
                     hostProjectBuildDeclaration: {
-                      source: installerBuildRequest ? 'package.json#dda.installerBuildScript' : 'package.json#dda.executableBuildScript',
+                      source: installerBuildRequest
+                        ? 'package.json#dda.installerBuildScript'
+                        : fastExecutableBuildRequest
+                          ? 'package.json#dda.fastExecutableBuildScript'
+                          : 'package.json#dda.executableBuildScript',
                       command: projectBuildCommand.command,
                       args: projectBuildCommand.args,
                       cwd: projectBuildCommand.cwd,
@@ -2093,7 +2508,15 @@ export async function runTask() {
             discardReasoningText: (chars) => { stepReasoningText = stepReasoningText.slice(0, Math.max(0, stepReasoningText.length - chars)); }
           })
         };
-        const result = await root.taskRunner.run({ ...executorOptions, consumeSteeringMessages, signal: taskAbortController.signal });
+        const result = await root.taskRunner.run({
+          ...executorOptions,
+          modelConfig,
+          onPartialState: (state) => { latestPartialExecutionState = state; },
+          ...(typeof wired.resolveEscalationProvider === 'function' ? { resolveEscalationProvider: wired.resolveEscalationProvider } : {}),
+          ...(typeof wired.resolveVisionProvider === 'function' ? { resolveVisionProvider: wired.resolveVisionProvider } : {}),
+          consumeSteeringMessages,
+          signal: taskAbortController.signal
+        });
         if (Array.isArray(result?.taskContextFacts)) stepFacts = result.taskContextFacts;
         return { ...result, actions: verificationActions };
       }),
@@ -2160,7 +2583,7 @@ export async function runTask() {
         const draft = result.conclusionText ?? result.text;
         let { buildTest, buildTestChecks } = await verifyReport(draft);
         const answer = result.text.trimEnd();
-        const verifiedBuildTest = verifiedBuildTestRequirements(extractAcceptanceCommands({ prompt, envValue: '' }));
+        const verifiedBuildTest = verifiedBuildTestRequirements(extractAcceptanceCommands({ prompt: requirementPrompt, envValue: '' }));
         const canClarify = decisionEngine.enabled && !clarifiedReportSteps.has(step.stepId) && answer.endsWith(draft);
         const singlePlan = { steps: [step], acceptanceCriteria: [] };
         const proposal = canClarify
@@ -2307,15 +2730,25 @@ export async function runTask() {
         const declaredReceipt = projectBuildCommand && directBuildRequest
           ? buildTestReceipts.findLast(receipt => receipt.kind === 'BUILD' && receipt.command === projectBuildCommand.command
             && receipt.cwd === projectBuildCommand.cwd && JSON.stringify(receipt.args) === JSON.stringify(projectBuildCommand.args)) : undefined;
+        const rawMatchedBuildArtifacts = declaredReceipt
+          ? prioritizeBuildArtifacts(declaredReceipt.artifacts.filter(file => (
+            installerBuildRequest
+              ? file.installer === true
+              : (!file.installer && /\.exe$/iu.test(file.path))
+          )))
+          : [];
+        const workspaceMatchedBuildArtifacts = rawMatchedBuildArtifacts.filter(file => !file.staged);
+        const matchedBuildArtifacts = workspaceMatchedBuildArtifacts.length
+          ? workspaceMatchedBuildArtifacts
+          : rawMatchedBuildArtifacts;
+        const freshMatchedInstallers = installerBuildRequest
+          ? matchedBuildArtifacts.filter(file => file.disposition !== 'REUSED')
+          : [];
         const executableBuild = declaredReceipt && {
           id: declaredReceipt.id, command: declaredReceipt.command, args: declaredReceipt.args, cwd: declaredReceipt.cwd,
           exitCode: declaredReceipt.exitCode, timedOut: declaredReceipt.timedOut, aborted: declaredReceipt.aborted,
           outputDigest: declaredReceipt.outputDigest,
-          artifacts: declaredReceipt.artifacts.filter(file => (
-            installerBuildRequest
-              ? file.installer === true
-              : (!file.installer && /\.exe$/iu.test(file.path))
-          ))
+          artifacts: (freshMatchedInstallers.length ? freshMatchedInstallers : matchedBuildArtifacts)
             .map(({ path, sizeBytes, disposition, sha256 }) => ({ path, sizeBytes, disposition, sha256 }))
         };
         const workspaceRead = undefined;
@@ -2324,8 +2757,8 @@ export async function runTask() {
           stepSummary: step.summary,
           actions: observedActions
         });
-        const deliveryGap = installationEvidenceGap(prompt, observedActions, { required: undefined });
-        const gitPushGap = evaluateDeliveryContracts({ prompt, actions: observedActions });
+        const deliveryGap = installationEvidenceGap(prompt, observedActions, { required: readonlyTaskDiagnostics ? false : undefined });
+        const gitPushGap = readonlyTaskDiagnostics ? undefined : evaluateDeliveryContracts({ prompt, actions: observedActions });
         const verificationDisabled = !decisionEngine.enabled;
         const conclusion = result.conclusionText ?? result.text;
         const citedEvidence = decisionEngine.enabled && !buildTestFailure && !deliveryGap && !gitPushGap
@@ -3122,8 +3555,21 @@ export async function runTask() {
     const deliverableGoalDigest = sha256Digest(prompt);
     const recordedDeliverables = new Set();
     const previousGeneratedFiles = [];
+    const isReadOnlyExecutionProfile = [
+      EXECUTION_PROFILE_READONLY,
+      EXECUTION_PROFILE_LOOKUP,
+      EXECUTION_PROFILE_RESEARCH
+    ].includes(executionProfileId);
+    const skipDeliverableVerification = readonlyTaskDiagnostics
+      || deliverableIntent.skipDeliverableCheck
+      || (isReadOnlyExecutionProfile && !requiresWorkspaceMutation);
     const verifyDeliverables = await prepareDeliverableVerification({
-      prompt, declaredSpecs: undefined, startedAtMs: runStartedAtMs,
+      prompt: requirementPrompt,
+      declaredSpecs: skipDeliverableVerification ? [] : undefined,
+      taskIntent: deliverableIntent.intent,
+      executionProfile: executionProfileId,
+      skipDeliverableCheck: skipDeliverableVerification,
+      startedAtMs: runStartedAtMs,
       recoveredFiles: resumeRequested ? checkpointDeliverables({ events: priorEvents, sourceRunId: resumeSourceRunId,
         checkpointDigest: resumeSourceCheckpointDigest, threadId: thread.id, goalDigest: deliverableGoalDigest,
         onGeneratedFile: (path, digest) => previousGeneratedFiles.push({ path, digest }) }) : [],
@@ -3182,7 +3628,7 @@ export async function runTask() {
       pendingPlanContinueHostNote = undefined;
       executionOutcome = await runSingleExecution({ planContinueHostNote: hostNote });
     }
-    const buildTestRequirements = verifiedBuildTestRequirements(extractAcceptanceCommands({ prompt }));
+    const buildTestRequirements = verifiedBuildTestRequirements(extractAcceptanceCommands({ prompt: requirementPrompt }));
     const buildTest = fixedBuildTestReport(buildTestReceipts, buildTestRequirements);
     const buildTestChecks = fixedBuildTestChecks(buildTest);
     const requiredBuildTestItems = new Set([
@@ -3195,7 +3641,7 @@ export async function runTask() {
       await trajectory.append({ runId, kind: 'BuildTestReportCompleted', payload: boundedBuildTestReport(buildTest), sensitivity: 'SECURITY_AUDIT' });
     }
     const executedActions = Array.isArray(executionOutcome.result?.actions) ? executionOutcome.result.actions : [];
-    const installGap = installationEvidenceGap(prompt, executedActions, { required: undefined });
+    const installGap = installationEvidenceGap(prompt, executedActions, { required: readonlyTaskDiagnostics ? false : undefined });
     const pendingVerification = executionOutcome.verification?.verificationPending === true;
     const allReadOnly = [EXECUTION_PROFILE_READONLY, EXECUTION_PROFILE_LOOKUP, EXECUTION_PROFILE_RESEARCH].includes(executionProfileId)
       && !requiresWorkspaceMutation && !requiresVerifiedBuildTest();
@@ -3261,11 +3707,19 @@ export async function runTask() {
     }
     const stepChecks = Array.isArray(executionOutcome.verification?.checks) ? executionOutcome.verification.checks : [];
     const result = {
-      text: [executionOutcome.result?.text ?? '', ...(buildTest ? [formatBuildTestReport(buildTest)] : []),
-        formatAdvisoryNotes(stepChecks)].filter(Boolean).join('\n\n'),
+      text: [
+        executionOutcome.result?.text ?? '',
+        ...(buildTest ? [formatBuildTestReport(buildTest, { omitDuplicateBuildCommand: executionOutcome.result?.hostSynthesizedBuildSummary === true })] : []),
+        formatAdvisoryNotes(stepChecks)
+      ].filter(Boolean).join('\n\n'),
       reasoningChars: Number(executionOutcome.result?.reasoningChars ?? 0),
       toolRounds: Number(executionOutcome.result?.toolRounds ?? 0),
       toolCallCount: Number(executionOutcome.result?.toolCallCount ?? 0),
+      ...(executionOutcome.result?.executionSource ? { executionSource: executionOutcome.result.executionSource } : {}),
+      ...(typeof executionOutcome.result?.modelUsed === 'string' && executionOutcome.result.modelUsed
+        ? { model: executionOutcome.result.modelUsed }
+        : (typeof currentModelIdentity?.model === 'string' && currentModelIdentity.model ? { model: currentModelIdentity.model } : {})),
+      ...(Number.isFinite(executionOutcome.result?.fastPathDurationMs) ? { durationMs: executionOutcome.result.fastPathDurationMs } : {}),
       actions: executedActions
     };
     const rawVerification = executionOutcome.verification ?? { status: 'PASS', summary: 'Task verified', failureCodes: [] };
@@ -3314,6 +3768,20 @@ export async function runTask() {
     const runContentPath = harnessEventStorePath ?? trajectoryPath ?? threadPath;
     await saveRunResponse(runContentPath, runId, result.text);
     const reasoningDigest = await saveRunThinking(runContentPath, runId, streamedReasoningText);
+    if (Array.isArray(executionOutcome.result?.messages) && executionOutcome.result.messages.length > 0) {
+      const completedAccess = await getAccessMode().catch(() => 'WORKSPACE');
+      await saveRunPrefixState(runContentPath, runId, {
+        model: modelConfig.model,
+        executionProfileId,
+        filesystemAccess: completedAccess === 'FULL_ACCESS' ? 'USER_FILESYSTEM' : 'WORKSPACE',
+        workspaceDeferred: Boolean(snapshot.deferred),
+        workspaceRoot,
+        snapshotDigest: snapshot.snapshotDigest,
+        systemDigest: executionOutcome.result.systemDigest,
+        activeToolNames: executionOutcome.result.activeToolNames,
+        messages: executionOutcome.result.messages
+      }).catch(() => {});
+    }
     const completedTrajectoryEvent = await trajectory.append({
       runId,
       kind: 'TaskRunCompleted',
@@ -3325,6 +3793,9 @@ export async function runTask() {
         ...(reasoningDigest ? { reasoningDigest } : {}),
         toolRounds: result.toolRounds,
         toolCallCount: result.toolCallCount,
+        ...(result.executionSource ? { executionSource: result.executionSource } : {}),
+        ...(result.model ? { model: result.model } : {}),
+        ...(Number.isFinite(result.durationMs) ? { durationMs: result.durationMs } : {}),
         executionMode: mode
       },
       sensitivity: 'SOURCE'
@@ -3336,9 +3807,13 @@ export async function runTask() {
       taskRunCompleted: Boolean(completedTrajectoryEvent?.eventId)
     });
     const postPassWarn = (message) => logger.warn(message);
-    await softFailPostPassTelemetry(postPassGate, 'git-audit-run-completed', () =>
-      appendGitAuditCheckpoint('RUN_COMPLETED', { threadId: thread.id }, { sourceEventId: completedTrajectoryEvent.eventId }),
-    { warn: postPassWarn });
+    const skipReadonlyDiagnosticsGitAudit = readonlyTaskDiagnostics
+      && !executedActions.some((action) => action?.readOnly !== true);
+    if (!skipReadonlyDiagnosticsGitAudit) {
+      await softFailPostPassTelemetry(postPassGate, 'git-audit-run-completed', () =>
+        appendGitAuditCheckpoint('RUN_COMPLETED', { threadId: thread.id }, { sourceEventId: completedTrajectoryEvent.eventId }),
+      { warn: postPassWarn });
+    }
     const outcomeEntries = decisionIds.map((decisionId) => ({
       decisionId,
       input: {
@@ -3430,7 +3905,8 @@ export async function runTask() {
       status: 'SUCCEEDED',
       event: completedTrajectoryEvent,
       result,
-      verification
+      verification,
+      skipOutcomeMemoryProposal: readonlyTaskDiagnostics
     });
     const feedbackRecord = await recordObjectiveFeedback({ status: 'SUCCEEDED', event: completedTrajectoryEvent, verification }).catch(() => undefined);
     await coordinator.transitionAndFlush('SUCCEEDED');
@@ -3462,6 +3938,8 @@ export async function runTask() {
       reasoningChars: result.reasoningChars,
       toolRounds: result.toolRounds,
       toolCallCount: result.toolCallCount,
+      ...(result.executionSource ? { executionSource: result.executionSource } : {}),
+      ...(Number.isFinite(result.durationMs) ? { durationMs: result.durationMs } : {}),
       executionMode: mode,
       ...(hostRunState.taskSelfTerminationRequest ? { selfTermination: { ...hostRunState.taskSelfTerminationRequest, state: 'REQUESTED' } } : {}),
       tools: root.toolRegistry.list(),
@@ -3597,6 +4075,68 @@ export async function runTask() {
       } catch { /* Keep the original task failure if local reasoning storage fails. */ }
     }
     try {
+      const runContentPath = harnessEventStorePath ?? trajectoryPath ?? threadPath;
+      const partialState = error?.partialExecutionState ?? latestPartialExecutionState;
+      const errInfo = trajectoryErrorPayload(error);
+      const failureDetail = safeRuntimeMessage(
+        error?.transportCause || (error instanceof Error ? error.message : String(error)),
+        ''
+      ).slice(0, 240);
+      const sanitizedPartial = sanitizeMessagesForContinuation(partialState?.messages ?? []);
+      const priorSaved = activeInterruptedContinuation?.savedState;
+      const madeNoNewToolRounds = Number(partialState?.toolRounds ?? 0) === 0;
+      const carryForwardPriorTranscript = madeNoNewToolRounds
+        && Array.isArray(priorSaved?.messages) && priorSaved.messages.length > 0;
+      const savedMessages = carryForwardPriorTranscript
+        ? priorSaved.messages
+        : sanitizedPartial.messages;
+      const savedFacts = Array.isArray(partialState?.taskContextFacts) && partialState.taskContextFacts.length > 0
+        ? partialState.taskContextFacts
+        : (taskContextFacts.length > 0 ? taskContextFacts : (priorSaved?.taskContextFacts ?? []));
+      const savedToolNames = carryForwardPriorTranscript && Array.isArray(priorSaved?.activeToolNames) && priorSaved.activeToolNames.length > 0
+        ? priorSaved.activeToolNames
+        : (Array.isArray(partialState?.activeToolNames) ? partialState.activeToolNames : (priorSaved?.activeToolNames ?? []));
+      const handoffSummary = buildInterruptedHandoffSummary({
+        originalGoal: effectiveOriginalGoal,
+        failureCode: errInfo.code,
+        failureDetail,
+        failurePhase,
+        failedRound: Number(partialState?.failedRound ?? 0),
+        toolRounds: Number(partialState?.toolRounds ?? 0),
+        toolCallCount: Number(partialState?.toolCallCount ?? 0),
+        messages: partialState?.messages ?? [],
+        taskContextFacts: savedFacts,
+        interruptedToolCalls: sanitizedPartial.interruptedToolCalls,
+        lastAssistantText: partialState?.lastAssistantText || streamedResponseText,
+        lastAssistantReasoning: partialState?.lastAssistantReasoning || streamedReasoningText,
+        priorHandoff: activeInterruptedContinuation?.handoffSummary
+      });
+      await saveRunContinuationState(runContentPath, runId, {
+        ...(activeInterruptedRunId ? { sourceRunId: activeInterruptedRunId } : {}),
+        originalGoal: effectiveOriginalGoal,
+        model: carryForwardPriorTranscript ? (priorSaved.model || currentModelIdentity?.model || '') : (currentModelIdentity?.model || ''),
+        provider: carryForwardPriorTranscript ? (priorSaved.provider || currentModelIdentity?.provider || '') : (currentModelIdentity?.provider || ''),
+        executionProfileId: carryForwardPriorTranscript ? (priorSaved.executionProfileId || latestExecutionProfileId) : latestExecutionProfileId,
+        filesystemAccess: carryForwardPriorTranscript ? (priorSaved.filesystemAccess || latestFilesystemAccess) : latestFilesystemAccess,
+        workspaceDeferred: carryForwardPriorTranscript ? Boolean(priorSaved.workspaceDeferred) : Boolean(latestSnapshotState.deferred),
+        workspaceRoot: carryForwardPriorTranscript ? (priorSaved.workspaceRoot || workspaceRoot) : workspaceRoot,
+        snapshotDigest: carryForwardPriorTranscript ? (priorSaved.snapshotDigest || latestSnapshotState.snapshotDigest) : latestSnapshotState.snapshotDigest,
+        systemDigest: partialState?.systemDigest || priorSaved?.systemDigest || '',
+        activeToolNames: savedToolNames,
+        failureCode: errInfo.code,
+        failureDetail,
+        failurePhase,
+        failedRound: Number(partialState?.failedRound ?? 0),
+        toolRounds: Number(partialState?.toolRounds ?? 0),
+        toolCallCount: Number(partialState?.toolCallCount ?? 0),
+        taskContextFacts: savedFacts,
+        handoffSummary,
+        messages: savedMessages
+      });
+    } catch {
+      // Preserve the original failure if local continuation persistence fails.
+    }
+    try {
       failedTrajectoryEvent = await trajectory.append({
         runId,
         kind: verificationPending ? 'TaskRunPaused' : 'TaskRunFailed',
@@ -3612,7 +4152,9 @@ export async function runTask() {
     } catch {
         // Preserve the original runtime error when the trajectory store is unavailable.
       }
-    await appendGitAuditCheckpoint('RUN_FAILED', { threadId: thread.id }, failedTrajectoryEvent?.eventId ? { sourceEventId: failedTrajectoryEvent.eventId } : {}).catch(() => {});
+    if (!earlyReadonlyDiagnostics) {
+      await appendGitAuditCheckpoint('RUN_FAILED', { threadId: thread.id }, failedTrajectoryEvent?.eventId ? { sourceEventId: failedTrajectoryEvent.eventId } : {}).catch(() => {});
+    }
     await recordTaskOutcome({
       runId,
       deploymentProposalIds: dynamicPluginResults.filter((plugin) => plugin.state === 'LOADED' && plugin.proposalId).map((plugin) => plugin.proposalId),

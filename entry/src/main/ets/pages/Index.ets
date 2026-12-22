@@ -5,26 +5,53 @@ import {
   ACCESS_MODE_FULL_ACCESS,
   ACCESS_MODE_REQUIRE_APPROVAL,
   AlwaysAllowRule,
+  buildDiagnosisFixTaskPrompt,
+  buildHarmonyInterruptedContinuationPrompt,
+  buildHarmonyTaskDiagnosisPrompt,
+  buildTaskDiagnosisDisplayPrompt,
   canAlwaysAllowTool,
+  collectSessionToolBreakdown,
+  collectTurnWebSources,
   computeCacheHitRate,
   computeTps,
+  ContinuationMessageInput,
+  ContinuationReceiptInput,
   defaultProtocolForProvider,
+  DeliverableArtifact,
   deriveProviderKey,
   describeExecutionRecord,
+  DiagnosableMessageInput,
+  DiagnosableTaskInput,
   ExecutionRecord,
+  extractDeliverableArtifacts,
   formatBytes,
+  formatRelativeThreadTime,
   formatTimestamp,
   formatTokenCount,
+  formatToolStepDuration,
+  isContinuationControlPrompt,
   networkAccessSummary,
+  normalizeContextModelId,
+  normalizeDisplayTaskTitle,
+  normalizeReasoningEffort,
   effectiveLeaseNetworkTargets,
   parseNetworkTargetsText,
   PhaseEgressStat,
+  REASONING_EFFORT_OPTIONS,
+  reasoningEffortShortLabel,
   resolveContextLimitTokens,
+  resolveModelReasoningEffort,
   RoutingDecisionRecord,
   SessionMetrics,
+  SessionToolMessageInput,
   splitInlineThinking,
+  supportsVisionModelId,
   TaskBudget,
-  toolActionLabel
+  toolActionLabel,
+  ToolBreakdownEntry,
+  ToolWebSource,
+  TurnToolSourceInput,
+  WebSourceEntry
 } from '@dda/workbench-shared';
 import {
   ApprovalRequest,
@@ -109,6 +136,7 @@ import {
   SettingsModelSavePayload
 } from './SettingsDialogView';
 import { AccessModeSheet, BudgetDialogSheet, NewProjectSheet, ProjectPickerSheet } from './AccessAndDialogsView';
+import { DiagnosisLaunchPayload, TaskDiagnosisSheet } from './TaskDiagnosisSheet';
 
 interface TimelineEntry {
   id: string;
@@ -213,6 +241,8 @@ struct Index {
   @State newProjectFolderName: string = '';
   @State workspaceExternalActive: boolean = false;
   @State budgetSheetOpen: boolean = false;
+  @State diagnosisSheetOpen: boolean = false;
+  @State diagnosisInitialThreadId: string = '';
   @State taskFilter: string = '';
   @State focusedRunId: string = '';
   @State historyPage: number = 0;
@@ -226,11 +256,15 @@ struct Index {
   @State baseUrl: string = 'https://api.openai.com/v1';
   @State endpointOverride: string = '';
   @State model: string = '';
+  @State visionModel: string = '';
   @State composerModel: string = '';
+  @State reasoningEffort: string = 'auto';
+  @State composerReasoningEfforts: Record<string, string> = {};
   @State sessionHeader: string = '';
   @State hasSavedKey: boolean = false;
   @State maxOutputTokens: number = 0;
   @State modelContextLimits: Record<string, number> = {};
+  @State modelReasoningEfforts: Record<string, string> = {};
   @State providerCatalogs: Record<string, string[]> = {};
   @State profiles: StoredModelProfile[] = [];
 
@@ -450,13 +484,16 @@ struct Index {
       if (saved) {
         this.baseUrl = saved.baseUrl;
         this.model = saved.model;
+        this.visionModel = saved.visionModel ?? '';
         this.provider = saved.provider ?? (saved.baseUrl.endsWith('/responses') ? 'openai' : 'openai-chat');
         this.protocol = saved.protocol ?? (saved.baseUrl.endsWith('/responses') ? 'responses' : 'chat-completions');
         this.endpointOverride = saved.endpointOverride ?? '';
         this.sessionHeader = saved.sessionHeader ?? '';
+        this.reasoningEffort = normalizeReasoningEffort(saved.reasoningEffort);
         this.maxOutputTokens = saved.maxOutputTokens ?? 0;
         this.hasSavedKey = saved.hasSavedKey === true;
         this.modelContextLimits = saved.modelContextLimits ?? {};
+        this.modelReasoningEfforts = saved.modelReasoningEfforts ?? {};
         this.providerCatalogs = saved.providerCatalogs ?? {};
         this.jevEnabled = saved.jevEnabled === true;
         this.jevEndpoint = saved.jevEndpoint ?? DEFAULT_JEV_ENDPOINT;
@@ -569,6 +606,19 @@ struct Index {
     this.currentTitle = task.title;
     this.currentTaskCreatedAtMs = task.createdAtMs ?? Date.now();
     this.composerModel = task.composerModel ?? '';
+    const restoredEfforts: Record<string, string> = {};
+    if (task.composerReasoningEfforts) {
+      const keys = Object.keys(task.composerReasoningEfforts);
+      for (const k of keys) {
+        restoredEfforts[k] = normalizeReasoningEffort(task.composerReasoningEfforts[k]);
+      }
+    } else if (task.composerReasoningEffort) {
+      const fallbackKey = normalizeContextModelId(task.composerModel || this.model);
+      if (fallbackKey) {
+        restoredEfforts[fallbackKey] = normalizeReasoningEffort(task.composerReasoningEffort);
+      }
+    }
+    this.composerReasoningEfforts = restoredEfforts;
     this.queued = (task.queued ?? []).slice();
     this.lastUsage = task.usage;
     this.sessionMetrics = task.metrics ? {
@@ -693,12 +743,15 @@ struct Index {
       maxOutputTokens: this.maxOutputTokens,
       baseUrl: this.baseUrl,
       model: this.model,
+      visionModel: this.visionModel || undefined,
       hasSavedKey: this.hasSavedKey,
       provider: this.provider,
       protocol: this.protocol,
       endpointOverride: this.endpointOverride,
       sessionHeader: this.sessionHeader,
+      reasoningEffort: this.reasoningEffort === 'auto' ? undefined : this.reasoningEffort,
       modelContextLimits: this.modelContextLimits,
+      modelReasoningEfforts: this.modelReasoningEfforts,
       providerCatalogs: this.providerCatalogs,
       jevEnabled: this.jevEnabled,
       jevEndpoint: this.jevEndpoint,
@@ -745,6 +798,20 @@ struct Index {
 
   private effectiveModelForCurrentTask(): string {
     return this.composerModel.trim() || this.model;
+  }
+
+  private effectiveReasoningEffortForCurrentTask(): string {
+    const activeModel = this.effectiveModelForCurrentTask();
+    const modelKey = normalizeContextModelId(activeModel);
+    if (modelKey && this.composerReasoningEfforts[modelKey]) {
+      return normalizeReasoningEffort(this.composerReasoningEfforts[modelKey]);
+    }
+    return resolveModelReasoningEffort({
+      modelId: activeModel,
+      efforts: this.modelReasoningEfforts,
+      defaultEffort: this.reasoningEffort,
+      defaultModelId: this.model
+    }).effort;
   }
 
   private currentContextLimitTokens(): number {
@@ -852,6 +919,15 @@ struct Index {
           dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface'),
           onDisappear: () => { this.budgetSheetOpen = false; }
         });
+      Row() {}
+        .width(0).height(0)
+        .bindSheet($$this.diagnosisSheetOpen, this.diagnosisSheetBuilder(), {
+          preferType: SheetType.CENTER,
+          height: this.availableWidth > 760 ? '84%' : SheetSize.LARGE,
+          width: Math.min(720, Math.max(320, (this.availableWidth || 720) - 24)),
+          dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface'),
+          onDisappear: () => { this.diagnosisSheetOpen = false; }
+        });
     }.width('100%').height('100%')
       .bindSheet($$this.settingsOpen, this.settingsDialog(), {
         preferType: SheetType.CENTER,
@@ -879,6 +955,7 @@ struct Index {
     }
     if (this.projectPickerOpen) { this.projectPickerOpen = false; return true; }
     if (this.budgetSheetOpen) { this.budgetSheetOpen = false; return true; }
+    if (this.diagnosisSheetOpen) { this.diagnosisSheetOpen = false; return true; }
     if (this.availableWidth <= 1120 && this.contextOpen) { this.contextOpen = false; return true; }
     if (this.panel !== '任务对话') { this.openPanel('任务对话'); return true; }
     return false;
@@ -948,6 +1025,92 @@ struct Index {
     });
   }
 
+  private collectDiagnosableTasks(): DiagnosableTaskInput[] {
+    const allStored: StoredTask[] = [];
+    const currentSnap = this.snapshot();
+    if (currentSnap.messages.length > 0 || currentSnap.draft.length > 0) {
+      allStored.push(currentSnap);
+    }
+    for (let i = 0; i < this.tasks.length; i += 1) {
+      if (this.tasks[i].threadId !== currentSnap.threadId) {
+        allStored.push(this.tasks[i]);
+      }
+    }
+    return allStored.map((task: StoredTask): DiagnosableTaskInput => {
+      const msgs: DiagnosableMessageInput[] = task.messages.map((m: ChatMessage): DiagnosableMessageInput => {
+        return {
+          id: m.id,
+          role: m.role,
+          text: m.text,
+          title: m.title,
+          status: m.status,
+          toolName: m.toolName,
+          createdAtMs: m.createdAtMs,
+          durationMs: m.durationMs,
+          networkTarget: m.networkTarget
+        };
+      });
+      return {
+        threadId: task.threadId,
+        title: task.title,
+        projectId: task.projectId,
+        projectName: this.projectTitle(task.projectId ?? 'default'),
+        updatedAtMs: task.updatedAtMs,
+        createdAtMs: task.createdAtMs,
+        incomplete: task.incomplete,
+        attentionState: task.attentionState,
+        composerModel: task.composerModel,
+        messages: msgs,
+        metrics: task.metrics
+      };
+    });
+  }
+
+  private openDiagnosisSheet(threadId: string = ''): void {
+    this.diagnosisInitialThreadId = threadId;
+    this.diagnosisSheetOpen = true;
+  }
+
+  private async launchTaskDiagnosis(payload: DiagnosisLaunchPayload): Promise<void> {
+    this.diagnosisSheetOpen = false;
+    if (this.isBusy || this.switching) { return; }
+    const targetProjectId = payload.targetTask.projectId ?? this.projectId;
+    if (this.mode === 'local' && targetProjectId && targetProjectId !== this.projectId) {
+      await this.switchProject(targetProjectId);
+    }
+    await this.newTask();
+    if (payload.modelId && payload.modelId !== this.model) {
+      this.composerModel = payload.modelId;
+    }
+    const displayTitle = buildTaskDiagnosisDisplayPrompt(payload.targetTask.title, payload.depth);
+    this.currentTitle = displayTitle;
+    this.composer = buildHarmonyTaskDiagnosisPrompt(payload.report, payload.symptom, payload.depth);
+    await this.sendPrompt(false);
+  }
+
+  private async createFixTaskFromDiagnosis(reportMarkdown: string): Promise<void> {
+    if (this.isBusy || this.switching) { return; }
+    const sourceTitle = this.currentTitle;
+    await this.newTask();
+    this.composer = buildDiagnosisFixTaskPrompt(reportMarkdown, sourceTitle);
+    this.openPanel('任务对话');
+    this.queueSave();
+    this.requestComposerFocus(40);
+  }
+
+  @Builder
+  private diagnosisSheetBuilder() {
+    TaskDiagnosisSheet({
+      tasks: this.collectDiagnosableTasks(),
+      currentProjectId: this.projectId,
+      availableModels: this.availableComposerModels(),
+      defaultModel: this.effectiveModelForCurrentTask() || this.model,
+      initialThreadId: this.diagnosisInitialThreadId,
+      onClose: () => { this.diagnosisSheetOpen = false; },
+      onLaunch: (payload: DiagnosisLaunchPayload) => this.launchTaskDiagnosis(payload)
+    });
+  }
+
   @Builder
   private settingsDialog() {
     SettingsDialogView({
@@ -962,10 +1125,13 @@ struct Index {
       currentBaseUrl: this.baseUrl,
       currentEndpointOverride: this.endpointOverride,
       currentModel: this.model,
+      currentVisionModel: this.visionModel,
       currentMaxOutputTokens: this.maxOutputTokens,
       currentSessionHeader: this.sessionHeader,
+      currentReasoningEffort: this.reasoningEffort,
       hasSavedKey: this.hasSavedKey,
       modelContextLimits: this.modelContextLimits,
+      modelReasoningEfforts: this.modelReasoningEfforts,
       providerCatalogs: this.providerCatalogs,
       profiles: this.profiles,
       jevEnabled: this.jevEnabled,
@@ -1080,11 +1246,13 @@ struct Index {
         return {
           baseUrl: item.baseUrl,
           model: item.model,
+          visionModel: item.visionModel,
           hasSavedKey: false,
           provider: item.provider,
           protocol: item.protocol,
           endpointOverride: item.endpointOverride,
-          sessionHeader: item.sessionHeader
+          sessionHeader: item.sessionHeader,
+          reasoningEffort: item.reasoningEffort
         };
       }
       return item;
@@ -1131,18 +1299,23 @@ struct Index {
       this.protocol = payload.protocol || defaultProtocolForProvider(this.provider);
       this.endpointOverride = payload.endpointOverride.trim();
       this.sessionHeader = payload.sessionHeader.trim();
+      this.reasoningEffort = normalizeReasoningEffort(payload.reasoningEffort);
       this.model = name;
+      this.visionModel = payload.visionModel.trim();
       this.maxOutputTokens = payload.maxOutputTokens;
       this.baseUrl = endpoint;
       this.modelContextLimits = payload.modelContextLimits;
+      this.modelReasoningEfforts = payload.modelReasoningEfforts;
       const profile: StoredModelProfile = {
         baseUrl: endpoint,
         model: name,
+        visionModel: this.visionModel || undefined,
         hasSavedKey: this.hasSavedKey,
         provider: this.provider,
         protocol: this.protocol,
         endpointOverride: this.endpointOverride,
-        sessionHeader: this.sessionHeader
+        sessionHeader: this.sessionHeader,
+        reasoningEffort: this.reasoningEffort === 'auto' ? undefined : this.reasoningEffort
       };
       this.profiles = [profile].concat(this.profiles.filter((item: StoredModelProfile) =>
         item.baseUrl !== endpoint || item.model !== name));
@@ -1204,9 +1377,11 @@ struct Index {
       this.profiles = this.profiles.map((item: StoredModelProfile): StoredModelProfile => {
         return {
           baseUrl: item.baseUrl, model: item.model,
+          visionModel: item.visionModel,
           hasSavedKey: item.baseUrl !== this.baseUrl && item.hasSavedKey,
           provider: item.provider, protocol: item.protocol,
-          endpointOverride: item.endpointOverride, sessionHeader: item.sessionHeader
+          endpointOverride: item.endpointOverride, sessionHeader: item.sessionHeader,
+          reasoningEffort: item.reasoningEffort
         };
       });
       await this.persistNow();
@@ -1459,6 +1634,12 @@ struct Index {
     return [first].concat(rest);
   }
 
+  private composerReasoningSelectOptions(): SelectOption[] {
+    return REASONING_EFFORT_OPTIONS.map((item): SelectOption => {
+      return { value: item.label + ' · ' + item.description };
+    });
+  }
+
   private attentionBadgeText(task: StoredTask): string {
     if (task.attentionState === 'approval') { return '需授权'; }
     if (task.attentionState === 'running') { return '执行中'; }
@@ -1490,9 +1671,23 @@ struct Index {
         }
       }.width(this.availableWidth <= 760 ? 40 : '100%').height(this.availableWidth <= 760 ? 40 : 38)
         .padding(0).borderRadius(6).backgroundColor($r('app.color.wb_blue'))
-        .margin({ top: 16, bottom: 12 }).accessibilityText('新建任务')
+        .margin({ top: 16, bottom: 6 }).accessibilityText('新建任务')
         .enabled(!this.switching && !this.isBusy && this.connectionState === ConnectionState.Connected)
         .onClick(() => this.newTask());
+
+      if (this.mode === 'local' && this.availableWidth > 760) {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 6 }) {
+            this.icon('bot', 14, $r('app.color.wb_secondary'));
+            Text('通用对话').fontColor($r('app.color.wb_text')).fontSize(12).fontWeight(FontWeight.Medium);
+          }
+        }.width('100%').height(32).padding(0).borderRadius(6)
+          .backgroundColor($r('app.color.wb_canvas'))
+          .border({ width: 1, color: $r('app.color.wb_border') })
+          .margin({ bottom: 10 }).accessibilityText('新建通用对话')
+          .enabled(!this.switching && !this.isBusy && this.connectionState === ConnectionState.Connected)
+          .onClick(() => { this.startGeneralChat(); });
+      }
 
       if (this.availableWidth > 760) {
         Row({ space: 6 }) {
@@ -1556,7 +1751,8 @@ struct Index {
                     ForEach(this.sortedProjectTasks(proj.id), (task: StoredTask) => {
                       Row({ space: 2 }) {
                         Column() {
-                          this.taskRow(task.title, false, this.attentionBadgeText(task), () => this.restoreTask(task));
+                          this.taskRow(normalizeDisplayTaskTitle(task.title), false, this.attentionBadgeText(task),
+                            () => this.restoreTask(task), formatRelativeThreadTime(task.updatedAtMs ?? task.createdAtMs));
                         }.layoutWeight(1);
                         if (this.mode === 'local') {
                           Button('×', { type: ButtonType.Normal }).width(22).height(26).padding(0).fontSize(12)
@@ -1572,13 +1768,22 @@ struct Index {
               if (this.mode === 'local' && (this.projectId === '__projectless__' ||
                 this.sortedProjectTasks('__projectless__').length > 0)) {
                 Column({ space: 2 }) {
-                  Text('未绑定项目').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted'))
-                    .padding({ left: 8, top: 6 });
+                  Row({ space: 4 }) {
+                    Text('未绑定项目').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted'))
+                      .layoutWeight(1);
+                    Button({ type: ButtonType.Normal }) {
+                      this.icon('plus', 12, $r('app.color.wb_muted'));
+                    }.width(22).height(22).padding(0).backgroundColor(Color.Transparent)
+                      .enabled(!this.isBusy && !this.switching)
+                      .accessibilityText('新建未绑定项目通用对话')
+                      .onClick(() => { this.startGeneralChat(); });
+                  }.width('100%').padding({ left: 8, right: 2, top: 6 });
                   if (this.projectId === '__projectless__' && (this.messages.length || this.composer.length)) {
                     this.activeTaskRow(false);
                   }
                   ForEach(this.sortedProjectTasks('__projectless__'), (task: StoredTask) => {
-                    this.taskRow(task.title, false, this.attentionBadgeText(task), () => this.restoreTask(task));
+                    this.taskRow(normalizeDisplayTaskTitle(task.title), false, this.attentionBadgeText(task), () => this.restoreTask(task),
+                      formatRelativeThreadTime(task.updatedAtMs ?? task.createdAtMs));
                   }, (task: StoredTask) => 'unbound-' + task.threadId + '|' + task.title + '|' + this.attentionBadgeText(task));
                 }.width('100%');
               }
@@ -1607,6 +1812,16 @@ struct Index {
       }
 
       Divider().color($r('app.color.wb_soft_border'));
+      if (this.mode === 'local' && this.availableWidth > 760) {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 8 }) {
+            this.icon('pulse', 16, $r('app.color.wb_secondary'));
+            Text('问题定位').fontSize(13).fontColor($r('app.color.wb_secondary'));
+          }.width('100%').justifyContent(FlexAlign.Start);
+        }.width('100%').height(34).padding({ left: 8 }).margin({ top: 4 })
+          .backgroundColor(Color.Transparent).accessibilityText('任务问题定位')
+          .onClick(() => this.openDiagnosisSheet(this.session?.currentThread() ?? ''));
+      }
       Row({ space: 6 }) {
         Button({ type: ButtonType.Normal }) {
           Row({ space: 8 }) {
@@ -1647,11 +1862,14 @@ struct Index {
   }
 
   @Builder
-  private taskRow(title: string, active: boolean, badge: string, action: () => void) {
+  private taskRow(title: string, active: boolean, badge: string, action: () => void, timeLabel: string = '') {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 4 }) {
         Text(title).layoutWeight(1).fontSize(12).fontColor($r('app.color.wb_text')).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis });
+        if (timeLabel && !badge) {
+          Text(timeLabel).fontSize(9).fontColor($r('app.color.wb_muted'));
+        }
         if (badge) {
           Text(badge).fontSize(9).padding({ left: 4, right: 4, top: 1, bottom: 1 }).borderRadius(4)
             .fontColor(badge === '需授权' ? $r('app.color.wb_amber') : $r('app.color.wb_accent_text'))
@@ -1819,6 +2037,11 @@ struct Index {
           this.openPanel('任务对话');
           this.getUIContext().getFocusController().requestFocus('task-input');
         });
+        if (this.mode === 'local' && this.messages.length > 0) {
+          this.actionRow('定位当前任务问题', '离线脱敏预检或启动只读问题定位子 Agent', () => {
+            this.openDiagnosisSheet(this.session?.currentThread() ?? '');
+          });
+        }
       }
       if (this.mode === 'local' && this.messages.length > 0) {
         Row({ space: 6 }) {
@@ -1985,13 +2208,16 @@ struct Index {
         Row({ space: 6 }) {
           Column() {
             this.actionRow(
-              task.title,
+              normalizeDisplayTaskTitle(task.title),
               (this.mode === 'local' ? this.projectTitle(task.projectId ?? 'default') + ' · ' : '') +
               task.messages.length + ' 条消息' +
-              (task.createdAtMs ? ' · ' + formatTimestamp(task.createdAtMs) : ''),
+              (task.updatedAtMs || task.createdAtMs ? ' · ' + formatRelativeThreadTime(task.updatedAtMs ?? task.createdAtMs) : ''),
               () => this.restoreTask(task)
             );
           }.layoutWeight(1).enabled(!this.isBusy);
+          if (this.mode === 'local') {
+            this.smallAction('定位', () => { this.openDiagnosisSheet(task.threadId); }, !this.isBusy);
+          }
           if (task.runId) {
             this.smallAction('筛选运行', () => {
               this.focusedRunId = task.runId ?? '';
@@ -2124,6 +2350,10 @@ struct Index {
     this.pageHeading('设置与排查', '设置与诊断');
     this.pageNotice('运行时状态  ·  ' + this.connectionLabel() + '  ·  ' + this.statusText);
     this.actionRow('打开工作台设置', '模型配置、模型与路由、Jev 决策平面、个性化、存储与已归档', () => this.showSettings('model'));
+    if (this.mode === 'local') {
+      this.actionRow('任务问题定位（子 Agent）', '离线零模型预检与只读根因定位，支持生成 RSI 改进与修复任务',
+        () => this.openDiagnosisSheet(this.session?.currentThread() ?? ''));
+    }
     this.buildDiagnosticsSection();
   }
 
@@ -2443,6 +2673,7 @@ struct Index {
       createdAtMs: this.currentTaskCreatedAtMs,
       updatedAtMs: Date.now(),
       composerModel: this.composerModel || undefined,
+      composerReasoningEfforts: Object.keys(this.composerReasoningEfforts).length > 0 ? this.composerReasoningEfforts : undefined,
       attentionState: this.hasApproval ? 'approval' : this.isBusy ? 'running' : 'seen',
       metrics: this.sessionMetrics
     };
@@ -2503,21 +2734,62 @@ struct Index {
     return this.projects.find((item: StoredProject) => item.id === id)?.name ?? '本机工作区';
   }
 
-  private async switchProject(id: string, task?: StoredTask): Promise<void> {
-    if (this.mode !== 'local' || this.switching || this.isBusy || !this.hydrated) { return; }
+  private async startGeneralChat(): Promise<void> {
+    if (this.mode !== 'local' || this.isBusy || this.switching || !this.hydrated) { return; }
+    if (this.projectId === '__projectless__') {
+      await this.newTask();
+      return;
+    }
     const previous = this.snapshot();
     this.switching = true;
     try {
       await this.persistNow();
-      const target = task ?? this.tasks.find((item: StoredTask) => (item.projectId ?? 'default') === id);
-      await this.openLocalProject(id);
-      this.tasks = this.tasks.filter((item: StoredTask) => item.threadId !== target?.threadId);
+      await this.openLocalProject('__projectless__');
       if (previous.messages.length || previous.draft || previous.draftImages?.length) {
         this.tasks = [previous].concat(this.tasks);
       }
       this.resetTranscript();
-      if (target) { await this.displayTask(target); }
-      this.openPanel(task ? '任务对话' : '项目文件');
+      if (this.session) {
+        await this.session.newThread();
+      }
+      this.openPanel('任务对话');
+      await this.persistNow();
+    } catch (error) {
+      this.statusText = '新建通用对话失败：' + (error as Error).message;
+    } finally {
+      this.switching = false;
+      this.requestComposerFocus(40);
+    }
+  }
+
+  private async switchProject(id: string, task?: StoredTask): Promise<void> {
+    if (this.mode !== 'local' || this.switching || this.isBusy || !this.hydrated) { return; }
+    const preserveEmptyDraft = !task && this.messages.length === 0 && !this.checkpointState;
+    const preservedComposer = preserveEmptyDraft ? this.composer : '';
+    const preservedImages = preserveEmptyDraft ? this.draftImages.slice() : [];
+    const previous = this.snapshot();
+    this.switching = true;
+    try {
+      await this.persistNow();
+      const target = preserveEmptyDraft
+        ? undefined
+        : (task ?? this.tasks.find((item: StoredTask) => (item.projectId ?? 'default') === id));
+      await this.openLocalProject(id);
+      if (target) {
+        this.tasks = this.tasks.filter((item: StoredTask) => item.threadId !== target.threadId);
+      }
+      if (!preserveEmptyDraft && (previous.messages.length || previous.draft || previous.draftImages?.length)) {
+        this.tasks = [previous].concat(this.tasks);
+      }
+      this.resetTranscript();
+      if (preserveEmptyDraft) {
+        this.composer = preservedComposer;
+        this.draftImages = preservedImages;
+        this.openPanel('任务对话');
+      } else {
+        if (target) { await this.displayTask(target); }
+        this.openPanel(task ? '任务对话' : '项目文件');
+      }
       await this.persistNow();
     } catch (error) {
       this.statusText = '切换项目失败：' + (error as Error).message;
@@ -3081,6 +3353,8 @@ struct Index {
           this.smallAction('从断点继续', () => { this.sendPrompt(false, state); }, !this.switching && !this.checkpointLoading);
           Row().width(6);
         }
+        this.smallAction('降级强制续跑', () => { this.forceResumeCheckpoint(state); }, !this.switching && !this.checkpointLoading);
+        Row().width(6);
         this.smallAction('放弃断点', () => { this.updateCheckpoint(state, false); }, !this.switching && !this.checkpointLoading);
       }
     }.width('100%').padding(12).alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.wb_warning_bg'))
@@ -3199,7 +3473,14 @@ struct Index {
       const runningLabel = label.startsWith('正在') ? label : '正在' + label;
       return runningLabel + ' · 共 ' + items.length + ' 项操作';
     }
-    return '已完成 ' + items.length + ' 项操作 · ' + parts.join('、');
+    let failedCount = 0;
+    for (let i = 0; i < items.length; i += 1) {
+      if (items[i].status === 'error' || items[i].status === 'failed' || items[i].status === 'denied') {
+        failedCount += 1;
+      }
+    }
+    const failNote = failedCount > 0 ? ('（' + failedCount + ' 项失败）') : '';
+    return '已完成 ' + items.length + ' 项操作' + failNote + ' · ' + parts.join('、');
   }
 
   private toolPreviewLine(text: string): string {
@@ -3216,10 +3497,89 @@ struct Index {
   private singleToolSummary(message: ChatMessage): string {
     const label = message.toolName ? toolActionLabel(message.toolName) : (message.title ?? '工具调用');
     const preview = this.toolPreviewLine(message.text);
+    const dur = formatToolStepDuration(message.durationMs);
+    const durSuffix = dur ? ' (' + dur + ')' : '';
     const prefix = this.isToolActive(message) ?
       (label.startsWith('正在') ? label : '正在' + label) :
-      '已完成 · ' + label;
+      ((message.status === 'error' || message.status === 'failed') ? '失败 · ' : '已完成 · ') + label + durSuffix;
     return preview ? prefix + ' · ' + preview : prefix;
+  }
+
+  private collectWebSourcesForAssistant(message: ChatMessage): WebSourceEntry[] {
+    if (message.role !== MessageRole.Assistant) { return []; }
+    const idx = this.messages.findIndex((m: ChatMessage) => m.id === message.id);
+    if (idx < 0) { return []; }
+    const turnTools: TurnToolSourceInput[] = [];
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      const prev = this.messages[i];
+      if (prev.role === MessageRole.User) { break; }
+      if (prev.role === MessageRole.Tool) {
+        const sources: ToolWebSource[] = prev.webSources ? prev.webSources.map((s): ToolWebSource => {
+          return { url: s.url, title: s.title };
+        }) : [];
+        turnTools.push({
+          toolName: prev.toolName,
+          networkTarget: prev.networkTarget,
+          webSources: sources
+        });
+      }
+    }
+    return collectTurnWebSources(message.text, turnTools);
+  }
+
+  private collectDeliverablesForAssistant(message: ChatMessage): DeliverableArtifact[] {
+    if (message.role !== MessageRole.Assistant) { return []; }
+    const idx = this.messages.findIndex((m: ChatMessage) => m.id === message.id);
+    if (idx < 0) { return []; }
+    const touches: string[] = [];
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      const prev = this.messages[i];
+      if (prev.role === MessageRole.User) { break; }
+      if (prev.role === MessageRole.Tool && (prev.toolName === 'create_file' || prev.toolName === 'edit_file')) {
+        const m = /(?:创建新文件|编辑文件)\s+(\/[^\s\n]+)/.exec(prev.text);
+        if (m) { touches.push(m[1]); }
+      }
+    }
+    return extractDeliverableArtifacts(message.text, touches);
+  }
+
+  private async previewDeliverablePath(rawPath: string): Promise<void> {
+    const virtualPath = rawPath.startsWith('/') ? rawPath : '/' + rawPath;
+    const slash = virtualPath.lastIndexOf('/');
+    const fileName = slash >= 0 ? virtualPath.slice(slash + 1) : virtualPath;
+    this.openPanel('项目文件');
+    await this.loadFile({ path: virtualPath, fileName: fileName, isDirectory: false, isFile: true });
+  }
+
+  private async regenerateFromAssistantMessage(assistantMsgId: string): Promise<void> {
+    if (this.isBusy || this.switching) { return; }
+    const idx = this.messages.findIndex((m: ChatMessage) => m.id === assistantMsgId);
+    if (idx <= 0) { return; }
+    let userIdx = idx - 1;
+    while (userIdx >= 0 && this.messages[userIdx].role !== MessageRole.User) {
+      userIdx -= 1;
+    }
+    if (userIdx < 0) { return; }
+    const userMsg = this.messages[userIdx];
+    this.composer = userMsg.text;
+    this.draftImages = userMsg.images ? userMsg.images.slice() : [];
+    this.messages = this.messages.slice(0, userIdx);
+    this.queueSave();
+    await this.sendPrompt(false);
+  }
+
+  private sessionToolBreakdownText(): string {
+    const toolMsgs: SessionToolMessageInput[] = [];
+    for (let i = 0; i < this.messages.length; i += 1) {
+      if (this.messages[i].role === MessageRole.Tool) {
+        toolMsgs.push({ toolName: this.messages[i].toolName, status: this.messages[i].status });
+      }
+    }
+    const entries: ToolBreakdownEntry[] = collectSessionToolBreakdown(toolMsgs);
+    if (entries.length === 0) { return ''; }
+    const top = entries.slice(0, 5).map((e: ToolBreakdownEntry): string =>
+      e.toolName + ' ×' + e.calls + (e.failures > 0 ? ' (' + e.failures + ' 失败)' : ''));
+    return '\n工具分布：' + top.join(' · ');
   }
 
   private toggleToolGroup(groupKey: string, items: ChatMessage[]): void {
@@ -3518,6 +3878,11 @@ struct Index {
 
             if (this.isSingleToolExpanded(message)) {
               Column({ space: 6 }) {
+                if (message.networkTarget) {
+                  Text('目标：' + message.networkTarget)
+                    .fontSize(10).fontFamily('monospace').fontColor($r('app.color.wb_accent_text'))
+                    .copyOption(CopyOptions.LocalDevice);
+                }
                 Text(this.toolDisplayText(message)).width('100%').fontFamily('monospace')
                   .fontSize(12).lineHeight(18).fontColor($r('app.color.wb_text')).copyOption(CopyOptions.LocalDevice);
                 if (this.isLongToolOutput(message.text)) {
@@ -3544,7 +3909,14 @@ struct Index {
             showCopy: true,
             thinkingExpanded: this.isThinkingExpanded(message),
             isThinkingActive: this.isThinkingActive(message),
-            onToggleThinking: () => { this.toggleThinking(message.id); }
+            webSources: message.role === MessageRole.Assistant ? this.collectWebSourcesForAssistant(message) : [],
+            deliverables: message.role === MessageRole.Assistant ? this.collectDeliverablesForAssistant(message) : [],
+            modelLabel: message.modelLabel ?? '',
+            canRegenerate: message.role === MessageRole.Assistant && !this.isBusy && !this.switching,
+            onToggleThinking: () => { this.toggleThinking(message.id); },
+            onRegenerate: () => { this.regenerateFromAssistantMessage(message.id); },
+            onPreviewDeliverable: (p: string) => { this.previewDeliverablePath(p); },
+            onCreateFixTask: (md: string) => { this.createFixTaskFromDiagnosis(md); }
           });
         }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1).padding({ top: 2 });
@@ -3749,7 +4121,8 @@ struct Index {
           (this.sessionMetrics.toolDurationMs / 1000).toFixed(1) + 's · 首 Token ' +
           (this.sessionAverageTtftMs() > 0 ? this.sessionAverageTtftMs() + ' ms' : '未知') + ' · 输出速度 ' +
           this.sessionTpsText() + ' tok/s' +
-          ((this.sessionMetrics.failures ?? 0) > 0 ? (' · 失败 ' + (this.sessionMetrics.failures ?? 0) + ' 次') : ''))
+          ((this.sessionMetrics.failures ?? 0) > 0 ? (' · 失败 ' + (this.sessionMetrics.failures ?? 0) + ' 次') : '') +
+          this.sessionToolBreakdownText())
           .width('100%').padding(8).fontSize(11).fontColor($r('app.color.wb_secondary'))
           .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
       } else if (this.activeStatsTab === 'tokens') {
@@ -3907,6 +4280,33 @@ struct Index {
                 .accessibilityText('打开模型设置').onClick(() => this.showSettings('model'));
             }
             if (this.mode === 'local') {
+              Select(this.composerReasoningSelectOptions())
+                .value('思考: ' + reasoningEffortShortLabel(this.effectiveReasoningEffortForCurrentTask()))
+                .height(28).font({ size: 12 })
+                .fontColor(this.effectiveReasoningEffortForCurrentTask() !== 'auto'
+                  ? $r('app.color.wb_blue') : $r('app.color.wb_text'))
+                .backgroundColor($r('app.color.wb_surface')).borderRadius(14)
+                .border({
+                  width: 1,
+                  color: this.effectiveReasoningEffortForCurrentTask() !== 'auto'
+                    ? $r('app.color.wb_blue') : $r('app.color.wb_border'),
+                  radius: 14
+                })
+                .padding({ left: 8, right: 8 })
+                .onSelect((index: number) => {
+                  if (index >= 0 && index < REASONING_EFFORT_OPTIONS.length) {
+                    const chosen = REASONING_EFFORT_OPTIONS[index].id;
+                    const modelKey = normalizeContextModelId(this.effectiveModelForCurrentTask());
+                    if (modelKey) {
+                      const next: Record<string, string> = {};
+                      const keys = Object.keys(this.composerReasoningEfforts);
+                      for (const k of keys) { next[k] = this.composerReasoningEfforts[k]; }
+                      next[modelKey] = chosen;
+                      this.composerReasoningEfforts = next;
+                    }
+                    this.queueSave();
+                  }
+                });
               Button(this.accessMode === ACCESS_MODE_FULL_ACCESS ? '允许完全访问' : '逐项确认', { type: ButtonType.Normal })
                 .height(28).fontSize(11).fontWeight(FontWeight.Medium)
                 .padding({ left: 10, right: 10 }).borderRadius(14)
@@ -4149,6 +4549,76 @@ struct Index {
       .join('\n');
   }
 
+  private async forceResumeCheckpoint(state: LocalRunState): Promise<void> {
+    if (this.mode !== 'local' || this.isBusy || this.switching || !this.localTransport || !this.session) { return; }
+    const threadId = this.session.currentThread();
+    if (!threadId) { return; }
+    try {
+      await this.localTransport.discardCheckpoint(threadId, state.runId, state.revision);
+    } catch (_) {
+      // Best-effort discard even if revision drifted.
+    }
+    this.checkpointState = undefined;
+    this.checkpointError = '';
+    const receipts: ContinuationReceiptInput[] = state.receipts.map((r: LocalRunReceipt): ContinuationReceiptInput => {
+      return { tool: r.tool, target: r.path, result: r.status + (r.exitCode !== undefined ? ' exit=' + r.exitCode : '') };
+    });
+    const contMessages: ContinuationMessageInput[] = this.messages.map((m: ChatMessage): ContinuationMessageInput => {
+      return { role: m.role, text: m.text, title: m.title, status: m.status, toolName: m.toolName };
+    });
+    const handoffPrompt = buildHarmonyInterruptedContinuationPrompt({
+      messages: contMessages,
+      userFollowUp: '请基于当前工作区状态继续完成未结束的任务。',
+      currentModel: this.effectiveModelForCurrentTask(),
+      interruptionReason: state.pending ? ('上次写入待核对：' + state.pending.path) : (state.feedback || '用户触发降级强制续跑'),
+      receipts: receipts,
+      planText: state.plan,
+      partialAssistantText: state.draft
+    });
+    this.appendMessage({
+      id: 'force-resume-' + Date.now(),
+      role: MessageRole.Tool,
+      title: '恢复已强制降级继续',
+      text: '已跳过原断点严格校验，携带 ' + receipts.length + ' 项已完成回执切换为续跑上下文继续执行。'
+    });
+    this.composer = handoffPrompt;
+    await this.sendPrompt(false);
+  }
+
+  private async resolveVisionRouteForModel(activeModel: string): Promise<StoredModelProfile | undefined> {
+    const wantedVision = this.visionModel.trim();
+    if (wantedVision) {
+      const exact = this.profiles.find((p: StoredModelProfile) =>
+        p.model.trim().toLowerCase() === wantedVision.toLowerCase() && p.baseUrl !== this.baseUrl);
+      if (exact) { return exact; }
+      return undefined;
+    }
+    if (!supportsVisionModelId(activeModel, this.provider, this.protocol)) {
+      return this.profiles.find((p: StoredModelProfile) =>
+        supportsVisionModelId(p.model, p.provider, p.protocol));
+    }
+    return undefined;
+  }
+
+  private shouldInjectInterruptedContinuation(promptText: string, history: ChatMessage[]): boolean {
+    if (!isContinuationControlPrompt(promptText) || history.length === 0) {
+      return false;
+    }
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      const m = history[i];
+      if (m.role === MessageRole.System && (m.text.includes('失败') || m.text.includes('取消') || m.text.includes('中断'))) {
+        return true;
+      }
+      if (m.role === MessageRole.Tool && (m.status === 'error' || m.status === 'failed')) {
+        return true;
+      }
+      if (m.role === MessageRole.Assistant && m.text.trim().length > 0) {
+        return false;
+      }
+    }
+    return false;
+  }
+
   private async sendPrompt(fromQueue: boolean = false, resume?: LocalRunState): Promise<void> {
     if (this.isBusy || this.switching || !this.session || this.checkpointLoading || this.checkpointError) { return; }
     if (resume) {
@@ -4228,13 +4698,28 @@ struct Index {
           .map((r: AlwaysAllowRule): string => r.key);
         const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
         const effectiveNetTargets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
+        const visionProfile = attachments.length > 0 ? await this.resolveVisionRouteForModel(activeModel) : undefined;
+        let visionApiKey = '';
+        if (visionProfile && visionProfile.hasSavedKey && this.store) {
+          try { visionApiKey = await this.store.loadKey(visionProfile.baseUrl); } catch (_) {}
+        }
+        const resolvedVisionModel = this.visionModel.trim() || visionProfile?.model || undefined;
         transport!.configure({
           baseUrl: endpoint,
           endpointOverride: this.endpointOverride || undefined,
+          provider: this.provider,
+          protocol: this.protocol,
           model: activeModel,
+          visionModel: resolvedVisionModel,
+          visionEndpoint: visionProfile ? (visionProfile.endpointOverride || visionProfile.baseUrl) : undefined,
+          visionApiKey: visionApiKey || undefined,
+          visionProvider: visionProfile?.provider,
+          visionProtocol: visionProfile?.protocol,
+          visionReasoningEffort: visionProfile?.reasoningEffort,
           apiKey: key,
           maxOutputTokens: this.maxOutputTokens || undefined,
           sessionHeader: this.sessionHeader || undefined,
+          reasoningEffort: this.effectiveReasoningEffortForCurrentTask(),
           contextLimitTokens: this.currentContextLimitTokens(),
           accessMode: this.accessMode,
           alwaysAllowKeys: allowKeys,
@@ -4242,9 +4727,11 @@ struct Index {
           execBridgeUrl: this.execBridgeUrl || undefined,
           execBridgeToken: this.execBridgeToken || undefined,
           taskBudget: this.taskBudget,
-          jev: jev
+          jev: jev,
+          diagnosticTasksProvider: () => this.collectDiagnosableTasks()
         });
-        preparedRunId = transport!.prepareTurn(history, combinedInstructions, images);
+        const imageNames = attachments.map((item: ImageAttachment): string => item.name);
+        preparedRunId = transport!.prepareTurn(history, combinedInstructions, images, imageNames);
       }
       this.inputNotice = '';
       this.resumingTurn = resume !== undefined;
@@ -4280,7 +4767,18 @@ struct Index {
         this.replaceAnswerId = '';
         this.preparingTurn = false;
         if (keepFocus) { this.requestComposerFocus(20); }
-        await session.sendPrompt(prompt);
+        let wirePrompt = prompt;
+        if (this.mode === 'local' && this.shouldInjectInterruptedContinuation(prompt, history)) {
+          const contMessages: ContinuationMessageInput[] = history.map((m: ChatMessage): ContinuationMessageInput => {
+            return { role: m.role, text: m.text, title: m.title, status: m.status, toolName: m.toolName };
+          });
+          wirePrompt = buildHarmonyInterruptedContinuationPrompt({
+            messages: contMessages,
+            userFollowUp: prompt,
+            currentModel: activeModel
+          });
+        }
+        await session.sendPrompt(wirePrompt);
       }
     } catch (error) {
       if (sendId !== this.sendSequence || !this.pageActive) { return; }
@@ -4475,6 +4973,7 @@ struct Index {
     this.transcriptAutoScroll = true;
     this.composer = '';
     this.composerModel = '';
+    this.composerReasoningEfforts = {};
     this.draftImages = [];
     this.queued = [];
     this.lastUsage = undefined;
@@ -4699,6 +5198,7 @@ struct Index {
           role: MessageRole.Tool,
           title: event.toolName ? toolActionLabel(event.toolName) : '工具调用',
           toolName: event.toolName,
+          networkTarget: event.networkTarget,
           runId: this.activeRunId || undefined,
           text: event.command ?? event.text ?? '正在调用工具'
         });
@@ -4742,6 +5242,38 @@ struct Index {
           this.finishActiveTool(completedToolId);
           const startedAt = this.toolStartMap.get(completedToolId) ?? this.toolStartMs;
           this.toolStartMap.delete(completedToolId);
+          const computedDuration = event.durationMs ?? (startedAt > 0 ? Math.max(1, Date.now() - startedAt) : undefined);
+          let parsedSources: ToolWebSource[] | undefined = undefined;
+          if (event.webSourcesJson) {
+            try { parsedSources = JSON.parse(event.webSourcesJson) as ToolWebSource[]; } catch (_) {}
+          }
+          const summaryStr = event.text ?? '';
+          const failedTool = summaryStr.indexOf('失败') >= 0 || summaryStr.indexOf('未匹配') >= 0 ||
+            summaryStr.indexOf('熔断') >= 0 || summaryStr.indexOf('用户已拒绝') >= 0;
+          const idx = this.messages.findIndex((m: ChatMessage) => m.id === completedToolId);
+          if (idx >= 0) {
+            const target = this.messages[idx];
+            const updated: ChatMessage = {
+              id: target.id,
+              role: target.role,
+              text: target.text,
+              title: target.title,
+              status: failedTool ? 'failed' : 'ok',
+              images: target.images,
+              thinkingText: target.thinkingText,
+              thinkingDurationMs: target.thinkingDurationMs,
+              toolName: target.toolName ?? event.toolName,
+              createdAtMs: target.createdAtMs,
+              runId: target.runId,
+              durationMs: computedDuration,
+              networkTarget: event.networkTarget ?? target.networkTarget,
+              webSources: parsedSources ?? target.webSources,
+              modelLabel: target.modelLabel
+            };
+            const nextMsgs = this.messages.slice();
+            nextMsgs[idx] = updated;
+            this.messages = nextMsgs;
+          }
           if (startedAt > 0) {
             const toolElapsed = Math.max(1, Date.now() - startedAt);
             this.toolStartMs = 0;
@@ -4936,7 +5468,8 @@ struct Index {
         role: MessageRole.Assistant,
         title: 'dda',
         text: updatedText,
-        runId: this.activeRunId || undefined
+        runId: this.activeRunId || undefined,
+        modelLabel: this.mode === 'local' ? (this.effectiveModelForCurrentTask() || undefined) : undefined
       });
     } else {
       const existing: ChatMessage = next[index];
@@ -4950,7 +5483,8 @@ struct Index {
         images: existing.images,
         thinkingText: existing.thinkingText,
         thinkingDurationMs: existing.thinkingDurationMs,
-        runId: existing.runId
+        runId: existing.runId,
+        modelLabel: existing.modelLabel ?? (this.mode === 'local' ? (this.effectiveModelForCurrentTask() || undefined) : undefined)
       };
     }
     const inlineState = splitInlineThinking(updatedText);
@@ -4977,7 +5511,10 @@ struct Index {
           toolName: existing.toolName,
           text: existing.text + (event.text ?? ''),
           status: existing.status,
-          runId: existing.runId
+          runId: existing.runId,
+          durationMs: existing.durationMs,
+          networkTarget: existing.networkTarget,
+          webSources: existing.webSources
         };
         this.messages = next;
         this.scheduleScrollToBottom();

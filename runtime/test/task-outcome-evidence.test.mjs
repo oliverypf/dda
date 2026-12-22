@@ -35,6 +35,12 @@ test('the exact answer must match and must have no actions', () => {
   assert.equal(directResponseSatisfied('描述这张图片', '已收到图片。', [{}], []), false);
   assert.equal(directResponseSatisfied('描述这张图片', '无法查看图片。', [{}], []), false);
   assert.equal(directResponseSatisfied('描述这张图片', '左上角有一个红色圆形。', [{}], []), true);
+  assert.equal(directResponseSatisfied('这张图里有什么设置项？', '设置页提供了默认视觉模型选择框。', [{}], []), true);
+  assert.equal(directResponseSatisfied('What settings are shown in this screenshot?', 'The settings page shows a default vision model dropdown.', [{}], []), true);
+  assert.equal(directResponseSatisfied('参考这张截图修改 src/main.ts', '已经改好了。', [{}], []), false);
+  assert.equal(directResponseSatisfied('根据这张截图帮我修复这个 bug', '已修复。', [{}], []), false);
+  assert.equal(directResponseSatisfied('Fix the error shown in this screenshot', 'Fixed.', [{}], []), false);
+  assert.equal(directResponseSatisfied('这张图里的代码在仓库哪个文件里？', '在 src/main.ts。', [{}], []), false);
   assert.equal(directResponseSatisfied('reply with ok', 'ok', [], [{ name: 'shell.execute' }]), false);
 });
 

@@ -32,7 +32,7 @@ test('passes Responses function definitions and assembles argument deltas', asyn
     const payload = JSON.parse(Buffer.concat(body).toString('utf8'));
     assert.deepEqual(payload.tools, [{
       type: 'function',
-      name: 'hmc_workspace_x2e_read',
+      name: 'workspace__read',
       description: tool.description,
       parameters: tool.inputSchema
     }]);
@@ -75,7 +75,7 @@ test('passes Chat Completions function definitions and assembles tool-call delta
     assert.deepEqual(payload.tools, [{
       type: 'function',
       function: {
-          name: 'hmc_workspace_x2e_read',
+          name: 'workspace__read',
         description: tool.description,
         parameters: tool.inputSchema
       }
@@ -146,7 +146,7 @@ test('serializes Responses assistant tool calls and function outputs for a follo
     const payload = JSON.parse(Buffer.concat(body).toString('utf8'));
     assert.deepEqual(payload.input, [
       { role: 'user', content: [{ type: 'input_text', text: 'read README' }] },
-      { type: 'function_call', call_id: 'call_3', name: 'hmc_workspace_x2e_read', arguments: '{"path":"README.md"}' },
+      { type: 'function_call', call_id: 'call_3', name: 'workspace__read', arguments: '{"path":"README.md"}' },
       { type: 'function_call_output', call_id: 'call_3', output: '{"path":"README.md","content":"ok"}' }
     ]);
     response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -185,7 +185,7 @@ test('serializes Chat Completions assistant tool calls and tool messages for a f
     assert.deepEqual(payload.messages, [
       { role: 'user', content: 'read README' },
       { role: 'assistant', content: null, tool_calls: [{
-        id: 'call_4', type: 'function', function: { name: 'hmc_workspace_x2e_read', arguments: '{"path":"README.md"}' }
+        id: 'call_4', type: 'function', function: { name: 'workspace__read', arguments: '{"path":"README.md"}' }
       }] },
       { role: 'tool', tool_call_id: 'call_4', content: '{"path":"README.md","content":"ok"}' }
     ]);

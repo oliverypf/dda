@@ -292,26 +292,73 @@ export async function renderDramaVideo(html, {
     });
     const page = await context.newPage();
 
+    const masterUrl = 'http://localhost/__dda_drama_master__/master.html';
+    const localFaviconUrl = 'http://localhost/favicon.ico';
+    await page.route('http://localhost/**', async (route) => {
+      const url = route.request().url();
+      if (url === masterUrl) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: html
+        });
+        return;
+      }
+      if (url === localFaviconUrl) {
+        await route.fulfill({ status: 204, body: '' });
+        return;
+      }
+      await route.abort();
+    });
+
     const pageErrors = [];
     const externalRequests = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
     page.on('request', (req) => {
       const url = req.url();
+      if (url === masterUrl || url === localFaviconUrl) return;
       if (/^https?:\/\//i.test(url)) externalRequests.push(url);
     });
 
-    await page.goto(pathToFileURL(htmlFile).href, { waitUntil: 'load', timeout: 30000 });
+    await page.goto(masterUrl, { waitUntil: 'load', timeout: 30000 });
     await page.waitForFunction(() => Boolean(window.__dramaController), { timeout: 10000 });
+
+    const visualAudit = verify
+      ? await page.evaluate(() => (typeof window.__dramaController?.auditVisualLayout === 'function'
+          ? window.__dramaController.auditVisualLayout()
+          : null))
+      : null;
 
     const mimeTypes = format === 'webm' ? [...WEBM_MIME_CANDIDATES] : [...MP4_MIME_CANDIDATES];
     const renderTimeoutMs = Math.max(45000, Math.round((durationSec + 25) * 1000));
 
-    const downloadPromise = page.waitForEvent('download', { timeout: renderTimeoutMs });
-    const recordMeta = await page.evaluate(
-      (opts) => window.__dramaController.recordVideo(opts),
-      { mimeTypes, videoBitsPerSecond, audioBitsPerSecond, downloadFilename: outName }
-    );
-    const download = await downloadPromise;
+    let recordMeta;
+    let download;
+    if (format === 'mp4') {
+      try {
+        const fastDownloadPromise = page.waitForEvent('download', { timeout: renderTimeoutMs });
+        recordMeta = await page.evaluate(
+          (opts) => window.__dramaController.encodeFastMp4(opts),
+          { videoBitsPerSecond, audioBitsPerSecond, downloadFilename: outName }
+        );
+        download = await fastDownloadPromise;
+      } catch {
+        // Fall back seamlessly to real-time MediaRecorder if WebCodecs is unavailable on this host
+        const fallbackDownloadPromise = page.waitForEvent('download', { timeout: renderTimeoutMs });
+        recordMeta = await page.evaluate(
+          (opts) => window.__dramaController.recordVideo(opts),
+          { mimeTypes, videoBitsPerSecond, audioBitsPerSecond, downloadFilename: outName }
+        );
+        download = await fallbackDownloadPromise;
+      }
+    } else {
+      const downloadPromise = page.waitForEvent('download', { timeout: renderTimeoutMs });
+      recordMeta = await page.evaluate(
+        (opts) => window.__dramaController.recordVideo(opts),
+        { mimeTypes, videoBitsPerSecond, audioBitsPerSecond, downloadFilename: outName }
+      );
+      download = await downloadPromise;
+    }
     await download.saveAs(outFile);
 
     const videoBuffer = await readFile(outFile);
@@ -343,7 +390,7 @@ export async function renderDramaVideo(html, {
       pageErrors,
       externalRequests,
       mediaCheck: {
-        status: (container.validContainer && pageErrors.length === 0 && externalRequests.length === 0 && (!playbackCheck || playbackCheck.ok))
+        status: (container.validContainer && pageErrors.length === 0 && externalRequests.length === 0 && (!playbackCheck || playbackCheck.ok) && (!visualAudit || visualAudit.ok))
           ? 'PASS'
           : 'ISSUES_FOUND',
         containerValid: container.validContainer,
@@ -351,6 +398,7 @@ export async function renderDramaVideo(html, {
         hasAudioTrack: container.hasAudioTrack,
         pageErrorCount: pageErrors.length,
         externalRequestCount: externalRequests.length,
+        ...(visualAudit ? { visualAudit } : {}),
         ...(playbackCheck ? { playback: playbackCheck } : {})
       }
     };
@@ -418,16 +466,20 @@ export async function verifyDramaMasterHtml(html, {
         }
         maxDiff = Math.max(maxDiff, d / frames[i].sample.length);
       }
+      const visualAudit = typeof window.__dramaController?.auditVisualLayout === 'function'
+        ? window.__dramaController.auditVisualLayout()
+        : null;
       return {
         info: window.__dramaController.getInfo(),
         minLuma: Math.min(...frames.map((f) => f.meanLuma)),
         maxLuma: Math.max(...frames.map((f) => f.meanLuma)),
-        maxFrameDelta: Number(maxDiff.toFixed(2))
+        maxFrameDelta: Number(maxDiff.toFixed(2)),
+        ...(visualAudit ? { visualAudit } : {})
       };
     }, { dur: durationSec });
 
     await context.close().catch(() => {});
-    const ok = pageErrors.length === 0 && externalRequests.length === 0 && probe.maxLuma > 8 && probe.maxFrameDelta > 2.5;
+    const ok = pageErrors.length === 0 && externalRequests.length === 0 && probe.maxLuma > 8 && probe.maxFrameDelta > 2.5 && (!probe.visualAudit || probe.visualAudit.ok);
     return {
       status: ok ? 'PASS' : 'ISSUES_FOUND',
       engine: launched.engine,

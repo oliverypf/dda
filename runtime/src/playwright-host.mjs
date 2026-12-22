@@ -168,7 +168,7 @@ export const registerPlaywrightTools = (registry, worker, { leaseProvider, monit
     },
     readOnly: false,
     metadata: { actionClass: 'SIDE_EFFECT', capability: CAPABILITIES.NETWORK, isolation: 'child-process-browser-context' },
-    handler: async ({ url, maxChars = 32768, timeoutMs = 15000, keepSession, persistentProfile, includeInteractive, waitForSelector }) => {
+    handler: async ({ url, maxChars = 32768, timeoutMs = 15000, keepSession, persistentProfile, includeInteractive, waitForSelector }, context) => {
       let lease;
       let request = { method: 'GET', path: '/' };
       try {
@@ -177,8 +177,9 @@ export const registerPlaywrightTools = (registry, worker, { leaseProvider, monit
         }
         request = await assertAndAuthorizeUrl(url);
         const capability = CAPABILITIES.NETWORK;
+        const leaseContext = { ...context, toolName: 'browser.open' };
         try {
-          lease = await leaseProvider?.({ capability, request });
+          lease = await leaseProvider?.({ capability, request, context: leaseContext });
           if (typeof leaseProvider === 'function' && !lease) throw new Error('SAFETY_LEASE_REQUIRED');
           if (monitor && typeof monitor.authorize === 'function') await monitor.authorize(ACTIONS.NETWORK, request, lease);
           await onLeaseStarted?.({ capability, request, lease });
@@ -230,14 +231,16 @@ export const registerPlaywrightTools = (registry, worker, { leaseProvider, monit
       },
       readOnly: false,
       metadata: { actionClass: 'SIDE_EFFECT', capability: CAPABILITIES.NETWORK, isolation: 'child-process-browser-context' },
-      handler: async ({ action, ref, selector, text, value, key, deltaY, fullPage, maxChars = 32768, timeoutMs = 15000, includeInteractive = true }) => {
+      handler: async ({ action, ref, selector, text, value, key, deltaY, fullPage, maxChars = 32768, timeoutMs = 15000, includeInteractive = true }, context) => {
         let lease;
         const capability = CAPABILITIES.NETWORK;
         const request = lastOpenedRequest ?? { host: 'browser.session', scheme: 'https', method: 'GET', path: '/' };
+        const browserAction = [action, ref || selector || text || key].filter(Boolean).join(' ').slice(0, 160);
+        const leaseContext = { ...context, toolName: 'browser.interact', ...(browserAction ? { browserAction } : {}) };
         try {
           if (!lastOpenedRequest) throw new Error('BROWSER_SESSION_NOT_OPEN');
           try {
-            lease = await leaseProvider?.({ capability, request });
+            lease = await leaseProvider?.({ capability, request, context: leaseContext });
             if (typeof leaseProvider === 'function' && !lease) throw new Error('SAFETY_LEASE_REQUIRED');
             if (monitor && typeof monitor.authorize === 'function') await monitor.authorize(ACTIONS.NETWORK, request, lease);
             await onLeaseStarted?.({ capability, request, lease });

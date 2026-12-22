@@ -1,11 +1,47 @@
 import { randomBytes } from 'node:crypto';
+import dns from 'node:dns';
 import { open, readFile, rename, unlink } from 'node:fs/promises';
+import net from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 
 // Provider model catalog: fetch + multi-select write-back.
 // This module never calls the desktop `save_model_config` command and never
 // rewrites route fields. Confirmation replaces one providerKey's models only.
 
 export const CATALOG_FETCH_TIMEOUT_MS = 30_000;
+const CATALOG_FETCH_MAX_RETRIES = 3;
+const CATALOG_FETCH_RETRY_DELAY_MS = 300;
+const CATALOG_ATTEMPT_TIMEOUT_MS = 8_000;
+const RETRYABLE_CATALOG_HTTP = new Set([408, 429, 502, 503, 504]);
+const TIMEOUT_FETCH_CODES = new Set([
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT'
+]);
+const RESET_FETCH_CODES = new Set([
+  'ECONNRESET',
+  'EPIPE',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CLOSED'
+]);
+const DNS_FETCH_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN']);
+const UNREACHABLE_FETCH_CODES = new Set(['ENETUNREACH', 'EHOSTUNREACH']);
+const TLS_FETCH_CODES = new Set([
+  'CERT_HAS_EXPIRED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'ERR_TLS_CERT_ALTNAME_INVALID'
+]);
+const TRANSIENT_FETCH_CODES = new Set([
+  ...TIMEOUT_FETCH_CODES,
+  ...RESET_FETCH_CODES,
+  'ECONNREFUSED',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH'
+]);
 export const CATALOG_MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,239}$/;
 export const MAX_CATALOG_MODELS = 256;
 const MAX_CONFIG_BYTES = 32 * 1024;
@@ -375,13 +411,72 @@ export const validateProviderModelCatalogs = (input) => {
   });
 };
 
+// Match model-openai.mjs on Windows so an unreachable IPv6 address does not
+// consume the connect budget when fetching `/models`.
+const preferStableCatalogConnect = () => {
+  if (process.platform !== 'win32') return;
+  dns.setDefaultResultOrder('ipv4first');
+  if (typeof net.setDefaultAutoSelectFamily === 'function') {
+    net.setDefaultAutoSelectFamily(false);
+  }
+};
+
+const extractCatalogFetchErrorCode = (error) => {
+  const candidates = [
+    error?.code,
+    error?.cause?.code,
+    ...(Array.isArray(error?.cause?.errors) ? error.cause.errors.map((item) => item?.code) : []),
+    ...(Array.isArray(error?.errors) ? error.errors.map((item) => item?.code) : [])
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return '';
+};
+
+const isRetryableCatalogFetchError = (error, timedOutByAttemptBudget) => {
+  if (timedOutByAttemptBudget) return true;
+  if (!error) return false;
+  if (error instanceof TypeError) return true;
+  if (error.name === 'TimeoutError') return true;
+  return TRANSIENT_FETCH_CODES.has(extractCatalogFetchErrorCode(error));
+};
+
+const formatCatalogFetchError = (error) => {
+  const code = extractCatalogFetchErrorCode(error);
+  if (TIMEOUT_FETCH_CODES.has(code)) {
+    return `获取可用模型超时（${code}，请检查网络或代理设置）。`;
+  }
+  if (error?.name === 'AbortError' || error?.name === 'TimeoutError') {
+    return '获取可用模型超时。';
+  }
+  if (RESET_FETCH_CODES.has(code)) {
+    return `获取可用模型失败（连接被重置 ${code}，请检查网络或代理设置）。`;
+  }
+  if (code === 'ECONNREFUSED') {
+    return '获取可用模型失败（连接被拒绝 ECONNREFUSED，请检查代理或模型地址）。';
+  }
+  if (DNS_FETCH_CODES.has(code)) {
+    return `获取可用模型失败（域名解析失败 ${code}，请检查网络或 DNS）。`;
+  }
+  if (UNREACHABLE_FETCH_CODES.has(code)) {
+    return `获取可用模型失败（网络不可达 ${code}，请检查网络或代理设置）。`;
+  }
+  if (TLS_FETCH_CODES.has(code)) {
+    return `获取可用模型失败（TLS 证书校验失败 ${code}）。`;
+  }
+  return '获取可用模型失败。';
+};
+
 export const fetchProviderModels = async ({
   route,
   headers,
   env = {},
   fetchImpl,
   createSessionId,
-  timeoutMs = CATALOG_FETCH_TIMEOUT_MS
+  timeoutMs = CATALOG_FETCH_TIMEOUT_MS,
+  retries = CATALOG_FETCH_MAX_RETRIES,
+  retryDelayMs = CATALOG_FETCH_RETRY_DELAY_MS
 } = {}) => {
   let target;
   try {
@@ -403,35 +498,75 @@ export const fetchProviderModels = async ({
   if (sessionHeader && typeof sessionId === 'string' && sessionId) requestHeaders[sessionHeader] = sessionId;
   requestHeaders.authorization = `Bearer ${apiKey}`;
   requestHeaders.accept = 'application/json';
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetchImpl(target.modelsUrl, {
-      method: 'GET',
-      headers: requestHeaders,
-      signal: controller.signal
-    });
-    if (!response?.ok) {
-      const status = Number(response?.status) || 0;
-      return { ok: false, error: status ? `获取可用模型失败（HTTP ${status}）。` : '获取可用模型失败。' };
-    }
-    let payload;
+  preferStableCatalogConnect();
+  const maxRetries = Number.isInteger(retries) && retries >= 0 ? retries : CATALOG_FETCH_MAX_RETRIES;
+  const baseDelayMs = Number.isFinite(retryDelayMs) && retryDelayMs >= 0 ? retryDelayMs : CATALOG_FETCH_RETRY_DELAY_MS;
+  const deadline = Date.now() + Math.max(1, Number(timeoutMs) || CATALOG_FETCH_TIMEOUT_MS);
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return { ok: false, error: '获取可用模型超时。' };
+    const hasRetryLeft = attempt < maxRetries;
+    const perAttemptMs = hasRetryLeft && remainingMs > 2000
+      ? Math.min(remainingMs, CATALOG_ATTEMPT_TIMEOUT_MS)
+      : remainingMs;
+    const attemptBudgetLimited = perAttemptMs < remainingMs;
+    const controller = new AbortController();
+    let timedOutThisAttempt = false;
+    const timer = setTimeout(() => {
+      timedOutThisAttempt = true;
+      controller.abort();
+    }, perAttemptMs);
+    let response;
     try {
-      payload = typeof response.json === 'function' ? await response.json() : undefined;
-    } catch {
-      return { ok: false, error: '获取可用模型失败：响应不是 JSON。' };
+      response = await fetchImpl(target.modelsUrl, {
+        method: 'GET',
+        headers: requestHeaders,
+        signal: controller.signal
+      });
+    } catch (error) {
+      clearTimeout(timer);
+      const timedOutByAttemptBudget = timedOutThisAttempt && attemptBudgetLimited && deadline - Date.now() > 0;
+      if (hasRetryLeft && isRetryableCatalogFetchError(error, timedOutByAttemptBudget)) {
+        const waitMs = Math.min(baseDelayMs * (attempt + 1), Math.max(0, deadline - Date.now() - 50));
+        if (waitMs > 0) await delay(waitMs);
+        if (deadline - Date.now() > 0) continue;
+      }
+      return { ok: false, error: formatCatalogFetchError(error) };
     }
-    const parsed = parseRemoteModelList(payload);
-    if (!parsed.ok) return { ok: false, error: redactCatalogError(parsed.error) };
-    return { ok: true, providerKey: target.providerKey, modelsUrl: target.modelsUrl, remote: parsed.remote };
-  } catch (error) {
-    if (error?.name === 'AbortError' || error?.name === 'TimeoutError') {
-      return { ok: false, error: '获取可用模型超时。' };
+    try {
+      if (!response?.ok) {
+        const status = Number(response?.status) || 0;
+        if (hasRetryLeft && RETRYABLE_CATALOG_HTTP.has(status) && deadline - Date.now() > 0) {
+          await response?.body?.cancel?.().catch(() => {});
+          const waitMs = Math.min(baseDelayMs * (attempt + 1), Math.max(0, deadline - Date.now() - 50));
+          if (waitMs > 0) await delay(waitMs);
+          if (deadline - Date.now() > 0) continue;
+        }
+        return { ok: false, error: status ? `获取可用模型失败（HTTP ${status}）。` : '获取可用模型失败。' };
+      }
+      let payload;
+      try {
+        payload = typeof response.json === 'function' ? await response.json() : undefined;
+      } catch (error) {
+        if (error?.name === 'AbortError' || error?.name === 'TimeoutError') {
+          if (hasRetryLeft && timedOutThisAttempt && attemptBudgetLimited && deadline - Date.now() > 0) {
+            const waitMs = Math.min(baseDelayMs * (attempt + 1), Math.max(0, deadline - Date.now() - 50));
+            if (waitMs > 0) await delay(waitMs);
+            if (deadline - Date.now() > 0) continue;
+          }
+          return { ok: false, error: '获取可用模型超时。' };
+        }
+        return { ok: false, error: '获取可用模型失败：响应不是 JSON。' };
+      }
+      const parsed = parseRemoteModelList(payload);
+      if (!parsed.ok) return { ok: false, error: redactCatalogError(parsed.error) };
+      return { ok: true, providerKey: target.providerKey, modelsUrl: target.modelsUrl, remote: parsed.remote };
+    } finally {
+      clearTimeout(timer);
     }
-    return { ok: false, error: '获取可用模型失败。' };
-  } finally {
-    clearTimeout(timer);
   }
+  return { ok: false, error: '获取可用模型失败。' };
 };
 
 const pickerRowsForClient = (rows) => rows.map((row) => ({

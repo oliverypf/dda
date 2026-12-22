@@ -73,12 +73,61 @@ export const deepSeekToolDefinitions = (tools) => {
     }
   }));
 };
+const VALID_REASONING_EFFORTS = new Set(['off', 'low', 'high', 'max']);
+
+export const normalizeDeepSeekReasoningEffort = (value) => {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized || normalized === 'auto') return undefined;
+  if (normalized === 'none' || normalized === 'off') return 'off';
+  if (normalized === 'minimal' || normalized === 'low') return 'low';
+  // DeepSeek harness exposes off | low | high | max; map medium onto its
+  // standard high reasoning tier so explicit user selection never throws.
+  if (normalized === 'medium' || normalized === 'high') return 'high';
+  if (normalized === 'max') return 'max';
+  return undefined;
+};
+
+export const resolveDeepSeekThinkingPolicy = ({ thinking, reasoningEffort, env = process.env } = {}) => {
+  const rawMode = String(thinking ?? env?.DDA_DEEPSEEK_THINKING ?? 'auto').trim().toLowerCase();
+  const explicitEffort = normalizeDeepSeekReasoningEffort(reasoningEffort ?? env?.DDA_DEEPSEEK_REASONING_EFFORT);
+  if (rawMode === 'disabled' || rawMode === 'off' || rawMode === '0' || rawMode === 'false') {
+    return {
+      mode: 'disabled',
+      adapterThinking: 'disabled',
+      defaultEffort: 'off',
+      allowDynamic: false
+    };
+  }
+  if (rawMode === 'enabled' || rawMode === 'on' || rawMode === '1' || rawMode === 'true') {
+    return {
+      mode: 'enabled',
+      adapterThinking: 'enabled',
+      defaultEffort: explicitEffort && explicitEffort !== 'off' ? explicitEffort : 'low',
+      allowDynamic: true
+    };
+  }
+  // Auto mode: keep default rounds fast (`reasoningEffort: 'off'`), while
+  // leaving adapter `thinking` unset so escalated rounds can dynamically opt in
+  // via per-request `reasoningEffort` ('low' | 'high' | 'max').
+  return {
+    mode: 'auto',
+    adapterThinking: undefined,
+    defaultEffort: explicitEffort ?? 'off',
+    allowDynamic: true
+  };
+};
+
 const modelPlugin = (options) => cordisPlugin((ctx) => {
+  const thinkingPolicy = resolveDeepSeekThinkingPolicy({
+    thinking: options.thinking,
+    reasoningEffort: options.reasoningEffort
+  });
   const config = resolveAdapterOptions({
     apiKeyEnv: options.apiKeyEnv ?? 'DEEPSEEK_API_KEY',
     baseURL: options.baseURL,
-    thinking: 'disabled',
-    reasoningEffort: 'off',
+    ...(thinkingPolicy.adapterThinking ? { thinking: thinkingPolicy.adapterThinking } : {}),
+    reasoningEffort: thinkingPolicy.defaultEffort,
     maxTokens: options.maxTokens ?? 8192,
     models: [{ id: options.model }]
   });
@@ -98,6 +147,17 @@ const modelPlugin = (options) => cordisPlugin((ctx) => {
     model: options.model,
     async *stream(rawRequest) {
       const { request } = redactPromptRequest(rawRequest);
+      const requestedEffort = normalizeDeepSeekReasoningEffort(request.reasoningEffort);
+      const perRequestEffort = thinkingPolicy.allowDynamic && requestedEffort !== undefined && VALID_REASONING_EFFORTS.has(requestedEffort)
+        ? requestedEffort
+        : undefined;
+      const requestedMaxTokens = Number.isInteger(request.maxTokens) && request.maxTokens > 0
+        ? request.maxTokens
+        : undefined;
+      const requestedTemperature = typeof request.temperature === 'number'
+        && Number.isFinite(request.temperature) && request.temperature >= 0 && request.temperature <= 2
+        ? request.temperature
+        : undefined;
       try {
         for await (const chunk of ctx.llm.stream({
           provider,
@@ -105,6 +165,9 @@ const modelPlugin = (options) => cordisPlugin((ctx) => {
           system: request.system,
           messages: encodeDeepSeekMessages(request.messages),
           ...(Array.isArray(request.tools) ? { tools: deepSeekToolDefinitions(request.tools) } : {}),
+          ...(perRequestEffort !== undefined ? { reasoningEffort: perRequestEffort } : {}),
+          ...(requestedMaxTokens !== undefined ? { maxTokens: requestedMaxTokens } : {}),
+          ...(requestedTemperature !== undefined ? { temperature: requestedTemperature } : {}),
           ...(request.signal ? { signal: request.signal } : {})
         })) {
           if (chunk && typeof chunk === 'object') {
@@ -135,7 +198,9 @@ export const createDeepSeekModelPlugins = (options) => [
     model: options.model,
     baseURL: options.baseURL,
     apiKeyEnv: options.apiKeyEnv,
-    maxTokens: options.maxTokens
+    maxTokens: options.maxTokens,
+    thinking: options.thinking,
+    reasoningEffort: options.reasoningEffort
   })
 ];
 

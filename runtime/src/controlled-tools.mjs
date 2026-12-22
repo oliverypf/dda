@@ -11,6 +11,7 @@ import {
   WEB_FETCH,
   normalizeWebLookupCacheKey,
   resolvePublicRedirectUrl,
+  webLookupCircuitOpenOutcome,
   webLookupTools,
   webLookupRequest,
   webLookupResult
@@ -239,6 +240,7 @@ const networkInputSchema = {
     path: { type: 'string', minLength: 1, maxLength: 2048 },
     body: { type: 'string', maxLength: MAX_FILE_CHARS },
     timeoutMs: { type: 'integer', minimum: 1, maximum: 60 * 1000 },
+    headersTimeoutMs: { type: 'integer', minimum: 1, maximum: 60 * 1000 },
     maxResponseBytes: { type: 'integer', minimum: 1, maximum: MAX_BOUNDED_OUTPUT },
     maxResponseChars: { type: 'integer', minimum: 1, maximum: MAX_BOUNDED_OUTPUT }
   },
@@ -253,6 +255,13 @@ const networkOutputSchema = {
     status: { type: ['integer', 'null'] },
     aborted: { type: 'boolean' },
     timedOut: { type: 'boolean' },
+    timeoutMs: { type: 'integer', minimum: 1 },
+    errorCode: { type: 'string' },
+    causeCode: { type: 'string' },
+    message: { type: 'string' },
+    nextAction: { type: 'string' },
+    circuitBroken: { type: 'boolean' },
+    consecutiveFailures: { type: 'integer', minimum: 1 },
     truncated: { type: 'boolean' },
     body: { type: 'string' },
     durationMs: { type: 'integer', minimum: 0 },
@@ -848,7 +857,9 @@ export const assessRequestRisk = ({ capability, request = {}, workspaceRoot, acc
     }
   }
   if (capability === CAPABILITIES.WRITE_FILE) {
-    const writePaths = [request.path, request.previewHtmlPath, request.htmlPath, request.srtPath]
+    const extraImagePaths = Array.isArray(request.imagePaths) ? request.imagePaths : [];
+    const extraWritePaths = Array.isArray(request.extraWritePaths) ? request.extraWritePaths : [];
+    const writePaths = [request.path, request.previewHtmlPath, request.htmlPath, request.srtPath, ...extraImagePaths, ...extraWritePaths]
       .filter((value) => typeof value === 'string' && value.trim().length > 0);
     for (const path of writePaths) {
       // FULL_ACCESS intentionally relaxes the workspace boundary for ordinary
@@ -1016,7 +1027,9 @@ export const registerExecutorTools = (registry, executor, {
   workspace,
   includeReadOnlyPatchTools = true,
   webLookupCache,
-  browserFallback
+  browserFallback,
+  webFetchFailureThreshold = 2,
+  maxWebFetchFailures = 8
 } = {}) => {
   requireMethod(executor, 'shell');
   requireMethod(executor, 'writeFile');
@@ -1242,6 +1255,51 @@ export const registerExecutorTools = (registry, executor, {
     if (typeof networkAdapter.request !== 'function') throw new TypeError('EXECUTOR_NETWORK_ADAPTER_INVALID');
     const MAX_WEB_FETCH_REDIRECTS = 3;
     const MAX_WEB_CACHE_ENTRIES = 64;
+    const perUrlFailureThreshold = Number.isInteger(webFetchFailureThreshold) && webFetchFailureThreshold >= 1
+      ? webFetchFailureThreshold
+      : 2;
+    const runFailureBudget = Number.isInteger(maxWebFetchFailures) && maxWebFetchFailures >= 1
+      ? maxWebFetchFailures
+      : 8;
+    const webFetchFailureState = new Map();
+    let totalWebFetchFailures = 0;
+    let lastWebFetchFailureMeta = {};
+    const recordWebFetchFailure = (keys, meta = {}) => {
+      const uniqueKeys = [...new Set(keys.filter((k) => typeof k === 'string' && k))];
+      let maxConsecutive = 0;
+      for (const key of uniqueKeys) {
+        const prev = webFetchFailureState.get(key);
+        const nextCount = (prev?.consecutiveFailures ?? 0) + 1;
+        const entry = {
+          consecutiveFailures: nextCount,
+          lastErrorCode: meta.errorCode ?? prev?.lastErrorCode,
+          lastTimedOut: meta.timedOut === true,
+          lastCauseCode: meta.causeCode ?? prev?.lastCauseCode
+        };
+        webFetchFailureState.set(key, entry);
+        if (nextCount > maxConsecutive) maxConsecutive = nextCount;
+      }
+      totalWebFetchFailures += 1;
+      lastWebFetchFailureMeta = {
+        lastErrorCode: meta.errorCode,
+        lastTimedOut: meta.timedOut === true,
+        lastCauseCode: meta.causeCode
+      };
+      return maxConsecutive;
+    };
+    const resetWebFetchFailure = (keys) => {
+      for (const key of keys) {
+        if (typeof key === 'string' && key) webFetchFailureState.delete(key);
+      }
+    };
+    const isOperationalNetworkError = (error) => {
+      const code = error?.code;
+      if (code === 'EXECUTOR_NETWORK_FAILED' || code === 'EXECUTOR_NETWORK_TIMEOUT') return true;
+      if (code === SAFETY_ERROR_CODES.NETWORK_RESOLVED_FORBIDDEN && error?.causeCode !== 'PRIVATE_IP_BLOCKED') {
+        return true;
+      }
+      return false;
+    };
     const cacheableLookupResult = (outcome) => Boolean(outcome) && (
       outcome.ok === true
       || outcome.errorCode === 'WEB_SOURCE_CHALLENGE'
@@ -1289,7 +1347,7 @@ export const registerExecutorTools = (registry, executor, {
                 const fresh = webLookupResult(tool.name, attemptInput, await networkAdapter.request(attemptRequest, { lease, signal: context?.signal }));
                 cacheSet(attemptCacheKey, fresh);
                 return fresh;
-              }, context);
+              }, { ...context, toolName: tool.name, searchQuery: input.query, searchEngine: engine });
             } catch (error) {
               if (input.engine || engine === engines[engines.length - 1]) {
                 if (firstFailure) return firstFailure;
@@ -1304,13 +1362,60 @@ export const registerExecutorTools = (registry, executor, {
         }
         let currentUrl = new URL(input.url).href;
         let currentRequest = request;
+        const initialCached = cachedLookupResult(cacheKey);
+        if (initialCached?.ok !== true) {
+          const priorFailure = cacheKey ? webFetchFailureState.get(cacheKey) : undefined;
+          if (priorFailure && priorFailure.consecutiveFailures >= perUrlFailureThreshold) {
+            return webLookupCircuitOpenOutcome(currentUrl, {
+              consecutiveFailures: priorFailure.consecutiveFailures,
+              lastErrorCode: priorFailure.lastErrorCode,
+              lastTimedOut: priorFailure.lastTimedOut,
+              lastCauseCode: priorFailure.lastCauseCode
+            });
+          }
+          if (totalWebFetchFailures >= runFailureBudget) {
+            return webLookupCircuitOpenOutcome(currentUrl, {
+              consecutiveFailures: priorFailure?.consecutiveFailures ?? 1,
+              lastErrorCode: lastWebFetchFailureMeta.lastErrorCode,
+              lastTimedOut: lastWebFetchFailureMeta.lastTimedOut,
+              lastCauseCode: lastWebFetchFailureMeta.lastCauseCode,
+              budgetExceeded: true,
+              totalFailures: totalWebFetchFailures,
+              maxTotalFailures: runFailureBudget
+            });
+          }
+        }
         const visited = new Set([currentUrl]);
         for (let hops = 0; ; hops += 1) {
           const hopCacheKey = normalizeWebLookupCacheKey(WEB_FETCH, { url: currentUrl });
+          if (hops > 0) {
+            const hopFailure = hopCacheKey ? webFetchFailureState.get(hopCacheKey) : undefined;
+            if (hopFailure && hopFailure.consecutiveFailures >= perUrlFailureThreshold) {
+              return webLookupCircuitOpenOutcome(currentUrl, {
+                consecutiveFailures: hopFailure.consecutiveFailures,
+                lastErrorCode: hopFailure.lastErrorCode,
+                lastTimedOut: hopFailure.lastTimedOut,
+                lastCauseCode: hopFailure.lastCauseCode
+              });
+            }
+          }
+          const failureKeys = hops === 0 && cacheKey && cacheKey !== hopCacheKey
+            ? [hopCacheKey, cacheKey]
+            : [hopCacheKey];
           try {
             const outcome = await executeWithLease(CAPABILITIES.NETWORK, currentRequest, async (lease) => {
               const cached = cachedLookupResult(hopCacheKey) ?? (hops === 0 ? cachedLookupResult(cacheKey) : undefined);
-              if (cached) return cached;
+              if (cached) {
+                if (cached.ok === false) {
+                  const count = recordWebFetchFailure(failureKeys, {
+                    errorCode: cached.errorCode,
+                    timedOut: cached.timedOut === true,
+                    causeCode: cached.causeCode
+                  });
+                  cached.consecutiveFailures = count;
+                }
+                return cached;
+              }
               let fresh = webLookupResult(WEB_FETCH, { ...input, url: currentUrl },
                 await networkAdapter.request(currentRequest, { lease, signal: context?.signal }));
               if (fresh?.ok === false && fresh.errorCode === 'WEB_PAGE_EMPTY' && typeof browserFallback === 'function') {
@@ -1331,10 +1436,23 @@ export const registerExecutorTools = (registry, executor, {
                   // Keep original WEB_PAGE_EMPTY outcome if headless browser fallback fails.
                 }
               }
+              if (fresh?.ok === true) {
+                resetWebFetchFailure(failureKeys);
+              } else if (fresh?.ok === false) {
+                const count = recordWebFetchFailure(failureKeys, {
+                  errorCode: fresh.errorCode,
+                  timedOut: fresh.timedOut === true,
+                  causeCode: fresh.causeCode
+                });
+                fresh.consecutiveFailures = count;
+                if (count >= perUrlFailureThreshold && typeof fresh.message === 'string') {
+                  fresh.message = `${fresh.message} (同 URL 已连续失败 ${count} 次，后续请求将熔断降级，请换其他来源或使用 web.search)`;
+                }
+              }
               cacheSet(hopCacheKey, fresh);
               if (hops === 0 && cacheKey && cacheKey !== hopCacheKey) cacheSet(cacheKey, fresh);
               return fresh;
-            }, context);
+            }, { ...context, toolName: WEB_FETCH });
             return outcome;
           } catch (error) {
             if (error instanceof SafetyError && error.code === SAFETY_ERROR_CODES.NETWORK_REDIRECT_FORBIDDEN
@@ -1348,11 +1466,54 @@ export const registerExecutorTools = (registry, executor, {
                 continue;
               }
             }
+            if (isOperationalNetworkError(error)) {
+              recordWebFetchFailure(failureKeys, {
+                errorCode: error.code,
+                timedOut: error.timedOut === true,
+                causeCode: error.causeCode
+              });
+            }
             throw error;
           }
         }
       }
     });
+    const resolveNetworkRequestTarget = (input = {}) => {
+      const scheme = input?.scheme === 'http' ? 'http' : 'https';
+      const rawHost = typeof input?.host === 'string' ? input.host.trim() : '';
+      const hostPart = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+      const defaultPort = scheme === 'http' ? 80 : 443;
+      const portPart = Number.isInteger(input?.port) && input.port !== defaultPort ? `:${input.port}` : '';
+      const rawPath = typeof input?.path === 'string' && input.path.trim() ? input.path.trim() : '/';
+      const pathPart = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+      const url = `${scheme}://${hostPart}${portPart}${pathPart}`;
+      const method = typeof input?.method === 'string' ? input.method.toUpperCase() : 'GET';
+      const lookupKey = (method === 'GET' || method === 'HEAD')
+        ? normalizeWebLookupCacheKey(WEB_FETCH, { url })
+        : undefined;
+      const key = lookupKey ?? `network.request:${method}:${url.toLowerCase()}`;
+      return { url, key };
+    };
+    const networkRequestCircuitOpenOutcome = (url, options = {}) => {
+      const base = webLookupCircuitOpenOutcome(url, options);
+      return {
+        ok: false,
+        status: null,
+        aborted: false,
+        timedOut: base.timedOut === true,
+        truncated: false,
+        body: '',
+        durationMs: 0,
+        action: CAPABILITIES.NETWORK,
+        errorCode: base.errorCode,
+        ...(base.causeCode ? { causeCode: base.causeCode } : {}),
+        message: base.message,
+        nextAction: base.nextAction,
+        circuitBroken: true,
+        consecutiveFailures: base.consecutiveFailures ?? 2,
+        lease: null
+      };
+    };
     registry.register({
       name: 'network.request',
       description: 'Fetch one public http(s) URL. You choose the host and path, and you decide whether that URL is appropriate and safe for this task. Skip unrelated sites, credential endpoints, and anything you would not open yourself. Private, local, and metadata addresses are rejected. Redirects are not followed; request the final URL instead.',
@@ -1360,10 +1521,75 @@ export const registerExecutorTools = (registry, executor, {
       outputSchema: networkOutputSchema,
       readOnly: false,
       metadata: effectMetadata(CAPABILITIES.NETWORK),
-      handler: async (input, context) => pickDeclared(
-        await executeWithLease(CAPABILITIES.NETWORK, input, (lease) => networkAdapter.request(input, { lease }), context),
-        networkOutputSchema
-      )
+      handler: async (input, context) => {
+        const { url: targetUrl, key: failureKey } = resolveNetworkRequestTarget(input);
+        const priorFailure = failureKey ? webFetchFailureState.get(failureKey) : undefined;
+        if (priorFailure && priorFailure.consecutiveFailures >= perUrlFailureThreshold) {
+          return pickDeclared(
+            networkRequestCircuitOpenOutcome(targetUrl, {
+              consecutiveFailures: priorFailure.consecutiveFailures,
+              lastErrorCode: priorFailure.lastErrorCode,
+              lastTimedOut: priorFailure.lastTimedOut,
+              lastCauseCode: priorFailure.lastCauseCode
+            }),
+            networkOutputSchema
+          );
+        }
+        if (totalWebFetchFailures >= runFailureBudget) {
+          return pickDeclared(
+            networkRequestCircuitOpenOutcome(targetUrl, {
+              consecutiveFailures: priorFailure?.consecutiveFailures ?? 1,
+              lastErrorCode: lastWebFetchFailureMeta.lastErrorCode,
+              lastTimedOut: lastWebFetchFailureMeta.lastTimedOut,
+              lastCauseCode: lastWebFetchFailureMeta.lastCauseCode,
+              budgetExceeded: true,
+              totalFailures: totalWebFetchFailures,
+              maxTotalFailures: runFailureBudget
+            }),
+            networkOutputSchema
+          );
+        }
+        try {
+          const raw = await executeWithLease(
+            CAPABILITIES.NETWORK,
+            input,
+            async (lease) => {
+              const res = await networkAdapter.request(input, { lease, signal: context?.signal });
+              if (res?.ok === true) {
+                resetWebFetchFailure([failureKey]);
+                return res;
+              }
+              if (res?.ok === false) {
+                const count = recordWebFetchFailure([failureKey], {
+                  errorCode: res.errorCode ?? (Number.isInteger(res.status) ? `HTTP_${res.status}` : undefined),
+                  timedOut: res.timedOut === true,
+                  causeCode: res.causeCode
+                });
+                const enriched = { ...res, consecutiveFailures: count };
+                if (count >= perUrlFailureThreshold) {
+                  const hint = `(同目标已连续失败 ${count} 次，后续请求将熔断降级，请换其他来源或使用 web.search)`;
+                  enriched.message = typeof enriched.message === 'string' && enriched.message.trim()
+                    ? `${enriched.message} ${hint}`
+                    : hint;
+                }
+                return enriched;
+              }
+              return res;
+            },
+            { ...context, toolName: 'network.request' }
+          );
+          return pickDeclared(raw, networkOutputSchema);
+        } catch (error) {
+          if (isOperationalNetworkError(error)) {
+            recordWebFetchFailure([failureKey], {
+              errorCode: error.code,
+              timedOut: error.timedOut === true,
+              causeCode: error.causeCode
+            });
+          }
+          throw error;
+        }
+      }
     });
   }
   return registry;

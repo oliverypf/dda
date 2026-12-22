@@ -230,3 +230,54 @@ test('createTaskGitAudit deduplicates unchanged observation payloads and reuses 
     assert.equal(appendedCheckpoints[i].observationDigest, first.observation.observationDigest);
   }
 });
+
+test('createTaskGitAudit reuses post-action snapshot for immediate ACTION_OBSERVATION_DEGRADED and clean RUN_COMPLETED', async (t) => {
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { execFileSync } = await import('node:child_process');
+  const workspace = await mkdtemp(join(tmpdir(), 'dda-git-audit-post-reuse-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workspace, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workspace, stdio: 'ignore' });
+  await writeFile(join(workspace, 'a.txt'), 'v1\n', 'utf8');
+  execFileSync('git', ['add', 'a.txt'], { cwd: workspace, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: workspace, stdio: 'ignore' });
+
+  const appendedEvents = [];
+  let seq = 0;
+  const audit = createTaskGitAudit({
+    runId: 'run-post-reuse-1',
+    getWorkspaceRoot: () => workspace,
+    isDeferredWorkspace: () => false,
+    gitAudit: {
+      load: async () => {},
+      append: async (cp) => cp
+    },
+    trajectory: {
+      append: async (ev) => {
+        seq += 1;
+        const stored = { ...ev, eventId: `ev-${seq}`, sequence: seq, recordDigest: `sha256:${String(seq).padStart(64, '0')}` };
+        appendedEvents.push(stored);
+        return stored;
+      }
+    }
+  });
+
+  const started = await audit.appendGitAuditCheckpoint('RUN_STARTED', { threadId: 'thr-1' });
+  await audit.appendGitAuditCheckpoint('ACTION_REQUESTED', { operationId: 'op-shell-1' }, { capability: 'shell.execute' });
+  await audit.appendGitAuditCheckpoint('ACTION_LEASED', { operationId: 'op-shell-1' }, { capability: 'shell.execute' });
+
+  // Mutate workspace during action execution so ACTION_EXECUTED must capture a new snapshot.
+  await writeFile(join(workspace, 'a.txt'), 'v2\n', 'utf8');
+  const executed = await audit.appendGitAuditCheckpoint('ACTION_EXECUTED', { operationId: 'op-shell-1' }, { capability: 'shell.execute', ok: true });
+  assert.notEqual(executed.observation.observationDigest, started.observation.observationDigest);
+
+  // Immediate ACTION_OBSERVATION_DEGRADED for the same operationId and clean RUN_COMPLETED reuse the post-action observation.
+  const degraded = await audit.appendGitAuditCheckpoint('ACTION_OBSERVATION_DEGRADED', { operationId: 'op-shell-1' }, { capability: 'shell.execute', auditStatus: 'AUDIT_DEGRADED' });
+  const completed = await audit.appendGitAuditCheckpoint('RUN_COMPLETED', { threadId: 'thr-1' });
+  assert.equal(degraded.observation.observationDigest, executed.observation.observationDigest);
+  assert.equal(completed.observation.observationDigest, executed.observation.observationDigest);
+  assert.equal(degraded.observation.observedAtMs, executed.observation.observedAtMs);
+  assert.equal(completed.observation.observedAtMs, executed.observation.observedAtMs);
+});

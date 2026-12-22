@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import { parseCli } from '../src/parse-args.mjs';
 import { describeApproval } from '../src/approval.mjs';
+import { humanEventLine } from '../src/render.mjs';
 import { createStdioApprovalIO } from '../src/terminal-approval.mjs';
 import { EXIT, exitCodeForError as cliExitCodeForError } from '../src/exit-codes.mjs';
 import { EXIT_CODES, exitCodeForError as modelExitCodeForError } from '../../packages/harness-model/src/exit-codes.mjs';
@@ -10,6 +11,17 @@ import { EXIT_CODES, exitCodeForError as modelExitCodeForError } from '../../pac
 test('parseCli accepts REQUIRE_APPROVAL access mode', () => {
   const parsed = parseCli(['task', '--prompt', 'hello', '--access-mode', 'REQUIRE_APPROVAL']);
   assert.equal(parsed.options.accessMode, 'REQUIRE_APPROVAL');
+});
+
+test('parseCli accepts --force-resume and --strict-recovery boolean flags', () => {
+  const parsed = parseCli(['task', '--thread-id', 't-1', '--resume', '--force-resume', '--prompt', '继续']);
+  assert.equal(parsed.options.threadId, 't-1');
+  assert.equal(parsed.options.resume, true);
+  assert.equal(parsed.options.forceResume, true);
+  assert.equal(parsed.options.prompt, '继续');
+
+  const strict = parseCli(['task', '--thread-id', 't-1', '--resume', '--strict-recovery']);
+  assert.equal(strict.options.strictRecovery, true);
 });
 
 test('describeApproval strips ANSI/OSC VT control sequences from payload fields', () => {
@@ -73,4 +85,42 @@ test('linux-cli and harness-model exit-code mappings agree on aligned error code
     assert.equal(modelExitCodeForError(code), modelExpected, `harness-model ${code}`);
     assert.equal(cliExitCodeForError(code), modelExitCodeForError(code), `parity ${code}`);
   }
+});
+
+test('describeApproval and humanEventLine include concrete network request URL and preview', () => {
+  const approvalEvent = {
+    kind: 'approval.requested',
+    payload: {
+      requestId: 'req-net-1',
+      requestDigest: 'sha256:' + 'b'.repeat(64),
+      capability: 'network.request',
+      toolName: 'network.request',
+      risk: 'HIGH',
+      scheme: 'https',
+      host: 'api.example.com',
+      port: 8443,
+      method: 'POST',
+      path: '/v1/run?dry=1',
+      networkUrl: 'https://api.example.com:8443/v1/run?dry=1',
+      networkPreview: '请求：POST https://api.example.com:8443/v1/run?dry=1\n请求体（12 字节）：\n{"a":"test"}'
+    }
+  };
+  const described = describeApproval(approvalEvent);
+  assert.match(described, /操作 network\.request/u);
+  assert.match(described, /目标 POST https:\/\/api\.example\.com:8443\/v1\/run\?dry=1/u);
+  assert.match(described, /请求体（12 字节）/u);
+  assert.equal(described.includes('路径 /v1/run?dry=1'), false);
+
+  const approvalLine = humanEventLine(approvalEvent);
+  assert.match(approvalLine, /等待审批\s+network\.request\s+POST https:\/\/api\.example\.com:8443\/v1\/run\?dry=1/u);
+
+  const toolLine = humanEventLine({
+    kind: 'tool.call_requested',
+    payload: {
+      name: 'network.request',
+      method: 'GET',
+      url: 'https://docs.example.com/api'
+    }
+  });
+  assert.match(toolLine, /工具调用\s+network\.request\s+GET https:\/\/docs\.example\.com\/api/u);
 });

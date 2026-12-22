@@ -2,6 +2,7 @@ import { relative, resolve } from 'node:path';
 import { recordBuildTestReceipt } from '../decision/build-test-verification.mjs';
 import { insideRoot } from '../filesystem-access.mjs';
 import { saveProcessOutputLog } from '../run-response-store.mjs';
+import { isValidWrittenFileEvidence } from '../task-file-harness.mjs';
 import { boundedBuildTestReceipt, boundedToolCommandFields } from './session-environment.mjs';
 
 /**
@@ -143,36 +144,42 @@ export function createToolResultHook({
       }
     }
     if (action?.state === 'SUCCEEDED' && evidence.writtenFile) {
-      action.path = evidence.writtenFile.path;
-      action.contentDigest = evidence.writtenFile.contentDigest;
-      if (Array.isArray(evidence.companionWrittenFiles) && evidence.companionWrittenFiles.length > 0) {
-        action.companionFiles = evidence.companionWrittenFiles;
+      const primaryEvidence = {
+        name: evidence.name,
+        path: evidence.writtenFile.path,
+        contentDigest: evidence.writtenFile.contentDigest,
+        outputDigest: evidence.outputDigest
+      };
+      if (isValidWrittenFileEvidence(primaryEvidence)) {
+        action.path = primaryEvidence.path;
+        action.contentDigest = primaryEvidence.contentDigest;
+        await trajectory.append({
+          runId,
+          kind: 'TaskFileWritten',
+          payload: primaryEvidence,
+          sensitivity: 'INTERNAL'
+        });
       }
-      await trajectory.append({
-        runId,
-        kind: 'TaskFileWritten',
-        payload: {
-          name: evidence.name,
-          path: action.path,
-          contentDigest: action.contentDigest,
-          outputDigest: evidence.outputDigest
-        },
-        sensitivity: 'INTERNAL'
-      });
+      const validCompanions = [];
       for (const companion of evidence.companionWrittenFiles ?? []) {
-        if (typeof companion?.path === 'string' && typeof companion?.contentDigest === 'string') {
+        const companionEvidence = {
+          name: evidence.name,
+          path: companion?.path,
+          contentDigest: companion?.contentDigest,
+          outputDigest: evidence.outputDigest
+        };
+        if (isValidWrittenFileEvidence(companionEvidence)) {
+          validCompanions.push(companion);
           await trajectory.append({
             runId,
             kind: 'TaskFileWritten',
-            payload: {
-              name: evidence.name,
-              path: companion.path,
-              contentDigest: companion.contentDigest,
-              outputDigest: evidence.outputDigest
-            },
+            payload: companionEvidence,
             sensitivity: 'INTERNAL'
           });
         }
+      }
+      if (validCompanions.length > 0) {
+        action.companionFiles = validCompanions;
       }
     }
     if (action?.state === 'SUCCEEDED' && evidence.processWindow) {
@@ -382,7 +389,26 @@ export function createTaskRunnerEventHook({
       ...(typeof event.failureSummary === 'string' && event.failureSummary ? { failureSummary: event.failureSummary.slice(0, 280) } : {}),
       ...(typeof event.outputTail === 'string' && event.outputTail ? { outputTail: event.outputTail.slice(0, 800) } : {}),
       ...(Number.isInteger(event.exitCode) || event.exitCode === null ? { exitCode: event.exitCode } : {}),
-      ...(typeof event.path === 'string' && event.path ? { path: event.path.slice(0, 512) } : {}),
+      ...(typeof event.host === 'string' && event.host ? { host: event.host.slice(0, 253) } : {}),
+      ...(Number.isInteger(event.port) && event.port >= 1 && event.port <= 65535 ? { port: event.port } : {}),
+      ...(typeof event.scheme === 'string' && event.scheme ? { scheme: event.scheme.slice(0, 16) } : {}),
+      ...(typeof event.method === 'string' && event.method ? { method: event.method.slice(0, 16) } : {}),
+      ...(typeof event.url === 'string' && event.url ? { url: event.url.slice(0, 2048) } : {}),
+      ...(typeof event.query === 'string' && event.query ? { query: event.query.slice(0, 240) } : {}),
+      ...(typeof event.engine === 'string' && event.engine ? { engine: event.engine.slice(0, 40) } : {}),
+      ...(typeof event.browserAction === 'string' && event.browserAction ? { browserAction: event.browserAction.slice(0, 160) } : {}),
+      ...(typeof event.path === 'string' && event.path ? { path: event.path.slice(0, event.host ? 2048 : 512) } : {}),
+      ...(typeof event.pageTitle === 'string' && event.pageTitle ? { pageTitle: event.pageTitle.slice(0, 180) } : {}),
+      ...(Number.isInteger(event.resultCount) && event.resultCount >= 0 ? { resultCount: event.resultCount } : {}),
+      ...(Array.isArray(event.webSources) && event.webSources.length > 0 ? {
+        webSources: event.webSources
+          .filter((item) => item && typeof item.url === 'string' && /^https?:\/\//iu.test(item.url.trim()))
+          .slice(0, 6)
+          .map((item) => ({
+            url: item.url.trim().slice(0, 512),
+            title: typeof item.title === 'string' ? item.title.trim().slice(0, 160) : ''
+          }))
+      } : {}),
       ...(event.kind === 'model.stream_retry' ? {
         ...(event.streamAttempt !== undefined ? { streamAttempt: event.streamAttempt } : {}),
         ...(event.nextStreamAttempt !== undefined ? { nextStreamAttempt: event.nextStreamAttempt } : {}),
@@ -393,6 +419,15 @@ export function createTaskRunnerEventHook({
         ...(event.discardedTextChars !== undefined ? { discardedTextChars: event.discardedTextChars } : {}),
         ...(event.discardedReasoningChars !== undefined ? { discardedReasoningChars: event.discardedReasoningChars } : {}),
         ...(event.discardedToolCalls !== undefined ? { discardedToolCalls: event.discardedToolCalls } : {})
+      } : {}),
+      ...(event.kind === 'model.vision_switched' || event.kind === 'model.vision_restored' ? {
+        ...(event.reason ? { reason: String(event.reason).slice(0, 60) } : {}),
+        ...(event.fromModel ? { fromModel: String(event.fromModel).slice(0, 200) } : {}),
+        ...(event.fromProvider ? { fromProvider: String(event.fromProvider).slice(0, 80) } : {}),
+        ...(event.toModel ? { toModel: String(event.toModel).slice(0, 200) } : {}),
+        ...(event.toProvider ? { toProvider: String(event.toProvider).slice(0, 80) } : {}),
+        ...(Number.isInteger(event.imageCount) ? { imageCount: event.imageCount } : {}),
+        ...(event.error ? { error: String(event.error).slice(0, 200) } : {})
       } : {}),
       ...(event.kind === 'harness.context_compacted' ? {
         ...(event.reason ? { reason: String(event.reason).slice(0, 60) } : {}),

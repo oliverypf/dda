@@ -1890,7 +1890,8 @@ export async function runHealth() {
     model: {
       provider: modelConfig.provider,
       protocol: modelConfig.protocol,
-      model: modelConfig.model
+      model: modelConfig.model,
+      ...(modelConfig.visionModel ? { visionModel: modelConfig.visionModel } : {})
     },
     plugins: manifests()
   };

@@ -122,3 +122,218 @@ test('web.fetch browserFallback runs inside the network lease so onLeaseConsumed
   assert.equal(fallbackCalls, 1);
   assert.deepEqual(consumedOutcomes, [true, true]);
 });
+
+test('web.fetch trips per-URL circuit breaker after 2 consecutive failures without blocking other URLs, and records structured telemetry', async () => {
+  const invocations = [];
+  const registry = createToolRegistry({
+    allowSideEffects: true,
+    onInvocation: (summary) => invocations.push(summary)
+  });
+  let networkCalls = 0;
+  registerExecutorTools(registry, noopExecutor, {
+    webLookupCache: new Map(),
+    webFetchFailureThreshold: 2,
+    maxWebFetchFailures: 6,
+    networkAdapter: {
+      request: async (req) => {
+        networkCalls += 1;
+        if (req.host === 'codingplan.fyi') {
+          return {
+            ok: false,
+            status: null,
+            timedOut: true,
+            timeoutMs: 12000,
+            errorCode: 'EXECUTOR_NETWORK_TIMEOUT',
+            body: ''
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          body: '<html><head><title>Healthy Docs</title></head><body><main><p>Official pricing details with verified numbers.</p></main></body></html>'
+        };
+      }
+    }
+  });
+
+  const urlA = 'https://codingplan.fyi/pricing';
+  const urlB = 'https://docs.example.com/pricing';
+
+  const first = await registry.invoke(WEB_FETCH, { url: urlA });
+  assert.equal(first.ok, false);
+  assert.equal(first.errorCode, 'WEB_REQUEST_TIMEOUT');
+  assert.equal(first.timedOut, true);
+  assert.equal(first.timeoutMs, 12000);
+  assert.equal(first.consecutiveFailures, 1);
+  assert.equal(networkCalls, 1);
+
+  const second = await registry.invoke(WEB_FETCH, { url: urlA });
+  assert.equal(second.ok, false);
+  assert.equal(second.errorCode, 'WEB_REQUEST_TIMEOUT');
+  assert.equal(second.timedOut, true);
+  assert.equal(second.consecutiveFailures, 2);
+  assert.match(second.message, /熔断降级/);
+  assert.equal(networkCalls, 2);
+
+  // 3rd call to the same URL must short-circuit without hitting networkAdapter
+  const third = await registry.invoke(WEB_FETCH, { url: `${urlA}#section-1` });
+  assert.equal(third.ok, false);
+  assert.equal(third.errorCode, 'WEB_URL_CIRCUIT_OPEN');
+  assert.equal(third.circuitBroken, true);
+  assert.equal(third.timedOut, true);
+  assert.equal(third.nextAction, 'SWITCH_TO_WEB_SEARCH_OR_ANOTHER_SOURCE');
+  assert.equal(networkCalls, 2);
+
+  // Different URL must still succeed normally (no global tool-level false block)
+  const other = await registry.invoke(WEB_FETCH, { url: urlB });
+  assert.equal(other.ok, true);
+  assert.equal(other.title, 'Healthy Docs');
+  assert.equal(networkCalls, 3);
+
+  const circuitInvocation = invocations.find((item) => item.errorCode === 'WEB_URL_CIRCUIT_OPEN');
+  assert.ok(circuitInvocation);
+  assert.equal(circuitInvocation.circuitBroken, true);
+  assert.equal(circuitInvocation.timedOut, true);
+});
+
+test('web.fetch counts thrown network failures toward per-URL circuit breaker and enforces per-run failure budget', async () => {
+  const invocations = [];
+  const registry = createToolRegistry({
+    allowSideEffects: true,
+    onInvocation: (summary) => invocations.push(summary)
+  });
+  let calls = 0;
+  registerExecutorTools(registry, noopExecutor, {
+    webLookupCache: new Map(),
+    webFetchFailureThreshold: 2,
+    maxWebFetchFailures: 3,
+    networkAdapter: {
+      request: async () => {
+        calls += 1;
+        const err = new Error('网络请求失败，未取得响应。（ECONNRESET）');
+        err.code = 'EXECUTOR_NETWORK_FAILED';
+        err.causeCode = 'ECONNRESET';
+        err.timeoutMs = 12000;
+        throw err;
+      }
+    }
+  });
+
+  await assert.rejects(registry.invoke(WEB_FETCH, { url: 'https://flaky-a.example/page' }), /ECONNRESET/);
+  await assert.rejects(registry.invoke(WEB_FETCH, { url: 'https://flaky-a.example/page' }), /ECONNRESET/);
+  assert.equal(calls, 2);
+
+  // 3rd attempt on flaky-a is circuit-broken with causeCode preserved
+  const brokenA = await registry.invoke(WEB_FETCH, { url: 'https://flaky-a.example/page' });
+  assert.equal(brokenA.ok, false);
+  assert.equal(brokenA.errorCode, 'WEB_URL_CIRCUIT_OPEN');
+  assert.equal(brokenA.causeCode, 'ECONNRESET');
+  assert.equal(brokenA.circuitBroken, true);
+  assert.equal(calls, 2);
+
+  // 1 more failure on flaky-b exhausts per-run failure budget (3)
+  await assert.rejects(registry.invoke(WEB_FETCH, { url: 'https://flaky-b.example/page' }), /ECONNRESET/);
+  assert.equal(calls, 3);
+
+  // Next distinct URL hits per-run budget without issuing another network request
+  const budgetHit = await registry.invoke(WEB_FETCH, { url: 'https://flaky-c.example/page' });
+  assert.equal(budgetHit.ok, false);
+  assert.equal(budgetHit.errorCode, 'WEB_LOOKUP_FAILURE_BUDGET_EXCEEDED');
+  assert.equal(budgetHit.circuitBroken, true);
+  assert.equal(budgetHit.nextAction, 'CONCLUDE_WITH_AVAILABLE_SOURCES');
+  assert.equal(calls, 3);
+
+  const thrownSummary = invocations.find((item) => item.errorCode === 'EXECUTOR_NETWORK_FAILED');
+  assert.equal(thrownSummary?.causeCode, 'ECONNRESET');
+  assert.equal(thrownSummary?.timeoutMs, 12000);
+});
+
+test('webLookupRequest respects DDA_WEB_TIMEOUT_MS and network.request enforces per-target circuit breaker and run budget', async () => {
+  const prevTimeout = process.env.DDA_WEB_TIMEOUT_MS;
+  try {
+    delete process.env.DDA_WEB_TIMEOUT_MS;
+    assert.equal(webLookupRequest(WEB_FETCH, { url: 'https://example.com/a' })?.timeoutMs, 12000);
+    process.env.DDA_WEB_TIMEOUT_MS = '18000';
+    assert.equal(webLookupRequest(WEB_FETCH, { url: 'https://example.com/a' })?.timeoutMs, 18000);
+    process.env.DDA_WEB_TIMEOUT_MS = '999999';
+    assert.equal(webLookupRequest(WEB_FETCH, { url: 'https://example.com/a' })?.timeoutMs, 12000);
+  } finally {
+    if (prevTimeout === undefined) delete process.env.DDA_WEB_TIMEOUT_MS;
+    else process.env.DDA_WEB_TIMEOUT_MS = prevTimeout;
+  }
+
+  const registry = createToolRegistry({ allowSideEffects: true });
+  let calls = 0;
+  registerExecutorTools(registry, noopExecutor, {
+    webLookupCache: new Map(),
+    webFetchFailureThreshold: 2,
+    maxWebFetchFailures: 3,
+    networkAdapter: {
+      request: async (req) => {
+        calls += 1;
+        if (req.host === 'healthy.example.com') {
+          return {
+            ok: true,
+            status: 200,
+            aborted: false,
+            timedOut: false,
+            truncated: false,
+            body: '{"ok":true}',
+            durationMs: 12,
+            action: 'network.request'
+          };
+        }
+        return {
+          ok: false,
+          status: null,
+          aborted: false,
+          timedOut: true,
+          timeoutMs: 12000,
+          errorCode: 'EXECUTOR_NETWORK_TIMEOUT',
+          causeCode: 'HEADERS_WAIT_TIMEOUT',
+          message: '网络请求超时（12000ms），未取得响应。',
+          truncated: true,
+          body: '',
+          durationMs: 12000,
+          action: 'network.request'
+        };
+      }
+    }
+  });
+
+  const first = await registry.invoke('network.request', { host: 'slow.example.com', path: '/v1/data', method: 'GET' });
+  assert.equal(first.ok, false);
+  assert.equal(first.consecutiveFailures, 1);
+  assert.equal(calls, 1);
+
+  const second = await registry.invoke('network.request', { host: 'slow.example.com', path: '/v1/data', method: 'GET' });
+  assert.equal(second.ok, false);
+  assert.equal(second.consecutiveFailures, 2);
+  assert.match(second.message, /熔断降级/);
+  assert.equal(calls, 2);
+
+  // 3rd call to same target short-circuits without hitting networkAdapter
+  const third = await registry.invoke('network.request', { host: 'slow.example.com', path: '/v1/data', method: 'GET' });
+  assert.equal(third.ok, false);
+  assert.equal(third.errorCode, 'WEB_URL_CIRCUIT_OPEN');
+  assert.equal(third.causeCode, 'HEADERS_WAIT_TIMEOUT');
+  assert.equal(third.circuitBroken, true);
+  assert.equal(third.timedOut, true);
+  assert.equal(calls, 2);
+
+  // Healthy distinct host still succeeds
+  const healthy = await registry.invoke('network.request', { host: 'healthy.example.com', path: '/ok', method: 'GET' });
+  assert.equal(healthy.ok, true);
+  assert.equal(calls, 3);
+
+  // 1 more failure on another slow host exhausts per-run budget (3)
+  const slowB = await registry.invoke('network.request', { host: 'slow-b.example.com', path: '/x', method: 'GET' });
+  assert.equal(slowB.ok, false);
+  assert.equal(calls, 4);
+
+  const budgetHit = await registry.invoke('network.request', { host: 'slow-c.example.com', path: '/y', method: 'GET' });
+  assert.equal(budgetHit.ok, false);
+  assert.equal(budgetHit.errorCode, 'WEB_LOOKUP_FAILURE_BUDGET_EXCEEDED');
+  assert.equal(budgetHit.circuitBroken, true);
+  assert.equal(calls, 4);
+});

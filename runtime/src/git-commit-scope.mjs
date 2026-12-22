@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { WRITTEN_FILE_TOOL_NAMES } from './task-file-harness.mjs';
 
 const DEFAULT_TIMEOUT_MS = 8000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -211,7 +212,7 @@ export const extractSessionWrittenPaths = (events = [], resumedWrites = []) => {
     for (const event of events) {
       if (event?.kind !== 'TaskFileWritten') continue;
       const payload = event.payload?.payload ?? event.payload;
-      if (!['file.write', 'file.patch'].includes(payload?.name)) continue;
+      if (!WRITTEN_FILE_TOOL_NAMES.includes(payload?.name)) continue;
       if (typeof payload?.path === 'string') paths.push(payload.path);
     }
   }

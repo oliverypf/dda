@@ -7,9 +7,13 @@ const PHASE_LABELS = Object.freeze({
   'clarification.requested': '等待补充说明',
   'clarification.resolved': '补充说明结果',
   'action_intent.created': '受控动作',
+  'tool.call_requested': '工具调用',
+  'tool.result': '工具结果',
   'tool.started': '工具开始',
   'tool.completed': '工具完成',
   'model.route_resolved': '模型路由',
+  'model.vision_switched': '切换视觉模型',
+  'model.vision_restored': '切回主模型',
   'model.stream_retry': '流式重试',
   'workspace.snapshot': '工作区快照',
   'connectors.loaded': '连接器就绪',
@@ -322,6 +326,18 @@ function plainHumanEventLine(event) {
   if (kind === 'run.started') return `${label}  ${event.runId ?? ''}  mode=${payload.executionMode ?? ''}`.trim();
   if (kind === 'runtime.phase') return `${label}  ${payload.phase ?? ''}`.trim();
   if (kind === 'runtime.heartbeat') return `${label}  ${payload.state ?? ''}`.trim();
+  if (kind === 'approval.requested') {
+    const op = payload.toolName || payload.capability || '';
+    const netUrl = typeof payload.networkUrl === 'string' && payload.networkUrl.trim()
+      ? payload.networkUrl.trim()
+      : payload.host
+        ? `${payload.scheme ? `${payload.scheme}://` : 'https://'}${payload.host}${Number.isInteger(payload.port) ? `:${payload.port}` : ''}${payload.path ?? ''}`
+        : '';
+    const target = netUrl
+      ? `${payload.method ? `${String(payload.method).toUpperCase()} ` : ''}${netUrl}`
+      : payload.command || payload.path || '';
+    return `${label}  ${op}${target ? `  ${String(target).slice(0, 140)}` : ''}`.trim();
+  }
   if (kind === 'approval.resolved') {
     const ok = payload.approved === true || payload.state === 'APPROVED';
     return `${label}  ${ok ? '批准' : '拒绝'}`;
@@ -333,7 +349,15 @@ function plainHumanEventLine(event) {
     return `${label}  ${payload.state ?? ''}${payload.answerPreview ? `  ${payload.answerPreview}` : ''}`.trim();
   }
   if (kind === 'model.route_resolved') {
-    return `${label}  ${[payload.provider, payload.model].filter(Boolean).join(' ')}`.trim();
+    const base = [payload.provider, payload.model].filter(Boolean).join(' ');
+    const vision = payload.visionModel ? `  vision=${payload.visionModel}` : '';
+    return `${label}  ${base}${vision}`.trim();
+  }
+  if (kind === 'model.vision_switched') {
+    return `${label}  ${payload.fromModel ?? '主模型'} -> ${payload.toModel ?? '视觉模型'}${payload.imageCount ? ` (${payload.imageCount} 张图片)` : ''}`.trim();
+  }
+  if (kind === 'model.vision_restored') {
+    return `${label}  ${payload.fromModel ?? '视觉模型'} -> ${payload.toModel ?? '主模型'}${payload.ok === false ? ' [异常]' : ''}`.trim();
   }
   if (kind === 'model.stream_retry') {
     return `${label}  attempt=${payload.streamAttempt ?? ''}  discarded=${payload.discardedTextChars ?? 0}`.trim();
@@ -391,6 +415,27 @@ function plainHumanEventLine(event) {
   }
   if (kind === 'runtime.error' || kind === 'run.failed') return `${label}  ${payload.code ?? payload.message ?? ''}`.trim();
   if (kind === 'run.completed') return '完成  SUCCEEDED';
+  if (kind === 'tool.call_requested' || kind === 'tool.result') {
+    const name = payload.name ?? payload.tool ?? '';
+    const netUrl = typeof payload.url === 'string' && payload.url.trim()
+      ? payload.url.trim()
+      : payload.host
+        ? `${payload.scheme ? `${payload.scheme}://` : 'https://'}${payload.host}${Number.isInteger(payload.port) ? `:${payload.port}` : ''}${payload.path ?? ''}`
+        : '';
+    const target = payload.query
+      ? String(payload.query)
+      : payload.browserAction
+        ? String(payload.browserAction)
+        : netUrl
+          ? `${name === 'network.request' && payload.method ? `${String(payload.method).toUpperCase()} ` : ''}${netUrl}`
+          : payload.command
+            ? [payload.command, ...(Array.isArray(payload.args) ? payload.args : [])].join(' ')
+            : payload.path || '';
+    const statusSuffix = kind === 'tool.result'
+      ? (payload.ok === false ? `  [失败${payload.errorCode ? `: ${payload.errorCode}` : ''}]` : '  [完成]')
+      : '';
+    return `${label}  ${name}${target ? `  ${String(target).slice(0, 140)}` : ''}${statusSuffix}`.trim();
+  }
   if (kind === 'tool.started' || kind === 'tool.completed') return `${label}  ${payload.tool ?? payload.name ?? ''}`.trim();
   return `${label}  ${event.runId ?? ''}`.trim();
 }

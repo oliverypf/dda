@@ -12,6 +12,10 @@ ManifestDPIAwareness PerMonitorV2
 
 !if "{{compression}}" == "none"
   SetCompress off
+!else if "{{compression}}" == "zlib"
+  ; Non-solid zlib avoids single-stream overhead under x86 makensis emulation
+  ; while keeping compact installers and faster extraction.
+  SetCompressor "zlib"
 !else
   ; Set the compression algorithm. We default to LZMA.
   SetCompressor /SOLID "{{compression}}"

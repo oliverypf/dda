@@ -1,3 +1,5 @@
+import { resolvePromptProfile } from './access-mode-instructions.mjs';
+
 // Per-model context window. Every model resolves to a token ceiling: an
 // operator override, a published window, or the default. Compaction starts
 // before that ceiling so the next completion still fits.
@@ -5,6 +7,8 @@
 export const MIN_CONTEXT_LIMIT_TOKENS = 8_192;
 export const MAX_CONTEXT_LIMIT_TOKENS = 2_000_000;
 export const DEFAULT_CONTEXT_LIMIT_TOKENS = 128_000;
+export const DEFAULT_COMPACT_EFFECTIVE_TOKENS = 40_960;
+const MAX_COMPACT_EFFECTIVE_TOKENS = 262_144;
 export const DEFAULT_CHARS_PER_TOKEN = 2;
 const MIN_CHARS_PER_TOKEN = 1;
 const MAX_CHARS_PER_TOKEN = 8;
@@ -122,6 +126,31 @@ export const compactionTriggerTokens = (limitTokens) => {
   return Math.max(4_096, Math.floor(usable * 0.9));
 };
 
+/**
+ * Decouple a model's published hard context limit (e.g. 1M tokens) from its
+ * effective attention window for proactive compaction. Weak/flash models
+ * degrade well before 1M tokens, so proactive compaction triggers earlier
+ * (~40K tokens by default) while preserving the full hard limit for telemetry.
+ */
+export const effectiveCompactionTokens = ({
+  limitTokens,
+  modelId = '',
+  compact,
+  env = process.env
+} = {}) => {
+  const hardTrigger = compactionTriggerTokens(limitTokens);
+  if (resolvePromptProfile({ modelId, compact, env }) !== 'compact') {
+    return hardTrigger;
+  }
+  const rawOverride = Number(env?.DDA_COMPACT_EFFECTIVE_TOKENS);
+  const cap = Number.isInteger(rawOverride)
+    && rawOverride >= MIN_CONTEXT_LIMIT_TOKENS
+    && rawOverride <= MAX_COMPACT_EFFECTIVE_TOKENS
+    ? rawOverride
+    : DEFAULT_COMPACT_EFFECTIVE_TOKENS;
+  return Math.min(hardTrigger, cap);
+};
+
 export const clampCharsPerToken = (value) => {
   const number = Number(value);
   if (!Number.isFinite(number)) return DEFAULT_CHARS_PER_TOKEN;
@@ -130,15 +159,24 @@ export const clampCharsPerToken = (value) => {
 
 export const messageCharBudget = ({
   limitTokens,
+  modelId,
+  compact,
+  env,
   overheadChars = 0,
   charsPerToken = DEFAULT_CHARS_PER_TOKEN
 } = {}) => {
-  const total = Math.floor(compactionTriggerTokens(limitTokens) * clampCharsPerToken(charsPerToken));
+  const triggerTokens = (modelId !== undefined || compact !== undefined)
+    ? effectiveCompactionTokens({ limitTokens, modelId, compact, env })
+    : compactionTriggerTokens(limitTokens);
+  const total = Math.floor(triggerTokens * clampCharsPerToken(charsPerToken));
   return Math.max(4_000, total - Math.max(0, Math.trunc(overheadChars)));
 };
 
 export const contextCompactionBudget = ({
   limitTokens,
+  modelId,
+  compact,
+  env,
   systemChars = 0,
   toolsChars = 0,
   charsPerToken = DEFAULT_CHARS_PER_TOKEN,
@@ -146,6 +184,9 @@ export const contextCompactionBudget = ({
 } = {}) => {
   const modelBudget = messageCharBudget({
     limitTokens,
+    modelId,
+    compact,
+    env,
     overheadChars: Math.max(0, systemChars) + Math.max(0, toolsChars),
     charsPerToken
   });

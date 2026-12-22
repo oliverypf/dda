@@ -18,6 +18,7 @@ import {
 import { buildChildEnv } from './environment-policy.mjs';
 import { isLinuxCliPlatform } from './paths.mjs';
 import { spawnErrorReason } from './process-error.mjs';
+import { createOutputLineForwarder } from './build-stage-progress.mjs';
 
 import { DEFAULT_PROCESS_TIMEOUT_MS, MAX_PROCESS_TIMEOUT_MS } from '../process-limits.mjs';
 
@@ -62,7 +63,7 @@ const boundedLimit = (value, maximum, fallback, fieldName = 'limit') => {
   return value;
 };
 
-const collectPosixOutput = ({ command, args, cwd, env, timeoutMs, input, signal, maxOutputBytes, maxOutputChars }) => new Promise((resolve, reject) => {
+const collectPosixOutput = ({ command, args, cwd, env, timeoutMs, input, signal, maxOutputBytes, maxOutputChars, onOutputLine }) => new Promise((resolve, reject) => {
   let child;
   try {
     child = spawn(command, args, {
@@ -104,8 +105,16 @@ const collectPosixOutput = ({ command, args, cwd, env, timeoutMs, input, signal,
   };
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
-  child.stdout.on('data', (chunk) => { stdoutStream.append(chunk); });
-  child.stderr.on('data', (chunk) => { stderrStream.append(chunk); });
+  const stdoutForwarder = createOutputLineForwarder(onOutputLine ? (line) => onOutputLine({ stream: 'stdout', line }) : undefined);
+  const stderrForwarder = createOutputLineForwarder(onOutputLine ? (line) => onOutputLine({ stream: 'stderr', line }) : undefined);
+  child.stdout.on('data', (chunk) => {
+    stdoutStream.append(chunk);
+    stdoutForwarder.push(chunk);
+  });
+  child.stderr.on('data', (chunk) => {
+    stderrStream.append(chunk);
+    stderrForwarder.push(chunk);
+  });
   child.once('error', (error) => {
     if (settled) return;
     settled = true;
@@ -116,6 +125,8 @@ const collectPosixOutput = ({ command, args, cwd, env, timeoutMs, input, signal,
   child.once('close', (exitCode, terminationSignal) => {
     if (settled) return;
     settled = true;
+    stdoutForwarder.flush();
+    stderrForwarder.flush();
     clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
     const stdoutBound = boundOutput(stdoutStream.toString(), { maxOutputBytes, maxOutputChars, strategy: 'head-tail' });
@@ -140,12 +151,14 @@ const collectPosixOutput = ({ command, args, cwd, env, timeoutMs, input, signal,
 
 export class LinuxPosixExecutor extends ExecutorPort {
   #monitor;
+  #onOutputLine;
 
-  constructor({ monitor, workspaceRoot, ...options } = {}) {
+  constructor({ monitor, workspaceRoot, onOutputLine, ...options } = {}) {
     super();
     this.#monitor = monitor instanceof RuntimeSafetyMonitor
       ? monitor
       : new RuntimeSafetyMonitor({ workspaceRoot, ...options });
+    this.#onOutputLine = typeof onOutputLine === 'function' ? onOutputLine : undefined;
   }
 
   get monitor() { return this.#monitor; }
@@ -197,6 +210,17 @@ export class LinuxPosixExecutor extends ExecutorPort {
 
   async #process(authorization, request, options = {}) {
     const limits = this.#monitor.limits;
+    const lineObserver = typeof options.onOutputLine === 'function'
+      ? options.onOutputLine
+      : this.#onOutputLine
+        ? ({ stream, line }) => this.#onOutputLine({
+            stream,
+            line,
+            action: authorization.action,
+            command: authorization.command.commandName,
+            args: authorization.command.args
+          })
+        : undefined;
     const result = await collectPosixOutput({
       command: nodeSpawnCommand(authorization.command.command),
       args: authorization.command.args,
@@ -206,7 +230,8 @@ export class LinuxPosixExecutor extends ExecutorPort {
       input: request.input,
       signal: options.signal,
       maxOutputBytes: boundedLimit(request.maxOutputBytes, limits.maxOutputBytes, limits.maxOutputBytes, 'maxOutputBytes'),
-      maxOutputChars: boundedLimit(request.maxOutputChars, limits.maxOutputChars, limits.maxOutputChars, 'maxOutputChars')
+      maxOutputChars: boundedLimit(request.maxOutputChars, limits.maxOutputChars, limits.maxOutputChars, 'maxOutputChars'),
+      onOutputLine: lineObserver
     });
     return {
       ...result,

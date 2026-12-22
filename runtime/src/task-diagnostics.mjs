@@ -1,0 +1,2789 @@
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { readdir, readFile, stat } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { archiveDatabasePath } from './harness-event-archive.mjs';
+import { openHarnessDatabase } from './harness-store-schema.mjs';
+import { logsDir } from './logger.mjs';
+import { readPersistentJsonFile } from './persistent-json-store.mjs';
+import { resolveStoreFile } from './platform/paths.mjs';
+import { createPromptSecretRedactor } from './prompt-secret-redactor.mjs';
+import { resolveReleaseChannel } from './release-channel.mjs';
+import {
+  readProcessOutputLogs,
+  readRunContinuationState,
+  readRunGoal,
+  readRunResponse,
+  readRunThinking
+} from './run-response-store.mjs';
+import { redactRuntimeArgv } from './runtime-log-redaction.mjs';
+import { diagnoseThreadHistory, readThreadHistory, scanThreadDiagnosticErrors } from './thread-history-reader.mjs';
+
+const HEADER_SECRET_RE = /(\b(?:authorization|cookie|set-cookie|x-api-key|x-auth-token|proxy-authorization)\s*[:=]\s*)([^\r\n;,]{4,})/giu;
+const URL_SECRET_PARAM_RE = /([?&](?:token|access_token|refresh_token|api_key|apikey|key|secret|sig|signature|auth|password|passwd|session|cookie)=)([^&#\s]+)/giu;
+const MAX_HOST_LOG_FILES = 6;
+const MAX_HOST_LOG_TAIL_BYTES = 512 * 1024;
+const MAX_LOG_LINE_CHARS = 500;
+const MAX_FAILURE_TRACE_SLICE = 20;
+
+export const FAILURE_TAXONOMY = Object.freeze({
+  POLICY_OR_APPROVAL_DENIED: 'POLICY_OR_APPROVAL_DENIED',
+  LEASE_OR_SANDBOX_BLOCKED: 'LEASE_OR_SANDBOX_BLOCKED',
+  WEB_NETWORK_FAILURE: 'WEB_NETWORK_FAILURE',
+  SHELL_COMMAND_FAILURE: 'SHELL_COMMAND_FAILURE',
+  TOOL_SCHEMA_OR_ARG_ERROR: 'TOOL_SCHEMA_OR_ARG_ERROR',
+  TOOL_RUNTIME_EXCEPTION: 'TOOL_RUNTIME_EXCEPTION'
+});
+
+const DIAGNOSTIC_TOOL_SOURCE_INDEX = Object.freeze({
+  'web.fetch': ['runtime/src/web-lookup.mjs', 'runtime/src/controlled-tools.mjs', 'runtime/src/restricted-network-adapter.mjs', 'runtime/src/tool-registry.mjs', 'runtime/src/host/task-workspace-wiring.mjs', 'runtime/src/decision/engine.mjs'],
+  'web.search': ['runtime/src/web-lookup.mjs', 'runtime/src/controlled-tools.mjs', 'runtime/src/restricted-network-adapter.mjs', 'runtime/src/tool-registry.mjs', 'runtime/src/host/task-workspace-wiring.mjs', 'runtime/src/decision/engine.mjs'],
+  'network.request': ['runtime/src/controlled-tools.mjs', 'runtime/src/restricted-network-adapter.mjs', 'runtime/src/tool-registry.mjs', 'runtime/src/host/task-workspace-wiring.mjs', 'runtime/src/web-lookup.mjs', 'runtime/src/decision/engine.mjs'],
+  'shell.execute': ['runtime/src/controlled-tools.mjs', 'runtime/src/tool-registry.mjs', 'runtime/src/platform/executor.mjs', 'runtime/src/restricted-windows-executor.mjs'],
+  'test.execute': ['runtime/src/controlled-tools.mjs', 'runtime/src/tool-registry.mjs', 'runtime/src/decision/build-test-verification.mjs'],
+  'file.write': ['runtime/src/controlled-tools.mjs', 'runtime/src/tool-registry.mjs', 'runtime/src/host/task-workspace-wiring.mjs'],
+  'file.patch': ['runtime/src/controlled-tools.mjs', 'runtime/src/tool-registry.mjs', 'runtime/src/text-patch.mjs'],
+  'browser.open': ['runtime/src/playwright-host.mjs', 'runtime/src/controlled-tools.mjs', 'runtime/src/tool-registry.mjs'],
+  'browser.interact': ['runtime/src/playwright-host.mjs', 'runtime/src/controlled-tools.mjs', 'runtime/src/tool-registry.mjs'],
+  'diagnostics.diagnose_task': ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs', 'runtime/src/tool-registry.mjs'],
+  'diagnostics.inspect_task': ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs', 'runtime/src/thread-history-reader.mjs', 'runtime/src/tool-registry.mjs'],
+  'diagnostics.read_process_log': ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs', 'runtime/src/run-response-store.mjs'],
+  'diagnostics.get_event_detail': ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs'],
+  'diagnostics.read_host_logs': ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs'],
+  'diagnostics.list_tasks': ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs', 'runtime/src/thread-history-reader.mjs'],
+  'subagent.run_parallel': ['runtime/src/subagent-runtime.mjs']
+});
+
+const DIAGNOSTIC_SOURCE_HINTS = Object.freeze({
+  'runtime/src/tool-registry.mjs': 'findFirstInvalidJsonIssue / isJsonValue & failAfterEffect (lines 115-175, 637-680); ToolInvocationCompleted errorCode/causeCode/httpStatus/timedOut/message serialization (lines 700-820)',
+  'runtime/src/host/task-workspace-wiring.mjs': 'buildActionOutcomeFields (lines 258-311) & appendActionEvent (lines 805-835): ActionFailed outcome fields',
+  'runtime/src/controlled-tools.mjs': 'web.search / web.fetch / network.request handlers & per-URL circuit breaker (lines 1328-1595)',
+  'runtime/src/web-lookup.mjs': 'WEB_TIMEOUT_MS / DDA_WEB_TIMEOUT_MS (lines 1-45), readLookupResponse (maps adapter EXECUTOR_NETWORK_TIMEOUT -> WEB_REQUEST_TIMEOUT, plus WEB_SOURCE_UNAVAILABLE / WEB_SOURCE_CHALLENGE / WEB_PAGE_EMPTY) & webLookupCircuitOpenOutcome (lines 285-315)',
+  'runtime/src/restricted-network-adapter.mjs': 'RestrictedNetworkAdapter.request (lines 165-210): DNS/TLS/timeout handling (returns EXECUTOR_NETWORK_TIMEOUT with causeCode HEADERS_WAIT_TIMEOUT or BODY_READ_TIMEOUT; only raw network.request exposes EXECUTOR_NETWORK_TIMEOUT directly)',
+  'runtime/src/diagnosis-subagent.mjs': 'createDiagnosisSubagentCoordinator: inspectTask / diagnoseTask JSON-safe output boundaries, fallback branches, per-target circuit breaker & deep report synthesis',
+  'runtime/src/task-diagnostics.mjs': 'sanitizeDiagnosticJson (lines 187-220), collectTaskDiagnosticBundle & validateAndNormalizeDiagnosisReport',
+  'runtime/src/decision/build-test-verification.mjs': 'requestedBuildTestItems (lines 416-455, includes isReadonlyTaskDiagnosticsPrompt & metadataLabelClause), fixedBuildTestReport (lines 487-545) & prepareBuildTestVerification (lines 1017-1118)',
+  'runtime/src/verdict-policy.mjs': 'runFailureReport (lines 214-223): pendingBuildTest -> UNCERTAIN / REVIEW_BUILD_TEST_CONCLUSIONS',
+  'runtime/src/role-workflows.mjs': 'isTaskDiagnosticsPrompt / isReadonlyTaskDiagnosticsPrompt / parseStructuredTaskDiagnosisCall (lines 789-850)'
+});
+
+const DIAGNOSTIC_SOURCE_SNIPPET_SPECS = Object.freeze({
+  'runtime/src/tool-registry.mjs': [
+    { label: 'invalid-json-check', anchor: /findFirstInvalidJsonIssue\s*=/u, fallbackStart: 115, maxLines: 28 },
+    { label: 'output-validation', anchor: /failAfterEffect\s*=/u, fallbackStart: 637, maxLines: 28 }
+  ],
+  'runtime/src/diagnosis-subagent.mjs': [
+    { label: 'inspect-and-diagnose-boundaries', anchor: /const inspectTask\s*=/u, fallbackStart: 325, maxLines: 30 },
+    { label: 'diagnose-return', anchor: /return\s+(?:toJsonSafeDiagnosticOutput|sanitizeDiagnosticJson)\(\{/u, fallbackStart: 580, maxLines: 24 }
+  ],
+  'runtime/src/task-diagnostics.mjs': [
+    { label: 'sanitizeDiagnosticJson', anchor: /export function sanitizeDiagnosticJson/u, fallbackStart: 187, maxLines: 26 },
+    { label: 'collectTaskDiagnosticBundle-return', anchor: /return sanitizeDiagnosticJson\(bundle\)/u, fallbackStart: 2120, maxLines: 20 }
+  ],
+  'runtime/src/decision/build-test-verification.mjs': [
+    { label: 'requestedBuildTestItems', anchor: /export function requestedBuildTestItems/u, fallbackStart: 416, maxLines: 28 },
+    { label: 'fixedBuildTestReport', anchor: /export function fixedBuildTestReport/u, fallbackStart: 487, maxLines: 28 }
+  ],
+  'runtime/src/verdict-policy.mjs': [
+    { label: 'runFailureReport', anchor: /export const runFailureReport/u, fallbackStart: 210, maxLines: 18 }
+  ],
+  'runtime/src/role-workflows.mjs': [
+    { label: 'isReadonlyTaskDiagnosticsPrompt', anchor: /export function isReadonlyTaskDiagnosticsPrompt/u, fallbackStart: 789, maxLines: 24 }
+  ],
+  'runtime/src/host/task-workspace-wiring.mjs': [
+    { label: 'buildActionOutcomeFields', anchor: /export function buildActionOutcomeFields/u, fallbackStart: 258, maxLines: 28 }
+  ],
+  'runtime/src/web-lookup.mjs': [
+    { label: 'readLookupResponse', anchor: /readLookupResponse/u, fallbackStart: 275, maxLines: 28 }
+  ],
+  'runtime/src/restricted-network-adapter.mjs': [
+    { label: 'network-timeout-handling', anchor: /EXECUTOR_NETWORK_TIMEOUT/u, fallbackStart: 165, maxLines: 28 }
+  ],
+  'runtime/src/controlled-tools.mjs': [
+    { label: 'web-circuit-breaker', anchor: /circuitBroken/u, fallbackStart: 1328, maxLines: 28 }
+  ]
+});
+
+const MAX_PRE_SLICED_SOURCE_FILES = 6;
+const MAX_PRE_SLICED_SOURCE_BYTES = 512 * 1024;
+const MAX_PRE_SLICED_TOTAL_CHARS = 7200;
+
+const collectWorkspaceSourceContext = ({ toolSourceIndex, workspaceCwd, latestRunEventMs, redactor }) => {
+  const modifiedSinceRunFiles = [];
+  if (!toolSourceIndex || typeof toolSourceIndex !== 'object' || typeof workspaceCwd !== 'string' || !workspaceCwd.trim()) {
+    return { modifiedSinceRunFiles, toolSourceSnippets: undefined };
+  }
+  const uniqueFiles = [];
+  const seen = new Set();
+  for (const files of Object.values(toolSourceIndex)) {
+    if (!Array.isArray(files)) continue;
+    for (const relPath of files) {
+      if (typeof relPath !== 'string' || seen.has(relPath)) continue;
+      seen.add(relPath);
+      uniqueFiles.push(relPath);
+    }
+  }
+  const snippets = {};
+  let totalChars = 0;
+  let slicedFiles = 0;
+  for (const relPath of uniqueFiles) {
+    const specs = DIAGNOSTIC_SOURCE_SNIPPET_SPECS[relPath];
+    if (!specs) continue;
+    const fullPath = join(workspaceCwd, relPath);
+    if (!existsSync(fullPath)) continue;
+    let st;
+    try {
+      st = statSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (!st.isFile()) continue;
+    if (Number.isFinite(latestRunEventMs) && latestRunEventMs > 0 && st.mtimeMs > latestRunEventMs + 1000) {
+      modifiedSinceRunFiles.push(relPath);
+    }
+    if (slicedFiles >= MAX_PRE_SLICED_SOURCE_FILES || totalChars >= MAX_PRE_SLICED_TOTAL_CHARS) continue;
+    if (st.size > MAX_PRE_SLICED_SOURCE_BYTES) continue;
+    let content;
+    try {
+      content = readFileSync(fullPath, 'utf8');
+    } catch {
+      continue;
+    }
+    const lines = content.split(/\r?\n/u);
+    const fileSlices = [];
+    for (const spec of specs) {
+      if (totalChars >= MAX_PRE_SLICED_TOTAL_CHARS) break;
+      let startIdx = Math.max(0, (spec.fallbackStart ?? 1) - 1);
+      if (spec.anchor instanceof RegExp) {
+        const foundIdx = lines.findIndex((line) => spec.anchor.test(line));
+        if (foundIdx >= 0) startIdx = Math.max(0, foundIdx - 2);
+      }
+      const endIdx = Math.min(lines.length, startIdx + (spec.maxLines ?? 24));
+      if (startIdx >= endIdx) continue;
+      const rawExcerpt = lines
+        .slice(startIdx, endIdx)
+        .map((line, offset) => `${startIdx + offset + 1}: ${line}`)
+        .join('\n');
+      const remaining = MAX_PRE_SLICED_TOTAL_CHARS - totalChars;
+      if (remaining < 120) break;
+      const bounded = redactDiagnosticText(rawExcerpt, redactor).slice(0, remaining);
+      totalChars += bounded.length;
+      fileSlices.push({
+        label: spec.label,
+        startLine: startIdx + 1,
+        endLine: endIdx,
+        excerpt: bounded
+      });
+    }
+    if (fileSlices.length > 0) {
+      snippets[relPath] = fileSlices;
+      slicedFiles += 1;
+    }
+  }
+  return {
+    modifiedSinceRunFiles,
+    toolSourceSnippets: Object.keys(snippets).length > 0 ? snippets : undefined
+  };
+};
+
+const SEMVER_VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,63}$/u;
+
+const resolveHostAppVersion = () => {
+  const fromEnv = process.env.DDA_APP_VERSION?.trim();
+  if (fromEnv && SEMVER_VERSION_RE.test(fromEnv)) return fromEnv;
+  try {
+    const srcDir = dirname(fileURLToPath(import.meta.url));
+    const runtimeRoot = dirname(srcDir);
+    const repoRoot = dirname(runtimeRoot);
+    for (const versionFile of [join(repoRoot, 'app-version.txt'), join(runtimeRoot, 'app-version.txt')]) {
+      if (!existsSync(versionFile)) continue;
+      const raw = readFileSync(versionFile, 'utf8').trim();
+      if (raw && SEMVER_VERSION_RE.test(raw)) return raw;
+    }
+    const tauriConfPath = join(repoRoot, 'desktop', 'src-tauri', 'tauri.conf.json');
+    if (existsSync(tauriConfPath)) {
+      const parsed = JSON.parse(readFileSync(tauriConfPath, 'utf8'));
+      const ver = typeof parsed?.version === 'string' ? parsed.version.trim() : '';
+      if (ver && SEMVER_VERSION_RE.test(ver)) return ver;
+    }
+  } catch {
+    // Host version resolution is best-effort.
+  }
+  return undefined;
+};
+
+const POLICY_DENIAL_CODE_RE = /^(?:NETWORK_URL_NOT_REVIEWED|APPROVAL_REJECTED|APPROVAL_DENIED|APPROVAL_TIMEOUT|TOOL_NOT_ALLOWED_IN_MODE|TOOL_OUTSIDE_EXECUTION_SCOPE|POLICY_DENIED|BLOCK(?:ED)?)$/iu;
+const LEASE_SANDBOX_CODE_RE = /^(?:SAFETY_LEASE_REQUIRED|SAFETY_NETWORK_INVALID|SCOPE_VIOLATION|PROTECTED_PATH.*|LEASE_.*|EXECUTION_LEASE_.*)$/iu;
+const SCHEMA_ARG_CODE_RE = /^(?:TOOL_CALL_ARGUMENTS_.*|TOOL_INVALID_INPUT|INVALID_INPUT|TOOL_DUPLICATE_REQUEST|SCHEMA_.*)$/iu;
+const WEB_TOOL_NAMES = new Set(['web.fetch', 'web.search', 'network.request', 'browser.open', 'browser.interact']);
+const SHELL_TOOL_NAMES = new Set(['shell.execute', 'test.execute']);
+
+export function classifyFailureTaxonomy(item = {}) {
+  const tool = String(item?.tool ?? item?.name ?? '').trim();
+  const code = String(item?.errorCode ?? '').trim();
+  const decisionReason = String(item?.decisionReason ?? item?.reason ?? '').trim();
+  if (POLICY_DENIAL_CODE_RE.test(code) || POLICY_DENIAL_CODE_RE.test(decisionReason) || item?.gateDecision === 'BLOCK') {
+    return { taxonomy: FAILURE_TAXONOMY.POLICY_OR_APPROVAL_DENIED, isPolicyBlock: true };
+  }
+  if (LEASE_SANDBOX_CODE_RE.test(code) || LEASE_SANDBOX_CODE_RE.test(decisionReason)) {
+    return { taxonomy: FAILURE_TAXONOMY.LEASE_OR_SANDBOX_BLOCKED, isPolicyBlock: true };
+  }
+  if (SCHEMA_ARG_CODE_RE.test(code)) {
+    return { taxonomy: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, isPolicyBlock: false };
+  }
+  if (WEB_TOOL_NAMES.has(tool) || /^WEB_/u.test(code) || typeof item?.url === 'string' || typeof item?.host === 'string') {
+    return { taxonomy: FAILURE_TAXONOMY.WEB_NETWORK_FAILURE, isPolicyBlock: false };
+  }
+  if (SHELL_TOOL_NAMES.has(tool) || (typeof item?.command === 'string' && item.command.trim())) {
+    return { taxonomy: FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE, isPolicyBlock: false };
+  }
+  return { taxonomy: FAILURE_TAXONOMY.TOOL_RUNTIME_EXCEPTION, isPolicyBlock: false };
+}
+const HIGHLIGHT_EVENT_KINDS = new Set([
+  'TaskRunCreated',
+  'RunStateChanged',
+  'TaskSafetyPrechecked',
+  'ModelRouteResolved',
+  'WorkspaceSnapshotCreated',
+  'RoleWorkflowsSelected',
+  'PlanStepStateChanged',
+  'ApprovalRequested',
+  'ApprovalResolved',
+  'LeaseFailed',
+  'LeaseExecutionFailed',
+  'ActionFailed',
+  'ToolActionNotExecuted',
+  'VerificationCompleted',
+  'SemanticVerificationCompleted',
+  'BuildTestProcessObserved',
+  'SubagentStarted',
+  'SubagentCompleted',
+  'CouncilStarted',
+  'CouncilCompleted',
+  'TaskRunPaused',
+  'TaskRunCancelled',
+  'TaskRunFailed',
+  'TaskRunCompleted'
+]);
+
+const unwrapPayload = (event) => {
+  const p = event?.payload;
+  if (p && typeof p === 'object' && !Array.isArray(p)
+    && p.type === 'RuntimeEvent' && p.kind === event.kind
+    && p.payload && typeof p.payload === 'object' && !Array.isArray(p.payload)) {
+    return p.payload;
+  }
+  return p && typeof p === 'object' && !Array.isArray(p) ? p : {};
+};
+
+const createDiagnosticRedactor = () => createPromptSecretRedactor({ enabled: true });
+
+export function redactDiagnosticText(value, redactor = createDiagnosticRedactor()) {
+  if (typeof value !== 'string' || !value) return typeof value === 'string' ? value : '';
+  const firstPass = redactor.redactText(value).text;
+  return firstPass
+    .replace(HEADER_SECRET_RE, (_match, prefix) => `${prefix}[REDACTED]`)
+    .replace(URL_SECRET_PARAM_RE, (_match, prefix) => `${prefix}[REDACTED]`);
+}
+
+export function redactDiagnosticValue(value, redactor = createDiagnosticRedactor(), depth = 0) {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactDiagnosticText(value, redactor);
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'boolean') return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => redactDiagnosticValue(item, redactor, depth + 1))
+      .filter((item) => item !== undefined);
+  }
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [key, child] of Object.entries(value)) {
+      if (child === undefined || typeof child === 'function' || typeof child === 'symbol') continue;
+      if (/^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|secret|private[_-]?key|authorization|cookie)$/iu.test(key)) {
+        out[key] = '[REDACTED]';
+        continue;
+      }
+      const sanitized = redactDiagnosticValue(child, redactor, depth + 1);
+      if (sanitized !== undefined) out[key] = sanitized;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+export function sanitizeDiagnosticJson(value, seen = new WeakSet()) {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'object') return undefined;
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const out = [];
+    for (const item of value) {
+      const clean = sanitizeDiagnosticJson(item, seen);
+      if (clean !== undefined) out.push(clean);
+    }
+    seen.delete(value);
+    return out;
+  }
+  const out = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (key === '__proto__' || key === 'prototype' || key === 'constructor') continue;
+    const clean = sanitizeDiagnosticJson(child, seen);
+    if (clean !== undefined) out[key] = clean;
+  }
+  seen.delete(value);
+  return out;
+}
+
+const boundTail = (text, maxChars) => {
+  const clean = String(text ?? '');
+  if (!clean || clean.length <= maxChars) return clean;
+  return `…[truncated ${clean.length - maxChars} leading chars]\n${clean.slice(-maxChars)}`;
+};
+
+const boundHead = (text, maxChars) => {
+  const clean = String(text ?? '');
+  if (!clean || clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars)}…[truncated ${clean.length - maxChars} trailing chars]`;
+};
+
+const workspaceLabelFromCwd = (cwd) => {
+  if (typeof cwd !== 'string' || !cwd.trim()) return '未绑定项目';
+  const normalized = cwd.trim().replace(/[\\/]+$/u, '');
+  return basename(normalized) || normalized;
+};
+
+const resolveDefaultStores = (options = {}) => {
+  const harnessPath = options.harnessPath ?? process.env.DDA_HARNESS_EVENT_STORE ?? resolveStoreFile('hmcodex.db');
+  const threadPath = options.threadPath ?? process.env.DDA_THREAD_STORE ?? resolveStoreFile('threads.json');
+  const trajectoryPath = options.trajectoryPath ?? process.env.DDA_TRAJECTORY_STORE ?? resolveStoreFile('trajectory.jsonl');
+  const executionStatePath = options.executionStatePath ?? process.env.DDA_EXECUTION_STATE_STORE ?? resolveStoreFile('execution-state.json');
+  const decisionTracePath = options.decisionTracePath ?? process.env.DDA_DECISION_TRACE_STORE ?? resolveStoreFile('decision-trace.json');
+  const logDir = options.logDir ?? logsDir();
+  return {
+    harnessPath,
+    threadPath,
+    trajectoryPath,
+    executionStatePath,
+    decisionTracePath,
+    logDir,
+    explicitThreadStore: options.explicitThreadStore === true
+  };
+};
+
+/**
+ * List local DDA tasks (threads) available for issue diagnosis.
+ */
+export async function listDiagnosableTasks(options = {}) {
+  const stores = resolveDefaultStores(options);
+  const limit = Number.isInteger(options.limit) ? Math.min(Math.max(1, options.limit), 50) : 25;
+  const query = typeof options.query === 'string' ? options.query.trim().toLowerCase() : '';
+  const stateFilter = typeof options.stateFilter === 'string' ? options.stateFilter.trim().toUpperCase() : 'ALL';
+  const redactor = createDiagnosticRedactor();
+
+  let rawThreads = [];
+  let errorIndex = {};
+  try {
+    const [history, scanned] = await Promise.all([
+      readThreadHistory({
+        harnessPath: stores.harnessPath,
+        threadPath: stores.threadPath,
+        trajectoryPath: stores.trajectoryPath,
+        explicitThreadStore: stores.explicitThreadStore,
+        listOnly: true
+      }),
+      scanThreadDiagnosticErrors({
+        harnessPath: stores.harnessPath,
+        threadPath: stores.threadPath,
+        trajectoryPath: stores.trajectoryPath,
+        explicitThreadStore: stores.explicitThreadStore
+      }).catch(() => ({ ok: true, threads: {} }))
+    ]);
+    rawThreads = Array.isArray(history?.threads) ? history.threads : [];
+    errorIndex = scanned?.threads && typeof scanned.threads === 'object' ? scanned.threads : {};
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+
+  const mapped = rawThreads.map((thread) => {
+    const state = String(thread?.state ?? 'IDLE').toUpperCase();
+    const err = errorIndex[thread.id];
+    const hasErrors = state === 'FAILED'
+      || Boolean(thread?.recoveryBlock)
+      || err?.hasErrors === true;
+    const needsAttention = hasErrors
+      || state === 'PAUSED'
+      || state === 'RUNNING';
+    const errorCodes = Array.isArray(err?.errorCodes)
+      ? [...new Set(err.errorCodes
+          .filter((code) => typeof code === 'string' && code.trim())
+          .map((code) => redactDiagnosticText(code.trim(), redactor)))]
+      : [];
+    return {
+      threadId: thread.id,
+      title: redactDiagnosticText(String(thread.title || `Thread ${String(thread.id ?? '').slice(-8)}`), redactor),
+      state,
+      ...(typeof thread.stateReason === 'string' && thread.stateReason ? { stateReason: thread.stateReason } : {}),
+      cwd: typeof thread.cwd === 'string' ? thread.cwd : '',
+      workspaceLabel: workspaceLabelFromCwd(thread.cwd),
+      turnCount: Number.isInteger(thread.turnCount) ? thread.turnCount : 0,
+      createdAtMs: Number.isFinite(thread.createdAtMs) ? thread.createdAtMs : 0,
+      updatedAtMs: Number.isFinite(thread.updatedAtMs) ? thread.updatedAtMs : 0,
+      ...(typeof thread.activeRunId === 'string' && thread.activeRunId ? { activeRunId: thread.activeRunId } : {}),
+      resumable: thread.resumable === true,
+      ...(typeof thread.resumeMode === 'string' ? { resumeMode: thread.resumeMode } : {}),
+      ...(thread.recoveryBlock ? { recoveryBlock: thread.recoveryBlock } : {}),
+      hasErrors,
+      errorCount: Number.isInteger(err?.errorCount) ? err.errorCount : 0,
+      hardFailureCount: Number.isInteger(err?.hardFailureCount) ? err.hardFailureCount : 0,
+      failedRunCount: Number.isInteger(err?.failedRunCount) ? err.failedRunCount : 0,
+      leaseFailureCount: Number.isInteger(err?.leaseFailureCount) ? err.leaseFailureCount : 0,
+      subagentFailureCount: Number.isInteger(err?.subagentFailureCount) ? err.subagentFailureCount : 0,
+      verificationFailureCount: Number.isInteger(err?.verificationFailureCount) ? err.verificationFailureCount : 0,
+      ...(typeof err?.latestErrorCode === 'string' && err.latestErrorCode
+        ? { latestErrorCode: redactDiagnosticText(err.latestErrorCode, redactor) }
+        : {}),
+      ...(errorCodes.length > 0 ? { errorCodes } : {}),
+      needsAttention
+    };
+  });
+
+  const filtered = mapped.filter((item) => {
+    if ((stateFilter === 'HAS_ERRORS' || stateFilter === 'ERRORS') && !item.hasErrors) return false;
+    if (stateFilter === 'ATTENTION' && !item.needsAttention) return false;
+    if (stateFilter !== 'ALL' && stateFilter !== 'ATTENTION' && stateFilter !== 'HAS_ERRORS' && stateFilter !== 'ERRORS' && item.state !== stateFilter) return false;
+    if (!query) return true;
+    return item.title.toLowerCase().includes(query)
+      || item.threadId.toLowerCase().includes(query)
+      || item.workspaceLabel.toLowerCase().includes(query)
+      || item.cwd.toLowerCase().includes(query)
+      || (typeof item.latestErrorCode === 'string' && item.latestErrorCode.toLowerCase().includes(query))
+      || (Array.isArray(item.errorCodes) && item.errorCodes.some((code) => code.toLowerCase().includes(query)));
+  });
+
+  return sanitizeDiagnosticJson({
+    ok: true,
+    total: filtered.length,
+    tasks: filtered.slice(0, limit)
+  });
+}
+
+const LOG_LINE_RE = /^\[([^\]]+)\]\s+\[([A-Z]+)\]\s+(.*)$/u;
+
+const parseLogLine = (line) => {
+  const match = LOG_LINE_RE.exec(line);
+  if (!match) return { timestampMs: null, level: 'INFO', message: line };
+  const parsedMs = Date.parse(match[1]);
+  return {
+    timestampMs: Number.isFinite(parsedMs) ? parsedMs : null,
+    level: match[2],
+    message: match[3]
+  };
+};
+
+const readTailUtf8 = async (filePath, maxBytes) => {
+  const info = await stat(filePath);
+  if (info.size <= maxBytes) {
+    return readFile(filePath, 'utf8');
+  }
+  const buffer = await readFile(filePath);
+  const sliced = buffer.subarray(buffer.length - maxBytes).toString('utf8');
+  const firstNewline = sliced.indexOf('\n');
+  return firstNewline >= 0 ? sliced.slice(firstNewline + 1) : sliced;
+};
+
+/**
+ * Search and correlate secret-redacted host logs (`desktop-*.log` and `runtime-*.log`)
+ * for a task/run or time window.
+ */
+export async function readTaskDiagnosticHostLogs({
+  logDir = logsDir(),
+  runIds = [],
+  threadId,
+  startMs,
+  endMs,
+  query,
+  level = 'WARN_OR_ERROR',
+  maxLines = 80
+} = {}) {
+  const boundedMax = Number.isInteger(maxLines) ? Math.min(Math.max(1, maxLines), 200) : 80;
+  if (!logDir || !existsSync(logDir)) {
+    return {
+      ok: true,
+      logDirAvailable: false,
+      scannedFiles: [],
+      matchedCount: 0,
+      truncated: false,
+      entries: []
+    };
+  }
+
+  const redactor = createDiagnosticRedactor();
+  const normalizedRunIds = (Array.isArray(runIds) ? runIds : [runIds])
+    .filter((id) => typeof id === 'string' && id.trim())
+    .map((id) => id.trim());
+  const normalizedThreadId = typeof threadId === 'string' && threadId.trim() ? threadId.trim() : '';
+  const normalizedQuery = typeof query === 'string' && query.trim() ? query.trim().toLowerCase() : '';
+  const normalizedLevel = String(level ?? 'WARN_OR_ERROR').toUpperCase();
+  const hasWindow = Number.isFinite(startMs) && Number.isFinite(endMs);
+  const windowStart = hasWindow ? startMs - 30_000 : null;
+  const windowEnd = hasWindow ? endMs + 60_000 : null;
+
+  let fileNames = [];
+  try {
+    const entries = await readdir(logDir);
+    fileNames = entries
+      .filter((name) => /^(?:desktop|runtime)-\d{8}\.log(?:\.1)?$/iu.test(name))
+      .sort()
+      .reverse()
+      .slice(0, MAX_HOST_LOG_FILES);
+  } catch {
+    fileNames = [];
+  }
+
+  const matched = [];
+  const scannedFiles = [];
+  const severeLevels = new Set(['WARN', 'ERROR', 'FATAL']);
+  const errorOnlyLevels = new Set(['ERROR', 'FATAL']);
+
+  for (const name of fileNames) {
+    const fullPath = join(logDir, name);
+    let content = '';
+    try {
+      content = await readTailUtf8(fullPath, MAX_HOST_LOG_TAIL_BYTES);
+      scannedFiles.push(name);
+    } catch {
+      continue;
+    }
+    const lines = content.split(/\r?\n/u);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const parsed = parseLogLine(line);
+      const lower = line.toLowerCase();
+      const matchedRunId = normalizedRunIds.find((id) => line.includes(id));
+      const matchedThread = Boolean(normalizedThreadId && line.includes(normalizedThreadId));
+      const matchedQuery = Boolean(normalizedQuery && lower.includes(normalizedQuery));
+      const inWindow = hasWindow && parsed.timestampMs !== null
+        && parsed.timestampMs >= windowStart
+        && parsed.timestampMs <= windowEnd;
+
+      const levelMatches = normalizedLevel === 'ALL'
+        || (normalizedLevel === 'ERROR' && errorOnlyLevels.has(parsed.level))
+        || (normalizedLevel === 'WARN_OR_ERROR' && severeLevels.has(parsed.level))
+        || parsed.level === normalizedLevel;
+
+      let correlation = '';
+      if (matchedRunId) correlation = `runId:${matchedRunId}`;
+      else if (matchedThread) correlation = `threadId:${normalizedThreadId}`;
+      else if (matchedQuery && (!hasWindow || inWindow || normalizedLevel === 'ALL')) correlation = 'query';
+      else if (inWindow && levelMatches && !normalizedQuery) correlation = 'time_window';
+      else if (!hasWindow && normalizedRunIds.length === 0 && !normalizedThreadId && !normalizedQuery && levelMatches) {
+        correlation = 'recent_level';
+      }
+
+      if (!correlation) continue;
+      if (normalizedQuery && !matchedQuery && !matchedRunId && !matchedThread) continue;
+
+      matched.push({
+        file: name,
+        timestampMs: parsed.timestampMs,
+        level: parsed.level,
+        correlation,
+        text: boundHead(redactDiagnosticText(parsed.message, redactor), MAX_LOG_LINE_CHARS)
+      });
+    }
+  }
+
+  matched.sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0));
+  const truncated = matched.length > boundedMax;
+  const kept = truncated ? matched.slice(-boundedMax) : matched;
+  return sanitizeDiagnosticJson({
+    ok: true,
+    logDirAvailable: true,
+    scannedFiles,
+    matchedCount: matched.length,
+    truncated,
+    entries: kept
+  });
+}
+
+/**
+ * Paginated, secret-redacted reader for a saved process output log captured
+ * during a previous run.
+ */
+export async function readTaskDiagnosticProcessLog(options = {}) {
+  const stores = resolveDefaultStores(options);
+  const runId = typeof options.runId === 'string' ? options.runId.trim() : '';
+  if (!runId) throw new Error('DIAGNOSTIC_RUN_ID_REQUIRED');
+
+  const contentStoragePath = stores.harnessPath ?? stores.trajectoryPath ?? stores.threadPath;
+  const logs = await readProcessOutputLogs(contentStoragePath, runId);
+  const entries = Object.entries(logs);
+  if (entries.length === 0) {
+    return { ok: false, errorCode: 'PROCESS_LOG_NOT_FOUND', runId, availableDigests: [] };
+  }
+
+  let outputDigest = typeof options.outputDigest === 'string' ? options.outputDigest.trim() : '';
+  let entry = outputDigest ? logs[outputDigest] : undefined;
+  if (!entry && !outputDigest) {
+    const failedEntries = entries
+      .filter(([, item]) => item && (item.exitCode !== 0 || item.timedOut === true || item.aborted === true))
+      .sort((a, b) => (b[1]?.recordedAtMs ?? 0) - (a[1]?.recordedAtMs ?? 0));
+    const picked = failedEntries[0] ?? entries.sort((a, b) => (b[1]?.recordedAtMs ?? 0) - (a[1]?.recordedAtMs ?? 0))[0];
+    outputDigest = picked[0];
+    entry = picked[1];
+  }
+  if (!entry) {
+    const redactor = createDiagnosticRedactor();
+    return sanitizeDiagnosticJson({
+      ok: false,
+      errorCode: 'PROCESS_LOG_DIGEST_NOT_FOUND',
+      runId,
+      availableDigests: entries.map(([digest, item]) => ({
+        outputDigest: digest,
+        ...(item?.command ? { command: item.command } : {}),
+        exitCode: item?.exitCode ?? null,
+        ...(item?.failureSummary ? { failureSummary: redactDiagnosticText(item.failureSummary, redactor) } : {})
+      }))
+    });
+  }
+
+  const redactor = createDiagnosticRedactor();
+  const stream = ['stdout', 'stderr', 'both'].includes(options.stream) ? options.stream : 'both';
+  const offsetChars = Number.isInteger(options.offsetChars) && options.offsetChars >= 0 ? options.offsetChars : 0;
+  const maxChars = Number.isInteger(options.maxChars) ? Math.min(Math.max(256, options.maxChars), 24_000) : 8000;
+
+  const redactedStdout = redactDiagnosticText(entry.stdout ?? '', redactor);
+  const redactedStderr = redactDiagnosticText(entry.stderr ?? '', redactor);
+  const combined = stream === 'stderr'
+    ? redactedStderr
+    : stream === 'stdout'
+      ? redactedStdout
+      : [
+          redactedStderr ? `[STDERR]\n${redactedStderr}` : '',
+          redactedStdout ? `[STDOUT]\n${redactedStdout}` : ''
+        ].filter(Boolean).join('\n\n');
+
+  const slice = combined.slice(offsetChars, offsetChars + maxChars);
+  return sanitizeDiagnosticJson({
+    ok: true,
+    runId,
+    outputDigest,
+    stream,
+    ...(entry.command ? { command: entry.command } : {}),
+    ...(Array.isArray(entry.args) ? { args: redactRuntimeArgv(entry.args).map((a) => redactDiagnosticText(a, redactor)) } : {}),
+    ...(entry.cwd ? { cwd: entry.cwd } : {}),
+    exitCode: entry.exitCode ?? null,
+    timedOut: entry.timedOut === true,
+    aborted: entry.aborted === true,
+    ...(entry.failureSummary ? { failureSummary: redactDiagnosticText(entry.failureSummary, redactor) } : {}),
+    ...(entry.testCounts ? { testCounts: entry.testCounts } : {}),
+    ...(Array.isArray(entry.testFailures) ? { testFailures: redactDiagnosticValue(entry.testFailures, redactor) } : {}),
+    offsetChars,
+    returnedChars: slice.length,
+    totalChars: combined.length,
+    hasMore: offsetChars + slice.length < combined.length,
+    content: slice
+  });
+}
+
+const readAllEventsForRuns = (dbs, runIds) => {
+  const byRun = new Map();
+  for (const runId of runIds) {
+    const byId = new Map();
+    for (const db of dbs) {
+      const rows = db.prepare('SELECT sequence, envelope FROM trajectory_events WHERE run_id = ? ORDER BY sequence ASC').all(runId);
+      for (const row of rows) {
+        try {
+          const event = JSON.parse(row.envelope);
+          if (event?.eventId) byId.set(event.eventId, event);
+        } catch {
+          // Skip malformed row without blocking diagnosis.
+        }
+      }
+    }
+    byRun.set(
+      runId,
+      [...byId.values()].sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0) || (a.emittedAtMs ?? 0) - (b.emittedAtMs ?? 0))
+    );
+  }
+  return byRun;
+};
+
+/**
+ * Read a single secret-redacted trajectory event (plus immediate prev/next
+ * neighbor events in the same run) by runId + eventId/sequence/toolCallId so
+ * diagnosis subagents can drill down into exact failure payloads on demand.
+ */
+export async function readTaskDiagnosticEventDetail(options = {}) {
+  const stores = resolveDefaultStores(options);
+  const runId = typeof options.runId === 'string' ? options.runId.trim() : '';
+  if (!runId) throw new Error('DIAGNOSTIC_RUN_ID_REQUIRED');
+
+  const eventId = typeof options.eventId === 'string' && options.eventId.trim() ? options.eventId.trim() : '';
+  const toolCallId = typeof options.toolCallId === 'string' && options.toolCallId.trim() ? options.toolCallId.trim() : '';
+  const sequence = Number.isInteger(options.sequence) && options.sequence >= 0 ? options.sequence : null;
+  const maxChars = Number.isInteger(options.maxChars) ? Math.min(Math.max(512, options.maxChars), 16_000) : 4000;
+  if (!eventId && !toolCallId && sequence === null) {
+    throw new Error('DIAGNOSTIC_EVENT_LOCATOR_REQUIRED');
+  }
+
+  const readers = [];
+  let events = [];
+  try {
+    if (stores.harnessPath?.endsWith('.db') && existsSync(stores.harnessPath)) {
+      const db = openHarnessDatabase(stores.harnessPath, { readOnly: true, verifyIntegrity: false });
+      db.exec('BEGIN');
+      readers.push(db);
+      const archivePath = archiveDatabasePath(stores.harnessPath);
+      if (archivePath && existsSync(archivePath)) {
+        const archiveDb = openHarnessDatabase(archivePath, { readOnly: true, verifyIntegrity: false });
+        archiveDb.exec('BEGIN');
+        readers.push(archiveDb);
+      }
+      events = readAllEventsForRuns(readers, [runId]).get(runId) ?? [];
+    }
+  } finally {
+    for (const reader of readers) {
+      try { reader.exec('ROLLBACK'); } finally { reader.close(); }
+    }
+  }
+
+  const redactor = createDiagnosticRedactor();
+  const matchedIndex = events.findIndex((evt) => {
+    const p = unwrapPayload(evt);
+    if (eventId && evt.eventId === eventId) return true;
+    if (sequence !== null && evt.sequence === sequence) return true;
+    if (toolCallId && (p.id === toolCallId || p.toolCallId === toolCallId)) return true;
+    return false;
+  });
+
+  if (matchedIndex < 0) {
+    const failureSequences = events
+      .filter((evt) => {
+        const p = unwrapPayload(evt);
+        return evt.kind === 'ActionFailed'
+          || evt.kind === 'ToolActionNotExecuted'
+          || evt.kind === 'LeaseFailed'
+          || evt.kind === 'LeaseExecutionFailed'
+          || evt.kind === 'TaskRunFailed'
+          || (evt.kind === 'ToolInvocationCompleted' && (p.ok === false || String(p.status ?? '').toUpperCase() === 'FAILED'));
+      })
+      .slice(-20)
+      .map((evt) => ({
+        ...(evt.eventId ? { eventId: evt.eventId } : {}),
+        sequence: evt.sequence,
+        kind: evt.kind
+      }));
+    return sanitizeDiagnosticJson({
+      ok: false,
+      errorCode: 'DIAGNOSTIC_EVENT_NOT_FOUND',
+      runId,
+      availableFailureEvents: failureSequences
+    });
+  }
+
+  const formatEvent = (evt, includeFullPayload = false) => {
+    if (!evt) return undefined;
+    const p = unwrapPayload(evt);
+    const redactedPayload = includeFullPayload
+      ? redactDiagnosticValue(p, redactor)
+      : (summarizeHighlightPayload(evt.kind, p, redactor) ?? redactDiagnosticValue({
+          name: p.name,
+          capability: p.capability,
+          ok: p.ok,
+          errorCode: p.errorCode,
+          status: p.status
+        }, redactor));
+    let payloadOut = redactedPayload;
+    let truncated = false;
+    if (includeFullPayload) {
+      const encoded = JSON.stringify(redactedPayload ?? {});
+      if (encoded.length > maxChars) {
+        truncated = true;
+        payloadOut = {
+          truncated: true,
+          originalChars: encoded.length,
+          preview: boundHead(encoded, maxChars)
+        };
+      }
+    }
+    return {
+      ...(evt.eventId ? { eventId: evt.eventId } : {}),
+      sequence: evt.sequence,
+      emittedAtMs: evt.emittedAtMs,
+      kind: evt.kind,
+      ...(truncated ? { truncated: true } : {}),
+      payload: payloadOut
+    };
+  };
+
+  return sanitizeDiagnosticJson({
+    ok: true,
+    runId,
+    event: formatEvent(events[matchedIndex], true),
+    ...(matchedIndex > 0 ? { prevEvent: formatEvent(events[matchedIndex - 1], false) } : {}),
+    ...(matchedIndex + 1 < events.length ? { nextEvent: formatEvent(events[matchedIndex + 1], false) } : {})
+  });
+}
+
+const summarizeHighlightPayload = (kind, p, redactor) => {
+  if (kind === 'RunStateChanged') {
+    return redactDiagnosticValue({
+      from: p.from,
+      to: p.to,
+      ...(p.reason ? { reason: p.reason } : {})
+    }, redactor);
+  }
+  if (kind === 'ModelRouteResolved') {
+    return redactDiagnosticValue({
+      provider: p.provider ?? p.selected?.provider,
+      model: p.model ?? p.selected?.model,
+      protocol: p.protocol ?? p.selected?.protocol,
+      ...(p.reasonCode ? { reasonCode: p.reasonCode } : {})
+    }, redactor);
+  }
+  if (kind === 'TaskRunFailed') {
+    return redactDiagnosticValue({
+      code: p.code,
+      message: typeof p.message === 'string' ? boundHead(p.message, 400) : undefined,
+      phase: p.phase,
+      stepId: p.stepId,
+      stepErrorCode: p.stepErrorCode,
+      reportStatus: p.reportStatus,
+      nextAction: p.nextAction,
+      httpStatus: p.httpStatus,
+      transportPhase: p.transportPhase,
+      transportCause: p.transportCause,
+      failureCodes: Array.isArray(p.failureCodes) ? p.failureCodes.slice(0, 8) : undefined
+    }, redactor);
+  }
+  if (kind === 'TaskRunCompleted') {
+    return {
+      outcomeStatus: p.outcomeStatus ?? 'SUCCEEDED',
+      ...(p.summary ? { summary: boundHead(redactDiagnosticText(String(p.summary), redactor), 240) } : {})
+    };
+  }
+  if (kind === 'ActionFailed' || kind === 'LeaseFailed' || kind === 'LeaseExecutionFailed') {
+    return redactDiagnosticValue({
+      capability: p.capability,
+      errorCode: p.errorCode,
+      exitCode: p.exitCode,
+      timedOut: p.timedOut === true ? true : undefined,
+      aborted: p.aborted === true ? true : undefined,
+      reason: p.reason,
+      url: p.url,
+      host: p.host,
+      httpStatus: Number.isInteger(p.httpStatus) ? p.httpStatus : undefined,
+      message: typeof p.message === 'string' ? boundHead(p.message, 240) : undefined
+    }, redactor);
+  }
+  if (kind === 'ToolInvocationCompleted' || kind === 'ToolActionNotExecuted') {
+    return redactDiagnosticValue({
+      name: p.name,
+      ok: p.ok,
+      status: p.status,
+      httpStatus: Number.isInteger(p.httpStatus) ? p.httpStatus : (Number.isInteger(p.status) ? p.status : undefined),
+      errorCode: p.errorCode,
+      outcomeClass: p.outcomeClass,
+      command: p.command,
+      url: p.url,
+      host: p.host,
+      query: p.query,
+      engine: p.engine,
+      exitCode: p.exitCode,
+      timedOut: p.timedOut === true ? true : undefined,
+      aborted: p.aborted === true ? true : undefined,
+      durationMs: Number.isFinite(p.durationMs) ? p.durationMs : undefined,
+      decisionReason: p.decisionReason ?? p.gateReason ?? p.reason,
+      nextAction: p.nextAction,
+      message: typeof p.message === 'string' ? boundHead(p.message, 240) : undefined,
+      failureSummary: typeof p.failureSummary === 'string' ? boundHead(p.failureSummary, 240) : undefined
+    }, redactor);
+  }
+  if (kind === 'ApprovalRequested' || kind === 'ApprovalResolved') {
+    return redactDiagnosticValue({
+      capability: p.capability,
+      approved: p.approved,
+      decision: p.decision,
+      reason: p.reason,
+      command: p.command
+    }, redactor);
+  }
+  if (kind === 'VerificationCompleted' || kind === 'SemanticVerificationCompleted') {
+    return redactDiagnosticValue({
+      status: p.status ?? p.reportStatus,
+      summary: typeof p.summary === 'string' ? boundHead(p.summary, 280) : undefined,
+      failureCodes: Array.isArray(p.failureCodes) ? p.failureCodes.slice(0, 8) : undefined,
+      nextAction: p.nextAction
+    }, redactor);
+  }
+  if (kind === 'SubagentStarted' || kind === 'SubagentCompleted') {
+    return redactDiagnosticValue({
+      agentId: p.agentId ?? p.subagentId,
+      name: p.name,
+      mode: p.mode,
+      state: p.state,
+      errorCode: p.errorCode,
+      model: p.model
+    }, redactor);
+  }
+  if (kind === 'PlanStepStateChanged') {
+    return redactDiagnosticValue({
+      stepId: p.stepId,
+      state: p.state ?? p.to,
+      ...(p.reason ? { reason: redactDiagnosticText(String(p.reason), redactor).slice(0, 160) } : {})
+    }, redactor);
+  }
+  if (kind === 'TaskSafetyPrechecked') {
+    return redactDiagnosticValue({ status: p.status, reason: p.reason }, redactor);
+  }
+  if (kind === 'RoleWorkflowsSelected') {
+    return redactDiagnosticValue({ roles: p.roles }, redactor);
+  }
+  if (kind === 'BuildTestProcessObserved' && p.receipt) {
+    return redactDiagnosticValue({
+      kind: p.receipt.kind,
+      command: p.receipt.command,
+      exitCode: p.receipt.exitCode,
+      timedOut: p.receipt.timedOut === true ? true : undefined
+    }, redactor);
+  }
+  return undefined;
+};
+
+const readCorrelatedExecutionRecords = async (executionStatePath, runIdSet, redactor) => {
+  if (!executionStatePath || !existsSync(executionStatePath)) return [];
+  try {
+    const parsed = await readPersistentJsonFile(executionStatePath);
+    const records = Array.isArray(parsed?.records)
+      ? parsed.records
+      : parsed?.records && typeof parsed.records === 'object'
+        ? Object.values(parsed.records)
+        : [];
+    return records
+      .filter((rec) => rec && runIdSet.has(rec.runId))
+      .slice(-30)
+      .map((rec) => redactDiagnosticValue({
+        recordId: rec.recordId,
+        recordType: rec.recordType,
+        runId: rec.runId,
+        state: rec.state,
+        capability: rec.capability,
+        reason: rec.reason ?? rec.errorCode,
+        updatedAtMs: rec.updatedAtMs
+      }, redactor));
+  } catch {
+    return [];
+  }
+};
+
+const readCorrelatedDecisionTraces = async (decisionTracePath, runIdSet, redactor) => {
+  if (!decisionTracePath || !existsSync(decisionTracePath)) return [];
+  try {
+    const parsed = await readPersistentJsonFile(decisionTracePath);
+    const records = Array.isArray(parsed?.records)
+      ? parsed.records
+      : Array.isArray(parsed?.decisions)
+        ? parsed.decisions
+        : Array.isArray(parsed)
+          ? parsed
+          : [];
+    return records
+      .filter((rec) => rec && runIdSet.has(rec.runId ?? rec.taskId))
+      .slice(-20)
+      .map((rec) => redactDiagnosticValue({
+        decisionId: rec.decisionId,
+        runId: rec.runId ?? rec.taskId,
+        decisionType: rec.decisionType,
+        role: rec.role,
+        status: rec.status,
+        selectedOptionId: rec.selectedOptionId,
+        reasonCodes: Array.isArray(rec.reasonCodes) ? rec.reasonCodes.slice(0, 8) : []
+      }, redactor));
+  } catch {
+    return [];
+  }
+};
+
+const buildNeighborSummary = (events, seq) => {
+  if (!Array.isArray(events) || events.length === 0 || !Number.isInteger(seq)) return undefined;
+  const idx = events.findIndex((evt) => evt.sequence === seq);
+  if (idx < 0) return undefined;
+  const describe = (evt) => {
+    if (!evt) return undefined;
+    const p = unwrapPayload(evt);
+    const tool = p.name || p.capability || '';
+    const outcome = evt.kind === 'ToolInvocationCompleted'
+      ? (p.ok === false ? 'FAILED' : 'OK')
+      : evt.kind === 'ActionFailed'
+        ? 'FAILED'
+        : '';
+    return [evt.kind, tool, outcome].filter(Boolean).join(':');
+  };
+  const prevTool = events.slice(0, idx).reverse().find((evt) =>
+    evt.kind === 'ToolInvocationCompleted' || evt.kind === 'ActionFailed' || evt.kind === 'ToolActionNotExecuted'
+  );
+  const nextTool = events.slice(idx + 1).find((evt) =>
+    evt.kind === 'ToolInvocationCompleted' || evt.kind === 'ActionFailed' || evt.kind === 'ToolActionNotExecuted'
+  );
+  const prev = describe(prevTool ?? events[idx - 1]);
+  const next = describe(nextTool ?? events[idx + 1]);
+  if (!prev && !next) return undefined;
+  return { ...(prev ? { prev } : {}), ...(next ? { next } : {}) };
+};
+
+const buildSanitizedFailureArgs = (item, redactor) => {
+  const args = {};
+  if (typeof item.command === 'string' && item.command) args.command = item.command;
+  if (Array.isArray(item.args) && item.args.length) {
+    args.args = redactRuntimeArgv(item.args).map((part) => redactDiagnosticText(String(part), redactor));
+  }
+  if (typeof item.cwd === 'string' && item.cwd) args.cwd = item.cwd;
+  if (typeof item.url === 'string' && item.url) args.url = redactDiagnosticText(item.url, redactor);
+  if (typeof item.host === 'string' && item.host) args.host = item.host;
+  if (typeof item.method === 'string' && item.method) args.method = item.method;
+  if (typeof item.path === 'string' && item.path) args.path = redactDiagnosticText(item.path, redactor);
+  if (typeof item.query === 'string' && item.query) args.query = redactDiagnosticText(item.query, redactor);
+  if (typeof item.engine === 'string' && item.engine) args.engine = item.engine;
+  if (typeof item.browserAction === 'string' && item.browserAction) {
+    args.browserAction = redactDiagnosticText(item.browserAction, redactor);
+  }
+  return Object.keys(args).length > 0 ? args : undefined;
+};
+
+const isRawPayloadDigestOnly = (rawEvent) => {
+  if (!rawEvent) return false;
+  const p = unwrapPayload(rawEvent);
+  if (!p || typeof p !== 'object') return false;
+  const hasDigest = (typeof p.outputDigest === 'string' && p.outputDigest.trim().length > 0)
+    || (typeof p.outcomeDigest === 'string' && p.outcomeDigest.trim().length > 0);
+  if (!hasDigest) return false;
+  const hasDetail = Boolean(
+    (typeof p.errorCode === 'string' && p.errorCode.trim())
+    || (typeof p.message === 'string' && p.message.trim())
+    || (typeof p.failureSummary === 'string' && p.failureSummary.trim())
+    || (typeof p.decisionReason === 'string' && p.decisionReason.trim())
+    || (typeof p.gateReason === 'string' && p.gateReason.trim())
+    || (typeof p.reason === 'string' && p.reason.trim())
+    || (typeof p.causeCode === 'string' && p.causeCode.trim())
+    || (Number.isInteger(p.httpStatus) && p.httpStatus >= 100 && p.httpStatus <= 599)
+    || (Number.isInteger(p.status) && p.status >= 100 && p.status <= 599)
+    || (p.exitCode !== undefined && p.exitCode !== null)
+    || p.timedOut === true
+    || p.aborted === true
+  );
+  return !hasDetail;
+};
+
+const hasExtraRawPayloadDetail = (rawEvent, surfaced = {}) => {
+  if (!rawEvent) return false;
+  const p = unwrapPayload(rawEvent);
+  if (!p || typeof p !== 'object') return false;
+  const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
+  if (nonEmpty(p.errorCode) && !nonEmpty(surfaced.errorCode)) return true;
+  if (nonEmpty(p.causeCode) && !nonEmpty(surfaced.causeCode)) return true;
+  const rawHttp = Number.isInteger(p.httpStatus) && p.httpStatus >= 100 && p.httpStatus <= 599
+    ? p.httpStatus
+    : Number.isInteger(p.status) && p.status >= 100 && p.status <= 599
+      ? p.status
+      : undefined;
+  if (rawHttp !== undefined && !Number.isInteger(surfaced.httpStatus)) return true;
+  if ((nonEmpty(p.message) || nonEmpty(p.failureSummary) || nonEmpty(p.outputTail)) && !nonEmpty(surfaced.errorMessage)) return true;
+  if ((nonEmpty(p.decisionReason) || nonEmpty(p.gateReason) || nonEmpty(p.reason)) && !nonEmpty(surfaced.decisionReason) && !nonEmpty(surfaced.errorMessage)) return true;
+  return false;
+};
+
+const buildRunFailureEvents = (runId, baseRun, events, redactor) => {
+  const combined = [
+    ...(baseRun.actionFailures ?? [])
+      .filter((item) => !item?.expectedMiss)
+      .map((item) => ({ ...item, source: 'ActionFailed', seq: item.toolCompletedSequence ?? item.actionFailedSequence })),
+    ...(baseRun.otherToolFailures ?? [])
+      .filter((item) => !item?.expectedMiss)
+      .map((item) => ({ ...item, source: item.kind || 'ToolInvocationCompleted', seq: item.sequence }))
+  ].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0) || (a.emittedAtMs ?? 0) - (b.emittedAtMs ?? 0));
+
+  return combined.map((item) => {
+    const { taxonomy, isPolicyBlock } = classifyFailureTaxonomy(item);
+    const sanitizedArgs = buildSanitizedFailureArgs(item, redactor);
+    const rawMsg = item.failureSummary || item.message || item.decisionReason || item.outputTail || '';
+    const errorMessage = rawMsg ? boundHead(redactDiagnosticText(String(rawMsg), redactor), 500) : undefined;
+    const neighborSummary = buildNeighborSummary(events, item.seq);
+    const missingDetail = !item.errorCode
+      && !item.decisionReason
+      && !errorMessage
+      && !Number.isInteger(item.httpStatus)
+      && (item.exitCode === undefined || item.exitCode === null)
+      && item.timedOut !== true
+      && item.aborted !== true;
+    const rawEvent = events.find((evt) => (item.eventId && evt.eventId === item.eventId) || (Number.isInteger(item.seq) && evt.sequence === item.seq));
+    const digestOnlyUnrecoverable = missingDetail && isRawPayloadDigestOnly(rawEvent);
+    const noExtraDetailInStore = Boolean(rawEvent) && !missingDetail && !digestOnlyUnrecoverable && !hasExtraRawPayloadDetail(rawEvent, { ...item, errorMessage });
+    return redactDiagnosticValue({
+      ...(item.eventId ? { eventId: item.eventId } : {}),
+      runId,
+      ...(Number.isInteger(item.seq) ? { sequence: item.seq } : {}),
+      ...(Number.isInteger(item.round) ? { round: item.round } : {}),
+      ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
+      ...(Number.isFinite(item.emittedAtMs) ? { emittedAtMs: item.emittedAtMs } : {}),
+      source: item.source,
+      tool: item.tool || 'unknown',
+      taxonomy,
+      isPolicyBlock,
+      ...(sanitizedArgs ? { sanitizedArgs } : {}),
+      ...(item.errorCode ? { errorCode: item.errorCode } : {}),
+      ...(item.causeCode ? { causeCode: item.causeCode } : {}),
+      ...(item.decisionReason ? { decisionReason: item.decisionReason } : {}),
+      ...(Number.isInteger(item.httpStatus) ? { httpStatus: item.httpStatus } : {}),
+      ...(item.exitCode !== undefined && item.exitCode !== null ? { exitCode: item.exitCode } : {}),
+      ...(item.timedOut === true ? { timedOut: true } : {}),
+      ...(item.aborted === true ? { aborted: true } : {}),
+      ...(Number.isInteger(item.timeoutMs) && item.timeoutMs >= 1 ? { timeoutMs: item.timeoutMs } : {}),
+      ...(item.circuitBroken === true ? { circuitBroken: true } : {}),
+      ...(Number.isInteger(item.consecutiveFailures) && item.consecutiveFailures >= 1 ? { consecutiveFailures: item.consecutiveFailures } : {}),
+      ...(Number.isFinite(item.durationMs) ? { durationMs: item.durationMs } : {}),
+      ...(errorMessage ? { errorMessage } : {}),
+      ...(item.nextAction ? { nextAction: item.nextAction } : {}),
+      ...(digestOnlyUnrecoverable ? { digestOnlyUnrecoverable: true } : {}),
+      ...(noExtraDetailInStore ? { noExtraDetailInStore: true } : {}),
+      ...(neighborSummary ? { neighborSummary } : {})
+    }, redactor);
+  });
+};
+
+const buildRelevantToolSourceHints = (toolSourceIndex) => {
+  if (!toolSourceIndex || typeof toolSourceIndex !== 'object') return undefined;
+  const hints = {};
+  for (const files of Object.values(toolSourceIndex)) {
+    if (!Array.isArray(files)) continue;
+    for (const file of files) {
+      if (DIAGNOSTIC_SOURCE_HINTS[file] && !hints[file]) {
+        hints[file] = DIAGNOSTIC_SOURCE_HINTS[file];
+      }
+    }
+  }
+  return Object.keys(hints).length > 0 ? hints : undefined;
+};
+
+const buildRelevantToolSourceIndex = (runs, failureEvents, signals) => {
+  const index = {};
+  const addTool = (tool) => {
+    if (tool && DIAGNOSTIC_TOOL_SOURCE_INDEX[tool] && !index[tool]) {
+      index[tool] = DIAGNOSTIC_TOOL_SOURCE_INDEX[tool];
+    }
+  };
+  for (const evt of failureEvents) addTool(evt.tool);
+  for (const run of runs) {
+    for (const lf of run.leaseFailures ?? []) addTool(lf.capability);
+    for (const ap of run.approvals ?? []) addTool(ap.capability);
+    if ((run.subagentFailures ?? []).length > 0) addTool('subagent.run_parallel');
+  }
+  const signalCodes = new Set((signals ?? []).map((s) => s.code));
+  if (signalCodes.has('SCOPE_VIOLATION') || signalCodes.has('LEASE_REVOKED')) {
+    index['lease/scope'] = ['runtime/src/runtime-safety-monitor.mjs', 'runtime/src/host/task-workspace-wiring.mjs'];
+  }
+  if (signalCodes.has('VERIFICATION_FAILED')) {
+    index['verification'] = ['runtime/src/deliverable-verifier.mjs', 'runtime/src/decision/build-test-verification.mjs', 'runtime/src/verdict-policy.mjs', 'runtime/src/role-workflows.mjs'];
+  }
+  if (signalCodes.has('MODEL_OR_TRANSPORT_FAILURE')) {
+    index['model-transport'] = ['runtime/src/plugins/model-openai.mjs', 'runtime/src/plugins/model-deepseek.mjs'];
+  }
+  return Object.keys(index).length > 0 ? index : undefined;
+};
+
+const extractWebFailureHost = (evt) => {
+  const directHost = evt?.sanitizedArgs?.host || evt?.host;
+  if (typeof directHost === 'string' && directHost.trim()) return directHost.trim().toLowerCase();
+  const rawUrl = evt?.sanitizedArgs?.url || evt?.url;
+  if (typeof rawUrl === 'string' && rawUrl.trim()) {
+    try {
+      return new URL(rawUrl.trim()).hostname.replace(/^\[|\]$/gu, '').toLowerCase();
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+};
+
+const normalizeWebFailureTarget = (evt) => {
+  const rawUrl = evt?.sanitizedArgs?.url || evt?.url;
+  if (typeof rawUrl === 'string' && rawUrl.trim()) {
+    try {
+      const parsed = new URL(rawUrl.trim());
+      parsed.hash = '';
+      return `${parsed.origin}${parsed.pathname}`.toLowerCase();
+    } catch {
+      return rawUrl.trim().toLowerCase().slice(0, 200);
+    }
+  }
+  return extractWebFailureHost(evt);
+};
+
+const SPECIFIC_WEB_ERROR_CODE_RE = /^(?:WEB_|HTTP_\d{3}$|EXECUTOR_NETWORK_TIMEOUT$|EXECUTOR_ABORTED$|EXECUTOR_NETWORK_ABORTED$|SAFETY_NETWORK_)/u;
+
+export function analyzeWebNetworkFailures(failureEvents = []) {
+  const webEvents = (Array.isArray(failureEvents) ? failureEvents : [])
+    .filter((evt) => evt?.taxonomy === FAILURE_TAXONOMY.WEB_NETWORK_FAILURE);
+  if (webEvents.length === 0) return undefined;
+  const hostCounts = new Map();
+  const targetCounts = new Map();
+  let timedOutCount = 0;
+  let circuitBrokenCount = 0;
+  let missingUnderlyingCauseCount = 0;
+
+  for (const evt of webEvents) {
+    const host = extractWebFailureHost(evt);
+    if (host) hostCounts.set(host, (hostCounts.get(host) ?? 0) + 1);
+    const target = normalizeWebFailureTarget(evt);
+    if (target) targetCounts.set(target, (targetCounts.get(target) ?? 0) + 1);
+    const isTimedOut = evt.timedOut === true
+      || evt.errorCode === 'WEB_REQUEST_TIMEOUT'
+      || evt.errorCode === 'EXECUTOR_NETWORK_TIMEOUT'
+      || evt.errorCode === 'EXECUTION_TIMED_OUT';
+    if (isTimedOut) timedOutCount += 1;
+    if (evt.circuitBroken === true || evt.errorCode === 'WEB_URL_CIRCUIT_OPEN' || evt.errorCode === 'WEB_LOOKUP_FAILURE_BUDGET_EXCEEDED') {
+      circuitBrokenCount += 1;
+    }
+    const hasUnderlyingCause = isTimedOut
+      || evt.aborted === true
+      || Number.isInteger(evt.httpStatus)
+      || (typeof evt.causeCode === 'string' && evt.causeCode.trim().length > 0)
+      || (typeof evt.errorCode === 'string' && SPECIFIC_WEB_ERROR_CODE_RE.test(evt.errorCode));
+    if (!hasUnderlyingCause) missingUnderlyingCauseCount += 1;
+  }
+
+  const distinctHosts = [...hostCounts.keys()];
+  const repeatedTargets = [...targetCounts.entries()]
+    .filter(([, count]) => count >= 2)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([target, count]) => ({ target, count }));
+
+  const degradedToSearchAndSucceeded = webEvents.length > 0
+    && webEvents.every((evt) => typeof evt?.neighborSummary?.next === 'string' && evt.neighborSummary.next.endsWith(':OK'));
+
+  return {
+    totalWebFailures: webEvents.length,
+    distinctHostCount: distinctHosts.length,
+    ...(distinctHosts.length > 0 ? { distinctHosts: distinctHosts.slice(0, 8) } : {}),
+    timedOutCount,
+    circuitBrokenCount,
+    missingUnderlyingCauseCount,
+    ...(repeatedTargets.length > 0 ? { repeatedTargets } : {}),
+    ...(degradedToSearchAndSucceeded ? { degradedToSearchAndSucceeded: true } : {}),
+    multiHostFailureSuspected: distinctHosts.length >= 2,
+    observabilityGapSuspected: missingUnderlyingCauseCount > 0
+  };
+}
+
+export function assessDiagnosticEvidence({ runs = [], failureEvents = [], preliminarySignals = [], hostLogs } = {}) {
+  const safeRuns = Array.isArray(runs) ? runs : [];
+  const safeFailures = Array.isArray(failureEvents) ? failureEvents : [];
+  const hasConcreteFailureDetail = (evt) => Boolean(
+    evt?.errorCode
+    || evt?.decisionReason
+    || (typeof evt?.errorMessage === 'string' && evt.errorMessage.trim())
+    || Number.isInteger(evt?.httpStatus)
+    || (evt?.exitCode !== undefined && evt?.exitCode !== null)
+    || evt?.timedOut === true
+    || evt?.aborted === true
+  );
+
+  const eventsWithErrorDetail = safeFailures.filter(hasConcreteFailureDetail).length;
+  const eventsMissingErrorDetail = safeFailures.length - eventsWithErrorDetail;
+
+  const hasTaskFailedDetail = safeRuns.some((r) => Boolean(
+    r?.taskFailed && (r.taskFailed.code || r.taskFailed.message || r.taskFailed.httpStatus || r.taskFailed.summary)
+  ));
+  const hasLeaseDetail = safeRuns.some((r) => (r?.leaseFailures ?? []).some((lf) => Boolean(lf?.errorCode || lf?.reason)));
+  const hasVerificationDetail = safeRuns.some((r) => (r?.verifications ?? []).some((v) =>
+    !['PASS', 'PASSED', 'SUCCEEDED'].includes(String(v?.status ?? '').toUpperCase())
+    && Boolean((v?.failureCodes?.length ?? 0) > 0 || v?.summary)
+  ));
+  const hasHostErrorLog = (hostLogs?.entries ?? []).some((e) => e.level === 'ERROR' || e.level === 'FATAL');
+  const totalHardFailures = safeRuns.reduce((sum, r) => sum + (r?.hardFailureCount ?? 0), 0);
+  const hasAnySignal = (preliminarySignals ?? []).length > 0 || totalHardFailures > 0 || safeFailures.length > 0;
+
+  const missingEvidence = [];
+  const recommendedDrillDownCalls = [];
+  if (totalHardFailures > 0 && safeFailures.length === 0) {
+    missingEvidence.push(`存在 ${totalHardFailures} 次硬失败计数，但未提取到任何失败事件明细。`);
+  }
+  let historicalDigestOnlyCount = 0;
+  for (const evt of safeFailures) {
+    if (!hasConcreteFailureDetail(evt)) {
+      if (evt.digestOnlyUnrecoverable === true) {
+        historicalDigestOnlyCount += 1;
+        missingEvidence.push(`事件 ${evt.eventId || `seq=${evt.sequence}`} (${evt.tool}) 属旧版历史落盘仅存摘要（digestOnlyUnrecoverable=true，底层 SQLite 无 errorCode/httpStatus/message 原文，调用 diagnostics.get_event_detail 亦无法补采）。`);
+        continue;
+      }
+      missingEvidence.push(`事件 ${evt.eventId || `seq=${evt.sequence}`} (${evt.tool}) 缺失 errorCode / errorMessage / httpStatus 原文。`);
+      if (evt.noExtraDetailInStore !== true && recommendedDrillDownCalls.length < 4 && evt.runId && (evt.eventId || Number.isInteger(evt.sequence))) {
+        recommendedDrillDownCalls.push({
+          tool: 'diagnostics.get_event_detail',
+          args: {
+            runId: evt.runId,
+            ...(evt.eventId ? { eventId: evt.eventId } : { sequence: evt.sequence })
+          }
+        });
+      }
+    }
+  }
+
+  let level = 'NONE';
+  if (hasAnySignal) {
+    const hasAnyConcreteOtherEvidence = hasTaskFailedDetail || hasLeaseDetail || hasVerificationDetail || hasHostErrorLog;
+    if ((totalHardFailures > 0 || safeFailures.length > 0) && eventsWithErrorDetail === 0 && !hasAnyConcreteOtherEvidence) {
+      level = 'INSUFFICIENT';
+    } else if (eventsMissingErrorDetail > 0 && eventsWithErrorDetail > 0) {
+      level = 'PARTIAL';
+    } else if (eventsWithErrorDetail > 0 || hasAnyConcreteOtherEvidence) {
+      level = 'CONFIRMED';
+    } else {
+      level = 'INSUFFICIENT';
+    }
+  }
+
+  const webNetworkDiagnostics = analyzeWebNetworkFailures(safeFailures);
+  const historicalLegacyOutcomeCount = safeFailures.filter(
+    (evt) => evt?.source === 'ActionFailed' && !evt?.errorCode && !evt?.digestOnlyUnrecoverable
+  ).length;
+
+  return {
+    level,
+    canAssertCodeFixable: level === 'CONFIRMED' || level === 'PARTIAL',
+    totalFailureEvents: safeFailures.length,
+    eventsWithErrorDetail,
+    eventsMissingErrorDetail,
+    ...(historicalDigestOnlyCount > 0
+      ? {
+          historicalDigestOnlyCount,
+          historicalSchemaNote: '检测到旧版运行时落盘的仅摘要历史事件（底层无 errorCode/message 原文，不可通过补采恢复）；核查当前代码是否存在可观测性缺口时，必须同时核对 runtime/src/tool-registry.mjs 与 runtime/src/host/task-workspace-wiring.mjs 的当前实现，严禁仅凭旧轨迹缺字段断言当前源码未修复，也严禁建议用户重复补采此类仅摘要事件。'
+        }
+      : {}),
+    ...(historicalLegacyOutcomeCount > 0
+      ? {
+          historicalLegacyOutcomeCount,
+          historicalLegacyOutcomeNote: '检测到旧构建落盘的 ActionFailed 事件未携带 errorCode（当前源码 buildActionOutcomeFields 已默认写入 EXECUTION_TIMED_OUT / HTTP_* / EXECUTOR_RESULT_FAILED）；归因时须区分「旧运行版本落盘缺口」与「当前待修源码缺陷」。'
+        }
+      : {}),
+    ...(webNetworkDiagnostics ? { webNetworkDiagnostics } : {}),
+    ...(missingEvidence.length > 0 ? { missingEvidence: missingEvidence.slice(0, 8) } : {}),
+    ...(recommendedDrillDownCalls.length > 0 ? { recommendedDrillDownCalls } : {})
+  };
+}
+
+const derivePreliminarySignals = (runs, executionRecords, hostLogs, failureEvents = []) => {
+  const signals = [];
+  const push = (code, severity, summary, runId) => {
+    if (signals.some((item) => item.code === code && item.runId === runId)) return;
+    signals.push({ code, severity, summary, ...(runId ? { runId } : {}) });
+  };
+
+  for (const run of runs) {
+    if (run.isLive) {
+      push('RUN_STILL_LIVE_OR_CRASHED', 'WARN', `Run ${run.runId} 尚未记录终态事件（当前状态 ${run.state}，seq=${run.latestSequence}），可能仍在运行或异常中断。`, run.runId);
+    }
+    const tf = run.taskFailed;
+    if (tf) {
+      if (tf.httpStatus || tf.transportPhase || tf.transportCause || /MODEL|RATE_LIMIT|TIMEOUT|NETWORK|FETCH|429|5\d\d/iu.test(String(tf.code ?? ''))) {
+        push('MODEL_OR_TRANSPORT_FAILURE', 'HIGH', `模型/传输层报错：code=${tf.code ?? 'UNKNOWN'}${tf.httpStatus ? ` http=${tf.httpStatus}` : ''}${tf.transportPhase ? ` phase=${tf.transportPhase}` : ''}${tf.transportCause ? ` cause=${tf.transportCause}` : ''}`, run.runId);
+      } else if (/SCOPE_VIOLATION/iu.test(String(tf.code ?? '') + String(tf.message ?? ''))) {
+        push('SCOPE_VIOLATION', 'HIGH', `触发执行范围越界保护（SCOPE_VIOLATION）：${tf.message ?? ''}`, run.runId);
+      } else if (/VERIF|BUILD_TEST/iu.test(String(tf.code ?? '') + String(tf.nextAction ?? ''))) {
+        push('VERIFICATION_FAILED', 'HIGH', `验收/构建测试门禁未通过：code=${tf.code ?? 'UNKNOWN'} status=${tf.reportStatus ?? ''}`, run.runId);
+      } else {
+        push('TASK_RUN_FAILED', 'HIGH', `任务以失败结束：code=${tf.code ?? 'UNKNOWN'} ${tf.message ?? ''}`.trim(), run.runId);
+      }
+    }
+    if (run.continuation?.failureCode) {
+      push('CONTINUATION_FAILURE_SNAPSHOT', 'MEDIUM', `中断续跑快照记录失败：${run.continuation.failureCode}（phase=${run.continuation.failurePhase || 'unknown'}, round=${run.continuation.failedRound}）`, run.runId);
+    }
+    const scopeFailures = (run.leaseFailures ?? []).filter((item) => /SCOPE_VIOLATION/iu.test(String(item.errorCode ?? '')));
+    if (scopeFailures.length > 0) {
+      push('SCOPE_VIOLATION', 'HIGH', `检测到 ${scopeFailures.length} 次租约范围越界（SCOPE_VIOLATION）。`, run.runId);
+    }
+    const rejectedApprovals = (run.approvals ?? []).filter((item) => item.approved === false || String(item.decision ?? '').toUpperCase() === 'REJECTED');
+    if (rejectedApprovals.length > 0) {
+      push('APPROVAL_REJECTED', 'MEDIUM', `检测到 ${rejectedApprovals.length} 次人工审批拒绝或超时取消。`, run.runId);
+    }
+    const failedVerifications = (run.verifications ?? []).filter((item) => !['PASS', 'PASSED', 'SUCCEEDED'].includes(String(item.status ?? '').toUpperCase()));
+    if (failedVerifications.length > 0) {
+      push('VERIFICATION_FAILED', 'HIGH', `检测到 ${failedVerifications.length} 次验证未通过。`, run.runId);
+    }
+
+    const runFailures = failureEvents.filter((evt) => evt.runId === run.runId);
+    const byTax = {};
+    for (const evt of runFailures) {
+      byTax[evt.taxonomy] = (byTax[evt.taxonomy] ?? 0) + 1;
+    }
+    if ((run.hardFailureCount ?? 0) > 0) {
+      const actionHard = (run.actionFailures ?? []).filter((i) => !i.expectedMiss).length;
+      const unmatchedHard = (run.otherToolFailures ?? []).filter((i) => !i.expectedMiss).length;
+      const taxSummary = Object.entries(byTax).map(([k, v]) => `${k}=${v}`).join(', ');
+      push(
+        'TOOL_OR_COMMAND_HARD_FAILURE',
+        'HIGH',
+        `存在 ${run.hardFailureCount} 次硬失败（ActionFailed=${actionHard}，未配对工具失败=${unmatchedHard}${taxSummary ? `；分类：${taxSummary}` : ''}）。`,
+        run.runId
+      );
+      if (byTax[FAILURE_TAXONOMY.WEB_NETWORK_FAILURE]) {
+        push(FAILURE_TAXONOMY.WEB_NETWORK_FAILURE, 'HIGH', `联网取数/检索工具失败 ${byTax[FAILURE_TAXONOMY.WEB_NETWORK_FAILURE]} 次。`, run.runId);
+      }
+      if (byTax[FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE]) {
+        push(FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE, 'HIGH', `Shell/测试命令执行失败 ${byTax[FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE]} 次。`, run.runId);
+      }
+      if (byTax[FAILURE_TAXONOMY.POLICY_OR_APPROVAL_DENIED]) {
+        push(FAILURE_TAXONOMY.POLICY_OR_APPROVAL_DENIED, 'MEDIUM', `策略/审批拦截 ${byTax[FAILURE_TAXONOMY.POLICY_OR_APPROVAL_DENIED]} 次（属受控拦截，需与代码故障区分）。`, run.runId);
+      }
+      if (byTax[FAILURE_TAXONOMY.LEASE_OR_SANDBOX_BLOCKED]) {
+        push(FAILURE_TAXONOMY.LEASE_OR_SANDBOX_BLOCKED, 'HIGH', `租约/安全边界拦截 ${byTax[FAILURE_TAXONOMY.LEASE_OR_SANDBOX_BLOCKED]} 次。`, run.runId);
+      }
+      if (byTax[FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR]) {
+        push(FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, 'MEDIUM', `工具参数/契约校验失败 ${byTax[FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR]} 次。`, run.runId);
+      }
+      if (byTax[FAILURE_TAXONOMY.TOOL_RUNTIME_EXCEPTION]) {
+        push(FAILURE_TAXONOMY.TOOL_RUNTIME_EXCEPTION, 'HIGH', `工具运行时异常 ${byTax[FAILURE_TAXONOMY.TOOL_RUNTIME_EXCEPTION]} 次。`, run.runId);
+      }
+    }
+    if ((run.subagentFailures ?? []).length > 0) {
+      push('SUBAGENT_FAILURE', 'MEDIUM', `存在 ${run.subagentFailures.length} 次子Agent失败。`, run.runId);
+    }
+  }
+
+  const revokedLeases = executionRecords.filter((rec) => rec.recordType === 'LEASE' && rec.state === 'REVOKED');
+  if (revokedLeases.length > 0) {
+    push('LEASE_REVOKED', 'MEDIUM', `执行状态库中存在 ${revokedLeases.length} 条已撤销租约（常见原因：进程中断或作用域越界）。`);
+  }
+  const errorHostLogs = (hostLogs?.entries ?? []).filter((entry) => entry.level === 'ERROR' || entry.level === 'FATAL');
+  if (errorHostLogs.length > 0) {
+    push('HOST_LOG_ERRORS', 'MEDIUM', `桌面端/运行时宿主日志中命中 ${errorHostLogs.length} 条 ERROR/FATAL 记录。`);
+  }
+
+  const webDiag = analyzeWebNetworkFailures(failureEvents);
+  if (webDiag?.multiHostFailureSuspected) {
+    push(
+      'WEB_MULTI_HOST_FAILURE_PATTERN',
+      'MEDIUM',
+      `本次任务涉及 ${webDiag.distinctHostCount} 个不同外部域名联网失败（${(webDiag.distinctHosts ?? []).slice(0, 4).join(', ')}；超时 ${webDiag.timedOutCount} 次），需同时核查本机代理/DNS/TLS/默认超时阈值等共性环境因素，避免仅归咎于单一远端站点。`
+    );
+  }
+  if (webDiag?.observabilityGapSuspected) {
+    push(
+      'WEB_FAILURE_OBSERVABILITY_GAP',
+      'MEDIUM',
+      `有 ${webDiag.missingUnderlyingCauseCount}/${webDiag.totalWebFailures} 次联网失败缺少明确底层错误码/HTTP状态/超时标记，归因时需标注工具层可观测性缺口，不宜直接断定 100% 属远端站点故障。`
+    );
+  }
+  if ((webDiag?.repeatedTargets?.length ?? 0) > 0 && webDiag.circuitBrokenCount === 0) {
+    const topTarget = webDiag.repeatedTargets[0];
+    push(
+      'WEB_REPEATED_TARGET_RETRY',
+      'MEDIUM',
+      `同一目标（如 ${topTarget.target}，失败 ${topTarget.count} 次）被重复抓取且未触发熔断降级，需同时评估联网工具熔断与失败反馈指引清晰度。`
+    );
+  }
+
+  return signals;
+};
+
+const RSI_DIMENSION_LABELS = Object.freeze({
+  HARNESS_GUARD: 'Harness 护栏/容错',
+  PROMPT_WORKFLOW: 'Prompt / Workflow',
+  TOOL_CONTRACT: '工具契约',
+  VERIFIER_EVAL: '验证门禁 / 回归用例',
+  MEMORY_SKILL: 'Skill / Memory 沉淀',
+  OFFLOOP_CANDIDATE: 'Offloop 候选方向'
+});
+
+const RSI_PRIORITY_RANK = Object.freeze({ HIGH: 0, MEDIUM: 1, LOW: 2 });
+
+const LONG_ID_RE = /\b(?:thread|run|sess|diag|subagent)-[a-z0-9-]{8,}\b/giu;
+const HAND_TYPE_MAX_CHARS = 49;
+const HAND_TYPE_RSI_MAX_CHARS = 50;
+
+const compactHandTypeLine = (text, maxChars = HAND_TYPE_MAX_CHARS) => {
+  const clean = String(text ?? '')
+    .replace(LONG_ID_RE, '')
+    .replace(/\s+/gu, ' ')
+    .replace(/\s*([，。；：、（）])\s*/gu, '$1')
+    .trim();
+  if (!clean) return '';
+  return clean.length <= maxChars ? clean : `${clean.slice(0, Math.max(1, maxChars - 1))}…`;
+};
+
+/**
+ * Derive deterministic, rule-based RSI (Recursive Self-Improvement) suggestions
+ * from local forensic signals so both the desktop preview card and offline/LLM
+ * handoff reports distinguish one-off bug fixes from systemic Harness evolution.
+ * Strictly read-only: recommendations require human review before adoption.
+ */
+export function deriveRsiSuggestions({
+  runs = [],
+  preliminarySignals = [],
+  executionRecords = [],
+  hostLogs,
+  failureEvents = []
+} = {}, redactor = createDiagnosticRedactor()) {
+  const safeRuns = Array.isArray(runs) ? runs : [];
+  const signals = Array.isArray(preliminarySignals) ? preliminarySignals : [];
+  const signalCodes = new Set(signals.map((item) => item?.code).filter(Boolean));
+  const failedRun = [...safeRuns].reverse().find((run) => run?.taskFailed) ?? safeRuns[safeRuns.length - 1];
+  const tf = failedRun?.taskFailed;
+  const hardActions = safeRuns.flatMap((run) => [
+    ...(run?.actionFailures ?? []).filter((item) => !item?.expectedMiss),
+    ...(run?.otherToolFailures ?? []).filter((item) => !item?.expectedMiss)
+  ]);
+  const classifiedFailures = Array.isArray(failureEvents) && failureEvents.length > 0
+    ? failureEvents
+    : hardActions.map((item) => ({ ...item, ...classifyFailureTaxonomy(item) }));
+  const latestHardAction = hardActions[hardActions.length - 1];
+  const hasShellCommandFailure = signalCodes.has(FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE)
+    || classifiedFailures.some((item) => item.taxonomy === FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE);
+  const hasWebNetworkFailure = signalCodes.has(FAILURE_TAXONOMY.WEB_NETWORK_FAILURE)
+    || classifiedFailures.some((item) => item.taxonomy === FAILURE_TAXONOMY.WEB_NETWORK_FAILURE);
+  const hasPolicyDenial = signalCodes.has(FAILURE_TAXONOMY.POLICY_OR_APPROVAL_DENIED)
+    || classifiedFailures.some((item) => item.taxonomy === FAILURE_TAXONOMY.POLICY_OR_APPROVAL_DENIED);
+  const shellHardActions = classifiedFailures.filter((item) => item.taxonomy === FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE);
+  const webHardActions = classifiedFailures.filter((item) => item.taxonomy === FAILURE_TAXONOMY.WEB_NETWORK_FAILURE);
+  const timedOutShellCommand = shellHardActions.some((item) => item?.timedOut === true)
+    || safeRuns.some((run) => (run?.processLogs ?? []).some((proc) => proc?.timedOut === true));
+  const hasContinuationSnapshot = signalCodes.has('CONTINUATION_FAILURE_SNAPSHOT')
+    || safeRuns.some((run) => Boolean(run?.continuation?.failureCode));
+
+  const suggestions = [];
+  const push = (item) => {
+    if (!item?.id || suggestions.some((existing) => existing.id === item.id)) return;
+    suggestions.push(redactDiagnosticValue({
+      id: item.id,
+      dimension: item.dimension,
+      dimensionLabel: RSI_DIMENSION_LABELS[item.dimension] ?? item.dimension,
+      priority: item.priority,
+      title: item.title,
+      suggestion: item.suggestion,
+      ...(item.shortNote ? { shortNote: compactHandTypeLine(item.shortNote, HAND_TYPE_RSI_MAX_CHARS) } : {}),
+      targetSurface: item.targetSurface,
+      verificationProbe: item.verificationProbe,
+      ...(item.sourceSignalCode ? { sourceSignalCode: item.sourceSignalCode } : {})
+    }, redactor));
+  };
+
+  if (signalCodes.has('SCOPE_VIOLATION') || signalCodes.has('LEASE_REVOKED')) {
+    push({
+      id: 'rsi-scope-lease-guard',
+      dimension: 'HARNESS_GUARD',
+      priority: 'HIGH',
+      title: '收紧作用域归一化与租约恢复护栏',
+      suggestion: '区分真实越界拦截与路径大小写/工作树映射/进程退出造成的误报或孤儿租约，将本次边界条件固化为 PolicyLease 与 RuntimeSafetyMonitor 的防回归单测。',
+      shortNote: '权限租约层：统一路径与工作树作用域归一化，区分越界与进程退出误报并补边界单测。',
+      targetSurface: 'runtime 权限与作用域校验 / 租约生命周期',
+      verificationProbe: '补充针对同类路径格式或工作树映射的只读/写入租约边界单测并验证 fail-closed 语义不变。',
+      sourceSignalCode: signalCodes.has('SCOPE_VIOLATION') ? 'SCOPE_VIOLATION' : 'LEASE_REVOKED'
+    });
+    push({
+      id: 'rsi-scope-workflow-boundary',
+      dimension: 'PROMPT_WORKFLOW',
+      priority: 'MEDIUM',
+      title: '在工作流中前置声明工作区与受控工具边界',
+      suggestion: '在对应角色工作流或工具说明中明确受保护路径、工作区根边界及受控查询工具，减少模型试探越界路径导致的无效重试。',
+      shortNote: '工作流提示：前置声明受控查询工具与工作区边界，避免模型试探越界路径反复重试。',
+      targetSurface: 'runtime/src/role-workflows.mjs / 工具说明契约',
+      verificationProbe: '回放同类提示词，确认模型首轮选择受控只读工具且不再触发越界拦截。',
+      sourceSignalCode: signalCodes.has('SCOPE_VIOLATION') ? 'SCOPE_VIOLATION' : 'LEASE_REVOKED'
+    });
+  }
+
+  if (signalCodes.has('VERIFICATION_FAILED')) {
+    const codeLabel = Array.isArray(tf?.failureCodes) && tf.failureCodes.length > 0
+      ? tf.failureCodes.slice(0, 2).join('/')
+      : (tf?.code || 'VERIFICATION_FAILED');
+    push({
+      id: 'rsi-verifier-regression-probe',
+      dimension: 'VERIFIER_EVAL',
+      priority: 'HIGH',
+      title: '将本次验收失败沉淀为快速前置探针与回归用例',
+      suggestion: `针对失败码 ${codeLabel} 提炼最小可复用验证探针（先跑定向单测/静态检查，再跑全量构建），并补入回归测试集以缩短「修复→复测」闭环。`,
+      shortNote: `验收门禁：把${codeLabel}沉淀为前置定向探针与回归单测，先快检再全量构建。`,
+      targetSurface: 'runtime 验证门禁 / 目标项目回归测试集',
+      verificationProbe: '构造触发同类失败码的最小用例，确认门禁能在首轮精准报出结构化原因并拦截误报通过。',
+      sourceSignalCode: 'VERIFICATION_FAILED'
+    });
+    push({
+      id: 'rsi-verifier-memory-skill',
+      dimension: 'MEMORY_SKILL',
+      priority: 'MEDIUM',
+      title: '沉淀项目构建/验收排错 Skill（需人工审核）',
+      suggestion: '若本次失败源自项目特定的构建命令、依赖顺序或校验约束，将其提炼为项目级 Skill 或记忆候选，经人工审核启用后减少后续任务重复踩坑。',
+      shortNote: '经验沉淀：提炼项目构建命令与验收约束为人工审核 Skill，减少后续任务重复踩坑。',
+      targetSurface: '项目级 Skill / Memory 审核流',
+      verificationProbe: '在同项目新会话验证启用后能直接命中正确构建与验收命令。',
+      sourceSignalCode: 'VERIFICATION_FAILED'
+    });
+  }
+
+  if (signalCodes.has('TOOL_OR_COMMAND_HARD_FAILURE')) {
+    const toolLabel = latestHardAction?.command || latestHardAction?.tool || '工具/命令';
+    if (hasWebNetworkFailure) {
+      const webDiag = analyzeWebNetworkFailures(classifiedFailures);
+      const webToolLabel = webHardActions[webHardActions.length - 1]?.tool || 'web.fetch';
+      push({
+        id: 'rsi-tool-contract-ergonomics',
+        dimension: 'TOOL_CONTRACT',
+        priority: 'HIGH',
+        title: `加固「${webToolLabel}」结构化错误留痕与可行动反馈`,
+        suggestion: `确保 ${webToolLabel} 失败时在轨迹与返回中完整透出 errorCode / httpStatus / timedOut / decisionReason 与下一步降级动作，区分策略拦截、超时与目标站不可达，避免模型盲目重复调用。`,
+        shortNote: `工具契约：${webToolLabel}完整透出错误码/状态码/拒因，防盲目重试并补单测。`,
+        targetSurface: 'runtime/src/tool-registry.mjs / runtime/src/web-lookup.mjs',
+        verificationProbe: '构造 HTTP 403/超时/未过审 URL 单测，断言轨迹与返回均保留结构化错误码且无敏感泄漏。',
+        sourceSignalCode: FAILURE_TAXONOMY.WEB_NETWORK_FAILURE
+      });
+      if ((webDiag?.repeatedTargets?.length ?? 0) > 0 && (webDiag?.circuitBrokenCount ?? 0) === 0) {
+        push({
+          id: 'rsi-web-lookup-resilience',
+          dimension: 'HARNESS_GUARD',
+          priority: 'MEDIUM',
+          title: '为联网取数增加同目标熔断与任务失败预算',
+          suggestion: '按同规范化 URL（或同域名+同错误类）连续失败 ≥2 次触发局部熔断并引导改走 web.search 或降级说明，同时设置单任务联网失败总预算；禁止按工具名一刀切熔断误杀多源检索，重试策略由运行时受控执行而非暴露自由 retry 参数。',
+          shortNote: '联网护栏：同URL连续失败≥2次熔断降级+总失败预算，避免误杀多源检索。',
+          targetSurface: 'runtime/src/web-lookup.mjs / runtime/src/plugins/task-runner.mjs',
+          verificationProbe: '注入同 URL 必然失败桩，断言第 3 次被熔断降级，同时不同 URL 的正常多源检索不受误杀。',
+          sourceSignalCode: FAILURE_TAXONOMY.WEB_NETWORK_FAILURE
+        });
+      } else if (webHardActions.length >= 2 && webDiag?.multiHostFailureSuspected) {
+        push({
+          id: 'rsi-web-multihost-timeout-probe',
+          dimension: 'HARNESS_GUARD',
+          priority: 'MEDIUM',
+          title: '优化多站共性超时分级阈值与代理连通性指引',
+          suggestion: '多个不同域名均发生请求超时/失败且无同 URL 重复死循环，建议区分连接超时与读取超时阈值（支持慢站适度放宽）、在多域名共性超时反馈中提示核查本机代理/DNS 连通性并优先引导降级走 web.search。',
+          shortNote: '联网护栏：优化连接/读取超时阈值，多站超时提示核查代理并引导降级web.search。',
+          targetSurface: 'runtime/src/web-lookup.mjs / runtime/src/restricted-network-adapter.mjs',
+          verificationProbe: '模拟多域名连接超时单测，验证返回代理/超时提示且自动降级 web.search 成功。',
+          sourceSignalCode: 'WEB_MULTI_HOST_FAILURE_PATTERN'
+        });
+      } else if (webHardActions.length >= 2) {
+        push({
+          id: 'rsi-web-lookup-resilience',
+          dimension: 'HARNESS_GUARD',
+          priority: 'MEDIUM',
+          title: '为联网取数增加同目标熔断与任务失败预算',
+          suggestion: '按同规范化 URL（或同域名+同错误类）连续失败 ≥2 次触发局部熔断并引导改走 web.search 或降级说明，同时设置单任务联网失败总预算；禁止按工具名一刀切熔断误杀多源检索，重试策略由运行时受控执行而非暴露自由 retry 参数。',
+          shortNote: '联网护栏：同URL连续失败≥2次熔断降级+总失败预算，避免误杀多源检索。',
+          targetSurface: 'runtime/src/web-lookup.mjs / runtime/src/plugins/task-runner.mjs',
+          verificationProbe: '注入同 URL 必然失败桩，断言第 3 次被熔断降级，同时不同 URL 的正常多源检索不受误杀。',
+          sourceSignalCode: FAILURE_TAXONOMY.WEB_NETWORK_FAILURE
+        });
+      }
+    } else if (hasPolicyDenial && !hasShellCommandFailure) {
+      push({
+        id: 'rsi-policy-visibility-contract',
+        dimension: 'TOOL_CONTRACT',
+        priority: 'HIGH',
+        title: `明确「${toolLabel}」受控拦截原因与放行指引`,
+        suggestion: '在策略/审批拦截返回中清晰区分为受控拦截（如未过审 URL / 缺租约 / 模式限制），附带明确放行或降级路径，避免模型误将策略拦截当成瞬态故障反复重试。',
+        shortNote: `受控拦截：${toolLabel}明确返回策略拒因与降级指引，避免误判瞬态故障重试。`,
+        targetSurface: 'runtime/src/decision/engine.mjs / runtime/src/tool-registry.mjs',
+        verificationProbe: '构造未过审目标/受限模式单测，验证返回明确策略拒因且不再重复触发同类拦截。',
+        sourceSignalCode: FAILURE_TAXONOMY.POLICY_OR_APPROVAL_DENIED
+      });
+    } else {
+      push({
+        id: 'rsi-tool-contract-ergonomics',
+        dimension: 'TOOL_CONTRACT',
+        priority: 'HIGH',
+        title: `加固「${toolLabel}」参数容错与结构化错误反馈`,
+        suggestion: '为失败工具/命令补充更清晰的参数 schema 约束、环境缺失与命令误用区分以及可行动的错误摘要，帮助模型首轮自纠而非陷入重复硬失败。',
+        shortNote: `工具契约：强化${toolLabel}参数校验与结构化报错，区分缺环境与误调用并补单测。`,
+        targetSurface: 'runtime 工具契约与错误诊断层',
+        verificationProbe: '使用本次失败参数/退出码构造单测，验证工具返回结构化错误码与修复提示且不泄漏敏感信息。',
+        sourceSignalCode: hasShellCommandFailure ? FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE : 'TOOL_OR_COMMAND_HARD_FAILURE'
+      });
+    }
+    if (hasShellCommandFailure && (timedOutShellCommand || shellHardActions.length >= 2)) {
+      push({
+        id: 'rsi-command-budget-memory',
+        dimension: 'MEMORY_SKILL',
+        priority: 'MEDIUM',
+        title: timedOutShellCommand ? '沉淀长耗时命令超时预算经验' : '沉淀高频命令前置探测经验',
+        suggestion: timedOutShellCommand
+          ? '将实测超时命令的合理 timeoutMs 预算与产物复核步骤沉淀为可审核经验/Skill，避免后续任务因默认超时反复中断。'
+          : '该任务出现多次 Shell 命令硬失败，建议将环境依赖探测与正确命令序列整理为项目 Skill/经验（经人工审核后生效）。',
+        shortNote: timedOutShellCommand
+          ? '经验沉淀：记录长耗时命令超时预算与产物复核步骤，避免默认超时反复中断。'
+          : '经验沉淀：固化高频命令的前置依赖探测与正确序列为 Skill，降低硬失败。',
+        targetSurface: 'experience-extractor / 项目 Skill 与记忆',
+        verificationProbe: '复跑同类命令确认先探测依赖或携带合理超时预算，硬失败次数下降。',
+        sourceSignalCode: FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE
+      });
+    }
+  }
+
+  if (signalCodes.has('MODEL_OR_TRANSPORT_FAILURE')) {
+    const httpLabel = tf?.httpStatus ? `HTTP ${tf.httpStatus}` : (tf?.code || '模型传输异常');
+    push({
+      id: 'rsi-transport-resilience',
+      dimension: 'HARNESS_GUARD',
+      priority: 'HIGH',
+      title: '强化模型限流/断流退避与断点续跑韧性',
+      suggestion: `虽属外部/模型服务波动（${httpLabel}），但 DDA Harness 可从系统层面强化退避重试、跨会话冷却、备选路由提示与轻量断点续跑，降低长任务中断成本。`,
+      shortNote: `传输容错：强化${httpLabel}退避冷却、备选路由提示与断点续跑，补模拟断流单测。`,
+      targetSurface: 'runtime 模型传输重试 / 路由降级 / 续跑快照',
+      verificationProbe: '使用模拟 429/断流测试验证退避冷却、错误透出与断点续跑恢复符合预期。',
+      sourceSignalCode: 'MODEL_OR_TRANSPORT_FAILURE'
+    });
+    push({
+      id: 'rsi-transport-offloop-signal',
+      dimension: 'OFFLOOP_CANDIDATE',
+      priority: 'MEDIUM',
+      title: '沉淀路由健康度样本供离线评估',
+      suggestion: '将本次模型/通道故障签名纳入离线复盘与路由策略评估样本（offloop EXPERIENCE / 候选评估输入，人工审核后生效），避免持续向高限流风险通道派发重任务。',
+      shortNote: '离线评估：将限流故障签名沉淀为 offloop 路由健康样本，经人工审核降权高风险通道。',
+      targetSurface: 'offloop 教训库 / 路由健康评估',
+      verificationProbe: '在离线回放中核对限流通道降权与错误分类准确，不触发自动改写线上策略。',
+      sourceSignalCode: 'MODEL_OR_TRANSPORT_FAILURE'
+    });
+  }
+
+  if (signalCodes.has('SUBAGENT_FAILURE')) {
+    push({
+      id: 'rsi-subagent-orchestration',
+      dimension: 'PROMPT_WORKFLOW',
+      priority: 'HIGH',
+      title: '收敛子Agent 委派粒度与失败降级编排',
+      suggestion: '缩小单次子Agent 目标与工具轮次预算，固化结构化返回契约与超时降级兜底，防止子Agent 失败级联放大为主任务失败。',
+      shortNote: '子Agent编排：收紧委派粒度与轮次预算，固化结构化返回与超时降级兜底并补单测。',
+      targetSurface: 'runtime/src/subagent-runtime.mjs / 角色工作流编排',
+      verificationProbe: '构造子Agent 超时或失败桩测试，验证主控能安全降级并返回可审计摘要。',
+      sourceSignalCode: 'SUBAGENT_FAILURE'
+    });
+  }
+
+  if (hasContinuationSnapshot) {
+    push({
+      id: 'rsi-continuation-checkpoint',
+      dimension: 'HARNESS_GUARD',
+      priority: 'MEDIUM',
+      title: '增强中断续跑检查点保真与幂等恢复',
+      suggestion: '复核中断轮次保存的 taskContextFacts 与阶段状态，补齐关键中间产物摘要与幂等检查，减少续跑时重复探索或重复执行副作用步骤。',
+      shortNote: '续跑恢复：补齐中断检查点事实与中间产物幂等校验，防续跑重复探索与副作用并补单测。',
+      targetSurface: 'runtime 续跑快照与恢复控制器',
+      verificationProbe: '在目标失败轮次注入中断测试，验证续跑能复用已确认事实且不重复高风险动作。',
+      sourceSignalCode: 'CONTINUATION_FAILURE_SNAPSHOT'
+    });
+  }
+
+  if (signalCodes.has('APPROVAL_REJECTED')) {
+    push({
+      id: 'rsi-approval-minimal-scope',
+      dimension: 'PROMPT_WORKFLOW',
+      priority: 'MEDIUM',
+      title: '高风险动作拆分为最小可审阅变更步',
+      suggestion: '在触发审批前先通过只读探针收敛影响面，并向用户呈现更明确的变更范围与回滚路径，降低审批被拒或等待超时的概率。',
+      shortNote: '审批规划：高风险写操作前先只读收敛影响面，拆分最小变更并明示回滚路径。',
+      targetSurface: '审批说明文案 / 执行规划提示策略',
+      verificationProbe: '核查同类需审批任务在发起写入前是否先完成只读定位并最小化操作集合。',
+      sourceSignalCode: 'APPROVAL_REJECTED'
+    });
+  }
+
+  if (signalCodes.has('HOST_LOG_ERRORS') || signalCodes.has('RUN_STILL_LIVE_OR_CRASHED') || signalCodes.has('TASK_RUN_FAILED')) {
+    push({
+      id: 'rsi-host-observability-guard',
+      dimension: 'VERIFIER_EVAL',
+      priority: signalCodes.has('RUN_STILL_LIVE_OR_CRASHED') ? 'HIGH' : 'MEDIUM',
+      title: '补齐宿主异常可观测性与终态落盘防线',
+      suggestion: '针对 desktop/runtime 宿主层报错或未落盘终态场景，补充结构化错误码映射与崩溃自愈检测单测，避免前端静默卡死或丢失排障线索。',
+      shortNote: '宿主观测：补齐错误码映射与未落盘终态自愈检测，防静默卡死并补中断退出单测。',
+      targetSurface: 'desktop 宿主桥接 / runtime 终态持久化与轨迹',
+      verificationProbe: '模拟宿主异常返回或进程中途退出，确认终态/恢复标记与错误码完整可观测。',
+      sourceSignalCode: signalCodes.has('RUN_STILL_LIVE_OR_CRASHED')
+        ? 'RUN_STILL_LIVE_OR_CRASHED'
+        : signalCodes.has('HOST_LOG_ERRORS')
+          ? 'HOST_LOG_ERRORS'
+          : 'TASK_RUN_FAILED'
+    });
+  }
+
+  if (suggestions.length === 0) {
+    const highTurnCount = safeRuns.some((run) => (run?.eventCount ?? 0) >= 40 || (run?.modelUsage?.calls ?? 0) >= 8);
+    push({
+      id: 'rsi-path-anomaly-review',
+      dimension: 'OFFLOOP_CANDIDATE',
+      priority: 'LOW',
+      title: highTurnCount ? '复盘高轮次路径异常（path-anomaly）' : '按路径异常视角复盘执行效率',
+      suggestion: highTurnCount
+        ? '任务虽无显式失败码但事件/调用轮次偏高，建议排查冗余探索、重复读取或上下文膨胀，沉淀为 offloop EXPERIENCE（教训库）线索供人工审阅。'
+        : '未检测到显式失败码；若体验或结果未达预期，可结合截图/现象用深度定位核查隐性路径异常，并评估是否沉淀为 offloop EXPERIENCE 样本。',
+      shortNote: highTurnCount
+        ? '路径优化：复盘高轮次冗余读取与上下文膨胀，收敛探索预算并沉淀 offloop 教训。'
+        : '离线复盘：无显式失败码，可补截图做深度定位排查隐性路径异常并沉淀 offloop 样本。',
+      targetSurface: 'offloop 教训库（EXPERIENCE）/ 上下文与工作流策略',
+      verificationProbe: '对比优化前后的工具调用轮次、上下文命中率与首轮定位准确率。'
+    });
+    push({
+      id: 'rsi-baseline-skill-distill',
+      dimension: 'MEMORY_SKILL',
+      priority: 'LOW',
+      title: '识别可复用的成功路径与回归基线',
+      suggestion: '如本次任务执行路径稳定有效，可将其中的关键探测顺序、验证命令或提示词约束沉淀为项目 Skill 或回归基线（经人工审核后启用）。',
+      shortNote: '基线沉淀：将稳定有效的探测顺序与验证命令整理为项目 Skill 与回归基线。',
+      targetSurface: '项目级 Skill / 评测回归基线',
+      verificationProbe: '在相似任务上复测确认稳定复现且无额外权限扩张。'
+    });
+  }
+
+  if (executionRecords.length > 0 && suggestions.length < 4 && !suggestions.some((item) => item.dimension === 'OFFLOOP_CANDIDATE')) {
+    push({
+      id: 'rsi-offloop-pr-candidate',
+      dimension: 'OFFLOOP_CANDIDATE',
+      priority: 'LOW',
+      title: '评估是否归档为 offloop 演化候选（人工 PR 闸）',
+      suggestion: '若该失败模式在多任务中重复出现，建议将脱敏轨迹特征整理为 offloop EXPERIENCE / CANDIDATE 候选，经人工评审与测试后通过 PR 合入，绝不绕过安全闸自动改写线上策略。',
+      shortNote: '离线演进：若该故障重复出现，归档脱敏特征为 offloop 候选经人工 PR 评审合入。',
+      targetSurface: 'offloop/（Harness² 离线演化闭环，人工 PR 闸）',
+      verificationProbe: '离线对照基线回放确认消除同类故障且零 poison-loop / 零硬闸退化。'
+    });
+  }
+
+  return suggestions
+    .sort((left, right) => (RSI_PRIORITY_RANK[left.priority] ?? 9) - (RSI_PRIORITY_RANK[right.priority] ?? 9))
+    .slice(0, 4);
+}
+
+/**
+ * Collect a complete, secret-redacted local forensic diagnostic bundle for a
+ * selected DDA task (thread) or run.
+ */
+export async function collectTaskDiagnosticBundle(options = {}) {
+  const stores = resolveDefaultStores(options);
+  const redactor = createDiagnosticRedactor();
+  const maxEventsPerRun = Number.isInteger(options.maxEventsPerRun) ? Math.min(Math.max(20, options.maxEventsPerRun), 300) : 100;
+  const maxLogLines = Number.isInteger(options.maxLogLines) ? Math.min(Math.max(10, options.maxLogLines), 200) : 80;
+
+  const base = await diagnoseThreadHistory({
+    harnessPath: stores.harnessPath,
+    threadPath: stores.threadPath,
+    trajectoryPath: stores.trajectoryPath,
+    explicitThreadStore: stores.explicitThreadStore,
+    threadId: options.threadId,
+    runId: options.runId,
+    titleQuery: options.titleQuery
+  });
+
+  const readers = [];
+  let eventsByRun = new Map();
+  try {
+    if (stores.harnessPath?.endsWith('.db') && existsSync(stores.harnessPath)) {
+      const db = openHarnessDatabase(stores.harnessPath, { readOnly: true, verifyIntegrity: false });
+      db.exec('BEGIN');
+      readers.push(db);
+      const archivePath = archiveDatabasePath(stores.harnessPath);
+      if (archivePath && existsSync(archivePath)) {
+        const archiveDb = openHarnessDatabase(archivePath, { readOnly: true, verifyIntegrity: false });
+        archiveDb.exec('BEGIN');
+        readers.push(archiveDb);
+      }
+      eventsByRun = readAllEventsForRuns(readers, base.runs.map((r) => r.runId));
+    }
+  } finally {
+    for (const reader of readers) {
+      try { reader.exec('ROLLBACK'); } finally { reader.close(); }
+    }
+  }
+
+  const contentStoragePath = stores.harnessPath ?? stores.trajectoryPath ?? stores.threadPath;
+  const enrichedRuns = [];
+  let earliestMs = null;
+  let latestMs = null;
+  let observedBuildId;
+  let observedAppVersion;
+
+  for (const baseRun of base.runs) {
+    const events = eventsByRun.get(baseRun.runId) ?? [];
+    if (Number.isFinite(baseRun.firstEventAtMs)) {
+      earliestMs = earliestMs === null ? baseRun.firstEventAtMs : Math.min(earliestMs, baseRun.firstEventAtMs);
+    }
+    if (Number.isFinite(baseRun.lastEventAtMs)) {
+      latestMs = latestMs === null ? baseRun.lastEventAtMs : Math.max(latestMs, baseRun.lastEventAtMs);
+    }
+
+    let promptDigest;
+    let outputDigest;
+    let reasoningDigest;
+    let runAppVersion;
+    let runBuildId;
+    let taskFailed;
+    let modelRoute;
+    let imagesMeta;
+    const modelUsage = { calls: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
+    const verifications = [];
+    const approvals = [];
+    const leaseFailures = [];
+    const subagentFailures = [];
+    const timelineHighlights = [];
+
+    for (const event of events) {
+      if (typeof event.appVersion === 'string' && event.appVersion) {
+        if (!runAppVersion) runAppVersion = event.appVersion;
+        if (!observedAppVersion) observedAppVersion = event.appVersion;
+      }
+      const p = unwrapPayload(event);
+      if (typeof p.runtimeBuildId === 'string' && p.runtimeBuildId) {
+        if (!runBuildId) runBuildId = p.runtimeBuildId;
+        if (!observedBuildId) observedBuildId = p.runtimeBuildId;
+      }
+      if (event.kind === 'TaskRunCreated') {
+        if (typeof p.promptDigest === 'string') promptDigest = p.promptDigest;
+        if (Array.isArray(p.imageRefs) && p.imageRefs.length > 0) {
+          imagesMeta = {
+            count: p.imageRefs.length,
+            names: p.imageRefs.map((ref) => String(ref?.name ?? 'image')).slice(0, 8)
+          };
+        }
+      } else if (event.kind === 'ModelRouteResolved') {
+        modelRoute = redactDiagnosticValue({
+          provider: p.provider ?? p.selected?.provider,
+          model: p.model ?? p.selected?.model,
+          protocol: p.protocol ?? p.selected?.protocol,
+          ...(p.reasonCode ? { reasonCode: p.reasonCode } : {})
+        }, redactor);
+      } else if (event.kind === 'ModelUsageRecorded') {
+        modelUsage.calls += 1;
+        if (Number.isFinite(p.inputTokens)) modelUsage.inputTokens += p.inputTokens;
+        if (Number.isFinite(p.outputTokens)) modelUsage.outputTokens += p.outputTokens;
+        if (Number.isFinite(p.cachedInputTokens)) modelUsage.cachedInputTokens += p.cachedInputTokens;
+        if (!modelRoute?.model && typeof p.model === 'string' && p.model) {
+          modelRoute = { ...(modelRoute ?? {}), model: p.model };
+        }
+      } else if (event.kind === 'TaskRunFailed') {
+        if (typeof p.outputDigest === 'string') outputDigest = p.outputDigest;
+        if (typeof p.reasoningDigest === 'string') reasoningDigest = p.reasoningDigest;
+        taskFailed = redactDiagnosticValue({
+          code: p.code,
+          message: p.message,
+          phase: p.phase,
+          stepId: p.stepId,
+          stepErrorCode: p.stepErrorCode,
+          reportStatus: p.reportStatus,
+          summary: p.summary,
+          nextAction: p.nextAction,
+          failureCodes: p.failureCodes,
+          checks: p.checks,
+          stepFacts: p.stepFacts,
+          transportPhase: p.transportPhase,
+          transportCause: p.transportCause,
+          transportAttempts: p.transportAttempts,
+          httpStatus: p.httpStatus,
+          retryAfterLong: p.retryAfterLong,
+          retryAfterMs: p.retryAfterMs,
+          toolCallEmitted: p.toolCallEmitted,
+          buildTest: p.buildTest,
+          runtimeBuildId: p.runtimeBuildId
+        }, redactor);
+      } else if (event.kind === 'TaskRunCompleted' || event.kind === 'TaskRunPaused') {
+        if (typeof p.outputDigest === 'string') outputDigest = p.outputDigest;
+        if (typeof p.reasoningDigest === 'string') reasoningDigest = p.reasoningDigest;
+      } else if (event.kind === 'VerificationCompleted' || event.kind === 'SemanticVerificationCompleted') {
+        verifications.push(redactDiagnosticValue({
+          sequence: event.sequence,
+          emittedAtMs: event.emittedAtMs,
+          kind: event.kind,
+          status: p.status ?? p.reportStatus,
+          summary: p.summary,
+          failureCodes: p.failureCodes,
+          nextAction: p.nextAction,
+          checks: p.checks
+        }, redactor));
+      } else if (event.kind === 'ApprovalRequested' || event.kind === 'ApprovalResolved') {
+        approvals.push(redactDiagnosticValue({
+          sequence: event.sequence,
+          emittedAtMs: event.emittedAtMs,
+          kind: event.kind,
+          capability: p.capability,
+          approved: p.approved,
+          decision: p.decision,
+          reason: p.reason,
+          command: p.command
+        }, redactor));
+      } else if (event.kind === 'LeaseFailed' || event.kind === 'LeaseExecutionFailed') {
+        leaseFailures.push(redactDiagnosticValue({
+          sequence: event.sequence,
+          emittedAtMs: event.emittedAtMs,
+          kind: event.kind,
+          capability: p.capability,
+          errorCode: p.errorCode,
+          reason: p.reason,
+          leaseId: p.leaseId
+        }, redactor));
+      } else if (event.kind === 'SubagentCompleted' && (p.ok === false || (typeof p.state === 'string' && !['SUCCEEDED', 'COMPLETED'].includes(p.state.toUpperCase())))) {
+        subagentFailures.push(redactDiagnosticValue({
+          sequence: event.sequence,
+          emittedAtMs: event.emittedAtMs,
+          agentId: p.agentId ?? p.subagentId,
+          name: p.name,
+          mode: p.mode,
+          state: p.state,
+          errorCode: p.errorCode,
+          summary: typeof p.summary === 'string' ? boundHead(p.summary, 300) : undefined
+        }, redactor));
+      }
+
+      const isFailedTool = event.kind === 'ToolInvocationCompleted'
+        && (p.ok === false || String(p.status ?? '').toUpperCase() === 'FAILED');
+      if (HIGHLIGHT_EVENT_KINDS.has(event.kind) || isFailedTool) {
+        const detail = summarizeHighlightPayload(event.kind, p, redactor);
+        timelineHighlights.push({
+          sequence: event.sequence,
+          emittedAtMs: event.emittedAtMs,
+          kind: event.kind,
+          ...(detail ? { detail } : {})
+        });
+      }
+    }
+
+    const [goalText, responseText, thinkingText, continuation, savedProcessLogs] = await Promise.all([
+      promptDigest ? readRunGoal(contentStoragePath, baseRun.runId, promptDigest) : Promise.resolve(undefined),
+      outputDigest ? readRunResponse(contentStoragePath, baseRun.runId, outputDigest) : Promise.resolve(undefined),
+      reasoningDigest ? readRunThinking(contentStoragePath, baseRun.runId, reasoningDigest) : Promise.resolve(undefined),
+      readRunContinuationState(contentStoragePath, baseRun.runId),
+      readProcessOutputLogs(contentStoragePath, baseRun.runId)
+    ]);
+
+    const processLogs = Object.entries(savedProcessLogs).map(([digest, entry]) => {
+      const redactedStderr = redactDiagnosticText(entry?.stderr ?? '', redactor);
+      const redactedStdout = redactDiagnosticText(entry?.stdout ?? '', redactor);
+      return {
+        outputDigest: digest,
+        ...(entry?.command ? { command: entry.command } : {}),
+        ...(Array.isArray(entry?.args) ? { args: redactRuntimeArgv(entry.args).map((a) => redactDiagnosticText(a, redactor)) } : {}),
+        ...(entry?.cwd ? { cwd: entry.cwd } : {}),
+        exitCode: entry?.exitCode ?? null,
+        timedOut: entry?.timedOut === true,
+        aborted: entry?.aborted === true,
+        ...(entry?.failureSummary ? { failureSummary: redactDiagnosticText(entry.failureSummary, redactor) } : {}),
+        ...(entry?.testCounts ? { testCounts: entry.testCounts } : {}),
+        ...(Array.isArray(entry?.testFailures) ? { testFailures: redactDiagnosticValue(entry.testFailures, redactor) } : {}),
+        totalStderrChars: redactedStderr.length,
+        totalStdoutChars: redactedStdout.length,
+        ...(redactedStderr ? { stderrTail: boundTail(redactedStderr, 1500) } : {}),
+        ...(redactedStdout ? { stdoutTail: boundTail(redactedStdout, 800) } : {})
+      };
+    });
+
+    const redactedContinuation = continuation
+      ? redactDiagnosticValue({
+          failureCode: continuation.failureCode,
+          failureDetail: continuation.failureDetail,
+          failurePhase: continuation.failurePhase,
+          failedRound: continuation.failedRound,
+          toolRounds: continuation.toolRounds,
+          toolCallCount: continuation.toolCallCount,
+          model: continuation.model,
+          provider: continuation.provider,
+          executionProfileId: continuation.executionProfileId,
+          filesystemAccess: continuation.filesystemAccess,
+          handoffSummary: continuation.handoffSummary,
+          taskContextFacts: Array.isArray(continuation.taskContextFacts) ? continuation.taskContextFacts.slice(-12) : []
+        }, redactor)
+      : undefined;
+
+    const boundedHighlights = timelineHighlights.length > maxEventsPerRun
+      ? [...timelineHighlights.slice(0, 12), ...timelineHighlights.slice(-(maxEventsPerRun - 12))]
+      : timelineHighlights;
+
+    const durationMs = Number.isFinite(baseRun.firstEventAtMs) && Number.isFinite(baseRun.lastEventAtMs)
+      ? Math.max(0, baseRun.lastEventAtMs - baseRun.firstEventAtMs)
+      : null;
+    const runFailureEvents = buildRunFailureEvents(baseRun.runId, baseRun, events, redactor);
+
+    enrichedRuns.push({
+      runId: baseRun.runId,
+      ...(baseRun.sourceRunId ? { sourceRunId: baseRun.sourceRunId } : {}),
+      ...(baseRun.supersededBy ? { supersededBy: baseRun.supersededBy } : {}),
+      ...(runAppVersion ? { appVersion: runAppVersion } : {}),
+      ...(runBuildId ? { runtimeBuildId: runBuildId } : {}),
+      state: baseRun.state,
+      isLive: baseRun.isLive,
+      eventCount: baseRun.eventCount,
+      latestSequence: baseRun.latestSequence,
+      firstEventAtMs: baseRun.firstEventAtMs,
+      lastEventAtMs: baseRun.lastEventAtMs,
+      durationMs,
+      ...(modelRoute ? { modelRoute } : {}),
+      ...(modelUsage.calls > 0 ? { modelUsage } : {}),
+      ...(goalText ? { goalPreview: boundHead(redactDiagnosticText(goalText, redactor), 800) } : {}),
+      ...(imagesMeta ? { imagesMeta } : {}),
+      ...(taskFailed ? { taskFailed } : {}),
+      ...(redactedContinuation ? { continuation: redactedContinuation } : {}),
+      actionFailedCount: baseRun.actionFailedCount,
+      hardFailureCount: baseRun.hardFailureCount,
+      actionFailures: redactDiagnosticValue(baseRun.actionFailures ?? [], redactor),
+      ...(baseRun.otherToolFailures?.length ? { otherToolFailures: redactDiagnosticValue(baseRun.otherToolFailures, redactor) } : {}),
+      ...(runFailureEvents.length ? { failureEvents: runFailureEvents } : {}),
+      ...(baseRun.buildTestObservations?.length ? { buildTestObservations: redactDiagnosticValue(baseRun.buildTestObservations, redactor) } : {}),
+      ...(verifications.length ? { verifications } : {}),
+      ...(approvals.length ? { approvals } : {}),
+      ...(leaseFailures.length ? { leaseFailures } : {}),
+      ...(subagentFailures.length ? { subagentFailures } : {}),
+      ...(processLogs.length ? { processLogs } : {}),
+      timelineHighlights: boundedHighlights,
+      responseAvailable: typeof responseText === 'string' || baseRun.responseAvailable === true,
+      ...(typeof responseText === 'string'
+        ? { responsePreview: boundTail(redactDiagnosticText(responseText, redactor), 1200) }
+        : typeof baseRun.responsePreview === 'string'
+          ? { responsePreview: boundTail(redactDiagnosticText(baseRun.responsePreview, redactor), 1200) }
+          : {}),
+      ...(typeof thinkingText === 'string'
+        ? { thinkingTailPreview: boundTail(redactDiagnosticText(thinkingText, redactor), 600) }
+        : {})
+    });
+  }
+
+  const runIdSet = new Set(enrichedRuns.map((r) => r.runId));
+  const [executionRecords, decisionTraces, hostLogs] = await Promise.all([
+    readCorrelatedExecutionRecords(stores.executionStatePath, runIdSet, redactor),
+    readCorrelatedDecisionTraces(stores.decisionTracePath, runIdSet, redactor),
+    readTaskDiagnosticHostLogs({
+      logDir: stores.logDir,
+      runIds: [...runIdSet],
+      threadId: base.threadId,
+      startMs: earliestMs ?? undefined,
+      endMs: latestMs ?? undefined,
+      maxLines: maxLogLines
+    })
+  ]);
+
+  const allFailureEvents = enrichedRuns.flatMap((r) => r.failureEvents ?? []);
+  const omittedFailureCount = Math.max(0, allFailureEvents.length - MAX_FAILURE_TRACE_SLICE);
+  const failureEvents = omittedFailureCount > 0
+    ? [...allFailureEvents.slice(0, 5), ...allFailureEvents.slice(-(MAX_FAILURE_TRACE_SLICE - 5))]
+    : allFailureEvents;
+
+  const byTaxonomy = {};
+  let policyBlockCount = 0;
+  for (const evt of allFailureEvents) {
+    byTaxonomy[evt.taxonomy] = (byTaxonomy[evt.taxonomy] ?? 0) + 1;
+    if (evt.isPolicyBlock) policyBlockCount += 1;
+  }
+  const degradedFallbackCount = enrichedRuns.reduce(
+    (sum, r) => sum + (r.actionFailures ?? []).filter((item) => item.degradedFallback === true).length,
+    0
+  );
+  const expectedMissCount = enrichedRuns.reduce(
+    (sum, r) => sum
+      + (r.actionFailures ?? []).filter((item) => item.expectedMiss && !item.degradedFallback).length
+      + (r.otherToolFailures ?? []).filter((item) => item.expectedMiss).length,
+    0
+  );
+  const unmatchedToolFailureCount = enrichedRuns.reduce(
+    (sum, r) => sum + (r.otherToolFailures ?? []).filter((item) => !item.expectedMiss).length,
+    0
+  );
+  const failureStats = {
+    actionFailedCount: base.totalActionFailed,
+    unmatchedToolFailureCount,
+    expectedMissCount,
+    ...(degradedFallbackCount > 0 ? { degradedFallbackCount } : {}),
+    policyBlockCount,
+    hardFailureCount: base.totalHardFailures,
+    ...(Object.keys(byTaxonomy).length > 0 ? { byTaxonomy } : {}),
+    reconciliationNote: 'hardFailureCount = 非 EXPECTED_MISS/非自动降级成功 的 ActionFailed + 未与 ActionFailed 配对的失败工具事件'
+  };
+
+  const preliminarySignals = derivePreliminarySignals(enrichedRuns, executionRecords, hostLogs, allFailureEvents);
+  const evidenceAssessment = assessDiagnosticEvidence({
+    runs: enrichedRuns,
+    failureEvents: allFailureEvents,
+    preliminarySignals,
+    hostLogs
+  });
+  const toolSourceIndex = buildRelevantToolSourceIndex(enrichedRuns, allFailureEvents, preliminarySignals);
+  const toolSourceHints = buildRelevantToolSourceHints(toolSourceIndex);
+  const { modifiedSinceRunFiles, toolSourceSnippets } = collectWorkspaceSourceContext({
+    toolSourceIndex,
+    workspaceCwd: options.workspaceRoot || base.thread?.cwd,
+    latestRunEventMs: latestMs,
+    redactor
+  });
+  const rsiSuggestions = deriveRsiSuggestions({
+    runs: enrichedRuns,
+    preliminarySignals,
+    executionRecords,
+    hostLogs,
+    failureEvents: allFailureEvents
+  }, redactor);
+  const rsiShortNote = summarizeOfflineRsiShortNote(rsiSuggestions);
+  const redactedThread = base.thread
+    ? {
+        ...base.thread,
+        title: redactDiagnosticText(String(base.thread.title ?? ''), redactor),
+        workspaceLabel: workspaceLabelFromCwd(base.thread.cwd)
+      }
+    : undefined;
+
+  const hostAppVersion = resolveHostAppVersion();
+  const effectiveAppVersion = observedAppVersion || hostAppVersion || '0.1.0';
+  const versionMismatch = Boolean(observedAppVersion && hostAppVersion && observedAppVersion !== hostAppVersion);
+  const sourceDriftDetected = Boolean(versionMismatch || modifiedSinceRunFiles.length > 0);
+  const sourceDriftWarning = sourceDriftDetected
+    ? `检测到版本或源码漂移：${versionMismatch ? `目标任务运行版本 v${observedAppVersion} 与当前宿主版本 v${hostAppVersion} 不一致` : ''}${versionMismatch && modifiedSinceRunFiles.length > 0 ? '，且' : ''}${modifiedSinceRunFiles.length > 0 ? `相关源码在目标 Run 结束后已有修改（${modifiedSinceRunFiles.slice(0, 6).join(', ')}）` : ''}。核对当前源码或 toolSourceSnippets 时，必须明确区分「当前源码仍存在的缺陷/残余漏口」与「历史旧版运行缺陷（当前源码已修复）」，严禁把当前源码已实现的修复当成缺失功能重复提议。`
+    : undefined;
+
+  const bundle = {
+    ok: true,
+    schemaVersion: 'dda.task_diagnostics.v1',
+    snapshotAtMs: base.snapshotAtMs,
+    ...(base.threadId ? { threadId: base.threadId } : {}),
+    ...(redactedThread ? { thread: redactedThread } : {}),
+    environment: {
+      platform: process.platform,
+      nodeVersion: process.version,
+      releaseChannel: resolveReleaseChannel(),
+      appVersion: effectiveAppVersion,
+      ...(observedAppVersion ? { targetAppVersion: observedAppVersion } : {}),
+      ...(hostAppVersion ? { hostAppVersion } : {}),
+      ...(versionMismatch ? { versionMismatch: true } : {}),
+      ...(modifiedSinceRunFiles.length > 0 ? { modifiedSinceRunFiles } : {}),
+      ...(sourceDriftDetected ? { sourceDriftDetected: true, sourceDriftWarning } : {}),
+      ...(observedBuildId ? { runtimeBuildId: observedBuildId } : {})
+    },
+    runCount: enrichedRuns.length,
+    totalActionFailed: base.totalActionFailed,
+    totalHardFailures: base.totalHardFailures,
+    failureStats,
+    evidenceAssessment,
+    ...(failureEvents.length > 0 ? { failureEvents } : {}),
+    ...(omittedFailureCount > 0 ? { omittedFailureCount } : {}),
+    ...(toolSourceIndex ? { toolSourceIndex } : {}),
+    ...(toolSourceHints ? { toolSourceHints } : {}),
+    ...(toolSourceSnippets ? { toolSourceSnippets } : {}),
+    warnings: redactDiagnosticValue(base.warnings ?? [], redactor),
+    preliminarySignals,
+    rsiSuggestions,
+    rsiShortNote,
+    runs: enrichedRuns,
+    ...(executionRecords.length ? { executionRecords } : {}),
+    ...(decisionTraces.length ? { decisionTraces } : {}),
+    hostLogs,
+    redactionApplied: true
+  };
+
+  if (options.includeOfflineReport !== false) {
+    bundle.offlineHandoffMarkdown = renderOfflineHandoffReport(bundle);
+  }
+  return sanitizeDiagnosticJson(bundle);
+}
+
+const formatIso = (ms) => (Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : 'unknown');
+
+export function summarizeOfflineRsiShortNote(rsiSuggestions = []) {
+  const list = Array.isArray(rsiSuggestions) ? rsiSuggestions : [];
+  const top = list.find((item) => item && (item.shortNote || item.title || item.suggestion));
+  if (!top) {
+    return compactHandTypeLine('无需 RSI 改造：未发现可沉淀的系统性缺陷或路径异常。', HAND_TYPE_RSI_MAX_CHARS);
+  }
+  if (typeof top.shortNote === 'string' && top.shortNote.trim()) {
+    return compactHandTypeLine(top.shortNote, HAND_TYPE_RSI_MAX_CHARS);
+  }
+  const dim = top.dimensionLabel || top.dimension || 'RSI';
+  const body = top.title && top.suggestion
+    ? `${dim}：${top.title}，${top.suggestion}`
+    : `${dim}：${top.title || top.suggestion}`;
+  return compactHandTypeLine(body, HAND_TYPE_RSI_MAX_CHARS);
+}
+
+const summarizeOfflineFinalVerdict = (bundle) => {
+  const runs = Array.isArray(bundle?.runs) ? bundle.runs : [];
+  const signals = Array.isArray(bundle?.preliminarySignals) ? bundle.preliminarySignals : [];
+  const signalCodes = new Set(signals.map((s) => s.code));
+  const failedRun = [...runs].reverse().find((r) => r.taskFailed) ?? runs[runs.length - 1];
+  const tf = failedRun?.taskFailed;
+  const latestHardAction = [...runs]
+    .reverse()
+    .flatMap((r) => [
+      ...(r.actionFailures ?? []).filter((item) => !item.expectedMiss),
+      ...(r.otherToolFailures ?? []).filter((item) => !item.expectedMiss)
+    ])[0];
+  const evidence = bundle?.evidenceAssessment;
+
+  if (evidence?.level === 'INSUFFICIENT') {
+    return {
+      nature: '证据不足（待补采原始失败事件，暂不可判定为可代码修复）',
+      shortNote: compactHandTypeLine('证据不足：缺原始错误码与报错文本，请下钻补采后再定性。', HAND_TYPE_MAX_CHARS)
+    };
+  }
+
+  const isTransportFailure = signalCodes.has('MODEL_OR_TRANSPORT_FAILURE')
+    || Boolean(tf && (tf.httpStatus || tf.transportPhase || tf.transportCause));
+  const hasDdaInternalFailure = signalCodes.has('SCOPE_VIOLATION')
+    || signalCodes.has('LEASE_REVOKED')
+    || signalCodes.has('VERIFICATION_FAILED')
+    || signalCodes.has('SUBAGENT_FAILURE');
+
+  if (isTransportFailure && !hasDdaInternalFailure) {
+    const codePart = tf?.code ? `${tf.code}` : 'MODEL_TRANSPORT';
+    const httpPart = tf?.httpStatus && !codePart.includes(String(tf.httpStatus)) ? `(${tf.httpStatus})` : '';
+    const shortNote = compactHandTypeLine(
+      `无需改代码：上游/网络异常${codePart}${httpPart}，稍后重试或切模型。`,
+      HAND_TYPE_MAX_CHARS
+    );
+    return {
+      nature: '不可代码修复（外部/网络/上游模型服务问题）',
+      shortNote
+    };
+  }
+
+  if ((signalCodes.has('APPROVAL_REJECTED') || signalCodes.has(FAILURE_TAXONOMY.POLICY_OR_APPROVAL_DENIED))
+    && !hasDdaInternalFailure && !signalCodes.has('TASK_RUN_FAILED')
+    && !signalCodes.has(FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE)
+    && !signalCodes.has(FAILURE_TAXONOMY.WEB_NETWORK_FAILURE)
+    && !signalCodes.has(FAILURE_TAXONOMY.TOOL_RUNTIME_EXCEPTION)) {
+    return {
+      nature: '不可代码修复（人工审批拒绝或受控策略拦截）',
+      shortNote: compactHandTypeLine('无需改代码：触发审批拒绝或策略拦截，确认授权后重试。', HAND_TYPE_MAX_CHARS)
+    };
+  }
+
+  if (signalCodes.has('SCOPE_VIOLATION') || signalCodes.has('LEASE_REVOKED')) {
+    const detail = tf?.message || '作用域越界或租约被撤销';
+    const phase = tf?.phase ? `(${tf.phase})` : '';
+    return {
+      nature: '可代码修复（DDA Runtime 权限/作用域或租约异常）',
+      shortNote: compactHandTypeLine(`${tf?.code || 'SCOPE_VIOLATION'}${phase}：${detail}`, HAND_TYPE_MAX_CHARS)
+    };
+  }
+
+  if (signalCodes.has('VERIFICATION_FAILED')) {
+    const codes = Array.isArray(tf?.failureCodes) && tf.failureCodes.length > 0
+      ? tf.failureCodes.slice(0, 2).join('/')
+      : (tf?.code || 'VERIFICATION_FAILED');
+    const cmdPart = latestHardAction?.command ? `(${latestHardAction.command} exit=${latestHardAction.exitCode ?? 'n/a'})` : '';
+    return {
+      nature: '可代码修复（DDA 验收门禁或构建校验失败）',
+      shortNote: compactHandTypeLine(`验收失败${codes}${cmdPart}${tf?.summary ? `：${tf.summary}` : ''}`, HAND_TYPE_MAX_CHARS)
+    };
+  }
+
+  if (signalCodes.has('SUBAGENT_FAILURE') || signalCodes.has('TASK_RUN_FAILED') || signalCodes.has('HOST_LOG_ERRORS')) {
+    const code = tf?.code || (signalCodes.has('SUBAGENT_FAILURE') ? 'SUBAGENT_FAILURE' : 'HOST_LOG_ERROR');
+    const phase = tf?.phase ? `@${tf.phase}` : '';
+    const msg = tf?.message || tf?.summary || signals[0]?.summary || '运行异常终止';
+    return {
+      nature: '可代码修复（DDA Runtime / 宿主运行异常）',
+      shortNote: compactHandTypeLine(`${code}${phase}：${msg}`, HAND_TYPE_MAX_CHARS)
+    };
+  }
+
+  if (signalCodes.has('TOOL_OR_COMMAND_HARD_FAILURE') && latestHardAction) {
+    const cmd = latestHardAction.command || latestHardAction.tool || 'command';
+    const exitPart = latestHardAction.exitCode !== undefined && latestHardAction.exitCode !== null
+      ? ` exit=${latestHardAction.exitCode}`
+      : '';
+    const httpPart = Number.isInteger(latestHardAction.httpStatus) ? ` HTTP ${latestHardAction.httpStatus}` : '';
+    const errPart = latestHardAction.errorCode ? ` ${latestHardAction.errorCode}` : '';
+    const sumPart = latestHardAction.failureSummary || latestHardAction.message
+      ? `：${latestHardAction.failureSummary || latestHardAction.message}`
+      : '';
+    return {
+      nature: '待核实是否可代码修复（命令/工具执行失败，可能是环境依赖、外部站点或 DDA 工具容错问题）',
+      shortNote: compactHandTypeLine(`${cmd}${exitPart}${httpPart}${errPart}${sumPart}`, HAND_TYPE_MAX_CHARS)
+    };
+  }
+
+  if (signalCodes.has('RUN_STILL_LIVE_OR_CRASHED')) {
+    return {
+      nature: '可代码修复或进程异常中断（任务未落盘终态事件）',
+      shortNote: compactHandTypeLine(`停在${failedRun?.state || 'RUNNING'}未写终态，疑似崩溃或卡死。`, HAND_TYPE_MAX_CHARS)
+    };
+  }
+
+  return {
+    nature: '未发现明确失败（不可判定为代码缺陷）',
+    shortNote: compactHandTypeLine('无需改代码：未见显式失败码，请补截图或用深度定位。', HAND_TYPE_MAX_CHARS)
+  };
+};
+
+const formatFailureEventLine = (item) => {
+  const cmdPart = item.sanitizedArgs?.command
+    ? ` \`${item.sanitizedArgs.command}${Array.isArray(item.sanitizedArgs.args) && item.sanitizedArgs.args.length ? ` ${item.sanitizedArgs.args.slice(0, 6).join(' ')}` : ''}\``
+    : item.command
+      ? ` \`${item.command}${Array.isArray(item.args) && item.args.length ? ` ${item.args.slice(0, 6).join(' ')}` : ''}\``
+      : '';
+  const urlPart = item.sanitizedArgs?.url || item.url ? ` url=\`${item.sanitizedArgs?.url || item.url}\`` : '';
+  const queryPart = !urlPart && (item.sanitizedArgs?.query || item.query) ? ` query=\`${item.sanitizedArgs?.query || item.query}\`` : '';
+  const taxPart = item.taxonomy ? `[${item.taxonomy}] ` : '';
+  const seqPart = Number.isInteger(item.sequence) ? `seq=${item.sequence} ` : '';
+  const exitPart = item.exitCode !== undefined && item.exitCode !== null ? `exit=${item.exitCode} ` : '';
+  const httpPart = Number.isInteger(item.httpStatus) ? `http=${item.httpStatus} ` : '';
+  const causePart = item.causeCode ? `cause=\`${item.causeCode}\` ` : '';
+  const timeoutPart = item.timedOut === true ? `timedOut=true${Number.isInteger(item.timeoutMs) ? `(${item.timeoutMs}ms)` : ''} ` : '';
+  const circuitPart = item.circuitBroken === true ? 'circuitBroken=true ' : '';
+  const codePart = `code=\`${item.errorCode || item.decisionReason || item.outcomeClass || 'UNKNOWN'}\``;
+  const msgPart = item.errorMessage || item.failureSummary || item.message
+    ? `：${item.errorMessage || item.failureSummary || item.message}`
+    : '';
+  return `  - ${taxPart}${seqPart}\`${item.tool || 'unknown'}\`${cmdPart}${urlPart}${queryPart} -> ${exitPart}${httpPart}${causePart}${timeoutPart}${circuitPart}${codePart}${msgPart}`;
+};
+
+export function renderOfflineHandoffReport(bundle) {
+  if (!bundle || typeof bundle !== 'object') return '';
+  const lines = [];
+  const thread = bundle.thread;
+  const runs = Array.isArray(bundle.runs) ? bundle.runs : [];
+  const latestRun = runs[runs.length - 1];
+  const env = bundle.environment ?? {};
+  const failureStats = bundle.failureStats;
+  const evidence = bundle.evidenceAssessment;
+
+  lines.push('# DDA 任务原始脱敏诊断摘要（离线采集）');
+  lines.push('');
+  lines.push('## 1. 任务与环境信息');
+  lines.push(`- **任务标题**：${thread?.title || '未命名任务'}`);
+  if (bundle.threadId) lines.push(`- **Thread ID**：\`${bundle.threadId}\``);
+  lines.push(`- **工作区**：${thread?.workspaceLabel || '未绑定项目'}`);
+  lines.push(`- **Run 数量**：${runs.length}（${runs.map((r) => `\`${r.runId}\`[${r.state}]`).join(' -> ') || '无'}）`);
+  if (latestRun?.modelRoute?.model) {
+    lines.push(`- **模型路由**：${latestRun.modelRoute.provider || 'unknown'} / \`${latestRun.modelRoute.model}\`${latestRun.modelRoute.protocol ? ` (${latestRun.modelRoute.protocol})` : ''}`);
+  }
+  const versionLabel = env.versionMismatch
+    ? `目标任务 v${env.targetAppVersion || env.appVersion || 'unknown'}（当前宿主 v${env.hostAppVersion}）`
+    : (env.appVersion ? `v${env.appVersion}` : 'unknown');
+  lines.push(`- **环境**：${env.platform || 'unknown'} · Node ${env.nodeVersion || 'unknown'} · 版本 ${versionLabel} · 通道 \`${env.releaseChannel || 'unknown'}\`${env.runtimeBuildId ? ` · Build \`${env.runtimeBuildId}\`` : ''}`);
+  if (failureStats) {
+    const taxStr = failureStats.byTaxonomy
+      ? Object.entries(failureStats.byTaxonomy).map(([k, v]) => `${k}=${v}`).join(', ')
+      : '无';
+    lines.push(`- **失败口径统计**：hardFailureCount=${failureStats.hardFailureCount}（ActionFailed=${failureStats.actionFailedCount}，未配对工具失败=${failureStats.unmatchedToolFailureCount}，预期未命中=${failureStats.expectedMissCount}${failureStats.degradedFallbackCount ? `，自动降级成功=${failureStats.degradedFallbackCount}` : ''}，策略拦截=${failureStats.policyBlockCount}；分类：${taxStr}）`);
+  }
+  if (evidence) {
+    lines.push(`- **证据充分度**：\`${evidence.level}\`（有明确报错明细 ${evidence.eventsWithErrorDetail}/${evidence.totalFailureEvents}）`);
+  }
+
+  lines.push('');
+  lines.push('## 2. 诊断告警与证据门禁');
+  const warningLines = [];
+  if (Array.isArray(bundle.warnings)) {
+    for (const warning of bundle.warnings) warningLines.push(`- ${warning}`);
+  }
+  if (env.sourceDriftWarning) {
+    warningLines.push(`- **[版本/源码漂移提示]** ${env.sourceDriftWarning}`);
+  }
+  if (evidence?.level === 'INSUFFICIENT') {
+    warningLines.push('- **[证据不足门禁]** 未拿到硬失败事件的原始错误码或报错文本，暂禁止判定为「可代码修复」；请先调用 `diagnostics.get_event_detail` 补采。');
+  }
+  if (Array.isArray(evidence?.missingEvidence)) {
+    for (const item of evidence.missingEvidence.slice(0, 4)) {
+      warningLines.push(`- 缺失证据：${item}`);
+    }
+  }
+  if (warningLines.length > 0) {
+    lines.push(...warningLines);
+  } else {
+    lines.push('- 无异常诊断告警。');
+  }
+
+  lines.push('');
+  lines.push('## 3. 自动初筛信号');
+  if (Array.isArray(bundle.preliminarySignals) && bundle.preliminarySignals.length > 0) {
+    for (const sig of bundle.preliminarySignals) {
+      lines.push(`- **[${sig.severity}] \`${sig.code}\`**${sig.runId ? ` (\`${sig.runId}\`)` : ''}：${sig.summary}`);
+    }
+  } else {
+    lines.push('- 未检测到显式失败信号（任务可能正常结束，或失败发生在持久化轨迹之外的桌面/前端层）。');
+  }
+
+  lines.push('');
+  lines.push('## 4. 各次运行关键事实');
+  for (const run of runs) {
+    lines.push(`### Run \`${run.runId}\`（状态：\`${run.state}\`${run.supersededBy ? `，已被 \`${run.supersededBy}\` 续跑接替` : ''}）`);
+    lines.push(`- 时间：${formatIso(run.firstEventAtMs)} ~ ${formatIso(run.lastEventAtMs)}（事件数 ${run.eventCount}，最新 seq=${run.latestSequence}）`);
+    if (run.goalPreview) {
+      lines.push(`- 任务目标摘录：${run.goalPreview.replace(/\s+/gu, ' ').slice(0, 220)}`);
+    }
+    if (run.taskFailed) {
+      const tf = run.taskFailed;
+      lines.push(`- **终态报错**：\`${tf.code || 'UNKNOWN'}\`${tf.phase ? ` @ phase=\`${tf.phase}\`` : ''}${tf.httpStatus ? ` (HTTP ${tf.httpStatus})` : ''}${tf.transportCause ? ` transport=${tf.transportCause}` : ''}`);
+      if (tf.message) lines.push(`  - message: ${tf.message}`);
+      if (tf.summary) lines.push(`  - summary: ${tf.summary}`);
+      if (Array.isArray(tf.failureCodes) && tf.failureCodes.length > 0) {
+        lines.push(`  - failureCodes: ${tf.failureCodes.map((c) => `\`${c}\``).join(', ')}`);
+      }
+      if (tf.nextAction) lines.push(`  - nextAction: \`${tf.nextAction}\``);
+    }
+    if (run.continuation?.failureCode) {
+      lines.push(`- **续跑快照**：\`${run.continuation.failureCode}\` @ phase=\`${run.continuation.failurePhase || 'unknown'}\`, round=${run.continuation.failedRound}${run.continuation.failureDetail ? ` — ${run.continuation.failureDetail}` : ''}`);
+    }
+    const runFailures = Array.isArray(run.failureEvents) && run.failureEvents.length > 0
+      ? run.failureEvents
+      : [
+          ...(run.actionFailures ?? []).filter((item) => !item.expectedMiss),
+          ...(run.otherToolFailures ?? []).filter((item) => !item.expectedMiss)
+        ];
+    if (runFailures.length > 0) {
+      lines.push(`- **工具/命令失败明细（${runFailures.length} 次）**：`);
+      for (const item of runFailures.slice(0, 10)) {
+        lines.push(formatFailureEventLine(item));
+      }
+    }
+    if (Array.isArray(run.processLogs) && run.processLogs.length > 0) {
+      for (const proc of run.processLogs.slice(0, 3)) {
+        const snippet = proc.stderrTail || proc.stdoutTail;
+        if (!snippet) continue;
+        lines.push(`- **进程日志摘录**（\`${proc.command || 'cmd'}\` exit=${proc.exitCode ?? 'n/a'} digest=\`${proc.outputDigest.slice(0, 20)}\`）：`);
+        lines.push('```text');
+        lines.push(boundTail(snippet, 600));
+        lines.push('```');
+      }
+    }
+  }
+
+  const hostEntries = bundle.hostLogs?.entries ?? [];
+  const topFailureEvents = Array.isArray(bundle.failureEvents) ? bundle.failureEvents : [];
+  lines.push('');
+  lines.push(`## 5. 关联宿主日志与脱敏最小复现线索`);
+  if (hostEntries.length > 0) {
+    lines.push(`- 关联宿主日志（desktop / runtime，已脱敏，共 ${hostEntries.length} 条）：`);
+    lines.push('```text');
+    for (const entry of hostEntries.slice(-25)) {
+      lines.push(`[${entry.file}] [${formatIso(entry.timestampMs)}] [${entry.level}] (${entry.correlation}) ${entry.text}`);
+    }
+    lines.push('```');
+  } else {
+    lines.push('- 关联宿主日志：未命中对应时间窗/Run ID 的 ERROR/WARN 记录。');
+  }
+  if (topFailureEvents.length > 0) {
+    lines.push('- 脱敏最小复现样本（前 3 条失败事件）：');
+    lines.push('```json');
+    lines.push(JSON.stringify(
+      topFailureEvents.slice(0, 3).map((evt) => ({
+        runId: evt.runId,
+        sequence: evt.sequence,
+        tool: evt.tool,
+        taxonomy: evt.taxonomy,
+        ...(evt.sanitizedArgs ? { sanitizedArgs: evt.sanitizedArgs } : {}),
+        ...(evt.errorCode ? { errorCode: evt.errorCode } : {}),
+        ...(evt.causeCode ? { causeCode: evt.causeCode } : {}),
+        ...(evt.timedOut === true ? { timedOut: true } : {}),
+        ...(Number.isInteger(evt.timeoutMs) ? { timeoutMs: evt.timeoutMs } : {}),
+        ...(evt.circuitBroken === true ? { circuitBroken: true } : {}),
+        ...(evt.decisionReason ? { decisionReason: evt.decisionReason } : {}),
+        ...(Number.isInteger(evt.httpStatus) ? { httpStatus: evt.httpStatus } : {}),
+        ...(evt.exitCode !== undefined && evt.exitCode !== null ? { exitCode: evt.exitCode } : {}),
+        ...(evt.errorMessage ? { errorMessage: evt.errorMessage } : {})
+      })),
+      null,
+      2
+    ));
+    lines.push('```');
+  }
+
+  const rsiSuggestions = Array.isArray(bundle.rsiSuggestions) && bundle.rsiSuggestions.length > 0
+    ? bundle.rsiSuggestions
+    : deriveRsiSuggestions({
+        runs,
+        preliminarySignals: bundle.preliminarySignals,
+        executionRecords: bundle.executionRecords,
+        hostLogs: bundle.hostLogs,
+        failureEvents: topFailureEvents
+      });
+  lines.push('');
+  lines.push('## 6. RSI 改进建议（递归自我改进，离线初筛）');
+  if (rsiSuggestions.length > 0) {
+    lines.push('> 说明：以下建议面向 DDA Agent Harness 防复发与系统性演进（区别于本次单点 Bug 修复）；严格只读输出，任何策略/Skill/代码改动均需人工审阅与验证后落地。');
+    for (const item of rsiSuggestions) {
+      lines.push(`- **[${item.priority}] [${item.dimensionLabel || item.dimension}] ${item.title}**：${item.suggestion}`);
+      if (item.targetSurface) lines.push(`  - 目标改造面：${item.targetSurface}`);
+      if (item.verificationProbe) lines.push(`  - 最小验证探针：${item.verificationProbe}`);
+    }
+  } else {
+    lines.push('- 暂无高置信度系统性 RSI 演进建议。');
+  }
+
+  const verdict = summarizeOfflineFinalVerdict(bundle);
+  const rsiShortNote = typeof bundle.rsiShortNote === 'string' && bundle.rsiShortNote.trim()
+    ? compactHandTypeLine(bundle.rsiShortNote, HAND_TYPE_RSI_MAX_CHARS)
+    : summarizeOfflineRsiShortNote(rsiSuggestions);
+  lines.push('');
+  lines.push('## 最终结论（手打速记版）');
+  lines.push(`- **问题性质**：${verdict.nature}`);
+  lines.push(`- **手打定位结论**：${verdict.shortNote}`);
+  lines.push(`- **手打 RSI 改进**：${rsiShortNote}`);
+
+  return lines.join('\n');
+}
+
+const INTERNAL_META_FOOTNOTE_PATTERNS = [
+  /^[（(]字数核对[：:][^\r\n]*[）)]\s*$/gmu,
+  /^[（(]本次诊断的子\s*Agent\s*初筛另给出[^\r\n]*[）)]\s*$/gmu
+];
+
+/**
+ * Lightweight post-generation validator & normalizer for diagnosis reports:
+ * 1. Enforces the Evidence Gate when evidenceLevel === 'INSUFFICIENT'.
+ * 2. Checks section heading continuity (detects skipped numbers like 4 -> 6).
+ * 3. Strips leaked internal subagent commentary / character-count self-checks.
+ * 4. Checks unverified consecutive-failure wording against failureEvents.
+ * 5. Ensures confirmed failure reports carry a redacted minimal repro snippet.
+ */
+export function validateAndNormalizeDiagnosisReport(markdown, bundle = {}) {
+  let text = typeof markdown === 'string' ? markdown.trim() : '';
+  const warnings = [];
+  let gateApplied = false;
+  if (!text) return { markdown: '', warnings, gateApplied };
+
+  // 1. Strip internal debug footnotes unsuitable for external developer handoff.
+  for (const pattern of INTERNAL_META_FOOTNOTE_PATTERNS) {
+    if (pattern.test(text)) {
+      warnings.push('STRIPPED_INTERNAL_META_FOOTNOTE');
+      text = text.replace(pattern, '').replace(/\n{3,}/gu, '\n\n').trim();
+    }
+  }
+
+  // 2. Check heading numbering continuity (e.g. ## 1. .. ## 6. without jumping 4 -> 6).
+  const numberedHeadings = [...text.matchAll(/^#{2,3}\s+(\d+)\.\s+/gmu)].map((m) => Number(m[1]));
+  if (numberedHeadings.length >= 2) {
+    const missing = [];
+    for (let i = 1; i < numberedHeadings.length; i += 1) {
+      const prev = numberedHeadings[i - 1];
+      const curr = numberedHeadings[i];
+      if (curr > prev + 1) {
+        for (let n = prev + 1; n < curr; n += 1) missing.push(n);
+      }
+    }
+    if (missing.length > 0) {
+      warnings.push(`SECTION_NUMBER_GAP:${missing.join(',')}`);
+    }
+  }
+
+  // 3. Verify temporal claims ("连续 N 次硬失败") against actual failureEvents.
+  const evidence = bundle?.evidenceAssessment;
+  const failureEvents = Array.isArray(bundle?.failureEvents) ? bundle.failureEvents : [];
+  if (/连续\s*\d+\s*次(?:硬)?失败/u.test(text)) {
+    const hasInterspersedOk = failureEvents.some((evt) =>
+      typeof evt?.neighborSummary?.prev === 'string' && evt.neighborSummary.prev.endsWith(':OK')
+      && typeof evt?.neighborSummary?.next === 'string' && evt.neighborSummary.next.endsWith(':OK')
+    );
+    if (evidence?.level === 'INSUFFICIENT' || hasInterspersedOk) {
+      warnings.push('UNVERIFIED_CONSECUTIVE_CLAIM');
+      text = text.replace(/连续(\s*\d+\s*次(?:硬)?失败)/gu, '累计$1');
+    }
+  }
+
+  // 4. Enforce Evidence Gate: never allow ungrounded "可代码修复" when evidence is INSUFFICIENT.
+  if (evidence?.level === 'INSUFFICIENT') {
+    const claimsFixable = /(?:\*\*问题性质\*\*[：:]\s*\*?\*?可代码修复|\*\*可修复性判定\*\*[：:]\s*\*?\*?可代码修复|判定为可代码修复)/u.test(text);
+    if (claimsFixable) {
+      gateApplied = true;
+      warnings.push('EVIDENCE_GATE_DOWNGRADED_FIXABLE_VERDICT');
+      text = text.replace(
+        /(-\s*\*\*问题性质\*\*[：:])[^\r\n]+/u,
+        '$1证据不足（待补采原始失败事件，暂不可判定为可代码修复）'
+      );
+      text = text.replace(
+        /(-\s*\*\*可修复性判定\*\*[：:])[^\r\n]+/u,
+        '$1证据不足（待补采原始失败事件，暂不可判定为可代码修复）'
+      );
+      const gateNotice = '> **[证据门禁提示]** 当前失败事件缺失原始错误码/报错原文（`evidenceLevel=INSUFFICIENT`），已自动降级为「证据不足（待补采）」，请先通过 `diagnostics.get_event_detail` 补采失败事件后再确认是否可代码修复。';
+      if (!text.includes('证据门禁提示')) {
+        text = `${gateNotice}\n\n${text}`;
+      }
+    }
+  }
+
+  // 4b. Replace misleading retroactive drill-down advice when all missing details are unrecoverable digest-only historical rows.
+  if ((evidence?.historicalDigestOnlyCount ?? 0) > 0 && (evidence?.recommendedDrillDownCalls?.length ?? 0) === 0) {
+    const unrecoverableLineRe = /^\*{0,2}待补采证据[^\r\n]*$/gmu;
+    if (unrecoverableLineRe.test(text)) {
+      warnings.push('STRIPPED_UNRECOVERABLE_DRILLDOWN_SUGGESTION');
+      text = text.replace(
+        unrecoverableLineRe,
+        '> **历史轨迹说明**：上述缺失错误码的历史失败事件在旧版运行时仅落盘了摘要（`digestOnlyUnrecoverable=true`），底层 SQLite 无原文可补采；新版运行时的 `ToolRegistry` 与 `buildActionOutcomeFields` 已落盘结构化错误字段。'
+      );
+    }
+  }
+
+  // 4c. Flag contradictions when the body verifies current source already implements error-field persistence / per-URL circuit breaking,
+  // yet the final hand-typeable summary still claims current code lacks errorCode or circuit breaking.
+  const finalHeadingMatch = /(\r?\n|^)##\s*最终结论[^\r\n]*/u.exec(text);
+  if (finalHeadingMatch && typeof finalHeadingMatch.index === 'number') {
+    const bodyBeforeFinal = text.slice(0, finalHeadingMatch.index);
+    const finalSection = text.slice(finalHeadingMatch.index);
+    const verifiedAlreadyPresent = /(?:当前源码|字段透出逻辑当前)(?:均)?已(?:具备|齐备|实现)/u.test(bodyBeforeFinal);
+    if (verifiedAlreadyPresent && /(?:缺\s*errorCode|无熔断)/u.test(finalSection)) {
+      warnings.push('FINAL_SUMMARY_CONTRADICTS_SOURCE_VERIFICATION');
+    }
+  }
+
+  // 4c. Guard against contradictory hand-typeable root-cause lines claiming
+  // "无熔断降级" / "缺熔断" when no URL failed repeatedly and every web failure
+  // degraded cleanly to search and finished with SUCCEEDED runs.
+  const webDiag = evidence?.webNetworkDiagnostics;
+  const allRunsSucceeded = Array.isArray(bundle?.runs)
+    && bundle.runs.length > 0
+    && bundle.runs.every((r) => String(r?.state ?? '').toUpperCase() === 'SUCCEEDED');
+  if (webDiag && !(webDiag.repeatedTargets?.length > 0) && webDiag.degradedToSearchAndSucceeded === true && allRunsSucceeded) {
+    const rootLineRe = /^(- \*\*手打定位结论\*\*(?:（[^）]*）)?[：:]\s*)(.+)$/mu;
+    const rootLineMatch = rootLineRe.exec(text);
+    if (rootLineMatch && /(?:无|缺|未触发)熔断(?:降级)?|无降级/u.test(rootLineMatch[2])) {
+      const normalizedValue = compactHandTypeLine(
+        rootLineMatch[2].replace(
+          /(?:[，,;；]\s*)?(?:多站失败)?(?:无|缺|未触发)熔断(?:降级)?|(?:[，,;；]\s*)?无降级/gu,
+          '，多站超时已降级检索完成'
+        ),
+        HAND_TYPE_MAX_CHARS
+      );
+      if (normalizedValue) {
+        warnings.push('NORMALIZED_FALSE_NO_FALLBACK_CLAIM');
+        text = text.replace(rootLineRe, `$1${normalizedValue}`);
+      }
+    }
+  }
+
+  // 5. Attach a compact redacted minimal repro block when evidence is CONFIRMED and none is present.
+  if (evidence?.level === 'CONFIRMED' && failureEvents.length > 0
+    && !/(?:脱敏最小复现|sanitizedArgs|最小复现样本)/u.test(text)) {
+    const reproBlock = [
+      '### 脱敏最小复现样本（自动附带）',
+      '```json',
+      JSON.stringify(
+        failureEvents.slice(0, 3).map((evt) => ({
+          runId: evt.runId,
+          sequence: evt.sequence,
+          tool: evt.tool,
+          taxonomy: evt.taxonomy,
+          ...(evt.sanitizedArgs ? { sanitizedArgs: evt.sanitizedArgs } : {}),
+          ...(evt.errorCode ? { errorCode: evt.errorCode } : {}),
+          ...(evt.causeCode ? { causeCode: evt.causeCode } : {}),
+          ...(evt.timedOut === true ? { timedOut: true } : {}),
+          ...(Number.isInteger(evt.timeoutMs) ? { timeoutMs: evt.timeoutMs } : {}),
+          ...(evt.circuitBroken === true ? { circuitBroken: true } : {}),
+          ...(evt.decisionReason ? { decisionReason: evt.decisionReason } : {}),
+          ...(Number.isInteger(evt.httpStatus) ? { httpStatus: evt.httpStatus } : {}),
+          ...(evt.exitCode !== undefined && evt.exitCode !== null ? { exitCode: evt.exitCode } : {}),
+          ...(evt.errorMessage ? { errorMessage: evt.errorMessage } : {})
+        })),
+        null,
+        2
+      ),
+      '```'
+    ].join('\n');
+    const finalMatch = /(\r?\n|^)(##\s*最终结论[^\r\n]*)/u.exec(text);
+    if (finalMatch && typeof finalMatch.index === 'number') {
+      const before = text.slice(0, finalMatch.index).trimEnd();
+      const after = text.slice(finalMatch.index).trimStart();
+      text = `${before}\n\n${reproBlock}\n\n${after}`;
+    } else {
+      text = `${text}\n\n${reproBlock}`;
+    }
+  }
+
+  return {
+    markdown: redactDiagnosticText(text),
+    warnings,
+    gateApplied
+  };
+}

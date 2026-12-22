@@ -8,7 +8,8 @@ import {
   presentationPluginManifest,
   shortDramaPluginManifest,
   skillAuthoringPluginManifest,
-  strategicPlanningPluginManifest
+  strategicPlanningPluginManifest,
+  taskDiagnosticsPluginManifest
 } from '../role-workflows.mjs';
 import { executorDescriptor } from '../platform/platform-identity.mjs';
 import { resolveStoreFile } from '../platform/paths.mjs';
@@ -104,7 +105,15 @@ export const boundedToolCommandFields = (source) => {
     if (argsTruncated) fields.argsTruncated = true;
   }
   if (typeof source?.cwd === 'string' && source.cwd) fields.cwd = source.cwd.slice(0, 300);
-  if (typeof source?.path === 'string' && source.path) fields.path = source.path.slice(0, 512);
+  if (typeof source?.host === 'string' && source.host) fields.host = source.host.slice(0, 253);
+  if (Number.isInteger(source?.port) && source.port >= 1 && source.port <= 65535) fields.port = source.port;
+  if (typeof source?.scheme === 'string' && source.scheme) fields.scheme = source.scheme.slice(0, 16);
+  if (typeof source?.method === 'string' && source.method) fields.method = source.method.slice(0, 16);
+  if (typeof source?.url === 'string' && source.url) fields.url = source.url.slice(0, 2048);
+  if (typeof source?.query === 'string' && source.query) fields.query = source.query.slice(0, 240);
+  if (typeof source?.engine === 'string' && source.engine) fields.engine = source.engine.slice(0, 40);
+  if (typeof source?.browserAction === 'string' && source.browserAction) fields.browserAction = source.browserAction.slice(0, 160);
+  if (typeof source?.path === 'string' && source.path) fields.path = source.path.slice(0, fields.host ? 2048 : 512);
   if (Array.isArray(source?.paths)) {
     const cappedPaths = source.paths
       .filter((item) => typeof item === 'string' && item.trim())
@@ -243,7 +252,7 @@ export const manifests = () => {
   nativeExecutor.contributions[0].workflow = {
     roles: ['executor'],
     instructions: 'Use the bound platform executor through the host tools for commands, writes and tests.',
-    tools: ['workspace.list', 'workspace.read', 'workspace.read_many', 'workspace.grep', 'workspace.find', 'workspace.inspect_binary', 'workspace.focus', 'workspace.git_log', 'workspace.repo_overview', 'shell.execute', 'file.write', 'file.patch', 'file.diff', 'presentation.inspect_style', 'presentation.build', 'presentation.patch', 'presentation.visual_review', 'drama.build', 'drama.patch', 'skill.list', 'skill.get', 'skill.create', 'skill.update', 'skill.delete', 'test.execute', 'user.clarify', 'subagent.run_parallel', 'subagent.wait', 'subagent.followup', 'subagent.interrupt', 'subagent.integrate', 'council.convene', 'council.read_transcript', 'council.list', 'council.get', 'council.create', 'council.update', 'council.delete']
+    tools: ['workspace.list', 'workspace.read', 'workspace.read_many', 'workspace.grep', 'workspace.find', 'workspace.inspect_binary', 'workspace.focus', 'workspace.git_log', 'workspace.repo_overview', 'shell.execute', 'file.write', 'file.patch', 'file.diff', 'presentation.inspect', 'presentation.inspect_style', 'presentation.plan_storyline', 'presentation.build', 'presentation.patch', 'presentation.content_review', 'presentation.visual_review', 'drama.plan_script', 'drama.character_bible', 'drama.build', 'drama.patch', 'drama.script_review', 'drama.visual_review', 'skill.list', 'skill.get', 'skill.create', 'skill.update', 'skill.delete', 'test.execute', 'user.clarify', 'subagent.run_parallel', 'subagent.wait', 'subagent.followup', 'subagent.interrupt', 'subagent.integrate', 'council.convene', 'council.read_transcript', 'council.list', 'council.get', 'council.create', 'council.update', 'council.delete', 'diagnostics.list_tasks', 'diagnostics.inspect_task', 'diagnostics.get_event_detail', 'diagnostics.read_process_log', 'diagnostics.read_host_logs', 'diagnostics.diagnose_task']
   };
   registry.register(nativeExecutor);
   registry.register(pluginManifest('executor-tools', 'Controlled Executor Tools', 'tooling', ['tool.invoke.controlled'], ['executor.invoke.controlled']));
@@ -254,6 +263,7 @@ export const manifests = () => {
   registry.register(skillAuthoringPluginManifest());
   registry.register(expertCouncilPluginManifest());
   registry.register(devecoCliPluginManifest());
+  registry.register(taskDiagnosticsPluginManifest());
   const executorAgent = pluginManifest('task-runner', 'Cordis Task Runner', 'agent', ['task.run.readonly', 'task.run.controlled'], ['workspace.read.snapshot', 'tool.invoke.readonly', 'tool.invoke.controlled']);
   executorAgent.contributions[0].workflow = {
     roles: ['executor'],

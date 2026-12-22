@@ -28,10 +28,24 @@ await page.addInitScript(() => {
       if (command.startsWith('plugin:event|')) return ++id;
       if (command === 'runtime_snapshot') return { platform: 'WINDOWS', version: 'fixture', runtimeReady: true, readOnly: true, workspaceRead: true, releaseChannel: 'WINDOWS_PHASE1_5_CONTROLLED' };
       if (command === 'default_workspace') return { rootLabel: 'Fixture', rootPath: 'C:/fixture' };
+      if (command === 'set_workspace') {
+        window.__SET_WORKSPACE_CALLS__ = [...(window.__SET_WORKSPACE_CALLS__ ?? []), args.path];
+        const parts = String(args.path ?? '').split(/[\\/]/).filter(Boolean);
+        return { rootLabel: parts[parts.length - 1] || 'Workspace', rootPath: args.path };
+      }
       if (command === 'list_workspace') return [];
       if (command === 'context_sidecar_status' || command === 'dream_maintenance_status'
-        || command === 'start_dream_maintenance' || command === 'desktop_settings'
-        || command === 'provider_model_catalog' || command === 'configured_model_ids') return undefined;
+        || command === 'start_dream_maintenance' || command === 'desktop_settings') return undefined;
+      if (command === 'provider_model_catalog') return {
+        ok: true,
+        providerKey: 'fixture-provider',
+        provider: 'openai-chat',
+        models: [
+          { id: 'fixture', displayName: 'Fixture Default' },
+          { id: 'diag-reasoner-pro', displayName: 'Diag Reasoner Pro' }
+        ]
+      };
+      if (command === 'configured_model_ids') return ['fixture', 'diag-configured-alt'];
       if (command === 'access_mode') return { mode: 'REQUIRE_APPROVAL', scope: 'USER_FILESYSTEM' };
       if (command === 'reconcile_runtime_state') return {
         ok: true, reconciled: 4,
@@ -41,7 +55,92 @@ await page.addInitScript(() => {
         remote: { state: 'LOCAL_ONLY', endpoint: null, checkedAtMs: 1, reason: '当前 runtime 未配置远端恢复源' }, pendingApprovals: 2, pendingApprovalRecords: [{ recordId: 'approval-fixture', state: 'PRESENTED', runId: 'run-fixture', operationId: 'op-fixture' }], revokedLeases: 1, revokedLeaseRecords: [{ recordId: 'lease-fixture', state: 'REVOKED', runId: 'run-fixture', operationId: 'op-fixture', reason: 'OWNER_PROCESS_LOST' }],
         workspace: { available: true, status: 'READY', changedFiles: 3, staged: 1, unstaged: 1, untracked: 1, conflicted: 0, observationDigest: 'sha256:fixture' }
       };
-      if (command === 'runtime_dashboard') return { ok: true, summaryOnly: !args.details, threads: [], execution: { records: [] }, feedback: [], memories: [], dreams: [], plugins: [], pluginVersions: [], projection: { decisions: [{ decisionId: 'council-fixture', decisionType: 'REVIEW_PLAN', role: 'council', status: 'COMMITTED', optionCount: 2, selectedOptionId: 'council-p1', reasonCodes: ['COUNCIL_ACCEPT_PLAN'], options: [{ optionId: 'council-p1', actionKind: 'COUNCIL_PROPOSAL', rejectionReasonCodes: [] }, { optionId: 'council-abstain', actionKind: 'ABSTAIN', rejectionReasonCodes: ['JUDGE_RETURNED_DECISION'] }] }, { decisionId: 'probe-fixture', decisionType: 'COUNCIL_PROBE', role: 'council', status: 'COMMITTED', optionCount: 1, selectedOptionId: 'probe-1', reasonCodes: ['PROBE_SELECTED'], options: [{ optionId: 'probe-1', actionKind: 'READ_ONLY_PROBE', rejectionReasonCodes: [] }] }] }, pluginVersions: [], evolution: { proposals: [], reports: [], control: { enabled: true } } };
+      if (command === 'runtime_dashboard') return { ok: true, summaryOnly: !args.details, threads: [{ id: 'thread-fail-1', title: '请使用问题定位子Agent (diagnostics.diagnose_task) 对指定任务做本机错误根因定位，并输出可直接复制发给外部开发/AI 修复的脱敏报告', cwd: 'C:/fixture', state: 'FAILED', createdAtMs: 1700000000000, updatedAtMs: 1700000100000, turnCount: 2 }, { id: 'thread-ok-with-err', title: '编译exe（过程中曾报错）', cwd: 'C:/fixture', state: 'COMPLETED', createdAtMs: 1700000000000, updatedAtMs: 1700000080000, turnCount: 2 }, { id: 'thread-ok-2', title: '阅读项目文档', cwd: 'C:/fixture', state: 'COMPLETED', createdAtMs: 1700000000000, updatedAtMs: 1700000050000, turnCount: 1 }, { id: 'thread-other-proj', title: '其他项目构建任务', cwd: 'C:/other-project', state: 'COMPLETED', createdAtMs: 1700000000000, updatedAtMs: 1700000040000, turnCount: 1 }, { id: 'thread-unbound', title: '未绑定项目任务', cwd: '', state: 'COMPLETED', createdAtMs: 1700000000000, updatedAtMs: 1700000030000, turnCount: 1 }], execution: { records: [] }, feedback: [], memories: [], dreams: [], plugins: [], pluginVersions: [], projection: { decisions: [{ decisionId: 'council-fixture', decisionType: 'REVIEW_PLAN', role: 'council', status: 'COMMITTED', optionCount: 2, selectedOptionId: 'council-p1', reasonCodes: ['COUNCIL_ACCEPT_PLAN'], options: [{ optionId: 'council-p1', actionKind: 'COUNCIL_PROPOSAL', rejectionReasonCodes: [] }, { optionId: 'council-abstain', actionKind: 'ABSTAIN', rejectionReasonCodes: ['JUDGE_RETURNED_DECISION'] }] }, { decisionId: 'probe-fixture', decisionType: 'COUNCIL_PROBE', role: 'council', status: 'COMMITTED', optionCount: 1, selectedOptionId: 'probe-1', reasonCodes: ['PROBE_SELECTED'], options: [{ optionId: 'probe-1', actionKind: 'READ_ONLY_PROBE', rejectionReasonCodes: [] }] }] }, pluginVersions: [], evolution: { proposals: [], reports: [], control: { enabled: true } } };
+      if (command === 'diagnose_task_error_index') return {
+        ok: true,
+        scannedAtMs: Date.now(),
+        threads: {
+          'thread-fail-1': { hasErrors: true, errorCount: 2, hardFailureCount: 1, failedRunCount: 1, leaseFailureCount: 0, subagentFailureCount: 0, verificationFailureCount: 0, latestErrorCode: 'MODEL_HTTP_429', errorCodes: ['EXECUTOR_RESULT_FAILED', 'MODEL_HTTP_429'] },
+          'thread-ok-with-err': { hasErrors: true, errorCount: 3, hardFailureCount: 2, failedRunCount: 0, leaseFailureCount: 0, subagentFailureCount: 1, verificationFailureCount: 0, latestErrorCode: 'EXECUTOR_RESULT_FAILED', errorCodes: ['EXECUTOR_RESULT_FAILED', 'SUBAGENT_TIMEOUT'] }
+        }
+      };
+      if (command === 'diagnose_task_preview') {
+        if (args.threadId === 'thread-ok-with-err') {
+          return {
+            ok: true,
+            threadId: args.threadId,
+            runCount: 1,
+            totalActionFailed: 2,
+            totalHardFailures: 2,
+            warnings: [],
+            preliminarySignals: [
+              { code: 'TOOL_OR_COMMAND_HARD_FAILURE', severity: 'HIGH', summary: '编译命令退出码 1 (EXECUTOR_RESULT_FAILED)' }
+            ],
+            rsiSuggestions: [
+              {
+                id: 'rsi-tool-contract',
+                dimension: 'TOOL_CONTRACT',
+                dimensionLabel: '工具契约',
+                priority: 'HIGH',
+                title: '加固 cargo 参数容错与结构化错误反馈',
+                suggestion: '补充环境缺失与命令误用区分，帮助模型首轮自纠。',
+                verificationProbe: '构造退出码 1 单测验证错误码透出。'
+              }
+            ],
+            runs: [{ runId: 'run-ok-with-err-1', state: 'COMPLETED', isLive: false, eventCount: 10, latestSequence: 10, firstEventAtMs: 1700000000000, lastEventAtMs: 1700000080000, durationMs: 80000, actionFailedCount: 2, hardFailureCount: 2, processLogs: [{ outputDigest: 'sha256:5678', command: 'cargo', exitCode: 1 }] }],
+            hostLogs: { logDirAvailable: true, scannedFiles: ['desktop-20261215.log'], matchedCount: 0, truncated: false },
+            redactionApplied: true,
+            offlineHandoffMarkdown: '# DDA 任务原始脱敏诊断摘要\n- EXECUTOR_RESULT_FAILED'
+          };
+        }
+        return {
+          ok: true,
+          threadId: args.threadId,
+          runCount: 2,
+          totalActionFailed: 1,
+          totalHardFailures: 1,
+          warnings: [],
+          preliminarySignals: [
+            { code: 'MODEL_OR_TRANSPORT_FAILURE', severity: 'HIGH', summary: 'HTTP 429 限流导致中断: code=TASK_VERIFICATION_FAILED status=FAILED_WITH_SUPER_LONG_UNBROKEN_TOKEN_FOR_WRAP_REGRESSION_CHECK' },
+            { code: 'CONTINUATION_FAILURE_SNAPSHOT', severity: 'WARN', summary: '中断续跑快照记录失败: TASK_VERIFICATION_FAILED (phase=verify_after_execution_without_spaces)' }
+          ],
+          rsiSuggestions: [
+            {
+              id: 'rsi-transport-resilience',
+              dimension: 'HARNESS_GUARD',
+              dimensionLabel: 'Harness 护栏/容错',
+              priority: 'HIGH',
+              title: '强化模型限流/断流退避与断点续跑韧性',
+              suggestion: '将 429 限流模式沉淀为跨会话冷却、备选路由提示与轻量断点续跑策略，降低长任务中断成本。',
+              shortNote: '传输容错：强化HTTP 429退避冷却、备选路由提示与断点续跑，补模拟断流单测。',
+              verificationProbe: '模拟 429 限流验证退避冷却与断点续跑恢复。'
+            },
+            {
+              id: 'rsi-transport-offloop',
+              dimension: 'OFFLOOP_CANDIDATE',
+              dimensionLabel: 'Offloop 候选方向',
+              priority: 'MEDIUM',
+              title: '沉淀路由健康度样本供离线评估',
+              suggestion: '将模型通道故障签名纳入 offloop EXPERIENCE / 路由候选评估（人工审核后生效）。',
+              verificationProbe: '离线回放核对限流通道降权与分类准确。'
+            }
+          ],
+          runs: [{ runId: 'run-fail-1', state: 'FAILED', isLive: false, eventCount: 12, latestSequence: 12, firstEventAtMs: 1700000000000, lastEventAtMs: 1700000100000, durationMs: 100000, actionFailedCount: 1, hardFailureCount: 1, taskFailed: { code: 'MODEL_HTTP_429', httpStatus: 429 }, processLogs: [{ outputDigest: 'sha256:1234', command: 'npm', exitCode: 1 }] }],
+          hostLogs: { logDirAvailable: true, scannedFiles: ['desktop-20261215.log'], matchedCount: 2, truncated: false },
+          redactionApplied: true,
+          offlineHandoffMarkdown: '# DDA 任务原始脱敏诊断摘要\n- MODEL_HTTP_429'
+        };
+      }
+      if (command === 'run_model_task') {
+        window.__DIAGNOSIS_TASKS__ = [...(window.__DIAGNOSIS_TASKS__ ?? []), args];
+        window.__LAST_DIAGNOSIS_TASK__ = args;
+        const idx = window.__DIAGNOSIS_TASKS__.length;
+        const cwd = typeof args.workspacePath === 'string' ? args.workspacePath : '';
+        const parts = cwd.split(/[\\/]/).filter(Boolean);
+        const rootLabel = parts[parts.length - 1] || '未绑定项目';
+        return { ok: true, runId: `run-diag-new-${idx}`, threadId: `thread-diag-new-${idx}`, thread: { id: `thread-diag-new-${idx}`, title: '问题定位', cwd, state: 'COMPLETED', createdAtMs: Date.now(), updatedAtMs: Date.now(), turnCount: 1 }, text: '# DDA 任务问题根因定位报告（已脱敏）\n\n根因：MODEL_HTTP_429', reasoningChars: 0, plugins: [], workspace: { granted: Boolean(cwd), rootLabel, snapshotDigest: 'sha256:fixture', entryCount: 0 } };
+      }
+      if (command === 'host_now_ms') return Date.now();
       if (command === 'model_config') return { config: { schemaVersion: '1.0', provider: 'openai-chat', protocol: 'chat-completions', model: 'fixture', apiKeyEnv: 'FIXTURE_KEY', baseURL: 'https://example.test/v1' }, exists: true, configPath: 'C:/fixture/model-config.json' };
       if (command === 'export_data') return { ok: true, output: 'C:/fixture/exports/export-all-1.json' };
       throw Error(`Unexpected call ${command}`);
@@ -71,8 +170,154 @@ try {
   await page.waitForTimeout(500);
   console.log(await page.locator('.page-placeholder').innerText());
   await page.getByText('导出完成：C:/fixture/exports/export-all-1.json', { exact: true }).waitFor();
+
+  // Verify Task Diagnosis Subagent Picker Modal flow
+  await page.locator('.page-placeholder [data-action="open-task-diagnosis"]').click();
+  await page.locator('[data-diagnosis-dialog]').waitFor();
+  await page.getByText('最近失败码：MODEL_HTTP_429').waitFor();
+  await page.locator('[data-region="diagnosis-rsi-suggestions"]').getByText('RSI 改进建议（初筛）').waitFor();
+  await page.locator('[data-region="diagnosis-rsi-short"]').getByText('手打 RSI 改进（≤50字）').waitFor();
+  await page.locator('[data-region="diagnosis-rsi-short"]').getByText('传输容错：强化HTTP 429退避冷却、备选路由提示与断点续跑，补模拟断流单测。').waitFor();
+  await page.locator('[data-region="diagnosis-rsi-suggestions"]').getByText('强化模型限流/断流退避与断点续跑韧性').waitFor();
+  // Verify "含错误" tab surfaces completed tasks with internal errors alongside failed tasks
+  await page.locator('[data-action="diagnosis-filter"][data-filter="errors"]').getByText('含错误 (2)').waitFor();
+  await page.locator('[data-action="diagnosis-filter"][data-filter="errors"]').click();
+  const errorListText = await page.locator('[data-region="diagnosis-task-list"]').innerText();
+  assert.match(errorListText, /请使用问题定位子Agent/);
+  assert.match(errorListText, /编译exe（过程中曾报错）/);
+  assert.match(errorListText, /含 3 处错误/);
+  assert.doesNotMatch(errorListText, /阅读项目文档/);
+
+  // Verify "按错误码" filter tab lists each error code with task count and filters tasks on click
+  await page.locator('[data-action="diagnosis-filter"][data-filter="error_code"]').getByText('按错误码 (3)').waitFor();
+  await page.locator('[data-action="diagnosis-filter"][data-filter="error_code"]').click();
+  await page.locator('[data-region="diagnosis-error-codes"]').waitFor({ state: 'visible' });
+  const pickerOverflow = await page.evaluate(() => {
+    const pane = document.querySelector('.diagnosis-picker-pane');
+    return { scrollWidth: pane.scrollWidth, clientWidth: pane.clientWidth };
+  });
+  assert.ok(pickerOverflow.scrollWidth <= pickerOverflow.clientWidth + 1, `diagnosis-picker-pane overflowed horizontally: ${JSON.stringify(pickerOverflow)}`);
+  const executorChip = page.locator('[data-action="diagnosis-error-code"][data-error-code="EXECUTOR_RESULT_FAILED"]');
+  const http429Chip = page.locator('[data-action="diagnosis-error-code"][data-error-code="MODEL_HTTP_429"]');
+  const subagentChip = page.locator('[data-action="diagnosis-error-code"][data-error-code="SUBAGENT_TIMEOUT"]');
+  assert.equal((await executorChip.locator('.diagnosis-error-code-count').innerText()).trim(), '2');
+  assert.equal((await http429Chip.locator('.diagnosis-error-code-count').innerText()).trim(), '1');
+  assert.equal((await subagentChip.locator('.diagnosis-error-code-count').innerText()).trim(), '1');
+
+  // Clicking EXECUTOR_RESULT_FAILED shows both tasks that encountered it
+  await executorChip.click();
+  assert.equal(await executorChip.getAttribute('aria-pressed'), 'true');
+  const execFilteredText = await page.locator('[data-region="diagnosis-task-list"]').innerText();
+  assert.match(execFilteredText, /请使用问题定位子Agent/);
+  assert.match(execFilteredText, /编译exe（过程中曾报错）/);
+  assert.doesNotMatch(execFilteredText, /阅读项目文档/);
+
+  // Clicking SUBAGENT_TIMEOUT narrows to only thread-ok-with-err
+  await subagentChip.click();
+  const subagentFilteredText = await page.locator('[data-region="diagnosis-task-list"]').innerText();
+  assert.match(subagentFilteredText, /编译exe（过程中曾报错）/);
+  assert.doesNotMatch(subagentFilteredText, /请使用问题定位子Agent/);
+
+  // Clicking MODEL_HTTP_429 narrows to only thread-fail-1
+  await http429Chip.click();
+  const http429FilteredText = await page.locator('[data-region="diagnosis-task-list"]').innerText();
+  assert.match(http429FilteredText, /请使用问题定位子Agent/);
+  assert.doesNotMatch(http429FilteredText, /编译exe（过程中曾报错）/);
+
+  // Clicking "全部错误码" clears the selected error code while keeping coded tasks visible
+  await page.locator('[data-action="diagnosis-clear-error-code"]').click();
+  const clearedCodeListText = await page.locator('[data-region="diagnosis-task-list"]').innerText();
+  assert.match(clearedCodeListText, /请使用问题定位子Agent/);
+  assert.match(clearedCodeListText, /编译exe（过程中曾报错）/);
+  assert.doesNotMatch(clearedCodeListText, /阅读项目文档/);
+
+  await page.locator('[data-action="diagnosis-select-thread"][data-thread-id="thread-fail-1"]').click();
+  const detailLayout = await page.evaluate(() => {
+    const pane = document.querySelector('.diagnosis-detail-pane');
+    const paneRect = pane.getBoundingClientRect();
+    const selectors = [
+      '.diagnosis-copy-offline',
+      '[data-region="diagnosis-rsi-suggestions"]',
+      '[data-region="diagnosis-rsi-short"]',
+      '[data-role="diagnosis-symptom"]',
+      '[data-action="diagnosis-attach-image"]',
+      '[data-action="diagnosis-depth"][data-depth="standard"]',
+      '[data-action="diagnosis-depth"][data-depth="deep"]',
+      '[data-role="diagnosis-model"]'
+    ];
+    const controls = selectors.map((selector) => {
+      const el = pane.querySelector(selector);
+      const rect = el?.getBoundingClientRect();
+      return {
+        selector,
+        found: Boolean(el),
+        left: rect?.left ?? -1,
+        right: rect?.right ?? -1,
+        width: rect?.width ?? 0
+      };
+    });
+    return {
+      scrollWidth: pane.scrollWidth,
+      clientWidth: pane.clientWidth,
+      paneLeft: paneRect.left,
+      paneRight: paneRect.right,
+      controls
+    };
+  });
+  assert.ok(detailLayout.scrollWidth <= detailLayout.clientWidth + 1, `diagnosis-detail-pane overflowed horizontally: scrollWidth=${detailLayout.scrollWidth}, clientWidth=${detailLayout.clientWidth}`);
+  for (const control of detailLayout.controls) {
+    assert.ok(control.found, `Missing diagnosis modal control: ${control.selector}`);
+    assert.ok(control.width > 0, `Control has zero width: ${control.selector}`);
+    assert.ok(
+      control.left >= detailLayout.paneLeft - 1 && control.right <= detailLayout.paneRight + 1,
+      `Control ${control.selector} clips outside diagnosis-detail-pane: [${control.left}, ${control.right}] vs [${detailLayout.paneLeft}, ${detailLayout.paneRight}]`
+    );
+  }
+  await page.locator('[data-action="diagnosis-depth"][data-depth="deep"]').click();
+  await page.locator('[data-role="diagnosis-model"] option[value="diag-reasoner-pro"]').waitFor({ state: 'attached' });
+  await page.locator('[data-role="diagnosis-model"]').selectOption('diag-reasoner-pro');
+  await page.locator('[data-role="diagnosis-symptom"]').fill('弹窗提示 429 限流');
+  await page.locator('[data-action="start-task-diagnosis"]').click();
+  await page.waitForFunction(() => Boolean(window.__LAST_DIAGNOSIS_TASK__));
+  const dispatched = await page.evaluate(() => window.__LAST_DIAGNOSIS_TASK__);
+  assert.equal(dispatched.model, 'diag-reasoner-pro');
+  assert.equal(dispatched.workspacePath, 'C:/fixture');
+  assert.match(dispatched.prompt, /diagnostics\.diagnose_task/);
+  assert.match(dispatched.prompt, /thread-fail-1/);
+  assert.match(dispatched.prompt, /depth: "deep"/);
+  assert.match(dispatched.prompt, /modelId: "diag-reasoner-pro"/);
+  assert.match(dispatched.prompt, /RSI 改进建议/);
+  assert.match(dispatched.prompt, /手打 RSI 改进/);
+  assert.match(dispatched.prompt, /弹窗提示 429 限流/);
+
+  // Verify launching diagnosis for a task in ANOTHER project switches to that project's working directory
+  await page.locator('.rail-footer [data-action="open-task-diagnosis"]').click();
+  await page.locator('[data-diagnosis-dialog]').waitFor();
+  await page.locator('[data-action="diagnosis-filter"][data-filter="all"]').click();
+  await page.locator('[data-action="diagnosis-select-thread"][data-thread-id="thread-other-proj"]').click();
+  await page.locator('[data-action="start-task-diagnosis"]').click();
+  await page.waitForFunction(() => (window.__DIAGNOSIS_TASKS__?.length ?? 0) >= 2);
+  const crossProjectCheck = await page.evaluate(() => ({
+    setWorkspaceCalls: window.__SET_WORKSPACE_CALLS__ ?? [],
+    lastTask: window.__LAST_DIAGNOSIS_TASK__
+  }));
+  assert.ok(crossProjectCheck.setWorkspaceCalls.includes('C:/other-project'), `Expected set_workspace('C:/other-project'), got ${JSON.stringify(crossProjectCheck.setWorkspaceCalls)}`);
+  assert.equal(crossProjectCheck.lastTask.workspacePath, 'C:/other-project');
+  assert.match(crossProjectCheck.lastTask.prompt, /thread-other-proj/);
+
+  // Verify launching diagnosis for an UNBOUND (projectless) task stays unbound instead of inheriting the previous project
+  await page.locator('.rail-footer [data-action="open-task-diagnosis"]').click();
+  await page.locator('[data-diagnosis-dialog]').waitFor();
+  await page.locator('[data-action="diagnosis-filter"][data-filter="all"]').click();
+  await page.locator('[data-action="diagnosis-select-thread"][data-thread-id="thread-unbound"]').click();
+  await page.locator('[data-action="start-task-diagnosis"]').click();
+  await page.waitForFunction(() => (window.__DIAGNOSIS_TASKS__?.length ?? 0) >= 3);
+  const unboundCheck = await page.evaluate(() => window.__LAST_DIAGNOSIS_TASK__);
+  assert.equal(unboundCheck.workspacePath, '');
+  assert.match(unboundCheck.prompt, /thread-unbound/);
+
   assert.deepEqual(errors, []);
-  console.log('PASS diagnostics recovery detail and export completion feedback');
+  console.log('PASS diagnostics recovery detail, export completion, and task-diagnosis picker modal');
 } finally {
   await browser.close();
   await new Promise(done => server.close(done));

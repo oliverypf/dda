@@ -32,6 +32,8 @@ export interface StoredTask {
   createdAtMs?: number;
   updatedAtMs?: number;
   composerModel?: string;
+  composerReasoningEffort?: string;
+  composerReasoningEfforts?: Record<string, string>;
   attentionState?: string; // 'approval' | 'running' | 'unseen' | 'seen'
   metrics?: SessionMetrics;
 }
@@ -109,11 +111,13 @@ export function stageStoredTurn(task: StoredTask, message: ChatMessage, title: s
 export interface StoredModelProfile {
   baseUrl: string;
   model: string;
+  visionModel?: string;
   hasSavedKey: boolean;
   provider?: string;
   protocol?: string;
   endpointOverride?: string;
   sessionHeader?: string;
+  reasoningEffort?: string;
 }
 
 export interface WorkbenchState {
@@ -128,12 +132,15 @@ export interface WorkbenchState {
   maxOutputTokens?: number;
   baseUrl: string;
   model: string;
+  visionModel?: string;
   hasSavedKey?: boolean;
   provider?: string;
   protocol?: string;
   endpointOverride?: string;
   sessionHeader?: string;
+  reasoningEffort?: string;
   modelContextLimits?: Record<string, number>;
+  modelReasoningEfforts?: Record<string, string>;
   providerCatalogs?: Record<string, string[]>;
   jevEnabled?: boolean;
   jevEndpoint?: string;
@@ -176,9 +183,25 @@ function validCount(count: number): boolean {
   return Number.isSafeInteger(count) && count >= 0;
 }
 
+function validStringRecord(record: Record<string, string>): boolean {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    return false;
+  }
+  const keys = Object.keys(record);
+  for (let i = 0; i < keys.length; i += 1) {
+    if (typeof record[keys[i]] !== 'string') {
+      return false;
+    }
+  }
+  return true;
+}
+
 function validMessage(msg: ChatMessage): boolean {
   return !!msg && typeof msg.id === 'string' && typeof msg.text === 'string' &&
     (msg.images === undefined || validAttachments(msg.images)) &&
+    (msg.durationMs === undefined || typeof msg.durationMs === 'number') &&
+    (msg.networkTarget === undefined || typeof msg.networkTarget === 'string') &&
+    (msg.modelLabel === undefined || typeof msg.modelLabel === 'string') &&
     (msg.role === MessageRole.User || msg.role === MessageRole.Assistant ||
     msg.role === MessageRole.System || msg.role === MessageRole.Tool);
 }
@@ -190,6 +213,8 @@ function validTask(task: StoredTask): boolean {
     (task.incomplete === undefined || typeof task.incomplete === 'boolean') &&
     (task.runId === undefined || typeof task.runId === 'string') &&
     (task.queued === undefined || stringList(task.queued)) &&
+    (task.composerReasoningEffort === undefined || typeof task.composerReasoningEffort === 'string') &&
+    (task.composerReasoningEfforts === undefined || validStringRecord(task.composerReasoningEfforts)) &&
     (task.usage === undefined || (!!task.usage && validCount(task.usage.inputTokens) &&
       validCount(task.usage.outputTokens) &&
       (task.usage.cachedTokens === undefined || validCount(task.usage.cachedTokens)))) &&
@@ -208,8 +233,13 @@ export function decodeWorkbenchState(source: string): WorkbenchState {
         (p.sourceUri === undefined || typeof p.sourceUri === 'string')))) ||
     (state.profiles !== undefined && (!Array.isArray(state.profiles) ||
       !state.profiles.every((p: StoredModelProfile) => !!p && typeof p.baseUrl === 'string' &&
-        typeof p.model === 'string' && typeof p.hasSavedKey === 'boolean'))) ||
+        typeof p.model === 'string' && typeof p.hasSavedKey === 'boolean' &&
+        (p.visionModel === undefined || typeof p.visionModel === 'string') &&
+        (p.reasoningEffort === undefined || typeof p.reasoningEffort === 'string')))) ||
     typeof state.baseUrl !== 'string' || typeof state.model !== 'string' ||
+    (state.visionModel !== undefined && typeof state.visionModel !== 'string') ||
+    (state.reasoningEffort !== undefined && typeof state.reasoningEffort !== 'string') ||
+    (state.modelReasoningEfforts !== undefined && !validStringRecord(state.modelReasoningEfforts)) ||
     (state.maxOutputTokens !== undefined && !validCount(state.maxOutputTokens)) ||
     (state.hasSavedKey !== undefined && typeof state.hasSavedKey !== 'boolean') ||
     (state.jevEnabled !== undefined && typeof state.jevEnabled !== 'boolean') ||
@@ -275,13 +305,16 @@ export class WorkbenchStore {
       profiles: state.profiles,
       baseUrl: state.baseUrl,
       model: state.model,
+      visionModel: state.visionModel,
       hasSavedKey: state.hasSavedKey,
       maxOutputTokens: state.maxOutputTokens,
       provider: state.provider,
       protocol: state.protocol,
       endpointOverride: state.endpointOverride,
       sessionHeader: state.sessionHeader,
+      reasoningEffort: state.reasoningEffort,
       modelContextLimits: state.modelContextLimits,
+      modelReasoningEfforts: state.modelReasoningEfforts,
       providerCatalogs: state.providerCatalogs,
       jevEnabled: state.jevEnabled,
       jevEndpoint: state.jevEndpoint,

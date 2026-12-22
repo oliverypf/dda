@@ -303,6 +303,34 @@ pub fn parse_windows_proxy_override(proxy_override: &str) -> String {
     ordered.join(",")
 }
 
+fn is_loopback_http_url(auto_config_url: &str) -> bool {
+    let trimmed = auto_config_url.trim();
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let Some((host, _)) = split_host_port(authority) else {
+        return false;
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+fn to_loopback_fallback_proxy_url(proxy_url: &str) -> Option<String> {
+    let (scheme, rest) = proxy_url.split_once("://")?;
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, port) = split_host_port(authority)?;
+    if matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    ) {
+        return None;
+    }
+    Some(format!("{scheme}://127.0.0.1:{port}"))
+}
+
 pub fn resolve_proxy_env_from_settings<F, P>(
     settings: &InternetSettings,
     fetch_pac: F,
@@ -349,6 +377,43 @@ where
                     live.https = Some(url);
                 }
                 break;
+            }
+        }
+        if live.http.is_none()
+            && live.https.is_none()
+            && live.all.is_none()
+            && !settings.proxy_server.trim().is_empty()
+        {
+            let mapped = parse_windows_proxy_server(&settings.proxy_server);
+            let try_mapped = |m: &MappedProxies, dst: &mut MappedProxies| {
+                if let Some(ref url) = m.http {
+                    if is_live(url) {
+                        dst.http = Some(url.clone());
+                    }
+                }
+                if let Some(ref url) = m.https {
+                    if is_live(url) {
+                        dst.https = Some(url.clone());
+                    }
+                }
+                if let Some(ref url) = m.all {
+                    if is_live(url) {
+                        dst.all = Some(url.clone());
+                    }
+                }
+            };
+            try_mapped(&mapped, &mut live);
+            if live.http.is_none()
+                && live.https.is_none()
+                && live.all.is_none()
+                && is_loopback_http_url(&settings.auto_config_url)
+            {
+                let loopback_mapped = MappedProxies {
+                    http: mapped.http.as_deref().and_then(to_loopback_fallback_proxy_url),
+                    https: mapped.https.as_deref().and_then(to_loopback_fallback_proxy_url),
+                    all: mapped.all.as_deref().and_then(to_loopback_fallback_proxy_url),
+                };
+                try_mapped(&loopback_mapped, &mut live);
             }
         }
     }
@@ -474,6 +539,48 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             auto_config_url: String::new(),
         };
         let env = resolve_proxy_env_from_settings(&dead, |_| None, |_, _| false);
+        assert!(env.is_empty());
+    }
+
+    #[test]
+    fn falls_back_to_proxy_server_and_loopback_when_pac_fetch_fails_but_respects_disabled_proxy() {
+        let pac_dead = InternetSettings {
+            proxy_enable: 0,
+            proxy_server: "172.16.100.2:10808".to_string(),
+            proxy_override: "localhost;127.*;<local>".to_string(),
+            auto_config_url: "http://127.0.0.1:10811/pac?t=1".to_string(),
+        };
+        let direct_fallback = resolve_proxy_env_from_settings(
+            &pac_dead,
+            |_| None,
+            |host, port| host == "172.16.100.2" && port == 10808,
+        );
+        assert!(direct_fallback.contains(&(
+            "HTTPS_PROXY".to_string(),
+            "http://172.16.100.2:10808".to_string()
+        )));
+
+        let loopback_fallback = resolve_proxy_env_from_settings(
+            &pac_dead,
+            |_| None,
+            |host, port| host == "127.0.0.1" && port == 10808,
+        );
+        assert!(loopback_fallback.contains(&(
+            "HTTPS_PROXY".to_string(),
+            "http://127.0.0.1:10808".to_string()
+        )));
+
+        let disabled = InternetSettings {
+            proxy_enable: 0,
+            proxy_server: "172.16.100.2:10808".to_string(),
+            proxy_override: String::new(),
+            auto_config_url: String::new(),
+        };
+        let env = resolve_proxy_env_from_settings(
+            &disabled,
+            |_| None,
+            |_, _| true,
+        );
         assert!(env.is_empty());
     }
 }

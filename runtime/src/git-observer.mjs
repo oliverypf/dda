@@ -194,7 +194,43 @@ const parseStatus = (root, raw) => {
   };
 };
 
-const readHead = async (root, timeoutMs) => {
+const resolveHeadFromGitDir = async (root, gitDirText) => {
+  if (typeof gitDirText !== 'string' || !gitDirText.trim()) return undefined;
+  try {
+    const gitDir = resolve(root, gitDirText.trim());
+    const headRaw = (await readFile(resolve(gitDir, 'HEAD'), 'utf8')).trim();
+    if (HEX_COMMIT.test(headRaw)) return headRaw;
+    if (!headRaw.startsWith('ref:')) return undefined;
+    const refName = headRaw.slice('ref:'.length).trim();
+    if (!refName || refName.includes('..') || refName.startsWith('/')) return undefined;
+    // Handle worktrees where commondir points to the shared .git directory.
+    const commondirRaw = await readFile(resolve(gitDir, 'commondir'), 'utf8').catch(() => '');
+    const commonDir = commondirRaw.trim() ? resolve(gitDir, commondirRaw.trim()) : gitDir;
+    for (const baseDir of commonDir === gitDir ? [gitDir] : [gitDir, commonDir]) {
+      const loose = await readFile(resolve(baseDir, refName), 'utf8').catch(() => '');
+      const looseSha = loose.trim();
+      if (HEX_COMMIT.test(looseSha)) return looseSha;
+    }
+    const packed = await readFile(resolve(commonDir, 'packed-refs'), 'utf8').catch(() => '');
+    if (packed) {
+      for (const line of packed.split(/\r?\n/u)) {
+        if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+        const spaceIdx = line.indexOf(' ');
+        if (spaceIdx <= 0) continue;
+        const sha = line.slice(0, spaceIdx).trim();
+        const ref = line.slice(spaceIdx + 1).trim();
+        if (ref === refName && HEX_COMMIT.test(sha)) return sha;
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+};
+
+const readHead = async (root, timeoutMs, gitDirText) => {
+  const direct = await resolveHeadFromGitDir(root, gitDirText);
+  if (direct) return direct;
   const result = await runReadOnlyGit(root, ['rev-parse', '--verify', 'HEAD'], { timeoutMs, maxBytes: 4096 });
   const head = result.ok ? safeText(result.stdout.toString('utf8'), 80) : '';
   return HEX_COMMIT.test(head) ? head : undefined;
@@ -309,36 +345,68 @@ export class GitObserver {
   #timeoutMs;
   #untrackedFiles;
   #now;
+  #cachedRepo;
 
   constructor({ workspaceRoot, timeoutMs = DEFAULT_TIMEOUT_MS, untrackedFiles = 'normal', now = () => Date.now() } = {}) {
     this.#workspaceRoot = workspaceRoot;
     this.#timeoutMs = safeTimeout(timeoutMs);
     this.#untrackedFiles = safeUntrackedFiles(untrackedFiles);
     this.#now = now;
+    this.#cachedRepo = undefined;
   }
 
-  async snapshot({ reason, now = this.#now() } = {}) {
+  async #resolveRepository() {
     const root = await safeRoot(this.#workspaceRoot);
     const repository = await runReadOnlyGit(root, ['rev-parse', '--show-toplevel', '--git-dir'], { timeoutMs: this.#timeoutMs, maxBytes: 8192 });
     if (!repository.ok) {
       if (repository.exitCode === 128) {
-        const unsigned = { status: 'NOT_A_REPOSITORY', workspaceRootDigest: digestText(root), observedAtMs: now };
-        return { schemaVersion: GIT_OBSERVER_SCHEMA_VERSION, available: false, ...unsigned, observationDigest: digestText(stableStringify(unsigned)) };
+        return { available: false, root };
       }
       throw new Error('GIT_REPOSITORY_UNAVAILABLE');
     }
     const revLines = repository.stdout.toString('utf8').split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
     const toplevelText = revLines[0] ?? '';
     const gitDirText = revLines[1];
-    const [repositoryRoot, head, metadata, statusResult, index, workingTree] = await Promise.all([
-      toplevelText ? realpath(toplevelText).catch(() => root) : Promise.resolve(root),
-      readHead(root, this.#timeoutMs).catch(() => undefined),
-      readGitMetadata(root, this.#timeoutMs, gitDirText),
-      runReadOnlyGit(root, ['status', '--porcelain=v2', '-z', `--untracked-files=${this.#untrackedFiles}`], { timeoutMs: this.#timeoutMs, maxBytes: MAX_STATUS_BYTES }),
-      runReadOnlyGit(root, ['diff', '--no-ext-diff', '--no-textconv', '--raw', '-z', '--no-color', '--cached'], { timeoutMs: this.#timeoutMs, maxBytes: MAX_DIFF_BYTES }),
-      runReadOnlyGit(root, ['diff', '--no-ext-diff', '--no-textconv', '--raw', '-z', '--no-color'], { timeoutMs: this.#timeoutMs, maxBytes: MAX_DIFF_BYTES })
-    ]);
-    if (!statusResult.ok) throw new Error('GIT_STATUS_FAILED');
+    const repositoryRoot = toplevelText ? await realpath(toplevelText).catch(() => root) : root;
+    return { available: true, root, repositoryRoot, gitDirText };
+  }
+
+  async snapshot({ reason, now = this.#now() } = {}) {
+    const usedCache = Boolean(this.#cachedRepo);
+    const repo = this.#cachedRepo ?? await this.#resolveRepository();
+    if (!repo.available) {
+      const unsigned = { status: 'NOT_A_REPOSITORY', workspaceRootDigest: digestText(repo.root), observedAtMs: now };
+      return { schemaVersion: GIT_OBSERVER_SCHEMA_VERSION, available: false, ...unsigned, observationDigest: digestText(stableStringify(unsigned)) };
+    }
+    const { root, repositoryRoot, gitDirText } = repo;
+    let head;
+    let metadata;
+    let statusResult;
+    let index;
+    let workingTree;
+    try {
+      [head, metadata, statusResult, index, workingTree] = await Promise.all([
+        readHead(root, this.#timeoutMs, gitDirText).catch(() => undefined),
+        readGitMetadata(root, this.#timeoutMs, gitDirText),
+        runReadOnlyGit(root, ['status', '--porcelain=v2', '-z', `--untracked-files=${this.#untrackedFiles}`], { timeoutMs: this.#timeoutMs, maxBytes: MAX_STATUS_BYTES }),
+        runReadOnlyGit(root, ['diff', '--no-ext-diff', '--no-textconv', '--raw', '-z', '--no-color', '--cached'], { timeoutMs: this.#timeoutMs, maxBytes: MAX_DIFF_BYTES }),
+        runReadOnlyGit(root, ['diff', '--no-ext-diff', '--no-textconv', '--raw', '-z', '--no-color'], { timeoutMs: this.#timeoutMs, maxBytes: MAX_DIFF_BYTES })
+      ]);
+    } catch (error) {
+      if (usedCache) {
+        this.#cachedRepo = undefined;
+        return this.snapshot({ reason, now });
+      }
+      throw error;
+    }
+    if (!statusResult.ok) {
+      if (usedCache && statusResult.exitCode === 128) {
+        this.#cachedRepo = undefined;
+        return this.snapshot({ reason, now });
+      }
+      throw new Error('GIT_STATUS_FAILED');
+    }
+    this.#cachedRepo = repo;
     const status = parseStatus(root, statusResult.stdout);
     const untracked = statusResult;
     if (!index.ok || !workingTree.ok || !untracked.ok) throw new Error('GIT_DIFF_OBSERVATION_FAILED');

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildTestProcessReceipt, fixedBuildTestReport, prepareBuildTestVerification, recordBuildTestReceipt, requestedBuildTestItems } from '../src/decision/build-test-verification.mjs';
+import { buildTestProcessReceipt, fixedBuildTestReport, formatBuildTestReport, prepareBuildTestVerification, prioritizeBuildArtifacts, recordBuildTestReceipt, requestedBuildTestItems } from '../src/decision/build-test-verification.mjs';
 import { createDecisionEngine } from '../src/decision/engine.mjs';
 
 const digest = `sha256:${'a'.repeat(64)}`;
@@ -589,4 +589,77 @@ test('recognizes node-invoked and wrapped tauri/vite builds and Tauri 2 NSIS bun
     const actual = processReceipt('shell.execute', { command, args }, '');
     assert.equal(actual?.kind, expected, `${command} ${args.join(' ')}`);
   }
+});
+
+test('prioritizeBuildArtifacts and fixedBuildTestReport prefer newly generated installers over older reused ones', async () => {
+  const oldPath = 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/dda_0.1.0_arm64-setup.exe';
+  const newPath = 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/dda_0.1.2_x64-setup.exe';
+  const oldDigest = 'sha256:' + 'a'.repeat(64);
+  const newDigest = 'sha256:' + 'b'.repeat(64);
+  const stdout = [
+    `DDA_BUILD_ARTIFACT ${JSON.stringify({ version: 1, path: oldPath, disposition: 'REUSED', sha256: oldDigest, installer: true })}`,
+    `DDA_BUILD_ARTIFACT ${JSON.stringify({ version: 1, path: newPath, disposition: 'GENERATED', sha256: newDigest, installer: true })}`
+  ].join('\n');
+
+  const invocation = processReceipt('shell.execute', {
+    command: 'npm', args: ['run', 'build:windows:installer'], cwd: 'desktop'
+  }, stdout, { cwd: 'desktop' });
+  const receipt = await recordBuildTestReceipt(invocation, 'build-nsis-prio', async path => {
+    if (path === oldPath) {
+      return { path, absolutePath: `/work/${path}`, sizeBytes: 6776870, modifiedAtMs: 50, sha256: oldDigest };
+    }
+    if (path === newPath) {
+      return { path, absolutePath: `/work/${path}`, sizeBytes: 8368391, modifiedAtMs: 180, sha256: newDigest };
+    }
+    return undefined;
+  });
+
+  assert.deepEqual(
+    prioritizeBuildArtifacts(receipt.artifacts).map(file => [file.path, file.disposition]),
+    [[newPath, 'GENERATED'], [oldPath, 'REUSED']]
+  );
+
+  const report = fixedBuildTestReport([receipt], requestedBuildTestItems('生成windows安装包'));
+  assert.deepEqual(report.items[2].results.map(file => [file.path, file.disposition]), [[newPath, 'GENERATED']]);
+  assert.match(report.items[2].detail, /dda_0\.1\.2_x64-setup\.exe，本次生成/u);
+  assert.doesNotMatch(report.items[2].detail, /dda_0\.1\.0_arm64-setup\.exe/u);
+});
+
+test('fast-path incremental build summary with seconds duration and staged runtime verifies cleanly', async () => {
+  const exePath = 'desktop/src-tauri/target/x86_64-pc-windows-msvc/release/dda-desktop.exe';
+  const stagedPath = 'C:\\Users\\User\\AppData\\Local\\dda\\desktop-builds\\build-x86_64-pc-windows-msvc-abc\\dda-desktop.exe';
+  const stdout = [
+    `DDA_BUILD_ARTIFACT ${JSON.stringify({ version: 1, path: exePath, disposition: 'REUSED', sha256: digest })}`,
+    `staged runnable desktop: ${stagedPath}`
+  ].join('\n');
+  const invocation = processReceipt('shell.execute', {
+    command: 'npm', args: ['run', 'build:windows:full-local'], cwd: 'desktop'
+  }, stdout, { cwd: 'desktop', durationMs: 2210 });
+  const receipt = await recordBuildTestReceipt(invocation, 'build-fast-1', async path => {
+    if (path === exePath) {
+      return { path, absolutePath: `/work/${path}`, sizeBytes: 12000000, modifiedAtMs: 50, sha256: digest };
+    }
+    if (path === stagedPath) {
+      return { path: stagedPath, absolutePath: stagedPath, sizeBytes: 12000000, modifiedAtMs: 180, staged: true, runtimeSynced: true };
+    }
+    return undefined;
+  });
+  const summary = [
+    '- 命令：`npm run build:windows:full-local`（工作目录：`desktop`）',
+    '- 退出码：0（耗时 2.2s，增量复用已编译 exe 仅同步 runtime）',
+    `- 可执行文件：\`${exePath}\``,
+    `- 可直接运行目录产物：\`${stagedPath}\``,
+    `- SHA-256：\`${'a'.repeat(64)}\``
+  ].join('\n');
+  const review = prepareBuildTestVerification(summary, [receipt]);
+  assert.equal(review.claims.length, 0, JSON.stringify(review));
+  assert.ok(review.checks.length >= 1 && review.checks.every(check => check.status === 'PASS'), JSON.stringify(review.checks));
+
+  const fixed = fixedBuildTestReport([receipt], requestedBuildTestItems('编译exe'));
+  const formatted = formatBuildTestReport(fixed, { omitDuplicateBuildCommand: true });
+  assert.doesNotMatch(formatted, /测试结果|本次未要求/u);
+  assert.doesNotMatch(formatted, /构建命令/u);
+  assert.match(formatted, /产物归属/u);
+  assert.match(formatted, /本次复用/u);
+  assert.match(formatted, /本次同步可运行目录（含 runtime）/u);
 });

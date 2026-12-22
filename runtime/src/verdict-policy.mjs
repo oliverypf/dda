@@ -42,6 +42,14 @@ const isJevBehaviorJudgeCheck = (check) => {
 
 const cleanMessage = (check) => String(check?.message ?? '').replace(/[\r\n]+/gu, ' ').slice(0, 300);
 
+const MISSING_EVIDENCE_CLAIM_CODES = Object.freeze(new Set([
+  'BUILD_TEST_CLAIM_EVIDENCE_MISSING',
+  'PROCESS_EXIT_RECORD_MISSING',
+  'TEST_RESULT_RECORD_MISSING',
+  'BUILD_ARTIFACT_RECORD_MISSING',
+  'BUILD_TEST_CLAIM_LIMIT'
+]));
+
 export const formatAdvisoryNotes = (checks) => {
   const lines = [];
   const seen = new Set();
@@ -53,9 +61,18 @@ export const formatAdvisoryNotes = (checks) => {
     const message = cleanMessage(check);
     if (seen.has(message)) continue;
     seen.add(message);
-    lines.push(advisory
-      ? `- 报告中的表述未能与执行记录对上，以运行时核验为准：${message}`
-      : `- 语义校验未能确认本步骤（${message}）`);
+    if (advisory) {
+      const code = String(check?.code ?? '');
+      if (code === 'BUILD_TEST_VERIFIER_UNAVAILABLE') {
+        lines.push(`- 以下表述未经过独立语义复核，请以运行时核验为准：${message}`);
+      } else if (MISSING_EVIDENCE_CLAIM_CODES.has(code)) {
+        lines.push(`- 现有执行记录不足以完整核对以下表述，请以运行时核验为准：${message}`);
+      } else {
+        lines.push(`- 报告中的表述未能与执行记录对上，以运行时核验为准：${message}`);
+      }
+    } else {
+      lines.push(`- 语义校验未能确认本步骤（${message}）`);
+    }
   }
   return lines.length ? `**未经核对的内容**\n${lines.join('\n')}` : '';
 };

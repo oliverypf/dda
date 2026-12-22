@@ -34,8 +34,22 @@ test('text patch reports structured line numbers and CRLF hints on PATCH_MATCH_C
     }
   );
   const crlf = 'line1\r\nline2\r\n';
+  // Unambiguous LF patch against a uniform CRLF file aligns deterministically and preserves CRLF.
+  assert.equal(applyTextPatch(crlf, [{ oldText: 'line1\nline2', newText: 'line1\nline3' }]), 'line1\r\nline3\r\n');
+  // Strict mode (normalizeLineEndings: false) or mixed-EOL files still report structured CRLF vs LF mismatch.
   assert.throws(
-    () => applyTextPatch(crlf, [{ oldText: 'line1\nline2', newText: 'line1\nline3' }]),
+    () => applyTextPatch(crlf, [{ oldText: 'line1\nline2', newText: 'line1\nline3' }], undefined, { normalizeLineEndings: false }),
+    (err) => {
+      assert.equal(err.code, 'PATCH_MATCH_COUNT');
+      assert.match(err.message, /CRLF vs LF/u);
+      assert.equal(err.details.matchCount, 0);
+      assert.equal(err.details.lineEndingMismatch, true);
+      return true;
+    }
+  );
+  const mixedEol = 'line1\r\nline2\nline3\r\n';
+  assert.throws(
+    () => applyTextPatch(mixedEol, [{ oldText: 'line1\nline2', newText: 'line1\nlineX' }]),
     (err) => {
       assert.equal(err.code, 'PATCH_MATCH_COUNT');
       assert.match(err.message, /CRLF vs LF/u);

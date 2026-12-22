@@ -53,7 +53,7 @@ const HELP = `dda <command> [subcommand] [options]
 
 命令：
   health                         检查 runtime、配置和数据目录
-  task --workspace PATH --prompt TEXT | --prompt-file PATH
+  task --workspace PATH --prompt TEXT | --prompt-file PATH [--model ID] [--vision-model ID] [--reasoning-effort auto|off|low|medium|high|max]
   thread list|get|create|fork
   thread-events --thread-id ID [--limit N] [--before CURSOR]
   cancel [request --run-id ID [--reason TEXT] | list]
@@ -398,7 +398,11 @@ export async function main(argv, io = {}) {
   }
   if (parsed.command === 'task') runtimeArgs.push('--execution-mode', executionMode, '--events', 'stdout');
   if (parsed.options.model) runtimeArgs.push('--model', parsed.options.model);
+  if (parsed.options.visionModel) runtimeArgs.push('--vision-model', parsed.options.visionModel);
+  if (parsed.options.reasoningEffort) runtimeArgs.push('--reasoning-effort', parsed.options.reasoningEffort);
   if (parsed.options.resume) runtimeArgs.push('--resume');
+  if (parsed.options.forceResume) runtimeArgs.push('--force-resume');
+  if (parsed.options.strictRecovery) runtimeArgs.push('--strict-recovery');
   if (parsed.options.verificationOnly) runtimeArgs.push('--verification-only');
   if (parsed.options.threadId) runtimeArgs.push('--thread-id', parsed.options.threadId);
   if (parsed.options.runId) runtimeArgs.push('--run-id', parsed.options.runId);

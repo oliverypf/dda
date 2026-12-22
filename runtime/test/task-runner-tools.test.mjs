@@ -2,7 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
 import { cordisPlugin } from '../src/plugins/cordis-plugin.mjs';
-import { taskRunnerPlugin, buildExposedToolNameResolver, normalizeModelToolArguments, repairMalformedToolJson } from '../src/plugins/task-runner.mjs';
+import {
+  taskRunnerPlugin,
+  buildExposedToolNameResolver,
+  buildSchemaExample,
+  formatToolInputSchemaHint,
+  normalizeModelToolArguments,
+  repairMalformedToolJson
+} from '../src/plugins/task-runner.mjs';
 import { encodeDeepSeekMessages } from '../src/plugins/model-deepseek.mjs';
 import { ToolRegistry, createReadonlyToolRegistry, toolRegistryPlugin } from '../src/tool-registry.mjs';
 import { createRuleVerifier } from '../src/rule-verifier.mjs';
@@ -680,6 +687,48 @@ test('repeated workspace requests without new evidence conclude the turn instead
     assert.equal(events.filter((event) => event.kind === 'harness.focus_vacuum_escape').length, 3);
     assert.equal(events.filter((event) => event.kind === 'tool.result').length, 17);
   } finally {
+    await root.fiber.dispose();
+  }
+});
+
+test('allows unlimited tool rounds by default without throwing TOOL_LOOP_LIMIT', async () => {
+  const priorEnv = process.env.DDA_MAX_TOOL_ROUNDS;
+  delete process.env.DDA_MAX_TOOL_ROUNDS;
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'fixture.step',
+    description: 'Step fixture.',
+    inputSchema: { type: 'object', properties: { n: { type: 'integer' } }, required: ['n'], additionalProperties: false },
+    handler: ({ n }) => ({ ok: true, n })
+  });
+  let turn = 0;
+  const providerPlugin = cordisPlugin((ctx) => {
+    ctx.provide('modelProvider', {
+      provider: 'fixture', protocol: 'fixture', model: 'fixture-unbounded',
+      async *stream() {
+        turn += 1;
+        if (turn <= 70) {
+          yield { type: 'tool-call', id: `step_${turn}`, name: 'fixture.step', arguments: JSON.stringify({ n: turn }) };
+          yield { type: 'finish', reason: { kind: 'tool-calls' } };
+          return;
+        }
+        yield { type: 'text-delta', text: 'completed after 70 tool rounds' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    });
+  }, 'fixture-unbounded-loop');
+  const root = new Context();
+  await root.plugin(toolRegistryPlugin(registry));
+  await root.plugin(providerPlugin);
+  await root.plugin(taskRunnerPlugin);
+  try {
+    const result = await root.taskRunner.run({ prompt: 'run many steps', workspace });
+    assert.equal(result.toolRounds, 70);
+    assert.equal(result.loopLimitConverged, undefined);
+    assert.match(result.text, /completed after 70 tool rounds/u);
+  } finally {
+    if (priorEnv !== undefined) process.env.DDA_MAX_TOOL_ROUNDS = priorEnv;
+    else delete process.env.DDA_MAX_TOOL_ROUNDS;
     await root.fiber.dispose();
   }
 });
@@ -1618,7 +1667,7 @@ test('encodeDeepSeekMessages encodes dotted tool-call names in multi-turn histor
     { role: 'user', content: [{ type: 'tool-result', toolCallId: 'call_1', content: [{ type: 'text', text: 'ok' }] }] }
   ];
   const encoded = encodeDeepSeekMessages(input);
-  assert.equal(encoded[1].content[1].name, 'hmc_workspace_x2e_read');
+  assert.equal(encoded[1].content[1].name, 'workspace__read');
   assert.equal(input[1].content[1].name, 'workspace.read');
   assert.strictEqual(encoded[0], input[0]);
   assert.strictEqual(encoded[2], input[2]);
@@ -2236,4 +2285,221 @@ test('task-runner losslessly repairs malformed presentation.build JSON and retur
   assert.match(seenToolErrors[0].message, /receivedChars=/);
   assert.match(seenToolErrors[0].message, /presentation\.patch/);
   assert.match(seenToolErrors[0].message, /insert_slide/);
+});
+
+test('task-runner attaches concrete schema examples on array/nested TOOL_INVALID_INPUT errors (e.g. presentation.patch ops must be array)', async (t) => {
+  const patchSchema = {
+    type: 'object',
+    required: ['path', 'ops'],
+    additionalProperties: false,
+    properties: {
+      path: { type: 'string', minLength: 6 },
+      ops: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 32,
+        items: {
+          type: 'object',
+          required: ['op'],
+          additionalProperties: false,
+          properties: {
+            op: { type: 'string', enum: ['update_slide', 'replace_slide', 'insert_slide', 'patch_diagram'] },
+            slideIndex: { type: 'integer', minimum: 1, maximum: 41 },
+            slide: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                title: { type: 'string' },
+                subtitle: { type: 'string' }
+              }
+            },
+            diagramPatch: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                reverseEdges: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      index: { type: 'integer', minimum: 0 },
+                      from: { type: 'string' },
+                      to: { type: 'string' }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+  const buildSchema = {
+    type: 'object',
+    required: ['path', 'deck'],
+    additionalProperties: false,
+    properties: {
+      path: { type: 'string' },
+      deck: {
+        type: 'object',
+        required: ['title', 'slides'],
+        additionalProperties: false,
+        properties: {
+          title: { type: 'string' },
+          slides: {
+            type: 'array',
+            minItems: 1,
+            items: {
+              type: 'object',
+              required: ['title'],
+              additionalProperties: false,
+              properties: {
+                layout: { type: 'string', enum: ['cover', 'chart', 'bullets'] },
+                title: { type: 'string' },
+                chart: {
+                  type: 'object',
+                  required: ['categories', 'series'],
+                  additionalProperties: false,
+                  properties: {
+                    type: { type: 'string', enum: ['bar', 'line'] },
+                    categories: { type: 'array', items: { type: 'string' } },
+                    series: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        required: ['name', 'values'],
+                        additionalProperties: false,
+                        properties: {
+                          name: { type: 'string' },
+                          values: { type: 'array', items: { type: 'number' } }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+
+  // Direct helper checks for array, nested object, missing required array, and bounded size
+  const opsHint = formatToolInputSchemaHint(
+    'presentation.patch',
+    patchSchema,
+    'input.ops must be array',
+    'input.ops',
+    { path: 'demo.pptx', ops: { op: 'patch_diagram', slideIndex: 2 } }
+  );
+  assert.match(opsHint, /At input\.ops: array \(min 1, max 32\) of objects \(required=\[op\], allowed=\[op, slideIndex, slide, diagramPatch\]\)\./);
+  assert.match(opsHint, /Example for input\.ops: \[\{"op":"patch_diagram","slideIndex":1,"diagramPatch":/);
+
+  const missingOpsHint = formatToolInputSchemaHint(
+    'presentation.patch',
+    patchSchema,
+    'input.ops is required',
+    'input.ops',
+    { path: 'demo.pptx' }
+  );
+  assert.match(missingOpsHint, /At input\.ops: array/);
+  assert.match(missingOpsHint, /Example for input\.ops: \[\{"op":"update_slide","slideIndex":1/);
+
+  const unionExample = buildSchemaExample({
+    anyOf: [
+      { type: 'string' },
+      { type: 'object', required: ['lead', 'text'], properties: { lead: { type: 'string' }, text: { type: 'string' } } }
+    ]
+  });
+  assert.match(unionExample, /"<string>" or \{"lead":"<string>","text":"<string>"\}/);
+
+  // End-to-end task-runner verification for presentation.patch + presentation.build
+  const registry = createReadonlyToolRegistry({
+    async list(path) { return { path, entries: [] }; },
+    async read() { return { path: 'x', content: '', truncated: false, digest: 'sha256:0' }; },
+    async grep() { return { path: '', query: '', matches: [] }; }
+  }, { allowSideEffects: true });
+  registry.register({
+    name: 'presentation.patch',
+    description: 'Fixture presentation patch',
+    inputSchema: patchSchema,
+    handler: async () => ({ ok: true })
+  });
+  registry.register({
+    name: 'presentation.build',
+    description: 'Fixture presentation build',
+    inputSchema: buildSchema,
+    handler: async () => ({ ok: true })
+  });
+
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+  let turn = 0;
+  const seenToolResults = [];
+  await root.plugin(cordisPlugin((ctx) => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages }) {
+      turn += 1;
+      const toolResultMsgs = messages.filter((msg) => msg?.source?.kind === 'tool');
+      if (toolResultMsgs.length > seenToolResults.length) {
+        for (const msg of toolResultMsgs.slice(seenToolResults.length)) {
+          seenToolResults.push(JSON.parse(msg.content[0].content[0].text));
+        }
+      }
+      if (turn === 1) {
+        // Common mistake: passing ops as an object instead of an array
+        yield {
+          type: 'tool-call',
+          id: 'bad-patch-ops',
+          name: 'presentation.patch',
+          arguments: JSON.stringify({
+            path: 'out/demo.pptx',
+            ops: { op: 'update_slide', slideIndex: 1, slide: { title: 'Updated' } }
+          })
+        };
+        // Common mistake: passing invalid chart field inside nested slide
+        yield {
+          type: 'tool-call',
+          id: 'bad-build-chart',
+          name: 'presentation.build',
+          arguments: JSON.stringify({
+            path: 'out/demo.pptx',
+            deck: {
+              title: 'Demo',
+              slides: [{ layout: 'chart', title: 'Metrics', chart: { data: [1, 2, 3] } }]
+            }
+          })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', text: 'Corrected using schema examples.' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'schema-example-hint-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const result = await root.taskRunner.run({
+    prompt: 'Patch and build demo presentation.',
+    workspace,
+    maxToolRounds: 4
+  });
+  assert.equal(result.text, 'Corrected using schema examples.');
+  assert.equal(seenToolResults.length, 2);
+
+  assert.equal(seenToolResults[0].errorCode, 'TOOL_INVALID_INPUT');
+  assert.equal(seenToolResults[0].nextAction, 'FIX_ARGS');
+  assert.match(seenToolResults[0].message, /input\.ops must be array/);
+  assert.match(seenToolResults[0].message, /At input\.ops: array \(min 1, max 32\) of objects/);
+  assert.match(seenToolResults[0].message, /Example for input\.ops: \[\{"op":"update_slide","slideIndex":1,"slide":\{"title":"<string>"/);
+
+  assert.equal(seenToolResults[1].errorCode, 'TOOL_INVALID_INPUT');
+  assert.equal(seenToolResults[1].nextAction, 'FIX_ARGS');
+  assert.match(seenToolResults[1].message, /input\.deck\.slides\[0\]\.chart\.categories is required/);
+  assert.match(seenToolResults[1].message, /Example for input\.deck\.slides\[0\]\.chart\.categories: \["<string>"\]\./);
 });

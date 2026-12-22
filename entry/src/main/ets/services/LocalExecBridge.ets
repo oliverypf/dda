@@ -292,6 +292,9 @@ export async function discoverExecBridge(
   };
 }
 
+const BRIDGE_MIN_TIMEOUT_MS: number = 1000;
+const BRIDGE_MAX_TIMEOUT_MS: number = 600000;
+
 export async function runBridgeCommand(
   bridgeUrl: string,
   token: string,
@@ -305,11 +308,15 @@ export async function runBridgeCommand(
   if (!cleanUrl) {
     return { exitCode: 2, stdout: '', stderr: '未配置本机命令桥地址', truncated: false };
   }
+  const boundedTimeoutMs = Math.max(
+    BRIDGE_MIN_TIMEOUT_MS,
+    Math.min(BRIDGE_MAX_TIMEOUT_MS, Math.trunc(timeoutMs || 120000))
+  );
   const reqBody: BridgeExecRequest = {
     command: command,
     args: args,
     cwd: cwd,
-    timeoutMs: timeoutMs
+    timeoutMs: boundedTimeoutMs
   };
   try {
     const res = await callBridgeHttp(
@@ -317,7 +324,7 @@ export async function runBridgeCommand(
       http.RequestMethod.POST,
       token,
       JSON.stringify(reqBody),
-      Math.max(BRIDGE_EXEC_TIMEOUT_MS, timeoutMs + 15000),
+      Math.max(BRIDGE_EXEC_TIMEOUT_MS, boundedTimeoutMs + 15000),
       onAbort
     );
     if (res.status === 401) {

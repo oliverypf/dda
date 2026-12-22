@@ -2,17 +2,28 @@ import { randomUUID } from 'node:crypto';
 import { cacheDigest, prefixShape, comparePrefixShapes } from './prompt-cache.mjs';
 
 const textSize = (value, depth = 0) => {
-  if (depth > 8) return 0;
+  if (depth > 32) return 0;
   if (typeof value === 'string') return value.length;
   if (typeof value === 'number' || typeof value === 'boolean') return String(value).length;
   if (Array.isArray(value)) return value.reduce((total, item) => total + textSize(item, depth + 1), 0);
   if (value && typeof value === 'object') return Object.values(value).reduce((total, item) => total + textSize(item, depth + 1), 0);
   return 0;
 };
+const serializedJsonSize = (value) => {
+  if (value === undefined || value === null) return 0;
+  if (typeof value === 'string') return value.length;
+  try {
+    return JSON.stringify(value).length;
+  } catch {
+    return textSize(value);
+  }
+};
 // Lengths only. The sample must not keep prompt text.
+// Use serialized JSON size for tool schemas so nested JSON Schema keys/braces
+// reflect actual wire payload weight instead of truncating at shallow depth.
 export const promptCharBuckets = (request) => ({
   systemChars: textSize(request?.system),
-  toolsChars: textSize(request?.tools),
+  toolsChars: Array.isArray(request?.tools) && request.tools.length > 0 ? serializedJsonSize(request.tools) : 0,
   messageChars: textSize(request?.messages)
 });
 const FIRST_TOKEN_CHUNK = new Set(['text-delta', 'reasoning-delta', 'tool-call', 'tool-call-delta']);
@@ -78,39 +89,52 @@ export const addUsageSample = (summary, sample) => {
   return summary;
 };
 
+export const MODEL_USAGE_WRAPPED = Symbol.for('dda.modelUsage.wrapped');
+
 // Wrap every role/provider invocation, including tool rounds and failures.
 // State is per task/provider; only digests and numeric usage are persisted.
 export const withModelUsage = (provider, { scope, onUsage, onRecordingError = () => {} } = {}) => {
   const shapes = new Map();
-  return {
+  const wrapped = {
     ...provider,
     async *stream(request) {
-      const role = request.cacheRole ?? request.messages?.[0]?.source?.role ?? 'executor';
+      const {
+        onModelUsageSample,
+        subagentId,
+        cacheScope: requestedCacheScope,
+        ...forwardRequest
+      } = request ?? {};
+      const role = forwardRequest.cacheRole ?? forwardRequest.messages?.[0]?.source?.role ?? 'executor';
       const roleKey = ['planner', 'executor', 'verifier', 'semanticVerifier', 'council', 'candidate', 'candidate-judge'].includes(role) ? role : 'other';
-      const shape = prefixShape(request);
-      const reasons = comparePrefixShapes(shapes.get(roleKey), shape);
-      shapes.set(roleKey, shape);
+      const effectiveCacheScope = typeof requestedCacheScope === 'string' && requestedCacheScope
+        ? requestedCacheScope
+        : cacheDigest(scope ?? '');
+      const shapeKey = `${effectiveCacheScope}::${roleKey}`;
+      const shape = prefixShape(forwardRequest);
+      const reasons = comparePrefixShapes(shapes.get(shapeKey), shape);
+      shapes.set(shapeKey, shape);
       let usage, status = 'UNKNOWN';
       let firstTokenAt;
       const start = Date.now();
-      const buckets = promptCharBuckets(request);
+      const buckets = promptCharBuckets(forwardRequest);
       try {
-        for await (const chunk of provider.stream({ ...request, cacheScope: cacheDigest(scope ?? ''), cacheRole: roleKey })) {
+        for await (const chunk of provider.stream({ ...forwardRequest, cacheScope: effectiveCacheScope, cacheRole: roleKey })) {
           if (firstTokenAt === undefined && FIRST_TOKEN_CHUNK.has(chunk?.type)) firstTokenAt = Date.now();
           if (chunk?.type === 'usage') usage = chunk.usage;
           if (chunk?.type === 'finish') status = ['error', 'aborted'].includes(chunk.reason?.kind) ? 'FAILED' : 'SUCCEEDED';
           yield chunk;
         }
       } catch (error) {
-        status = request.signal?.aborted ? 'CANCELLED' : 'FAILED';
+        status = forwardRequest.signal?.aborted ? 'CANCELLED' : 'FAILED';
         throw error;
       } finally {
-        if (request.signal?.aborted) status = 'CANCELLED';
+        if (forwardRequest.signal?.aborted) status = 'CANCELLED';
         const sample = {
           schemaVersion: '1.0', invocationId: randomUUID(), role: roleKey,
           provider: String(provider.provider ?? 'unknown').slice(0, 80),
           model: String(provider.model ?? 'unknown').slice(0, 240),
           protocol: String(provider.protocol ?? 'unknown').slice(0, 40),
+          ...(typeof subagentId === 'string' && subagentId ? { subagentId } : {}),
           ...normalizeTokenUsage(usage), status,
           latencyMs: Math.max(0, Date.now() - start),
           ttftMs: firstTokenAt === undefined ? null : Math.max(0, firstTokenAt - start),
@@ -120,9 +144,14 @@ export const withModelUsage = (provider, { scope, onUsage, onRecordingError = ()
         // Usage is observational: never retry a model/tool or change its result
         // when telemetry persistence fails. A recording gap is explicitly reported.
         try { await onUsage?.(sample); } catch { onRecordingError('MODEL_USAGE_RECORD_FAILED'); }
+        if (typeof onModelUsageSample === 'function') {
+          try { await onModelUsageSample(sample); } catch { /* local subagent accounting must not fail stream */ }
+        }
       }
     }
   };
+  Object.defineProperty(wrapped, MODEL_USAGE_WRAPPED, { value: true, enumerable: false });
+  return wrapped;
 };
 
 export const readModelUsage = async (eventStore, { runId } = {}) => {

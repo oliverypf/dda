@@ -16,6 +16,7 @@ import {
 import { resolveWindowsProcessCommand } from './platform/windows-command.mjs';
 import { PROXY_ENV_KEYS, isSafeProxyValue, resolveWindowsSystemProxyEnv } from './platform/windows-proxy.mjs';
 import { spawnErrorReason } from './platform/process-error.mjs';
+import { createOutputLineForwarder } from './platform/build-stage-progress.mjs';
 import { DEFAULT_PROCESS_TIMEOUT_MS, MAX_PROCESS_TIMEOUT_MS } from './process-limits.mjs';
 
 const MAX_TIMEOUT_MS = MAX_PROCESS_TIMEOUT_MS;
@@ -141,7 +142,7 @@ const terminateProcessTree = async (rootPid) => {
   }
 };
 
-const collectProcessOutput = ({ command, args, cwd, env, timeoutMs, input, signal, maxOutputBytes, maxOutputChars }) => new Promise((resolve, reject) => {
+const collectProcessOutput = ({ command, args, cwd, env, timeoutMs, input, signal, maxOutputBytes, maxOutputChars, onOutputLine }) => new Promise((resolve, reject) => {
   if (input !== undefined && (typeof input !== 'string' || Buffer.byteLength(input, 'utf8') > MAX_INPUT_BYTES)) {
     reject(new SafetyError(SAFETY_ERROR_CODES.COMMAND_INVALID, 'input'));
     return;
@@ -184,9 +185,13 @@ const collectProcessOutput = ({ command, args, cwd, env, timeoutMs, input, signa
     cleanupPromise ??= terminateProcessTree(child.pid);
     return cleanupPromise;
   };
+  const stdoutForwarder = createOutputLineForwarder(onOutputLine ? (line) => onOutputLine({ stream: 'stdout', line }) : undefined);
+  const stderrForwarder = createOutputLineForwarder(onOutputLine ? (line) => onOutputLine({ stream: 'stderr', line }) : undefined);
   const settle = async (exitCode, terminationSignal) => {
     if (settled) return;
     settled = true;
+    stdoutForwarder.flush();
+    stderrForwarder.flush();
     clearTimeout(timer);
     if (exitCloseTimer) clearTimeout(exitCloseTimer);
     if (cleanupPromise) await cleanupPromise.catch(() => {});
@@ -219,8 +224,14 @@ const collectProcessOutput = ({ command, args, cwd, env, timeoutMs, input, signa
   };
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) onAbort();
-  child.stdout.on('data', (chunk) => { stdoutStream.append(chunk); });
-  child.stderr.on('data', (chunk) => { stderrStream.append(chunk); });
+  child.stdout.on('data', (chunk) => {
+    stdoutStream.append(chunk);
+    stdoutForwarder.push(chunk);
+  });
+  child.stderr.on('data', (chunk) => {
+    stderrStream.append(chunk);
+    stderrForwarder.push(chunk);
+  });
   child.once('error', (error) => {
     if (settled) return;
     settled = true;
@@ -268,8 +279,9 @@ export class RestrictedWindowsExecutor extends ExecutorPort {
   #monitor;
   #onSelfTerminationRequested;
   #resolveSystemProxyEnv;
+  #onOutputLine;
 
-  constructor({ monitor, workspaceRoot, onSelfTerminationRequested, resolveSystemProxyEnv = resolveWindowsSystemProxyEnv, ...options } = {}) {
+  constructor({ monitor, workspaceRoot, onSelfTerminationRequested, resolveSystemProxyEnv = resolveWindowsSystemProxyEnv, onOutputLine, ...options } = {}) {
     super();
     this.#monitor = monitor instanceof RuntimeSafetyMonitor
       ? monitor
@@ -280,6 +292,7 @@ export class RestrictedWindowsExecutor extends ExecutorPort {
     this.#resolveSystemProxyEnv = typeof resolveSystemProxyEnv === 'function'
       ? resolveSystemProxyEnv
       : undefined;
+    this.#onOutputLine = typeof onOutputLine === 'function' ? onOutputLine : undefined;
   }
 
   get monitor() { return this.#monitor; }
@@ -390,6 +403,17 @@ export class RestrictedWindowsExecutor extends ExecutorPort {
     const systemProxyEnv = (!hasDeclaredProxyEnv(process.env) && !hasDeclaredProxyEnv(request.env) && this.#resolveSystemProxyEnv)
       ? await this.#resolveSystemProxyEnv({ env: process.env }).catch(() => ({}))
       : undefined;
+    const lineObserver = typeof options.onOutputLine === 'function'
+      ? options.onOutputLine
+      : this.#onOutputLine
+        ? ({ stream, line }) => this.#onOutputLine({
+            stream,
+            line,
+            action: authorization.action,
+            command: authorization.command.commandName,
+            args: authorization.command.args
+          })
+        : undefined;
     const result = await collectProcessOutput({
       command: nodeSpawnCommand(resolved.command),
       args: resolved.args,
@@ -399,7 +423,8 @@ export class RestrictedWindowsExecutor extends ExecutorPort {
       input: request.input,
       signal: options.signal,
       maxOutputBytes,
-      maxOutputChars
+      maxOutputChars,
+      onOutputLine: lineObserver
     });
     return {
       ...result,

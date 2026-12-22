@@ -4,12 +4,18 @@ import { isPrivateNetworkAddress } from './runtime-safety-monitor.mjs';
 export const WEB_SEARCH = 'web.search';
 export const WEB_FETCH = 'web.fetch';
 export const isWebLookupTool = name => name === WEB_SEARCH || name === WEB_FETCH;
+export const WEB_URL_CIRCUIT_OPEN = 'WEB_URL_CIRCUIT_OPEN';
+export const WEB_LOOKUP_FAILURE_BUDGET_EXCEEDED = 'WEB_LOOKUP_FAILURE_BUDGET_EXCEEDED';
 
 const SEARCH_ENGINES = ['exa', 'bing', 'duckduckgo'];
 export const SEARCH_FALLBACK_ORDER = Object.freeze([...SEARCH_ENGINES]);
 const RESULT_LIMIT = 6;
 const PAGE_TEXT_LIMIT = 16_000;
-const WEB_TIMEOUT_MS = 12_000;
+export const DEFAULT_WEB_TIMEOUT_MS = 12_000;
+export const resolveWebTimeoutMs = (env = process.env) => {
+  const raw = Number(env?.DDA_WEB_TIMEOUT_MS);
+  return Number.isInteger(raw) && raw >= 1000 && raw <= 60_000 ? raw : DEFAULT_WEB_TIMEOUT_MS;
+};
 
 const objectSchema = (properties, required = Object.keys(properties)) =>
   ({ type: 'object', properties, required, additionalProperties: false });
@@ -19,10 +25,14 @@ const commonOutput = {
   ok: { type: 'boolean' },
   status: { type: ['integer', 'null'] },
   errorCode: string,
+  causeCode: string,
   message: string,
   nextAction: string,
   timedOut: { type: 'boolean' },
-  aborted: { type: 'boolean' }
+  aborted: { type: 'boolean' },
+  timeoutMs: { type: 'integer', minimum: 1 },
+  circuitBroken: { type: 'boolean' },
+  consecutiveFailures: { type: 'integer', minimum: 1 }
 };
 
 export const webLookupTools = [
@@ -80,12 +90,13 @@ export const normalizeWebLookupCacheKey = (name, input = {}) => {
 
 // The gate previews this same request that the tool later sends through a lease.
 export const webLookupRequest = (name, input = {}) => {
+  const timeoutMs = resolveWebTimeoutMs();
   if (name === WEB_FETCH && typeof input?.url === 'string') {
     const url = publicWebUrl(input.url);
     const path = url && url.pathname + url.search;
     if (!url || path.length > 2048) return undefined;
     return { host: url.hostname.replace(/^\[|\]$/gu, ''), scheme: url.protocol.slice(0, -1),
-      ...(url.port ? { port: Number(url.port) } : {}), path, method: 'GET', timeoutMs: WEB_TIMEOUT_MS };
+      ...(url.port ? { port: Number(url.port) } : {}), path, method: 'GET', timeoutMs };
   }
   if (name !== WEB_SEARCH || typeof input?.query !== 'string' || !input.query.trim()) return undefined;
   const { engine = 'exa' } = input;
@@ -94,18 +105,18 @@ export const webLookupRequest = (name, input = {}) => {
     const path = '/search?' + new URLSearchParams({ q: query });
     if (path.length > 2048) return undefined;
     return {
-      host: 'www.bing.com', path, method: 'GET', timeoutMs: WEB_TIMEOUT_MS,
+      host: 'www.bing.com', path, method: 'GET', timeoutMs,
       headers: { 'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8' }
     };
   }
   if (engine === 'duckduckgo') {
     const path = '/html/?' + new URLSearchParams({ q: query });
     if (path.length > 2048) return undefined;
-    return { host: 'html.duckduckgo.com', path, method: 'GET', timeoutMs: WEB_TIMEOUT_MS };
+    return { host: 'html.duckduckgo.com', path, method: 'GET', timeoutMs };
   }
   if (engine !== 'exa') return undefined;
   return {
-    host: 'mcp.exa.ai', path: '/mcp', method: 'POST', timeoutMs: WEB_TIMEOUT_MS,
+    host: 'mcp.exa.ai', path: '/mcp', method: 'POST', timeoutMs,
     headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
       params: { name: 'web_search_exa', arguments: { query, numResults: RESULT_LIMIT } } })
@@ -221,11 +232,81 @@ const pageChallenge = (body, title) =>
   /^(?:just a moment|attention required|access denied|verify (?:you|that)|人机验证|安全验证)/iu.test(title.trim())
   || /id\s*=\s*["'](?:anomaly-modal|challenge-form)["']|bots use DuckDuckGo too/iu.test(body);
 
-const lookupFailure = (status, fields, errorCode, message, response = {}) => ({
-  ok: false, status, ...fields, errorCode, message, nextAction: 'TRY_ANOTHER_WEB_SOURCE',
-  ...(response.timedOut ? { timedOut: true } : {}),
-  ...(response.aborted ? { aborted: true } : {})
-});
+const safeCauseCode = (value) => (
+  typeof value === 'string' && /^[A-Z0-9_]{2,64}$/u.test(value.trim())
+    ? value.trim()
+    : undefined
+);
+
+const lookupFailure = (status, fields, errorCode, message, response = {}, extra = {}) => {
+  const causeCode = safeCauseCode(extra.causeCode ?? response?.causeCode);
+  const timeoutMs = Number.isInteger(extra.timeoutMs ?? response?.timeoutMs) && (extra.timeoutMs ?? response?.timeoutMs) >= 1
+    ? (extra.timeoutMs ?? response?.timeoutMs)
+    : undefined;
+  return {
+    ok: false,
+    status: Number.isInteger(status) ? status : null,
+    ...fields,
+    errorCode,
+    ...(causeCode ? { causeCode } : {}),
+    message,
+    nextAction: typeof extra.nextAction === 'string' && extra.nextAction ? extra.nextAction : 'TRY_ANOTHER_WEB_SOURCE',
+    ...(response?.timedOut === true || extra.timedOut === true ? { timedOut: true } : {}),
+    ...(response?.aborted === true || extra.aborted === true ? { aborted: true } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(extra.circuitBroken === true ? { circuitBroken: true } : {}),
+    ...(Number.isInteger(extra.consecutiveFailures) && extra.consecutiveFailures >= 1
+      ? { consecutiveFailures: extra.consecutiveFailures }
+      : {})
+  };
+};
+
+export const webLookupCircuitOpenOutcome = (url, {
+  consecutiveFailures = 2,
+  lastErrorCode,
+  lastTimedOut = false,
+  lastCauseCode,
+  budgetExceeded = false,
+  totalFailures,
+  maxTotalFailures
+} = {}) => {
+  const normalizedUrl = publicWebUrl(url)?.href ?? String(url ?? '');
+  if (budgetExceeded) {
+    return lookupFailure(
+      null,
+      { url: normalizedUrl },
+      WEB_LOOKUP_FAILURE_BUDGET_EXCEEDED,
+      `本任务联网读取已累计失败 ${totalFailures ?? maxTotalFailures} 次（达到预算上限 ${maxTotalFailures ?? totalFailures}），已触发任务级联网降级。请停止继续抓取不可达站点，改用已有 web.search 摘要或其他已知权威来源作答，并明确标注来源缺口。`,
+      {},
+      {
+        nextAction: 'CONCLUDE_WITH_AVAILABLE_SOURCES',
+        timedOut: lastTimedOut === true,
+        causeCode: lastCauseCode,
+        circuitBroken: true,
+        consecutiveFailures: Math.max(1, consecutiveFailures)
+      }
+    );
+  }
+  const detailParts = [
+    lastErrorCode ? `lastError=${lastErrorCode}` : '',
+    lastCauseCode ? `cause=${lastCauseCode}` : '',
+    lastTimedOut ? 'timedOut=true' : ''
+  ].filter(Boolean).join(', ');
+  return lookupFailure(
+    null,
+    { url: normalizedUrl },
+    WEB_URL_CIRCUIT_OPEN,
+    `同 URL 已连续失败 ${consecutiveFailures} 次${detailParts ? `（${detailParts}）` : ''}，已对该 URL 熔断降级，请勿再次重试此链接；请换其他站点、改用 web.search 摘要，或在答案中标注来源缺口。`,
+    {},
+    {
+      nextAction: 'SWITCH_TO_WEB_SEARCH_OR_ANOTHER_SOURCE',
+      timedOut: lastTimedOut === true,
+      causeCode: lastCauseCode,
+      circuitBroken: true,
+      consecutiveFailures: Math.max(1, consecutiveFailures)
+    }
+  );
+};
 
 export const webLookupResult = (name, input, response) => {
   const search = name === WEB_SEARCH;
@@ -321,7 +402,13 @@ const extractStructuredHtmlFallback = (document) => {
 const readLookupResponse = (search, engine, response, fields) => {
   const { status, body = '' } = response;
   const fail = (code, message) => lookupFailure(status, fields, code, message, response);
-  if (response.timedOut) return fail('WEB_REQUEST_TIMEOUT', search ? '网页搜索超时，未取得搜索结果。' : '网页读取超时，未取得完整响应。');
+  if (response.timedOut) {
+    const msNote = Number.isInteger(response.timeoutMs) && response.timeoutMs >= 1 ? `（${response.timeoutMs}ms）` : '';
+    return fail('WEB_REQUEST_TIMEOUT', search ? `网页搜索超时${msNote}，未取得搜索结果。` : `网页读取超时${msNote}，未取得完整响应。`);
+  }
+  if (response.aborted) {
+    return fail('WEB_REQUEST_ABORTED', search ? '网页搜索已被中止，未取得搜索结果。' : '网页读取已被中止，未取得完整响应。');
+  }
   const html = search ? (engine === 'duckduckgo' || engine === 'bing') : /^\s*<(?:!doctype|html|head|body|article|main|title|div|p|table|section|form)\b/iu.test(body);
   const document = html ? parse(body) : undefined;
   const title = readText(find(document, node => node.tagName === 'title'));

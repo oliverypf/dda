@@ -435,6 +435,83 @@ try {
   assert.equal((await stale.locator('body').innerText()).includes('STALE_WORKSPACE_FILE'), false);
   await stale.close();
   console.log('PASS in-flight old workspace reads cannot overwrite the new workspace');
+
+  const newTaskSwitch = await fixture({ sidebar: true });
+  // Start on a saved thread (composer shows non-clickable <span>), submit a live turn,
+  // then open/close settings so a full render leaves [data-live-workbench] + <span> in DOM.
+  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').count(), 0,
+    'bound thread does not expose the new-task project picker button');
+  await submit(newTaskSwitch, 'live turn on saved-a');
+  await finished(newTaskSwitch);
+  await newTaskSwitch.locator('[data-action="open-settings"]').click();
+  await newTaskSwitch.waitForSelector('[data-settings-dialog]');
+  await newTaskSwitch.keyboard.press('Escape');
+  await newTaskSwitch.waitForFunction(() => !document.querySelector('[data-settings-dialog]'));
+  assert.equal(await newTaskSwitch.locator('[data-live-workbench]').count(), 1);
+  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').count(), 0);
+
+  // Clicking "新建任务" takes the live fast path; refreshWorkspaceChrome must swap <span> to <button>.
+  await newTaskSwitch.locator('[data-action="new-task"]').click();
+  await newTaskSwitch.waitForSelector('button[data-action="open-project-picker"]:not([disabled])');
+  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"] svg').count(), 2,
+    'swapped composer project button hydrates folder and chevron icons');
+
+  // Typing a draft and switching project via the composer picker must preserve the draft and not orphan a session row.
+  await newTaskSwitch.locator('textarea[name="prompt"]').fill('keep my draft across project switch');
+  await newTaskSwitch.locator('button[data-action="open-project-picker"]').click();
+  await newTaskSwitch.waitForSelector('.project-picker-card');
+  const pickerOption = (projectId) => newTaskSwitch.locator(`.project-picker-card [data-action="select-new-task-project"][data-project-id=${JSON.stringify(projectId)}]`);
+  // Both saved (P1) and discovered (X) sidebar projects must be selectable in the picker.
+  assert.equal(await pickerOption('project:c:\\projects\\p1').count(), 1);
+  assert.equal(await pickerOption('project:c:\\projects\\x').count(), 1);
+  await pickerOption('project:c:\\projects\\p1').click();
+  await newTaskSwitch.waitForFunction(() => !document.querySelector('.project-picker-backdrop')
+    && document.querySelector('button[data-action="open-project-picker"]')?.textContent === 'P1');
+  assert.equal(await newTaskSwitch.evaluate(() => window.__workspaceTest.root), 'C:\\projects\\P1');
+  assert.equal(await newTaskSwitch.locator('.workspace-identity strong').innerText(), 'P1');
+  assert.equal(await newTaskSwitch.locator('textarea[name="prompt"]').inputValue(), 'keep my draft across project switch',
+    'changing project on an unlaunched draft preserves typed prompt');
+  assert.equal(await newTaskSwitch.locator('.session-row').count(), 1, 'changing draft project does not create an orphan draft row');
+
+  // Switch to a discovered project (X) and then to projectless, still preserving the draft.
+  await newTaskSwitch.locator('button[data-action="open-project-picker"]').click();
+  await newTaskSwitch.waitForSelector('.project-picker-card');
+  await pickerOption('project:c:\\projects\\x').click();
+  await newTaskSwitch.waitForFunction(() => !document.querySelector('.project-picker-backdrop')
+    && document.querySelector('button[data-action="open-project-picker"]')?.textContent === 'X');
+  assert.equal(await newTaskSwitch.evaluate(() => window.__workspaceTest.root), 'C:\\projects\\X');
+  assert.equal(await newTaskSwitch.locator('textarea[name="prompt"]').inputValue(), 'keep my draft across project switch');
+
+  await newTaskSwitch.locator('button[data-action="open-project-picker"]').click();
+  await newTaskSwitch.waitForSelector('.project-picker-card');
+  await newTaskSwitch.locator('.project-picker-card .project-picker-none').click();
+  await newTaskSwitch.waitForFunction(() => !document.querySelector('.project-picker-backdrop')
+    && document.querySelector('button[data-action="open-project-picker"]')?.textContent === '未绑定项目');
+  assert.equal(await newTaskSwitch.locator('textarea[name="prompt"]').inputValue(), 'keep my draft across project switch');
+
+  // Switch to P2 and submit; task launches in P2 and binds the thread (button swaps back to static <span>).
+  await newTaskSwitch.locator('button[data-action="open-project-picker"]').click();
+  await newTaskSwitch.waitForSelector('.project-picker-card');
+  await pickerOption('project:c:\\projects\\p2').click();
+  await newTaskSwitch.waitForFunction(() => !document.querySelector('.project-picker-backdrop')
+    && document.querySelector('button[data-action="open-project-picker"]')?.textContent === 'P2');
+  const beforeSubmitCount = (await calls(newTaskSwitch, 'run_model_task')).length;
+  await newTaskSwitch.locator('.composer .send-button').click();
+  await newTaskSwitch.waitForFunction((count) => window.__workspaceTest.calls.filter((call) => call.command === 'run_model_task').length > count, beforeSubmitCount);
+  await finished(newTaskSwitch);
+  const launched = (await calls(newTaskSwitch, 'run_model_task')).at(-1);
+  assert.equal(launched.workspace, 'C:\\projects\\P2');
+  assert.equal(launched.args.prompt, 'keep my draft across project switch');
+  assert.equal(launched.args.threadId, undefined);
+  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').count(), 0,
+    'once the task binds a thread, composer project control returns to static span');
+
+  // Another "新建任务" defaults to P2 and immediately restores the clickable project picker button.
+  await newTaskSwitch.locator('[data-action="new-task"]').click();
+  await newTaskSwitch.waitForSelector('button[data-action="open-project-picker"]:not([disabled])');
+  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').innerText(), 'P2');
+  await newTaskSwitch.close();
+  console.log('PASS new-task restores clickable composer project picker across live fast path and preserves draft across project switches');
   }
   assert.deepEqual(errors, []);
 } finally {

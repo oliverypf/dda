@@ -184,3 +184,68 @@ test('launch passes targetExecutable to activation and preserves stale/busy flag
   assert.equal(result.stale, true);
   assert.equal(result.busy, true);
 });
+
+test('activateExistingDesktop and launchDesktop preserve elevated stale conflict without spawning a duplicate', async (t) => {
+  const { activateExistingDesktop } = await import('./launch-desktop.mjs');
+  const { manifestPath, buildDirectory, manifest } = await stagedFixture(t);
+  const olderExe = join(buildDirectory, 'older.exe');
+  const mockSpawn = () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {};
+    process.nextTick(() => {
+      child.stdout.emit('data', JSON.stringify({
+        existing: true,
+        stale: true,
+        elevated: true,
+        busy: true,
+        pid: 1884,
+        executable: olderExe,
+        buildDirectory
+      }));
+      child.emit('close', 0);
+    });
+    return child;
+  };
+  const existing = await activateExistingDesktop({
+    environment: { LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local' },
+    platform: 'win32',
+    spawn: mockSpawn,
+    targetExecutable: manifest.executable
+  });
+  assert.deepEqual(existing, {
+    pid: 1884,
+    executable: olderExe,
+    buildDirectory,
+    stale: true,
+    busy: true,
+    elevated: true
+  });
+  const launched = await launchDesktop({
+    manifestPath,
+    environment: {},
+    workspaceRoot: 'C:\\repo',
+    spawn: () => { throw new Error('must not spawn when an elevated stale window is open'); },
+    activateExisting: async () => existing
+  });
+  assert.equal(launched.alreadyRunning, true);
+  assert.equal(launched.stale, true);
+  assert.equal(launched.busy, true);
+  assert.equal(launched.elevated, true);
+  assert.equal(launched.pid, 1884);
+});
+
+test('activate-desktop-window.ps1 runs cleanly in dry-run mode on Windows', { skip: process.platform !== 'win32' }, async () => {
+  const { activateExistingDesktop } = await import('./launch-desktop.mjs');
+  const result = await activateExistingDesktop({
+    environment: { ...process.env, DDA_LAUNCH_DRY_RUN: '1' },
+    platform: 'win32',
+    targetExecutable: join('C:', 'nonexistent', 'staged', 'dda-desktop.exe')
+  });
+  if (result !== undefined) {
+    assert.ok(Number.isInteger(result.pid) && result.pid > 0);
+    assert.ok(typeof result.executable === 'string' && result.executable.length > 0);
+    assert.ok(typeof result.buildDirectory === 'string' && result.buildDirectory.length > 0);
+  }
+});

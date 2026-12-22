@@ -98,3 +98,24 @@ test('deleted workspace mapping preserves the absolute root and package director
   assert.equal(taskWorktreePrimaryPath('/home/dev/repo.worktrees/job/../sibling'), '');
   assert.equal(taskWorktreePrimaryPath('\\\\server\\share\\repo.worktrees\\job\\pkg'), '\\\\server\\share\\repo\\pkg');
 });
+
+test('fallback external worktree directory still resolves back to the primary checkout', () => {
+  const root = tempRepo('fallback-root');
+  const externalContainer = mkdtempSync(join(tmpdir(), 'dda-ext-wt-'));
+  const worktree = join(externalContainer, 'repo-deadbeef12.worktrees', 'session-ext');
+  mkdirSync(dirname(worktree), { recursive: true });
+  git(root, ['worktree', 'add', '-b', 'dda/session-ext', worktree, 'HEAD']);
+  try {
+    assert.equal(workspacePathKey(linkedTaskWorktreePrimary(worktree)), workspacePathKey(root));
+    assert.equal(sameThreadWorkspace(root, worktree), true);
+    assert.equal(workspacePathKey(threadHomeForWorkspace(worktree)), workspacePathKey(root));
+    assert.equal(
+      workspacePathKey(threadHomeForWorkspace(worktree, { primary: root, branch: 'dda/session-ext' })),
+      workspacePathKey(root)
+    );
+  } finally {
+    try { git(root, ['worktree', 'remove', '--force', worktree]); } catch { /* already gone */ }
+    rmSync(root, { recursive: true, force: true });
+    rmSync(externalContainer, { recursive: true, force: true });
+  }
+});

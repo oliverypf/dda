@@ -56,11 +56,21 @@ export function describeApproval(event) {
     `requestId=${sanitizeTerminalText(payload.requestId ?? '')}`,
     `digest=${sanitizeTerminalText(payload.requestDigest ?? '')}`
   ];
+  if (payload.toolName || payload.capability) {
+    lines.push(`操作 ${sanitizeTerminalText(payload.toolName || payload.capability)}`);
+  }
   if (payload.risk) lines.push(`风险 ${sanitizeTerminalText(payload.risk)}`);
   if (payload.connectorId) lines.push(`连接器 ${sanitizeTerminalText(payload.connectorId)}${payload.connectorTool ? ` / ${sanitizeTerminalText(payload.connectorTool)}` : ''}`);
   if (payload.command) lines.push(`命令 ${sanitizeTerminalText(payload.command)}`);
-  if (payload.path) lines.push(`路径 ${sanitizeTerminalText(payload.path)}`);
-  if (payload.host) lines.push(`目标 ${payload.method ? `${sanitizeTerminalText(payload.method)} ` : ''}${sanitizeTerminalText(payload.host)}${sanitizeTerminalText(payload.path ?? '')}`);
+  const hasNetworkTarget = Boolean(payload.host || payload.networkUrl);
+  if (payload.path && !hasNetworkTarget) lines.push(`路径 ${sanitizeTerminalText(payload.path)}`);
+  if (hasNetworkTarget) {
+    const targetUrl = typeof payload.networkUrl === 'string' && payload.networkUrl.trim()
+      ? payload.networkUrl.trim()
+      : `${payload.scheme ? `${payload.scheme}://` : ''}${payload.host ?? ''}${Number.isInteger(payload.port) ? `:${payload.port}` : ''}${payload.path ?? ''}`;
+    lines.push(`目标 ${payload.method ? `${sanitizeTerminalText(payload.method)} ` : ''}${sanitizeTerminalText(targetUrl)}`);
+  }
+  if (payload.networkPreview) lines.push(sanitizeTerminalText(payload.networkPreview));
   if (payload.codePreview) lines.push(sanitizeTerminalText(payload.codePreview));
   if (payload.expiresAtMs) lines.push(`过期 ${sanitizeTerminalText(payload.expiresAtMs)}`);
   lines.push('批准请输入 y，其他输入都会拒绝');

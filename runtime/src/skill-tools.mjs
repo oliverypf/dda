@@ -12,7 +12,8 @@ import {
   presentationPluginManifest,
   shortDramaPluginManifest,
   skillAuthoringPluginManifest,
-  strategicPlanningPluginManifest
+  strategicPlanningPluginManifest,
+  taskDiagnosticsPluginManifest
 } from './role-workflows.mjs';
 import {
   MAX_SKILL_DESCRIPTION_CHARS,
@@ -44,7 +45,8 @@ const BUILTIN_SKILL_MANIFEST_FACTORIES = [
   strategicPlanningPluginManifest,
   skillAuthoringPluginManifest,
   expertCouncilPluginManifest,
-  devecoCliPluginManifest
+  devecoCliPluginManifest,
+  taskDiagnosticsPluginManifest
 ];
 
 const BUILTIN_SKILL_METADATA = Object.freeze({
@@ -68,6 +70,10 @@ const BUILTIN_SKILL_METADATA = Object.freeze({
     name: 'SP/BP 年度战略与技术规划',
     description: '按五段式高管规划骨架编写含目标架构、路线图、Non-Goals 与投入产出的规划方案。'
   },
+  'annual-review-planning': {
+    name: '项目年度总结与明年规划',
+    description: '基于项目文件与全年 Git 记录盘点今年已闭环交付与未完成结转项，并结合行业趋势输出明年规划。'
+  },
   'skill-authoring': {
     name: 'DDA 技能创建与管理',
     description: '使用受控 skill.* 工具创建、更新、检索和删除标准 SKILL.md 可复用技能。'
@@ -79,6 +85,10 @@ const BUILTIN_SKILL_METADATA = Object.freeze({
   'deveco-cli': {
     name: '鸿蒙 DevEco CLI 开发工具链',
     description: '使用 devecocli 完成 HarmonyOS 工程脚手架、编译打包、离线文档检索、真机/模拟器管理、运行部署与日志排查。'
+  },
+  'task-diagnostics': {
+    name: '任务问题定位子Agent',
+    description: '使用只读受控 diagnostics.* 工具与问题定位子Agent采集本机脱敏轨迹、进程日志与宿主日志，输出可直接转发给开发者修复的根因定位报告与系统性 RSI（递归自我改进）演进建议。'
   }
 });
 

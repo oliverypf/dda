@@ -26,8 +26,9 @@ mod computer_access;
 mod task_worktree;
 mod windows_proxy;
 use task_worktree::{
-    allocate_worktree, prune_stale_clean_worktrees, release_worktree_if_unchanged,
-    should_isolate_in_worktree, TaskWorktree, WorktreeDisposition,
+    allocate_worktree, check_worktree_readiness, prune_stale_clean_worktrees,
+    release_worktree_if_unchanged, should_isolate_in_worktree, strict_worktree_isolation_requested,
+    strip_windows_verbatim_prefix, TaskWorktree, WorktreeDisposition, WorktreeReadiness,
 };
 use dream_maintenance::{
     start as start_dream_maintenance_impl, status as dream_maintenance_status_impl,
@@ -35,7 +36,8 @@ use dream_maintenance::{
 };
 
 const DEFAULT_PREVIEW_BYTES: u64 = 256 * 1024;
-const MAX_PREVIEW_BYTES: u64 = 256 * 1024;
+const MAX_PREVIEW_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_MEDIA_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DIRECTORY_ENTRIES: usize = 200;
 const RUNTIME_HEARTBEAT_TIMEOUT_MS: u64 = 30_000;
 // Stdout heartbeats share the runtime main thread. A synchronous store flush
@@ -76,6 +78,11 @@ struct RuntimeTaskSlot {
     /// Directory this task is executing in. Set before the process starts so a
     /// second launch can see that the checkout is already taken.
     workspace_root: Option<PathBuf>,
+    /// Thread ID targeted by this task launch (for occupancy diagnostics).
+    thread_id: Option<String>,
+    /// Bounded single-line prompt summary shown to sibling launches when this
+    /// slot occupies a shared or non-git workspace.
+    prompt_preview: Option<String>,
     /// True when the task only inspects the workspace and should not force a
     /// concurrent task into a separate git worktree.
     read_only_workspace: bool,
@@ -229,6 +236,7 @@ struct AppState {
     runtime_slots: Arc<Mutex<HashMap<String, RuntimeTaskSlot>>>,
     runtime_slot_seq: Arc<AtomicU64>,
     runtime_state_lock: Arc<Mutex<()>>,
+    worktree_alloc_lock: Arc<Mutex<()>>,
     dream_maintenance: DreamMaintenanceState,
     history_worker: Arc<Mutex<Option<RuntimeQueryWorker>>>,
     query_worker: Arc<Mutex<Option<RuntimeQueryWorker>>>,
@@ -272,7 +280,7 @@ fn local_context_status() -> LocalContextStatus {
 struct RuntimeSnapshot {
     release_channel: String,
     platform: &'static str,
-    version: &'static str,
+    version: String,
     read_only: bool,
     workspace_read: bool,
     command_execution: bool,
@@ -295,6 +303,8 @@ struct RuntimeModelSummary {
     provider: String,
     protocol: String,
     model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vision_model: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -304,6 +314,8 @@ struct ModelConfig {
     provider: String,
     protocol: String,
     model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vision_model: Option<String>,
     #[serde(rename = "baseURL", skip_serializing_if = "Option::is_none")]
     base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -311,11 +323,16 @@ struct ModelConfig {
     api_key_env: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     custom_instructions: Option<String>,
     /// JEV decision-plane settings, including its HTTP 429 fallback route.
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<Value>,
+    /// Optional image-generation model config for short-drama / visual production.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_generation: Option<Value>,
     /// 连续验证配置（runtime model-config.mjs 的 verifier 段）。保持原样双向透传，
     /// 具体取值由 runtime 侧 normalizeContinuousVerifierConfig 校验。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,6 +340,9 @@ struct ModelConfig {
     /// 每个模型的上下文上限（token）。接近上限时 runtime 压缩较早的工具记录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_context_limits: Option<std::collections::BTreeMap<String, u32>>,
+    /// 每个模型绑定的默认推理强度（auto | off | low | medium | high | max）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_reasoning_efforts: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl Default for ModelConfig {
@@ -503,14 +523,18 @@ fn default_model_config() -> ModelConfig {
         provider: "openai-chat".to_string(),
         protocol: "chat-completions".to_string(),
         model: "mimo-v2.5-pro".to_string(),
+        vision_model: None,
         base_url: Some("https://opencode.ai/zen/go/v1".to_string()),
         endpoint: None,
         api_key_env: "OPENCODE_GO_API_KEY".to_string(),
         session_header: Some("x-opencode-session".to_string()),
+        reasoning_effort: None,
         custom_instructions: None,
         decision: None,
+        image_generation: None,
         verifier: None,
         model_context_limits: None,
+        model_reasoning_efforts: None,
     }
 }
 
@@ -596,6 +620,56 @@ fn valid_api_key_env(value: &str) -> bool {
         && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
+fn normalize_reasoning_effort(
+    value: Option<String>,
+    allow_auto_value: bool,
+) -> Result<Option<String>, String> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.as_str() {
+        "auto" => Ok(if allow_auto_value {
+            Some("auto".to_string())
+        } else {
+            None
+        }),
+        "none" | "off" => Ok(Some("off".to_string())),
+        "low" | "medium" | "high" | "max" => Ok(Some(trimmed)),
+        _ => Err("思考强度无效：仅支持 auto、off、low、medium、high、max".to_string()),
+    }
+}
+
+fn validate_model_reasoning_efforts(
+    efforts: Option<std::collections::BTreeMap<String, String>>,
+) -> Result<Option<std::collections::BTreeMap<String, String>>, String> {
+    let Some(efforts) = efforts else {
+        return Ok(None);
+    };
+    if efforts.is_empty() {
+        return Ok(None);
+    }
+    if efforts.len() > 256 {
+        return Err("推理强度配置最多 256 个模型".to_string());
+    }
+    let mut cleaned = std::collections::BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for (model_id, effort) in efforts {
+        let id = model_id.trim();
+        let canonical = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+        if model_id != id || !valid_context_model_id(id) || !seen.insert(canonical) {
+            return Err("推理强度配置里的模型名无效".to_string());
+        }
+        let normalized = normalize_reasoning_effort(Some(effort), true)?
+            .ok_or_else(|| "推理强度无效：仅支持 auto、off、low、medium、high、max".to_string())?;
+        cleaned.insert(id.to_string(), normalized);
+    }
+    Ok(Some(cleaned))
+}
+
 fn validate_model_config(mut config: ModelConfig) -> Result<ModelConfig, String> {
     if config.schema_version != "1.0" {
         return Err("不支持的模型配置版本".to_string());
@@ -603,6 +677,19 @@ fn validate_model_config(mut config: ModelConfig) -> Result<ModelConfig, String>
     config.provider = required_model_config_text(&config.provider, "provider", 80)?;
     config.protocol = required_model_config_text(&config.protocol, "protocol", 40)?;
     config.model = required_model_config_text(&config.model, "model", 200)?;
+    config.vision_model = match config.vision_model {
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > 200 || trimmed.chars().any(char::is_control) || !valid_context_model_id(trimmed) {
+                return Err("视觉模型 ID 格式无效".to_string());
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
     config.api_key_env = required_model_config_text(&config.api_key_env, "apiKeyEnv", 120)?;
     if ![
         "openai",
@@ -628,6 +715,7 @@ fn validate_model_config(mut config: ModelConfig) -> Result<ModelConfig, String>
     config.endpoint = validate_model_config_url(config.endpoint, "endpoint")?;
     config.session_header =
         optional_model_config_text(config.session_header, "sessionHeader", 120)?;
+    config.reasoning_effort = normalize_reasoning_effort(config.reasoning_effort, false)?;
     config.custom_instructions = match config.custom_instructions {
         Some(value) => {
             let text = value.trim();
@@ -643,6 +731,37 @@ fn validate_model_config(mut config: ModelConfig) -> Result<ModelConfig, String>
     if let Some(decision) = &config.decision {
         if !decision.is_object() {
             return Err("Jev 决策配置必须是对象".to_string());
+        }
+    }
+    if let Some(image_gen) = &config.image_generation {
+        let obj = image_gen
+            .as_object()
+            .ok_or_else(|| "生图模型配置必须是对象".to_string())?;
+        for url_field in ["baseURL", "endpoint"] {
+            if let Some(val) = obj.get(url_field) {
+                let text = val
+                    .as_str()
+                    .ok_or_else(|| format!("生图模型地址无效: {url_field}"))?;
+                validate_model_config_url(Some(text.to_string()), url_field)?;
+            }
+        }
+        if let Some(val) = obj.get("apiKeyEnv") {
+            let text = val
+                .as_str()
+                .map(str::trim)
+                .ok_or_else(|| "生图模型 API Key 环境变量名无效".to_string())?;
+            if !text.is_empty() && (text.len() > 120 || !valid_api_key_env(text)) {
+                return Err("生图模型 API Key 环境变量名无效".to_string());
+            }
+        }
+        if let Some(val) = obj.get("model") {
+            let text = val
+                .as_str()
+                .map(str::trim)
+                .ok_or_else(|| "生图模型 ID 无效".to_string())?;
+            if text.is_empty() || text.len() > 200 || text.chars().any(char::is_control) {
+                return Err("生图模型 ID 无效".to_string());
+            }
         }
     }
     if let Some(header) = &config.session_header {
@@ -662,6 +781,7 @@ fn validate_model_config(mut config: ModelConfig) -> Result<ModelConfig, String>
         }
     }
     config.model_context_limits = validate_model_context_limits(config.model_context_limits)?;
+    config.model_reasoning_efforts = validate_model_reasoning_efforts(config.model_reasoning_efforts)?;
     Ok(config)
 }
 
@@ -766,6 +886,105 @@ fn save_model_config(config: ModelConfig) -> Result<ModelConfigResponse, String>
         config_path: config_path.to_string_lossy().to_string(),
         exists: true,
     })
+}
+
+fn provider_secrets_path() -> Result<PathBuf, String> {
+    let config_path = model_config_path()?;
+    let parent = config_path
+        .parent()
+        .ok_or_else(|| "无法确定凭据配置目录".to_string())?;
+    Ok(parent.join("provider-secrets.json"))
+}
+
+fn load_provider_secrets_map() -> std::collections::BTreeMap<String, String> {
+    let Ok(path) = provider_secrets_path() else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(content) = fs::read_to_string(&path) else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(content.trim_start_matches('\u{feff}')) else {
+        return std::collections::BTreeMap::new();
+    };
+    let mut out = std::collections::BTreeMap::new();
+    let map = parsed
+        .get("secrets")
+        .and_then(Value::as_object)
+        .or_else(|| parsed.as_object());
+    if let Some(entries) = map {
+        for (key, value) in entries {
+            if key == "schemaVersion" {
+                continue;
+            }
+            if let Some(secret) = value.as_str() {
+                let trimmed = secret.trim();
+                if valid_api_key_env(key) && !trimmed.is_empty() && trimmed.len() <= 4096 {
+                    out.insert(key.clone(), trimmed.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[tauri::command]
+fn provider_secret_status(env_name: String) -> Result<bool, String> {
+    let env_key = env_name.trim();
+    if env_key.is_empty() || env_key.len() > 120 || !valid_api_key_env(env_key) {
+        return Err("API Key 环境变量名无效".to_string());
+    }
+    let secrets = load_provider_secrets_map();
+    Ok(secrets.get(env_key).is_some_and(|v| !v.trim().is_empty()))
+}
+
+#[tauri::command]
+fn save_provider_secret(env_name: String, secret: Option<String>) -> Result<bool, String> {
+    use std::io::Write;
+    let env_key = env_name.trim();
+    if env_key.is_empty() || env_key.len() > 120 || !valid_api_key_env(env_key) {
+        return Err("API Key 环境变量名无效".to_string());
+    }
+    let secrets_path = provider_secrets_path()?;
+    let parent = secrets_path
+        .parent()
+        .ok_or_else(|| "凭据配置路径无效".to_string())?;
+    fs::create_dir_all(parent).map_err(|error| format!("创建凭据配置目录失败: {error}"))?;
+    let mut secrets = load_provider_secrets_map();
+    let cleaned_secret = secret
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_secret = if let Some(val) = cleaned_secret {
+        if val.len() > 4096 || val.chars().any(char::is_control) {
+            return Err("API Key 格式无效".to_string());
+        }
+        secrets.insert(env_key.to_string(), val);
+        true
+    } else {
+        secrets.remove(env_key);
+        false
+    };
+    let doc = serde_json::json!({
+        "schemaVersion": "1.0",
+        "secrets": secrets
+    });
+    let serialized = serde_json::to_vec_pretty(&doc)
+        .map_err(|error| format!("序列化凭据配置失败: {error}"))?;
+    if serialized.len() > 32 * 1024 {
+        return Err("凭据配置超过 32 KB".to_string());
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("创建凭据临时文件失败: {error}"))?;
+    temporary
+        .write_all(&serialized)
+        .map_err(|error| format!("写入凭据配置失败: {error}"))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| format!("同步凭据配置失败: {error}"))?;
+    temporary
+        .persist(&secrets_path)
+        .map_err(|error| format!("保存凭据配置失败: {error}"))?;
+    Ok(has_secret)
 }
 
 fn redact_catalog_message(message: &str) -> String {
@@ -943,14 +1162,18 @@ fn persist_model_config(config_path: &Path, config: &ModelConfig) -> Result<(), 
         "provider",
         "protocol",
         "model",
+        "visionModel",
         "baseURL",
         "endpoint",
         "apiKeyEnv",
         "sessionHeader",
+        "reasoningEffort",
         "customInstructions",
         "decision",
+        "imageGeneration",
         "verifier",
         "modelContextLimits",
+        "modelReasoningEfforts",
     ] {
         if let Some(value) = editable.get(key) {
             object.insert(key.to_string(), value.clone());
@@ -1360,11 +1583,345 @@ fn reserve_runtime_launch(state: &AppState, session_id: Option<&str>) -> Result<
             job_handle: None,
             order,
             workspace_root: None,
+            thread_id: None,
+            prompt_preview: None,
             read_only_workspace: false,
             worktree: None,
         },
     );
     Ok(resolved_id)
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceOccupant {
+    session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at_ms: Option<u64>,
+    workspace: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_preview: Option<String>,
+    read_only: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceOccupancyStatus {
+    workspace: String,
+    occupied: bool,
+    worktree_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worktree_reason: Option<String>,
+    strict_isolation: bool,
+    occupants: Vec<WorkspaceOccupant>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WorkspacePreflightOutcome {
+    Clear,
+    SharedPrimary {
+        workspace: PathBuf,
+        reason: String,
+        occupants: Vec<WorkspaceOccupant>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkspacePreflightBlocked {
+    workspace: PathBuf,
+    reason: String,
+    occupants: Vec<WorkspaceOccupant>,
+    message: String,
+}
+
+#[derive(Clone, Debug)]
+struct WorkspaceClaimOutcome {
+    path: PathBuf,
+    shared_with_occupants: Vec<WorkspaceOccupant>,
+    shared_reason: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct WorkspaceClaimError {
+    message: String,
+    occupants: Vec<WorkspaceOccupant>,
+}
+
+fn summarize_prompt_preview(prompt: &str) -> Option<String> {
+    let collapsed = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const MAX_CHARS: usize = 48;
+    let mut chars = trimmed.chars();
+    let preview: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{preview}…"))
+    } else {
+        Some(preview)
+    }
+}
+
+fn record_slot_launch_context(
+    state: &AppState,
+    session_id: &str,
+    thread_id: Option<&str>,
+    prompt: &str,
+) {
+    let Ok(_state_guard) = state.runtime_state_lock.lock() else {
+        return;
+    };
+    let Ok(mut slots) = state.runtime_slots.lock() else {
+        return;
+    };
+    let Some(slot) = slots.get_mut(session_id) else {
+        return;
+    };
+    slot.thread_id = thread_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+    slot.prompt_preview = summarize_prompt_preview(prompt);
+}
+
+fn occupants_for_workspace(
+    slots: &HashMap<String, RuntimeTaskSlot>,
+    exclude_session_id: &str,
+    requested: &Path,
+) -> Vec<WorkspaceOccupant> {
+    let Some(requested_key) = task_worktree::directory_key(requested) else {
+        return Vec::new();
+    };
+    let mut matched: Vec<(u64, WorkspaceOccupant)> = slots
+        .values()
+        .filter(|other| {
+            other.session_id != exclude_session_id
+                && !other.cancel_requested
+                && !other.read_only_workspace
+        })
+        .filter_map(|other| {
+            let ws = other.workspace_root.as_ref()?;
+            if task_worktree::directory_key(ws).as_deref() != Some(requested_key.as_str()) {
+                return None;
+            }
+            Some((
+                other.order,
+                WorkspaceOccupant {
+                    session_id: other.session_id.clone(),
+                    run_id: other.run_id.clone(),
+                    thread_id: other.thread_id.clone(),
+                    pid: other.pid,
+                    started_at_ms: other.started_at_ms,
+                    workspace: strip_windows_verbatim_prefix(ws).display().to_string(),
+                    prompt_preview: other.prompt_preview.clone(),
+                    read_only: other.read_only_workspace,
+                },
+            ))
+        })
+        .collect();
+    matched.sort_by_key(|(order, _)| *order);
+    matched.into_iter().map(|(_, occupant)| occupant).collect()
+}
+
+fn format_elapsed_duration_zh(started_at_ms: u64, now_ms: u64) -> String {
+    let secs = now_ms.saturating_sub(started_at_ms) / 1_000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{}m", secs / 3_600, (secs % 3_600) / 60)
+    }
+}
+
+fn format_workspace_occupants(occupants: &[WorkspaceOccupant], now_ms: u64) -> String {
+    if occupants.is_empty() {
+        return String::new();
+    }
+    const MAX_SHOWN: usize = 3;
+    let mut entries = Vec::with_capacity(occupants.len().min(MAX_SHOWN));
+    for occ in occupants.iter().take(MAX_SHOWN) {
+        let mut details = Vec::new();
+        if let Some(run_id) = occ.run_id.as_deref().filter(|v| !v.is_empty()) {
+            details.push(format!("run={run_id}"));
+        }
+        if let Some(pid) = occ.pid {
+            details.push(format!("pid={pid}"));
+        }
+        if let Some(started) = occ.started_at_ms {
+            details.push(format!("已运行 {}", format_elapsed_duration_zh(started, now_ms)));
+        }
+        if let Some(preview) = occ.prompt_preview.as_deref().filter(|v| !v.is_empty()) {
+            details.push(format!("任务=\"{preview}\""));
+        }
+        if details.is_empty() {
+            entries.push(format!("会话 {}", occ.session_id));
+        } else {
+            entries.push(format!("会话 {}（{}）", occ.session_id, details.join(", ")));
+        }
+    }
+    let summary = entries.join("；");
+    if occupants.len() > MAX_SHOWN {
+        format!("{summary} 等共 {} 个并发任务", occupants.len())
+    } else {
+        summary
+    }
+}
+
+fn append_occupant_info(reason: &str, occupants: &[WorkspaceOccupant], now_ms: u64) -> String {
+    let summary = format_workspace_occupants(occupants, now_ms);
+    if summary.is_empty() {
+        reason.to_string()
+    } else {
+        format!("{reason} 占用方：{summary}")
+    }
+}
+
+fn preflight_workspace_occupancy(
+    state: &AppState,
+    session_id: &str,
+    requested: &Path,
+    strict_isolation: bool,
+) -> Result<WorkspacePreflightOutcome, WorkspacePreflightBlocked> {
+    let requested = prefer_mapped_path(
+        requested
+            .canonicalize()
+            .unwrap_or_else(|_| requested.to_path_buf()),
+    );
+    let (occupied, occupants) = {
+        let Ok(_state_guard) = state.runtime_state_lock.lock() else {
+            return Ok(WorkspacePreflightOutcome::Clear);
+        };
+        let Ok(slots) = state.runtime_slots.lock() else {
+            return Ok(WorkspacePreflightOutcome::Clear);
+        };
+        let occupied: Vec<PathBuf> = slots
+            .values()
+            .filter(|other| {
+                other.session_id != session_id
+                    && !other.cancel_requested
+                    && !other.read_only_workspace
+            })
+            .filter_map(|other| other.workspace_root.clone())
+            .collect();
+        let occupants = occupants_for_workspace(&slots, session_id, &requested);
+        (occupied, occupants)
+    };
+
+    if !should_isolate_in_worktree(&requested, &occupied, strict_isolation) {
+        return Ok(WorkspacePreflightOutcome::Clear);
+    }
+
+    let readiness = check_worktree_readiness(&requested);
+    let Some(base_reason) = readiness.unavailable_reason() else {
+        return Ok(WorkspacePreflightOutcome::Clear);
+    };
+
+    let reason = if occupants.is_empty() && strict_isolation {
+        match readiness {
+            WorktreeReadiness::NotGitWorktree => {
+                "已开启严格 worktree 隔离（DDA_ISOLATE_ALL_TASKS=1），但该目录不是 git 工作区，无法创建 worktree。".to_string()
+            }
+            WorktreeReadiness::UnbornRepository => {
+                "已开启严格 worktree 隔离（DDA_ISOLATE_ALL_TASKS=1），但该 git 仓库还没有提交，无法创建 worktree。".to_string()
+            }
+            WorktreeReadiness::Ready => unreachable!(),
+        }
+    } else {
+        append_occupant_info(base_reason, &occupants, unix_time_ms())
+    };
+
+    if strict_isolation {
+        return Err(WorkspacePreflightBlocked {
+            workspace: requested,
+            message: format!("WORKSPACE_CLAIM_FAILED: {reason}"),
+            reason,
+            occupants,
+        });
+    }
+
+    if occupants.is_empty() {
+        return Ok(WorkspacePreflightOutcome::Clear);
+    }
+
+    Ok(WorkspacePreflightOutcome::SharedPrimary {
+        workspace: requested,
+        reason: base_reason.to_string(),
+        occupants,
+    })
+}
+
+fn emit_task_workspace_occupancy(
+    app: &AppHandle,
+    session_id: &str,
+    workspace: &Path,
+    mode: &str,
+    stage: &str,
+    reason: &str,
+    occupants: &[WorkspaceOccupant],
+) {
+    let _ = app.emit(
+        "task-workspace-occupancy",
+        serde_json::json!({
+            "clientSessionId": session_id,
+            "workspace": strip_windows_verbatim_prefix(workspace).display().to_string(),
+            "mode": mode,
+            "stage": stage,
+            "reason": reason,
+            "occupants": occupants,
+        }),
+    );
+}
+
+#[tauri::command]
+fn workspace_occupancy_status(
+    state: State<'_, AppState>,
+    workspace_path: Option<String>,
+) -> Result<WorkspaceOccupancyStatus, String> {
+    let root = workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| state.workspace_root.lock().ok()?.clone())
+        .ok_or_else(|| "尚未选择工作区目录".to_string())?;
+    let canonical = prefer_mapped_path(
+        root.canonicalize()
+            .map_err(|error| format!("无法解析工作区路径: {error}"))?,
+    );
+    let occupants = {
+        let _state_guard = state
+            .runtime_state_lock
+            .lock()
+            .map_err(|_| "运行时状态不可用".to_string())?;
+        let slots = state
+            .runtime_slots
+            .lock()
+            .map_err(|_| "运行时状态不可用".to_string())?;
+        occupants_for_workspace(&slots, "", &canonical)
+    };
+    let occupied = !occupants.is_empty();
+    let strict_isolation = strict_worktree_isolation_requested();
+    let readiness = if occupied || strict_isolation {
+        check_worktree_readiness(&canonical)
+    } else {
+        WorktreeReadiness::Ready
+    };
+    Ok(WorkspaceOccupancyStatus {
+        workspace: strip_windows_verbatim_prefix(&canonical).display().to_string(),
+        occupied,
+        worktree_ready: readiness == WorktreeReadiness::Ready,
+        worktree_reason: readiness.unavailable_reason().map(ToString::to_string),
+        strict_isolation,
+        occupants,
+    })
 }
 
 fn clear_runtime_launch_reservation(state: &AppState, session_id: &str) {
@@ -1411,7 +1968,10 @@ fn release_task_worktree(worktree: Option<TaskWorktree>) {
 /// The first live mutating task keeps `requested`. Read-only tasks and explicit
 /// primary-checkout git tasks (`prefer_primary`) share `requested` directly
 /// without spinning up an isolated worktree; concurrent mutating tasks get a
-/// linked worktree so they do not share one workspace write lease.
+/// linked worktree when git worktree isolation is available, and fall back to
+/// sharing `requested` when the directory is not a git repo (or git/commits are
+/// unavailable) unless `DDA_ISOLATE_ALL_TASKS=1` is set.
+#[cfg(test)]
 fn claim_task_workspace(
     state: &AppState,
     session_id: &str,
@@ -1419,64 +1979,165 @@ fn claim_task_workspace(
     prefer_primary: bool,
     read_only: bool,
 ) -> Result<PathBuf, String> {
-    let requested = requested.canonicalize()
-        .map_err(|error| format!("无法解析工作区路径: {error}"))?;
-    let (needs_worktree, occupied_for_prune) = {
-        let _state_guard = state.runtime_state_lock.lock()
-            .map_err(|_| "运行时状态不可用".to_string())?;
-        let mut slots = state.runtime_slots.lock()
-            .map_err(|_| "运行时状态不可用".to_string())?;
-        if !slots.contains_key(session_id) || slots.get(session_id).is_some_and(|slot| slot.cancel_requested) {
-            return Err("Cordis runtime 已在启动前取消".to_string());
-        }
-        if prefer_primary {
-            if let Some(slot) = slots.get_mut(session_id) {
-                slot.workspace_root = Some(requested.clone());
-                slot.read_only_workspace = read_only;
-            }
-            (false, Vec::new())
-        } else {
-            let occupied: Vec<PathBuf> = slots.values()
-                .filter(|other| other.session_id != session_id && !other.cancel_requested && !other.read_only_workspace)
-                .filter_map(|other| other.workspace_root.clone())
-                .collect();
-            if should_isolate_in_worktree(&requested, &occupied, false) {
-                (true, occupied)
-            } else if let Some(slot) = slots.get_mut(session_id) {
-                slot.workspace_root = Some(requested.clone());
-                slot.read_only_workspace = false;
-                (false, Vec::new())
-            } else {
-                return Err("Cordis runtime 已在启动前取消".to_string());
-            }
-        }
+    claim_task_workspace_detailed(
+        state,
+        session_id,
+        requested,
+        prefer_primary,
+        read_only,
+        strict_worktree_isolation_requested(),
+    )
+    .map(|outcome| outcome.path)
+    .map_err(|error| error.message)
+}
+
+fn claim_task_workspace_detailed(
+    state: &AppState,
+    session_id: &str,
+    requested: &Path,
+    prefer_primary: bool,
+    read_only: bool,
+    strict_isolation: bool,
+) -> Result<WorkspaceClaimOutcome, WorkspaceClaimError> {
+    let err_only = |message: String| WorkspaceClaimError {
+        message,
+        occupants: Vec::new(),
     };
-    if !needs_worktree {
-        return Ok(requested);
+    let requested = prefer_mapped_path(
+        requested
+            .canonicalize()
+            .map_err(|error| err_only(format!("无法解析工作区路径: {error}")))?,
+    );
+    if prefer_primary {
+        let _state_guard = state
+            .runtime_state_lock
+            .lock()
+            .map_err(|_| err_only("运行时状态不可用".to_string()))?;
+        let mut slots = state
+            .runtime_slots
+            .lock()
+            .map_err(|_| err_only("运行时状态不可用".to_string()))?;
+        let Some(slot) = slots.get_mut(session_id).filter(|slot| !slot.cancel_requested) else {
+            return Err(err_only("Cordis runtime 已在启动前取消".to_string()));
+        };
+        slot.workspace_root = Some(requested.clone());
+        slot.read_only_workspace = read_only;
+        return Ok(WorkspaceClaimOutcome {
+            path: requested,
+            shared_with_occupants: Vec::new(),
+            shared_reason: None,
+        });
     }
+
+    // Serialize worktree pruning + allocation + slot attachment across concurrent
+    // tasks so sibling launches never race on `.git/config.lock` or prune a
+    // freshly created worktree before its slot records ownership.
+    let _alloc_guard = state
+        .worktree_alloc_lock
+        .lock()
+        .map_err(|_| err_only("运行时状态不可用".to_string()))?;
+    let (occupied_for_prune, occupants) = {
+        let _state_guard = state
+            .runtime_state_lock
+            .lock()
+            .map_err(|_| err_only("运行时状态不可用".to_string()))?;
+        let mut slots = state
+            .runtime_slots
+            .lock()
+            .map_err(|_| err_only("运行时状态不可用".to_string()))?;
+        if !slots.contains_key(session_id)
+            || slots.get(session_id).is_some_and(|slot| slot.cancel_requested)
+        {
+            return Err(err_only("Cordis runtime 已在启动前取消".to_string()));
+        }
+        let occupied: Vec<PathBuf> = slots
+            .values()
+            .filter(|other| {
+                other.session_id != session_id
+                    && !other.cancel_requested
+                    && !other.read_only_workspace
+            })
+            .filter_map(|other| other.workspace_root.clone())
+            .collect();
+        let occupants = occupants_for_workspace(&slots, session_id, &requested);
+        if !should_isolate_in_worktree(&requested, &occupied, strict_isolation) {
+            let Some(slot) = slots.get_mut(session_id) else {
+                return Err(err_only("Cordis runtime 已在启动前取消".to_string()));
+            };
+            slot.workspace_root = Some(requested.clone());
+            slot.read_only_workspace = false;
+            return Ok(WorkspaceClaimOutcome {
+                path: requested,
+                shared_with_occupants: Vec::new(),
+                shared_reason: None,
+            });
+        }
+        (occupied, occupants)
+    };
+
     let _ = prune_stale_clean_worktrees(&requested, &occupied_for_prune);
-    let worktree = allocate_worktree(&requested, session_id)?;
-    let path = worktree.workspace.clone();
-    let attach = {
-        let state_guard = state.runtime_state_lock.lock();
-        let slots = state.runtime_slots.lock();
-        match (state_guard, slots) {
-            (Ok(_state_guard), Ok(mut slots)) => match slots.get_mut(session_id) {
-                Some(slot) if !slot.cancel_requested => {
-                    slot.workspace_root = Some(path.clone());
-                    slot.worktree = Some(worktree);
-                    Ok(())
+    match allocate_worktree(&requested, session_id) {
+        Ok(worktree) => {
+            let path = worktree.workspace.clone();
+            let attach = {
+                let state_guard = state.runtime_state_lock.lock();
+                let slots = state.runtime_slots.lock();
+                match (state_guard, slots) {
+                    (Ok(_state_guard), Ok(mut slots)) => match slots.get_mut(session_id) {
+                        Some(slot) if !slot.cancel_requested => {
+                            slot.workspace_root = Some(path.clone());
+                            slot.read_only_workspace = false;
+                            slot.worktree = Some(worktree);
+                            Ok(())
+                        }
+                        _ => Err(worktree),
+                    },
+                    _ => Err(worktree),
                 }
-                _ => Err(worktree),
-            },
-            _ => Err(worktree),
+            };
+            if let Err(worktree) = attach {
+                release_task_worktree(Some(worktree));
+                return Err(err_only("Cordis runtime 已在启动前取消".to_string()));
+            }
+            Ok(WorkspaceClaimOutcome {
+                path,
+                shared_with_occupants: Vec::new(),
+                shared_reason: None,
+            })
         }
-    };
-    if let Err(worktree) = attach {
-        release_task_worktree(Some(worktree));
-        return Err("Cordis runtime 已在启动前取消".to_string());
+        Err(reason) => {
+            let detailed = append_occupant_info(&reason, &occupants, unix_time_ms());
+            if strict_isolation {
+                return Err(WorkspaceClaimError {
+                    message: detailed,
+                    occupants,
+                });
+            }
+            append_desktop_log(&format!(
+                "task worktree unavailable session={session_id} workspace={} reason={detailed}; sharing primary workspace",
+                requested.display()
+            ));
+            let _state_guard = state
+                .runtime_state_lock
+                .lock()
+                .map_err(|_| err_only("运行时状态不可用".to_string()))?;
+            let mut slots = state
+                .runtime_slots
+                .lock()
+                .map_err(|_| err_only("运行时状态不可用".to_string()))?;
+            let Some(slot) = slots.get_mut(session_id).filter(|slot| !slot.cancel_requested) else {
+                return Err(err_only("Cordis runtime 已在启动前取消".to_string()));
+            };
+            slot.workspace_root = Some(requested.clone());
+            slot.read_only_workspace = false;
+            slot.worktree = None;
+            Ok(WorkspaceClaimOutcome {
+                path: requested,
+                shared_with_occupants: occupants,
+                shared_reason: Some(reason),
+            })
+        }
     }
-    Ok(path)
 }
 
 fn task_worktree_info(state: &AppState, session_id: &str) -> Option<TaskWorktree> {
@@ -1494,6 +2155,45 @@ async fn runtime_snapshot(app: AppHandle, state: State<'_, AppState>) -> Result<
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || runtime_snapshot_impl(app, &state))
         .await.map_err(|error| error.to_string())?
+}
+
+fn parse_desktop_app_version_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn resolve_desktop_app_version_from_dirs(exe_dir: Option<&Path>, resource_dir: Option<&Path>) -> String {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("app-version.txt"));
+    }
+    if let Some(dir) = resource_dir {
+        candidates.push(dir.join("app-version.txt"));
+    }
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Some(version) = parse_desktop_app_version_text(&raw) {
+                return version;
+            }
+        }
+    }
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+fn resolve_desktop_app_version(resource_dir: Option<&Path>) -> String {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf));
+    resolve_desktop_app_version_from_dirs(exe_dir.as_deref(), resource_dir)
 }
 
 fn runtime_snapshot_impl(app: AppHandle, state: &AppState) -> Result<RuntimeSnapshot, String> {
@@ -1534,7 +2234,7 @@ fn runtime_snapshot_impl(app: AppHandle, state: &AppState) -> Result<RuntimeSnap
     Ok(RuntimeSnapshot {
         release_channel,
         platform: "WINDOWS",
-        version: env!("CARGO_PKG_VERSION"),
+        version: resolve_desktop_app_version(resource_dir.as_deref()),
         read_only: false,
         workspace_read: true,
         command_execution: true,
@@ -1732,6 +2432,49 @@ async fn list_thread_events(app: AppHandle, thread_id: String, limit: Option<u32
         if let Some(before) = before.as_deref() { args.extend(["--before", before]); }
         run_runtime_json(&app, &args)
     }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn diagnose_task_error_index(app: AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_runtime_json(&app, &["diagnose", "--list-errors", "true"])
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn diagnose_task_preview(
+    app: AppHandle,
+    thread_id: Option<String>,
+    run_id: Option<String>,
+) -> Result<Value, String> {
+    let thread_id = thread_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let run_id = run_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if thread_id.is_none() && run_id.is_none() {
+        return Err("DIAGNOSE_TARGET_REQUIRED".to_string());
+    }
+    if thread_id.as_ref().is_some_and(|value| value.len() > 240)
+        || run_id.as_ref().is_some_and(|value| value.len() > 240)
+    {
+        return Err("DIAGNOSE_TARGET_INVALID".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut args = vec!["diagnose", "--full", "true"];
+        if let Some(ref tid) = thread_id {
+            args.extend(["--thread-id", tid.as_str()]);
+        }
+        if let Some(ref rid) = run_id {
+            args.extend(["--run-id", rid.as_str()]);
+        }
+        run_runtime_json(&app, &args)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -2882,8 +3625,10 @@ async fn run_model_task(
     state: State<'_, AppState>,
     prompt: String,
     model: Option<String>,
+    reasoning_effort: Option<String>,
     thread_id: Option<String>,
     resume: Option<bool>,
+    force_resume: Option<bool>,
     verification_only: Option<bool>,
     max_tool_rounds: Option<u32>,
     max_tokens: Option<u32>,
@@ -2925,8 +3670,10 @@ async fn run_model_task(
             effective_prompt,
             image_list,
             model,
+            reasoning_effort,
             thread_id,
             resume,
+            force_resume,
             verification_only,
             max_tool_rounds,
             max_tokens,
@@ -2996,32 +3743,61 @@ fn prepare_project_workspace(
     root: &Path,
     prefer_primary: bool,
     read_only: bool,
-) -> Result<PathBuf, String> {
-    let requested = if root.as_os_str().is_empty() {
-        ensure_default_workspace(app, state)?
-    } else {
-        normalize_existing_dir(root.to_path_buf()).map_err(|error| error.to_string())?
+    preflight_occupancy_notified: bool,
+) -> Result<WorkspaceClaimOutcome, WorkspaceClaimError> {
+    let err_only = |message: String| WorkspaceClaimError {
+        message,
+        occupants: Vec::new(),
     };
-    if !requested.is_dir() { return Err("工作区路径不是目录".to_string()); }
-    let root = claim_task_workspace(state, session_id, &requested, prefer_primary, read_only)?;
+    let requested = if root.as_os_str().is_empty() {
+        ensure_default_workspace(app, state).map_err(err_only)?
+    } else {
+        normalize_existing_dir(root.to_path_buf()).map_err(|error| err_only(error.to_string()))?
+    };
+    if !requested.is_dir() {
+        return Err(err_only("工作区路径不是目录".to_string()));
+    }
+    let outcome = claim_task_workspace_detailed(
+        state,
+        session_id,
+        &requested,
+        prefer_primary,
+        read_only,
+        strict_worktree_isolation_requested(),
+    )?;
+    if !outcome.shared_with_occupants.is_empty() && !preflight_occupancy_notified {
+        let reason = outcome
+            .shared_reason
+            .as_deref()
+            .unwrap_or("目录无法创建独立 worktree，正在与并发任务共享主目录。");
+        emit_task_workspace_occupancy(
+            app,
+            session_id,
+            &outcome.path,
+            "shared_primary",
+            "workspace_claim",
+            reason,
+            &outcome.shared_with_occupants,
+        );
+    }
     if let Some(wt) = task_worktree_info(state, session_id) {
         append_desktop_log(&format!(
             "task worktree session={session_id} path={} branch={} primary={} primary_dirty_count={}",
-            root.display(),
+            outcome.path.display(),
             wt.branch,
             wt.primary.display(),
             wt.primary_dirty_count
         ));
         let _ = app.emit("task-worktree", serde_json::json!({
             "clientSessionId": session_id,
-            "path": root.display().to_string(),
+            "path": outcome.path.display().to_string(),
             "branch": wt.branch,
             "primary": wt.primary.display().to_string(),
             "baseCommit": wt.base_commit,
             "primaryDirtyCount": wt.primary_dirty_count,
         }));
     }
-    Ok(root)
+    Ok(outcome)
 }
 
 fn run_model_task_blocking(
@@ -3032,8 +3808,10 @@ fn run_model_task_blocking(
     prompt: String,
     images: Vec<RuntimeImageInput>,
     model: Option<String>,
+    reasoning_effort: Option<String>,
     thread_id: Option<String>,
     resume: Option<bool>,
+    force_resume: Option<bool>,
     verification_only: Option<bool>,
     max_tool_rounds: Option<u32>,
     max_tokens: Option<u32>,
@@ -3051,8 +3829,70 @@ fn run_model_task_blocking(
     validate_release_mode(&channel, execution_mode.as_deref())?;
     // Capture the selected directory as an identity only. A chat can start
     // without a project, including when the last checkout has disappeared.
-    let root = workspace_path.as_deref().map(str::trim).filter(|value| !value.is_empty())
-        .map(PathBuf::from).or_else(|| state.workspace_root.lock().ok()?.clone()).unwrap_or_default();
+    let root = workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            state
+                .workspace_root
+                .lock()
+                .ok()?
+                .clone()
+                .filter(|dir| dir.is_dir())
+        })
+        .unwrap_or_default();
+    record_slot_launch_context(&state, &session_id, thread_id.as_deref(), &prompt);
+    let mut preflight_occupancy_notified = false;
+    if !root.as_os_str().is_empty() && root.is_dir() {
+        match preflight_workspace_occupancy(
+            &state,
+            &session_id,
+            &root,
+            strict_worktree_isolation_requested(),
+        ) {
+            Ok(WorkspacePreflightOutcome::Clear) => {}
+            Ok(WorkspacePreflightOutcome::SharedPrimary {
+                workspace,
+                reason,
+                occupants,
+            }) => {
+                let summary = format_workspace_occupants(&occupants, unix_time_ms());
+                append_desktop_log(&format!(
+                    "workspace occupancy preflight session={session_id} workspace={} mode=shared_primary occupants={summary}",
+                    workspace.display()
+                ));
+                emit_task_workspace_occupancy(
+                    &app,
+                    &session_id,
+                    &workspace,
+                    "shared_primary",
+                    "startup_preflight",
+                    &reason,
+                    &occupants,
+                );
+                preflight_occupancy_notified = true;
+            }
+            Err(blocked) => {
+                append_desktop_log(&format!(
+                    "workspace occupancy preflight blocked session={session_id} workspace={} message={}",
+                    blocked.workspace.display(),
+                    blocked.message
+                ));
+                emit_task_workspace_occupancy(
+                    &app,
+                    &session_id,
+                    &blocked.workspace,
+                    "blocked",
+                    "startup_preflight",
+                    &blocked.reason,
+                    &blocked.occupants,
+                );
+                return Err(blocked.message);
+            }
+        }
+    }
     let runtime = runtime_entrypoint(&app)?;
     let _ = app.emit("context-sidecar-status", &local_context_status());
     let resource_dir = app.path().resource_dir().ok();
@@ -3132,26 +3972,33 @@ fn run_model_task_blocking(
         command.arg("--model").arg(&model);
         command.arg("--executor-model").arg(&model);
     }
+    if let Some(effort) = normalize_reasoning_effort(reasoning_effort, true)? {
+        command.arg("--reasoning-effort").arg(&effort);
+    }
     let has_thread_id = thread_id
         .as_ref()
         .is_some_and(|value| !value.trim().is_empty());
     if let Some(thread_id) = thread_id.filter(|value| !value.trim().is_empty()) {
         command.arg("--thread-id").arg(thread_id);
     }
-    if resume == Some(true) {
+    let effective_resume = resume == Some(true) || force_resume == Some(true);
+    if effective_resume {
         if !has_thread_id {
             return Err("恢复任务必须指定 Thread".to_string());
         }
         command.arg("--resume");
     }
+    if force_resume == Some(true) {
+        command.arg("--force-resume");
+    }
     if verification_only == Some(true) {
-        if resume != Some(true) || !has_thread_id {
+        if !effective_resume || !has_thread_id {
             return Err("仅重试验证必须基于可恢复 Thread".to_string());
         }
         command.arg("--verification-only");
     }
     if let Some(value) = max_tool_rounds {
-        if !(1..=64).contains(&value) { return Err("工具轮数上限必须在 1 到 64 之间".to_string()); }
+        if value == 0 { return Err("工具轮数上限必须大于 0".to_string()); }
         command.arg("--max-tool-rounds").arg(value.to_string());
     }
     if let Some(value) = max_tokens {
@@ -3312,10 +4159,27 @@ fn run_model_task_blocking(
                             let read_only = event["payload"]["readOnly"].as_bool().unwrap_or(false);
                             // Resolve only the parent-owned launch directory, once per task slot.
                             let result = match &claimed_workspace {
-                                Some(path) => Ok(path.clone()),
-                                None => prepare_project_workspace(&app, &state, &session_id, &root, prefer_primary, read_only),
+                                Some(path) => Ok(WorkspaceClaimOutcome {
+                                    path: path.clone(),
+                                    shared_with_occupants: Vec::new(),
+                                    shared_reason: None,
+                                }),
+                                None => prepare_project_workspace(
+                                    &app,
+                                    &state,
+                                    &session_id,
+                                    &root,
+                                    prefer_primary,
+                                    read_only,
+                                    preflight_occupancy_notified,
+                                ),
                             };
-                            if let Ok(path) = &result { claimed_workspace = Some(path.clone()); }
+                            if let Ok(outcome) = &result {
+                                claimed_workspace = Some(outcome.path.clone());
+                                if !outcome.shared_with_occupants.is_empty() {
+                                    preflight_occupancy_notified = true;
+                                }
+                            }
                             let worktree_json = if result.is_ok() {
                                 task_worktree_info(&state, &session_id).map(|wt| serde_json::json!({
                                     "branch": wt.branch,
@@ -3326,10 +4190,46 @@ fn run_model_task_blocking(
                             } else {
                                 None
                             };
-                            let reply = serde_json::json!({
-                                "type": "workspace.claim_result", "requestId": event["payload"]["requestId"],
-                                "path": result.as_ref().ok(), "worktree": worktree_json, "error": result.as_ref().err()
-                            });
+                            let reply = match &result {
+                                Ok(outcome) => serde_json::json!({
+                                    "type": "workspace.claim_result",
+                                    "requestId": event["payload"]["requestId"],
+                                    "path": &outcome.path,
+                                    "worktree": worktree_json,
+                                    "sharedWithOccupants": if outcome.shared_with_occupants.is_empty() {
+                                        Value::Null
+                                    } else {
+                                        serde_json::json!(&outcome.shared_with_occupants)
+                                    },
+                                    "sharedReason": &outcome.shared_reason,
+                                    "error": Value::Null,
+                                }),
+                                Err(error) => {
+                                    if !error.occupants.is_empty() {
+                                        emit_task_workspace_occupancy(
+                                            &app,
+                                            &session_id,
+                                            &root,
+                                            "blocked",
+                                            "workspace_claim",
+                                            &error.message,
+                                            &error.occupants,
+                                        );
+                                    }
+                                    serde_json::json!({
+                                        "type": "workspace.claim_result",
+                                        "requestId": event["payload"]["requestId"],
+                                        "path": Value::Null,
+                                        "worktree": Value::Null,
+                                        "error": &error.message,
+                                        "occupants": if error.occupants.is_empty() {
+                                            Value::Null
+                                        } else {
+                                            serde_json::json!(&error.occupants)
+                                        },
+                                    })
+                                }
+                            };
                             if let Ok(mut slots) = state.runtime_slots.lock() {
                                 if let Some(input) = slots.get_mut(&session_id)
                                     .filter(|slot| slot.pid == Some(pid)).and_then(|slot| slot.stdin.as_mut()) {
@@ -4107,27 +5007,28 @@ fn normalize_existing_dir(candidate: PathBuf) -> Result<PathBuf, std::io::Error>
 fn prefer_mapped_path(candidate: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
-        let Some((candidate_root, suffix)) = unc_root_and_suffix(&candidate) else {
-            return candidate;
-        };
-        for drive in mapped_drive_letters() {
-            let drive_root = PathBuf::from(format!("{drive}:\\"));
-            let Ok(resolved_drive_root) = drive_root.canonicalize() else {
-                continue;
-            };
-            let Some((resolved_root, _)) = unc_root_and_suffix(&resolved_drive_root) else {
-                continue;
-            };
-            if normalize_windows_path(&resolved_root) == normalize_windows_path(&candidate_root) {
-                let tail = if suffix.is_empty() {
-                    "\\".to_string()
-                } else {
-                    suffix
+        if let Some((candidate_root, suffix)) = unc_root_and_suffix(&candidate) {
+            for drive in mapped_drive_letters() {
+                let drive_root = PathBuf::from(format!("{drive}:\\"));
+                let Ok(resolved_drive_root) = drive_root.canonicalize() else {
+                    continue;
                 };
-                return PathBuf::from(format!("{drive}:{tail}"));
+                let Some((resolved_root, _)) = unc_root_and_suffix(&resolved_drive_root) else {
+                    continue;
+                };
+                if normalize_windows_path(&resolved_root) == normalize_windows_path(&candidate_root) {
+                    let tail = if suffix.is_empty() {
+                        "\\".to_string()
+                    } else {
+                        suffix
+                    };
+                    return PathBuf::from(format!("{drive}:{tail}"));
+                }
             }
         }
+        return strip_windows_verbatim_prefix(&candidate);
     }
+    #[cfg(not(windows))]
     candidate
 }
 
@@ -4170,6 +5071,9 @@ fn normalize_windows_path(value: &str) -> String {
 #[cfg(windows)]
 fn unc_root_and_suffix(path: &Path) -> Option<(String, String)> {
     let raw = path.to_string_lossy().replace('/', "\\");
+    if raw.starts_with(r"\\?\") && !raw.starts_with(r"\\?\UNC\") {
+        return None;
+    }
     let without_device_prefix = raw
         .strip_prefix(r"\\?\UNC\")
         .map(|rest| format!(r"\\{rest}"))
@@ -4710,12 +5614,21 @@ fn runtime_command_for(
         "DDA_RELEASE_CHANNEL",
         desktop_release_channel().unwrap_or_else(|_| "INVALID_CHANNEL".to_string()),
     );
+    command.env("DDA_APP_VERSION", resolve_desktop_app_version(resource_dir));
     windows_proxy::apply_windows_system_proxy_env(&mut command);
     let cells_enabled = load_desktop_settings()
         .map(|settings| settings.experimental_code_cells)
         .unwrap_or(false);
     let plan = plan_desktop_spawn_env(cells_enabled, mode, local_app_data_dir().as_deref());
     apply_desktop_spawn_env(&mut command, &plan);
+    for (env_name, secret_value) in load_provider_secrets_map() {
+        let host_has_value = std::env::var_os(&env_name)
+            .map(|v| !v.to_string_lossy().trim().is_empty())
+            .unwrap_or(false);
+        if !host_has_value {
+            command.env(env_name, secret_value);
+        }
+    }
     if let Some(parent) = runtime.parent().and_then(Path::parent) {
         // Keep module resolution and any relative runtime data anchored at the
         // bundled runtime directory when the app is started from a shortcut.
@@ -4732,12 +5645,27 @@ fn workspace_root_label(root: &Path) -> String {
 }
 
 fn is_ephemeral_default_workspace(path: &Path) -> bool {
-    let normalized = path
+    let raw = path
         .to_string_lossy()
         .replace('\\', "/")
         .trim_end_matches('/')
         .to_ascii_lowercase();
-    if normalized.starts_with("c:/windows") || normalized == "c:" {
+    let normalized = if let Some(rest) = raw.strip_prefix("//?/unc/") {
+        format!("//{rest}")
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        raw
+    };
+    let bytes = normalized.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    if normalized.starts_with("c:/windows")
+        || normalized.ends_with("/windows")
+        || normalized.contains("/windows/")
+        || normalized == "c:/users"
+    {
         return true;
     }
     if normalized.ends_with("/program files")
@@ -4747,11 +5675,8 @@ fn is_ephemeral_default_workspace(path: &Path) -> bool {
     {
         return true;
     }
-    if normalized.ends_with("/appdata/local/dda")
-        || normalized.contains("/appdata/local/dda/")
-        || normalized.contains("/appdata/local/hmcodex")
-        || normalized.contains("/appdata/roaming/hmcodex")
-        || normalized.contains("/appdata/local/temp/")
+    if normalized.ends_with("/appdata")
+        || normalized.contains("/appdata/")
         || normalized.contains("/desktop-builds/")
     {
         return true;
@@ -4759,6 +5684,45 @@ fn is_ephemeral_default_workspace(path: &Path) -> bool {
     normalized
         .split('/')
         .any(|part| part == "target" || part == "cargo-target" || part == "node_modules" || part.starts_with("target-"))
+}
+
+fn ensure_user_default_workspace_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        if !home.is_empty() {
+            let home = PathBuf::from(home);
+            let docs = home.join("Documents");
+            if docs.is_dir() {
+                candidates.push(docs.join("dda-workspace"));
+            }
+            candidates.push(home.join("dda-workspace"));
+        }
+    }
+    candidates.push(std::env::temp_dir().join("dda-workspace"));
+    for dir in candidates {
+        if fs::create_dir_all(&dir).is_ok() {
+            if let Ok(resolved) = normalize_existing_dir(dir.clone()) {
+                return Some(resolved);
+            }
+            if dir.is_dir() {
+                return Some(dir);
+            }
+        }
+    }
+    None
+}
+
+fn is_user_profile_root(path: &Path) -> bool {
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+        return false;
+    };
+    if home.is_empty() {
+        return false;
+    }
+    let home_path = PathBuf::from(home);
+    let left = task_worktree::directory_key(path);
+    let right = task_worktree::directory_key(&home_path);
+    left.is_some() && left == right
 }
 
 fn default_workspace_root(app: &AppHandle) -> Result<PathBuf, String> {
@@ -4770,9 +5734,11 @@ fn default_workspace_root(app: &AppHandle) -> Result<PathBuf, String> {
         }
     }
 
-    let mut candidates = Vec::with_capacity(12);
+    let mut repo_candidates = Vec::with_capacity(12);
+    let mut direct_cwd = None;
     if let Ok(current) = std::env::current_dir() {
-        candidates.extend([
+        direct_cwd = Some(current.clone());
+        repo_candidates.extend([
             current.clone(),
             current.join(".."),
             current.join("../.."),
@@ -4782,7 +5748,7 @@ fn default_workspace_root(app: &AppHandle) -> Result<PathBuf, String> {
     }
     if let Ok(executable) = std::env::current_exe() {
         if let Some(parent) = executable.parent() {
-            candidates.extend([
+            repo_candidates.extend([
                 parent.to_path_buf(),
                 parent.join(".."),
                 parent.join("../.."),
@@ -4792,19 +5758,15 @@ fn default_workspace_root(app: &AppHandle) -> Result<PathBuf, String> {
         }
     }
     if let Ok(resource_dir) = app.path().resource_dir() {
-        candidates.push(resource_dir);
+        repo_candidates.push(resource_dir);
     }
 
-    let mut fallback = None;
-    for candidate in candidates {
+    for candidate in repo_candidates {
         let Ok(resolved) = candidate.canonicalize().map(prefer_mapped_path) else {
             continue;
         };
         if !resolved.is_dir() || is_ephemeral_default_workspace(&resolved) {
             continue;
-        }
-        if fallback.is_none() {
-            fallback = Some(resolved.clone());
         }
         let looks_like_repo_root = resolved.join(".git").exists()
             || (resolved.join("desktop").is_dir() && resolved.join("runtime").is_dir())
@@ -4813,9 +5775,23 @@ fn default_workspace_root(app: &AppHandle) -> Result<PathBuf, String> {
             return Ok(resolved);
         }
     }
-    fallback.ok_or_else(|| {
-        "找不到默认工作区，请设置 DDA_WORKSPACE_ROOT 或点击“打开项目”".to_string()
-    })
+
+    if let Some(cwd) = direct_cwd {
+        if let Ok(resolved) = cwd.canonicalize().map(prefer_mapped_path) {
+            if resolved.is_dir()
+                && !is_ephemeral_default_workspace(&resolved)
+                && !is_user_profile_root(&resolved)
+            {
+                return Ok(resolved);
+            }
+        }
+    }
+
+    if let Some(created) = ensure_user_default_workspace_dir() {
+        return Ok(created);
+    }
+
+    Err("找不到默认工作区，请设置 DDA_WORKSPACE_ROOT 或点击“打开项目”".to_string())
 }
 
 fn ensure_default_workspace(app: &AppHandle, state: &AppState) -> Result<PathBuf, String> {
@@ -4825,14 +5801,16 @@ fn ensure_default_workspace(app: &AppHandle, state: &AppState) -> Result<PathBuf
         .map_err(|_| "工作区状态不可用".to_string())?
         .clone()
     {
-        return Ok(root);
+        if root.is_dir() {
+            return Ok(root);
+        }
     }
     let root = default_workspace_root(app)?;
     let mut workspace_root = state
         .workspace_root
         .lock()
         .map_err(|_| "工作区状态不可用".to_string())?;
-    if workspace_root.is_none() {
+    if workspace_root.as_ref().map_or(true, |existing| !existing.is_dir()) {
         *workspace_root = Some(root.clone());
     }
     Ok(workspace_root.clone().unwrap_or(root))
@@ -5004,6 +5982,7 @@ fn admit_side_process(app: &AppHandle, args: &[&str]) -> Result<(), String> {
 
 fn is_history_read(args: &[&str]) -> bool {
     args.first() == Some(&"thread-events")
+        || args.first() == Some(&"diagnose")
         || (args.first() == Some(&"dashboard") && args.windows(2).any(|pair| pair == ["--summary", "true"]))
         || (args.first() == Some(&"thread")
             && args.windows(2).any(|pair| pair == ["--summary", "true"])
@@ -5634,6 +6613,260 @@ ConvertTo-Json -InputObject @($out) -Compress
     }
 }
 
+fn resolve_reveal_target(
+    raw_path: &str,
+    workspace_root: Option<&Path>,
+    desktop_builds_root: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return Err("产物路径为空或过长".to_string());
+    }
+    if trimmed.chars().any(|ch| ch.is_control() || ch == '"') {
+        return Err("产物路径包含非法字符".to_string());
+    }
+    let candidate = {
+        let input = PathBuf::from(trimmed);
+        if input.is_absolute() {
+            input
+        } else if let Some(root) = workspace_root {
+            root.join(input)
+        } else {
+            return Err("未绑定工作区，无法解析相对路径".to_string());
+        }
+    };
+    let canonical = fs::canonicalize(&candidate)
+        .map_err(|_| "目标产物文件或目录不存在".to_string())?;
+    let mut allowed = false;
+    if let Some(root) = workspace_root {
+        if let Ok(canonical_root) = fs::canonicalize(root) {
+            if canonical.starts_with(&canonical_root) {
+                allowed = true;
+            }
+        }
+    }
+    if !allowed {
+        if let Some(builds_root) = desktop_builds_root {
+            if let Ok(canonical_builds) = fs::canonicalize(builds_root) {
+                if canonical.starts_with(&canonical_builds) {
+                    allowed = true;
+                }
+            }
+        }
+    }
+    if !allowed {
+        return Err("仅允许打开当前工作区或本地构建产物目录".to_string());
+    }
+    Ok(canonical)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceMediaFile {
+    relative_path: String,
+    mime_type: String,
+    base64_data: String,
+    total_bytes: u64,
+}
+
+fn encode_base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | (bytes[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = (bytes[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+fn read_workspace_media_impl(
+    root: Option<&Path>,
+    relative_path: &str,
+) -> Result<WorkspaceMediaFile, String> {
+    let root = root.ok_or_else(|| "尚未授权工作区".to_string())?;
+    let resolved = resolve_within(root, relative_path)?;
+    let metadata =
+        fs::metadata(&resolved).map_err(|error| format!("无法读取媒体文件元数据: {error}"))?;
+    if !metadata.is_file() {
+        return Err("目标路径不是文件".to_string());
+    }
+    let ext = resolved
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime_type = match ext.as_str() {
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        _ => return Err("内置媒体预览仅支持 .mp4 或 .webm 视频文件".to_string()),
+    };
+    if metadata.len() > MAX_MEDIA_PREVIEW_BYTES {
+        return Err(format!(
+            "视频体积超过内置预览上限（{} MB），请使用系统播放器打开",
+            MAX_MEDIA_PREVIEW_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = fs::read(&resolved).map_err(|error| format!("无法读取视频文件: {error}"))?;
+    Ok(WorkspaceMediaFile {
+        relative_path: path_for_contract(Path::new(relative_path)),
+        mime_type: mime_type.to_string(),
+        base64_data: encode_base64_standard(&bytes),
+        total_bytes: metadata.len(),
+    })
+}
+
+#[tauri::command]
+async fn read_workspace_media(
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<WorkspaceMediaFile, String> {
+    let root = state
+        .workspace_root
+        .lock()
+        .map_err(|_| "工作区状态不可用".to_string())?
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        read_workspace_media_impl(root.as_deref(), &relative_path)
+    })
+    .await
+    .map_err(|error| format!("读取媒体任务失败: {error}"))?
+}
+
+fn validate_openable_artifact_extension(path: &Path) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mp4" | "webm" | "html" | "htm" | "srt" | "pptx" | "pdf" | "docx" | "xlsx" | "png"
+        | "jpg" | "jpeg" | "svg" | "md" | "txt" | "json" => Ok(()),
+        _ => Err(
+            "为安全起见，仅支持直接打开媒体、文档或预览产物，不支持直接运行可执行文件或脚本"
+                .to_string(),
+        ),
+    }
+}
+
+#[tauri::command]
+fn open_artifact_path(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let workspace_root = state
+        .workspace_root
+        .lock()
+        .map_err(|_| "工作区状态不可用".to_string())?
+        .clone();
+    let desktop_builds_root = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(|local| PathBuf::from(local).join("dda").join("desktop-builds"));
+    let canonical = resolve_reveal_target(
+        &path,
+        workspace_root.as_deref(),
+        desktop_builds_root.as_deref(),
+    )?;
+    if !canonical.is_file() {
+        return Err("目标路径不是可打开的文件".to_string());
+    }
+    validate_openable_artifact_extension(&canonical)?;
+    #[cfg(windows)]
+    {
+        let clean = strip_windows_verbatim_prefix(&canonical).display().to_string();
+        Command::new("explorer.exe")
+            .arg(&clean)
+            .spawn()
+            .map_err(|error| format!("无法打开产物文件: {error}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|error| format!("无法打开产物文件: {error}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|error| format!("无法打开产物文件: {error}"))?;
+        return Ok(());
+    }
+}
+
+#[tauri::command]
+fn reveal_in_file_manager(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let workspace_root = state
+        .workspace_root
+        .lock()
+        .map_err(|_| "工作区状态不可用".to_string())?
+        .clone();
+    let desktop_builds_root = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(|local| PathBuf::from(local).join("dda").join("desktop-builds"));
+    let canonical = resolve_reveal_target(
+        &path,
+        workspace_root.as_deref(),
+        desktop_builds_root.as_deref(),
+    )?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let clean = strip_windows_verbatim_prefix(&canonical).display().to_string();
+        let mut command = Command::new("explorer.exe");
+        if canonical.is_file() {
+            command.raw_arg(format!("/select,\"{clean}\""));
+        } else {
+            command.arg(&clean);
+        }
+        command
+            .spawn()
+            .map_err(|error| format!("无法启动文件资源管理器: {error}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("-R")
+            .arg(&canonical)
+            .spawn()
+            .map_err(|error| format!("无法打开 Finder: {error}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if canonical.is_file() {
+            canonical.parent().unwrap_or(&canonical)
+        } else {
+            &canonical
+        };
+        Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|error| format!("无法打开文件管理器: {error}"))?;
+        return Ok(());
+    }
+}
+
 #[tauri::command]
 async fn access_mode() -> Result<computer_access::AccessStatus, String> {
     Ok(computer_access::access_mode())
@@ -5663,13 +6896,229 @@ fn verify_main_window(app: &tauri::App) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConflictingDesktopInstance {
+    pid: u32,
+    executable: Option<PathBuf>,
+    privilege_mismatch: bool,
+}
+
+fn is_webview_profile_conflict_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("0x8007139f") || lower.contains("0x800700aa")
+}
+
+fn is_cargo_target_executable(exe_path: Option<&Path>) -> bool {
+    let Some(path) = exe_path else {
+        return false;
+    };
+    let normalized = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    normalized.contains("/src-tauri/target/")
+        || normalized.contains("/cargo-target/")
+        || normalized.contains("/cargo-target-")
+        || normalized.contains("/target/debug/")
+        || normalized.contains("/target/release/")
+        || normalized.contains("/target/x86_64-")
+        || normalized.contains("/target/aarch64-")
+}
+
+fn format_webview_failure_message(
+    detail: &str,
+    exe_path: Option<&Path>,
+    conflict: Option<&ConflictingDesktopInstance>,
+) -> String {
+    let header = format!(
+        "dda 无法创建 WebView2 窗口。\n\nThe WebView2 window could not be created: {detail}\n\n"
+    );
+    if is_webview_profile_conflict_error(detail) || conflict.is_some() {
+        if let Some(instance) = conflict {
+            let privilege_note = if instance.privilege_mismatch {
+                "（不同权限级别，如管理员权限 / different privilege level, e.g. Administrator）"
+            } else {
+                ""
+            };
+            let path_line = instance
+                .executable
+                .as_deref()
+                .map(|exe| {
+                    format!(
+                        "\n现有进程路径 / Existing executable: {}",
+                        strip_windows_verbatim_prefix(exe).display()
+                    )
+                })
+                .unwrap_or_default();
+            return format!(
+                "{header}检测到已有另一个 dda 实例正在占用 WebView2 数据目录（PID {}{privilege_note}）。{path_line}\n\n\
+                 WebView2 不支持不同权限级别（管理员 vs 普通用户）、不同版本或不同浏览器参数的实例共享 %LOCALAPPDATA%\\com.hmcodex.desktop\\EBWebView。\n\
+                 请先关闭已打开的旧 dda 窗口（无响应时可在任务管理器结束 dda-desktop.exe），再统一使用普通用户权限通过 desktop\\launch.cmd 或暂存目录重新启动。\n\
+                 Another dda instance is already using the WebView2 data folder with incompatible privileges (Administrator vs. standard user), version, or browser arguments. Close the existing dda window first and relaunch with consistent standard user privileges.",
+                instance.pid
+            );
+        }
+        return format!(
+            "{header}检测到 WebView2 数据目录（%LOCALAPPDATA%\\com.hmcodex.desktop\\EBWebView）正被另一个 dda 实例或残留的 msedgewebview2.exe 以不兼容的权限级别（管理员 vs 普通用户）、版本或启动参数占用。\n\
+             请先关闭已打开的旧 dda 窗口（必要时在任务管理器结束残留的 dda-desktop.exe / msedgewebview2.exe），再统一以普通用户权限重新启动。\n\
+             The WebView2 data folder is already in use with incompatible privileges (Administrator vs. standard user), version, or browser arguments. Close any existing dda window or residual process and relaunch with consistent user privileges."
+        );
+    }
+    if is_cargo_target_executable(exe_path) {
+        return format!(
+            "{header}请使用 desktop\\launch.cmd 启动已暂存的构建，不要直接运行沙箱 target 目录中的 dda-desktop.exe。\n\
+             Start the staged build with desktop\\launch.cmd instead of the sandboxed target folder."
+        );
+    }
+    format!(
+        "{header}请确认 Microsoft Edge WebView2 Runtime 已正常安装，且当前用户对 %LOCALAPPDATA%\\com.hmcodex.desktop\\EBWebView 拥有读写权限（也可尝试通过 desktop\\launch.cmd 启动）。\n\
+         Ensure Microsoft Edge WebView2 Runtime is installed and %LOCALAPPDATA%\\com.hmcodex.desktop\\EBWebView is writable by the current user."
+    )
+}
+
+#[cfg(windows)]
+mod webview_conflict_win32 {
+    use super::ConflictingDesktopInstance;
+    use std::ffi::c_void;
+    use std::path::{Path, PathBuf};
+
+    type BOOL = i32;
+    type HWND = *mut c_void;
+    type HANDLE = *mut c_void;
+    type LPARAM = isize;
+    type EnumWindowsProc = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
+
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(lp_enum_func: EnumWindowsProc, l_param: LPARAM) -> BOOL;
+        fn IsWindowVisible(h_wnd: HWND) -> BOOL;
+        fn GetWindowThreadProcessId(h_wnd: HWND, lpdw_process_id: *mut u32) -> u32;
+        fn GetClassNameW(h_wnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn ShowWindow(h_wnd: HWND, n_cmd_show: i32) -> BOOL;
+        fn SetForegroundWindow(h_wnd: HWND) -> BOOL;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: BOOL, dw_process_id: u32) -> HANDLE;
+        fn QueryFullProcessImageNameW(
+            h_process: HANDLE,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> BOOL;
+        fn CloseHandle(h_object: HANDLE) -> BOOL;
+    }
+
+    struct SearchState {
+        current_pid: u32,
+        found_hwnd: HWND,
+        found: Option<ConflictingDesktopInstance>,
+    }
+
+    unsafe fn query_process_image_path(pid: u32) -> Option<PathBuf> {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(handle);
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        let path_str = String::from_utf16_lossy(&buf[..size as usize]);
+        Some(PathBuf::from(path_str))
+    }
+
+    unsafe fn has_privilege_mismatch(pid: u32) -> bool {
+        let handle = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
+        if handle.is_null() {
+            true
+        } else {
+            CloseHandle(handle);
+            false
+        }
+    }
+
+    unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam as *mut SearchState);
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut window_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut window_pid);
+        if window_pid == 0 || window_pid == state.current_pid {
+            return 1;
+        }
+        let mut class_buf = [0u16; 256];
+        let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        if class_len <= 0 {
+            return 1;
+        }
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+        if class_name != "Tauri Window" {
+            return 1;
+        }
+        let Some(exe_path) = query_process_image_path(window_pid) else {
+            return 1;
+        };
+        let is_dda_desktop = Path::new(&exe_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.eq_ignore_ascii_case("dda-desktop.exe"))
+            .unwrap_or(false);
+        if !is_dda_desktop {
+            return 1;
+        }
+        let privilege_mismatch = has_privilege_mismatch(window_pid);
+        state.found_hwnd = hwnd;
+        state.found = Some(ConflictingDesktopInstance {
+            pid: window_pid,
+            executable: Some(exe_path),
+            privilege_mismatch,
+        });
+        0
+    }
+
+    pub fn detect_and_focus_conflicting_desktop(focus: bool) -> Option<ConflictingDesktopInstance> {
+        let mut state = SearchState {
+            current_pid: std::process::id(),
+            found_hwnd: std::ptr::null_mut(),
+            found: None,
+        };
+        unsafe {
+            EnumWindows(enum_windows_cb, &mut state as *mut SearchState as LPARAM);
+            if focus && !state.found_hwnd.is_null() {
+                let _ = ShowWindow(state.found_hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(state.found_hwnd);
+            }
+        }
+        state.found
+    }
+}
+
 #[cfg(windows)]
 fn report_webview_failure(detail: &str) {
-    let message = format!(
-        "dda 无法创建 WebView2 窗口。\n\nThe WebView2 window could not be created: {detail}\n\n\
-         请使用 desktop\\launch.cmd 启动已暂存的构建，不要直接运行沙箱 target 目录中的 dda-desktop.exe。\n\
-         Start the staged build with desktop\\launch.cmd instead of the sandboxed target folder."
-    );
+    let exe_path = std::env::current_exe().ok();
+    let conflict = is_webview_profile_conflict_error(detail)
+        .then(|| webview_conflict_win32::detect_and_focus_conflicting_desktop(true))
+        .flatten();
+    if let Some(instance) = &conflict {
+        append_desktop_log(&format!(
+            "webview conflict detected | existing_pid={} | privilege_mismatch={} | existing_exe={}",
+            instance.pid,
+            instance.privilege_mismatch,
+            instance
+                .executable
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        ));
+    }
+    let message = format_webview_failure_message(detail, exe_path.as_deref(), conflict.as_ref());
     rfd::MessageDialog::new()
         .set_title("dda")
         .set_description(message)
@@ -5678,8 +7127,13 @@ fn report_webview_failure(detail: &str) {
         .show();
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[cfg(mobile)]
+#[tauri::mobile_entry_point]
 pub fn run() {
+    run_with_context(tauri::generate_context!());
+}
+
+pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
     let _ = log::set_logger(&DESKTOP_LOGGER).map(|()| log::set_max_level(log::LevelFilter::Warn));
     if let Ok(mut slot) = WEBVIEW_CREATE_FAILURE.lock() {
         *slot = None;
@@ -5719,6 +7173,8 @@ pub fn run() {
             runtime_snapshot,
             model_config,
             save_model_config,
+            provider_secret_status,
+            save_provider_secret,
             provider_model_catalog,
             fetch_provider_models,
             save_provider_model_catalog,
@@ -5730,13 +7186,17 @@ pub fn run() {
             choose_workspace,
             set_workspace,
             default_workspace,
+            workspace_occupancy_status,
             list_workspace,
             read_workspace_file,
+            read_workspace_media,
             list_threads,
             runtime_dashboard,
             runtime_timeline_page,
             get_thread,
             list_thread_events,
+            diagnose_task_error_index,
+            diagnose_task_preview,
             archive_thread_events,
             archive_threads,
             vacuum_event_store,
@@ -5771,6 +7231,8 @@ pub fn run() {
             evolution_action,
             run_model_task,
             read_clipboard_images,
+            reveal_in_file_manager,
+            open_artifact_path,
             cancel_model_task,
             resolve_runtime_approval,
             resolve_runtime_clarification,
@@ -5781,7 +7243,7 @@ pub fn run() {
             access_mode,
             set_access_mode
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building dda");
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
@@ -6203,6 +7665,105 @@ mod tests {
     }
 
     #[test]
+    fn model_config_reasoning_effort_round_trips_and_validates() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("model-config.json");
+        fs::write(&path, r#"{"models":[{"modelId":"backup"}]}"#).unwrap();
+
+        let mut config = default_model_config();
+        config.reasoning_effort = Some("HIGH".to_string());
+        let validated = validate_model_config(config).unwrap();
+        assert_eq!(validated.reasoning_effort.as_deref(), Some("high"));
+        persist_model_config(&path, &validated).unwrap();
+
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["reasoningEffort"], "high");
+        assert_eq!(saved["models"][0]["modelId"], "backup");
+
+        let mut reloaded: ModelConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(reloaded.reasoning_effort.as_deref(), Some("high"));
+
+        reloaded.reasoning_effort = Some("none".to_string());
+        let off = validate_model_config(reloaded).unwrap();
+        assert_eq!(off.reasoning_effort.as_deref(), Some("off"));
+
+        let mut auto_cfg = off.clone();
+        auto_cfg.reasoning_effort = Some("auto".to_string());
+        let cleared = validate_model_config(auto_cfg).unwrap();
+        assert_eq!(cleared.reasoning_effort, None);
+        persist_model_config(&path, &cleared).unwrap();
+        let after_clear: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(after_clear.get("reasoningEffort").is_none());
+
+        let mut bad = default_model_config();
+        bad.reasoning_effort = Some("extreme".to_string());
+        assert!(validate_model_config(bad).is_err());
+
+        assert_eq!(
+            normalize_reasoning_effort(Some("auto".to_string()), true).unwrap().as_deref(),
+            Some("auto")
+        );
+
+        let mut per_model = default_model_config();
+        let mut efforts = std::collections::BTreeMap::new();
+        efforts.insert("deepseek-v4.1-flash".to_string(), "HIGH".to_string());
+        efforts.insert("step-5".to_string(), "none".to_string());
+        efforts.insert("gpt-5".to_string(), "auto".to_string());
+        per_model.model_reasoning_efforts = Some(efforts);
+        let validated_map = validate_model_config(per_model).unwrap();
+        persist_model_config(&path, &validated_map).unwrap();
+        let saved_map: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved_map["modelReasoningEfforts"]["deepseek-v4.1-flash"], "high");
+        assert_eq!(saved_map["modelReasoningEfforts"]["step-5"], "off");
+        assert_eq!(saved_map["modelReasoningEfforts"]["gpt-5"], "auto");
+
+        let mut dup = default_model_config();
+        let mut dup_efforts = std::collections::BTreeMap::new();
+        dup_efforts.insert("Step-5".to_string(), "low".to_string());
+        dup_efforts.insert("step-5".to_string(), "high".to_string());
+        dup.model_reasoning_efforts = Some(dup_efforts);
+        assert!(validate_model_config(dup).is_err());
+
+        let mut invalid_val = default_model_config();
+        let mut bad_efforts = std::collections::BTreeMap::new();
+        bad_efforts.insert("step-5".to_string(), "turbo".to_string());
+        invalid_val.model_reasoning_efforts = Some(bad_efforts);
+        assert!(validate_model_config(invalid_val).is_err());
+    }
+
+    #[test]
+    fn model_config_vision_model_round_trips_and_validates() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("model-config.json");
+        fs::write(&path, r#"{"models":[{"modelId":"backup"}]}"#).unwrap();
+
+        let mut config = default_model_config();
+        config.model = "deepseek-v4.1-flash".to_string();
+        config.vision_model = Some("  gemini-2.5-pro  ".to_string());
+        let validated = validate_model_config(config).unwrap();
+        assert_eq!(validated.vision_model.as_deref(), Some("gemini-2.5-pro"));
+        persist_model_config(&path, &validated).unwrap();
+
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["visionModel"], "gemini-2.5-pro");
+        assert_eq!(saved["models"][0]["modelId"], "backup");
+
+        let mut reloaded: ModelConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(reloaded.vision_model.as_deref(), Some("gemini-2.5-pro"));
+
+        reloaded.vision_model = Some("   ".to_string());
+        let cleared = validate_model_config(reloaded).unwrap();
+        assert_eq!(cleared.vision_model, None);
+        persist_model_config(&path, &cleared).unwrap();
+        let after_clear: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(after_clear.get("visionModel").is_none());
+
+        let mut invalid = default_model_config();
+        invalid.vision_model = Some("invalid vision id with spaces".to_string());
+        assert!(validate_model_config(invalid).is_err());
+    }
+
+    #[test]
     fn model_config_rejects_embedded_credentials_and_invalid_env_names() {
         let mut config = default_model_config();
         config.base_url = Some("https://secret@example.com/v1".to_string());
@@ -6270,6 +7831,32 @@ mod tests {
         let result = read_workspace_file_impl(Some(&root), "image.bin", None).unwrap();
         assert!(result.binary);
         assert!(result.content.is_empty());
+    }
+
+    #[test]
+    fn allows_large_explicit_html_preview_and_validates_openable_artifacts() {
+        let directory = tempdir().unwrap();
+        let large_html = "a".repeat(400 * 1024);
+        fs::write(directory.path().join("drama.html"), large_html.as_bytes()).unwrap();
+        fs::write(directory.path().join("clip.mp4"), b"ftypisom").unwrap();
+        let root = directory.path().canonicalize().unwrap();
+
+        let default_capped = read_workspace_file_impl(Some(&root), "drama.html", None).unwrap();
+        assert!(default_capped.truncated);
+
+        let full_html =
+            read_workspace_file_impl(Some(&root), "drama.html", Some(12 * 1024 * 1024)).unwrap();
+        assert!(!full_html.truncated);
+        assert_eq!(full_html.content.len(), 400 * 1024);
+
+        let media = read_workspace_media_impl(Some(&root), "clip.mp4").unwrap();
+        assert_eq!(media.mime_type, "video/mp4");
+        assert_eq!(media.base64_data, "ZnR5cGlzb20=");
+
+        assert!(validate_openable_artifact_extension(Path::new("demo.mp4")).is_ok());
+        assert!(validate_openable_artifact_extension(Path::new("demo.html")).is_ok());
+        assert!(validate_openable_artifact_extension(Path::new("run.exe")).is_err());
+        assert!(validate_openable_artifact_extension(Path::new("script.ps1")).is_err());
     }
 
     #[test]
@@ -6638,6 +8225,7 @@ mod tests {
         };
         assert_eq!(env_val(&task, "DDA_RESIDENT_KERNEL"), Some(None));
         assert_eq!(env_val(&task, "DDA_PLATFORM"), Some(Some("windows-desktop".to_string())));
+        assert!(env_val(&task, "DDA_APP_VERSION").flatten().is_some());
         assert_eq!(env_val(&task, "DDA_KERNEL_SANDBOX"), Some(None));
         assert_eq!(env_val(&health, "DDA_PLATFORM"), Some(Some("windows-desktop".to_string())));
         assert_eq!(runtime_creation_flags(TASK_RUNTIME_SPAWN_MODE), runtime_creation_flags(DesktopSpawnMode::SessionKeep));
@@ -6780,7 +8368,216 @@ mod tests {
         assert!(is_ephemeral_default_workspace(Path::new(r"D:\Program Files\dda\runtime")));
         assert!(is_ephemeral_default_workspace(Path::new(r"C:\Users\Alice\AppData\Local\dda")));
         assert!(is_ephemeral_default_workspace(Path::new(r"C:\Users\Alice\AppData\Local\dda\runtime")));
+        assert!(is_ephemeral_default_workspace(Path::new(r"\\?\C:\Windows\System32")));
+        assert!(is_ephemeral_default_workspace(Path::new(r"\\?\C:\")));
+        assert!(is_ephemeral_default_workspace(Path::new(r"\\?\C:\Users\Alice\AppData\Local")));
+        assert!(is_ephemeral_default_workspace(Path::new(r"\\?\C:\Users")));
         assert!(!is_ephemeral_default_workspace(Path::new(r"C:\Users\Alice\Projects\my-app")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unc_root_and_suffix_ignores_verbatim_local_drive_paths() {
+        assert_eq!(unc_root_and_suffix(Path::new(r"\\?\C:\Users\Alice\work")), None);
+        assert_eq!(
+            unc_root_and_suffix(Path::new(r"\\?\UNC\server\share\dir\file")),
+            Some((r"\\server\share".to_string(), r"\dir\file".to_string()))
+        );
+    }
+
+    #[test]
+    fn concurrent_claims_on_non_git_workspace_share_primary_without_failing() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("hello.txt"), "hello").unwrap();
+        let state = AppState::default();
+        let s1 = reserve_runtime_launch(&state, Some("non-git-1")).unwrap();
+        let s2 = reserve_runtime_launch(&state, Some("non-git-2")).unwrap();
+        let s3 = reserve_runtime_launch(&state, Some("non-git-3")).unwrap();
+
+        let p1 = claim_task_workspace(&state, &s1, dir.path(), false, false).expect("task 1 claim");
+        let p2 = claim_task_workspace(&state, &s2, dir.path(), false, false).expect("task 2 claim");
+        let p3 = claim_task_workspace(&state, &s3, dir.path(), false, false).expect("task 3 claim");
+
+        assert_eq!(task_worktree::directory_key(&p1), task_worktree::directory_key(dir.path()));
+        assert_eq!(task_worktree::directory_key(&p2), task_worktree::directory_key(dir.path()));
+        assert_eq!(task_worktree::directory_key(&p3), task_worktree::directory_key(dir.path()));
+        assert!(task_worktree_info(&state, &s1).is_none());
+        assert!(task_worktree_info(&state, &s2).is_none());
+        assert!(task_worktree_info(&state, &s3).is_none());
+    }
+
+    #[test]
+    fn concurrent_claims_on_unborn_git_repo_share_primary_without_failing() {
+        let dir = tempdir().unwrap();
+        let init = Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(dir.path())
+            .status();
+        if init.map_or(true, |s| !s.success()) {
+            return;
+        }
+        let state = AppState::default();
+        let s1 = reserve_runtime_launch(&state, Some("unborn-1")).unwrap();
+        let s2 = reserve_runtime_launch(&state, Some("unborn-2")).unwrap();
+
+        let p1 = claim_task_workspace(&state, &s1, dir.path(), false, false).expect("task 1 claim");
+        let p2 = claim_task_workspace(&state, &s2, dir.path(), false, false).expect("task 2 claim");
+
+        assert_eq!(task_worktree::directory_key(&p1), task_worktree::directory_key(dir.path()));
+        assert_eq!(task_worktree::directory_key(&p2), task_worktree::directory_key(dir.path()));
+    }
+
+    #[test]
+    fn preflight_workspace_occupancy_reports_occupants_and_blocks_in_strict_mode() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("notes.txt"), "hello").unwrap();
+        let state = AppState::default();
+        let s1 = reserve_runtime_launch(&state, Some("occ-holder")).unwrap();
+        let s2 = reserve_runtime_launch(&state, Some("occ-waiter")).unwrap();
+
+        // Idle directory passes preflight immediately.
+        assert_eq!(
+            preflight_workspace_occupancy(&state, &s1, dir.path(), false).unwrap(),
+            WorkspacePreflightOutcome::Clear
+        );
+
+        record_slot_launch_context(&state, &s1, Some("thread-alpha"), "整理   本地文档\n并输出摘要");
+        {
+            let mut slots = state.runtime_slots.lock().unwrap();
+            let slot = slots.get_mut(&s1).unwrap();
+            slot.pid = Some(43210);
+            slot.run_id = Some("run-holder-1".to_string());
+            slot.started_at_ms = Some(unix_time_ms().saturating_sub(15_000));
+        }
+        claim_task_workspace(&state, &s1, dir.path(), false, false).expect("holder claim");
+
+        // Default mode allows concurrent non-git execution while surfacing occupant details at startup preflight.
+        match preflight_workspace_occupancy(&state, &s2, dir.path(), false).expect("shared primary") {
+            WorkspacePreflightOutcome::SharedPrimary { occupants, reason, .. } => {
+                assert!(reason.contains("不是 git 工作区"));
+                assert_eq!(occupants.len(), 1);
+                assert_eq!(occupants[0].session_id, "occ-holder");
+                assert_eq!(occupants[0].run_id.as_deref(), Some("run-holder-1"));
+                assert_eq!(occupants[0].thread_id.as_deref(), Some("thread-alpha"));
+                assert_eq!(occupants[0].pid, Some(43210));
+                assert_eq!(occupants[0].prompt_preview.as_deref(), Some("整理 本地文档 并输出摘要"));
+            }
+            WorkspacePreflightOutcome::Clear => panic!("expected SharedPrimary outcome with occupant info"),
+        }
+
+        // Strict isolation mode fails fast at startup preflight before spawning runtime or calling the model.
+        let blocked = preflight_workspace_occupancy(&state, &s2, dir.path(), true)
+            .expect_err("strict mode must block non-git occupied workspace at preflight");
+        assert!(blocked.message.starts_with("WORKSPACE_CLAIM_FAILED: "));
+        assert!(!blocked.message.contains('\n'), "error must be single-line for compactError");
+        assert!(blocked.message.contains("occ-holder"));
+        assert!(blocked.message.contains("run=run-holder-1"));
+        assert!(blocked.message.contains("pid=43210"));
+        assert!(blocked.message.contains("整理 本地文档 并输出摘要"));
+        assert_eq!(blocked.occupants.len(), 1);
+
+        // Detailed claim also returns occupant info on both strict error and default shared fallback.
+        let claim_err = claim_task_workspace_detailed(&state, &s2, dir.path(), false, false, true)
+            .expect_err("strict claim must fail with occupant details");
+        assert!(claim_err.message.contains("occ-holder"));
+        assert_eq!(claim_err.occupants.len(), 1);
+
+        let claim_ok = claim_task_workspace_detailed(&state, &s2, dir.path(), false, false, false)
+            .expect("default claim shares primary with occupant metadata");
+        assert_eq!(claim_ok.shared_with_occupants.len(), 1);
+        assert_eq!(claim_ok.shared_with_occupants[0].session_id, "occ-holder");
+        assert!(claim_ok.shared_reason.as_deref().unwrap_or_default().contains("不是 git 工作区"));
+    }
+
+    #[test]
+    fn preflight_workspace_occupancy_is_clear_for_occupied_committed_git_repo() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .map_or(false, |s| s.success())
+        };
+        if !run_git(&["init", "-b", "main"]) {
+            return;
+        }
+        assert!(run_git(&["config", "user.email", "dda-test@example.com"]));
+        assert!(run_git(&["config", "user.name", "dda test"]));
+        fs::write(repo.join("readme.md"), "hello\n").unwrap();
+        assert!(run_git(&["add", "readme.md"]));
+        assert!(run_git(&["commit", "-m", "init"]));
+
+        let state = AppState::default();
+        let s1 = reserve_runtime_launch(&state, Some("git-holder")).unwrap();
+        let s2 = reserve_runtime_launch(&state, Some("git-waiter")).unwrap();
+        claim_task_workspace(&state, &s1, &repo, false, false).expect("holder claim");
+
+        // Committed git repo supports linked worktree isolation, so startup preflight is clear even in strict mode.
+        assert_eq!(
+            preflight_workspace_occupancy(&state, &s2, &repo, false).unwrap(),
+            WorkspacePreflightOutcome::Clear
+        );
+        assert_eq!(
+            preflight_workspace_occupancy(&state, &s2, &repo, true).unwrap(),
+            WorkspacePreflightOutcome::Clear
+        );
+    }
+
+    #[test]
+    fn parallel_claims_on_git_repo_serialize_worktrees_without_pruning_siblings() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .map_or(false, |s| s.success())
+        };
+        if !run_git(&["init", "-b", "main"]) {
+            return;
+        }
+        assert!(run_git(&["config", "user.email", "dda-test@example.com"]));
+        assert!(run_git(&["config", "user.name", "dda test"]));
+        fs::write(repo.join("readme.md"), "hello\n").unwrap();
+        assert!(run_git(&["add", "readme.md"]));
+        assert!(run_git(&["commit", "-m", "init"]));
+
+        let state = AppState::default();
+        let sessions: Vec<String> = (1..=4)
+            .map(|idx| reserve_runtime_launch(&state, Some(&format!("parallel-{idx}"))).unwrap())
+            .collect();
+        let barrier = Arc::new(std::sync::Barrier::new(sessions.len()));
+        let mut handles = Vec::new();
+        for sid in &sessions {
+            let st = state.clone();
+            let sid = sid.clone();
+            let repo_path = repo.clone();
+            let bar = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                claim_task_workspace(&st, &sid, &repo_path, false, false)
+            }));
+        }
+        let claimed: Vec<PathBuf> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().expect("parallel claim must succeed"))
+            .collect();
+        let keys: HashSet<String> = claimed
+            .iter()
+            .filter_map(|p| {
+                assert!(p.is_dir(), "claimed workspace must exist on disk: {}", p.display());
+                task_worktree::directory_key(p)
+            })
+            .collect();
+        assert_eq!(keys.len(), 4, "4 concurrent mutating tasks on a git repo must get 4 distinct directories");
+        for sid in &sessions {
+            clear_runtime_launch_reservation(&state, sid);
+        }
     }
 
     #[cfg(windows)]
@@ -6817,6 +8614,48 @@ mod webview_failure_capture_tests {
             None
         );
     }
+
+    #[test]
+    fn formats_profile_conflict_with_detected_elevated_instance_without_target_warning() {
+        let detail = "WebView2 window creation failed: failed to create webview: WebView2 error: WindowsError(Error { code: HRESULT(0x8007139F) })";
+        let staged_exe = Path::new(r"C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-bEWV7f\dda-desktop.exe");
+        let conflict = ConflictingDesktopInstance {
+            pid: 1884,
+            executable: Some(PathBuf::from(r"\\?\C:\Users\User\hmCodex-local\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe")),
+            privilege_mismatch: true,
+        };
+        let message = format_webview_failure_message(detail, Some(staged_exe), Some(&conflict));
+        assert!(message.contains("PID 1884"));
+        assert!(message.contains("不同权限级别"));
+        assert!(message.contains(r"C:\Users\User\hmCodex-local\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe"));
+        assert!(!message.contains("沙箱 target 目录"));
+    }
+
+    #[test]
+    fn formats_profile_conflict_without_visible_window_for_invalid_state_and_busy() {
+        let staged_exe = Path::new(r"C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-bEWV7f\dda-desktop.exe");
+        for code in ["HRESULT(0x8007139F)", "HRESULT(0x800700AA)"] {
+            let detail = format!("WebView2 window creation failed: {code}");
+            let message = format_webview_failure_message(&detail, Some(staged_exe), None);
+            assert!(message.contains("msedgewebview2.exe"));
+            assert!(message.contains("EBWebView"));
+            assert!(!message.contains("沙箱 target 目录"));
+        }
+    }
+
+    #[test]
+    fn formats_target_directory_warning_only_for_target_executables() {
+        let detail = "WebView2 window creation failed: HRESULT(0x80070005)";
+        let target_exe = Path::new(r"C:\Users\User\hmCodex-local\desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe");
+        let target_msg = format_webview_failure_message(detail, Some(target_exe), None);
+        assert!(target_msg.contains("不要直接运行沙箱 target 目录"));
+
+        let staged_exe = Path::new(r"C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-bEWV7f\dda-desktop.exe");
+        let staged_msg = format_webview_failure_message(detail, Some(staged_exe), None);
+        assert!(!staged_msg.contains("沙箱 target 目录"));
+        assert!(staged_msg.contains("WebView2 Runtime"));
+        assert!(staged_msg.contains("EBWebView"));
+    }
 }
 
 #[cfg(test)]
@@ -6845,6 +8684,8 @@ mod slot_selector_tests {
             job_handle: None,
             order,
             workspace_root: None,
+            thread_id: None,
+            prompt_preview: None,
             read_only_workspace: false,
             worktree: None,
         }
@@ -6995,5 +8836,80 @@ mod slot_selector_tests {
         assert!(valid_steering_text("bsk已经启动了"));
         assert!(!valid_steering_text(""));
         assert!(!valid_steering_text("bad\0text"));
+    }
+
+    #[test]
+    fn resolve_desktop_app_version_prefers_bundled_app_version_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let exe_dir = root.path().join("exe");
+        let res_dir = root.path().join("res");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&res_dir).unwrap();
+
+        // Fallback when no version file exists.
+        assert_eq!(
+            resolve_desktop_app_version_from_dirs(Some(&exe_dir), Some(&res_dir)),
+            env!("CARGO_PKG_VERSION")
+        );
+
+        // Resource dir version overrides compiled-in Cargo version.
+        fs::write(res_dir.join("app-version.txt"), "0.1.99\n").unwrap();
+        assert_eq!(
+            resolve_desktop_app_version_from_dirs(Some(&exe_dir), Some(&res_dir)),
+            "0.1.99"
+        );
+
+        // Exe-adjacent version takes priority over resource dir.
+        fs::write(exe_dir.join("app-version.txt"), "0.1.100\r\n").unwrap();
+        assert_eq!(
+            resolve_desktop_app_version_from_dirs(Some(&exe_dir), Some(&res_dir)),
+            "0.1.100"
+        );
+
+        // Invalid content falls back cleanly.
+        fs::write(exe_dir.join("app-version.txt"), "bad version with spaces!").unwrap();
+        assert_eq!(
+            resolve_desktop_app_version_from_dirs(Some(&exe_dir), Some(&res_dir)),
+            "0.1.99"
+        );
+    }
+
+    #[test]
+    fn resolve_reveal_target_enforces_scope_and_strips_verbatim_prefix() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        let builds = root.path().join("desktop-builds");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&builds).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let ws_exe = workspace.join("dda-desktop.exe");
+        let staged_exe = builds.join("dda-desktop.exe");
+        let outside_file = outside.join("secret.txt");
+        fs::write(&ws_exe, b"exe").unwrap();
+        fs::write(&staged_exe, b"exe").unwrap();
+        fs::write(&outside_file, b"no").unwrap();
+
+        assert!(resolve_reveal_target("dda-desktop.exe", Some(&workspace), Some(&builds)).is_ok());
+        assert!(resolve_reveal_target(
+            staged_exe.to_str().unwrap(),
+            Some(&workspace),
+            Some(&builds)
+        )
+        .is_ok());
+        assert!(resolve_reveal_target(
+            outside_file.to_str().unwrap(),
+            Some(&workspace),
+            Some(&builds)
+        )
+        .is_err());
+        assert!(resolve_reveal_target("bad\"path.exe", Some(&workspace), Some(&builds)).is_err());
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\User\dda.exe"))
+                .display()
+                .to_string(),
+            r"C:\Users\User\dda.exe"
+        );
     }
 }

@@ -137,6 +137,32 @@ function buildExecutionEnv(extraPathPrefixes = []) {
   return env;
 }
 
+async function applyWindowsProxyFallback(env) {
+  if (process.platform !== 'win32') {
+    return env;
+  }
+  const hasProxy = Boolean(env.HTTP_PROXY || env.HTTPS_PROXY || env.http_proxy || env.https_proxy);
+  if (hasProxy) {
+    return env;
+  }
+  try {
+    const mod = await import('../runtime/src/platform/windows-proxy.mjs');
+    if (mod && typeof mod.resolveWindowsSystemProxyEnv === 'function') {
+      const proxyEnv = await mod.resolveWindowsSystemProxyEnv();
+      if (proxyEnv && typeof proxyEnv === 'object') {
+        for (const [k, v] of Object.entries(proxyEnv)) {
+          if (typeof v === 'string' && v.trim() && !env[k]) {
+            env[k] = v;
+          }
+        }
+      }
+    }
+  } catch (_) {
+    // Best-effort optional helper; ignore when runtime module is unavailable.
+  }
+  return env;
+}
+
 function resolveSafeCwd(rootDir, requestedCwd) {
   let realRoot;
   try {
@@ -344,6 +370,7 @@ export function createExecBridgeServer(options = {}) {
     ? options.maxOutputBytes
     : MAX_OUTPUT_BYTES;
   const env = buildExecutionEnv(options.prependPath || []);
+  void applyWindowsProxyFallback(env);
 
   const checkAuth = (req) => {
     if (!token) {

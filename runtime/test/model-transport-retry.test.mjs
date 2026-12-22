@@ -4,7 +4,7 @@ import dns from 'node:dns';
 import net from 'node:net';
 import { createServer } from 'node:http';
 import { Context } from '@deepseek-ai/cordis';
-import { createOpenAICompatiblePlugin, preferStableConnect } from '../src/plugins/model-openai.mjs';
+import { createOpenAICompatiblePlugin, isProxyBypassedByNoProxy, preferStableConnect } from '../src/plugins/model-openai.mjs';
 import { listenOnFetchablePort } from './helpers/listen-loopback.mjs';
 
 const setup = async (t, handler, options = {}) => {
@@ -186,4 +186,156 @@ test('HTTP 429 respects transportRetries=0 without retrying', async t => {
     return true;
   });
   assert.equal(calls, 1);
+});
+
+test('HTTP 406 retries with exponential backoff and recovers when gateway succeeds', async t => {
+  const bodies = [];
+  const timestamps = [];
+  const provider = await setup(t, async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    bodies.push(body);
+    timestamps.push(Date.now());
+    if (bodies.length < 3) {
+      res.writeHead(406);
+      res.end('{"error":{"message":"Not Acceptable"}}');
+      return;
+    }
+    success(res);
+  }, { transportRetryDelayMs: 25 });
+  const chunks = await collect(provider);
+  assert.equal(bodies.length, 3);
+  assert.equal(new Set(bodies).size, 1);
+  assert.ok(timestamps[1] - timestamps[0] >= 15, `expected first 406 backoff >= 15ms, got ${timestamps[1] - timestamps[0]}ms`);
+  assert.ok(timestamps[2] - timestamps[1] >= 35, `expected second 406 backoff >= 35ms, got ${timestamps[2] - timestamps[1]}ms`);
+  assert.deepEqual(chunks, [{ type: 'text-delta', text: 'done' }, { type: 'finish', reason: { kind: 'stop' } }]);
+});
+
+test('HTTP 406 exhaustion preserves MODEL_REQUEST_REJECTED:406 and transport metadata', async t => {
+  let calls = 0;
+  const provider = await setup(t, (_req, res) => {
+    calls += 1;
+    res.writeHead(406);
+    res.end('{"error":{"message":"gateway not acceptable"}}');
+  });
+  await assert.rejects(collect(provider), (error) => {
+    assert.equal(error.message, 'MODEL_REQUEST_REJECTED:406');
+    assert.equal(error.transportPhase, 'HTTP');
+    assert.equal(error.httpStatus, 406);
+    assert.equal(error.transportAttempts, 3);
+    assert.match(error.transportCause, /gateway not acceptable/);
+    return true;
+  });
+  assert.equal(calls, 3);
+});
+
+test('HTTP 406 respects transportRetries=0 and long Retry-After without retrying', async t => {
+  let noRetryCalls = 0;
+  const noRetryProvider = await setup(t, (_req, res) => {
+    noRetryCalls += 1;
+    res.writeHead(406);
+    res.end('{"error":{"message":"Not Acceptable"}}');
+  }, { transportRetries: 0 });
+  await assert.rejects(collect(noRetryProvider), (error) => {
+    assert.equal(error.message, 'MODEL_REQUEST_REJECTED:406');
+    assert.equal(error.httpStatus, 406);
+    assert.equal(error.transportAttempts, 1);
+    return true;
+  });
+  assert.equal(noRetryCalls, 1);
+
+  let longRetryCalls = 0;
+  const longRetryProvider = await setup(t, (_req, res) => {
+    longRetryCalls += 1;
+    res.writeHead(406, { 'retry-after': '120' });
+    res.end('{"error":{"message":"Not Acceptable"}}');
+  });
+  await assert.rejects(collect(longRetryProvider), (error) => {
+    assert.equal(error.message, 'MODEL_REQUEST_REJECTED:406');
+    assert.equal(error.httpStatus, 406);
+    assert.equal(error.transportAttempts, 1);
+    assert.equal(error.retryAfterLong, true);
+    return true;
+  });
+  assert.equal(longRetryCalls, 1);
+});
+
+test('isProxyBypassedByNoProxy and CONNECT failure transportCause annotate NO_PROXY bypass within 160 chars', async (t) => {
+  assert.equal(
+    isProxyBypassedByNoProxy('https://opencode.ai/zen/go/v1/chat/completions', {
+      HTTPS_PROXY: 'http://127.0.0.1:10808',
+      NO_PROXY: 'localhost,127.0.0.1,opencode.ai'
+    }),
+    true
+  );
+  assert.equal(
+    isProxyBypassedByNoProxy('https://api.opencode.ai/v1/chat/completions', {
+      HTTPS_PROXY: 'http://127.0.0.1:10808',
+      NO_PROXY: '.opencode.ai:443'
+    }),
+    true
+  );
+  assert.equal(
+    isProxyBypassedByNoProxy('https://opencode.ai/zen/go/v1/chat/completions', {
+      HTTPS_PROXY: 'http://127.0.0.1:10808',
+      NO_PROXY: 'localhost,127.0.0.1'
+    }),
+    false
+  );
+  assert.equal(
+    isProxyBypassedByNoProxy('https://opencode.ai/zen/go/v1/chat/completions', {
+      NO_PROXY: 'opencode.ai'
+    }),
+    false
+  );
+
+  const prevHttps = process.env.HTTPS_PROXY;
+  const prevNoProxy = process.env.NO_PROXY;
+  const prevLowerNoProxy = process.env.no_proxy;
+  const realFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = realFetch;
+    if (prevHttps === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = prevHttps;
+    if (prevNoProxy === undefined) delete process.env.NO_PROXY; else process.env.NO_PROXY = prevNoProxy;
+    if (prevLowerNoProxy === undefined) delete process.env.no_proxy; else process.env.no_proxy = prevLowerNoProxy;
+  });
+
+  globalThis.fetch = async () => {
+    const err = new TypeError('fetch failed');
+    err.cause = Object.assign(
+      new Error('Connect Timeout Error (attempted address: opencode.ai:443, timeout: 10000ms)'),
+      { code: 'UND_ERR_CONNECT_TIMEOUT' }
+    );
+    throw err;
+  };
+
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:10808';
+  process.env.NO_PROXY = 'localhost,127.0.0.1,opencode.ai';
+
+  const providerBypassed = await setup(t, (_req, res) => { success(res); }, {
+    endpoint: 'https://opencode.ai/zen/go/v1/chat/completions',
+    protocol: 'chat-completions',
+    transportRetries: 0
+  });
+  await assert.rejects(collect(providerBypassed), (error) => {
+    assert.equal(error.message, 'MODEL_TRANSPORT');
+    assert.equal(error.transportPhase, 'CONNECT');
+    assert.ok(error.transportCause.length <= 160);
+    assert.match(error.transportCause, /UND_ERR_CONNECT_TIMEOUT/);
+    assert.match(error.transportCause, /\[NO_PROXY bypassed proxy\]$/);
+    return true;
+  });
+
+  process.env.NO_PROXY = 'localhost,127.0.0.1';
+  const providerNormal = await setup(t, (_req, res) => { success(res); }, {
+    endpoint: 'https://opencode.ai/zen/go/v1/chat/completions',
+    protocol: 'chat-completions',
+    transportRetries: 0
+  });
+  await assert.rejects(collect(providerNormal), (error) => {
+    assert.equal(error.message, 'MODEL_TRANSPORT');
+    assert.equal(error.transportPhase, 'CONNECT');
+    assert.doesNotMatch(error.transportCause, /NO_PROXY bypassed proxy/);
+    return true;
+  });
 });

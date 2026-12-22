@@ -7,6 +7,7 @@ import {
   formatTokenCount,
   MAX_CONTEXT_LIMIT_TOKENS,
   MIN_CONTEXT_LIMIT_TOKENS,
+  normalizeReasoningEffort,
   parseContextLimitTokens,
   PhaseEgressStat,
   phaseDisplayName,
@@ -14,9 +15,15 @@ import {
   protocolLabel,
   PROVIDER_OPTIONS,
   providerLabel,
+  REASONING_EFFORT_OPTIONS,
+  reasoningEffortLabel,
+  reasoningEffortShortLabel,
   resolveContextLimitTokens,
+  resolveModelReasoningEffort,
   RoutingDecisionRecord,
-  RoutingOptionRecord
+  RoutingOptionRecord,
+  supportsVisionModelId,
+  visionModelHintText
 } from '@dda/workbench-shared';
 import {
   DEFAULT_JEV_ENDPOINT,
@@ -40,11 +47,14 @@ export interface SettingsModelSavePayload {
   baseUrl: string;
   endpointOverride: string;
   model: string;
+  visionModel: string;
   contextLimitTokens: number;
   maxOutputTokens: number;
   apiKey: string;
   sessionHeader: string;
+  reasoningEffort: string;
   modelContextLimits: Record<string, number>;
+  modelReasoningEfforts: Record<string, string>;
 }
 
 export interface SettingsJevSavePayload {
@@ -68,7 +78,7 @@ interface SettingsSectionMeta {
 
 const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
   { id: 'model', label: '模型配置', editable: true,
-    keywords: '模型配置 provider 协议 protocol model 上下文上限 base url endpoint api key 会话 header 模型目录 获取可用模型 连接方式 app server 演示' },
+    keywords: '模型配置 provider 协议 protocol model 视觉模型 vision 思考强度 reasoning effort 上下文上限 base url endpoint api key 会话 header 模型目录 获取可用模型 连接方式 app server 演示' },
   { id: 'routing', label: '模型与路由', editable: false,
     keywords: '模型与路由 全局默认模型 缓存命中率 成本 token 规划 执行 验证 决策 路由' },
   { id: 'jev', label: 'Jev 决策平面', editable: true,
@@ -139,10 +149,13 @@ export struct SettingsDialogView {
   @Prop currentBaseUrl: string = 'https://api.openai.com/v1';
   @Prop currentEndpointOverride: string = '';
   @Prop currentModel: string = '';
+  @Prop currentVisionModel: string = '';
   @Prop currentMaxOutputTokens: number = 0;
   @Prop currentSessionHeader: string = '';
+  @Prop currentReasoningEffort: string = 'auto';
   @Prop hasSavedKey: boolean = false;
   @Prop modelContextLimits: Record<string, number> = {};
+  @Prop modelReasoningEfforts: Record<string, string> = {};
   @Prop providerCatalogs: Record<string, string[]> = {};
   @Prop profiles: StoredModelProfile[] = [];
   @Prop jevEnabled: boolean = false;
@@ -177,11 +190,14 @@ export struct SettingsDialogView {
   @State private editBaseUrl: string = '';
   @State private editEndpointOverride: string = '';
   @State private editModel: string = '';
+  @State private editVisionModel: string = '';
   @State private editContextLimit: string = '128000';
   @State private editMaxOutputTokens: string = '';
   @State private editApiKey: string = '';
   @State private editSessionHeader: string = '';
+  @State private editReasoningEffort: string = 'auto';
   @State private editLimitsMap: Record<string, string> = {};
+  @State private editReasoningMap: Record<string, string> = {};
   @State private editJevEnabled: boolean = false;
   @State private editJevEndpoint: string = DEFAULT_JEV_ENDPOINT;
   @State private editJevModel: string = DEFAULT_JEV_MODEL;
@@ -235,6 +251,7 @@ export struct SettingsDialogView {
     this.editBaseUrl = this.currentBaseUrl.replace(/\/(?:chat\/completions|responses)$/, '');
     this.editEndpointOverride = this.currentEndpointOverride;
     this.editModel = this.currentModel;
+    this.editVisionModel = this.currentVisionModel;
     this.editContextLimit = String(resolveContextLimitTokens({
       modelId: this.currentModel,
       limits: this.modelContextLimits
@@ -248,6 +265,18 @@ export struct SettingsDialogView {
       limitsCopy[key] = String(this.modelContextLimits[key]);
     }
     this.editLimitsMap = limitsCopy;
+    const effortsCopy: Record<string, string> = {};
+    const effortKeys = Object.keys(this.modelReasoningEfforts);
+    for (const key of effortKeys) {
+      effortsCopy[key] = normalizeReasoningEffort(this.modelReasoningEfforts[key]);
+    }
+    this.editReasoningMap = effortsCopy;
+    this.editReasoningEffort = resolveModelReasoningEffort({
+      modelId: this.currentModel,
+      efforts: effortsCopy,
+      defaultEffort: this.currentReasoningEffort,
+      defaultModelId: this.currentModel
+    }).effort;
     this.editJevEnabled = this.jevEnabled;
     this.editJevEndpoint = this.jevEndpoint || DEFAULT_JEV_ENDPOINT;
     this.editJevModel = this.jevModel || DEFAULT_JEV_MODEL;
@@ -274,6 +303,19 @@ export struct SettingsDialogView {
   private savedCatalogForCurrentProvider(): string[] {
     const key = this.currentProviderKey();
     return (this.providerCatalogs[key] ?? []).slice();
+  }
+
+  private visionCatalogOptions(): SelectOption[] {
+    const options: SelectOption[] = [{ value: '无（不单独配置）' }];
+    const list = this.savedCatalogForCurrentProvider();
+    for (let i = 0; i < list.length; i += 1) {
+      const id = list[i];
+      const opt: SelectOption = {
+        value: supportsVisionModelId(id, this.editProvider, this.editProtocol) ? id + '（视觉）' : id
+      };
+      options.push(opt);
+    }
+    return options;
   }
 
   private matchesSearch(section: SettingsSectionMeta): boolean {
@@ -304,6 +346,12 @@ export struct SettingsDialogView {
     this.editModel = modelId;
     const resolved = resolveContextLimitTokens({ modelId: modelId, limits: this.modelContextLimits });
     this.editContextLimit = String(resolved.tokens);
+    this.editReasoningEffort = resolveModelReasoningEffort({
+      modelId: modelId,
+      efforts: this.editReasoningMap,
+      defaultEffort: this.currentReasoningEffort,
+      defaultModelId: this.currentModel
+    }).effort;
   }
 
   private async handleFetchCatalog(): Promise<void> {
@@ -375,17 +423,28 @@ export struct SettingsDialogView {
         if (this.editModel.trim()) {
           nextLimits[this.editModel.trim()] = parsedLimit;
         }
+        const nextEfforts: Record<string, string> = {};
+        const effortKeys = Object.keys(this.editReasoningMap);
+        for (const k of effortKeys) {
+          nextEfforts[k] = normalizeReasoningEffort(this.editReasoningMap[k]);
+        }
+        if (this.editModel.trim()) {
+          nextEfforts[this.editModel.trim()] = normalizeReasoningEffort(this.editReasoningEffort);
+        }
         await this.onSaveModel({
           provider: this.editProvider,
           protocol: this.editProtocol,
           baseUrl: this.editBaseUrl,
           endpointOverride: this.editEndpointOverride,
           model: this.editModel,
+          visionModel: this.editVisionModel.trim(),
           contextLimitTokens: parsedLimit,
           maxOutputTokens: maxOut,
           apiKey: this.editApiKey,
           sessionHeader: this.editSessionHeader,
-          modelContextLimits: nextLimits
+          reasoningEffort: normalizeReasoningEffort(this.editReasoningEffort),
+          modelContextLimits: nextLimits,
+          modelReasoningEfforts: nextEfforts
         });
         await this.onSaveExecBridge(this.editExecBridgeUrl, this.editExecBridgeToken);
         this.editApiKey = '';
@@ -481,7 +540,11 @@ export struct SettingsDialogView {
                 this.editBaseUrl = p.baseUrl.replace(/\/(?:chat\/completions|responses)$/, '');
                 this.editEndpointOverride = p.endpointOverride ?? '';
                 this.editSessionHeader = p.sessionHeader ?? '';
+                this.editVisionModel = p.visionModel ?? '';
                 this.updateModelAndContext(p.model);
+                if (p.reasoningEffort) {
+                  this.editReasoningEffort = normalizeReasoningEffort(p.reasoningEffort);
+                }
                 this.editApiKey = '';
               });
             if (this.editModel) {
@@ -539,6 +602,65 @@ export struct SettingsDialogView {
                 });
             }
           }.width('100%');
+        }.width('100%').alignItems(HorizontalAlign.Start);
+
+        Column({ space: 5 }) {
+          Text('默认视觉模型（可选）').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Text(visionModelHintText(
+            this.editVisionModel,
+            this.editModel,
+            supportsVisionModelId(this.editModel, this.editProvider, this.editProtocol)
+          ))
+            .fontSize(11)
+            .fontColor(!this.editVisionModel.trim() && this.editModel.trim().length > 0 &&
+              !supportsVisionModelId(this.editModel, this.editProvider, this.editProtocol)
+              ? $r('app.color.wb_amber')
+              : $r('app.color.wb_muted'));
+          Row({ space: 6 }) {
+            TextInput({ text: this.editVisionModel, placeholder: '无（例如 gpt-4o / gemini-2.5-pro / qwen2.5-vl）' })
+              .height(38).layoutWeight(1).fontSize(13)
+              .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
+              .padding({ left: 10, right: 10 }).borderRadius(7)
+              .backgroundColor($r('app.color.wb_canvas'))
+              .border({ width: 1, color: $r('app.color.wb_border') })
+              .onChange((val: string) => { this.editVisionModel = val; });
+            if (this.savedCatalogForCurrentProvider().length > 0) {
+              Select(this.visionCatalogOptions())
+                .value('选择').height(38)
+                .onSelect((index: number) => {
+                  if (index === 0) {
+                    this.editVisionModel = '';
+                    return;
+                  }
+                  const list = this.savedCatalogForCurrentProvider();
+                  if (index - 1 >= 0 && index - 1 < list.length) {
+                    this.editVisionModel = list[index - 1];
+                  }
+                });
+            }
+          }.width('100%');
+        }.width('100%').alignItems(HorizontalAlign.Start);
+
+        Column({ space: 5 }) {
+          Text('推理强度（与当前模型绑定）').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Select(REASONING_EFFORT_OPTIONS.map((item): SelectOption => {
+            return { value: item.label + ' · ' + item.description };
+          }))
+            .value(reasoningEffortLabel(this.editReasoningEffort)).width('100%').height(38)
+            .onSelect((index: number) => {
+              if (index >= 0 && index < REASONING_EFFORT_OPTIONS.length) {
+                const chosen = REASONING_EFFORT_OPTIONS[index].id;
+                this.editReasoningEffort = chosen;
+                const activeId = this.editModel.trim();
+                if (activeId) {
+                  const updated: Record<string, string> = {};
+                  const keys = Object.keys(this.editReasoningMap);
+                  for (const k of keys) { updated[k] = this.editReasoningMap[k]; }
+                  updated[activeId] = chosen;
+                  this.editReasoningMap = updated;
+                }
+              }
+            });
         }.width('100%').alignItems(HorizontalAlign.Start);
 
         Row({ space: 10 }) {
@@ -667,7 +789,7 @@ export struct SettingsDialogView {
                 TextInput({
                   text: this.editLimitsMap[modelId] ??
                     String(resolveContextLimitTokens({ modelId: modelId, limits: this.modelContextLimits }).tokens)
-                }).type(InputType.Number).width(92).height(30).fontSize(11)
+                }).type(InputType.Number).width(84).height(30).fontSize(11)
                   .backgroundColor($r('app.color.wb_canvas'))
                   .border({ width: 1, color: $r('app.color.wb_border'), radius: 5 })
                   .onChange((val: string) => {
@@ -676,6 +798,20 @@ export struct SettingsDialogView {
                     for (const k of ks) { next[k] = this.editLimitsMap[k]; }
                     next[modelId] = val;
                     this.editLimitsMap = next;
+                  });
+                Select(REASONING_EFFORT_OPTIONS.map((item): SelectOption => {
+                  return { value: item.shortLabel };
+                }))
+                  .value(reasoningEffortShortLabel(this.editReasoningMap[modelId] ?? 'auto'))
+                  .height(30).font({ size: 11 })
+                  .onSelect((index: number) => {
+                    if (index >= 0 && index < REASONING_EFFORT_OPTIONS.length) {
+                      const nextEfforts: Record<string, string> = {};
+                      const ks = Object.keys(this.editReasoningMap);
+                      for (const k of ks) { nextEfforts[k] = this.editReasoningMap[k]; }
+                      nextEfforts[modelId] = REASONING_EFFORT_OPTIONS[index].id;
+                      this.editReasoningMap = nextEfforts;
+                    }
                   });
               }
             }.width('100%').padding({ top: 4, bottom: 4 });
@@ -813,6 +949,11 @@ export struct SettingsDialogView {
         Row() {
           Text('全局默认模型').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
           Text(this.currentModel || '未配置').fontSize(13).fontFamily('monospace').fontColor($r('app.color.wb_accent_text'));
+        }.width('100%');
+        Row() {
+          Text('默认视觉模型').fontSize(13).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+          Text(this.currentVisionModel.trim().length > 0 ? this.currentVisionModel.trim() : '未单独配置（跟随主模型）')
+            .fontSize(12).fontFamily('monospace').fontColor($r('app.color.wb_text'));
         }.width('100%');
         Text('在「模型配置」中修改；任务里另选的模型只属于该任务。').fontSize(11).fontColor($r('app.color.wb_muted'));
         Divider().color($r('app.color.wb_soft_border'));

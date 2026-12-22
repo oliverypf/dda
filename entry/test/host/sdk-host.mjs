@@ -82,12 +82,24 @@ class HttpRequest extends EventEmitter {
   async requestInStream(endpoint, options) {
     if (new URL(endpoint).hostname !== '127.0.0.1') { throw new Error('Fixture only permits loopback HTTP'); }
     const response = await fetch(endpoint, { method: options.method, headers: options.header, body: options.extraData,
-      redirect: 'error', signal: this.controller.signal });
-    for await (const chunk of response.body) {
-      this.emit('dataReceive', chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength));
+      redirect: 'manual', signal: this.controller.signal });
+    const headerRecord = {};
+    response.headers.forEach((value, key) => { headerRecord[key] = value; });
+    this.emit('headersReceive', headerRecord);
+    if (response.body) {
+      for await (const chunk of response.body) {
+        this.emit('dataReceive', chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength));
+      }
     }
     this.emit('dataEnd');
     return response.status;
+  }
+  async request(endpoint, options) {
+    if (new URL(endpoint).hostname !== '127.0.0.1') { throw new Error('Fixture only permits loopback HTTP'); }
+    const response = await fetch(endpoint, { method: options.method, headers: options.header, body: options.extraData,
+      redirect: 'manual', signal: this.controller.signal });
+    const text = await response.text();
+    return { responseCode: response.status, result: text };
   }
   destroy() { this.controller.abort(); }
 }
@@ -129,7 +141,28 @@ const kits = {
       } }
     }
   },
-  '@kit.MediaLibraryKit': {}, '@kit.AssetStoreKit': { asset },
+  '@kit.MediaLibraryKit': {},
+  '@kit.ImageKit': {
+    image: {
+      createImageSource: () => ({
+        createPixelMap: async () => ({ release: async () => {} }),
+        release: async () => {}
+      })
+    }
+  },
+  '@kit.CoreVisionKit': {
+    textRecognition: {
+      recognizeText: async () => ({ value: '' })
+    }
+  },
+  '@kit.BasicServicesKit': {
+    pasteboard: {
+      MIMETYPE_TEXT_PLAIN: 'text/plain',
+      createData: (_mime, text) => ({ text }),
+      getSystemPasteboard: () => ({ setData: async () => {} })
+    }
+  },
+  '@kit.AssetStoreKit': { asset },
   '@kit.CryptoArchitectureKit': { cryptoFramework: { createMd(algorithm) {
     const hash = createHash(algorithm);
     return { async update(blob) { hash.update(blob.data); }, async digest() { return { data: hash.digest() }; } };

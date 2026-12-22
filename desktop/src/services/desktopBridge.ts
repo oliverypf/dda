@@ -29,7 +29,9 @@ import type {
   RuntimePluginVersionLifecycleSnapshot,
   RuntimeEvolutionProposal,
   RuntimeEvolutionReport,
-  RuntimeTimelinePage
+  RuntimeTimelinePage,
+  TaskDiagnosticErrorIndexResponse,
+  TaskDiagnosticPreview
 } from '../domain/models';
 import type { ModelConfig, ModelConfigResponse } from '../domain/models';
 import type { DesktopNotice } from '../domain/desktop-notifications';
@@ -104,6 +106,16 @@ export const desktopBridge = {
   async saveModelConfig(config: ModelConfig): Promise<ModelConfigResponse> {
     if (!isTauriRuntime()) throw new Error('Web 预览不支持保存模型配置');
     return invoke<ModelConfigResponse>('save_model_config', { config });
+  },
+
+  async providerSecretStatus(envName: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>('provider_secret_status', { envName });
+  },
+
+  async saveProviderSecret(envName: string, secret: string | null): Promise<boolean> {
+    if (!isTauriRuntime()) throw new Error('Web 预览不支持保存密钥');
+    return invoke<boolean>('save_provider_secret', { envName, secret });
   },
 
   async providerModelCatalog(): Promise<ProviderCatalogSnapshot | undefined> {
@@ -199,7 +211,7 @@ export const desktopBridge = {
     return invoke<WorkspaceEntry[]>('list_workspace', { relativePath });
   },
 
-  async readWorkspaceFile(relativePath: string): Promise<WorkspaceFile> {
+  async readWorkspaceFile(relativePath: string, maxBytes?: number): Promise<WorkspaceFile> {
     if (!isTauriRuntime()) {
       return {
         relativePath,
@@ -210,9 +222,19 @@ export const desktopBridge = {
         binary: false
       };
     }
+    const effectiveMaxBytes = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0
+      ? Math.floor(maxBytes)
+      : (/\.html?$/iu.test(relativePath) ? 12 * 1024 * 1024 : 262144);
     return invoke<WorkspaceFile>('read_workspace_file', {
       relativePath,
-      maxBytes: 262144
+      maxBytes: effectiveMaxBytes
+    });
+  },
+
+  async readWorkspaceMedia(relativePath: string): Promise<{ relativePath: string; mimeType: string; base64Data: string; totalBytes: number } | undefined> {
+    if (!isTauriRuntime()) return undefined;
+    return invoke<{ relativePath: string; mimeType: string; base64Data: string; totalBytes: number }>('read_workspace_media', {
+      relativePath
     });
   },
 
@@ -268,6 +290,28 @@ export const desktopBridge = {
     if (response.threadId !== threadId || !Array.isArray(response.events) || response.events.length > limit
       || (response.hasMore && !response.nextCursor)) throw new Error('THREAD_HISTORY_PAGE_INVALID');
     return { ...response, thread: response.thread ? normalizeThread(response.thread) : undefined };
+  },
+
+  async diagnoseTaskErrorIndex(): Promise<TaskDiagnosticErrorIndexResponse | undefined> {
+    if (!isTauriRuntime()) return undefined;
+    const response = await invoke<TaskDiagnosticErrorIndexResponse>('diagnose_task_error_index');
+    if (!response || typeof response !== 'object') return undefined;
+    return {
+      ok: response.ok !== false,
+      scannedAtMs: typeof response.scannedAtMs === 'number' ? response.scannedAtMs : undefined,
+      threads: response.threads && typeof response.threads === 'object' ? response.threads : {}
+    };
+  },
+
+  async diagnoseTaskPreview(target: { threadId?: string; runId?: string }): Promise<TaskDiagnosticPreview | undefined> {
+    if (!isTauriRuntime()) return undefined;
+    const threadId = target.threadId?.trim() || undefined;
+    const runId = target.runId?.trim() || undefined;
+    if (!threadId && !runId) return undefined;
+    return invoke<TaskDiagnosticPreview>('diagnose_task_preview', {
+      ...(threadId ? { threadId } : {}),
+      ...(runId ? { runId } : {})
+    });
   },
 
   async forkThread(threadId: string, title?: string): Promise<ThreadReadModel | undefined> {
@@ -606,6 +650,16 @@ export const desktopBridge = {
     return invoke<Array<{ name: string; mediaType: string; dataUrl: string; sizeBytes: number }>>('read_clipboard_images');
   },
 
+  async revealInFileManager(path: string): Promise<void> {
+    if (!isTauriRuntime()) throw new Error('请在桌面应用中打开产物所在目录');
+    return invoke<void>('reveal_in_file_manager', { path });
+  },
+
+  async openArtifactPath(path: string): Promise<void> {
+    if (!isTauriRuntime()) throw new Error('请在桌面应用中打开该产物');
+    return invoke<void>('open_artifact_path', { path });
+  },
+
   async listenRuntimeEvents(handler: (event: RuntimeEvent) => void): Promise<UnlistenFn | undefined> {
     if (!isTauriRuntime()) return undefined;
     return listen<RuntimeEvent>('runtime-event', (event) => handler(event.payload));
@@ -642,6 +696,88 @@ export const desktopBridge = {
         ...(typeof event.payload?.baseCommit === 'string' && event.payload.baseCommit ? { baseCommit: event.payload.baseCommit } : {}),
         ...(typeof event.payload?.primaryDirtyCount === 'number' ? { primaryDirtyCount: event.payload.primaryDirtyCount } : {})
       });
+    });
+  },
+
+  async workspaceOccupancyStatus(workspacePath?: string): Promise<{
+    workspace: string;
+    occupied: boolean;
+    worktreeReady: boolean;
+    worktreeReason?: string;
+    strictIsolation: boolean;
+    occupants: Array<{
+      sessionId: string;
+      runId?: string;
+      threadId?: string;
+      pid?: number;
+      startedAtMs?: number;
+      workspace?: string;
+      promptPreview?: string;
+      readOnly?: boolean;
+    }>;
+  } | undefined> {
+    if (!isTauriRuntime()) return undefined;
+    return invoke('workspace_occupancy_status', { workspacePath });
+  },
+
+  async listenTaskWorkspaceOccupancy(
+    handler: (notice: {
+      clientSessionId: string;
+      workspace: string;
+      mode: 'shared_primary' | 'blocked';
+      stage: 'startup_preflight' | 'workspace_claim';
+      reason: string;
+      occupants: Array<{
+        sessionId: string;
+        runId?: string;
+        threadId?: string;
+        pid?: number;
+        startedAtMs?: number;
+        workspace?: string;
+        promptPreview?: string;
+        readOnly?: boolean;
+      }>;
+    }) => void
+  ): Promise<UnlistenFn | undefined> {
+    if (!isTauriRuntime()) return undefined;
+    return listen<{
+      clientSessionId?: string;
+      workspace?: string;
+      mode?: string;
+      stage?: string;
+      reason?: string;
+      occupants?: Array<{
+        sessionId?: string;
+        runId?: string;
+        threadId?: string;
+        pid?: number;
+        startedAtMs?: number;
+        workspace?: string;
+        promptPreview?: string;
+        readOnly?: boolean;
+      }>;
+    }>('task-workspace-occupancy', (event) => {
+      const clientSessionId = event.payload?.clientSessionId?.trim() ?? '';
+      const workspace = event.payload?.workspace?.trim() ?? '';
+      if (!clientSessionId || !workspace) return;
+      const mode = event.payload?.mode === 'blocked' ? 'blocked' : 'shared_primary';
+      const stage = event.payload?.stage === 'workspace_claim' ? 'workspace_claim' : 'startup_preflight';
+      const reason = typeof event.payload?.reason === 'string' ? event.payload.reason.trim() : '';
+      const occupants = Array.isArray(event.payload?.occupants)
+        ? event.payload.occupants
+          .filter((item): item is NonNullable<typeof item> => Boolean(item && typeof item.sessionId === 'string' && item.sessionId.trim()))
+          .map((item) => ({
+            sessionId: item.sessionId!.trim(),
+            ...(typeof item.runId === 'string' && item.runId.trim() ? { runId: item.runId.trim() } : {}),
+            ...(typeof item.threadId === 'string' && item.threadId.trim() ? { threadId: item.threadId.trim() } : {}),
+            ...(typeof item.pid === 'number' && Number.isFinite(item.pid) ? { pid: item.pid } : {}),
+            ...(typeof item.startedAtMs === 'number' && Number.isFinite(item.startedAtMs) ? { startedAtMs: item.startedAtMs } : {}),
+            ...(typeof item.workspace === 'string' && item.workspace.trim() ? { workspace: item.workspace.trim() } : {}),
+            ...(typeof item.promptPreview === 'string' && item.promptPreview.trim() ? { promptPreview: item.promptPreview.trim() } : {}),
+            ...(typeof item.readOnly === 'boolean' ? { readOnly: item.readOnly } : {})
+          }))
+        : [];
+      handler({ clientSessionId, workspace, mode, stage, reason, occupants });
     });
   },
 

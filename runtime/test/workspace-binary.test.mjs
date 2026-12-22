@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ReadonlyWorkspace } from '../src/plugins/workspace-readonly.mjs';
 import { ToolRegistry, registerReadonlyWorkspaceTools } from '../src/tool-registry.mjs';
+import { TOOL_OUTCOME_CLASSES, classifyToolFailure } from '../src/tool-outcome.mjs';
 
 const mkPe = ({ machine, magic, subsystem, characteristics, peOffset = 0x80, sections = 2, optSize }) => {
   const opt = magic === 0x10b ? 96 : 112;
@@ -207,3 +208,23 @@ test('tool registration does not lease/approve or run the file', () => withWs(as
   assert.equal('lease' in r, false);
   assert.equal('commandDigest' in r, false);
 }));
+
+test('missing binary path maps to WORKSPACE_NOT_FOUND instead of SAFETY_WORKSPACE_NOT_FOUND', async () => {
+  await withWs(async (_root, ws) => {
+    await assert.rejects(
+      () => ws.inspectBinary('missing/dda-desktop.exe'),
+      (error) => error instanceof Error && error.message === 'WORKSPACE_NOT_FOUND:missing/dda-desktop.exe'
+    );
+  });
+  await withMode('FULL_ACCESS', async (_root, ws) => {
+    await assert.rejects(
+      () => ws.inspectBinary('missing/dda-desktop.exe'),
+      (error) => error instanceof Error && error.message === 'WORKSPACE_NOT_FOUND:missing/dda-desktop.exe'
+    );
+  });
+  assert.equal(classifyToolFailure({ errorCode: 'WORKSPACE_NOT_FOUND' }), TOOL_OUTCOME_CLASSES.EXPECTED_MISS);
+  assert.equal(classifyToolFailure({ errorCode: 'SAFETY_WORKSPACE_NOT_FOUND' }), TOOL_OUTCOME_CLASSES.EXPECTED_MISS);
+  assert.equal(classifyToolFailure({ errorCode: 'SAFETY_WORKSPACE_PARENT_NOT_FOUND' }), TOOL_OUTCOME_CLASSES.EXPECTED_MISS);
+  assert.equal(classifyToolFailure({ errorCode: 'SAFETY_PROTECTED_PATH' }), TOOL_OUTCOME_CLASSES.BLOCKED);
+  assert.equal(classifyToolFailure({ errorCode: 'SAFETY_WORKSPACE_PATH_FORBIDDEN' }), TOOL_OUTCOME_CLASSES.BLOCKED);
+});

@@ -13,7 +13,9 @@ import { textDigest } from '../src/text-patch.mjs';
 import { createTaskProgress } from '../src/task-harness.mjs';
 import { cordisPlugin } from '../src/plugins/cordis-plugin.mjs';
 import { taskRunnerPlugin } from '../src/plugins/task-runner.mjs';
-import { resumeWrittenFiles } from '../src/task-file-harness.mjs';
+import { isValidWrittenFileEvidence, resumeWrittenFiles } from '../src/task-file-harness.mjs';
+import { createToolResultHook } from '../src/host/task-runner-hooks.mjs';
+import { argValue, hasFlag, runWithCliContext } from '../src/host/cli-args-and-commands.mjs';
 
 const setupPatch = async (t, content, { Executor = RestrictedWindowsExecutor, corruptBytesWritten = false } = {}) => {
   const root = await mkdtemp(join(tmpdir(), 'dda-fix1-'));
@@ -505,4 +507,298 @@ test('resumeWrittenFiles rejects cycles and lineages deeper than sixty-four runs
   for (const facts of [cycle, resumeLineage(['编译exe', ...Array(64).fill('继续')])]) {
     await assert.rejects(resumeWrittenFiles(facts), { message: 'RECOVERY_LINEAGE_INVALID' });
   }
+});
+
+test('resumeWrittenFiles accepts presentation and drama build/patch writes and inspects pptx digests', async () => {
+  const facts = resumeLineage(['制作PPT和短剧', '继续']);
+  const pptxDigest = textDigest('pptx-bytes');
+  const previewDigest = textDigest('preview-html');
+  const mp4Digest = textDigest('mp4-bytes');
+  const srtDigest = textDigest('srt-text');
+  facts.events = [
+    facts.events[0],
+    {
+      runId: 'r0', eventId: 'write-pptx', kind: 'TaskFileWritten',
+      payload: { name: 'presentation.build', path: 'docs/deck.pptx', contentDigest: pptxDigest, outputDigest: textDigest('out-pptx') }
+    },
+    {
+      runId: 'r0', eventId: 'write-preview', kind: 'TaskFileWritten',
+      payload: { name: 'presentation.patch', path: 'docs/deck-preview.html', contentDigest: previewDigest, outputDigest: textDigest('out-preview') }
+    },
+    facts.events[2],
+    facts.events[3],
+    {
+      runId: 'r1', eventId: 'write-mp4', kind: 'TaskFileWritten',
+      payload: { name: 'drama.build', path: 'docs/short.mp4', contentDigest: mp4Digest, outputDigest: textDigest('out-mp4') }
+    },
+    {
+      runId: 'r1', eventId: 'write-srt', kind: 'TaskFileWritten',
+      payload: { name: 'drama.patch', path: 'docs/short.srt', contentDigest: srtDigest, outputDigest: textDigest('out-srt') }
+    },
+    facts.events[5]
+  ];
+  facts.workspace = {
+    read: async (path) => {
+      if (path === 'docs/deck.pptx' || path === 'docs/short.mp4') throw new Error(`WORKSPACE_BINARY_FILE:${path}`);
+      if (path === 'docs/deck-preview.html') return { digest: previewDigest };
+      if (path === 'docs/short.srt') return { digest: srtDigest };
+      throw new Error(`WORKSPACE_NOT_FOUND:${path}`);
+    },
+    readForInspection: async (path) => {
+      if (path === 'docs/deck.pptx') return { digest: pptxDigest };
+      throw new Error(`WORKSPACE_BINARY_FILE:${path}`);
+    }
+  };
+
+  const restored = await resumeWrittenFiles(facts);
+  assert.deepEqual(
+    restored.map((item) => [item.name, item.path]),
+    [
+      ['presentation.build', 'docs/deck.pptx'],
+      ['presentation.patch', 'docs/deck-preview.html'],
+      ['drama.patch', 'docs/short.srt']
+    ]
+  );
+});
+
+test('resumeWrittenFiles accepts FULL_ACCESS absolute paths and drops them if no longer readable', async () => {
+  const winPath = 'C:\\Users\\User\\Desktop\\outside-report.md';
+  const posixPath = '/tmp/outside-report.md';
+  const winDigest = textDigest('win-outside');
+  const posixDigest = textDigest('posix-outside');
+  const facts = resumeLineage(['写桌面报告', '继续']);
+  facts.events = [
+    facts.events[0],
+    {
+      runId: 'r0', eventId: 'write-win', kind: 'TaskFileWritten',
+      payload: { name: 'file.write', path: winPath, contentDigest: winDigest, outputDigest: textDigest('out-win') }
+    },
+    facts.events[2],
+    facts.events[3],
+    {
+      runId: 'r1', eventId: 'write-posix', kind: 'TaskFileWritten',
+      payload: { name: 'file.patch', path: posixPath, contentDigest: posixDigest, outputDigest: textDigest('out-posix') }
+    },
+    facts.events[5]
+  ];
+
+  // Readable under FULL_ACCESS -> both restored
+  facts.workspace = {
+    read: async (path) => {
+      if (path === winPath) return { digest: winDigest };
+      if (path === posixPath) return { digest: posixDigest };
+      throw new Error(`WORKSPACE_NOT_FOUND:${path}`);
+    }
+  };
+  const restored = await resumeWrittenFiles(facts);
+  assert.deepEqual(restored.map((item) => item.path), [winPath, posixPath]);
+
+  // Denied after switching back to REQUIRE_APPROVAL -> gracefully dropped without throwing
+  facts.workspace = {
+    read: async () => { throw new Error('WORKSPACE_PATH_FORBIDDEN'); }
+  };
+  assert.deepEqual(await resumeWrittenFiles(facts), []);
+});
+
+test('resumeWrittenFiles still rejects invalid tools, unsafe paths, and malformed digests with RECOVERY_FILE_EVIDENCE_INVALID', async () => {
+  for (const badTool of ['shell.execute', 'workspace.read', 'unknown.tool', undefined]) {
+    const facts = resumeLineage(['继续']);
+    facts.events[1].payload.name = badTool;
+    await assert.rejects(resumeWrittenFiles(facts), { message: 'RECOVERY_FILE_EVIDENCE_INVALID' }, `tool=${badTool}`);
+  }
+  for (const badPath of [
+    '', '../escape.txt', './dot.txt', 'a/../b.txt', 'a/./b.txt',
+    '\\\\?\\C:\\foo.txt', '\\\\.\\pipe\\foo', '\\\\server\\share\\foo.txt', '//server/share/foo.txt',
+    'C:\\', 'C:\\\\foo.txt', 'C:\\foo:ads', 'C:\\..\\Windows\\win.ini', 'C:\\.\\foo.txt',
+    '/', '/..', '/../etc/passwd', '/tmp/a\\b', 'file:///etc/passwd', 'bad\npath.txt'
+  ]) {
+    const facts = resumeLineage(['继续']);
+    facts.events[1].payload.path = badPath;
+    await assert.rejects(resumeWrittenFiles(facts), { message: 'RECOVERY_FILE_EVIDENCE_INVALID' }, `path=${JSON.stringify(badPath)}`);
+  }
+  for (const field of ['contentDigest', 'outputDigest']) {
+    const facts = resumeLineage(['继续']);
+    facts.events[1].payload[field] = 'sha256:not-valid';
+    await assert.rejects(resumeWrittenFiles(facts), { message: 'RECOVERY_FILE_EVIDENCE_INVALID' }, field);
+  }
+  // Failed / EBUSY evidence in TaskFileWritten is rejected under strict defaults too.
+  {
+    const facts = resumeLineage(['继续']);
+    facts.events[1].payload.errorCode = 'EBUSY';
+    await assert.rejects(resumeWrittenFiles(facts), { message: 'RECOVERY_FILE_EVIDENCE_INVALID' }, 'errorCode=EBUSY');
+  }
+  {
+    const facts = resumeLineage(['继续']);
+    facts.events[1].payload.ok = false;
+    await assert.rejects(resumeWrittenFiles(facts), { message: 'RECOVERY_FILE_EVIDENCE_INVALID' }, 'ok=false');
+  }
+});
+
+test('resumeWrittenFiles degrades gracefully on EBUSY/invalid prior write evidence instead of deadlocking the thread', async () => {
+  const facts = resumeLineage(['Create two files', 'Update locked file', '继续']);
+  // r0 wrote r0.txt validly; r1 recorded failed/EBUSY write evidence for r0.txt AND a malformed write; r2 wrote r2.txt validly.
+  const r0Write = facts.events.find(e => e.runId === 'r0' && e.kind === 'TaskFileWritten');
+  const r1Write = facts.events.find(e => e.runId === 'r1' && e.kind === 'TaskFileWritten');
+  const r2Write = facts.events.find(e => e.runId === 'r2' && e.kind === 'TaskFileWritten');
+  r1Write.payload = {
+    name: 'file.write',
+    path: 'r0.txt',
+    errorCode: 'EBUSY',
+    contentDigest: undefined,
+    outputDigest: undefined
+  };
+  facts.events.splice(facts.events.indexOf(r1Write) + 1, 0, {
+    runId: 'r1',
+    eventId: 'write-1-bad-tool',
+    kind: 'TaskFileWritten',
+    payload: { name: 'shell.execute', path: '../escape.txt', contentDigest: 'bad', outputDigest: 'bad' }
+  });
+  facts.workspace = {
+    read: async (path) => {
+      if (path === 'r0.txt') return { digest: r0Write.payload.contentDigest };
+      if (path === 'r2.txt') return { digest: r2Write.payload.contentDigest };
+      const err = new Error(`EBUSY: resource busy or locked, open '${path}'`);
+      err.code = 'EBUSY';
+      throw err;
+    }
+  };
+
+  // Strict default still rejects.
+  await assert.rejects(resumeWrittenFiles(facts), { message: 'RECOVERY_FILE_EVIDENCE_INVALID' });
+
+  // Degraded mode skips invalid/EBUSY records, invalidates r0.txt's stale claim, preserves valid r2.txt, and reports telemetry.
+  const degradedReports = [];
+  const restored = await resumeWrittenFiles({
+    ...facts,
+    degradeOnInvalidEvidence: true,
+    onDegraded: (details) => degradedReports.push(details)
+  });
+  assert.deepEqual(restored.map((item) => item.path), ['r2.txt']);
+  assert.equal(degradedReports.length, 1);
+  assert.equal(degradedReports[0].code, 'RECOVERY_FILE_EVIDENCE_INVALID');
+  assert.equal(degradedReports[0].degraded, true);
+  assert.equal(degradedReports[0].forced, false);
+  assert.equal(degradedReports[0].skippedInvalidCount, 2);
+  assert.equal(degradedReports[0].restoredCount, 1);
+  assert.equal(degradedReports[0].skippedEvents[0].errorCode, 'EBUSY');
+  assert.equal(degradedReports[0].skippedEvents[0].reason, 'FAILED_WRITE_EVIDENCE');
+  assert.equal(degradedReports[0].skippedEvents[1].reason, 'INVALID_TOOL');
+});
+
+test('resumeWrittenFiles forceResume degrades past RECOVERY_LINEAGE_INVALID and RECOVERY_FILE_LIMIT safely', async () => {
+  // 1) Corrupted lineage degrades to [] with forced telemetry instead of throwing.
+  const brokenLineage = resumeLineage(kdsPrompts);
+  brokenLineage.events.find(e => e.runId === 'r1' && e.kind === 'ThreadCheckpointCommitted').payload.threadId = 'other-thread';
+  const lineageReports = [];
+  const lineageRestored = await resumeWrittenFiles({
+    ...brokenLineage,
+    forceResume: true,
+    onDegraded: (details) => lineageReports.push(details)
+  });
+  assert.deepEqual(lineageRestored, []);
+  assert.equal(lineageReports.length, 1);
+  assert.equal(lineageReports[0].code, 'RECOVERY_LINEAGE_INVALID');
+  assert.equal(lineageReports[0].forced, true);
+
+  // 2) >128 unique written files truncates to the latest 128 under forceResume instead of throwing RECOVERY_FILE_LIMIT.
+  const overLimit = resumeLineage(['Write many files']);
+  const created = overLimit.events[0];
+  const committed = overLimit.events[2];
+  const writes = Array.from({ length: 135 }, (_, idx) => ({
+    runId: 'r0',
+    eventId: `w-${idx}`,
+    kind: 'TaskFileWritten',
+    payload: {
+      name: 'file.write',
+      path: `dir/file-${idx}.txt`,
+      contentDigest: textDigest(`body-${idx}`),
+      outputDigest: textDigest(`out-${idx}`)
+    }
+  }));
+  overLimit.events = [created, ...writes, committed];
+  overLimit.workspace = {
+    read: async (path) => {
+      const match = writes.find((w) => w.payload.path === path);
+      return { digest: match.payload.contentDigest };
+    }
+  };
+  await assert.rejects(resumeWrittenFiles(overLimit), { message: 'RECOVERY_FILE_LIMIT' });
+  const limitReports = [];
+  const limitedRestored = await resumeWrittenFiles({
+    ...overLimit,
+    forceResume: true,
+    onDegraded: (details) => limitReports.push(details)
+  });
+  assert.equal(limitedRestored.length, 128);
+  assert.equal(limitedRestored[0].path, 'dir/file-7.txt');
+  assert.equal(limitedRestored.at(-1).path, 'dir/file-134.txt');
+  assert.equal(limitReports.length, 1);
+  assert.equal(limitReports[0].code, 'RECOVERY_FILE_LIMIT');
+  assert.equal(limitReports[0].truncatedFileCount, 7);
+  assert.equal(limitReports[0].forced, true);
+});
+
+test('createToolResultHook does not persist malformed or failed TaskFileWritten evidence', async () => {
+  const appended = [];
+  const actions = [
+    { id: 'call-bad', state: 'SUCCEEDED' },
+    { id: 'call-good', state: 'SUCCEEDED' }
+  ];
+  const hook = createToolResultHook({
+    runId: 'run-hook-test',
+    stepId: 'execute',
+    attempt: 1,
+    verificationActions: actions,
+    nextBuildTestReceiptId: () => 'r-1',
+    buildTestReceipts: [],
+    observeBuildArtifact: async () => undefined,
+    monitor: { canonicalPath: async () => undefined },
+    getWorkspaceRoot: () => process.cwd(),
+    authorizedOutsidePaths: new Set(),
+    trajectory: { append: async (ev) => { appended.push(ev); } },
+    verifyDeliverables: async () => {},
+    logStoragePath: undefined
+  });
+
+  // Malformed write (missing contentDigest, unsafe path) must not emit TaskFileWritten.
+  await hook({
+    id: 'call-bad',
+    name: 'file.write',
+    outputDigest: textDigest('out-bad'),
+    writtenFile: { path: '../outside.txt', contentDigest: undefined },
+    companionWrittenFiles: [{ path: 'ok.html', contentDigest: 'not-a-sha256' }]
+  });
+  assert.equal(appended.filter((e) => e.kind === 'TaskFileWritten').length, 0);
+
+  // Valid write + valid companion emit cleanly.
+  assert.equal(isValidWrittenFileEvidence({
+    name: 'file.write',
+    path: 'src/valid.txt',
+    contentDigest: textDigest('valid-body'),
+    outputDigest: textDigest('out-good')
+  }), true);
+  await hook({
+    id: 'call-good',
+    name: 'file.write',
+    outputDigest: textDigest('out-good'),
+    writtenFile: { path: 'src/valid.txt', contentDigest: textDigest('valid-body') },
+    companionWrittenFiles: [{ path: 'src/valid.html', contentDigest: textDigest('valid-html') }]
+  });
+  assert.deepEqual(
+    appended.filter((e) => e.kind === 'TaskFileWritten').map((e) => e.payload.path),
+    ['src/valid.txt', 'src/valid.html']
+  );
+});
+
+test('cli-args-and-commands parses --force-resume and --strict-recovery as boolean flags', () => {
+  runWithCliContext({
+    command: 'task',
+    args: ['--thread-id', 't-123', '--resume', '--force-resume', '--prompt', '继续']
+  }, () => {
+    assert.equal(hasFlag('--resume'), true);
+    assert.equal(hasFlag('--force-resume'), true);
+    assert.equal(hasFlag('--strict-recovery'), false);
+    assert.equal(argValue('--thread-id'), 't-123');
+    assert.equal(argValue('--prompt'), '继续');
+  });
 });

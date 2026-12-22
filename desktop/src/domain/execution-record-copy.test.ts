@@ -116,4 +116,22 @@ describe('execution record copy', () => {
     }), []);
     expect(copy.lines.join('\n')).toContain('没有写下拒绝原因');
   });
+
+  it('formats network.request with host and path as a URL instead of a file write', () => {
+    const copy = describeExecutionRecord(intent({
+      capability: 'network.request',
+      state: 'COMPLETED',
+      requestSummary: {
+        scheme: 'https',
+        host: 'api.example.com',
+        port: 8443,
+        method: 'POST',
+        path: '/v1/items?limit=10'
+      },
+      transitionHistory: [{ to: 'APPROVED', metadata: { reason: 'USER_APPROVED' } }]
+    }));
+    expect(copy.action).toBe('POST https://api.example.com:8443/v1/items?limit=10');
+    expect(copy.lines[0]).toBe('上下文：要访问 POST https://api.example.com:8443/v1/items?limit=10。');
+    expect(copy.lines[0]).not.toContain('要写入的文件');
+  });
 });

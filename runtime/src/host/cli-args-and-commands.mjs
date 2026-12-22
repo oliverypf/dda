@@ -45,6 +45,8 @@ export const runWithCliContext = ({ command: cmd = 'snapshot', args = [], onStdo
 
 export const BOOLEAN_ARGS = new Set([
   '--resume',
+  '--force-resume',
+  '--strict-recovery',
   '--verification-only',
   '--defer-workspace',
   '--auto-evolution-proposal',
@@ -194,9 +196,11 @@ export const modelOverridesFromArgs = () => ({
   ...(argValue('--provider') !== undefined ? { provider: argValue('--provider') } : {}),
   ...(argValue('--protocol') !== undefined ? { protocol: argValue('--protocol') } : {}),
   ...(argValue('--model') !== undefined ? { model: argValue('--model') } : {}),
+  ...(argValue('--vision-model') !== undefined ? { visionModel: argValue('--vision-model') } : {}),
   ...(argValue('--base-url') !== undefined ? { baseURL: argValue('--base-url') } : {}),
   ...(argValue('--endpoint') !== undefined ? { endpoint: argValue('--endpoint') } : {}),
-  ...(argValue('--api-key-env') !== undefined ? { apiKeyEnv: argValue('--api-key-env') } : {})
+  ...(argValue('--api-key-env') !== undefined ? { apiKeyEnv: argValue('--api-key-env') } : {}),
+  ...(argValue('--reasoning-effort') !== undefined ? { reasoningEffort: argValue('--reasoning-effort') } : {})
 });
 
 export const command = process.argv[2] ?? 'snapshot';

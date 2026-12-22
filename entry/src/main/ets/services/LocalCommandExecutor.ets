@@ -642,9 +642,9 @@ function validateGitArgs(args: string[]): string {
     return '用法：git remote [-v] 或 git remote get-url origin';
   }
   if (sub === 'rev-parse') {
-    if (args.length === 2 && (args[1] === '--show-toplevel' || args[1] === '--is-inside-work-tree')) { return ''; }
-    if (args.length === 3 && args[1] === '--abbrev-ref' && args[2] === 'HEAD') { return ''; }
-    return '用法：git rev-parse --abbrev-ref HEAD | --show-toplevel';
+    if (args.length === 2 && (args[1] === '--show-toplevel' || args[1] === '--is-inside-work-tree' || args[1] === 'HEAD')) { return ''; }
+    if (args.length === 3 && (args[1] === '--abbrev-ref' || args[1] === '--short') && args[2] === 'HEAD') { return ''; }
+    return '用法：git rev-parse HEAD | --short HEAD | --abbrev-ref HEAD | --show-toplevel';
   }
   if (sub === 'config') {
     if (args.length === 2 && (args[1] === '-l' || args[1] === '--list')) { return ''; }
@@ -915,6 +915,55 @@ async function readGitMetaFile(workspace: LocalWorkspace, name: string): Promise
       if (text !== undefined) { return text; }
     }
   } catch (_) {}
+  // Worktree fallback: when /.git is a pointer file (`gitdir: <path>`), resolve commondir/packed-refs within workspace.
+  try {
+    const dotGit = (await workspace.read('/.git')).trim();
+    const gitDirMatch = /^gitdir:\s*(.+)$/i.exec(dotGit);
+    if (gitDirMatch) {
+      let gitDir = gitDirMatch[1].trim().split('\\').join('/');
+      if (!gitDir.startsWith('/')) {
+        gitDir = '/' + gitDir.replace(/^\.\//, '');
+      }
+      gitDir = gitDir.replace(/\/+$/, '');
+      try {
+        return await workspace.read(gitDir + '/' + name);
+      } catch (_) {
+        const commondir = (await workspace.read(gitDir + '/commondir')).trim().split('\\').join('/');
+        if (commondir) {
+          const baseParts = gitDir.split('/').filter((s: string) => s.length > 0);
+          const relParts = commondir.split('/').filter((s: string) => s.length > 0);
+          for (let i = 0; i < relParts.length; i += 1) {
+            if (relParts[i] === '..') {
+              baseParts.pop();
+            } else if (relParts[i] !== '.') {
+              baseParts.push(relParts[i]);
+            }
+          }
+          const commonPath = '/' + baseParts.join('/');
+          return await workspace.read(commonPath + '/' + name);
+        }
+      }
+    }
+  } catch (_) {}
+  return '';
+}
+
+async function resolveGitPackedRef(workspace: LocalWorkspace, refName: string): Promise<string> {
+  const packed = await readGitMetaFile(workspace, 'packed-refs');
+  if (!packed) {
+    return '';
+  }
+  const lines = packed.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith('#') || line.startsWith('^')) {
+      continue;
+    }
+    const parts = line.split(/\s+/);
+    if (parts.length >= 2 && parts[1] === refName) {
+      return parts[0];
+    }
+  }
   return '';
 }
 
@@ -1414,6 +1463,23 @@ export async function runProjectCommand(workspace: LocalWorkspace, command: stri
       if (sub === 'rev-parse') {
         if (args[1] === '--show-toplevel') { return commandResult(0, '/\n'); }
         if (args[1] === '--is-inside-work-tree') { return commandResult(0, (headText || configText || savedRemote ? 'true' : 'false') + '\n'); }
+        if (args[1] === 'HEAD' || (args[1] === '--short' && args[2] === 'HEAD')) {
+          const isShort = args[1] === '--short';
+          const trimmedHead = headText.trim();
+          const refMatch = /^ref:\s*(.+)$/.exec(trimmedHead);
+          if (refMatch) {
+            const refName = refMatch[1].trim();
+            let sha = (await readGitMetaFile(workspace, refName)).trim();
+            if (!sha) {
+              sha = await resolveGitPackedRef(workspace, refName);
+            }
+            if (sha) {
+              return commandResult(0, (isShort ? sha.slice(0, 8) : sha) + '\n');
+            }
+          } else if (/^[0-9a-f]{7,40}$/i.test(trimmedHead)) {
+            return commandResult(0, (isShort ? trimmedHead.slice(0, 8) : trimmedHead) + '\n');
+          }
+        }
         return commandResult(0, branch + '\n');
       }
       if (sub === 'remote') {

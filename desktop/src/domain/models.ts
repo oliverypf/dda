@@ -1,5 +1,6 @@
 import type { ContinuousVerifierConfig } from './verifier-config';
 import type { ComposerImageAttachment } from './image-attachments';
+import type { ReasoningEffort } from './reasoning-effort';
 
 export type ConnectionState = 'DISCONNECTED' | 'CONNECTING' | 'READY' | 'ERROR';
 export type ConnectionMode = 'MOCK' | 'LOCAL_RUNTIME';
@@ -73,17 +74,35 @@ export interface ModelConfig {
   provider: 'openai' | 'openai-responses' | 'openai-chat' | 'compatible' | 'deepseek';
   protocol: 'responses' | 'chat-completions' | 'deepseek-harness';
   model: string;
+  /** Optional fallback vision model used automatically when the primary model does not support vision. */
+  visionModel?: string;
   baseURL?: string;
   endpoint?: string;
   apiKeyEnv: string;
   sessionHeader?: string;
+  reasoningEffort?: ReasoningEffort;
   customInstructions?: string;
   /** Per-model context window in tokens. Reaching it compresses older tool rounds. */
   modelContextLimits?: Record<string, number>;
+  /** Per-model default reasoning effort persisted when saving model settings. */
+  modelReasoningEfforts?: Record<string, ReasoningEffort>;
   decision?: JevDecisionConfig;
+  /** Optional text-to-image / visual storyboard model config for short-drama live-action generation. */
+  imageGeneration?: ImageGenerationConfig;
   // Operator-set continuous-verifier budget and thresholds. Leaving the section
   // out keeps the runtime defaults; clearing every field removes it again.
   verifier?: ContinuousVerifierConfig;
+}
+
+export type ImageGenerationRefMode = 'auto' | 'openai-edits' | 'reference-body' | 'prompt-only';
+
+export interface ImageGenerationConfig {
+  enabled?: boolean;
+  baseURL?: string;
+  endpoint?: string;
+  apiKeyEnv?: string;
+  model?: string;
+  refMode?: ImageGenerationRefMode;
 }
 
 export interface JevDecisionConfig {
@@ -178,6 +197,7 @@ export interface ThreadReadModel {
     phase?: string;
     state?: string;
     plan?: unknown;
+    blockers?: string[];
   };
 }
 
@@ -276,6 +296,8 @@ export interface TimelineItem {
   exitCode?: number | null;
   /** Structured workspace-relative path from the tool payload; never extracted from body text. */
   targetPath?: string;
+  /** Structured network request target (URL, search query, or browser action) from the tool payload. */
+  networkTarget?: string;
   toolName?: string;
   evidenceKind?: string;
   failureReasonCode?: string;
@@ -292,6 +314,8 @@ export interface TimelineItem {
   rows?: CellExecRow[];
   /** The matching tool step is waiting for the user's approval. */
   awaitingApproval?: boolean;
+  /** Live stage progress message emitted while a long-running tool is active. */
+  progressMessage?: string;
   /** User-supplied image attachments displayed in the live conversation bubble. */
   images?: ComposerImageAttachment[];
   /** True when this row is a Cursor/Codex-style collapsible model thinking block. */
@@ -300,6 +324,10 @@ export interface TimelineItem {
   thinkingLabel?: string;
   /** Timestamp when this thinking segment completed. */
   thinkingCompletedAtMs?: number;
+  /** Tool execution duration in milliseconds, when reported. */
+  durationMs?: number;
+  /** Actual model or direct execution label that produced an AGENT reply. */
+  modelLabel?: string;
 }
 
 export type CellExecRowState =
@@ -384,6 +412,9 @@ export interface ApprovalReadModel {
   filePreviewKind?: 'DIFF' | 'CONTENT';
   filePreviewTruncated?: boolean;
   contentBytes?: number;
+  networkUrl?: string;
+  networkPreview?: string;
+  networkPreviewTruncated?: boolean;
 }
 
 export interface WorkspaceEntry {
@@ -641,7 +672,10 @@ export interface RuntimeRecoveryResponse {
 export interface RuntimeTaskOptions {
   threadId?: string;
   resume?: boolean;
+  forceResume?: boolean;
   verificationOnly?: boolean;
+  /** Per-task reasoning effort selected by the operator ('auto' | 'off' | 'low' | 'medium' | 'high' | 'max'). */
+  reasoningEffort?: ReasoningEffort;
   /** Per-task execution guardrails selected by the operator. */
   maxToolRounds?: number;
   maxTokens?: number;
@@ -1113,6 +1147,8 @@ export type RuntimeTaskResponse =
       reasoningChars: number;
       toolRounds?: number;
       toolCallCount?: number;
+      executionSource?: string;
+      durationMs?: number;
       executionMode?: RuntimeExecutionMode;
       plugins: RuntimePluginSummary[];
       tools?: RuntimeToolSummary[];
@@ -1136,3 +1172,99 @@ export type RuntimeTaskResponse =
       plugins: RuntimePluginSummary[];
       tools?: RuntimeToolSummary[];
     };
+
+export interface TaskDiagnosticSignal {
+  code: string;
+  severity: 'HIGH' | 'MEDIUM' | 'WARN' | 'INFO' | string;
+  summary: string;
+  runId?: string;
+}
+
+export interface TaskDiagnosticRunSummary {
+  runId: string;
+  sourceRunId?: string;
+  supersededBy?: string;
+  state: string;
+  isLive: boolean;
+  eventCount: number;
+  latestSequence: number;
+  firstEventAtMs: number | null;
+  lastEventAtMs: number | null;
+  durationMs: number | null;
+  actionFailedCount: number;
+  hardFailureCount: number;
+  taskFailed?: {
+    code?: string;
+    message?: string;
+    phase?: string;
+    httpStatus?: number;
+    transportCause?: string;
+  };
+  processLogs?: Array<{
+    outputDigest: string;
+    command?: string;
+    exitCode?: number | null;
+    failureSummary?: string;
+  }>;
+}
+
+export interface ThreadDiagnosticErrorSummary {
+  hasErrors: boolean;
+  errorCount: number;
+  hardFailureCount: number;
+  failedRunCount: number;
+  leaseFailureCount: number;
+  subagentFailureCount: number;
+  verificationFailureCount: number;
+  latestErrorCode?: string;
+  errorCodes?: string[];
+}
+
+export interface TaskDiagnosticErrorIndexResponse {
+  ok: boolean;
+  scannedAtMs?: number;
+  threads: Record<string, ThreadDiagnosticErrorSummary>;
+}
+
+export type TaskDiagnosticRsiDimension =
+  | 'HARNESS_GUARD'
+  | 'PROMPT_WORKFLOW'
+  | 'TOOL_CONTRACT'
+  | 'VERIFIER_EVAL'
+  | 'MEMORY_SKILL'
+  | 'OFFLOOP_CANDIDATE';
+
+export interface TaskDiagnosticRsiSuggestion {
+  id: string;
+  dimension: TaskDiagnosticRsiDimension;
+  dimensionLabel: string;
+  priority: 'HIGH' | 'MEDIUM' | 'LOW';
+  title: string;
+  suggestion: string;
+  shortNote?: string;
+  targetSurface?: string;
+  verificationProbe?: string;
+  sourceSignalCode?: string;
+}
+
+export interface TaskDiagnosticPreview {
+  ok: boolean;
+  threadId?: string;
+  thread?: ThreadReadModel & { workspaceLabel?: string };
+  runCount: number;
+  totalActionFailed: number;
+  totalHardFailures: number;
+  warnings: string[];
+  preliminarySignals: TaskDiagnosticSignal[];
+  rsiSuggestions?: TaskDiagnosticRsiSuggestion[];
+  rsiShortNote?: string;
+  runs: TaskDiagnosticRunSummary[];
+  hostLogs?: {
+    logDirAvailable: boolean;
+    scannedFiles: string[];
+    matchedCount: number;
+    truncated: boolean;
+  };
+  redactionApplied?: boolean;
+  offlineHandoffMarkdown?: string;
+}

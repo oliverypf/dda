@@ -5,13 +5,43 @@ import { experienceTakesEffect } from './experience-placement.mjs';
 
 const clone = (value) => structuredClone(value);
 const bounded = (value, max = 500) => String(value ?? '').replace(/[\u0000-\u001f\u007f\r\n]+/gu, ' ').trim().slice(0, max);
+const STOPWORD_TOKENS = new Set([
+  // Common Chinese function/filler bigrams that match unrelated sentences
+  '这个', '那个', '一个', '一些', '一下', '一起', '一样', '一直', '一般',
+  '什么', '怎么', '怎样', '为什么', '为何', '哪儿', '哪里', '哪个', '哪些',
+  '可以', '可能', '已经', '就是', '也就', '还是', '或者', '不是', '没有',
+  '应该', '需要', '然后', '所以', '因为', '如果', '但是', '而且', '以及',
+  '关于', '通过', '进行', '使用', '目前', '现在', '这里', '那里', '这样',
+  '那样', '这些', '那些', '我们', '你们', '他们', '自己', '帮我', '请问',
+  '看看', '一下', '知道', '觉得', '以为', '是否', '能否', '如何', '时候',
+  '地方', '东西', '问题', '已经', '还有', '只是', '都是', '也是', '不会',
+  '不能', '不要', '不用', '已经', '刚才', '之前', '之后', '以后', '以前',
+  // Common English stopwords
+  'the', 'and', 'for', 'that', 'this', 'with', 'from', 'have', 'has', 'had',
+  'not', 'are', 'was', 'were', 'been', 'will', 'would', 'could', 'should',
+  'can', 'into', 'out', 'about', 'just', 'also', 'only', 'all', 'any', 'but',
+  'you', 'your', 'our', 'their', 'what', 'when', 'where', 'which', 'how', 'why',
+  'use', 'using', 'used', 'does', 'did', 'done', 'get', 'got', 'make', 'made',
+  'in', 'on', 'to', 'of', 'is', 'it', 'as', 'at', 'by', 'or', 'be', 'do', 'an', 'if', 'no', 'so', 'up'
+]);
+const SPECIFIC_ASCII_TOKEN_RE = /^[a-z0-9_.-]{3,}$/u;
+
 const tokenize = (value) => {
   const lower = String(value ?? '').toLowerCase();
-  const out = new Set(lower.match(/[a-z0-9_.-]{2,}/gu) ?? []);
+  const out = new Set();
+  for (const token of lower.match(/[a-z0-9_.-]{2,}/gu) ?? []) {
+    if (!STOPWORD_TOKENS.has(token)) out.add(token);
+  }
   for (const run of lower.match(/\p{Script=Han}+/gu) ?? []) {
     if (run.length === 1) continue;
-    if (run.length === 2) { out.add(run); continue; }
-    for (let i = 0; i <= run.length - 2; i += 1) out.add(run.slice(i, i + 2));
+    if (run.length === 2) {
+      if (!STOPWORD_TOKENS.has(run)) out.add(run);
+      continue;
+    }
+    for (let i = 0; i <= run.length - 2; i += 1) {
+      const bigram = run.slice(i, i + 2);
+      if (!STOPWORD_TOKENS.has(bigram)) out.add(bigram);
+    }
   }
   return [...out];
 };
@@ -20,8 +50,17 @@ const digest = (value) => `sha256:${createHash('sha256').update(JSON.stringify(v
 const scoreMemory = (memory, queryTokens) => {
   const tokens = tokenize(memory.statement);
   if (!tokens.length || !queryTokens.length) return 0;
-  const matches = queryTokens.filter((token) => tokens.includes(token)).length;
-  return matches / Math.max(tokens.length, queryTokens.length);
+  const tokenSet = new Set(tokens);
+  const matched = queryTokens.filter((token) => tokenSet.has(token));
+  if (!matched.length) return 0;
+  const score = matched.length / Math.max(tokens.length, queryTokens.length);
+  // Prevent a single accidental overlap bigram in a long unrelated memory
+  // from triggering noisy recall on multi-token queries.
+  if (queryTokens.length >= 2 && matched.length === 1) {
+    const hasSpecificAscii = SPECIFIC_ASCII_TOKEN_RE.test(matched[0]);
+    if (!hasSpecificAscii && score < 0.08) return 0;
+  }
+  return score;
 };
 
 /** A local ContextPort implementation used until the OpenViking sidecar is

@@ -4,12 +4,14 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import {
   isExplicitlyAllowlistedHost,
   isNetworkTargetAllowed,
-  NetworkTargetOption
+  NetworkTargetOption,
+  ToolWebSource
 } from '@dda/workbench-shared';
 import { encodeUtf8 } from './LocalFileIO';
 import { LocalWorkspace, workspaceParts } from './LocalWorkspace';
 
 const WEB_TIMEOUT_MS: number = 25000;
+const MAX_REDIRECT_HOPS: number = 4;
 const SYNC_TREE_TIMEOUT_MS: number = 30000;
 const SYNC_FILE_TIMEOUT_MS: number = 30000;
 const MAX_RESPONSE_BYTES: number = 512 * 1024;
@@ -32,11 +34,15 @@ export interface NetworkFetchResult {
   ok: boolean;
   status: number;
   url: string;
+  finalUrl?: string;
+  redirectCount?: number;
   title?: string;
   text: string;
   truncated: boolean;
   errorCode?: string;
+  nextAction?: string;
   message?: string;
+  sources?: ToolWebSource[];
 }
 
 export interface SearchHit {
@@ -51,7 +57,9 @@ export interface WebSearchResult {
   query: string;
   results: SearchHit[];
   errorCode?: string;
+  nextAction?: string;
   message?: string;
+  sources?: ToolWebSource[];
 }
 
 export interface ParsedGitRemote {
@@ -82,6 +90,7 @@ interface HttpCallResult {
   status: number;
   body: string;
   truncated: boolean;
+  location?: string;
 }
 
 interface RemoteTreeItem {
@@ -262,6 +271,7 @@ async function performHttpRequest(
   let bytesReceived = 0;
   let truncated = false;
   let aborted = false;
+  let locationHeader = '';
   let dataEnded = false;
   let resolveDataEnd: () => void = () => {};
   const dataEndPromise = new Promise<void>((resolve) => {
@@ -280,6 +290,22 @@ async function performHttpRequest(
     });
   }
   try {
+    client.on('headersReceive', (headerObj: Object) => {
+      const record = headerObj as Record<string, Object>;
+      if (!record || typeof record !== 'object') { return; }
+      const keys = Object.keys(record);
+      for (let i = 0; i < keys.length; i += 1) {
+        if (keys[i].toLowerCase() === 'location') {
+          const val = record[keys[i]];
+          if (typeof val === 'string' && val.trim().length > 0) {
+            locationHeader = val.trim();
+          } else if (Array.isArray(val) && val.length > 0 && typeof val[0] === 'string') {
+            locationHeader = (val[0] as string).trim();
+          }
+          break;
+        }
+      }
+    });
     client.on('dataReceive', (chunk: ArrayBuffer) => {
       if (truncated || aborted) { return; }
       if (maxBytes > 0) {
@@ -324,7 +350,7 @@ async function performHttpRequest(
     if (!truncated) {
       text += decoder.decodeToString(new Uint8Array(0), { stream: false });
     }
-    return { status: status, body: text, truncated: truncated };
+    return { status: status, body: text, truncated: truncated, location: locationHeader || undefined };
   } finally {
     resolveDataEnd();
     try { client.destroy(); } catch (_) {}
@@ -355,6 +381,69 @@ function extractHtmlTitle(html: string): string {
   return decodeHtmlEntities(match[1]).replace(/\s+/g, ' ').trim();
 }
 
+const CHALLENGE_PAGE_RE: RegExp = /(?:just a moment\.\.\.|cf-browser-verification|checking your browser|enable javascript and cookies to continue|verify you are human|attention required!\s*\|\s*cloudflare|ddos-guard|captcha-delivery|are you a robot)/i;
+const SPA_EMPTY_SHELL_RE: RegExp = /(?:enable javascript|you need to enable javascript|please enable javascript|loading\.\.\.)/i;
+
+function extractJsonLdFallback(html: string): string {
+  const parts: string[] = [];
+  const re = /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let match: RegExpExecArray | null = re.exec(html);
+  while (match !== null) {
+    const rawJson = match[1].trim();
+    if (rawJson) {
+      try {
+        const parsed = JSON.parse(rawJson) as Record<string, Object>;
+        const keys: string[] = ['headline', 'name', 'description', 'articleBody', 'text'];
+        for (let i = 0; i < keys.length; i += 1) {
+          const val = parsed[keys[i]];
+          if (typeof val === 'string' && val.trim().length > 0) {
+            parts.push(val.trim());
+          }
+        }
+      } catch (_) {}
+    }
+    match = re.exec(html);
+  }
+  return parts.join('\n');
+}
+
+function extractMetaFallback(html: string): string {
+  const parts: string[] = [];
+  const re = /<meta\s+[^>]*?(?:name|property)=["'](description|og:title|og:description|twitter:description)["'][^>]*?content=["']([^"']+)["'][^>]*>/gi;
+  let match: RegExpExecArray | null = re.exec(html);
+  while (match !== null) {
+    const decoded = decodeHtmlEntities(match[2]).trim();
+    if (decoded && parts.indexOf(decoded) < 0) {
+      parts.push(decoded);
+    }
+    match = re.exec(html);
+  }
+  const revRe = /<meta\s+[^>]*?content=["']([^"']+)["'][^>]*?(?:name|property)=["'](description|og:title|og:description|twitter:description)["'][^>]*>/gi;
+  let rev: RegExpExecArray | null = revRe.exec(html);
+  while (rev !== null) {
+    const decoded = decodeHtmlEntities(rev[1]).trim();
+    if (decoded && parts.indexOf(decoded) < 0) {
+      parts.push(decoded);
+    }
+    rev = revRe.exec(html);
+  }
+  return parts.join('\n');
+}
+
+function extractNoscriptFallback(html: string): string {
+  const parts: string[] = [];
+  const re = /<noscript[^>]*>([\s\S]*?)<\/noscript>/gi;
+  let match: RegExpExecArray | null = re.exec(html);
+  while (match !== null) {
+    const plain = decodeHtmlEntities(match[1].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    if (plain.length >= 24 && !SPA_EMPTY_SHELL_RE.test(plain)) {
+      parts.push(plain);
+    }
+    match = re.exec(html);
+  }
+  return parts.join('\n');
+}
+
 export function extractReadableText(raw: string): ReadableTextResult {
   const trimmed = raw.trim();
   const looksHtml = /^<!doctype\s+html/i.test(trimmed) || /<html[\s>]/i.test(trimmed) ||
@@ -373,7 +462,48 @@ export function extractReadableText(raw: string): ReadableTextResult {
     .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+  if (cleaned.length < 120 || SPA_EMPTY_SHELL_RE.test(cleaned)) {
+    const fallbackParts: string[] = [];
+    const noscript = extractNoscriptFallback(raw);
+    const jsonLd = extractJsonLdFallback(raw);
+    const meta = extractMetaFallback(raw);
+    if (noscript) { fallbackParts.push(noscript); }
+    if (jsonLd) { fallbackParts.push(jsonLd); }
+    if (meta) { fallbackParts.push(meta); }
+    if (fallbackParts.length > 0) {
+      cleaned = fallbackParts.join('\n\n');
+    }
+  }
   return { title: title, text: cleaned };
+}
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+function resolveRedirectUrl(currentUrl: string, location: string): string {
+  const loc = location.trim();
+  if (!loc) {
+    return '';
+  }
+  if (/^https?:\/\//i.test(loc)) {
+    return loc;
+  }
+  try {
+    const base = url.URL.parseURL(currentUrl);
+    if (loc.startsWith('//')) {
+      return base.protocol + loc;
+    }
+    if (loc.startsWith('/')) {
+      return base.protocol + '//' + base.host + loc;
+    }
+    const basePath = base.pathname || '/';
+    const slash = basePath.lastIndexOf('/');
+    const dir = slash >= 0 ? basePath.slice(0, slash + 1) : '/';
+    return base.protocol + '//' + base.host + dir + loc;
+  } catch (_) {
+    return '';
+  }
 }
 
 export async function runWebFetch(
@@ -392,42 +522,108 @@ export async function runWebFetch(
       message: checked.error || 'URL 校验失败'
     };
   }
+  let currentUrl = checked.parsed.href;
+  let redirectCount = 0;
   try {
-    const res = await performHttpRequest(checked.parsed.href, http.RequestMethod.GET, {
+    let res = await performHttpRequest(currentUrl, http.RequestMethod.GET, {
       'Accept': 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5',
       'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
       'User-Agent': 'dda-harmonyos/1.0'
     });
+    while (isRedirectStatus(res.status) && res.location) {
+      if (redirectCount >= MAX_REDIRECT_HOPS) {
+        return {
+          ok: false,
+          status: res.status,
+          url: targetUrl,
+          finalUrl: currentUrl,
+          redirectCount: redirectCount,
+          text: '',
+          truncated: false,
+          errorCode: 'WEB_TOO_MANY_REDIRECTS',
+          nextAction: 'Try a direct canonical URL or search for an alternative public source.',
+          message: '重定向次数过多（超过 ' + MAX_REDIRECT_HOPS + ' 次）'
+        };
+      }
+      const nextUrl = resolveRedirectUrl(currentUrl, res.location);
+      const nextChecked = validateNetworkRequestUrl(nextUrl, 'GET', networkTargets);
+      if (nextChecked.error || !nextChecked.parsed) {
+        return {
+          ok: false,
+          status: res.status,
+          url: targetUrl,
+          finalUrl: nextUrl || currentUrl,
+          redirectCount: redirectCount + 1,
+          text: '',
+          truncated: false,
+          errorCode: 'WEB_REDIRECT_BLOCKED',
+          nextAction: 'Redirect target was blocked by network security policy. Use another public source.',
+          message: '重定向目标被安全策略拦截：' + (nextChecked.error || nextUrl)
+        };
+      }
+      currentUrl = nextChecked.parsed.href;
+      redirectCount += 1;
+      res = await performHttpRequest(currentUrl, http.RequestMethod.GET, {
+        'Accept': 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        'User-Agent': 'dda-harmonyos/1.0'
+      });
+    }
     if (res.status < 200 || res.status >= 400) {
       return {
         ok: false,
         status: res.status,
-        url: checked.parsed.href,
+        url: targetUrl,
+        finalUrl: currentUrl,
+        redirectCount: redirectCount,
         text: '',
         truncated: false,
         errorCode: 'HTTP_ERROR',
+        nextAction: 'Do not retry the same failing URL repeatedly; try web_search for another source.',
         message: '请求返回状态码 ' + res.status
       };
     }
     const extracted = extractReadableText(res.body);
+    if (CHALLENGE_PAGE_RE.test(extracted.title + '\n' + extracted.text.slice(0, 1200))) {
+      return {
+        ok: false,
+        status: res.status,
+        url: targetUrl,
+        finalUrl: currentUrl,
+        redirectCount: redirectCount,
+        title: extracted.title || undefined,
+        text: '',
+        truncated: false,
+        errorCode: 'WEB_SOURCE_CHALLENGE',
+        nextAction: 'This page requires browser human/JS verification. Do not retry this URL; use web_search to find an alternative public source.',
+        message: '目标页面触发人机校验或反爬挑战（' + (extracted.title || currentUrl) + '）'
+      };
+    }
     const overLimit = extracted.text.length > PAGE_TEXT_LIMIT;
     const finalText = overLimit ? extracted.text.substring(0, PAGE_TEXT_LIMIT) : extracted.text;
+    const sources: ToolWebSource[] = [{ url: currentUrl, title: extracted.title || undefined }];
     return {
       ok: true,
       status: res.status,
-      url: checked.parsed.href,
+      url: targetUrl,
+      finalUrl: currentUrl,
+      redirectCount: redirectCount,
       title: extracted.title || undefined,
       text: finalText,
-      truncated: res.truncated || overLimit
+      truncated: res.truncated || overLimit,
+      sources: sources
     };
   } catch (err) {
     return {
       ok: false,
       status: 0,
-      url: checked.parsed.href,
+      url: targetUrl,
+      finalUrl: currentUrl,
+      redirectCount: redirectCount,
       text: '',
       truncated: false,
       errorCode: 'NETWORK_REQUEST_FAILED',
+      nextAction: 'Check network reachability or use an alternative source.',
       message: (err as Error).message || '网络请求失败'
     };
   }
@@ -529,7 +725,10 @@ export async function runWebSearch(
         if (res.status >= 200 && res.status < 300) {
           const hits = parseExaResults(res.body);
           if (hits.length > 0) {
-            return { ok: true, engine: 'exa', query: trimmed, results: hits };
+            const sources: ToolWebSource[] = hits.map((h: SearchHit): ToolWebSource => {
+              return { url: h.url, title: h.title };
+            });
+            return { ok: true, engine: 'exa', query: trimmed, results: hits, sources: sources };
           }
         }
         lastError = 'Exa 返回状态 ' + res.status;
@@ -551,7 +750,10 @@ export async function runWebSearch(
         if (res.status >= 200 && res.status < 300) {
           const hits = parseSimpleHtmlSearchResults(res.body);
           if (hits.length > 0) {
-            return { ok: true, engine: 'bing', query: trimmed, results: hits };
+            const sources: ToolWebSource[] = hits.map((h: SearchHit): ToolWebSource => {
+              return { url: h.url, title: h.title };
+            });
+            return { ok: true, engine: 'bing', query: trimmed, results: hits, sources: sources };
           }
         }
         lastError = 'Bing 返回状态 ' + res.status;
@@ -572,7 +774,10 @@ export async function runWebSearch(
         if (res.status >= 200 && res.status < 300) {
           const hits = parseSimpleHtmlSearchResults(res.body);
           if (hits.length > 0) {
-            return { ok: true, engine: 'duckduckgo', query: trimmed, results: hits };
+            const sources: ToolWebSource[] = hits.map((h: SearchHit): ToolWebSource => {
+              return { url: h.url, title: h.title };
+            });
+            return { ok: true, engine: 'duckduckgo', query: trimmed, results: hits, sources: sources };
           }
         }
         lastError = 'DuckDuckGo 返回状态 ' + res.status;

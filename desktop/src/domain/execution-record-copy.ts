@@ -110,18 +110,20 @@ const actionText = (summary: Record<string, unknown>, capability?: string): stri
     const shown = [command, ...preview].join(' ');
     return hidden > 0 ? `${shown}（还有 ${hidden} 个参数未留原文）` : shown;
   }
+  const host = text(summary.host, 253);
+  if (host) {
+    const method = text(summary.method, 16) || 'GET';
+    const scheme = summary.scheme === 'http' || summary.scheme === 'https' ? summary.scheme : 'https';
+    const port = typeof summary.port === 'number' ? `:${summary.port}` : '';
+    const rawPath = text(summary.path, 512);
+    const normalizedPath = rawPath ? (rawPath.startsWith('/') ? rawPath : `/${rawPath}`) : '';
+    return `${method} ${scheme}://${host}${port}${normalizedPath}`;
+  }
   const path = text(summary.path, 240);
   if (path) {
     if (capability === 'file.write') return `写入 ${path}`;
     if (capability === 'file.patch') return `修改 ${path}`;
     return path;
-  }
-  const host = text(summary.host, 253);
-  if (host) {
-    const method = text(summary.method, 10) || 'GET';
-    const scheme = summary.scheme === 'http' || summary.scheme === 'https' ? summary.scheme : 'https';
-    const port = typeof summary.port === 'number' ? `:${summary.port}` : '';
-    return `${method} ${scheme}://${host}${port}`;
   }
   return capabilityLabel(capability);
 };
@@ -143,12 +145,12 @@ const contextLine = (record: ExecutionRecordLike, summary: Record<string, unknow
         : `参数共 ${argCount} 个，原文没有写入审批记录。`)
       : '';
     sentence = `${cwdText(cwd)}，要执行的命令是 ${action.replace(/（还有 \d+ 个参数未留原文）$/, '')}。${args}`;
+  } else if (host) {
+    sentence = `要访问 ${action}。`;
   } else if (path) {
     const verb = record.capability === 'file.patch' ? '要修改的文件是' : '要写入的文件是';
     const size = bytes !== undefined ? `内容约 ${bytes} 字节，原文没有写入审批记录。` : '';
     sentence = `${verb} ${path}。${size}`;
-  } else if (host) {
-    sentence = `要访问 ${action}。`;
   } else {
     sentence = `这次是${capabilityLabel(record.capability)}，记录里没有命令、路径或地址。`;
   }

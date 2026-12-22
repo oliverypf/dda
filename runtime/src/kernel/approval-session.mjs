@@ -9,6 +9,94 @@ import { APPROVAL_ERROR_CODES, APPROVAL_OUTCOMES, resolveApprovalOutcome, assess
 import { isReadOnlyGitAuditShellCommand } from '../decision/workspace-context.mjs';
 
 
+const SENSITIVE_HEADER_RE = /(?:authorization|cookie|token|secret|password|passwd|api[-_]?key|credential|session[-_]?id|private[-_]?key)/iu;
+const SENSITIVE_JSON_KEY_RE = /^(?:authorization|cookie|token|access_?token|refresh_?token|id_?token|api_?key|apikey|secret|client_?secret|password|passwd|pwd|private_?key|credential)$/iu;
+
+const redactJsonValue = (value, depth = 0) => {
+  if (depth > 6 || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.slice(0, 64).map((item) => redactJsonValue(item, depth + 1));
+  const out = {};
+  for (const [key, val] of Object.entries(value)) {
+    out[key] = SENSITIVE_JSON_KEY_RE.test(key) ? '[已脱敏]' : redactJsonValue(val, depth + 1);
+  }
+  return out;
+};
+
+const formatNetworkApprovalUrl = (request) => {
+  const host = typeof request?.host === 'string' ? request.host.trim().slice(0, 253) : '';
+  if (!host) return '';
+  const scheme = typeof request?.scheme === 'string' && request.scheme.trim() ? request.scheme.trim().slice(0, 16) : 'https';
+  const port = Number.isInteger(request?.port) && request.port >= 1 && request.port <= 65535 ? `:${request.port}` : '';
+  const rawPath = typeof request?.path === 'string' && request.path.trim() ? request.path.trim().slice(0, 2048) : '/';
+  const normalizedPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+  return `${scheme}://${host}${port}${normalizedPath}`.slice(0, 2048);
+};
+
+const buildNetworkApprovalPreview = (request, context) => {
+  const url = formatNetworkApprovalUrl(request);
+  if (!url) return undefined;
+  const method = typeof request?.method === 'string' && request.method.trim()
+    ? request.method.trim().toUpperCase().slice(0, 16)
+    : 'GET';
+  const lines = [`请求：${method} ${url}`];
+  let searchQuery = typeof context?.searchQuery === 'string' && context.searchQuery.trim()
+    ? context.searchQuery.trim().slice(0, 240)
+    : '';
+  const searchEngine = typeof context?.searchEngine === 'string' && context.searchEngine.trim()
+    ? context.searchEngine.trim().slice(0, 40)
+    : '';
+  let parsedBody;
+  if (typeof request?.body === 'string' && request.body.trim()) {
+    try { parsedBody = JSON.parse(request.body); } catch { parsedBody = undefined; }
+    if (!searchQuery && parsedBody && typeof parsedBody === 'object'
+      && typeof parsedBody?.params?.arguments?.query === 'string' && parsedBody.params.arguments.query.trim()) {
+      searchQuery = parsedBody.params.arguments.query.trim().slice(0, 240);
+    }
+  }
+  if (searchQuery) {
+    lines.push(`搜索词：${searchQuery}${searchEngine ? `（引擎：${searchEngine}）` : ''}`);
+  }
+  if (typeof context?.browserAction === 'string' && context.browserAction.trim()) {
+    lines.push(`页面操作：${context.browserAction.trim().slice(0, 240)}`);
+  }
+  if (typeof context?.mcpArgumentsPreview === 'string' && context.mcpArgumentsPreview.trim()) {
+    lines.push('参数摘要（已脱敏）：', context.mcpArgumentsPreview.trim().slice(0, 4096));
+  } else if (context?.mcpArguments && typeof context.mcpArguments === 'object') {
+    lines.push('参数摘要（已脱敏）：', JSON.stringify(redactJsonValue(context.mcpArguments), null, 2).slice(0, 4096));
+  }
+  if (request?.headers && typeof request.headers === 'object' && !Array.isArray(request.headers)) {
+    const entries = Object.entries(request.headers).filter(([k]) => typeof k === 'string' && k.trim());
+    if (entries.length > 0) {
+      lines.push('请求头：');
+      for (const [key, val] of entries.slice(0, 32)) {
+        const displayVal = SENSITIVE_HEADER_RE.test(key) ? '[已脱敏]' : String(val ?? '').slice(0, 512);
+        lines.push(`  ${key.slice(0, 128)}: ${displayVal}`);
+      }
+      if (entries.length > 32) lines.push(`  … 共 ${entries.length} 项请求头`);
+    }
+  }
+  if (typeof request?.body === 'string' && request.body.length > 0) {
+    const bodyBytes = Buffer.byteLength(request.body, 'utf8');
+    const formattedBody = parsedBody !== undefined
+      ? JSON.stringify(redactJsonValue(parsedBody), null, 2)
+      : request.body;
+    lines.push(`请求体（${bodyBytes} 字节）：`, formattedBody);
+  }
+  if (Number.isInteger(request?.timeoutMs) && request.timeoutMs > 0) {
+    const timeoutLabel = request.timeoutMs >= 1000 && request.timeoutMs % 1000 === 0
+      ? `${request.timeoutMs / 1000} 秒`
+      : `${request.timeoutMs} ms`;
+    lines.push(`超时：${timeoutLabel}`);
+  }
+  const full = lines.join('\n');
+  const maxChars = 16384;
+  return {
+    networkUrl: url,
+    networkPreview: full.slice(0, maxChars),
+    networkPreviewTruncated: full.length > maxChars
+  };
+};
+
 const requireDirectory = async (path) => {
   if (!(await lstat(path)).isDirectory()) throw new Error('COMMAND_APPROVAL_STORE_INVALID');
 };
@@ -373,11 +461,14 @@ export const createApprovalSession = (deps) => {
       ...(subagentName ? { subagentName } : {}),
       ...(worktreeBranch ? { worktreeBranch } : {}),
       ...(typeof request?.command === 'string' ? { command: request.command.slice(0, 4096) } : {}),
-      ...(typeof request?.path === 'string' ? { path: request.path.slice(0, 512) } : {}),
+      ...(typeof request?.path === 'string' ? { path: request.path.slice(0, capability === CAPABILITIES.NETWORK ? 2048 : 512) } : {}),
       ...(typeof request?.previewHtmlPath === 'string' ? { previewHtmlPath: request.previewHtmlPath.slice(0, 512) } : {}),
       ...(typeof request?.htmlPath === 'string' ? { htmlPath: request.htmlPath.slice(0, 512) } : {}),
       ...(typeof request?.srtPath === 'string' ? { srtPath: request.srtPath.slice(0, 512) } : {}),
       ...(typeof request?.cwd === 'string' ? { cwd: request.cwd.slice(0, 512) } : {}),
+      ...(typeof approvalCallContext?.toolName === 'string' && approvalCallContext.toolName.trim()
+        ? { toolName: approvalCallContext.toolName.trim().slice(0, 128) }
+        : {}),
       ...(Array.isArray(request?.kernelBatchItems) ? {
         kernelBatch: {
           batchId: String(request.kernelBatchId ?? '').slice(0, 80),
@@ -396,8 +487,9 @@ export const createApprovalSession = (deps) => {
       } : {}),
       ...(typeof request?.host === 'string' ? {
         host: request.host.slice(0, 253),
-        ...(typeof request?.method === 'string' ? { method: request.method.slice(0, 10) } : {}),
-        ...(typeof request?.scheme === 'string' ? { scheme: request.scheme.slice(0, 10) } : {})
+        ...(Number.isInteger(request?.port) && request.port >= 1 && request.port <= 65535 ? { port: request.port } : {}),
+        ...(typeof request?.method === 'string' ? { method: request.method.slice(0, 16) } : {}),
+        ...(typeof request?.scheme === 'string' ? { scheme: request.scheme.slice(0, 16) } : {})
       } : {})
     };
     let resolveApproval;
@@ -671,6 +763,13 @@ export const createApprovalSession = (deps) => {
             : [])
         ];
         safeRequest.codePreview = lines.join('\n').slice(0, 16384);
+      } else if (capability === CAPABILITIES.NETWORK) {
+        const netPreview = buildNetworkApprovalPreview(request, approvalCallContext);
+        if (netPreview) {
+          safeRequest.networkUrl = netPreview.networkUrl;
+          safeRequest.networkPreview = netPreview.networkPreview;
+          if (netPreview.networkPreviewTruncated) safeRequest.networkPreviewTruncated = true;
+        }
       }
       if (capability === CAPABILITIES.SHELL || capability === CAPABILITIES.TEST) {
         try {

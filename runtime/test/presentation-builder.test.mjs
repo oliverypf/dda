@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  BLOCKING_AUDIT_CODES,
   DEFAULT_THEME,
   MAX_ARCHITECTURE_LAYERS,
   MAX_SOURCES,
@@ -20,12 +21,17 @@ import {
   renderDeckPreviewHtml
 } from '../src/presentation-builder.mjs';
 import {
+  createModelVisionReviewer,
+  selectVisionModelEntry,
+  supportsVisionModel
+} from '../src/presentation-visual-review.mjs';
+import {
   applyPresentationPatchOps,
   formatVersionedPresentationPath,
   parseVersionedPresentationPath,
   registerPresentationTools
 } from '../src/presentation-tools.mjs';
-import { computeFlowchartLayout } from '../src/presentation-diagrams.mjs';
+import { computeArchitectureLayout, computeFlowchartLayout, describeSlideDiagramGeometry } from '../src/presentation-diagrams.mjs';
 import { TOOL_ERROR_CODES, createToolRegistry } from '../src/tool-registry.mjs';
 import { CAPABILITIES, RuntimeSafetyMonitor } from '../src/runtime-safety-monitor.mjs';
 import { needsProjectTool } from '../src/desktop-workspace.mjs';
@@ -320,8 +326,8 @@ const fullSampleDeck = () => ({
 });
 
 test('buildPresentationBuffer compiles all 15 layouts (including diagrams) into valid OOXML verified by readPptxMetadata', async () => {
-  assert.equal(PRESENTATION_LAYOUTS.length, 18);
-  assert.equal(Object.keys(PRESENTATION_THEMES).length, 6);
+  assert.equal(PRESENTATION_LAYOUTS.length, 22);
+  assert.equal(Object.keys(PRESENTATION_THEMES).length, 7);
 
   const sample = fullSampleDeck();
   const { buffer, audit, deck } = await buildPresentationBuffer(sample);
@@ -466,8 +472,8 @@ test('CLI presentation themes / validate / build subcommands work end-to-end', a
   const themesPayload = JSON.parse(themesRes.stdout.trim());
   assert.equal(themesPayload.ok, true);
   assert.equal(themesPayload.defaultTheme, 'huawei-exec');
-  assert.equal(themesPayload.themes.length, 6);
-  assert.equal(themesPayload.layouts.length, 18);
+  assert.equal(themesPayload.themes.length, 7);
+  assert.equal(themesPayload.layouts.length, 22);
 
   const root = await mkdtemp(join(tmpdir(), 'dda-pptx-cli-'));
   const specPath = join(root, 'deck.json');
@@ -1000,7 +1006,8 @@ test('built-in huawei-exec and huawei-keynote themes, aliases, style chrome, and
   assert.equal(deck.theme.accent, 'C7000B');
   assert.equal(deck.theme.bg, 'FFFFFF');
   assert.equal(deck.theme.coverBg, 'FFFFFF');
-  assert.equal(deck.theme.tableHeaderBg, '2B303A');
+  assert.equal(deck.theme.tableHeaderBg, '163A6B');
+  assert.equal(deck.theme.accentSecondary, '163A6B');
   assert.equal(deck.style.cornerStyle, 'subtle');
   assert.equal(deck.style.headerStyle, 'executive');
   assert.equal(deck.style.coverStyle, 'executive');
@@ -1015,7 +1022,8 @@ test('built-in huawei-exec and huawei-keynote themes, aliases, style chrome, and
 
   const html = renderDeckPreviewHtml(deck);
   assert.match(html, /--accent:\s*#C7000B/i);
-  assert.match(html, /--table-head-bg:\s*#2B303A/i);
+  assert.match(html, /--table-head-bg:\s*#163A6B/i);
+  assert.match(html, /--secondary:\s*#163A6B/i);
   assert.match(html, /--radius:\s*3px/i);
   assert.match(html, /class="cover-exec-rail"/i);
   assert.match(html, /data-box="slide-takeaway"/);
@@ -3823,4 +3831,1157 @@ test('taught SP 2027 craft guardrails: unlabeled arch layer refs, L1-L4 tier col
   for (const code of ['ARCH_LAYER_REF_UNLABELED', 'TIER_LABEL_COLLISION', 'SP_BP_MISSING_BUDGET_BREAKDOWN', 'SOURCES_DENSE_WALL']) {
     assert.equal(fixedCodes.has(code), false, `expected ${code} to clear, got ${JSON.stringify(fixedAudit.warnings)}`);
   }
+});
+
+test('strategic planning depth guardrails catch generic titles, missing option comparison, missing risk triggers, and missing quantified KPIs', () => {
+  const shallowPlanDeck = {
+    title: '2027 研发平台演进规划',
+    subtitle: '年度技术规划汇报',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: '2027 研发平台演进规划', subtitle: '面向多团队研发效率与稳定性跃升' },
+      { layout: 'agenda', title: '汇报目录', items: ['现状', '架构', '计划', '总结'] },
+      { layout: 'bullets', kicker: '01 / 现状', title: '背景与现状', bullets: ['**痛点一**：构建速度偏慢', '**痛点二**：工具链较分散'] },
+      { layout: 'bullets', kicker: '02 / 架构', title: '总体架构', bullets: ['**统一入口**：建设一体化研发门户', '**底层能力**：打通构建与发布链路'] },
+      { layout: 'bullets', kicker: '02 / 能力', title: '核心能力', bullets: ['**能力升级**：全面提升自动化水平', '**生态建设**：推进各业务线接入'] },
+      { layout: 'bullets', kicker: '03 / 计划', title: '实施计划', bullets: ['**上半年**：完成底座建设', '**下半年**：推动全员推广'] },
+      { layout: 'bullets', kicker: '03 / 推进', title: '工作计划', bullets: ['**协同机制**：定期组织例会对齐', '**宣传培训**：开展平台使用宣讲'] },
+      { layout: 'bullets', kicker: '04 / 边界', title: '明确不做范围与边界', bullets: ['**明确不做**：暂不自研底层代码托管', '**明确不做**：不替代现有工单系统'] },
+      { layout: 'summary', kicker: '04 / 总结', title: '核心决策与后续行动', takeaways: ['批准年度方向', '成立专项联合小组', '启动前期调研'] },
+      { layout: 'sources', kicker: '附录', title: '参考依据', sources: ['内部研发效能调研纪要'] }
+    ].map((s, i) => ({ ...s, notes: `第 ${i + 1} 页汇报备注。` }))
+  };
+
+  const shallowAudit = auditDeckSpec(shallowPlanDeck);
+  const shallowCodes = new Set(shallowAudit.warnings.map((w) => w.code));
+  assert.ok(shallowCodes.has('GENERIC_TOPIC_TITLE'), JSON.stringify(shallowAudit.warnings));
+  assert.ok(shallowCodes.has('SP_BP_MISSING_STRATEGIC_CHOICE'), JSON.stringify(shallowAudit.warnings));
+  assert.ok(shallowCodes.has('SP_BP_MISSING_RISK_MITIGATION'), JSON.stringify(shallowAudit.warnings));
+  assert.ok(shallowCodes.has('SP_BP_MISSING_QUANTIFIED_METRICS'), JSON.stringify(shallowAudit.warnings));
+
+  // Deepening the deck clears all four content-depth warnings
+  const deepPlanDeck = structuredClone(shallowPlanDeck);
+  deepPlanDeck.slides[2] = {
+    layout: 'comparison',
+    kicker: '01 / 方案选型',
+    title: '三套演进路径对比：平台内核重构优于外挂胶水',
+    leftHeading: '保守外挂编排',
+    rightHeading: '统一构建控制面',
+    pairs: [
+      { topic: '缓存复用', left: '按仓库孤立缓存', right: '跨团队 CAS 共享命中 >=75%' },
+      { topic: '维护代价', left: '6 套脚本各自漂移', right: '单一契约收敛，运维降 40%' }
+    ],
+    notes: '领导可能追问为何不直接外挂脚本：已有 6 套脚本漂移导致版本发布故障。'
+  };
+  deepPlanDeck.slides[3].title = '控制面三层解耦：把构建缓存与发布门禁从业务仓剥离';
+  deepPlanDeck.slides[4] = {
+    layout: 'metrics',
+    kicker: '02 / 量化目标',
+    title: '核心 KPI 与护栏指标：构建时长降 50% 且误拦截 <0.5%',
+    metrics: [
+      { value: '50%', label: 'P95 构建时长降幅', detail: '基线 18 分钟压至 9 分钟以内', emphasis: true },
+      { value: '<0.5%', label: '门禁误报护栏', detail: '避免影响研发日常合入节奏' }
+    ],
+    bullets: ['**先行指标**：Q2 试点仓库接入率 >=80%', '**验收标准**：连续 30 天发布回滚率 <1%'],
+    notes: '基线数据建议在 Q1 首月全量埋点后校准。'
+  };
+  deepPlanDeck.slides[5].title = 'Q1-Q4 关键路径：先试点两核心仓再新老划断全量收敛';
+  deepPlanDeck.slides[6] = {
+    layout: 'two-column',
+    kicker: '03 / 风险与熔断',
+    title: '三大执行风险配置触发阈值与降级熔断预案',
+    left: {
+      heading: '高发风险与触发阈值',
+      bullets: ['**缓存污染风险**：哈希冲突或构建失败率 >2%', '**迁移阻力风险**：老项目双轨期超过 6 周', '**网关时延风险**：门禁 P95 耗时 >120ms']
+    },
+    right: {
+      heading: '熔断与降级兜底预案',
+      bullets: ['**一键熔断回滚**：自动切回本地构建隔离脏缓存', '**灰度豁免通道**：保留 30 天老流水线兜底', '**异步旁路降级**：非红线检查自动转事后审计']
+    },
+    notes: '预演失败场景并给出可量化熔断线。'
+  };
+
+  const deepAudit = auditDeckSpec(deepPlanDeck);
+  const deepCodes = new Set(deepAudit.warnings.map((w) => w.code));
+  for (const code of ['GENERIC_TOPIC_TITLE', 'SP_BP_MISSING_STRATEGIC_CHOICE', 'SP_BP_MISSING_RISK_MITIGATION', 'SP_BP_MISSING_QUANTIFIED_METRICS']) {
+    assert.equal(deepCodes.has(code), false, `expected ${code} to clear, got ${JSON.stringify(deepAudit.warnings)}`);
+  }
+});
+
+test('authentic Huawei VI themes (huawei-exec Navy+Red, huawei-cloud Tech Blue, huawei-keynote Obsidian) and SVG line/doughnut charts render with clean layout', async () => {
+  const execShowcase = {
+    title: '华为智能体安全体系架构汇报',
+    theme: 'huawei-exec',
+    slides: [
+      {
+        layout: 'cover',
+        kicker: '2027 SP/BP 汇报',
+        title: '终端智能体安全治理规划',
+        subtitle: '华为蓝定结构 · 一点红定焦点 · 全链路受控执行',
+        author: '架构与安全委员会',
+        date: '2026-12',
+        tags: ['全栈安全', '架构治理', '端云协同'],
+        notes: '封面备注。'
+      },
+      {
+        layout: 'section',
+        number: '01',
+        kicker: 'CHAPTER 01',
+        title: '目标架构与核心治理机制',
+        subtitle: '白底深蓝锚定章节结构，彻底消除淡粉底色干扰',
+        tags: ['身份委托', '零信任边界'],
+        notes: '章节页备注。'
+      },
+      {
+        layout: 'metrics',
+        kicker: '01 / 核心指标',
+        title: '无显式 emphasis 时仅首项采用华为红聚焦',
+        metrics: [
+          { value: '99.9%', label: '高危阻断率', detail: '首项自动聚焦华为红' },
+          { value: '18ms', label: '端侧鉴权时延', detail: '其余指标保持深炭黑' },
+          { value: '4层', label: '权限边界分层', detail: '海军蓝结构顶线' }
+        ],
+        bullets: ['**聚焦纪律**：整页仅保留单一核心华为红焦点，其余保持中性灰蓝', '**工程可读性**：标题、数字与图例层级清晰不刺眼'],
+        notes: '指标页备注。'
+      },
+      {
+        layout: 'chart',
+        kicker: '01 / 趋势演进',
+        title: '多系列折线图完整呈现季度收敛趋势与图例',
+        chart: {
+          type: 'line',
+          title: '端侧与云端拦截率季度演进 (%)',
+          categories: ['Q1', 'Q2', 'Q3', 'Q4'],
+          series: [
+            { name: '端侧实时拦截', values: [78, 86, 94, 99] },
+            { name: '云端协同审计', values: [72, 82, 91, 97] }
+          ]
+        },
+        bullets: ['**Q1-Q4 持续收敛**：端侧拦截率提升 21 个百分点', '**蓝系主色调**：主系列采用华为深蓝与科技蓝，克制用红', '**图例完整**：HTML 预览与 PPTX 保持 1:1 折线及图例一致'],
+        callout: '关键结论：端侧优先策略将核心路径拦截率提升至 99%',
+        notes: '折线图备注。'
+      },
+      {
+        layout: 'chart',
+        kicker: '01 / 结构占比',
+        title: '环形图准确展示安全预算四项构成',
+        chart: {
+          type: 'doughnut',
+          title: '年度安全投入占比 (%)',
+          categories: ['身份与委托', '数据护栏', '生态门禁', '红队演练'],
+          series: [{ name: '占比', values: [40, 28, 19, 13] }]
+        },
+        bullets: ['**身份链路占 40%**：作为核心底座优先投入', '**数据护栏占 28%**：覆盖端云隐私隔离与脱敏', '**红队演练占 13%**：季度常态化攻防验证'],
+        callout: '投入结构严格匹配 2027 SP 优先级排序',
+        notes: '环形图备注。'
+      }
+    ]
+  };
+
+  const { deck: execDeck, buffer: execBuf, audit: execAudit } = await buildPresentationBuffer(execShowcase);
+  assert.equal(execAudit.ok, true, JSON.stringify(execAudit.warnings));
+  assert.equal(execDeck.theme.accentSecondary, '163A6B');
+  assert.equal(execDeck.theme.tableHeaderBg, '163A6B');
+  assert.equal(execDeck.theme.chartColors[0], '163A6B');
+  const execMeta = await readPptxMetadata(execBuf, { includeSlideText: true });
+  assert.equal(execMeta.slideCount, 5);
+
+  const execHtml = renderDeckPreviewHtml(execDeck);
+  // Section divider uses solid Huawei Navy left anchor + crisp white canvas (zero pale-pink #FCF2F3 wash)
+  assert.match(execHtml, /data-layout="section"\s+style="background:#FFFFFF;/i);
+  assert.match(execHtml, /background:#163A6B;/i);
+  assert.doesNotMatch(execHtml, /#FCF2F3/i);
+  // Metrics without explicit emphasis highlight ONLY metric-1 in Huawei Red (#C7000B) and others in #191919
+  assert.match(execHtml, /data-box="metric-1"[\s\S]*?color:#C7000B;[^>]*>99\.9%</i);
+  assert.match(execHtml, /data-box="metric-2"[\s\S]*?color:#191919;[^>]*>18ms</i);
+  // SVG line chart renders <path> + <circle> + multi-series legend, doughnut renders arc <path> + percentage legend
+  assert.match(execHtml, /<path d="M [\d.]+ [\d.]+ L /);
+  assert.match(execHtml, /端侧实时拦截/);
+  assert.match(execHtml, /身份与委托 \(40%\)/);
+  // Callout pill uses neutral surface + 4px Huawei Red left bar instead of pink alert box
+  assert.match(execHtml, /\.callout-pill\s*\{[^}]*border-left:\s*4px solid var\(--accent\)/i);
+
+  const execVisual = await checkDeckPreviewLayout(execHtml);
+  assert.notEqual(execVisual.status, 'ISSUES_FOUND', JSON.stringify(execVisual));
+
+  // Verify new huawei-cloud theme (dark Huawei Navy cover + HarmonyOS/Cloud Tech Blue body) and Chinese aliases
+  const { deck: cloudDeck, buffer: cloudBuf, audit: cloudAudit } = await buildPresentationBuffer({
+    title: '鸿蒙智能体云端协同方案',
+    theme: '华为云',
+    slides: [
+      { layout: 'cover', kicker: 'HUAWEI CLOUD', title: '华为云智能体底座架构', subtitle: '深海蓝封面 · 鸿蒙科技蓝正文', tags: ['华为云', '鸿蒙生态'], notes: '封面。' },
+      { layout: 'section', number: '01', kicker: 'PART 01', title: '端云协同架构总览', subtitle: '低时延高可靠技术方案', notes: '章节。' },
+      {
+        layout: 'flow',
+        kicker: '01 / 执行链路',
+        title: '四阶段闭环交付保障生产级稳定运行',
+        steps: [
+          { label: '阶段 01', title: '意图感知', detail: '端侧轻量意图解析与上下文路由' },
+          { label: '阶段 02', title: '策略鉴权', detail: '统一策略引擎校验权限与租约' },
+          { label: '阶段 03', title: '沙箱执行', detail: '容器级受控执行并记录完整轨迹' },
+          { label: '阶段 04', title: '验证交付', detail: '独立校验通过后落盘并输出证据', emphasis: true }
+        ],
+        notes: '流程页。'
+      }
+    ]
+  });
+  assert.equal(cloudDeck.themeId, 'huawei-cloud');
+  assert.equal(cloudDeck.theme.coverBg, '0B1A33');
+  assert.equal(cloudDeck.theme.coverAccent, 'CF0A2C');
+  assert.equal(cloudDeck.theme.bg, 'FFFFFF');
+  assert.equal(cloudDeck.theme.accent, '0A59F7');
+  assert.equal(cloudDeck.theme.accentSecondary, '0F294A');
+  assert.equal(cloudAudit.ok, true, JSON.stringify(cloudAudit.warnings));
+  const cloudMeta = await readPptxMetadata(cloudBuf);
+  assert.equal(cloudMeta.slideCount, 3);
+  const cloudHtml = renderDeckPreviewHtml(cloudDeck);
+  assert.match(cloudHtml, /data-layout="cover"\s+style="background:#0B1A33;/i);
+  assert.match(cloudHtml, /--accent:\s*#0A59F7/i);
+  const cloudVisual = await checkDeckPreviewLayout(cloudHtml);
+  assert.notEqual(cloudVisual.status, 'ISSUES_FOUND', JSON.stringify(cloudVisual));
+
+  // Verify huawei-cloud additional aliases
+  const harmonyAlias = normalizeDeckSpec({ title: '鸿蒙主题别名', theme: '鸿蒙风格', slides: [{ layout: 'cover', title: '鸿蒙主题别名' }] });
+  assert.equal(harmonyAlias.themeId, 'huawei-cloud');
+});
+
+test('P0 auditDeckSpec classifies blocking vs advisory warnings and presentation.build stops padding loops on advisory-only decks', async (t) => {
+  assert.ok(BLOCKING_AUDIT_CODES.has('GENERIC_TOPIC_TITLE'));
+  assert.ok(BLOCKING_AUDIT_CODES.has('ESTIMATED_OVERFLOW'));
+  assert.ok(!BLOCKING_AUDIT_CODES.has('PANEL_SPARSE_VOID'));
+  assert.ok(!BLOCKING_AUDIT_CODES.has('TAKEAWAY_OVERUSE'));
+
+  const advisoryOnlyAudit = auditDeckSpec({
+    title: '简洁高管汇报',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: '核心能力升级路线' },
+      {
+        layout: 'cards',
+        title: '两项核心机制先于全面铺开落地',
+        cards: [
+          { title: '动态租约', body: '按次签发最小权限令牌' },
+          { title: '审计回放', body: '全链路记录输入与变更摘要' }
+        ]
+      }
+    ]
+  });
+  const sparseWarn = advisoryOnlyAudit.warnings.find((w) => w.code === 'PANEL_SPARSE_VOID');
+  assert.ok(sparseWarn, JSON.stringify(advisoryOnlyAudit.warnings));
+  assert.equal(sparseWarn.severity, 'advisory');
+  assert.equal(advisoryOnlyAudit.blockingWarningCount, 0);
+  assert.ok(advisoryOnlyAudit.advisoryWarningCount >= 1);
+
+  const blockingAudit = auditDeckSpec({
+    title: '问题标题检测',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: '问题标题检测' },
+      { layout: 'bullets', title: '背景介绍', bullets: ['**痛点**：缺乏统一执行边界'] }
+    ]
+  });
+  const genericWarn = blockingAudit.warnings.find((w) => w.code === 'GENERIC_TOPIC_TITLE');
+  assert.ok(genericWarn, JSON.stringify(blockingAudit.warnings));
+  assert.equal(genericWarn.severity, 'blocking');
+  assert.ok(blockingAudit.blockingWarningCount >= 1);
+
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-p0-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const registry = createToolRegistry({ allowSideEffects: true });
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root, mode: 'CONTROLLED' });
+  const visionReviewer = Object.assign(
+    async () => ({
+      rawText: JSON.stringify({ status: 'PASS', score: 92, summary: 'Executive polish verified.', findings: [] }),
+      reviewerModel: 'gpt-4o',
+      reviewerSource: 'active-provider'
+    }),
+    { checkAvailability: () => ({ available: true, model: 'gpt-4o', source: 'active-provider' }) }
+  );
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] }),
+    visionReviewer
+  });
+
+  // Advisory-only deck should NOT emit refineHint (preventing fluff-padding loops)
+  const cleanRes = await registry.invoke('presentation.build', {
+    path: 'concise-exec.pptx',
+    checkLayout: true,
+    deck: {
+      title: '简洁高管汇报',
+      theme: 'huawei-exec',
+      slides: [
+        { layout: 'cover', title: '核心能力升级路线', subtitle: '先控边界再扩规模' },
+        {
+          layout: 'cards',
+          title: '两项核心机制先于全面铺开落地',
+          cards: [
+            { title: '动态租约', body: '按次签发最小权限令牌' },
+            { title: '审计回放', body: '全链路记录输入与变更摘要' }
+          ]
+        }
+      ]
+    }
+  });
+  assert.equal(cleanRes.ok, true);
+  assert.equal(cleanRes.layoutAudit.blockingWarningCount, 0);
+  assert.equal(cleanRes.refineHint, undefined);
+  assert.equal(cleanRes.visualReviewAvailable, true);
+  assert.match(cleanRes.visualReviewHint ?? '', /presentation\.visual_review/);
+
+  // Invoking presentation.visual_review returns VLM verdict + reviewerModel
+  const reviewRes = await registry.invoke('presentation.visual_review', {
+    path: cleanRes.path,
+    maxSlides: 2
+  });
+  assert.equal(reviewRes.ok, true);
+  if (reviewRes.status !== 'UNAVAILABLE') {
+    assert.equal(reviewRes.status, 'PASS');
+    assert.equal(reviewRes.score, 92);
+    assert.equal(reviewRes.reviewerModel, 'gpt-4o');
+    assert.equal(reviewRes.reviewerSource, 'active-provider');
+  }
+});
+
+test('P0 VLM vision model capability detection, routing, and streaming input-image payload', async () => {
+  assert.equal(supportsVisionModel({ provider: 'openai', protocol: 'responses', model: 'gpt-4o' }, { env: {} }), true);
+  assert.equal(supportsVisionModel({ provider: 'compatible', protocol: 'chat-completions', model: 'gemini-2.5-pro' }, { env: {} }), true);
+  assert.equal(supportsVisionModel({ provider: 'compatible', protocol: 'chat-completions', model: 'qwen2.5-vl-72b-instruct' }, { env: {} }), true);
+  assert.equal(supportsVisionModel({ provider: 'deepseek', protocol: 'deepseek-harness', model: 'deepseek-chat' }, { env: {} }), false);
+  assert.equal(supportsVisionModel({ provider: 'compatible', protocol: 'chat-completions', model: 'deepseek-reasoner' }, { env: {} }), false);
+  assert.equal(supportsVisionModel({ provider: 'compatible', protocol: 'chat-completions', model: 'custom-vlm', capabilities: ['vision'] }, { env: {} }), true);
+  assert.equal(supportsVisionModel({ provider: 'openai', protocol: 'responses', model: 'gpt-4o' }, { env: { DDA_VISION_REVIEW: 'off' } }), false);
+
+  // Text-only active model falls back cleanly to a vision model in modelConfig.models or roleBindings.vision
+  const deepseekActive = { provider: 'deepseek', protocol: 'deepseek-harness', model: 'deepseek-chat', stream: async function* () {} };
+  const catalogConfig = {
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+    models: [
+      { modelId: 'ds', provider: 'deepseek', protocol: 'deepseek-harness', model: 'deepseek-chat', state: 'ACTIVE' },
+      { modelId: 'vlm', provider: 'openai', protocol: 'chat-completions', model: 'gpt-4o', state: 'ACTIVE' }
+    ],
+    roleBindings: { vision: 'vlm' }
+  };
+  const routed = selectVisionModelEntry(catalogConfig, deepseekActive, { env: {} });
+  assert.equal(routed.available, true);
+  assert.equal(routed.source, 'role-binding');
+  assert.equal(routed.entry.model, 'gpt-4o');
+
+  const textOnly = selectVisionModelEntry({ provider: 'deepseek', model: 'deepseek-chat', models: [] }, deepseekActive, { env: {} });
+  assert.equal(textOnly.available, false);
+  assert.match(textOnly.reason, /text-only/i);
+
+  // Verify createModelVisionReviewer sends input-image blocks and returns rawText + reviewerModel
+  let capturedRequest;
+  const mockVisionProvider = {
+    provider: 'openai',
+    protocol: 'chat-completions',
+    model: 'gpt-4o',
+    async *stream(req) {
+      capturedRequest = req;
+      yield { type: 'text-delta', text: '{"status":"REVISE","score":76,"summary":"Slide 2 diagram cramped.","findings":[{"slide":2,"severity":"high","category":"diagram","issue":"Node labels wrap tightly","suggestedPatch":"Shorten node labels"}]}' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    }
+  };
+  const reviewer = createModelVisionReviewer({
+    getActiveProvider: () => mockVisionProvider,
+    modelConfig: { provider: 'openai', model: 'gpt-4o' },
+    env: {}
+  });
+  assert.equal(reviewer.checkAvailability().available, true);
+  const out = await reviewer({
+    system: 'Review slides.',
+    deckTitle: 'Executive Plan',
+    slides: [{ slide: 2, title: '核心架构分层', layout: 'architecture', mimeType: 'image/png', dataBase64: 'iVBORw0KGgo=' }]
+  });
+  assert.equal(out.reviewerModel, 'gpt-4o');
+  assert.equal(out.reviewerSource, 'active-provider');
+  assert.match(out.rawText, /REVISE/);
+  const imageBlocks = capturedRequest.messages[0].content.filter((b) => b.type === 'input-image');
+  assert.equal(imageBlocks.length, 1);
+  assert.equal(imageBlocks[0].dataUrl, 'data:image/png;base64,iVBORw0KGgo=');
+  assert.deepEqual(capturedRequest.tools, []);
+});
+
+test('executive-summary, roadmap, matrix layouts, horizontal/stacked/decimal charts, auto-bold lead-ins, and sequence dedup compile & pass Playwright', async () => {
+  const proDeck = {
+    title: '智能体安全治理 2027 SP/BP 汇报',
+    subtitle: '身份、权限、数据三线贯通与季度落地路线',
+    theme: 'huawei-exec',
+    author: '安全架构委员会',
+    date: '2026-12',
+    slides: [
+      {
+        layout: 'cover',
+        kicker: '2027 STRATEGIC PLAN',
+        title: '智能体安全治理规划',
+        subtitle: '从单点防护迈向全链路委托链可控，支撑高价值业务闭环',
+        tags: ['身份委托链', '运行时拦截', '数据护栏']
+      },
+      {
+        layout: 'executive-summary',
+        kicker: '00 / 管理层总览',
+        title: '三线贯通是 2027 年释放高价值 Agent 业务的唯一前提',
+        verdict: '用 12 个月将身份、权限、数据三道单点防线打通为可审计的委托链闭环，在守住 P95 ≤60ms 体验红线的前提下支撑金融、出行与政企场景放量。',
+        verdictLabel: '核心判断',
+        pillars: [
+          {
+            badge: '01 身份',
+            title: '四重实名与短凭证',
+            metric: '100%',
+            detail: '覆盖人、设备、智能体、技能四重绑定',
+            bullets: ['名片双签：平台审核签章防冒充', '级联吊销：主任务撤销全链作废'],
+            emphasis: true
+          },
+          {
+            badge: '02 权限',
+            title: '动作级总闸拦截',
+            metric: '0 绕过',
+            detail: '所有工具与跨应用调用统一过闸',
+            bullets: ['L0–L3 分级：高危动作必经生物确认', '组合状态机：阻断敏感读+外发链']
+          },
+          {
+            badge: '03 数据',
+            title: '密级只升不降护栏',
+            metric: '≤18ms',
+            detail: '进模型前脱敏与机密计算兜底',
+            bullets: ['S0–S4 标签：上下文全程污染追踪', '记忆防投毒：外部内容禁写长期记忆']
+          }
+        ],
+        decision: '决策请求：批准 0.86 亿元资源包与三大试点场景，Q1 资产盘点后按实校准锁定。',
+        notes: '高管一页纸总览：开场 60 秒先抛结论与拍板事项。'
+      },
+      {
+        layout: 'metrics',
+        kicker: '01 / 现状与目标',
+        title: '底座能力已就位，但签名覆盖与跨应用审计存在硬短板',
+        metrics: [
+          { value: '2000+', label: '接入智能体规模', detail: '含 500+ 伙伴精选技能', badge: '已有底座', delta: '+140% YoY', trend: 'up' },
+          { value: '30%', label: '身份卡片强制验签', detail: '建议口径，Q1 盘点校准', badge: '核心短板', delta: '目标 100%', trend: 'down', tone: 'danger', emphasis: true },
+          { value: '20%', label: '委托链全链路审计', detail: '跨应用 trace 尚未统一', badge: '核心短板', delta: '目标 95%', trend: 'down', tone: 'warning' },
+          { value: '≤60ms', label: '全链路安全时延红线', detail: '异步写日志不阻塞主流程', badge: '体验护栏', delta: '误拦 ≤0.5%', trend: 'flat', tone: 'success' }
+        ],
+        bullets: [
+          '优势基线：终端星盾安全访问与设备安全分级已具备规模化运行基础',
+          '关键瓶颈：生态增速快于治理连接件，必须优先补齐验签与委托链审计'
+        ],
+        notes: '对比已有底牌与两大短板，避免报喜不报忧。'
+      },
+      {
+        layout: 'matrix',
+        kicker: '02 / 优先级矩阵',
+        title: '按风险影响与落地复杂度分层排兵，Q2 优先攻坚高收益项',
+        xAxis: { label: '工程与生态改造成本', low: '低改造成本', high: '高改造成本' },
+        yAxis: { label: '风险收敛与业务解锁价值', low: '基础加固', high: '战略解锁' },
+        quadrants: [
+          {
+            badge: 'P0 立即落地',
+            title: '高价值 · 低成本（速胜项）',
+            tone: 'success',
+            items: ['高危动作确认窗：系统级独占绘制防伪造', '进模型前打码：手机号/证件号本地脱敏']
+          },
+          {
+            badge: 'P0 核心战役',
+            title: '高价值 · 高成本（战略项）',
+            tone: 'accent',
+            emphasis: true,
+            items: ['受众绑定短凭证：跨应用多跳权限只减不增', '统一能力总闸：阻断高权代调与隐式绕过']
+          },
+          {
+            badge: 'P2 常规推进',
+            title: '基础价值 · 低成本（卫生项）',
+            tone: 'neutral',
+            items: ['技能清单声明：上架前自动化静态扫描', '日志格式归一：统一任务号关联端云记录']
+          },
+          {
+            badge: 'Non-Goal 暂缓',
+            title: '基础价值 · 高成本（2028+）',
+            tone: 'amber',
+            items: ['全自动自适应降权：避免早期误拦伤体验', '三方私有模型托管：边界不清暂不纳入']
+          }
+        ],
+        callout: '取舍原则：2027 年集中 80% 资源打透右上与左上两象限，明确不做全自动黑盒降权。',
+        notes: '用 2x2 矩阵向管理层讲清资源优先级与 Non-Goals。'
+      },
+      {
+        layout: 'roadmap',
+        kicker: '03 / 季度实施路线',
+        title: '四季度分步推进：先立标试点，再生态强制与红队收口',
+        phases: [
+          { label: 'Q1 立标盘点', subtitle: '1–3 月' },
+          { label: 'Q2 试点闭环', subtitle: '4–6 月' },
+          { label: 'Q3 生态强制', subtitle: '7–9 月' },
+          { label: 'Q4 红队收口', subtitle: '10–12 月' }
+        ],
+        tracks: [
+          {
+            name: '身份与委托链',
+            owner: '身份平台部 · 9 HC',
+            tone: 'accent',
+            items: [
+              { label: '四重实名规范冻结', start: 1, end: 1 },
+              { label: '短凭证与双签试点', start: 2, end: 2, milestone: true },
+              { label: '全量存量迁移与强制验签', start: 3, end: 4 }
+            ]
+          },
+          {
+            name: '动作级权限总闸',
+            owner: '系统安全部 · 6 HC',
+            tone: 'secondary',
+            items: [
+              { label: 'L0–L3 分级标准发布', start: 1, end: 1 },
+              { label: '行程/支付/文档三试点接入', start: 2, end: 3 },
+              { label: '无旁路覆盖 100% 验收', start: 4, end: 4, milestone: true }
+            ]
+          },
+          {
+            name: '数据护栏与审计',
+            owner: '数据安全部 · 7 HC',
+            tone: 'emerald',
+            items: [
+              { label: 'S0–S4 分级与打码网关', start: 1, end: 2 },
+              { label: '机密计算扩容与记忆防投毒', start: 3, end: 3 },
+              { label: '红队压测与合规签发', start: 4, end: 4, milestone: true }
+            ]
+          }
+        ],
+        callout: '关键闸门：Q2 末三试点须达成 L3 绕过 0% 且误拦 ≤0.5%，达标后方可开启 Q3 生态强制。',
+        notes: '泳道甘特图直接绑定主责团队与里程碑。'
+      },
+      {
+        layout: 'chart',
+        kicker: '04 / 预算拆分',
+        title: '0.86 亿元预算集中投向身份委托链与数据护栏两大底座',
+        chart: {
+          type: 'horizontal-bar',
+          title: '2027 专项预算四项拆分',
+          unit: '亿元',
+          categories: ['身份与委托链研发', '数据护栏与算力', '生态迁移与工具链', '红队与外部认证'],
+          series: [{ name: '预算', values: [0.34, 0.24, 0.16, 0.12] }]
+        },
+        bullets: [
+          '核心占比：身份与数据两项合计 0.58 亿元（占总预算 67%）',
+          '生态迁移：投入 0.16 亿元降低伙伴双签与清单改造成本',
+          '红队认证：预留 0.12 亿元覆盖第三方渗透与法规测评'
+        ],
+        callout: '口径说明：以上为建议预算，Q1 存量盘点完成后按实校准锁定。',
+        notes: '横向柱状图适配长中文分类名，并验证小数值（0.34）正常铺满坐标轴。'
+      },
+      {
+        layout: 'chart',
+        kicker: '04 / 人力演进',
+        title: '四个季度投入峰值落在 Q2–Q3，总人力控制在 22–28 HC',
+        chart: {
+          type: 'stacked-bar',
+          title: '分季度团队人力投入',
+          unit: 'HC',
+          categories: ['Q1', 'Q2', 'Q3', 'Q4'],
+          series: [
+            { name: '身份平台部', values: [7, 9, 9, 8] },
+            { name: '数据安全部', values: [5, 7, 8, 6] },
+            { name: '系统安全部', values: [5, 6, 7, 6] }
+          ]
+        },
+        bullets: [
+          '节奏匹配：Q2–Q3 对应试点与存量迁移高峰，Q4 转入稳定运营',
+          '效率杠杆：通过统一 SDK 避免各业务线重复造轮子'
+        ],
+        callout: '所有团队命名与前一页路线图 RACI 严格一致。',
+        notes: '堆叠柱状图验证多系列图例与顶部总计标注。'
+      },
+      {
+        layout: 'sequence',
+        kicker: '05 / 热路径时序',
+        title: '跨应用订房支付 4 步闭环验签并回收凭证，额外耗时 ≤60ms',
+        actors: [
+          { id: 'host', label: '小艺主控', tone: 'accent' },
+          { id: 'gate', label: '凭证与权限总闸', tone: 'secondary' },
+          { id: 'app', label: '酒店智能体', tone: 'emerald' }
+        ],
+        messages: [
+          { from: 'host', to: 'gate', label: '1. 申请限酒店短凭证' },
+          { from: 'gate', to: 'host', label: '2. 签发受众绑定短票', style: 'dashed' },
+          { from: 'host', to: 'app', label: '3. 双向验签并下发订单' },
+          { from: 'app', to: 'gate', label: '4. 校验短票并写入审计', style: 'dashed' }
+        ],
+        callout: '整体额外耗时控制在 60ms 以内，自动去除重复编号前缀。',
+        notes: '验证时序图自动去除重复编号前缀。'
+      }
+    ]
+  };
+
+  const { deck, buffer, audit } = await buildPresentationBuffer(proDeck);
+  assert.equal(deck.slides.length, 8);
+  assert.equal(audit.ok, true, JSON.stringify(audit.warnings));
+  assert.equal(audit.warnings.filter((w) => w.severity === 'blocking').length, 0, JSON.stringify(audit.warnings));
+
+  const meta = await readPptxMetadata(buffer, { includeSlideText: true });
+  assert.equal(meta.slideCount, 8);
+  assert.match(meta.excerpts[1], /核心判断/);
+  assert.match(meta.excerpts[3], /P0 核心战役/);
+  assert.match(meta.excerpts[4], /身份与委托链/);
+  // Sequence duplicate prefix must be stripped ("1. 申请限酒店短凭证", NOT "1. 1. 申请限酒店短凭证")
+  assert.match(meta.excerpts[7], /1\. 申请限酒店短凭证/);
+  assert.doesNotMatch(meta.excerpts[7], /1\.\s*1\./);
+
+  const html = renderDeckPreviewHtml(deck);
+  // Auto-bold lead-in formatting applied cleanly on bullets without explicit **...**
+  assert.match(html, /<strong class="lead-in">名片双签：<\/strong>/);
+  assert.match(html, /<strong class="lead-in">核心占比：<\/strong>/);
+  // Decimal chart (0.34 max) scales to nice axis max 0.4 instead of squashing under 1.0
+  assert.match(html, />0\.4<\/text>/);
+  assert.doesNotMatch(html, /1\.\s*1\./);
+
+  const layoutCheck = await checkDeckPreviewLayout(html);
+  assert.equal(layoutCheck.status, 'PASS', JSON.stringify(layoutCheck));
+
+  // Verify new consulting-grade editorial audits catch unprofessional defects
+  const sloppyDeck = {
+    title: '一般汇报',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: '安全汇报' },
+      { layout: 'bullets', title: '背景介绍', bullets: ['团队最近一直在干活，先凑合上线'] },
+      {
+        layout: 'two-column',
+        title: '双列失衡样例',
+        left: { heading: '左侧很多', bullets: ['点一：很长的一段具体工程描述内容', '点二：继续堆砌大量要点说明', '点三：第三条详细要点说明', '点四：第四条详细要点说明'] },
+        right: { heading: '右侧空洞', bullets: ['仅一条'] }
+      },
+      { layout: 'metrics', title: '指标值过长样例', metrics: [{ value: '约2000多个智能体全面接入', label: '接入量' }] },
+      { layout: 'cards', title: '纯文字卡片页一', cards: [{ title: '卡片一', body: '说明内容足够清晰' }, { title: '卡片二', body: '说明内容足够清晰' }] },
+      { layout: 'cards', title: '纯文字卡片页二', cards: [{ title: '卡片一', body: '说明内容足够清晰' }, { title: '卡片二', body: '说明内容足够清晰' }] },
+      { layout: 'bullets', title: '纯文字要点页三', bullets: ['第一条要点内容', '第二条要点内容'] },
+      { layout: 'bullets', title: '纯文字要点页四', bullets: ['第一条要点内容', '第二条要点内容'] }
+    ]
+  };
+  const sloppyAudit = auditDeckSpec(sloppyDeck);
+  const sloppyCodes = new Set(sloppyAudit.warnings.map((w) => w.code));
+  assert.ok(sloppyCodes.has('GENERIC_TOPIC_TITLE'), JSON.stringify(sloppyAudit.warnings));
+  assert.ok(sloppyCodes.has('EXECUTIVE_TONE_COLLOQUIAL'), JSON.stringify(sloppyAudit.warnings));
+  assert.ok(sloppyCodes.has('UNBALANCED_COLUMNS'), JSON.stringify(sloppyAudit.warnings));
+  assert.ok(sloppyCodes.has('METRICS_VALUE_TOO_LONG'), JSON.stringify(sloppyAudit.warnings));
+  assert.ok(sloppyCodes.has('CONSECUTIVE_TEXT_HEAVY'), JSON.stringify(sloppyAudit.warnings));
+});
+
+test('annual review & next-year planning audit guardrails catch missing carryover, industry trends, completed work, and project grounding', () => {
+  const shallowAnnualDeck = {
+    title: '2026 年度总结与 2027 规划',
+    subtitle: '项目复盘与明年工作计划汇报',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: '年度总结与明年规划', subtitle: '项目全面回顾与展望' },
+      { layout: 'agenda', title: '汇报目录', items: ['回顾', '体会', '方向', '展望'] },
+      { layout: 'bullets', kicker: '01 / 回顾', title: '团队整体推进顺利并取得积极进展', bullets: ['**协同提效**：跨组协作氛围持续向好', '**能力建设**：持续夯实基础研发能力'] },
+      { layout: 'bullets', kicker: '02 / 体会', title: '保持稳健迭代节奏以支撑业务发展', bullets: ['**持续优化**：不断打磨研发体验', '**重视质量**：强化日常评审意识'] },
+      { layout: 'bullets', kicker: '03 / 方向', title: '明年继续推动平台能力全面升级', bullets: ['**深化建设**：推进核心能力演进', '**扩展场景**：服务更多业务诉求'] },
+      { layout: 'summary', kicker: '04 / 展望', title: '凝心聚力迈向新阶段', takeaways: ['保持现有优势', '持续稳步推进', '强化团队协同'] }
+    ].map((s, i) => ({ ...s, notes: `第 ${i + 1} 页备注。` }))
+  };
+
+  const shallowAudit = auditDeckSpec(shallowAnnualDeck);
+  const shallowCodes = new Set(shallowAudit.warnings.map((w) => w.code));
+  assert.ok(shallowCodes.has('ANNUAL_MISSING_COMPLETED_WORK'), JSON.stringify(shallowAudit.warnings));
+  assert.ok(shallowCodes.has('ANNUAL_MISSING_UNFINISHED_CARRYOVER'), JSON.stringify(shallowAudit.warnings));
+  assert.ok(shallowCodes.has('ANNUAL_MISSING_INDUSTRY_TRENDS'), JSON.stringify(shallowAudit.warnings));
+  assert.ok(shallowCodes.has('ANNUAL_MISSING_PROJECT_GROUNDING'), JSON.stringify(shallowAudit.warnings));
+  // Missing carryover & industry trends must be blocking so DDA patches them before delivery
+  const blockingCodes = new Set(shallowAudit.warnings.filter((w) => w.severity === 'blocking').map((w) => w.code));
+  assert.ok(blockingCodes.has('ANNUAL_MISSING_UNFINISHED_CARRYOVER'));
+  assert.ok(blockingCodes.has('ANNUAL_MISSING_INDUSTRY_TRENDS'));
+
+  // Grounding the deck in project deliverables, unfinished carry-over items, and industry trends clears all 4 warnings
+  const groundedAnnualDeck = structuredClone(shallowAnnualDeck);
+  groundedAnnualDeck.slides[2] = {
+    layout: 'cards',
+    kicker: '01 / 今年已闭环交付',
+    title: '2026 已完成三大底座能力并闭环交付 42 项核心提交',
+    cards: [
+      { title: '运行时内核', body: 'runtime/src/task-harness.mjs 已落地受控执行与租约门禁，单测通过率 99.5%' },
+      { title: '多端协同', body: 'desktop/ 与 entry/ 双端完成会话隔离与 Phase 3 验收（docs/WINDOWS_PHASE3_ACCEPTANCE_MATRIX.md）' }
+    ],
+    notes: '基于 workspace.git_log 2026 全年提交与验收文档核对。'
+  };
+  groundedAnnualDeck.slides[3] = {
+    layout: 'table',
+    kicker: '02 / 今年未完成与明年续建',
+    title: '三项今年未完成遗留项结转 2027 Q1-Q2 闭环',
+    columns: ['今年未完成项', '来源与根因', '明年续建策略', '验收标准'],
+    colWidths: [2.4, 3.2, 2.8, 2.4],
+    rows: [
+      ['离线隐私分级网关', 'docs/design/DATA_SOURCE_TRUST_GRADING_PLAN.md 尚在设计期', 'Q1 续建核心分级策略', '100% 覆盖外网读取'],
+      ['跨会话记忆纠偏', 'runtime/src/ 仅完成提取未做自动回归门禁', 'Q2 补齐自动化回归', '误召回率 <1%']
+    ],
+    notes: '未完成项全部核对自项目设计文档与代码现状。'
+  };
+  groundedAnnualDeck.slides[4] = {
+    layout: 'comparison',
+    kicker: '03 / 行业趋势与外部对标',
+    title: '行业趋势转向受控多智能体编排，驱动明年新增两项押注',
+    leftHeading: '2026 行业趋势（外部对标）',
+    rightHeading: '2027 本项目新增动作',
+    leftTone: 'neutral',
+    leftMark: '●',
+    rightTone: 'accent',
+    rightMark: '▸',
+    pairs: [
+      { topic: '安全治理', left: '行业标杆从提示词防护转向运行时策略门禁', right: '扩展零信任工具租约与跨端审计回放' },
+      { topic: '长程执行', left: '业界普遍引入多专家评审与视觉自检闭环', right: '将专家团与 VLM 质检纳入标准交付流水线' }
+    ],
+    notes: '外部行业趋势结合 2026-2027 主流 Agent 框架演进。'
+  };
+  const groundedAudit = auditDeckSpec(groundedAnnualDeck);
+  const groundedCodes = new Set(groundedAudit.warnings.map((w) => w.code));
+  for (const code of [
+    'ANNUAL_MISSING_COMPLETED_WORK',
+    'ANNUAL_MISSING_UNFINISHED_CARRYOVER',
+    'ANNUAL_MISSING_INDUSTRY_TRENDS',
+    'ANNUAL_MISSING_PROJECT_GROUNDING'
+  ]) {
+    assert.equal(groundedCodes.has(code), false, `expected ${code} to clear, got ${JSON.stringify(groundedAudit.warnings)}`);
+  }
+
+  // Pure forward-looking SP/BP deck without annual summary scope must NOT false-trigger ANNUAL_* warnings
+  const forwardOnlyDeck = {
+    title: '2027 安全架构演进规划',
+    subtitle: '三年 SP/BP 路线图',
+    theme: 'huawei-exec',
+    slides: Array.from({ length: 6 }, (_, i) => (
+      i === 0
+        ? { layout: 'cover', title: '2027 安全架构演进规划', subtitle: 'SP/BP 路线图' }
+        : { layout: 'bullets', title: `第 ${i} 项核心控制面建设目标与验收指标`, bullets: ['**架构机制**：策略门禁与最小权限租约'] }
+    ))
+  };
+  const forwardCodes = new Set(auditDeckSpec(forwardOnlyDeck).warnings.map((w) => w.code));
+  assert.equal(forwardCodes.has('ANNUAL_MISSING_UNFINISHED_CARRYOVER'), false);
+  assert.equal(forwardCodes.has('ANNUAL_MISSING_INDUSTRY_TRENDS'), false);
+});
+
+test('application architecture diagram v2: domain groups containment, dual sidebars, legend/status badges, port spreading, track separation, patch_diagram, and Playwright PASS', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-arch-v2-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root });
+  const registry = createToolRegistry({ allowSideEffects: true });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+
+  const archDeck = {
+    title: '企业级 4A 应用架构总览',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: '企业级应用架构演进方案', subtitle: '分层分域解耦与双侧贯穿治理' },
+      {
+        layout: 'architecture',
+        kicker: '01 / 分域应用架构',
+        title: '以三大业务应用域为核心，左右集成与安全双支柱贯穿四层架构',
+        legend: [
+          { label: '新建应用', tone: 'rose' },
+          { label: '重点升级', tone: 'amber' },
+          { label: '异步事件', tone: 'secondary', style: 'dashed' }
+        ],
+        leftSidebar: {
+          id: 'lsb_int',
+          title: '集成与标准体系',
+          tone: 'secondary',
+          items: [
+            { id: 'int_api', label: 'API 集成规范', detail: 'OpenAPI / 事件契约' },
+            { id: 'int_mdm', label: '主数据标准', detail: '统一客户与产品编码' },
+            { id: 'int_ci', label: '研发效能底座', detail: 'CI/CD 与契约测试' }
+          ]
+        },
+        layers: [
+          {
+            id: 'p1', badge: 'P1', title: '统一触点层', subtitle: '多端体验一致', tone: 'secondary',
+            nodes: [
+              { id: 'web', label: 'Web 门户', detail: 'PC 统一工作台', kind: 'client' },
+              { id: 'app', label: '移动客户端', detail: 'HarmonyOS 原生', kind: 'client', status: '升级' },
+              { id: 'ai_entry', label: '智能助手入口', detail: '自然语言交互', kind: 'ai', status: '新建', emphasis: true }
+            ]
+          },
+          {
+            id: 'p2', badge: 'P2', title: '核心业务应用层', subtitle: '按业务域自治', tone: 'accent',
+            groups: [
+              {
+                id: 'dom_rd', title: '研发交付域', badge: 'R&D', tone: 'accent',
+                nodes: [
+                  { id: 'req', label: '需求与规划', detail: '端到端追踪' },
+                  { id: 'code', label: '代码与评审', detail: '仓库/门禁' },
+                  { id: 'build', label: '云端构建', detail: '制品签名' },
+                  { id: 'ai_dev', label: 'AI 编码助手', detail: '受控执行', status: '新建', emphasis: true }
+                ]
+              },
+              {
+                id: 'dom_ops', title: '业务运营域', badge: 'OPS', tone: 'secondary',
+                nodes: [
+                  { id: 'crm', label: '客户与合同', detail: '商机/履约' },
+                  { id: 'order', label: '订单与计费', detail: '计量/账单', status: '升级' },
+                  { id: 'ticket', label: '智能工单', detail: '自动分派' },
+                  { id: 'bi', label: '经营驾驶舱', detail: '指标看板' }
+                ]
+              },
+              {
+                id: 'dom_fin', title: '财经合规域', badge: 'FIN', tone: 'emerald',
+                nodes: [
+                  { id: 'settle', label: '清分结算', detail: '自动化对账' },
+                  { id: 'budget', label: '预算管控', detail: '成本中心' },
+                  { id: 'audit_app', label: '合规稽核', detail: '规则巡检' },
+                  { id: 'tax', label: '税务票据', detail: '电子发票' }
+                ]
+              }
+            ]
+          },
+          {
+            id: 'p3', badge: 'P3', title: '共享能力中台', tone: 'emerald',
+            nodes: [
+              { id: 'gw', label: 'API 网关', detail: '路由/限流/熔断', kind: 'gateway', emphasis: true },
+              { id: 'mq', label: '事件总线 Kafka', detail: '异步削峰解耦', kind: 'queue' },
+              { id: 'llm', label: '模型与智能体底座', detail: '路由/护栏/记忆', kind: 'ai', status: '新建' }
+            ]
+          },
+          {
+            id: 'p4', badge: 'P4', title: '数据持久化层', tone: 'warning',
+            nodes: [
+              { id: 'db_core', label: '交易核心库', detail: 'GaussDB 多活', kind: 'database' },
+              { id: 'lake', label: '实时数仓湖', detail: 'Flink + Iceberg', kind: 'store' },
+              { id: 'ext_erp', label: '外部财经系统', detail: '专线加密对接', kind: 'external' }
+            ]
+          }
+        ],
+        sidebar: {
+          id: 'rsb_sec',
+          title: '安全与治理体系',
+          tone: 'rose',
+          items: [
+            { id: 'sec_zt', label: '零信任访问', detail: '身份+设备+租约校验' },
+            { id: 'sec_dlp', label: '数据分级保护', detail: 'S0-S4 脱敏与加密' },
+            { id: 'sec_aud', label: '全链路审计', detail: '不可篡改行为留痕' }
+          ]
+        },
+        callout: '演进原则：P2 核心业务应用层按三大业务域解耦自治，P3 共享中台统一收口路由与智能体底座。'
+      },
+      {
+        layout: 'architecture',
+        kicker: '02 / 多边分流与错峰路由',
+        title: '多入多出端口自动分离且跨层连线错峰走线，避免箭头遮挡与混线',
+        layers: [
+          { id: 'c1', badge: 'P1', title: '接入层', tone: 'secondary', nodes: [
+            { id: 'c_web', label: 'Web 入口', detail: '浏览器端', kind: 'client' },
+            { id: 'c_app', label: 'App 入口', detail: '移动端', kind: 'client' }
+          ]},
+          { id: 'c2', badge: 'P2', title: '网关层', tone: 'accent', nodes: [
+            { id: 'c_gw', label: '统一网关', detail: '鉴权与路由', kind: 'gateway', emphasis: true },
+            { id: 'c_waf', label: '边缘防护', detail: 'WAF 清洗' }
+          ]},
+          { id: 'c3', badge: 'P3', title: '业务层', tone: 'accent', nodes: [
+            { id: 'c_ord', label: '订单服务', detail: '交易核心', emphasis: true },
+            { id: 'c_pay', label: '支付服务', detail: '收单清分' }
+          ]},
+          { id: 'c4', badge: 'P4', title: '消息层', tone: 'emerald', nodes: [
+            { id: 'c_mq', label: '事件总线', detail: 'Kafka 集群', kind: 'queue' },
+            { id: 'c_cache', label: '热点缓存', detail: 'Redis 集群', kind: 'store' }
+          ]},
+          { id: 'c5', badge: 'P5', title: '数据层', tone: 'warning', nodes: [
+            { id: 'c_db', label: '订单主库', detail: 'GaussDB', kind: 'database' },
+            { id: 'c_lake', label: '实时数仓', detail: 'Iceberg', kind: 'store' }
+          ]}
+        ],
+        edges: [
+          { from: 'c_web', to: 'c_gw', label: 'HTTPS' },
+          { from: 'c_app', to: 'c_gw' },
+          { from: 'c_gw', to: 'c_ord', label: 'RPC' },
+          { from: 'c_gw', to: 'c_pay' },
+          { from: 'c_ord', to: 'c_mq', label: '订单事件', style: 'dashed' },
+          { from: 'c_ord', to: 'c_db', label: 'ACID 落库' },
+          { from: 'c_mq', to: 'c_lake', label: 'CDC 同步', style: 'dashed' }
+        ],
+        callout: 'P1→P5 主链路端口清晰分离，同步写库与异步事件流互不混线。'
+      }
+    ]
+  };
+
+  // 1. Layout invariants: domain-grouped layer gets more height than 1-row layer, every grouped node stays inside its group box
+  const normalized = normalizeDeckSpec(archDeck);
+  const layout1 = computeArchitectureLayout(normalized.slides[1], 1.46, 5.26);
+  assert.ok(layout1.leftSidebarBox, 'expected leftSidebarBox');
+  assert.ok(layout1.sidebarBox, 'expected right sidebarBox');
+  assert.ok(layout1.legendBox, 'expected legendBox');
+  assert.equal(layout1.layerBoxes[1].groups.length, 3);
+  assert.ok(layout1.layerBoxes[1].h > layout1.layerBoxes[0].h * 1.15, 'domain-grouped layer should receive proportionally taller height');
+  for (const group of layout1.layerBoxes[1].groups) {
+    for (const node of group.nodes) {
+      assert.ok(node.x >= group.x - 0.001, `node ${node.id} x outside group left`);
+      assert.ok(node.x + node.w <= group.x + group.w + 0.001, `node ${node.id} right outside group right`);
+      assert.ok(node.y >= group.y + group.headerH - 0.001, `node ${node.id} y overlaps group header`);
+      assert.ok(node.y + node.h <= group.y + group.h + 0.001, `node ${node.id} protrudes past group bottom (${node.y + node.h} > ${group.y + group.h})`);
+    }
+  }
+
+  // 2. Port spreading & skip-layer track separation invariants
+  const layout2 = computeArchitectureLayout(normalized.slides[2], 1.46, 5.26);
+  const eWebGw = layout2.edges.find((e) => e.from === 'c_web' && e.to === 'c_gw');
+  const eAppGw = layout2.edges.find((e) => e.from === 'c_app' && e.to === 'c_gw');
+  assert.ok(eWebGw && eAppGw);
+  assert.ok(Math.abs(eWebGw.points.at(-1).x - eAppGw.points.at(-1).x) > 0.2, 'two incoming edges to c_gw must attach at separated ports');
+
+  const eOrdDb = layout2.edges.find((e) => e.from === 'c_ord' && e.to === 'c_db');
+  const eOrdMq = layout2.edges.find((e) => e.from === 'c_ord' && e.to === 'c_mq');
+  const eMqLake = layout2.edges.find((e) => e.from === 'c_mq' && e.to === 'c_lake');
+  assert.ok(eOrdDb && eOrdMq && eMqLake);
+  assert.ok(eOrdDb.points[0].x < eOrdMq.points[0].x, 'skip-layer edge going left should exit from left port to avoid X-crossing');
+  // Horizontal segment of skip-layer enter leg (P4-P5) and horizontal segment of mq->lake must use distinct Y tracks
+  const ordDbEnterY = eOrdDb.points[3].y;
+  const mqLakeTrackY = eMqLake.points[1].y;
+  assert.ok(Math.abs(ordDbEnterY - mqLakeTrackY) > 0.03, 'parallel edges sharing the P4-P5 gap must use distinct horizontal tracks');
+
+  // 3. Deterministic diagram geometry summary includes groups, leftSidebar, sidebar, and status
+  const summary = describeSlideDiagramGeometry(normalized.slides[1]);
+  assert.equal(summary.leftSidebar.title, '集成与标准体系');
+  assert.equal(summary.sidebar.title, '安全与治理体系');
+  assert.equal(summary.layers[1].groups.length, 3);
+  assert.equal(summary.layers[1].nodes.find((n) => n.id === 'ai_dev')?.status, '新建');
+
+  // 4. Full build + OOXML + Playwright layout verification + patch_diagram inside domain group
+  const built = await registry.invoke('presentation.build', {
+    path: 'enterprise-app-arch.pptx',
+    previewHtmlPath: 'enterprise-app-arch.html',
+    checkLayout: true,
+    deck: archDeck
+  });
+  assert.equal(built.ok, true);
+  assert.equal(built.slideCount, 3);
+  assert.equal(built.layoutAudit.ok, true, JSON.stringify(built.layoutAudit.warnings));
+  assert.notEqual(built.visualCheck.status, 'ISSUES_FOUND', JSON.stringify(built.visualCheck));
+
+  const pptxBytes = await readFile(join(root, 'enterprise-app-arch.pptx'));
+  const meta = await readPptxMetadata(pptxBytes, { includeSlideText: true });
+  assert.match(meta.excerpts[1], /研发交付域/);
+  assert.match(meta.excerpts[1], /集成与标准体系/);
+  assert.match(meta.excerpts[1], /安全与治理体系/);
+
+  const patched = await registry.invoke('presentation.patch', {
+    path: built.path,
+    checkLayout: true,
+    ops: [{
+      op: 'patch_diagram',
+      slideIndex: 2,
+      diagramPatch: {
+        updateNodes: [{ id: 'ai_dev', label: 'AI 研发助手', status: '核心' }]
+      }
+    }]
+  });
+  assert.equal(patched.ok, true);
+  assert.notEqual(patched.visualCheck.status, 'ISSUES_FOUND', JSON.stringify(patched.visualCheck));
+  const patchedHtml = await readFile(join(root, 'enterprise-app-arch.html'), 'utf8');
+  assert.match(patchedHtml, /AI 研发助手/);
+});
+
+test('P1 composite 12-column grid layout compiles multi-zone Huawei executive slides (KPI + layers + table + chart + steps + svg + callout) and passes Playwright DOM & audit checks', async (t) => {
+  const compositeDeck = {
+    title: '智能体受控执行底座年度汇报',
+    theme: 'huawei-exec',
+    slides: [
+      {
+        layout: 'cover',
+        kicker: '2027 EXECUTIVE REVIEW',
+        title: '受控智能体底座方案',
+        subtitle: '复合架构视图与分阶段投入回报总览',
+        tags: ['零信任租约', 'VLM 闭环', '复合构图']
+      },
+      {
+        layout: 'composite',
+        kicker: '01 / 架构与投入总览',
+        title: '三层受控底座叠加季度交付矩阵，实现高危动作 100% 拦截',
+        zones: [
+          {
+            id: 'kpis',
+            row: 1,
+            col: 1,
+            colSpan: 12,
+            kind: 'kpi-strip',
+            metrics: [
+              { value: '100%', label: '高危越权拦截率', delta: '+42pp', trend: 'up', emphasis: true },
+              { value: '<20ms', label: '端侧策略判定 P99', delta: '-65%', trend: 'up' },
+              { value: '3.2x', label: '年度综合 ROI', delta: '18月回本' }
+            ]
+          },
+          {
+            id: 'arch-layers',
+            row: 2,
+            col: 1,
+            colSpan: 7,
+            kind: 'layers',
+            title: '三层受控执行底座',
+            badge: '核心架构',
+            layers: [
+              { title: 'P1 意图租约', nodes: [{ label: '身份校验' }, { label: '最小租约', emphasis: true }, { label: '审批门禁' }] },
+              { title: 'P2 沙箱执行', nodes: [{ label: '受控工具桥' }, { label: '路径隔离' }, { label: '网络白名单' }] },
+              { title: 'P3 审计熔断', nodes: [{ label: '不可篡改轨迹' }, { label: '哈希校验' }, { label: '自动熔断' }] }
+            ]
+          },
+          {
+            id: 'bp-matrix',
+            row: 2,
+            col: 8,
+            colSpan: 5,
+            kind: 'table',
+            title: '分季度里程碑与主责',
+            badge: 'BP 落地',
+            columns: ['阶段', '关键交付', '主责'],
+            colWidths: [1, 3, 1.5],
+            rows: [
+              ['Q1', '身份与动态租约上线', '平台安全'],
+              ['Q2', '沙箱工具全量接管', '内核团队'],
+              ['Q3', 'VLM 视觉自检闭环', 'AI 工程']
+            ]
+          }
+        ],
+        takeaway: '建议优先批复 Q1 租约底座 6 HC，Q2 起复用到全部智能体业务线。'
+      },
+      {
+        // Omitted layout: inferred automatically as 'composite' from zones[]
+        kicker: '02 / 趋势与动作闭环',
+        title: '拦截覆盖率逐季跃升，四步演进路径配对矢量护栏闭环落地',
+        grid: { rowWeights: [2.2, 2.0, 0.8] },
+        zones: [
+          {
+            id: 'trend-chart',
+            row: 1,
+            rowSpan: 2,
+            col: 1,
+            colSpan: 6,
+            kind: 'chart',
+            title: '季度拦截覆盖率演进',
+            badge: '实测趋势',
+            chart: {
+              type: 'bar',
+              unit: '%',
+              categories: ['Q1', 'Q2', 'Q3', 'Q4'],
+              series: [
+                { name: '自动化覆盖', values: [45, 68, 86, 98] },
+                { name: '高危拦截', values: [72, 88, 96, 100] }
+              ]
+            }
+          },
+          {
+            id: 'rollout-steps',
+            row: 1,
+            col: 7,
+            colSpan: 6,
+            kind: 'steps',
+            title: '三步演进节奏',
+            steps: [
+              { label: '01', title: '基线收敛', detail: '统一受控工具边界' },
+              { label: '02', title: '租约灰度', detail: '核心仓库先行试点', emphasis: true },
+              { label: '03', title: '全面推广', detail: '纳入发布准出红线' }
+            ]
+          },
+          {
+            id: 'guard-svg',
+            row: 2,
+            col: 7,
+            colSpan: 6,
+            kind: 'svg',
+            title: '实时护栏闭环',
+            svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 180"><rect x="16" y="45" width="130" height="80" rx="8" fill="#EEF3F9" stroke="#163A6B" stroke-width="2"/><text x="81" y="92" font-size="16" font-weight="700" text-anchor="middle" fill="#163A6B">意图解析</text><line x1="146" y1="85" x2="196" y2="85" stroke="#163A6B" stroke-width="2"/><rect x="196" y="45" width="130" height="80" rx="8" fill="#FEF2F2" stroke="#C7000B" stroke-width="2"/><text x="261" y="92" font-size="16" font-weight="700" text-anchor="middle" fill="#C7000B">租约校验</text><line x1="326" y1="85" x2="376" y2="85" stroke="#163A6B" stroke-width="2"/><rect x="376" y="45" width="128" height="80" rx="8" fill="#EEF3F9" stroke="#163A6B" stroke-width="2"/><text x="440" y="92" font-size="16" font-weight="700" text-anchor="middle" fill="#163A6B">审计落盘</text></svg>'
+          },
+          {
+            id: 'decision-ask',
+            row: 3,
+            col: 1,
+            colSpan: 12,
+            kind: 'callout',
+            badge: '决策请求',
+            emphasis: true,
+            body: '请评审会批准 Q1 租约底座专项预算与试点业务线准入名单。'
+          }
+        ]
+      }
+    ]
+  };
+
+  // Alias & layout inference check
+  const aliasDeck = normalizeDeckSpec({
+    title: '别名校验',
+    slides: [
+      { layout: 'cover', title: '别名校验' },
+      { layout: 'dashboard', title: '复合仪表盘验证', zones: [{ row: 1, col: 1, colSpan: 12, kind: 'bullets', title: '要点', bullets: ['**边界**：严格隔离'] }] }
+    ]
+  });
+  assert.equal(aliasDeck.slides[1].layout, 'composite');
+
+  // Overlap and out-of-bounds static blocking audit checks
+  const flawedCompositeAudit = auditDeckSpec({
+    title: '重叠越界检测',
+    slides: [
+      { layout: 'cover', title: '重叠越界检测' },
+      {
+        layout: 'composite',
+        title: '网格重叠与越界均应触发阻断级告警',
+        zones: [
+          { id: 'z1', row: 1, col: 1, colSpan: 8, kind: 'bullets', title: '左区', bullets: ['**一**：内容'] },
+          { id: 'z2', row: 1, col: 6, colSpan: 8, kind: 'bullets', title: '右区', bullets: ['**二**：内容'] }
+        ]
+      }
+    ]
+  });
+  const flawedCodes = new Set(flawedCompositeAudit.warnings.map((w) => w.code));
+  assert.ok(flawedCodes.has('COMPOSITE_ZONE_OVERLAP'), JSON.stringify(flawedCompositeAudit.warnings));
+  assert.ok(flawedCodes.has('COMPOSITE_GRID_OUT_OF_BOUNDS'), JSON.stringify(flawedCompositeAudit.warnings));
+  assert.ok(flawedCompositeAudit.blockingWarningCount >= 2);
+
+  // Full end-to-end governed presentation.build + Playwright check + presentation.patch
+  const root = await mkdtemp(join(tmpdir(), 'dda-pptx-p1-composite-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const registry = createToolRegistry({ allowSideEffects: true });
+  const monitor = new RuntimeSafetyMonitor({ workspaceRoot: root, mode: 'CONTROLLED' });
+  registerPresentationTools(registry, {
+    monitor,
+    leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+  });
+
+  const built = await registry.invoke('presentation.build', {
+    path: 'composite-exec.pptx',
+    previewHtmlPath: 'composite-exec.html',
+    checkLayout: true,
+    deck: compositeDeck
+  });
+  assert.equal(built.ok, true);
+  assert.equal(built.slideCount, 3);
+  assert.deepEqual(built.layouts, ['cover', 'composite', 'composite']);
+  assert.equal(built.layoutAudit.blockingWarningCount, 0, JSON.stringify(built.layoutAudit.warnings));
+  assert.notEqual(built.visualCheck.status, 'ISSUES_FOUND', JSON.stringify(built.visualCheck));
+
+  const pptxBytes = await readFile(join(root, 'composite-exec.pptx'));
+  const meta = await readPptxMetadata(pptxBytes, { includeSlideText: true });
+  assert.equal(meta.slideCount, 3);
+  assert.match(meta.excerpts[1], /高危越权拦截率/);
+  assert.match(meta.excerpts[1], /三层受控执行底座/);
+  assert.match(meta.excerpts[1], /分季度里程碑与主责/);
+  assert.match(meta.excerpts[2], /决策请求/);
+
+  const previewHtml = await readFile(join(root, 'composite-exec.html'), 'utf8');
+  assert.match(previewHtml, /data-box="composite-kpis"/);
+  assert.match(previewHtml, /data-box="composite-arch-layers"/);
+  assert.match(previewHtml, /data-box="composite-bp-matrix"/);
+  assert.match(previewHtml, /data-box="composite-trend-chart"/);
+  assert.match(previewHtml, /data-box="composite-guard-svg"/);
+
+  // Incremental patch on composite slide works in place
+  const patched = await registry.invoke('presentation.patch', {
+    path: built.path,
+    checkLayout: true,
+    ops: [{
+      op: 'update_slide',
+      slideIndex: 2,
+      slide: { takeaway: '优先锁定 Q1 6 HC 预算，Q2 推广至全量智能体业务。' }
+    }]
+  });
+  assert.equal(patched.ok, true);
+  assert.notEqual(patched.visualCheck.status, 'ISSUES_FOUND', JSON.stringify(patched.visualCheck));
+  const patchedHtml = await readFile(join(root, 'composite-exec.html'), 'utf8');
+  assert.match(patchedHtml, /优先锁定 Q1 6 HC 预算/);
 });

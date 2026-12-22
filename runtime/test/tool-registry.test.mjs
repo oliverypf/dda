@@ -291,3 +291,55 @@ test('includes actual count and schema bounds in minItems/maxItems and minProper
     }
   );
 });
+
+test('TOOL_INVALID_OUTPUT reports first invalid JSON path and type without leaking payload values', async () => {
+  const summaries = [];
+  const registry = new ToolRegistry({ onInvocation: (summary) => summaries.push(summary) });
+  const registerRaw = (name, handler) => registry.register({
+    name,
+    description: `raw ${name}`,
+    readOnly: true,
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+    handler
+  });
+
+  registerRaw('bad-undef', () => ({ ok: true, secret: 'top-secret-token', nested: { badField: undefined } }));
+  await assert.rejects(registry.invoke('bad-undef', {}), (error) => {
+    assert.equal(error.code, TOOL_ERROR_CODES.INVALID_OUTPUT);
+    assert.match(error.message, /output must be JSON data \(at \$\.nested\.badField: unsupported type undefined\)/);
+    assert.equal(error.details?.path, '$.nested.badField');
+    assert.equal(error.details?.valueType, 'undefined');
+    assert.doesNotMatch(error.message, /top-secret-token/);
+    return true;
+  });
+  assert.equal(summaries.at(-1)?.path, '$.nested.badField');
+  assert.doesNotMatch(JSON.stringify(summaries.at(-1)), /top-secret-token/);
+
+  registerRaw('bad-nan', () => ({ metrics: [1, Number.NaN] }));
+  await assert.rejects(registry.invoke('bad-nan', {}), (error) => {
+    assert.equal(error.code, TOOL_ERROR_CODES.INVALID_OUTPUT);
+    assert.match(error.message, /at \$\.metrics\[1\]: NaN/);
+    assert.equal(error.details?.path, '$.metrics[1]');
+    return true;
+  });
+
+  registerRaw('bad-date', () => ({ createdAt: new Date('2026-01-01T00:00:00Z') }));
+  await assert.rejects(registry.invoke('bad-date', {}), (error) => {
+    assert.equal(error.code, TOOL_ERROR_CODES.INVALID_OUTPUT);
+    assert.match(error.message, /at \$\.createdAt: non-plain object \(Date\)/);
+    assert.equal(error.details?.valueType, 'Date');
+    return true;
+  });
+
+  registerRaw('bad-cycle', () => {
+    const node = { label: 'secret-cycle' };
+    node.self = node;
+    return node;
+  });
+  await assert.rejects(registry.invoke('bad-cycle', {}), (error) => {
+    assert.equal(error.code, TOOL_ERROR_CODES.INVALID_OUTPUT);
+    assert.match(error.message, /at \$\.self: circular reference/);
+    assert.doesNotMatch(error.message, /secret-cycle/);
+    return true;
+  });
+});

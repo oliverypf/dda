@@ -207,7 +207,7 @@ test('an image-only transport turn resumes only with the original image bytes', 
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
-  const config = { baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1', model: 'vision', apiKey: '' };
+  const config = { baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1', model: 'vision', apiKey: '', maxHttpRetries: 0 };
   async function transport(image) {
     const client = new LocalModelTransport(workspace);
     client.configure(config);

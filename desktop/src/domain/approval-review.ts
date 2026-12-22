@@ -16,6 +16,12 @@ export interface ApprovalReviewLike {
   cwd?: string;
   path?: string;
   host?: string;
+  port?: number;
+  scheme?: string;
+  networkUrl?: string;
+  networkPreview?: string;
+  networkPreviewTruncated?: boolean;
+  toolName?: string;
   connectorId?: string;
   connectorType?: string;
   connectorTool?: string;
@@ -68,11 +74,29 @@ export const approvalTruncatedText = '命令预览已截断，尚不能完整核
 const isConnectorReview = (a: ApprovalReviewLike): boolean =>
   Boolean(a.connectorId);
 
+export const formatApprovalNetworkUrl = (a: Pick<ApprovalReviewLike, 'host' | 'port' | 'scheme' | 'path' | 'networkUrl'>): string => {
+  if (typeof a.networkUrl === 'string' && a.networkUrl.trim()) return a.networkUrl.trim();
+  const host = typeof a.host === 'string' ? a.host.trim() : '';
+  if (!host) return '';
+  const scheme = typeof a.scheme === 'string' && a.scheme.trim() ? a.scheme.trim() : 'https';
+  const port = typeof a.port === 'number' && Number.isInteger(a.port) && a.port >= 1 && a.port <= 65535 ? `:${a.port}` : '';
+  const rawPath = typeof a.path === 'string' && a.path.trim() ? a.path.trim() : '';
+  const normalizedPath = rawPath ? (rawPath.startsWith('/') ? rawPath : `/${rawPath}`) : '';
+  return `${scheme}://${host}${port}${normalizedPath}`;
+};
+
+export const isNetworkReview = (a: ApprovalReviewLike): boolean =>
+  !isConnectorReview(a)
+  && (a.capability === 'network.request'
+    || a.capability === 'web.fetch'
+    || a.capability === 'web.search'
+    || Boolean(a.host || a.networkUrl || a.networkPreview));
+
 const isFileReview = (a: ApprovalReviewLike): boolean =>
-  !isConnectorReview(a) && (a.capability === 'file.write' || a.capability === 'file.patch' || Boolean(a.path));
+  !isConnectorReview(a) && !isNetworkReview(a) && (a.capability === 'file.write' || a.capability === 'file.patch' || Boolean(a.path));
 
 const isCommandReview = (a: ApprovalReviewLike): boolean =>
-  !isConnectorReview(a) && (a.capability === 'shell.execute' || a.capability === 'test.execute' || Boolean(a.command || a.commandPreview));
+  !isConnectorReview(a) && !isNetworkReview(a) && (a.capability === 'shell.execute' || a.capability === 'test.execute' || Boolean(a.command || a.commandPreview));
 
 export const approvalReviewBlock = (a: ApprovalReviewLike): string => {
   const truncated = '预览已截断，无法批准。请拒绝并让任务缩小本次操作的范围。';
@@ -82,6 +106,11 @@ export const approvalReviewBlock = (a: ApprovalReviewLike): string => {
   } else if (isCommandReview(a)) {
     if (!a.commandPreview?.trim()) return '缺少完整的命令和参数，无法批准。请拒绝并让任务重新提交命令。';
     if (a.commandPreviewTruncated === true) return truncated;
+  } else if (isNetworkReview(a)) {
+    if (!a.networkPreview?.trim() && !a.networkUrl?.trim() && !a.host?.trim()) {
+      return '缺少网络请求目标地址，无法批准。请拒绝并让任务重新提交可核对的网络请求。';
+    }
+    if (a.networkPreviewTruncated === true) return truncated;
   }
   return '';
 };
@@ -96,10 +125,14 @@ export const approvalRiskLabel = (a: ApprovalReviewLike): string =>
   approvalHasDetectedRisk(a) ? '检测到风险' : '需要人工复核';
 
 export const approvalPreviewTitle = (a: ApprovalReviewLike): string =>
-  isConnectorReview(a) ? '连接器外部写入' : isFileReview(a) ? '文件与修改内容' : isCommandReview(a) ? '命令和参数' : '操作详情';
+  isConnectorReview(a) ? '连接器外部写入' : isFileReview(a) ? '文件与修改内容' : isCommandReview(a) ? '命令和参数' : isNetworkReview(a) ? '网络请求详情' : '操作详情';
 
 export const approvalPreviewTruncation = (a: ApprovalReviewLike): string =>
-  isFileReview(a) ? '修改内容预览已截断，尚不能完整核对。' : approvalTruncatedText;
+  isFileReview(a)
+    ? '修改内容预览已截断，尚不能完整核对。'
+    : isNetworkReview(a)
+      ? '网络请求预览已截断，尚不能完整核对。'
+      : approvalTruncatedText;
 
 // Returns the preview body for the card/dialog: the JSON argv when present,
 // otherwise the explicit "nothing to review" text — never a made-up cause.
@@ -114,6 +147,17 @@ export const approvalPreviewText = (a: ApprovalReviewLike): { text: string; trun
     }
     return { text: `${target}${size}\n未提供修改内容，无法核对具体变更。`, truncated: false, missing: true };
   }
+  if (isNetworkReview(a)) {
+    if (typeof a.networkPreview === 'string' && a.networkPreview.trim()) {
+      return { text: a.networkPreview, truncated: a.networkPreviewTruncated === true, missing: false };
+    }
+    const url = formatApprovalNetworkUrl(a);
+    if (url) {
+      const method = typeof a.method === 'string' && a.method.trim() ? a.method.trim().toUpperCase() : 'GET';
+      return { text: `请求：${method} ${url}`, truncated: false, missing: false };
+    }
+    return { text: '未提供网络请求目标地址，无法核对具体请求。', truncated: false, missing: true };
+  }
   if (typeof a.commandPreview === 'string' && a.commandPreview.trim()) {
     return { text: a.commandPreview, truncated: a.commandPreviewTruncated === true, missing: false };
   }
@@ -122,6 +166,5 @@ export const approvalPreviewText = (a: ApprovalReviewLike): { text: string; trun
     return { text: [...summary, '未提供完整命令和参数。'].join('\n'), truncated: false, missing: true };
   }
   if (a.codePreview) return { text: a.codePreview, truncated: false, missing: false };
-  if (a.host) return { text: `网络目标：${a.host}\n未提供完整请求详情。`, truncated: false, missing: true };
   return { text: approvalMissingReviewText, truncated: false, missing: true };
 };

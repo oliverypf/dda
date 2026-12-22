@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isThreadAutoResumable, isUncertainSideEffectFailure, threadRecoveryBlock, threadRecoveryMode, uncertainOutcomeRecoveryPrompt } from './thread-recovery';
+import { extractRecoveryEvidenceFailureCode, isThreadAutoResumable, isUncertainSideEffectFailure, threadRecoveryBlock, threadRecoveryEvidenceBlocker, threadRecoveryMode, uncertainOutcomeRecoveryPrompt } from './thread-recovery';
 import type { ThreadReadModel } from './models';
 
 const thread = (over: Partial<ThreadReadModel> = {}): ThreadReadModel => ({
@@ -149,5 +149,29 @@ describe('threadRecoveryMode & isThreadAutoResumable', () => {
       resumeMode: 'PLAN',
       resumable: true
     }))).toBe(true);
+  });
+});
+
+describe('recovery evidence degradation helpers', () => {
+  it('extracts force-resumable recovery failure codes from errorCode, code, failureCodes, or error text', () => {
+    expect(extractRecoveryEvidenceFailureCode({ errorCode: 'RECOVERY_FILE_EVIDENCE_INVALID' })).toBe('RECOVERY_FILE_EVIDENCE_INVALID');
+    expect(extractRecoveryEvidenceFailureCode({ code: 'RECOVERY_LINEAGE_INVALID' })).toBe('RECOVERY_LINEAGE_INVALID');
+    expect(extractRecoveryEvidenceFailureCode({ failureCodes: ['RECOVERY_FILE_LIMIT'] })).toBe('RECOVERY_FILE_LIMIT');
+    expect(extractRecoveryEvidenceFailureCode({ error: 'Error: RECOVERY_FILE_EVIDENCE_INVALID at resumeWrittenFiles' })).toBe('RECOVERY_FILE_EVIDENCE_INVALID');
+    expect(extractRecoveryEvidenceFailureCode({ errorCode: 'MODEL_TRANSPORT' })).toBeUndefined();
+    expect(extractRecoveryEvidenceFailureCode(undefined)).toBeUndefined();
+  });
+
+  it('detects persisted force-resumable recovery blockers on thread checkpoints', () => {
+    expect(threadRecoveryEvidenceBlocker(thread({
+      checkpoint: { runId: 'r1', phase: 'EXECUTING', blockers: ['RECOVERY_FILE_EVIDENCE_INVALID'] }
+    }))).toBe('RECOVERY_FILE_EVIDENCE_INVALID');
+    expect(threadRecoveryEvidenceBlocker(thread({
+      checkpoint: { runId: 'r2', phase: 'PRECHECKING', blockers: ['THREAD_RESUME_PLAN_INVALID'] }
+    }))).toBe('THREAD_RESUME_PLAN_INVALID');
+    expect(threadRecoveryEvidenceBlocker(thread({
+      checkpoint: { runId: 'r3', phase: 'EXECUTING', blockers: ['MODEL_TRANSPORT'] }
+    }))).toBeUndefined();
+    expect(threadRecoveryEvidenceBlocker(undefined)).toBeUndefined();
   });
 });

@@ -4,7 +4,7 @@ import { normalizeContinuousVerifierConfig } from './continuous-verifier.mjs';
 import { roleWorkflowRefs } from './role-workflows.mjs';
 import { createPlatformPaths } from './platform/paths.mjs';
 import { validateProviderModelCatalogs } from './provider-model-catalog.mjs';
-import { validateModelContextLimits } from './model-context-limits.mjs';
+import { normalizeContextModelId, validateModelContextLimits } from './model-context-limits.mjs';
 
 // The continuous-verifier budget and criteria are operator configuration, not
 // constants. They are validated by the same normaliser the verifier itself
@@ -33,6 +33,35 @@ export const MODEL_PROVIDERS = Object.freeze([
 ]);
 
 export const MODEL_PROTOCOLS = Object.freeze(['responses', 'chat-completions', 'deepseek-harness']);
+
+export const REASONING_EFFORTS = Object.freeze(['auto', 'off', 'low', 'medium', 'high', 'max']);
+
+export const normalizeReasoningEffort = (value) => {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized === 'none') return 'off';
+  return REASONING_EFFORTS.includes(normalized) ? normalized : null;
+};
+
+export const resolveModelReasoningEffort = ({ modelId, efforts, defaultEffort } = {}) => {
+  if (efforts && typeof efforts === 'object' && !Array.isArray(efforts)) {
+    const direct = typeof modelId === 'string' ? normalizeReasoningEffort(efforts[modelId]) : undefined;
+    if (direct) return { effort: direct, source: 'configured' };
+    const wanted = normalizeContextModelId(modelId);
+    if (wanted) {
+      for (const [key, value] of Object.entries(efforts)) {
+        if (normalizeContextModelId(key) !== wanted) continue;
+        const parsed = normalizeReasoningEffort(value);
+        if (parsed) return { effort: parsed, source: 'configured' };
+      }
+    }
+  }
+  const fallback = normalizeReasoningEffort(defaultEffort);
+  if (fallback) return { effort: fallback, source: 'default' };
+  return { effort: 'auto', source: 'default' };
+};
 
 // A provider's default wire protocol is intrinsic to the provider, not to the
 // global default route.  `--provider openai` must keep using Responses even
@@ -81,18 +110,22 @@ const ALLOWED_KEYS = new Set([
   'provider',
   'protocol',
   'model',
+  'visionModel',
   'baseURL',
   'endpoint',
   'apiKeyEnv',
   'headers',
   'sessionHeader',
+  'reasoningEffort',
   'customInstructions',
   'models',
   'roleBindings',
   'verifier',
   'decision',
+  'imageGeneration',
   'providerModelCatalogs',
-  'modelContextLimits'
+  'modelContextLimits',
+  'modelReasoningEfforts'
 ]);
 const API_KEY_ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,239}$/;
@@ -102,7 +135,9 @@ const FANOUT_BUDGET_KEYS = new Set(['maxCandidates', 'maxConcurrency', 'maxCost'
 const VERIFIER_KEYS = new Set(['criteria', 'repetitions', 'maxComparisons', 'pivots', 'seed', 'maxPromptChars', 'passThreshold', 'failThreshold']);
 const DECISION_KEYS = new Set(['enabled', 'enforce', 'endpoint', 'apiKeyEnv', 'model', 'timeoutMs', 'verificationTimeoutMs', 'maxStateChars', 'fallback', 'classificationEnabled', 'routeSelectionEnabled', 'topologyEnabled', 'planReviewEnabled', 'diagnosisEnabled', 'recoveryDirectionEnabled', 'contextPackEnabled', 'readonlyFastPathEnabled', 'planTierEnabled', 'roleSetEnabled', 'executionProfileEnabled', 'controlJudgmentsEnabled', 'singleAgentPlanEnabled']);
 const DECISION_FALLBACK_KEYS = new Set(['enabled', 'endpoint', 'apiKeyEnv', 'model', 'timeoutMs', 'verificationTimeoutMs']);
-const MODEL_ENTRY_KEYS = new Set(['id', 'modelId', 'provider', 'protocol', 'model', 'baseURL', 'endpoint', 'apiKeyEnv', 'headers', 'sessionHeader', 'capabilities', 'roles', 'costPer1kTokens', 'latencyMs', 'state', 'version']);
+const IMAGE_GENERATION_KEYS = new Set(['enabled', 'baseURL', 'endpoint', 'apiKeyEnv', 'model', 'refMode']);
+const IMAGE_REF_MODES = new Set(['auto', 'openai-edits', 'reference-body', 'prompt-only']);
+const MODEL_ENTRY_KEYS = new Set(['id', 'modelId', 'provider', 'protocol', 'model', 'baseURL', 'endpoint', 'apiKeyEnv', 'headers', 'sessionHeader', 'reasoningEffort', 'capabilities', 'roles', 'costPer1kTokens', 'latencyMs', 'state', 'version']);
 
 const clone = (value) => structuredClone(value);
 
@@ -176,6 +211,36 @@ const validateSessionHeader = (value) => {
   return validateHeaderName(optionalString(value, 'sessionHeader', 120), 'sessionHeader');
 };
 
+const validateReasoningEffort = (value, field) => {
+  if (value === undefined) return undefined;
+  const normalized = normalizeReasoningEffort(value);
+  if (!normalized) throw new Error(`MODEL_CONFIG_INVALID_FIELD:${field}`);
+  return normalized;
+};
+
+export const validateModelReasoningEfforts = (input) => {
+  if (input === undefined) return undefined;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:modelReasoningEfforts');
+  }
+  const entries = Object.entries(input);
+  if (entries.length > 256) throw new Error('MODEL_CONFIG_INVALID_FIELD:modelReasoningEfforts');
+  const efforts = {};
+  const seen = new Set();
+  for (const [modelId, value] of entries) {
+    if (typeof modelId !== 'string' || modelId !== modelId.trim() || !MODEL_ID_PATTERN.test(modelId)) {
+      throw new Error('MODEL_CONFIG_INVALID_FIELD:modelReasoningEfforts');
+    }
+    const normalizedId = normalizeContextModelId(modelId);
+    if (seen.has(normalizedId)) throw new Error('MODEL_CONFIG_INVALID_FIELD:modelReasoningEfforts');
+    seen.add(normalizedId);
+    const effort = normalizeReasoningEffort(value);
+    if (!effort) throw new Error('MODEL_CONFIG_INVALID_FIELD:modelReasoningEfforts');
+    efforts[modelId] = effort;
+  }
+  return Object.keys(efforts).length > 0 ? efforts : undefined;
+};
+
 const validateModelEntry = (input) => {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('MODEL_CONFIG_INVALID_FIELD:models');
   for (const key of Object.keys(input)) if (!MODEL_ENTRY_KEYS.has(key)) throw new Error(`MODEL_CONFIG_UNKNOWN_FIELD:models.${key}`);
@@ -205,6 +270,7 @@ const validateModelEntry = (input) => {
     ...(apiKeyEnv ? { apiKeyEnv } : {}),
     ...(input.headers === undefined ? {} : { headers: validateHeaders(input.headers, 'models.headers') }),
     ...(input.sessionHeader === undefined ? {} : { sessionHeader: validateSessionHeader(input.sessionHeader) }),
+    ...(input.reasoningEffort === undefined ? {} : { reasoningEffort: validateReasoningEffort(input.reasoningEffort, 'models.reasoningEffort') }),
     ...(input.capabilities === undefined ? {} : { capabilities: validateStringList(input.capabilities, 'models.capabilities') }),
     ...(input.roles === undefined ? {} : { roles: validateStringList(input.roles, 'models.roles') }),
     ...(costPer1kTokens === undefined ? {} : { costPer1kTokens }),
@@ -375,6 +441,40 @@ const validateDecisionFallbackConfig = (input) => {
   };
 };
 
+const validateImageGenerationConfig = (input) => {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:imageGeneration');
+  }
+  for (const key of Object.keys(input)) {
+    if (!IMAGE_GENERATION_KEYS.has(key)) throw new Error(`MODEL_CONFIG_UNKNOWN_FIELD:imageGeneration.${key}`);
+  }
+  if (input.enabled !== undefined && typeof input.enabled !== 'boolean') {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:imageGeneration.enabled');
+  }
+  const baseURL = validateUrl(input.baseURL, 'imageGeneration.baseURL');
+  const endpoint = validateUrl(input.endpoint, 'imageGeneration.endpoint');
+  const apiKeyEnv = optionalString(input.apiKeyEnv, 'imageGeneration.apiKeyEnv', 120);
+  if (apiKeyEnv !== undefined && !API_KEY_ENV_PATTERN.test(apiKeyEnv)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:imageGeneration.apiKeyEnv');
+  }
+  const model = optionalString(input.model, 'imageGeneration.model', 200);
+  if (model !== undefined && /[\u0000-\u001F\u007F]/u.test(model)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:imageGeneration.model');
+  }
+  const refMode = optionalString(input.refMode, 'imageGeneration.refMode', 40);
+  if (refMode !== undefined && !IMAGE_REF_MODES.has(refMode)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:imageGeneration.refMode');
+  }
+  return {
+    ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
+    ...(baseURL ? { baseURL } : {}),
+    ...(endpoint ? { endpoint } : {}),
+    ...(apiKeyEnv ? { apiKeyEnv } : {}),
+    ...(model ? { model } : {}),
+    ...(refMode ? { refMode } : {})
+  };
+};
+
 export const validateModelConfig = (input) => {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new Error('MODEL_CONFIG_INVALID');
@@ -394,26 +494,36 @@ export const validateModelConfig = (input) => {
     throw new Error(`MODEL_CONFIG_UNKNOWN_PROTOCOL:${protocol}`);
   }
   const model = optionalString(input.model, 'model', 200);
+  const visionModel = optionalString(input.visionModel, 'visionModel', 200);
+  if (visionModel !== undefined && !MODEL_ID_PATTERN.test(visionModel)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:visionModel');
+  }
   const apiKeyEnv = optionalString(input.apiKeyEnv, 'apiKeyEnv', 120);
   if (apiKeyEnv !== undefined && !API_KEY_ENV_PATTERN.test(apiKeyEnv)) {
     throw new Error('MODEL_CONFIG_INVALID_FIELD:apiKeyEnv');
   }
   const baseURL = validateUrl(input.baseURL, 'baseURL');
   const endpoint = validateUrl(input.endpoint, 'endpoint');
+  const reasoningEffort = validateReasoningEffort(input.reasoningEffort, 'reasoningEffort');
   const customInstructions = normalizeCustomInstructions(input.customInstructions);
   const modelContextLimits = input.modelContextLimits === undefined
     ? undefined
     : validateModelContextLimits(input.modelContextLimits);
+  const modelReasoningEfforts = input.modelReasoningEfforts === undefined
+    ? undefined
+    : validateModelReasoningEfforts(input.modelReasoningEfforts);
   return {
     schemaVersion: '1.0',
     ...(provider ? { provider } : {}),
     ...(protocol ? { protocol } : {}),
     ...(model ? { model } : {}),
+    ...(visionModel ? { visionModel } : {}),
     ...(baseURL ? { baseURL } : {}),
     ...(endpoint ? { endpoint } : {}),
     ...(apiKeyEnv ? { apiKeyEnv } : {}),
     ...(input.headers === undefined ? {} : { headers: validateHeaders(input.headers, 'headers') }),
     ...(input.sessionHeader === undefined ? {} : { sessionHeader: validateSessionHeader(input.sessionHeader) }),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(customInstructions ? { customInstructions } : {}),
     ...(input.models === undefined ? {} : {
       models: Array.isArray(input.models) && input.models.length <= 256 ? input.models.map(validateModelEntry) : (() => { throw new Error('MODEL_CONFIG_INVALID_FIELD:models'); })()
@@ -421,8 +531,10 @@ export const validateModelConfig = (input) => {
     ...(input.roleBindings === undefined ? {} : { roleBindings: validateRoleBindings(input.roleBindings) }),
     ...(input.verifier === undefined ? {} : { verifier: validateVerifierConfig(input.verifier) }),
     ...(input.decision === undefined ? {} : { decision: validateDecisionConfig(input.decision) }),
+    ...(input.imageGeneration === undefined ? {} : { imageGeneration: validateImageGenerationConfig(input.imageGeneration) }),
     ...(input.providerModelCatalogs === undefined ? {} : { providerModelCatalogs: validateProviderModelCatalogs(input.providerModelCatalogs) }),
-    ...(modelContextLimits ? { modelContextLimits } : {})
+    ...(modelContextLimits ? { modelContextLimits } : {}),
+    ...(modelReasoningEfforts ? { modelReasoningEfforts } : {})
   };
 };
 
@@ -536,23 +648,52 @@ export const resolveModelConfig = ({ fileConfig = {}, overrides = {}, env = proc
     usesDefaultRoute ? DEFAULT_MODEL_CONFIG.sessionHeader : undefined
   );
   const normalizedModel = normalizeLegacyModelAlias({ provider, model, baseURL, endpoint });
+  const visionModel = pick(
+    overrides.visionModel,
+    fileProviderValue(fileConfig.visionModel),
+    envValue('DDA_VISION_MODEL')
+  );
+  const normalizedVisionModel = visionModel
+    ? normalizeLegacyModelAlias({ provider, model: visionModel, baseURL, endpoint })
+    : undefined;
+  const perModelEffortMatch = resolveModelReasoningEffort({
+    modelId: normalizedModel,
+    efforts: fileConfig.modelReasoningEfforts
+  });
+  const perModelReasoningEffort = perModelEffortMatch.source === 'configured'
+    ? perModelEffortMatch.effort
+    : undefined;
+  const fileDefaultEffort = (!fileConfig.model || normalizeContextModelId(normalizedModel) === normalizeContextModelId(fileConfig.model) || !fileConfig.modelReasoningEfforts)
+    ? fileConfig.reasoningEffort
+    : undefined;
+  const reasoningEffort = pick(
+    overrides.reasoningEffort,
+    perModelReasoningEffort,
+    fileDefaultEffort,
+    envValue('DDA_REASONING_EFFORT'),
+    envValue('DDA_MODEL_REASONING_EFFORT')
+  );
   const candidate = {
     schemaVersion: '1.0',
     provider,
     ...(protocol ? { protocol } : {}),
     model: normalizedModel,
+    ...(normalizedVisionModel ? { visionModel: normalizedVisionModel } : {}),
     ...(baseURL ? { baseURL } : {}),
     ...(endpoint ? { endpoint } : {}),
     apiKeyEnv,
     ...(headers ? { headers: clone(headers) } : {}),
     ...(sessionHeader ? { sessionHeader } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(fileConfig.customInstructions === undefined ? {} : { customInstructions: fileConfig.customInstructions }),
     ...(Array.isArray(fileConfig.models) ? { models: clone(fileConfig.models) } : {}),
     ...(fileConfig.roleBindings ? { roleBindings: clone(fileConfig.roleBindings) } : {}),
     ...(fileConfig.verifier ? { verifier: clone(fileConfig.verifier) } : {}),
     ...(fileConfig.decision ? { decision: clone(fileConfig.decision) } : {}),
+    ...((overrides.imageGeneration ?? fileConfig.imageGeneration) ? { imageGeneration: clone(overrides.imageGeneration ?? fileConfig.imageGeneration) } : {}),
     ...(Array.isArray(fileConfig.providerModelCatalogs) ? { providerModelCatalogs: clone(fileConfig.providerModelCatalogs) } : {}),
-    ...(fileConfig.modelContextLimits ? { modelContextLimits: clone(fileConfig.modelContextLimits) } : {})
+    ...(fileConfig.modelContextLimits ? { modelContextLimits: clone(fileConfig.modelContextLimits) } : {}),
+    ...(fileConfig.modelReasoningEfforts ? { modelReasoningEfforts: clone(fileConfig.modelReasoningEfforts) } : {})
   };
   const resolved = validateModelConfig(candidate);
   if (isDeepSeek) resolved.protocol = 'deepseek-harness';

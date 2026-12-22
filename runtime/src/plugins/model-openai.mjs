@@ -17,7 +17,7 @@ const PROTOCOLS = Object.freeze(['responses', 'chat-completions']);
 const DEFAULT_RESPONSES_MODEL = 'gpt-4.1-mini';
 const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
 
-const RETRYABLE_HTTP = new Set([408, 429, 500, 502, 503, 504]);
+const RETRYABLE_HTTP = new Set([406, 408, 429, 500, 502, 503, 504]);
 const TRANSIENT_FETCH_CODES = new Set([
   'ETIMEDOUT',
   'ECONNRESET',
@@ -57,11 +57,62 @@ export const preferStableConnect = () => {
   }
 };
 
-const connectFailureText = (error) => {
+const PROXY_ENV_KEYS = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy'];
+
+export const isProxyBypassedByNoProxy = (endpoint, env = process.env) => {
+  if (!endpoint || !env || typeof env !== 'object') return false;
+  const hasProxy = PROXY_ENV_KEYS.some((key) => typeof env[key] === 'string' && env[key].trim().length > 0);
+  if (!hasProxy) return false;
+  const rawNoProxy = String(env.NO_PROXY ?? env.no_proxy ?? '').trim();
+  if (!rawNoProxy) return false;
+  let parsed;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!hostname) return false;
+  const effectivePort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+  for (const rawEntry of rawNoProxy.split(/[,;\s]+/)) {
+    const entry = rawEntry.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === '*') return true;
+    let ruleHost = entry;
+    let rulePort = '';
+    if (entry.startsWith('[')) {
+      const closeIdx = entry.indexOf(']');
+      if (closeIdx > 1) {
+        ruleHost = entry.slice(1, closeIdx);
+        const rest = entry.slice(closeIdx + 1);
+        if (rest.startsWith(':')) rulePort = rest.slice(1);
+      }
+    } else {
+      const lastColon = entry.lastIndexOf(':');
+      if (lastColon > 0 && /^\d+$/.test(entry.slice(lastColon + 1))) {
+        ruleHost = entry.slice(0, lastColon);
+        rulePort = entry.slice(lastColon + 1);
+      }
+    }
+    if (rulePort && rulePort !== effectivePort) continue;
+    ruleHost = ruleHost.replace(/^\*\./, '').replace(/^\./, '');
+    if (!ruleHost) continue;
+    if (hostname === ruleHost || hostname.endsWith(`.${ruleHost}`)) return true;
+  }
+  return false;
+};
+
+const NO_PROXY_BYPASS_SUFFIX = ' [NO_PROXY bypassed proxy]';
+
+const connectFailureText = (error, endpoint, env = process.env) => {
   const cause = error?.cause;
   const code = typeof cause?.code === 'string' ? cause.code : '';
   const message = String(cause?.message ?? error?.message ?? error);
-  return (code ? `${code}: ${message}` : message).slice(0, 160);
+  const base = code ? `${code}: ${message}` : message;
+  if (endpoint && isProxyBypassedByNoProxy(endpoint, env)) {
+    return `${base.slice(0, 160 - NO_PROXY_BYPASS_SUFFIX.length)}${NO_PROXY_BYPASS_SUFFIX}`;
+  }
+  return base.slice(0, 160);
 };
 
 /** Map a settled HTTP status to the freeze §2.4 surface code (message string). */
@@ -148,7 +199,7 @@ const fetchModelStream = async (endpoint, init, { retries, retryDelayMs, transpo
         && (!transportBudget || transportBudget.remaining > 0);
       if (!canRetry) {
         throw tagTransport(new Error('MODEL_TRANSPORT'), 'CONNECT', {
-          transportCause: connectFailureText(error),
+          transportCause: connectFailureText(error, endpoint),
           transportAttempts: attempt + 1
         });
       }
@@ -156,7 +207,7 @@ const fetchModelStream = async (endpoint, init, { retries, retryDelayMs, transpo
     if (response) {
       const isRateLimit = response.status === 429;
       const retryAfterMs = parseRateLimitResetMs(response.headers);
-      const retryAfterLong = isRateLimit && retryAfterMs > RATE_LIMIT_MAX_RETRY_AFTER_MS;
+      const retryAfterLong = RETRYABLE_HTTP.has(response.status) && retryAfterMs > RATE_LIMIT_MAX_RETRY_AFTER_MS;
       const effectiveRetries = isRateLimit && retries > 0 ? Math.max(retries, RATE_LIMIT_MIN_RETRIES) : retries;
       // A long quota wait belongs to the caller; do not ignore its Retry-After.
       const giveUp = !RETRYABLE_HTTP.has(response.status) || attempt >= effectiveRetries
@@ -190,13 +241,24 @@ const fetchModelStream = async (endpoint, init, { retries, retryDelayMs, transpo
 const trimBaseUrl = (value) => String(value).replace(/\/+$/, '');
 
 /* OpenAI-compatible APIs restrict function names to ASCII letters, digits,
- * underscores and hyphens.  Cordis tool ids are provider-neutral and may use
- * dots (for example `workspace.read`).  Encode only names that need it on the
- * wire and decode model-produced calls before they reach the local registry.
- * The `_xHEX_` form is deterministic, bounded and reversible. */
+ * underscores and hyphens.  Cordis tool ids are provider-neutral and use dots
+ * (for example `workspace.read`).  Use readable double-underscore encoding
+ * (`workspace__read`) for ordinary dotted names so weaker models stay in-distribution
+ * between prompt mentions and wire schemas, falling back to lossless `hmc_*_xHEX_`
+ * only when a name already contains `__`, starts with `hmc_`, or uses non-dot
+ * punctuation.  Both formats decode reversibly. */
+const SIMPLE_WIRE_TOOL_RE = /^[a-zA-Z0-9_-]+$/;
+const DOTTED_WIRE_TOOL_RE = /^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+$/;
+const DOUBLE_UNDERSCORE_TOOL_RE = /^[a-zA-Z0-9_-]+(?:__[a-zA-Z0-9_-]+)+$/;
+
 export const encodeToolName = (name) => {
   const value = String(name ?? '');
-  if (/^[a-zA-Z0-9_-]+$/.test(value)) return value;
+  if (SIMPLE_WIRE_TOOL_RE.test(value) && !value.includes('__') && !value.startsWith('hmc_')) {
+    return value;
+  }
+  if (DOTTED_WIRE_TOOL_RE.test(value) && !value.includes('__') && !value.startsWith('hmc_')) {
+    return value.replaceAll('.', '__');
+  }
   return `hmc_${[...value].map((character) => /^[a-zA-Z0-9_-]$/.test(character)
     ? character
     : `_x${character.codePointAt(0).toString(16)}_`).join('')}`;
@@ -204,14 +266,19 @@ export const encodeToolName = (name) => {
 
 export const decodeToolName = (name) => {
   const value = String(name ?? '');
-  if (!value.startsWith('hmc_')) return value;
-  return value.slice(4).replace(/_x([0-9a-f]+)_/gi, (_match, code) => {
-    try {
-      return String.fromCodePoint(Number.parseInt(code, 16));
-    } catch {
-      return _match;
-    }
-  });
+  if (value.startsWith('hmc_')) {
+    return value.slice(4).replace(/_x([0-9a-f]+)_/gi, (_match, code) => {
+      try {
+        return String.fromCodePoint(Number.parseInt(code, 16));
+      } catch {
+        return _match;
+      }
+    });
+  }
+  if (DOUBLE_UNDERSCORE_TOOL_RE.test(value)) {
+    return value.replaceAll('__', '.');
+  }
+  return value;
 };
 
 const textFromContent = (content) => (Array.isArray(content) ? content : [content])
@@ -327,11 +394,11 @@ const toolDefinition = (tool) => {
   };
 };
 
-const responsesTools = (tools) => Array.isArray(tools)
+const responsesTools = (tools) => Array.isArray(tools) && tools.length > 0
   ? tools.map((tool) => ({ type: 'function', ...toolDefinition(tool) }))
   : undefined;
 
-const chatCompletionsTools = (tools) => Array.isArray(tools)
+const chatCompletionsTools = (tools) => Array.isArray(tools) && tools.length > 0
   ? tools.map((tool) => ({ type: 'function', function: toolDefinition(tool) }))
   : undefined;
 
@@ -754,6 +821,37 @@ const resolveEnvInt = (name, fallback) => {
   return Number(raw);
 };
 
+const REASONING_EFFORT_HOSTS = new Set(['opencode.ai', 'api.deepseek.com', 'api.openai.com']);
+const REASONING_EFFORT_MODEL_RE = /(?:^|\/)(?:deepseek-v4|deepseek-reasoner|o1\b|o3\b|o4-mini|gpt-5)/iu;
+const unsupportedReasoningEffortEndpoints = new Set();
+
+export const supportsOpenAICompatReasoningEffort = ({ endpoint = '', model = '', options = {}, explicit = false, env = process.env } = {}) => {
+  const envMode = String(env?.DDA_OPENAI_COMPAT_THINKING ?? '').trim().toLowerCase();
+  if (envMode === 'off' || envMode === '0' || envMode === 'false' || options?.thinking === 'disabled') return false;
+  if (envMode === 'on' || envMode === '1' || envMode === 'true' || options?.thinking === 'enabled') return true;
+  if (explicit) return true;
+  if (!REASONING_EFFORT_MODEL_RE.test(String(model ?? '').trim())) return false;
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    return REASONING_EFFORT_HOSTS.has(host) || [...REASONING_EFFORT_HOSTS].some((known) => host.endsWith(`.${known}`));
+  } catch {
+    return false;
+  }
+};
+
+const wireChatReasoningEffort = (effort) => {
+  if (effort === 'off' || effort === 'none') return 'none';
+  if (effort === 'minimal' || effort === 'low' || effort === 'medium' || effort === 'high' || effort === 'max') return effort;
+  return undefined;
+};
+
+const wireResponsesReasoningEffort = (effort) => {
+  if (effort === 'off' || effort === 'none') return 'none';
+  if (effort === 'minimal' || effort === 'low' || effort === 'medium' || effort === 'high') return effort;
+  if (effort === 'max') return 'high';
+  return undefined;
+};
+
 const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
   const retries = options.transportRetries ?? resolveEnvInt('DDA_MODEL_TRANSPORT_RETRIES', 2);
   const retryDelayMs = options.transportRetryDelayMs ?? resolveEnvInt('DDA_MODEL_TRANSPORT_RETRY_DELAY_MS', 500);
@@ -773,6 +871,12 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
     : {};
   const sessionHeader = typeof options.sessionHeader === 'string' && options.sessionHeader ? options.sessionHeader : undefined;
   const sessionId = sessionHeader ? randomUUID() : undefined;
+  const rawConfiguredEffort = typeof options.reasoningEffort === 'string'
+    ? options.reasoningEffort.trim().toLowerCase()
+    : '';
+  const configuredEffort = rawConfiguredEffort && rawConfiguredEffort !== 'auto'
+    ? rawConfiguredEffort
+    : '';
 
   ctx.provide('modelProvider', {
     provider: options.provider ?? 'openai',
@@ -791,6 +895,25 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
       const requestedMaxTokens = Number.isInteger(request.maxTokens) && request.maxTokens > 0
         ? request.maxTokens
         : undefined;
+      const requestedTemperature = typeof request.temperature === 'number'
+        && Number.isFinite(request.temperature) && request.temperature >= 0 && request.temperature <= 2
+        ? request.temperature
+        : undefined;
+      const requestedEffortRaw = typeof request.reasoningEffort === 'string'
+        ? request.reasoningEffort.trim().toLowerCase()
+        : '';
+      const requestedEffort = requestedEffortRaw && requestedEffortRaw !== 'auto'
+        ? requestedEffortRaw
+        : configuredEffort;
+      const explicitEffort = request.reasoningEffortExplicit === true
+        || (Boolean(configuredEffort) && (!requestedEffortRaw || requestedEffortRaw === configuredEffort));
+      const reasoningCacheKey = `${endpoint}::${model}::${requestedEffort}`;
+      const allowCompatReasoningEffort = !unsupportedReasoningEffortEndpoints.has(reasoningCacheKey)
+        && !unsupportedReasoningEffortEndpoints.has(`${endpoint}::${model}`)
+        && !unsupportedReasoningEffortEndpoints.has(endpoint)
+        && supportsOpenAICompatReasoningEffort({ endpoint, model, options, explicit: explicitEffort });
+      const chatReasoningEffort = allowCompatReasoningEffort ? wireChatReasoningEffort(requestedEffort) : undefined;
+      const responsesReasoningEffort = allowCompatReasoningEffort ? wireResponsesReasoningEffort(requestedEffort) : undefined;
       const body = protocol === 'responses'
         ? (() => {
             const tools = responsesTools(requestTools);
@@ -799,6 +922,8 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
               instructions: request.system,
               input: responseInput(request.messages),
               ...(requestedMaxTokens !== undefined ? { max_output_tokens: requestedMaxTokens } : {}),
+              ...(requestedTemperature !== undefined ? { temperature: requestedTemperature } : {}),
+              ...(responsesReasoningEffort !== undefined ? { reasoning: { effort: responsesReasoningEffort } } : {}),
               ...(request.logprobs === true ? { include: ['message.output_text.logprobs'], top_logprobs: 20 } : {}),
               ...(tools === undefined ? {} : { tools }),
               ...(tools !== undefined && request.toolChoice !== undefined ? { tool_choice: request.toolChoice } : {}),
@@ -813,6 +938,8 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
                 ? [{ role: 'system', content: request.system }, ...chatMessages(request.messages)]
                 : chatMessages(request.messages),
               ...(requestedMaxTokens !== undefined ? { max_tokens: requestedMaxTokens } : {}),
+              ...(requestedTemperature !== undefined ? { temperature: requestedTemperature } : {}),
+              ...(chatReasoningEffort !== undefined ? { reasoning_effort: chatReasoningEffort } : {}),
               ...(tools === undefined ? {} : { tools }),
               ...(tools !== undefined && request.toolChoice !== undefined ? { tool_choice: request.toolChoice } : {}),
               stream: true
@@ -832,7 +959,7 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
       }
       const releaseSlot = await acquireModelSlot(endpoint, { signal: request.signal });
       try {
-      const response = await fetchModelStream(endpoint, {
+      const sendStreamRequest = (payloadBody) => fetchModelStream(endpoint, {
         method: 'POST',
         headers: {
           ...extraHeaders,
@@ -841,9 +968,30 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
           authorization: `Bearer ${apiKey}`,
           'content-type': 'application/json'
         },
-        body: JSON.stringify(body),
+        body: JSON.stringify(payloadBody),
         signal: request.signal
       }, { retries, retryDelayMs, transportBudget: request.transportBudget });
+
+      let response = await sendStreamRequest(body);
+      if (!response.ok && response.status === 400 && (body.reasoning_effort !== undefined || body.reasoning !== undefined)) {
+        const raw400 = await response.text().catch(() => '');
+        if (/reasoning_effort|reasoning(?:\.effort)?\b.*(?:unsupported|unknown|invalid|unrecognized|not\s+supported|not\s+allowed)|(?:unsupported|unknown|invalid|unrecognized|not\s+supported|not\s+allowed).*(?:reasoning_effort|reasoning(?:\.effort)?)/iu.test(raw400)) {
+          unsupportedReasoningEffortEndpoints.add(reasoningCacheKey);
+          const fallbackBody = { ...body };
+          delete fallbackBody.reasoning_effort;
+          delete fallbackBody.reasoning;
+          response = await sendStreamRequest(fallbackBody);
+        } else {
+          const parsed = parseJson(raw400);
+          const transportCause = httpFailureCauseText(raw400, parsed, response._retryAfterMs);
+          throw tagTransport(new Error(classifyModelHttpStatus(400)), 'HTTP', {
+            httpStatus: 400,
+            ...(transportCause ? { transportCause } : {}),
+            ...(response._transportAttempts !== undefined ? { transportAttempts: response._transportAttempts } : {}),
+            ...(isHttpContextLengthOverflow(400, raw400, parsed) ? { contextLengthExceeded: true } : {})
+          });
+        }
+      }
       if (!response.ok || !response.body) {
         const raw = await response.text().catch(() => '');
         const status = response.status;

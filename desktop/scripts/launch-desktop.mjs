@@ -108,7 +108,8 @@ export const activateExistingDesktop = async ({
     executable: parsed.executable,
     buildDirectory: parsed.buildDirectory,
     ...(parsed.stale === true ? { stale: true } : {}),
-    ...(parsed.busy === true ? { busy: true } : {})
+    ...(parsed.busy === true ? { busy: true } : {}),
+    ...(parsed.elevated === true ? { elevated: true } : {})
   };
 };
 
@@ -130,7 +131,8 @@ export async function launchDesktop({
       buildDirectory: existing.buildDirectory,
       alreadyRunning: true,
       ...(existing.stale === true ? { stale: true } : {}),
-      ...(existing.busy === true ? { busy: true } : {})
+      ...(existing.busy === true ? { busy: true } : {}),
+      ...(existing.elevated === true ? { elevated: true } : {})
     };
   }
   const child = await new Promise((resolve, reject) => {
@@ -155,7 +157,10 @@ export async function launchDesktop({
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const launched = await launchDesktop();
-    if (launched.stale) {
+    if (launched.stale && launched.elevated) {
+      console.log(`existing dda window is running an older build with Administrator privileges pid=${launched.pid} (${launched.executable}); close that window manually before launching the new build`);
+      process.exitCode = 3;
+    } else if (launched.stale) {
       console.log(`existing dda window is running an older build with an active task pid=${launched.pid} (${launched.executable})`);
       process.exitCode = 2;
     } else {

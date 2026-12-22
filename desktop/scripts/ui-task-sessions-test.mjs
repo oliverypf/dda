@@ -626,6 +626,62 @@ try {
     Boolean(document.querySelector('.timeline-tool-group-details')?.open)
     && document.querySelectorAll('.timeline-tool-group .timeline-tool-row').length === 7));
   await page5.screenshot({ path: `${EVIDENCE}/codex-tools-expanded.png` });
+
+  // Multi-round interleaved thinking + tools: completed rounds merge into one collapsed bar while active thinking stays open.
+  await page5.evaluate((e) => window.__emit(e), ev('run-tools', seq++, 'run.completed', { outputDigest: 'done-1' }, sid));
+  await page5.evaluate(({ id }) => window.__settle(id, { ok: true, plugins: [], runId: 'run-tools' }), { id: sid });
+  await page5.waitForFunction(() => document.querySelector('textarea[name="prompt"]')?.disabled === false, undefined, { timeout: 5000 });
+  await submit(page5, '写一个介绍dda的短剧');
+  await page5.waitForFunction(() => window.__accept.calls.filter((c) => c.cmd === 'run_model_task').length === 2, undefined, { timeout: 10000 });
+  const [, multiCall] = await sessionCalls(page5);
+  const msid = multiCall.clientSessionId;
+  let mseq = 1;
+  await page5.evaluate((e) => window.__emit(e), ev('run-multi', mseq++, 'run.started', {}, msid));
+  await page5.evaluate((e) => window.__emit(e), ev('run-multi', mseq++, 'model.reasoning_delta', { round: 1, text: '第一轮思考：先查看仓库结构。' }, msid));
+  await page5.evaluate((e) => window.__emit(e), ev('run-multi', mseq++, 'tool.call_requested', { id: 'm-s1', name: 'workspace.list' }, msid));
+  await page5.evaluate((e) => window.__emit(e), ev('run-multi', mseq++, 'tool.result', { id: 'm-s1', name: 'workspace.list', ok: true, outputChars: 512 }, msid));
+  await page5.evaluate((e) => window.__emit(e), ev('run-multi', mseq++, 'model.reasoning_delta', { round: 2, text: '第二轮思考：再读取 README。' }, msid));
+  await page5.evaluate((e) => window.__emit(e), ev('run-multi', mseq++, 'tool.call_requested', { id: 'm-s2', name: 'workspace.read', path: 'README.md' }, msid));
+  await page5.evaluate((e) => window.__emit(e), ev('run-multi', mseq++, 'tool.result', { id: 'm-s2', name: 'workspace.read', path: 'README.md', ok: true, outputChars: 1024 }, msid));
+  await page5.evaluate((e) => window.__emit(e), ev('run-multi', mseq++, 'model.reasoning_delta', { round: 3, text: '第三轮思考：准备生成短剧内容。' }, msid));
+  await page5.waitForFunction(() => {
+    const groups = [...document.querySelectorAll('.timeline-tool-group')];
+    const latestGroup = groups[groups.length - 1];
+    const activeThinking = document.querySelector('.timeline-thinking-item[data-status="STREAMING"]');
+    return Boolean(latestGroup && activeThinking && latestGroup.getAttribute('data-tool-group-count') === '4');
+  }, undefined, { timeout: 5000 });
+  check('interleaved completed thinking and tools collapse into one bar while active thinking streams below', await page5.evaluate(() => {
+    const groups = [...document.querySelectorAll('.timeline-tool-group')];
+    const latestGroup = groups[groups.length - 1];
+    const details = latestGroup?.querySelector('.timeline-tool-group-details');
+    const summary = latestGroup?.querySelector('.timeline-tool-group-label')?.textContent ?? '';
+    const activeThinkingOpen = Boolean(document.querySelector('.timeline-thinking-item[data-status="STREAMING"] .timeline-thinking-details')?.open);
+    const thinkingRows = latestGroup?.querySelectorAll('.timeline-thinking-row').length ?? 0;
+    const allRows = latestGroup?.querySelectorAll('.timeline-tool-row').length ?? 0;
+    return Boolean(details && !details.open)
+      && summary.includes('已完成 2 项操作')
+      && summary.includes('思考 2 次')
+      && activeThinkingOpen
+      && thinkingRows === 2
+      && allRows === 4;
+  }));
+  await page5.evaluate((e) => window.__emit(e), ev('run-multi', mseq++, 'model.text_delta', { round: 3, text: '这是关于 dda 的短剧脚本。' }, msid));
+  await page5.waitForFunction(() => {
+    const groups = [...document.querySelectorAll('.timeline-tool-group')];
+    const latestGroup = groups[groups.length - 1];
+    return latestGroup?.getAttribute('data-tool-group-count') === '5';
+  }, undefined, { timeout: 5000 });
+  check('final reply folds the trailing completed thinking block into the same single summary bar', await page5.evaluate(() => {
+    const groups = [...document.querySelectorAll('.timeline-tool-group')];
+    const latestGroup = groups[groups.length - 1];
+    const details = latestGroup?.querySelector('.timeline-tool-group-details');
+    const summary = latestGroup?.querySelector('.timeline-tool-group-label')?.textContent ?? '';
+    return Boolean(details && !details.open)
+      && summary.includes('已完成 2 项操作')
+      && summary.includes('思考 3 次')
+      && document.querySelectorAll('.timeline-thinking-item').length === 0
+      && latestGroup.querySelectorAll('.timeline-thinking-row').length === 3;
+  }));
 } catch (error) {
   check('scenario5 harness error', false, String(error));
   await page5.screenshot({ path: `${EVIDENCE}/sessions-scenario5-failure.png` }).catch(() => {});

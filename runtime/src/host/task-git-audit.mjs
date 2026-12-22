@@ -2,7 +2,9 @@ import { createGitObserver } from '../git-observer.mjs';
 
 const PRE_ACTION_GIT_REUSE_TTL_MS = 30_000;
 const READONLY_GIT_REUSE_TTL_MS = 30_000;
+const POST_ACTION_RUN_COMPLETED_REUSE_TTL_MS = 5_000;
 const PRE_ACTION_REUSABLE_KINDS = new Set(['ACTION_AUTHORIZED', 'ACTION_LEASED']);
+const POST_ACTION_FOLLOWUP_REUSABLE_KINDS = new Set(['ACTION_OBSERVATION_DEGRADED', 'SCOPE_VIOLATION']);
 
 /**
  * Coordinates pre/post-action Git audit checkpoints and trajectory action
@@ -27,7 +29,9 @@ export function createTaskGitAudit({
   let gitAuditLoadError;
   let gitObserver;
   let lastPreActionGitObservation;
+  let lastPostActionGitObservation;
   let lastFreshGitObservation;
+  let hasUnobservedActionSinceFreshSnapshot = false;
   const persistedObservationEventIds = new Map();
 
   const appendGitAuditCheckpoint = async (checkpointKind, correlation = {}, details = {}) => {
@@ -59,21 +63,45 @@ export function createTaskGitAudit({
       && lastPreActionGitObservation?.operationId === operationId
       && lastPreActionGitObservation.observation
       && (now - lastPreActionGitObservation.capturedAtMs) <= PRE_ACTION_GIT_REUSE_TTL_MS;
+    const canReusePostActionFollowup = !errorCode
+      && POST_ACTION_FOLLOWUP_REUSABLE_KINDS.has(checkpointKind)
+      && operationId
+      && lastPostActionGitObservation?.operationId === operationId
+      && lastPostActionGitObservation.observation
+      && (now - lastPostActionGitObservation.capturedAtMs) <= PRE_ACTION_GIT_REUSE_TTL_MS;
     const canReuseReadOnlyRecent = !errorCode
       && (isReadOnlyAction || details?.capability === 'shell.execute')
       && checkpointKind === 'ACTION_REQUESTED'
       && lastFreshGitObservation?.observation
       && (now - lastFreshGitObservation.capturedAtMs) <= READONLY_GIT_REUSE_TTL_MS;
+    const canReuseCleanRunCompleted = !errorCode
+      && checkpointKind === 'RUN_COMPLETED'
+      && !hasUnobservedActionSinceFreshSnapshot
+      && lastFreshGitObservation?.observation
+      && (now - lastFreshGitObservation.capturedAtMs) <= POST_ACTION_RUN_COMPLETED_REUSE_TTL_MS;
     if (canReusePreAction) {
       observation = lastPreActionGitObservation.observation;
+      if (PRE_ACTION_REUSABLE_KINDS.has(checkpointKind) && !isReadOnlyAction) {
+        hasUnobservedActionSinceFreshSnapshot = true;
+      }
       if (checkpointKind === 'ACTION_EXECUTED' || checkpointKind === 'ACTION_FAILED') {
         lastPreActionGitObservation = undefined;
+        if (operationId && observation) {
+          lastPostActionGitObservation = { operationId, observation, capturedAtMs: now };
+        }
       }
+    } else if (canReusePostActionFollowup) {
+      observation = lastPostActionGitObservation.observation;
     } else if (canReuseReadOnlyRecent) {
       observation = lastFreshGitObservation.observation;
+      if (!isReadOnlyAction) {
+        hasUnobservedActionSinceFreshSnapshot = true;
+      }
       if (operationId) {
         lastPreActionGitObservation = { operationId, observation, capturedAtMs: lastFreshGitObservation.capturedAtMs };
       }
+    } else if (canReuseCleanRunCompleted) {
+      observation = lastFreshGitObservation.observation;
     } else {
       try {
         if (errorCode) throw new Error(errorCode);
@@ -81,9 +109,18 @@ export function createTaskGitAudit({
         const capturedAtMs = Date.now();
         if (observation) {
           lastFreshGitObservation = { observation, capturedAtMs };
+          hasUnobservedActionSinceFreshSnapshot = false;
         }
         if (checkpointKind === 'ACTION_REQUESTED' && operationId && observation) {
           lastPreActionGitObservation = { operationId, observation, capturedAtMs };
+          if (!isReadOnlyAction) {
+            hasUnobservedActionSinceFreshSnapshot = true;
+          }
+        } else if (checkpointKind === 'ACTION_EXECUTED' || checkpointKind === 'ACTION_FAILED') {
+          lastPreActionGitObservation = undefined;
+          if (operationId && observation) {
+            lastPostActionGitObservation = { operationId, observation, capturedAtMs };
+          }
         } else if (!PRE_ACTION_REUSABLE_KINDS.has(checkpointKind)) {
           lastPreActionGitObservation = undefined;
         }

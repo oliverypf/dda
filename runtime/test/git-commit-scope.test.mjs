@@ -477,7 +477,7 @@ test('taskRunner does not converge prematurely on failed push and converges on c
   assert.equal(compositeRun.events.some((e) => e.kind === 'harness.git_delivery_converged'), false);
 });
 
-test('taskRunner bounds pure git delivery tasks to 16 tool rounds by default instead of 64', async (t) => {
+test('taskRunner does not enforce a default 16-round cap on pure git delivery tasks', async (t) => {
   const priorEnv = process.env.DDA_MAX_TOOL_ROUNDS;
   delete process.env.DDA_MAX_TOOL_ROUNDS;
   t.after(() => {
@@ -485,20 +485,20 @@ test('taskRunner bounds pure git delivery tasks to 16 tool rounds by default ins
     else delete process.env.DDA_MAX_TOOL_ROUNDS;
   });
   const turns = [
-    ...Array.from({ length: 16 }, () => ['shell.execute', { command: 'git', args: ['status', '--short'] }]),
+    ...Array.from({ length: 18 }, () => ['shell.execute', { command: 'git', args: ['status', '--short'] }]),
     ({ tools }) => {
-      assert.equal(tools.length, 0);
-      return '达到轮次上限，停止继续检查。';
+      assert.ok(tools.length > 0);
+      return '完成全部检查并结束。';
     }
   ];
   const { result, events, requests } = await runGitDeliveryFixture(t, {
     prompt: '提交并推送代码',
     turns
   });
-  assert.equal(requests, 17);
-  assert.equal(result.toolRounds, 16);
-  assert.equal(result.loopLimitConverged, true);
-  assert.ok(events.some((e) => e.kind === 'harness.loop_limit_converged' && e.round === 17));
+  assert.equal(requests, 19);
+  assert.equal(result.toolRounds, 18);
+  assert.equal(result.loopLimitConverged, undefined);
+  assert.equal(events.some((e) => e.kind === 'harness.loop_limit_converged'), false);
 });
 
 test('summarizeGitPorcelainStatus auto-excludes media deliverables and bulk loose artifact files while highlighting untracked new code', () => {

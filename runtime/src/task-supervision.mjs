@@ -144,7 +144,7 @@ export async function run(spec, attempt, promptPath) {
   const runtimeAttempts = recoveryAttemptLimit(spec);
   const args = [join(runtimeRoot, 'src/index.mjs'), 'task', '--config', spec.configPath, '--workspace', spec.workspace,
     '--prompt', prompt, '--execution-mode', 'CONTROLLED', '--lease-capabilities', 'file.write', '--lease-commands', 'node',
-    '--agent-mode', 'single', '--max-tool-rounds', String(spec.maxToolRounds ?? 48), '--max-recovery-attempts', String(runtimeAttempts), '--task-timeout-ms', String(timeoutMs),
+    '--agent-mode', 'single', ...(spec.maxToolRounds ? ['--max-tool-rounds', String(spec.maxToolRounds)] : []), '--max-recovery-attempts', String(runtimeAttempts), '--task-timeout-ms', String(timeoutMs),
     '--trajectory-store', join(dir, 'trajectory.jsonl'), '--thread-store', join(dir, 'threads.json'), '--events', 'stdout'];
   const env = { ...process.env, DDA_DATA_DIR: dir, DDA_CONTEXT_PROVIDER: 'journal', DDA_HARNESS_EVENT_STORE: join(dir, 'harness.db'),
     DDA_RELEASE_CHANNEL: 'WINDOWS_FULL_LOCAL', DDA_EXECUTION_MODE: 'CONTROLLED', DDA_JEV_ENABLED: '1', DDA_JEV_ENFORCE: '1', DDA_EVENTS: '' };

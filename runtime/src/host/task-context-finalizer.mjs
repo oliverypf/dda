@@ -102,7 +102,7 @@ export function createTaskContextFinalizer({
     }, { commandId: `objective-feedback:${event.eventId}` });
   };
 
-  const finalizeContext = async ({ status, event, result, verification } = {}) => {
+  const finalizeContext = async ({ status, event, result, verification, skipOutcomeMemoryProposal = false } = {}) => {
     if (contextFinalizationStarted) return contextFinalization;
     contextFinalizationStarted = true;
     const thread = getThread();
@@ -161,7 +161,7 @@ export function createTaskContextFinalizer({
     if (event?.eventId) {
       try {
         const consolidationEvidence = await collectDecisionEvidence({ limit: 4 });
-        const proposalJustified = verified || Boolean(lesson);
+        const proposalJustified = skipOutcomeMemoryProposal ? Boolean(lesson) : (verified || Boolean(lesson));
         const recalledMemories = Array.isArray(contextRecall.items) ? contextRecall.items : [];
         const consolidationMemories = (await locateMemories(memoryJournal.list()))
           .filter((item) => String(item.scope).toLowerCase() === 'workspace'
@@ -239,7 +239,7 @@ export function createTaskContextFinalizer({
       }
     }
 
-    if (status === 'SUCCEEDED' && verification?.status === 'PASS' && event?.eventId) {
+    if (status === 'SUCCEEDED' && verification?.status === 'PASS' && event?.eventId && (!skipOutcomeMemoryProposal || lesson)) {
       try {
         const taskClass = String(currentTaskClass ?? 'unknown').replace(/[\u0000-\u001f\u007f\r\n]+/gu, ' ').trim().slice(0, 80) || 'unknown';
         const outputDigest = sha256Digest(result?.text ?? '');

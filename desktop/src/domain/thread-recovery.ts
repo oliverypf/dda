@@ -110,3 +110,46 @@ export const isUncertainSideEffectFailure = (payload: {
   return [payload.errorCode, payload.code, payload.stepErrorCode, ...listed]
     .some((code) => code === 'SIDE_EFFECT_OUTCOME_UNCERTAIN');
 };
+
+export const FORCE_RESUMABLE_RECOVERY_CODES = [
+  'RECOVERY_FILE_EVIDENCE_INVALID',
+  'RECOVERY_LINEAGE_INVALID',
+  'RECOVERY_FILE_LIMIT',
+  'THREAD_RESUME_PLAN_INVALID'
+] as const;
+
+export type ForceResumableRecoveryCode = (typeof FORCE_RESUMABLE_RECOVERY_CODES)[number];
+
+const FORCE_RESUMABLE_RECOVERY_CODE_SET = new Set<string>(FORCE_RESUMABLE_RECOVERY_CODES);
+
+export const extractRecoveryEvidenceFailureCode = (payload: {
+  errorCode?: unknown;
+  code?: unknown;
+  error?: unknown;
+  message?: unknown;
+  failureCodes?: unknown;
+} | undefined): ForceResumableRecoveryCode | undefined => {
+  if (!payload) return undefined;
+  const direct = [payload.errorCode, payload.code, ...(Array.isArray(payload.failureCodes) ? payload.failureCodes : [])];
+  for (const candidate of direct) {
+    if (typeof candidate === 'string' && FORCE_RESUMABLE_RECOVERY_CODE_SET.has(candidate)) {
+      return candidate as ForceResumableRecoveryCode;
+    }
+  }
+  const text = [payload.error, payload.message].filter((v): v is string => typeof v === 'string').join(' ');
+  const matched = text.match(/\b(?:RECOVERY_FILE_EVIDENCE_INVALID|RECOVERY_LINEAGE_INVALID|RECOVERY_FILE_LIMIT|THREAD_RESUME_PLAN_INVALID)\b/u)?.[0];
+  return matched as ForceResumableRecoveryCode | undefined;
+};
+
+export const threadRecoveryEvidenceBlocker = (
+  thread: ThreadReadModel | undefined
+): ForceResumableRecoveryCode | undefined => {
+  const blockers = thread?.checkpoint?.blockers;
+  if (!Array.isArray(blockers)) return undefined;
+  for (const code of blockers) {
+    if (typeof code === 'string' && FORCE_RESUMABLE_RECOVERY_CODE_SET.has(code)) {
+      return code as ForceResumableRecoveryCode;
+    }
+  }
+  return undefined;
+};

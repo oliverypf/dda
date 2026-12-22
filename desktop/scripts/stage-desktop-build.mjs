@@ -1,4 +1,4 @@
-import { access, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { access, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { projectPaths } from './windows-path.mjs';
@@ -57,7 +57,10 @@ export async function stageDesktopBuild({
   profile = 'debug',
   outputRoot = defaultDesktopBuildRoot(),
   workspaceRoot,
-  cargoTargetDir
+  cargoTargetDir,
+  resourceOverrides = {},
+  junctionResources = [],
+  extraFiles = {}
 } = {}) {
   const defaultDesktopRoot = projectPaths(import.meta.url).desktopRoot;
   const resolvedDesktopRoot = desktopRoot ?? defaultDesktopRoot;
@@ -96,8 +99,10 @@ export async function stageDesktopBuild({
     if (await access(siblingServer).then(() => true, () => false)) {
       await cp(siblingServer, join(buildDirectory, 'openviking-server.exe'), { dereference: true });
     }
+    const junctionSet = new Set(Array.isArray(junctionResources) ? junctionResources : []);
     for (const [source, destination] of resources) {
-      const from = resolve(tauriRoot, source);
+      const overrideSource = resourceOverrides && typeof resourceOverrides === 'object' ? resourceOverrides[destination] : undefined;
+      const from = overrideSource ? resolve(overrideSource) : resolve(tauriRoot, source);
       const to = resolve(buildDirectory, destination);
       if (!isInside(buildDirectory, to) || to === buildDirectory) {
         throw new Error(`resource destination escapes the build directory: ${destination}`);
@@ -105,7 +110,31 @@ export async function stageDesktopBuild({
       await access(from).catch(() => {
         throw new Error(`bundle resource missing: ${from}`);
       });
+      if (process.platform === 'win32' && junctionSet.has(destination)) {
+        const info = await stat(from).catch(() => undefined);
+        if (info?.isDirectory()) {
+          await mkdir(dirname(to), { recursive: true });
+          try {
+            await symlink(from, to, 'junction');
+            continue;
+          } catch {
+            // Fall back to regular recursive copy if junction creation is unavailable.
+          }
+        }
+      }
       await cp(from, to, { recursive: true, dereference: true });
+    }
+    if (extraFiles && typeof extraFiles === 'object') {
+      for (const [destination, sourcePath] of Object.entries(extraFiles)) {
+        if (!sourcePath) continue;
+        const from = resolve(sourcePath);
+        const to = resolve(buildDirectory, destination);
+        if (!isInside(buildDirectory, to) || to === buildDirectory) {
+          throw new Error(`extra file destination escapes the build directory: ${destination}`);
+        }
+        await mkdir(dirname(to), { recursive: true });
+        await cp(from, to, { recursive: true, dereference: true });
+      }
     }
   } catch (error) {
     await rm(buildDirectory, { recursive: true, force: true, maxRetries: 3 });

@@ -1,10 +1,11 @@
 {
   "name": "dda-desktop",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.14",
   "type": "module",
   "dda": {
     "executableBuildScript": "build:windows:full-local",
+    "fastExecutableBuildScript": "build:windows:full-local:fast",
     "installerBuildScript": "build:windows:installer"
   },
   "scripts": {
@@ -41,6 +42,7 @@
     "test:ui:disconnect": "node \"%npm_config_local_prefix%/scripts/ui-disconnect-test.mjs\"",
     "build:windows:full-local": "node \"%npm_config_local_prefix%/scripts/build-full-local.mjs\"",
     "build:windows:installer": "node \"%npm_config_local_prefix%/scripts/build-full-local.mjs\" --bundles nsis",
+    "build:windows:installer:fast": "node \"%npm_config_local_prefix%/scripts/build-full-local.mjs\" --bundles nsis --compression none",
     "build:windows:stage-only": "node \"%npm_config_local_prefix%/scripts/build-full-local.mjs\" --stage-only",
     "build:windows": "tauri build --target x86_64-pc-windows-msvc",
     "build:exe": "call \"C:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\Common7\\Tools\\VsDevCmd.bat\" -arch=x64 -host_arch=x64 && npm run build:windows -- --no-bundle",

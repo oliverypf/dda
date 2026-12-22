@@ -9,10 +9,13 @@ import { createGitObserver } from './git-observer.mjs';
 import { createExecutionScopeSnapshot, compareGitObservations } from './execution-scope-snapshot.mjs';
 import { createExplicitLeaseProvider, registerExecutorTools } from './controlled-tools.mjs';
 import { createToolRegistry, registerReadonlyWorkspaceTools } from './tool-registry.mjs';
+import { registerOcrTools } from './ocr-tools.mjs';
 import { ReadonlyWorkspace } from './plugins/workspace-readonly.mjs';
 import { cordisPlugin } from './plugins/cordis-plugin.mjs';
 import { resolveModelMaxConcurrency } from './model-concurrency-gate.mjs';
-import { withModelUsage } from './model-usage.mjs';
+import { resolveModelReasoningEffort } from './model-config.mjs';
+import { MODEL_USAGE_WRAPPED, withModelUsage } from './model-usage.mjs';
+import { cacheDigest } from './prompt-cache.mjs';
 import { DEFAULT_RELEASE_CHANNEL } from './release-channel.mjs';
 import { EXECUTION_PROFILE_READONLY } from './decision/bounded-judgments.mjs';
 import { renderTaskContext } from './task-context.mjs';
@@ -36,9 +39,6 @@ export function inferDefaultSubagentModelTier({ mode = 'readonly', goal = '' } =
   return mode === 'readonly' ? 'fast' : 'default';
 }
 
-const DEFAULT_READONLY_MAX_ROUNDS = 12;
-const DEFAULT_WRITE_MAX_ROUNDS = 24;
-const MAX_SUBAGENT_ROUNDS = 32;
 const DEFAULT_READONLY_TIMEOUT_MS = 180_000;
 const DEFAULT_WRITE_TIMEOUT_MS = 600_000;
 const MAX_SUBAGENT_TIMEOUT_MS = 600_000;
@@ -63,11 +63,11 @@ const COUNCIL_TOOL_PREFIX = 'council.';
  * escape their assigned worktree.
  */
 export function evaluateSubagentCommandGuard({ toolName, capability, request } = {}) {
-  if (typeof toolName === 'string' && (toolName.startsWith(SUBAGENT_TOOL_PREFIX) || toolName.startsWith(COUNCIL_TOOL_PREFIX))) {
+  if (typeof toolName === 'string' && (toolName.startsWith(SUBAGENT_TOOL_PREFIX) || toolName.startsWith(COUNCIL_TOOL_PREFIX) || toolName === 'diagnostics.diagnose_task')) {
     return {
       allow: false,
       errorCode: 'SUBAGENT_RECURSION_FORBIDDEN',
-      message: 'Subagents cannot spawn nested subagents or convene nested councils (depth limit is 1).'
+      message: 'Subagents cannot spawn nested subagents, diagnosis subagents, or nested councils (depth limit is 1).'
     };
   }
   if (capability === CAPABILITIES.SHELL || capability === CAPABILITIES.TEST || toolName === 'shell.execute' || toolName === 'test.execute') {
@@ -260,29 +260,61 @@ const mergeUsage = (target, sample) => {
  * explicit modelId from `modelConfig.models` / `roleBindings`.
  */
 export function selectSubagentModelEntry(modelConfig, { tier = 'default', modelId, mode = 'readonly' } = {}) {
-  const models = Array.isArray(modelConfig?.models) ? modelConfig.models : [];
-  if (models.length === 0) return undefined;
-  if (typeof modelId === 'string' && modelId.trim()) {
-    const exact = models.find((m) => m.id === modelId.trim() || m.model === modelId.trim());
+  const models = (Array.isArray(modelConfig?.models) ? modelConfig.models : [])
+    .filter((m) => m && typeof m === 'object' && !['DISABLED', 'QUARANTINED'].includes(m.state));
+  const requestedId = typeof modelId === 'string' ? modelId.trim() : '';
+  if (requestedId) {
+    const exact = models.find((m) => m.modelId === requestedId || m.id === requestedId || m.model === requestedId);
     if (exact) return exact;
+    if (modelConfig && typeof modelConfig === 'object' && modelConfig.provider) {
+      const matchesActive = typeof modelConfig.model === 'string' && modelConfig.model.trim() === requestedId;
+      const matchesCatalog = Array.isArray(modelConfig.providerModelCatalogs)
+        && modelConfig.providerModelCatalogs.some((catalog) => (
+          Array.isArray(catalog?.models) && catalog.models.some((item) => item?.id === requestedId)
+        ));
+      if (matchesActive || matchesCatalog) {
+        const effortMatch = resolveModelReasoningEffort({
+          modelId: requestedId,
+          efforts: modelConfig.modelReasoningEfforts
+        });
+        const reasoningEffort = effortMatch.source === 'configured'
+          ? effortMatch.effort
+          : (matchesActive ? modelConfig.reasoningEffort : undefined);
+        return {
+          modelId: requestedId,
+          provider: modelConfig.provider,
+          ...(modelConfig.protocol ? { protocol: modelConfig.protocol } : {}),
+          model: requestedId,
+          ...(modelConfig.baseURL ? { baseURL: modelConfig.baseURL } : {}),
+          ...(modelConfig.endpoint ? { endpoint: modelConfig.endpoint } : {}),
+          ...(modelConfig.apiKeyEnv ? { apiKeyEnv: modelConfig.apiKeyEnv } : {}),
+          ...(modelConfig.headers ? { headers: modelConfig.headers } : {}),
+          ...(modelConfig.sessionHeader ? { sessionHeader: modelConfig.sessionHeader } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {})
+        };
+      }
+    }
   }
+  if (models.length === 0) return undefined;
   const effectiveTier = tier === 'default' && mode === 'readonly' ? 'auto_readonly' : tier;
   const bindings = modelConfig?.roleBindings && typeof modelConfig.roleBindings === 'object'
     ? modelConfig.roleBindings
     : {};
-  const byId = (id) => (typeof id === 'string' ? models.find((m) => m.id === id || m.model === id) : undefined);
+  const byId = (id) => (typeof id === 'string'
+    ? models.find((m) => m.modelId === id || m.id === id || m.model === id)
+    : undefined);
 
   if (effectiveTier === 'fast' || effectiveTier === 'auto_readonly') {
     const bound = byId(bindings.subagentFast?.modelId ?? bindings.classifier?.modelId);
     if (bound) return bound;
-    const fastCandidate = models.find((m) => /(?:flash|mini|haiku|fast|lite|small)/iu.test(String(m.model || m.id)));
+    const fastCandidate = models.find((m) => /(?:flash|mini|haiku|fast|lite|small)/iu.test(String(m.model || m.modelId || m.id)));
     if (fastCandidate) return fastCandidate;
     if (effectiveTier === 'auto_readonly') return undefined;
   }
   if (effectiveTier === 'reasoning') {
     const bound = byId(bindings.subagentReasoning?.modelId ?? bindings.planner?.modelId);
     if (bound) return bound;
-    const reasonCandidate = models.find((m) => /(?:reasoner|pro|opus|r1|thinking|max)/iu.test(String(m.model || m.id)));
+    const reasonCandidate = models.find((m) => /(?:reasoner|pro|opus|r1|thinking|max)/iu.test(String(m.model || m.modelId || m.id)));
     if (reasonCandidate) return reasonCandidate;
   }
   return undefined;
@@ -417,20 +449,34 @@ export function createSubagentCoordinator({
         sensitivity: 'SECURITY_AUDIT'
       })
     });
-    if (parentWorkspace) {
+    if (parentWorkspace && (parentWorkspace.root === undefined || Boolean(parentWorkspace.root))) {
       registerReadonlyWorkspaceTools(subRegistry, parentWorkspace);
     }
     if (parentToolRegistry) {
       for (const tool of parentToolRegistry.list()) {
-        if (tool.readOnly === true && ['web.search', 'web.fetch'].includes(tool.name)) {
+        if (tool.readOnly === true && [
+          'web.search',
+          'web.fetch',
+          'ocr.extract_text',
+          'diagnostics.list_tasks',
+          'diagnostics.inspect_task',
+          'diagnostics.get_event_detail',
+          'diagnostics.read_process_log',
+          'diagnostics.read_host_logs'
+        ].includes(tool.name)) {
           subRegistry.register({
             name: tool.name,
             description: tool.description,
             inputSchema: tool.inputSchema,
-            outputSchema: tool.outputSchema,
+            ...(tool.promptSchema !== undefined ? { promptSchema: tool.promptSchema } : {}),
+            ...(tool.outputSchema !== undefined ? { outputSchema: tool.outputSchema } : {}),
             readOnly: true,
-            metadata: tool.metadata,
-            handler: (input, context) => parentToolRegistry.invoke(tool.name, input, context)
+            ...(tool.metadata !== undefined ? { metadata: tool.metadata } : {}),
+            handler: (input, context) => parentToolRegistry.invoke(
+              tool.name,
+              input,
+              { ...(context && typeof context === 'object' ? context : {}), suppressOnInvocation: true }
+            )
           });
         }
       }
@@ -678,6 +724,12 @@ export function createSubagentCoordinator({
       })
     });
     registerReadonlyWorkspaceTools(subRegistry, subWorkspace);
+    registerOcrTools(subRegistry, {
+      workspaceRoot: worktree.workspace,
+      getAccessMode: () => 'REQUIRE_APPROVAL',
+      protectedPaths: hostProtectedPaths,
+      excludedPaths: workspaceExcludedPaths
+    });
     registerExecutorTools(subRegistry, subExecutor, {
       leaseProvider: subLeaseProvider,
       workspace: subWorkspace,
@@ -718,7 +770,7 @@ export function createSubagentCoordinator({
       }
 
       if (!session.subToolRegistry) {
-        if (typeof ensureProjectWorkspace === 'function') {
+        if (typeof ensureProjectWorkspace === 'function' && !(session.mode === 'readonly' && session.skipWorkspaceClaim === true)) {
           await ensureProjectWorkspace();
         }
         const rootDir = typeof getWorkspaceRoot === 'function' ? getWorkspaceRoot() : parentWorkspace?.root;
@@ -748,26 +800,42 @@ export function createSubagentCoordinator({
       });
       session.modelName = baseProvider?.model ?? session.modelName;
 
-      const meteredProvider = withModelUsage(baseProvider, {
-        scope: `subagent:${session.id}`,
-        onUsage: async (sample) => {
-          mergeUsage(session.usage, sample);
-          if (batchBudget) {
-            mergeUsage(batchBudget.usage, sample);
-            if (Number.isInteger(batchBudget.maxTotalTokens)
-              && batchBudget.maxTotalTokens > 0
-              && batchBudget.usage.totalTokens >= batchBudget.maxTotalTokens) {
-              budgetExceeded = true;
-              batchBudget.exceeded = true;
-              session.controller.abort(new Error('SUBAGENT_TOKEN_BUDGET_EXCEEDED'));
-            }
+      const handleSubagentUsageSample = (sample) => {
+        mergeUsage(session.usage, sample);
+        if (batchBudget) {
+          mergeUsage(batchBudget.usage, sample);
+          if (Number.isInteger(batchBudget.maxTotalTokens)
+            && batchBudget.maxTotalTokens > 0
+            && batchBudget.usage.totalTokens >= batchBudget.maxTotalTokens) {
+            budgetExceeded = true;
+            batchBudget.exceeded = true;
+            session.controller.abort(new Error('SUBAGENT_TOKEN_BUDGET_EXCEEDED'));
           }
-          emitEvent('model.usage', {
-            ...sample,
-            subagentId: session.id
-          });
         }
-      });
+      };
+
+      const alreadyMeteredByHost = baseProvider?.[MODEL_USAGE_WRAPPED] === true;
+      const subagentCacheScope = cacheDigest(`subagent:${runId}:${session.id}`);
+      const meteredProvider = alreadyMeteredByHost
+        ? {
+            ...baseProvider,
+            stream: (req) => baseProvider.stream({
+              ...req,
+              cacheScope: subagentCacheScope,
+              subagentId: session.id,
+              onModelUsageSample: handleSubagentUsageSample
+            })
+          }
+        : withModelUsage(baseProvider, {
+            scope: `subagent:${session.id}`,
+            onUsage: async (sample) => {
+              handleSubagentUsageSample(sample);
+              emitEvent('model.usage', {
+                ...sample,
+                subagentId: session.id
+              });
+            }
+          });
 
       session.state = 'RUNNING';
       session.updatedAtMs = Date.now();
@@ -1100,12 +1168,9 @@ export function createSubagentCoordinator({
     const launched = tasks.map((task) => {
       const mode = task.mode === 'workspace_write' ? 'workspace_write' : 'readonly';
       const name = (typeof task.name === 'string' && task.name.trim() ? task.name.trim() : task.id).slice(0, 80);
-      const maxRounds = Math.min(
-        MAX_SUBAGENT_ROUNDS,
-        Math.max(1, Number.isInteger(task.maxToolRounds)
-          ? task.maxToolRounds
-          : (mode === 'workspace_write' ? DEFAULT_WRITE_MAX_ROUNDS : DEFAULT_READONLY_MAX_ROUNDS))
-      );
+      const maxRounds = Number.isInteger(task.maxToolRounds) && task.maxToolRounds > 0
+        ? task.maxToolRounds
+        : undefined;
       const timeoutMs = Math.min(
         MAX_SUBAGENT_TIMEOUT_MS,
         Math.max(5000, Number.isInteger(task.timeoutMs)
@@ -1123,6 +1188,7 @@ export function createSubagentCoordinator({
         id: task.id,
         name,
         mode,
+        skipWorkspaceClaim: task.skipWorkspaceClaim === true,
         goal: task.goal,
         baseMode: task.baseMode === 'HEAD' ? 'HEAD' : 'WORKING_TREE_SNAPSHOT',
         modelTier: resolvedModelTier,
@@ -1290,12 +1356,9 @@ export function createSubagentCoordinator({
     }
 
     session.turn += 1;
-    const maxRounds = Math.min(
-      MAX_SUBAGENT_ROUNDS,
-      Math.max(1, Number.isInteger(input.maxToolRounds)
-        ? input.maxToolRounds
-        : (session.mode === 'workspace_write' ? DEFAULT_WRITE_MAX_ROUNDS : DEFAULT_READONLY_MAX_ROUNDS))
-    );
+    const maxRounds = Number.isInteger(input.maxToolRounds) && input.maxToolRounds > 0
+      ? input.maxToolRounds
+      : undefined;
     const timeoutMs = Math.min(
       MAX_SUBAGENT_TIMEOUT_MS,
       Math.max(5000, Number.isInteger(input.timeoutMs)
@@ -1638,7 +1701,7 @@ export const SUBAGENT_RUN_PARALLEL_SCHEMA = Object.freeze({
           contextMode: { type: 'string', enum: ['fresh', 'fork_facts'] },
           modelTier: { type: 'string', enum: ['fast', 'default', 'reasoning'] },
           modelId: { type: 'string', maxLength: 120 },
-          maxToolRounds: { type: 'integer', minimum: 1, maximum: MAX_SUBAGENT_ROUNDS },
+          maxToolRounds: { type: 'integer', minimum: 1 },
           timeoutMs: { type: 'integer', minimum: 5000, maximum: MAX_SUBAGENT_TIMEOUT_MS }
         }
       }
@@ -1668,7 +1731,7 @@ export const SUBAGENT_FOLLOWUP_SCHEMA = Object.freeze({
     message: { type: 'string', minLength: 1, maxLength: 4000 },
     modelTier: { type: 'string', enum: ['fast', 'default', 'reasoning'] },
     modelId: { type: 'string', maxLength: 120 },
-    maxToolRounds: { type: 'integer', minimum: 1, maximum: MAX_SUBAGENT_ROUNDS },
+    maxToolRounds: { type: 'integer', minimum: 1 },
     timeoutMs: { type: 'integer', minimum: 5000, maximum: MAX_SUBAGENT_TIMEOUT_MS }
   }
 });

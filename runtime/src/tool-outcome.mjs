@@ -2,6 +2,8 @@ const EXPECTED_MISS_CODES = new Set([
   'WORKSPACE_NOT_FOUND',
   'WORKSPACE_NOT_DIRECTORY',
   'WORKSPACE_PATH_NOT_FOUND',
+  'SAFETY_WORKSPACE_NOT_FOUND',
+  'SAFETY_WORKSPACE_PARENT_NOT_FOUND',
   'WORKSPACE_PATH_INVALID',
   'WORKSPACE_INVALID_PATH',
   'WORKSPACE_PATH_FORBIDDEN',
@@ -151,9 +153,10 @@ export const TOOL_OUTCOME_CLASSES = Object.freeze({
 export const classifyToolFailure = ({ errorCode, invocationAttempted = true, effectApplied = false } = {}) => {
   const code = typeof errorCode === 'string' ? errorCode.toUpperCase() : '';
   if (effectApplied) return TOOL_OUTCOME_CLASSES.HARD_FAILURE;
-  if (invocationAttempted === false || BLOCKED_CODES.has(code) || code.startsWith('SAFETY_') || code.startsWith('APPROVAL_')) {
+  if (invocationAttempted === false || BLOCKED_CODES.has(code) || code.startsWith('APPROVAL_')) {
     return TOOL_OUTCOME_CLASSES.BLOCKED;
   }
   if (EXPECTED_MISS_CODES.has(code) || code.startsWith('EXCERPT_')) return TOOL_OUTCOME_CLASSES.EXPECTED_MISS;
+  if (code.startsWith('SAFETY_')) return TOOL_OUTCOME_CLASSES.BLOCKED;
   return TOOL_OUTCOME_CLASSES.HARD_FAILURE;
 };

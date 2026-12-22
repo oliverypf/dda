@@ -69,6 +69,16 @@ test('formatAdvisoryNotes renders claim and jev notes, deduped and bounded', () 
   assert.equal(notes.includes('报告中的表述未能与执行记录对上，以运行时核验为准：标准错误为空实际记录为 false'), true);
   assert.equal(notes.includes('语义校验未能确认本步骤（JEV_REJECTION_UNEXPLAINED）'), true);
   assert.equal(notes.split('\n').length, 3, 'duplicate messages are deduped');
+
+  const typedNotes = formatAdvisoryNotes([
+    { id: 'c1', status: 'UNKNOWN', advisory: true, code: 'BUILD_TEST_VERIFIER_UNAVAILABLE', message: '独立核验服务未返回判断（编译完成）' },
+    { id: 'c2', status: 'UNKNOWN', advisory: true, code: 'BUILD_TEST_CLAIM_EVIDENCE_MISSING', message: '现有执行记录不足以核对完整结论（产物已签名）' },
+    { id: 'c3', status: 'UNKNOWN', advisory: true, code: 'BUILD_TEST_CONCLUSION_CONFLICT', message: '退出码实际记录为 1' }
+  ]);
+  assert.equal(typedNotes.includes('以下表述未经过独立语义复核，请以运行时核验为准：独立核验服务未返回判断（编译完成）'), true);
+  assert.equal(typedNotes.includes('现有执行记录不足以完整核对以下表述，请以运行时核验为准：现有执行记录不足以核对完整结论（产物已签名）'), true);
+  assert.equal(typedNotes.includes('报告中的表述未能与执行记录对上，以运行时核验为准：退出码实际记录为 1'), true);
+  assert.equal(typedNotes.includes('Jev'), false);
 });
 
 test('regression: prose-vs-receipt conflict becomes advisory instead of a blocking FAIL', async () => {

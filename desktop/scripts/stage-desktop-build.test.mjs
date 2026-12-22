@@ -90,3 +90,32 @@ test('a missing built executable names the build command', async (t) => {
     /build-controlled\.mjs --fast/
   );
 });
+
+test('supports resourceOverrides, extraFiles, and safe NTFS junction cleanup for node_modules', async (t) => {
+  const { root, desktopRoot, workspace, tauriRoot, outputRoot } = await fixture(t);
+  const prunedDir = join(root, 'pruned-node-modules');
+  await mkdir(join(prunedDir, 'demo'), { recursive: true });
+  await writeFile(join(prunedDir, 'demo', 'index.js'), 'export const ok = true;\n');
+  const versionFile = join(root, 'app-version.txt');
+  await writeFile(versionFile, '0.1.99\n');
+
+  const config = JSON.parse(await readFile(join(tauriRoot, 'tauri.conf.json'), 'utf8'));
+  config.bundle.resources['../../runtime/node_modules'] = 'runtime/node_modules';
+  await writeFile(join(tauriRoot, 'tauri.conf.json'), JSON.stringify(config));
+
+  const staged = await stageDesktopBuild({
+    desktopRoot,
+    workspaceRoot: workspace,
+    outputRoot,
+    resourceOverrides: { 'runtime/node_modules': prunedDir },
+    junctionResources: ['runtime/node_modules'],
+    extraFiles: { 'app-version.txt': versionFile }
+  });
+
+  assert.equal(await readFile(join(staged.buildDirectory, 'runtime', 'node_modules', 'demo', 'index.js'), 'utf8'), 'export const ok = true;\n');
+  assert.equal((await readFile(join(staged.buildDirectory, 'app-version.txt'), 'utf8')).trim(), '0.1.99');
+
+  // Removing staged directory must never delete the junction target.
+  await rm(staged.buildDirectory, { recursive: true, force: true });
+  assert.equal(await readFile(join(prunedDir, 'demo', 'index.js'), 'utf8'), 'export const ok = true;\n');
+});

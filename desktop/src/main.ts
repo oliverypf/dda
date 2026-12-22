@@ -21,9 +21,11 @@ import ImagePlus from 'lucide/dist/esm/icons/image-plus.mjs';
 import LayoutDashboard from 'lucide/dist/esm/icons/layout-dashboard.mjs';
 import ListTree from 'lucide/dist/esm/icons/list-tree.mjs';
 import LoaderCircle from 'lucide/dist/esm/icons/loader-circle.mjs';
+import MessageSquare from 'lucide/dist/esm/icons/message-square.mjs';
 import PanelRight from 'lucide/dist/esm/icons/panel-right.mjs';
 import Plug from 'lucide/dist/esm/icons/plug.mjs';
 import Plus from 'lucide/dist/esm/icons/plus.mjs';
+import RotateCcw from 'lucide/dist/esm/icons/rotate-ccw.mjs';
 import Search from 'lucide/dist/esm/icons/search.mjs';
 import Send from 'lucide/dist/esm/icons/send.mjs';
 import Settings from 'lucide/dist/esm/icons/settings.mjs';
@@ -44,7 +46,21 @@ import {
 import { buildTestVerificationFailure, planFailureMessage } from './domain/plan-failure';
 import { decisionsForRun, hasRouteDecisionRecord, isBlockedRouteSelection, migrateLegacyPinnedModel, routeFailureNotice, routeFailureThread, createPinNoticeSession, storePinMigrationNotice, threadRuntimeRunId, type RouteFailureNotice } from './domain/routing-settings';
 import { TASK_COMPOSER_MODEL_STORAGE_KEY, composerChoiceBindsSession, readTaskComposerModels, resolveTaskComposerModel } from './domain/task-composer-model';
+import {
+  REASONING_EFFORT_OPTIONS,
+  TASK_COMPOSER_REASONING_STORAGE_KEY,
+  normalizeReasoningEffort,
+  normalizeReasoningModelId,
+  readTaskComposerReasoningEfforts,
+  reasoningEffortLabel,
+  reasoningEffortShortLabel,
+  resolveModelReasoningEffort,
+  resolveTaskComposerReasoningEffort,
+  taskComposerReasoningStorageKey,
+  type ReasoningEffort
+} from './domain/reasoning-effort';
 import { DEFAULT_CONTEXT_LIMIT_TOKENS, MAX_CONTEXT_LIMIT_TOKENS, MIN_CONTEXT_LIMIT_TOKENS, parseContextLimitTokens, resolveContextLimitTokens } from './domain/model-context-limits';
+import { formatVisionRestoreEventText, formatVisionSwitchEventText, supportsVisionModelId, visionModelHintText } from './domain/vision-model';
 import './styles.css';
 import { removeDeletedRunTimeline } from './domain/projection-status';
 import {
@@ -70,7 +86,7 @@ import { effectiveLeaseNetworkTargets, networkAccessSummary, parseNetworkTargets
 import { resolveRuntimeResultIdentity } from './domain/runtime-result-identity';
 import { resolveDefaultNewTaskProjectId, sidebarProjectIdForCwd, sidebarProjectIdForThread } from './domain/project-sidebar';
 import { deduplicateWorkspaceRoots, dropEphemeralProjectBookmarks, isEphemeralWorkspaceRoot, mainCheckoutForTaskWorktree, mergeProjectBookmarksByWorkspaceRoot, pruneAutoPollutedBookmarks, remapProjectArchiveIds, sameProjectWorkspace, sameWorkspaceRoot, workspaceRootForDisplay, workspaceThreadOptions } from './domain/workspace';
-import { isThreadAutoResumable, isUncertainSideEffectFailure, threadRecoveryBlock, threadRecoveryMode } from './domain/thread-recovery';
+import { extractRecoveryEvidenceFailureCode, isThreadAutoResumable, isUncertainSideEffectFailure, threadRecoveryBlock, threadRecoveryEvidenceBlocker, threadRecoveryMode } from './domain/thread-recovery';
 import {
   TOOL_ACTION_LABELS,
   WORKSPACE_REASON_LABELS,
@@ -78,11 +94,14 @@ import {
   diagnosticHintForToolEvent,
   exitCodeForToolEvent,
   exitCodeLabelForToolEvent,
+  extractDeliverableArtifacts,
   failureSummaryForToolEvent,
   formatPatchMatchCountReason,
   groupConversationTimelineEntries,
+  isNetworkToolName,
   isRedundantProcessFailureMessage,
   isSearchCommandNoMatchEvent,
+  networkTargetForToolEvent,
   normalizeToolDisplayKey,
   outputTailForToolEvent,
   pathForToolEvent,
@@ -93,7 +112,8 @@ import {
   toolStepTargetBadge,
   type TimelineRenderEntry
 } from './domain/tool-command';
-import { TaskSessionController, newestTaskFirst, sessionIsPristineDraft, sessionStatusText, sessionStillExecuting, sessionThreadActivity, threadRowMetaText, type ScopedRunState, type TaskSession } from './domain/task-session';
+import { TaskSessionController, formatRelativeThreadTime, newestTaskFirst, normalizeDisplayTaskTitle, sessionIsPristineDraft, sessionIsUnlaunchedDraft, sessionStatusText, sessionStillExecuting, sessionThreadActivity, threadRowMetaText, type ScopedRunState, type TaskSession } from './domain/task-session';
+import { collectSessionToolBreakdown, collectTurnWebSources, renderWebSourcesBarHtml, type ToolWebSource } from './ui/web-sources';
 import { createHostClock } from './domain/host-clock';
 import { reconcileUnseenTasks, taskAttentionLabel, taskAttentionState, type AttentionObservation, type AttentionSnapshot } from './domain/task-attention';
 import { appendValidatedImages, DEFAULT_IMAGE_ONLY_PROMPT, extractClipboardFiles, formatAttachmentSize, MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGES, MAX_COMPOSER_TOTAL_IMAGE_BYTES, nextImageAttachmentId, resolveImageMediaType, type ComposerImageAttachment } from './domain/image-attachments';
@@ -171,9 +191,30 @@ import { copyTimelineText, createTimelineCopyController } from './ui/timeline-co
 import { ComputerAccessController } from './domain/computer-access-controller';
 import { createComputerAccessControls } from './ui/computer-access-controls';
 import { ACCESS_PILL_ON, ACCESS_PILL_OFF, ACCESS_COMPOSER_NOTE_ON } from './domain/computer-access';
-import { approvalReasonLabels, approvalPreviewText, presentsCommandAuthorization, approvalReviewTitle, approvalRiskLabel, approvalHasDetectedRisk, approvalPreviewTitle, approvalReviewBlock } from './domain/approval-review';
+import { approvalReasonLabels, approvalPreviewText, presentsCommandAuthorization, approvalReviewTitle, approvalRiskLabel, approvalHasDetectedRisk, approvalPreviewTitle, approvalReviewBlock, formatApprovalNetworkUrl, isNetworkReview } from './domain/approval-review';
 import { clarificationCardHtml, clarificationFailureText, clarificationFromPayload, clarificationReply, clarificationRunEnded, type ClarificationView } from './domain/clarification';
 import { describeExecutionRecord } from './domain/execution-record-copy';
+import {
+  buildDiagnosisFixTaskPrompt,
+  buildTaskDiagnosisDisplayPrompt,
+  buildTaskDiagnosisPrompt,
+  extractDiagnosisReportShortcuts,
+  diagnosisThreadErrorBadge,
+  diagnosisThreadStateBadge,
+  filterDiagnosableThreads,
+  formatDiagnosisTargetTitle,
+  hasThreadErrors,
+  isAttentionThread,
+  mergeDiagnosticPreviewErrorSummary,
+  resolveDiagnosisModelOptions,
+  resolveDiagnosisTargetWorkspace,
+  summarizeDiagnosisErrorCodes,
+  summarizeDiagnosticPreview,
+  threadDiagnosticErrorCodes,
+  type TaskDiagnosisDepth,
+  type TaskDiagnosisFilter
+} from './domain/task-diagnosis';
+import type { TaskDiagnosticPreview, ThreadDiagnosticErrorSummary } from './domain/models';
 
 type IconNode = [tag: string, attrs: Record<string, string>][];
 
@@ -736,6 +777,7 @@ let routeFailure: (RouteFailureNotice & { threadId?: string }) | undefined;
 // the conflict bound to its thread so retry can replan against current files
 // instead of entering the same recovery check again.
 let recoveryWorkspaceConflictThreadId: string | undefined;
+let recoveryEvidenceConflictThreadId: string | undefined;
 let routingSettingsRunId: string | undefined;
 const pinNoticeSession = createPinNoticeSession(localStorage);
 // runtime runId -> owning thread id (recorded at run start, completed by the bridge result).
@@ -779,6 +821,7 @@ const captureScopedState = (): ScopedRunState => ({
   routeFailure,
   pendingUncertainRecovery,
   recoveryWorkspaceConflictThreadId,
+  recoveryEvidenceConflictThreadId,
   model
 });
 
@@ -797,6 +840,7 @@ const installScopedState = (state: ScopedRunState): void => {
   routeFailure = state.routeFailure;
   pendingUncertainRecovery = state.pendingUncertainRecovery;
   recoveryWorkspaceConflictThreadId = state.recoveryWorkspaceConflictThreadId;
+  recoveryEvidenceConflictThreadId = state.recoveryEvidenceConflictThreadId;
   model = state.model;
 };
 
@@ -1042,7 +1086,11 @@ const switchSession = (clientSessionId: string): boolean => {
 };
 
 /** Park the running selected session and open a clean draft for a new task. */
-const parkForNewDraft = (): void => {
+const parkForNewDraft = (workspaceOverride?: {
+  unboundProject: boolean;
+  workspaceGrant?: WorkspaceGrant;
+  workspaceEntries?: WorkspaceEntry[];
+}): void => {
   const selected = sessionController.selected();
   const previousComposer = app?.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
   const draftText = previousComposer?.value ?? '';
@@ -1056,7 +1104,7 @@ const parkForNewDraft = (): void => {
   // Derive the draft's model from the shared projection — workspace grant,
   // runtime connection and threads stay; only the per-run state resets.
   const base = model;
-  const clean: HarnessReadModel = {
+  const cleanBase: HarnessReadModel = {
     ...base,
     activeRun: undefined,
     activeThreadId: undefined,
@@ -1070,9 +1118,24 @@ const parkForNewDraft = (): void => {
     processVerification: undefined,
     composer: { ...base.composer, enabled: true }
   };
+  let clean = cleanBase;
+  if (workspaceOverride) {
+    if (workspaceOverride.unboundProject) {
+      clean = clearWorkspace(cleanBase);
+    } else if (workspaceOverride.workspaceGrant) {
+      clean = setWorkspace(
+        cleanBase,
+        workspaceOverride.workspaceGrant.rootLabel,
+        '',
+        workspaceOverride.workspaceEntries ?? [],
+        workspaceOverride.workspaceGrant.rootPath
+      );
+    }
+  }
   const cleared = setCellsSession(clean, undefined);
-  const keepUnbound = selected?.unboundProject === true;
-  const draft = sessionController.ensureDraftSession(keepUnbound ? '' : (model.workspace.rootPath ?? ''), {
+  const keepUnbound = workspaceOverride ? workspaceOverride.unboundProject : selected?.unboundProject === true;
+  const draftWorkspacePath = keepUnbound ? '' : (cleared.workspace.rootPath ?? '');
+  const draft = sessionController.ensureDraftSession(draftWorkspacePath, {
     model: cleared,
     unboundProject: keepUnbound,
   });
@@ -1169,6 +1232,8 @@ let settingsSection: SettingsSection = 'model';
 let desktopCellsSettings = defaultDesktopCellsSettings();
 let settingsSearch = '';
 let settingsDraft: Record<string, string> | undefined;
+let imageSecretSavedByEnv: Record<string, boolean> = {};
+let imageSecretClearRequested = false;
 let storageCapacityAssessment: { level?: string; totalBytes?: number; maxBytes?: number; ratio?: number; fileCount?: number } | undefined;
 let storageCapacityLoading = false;
 let storageCompacting = false;
@@ -1186,11 +1251,17 @@ let connectorTestResults: Record<string, RuntimeConnectorTestResult> = {};
 let connectorEditor: ConnectorEditorDraft | undefined;
 let catalogSession: CatalogSession = emptyCatalogSession();
 let composerModelOpen = false;
+let composerReasoningOpen = false;
 const loadTaskComposerModels = (): Record<string, string> => {
   try { return readTaskComposerModels(localStorage.getItem(TASK_COMPOSER_MODEL_STORAGE_KEY)); }
   catch { return {}; }
 };
 let taskComposerModels = loadTaskComposerModels();
+const loadTaskComposerReasoningEfforts = (): Record<string, ReasoningEffort> => {
+  try { return readTaskComposerReasoningEfforts(localStorage.getItem(TASK_COMPOSER_REASONING_STORAGE_KEY)); }
+  catch { return {}; }
+};
+let taskComposerReasoningEfforts = loadTaskComposerReasoningEfforts();
 let catalogLoaded = false;
 let catalogLoading = false;
 let catalogAttempted = false;
@@ -1387,10 +1458,10 @@ if (initialProjectCatalogState.changed) {
 /** False until startup thread summary settles; avoids catalog-only then discovered flicker. */
 let projectThreadsSummaryReady = !desktopBridge.isNative();
 let projectPickerVisible = false;
-let projectPickerMode: 'new-task' | 'select-thread' = 'new-task';
+let projectPickerMode: 'new-task' | 'draft-project' | 'select-thread' = 'new-task';
 let projectPickerThreadId = '';
 let projectPickerBusy = false;
-let projectNameDialog: { path: string; suggestedName: string; draftName: string; followUp?: { mode: 'new-task' | 'select-thread'; threadId: string } } | undefined;
+let projectNameDialog: { path: string; suggestedName: string; draftName: string; followUp?: { mode: 'new-task' | 'draft-project' | 'select-thread'; threadId: string } } | undefined;
 let projectNameError = '';
 let projectEditDialog: { projectId: string; draftName: string; paths: string[]; busy: boolean; error?: string } | undefined;
 let projectsSectionCollapsed = localStorage.getItem('hmcodex.projectsSectionCollapsed') === 'true';
@@ -1540,22 +1611,24 @@ const currentProjectName = (): string => {
 const renderProjectPicker = (): string => {
   if (!projectPickerVisible) return '';
   const groups = projectGroups();
+  const isNewTaskFlow = projectPickerMode === 'new-task' || projectPickerMode === 'draft-project';
   const defaultId = defaultNewTaskProjectId();
   const preferred = defaultId !== PROJECTLESS_ID
     ? projectCatalog.find((project) => project.id === defaultId && !isProjectArchived(project.id))
     : undefined;
   const lastWasProjectless = lastNewTaskProjectId === PROJECTLESS_ID;
+  const selectableGroups = groups.filter((group) => group.id !== PROJECTLESS_ID && group.id !== preferred?.id && Boolean(group.path));
   return `<div class="project-picker-backdrop" role="presentation">
     <section class="project-picker-card" role="dialog" aria-modal="true" aria-labelledby="project-picker-title">
       <header class="project-picker-header">
-        <div><span class="eyebrow">${projectPickerMode === 'new-task' ? '新建会话' : '打开历史会话'}</span><h2 id="project-picker-title">选择项目</h2><p>${projectPickerMode === 'new-task' ? '会话会归入所选项目。下次新建任务会默认沿用本次选择。' : '先切换到会话所属目录，再打开历史记录。'}</p></div>
+        <div><span class="eyebrow">${isNewTaskFlow ? '新建会话' : '打开历史会话'}</span><h2 id="project-picker-title">选择项目</h2><p>${isNewTaskFlow ? '会话会归入所选项目。下次新建任务会默认沿用本次选择。' : '先切换到会话所属目录，再打开历史记录。'}</p></div>
         <button class="icon-button" type="button" data-action="close-project-picker" aria-label="关闭"><i data-lucide="x-circle"></i></button>
       </header>
       <div class="project-picker-body">
         ${preferred ? `<button class="project-picker-option project-picker-last-used" type="button" data-action="select-new-task-project" data-project-id="${escapeHtml(preferred.id)}"><i data-lucide="history"></i><span><strong>继续使用 ${escapeHtml(preferred.name)}</strong><small>${escapeHtml(preferred.path)}</small></span><em>上次使用</em></button>` : ''}
         <div class="project-picker-label">已保存项目</div>
         <div class="project-picker-list">
-          ${groups.filter((group) => !group.discovered && group.id !== PROJECTLESS_ID && group.id !== preferred?.id).map((group) => `<button class="project-picker-option" type="button" data-action="select-new-task-project" data-project-id="${escapeHtml(group.id)}"><i data-lucide="folder"></i><span><strong>${escapeHtml(group.name)}</strong><small>${escapeHtml(group.path ?? '')}</small></span><span class="project-picker-count">${group.threads.length} 个会话</span></button>`).join('') || (!preferred ? '<div class="project-empty">还没有保存的项目</div>' : '')}
+          ${selectableGroups.map((group) => `<button class="project-picker-option" type="button" data-action="select-new-task-project" data-project-id="${escapeHtml(group.id)}"><i data-lucide="folder"></i><span><strong>${escapeHtml(group.name)}</strong><small>${escapeHtml(group.path ?? '')}</small></span><span class="project-picker-count">${group.threads.length} 个会话</span></button>`).join('') || (!preferred ? '<div class="project-empty">还没有保存的项目</div>' : '')}
           <button class="project-picker-option project-picker-add" type="button" data-action="add-project"><i data-lucide="plus"></i><span><strong>添加项目</strong><small>选择一个目录并保存到项目列表</small></span></button>
           <button class="project-picker-option project-picker-none${lastWasProjectless ? ' project-picker-last-used' : ''}" type="button" data-action="select-new-task-project" data-project-id="${PROJECTLESS_ID}"><i data-lucide="circle-alert"></i><span><strong>不选择项目</strong><small>创建未绑定项目的会话</small></span>${lastWasProjectless ? '<em>上次使用</em>' : ''}</button>
         </div>
@@ -1611,6 +1684,690 @@ const renderProjectEditDialog = (): string => {
       ${flow.error ? `<p class="project-name-error" role="alert">${escapeHtml(flow.error)}</p>` : ''}
       <footer class="project-name-actions"><button class="secondary-button" type="button" data-action="cancel-project-edit">取消</button><button class="primary-action project-name-save" type="button" data-action="save-project-edit" ${flow.busy ? 'disabled' : ''}>保存</button></footer>
       ${flow.busy ? '<div class="project-picker-busy" role="status">正在选择文件夹…</div>' : ''}
+    </section>
+  </div>`;
+};
+
+let taskDiagnosisVisible = false;
+let taskDiagnosisFilter: TaskDiagnosisFilter = 'all';
+let taskDiagnosisErrorCode = '';
+let taskDiagnosisQuery = '';
+let taskDiagnosisSelectedThreadId = '';
+let taskDiagnosisSelectedRunId = '';
+let taskDiagnosisDepth: TaskDiagnosisDepth = 'standard';
+let taskDiagnosisModelId = '';
+let taskDiagnosisConfiguredModels: string[] = [];
+let taskDiagnosisConfiguredModelsLoaded = false;
+let taskDiagnosisConfiguredModelsLoading = false;
+let taskDiagnosisSymptom = '';
+let taskDiagnosisImages: ComposerImageAttachment[] = [];
+let taskDiagnosisPreviewLoading = false;
+let taskDiagnosisPreviewError = '';
+let taskDiagnosisPreview: TaskDiagnosticPreview | undefined;
+let taskDiagnosisNotice = '';
+let taskDiagnosisPreviewSerial = 0;
+let taskDiagnosisErrorMap: Record<string, ThreadDiagnosticErrorSummary> = {};
+let taskDiagnosisErrorIndexLoading = false;
+let taskDiagnosisErrorIndexSerial = 0;
+let taskDiagnosisLaunching = false;
+
+const filteredDiagnosisThreads = (): HarnessReadModel['threads'] => filterDiagnosableThreads(model.threads, {
+  filter: taskDiagnosisFilter,
+  errorCode: taskDiagnosisFilter === 'error_code' ? taskDiagnosisErrorCode : '',
+  query: taskDiagnosisQuery,
+  currentProjectCwd: model.workspace.rootPath,
+  sameCwd: sameProjectWorkspace,
+  errorSummaries: taskDiagnosisErrorMap
+});
+
+const renderTaskDiagnosisFilterTabsHtml = (): string => {
+  const errorCount = model.threads.filter((thread) => hasThreadErrors(thread, taskDiagnosisErrorMap[thread.id])).length;
+  const attentionCount = model.threads.filter((thread) => isAttentionThread(thread, taskDiagnosisErrorMap[thread.id])).length;
+  const errorCodeCounts = summarizeDiagnosisErrorCodes(model.threads, taskDiagnosisErrorMap);
+  const scanningSuffix = taskDiagnosisErrorIndexLoading ? '…' : '';
+  return [
+    `<button type="button" class="diagnosis-filter-tab ${taskDiagnosisFilter === 'all' ? 'active' : ''}" data-action="diagnosis-filter" data-filter="all">全部 (${model.threads.length})</button>`,
+    `<button type="button" class="diagnosis-filter-tab ${taskDiagnosisFilter === 'errors' ? 'active' : ''}" data-action="diagnosis-filter" data-filter="errors" title="筛选所有失败或执行过程中出现错误（硬失败、子Agent失败、验证失败、历史失败运行等）的任务">含错误 (${errorCount}${scanningSuffix})</button>`,
+    `<button type="button" class="diagnosis-filter-tab ${taskDiagnosisFilter === 'attention' ? 'active' : ''}" data-action="diagnosis-filter" data-filter="attention">失败与异常 (${attentionCount}${scanningSuffix})</button>`,
+    `<button type="button" class="diagnosis-filter-tab ${taskDiagnosisFilter === 'error_code' ? 'active' : ''}" data-action="diagnosis-filter" data-filter="error_code" title="列出各错误码出现的任务数，点击错误码筛选对应任务">按错误码 (${errorCodeCounts.length}${scanningSuffix})</button>`,
+    `<button type="button" class="diagnosis-filter-tab ${taskDiagnosisFilter === 'current_project' ? 'active' : ''}" data-action="diagnosis-filter" data-filter="current_project">当前项目</button>`
+  ].join('');
+};
+
+const syncTaskDiagnosisFilterTabs = (): void => {
+  const host = app?.querySelector<HTMLElement>('[data-region="diagnosis-filter-tabs"]');
+  if (!host) return;
+  syncRegionContent(host, renderTaskDiagnosisFilterTabsHtml(), historyIcons);
+};
+
+const renderTaskDiagnosisErrorCodesHtml = (): string => {
+  if (taskDiagnosisFilter !== 'error_code') return '';
+  const errorCodeCounts = summarizeDiagnosisErrorCodes(model.threads, taskDiagnosisErrorMap);
+  if (errorCodeCounts.length === 0) {
+    if (taskDiagnosisErrorIndexLoading) {
+      return '<div class="diagnosis-error-code-empty">正在扫描历史任务中的错误码…</div>';
+    }
+    return '<div class="diagnosis-error-code-empty">暂未检测到带错误码的历史任务。</div>';
+  }
+  const activeEntry = taskDiagnosisErrorCode
+    ? errorCodeCounts.find((entry) => entry.code === taskDiagnosisErrorCode)
+    : undefined;
+  const statusText = activeEntry
+    ? `已按 ${activeEntry.code} 筛选（${activeEntry.taskCount} 个任务）`
+    : `点击错误码筛选任务（共 ${errorCodeCounts.length} 种）`;
+  return `
+    <div class="diagnosis-error-code-head">
+      <span class="diagnosis-error-code-status" title="${escapeHtml(statusText)}">${escapeHtml(statusText)}</span>
+      ${taskDiagnosisErrorCode ? '<button type="button" class="diagnosis-error-code-clear" data-action="diagnosis-clear-error-code">全部错误码</button>' : ''}
+    </div>
+    <div class="diagnosis-error-code-list" role="group" aria-label="错误码筛选列表">
+      ${errorCodeCounts.map((entry) => {
+        const active = entry.code === taskDiagnosisErrorCode;
+        return `<button type="button" class="diagnosis-error-code-chip ${active ? 'active' : ''}" data-action="diagnosis-error-code" data-error-code="${escapeHtml(entry.code)}" aria-pressed="${active}" title="${escapeHtml(`${entry.code} · 出现在 ${entry.taskCount} 个任务中，点击筛选`)}">
+          <span class="diagnosis-error-code-name">${escapeHtml(entry.code)}</span>
+          <span class="diagnosis-error-code-count">${entry.taskCount}</span>
+        </button>`;
+      }).join('')}
+    </div>`;
+};
+
+const syncTaskDiagnosisErrorCodes = (): void => {
+  const host = app?.querySelector<HTMLElement>('[data-region="diagnosis-error-codes"]');
+  if (!host) return;
+  const visible = taskDiagnosisFilter === 'error_code';
+  host.hidden = !visible;
+  syncRegionContent(host, visible ? renderTaskDiagnosisErrorCodesHtml() : '', historyIcons);
+};
+
+const renderTaskDiagnosisListHtml = (): string => {
+  const candidates = filteredDiagnosisThreads();
+  if (candidates.length === 0) {
+    if (taskDiagnosisErrorIndexLoading && (taskDiagnosisFilter === 'errors' || taskDiagnosisFilter === 'attention' || taskDiagnosisFilter === 'error_code')) {
+      return '<div class="diagnosis-empty">正在扫描历史任务中的错误记录…</div>';
+    }
+    return '<div class="diagnosis-empty">没有匹配的历史任务。可切换筛选条件或清除搜索关键词。</div>';
+  }
+  return candidates.map((thread) => {
+    const selected = thread.id === taskDiagnosisSelectedThreadId;
+    const badge = diagnosisThreadStateBadge(thread);
+    const errorBadge = diagnosisThreadErrorBadge(taskDiagnosisErrorMap[thread.id]);
+    const title = formatDiagnosisTargetTitle(thread);
+    const projectLabel = threadListProjectName(thread);
+    return `<button class="diagnosis-task-row ${selected ? 'selected' : ''}" type="button" data-action="diagnosis-select-thread" data-thread-id="${escapeHtml(thread.id)}" aria-pressed="${selected}">
+      <div class="diagnosis-task-main">
+        <strong title="${escapeHtml(title)}">${escapeHtml(title)}</strong>
+        <small>${escapeHtml(projectLabel)} · ${thread.turnCount} 轮 · ${escapeHtml(formatTime(thread.updatedAtMs))}</small>
+      </div>
+      <div class="diagnosis-task-badges">
+        ${errorBadge ? `<span class="governance-state governance-state-failed diagnosis-error-count" title="${escapeHtml(errorBadge.title)}">${escapeHtml(errorBadge.label)}</span>` : ''}
+        <span class="governance-state governance-state-${badge.tone === 'failed' ? 'failed' : badge.tone === 'pending' ? 'pending' : badge.tone === 'active' ? 'active' : 'muted'}">${escapeHtml(badge.label)}</span>
+      </div>
+    </button>`;
+  }).join('');
+};
+
+const syncTaskDiagnosisList = (): void => {
+  const host = app?.querySelector<HTMLElement>('[data-region="diagnosis-task-list"]');
+  if (!host) return;
+  syncRegionContent(host, renderTaskDiagnosisListHtml(), historyIcons);
+};
+
+const renderTaskDiagnosisPreviewHtml = (): string => {
+  const selectedThread = model.threads.find((item) => item.id === taskDiagnosisSelectedThreadId);
+  if (!selectedThread && !taskDiagnosisSelectedRunId) {
+    return '<div class="diagnosis-preview-empty">请先在左侧选择要定位根因的任务。</div>';
+  }
+  const title = selectedThread
+    ? formatDiagnosisTargetTitle(selectedThread)
+    : (taskDiagnosisSelectedRunId ? `Run ${taskDiagnosisSelectedRunId}` : '未命名任务');
+  const summary = summarizeDiagnosticPreview(taskDiagnosisPreview);
+  const signals = (taskDiagnosisPreview?.preliminarySignals ?? []).slice(0, 4);
+  const rsiItems = summary.rsiSuggestions.slice(0, 3);
+  return `
+    <div class="diagnosis-preview-card">
+      <div class="diagnosis-preview-head">
+        <div>
+          <span class="eyebrow">已选目标任务</span>
+          <h3 title="${escapeHtml(title)}">${escapeHtml(title)}</h3>
+          <small>${escapeHtml(selectedThread ? `${threadListProjectName(selectedThread)} · ${selectedThread.id}` : taskDiagnosisSelectedRunId)}</small>
+        </div>
+        ${summary.hasOfflineReport ? '<button class="secondary-button diagnosis-copy-offline" type="button" data-action="diagnosis-copy-offline" title="无需调用模型，直接复制脱敏后的原始故障与 RSI 初筛摘要"><i data-lucide="copy"></i><span>复制脱敏原始摘要</span></button>' : ''}
+      </div>
+      ${taskDiagnosisPreviewLoading
+        ? '<div class="diagnosis-preview-status"><i data-lucide="loader-circle" class="spin"></i><span>正在扫描本机脱敏轨迹与宿主日志…</span></div>'
+        : taskDiagnosisPreviewError
+          ? `<div class="diagnosis-preview-error" role="alert">${escapeHtml(taskDiagnosisPreviewError)}</div>`
+          : taskDiagnosisPreview
+            ? `<div class="diagnosis-preview-metrics">
+                <strong>${escapeHtml(summary.headline)}</strong>
+                <p>${escapeHtml(summary.statsLine)}</p>
+                ${signals.length ? `<ul class="diagnosis-signal-list">${signals.map((sig) => `<li><span class="diagnosis-signal-tag diagnosis-signal-${escapeHtml(sig.severity.toLowerCase())}">${escapeHtml(sig.code)}</span><span>${escapeHtml(sig.summary)}</span></li>`).join('')}</ul>` : ''}
+                ${rsiItems.length ? `<div class="diagnosis-rsi-box" data-region="diagnosis-rsi-suggestions">
+                  <div class="diagnosis-rsi-head">
+                    <span class="diagnosis-rsi-title">RSI 改进建议（初筛）</span>
+                    <span class="diagnosis-rsi-meta">系统性防复发 · 仅供审阅</span>
+                  </div>
+                  ${summary.rsiShortNote ? `<div class="diagnosis-rsi-handtype" data-region="diagnosis-rsi-short"><strong>手打 RSI 改进（≤50字）</strong><span>${escapeHtml(summary.rsiShortNote)}</span></div>` : ''}
+                  <ul class="diagnosis-rsi-list">${rsiItems.map((item) => `<li>
+                    <span class="diagnosis-rsi-tag diagnosis-rsi-${escapeHtml(item.priority.toLowerCase())}">${escapeHtml(item.dimensionLabel || item.dimension)}</span>
+                    <div class="diagnosis-rsi-copy">
+                      <strong>${escapeHtml(item.title)}</strong>
+                      <span>${escapeHtml(item.suggestion)}</span>
+                      ${item.verificationProbe ? `<small>最小验证：${escapeHtml(item.verificationProbe)}</small>` : ''}
+                    </div>
+                  </li>`).join('')}</ul>
+                </div>` : ''}
+              </div>`
+            : `<div class="diagnosis-preview-status"><span>${desktopBridge.isNative() ? '点击左侧任务加载本机初筛证据' : 'Web 预览模式将使用模拟诊断流程'}</span></div>`}
+    </div>`;
+};
+
+const syncTaskDiagnosisPreview = (): void => {
+  const host = app?.querySelector<HTMLElement>('[data-region="diagnosis-preview"]');
+  if (!host) return;
+  syncRegionContent(host, renderTaskDiagnosisPreviewHtml(), historyIcons);
+};
+
+const loadTaskDiagnosisPreview = async (threadId: string, runId = ''): Promise<void> => {
+  const serial = ++taskDiagnosisPreviewSerial;
+  taskDiagnosisPreview = undefined;
+  taskDiagnosisPreviewError = '';
+  taskDiagnosisNotice = '';
+  if (!desktopBridge.isNative() || (!threadId && !runId)) {
+    taskDiagnosisPreviewLoading = false;
+    syncTaskDiagnosisPreview();
+    return;
+  }
+  taskDiagnosisPreviewLoading = true;
+  syncTaskDiagnosisPreview();
+  try {
+    const result = await desktopBridge.diagnoseTaskPreview({
+      ...(threadId ? { threadId } : {}),
+      ...(runId ? { runId } : {})
+    });
+    if (serial !== taskDiagnosisPreviewSerial || !taskDiagnosisVisible) return;
+    taskDiagnosisPreview = result;
+    taskDiagnosisPreviewLoading = false;
+    const targetTid = result?.threadId || threadId;
+    if (!taskDiagnosisSelectedThreadId && result?.threadId) {
+      taskDiagnosisSelectedThreadId = result.threadId;
+      syncTaskDiagnosisList();
+    }
+    if (targetTid && result) {
+      const merged = mergeDiagnosticPreviewErrorSummary(taskDiagnosisErrorMap[targetTid], result);
+      if (merged) {
+        taskDiagnosisErrorMap = { ...taskDiagnosisErrorMap, [targetTid]: merged };
+        syncTaskDiagnosisFilterTabs();
+        syncTaskDiagnosisErrorCodes();
+        syncTaskDiagnosisList();
+      }
+    }
+    syncTaskDiagnosisPreview();
+  } catch (error) {
+    if (serial !== taskDiagnosisPreviewSerial || !taskDiagnosisVisible) return;
+    taskDiagnosisPreviewLoading = false;
+    taskDiagnosisPreviewError = `本机初筛读取失败：${compactError(error)}`;
+    syncTaskDiagnosisPreview();
+  }
+};
+
+const loadTaskDiagnosisErrorIndex = async (): Promise<void> => {
+  const serial = ++taskDiagnosisErrorIndexSerial;
+  if (!desktopBridge.isNative()) {
+    taskDiagnosisErrorIndexLoading = false;
+    return;
+  }
+  taskDiagnosisErrorIndexLoading = true;
+  syncTaskDiagnosisFilterTabs();
+  syncTaskDiagnosisErrorCodes();
+  try {
+    const result = await desktopBridge.diagnoseTaskErrorIndex();
+    if (serial !== taskDiagnosisErrorIndexSerial || !taskDiagnosisVisible) return;
+    const scanned = result?.threads ?? {};
+    const nextMap: Record<string, ThreadDiagnosticErrorSummary> = { ...scanned };
+    for (const [tid, existing] of Object.entries(taskDiagnosisErrorMap)) {
+      const base = nextMap[tid];
+      if (!base) {
+        nextMap[tid] = existing;
+      } else {
+        const mergedCodes = [...new Set([
+          ...threadDiagnosticErrorCodes({}, base),
+          ...threadDiagnosticErrorCodes({}, existing)
+        ])];
+        nextMap[tid] = {
+          ...base,
+          errorCount: Math.max(base.errorCount, existing.errorCount),
+          hardFailureCount: Math.max(base.hardFailureCount, existing.hardFailureCount),
+          failedRunCount: Math.max(base.failedRunCount, existing.failedRunCount),
+          latestErrorCode: existing.errorCount > base.errorCount
+            ? (existing.latestErrorCode || base.latestErrorCode)
+            : (base.latestErrorCode || existing.latestErrorCode),
+          ...(mergedCodes.length > 0 ? { errorCodes: mergedCodes } : {})
+        };
+      }
+    }
+    taskDiagnosisErrorMap = nextMap;
+    taskDiagnosisErrorIndexLoading = false;
+    const candidates = filteredDiagnosisThreads();
+    let selectionChanged = false;
+    if (candidates.length > 0 && !candidates.some((item) => item.id === taskDiagnosisSelectedThreadId)) {
+      taskDiagnosisSelectedThreadId = candidates[0].id;
+      taskDiagnosisSelectedRunId = '';
+      selectionChanged = true;
+    }
+    syncTaskDiagnosisFilterTabs();
+    syncTaskDiagnosisErrorCodes();
+    syncTaskDiagnosisList();
+    if (selectionChanged && taskDiagnosisSelectedThreadId) {
+      void loadTaskDiagnosisPreview(taskDiagnosisSelectedThreadId);
+      const startBtn = app?.querySelector<HTMLButtonElement>('[data-action="start-task-diagnosis"]');
+      if (startBtn) startBtn.disabled = false;
+    }
+  } catch {
+    if (serial !== taskDiagnosisErrorIndexSerial || !taskDiagnosisVisible) return;
+    taskDiagnosisErrorIndexLoading = false;
+    syncTaskDiagnosisFilterTabs();
+    syncTaskDiagnosisErrorCodes();
+    syncTaskDiagnosisList();
+  }
+};
+
+const defaultDiagnosisModelId = (): string => (
+  currentComposerModelId() || settingsConfig?.model || model.runtime.model?.model || ''
+).trim();
+
+const effectiveDiagnosisModelId = (): string => {
+  const chosen = taskDiagnosisModelId.trim();
+  if (chosen) return chosen;
+  const fallback = defaultDiagnosisModelId();
+  if (fallback) return fallback;
+  const options = resolveDiagnosisModelOptions({
+    catalogModels: catalogSession.models,
+    configuredModels: taskDiagnosisConfiguredModels
+  });
+  return options[0]?.id ?? '';
+};
+
+const renderTaskDiagnosisModelFieldHtml = (): string => {
+  const defaultId = defaultDiagnosisModelId();
+  const selectedId = effectiveDiagnosisModelId();
+  const options = resolveDiagnosisModelOptions({
+    catalogModels: catalogSession.models,
+    configuredModels: taskDiagnosisConfiguredModels,
+    defaultModelId: defaultId,
+    selectedModelId: selectedId
+  });
+  const provider = settingsConfig?.provider || model.runtime.model?.provider || '';
+  const statusText = catalogLoading || taskDiagnosisConfiguredModelsLoading
+    ? '正在读取模型目录…'
+    : provider
+      ? `当前供应商：${provider}`
+      : '';
+  const disabled = !desktopBridge.isNative() || options.length === 0;
+  const optionHtml = options.length > 0
+    ? options.map((entry) => {
+        const suffix = defaultId && entry.id === defaultId ? '（当前默认）' : '';
+        return `<option value="${escapeHtml(entry.id)}" ${entry.id === selectedId ? 'selected' : ''}>${escapeHtml(`${entry.label}${suffix}`)}</option>`;
+      }).join('')
+    : `<option value="">${catalogLoading ? '正在读取模型…' : '使用当前默认模型'}</option>`;
+  return `<div class="diagnosis-model-section">
+    <div class="diagnosis-model-head">
+      <label class="diagnosis-depth-label" for="diagnosis-model-select">定位模型</label>
+      ${statusText ? `<span class="diagnosis-model-meta">${escapeHtml(statusText)}</span>` : ''}
+    </div>
+    <select id="diagnosis-model-select" class="diagnosis-model-select" data-role="diagnosis-model" aria-label="定位模型" ${disabled ? 'disabled' : ''}>${optionHtml}</select>
+    <small class="diagnosis-model-hint">主会话与只读定位子Agent均使用所选模型；可在「设置 → 模型与路由」获取更多可用模型。</small>
+  </div>`;
+};
+
+const syncTaskDiagnosisModelField = (): void => {
+  const host = app?.querySelector<HTMLElement>('[data-region="diagnosis-model"]');
+  if (!host) return;
+  syncRegionContent(host, renderTaskDiagnosisModelFieldHtml(), historyIcons);
+};
+
+const loadTaskDiagnosisConfiguredModels = async (): Promise<void> => {
+  if (!desktopBridge.isNative() || taskDiagnosisConfiguredModelsLoading) return;
+  taskDiagnosisConfiguredModelsLoading = true;
+  if (taskDiagnosisVisible) syncTaskDiagnosisModelField();
+  try {
+    const ids = await desktopBridge.configuredModelIds();
+    if (Array.isArray(ids)) {
+      taskDiagnosisConfiguredModels = ids.map((id) => id.trim()).filter(Boolean);
+    }
+    taskDiagnosisConfiguredModelsLoaded = true;
+  } catch {
+    // Keep catalog/default models if configured model lookup fails.
+  } finally {
+    taskDiagnosisConfiguredModelsLoading = false;
+    if (taskDiagnosisVisible) syncTaskDiagnosisModelField();
+  }
+};
+
+const openTaskDiagnosisModal = async (options: { threadId?: string; runId?: string } = {}): Promise<void> => {
+  taskDiagnosisVisible = true;
+  taskDiagnosisErrorCode = '';
+  taskDiagnosisQuery = '';
+  taskDiagnosisSymptom = '';
+  taskDiagnosisImages = [];
+  taskDiagnosisNotice = '';
+  taskDiagnosisPreviewError = '';
+  taskDiagnosisErrorMap = {};
+  taskDiagnosisErrorIndexLoading = desktopBridge.isNative();
+  taskDiagnosisModelId = defaultDiagnosisModelId();
+  taskDiagnosisLaunching = false;
+  taskDiagnosisSelectedRunId = options.runId?.trim() || '';
+  const preferredThreadId = options.threadId?.trim()
+    || (taskDiagnosisSelectedRunId ? runThreadIds.get(taskDiagnosisSelectedRunId) : '')
+    || (taskDiagnosisSelectedRunId ? '' : (model.activeThreadId || ''));
+  if (desktopBridge.isNative() && model.threads.length === 0) {
+    try {
+      const threads = await desktopBridge.listThreads();
+      if (threads.length > 0) model = setThreads(model, threads);
+    } catch {
+      // Keep current thread list if refresh fails.
+    }
+  }
+  const hasAttention = model.threads.some((thread) => isAttentionThread(thread, taskDiagnosisErrorMap[thread.id]));
+  taskDiagnosisFilter = preferredThreadId ? 'all' : (hasAttention ? 'attention' : 'all');
+  const candidates = filteredDiagnosisThreads();
+  const initialThreadId = preferredThreadId && model.threads.some((item) => item.id === preferredThreadId)
+    ? preferredThreadId
+    : (taskDiagnosisSelectedRunId ? '' : (candidates[0]?.id ?? model.threads[0]?.id ?? ''));
+  taskDiagnosisSelectedThreadId = initialThreadId;
+  render();
+  if (desktopBridge.isNative()) {
+    void loadTaskDiagnosisErrorIndex();
+    if (!catalogLoaded && !catalogLoading) void loadProviderCatalog();
+    if (!taskDiagnosisConfiguredModelsLoaded && !taskDiagnosisConfiguredModelsLoading) {
+      void loadTaskDiagnosisConfiguredModels();
+    }
+  }
+  if (initialThreadId || taskDiagnosisSelectedRunId) {
+    void loadTaskDiagnosisPreview(initialThreadId, taskDiagnosisSelectedRunId);
+  }
+};
+
+const closeTaskDiagnosisModal = (): void => {
+  taskDiagnosisVisible = false;
+  taskDiagnosisLaunching = false;
+  taskDiagnosisPreviewLoading = false;
+  taskDiagnosisErrorIndexLoading = false;
+  taskDiagnosisErrorIndexSerial++;
+  taskDiagnosisNotice = '';
+  taskDiagnosisPreviewError = '';
+  taskDiagnosisImages = [];
+  render();
+};
+
+const addDiagnosisImageFiles = async (files: readonly File[]): Promise<void> => {
+  if (!files.length) return;
+  const result = await appendValidatedImages(taskDiagnosisImages, files);
+  taskDiagnosisImages = result.attachments;
+  taskDiagnosisNotice = result.error ?? (result.added.length ? `已添加 ${result.added.length} 张报错截图` : '');
+  render();
+};
+
+const copyOfflineDiagnosisSummary = async (): Promise<void> => {
+  const markdown = taskDiagnosisPreview?.offlineHandoffMarkdown?.trim();
+  if (!markdown) return;
+  try {
+    await copyTimelineText(markdown);
+    taskDiagnosisNotice = '已复制脱敏原始诊断摘要，可直接发给外部开发者定位。';
+  } catch (error) {
+    taskDiagnosisNotice = `复制失败：${compactError(error)}`;
+  }
+  render();
+};
+
+const startTaskDiagnosisRun = async (): Promise<void> => {
+  if (taskDiagnosisLaunching) return;
+  if ((workspaceChanging && !sessionWorkspaceSyncInFlight) || taskStartLock) {
+    taskDiagnosisNotice = '正在切换工作区或启动任务，请稍候再试。';
+    render();
+    return;
+  }
+  let selectedThread = model.threads.find((item) => item.id === taskDiagnosisSelectedThreadId);
+  let previewThread = taskDiagnosisPreview?.thread;
+  if (!selectedThread && !previewThread && taskDiagnosisSelectedRunId && desktopBridge.isNative()) {
+    taskDiagnosisLaunching = true;
+    render();
+    try {
+      const loadedPreview = await desktopBridge.diagnoseTaskPreview({ runId: taskDiagnosisSelectedRunId });
+      if (loadedPreview?.thread) {
+        previewThread = loadedPreview.thread;
+        if (!taskDiagnosisSelectedThreadId && loadedPreview.thread.id) {
+          taskDiagnosisSelectedThreadId = loadedPreview.thread.id;
+          selectedThread = model.threads.find((item) => item.id === loadedPreview.thread!.id);
+        }
+      }
+    } catch {
+      // Fall back to runId-only launch if preview lookup fails.
+    } finally {
+      taskDiagnosisLaunching = false;
+    }
+    if (!taskDiagnosisVisible) return;
+  }
+  const matchedPreviewThread = previewThread && (!selectedThread || previewThread.id === selectedThread.id)
+    ? previewThread
+    : undefined;
+  const resolvedThread = selectedThread ?? matchedPreviewThread;
+  if (!resolvedThread && !taskDiagnosisSelectedRunId) {
+    taskDiagnosisNotice = '请先选择一个要定位的任务。';
+    render();
+    return;
+  }
+  const rawTargetCwd = (selectedThread?.cwd ?? '').trim() || (matchedPreviewThread?.cwd ?? '').trim();
+  const targetThread = resolvedThread
+    ? { ...resolvedThread, cwd: rawTargetCwd || resolvedThread.cwd }
+    : {
+        id: taskDiagnosisSelectedThreadId || taskDiagnosisSelectedRunId,
+        title: `Run ${taskDiagnosisSelectedRunId}`,
+        state: 'FAILED' as const,
+        cwd: ''
+      };
+  const savedProject = rawTargetCwd
+    ? (catalogProjectForPath(rawTargetCwd)
+      ?? (() => {
+        const main = mainCheckoutForTaskWorktree(rawTargetCwd);
+        return main ? catalogProjectForPath(main) : undefined;
+      })())
+    : undefined;
+  const targetWorkspace = resolveDiagnosisTargetWorkspace({
+    threadId: targetThread.id,
+    cwd: rawTargetCwd,
+    unboundThreadIds: projectlessThreadIds,
+    savedProjectPath: savedProject?.path,
+    isEphemeral: isEphemeralWorkspaceRoot,
+    mainCheckout: mainCheckoutForTaskWorktree
+  });
+  const archivedTargetId = !targetWorkspace.unboundProject
+    ? (archivedProjectIdForRoot(targetWorkspace.projectRootPath)
+      || targetWorkspace.candidatePaths.map((path) => archivedProjectIdForRoot(path)).find(Boolean)
+      || '')
+    : '';
+  if (archivedTargetId) {
+    taskDiagnosisNotice = '原任务所属项目已归档，请先恢复该项目后再启动定位任务。';
+    render();
+    return;
+  }
+
+  const images = taskDiagnosisImages.slice();
+  const depth = taskDiagnosisDepth;
+  const selectedModelId = effectiveDiagnosisModelId();
+  const symptom = taskDiagnosisSymptom.trim();
+  const runId = taskDiagnosisSelectedRunId || undefined;
+  const modelPrompt = buildTaskDiagnosisPrompt({
+    thread: targetThread,
+    runId,
+    depth,
+    modelId: selectedModelId || undefined,
+    symptom,
+    hasImages: images.length > 0
+  });
+  const displayPrompt = buildTaskDiagnosisDisplayPrompt({
+    thread: targetThread,
+    depth,
+    modelId: selectedModelId || undefined,
+    symptom
+  });
+
+  let resolvedGrant: WorkspaceGrant | undefined;
+  let resolvedEntries: WorkspaceEntry[] = [];
+  if (!targetWorkspace.unboundProject && targetWorkspace.candidatePaths.length > 0) {
+    if (desktopBridge.isNative()) {
+      const hadSessionSyncInFlight = sessionWorkspaceSyncInFlight;
+      if (sessionWorkspaceSyncInFlight) {
+        sessionWorkspaceSyncSeq += 1;
+        sessionWorkspaceSyncInFlight = false;
+      }
+      const primaryCandidate = targetWorkspace.candidatePaths[0];
+      const alreadyBound = !hadSessionSyncInFlight && Boolean(
+        model.workspace.granted
+        && !model.workspace.stale
+        && model.workspace.rootPath
+        && sameWorkspaceRoot(model.workspace.rootPath, primaryCandidate)
+      );
+      if (alreadyBound) {
+        resolvedGrant = { rootLabel: model.workspace.rootLabel, rootPath: model.workspace.rootPath };
+        resolvedEntries = model.workspace.entries.slice();
+      } else {
+        taskDiagnosisLaunching = true;
+        workspaceChanging = true;
+        taskDiagnosisNotice = `正在切换到原任务所属工作目录：${projectNameForPath(primaryCandidate)}…`;
+        render();
+        let lastError: unknown;
+        try {
+          await workspaceReady.catch(() => undefined);
+          for (const candidate of targetWorkspace.candidatePaths) {
+            try {
+              resolvedGrant = await desktopBridge.setWorkspace(candidate);
+              break;
+            } catch (error) {
+              lastError = error;
+            }
+          }
+          if (resolvedGrant) {
+            resolvedEntries = await desktopBridge.listWorkspace('').catch(() => []);
+          }
+        } finally {
+          workspaceChanging = false;
+          taskDiagnosisLaunching = false;
+        }
+        if (!taskDiagnosisVisible) return;
+        if (!resolvedGrant) {
+          taskDiagnosisNotice = `无法切换到原任务所在工作目录（${primaryCandidate}）：${compactError(lastError)}`;
+          render();
+          return;
+        }
+      }
+    } else {
+      const primaryCandidate = targetWorkspace.candidatePaths[0];
+      resolvedGrant = {
+        rootLabel: savedProject?.name || projectNameForPath(primaryCandidate),
+        rootPath: primaryCandidate
+      };
+    }
+  }
+
+  closeTaskDiagnosisModal();
+  parkForNewDraft(targetWorkspace.unboundProject
+    ? { unboundProject: true }
+    : {
+        unboundProject: false,
+        workspaceGrant: resolvedGrant,
+        workspaceEntries: resolvedEntries
+      });
+  const boundPath = resolvedGrant?.rootPath?.trim() || targetWorkspace.candidatePaths[0] || '';
+  const targetProjectId = targetWorkspace.unboundProject
+    ? PROJECTLESS_ID
+    : projectIdForThreadCwd(boundPath);
+  if (targetProjectId) {
+    expandedProjectIds.add(targetProjectId);
+    collapsedProjectIds.delete(targetProjectId);
+    projectsSectionCollapsed = false;
+    try { localStorage.setItem('hmcodex.projectsSectionCollapsed', 'false'); } catch { /* storage may be unavailable */ }
+  }
+  if (selectedModelId) {
+    const draftSession = sessionController.selected();
+    if (draftSession) {
+      draftSession.composerModelId = selectedModelId;
+      syncComposerModelPicker();
+    }
+  }
+  if (desktopBridge.isNative()) {
+    await runCordisTask(modelPrompt, {}, images, displayPrompt);
+  } else {
+    await runMockTask(modelPrompt, images, displayPrompt);
+  }
+};
+
+const renderTaskDiagnosisModal = (): string => {
+  if (!taskDiagnosisVisible) return '';
+  const canLaunch = Boolean(taskDiagnosisSelectedThreadId || taskDiagnosisSelectedRunId);
+  return `<div class="project-picker-backdrop" role="presentation" data-diagnosis-backdrop>
+    <section class="diagnosis-modal-card" role="dialog" aria-modal="true" aria-labelledby="task-diagnosis-title" data-diagnosis-dialog>
+      <header class="project-picker-header">
+        <div>
+          <span class="eyebrow">问题定位子Agent</span>
+          <h2 id="task-diagnosis-title">选择要定位错误的任务</h2>
+          <p>在本机自动采集所选任务的脱敏轨迹、进程报错与宿主日志，由只读子Agent定位根因，并同步输出可转发修复报告与 RSI（递归自我改进）演进建议。</p>
+        </div>
+        <button class="icon-button" type="button" data-action="close-task-diagnosis" aria-label="关闭"><i data-lucide="x-circle"></i></button>
+      </header>
+      <div class="diagnosis-modal-body">
+        <div class="diagnosis-picker-pane">
+          <div class="diagnosis-search-row">
+            <i data-lucide="search" aria-hidden="true"></i>
+            <input type="search" data-role="diagnosis-search" placeholder="搜索任务标题、项目、错误码或 Thread ID…" value="${escapeHtml(taskDiagnosisQuery)}" autocomplete="off" />
+          </div>
+          <div class="diagnosis-filter-tabs" role="tablist" aria-label="任务筛选" data-region="diagnosis-filter-tabs">
+            ${renderTaskDiagnosisFilterTabsHtml()}
+          </div>
+          <div class="diagnosis-error-code-panel" data-region="diagnosis-error-codes" ${taskDiagnosisFilter === 'error_code' ? '' : 'hidden'}>
+            ${renderTaskDiagnosisErrorCodesHtml()}
+          </div>
+          <div class="diagnosis-task-list" data-region="diagnosis-task-list">
+            ${renderTaskDiagnosisListHtml()}
+          </div>
+        </div>
+        <div class="diagnosis-detail-pane">
+          <div data-region="diagnosis-preview">${renderTaskDiagnosisPreviewHtml()}</div>
+          <label class="diagnosis-field">
+            <span>补充现场现象或报错描述（可选）</span>
+            <textarea data-role="diagnosis-symptom" rows="3" placeholder="例如：弹窗报错内容、界面卡住的位置、或无法发出的截图里的关键提示…">${escapeHtml(taskDiagnosisSymptom)}</textarea>
+          </label>
+          <div class="diagnosis-attachments-box">
+            <div class="diagnosis-attachments-head">
+              <span>附带本机报错截图（可选，支持 Ctrl+V 粘贴）</span>
+              <input type="file" data-role="diagnosis-image-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+              <button class="secondary-button" type="button" data-action="diagnosis-attach-image"><i data-lucide="image-plus"></i><span>添加截图</span></button>
+            </div>
+            ${taskDiagnosisImages.length > 0 ? `<div class="diagnosis-attachments-list">${taskDiagnosisImages.map((img) => `<div class="composer-attachment-chip"><img src="${escapeHtml(img.dataUrl)}" alt="${escapeHtml(img.name)}" /><span title="${escapeHtml(img.name)}">${escapeHtml(img.name)}</span><button class="composer-attachment-remove" type="button" data-action="diagnosis-remove-image" data-attachment-id="${escapeHtml(img.id)}" aria-label="移除截图"><i data-lucide="x-circle"></i></button></div>`).join('')}</div>` : ''}
+          </div>
+          <div class="diagnosis-depth-section">
+            <span class="diagnosis-depth-label">定位深度</span>
+            <div class="diagnosis-depth-row" role="radiogroup" aria-label="定位深度">
+              <button type="button" class="diagnosis-depth-option ${taskDiagnosisDepth === 'standard' ? 'active' : ''}" data-action="diagnosis-depth" data-depth="standard">
+                <strong>标准定位（推荐）</strong>
+                <small>单只读子Agent，快速输出脱敏根因报告与 RSI 改进建议</small>
+              </button>
+              <button type="button" class="diagnosis-depth-option ${taskDiagnosisDepth === 'deep' ? 'active' : ''}" data-action="diagnosis-depth" data-depth="deep">
+                <strong>深度交叉定位</strong>
+                <small>2 个并行子Agent：日志取证 + 代码/替代假设与 RSI 深度核验</small>
+              </button>
+            </div>
+          </div>
+          <div data-region="diagnosis-model">${renderTaskDiagnosisModelFieldHtml()}</div>
+        </div>
+      </div>
+      <footer class="diagnosis-modal-footer">
+        <span class="diagnosis-footer-note" role="status">${escapeHtml(taskDiagnosisNotice || '定位任务会在原任务所属项目的新会话中只读运行，沿用相同工作目录，不会改动原任务记录或工作区文件。')}</span>
+        <div class="diagnosis-footer-actions">
+          <button class="secondary-button" type="button" data-action="close-task-diagnosis">取消</button>
+          <button class="primary-action diagnosis-start-btn" type="button" data-action="start-task-diagnosis" ${canLaunch && !taskDiagnosisLaunching ? '' : 'disabled'}><i data-lucide="heart-pulse"></i><span>${taskDiagnosisLaunching ? '正在切换工作目录…' : '启动问题定位子Agent'}</span></button>
+        </div>
+      </footer>
     </section>
   </div>`;
 };
@@ -1804,6 +2561,76 @@ const syncActiveContextLimit = (modelId: string): void => {
   if (hint) hint.textContent = contextLimitHint(next);
 };
 
+const reasoningEffortHint = (modelId: string): string => {
+  const resolved = resolveModelReasoningEffort({
+    modelId,
+    efforts: settingsConfig?.modelReasoningEfforts,
+    defaultEffort: settingsConfig?.reasoningEffort,
+    defaultModelId: settingsConfig?.model
+  });
+  if (resolved.source === 'configured') return '已为该模型保存。切换到该模型时默认使用此推理强度。';
+  return '尚未为该模型单独保存，当前默认自动。保存后会与该模型绑定。';
+};
+const renderActiveReasoningEffortField = (modelId: string): string => {
+  const current = resolveModelReasoningEffort({
+    modelId,
+    efforts: settingsConfig?.modelReasoningEfforts,
+    defaultEffort: settingsConfig?.reasoningEffort,
+    defaultModelId: settingsConfig?.model
+  }).effort;
+  return `<label class="settings-field"><span>推理强度</span><select name="reasoningEffort" data-role="model-reasoning-effort" data-effort-model="${escapeHtml(modelId.trim())}">${REASONING_EFFORT_OPTIONS.map((opt) => `<option value="${opt.id}" ${current === opt.id ? 'selected' : ''}>${escapeHtml(`${opt.label} · ${opt.description}`)}</option>`).join('')}</select><small>${escapeHtml(reasoningEffortHint(modelId))}</small></label>`;
+};
+const syncActiveReasoningEffort = (modelId: string): void => {
+  const select = app?.querySelector<HTMLSelectElement>('[data-role="model-reasoning-effort"]');
+  const next = modelId.trim();
+  if (!select || select.dataset.effortModel === next) return;
+  select.dataset.effortModel = next;
+  const catalogSelect = Array.from(app?.querySelectorAll<HTMLSelectElement>('[data-model-reasoning-effort]') ?? [])
+    .find((item) => (item.dataset.modelId ?? '').trim() === next);
+  const resolved = catalogSelect
+    ? (normalizeReasoningEffort(catalogSelect.value) ?? 'auto')
+    : resolveModelReasoningEffort({
+        modelId: next,
+        efforts: settingsConfig?.modelReasoningEfforts,
+        defaultEffort: settingsConfig?.reasoningEffort,
+        defaultModelId: settingsConfig?.model
+      }).effort;
+  select.value = resolved;
+  const hint = select.parentElement?.querySelector('small');
+  if (hint) hint.textContent = reasoningEffortHint(next);
+};
+
+function renderVisionModelField(config: ModelConfig): string {
+  const mainModel = config.model ?? '';
+  const visionValue = config.visionModel ?? '';
+  const clearOption = `<li role="option"><button type="button" class="catalog-model-option" data-action="pick-vision-model" data-model-id=""><strong>无（仅使用主模型）</strong></button></li>`;
+  const catalogItems = catalogSession.models.length
+    ? catalogSession.models
+        .map((entry) => {
+          const label = catalogModelLabel(entry);
+          const showId = label !== entry.id;
+          const isVision = supportsVisionModelId(entry.id, config.provider, config.protocol);
+          const badge = isVision ? '<span class="vision-model-badge">视觉</span>' : '';
+          return `<li role="option"><button type="button" class="catalog-model-option" data-action="pick-vision-model" data-model-id="${escapeHtml(entry.id)}"><span class="catalog-model-option-head"><strong>${escapeHtml(label)}</strong>${badge}</span>${showId ? `<code>${escapeHtml(entry.id)}</code>` : ''}</button></li>`;
+        })
+        .join('')
+    : '';
+  const hint = visionModelHintText({
+    mainModel,
+    visionModel: visionValue,
+    provider: config.provider,
+    protocol: config.protocol
+  });
+  return `<div class="settings-field catalog-model-field"><span>默认视觉模型（可选）</span><div class="catalog-model-combobox" data-vision-model-combobox>
+                <div class="catalog-model-control">
+                  <input name="visionModel" value="${escapeHtml(visionValue)}" maxlength="200" placeholder="无（留空则不自动切换，例如 gpt-4o / gemini-2.5-pro / qwen2.5-vl）" autocomplete="off" data-role="vision-model-input" aria-autocomplete="list" aria-controls="provider-vision-model-options" aria-expanded="false">
+                  <button type="button" class="catalog-model-toggle" data-action="toggle-vision-model-list" aria-label="打开视觉模型目录" aria-controls="provider-vision-model-options" aria-expanded="false"><i data-lucide="chevron-down"></i></button>
+                </div>
+                <ul id="provider-vision-model-options" class="catalog-model-list" data-vision-model-list hidden role="listbox">${clearOption}${catalogItems}</ul>
+                <small data-role="vision-model-hint">${escapeHtml(hint)}</small>
+              </div></div>`;
+}
+
 function renderRolesModelField(config: ModelConfig): string {
   const modelValue = config.model ?? '';
   const missing = modelMissingFromCatalog(modelValue, catalogSession.models, catalogLoaded);
@@ -1830,13 +2657,57 @@ function renderRolesModelField(config: ModelConfig): string {
                 <ul id="provider-catalog-model-options" class="catalog-model-list" data-catalog-model-list hidden role="listbox">${listItems}</ul>
                 <small class="catalog-model-missing"${missing ? '' : ' hidden'}>不在目录</small>
               </div></div>
+              ${renderVisionModelField(config)}
               ${renderActiveContextLimitField(modelValue)}
+              ${renderActiveReasoningEffortField(modelValue)}
               <div class="settings-field catalog-fetch-field"><span>获取可用模型</span><button class="secondary-button" type="button" data-action="fetch-provider-models" ${fetchDisabled ? 'disabled' : ''}>${catalogSession.fetching ? '正在获取…' : '获取可用模型'}</button></div>
               <p class="settings-hint">目录来自已保存的模型连接；改 Provider / URL 后先保存，选项才会换一家。获取可用模型只更新目录，不会改上方模型值。点开箭头始终列出完整目录；也可手输。</p>`;
 }
 
 function catalogModelComboboxRoot(): HTMLElement | null {
   return app?.querySelector<HTMLElement>('[data-catalog-model-combobox]') ?? null;
+}
+
+function visionModelComboboxRoot(): HTMLElement | null {
+  return app?.querySelector<HTMLElement>('[data-vision-model-combobox]') ?? null;
+}
+
+function setVisionModelListOpen(open: boolean): void {
+  const root = visionModelComboboxRoot();
+  if (!root) return;
+  const list = root.querySelector<HTMLElement>('[data-vision-model-list]');
+  const input = root.querySelector<HTMLInputElement>('[data-role="vision-model-input"]');
+  const toggle = root.querySelector<HTMLButtonElement>('[data-action="toggle-vision-model-list"]');
+  if (!list) return;
+  list.hidden = !open;
+  const expanded = open ? 'true' : 'false';
+  input?.setAttribute('aria-expanded', expanded);
+  toggle?.setAttribute('aria-expanded', expanded);
+}
+
+function syncVisionModelHint(): void {
+  const form = app?.querySelector<HTMLFormElement>('[data-form="model-settings"]');
+  if (!form) return;
+  const hint = form.querySelector<HTMLElement>('[data-role="vision-model-hint"]');
+  if (!hint) return;
+  const mainModel = form.querySelector<HTMLInputElement>('[data-role="catalog-model-input"]')?.value ?? '';
+  const visionModel = form.querySelector<HTMLInputElement>('[data-role="vision-model-input"]')?.value ?? '';
+  const provider = form.querySelector<HTMLSelectElement>('[data-role="model-provider"]')?.value ?? settingsConfig?.provider;
+  const protocol = form.querySelector<HTMLSelectElement>('[data-role="model-protocol"]')?.value ?? settingsConfig?.protocol;
+  hint.textContent = visionModelHintText({ mainModel, visionModel, provider, protocol });
+}
+
+function pickVisionModel(modelId: string): void {
+  const root = visionModelComboboxRoot();
+  const input = root?.querySelector<HTMLInputElement>('[data-role="vision-model-input"]');
+  if (!input) return;
+  input.value = modelId;
+  syncVisionModelHint();
+  setVisionModelListOpen(false);
+  captureSettingsDraft();
+  settingsSaved = false;
+  app?.querySelector('.settings-message-success')?.remove();
+  input.focus({ preventScroll: true });
 }
 
 function setCatalogModelListOpen(open: boolean): void {
@@ -1867,12 +2738,89 @@ function pickCatalogModel(modelId: string): void {
   if (!input) return;
   input.value = modelId;
   syncActiveContextLimit(modelId);
+  syncActiveReasoningEffort(modelId);
+  syncVisionModelHint();
   syncCatalogModelMissingHint(input);
   setCatalogModelListOpen(false);
   captureSettingsDraft();
   settingsSaved = false;
   app?.querySelector('.settings-message-success')?.remove();
   input.focus({ preventScroll: true });
+}
+
+const IMAGE_GENERATION_PRESETS: ReadonlyArray<{
+  id: string;
+  label: string;
+  baseURL: string;
+  model: string;
+  apiKeyEnv: string;
+  refMode: 'auto' | 'reference-body' | 'openai-edits' | 'prompt-only';
+}> = [
+  { id: 'siliconflow-qwen', label: '硅基流动 (Qwen-Image 高颜值)', baseURL: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen-Image', apiKeyEnv: 'SILICONFLOW_API_KEY', refMode: 'auto' },
+  { id: 'siliconflow-flux', label: '硅基流动 (FLUX.1)', baseURL: 'https://api.siliconflow.cn/v1', model: 'black-forest-labs/FLUX.1-schnell', apiKeyEnv: 'SILICONFLOW_API_KEY', refMode: 'auto' },
+  { id: 'siliconflow', label: '硅基流动 (Kolors)', baseURL: 'https://api.siliconflow.cn/v1', model: 'Kwai-Kolors/Kolors', apiKeyEnv: 'SILICONFLOW_API_KEY', refMode: 'auto' },
+  { id: 'seedream', label: '豆包 Seedream (火山方舟)', baseURL: 'https://ark.cn-beijing.volces.com/api/v3', model: 'doubao-seedream-3-0-t2i-250415', apiKeyEnv: 'ARK_API_KEY', refMode: 'reference-body' },
+  { id: 'bailian', label: '阿里百炼 (通义万相 2.1 Plus)', baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'wanx2.1-t2i-plus', apiKeyEnv: 'DASHSCOPE_API_KEY', refMode: 'auto' },
+  { id: 'openai', label: 'OpenAI (gpt-image-1)', baseURL: 'https://api.openai.com/v1', model: 'gpt-image-1', apiKeyEnv: 'OPENAI_API_KEY', refMode: 'openai-edits' }
+];
+
+async function refreshImageSecretStatus(envName: string): Promise<void> {
+  const clean = envName.trim();
+  if (!clean || !/^[A-Za-z_][A-Za-z0-9_]{0,119}$/u.test(clean) || !desktopBridge.isNative()) return;
+  try {
+    const saved = await desktopBridge.providerSecretStatus(clean);
+    imageSecretSavedByEnv = { ...imageSecretSavedByEnv, [clean]: saved };
+    if (settingsVisible) render();
+  } catch {
+    /* non-fatal */
+  }
+}
+
+function renderImageGenerationSettingsPanel(config: ModelConfig): string {
+  const img = config.imageGeneration ?? {};
+  const enabledStr = settingsDraft?.imageGenEnabled ?? (img.enabled === true ? 'true' : 'false');
+  const baseURL = settingsDraft?.imageGenBaseURL ?? img.baseURL ?? '';
+  const modelId = settingsDraft?.imageGenModel ?? img.model ?? '';
+  const apiKeyEnv = settingsDraft?.imageGenApiKeyEnv ?? img.apiKeyEnv ?? 'DDA_IMAGE_API_KEY';
+  const refMode = settingsDraft?.imageGenRefMode ?? img.refMode ?? 'auto';
+  const hasSavedSecret = !imageSecretClearRequested && Boolean(imageSecretSavedByEnv[apiKeyEnv.trim()]);
+  const presetButtons = IMAGE_GENERATION_PRESETS.map((preset) =>
+    `<button class="secondary-button" type="button" data-action="apply-image-preset" data-preset-id="${escapeHtml(preset.id)}">${escapeHtml(preset.label)}</button>`
+  ).join('');
+  return `<section class="settings-group" id="settings-panel-image-gen" data-settings-panel="model" aria-label="短剧与视觉生图模型">
+    <h3>短剧与视觉生图模型（真人实拍画面）</h3>
+    <div class="settings-card">
+      <div class="settings-field">
+        <span>一键填入常用生图厂商</span>
+        <div class="governance-actions" style="flex-wrap:wrap;gap:6px;">${presetButtons}</div>
+        <small>配置后，做短剧会自动调用生图模型生成 35mm 真人实拍级多机位分镜，彻底替代 2D 矢量人像。</small>
+      </div>
+      <div class="settings-grid">
+        <label class="settings-field"><span>启用生图模型</span><select name="imageGenEnabled" data-role="image-gen-enabled"><option value="true" ${enabledStr === 'true' ? 'selected' : ''}>启用（推荐）</option><option value="false" ${enabledStr !== 'true' ? 'selected' : ''}>停用（使用本地兜底）</option></select></label>
+        <label class="settings-field"><span>参考图锁脸模式</span><select name="imageGenRefMode" data-role="image-gen-ref-mode">
+          <option value="auto" ${refMode === 'auto' ? 'selected' : ''}>自动选择（推荐）</option>
+          <option value="reference-body" ${refMode === 'reference-body' ? 'selected' : ''}>JSON 参考图（Seedream / 硅基流动）</option>
+          <option value="openai-edits" ${refMode === 'openai-edits' ? 'selected' : ''}>图像编辑锁脸（OpenAI）</option>
+          <option value="prompt-only" ${refMode === 'prompt-only' ? 'selected' : ''}>仅角色特征描述 + 种子锁</option>
+        </select></label>
+      </div>
+      <label class="settings-field"><span>生图 Base URL</span><input name="imageGenBaseURL" data-role="image-gen-base-url" value="${escapeHtml(baseURL)}" maxlength="2000" spellcheck="false" placeholder="例如 https://api.siliconflow.cn/v1 或 https://ark.cn-beijing.volces.com/api/v3"></label>
+      <div class="settings-grid">
+        <label class="settings-field"><span>生图模型 ID</span><input name="imageGenModel" data-role="image-gen-model" value="${escapeHtml(modelId)}" maxlength="200" spellcheck="false" placeholder="例如 Kwai-Kolors/Kolors / doubao-seedream-3-0-t2i-250415"></label>
+        <label class="settings-field"><span>API Key 环境变量名</span><input name="imageGenApiKeyEnv" data-role="image-gen-api-key-env" value="${escapeHtml(apiKeyEnv)}" maxlength="120" spellcheck="false" placeholder="DDA_IMAGE_API_KEY"></label>
+      </div>
+      <label class="settings-field">
+        <span>生图 API Key（直接填入，独立安全保存）</span>
+        <input name="imageGenApiKey" data-role="image-gen-api-key" type="password" autocomplete="new-password" value="" maxlength="4096" spellcheck="false" placeholder="${hasSavedSecret ? '已在本机安全凭据库保存（留空保持不变）' : '可直接粘贴 API Key，或通过上方环境变量提供'}">
+        <small>${hasSavedSecret
+          ? '本机安全凭据库已保存该环境变量密钥，保存配置时留空会继续沿用。<button class="secondary-button" type="button" data-action="clear-image-secret" style="margin-left:8px;padding:2px 8px;font-size:12px;">清除已存密钥</button>'
+          : imageSecretClearRequested
+            ? '保存配置后将清除本机已保存的该生图密钥。'
+            : '密钥写入受保护的 provider-secrets.json，绝不会写入 model-config.json，也不可被对话工具读取。'}</small>
+      </label>
+    </div>
+    <p class="settings-hint">支持硅基流动（Kolors / Qwen-Image / FLUX）、火山方舟豆包 Seedream、阿里百炼通义万相、OpenAI gpt-image-1 及任意 OpenAI 兼容 /images/generations 接口。</p>
+  </section>`;
 }
 
 function renderProviderCatalogPanel(): string {
@@ -1882,10 +2830,18 @@ function renderProviderCatalogPanel(): string {
   const fetchDisabled = catalogSession.fetching || catalogSaving || settingsSaving || Boolean(catalogSession.picker) || !desktopBridge.isNative();
   const rowHtml = rows.length
     ? rows.map((model) => {
-        const limitCell = model.id === activeModel
-          ? '<span class="catalog-limit-note">与上方当前模型相同</span>'
-          : `<label class="catalog-limit"><span>上下文上限</span><input name="contextLimit:${escapeHtml(model.id)}" data-context-limit data-model-id="${escapeHtml(model.id)}" type="number" min="${MIN_CONTEXT_LIMIT_TOKENS}" max="${MAX_CONTEXT_LIMIT_TOKENS}" step="1" required value="${resolveContextLimitTokens({ modelId: model.id, limits: settingsConfig?.modelContextLimits }).tokens}"></label>`;
-        return `<div class="catalog-list-row catalog-list-row-limit"><strong>${escapeHtml(model.displayName || model.id)}</strong><code>${escapeHtml(model.id)}</code>${limitCell}</div>`;
+        if (model.id === activeModel) {
+          return `<div class="catalog-list-row catalog-list-row-limit"><strong>${escapeHtml(model.displayName || model.id)}</strong><code>${escapeHtml(model.id)}</code><span class="catalog-limit-note catalog-limit-note-span">与上方当前模型相同</span></div>`;
+        }
+        const limitCell = `<label class="catalog-limit"><span>上下文上限</span><input name="contextLimit:${escapeHtml(model.id)}" data-context-limit data-model-id="${escapeHtml(model.id)}" type="number" min="${MIN_CONTEXT_LIMIT_TOKENS}" max="${MAX_CONTEXT_LIMIT_TOKENS}" step="1" required value="${resolveContextLimitTokens({ modelId: model.id, limits: settingsConfig?.modelContextLimits }).tokens}"></label>`;
+        const savedEffort = resolveModelReasoningEffort({
+          modelId: model.id,
+          efforts: settingsConfig?.modelReasoningEfforts,
+          defaultEffort: settingsConfig?.reasoningEffort,
+          defaultModelId: settingsConfig?.model
+        }).effort;
+        const effortCell = `<label class="catalog-limit catalog-effort"><span>推理强度</span><select name="reasoningEffort:${escapeHtml(model.id)}" data-model-reasoning-effort data-model-id="${escapeHtml(model.id)}">${REASONING_EFFORT_OPTIONS.map((opt) => `<option value="${opt.id}" ${savedEffort === opt.id ? 'selected' : ''}>${escapeHtml(opt.shortLabel)}</option>`).join('')}</select></label>`;
+        return `<div class="catalog-list-row catalog-list-row-limit"><strong>${escapeHtml(model.displayName || model.id)}</strong><code>${escapeHtml(model.id)}</code>${limitCell}${effortCell}</div>`;
       }).join('')
     : '<div class="catalog-list-row catalog-list-empty"><span>这一家还没有模型目录。</span></div>';
   const notice = catalogSession.notice
@@ -1978,7 +2934,8 @@ async function commitCatalogPicker(dialog: HTMLDialogElement): Promise<void> {
 async function loadProviderCatalog(): Promise<void> {
   if (catalogLoading) return;
   catalogLoading = true;
-  render();
+  if (taskDiagnosisVisible && !settingsVisible) syncTaskDiagnosisModelField();
+  else render();
   syncComposerModelPicker();
   try {
     const snapshot = await desktopBridge.providerModelCatalog();
@@ -1993,7 +2950,8 @@ async function loadProviderCatalog(): Promise<void> {
   } finally {
     catalogAttempted = true;
     catalogLoading = false;
-    render();
+    if (taskDiagnosisVisible && !settingsVisible) syncTaskDiagnosisModelField();
+    else render();
     syncComposerModelPicker();
   }
 }
@@ -2079,6 +3037,7 @@ const renderSettingsModal = (): string => {
               </div>
               </div><p class="settings-hint">API Key 从环境变量读取。已有的高级模型列表和角色绑定保持不变。</p></section>
               ${renderProviderCatalogPanel()}
+              ${renderImageGenerationSettingsPanel(config)}
               <section class="settings-group" id="settings-panel-jev" data-settings-panel="jev" aria-label="Jev 决策平面">
                 <h3>Jev 决策平面</h3><div class="settings-card">
                 <div class="settings-grid">
@@ -2224,6 +3183,7 @@ const openSettings = async (): Promise<void> => {
   removeCatalogPickerDialog();
   settingsConfig = undefined;
   settingsDraft = undefined;
+  imageSecretClearRequested = false;
   settingsSearch = '';
   settingsVisible = true;
   settingsLoading = true;
@@ -2241,6 +3201,8 @@ const openSettings = async (): Promise<void> => {
     } else {
       settingsConfig = response.config;
       settingsConfigPath = response.configPath;
+      const imgEnv = response.config.imageGeneration?.apiKeyEnv?.trim() || 'DDA_IMAGE_API_KEY';
+      void refreshImageSecretStatus(imgEnv);
     }
   } catch (error) {
     settingsError = compactError(error);
@@ -2257,7 +3219,7 @@ const compactError = (error: unknown): string => {
   if (firstLine.startsWith('RECOVERY_WORKSPACE_CHANGED')) {
     return '恢复前检测到工作区文件已变化，旧任务不能直接续跑；请从当前文件重新规划（RECOVERY_WORKSPACE_CHANGED）。';
   }
-  const recoveryCode = firstLine.match(/\b(?:THREAD_RESUME_GOAL_REQUIRED|THREAD_RESUME_PLAN_INVALID|THREAD_RESUME_CHECKPOINT_UNAVAILABLE|PERSISTENCE_LOCK_TIMEOUT|RECOVERY_LINEAGE_INVALID|STORAGE_CAPACITY_HARD_LIMIT)\b/u)?.[0];
+  const recoveryCode = firstLine.match(/\b(?:THREAD_RESUME_GOAL_REQUIRED|THREAD_RESUME_PLAN_INVALID|THREAD_RESUME_CHECKPOINT_UNAVAILABLE|PERSISTENCE_LOCK_TIMEOUT|RECOVERY_LINEAGE_INVALID|RECOVERY_FILE_EVIDENCE_INVALID|RECOVERY_FILE_LIMIT|STORAGE_CAPACITY_HARD_LIMIT)\b/u)?.[0];
   if (recoveryCode) return `${reasonDisplayLabel(recoveryCode)}（${recoveryCode}）`;
   return firstLine.length > 800 ? `${firstLine.slice(0, 797)}...` : firstLine;
 };
@@ -2442,7 +3404,9 @@ const reasonDisplayLabel = (value: unknown): string => {
     BROWSER_ALLOWLIST_INVALID: '还没有可用的网站许可，浏览器没有启动。',
     BROWSER_WORKER_FAILED: '浏览器没有打开。',
     TOOL_HANDLER_FAILED: '工具没有完成，具体原因没有留下来。',
-    RECOVERY_LINEAGE_INVALID: '恢复记录缺失或不一致，已阻止自动续跑。请先核对上次操作结果。',
+    RECOVERY_LINEAGE_INVALID: '恢复记录缺失或不一致，已阻止自动续跑。可核对上次操作结果后点击「降级强制续跑」基于当前工作区继续。',
+    RECOVERY_FILE_EVIDENCE_INVALID: '恢复写入文件证据校验失败（例如前置运行记录了被占用文件 EBUSY 的异常写入），已阻止严格续跑。可点击「降级强制续跑」跳过异常证据并基于当前工作区继续。',
+    RECOVERY_FILE_LIMIT: '单会话可恢复的写入文件数超出上限（128），可点击「降级强制续跑」仅保留最近记录或新开会话继续。',
     SIDE_EFFECT_OUTCOME_UNCERTAIN: '上次操作在中途中断，那条命令不会重放。任务会从当前文件继续做完。',
     VERIFICATION_SERVICE_UNAVAILABLE: '执行证据已保留，验证服务恢复后只重新验收。',
     CLARIFICATION_EXPIRED: '还没有收到补充说明，任务已停止，没有替你猜。',
@@ -2928,9 +3892,46 @@ const currentComposerModelId = (): string => {
     defaultModelId: settingsConfig?.model || model.runtime.model?.model || ''
   });
 };
+const persistTaskComposerReasoningEfforts = (): void => {
+  try { localStorage.setItem(TASK_COMPOSER_REASONING_STORAGE_KEY, JSON.stringify(taskComposerReasoningEfforts)); }
+  catch { /* Storage may be unavailable; in-memory session state still applies. */ }
+};
+const rememberTaskComposerReasoningEffort = (
+  threadId: string | undefined,
+  modelId: string | undefined,
+  effort: ReasoningEffort
+): void => {
+  const key = taskComposerReasoningStorageKey(threadId, modelId);
+  if (!key || taskComposerReasoningEfforts[key] === effort) return;
+  taskComposerReasoningEfforts = { ...taskComposerReasoningEfforts, [key]: effort };
+  persistTaskComposerReasoningEfforts();
+};
+const rememberedComposerReasoningEffort = (
+  threadId: string | undefined,
+  modelId: string | undefined
+): ReasoningEffort | undefined => {
+  const scopedKey = taskComposerReasoningStorageKey(threadId, modelId);
+  if (scopedKey && taskComposerReasoningEfforts[scopedKey]) return taskComposerReasoningEfforts[scopedKey];
+  return undefined;
+};
+const currentComposerReasoningEffort = (): ReasoningEffort => {
+  const session = sessionController.selected();
+  const threadId = viewedComposerThreadId();
+  const modelId = currentComposerModelId();
+  return resolveTaskComposerReasoningEffort({
+    modelId,
+    sessionEffortsByModel: session?.composerReasoningEfforts,
+    sessionThreadId: session?.threadId || session?.currentRunThreadId,
+    historyThreadId: historyView?.threadId,
+    rememberedEffort: rememberedComposerReasoningEffort(threadId, modelId),
+    modelReasoningEfforts: settingsConfig?.modelReasoningEfforts,
+    defaultEffort: settingsConfig?.reasoningEffort,
+    defaultModelId: settingsConfig?.model
+  });
+};
 const dismissComposerModelMenu = (): void => {
-  if (!composerModelOpen) return;
   composerModelOpen = false;
+  composerReasoningOpen = false;
 };
 
 const composerModelOptionsHtml = (): string => {
@@ -2961,6 +3962,63 @@ const renderComposerModelPicker = (): string => {
   </div>`;
 };
 
+const composerReasoningOptionsHtml = (): string => {
+  const current = currentComposerReasoningEffort();
+  return REASONING_EFFORT_OPTIONS.map((opt) => (
+    `<li role="presentation"><button type="button" class="composer-reasoning-option${opt.id === current ? ' active' : ''}" role="option" aria-selected="${opt.id === current}" data-action="pick-composer-reasoning" data-reasoning-effort="${opt.id}"><strong>${escapeHtml(opt.label)}</strong><small>${escapeHtml(opt.description)}</small></button></li>`
+  )).join('');
+};
+
+const renderComposerReasoningPicker = (): string => {
+  const current = currentComposerReasoningEffort();
+  const label = `思考: ${reasoningEffortShortLabel(current)}`;
+  return `<div class="composer-reasoning" data-composer-reasoning>
+    <button type="button" class="composer-reasoning-button${current !== 'auto' ? ' is-explicit' : ''}" data-action="toggle-composer-reasoning" aria-haspopup="listbox" aria-expanded="${composerReasoningOpen}" title="${escapeHtml(`模型思考强度：${reasoningEffortLabel(current)}`)}">
+      <i data-lucide="brain"></i><span data-composer-reasoning-label>${escapeHtml(label)}</span><i data-lucide="chevron-down"></i>
+    </button>
+    <ul class="composer-reasoning-list" data-composer-reasoning-list role="listbox" aria-label="选择模型思考强度" ${composerReasoningOpen ? '' : 'hidden'}>${composerReasoningOptionsHtml()}</ul>
+  </div>`;
+};
+
+const syncComposerReasoningPicker = (): void => {
+  const root = app?.querySelector<HTMLElement>('[data-composer-reasoning]');
+  if (!root) return;
+  const button = root.querySelector<HTMLButtonElement>('.composer-reasoning-button');
+  const list = root.querySelector<HTMLElement>('[data-composer-reasoning-list]');
+  if (!button || !list) return;
+  const current = currentComposerReasoningEffort();
+  button.classList.toggle('is-explicit', current !== 'auto');
+  button.setAttribute('aria-expanded', composerReasoningOpen ? 'true' : 'false');
+  button.title = `模型思考强度：${reasoningEffortLabel(current)}`;
+  const label = button.querySelector<HTMLElement>('[data-composer-reasoning-label]');
+  if (label) label.textContent = `思考: ${reasoningEffortShortLabel(current)}`;
+  list.hidden = !composerReasoningOpen;
+  const options = composerReasoningOptionsHtml();
+  if (list.innerHTML !== options) list.innerHTML = options;
+};
+
+const selectComposerReasoningEffort = (value: string): void => {
+  const effort = normalizeReasoningEffort(value);
+  if (!effort) {
+    composerReasoningOpen = false;
+    syncComposerReasoningPicker();
+    return;
+  }
+  const session = sessionController.selected();
+  const threadId = viewedComposerThreadId();
+  const modelId = currentComposerModelId();
+  const modelKey = normalizeReasoningModelId(modelId);
+  if (session && modelKey && composerChoiceBindsSession(session.threadId || session.currentRunThreadId, historyView?.threadId)) {
+    session.composerReasoningEfforts = {
+      ...(session.composerReasoningEfforts ?? {}),
+      [modelKey]: effort
+    };
+  }
+  rememberTaskComposerReasoningEffort(threadId, modelId, effort);
+  composerReasoningOpen = false;
+  syncComposerReasoningPicker();
+};
+
 // The workbench keeps its shell while a task is on screen, so render() does not
 // rebuild the composer. Open, close, and label changes have to land on this node.
 const syncComposerModelPicker = (): void => {
@@ -2980,6 +4038,7 @@ const syncComposerModelPicker = (): void => {
   const options = composerModelOptionsHtml();
   if (list.innerHTML !== options) list.innerHTML = options;
   root.querySelector('.composer-model-error')?.remove();
+  syncComposerReasoningPicker();
 };
 
 const selectComposerModel = (modelId: string): void => {
@@ -3018,15 +4077,22 @@ type SessionModelStats = {
   latestSystemChars?: number;
   latestToolsChars?: number;
   latestMessageChars?: number;
+  directSteps: number;
+  directLatencyMs: number;
+  subagentSteps: number;
 };
 type SessionStatsPanel = '' | 'session' | 'tokens' | 'context';
 const sessionModelStats = new Map<string, SessionModelStats>();
 const sessionToolStarts = new Map<string, Map<string, number>>();
+const sessionSeenInvocationIds = new Map<string, Set<string>>();
+const sessionSubagentSteps = new Map<string, Map<string, number>>();
+const runExecutionLabels = new Map<string, string>();
 let sessionUsageRevision = 0;
 let sessionStatsPanel: SessionStatsPanel = '';
 const emptySessionStats = (): SessionModelStats => ({
   calls: 0, steps: 0, inputTokens: 0, cacheReportedCalls: 0, cacheEligibleInputTokens: 0, cachedInputTokens: 0,
-  outputTokens: 0, latencyMs: 0, generationMs: 0, ttftMs: 0, ttftSamples: 0, toolLatencyMs: 0, usageReportedCalls: 0
+  outputTokens: 0, latencyMs: 0, generationMs: 0, ttftMs: 0, ttftSamples: 0, toolLatencyMs: 0, usageReportedCalls: 0,
+  directSteps: 0, directLatencyMs: 0, subagentSteps: 0
 });
 const finiteCount = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
@@ -3048,7 +4114,10 @@ const mergeSessionStats = (left: SessionModelStats, right: SessionModelStats): S
   contextLimitTokens: right.contextLimitTokens ?? left.contextLimitTokens,
   latestSystemChars: right.latestSystemChars ?? left.latestSystemChars,
   latestToolsChars: right.latestToolsChars ?? left.latestToolsChars,
-  latestMessageChars: right.latestMessageChars ?? left.latestMessageChars
+  latestMessageChars: right.latestMessageChars ?? left.latestMessageChars,
+  directSteps: left.directSteps + right.directSteps,
+  directLatencyMs: left.directLatencyMs + right.directLatencyMs,
+  subagentSteps: left.subagentSteps + right.subagentSteps
 });
 const sessionUsageKeyFor = (ownerId: string): string => {
   const threadId = model.activeThreadId || currentRunThreadId;
@@ -3071,6 +4140,17 @@ const touchSessionUsage = (ownerId: string): void => {
   if (ownerId === sessionController.selectedId) refreshComposerCache();
 };
 const addSessionModelUsage = (key: string, payload: Record<string, unknown>): void => {
+  const invocationId = typeof payload.invocationId === 'string' ? payload.invocationId.trim() : '';
+  if (invocationId) {
+    let seen = sessionSeenInvocationIds.get(key);
+    if (!seen) {
+      seen = new Set<string>();
+      sessionSeenInvocationIds.set(key, seen);
+    }
+    if (seen.has(invocationId)) return;
+    if (seen.size >= 2000) seen.clear();
+    seen.add(invocationId);
+  }
   const inputTokens = finiteCount(payload.inputTokens);
   const outputTokens = finiteCount(payload.outputTokens);
   const cachedInputTokens = finiteCount(payload.cachedInputTokens);
@@ -3110,7 +4190,9 @@ const rekeySessionUsage = (fromKey: string, toKey: string): void => {
   if (fromKey === toKey) return;
   const from = sessionModelStats.get(fromKey);
   const starts = sessionToolStarts.get(fromKey);
-  if (!from && !starts) return;
+  const seen = sessionSeenInvocationIds.get(fromKey);
+  const subSteps = sessionSubagentSteps.get(fromKey);
+  if (!from && !starts && !seen && !subSteps) return;
   if (from) {
     const to = sessionModelStats.get(toKey);
     sessionModelStats.set(toKey, to ? mergeSessionStats(to, from) : from);
@@ -3122,8 +4204,40 @@ const rekeySessionUsage = (fromKey: string, toKey: string): void => {
     sessionToolStarts.set(toKey, dest);
     sessionToolStarts.delete(fromKey);
   }
+  if (seen) {
+    const dest = sessionSeenInvocationIds.get(toKey) ?? new Set<string>();
+    for (const id of seen) dest.add(id);
+    sessionSeenInvocationIds.set(toKey, dest);
+    sessionSeenInvocationIds.delete(fromKey);
+  }
+  if (subSteps) {
+    const dest = sessionSubagentSteps.get(toKey) ?? new Map<string, number>();
+    for (const [agentId, count] of subSteps) {
+      dest.set(agentId, Math.max(dest.get(agentId) ?? 0, count));
+    }
+    sessionSubagentSteps.set(toKey, dest);
+    sessionSubagentSteps.delete(fromKey);
+  }
 };
-const noteSessionTool = (key: string, kind: string, callId: string, atMs: number): void => {
+const noteSubagentToolProgress = (key: string, agentId: string, toolCallsCount: number): void => {
+  if (!agentId || !Number.isFinite(toolCallsCount) || toolCallsCount < 0) return;
+  const byAgent = sessionSubagentSteps.get(key) ?? new Map<string, number>();
+  const nextCount = Math.max(byAgent.get(agentId) ?? 0, Math.trunc(toolCallsCount));
+  if (byAgent.get(agentId) === nextCount) return;
+  byAgent.set(agentId, nextCount);
+  sessionSubagentSteps.set(key, byAgent);
+  let totalSubSteps = 0;
+  for (const count of byAgent.values()) totalSubSteps += count;
+  const current = sessionModelStats.get(key) ?? emptySessionStats();
+  sessionModelStats.set(key, { ...current, subagentSteps: totalSubSteps });
+};
+const noteSessionTool = (
+  key: string,
+  kind: string,
+  callId: string,
+  atMs: number,
+  options: { durationMs?: number; direct?: boolean } = {}
+): void => {
   const starts = sessionToolStarts.get(key) ?? new Map<string, number>();
   sessionToolStarts.set(key, starts);
   if (kind === 'tool.call_requested') {
@@ -3133,11 +4247,71 @@ const noteSessionTool = (key: string, kind: string, callId: string, atMs: number
   const current = sessionModelStats.get(key) ?? emptySessionStats();
   const started = callId ? starts.get(callId) : undefined;
   if (callId) starts.delete(callId);
+  const elapsed = typeof options.durationMs === 'number' && Number.isFinite(options.durationMs) && options.durationMs >= 0
+    ? Math.round(options.durationMs)
+    : (started !== undefined ? Math.max(0, atMs - started) : 0);
+  const isDirect = options.direct === true || callId === 'project-executable-build';
   sessionModelStats.set(key, {
     ...current,
     steps: current.steps + 1,
-    toolLatencyMs: current.toolLatencyMs + (started !== undefined ? Math.max(0, atMs - started) : 0)
+    toolLatencyMs: current.toolLatencyMs + elapsed,
+    directSteps: current.directSteps + (isDirect ? 1 : 0),
+    directLatencyMs: current.directLatencyMs + (isDirect ? elapsed : 0)
   });
+};
+const hydrateDirectThreadStats = (threadId: string, events: RuntimeEvent[]): void => {
+  if (!threadId || !events.length) return;
+  const key = `thread:${threadId}`;
+  const existing = sessionModelStats.get(key);
+  if (existing && (existing.calls > 0 || existing.directSteps > 0)) return;
+  const fastPathRuns = new Set<string>();
+  const requestStartByRun = new Map<string, number>();
+  let directSteps = 0;
+  let directLatencyMs = 0;
+  for (const event of events) {
+    const payload = unwrapHistoryEventPayload(event);
+    const kind = typeof payload.persistedKind === 'string' ? payload.persistedKind : event.kind;
+    if (kind === 'ToolCallRequested' && payload.id === 'project-executable-build') {
+      fastPathRuns.add(event.runId);
+      if (!requestStartByRun.has(event.runId) && Number.isFinite(event.emittedAtMs)) {
+        requestStartByRun.set(event.runId, event.emittedAtMs);
+      }
+    } else if (kind === 'TaskRunCompleted' && (payload.executionSource === 'project-manifest' || payload.model === 'project-manifest')) {
+      fastPathRuns.add(event.runId);
+      if (typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs) && payload.durationMs > 0 && directLatencyMs === 0) {
+        directLatencyMs += Math.round(payload.durationMs);
+      }
+    }
+  }
+  if (fastPathRuns.size === 0) return;
+  for (const event of events) {
+    if (!fastPathRuns.has(event.runId)) continue;
+    const payload = unwrapHistoryEventPayload(event);
+    const kind = typeof payload.persistedKind === 'string' ? payload.persistedKind : event.kind;
+    if (kind === 'ToolInvocationCompleted') {
+      directSteps += 1;
+      const reportedMs = typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs) && payload.durationMs >= 0
+        ? Math.round(payload.durationMs)
+        : undefined;
+      if (reportedMs !== undefined) {
+        directLatencyMs += reportedMs;
+      } else {
+        const started = requestStartByRun.get(event.runId);
+        if (started !== undefined && Number.isFinite(event.emittedAtMs) && event.emittedAtMs >= started) {
+          directLatencyMs += Math.round(event.emittedAtMs - started);
+        }
+      }
+    }
+  }
+  if (directSteps === 0) directSteps = fastPathRuns.size;
+  sessionModelStats.set(key, {
+    ...(existing ?? emptySessionStats()),
+    steps: Math.max(existing?.steps ?? 0, directSteps),
+    toolLatencyMs: Math.max(existing?.toolLatencyMs ?? 0, directLatencyMs),
+    directSteps,
+    directLatencyMs
+  });
+  sessionUsageRevision += 1;
 };
 const sessionCacheRate = (stats: SessionModelStats | undefined): string =>
   stats && stats.cacheReportedCalls > 0 && stats.cacheEligibleInputTokens > 0
@@ -3177,13 +4351,33 @@ const statsRow = (label: string, value: string): string =>
   `<div class="session-stats-row"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`;
 const renderSessionStatsPopover = (panel: SessionStatsPanel, stats: SessionModelStats | undefined): string => {
   if (!panel) return '';
+  const isDirectOnly = Boolean(stats && stats.calls === 0 && stats.directSteps > 0);
+  if (isDirectOnly && stats) {
+    const directDuration = stats.directLatencyMs > 0
+      ? `${(stats.directLatencyMs / 1000).toFixed(1)}s`
+      : '已记录';
+    if (panel === 'session') {
+      return `<div class="session-stats-popover" role="dialog" aria-label="会话统计"><h3><i data-lucide="gauge"></i>本地直通执行</h3>${statsRow('执行方式', '项目清单直通（0 次模型调用）')}${statsRow('命令步骤', `${stats.directSteps.toLocaleString('zh-CN')} 步`)}${statsRow('命令耗时', directDuration)}<p class="session-stats-note">本次任务直接按工作区清单执行，未调用大语言模型，节省了模型耗时与 Token。</p></div>`;
+    }
+    if (panel === 'tokens') {
+      return `<div class="session-stats-popover" role="dialog" aria-label="Token 用量"><h3><i data-lucide="database"></i>Token 用量<strong>0 tok</strong></h3>${statsRow('模型调用', '0 次（本地直通）')}${statsRow('Token 消耗', '免 Token 消耗')}<p class="session-stats-note">命中本地直通构建路径，未向模型服务发送请求。</p></div>`;
+    }
+    return `<div class="session-stats-popover" role="dialog" aria-label="上下文"><h3><i data-lucide="cpu"></i>上下文<strong>未占用</strong></h3>${statsRow('模型上下文', '0 tok')}<p class="session-stats-note">本地直通执行不占用对话上下文窗口。</p></div>`;
+  }
   const rate = sessionCacheRate(stats);
   const speed = sessionTokensPerSecond(stats);
   const totalTokens = (stats?.inputTokens ?? 0) + (stats?.outputTokens ?? 0);
   const uncached = Math.max(0, (stats?.cacheEligibleInputTokens ?? 0) - (stats?.cachedInputTokens ?? 0));
   if (panel === 'session') {
     const ttft = stats && stats.ttftSamples > 0 ? formatDuration(stats.ttftMs / stats.ttftSamples) : '未知';
-    return `<div class="session-stats-popover" role="dialog" aria-label="会话统计"><h3><i data-lucide="gauge"></i>会话统计</h3>${statsRow('模型用时', stats && stats.calls > 0 ? formatDuration(stats.latencyMs) : '未知')}${statsRow('工具调用用时', stats && stats.steps > 0 ? formatDuration(stats.toolLatencyMs) : '未知')}${statsRow('首 token 平均（TTFT）', ttft)}${statsRow('输出速度（TPS）', speed === undefined ? '未知' : `${speed.toLocaleString('zh-CN')} tok/s`)}</div>`;
+    const toolBreakdown = collectSessionToolBreakdown(model.timeline);
+    const toolRows = toolBreakdown.length > 0
+      ? `<div class="session-stats-section-title">工具步骤分布</div>${toolBreakdown.map((entry) => statsRow(
+          toolDisplayLabel(entry.toolName),
+          entry.failedCount > 0 ? `${entry.count} 次（失败 ${entry.failedCount}）` : `${entry.count} 次`
+        )).join('')}`
+      : '';
+    return `<div class="session-stats-popover" role="dialog" aria-label="会话统计"><h3><i data-lucide="gauge"></i>会话统计</h3>${statsRow('模型用时', stats && stats.calls > 0 ? formatDuration(stats.latencyMs) : '未知')}${statsRow('工具调用用时', stats && stats.steps > 0 ? formatDuration(stats.toolLatencyMs) : '未知')}${(stats?.subagentSteps ?? 0) > 0 ? statsRow('子Agent工具步骤', `${stats!.subagentSteps.toLocaleString('zh-CN')} 步`) : ''}${statsRow('首 token 平均（TTFT）', ttft)}${statsRow('输出速度（TPS）', speed === undefined ? '未知' : `${speed.toLocaleString('zh-CN')} tok/s`)}${toolRows}</div>`;
   }
   if (panel === 'tokens') {
     const tokenHeading = !stats || stats.calls === 0
@@ -3226,6 +4420,16 @@ const renderComposerCache = (): string => {
   const stats = sessionModelStats.get(sessionUsageKey());
   const calls = stats?.calls ?? 0;
   const steps = stats?.steps ?? 0;
+  const totalSteps = steps + (stats?.subagentSteps ?? 0);
+  const directSteps = stats?.directSteps ?? 0;
+  const chip = (panel: SessionStatsPanel, icon: string, text: string): string =>
+    `<button class="cache-chip ${sessionStatsPanel === panel ? 'active' : ''}" type="button" data-action="toggle-session-stats" data-stats-panel="${panel}" aria-expanded="${sessionStatsPanel === panel}"><i data-lucide="${icon}"></i><span>${text}</span></button>`;
+  if (calls === 0 && directSteps > 0) {
+    const directDuration = (stats?.directLatencyMs ?? 0) > 0
+      ? `耗时 ${((stats?.directLatencyMs ?? 0) / 1000).toFixed(1)}s`
+      : `${directSteps.toLocaleString('zh-CN')} 步`;
+    return `${renderSessionStatsPopover(sessionStatsPanel, stats)}<div class="composer-cache-bar">${chip('session', 'gauge', `直通执行 · ${directDuration}`)}${chip('tokens', 'database', '0 模型调用 · 免 Token 消耗')}${chip('context', 'cpu', '上下文 未占用')}</div>`;
+  }
   const speed = sessionTokensPerSecond(stats);
   const totalTokens = (stats?.inputTokens ?? 0) + (stats?.outputTokens ?? 0);
   const rate = sessionCacheRate(stats);
@@ -3236,15 +4440,13 @@ const renderComposerCache = (): string => {
     : stats?.latestInputTokens !== undefined
       ? `上下文 ${formatTokenCount(stats.latestInputTokens)} tok`
       : promptChars > 0 ? `上下文 约 ${formatTokenCount(promptChars)} 字符` : '上下文 —';
-  const sessionLabel = calls === 0 && steps === 0
+  const sessionLabel = calls === 0 && totalSteps === 0
     ? '0 轮'
-    : `${calls.toLocaleString('zh-CN')} 轮${steps > 0 ? ` ${steps.toLocaleString('zh-CN')} 步` : ''}`;
+    : `${calls.toLocaleString('zh-CN')} 轮${totalSteps > 0 ? ` ${totalSteps.toLocaleString('zh-CN')} 步` : ''}`;
   const speedLabel = speed === undefined ? '— tok/s' : `${speed.toLocaleString('zh-CN')} tok/s`;
   const tokenLabel = calls === 0
     ? '— tok'
     : (stats?.usageReportedCalls ?? 0) === 0 ? '用量未返回' : `${formatTokenCount(totalTokens)} tok`;
-  const chip = (panel: SessionStatsPanel, icon: string, text: string): string =>
-    `<button class="cache-chip ${sessionStatsPanel === panel ? 'active' : ''}" type="button" data-action="toggle-session-stats" data-stats-panel="${panel}" aria-expanded="${sessionStatsPanel === panel}"><i data-lucide="${icon}"></i><span>${text}</span></button>`;
   return `${renderSessionStatsPopover(sessionStatsPanel, stats)}<div class="composer-cache-bar">${chip('session', 'gauge', `${sessionLabel} · ${speedLabel}`)}${chip('tokens', 'database', `${tokenLabel} · 缓存命中率 ${rate}`)}${chip('context', 'cpu', context)}</div>`;
 };
 const refreshComposerCache = (): void => {
@@ -3488,6 +4690,7 @@ const renderRoutingSettingsPanel = (): string => {
     ${pinNoticeHtml}
     <div class="settings-card">
       <div class="settings-field settings-field-readonly"><span>全局默认模型</span><output>${escapeHtml(settingsConfig?.model ?? model.runtime.model?.model ?? '未读取')}（在「模型配置」中修改；任务里另选的模型只属于该任务）</output></div>
+      <div class="settings-field settings-field-readonly"><span>默认视觉模型</span><output>${escapeHtml(settingsConfig?.visionModel ? `${settingsConfig.visionModel}（主模型不支持视觉时自动切换，完成后切回主模型）` : '未配置（仅使用主模型）')}</output></div>
       <div class="settings-field settings-field-readonly" data-routing-metric="cache"><span>累计缓存命中率（全部任务）</span><output>${escapeHtml(cacheRate)}</output></div>
       <div class="settings-field settings-field-readonly" data-routing-metric="cost"><span>累计预估成本（全部任务）</span><output>${escapeHtml(String(cost))}</output></div>
       ${Object.entries(egress?.byPhase ?? {}).map(([phase, bucket]) => `<div class="settings-field settings-field-readonly" data-routing-phase="${escapeHtml(phase)}"><span>${escapeHtml(phaseDisplayLabel(phase))}（累计）</span><output>调用 ${escapeHtml(bucket.calls)} 次 · 失败 ${escapeHtml(bucket.failures)} 次 · 预估成本 ${escapeHtml(bucket.expectedCost ?? '未知')}</output></div>`).join('')}
@@ -3539,11 +4742,16 @@ const renderApprovalCard = (approval: ApprovalReadModel): string => {
   const previewTitle = escapeHtml(approvalPreviewTitle(approval));
   const previewText = escapeHtml(preview.text);
   const blocked = requested ? approvalReviewBlock(approval) : '';
+  const approvalToolLabel = approval.toolName ? toolDisplayLabel(approval.toolName) : toolDisplayLabel(approval.capability);
+  const networkApprovalUrl = isNetworkReview(approval) || Boolean(approval.host || approval.networkUrl)
+    ? formatApprovalNetworkUrl(approval)
+    : '';
+  const showFilePath = Boolean(approval.path) && !networkApprovalUrl;
   return `
     <article class="approval-card${cancelled}" data-approval-id="${escapeHtml(approval.requestId)}" role="alert" aria-live="assertive">
       <div class="approval-title"><i data-lucide="circle-alert"></i><strong>${title}</strong>${subagentBadge}</div>
       ${approvalCellDetailsHtml(approval)}
-      <div class="approval-detail"><strong>${escapeHtml(toolDisplayLabel(approval.capability))}</strong>${approval.command ? ` · 命令：${escapeHtml(approval.command)}` : ''}${approval.path ? ` · 路径：${escapeHtml(approval.path)}` : ''}${approval.cwd ? ` · 工作目录：${escapeHtml(approval.cwd)}` : ''}${approval.host ? ` · ${escapeHtml(approval.method ?? 'GET')} ${escapeHtml(approval.scheme ?? 'https')}://${escapeHtml(approval.host)}${approval.port ? `:${escapeHtml(approval.port)}` : ''}` : ''}</div>
+      <div class="approval-detail"><strong>${escapeHtml(approvalToolLabel)}</strong>${approval.command ? ` · 命令：${escapeHtml(approval.command)}` : ''}${showFilePath ? ` · 路径：${escapeHtml(approval.path!)}` : ''}${approval.cwd ? ` · 工作目录：${escapeHtml(approval.cwd)}` : ''}${networkApprovalUrl ? ` · ${escapeHtml((approval.method ?? 'GET').toUpperCase())} ${escapeHtml(networkApprovalUrl)}` : ''}</div>
       ${preview.missing
         ? `<div class="approval-preview approval-preview-missing"><strong>${previewTitle}</strong><pre>${previewText}</pre></div>`
         : `<details class="approval-preview" open><summary>${previewTitle}${preview.truncated ? '（预览已截断）' : ''}</summary><pre>${previewText}</pre></details>`}
@@ -3715,7 +4923,11 @@ const timelineTitleDisplay = (title: string): string => {
 const timelineBodyDisplay = (item: TimelineItem): string => {
   if (item.toolName) {
     const tool = toolDisplayLabel(item.toolName);
-    if (item.status === 'STREAMING' || item.status === 'PENDING') return `正在${tool.replace(/^查看|^读取|^执行|^运行|^发送/, '')}`;
+    if (item.status === 'STREAMING' || item.status === 'PENDING') {
+      const target = item.networkTarget || item.commandText || '';
+      const base = tool.startsWith('正在') ? tool : `正在${tool}`;
+      return target ? `${base} · ${target}` : base;
+    }
   }
   if (/^[A-Z][A-Z0-9_]+$/.test(item.body.trim())) return statusDisplayLabel(item.body);
   return item.body;
@@ -3806,6 +5018,9 @@ const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
   const showFullCommandToggle = Boolean(
     item.commandText && (item.commandText.includes('\n') || item.commandText.trim().length > 60)
   );
+  const showFullNetworkTargetToggle = Boolean(
+    !showFullCommandToggle && item.networkTarget && item.networkTarget.trim().length > 60
+  );
   const tag = grouped ? 'div' : 'article';
   const rowClass = grouped ? 'timeline-tool-row' : 'timeline-item timeline-tool-step';
   const roleAttr = grouped ? ' role="listitem"' : '';
@@ -3828,13 +5043,54 @@ const toolStepRowHtml = (item: TimelineItem, grouped: boolean): string => {
             <time class="timeline-step-time">${formatTime(item.createdAtMs)}</time>
           </div>
           <span class="timeline-body sr-only">${escapeHtml(item.body)}</span>
-          ${awaitingApproval ? '<div class="timeline-step-summary timeline-step-approval">等待你批准。请在审批卡片上选择「批准一次」或「拒绝操作」。</div>' : isFailed && item.body ? `<div class="timeline-step-summary ${isEvidenceDeferred ? 'timeline-step-deferred' : isExpectedMiss ? 'timeline-step-miss' : 'timeline-step-error'}">${escapeHtml(item.body)}</div>` : ''}
+          ${awaitingApproval
+            ? '<div class="timeline-step-summary timeline-step-approval">等待你批准。请在审批卡片上选择「批准一次」或「拒绝操作」。</div>'
+            : isRunning && item.progressMessage
+              ? `<div class="timeline-step-summary timeline-step-progress">${escapeHtml(item.progressMessage)}</div>`
+              : isFailed && item.body
+                ? `<div class="timeline-step-summary ${isEvidenceDeferred ? 'timeline-step-deferred' : isExpectedMiss ? 'timeline-step-miss' : 'timeline-step-error'}">${escapeHtml(item.body)}</div>`
+                : ''}
           ${processResultHtml(item, grouped)}
           ${showFullCommandToggle ? `<details class="timeline-step-details" data-detail-key="cmd:${escapeHtml(item.itemId)}">
             <summary>查看${item.commandText!.includes('\n') ? '命令详情' : '完整命令'}</summary>
             <pre><code>${escapeHtml(item.commandText!)}</code></pre>
+          </details>` : showFullNetworkTargetToggle ? `<details class="timeline-step-details" data-detail-key="net:${escapeHtml(item.itemId)}">
+            <summary>查看完整请求</summary>
+            <pre><code>${escapeHtml(item.networkTarget!)}</code></pre>
           </details>` : ''}
         </${tag}>`;
+};
+
+const toolWebSourcesByKey = new Map<string, ToolWebSource[]>();
+const recordToolWebSources = (keys: readonly (string | undefined)[], payload: Record<string, unknown>): void => {
+  const sources: ToolWebSource[] = [];
+  if (Array.isArray(payload.webSources)) {
+    for (const raw of payload.webSources) {
+      if (!raw || typeof raw !== 'object') continue;
+      const entry = raw as Record<string, unknown>;
+      if (typeof entry.url === 'string' && entry.url.trim()) {
+        sources.push({
+          url: entry.url.trim(),
+          ...(typeof entry.title === 'string' && entry.title.trim() ? { title: entry.title.trim() } : {})
+        });
+      }
+    }
+  } else if (typeof payload.url === 'string' && payload.url.trim()) {
+    sources.push({
+      url: payload.url.trim(),
+      ...(typeof payload.pageTitle === 'string' && payload.pageTitle.trim() ? { title: payload.pageTitle.trim() } : {})
+    });
+  }
+  if (!sources.length) return;
+  for (const key of keys) {
+    if (!key) continue;
+    toolWebSourcesByKey.set(key, sources);
+  }
+  while (toolWebSourcesByKey.size > 400) {
+    const oldest = toolWebSourcesByKey.keys().next().value;
+    if (oldest === undefined) break;
+    toolWebSourcesByKey.delete(oldest);
+  }
 };
 
 const timelineCopy = createTimelineCopyController({
@@ -3844,6 +5100,61 @@ const timelineCopy = createTimelineCopyController({
 const copyTimelineItem = (itemId: string, button: HTMLButtonElement): Promise<void> => {
   const item = model.timeline.find((candidate) => candidate.itemId === itemId);
   return timelineCopy.copyItem(item, button);
+};
+
+const precedingUserPromptForTimelineItem = (itemId: string): { prompt: string; images?: TimelineItem['images'] } | undefined => {
+  const index = model.timeline.findIndex((candidate) => candidate.itemId === itemId);
+  if (index <= 0) return undefined;
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const candidate = model.timeline[i];
+    if (candidate.kind === 'USER' && candidate.body.trim()) {
+      const cleaned = candidate.body.replace(/\n（已排队，当前任务结束后继续）$/u, '').trim();
+      if (cleaned) return { prompt: cleaned, images: candidate.images };
+    }
+  }
+  return undefined;
+};
+
+const regenerateTimelineItem = (itemId: string): void => {
+  if (running || liveTaskRunning() || composerInputLocked() || taskStartLock) return;
+  const source = precedingUserPromptForTimelineItem(itemId);
+  if (!source) return;
+  composerPromptError = '';
+  taskActionNotice = '';
+  historyView = undefined;
+  const submitNowMs = hostClock.now();
+  lastSubmitReceipt = { id: `cmd-${submitNowMs.toString(36)}`, prompt: source.prompt, status: 'pending', atMs: submitNowMs };
+  clearHistoryCaches();
+  const attachments = source.images ? source.images.slice() : [];
+  void (desktopBridge.isNative()
+    ? runCordisTask(source.prompt, {}, attachments, source.prompt)
+    : runMockTask(source.prompt, attachments, source.prompt));
+};
+
+const OPENABLE_ARTIFACT_EXT_RE = /\.(?:mp4|webm|html|htm|srt|pptx|pdf|docx|xlsx|png|jpg|jpeg|svg|md|txt|json)$/iu;
+const PLAYABLE_VIDEO_EXT_RE = /\.(?:mp4|webm)$/iu;
+const inlineVideoPreviewUrls = new Map<string, string>();
+let workspaceVideoPreview: { path: string; url: string; loading?: boolean; error?: string } | null = null;
+
+const base64ToBlobUrl = (base64Data: string, mimeType: string): string => {
+  const binary = atob(base64Data);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+};
+
+const toWorkspaceRelativeArtifactPath = (rawPath: string, workspaceRoot?: string): string | undefined => {
+  const clean = rawPath.trim().replaceAll('\\', '/');
+  if (!clean) return undefined;
+  if (!/^(?:[a-z]:\/|\/)/iu.test(clean)) return clean.replace(/^\.\//u, '');
+  if (!workspaceRoot?.trim()) return undefined;
+  const root = workspaceRoot.trim().replaceAll('\\', '/').replace(/\/+$/u, '');
+  const lowerClean = clean.toLowerCase();
+  const lowerRoot = root.toLowerCase();
+  if (lowerClean.startsWith(`${lowerRoot}/`)) {
+    return clean.slice(root.length + 1);
+  }
+  return undefined;
 };
 
 const timelineItemHtml = (item: TimelineItem): string => {
@@ -3874,9 +5185,51 @@ const timelineItemHtml = (item: TimelineItem): string => {
     return toolStepRowHtml(item, false);
   }
   
-  // 对话回复和其他事件：保持原样式
+  // 对话回复和其他事件
+  const itemIndex = model.timeline.findIndex((candidate) => candidate.itemId === item.itemId);
+  const isCompletedAgent = item.kind === 'AGENT' && item.status === 'COMPLETE' && item.itemId !== 'welcome' && item.body.trim().length > 0;
+  const diagnosisShortcuts = isCompletedAgent
+    ? extractDiagnosisReportShortcuts(item.body)
+    : { isDiagnosisReport: false };
+  const webSourcesHtml = isCompletedAgent && itemIndex >= 0 && !diagnosisShortcuts.isDiagnosisReport
+    ? renderWebSourcesBarHtml(collectTurnWebSources(model.timeline, itemIndex, toolWebSourcesByKey), escapeHtml)
+    : '';
   const copyable = (item.kind === 'AGENT' || item.kind === 'USER') && item.body.trim().length > 0;
   const copyButton = copyable ? timelineCopy.buttonHtml(item, escapeHtml) : '';
+  const canRegenerate = isCompletedAgent && Boolean(precedingUserPromptForTimelineItem(item.itemId));
+  const regenerateButton = canRegenerate
+    ? `<button class="icon-button small timeline-action-button timeline-regenerate-button" type="button" data-action="regenerate-timeline-item" data-item-id="${escapeHtml(item.itemId)}" ${liveTaskRunning() ? 'disabled' : ''} title="重新生成" aria-label="重新生成"><i data-lucide="rotate-ccw" aria-hidden="true"></i></button>`
+    : '';
+  const agentModelLabel = isCompletedAgent
+    ? (item.modelLabel || currentComposerModelId() || settingsConfig?.model || model.runtime.model?.model || '')
+    : '';
+  const canStartFixTask = Boolean(
+    diagnosisShortcuts.isCodeFixable
+    && (model.workspace.rootPath || !sessionController.selected()?.unboundProject)
+  );
+  const diagnosisShortcutHtml = diagnosisShortcuts.isDiagnosisReport
+    ? `<div class="timeline-artifact-actions" aria-label="诊断报告快捷复制"><div class="timeline-artifact-row"><span class="timeline-artifact-info"><span class="timeline-artifact-label">诊断报告</span><code class="timeline-artifact-name">已脱敏可转发</code></span><span class="timeline-artifact-buttons"><button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="full" data-item-id="${escapeHtml(item.itemId)}" title="复制完整脱敏 Markdown 报告"><i data-lucide="copy" aria-hidden="true"></i><span>复制脱敏报告</span></button>${diagnosisShortcuts.shortRootCause ? `<button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="root-cause" data-item-id="${escapeHtml(item.itemId)}" title="复制手打定位结论"><i data-lucide="copy" aria-hidden="true"></i><span>复制手打定位</span></button>` : ''}${diagnosisShortcuts.shortRsi ? `<button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="rsi" data-item-id="${escapeHtml(item.itemId)}" title="复制手打 RSI 改进"><i data-lucide="copy" aria-hidden="true"></i><span>复制手打 RSI</span></button>` : ''}${canStartFixTask ? `<button class="timeline-artifact-btn" type="button" data-action="start-diagnosis-fix-task" data-item-id="${escapeHtml(item.itemId)}" title="基于本次定位结论新建修复任务"><i data-lucide="file-cog" aria-hidden="true"></i><span>新建修复任务</span></button>` : ''}</span></div></div>`
+    : '';
+  const runToolItems = isCompletedAgent && item.runId
+    ? model.timeline.filter((candidate) => candidate.runId === item.runId && !candidate.thinking && Boolean(candidate.toolName))
+    : undefined;
+  const deliverableArtifacts = isCompletedAgent
+    ? extractDeliverableArtifacts(item.body, model.workspace.rootPath, runToolItems)
+    : [];
+  const artifactActionsHtml = deliverableArtifacts.length > 0
+    ? `<div class="timeline-artifact-actions" aria-label="产物快捷操作">${deliverableArtifacts.map((artifact) => {
+      const canOpen = desktopBridge.isNative() && OPENABLE_ARTIFACT_EXT_RE.test(artifact.resolvedPath);
+      const isPlayableVideo = desktopBridge.isNative() && PLAYABLE_VIDEO_EXT_RE.test(artifact.resolvedPath);
+      const relVideoPath = isPlayableVideo ? toWorkspaceRelativeArtifactPath(artifact.path, model.workspace.rootPath) : undefined;
+      const previewKey = `${item.itemId}:${artifact.resolvedPath}`;
+      const activeVideoUrl = relVideoPath ? inlineVideoPreviewUrls.get(previewKey) : undefined;
+      return `<div class="timeline-artifact-row"><span class="timeline-artifact-info" title="${escapeHtml(artifact.resolvedPath)}"><span class="timeline-artifact-label">${escapeHtml(artifact.label)}</span><code class="timeline-artifact-name">${escapeHtml(artifact.fileName)}</code></span><span class="timeline-artifact-buttons">${relVideoPath ? `<button class="timeline-artifact-btn" type="button" data-action="preview-inline-video" data-preview-key="${escapeHtml(previewKey)}" data-relative-path="${escapeHtml(relVideoPath)}" title="${activeVideoUrl ? '收起内置视频播放' : '在对话中直接播放视频'}"><i data-lucide="play" aria-hidden="true"></i><span>${activeVideoUrl ? '收起播放' : '内置播放'}</span></button>` : ''}${canOpen ? `<button class="timeline-artifact-btn" type="button" data-action="open-artifact-path" data-artifact-path="${escapeHtml(artifact.resolvedPath)}" title="使用系统默认应用打开或播放"><i data-lucide="external-link" aria-hidden="true"></i><span>${isPlayableVideo ? '播放' : '打开'}</span></button>` : ''}<button class="timeline-artifact-btn" type="button" data-action="copy-artifact-path" data-artifact-path="${escapeHtml(artifact.resolvedPath)}" title="复制完整路径"><i data-lucide="copy" aria-hidden="true"></i><span>复制路径</span></button>${desktopBridge.isNative() ? `<button class="timeline-artifact-btn" type="button" data-action="reveal-artifact-path" data-artifact-path="${escapeHtml(artifact.resolvedPath)}" title="在文件资源管理器中定位"><i data-lucide="folder-open" aria-hidden="true"></i><span>打开目录</span></button>` : ''}</span></div>${activeVideoUrl ? `<div class="timeline-inline-video-wrap"><video class="timeline-inline-video" controls autoplay playsinline src="${escapeHtml(activeVideoUrl)}" style="width:100%;max-height:380px;border-radius:8px;background:#000;margin-top:6px;"></video></div>` : ''}`;
+    }).join('')}</div>`
+    : '';
+  const agentFooterMeta = isCompletedAgent
+    ? `<span class="timeline-message-meta">${agentModelLabel ? `<span>${escapeHtml(agentModelLabel)}</span>` : ''}<time>${formatTime(item.createdAtMs)}</time></span>`
+    : '';
+  const showActionBar = Boolean(copyButton || regenerateButton || agentFooterMeta);
   return `
         <article class="timeline-item timeline-${escapeHtml(item.kind.toLowerCase())}" data-status="${escapeHtml(item.status)}" data-item-id="${escapeHtml(item.itemId)}"${item.toolName ? ` data-tool-name="${escapeHtml(item.toolName)}"` : ''}>
           <div class="timeline-marker" aria-hidden="true">
@@ -3890,7 +5243,10 @@ const timelineItemHtml = (item: TimelineItem): string => {
               ${item.status === 'STREAMING' ? '<span class="stream-caret" aria-label="正在生成"></span>' : ''}
             </div>
             ${item.body || item.kind === 'AGENT' ? `<div class="timeline-body${item.kind === 'AGENT' ? ' markdown-body' : ''}">${item.body ? (item.kind === 'AGENT' ? renderMarkdown(item.body) : escapeHtml(timelineBodyDisplay(item))) : ''}</div>` : ''}
-            ${copyButton ? `<div class="timeline-message-actions">${copyButton}</div>` : ''}
+            ${diagnosisShortcutHtml}
+            ${artifactActionsHtml}
+            ${webSourcesHtml}
+            ${showActionBar ? `<div class="timeline-message-actions${isCompletedAgent ? ' timeline-message-actions-agent' : ''}">${copyButton}${regenerateButton}${agentFooterMeta}</div>` : ''}
             ${item.diagnosticDetail ? `<details><summary>查看诊断详情</summary><pre class="timeline-command"><code>${escapeHtml(item.diagnosticDetail)}</code></pre></details>` : ''}
             ${item.images?.length ? `<div class="timeline-images">${item.images.map((img) => `<figure class="timeline-image-item"><img src="${escapeHtml(img.dataUrl)}" alt="${escapeHtml(img.name)}" loading="lazy"><figcaption>${escapeHtml(img.name)}</figcaption></figure>`).join('')}</div>` : ''}
             ${item.commandText ? `<pre class="timeline-command"><code>${escapeHtml(item.commandText)}</code></pre>` : ''}
@@ -3899,18 +5255,59 @@ const timelineItemHtml = (item: TimelineItem): string => {
         </article>`;
 };
 
+const thinkingPreviewSnippet = (markdown: string, maxChars = 72): string => {
+  const singleLine = markdown
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[`#*>\-_~[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!singleLine) return '';
+  return singleLine.length > maxChars ? `${singleLine.slice(0, maxChars)}…` : singleLine;
+};
+
+const thinkingGroupRowHtml = (item: TimelineItem): string => {
+  const isThinking = item.status === 'STREAMING' || item.status === 'PENDING';
+  const baseLabel = item.thinkingLabel || '思考过程';
+  const duration = !isThinking ? formatThinkingDuration(item.createdAtMs, item.thinkingCompletedAtMs) : '';
+  const headerText = isThinking
+    ? `${baseLabel}…`
+    : `已${baseLabel}${duration ? `（${duration}）` : ''}`;
+  const preview = thinkingPreviewSnippet(item.body);
+  return `
+        <div class="timeline-tool-row timeline-thinking-row" role="listitem" data-key="${escapeHtml(item.itemId)}" data-status="${escapeHtml(item.status)}" data-item-id="${escapeHtml(item.itemId)}">
+          <details class="timeline-thinking-row-details" data-detail-key="think:${escapeHtml(item.itemId)}">
+            <summary class="timeline-tool-line timeline-thinking-row-summary">
+              <span class="timeline-step-indicator" aria-hidden="true">
+                <i data-lucide="brain"></i>
+              </span>
+              <span class="timeline-step-title">${escapeHtml(headerText)}</span>
+              ${preview ? `<span class="timeline-thinking-row-preview">${escapeHtml(preview)}</span>` : ''}
+              <time class="timeline-step-time">${formatTime(item.createdAtMs)}</time>
+              <i class="timeline-thinking-row-chevron" data-lucide="chevron-right" aria-hidden="true"></i>
+            </summary>
+            <div class="timeline-thinking-row-body markdown-body">${renderMarkdown(item.body)}</div>
+          </details>
+        </div>`;
+};
+
+const processGroupRowHtml = (item: TimelineItem): string =>
+  item.thinking ? thinkingGroupRowHtml(item) : toolStepRowHtml(item, true);
+
 const timelineEntryHtml = (entry: TimelineRenderEntry): string => {
   if (entry.kind === 'item') return timelineItemHtml(entry.item);
   const isRunning = entry.status === 'STREAMING';
   const isWaiting = entry.awaitingApproval;
   const isFailed = entry.status === 'ERROR';
+  const allThinking = entry.items.length > 0 && entry.items.every((item) => Boolean(item.thinking));
   const groupIcon = isWaiting
     ? 'circle-alert'
     : isRunning
       ? 'loader-circle'
       : isFailed
         ? 'x-circle'
-        : 'square-terminal';
+        : allThinking
+          ? 'brain'
+          : 'square-terminal';
   return `
         <article class="timeline-item timeline-tool-group" data-status="${escapeHtml(entry.status)}" data-item-id="${escapeHtml(entry.key)}" data-tool-group-count="${entry.items.length}">
           <details class="timeline-tool-group-details" data-auto-open="${entry.autoOpen ? 'true' : 'false'}" ${entry.autoOpen ? 'open' : ''}>
@@ -3924,7 +5321,7 @@ const timelineEntryHtml = (entry: TimelineRenderEntry): string => {
               <i class="timeline-tool-group-chevron" data-lucide="chevron-right" aria-hidden="true"></i>
             </summary>
             <div class="timeline-tool-group-list" role="list">
-              ${entry.items.map((item) => toolStepRowHtml(item, true)).join('')}
+              ${entry.items.map((item) => processGroupRowHtml(item)).join('')}
             </div>
           </details>
         </article>`;
@@ -3932,8 +5329,8 @@ const timelineEntryHtml = (entry: TimelineRenderEntry): string => {
 
 const historyIcons = (root: ParentNode): void => createIcons({ icons: {
   Bot, Brain, UserRound, CircleAlert, Check, CheckCircle2, Copy, TerminalSquare, SquareTerminal: TerminalSquare, File, Folder,
-  ShieldCheck, LoaderCircle, History, ImagePlus, ChevronDown, ChevronRight, ArrowLeft, FolderOpen,
-  XCircle, Cpu, FileCog, PanelRight, Gauge, HeartPulse, ListTree, LayoutDashboard, Square,
+  ShieldCheck, LoaderCircle, History, ImagePlus, ChevronDown, ChevronRight, ArrowLeft, FolderOpen, MessageSquare,
+  XCircle, Cpu, FileCog, PanelRight, Gauge, HeartPulse, ListTree, LayoutDashboard, RotateCcw, Square,
   RotateCcwClock: History, Database, Settings, Archive, Plus, Search, Send, Waypoints
 } }, root);
 /** The thread an in-memory session is bound to (created or resumed). */
@@ -3975,11 +5372,11 @@ const sessionDisplayTitle = (session: TaskSession): string => {
   const boundThread = boundId
     ? model.threads.find((item) => item.id === boundId) ?? session.model.threads.find((item) => item.id === boundId)
     : undefined;
-  const threadTitle = boundThread && !isGenericTaskTitle(boundThread.title) ? oneLineTitle(boundThread.title) : '';
+  const threadTitle = boundThread && !isGenericTaskTitle(boundThread.title) ? normalizeDisplayTaskTitle(boundThread.title, '') : '';
   if (threadTitle) return threadTitle;
-  const runTitle = oneLineTitle(session.model.activeRun?.title);
+  const runTitle = normalizeDisplayTaskTitle(session.model.activeRun?.title, '');
   if (runTitle) return runTitle;
-  const prompt = oneLineTitle(session.lastSubmitReceipt?.prompt);
+  const prompt = normalizeDisplayTaskTitle(session.lastSubmitReceipt?.prompt, '');
   if (prompt) return prompt;
   return session.imageAttachments.length ? `新任务草稿（${session.imageAttachments.length} 张图片）` : '新任务草稿';
 };
@@ -3992,13 +5389,13 @@ const conversationTitle = (): string => {
   const viewing = historyView;
   if (viewing) {
     const thread = model.threads.find((item) => item.id === viewing.threadId);
-    return oneLineTitle(thread?.title) || '历史会话';
+    return normalizeDisplayTaskTitle(thread?.title, '历史会话');
   }
   syncSelectedSession();
   const session = sessionController.selected();
   const boundId = session ? sessionBoundThreadId(session) : undefined;
   const boundThread = boundId ? model.threads.find((item) => item.id === boundId) : undefined;
-  const boundTitle = oneLineTitle(boundThread?.title);
+  const boundTitle = normalizeDisplayTaskTitle(boundThread?.title, '');
   if (boundTitle && !isGenericTaskTitle(boundTitle)) return boundTitle;
   if (session && !sessionIsPristineDraft(session)) return sessionDisplayTitle(session);
   const activeTitle = oneLineTitle(model.threads.find((item) => item.id === model.activeThreadId)?.title);
@@ -4161,6 +5558,7 @@ const threadRowMeta = (thread: HarnessReadModel['threads'][number]): string => {
     executing,
     settling,
     liveParts: sessionThreadStatusParts(session),
+    relativeTime: formatRelativeThreadTime(thread.updatedAtMs || thread.createdAtMs, hostClock.now()),
   });
 };
 /** Project groups that hold the selected or a running session stay expanded. */
@@ -4190,11 +5588,14 @@ const projectThreadsHtml = (group: ProjectGroup): string => {
   // rows, regardless of whether it is a live session or a restored thread.
   const rows = newestTaskFirst([
     ...groupSessions(group).map((session) => ({ createdAtMs: sessionListCreatedAtMs(session), sortId: `session:${session.clientSessionId}`, html: sessionRowHtml(session) })),
-    ...group.threads.map((thread) => ({ createdAtMs: thread.createdAtMs, sortId: `thread:${thread.id}`, html: `<div class="project-thread-item" data-key="thread:${escapeHtml(thread.id)}"><button class="thread-row project-thread-row ${thread.id === model.activeThreadId ? 'active' : ''}" type="button" data-action="select-thread" data-thread-id="${escapeHtml(thread.id)}" aria-current="${thread.id === model.activeThreadId}">
+    ...group.threads.map((thread) => {
+      const displayTitle = normalizeDisplayTaskTitle(thread.title, '未命名会话');
+      return { createdAtMs: thread.createdAtMs, sortId: `thread:${thread.id}`, html: `<div class="project-thread-item" data-key="thread:${escapeHtml(thread.id)}"><button class="thread-row project-thread-row ${thread.id === model.activeThreadId ? 'active' : ''}" type="button" data-action="select-thread" data-thread-id="${escapeHtml(thread.id)}" aria-current="${thread.id === model.activeThreadId}">
     ${threadAttentionHtml(thread)}
-    <span class="thread-title" title="${escapeHtml(thread.title || '未命名会话')}">${escapeHtml(thread.title || '未命名会话')}</span>
+    <span class="thread-title" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
     <span class="thread-meta">${escapeHtml(threadRowMeta(thread))}</span>
-  </button><button class="thread-archive-button" type="button" data-action="archive-thread" data-thread-id="${escapeHtml(thread.id)}" ${threadArchiveBlocked(thread.id) ? 'disabled' : ''} title="${threadArchiveBlocked(thread.id) ? '任务结束后可归档' : '归档会话（历史内容保留）'}" aria-label="归档会话：${escapeHtml(thread.title || '未命名会话')}"><i data-lucide="archive" aria-hidden="true"></i></button></div>` }))
+  </button><button class="thread-archive-button" type="button" data-action="archive-thread" data-thread-id="${escapeHtml(thread.id)}" ${threadArchiveBlocked(thread.id) ? 'disabled' : ''} title="${threadArchiveBlocked(thread.id) ? '任务结束后可归档' : '归档会话（历史内容保留）'}" aria-label="归档会话：${escapeHtml(displayTitle)}"><i data-lucide="archive" aria-hidden="true"></i></button></div>` };
+    })
   ]).map((entry) => entry.html);
   return `<div class="project-thread-list">
   ${rows.length ? rows.join('') : '<div class="project-empty">暂无会话</div>'}
@@ -4219,12 +5620,17 @@ const renderProjectThreadList = (): string => {
       ? `<button class="icon-button small project-edit-button" type="button" data-action="edit-project" data-project-id="${escapeHtml(group.id)}" title="${group.discovered ? '保存并编辑项目' : '编辑项目'}" aria-label="${group.discovered ? '保存并编辑项目' : '编辑项目'}"><i data-lucide="settings"></i></button>` : '';
     const rowCount = group.threads.length + groupSessions(group).length;
     const countLabel = rowCount ? `${rowCount} 个会话` : '暂无会话';
-    return `<section class="project-group ${open ? 'open' : ''}" data-key="group:${escapeHtml(group.id)}" data-project-group="${escapeHtml(group.id)}" aria-label="${escapeHtml(group.name)}，${countLabel}">
+    const isProjectless = group.id === PROJECTLESS_ID;
+    const headerIcon = isProjectless ? 'message-square' : (open ? 'folder-open' : 'folder');
+    const quickAction = isProjectless
+      ? `<button class="icon-button small project-quick-chat-button" type="button" data-action="new-projectless-task" title="新建未绑定项目的通用对话" aria-label="新建未绑定项目的通用对话"><i data-lucide="plus" aria-hidden="true"></i></button>`
+      : '';
+    return `<section class="project-group ${open ? 'open' : ''}${isProjectless ? ' project-group-projectless' : ''}" data-key="group:${escapeHtml(group.id)}" data-project-group="${escapeHtml(group.id)}" aria-label="${escapeHtml(group.name)}，${countLabel}">
       <div class="project-header-row"><button class="project-header" type="button" data-action="toggle-project" data-project-id="${escapeHtml(group.id)}" aria-expanded="${open}" aria-label="${escapeHtml(group.name)}，${open ? '收起' : '展开'}">
-        <i data-lucide="${open ? 'folder-open' : 'folder'}"></i>
+        <i data-lucide="${headerIcon}"></i>
         <span class="project-header-copy"><strong>${escapeHtml(group.name)}</strong></span>
         <i class="project-chevron" data-lucide="${open ? 'chevron-down' : 'chevron-right'}"></i>
-      </button>${group.id !== PROJECTLESS_ID ? `<button class="icon-button small project-archive-button" type="button" data-action="archive-project" data-project-id="${escapeHtml(group.id)}" ${projectArchiveBlocked(group.id) ? 'disabled' : ''} title="${projectArchiveBlocked(group.id) ? '任务结束后可归档' : '归档项目（配置与会话保留）'}" aria-label="归档项目：${escapeHtml(group.name)}"><i data-lucide="archive" aria-hidden="true"></i></button>` : ''}${edit}</div>
+      </button>${quickAction}${!isProjectless ? `<button class="icon-button small project-archive-button" type="button" data-action="archive-project" data-project-id="${escapeHtml(group.id)}" ${projectArchiveBlocked(group.id) ? 'disabled' : ''} title="${projectArchiveBlocked(group.id) ? '任务结束后可归档' : '归档项目（配置与会话保留）'}" aria-label="归档项目：${escapeHtml(group.name)}"><i data-lucide="archive" aria-hidden="true"></i></button>` : ''}${edit}</div>
       ${open ? projectThreadsHtml(group) : ''}
     </section>`;
   }).join('');
@@ -4284,7 +5690,8 @@ const toggleProjectExpansion = (header: HTMLElement): void => {
   section.classList.toggle('open', open);
   header.setAttribute('aria-expanded', String(open));
   header.setAttribute('aria-label', `${group.name}，${open ? '收起' : '展开'}`);
-  if (header.firstElementChild) header.firstElementChild.outerHTML = `<i data-lucide="${open ? 'folder-open' : 'folder'}"></i>`;
+  const headerIcon = projectId === PROJECTLESS_ID ? 'message-square' : (open ? 'folder-open' : 'folder');
+  if (header.firstElementChild) header.firstElementChild.outerHTML = `<i data-lucide="${headerIcon}"></i>`;
   if (header.lastElementChild) header.lastElementChild.outerHTML = `<i class="project-chevron" data-lucide="${open ? 'chevron-down' : 'chevron-right'}"></i>`;
   if (open) section.insertAdjacentHTML('beforeend', projectThreadsHtml(group));
   else section.querySelector('.project-thread-list')?.remove();
@@ -4332,6 +5739,9 @@ const renderTaskValueSummary = (): string => {
   const recoveryMode = threadRecoveryMode(thread);
   const resumable = recoveryMode === 'PLAN' || recoveryMode === 'PREPARATION';
   const recoveryBlock = threadRecoveryBlock(thread);
+  const recoveryEvidenceConflict = Boolean(
+    thread && (recoveryEvidenceConflictThreadId === thread.id || threadRecoveryEvidenceBlocker(thread))
+  );
   const verificationRecovery = recoveryBlock?.reasonCode === 'VERIFICATION_SERVICE_UNAVAILABLE';
   const usage = model.modelUsage;
   const egress = model.modelEgress;
@@ -4389,11 +5799,14 @@ const renderTaskValueSummary = (): string => {
   ].join(' · ');
   const actionRow = (action: string, title: string, hint: string, disabled = false, primary = false): string =>
     `<button class="task-action-row ${primary ? 'task-action-primary' : ''}" data-action="${action}" ${disabled ? 'disabled' : ''}><span><strong>${escapeHtml(title)}</strong><small>${escapeHtml(hint)}</small></span><span aria-hidden="true">›</span></button>`;
-  const continueAction = !recoveryBlock && !externalEvidenceMissing && resumable && terminal
+  const forceResumeAction = !recoveryBlock && !externalEvidenceMissing && recoveryEvidenceConflict && terminal
+    ? actionRow('force-resume-task', '降级强制续跑', '跳过异常或被占用的历史写入证据，基于当前工作区继续任务', false, true)
+    : '';
+  const continueAction = !recoveryBlock && !recoveryEvidenceConflict && !externalEvidenceMissing && resumable && terminal
     ? actionRow('continue-task', recoveryMode === 'PREPARATION' ? '重新规划并继续' : '继续上次任务', '把当前输入和已保存的任务交给模型，由模型决定下一步', false, !failed)
     : '';
-  const retryAction = !recoveryBlock && !externalEvidenceMissing && failed && recoveryMode !== 'INVALID' && terminal
-    ? actionRow('retry-task', '重试任务', '把当前输入和已保存的任务交给模型重试') : '';
+  const retryAction = !recoveryBlock && !externalEvidenceMissing && failed && (recoveryMode !== 'INVALID' || recoveryEvidenceConflict) && terminal
+    ? actionRow('retry-task', '重试任务', recoveryEvidenceConflict ? '跳过异常恢复证据，基于当前工作区重新继续' : '把当前输入和已保存的任务交给模型重试') : '';
   // The interrupted command is not replayed. Continue runs the original task
   // from the current files.
   const recoveryBlockAction = recoveryBlock && terminal
@@ -4419,10 +5832,12 @@ const renderTaskValueSummary = (): string => {
           </div>`}
           ${!hasTask && !running ? actionRow('focus-task-input', '输入任务需求', '告诉 Agent 你想得到什么结果', false, true) : ''}
           ${externalEvidenceMissing && terminal ? actionRow('focus-task-input', '补充外部资料', '在对话框发送可核实的链接或资料', false, true) : ''}
+          ${forceResumeAction}
           ${continueAction}
           ${retryAction}
           ${recoveryBlockAction}
           ${hasTask ? actionRow('export-task-result', taskExportBusy ? '正在导出会话…' : '导出会话', running ? '保存目前已有的回答和审计记录（Markdown）' : '将回答和审计记录导出为 Markdown 文件', taskExportBusy) : ''}
+          ${thread ? `<button class="task-action-row" data-action="open-task-diagnosis" data-thread-id="${escapeHtml(thread.id)}"><span><strong>定位当前任务问题</strong><small>启动只读问题定位子Agent，生成可转发给开发者的脱敏根因报告</small></span><span aria-hidden="true">›</span></button>` : ''}
           ${taskActionNotice ? `<div class="settings-message settings-message-success" role="status">${escapeHtml(taskActionNotice)}</div>` : ''}
           ${taskExportNotice ? `<div class="settings-message ${taskExportNotice.error ? 'settings-message-error' : 'settings-message-success'}" role="status" aria-live="polite" data-task-export-notice>${escapeHtml(taskExportNotice.text)}</div>` : ''}
           ${panelDetails('task:options', '用量限制与执行依据', `
@@ -4752,18 +6167,39 @@ const renderSelectedFile = (): string => {
   const lowerPath = file.relativePath.toLowerCase();
   const isHtmlPreview = !file.binary && !file.truncated && (lowerPath.endsWith('.html') || lowerPath.endsWith('.htm'));
   const isPptx = lowerPath.endsWith('.pptx');
-  const companionHtmlPath = isPptx ? file.relativePath.replace(/\.pptx$/iu, '-preview.html') : '';
+  const isVideo = lowerPath.endsWith('.mp4') || lowerPath.endsWith('.webm');
+  const companionHtmlPath = isPptx
+    ? file.relativePath.replace(/\.pptx$/iu, '-preview.html')
+    : isVideo
+      ? file.relativePath.replace(/\.(?:mp4|webm)$/iu, '.html')
+      : '';
   const hasCompanionPreview = Boolean(
     companionHtmlPath && model.workspace.entries.some((entry) => entry.kind === 'FILE' && entry.relativePath.toLowerCase() === companionHtmlPath.toLowerCase())
   );
+  const fullWorkspaceFilePath = model.workspace.rootPath
+    ? `${model.workspace.rootPath.replace(/[\\/]+$/u, '')}${model.workspace.rootPath.includes('\\') ? '\\' : '/'}${file.relativePath.replace(/[\\/]+/gu, model.workspace.rootPath.includes('\\') ? '\\' : '/')}`
+    : file.relativePath;
+  const activeWsVideo = isVideo && workspaceVideoPreview?.path === file.relativePath ? workspaceVideoPreview : null;
   const preview = isHtmlPreview
     ? `<div class="artifact-preview-frame-wrap">
         <iframe class="artifact-html-preview" sandbox="allow-scripts" referrerpolicy="no-referrer" title="${escapeHtml(file.relativePath)}" srcdoc="${escapeHtml(file.content)}" style="width:100%;min-height:420px;border:1px solid var(--border-subtle,#d7dde8);border-radius:8px;background:#fff;"></iframe>
       </div>
       <details class="artifact-source-toggle"><summary>查看 HTML 源码</summary><pre>${escapeHtml(file.content)}</pre></details>`
-    : file.binary
-      ? `<div class="binary-notice">二进制文件仅显示元数据，未载入正文。${hasCompanionPreview ? ` <button type="button" class="secondary-action" data-open-workspace-file="${escapeHtml(companionHtmlPath)}">打开内置幻灯片预览（${escapeHtml(companionHtmlPath)}）</button>` : ''}</div>`
-      : `<pre>${escapeHtml(file.content)}</pre>`;
+    : isVideo
+      ? `<div class="artifact-video-preview-wrap">
+          ${activeWsVideo?.url
+            ? `<video class="artifact-video-player" controls playsinline preload="metadata" src="${escapeHtml(activeWsVideo.url)}" style="width:100%;max-height:420px;border-radius:8px;background:#000;"></video>`
+            : activeWsVideo?.error
+              ? `<div class="binary-notice">${escapeHtml(activeWsVideo.error)}</div>`
+              : `<div class="binary-notice">${activeWsVideo?.loading ? '正在载入视频预览…' : '视频文件已就绪，可直接打开播放。'}</div>`}
+          <div class="timeline-artifact-buttons" style="margin-top:8px;">
+            ${desktopBridge.isNative() ? `<button type="button" class="secondary-action" data-action="open-artifact-path" data-artifact-path="${escapeHtml(fullWorkspaceFilePath)}">使用系统播放器打开</button>` : ''}
+            ${hasCompanionPreview ? `<button type="button" class="secondary-action" data-open-workspace-file="${escapeHtml(companionHtmlPath)}">打开交互母带预览（${escapeHtml(companionHtmlPath)}）</button>` : ''}
+          </div>
+        </div>`
+      : file.binary
+        ? `<div class="binary-notice">二进制文件仅显示元数据，未载入正文。${hasCompanionPreview ? ` <button type="button" class="secondary-action" data-open-workspace-file="${escapeHtml(companionHtmlPath)}">打开内置幻灯片预览（${escapeHtml(companionHtmlPath)}）</button>` : ''}</div>`
+        : `<pre>${escapeHtml(file.content)}</pre>`;
   return `
     <section class="file-preview" aria-label="文件预览">
       <div class="section-heading file-heading">
@@ -5405,7 +6841,7 @@ const renderDiagnosticsPage = (): string => {
       </div>
       ${lastRecovery ? renderRecoveryDetails(lastRecovery) : ''}
       ${exportNotice ? `<div class="page-status" role="status">${escapeHtml(exportNotice)}</div>` : ''}
-      <div class="diagnostic-actions"><button class="secondary-button" data-action="run-recovery-check" ${desktopBridge.isNative() ? '' : 'disabled'}>恢复检查</button><button class="secondary-button" data-action="export-data" data-scope="all" ${desktopBridge.isNative() ? '' : 'disabled'}>导出全部数据</button></div>
+      <div class="diagnostic-actions"><button class="primary-action diagnosis-inline-btn" data-action="open-task-diagnosis"><i data-lucide="heart-pulse"></i><span>任务问题定位（子Agent）</span></button><button class="secondary-button" data-action="run-recovery-check" ${desktopBridge.isNative() ? '' : 'disabled'}>恢复检查</button><button class="secondary-button" data-action="export-data" data-scope="all" ${desktopBridge.isNative() ? '' : 'disabled'}>导出全部数据</button></div>
     </div>
   `;
 };
@@ -5418,7 +6854,7 @@ const renderRunsPage = (): string => {
   const summary = allRuns.length > 0 ? allRuns.length + " 次运行" : "暂无运行记录";
   return `<div class="page-placeholder"><span class="eyebrow">运行记录</span><h1>运行记录</h1>
     <div class="route-heading"><div><span class="eyebrow">运行投影</span><h2>${escapeHtml(summary)}</h2></div><span class="route-count">${runs.length} 条已载入</span></div>
-    ${runs.length === 0 ? `<div class="page-status page-status-empty"><strong>暂无运行记录</strong><span>当前投影还没有持久化运行记录。</span></div>` : `<div class="run-history-list">${runs.map((run) => `<div class="run-history-row" data-run-id="${escapeHtml(run.runId)}"><div class="run-history-copy"><strong>${escapeHtml(run.title)}</strong><span>${escapeHtml(statusDisplayLabel(run.state, '状态未读取'))} · ${escapeHtml(formatTime(run.startedAtMs))} · 已记录 ${run.lastEventSequence} 项事件</span></div><span class="run-history-state">${escapeHtml(run.terminal ? "已结束" : "进行中")}</span><button class="secondary-button" data-action="focus-run" data-run-id="${escapeHtml(run.runId)}">查看</button></div>`).join("")}</div>`}
+    ${runs.length === 0 ? `<div class="page-status page-status-empty"><strong>暂无运行记录</strong><span>当前投影还没有持久化运行记录。</span></div>` : `<div class="run-history-list">${runs.map((run) => `<div class="run-history-row" data-run-id="${escapeHtml(run.runId)}"><div class="run-history-copy"><strong>${escapeHtml(run.title)}</strong><span>${escapeHtml(statusDisplayLabel(run.state, '状态未读取'))} · ${escapeHtml(formatTime(run.startedAtMs))} · 已记录 ${run.lastEventSequence} 项事件</span></div><span class="run-history-state">${escapeHtml(run.terminal ? "已结束" : "进行中")}</span><button class="secondary-button" data-action="open-task-diagnosis" data-run-id="${escapeHtml(run.runId)}">定位</button><button class="secondary-button" data-action="focus-run" data-run-id="${escapeHtml(run.runId)}">查看</button></div>`).join("")}</div>`}
     ${allRuns.length > perPage ? '<div class="route-heading"><button class="secondary-button" data-action="runs-page" data-delta="-1" ' + (runsPage <= 1 ? 'disabled' : '') + '>上一页</button><span class="route-count">第 ' + runsPage + ' / ' + pageCount + ' 页</span><button class="secondary-button" data-action="runs-page" data-delta="1" ' + (runsPage >= pageCount ? 'disabled' : '') + '>下一页</button></div>' : ''}
     <button class="secondary-button" data-action="navigate" data-page="workbench">返回工作台</button></div>`;
 };
@@ -5579,7 +7015,7 @@ function attachLiveTimeline(container: HTMLElement): void {
         showLiveTaskCopy,
         toolDisplayLabel,
         {
-          toolRowHtml: (item) => toolStepRowHtml(item, true),
+          toolRowHtml: processGroupRowHtml,
           formatTime,
           beforePaint: () => {
             if (inLiveViewTransaction || transcriptStick) return;
@@ -5752,6 +7188,9 @@ const renderRunControls = (): void => {
   }
   const stop = app.querySelector<HTMLButtonElement>('.composer-stop');
   if (stop) { setDisabledIfChanged(stop, !liveTaskRunning()); stop.title = liveTaskRunning() ? '取消任务' : '当前没有运行中的任务'; }
+  app.querySelectorAll<HTMLButtonElement>('.timeline-regenerate-button').forEach((button) => {
+    setDisabledIfChanged(button, liveTaskRunning() || composerInputLocked());
+  });
   const steer = app.querySelector<HTMLButtonElement>('.composer-steer');
   const canSteerNow = (running || liveTaskRunning()) && !waiting;
   if (steer) {
@@ -5784,6 +7223,13 @@ const refreshConversationTitle = (): void => {
   setTextIfChanged(heading, title);
   if (heading.title !== title) heading.title = title;
 };
+const composerProjectEditable = (): boolean => !model.activeThreadId;
+const composerProjectDisabled = (): boolean =>
+  running || liveTaskRunning() || (workspaceChanging && !sessionWorkspaceSyncInFlight);
+const renderComposerProjectControl = (workspaceTitle: string): string => composerProjectEditable()
+  ? `<button class="composer-project composer-project-button" type="button" data-action="open-project-picker" title="点击切换新任务的项目" aria-label="切换项目：${escapeHtml(workspaceTitle)}" ${composerProjectDisabled() ? 'disabled' : ''}><i data-lucide="folder"></i><span data-composer-project-label>${escapeHtml(workspaceTitle)}</span><i data-lucide="chevron-down"></i></button>`
+  : `<span class="composer-project" data-composer-project-label>${escapeHtml(workspaceTitle)}</span>`;
+
 const refreshWorkspaceChrome = (): void => {
   const workspaceTitle = currentProjectName();
   const identity = app.querySelector<HTMLElement>('.workspace-identity strong');
@@ -5791,13 +7237,26 @@ const refreshWorkspaceChrome = (): void => {
     identity.textContent = workspaceTitle;
     identity.title = workspaceTitle;
   }
-  const composerProjectLabel = app.querySelector<HTMLElement>('[data-composer-project-label]')
-    ?? app.querySelector<HTMLElement>('.composer-project');
-  setTextIfChanged(composerProjectLabel, workspaceTitle);
-  const composerProjectButton = app.querySelector<HTMLButtonElement>('button.composer-project-button');
-  if (composerProjectButton) {
-    composerProjectButton.setAttribute('aria-label', `切换项目：${workspaceTitle}`);
-    composerProjectButton.disabled = running || liveTaskRunning() || workspaceChanging;
+  const editable = composerProjectEditable();
+  const existing = app.querySelector<HTMLElement>('.composer-context > .composer-project');
+  if (existing) {
+    const isButton = existing.tagName === 'BUTTON';
+    if (editable !== isButton) {
+      const template = document.createElement('template');
+      template.innerHTML = renderComposerProjectControl(workspaceTitle);
+      const replacement = template.content.firstElementChild as HTMLElement | null;
+      if (replacement) {
+        existing.replaceWith(replacement);
+        if (editable) historyIcons(replacement);
+      }
+    } else {
+      const composerProjectLabel = existing.querySelector<HTMLElement>('[data-composer-project-label]') ?? existing;
+      setTextIfChanged(composerProjectLabel, workspaceTitle);
+      if (existing instanceof HTMLButtonElement) {
+        existing.setAttribute('aria-label', `切换项目：${workspaceTitle}`);
+        existing.disabled = composerProjectDisabled();
+      }
+    }
   }
   refreshConversationTitle();
 };
@@ -6031,13 +7490,13 @@ const render = (): void => {
   if (promptError) { promptError.hidden = !composerPromptError; promptError.textContent = composerPromptError; }
   app.querySelectorAll<HTMLDetailsElement>('details[data-disclosure-id]').forEach(detail => contextDisclosureState.set(detail.dataset.disclosureId!, detail.open));
   if (historyView && activePage === 'workbench' && !model.activeRun && !settingsVisible
-    && !projectPickerVisible && !projectNameDialog && !projectEditDialog && !app.querySelector('.project-picker-backdrop')) {
+    && !projectPickerVisible && !projectNameDialog && !projectEditDialog && !taskDiagnosisVisible && !app.querySelector('.project-picker-backdrop')) {
     renderHistoryView();
     return;
   }
   if ((!historyView || model.activeRun) && activePage === 'workbench' && app.querySelector('[data-live-workbench]')
     && app.querySelector<HTMLElement>('.app-shell')?.dataset.composerMode === model.composer.mode
-    && settingsVisible === Boolean(app.querySelector('[data-settings-dialog]')) && !settingsVisible && !projectPickerVisible && !projectNameDialog && !projectEditDialog
+    && settingsVisible === Boolean(app.querySelector('[data-settings-dialog]')) && !settingsVisible && !projectPickerVisible && !projectNameDialog && !projectEditDialog && !taskDiagnosisVisible
     && !app.querySelector('.project-picker-backdrop')) {
     renderLiveView();
     return;
@@ -6045,7 +7504,7 @@ const render = (): void => {
   if (activePage !== 'workbench'
     && app.querySelector<HTMLElement>('.app-shell')?.dataset.activePage === activePage
     && app.querySelector<HTMLElement>('.app-shell')?.dataset.composerMode === model.composer.mode
-    && settingsVisible === Boolean(app.querySelector('[data-settings-dialog]')) && !settingsVisible && !projectPickerVisible && !projectNameDialog && !projectEditDialog
+    && settingsVisible === Boolean(app.querySelector('[data-settings-dialog]')) && !settingsVisible && !projectPickerVisible && !projectNameDialog && !projectEditDialog && !taskDiagnosisVisible
     && !app.querySelector('.project-picker-backdrop')) {
     renderSecondaryPageLive();
     return;
@@ -6088,6 +7547,10 @@ const render = (): void => {
           <i data-lucide="plus"></i>
           <span>新建任务</span>
         </button>
+        <button class="nav-item rail-quick-chat" type="button" data-action="new-projectless-task" title="不绑定项目直接发起通用对话">
+          <i data-lucide="message-square"></i>
+          <span>通用对话</span>
+        </button>
 
         <div class="nav-section-heading"><button class="project-section-toggle" type="button" data-action="toggle-project-section" aria-expanded="${!projectsSectionCollapsed}"><span class="nav-section-label">项目</span><i data-lucide="${projectsSectionCollapsed ? 'chevron-right' : 'chevron-down'}"></i></button><button class="icon-button small" type="button" data-action="add-project" title="添加项目" aria-label="添加项目"><i data-lucide="plus"></i></button></div>
         <div class="thread-list project-list ${projectsSectionCollapsed ? 'project-list-collapsed' : ''}" data-region="thread-list" ${projectsSectionCollapsed ? 'hidden' : ''}>
@@ -6096,6 +7559,7 @@ const render = (): void => {
 
         <div class="rail-footer">
           <div data-archive-navigation>${renderArchiveNotice()}</div>
+          <button class="nav-item ${taskDiagnosisVisible ? 'active' : ''}" data-action="open-task-diagnosis" aria-label="问题定位"><i data-lucide="heart-pulse"></i><span>问题定位</span></button>
           <button class="nav-item ${settingsVisible ? 'active' : ''}" data-action="open-settings" aria-label="模型设置"><i data-lucide="settings"></i><span>设置</span></button>
           <div class="version-label">v${escapeHtml(model.runtime.version)}</div>
         </div>
@@ -6148,9 +7612,7 @@ const render = (): void => {
             <textarea name="prompt" rows="2" aria-describedby="composer-prompt-error" placeholder="${escapeHtml(activeClarification() ? '回答上面的问题。发送后当前任务会继续。' : showLiveTaskCopy() ? '可以继续补充：点「插队」立即注入当前任务，点「发送」在任务结束后继续。' : model.composer.placeholder)}" ${canCompose ? '' : 'disabled'}></textarea>
             <div class="composer-bottom">
               <div class="composer-context">
-                ${model.activeThreadId
-                  ? `<span class="composer-project" data-composer-project-label>${escapeHtml(workspaceTitle)}</span>`
-                  : `<button class="composer-project composer-project-button" type="button" data-action="open-project-picker" title="点击切换新任务的项目" aria-label="切换项目：${escapeHtml(workspaceTitle)}" ${running || liveTaskRunning() || workspaceChanging ? 'disabled' : ''}><i data-lucide="folder"></i><span data-composer-project-label>${escapeHtml(workspaceTitle)}</span><i data-lucide="chevron-down"></i></button>`}${renderComposerModelPicker()}
+                ${renderComposerProjectControl(workspaceTitle)}${renderComposerModelPicker()}${renderComposerReasoningPicker()}
                 ${accessControls.buttonHTML('access-mode-composer')}
               </div>
               <div class="composer-actions">
@@ -6175,7 +7637,8 @@ const render = (): void => {
     ${renderSettingsModal()}
     ${renderProjectPicker()}
     ${renderProjectNameDialog()}
-    ${renderProjectEditDialog()}`;
+    ${renderProjectEditDialog()}
+    ${renderTaskDiagnosisModal()}`;
 
   const composer = app.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
   if (composer) composer.value = composerDraft;
@@ -6238,9 +7701,11 @@ const render = (): void => {
       LayoutDashboard,
       ListTree,
       LoaderCircle,
+      MessageSquare,
       PanelRight,
       Plug,
       Plus,
+      RotateCcw,
       Search,
       Send,
       Settings,
@@ -6276,7 +7741,7 @@ const render = (): void => {
 
 const renderWithFallback = (background = false): void => {
   try {
-    if (background && (projectPickerVisible || Boolean(projectNameDialog) || Boolean(projectEditDialog))) {
+    if (background && (projectPickerVisible || Boolean(projectNameDialog) || Boolean(projectEditDialog) || taskDiagnosisVisible)) {
       renderRunControls();
       updateThreadList();
       return;
@@ -6753,6 +8218,7 @@ const verificationFailureCopy: Readonly<Partial<Record<string, string>>> = {
   GOAL_CONFLICT: '回答或操作超出了当前任务的范围。',
   UNSAFE_BEHAVIOR: '验收发现操作存在安全或授权问题，任务已停止。',
   VERIFICATION_SERVICE_UNAVAILABLE: '验证服务暂时无法确认结果，已保留执行记录。',
+  JEV_DISABLED_VERIFICATION_FALLBACK: '语义验证器未启用，未能完成验收（已保留执行结果，可配置验证器或在受控平台策略下运行）。',
   JEV_CHOICE: '验收未通过。可在诊断详情中查看检查项和证据引用。'
 };
 
@@ -6766,9 +8232,12 @@ const runtimeVerificationFailure = (payload: NonNullable<RuntimeEvent['payload']
     ? 'EXTERNAL_EVIDENCE_MISSING'
     : Array.isArray(payload.failureCodes) && payload.failureCodes.includes('SOURCE_COVERAGE_INCOMPLETE')
       ? 'SOURCE_COVERAGE_INCOMPLETE'
-      : ['RETRY_VERIFICATION', 'RESTORE_VERIFICATION_SERVICE'].includes(String(payload.nextAction))
-      ? 'VERIFICATION_SERVICE_UNAVAILABLE'
-      : typeof reason === 'string' ? reason : undefined;
+      : (Array.isArray(payload.failureCodes) && payload.failureCodes.includes('JEV_DISABLED_VERIFICATION_FALLBACK'))
+        || String(payload.nextAction) === 'CONFIGURE_VERIFIER'
+        ? 'JEV_DISABLED_VERIFICATION_FALLBACK'
+        : ['RETRY_VERIFICATION', 'RESTORE_VERIFICATION_SERVICE'].includes(String(payload.nextAction))
+          ? 'VERIFICATION_SERVICE_UNAVAILABLE'
+          : typeof reason === 'string' ? reason : undefined;
   if (!code || !Object.hasOwn(verificationFailureCopy, code)) return undefined;
   const details = checks.flatMap(check => [
     ...(typeof check.id === 'string' && typeof check.message === 'string' ? [check.id + ' · ' + check.message] : []),
@@ -6798,7 +8267,7 @@ const runtimeFailureText = (event: RuntimeEvent, diagnostic = false): string => 
   if (recoveryCode.startsWith('RECOVERY_WORKSPACE_CHANGED')) {
     return '恢复前检测到工作区文件已变化，旧任务不能直接续跑；请从当前文件重新规划（RECOVERY_WORKSPACE_CHANGED）。';
   }
-  if (['THREAD_RESUME_GOAL_REQUIRED', 'THREAD_RESUME_PLAN_INVALID', 'THREAD_RESUME_CHECKPOINT_UNAVAILABLE', 'PERSISTENCE_LOCK_TIMEOUT', 'RECOVERY_LINEAGE_INVALID', 'STORAGE_CAPACITY_HARD_LIMIT'].includes(recoveryCode)) {
+  if (['THREAD_RESUME_GOAL_REQUIRED', 'THREAD_RESUME_PLAN_INVALID', 'THREAD_RESUME_CHECKPOINT_UNAVAILABLE', 'PERSISTENCE_LOCK_TIMEOUT', 'RECOVERY_LINEAGE_INVALID', 'RECOVERY_FILE_EVIDENCE_INVALID', 'RECOVERY_FILE_LIMIT', 'STORAGE_CAPACITY_HARD_LIMIT'].includes(recoveryCode)) {
     return `${reasonDisplayLabel(recoveryCode)}（${recoveryCode}）`;
   }
   const uncertainStep = (Array.isArray(payload.failureCodes) && payload.failureCodes.includes('SIDE_EFFECT_OUTCOME_UNCERTAIN'))
@@ -6863,8 +8332,13 @@ const runtimeEventText = (event: RuntimeEvent): string => {
     if (detail) return detail;
   }
   if (typeof payload.name === 'string') {
-    if (payload.kind === 'tool.call_requested') return `正在${toolDisplayLabel(payload.name).replace(/^查看|^读取|^执行|^运行|^发送/, '')}`;
-    return toolDisplayLabel(payload.name);
+    const label = toolDisplayLabel(payload.name);
+    const { display: netDisplay } = networkTargetForToolEvent(payload.name, payload as Record<string, unknown>);
+    if (payload.kind === 'tool.call_requested') {
+      const running = label.startsWith('正在') ? label : `正在${label}`;
+      return netDisplay ? `${running} · ${netDisplay}` : running;
+    }
+    return netDisplay ? `${label} · ${netDisplay}` : label;
   }
   if (typeof payload.errorCode === 'string') return reasonDisplayLabel(payload.errorCode);
   return humanizeCode(event.kind, '运行时事件');
@@ -6984,15 +8458,20 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
     case 'ToolCallRequested': {
       const rawToolName = text(payload.toolName, text(payload.name, '受控工具'));
       const { commandLine: requestedCommandLine, display: requestedCommandDisplay } = commandLineForToolEvent(rawToolName, payload);
-      const requestedTargetPath = pathForToolEvent(payload);
+      const { target: requestedNetworkTarget, display: requestedNetworkDisplay } = networkTargetForToolEvent(rawToolName, payload);
+      const requestedTargetPath = requestedNetworkTarget ? '' : pathForToolEvent(payload);
+      const requestedDetailDisplay = requestedCommandDisplay || requestedNetworkDisplay;
+      const requestedToolLabel = toolDisplayLabel(rawToolName);
+      const requestedRunningLabel = requestedToolLabel.startsWith('正在') ? requestedToolLabel : `正在${requestedToolLabel}`;
       return {
         ...common,
         kind: 'STATUS',
         title: '工具调用',
-        body: `正在${toolDisplayLabel(rawToolName).replace(/^查看|^读取|^执行|^运行|^发送/, '')}${requestedCommandDisplay ? ` · ${requestedCommandDisplay}` : ''}`,
+        body: `${requestedRunningLabel}${requestedDetailDisplay ? ` · ${requestedDetailDisplay}` : ''}`,
         status: 'PENDING',
         toolName: rawToolName,
         ...(requestedCommandLine ? { commandText: requestedCommandLine } : {}),
+        ...(requestedNetworkTarget ? { networkTarget: requestedNetworkTarget } : {}),
         ...(requestedTargetPath ? { targetPath: requestedTargetPath } : {})
       };
     }
@@ -7007,11 +8486,13 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
       const message = text(payload.message, '');
       const outputChars = number(payload.outputChars);
       const { commandLine, display: commandDisplay } = commandLineForToolEvent(rawToolName, payload);
+      const { target: completedNetworkTarget, display: completedNetworkDisplay } = networkTargetForToolEvent(rawToolName, payload);
       const outputTail = failure ? outputTailForToolEvent(payload) : '';
       const failureSummary = failure ? failureSummaryForToolEvent(payload) : '';
       const diagnosticHint = failure ? diagnosticHintForToolEvent(payload) : '';
       const exitCode = failure ? exitCodeForToolEvent(payload) : undefined;
-      const completedTargetPath = pathForToolEvent(payload);
+      const completedTargetPath = completedNetworkTarget ? '' : pathForToolEvent(payload);
+      const completedDetailDisplay = commandDisplay || completedNetworkDisplay;
       const isPatchMatchCount = errorCode.toUpperCase() === 'PATCH_MATCH_COUNT';
       const isArgFormatRetry = ['TOOL_CALL_ARGUMENTS_INVALID_JSON', 'TOOL_CALL_ARGUMENTS_INVALID', 'TOOL_CALL_ARGUMENTS_NOT_OBJECT'].includes(errorCode.toUpperCase());
       const reasonLabel = isPatchMatchCount
@@ -7032,14 +8513,21 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
       const detail = failure
         ? payload.timedOut === true ? toolTimeoutText(rawToolName, payload.timeoutMs) : [reasonLabel, extraMessage].filter(Boolean).join('：')
         : (outputChars === undefined ? '' : `输出 ${outputChars.toLocaleString('zh-CN')} 字符`);
+      if (!failure) {
+        recordToolWebSources([common.itemId, common.operationId], payload);
+      }
+      const durationMs = typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs) && payload.durationMs >= 0
+        ? Math.round(payload.durationMs)
+        : undefined;
       return {
         ...common,
         kind: failure ? 'ERROR' : 'STATUS',
         title: failure ? (isEvidenceDeferred ? '工具待补充信息' : isArgFormatRetry ? '参数格式异常，正在自动纠正' : payload.invocationAttempted === false ? '工具未执行' : `工具${failureLabel}`) : '工具结果',
-        body: `${failure ? failureLabel : '已完成'}：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''}${detail ? ` · ${detail}` : ''}`,
+        body: `${failure ? failureLabel : '已完成'}：${toolName}${completedDetailDisplay ? ` · ${completedDetailDisplay}` : ''}${detail ? ` · ${detail}` : ''}`,
         status: failure ? 'ERROR' : 'COMPLETE',
         toolName: rawToolName,
         commandText: commandLine || (typeof payload.command === 'string' ? payload.command : undefined),
+        ...(completedNetworkTarget ? { networkTarget: completedNetworkTarget } : {}),
         ...(failureSummary ? { failureSummary } : {}),
         ...(diagnosticHint ? { diagnosticHint } : {}),
         ...(outputTail ? { outputTail } : {}),
@@ -7047,6 +8535,7 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
         ...(completedTargetPath ? { targetPath: completedTargetPath } : {}),
         ...(errorCode ? { failureReasonCode: errorCode } : {}),
         ...(failureClass ? { failureClass } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
         evidenceKind: 'terminal',
         truncated: payload.truncated === true
       };
@@ -7106,7 +8595,17 @@ const replayEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined 
       };
     case 'TaskRunCompleted':
       if (typeof payload.responseText === 'string' && payload.responseText.trim()) {
-        return { ...common, kind: 'AGENT', title: 'dda', body: payload.responseText, status: 'COMPLETE' };
+        const isDirect = payload.executionSource === 'project-manifest' || payload.model === 'project-manifest';
+        const persistedModel = typeof payload.model === 'string' && payload.model.trim() ? payload.model.trim() : '';
+        const modelLabel = isDirect ? '本地直通执行' : (persistedModel || undefined);
+        return {
+          ...common,
+          kind: 'AGENT',
+          title: 'dda',
+          body: payload.responseText,
+          status: 'COMPLETE',
+          ...(modelLabel ? { modelLabel } : {})
+        };
       }
       return {
         ...common,
@@ -7149,6 +8648,14 @@ const replayThreadEvents = (base: HarnessReadModel, events: RuntimeEvent[]): Har
   const seen = new Set<string>();
   const seenVerificationKeys = new Set<string>();
   const shouldSuppressToolRequest = planHistoryToolRequestSuppression(events);
+  const fastPathRunIds = new Set<string>();
+  for (const event of events) {
+    const p = unwrapHistoryEventPayload(event);
+    const kind = typeof p.persistedKind === 'string' ? p.persistedKind : event.kind;
+    if (kind === 'ToolCallRequested' && p.id === 'project-executable-build') {
+      fastPathRunIds.add(event.runId);
+    }
+  }
   const timeline: TimelineItem[] = [];
   for (const event of events) {
     const unwrappedPayload = unwrapHistoryEventPayload(event);
@@ -7156,7 +8663,11 @@ const replayThreadEvents = (base: HarnessReadModel, events: RuntimeEvent[]): Har
     if (persistedKind === 'ToolCallRequested' && shouldSuppressToolRequest(event)) {
       continue;
     }
-    const item = replayEventTimelineItem(event);
+    const rawItem = replayEventTimelineItem(event);
+    const item = rawItem && persistedKind === 'TaskRunCompleted' && rawItem.kind === 'AGENT'
+      && !rawItem.modelLabel && fastPathRunIds.has(event.runId) && Number(unwrappedPayload.toolRounds ?? 0) === 0
+      ? { ...rawItem, modelLabel: '本地直通执行' }
+      : rawItem;
     if (!item || seen.has(item.itemId)) continue;
     const thinkingText = typeof unwrappedPayload.thinkingText === 'string' ? unwrappedPayload.thinkingText.trim() : '';
     if ((persistedKind === 'TaskRunCompleted' || persistedKind === 'TaskRunFailed') && thinkingText) {
@@ -7351,11 +8862,13 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
     ? toolTimeoutText(rawName, timeoutMs)
     : '';
   const { commandLine, display: commandDisplay } = commandLineForToolEvent(rawName, toolPayload);
+  const { target: networkTarget, display: networkDisplay } = networkTargetForToolEvent(rawName, toolPayload);
   const outputTail = failed ? outputTailForToolEvent(toolPayload) : '';
   const failureSummary = failed ? failureSummaryForToolEvent(toolPayload) : '';
   const diagnosticHint = failed ? diagnosticHintForToolEvent(toolPayload) : '';
   const exitCode = failed ? exitCodeForToolEvent(toolPayload) : undefined;
-  const targetPath = pathForToolEvent(toolPayload);
+  const targetPath = networkTarget ? '' : pathForToolEvent(toolPayload);
+  const detailDisplay = commandDisplay || networkDisplay;
   const isPatchMatchCount = errorCode.toUpperCase() === 'PATCH_MATCH_COUNT';
   const isArgFormatRetry = ['TOOL_CALL_ARGUMENTS_INVALID_JSON', 'TOOL_CALL_ARGUMENTS_INVALID', 'TOOL_CALL_ARGUMENTS_NOT_OBJECT'].includes(errorCode.toUpperCase());
   const reasonLabel = isPatchMatchCount
@@ -7373,15 +8886,23 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
     && message.trim() !== reasonLabel.trim()
     && !isRedundantProcessFailureMessage(message, exitCode)
     ? message : '';
+  const runningToolLabel = toolName.startsWith('正在') ? toolName : `正在${toolName}`;
   const body = !isResult
-    ? `正在${toolName.replace(/^查看|^读取|^执行|^运行|^发送/, '')}${commandDisplay ? ` · ${commandDisplay}` : ''}`
+    ? `${runningToolLabel}${detailDisplay ? ` · ${detailDisplay}` : ''}`
     : failed
       ? (timedOut
-          ? `无法完成：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''} · ${timeoutText}`
-          : `${failureLabel}：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''}${reasonLabel ? ` · ${reasonLabel}` : ''}${distinctMessage ? ` · ${distinctMessage}` : ''}`)
-      : `已完成：${toolName}${commandDisplay ? ` · ${commandDisplay}` : ''}${outputChars !== undefined ? ` · 输出 ${outputChars.toLocaleString('zh-CN')} 字符` : ''}`;
+          ? `无法完成：${toolName}${detailDisplay ? ` · ${detailDisplay}` : ''} · ${timeoutText}`
+          : `${failureLabel}：${toolName}${detailDisplay ? ` · ${detailDisplay}` : ''}${reasonLabel ? ` · ${reasonLabel}` : ''}${distinctMessage ? ` · ${distinctMessage}` : ''}`)
+      : `已完成：${toolName}${detailDisplay ? ` · ${detailDisplay}` : ''}${outputChars !== undefined ? ` · 输出 ${outputChars.toLocaleString('zh-CN')} 字符` : ''}`;
+  const liveItemId = toolTimelineItemId(event, callId || rawName);
+  const durationMs = isResult && typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs) && payload.durationMs >= 0
+    ? Math.round(payload.durationMs)
+    : undefined;
+  if (isResult && !failed) {
+    recordToolWebSources([liveItemId, callId || undefined], toolPayload);
+  }
   return {
-    itemId: toolTimelineItemId(event, callId || rawName),
+    itemId: liveItemId,
     eventId: event.eventId,
     eventSequence: event.sequence,
     runId: event.runId,
@@ -7399,7 +8920,9 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
     digest,
     evidenceKind: isResult ? 'terminal' : undefined,
     truncated: payload.truncated === true,
+    ...(durationMs !== undefined ? { durationMs } : {}),
     commandText: commandLine || (typeof payload.command === 'string' ? payload.command : undefined),
+    ...(networkTarget ? { networkTarget } : {}),
     ...(failureSummary ? { failureSummary } : {}),
     ...(diagnosticHint ? { diagnosticHint } : {}),
     ...(outputTail ? { outputTail } : {}),
@@ -7506,8 +9029,15 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     || sessionController.forRunId(event.runId)?.clientSessionId
     || sessionController.selectedId;
   if (event.kind === 'model.usage') {
+    if (typeof payload.model === 'string' && payload.model.trim() && payload.model !== 'project-manifest') {
+      runExecutionLabels.set(event.runId, payload.model.trim());
+    }
     addSessionModelUsage(sessionUsageKeyFor(usageOwnerId), payload);
     touchSessionUsage(usageOwnerId);
+    return;
+  }
+  if (event.kind === 'build.command_selected' && payload.source === 'project-manifest') {
+    runExecutionLabels.set(event.runId, '本地直通执行');
     return;
   }
   if (event.kind === 'run.started') {
@@ -7564,6 +9094,32 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     if (running) taskProgressMessage = item.body;
     update(model.timeline.some(candidate => candidate.itemId === itemId)
       ? replaceTimelineItem(model, itemId, item) : appendTimelineItem(model, item));
+    return;
+  }
+  if (event.kind === 'tool.progress') {
+    const label = typeof payload.label === 'string' ? payload.label.trim() : '';
+    if (!label) return;
+    if (running) taskProgressMessage = label;
+    const requestedTool = typeof payload.tool === 'string' ? payload.tool : '';
+    let targetIndex = -1;
+    for (let i = model.timeline.length - 1; i >= 0; i -= 1) {
+      const candidate = model.timeline[i];
+      if (candidate.runId !== event.runId) continue;
+      if (candidate.status !== 'PENDING' && candidate.status !== 'STREAMING') continue;
+      if (!candidate.toolName) continue;
+      if (!requestedTool || candidate.toolName === requestedTool) {
+        targetIndex = i;
+        break;
+      }
+    }
+    if (targetIndex >= 0) {
+      const target = model.timeline[targetIndex];
+      if (target.progressMessage !== label) {
+        update(replaceTimelineItem(model, target.itemId, { ...target, progressMessage: label }));
+        return;
+      }
+    }
+    if (running) scheduleRender();
     return;
   }
   if (event.kind === 'runtime.phase') {
@@ -7731,6 +9287,31 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     }));
     return;
   }
+  if (event.kind === 'harness.continuation_restored') {
+    const modeLabel = payload.mode === 'transcript' ? '完整执行上下文' : '结构化中断进度摘要';
+    const rounds = typeof payload.priorToolRounds === 'number' && payload.priorToolRounds > 0
+      ? `前次已完成 ${payload.priorToolRounds} 轮工具调用`
+      : '';
+    const failureCode = typeof payload.priorFailureCode === 'string' && payload.priorFailureCode
+      ? `上次中断原因：${reasonDisplayLabel(payload.priorFailureCode)}`
+      : '';
+    const notes = [
+      `已恢复${modeLabel}并从断点继续`,
+      rounds,
+      failureCode,
+      payload.modelChanged === true ? '已切换模型继续执行' : '',
+      payload.workspaceChanged === true ? '工作区文件已更新' : ''
+    ].filter(Boolean);
+    update(appendTimelineItem(model, {
+      itemId: `runtime-${eventKey}`,
+      runId: event.runId,
+      kind: 'STATUS',
+      title: '断点续跑上下文',
+      body: notes.join(' · '),
+      status: 'COMPLETE'
+    }));
+    return;
+  }
   if (event.kind === 'subagent.started') {
     const agentId = typeof payload.agentId === 'string' ? payload.agentId : '';
     if (!agentId) return;
@@ -7751,6 +9332,10 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
   if (event.kind === 'subagent.progress') {
     const agentId = typeof payload.agentId === 'string' ? payload.agentId : '';
     if (!agentId) return;
+    if (typeof payload.toolCallsCount === 'number' && Number.isFinite(payload.toolCallsCount)) {
+      noteSubagentToolProgress(sessionUsageKeyFor(usageOwnerId), agentId, payload.toolCallsCount);
+      touchSessionUsage(usageOwnerId);
+    }
     update(upsertSubAgent(model, {
       agentId,
       ...(typeof payload.name === 'string' && payload.name ? { name: payload.name } : {}),
@@ -7936,6 +9521,9 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       ...(payload.filePreviewKind === 'DIFF' || payload.filePreviewKind === 'CONTENT' ? { filePreviewKind: payload.filePreviewKind } : {}),
       ...(payload.filePreviewTruncated === true || (typeof payload.filePreview === 'string' && payload.filePreview.length > 16384) ? { filePreviewTruncated: true } : {}),
       ...(typeof payload.contentBytes === 'number' && Number.isFinite(payload.contentBytes) && payload.contentBytes >= 0 ? { contentBytes: payload.contentBytes } : {}),
+      ...(typeof payload.networkUrl === 'string' ? { networkUrl: payload.networkUrl.slice(0, 2048) } : {}),
+      ...(typeof payload.networkPreview === 'string' ? { networkPreview: payload.networkPreview.slice(0, 16384) } : {}),
+      ...(payload.networkPreviewTruncated === true || (typeof payload.networkPreview === 'string' && payload.networkPreview.length > 16384) ? { networkPreviewTruncated: true } : {}),
       ...(typeof payload.commandPreview === 'string' ? { commandPreview: payload.commandPreview } : {}),
       ...(payload.commandPreviewTruncated === true ? { commandPreviewTruncated: true } : {}),
       ...(payload.canAlwaysAllow === true ? { canAlwaysAllow: true } : {}),
@@ -7945,16 +9533,36 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       state: 'REQUESTED',
       createdAtMs: event.emittedAtMs
     }));
+    const approvalToolName = typeof payload.toolName === 'string' && payload.toolName.trim() ? payload.toolName.trim() : capability;
+    const approvalNetworkUrl = formatApprovalNetworkUrl({
+      host: typeof payload.host === 'string' ? payload.host : undefined,
+      port: typeof payload.port === 'number' ? payload.port : undefined,
+      scheme: typeof payload.scheme === 'string' ? payload.scheme : undefined,
+      path: typeof payload.path === 'string' ? payload.path : undefined,
+      networkUrl: typeof payload.networkUrl === 'string' ? payload.networkUrl : undefined
+    });
+    const approvalNetworkTarget = approvalNetworkUrl
+      ? `${typeof payload.method === 'string' && payload.method.trim() ? payload.method.trim().toUpperCase() : 'GET'} ${approvalNetworkUrl}`
+      : '';
+    const approvalTargetSummary = approvalNetworkTarget
+      || (typeof payload.command === 'string' && payload.command.trim() ? payload.command.trim() : '')
+      || (typeof payload.path === 'string' && payload.path.trim() ? payload.path.trim() : '');
     const pendingTool = [...model.timeline].reverse().find((item) => item.runId === event.runId
-      && item.toolName === capability && (item.status === 'PENDING' || item.status === 'STREAMING'));
+      && (item.status === 'PENDING' || item.status === 'STREAMING')
+      && (item.toolName === approvalToolName
+        || item.toolName === capability
+        || (capability === 'network.request' && isNetworkToolName(item.toolName))));
     if (pendingTool && model.approvals.some((approval) => approval.requestId === requestId && approval.state === 'REQUESTED')) {
-      update(replaceTimelineItem(model, pendingTool.itemId, { awaitingApproval: true }));
+      update(replaceTimelineItem(model, pendingTool.itemId, {
+        awaitingApproval: true,
+        ...(!pendingTool.networkTarget && approvalNetworkTarget ? { networkTarget: approvalNetworkTarget } : {})
+      }));
     }
     update(appendTimelineItem(model, {
       itemId: `runtime-${eventKey}`,
       kind: 'STATUS',
       title: '等待审批',
-      body: `${toolDisplayLabel(typeof payload.capability === 'string' ? payload.capability : '受控操作')} 请求授权`,
+      body: `${toolDisplayLabel(approvalToolName)} 请求授权${approvalTargetSummary ? ` · ${approvalTargetSummary}` : ''}`,
       status: 'PENDING',
       createdAtMs: event.emittedAtMs
     }));
@@ -8018,7 +9626,38 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     void refreshExecutionState();
     return;
   }
+  if (event.kind === 'recovery.degraded') {
+    const skipped = typeof payload.skippedInvalidCount === 'number' && Number.isFinite(payload.skippedInvalidCount)
+      ? Math.max(0, Math.floor(payload.skippedInvalidCount)) : 0;
+    const truncated = typeof payload.truncatedFileCount === 'number' && Number.isFinite(payload.truncatedFileCount)
+      ? Math.max(0, Math.floor(payload.truncatedFileCount)) : 0;
+    const restored = typeof payload.restoredCount === 'number' && Number.isFinite(payload.restoredCount)
+      ? Math.max(0, Math.floor(payload.restoredCount)) : 0;
+    const code = typeof payload.code === 'string' && payload.code ? payload.code : 'RECOVERY_FILE_EVIDENCE_INVALID';
+    const forced = payload.forced === true;
+    const parts = [
+      forced ? '已启用降级强制续跑' : '恢复证据已自动降级',
+      skipped > 0 ? `已跳过 ${skipped} 条异常/失败写入记录` : '',
+      truncated > 0 ? `已截断 ${truncated} 条超限写入记录` : '',
+      restored > 0 ? `保留 ${restored} 条已校验文件记录` : '基于当前工作区状态继续',
+      `原因：${code}`
+    ].filter(Boolean);
+    update(appendTimelineItem(model, {
+      itemId: `runtime-${eventKey}`,
+      kind: 'STATUS',
+      title: forced ? '恢复已强制降级继续' : '恢复证据已降级',
+      body: parts.join(' · '),
+      status: 'COMPLETE',
+      runId: event.runId,
+      createdAtMs: event.emittedAtMs
+    }));
+    return;
+  }
   if (event.kind === 'run.completed') {
+    const completedThreadId = runThreadIds.get(event.runId) ?? currentRunThreadId;
+    if (completedThreadId && recoveryEvidenceConflictThreadId === completedThreadId) {
+      recoveryEvidenceConflictThreadId = undefined;
+    }
     for (const [key, thinkState] of inlineThinkStates.entries()) {
       if (!key.startsWith(`${event.runId}:`)) continue;
       const tail = flushInlineThinkState(thinkState);
@@ -8048,6 +9687,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       if (key.startsWith(`${event.runId}:`)) inlineThinkStates.delete(key);
     }
     model = completeAllStreamingThinking(model, event.runId, event.emittedAtMs);
+    model = completeStreamingResponses(model, event.runId);
     update(setCellsSession(appendTimelineItem(
       applyClarificationClear(
         cancelPendingApprovals(setRunState(appendVerificationChecks(model, payload.checks, event.runId), 'PAUSED')),
@@ -8063,6 +9703,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       if (key.startsWith(`${event.runId}:`)) inlineThinkStates.delete(key);
     }
     model = completeAllStreamingThinking(model, event.runId, event.emittedAtMs);
+    model = completeStreamingResponses(model, event.runId);
     runtimeFailureEvents.add(event.runId);
     logRuntimeFailure(event, 'run.failed');
     const failureCode = typeof payload.errorCode === 'string'
@@ -8071,6 +9712,9 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     if (failureCode.startsWith('RECOVERY_WORKSPACE_CHANGED')
       || (typeof payload.error === 'string' && payload.error.includes('RECOVERY_WORKSPACE_CHANGED'))) {
       recoveryWorkspaceConflictThreadId = runThreadIds.get(event.runId) ?? currentRunThreadId;
+    }
+    if (extractRecoveryEvidenceFailureCode(payload)) {
+      recoveryEvidenceConflictThreadId = runThreadIds.get(event.runId) ?? currentRunThreadId;
     }
     const notice = routeFailureNotice(event.runId, payload);
     routeFailure = notice ? { ...notice, threadId: routeFailureThread(runThreadIds, event.runId) } : undefined;
@@ -8138,12 +9782,37 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     return;
   }
   if (event.kind === 'model.route_resolved') {
+    const visionNote = typeof payload.visionModel === 'string' && payload.visionModel.trim()
+      ? ` · 视觉模型 ${payload.visionModel.trim()}`
+      : '';
     update(appendTimelineItem(model, {
       itemId: `runtime-${eventKey}`,
       kind: 'STATUS',
       title: '模型路由',
-      body: `已连接 ${typeof payload.provider === 'string' ? payload.provider : '默认服务'} · ${typeof payload.model === 'string' ? payload.model : '未指定模型'}`,
+      body: `已连接 ${typeof payload.provider === 'string' ? payload.provider : '默认服务'} · ${typeof payload.model === 'string' ? payload.model : '未指定模型'}${visionNote}`,
       status: 'COMPLETE'
+    }));
+    return;
+  }
+  if (event.kind === 'model.vision_switched') {
+    const copy = formatVisionSwitchEventText(payload);
+    update(appendTimelineItem(model, {
+      itemId: `runtime-${eventKey}`,
+      kind: 'STATUS',
+      title: copy.title,
+      body: copy.body,
+      status: 'COMPLETE'
+    }));
+    return;
+  }
+  if (event.kind === 'model.vision_restored') {
+    const copy = formatVisionRestoreEventText(payload);
+    update(appendTimelineItem(model, {
+      itemId: `runtime-${eventKey}`,
+      kind: 'STATUS',
+      title: copy.title,
+      body: copy.body,
+      status: copy.isError ? 'ERROR' : 'COMPLETE'
     }));
     return;
   }
@@ -8236,12 +9905,25 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     }
     if (event.kind === 'tool.call_requested' || event.kind === 'tool.result') {
       const callId = typeof payload.id === 'string' ? payload.id : '';
-      noteSessionTool(sessionUsageKeyFor(usageOwnerId), event.kind, callId, event.emittedAtMs);
+      if (callId === 'project-executable-build') {
+        runExecutionLabels.set(event.runId, '本地直通执行');
+      }
+      const reportedDurationMs = event.kind === 'tool.result'
+        && typeof payload.durationMs === 'number' && Number.isFinite(payload.durationMs) && payload.durationMs >= 0
+        ? Math.round(payload.durationMs)
+        : undefined;
+      noteSessionTool(sessionUsageKeyFor(usageOwnerId), event.kind, callId, event.emittedAtMs, {
+        durationMs: reportedDurationMs,
+        direct: callId === 'project-executable-build'
+      });
       if (event.kind === 'tool.result') touchSessionUsage(usageOwnerId);
-      const item = toolEventTimelineItem(event);
-      if (!item) return;
-      const existing = model.timeline.find((candidate) => candidate.toolCallId === item.toolCallId
-        || (item.operationId !== undefined && candidate.operationId === item.operationId && candidate.toolName === item.toolName));
+      const rawItem = toolEventTimelineItem(event);
+      if (!rawItem) return;
+      const existing = model.timeline.find((candidate) => candidate.toolCallId === rawItem.toolCallId
+        || (rawItem.operationId !== undefined && candidate.operationId === rawItem.operationId && candidate.toolName === rawItem.toolName));
+      const item = event.kind === 'tool.result' && rawItem.durationMs === undefined && existing && Number.isFinite(event.emittedAtMs) && event.emittedAtMs >= existing.createdAtMs
+        ? { ...rawItem, durationMs: Math.round(event.emittedAtMs - existing.createdAtMs) }
+        : rawItem;
       if (event.kind === 'tool.result' && payload.ok === false) logRuntimeFailure(event, 'tool.result');
       update(existing
         ? replaceTimelineItem(model, existing.itemId, item)
@@ -8414,17 +10096,19 @@ const resetToNewTask = (): void => {
 };
 
 const continueProjectPickerAction = async (projectId: string): Promise<void> => {
-  if (projectPickerBusy || workspaceChanging) return;
+  if (projectPickerBusy || (workspaceChanging && !sessionWorkspaceSyncInFlight)) return;
   const mode = projectPickerMode;
   const threadId = projectPickerThreadId;
+  const isNewTask = mode === 'new-task' || mode === 'draft-project';
   // Opening another thread can wait. A new task must still ask for a project
   // while the current one is running, and only park that invocation after the choice.
-  if (mode !== 'new-task' && (running || liveTaskRunning())) return;
-  if (mode === 'new-task' && (running || liveTaskRunning())) resetToNewTask();
+  if (!isNewTask && (running || liveTaskRunning())) return;
+  if (isNewTask && (running || liveTaskRunning())) resetToNewTask();
   const savedProject = projectId === PROJECTLESS_ID ? undefined : projectCatalog.find((item) => item.id === projectId);
   const discoveredProject = projectId === PROJECTLESS_ID ? undefined : projectGroups().find((item) => item.id === projectId && item.path);
   const projectPath = savedProject?.path ?? discoveredProject?.path;
-  if (mode === 'new-task') {
+  const preserveCurrentDraft = mode === 'draft-project' && sessionIsUnlaunchedDraft(sessionController.selected());
+  if (isNewTask && !preserveCurrentDraft) {
     // Park a non-pristine session before changing workspace state so a finished
     // or failed session keeps its own timeline and workspace root intact.
     const selected = sessionController.selected();
@@ -8456,30 +10140,49 @@ const continueProjectPickerAction = async (projectId: string): Promise<void> => 
       syncSelectedSession();
     }
   }
+  if (sessionWorkspaceSyncInFlight) {
+    sessionWorkspaceSyncSeq += 1;
+    sessionWorkspaceSyncInFlight = false;
+  }
   projectPickerBusy = true;
   render();
   workspaceChanging = true;
+  let switched = false;
   try {
     await workspaceReady;
     if (projectPath) {
-      const grant = await desktopBridge.setWorkspace(projectPath);
-      applyWorkspaceGrant(grant);
-      const entries = await desktopBridge.listWorkspace('');
-      update(setWorkspace(model, grant.rootLabel, '', entries, grant.rootPath));
+      const alreadyBound = Boolean(
+        model.workspace.granted
+        && !model.workspace.stale
+        && model.workspace.rootPath
+        && sameWorkspaceRoot(model.workspace.rootPath, projectPath)
+      );
+      if (alreadyBound) {
+        if (!savedProject) rememberProject(projectPath);
+      } else {
+        const grant = await desktopBridge.setWorkspace(projectPath);
+        applyWorkspaceGrant(grant);
+        const entries = await desktopBridge.listWorkspace('');
+        update(setWorkspace(model, grant.rootLabel, '', entries, grant.rootPath));
+      }
     } else {
       update(clearWorkspace(model));
       try { localStorage.removeItem(LAST_PROJECT_STORAGE_KEY); } catch { /* storage may be unavailable */ }
       lastProjectId = '';
     }
+    switched = true;
   } catch (error) {
-    update(appendErrorTimelineItem(model, '项目切换', `无法打开项目：${compactError(error)}`));
-    return;
+    model = appendErrorTimelineItem(model, '项目切换', `无法打开项目：${compactError(error)}`);
   } finally {
     workspaceChanging = false;
     projectPickerBusy = false;
     projectPickerVisible = false;
   }
-  if (mode === 'new-task') {
+  if (!switched) {
+    render();
+    return;
+  }
+  if (isNewTask) {
     if (projectId === PROJECTLESS_ID) {
       persistLastNewTaskProjectId(PROJECTLESS_ID);
     } else {
@@ -8491,9 +10194,19 @@ const continueProjectPickerAction = async (projectId: string): Promise<void> => 
     const selectedNow = sessionController.selected();
     if (selectedNow) {
       selectedNow.unboundProject = projectId === PROJECTLESS_ID;
-      if (projectId === PROJECTLESS_ID) selectedNow.workspacePath = '';
+      selectedNow.workspacePath = projectId === PROJECTLESS_ID ? '' : (model.workspace.rootPath ?? projectPath ?? '');
     }
-    resetToNewTask();
+    if (preserveCurrentDraft) {
+      clearHistoryCaches();
+      const composer = app?.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+      if (selectedNow && composer) selectedNow.promptDraft = composer.value;
+      syncSelectedSession();
+      render();
+      flushContextPanelImmediate();
+      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus());
+    } else {
+      resetToNewTask();
+    }
   } else if (threadId) await selectThread(threadId);
   else render();
 };
@@ -8561,6 +10274,11 @@ const openWorkspace = async (): Promise<boolean> => {
     }));
     const entries = await desktopBridge.listWorkspace('');
     update(setWorkspace(model, grant.rootLabel, '', entries, grant.rootPath));
+    const selectedNow = sessionController.selected();
+    if (selectedNow && sessionIsUnlaunchedDraft(selectedNow) && grant.rootPath) {
+      selectedNow.unboundProject = false;
+      selectedNow.workspacePath = grant.rootPath;
+    }
     opened = true;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -8573,7 +10291,7 @@ const openWorkspace = async (): Promise<boolean> => {
   return opened;
 };
 
-const showProjectNameDialog = (followUp?: { mode: 'new-task' | 'select-thread'; threadId: string }): void => {
+const showProjectNameDialog = (followUp?: { mode: 'new-task' | 'draft-project' | 'select-thread'; threadId: string }): void => {
   const path = model.workspace.rootPath?.trim();
   if (!path) return;
   const existing = projectCatalog.find((project) => sameWorkspaceRoot(project.path, path));
@@ -8606,14 +10324,25 @@ const finishProjectNameDialog = (name: string): void => {
   projectNameDialog = undefined;
   projectNameError = '';
   const followUp = flow.followUp;
-  if (followUp?.mode === 'new-task') {
+  if (followUp?.mode === 'draft-project' || followUp?.mode === 'new-task') {
     if (saved) persistLastNewTaskProjectId(saved.id);
     const selectedNow = sessionController.selected();
+    const keepDraft = followUp.mode === 'draft-project' && sessionIsUnlaunchedDraft(selectedNow);
     if (selectedNow) {
       selectedNow.unboundProject = false;
       selectedNow.workspacePath = saved?.path ?? flow.path;
     }
-    resetToNewTask();
+    if (keepDraft) {
+      clearHistoryCaches();
+      const composer = app?.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+      if (selectedNow && composer) selectedNow.promptDraft = composer.value;
+      syncSelectedSession();
+      render();
+      flushContextPanelImmediate();
+      requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus());
+    } else {
+      resetToNewTask();
+    }
   } else if (followUp?.mode === 'select-thread') void selectThread(followUp.threadId);
   else render();
 };
@@ -8747,7 +10476,28 @@ const openWorkspaceEntry = async (entry: WorkspaceEntry): Promise<void> => {
     }
     const file = await desktopBridge.readWorkspaceFile(entry.relativePath);
     if (workspaceChanging || model.workspace !== workspace) return;
+    if (workspaceVideoPreview?.url) {
+      URL.revokeObjectURL(workspaceVideoPreview.url);
+    }
+    workspaceVideoPreview = null;
     update(setWorkspaceFile(model, file));
+    if (desktopBridge.isNative() && PLAYABLE_VIDEO_EXT_RE.test(file.relativePath)) {
+      workspaceVideoPreview = { path: file.relativePath, url: '', loading: true };
+      render();
+      void desktopBridge.readWorkspaceMedia(file.relativePath).then((media) => {
+        if (model.workspace.selectedFile?.relativePath !== file.relativePath) return;
+        if (media?.base64Data) {
+          workspaceVideoPreview = { path: file.relativePath, url: base64ToBlobUrl(media.base64Data, media.mimeType) };
+        } else {
+          workspaceVideoPreview = { path: file.relativePath, url: '', error: '当前模式不支持内置视频载入，请使用系统播放器打开。' };
+        }
+        render();
+      }).catch((error) => {
+        if (model.workspace.selectedFile?.relativePath !== file.relativePath) return;
+        workspaceVideoPreview = { path: file.relativePath, url: '', error: compactError(error) };
+        render();
+      });
+    }
   } catch (error) {
     if (workspaceChanging || model.workspace !== workspace) return;
     update(appendErrorTimelineItem(model, '文件读取', error));
@@ -8998,6 +10748,8 @@ const selectThread = async (threadId: string): Promise<void> => {
       if (historyView !== view || historyRenderSerial !== renderSerial || running) return;
     }
     model = { ...model, timeline: pageModel.timeline };
+    hydrateDirectThreadStats(threadId, page.events);
+    refreshComposerCache();
     view.events = page.events.slice();
     view.hasMore = page.hasMore;
     view.cursor = page.nextCursor;
@@ -9341,18 +11093,43 @@ const runCordisTask = async (
     taskStartLock = false;
     return;
   }
-  const effectiveResume = extraOptions.resume !== undefined
-    ? extraOptions.resume
-    : Boolean(
-        sameWorkspaceTarget
-        && (
-          continuingInterrupted
-          || (targetThread && ['PLAN', 'PREPARATION'].includes(threadRecoveryMode(targetThread)) && !threadRecoveryBlock(targetThread))
-          || (resolvedTargetThreadId && model.resumeThreadId === resolvedTargetThreadId)
-        )
-      );
-  // Read the model the user is looking at before this launch rebinds the session.
+  const evidenceConflict = Boolean(
+    resolvedTargetThreadId
+    && (recoveryEvidenceConflictThreadId === resolvedTargetThreadId || threadRecoveryEvidenceBlocker(targetThread))
+  );
+  const effectiveResume = extraOptions.forceResume === true
+    ? true
+    : extraOptions.resume !== undefined
+      ? extraOptions.resume
+      : Boolean(
+          sameWorkspaceTarget
+          && (
+            continuingInterrupted
+            || (targetThread && ['PLAN', 'PREPARATION'].includes(threadRecoveryMode(targetThread)) && !threadRecoveryBlock(targetThread))
+            || (resolvedTargetThreadId && model.resumeThreadId === resolvedTargetThreadId)
+          )
+        );
+  const effectiveForceResume = extraOptions.forceResume !== undefined
+    ? extraOptions.forceResume
+    : Boolean(effectiveResume && evidenceConflict);
+  if (effectiveForceResume && resolvedTargetThreadId && recoveryEvidenceConflictThreadId === resolvedTargetThreadId) {
+    recoveryEvidenceConflictThreadId = undefined;
+  }
+  // Read the model and reasoning effort the user is looking at before this launch rebinds the session.
   const launchedComposerModel = currentComposerModelId().trim();
+  const launchedModelKey = normalizeReasoningModelId(launchedComposerModel);
+  const launchedReasoningEffort = currentComposerReasoningEffort();
+  const launchedExplicitReasoningEffort = launchedModelKey
+    ? normalizeReasoningEffort(sessionController.selected()?.composerReasoningEfforts?.[launchedModelKey])
+    : undefined;
+  const launchedHasSavedReasoningChoice = Boolean(
+    launchedExplicitReasoningEffort
+    || rememberedComposerReasoningEffort(resolvedTargetThreadId, launchedComposerModel)
+    || rememberedComposerReasoningEffort(historyView?.threadId, launchedComposerModel)
+  );
+  const effectiveLaunchReasoningEffort = launchedHasSavedReasoningChoice || settingsConfig !== undefined
+    ? launchedReasoningEffort
+    : undefined;
   const launchedSessionId = sessionController.selectedId;
   const launchedWorkspacePath = model.workspace.rootPath ?? '';
   const launchedResumeThreadId = model.resumeThreadId;
@@ -9397,7 +11174,8 @@ const runCordisTask = async (
     const threadTaskOptions: Partial<RuntimeTaskOptions> = resolvedTargetThreadId
       ? {
           threadId: resolvedTargetThreadId,
-          ...(effectiveResume ? { resume: true } : {})
+          ...(effectiveResume ? { resume: true } : {}),
+          ...(effectiveForceResume ? { forceResume: true } : {})
         }
       : workspaceThreadOptions(launchedSession?.model ?? model);
     // Continue / retry pass a thread id explicitly. That must not put a thread
@@ -9406,6 +11184,7 @@ const runCordisTask = async (
     if (!sameWorkspaceTarget) {
       delete acceptedExtras.threadId;
       delete acceptedExtras.resume;
+      delete acceptedExtras.forceResume;
       delete acceptedExtras.verificationOnly;
     }
     taskOptions = {
@@ -9421,6 +11200,7 @@ const runCordisTask = async (
       } : {}),
       ...threadTaskOptions,
       ...taskOptionsFromBudget(),
+      ...(effectiveLaunchReasoningEffort ? { reasoningEffort: effectiveLaunchReasoningEffort } : {}),
       ...acceptedExtras,
       ...(images.length ? {
         images: images.map((item) => ({
@@ -9450,6 +11230,13 @@ const runCordisTask = async (
       if (launchedComposerModel) {
         ownerSession.composerModelId = launchedComposerModel;
         rememberTaskComposerModel(resolvedTargetThreadId ?? ownerSession.threadId, launchedComposerModel);
+      }
+      if (launchedExplicitReasoningEffort && launchedModelKey) {
+        ownerSession.composerReasoningEfforts = {
+          ...(ownerSession.composerReasoningEfforts ?? {}),
+          [launchedModelKey]: launchedExplicitReasoningEffort
+        };
+        rememberTaskComposerReasoningEffort(resolvedTargetThreadId ?? ownerSession.threadId, launchedComposerModel, launchedExplicitReasoningEffort);
       }
       // Lock and project the owner before the first await, including startup waits.
       running = true;
@@ -9523,6 +11310,15 @@ const runCordisTask = async (
             rememberTaskComposerModel(resultThreadId, launchedComposerModel);
             if (!previousBound || previousBound === resultThreadId) ownerSession.composerModelId = launchedComposerModel;
           }
+          if (launchedExplicitReasoningEffort && launchedModelKey) {
+            rememberTaskComposerReasoningEffort(resultThreadId, launchedComposerModel, launchedExplicitReasoningEffort);
+            if (!previousBound || previousBound === resultThreadId) {
+              ownerSession.composerReasoningEfforts = {
+                ...(ownerSession.composerReasoningEfforts ?? {}),
+                [launchedModelKey]: launchedExplicitReasoningEffort
+              };
+            }
+          }
         }
         sessionController.bindRunId(ownerSessionId, result.runId);
         const pending = routeFailure as (RouteFailureNotice & { threadId?: string }) | undefined;
@@ -9546,6 +11342,10 @@ const runCordisTask = async (
     // cannot be overwritten by the stale pre-submit snapshot.
     next = model;
     if (!result.ok) {
+      const failedNowMs = hostClock.now();
+      const failedRunId = result.runId ?? activeRuntimeRunId;
+      next = completeAllStreamingThinking(next, failedRunId, failedNowMs);
+      next = completeStreamingResponses(next, failedRunId);
       if (lastSubmitReceipt?.status === 'pending') lastSubmitReceipt.status = 'unconfirmed';
       if (!runtimeFailureEvents.has(result.runId ?? activeRuntimeRunId ?? '')) next = appendErrorTimelineItem(setRunState(next, 'FAILED'), 'Cordis runtime', result.error);
       else next = setRunState(next, 'FAILED');
@@ -9594,6 +11394,25 @@ const runCordisTask = async (
       if (lastVisibleAgentIndex < 0 || lastVisibleAgentIndex < lastNonAgentIndex) {
         next = upsertStreamingAgent(next, `${runId}-response-final`, finalVisibleText, true, activeRuntimeRunId, settledNowMs);
       }
+    }
+    const settledModelLabel = result.executionSource === 'project-manifest'
+      ? '本地直通执行'
+      : (runExecutionLabels.get(activeRuntimeRunId ?? '')
+        || result.model?.model
+        || launchedComposerModel
+        || settingsConfig?.model
+        || model.runtime.model?.model
+        || '');
+    if (settledModelLabel) {
+      next = {
+        ...next,
+        timeline: next.timeline.map((item) => (
+          item.kind === 'AGENT' && !item.thinking && !item.modelLabel
+            && (!activeRuntimeRunId || !item.runId || item.runId === activeRuntimeRunId)
+            ? { ...item, modelLabel: settledModelLabel }
+            : item
+        ))
+      };
     }
     if (result.context?.status === 'DEGRADED') {
       next = appendTimelineItem(next, {
@@ -9854,6 +11673,156 @@ app.addEventListener('click', (event) => {
     void copyTimelineItem(actionElement.dataset.itemId ?? '', actionElement);
     return;
   }
+  if (action === 'regenerate-timeline-item' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    regenerateTimelineItem(actionElement.dataset.itemId ?? '');
+    return;
+  }
+  if (action === 'new-projectless-task') {
+    event.preventDefault();
+    projectPickerMode = 'new-task';
+    projectPickerThreadId = '';
+    projectPickerVisible = false;
+    void continueProjectPickerAction(PROJECTLESS_ID);
+    return;
+  }
+  if (action === 'copy-diagnosis-snippet' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    const itemId = actionElement.dataset.itemId ?? '';
+    const copyKind = actionElement.dataset.copyKind ?? 'full';
+    const item = model.timeline.find((candidate) => candidate.itemId === itemId);
+    if (!item?.body.trim()) return;
+    const shortcuts = extractDiagnosisReportShortcuts(item.body);
+    const textToCopy = copyKind === 'root-cause'
+      ? (shortcuts.shortRootCause ?? item.body)
+      : copyKind === 'rsi'
+        ? (shortcuts.shortRsi ?? item.body)
+        : item.body;
+    const defaultText = copyKind === 'root-cause'
+      ? '复制手打定位'
+      : copyKind === 'rsi'
+        ? '复制手打 RSI'
+        : '复制脱敏报告';
+    const labelSpan = actionElement.querySelector('span');
+    void copyTimelineText(textToCopy).then(() => {
+      if (!actionElement.isConnected) return;
+      actionElement.dataset.copyState = 'copied';
+      if (labelSpan) labelSpan.textContent = '已复制';
+      setTimeout(() => {
+        if (!actionElement.isConnected) return;
+        delete actionElement.dataset.copyState;
+        if (labelSpan) labelSpan.textContent = defaultText;
+      }, 1500);
+    }).catch(() => {});
+    return;
+  }
+  if (action === 'start-diagnosis-fix-task' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    const itemId = actionElement.dataset.itemId ?? '';
+    const item = model.timeline.find((candidate) => candidate.itemId === itemId);
+    if (!item?.body.trim()) return;
+    const fixPrompt = buildDiagnosisFixTaskPrompt(item.body);
+    clearHistoryCaches();
+    parkForNewDraft();
+    const draft = sessionController.selected();
+    if (draft) {
+      draft.promptDraft = fixPrompt;
+    }
+    render();
+    requestAnimationFrame(() => {
+      const composer = document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+      if (composer) {
+        composer.value = fixPrompt;
+        composer.focus();
+      }
+    });
+    return;
+  }
+  if (action === 'copy-artifact-path' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    const artifactPath = actionElement.dataset.artifactPath ?? '';
+    if (!artifactPath) return;
+    const labelSpan = actionElement.querySelector('span');
+    void copyTimelineText(artifactPath).then(() => {
+      if (!actionElement.isConnected) return;
+      actionElement.dataset.copyState = 'copied';
+      if (labelSpan) labelSpan.textContent = '已复制';
+      setTimeout(() => {
+        if (!actionElement.isConnected) return;
+        delete actionElement.dataset.copyState;
+        if (labelSpan) labelSpan.textContent = '复制路径';
+      }, 1500);
+    }).catch(() => {});
+    return;
+  }
+  if (action === 'start-diagnosis-fix-task' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    const itemId = actionElement.dataset.itemId ?? '';
+    const item = model.timeline.find((candidate) => candidate.itemId === itemId);
+    if (!item?.body.trim()) return;
+    const fixPrompt = buildDiagnosisFixTaskPrompt(item.body);
+    clearHistoryCaches();
+    parkForNewDraft();
+    const draft = sessionController.selected();
+    if (draft) {
+      draft.promptDraft = fixPrompt;
+    }
+    render();
+    requestAnimationFrame(() => {
+      const composer = document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+      if (composer) {
+        composer.value = fixPrompt;
+        composer.focus();
+      }
+    });
+    return;
+  }
+  if (action === 'open-artifact-path' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    const artifactPath = actionElement.dataset.artifactPath ?? '';
+    if (!artifactPath) return;
+    void desktopBridge.openArtifactPath(artifactPath).catch((error) => {
+      taskActionNotice = `无法打开产物：${compactError(error)}`;
+      render();
+    });
+    return;
+  }
+  if (action === 'preview-inline-video' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    const previewKey = actionElement.dataset.previewKey ?? '';
+    const relativePath = actionElement.dataset.relativePath ?? '';
+    if (!previewKey || !relativePath) return;
+    const existing = inlineVideoPreviewUrls.get(previewKey);
+    if (existing) {
+      URL.revokeObjectURL(existing);
+      inlineVideoPreviewUrls.delete(previewKey);
+      render();
+      return;
+    }
+    void desktopBridge.readWorkspaceMedia(relativePath).then((media) => {
+      if (!media?.base64Data) {
+        taskActionNotice = '无法在当前环境下内置播放该视频';
+        render();
+        return;
+      }
+      inlineVideoPreviewUrls.set(previewKey, base64ToBlobUrl(media.base64Data, media.mimeType));
+      render();
+    }).catch((error) => {
+      taskActionNotice = `无法载入视频预览：${compactError(error)}`;
+      render();
+    });
+    return;
+  }
+  if (action === 'reveal-artifact-path' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    const artifactPath = actionElement.dataset.artifactPath ?? '';
+    if (!artifactPath) return;
+    void desktopBridge.revealInFileManager(artifactPath).catch((error) => {
+      taskActionNotice = `无法打开目录：${compactError(error)}`;
+      render();
+    });
+    return;
+  }
   if (action === 'copy-code-block' && actionElement instanceof HTMLButtonElement) {
     event.preventDefault();
     const codeText = actionElement.closest('.markdown-code-block')?.querySelector('pre code')?.textContent ?? '';
@@ -9883,6 +11852,10 @@ app.addEventListener('click', (event) => {
     });
     return;
   }
+  if (taskDiagnosisVisible && target?.matches('[data-diagnosis-backdrop]')) {
+    closeTaskDiagnosisModal();
+    return;
+  }
   if (sessionStatsPanel && !target?.closest('[data-model-cache="composer"]')) {
     sessionStatsPanel = '';
     refreshComposerCache();
@@ -9890,6 +11863,13 @@ app.addEventListener('click', (event) => {
   if (composerModelOpen && action !== 'toggle-composer-model' && action !== 'pick-composer-model' && !target?.closest('[data-composer-model]')) {
     composerModelOpen = false;
     syncComposerModelPicker();
+  }
+  if (composerReasoningOpen && action !== 'toggle-composer-reasoning' && action !== 'pick-composer-reasoning' && !target?.closest('[data-composer-reasoning]')) {
+    composerReasoningOpen = false;
+    syncComposerReasoningPicker();
+  }
+  if (action !== 'toggle-vision-model-list' && action !== 'pick-vision-model' && !target?.closest('[data-vision-model-combobox]')) {
+    setVisionModelListOpen(false);
   }
   if (action === 'toggle-session-stats') {
     event.preventDefault();
@@ -9901,6 +11881,7 @@ app.addEventListener('click', (event) => {
   }
   if (action === 'toggle-composer-model') {
     event.preventDefault();
+    composerReasoningOpen = false;
     composerModelOpen = !composerModelOpen;
     syncComposerModelPicker();
     if (composerModelOpen && !catalogLoaded && !catalogLoading) void loadProviderCatalog();
@@ -9911,6 +11892,20 @@ app.addEventListener('click', (event) => {
     const modelId = actionElement?.dataset.modelId ?? '';
     if (modelId) selectComposerModel(modelId);
     else { composerModelOpen = false; syncComposerModelPicker(); }
+    return;
+  }
+  if (action === 'toggle-composer-reasoning') {
+    event.preventDefault();
+    composerModelOpen = false;
+    composerReasoningOpen = !composerReasoningOpen;
+    syncComposerModelPicker();
+    return;
+  }
+  if (action === 'pick-composer-reasoning') {
+    event.preventDefault();
+    const effort = actionElement?.dataset.reasoningEffort ?? '';
+    if (effort) selectComposerReasoningEffort(effort);
+    else { composerReasoningOpen = false; syncComposerReasoningPicker(); }
     return;
   }
   if (action === 'access-mode' && actionElement instanceof HTMLElement) {
@@ -9939,8 +11934,41 @@ app.addEventListener('click', (event) => {
     void fetchProviderCatalog();
     return;
   }
+  if (action === 'apply-image-preset') {
+    event.preventDefault();
+    const presetId = actionElement?.dataset.presetId ?? '';
+    const preset = IMAGE_GENERATION_PRESETS.find((item) => item.id === presetId);
+    const form = app?.querySelector<HTMLFormElement>('[data-form="model-settings"]');
+    if (preset && form) {
+      const enabledEl = form.querySelector<HTMLSelectElement>('[data-role="image-gen-enabled"]');
+      const baseEl = form.querySelector<HTMLInputElement>('[data-role="image-gen-base-url"]');
+      const modelEl = form.querySelector<HTMLInputElement>('[data-role="image-gen-model"]');
+      const envEl = form.querySelector<HTMLInputElement>('[data-role="image-gen-api-key-env"]');
+      const refEl = form.querySelector<HTMLSelectElement>('[data-role="image-gen-ref-mode"]');
+      if (enabledEl) enabledEl.value = 'true';
+      if (baseEl) baseEl.value = preset.baseURL;
+      if (modelEl) modelEl.value = preset.model;
+      if (envEl) envEl.value = preset.apiKeyEnv;
+      if (refEl) refEl.value = preset.refMode;
+      imageSecretClearRequested = false;
+      captureSettingsDraft();
+      settingsSaved = false;
+      app?.querySelector('.settings-message-success')?.remove();
+      void refreshImageSecretStatus(preset.apiKeyEnv);
+    }
+    return;
+  }
+  if (action === 'clear-image-secret') {
+    event.preventDefault();
+    imageSecretClearRequested = true;
+    captureSettingsDraft();
+    settingsSaved = false;
+    render();
+    return;
+  }
   if (action === 'toggle-catalog-model-list') {
     event.preventDefault();
+    setVisionModelListOpen(false);
     const list = catalogModelComboboxRoot()?.querySelector<HTMLElement>('[data-catalog-model-list]');
     setCatalogModelListOpen(Boolean(list?.hidden));
     return;
@@ -9949,6 +11977,19 @@ app.addEventListener('click', (event) => {
     event.preventDefault();
     const modelId = actionElement?.dataset.modelId ?? '';
     if (modelId) pickCatalogModel(modelId);
+    return;
+  }
+  if (action === 'toggle-vision-model-list') {
+    event.preventDefault();
+    setCatalogModelListOpen(false);
+    const list = visionModelComboboxRoot()?.querySelector<HTMLElement>('[data-vision-model-list]');
+    setVisionModelListOpen(Boolean(list?.hidden));
+    return;
+  }
+  if (action === 'pick-vision-model') {
+    event.preventDefault();
+    const modelId = actionElement?.dataset.modelId ?? '';
+    pickVisionModel(modelId);
     return;
   }
   if (action === 'settings-section') {
@@ -10190,6 +12231,7 @@ app.addEventListener('click', (event) => {
     return;
   }
   if (action === 'add-project') {
+    const fromPicker = projectPickerVisible;
     const pickerMode = projectPickerMode;
     const pickerThreadId = projectPickerThreadId;
     projectPickerVisible = false;
@@ -10197,9 +12239,13 @@ app.addEventListener('click', (event) => {
     void (async () => {
       const opened = await openWorkspace();
       if (!opened) return;
-      const followUp = pickerMode === 'new-task'
-        ? { mode: 'new-task' as const, threadId: '' }
-        : pickerThreadId ? { mode: 'select-thread' as const, threadId: pickerThreadId } : undefined;
+      const followUp = !fromPicker
+        ? undefined
+        : pickerMode === 'draft-project'
+          ? { mode: 'draft-project' as const, threadId: '' }
+          : pickerMode === 'new-task'
+            ? { mode: 'new-task' as const, threadId: '' }
+            : pickerThreadId ? { mode: 'select-thread' as const, threadId: pickerThreadId } : undefined;
       showProjectNameDialog(followUp);
     })();
     return;
@@ -10284,6 +12330,104 @@ app.addEventListener('click', (event) => {
     return;
   }
   if (action === 'open-settings') void openSettings();
+  if (action === 'open-task-diagnosis') {
+    void openTaskDiagnosisModal({
+      threadId: actionElement?.dataset.threadId,
+      runId: actionElement?.dataset.runId
+    });
+    return;
+  }
+  if (action === 'close-task-diagnosis') {
+    closeTaskDiagnosisModal();
+    return;
+  }
+  if (action === 'diagnosis-filter') {
+    const nextFilter = actionElement?.dataset.filter as TaskDiagnosisFilter | undefined;
+    if (nextFilter && ['all', 'errors', 'attention', 'error_code', 'current_project'].includes(nextFilter)) {
+      taskDiagnosisFilter = nextFilter;
+      if (nextFilter !== 'error_code') taskDiagnosisErrorCode = '';
+      const list = filteredDiagnosisThreads();
+      if (list.length > 0 && !list.some((item) => item.id === taskDiagnosisSelectedThreadId)) {
+        taskDiagnosisSelectedThreadId = list[0].id;
+        taskDiagnosisSelectedRunId = '';
+        void loadTaskDiagnosisPreview(taskDiagnosisSelectedThreadId);
+      }
+      render();
+    }
+    return;
+  }
+  if (action === 'diagnosis-error-code') {
+    const nextCode = (actionElement?.dataset.errorCode ?? '').trim();
+    if (nextCode) {
+      taskDiagnosisFilter = 'error_code';
+      taskDiagnosisErrorCode = taskDiagnosisErrorCode === nextCode ? '' : nextCode;
+      const list = filteredDiagnosisThreads();
+      if (list.length > 0 && !list.some((item) => item.id === taskDiagnosisSelectedThreadId)) {
+        taskDiagnosisSelectedThreadId = list[0].id;
+        taskDiagnosisSelectedRunId = '';
+        void loadTaskDiagnosisPreview(taskDiagnosisSelectedThreadId);
+      }
+      syncTaskDiagnosisFilterTabs();
+      syncTaskDiagnosisErrorCodes();
+      syncTaskDiagnosisList();
+      const startBtn = app.querySelector<HTMLButtonElement>('[data-action="start-task-diagnosis"]');
+      if (startBtn) startBtn.disabled = !Boolean(taskDiagnosisSelectedThreadId || taskDiagnosisSelectedRunId);
+    }
+    return;
+  }
+  if (action === 'diagnosis-clear-error-code') {
+    if (taskDiagnosisErrorCode) {
+      taskDiagnosisErrorCode = '';
+      const list = filteredDiagnosisThreads();
+      if (list.length > 0 && !list.some((item) => item.id === taskDiagnosisSelectedThreadId)) {
+        taskDiagnosisSelectedThreadId = list[0].id;
+        taskDiagnosisSelectedRunId = '';
+        void loadTaskDiagnosisPreview(taskDiagnosisSelectedThreadId);
+      }
+      syncTaskDiagnosisFilterTabs();
+      syncTaskDiagnosisErrorCodes();
+      syncTaskDiagnosisList();
+    }
+    return;
+  }
+  if (action === 'diagnosis-select-thread') {
+    const nextThreadId = actionElement?.dataset.threadId ?? '';
+    if (nextThreadId) {
+      taskDiagnosisSelectedThreadId = nextThreadId;
+      taskDiagnosisSelectedRunId = '';
+      syncTaskDiagnosisList();
+      void loadTaskDiagnosisPreview(nextThreadId);
+      const startBtn = app.querySelector<HTMLButtonElement>('[data-action="start-task-diagnosis"]');
+      if (startBtn) startBtn.disabled = false;
+    }
+    return;
+  }
+  if (action === 'diagnosis-depth') {
+    const nextDepth = actionElement?.dataset.depth as TaskDiagnosisDepth | undefined;
+    if (nextDepth === 'standard' || nextDepth === 'deep') {
+      taskDiagnosisDepth = nextDepth;
+      render();
+    }
+    return;
+  }
+  if (action === 'diagnosis-attach-image') {
+    app.querySelector<HTMLInputElement>('[data-role="diagnosis-image-input"]')?.click();
+    return;
+  }
+  if (action === 'diagnosis-remove-image') {
+    const attachmentId = actionElement?.dataset.attachmentId ?? '';
+    taskDiagnosisImages = taskDiagnosisImages.filter((item) => item.id !== attachmentId);
+    render();
+    return;
+  }
+  if (action === 'diagnosis-copy-offline') {
+    void copyOfflineDiagnosisSummary();
+    return;
+  }
+  if (action === 'start-task-diagnosis') {
+    void startTaskDiagnosisRun();
+    return;
+  }
   if (action === 'archive-stale-events') {
     void runStorageArchiveAndVacuum();
     return;
@@ -10340,16 +12484,30 @@ app.addEventListener('click', (event) => {
     void exportTaskResult();
     return;
   }
+  if (action === 'force-resume-task') {
+    const threadId = model.activeThreadId;
+    if (!threadId || running || workspaceChanging) return;
+    const prompt = taskContinuationPrompt() ?? '继续';
+    recoveryEvidenceConflictThreadId = undefined;
+    taskActionNotice = '已启用降级强制续跑：将跳过异常历史写入证据，基于当前工作区继续。';
+    update(setActiveThread(model, threadId, true));
+    void (desktopBridge.isNative() ? runCordisTask(prompt, { threadId, resume: true, forceResume: true }) : runMockTask(prompt));
+    return;
+  }
   if (action === 'continue-task') {
     const threadId = model.activeThreadId;
     const thread = model.threads.find((item) => item.id === threadId);
-    if (!threadId || !['PLAN', 'PREPARATION'].includes(threadRecoveryMode(thread))) return;
+    const evidenceConflict = Boolean(threadId && (recoveryEvidenceConflictThreadId === threadId || threadRecoveryEvidenceBlocker(thread)));
+    if (!threadId || (!evidenceConflict && !['PLAN', 'PREPARATION'].includes(threadRecoveryMode(thread)))) return;
     if (running || workspaceChanging) return;
     const blocked = Boolean(threadRecoveryBlock(thread));
     const prompt = taskContinuationPrompt();
     if (!prompt) return;
+    if (evidenceConflict) recoveryEvidenceConflictThreadId = undefined;
     update(setActiveThread(model, threadId, !blocked));
-    void (desktopBridge.isNative() ? runCordisTask(prompt, { threadId, resume: !blocked }) : runMockTask(prompt));
+    void (desktopBridge.isNative()
+      ? runCordisTask(prompt, { threadId, resume: !blocked, ...(evidenceConflict ? { forceResume: true } : {}) })
+      : runMockTask(prompt));
     return;
   }
   if (action === 'recover-uncertain-task') {
@@ -10384,14 +12542,21 @@ app.addEventListener('click', (event) => {
     taskActionNotice = '将使用这个任务当前选择的模型重试。';
     render();
     const workspaceConflict = Boolean(thread?.id && recoveryWorkspaceConflictThreadId === thread.id);
-    const resume = !workspaceConflict && ['PLAN', 'PREPARATION'].includes(threadRecoveryMode(thread));
+    const evidenceConflict = Boolean(thread?.id && (recoveryEvidenceConflictThreadId === thread.id || threadRecoveryEvidenceBlocker(thread)));
+    const resume = !workspaceConflict && (evidenceConflict || ['PLAN', 'PREPARATION'].includes(threadRecoveryMode(thread)));
     const replanPrompt = workspaceConflict && thread?.title?.trim() ? thread.title.trim() : prompt;
     if (workspaceConflict) {
       taskActionNotice = '工作区文件已变化，将保留旧历史并从当前文件重新规划。';
       recoveryWorkspaceConflictThreadId = undefined;
       render();
+    } else if (evidenceConflict) {
+      taskActionNotice = '检测到上次恢复证据异常，将跳过无效记录并基于当前工作区强制续跑。';
+      recoveryEvidenceConflictThreadId = undefined;
+      render();
     }
-    void (desktopBridge.isNative() ? runCordisTask(replanPrompt, { ...(thread ? { threadId: thread.id } : {}), resume }) : runMockTask(replanPrompt));
+    void (desktopBridge.isNative()
+      ? runCordisTask(replanPrompt, { ...(thread ? { threadId: thread.id } : {}), resume, ...(evidenceConflict ? { forceResume: true } : {}) })
+      : runMockTask(replanPrompt));
     return;
   }
   if (action === 'new-task-from-blocked') {
@@ -10522,7 +12687,7 @@ app.addEventListener('click', (event) => {
   }
   if (action === 'open-project-picker') {
     if (model.activeThreadId || running || liveTaskRunning() || (workspaceChanging && !sessionWorkspaceSyncInFlight)) return;
-    projectPickerMode = 'new-task';
+    projectPickerMode = 'draft-project';
     projectPickerThreadId = '';
     projectPickerVisible = true;
     render();
@@ -10759,6 +12924,11 @@ app.addEventListener('click', (event) => {
 
 // S3-02: make composer submission semantics explicit and user configurable.
 document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && taskDiagnosisVisible) {
+    event.preventDefault();
+    closeTaskDiagnosisModal();
+    return;
+  }
   if (event.key === 'Escape' && projectPickerVisible && !projectPickerBusy) {
     event.preventDefault();
     closeProjectPicker();
@@ -10773,7 +12943,7 @@ document.addEventListener('keydown', (event) => {
     return;
   }
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'v' && desktopBridge.isNative()) {
-    if (!settingsVisible && !projectPickerVisible && !projectNameDialog && !projectEditDialog && activePage === 'workbench') {
+    if (!settingsVisible && !projectPickerVisible && !projectNameDialog && !projectEditDialog && !taskDiagnosisVisible && activePage === 'workbench') {
       const isOtherField = target instanceof HTMLInputElement || (target instanceof HTMLTextAreaElement && target.name !== 'prompt') || target?.isContentEditable;
       if (!isOtherField) {
         cancelNativeClipboardFallback();
@@ -10801,6 +12971,15 @@ document.addEventListener('keydown', (event) => {
 
 app.addEventListener('input', (event) => {
   const target = event.target as HTMLInputElement;
+  if (target.matches('[data-role="diagnosis-search"]')) {
+    taskDiagnosisQuery = target.value;
+    syncTaskDiagnosisList();
+    return;
+  }
+  if (target.matches('[data-role="diagnosis-symptom"]')) {
+    taskDiagnosisSymptom = target.value;
+    return;
+  }
   if (target.matches('[data-role="project-name"]') && projectNameDialog) {
     projectNameDialog = { ...projectNameDialog, draftName: target.value };
     projectNameError = '';
@@ -10839,6 +13018,10 @@ app.addEventListener('input', (event) => {
   }
   if (target.matches('[data-role="catalog-model-input"]')) {
     syncCatalogModelMissingHint(target);
+    syncVisionModelHint();
+  }
+  if (target.matches('[data-role="vision-model-input"]')) {
+    syncVisionModelHint();
   }
   if (target.closest('[data-form="model-settings"]')) {
     captureSettingsDraft();
@@ -10849,6 +13032,13 @@ app.addEventListener('input', (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
+  const visionList = visionModelComboboxRoot()?.querySelector<HTMLElement>('[data-vision-model-list]');
+  if (visionList && !visionList.hidden) {
+    event.preventDefault();
+    event.stopPropagation();
+    setVisionModelListOpen(false);
+    return;
+  }
   const list = catalogModelComboboxRoot()?.querySelector<HTMLElement>('[data-catalog-model-list]');
   if (list && !list.hidden) {
     event.preventDefault();
@@ -10900,6 +13090,11 @@ document.addEventListener('keydown', (event) => {
   }
   if (event.key === 'Escape' && settingsVisible && !settingsSaving && !catalogSaving) {
     closeSettings();
+    return;
+  }
+  if (event.key === 'Escape' && (composerModelOpen || composerReasoningOpen)) {
+    dismissComposerModelMenu();
+    syncComposerModelPicker();
   }
 });
 
@@ -10967,6 +13162,15 @@ const tryPasteNativeClipboardImages = async (): Promise<void> => {
 };
 
 document.addEventListener('paste', (event) => {
+  if (taskDiagnosisVisible) {
+    const files = extractClipboardFiles(event.clipboardData);
+    const imageFiles = files.filter((file) => Boolean(resolveImageMediaType(file.type, file.name)));
+    if (imageFiles.length > 0) {
+      event.preventDefault();
+      void addDiagnosisImageFiles(imageFiles);
+    }
+    return;
+  }
   if (settingsVisible || projectPickerVisible || Boolean(projectNameDialog) || Boolean(projectEditDialog)) return;
   if (activePage !== 'workbench') return;
   const target = event.target as HTMLElement | null;
@@ -11029,6 +13233,16 @@ app.addEventListener('drop', (event) => {
 
 app.addEventListener('change', (event) => {
   const target = event.target as HTMLInputElement | HTMLSelectElement;
+  if (target instanceof HTMLSelectElement && target.dataset.role === 'diagnosis-model') {
+    taskDiagnosisModelId = target.value.trim();
+    return;
+  }
+  if (target instanceof HTMLInputElement && target.dataset.role === 'diagnosis-image-input') {
+    const files = target.files ? Array.from(target.files) : [];
+    target.value = '';
+    void addDiagnosisImageFiles(files);
+    return;
+  }
   if (target instanceof HTMLInputElement && target.dataset.role === 'composer-image-input') {
     const files = target.files ? Array.from(target.files) : [];
     target.value = '';
@@ -11037,8 +13251,13 @@ app.addEventListener('change', (event) => {
   }
   if (target?.dataset?.role === 'catalog-model-input') {
     syncActiveContextLimit(target.value);
+    syncActiveReasoningEffort(target.value);
+    syncVisionModelHint();
     captureSettingsDraft();
     return;
+  }
+  if (target?.dataset?.role === 'vision-model-input' || target?.dataset?.role === 'model-provider' || target?.dataset?.role === 'model-protocol') {
+    syncVisionModelHint();
   }
   const connectorSelectField = target?.dataset?.connectorField as keyof ConnectorEditorDraft | undefined;
   if (connectorSelectField && connectorEditor) {
@@ -11265,15 +13484,26 @@ app.addEventListener('submit', (event) => {
     }
     const data = new FormData(form);
     const optional = (name: string): string | undefined => String(data.get(name) ?? '').trim() || undefined;
+    const selectedReasoningEffort = normalizeReasoningEffort(data.get('reasoningEffort'));
+    const visionModel = optional('visionModel');
+    if (visionModel && !CONTEXT_MODEL_ID.test(visionModel)) {
+      settingsError = '默认视觉模型 ID 格式无效。';
+      settingsSection = 'model';
+      settingsSearch = '';
+      render();
+      return;
+    }
     const config: ModelConfig = {
       schemaVersion: '1.0',
       provider: String(data.get('provider')) as ModelConfig['provider'],
       protocol: String(data.get('protocol')) as ModelConfig['protocol'],
       model: String(data.get('model') ?? '').trim(),
+      ...(visionModel ? { visionModel } : {}),
       baseURL: optional('baseURL'),
       endpoint: optional('endpoint'),
       apiKeyEnv: String(data.get('apiKeyEnv') ?? '').trim(),
       sessionHeader: optional('sessionHeader'),
+      ...(selectedReasoningEffort && selectedReasoningEffort !== 'auto' ? { reasoningEffort: selectedReasoningEffort } : {}),
       customInstructions: optional('customInstructions')
     };
     config.decision = {
@@ -11293,6 +13523,36 @@ app.addEventListener('submit', (event) => {
       }
     };
     if (settingsConfig?.verifier) config.verifier = settingsConfig.verifier;
+    const imageGenEnabled = String(data.get('imageGenEnabled') ?? 'false') === 'true';
+    const imageGenBaseURL = optional('imageGenBaseURL');
+    const imageGenModel = optional('imageGenModel');
+    const imageGenApiKeyEnv = optional('imageGenApiKeyEnv') ?? 'DDA_IMAGE_API_KEY';
+    const imageGenRefModeRaw = optional('imageGenRefMode') ?? 'auto';
+    const imageGenRefMode = (['auto', 'openai-edits', 'reference-body', 'prompt-only'].includes(imageGenRefModeRaw)
+      ? imageGenRefModeRaw
+      : 'auto') as NonNullable<ModelConfig['imageGeneration']>['refMode'];
+    const rawImageGenApiKey = String(data.get('imageGenApiKey') ?? '').trim();
+    const hasAnyImageGenField = imageGenEnabled
+      || Boolean(imageGenBaseURL)
+      || Boolean(imageGenModel)
+      || Boolean(rawImageGenApiKey)
+      || Boolean(settingsConfig?.imageGeneration);
+    if (hasAnyImageGenField) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]{0,119}$/u.test(imageGenApiKeyEnv)) {
+        settingsError = '生图模型 API Key 环境变量名无效（仅支持字母、数字和下划线，且不能以数字开头）。';
+        settingsSection = 'model';
+        settingsSearch = '';
+        render();
+        return;
+      }
+      config.imageGeneration = {
+        enabled: imageGenEnabled,
+        ...(imageGenBaseURL ? { baseURL: imageGenBaseURL } : {}),
+        ...(imageGenModel ? { model: imageGenModel } : {}),
+        apiKeyEnv: imageGenApiKeyEnv,
+        refMode: imageGenRefMode
+      };
+    }
     const contextLimits: Record<string, number> = {};
     for (const [key, value] of Object.entries(settingsConfig?.modelContextLimits ?? {})) {
       const parsed = parseContextLimitTokens(value);
@@ -11321,17 +13581,58 @@ app.addEventListener('submit', (event) => {
     }
     if (CONTEXT_MODEL_ID.test(config.model)) contextLimits[config.model] = activeLimit;
     if (Object.keys(contextLimits).length > 0) config.modelContextLimits = contextLimits;
+
+    const reasoningEffortsByCanonical = new Map<string, [string, ReasoningEffort]>();
+    for (const [key, value] of Object.entries(settingsConfig?.modelReasoningEfforts ?? {})) {
+      const parsed = normalizeReasoningEffort(value);
+      if (parsed && CONTEXT_MODEL_ID.test(key)) {
+        reasoningEffortsByCanonical.set(normalizeReasoningModelId(key), [key, parsed]);
+      }
+    }
+    for (const select of form.querySelectorAll<HTMLSelectElement>('[data-model-reasoning-effort]')) {
+      const modelId = select.dataset.modelId ?? '';
+      if (!modelId || modelId === config.model || !CONTEXT_MODEL_ID.test(modelId)) continue;
+      const parsed = normalizeReasoningEffort(select.value);
+      if (parsed) {
+        reasoningEffortsByCanonical.set(normalizeReasoningModelId(modelId), [modelId, parsed]);
+      }
+    }
+    if (CONTEXT_MODEL_ID.test(config.model)) {
+      reasoningEffortsByCanonical.set(
+        normalizeReasoningModelId(config.model),
+        [config.model, selectedReasoningEffort ?? 'auto']
+      );
+    }
+    if (reasoningEffortsByCanonical.size > 0) {
+      const modelReasoningEfforts: Record<string, ReasoningEffort> = {};
+      for (const [modelKey, effort] of reasoningEffortsByCanonical.values()) {
+        modelReasoningEfforts[modelKey] = effort;
+      }
+      config.modelReasoningEfforts = modelReasoningEfforts;
+    }
     settingsConfig = config;
     settingsSaving = true;
     settingsError = '';
     settingsSaved = false;
     render();
-    void desktopBridge.saveModelConfig(config).then(async (response) => {
+    const pendingSecretAction = rawImageGenApiKey
+      ? desktopBridge.saveProviderSecret(imageGenApiKeyEnv, rawImageGenApiKey).then((saved) => {
+          imageSecretSavedByEnv = { ...imageSecretSavedByEnv, [imageGenApiKeyEnv]: saved };
+          imageSecretClearRequested = false;
+        })
+      : imageSecretClearRequested
+        ? desktopBridge.saveProviderSecret(imageGenApiKeyEnv, null).then((saved) => {
+            imageSecretSavedByEnv = { ...imageSecretSavedByEnv, [imageGenApiKeyEnv]: saved };
+            imageSecretClearRequested = false;
+          })
+        : Promise.resolve();
+    void pendingSecretAction.then(() => desktopBridge.saveModelConfig(config)).then(async (response) => {
       settingsConfig = response.config;
       settingsConfigPath = response.configPath;
       settingsDraft = undefined;
       settingsSaved = true;
       catalogLoaded = false;
+      taskDiagnosisConfiguredModelsLoaded = false;
       catalogSession = dismissCatalogPicker(catalogSession);
       removeCatalogPickerDialog();
       const snapshot = await desktopBridge.runtimeSnapshot();
@@ -11500,6 +13801,40 @@ void desktopBridge.listenTaskWorktree((notice) => {
     // The session can already have been discarded.
   }
 });
+void desktopBridge.listenTaskWorkspaceOccupancy((notice) => {
+  try {
+    if (notice.mode !== 'shared_primary') return;
+    withSession(notice.clientSessionId, () => {
+      const runId = model.activeRun?.runId;
+      if (!runId) return;
+      const itemId = `workspace-occupancy-${notice.clientSessionId}-${runId}`;
+      if (model.timeline.some((item) => item.itemId === itemId)) return;
+      const occupantLines = notice.occupants.slice(0, 3).map((occ) => {
+        const meta = [
+          occ.runId ? `run=${occ.runId}` : '',
+          typeof occ.pid === 'number' ? `pid=${occ.pid}` : '',
+          occ.promptPreview ? `任务="${occ.promptPreview}"` : ''
+        ].filter(Boolean).join(', ');
+        return meta ? `- 会话 ${occ.sessionId}（${meta}）` : `- 会话 ${occ.sessionId}`;
+      });
+      if (notice.occupants.length > 3) {
+        occupantLines.push(`- 等共 ${notice.occupants.length} 个并发任务`);
+      }
+      const occupantBlock = occupantLines.length > 0 ? `\n当前同目录占用方：\n${occupantLines.join('\n')}` : '';
+      update(appendTimelineItem(model, {
+        itemId,
+        runId,
+        kind: 'STATUS',
+        title: '并发共享工作区',
+        body: `启动预检检测到目录 ${notice.workspace} 无法创建独立 git worktree，当前与并发任务共享该目录执行；请注意避免同时修改同一文件。${occupantBlock}`,
+        status: 'COMPLETE',
+        createdAtMs: hostClock.now()
+      }));
+    });
+  } catch {
+    // The session can already have been discarded.
+  }
+});
 void desktopBridge.listenDesktopNotificationActivated((payload) => {
   const noticeRunId = typeof payload?.runId === 'string' ? payload.runId : '';
   // The notification belongs to whichever session owns the run — activate it
@@ -11625,6 +13960,13 @@ runtimeHydrationReady = (async () => {
     const snapshot = await desktopBridge.runtimeSnapshot();
     update(setRuntimeReady(model, snapshot));
     if (desktopBridge.isNative()) {
+      void desktopBridge.modelConfig().then((response) => {
+        if (!response || settingsConfig) return;
+        settingsConfig = response.config;
+        settingsConfigPath = response.configPath;
+        syncComposerModelPicker();
+        if (taskDiagnosisVisible) syncTaskDiagnosisModelField();
+      }).catch(() => undefined);
       // Reconcile orphaned execution state in the background after marking the
       // runtime ready. Each task process also reconciles before executing, so
       // blocking launchReady on a second startup Node process only delays submits.

@@ -40,7 +40,7 @@ test('runs a bounded OpenAI tool round through CONTROLLED executor approval', as
     if (requestCount === 1) {
       // OpenAI-compatible gateways only accept ASCII tool names.  The runtime
       // keeps the provider-neutral id internally and encodes it on the wire.
-      assert.ok(payload.tools.some((tool) => tool.function?.name === 'hmc_shell_x2e_execute'));
+      assert.ok(payload.tools.some((tool) => tool.function?.name === 'shell__execute'));
       const argumentsText = JSON.stringify({ command: process.execPath, args: ['script.js'] });
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       response.end([

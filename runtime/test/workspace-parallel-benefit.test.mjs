@@ -171,6 +171,45 @@ test('installer generation prompts stay on primary workspace and discover dda.in
   assert.deepEqual(installerCmd, { command: 'npm', args: ['run', 'build:windows:installer'], cwd: 'desktop', timeoutMs: 1200000 });
 });
 
+test('fast executable build discovery prefers dda.fastExecutableBuildScript with fallback', async () => {
+  const fakeSnapshot = { entries: [{ path: 'desktop/package.json' }] };
+  const withFastWorkspace = {
+    async checkPathScope() { return 'IN_WORKSPACE'; },
+    async read() {
+      return {
+        content: JSON.stringify({
+          dda: {
+            executableBuildScript: 'build:windows:full-local',
+            fastExecutableBuildScript: 'build:windows:full-local:fast',
+            installerBuildScript: 'build:windows:installer'
+          },
+          scripts: {
+            'build:windows:full-local': 'node scripts/build-full-local.mjs',
+            'build:windows:full-local:fast': 'node scripts/build-full-local.mjs --fast',
+            'build:windows:installer': 'node scripts/build-full-local.mjs --bundles nsis'
+          }
+        })
+      };
+    }
+  };
+  const fastCmd = await discoverProjectBuildCommand({ workspace: withFastWorkspace, snapshot: fakeSnapshot, fast: true });
+  assert.deepEqual(fastCmd, { command: 'npm', args: ['run', 'build:windows:full-local:fast'], cwd: 'desktop', timeoutMs: 1200000 });
+
+  const fallbackWorkspace = {
+    async checkPathScope() { return 'IN_WORKSPACE'; },
+    async read() {
+      return {
+        content: JSON.stringify({
+          dda: { executableBuildScript: 'build:windows:full-local' },
+          scripts: { 'build:windows:full-local': 'node scripts/build-full-local.mjs' }
+        })
+      };
+    }
+  };
+  const fallbackCmd = await discoverProjectBuildCommand({ workspace: fallbackWorkspace, snapshot: fakeSnapshot, fast: true });
+  assert.deepEqual(fallbackCmd, { command: 'npm', args: ['run', 'build:windows:full-local'], cwd: 'desktop', timeoutMs: 1200000 });
+});
+
 test('subagent and build instructions require evaluating parallel benefit and avoiding parallel builds', () => {
   assert.match(PROACTIVE_SUBAGENT_INSTRUCTION, /no clear benefit, do NOT parallelize/iu);
   assert.match(PROACTIVE_SUBAGENT_INSTRUCTION, /compilation, build, bundling, packaging/iu);

@@ -112,7 +112,8 @@ try {
   await page.displayTask(original);
   assert.equal(page.messages.at(-1).text, 'Final answer');
   assert.equal(page.checkpointState, undefined);
-  assert(source.includes('this.activeTaskRow(') && source.includes('Text(this.currentTitle)'),
+  assert((source.includes('this.activeTaskRow(') || source.includes('this.activeTaskRow.bind(this)(')) &&
+    (source.includes('Text(this.currentTitle)') || source.includes('Text.create(this.currentTitle)')),
     'Sidebar active task row must bind directly to reactive @State currentTitle instead of value-passed @Builder params');
   assert(source.includes("task.threadId + '|' + task.title"),
     'Sidebar ForEach key must include task.title so renamed tasks refresh');
@@ -138,7 +139,7 @@ try {
   page.preparingTurn = false;
   page.composer = 'queued by enter';
   page.submitComposer(submitEvent);
-  assert.equal(keptEditable, 2);
+  assert.equal(keptEditable, 3);
   assert.equal(page.composer, '');
   assert.equal(page.queued.at(-1), 'queued by enter');
 

@@ -427,3 +427,108 @@ test('runtime load allows providerModelCatalogs and still passes them through re
   await write(configPath, JSON.stringify({ providerModelCatalogs: [{ providerKey: 'opencode-go', models: [{ id: 'ok', extra: true }] }] }));
   await assert.rejects(loadModelConfig(configPath), /MODEL_CONFIG_UNKNOWN_FIELD:providerModelCatalogs\.models\.extra/);
 });
+
+test('fetch retries transient network and 5xx errors and reports safe error codes on exhaustion', async () => {
+  const route = {
+    provider: 'openai-chat',
+    baseURL: 'https://opencode.ai/zen/go/v1',
+    apiKeyEnv: 'OPENCODE_GO_API_KEY'
+  };
+
+  let resetCalls = 0;
+  const recovered = await fetchProviderModels({
+    route,
+    env: { OPENCODE_GO_API_KEY: secret },
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      resetCalls += 1;
+      if (resetCalls < 3) {
+        const err = new TypeError('fetch failed');
+        err.cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+        throw err;
+      }
+      return { ok: true, json: async () => ({ data: [{ id: 'step-5', name: 'Step 5' }] }) };
+    }
+  });
+  assert.equal(recovered.ok, true);
+  assert.equal(resetCalls, 3);
+  assert.deepEqual(recovered.remote, [{ id: 'step-5', name: 'Step 5' }]);
+
+  let httpCalls = 0;
+  const recoveredHttp = await fetchProviderModels({
+    route,
+    env: { OPENCODE_GO_API_KEY: secret },
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      httpCalls += 1;
+      if (httpCalls === 1) return { ok: false, status: 503 };
+      return { ok: true, json: async () => ({ data: [{ id: 'deepseek-v4.1-flash' }] }) };
+    }
+  });
+  assert.equal(recoveredHttp.ok, true);
+  assert.equal(httpCalls, 2);
+
+  let authCalls = 0;
+  const authRejected = await fetchProviderModels({
+    route,
+    env: { OPENCODE_GO_API_KEY: secret },
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      authCalls += 1;
+      return { ok: false, status: 401 };
+    }
+  });
+  assert.equal(authRejected.ok, false);
+  assert.equal(authCalls, 1);
+  assert.match(authRejected.error, /HTTP 401/);
+
+  let exhaustedCalls = 0;
+  const exhaustedReset = await fetchProviderModels({
+    route,
+    env: { OPENCODE_GO_API_KEY: secret },
+    retryDelayMs: 0,
+    fetchImpl: async () => {
+      exhaustedCalls += 1;
+      const err = new TypeError(`fetch failed Bearer ${secret}`);
+      err.cause = Object.assign(new Error(`read ECONNRESET ${secret}`), { code: 'ECONNRESET' });
+      throw err;
+    }
+  });
+  assert.equal(exhaustedReset.ok, false);
+  assert.equal(exhaustedCalls, 4);
+  assert.match(exhaustedReset.error, /ECONNRESET/);
+  assert.equal(exhaustedReset.error.includes(secret), false);
+
+  const connectTimeout = await fetchProviderModels({
+    route,
+    env: { OPENCODE_GO_API_KEY: secret },
+    retries: 0,
+    fetchImpl: async () => {
+      const err = new TypeError('fetch failed');
+      err.cause = Object.assign(new Error('Connect Timeout Error'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+      throw err;
+    }
+  });
+  assert.equal(connectTimeout.ok, false);
+  assert.match(connectTimeout.error, /UND_ERR_CONNECT_TIMEOUT/);
+
+  const aggregateTimeout = await fetchProviderModels({
+    route,
+    env: { OPENCODE_GO_API_KEY: secret },
+    retries: 0,
+    fetchImpl: async () => {
+      const err = new TypeError('fetch failed');
+      err.cause = new AggregateError([Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' })], '');
+      throw err;
+    }
+  });
+  assert.equal(aggregateTimeout.ok, false);
+  assert.match(aggregateTimeout.error, /ETIMEDOUT/);
+
+  if (process.platform === 'win32') {
+    const net = await import('node:net');
+    if (typeof net.default.getDefaultAutoSelectFamily === 'function') {
+      assert.equal(net.default.getDefaultAutoSelectFamily(), false);
+    }
+  }
+});

@@ -43,12 +43,21 @@ export function installationEvidenceGap(goal, actions, { required } = {}) {
   return installed ? undefined : 'No successful software installation was observed.';
 }
 
+const VISUAL_NON_READONLY_ACTION_RE = /(?:修改|改动|编辑|重构|修复|修一下|实现|新增|增加|添加|删除|移除|写入|创建|生成|制作|导出|保存|编译|构建|打包|运行|执行|测试|安装|卸载|部署|提交|推送|拉取|搜索|检索|联网|读取[^\n。！？?]{0,12}(?:文件|代码|源码|日志)|查看[^\n。！？?]{0,12}(?:代码|源码|日志|仓库|目录)|仓库|项目代码|\b(?:edit|modify|patch|fix|implement|refactor|create|write|delete|remove|generate|export|save|build|compile|run|execute|test|install|uninstall|deploy|commit|push|pull|search|fetch|browse|read\s+(?:the\s+)?(?:file|code|source|log)|check\s+(?:the\s+)?(?:repo|codebase|file|log))\b)/iu;
+const VISUAL_REFERENCE_RE = /(?:(?:这|该|那)?(?:张|幅|份|个)?(?:图片|截图|照片|画面|界面)|图里|图中|图上|\b(?:this|the|attached)\s+(?:image|screenshot|picture|photo|screen)\b)/iu;
+const VISUAL_INSPECTION_QUERY_RE = /(?:有什么|是什么|写了什么|显示|内容|说明|解释|分析|描述|看看|看一下|识别|提取|列出|总结|翻译|对比|哪里|怎么回事|报错|设置项|选项|[?？]|\b(?:what|which|where|describe|explain|analy[sz]e|summarize|list|read|extract|transcribe|translate|show|say|contain|tell\s+me)\b)/iu;
+
 export function directResponseSatisfied(prompt, answer, images, actions) {
   if (actions.length || !answer?.trim()) return false;
-  const exact = /^(?:please\s+)?(?:reply|respond|answer|say)(?:\s+(?:only|exactly|with))*\s+["“]?([^"”\n]{1,120})["”]?$/iu.exec(prompt.trim())
-    ?? /^(?:请)?(?:只|仅)?(?:回复|回答|输出)[：:\s]*[“"]?([^”"\n]{1,120})[”"]?$/u.exec(prompt.trim());
-  if (exact && answer.trim() === exact[1].trim()) return true;
+  const trimmedPrompt = String(prompt ?? '').trim();
+  const trimmedAnswer = answer.trim();
+  const exact = /^(?:please\s+)?(?:reply|respond|answer|say)(?:\s+(?:only|exactly|with))*\s+["“]?([^"”\n]{1,120})["”]?$/iu.exec(trimmedPrompt)
+    ?? /^(?:请)?(?:只|仅)?(?:回复|回答|输出)[：:\s]*[“"]?([^”"\n]{1,120})[”"]?$/u.exec(trimmedPrompt);
+  if (exact && trimmedAnswer === exact[1].trim()) return true;
   if (!images.length || /(?:无法|不能|未能)(?:查看|读取|看到|分析)(?:这张|该|所附)?(?:图|截图)|\b(?:can(?:not|'t)|unable to) (?:see|view|access|analy[sz]e) (?:the |this )?(?:image|screenshot)/iu.test(answer)) return false;
-  if (/^(?:(?:图片|截图)?已(?:收到|识别)(?:粘贴|所附)?(?:的)?(?:图片|截图)?|(?:image|screenshot) (?:received|ok)|(?:ok|好的))[。.!！\s]*$/iu.test(answer.trim())) return false;
-  return /^(?:请结合所附图片分析并处理。|(?:请)?(?:分析|描述|解释)(?:一下)?这(?:张|幅)(?:截图|图片|照片)[。！]?)$/u.test(prompt.trim());
+  if (/^(?:(?:图片|截图)?已(?:收到|识别)(?:粘贴|所附)?(?:的)?(?:图片|截图)?|(?:image|screenshot) (?:received|ok)|(?:ok|好的))[。.!！\s]*$/iu.test(trimmedAnswer)) return false;
+  if (/^(?:请结合所附图片分析并处理。|(?:请)?(?:分析|描述|解释)(?:一下)?这(?:张|幅)(?:截图|图片|照片)[。！]?)$/u.test(trimmedPrompt)) return true;
+  return VISUAL_REFERENCE_RE.test(trimmedPrompt)
+    && VISUAL_INSPECTION_QUERY_RE.test(trimmedPrompt)
+    && !VISUAL_NON_READONLY_ACTION_RE.test(trimmedPrompt);
 }

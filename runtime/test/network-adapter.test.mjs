@@ -447,3 +447,105 @@ test('web.fetch follows up to 3 public redirects with fresh leases and blocks pr
   );
   assert.equal(fetch.calls.some((call) => call.url.includes('127.0.0.1')), false);
 });
+
+test('RestrictedNetworkAdapter always emits errorCode, timedOut, timeoutMs, and underlying causeCode', async () => {
+  const workspaceRoot = await temporaryWorkspace('err-telemetry');
+  const monitor = createMonitor({ workspaceRoot, networkTargets: [networkTarget] });
+
+  // 1. Timeout returns structured errorCode + timedOut + timeoutMs
+  const slowFetch = fakeFetch((_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener('abort', () => reject(new Error('The operation was aborted')));
+  }));
+  const timeoutAdapter = new RestrictedNetworkAdapter({
+    monitor,
+    fetch: slowFetch,
+    lookup: async () => [{ address: '93.184.216.34' }]
+  });
+  const timeoutRes = await timeoutAdapter.request(
+    { host: 'api.example.com', method: 'GET', timeoutMs: 25 },
+    { lease: monitor.issueLease({ capabilities: [CAPABILITIES.NETWORK], networkTargets: [networkTarget] }) }
+  );
+  assert.equal(timeoutRes.ok, false);
+  assert.equal(timeoutRes.timedOut, true);
+  assert.equal(timeoutRes.timeoutMs, 25);
+  assert.equal(timeoutRes.errorCode, 'EXECUTOR_NETWORK_TIMEOUT');
+  assert.equal(timeoutRes.causeCode, 'HEADERS_WAIT_TIMEOUT');
+  assert.match(timeoutRes.message, /25ms/);
+
+  // 1b. Body read timeout after headers arrive emits BODY_READ_TIMEOUT, and headersTimeoutMs aborts slow headers early
+  const stallingBodyFetch = fakeFetch((_url, init) => ({
+    status: 200,
+    ok: true,
+    body: new ReadableStream({
+      start() {},
+      pull() {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(new Error('stream aborted')));
+        });
+      }
+    })
+  }));
+  const bodyTimeoutAdapter = new RestrictedNetworkAdapter({
+    monitor,
+    fetch: stallingBodyFetch,
+    lookup: async () => [{ address: '93.184.216.34' }]
+  });
+  const bodyTimeoutRes = await bodyTimeoutAdapter.request(
+    { host: 'api.example.com', method: 'GET', timeoutMs: 30, headersTimeoutMs: 15 },
+    { lease: monitor.issueLease({ capabilities: [CAPABILITIES.NETWORK], networkTargets: [networkTarget] }) }
+  );
+  assert.equal(bodyTimeoutRes.ok, false);
+  assert.equal(bodyTimeoutRes.timedOut, true);
+  assert.equal(bodyTimeoutRes.timeoutMs, 30);
+  assert.equal(bodyTimeoutRes.errorCode, 'EXECUTOR_NETWORK_TIMEOUT');
+  assert.equal(bodyTimeoutRes.causeCode, 'BODY_READ_TIMEOUT');
+
+  const earlyHeadersRes = await timeoutAdapter.request(
+    { host: 'api.example.com', method: 'GET', timeoutMs: 500, headersTimeoutMs: 20 },
+    { lease: monitor.issueLease({ capabilities: [CAPABILITIES.NETWORK], networkTargets: [networkTarget] }) }
+  );
+  assert.equal(earlyHeadersRes.ok, false);
+  assert.equal(earlyHeadersRes.timedOut, true);
+  assert.equal(earlyHeadersRes.timeoutMs, 20);
+  assert.equal(earlyHeadersRes.causeCode, 'HEADERS_WAIT_TIMEOUT');
+
+  // 2. Underlying socket timeout error preserves causeCode and timedOut=true
+  const connectTimeoutFetch = fakeFetch(async () => {
+    const cause = Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+    throw Object.assign(new TypeError('fetch failed'), { cause });
+  });
+  const connectTimeoutAdapter = new RestrictedNetworkAdapter({
+    monitor,
+    fetch: connectTimeoutFetch,
+    lookup: async () => [{ address: '93.184.216.34' }]
+  });
+  await assert.rejects(
+    connectTimeoutAdapter.request(
+      { host: 'api.example.com', method: 'GET', timeoutMs: 1200 },
+      { lease: monitor.issueLease({ capabilities: [CAPABILITIES.NETWORK], networkTargets: [networkTarget] }) }
+    ),
+    (error) => error instanceof SafetyError
+      && error.code === 'EXECUTOR_NETWORK_FAILED'
+      && error.causeCode === 'UND_ERR_CONNECT_TIMEOUT'
+      && error.timedOut === true
+      && error.timeoutMs === 1200
+  );
+
+  // 3. DNS ENOTFOUND preserves causeCode distinctly from PRIVATE_IP_BLOCKED
+  const dnsFailAdapter = new RestrictedNetworkAdapter({
+    monitor,
+    fetch: fakeFetch(() => jsonResponse({ ok: true })),
+    lookup: async () => {
+      throw Object.assign(new Error('not found'), { code: 'ENOTFOUND' });
+    }
+  });
+  await assert.rejects(
+    dnsFailAdapter.request(
+      { host: 'api.example.com', method: 'GET' },
+      { lease: monitor.issueLease({ capabilities: [CAPABILITIES.NETWORK], networkTargets: [networkTarget] }) }
+    ),
+    (error) => error instanceof SafetyError
+      && error.code === 'SAFETY_NETWORK_RESOLVED_FORBIDDEN'
+      && error.causeCode === 'ENOTFOUND'
+  );
+});

@@ -2,7 +2,7 @@
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertReleaseHarnessStore, isControlledRelease, resolveReleaseChannel } from './release-channel.mjs';
-import { diagnoseThreadHistory, readThreadHistory } from './thread-history-reader.mjs';
+import { diagnoseThreadHistory, readThreadHistory, scanThreadDiagnosticErrors } from './thread-history-reader.mjs';
 import { resolveStoreFile } from './platform/paths.mjs';
 
 // Shared by index.mjs and the desktop's lightweight, read-only entry point.
@@ -30,10 +30,31 @@ export async function runHistoryCommand(command, args = process.argv.slice(3)) {
   const threadPath = value('--thread-store') ?? process.env.DDA_THREAD_STORE
     ?? (command !== 'thread' && scopedTrajectory && trajectoryPath ? `${trajectoryPath}.threads.json` : defaultPath('threads.json'));
   if (command === 'diagnose') {
+    if (value('--list-errors') === 'true' || args.includes('--list-errors')) {
+      return scanThreadDiagnosticErrors({
+        harnessPath,
+        threadPath,
+        trajectoryPath,
+        explicitThreadStore
+      });
+    }
     const threadId = value('--thread-id');
     const runId = value('--run-id');
     const titleQuery = value('--title');
     if (!threadId && !runId && !titleQuery) throw new Error('DIAGNOSE_TARGET_REQUIRED');
+    if (value('--full') === 'true' || args.includes('--full')) {
+      const { collectTaskDiagnosticBundle } = await import('./task-diagnostics.mjs');
+      return collectTaskDiagnosticBundle({
+        harnessPath,
+        threadPath,
+        trajectoryPath,
+        explicitThreadStore,
+        threadId,
+        runId,
+        titleQuery,
+        includeOfflineReport: true
+      });
+    }
     return diagnoseThreadHistory({
       harnessPath,
       threadPath,

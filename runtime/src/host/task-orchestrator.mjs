@@ -120,6 +120,10 @@ export async function runTask() {
   let prompt = validateTaskPrompt(rawPromptArg.trim() || defaultPrompt);
   const requestedWorkspace = canonicalWorkspacePath(arg('--workspace', ''));
   const deferredWorkspace = hasFlag('--defer-workspace');
+  const unboundProject = parseBoolean(
+    hasFlag('--unbound-project') ? 'true' : argValue('--unbound-project'),
+    false
+  );
   let workspaceRoot = deferredWorkspace ? '' : requestedWorkspace;
   const mode = executionMode();
   const releaseChannel = resolveReleaseChannel();
@@ -1263,7 +1267,7 @@ export async function runTask() {
     : EXECUTION_PROFILE_FULL;
   latestExecutionProfileId = executionProfileId;
   setDecisionSnapshot('feature', { promptDigest: sha256Digest(prompt), mode, taskClass });
-  const precheck = createTaskSafetyPrecheck().evaluate({ prompt, taskClass, mode, workspaceRoot: requestedWorkspace, workspaceDeferred: deferredWorkspace });
+  const precheck = createTaskSafetyPrecheck().evaluate({ prompt, taskClass, mode, workspaceRoot: requestedWorkspace, workspaceDeferred: deferredWorkspace, unboundProject });
   setDecisionSnapshot('constraint', {
     mode,
     precheck: { status: precheck.status, reason: precheck.reason, constraints: precheck.constraints }
@@ -1274,7 +1278,12 @@ export async function runTask() {
     reason: precheck.reason,
     constraints: precheck.constraints
   });
-  if (precheck.status !== 'ALLOWED') throw new Error(`TASK_PRECHECK_BLOCKED:${precheck.reason}`);
+  if (precheck.status !== 'ALLOWED') {
+    if (precheck.reason === 'PROJECT_BINDING_REQUIRED') {
+      throw new Error('PROJECT_BINDING_REQUIRED: 当前会话未绑定项目，无法直接执行项目编译或 Git 提交。请先选择或打开目标项目后再发起任务。');
+    }
+    throw new Error(`TASK_PRECHECK_BLOCKED:${precheck.reason}`);
+  }
   if (readonlyTaskDiagnostics) {
     executionProfileId = EXECUTION_PROFILE_READONLY;
     emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'TASK_DIAGNOSTICS_READONLY' });

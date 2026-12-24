@@ -82,8 +82,8 @@ export struct TaskDiagnosisSheet {
   @Builder
   private filterTab(id: string, label: string) {
     Button(label, { type: ButtonType.Normal })
-      .height(28)
-      .fontSize(11)
+      .height(32)
+      .fontSize(13)
       .padding({ left: 10, right: 10 })
       .borderRadius(6)
       .fontColor(this.filterMode === id ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'))
@@ -96,11 +96,11 @@ export struct TaskDiagnosisSheet {
     Column({ space: 10 }) {
       Row() {
         Column({ space: 2 }) {
-          Text('问题定位与 RSI 诊断').fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
+          Text('问题定位与 RSI 诊断').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
           Text('支持零模型即时离线预检，或启动只读子 Agent 深入定位根因与沉淀改进方案。')
-            .fontSize(11).fontColor($r('app.color.wb_muted'));
+            .fontSize(13).fontColor($r('app.color.wb_muted'));
         }.alignItems(HorizontalAlign.Start).layoutWeight(1);
-        Button('关闭', { type: ButtonType.Normal }).height(30).fontSize(12).borderRadius(6)
+        Button('关闭', { type: ButtonType.Normal }).height(34).fontSize(14).borderRadius(6)
           .padding({ left: 10, right: 10 }).fontColor($r('app.color.wb_secondary'))
           .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_border') })
           .onClick(() => { this.onClose(); });
@@ -114,7 +114,7 @@ export struct TaskDiagnosisSheet {
       }.width('100%');
 
       TextInput({ text: this.searchQuery, placeholder: '搜索任务标题、项目名或错误码…' })
-        .height(36).width('100%').fontSize(12)
+        .height(40).width('100%').fontSize(14)
         .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
         .backgroundColor($r('app.color.wb_surface'))
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
@@ -124,8 +124,8 @@ export struct TaskDiagnosisSheet {
         Flex({ wrap: FlexWrap.Wrap }) {
           ForEach(summarizeDiagnosisErrorCodes(this.tasks), (item: ErrorCodeCount) => {
             Button(item.code + ' (' + item.count + ')', { type: ButtonType.Normal })
-              .height(24).fontSize(10).padding({ left: 8, right: 8 }).margin({ right: 6, bottom: 4 })
-              .borderRadius(12)
+              .height(28).fontSize(12).padding({ left: 8, right: 8 }).margin({ right: 6, bottom: 4 })
+              .borderRadius(14)
               .fontColor(this.selectedErrorCode === item.code ? Color.White : $r('app.color.wb_secondary'))
               .backgroundColor(this.selectedErrorCode === item.code ? $r('app.color.wb_blue') : $r('app.color.wb_surface'))
               .border({ width: 1, color: $r('app.color.wb_border') })
@@ -140,25 +140,25 @@ export struct TaskDiagnosisSheet {
         Column({ space: 10 }) {
           if (this.filteredTasks().length === 0) {
             Text('当前筛选条件下没有可诊断的任务记录。')
-              .fontSize(12).fontColor($r('app.color.wb_muted')).padding(10);
+              .fontSize(14).fontColor($r('app.color.wb_muted')).padding(10);
           } else {
             Column({ space: 6 }) {
               Text('选择目标任务（' + this.filteredTasks().length + '）')
-                .fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_secondary'));
+                .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_secondary'));
               ForEach(this.filteredTasks().slice(0, 20), (task: DiagnosableTaskInput) => {
                 Button({ type: ButtonType.Normal }) {
                   Row({ space: 8 }) {
                     Column({ space: 2 }) {
                       Text(normalizeDisplayTaskTitle(task.title))
-                        .fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'))
+                        .fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'))
                         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
                       Text((task.projectName || '未绑定项目') + ' · ' + task.messages.length + ' 条消息' +
                         (task.updatedAtMs || task.createdAtMs ? (' · ' + formatRelativeThreadTime(task.updatedAtMs ?? task.createdAtMs)) : ''))
-                        .fontSize(11).fontColor($r('app.color.wb_muted'));
+                        .fontSize(13).fontColor($r('app.color.wb_muted'));
                     }.alignItems(HorizontalAlign.Start).layoutWeight(1);
                     if (inspectStoredTaskDiagnostics(task).toolFailures + inspectStoredTaskDiagnostics(task).systemErrors > 0) {
                       Text('失败 ' + (inspectStoredTaskDiagnostics(task).toolFailures + inspectStoredTaskDiagnostics(task).systemErrors))
-                        .fontSize(10).padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(4)
+                        .fontSize(12).padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(4)
                         .fontColor($r('app.color.wb_red')).backgroundColor($r('app.color.wb_warning_bg'));
                     }
                   }.width('100%');
@@ -177,7 +177,7 @@ export struct TaskDiagnosisSheet {
       }.layoutWeight(1).width('100%').scrollBar(BarState.Auto);
 
       if (this.notice) {
-        Text(this.notice).fontSize(11).fontColor($r('app.color.wb_accent_text')).width('100%');
+        Text(this.notice).fontSize(13).fontColor($r('app.color.wb_accent_text')).width('100%');
       }
     }.width('100%').height('100%').padding(16).backgroundColor($r('app.color.wb_canvas'));
   }
@@ -185,24 +185,24 @@ export struct TaskDiagnosisSheet {
   @Builder
   private renderSelectedTriage(task: DiagnosableTaskInput) {
     Column({ space: 8 }) {
-      Text('离线零模型预检摘要').fontSize(13).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
+      Text('离线零模型预检摘要').fontSize(15).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
       Text('工具调用 ' + inspectStoredTaskDiagnostics(task).toolCalls +
         ' 次 · 工具失败 ' + inspectStoredTaskDiagnostics(task).toolFailures +
         ' 次 · 系统报错 ' + inspectStoredTaskDiagnostics(task).systemErrors + ' 条')
-        .fontSize(12).fontColor($r('app.color.wb_secondary'));
+        .fontSize(14).fontColor($r('app.color.wb_secondary'));
       ForEach(inspectStoredTaskDiagnostics(task).preliminarySignals, (signal: string, idx: number) => {
-        Text('• ' + signal).fontSize(12).fontColor($r('app.color.wb_text')).lineHeight(18);
+        Text('• ' + signal).fontSize(14).fontColor($r('app.color.wb_text')).lineHeight(22);
       }, (_signal: string, idx: number) => 'sig-' + idx);
 
       Text('RSI 递归自我改进建议（手打 RSI：' + inspectStoredTaskDiagnostics(task).rsiShortNote + '）')
-        .fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
+        .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
       ForEach(inspectStoredTaskDiagnostics(task).rsiSuggestions, (item: RsiSuggestion, idx: number) => {
         Text('[' + item.dimension + '] ' + item.title + '：' + item.action)
-          .fontSize(11).fontColor($r('app.color.wb_secondary')).lineHeight(17);
+          .fontSize(13).fontColor($r('app.color.wb_secondary')).lineHeight(21);
       }, (_item: RsiSuggestion, idx: number) => 'rsi-' + idx);
 
       Row({ space: 8 }) {
-        Button('复制脱敏原始摘要', { type: ButtonType.Normal }).height(30).fontSize(11).borderRadius(6)
+        Button('复制脱敏原始摘要', { type: ButtonType.Normal }).height(34).fontSize(13).borderRadius(6)
           .padding({ left: 10, right: 10 }).fontColor($r('app.color.wb_text'))
           .backgroundColor($r('app.color.wb_canvas')).border({ width: 1, color: $r('app.color.wb_border') })
           .onClick(() => { this.copyOfflineSummary(inspectStoredTaskDiagnostics(task).offlineHandoffMarkdown); });
@@ -210,21 +210,21 @@ export struct TaskDiagnosisSheet {
 
       Divider().color($r('app.color.wb_soft_border'));
 
-      Text('补充现象（可选）').fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      Text('补充现象（可选）').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
       TextArea({ text: this.symptom, placeholder: '例如：编辑文件反复失配、网页抓取被拦截或输出中途截断…' })
-        .height(64).width('100%').fontSize(12)
+        .height(64).width('100%').fontSize(14)
         .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_canvas'))
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
         .onChange((val: string) => { this.symptom = val; });
 
       Row({ space: 8 }) {
-        Button('标准定位', { type: ButtonType.Normal }).height(30).fontSize(11).borderRadius(6)
+        Button('标准定位', { type: ButtonType.Normal }).height(34).fontSize(13).borderRadius(6)
           .padding({ left: 10, right: 10 })
           .fontColor(this.depth === 'standard' ? Color.White : $r('app.color.wb_text'))
           .backgroundColor(this.depth === 'standard' ? $r('app.color.wb_blue') : $r('app.color.wb_canvas'))
           .border({ width: 1, color: $r('app.color.wb_border') })
           .onClick(() => { this.depth = 'standard'; });
-        Button('深度定位', { type: ButtonType.Normal }).height(30).fontSize(11).borderRadius(6)
+        Button('深度定位', { type: ButtonType.Normal }).height(34).fontSize(13).borderRadius(6)
           .padding({ left: 10, right: 10 })
           .fontColor(this.depth === 'deep' ? Color.White : $r('app.color.wb_text'))
           .backgroundColor(this.depth === 'deep' ? $r('app.color.wb_blue') : $r('app.color.wb_canvas'))
@@ -234,7 +234,7 @@ export struct TaskDiagnosisSheet {
         if (this.availableModels.length > 0) {
           Select(this.availableModels.map((id: string): SelectOption => { return { value: id }; }))
             .value(this.selectedModel || this.defaultModel || this.availableModels[0])
-            .height(30).font({ size: 11 })
+            .height(34).font({ size: 13 })
             .onSelect((index: number) => {
               if (index >= 0 && index < this.availableModels.length) {
                 this.selectedModel = this.availableModels[index];
@@ -244,7 +244,7 @@ export struct TaskDiagnosisSheet {
       }.width('100%');
 
       Button(this.launching ? '正在启动问题定位…' : '启动问题定位', { type: ButtonType.Normal })
-        .width('100%').height(38).fontSize(13).fontWeight(FontWeight.Medium).borderRadius(6)
+        .width('100%').height(42).fontSize(15).fontWeight(FontWeight.Medium).borderRadius(6)
         .fontColor(Color.White).backgroundColor($r('app.color.wb_blue'))
         .enabled(!this.launching)
         .onClick(async () => {

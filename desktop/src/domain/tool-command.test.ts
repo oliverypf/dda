@@ -143,6 +143,7 @@ describe('pathBadgeText', () => {
 describe('WORKSPACE_REASON_LABELS', () => {
   it('localizes the path failure codes', () => {
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_CLAIM_FAILED).toContain('工作区准备失败');
+    expect(WORKSPACE_REASON_LABELS.PROJECT_BINDING_REQUIRED).toContain('未绑定项目');
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_CLAIM_TIMEOUT).toContain('超时');
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_HOST_UNAVAILABLE).toContain('工作区宿主');
     expect(WORKSPACE_REASON_LABELS.WORKSPACE_NOT_FOUND).toBe('工作区中未找到该路径，请先查看目录并使用实际相对路径。');

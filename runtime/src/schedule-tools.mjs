@@ -597,7 +597,7 @@ function spawnScheduledTaskSubprocess(schedule, { runtimeEntry = RUNTIME_ENTRY_P
     if (schedule.workspacePath && !schedule.unboundProject) {
       taskArgs.push('--workspace', schedule.workspacePath);
     } else {
-      taskArgs.push('--defer-workspace');
+      taskArgs.push('--workspace', '', '--defer-workspace', '--unbound-project');
     }
     if (schedule.model) taskArgs.push('--model', schedule.model);
     if (schedule.reasoningEffort) taskArgs.push('--reasoning-effort', schedule.reasoningEffort);

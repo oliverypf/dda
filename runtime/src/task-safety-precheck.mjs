@@ -25,7 +25,9 @@ export const requestsRepair = (prompt) => {
 const boundedPrompt = (prompt) => typeof prompt === 'string' && prompt.trim().length > 0 && prompt.length <= 100_000;
 
 export class TaskSafetyPrecheck {
-  evaluate({ prompt, taskClass = 'unknown', mode = 'CONTROLLED', workspaceRoot = '', workspaceDeferred = false } = {}) {
+  evaluate({ prompt, taskClass = 'unknown', mode = 'CONTROLLED', workspaceRoot = '', workspaceDeferred = false, unboundProject = false } = {}) {
+    const requiresProjectBinding = unboundProject === true
+      && (taskClass === 'desktop_build' || taskClass === 'git_delivery');
     const checks = [
       {
         id: 'prompt.valid',
@@ -48,6 +50,15 @@ export class TaskSafetyPrecheck {
         reason: workspaceDeferred ? 'PROJECT_TOOLS_REQUIRE_WORKSPACE_CLAIM' : typeof workspaceRoot === 'string' && workspaceRoot.trim()
           ? 'WORKSPACE_SCOPE_AVAILABLE'
           : 'CONTROLLED_WORKSPACE_REQUIRED'
+      },
+      {
+        id: 'project.binding',
+        status: requiresProjectBinding ? 'FAIL' : 'PASS',
+        reason: requiresProjectBinding
+          ? 'PROJECT_BINDING_REQUIRED'
+          : unboundProject === true
+            ? 'UNBOUND_GENERAL_TASK_ALLOWED'
+            : 'PROJECT_BOUND_OR_UNSPECIFIED'
       }
     ];
     const failed = checks.find((check) => check.status === 'FAIL');

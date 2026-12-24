@@ -101,10 +101,10 @@ async function fixture({ deferRuntime = false, sidebar = false, duplicateRoots =
         if (command === 'run_model_task') {
           if (state.deferTask) await gate('task');
           const existing = threads.find((thread) => thread.id === args.threadId);
-          if (existing && existing.cwd.toLowerCase() !== state.root.toLowerCase()) {
+          if (!args.unboundProject && existing && existing.cwd.toLowerCase() !== state.root.toLowerCase()) {
             return { ok: false, error: 'THREAD_WORKSPACE_MISMATCH', plugins: [] };
           }
-          const thread = existing ?? { id: `new-${threads.length}`, title: args.prompt, cwd: state.root,
+          const thread = existing ?? { id: `new-${threads.length}`, title: args.prompt, cwd: args.unboundProject ? '' : state.root,
             turnCount: 0, createdAtMs: Date.now(), updatedAtMs: Date.now() };
           if (!existing) threads.push(thread);
           thread.turnCount++;
@@ -520,12 +520,23 @@ try {
   await newTaskSwitch.locator('[data-action="new-task"]').click();
   await newTaskSwitch.waitForFunction(() => document.querySelector('button[data-action="open-project-picker"]')?.textContent === 'P2');
 
-  // Explicitly choosing "不选择项目" sticks while unbound, but switching into a saved project restores inheritance.
+  // Explicitly choosing "不选择项目" sticks while unbound, passes unboundProject=true,
+  // and keeps the created thread under 未绑定项目; switching into a saved project restores inheritance.
   await newTaskSwitch.locator('button[data-action="open-project-picker"]').click();
   await newTaskSwitch.waitForSelector('.project-picker-card');
   await newTaskSwitch.locator('.project-picker-card .project-picker-none').click();
   await newTaskSwitch.waitForFunction(() => !document.querySelector('.project-picker-backdrop')
     && document.querySelector('button[data-action="open-project-picker"]')?.textContent === '未绑定项目');
+  await submit(newTaskSwitch, 'unbound task prompt');
+  await finished(newTaskSwitch);
+  const unboundCall = (await calls(newTaskSwitch, 'run_model_task')).at(-1);
+  assert.equal(unboundCall.args.unboundProject, true, 'unbound task must pass unboundProject=true');
+  assert.equal(unboundCall.args.workspacePath, '', 'unbound task must pass empty workspacePath');
+  assert.equal(
+    await newTaskSwitch.locator('.project-group[data-project-group="__projectless__"] [data-action="select-thread"]').filter({ hasText: 'unbound task prompt' }).count(),
+    1,
+    'unbound task thread stays grouped under 未绑定项目'
+  );
   await newTaskSwitch.locator('[data-action="select-thread"][data-thread-id="saved-a"]').click();
   await newTaskSwitch.waitForFunction(() => document.querySelector('[data-history-title]')?.textContent === 'Saved A');
   await newTaskSwitch.locator('[data-action="new-task"]').click();

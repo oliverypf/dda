@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { TaskSafetyPrecheck } from '../src/task-safety-precheck.mjs';
+import { argValue, hasFlag, runWithCliContext } from '../src/host/cli-args-and-commands.mjs';
 import { ThreadStore } from '../src/thread-store.mjs';
 import { createHarnessEventStore } from '../src/harness-event-store.mjs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -51,6 +52,26 @@ test('task safety precheck requires a bounded prompt and workspace-scoped contro
   assert.equal(allowed.status, 'ALLOWED');
   assert.equal(allowed.constraints.sideEffectsRequireApproval, true);
   assert.equal(allowed.constraints.networkAllowed, false);
+
+  const buildBlocked = precheck.evaluate({ prompt: '编译exe', taskClass: 'desktop_build', mode: 'CONTROLLED', workspaceDeferred: true, unboundProject: true });
+  assert.equal(buildBlocked.status, 'BLOCKED');
+  assert.equal(buildBlocked.reason, 'PROJECT_BINDING_REQUIRED');
+
+  const gitBlocked = precheck.evaluate({ prompt: '提交代码', taskClass: 'git_delivery', mode: 'CONTROLLED', workspaceDeferred: true, unboundProject: true });
+  assert.equal(gitBlocked.status, 'BLOCKED');
+  assert.equal(gitBlocked.reason, 'PROJECT_BINDING_REQUIRED');
+
+  for (const taskClass of ['deliverable', 'unknown', 'query']) {
+    const generalAllowed = precheck.evaluate({ prompt: '帮我处理', taskClass, mode: 'CONTROLLED', workspaceDeferred: true, unboundProject: true });
+    assert.equal(generalAllowed.status, 'ALLOWED', `unboundProject should allow ${taskClass}`);
+  }
+});
+
+test('--unbound-project is parsed as a boolean CLI flag without swallowing the next argument', () => {
+  runWithCliContext({ command: 'task', args: ['--unbound-project', '--model', 'test-model'] }, () => {
+    assert.equal(hasFlag('--unbound-project'), true);
+    assert.equal(argValue('--model'), 'test-model');
+  });
 });
 
 test('thread store supports list, append and fork', async () => {

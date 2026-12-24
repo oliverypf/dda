@@ -3832,11 +3832,47 @@ fn slot_cancel_requested(state: &AppState, session_id: &str) -> Result<bool, Str
     Ok(slots.get(session_id).map_or(true, |slot| slot.cancel_requested))
 }
 
+fn resolve_task_launch_root(
+    workspace_path: Option<&str>,
+    unbound_project: Option<bool>,
+    active_workspace_root: Option<&Path>,
+) -> PathBuf {
+    if unbound_project == Some(true) {
+        return PathBuf::new();
+    }
+    workspace_path
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            active_workspace_root
+                .filter(|dir| dir.is_dir())
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_default()
+}
+
+fn resolve_prepare_workspace_target(
+    unbound_project: bool,
+    root: &Path,
+    fallback_default: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    if unbound_project {
+        ensure_user_default_workspace_dir()
+            .ok_or_else(|| "当前会话未绑定项目，且无法创建独立默认工作目录".to_string())
+    } else if root.as_os_str().is_empty() {
+        fallback_default()
+    } else {
+        normalize_existing_dir(root.to_path_buf()).map_err(|error| error.to_string())
+    }
+}
+
 fn prepare_project_workspace(
     app: &AppHandle,
     state: &AppState,
     session_id: &str,
     root: &Path,
+    unbound_project: bool,
     prefer_primary: bool,
     read_only: bool,
     preflight_occupancy_notified: bool,
@@ -3845,11 +3881,10 @@ fn prepare_project_workspace(
         message,
         occupants: Vec::new(),
     };
-    let requested = if root.as_os_str().is_empty() {
-        ensure_default_workspace(app, state).map_err(err_only)?
-    } else {
-        normalize_existing_dir(root.to_path_buf()).map_err(|error| err_only(error.to_string()))?
-    };
+    let requested = resolve_prepare_workspace_target(unbound_project, root, || {
+        ensure_default_workspace(app, state)
+    })
+    .map_err(err_only)?;
     if !requested.is_dir() {
         return Err(err_only("工作区路径不是目录".to_string()));
     }
@@ -3926,24 +3961,17 @@ fn run_model_task_blocking(
     validate_release_mode(&channel, execution_mode.as_deref())?;
     // Capture the selected directory as an identity only. A chat can start
     // without a project, including when the last checkout has disappeared.
-    let root = if unbound_project == Some(true) {
-        PathBuf::new()
-    } else {
-        workspace_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                state
-                    .workspace_root
-                    .lock()
-                    .ok()?
-                    .clone()
-                    .filter(|dir| dir.is_dir())
-            })
-            .unwrap_or_default()
-    };
+    let is_unbound_project = unbound_project == Some(true);
+    let active_workspace_root = state
+        .workspace_root
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let root = resolve_task_launch_root(
+        workspace_path.as_deref(),
+        unbound_project,
+        active_workspace_root.as_deref(),
+    );
     record_slot_launch_context(&state, &session_id, thread_id.as_deref(), &prompt);
     let mut preflight_occupancy_notified = false;
     if !root.as_os_str().is_empty() && root.is_dir() {
@@ -4021,6 +4049,9 @@ fn run_model_task_blocking(
         .arg("--workspace")
         .arg(&root)
         .arg("--defer-workspace");
+    if is_unbound_project {
+        command.arg("--unbound-project");
+    }
     let mut _images_file_guard = TempFileGuard(None);
     if !images.is_empty() {
         let safe_id: String = session_id
@@ -4270,6 +4301,7 @@ fn run_model_task_blocking(
                                     &state,
                                     &session_id,
                                     &root,
+                                    is_unbound_project,
                                     prefer_primary,
                                     read_only,
                                     preflight_occupancy_notified,
@@ -9013,6 +9045,52 @@ mod slot_selector_tests {
                 .display()
                 .to_string(),
             r"C:\Users\User\dda.exe"
+        );
+    }
+
+    #[test]
+    fn unbound_project_isolates_launch_root_and_prepare_target() {
+        let active_dir = tempfile::tempdir().expect("active workspace tempdir");
+        assert_eq!(
+            resolve_task_launch_root(
+                Some(active_dir.path().to_str().unwrap()),
+                Some(true),
+                Some(active_dir.path()),
+            ),
+            PathBuf::new(),
+            "unbound_project=true must ignore both workspace_path and active_workspace_root"
+        );
+        assert_eq!(
+            resolve_task_launch_root(Some(""), None, Some(active_dir.path())),
+            active_dir.path(),
+            "bound/unspecified task with empty workspace_path retains active_workspace_root fallback"
+        );
+        assert_eq!(
+            resolve_task_launch_root(Some("  "), Some(false), Some(active_dir.path())),
+            active_dir.path()
+        );
+
+        let state = AppState::default();
+        *state.workspace_root.lock().unwrap() = Some(active_dir.path().to_path_buf());
+        let mut fallback_called = false;
+        let resolved = resolve_prepare_workspace_target(true, Path::new(""), || {
+            fallback_called = true;
+            Ok(active_dir.path().to_path_buf())
+        })
+        .expect("unbound prepare target should resolve to scratch dir");
+        assert!(!fallback_called, "unbound claim must never call default workspace fallback");
+        assert_eq!(
+            resolved.file_name().and_then(|name| name.to_str()),
+            Some("dda-workspace")
+        );
+        assert_ne!(
+            task_worktree::directory_key(&resolved),
+            task_worktree::directory_key(active_dir.path())
+        );
+        assert_eq!(
+            state.workspace_root.lock().unwrap().as_deref(),
+            Some(active_dir.path()),
+            "unbound claim must leave state.workspace_root untouched"
         );
     }
 }

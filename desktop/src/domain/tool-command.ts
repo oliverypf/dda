@@ -470,6 +470,7 @@ export const pathBadgeText = (path: string, limit = 60): string =>
  */
 export const WORKSPACE_REASON_LABELS: Record<string, string> = {
   WORKSPACE_CLAIM_FAILED: '工作区准备失败（目录不可访问、被并发任务占用或 worktree 创建失败）。',
+  PROJECT_BINDING_REQUIRED: '当前会话未绑定项目，无法直接执行项目编译或 Git 提交。请先选择或打开目标项目后再发起任务。',
   WORKSPACE_OCCUPIED: '工作区正被其他并发任务占用。',
   WORKSPACE_CLAIM_TIMEOUT: '工作区准备超时，请稍后重试。',
   WORKSPACE_HOST_UNAVAILABLE: '桌面工作区宿主连接已关闭，请重新发起任务。',

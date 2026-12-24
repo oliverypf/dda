@@ -49,6 +49,7 @@ export const BOOLEAN_ARGS = new Set([
   '--strict-recovery',
   '--verification-only',
   '--defer-workspace',
+  '--unbound-project',
   '--auto-evolution-proposal',
   '--purge-expired',
   '--require-holdout',

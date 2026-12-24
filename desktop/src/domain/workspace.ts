@@ -148,7 +148,9 @@ const EPHEMERAL_PROJECT_PATTERNS: readonly RegExp[] = [
   // Linked task worktrees (`repo.worktrees/<session>`), not a separate project.
   /(?:^|\/)[^/]+\.worktrees(?:\/|$)/i,
   // Staged desktop build directories, including copies that left AppData.
-  /(?:^|\/)desktop-builds(?:\/|$)/i
+  /(?:^|\/)desktop-builds(?:\/|$)/i,
+  // Isolated scratch workspace created for unbound general chats.
+  /(?:^|\/)dda-workspace(?:\/|$)/i
 ];
 
 /**

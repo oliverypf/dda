@@ -192,3 +192,49 @@ test('deferred desktop git commit/push turns claim the primary workspace upfront
   assert.match(prompts[0], /trackedChanged=1/);
   assert.match(prompts[0], /Cookies\.devin\.copy/);
 });
+
+test('unbound deferred desktop_build tasks fail fast with PROJECT_BINDING_REQUIRED before claiming a workspace or calling the model', { timeout: 180000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-unbound-build-'));
+  let modelRequests = 0;
+  const server = createServer(async (req, res) => {
+    modelRequests += 1;
+    res.writeHead(500).end('unexpected model call');
+  });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const port = await listenOnFetchablePort(server);
+  const config = join(dir, 'model.json');
+  await writeFile(config, JSON.stringify({
+    provider: 'openai',
+    protocol: 'responses',
+    model: 'fixture',
+    endpoint: 'http://127.0.0.1:' + port + '/model',
+    apiKeyEnv: 'DDA_FIXTURE_KEY'
+  }));
+  const child = spawn(process.execPath, [
+    'src/index.mjs', 'task', '--defer-workspace', '--unbound-project', '--workspace', '',
+    '--prompt', '编译exe', '--config', config, '--events', 'stdout', '--session-id', 'unbound-build-fixture'
+  ], {
+    cwd: new URL('..', import.meta.url),
+    env: {
+      ...process.env,
+      DDA_DATA_DIR: dir,
+      LOCALAPPDATA: dir,
+      APPDATA: dir,
+      DDA_FIXTURE_KEY: 'local-fixture',
+      DDA_JEV_ENABLED: '0',
+      DDA_JEV_ENFORCE: '0',
+      DDA_RESIDENT_KERNEL: '0'
+    },
+    stdio: ['pipe', 'pipe', 'pipe']
+  });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  const events = [];
+  for await (const line of createInterface({ input: child.stdout })) {
+    try { events.push(JSON.parse(line)); } catch { /* ignore non-json */ }
+  }
+  const result = events.findLast(event => typeof event.ok === 'boolean');
+  assert.equal(result?.ok, false);
+  assert.match(String(result?.error ?? ''), /PROJECT_BINDING_REQUIRED/u);
+  assert.equal(events.filter(event => event.kind === 'workspace.claim_requested').length, 0);
+  assert.equal(modelRequests, 0);
+});

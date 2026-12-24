@@ -136,6 +136,8 @@ describe('ephemeral workspace filtering and auto-polluted bookmark cleanup', () 
     expect(isEphemeralWorkspaceRoot('C:\\Users\\User\\hmCodex-local')).toBe(false);
     expect(isEphemeralWorkspaceRoot('C:\\fixture\\A')).toBe(false);
     expect(isEphemeralWorkspaceRoot('C:\\Users\\User\\hmCodex-local.worktrees\\session-1')).toBe(true);
+    expect(isEphemeralWorkspaceRoot('C:\\Users\\User\\Documents\\dda-workspace')).toBe(true);
+    expect(isEphemeralWorkspaceRoot('C:\\Users\\User\\dda-workspace')).toBe(true);
   });
 
   it('maps a task worktree back to the main checkout', () => {

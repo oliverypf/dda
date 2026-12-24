@@ -102,13 +102,13 @@ struct SettingsFieldRow {
 
   build() {
     Column({ space: 5 }) {
-      Text(this.label).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+      Text(this.label).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
       if (this.subHint) {
-        Text(this.subHint).fontSize(11).fontColor($r('app.color.wb_muted'));
+        Text(this.subHint).fontSize(13).fontColor($r('app.color.wb_muted'));
       }
       TextInput({ text: this.value, placeholder: this.hint })
         .type(this.isPassword ? InputType.Password : InputType.Normal)
-        .height(38).width('100%').fontSize(13)
+        .height(42).width('100%').fontSize(15)
         .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
         .padding({ left: 10, right: 10 }).borderRadius(7)
         .backgroundColor($r('app.color.wb_canvas'))
@@ -127,7 +127,7 @@ struct SettingsSmallButton {
 
   build() {
     Button(this.label, { type: ButtonType.Normal })
-      .height(34).fontSize(12).borderRadius(6).padding({ left: 12, right: 12 })
+      .height(38).fontSize(14).borderRadius(6).padding({ left: 12, right: 12 })
       .fontColor(this.primary ? Color.White : $r('app.color.wb_text'))
       .backgroundColor(this.primary ? $r('app.color.wb_blue') : $r('app.color.wb_surface'))
       .border({ width: this.primary ? 0 : 1, color: $r('app.color.wb_border') })
@@ -514,9 +514,9 @@ export struct SettingsDialogView {
   @Builder
   private sectionCard(title: string, subtitle: string = '') {
     Column({ space: 4 }) {
-      Text(title).fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
+      Text(title).fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
       if (subtitle) {
-        Text(subtitle).fontSize(12).fontColor($r('app.color.wb_secondary'));
+        Text(subtitle).fontSize(14).fontColor($r('app.color.wb_secondary'));
       }
     }.width('100%').alignItems(HorizontalAlign.Start);
   }
@@ -527,12 +527,12 @@ export struct SettingsDialogView {
       this.sectionCard('模型配置', '配置全局默认模型连接与提供方模型目录。API 密钥由鸿蒙 Asset Store 安全加密存储。');
 
       Column({ space: 12 }) {
-        Text('模型连接').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        Text('模型连接').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
         if (this.profiles.length > 0) {
           Row({ space: 8 }) {
             Select(this.profiles.map((p: StoredModelProfile): SelectOption => {
               return { value: p.model + ' · ' + p.baseUrl };
-            })).value('从已保存配置快速切换').layoutWeight(1).height(36)
+            })).value('从已保存配置快速切换').layoutWeight(1).height(40)
               .onSelect((index: number) => {
                 const p = this.profiles[index];
                 this.editProvider = p.provider || (p.baseUrl.endsWith('/responses') ? 'openai' : 'openai-chat');
@@ -558,9 +558,9 @@ export struct SettingsDialogView {
         }
 
         Column({ space: 5 }) {
-          Text('Provider').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Text('Provider').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
           Select(PROVIDER_OPTIONS.map((item): SelectOption => { return { value: item.label }; }))
-            .value(providerLabel(this.editProvider)).width('100%').height(38)
+            .value(providerLabel(this.editProvider)).width('100%').height(42)
             .onSelect((index: number) => {
               const selected = PROVIDER_OPTIONS[index];
               this.editProvider = selected.id;
@@ -569,9 +569,9 @@ export struct SettingsDialogView {
         }.width('100%').alignItems(HorizontalAlign.Start);
 
         Column({ space: 5 }) {
-          Text('协议').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Text('协议').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
           Select(PROTOCOL_OPTIONS.map((item): SelectOption => { return { value: item.label }; }))
-            .value(protocolLabel(this.editProtocol)).width('100%').height(38)
+            .value(protocolLabel(this.editProtocol)).width('100%').height(42)
             .onSelect((index: number) => {
               this.editProtocol = PROTOCOL_OPTIONS[index].id;
             });
@@ -579,15 +579,15 @@ export struct SettingsDialogView {
 
         Column({ space: 5 }) {
           Row({ space: 6 }) {
-            Text('模型').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+            Text('模型').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
             if (this.editModel.trim() && this.savedCatalogForCurrentProvider().length > 0 &&
               !this.savedCatalogForCurrentProvider().includes(this.editModel.trim())) {
-              Text('不在目录').fontSize(11).fontColor($r('app.color.wb_amber'));
+              Text('不在目录').fontSize(13).fontColor($r('app.color.wb_amber'));
             }
           }.width('100%');
           Row({ space: 6 }) {
             TextInput({ text: this.editModel, placeholder: '例如 gpt-5.2-codex / deepseek-chat' })
-              .height(38).layoutWeight(1).fontSize(13)
+              .height(42).layoutWeight(1).fontSize(15)
               .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
               .padding({ left: 10, right: 10 }).borderRadius(7)
               .backgroundColor($r('app.color.wb_canvas'))
@@ -595,7 +595,7 @@ export struct SettingsDialogView {
               .onChange((val: string) => { this.updateModelAndContext(val); });
             if (this.savedCatalogForCurrentProvider().length > 0) {
               Select(this.savedCatalogForCurrentProvider().map((id: string): SelectOption => { return { value: id }; }))
-                .value('目录').height(38)
+                .value('目录').height(42)
                 .onSelect((index: number) => {
                   const list = this.savedCatalogForCurrentProvider();
                   if (index >= 0 && index < list.length) { this.updateModelAndContext(list[index]); }
@@ -605,20 +605,20 @@ export struct SettingsDialogView {
         }.width('100%').alignItems(HorizontalAlign.Start);
 
         Column({ space: 5 }) {
-          Text('默认视觉模型（可选）').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Text('默认视觉模型（可选）').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
           Text(visionModelHintText(
             this.editVisionModel,
             this.editModel,
             supportsVisionModelId(this.editModel, this.editProvider, this.editProtocol)
           ))
-            .fontSize(11)
+            .fontSize(13)
             .fontColor(!this.editVisionModel.trim() && this.editModel.trim().length > 0 &&
               !supportsVisionModelId(this.editModel, this.editProvider, this.editProtocol)
               ? $r('app.color.wb_amber')
               : $r('app.color.wb_muted'));
           Row({ space: 6 }) {
             TextInput({ text: this.editVisionModel, placeholder: '无（例如 gpt-4o / gemini-2.5-pro / qwen2.5-vl）' })
-              .height(38).layoutWeight(1).fontSize(13)
+              .height(42).layoutWeight(1).fontSize(15)
               .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
               .padding({ left: 10, right: 10 }).borderRadius(7)
               .backgroundColor($r('app.color.wb_canvas'))
@@ -626,7 +626,7 @@ export struct SettingsDialogView {
               .onChange((val: string) => { this.editVisionModel = val; });
             if (this.savedCatalogForCurrentProvider().length > 0) {
               Select(this.visionCatalogOptions())
-                .value('选择').height(38)
+                .value('选择').height(42)
                 .onSelect((index: number) => {
                   if (index === 0) {
                     this.editVisionModel = '';
@@ -642,11 +642,11 @@ export struct SettingsDialogView {
         }.width('100%').alignItems(HorizontalAlign.Start);
 
         Column({ space: 5 }) {
-          Text('推理强度（与当前模型绑定）').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Text('推理强度（与当前模型绑定）').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
           Select(REASONING_EFFORT_OPTIONS.map((item): SelectOption => {
             return { value: item.label + ' · ' + item.description };
           }))
-            .value(reasoningEffortLabel(this.editReasoningEffort)).width('100%').height(38)
+            .value(reasoningEffortLabel(this.editReasoningEffort)).width('100%').height(42)
             .onSelect((index: number) => {
               if (index >= 0 && index < REASONING_EFFORT_OPTIONS.length) {
                 const chosen = REASONING_EFFORT_OPTIONS[index].id;
@@ -665,17 +665,17 @@ export struct SettingsDialogView {
 
         Row({ space: 10 }) {
           Column({ space: 4 }) {
-            Text('上下文上限（token）').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+            Text('上下文上限（token）').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
             TextInput({ text: this.editContextLimit, placeholder: '128000' })
-              .type(InputType.Number).height(38).width('100%').fontSize(13)
+              .type(InputType.Number).height(42).width('100%').fontSize(15)
               .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_canvas'))
               .border({ width: 1, color: $r('app.color.wb_border'), radius: 7 })
               .onChange((val: string) => { this.editContextLimit = val; });
           }.layoutWeight(1).alignItems(HorizontalAlign.Start);
           Column({ space: 4 }) {
-            Text('单次输出上限（可选）').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+            Text('单次输出上限（可选）').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
             TextInput({ text: this.editMaxOutputTokens, placeholder: '留空默认' })
-              .type(InputType.Number).height(38).width('100%').fontSize(13)
+              .type(InputType.Number).height(42).width('100%').fontSize(15)
               .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_canvas'))
               .border({ width: 1, color: $r('app.color.wb_border'), radius: 7 })
               .onChange((val: string) => { this.editMaxOutputTokens = val; });
@@ -731,8 +731,8 @@ export struct SettingsDialogView {
       Column({ space: 10 }) {
         Row() {
           Column({ space: 2 }) {
-            Text('模型目录').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
-            Text('当前提供方：' + this.currentProviderKey()).fontSize(11).fontColor($r('app.color.wb_muted'));
+            Text('模型目录').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+            Text('当前提供方：' + this.currentProviderKey()).fontSize(13).fontColor($r('app.color.wb_muted'));
           }.alignItems(HorizontalAlign.Start).layoutWeight(1);
           SettingsSmallButton({
             label: this.fetchingCatalog ? '正在获取…' : '获取可用模型',
@@ -744,7 +744,7 @@ export struct SettingsDialogView {
         if (this.catalogPickerOpen) {
           Column({ space: 8 }) {
             Text('勾选要加入本地模型目录的模型（' + this.catalogSelection.length + ' 已选）')
-              .fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
+              .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
             Scroll() {
               Column({ space: 4 }) {
                 ForEach(this.fetchedCatalog, (modelId: string) => {
@@ -752,7 +752,7 @@ export struct SettingsDialogView {
                     Checkbox({ name: modelId, group: 'catalog' })
                       .select(this.catalogSelection.includes(modelId))
                       .onChange(() => this.toggleCatalogItem(modelId));
-                    Text(modelId).fontSize(12).fontFamily('monospace').fontColor($r('app.color.wb_text')).layoutWeight(1);
+                    Text(modelId).fontSize(14).fontFamily('monospace').fontColor($r('app.color.wb_text')).layoutWeight(1);
                   }.width('100%').padding({ top: 3, bottom: 3 });
                 }, (modelId: string) => 'pick-' + modelId);
               }.width('100%');
@@ -776,20 +776,20 @@ export struct SettingsDialogView {
 
         if (this.savedCatalogForCurrentProvider().length === 0) {
           Text('当前提供方暂无已保存的模型目录。点击「获取可用模型」拉取并选择常用模型，即可在对话输入框中按任务切换。')
-            .fontSize(12).fontColor($r('app.color.wb_secondary'));
+            .fontSize(14).fontColor($r('app.color.wb_secondary'));
         } else {
           ForEach(this.savedCatalogForCurrentProvider(), (modelId: string) => {
             Row({ space: 8 }) {
-              Text(modelId).fontSize(12).fontFamily('monospace').fontColor($r('app.color.wb_text')).layoutWeight(1)
+              Text(modelId).fontSize(14).fontFamily('monospace').fontColor($r('app.color.wb_text')).layoutWeight(1)
                 .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
               if (modelId === this.editModel.trim()) {
-                Text('与上方当前模型相同').fontSize(11).fontColor($r('app.color.wb_muted'));
+                Text('与上方当前模型相同').fontSize(13).fontColor($r('app.color.wb_muted'));
               } else {
-                Text('上限').fontSize(11).fontColor($r('app.color.wb_muted'));
+                Text('上限').fontSize(13).fontColor($r('app.color.wb_muted'));
                 TextInput({
                   text: this.editLimitsMap[modelId] ??
                     String(resolveContextLimitTokens({ modelId: modelId, limits: this.modelContextLimits }).tokens)
-                }).type(InputType.Number).width(84).height(30).fontSize(11)
+                }).type(InputType.Number).width(96).height(34).fontSize(13)
                   .backgroundColor($r('app.color.wb_canvas'))
                   .border({ width: 1, color: $r('app.color.wb_border'), radius: 5 })
                   .onChange((val: string) => {
@@ -803,7 +803,7 @@ export struct SettingsDialogView {
                   return { value: item.shortLabel };
                 }))
                   .value(reasoningEffortShortLabel(this.editReasoningMap[modelId] ?? 'auto'))
-                  .height(30).font({ size: 11 })
+                  .height(34).font({ size: 13 })
                   .onSelect((index: number) => {
                     if (index >= 0 && index < REASONING_EFFORT_OPTIONS.length) {
                       const nextEfforts: Record<string, string> = {};
@@ -822,9 +822,9 @@ export struct SettingsDialogView {
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
 
       Column({ space: 10 }) {
-        Text('本机命令执行桥（执行 node / hvigor / git）').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        Text('本机命令执行桥（执行 node / hvigor / git）').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
         Text('在鸿蒙 PC 终端运行 sh gateway/start-harmony-bridge.sh 启动本机桥接服务后，填入地址和 Token，即可在本机模式下直接调用 node、hvigorw.js、git 等真实命令（留空则仅使用内置沙箱命令）。')
-          .fontSize(12).lineHeight(18).fontColor($r('app.color.wb_secondary'));
+          .fontSize(14).lineHeight(22).fontColor($r('app.color.wb_secondary'));
         SettingsFieldRow({
           label: '命令桥地址',
           hint: 'http://127.0.0.1:18765',
@@ -897,9 +897,9 @@ export struct SettingsDialogView {
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
 
       Column({ space: 10 }) {
-        Text('运行模式与远程连接（鸿蒙扩展）').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        Text('运行模式与远程连接（鸿蒙扩展）').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
         Text('当前模式：' + (this.mode === 'local' ? '鸿蒙本机工作台' : this.mode === 'demo' ? '鸿蒙演示模式' : '鸿蒙 App Server'))
-          .fontSize(12).fontColor($r('app.color.wb_secondary'));
+          .fontSize(14).fontColor($r('app.color.wb_secondary'));
         SettingsFieldRow({
           label: 'App Server 地址',
           hint: 'wss://your-codex-host/app-server',
@@ -947,40 +947,40 @@ export struct SettingsDialogView {
 
       Column({ space: 8 }) {
         Row() {
-          Text('全局默认模型').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
-          Text(this.currentModel || '未配置').fontSize(13).fontFamily('monospace').fontColor($r('app.color.wb_accent_text'));
+          Text('全局默认模型').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+          Text(this.currentModel || '未配置').fontSize(15).fontFamily('monospace').fontColor($r('app.color.wb_accent_text'));
         }.width('100%');
         Row() {
-          Text('默认视觉模型').fontSize(13).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+          Text('默认视觉模型').fontSize(15).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
           Text(this.currentVisionModel.trim().length > 0 ? this.currentVisionModel.trim() : '未单独配置（跟随主模型）')
-            .fontSize(12).fontFamily('monospace').fontColor($r('app.color.wb_text'));
+            .fontSize(14).fontFamily('monospace').fontColor($r('app.color.wb_text'));
         }.width('100%');
-        Text('在「模型配置」中修改；任务里另选的模型只属于该任务。').fontSize(11).fontColor($r('app.color.wb_muted'));
+        Text('在「模型配置」中修改；任务里另选的模型只属于该任务。').fontSize(13).fontColor($r('app.color.wb_muted'));
         Divider().color($r('app.color.wb_soft_border'));
         Row() {
-          Text('累计缓存命中率（全部任务）').fontSize(13).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
-          Text(this.totalCacheHitRate()).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Text('累计缓存命中率（全部任务）').fontSize(15).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+          Text(this.totalCacheHitRate()).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
         }.width('100%');
         Row() {
-          Text('累计用量（全部任务）').fontSize(13).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
-          Text(this.totalUsageSummary()).fontSize(12).fontColor($r('app.color.wb_text'));
+          Text('累计用量（全部任务）').fontSize(15).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+          Text(this.totalUsageSummary()).fontSize(14).fontColor($r('app.color.wb_text'));
         }.width('100%');
       }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
         .backgroundColor($r('app.color.wb_surface'))
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
 
       Column({ space: 8 }) {
-        Text('分阶段调用统计').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        Text('分阶段调用统计').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
         if (this.phaseStats.length === 0) {
-          Text('运行任务后将按规划、执行、验证等阶段记录调用与失败次数。').fontSize(12).fontColor($r('app.color.wb_muted'));
+          Text('运行任务后将按规划、执行、验证等阶段记录调用与失败次数。').fontSize(14).fontColor($r('app.color.wb_muted'));
         } else {
           ForEach(this.phaseStats, (stat: PhaseEgressStat) => {
             Row({ space: 8 }) {
-              Text(phaseDisplayName(stat.phase)).fontSize(13).fontWeight(FontWeight.Medium)
+              Text(phaseDisplayName(stat.phase)).fontSize(15).fontWeight(FontWeight.Medium)
                 .fontColor($r('app.color.wb_text')).layoutWeight(1);
               Text('调用 ' + stat.calls + ' 次 · 失败 ' + stat.failures + ' 次 · ' +
                 formatTokenCount(stat.inputTokens + stat.outputTokens) + ' tok')
-                .fontSize(12).fontColor($r('app.color.wb_secondary'));
+                .fontSize(14).fontColor($r('app.color.wb_secondary'));
             }.width('100%').padding({ top: 4, bottom: 4 });
           }, (stat: PhaseEgressStat) => stat.phase);
         }
@@ -989,15 +989,15 @@ export struct SettingsDialogView {
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
 
       Column({ space: 10 }) {
-        Text('最近路由决策轨迹').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        Text('最近路由决策轨迹').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
         if (this.routingDecisions.length === 0) {
           Text('暂无路由决策记录。启用 Jev 决策平面并运行任务后可在此回看每轮候选方案与采用理由。')
-            .fontSize(12).fontColor($r('app.color.wb_muted'));
+            .fontSize(14).fontColor($r('app.color.wb_muted'));
         } else {
           Flex({ wrap: FlexWrap.Wrap }) {
             ForEach(this.recentRunIds(), (runId: string) => {
               Button(runId.slice(-10), { type: ButtonType.Normal })
-                .height(28).fontSize(11).borderRadius(5).padding({ left: 8, right: 8 }).margin({ right: 6, bottom: 6 })
+                .height(32).fontSize(13).borderRadius(5).padding({ left: 8, right: 8 }).margin({ right: 6, bottom: 6 })
                 .fontColor(this.selectedRunId === runId ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'))
                 .backgroundColor(this.selectedRunId === runId ? $r('app.color.wb_selected') : $r('app.color.wb_canvas'))
                 .border({ width: 1, color: this.selectedRunId === runId ? $r('app.color.wb_blue') : $r('app.color.wb_border') })
@@ -1009,18 +1009,18 @@ export struct SettingsDialogView {
             (dec: RoutingDecisionRecord) => {
               Column({ space: 6 }) {
                 Row({ space: 6 }) {
-                  Text(dec.decisionType + ' · ' + dec.role).fontSize(13).fontWeight(FontWeight.Medium)
+                  Text(dec.decisionType + ' · ' + dec.role).fontSize(15).fontWeight(FontWeight.Medium)
                     .fontColor($r('app.color.wb_text')).layoutWeight(1);
-                  Text(dec.usedFallback ? '降级生效' : '已采用').fontSize(11)
+                  Text(dec.usedFallback ? '降级生效' : '已采用').fontSize(13)
                     .fontColor(dec.usedFallback ? $r('app.color.wb_amber') : $r('app.color.wb_green'));
                 }.width('100%');
                 Text('耗时 ' + dec.latencyMs + ' ms · ' + formatTimestamp(dec.createdAtMs) + ' · ' + dec.endpointLabel)
-                  .fontSize(11).fontColor($r('app.color.wb_muted'));
+                  .fontSize(13).fontColor($r('app.color.wb_muted'));
                 ForEach(dec.options, (opt: RoutingOptionRecord) => {
                   Row({ space: 6 }) {
-                    Text(opt.adopted ? '✓ 已采用' : '○ 未采用').fontSize(11)
+                    Text(opt.adopted ? '✓ 已采用' : '○ 未采用').fontSize(13)
                       .fontColor(opt.adopted ? $r('app.color.wb_green') : $r('app.color.wb_muted'));
-                    Text(opt.label + ' · ' + opt.reason).fontSize(12).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+                    Text(opt.label + ' · ' + opt.reason).fontSize(14).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
                   }.width('100%');
                 }, (opt: RoutingOptionRecord) => dec.id + '-' + opt.id);
               }.width('100%').alignItems(HorizontalAlign.Start).padding(10)
@@ -1044,9 +1044,9 @@ export struct SettingsDialogView {
       Column({ space: 12 }) {
         Row({ space: 8 }) {
           Column({ space: 2 }) {
-            Text('启用 Jev').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+            Text('启用 Jev').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
             Text('启用后由 Jev 决定直接执行或启用规划 → 执行 → 复核多角色流程。')
-              .fontSize(11).fontColor($r('app.color.wb_secondary'));
+              .fontSize(13).fontColor($r('app.color.wb_secondary'));
           }.alignItems(HorizontalAlign.Start).layoutWeight(1);
           Toggle({ type: ToggleType.Switch, isOn: this.editJevEnabled })
             .onChange((val: boolean) => { this.editJevEnabled = val; });
@@ -1091,10 +1091,10 @@ export struct SettingsDialogView {
 
         Divider().color($r('app.color.wb_border')).margin({ top: 4, bottom: 4 });
         Text('主模型不可用时降级到 Google（OpenCode Go）')
-          .fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
+          .fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
 
         Row({ space: 8 }) {
-          Text('启用不可用降级').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+          Text('启用不可用降级').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
           Toggle({ type: ToggleType.Switch, isOn: this.editJevFallbackEnabled })
             .onChange((val: boolean) => { this.editJevFallbackEnabled = val; });
         }.width('100%');
@@ -1142,16 +1142,16 @@ export struct SettingsDialogView {
       this.sectionCard('个性化', '配置系统级回复风格与行为约定，从下一次任务起自动生效；清空并保存即可停用。');
 
       Column({ space: 10 }) {
-        Text('自定义指令').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
-        Text('希望助手如何回复？').fontSize(13).fontColor($r('app.color.wb_text'));
-        Text('例如：每次回复都使用中文；先给结论，再解释原因。').fontSize(11).fontColor($r('app.color.wb_muted'));
+        Text('自定义指令').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        Text('希望助手如何回复？').fontSize(15).fontColor($r('app.color.wb_text'));
+        Text('例如：每次回复都使用中文；先给结论，再解释原因。').fontSize(13).fontColor($r('app.color.wb_muted'));
         TextArea({ text: this.editInstructions, placeholder: '每次回复都使用中文，保持简洁。' })
-          .width('100%').height(180).maxLength(8000).fontSize(13)
+          .width('100%').height(180).maxLength(8000).fontSize(15)
           .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
           .backgroundColor($r('app.color.wb_canvas'))
           .border({ width: 1, color: $r('app.color.wb_border'), radius: 7 })
           .onChange((val: string) => { this.editInstructions = val; });
-        Text(this.editInstructions.length + ' / 8000 字符').fontSize(11).fontColor($r('app.color.wb_muted'));
+        Text(this.editInstructions.length + ' / 8000 字符').fontSize(13).fontColor($r('app.color.wb_muted'));
       }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
         .backgroundColor($r('app.color.wb_surface'))
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
@@ -1165,21 +1165,21 @@ export struct SettingsDialogView {
 
       Column({ space: 10 }) {
         Row() {
-          Text('运行数据目录').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+          Text('运行数据目录').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
           Text(this.dataRootStatus?.isPublicActive ? '个人公共目录' :
             (this.dataRootStatus?.mode === 'public' ? '公共目录（待重新授权，已回退沙箱）' : '应用沙箱'))
-            .fontSize(12)
+            .fontSize(14)
             .fontColor(this.dataRootStatus?.isPublicActive ? $r('app.color.wb_blue') : $r('app.color.wb_secondary'));
         }.width('100%');
         Text(this.dataRootStatus?.activePath || this.configFilePath)
-          .fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_muted'))
+          .fontSize(13).fontFamily('monospace').fontColor($r('app.color.wb_muted'))
           .width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis });
         if (this.dataRootStatus?.fallbackReason) {
           Text(this.dataRootStatus.fallbackReason)
-            .fontSize(12).fontColor($r('app.color.wb_red')).lineHeight(18).width('100%');
+            .fontSize(14).fontColor($r('app.color.wb_red')).lineHeight(22).width('100%');
         }
         Text('会话记录、记忆、图片附件与断点数据存放在此目录；API 密钥与命令桥 Token 始终保留在系统加密凭据库（Asset Store），不会明文写入公共目录。')
-          .fontSize(11).fontColor($r('app.color.wb_muted')).lineHeight(17).width('100%');
+          .fontSize(13).fontColor($r('app.color.wb_muted')).lineHeight(21).width('100%');
         Flex({ wrap: FlexWrap.Wrap, space: { main: { value: 8, unit: 1 }, cross: { value: 8, unit: 1 } } }) {
           if (this.dataRootStatus?.mode === 'public' && !this.dataRootStatus?.isPublicActive) {
             SettingsSmallButton({
@@ -1238,12 +1238,12 @@ export struct SettingsDialogView {
 
       Column({ space: 10 }) {
         Row() {
-          Text('数据库 / 工作台占用').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+          Text('数据库 / 工作台占用').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
           Text(this.storageSummary ?
             formatBytes(this.storageSummary.usedBytes) + ' / ' + formatBytes(this.storageSummary.maxBytes) +
             '（' + this.storageSummary.percent + '%）· ' + this.storageSummary.statusLabel :
             '正在统计…')
-            .fontSize(12).fontColor($r('app.color.wb_secondary'));
+            .fontSize(14).fontColor($r('app.color.wb_secondary'));
         }.width('100%');
         if (this.storageSummary) {
           Progress({ value: this.storageSummary.percent, total: 100, type: ProgressType.Linear })
@@ -1251,18 +1251,18 @@ export struct SettingsDialogView {
         }
         Divider().color($r('app.color.wb_soft_border'));
         Row() {
-          Text('模型配置路径').fontSize(13).fontColor($r('app.color.wb_secondary'));
+          Text('模型配置路径').fontSize(15).fontColor($r('app.color.wb_secondary'));
           Blank();
-          Text(this.configFilePath).fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_muted'))
+          Text(this.configFilePath).fontSize(13).fontFamily('monospace').fontColor($r('app.color.wb_muted'))
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '65%' });
         }.width('100%');
         Row() {
-          Text('运行投影版本').fontSize(13).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
-          Text('v1.0').fontSize(12).fontFamily('monospace').fontColor($r('app.color.wb_text'));
+          Text('运行投影版本').fontSize(15).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+          Text('v1.0').fontSize(14).fontFamily('monospace').fontColor($r('app.color.wb_text'));
         }.width('100%');
         Row() {
-          Text('时间线').fontSize(13).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
-          Text(this.timelineCount + ' 条当前窗口记录').fontSize(12).fontColor($r('app.color.wb_text'));
+          Text('时间线').fontSize(15).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+          Text(this.timelineCount + ' 条当前窗口记录').fontSize(14).fontColor($r('app.color.wb_text'));
         }.width('100%');
         Row({ space: 8 }) {
           SettingsSmallButton({
@@ -1296,15 +1296,15 @@ export struct SettingsDialogView {
 
       Column({ space: 8 }) {
         Text('已归档项目（' + this.archivedProjects.length + '）')
-          .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          .fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
         if (this.archivedProjects.length === 0) {
-          Text('暂无已归档项目。').fontSize(12).fontColor($r('app.color.wb_muted'));
+          Text('暂无已归档项目。').fontSize(14).fontColor($r('app.color.wb_muted'));
         } else {
           ForEach(this.archivedProjects, (proj: ArchivedProject) => {
             Row({ space: 8 }) {
               Column({ space: 2 }) {
-                Text(proj.name).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
-                Text('归档于 ' + formatTimestamp(proj.archivedAtMs)).fontSize(11).fontColor($r('app.color.wb_muted'));
+                Text(proj.name).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+                Text('归档于 ' + formatTimestamp(proj.archivedAtMs)).fontSize(13).fontColor($r('app.color.wb_muted'));
               }.alignItems(HorizontalAlign.Start).layoutWeight(1);
               SettingsSmallButton({
                 label: '恢复项目',
@@ -1324,17 +1324,17 @@ export struct SettingsDialogView {
 
       Column({ space: 8 }) {
         Text('已归档会话（' + this.archivedTasks.length + ' / ' + this.archivedTasks.length + '）')
-          .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          .fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
         if (this.archivedTasks.length === 0) {
-          Text('暂无已归档会话。').fontSize(12).fontColor($r('app.color.wb_muted'));
+          Text('暂无已归档会话。').fontSize(14).fontColor($r('app.color.wb_muted'));
         } else {
           ForEach(this.archivedTasks, (entry: ArchivedTask) => {
             Row({ space: 8 }) {
               Column({ space: 2 }) {
-                Text(entry.task.title).fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'))
+                Text(entry.task.title).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'))
                   .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
                 Text(entry.task.messages.length + ' 条消息 · 归档于 ' + formatTimestamp(entry.archivedAtMs))
-                  .fontSize(11).fontColor($r('app.color.wb_muted'));
+                  .fontSize(13).fontColor($r('app.color.wb_muted'));
               }.alignItems(HorizontalAlign.Start).layoutWeight(1);
               SettingsSmallButton({
                 label: '查看会话',
@@ -1397,19 +1397,19 @@ export struct SettingsDialogView {
   private renderNavRail() {
     Column({ space: 8 }) {
       Button('← 返回应用', { type: ButtonType.Normal })
-        .width('100%').height(34).fontSize(13).fontWeight(FontWeight.Medium)
+        .width('100%').height(38).fontSize(15).fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_hover')).borderRadius(6)
         .onClick(() => this.onClose());
       TextInput({ text: this.searchQuery, placeholder: '搜索设置…' })
-        .height(34).width('100%').fontSize(12)
+        .height(38).width('100%').fontSize(14)
         .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
         .backgroundColor($r('app.color.wb_canvas')).border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
         .onChange((val: string) => { this.searchQuery = val; });
-      Text('个人').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted')).margin({ top: 4 });
+      Text('个人').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted')).margin({ top: 4 });
       Column({ space: 3 }) {
         ForEach(SETTINGS_SECTIONS, (sec: SettingsSectionMeta) => {
           Button(sec.label, { type: ButtonType.Normal })
-            .width('100%').height(36).fontSize(13)
+            .width('100%').height(40).fontSize(15)
             .fontWeight(this.activeSection === sec.id ? FontWeight.Medium : FontWeight.Normal)
             .fontColor(this.activeSection === sec.id ? $r('app.color.wb_accent_text') : $r('app.color.wb_text'))
             .backgroundColor(this.activeSection === sec.id ? $r('app.color.wb_selected') : Color.Transparent)
@@ -1423,8 +1423,8 @@ export struct SettingsDialogView {
         }, (sec: SettingsSectionMeta) => sec.id);
       }.width('100%');
       Blank();
-      Text('dda · 设置').fontSize(11).fontColor($r('app.color.wb_muted'));
-    }.width(204).height('100%').padding(14).alignItems(HorizontalAlign.Start)
+      Text('dda · 设置').fontSize(13).fontColor($r('app.color.wb_muted'));
+    }.width(220).height('100%').padding(14).alignItems(HorizontalAlign.Start)
       .backgroundColor($r('app.color.wb_surface'))
       .border({ width: { right: 1 }, color: $r('app.color.wb_border') });
   }
@@ -1434,12 +1434,12 @@ export struct SettingsDialogView {
     Column({ space: 6 }) {
       if (this.localNotice || this.notice) {
         Text(this.localNotice || this.notice)
-          .fontSize(12)
+          .fontSize(14)
           .fontColor(this.localError || this.noticeIsError ? $r('app.color.wb_red') : $r('app.color.wb_green'))
           .width('100%');
       }
       Row({ space: 8 }) {
-        Text(this.configFilePath).fontSize(11).fontFamily('monospace').fontColor($r('app.color.wb_muted'))
+        Text(this.configFilePath).fontSize(13).fontFamily('monospace').fontColor($r('app.color.wb_muted'))
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1);
         SettingsSmallButton({
           label: '取消',
@@ -1468,7 +1468,7 @@ export struct SettingsDialogView {
               if (this.searchQuery.trim().length > 0) {
                 if (this.visibleSections().length === 0) {
                   Text('没有找到匹配的设置，请尝试“模型”“Jev”“个性化”或“已归档”。')
-                    .fontSize(13).fontColor($r('app.color.wb_secondary')).padding(20);
+                    .fontSize(15).fontColor($r('app.color.wb_secondary')).padding(20);
                 } else {
                   ForEach(this.visibleSections(), (sec: SettingsSectionMeta) => {
                     this.renderSectionById(sec.id);
@@ -1483,7 +1483,7 @@ export struct SettingsDialogView {
             this.renderSaveFooter();
           } else if (this.localNotice || this.notice) {
             Text(this.localNotice || this.notice)
-              .fontSize(12).width('100%').padding({ left: 18, right: 18, top: 8, bottom: 10 })
+              .fontSize(14).width('100%').padding({ left: 18, right: 18, top: 8, bottom: 10 })
               .fontColor(this.localError || this.noticeIsError ? $r('app.color.wb_red') : $r('app.color.wb_green'));
           }
         }.layoutWeight(1).height('100%').backgroundColor($r('app.color.wb_canvas'));
@@ -1491,11 +1491,11 @@ export struct SettingsDialogView {
     } else {
       Column() {
         Row({ space: 8 }) {
-          Button('← 返回', { type: ButtonType.Normal }).height(32).fontSize(12).borderRadius(6)
+          Button('← 返回', { type: ButtonType.Normal }).height(36).fontSize(14).borderRadius(6)
             .padding({ left: 10, right: 10 }).fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_hover'))
             .onClick(() => this.onClose());
           TextInput({ text: this.searchQuery, placeholder: '搜索设置…' })
-            .height(32).layoutWeight(1).fontSize(12).backgroundColor($r('app.color.wb_canvas'))
+            .height(36).layoutWeight(1).fontSize(14).backgroundColor($r('app.color.wb_canvas'))
             .border({ width: 1, color: $r('app.color.wb_border'), radius: 6 })
             .onChange((val: string) => { this.searchQuery = val; });
         }.width('100%').padding({ left: 12, right: 12, top: 10, bottom: 6 })
@@ -1503,7 +1503,7 @@ export struct SettingsDialogView {
         Scroll() {
           Row({ space: 6 }) {
             ForEach(SETTINGS_SECTIONS, (sec: SettingsSectionMeta) => {
-              Button(sec.label, { type: ButtonType.Normal }).height(30).fontSize(12).borderRadius(6)
+              Button(sec.label, { type: ButtonType.Normal }).height(34).fontSize(14).borderRadius(6)
                 .padding({ left: 10, right: 10 })
                 .fontColor(this.activeSection === sec.id ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'))
                 .backgroundColor(this.activeSection === sec.id ? $r('app.color.wb_selected') : $r('app.color.wb_canvas'))
@@ -1521,7 +1521,7 @@ export struct SettingsDialogView {
           Column({ space: 14 }) {
             if (this.searchQuery.trim().length > 0 && this.visibleSections().length === 0) {
               Text('没有找到匹配的设置，请尝试“模型”“Jev”“个性化”或“已归档”。')
-                .fontSize(13).fontColor($r('app.color.wb_secondary')).padding(16);
+                .fontSize(15).fontColor($r('app.color.wb_secondary')).padding(16);
             } else if (this.searchQuery.trim().length > 0) {
               ForEach(this.visibleSections(), (sec: SettingsSectionMeta) => {
                 this.renderSectionById(sec.id);

@@ -3275,7 +3275,7 @@ const compactError = (error: unknown): string => {
   if (firstLine.startsWith('RECOVERY_WORKSPACE_CHANGED')) {
     return '恢复前检测到工作区文件已变化，旧任务不能直接续跑；请从当前文件重新规划（RECOVERY_WORKSPACE_CHANGED）。';
   }
-  const recoveryCode = firstLine.match(/\b(?:THREAD_RESUME_GOAL_REQUIRED|THREAD_RESUME_PLAN_INVALID|THREAD_RESUME_CHECKPOINT_UNAVAILABLE|PERSISTENCE_LOCK_TIMEOUT|RECOVERY_LINEAGE_INVALID|RECOVERY_FILE_EVIDENCE_INVALID|RECOVERY_FILE_LIMIT|STORAGE_CAPACITY_HARD_LIMIT)\b/u)?.[0];
+  const recoveryCode = firstLine.match(/\b(?:PROJECT_BINDING_REQUIRED|THREAD_RESUME_GOAL_REQUIRED|THREAD_RESUME_PLAN_INVALID|THREAD_RESUME_CHECKPOINT_UNAVAILABLE|PERSISTENCE_LOCK_TIMEOUT|RECOVERY_LINEAGE_INVALID|RECOVERY_FILE_EVIDENCE_INVALID|RECOVERY_FILE_LIMIT|STORAGE_CAPACITY_HARD_LIMIT)\b/u)?.[0];
   if (recoveryCode) return `${reasonDisplayLabel(recoveryCode)}（${recoveryCode}）`;
   return firstLine.length > 800 ? `${firstLine.slice(0, 797)}...` : firstLine;
 };
@@ -8613,7 +8613,7 @@ const runtimeFailureText = (event: RuntimeEvent, diagnostic = false): string => 
   if (recoveryCode.startsWith('RECOVERY_WORKSPACE_CHANGED')) {
     return '恢复前检测到工作区文件已变化，旧任务不能直接续跑；请从当前文件重新规划（RECOVERY_WORKSPACE_CHANGED）。';
   }
-  if (['THREAD_RESUME_GOAL_REQUIRED', 'THREAD_RESUME_PLAN_INVALID', 'THREAD_RESUME_CHECKPOINT_UNAVAILABLE', 'PERSISTENCE_LOCK_TIMEOUT', 'RECOVERY_LINEAGE_INVALID', 'RECOVERY_FILE_EVIDENCE_INVALID', 'RECOVERY_FILE_LIMIT', 'STORAGE_CAPACITY_HARD_LIMIT'].includes(recoveryCode)) {
+  if (['PROJECT_BINDING_REQUIRED', 'THREAD_RESUME_GOAL_REQUIRED', 'THREAD_RESUME_PLAN_INVALID', 'THREAD_RESUME_CHECKPOINT_UNAVAILABLE', 'PERSISTENCE_LOCK_TIMEOUT', 'RECOVERY_LINEAGE_INVALID', 'RECOVERY_FILE_EVIDENCE_INVALID', 'RECOVERY_FILE_LIMIT', 'STORAGE_CAPACITY_HARD_LIMIT'].includes(recoveryCode)) {
     return `${reasonDisplayLabel(recoveryCode)}（${recoveryCode}）`;
   }
   const uncertainStep = (Array.isArray(payload.failureCodes) && payload.failureCodes.includes('SIDE_EFFECT_OUTCOME_UNCERTAIN'))
@@ -10577,7 +10577,7 @@ const continueProjectPickerAction = async (
 const ensureThreadWorkspace = async (thread: HarnessReadModel['threads'][number]): Promise<boolean> => {
   const threadPath = thread.cwd?.trim();
   const currentRoot = model.workspace.rootPath?.trim();
-  if (!threadPath) {
+  if (!threadPath || projectlessThreadIds.has(thread.id) || sidebarProjectId(thread) === PROJECTLESS_ID) {
     if (!currentRoot) return true;
     projectPickerMode = 'select-thread';
     projectPickerThreadId = thread.id;
@@ -10641,7 +10641,7 @@ const openWorkspace = async (): Promise<boolean> => {
     const entries = await desktopBridge.listWorkspace('');
     update(setWorkspace(model, grant.rootLabel, '', entries, grant.rootPath));
     const selectedNow = sessionController.selected();
-    if (selectedNow && sessionIsUnlaunchedDraft(selectedNow) && grant.rootPath) {
+    if (selectedNow && (reset || sessionIsUnlaunchedDraft(selectedNow)) && grant.rootPath) {
       selectedNow.unboundProject = false;
       selectedNow.workspacePath = grant.rootPath;
     }
@@ -11505,7 +11505,15 @@ const runCordisTask = async (
     ? launchedReasoningEffort
     : undefined;
   const launchedSessionId = sessionController.selectedId;
-  const launchedWorkspacePath = model.workspace.rootPath ?? '';
+  const targetIsUnbound = Boolean(
+    resolvedTargetThreadId
+    && (projectlessThreadIds.has(resolvedTargetThreadId)
+      || (targetThread ? sidebarProjectId(targetThread) === PROJECTLESS_ID : false))
+  );
+  const explicitlyUnboundLaunch = extraOptions.unboundProject !== undefined
+    ? extraOptions.unboundProject
+    : Boolean(selectedSession?.unboundProject || targetIsUnbound);
+  const launchedWorkspacePath = explicitlyUnboundLaunch ? '' : (model.workspace.rootPath ?? '');
   const launchedResumeThreadId = model.resumeThreadId;
   let ownerSessionId = launchedSessionId;
   let taskOptions!: RuntimeTaskOptions;
@@ -11584,7 +11592,8 @@ const runCordisTask = async (
         }))
       } : {}),
       clientSessionId: ownerSessionId,
-      workspacePath: launchedWorkspacePath
+      workspacePath: launchedWorkspacePath,
+      ...(explicitlyUnboundLaunch ? { unboundProject: true } : {})
     };
     // Sync with the OS wall clock before stamping the user message, session
     // creation time, and runtime event floor — WebView2 Date.now() can lag
@@ -11597,7 +11606,7 @@ const runCordisTask = async (
         ownerSession.createdAtMs = launchNowMs;
       }
       ownerSession.workspacePath = taskOptions.workspacePath ?? '';
-      if (!ownerSession.workspacePath.trim()) ownerSession.unboundProject = true;
+      if (explicitlyUnboundLaunch) ownerSession.unboundProject = true;
       ownerSession.threadId = taskOptions.threadId;
       rememberUnboundSessionThread(ownerSession, taskOptions.threadId);
       currentRunThreadId = taskOptions.threadId;
@@ -11662,6 +11671,25 @@ const runCordisTask = async (
     }
     const canLaunch = withSession(ownerSessionId, () => {
       if (!isCurrentRunActive()) return false;
+      if (!explicitlyUnboundLaunch && !taskOptions.workspacePath?.trim()) {
+        const hydratedRoot = (model.workspace.rootPath ?? '').trim();
+        const owner = sessionController.forClientSessionId(ownerSessionId);
+        if (hydratedRoot) {
+          taskOptions.workspacePath = hydratedRoot;
+          if (owner) {
+            owner.workspacePath = hydratedRoot;
+            owner.unboundProject = false;
+          }
+        } else {
+          taskOptions.workspacePath = '';
+          taskOptions.unboundProject = true;
+          if (owner) {
+            owner.workspacePath = '';
+            owner.unboundProject = true;
+            rememberUnboundSessionThread(owner, taskOptions.threadId);
+          }
+        }
+      }
       next = setRunState(model, 'EXECUTING_READ');
       update(next);
       return true;

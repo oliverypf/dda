@@ -1790,6 +1790,11 @@ const DEFERRED_HEAVY_TOOL_GROUPS = Object.freeze({
     tools: Object.freeze(['diagnostics.list_tasks', 'diagnostics.inspect_task', 'diagnostics.get_event_detail', 'diagnostics.read_process_log', 'diagnostics.read_host_logs', 'diagnostics.diagnose_task']),
     intent: /(?:问题定位|定位.{0,8}(?:问题|错误|报错|失败|根因|任务|bug)|排查.{0,8}(?:任务|错误|报错|失败|根因|日志)|根因定位|诊断.{0,8}(?:任务|失败|错误|日志)|任务.{0,8}(?:报错|失败|异常|崩溃|卡住)|diagnostics\.(?:list_tasks|inspect_task|get_event_detail|read_process_log|read_host_logs|diagnose_task)|\bdiagnose_task\b|\bthread-[a-z0-9-]{4,}\b|\brun-[a-z0-9-]{4,}\b)/iu,
     summary: 'diagnostics (governed read-only DDA task issue-diagnosis subagent & redacted logs/trajectory forensics)'
+  }),
+  schedule: Object.freeze({
+    tools: Object.freeze(['schedule.list', 'schedule.get', 'schedule.create', 'schedule.update', 'schedule.delete']),
+    intent: /(?:定时任务|周期任务|计划任务|定期核查|定时巡检|每天|每日|每周|每月|每隔\s*\d+|cron|schedule\.(?:list|get|create|update|delete)|scheduled?\s+task|recurring\s+task|盯(?:着|住)?|持续跟进)/iu,
+    summary: 'schedule (create/list/update/delete persistent scheduled tasks)'
   })
 });
 
@@ -2189,7 +2194,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
       const toolDefinitions = new Map(activeToolRegistry.list().map((tool) => [tool.name, tool]));
       const allowedTool = (name) => (!executorTools || executorTools.includes(name)) && executionToolAllowed(executionProfileId, name, toolDefinitions.get(name)) && (!readOnlyStep
         || isNetworkUrlReviewTool(name) || name === 'shell.execute'
-        || ['subagent.run_parallel', 'subagent.wait', 'subagent.followup', 'subagent.interrupt', 'subagent.integrate', 'council.convene', 'council.read_transcript', 'council.list', 'council.get', 'diagnostics.list_tasks', 'diagnostics.inspect_task', 'diagnostics.get_event_detail', 'diagnostics.read_process_log', 'diagnostics.read_host_logs', 'diagnostics.diagnose_task'].includes(name)
+        || ['subagent.run_parallel', 'subagent.wait', 'subagent.followup', 'subagent.interrupt', 'subagent.integrate', 'council.convene', 'council.read_transcript', 'council.list', 'council.get', 'diagnostics.list_tasks', 'diagnostics.inspect_task', 'diagnostics.get_event_detail', 'diagnostics.read_process_log', 'diagnostics.read_host_logs', 'diagnostics.diagnose_task', 'schedule.list', 'schedule.get'].includes(name)
         || (toolDefinitions.get(name)?.readOnly === true
           && !['kernel.session_set', 'kernel.session_delete', 'kernel.host_request'].includes(name)));
       const allAllowedTools = toolSchemas(activeToolRegistry).filter((tool) => allowedTool(tool.name));

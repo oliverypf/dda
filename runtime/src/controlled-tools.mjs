@@ -464,34 +464,12 @@ const hasRecursiveForceRemove = (line) => /\brm\b/.test(line)
     || (/--recursive/i.test(line) && /--force/i.test(line))
     || (/(^|\s)-[a-z]*r/i.test(line) && /(^|\s)-[a-z]*f/i.test(line)));
 
-// A `.git` directory or worktree file at the workspace root. Parent repositories
-// do not count: the grant is the working tree the user opened, not an ancestor.
-const workspaceOwnsGit = (workspaceRoot) => {
-  const root = normalizeRiskPath(workspaceRoot);
-  if (!root) return false;
-  try {
-    const git = statSync(resolvePath(root, '.git'));
-    return git.isDirectory() || git.isFile();
-  } catch {
-    return false;
-  }
-};
-
 const pathInsideWorkspace = (target, workspaceRoot) => {
   const root = normalizeRiskPath(workspaceRoot);
   const resolvedTarget = normalizeRiskPath(target);
   if (!root || !resolvedTarget) return false;
   const rel = relativePath(comparableRiskPath(root), comparableRiskPath(resolvedTarget));
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${pathSep}`) && !rel.startsWith('../') && !isAbsolute(rel));
-};
-
-// Omitted cwd is the workspace root. An absolute or `..` cwd that leaves the
-// workspace does not inherit the git-workspace inline exemption.
-const cwdInsideWorkspace = (cwd, workspaceRoot) => {
-  const root = normalizeRiskPath(workspaceRoot);
-  if (!root) return false;
-  const base = resolveAgainstRoot(root, cwd);
-  return pathInsideWorkspace(base, root);
 };
 
 const PROTECTED_GIT_PUSH_BRANCHES = new Set(['main', 'master']);
@@ -741,8 +719,11 @@ const isDangerousGitPush = ({ base, args, lower, cwd, workspaceRoot, fullAccess 
  * workspace or target secret material.
  *
  * Narrow FULL_ACCESS exceptions:
- * - An inline or encoded interpreter whose cwd stays inside a workspace that
- *   itself has `.git` is not sent to a human.
+ * - Ordinary inline or encoded interpreter invocations (including `node -e/-p`,
+ *   `python -c`, `powershell -Command/-File`, `cmd /c`, `bash -c`, and stdin
+ *   scripts) are not sent to a human regardless of `.git` presence or `cwd`,
+ *   while concrete destructive payloads still match their own `DANGEROUS_*` /
+ *   `EXTREME_*` rules.
  * - An ordinary non-force, non-destructive `git push` targeting a non-protected
  *   branch (not main/master) inside the workspace is not sent to a human; force
  *   pushes, remote deletes, mirror/all/tags, protected branches, and any
@@ -782,8 +763,29 @@ export const assessRequestRisk = ({ capability, request = {}, workspaceRoot, acc
         || base === 'bash' || base === 'sh' || base === 'zsh' || base === 'dash'
         || base === 'cmd' || isPowerShell;
       const stdinText = typeof request.input === 'string' && request.input.trim().length > 0 ? request.input : '';
+      const scanWindowsShellDestructive = (text) => {
+        if (/\bremove-item\b[\s\S]*\s-recurse\b/iu.test(text)
+          || /\b(?:rd|rmdir|del|erase)\b[\s\S]*(?:^|\s)\/s(?:\s|$)/iu.test(text)) {
+          if (!reasons.includes('DANGEROUS_RECURSIVE_DELETE')) reasons.push('DANGEROUS_RECURSIVE_DELETE');
+        }
+        if (/\b(?:format-volume|clear-disk|diskpart)\b/iu.test(text)
+          && !reasons.includes('EXTREME_DISK_OPERATION')) {
+          reasons.push('EXTREME_DISK_OPERATION');
+        }
+        if ((/\bstart-process\b[\s\S]*-verb\s+['"]?runas\b/iu.test(text)
+          || /(?:^|\s)runas\s+\/user:/iu.test(text))
+          && !reasons.includes('DANGEROUS_PRIVILEGE_ESCALATION')) {
+          reasons.push('DANGEROUS_PRIVILEGE_ESCALATION');
+        }
+      };
+      if (isPowerShell || base === 'cmd') {
+        scanWindowsShellDestructive(lower);
+      }
       if (stdinText && isInterpreterOrShell) {
         const stdinLower = stdinText.toLowerCase();
+        if (isPowerShell || base === 'cmd') {
+          scanWindowsShellDestructive(stdinLower);
+        }
         if (hasRecursiveForceRemove(stdinLower) && !reasons.includes('DANGEROUS_RECURSIVE_REMOVE')) {
           reasons.push('DANGEROUS_RECURSIVE_REMOVE');
         }
@@ -840,14 +842,14 @@ export const assessRequestRisk = ({ capability, request = {}, workspaceRoot, acc
         || denoInlineDangerous
         || ((INLINE_INTERPRETERS.has(base) || isPython || base === 'py' || base === 'dash')
           && argLowers.some((a) => inlineFlags.includes(a) || a.startsWith('--eval=')));
-      // FULL_ACCESS plus a git work tree replaces the human review for opaque
-      // inline scripts. The card cannot establish scope either, and the opened
-      // directory is versioned. Cwd outside that tree, no `.git` at the root,
-      // or any other danger reason still requires a person.
-      const gitWorkspaceCoversInline = fullAccess
-        && workspaceOwnsGit(workspaceRoot)
-        && cwdInsideWorkspace(request.cwd, workspaceRoot);
-      if (inlineInterpreter && !gitWorkspaceCoversInline) {
+      // Under FULL_ACCESS (USER_FILESYSTEM scope), ordinary inline/script
+      // interpreter calls (including node -e/-p, python -c, powershell -Command/-File,
+      // cmd /c, bash -c, and interpreter stdin) do not require a separate human
+      // prompt regardless of whether workspaceRoot has .git or cwd is outside
+      // workspaceRoot. Concrete destructive payloads still match their own
+      // DANGEROUS_* / EXTREME_* rules above. Under REQUIRE_APPROVAL, every
+      // inline/opaque interpreter invocation remains human-reviewed.
+      if (inlineInterpreter && !fullAccess) {
         reasons.push('DANGEROUS_INLINE_INTERPRETER');
       }
       if (EXTREME_DISK_COMMANDS.has(base)) reasons.push('EXTREME_DISK_OPERATION');
@@ -1344,7 +1346,11 @@ export const registerExecutorTools = (registry, executor, {
               outcome = await executeWithLease(CAPABILITIES.NETWORK, attemptRequest, async (lease) => {
                 const cached = cachedLookupResult(attemptCacheKey);
                 if (cached) return cached;
-                const fresh = webLookupResult(tool.name, attemptInput, await networkAdapter.request(attemptRequest, { lease, signal: context?.signal }));
+                const rawResponse = await networkAdapter.request(attemptRequest, { lease, signal: context?.signal });
+                const fresh = webLookupResult(tool.name, attemptInput, rawResponse);
+                if (Number.isInteger(rawResponse?.durationMs) && rawResponse.durationMs >= 0) {
+                  fresh.httpDurationMs = rawResponse.durationMs;
+                }
                 cacheSet(attemptCacheKey, fresh);
                 return fresh;
               }, { ...context, toolName: tool.name, searchQuery: input.query, searchEngine: engine });
@@ -1416,8 +1422,14 @@ export const registerExecutorTools = (registry, executor, {
                 }
                 return cached;
               }
-              let fresh = webLookupResult(WEB_FETCH, { ...input, url: currentUrl },
-                await networkAdapter.request(currentRequest, { lease, signal: context?.signal }));
+              const rawResponse = await networkAdapter.request(currentRequest, { lease, signal: context?.signal });
+              let fresh = webLookupResult(WEB_FETCH, { ...input, url: currentUrl }, rawResponse);
+              if (Number.isInteger(rawResponse?.durationMs) && rawResponse.durationMs >= 0) {
+                fresh.httpDurationMs = rawResponse.durationMs;
+              }
+              if (hops > 0) {
+                fresh.redirectHops = hops;
+              }
               if (fresh?.ok === false && fresh.errorCode === 'WEB_PAGE_EMPTY' && typeof browserFallback === 'function') {
                 try {
                   const rendered = await browserFallback({ url: currentUrl, timeoutMs: 20_000, maxChars: 16_000 });
@@ -1452,7 +1464,7 @@ export const registerExecutorTools = (registry, executor, {
               cacheSet(hopCacheKey, fresh);
               if (hops === 0 && cacheKey && cacheKey !== hopCacheKey) cacheSet(cacheKey, fresh);
               return fresh;
-            }, { ...context, toolName: WEB_FETCH });
+            }, { ...context, toolName: WEB_FETCH, ...(hops > 0 ? { redirectHops: hops } : {}) });
             return outcome;
           } catch (error) {
             if (error instanceof SafetyError && error.code === SAFETY_ERROR_CODES.NETWORK_REDIRECT_FORBIDDEN

@@ -23,6 +23,7 @@ import type {
   RuntimeConnectorRecord,
   RuntimeConnectorTemplate,
   RuntimeConnectorTestResult,
+  RuntimeScheduleRecord,
   RuntimeDreamRun,
   RuntimeDreamMaintenanceStatus,
   RuntimePluginGovernanceRecord,
@@ -62,6 +63,107 @@ const mockEntries: WorkspaceEntry[] = [
   { name: 'docs', relativePath: 'docs', kind: 'DIRECTORY', sizeBytes: 0 },
   { name: 'README.md', relativePath: 'README.md', kind: 'FILE', sizeBytes: 1810 }
 ];
+
+const mockSchedulesStore: RuntimeScheduleRecord[] = [];
+const mockScheduleSummary = (spec: Record<string, unknown>): string => {
+  const kind = String(spec.kind ?? 'daily');
+  if (kind === 'interval') return `每 ${Number(spec.intervalMinutes ?? 60)} 分钟`;
+  if (kind === 'cron') return `Cron (${String(spec.cron ?? '0 9 * * *')})`;
+  if (kind === 'once') return '单次定时';
+  if (kind === 'weekly') return `每周 ${String(spec.timeOfDay ?? '09:00')}`;
+  return `每天 ${String(spec.timeOfDay ?? '09:00')}`;
+};
+const handleMockScheduleAction = (
+  operation: string,
+  options: { scheduleId?: string; config?: Record<string, unknown>; status?: string; runId?: string; threadId?: string; error?: string; claimId?: string }
+) => {
+  const now = Date.now();
+  if (operation === 'create') {
+    const cfg = options.config ?? {};
+    const spec = (cfg.schedule && typeof cfg.schedule === 'object' ? cfg.schedule : { kind: 'daily', timeOfDay: '09:00', timezone: 'UTC' }) as RuntimeScheduleRecord['schedule'];
+    const id = String(cfg.id ?? `sched-mock-${now.toString(36)}`);
+    const record: RuntimeScheduleRecord = {
+      id,
+      name: String(cfg.name ?? '未命名定时任务'),
+      description: String(cfg.description ?? ''),
+      prompt: String(cfg.prompt ?? ''),
+      schedule: spec,
+      scheduleSummary: mockScheduleSummary(spec as unknown as Record<string, unknown>),
+      workspacePath: String(cfg.workspacePath ?? ''),
+      unboundProject: cfg.unboundProject !== false && !cfg.workspacePath,
+      threadMode: cfg.threadMode === 'reuse_thread' ? 'reuse_thread' : 'new_thread',
+      catchUpPolicy: cfg.catchUpPolicy === 'skip_missed' ? 'skip_missed' : 'run_once',
+      model: typeof cfg.model === 'string' && cfg.model ? cfg.model : undefined,
+      reasoningEffort: typeof cfg.reasoningEffort === 'string' && cfg.reasoningEffort ? cfg.reasoningEffort as RuntimeScheduleRecord['reasoningEffort'] : undefined,
+      enabled: cfg.enabled !== false,
+      createdAtMs: now,
+      updatedAtMs: now,
+      nextRunAtMs: cfg.enabled === false ? null : now + 3600_000,
+      running: false,
+      activeClaim: null,
+      runCount: 0,
+      recentRuns: []
+    };
+    mockSchedulesStore.push(record);
+    return { ok: true, schedule: record };
+  }
+  const index = mockSchedulesStore.findIndex((item) => item.id === options.scheduleId);
+  if (operation === 'claim-due') return { ok: true, claimed: [], skipped: [] };
+  if (index < 0) return { ok: false };
+  const current = mockSchedulesStore[index];
+  if (operation === 'get') return { ok: true, schedule: current };
+  if (operation === 'delete') {
+    mockSchedulesStore.splice(index, 1);
+    return { ok: true, deleted: true, schedule: current };
+  }
+  if (operation === 'enable' || operation === 'disable') {
+    current.enabled = operation === 'enable';
+    current.nextRunAtMs = current.enabled ? now + 3600_000 : null;
+    current.updatedAtMs = now;
+    return { ok: true, schedule: { ...current } };
+  }
+  if (operation === 'update') {
+    const cfg = options.config ?? {};
+    if (typeof cfg.name === 'string') current.name = cfg.name;
+    if (typeof cfg.description === 'string') current.description = cfg.description;
+    if (typeof cfg.prompt === 'string') current.prompt = cfg.prompt;
+    if (typeof cfg.enabled === 'boolean') current.enabled = cfg.enabled;
+    if (cfg.schedule && typeof cfg.schedule === 'object') {
+      current.schedule = cfg.schedule as RuntimeScheduleRecord['schedule'];
+      current.scheduleSummary = mockScheduleSummary(cfg.schedule as Record<string, unknown>);
+    }
+    current.nextRunAtMs = current.enabled ? now + 3600_000 : null;
+    current.updatedAtMs = now;
+    return { ok: true, schedule: { ...current } };
+  }
+  if (operation === 'claim-manual') {
+    const claimId = `claim-mock-${now.toString(36)}`;
+    current.running = true;
+    current.lastRunStatus = 'RUNNING';
+    current.lastRunAtMs = now;
+    return { ok: true, claimId, schedule: { ...current } };
+  }
+  if (operation === 'complete-run') {
+    current.running = false;
+    current.runCount += 1;
+    current.lastFinishedAtMs = now;
+    current.lastRunStatus = (options.status ?? 'SUCCEEDED') as RuntimeScheduleRecord['lastRunStatus'];
+    if (options.runId) current.lastRunId = options.runId;
+    if (options.threadId) current.lastThreadId = options.threadId;
+    current.recentRuns = [{
+      claimId: options.claimId ?? '',
+      trigger: 'manual' as const,
+      startedAtMs: current.lastRunAtMs ?? now,
+      finishedAtMs: now,
+      status: current.lastRunStatus ?? 'SUCCEEDED',
+      runId: options.runId,
+      threadId: options.threadId,
+      error: options.error
+    }, ...(current.recentRuns ?? [])].slice(0, 20);
+    return { ok: true, schedule: { ...current } };
+  }
+  return { ok: true, schedule: current };
+};
 
 const normalizeThread = (thread: ThreadReadModel & { turns?: unknown[] }): ThreadReadModel => ({
   ...thread,
@@ -541,6 +643,54 @@ export const desktopBridge = {
         secretValue: options.secretValue,
         clearSecret: options.clearSecret,
         overwrite: options.overwrite
+      }
+    });
+  },
+
+  async listSchedules(includeDisabled = true): Promise<RuntimeScheduleRecord[]> {
+    if (!isTauriRuntime()) {
+      return mockSchedulesStore.filter((item) => includeDisabled || item.enabled);
+    }
+    const response = await invoke<{ schedules?: RuntimeScheduleRecord[] }>('list_schedules', { includeDisabled });
+    return Array.isArray(response.schedules) ? response.schedules : [];
+  },
+
+  async scheduleAction(
+    operation: 'get' | 'create' | 'update' | 'delete' | 'enable' | 'disable' | 'claim-due' | 'claim-manual' | 'complete-run',
+    options: {
+      scheduleId?: string;
+      config?: Record<string, unknown>;
+      overwrite?: boolean;
+      maxClaims?: number;
+      claimId?: string;
+      status?: string;
+      runId?: string;
+      threadId?: string;
+      error?: string;
+    } = {}
+  ): Promise<{
+    ok?: boolean;
+    schedule?: RuntimeScheduleRecord;
+    deleted?: boolean;
+    claimId?: string;
+    claimed?: Array<{ claimId: string; schedule: RuntimeScheduleRecord }>;
+    skipped?: Array<{ id: string; name: string; overdueMs: number }>;
+  }> {
+    if (!isTauriRuntime()) {
+      return handleMockScheduleAction(operation, options);
+    }
+    return invoke('schedule_action', {
+      payload: {
+        operation,
+        scheduleId: options.scheduleId,
+        configJson: options.config ? JSON.stringify(options.config) : undefined,
+        overwrite: options.overwrite,
+        maxClaims: options.maxClaims,
+        claimId: options.claimId,
+        status: options.status,
+        runId: options.runId,
+        threadId: options.threadId,
+        error: options.error
       }
     });
   },

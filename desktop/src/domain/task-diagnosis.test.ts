@@ -525,4 +525,76 @@ describe('task-diagnosis domain helpers', () => {
     });
     expect(displayPrompt).toBe('问题定位（深度定位 · deepseek-v4.1-flash）：「问题定位：编译exe」\n补充现象：第一行报错');
   });
+
+  it('distinguishes self-healed transient web interceptions from unrecovered errors in badges, priority, and preview headlines', () => {
+    const threads: ThreadReadModel[] = [
+      makeThread({ id: 't-self-healed', title: 'JEPA调研', state: 'COMPLETED', updatedAtMs: 9000 }),
+      makeThread({ id: 't-unrecovered', title: '编译失败', state: 'COMPLETED', updatedAtMs: 8000 }),
+      makeThread({ id: 't-paused', title: '暂停等待', state: 'PAUSED', updatedAtMs: 10000 })
+    ];
+    const errorSummaries: Record<string, ThreadDiagnosticErrorSummary> = {
+      't-self-healed': {
+        hasErrors: true,
+        errorCount: 2,
+        hardFailureCount: 2,
+        failedRunCount: 0,
+        leaseFailureCount: 0,
+        subagentFailureCount: 0,
+        verificationFailureCount: 0,
+        selfHealedTransientOnly: true,
+        latestErrorCode: 'WEB_SOURCE_CHALLENGE',
+        errorCodes: ['WEB_SOURCE_CHALLENGE']
+      },
+      't-unrecovered': {
+        hasErrors: true,
+        errorCount: 1,
+        hardFailureCount: 1,
+        failedRunCount: 0,
+        leaseFailureCount: 0,
+        subagentFailureCount: 0,
+        verificationFailureCount: 0,
+        latestErrorCode: 'EXECUTOR_RESULT_FAILED',
+        errorCodes: ['EXECUTOR_RESULT_FAILED']
+      }
+    };
+
+    const selfHealedBadge = diagnosisThreadErrorBadge(errorSummaries['t-self-healed']);
+    expect(selfHealedBadge).toMatchObject({
+      label: '已自愈 (2次拦截)',
+      tone: 'self_healed'
+    });
+    expect(selfHealedBadge?.title).toContain('任务已换源/降级自愈完成');
+
+    const unrecoveredBadge = diagnosisThreadErrorBadge(errorSummaries['t-unrecovered']);
+    expect(unrecoveredBadge?.label).toBe('含 1 处错误');
+    expect(unrecoveredBadge?.tone).toBe('failed');
+
+    const attention = filterDiagnosableThreads(threads, { filter: 'attention', errorSummaries });
+    expect(attention.map((t) => t.id)).toEqual(['t-unrecovered', 't-self-healed', 't-paused']);
+
+    const selfHealedPreviewSummary = summarizeDiagnosticPreview({
+      ok: true,
+      threadId: 't-self-healed',
+      runCount: 1,
+      totalActionFailed: 3,
+      totalHardFailures: 2,
+      warnings: [],
+      preliminarySignals: [{ code: 'WEB_NETWORK_FAILURE', severity: 'HIGH', summary: '联网失败' }],
+      runs: [
+        {
+          runId: 'run-jepa-1',
+          state: 'SUCCEEDED',
+          isLive: false,
+          eventCount: 100,
+          latestSequence: 100,
+          firstEventAtMs: 1000,
+          lastEventAtMs: 5000,
+          durationMs: 4000,
+          actionFailedCount: 3,
+          hardFailureCount: 2
+        }
+      ]
+    });
+    expect(selfHealedPreviewSummary.headline).toBe('检测到 2 次外部联网拦截/失败（任务已自愈完成）');
+  });
 });

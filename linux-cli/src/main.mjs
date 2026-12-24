@@ -26,7 +26,7 @@ const CLI_VERSION = '0.1.0';
 const PROTOCOL_VERSION = '1.0';
 const COMMANDS = new Set([
   'health', 'task', 'thread', 'thread-events', 'recovery', 'tools',
-  'cancel', 'memory', 'skill', 'council', 'connector', 'git-audit', 'diagnose', 'execution-state',
+  'cancel', 'memory', 'skill', 'council', 'connector', 'schedule', 'git-audit', 'diagnose', 'execution-state',
   'harness-events', 'model-profile', 'plugin',
   'support-info', 'support-bundle', 'dashboard', 'metrics', 'capacity', 'migrate-data'
 ]);
@@ -37,6 +37,7 @@ const SUBCOMMANDS = Object.freeze({
   skill: new Set(['list', 'get', 'create', 'update', 'delete', 'import']),
   council: new Set(['list', 'get', 'create', 'update', 'delete']),
   connector: new Set(['list', 'get', 'templates', 'create', 'add', 'update', 'delete', 'enable', 'disable', 'test', 'set-secret', 'clear-secret']),
+  schedule: new Set(['list', 'get', 'create', 'add', 'update', 'delete', 'enable', 'disable', 'run-due', 'daemon']),
   'git-audit': new Set(['list', 'snapshot', 'export', 'verify']),
   'execution-state': new Set(['list', 'get', 'cancel-approval']),
   'harness-events': new Set(['summary', 'list', 'verify']),
@@ -63,6 +64,7 @@ const HELP = `dda <command> [subcommand] [options]
   skill list|get|create|update|delete|import [--skill-id ID] [--name NAME] [--description TEXT]
   council list|get|create|update|delete [--council-id ID] [--name NAME] [--experts JSON|--experts-file PATH]
   connector list|get|templates|add|update|delete|enable|disable|test|set-secret|clear-secret [--connector-id ID]
+  schedule list|get|create|update|delete|enable|disable|run-due|daemon [--schedule-id ID] [--schedule-kind daily|weekly|interval|once|cron]
   git-audit list|snapshot|export|verify [--run-id ID] [--workspace PATH]
   diagnose --thread-id ID | --run-id ID | --title TEXT
   execution-state list|get|cancel-approval [--record-type TYPE] [--record-id ID]
@@ -470,6 +472,19 @@ export async function main(argv, io = {}) {
   if (parsed.options.allowedTools) runtimeArgs.push('--allowed-tools', parsed.options.allowedTools);
   if (parsed.options.connectorsConfig) runtimeArgs.push('--connectors-config', parsed.options.connectorsConfig);
   if (parsed.options.configJson) runtimeArgs.push('--config-json', parsed.options.configJson);
+  if (parsed.options.scheduleId) runtimeArgs.push('--schedule-id', parsed.options.scheduleId);
+  if (parsed.options.scheduleKind) runtimeArgs.push('--schedule-kind', parsed.options.scheduleKind);
+  if (parsed.options.cron) runtimeArgs.push('--cron', parsed.options.cron);
+  if (parsed.options.timeOfDay) runtimeArgs.push('--time-of-day', parsed.options.timeOfDay);
+  if (parsed.options.daysOfWeek) runtimeArgs.push('--days-of-week', parsed.options.daysOfWeek);
+  if (parsed.options.intervalMinutes) runtimeArgs.push('--interval-minutes', parsed.options.intervalMinutes);
+  if (parsed.options.runAt) runtimeArgs.push('--run-at', parsed.options.runAt);
+  if (parsed.options.timezone) runtimeArgs.push('--timezone', parsed.options.timezone);
+  if (parsed.options.threadMode) runtimeArgs.push('--thread-mode', parsed.options.threadMode);
+  if (parsed.options.catchUpPolicy) runtimeArgs.push('--catch-up-policy', parsed.options.catchUpPolicy);
+  if (parsed.options.schedulesPath) runtimeArgs.push('--schedules-path', parsed.options.schedulesPath);
+  if (parsed.options.intervalMs) runtimeArgs.push('--interval-ms', parsed.options.intervalMs);
+  if (parsed.options.unboundProject) runtimeArgs.push('--unbound-project');
   if (parsed.options.clearSecret) runtimeArgs.push('--clear-secret');
   if (configPath) runtimeArgs.push('--config', configPath);
 

@@ -1,4 +1,5 @@
-import type { RuntimeEvent } from './models';
+import type { RuntimeEvent, TimelineItem } from './models';
+import { isConversationTimelineItem } from './timeline-visibility';
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -119,4 +120,33 @@ export const verificationEventDedupKey = (
   const stepId = typeof payload.stepId === 'string' ? payload.stepId : '';
   if (!stepId) return undefined;
   return `${event.runId}:${stepId}:${payload.attempt ?? ''}`;
+};
+
+/**
+ * Merge persisted history replay with in-memory live timeline items while
+ * dropping live duplicates for runs that are already present in the replay.
+ */
+export const mergeHydratedThreadTimeline = (
+  replayedTimeline: readonly TimelineItem[],
+  currentTimeline: readonly TimelineItem[]
+): TimelineItem[] => {
+  const persistedIds = new Set(replayedTimeline.map((item) => item.itemId));
+  const persistedRunIds = new Set(
+    replayedTimeline.map((item) => item.runId).filter((id): id is string => Boolean(id))
+  );
+  const persistedUserBodies = new Set(
+    replayedTimeline
+      .filter((item) => item.kind === 'USER')
+      .map((item) => item.body.trim())
+      .filter(Boolean)
+  );
+  const localOnly = currentTimeline.filter((item) => {
+    if (item.itemId === 'welcome') return false;
+    if (persistedIds.has(item.itemId) || item.itemId.startsWith('replay-')) return false;
+    if (item.runId && persistedRunIds.has(item.runId)) return false;
+    if (!item.runId && item.kind === 'USER' && persistedUserBodies.has(item.body.trim())) return false;
+    if (!item.runId && replayedTimeline.length > 0 && !isConversationTimelineItem(item)) return false;
+    return true;
+  });
+  return [...replayedTimeline, ...localOnly];
 };

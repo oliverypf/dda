@@ -3224,6 +3224,100 @@ async fn connector_action(app: AppHandle, payload: ConnectorActionPayload) -> Re
     .map_err(|error| error.to_string())?
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleActionPayload {
+    operation: String,
+    schedule_id: Option<String>,
+    config_json: Option<String>,
+    overwrite: Option<bool>,
+    max_claims: Option<u32>,
+    claim_id: Option<String>,
+    status: Option<String>,
+    run_id: Option<String>,
+    thread_id: Option<String>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+async fn list_schedules(app: AppHandle, include_disabled: Option<bool>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut args = vec![
+            "schedule".to_string(),
+            "--operation".to_string(),
+            "list".to_string(),
+        ];
+        if include_disabled == Some(false) {
+            args.extend(["--enabled".to_string(), "true".to_string()]);
+        }
+        run_runtime_json_owned(&app, &args)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn schedule_action(app: AppHandle, payload: ScheduleActionPayload) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let operation = required_runtime_argument(Some(payload.operation), "operation")?.to_ascii_lowercase();
+        if ![
+            "get",
+            "create",
+            "update",
+            "delete",
+            "enable",
+            "disable",
+            "claim-due",
+            "claim-manual",
+            "complete-run",
+        ]
+        .contains(&operation.as_str())
+        {
+            return Err("不支持的定时任务操作".to_string());
+        }
+        let mut args = vec![
+            "schedule".to_string(),
+            "--operation".to_string(),
+            operation.clone(),
+        ];
+        if matches!(
+            operation.as_str(),
+            "get" | "update" | "delete" | "enable" | "disable" | "claim-manual" | "complete-run"
+        ) {
+            args.extend([
+                "--schedule-id".to_string(),
+                required_runtime_argument(payload.schedule_id, "scheduleId")?,
+            ]);
+        } else {
+            optional_runtime_argument(&mut args, "--schedule-id", payload.schedule_id, "scheduleId")?;
+        }
+        if let Some(config_json) = payload.config_json.filter(|value| !value.trim().is_empty()) {
+            args.extend([
+                "--config-json".to_string(),
+                required_multiline_runtime_argument(Some(config_json), "configJson")?,
+            ]);
+        }
+        if payload.overwrite == Some(true) {
+            args.push("--overwrite".to_string());
+        }
+        if let Some(max_claims) = payload.max_claims {
+            let clamped = max_claims.clamp(1, 16);
+            args.extend(["--max-claims".to_string(), clamped.to_string()]);
+        }
+        optional_runtime_argument(&mut args, "--claim-id", payload.claim_id, "claimId")?;
+        optional_runtime_argument(&mut args, "--status", payload.status, "status")?;
+        optional_runtime_argument(&mut args, "--run-id", payload.run_id, "runId")?;
+        optional_runtime_argument(&mut args, "--thread-id", payload.thread_id, "threadId")?;
+        if let Some(error_text) = payload.error.filter(|value| !value.trim().is_empty()) {
+            let bounded: String = error_text.chars().take(400).collect();
+            args.extend(["--error".to_string(), bounded.replace(['\r', '\n'], " ")]);
+        }
+        run_runtime_json_owned(&app, &args)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn optional_runtime_argument(
     args: &mut Vec<String>,
     flag: &str,
@@ -3639,6 +3733,7 @@ async fn run_model_task(
     lease_network_targets: Option<serde_json::Value>,
     client_session_id: Option<String>,
     workspace_path: Option<String>,
+    unbound_project: Option<bool>,
     images: Option<Vec<RuntimeImageInput>>,
 ) -> Result<RuntimeTaskResponse, String> {
     let image_list = images.unwrap_or_default();
@@ -3667,6 +3762,7 @@ async fn run_model_task(
             state,
             session_id,
             workspace_path,
+            unbound_project,
             effective_prompt,
             image_list,
             model,
@@ -3805,6 +3901,7 @@ fn run_model_task_blocking(
     state: AppState,
     session_id: String,
     workspace_path: Option<String>,
+    unbound_project: Option<bool>,
     prompt: String,
     images: Vec<RuntimeImageInput>,
     model: Option<String>,
@@ -3829,20 +3926,24 @@ fn run_model_task_blocking(
     validate_release_mode(&channel, execution_mode.as_deref())?;
     // Capture the selected directory as an identity only. A chat can start
     // without a project, including when the last checkout has disappeared.
-    let root = workspace_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            state
-                .workspace_root
-                .lock()
-                .ok()?
-                .clone()
-                .filter(|dir| dir.is_dir())
-        })
-        .unwrap_or_default();
+    let root = if unbound_project == Some(true) {
+        PathBuf::new()
+    } else {
+        workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                state
+                    .workspace_root
+                    .lock()
+                    .ok()?
+                    .clone()
+                    .filter(|dir| dir.is_dir())
+            })
+            .unwrap_or_default()
+    };
     record_slot_launch_context(&state, &session_id, thread_id.as_deref(), &prompt);
     let mut preflight_occupancy_notified = false;
     if !root.as_os_str().is_empty() && root.is_dir() {
@@ -7218,6 +7319,8 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             list_connectors,
             list_connector_templates,
             connector_action,
+            list_schedules,
+            schedule_action,
             list_memories,
             memory_action,
             list_dream_runs,

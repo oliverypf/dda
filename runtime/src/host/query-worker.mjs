@@ -50,6 +50,12 @@ export async function handleQueryWorkerRequest(request) {
     if (cmd === 'task' || cmd === 'supervise') {
       throw new Error('TASK_ISOLATED_PROCESS_REQUIRED');
     }
+    if (cmd === 'schedule' || cmd === 'schedules') {
+      const op = String(flagValue(rest, '--operation') ?? rest.find((token) => !token.startsWith('-')) ?? '').trim().toLowerCase();
+      if (op === 'run-due' || op === 'daemon') {
+        throw new Error('SCHEDULE_RUNNER_ISOLATED_PROCESS_REQUIRED');
+      }
+    }
 
     let result;
     if (isHistoryReadArgs(argv)) {

@@ -484,6 +484,33 @@ const isCompatibleNetworkHost = (afHost, tp) => {
 };
 
 const DEGRADABLE_NETWORK_TOOLS = new Set(['web.search', 'web.fetch']);
+const TRANSIENT_SELF_HEALABLE_WEB_CODES = new Set([
+  'WEB_SOURCE_CHALLENGE',
+  'WEB_SOURCE_UNAVAILABLE',
+  'WEB_REQUEST_TIMEOUT',
+  'WEB_PAGE_EMPTY',
+  'WEB_SEARCH_EMPTY',
+  'WEB_SEARCH_UNAVAILABLE',
+  'WEB_URL_CIRCUIT_OPEN',
+  'WEB_LOOKUP_FAILURE_BUDGET_EXCEEDED'
+]);
+const inferSearchEngineFromHost = (host) => {
+  const normalized = typeof host === 'string' ? host.trim().toLowerCase() : '';
+  if (normalized === 'mcp.exa.ai') return 'exa';
+  if (normalized === 'www.bing.com') return 'bing';
+  if (normalized === 'html.duckduckgo.com') return 'duckduckgo';
+  return undefined;
+};
+const findNextSameToolCallIdSeq = (actionFailedEvents, idx, callId) => {
+  if (!callId) return Infinity;
+  for (let j = idx + 1; j < actionFailedEvents.length; j += 1) {
+    const candidate = actionFailedEvents[j]?.payload?.toolCallId;
+    if (typeof candidate === 'string' && candidate.trim() === callId) {
+      return actionFailedEvents[j].sequence ?? Infinity;
+    }
+  }
+  return Infinity;
+};
 const SHA256_FULL_DIGEST_RE = /^sha256:[0-9a-f]{64}$/u;
 const LEGACY_WEB_HTTP_STATUSES = Object.freeze([
   null, 200, 202, 400, 401, 403, 404, 405, 408, 410, 429, 451,
@@ -613,7 +640,25 @@ const recoverLegacyWebLookupFailure = ({ toolName, tp = {}, afPayload = {} } = {
   return undefined;
 };
 
-const findPairedToolCompleted = (af, toolCompletedBySeq, matchedToolSeqs, modelUsageSeqs = [], nextActionFailedSeq = Infinity) => {
+const findPairedToolCompleted = (af, toolCompletedBySeq, matchedToolSeqs, modelUsageSeqs = [], nextActionFailedSeq = Infinity, nextSameCallIdSeq = Infinity) => {
+  const afCallId = typeof af?.payload?.toolCallId === 'string' && af.payload.toolCallId.trim()
+    ? af.payload.toolCallId.trim()
+    : undefined;
+  if (afCallId) {
+    const byCallId = toolCompletedBySeq.find((tc) =>
+      tc.sequence > af.sequence
+      && ((tc.payload?.toolCallId ?? tc.payload?.id) === afCallId)
+    );
+    if (byCallId) {
+      if (isToolEventFailed(byCallId) && !matchedToolSeqs.has(byCallId.sequence) && byCallId.sequence < nextSameCallIdSeq) {
+        return byCallId;
+      }
+      if (DEGRADABLE_NETWORK_TOOLS.has(byCallId.payload?.name)
+        && (!isToolEventFailed(byCallId) || nextSameCallIdSeq < byCallId.sequence)) {
+        return { ...byCallId, degradedFallback: true };
+      }
+    }
+  }
   const cap = af?.payload?.capability;
   const explicitTool = typeof af?.payload?.toolName === 'string' && af.payload.toolName.trim()
     ? af.payload.toolName.trim()
@@ -787,9 +832,26 @@ const summarizeRunForDiagnosis = async (runId, events, contentStoragePath) => {
       : Number.isInteger(afPayload?.consecutiveFailures) && afPayload.consecutiveFailures >= 1
         ? afPayload.consecutiveFailures
         : undefined;
+    const toolCallId = typeof tp.toolCallId === 'string' && tp.toolCallId.trim()
+      ? tp.toolCallId.trim()
+      : typeof tp.id === 'string' && tp.id.trim()
+        ? tp.id.trim()
+        : typeof afPayload?.toolCallId === 'string' && afPayload.toolCallId.trim()
+          ? afPayload.toolCallId.trim()
+          : undefined;
+    const httpDurationMs = Number.isInteger(tp.httpDurationMs) && tp.httpDurationMs >= 0
+      ? tp.httpDurationMs
+      : Number.isInteger(afPayload?.httpDurationMs) && afPayload.httpDurationMs >= 0
+        ? afPayload.httpDurationMs
+        : undefined;
+    const redirectHops = Number.isInteger(tp.redirectHops) && tp.redirectHops >= 1
+      ? tp.redirectHops
+      : Number.isInteger(afPayload?.redirectHops) && afPayload.redirectHops >= 1
+        ? afPayload.redirectHops
+        : undefined;
     return {
       ...(Number.isInteger(tp.round) ? { round: tp.round } : {}),
-      ...(typeof tp.id === 'string' && tp.id ? { toolCallId: tp.id } : {}),
+      ...(toolCallId ? { toolCallId } : {}),
       ...(url ? { url } : {}),
       ...(host ? { host } : {}),
       ...(typeof tp.method === 'string' && tp.method ? { method: tp.method } : {}),
@@ -798,6 +860,8 @@ const summarizeRunForDiagnosis = async (runId, events, contentStoragePath) => {
       ...(typeof tp.engine === 'string' && tp.engine ? { engine: tp.engine } : {}),
       ...(typeof tp.browserAction === 'string' && tp.browserAction ? { browserAction: tp.browserAction } : {}),
       ...(httpStatus !== undefined ? { httpStatus } : {}),
+      ...(httpDurationMs !== undefined ? { httpDurationMs } : {}),
+      ...(redirectHops !== undefined ? { redirectHops } : {}),
       ...(causeCode ? { causeCode } : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       ...(circuitBroken ? { circuitBroken: true } : {}),
@@ -811,7 +875,11 @@ const summarizeRunForDiagnosis = async (runId, events, contentStoragePath) => {
   const actionFailures = actionFailedEvents.map((af, idx) => {
     const cap = af.payload.capability;
     const nextActionFailedSeq = actionFailedEvents[idx + 1]?.sequence ?? Infinity;
-    const paired = findPairedToolCompleted(af, toolCompletedBySeq, matchedToolSeqs, modelUsageSeqs, nextActionFailedSeq);
+    const afCallId = typeof af.payload?.toolCallId === 'string' && af.payload.toolCallId.trim()
+      ? af.payload.toolCallId.trim()
+      : undefined;
+    const nextSameCallIdSeq = findNextSameToolCallIdSeq(actionFailedEvents, idx, afCallId);
+    const paired = findPairedToolCompleted(af, toolCompletedBySeq, matchedToolSeqs, modelUsageSeqs, nextActionFailedSeq, nextSameCallIdSeq);
     if (paired && !paired.degradedFallback) matchedToolSeqs.add(paired.sequence);
     const rawTp = paired?.payload ?? {};
     const degradedFallback = paired?.degradedFallback === true;
@@ -827,6 +895,20 @@ const summarizeRunForDiagnosis = async (runId, events, contentStoragePath) => {
     const errorCode = classified.errorCode;
     const outcomeClass = degradedFallback ? 'DEGRADED_FALLBACK' : classified.outcomeClass;
     const expectedMiss = degradedFallback ? true : classified.expectedMiss;
+    const failedEngine = degradedFallback
+      ? (typeof af.payload?.searchEngine === 'string' && af.payload.searchEngine.trim()
+          ? af.payload.searchEngine.trim()
+          : inferSearchEngineFromHost(af.payload?.host))
+      : undefined;
+    const recoveredEngine = degradedFallback && typeof tp.engine === 'string' && tp.engine.trim()
+      ? tp.engine.trim()
+      : undefined;
+    const failedHost = degradedFallback && typeof af.payload?.host === 'string' && af.payload.host.trim()
+      ? af.payload.host.trim()
+      : undefined;
+    const fallbackErrorCode = degradedFallback && typeof af.payload?.errorCode === 'string' && af.payload.errorCode.trim()
+      ? af.payload.errorCode.trim()
+      : undefined;
     const outDigest = typeof tp.outputDigest === 'string' ? tp.outputDigest : undefined;
     const savedLog = outDigest ? savedProcessLogs[outDigest] : undefined;
     const eventId = paired?.eventId ?? af.eventId;
@@ -846,6 +928,10 @@ const summarizeRunForDiagnosis = async (runId, events, contentStoragePath) => {
       outcomeClass,
       expectedMiss,
       ...(degradedFallback ? { degradedFallback: true } : {}),
+      ...(failedEngine ? { failedEngine } : {}),
+      ...(recoveredEngine ? { recoveredEngine } : {}),
+      ...(failedHost ? { failedHost } : {}),
+      ...(fallbackErrorCode ? { fallbackErrorCode } : {}),
       ...(errorCode ? { errorCode } : {}),
       ...extractFailureExtraFields(tp, af.payload),
       ...(typeof tp.failureSummary === 'string' && tp.failureSummary ? { failureSummary: tp.failureSummary } : savedLog?.failureSummary ? { failureSummary: savedLog.failureSummary } : {}),
@@ -1041,6 +1127,7 @@ const FAILURE_SCAN_SQL = `
   FROM trajectory_events
   WHERE json_extract(envelope, '$.kind') IN (
     'TaskRunFailed',
+    'TaskRunCompleted',
     'ActionFailed',
     'ToolInvocationCompleted',
     'ToolActionNotExecuted',
@@ -1054,7 +1141,7 @@ const FAILURE_SCAN_SQL = `
     AND run_id NOT LIKE 'thread:%'
     AND run_id NOT LIKE 'dream:%'
     AND (
-      json_extract(envelope, '$.kind') IN ('TaskRunFailed', 'ActionFailed', 'ToolActionNotExecuted', 'LeaseFailed', 'LeaseExecutionFailed', 'ModelUsageRecorded')
+      json_extract(envelope, '$.kind') IN ('TaskRunFailed', 'TaskRunCompleted', 'ActionFailed', 'ToolActionNotExecuted', 'LeaseFailed', 'LeaseExecutionFailed', 'ModelUsageRecorded')
       OR (
         json_extract(envelope, '$.kind') = 'ToolInvocationCompleted'
         AND (
@@ -1121,6 +1208,7 @@ const summarizeRunFailureEvents = (events) => {
   let leaseFailureCount = 0;
   let subagentFailureCount = 0;
   let verificationFailureCount = 0;
+  let runSucceeded = false;
   let latestErrorCode;
   let latestErrorAtMs = -Infinity;
   const errorCodes = new Set();
@@ -1141,7 +1229,11 @@ const summarizeRunFailureEvents = (events) => {
     const p = unwrapCoordinatorPayload(event) ?? {};
     if (event.kind === 'TaskRunFailed') {
       failedRunCount += 1;
+      runSucceeded = false;
       rememberErrorCode(p.code ?? p.stepErrorCode ?? 'TASK_RUN_FAILED', event.emittedAtMs);
+    } else if (event.kind === 'TaskRunCompleted') {
+      const status = String(p.outcomeStatus ?? 'SUCCEEDED').toUpperCase();
+      if (status === 'SUCCEEDED' || status === 'COMPLETED') runSucceeded = true;
     } else if (event.kind === 'ActionFailed') {
       actionFailedEvents.push({ sequence: event.sequence, emittedAtMs: event.emittedAtMs, payload: p });
     } else if (event.kind === 'ModelUsageRecorded') {
@@ -1182,21 +1274,29 @@ const summarizeRunFailureEvents = (events) => {
 
   const matchedToolSeqs = new Set();
   let hardFailureCount = 0;
+  let transientWebHardFailureCount = 0;
 
   for (let idx = 0; idx < actionFailedEvents.length; idx += 1) {
     const af = actionFailedEvents[idx];
     const cap = af.payload.capability;
     const nextActionFailedSeq = actionFailedEvents[idx + 1]?.sequence ?? Infinity;
-    const paired = findPairedToolCompleted(af, toolCompletedBySeq, matchedToolSeqs, modelUsageSeqs, nextActionFailedSeq);
+    const afCallId = typeof af.payload?.toolCallId === 'string' && af.payload.toolCallId.trim()
+      ? af.payload.toolCallId.trim()
+      : undefined;
+    const nextSameCallIdSeq = findNextSameToolCallIdSeq(actionFailedEvents, idx, afCallId);
+    const paired = findPairedToolCompleted(af, toolCompletedBySeq, matchedToolSeqs, modelUsageSeqs, nextActionFailedSeq, nextSameCallIdSeq);
     if (paired && !paired.degradedFallback) matchedToolSeqs.add(paired.sequence);
     if (paired?.degradedFallback === true) continue;
     const rawTp = paired?.payload ?? {};
     const prelimToolName = typeof rawTp.name === 'string' ? rawTp.name : (af.payload.toolName || cap);
     const recoveredLegacy = recoverLegacyWebLookupFailure({ toolName: prelimToolName, tp: rawTp, afPayload: af.payload });
     const tp = recoveredLegacy ? { ...rawTp, ...recoveredLegacy } : rawTp;
-    const { errorCode, outcomeClass, expectedMiss } = classifyFailedPayload(tp, af.payload.toolName || cap, af.payload.errorCode);
+    const { toolName, errorCode, outcomeClass, expectedMiss } = classifyFailedPayload(tp, af.payload.toolName || cap, af.payload.errorCode);
     if (!expectedMiss) {
       hardFailureCount += 1;
+      if ((toolName === 'web.fetch' || toolName === 'web.search') && typeof errorCode === 'string' && TRANSIENT_SELF_HEALABLE_WEB_CODES.has(errorCode)) {
+        transientWebHardFailureCount += 1;
+      }
       rememberErrorCode(errorCode ?? outcomeClass ?? 'TOOL_FAILURE', af.emittedAtMs);
     }
   }
@@ -1205,14 +1305,24 @@ const summarizeRunFailureEvents = (events) => {
     if (matchedToolSeqs.has(item.sequence)) continue;
     const recoveredLegacy = recoverLegacyWebLookupFailure({ toolName: item.payload?.name, tp: item.payload });
     const tp = recoveredLegacy ? { ...item.payload, ...recoveredLegacy } : item.payload;
-    const { errorCode, outcomeClass, expectedMiss } = classifyFailedPayload(tp, tp.name);
+    const { toolName, errorCode, outcomeClass, expectedMiss } = classifyFailedPayload(tp, tp.name);
     if (!expectedMiss) {
       hardFailureCount += 1;
+      if ((toolName === 'web.fetch' || toolName === 'web.search') && typeof errorCode === 'string' && TRANSIENT_SELF_HEALABLE_WEB_CODES.has(errorCode)) {
+        transientWebHardFailureCount += 1;
+      }
       rememberErrorCode(errorCode ?? outcomeClass ?? 'TOOL_FAILURE', item.emittedAtMs);
     }
   }
 
   const errorCount = hardFailureCount + failedRunCount + leaseFailureCount + subagentFailureCount + verificationFailureCount;
+  const selfHealedTransientOnly = runSucceeded
+    && failedRunCount === 0
+    && leaseFailureCount === 0
+    && subagentFailureCount === 0
+    && verificationFailureCount === 0
+    && hardFailureCount > 0
+    && transientWebHardFailureCount === hardFailureCount;
   return {
     errorCount,
     hardFailureCount,
@@ -1220,6 +1330,7 @@ const summarizeRunFailureEvents = (events) => {
     leaseFailureCount,
     subagentFailureCount,
     verificationFailureCount,
+    selfHealedTransientOnly,
     latestErrorCode,
     latestErrorAtMs,
     errorCodes: [...errorCodes]
@@ -1270,6 +1381,16 @@ export async function scanThreadDiagnosticErrors({
           for (const runId of record.runIds) linkRun(runId, threadId);
           linkRun(record.thread?.activeRunId, threadId);
           linkRun(record.checkpointRunId, threadId);
+        }
+      } else if (threadPath && existsSync(threadPath)) {
+        const { createThreadStore } = await import('./thread-store.mjs');
+        const threads = createThreadStore({ storagePath: threadPath });
+        for (const fullThread of await threads.list()) {
+          threadMeta.set(fullThread.id, summary(fullThread));
+          for (const id of fullThread.runIds ?? []) linkRun(id, fullThread.id);
+          for (const turn of fullThread.turns ?? []) linkRun(turn?.runId, fullThread.id);
+          linkRun(fullThread.activeRunId, fullThread.id);
+          linkRun(fullThread.checkpoint?.runId, fullThread.id);
         }
       }
 
@@ -1392,6 +1513,7 @@ export async function scanThreadDiagnosticErrors({
           leaseFailureCount: 0,
           subagentFailureCount: 0,
           verificationFailureCount: 0,
+          allErrorRunsSelfHealed: true,
           latestErrorCode: undefined,
           latestErrorAtMs: -Infinity,
           errorCodes: new Set()
@@ -1414,6 +1536,7 @@ export async function scanThreadDiagnosticErrors({
       entry.leaseFailureCount += runSummary.leaseFailureCount;
       entry.subagentFailureCount += runSummary.subagentFailureCount;
       entry.verificationFailureCount += runSummary.verificationFailureCount;
+      entry.allErrorRunsSelfHealed = entry.allErrorRunsSelfHealed && runSummary.selfHealedTransientOnly === true;
       if (runSummary.latestErrorCode && runSummary.latestErrorAtMs >= entry.latestErrorAtMs) {
         entry.latestErrorAtMs = runSummary.latestErrorAtMs;
         entry.latestErrorCode = runSummary.latestErrorCode;
@@ -1428,6 +1551,7 @@ export async function scanThreadDiagnosticErrors({
       if (state === 'FAILED' || Boolean(thread?.recoveryBlock)) {
         const entry = ensureThread(threadId);
         entry.hasErrors = true;
+        entry.allErrorRunsSelfHealed = false;
         if (typeof thread.stateReason === 'string' && thread.stateReason.trim()) {
           const reason = thread.stateReason.trim();
           entry.errorCodes.add(reason);
@@ -1438,6 +1562,9 @@ export async function scanThreadDiagnosticErrors({
           entry.errorCodes.add(reason);
           if (!entry.latestErrorCode) entry.latestErrorCode = reason;
         }
+      } else if (state === 'PAUSED' || state === 'RUNNING') {
+        const entry = aggregated.get(threadId);
+        if (entry) entry.allErrorRunsSelfHealed = false;
       }
     }
 
@@ -1453,6 +1580,7 @@ export async function scanThreadDiagnosticErrors({
         leaseFailureCount: entry.leaseFailureCount,
         subagentFailureCount: entry.subagentFailureCount,
         verificationFailureCount: entry.verificationFailureCount,
+        ...(entry.allErrorRunsSelfHealed && entry.errorCount > 0 ? { selfHealedTransientOnly: true } : {}),
         ...(entry.latestErrorCode ? { latestErrorCode: entry.latestErrorCode } : {}),
         ...(codes.length > 0 ? { errorCodes: codes } : {})
       };

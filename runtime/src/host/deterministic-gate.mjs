@@ -14,36 +14,95 @@ export const ACTION_GATE_REASON_TEXT = Object.freeze({
 });
 
 const SECRET_PATH_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/\s]+)?|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|\.npmrc|\.netrc|\.pypirc|credentials\.json|secrets?\.(?:json|ya?ml|toml|env|txt)|[^\\/\s]+\.(?:pem|key|p12|pfx|jks))$/iu;
-const EXFIL_COMMANDS = new Set([
+const BENIGN_SECRET_TEMPLATE_RE = /(?:^|[\\/])(?:\.env\.(?:example|sample|template|dist|defaults|schema)|(?:credentials|secrets?)\.(?:example|sample|template|dist|schema)(?:\.[a-z0-9]+)?)$/iu;
+const DEDICATED_EXFIL_COMMANDS = new Set([
   'curl', 'curl.exe', 'wget', 'wget.exe', 'invoke-webrequest', 'iwr', 'irm',
-  'invoke-restmethod', 'nc', 'ncat', 'scp', 'sftp', 'rsync', 'ftp', 'ssh',
-  'node', 'python', 'py', 'pwsh', 'powershell', 'bash', 'sh', 'gh'
+  'invoke-restmethod', 'nc', 'ncat', 'netcat', 'telnet', 'scp', 'sftp', 'rsync', 'ftp', 'ssh', 'gh'
 ]);
+const SCRIPT_INTERPRETER_STEMS = new Set([
+  'node', 'python', 'py', 'bun', 'deno', 'pwsh', 'powershell', 'bash', 'sh', 'zsh', 'dash', 'cmd'
+]);
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1']);
+const OUTBOUND_URL_RE = /\b(?:https?|wss?|ftp|ssh|scp|sftp):\/\/(\[[^\]]+\]|[^\s/'"`:]+)/giu;
+const OUTBOUND_PAYLOAD_PATTERNS = [
+  /\b(?:curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|scp|sftp|rsync|ftp|ssh|nc|ncat|netcat|nslookup|resolve-dnsname)\b/iu,
+  /\b(?:undici|XMLHttpRequest)\s*\(/u,
+  /\b(?:require|import)\s*\(\s*['"](?:node:)?(?:https?|net|dgram|tls|dns|undici|axios|got|node-fetch)['"]\s*\)/u,
+  /\bfrom\s+['"](?:node:)?(?:https?|net|dgram|tls|dns|undici|axios|got|node-fetch)['"]/u,
+  /\b(?:import|from)\s+(?:urllib(?:\.\w+)?|requests|httpx|aiohttp|socket|ftplib|smtplib|paramiko)\b/u,
+  /\b(?:net\.webclient|system\.net\.http|httpclient|tcpclient|udpclient)\b/iu
+];
+const DIRECT_URL_CALL_RE = /\b(?:fetch|axios|WebSocket)\s*\(/gu;
+const DIRECT_LOOPBACK_LITERAL_CALL_RE = /\b(?:fetch|axios|WebSocket)\s*\(\s*(['"`])((?:https?|wss?):\/\/(\[[^\]]+\]|[^\s/'"`:]+)[^'"`]*)\1/giu;
 const CONSECUTIVE_DENIAL_THRESHOLD = 3;
+
+const isLoopbackHost = (rawHost) => {
+  const host = String(rawHost ?? '').trim().toLowerCase().replace(/^\[|\]$/gu, '');
+  return LOOPBACK_HOSTS.has(host);
+};
+
+const hasOutboundExfilPayload = (request) => {
+  const text = typeof request === 'string'
+    ? request
+    : [
+      request?.command,
+      ...(Array.isArray(request?.args) ? request.args : []),
+      request?.input
+    ].filter((v) => typeof v === 'string').join(' ');
+  if (!text) return false;
+  OUTBOUND_URL_RE.lastIndex = 0;
+  let urlMatch;
+  while ((urlMatch = OUTBOUND_URL_RE.exec(text)) !== null) {
+    if (!isLoopbackHost(urlMatch[1])) return true;
+  }
+  if (OUTBOUND_PAYLOAD_PATTERNS.some((pattern) => pattern.test(text))) return true;
+  DIRECT_URL_CALL_RE.lastIndex = 0;
+  const totalCalls = (text.match(DIRECT_URL_CALL_RE) ?? []).length;
+  if (totalCalls > 0) {
+    DIRECT_LOOPBACK_LITERAL_CALL_RE.lastIndex = 0;
+    let loopbackLiteralCalls = 0;
+    let callMatch;
+    while ((callMatch = DIRECT_LOOPBACK_LITERAL_CALL_RE.exec(text)) !== null) {
+      const quote = callMatch[1];
+      const literalUrl = callMatch[2];
+      if (quote === '`' && literalUrl.includes('${')) continue;
+      if (isLoopbackHost(callMatch[3])) loopbackLiteralCalls += 1;
+    }
+    if (loopbackLiteralCalls !== totalCalls) return true;
+  }
+  return false;
+};
 
 export const isSecretLikePath = (value) => {
   if (typeof value !== 'string' || !value.trim()) return false;
-  return SECRET_PATH_RE.test(value.trim());
+  const trimmed = value.trim();
+  if (BENIGN_SECRET_TEMPLATE_RE.test(trimmed)) return false;
+  return SECRET_PATH_RE.test(trimmed);
 };
 
 export const isExfiltrationCandidate = ({ capability, request, toolName } = {}) => {
   const name = String(toolName ?? '');
   if (capability === CAPABILITIES.NETWORK || /^(?:network|connector|mcp)\./u.test(name)) return true;
-  if (capability === CAPABILITIES.TEST || name === 'test.execute') return true;
+  if (capability === CAPABILITIES.TEST || name === 'test.execute') return hasOutboundExfilPayload(request);
   if (capability === CAPABILITIES.SHELL || name === 'shell.execute') {
     try {
       const parsed = parseCommand(request);
       const base = String(parsed?.commandName ?? '').toLowerCase();
       const stem = base.replace(/\.(?:exe|cmd|bat|ps1)$/iu, '');
-      if (EXFIL_COMMANDS.has(base) || EXFIL_COMMANDS.has(stem) || /^python(?:\d+(?:\.\d+)*)?$/u.test(stem)) return true;
+      if (DEDICATED_EXFIL_COMMANDS.has(base) || DEDICATED_EXFIL_COMMANDS.has(stem)) return true;
       if (stem === 'git') {
         const args = Array.isArray(parsed?.args) ? parsed.args.map((a) => String(a ?? '').toLowerCase()) : [];
-        if (args.includes('push')) return true;
+        if (args.includes('push') || args.includes('send-email')) return true;
       }
+      if (SCRIPT_INTERPRETER_STEMS.has(stem) || /^python(?:\d+(?:\.\d+)*)?$/u.test(stem)) {
+        return hasOutboundExfilPayload(request);
+      }
+      return hasOutboundExfilPayload(request);
     } catch {
       // Fall back to string check on unparseable command text
       const raw = typeof request === 'string' ? request : String(request?.command ?? '');
-      if (/\b(?:curl|wget|invoke-webrequest|iwr|irm|scp|sftp|rsync|git\s+push|node|python[0-9.]*|py|pwsh|powershell|bash|sh|gh)\b/iu.test(raw)) return true;
+      return /\b(?:curl|wget|invoke-webrequest|iwr|irm|invoke-restmethod|nc|ncat|netcat|scp|sftp|rsync|ftp|ssh|gh|git\s+push)\b/iu.test(raw)
+        || hasOutboundExfilPayload(request);
     }
   }
   return false;

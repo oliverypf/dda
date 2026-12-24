@@ -177,6 +177,11 @@ describe('WORKSPACE_REASON_LABELS', () => {
     expect(toolActionLabel('council.create')).toBe('创建专家团');
     expect(toolActionLabel('council.update')).toBe('更新专家团');
     expect(toolActionLabel('council.delete')).toBe('删除专家团');
+    expect(toolActionLabel('schedule.list')).toBe('查看定时任务');
+    expect(toolActionLabel('schedule.get')).toBe('读取定时任务详情');
+    expect(toolActionLabel('schedule.create')).toBe('创建定时任务');
+    expect(toolActionLabel('schedule.update')).toBe('更新定时任务');
+    expect(toolActionLabel('schedule.delete')).toBe('删除定时任务');
     expect(toolActionLabel('subagent.run_parallel')).toBe('并行子代理');
   });
 });

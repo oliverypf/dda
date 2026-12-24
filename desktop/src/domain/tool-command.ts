@@ -286,6 +286,11 @@ export const TOOL_ACTION_LABELS: Record<string, string> = {
   'council.create': '创建专家团',
   'council.update': '更新专家团',
   'council.delete': '删除专家团',
+  'schedule.list': '查看定时任务',
+  'schedule.get': '读取定时任务详情',
+  'schedule.create': '创建定时任务',
+  'schedule.update': '更新定时任务',
+  'schedule.delete': '删除定时任务',
   'kernel.exec': '代码 cell',
   'user.clarify': '询问你'
 };

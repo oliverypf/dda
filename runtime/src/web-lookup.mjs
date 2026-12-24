@@ -32,7 +32,9 @@ const commonOutput = {
   aborted: { type: 'boolean' },
   timeoutMs: { type: 'integer', minimum: 1 },
   circuitBroken: { type: 'boolean' },
-  consecutiveFailures: { type: 'integer', minimum: 1 }
+  consecutiveFailures: { type: 'integer', minimum: 1 },
+  httpDurationMs: { type: 'integer', minimum: 0 },
+  redirectHops: { type: 'integer', minimum: 0 }
 };
 
 export const webLookupTools = [

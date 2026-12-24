@@ -41,6 +41,7 @@ import { registerOcrTools } from '../ocr-tools.mjs';
 import { loadUserSkillManifests } from '../skill-store.mjs';
 import { registerCouncilManagementTools } from '../council-tools.mjs';
 import { loadUserCouncilManifests } from '../council-store.mjs';
+import { registerScheduleTools } from '../schedule-tools.mjs';
 import { createPlaywrightWorkerHost, registerPlaywrightTools } from '../playwright-host.mjs';
 import { createSubagentCoordinator, registerSubagentTools, selectSubagentModelEntry, subagentsPlugin } from '../subagent-runtime.mjs';
 import { councilPlugin, createExpertCouncilCoordinator, registerCouncilTools } from '../expert-council.mjs';
@@ -204,7 +205,8 @@ export function buildHostProtectedPaths({
       join(hostConfigDir, 'journal'),
       join(hostConfigDir, 'plugins'),
       join(hostConfigDir, 'skills'),
-      join(hostConfigDir, 'councils')
+      join(hostConfigDir, 'councils'),
+      join(hostConfigDir, 'schedules.json')
     ] : []),
     ...runtimeStorePaths,
     ...runtimeStorePaths.flatMap((value) => [`${value}-wal`, `${value}-shm`, `${value}.lock`])
@@ -285,6 +287,22 @@ export function buildActionOutcomeFields(event = {}, ok = false) {
   const toolName = typeof event?.context?.toolName === 'string' && /^[a-z0-9._-]{1,80}$/iu.test(event.context.toolName.trim())
     ? event.context.toolName.trim()
     : undefined;
+  const toolCallId = typeof event?.context?.toolCallId === 'string' && /^[A-Za-z0-9._:/-]{1,160}$/u.test(event.context.toolCallId.trim())
+    ? event.context.toolCallId.trim()
+    : undefined;
+  const searchEngine = typeof event?.context?.searchEngine === 'string' && /^[a-z0-9._-]{1,40}$/iu.test(event.context.searchEngine.trim())
+    ? event.context.searchEngine.trim()
+    : undefined;
+  const httpDurationMs = Number.isInteger(result.httpDurationMs) && result.httpDurationMs >= 0
+    ? result.httpDurationMs
+    : (event?.capability === 'network.request' && Number.isInteger(result.durationMs) && result.durationMs >= 0
+        ? result.durationMs
+        : undefined);
+  const redirectHops = Number.isInteger(result.redirectHops) && result.redirectHops >= 1
+    ? result.redirectHops
+    : (Number.isInteger(event?.context?.redirectHops) && event.context.redirectHops >= 1
+        ? event.context.redirectHops
+        : undefined);
   const host = event?.capability === 'network.request'
     && typeof event?.request?.host === 'string'
     && event.request.host.trim()
@@ -292,6 +310,10 @@ export function buildActionOutcomeFields(event = {}, ok = false) {
     : undefined;
   return {
     ...(toolName ? { toolName } : {}),
+    ...(toolCallId ? { toolCallId } : {}),
+    ...(searchEngine ? { searchEngine } : {}),
+    ...(httpDurationMs !== undefined ? { httpDurationMs } : {}),
+    ...(redirectHops !== undefined ? { redirectHops } : {}),
     ...(host ? { host } : {}),
     ...(httpStatus !== undefined ? { httpStatus } : {}),
     ...(errorCode ? { errorCode } : {}),
@@ -374,6 +396,7 @@ export async function wireTaskWorkspaceAndPlugins({
   pluginRoot,
   skillsDir,
   councilsDir,
+  schedulesPath,
   diagnosticStores,
   logger
 }) {
@@ -895,6 +918,14 @@ export async function wireTaskWorkspaceAndPlugins({
           && /^[a-z0-9._-]{1,80}$/iu.test(event.context.toolName.trim())
           ? event.context.toolName.trim()
           : undefined;
+        const toolCallId = typeof event.context?.toolCallId === 'string'
+          && /^[A-Za-z0-9._:/-]{1,160}$/u.test(event.context.toolCallId.trim())
+          ? event.context.toolCallId.trim()
+          : undefined;
+        const searchEngine = typeof event.context?.searchEngine === 'string'
+          && /^[a-z0-9._-]{1,40}$/iu.test(event.context.searchEngine.trim())
+          ? event.context.searchEngine.trim()
+          : undefined;
         const causeCode = typeof event.error?.causeCode === 'string' && /^[A-Z0-9_]{2,64}$/u.test(event.error.causeCode.trim())
           ? event.error.causeCode.trim()
           : typeof event.error?.cause?.code === 'string' && /^[A-Z0-9_]{2,64}$/u.test(event.error.cause.code.trim())
@@ -908,6 +939,8 @@ export async function wireTaskWorkspaceAndPlugins({
           ...(context.intent?.recordId ? { intentId: context.intent.recordId } : {}),
           capability: event.capability,
           ...(toolName ? { toolName } : {}),
+          ...(toolCallId ? { toolCallId } : {}),
+          ...(searchEngine ? { searchEngine } : {}),
           ...(networkHost ? { host: networkHost } : {}),
           errorCode: resolvedErrorCode,
           ...(causeCode ? { causeCode } : {}),
@@ -1034,6 +1067,13 @@ export async function wireTaskWorkspaceAndPlugins({
   });
   registerCouncilManagementTools(toolRegistry, {
     councilsDir,
+    leaseProvider,
+    ...leaseHooks
+  });
+  registerScheduleTools(toolRegistry, {
+    schedulesPath,
+    getWorkspaceRoot,
+    getAccessMode,
     leaseProvider,
     ...leaseHooks
   });

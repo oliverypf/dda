@@ -62,6 +62,7 @@ export interface DiagnosisThreadBadge {
 export interface DiagnosisThreadErrorBadge {
   label: string;
   title: string;
+  tone?: 'failed' | 'self_healed';
 }
 
 export const hasThreadErrors = (
@@ -144,8 +145,18 @@ export const diagnosisThreadErrorBadge = (
   if (errorSummary.latestErrorCode) details.push(`最近错误码：${errorSummary.latestErrorCode}`);
   const allCodes = threadDiagnosticErrorCodes({}, errorSummary);
   if (allCodes.length > 1) details.push(`全部错误码：${allCodes.join('、')}`);
+  if (errorSummary.selfHealedTransientOnly === true) {
+    return {
+      label: `已自愈 (${count}次拦截)`,
+      tone: 'self_healed',
+      title: details.length > 0
+        ? `任务已换源/降级自愈完成 · ${details.join(' · ')}`
+        : `任务已换源/降级自愈完成（${count} 次外部源拦截）`
+    };
+  }
   return {
     label: `含 ${count} 处错误`,
+    tone: 'failed',
     title: details.length > 0 ? details.join(' · ') : `检测到 ${count} 处错误`
   };
 };
@@ -177,6 +188,20 @@ export const mergeDiagnosticPreviewErrorSummary = (
   }
   if (latestErrorCode?.trim()) codeSet.add(latestErrorCode.trim());
   const errorCodes = [...codeSet];
+  const hasNonWebFailureSignal = (preview.preliminarySignals ?? []).some((sig) =>
+    ['SHELL_COMMAND_FAILURE', 'SCOPE_VIOLATION', 'LEASE_REVOKED', 'VERIFICATION_FAILED', 'SUBAGENT_FAILURE', 'POLICY_OR_APPROVAL_DENIED', 'MODEL_OR_TRANSPORT_FAILURE', 'TASK_RUN_FAILED', 'HOST_LOG_ERRORS', 'RUN_STILL_LIVE_OR_CRASHED'].includes(sig.code)
+  );
+  const allPreviewRunsSucceeded = (preview.runs ?? []).length > 0
+    && (preview.runs ?? []).every((run) => ['SUCCEEDED', 'COMPLETED'].includes(String(run.state ?? '').toUpperCase()) && !run.taskFailed);
+  const previewIsSelfHealed = allPreviewRunsSucceeded
+    && (preview.preliminarySignals ?? []).some((sig) => sig.code === 'WEB_NETWORK_FAILURE')
+    && !hasNonWebFailureSignal;
+  const selfHealedTransientOnly = failedRunCount === 0
+    && leaseFailureCount === 0
+    && subagentFailureCount === 0
+    && verificationFailureCount === 0
+    && hardFailureCount > 0
+    && (existing?.selfHealedTransientOnly ?? previewIsSelfHealed) === true;
   return {
     hasErrors: true,
     errorCount,
@@ -185,6 +210,7 @@ export const mergeDiagnosticPreviewErrorSummary = (
     leaseFailureCount,
     subagentFailureCount,
     verificationFailureCount,
+    ...(selfHealedTransientOnly ? { selfHealedTransientOnly: true } : {}),
     ...(latestErrorCode ? { latestErrorCode } : {}),
     ...(errorCodes.length > 0 ? { errorCodes } : {})
   };
@@ -229,8 +255,16 @@ export const filterDiagnosableThreads = (
     if (options.filter === 'attention') {
       const leftSummary = errorSummaries?.[left.id];
       const rightSummary = errorSummaries?.[right.id];
-      const leftPriority = left.state === 'FAILED' ? 0 : left.recoveryBlock ? 1 : hasThreadErrors(left, leftSummary) ? 2 : 3;
-      const rightPriority = right.state === 'FAILED' ? 0 : right.recoveryBlock ? 1 : hasThreadErrors(right, rightSummary) ? 2 : 3;
+      const leftPriority = left.state === 'FAILED' ? 0
+        : left.recoveryBlock ? 1
+          : hasThreadErrors(left, leftSummary)
+            ? (leftSummary?.selfHealedTransientOnly === true ? 3 : 2)
+            : 4;
+      const rightPriority = right.state === 'FAILED' ? 0
+        : right.recoveryBlock ? 1
+          : hasThreadErrors(right, rightSummary)
+            ? (rightSummary?.selfHealedTransientOnly === true ? 3 : 2)
+            : 4;
       if (leftPriority !== rightPriority) return leftPriority - rightPriority;
     }
     return (right.updatedAtMs ?? 0) - (left.updatedAtMs ?? 0);
@@ -346,10 +380,18 @@ export const summarizeDiagnosticPreview = (preview: TaskDiagnosticPreview | unde
       || topRsi?.shortNote
       || (topRsi ? `${topRsi.dimensionLabel || topRsi.dimension}：${topRsi.title}，${topRsi.suggestion}` : '')
   );
+  const allPreviewRunsSucceeded = (preview.runs ?? []).length > 0
+    && (preview.runs ?? []).every((run) => ['SUCCEEDED', 'COMPLETED'].includes(String(run.state ?? '').toUpperCase()) && !run.taskFailed);
+  const previewHasOnlyWebSignals = (preview.preliminarySignals ?? []).some((sig) => sig.code === 'WEB_NETWORK_FAILURE')
+    && !(preview.preliminarySignals ?? []).some((sig) =>
+      ['SHELL_COMMAND_FAILURE', 'VERIFICATION_FAILED', 'SCOPE_VIOLATION', 'LEASE_REVOKED', 'SUBAGENT_FAILURE'].includes(sig.code)
+    );
   const headline = latestCode
     ? `最近失败码：${latestCode}`
     : preview.totalHardFailures > 0
-      ? `检测到 ${preview.totalHardFailures} 次工具/命令硬失败`
+      ? (allPreviewRunsSucceeded && previewHasOnlyWebSignals
+          ? `检测到 ${preview.totalHardFailures} 次外部联网拦截/失败（任务已自愈完成）`
+          : `检测到 ${preview.totalHardFailures} 次工具/命令硬失败`)
       : preview.preliminarySignals?.length
         ? preview.preliminarySignals[0].summary
         : `共 ${preview.runCount} 次运行，未见显式失败码（可继续启动子Agent排查）`;

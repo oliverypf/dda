@@ -185,7 +185,7 @@ const safeInvocationErrorMessage = (error) => {
   const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{1,96}$/.test(error.code)
     ? error.code
     : typeof raw === 'string' ? raw.match(/^([A-Z][A-Z0-9_]{1,96})(?::|$)/)?.[1] : undefined;
-  if (!code || !/^(?:TOOL|WORKSPACE|SAFETY|EXECUTOR|BROWSER|SKILL|COUNCIL|SCOPE)_[A-Z0-9_]+$/u.test(code)) return undefined;
+  if (!code || !/^(?:TOOL|WORKSPACE|SAFETY|EXECUTOR|BROWSER|SKILL|COUNCIL|SCHEDULE|SCOPE)_[A-Z0-9_]+$/u.test(code)) return undefined;
   const message = raw.startsWith(`${code}:`) ? raw.slice(code.length + 1) : raw;
   const normalized = message.replace(/[\u0000-\u001f\u007f\r\n]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 640);
   return normalized || undefined;
@@ -808,6 +808,10 @@ export class ToolRegistry {
           ...(Number.isInteger(value?.timeoutMs) && value.timeoutMs >= 1 ? { timeoutMs: value.timeoutMs } : {}),
           ...(Number.isInteger(value?.exitCode) ? { exitCode: value.exitCode } : {}),
           ...(Number.isInteger(value?.processDurationMs) && value.processDurationMs >= 0 ? { processDurationMs: value.processDurationMs } : {}),
+          ...(typeof handlerContext?.toolCallId === 'string' && /^[A-Za-z0-9._:/-]{1,160}$/u.test(handlerContext.toolCallId.trim())
+            ? { toolCallId: handlerContext.toolCallId.trim() } : {}),
+          ...(Number.isInteger(value?.httpDurationMs) && value.httpDurationMs >= 0 ? { httpDurationMs: value.httpDurationMs } : {}),
+          ...(Number.isInteger(value?.redirectHops) && value.redirectHops >= 1 ? { redirectHops: value.redirectHops } : {}),
           durationMs: Math.max(0, Date.now() - startedAt)
         });
         try { await this.#onInvocation(summary); } catch (error) {

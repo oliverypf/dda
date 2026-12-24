@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import type { RuntimeEvent } from './models';
+import type { RuntimeEvent, TimelineItem } from './models';
 import {
   mergeChronologicalHistoryEvents,
+  mergeHydratedThreadTimeline,
   planHistoryToolRequestSuppression,
   unwrapHistoryEventPayload,
   verificationEventDedupKey
@@ -105,5 +106,31 @@ describe('history-replay helpers', () => {
     expect(verificationEventDedupKey(a, a.payload)).toBe('run-1:s1:1');
     expect(verificationEventDedupKey(b, b.payload)).toBe('run-1:s1:1');
     expect(verificationEventDedupKey(c, c.payload)).toBe('run-1:s1:2');
+  });
+
+  it('mergeHydratedThreadTimeline drops live items from already-replayed runs while keeping unpersisted local items', () => {
+    const replayed: TimelineItem[] = [
+      { itemId: 'replay-ev-1', runId: 'run-1', kind: 'USER', title: '你', body: '第一轮问题', status: 'COMPLETE', createdAtMs: 1 },
+      { itemId: 'replay-ev-2', runId: 'run-1', kind: 'STATUS', title: '工具结果', body: '已完成：web.search', status: 'COMPLETE', createdAtMs: 2, toolName: 'web.search' },
+      { itemId: 'replay-ev-3', runId: 'run-1', kind: 'AGENT', title: 'dda', body: '第一轮回复', status: 'COMPLETE', createdAtMs: 3 }
+    ];
+    const current: TimelineItem[] = [
+      { itemId: 'welcome', kind: 'AGENT', title: 'dda', body: 'welcome', status: 'COMPLETE', createdAtMs: 0 },
+      { itemId: 'item-local-user-1', kind: 'USER', title: '你', body: '第一轮问题', status: 'COMPLETE', createdAtMs: 1 },
+      { itemId: 'harness-progress-run-1', runId: 'run-1', kind: 'STATUS', title: '执行记录', body: '已完成', status: 'COMPLETE', createdAtMs: 2 },
+      { itemId: 'tool-run-1-call-1', runId: 'run-1', kind: 'STATUS', title: '工具执行完成', body: '已完成：web.search', status: 'COMPLETE', createdAtMs: 2, toolName: 'web.search' },
+      { itemId: 'run-1-response-r1', runId: 'run-1', kind: 'AGENT', title: 'dda', body: '第一轮回复', status: 'COMPLETE', createdAtMs: 3 },
+      { itemId: 'item-hidden-status', kind: 'STATUS', title: '任务分类', body: '查询', status: 'COMPLETE', createdAtMs: 1 },
+      { itemId: 'item-local-user-2', kind: 'USER', title: '你', body: '第二轮追问', status: 'COMPLETE', createdAtMs: 4 },
+      { itemId: 'run-2-response-r1', runId: 'run-2', kind: 'AGENT', title: 'dda', body: '未落盘草稿', status: 'STREAMING', createdAtMs: 5 }
+    ];
+    const merged = mergeHydratedThreadTimeline(replayed, current);
+    expect(merged.map((item) => item.itemId)).toEqual([
+      'replay-ev-1',
+      'replay-ev-2',
+      'replay-ev-3',
+      'item-local-user-2',
+      'run-2-response-r1'
+    ]);
   });
 });

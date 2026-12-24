@@ -453,6 +453,8 @@ try {
   // Clicking "新建任务" takes the live fast path; refreshWorkspaceChrome must swap <span> to <button>.
   await newTaskSwitch.locator('[data-action="new-task"]').click();
   await newTaskSwitch.waitForSelector('button[data-action="open-project-picker"]:not([disabled])');
+  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').innerText(), 'Saved project A',
+    'new-task inherits the active project instead of falling back to 未绑定项目');
   assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"] svg').count(), 2,
     'swapped composer project button hydrates folder and chevron icons');
 
@@ -510,6 +512,26 @@ try {
   await newTaskSwitch.locator('[data-action="new-task"]').click();
   await newTaskSwitch.waitForSelector('button[data-action="open-project-picker"]:not([disabled])');
   assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').innerText(), 'P2');
+
+  // Top-level "通用对话" rail button is removed; projectless quick chat button must not overwrite the remembered project.
+  assert.equal(await newTaskSwitch.locator('.rail-quick-chat').count(), 0);
+  await newTaskSwitch.locator('.project-quick-chat-button[data-action="new-projectless-task"]').click();
+  await newTaskSwitch.waitForFunction(() => document.querySelector('button[data-action="open-project-picker"]')?.textContent === '未绑定项目');
+  await newTaskSwitch.locator('[data-action="new-task"]').click();
+  await newTaskSwitch.waitForFunction(() => document.querySelector('button[data-action="open-project-picker"]')?.textContent === 'P2');
+
+  // Explicitly choosing "不选择项目" sticks while unbound, but switching into a saved project restores inheritance.
+  await newTaskSwitch.locator('button[data-action="open-project-picker"]').click();
+  await newTaskSwitch.waitForSelector('.project-picker-card');
+  await newTaskSwitch.locator('.project-picker-card .project-picker-none').click();
+  await newTaskSwitch.waitForFunction(() => !document.querySelector('.project-picker-backdrop')
+    && document.querySelector('button[data-action="open-project-picker"]')?.textContent === '未绑定项目');
+  await newTaskSwitch.locator('[data-action="select-thread"][data-thread-id="saved-a"]').click();
+  await newTaskSwitch.waitForFunction(() => document.querySelector('[data-history-title]')?.textContent === 'Saved A');
+  await newTaskSwitch.locator('[data-action="new-task"]').click();
+  await newTaskSwitch.waitForSelector('button[data-action="open-project-picker"]:not([disabled])');
+  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').innerText(), 'Saved project A',
+    'switching into a saved project thread restores project inheritance for new-task');
   await newTaskSwitch.close();
   console.log('PASS new-task restores clickable composer project picker across live fast path and preserves draft across project switches');
   }

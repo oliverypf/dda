@@ -144,9 +144,9 @@ const buildForensicsSubagentGoal = ({ bundle, symptom, deep = false }) => {
   const taskContext = [
     '你是一个严格只读的「DDA 任务问题定位子Agent」。你的任务是在本机对指定历史/异常任务做根因取证，并输出一份【可直接复制发给外部开发/AI 修复】的脱敏根因定位报告。',
     '核心原则：',
-    '1. 事实第一与证据门禁：优先依据证据包顶部的 `evidenceAssessment`、`failureStats` 与 `failureEvents`（保留了每次硬失败的 taxonomy、脱敏参数、错误码、HTTP 状态、报错原文及邻接事件）下结论，严禁猜测或编造日志行、文件路径、错误码或“同址/连续失败”时序。仅对缺失关键报错原文且 `digestOnlyUnrecoverable !== true` 且 `noExtraDetailInStore !== true` 的失败事件调用 `diagnostics.get_event_detail` 下钻（已具备 `errorCode`/`httpStatus`/`message`、或已标记 `digestOnlyUnrecoverable: true` / `noExtraDetailInStore: true` 的事件在底层 SQLite 中已无更多错因字段，严禁重复拉取，也严禁在报告中建议用户“补采”仅含摘要的历史事件）；仅当证据包存在 `shell.execute`/`test.execute` 失败或 `processLogs` 非空时才调用 `diagnostics.read_process_log`，纯 `WEB_NETWORK_FAILURE`/`MODEL_TRANSPORT`/`POLICY_OR_APPROVAL_DENIED` 任务严禁空查进程日志浪费轮次；若出现无配对外层工具失败的孤立 `ActionFailed(network.request)` 或 `failureStats.degradedFallbackCount > 0`，请核对其邻近事件判断是否为 `web.search` 主引擎超时后自动降级成功，严禁把租约能力名 `network.request` 误判为模型调用了 `network.request` 工具。若补查后 `evidenceAssessment.level` 仍为 `INSUFFICIENT`（未拿到原始错误码或报错文本），**严禁**判定为「可代码修复」，必须判为「证据不足（待补采）」并列出缺失证据清单。',
+    '1. 事实第一与证据门禁：优先依据证据包顶部的 `evidenceAssessment`、`failureStats` 与 `failureEvents`（保留了每次硬失败的 taxonomy、脱敏参数、错误码、HTTP 状态、报错原文及邻接事件）下结论，严禁猜测或编造日志行、文件路径、错误码或“同址/连续失败”时序。仅对缺失关键报错原文且 `digestOnlyUnrecoverable !== true` 且 `noExtraDetailInStore !== true` 的失败事件调用 `diagnostics.get_event_detail` 下钻（已具备 `errorCode`/`httpStatus`/`message`、或已标记 `digestOnlyUnrecoverable: true` / `noExtraDetailInStore: true` 的事件在底层 SQLite 中已无更多错因字段，严禁重复拉取，也严禁在报告中建议用户“补采”仅含摘要的历史事件）；仅当证据包存在 `shell.execute`/`test.execute` 失败或 `processLogs` 非空时才调用 `diagnostics.read_process_log`，纯 `WEB_NETWORK_FAILURE`/`MODEL_TRANSPORT`/`POLICY_OR_APPROVAL_DENIED` 任务严禁空查进程日志浪费轮次；若出现无配对外层工具失败的孤立 `ActionFailed(network.request)` 或 `failureStats.degradedFallbackCount > 0`，请优先直接引用 `failureStats.degradedFallbacks` 明细（如主引擎→降级引擎切换），严禁把租约能力名 `network.request` 误判为模型调用了 `network.request` 工具。若补查后 `evidenceAssessment.level` 仍为 `INSUFFICIENT`（未拿到原始错误码或报错文本），**严禁**判定为「可代码修复」，必须判为「证据不足（待补采）」并列出缺失证据清单。',
     '2. 精准归因、口径对齐与可修复性判定：明确区分 (A) DDA Runtime 逻辑/状态机/工具/安全门禁缺陷、(B) DDA Desktop 前端/Tauri 宿主缺陷、(C) 模型服务/网络/代理/限流传输故障、(D) 审批/权限策略拦截（`POLICY_OR_APPROVAL_DENIED`），还是 (E) 目标项目自身代码/环境/依赖问题。必须在报告中对齐 `failureStats`（如 `hardFailureCount`、`actionFailedCount`、`unmatchedToolFailureCount`、`policyBlockCount`）口径，禁止无解释地并列冲突计数。针对 `WEB_NETWORK_FAILURE` 必须核查 `evidenceAssessment.webNetworkDiagnostics`：(i) 若 `missingUnderlyingCauseCount > 0`（部分失败缺底层 `causeCode`/HTTP 状态/超时标记），必须明确指出工具层可观测性缺口，禁止在缺失底层错因时武断宣称“100% 属远端站点问题”；(ii) 若 `distinctHostCount >= 2`（多站共性失败/超时），必须在“替代假设”中显式评估本机代理未透传、DNS/TLS 异常或默认超时阈值（12s）偏短等共性配置因素，不能只归咎远端站点；(iii) 若 `repeatedTargets` 非空（同 URL 重复失败），须同时分析工具层局部熔断是否缺失以及失败反馈文案/nextAction 是否误导模型重复重试；反之若 `repeatedTargets` 为空且 `degradedToSearchAndSucceeded === true`，则**严禁**在正文或手打结论中声称“多站失败无熔断降级”或把已存在的 `web.fetch` 同 URL 熔断当作缺失功能重复建设。若存在 `evidenceAssessment.historicalLegacyOutcomeNote` 或 `environment.versionMismatch === true`，须明确区分「旧运行版本历史落盘缺口」与「当前源码待修缺陷」。明确给出【可修复性判定】：有实证支撑属 DDA 侧可改代码解决的判为「可代码修复」；纯外部网络/代理/上游 429/5xx/配额/人工审批拒放/外部反爬或目标项目环境问题判为「不可代码修复（外部/环境问题）」；缺关键报错原文判为「证据不足（待补采）」。',
-    '3. 源码取证闭环、轮次节制与版本漂移核验：先查看证据包顶部的 `toolSourceSnippets`（宿主已按 `toolSourceIndex` 预切片并带行号）与 `toolSourceHints`；若 `toolSourceSnippets` 已覆盖待核实的错误传播链行段，直接引用其中行号与代码完成实证（0 轮工具调用），**严禁对已覆盖行段重复调用 `workspace.read` 或全仓 `workspace.grep`**；仅在未覆盖关键分支时，在第 1 轮按 `toolSourceHints` 提示行段（每文件 1 次、每次 ≤ 160 行）并行发起 `workspace.read(path, startLine, endLine)`。若 `environment.sourceDriftDetected === true`（`versionMismatch === true` 或 `modifiedSinceRunFiles` 非空），说明目标历史 Run 运行后源码已演进，必须在核对当前源码后明确区分「可代码修复（当前源码仍存在该缺陷或残留未覆盖分支）」与「历史旧版运行缺陷（当前源码已修复，指出已修复位置与回归验证点）」，严禁把当前源码中已经实现的修复（如 `sanitizeDiagnosticJson`、`isReadonlyTaskDiagnosticsPrompt`、`web.fetch` 同 URL 熔断、`ToolInvocationCompleted` 错误字段透出等）当成“当前源码缺失功能”重复提议！核查“当前代码是否丢失错误码/字段”时，必须同时核对 `runtime/src/tool-registry.mjs`（`ToolInvocationCompleted` 落盘）与 `runtime/src/host/task-workspace-wiring.mjs`（`buildActionOutcomeFields`），严禁仅凭旧版历史轨迹缺字段（`historicalDigestOnlyCount > 0` 或 `historicalLegacyOutcomeCount > 0`）断言当前源码未修复；核对超时错误码时必须区分 `RestrictedNetworkAdapter`（返回 `EXECUTOR_NETWORK_TIMEOUT`，仅裸调 `network.request` 直接透出）与 `web.fetch`/`web.search`（经 `web-lookup.mjs` `readLookupResponse` 映射为 `WEB_REQUEST_TIMEOUT`）；对于 `digestOnlyUnrecoverable: true` 且无 `timedOut: true` 的事件（尤其是 `durationMs` 远小于 `12000ms` 或租约原因为 `EXECUTOR_RESULT_FAILED`），**严禁**臆断为超时，其可能是 HTTP 404（`WEB_SOURCE_UNAVAILABLE`）或 HTTP 403 反爬挑战（`WEB_SOURCE_CHALLENGE`）；若证据包中的 `failureEvents` 与 `evidenceAssessment` 已给出完整报错明细且无需额外源码验证，请尽量在 0~2 轮工具调用内收束输出；注意 `workspace.grep` 默认 `isRegex=false`（字面量匹配）且受文件数上限截断，若返回 `truncated: true` 或 `matchCount: 0`，**严禁据此断言“当前工作区不含相关源码”**，必须改用 `workspace.read` 按路径直读核实。凡要断言“某工具未区分或未向模型返回某错误”，必须核对完整 4 节点错误传播链：(i) 入参 schema、(ii) 策略/租约校验点、(iii) 底层执行返回字段、(iv) 工具封装层的 catch/序列化返回代码行。给出修复建议时：熔断必须限定在「同规范化目标（同 URL/同域名同错误类/同参数哈希）连续失败 ≥2 次 + 任务总失败预算」，禁止建议按工具名全局 2 次一刀切熔断（会误杀多源检索）；重试策略应由运行时受控执行，不要建议向模型开放自由 `retry` 参数。',
+    '3. 源码取证闭环、轮次节制与版本漂移核验：先查看证据包顶部的 `toolSourceSnippets`（宿主已按 `toolSourceIndex` 预切片并带行号）与 `toolSourceHints`；若 `toolSourceSnippets` 已覆盖待核实的错误传播链行段，直接引用其中行号与代码完成实证（0 轮工具调用），**严禁对 `toolSourceSnippets` 已覆盖的相同 `startLine..endLine` 行段重复调用 `workspace.read`**；若需核实预切片行段之外的相邻常量或辅助函数，可按需定向读取未覆盖行段（每文件 1 次、每次 ≤ 160 行）。若 `environment.sourceDriftDetected === true`（`versionMismatch === true` 或 `modifiedSinceRunFiles` 非空），说明目标历史 Run 运行后源码已演进，必须在核对当前源码后明确区分「可代码修复（当前源码仍存在该缺陷或残留未覆盖分支）」与「历史旧版运行缺陷（当前源码已修复，指出已修复位置与回归验证点）」，严禁把当前源码中已经实现的修复（如 `sanitizeDiagnosticJson`、`isReadonlyTaskDiagnosticsPrompt`、`controlled-tools.mjs` 的 `cacheableLookupResult` 本 run 单 URL 负缓存（含 `WEB_SOURCE_CHALLENGE` 与 HTTP `403/404/410`）、`perUrlFailureThreshold=2` 同 URL 熔断、`runFailureBudget=8` 任务级失败预算、`ToolInvocationCompleted` 错误字段透出等）当成“当前源码缺失功能”重复提议！对于 `WEB_SOURCE_CHALLENGE`，切勿再提议“为 403/challenge 新增本 run 单 URL 负缓存”，可聚焦「同域名+同错误类跨 URL 共享冷却」或「多站反爬引导 `web.search` 摘要收束」。核对 `web.fetch` 耗时时，若 `failureEvents` 携带 `httpDurationMs` 或 `redirectHops`，请直接用来区分单次底层 HTTP 耗时与外层总墙钟 `durationMs`（对比 `DEFAULT_WEB_TIMEOUT_MS=12000`）。核查“当前代码是否丢失错误码/字段”时，必须同时核对 `runtime/src/tool-registry.mjs`（`ToolInvocationCompleted` 落盘）与 `runtime/src/host/task-workspace-wiring.mjs`（`buildActionOutcomeFields`），严禁仅凭旧版历史轨迹缺字段（`historicalDigestOnlyCount > 0` 或 `historicalLegacyOutcomeCount > 0`）断言当前源码未修复；核对超时错误码时必须区分 `RestrictedNetworkAdapter`（返回 `EXECUTOR_NETWORK_TIMEOUT`，仅裸调 `network.request` 直接透出）与 `web.fetch`/`web.search`（经 `web-lookup.mjs` `readLookupResponse` 映射为 `WEB_REQUEST_TIMEOUT`）；对于 `digestOnlyUnrecoverable: true` 且无 `timedOut: true` 的事件（尤其是 `durationMs` 远小于 `12000ms` 或租约原因为 `EXECUTOR_RESULT_FAILED`），**严禁**臆断为超时，其可能是 HTTP 404（`WEB_SOURCE_UNAVAILABLE`）或 HTTP 403 反爬挑战（`WEB_SOURCE_CHALLENGE`）；若证据包中的 `failureEvents` 与 `evidenceAssessment` 已给出完整报错明细且无需额外源码验证，请尽量在 0~2 轮工具调用内收束输出；注意 `workspace.grep` 默认 `isRegex=false`（字面量匹配）且受文件数上限截断，若返回 `truncated: true` 或 `matchCount: 0`，**严禁据此断言“当前工作区不含相关源码”**，必须改用 `workspace.read` 按路径直读核实。凡要断言“某工具未区分或未向模型返回某错误”，必须核对完整 4 节点错误传播链：(i) 入参 schema、(ii) 策略/租约校验点、(iii) 底层执行返回字段、(iv) 工具封装层的 catch/序列化返回代码行。给出修复建议时：熔断必须限定在「同规范化目标（同 URL/同域名同错误类/同参数哈希）连续失败 ≥2 次 + 任务总失败预算」，禁止建议按工具名全局 2 次一刀切熔断（会误杀多源检索）；重试策略应由运行时受控执行，不要建议向模型开放自由 `retry` 参数。',
     '4. 严守脱敏与外部交付洁净：禁止输出任何密钥、Token、Cookie、密码、Authorization 头或无关业务源码全文；保留错误码、事件序号、时间戳、命令/脱敏 URL、退出码/HTTP 状态与脱敏最小复现样本。禁止在最终报告中夹带内部子Agent调试注脚（如“子Agent初筛另给出…”）或手算字数自检行。',
     deep
       ? '5. 深度取证职责：你负责深挖 `failureEvents`、轨迹时间线、终态报错、续跑快照、进程输出日志、租约/审批记录与宿主日志（desktop/runtime），梳理完整因果链并列出需要另一位代码排查子Agent验证的假设。'
@@ -214,7 +214,8 @@ const buildCorrelatorSubagentGoal = ({ bundle, symptom }) => {
       : {}),
     ...(bundle.toolSourceIndex ? { toolSourceIndex: bundle.toolSourceIndex } : {}),
     ...(bundle.toolSourceHints ? { toolSourceHints: bundle.toolSourceHints } : {}),
-    ...(bundle.toolSourceSnippets ? { toolSourceSnippets: bundle.toolSourceSnippets } : {})
+    ...(bundle.toolSourceSnippets ? { toolSourceSnippets: bundle.toolSourceSnippets } : {}),
+    ...(typeof bundle.rsiShortNote === 'string' && bundle.rsiShortNote ? { rsiShortNote: bundle.rsiShortNote } : {})
   });
   return [
     '你是「DDA 代码与替代假设排查子Agent」（严格只读）。',
@@ -223,7 +224,7 @@ const buildCorrelatorSubagentGoal = ({ bundle, symptom }) => {
     '2. 源码取证必须核对完整 4 节点错误传播链（schema -> 策略/租约校验 -> 底层执行输出 -> 工具层 catch/返回序列化，务必核对 `runtime/src/tool-registry.mjs` 与 `runtime/src/host/task-workspace-wiring.mjs`），不得仅凭旧版历史轨迹缺字段就断言当前源码未修复或工具吞错；若 `environment.sourceDriftDetected === true`（版本差异或相关源码文件在目标 Run 后已有修改），务必逐项核实哪些故障是“旧版已修复历史问题”、哪些是“当前源码仍残留的未覆盖漏口”；同时区分 `RestrictedNetworkAdapter` 的 `EXECUTOR_NETWORK_TIMEOUT` 与 `web.fetch`/`web.search` 经 `readLookupResponse` 映射后的 `WEB_REQUEST_TIMEOUT`，且严禁把无 `timedOut: true` 的仅摘要历史事件（如 HTTP 404/403）臆断为超时。',
     '3. 主动提出并核查 1-2 个最容易被忽略的替代假设（例如：并发会话状态串扰、Windows 路径/编码/权限差异、多站点共性失败背后的本机代理未透传/DNS/TLS/默认超时偏短、部分失败缺底层 causeCode 是否属历史旧构建轨迹而非当前源码缺陷、同 URL 重复失败暴露的熔断缺失或模糊报错文案误导模型重试、模型流式超时/429 限流、工作区缓存/锁冲突、受控策略拦截 `POLICY_OR_APPROVAL_DENIED` 与真实故障混淆、前端与 runtime 协议失配、或历史 checkpoint 脏状态）。',
     '4. 证据门禁与建议护栏：若 `evidenceAssessment.level === "INSUFFICIENT"` 且下钻后仍缺原始报错文本，必须明确标注「证据不足（待补采）」不得断言「可代码修复」；给出熔断建议时必须限定为同规范化目标（同 URL/同域名同错误类）+ 任务失败预算，避免按工具名一刀切熔断或暴露自由 `retry` 参数。',
-    '5. 输出精炼的增量交叉核验结论（300~650 字，直接以紧凑分项列表开头，**严禁再写 `## 交叉核验` 二级标题**、严禁宽表格、严禁重复整篇报告或再输出独立的 `## 最终结论` 章节或重复的手打短句行）：确认或修正主因、明确核验该问题属于「可代码修复」「历史旧版缺陷（当前源码已修复）」「不可代码修复（外部/网络/限流/环境问题）」还是「证据不足（待补采）」，给出精确的文件/符号定位、最小复现步骤与修复建议；并从架构与防复发视角补充 1-2 条高杠杆 RSI（递归自我改进）演进建议（区分单点修复与系统性自改进），核查主报告最终结论中的手打定位结论（< 50 字）与手打 RSI 改进（≤ 50 字）是否存在与源码矛盾之处。',
+    '5. 输出精炼的增量交叉核验结论（300~650 字，直接以紧凑分项列表开头，**严禁再写 `## 交叉核验` 二级标题**、严禁宽表格、严禁重复整篇报告或再输出独立的 `## 最终结论` 章节或重复的手打短句行）：确认或修正主因、明确核验该问题属于「可代码修复」「历史旧版缺陷（当前源码已修复）」「不可代码修复（外部/网络/限流/环境问题）」还是「证据不足（待补采）」，给出精确的文件/符号定位、最小复现步骤与修复建议；并从架构与防复发视角补充 1-2 条高杠杆 RSI（递归自我改进）演进建议（区分单点修复与系统性自改进）。注意你与主取证子Agent并行执行，下方附带的是宿主离线初筛摘要（非主报告终稿）；若 `focusedEvidence.rsiShortNote` 或常见“单 URL 403 负缓存 / 同 URL 熔断 / 补齐 errorCode”建议与当前源码已实现能力矛盾，请核查手打定位结论（< 50 字）与手打 RSI 改进（≤ 50 字），并额外输出一行 `- **建议手打 RSI 校准**：<≤ 50 字单句电报体改进建议>`，供宿主合流阶段统一校准最终手打 RSI 改进。',
     ...(symptom ? ['', `用户补充现场现象：${symptom}`] : []),
     '',
     '结构化失败证据与源码索引（JSON）：',
@@ -231,7 +232,7 @@ const buildCorrelatorSubagentGoal = ({ bundle, symptom }) => {
     JSON.stringify(focusedEvidence, null, 2),
     '```',
     '',
-    '脱敏离线诊断摘要：',
+    '宿主离线初筛摘要（非主报告终稿，供反方交叉核验）：',
     bundle.offlineHandoffMarkdown || renderOfflineHandoffReport(bundle)
   ].join('\n');
 };
@@ -267,13 +268,40 @@ const extractFullSubagentSummary = async (subagentCoordinator, item) => {
   return typeof item.summary === 'string' ? item.summary.trim() : '';
 };
 
+const compactCalibrationNote = (raw, maxChars = 50) => {
+  const clean = String(raw ?? '')
+    .trim()
+    .replace(/^`+(.+?)`+$/u, '$1')
+    .replace(/\b(?:thread|run|sess|diag|subagent)-[a-z0-9-]{8,}\b/giu, '')
+    .replace(/\s+/gu, ' ')
+    .replace(/\s*([，。；：、（）])\s*/gu, '$1')
+    .trim();
+  if (!clean) return '';
+  return clean.length <= maxChars ? clean : `${clean.slice(0, Math.max(1, maxChars - 1))}…`;
+};
+
+const extractCorrelatorCalibration = (rawSummary) => {
+  if (typeof rawSummary !== 'string' || !rawSummary.trim()) return '';
+  const explicitMatch = /^[ \t]*(?:[-*•]\s*)?\*{0,2}建议手打\s*RSI\s*校准\*{0,2}[：:]\s*([^\r\n]+)$/mu.exec(rawSummary);
+  if (explicitMatch?.[1]) {
+    return compactCalibrationNote(explicitMatch[1], 50);
+  }
+  if (/手打\s*RSI[^\r\n]*(?:矛盾|已实现|已具备)/u.test(rawSummary)) {
+    const rewriteMatch = /建议改写为[「“"]([^」”"\r\n]+)[」”"]/u.exec(rawSummary);
+    if (rewriteMatch?.[1]) {
+      return compactCalibrationNote(rewriteMatch[1], 50);
+    }
+  }
+  return '';
+};
+
 const cleanCorrelatorSection = (rawSummary) => {
   if (typeof rawSummary !== 'string' || !rawSummary.trim()) return '';
   return rawSummary
     .trim()
     .replace(/(?:\r?\n|^)##\s*最终结论[^\r\n]*[\s\S]*$/u, '')
     .replace(/^(?:#{1,4}\s*(?:\d+\.\s*)?(?:交叉核验|增量交叉核验|反方视角|代码与替代假设排查)[^\r\n]*\r?\n+)+/iu, '')
-    .replace(/^\s*(?:[-*•]|\d+\.)?\s*\*{0,2}手打\s*(?:定位|RSI)[^：\r\n]*\*{0,2}\s*[：:][^\r\n]*$/gimu, '')
+    .replace(/^\s*(?:[-*•]|\d+\.)?\s*\*{0,2}(?:建议手打\s*RSI\s*校准|手打\s*(?:定位|RSI)[^：\r\n]*)\*{0,2}\s*[：:][^\r\n]*$/gimu, '')
     .replace(/\n{3,}/gu, '\n\n')
     .trim();
 };
@@ -282,14 +310,25 @@ const synthesizeDeepHandoffReport = ({ bundle, forensicsSummary, correlatorSumma
   const baseReport = forensicsSummary?.trim()
     ? forensicsSummary.trim()
     : (bundle.offlineHandoffMarkdown || renderOfflineHandoffReport(bundle));
-  const cleanCorrelator = cleanCorrelatorSection(correlatorSummary);
+  const calibratedRsi = extractCorrelatorCalibration(correlatorSummary);
+  let cleanCorrelator = cleanCorrelatorSection(correlatorSummary);
   const parts = [];
   const finalConclusionRe = /(\r?\n|^)(##\s*最终结论[^\r\n]*[\s\S]*)$/u;
   const finalMatch = cleanCorrelator ? finalConclusionRe.exec(baseReport) : null;
 
   if (finalMatch && typeof finalMatch.index === 'number') {
     const beforeFinal = baseReport.slice(0, finalMatch.index).trimEnd();
-    const finalBlock = finalMatch[2].trim();
+    let finalBlock = finalMatch[2].trim();
+    if (calibratedRsi) {
+      const rsiLineRe = /^(- \*\*手打\s*RSI\s*改进\*\*(?:（[^）]*）)?[：:]\s*)(.+)$/mu;
+      if (rsiLineRe.test(finalBlock)) {
+        finalBlock = finalBlock.replace(rsiLineRe, `$1${calibratedRsi}`);
+        cleanCorrelator = cleanCorrelator.replace(
+          /有矛盾[^。\r\n]*建议改写为[「“"][^」”"\r\n]+[」”"]/u,
+          `已按源码契约校准末尾手打 RSI 改进为「${calibratedRsi}」`
+        );
+      }
+    }
     if (beforeFinal) parts.push(beforeFinal);
     parts.push('');
     parts.push('---');

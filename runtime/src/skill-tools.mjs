@@ -10,6 +10,7 @@ import {
   devecoCliPluginManifest,
   expertCouncilPluginManifest,
   presentationPluginManifest,
+  scheduledTasksPluginManifest,
   shortDramaPluginManifest,
   skillAuthoringPluginManifest,
   strategicPlanningPluginManifest,
@@ -40,13 +41,15 @@ import { resolveStoreFile } from './platform/paths.mjs';
 
 const BUILTIN_SKILL_MANIFEST_FACTORIES = [
   presentationPluginManifest,
+  scheduledTasksPluginManifest,
   shortDramaPluginManifest,
   architectureGroundingPluginManifest,
   strategicPlanningPluginManifest,
   skillAuthoringPluginManifest,
   expertCouncilPluginManifest,
   devecoCliPluginManifest,
-  taskDiagnosticsPluginManifest
+  taskDiagnosticsPluginManifest,
+  scheduledTasksPluginManifest
 ];
 
 const BUILTIN_SKILL_METADATA = Object.freeze({
@@ -89,6 +92,10 @@ const BUILTIN_SKILL_METADATA = Object.freeze({
   'task-diagnostics': {
     name: '任务问题定位子Agent',
     description: '使用只读受控 diagnostics.* 工具与问题定位子Agent采集本机脱敏轨迹、进程日志与宿主日志，输出可直接转发给开发者修复的根因定位报告与系统性 RSI（递归自我改进）演进建议。'
+  },
+  'scheduled-tasks': {
+    name: '定时任务调度与管理',
+    description: '使用受控 schedule.* 工具创建、查询、更新、启停和删除持久化定时任务（支持每天、每周、间隔、单次及 5 段 Cron），到期由桌面端或守护进程在独立会话自动执行。'
   }
 });
 

@@ -688,6 +688,8 @@ export interface RuntimeTaskOptions {
   clientSessionId?: string;
   /** Workspace root frozen at launch so later project switches can't move it. */
   workspacePath?: string;
+  /** Explicitly launch without falling back to the global active workspace. */
+  unboundProject?: boolean;
   /** Validated multimodal image inputs attached to this user turn. */
   images?: Array<{ name?: string; mediaType: string; dataUrl: string }>;
 }
@@ -1006,6 +1008,62 @@ export interface RuntimeConnectorTestResult {
   error?: string;
 }
 
+export type RuntimeScheduleKind = 'daily' | 'weekly' | 'interval' | 'once' | 'cron';
+export type RuntimeScheduleThreadMode = 'new_thread' | 'reuse_thread';
+export type RuntimeScheduleCatchUpPolicy = 'run_once' | 'skip_missed';
+export type RuntimeScheduleRunStatus = 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED' | 'SKIPPED';
+
+export interface RuntimeScheduleSpec {
+  kind: RuntimeScheduleKind;
+  timeOfDay?: string;
+  daysOfWeek?: number[];
+  intervalMinutes?: number;
+  runAtMs?: number;
+  cron?: string;
+  timezone: string;
+}
+
+export interface RuntimeScheduleRunRecord {
+  claimId: string;
+  trigger: 'scheduled' | 'manual';
+  startedAtMs: number;
+  finishedAtMs?: number;
+  status: RuntimeScheduleRunStatus;
+  runId?: string;
+  threadId?: string;
+  error?: string;
+}
+
+export interface RuntimeScheduleRecord {
+  id: string;
+  name: string;
+  description: string;
+  prompt: string;
+  schedule: RuntimeScheduleSpec;
+  scheduleSummary: string;
+  workspacePath: string;
+  unboundProject: boolean;
+  threadMode: RuntimeScheduleThreadMode;
+  boundThreadId?: string;
+  catchUpPolicy: RuntimeScheduleCatchUpPolicy;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  enabled: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+  nextRunAtMs: number | null;
+  running: boolean;
+  activeClaim?: { claimId: string; trigger: 'scheduled' | 'manual'; claimedAtMs: number; ownerPid?: number } | null;
+  runCount: number;
+  lastRunAtMs?: number;
+  lastFinishedAtMs?: number;
+  lastRunStatus?: RuntimeScheduleRunStatus;
+  lastRunId?: string;
+  lastThreadId?: string;
+  lastError?: string;
+  recentRuns?: RuntimeScheduleRunRecord[];
+}
+
 export interface RuntimeMemoryRecord {
   memoryId: string;
   runId?: string;
@@ -1216,6 +1274,7 @@ export interface ThreadDiagnosticErrorSummary {
   leaseFailureCount: number;
   subagentFailureCount: number;
   verificationFailureCount: number;
+  selfHealedTransientOnly?: boolean;
   latestErrorCode?: string;
   errorCodes?: string[];
 }

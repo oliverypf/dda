@@ -207,7 +207,10 @@ const FILE_OR_PATH_TOOLS = new Set([
   'skill.delete',
   'council.create',
   'council.update',
-  'council.delete'
+  'council.delete',
+  'schedule.create',
+  'schedule.update',
+  'schedule.delete'
 ]);
 
 const cleanMultiline = (value) => String(value ?? '')

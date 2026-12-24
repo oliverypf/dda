@@ -547,7 +547,7 @@ export async function prepareDeliverableVerification({
     };
     if (checkStaleReuse) {
       if (reuseConfirmed) return [];
-      if (writes.some(a => ['skill.create', 'skill.update', 'skill.delete'].includes(a.name))) return [];
+      if (writes.some(a => ['skill.create', 'skill.update', 'skill.delete', 'schedule.create', 'schedule.update', 'schedule.delete'].includes(a.name))) return [];
       const primaryCandidates = candidates.filter(path => !isVerificationSidecar(path));
       const staleFiles = [];
       const staleEvidence = [];

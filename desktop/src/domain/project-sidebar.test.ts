@@ -125,4 +125,66 @@ describe('resolveDefaultNewTaskProjectId', () => {
       isArchived: () => false,
     })).toBe(PROJECTLESS_ID);
   });
+
+  it('prefers activeProjectId when valid and not archived, even if lastNewTaskProjectId is PROJECTLESS_ID, empty, or another project', () => {
+    expect(resolveDefaultNewTaskProjectId({
+      activeProjectId: 'project:b',
+      lastNewTaskProjectId: PROJECTLESS_ID,
+      lastProjectId: 'project:a',
+      savedProjectIds,
+      isArchived: () => false,
+    })).toBe('project:b');
+
+    expect(resolveDefaultNewTaskProjectId({
+      activeProjectId: 'project:b',
+      lastNewTaskProjectId: '',
+      lastProjectId: '',
+      savedProjectIds,
+      isArchived: () => false,
+    })).toBe('project:b');
+
+    expect(resolveDefaultNewTaskProjectId({
+      activeProjectId: 'project:b',
+      lastNewTaskProjectId: 'project:a',
+      lastProjectId: 'project:a',
+      savedProjectIds,
+      isArchived: () => false,
+    })).toBe('project:b');
+  });
+
+  it('falls back to lastNewTaskProjectId when activeProjectId is PROJECTLESS_ID', () => {
+    expect(resolveDefaultNewTaskProjectId({
+      activeProjectId: PROJECTLESS_ID,
+      lastNewTaskProjectId: 'project:a',
+      lastProjectId: 'project:b',
+      savedProjectIds,
+      isArchived: () => false,
+    })).toBe('project:a');
+
+    expect(resolveDefaultNewTaskProjectId({
+      activeProjectId: PROJECTLESS_ID,
+      lastNewTaskProjectId: PROJECTLESS_ID,
+      lastProjectId: 'project:b',
+      savedProjectIds,
+      isArchived: () => false,
+    })).toBe(PROJECTLESS_ID);
+  });
+
+  it('ignores archived or unknown activeProjectId and falls back normally', () => {
+    expect(resolveDefaultNewTaskProjectId({
+      activeProjectId: 'project:b',
+      lastNewTaskProjectId: 'project:a',
+      lastProjectId: '',
+      savedProjectIds,
+      isArchived: (id) => id === 'project:b',
+    })).toBe('project:a');
+
+    expect(resolveDefaultNewTaskProjectId({
+      activeProjectId: 'project:unknown',
+      lastNewTaskProjectId: 'project:a',
+      lastProjectId: '',
+      savedProjectIds,
+      isArchived: () => false,
+    })).toBe('project:a');
+  });
 });

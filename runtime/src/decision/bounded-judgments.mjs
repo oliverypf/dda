@@ -145,6 +145,11 @@ const READONLY_SAFE_DIAGNOSTICS_TOOLS = Object.freeze([
   'diagnostics.diagnose_task'
 ]);
 
+const READONLY_SAFE_SCHEDULE_TOOLS = Object.freeze([
+  'schedule.list',
+  'schedule.get'
+]);
+
 const isReadOnlyConnectorTool = (toolName, definition) => definition?.readOnly === true
   && (toolName === 'connector.list' || toolName.startsWith('connector.'));
 
@@ -155,6 +160,7 @@ export const executionToolAllowed = (profile, toolName, definition) => {
       || READONLY_SAFE_SKILL_TOOLS.includes(toolName)
       || READONLY_SAFE_COUNCIL_TOOLS.includes(toolName)
       || READONLY_SAFE_DIAGNOSTICS_TOOLS.includes(toolName)
+      || READONLY_SAFE_SCHEDULE_TOOLS.includes(toolName)
       || isReadOnlyConnectorTool(toolName, definition)
       || (definition?.readOnly === true && (toolName === 'browser.open' || toolName.startsWith('mcp.')));
   }
@@ -163,6 +169,7 @@ export const executionToolAllowed = (profile, toolName, definition) => {
       || READONLY_SAFE_SKILL_TOOLS.includes(toolName)
       || READONLY_SAFE_COUNCIL_TOOLS.includes(toolName)
       || READONLY_SAFE_DIAGNOSTICS_TOOLS.includes(toolName)
+      || READONLY_SAFE_SCHEDULE_TOOLS.includes(toolName)
       || isReadOnlyConnectorTool(toolName, definition);
   }
   if (profile === EXECUTION_PROFILE_READONLY) {
@@ -170,6 +177,7 @@ export const executionToolAllowed = (profile, toolName, definition) => {
       || READONLY_SAFE_SKILL_TOOLS.includes(toolName)
       || READONLY_SAFE_COUNCIL_TOOLS.includes(toolName)
       || READONLY_SAFE_DIAGNOSTICS_TOOLS.includes(toolName)
+      || READONLY_SAFE_SCHEDULE_TOOLS.includes(toolName)
       || isReadOnlyConnectorTool(toolName, definition);
   }
   return true;

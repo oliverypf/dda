@@ -13,9 +13,12 @@ const VALUE_FLAGS = new Set([
   '--command', '--args', '--cwd', '--env', '--secret-env', '--headers',
   '--auth-type', '--secret-ref', '--secret-value', '--header-name',
   '--default-owner', '--default-repo', '--health-path', '--allow-write',
-  '--read-only-tools', '--allowed-tools', '--connectors-config', '--config-json'
+  '--read-only-tools', '--allowed-tools', '--connectors-config', '--config-json',
+  '--schedule-id', '--schedule-kind', '--cron', '--time-of-day', '--days-of-week',
+  '--interval-minutes', '--run-at', '--timezone', '--thread-mode', '--catch-up-policy',
+  '--schedules-path', '--interval-ms'
 ]);
-const BOOLEAN_FLAGS = new Set(['--help', '--version', '--quiet', '--verbose', '--resume', '--force-resume', '--strict-recovery', '--apply', '--verification-only', '--overwrite', '--disabled', '--clear-secret', '--strict-lease-commands']);
+const BOOLEAN_FLAGS = new Set(['--help', '--version', '--quiet', '--verbose', '--resume', '--force-resume', '--strict-recovery', '--apply', '--verification-only', '--overwrite', '--disabled', '--clear-secret', '--strict-lease-commands', '--unbound-project']);
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const camel = (flag) => flag.slice(2).replace(/-([a-z])/gu, (_, letter) => letter.toUpperCase());

@@ -2,6 +2,7 @@ import Archive from 'lucide/dist/esm/icons/archive.mjs';
 import ArrowLeft from 'lucide/dist/esm/icons/arrow-left.mjs';
 import Bot from 'lucide/dist/esm/icons/bot.mjs';
 import Brain from 'lucide/dist/esm/icons/brain.mjs';
+import CalendarClock from 'lucide/dist/esm/icons/calendar-clock.mjs';
 import Check from 'lucide/dist/esm/icons/check.mjs';
 import CheckCircle2 from 'lucide/dist/esm/icons/circle-check.mjs';
 import ChevronDown from 'lucide/dist/esm/icons/chevron-down.mjs';
@@ -23,6 +24,9 @@ import ListTree from 'lucide/dist/esm/icons/list-tree.mjs';
 import LoaderCircle from 'lucide/dist/esm/icons/loader-circle.mjs';
 import MessageSquare from 'lucide/dist/esm/icons/message-square.mjs';
 import PanelRight from 'lucide/dist/esm/icons/panel-right.mjs';
+import Pause from 'lucide/dist/esm/icons/pause.mjs';
+import Pencil from 'lucide/dist/esm/icons/pencil.mjs';
+import Play from 'lucide/dist/esm/icons/play.mjs';
 import Plug from 'lucide/dist/esm/icons/plug.mjs';
 import Plus from 'lucide/dist/esm/icons/plus.mjs';
 import RotateCcw from 'lucide/dist/esm/icons/rotate-ccw.mjs';
@@ -32,6 +36,7 @@ import Settings from 'lucide/dist/esm/icons/settings.mjs';
 import ShieldCheck from 'lucide/dist/esm/icons/shield-check.mjs';
 import Square from 'lucide/dist/esm/icons/square.mjs';
 import TerminalSquare from 'lucide/dist/esm/icons/square-terminal.mjs';
+import Trash2 from 'lucide/dist/esm/icons/trash-2.mjs';
 import Waypoints from 'lucide/dist/esm/icons/waypoints.mjs';
 import UserRound from 'lucide/dist/esm/icons/user-round.mjs';
 import XCircle from 'lucide/dist/esm/icons/circle-x.mjs';
@@ -39,6 +44,7 @@ import replaceElement from 'lucide/dist/esm/replaceElement.mjs';
 import { VERIFICATION_FAILURE_REASON, isConversationTimelineItem } from './domain/timeline-visibility';
 import {
   mergeChronologicalHistoryEvents,
+  mergeHydratedThreadTimeline,
   planHistoryToolRequestSuppression,
   unwrapHistoryEventPayload,
   verificationEventDedupKey
@@ -120,7 +126,16 @@ import { appendValidatedImages, DEFAULT_IMAGE_ONLY_PROMPT, extractClipboardFiles
 import { DesktopNoticePolicy, deliverDesktopNotice, desktopNoticeActivation, type DesktopNotice } from './domain/desktop-notifications';
 import { approvalFailureHint } from './domain/approval-failure';
 import type { HarnessReadModel, ModelConfig, ApprovalReadModel, CellExecRow,
-  ProcessVerificationReadModel, NetworkTargetOption, RunState, RuntimeContextSidecarStatus, RuntimeRecoveryResponse, RuntimeRemoteRecoveryStatus, RuntimeDecisionNode, RuntimeDecisionOption, RuntimeExecutionRecord, RuntimePluginGovernanceRecord, RuntimePluginVersionLifecycleSnapshot, RuntimePluginVersionSummary, RuntimeSkillRecord, RuntimeCouncilDefinition, RuntimeCouncilExpertSpec, RuntimeConnectorRecord, RuntimeConnectorTemplate, RuntimeConnectorTestResult, RuntimeTaskOptions, TimelineItem, WorkspaceEntry, RuntimeDreamMaintenanceStatus } from './domain/models';
+  ProcessVerificationReadModel, NetworkTargetOption, RunState, RuntimeContextSidecarStatus, RuntimeRecoveryResponse, RuntimeRemoteRecoveryStatus, RuntimeDecisionNode, RuntimeDecisionOption, RuntimeExecutionRecord, RuntimePluginGovernanceRecord, RuntimePluginVersionLifecycleSnapshot, RuntimePluginVersionSummary, RuntimeSkillRecord, RuntimeCouncilDefinition, RuntimeCouncilExpertSpec, RuntimeConnectorRecord, RuntimeConnectorTemplate, RuntimeConnectorTestResult, RuntimeScheduleRecord, RuntimeTaskOptions, TimelineItem, WorkspaceEntry, RuntimeDreamMaintenanceStatus } from './domain/models';
+import {
+  SCHEDULE_TEMPLATES,
+  buildSchedulePayloadFromDraft,
+  createDraftFromSchedule,
+  createDraftFromTemplate as createScheduleDraftFromTemplate,
+  createEmptyScheduleDraft,
+  type ScheduleFormDraft
+} from './domain/schedules';
+import { renderSchedulesPage } from './ui/schedules-panel';
 import {
   buildConnectorPayloadFromDraft,
   createDraftFromRecord,
@@ -159,14 +174,14 @@ import {
   upsertSubAgent,
   upsertStreamingAgent,
   upsertStreamingThinking,
-  discardStreamingTail
+  discardStreamingTail,
+  settleFinalTaskResponse
 } from './domain/store';
 import {
   consumeInlineThinkDelta,
   createThinkingStreamState,
   flushInlineThinkState,
   formatThinkingDuration,
-  splitCompleteInlineThinking,
   type ThinkingStreamState
 } from './domain/thinking-stream';
 import { desktopBridge, type ThreadEventPage } from './services/desktopBridge';
@@ -659,6 +674,19 @@ let councilEditId = '';
 let councilFormBusy = false;
 let councilFormNotice = '';
 let councilFormError = '';
+let schedulesList: RuntimeScheduleRecord[] = [];
+let schedulesLoading = false;
+let schedulesBusy = false;
+let schedulesError = '';
+let schedulesNotice = '';
+let scheduleFormOpen = false;
+let scheduleFormError = '';
+let scheduleDraft: ScheduleFormDraft = createEmptyScheduleDraft();
+const scheduleExpandedHistoryIds = new Set<string>();
+const activeScheduleSessions = new Map<string, string>();
+let schedulePollTimer: number | undefined;
+let schedulePollInFlight = false;
+let scheduleListSeq = 0;
 let councilDraftMeta = {
   councilId: '',
   name: '',
@@ -1118,6 +1146,7 @@ const parkForNewDraft = (workspaceOverride?: {
     processVerification: undefined,
     composer: { ...base.composer, enabled: true }
   };
+  const keepUnbound = workspaceOverride ? workspaceOverride.unboundProject : selected?.unboundProject === true;
   let clean = cleanBase;
   if (workspaceOverride) {
     if (workspaceOverride.unboundProject) {
@@ -1131,9 +1160,10 @@ const parkForNewDraft = (workspaceOverride?: {
         workspaceOverride.workspaceGrant.rootPath
       );
     }
+  } else if (keepUnbound) {
+    clean = clearWorkspace(cleanBase);
   }
   const cleared = setCellsSession(clean, undefined);
-  const keepUnbound = workspaceOverride ? workspaceOverride.unboundProject : selected?.unboundProject === true;
   const draftWorkspacePath = keepUnbound ? '' : (cleared.workspace.rootPath ?? '');
   const draft = sessionController.ensureDraftSession(draftWorkspacePath, {
     model: cleared,
@@ -1421,7 +1451,7 @@ const loadProjectCatalogState = (): { catalog: ProjectBookmark[]; orderIds: stri
   let lastNewTaskId = localStorage.getItem(LAST_NEW_TASK_PROJECT_STORAGE_KEY) ?? '';
   if (lastNewTaskId && lastNewTaskId !== PROJECTLESS_ID) {
     lastNewTaskId = remap(lastNewTaskId);
-    if (!bookmarks.some((project) => project.id === lastNewTaskId)) lastNewTaskId = PROJECTLESS_ID;
+    if (!bookmarks.some((project) => project.id === lastNewTaskId)) lastNewTaskId = '';
   }
   const changed = dropped.removedIds.length > 0 || bookmarks.length !== raw.length || Object.keys(idRemap).length > 0
     || bookmarks.some((project, index) => {
@@ -1446,6 +1476,8 @@ if (initialProjectCatalogState.changed) {
   }
   if (lastNewTaskProjectId) {
     try { localStorage.setItem(LAST_NEW_TASK_PROJECT_STORAGE_KEY, lastNewTaskProjectId); } catch { /* storage may be unavailable */ }
+  } else {
+    try { localStorage.removeItem(LAST_NEW_TASK_PROJECT_STORAGE_KEY); } catch { /* storage may be unavailable */ }
   }
 }
 {
@@ -1474,12 +1506,29 @@ const persistLastNewTaskProjectId = (id: string): void => {
     else localStorage.removeItem(LAST_NEW_TASK_PROJECT_STORAGE_KEY);
   } catch { /* storage may be unavailable */ }
 };
+const knownNewTaskProjectIds = (): Set<string> => {
+  const ids = new Set(projectCatalog.map((project) => project.id));
+  for (const group of projectGroups()) {
+    if (group.id !== PROJECTLESS_ID && group.path) ids.add(group.id);
+  }
+  return ids;
+};
 const defaultNewTaskProjectId = (): string => resolveDefaultNewTaskProjectId({
+  activeProjectId: currentProjectId(),
   lastNewTaskProjectId,
   lastProjectId,
-  savedProjectIds: new Set(projectCatalog.map((project) => project.id)),
+  savedProjectIds: knownNewTaskProjectIds(),
   isArchived: isProjectArchived,
 });
+const rememberActiveBoundProject = (projectId: string | undefined): void => {
+  if (!projectId || projectId === PROJECTLESS_ID || isProjectArchived(projectId)) return;
+  const saved = projectCatalog.find((item) => item.id === projectId);
+  const group = saved ? undefined : projectGroups().find((item) => item.id === projectId && item.path);
+  const targetPath = saved?.path ?? group?.path;
+  const targetName = saved?.name ?? group?.name;
+  const remembered = targetPath ? rememberProject(targetPath, targetName) : undefined;
+  persistLastNewTaskProjectId(remembered?.id ?? saved?.id ?? projectId);
+};
 
 const projectIdForPath = (path: string): string => {
   const withoutDevicePrefix = path.trim().replaceAll('\\', '/').replace(/^\/\/\?\/UNC\//iu, '//').replace(/^\/\/\?\//u, '');
@@ -1595,18 +1644,24 @@ const projectGroups = (): ProjectGroup[] => {
 const currentProjectId = (): string => {
   syncProjectlessThreadsFromSessions();
   const active = model.threads.find((thread) => thread.id === model.activeThreadId);
-  if (active && projectlessThreadIds.has(active.id)) return PROJECTLESS_ID;
-  if (active?.cwd) return projectForThread(active)?.id ?? projectIdForPath(active.cwd);
-  if (!model.workspace.rootPath) return PROJECTLESS_ID;
-  return projectCatalog.find((project) => projectTargetPaths(project).some((target) => sameWorkspaceRoot(target, model.workspace.rootPath!)))?.id
-    ?? projectIdForPath(model.workspace.rootPath);
+  if (active) return sidebarProjectId(active);
+  const selected = sessionController.selected();
+  if (selected?.unboundProject) return PROJECTLESS_ID;
+  const rootPath = (model.workspace.rootPath || selected?.workspacePath || '').trim();
+  if (!rootPath) return PROJECTLESS_ID;
+  return projectIdForThreadCwd(rootPath);
 };
 const currentProjectName = (): string => {
   syncProjectlessThreadsFromSessions();
   const active = model.threads.find((thread) => thread.id === model.activeThreadId);
-  if (active && projectlessThreadIds.has(active.id)) return '未绑定项目';
   const projectId = currentProjectId();
-  return projectCatalog.find((project) => project.id === projectId)?.name || model.workspace.rootLabel || '默认工作区';
+  if (projectId === PROJECTLESS_ID && (active || sessionController.selected()?.unboundProject || !model.workspace.rootPath)) {
+    return '未绑定项目';
+  }
+  return projectCatalog.find((project) => project.id === projectId)?.name
+    || projectGroups().find((group) => group.id === projectId)?.name
+    || model.workspace.rootLabel
+    || '默认工作区';
 };
 const renderProjectPicker = (): string => {
   if (!projectPickerVisible) return '';
@@ -1614,9 +1669,10 @@ const renderProjectPicker = (): string => {
   const isNewTaskFlow = projectPickerMode === 'new-task' || projectPickerMode === 'draft-project';
   const defaultId = defaultNewTaskProjectId();
   const preferred = defaultId !== PROJECTLESS_ID
-    ? projectCatalog.find((project) => project.id === defaultId && !isProjectArchived(project.id))
+    ? (projectCatalog.find((project) => project.id === defaultId && !isProjectArchived(project.id))
+      ?? groups.find((group) => group.id === defaultId && Boolean(group.path) && !isProjectArchived(group.id)))
     : undefined;
-  const lastWasProjectless = lastNewTaskProjectId === PROJECTLESS_ID;
+  const lastWasProjectless = defaultId === PROJECTLESS_ID && lastNewTaskProjectId === PROJECTLESS_ID;
   const selectableGroups = groups.filter((group) => group.id !== PROJECTLESS_ID && group.id !== preferred?.id && Boolean(group.path));
   return `<div class="project-picker-backdrop" role="presentation">
     <section class="project-picker-card" role="dialog" aria-modal="true" aria-labelledby="project-picker-title">
@@ -1625,7 +1681,7 @@ const renderProjectPicker = (): string => {
         <button class="icon-button" type="button" data-action="close-project-picker" aria-label="关闭"><i data-lucide="x-circle"></i></button>
       </header>
       <div class="project-picker-body">
-        ${preferred ? `<button class="project-picker-option project-picker-last-used" type="button" data-action="select-new-task-project" data-project-id="${escapeHtml(preferred.id)}"><i data-lucide="history"></i><span><strong>继续使用 ${escapeHtml(preferred.name)}</strong><small>${escapeHtml(preferred.path)}</small></span><em>上次使用</em></button>` : ''}
+        ${preferred ? `<button class="project-picker-option project-picker-last-used" type="button" data-action="select-new-task-project" data-project-id="${escapeHtml(preferred.id)}"><i data-lucide="history"></i><span><strong>继续使用 ${escapeHtml(preferred.name)}</strong><small>${escapeHtml(preferred.path ?? '')}</small></span><em>上次使用</em></button>` : ''}
         <div class="project-picker-label">已保存项目</div>
         <div class="project-picker-list">
           ${selectableGroups.map((group) => `<button class="project-picker-option" type="button" data-action="select-new-task-project" data-project-id="${escapeHtml(group.id)}"><i data-lucide="folder"></i><span><strong>${escapeHtml(group.name)}</strong><small>${escapeHtml(group.path ?? '')}</small></span><span class="project-picker-count">${group.threads.length} 个会话</span></button>`).join('') || (!preferred ? '<div class="project-empty">还没有保存的项目</div>' : '')}
@@ -1799,7 +1855,7 @@ const renderTaskDiagnosisListHtml = (): string => {
         <small>${escapeHtml(projectLabel)} · ${thread.turnCount} 轮 · ${escapeHtml(formatTime(thread.updatedAtMs))}</small>
       </div>
       <div class="diagnosis-task-badges">
-        ${errorBadge ? `<span class="governance-state governance-state-failed diagnosis-error-count" title="${escapeHtml(errorBadge.title)}">${escapeHtml(errorBadge.label)}</span>` : ''}
+        ${errorBadge ? `<span class="governance-state ${errorBadge.tone === 'self_healed' ? 'governance-state-proposed diagnosis-error-self-healed' : 'governance-state-failed'} diagnosis-error-count" title="${escapeHtml(errorBadge.title)}">${escapeHtml(errorBadge.label)}</span>` : ''}
         <span class="governance-state governance-state-${badge.tone === 'failed' ? 'failed' : badge.tone === 'pending' ? 'pending' : badge.tone === 'active' ? 'active' : 'muted'}">${escapeHtml(badge.label)}</span>
       </div>
     </button>`;
@@ -5719,6 +5775,7 @@ const renderPrimaryNavigation = (): string => `
           <div class="context-page-nav-title">功能导航</div>
           ${([
             ['workbench', 'layout-dashboard', '任务对话', '提需求、看回答'],
+            ['schedules', 'calendar-clock', '定时任务', '自动周期执行任务'],
             ['runs', 'history', '历史任务', '查找过去的任务'],
             ['workspace', 'list-tree', '项目文件', '浏览文件内容'],
             ['memory', 'file', '技能与记忆', '想看时再打开'],
@@ -7467,6 +7524,8 @@ const renderSecondaryPageLive = (): void => {
       ? [activePage, model.approvals, [...pendingApprovalResolutions].join(','), executionRecords, model.composer.mode, accessController.mode, accessController.state.saving, accessController.state.loading, accessController.state.error, controlledNetworkTargets.text]
       : activePage === 'memory'
         ? [activePage, model.memories, model.dreamRuns, model.runtime.dreamMaintenance, dreamMaintenanceUserStopped, dreamMaintenanceAutoStartFailed, dreamMaintenanceStarting, memoryPage, memoryRecordPage, memoryEditState, memoryEditError, governanceReadFailed, memoryActionError, governanceActionNotice, memoryListLoading, memoryListError, customSkills, builtinSkills, skillListLoading, skillListError, skillFormOpen, skillEditId, skillFormBusy, skillFormNotice, skillFormError]
+        : activePage === 'schedules'
+          ? [activePage, schedulesList, schedulesLoading, schedulesBusy, schedulesError, schedulesNotice, scheduleFormOpen, scheduleDraft, scheduleFormError, [...scheduleExpandedHistoryIds].sort().join(','), projectCatalog.length]
         : activePage === 'workspace'
           ? [activePage, model.workspace, running, workspaceChanging, executionRecords, model.processVerification, lastRecovery]
           : activePage === 'runs'
@@ -7474,6 +7533,7 @@ const renderSecondaryPageLive = (): void => {
             : [activePage, model.runtime, model.connection, model.supportBundle, model.modelUsage, lastRecovery, exportNotice];
     patchLiveRegion(conversation, pageInputs, () =>
       activePage === 'runs' ? renderRunsPage()
+      : activePage === 'schedules' ? renderSchedulesView()
       : activePage === 'diagnostics' ? renderDiagnosticsPage()
       : activePage === 'workspace' ? renderWorkspacePage()
       : activePage === 'memory' ? renderMemoryPage()
@@ -7547,9 +7607,16 @@ const render = (): void => {
           <i data-lucide="plus"></i>
           <span>新建任务</span>
         </button>
-        <button class="nav-item rail-quick-chat" type="button" data-action="new-projectless-task" title="不绑定项目直接发起通用对话">
-          <i data-lucide="message-square"></i>
-          <span>通用对话</span>
+        <button class="nav-item rail-schedules ${activePage === 'schedules' ? 'active' : ''}" type="button" data-action="open-schedules" title="管理与创建自动执行的定时任务" ${activePage === 'schedules' ? 'aria-current="page"' : ''}>
+          <i data-lucide="calendar-clock"></i>
+          <span>定时任务</span>
+          ${(() => {
+            const runningCount = schedulesList.filter((item) => item.running).length;
+            const enabledCount = schedulesList.filter((item) => item.enabled !== false).length;
+            if (runningCount > 0) return `<em class="nav-count" data-schedules-count>${runningCount}</em>`;
+            if (enabledCount > 0) return `<em class="nav-count" data-schedules-count>${enabledCount}</em>`;
+            return '';
+          })()}
         </button>
 
         <div class="nav-section-heading"><button class="project-section-toggle" type="button" data-action="toggle-project-section" aria-expanded="${!projectsSectionCollapsed}"><span class="nav-section-label">项目</span><i data-lucide="${projectsSectionCollapsed ? 'chevron-right' : 'chevron-down'}"></i></button><button class="icon-button small" type="button" data-action="add-project" title="添加项目" aria-label="添加项目"><i data-lucide="plus"></i></button></div>
@@ -7590,7 +7657,7 @@ const render = (): void => {
 
         <section class="transcript" aria-label="任务时间线" tabindex="0">
           <div class="transcript-inner" data-region="conversation">
-            ${activePage === 'runs' ? renderRunsPage() : activePage === 'diagnostics' ? renderDiagnosticsPage() : activePage === 'workspace' ? renderWorkspacePage() : activePage === 'memory' ? renderMemoryPage() : activePage === 'safety' ? renderSafetyPage() : activePage !== 'workbench' ? renderPageStatus(activePage) : ''}
+            ${activePage === 'runs' ? renderRunsPage() : activePage === 'schedules' ? renderSchedulesView() : activePage === 'diagnostics' ? renderDiagnosticsPage() : activePage === 'workspace' ? renderWorkspacePage() : activePage === 'memory' ? renderMemoryPage() : activePage === 'safety' ? renderSafetyPage() : activePage !== 'workbench' ? renderPageStatus(activePage) : ''}
             ${activePage === 'workbench' ? `
             <div data-live-workbench>
               <div class="live-region" data-live-region="route-notice"></div>
@@ -7681,6 +7748,7 @@ const render = (): void => {
       ArrowLeft,
       Bot,
       Brain,
+      CalendarClock,
       Check,
       CheckCircle2,
       ChevronDown,
@@ -7703,6 +7771,9 @@ const render = (): void => {
       LoaderCircle,
       MessageSquare,
       PanelRight,
+      Pause,
+      Pencil,
+      Play,
       Plug,
       Plus,
       RotateCcw,
@@ -7712,6 +7783,7 @@ const render = (): void => {
       ShieldCheck,
       Square,
       TerminalSquare,
+      Trash2,
       SquareTerminal: TerminalSquare,
       UserRound,
       Waypoints,
@@ -7996,14 +8068,288 @@ const refreshCouncilList = async (): Promise<void> => {
   }
 };
 
+const scheduleProjectOptions = (): Array<{ path: string; label: string }> => {
+  const seen = new Set<string>();
+  const options: Array<{ path: string; label: string }> = [];
+  for (const project of projectCatalog) {
+    const path = project.path?.trim();
+    if (!path || seen.has(path) || isProjectArchived(project.id)) continue;
+    seen.add(path);
+    options.push({ path, label: project.name || path.split(/[\\/]/u).pop() || path });
+  }
+  const activeRoot = model.workspace.rootPath?.trim();
+  if (activeRoot && !seen.has(activeRoot)) {
+    options.unshift({ path: activeRoot, label: model.workspace.rootLabel || activeRoot.split(/[\\/]/u).pop() || activeRoot });
+  }
+  return options;
+};
+
+const availableScheduleModels = (): string[] => {
+  const ids = new Set<string>();
+  if (settingsConfig?.model) ids.add(settingsConfig.model.trim());
+  for (const id of taskDiagnosisConfiguredModels) {
+    if (id.trim()) ids.add(id.trim());
+  }
+  if (model.runtime.model?.model) ids.add(model.runtime.model.model.trim());
+  return [...ids].filter(Boolean);
+};
+
+const renderSchedulesView = (): string => renderSchedulesPage({
+  schedules: schedulesList,
+  loading: schedulesLoading,
+  busy: schedulesBusy,
+  error: schedulesError,
+  notice: schedulesNotice,
+  formOpen: scheduleFormOpen,
+  draft: scheduleDraft,
+  formError: scheduleFormError,
+  expandedHistoryIds: scheduleExpandedHistoryIds,
+  projects: scheduleProjectOptions(),
+  availableModels: availableScheduleModels()
+});
+
+const refreshSchedulesList = async (): Promise<void> => {
+  const seq = ++scheduleListSeq;
+  schedulesLoading = true;
+  if (activePage === 'schedules') renderWithFallback();
+  try {
+    const items = await desktopBridge.listSchedules(true);
+    if (seq !== scheduleListSeq) return;
+    schedulesList = items;
+    schedulesError = '';
+  } catch (error) {
+    if (seq !== scheduleListSeq) return;
+    schedulesError = compactError(error);
+  } finally {
+    if (seq === scheduleListSeq) {
+      schedulesLoading = false;
+      scheduleRender();
+    }
+  }
+};
+
+const launchScheduledTaskInBackground = async (schedule: RuntimeScheduleRecord, claimId: string): Promise<void> => {
+  const isUnbound = Boolean(schedule.unboundProject || !schedule.workspacePath?.trim());
+  const targetWorkspace = isUnbound ? '' : schedule.workspacePath.trim();
+  const savedScheduleProject = isUnbound ? undefined : catalogProjectForPath(targetWorkspace);
+  const scheduleWorkspaceLabel = savedScheduleProject?.name || projectNameForPath(targetWorkspace);
+  const applyScheduleWorkspace = (base: HarnessReadModel): HarnessReadModel => (
+    isUnbound
+      ? clearWorkspace(base)
+      : setWorkspace(base, scheduleWorkspaceLabel, '', [], targetWorkspace)
+  );
+  const reusableSession = schedule.threadMode === 'reuse_thread' && schedule.boundThreadId
+    ? sessionController.sessionForThread(schedule.boundThreadId)
+    : undefined;
+  const bgSession = reusableSession && !reusableSession.running
+    ? reusableSession
+    : sessionController.create({
+        workspacePath: targetWorkspace,
+        unboundProject: isUnbound,
+        threadId: schedule.threadMode === 'reuse_thread' ? schedule.boundThreadId : undefined,
+        composerModelId: schedule.model || undefined,
+        model: applyScheduleWorkspace(createInitialReadModel())
+      });
+  const bgSessionId = bgSession.clientSessionId;
+  activeScheduleSessions.set(schedule.id, bgSessionId);
+  const launchNowMs = await syncHostClock();
+  const displayPrompt = `【定时任务】${schedule.name}\n\n${schedule.prompt}`;
+  let localRunId: string | undefined;
+  withSession(bgSessionId, () => {
+    bgSession.workspacePath = targetWorkspace;
+    bgSession.unboundProject = isUnbound;
+    if (schedule.threadMode === 'reuse_thread' && schedule.boundThreadId) {
+      bgSession.threadId = schedule.boundThreadId;
+      currentRunThreadId = schedule.boundThreadId;
+    }
+    if (schedule.model) bgSession.composerModelId = schedule.model;
+    running = true;
+    taskProgressMessage = `定时任务：${schedule.name}`;
+    runtimeStreamObserved = false;
+    activeRuntimeRunId = undefined;
+    routeFailure = undefined;
+    runtimeEventFloorMs = Math.max(0, launchNowMs - 5_000);
+    lastRuntimeEventSequence = 0;
+    observedRuntimeEvents.clear();
+    const nextModel = beginRun(applyScheduleWorkspace(model), schedule.prompt, [], displayPrompt, launchNowMs);
+    localRunId = nextModel.activeRun?.runId;
+    update({ ...nextModel, composer: { ...nextModel.composer, enabled: true } });
+  });
+  scheduleRender();
+
+  let settledStatus: 'SUCCEEDED' | 'FAILED' | 'CANCELLED' = 'FAILED';
+  let settledRunId: string | undefined;
+  let settledThreadId: string | undefined = schedule.threadMode === 'reuse_thread' ? schedule.boundThreadId : undefined;
+  let settledError: string | undefined;
+
+  try {
+    const taskOptions: RuntimeTaskOptions = {
+      executionMode: 'CONTROLLED',
+      ...(desktopBridge.isNative() ? {
+        leaseCapabilities: controlledCapabilities.slice(),
+        leaseCommands: controlledCommands.slice(),
+        leaseNetworkTargets: effectiveLeaseNetworkTargets(
+          controlledNetworkTargets.text,
+          controlledNetworkTargets.parsed,
+          controlledNetworkTargets.error
+        )
+      } : {}),
+      ...(schedule.threadMode === 'reuse_thread' && schedule.boundThreadId ? { threadId: schedule.boundThreadId } : {}),
+      ...(schedule.reasoningEffort ? { reasoningEffort: schedule.reasoningEffort } : {}),
+      clientSessionId: bgSessionId,
+      workspacePath: targetWorkspace,
+      unboundProject: isUnbound
+    };
+    const result = await desktopBridge.runModelTask(schedule.prompt, schedule.model || undefined, taskOptions);
+    settledRunId = result.runId || localRunId;
+    settledThreadId = ('threadId' in result && typeof result.threadId === 'string' && result.threadId)
+      ? result.threadId
+      : settledThreadId;
+    if (result.ok) {
+      settledStatus = 'SUCCEEDED';
+    } else {
+      settledStatus = 'FAILED';
+      settledError = typeof result.error === 'string' ? result.error : '定时任务执行失败';
+    }
+    withSession(bgSessionId, () => {
+      const settledRuntimeRunId = activeRuntimeRunId ?? result.runId;
+      if (settledRuntimeRunId) activeRuntimeRunId = settledRuntimeRunId;
+      if (result.runId && settledThreadId) {
+        runThreadIds.set(result.runId, settledThreadId);
+        bgSession.threadId = settledThreadId;
+        if (isUnbound) rememberUnboundSessionThread(bgSession, settledThreadId);
+      }
+      const settledNowMs = hostClock.now();
+      if (result.ok) {
+        let next = flushRunInlineThinkStates(model, settledRuntimeRunId, settledNowMs);
+        const settledModelLabel = result.executionSource === 'project-manifest'
+          ? '本地直通执行'
+          : (runExecutionLabels.get(settledRuntimeRunId ?? '')
+            || result.model?.model
+            || schedule.model
+            || settingsConfig?.model
+            || model.runtime.model?.model
+            || '');
+        next = settleFinalTaskResponse(next, {
+          localRunId: localRunId || result.runId || 'sched',
+          runtimeRunId: settledRuntimeRunId,
+          rawText: typeof result.text === 'string' ? result.text : '',
+          streamObserved: runtimeStreamObserved,
+          nowMs: settledNowMs,
+          modelLabel: settledModelLabel || undefined
+        });
+        update(setRunState(next, 'SUCCEEDED'));
+        const okNotice = desktopNoticePolicy.runFinished(settledRuntimeRunId ?? '', false, `定时任务：${schedule.name}`);
+        if (okNotice) sendDesktopNotice(okNotice);
+      } else {
+        let next = completeAllStreamingThinking(model, settledRuntimeRunId, settledNowMs);
+        next = completeStreamingResponses(next, settledRuntimeRunId);
+        update(appendErrorTimelineItem(setRunState(next, 'FAILED'), '定时任务', compactError(settledError)));
+        const failNotice = desktopNoticePolicy.runFinished(settledRuntimeRunId ?? '', true, `定时任务：${schedule.name}`);
+        if (failNotice) sendDesktopNotice(failNotice);
+      }
+    });
+  } catch (error) {
+    settledStatus = 'FAILED';
+    settledError = error instanceof Error ? error.message : String(error);
+    withSession(bgSessionId, () => {
+      const failedNowMs = hostClock.now();
+      const failedRunId = activeRuntimeRunId ?? localRunId;
+      let next = completeAllStreamingThinking(model, failedRunId, failedNowMs);
+      next = completeStreamingResponses(next, failedRunId);
+      update(appendErrorTimelineItem(setRunState(next, 'FAILED'), '定时任务', compactError(settledError)));
+      const failNotice = desktopNoticePolicy.runFinished(failedRunId ?? '', true, `定时任务：${schedule.name}`);
+      if (failNotice) sendDesktopNotice(failNotice);
+    });
+  } finally {
+    const persistedThreads = desktopBridge.isNative()
+      ? await desktopBridge.listThreads().catch(() => undefined)
+      : undefined;
+    withSession(bgSessionId, () => {
+      running = false;
+      taskProgressMessage = '';
+      if (Array.isArray(persistedThreads) && persistedThreads.length) {
+        update(setThreads(model, persistedThreads));
+      }
+    });
+    activeScheduleSessions.delete(schedule.id);
+    await desktopBridge.scheduleAction('complete-run', {
+      scheduleId: schedule.id,
+      claimId,
+      status: settledStatus,
+      runId: settledRunId,
+      threadId: settledThreadId,
+      error: settledError
+    }).catch(() => undefined);
+    await refreshSchedulesList();
+  }
+};
+
+const pollDueSchedules = async (): Promise<void> => {
+  if (!desktopBridge.isNative() || schedulePollInFlight || !model.runtime.runtimeReady) return;
+  schedulePollInFlight = true;
+  try {
+    const claimResp = await desktopBridge.scheduleAction('claim-due', { maxClaims: 2 });
+    const claimed = Array.isArray(claimResp?.claimed) ? claimResp.claimed : [];
+    for (const entry of claimed) {
+      if (entry?.schedule && entry?.claimId) {
+        void launchScheduledTaskInBackground(entry.schedule, entry.claimId);
+      }
+    }
+    if (claimed.length > 0 || (Array.isArray(claimResp?.skipped) && claimResp.skipped.length > 0)) {
+      void refreshSchedulesList();
+    }
+  } catch {
+    // Keep silent on background poll hiccups; manual refresh surfaces errors.
+  } finally {
+    schedulePollInFlight = false;
+  }
+};
+
+const startScheduleCoordinator = (): void => {
+  if (schedulePollTimer !== undefined) return;
+  void refreshSchedulesList();
+  void pollDueSchedules();
+  schedulePollTimer = window.setInterval(() => {
+    void pollDueSchedules();
+  }, 15_000);
+};
+
+const captureScheduleFormDraft = (): void => {
+  const form = app.querySelector<HTMLFormElement>('[data-form="schedule-editor"]');
+  if (!form) return;
+  const data = new FormData(form);
+  scheduleDraft = {
+    ...scheduleDraft,
+    name: String(data.get('name') ?? scheduleDraft.name),
+    description: String(data.get('description') ?? scheduleDraft.description),
+    prompt: String(data.get('prompt') ?? scheduleDraft.prompt),
+    kind: (String(data.get('kind') ?? scheduleDraft.kind) as ScheduleFormDraft['kind']),
+    timeOfDay: String(data.get('timeOfDay') ?? scheduleDraft.timeOfDay),
+    intervalMinutes: String(data.get('intervalMinutes') ?? scheduleDraft.intervalMinutes),
+    runAtLocal: String(data.get('runAtLocal') ?? scheduleDraft.runAtLocal),
+    cron: String(data.get('cron') ?? scheduleDraft.cron),
+    workspaceTarget: String(data.get('workspaceTarget') ?? scheduleDraft.workspaceTarget),
+    threadMode: (String(data.get('threadMode') ?? scheduleDraft.threadMode) as ScheduleFormDraft['threadMode']),
+    catchUpPolicy: (String(data.get('catchUpPolicy') ?? scheduleDraft.catchUpPolicy) as ScheduleFormDraft['catchUpPolicy']),
+    model: String(data.get('model') ?? scheduleDraft.model),
+    reasoningEffort: String(data.get('reasoningEffort') ?? scheduleDraft.reasoningEffort),
+    enabled: form.querySelector<HTMLInputElement>('input[name="enabled"]')?.checked ?? scheduleDraft.enabled
+  };
+};
+
 const loadPageDetails = async (): Promise<void> => {
-  if (!contextVisible && !['runs', 'memory', 'safety', 'diagnostics'].includes(activePage)) return;
+  if (!contextVisible && !['runs', 'memory', 'safety', 'diagnostics', 'schedules'].includes(activePage)) return;
   // Recovery must own the command slot before optional dashboard rebuilds.
   await Promise.all([historyStartupReady, runtimeHydrationReady]);
   if (activePage === 'memory') {
     void refreshMemoryList();
     void refreshSkillList();
     void refreshCouncilList();
+  }
+  if (activePage === 'schedules') {
+    void refreshSchedulesList();
+    return;
   }
   if (anyTaskRunning()) return;
   if (!dashboardDetailsLoaded) await refreshDashboard();
@@ -8978,6 +9324,30 @@ const parseInlineThinkStateKey = (key: string, runId: string): { round: number; 
   return { round: legacy ? Number(legacy[1]) : 1 };
 };
 
+const flushRunInlineThinkStates = (
+  current: HarnessReadModel,
+  targetRunId: string | undefined,
+  nowMs: number
+): HarnessReadModel => {
+  if (!targetRunId) return current;
+  let next = current;
+  for (const [key, thinkState] of [...inlineThinkStates.entries()]) {
+    if (!key.startsWith(`${targetRunId}:`)) continue;
+    const tail = flushInlineThinkState(thinkState);
+    const { round: roundNum, scope } = parseInlineThinkStateKey(key, targetRunId);
+    if (tail.thinkingDelta) {
+      next = upsertStreamingThinking(next, streamingThinkingItemId(targetRunId, roundNum, scope), tail.thinkingDelta, { runId: targetRunId, nowMs });
+    }
+    if (tail.visibleDelta) {
+      const streamId = streamingResponseItemId(targetRunId, roundNum, scope);
+      next = completeStreamingResponses(next, targetRunId, streamId);
+      next = upsertStreamingAgent(next, streamId, tail.visibleDelta, false, targetRunId, nowMs);
+    }
+    inlineThinkStates.delete(key);
+  }
+  return next;
+};
+
 document.addEventListener('click', (event) => {
   const target = event.target as Element | null;
   const thinkingSummary = target?.closest('.timeline-thinking-summary');
@@ -9192,6 +9562,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     return;
   }
   if (event.kind === 'model.reasoning_delta') {
+    if (clarificationRunEnded(model.activeRun?.state)) return;
     const delta = typeof payload.text === 'string' ? payload.text : '';
     if (delta) {
       const roundNum = typeof payload.round === 'number' && Number.isInteger(payload.round) ? payload.round : 1;
@@ -9207,6 +9578,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     return;
   }
   if (event.kind === 'model.text_delta') {
+    if (clarificationRunEnded(model.activeRun?.state)) return;
     runtimeStreamObserved = true;
     const rawDelta = typeof payload.text === 'string' ? payload.text : '';
     const roundNum = typeof payload.round === 'number' && Number.isInteger(payload.round) ? payload.round : 1;
@@ -9232,7 +9604,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     scheduleRender();
     return;
   }
-  if (event.kind === 'model.stream_retry') {
+  if (event.kind === 'model.stream_retry' || event.kind === 'harness.repair_continued') {
     const roundNum = typeof payload.round === 'number' && Number.isInteger(payload.round) ? payload.round : 1;
     const scope = streamingStepScope(payload);
     inlineThinkStates.delete(inlineThinkStateKey(event.runId, roundNum, scope));
@@ -9242,9 +9614,10 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     const reasoningChars = typeof payload.discardedReasoningChars === 'number' && Number.isFinite(payload.discardedReasoningChars)
       ? payload.discardedReasoningChars
       : 0;
-    model = discardStreamingTail(model, streamingResponseItemId(event.runId, roundNum, scope), chars);
+    const dropIfEmpty = event.kind === 'harness.repair_continued';
+    model = discardStreamingTail(model, streamingResponseItemId(event.runId, roundNum, scope), chars, { dropIfEmpty });
     if (reasoningChars > 0) {
-      model = discardStreamingTail(model, streamingThinkingItemId(event.runId, roundNum, scope), reasoningChars);
+      model = discardStreamingTail(model, streamingThinkingItemId(event.runId, roundNum, scope), reasoningChars, { dropIfEmpty });
     }
     scheduleRender();
     return;
@@ -9658,20 +10031,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     if (completedThreadId && recoveryEvidenceConflictThreadId === completedThreadId) {
       recoveryEvidenceConflictThreadId = undefined;
     }
-    for (const [key, thinkState] of inlineThinkStates.entries()) {
-      if (!key.startsWith(`${event.runId}:`)) continue;
-      const tail = flushInlineThinkState(thinkState);
-      const { round: roundNum, scope } = parseInlineThinkStateKey(key, event.runId);
-      if (tail.thinkingDelta) {
-        model = upsertStreamingThinking(model, streamingThinkingItemId(event.runId, roundNum, scope), tail.thinkingDelta, { runId: event.runId, nowMs: event.emittedAtMs });
-      }
-      if (tail.visibleDelta) {
-        const streamId = streamingResponseItemId(event.runId, roundNum, scope);
-        model = completeStreamingResponses(model, event.runId, streamId);
-        model = upsertStreamingAgent(model, streamId, tail.visibleDelta, false, event.runId, event.emittedAtMs);
-      }
-      inlineThinkStates.delete(key);
-    }
+    model = flushRunInlineThinkStates(model, event.runId, event.emittedAtMs);
     model = completeAllStreamingThinking(model, event.runId, event.emittedAtMs);
     // A provider may finish without emitting any text deltas (for example a
     // non-streaming gateway fallback).  Do not create an empty timeline row;
@@ -10089,13 +10449,16 @@ window.addEventListener('storage', event => {
   render();
 });
 
-const resetToNewTask = (): void => {
+const resetToNewTask = (workspaceOverride?: { unboundProject: boolean }): void => {
   clearHistoryCaches();
-  parkForNewDraft();
+  parkForNewDraft(workspaceOverride);
   requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus());
 };
 
-const continueProjectPickerAction = async (projectId: string): Promise<void> => {
+const continueProjectPickerAction = async (
+  projectId: string,
+  options: { persistNewTaskPreference?: boolean } = {}
+): Promise<void> => {
   if (projectPickerBusy || (workspaceChanging && !sessionWorkspaceSyncInFlight)) return;
   const mode = projectPickerMode;
   const threadId = projectPickerThreadId;
@@ -10158,7 +10521,7 @@ const continueProjectPickerAction = async (projectId: string): Promise<void> => 
         && sameWorkspaceRoot(model.workspace.rootPath, projectPath)
       );
       if (alreadyBound) {
-        if (!savedProject) rememberProject(projectPath);
+        rememberProject(projectPath, savedProject?.name);
       } else {
         const grant = await desktopBridge.setWorkspace(projectPath);
         applyWorkspaceGrant(grant);
@@ -10167,8 +10530,6 @@ const continueProjectPickerAction = async (projectId: string): Promise<void> => 
       }
     } else {
       update(clearWorkspace(model));
-      try { localStorage.removeItem(LAST_PROJECT_STORAGE_KEY); } catch { /* storage may be unavailable */ }
-      lastProjectId = '';
     }
     switched = true;
   } catch (error) {
@@ -10183,13 +10544,15 @@ const continueProjectPickerAction = async (projectId: string): Promise<void> => 
     return;
   }
   if (isNewTask) {
-    if (projectId === PROJECTLESS_ID) {
-      persistLastNewTaskProjectId(PROJECTLESS_ID);
-    } else {
-      const boundProjectId = savedProject?.id
-        ?? (projectPath ? catalogProjectForPath(projectPath)?.id : undefined)
-        ?? projectId;
-      persistLastNewTaskProjectId(boundProjectId);
+    if (options.persistNewTaskPreference !== false) {
+      if (projectId === PROJECTLESS_ID) {
+        persistLastNewTaskProjectId(PROJECTLESS_ID);
+      } else {
+        const boundProjectId = savedProject?.id
+          ?? (projectPath ? catalogProjectForPath(projectPath)?.id : undefined)
+          ?? projectId;
+        persistLastNewTaskProjectId(boundProjectId);
+      }
     }
     const selectedNow = sessionController.selected();
     if (selectedNow) {
@@ -10205,7 +10568,7 @@ const continueProjectPickerAction = async (projectId: string): Promise<void> => 
       flushContextPanelImmediate();
       requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus());
     } else {
-      resetToNewTask();
+      resetToNewTask({ unboundProject: projectId === PROJECTLESS_ID });
     }
   } else if (threadId) await selectThread(threadId);
   else render();
@@ -10265,7 +10628,10 @@ const openWorkspace = async (): Promise<boolean> => {
     await workspaceReady;
     const grant = await desktopBridge.chooseWorkspace();
     const reset = applyWorkspaceGrant(grant, { autoRemember: false });
-    if (grant.rootPath) rememberProject(grant.rootPath, undefined, { explicit: true });
+    if (grant.rootPath) {
+      const saved = rememberProject(grant.rootPath, undefined, { explicit: true });
+      if (saved) persistLastNewTaskProjectId(saved.id);
+    }
     update(appendTimelineItem(model, {
       kind: 'WORKSPACE',
       title: reset ? '工作区已切换' : '工作区授权',
@@ -10321,11 +10687,11 @@ const finishProjectNameDialog = (name: string): void => {
     return;
   }
   const saved = rememberProject(flow.path, cleanName, { explicit: true });
+  if (saved) persistLastNewTaskProjectId(saved.id);
   projectNameDialog = undefined;
   projectNameError = '';
   const followUp = flow.followUp;
   if (followUp?.mode === 'draft-project' || followUp?.mode === 'new-task') {
-    if (saved) persistLastNewTaskProjectId(saved.id);
     const selectedNow = sessionController.selected();
     const keepDraft = followUp.mode === 'draft-project' && sessionIsUnlaunchedDraft(selectedNow);
     if (selectedNow) {
@@ -10554,6 +10920,14 @@ const interruptedHistoryNote = (
   };
 };
 
+const syncPristineDraftForThread = (thread: HarnessReadModel['threads'][number] | undefined): void => {
+  const selected = sessionController.selected();
+  if (!selected || !sessionIsPristineDraft(selected)) return;
+  const boundProjectId = thread ? sidebarProjectId(thread) : PROJECTLESS_ID;
+  selected.unboundProject = boundProjectId === PROJECTLESS_ID;
+  selected.workspacePath = selected.unboundProject ? '' : (thread?.cwd?.trim() ?? '');
+};
+
 const restoreParkedHistory = (
   threadId: string,
   selectedThread: HarnessReadModel['threads'][number] | undefined,
@@ -10572,6 +10946,7 @@ const restoreParkedHistory = (
   parkedHistory.delete(threadId);
   const page = cached.page;
   const thread = page.thread ?? selectedThread;
+  syncPristineDraftForThread(thread);
   if (thread) model = setThreads(model, [thread, ...model.threads.filter((item) => item.id !== threadId)]);
   model = {
     ...setActiveThread(model, threadId, isThreadAutoResumable(thread)),
@@ -10656,6 +11031,7 @@ const selectThread = async (threadId: string): Promise<void> => {
     return;
   }
   const renderSerial = ++historyRenderSerial;
+  syncPristineDraftForThread(selectedThread);
   // Drop the live rows before the history shell replaces them. A running
   // session was already parked with its own model; this only clears a
   // transcript whose model is about to follow the history projection.
@@ -10927,12 +11303,10 @@ const hydrateThreadTimelineForRun = async (threadId: string): Promise<void> => {
   const replayed = replayThreadEvents({ ...model, timeline: [] }, events);
   const note = interruptedHistoryNote(first.thread, replayed.timeline);
   if (note) replayed.timeline.push(note);
-  const persistedIds = new Set(replayed.timeline.map((item) => item.itemId));
-  const localOnly = model.timeline.filter((item) => !persistedIds.has(item.itemId) && !item.itemId.startsWith('replay-'));
   const withThread = first.thread
     ? setThreads(model, [first.thread, ...model.threads.filter((thread) => thread.id !== threadId)])
     : model;
-  model = { ...withThread, timeline: [...replayed.timeline, ...localOnly] };
+  model = { ...withThread, timeline: mergeHydratedThreadTimeline(replayed.timeline, model.timeline) };
 };
 
 const enterLiveWorkbench = (): void => {
@@ -11364,37 +11738,6 @@ const runCordisTask = async (
     update(next);
 
     const settledNowMs = hostClock.now();
-    next = completeAllStreamingThinking(next, activeRuntimeRunId, settledNowMs);
-    next = completeStreamingResponses(next, activeRuntimeRunId);
-    const splitFinal = splitCompleteInlineThinking(result.text);
-    const finalVisibleText = (splitFinal.visibleText || result.text).trim();
-    if (!runtimeStreamObserved) {
-      if (splitFinal.thinkingText) {
-        next = upsertStreamingThinking(next, `${runId}-thinking-final`, splitFinal.thinkingText, {
-          complete: true,
-          runId: activeRuntimeRunId,
-          label: '思考过程',
-          nowMs: settledNowMs
-        });
-      }
-      const streamId = `${runId}-response`;
-      next = upsertStreamingAgent(next, streamId, splitFinal.visibleText || result.text, true, activeRuntimeRunId, settledNowMs);
-    } else if (finalVisibleText) {
-      let lastNonAgentIndex = -1;
-      let lastVisibleAgentIndex = -1;
-      for (let i = 0; i < next.timeline.length; i += 1) {
-        const item = next.timeline[i];
-        if (activeRuntimeRunId && item.runId && item.runId !== activeRuntimeRunId) continue;
-        if (item.kind === 'AGENT' && !item.thinking && item.body.trim()) {
-          lastVisibleAgentIndex = i;
-        } else if (item.kind !== 'USER' && item.kind !== 'AGENT') {
-          lastNonAgentIndex = i;
-        }
-      }
-      if (lastVisibleAgentIndex < 0 || lastVisibleAgentIndex < lastNonAgentIndex) {
-        next = upsertStreamingAgent(next, `${runId}-response-final`, finalVisibleText, true, activeRuntimeRunId, settledNowMs);
-      }
-    }
     const settledModelLabel = result.executionSource === 'project-manifest'
       ? '本地直通执行'
       : (runExecutionLabels.get(activeRuntimeRunId ?? '')
@@ -11403,17 +11746,15 @@ const runCordisTask = async (
         || settingsConfig?.model
         || model.runtime.model?.model
         || '');
-    if (settledModelLabel) {
-      next = {
-        ...next,
-        timeline: next.timeline.map((item) => (
-          item.kind === 'AGENT' && !item.thinking && !item.modelLabel
-            && (!activeRuntimeRunId || !item.runId || item.runId === activeRuntimeRunId)
-            ? { ...item, modelLabel: settledModelLabel }
-            : item
-        ))
-      };
-    }
+    next = flushRunInlineThinkStates(next, activeRuntimeRunId, settledNowMs);
+    next = settleFinalTaskResponse(next, {
+      localRunId: runId || result.runId || 'run',
+      runtimeRunId: activeRuntimeRunId,
+      rawText: result.text,
+      streamObserved: runtimeStreamObserved,
+      nowMs: settledNowMs,
+      modelLabel: settledModelLabel || undefined
+    });
     if (result.context?.status === 'DEGRADED') {
       next = appendTimelineItem(next, {
         kind: 'STATUS',
@@ -11552,6 +11893,7 @@ const runCordisTask = async (
     });
     scheduleRender();
     flushFollowUp(ownerSessionId);
+    if (desktopBridge.isNative()) void refreshSchedulesList();
     // Reads requested by approval events or manual refreshes are deferred
     // while the runtime owns the Harness database. Flush them only after the
     // child has exited, when the SQLite connection is no longer contested.
@@ -11680,10 +12022,11 @@ app.addEventListener('click', (event) => {
   }
   if (action === 'new-projectless-task') {
     event.preventDefault();
+    if (workspaceChanging && !sessionWorkspaceSyncInFlight) return;
     projectPickerMode = 'new-task';
     projectPickerThreadId = '';
     projectPickerVisible = false;
-    void continueProjectPickerAction(PROJECTLESS_ID);
+    void continueProjectPickerAction(PROJECTLESS_ID, { persistNewTaskPreference: false });
     return;
   }
   if (action === 'copy-diagnosis-snippet' && actionElement instanceof HTMLButtonElement) {
@@ -12330,6 +12673,163 @@ app.addEventListener('click', (event) => {
     return;
   }
   if (action === 'open-settings') void openSettings();
+  if (action === 'open-schedules') {
+    openNavigationPage('schedules');
+    void refreshSchedulesList();
+    return;
+  }
+  if (action === 'schedule-refresh') {
+    schedulesNotice = '';
+    void refreshSchedulesList();
+    return;
+  }
+  if (action === 'schedule-new') {
+    scheduleDraft = createEmptyScheduleDraft(model.workspace.rootPath ?? '');
+    scheduleFormError = '';
+    schedulesNotice = '';
+    scheduleFormOpen = true;
+    render();
+    return;
+  }
+  if (action === 'schedule-template') {
+    const tplId = actionElement?.dataset.templateId ?? '';
+    const tpl = SCHEDULE_TEMPLATES.find((item) => item.templateId === tplId);
+    if (!tpl) return;
+    scheduleDraft = createScheduleDraftFromTemplate(tpl, model.workspace.rootPath ?? '');
+    scheduleFormError = '';
+    schedulesNotice = '';
+    scheduleFormOpen = true;
+    render();
+    return;
+  }
+  if (action === 'schedule-cancel-form') {
+    scheduleFormOpen = false;
+    scheduleFormError = '';
+    render();
+    return;
+  }
+  if (action === 'schedule-toggle-day') {
+    captureScheduleFormDraft();
+    const day = Number(actionElement?.dataset.day);
+    if (Number.isInteger(day) && day >= 0 && day <= 6) {
+      const exists = scheduleDraft.daysOfWeek.includes(day);
+      scheduleDraft = {
+        ...scheduleDraft,
+        daysOfWeek: exists
+          ? scheduleDraft.daysOfWeek.filter((d) => d !== day)
+          : [...scheduleDraft.daysOfWeek, day].sort((a, b) => a - b)
+      };
+      render();
+    }
+    return;
+  }
+  if (action === 'schedule-toggle-history') {
+    const id = actionElement?.dataset.scheduleId ?? '';
+    if (id) {
+      if (scheduleExpandedHistoryIds.has(id)) scheduleExpandedHistoryIds.delete(id);
+      else scheduleExpandedHistoryIds.add(id);
+      render();
+    }
+    return;
+  }
+  if (action === 'schedule-edit') {
+    const id = actionElement?.dataset.scheduleId ?? '';
+    const record = schedulesList.find((item) => item.id === id);
+    if (!record) return;
+    scheduleDraft = createDraftFromSchedule(record);
+    scheduleFormError = '';
+    schedulesNotice = '';
+    scheduleFormOpen = true;
+    render();
+    return;
+  }
+  if (action === 'schedule-toggle-enabled') {
+    const id = actionElement?.dataset.scheduleId ?? '';
+    const enable = actionElement?.dataset.enabled === 'true';
+    if (!id || schedulesBusy) return;
+    schedulesBusy = true;
+    schedulesError = '';
+    render();
+    void (async () => {
+      try {
+        await desktopBridge.scheduleAction(enable ? 'enable' : 'disable', { scheduleId: id });
+        schedulesNotice = enable ? '已启用定时任务。' : '已暂停定时任务。';
+        await refreshSchedulesList();
+      } catch (error) {
+        schedulesError = compactError(error);
+      } finally {
+        schedulesBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (action === 'schedule-delete') {
+    const id = actionElement?.dataset.scheduleId ?? '';
+    if (!id || schedulesBusy) return;
+    schedulesBusy = true;
+    schedulesError = '';
+    render();
+    void (async () => {
+      try {
+        await desktopBridge.scheduleAction('delete', { scheduleId: id });
+        schedulesNotice = '已删除定时任务。';
+        scheduleExpandedHistoryIds.delete(id);
+        await refreshSchedulesList();
+      } catch (error) {
+        schedulesError = compactError(error);
+      } finally {
+        schedulesBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (action === 'schedule-run-now') {
+    const id = actionElement?.dataset.scheduleId ?? '';
+    if (!id || schedulesBusy) return;
+    schedulesBusy = true;
+    schedulesError = '';
+    schedulesNotice = '';
+    render();
+    void (async () => {
+      try {
+        const claimed = await desktopBridge.scheduleAction('claim-manual', { scheduleId: id });
+        if (claimed?.schedule && claimed?.claimId) {
+          schedulesNotice = `已在后台启动定时任务「${claimed.schedule.name}」，可随时在左侧列表或点击「查看对话」跟进。`;
+          void launchScheduledTaskInBackground(claimed.schedule, claimed.claimId);
+        }
+        await refreshSchedulesList();
+      } catch (error) {
+        schedulesError = compactError(error);
+      } finally {
+        schedulesBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (action === 'schedule-open-thread') {
+    const threadId = actionElement?.dataset.threadId ?? '';
+    const scheduleId = actionElement?.dataset.scheduleId ?? '';
+    const liveSessionId = scheduleId ? activeScheduleSessions.get(scheduleId) : undefined;
+    const liveSession = liveSessionId ? sessionController.forClientSessionId(liveSessionId) : undefined;
+    if (liveSessionId && liveSession) {
+      if (switchSession(liveSessionId)) {
+        const boundProjectId = sessionProjectId(liveSession);
+        if (boundProjectId !== PROJECTLESS_ID) rememberActiveBoundProject(boundProjectId);
+      }
+      return;
+    }
+    if (threadId) {
+      const thread = model.threads.find((item) => item.id === threadId);
+      if (thread) rememberActiveBoundProject(sidebarProjectId(thread));
+      activePage = 'workbench';
+      try { localStorage.setItem('hmcodex.activePage', 'workbench'); } catch { /* storage may be unavailable */ }
+      void selectThread(threadId);
+    }
+    return;
+  }
   if (action === 'open-task-diagnosis') {
     void openTaskDiagnosisModal({
       threadId: actionElement?.dataset.threadId,
@@ -12673,7 +13173,11 @@ app.addEventListener('click', (event) => {
   }
   if (action === 'select-session') {
     const sessionId = actionElement?.dataset?.sessionId ?? '';
-    if (sessionId) switchSession(sessionId);
+    const targetSession = sessionId ? sessionController.forClientSessionId(sessionId) : undefined;
+    if (sessionId && switchSession(sessionId) && targetSession) {
+      const boundProjectId = sessionProjectId(targetSession);
+      if (boundProjectId !== PROJECTLESS_ID) rememberActiveBoundProject(boundProjectId);
+    }
     return;
   }
   if (action === 'new-task') {
@@ -12702,7 +13206,14 @@ app.addEventListener('click', (event) => {
     changeThreadArchive(actionElement?.dataset.threadId ?? '', action === 'archive-thread');
     return;
   }
-  if (action === 'select-thread') { captureSettingsDraft(); if (settingsVisible) closeSettings(); void selectThread(actionElement?.dataset.threadId ?? ''); }
+  if (action === 'select-thread') {
+    captureSettingsDraft();
+    if (settingsVisible) closeSettings();
+    const threadId = actionElement?.dataset.threadId ?? '';
+    const thread = threadId ? model.threads.find((item) => item.id === threadId) : undefined;
+    if (thread) rememberActiveBoundProject(sidebarProjectId(thread));
+    void selectThread(threadId);
+  }
   if (action === 'refresh-execution-state') void refreshExecutionState();
   if (action === 'refresh-governance') void refreshGovernance();
   if (action === 'open-create-council') {
@@ -13259,6 +13770,11 @@ app.addEventListener('change', (event) => {
   if (target?.dataset?.role === 'vision-model-input' || target?.dataset?.role === 'model-provider' || target?.dataset?.role === 'model-protocol') {
     syncVisionModelHint();
   }
+  if (target?.dataset?.scheduleField === 'kind') {
+    captureScheduleFormDraft();
+    render();
+    return;
+  }
   const connectorSelectField = target?.dataset?.connectorField as keyof ConnectorEditorDraft | undefined;
   if (connectorSelectField && connectorEditor) {
     if (connectorSelectField === 'allowWrite') {
@@ -13413,6 +13929,44 @@ app.addEventListener('submit', (event) => {
         councilFormError = compactError(error);
       } finally {
         councilFormBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="schedule-editor"]')) {
+    event.preventDefault();
+    if (schedulesBusy) return;
+    captureScheduleFormDraft();
+    const built = buildSchedulePayloadFromDraft(scheduleDraft);
+    if (!built.ok) {
+      scheduleFormError = built.error;
+      render();
+      return;
+    }
+    schedulesBusy = true;
+    scheduleFormError = '';
+    schedulesError = '';
+    schedulesNotice = '';
+    render();
+    void (async () => {
+      try {
+        if (scheduleDraft.mode === 'edit' && scheduleDraft.scheduleId) {
+          await desktopBridge.scheduleAction('update', {
+            scheduleId: scheduleDraft.scheduleId,
+            config: built.payload
+          });
+          schedulesNotice = `已更新定时任务「${String(built.payload.name)}」。`;
+        } else {
+          await desktopBridge.scheduleAction('create', { config: built.payload });
+          schedulesNotice = `已创建定时任务「${String(built.payload.name)}」。`;
+        }
+        scheduleFormOpen = false;
+        await refreshSchedulesList();
+      } catch (error) {
+        scheduleFormError = compactError(error);
+      } finally {
+        schedulesBusy = false;
         render();
       }
     })();
@@ -13918,7 +14472,7 @@ historyStartupReady = (async () => {
         } catch { /* storage may be unavailable */ }
       }
       if (lastNewTaskProjectId && lastNewTaskProjectId !== PROJECTLESS_ID && removedSet.has(lastNewTaskProjectId)) {
-        persistLastNewTaskProjectId(PROJECTLESS_ID);
+        persistLastNewTaskProjectId('');
       }
       persistProjectCatalog();
       try { localStorage.setItem(PROJECT_ORDER_STORAGE_KEY, JSON.stringify(projectOrderIds)); } catch { /* storage may be unavailable */ }
@@ -14010,6 +14564,7 @@ void Promise.all([historyStartupReady, runtimeHydrationReady, workspaceReady]).t
   app.dataset.startupHydration = 'complete';
   if (desktopBridge.isNative() && model.runtime.runtimeReady) {
     ensureDreamMaintenanceStarted();
+    startScheduleCoordinator();
     scheduleBackgroundDetails();
   }
 });

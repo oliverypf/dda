@@ -57,8 +57,8 @@ const DIAGNOSTIC_TOOL_SOURCE_INDEX = Object.freeze({
 const DIAGNOSTIC_SOURCE_HINTS = Object.freeze({
   'runtime/src/tool-registry.mjs': 'findFirstInvalidJsonIssue / isJsonValue & failAfterEffect (lines 115-175, 637-680); ToolInvocationCompleted errorCode/causeCode/httpStatus/timedOut/message serialization (lines 700-820)',
   'runtime/src/host/task-workspace-wiring.mjs': 'buildActionOutcomeFields (lines 258-311) & appendActionEvent (lines 805-835): ActionFailed outcome fields',
-  'runtime/src/controlled-tools.mjs': 'web.search / web.fetch / network.request handlers & per-URL circuit breaker (lines 1328-1595)',
-  'runtime/src/web-lookup.mjs': 'WEB_TIMEOUT_MS / DDA_WEB_TIMEOUT_MS (lines 1-45), readLookupResponse (maps adapter EXECUTOR_NETWORK_TIMEOUT -> WEB_REQUEST_TIMEOUT, plus WEB_SOURCE_UNAVAILABLE / WEB_SOURCE_CHALLENGE / WEB_PAGE_EMPTY) & webLookupCircuitOpenOutcome (lines 285-315)',
+  'runtime/src/controlled-tools.mjs': 'perUrlFailureThreshold=2 / runFailureBudget=8 & cacheableLookupResult in-run negative cache for WEB_SOURCE_CHALLENGE/403/404/410 (lines 1256-1326); web.search / web.fetch / network.request handlers & per-URL circuit breaker (lines 1327-1595)',
+  'runtime/src/web-lookup.mjs': 'DEFAULT_WEB_TIMEOUT_MS / DDA_WEB_TIMEOUT_MS (lines 1-45), pageChallenge & lookupFailure & webLookupCircuitOpenOutcome (lines 231-310), readLookupResponse (lines 402-444: maps adapter EXECUTOR_NETWORK_TIMEOUT -> WEB_REQUEST_TIMEOUT, plus WEB_SOURCE_CHALLENGE / WEB_SOURCE_UNAVAILABLE / WEB_PAGE_EMPTY)',
   'runtime/src/restricted-network-adapter.mjs': 'RestrictedNetworkAdapter.request (lines 165-210): DNS/TLS/timeout handling (returns EXECUTOR_NETWORK_TIMEOUT with causeCode HEADERS_WAIT_TIMEOUT or BODY_READ_TIMEOUT; only raw network.request exposes EXECUTOR_NETWORK_TIMEOUT directly)',
   'runtime/src/diagnosis-subagent.mjs': 'createDiagnosisSubagentCoordinator: inspectTask / diagnoseTask JSON-safe output boundaries, fallback branches, per-target circuit breaker & deep report synthesis',
   'runtime/src/task-diagnostics.mjs': 'sanitizeDiagnosticJson (lines 187-220), collectTaskDiagnosticBundle & validateAndNormalizeDiagnosisReport',
@@ -94,19 +94,22 @@ const DIAGNOSTIC_SOURCE_SNIPPET_SPECS = Object.freeze({
     { label: 'buildActionOutcomeFields', anchor: /export function buildActionOutcomeFields/u, fallbackStart: 258, maxLines: 28 }
   ],
   'runtime/src/web-lookup.mjs': [
-    { label: 'readLookupResponse', anchor: /readLookupResponse/u, fallbackStart: 275, maxLines: 28 }
+    { label: 'pageChallenge-and-lookupFailure', anchor: /const pageChallenge\s*=/u, fallbackStart: 231, maxLines: 32 },
+    { label: 'readLookupResponse', anchor: /const readLookupResponse\s*=/u, fallbackStart: 402, maxLines: 44 }
   ],
   'runtime/src/restricted-network-adapter.mjs': [
     { label: 'network-timeout-handling', anchor: /EXECUTOR_NETWORK_TIMEOUT/u, fallbackStart: 165, maxLines: 28 }
   ],
   'runtime/src/controlled-tools.mjs': [
-    { label: 'web-circuit-breaker', anchor: /circuitBroken/u, fallbackStart: 1328, maxLines: 28 }
+    { label: 'web-thresholds-and-negative-cache', anchor: /const perUrlFailureThreshold\s*=/u, fallbackStart: 1258, maxLines: 36 },
+    { label: 'web-negative-cache-predicate', anchor: /const cacheableLookupResult\s*=/u, fallbackStart: 1303, maxLines: 24 },
+    { label: 'web-fetch-circuit-breaker', anchor: /priorFailure\.consecutiveFailures >= perUrlFailureThreshold/u, fallbackStart: 1365, maxLines: 26 }
   ]
 });
 
 const MAX_PRE_SLICED_SOURCE_FILES = 6;
 const MAX_PRE_SLICED_SOURCE_BYTES = 512 * 1024;
-const MAX_PRE_SLICED_TOTAL_CHARS = 7200;
+const MAX_PRE_SLICED_TOTAL_CHARS = 9200;
 
 const collectWorkspaceSourceContext = ({ toolSourceIndex, workspaceCwd, latestRunEventMs, redactor }) => {
   const modifiedSinceRunFiles = [];
@@ -445,6 +448,7 @@ export async function listDiagnosableTasks(options = {}) {
       ...(typeof err?.latestErrorCode === 'string' && err.latestErrorCode
         ? { latestErrorCode: redactDiagnosticText(err.latestErrorCode, redactor) }
         : {}),
+      ...(err?.selfHealedTransientOnly === true ? { selfHealedTransientOnly: true } : {}),
       ...(errorCodes.length > 0 ? { errorCodes } : {}),
       needsAttention
     };
@@ -1009,7 +1013,7 @@ const readCorrelatedDecisionTraces = async (decisionTracePath, runIdSet, redacto
   }
 };
 
-const buildNeighborSummary = (events, seq) => {
+const buildNeighborSummary = (events, seq, { ownActionFailedSeq, ownToolCallId, pairedActionFailedSeqs } = {}) => {
   if (!Array.isArray(events) || events.length === 0 || !Number.isInteger(seq)) return undefined;
   const idx = events.findIndex((evt) => evt.sequence === seq);
   if (idx < 0) return undefined;
@@ -1024,12 +1028,22 @@ const buildNeighborSummary = (events, seq) => {
         : '';
     return [evt.kind, tool, outcome].filter(Boolean).join(':');
   };
-  const prevTool = events.slice(0, idx).reverse().find((evt) =>
-    evt.kind === 'ToolInvocationCompleted' || evt.kind === 'ActionFailed' || evt.kind === 'ToolActionNotExecuted'
-  );
-  const nextTool = events.slice(idx + 1).find((evt) =>
-    evt.kind === 'ToolInvocationCompleted' || evt.kind === 'ActionFailed' || evt.kind === 'ToolActionNotExecuted'
-  );
+  const isCandidateNeighbor = (evt) => {
+    if (evt.kind !== 'ToolInvocationCompleted' && evt.kind !== 'ActionFailed' && evt.kind !== 'ToolActionNotExecuted') {
+      return false;
+    }
+    if (evt.kind === 'ActionFailed') {
+      if (Number.isInteger(ownActionFailedSeq) && evt.sequence === ownActionFailedSeq) return false;
+      if (pairedActionFailedSeqs?.has(evt.sequence)) return false;
+      if (ownToolCallId) {
+        const p = unwrapPayload(evt);
+        if (typeof p.toolCallId === 'string' && p.toolCallId.trim() === ownToolCallId) return false;
+      }
+    }
+    return true;
+  };
+  const prevTool = events.slice(0, idx).reverse().find(isCandidateNeighbor);
+  const nextTool = events.slice(idx + 1).find(isCandidateNeighbor);
   const prev = describe(prevTool ?? events[idx - 1]);
   const next = describe(nextTool ?? events[idx + 1]);
   if (!prev && !next) return undefined;
@@ -1098,6 +1112,11 @@ const hasExtraRawPayloadDetail = (rawEvent, surfaced = {}) => {
 };
 
 const buildRunFailureEvents = (runId, baseRun, events, redactor) => {
+  const pairedActionFailedSeqs = new Set(
+    (baseRun.actionFailures ?? [])
+      .filter((af) => Number.isInteger(af?.actionFailedSequence) && Number.isInteger(af?.toolCompletedSequence))
+      .map((af) => af.actionFailedSequence)
+  );
   const combined = [
     ...(baseRun.actionFailures ?? [])
       .filter((item) => !item?.expectedMiss)
@@ -1112,7 +1131,11 @@ const buildRunFailureEvents = (runId, baseRun, events, redactor) => {
     const sanitizedArgs = buildSanitizedFailureArgs(item, redactor);
     const rawMsg = item.failureSummary || item.message || item.decisionReason || item.outputTail || '';
     const errorMessage = rawMsg ? boundHead(redactDiagnosticText(String(rawMsg), redactor), 500) : undefined;
-    const neighborSummary = buildNeighborSummary(events, item.seq);
+    const neighborSummary = buildNeighborSummary(events, item.seq, {
+      ownActionFailedSeq: item.actionFailedSequence,
+      ownToolCallId: item.toolCallId,
+      pairedActionFailedSeqs
+    });
     const missingDetail = !item.errorCode
       && !item.decisionReason
       && !errorMessage
@@ -1146,6 +1169,8 @@ const buildRunFailureEvents = (runId, baseRun, events, redactor) => {
       ...(item.circuitBroken === true ? { circuitBroken: true } : {}),
       ...(Number.isInteger(item.consecutiveFailures) && item.consecutiveFailures >= 1 ? { consecutiveFailures: item.consecutiveFailures } : {}),
       ...(Number.isFinite(item.durationMs) ? { durationMs: item.durationMs } : {}),
+      ...(Number.isInteger(item.httpDurationMs) && item.httpDurationMs >= 0 ? { httpDurationMs: item.httpDurationMs } : {}),
+      ...(Number.isInteger(item.redirectHops) && item.redirectHops >= 1 ? { redirectHops: item.redirectHops } : {}),
       ...(errorMessage ? { errorMessage } : {}),
       ...(item.nextAction ? { nextAction: item.nextAction } : {}),
       ...(digestOnlyUnrecoverable ? { digestOnlyUnrecoverable: true } : {}),
@@ -1232,6 +1257,7 @@ export function analyzeWebNetworkFailures(failureEvents = []) {
   const hostCounts = new Map();
   const targetCounts = new Map();
   let timedOutCount = 0;
+  let challengeCount = 0;
   let circuitBrokenCount = 0;
   let missingUnderlyingCauseCount = 0;
 
@@ -1245,6 +1271,7 @@ export function analyzeWebNetworkFailures(failureEvents = []) {
       || evt.errorCode === 'EXECUTOR_NETWORK_TIMEOUT'
       || evt.errorCode === 'EXECUTION_TIMED_OUT';
     if (isTimedOut) timedOutCount += 1;
+    if (evt.errorCode === 'WEB_SOURCE_CHALLENGE') challengeCount += 1;
     if (evt.circuitBroken === true || evt.errorCode === 'WEB_URL_CIRCUIT_OPEN' || evt.errorCode === 'WEB_LOOKUP_FAILURE_BUDGET_EXCEEDED') {
       circuitBrokenCount += 1;
     }
@@ -1257,11 +1284,17 @@ export function analyzeWebNetworkFailures(failureEvents = []) {
   }
 
   const distinctHosts = [...hostCounts.keys()];
+  const repeatedHosts = [...hostCounts.entries()]
+    .filter(([, count]) => count >= 2)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([host, count]) => ({ host, count }));
   const repeatedTargets = [...targetCounts.entries()]
     .filter(([, count]) => count >= 2)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 6)
     .map(([target, count]) => ({ target, count }));
+  const allChallengeFailures = webEvents.length > 0 && challengeCount === webEvents.length;
 
   const degradedToSearchAndSucceeded = webEvents.length > 0
     && webEvents.every((evt) => typeof evt?.neighborSummary?.next === 'string' && evt.neighborSummary.next.endsWith(':OK'));
@@ -1271,8 +1304,11 @@ export function analyzeWebNetworkFailures(failureEvents = []) {
     distinctHostCount: distinctHosts.length,
     ...(distinctHosts.length > 0 ? { distinctHosts: distinctHosts.slice(0, 8) } : {}),
     timedOutCount,
+    challengeCount,
+    ...(allChallengeFailures ? { allChallengeFailures: true } : {}),
     circuitBrokenCount,
     missingUnderlyingCauseCount,
+    ...(repeatedHosts.length > 0 ? { repeatedHosts } : {}),
     ...(repeatedTargets.length > 0 ? { repeatedTargets } : {}),
     ...(degradedToSearchAndSucceeded ? { degradedToSearchAndSucceeded: true } : {}),
     multiHostFailureSuspected: distinctHosts.length >= 2,
@@ -1469,7 +1505,9 @@ const derivePreliminarySignals = (runs, executionRecords, hostLogs, failureEvent
     push(
       'WEB_MULTI_HOST_FAILURE_PATTERN',
       'MEDIUM',
-      `本次任务涉及 ${webDiag.distinctHostCount} 个不同外部域名联网失败（${(webDiag.distinctHosts ?? []).slice(0, 4).join(', ')}；超时 ${webDiag.timedOutCount} 次），需同时核查本机代理/DNS/TLS/默认超时阈值等共性环境因素，避免仅归咎于单一远端站点。`
+      webDiag.allChallengeFailures
+        ? `本次任务涉及 ${webDiag.distinctHostCount} 个不同外部域名返回 HTTP 403 反爬验证页（${(webDiag.distinctHosts ?? []).slice(0, 4).join(', ')}；超时 0 次），属第三方站点 WAF 共性拦截（若本机使用数据中心代理/VPN 出口会显著放大拦截概率），非 DNS/TLS 或超时缺陷。`
+        : `本次任务涉及 ${webDiag.distinctHostCount} 个不同外部域名联网失败（${(webDiag.distinctHosts ?? []).slice(0, 4).join(', ')}；超时 ${webDiag.timedOutCount} 次），需同时核查本机代理/DNS/TLS/默认超时阈值等共性环境因素，避免仅归咎于单一远端站点。`
     );
   }
   if (webDiag?.observabilityGapSuspected) {
@@ -1630,18 +1668,43 @@ export function deriveRsiSuggestions({
     if (hasWebNetworkFailure) {
       const webDiag = analyzeWebNetworkFailures(classifiedFailures);
       const webToolLabel = webHardActions[webHardActions.length - 1]?.tool || 'web.fetch';
-      push({
-        id: 'rsi-tool-contract-ergonomics',
-        dimension: 'TOOL_CONTRACT',
-        priority: 'HIGH',
-        title: `加固「${webToolLabel}」结构化错误留痕与可行动反馈`,
-        suggestion: `确保 ${webToolLabel} 失败时在轨迹与返回中完整透出 errorCode / httpStatus / timedOut / decisionReason 与下一步降级动作，区分策略拦截、超时与目标站不可达，避免模型盲目重复调用。`,
-        shortNote: `工具契约：${webToolLabel}完整透出错误码/状态码/拒因，防盲目重试并补单测。`,
-        targetSurface: 'runtime/src/tool-registry.mjs / runtime/src/web-lookup.mjs',
-        verificationProbe: '构造 HTTP 403/超时/未过审 URL 单测，断言轨迹与返回均保留结构化错误码且无敏感泄漏。',
-        sourceSignalCode: FAILURE_TAXONOMY.WEB_NETWORK_FAILURE
-      });
-      if ((webDiag?.repeatedTargets?.length ?? 0) > 0 && (webDiag?.circuitBrokenCount ?? 0) === 0) {
+      if ((webDiag?.missingUnderlyingCauseCount ?? 0) > 0) {
+        push({
+          id: 'rsi-tool-contract-ergonomics',
+          dimension: 'TOOL_CONTRACT',
+          priority: 'HIGH',
+          title: `加固「${webToolLabel}」结构化错误留痕与可行动反馈`,
+          suggestion: `确保 ${webToolLabel} 失败时在轨迹与返回中完整透出 errorCode / httpStatus / timedOut / decisionReason 与下一步降级动作，区分策略拦截、超时与目标站不可达，避免模型盲目重复调用。`,
+          shortNote: `工具契约：${webToolLabel}完整透出错误码/状态码/拒因，防盲目重试并补单测。`,
+          targetSurface: 'runtime/src/tool-registry.mjs / runtime/src/web-lookup.mjs',
+          verificationProbe: '构造 HTTP 403/超时/未过审 URL 单测，断言轨迹与返回均保留结构化错误码且无敏感泄漏。',
+          sourceSignalCode: FAILURE_TAXONOMY.WEB_NETWORK_FAILURE
+        });
+      }
+      if (webDiag?.allChallengeFailures) {
+        push({
+          id: 'rsi-web-challenge-domain-cooldown',
+          dimension: 'HARNESS_GUARD',
+          priority: 'HIGH',
+          title: '扩展反爬校验（WEB_SOURCE_CHALLENGE）同域跨 URL 冷却与搜索摘要收束',
+          suggestion: '当前源码已具备同 URL 负缓存与连续失败熔断，但未跨同域名其他路径共享反爬冷却；建议对返回 WEB_SOURCE_CHALLENGE 的站点按「同规范化域名+同错误类」共享冷却计数，并在多域名连续命中反爬时提示优先改用已有 web.search 摘要作答。',
+          shortNote: '联网护栏：扩展403反爬同域跨URL冷却，多站拦截引导web.search摘要收束并补单测。',
+          targetSurface: 'runtime/src/controlled-tools.mjs / runtime/src/web-lookup.mjs',
+          verificationProbe: '构造同域不同路径与双域名 403 challenge 单测，断言触发同域冷却与聚合降级提示且不误杀其他域名。',
+          sourceSignalCode: 'WEB_SOURCE_CHALLENGE'
+        });
+        push({
+          id: 'rsi-web-outcome-regression-guard',
+          dimension: 'VERIFIER_EVAL',
+          priority: 'MEDIUM',
+          title: '固化反爬/超时/不可达三类联网失败事件字段与换源恢复回归单测',
+          suggestion: '在 runtime 测试集中固化 WEB_SOURCE_CHALLENGE / WEB_REQUEST_TIMEOUT / WEB_SOURCE_UNAVAILABLE 三类情形下 ActionFailed 与 ToolInvocationCompleted 结构化字段一致性及同 URL 负缓存命中断言，防止后续演进回退。',
+          shortNote: '回归门禁：固化403反爬/超时/不可达事件字段与负缓存单测，防可观测性回退。',
+          targetSurface: 'runtime/test/task-diagnostics.test.mjs / runtime/test/web-lookup-fallback.test.mjs',
+          verificationProbe: '单测断言三类错误码、HTTP 状态与负缓存命中行为稳定且零敏感泄漏。',
+          sourceSignalCode: FAILURE_TAXONOMY.WEB_NETWORK_FAILURE
+        });
+      } else if ((webDiag?.repeatedTargets?.length ?? 0) > 0 && (webDiag?.circuitBrokenCount ?? 0) === 0) {
         push({
           id: 'rsi-web-lookup-resilience',
           dimension: 'HARNESS_GUARD',
@@ -1670,11 +1733,23 @@ export function deriveRsiSuggestions({
           id: 'rsi-web-lookup-resilience',
           dimension: 'HARNESS_GUARD',
           priority: 'MEDIUM',
-          title: '为联网取数增加同目标熔断与任务失败预算',
-          suggestion: '按同规范化 URL（或同域名+同错误类）连续失败 ≥2 次触发局部熔断并引导改走 web.search 或降级说明，同时设置单任务联网失败总预算；禁止按工具名一刀切熔断误杀多源检索，重试策略由运行时受控执行而非暴露自由 retry 参数。',
-          shortNote: '联网护栏：同URL连续失败≥2次熔断降级+总失败预算，避免误杀多源检索。',
-          targetSurface: 'runtime/src/web-lookup.mjs / runtime/src/plugins/task-runner.mjs',
-          verificationProbe: '注入同 URL 必然失败桩，断言第 3 次被熔断降级，同时不同 URL 的正常多源检索不受误杀。',
+          title: '扩展联网取数同域+错误类冷却与任务失败预算',
+          suggestion: '当前源码已实现同 URL 连续失败 ≥2 次熔断与任务级失败预算，建议进一步按「同域名+同错误类」共享冷却计数并引导改走 web.search 或降级说明；禁止按工具名一刀切熔断误杀多源检索，重试策略由运行时受控执行而非暴露自由 retry 参数。',
+          shortNote: '联网护栏：扩展同域+错误类冷却与任务预算，避免误杀多源检索。',
+          targetSurface: 'runtime/src/controlled-tools.mjs / runtime/src/web-lookup.mjs',
+          verificationProbe: '注入同域不同 URL 失败桩，断言触发同域冷却且不同域名正常检索不受误杀。',
+          sourceSignalCode: FAILURE_TAXONOMY.WEB_NETWORK_FAILURE
+        });
+      } else if (suggestions.length === 0) {
+        push({
+          id: 'rsi-web-outcome-regression-guard',
+          dimension: 'VERIFIER_EVAL',
+          priority: 'MEDIUM',
+          title: '固化反爬/超时/不可达三类联网失败事件字段与换源恢复回归单测',
+          suggestion: '在 runtime 测试集中固化 WEB_SOURCE_CHALLENGE / WEB_REQUEST_TIMEOUT / WEB_SOURCE_UNAVAILABLE 三类情形下 ActionFailed 与 ToolInvocationCompleted 结构化字段一致性及同 URL 负缓存命中断言，防止后续演进回退。',
+          shortNote: '回归门禁：固化403反爬/超时/不可达事件字段与负缓存单测，防可观测性回退。',
+          targetSurface: 'runtime/test/task-diagnostics.test.mjs / runtime/test/web-lookup-fallback.test.mjs',
+          verificationProbe: '单测断言三类错误码、HTTP 状态与负缓存命中行为稳定且零敏感泄漏。',
           sourceSignalCode: FAILURE_TAXONOMY.WEB_NETWORK_FAILURE
         });
       }
@@ -2169,6 +2244,21 @@ export async function collectTaskDiagnosticBundle(options = {}) {
     byTaxonomy[evt.taxonomy] = (byTaxonomy[evt.taxonomy] ?? 0) + 1;
     if (evt.isPolicyBlock) policyBlockCount += 1;
   }
+  const degradedFallbacks = enrichedRuns.flatMap((r) =>
+    (r.actionFailures ?? [])
+      .filter((item) => item.degradedFallback === true)
+      .map((item) => redactDiagnosticValue({
+        runId: r.runId,
+        actionFailedSequence: item.actionFailedSequence,
+        ...(Number.isInteger(item.toolCompletedSequence) ? { toolCompletedSequence: item.toolCompletedSequence } : {}),
+        tool: item.tool,
+        ...(item.failedEngine ? { failedEngine: item.failedEngine } : {}),
+        ...(item.recoveredEngine ? { recoveredEngine: item.recoveredEngine } : {}),
+        ...(item.failedHost ? { failedHost: item.failedHost } : {}),
+        ...(item.fallbackErrorCode || item.errorCode ? { errorCode: item.fallbackErrorCode || item.errorCode } : {}),
+        ...(item.timedOut === true ? { timedOut: true } : {})
+      }, redactor))
+  ).slice(0, 6);
   const degradedFallbackCount = enrichedRuns.reduce(
     (sum, r) => sum + (r.actionFailures ?? []).filter((item) => item.degradedFallback === true).length,
     0
@@ -2188,6 +2278,7 @@ export async function collectTaskDiagnosticBundle(options = {}) {
     unmatchedToolFailureCount,
     expectedMissCount,
     ...(degradedFallbackCount > 0 ? { degradedFallbackCount } : {}),
+    ...(degradedFallbacks.length > 0 ? { degradedFallbacks } : {}),
     policyBlockCount,
     hardFailureCount: base.totalHardFailures,
     ...(Object.keys(byTaxonomy).length > 0 ? { byTaxonomy } : {}),
@@ -2375,6 +2466,15 @@ const summarizeOfflineFinalVerdict = (bundle) => {
     return {
       nature: '可代码修复（DDA Runtime / 宿主运行异常）',
       shortNote: compactHandTypeLine(`${code}${phase}：${msg}`, HAND_TYPE_MAX_CHARS)
+    };
+  }
+
+  const allRunsCompletedCleanly = runs.length > 0
+    && runs.every((r) => ['SUCCEEDED', 'COMPLETED'].includes(String(r?.state ?? '').toUpperCase()) && !r?.taskFailed);
+  if (allRunsCompletedCleanly && !hasDdaInternalFailure && evidence?.webNetworkDiagnostics?.allChallengeFailures === true) {
+    return {
+      nature: '不可代码修复（外部站点 HTTP 403 反爬验证页，运行时已换源/降级自愈成功）',
+      shortNote: compactHandTypeLine('无需改代码：外部站点返回403反爬验证页，已自动换源完成任务。', HAND_TYPE_MAX_CHARS)
     };
   }
 
@@ -2569,6 +2669,8 @@ export function renderOfflineHandoffReport(bundle) {
         ...(evt.causeCode ? { causeCode: evt.causeCode } : {}),
         ...(evt.timedOut === true ? { timedOut: true } : {}),
         ...(Number.isInteger(evt.timeoutMs) ? { timeoutMs: evt.timeoutMs } : {}),
+        ...(Number.isInteger(evt.httpDurationMs) && evt.httpDurationMs >= 0 ? { httpDurationMs: evt.httpDurationMs } : {}),
+        ...(Number.isInteger(evt.redirectHops) && evt.redirectHops >= 1 ? { redirectHops: evt.redirectHops } : {}),
         ...(evt.circuitBroken === true ? { circuitBroken: true } : {}),
         ...(evt.decisionReason ? { decisionReason: evt.decisionReason } : {}),
         ...(Number.isInteger(evt.httpStatus) ? { httpStatus: evt.httpStatus } : {}),
@@ -2743,6 +2845,56 @@ export function validateAndNormalizeDiagnosisReport(markdown, bundle = {}) {
     }
   }
 
+  // 4d. Reconcile correlator-flagged RSI contradiction in section 7 against the final hand-typeable RSI line.
+  const corrHeadingMatch = /(?:^|\r?\n)##\s*7\.\s*[^\r\n]*/u.exec(text);
+  const finalHeadingForRsi = /(\r?\n|^)##\s*最终结论[^\r\n]*/u.exec(text);
+  if (corrHeadingMatch && finalHeadingForRsi && corrHeadingMatch.index < finalHeadingForRsi.index) {
+    const corrSection = text.slice(corrHeadingMatch.index, finalHeadingForRsi.index);
+    if (/手打\s*RSI[^\r\n]*(?:矛盾|已实现|已具备|重复)/u.test(corrSection)) {
+      const explicitCalib = /^[ \t]*(?:[-*•]\s*)?\*{0,2}建议手打\s*RSI\s*校准\*{0,2}[：:]\s*([^\r\n]+)$/mu.exec(corrSection);
+      const rewriteMatch = /建议改写为[「“"]([^」”"\r\n]+)[」”"]/u.exec(corrSection);
+      const rawCalib = explicitCalib?.[1] ?? rewriteMatch?.[1];
+      const calibratedRsi = rawCalib
+        ? compactHandTypeLine(rawCalib.replace(/^`+|`+$/gu, '').trim(), HAND_TYPE_RSI_MAX_CHARS)
+        : '';
+      if (calibratedRsi) {
+        const finalPart = text.slice(finalHeadingForRsi.index);
+        const rsiLineRe = /^(- \*\*手打\s*RSI\s*改进\*\*(?:（[^）]*）)?[：:]\s*)(.+)$/mu;
+        if (rsiLineRe.test(finalPart)) {
+          const updatedFinal = finalPart.replace(rsiLineRe, `$1${calibratedRsi}`);
+          const updatedCorr = corrSection
+            .replace(/有矛盾[^。\r\n]*建议改写为[「“"][^」”"\r\n]+[」”"]/u, `已按源码契约校准末尾手打 RSI 改进为「${calibratedRsi}」`)
+            .replace(/^[ \t]*(?:[-*•]\s*)?\*{0,2}建议手打\s*RSI\s*校准\*{0,2}[：:][^\r\n]*(?:\r?\n)?/gmu, '');
+          text = text.slice(0, corrHeadingMatch.index) + updatedCorr + updatedFinal;
+          warnings.push('RECONCILED_CORRELATOR_RSI_CONTRADICTION');
+        }
+      }
+    }
+  }
+
+  // 4e. Normalize duplicate single-URL negative-cache or errorCode-exposure RSI summaries
+  // when all web failures are fully observed WEB_SOURCE_CHALLENGE responses.
+  if (webDiag?.allChallengeFailures === true && (webDiag.missingUnderlyingCauseCount ?? 0) === 0
+    && typeof bundle?.rsiShortNote === 'string' && bundle.rsiShortNote.trim()) {
+    const finalMatchForDup = /(\r?\n|^)##\s*最终结论[^\r\n]*/u.exec(text);
+    if (finalMatchForDup && typeof finalMatchForDup.index === 'number') {
+      const finalPart = text.slice(finalMatchForDup.index);
+      const rsiLineRe = /^(- \*\*手打\s*RSI\s*改进\*\*(?:（[^）]*）)?[：:]\s*)(.+)$/mu;
+      const rsiLineMatch = rsiLineRe.exec(finalPart);
+      const rsiVal = rsiLineMatch?.[2] ?? '';
+      const duplicatesNegCache = /(?:记|写入|增加|补)?(?:URL级)?负缓存/u.test(rsiVal)
+        && !/同域|跨\s*URL|同主机|domain|host/iu.test(rsiVal);
+      const duplicatesErrorCode = /(?:补齐|透出).*(?:错误码|errorCode)/iu.test(rsiVal);
+      if (rsiLineMatch && (duplicatesNegCache || duplicatesErrorCode)) {
+        const calibrated = compactHandTypeLine(bundle.rsiShortNote, HAND_TYPE_RSI_MAX_CHARS);
+        if (calibrated) {
+          text = text.slice(0, finalMatchForDup.index) + finalPart.replace(rsiLineRe, `$1${calibrated}`);
+          warnings.push('CALIBRATED_DUPLICATE_CAPABILITY_RSI_SUMMARY');
+        }
+      }
+    }
+  }
+
   // 5. Attach a compact redacted minimal repro block when evidence is CONFIRMED and none is present.
   if (evidence?.level === 'CONFIRMED' && failureEvents.length > 0
     && !/(?:脱敏最小复现|sanitizedArgs|最小复现样本)/u.test(text)) {
@@ -2760,6 +2912,8 @@ export function validateAndNormalizeDiagnosisReport(markdown, bundle = {}) {
           ...(evt.causeCode ? { causeCode: evt.causeCode } : {}),
           ...(evt.timedOut === true ? { timedOut: true } : {}),
           ...(Number.isInteger(evt.timeoutMs) ? { timeoutMs: evt.timeoutMs } : {}),
+          ...(Number.isInteger(evt.httpDurationMs) && evt.httpDurationMs >= 0 ? { httpDurationMs: evt.httpDurationMs } : {}),
+          ...(Number.isInteger(evt.redirectHops) && evt.redirectHops >= 1 ? { redirectHops: evt.redirectHops } : {}),
           ...(evt.circuitBroken === true ? { circuitBroken: true } : {}),
           ...(evt.decisionReason ? { decisionReason: evt.decisionReason } : {}),
           ...(Number.isInteger(evt.httpStatus) ? { httpStatus: evt.httpStatus } : {}),

@@ -5,6 +5,7 @@ import { runDramaCommand } from '../drama-tools.mjs';
 import { runSkillCommand } from '../skill-tools.mjs';
 import { runCouncilCommand } from '../council-tools.mjs';
 import { runConnectorCommand } from '../connector-tools.mjs';
+import { runScheduleCommand } from '../schedule-tools.mjs';
 import { runSupervisionCommand } from '../task-supervision.mjs';
 import {
   currentArgs,
@@ -67,6 +68,8 @@ export const IN_PROCESS_SAFE_COMMANDS = Object.freeze(new Set([
   'councils',
   'connector',
   'connectors',
+  'schedule',
+  'schedules',
   'evolution',
   'evolutions',
   'snapshot'
@@ -81,6 +84,7 @@ async function executeHostCommand(cmd) {
   if (cmd === 'skill' || cmd === 'skills') return runSkillCommand();
   if (cmd === 'council' || cmd === 'councils') return runCouncilCommand();
   if (cmd === 'connector' || cmd === 'connectors') return runConnectorCommand();
+  if (cmd === 'schedule' || cmd === 'schedules') return runScheduleCommand();
   if (cmd === 'task') {
     const { runTask } = await import('./task-orchestrator.mjs');
     return runTask();

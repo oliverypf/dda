@@ -118,9 +118,49 @@ test('a re-armed gate still fails closed when no approval mechanism exists at al
 test('a passing verdict keeps the prior host-policy auto-approval for a safe pre-set action', async () => {
   const { requestApproval, calls } = hostApproval({ hasLiveApprover: false });
   const { registry, effects } = await controlledRegistry({ requestApproval, verifierStatus: 'PASS' });
-  const result = await registry.invoke('shell.execute', { command: 'node', args: ['-e', 'process.stdout.write("ok")'] }, { toolCallId: 'call-e', argumentsDigest: 'digest-e' });
+  const result = await registry.invoke('shell.execute', { command: 'node', args: ['scripts/check.mjs'] }, { toolCallId: 'call-e', argumentsDigest: 'digest-e' });
   assert.equal(result.ok, true);
   assert.deepEqual(effects, ['shell']);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].requireApproval, false, 'a safe action after a clean verification must not be forced into approval');
+});
+
+test('FULL_ACCESS skips non-mandatory verifier reapproval while mandatory escalations still require approval', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'hmcodex-verifier-reapproval-full-'));
+  const monitor = new RuntimeSafetyMonitor({ mode: EXECUTION_MODES.CONTROLLED, workspaceRoot: root });
+  const executor = {
+    async shell() { return { ok: true, stdout: '', stderr: '', timedOut: false, aborted: false, truncated: false, action: 'shell', cwd: '' }; },
+    async writeFile() { return { ok: true, action: 'write_file', path: 'x', bytesWritten: 1, contentDigest: 'sha256:' + '0'.repeat(64) }; },
+    async test() { return { ok: true, stdout: '', stderr: '', timedOut: false, aborted: false, truncated: false, action: 'test', cwd: '' }; }
+  };
+  let currentGate = { requireApproval: true, reasonCodes: ['VERIFIER_UNCERTAIN'] };
+  const calls = [];
+  const registry = new ToolRegistry({ allowSideEffects: true });
+  registerExecutorTools(registry, executor, {
+    leaseProvider: createExplicitLeaseProvider({
+      monitor,
+      capabilities: [CAPABILITIES.SHELL],
+      commands: ['node'],
+      getWorkspaceAccessMode: async () => 'FULL_ACCESS',
+      gateDecisionFor: () => currentGate,
+      requestApproval: async ({ requireApproval, mandatoryApproval, policyReasonCodes }) => {
+        calls.push({ requireApproval, mandatoryApproval, policyReasonCodes });
+        return true;
+      }
+    })
+  });
+
+  for (const code of ['VERIFIER_UNCERTAIN', 'VERIFIER_STALLED']) {
+    currentGate = { requireApproval: true, reasonCodes: [code] };
+    const res = await registry.invoke('shell.execute', { command: 'node', args: ['-e', '1'] }, { toolCallId: `call-${code}` });
+    assert.equal(res.ok, true);
+    assert.equal(calls.at(-1).requireApproval, false, `${code} must not force approval under FULL_ACCESS`);
+    assert.equal(calls.at(-1).mandatoryApproval, false);
+  }
+
+  currentGate = { requireApproval: true, mandatoryApproval: true, reasonCodes: ['SECRET_READ_EXFIL_ESCALATION'] };
+  const escalated = await registry.invoke('shell.execute', { command: 'node', args: ['-e', '1'] }, { toolCallId: 'call-secret' });
+  assert.equal(escalated.ok, true);
+  assert.equal(calls.at(-1).requireApproval, true, 'mandatory escalation must still require approval under FULL_ACCESS');
+  assert.equal(calls.at(-1).mandatoryApproval, true);
 });

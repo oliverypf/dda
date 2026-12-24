@@ -12,6 +12,8 @@ import type {
 } from './models';
 import type { ComposerImageAttachment } from './image-attachments';
 import { sameWorkspaceRoot } from './workspace';
+import { splitCompleteInlineThinking } from './thinking-stream';
+import { isConversationTimelineItem } from './timeline-visibility';
 
 const makeId = (prefix: string, nowMs = Date.now()): string =>
   `${prefix}-${nowMs}-${Math.random().toString(36).slice(2, 9)}`;
@@ -500,23 +502,162 @@ export const completeStreamingResponses = (
 export const discardStreamingTail = (
   model: HarnessReadModel,
   itemId: string,
-  chars: number
+  chars: number,
+  options?: { dropIfEmpty?: boolean }
 ): HarnessReadModel => {
   if (!Number.isFinite(chars) || chars <= 0) return model;
   const index = model.timeline.findIndex((item) => item.itemId === itemId);
   if (index < 0) return model;
   const current = model.timeline[index];
   if (current.status !== 'STREAMING') return model;
+  const nextBody = current.body.slice(0, Math.max(0, current.body.length - chars));
   const nextTimeline = model.timeline.slice();
-  nextTimeline[index] = {
-    ...current,
-    body: current.body.slice(0, Math.max(0, current.body.length - chars))
-  };
+  if (options?.dropIfEmpty && nextBody.trim().length === 0) {
+    nextTimeline.splice(index, 1);
+  } else {
+    nextTimeline[index] = {
+      ...current,
+      body: nextBody
+    };
+  }
   return {
     ...model,
     projectionVersion: model.projectionVersion + 1,
     timeline: nextTimeline
   };
+};
+
+export interface SettleFinalTaskResponseOptions {
+  localRunId: string;
+  runtimeRunId?: string;
+  rawText: string;
+  streamObserved: boolean;
+  nowMs?: number;
+  modelLabel?: string;
+}
+
+/**
+ * Reconcile a settled run's final response against streamed timeline items
+ * without duplicating replies when hidden STATUS rows (such as harness.progress)
+ * arrive after the streamed answer or when a caller settles a background run.
+ */
+export const settleFinalTaskResponse = (
+  model: HarnessReadModel,
+  options: SettleFinalTaskResponseOptions
+): HarnessReadModel => {
+  const now = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) && options.nowMs > 0
+    ? options.nowMs
+    : Date.now();
+  let next = completeAllStreamingThinking(model, options.runtimeRunId, now);
+  next = completeStreamingResponses(next, options.runtimeRunId);
+
+  const withoutEmptyPlaceholders = next.timeline.filter((item) => !(
+    item.kind === 'AGENT'
+    && !item.thinking
+    && item.itemId !== 'welcome'
+    && !item.body.trim()
+    && (!options.runtimeRunId || item.runId === options.runtimeRunId)
+  ));
+  if (withoutEmptyPlaceholders.length !== next.timeline.length) {
+    next = {
+      ...next,
+      projectionVersion: next.projectionVersion + 1,
+      timeline: withoutEmptyPlaceholders
+    };
+  }
+
+  const splitFinal = splitCompleteInlineThinking(options.rawText ?? '');
+  const visibleText = splitFinal.visibleText || (options.rawText ?? '');
+  const finalVisibleTrimmed = visibleText.trim();
+
+  const findLastUserIndex = (timeline: readonly TimelineItem[]): number => {
+    for (let i = timeline.length - 1; i >= 0; i -= 1) {
+      const item = timeline[i];
+      if (item.kind === 'USER' && (!options.runtimeRunId || !item.runId || item.runId === options.runtimeRunId)) {
+        return i;
+      }
+    }
+    return -1;
+  };
+
+  const lastUserIndex = findLastUserIndex(next.timeline);
+  const belongsToCurrentRun = (item: TimelineItem, index: number): boolean =>
+    options.runtimeRunId ? item.runId === options.runtimeRunId : index > lastUserIndex;
+
+  let lastVisibleAgentIndex = -1;
+  let lastVisibleConvNonAgentIndex = -1;
+  for (let i = 0; i < next.timeline.length; i += 1) {
+    const item = next.timeline[i];
+    if (!belongsToCurrentRun(item, i)) continue;
+    if (item.kind === 'AGENT' && !item.thinking && item.itemId !== 'welcome' && item.body.trim().length > 0) {
+      lastVisibleAgentIndex = i;
+    } else if (item.kind !== 'USER' && item.kind !== 'AGENT' && !item.thinking && isConversationTimelineItem(item)) {
+      lastVisibleConvNonAgentIndex = i;
+    }
+  }
+
+  if (!options.streamObserved && lastVisibleAgentIndex < 0) {
+    if (splitFinal.thinkingText && !next.timeline.some((item, i) => belongsToCurrentRun(item, i) && Boolean(item.thinking))) {
+      next = upsertStreamingThinking(next, `${options.localRunId}-thinking-final`, splitFinal.thinkingText, {
+        complete: true,
+        runId: options.runtimeRunId,
+        label: '思考过程',
+        nowMs: now
+      });
+    }
+    if (finalVisibleTrimmed) {
+      next = upsertStreamingAgent(next, `${options.localRunId}-response`, visibleText, true, options.runtimeRunId, now);
+    }
+  } else if (finalVisibleTrimmed) {
+    if (lastVisibleAgentIndex < 0) {
+      next = upsertStreamingAgent(next, `${options.localRunId}-response-final`, finalVisibleTrimmed, true, options.runtimeRunId, now);
+    } else if (lastVisibleAgentIndex < lastVisibleConvNonAgentIndex) {
+      if (next.timeline[lastVisibleAgentIndex].body.trim() !== finalVisibleTrimmed) {
+        next = upsertStreamingAgent(next, `${options.localRunId}-response-final`, finalVisibleTrimmed, true, options.runtimeRunId, now);
+      }
+    } else {
+      const existing = next.timeline[lastVisibleAgentIndex];
+      const existingTrimmed = existing.body.trim();
+      if (existingTrimmed !== finalVisibleTrimmed && finalVisibleTrimmed.startsWith(existingTrimmed)) {
+        const nextTimeline = next.timeline.slice();
+        nextTimeline[lastVisibleAgentIndex] = { ...existing, body: visibleText, status: 'COMPLETE' };
+        next = {
+          ...next,
+          projectionVersion: next.projectionVersion + 1,
+          timeline: nextTimeline
+        };
+      }
+    }
+  }
+
+  if (options.modelLabel) {
+    const updatedLastUserIndex = findLastUserIndex(next.timeline);
+    let stamped = false;
+    const stampedTimeline = next.timeline.map((item, i) => {
+      if (
+        item.kind === 'AGENT'
+        && !item.thinking
+        && !item.modelLabel
+        && item.itemId !== 'welcome'
+        && (options.runtimeRunId
+          ? (item.runId ? item.runId === options.runtimeRunId : i > updatedLastUserIndex)
+          : i > updatedLastUserIndex)
+      ) {
+        stamped = true;
+        return { ...item, modelLabel: options.modelLabel };
+      }
+      return item;
+    });
+    if (stamped) {
+      next = {
+        ...next,
+        projectionVersion: next.projectionVersion + 1,
+        timeline: stampedTimeline
+      };
+    }
+  }
+
+  return next;
 };
 
 export const setWorkspace = (

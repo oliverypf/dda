@@ -24,7 +24,7 @@ import { createInterface } from 'node:readline';
 import { basename, dirname, join, resolve, isAbsolute, relative } from 'node:path';
 import { planFailureFacts } from '../plan-failure-facts.mjs';
 import { defaultModelConfigPath, isDecisionPlaneConfigured, loadModelConfig, resolveDecisionConfig, resolveModelConfig, resolveModelReasoningEffort } from '../model-config.mjs';
-import { isCouncilManagementPrompt, isReadonlyTaskDiagnosticsPrompt, isSkillManagementPrompt, isTaskDiagnosticsPrompt, resolveRoleWorkflows } from '../role-workflows.mjs';
+import { isCouncilManagementPrompt, isReadonlyTaskDiagnosticsPrompt, isScheduleManagementPrompt, isSkillManagementPrompt, isTaskDiagnosticsPrompt, resolveRoleWorkflows } from '../role-workflows.mjs';
 import { logger } from '../logger.mjs';
 import { createTrajectoryStore, sha256Digest } from '../trajectory-store.mjs';
 import { createGitAuditStore } from '../git-audit-store.mjs';
@@ -86,7 +86,7 @@ import { assessStorageCapacity, DEFAULT_MAX_BYTES } from '../storage-capacity.mj
 import { createDecisionEngine } from '../decision/engine.mjs';
 import { createJevClient } from '../decision/jev-client.mjs';
 import { arg, argValue, argValuesAll, capabilityNames, command, csv, currentEventOutput, executionMode, hasFlag, hostRunState, modelOverridesFromArgs, normalizeTaskSessionId, parseBoolean, parseNetworkTargets, writeStdout } from './cli-args-and-commands.mjs';
-import { auditSigningOptions, boundedBuildTestReport, boundedReconciledRecords, boundedToolCommandFields, boundedVerificationChecks, defaultDecisionTraceStore, defaultEvolutionEvaluationStore, defaultEvolutionStore, defaultFeedbackStore, defaultGitAuditStore, defaultHarnessEventStore, defaultMemoryStore, defaultModelEgressStore, defaultModelRegistryStore, defaultPluginGovernanceStore, defaultPluginRoot, defaultProfileStore, defaultSkillsDir, defaultCouncilsDir, defaultThreadStore, defaultTrajectoryStore, manifests, safeRuntimeMessage, taskHarnessEventStore, trajectoryErrorPayload } from './session-environment.mjs';
+import { auditSigningOptions, boundedBuildTestReport, boundedReconciledRecords, boundedToolCommandFields, boundedVerificationChecks, defaultDecisionTraceStore, defaultEvolutionEvaluationStore, defaultEvolutionStore, defaultFeedbackStore, defaultGitAuditStore, defaultHarnessEventStore, defaultMemoryStore, defaultModelEgressStore, defaultModelRegistryStore, defaultPluginGovernanceStore, defaultPluginRoot, defaultProfileStore, defaultSchedulesStore, defaultSkillsDir, defaultCouncilsDir, defaultThreadStore, defaultTrajectoryStore, manifests, safeRuntimeMessage, taskHarnessEventStore, trajectoryErrorPayload } from './session-environment.mjs';
 import { createRunTaintState, formatActionGateDenialDetail, resolveAllowedCommandPathScope, resolveEffectiveToolGate } from './deterministic-gate.mjs';
 import { createTaskGitAudit } from './task-git-audit.mjs';
 import { createTaskDecisionRecorder } from './task-decision-recorder.mjs';
@@ -264,10 +264,11 @@ export async function runTask() {
     // workspace effects when it asks for approval or is unavailable.
     // A real Jev ALLOW is returned too, so an executable outside the session
     // list can run once. Fallback and safety elevations are not an ALLOW.
-    const mandatoryApproval = verifierReapproval.active === true
-      || context?.kernelEffect?.requireApproval === true
+    const mandatoryApproval = context?.kernelEffect?.requireApproval === true
       || entry?.mandatoryApproval === true;
-    const requireApproval = mandatoryApproval || entry?.requireApproval === true;
+    const requireApproval = mandatoryApproval
+      || verifierReapproval.active === true
+      || entry?.requireApproval === true;
     const candidate = {
       reasonCodes: [
         ...(entry?.reasonCodes ?? []),
@@ -1285,6 +1286,8 @@ export async function runTask() {
     emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'SKILL_MANAGEMENT_REQUIRED' });
   } else if (isCouncilManagementPrompt(prompt)) {
     emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'COUNCIL_MANAGEMENT_REQUIRED' });
+  } else if (isScheduleManagementPrompt(prompt)) {
+    emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'SCHEDULE_MANAGEMENT_REQUIRED' });
   } else if (isTaskDiagnosticsPrompt(prompt)) {
     executionProfileId = EXECUTION_PROFILE_READONLY;
     emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'TASK_DIAGNOSTICS_READONLY' });
@@ -1442,6 +1445,7 @@ export async function runTask() {
   const pluginRoot = arg('--plugin-root', process.env.DDA_PLUGIN_ROOT ?? defaultPluginRoot());
   const skillsDir = arg('--skills-dir', process.env.DDA_SKILLS_DIR ?? defaultSkillsDir());
   const councilsDir = arg('--councils-dir', process.env.DDA_COUNCILS_DIR ?? defaultCouncilsDir());
+  const schedulesPath = arg('--schedules-path', process.env.DDA_SCHEDULES_PATH ?? defaultSchedulesStore());
   const runtimeStorePaths = [
     trajectoryPath,
     ...(attachmentStorePath ? ['goals', 'responses', 'images', 'thinking', 'turn-prefixes', 'continuations'].map(kind => attachmentStorePath + '.' + kind) : []),
@@ -1459,7 +1463,8 @@ export async function runTask() {
     pluginGovernanceStore,
     pluginRoot,
     skillsDir,
-    councilsDir
+    councilsDir,
+    schedulesPath
   ].filter((value) => typeof value === 'string' && value.trim());
   const leaseTtlRaw = arg('--lease-ttl-ms', process.env.DDA_LEASE_TTL_MS);
   const leaseTtlMs = leaseTtlRaw === undefined ? undefined : Number(leaseTtlRaw);
@@ -1523,6 +1528,7 @@ export async function runTask() {
     pluginRoot,
     skillsDir,
     councilsDir,
+    schedulesPath,
     diagnosticStores: {
       harnessPath: harnessEventStorePath,
       threadPath,
@@ -2058,6 +2064,7 @@ export async function runTask() {
             if (call.name === 'subagent.wait' || call.name === 'subagent.followup' || call.name === 'subagent.interrupt'
               || call.name === 'council.convene' || call.name === 'council.read_transcript'
               || call.name === 'council.list' || call.name === 'council.get'
+              || call.name === 'schedule.list' || call.name === 'schedule.get'
               || call.name === 'diagnostics.list_tasks' || call.name === 'diagnostics.inspect_task'
               || call.name === 'diagnostics.get_event_detail'
               || call.name === 'diagnostics.read_process_log' || call.name === 'diagnostics.read_host_logs'
@@ -2357,7 +2364,7 @@ export async function runTask() {
               const gateEntry = {
                 requireApproval: true,
                 reasonCodes: [toolGateRaw.reasonCode].filter((code) => typeof code === 'string'),
-                ...(workspaceApprovalRequired ? { mandatoryApproval: true } : {}),
+                ...(workspaceApprovalRequired || effectiveToolGateRaw.mandatoryEscalation === true ? { mandatoryApproval: true } : {}),
                 reasonCode: toolGate.reasonCode ?? 'JEV_ACTION_GATE_REQUIRE_APPROVAL'
               };
               activeGateDecisions().set(call.id, gateEntry);

@@ -1151,3 +1151,227 @@ test('collectTaskDiagnosticBundle pre-slices governed workspace toolSourceSnippe
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('multi-host WEB_SOURCE_CHALLENGE uses exact toolCallId pairing, surfaces httpDurationMs/redirectHops/degradedFallbacks, cleans neighborSummary, pre-slices thresholds & negative cache, routes domain cooldown RSI, reconciles contradictions, and marks selfHealedTransientOnly', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-task-diag-jepa-'));
+  const dbPath = join(dir, 'hmcodex.db');
+  const threadPath = join(dir, 'threads.json');
+  const trajectoryPath = join(dir, 'trajectory.jsonl');
+  const logDir = join(dir, 'logs');
+  await mkdir(logDir, { recursive: true });
+  try {
+    const eventStore = createHarnessEventStore({ storagePath: dbPath });
+    const trajectory = createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
+    const threads = createThreadStore({ storagePath: threadPath, eventStore });
+    const repoRoot = join(new URL('../..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/u, '$1'));
+
+    const threadChallenge = await threads.create({
+      title: 'JEPA是什么，为什么这么多人关注',
+      cwd: repoRoot
+    });
+    await threads.setState(threadChallenge.id, 'COMPLETED');
+    const runId = 'run-jepa-challenge-001';
+    await threads.attachRun(threadChallenge.id, { runId, sessionId: 'sess-jepa-1' });
+    await trajectory.append({ runId, kind: 'TaskRunCreated', payload: { threadId: threadChallenge.id } });
+
+    // 1. web.search internal degraded fallback: Exa fails -> Bing succeeds (same toolCallId)
+    await trajectory.append({
+      runId,
+      kind: 'ActionFailed',
+      payload: {
+        capability: 'network.request',
+        toolName: 'web.search',
+        toolCallId: 'call-search-1',
+        searchEngine: 'exa',
+        host: 'mcp.exa.ai',
+        errorCode: 'EXECUTOR_NETWORK_TIMEOUT',
+        timedOut: true,
+        httpDurationMs: 12000
+      }
+    });
+    await trajectory.append({
+      runId,
+      kind: 'ToolInvocationCompleted',
+      payload: {
+        name: 'web.search',
+        toolCallId: 'call-search-1',
+        ok: true,
+        engine: 'bing',
+        query: 'JEPA world models',
+        httpDurationMs: 920,
+        durationMs: 13010
+      }
+    });
+
+    // 2. First web.fetch HTTP 403 challenge with redirectHops=1 and outer durationMs > 12000 while httpDurationMs is fast
+    await trajectory.append({
+      runId,
+      kind: 'ActionFailed',
+      payload: {
+        capability: 'network.request',
+        toolName: 'web.fetch',
+        toolCallId: 'call-fetch-1',
+        host: 'www.turingpost.com',
+        httpStatus: 403,
+        errorCode: 'WEB_SOURCE_CHALLENGE',
+        httpDurationMs: 850,
+        redirectHops: 1
+      }
+    });
+    await trajectory.append({
+      runId,
+      kind: 'ToolInvocationCompleted',
+      payload: {
+        name: 'web.fetch',
+        toolCallId: 'call-fetch-1',
+        ok: false,
+        url: 'https://www.turingpost.com/p/jepa-world-models-2026',
+        httpStatus: 403,
+        errorCode: 'WEB_SOURCE_CHALLENGE',
+        message: 'The source returned a verification page. Switch to another source.',
+        nextAction: 'TRY_ANOTHER_WEB_SOURCE',
+        consecutiveFailures: 1,
+        httpDurationMs: 850,
+        redirectHops: 1,
+        durationMs: 12438
+      }
+    });
+
+    // 3. Second distinct-host web.fetch HTTP 403 challenge followed by successful third source
+    await trajectory.append({
+      runId,
+      kind: 'ActionFailed',
+      payload: {
+        capability: 'network.request',
+        toolName: 'web.fetch',
+        toolCallId: 'call-fetch-2',
+        host: 'techcrunch.com',
+        httpStatus: 403,
+        errorCode: 'WEB_SOURCE_CHALLENGE',
+        httpDurationMs: 420
+      }
+    });
+    await trajectory.append({
+      runId,
+      kind: 'ToolInvocationCompleted',
+      payload: {
+        name: 'web.fetch',
+        toolCallId: 'call-fetch-2',
+        ok: false,
+        url: 'https://techcrunch.com/2026/03/09/yann-lecuns-ami-labs-raises-1-03-billion-to-build-world-models/',
+        httpStatus: 403,
+        errorCode: 'WEB_SOURCE_CHALLENGE',
+        message: 'The source returned a verification page. Switch to another source.',
+        nextAction: 'TRY_ANOTHER_WEB_SOURCE',
+        consecutiveFailures: 1,
+        httpDurationMs: 420,
+        durationMs: 2331
+      }
+    });
+    await trajectory.append({
+      runId,
+      kind: 'ToolInvocationCompleted',
+      payload: {
+        name: 'web.fetch',
+        toolCallId: 'call-fetch-3',
+        ok: true,
+        url: 'https://ai.meta.com/research/jepa/',
+        durationMs: 640
+      }
+    });
+    await trajectory.append({ runId, kind: 'TaskRunCompleted', payload: { outcomeStatus: 'SUCCEEDED' } });
+
+    // Contrast thread with shell failure must NOT be flagged selfHealedTransientOnly
+    const threadShell = await threads.create({
+      title: '构建失败任务',
+      cwd: repoRoot
+    });
+    await threads.setState(threadShell.id, 'COMPLETED');
+    const runShell = 'run-shell-not-self-healed';
+    await threads.attachRun(threadShell.id, { runId: runShell, sessionId: 'sess-shell-1' });
+    await trajectory.append({ runId: runShell, kind: 'TaskRunCreated', payload: { threadId: threadShell.id } });
+    await trajectory.append({
+      runId: runShell,
+      kind: 'ToolInvocationCompleted',
+      payload: { name: 'shell.execute', ok: false, exitCode: 1, errorCode: 'EXECUTOR_RESULT_FAILED' }
+    });
+    await trajectory.append({ runId: runShell, kind: 'TaskRunCompleted', payload: { outcomeStatus: 'SUCCEEDED' } });
+
+    const bundle = await collectTaskDiagnosticBundle({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      logDir,
+      threadId: threadChallenge.id
+    });
+
+    assert.equal(bundle.failureStats?.actionFailedCount, 3);
+    assert.equal(bundle.failureStats?.hardFailureCount, 2);
+    assert.equal(bundle.failureStats?.degradedFallbackCount, 1);
+    assert.equal(bundle.failureStats?.degradedFallbacks?.length, 1);
+    assert.equal(bundle.failureStats?.degradedFallbacks?.[0]?.failedEngine, 'exa');
+    assert.equal(bundle.failureStats?.degradedFallbacks?.[0]?.recoveredEngine, 'bing');
+    assert.equal(bundle.failureStats?.degradedFallbacks?.[0]?.tool, 'web.search');
+
+    assert.equal(bundle.failureEvents?.length, 2);
+    assert.equal(bundle.failureEvents[0].toolCallId, 'call-fetch-1');
+    assert.equal(bundle.failureEvents[0].httpDurationMs, 850);
+    assert.equal(bundle.failureEvents[0].redirectHops, 1);
+    assert.equal(bundle.failureEvents[0].neighborSummary?.prev, 'ToolInvocationCompleted:web.search:OK');
+    assert.equal(bundle.failureEvents[0].neighborSummary?.next, 'ToolInvocationCompleted:web.fetch:FAILED');
+    assert.doesNotMatch(bundle.failureEvents[0].neighborSummary?.prev ?? '', /ActionFailed:network\.request/);
+    assert.doesNotMatch(bundle.failureEvents[0].neighborSummary?.next ?? '', /ActionFailed:network\.request/);
+    assert.equal(bundle.failureEvents[1].neighborSummary?.next, 'ToolInvocationCompleted:web.fetch:OK');
+
+    // Pre-sliced snippets include thresholds/negative-cache in controlled-tools.mjs and definition of readLookupResponse in web-lookup.mjs
+    const controlledSnippets = bundle.toolSourceSnippets?.['runtime/src/controlled-tools.mjs'] ?? [];
+    assert.ok(controlledSnippets.some((s) => s.excerpt.includes('perUrlFailureThreshold')));
+    assert.ok(controlledSnippets.some((s) => s.excerpt.includes('cacheableLookupResult') && s.excerpt.includes('WEB_SOURCE_CHALLENGE')));
+    const webLookupSnippets = bundle.toolSourceSnippets?.['runtime/src/web-lookup.mjs'] ?? [];
+    assert.ok(webLookupSnippets.some((s) => s.excerpt.includes('const pageChallenge =')));
+    assert.ok(webLookupSnippets.some((s) => s.excerpt.includes('const readLookupResponse =')));
+
+    // Evidence-aware RSI routing skips duplicate errorCode-exposure suggestion and emits domain cooldown
+    assert.equal(bundle.evidenceAssessment?.webNetworkDiagnostics?.allChallengeFailures, true);
+    assert.equal(bundle.rsiSuggestions.some((s) => s.id === 'rsi-tool-contract-ergonomics'), false);
+    assert.ok(bundle.rsiSuggestions.some((s) => s.id === 'rsi-web-challenge-domain-cooldown'));
+    assert.match(bundle.offlineHandoffMarkdown ?? '', /外部站点 HTTP 403 反爬验证页/);
+    assert.match(bundle.offlineHandoffMarkdown ?? '', /无需改代码：外部站点返回403反爬验证页/);
+
+    // Validator reconciles correlator-flagged RSI contradiction and duplicate URL negative-cache summaries
+    const reconciledByCorrelator = validateAndNormalizeDiagnosisReport([
+      '# DDA 任务问题根因定位报告（已脱敏）',
+      '## 7. 交叉核验与替代假设补充（代码/机制子Agent）',
+      '- **手打结论核查**：手打 RSI 改进与源码有矛盾，建议改写为「为同域同错误类扩展人机校验冷却与预算并校准提示」。',
+      '## 最终结论（手打速记版）',
+      '- **问题性质**：不可代码修复（外部站点反爬）',
+      '- **手打定位结论**：无需改代码：两站 403 反爬验证页已换源成功。',
+      '- **手打 RSI 改进**：web.fetch 403 反爬记负缓存并提示改走 web.search，补回归单测。'
+    ].join('\n'), bundle);
+    assert.ok(reconciledByCorrelator.warnings.includes('RECONCILED_CORRELATOR_RSI_CONTRADICTION'));
+    assert.match(reconciledByCorrelator.markdown, /- \*\*手打 RSI 改进\*\*：为同域同错误类扩展人机校验冷却与预算并校准提示/);
+
+    const calibratedDup = validateAndNormalizeDiagnosisReport([
+      '# DDA 任务问题根因定位报告（已脱敏）',
+      '## 最终结论（手打速记版）',
+      '- **问题性质**：不可代码修复（外部站点反爬）',
+      '- **手打定位结论**：无需改代码：两站 403 反爬验证页已换源成功。',
+      '- **手打 RSI 改进**：web.fetch 403 反爬记负缓存并提示改走 web.search。'
+    ].join('\n'), bundle);
+    assert.ok(calibratedDup.warnings.includes('CALIBRATED_DUPLICATE_CAPABILITY_RSI_SUMMARY'));
+    assert.match(calibratedDup.markdown, /同域跨URL冷却/);
+
+    // listDiagnosableTasks surfaces selfHealedTransientOnly for challenge-only succeeded thread only
+    const listed = await listDiagnosableTasks({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath
+    });
+    const jepaTask = listed.tasks.find((t) => t.threadId === threadChallenge.id);
+    const shellTask = listed.tasks.find((t) => t.threadId === threadShell.id);
+    assert.equal(jepaTask?.selfHealedTransientOnly, true);
+    assert.equal(shellTask?.selfHealedTransientOnly, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

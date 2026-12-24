@@ -22,7 +22,8 @@ import {
   upsertCouncil,
   upsertSubAgent,
   upsertStreamingAgent,
-  discardStreamingTail
+  discardStreamingTail,
+  settleFinalTaskResponse
 } from './store';
 
 describe('HarnessReadModel store', () => {
@@ -158,6 +159,142 @@ describe('HarnessReadModel store', () => {
     model = discardStreamingTail(model, 'run-response', 3);
     expect(model.timeline.find((entry) => entry.itemId === 'run-response')?.body).toBe(before);
     expect(model.timeline.find((entry) => entry.itemId === 'run-response')?.status).toBe('COMPLETE');
+  });
+
+  it('discardStreamingTail removes emptied streaming draft bubbles when dropIfEmpty is set', () => {
+    let model = upsertStreamingAgent(createInitialReadModel(), 'draft-r1', '草稿内容', false, 'run-rt');
+    model = discardStreamingTail(model, 'draft-r1', '草稿内容'.length, { dropIfEmpty: true });
+    expect(model.timeline.some((entry) => entry.itemId === 'draft-r1')).toBe(false);
+  });
+
+  it('settleFinalTaskResponse does not duplicate zero-tool streamed reply followed by hidden harness.progress', () => {
+    let model = beginRun(createInitialReadModel(), '你好');
+    const localRunId = model.activeRun!.runId;
+    model = upsertStreamingAgent(model, streamingResponseItemId('run-zero', 1), '你好，有什么可以帮你的？', false, 'run-zero');
+    model = appendTimelineItem(model, {
+      itemId: 'harness-progress-run-zero',
+      runId: 'run-zero',
+      kind: 'STATUS',
+      title: '执行记录',
+      body: '已完成',
+      status: 'COMPLETE'
+    });
+    const settled = settleFinalTaskResponse(model, {
+      localRunId,
+      runtimeRunId: 'run-zero',
+      rawText: '你好，有什么可以帮你的？',
+      streamObserved: true,
+      nowMs: 5000,
+      modelLabel: 'deepseek-v4.1-flash'
+    });
+    const replies = settled.timeline.filter((entry) => entry.runId === 'run-zero' && entry.kind === 'AGENT' && !entry.thinking);
+    expect(replies).toHaveLength(1);
+    expect(replies[0]?.body).toBe('你好，有什么可以帮你的？');
+    expect(replies[0]?.status).toBe('COMPLETE');
+    expect(replies[0]?.modelLabel).toBe('deepseek-v4.1-flash');
+    expect(settled.timeline.some((entry) => entry.itemId === `${localRunId}-response-final`)).toBe(false);
+  });
+
+  it('settleFinalTaskResponse does not duplicate scheduled or tool-using streamed replies and stamps modelLabel', () => {
+    let model = beginRun(createInitialReadModel(), '看看jepa的进展');
+    const localRunId = model.activeRun!.runId;
+    model = appendTimelineItem(model, {
+      itemId: 'tool-run-sched-1',
+      runId: 'run-sched',
+      kind: 'STATUS',
+      title: '工具执行完成',
+      body: '已完成：网页搜索',
+      status: 'COMPLETE',
+      toolName: 'web.search'
+    });
+    const streamId = streamingResponseItemId('run-sched', 8, { stepId: 'execute', attempt: 1 });
+    model = upsertStreamingAgent(model, streamId, '结论：2026 年 JEPA 进展总结。', false, 'run-sched');
+    const settled = settleFinalTaskResponse(model, {
+      localRunId,
+      runtimeRunId: 'run-sched',
+      rawText: '结论：2026 年 JEPA 进展总结。',
+      streamObserved: true,
+      nowMs: 6000,
+      modelLabel: 'deepseek-v4.1-flash'
+    });
+    const replies = settled.timeline.filter((entry) => entry.runId === 'run-sched' && entry.kind === 'AGENT' && !entry.thinking);
+    expect(replies).toHaveLength(1);
+    expect(replies[0]?.itemId).toBe(streamId);
+    expect(replies[0]?.modelLabel).toBe('deepseek-v4.1-flash');
+  });
+
+  it('settleFinalTaskResponse appends final conclusion after a trailing tool step only when text differs', () => {
+    let base = beginRun(createInitialReadModel(), '调研一下');
+    const localRunId = base.activeRun!.runId;
+    base = upsertStreamingAgent(base, streamingResponseItemId('run-multi', 1), '先查一下', false, 'run-multi');
+    base = appendTimelineItem(base, {
+      itemId: 'tool-run-multi-1',
+      runId: 'run-multi',
+      kind: 'STATUS',
+      title: '工具执行完成',
+      body: '已完成：网页搜索',
+      status: 'COMPLETE',
+      toolName: 'web.search'
+    });
+
+    const withNewConclusion = settleFinalTaskResponse(base, {
+      localRunId,
+      runtimeRunId: 'run-multi',
+      rawText: '最终结论内容。',
+      streamObserved: true,
+      nowMs: 7000
+    });
+    expect(withNewConclusion.timeline.filter((entry) => entry.runId === 'run-multi' && entry.kind === 'AGENT' && !entry.thinking).map((entry) => entry.body))
+      .toEqual(['先查一下', '最终结论内容。']);
+
+    const withSameText = settleFinalTaskResponse(base, {
+      localRunId,
+      runtimeRunId: 'run-multi',
+      rawText: '先查一下',
+      streamObserved: true,
+      nowMs: 7000
+    });
+    expect(withSameText.timeline.filter((entry) => entry.runId === 'run-multi' && entry.kind === 'AGENT' && !entry.thinking).map((entry) => entry.body))
+      .toEqual(['先查一下']);
+  });
+
+  it('settleFinalTaskResponse splits inline thinking for non-streaming runs and creates one response item', () => {
+    const model = beginRun(createInitialReadModel(), '总结');
+    const localRunId = model.activeRun!.runId;
+    const settled = settleFinalTaskResponse(model, {
+      localRunId,
+      runtimeRunId: 'run-nostream',
+      rawText: '<think>先理清要点。</think>\n\n最终回复正文。',
+      streamObserved: false,
+      nowMs: 8000,
+      modelLabel: 'deepseek-v4.1-flash'
+    });
+    const thinking = settled.timeline.filter((entry) => entry.runId === 'run-nostream' && entry.thinking);
+    const replies = settled.timeline.filter((entry) => entry.runId === 'run-nostream' && entry.kind === 'AGENT' && !entry.thinking);
+    expect(thinking).toHaveLength(1);
+    expect(thinking[0]?.body).toBe('先理清要点。');
+    expect(replies).toHaveLength(1);
+    expect(replies[0]?.itemId).toBe(`${localRunId}-response`);
+    expect(replies[0]?.body).toBe('最终回复正文。');
+    expect(replies[0]?.modelLabel).toBe('deepseek-v4.1-flash');
+  });
+
+  it('settleFinalTaskResponse updates streamed reply in-place when rawText appends a host suffix', () => {
+    let model = beginRun(createInitialReadModel(), '构建');
+    const localRunId = model.activeRun!.runId;
+    const streamId = streamingResponseItemId('run-suffix', 2);
+    model = upsertStreamingAgent(model, streamId, '构建已完成。', false, 'run-suffix');
+    const settled = settleFinalTaskResponse(model, {
+      localRunId,
+      runtimeRunId: 'run-suffix',
+      rawText: '构建已完成。\n\n**运行时核验**\n- PASS',
+      streamObserved: true,
+      nowMs: 9000
+    });
+    const replies = settled.timeline.filter((entry) => entry.runId === 'run-suffix' && entry.kind === 'AGENT' && !entry.thinking);
+    expect(replies).toHaveLength(1);
+    expect(replies[0]?.itemId).toBe(streamId);
+    expect(replies[0]?.body).toBe('构建已完成。\n\n**运行时核验**\n- PASS');
   });
   it('projects legacy runtime capabilities without restoring a retired execution mode', () => {
     const selected = createInitialReadModel();

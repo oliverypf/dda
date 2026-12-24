@@ -133,7 +133,8 @@ export function resolveRoleWorkflows({ manifests = [], bindings = {}, prompt = '
               || (item.ref === 'planning-workflows:solution-proposal' && isSolutionProposalPrompt(prompt))
               || (item.ref === 'skill-workflows:skill-authoring' && isSkillManagementPrompt(prompt))
               || (item.ref === 'council-workflows:expert-council' && isCouncilManagementPrompt(prompt))
-              || (item.ref === 'diagnostics-workflows:task-diagnostics' && isTaskDiagnosticsPrompt(prompt)))))
+              || (item.ref === 'diagnostics-workflows:task-diagnostics' && isTaskDiagnosticsPrompt(prompt))
+              || (item.ref === 'schedule-workflows:scheduled-tasks' && isScheduleManagementPrompt(prompt)))))
         .sort((left, right) => left.ref.localeCompare(right.ref));
       const matching = [...explicitMentions, ...keywordMatches].slice(0, MAX_AUTO_SKILLS_PER_ROLE);
       for (const item of matching) {
@@ -741,6 +742,45 @@ export const taskDiagnosticsPluginManifest = () => ({
   contributions: [structuredClone(taskDiagnosticsWorkflow)]
 });
 
+export const scheduledTasksWorkflow = Object.freeze({
+  id: 'scheduled-tasks',
+  type: 'skill',
+  capabilities: [],
+  permissions: [],
+  permissionCeiling: 'OBSERVE',
+  workflow: Object.freeze({
+    roles: ['planner', 'executor', 'critic'],
+    matches: [
+      '定时任务',
+      '周期任务',
+      '计划任务',
+      '创建定时任务',
+      '新建定时任务',
+      '管理定时任务',
+      '每日自动',
+      '每天自动',
+      '定期核查',
+      '定时巡检',
+      'scheduled task',
+      'recurring task',
+      'cron job'
+    ],
+    instructions: [
+      '1. Always manage persistent schedules with DDA\'s governed schedule tools (schedule.list, schedule.get, schedule.create, schedule.update, schedule.delete). Never fake a timer or claim a schedule exists without receiving ok:true from schedule.create / schedule.update.',
+      '2. Inspect first: call schedule.list before creating a new schedule to avoid duplicates.',
+      '3. Choose threadMode deliberately: for ongoing tracking/diffing tasks (such as watching arXiv submissions, GitHub repositories, release pages, or issue queues and comparing against prior observations), use threadMode: "reuse_thread" so each run keeps the previous comparison context; for independent checks/reports, use threadMode: "new_thread".',
+      '4. Prefer structured timing fields: kind="daily" (timeOfDay "HH:MM", optional daysOfWeek [1,2,3,4,5]), kind="weekly" (daysOfWeek, timeOfDay), kind="interval" (intervalMinutes), kind="once" (runAtIso), or kind="cron" (5-field expression).',
+      '5. If the user clearly stated the goal and schedule frequency/time, call schedule.create immediately. Only use user.clarify briefly when the schedule timing or target is genuinely ambiguous.',
+      '6. After creating or updating a schedule, report its id, readable schedule summary, next scheduled run time, workspace scope, and thread mode, and remind the user they can view, pause, edit, or run it now in the 定时任务 panel.'
+    ].join('\n')
+  })
+});
+
+export const scheduledTasksPluginManifest = () => ({
+  ...pluginManifest('schedule-workflows', 'Scheduled Tasks Workflows', 'skill', []),
+  contributions: [structuredClone(scheduledTasksWorkflow)]
+});
+
 const HARMONY_WORKSPACE_MARKERS = new Set(['build-profile.json5', 'oh-package.json5']);
 const HARMONY_WORKSPACE_ACTION_RE = /(?:编译|构建|打包|清理构建|运行(?:到|一下|应用|app)|部署|安装(?:到|应用|hap)|模拟器|真机|设备列表|设备信息|查看设备|崩溃日志|报错日志|运行日志|entry\s*模块|\b(?:build\s+clean|emulator|simulator|crash\s+log|run\s+(?:the\s+)?app|assemble\s*hap|entry\s+module)\b)/iu;
 const NON_HARMONY_BUILD_EXCLUSION_RE = /(?:\b(?:tauri|cargo|rustc|vitest|jest|pytest|webpack|vite|electron|msi|exe|dmg|rpm|deb|linux-cli|desktop|runtime)\b|单测|单元测试|桌面端|安装包|演示文稿|\bpptx?\b|短剧)/iu;
@@ -955,4 +995,15 @@ export function isStrategicPlanningPrompt(prompt) {
   if (isAnnualReviewPlanningPrompt(text) && ANNUAL_NEXT_YEAR_RE.test(text)) return true;
   if (PLANNING_WITH_DECK_RE.test(text) && !CODE_ONLY_TASK_RE.test(text)) return true;
   return false;
+}
+
+const SCHEDULE_EXPLICIT_TOOL_RE = /\bschedule\.(?:list|get|create|update|delete)\b/iu;
+const SCHEDULE_RECURRING_TRACKING_RE = /(?:(?:每天|每日|每周|每月|每个?工作日|每隔\s*\d+\s*(?:分钟|小时|天)|定期|定时).{0,24}(?:盯(?:着|住)?|巡检|核查|检查|监控|跟踪|跟进|汇总|总结|执行|跑|提醒|通知|比对|检查一下)|(?:设|建|加|创建|新建|配置|设置|安排)(?:一个|个)?\s*(?:定时|计划|周期|核查)\s*(?:任务|清单|提醒|巡检)|(?:每天|每日|每周|每月|工作日)\s*(?:\d{1,2}\s*[:点时]|早上|上午|中午|下午|晚上)|(?:watch|monitor|check|track|poll)\s+.{0,40}\b(?:daily|weekly|every\s+\d+\s*(?:minutes?|hours?|days?))\b)/iu;
+
+export function isScheduleManagementPrompt(prompt) {
+  const text = String(prompt ?? '');
+  if (!text.trim() || isReadonlyTaskDiagnosticsPrompt(text)) return false;
+  return matchesWorkflowPrompt(text, scheduledTasksWorkflow.workflow.matches)
+    || SCHEDULE_EXPLICIT_TOOL_RE.test(text)
+    || SCHEDULE_RECURRING_TRACKING_RE.test(text);
 }

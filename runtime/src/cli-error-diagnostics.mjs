@@ -1,6 +1,11 @@
 const NETWORK_PROXY_TLS_RE = /(?:schannel:\s*server closed abruptly|missing close_notify|recv failure:\s*connection was reset|failed to connect to\s+\S+:\d+|could not connect to server|could not resolve host|unable to access ['"]https?:\/\/|econnreset|econnrefused|etimedout|enotfound|ehostunreach|socket hang up|tls handshake|ssl_error|proxy connect aborted|connection timed out)/iu;
 const CLI_ARG_SYNTAX_RE = /(?:unknown switch|unknown option|unrecognized option|invalid option|unrecognized arguments?|unexpected argument|unknown flag|flag provided but not defined)/iu;
-const AUTH_PERMISSION_RE = /(?:authentication failed|permission denied|publickey|could not read username|no anonymous write access|http(?:s)?\s+(?:401|403)\b|unauthorized|forbidden|access is denied)/iu;
+const AUTH_PERMISSION_RE = /(?:authentication failed|permission denied|permissionerror|\[winerror\s+5\]|\bwinerror\s+5\b|拒绝访问|权限不够|没有权限|\b(?:eacces|eperm)\s*:|publickey|could not read username|no anonymous write access|http(?:s)?\s+(?:401|403)\b|unauthorized|forbidden|access is denied)/iu;
+const SCRIPT_RETRY_GUARD_RE = /\[(?:FATAL_NO_RETRY|RETRY_GUARD_BLOCKED|NON_RETRYABLE)\]/iu;
+const FS_SHARING_LOCK_RE = /(?:\[winerror\s+3[23]\]|\bwinerror\s+3[23]\b|另一个程序正在使用此文件|进程无法访问文件|the process cannot access the file because it is being used by another process|\bebusy\s*:)/iu;
+const FS_CROSS_DEVICE_RENAME_RE = /(?:\[winerror\s+17\]|\bwinerror\s+17\b|系统无法将文件移到不同的磁盘驱动器|\bexdev\s*:|invalid cross-device link|cross-device link not permitted)/iu;
+const FS_RENAME_CONTEXT_RE = /(?:\b(?:os\.rename|os\.replace|shutil\.move|fs\.rename|fs\.renameSync|MoveFileEx\w*|Move-Item|Rename-Item)\b|\.(?:rename|replace)\s*\(|,\s*rename\s+['"][^'"]+['"]\s*->\s*['"][^'"]+['"]|(?:permissionerror|oserror|\[winerror\s+5\]|\bwinerror\s+5\b|拒绝访问|access is denied)[^\r\n]{0,160}['"][^'\r\n]+['"]\s*->\s*['"][^'\r\n]+['"])/iu;
+const WIN_OR_POSIX_PERM_RE = /(?:\[winerror\s+5\]|\bwinerror\s+5\b|permissionerror|拒绝访问|access is denied|permission denied|\b(?:eperm|eacces)\s*:)/iu;
 const GIT_CONFLICT_LOCK_RE = /(?:non-fast-forward|updates were rejected|failed to push some refs|automatic merge failed|merge conflict|index\.lock|another git process seems to be running)/iu;
 const MISSING_DEP_RE = /(?:is not recognized as an internal or external command|command not found|cannot find module|err_module_not_found|modulenotfounderror|no such file or directory)/iu;
 const DEVECO_LICENSE_RE = /(?:devecocli\s+emulator\s+license\s+accept|HarmonyOS_Software_Service_Agreement|license\s+agreement\s+must\s+be\s+accepted|please\s+accept\s+the\s+.*license)/iu;
@@ -257,13 +262,187 @@ export const normalizeShellCommandArgs = (command, args) => {
   };
 };
 
-const normalizeCommandKey = (command, args = []) => {
-  const base = String(command ?? '').trim().replaceAll('\\', '/').split('/').pop()?.replace(/\.(?:exe|cmd|bat)$/iu, '').toLowerCase() || 'command';
+const SHELL_WRAPPER_BASES = new Set(['powershell', 'pwsh', 'cmd', 'bash', 'sh']);
+const SHELL_COMMAND_FLAGS = new Set(['-c', '-command', '-lc', '-ic', '/c', '/k']);
+const PYTHON_INTERPRETERS = new Set(['python', 'python3', 'py']);
+const NODE_INTERPRETERS = new Set(['node', 'tsx', 'bun']);
+const INTERPRETER_VALUE_FLAGS = new Set([
+  '-W', '-X', '--check-hash-based-pycs',
+  '-r', '--require', '--import', '--loader', '--experimental-loader',
+  '-C', '--conditions', '--input-type'
+]);
+const DIRECT_SCRIPT_EXT_RE = /\.(?:py|mjs|cjs|js|ts|ps1|sh)$/iu;
+const SUBCOMMAND_TOKEN_RE = /^[a-z][a-z0-9_-]{0,23}$/iu;
+const POWERSHELL_CMDLET_RE = /^[a-z]+-[a-z][a-z0-9]*$/iu;
+
+const isSubcommandToken = (tok) => typeof tok === 'string' && SUBCOMMAND_TOKEN_RE.test(tok);
+
+const tokenizeShellSegment = (script) => {
+  const raw = String(script ?? '').trim();
+  if (!raw) return [];
+  const tokens = [];
+  let current = '';
+  let quote = '';
+  let hasToken = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = '';
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/u.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(current);
+  return tokens;
+};
+
+const firstCommandSegment = (script) => {
+  let text = String(script ?? '').trim();
+  if (!text) return '';
+  // Strip optional leading `cd <dir> &&` / `cd /d <dir> &&` / `Set-Location <dir>;`
+  // while leaving quoted paths intact and preserving backslashes.
+  for (let i = 0; i < 4; i += 1) {
+    const stripped = text.replace(
+      /^(?:cd|chdir|pushd|set-location|sl)\s+(?:\/d\s+|-[a-z]+\s+)*(?:"[^"]*"|'[^']*'|[^;&|]+?)\s*(?:&&|;)\s*/iu,
+      ''
+    );
+    if (stripped === text) break;
+    text = stripped.trim();
+  }
+  // Cut at the first unquoted command separator (`|`, `;`, `&&`, `||`).
+  let quote = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '|' || ch === ';') {
+      return text.slice(0, i).trim();
+    }
+    if (ch === '&' && text[i + 1] === '&') {
+      return text.slice(0, i).trim();
+    }
+  }
+  return text.trim();
+};
+
+const extractCommandBasename = (command) => String(command ?? '')
+  .trim()
+  .replace(/^["']+|["']+$/gu, '')
+  .replaceAll('\\', '/')
+  .split('/')
+  .pop()
+  ?.replace(/\.(?:exe|cmd|bat)$/iu, '')
+  .toLowerCase() || 'command';
+
+export const normalizeCommandKey = (command, args = [], depth = 0) => {
+  const trimmedCommand = String(command ?? '').trim();
+  const base = extractCommandBasename(trimmedCommand);
   const argList = Array.isArray(args) ? args.map(String) : [];
+
+  if (depth === 0) {
+    if (argList.length === 0 && /\s/u.test(trimmedCommand)) {
+      const segTokens = tokenizeShellSegment(firstCommandSegment(trimmedCommand));
+      if (segTokens.length > 0) {
+        return normalizeCommandKey(segTokens[0], segTokens.slice(1), 1);
+      }
+    }
+    if (SHELL_WRAPPER_BASES.has(base)) {
+      for (let i = 0; i < argList.length; i += 1) {
+        const flag = argList[i].trim().toLowerCase();
+        if (SHELL_COMMAND_FLAGS.has(flag) && i + 1 < argList.length) {
+          const scriptStr = argList.slice(i + 1).join(' ');
+          const segTokens = tokenizeShellSegment(firstCommandSegment(scriptStr));
+          if (segTokens.length > 0) {
+            const innerBase = extractCommandBasename(segTokens[0]);
+            if ((base === 'powershell' || base === 'pwsh') && POWERSHELL_CMDLET_RE.test(innerBase)) {
+              return `${base}:${innerBase}`;
+            }
+            return normalizeCommandKey(segTokens[0], segTokens.slice(1), 1);
+          }
+          break;
+        }
+      }
+    }
+  }
+
   if (base === 'git') {
     const parsed = parseGitCommandArgv(command, argList);
     return parsed?.subcommand ? `git:${parsed.subcommand}` : 'git';
   }
+
+  if (PYTHON_INTERPRETERS.has(base) || NODE_INTERPRETERS.has(base)) {
+    const isPython = PYTHON_INTERPRETERS.has(base);
+    for (let i = 0; i < argList.length; i += 1) {
+      const rawTok = argList[i].trim();
+      if (!rawTok) continue;
+      if (isPython && rawTok === '-c') {
+        return `${base}:-c`;
+      }
+      if (!isPython && (rawTok === '-e' || rawTok === '--eval' || rawTok === '-p' || rawTok === '--print')) {
+        return `${base}:-e`;
+      }
+      if (isPython && rawTok === '-m' && i + 1 < argList.length) {
+        const mod = argList[i + 1].trim().toLowerCase().slice(0, 48);
+        const subTok = argList[i + 2]?.trim();
+        if (mod && isSubcommandToken(subTok)) {
+          return `${base}:-m:${mod}:${subTok.toLowerCase()}`;
+        }
+        return mod ? `${base}:-m:${mod}` : `${base}:-m`;
+      }
+      if (INTERPRETER_VALUE_FLAGS.has(rawTok) && i + 1 < argList.length) {
+        i += 1;
+        continue;
+      }
+      let scriptIdx = i;
+      if (rawTok === '--') {
+        scriptIdx = i + 1;
+        if (scriptIdx >= argList.length) break;
+      } else if (rawTok.startsWith('-')) {
+        continue;
+      }
+      const scriptTok = argList[scriptIdx].trim().replace(/^["']+|["']+$/gu, '');
+      const scriptBase = scriptTok.replaceAll('\\', '/').split('/').pop()?.toLowerCase() || '';
+      if (scriptBase && scriptBase.length <= 48) {
+        const subTok = argList[scriptIdx + 1]?.trim();
+        if (isSubcommandToken(subTok)) {
+          return `${base}:${scriptBase}:${subTok.toLowerCase()}`;
+        }
+        return `${base}:${scriptBase}`;
+      }
+      return base;
+    }
+    return base;
+  }
+
+  if (DIRECT_SCRIPT_EXT_RE.test(base)) {
+    const firstNonFlag = argList.find((tok) => tok && !tok.startsWith('-'))?.trim() ?? '';
+    return isSubcommandToken(firstNonFlag) ? `${base}:${firstNonFlag.toLowerCase()}` : base;
+  }
+
   const firstPositional = argList.find((tok) => tok && !tok.startsWith('-'))?.toLowerCase() ?? '';
   return firstPositional && firstPositional.length <= 32 ? `${base}:${firstPositional}` : base;
 };
@@ -298,11 +477,31 @@ export const classifyCliFailure = ({ command, args = [], exitCode, stdout = '', 
       };
     }
   }
+  const hasScriptRetryGuard = SCRIPT_RETRY_GUARD_RE.test(combined);
+  if (FS_SHARING_LOCK_RE.test(combined)) {
+    return {
+      category: 'FS_RENAME_OR_LOCK',
+      commandKey,
+      circuitBreakable: true,
+      ...(hasScriptRetryGuard ? { circuitBreakThreshold: 2 } : {}),
+      hint: 'Target file is locked by another process (WinError 32/EBUSY, e.g. PowerPoint/WPS/antivirus). Do NOT blindly retry the same command; write to a new output filename or ask the user to close the open file.'
+    };
+  }
+  if (FS_CROSS_DEVICE_RENAME_RE.test(combined) || (FS_RENAME_CONTEXT_RE.test(combined) && WIN_OR_POSIX_PERM_RE.test(combined))) {
+    return {
+      category: 'FS_RENAME_OR_LOCK',
+      commandKey,
+      circuitBreakable: true,
+      ...(hasScriptRetryGuard ? { circuitBreakThreshold: 2 } : {}),
+      hint: 'Windows file move/rename failed (WinError 5/17: cross-temp-dir rename, directory target, or handle lock). Do NOT blindly retry; create temp files in the target directory or use copy + same-dir os.replace / shutil.move.'
+    };
+  }
   if (AUTH_PERMISSION_RE.test(combined)) {
     return {
       category: 'AUTH_OR_PERMISSION',
       commandKey,
       circuitBreakable: true,
+      ...(hasScriptRetryGuard ? { circuitBreakThreshold: 2 } : {}),
       hint: 'Authentication or permission failed. Do not blindly retry the same command; report the exact permission/credential blocker to the user.'
     };
   }
@@ -360,6 +559,15 @@ export const classifyCliFailure = ({ command, args = [], exitCode, stdout = '', 
       hint: 'Executable or module dependency was not found. Verify the binary path, working directory, or installed package before retrying.'
     };
   }
+  if (hasScriptRetryGuard) {
+    return {
+      category: 'SCRIPT_NON_RETRYABLE',
+      commandKey,
+      circuitBreakable: true,
+      circuitBreakThreshold: 2,
+      hint: 'Script reported a non-retryable fatal/guardrail error. Do NOT blindly re-run with identical arguments; inspect the error, change inputs/paths or fix the script, or report the blocker to the user.'
+    };
+  }
   return null;
 };
 
@@ -380,11 +588,14 @@ export const createCliFailureTracker = ({ circuitBreakThreshold = 3 } = {}) => {
       const streakKey = `${classified.commandKey}|${classified.category}`;
       const streak = (streaks.get(streakKey) ?? 0) + 1;
       streaks.set(streakKey, streak);
-      const circuitBroken = classified.circuitBreakable && streak >= threshold;
+      const effectiveThreshold = Number.isInteger(classified.circuitBreakThreshold) && classified.circuitBreakThreshold >= 2
+        ? Math.min(threshold, classified.circuitBreakThreshold)
+        : threshold;
+      const circuitBroken = classified.circuitBreakable && streak >= effectiveThreshold;
       const hint = circuitBroken
         ? `${classified.hint} Repeated ${classified.category} failures (${streak}x on ${classified.commandKey}); stop retrying and report the concrete blocker and next step to the user.`
         : streak >= 2 && classified.circuitBreakable
-          ? `${classified.hint} (${streak}/${threshold} consecutive ${classified.category} failures on ${classified.commandKey}).`
+          ? `${classified.hint} (${streak}/${effectiveThreshold} consecutive ${classified.category} failures on ${classified.commandKey}).`
           : classified.hint;
       return {
         ...classified,

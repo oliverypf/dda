@@ -7,7 +7,7 @@ import { Context } from '@deepseek-ai/cordis';
 import { createHarnessEventStore } from '../src/harness-event-store.mjs';
 import { loadOrCatchUpReadModel, rebuildReadModel } from '../src/read-model-rebuilder.mjs';
 import { readModelUsage } from '../src/model-usage.mjs';
-import { classifyCliFailure, createCliFailureTracker, normalizeShellCommandArgs } from '../src/cli-error-diagnostics.mjs';
+import { classifyCliFailure, createCliFailureTracker, normalizeCommandKey, normalizeShellCommandArgs } from '../src/cli-error-diagnostics.mjs';
 import { evaluateDeliveryContracts } from '../src/delivery-contracts.mjs';
 import { registerPlaywrightTools } from '../src/playwright-host.mjs';
 import { isNetworkUrlReviewTool } from '../src/network-policy.mjs';
@@ -488,5 +488,176 @@ test('taskRunner repairs stray git commit bullet argv before execution and front
   assert.match(failedEvent?.diagnosticHint ?? '', /pathspec/i);
   const failedToolMsg = seenToolResultTexts.find((txt) => txt.includes('CLI_ARGUMENT_SYNTAX'));
   assert.ok(failedToolMsg, 'diagnosticHint must survive truncation at the front of the tool result even with huge stderr');
+  assert.ok(failedToolMsg.indexOf('diagnosticHint') < 250);
+});
+
+test('CLI diagnostics normalize script/wrapper keys, classify Windows WinError 5/17/32 rename/lock failures, and circuit-break ppt.py mak retries', async (t) => {
+  const longScriptPath = 'C:\\Users\\Admin\\AppData\\Roaming\\skills\\ppt-maker\\scripts\\ppt.py';
+
+  // normalizeCommandKey stabilizes script + subcommand keys across long paths, py flags, and shell wrappers.
+  assert.equal(normalizeCommandKey('python', [longScriptPath, 'mak', 'C:\\Temp\\t1\\out.pptx']), 'python:ppt.py:mak');
+  assert.equal(normalizeCommandKey('python', [longScriptPath, 'mak', 'C:\\Temp\\t2\\out.pptx']), 'python:ppt.py:mak');
+  assert.equal(normalizeCommandKey('py', ['-3.12', '-u', 'C:\\long\\path\\ppt.py', 'mak']), 'py:ppt.py:mak');
+  assert.equal(
+    normalizeCommandKey('powershell', ['-NoProfile', '-Command', 'python "C:\\long\\path\\ppt.py" mak C:\\tmp\\1.pptx']),
+    'python:ppt.py:mak'
+  );
+  assert.equal(
+    normalizeCommandKey('cmd', ['/d', '/s', '/c', 'python C:\\long\\path\\ppt.py mak C:\\tmp\\2.pptx']),
+    'python:ppt.py:mak'
+  );
+  assert.equal(normalizeCommandKey('python', ['C:\\long\\path\\ppt.py', 'check']), 'python:ppt.py:check');
+  assert.equal(normalizeCommandKey('python', ['C:\\long\\path\\deliver_ppt.py', 'C:\\tmp\\a.pptx', 'D:\\out\\b.pptx']), 'python:deliver_ppt.py');
+
+  // Cross-temp-dir WinError 5 rename traceback -> FS_RENAME_OR_LOCK with actionable fallback hint.
+  const winRenameErr = classifyCliFailure({
+    command: 'python',
+    args: [longScriptPath, 'mak', 'D:\\work\\deck.pptx'],
+    exitCode: 1,
+    stderr: "PermissionError: [WinError 5] 拒绝访问。: 'C:\\Users\\Admin\\AppData\\Local\\Temp\\tmp_1\\deck.pptx' -> 'D:\\work\\deck.pptx'"
+  });
+  assert.equal(winRenameErr?.category, 'FS_RENAME_OR_LOCK');
+  assert.equal(winRenameErr?.circuitBreakable, true);
+  assert.equal(winRenameErr?.commandKey, 'python:ppt.py:mak');
+  assert.match(winRenameErr?.hint ?? '', /os\.replace.*shutil\.move/i);
+
+  // Cross-volume WinError 17 and Node EXDEV rename errors -> FS_RENAME_OR_LOCK.
+  const winCrossVol = classifyCliFailure({
+    command: 'python',
+    args: [longScriptPath, 'mak'],
+    exitCode: 1,
+    stderr: "OSError: [WinError 17] 系统无法将文件移到不同的磁盘驱动器。: 'C:\\Temp\\a.pptx' -> 'D:\\out\\a.pptx'"
+  });
+  assert.equal(winCrossVol?.category, 'FS_RENAME_OR_LOCK');
+
+  const nodeExdev = classifyCliFailure({
+    command: 'node',
+    args: ['C:\\very\\long\\scripts\\move-deck.mjs'],
+    exitCode: 1,
+    stderr: "Error: EXDEV: cross-device link not permitted, rename '/tmp/a.pptx' -> '/data/a.pptx'"
+  });
+  assert.equal(nodeExdev?.category, 'FS_RENAME_OR_LOCK');
+  assert.equal(nodeExdev?.commandKey, 'node:move-deck.mjs');
+
+  // Locked file WinError 32 -> FS_RENAME_OR_LOCK with locked-file hint.
+  const winLock = classifyCliFailure({
+    command: 'python',
+    args: [longScriptPath, 'mak'],
+    exitCode: 1,
+    stderr: "PermissionError: [WinError 32] 另一个程序正在使用此文件，进程无法访问。: 'D:\\work\\deck.pptx'"
+  });
+  assert.equal(winLock?.category, 'FS_RENAME_OR_LOCK');
+  assert.match(winLock?.hint ?? '', /locked by another process/i);
+
+  // Non-rename Chinese WinError 5 -> AUTH_OR_PERMISSION.
+  const plainPerm = classifyCliFailure({
+    command: 'python',
+    args: [longScriptPath, 'mak'],
+    exitCode: 1,
+    stderr: "PermissionError: [WinError 5] 拒绝访问。: 'D:\\protected\\deck.pptx'"
+  });
+  assert.equal(plainPerm?.category, 'AUTH_OR_PERMISSION');
+  assert.equal(plainPerm?.circuitBreakable, true);
+
+  // Explicit script retry-guardrail marker trips circuit breaker at streak 2.
+  const guardTracker = createCliFailureTracker({ circuitBreakThreshold: 3 });
+  const guard1 = guardTracker.observeFailure({
+    command: 'python',
+    args: [longScriptPath, 'mak'],
+    exitCode: 78,
+    stderr: '[FATAL_NO_RETRY] [RETRY_GUARD_BLOCKED] identical arguments failed'
+  });
+  assert.equal(guard1?.category, 'SCRIPT_NON_RETRYABLE');
+  assert.equal(guard1?.circuitBroken, false);
+  const guard2 = guardTracker.observeFailure({
+    command: 'python',
+    args: [longScriptPath, 'mak'],
+    exitCode: 78,
+    stderr: '[FATAL_NO_RETRY] [RETRY_GUARD_BLOCKED] identical arguments failed'
+  });
+  assert.equal(guard2?.category, 'SCRIPT_NON_RETRYABLE');
+  assert.equal(guard2?.circuitBroken, true);
+
+  // End-to-end inside taskRunner: 3 consecutive ppt.py mak WinError 5 rename failures (even with different temp args)
+  // trip the circuit breaker and force toolChoice='none' on turn 4, preventing a 4th blind retry.
+  const registry = new ToolRegistry({ allowSideEffects: true });
+  let pptAttempts = 0;
+  registry.register({
+    name: 'shell.execute',
+    description: 'Run shell command',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: { command: { type: 'string' }, args: { type: 'array', items: { type: 'string' } } },
+      required: ['command']
+    },
+    handler: () => {
+      pptAttempts += 1;
+      return {
+        ok: false,
+        exitCode: 1,
+        cwd: '.',
+        stdout: '',
+        stderr: `PermissionError: [WinError 5] 拒绝访问。: 'C:\\Temp\\run-${pptAttempts}\\deck.pptx' -> 'D:\\work\\out.pptx'`
+      };
+    }
+  });
+
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+  let req = 0;
+  const seenToolChoices = [];
+  const events = [];
+  const seenToolResultTexts = [];
+  await root.plugin(cordisPlugin((ctx) => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ toolChoice, messages }) {
+      seenToolChoices.push(toolChoice);
+      for (const msg of messages) {
+        for (const block of msg.content ?? []) {
+          if (block?.type === 'tool-result') {
+            for (const item of block.content ?? []) {
+              if (typeof item?.text === 'string') seenToolResultTexts.push(item.text);
+            }
+          }
+        }
+      }
+      req += 1;
+      if (req <= 3) {
+        yield {
+          type: 'tool-call',
+          id: `call-ppt-${req}`,
+          name: 'shell.execute',
+          arguments: JSON.stringify({
+            command: 'python',
+            args: [longScriptPath, 'mak', `C:\\Temp\\arg-${req}\\out.pptx`]
+          })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', text: '因跨临时目录 rename 拒绝访问，已中止重试。' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'ppt-winerror5-circuit-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const result = await root.taskRunner.run({
+    prompt: '生成 PPT',
+    originalGoal: '生成 PPT',
+    workspace: { granted: true, rootLabel: 'fixture', snapshotDigest: 'sha256:snap', entries: [], sections: [] },
+    taskClass: 'execution',
+    onEvent: (event) => { events.push(event); }
+  });
+  assert.equal(pptAttempts, 3);
+  assert.equal(seenToolChoices[3], 'none', '4th model turn should enforce toolChoice=none after WinError 5 circuit breaker trips');
+  assert.match(result.text, /已中止重试/);
+  const failedEvent = events.find((e) => e.kind === 'tool.result' && e.ok === false);
+  assert.equal(failedEvent?.diagnosticCategory, 'FS_RENAME_OR_LOCK');
+  assert.match(failedEvent?.diagnosticHint ?? '', /os\.replace.*shutil\.move/i);
+  const failedToolMsg = seenToolResultTexts.find((txt) => txt.includes('FS_RENAME_OR_LOCK'));
+  assert.ok(failedToolMsg, 'diagnosticHint must be surfaced to the model');
   assert.ok(failedToolMsg.indexOf('diagnosticHint') < 250);
 });

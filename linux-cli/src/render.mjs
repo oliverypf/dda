@@ -571,6 +571,31 @@ export function formatHumanCommandResult(command, subcommand, result, { color = 
       return `连接器  ${c.id ?? ''}  [${c.type ?? ''}:${c.enabled === false ? 'disabled' : 'enabled'}]  [${mode}]  secret=${c.secretStatus ?? 'none'}  ${c.name ?? ''}\n`;
     }
   }
+  if (command === 'schedule') {
+    const formatNext = (ms) => (typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? new Date(ms).toLocaleString('zh-CN') : '-');
+    if (Array.isArray(result.schedules)) {
+      if (result.schedules.length === 0) return '暂无定时任务\n';
+      return `${result.schedules.map((s) => {
+        const state = s.running ? 'running' : (s.enabled === false ? 'disabled' : 'enabled');
+        const ws = s.unboundProject || !s.workspacePath ? '通用对话' : s.workspacePath;
+        const last = s.lastRunStatus ? `  last=${s.lastRunStatus}` : '';
+        return `${s.id ?? ''}  [${state}]  ${s.scheduleSummary ?? ''}  next=${formatNext(s.nextRunAtMs)}  ws=${ws}${last}  ${s.name ?? ''}`.trim();
+      }).join('\n')}\n`;
+    }
+    if (result.deleted && result.schedule) {
+      return `已删除定时任务  ${result.schedule.id ?? ''}  ${result.schedule.name ?? ''}\n`;
+    }
+    if (Array.isArray(result.results)) {
+      const skippedCount = Array.isArray(result.skipped) ? result.skipped.length : 0;
+      return `定时调度完成  claimed=${result.claimed ?? result.results.length}  skipped=${skippedCount}\n`;
+    }
+    if (result.schedule) {
+      const s = result.schedule;
+      const state = s.running ? 'running' : (s.enabled === false ? 'disabled' : 'enabled');
+      const ws = s.unboundProject || !s.workspacePath ? '通用对话' : s.workspacePath;
+      return `定时任务  ${s.id ?? ''}  [${state}]  ${s.scheduleSummary ?? ''}  next=${formatNext(s.nextRunAtMs)}  ws=${ws}\n${s.name ?? ''}\n`;
+    }
+  }
   if (command === 'git-audit' && Array.isArray(result.checkpoints)) {
     if (result.checkpoints.length === 0) return '暂无 Git 审计记录\n';
     return `${result.checkpoints.map((c) => `${c.checkpointId ?? c.id ?? ''}  run=${c.runId ?? '-'}  ${c.reason ?? c.status ?? ''}`.trim()).join('\n')}\n`;

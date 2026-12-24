@@ -29,8 +29,7 @@ export interface ExecutionRecord {
 }
 
 export function toolRiskLevel(toolName: string): string {
-  if (toolName === 'delete_file' || toolName === 'run_command' || toolName === 'edit_file' ||
-    toolName === 'create_file' || toolName === 'rename_file' || toolName === 'sync_repo') {
+  if (toolName === 'delete_file') {
     return 'HIGH';
   }
   return 'NORMAL';

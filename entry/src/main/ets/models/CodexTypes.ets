@@ -79,6 +79,7 @@ export interface ApprovalRequest {
   toolName?: string;
   riskLevel?: string;
   canAlwaysAllow?: boolean;
+  canAllowForTask?: boolean;
   allowKey?: string;
 }
 
@@ -114,6 +115,7 @@ export interface SessionEvent {
   toolName?: string;
   riskLevel?: string;
   canAlwaysAllow?: boolean;
+  canAllowForTask?: boolean;
   allowKey?: string;
   question?: string;
   options?: ClarificationOption[];

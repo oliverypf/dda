@@ -35,7 +35,7 @@ import { isSupportedJavaScriptPath } from './LocalJavaScriptCheck';
 import { LocalRoleOrchestrator, LocalJevConfig, validateJevEndpoint } from './LocalRoleOrchestrator';
 import { LocalRunJournal, LocalRunReceipt, LocalRunState, runFingerprint } from './LocalRunJournal';
 import { DetectedGitRemote, detectWorkspaceGitRemote, runSyncRepo, runWebFetch, runWebSearch, SyncRepoResult } from './LocalNetworkTools';
-import { discoverExecBridge, ResolvedExecBridge, runBridgeCommand } from './LocalExecBridge';
+import { discoverExecBridge, probeExecBridge, ResolvedExecBridge, runBridgeCommand } from './LocalExecBridge';
 import { runLocalOcr } from './LocalOcr';
 
 export interface LocalModelConfig {
@@ -290,6 +290,7 @@ interface Turn {
   consecutiveCommandFailures: number;
   repeatedToolErrorKey: string;
   repeatedToolErrorCount: number;
+  taskAutoApprove: boolean;
 }
 
 interface RunContext {
@@ -351,20 +352,20 @@ function workspaceTool(name: string, description: string): ModelTool {
 }
 
 const TOOLS: ModelTool[] = [
-  workspaceTool('list_directory', 'List immediate entries in a project directory, after user approval.'),
-  workspaceTool('read_file', 'Read one text file (or a line range via startLine/endLine) from the project, after user approval.'),
+  workspaceTool('list_directory', 'List immediate entries in a project directory.'),
+  workspaceTool('read_file', 'Read one text file (or a line range via startLine/endLine) from the project.'),
   workspaceTool('create_file', 'Create one new text file, after user approval. Cannot replace an existing file.'),
   workspaceTool('edit_file', 'Replace one unique exact text occurrence, after user reviews and approves the change.'),
   workspaceTool('rename_file', 'Rename or move one regular file inside the project, after user approval.'),
   workspaceTool('delete_file', 'Delete one existing regular file inside the project, after user approval.'),
   { type: 'function', function: { name: 'search_files',
-    description: 'Search text across project files after approval. Returns matching paths, 1-based line numbers and bounded snippets.',
+    description: 'Search text across project files. Returns matching paths, 1-based line numbers and bounded snippets.',
     parameters: { type: 'object', properties: {
       query: { type: 'string', description: 'Non-empty literal text to search for (case-insensitive).' },
       path: { type: 'string', description: 'Optional virtual directory or file path to scope search. Defaults to /.' }
     }, required: ['query'], additionalProperties: false } } },
   { type: 'function', function: { name: 'find_files',
-    description: 'Recursively list files inside a project directory after approval.',
+    description: 'Recursively list files inside a project directory.',
     parameters: { type: 'object', properties: {
       path: { type: 'string', description: 'Optional virtual directory path starting with /. Defaults to /.' },
       pattern: { type: 'string', description: 'Optional case-insensitive path substring filter.' }
@@ -417,6 +418,30 @@ const TOOLS: ModelTool[] = [
     }, required: [], additionalProperties: false } } }
 ];
 
+const BRIDGE_RUN_COMMAND_DESCRIPTION: string =
+  'Run a command in the project directory via the connected Local Exec Bridge (host CLI binaries such as git, node, npm, devecocli, hvigorw, ohpm, hdc, python3, and sh are directly supported) or built-in workspace commands (' + LOCAL_COMMAND_HELP + '). Pass the target binary and literal args directly—NEVER wrap commands in curl/wget to 127.0.0.1:18765/exec or /health. Returns exitCode, stdout, stderr and truncated.';
+
+function buildModelTools(hasExecBridge: boolean): ModelTool[] {
+  if (!hasExecBridge) {
+    return TOOLS;
+  }
+  const result: ModelTool[] = [];
+  for (let i = 0; i < TOOLS.length; i++) {
+    const tool: ModelTool = TOOLS[i];
+    if (tool.function.name === 'run_command') {
+      const def: ToolDefinition = {
+        name: tool.function.name,
+        description: BRIDGE_RUN_COMMAND_DESCRIPTION,
+        parameters: tool.function.parameters
+      };
+      result.push({ type: tool.type, function: def });
+    } else {
+      result.push(tool);
+    }
+  }
+  return result;
+}
+
 export function validateModelEndpoint(baseUrl: string, preservePath: boolean = false): string {
   let base: url.URL;
   try {
@@ -452,7 +477,7 @@ function conversation(history: ChatMessage[], instructions: string, prompt: stri
     remaining -= content.length;
   }
   const commandCapability = hasExecBridge
-    ? 'run_command (built-in HarmonyOS workspace commands PLUS Local Exec Bridge connected: you CAN run real host CLI binaries such as node, hvigorw.js, git, npm, python, sh via run_command with command + args array in the project directory)'
+    ? 'run_command (built-in HarmonyOS workspace commands PLUS Local Exec Bridge connected: you CAN run real host CLI binaries such as node, hvigorw.js, git, npm, python, sh via run_command with command + args array in the project directory). Never invoke curl or wget against the Local Exec Bridge URL (e.g. 127.0.0.1:18765/exec); run_command already routes directly through the authenticated bridge.'
     : 'run_command (built-in HarmonyOS workspace commands; no host OS shell or external compiler/runtime binaries like node, hvigorw, ohpm, or python are available in local sandbox mode—do not waste turns probing them unless connected to a Local Exec Bridge or App Server)';
   let system = 'You are dda, a HarmonyOS assistant. Answer in the user’s language. Use project and network tools when needed. ' +
     'You have local workspace file tools, ' + commandCapability + ', web_search, web_fetch, and sync_repo (which syncs code with remote GitHub/Gitee repositories over HTTPS and auto-detects /.git/config, /.git/HEAD, linked source folder metadata, and saved project remote settings when repoUrl/branch are omitted). ' +
@@ -513,8 +538,8 @@ function wireResponsesReasoningEffort(effort?: string, provider?: string, protoc
 }
 
 function requestBody(config: LocalModelConfig, messages: ModelMessage[], responses: boolean, withTools: boolean,
-  omitReasoning: boolean = false): string {
-  const tools: ModelTool[] = withTools ? TOOLS : [];
+  omitReasoning: boolean = false, hasExecBridge: boolean = false): string {
+  const tools: ModelTool[] = withTools ? buildModelTools(hasExecBridge) : [];
   if (!responses) {
     const body: ChatRequestBody = {
       model: config.model,
@@ -572,27 +597,1149 @@ function requestBody(config: LocalModelConfig, messages: ModelMessage[], respons
   return JSON.stringify(body);
 }
 
-const HIGH_RISK_BRIDGE_COMMANDS: string[] = [
-  'sh', 'bash', 'zsh', 'dash', 'ash', 'cmd', 'powershell', 'pwsh',
-  'rm', 'rmdir', 'del', 'erase', 'format', 'mkfs', 'dd',
-  'sudo', 'su', 'chmod', 'chown', 'kill', 'pkill', 'taskkill', 'shutdown', 'reboot',
-  'curl', 'wget'
+const BUILT_IN_READONLY_COMMANDS: string[] = [
+  'pwd', 'echo', 'ls', 'tree', 'find', 'grep', 'rg', 'cat', 'head', 'tail',
+  'wc', 'stat', 'diff', 'sed', 'sort', 'uniq', 'check-json', 'check-js', 'git'
 ];
 
-const HIGH_RISK_GIT_SUBCOMMANDS: string[] = [
-  'push', 'reset', 'clean', 'checkout', 'rebase', 'merge', 'cherry-pick', 'branch'
+const BRIDGE_VERSION_PROBE_COMMANDS: string[] = [
+  'node', 'npm', 'npx', 'pnpm', 'yarn', 'hvigorw', 'hvigor', 'ohpm', 'hdc',
+  'devecocli', 'python', 'python3', 'cargo', 'rustc', 'go', 'java', 'javac', 'tsc'
 ];
 
-function isHighRiskCommand(cmd: string, argv: string[], useExecBridge: boolean): boolean {
-  const base = cmd.trim().toLowerCase().replace(/^.*[\\/]/, '').replace(/\.exe$/i, '');
+const BRIDGE_PURE_READONLY_COMMANDS: string[] = [
+  'pwd', 'whoami', 'uname', 'hostname', 'which', 'where', 'ls', 'dir',
+  'tree', 'cat', 'head', 'tail', 'wc', 'stat', 'diff', 'grep', 'echo',
+  'date', 'true', 'false', 'basename', 'dirname'
+];
+
+const BRIDGE_FIND_UNSAFE_FLAGS: string[] = [
+  '-delete', '-exec', '-execdir', '-ok', '-okdir', '-fls', '-fprint', '-fprint0', '-fprintf'
+];
+
+const BRIDGE_GIT_READONLY_SUBCOMMANDS: string[] = [
+  'status', 'log', 'diff', 'show', 'rev-parse', 'rev-list', 'merge-base',
+  'for-each-ref', 'show-ref', 'name-rev', 'check-ignore', 'check-attr', 'var',
+  'ls-files', 'ls-tree', 'cat-file', 'describe', 'shortlog', 'blame', 'grep'
+];
+
+const BRIDGE_GIT_READONLY_BRANCH_FLAGS: string[] = [
+  '-a', '--all', '-r', '--remotes', '-l', '--list', '-v', '-vv', '--verbose',
+  '--show-current', '--merged', '--no-merged', '--contains'
+];
+
+const BRIDGE_GIT_CONFIG_READ_FLAGS: string[] = [
+  '--get', '--get-all', '--get-regexp', '-l', '--list'
+];
+
+const BRIDGE_GIT_CONFIG_WRITE_FLAGS: string[] = [
+  '--unset', '--unset-all', '--add', '--replace-all', '-e', '--edit', '--file', '-f'
+];
+
+const BRIDGE_GIT_UNSAFE_GLOBAL_FLAGS: string[] = [
+  '-c', '--config-env', '--exec-path', '--git-dir', '--work-tree'
+];
+
+const ALWAYS_HIGH_RISK_BRIDGE_COMMANDS: string[] = [
+  'sudo', 'su', 'runas', 'doas',
+  'format', 'mkfs', 'fdisk', 'parted', 'diskpart', 'dd',
+  'shutdown', 'reboot', 'halt', 'poweroff', 'init',
+  'kill', 'pkill', 'killall', 'taskkill',
+  'chown', 'chgrp',
+  'ssh', 'scp', 'sftp', 'nc', 'ncat', 'netcat', 'telnet'
+];
+
+const BRIDGE_DELETE_COMMANDS: string[] = ['rm', 'rmdir', 'del', 'erase', 'rd'];
+
+const BRIDGE_SHELL_COMMANDS: string[] = ['sh', 'bash', 'zsh', 'dash', 'ash', 'cmd', 'powershell', 'pwsh'];
+
+const PROTECTED_GIT_BRANCHES: string[] = ['main', 'master', 'release', 'production', 'prod'];
+
+const BRIDGE_UPLOAD_FLAGS: string[] = [
+  '-d', '--data', '--data-raw', '--data-binary', '--data-urlencode',
+  '-F', '--form', '-T', '--upload-file', '--post-data', '--post-file'
+];
+
+const BRIDGE_GIT_PUSH_DANGEROUS_FLAGS: string[] = [
+  '-f', '--force', '--force-with-lease', '--force-if-includes',
+  '--delete', '-d', '--mirror', '--all', '--tags'
+];
+
+function normalizeCommandStem(cmd: string): string {
+  return cmd.trim().toLowerCase().replace(/^.*[\\/]/, '').replace(/\.(?:exe|cmd|bat|ps1)$/i, '');
+}
+
+const SAFE_CURL_BOOL_FLAGS: string[] = [
+  '-s', '-S', '-sS', '-Ss', '-f', '-sSf', '-fsS', '-i', '-v', '-k', '-L',
+  '--silent', '--show-error', '--fail', '--location', '-I', '--head'
+];
+
+const SAFE_CURL_VALUE_FLAGS: string[] = [
+  '-X', '--request', '-H', '--header', '-d', '--data', '--data-raw', '--data-binary',
+  '-o', '--output', '-w', '--write-out', '-m', '--max-time', '--connect-timeout'
+];
+
+const UNSAFE_SHELL_ENV_VARS: string[] = [
+  'PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'NODE_OPTIONS',
+  'PYTHONPATH', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_EXEC_PATH', 'GIT_SSH_COMMAND',
+  'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'BASH_ENV', 'ENV'
+];
+
+const SHELL_FLOW_KEYWORDS: string[] = ['if', 'then', 'elif', 'else', 'fi', 'do', 'done'];
+
+const READONLY_POSIX_SHELLS: string[] = ['sh', 'bash', 'dash', 'zsh'];
+
+interface UnwrappedBridgeCurl {
+  kind: string;
+  command: string;
+  args: string[];
+  timeoutMs?: number;
+}
+
+interface BridgeExecBodyShape {
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  timeoutMs?: number;
+}
+
+interface ShellScanResult {
+  ok: boolean;
+  sanitized: string;
+}
+
+interface ShellTokenizeResult {
+  ok: boolean;
+  words: string[];
+}
+
+function isLoopbackHostName(host: string): boolean {
+  const lower: string = host.trim().toLowerCase();
+  return lower === '127.0.0.1' || lower === 'localhost' || lower === '::1' || lower === '[::1]';
+}
+
+function effectiveUrlPort(parsed: url.URL): string {
+  if (parsed.port) {
+    return parsed.port;
+  }
+  return parsed.protocol === 'https:' ? '443' : '80';
+}
+
+function isDiscardOutputPath(outputPath: string): boolean {
+  if (!outputPath) {
+    return true;
+  }
+  const upper: string = outputPath.trim().toUpperCase();
+  return outputPath === '-' || outputPath === '/dev/null' || upper === 'NUL';
+}
+
+function unwrapLoopbackBridgeCurl(cmd: string, argv: string[], bridgeUrl: string,
+  workspaceRoot: string): UnwrappedBridgeCurl | undefined {
+  if (normalizeCommandStem(cmd) !== 'curl' || !bridgeUrl.trim()) {
+    return undefined;
+  }
+  let targetUrl: string = '';
+  let dataBody: string | undefined = undefined;
+  let outputPath: string = '';
+  for (let i = 0; i < argv.length; i++) {
+    const arg: string = argv[i];
+    if (arg === '--') {
+      if (i + 1 < argv.length) {
+        if (targetUrl || i + 2 < argv.length) {
+          return undefined;
+        }
+        targetUrl = argv[i + 1];
+      }
+      break;
+    }
+    if (SAFE_CURL_BOOL_FLAGS.includes(arg)) {
+      continue;
+    }
+    let matchedValueFlag: string = '';
+    let flagValue: string | undefined = undefined;
+    if (SAFE_CURL_VALUE_FLAGS.includes(arg)) {
+      if (i + 1 >= argv.length) {
+        return undefined;
+      }
+      matchedValueFlag = arg;
+      flagValue = argv[i + 1];
+      i += 1;
+    } else if (arg.startsWith('--')) {
+      const eqIdx: number = arg.indexOf('=');
+      if (eqIdx > 0) {
+        const key: string = arg.slice(0, eqIdx);
+        if (SAFE_CURL_VALUE_FLAGS.includes(key)) {
+          matchedValueFlag = key;
+          flagValue = arg.slice(eqIdx + 1);
+        }
+      }
+    } else if (arg.length > 2 && arg.startsWith('-')) {
+      const shortFlag: string = arg.slice(0, 2);
+      if (shortFlag === '-X' || shortFlag === '-H' || shortFlag === '-d' ||
+        shortFlag === '-o' || shortFlag === '-w' || shortFlag === '-m') {
+        matchedValueFlag = shortFlag;
+        flagValue = arg.slice(2);
+      }
+    }
+    if (matchedValueFlag) {
+      const val: string = flagValue ?? '';
+      if (matchedValueFlag === '-d' || matchedValueFlag === '--data' ||
+        matchedValueFlag === '--data-raw' || matchedValueFlag === '--data-binary') {
+        if (dataBody !== undefined || val.startsWith('@')) {
+          return undefined;
+        }
+        dataBody = val;
+      } else if (matchedValueFlag === '-o' || matchedValueFlag === '--output') {
+        outputPath = val;
+      }
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      return undefined;
+    }
+    if (targetUrl) {
+      return undefined;
+    }
+    targetUrl = arg;
+  }
+  if (!targetUrl || !isDiscardOutputPath(outputPath)) {
+    return undefined;
+  }
+  let parsedTarget: url.URL;
+  let parsedBridge: url.URL;
+  try {
+    parsedTarget = url.URL.parseURL(targetUrl.trim());
+    parsedBridge = url.URL.parseURL(bridgeUrl.trim());
+  } catch (_) {
+    return undefined;
+  }
+  if ((parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:') ||
+    parsedTarget.protocol !== parsedBridge.protocol) {
+    return undefined;
+  }
+  if (!isLoopbackHostName(parsedTarget.hostname) || !isLoopbackHostName(parsedBridge.hostname)) {
+    return undefined;
+  }
+  if (effectiveUrlPort(parsedTarget) !== effectiveUrlPort(parsedBridge)) {
+    return undefined;
+  }
+  if (parsedTarget.pathname === '/health' && dataBody === undefined) {
+    return { kind: 'health', command: '', args: [] };
+  }
+  if (parsedTarget.pathname === '/exec' && dataBody !== undefined) {
+    let parsedBody: BridgeExecBodyShape;
+    try {
+      const rawObj: Object = JSON.parse(dataBody) as Object;
+      if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) {
+        return undefined;
+      }
+      parsedBody = rawObj as BridgeExecBodyShape;
+    } catch (_) {
+      return undefined;
+    }
+    if (typeof parsedBody.command !== 'string' || !parsedBody.command.trim()) {
+      return undefined;
+    }
+    if (parsedBody.args !== undefined) {
+      if (!Array.isArray(parsedBody.args)) {
+        return undefined;
+      }
+      for (let i = 0; i < parsedBody.args.length; i++) {
+        if (typeof parsedBody.args[i] !== 'string') {
+          return undefined;
+        }
+      }
+    }
+    if (parsedBody.cwd !== undefined && typeof parsedBody.cwd !== 'string') {
+      return undefined;
+    }
+    if (parsedBody.cwd && parsedBody.cwd.trim() && isOutsideWorkspacePathToken(parsedBody.cwd.trim(), workspaceRoot)) {
+      return undefined;
+    }
+    const timeoutVal: number | undefined =
+      parsedBody.timeoutMs !== undefined && typeof parsedBody.timeoutMs === 'number' && Number.isInteger(parsedBody.timeoutMs)
+        ? parsedBody.timeoutMs
+        : undefined;
+    const execArgs: string[] = parsedBody.args ? parsedBody.args.slice() : [];
+    return { kind: 'exec', command: parsedBody.command.trim(), args: execArgs, timeoutMs: timeoutVal };
+  }
+  return undefined;
+}
+
+function normalizePosixPath(raw: string): string | undefined {
+  const unified: string = raw.replace(/\\/g, '/');
+  let prefix: string = '';
+  let body: string = unified;
+  if (/^[a-zA-Z]:\//.test(unified)) {
+    prefix = unified.slice(0, 2).toLowerCase() + '/';
+    body = unified.slice(3);
+  } else if (unified.startsWith('/')) {
+    prefix = '/';
+    body = unified.slice(1);
+  } else {
+    return undefined;
+  }
+  const rawParts: string[] = body.split('/');
+  const resolved: string[] = [];
+  for (let i = 0; i < rawParts.length; i++) {
+    const part: string = rawParts[i];
+    if (!part || part === '.') {
+      continue;
+    }
+    if (part === '..') {
+      if (resolved.length === 0) {
+        return undefined;
+      }
+      resolved.pop();
+    } else {
+      resolved.push(part);
+    }
+  }
+  return prefix + resolved.join('/');
+}
+
+function isOutsideWorkspacePathToken(token: string, workspaceRoot: string = ''): boolean {
+  if (!token) { return false; }
+  if (token.startsWith('~')) { return true; }
+  const isAbsToken: boolean = token.startsWith('/') ||
+    token.startsWith('\\') ||
+    /^[a-zA-Z]:[\\/]/.test(token);
+  if (isAbsToken) {
+    const trimmedRoot: string = workspaceRoot.trim();
+    if (!trimmedRoot) {
+      return true;
+    }
+    const normToken: string | undefined = normalizePosixPath(token);
+    const normRoot: string | undefined = normalizePosixPath(trimmedRoot);
+    if (!normToken || !normRoot) {
+      return true;
+    }
+    if (normToken === normRoot) {
+      return false;
+    }
+    const rootWithSlash: string = normRoot.endsWith('/') ? normRoot : normRoot + '/';
+    return !normToken.startsWith(rootWithSlash);
+  }
+  if (/^[a-zA-Z]:/.test(token)) {
+    return true;
+  }
+  return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(token);
+}
+
+function checkBridgePathArg(rawArg: string, workspaceRoot: string): boolean {
+  if (isOutsideWorkspacePathToken(rawArg, workspaceRoot)) {
+    return true;
+  }
+  if (rawArg.startsWith('--')) {
+    const eqIdx: number = rawArg.indexOf('=');
+    if (eqIdx > 0) {
+      const value: string = rawArg.slice(eqIdx + 1);
+      if (value && isOutsideWorkspacePathToken(value, workspaceRoot)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasOutsideWorkspaceBridgeArg(argv: string[], workspaceRoot: string = '', base: string = ''): boolean {
+  if (base === 'grep' || base === 'rg') {
+    let sawExplicitPatternOrFile: boolean = false;
+    let afterDashDash: boolean = false;
+    const positionals: string[] = [];
+    for (let i = 0; i < argv.length; i++) {
+      const rawArg: string = argv[i];
+      if (!afterDashDash && rawArg === '--') {
+        afterDashDash = true;
+        continue;
+      }
+      if (!afterDashDash && (rawArg === '-e' || rawArg === '--regexp')) {
+        sawExplicitPatternOrFile = true;
+        i += 1;
+        continue;
+      }
+      if (!afterDashDash && (rawArg.startsWith('--regexp=') || (rawArg.startsWith('-e') && rawArg.length > 2))) {
+        sawExplicitPatternOrFile = true;
+        continue;
+      }
+      if (!afterDashDash && (rawArg === '-f' || rawArg === '--file')) {
+        sawExplicitPatternOrFile = true;
+        if (i + 1 < argv.length && isOutsideWorkspacePathToken(argv[i + 1], workspaceRoot)) {
+          return true;
+        }
+        i += 1;
+        continue;
+      }
+      if (!afterDashDash && rawArg.startsWith('--file=')) {
+        sawExplicitPatternOrFile = true;
+        const fileVal: string = rawArg.slice('--file='.length);
+        if (fileVal && isOutsideWorkspacePathToken(fileVal, workspaceRoot)) {
+          return true;
+        }
+        continue;
+      }
+      if (!afterDashDash && rawArg.startsWith('-')) {
+        if (checkBridgePathArg(rawArg, workspaceRoot)) {
+          return true;
+        }
+        continue;
+      }
+      positionals.push(rawArg);
+    }
+    const startIdx: number = (!sawExplicitPatternOrFile && positionals.length >= 2) ? 1 : 0;
+    if (startIdx === 1 && /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(positionals[0])) {
+      return true;
+    }
+    for (let i = startIdx; i < positionals.length; i++) {
+      if (isOutsideWorkspacePathToken(positionals[i], workspaceRoot)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  for (let i = 0; i < argv.length; i++) {
+    if (checkBridgePathArg(argv[i], workspaceRoot)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface GitSubcommandParse {
+  sub: string;
+  subArgs: string[];
+}
+
+function parseGitSubcommandAndArgs(argv: string[], workspaceRoot: string = ''): GitSubcommandParse | undefined {
+  let idx: number = 0;
+  while (idx < argv.length) {
+    const token: string = argv[idx];
+    const lower: string = token.toLowerCase();
+    if (lower === '--no-pager') {
+      idx += 1;
+      continue;
+    }
+    if (token === '-C') {
+      if (idx + 1 >= argv.length) {
+        return undefined;
+      }
+      const dir: string = argv[idx + 1];
+      if (!dir || isOutsideWorkspacePathToken(dir, workspaceRoot)) {
+        return undefined;
+      }
+      idx += 2;
+      continue;
+    }
+    if (BRIDGE_GIT_UNSAFE_GLOBAL_FLAGS.includes(token) ||
+      BRIDGE_GIT_UNSAFE_GLOBAL_FLAGS.includes(lower) ||
+      lower.startsWith('--config-env=') ||
+      lower.startsWith('--exec-path=') ||
+      lower.startsWith('--git-dir=') ||
+      lower.startsWith('--work-tree=')) {
+      return undefined;
+    }
+    break;
+  }
+  if (idx >= argv.length) {
+    return undefined;
+  }
+  return { sub: argv[idx].trim().toLowerCase(), subArgs: argv.slice(idx + 1) };
+}
+
+function isShellOperatorBoundaryChar(ch: string): boolean {
+  return ch === '' || ch === ' ' || ch === '\t' || ch === '\n' || ch === ';' || ch === '|' || ch === '&' || ch === ')';
+}
+
+function findMatchingCommandSubEnd(script: string, openParenIdx: number): number {
+  let depth: number = 1;
+  let quote: string = '';
+  for (let i = openParenIdx + 1; i < script.length; i++) {
+    const ch: string = script[i];
+    if (quote === '\'') {
+      if (ch === '\'') {
+        quote = '';
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < script.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        quote = '';
+      } else if (ch === '$' && i + 1 < script.length && script[i + 1] === '(') {
+        depth += 1;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '\\' && i + 1 < script.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '$' && i + 1 < script.length && script[i + 1] === '(') {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      depth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function scanAndSanitizeShellScript(script: string, workspaceRoot: string, depth: number): ShellScanResult {
+  let out: string = '';
+  let quote: string = '';
+  for (let i = 0; i < script.length; i++) {
+    const ch: string = script[i];
+    if (quote === '\'') {
+      out += ch;
+      if (ch === '\'') {
+        quote = '';
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < script.length) {
+        out += ch + script[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === '`') {
+        return { ok: false, sanitized: '' };
+      }
+      if (ch === '$' && i + 1 < script.length && script[i + 1] === '(') {
+        const endIdx: number = findMatchingCommandSubEnd(script, i + 1);
+        if (endIdx < 0) {
+          return { ok: false, sanitized: '' };
+        }
+        const inner: string = script.slice(i + 2, endIdx);
+        if (!isReadOnlyBridgeShellScript(inner, workspaceRoot, depth + 1)) {
+          return { ok: false, sanitized: '' };
+        }
+        out += '__DDA_RO_SUB__';
+        i = endIdx;
+        continue;
+      }
+      out += ch;
+      if (ch === '"') {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '\\' && i + 1 < script.length) {
+      out += ch + script[i + 1];
+      i += 1;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '`') {
+      return { ok: false, sanitized: '' };
+    }
+    if (ch === '$' && i + 1 < script.length && script[i + 1] === '(') {
+      const endIdx: number = findMatchingCommandSubEnd(script, i + 1);
+      if (endIdx < 0) {
+        return { ok: false, sanitized: '' };
+      }
+      const inner: string = script.slice(i + 2, endIdx);
+      if (!isReadOnlyBridgeShellScript(inner, workspaceRoot, depth + 1)) {
+        return { ok: false, sanitized: '' };
+      }
+      out += '__DDA_RO_SUB__';
+      i = endIdx;
+      continue;
+    }
+    if (ch === '2' && i + 1 < script.length && script[i + 1] === '>') {
+      const prev: string = i > 0 ? script[i - 1] : '';
+      if (isShellOperatorBoundaryChar(prev)) {
+        if (script.slice(i, i + 11) === '2>/dev/null' &&
+          isShellOperatorBoundaryChar(i + 11 < script.length ? script[i + 11] : '')) {
+          out += ' ';
+          i += 10;
+          continue;
+        }
+        if (script.slice(i, i + 4) === '2>&1' &&
+          isShellOperatorBoundaryChar(i + 4 < script.length ? script[i + 4] : '')) {
+          out += ' ';
+          i += 3;
+          continue;
+        }
+      }
+    }
+    if (ch === '>' || ch === '<') {
+      return { ok: false, sanitized: '' };
+    }
+    if (ch === '&') {
+      if (i + 1 < script.length && script[i + 1] === '&') {
+        out += '&&';
+        i += 1;
+        continue;
+      }
+      return { ok: false, sanitized: '' };
+    }
+    out += ch;
+  }
+  if (quote) {
+    return { ok: false, sanitized: '' };
+  }
+  return { ok: true, sanitized: out };
+}
+
+function splitShellSegments(sanitized: string): string[] {
+  const segments: string[] = [];
+  let current: string = '';
+  let quote: string = '';
+  for (let i = 0; i < sanitized.length; i++) {
+    const ch: string = sanitized[i];
+    if (quote === '\'') {
+      current += ch;
+      if (ch === '\'') { quote = ''; }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < sanitized.length) {
+        current += ch + sanitized[i + 1];
+        i += 1;
+        continue;
+      }
+      current += ch;
+      if (ch === '"') { quote = ''; }
+      continue;
+    }
+    if (ch === '\\' && i + 1 < sanitized.length) {
+      current += ch + sanitized[i + 1];
+      i += 1;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ';' || ch === '\n') {
+      if (current.trim()) { segments.push(current.trim()); }
+      current = '';
+      continue;
+    }
+    if (ch === '|') {
+      if (i + 1 < sanitized.length && sanitized[i + 1] === '|') { i += 1; }
+      if (current.trim()) { segments.push(current.trim()); }
+      current = '';
+      continue;
+    }
+    if (ch === '&' && i + 1 < sanitized.length && sanitized[i + 1] === '&') {
+      i += 1;
+      if (current.trim()) { segments.push(current.trim()); }
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) { segments.push(current.trim()); }
+  return segments;
+}
+
+function tokenizeShellSegment(segment: string): ShellTokenizeResult {
+  const words: string[] = [];
+  let word: string = '';
+  let inWord: boolean = false;
+  let quote: string = '';
+  for (let i = 0; i < segment.length; i++) {
+    const ch: string = segment[i];
+    if (quote === '\'') {
+      if (ch === '\'') {
+        quote = '';
+      } else {
+        word += ch;
+      }
+      inWord = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < segment.length) {
+        const next: string = segment[i + 1];
+        if (next === '"' || next === '\\' || next === '$' || next === '`' || next === '\n') {
+          word += next;
+          i += 1;
+        } else {
+          word += ch;
+        }
+        inWord = true;
+        continue;
+      }
+      if (ch === '"') {
+        quote = '';
+      } else {
+        word += ch;
+      }
+      inWord = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < segment.length) {
+      word += segment[i + 1];
+      i += 1;
+      inWord = true;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') {
+      quote = ch;
+      inWord = true;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      if (inWord) {
+        words.push(word);
+        word = '';
+        inWord = false;
+      }
+      continue;
+    }
+    word += ch;
+    inWord = true;
+  }
+  if (quote) {
+    return { ok: false, words: [] };
+  }
+  if (inWord) {
+    words.push(word);
+  }
+  return { ok: true, words: words };
+}
+
+function isReadOnlyBridgeShellScript(script: string, workspaceRoot: string, depth: number = 0): boolean {
+  if (depth > 2) {
+    return false;
+  }
+  const normalized: string = script.replace(/\r\n/g, '\n');
+  if (!normalized.trim() || normalized.length > 4096 || normalized.includes('\u0000') || normalized.includes('\r')) {
+    return false;
+  }
+  const scanned: ShellScanResult = scanAndSanitizeShellScript(normalized, workspaceRoot, depth);
+  if (!scanned.ok) {
+    return false;
+  }
+  const segments: string[] = splitShellSegments(scanned.sanitized);
+  if (segments.length === 0) {
+    return false;
+  }
+  for (let s = 0; s < segments.length; s++) {
+    const tokenized: ShellTokenizeResult = tokenizeShellSegment(segments[s]);
+    if (!tokenized.ok) {
+      return false;
+    }
+    let idx: number = 0;
+    const words: string[] = tokenized.words;
+    while (idx < words.length && SHELL_FLOW_KEYWORDS.includes(words[idx])) {
+      idx += 1;
+    }
+    if (idx >= words.length) {
+      continue;
+    }
+    if (words[idx] === 'for') {
+      if (idx + 2 >= words.length || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(words[idx + 1]) || words[idx + 2] !== 'in') {
+        return false;
+      }
+      for (let k = idx + 3; k < words.length; k++) {
+        if (isOutsideWorkspacePathToken(words[k], workspaceRoot)) {
+          return false;
+        }
+      }
+      continue;
+    }
+    while (idx < words.length) {
+      const assignMatch = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(words[idx]);
+      if (!assignMatch) {
+        break;
+      }
+      const varName: string = assignMatch[1];
+      const varVal: string = assignMatch[2];
+      if (UNSAFE_SHELL_ENV_VARS.includes(varName.toUpperCase()) || isOutsideWorkspacePathToken(varVal, workspaceRoot)) {
+        return false;
+      }
+      idx += 1;
+    }
+    if (idx >= words.length) {
+      continue;
+    }
+    const cmdWords: string[] = words.slice(idx);
+    const cmdName: string = cmdWords[0];
+    if (cmdName === '[' || cmdName === 'test') {
+      if (cmdName === '[' && cmdWords[cmdWords.length - 1] !== ']') {
+        return false;
+      }
+      const endOp: number = cmdName === '[' ? cmdWords.length - 1 : cmdWords.length;
+      for (let k = 1; k < endOp; k++) {
+        if (isOutsideWorkspacePathToken(cmdWords[k], workspaceRoot)) {
+          return false;
+        }
+      }
+      continue;
+    }
+    if (cmdName === 'cd') {
+      if (cmdWords.length !== 2 || !cmdWords[1] || isOutsideWorkspacePathToken(cmdWords[1], workspaceRoot)) {
+        return false;
+      }
+      continue;
+    }
+    if (!isReadOnlyBridgeCommand(normalizeCommandStem(cmdName), cmdWords.slice(1), workspaceRoot)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isReadOnlyBridgeCommand(base: string, argv: string[], workspaceRoot: string = ''): boolean {
+  if (READONLY_POSIX_SHELLS.includes(base) && argv.length === 2 && argv[0] === '-c') {
+    return isReadOnlyBridgeShellScript(argv[1], workspaceRoot, 0);
+  }
+  if (hasOutsideWorkspaceBridgeArg(argv, workspaceRoot, base)) {
+    return false;
+  }
+  if (base === 'devecocli') {
+    if (argv.length >= 1 && (argv[0] === '--help' || argv[0] === '-h' || argv[0] === 'help')) {
+      return true;
+    }
+    if (argv.length >= 2 && argv[0] === 'skills' && argv[1] === 'list') {
+      return true;
+    }
+    if (argv.length === 2 && argv[0] === 'auth' && argv[1] === 'status') {
+      return true;
+    }
+    if (argv.length >= 2 && (argv[0] === 'device' || argv[0] === 'emulator') && argv[1] === 'list') {
+      return true;
+    }
+  }
+  if (BRIDGE_VERSION_PROBE_COMMANDS.includes(base) &&
+    argv.length === 1 &&
+    (argv[0] === '-v' || argv[0] === '--version' || argv[0] === '-V')) {
+    return true;
+  }
+  if (BRIDGE_PURE_READONLY_COMMANDS.includes(base)) {
+    return true;
+  }
+  if (base === 'rg') {
+    for (let i = 0; i < argv.length; i++) {
+      if (argv[i] === '--pre' || argv[i].startsWith('--pre=')) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (base === 'find') {
+    for (let i = 0; i < argv.length; i++) {
+      if (BRIDGE_FIND_UNSAFE_FLAGS.includes(argv[i].toLowerCase())) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (base === 'sort') {
+    for (let i = 0; i < argv.length; i++) {
+      const arg: string = argv[i];
+      if (arg === '-o' || arg === '--output' || arg.startsWith('--output=') || /^-[a-zA-Z]*o/.test(arg)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (base === 'uniq') {
+    let positionalCount: number = 0;
+    for (let i = 0; i < argv.length; i++) {
+      if (!argv[i].startsWith('-')) {
+        positionalCount += 1;
+      }
+    }
+    return positionalCount <= 1;
+  }
+  if (base === 'sed') {
+    let hasQuiet: boolean = false;
+    let hasPrintExpr: boolean = false;
+    for (let i = 0; i < argv.length; i++) {
+      const arg: string = argv[i];
+      if (arg === '--in-place' || arg.startsWith('--in-place=') || /^-[a-zA-Z]*i/.test(arg)) {
+        return false;
+      }
+      if (arg === '-n') {
+        hasQuiet = true;
+        continue;
+      }
+      if (arg === '-e') {
+        if (i + 1 < argv.length && /^\d+(?:,(\d+|\$))?p$/.test(argv[i + 1].trim())) {
+          hasPrintExpr = true;
+        }
+        i += 1;
+        continue;
+      }
+      if (!arg.startsWith('-') && /^\d+(?:,(\d+|\$))?p$/.test(arg.trim())) {
+        hasPrintExpr = true;
+      }
+    }
+    return hasQuiet && hasPrintExpr;
+  }
+  if (base === 'git') {
+    const parsed = parseGitSubcommandAndArgs(argv, workspaceRoot);
+    if (!parsed) {
+      return false;
+    }
+    const sub: string = parsed.sub;
+    const subArgs: string[] = parsed.subArgs;
+    if (BRIDGE_GIT_READONLY_SUBCOMMANDS.includes(sub)) {
+      for (let i = 0; i < subArgs.length; i++) {
+        const arg: string = subArgs[i];
+        if (arg === '--output' || arg.startsWith('--output=') || arg === '--ext-diff') {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (sub === 'hash-object') {
+      for (let i = 0; i < subArgs.length; i++) {
+        const arg: string = subArgs[i];
+        if (arg === '-w' || /^-[a-zA-Z]*w/.test(arg)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (sub === 'branch') {
+      for (let i = 0; i < subArgs.length; i++) {
+        if (!BRIDGE_GIT_READONLY_BRANCH_FLAGS.includes(subArgs[i])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (sub === 'remote') {
+      return subArgs.length === 0 ||
+        (subArgs.length === 1 && (subArgs[0] === '-v' || subArgs[0] === '--verbose')) ||
+        (subArgs.length === 2 && subArgs[0] === 'get-url' && !subArgs[1].startsWith('-'));
+    }
+    if (sub === 'tag') {
+      return subArgs.length === 0 || (subArgs[0] === '-l' || subArgs[0] === '--list');
+    }
+    if (sub === 'config') {
+      let hasReadFlag: boolean = false;
+      for (let i = 0; i < subArgs.length; i++) {
+        const arg: string = subArgs[i];
+        if (BRIDGE_GIT_CONFIG_WRITE_FLAGS.includes(arg) || arg.startsWith('--file=')) {
+          return false;
+        }
+        if (BRIDGE_GIT_CONFIG_READ_FLAGS.includes(arg)) {
+          hasReadFlag = true;
+        }
+      }
+      return hasReadFlag;
+    }
+    return false;
+  }
+  return false;
+}
+
+function isReadOnlyCommand(cmd: string, argv: string[], useExecBridge: boolean, workspaceRoot: string = ''): boolean {
   if (!useExecBridge) {
+    return BUILT_IN_READONLY_COMMANDS.includes(cmd.trim());
+  }
+  return isReadOnlyBridgeCommand(normalizeCommandStem(cmd), argv, workspaceRoot);
+}
+
+function isReadOnlyToolCall(name: string, cmd: string, argv: string[], useExecBridge: boolean, syncMode: string,
+  workspaceRoot: string = ''): boolean {
+  if (name === 'list_directory' || name === 'read_file' || name === 'search_files' ||
+    name === 'find_files' || name === 'ocr_extract_text' || name === 'web_search' || name === 'web_fetch') {
+    return true;
+  }
+  if (name === 'sync_repo') {
+    return syncMode === 'status';
+  }
+  if (name === 'run_command') {
+    return isReadOnlyCommand(cmd, argv, useExecBridge, workspaceRoot);
+  }
+  return false;
+}
+
+function isProtectedGitBranchName(branch: string): boolean {
+  const normalized: string = branch.trim().toLowerCase();
+  return PROTECTED_GIT_BRANCHES.includes(normalized);
+}
+
+function isDangerousBridgeGitPush(subArgs: string[], fullAccess: boolean): boolean {
+  if (!fullAccess) {
+    return true;
+  }
+  const positionals: string[] = [];
+  let afterDashDash: boolean = false;
+  for (let i = 0; i < subArgs.length; i++) {
+    const arg: string = subArgs[i];
+    if (!afterDashDash && arg === '--') {
+      afterDashDash = true;
+      continue;
+    }
+    if (!afterDashDash && arg.startsWith('-')) {
+      const lower: string = arg.toLowerCase();
+      if (BRIDGE_GIT_PUSH_DANGEROUS_FLAGS.includes(arg) ||
+        BRIDGE_GIT_PUSH_DANGEROUS_FLAGS.includes(lower) ||
+        /^-[a-z]*f/.test(lower)) {
+        return true;
+      }
+      continue;
+    }
+    positionals.push(arg);
+  }
+  if (positionals.length < 2) {
+    return true;
+  }
+  for (let i = 1; i < positionals.length; i++) {
+    const refspec: string = positionals[i];
+    if (!refspec || refspec.startsWith('+') || refspec.startsWith(':')) {
+      return true;
+    }
+    const colonIdx: number = refspec.indexOf(':');
+    const targetRef: string = colonIdx === -1 ? refspec : refspec.slice(colonIdx + 1);
+    const trimmedTarget: string = targetRef.trim();
+    const targetLower: string = trimmedTarget.toLowerCase();
+    if (!trimmedTarget || targetLower === 'head') {
+      return true;
+    }
+    const branchName: string = targetLower.startsWith('refs/heads/')
+      ? trimmedTarget.slice('refs/heads/'.length)
+      : trimmedTarget;
+    if (isProtectedGitBranchName(branchName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasDestructiveBridgePayload(lower: string): boolean {
+  return /\brm\s+-[a-z]*r[a-z]*\b/.test(lower) ||
+    /\bremove-item\b[\s\S]*-recurse\b/.test(lower) ||
+    /\b(?:rd|rmdir|del|erase)\b[\s\S]*(?:^|\s)\/s(?:\s|$)/.test(lower) ||
+    /(?:^|\s|[\\/])sudo(?:\s|$)/.test(lower) ||
+    /\bstart-process\b[\s\S]*-verb\s+['"]?runas\b/.test(lower) ||
+    /(?:^|\s)runas\s+\/user:/.test(lower) ||
+    /\bgit\s+reset\b[\s\S]*--hard\b/.test(lower) ||
+    /\bgit\s+clean\b[\s\S]*(?:^|\s)(?:--force|-[a-z]*f)\b/.test(lower) ||
+    /\bgit\s+push\b[\s\S]*(?:--force|-f\b|--delete|--mirror|\bmain\b|\bmaster\b)/.test(lower) ||
+    /\b(?:curl|wget|fetch)\b[\s\S]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|python[0-9.]*|node|pwsh|powershell)\b/.test(lower) ||
+    /\b(?:mkfs|fdisk|diskpart|format-volume|clear-disk|shutdown|reboot)\b/.test(lower) ||
+    /\bdd\s+if=/.test(lower);
+}
+
+function isBridgeUploadFlag(arg: string): boolean {
+  for (let i = 0; i < BRIDGE_UPLOAD_FLAGS.length; i++) {
+    const flag: string = BRIDGE_UPLOAD_FLAGS[i];
+    if (arg === flag || arg.startsWith(flag + '=')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isHighRiskCommand(cmd: string, argv: string[], useExecBridge: boolean, fullAccess: boolean,
+  workspaceRoot: string = ''): boolean {
+  const base: string = normalizeCommandStem(cmd);
+  if (!useExecBridge) {
+    if (fullAccess) {
+      return false;
+    }
     return base === 'rm';
   }
-  if (HIGH_RISK_BRIDGE_COMMANDS.includes(base)) {
+  if (ALWAYS_HIGH_RISK_BRIDGE_COMMANDS.includes(base)) {
     return true;
   }
-  if (base === 'git' && argv.length > 0 && HIGH_RISK_GIT_SUBCOMMANDS.includes(argv[0].trim().toLowerCase())) {
+  if (base === 'chmod') {
+    if (hasOutsideWorkspaceBridgeArg(argv, workspaceRoot, base)) {
+      return true;
+    }
+    for (let i = 0; i < argv.length; i++) {
+      const arg: string = argv[i];
+      if (arg === '-R' || arg === '--recursive' || arg === '777' || arg === '666' || arg === 'a+w') {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (BRIDGE_DELETE_COMMANDS.includes(base)) {
+    let hasRecursive: boolean = false;
+    let hasWildcard: boolean = false;
+    for (let i = 0; i < argv.length; i++) {
+      const arg: string = argv[i];
+      const lowerArg: string = arg.toLowerCase();
+      if (lowerArg === '--recursive' || lowerArg === '/s' || /^-[a-z]*r[a-z]*$/.test(lowerArg)) {
+        hasRecursive = true;
+      }
+      if (!arg.startsWith('-') && lowerArg !== '/s' && lowerArg !== '/f' && lowerArg !== '/q' && arg.includes('*')) {
+        hasWildcard = true;
+      }
+    }
+    if (hasRecursive || hasWildcard || hasOutsideWorkspaceBridgeArg(argv, workspaceRoot, base)) {
+      return true;
+    }
+    return !fullAccess;
+  }
+  if (base === 'git') {
+    const parsed = parseGitSubcommandAndArgs(argv, workspaceRoot);
+    if (parsed) {
+      const sub: string = parsed.sub;
+      const subArgs: string[] = parsed.subArgs;
+      if (sub === 'reset') {
+        for (let i = 0; i < subArgs.length; i++) {
+          if (subArgs[i] === '--hard') {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (sub === 'clean') {
+        for (let i = 0; i < subArgs.length; i++) {
+          const arg: string = subArgs[i];
+          if (arg === '--force' || /^-[a-z]*f/i.test(arg)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (sub === 'push') {
+        return isDangerousBridgeGitPush(subArgs, fullAccess);
+      }
+    }
+  }
+  if (base === 'curl' || base === 'wget') {
+    for (let i = 0; i < argv.length; i++) {
+      if (isBridgeUploadFlag(argv[i])) {
+        return true;
+      }
+    }
+  }
+  const lower: string = [base].concat(argv).join(' ').toLowerCase();
+  if (hasDestructiveBridgePayload(lower)) {
     return true;
+  }
+  const isShell: boolean = BRIDGE_SHELL_COMMANDS.includes(base);
+  const isNodeInline: boolean = base === 'node' && argv.some((a: string) =>
+    a === '-e' || a === '-p' || a === '--eval' || a === '--print' ||
+    a.startsWith('--eval=') || a.startsWith('--print=') || /^-[ep]{1,2}\S/.test(a));
+  const isPythonInline: boolean = (base === 'python' || base === 'python3' || base === 'py') && argv.includes('-c');
+  if (isShell || isNodeInline || isPythonInline) {
+    return !fullAccess;
   }
   return false;
 }
@@ -615,6 +1762,19 @@ export class LocalModelTransport implements CodexTransport {
 
   constructor(workspace: LocalWorkspace) {
     this.workspace = workspace;
+  }
+
+  updateAccessPolicy(accessMode: string, alwaysAllowKeys?: string[]): void {
+    this.config.accessMode = accessMode || ACCESS_MODE_REQUIRE_APPROVAL;
+    if (alwaysAllowKeys !== undefined) {
+      this.config.alwaysAllowKeys = alwaysAllowKeys.slice();
+    }
+  }
+
+  grantTurnAutoApprove(): void {
+    if (this.current && !this.current.cancelled) {
+      this.current.taskAutoApprove = true;
+    }
   }
 
   configure(config: LocalModelConfig): void {
@@ -845,7 +2005,8 @@ export class LocalModelTransport implements CodexTransport {
       consecutiveEditFailures: 0,
       consecutiveCommandFailures: 0,
       repeatedToolErrorKey: '',
-      repeatedToolErrorCount: 0 };
+      repeatedToolErrorCount: 0,
+      taskAutoApprove: false };
     this.preparedRunId = '';
     const journal = new LocalRunJournal(this.workspace, threadId);
     const jevIdentity = config.jev ? JSON.stringify([config.jev.endpoint, config.jev.model]) : '';
@@ -1579,7 +2740,8 @@ export class LocalModelTransport implements CodexTransport {
         req.on('dataEnd', () => { ended = true; finish(); });
         req.requestInStream(endpoint, {
           method: http.RequestMethod.POST, header: headers,
-          extraData: requestBody(config, messages, responses, withTools, omitReasoning),
+          extraData: requestBody(config, messages, responses, withTools, omitReasoning,
+            !!(this.resolvedBridge && this.resolvedBridge.url)),
           usingCache: false, connectTimeout: 25000, readTimeout: totalTimeoutMs, maxRedirects: 0
         }).then((code: number) => { status = code; finish(); }).catch((error: Error) => {
           const msg = error.message ?? '';
@@ -1831,9 +2993,9 @@ export class LocalModelTransport implements CodexTransport {
       return JSON.stringify(okPayload);
     }
     const isNetworkTool = name === 'web_search' || name === 'web_fetch' || name === 'sync_repo';
-    const cmd = args.command ?? '';
-    const argv = args.args ?? [];
-    const customTimeoutMs = args.timeoutMs;
+    let cmd = args.command ?? '';
+    let argv = args.args ?? [];
+    let customTimeoutMs = args.timeoutMs;
     const ocrMaxChars = args.maxChars;
     let path = isNetworkTool ? '/' : (args.path ?? (name === 'search_files' || name === 'find_files' ? '/' : ''));
     const targetUrl = args.url ?? '';
@@ -1857,13 +3019,50 @@ export class LocalModelTransport implements CodexTransport {
       return 'sync_repo maxFiles must be an integer between 1 and 200.';
     }
     let useExecBridge = false;
+    if (name === 'run_command' && this.resolvedBridge && this.resolvedBridge.url &&
+      typeof cmd === 'string' && Array.isArray(argv)) {
+      const unwrapped = unwrapLoopbackBridgeCurl(cmd, argv, this.resolvedBridge.url, this.workspace.activeRoot());
+      if (unwrapped) {
+        if (unwrapped.kind === 'health') {
+          const id = 'tool-' + util.generateRandomUUID();
+          this.listener?.({ kind: SessionEventKind.ToolStarted, id: id, threadId: turn.threadId, turnId: turn.id,
+            itemId: id, command: '检查本机命令桥健康状态', toolName: name });
+          const probe = await probeExecBridge(this.resolvedBridge.url, this.resolvedBridge.token);
+          const healthOutput: LocalCommandResult = {
+            exitCode: probe.ok ? 0 : 1,
+            stdout: probe.ok ? '200' : '',
+            stderr: probe.ok ? '' : probe.message,
+            truncated: false
+          };
+          const receipt: LocalRunReceipt = {
+            id: id,
+            tool: 'command_bridge_health',
+            path: '/',
+            status: probe.ok ? 'ok' : 'failed',
+            exitCode: healthOutput.exitCode
+          };
+          ctx.state.receipts.push(receipt);
+          ctx.state = await ctx.journal.save(ctx.state);
+          const durationMs = Math.max(1, Date.now() - toolStartMs);
+          const healthSummary = probe.ok ? '本机命令桥在线（200）' : ('本机命令桥不可用：' + probe.message);
+          this.listener?.({ kind: SessionEventKind.ToolCompleted, id: id, threadId: turn.threadId, turnId: turn.id,
+            itemId: id, text: healthSummary, toolName: name, durationMs: durationMs });
+          return JSON.stringify(healthOutput);
+        }
+        cmd = unwrapped.command;
+        argv = unwrapped.args;
+        if (customTimeoutMs === undefined && unwrapped.timeoutMs !== undefined) {
+          customTimeoutMs = unwrapped.timeoutMs;
+        }
+      }
+    }
     if (name === 'run_command') {
       const bridge = this.resolvedBridge;
       const hasBridge = !!(bridge && bridge.url);
-      const invalid = typeof cmd !== 'string' || !Array.isArray(args.args) ? '命令需要名称和参数数组' :
+      const invalid = typeof cmd !== 'string' || !Array.isArray(argv) ? '命令需要名称和参数数组' :
         validateProjectCommand(cmd, argv);
       if (invalid) {
-        if (hasBridge && typeof cmd === 'string' && cmd.trim().length > 0 && Array.isArray(args.args)) {
+        if (hasBridge && typeof cmd === 'string' && cmd.trim().length > 0 && Array.isArray(argv)) {
           useExecBridge = true;
           path = '/';
         } else {
@@ -2018,10 +3217,22 @@ export class LocalModelTransport implements CodexTransport {
       '将此' + (name === 'list_directory' ? '目录的条目名称' : '文件的文本') + '发送至模型服务 ' + origin + '。';
     const requestDigest = 'sha256:' + await runFingerprint(JSON.stringify([approvalId, name, path, preview, reason]));
     const allowKey = name + ':' + command;
-    const highRiskCmd = name === 'run_command' && isHighRiskCommand(cmd, argv, useExecBridge);
-    const canAutoApprove = canAlwaysAllowTool(name) && !highRiskCmd;
-    const autoApproved = (this.config.accessMode === ACCESS_MODE_FULL_ACCESS && canAutoApprove) ||
-      (canAutoApprove && (this.config.alwaysAllowKeys ?? []).includes(allowKey));
+    const workspaceRoot: string = this.workspace.activeRoot();
+    const fullAccess: boolean = this.config.accessMode === ACCESS_MODE_FULL_ACCESS;
+    const readOnlyCall: boolean = isReadOnlyToolCall(name, cmd, argv, useExecBridge, syncMode, workspaceRoot);
+    const mandatoryHighRiskCmd: boolean = name === 'run_command' && !readOnlyCall &&
+      isHighRiskCommand(cmd, argv, useExecBridge, true, workspaceRoot);
+    const isDeleteOp: boolean = name === 'delete_file' ||
+      (name === 'run_command' && !readOnlyCall && BRIDGE_DELETE_COMMANDS.includes(normalizeCommandStem(cmd)));
+    const canAllowForTask: boolean = !isDeleteOp && !mandatoryHighRiskCmd;
+    const taskAllowed: boolean = turn.taskAutoApprove && canAllowForTask;
+    const highRiskCmd: boolean = name === 'run_command' && !readOnlyCall &&
+      isHighRiskCommand(cmd, argv, useExecBridge, fullAccess || taskAllowed, workspaceRoot);
+    const canSaveAlwaysAllow: boolean = canAlwaysAllowTool(name) && !highRiskCmd;
+    const savedAllowed: boolean = canSaveAlwaysAllow && (this.config.alwaysAllowKeys ?? []).includes(allowKey);
+    const fullAccessAllowed: boolean = fullAccess && !highRiskCmd;
+    const autoApproved: boolean = readOnlyCall || fullAccessAllowed || taskAllowed || savedAllowed;
+    const effectiveRiskLevel: string = highRiskCmd ? 'HIGH' : toolRiskLevel(name);
     const approved = autoApproved ? true : await new Promise<boolean>((resolve) => {
       turn.approvalId = approvalId;
       turn.approvalDigest = requestDigest;
@@ -2029,7 +3240,8 @@ export class LocalModelTransport implements CodexTransport {
       this.listener?.({ kind: SessionEventKind.ApprovalRequired, id: approvalId, threadId: turn.threadId,
         turnId: turn.id, requestId: approvalId, reason: reason,
         command: preview, digest: requestDigest, toolName: name,
-        riskLevel: highRiskCmd ? 'high' : toolRiskLevel(name), canAlwaysAllow: canAutoApprove, allowKey: allowKey });
+        riskLevel: effectiveRiskLevel, canAlwaysAllow: canSaveAlwaysAllow,
+        canAllowForTask: canAllowForTask, allowKey: allowKey });
     });
     if (turn.cancelled) { return 'Cancelled.'; }
     let result: string = '';

@@ -136,9 +136,8 @@ async function task(t, invalidJson = false) {
 test('approved project work survives a process stop before verification and Jev roles finish the same task', async t => {
   const flow = await task(t);
   const approvals = await flow.phase('stop-before-review', 'review');
-  assert.equal(approvals.length, 2);
+  assert.equal(approvals.length, 1);
   assert(approvals[0].includes('/project.json'));
-  assert(approvals[1].includes('check-json'));
   assert.deepEqual(flow.events, ['route', 'plan', 'request-tools', 'draft']);
   assert.deepEqual(await flow.phase('resume'), []);
   assert.deepEqual(flow.events, ['route', 'plan', 'request-tools', 'draft', 'reject', 'request-duplicate', 'correct', 'accept']);
@@ -164,8 +163,7 @@ test('verifying a previously interrupted write records its hash match and resume
   assert.equal(first.length, 1);
   assert(first[0].includes('/project.json'));
   const remaining = await flow.phase('verify-and-resume');
-  assert.equal(remaining.length, 1);
-  assert(remaining[0].includes('check-json'));
+  assert.equal(remaining.length, 0);
   assert.deepEqual(flow.events, ['route', 'plan', 'request-tools', 'resume-tools', 'draft',
     'reject', 'request-duplicate', 'correct', 'accept']);
   assert.deepEqual(flow.errors, []);
@@ -174,7 +172,7 @@ test('verifying a previously interrupted write records its hash match and resume
 test('a verifier approving a failed project check cannot complete the task', async t => {
   const flow = await task(t, true);
   const approvals = await flow.phase('invalid-check');
-  assert.equal(approvals.length, 2);
+  assert.equal(approvals.length, 1);
   assert.equal(flow.events.filter(event => event === 'route').length, 1);
   assert(flow.events.includes('false-accept'));
   assert.deepEqual(flow.errors, []);

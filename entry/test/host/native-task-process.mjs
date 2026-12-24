@@ -71,7 +71,7 @@ if (mode === 'resume' || mode === 'verify-and-resume') {
   assert.equal(done.phase, 'done');
   assert.equal(done.role, 'full-roles');
   assert(completed);
-  assert.equal(approvals.length, verify ? 1 : 0);
+  assert.equal(approvals.length, 0);
   assert.deepEqual(done.receipts.map(r => [r.tool, r.status]), [['create_file', 'ok'], ['command_check_json', 'ok']]);
   assert.equal(done.receipts.find(r => r.tool === 'command_check_json').exitCode, 0);
 } else if (mode === 'resume-pending') {

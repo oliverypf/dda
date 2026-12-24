@@ -961,6 +961,14 @@ struct Index {
     return false;
   }
 
+  private syncLocalTransportAccessPolicy(): void {
+    if (!this.localTransport) { return; }
+    const allowKeys = this.alwaysAllowRules
+      .filter((r: AlwaysAllowRule) => r.projectId === this.projectId)
+      .map((r: AlwaysAllowRule): string => r.key);
+    this.localTransport.updateAccessPolicy(this.accessMode, allowKeys);
+  }
+
   @Builder
   private accessModeSheetBuilder() {
     AccessModeSheet({
@@ -968,6 +976,11 @@ struct Index {
       onSelectMode: (nextMode: string) => {
         this.accessMode = nextMode;
         this.statusText = nextMode === ACCESS_MODE_FULL_ACCESS ? '已切换为允许完全访问' : '已切换为逐项确认';
+        this.syncLocalTransportAccessPolicy();
+        if (nextMode === ACCESS_MODE_FULL_ACCESS && this.mode === 'local' &&
+          this.hasApproval && this.approval.riskLevel !== 'HIGH') {
+          this.resolveApproval(true, false);
+        }
         this.queueSave();
       },
       onClose: () => { this.accessSheetOpen = false; }
@@ -2309,6 +2322,7 @@ struct Index {
             }.alignItems(HorizontalAlign.Start).layoutWeight(1);
             this.smallAction('撤销', () => {
               this.alwaysAllowRules = this.alwaysAllowRules.filter((r: AlwaysAllowRule) => r.id !== rule.id);
+              this.syncLocalTransportAccessPolicy();
               this.queueSave();
             });
           }.width('100%').padding(8).backgroundColor($r('app.color.wb_canvas')).borderRadius(6);
@@ -2477,6 +2491,7 @@ struct Index {
             Row().width(8);
             this.smallAction('撤销全部始终允许', () => {
               this.alwaysAllowRules = [];
+              this.syncLocalTransportAccessPolicy();
               this.diagnosticNotice = '已撤销全部始终允许规则';
               this.queueSave();
             });
@@ -3979,12 +3994,19 @@ struct Index {
             .padding({ left: 12, right: 12 }).margin({ right: 6, bottom: 4 })
             .fontColor(Color.White).backgroundColor($r('app.color.wb_blue'))
             .onClick(() => {
-              if (this.approval.riskLevel === 'HIGH') {
+              if (this.approval.riskLevel === 'HIGH' && !this.approval.canAllowForTask) {
                 this.approvalConfirmPending = 'once';
               } else {
                 this.resolveApproval(true, false);
               }
             });
+          if (this.mode === 'local' && this.approval.canAllowForTask && this.accessMode !== ACCESS_MODE_FULL_ACCESS) {
+            Button('本任务允许', { type: ButtonType.Normal }).height(40).fontSize(14).borderRadius(6)
+              .padding({ left: 12, right: 12 }).margin({ right: 6, bottom: 4 })
+              .fontColor($r('app.color.wb_accent_text')).backgroundColor($r('app.color.wb_selected'))
+              .border({ width: 1, color: $r('app.color.wb_blue') })
+              .onClick(() => this.resolveApproval(true, false, true));
+          }
           if (this.mode === 'local' && this.approval.canAlwaysAllow && this.approval.allowKey) {
             Button('始终允许', { type: ButtonType.Normal }).height(40).fontSize(14).borderRadius(6)
               .padding({ left: 12, right: 12 }).margin({ right: 6, bottom: 4 })
@@ -4890,11 +4912,14 @@ struct Index {
     } finally { this.switching = false; }
   }
 
-  private resolveApproval(approved: boolean, alwaysAllow: boolean = false): void {
+  private resolveApproval(approved: boolean, alwaysAllow: boolean = false, allowForTask: boolean = false): void {
     if (!this.hasApproval) { return; }
     const request = this.approval;
     this.hasApproval = false;
     this.approvalConfirmPending = '';
+    if (approved && allowForTask) {
+      this.localTransport?.grantTurnAutoApprove();
+    }
     if (approved && alwaysAllow && request.allowKey && canAlwaysAllowTool(request.toolName ?? '')) {
       const exists = this.alwaysAllowRules.some((r: AlwaysAllowRule) =>
         r.projectId === this.projectId && r.key === request.allowKey);
@@ -4907,6 +4932,7 @@ struct Index {
           createdAtMs: Date.now()
         };
         this.alwaysAllowRules = [nextRule].concat(this.alwaysAllowRules);
+        this.syncLocalTransportAccessPolicy();
       }
     }
     const execRec: ExecutionRecord = {
@@ -4914,7 +4940,7 @@ struct Index {
       kind: approved ? 'lease' : 'approval',
       toolName: request.toolName ?? 'tool',
       summary: request.command.split('\n')[0] ?? '',
-      status: approved ? (alwaysAllow ? 'AUTO_ALLOWED' : 'APPROVED') : 'DECLINED',
+      status: approved ? ((alwaysAllow || allowForTask) ? 'AUTO_ALLOWED' : 'APPROVED') : 'DECLINED',
       reason: request.reason,
       runId: this.activeRunId,
       projectId: this.projectId,
@@ -4928,7 +4954,7 @@ struct Index {
       title: '操作审批',
       toolName: request.toolName,
       runId: this.activeRunId || undefined,
-      text: (approved ? (alwaysAllow ? '已始终允许' : '已批准一次') : '已拒绝') +
+      text: (approved ? (allowForTask ? '已批准（本任务自动放行常规操作）' : (alwaysAllow ? '已始终允许' : '已批准一次')) : '已拒绝') +
         ' · ' + request.command.split('\n')[0] + '\n' + request.reason
     });
     this.session?.resolveApproval(request.id, approved, request.digest);
@@ -5216,6 +5242,7 @@ struct Index {
           toolName: event.toolName,
           riskLevel: event.riskLevel,
           canAlwaysAllow: event.canAlwaysAllow,
+          canAllowForTask: event.canAllowForTask,
           allowKey: event.allowKey
         };
         this.approvalConfirmPending = '';

@@ -83,7 +83,7 @@ try {
     assert.equal(task.incomplete, true);
     assert.deepEqual(task.messages.at(-1).images, [image]);
   } };
-  page.localTransport = { configure() {}, async latestCheckpoint() { return state; },
+  page.localTransport = { configure() {}, updateAccessPolicy() {}, grantTurnAutoApprove() {}, async latestCheckpoint() { return state; },
     prepareTurn(history, instructions, images) {
       assert.deepEqual(history.map(item => item.id), ['prior']);
       assert.deepEqual(images, ['data:image/png;base64,' + pixel]);
@@ -126,7 +126,7 @@ try {
   page.isBusy = false;
   let enterSent = [];
   page.session = { currentThread: () => 'thread', selectThread() {}, async sendPrompt(prompt) { enterSent.push(prompt); } };
-  page.localTransport = { configure() {}, async latestCheckpoint() { return undefined; },
+  page.localTransport = { configure() {}, updateAccessPolicy() {}, grantTurnAutoApprove() {}, async latestCheckpoint() { return undefined; },
     prepareTurn() { return 'enter-run'; } };
   page.submitComposer(submitEvent);
   assert.equal(keptEditable, 1);

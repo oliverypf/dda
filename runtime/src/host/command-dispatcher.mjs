@@ -1,6 +1,7 @@
 import { resolveReleaseChannel } from '../release-channel.mjs';
 import { runHistoryCommand } from '../history-cli.mjs';
 import { runPresentationCommand } from '../presentation-tools.mjs';
+import { runDiagramCommand } from '../diagram-tools.mjs';
 import { runDramaCommand } from '../drama-tools.mjs';
 import { runSkillCommand } from '../skill-tools.mjs';
 import { runCouncilCommand } from '../council-tools.mjs';
@@ -80,6 +81,7 @@ export const isInProcessSafeCommand = (cmd) => IN_PROCESS_SAFE_COMMANDS.has(Stri
 async function executeHostCommand(cmd) {
   if (cmd === 'supervise') return runSupervisionCommand();
   if (cmd === 'presentation') return runPresentationCommand();
+  if (cmd === 'diagram') return runDiagramCommand();
   if (cmd === 'drama') return runDramaCommand();
   if (cmd === 'skill' || cmd === 'skills') return runSkillCommand();
   if (cmd === 'council' || cmd === 'councils') return runCouncilCommand();

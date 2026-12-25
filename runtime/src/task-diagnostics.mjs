@@ -51,6 +51,7 @@ const DIAGNOSTIC_TOOL_SOURCE_INDEX = Object.freeze({
   'diagnostics.get_event_detail': ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs'],
   'diagnostics.read_host_logs': ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs'],
   'diagnostics.list_tasks': ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs', 'runtime/src/thread-history-reader.mjs'],
+  'diagnostics.aggregate_rsi': ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs', 'runtime/src/thread-history-reader.mjs'],
   'subagent.run_parallel': ['runtime/src/subagent-runtime.mjs']
 });
 
@@ -1449,7 +1450,14 @@ const derivePreliminarySignals = (runs, executionRecords, hostLogs, failureEvent
     }
     const failedVerifications = (run.verifications ?? []).filter((item) => !['PASS', 'PASSED', 'SUCCEEDED'].includes(String(item.status ?? '').toUpperCase()));
     if (failedVerifications.length > 0) {
-      push('VERIFICATION_FAILED', 'HIGH', `检测到 ${failedVerifications.length} 次验证未通过。`, run.runId);
+      const vCodes = [...new Set(failedVerifications.flatMap((item) => (Array.isArray(item.failureCodes) ? item.failureCodes : [])).filter((c) => typeof c === 'string' && c.trim()))];
+      push('VERIFICATION_FAILED', 'HIGH', `检测到 ${failedVerifications.length} 次验证未通过${vCodes.length > 0 ? `（${vCodes.slice(0, 6).join(', ')}）` : ''}。`, run.runId);
+      for (const code of ['GIT_PUSH_UNVERIFIED', 'GIT_PUSH_AUTH_REQUIRED', 'GIT_PUSH_FAILED', 'GIT_COMMIT_FAILED']) {
+        if (vCodes.includes(code)) {
+          const severity = code === 'GIT_PUSH_UNVERIFIED' ? 'MEDIUM' : 'HIGH';
+          push(code, severity, `交付契约未满足：${code}。`, run.runId);
+        }
+      }
     }
 
     const runFailures = failureEvents.filter((evt) => evt.runId === run.runId);
@@ -1526,8 +1534,199 @@ const derivePreliminarySignals = (runs, executionRecords, hostLogs, failureEvent
     );
   }
 
+  const patchDiag = analyzePatchAndSchemaFailures(failureEvents, runs);
+  if (patchDiag.patchFailureCount > 0) {
+    const severity = patchDiag.patchFailureCount >= 2 ? 'HIGH' : 'MEDIUM';
+    const fileNote = patchDiag.repeatedPatchFiles.length > 0
+      ? `，重复失配文件：${patchDiag.repeatedPatchFiles.slice(0, 2).map((item) => item.file).join(', ')}`
+      : '';
+    push(
+      'PATCH_MISMATCH_LOOP',
+      severity,
+      `检测到 ${patchDiag.patchFailureCount} 次文件补丁上下文失配${fileNote}。`
+    );
+  }
+
+  const loopDiag = analyzePathAnomaliesAndLoops(runs, failureEvents);
+  if (loopDiag.repeatedIdenticalFailures.length > 0) {
+    const topLoop = loopDiag.repeatedIdenticalFailures[0];
+    push(
+      'REPEATED_IDENTICAL_FAILURE_LOOP',
+      'HIGH',
+      `同一工具与目标（${topLoop.tool} / ${topLoop.target || topLoop.errorCode || 'unknown'}）重复硬失败 ${topLoop.count} 次且未收敛。`
+    );
+  }
+  if (loopDiag.highTurnRuns.length > 0) {
+    push(
+      'HIGH_TURN_PATH_ANOMALY',
+      'MEDIUM',
+      `检测到 ${loopDiag.highTurnRuns.length} 次高轮次路径异常（最高事件 ${loopDiag.maxEventCount}，模型调用 ${loopDiag.maxModelCalls} 次）。`,
+      loopDiag.highTurnRuns[0]?.runId
+    );
+  }
+  if (loopDiag.contextOverflowDetected || loopDiag.visionMismatchDetected) {
+    const kinds = [
+      loopDiag.contextOverflowDetected ? '上下文超限' : '',
+      loopDiag.visionMismatchDetected ? '视觉/多模态能力失配' : ''
+    ].filter(Boolean).join(' / ');
+    push(
+      'CONTEXT_OR_VISION_CAPABILITY_MISMATCH',
+      'MEDIUM',
+      `检测到模型能力边界异常：${kinds}。`
+    );
+  }
+
   return signals;
 };
+
+const PATCH_ERROR_CODE_RE = /^(?:PATCH_CONTEXT_MISMATCH|PATCH_TARGET_NOT_FOUND|OLD_TEXT_NOT_UNIQUE|EXCERPT_NOT_FOUND|EXCERPT_AMBIGUOUS|PATCH_MATCH_COUNT)$/iu;
+const PATCH_ERROR_TEXT_RE = /(?:patch\s+mismatch|PATCH_CONTEXT_MISMATCH|PATCH_TARGET_NOT_FOUND|OLD_TEXT_NOT_UNIQUE|EXCERPT_NOT_FOUND|EXCERPT_AMBIGUOUS|PATCH_MATCH_COUNT)/iu;
+const SCHEMA_ARG_ERROR_TEXT_RE = /(?:INVALID_JSON|TOOL_CALL_ARGUMENTS|TOOL_INVALID_INPUT|SCHEMA_)/iu;
+const CONTEXT_OVERFLOW_RE = /(?:context_length|maximum\s+context|token\s+limit|too\s+many\s+tokens)/iu;
+const VISION_MISMATCH_RE = /(?:vision.*unsupported|multimodal|image.*not\s+supported|does\s+not\s+support\s+images)/iu;
+const GIT_DELIVERY_SIGNAL_CODES = Object.freeze([
+  'GIT_PUSH_UNVERIFIED',
+  'GIT_PUSH_AUTH_REQUIRED',
+  'GIT_PUSH_FAILED',
+  'GIT_COMMIT_FAILED'
+]);
+
+const normalizePatchTargetFile = (evt) => {
+  const raw = evt?.sanitizedArgs?.path || evt?.sanitizedArgs?.filePath || evt?.path || '';
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  return raw.trim().replaceAll('\\', '/').slice(0, 120);
+};
+
+export function analyzePatchAndSchemaFailures(failureEvents = [], runs = []) {
+  const safeEvents = Array.isArray(failureEvents) ? failureEvents : [];
+  const safeRuns = Array.isArray(runs) ? runs : [];
+  let patchFailureCount = 0;
+  let schemaArgFailureCount = 0;
+  const patchFileCounts = new Map();
+  const schemaToolCounts = new Map();
+
+  const inspect = (evt) => {
+    const tool = String(evt?.tool ?? '').trim();
+    const errorCode = String(evt?.errorCode ?? '').trim();
+    const msg = `${errorCode} ${String(evt?.errorMessage ?? evt?.failureSummary ?? evt?.message ?? '')}`;
+    const isPatch = tool === 'file.patch' || PATCH_ERROR_CODE_RE.test(errorCode) || PATCH_ERROR_TEXT_RE.test(msg);
+    if (isPatch) {
+      patchFailureCount += 1;
+      const file = normalizePatchTargetFile(evt);
+      if (file) patchFileCounts.set(file, (patchFileCounts.get(file) ?? 0) + 1);
+    }
+    const isSchemaArg = evt?.taxonomy === FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR
+      || SCHEMA_ARG_ERROR_TEXT_RE.test(errorCode)
+      || (errorCode && /^INVALID_JSON/iu.test(errorCode));
+    if (isSchemaArg) {
+      schemaArgFailureCount += 1;
+      const key = tool || 'unknown';
+      schemaToolCounts.set(key, (schemaToolCounts.get(key) ?? 0) + 1);
+    }
+  };
+
+  for (const evt of safeEvents) inspect(evt);
+  if (safeEvents.length === 0 && safeRuns.length > 0) {
+    for (const run of safeRuns) {
+      for (const item of [...(run?.actionFailures ?? []), ...(run?.otherToolFailures ?? [])]) {
+        if (!item?.expectedMiss) inspect(item);
+      }
+    }
+  }
+
+  const repeatedPatchFiles = [...patchFileCounts.entries()]
+    .filter(([, count]) => count >= 2)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([file, count]) => ({ file, count }));
+
+  const affectedTools = [...schemaToolCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([tool, count]) => ({ tool, count }));
+
+  return {
+    patchFailureCount,
+    repeatedPatchFiles,
+    schemaArgFailureCount,
+    affectedTools
+  };
+}
+
+const normalizeLoopFailureTarget = (evt) => {
+  const args = evt?.sanitizedArgs ?? {};
+  if (typeof args.url === 'string' && args.url.trim()) return normalizeWebFailureTarget(evt) || '';
+  if (typeof args.path === 'string' && args.path.trim()) return args.path.trim().replaceAll('\\', '/').toLowerCase().slice(0, 120);
+  if (typeof args.filePath === 'string' && args.filePath.trim()) return args.filePath.trim().replaceAll('\\', '/').toLowerCase().slice(0, 120);
+  const cmd = typeof args.command === 'string' ? args.command.trim() : (typeof evt?.command === 'string' ? evt.command.trim() : '');
+  const cmdArgs = Array.isArray(args.args)
+    ? args.args.slice(0, 3).map((part) => String(part ?? '').trim()).filter(Boolean)
+    : (Array.isArray(evt?.args) ? evt.args.slice(0, 3).map((part) => String(part ?? '').trim()).filter(Boolean) : []);
+  if (cmd) return [cmd, ...cmdArgs].join(' ').toLowerCase().slice(0, 140);
+  return '';
+};
+
+export function analyzePathAnomaliesAndLoops(runs = [], failureEvents = []) {
+  const safeRuns = Array.isArray(runs) ? runs : [];
+  const safeEvents = Array.isArray(failureEvents) ? failureEvents : [];
+  const identicalCounts = new Map();
+
+  for (const evt of safeEvents) {
+    if (!evt || evt.taxonomy === FAILURE_TAXONOMY.WEB_NETWORK_FAILURE) continue;
+    const tool = String(evt.tool ?? 'unknown').trim().toLowerCase();
+    const target = normalizeLoopFailureTarget(evt);
+    const errorCode = String(evt.errorCode ?? evt.decisionReason ?? 'UNKNOWN').trim().toUpperCase();
+    const key = `${tool}|${target}|${errorCode}`;
+    const prev = identicalCounts.get(key) ?? { tool, target, errorCode, count: 0 };
+    prev.count += 1;
+    identicalCounts.set(key, prev);
+  }
+
+  const repeatedIdenticalFailures = [...identicalCounts.values()]
+    .filter((entry) => entry.count >= 2)
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 6);
+
+  const highTurnRuns = [];
+  let maxEventCount = 0;
+  let maxModelCalls = 0;
+  let contextOverflowDetected = false;
+  let visionMismatchDetected = false;
+
+  for (const run of safeRuns) {
+    const eventCount = Number(run?.eventCount ?? 0);
+    const modelCalls = Number(run?.modelUsage?.calls ?? 0);
+    const toolRounds = Number(run?.continuation?.toolRounds ?? 0);
+    if (eventCount > maxEventCount) maxEventCount = eventCount;
+    if (modelCalls > maxModelCalls) maxModelCalls = modelCalls;
+    if (eventCount >= 40 || modelCalls >= 8 || toolRounds >= 10) {
+      highTurnRuns.push({
+        runId: run.runId,
+        eventCount,
+        modelCalls,
+        toolRounds
+      });
+    }
+    const tfText = `${run?.taskFailed?.code ?? ''} ${run?.taskFailed?.message ?? ''} ${run?.taskFailed?.summary ?? ''}`;
+    if (CONTEXT_OVERFLOW_RE.test(tfText)) contextOverflowDetected = true;
+    if (VISION_MISMATCH_RE.test(tfText)) visionMismatchDetected = true;
+  }
+
+  for (const evt of safeEvents) {
+    const text = `${evt?.errorCode ?? ''} ${evt?.errorMessage ?? ''}`;
+    if (CONTEXT_OVERFLOW_RE.test(text)) contextOverflowDetected = true;
+    if (VISION_MISMATCH_RE.test(text)) visionMismatchDetected = true;
+  }
+
+  return {
+    repeatedIdenticalFailures,
+    highTurnRuns,
+    maxEventCount,
+    maxModelCalls,
+    contextOverflowDetected,
+    visionMismatchDetected
+  };
+}
 
 const RSI_DIMENSION_LABELS = Object.freeze({
   HARNESS_GUARD: 'Harness 护栏/容错',
@@ -1539,6 +1738,181 @@ const RSI_DIMENSION_LABELS = Object.freeze({
 });
 
 const RSI_PRIORITY_RANK = Object.freeze({ HIGH: 0, MEDIUM: 1, LOW: 2 });
+const SKILL_ID_VALID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/u;
+const GENERIC_SKILL_MATCH_TOKENS = new Set([
+  'dda', 'rsi', 'runtime', 'src', 'mjs', 'test', 'skill', 'memory',
+  'prompt', 'workflow', 'tool', 'guard', 'harness', 'error', 'failed',
+  '改进', '建议', '单测', '回归', '系统', '任务', '工具', '验证', '护栏', '契约', '补齐', '强化'
+]);
+
+const slugifyRsiSkillId = (rawId) => {
+  const cleaned = String(rawId ?? 'rsi-lesson')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/gu, '-')
+    .replace(/^[-_]+|[-_]+$/gu, '')
+    .replace(/-{2,}/gu, '-')
+    .slice(0, 64);
+  if (SKILL_ID_VALID_RE.test(cleaned)) return cleaned;
+  return `rsi-${cleaned || 'lesson'}`.replace(/[^a-z0-9_-]+/gu, '-').slice(0, 64);
+};
+
+const extractRsiMatchKeywords = (text) => {
+  const lower = String(text ?? '').toLowerCase();
+  const tokens = new Set();
+  for (const token of lower.match(/[a-z][a-z0-9_.-]{2,}/gu) ?? []) {
+    if (!GENERIC_SKILL_MATCH_TOKENS.has(token)) tokens.add(token);
+  }
+  for (const chunk of lower.match(/[\p{Script=Han}]{2,}/gu) ?? []) {
+    if (chunk.length <= 4 && !GENERIC_SKILL_MATCH_TOKENS.has(chunk)) tokens.add(chunk);
+    for (let i = 0; i <= chunk.length - 2; i += 1) {
+      const bi = chunk.slice(i, i + 2);
+      if (!GENERIC_SKILL_MATCH_TOKENS.has(bi)) tokens.add(bi);
+    }
+  }
+  return tokens;
+};
+
+export function matchExistingSkillsForRsi(item = {}, existingSkills = []) {
+  const skills = Array.isArray(existingSkills) ? existingSkills : [];
+  if (!item || skills.length === 0) return undefined;
+  const targetSkillId = slugifyRsiSkillId(item.id || item.signatureKey || '');
+  const candidateTokens = extractRsiMatchKeywords([
+    item.signatureKey,
+    item.title,
+    item.sourceSignalCode,
+    ...(Array.isArray(item.matchTerms) ? item.matchTerms : [])
+  ].filter(Boolean).join(' '));
+
+  let best;
+  let bestScore = 0;
+  for (const skill of skills) {
+    if (!skill || typeof skill !== 'object') continue;
+    const skillId = typeof skill.id === 'string' ? skill.id.trim().toLowerCase() : '';
+    const skillName = typeof skill.name === 'string' && skill.name.trim() ? skill.name.trim() : skillId;
+    if (!skillId) continue;
+    if (skillId === targetSkillId || (typeof item.id === 'string' && skillId === item.id.trim().toLowerCase())) {
+      return {
+        id: skillId,
+        name: skillName,
+        enabled: skill.enabled !== false,
+        source: typeof skill.source === 'string' && skill.source ? skill.source : 'user'
+      };
+    }
+    const skillTokens = extractRsiMatchKeywords([
+      skillId,
+      skillName,
+      skill.description,
+      ...(Array.isArray(skill.matches) ? skill.matches : [])
+    ].filter(Boolean).join(' '));
+    let overlap = 0;
+    for (const token of candidateTokens) {
+      if (skillTokens.has(token)) overlap += 1;
+    }
+    if (overlap >= 2 && overlap > bestScore) {
+      bestScore = overlap;
+      best = {
+        id: skillId,
+        name: skillName,
+        enabled: skill.enabled !== false,
+        source: typeof skill.source === 'string' && skill.source ? skill.source : 'user'
+      };
+    }
+  }
+  return best;
+}
+
+const buildRsiSkillMatchTerms = (item) => {
+  const candidates = [
+    ...(Array.isArray(item.matchTerms) ? item.matchTerms : []),
+    item.sourceSignalCode,
+    item.signatureKey,
+    item.dimensionLabel,
+    item.title
+  ];
+  const out = [];
+  const seen = new Set();
+  for (const raw of candidates) {
+    const clean = String(raw ?? '')
+      .replace(/[\u0000-\u001f\u007f\r\n]+/gu, ' ')
+      .replace(/\s+/gu, ' ')
+      .trim()
+      .slice(0, 80);
+    if (clean.length < 2) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 8) break;
+  }
+  if (out.length === 0) out.push('rsi-guard');
+  return out;
+};
+
+export function buildRsiLandingDraft(item = {}, context = {}, redactor = createDiagnosticRedactor()) {
+  const cleanTitle = redactDiagnosticText(String(item.title ?? 'RSI 系统性改进'), redactor).slice(0, 120);
+  const cleanSuggestion = redactDiagnosticText(String(item.suggestion ?? ''), redactor).slice(0, 1200);
+  const cleanSurface = redactDiagnosticText(String(item.targetSurface ?? 'runtime Harness / 工作流策略'), redactor).slice(0, 240);
+  const cleanProbe = redactDiagnosticText(String(item.verificationProbe ?? '补充针对该故障签名的回归单测并确认门禁拦截有效。'), redactor).slice(0, 400);
+  const dimLabel = RSI_DIMENSION_LABELS[item.dimension] ?? item.dimensionLabel ?? item.dimension ?? 'RSI';
+  const signatureKey = redactDiagnosticText(String(item.signatureKey ?? item.id ?? 'rsi:generic'), redactor).slice(0, 120);
+  const skillId = slugifyRsiSkillId(item.id || signatureKey);
+  const sourceSignal = item.sourceSignalCode ? redactDiagnosticText(String(item.sourceSignalCode), redactor) : '';
+  const affectedCount = Number.isInteger(context.affectedThreadCount) && context.affectedThreadCount > 0
+    ? context.affectedThreadCount
+    : 1;
+
+  const evolutionTaskPrompt = redactDiagnosticText([
+    `请执行以下 DDA RSI（递归自我改进）系统性演进改造，并补充定向回归测试验证：`,
+    '',
+    `- 演进维度：${dimLabel}（优先级：${item.priority || 'MEDIUM'}）`,
+    `- 问题签名：\`${signatureKey}\`${affectedCount > 1 ? `（跨 ${affectedCount} 个任务复发）` : ''}`,
+    `- 演进标题：${cleanTitle}`,
+    `- 目标改造面：${cleanSurface}`,
+    `- 具体系统性改法：${cleanSuggestion}`,
+    `- 最小验证探针：${cleanProbe}`,
+    '',
+    '要求：区分单点 Bug 修复与防复发机制演进，先只读核对当前源码避免重复建设已有护栏，改动保持最小闭环并运行对应定向测试。'
+  ].join('\n'), redactor);
+
+  const skillInstructions = redactDiagnosticText([
+    `1. 触发症状与识别条件：${sourceSignal ? `当出现 \`${sourceSignal}\` 或 ` : ''}符合签名 \`${signatureKey}\`（${cleanTitle}）的故障/低效信号时启用本核验清单。`,
+    `2. 根因约束与目标面：重点核查「${cleanSurface}」，避免把外部瞬态波动、旧版本落盘缺口或策略拦截误判为可代码修复缺陷。`,
+    `3. 标准核验与修复动作：${cleanSuggestion}；完成后执行最小验证探针：${cleanProbe}`,
+    `4. 反模式规避：严禁绕过审批/租约/硬闸或无变化重复重试同一失败动作；若涉及运行时代码修改须经人工评审与测试后合入。`
+  ].join('\n'), redactor).slice(0, 4000);
+
+  const memoryBase = `${dimLabel}防复发约束（${cleanTitle}）：${cleanSuggestion}`;
+  const memoryStatement = redactDiagnosticText(memoryBase.replace(/\s+/gu, ' ').trim(), redactor).slice(0, 220);
+
+  const offloopKind = item.dimension === 'OFFLOOP_CANDIDATE' ? 'CANDIDATE_DIRECTION' : 'EXPERIENCE';
+
+  return redactDiagnosticValue({
+    evolutionTaskPrompt,
+    skillDraft: {
+      skillId,
+      name: `[RSI] ${cleanTitle}`.slice(0, 120),
+      description: `${dimLabel}防复发演进草稿：${cleanSuggestion.slice(0, 320)}`.slice(0, 500),
+      matches: buildRsiSkillMatchTerms(item),
+      roles: ['planner', 'executor', 'critic'],
+      instructions: skillInstructions,
+      enabled: false
+    },
+    memoryProposal: {
+      statement: memoryStatement,
+      scope: 'workspace',
+      confidence: 0.75,
+      sensitivity: 'INTERNAL'
+    },
+    offloopCandidate: {
+      kind: offloopKind,
+      slug: item.id || skillId,
+      signatureKey,
+      summary: cleanSuggestion,
+      verificationProbe: cleanProbe
+    }
+  }, redactor);
+}
 
 const LONG_ID_RE = /\b(?:thread|run|sess|diag|subagent)-[a-z0-9-]{8,}\b/giu;
 const HAND_TYPE_MAX_CHARS = 49;
@@ -1565,7 +1939,8 @@ export function deriveRsiSuggestions({
   preliminarySignals = [],
   executionRecords = [],
   hostLogs,
-  failureEvents = []
+  failureEvents = [],
+  existingSkills = []
 } = {}, redactor = createDiagnosticRedactor()) {
   const safeRuns = Array.isArray(runs) ? runs : [];
   const signals = Array.isArray(preliminarySignals) ? preliminarySignals : [];
@@ -1592,21 +1967,42 @@ export function deriveRsiSuggestions({
     || safeRuns.some((run) => (run?.processLogs ?? []).some((proc) => proc?.timedOut === true));
   const hasContinuationSnapshot = signalCodes.has('CONTINUATION_FAILURE_SNAPSHOT')
     || safeRuns.some((run) => Boolean(run?.continuation?.failureCode));
+  const patchDiag = analyzePatchAndSchemaFailures(classifiedFailures, safeRuns);
+  const loopDiag = analyzePathAnomaliesAndLoops(safeRuns, classifiedFailures);
+  const gitDeliveryCodes = GIT_DELIVERY_SIGNAL_CODES.filter((code) => signalCodes.has(code));
 
   const suggestions = [];
   const push = (item) => {
     if (!item?.id || suggestions.some((existing) => existing.id === item.id)) return;
+    const signatureKey = item.signatureKey || `${String(item.dimension || 'rsi').toLowerCase()}:${item.id}`;
+    const evidenceCount = Number.isInteger(item.evidenceCount) && item.evidenceCount > 0 ? item.evidenceCount : 1;
+    const confidence = item.confidence || (item.priority === 'HIGH' ? 'HIGH' : item.priority === 'LOW' ? 'LOW' : 'MEDIUM');
+    const alreadyCoveredBySkill = matchExistingSkillsForRsi({ ...item, signatureKey }, existingSkills);
+    const coveredSuffix = alreadyCoveredBySkill?.enabled
+      ? `（注：已有启用技能「${alreadyCoveredBySkill.name}」覆盖同类约束，建议优先复核现有规则而非重复新建）`
+      : '';
+    const enrichedSuggestion = `${item.suggestion}${coveredSuffix}`;
+    const landingDraft = buildRsiLandingDraft({
+      ...item,
+      signatureKey,
+      suggestion: enrichedSuggestion
+    }, { affectedThreadCount: 1 }, redactor);
     suggestions.push(redactDiagnosticValue({
       id: item.id,
+      signatureKey,
       dimension: item.dimension,
       dimensionLabel: RSI_DIMENSION_LABELS[item.dimension] ?? item.dimension,
       priority: item.priority,
+      evidenceCount,
+      confidence,
       title: item.title,
-      suggestion: item.suggestion,
+      suggestion: enrichedSuggestion,
       ...(item.shortNote ? { shortNote: compactHandTypeLine(item.shortNote, HAND_TYPE_RSI_MAX_CHARS) } : {}),
       targetSurface: item.targetSurface,
       verificationProbe: item.verificationProbe,
-      ...(item.sourceSignalCode ? { sourceSignalCode: item.sourceSignalCode } : {})
+      ...(item.sourceSignalCode ? { sourceSignalCode: item.sourceSignalCode } : {}),
+      ...(alreadyCoveredBySkill ? { alreadyCoveredBySkill } : {}),
+      landingDraft
     }, redactor));
   };
 
@@ -1636,9 +2032,15 @@ export function deriveRsiSuggestions({
   }
 
   if (signalCodes.has('VERIFICATION_FAILED')) {
+    const verificationFailureCodes = [...new Set(
+      safeRuns.flatMap((run) => (run?.verifications ?? [])
+        .filter((v) => !['PASS', 'PASSED', 'SUCCEEDED'].includes(String(v?.status ?? '').toUpperCase()))
+        .flatMap((v) => (Array.isArray(v?.failureCodes) ? v.failureCodes : [])))
+        .filter((c) => typeof c === 'string' && c.trim())
+    )];
     const codeLabel = Array.isArray(tf?.failureCodes) && tf.failureCodes.length > 0
       ? tf.failureCodes.slice(0, 2).join('/')
-      : (tf?.code || 'VERIFICATION_FAILED');
+      : (verificationFailureCodes.length > 0 ? verificationFailureCodes.slice(0, 2).join('/') : (tf?.code || 'VERIFICATION_FAILED'));
     push({
       id: 'rsi-verifier-regression-probe',
       dimension: 'VERIFIER_EVAL',
@@ -1883,10 +2285,131 @@ export function deriveRsiSuggestions({
     });
   }
 
+  if (gitDeliveryCodes.length > 0) {
+    push({
+      id: 'rsi-delivery-git-evidence-gate',
+      signatureKey: 'delivery:git-evidence-gate',
+      dimension: 'VERIFIER_EVAL',
+      priority: 'HIGH',
+      evidenceCount: gitDeliveryCodes.length,
+      title: '收紧交付门禁：强制核验 Git 提交与远端推送回执',
+      suggestion: `检测到交付契约失败码（${gitDeliveryCodes.join('/')}），建议在任务收尾前强制核验真实的 git commit / git push 或受控同步回执与远端引用，阻断无回执静默收尾。`,
+      shortNote: '交付门禁：收尾前强校验git提交与远端推送回执，阻断未验证静默完成。',
+      targetSurface: 'runtime/src/deliverable-verifier.mjs / runtime/src/delivery-contracts.mjs',
+      verificationProbe: '构造缺推送回执的提交类任务单测，断言门禁返回 GIT_PUSH_UNVERIFIED 而非静默通过。',
+      sourceSignalCode: gitDeliveryCodes[0],
+      matchTerms: ['git push', '交付契约', 'GIT_PUSH_UNVERIFIED']
+    });
+    if (gitDeliveryCodes.includes('GIT_PUSH_AUTH_REQUIRED') || gitDeliveryCodes.includes('GIT_PUSH_FAILED')) {
+      push({
+        id: 'rsi-git-auth-channel-guidance',
+        signatureKey: 'delivery:git-auth-guidance',
+        dimension: 'TOOL_CONTRACT',
+        priority: 'MEDIUM',
+        evidenceCount: gitDeliveryCodes.length,
+        title: '补齐 Git 推送鉴权失败指引与受控同步通道提示',
+        suggestion: '推送鉴权或远端拒绝失败时，直接在工具反馈中返回清晰的凭据配置或受控同步通道指引，禁止模型盲目重复执行 git push。',
+        shortNote: '推送契约：鉴权失败直接返回凭据或受控同步指引，避免盲目重试push。',
+        targetSurface: 'runtime/src/controlled-tools.mjs / runtime/src/git-commit-scope.mjs',
+        verificationProbe: '模拟缺凭据 push 失败单测，断言透出结构化指引且不陷入重复推送循环。',
+        sourceSignalCode: gitDeliveryCodes.includes('GIT_PUSH_AUTH_REQUIRED') ? 'GIT_PUSH_AUTH_REQUIRED' : 'GIT_PUSH_FAILED',
+        matchTerms: ['git auth', 'GIT_PUSH_AUTH_REQUIRED', 'GIT_PUSH_FAILED']
+      });
+    }
+  }
+
+  if (patchDiag.patchFailureCount > 0) {
+    push({
+      id: 'rsi-patch-context-grounding',
+      signatureKey: 'patch:context-grounding',
+      dimension: 'HARNESS_GUARD',
+      priority: patchDiag.patchFailureCount >= 2 ? 'HIGH' : 'MEDIUM',
+      evidenceCount: patchDiag.patchFailureCount,
+      title: '补丁失配返回最近邻行号锚点并强制分段精读',
+      suggestion: `检测到 ${patchDiag.patchFailureCount} 次 file.patch 上下文失配，建议在补丁失配时返回最近邻行号上下文与匹配计数诊断，并引导重试前先调用 workspace.read(startLine, endLine) 校准行段。`,
+      shortNote: '补丁护栏：file.patch失配返回邻近行号上下文，重试前强制分段精读并补单测。',
+      targetSurface: 'runtime/src/text-patch.mjs / runtime/src/controlled-tools.mjs',
+      verificationProbe: '构造行偏移/CRLF/重复文本失配单测，断言返回 nearestMatches 与行号锚点。',
+      sourceSignalCode: 'PATCH_MISMATCH_LOOP',
+      matchTerms: ['file.patch', 'PATCH_CONTEXT_MISMATCH', '补丁失配']
+    });
+  }
+
+  if (patchDiag.schemaArgFailureCount > 0) {
+    const toolsText = patchDiag.affectedTools.map((entry) => entry.tool).slice(0, 3).join('/') || '工具';
+    push({
+      id: 'rsi-tool-schema-json-repair',
+      signatureKey: 'tool:schema-json-repair',
+      dimension: 'TOOL_CONTRACT',
+      priority: 'HIGH',
+      evidenceCount: patchDiag.schemaArgFailureCount,
+      title: '强化工具参数 JSON 容错修复与最小合法示例反馈',
+      suggestion: `检测到 ${patchDiag.schemaArgFailureCount} 次参数/契约校验失败（涉及 ${toolsText}），建议强化围栏/尾逗号 JSON 容错解析，并在 schema 失败返回中附带精简合法参数示例以促成首轮自纠。`,
+      shortNote: '工具契约：强化工具参数JSON容错与最小合法示例反馈，促首轮自纠并补单测。',
+      targetSurface: 'runtime/src/tool-registry.mjs / 模型参数解析层',
+      verificationProbe: '注入非法 JSON 与缺必填字段入参单测，断言返回结构化修复示例且零误执行。',
+      sourceSignalCode: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR,
+      matchTerms: ['INVALID_JSON', 'TOOL_INVALID_INPUT', '参数校验']
+    });
+  }
+
+  if (loopDiag.repeatedIdenticalFailures.length > 0) {
+    const topLoop = loopDiag.repeatedIdenticalFailures[0];
+    push({
+      id: 'rsi-identical-failure-circuit-breaker',
+      signatureKey: 'harness:identical-failure-breaker',
+      dimension: 'HARNESS_GUARD',
+      priority: 'HIGH',
+      evidenceCount: topLoop.count,
+      title: '同工具同参数连续硬失败局部熔断与换路提示',
+      suggestion: `同一调用签名（${topLoop.tool}${topLoop.target ? ` -> ${topLoop.target}` : ''}，${topLoop.errorCode}）重复失败 ${topLoop.count} 次；建议对同目标同参数 hash 连续硬失败 ≥2 次注入早停阻断与换路径提示，防止无效烧轮次。`,
+      shortNote: '执行护栏：同工具同参数连续失败≥2次触发局部熔断与换路提示，防死循环重试。',
+      targetSurface: 'runtime/src/plugins/task-runner.mjs / runtime/src/tool-registry.mjs',
+      verificationProbe: '注入同参数连续 3 次硬失败桩，断言第 3 次触发局部早停提示且不影响其他目标调用。',
+      sourceSignalCode: 'REPEATED_IDENTICAL_FAILURE_LOOP',
+      matchTerms: ['重复失败', '局部熔断', '死循环']
+    });
+  }
+
+  if (loopDiag.contextOverflowDetected || loopDiag.visionMismatchDetected) {
+    push({
+      id: 'rsi-context-vision-routing-guard',
+      signatureKey: 'routing:context-vision-guard',
+      dimension: 'HARNESS_GUARD',
+      priority: 'HIGH',
+      evidenceCount: (loopDiag.contextOverflowDetected ? 1 : 0) + (loopDiag.visionMismatchDetected ? 1 : 0),
+      title: '强化长上下文前置压缩与多模态视觉模型自动路由',
+      suggestion: '检测到上下文超限或视觉/多模态能力失配，建议在发送请求前按有效窗口提前触发上下文摘要压缩，并在含图片输入且当前模型不支持视觉时自动切至已配置 visionModel 或清晰降级提示。',
+      shortNote: '路由护栏：长上下文前置压缩、含图输入自动切视觉模型，补多模态回退单测。',
+      targetSurface: 'runtime/src/context-compaction.mjs / runtime/src/vision-model.mjs',
+      verificationProbe: '补充超限窗口压缩触发与非视觉模型含图回退单测，验证无静默 400 崩溃。',
+      sourceSignalCode: 'CONTEXT_OR_VISION_CAPABILITY_MISMATCH',
+      matchTerms: ['context_length', 'visionModel', '视觉模型', '上下文压缩']
+    });
+  }
+
+  if (loopDiag.highTurnRuns.length > 0 && suggestions.length > 0 && suggestions.length < 5) {
+    push({
+      id: 'rsi-exploration-budget-convergence',
+      signatureKey: 'workflow:exploration-convergence',
+      dimension: 'PROMPT_WORKFLOW',
+      priority: 'MEDIUM',
+      evidenceCount: loopDiag.highTurnRuns.length,
+      title: '收敛高轮次只读探索预算并优先批量取证',
+      suggestion: `检测到 ${loopDiag.highTurnRuns.length} 次高轮次运行（最高事件 ${loopDiag.maxEventCount}，调用 ${loopDiag.maxModelCalls} 次），建议在工作流提示中引导优先使用 workspace.read_many / workspace.symbols 批量取证，减少碎片化循环读取。`,
+      shortNote: '探索预算：优先批量读取与符号检索，收敛高轮次碎片化读取循环。',
+      targetSurface: 'runtime/src/role-workflows.mjs / runtime/src/context-assembler.mjs',
+      verificationProbe: '回放同类分析任务，验证工具轮次下降且核心证据覆盖率不降。',
+      sourceSignalCode: 'HIGH_TURN_PATH_ANOMALY',
+      matchTerms: ['高轮次', 'read_many', '探索预算']
+    });
+  }
+
   if (suggestions.length === 0) {
     const highTurnCount = safeRuns.some((run) => (run?.eventCount ?? 0) >= 40 || (run?.modelUsage?.calls ?? 0) >= 8);
     push({
       id: 'rsi-path-anomaly-review',
+      signatureKey: 'offloop:path-anomaly-review',
       dimension: 'OFFLOOP_CANDIDATE',
       priority: 'LOW',
       title: highTurnCount ? '复盘高轮次路径异常（path-anomaly）' : '按路径异常视角复盘执行效率',
@@ -1901,6 +2424,7 @@ export function deriveRsiSuggestions({
     });
     push({
       id: 'rsi-baseline-skill-distill',
+      signatureKey: 'skill:baseline-distill',
       dimension: 'MEMORY_SKILL',
       priority: 'LOW',
       title: '识别可复用的成功路径与回归基线',
@@ -1911,9 +2435,10 @@ export function deriveRsiSuggestions({
     });
   }
 
-  if (executionRecords.length > 0 && suggestions.length < 4 && !suggestions.some((item) => item.dimension === 'OFFLOOP_CANDIDATE')) {
+  if (executionRecords.length > 0 && suggestions.length < 5 && !suggestions.some((item) => item.dimension === 'OFFLOOP_CANDIDATE')) {
     push({
       id: 'rsi-offloop-pr-candidate',
+      signatureKey: 'offloop:pr-candidate',
       dimension: 'OFFLOOP_CANDIDATE',
       priority: 'LOW',
       title: '评估是否归档为 offloop 演化候选（人工 PR 闸）',
@@ -1925,9 +2450,37 @@ export function deriveRsiSuggestions({
   }
 
   return suggestions
-    .sort((left, right) => (RSI_PRIORITY_RANK[left.priority] ?? 9) - (RSI_PRIORITY_RANK[right.priority] ?? 9))
-    .slice(0, 4);
+    .sort((left, right) => {
+      const leftCovered = left.alreadyCoveredBySkill?.enabled === true ? 1 : 0;
+      const rightCovered = right.alreadyCoveredBySkill?.enabled === true ? 1 : 0;
+      if (leftCovered !== rightCovered) return leftCovered - rightCovered;
+      const prioDiff = (RSI_PRIORITY_RANK[left.priority] ?? 9) - (RSI_PRIORITY_RANK[right.priority] ?? 9);
+      if (prioDiff !== 0) return prioDiff;
+      return (right.evidenceCount ?? 1) - (left.evidenceCount ?? 1);
+    })
+    .slice(0, 5);
 }
+
+const loadInstalledSkillsForRsi = async (workspaceCwd) => {
+  const skills = [];
+  try {
+    const { listUserSkills } = await import('./skill-store.mjs');
+    const userSkills = await listUserSkills(resolveStoreFile('skills'), { includeDisabled: true });
+    if (Array.isArray(userSkills)) skills.push(...userSkills);
+  } catch {
+    // Missing or unreadable user skills directory must never break offline diagnostics.
+  }
+  if (typeof workspaceCwd === 'string' && workspaceCwd.trim()) {
+    try {
+      const { discoverWorkspaceSkills } = await import('./project-context.mjs');
+      const wsResult = await discoverWorkspaceSkills(workspaceCwd.trim());
+      if (Array.isArray(wsResult?.skills)) skills.push(...wsResult.skills);
+    } catch {
+      // Missing or inaccessible workspace skills must never break offline diagnostics.
+    }
+  }
+  return skills;
+};
 
 /**
  * Collect a complete, secret-redacted local forensic diagnostic bundle for a
@@ -2300,12 +2853,16 @@ export async function collectTaskDiagnosticBundle(options = {}) {
     latestRunEventMs: latestMs,
     redactor
   });
+  const existingSkills = Array.isArray(options.existingSkills)
+    ? options.existingSkills
+    : (options.skipSkillLookup === true ? [] : await loadInstalledSkillsForRsi(options.workspaceRoot || base.thread?.cwd));
   const rsiSuggestions = deriveRsiSuggestions({
     runs: enrichedRuns,
     preliminarySignals,
     executionRecords,
     hostLogs,
-    failureEvents: allFailureEvents
+    failureEvents: allFailureEvents,
+    existingSkills
   }, redactor);
   const rsiShortNote = summarizeOfflineRsiShortNote(rsiSuggestions);
   const redactedThread = base.thread
@@ -2449,13 +3006,19 @@ const summarizeOfflineFinalVerdict = (bundle) => {
   }
 
   if (signalCodes.has('VERIFICATION_FAILED')) {
+    const failedVerifications = runs.flatMap((r) => (r?.verifications ?? [])
+      .filter((v) => !['PASS', 'PASSED', 'SUCCEEDED'].includes(String(v?.status ?? '').toUpperCase())));
+    const vCodes = [...new Set(failedVerifications
+      .flatMap((v) => (Array.isArray(v?.failureCodes) ? v.failureCodes : []))
+      .filter((c) => typeof c === 'string' && c.trim()))];
     const codes = Array.isArray(tf?.failureCodes) && tf.failureCodes.length > 0
       ? tf.failureCodes.slice(0, 2).join('/')
-      : (tf?.code || 'VERIFICATION_FAILED');
+      : (vCodes.length > 0 ? vCodes.slice(0, 2).join('/') : (tf?.code || 'VERIFICATION_FAILED'));
+    const fallbackSummary = tf?.summary || failedVerifications[failedVerifications.length - 1]?.summary || '';
     const cmdPart = latestHardAction?.command ? `(${latestHardAction.command} exit=${latestHardAction.exitCode ?? 'n/a'})` : '';
     return {
       nature: '可代码修复（DDA 验收门禁或构建校验失败）',
-      shortNote: compactHandTypeLine(`验收失败${codes}${cmdPart}${tf?.summary ? `：${tf.summary}` : ''}`, HAND_TYPE_MAX_CHARS)
+      shortNote: compactHandTypeLine(`验收失败${codes}${cmdPart}${fallbackSummary ? `：${fallbackSummary}` : ''}`, HAND_TYPE_MAX_CHARS)
     };
   }
 
@@ -2940,4 +3503,337 @@ export function validateAndNormalizeDiagnosisReport(markdown, bundle = {}) {
     warnings,
     gateApplied
   };
+}
+
+const normalizeWorkspaceCompareKey = (rawPath) => String(rawPath ?? '')
+  .trim()
+  .replaceAll('\\', '/')
+  .replace(/\/+$/u, '')
+  .toLowerCase();
+
+export function renderCrossTaskRsiMarkdown(summary) {
+  if (!summary || typeof summary !== 'object') return '';
+  const lines = [];
+  lines.push('# DDA 跨任务 RSI 递归自我改进聚合报告（已脱敏）');
+  lines.push('');
+  lines.push(`- **扫描范围**：${summary.workspaceLabel || '全部本地项目'} · 扫描任务 ${summary.scannedThreadCount ?? 0} 个 · 深度分析 ${summary.analyzedThreadCount ?? 0} 个`);
+  lines.push(`- **故障分布**：含错误任务 ${summary.errorThreadCount ?? 0} 个（其中自愈瞬态 ${summary.selfHealedThreadCount ?? 0} 个）· 高轮次路径异常任务 ${summary.highTurnThreadCount ?? 0} 个 · 硬失败总计 ${summary.totalHardFailures ?? 0} 次`);
+  lines.push('');
+  lines.push('## 1. 高频复发错误码（Top）');
+  if (Array.isArray(summary.topErrorCodes) && summary.topErrorCodes.length > 0) {
+    for (const item of summary.topErrorCodes) {
+      const sampleText = Array.isArray(item.sampleThreads) && item.sampleThreads.length > 0
+        ? `（样本：${item.sampleThreads.slice(0, 2).map((s) => s.title || s.threadId).join('、')}）`
+        : '';
+      lines.push(`- \`${item.code}\`：影响 ${item.threadCount} 个任务 · 累计 ${item.occurrenceCount} 次${sampleText}`);
+    }
+  } else {
+    lines.push('- 近期任务未见重复错误码。');
+  }
+  lines.push('');
+  lines.push('## 2. 按收益排序的 RSI 改进清单（严格只读 · 人工审阅闸）');
+  if (Array.isArray(summary.rsiBacklog) && summary.rsiBacklog.length > 0) {
+    for (const item of summary.rsiBacklog) {
+      const covered = item.alreadyCoveredBySkill?.enabled ? `｜已有启用技能覆盖：${item.alreadyCoveredBySkill.name}` : '';
+      lines.push(`- **[${item.priority}] [${item.dimensionLabel || item.dimension}] ${item.title}**（影响 ${item.affectedThreadCount} 任务 · 收益分 ${item.impactScore}${covered}）`);
+      lines.push(`  - 系统性改法：${item.suggestion}`);
+      if (item.targetSurface) lines.push(`  - 目标改造面：${item.targetSurface}`);
+      if (item.verificationProbe) lines.push(`  - 最小验证探针：${item.verificationProbe}`);
+    }
+  } else {
+    lines.push('- 暂无高置信度跨任务 RSI 演进项。');
+  }
+  lines.push('');
+  lines.push('## 最终结论（手打速记版）');
+  lines.push(`- **手打 RSI 改进**：${summary.topRsiShortNote || '无需 RSI 改造：近期任务未见重复系统性故障。'}`);
+  return lines.join('\n');
+}
+
+/**
+ * Aggregate recurring failures, path anomalies, and systemic RSI backlog items
+ * across multiple local DDA threads. Strictly read-only and secret-redacted.
+ */
+export async function aggregateCrossTaskRsi(options = {}) {
+  const stores = resolveDefaultStores(options);
+  const redactor = createDiagnosticRedactor();
+  const limit = Number.isInteger(options.limit) ? Math.min(Math.max(5, options.limit), 100) : 30;
+  const maxInspectThreads = Number.isInteger(options.maxInspectThreads)
+    ? Math.min(Math.max(1, options.maxInspectThreads), 40)
+    : 20;
+  const sinceMs = Number.isFinite(options.sinceMs) && options.sinceMs > 0 ? options.sinceMs : 0;
+  const workspaceKey = options.workspaceRoot ? normalizeWorkspaceCompareKey(options.workspaceRoot) : '';
+  const workspaceLabel = options.workspaceRoot ? workspaceLabelFromCwd(options.workspaceRoot) : '全部本地项目';
+
+  const emptySummary = () => {
+    const base = {
+      ok: true,
+      schemaVersion: 'dda.rsi_cohort_summary.v1',
+      scannedAtMs: Date.now(),
+      workspaceLabel,
+      scannedThreadCount: 0,
+      analyzedThreadCount: 0,
+      errorThreadCount: 0,
+      selfHealedThreadCount: 0,
+      highTurnThreadCount: 0,
+      totalHardFailures: 0,
+      topErrorCodes: [],
+      topFailureTools: [],
+      rsiBacklog: [],
+      topRsiShortNote: compactHandTypeLine('无需 RSI 改造：近期任务未见重复系统性故障。', HAND_TYPE_RSI_MAX_CHARS),
+      redactionApplied: true
+    };
+    base.summaryMarkdown = renderCrossTaskRsiMarkdown(base);
+    return sanitizeDiagnosticJson(base);
+  };
+
+  let threads = [];
+  let errorIndex = {};
+  try {
+    const [history, scanned] = await Promise.all([
+      readThreadHistory({
+        harnessPath: stores.harnessPath,
+        threadPath: stores.threadPath,
+        trajectoryPath: stores.trajectoryPath,
+        explicitThreadStore: stores.explicitThreadStore,
+        listOnly: true,
+        summariesOnly: true,
+        limit
+      }),
+      scanThreadDiagnosticErrors({
+        harnessPath: stores.harnessPath,
+        threadPath: stores.threadPath,
+        trajectoryPath: stores.trajectoryPath,
+        explicitThreadStore: stores.explicitThreadStore
+      })
+    ]);
+    threads = Array.isArray(history?.threads) ? history.threads : [];
+    errorIndex = scanned?.threads && typeof scanned.threads === 'object' ? scanned.threads : {};
+  } catch {
+    return emptySummary();
+  }
+
+  const filteredThreads = threads
+    .filter((thread) => {
+      if (!thread?.id) return false;
+      if (sinceMs > 0 && Number(thread.updatedAtMs ?? thread.createdAtMs ?? 0) < sinceMs) return false;
+      if (workspaceKey) {
+        const cwdKey = normalizeWorkspaceCompareKey(thread.cwd);
+        if (!cwdKey || cwdKey !== workspaceKey) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => Number(b.updatedAtMs ?? 0) - Number(a.updatedAtMs ?? 0))
+    .slice(0, limit);
+
+  if (filteredThreads.length === 0) return emptySummary();
+
+  let errorThreadCount = 0;
+  let selfHealedThreadCount = 0;
+  const candidateThreads = [];
+  for (const thread of filteredThreads) {
+    const err = errorIndex[thread.id];
+    const hasErr = Boolean(
+      err?.hasErrors
+      || String(thread.state ?? '').toUpperCase() === 'FAILED'
+      || thread.recoveryBlock
+    );
+    if (hasErr) {
+      errorThreadCount += 1;
+      if (err?.selfHealedTransientOnly === true) selfHealedThreadCount += 1;
+    }
+    const isHighTurn = Number(thread.turnCount ?? 0) >= 6;
+    if (hasErr || isHighTurn) {
+      candidateThreads.push({ thread, hasErr, err });
+    }
+  }
+
+  const toInspect = candidateThreads
+    .sort((a, b) => (b.hasErr ? 1 : 0) - (a.hasErr ? 1 : 0) || Number(b.thread.updatedAtMs ?? 0) - Number(a.thread.updatedAtMs ?? 0))
+    .slice(0, maxInspectThreads);
+
+  const existingSkills = Array.isArray(options.existingSkills)
+    ? options.existingSkills
+    : await loadInstalledSkillsForRsi(options.workspaceRoot);
+
+  const errorCodeBuckets = new Map();
+  const failureToolBuckets = new Map();
+  const rsiBuckets = new Map();
+  let analyzedThreadCount = 0;
+  let highTurnThreadCount = 0;
+  let totalHardFailures = 0;
+
+  for (const { thread, err } of toInspect) {
+    const sampleThread = {
+      threadId: thread.id,
+      title: redactDiagnosticText(String(thread.title ?? '未命名任务'), redactor).slice(0, 60)
+    };
+    const errorCodesFromIndex = Array.isArray(err?.errorCodes) ? err.errorCodes : [];
+    for (const rawCode of errorCodesFromIndex) {
+      const code = redactDiagnosticText(String(rawCode ?? '').trim(), redactor);
+      if (!code) continue;
+      let bucket = errorCodeBuckets.get(code);
+      if (!bucket) {
+        bucket = { code, threadIds: new Set(), occurrenceCount: 0, sampleThreads: [] };
+        errorCodeBuckets.set(code, bucket);
+      }
+      if (!bucket.threadIds.has(thread.id)) {
+        bucket.threadIds.add(thread.id);
+        if (bucket.sampleThreads.length < 3) bucket.sampleThreads.push(sampleThread);
+      }
+    }
+
+    let bundle;
+    try {
+      bundle = await collectTaskDiagnosticBundle({
+        ...stores,
+        threadId: thread.id,
+        includeOfflineReport: false,
+        maxLogLines: 20,
+        maxEventsPerRun: 60,
+        existingSkills,
+        skipSkillLookup: true
+      });
+    } catch {
+      continue;
+    }
+    analyzedThreadCount += 1;
+    totalHardFailures += Number(bundle?.totalHardFailures ?? 0);
+
+    const hasHighTurnSignal = (bundle?.preliminarySignals ?? []).some((s) => s.code === 'HIGH_TURN_PATH_ANOMALY')
+      || (bundle?.runs ?? []).some((r) => (r?.eventCount ?? 0) >= 40 || (r?.modelUsage?.calls ?? 0) >= 8);
+    if (hasHighTurnSignal) highTurnThreadCount += 1;
+
+    const allEvents = (bundle?.runs ?? []).flatMap((r) => r?.failureEvents ?? []);
+    for (const evt of allEvents) {
+      const code = redactDiagnosticText(String(evt?.errorCode ?? evt?.decisionReason ?? '').trim(), redactor);
+      if (code) {
+        let bucket = errorCodeBuckets.get(code);
+        if (!bucket) {
+          bucket = { code, threadIds: new Set(), occurrenceCount: 0, sampleThreads: [] };
+          errorCodeBuckets.set(code, bucket);
+        }
+        bucket.occurrenceCount += 1;
+        if (!bucket.threadIds.has(thread.id)) {
+          bucket.threadIds.add(thread.id);
+          if (bucket.sampleThreads.length < 3) bucket.sampleThreads.push(sampleThread);
+        }
+      }
+      const toolName = redactDiagnosticText(String(evt?.tool ?? '').trim(), redactor);
+      if (toolName) {
+        let tBucket = failureToolBuckets.get(toolName);
+        if (!tBucket) {
+          tBucket = { tool: toolName, threadIds: new Set(), failureCount: 0, codeCounts: new Map() };
+          failureToolBuckets.set(toolName, tBucket);
+        }
+        tBucket.threadIds.add(thread.id);
+        tBucket.failureCount += 1;
+        if (code) tBucket.codeCounts.set(code, (tBucket.codeCounts.get(code) ?? 0) + 1);
+      }
+    }
+
+    for (const suggestion of bundle?.rsiSuggestions ?? []) {
+      const sigKey = suggestion.signatureKey || suggestion.id;
+      if (!sigKey) continue;
+      let bucket = rsiBuckets.get(sigKey);
+      if (!bucket) {
+        bucket = {
+          ...suggestion,
+          signatureKey: sigKey,
+          threadIds: new Set(),
+          totalEvidenceCount: 0,
+          sampleThreads: []
+        };
+        rsiBuckets.set(sigKey, bucket);
+      }
+      if (!bucket.threadIds.has(thread.id)) {
+        bucket.threadIds.add(thread.id);
+        if (bucket.sampleThreads.length < 3) bucket.sampleThreads.push(sampleThread);
+      }
+      bucket.totalEvidenceCount += Number(suggestion.evidenceCount ?? 1);
+      if ((RSI_PRIORITY_RANK[suggestion.priority] ?? 9) < (RSI_PRIORITY_RANK[bucket.priority] ?? 9)) {
+        bucket.priority = suggestion.priority;
+      }
+      if (!bucket.alreadyCoveredBySkill && suggestion.alreadyCoveredBySkill) {
+        bucket.alreadyCoveredBySkill = suggestion.alreadyCoveredBySkill;
+      }
+    }
+  }
+
+  // Ensure error codes that only appeared in thread index get at least thread-count occurrences.
+  const topErrorCodes = [...errorCodeBuckets.values()]
+    .map((bucket) => ({
+      code: bucket.code,
+      threadCount: bucket.threadIds.size,
+      occurrenceCount: Math.max(bucket.occurrenceCount, bucket.threadIds.size),
+      sampleThreads: bucket.sampleThreads
+    }))
+    .sort((a, b) => b.threadCount - a.threadCount || b.occurrenceCount - a.occurrenceCount)
+    .slice(0, 10);
+
+  const topFailureTools = [...failureToolBuckets.values()]
+    .map((bucket) => {
+      const topCode = [...bucket.codeCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+      return {
+        tool: bucket.tool,
+        threadCount: bucket.threadIds.size,
+        failureCount: bucket.failureCount,
+        ...(topCode ? { topErrorCode: topCode } : {})
+      };
+    })
+    .sort((a, b) => b.failureCount - a.failureCount || b.threadCount - a.threadCount)
+    .slice(0, 8);
+
+  const rsiBacklog = [...rsiBuckets.values()]
+    .map((bucket) => {
+      const affectedThreadCount = bucket.threadIds.size;
+      const promotedPriority = affectedThreadCount >= 2 && bucket.priority === 'MEDIUM'
+        ? 'HIGH'
+        : bucket.priority;
+      const impactScore = affectedThreadCount * 10
+        + bucket.totalEvidenceCount * 2
+        + (promotedPriority === 'HIGH' ? 5 : 0);
+      const { threadIds: _drop, ...cleanBucket } = bucket;
+      return redactDiagnosticValue({
+        ...cleanBucket,
+        priority: promotedPriority,
+        affectedThreadCount,
+        impactScore,
+        landingDraft: buildRsiLandingDraft({
+          ...cleanBucket,
+          priority: promotedPriority
+        }, { affectedThreadCount }, redactor)
+      }, redactor);
+    })
+    .sort((a, b) => {
+      const aCov = a.alreadyCoveredBySkill?.enabled === true ? 1 : 0;
+      const bCov = b.alreadyCoveredBySkill?.enabled === true ? 1 : 0;
+      if (aCov !== bCov) return aCov - bCov;
+      if (b.impactScore !== a.impactScore) return b.impactScore - a.impactScore;
+      return (RSI_PRIORITY_RANK[a.priority] ?? 9) - (RSI_PRIORITY_RANK[b.priority] ?? 9);
+    })
+    .slice(0, 12);
+
+  const topRsiShortNote = rsiBacklog[0]?.shortNote
+    ? compactHandTypeLine(rsiBacklog[0].shortNote, HAND_TYPE_RSI_MAX_CHARS)
+    : compactHandTypeLine('无需 RSI 改造：近期任务未见重复系统性故障。', HAND_TYPE_RSI_MAX_CHARS);
+
+  const summary = {
+    ok: true,
+    schemaVersion: 'dda.rsi_cohort_summary.v1',
+    scannedAtMs: Date.now(),
+    workspaceLabel,
+    scannedThreadCount: filteredThreads.length,
+    analyzedThreadCount,
+    errorThreadCount,
+    selfHealedThreadCount,
+    highTurnThreadCount,
+    totalHardFailures,
+    topErrorCodes,
+    topFailureTools,
+    rsiBacklog,
+    topRsiShortNote,
+    redactionApplied: true
+  };
+  summary.summaryMarkdown = renderCrossTaskRsiMarkdown(summary);
+  return sanitizeDiagnosticJson(summary);
 }

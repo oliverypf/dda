@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { approvalReasonLabel, approvalReasonLabels, approvalPreviewText, approvalMissingReviewText, presentsCommandAuthorization, approvalReviewTitle, approvalRiskLabel, approvalPreviewTitle, approvalPreviewTruncation, approvalReviewBlock } from './approval-review';
+import { approvalReasonLabel, approvalReasonLabels, approvalPreviewText, approvalMissingReviewText, presentsCommandAuthorization, approvalReviewTitle, approvalRiskLabel, approvalRequiresSecondConfirmation, approvalPreviewTitle, approvalPreviewTruncation, approvalReviewBlock, formatApprovalCommandDisplay, formatApprovalDiffHtml } from './approval-review';
 
 describe('approval review formatting', () => {
   it('maps reason codes to human labels', () => {
@@ -130,5 +130,40 @@ describe('approval review formatting', () => {
     expect(approvalPreviewText({ capability: 'network.request' }).missing).toBe(true);
     expect(approvalReviewBlock({ ...withPreview, networkPreviewTruncated: true })).toContain('预览已截断');
     expect(approvalPreviewTruncation(withPreview)).toContain('网络请求预览已截断');
+  });
+
+  it('requires second confirmation only for detected danger risks', () => {
+    expect(approvalRequiresSecondConfirmation({ capability: 'shell.execute', reviewKind: 'REVIEW', reasonCodes: ['HOST_SAFETY_REVIEW_REQUIRED'] })).toBe(false);
+    expect(approvalRequiresSecondConfirmation({ capability: 'file.write', reviewKind: 'UNKNOWN', reasonCodes: ['MANDATORY_SAFETY_REVIEW'] })).toBe(false);
+    expect(approvalRequiresSecondConfirmation({ capability: 'shell.execute', reviewKind: 'DANGER' })).toBe(true);
+    expect(approvalRequiresSecondConfirmation({ capability: 'shell.execute', reasonCodes: ['DANGEROUS_INLINE_INTERPRETER'] })).toBe(true);
+    expect(approvalRequiresSecondConfirmation({ capability: 'shell.execute', reasonCodes: ['EXTREME_DISK_OPERATION'] })).toBe(true);
+  });
+
+  it('formats command JSON previews into readable command lines and preserves raw JSON', () => {
+    const raw = JSON.stringify({ command: 'echo', args: ['hello world', '<review>'], cwd: 'desktop' }, null, 2);
+    const formatted = formatApprovalCommandDisplay(raw);
+    expect(formatted.commandLine).toBe('echo "hello world" "<review>"');
+    expect(formatted.cwd).toBe('desktop');
+    expect(formatted.rawJson).toBe(raw);
+
+    const rootCwd = formatApprovalCommandDisplay(JSON.stringify({ command: 'npm', args: ['test'], cwd: '.' }));
+    expect(rootCwd.commandLine).toBe('npm test');
+    expect(rootCwd.cwd).toBeUndefined();
+
+    expect(formatApprovalCommandDisplay('not json')).toEqual({ commandLine: undefined, cwd: undefined, rawJson: 'not json' });
+  });
+
+  it('highlights diff lines while escaping embedded HTML', () => {
+    const escapeHtml = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    const html = formatApprovalDiffHtml('--- a/f.ts\n+++ b/f.ts\n@@ -1 +1 @@\n-<old>\n+<new>', escapeHtml);
+    expect(html).toContain('tok-diff-meta');
+    expect(html).toContain('tok-diff-hunk');
+    expect(html).toContain('tok-diff-del');
+    expect(html).toContain('tok-diff-add');
+    expect(html).toContain('&lt;old&gt;');
+    expect(html).toContain('&lt;new&gt;');
+    expect(html).not.toContain('<old>');
+    expect(html).not.toContain('<new>');
   });
 });

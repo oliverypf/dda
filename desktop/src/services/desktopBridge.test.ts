@@ -102,6 +102,16 @@ describe('desktopBridge', () => {
       sessionId: 's1'
     });
 
+    await desktopBridge.resolveRuntimeApproval('req-1b', true, 'sha256:def', { allowForTask: true, sessionId: 's1', runId: 'r1' });
+    expect(mockedInvoke).toHaveBeenLastCalledWith('resolve_runtime_approval', {
+      requestId: 'req-1b',
+      approved: true,
+      displayedDigest: 'sha256:def',
+      allowForTask: true,
+      sessionId: 's1',
+      runId: 'r1'
+    });
+
     await desktopBridge.resolveRuntimeClarification('req-2', 'answer', { selectedOptionId: 'opt-1', runId: 'r1' });
     expect(mockedInvoke).toHaveBeenLastCalledWith('resolve_runtime_clarification', {
       requestId: 'req-2',

@@ -822,7 +822,7 @@ const resolveEnvInt = (name, fallback) => {
 };
 
 const REASONING_EFFORT_HOSTS = new Set(['opencode.ai', 'api.deepseek.com', 'api.openai.com']);
-const REASONING_EFFORT_MODEL_RE = /(?:^|\/)(?:deepseek-v4|deepseek-reasoner|o1\b|o3\b|o4-mini|gpt-5)/iu;
+const REASONING_EFFORT_MODEL_RE = /(?:^|\/)(?:deepseek-v4|deepseek-reasoner|deepseek-r1|mimo-v2|o1\b|o3\b|o4\b|o4-mini|gpt-5|qwen3|qwq|glm-(?:4\.5|4\.6|4\.7|5|z1)|kimi-k2|claude-(?:3-7|sonnet-4|opus-4)|gemini-(?:2\.5|3))/iu;
 const unsupportedReasoningEffortEndpoints = new Set();
 
 export const supportsOpenAICompatReasoningEffort = ({ endpoint = '', model = '', options = {}, explicit = false, env = process.env } = {}) => {

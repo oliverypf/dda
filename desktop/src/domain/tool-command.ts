@@ -238,11 +238,15 @@ export const TOOL_ACTION_LABELS: Record<string, string> = {
   'workspace.read_many': '批量读取工作区文件',
   'workspace.grep': '搜索工作区内容',
   'workspace.find': '查找工作区文件',
+  'workspace.outline': '提取代码结构大纲',
+  'workspace.symbols': '检索代码符号',
   'workspace.focus': '定位源码片段',
   'workspace.inspect_binary': '检查二进制文件',
   'workspace.git_log': '查看 Git 历史',
+  'workspace.git_diff': '查看 Git 代码差异',
   'workspace.repo_overview': '查看仓库结构概览',
   'workspace.snapshot': '记录工作区快照',
+  'task.plan': '更新开发计划',
   'shell.execute': '执行命令',
   'file.read': '读取文件',
   'file.write': '写入文件',
@@ -255,7 +259,11 @@ export const TOOL_ACTION_LABELS: Record<string, string> = {
   'browser.open': '打开网页',
   'browser.interact': '交互操作网页',
   'memory.search': '搜索记忆',
+  'memory.list': '查看记忆列表',
+  'memory.get': '读取知识条目',
   'memory.write': '保存记忆',
+  'memory.update': '更新记忆',
+  'memory.retract': '停用记忆',
   'presentation.plan_storyline': '推演方案大纲',
   'presentation.build': '生成演示文稿',
   'presentation.patch': '局部微调演示文稿',
@@ -263,6 +271,10 @@ export const TOOL_ACTION_LABELS: Record<string, string> = {
   'presentation.content_review': '内容红军评审演示文稿',
   'presentation.visual_review': '视觉审校演示文稿',
   'presentation.inspect_style': '提取演示文稿样式',
+  'diagram.build': '生成方案图',
+  'diagram.patch': '局部微调方案图',
+  'diagram.inspect': '查看方案图结构',
+  'diagram.visual_review': '视觉审校方案图',
   'drama.plan_script': '推演短剧分幕剧本',
   'drama.character_bible': '查阅短剧角色档案',
   'drama.build': '生成短剧视频',
@@ -543,8 +555,8 @@ export interface DeliverableArtifactLink {
   fileName: string;
 }
 
-const DELIVERABLE_LABELS = '可直接运行目录产物|安装包|可执行文件|构建产物|产物路径|成片|短剧视频|视频产物|交互母带|互动母版|交互预览|演示文稿|字幕|字幕文件';
-const DELIVERABLE_EXTS = 'exe|msi|zip|pptx|mp4|webm|html|htm|srt|pdf|docx|xlsx';
+const DELIVERABLE_LABELS = '可直接运行目录产物|安装包|可执行文件|构建产物|产物路径|成片|短剧视频|视频产物|交互母带|互动母版|交互式预览|交互预览|交互方案图|矢量方案图|矢量图|高清方案图|高清配图|方案图|架构图|拓扑图|流程图|时序图|演示文稿|字幕|字幕文件';
+const DELIVERABLE_EXTS = 'exe|msi|zip|pptx|mp4|webm|html|htm|svg|png|srt|pdf|docx|xlsx';
 const DELIVERABLE_LINE_RE = new RegExp(
   `^(?:\\s*[-*•]\\s*)?(?:\\*\\*)?(${DELIVERABLE_LABELS})(?:\\*\\*)?\\s*[:：]\\s*\`?([^\`\\r\\n]+?\\.(?:${DELIVERABLE_EXTS}))\`?\\s*$`,
   'iu'
@@ -625,6 +637,18 @@ export const extractDeliverableArtifacts = (
         }
       } else if (key === 'presentation.build' || key === 'presentation.patch') {
         pushArtifact('演示文稿', step.targetPath);
+      } else if (key === 'diagram.build' || key === 'diagram.patch') {
+        const lower = step.targetPath.toLowerCase();
+        if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+          pushArtifact('交互式预览', step.targetPath);
+        } else if (lower.endsWith('.png')) {
+          pushArtifact('高清方案图', step.targetPath);
+        } else {
+          pushArtifact('矢量方案图', step.targetPath);
+          if (lower.endsWith('.svg')) {
+            pushArtifact('交互式预览', step.targetPath.replace(/\.svg$/iu, '.html'));
+          }
+        }
       }
     }
   }
@@ -634,8 +658,8 @@ export const extractDeliverableArtifacts = (
       label === '可直接运行目录产物' ? 0
         : label === '安装包' ? 1
         : label === '可执行文件' ? 2
-        : (label === '成片' || label === '短剧视频' || label === '视频产物' || label === '演示文稿') ? 3
-        : (label === '交互母带' || label === '互动母版' || label === '交互预览') ? 4
+        : (label === '成片' || label === '短剧视频' || label === '视频产物' || label === '演示文稿' || label === '矢量方案图' || label === '方案图' || label === '架构图' || label === '拓扑图' || label === '流程图' || label === '时序图' || label === '矢量图') ? 3
+        : (label === '交互母带' || label === '互动母版' || label === '交互式预览' || label === '交互预览' || label === '交互方案图') ? 4
         : 5
     );
     return rank(a.label) - rank(b.label);

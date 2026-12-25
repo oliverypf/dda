@@ -1,5 +1,6 @@
 import { Marked } from 'marked';
 import DOMPurify from 'dompurify';
+import { renderMermaidToInlineSvg, sanitizeInlineDiagramSvg } from './mermaid-svg';
 
 const escapeText = (value: string): string => value.replace(/[&<>"']/g, (char) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -63,6 +64,7 @@ const LANGUAGE_LABELS: Record<string, string> = {
   html: 'HTML',
   xml: 'XML',
   svg: 'SVG',
+  mermaid: 'Mermaid',
   sql: 'SQL',
   yaml: 'YAML',
   yml: 'YAML',
@@ -410,11 +412,12 @@ export const renderMarkdown = (source: string): string => {
     block.tabIndex = 0;
     const code = block.querySelector('code');
     const lang = extractCodeLanguage(code);
-    if (code) {
-      const raw = code.textContent ?? '';
-      if (lang) {
-        code.innerHTML = highlightCodeHtml(raw, lang);
-      }
+    const rawSource = code?.textContent ?? '';
+    const inlineDiagramSvg = lang === 'mermaid'
+      ? renderMermaidToInlineSvg(rawSource)
+      : (lang === 'svg' ? sanitizeInlineDiagramSvg(rawSource) : null);
+    if (code && lang) {
+      code.innerHTML = highlightCodeHtml(rawSource, lang);
     }
     const wrap = document.createElement('div');
     wrap.className = 'markdown-code-block';
@@ -435,9 +438,33 @@ export const renderMarkdown = (source: string): string => {
     copyBtn.title = '复制代码';
     copyBtn.textContent = '复制';
 
-    header.append(langBadge, copyBtn);
-    block.replaceWith(wrap);
-    wrap.append(header, block);
+    if (inlineDiagramSvg) {
+      wrap.classList.add('markdown-diagram-block');
+      const actions = document.createElement('span');
+      actions.className = 'markdown-code-actions';
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'markdown-code-copy markdown-diagram-toggle';
+      toggleBtn.setAttribute('data-action', 'toggle-diagram-view');
+      toggleBtn.setAttribute('data-diagram-view', 'diagram');
+      toggleBtn.setAttribute('aria-label', '查看源码');
+      toggleBtn.title = '查看源码';
+      toggleBtn.textContent = '源码';
+      actions.append(toggleBtn, copyBtn);
+      header.append(langBadge, actions);
+
+      const stage = document.createElement('div');
+      stage.className = 'markdown-diagram-stage';
+      stage.innerHTML = inlineDiagramSvg;
+
+      block.hidden = true;
+      block.replaceWith(wrap);
+      wrap.append(header, stage, block);
+    } else {
+      header.append(langBadge, copyBtn);
+      block.replaceWith(wrap);
+      wrap.append(header, block);
+    }
   });
 
   const wrapper = document.createElement('div');

@@ -1,8 +1,8 @@
 const SCRATCH_COMMAND = /\.codex-tmp/i;
 const TERMINAL_TOMBSTONE_KEY = /^pitfall:terminal:(?!(?:EXTERNAL_EVIDENCE_MISSING|ROLE_BINDING_BLOCKED)\b)/;
 const TERMINAL_TOMBSTONE_STATEMENT = /曾因\s+(?!(?:EXTERNAL_EVIDENCE_MISSING|ROLE_BINDING_BLOCKED)\b)[A-Z][A-Z0-9_]+\s+未完成/u;
-const SKILL_KEY = /^(?:workflow:cmd:|workflow:skip:|workflow:timeout:|project:files:)/;
-const SKILL_STATEMENT = /^(?:项目命令经验|本轮经验|构建时限经验|项目改动经验)/;
+const SKILL_KEY = /^(?:workflow:cmd:|workflow:playbook:|workflow:project-playbook|workflow:skip:|workflow:timeout:|project:files:|recovery:cmd:|recovery:patch:|correction:project:)/;
+const SKILL_STATEMENT = /^(?:项目命令经验|项目工作流经验|项目综合手册|排障恢复经验|项目纠偏经验|本轮经验|构建时限经验|项目改动经验)/;
 
 /**
  * Project procedures become skills. Tool and safety rules stay memories.

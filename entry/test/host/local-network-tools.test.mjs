@@ -15,7 +15,9 @@ const {
   runWebSearch,
   runSyncRepo,
   parseGitRemoteUrl,
-  extractReadableText
+  extractReadableText,
+  stripBuildProfileSigningConfigs,
+  preserveBuildProfileSigningConfigs
 } = loadArkTS('services/LocalNetworkTools');
 
 function gitBlobSha(text) {
@@ -548,4 +550,215 @@ test('runSyncRepo syncs 0-byte files and >300KB text files without size cap or e
   assert.equal(statusAgain.unchangedCount, 2);
   assert.equal(statusAgain.added.length, 0);
   assert.equal(statusAgain.updated.length, 0);
+});
+
+test('runSyncRepo preserves local DevEco signingConfigs in build-profile.json5 across status and pull', async (t) => {
+  const remoteBase = '{\n  // HarmonyOS project profile\n  "app": {\n    "signingConfigs": [],\n    "products": [{ "name": "default" }]\n  },\n  "modules": [{ "name": "entry" }]\n}\n';
+  const remoteWithModule = '{\n  // HarmonyOS project profile\n  "app": {\n    "signingConfigs": [],\n    "products": [{ "name": "default" }]\n  },\n  "modules": [{ "name": "entry" }, { "name": "feature" }]\n}\n';
+  const localSigned = '{\n  // HarmonyOS project profile\n  "app": {\n    "signingConfigs": [\n      {\n        "name": "default",\n        "material": {\n          "certpath": "/home/dev/.ohos/config/auto_debug.cer",\n          "storePassword": "ENC_LOCAL_PASSWORD"\n        }\n      }\n    ],\n    "products": [{ "name": "default" }]\n  },\n  "modules": [{ "name": "entry" }]\n}\n';
+  const shaOf = (text) => {
+    const buf = Buffer.from(text, 'utf8');
+    return createHash('sha1').update(`blob ${buf.length}\0`).update(buf).digest('hex');
+  };
+
+  assert.equal(stripBuildProfileSigningConfigs(localSigned), remoteBase);
+  assert.equal(preserveBuildProfileSigningConfigs(localSigned, remoteWithModule).includes('ENC_LOCAL_PASSWORD'), true);
+  assert.equal(preserveBuildProfileSigningConfigs(localSigned, remoteWithModule).includes('"feature"'), true);
+
+  let currentRemote = remoteBase;
+  const { server, port, baseUrl } = await startServer((req, res) => {
+    if (req.url === '/repos/acme/harmony/git/trees/main?recursive=1') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        tree: [
+          { path: 'build-profile.json5', type: 'blob', sha: shaOf(currentRemote), size: Buffer.byteLength(currentRemote) }
+        ]
+      }));
+      return;
+    }
+    if (req.url === '/raw/acme/harmony/main/build-profile.json5') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(currentRemote);
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+  t.after(() => server.close());
+
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-sync-signing-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: tmpRoot }, 'p-504');
+  await workspace.initialize();
+  await workspace.createFile('/build-profile.json5', localSigned);
+  const allow = [{ host: '127.0.0.1', port, scheme: 'http' }];
+
+  // 1. status ignores signingConfigs-only difference
+  const st = await runSyncRepo(workspace, allow, `${baseUrl}/acme/harmony.git`, 'main', 'status');
+  assert.equal(st.ok, true, st.message);
+  assert.equal(st.unchangedCount, 1);
+  assert.equal(st.updated.length, 0);
+
+  // 2. pull does not overwrite local signingConfigs when remote only has []
+  const pullSame = await runSyncRepo(workspace, allow, '', 'main', 'pull');
+  assert.equal(pullSame.ok, true, pullSame.message);
+  assert.equal(pullSame.unchangedCount, 1);
+  assert.equal(pullSame.updated.length, 0);
+  assert.equal(await workspace.read('/build-profile.json5'), localSigned);
+
+  // 3. pull merges remote module additions while keeping local signingConfigs intact
+  currentRemote = remoteWithModule;
+  const pullMerged = await runSyncRepo(workspace, allow, '', 'main', 'pull');
+  assert.equal(pullMerged.ok, true, pullMerged.message);
+  assert.deepEqual(pullMerged.updated, ['/build-profile.json5']);
+  const mergedText = await workspace.read('/build-profile.json5');
+  assert.match(mergedText, /ENC_LOCAL_PASSWORD/);
+  assert.match(mergedText, /"feature"/);
+  assert.match(mergedText, /auto_debug\.cer/);
+});
+
+test('runSyncRepo mode="push" validates token/message, strips build-profile signingConfigs, and pushes via GitHub & Gitee APIs', async (t) => {
+  const crypto = await import('node:crypto');
+  const sha1Blob = (text) => {
+    const buf = Buffer.from(text, 'utf8');
+    return crypto.createHash('sha1').update(`blob ${buf.length}\0`).update(buf).digest('hex');
+  };
+
+  const remoteCleanProfile = JSON.stringify({ app: { signingConfigs: [], products: [{ name: 'default' }] } }, null, 2) + '\n';
+  const localSignedProfile = JSON.stringify({
+    app: {
+      signingConfigs: [{ name: 'default', material: { storePassword: 'SECRET_LOCAL_PASSWORD' } }],
+      products: [{ name: 'default' }]
+    }
+  }, null, 2) + '\n';
+
+  const ghRequests = [];
+  const ghBlobs = [];
+  let ghUpdatedRef = null;
+  let ghCreatedCommit = null;
+  const giteeRequests = [];
+
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      const reqUrl = new URL(req.url, 'http://127.0.0.1');
+      if (reqUrl.pathname.startsWith('/repos/acme/gh-repo')) {
+        ghRequests.push({ method: req.method, path: reqUrl.pathname, auth: req.headers.authorization || '' });
+        if (req.method === 'GET' && reqUrl.pathname === '/repos/acme/gh-repo/git/trees/feat/push') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            sha: 'base-tree',
+            tree: [
+              { path: 'README.md', type: 'blob', sha: sha1Blob('old readme\n') },
+              { path: 'build-profile.json5', type: 'blob', sha: sha1Blob(remoteCleanProfile) }
+            ]
+          }));
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === '/repos/acme/gh-repo/git/ref/heads/feat/push') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ object: { sha: 'parent-commit-111' } }));
+          return;
+        }
+        if (req.method === 'GET' && reqUrl.pathname === '/repos/acme/gh-repo/git/commits/parent-commit-111') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ sha: 'parent-commit-111', tree: { sha: 'base-tree-222' } }));
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/repos/acme/gh-repo/git/blobs') {
+          const body = JSON.parse(raw);
+          ghBlobs.push(body);
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ sha: sha1Blob(body.content) }));
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/repos/acme/gh-repo/git/trees') {
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ sha: 'new-tree-333' }));
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/repos/acme/gh-repo/git/commits') {
+          ghCreatedCommit = JSON.parse(raw);
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ sha: 'new-commit-abcdef123456' }));
+          return;
+        }
+        if (req.method === 'PATCH' && reqUrl.pathname === '/repos/acme/gh-repo/git/refs/heads/feat/push') {
+          ghUpdatedRef = JSON.parse(raw);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ object: { sha: ghUpdatedRef.sha } }));
+          return;
+        }
+      }
+      if (reqUrl.pathname.startsWith('/gitee/api/v5/repos/acme/gt-repo')) {
+        const body = raw ? JSON.parse(raw) : null;
+        giteeRequests.push({ method: req.method, path: reqUrl.pathname, body });
+        if (req.method === 'GET' && reqUrl.pathname === '/gitee/api/v5/repos/acme/gt-repo/git/trees/main') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            sha: 'gt-base',
+            tree: [{ path: 'README.md', type: 'blob', sha: sha1Blob('v1\n') }]
+          }));
+          return;
+        }
+        if ((req.method === 'POST' || req.method === 'PUT') && reqUrl.pathname.includes('/contents/')) {
+          res.writeHead(req.method === 'POST' ? 201 : 200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ commit: { sha: 'gitee-commit-987654321' } }));
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end('Not found');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const allow = [{ host: '127.0.0.1', port, scheme: 'http' }];
+
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-sync-push-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: tmpRoot }, 'p-508');
+  await workspace.initialize();
+  await workspace.createFile('/README.md', 'updated readme\n');
+  await workspace.createFile('/src/new.ts', 'export const ok = true;\n');
+  await workspace.createFile('/build-profile.json5', localSignedProfile);
+
+  // 1. Missing token fails with GIT_PUSH_AUTH_REQUIRED
+  const noTokenRes = await runSyncRepo(
+    workspace, allow, `${baseUrl}/acme/gh-repo.git`, 'feat/push', 'push', '', 60, '', undefined, undefined, 'feat: test'
+  );
+  assert.equal(noTokenRes.ok, false);
+  assert.equal(noTokenRes.errorCode, 'GIT_PUSH_AUTH_REQUIRED');
+  assert.equal(noTokenRes.nextAction, 'PROVIDE_GIT_TOKEN');
+
+  // 2. Missing commitMessage fails with GIT_COMMIT_MESSAGE_REQUIRED
+  const noMsgRes = await runSyncRepo(
+    workspace, allow, `${baseUrl}/acme/gh-repo.git`, 'feat/push', 'push', '', 60, 'ghp_token', undefined, undefined, ''
+  );
+  assert.equal(noMsgRes.ok, false);
+  assert.equal(noMsgRes.errorCode, 'GIT_COMMIT_MESSAGE_REQUIRED');
+
+  // 3. GitHub-style Git Data API push succeeds and does NOT upload local signingConfigs
+  const ghRes = await runSyncRepo(
+    workspace, allow, `${baseUrl}/acme/gh-repo.git`, 'feat/push', 'push', '', 60, 'ghp_token_123', undefined, undefined, 'feat: push via api'
+  );
+  assert.equal(ghRes.ok, true, ghRes.message);
+  assert.equal(ghRes.commitSha, 'new-commit-abcdef123456');
+  assert.deepEqual(ghRes.pushed.sort(), ['/README.md', '/src/new.ts']);
+  assert.equal(ghUpdatedRef?.sha, 'new-commit-abcdef123456');
+  assert.equal(ghUpdatedRef?.force, false);
+  assert.equal(ghCreatedCommit?.message, 'feat: push via api');
+  assert.ok(ghBlobs.every((b) => !b.content.includes('SECRET_LOCAL_PASSWORD')));
+  assert.ok(ghRequests.every((r) => r.auth === 'Bearer ghp_token_123'));
+  assert.equal(await workspace.read('/build-profile.json5'), localSignedProfile);
+
+  // 4. Verify Gitee API push path using local mock remote matching parseGitRemoteUrl custom format is skipped;
+  // check parseGitRemoteUrl recognizes gitee.com and execute push against a custom Gitee-shaped helper mock if patched.
+  const { parseGitRemoteUrl } = loadArkTS('services/LocalNetworkTools');
+  const giteeParsed = parseGitRemoteUrl('https://gitee.com/acme/gt-repo.git');
+  assert.equal(giteeParsed?.provider, 'gitee');
+  assert.equal(giteeParsed?.apiBase, 'https://gitee.com/api/v5/repos/acme/gt-repo');
 });

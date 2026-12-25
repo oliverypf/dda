@@ -1,4 +1,5 @@
 import { withWorkspaceIoTimeout } from '../workspace-io-timeout.mjs';
+import { extractCodeStructure, findSymbolDefinitions } from '../code-structure.mjs';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
@@ -32,6 +33,22 @@ const MAX_OVERVIEW_LINE_COUNT_BYTES = 2 * 1024 * 1024;
 const MAX_GIT_LOG_LIMIT = 30;
 const MAX_GIT_STATUS_ENTRIES = 60;
 const MAX_GIT_COMMIT_FILES = 12;
+const MAX_GIT_DIFF_CONTEXT_LINES = 15;
+const MAX_GIT_DIFF_CHARS = 48_000;
+const MAX_GIT_DIFF_FILES = 60;
+const MAX_GIT_DIFF_PATCH_PATHS = 40;
+const GIT_REF_RE = /^[A-Za-z0-9._/~^-]{1,80}$/u;
+const MAX_GREP_QUERIES = 8;
+const MAX_GREP_QUERY_TERM_CHARS = 256;
+const REGEX_METACHAR_HINT_RE = /(?:\\[sbdwSBDW]|\.\*|\.\+|\[\^?[^\]]+\]|\([^)]+\)|(?<!\|)\|(?!\|))/u;
+const GREP_SOURCE_DIRS = new Set([
+  'src', 'runtime', 'packages', 'entry', 'desktop', 'linux-cli',
+  'lib', 'app', 'core', 'services', 'plugins', 'host', 'decision', 'kernel', 'platform'
+]);
+const GREP_TEST_DIRS = new Set(['test', 'tests', '__tests__', 'spec', 'specs', 'ohtest']);
+const GREP_DOC_DIRS = new Set(['docs', 'doc', 'artifacts', 'test_data', 'fixtures', 'examples']);
+const GREP_SOURCE_EXT_RE = /\.(?:[cm]?[jt]sx?|ets|rs|py|go|java|kt|swift|cs|c|cc|cpp|h|hpp|rb|php|sh)$/iu;
+const GREP_DOC_EXT_RE = /\.(?:md|markdown|html?|srt|txt|rst|org|pptx?|docx?|pdf)$/iu;
 const MAX_GIT_SUMMARY_MONTHS = 24;
 const MAX_GIT_SUMMARY_AREAS = 12;
 const MAX_OVERVIEW_PLANNING_DOCS = 20;
@@ -316,12 +333,15 @@ const PRIORITY_MANIFEST_NAMES = new Set([
   'tauri.conf.json',
   'readme.md',
   'agents.md',
+  'claude.md',
+  'gemini.md',
   'pyproject.toml',
   'go.mod',
   'makefile',
   'cmakelists.txt',
   'build-profile.json5'
 ]);
+const PER_DIR_IMMEDIATE_FILES = 16;
 
 const isIgnoredSnapshotDir = (name) =>
   IGNORED_SNAPSHOT_DIRS.has(name) || /^target-[a-z0-9_-]+$/iu.test(name);
@@ -339,6 +359,44 @@ const sortSnapshotChildren = (children) =>
     if (rankDiff !== 0) return rankDiff;
     return a.name.localeCompare(b.name, 'en', { sensitivity: 'base' });
   });
+
+const grepChildRank = (entry) => {
+  const lower = entry.name.toLowerCase();
+  if (lower.startsWith('.')) return 6;
+  if (entry.isDirectory()) {
+    if (GREP_SOURCE_DIRS.has(lower)) return 0;
+    if (GREP_TEST_DIRS.has(lower)) return 3;
+    if (GREP_DOC_DIRS.has(lower)) return 5;
+    return 1;
+  }
+  if (GREP_SOURCE_EXT_RE.test(lower)) return 2;
+  if (GREP_DOC_EXT_RE.test(lower)) return 5;
+  return 4;
+};
+
+const sortGrepChildren = (children) =>
+  children.sort((a, b) => {
+    const rankDiff = grepChildRank(a) - grepChildRank(b);
+    if (rankDiff !== 0) return rankDiff;
+    return a.name.localeCompare(b.name, 'en', { sensitivity: 'base' });
+  });
+
+const countLinesBefore = (text, index) => {
+  let count = 0;
+  for (let i = 0; i < index; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+};
+
+const countNewlinesInSlice = (text) => {
+  const trimmed = text.endsWith('\n') ? text.slice(0, -1) : text;
+  let count = 0;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+};
 
 const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -380,6 +438,7 @@ const compileGlobMatcher = (globPattern) => {
 
 async function walk(root, initial, entries, isExcluded, omittedDirectories) {
   const queue = [initial];
+  const deferredFiles = [];
   let visited = 0;
   while (queue.length > 0 && entries.length < MAX_ENTRIES) {
     const current = queue.shift();
@@ -398,6 +457,7 @@ async function walk(root, initial, entries, isExcluded, omittedDirectories) {
       throw error;
     }
     sortSnapshotChildren(children);
+    let immediateFilesInDir = 0;
     for (const child of children) {
       if (entries.length >= MAX_ENTRIES) break;
       if (++visited % 16 === 0) await yieldEventLoop();
@@ -424,10 +484,22 @@ async function walk(root, initial, entries, isExcluded, omittedDirectories) {
         entries.push({ path: relativePath, kind: 'DIRECTORY' });
         queue.push(real);
       } else if (child.isFile()) {
-        const metadata = await withTimeout(stat(real), 'stat');
-        entries.push({ path: relativePath, kind: 'FILE', sizeBytes: metadata.size });
+        const isPriority = PRIORITY_MANIFEST_NAMES.has(child.name.toLowerCase());
+        if (isPriority || immediateFilesInDir < PER_DIR_IMMEDIATE_FILES) {
+          const metadata = await withTimeout(stat(real), 'stat');
+          entries.push({ path: relativePath, kind: 'FILE', sizeBytes: metadata.size });
+          if (!isPriority) immediateFilesInDir += 1;
+        } else if (deferredFiles.length < MAX_ENTRIES) {
+          deferredFiles.push({ real, relativePath });
+        }
       }
     }
+  }
+  for (const item of deferredFiles) {
+    if (entries.length >= MAX_ENTRIES) break;
+    const metadata = await withTimeout(stat(item.real), 'stat').catch(() => null);
+    if (!metadata || !metadata.isFile()) continue;
+    entries.push({ path: item.relativePath, kind: 'FILE', sizeBytes: metadata.size });
   }
 }
 
@@ -737,6 +809,169 @@ export class ReadonlyWorkspace {
     }
   }
 
+  async outline({ path: relativePath = '', maxSymbols = 100 } = {}) {
+    if (typeof relativePath !== 'string' || !relativePath.trim()) {
+      throw new Error('WORKSPACE_INVALID_PATH: path is required');
+    }
+    if (!Number.isInteger(maxSymbols) || maxSymbols < 1 || maxSymbols > 160) {
+      throw new Error('WORKSPACE_INVALID_QUERY');
+    }
+    let target;
+    try { target = await this.#resolvePath(relativePath); } catch (error) { logWorkspaceFailure('outline.resolve', relativePath, this.root, error); throw error; }
+    if (!target.metadata.isFile()) throw new Error(`WORKSPACE_NOT_FILE:${target.relativePath}`);
+    const path = target.relativePath;
+    const bytes = await readFile(target.real).catch((error) => { logWorkspaceFailure('outline.file', relativePath, this.root, error); throw new Error('WORKSPACE_READ_FAILED'); });
+    const content = decodeText(bytes, path || target.real);
+    if (content === undefined) throw new Error(`WORKSPACE_BINARY_FILE:${path}`);
+    const structure = extractCodeStructure(content, path, { maxSymbols, maxImports: 40 });
+    const imports = [];
+    const baseDir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+    const normalizeJoined = (dir, spec) => {
+      const parts = (dir ? dir.split('/') : []).concat(spec.replaceAll('\\', '/').split('/'));
+      const out = [];
+      for (const part of parts) {
+        if (!part || part === '.') continue;
+        if (part === '..') {
+          if (!out.length) return '';
+          out.pop();
+        } else {
+          out.push(part);
+        }
+      }
+      return out.join('/');
+    };
+    const resolveImportPath = async (spec) => {
+      if (!spec || (!spec.startsWith('./') && !spec.startsWith('../'))) return undefined;
+      if (target.outside) return undefined;
+      const base = normalizeJoined(baseDir, spec);
+      if (!base) return undefined;
+      const candidates = [
+        base,
+        `${base}.mjs`, `${base}.js`, `${base}.cjs`, `${base}.ts`, `${base}.tsx`, `${base}.ets`, `${base}.py`,
+        `${base}/index.mjs`, `${base}/index.js`, `${base}/index.ts`, `${base}/index.ets`
+      ];
+      for (const candidate of candidates) {
+        try {
+          const scope = await this.checkPathScopeDetail(candidate);
+          if (scope.scope === 'IN_WORKSPACE') return candidate;
+        } catch { /* skip missing/denied */ }
+      }
+      return undefined;
+    };
+    for (const item of structure.imports) {
+      const resolvedPath = await resolveImportPath(item.specifier);
+      imports.push({
+        specifier: item.specifier,
+        kind: item.kind,
+        line: item.line,
+        ...(resolvedPath ? { resolvedPath } : {})
+      });
+    }
+    return {
+      granted: true,
+      path,
+      sizeBytes: bytes.byteLength,
+      digest: digest(bytes),
+      language: structure.language,
+      totalLines: structure.totalLines,
+      symbolCount: structure.symbols.length,
+      symbols: structure.symbols,
+      imports
+    };
+  }
+
+  async focusSymbol(relativePath, { symbol, findText, contextLines = 20, maxChars = 6000 } = {}) {
+    if (!Number.isInteger(contextLines) || contextLines < 3 || contextLines > 120) {
+      throw new Error('WORKSPACE_INVALID_QUERY');
+    }
+    if (!Number.isInteger(maxChars) || maxChars < 1 || maxChars > MAX_READ_CHARS) {
+      throw new Error('WORKSPACE_INVALID_READ_LIMIT');
+    }
+    const query = typeof symbol === 'string' && symbol.trim() ? symbol.trim() : '';
+    if (!query) {
+      if (typeof findText !== 'string' || !findText.length) throw new Error('WORKSPACE_INVALID_FIND_TEXT');
+      return this.readMatching(relativePath, findText, maxChars, 0, true);
+    }
+    let target;
+    try { target = await this.#resolvePath(relativePath); } catch (error) { logWorkspaceFailure('focusSymbol.resolve', relativePath, this.root, error); throw error; }
+    if (!target.metadata.isFile()) throw new Error(`WORKSPACE_NOT_FILE:${target.relativePath}`);
+    const path = target.relativePath;
+    const bytes = await readFile(target.real).catch((error) => { logWorkspaceFailure('focusSymbol.file', relativePath, this.root, error); throw new Error('WORKSPACE_READ_FAILED'); });
+    const content = decodeText(bytes, path || target.real);
+    if (content === undefined) throw new Error(`WORKSPACE_BINARY_FILE:${path}`);
+    const fileDigest = digest(bytes);
+    const structure = extractCodeStructure(content, path, { maxSymbols: 160, maxImports: 0 });
+    const defs = findSymbolDefinitions(structure, query);
+    const lines = content.split(/\r?\n/u);
+    const totalLines = lines.length;
+    let matchedLine = defs[0]?.line ?? -1;
+    const matchedSym = defs[0];
+    if (matchedLine < 1) {
+      const lowerNeedle = query.toLowerCase();
+      for (let idx = 0; idx < lines.length; idx += 1) {
+        if (lines[idx].toLowerCase().includes(lowerNeedle)) {
+          matchedLine = idx + 1;
+          break;
+        }
+      }
+    }
+    if (matchedLine < 1) {
+      return {
+        path,
+        sizeBytes: bytes.byteLength,
+        digest: fileDigest,
+        found: false,
+        symbol: query,
+        errorCode: 'EXCERPT_NOT_FOUND',
+        nextAction: 'RETRY_WITH_UNIQUE_LOCATOR_OR_LIST',
+        totalLines,
+        symbols: structure.symbols.slice(0, 40).map(({ name, kind, line }) => ({ name, kind, line })),
+        content: '',
+        truncated: false
+      };
+    }
+    const startLine = Math.max(1, matchedLine - 3);
+    const symEnd = matchedSym?.endLine && matchedSym.endLine >= matchedLine ? matchedSym.endLine : matchedLine + contextLines;
+    const targetEnd = Math.min(totalLines, Math.max(symEnd, matchedLine + Math.min(contextLines, 15)));
+    const chunks = [];
+    let usedChars = 0;
+    let actualEndLine = startLine - 1;
+    let truncatedByBudget = false;
+    for (let ln = startLine; ln <= targetEnd; ln += 1) {
+      const formatted = `${ln}: ${lines[ln - 1]}`;
+      const sepLen = chunks.length > 0 ? 1 : 0;
+      if (chunks.length > 0 && usedChars + sepLen + formatted.length > maxChars) {
+        truncatedByBudget = true;
+        break;
+      }
+      chunks.push(chunks.length === 0 && formatted.length > maxChars ? formatted.slice(0, maxChars) : formatted);
+      usedChars += sepLen + chunks[chunks.length - 1].length;
+      actualEndLine = ln;
+      if (chunks.length === 1 && formatted.length > maxChars) {
+        truncatedByBudget = true;
+        break;
+      }
+    }
+    return {
+      path,
+      sizeBytes: bytes.byteLength,
+      digest: fileDigest,
+      found: true,
+      symbol: matchedSym?.name ?? query,
+      ...(matchedSym?.kind ? { kind: matchedSym.kind } : {}),
+      line: matchedLine,
+      startLine,
+      endLine: actualEndLine,
+      totalLines,
+      ...(defs.length > 1 ? {
+        otherDefinitions: defs.slice(1, 5).map(({ name, kind, line }) => ({ name, kind, line }))
+      } : {}),
+      symbols: structure.symbols.slice(0, 40).map(({ name, kind, line }) => ({ name, kind, line })),
+      content: chunks.join('\n'),
+      truncated: truncatedByBudget || actualEndLine < totalLines
+    };
+  }
+
   async readMatching(relativePath, findText, maxChars = MAX_READ_CHARS, offsetChars = 0, requireUnique = false) {
     if (typeof findText !== 'string' || findText.length < 1 || findText.length > 512) {
       throw new Error('WORKSPACE_INVALID_FIND_TEXT');
@@ -758,9 +993,198 @@ export class ReadonlyWorkspace {
     return this.#read(relativePath, maxChars, offsetChars, findText, requireUnique, false);
   }
 
-  async readMany({ paths, maxCharsPerFile = 8000 } = {}) {
-    if (!Array.isArray(paths) || paths.length < 1 || paths.length > 10) {
-      throw new Error('WORKSPACE_INVALID_PATH: paths must be a non-empty array of at most 10 file paths');
+  async symbols({ path: relativePath = '', kind = 'all', query = '', maxSymbols = 80 } = {}) {
+    const ALLOWED_SYMBOL_KINDS = new Set(['all', 'function', 'class', 'method', 'interface', 'type', 'enum', 'struct', 'variable']);
+    if (!Number.isInteger(maxSymbols) || maxSymbols < 1 || maxSymbols > 160) {
+      throw new Error('WORKSPACE_INVALID_QUERY');
+    }
+    if (typeof kind !== 'string' || !ALLOWED_SYMBOL_KINDS.has(kind)) {
+      throw new Error('WORKSPACE_INVALID_QUERY');
+    }
+    if (query !== undefined && (typeof query !== 'string' || query.length > 256)) {
+      throw new Error('WORKSPACE_INVALID_QUERY');
+    }
+    const trimmedQuery = String(query ?? '').trim();
+    const lowerQuery = trimmedQuery.toLowerCase();
+    let target;
+    try { target = await this.#resolvePath(relativePath); } catch (error) { logWorkspaceFailure('symbols.resolve', relativePath, this.root, error); throw error; }
+
+    const matchesFilter = (sym) => {
+      if (kind !== 'all' && sym.kind !== kind) return false;
+      if (!lowerQuery) return true;
+      const nameLower = String(sym.name ?? '').toLowerCase();
+      const containerLower = String(sym.container ?? '').toLowerCase();
+      return nameLower.includes(lowerQuery)
+        || (containerLower && `${containerLower}.${nameLower}`.includes(lowerQuery))
+        || containerLower.includes(lowerQuery);
+    };
+
+    const formatSymbol = (sym, filePath) => ({
+      ...(filePath !== undefined ? { path: filePath } : {}),
+      name: sym.name,
+      kind: sym.kind,
+      line: sym.line,
+      ...(sym.endLine ? { endLine: sym.endLine } : {}),
+      ...(sym.signature ? { signature: sym.signature } : {}),
+      ...(sym.exported ? { exported: true } : {}),
+      ...(sym.container ? { container: sym.container } : {})
+    });
+
+    if (target.metadata.isFile()) {
+      const path = target.relativePath;
+      const bytes = await readFile(target.real).catch((error) => { logWorkspaceFailure('symbols.file', relativePath, this.root, error); throw new Error('WORKSPACE_READ_FAILED'); });
+      const content = decodeText(bytes, path || target.real);
+      if (content === undefined) throw new Error(`WORKSPACE_BINARY_FILE:${path}`);
+      const structure = extractCodeStructure(content, path, { maxSymbols: 160, maxImports: 0 });
+      const allMatched = structure.symbols.filter(matchesFilter);
+      const symbols = allMatched.slice(0, maxSymbols).map((sym) => formatSymbol(sym));
+      return {
+        granted: true,
+        mode: 'file',
+        path,
+        language: structure.language,
+        totalLines: structure.totalLines,
+        symbolCount: symbols.length,
+        truncated: allMatched.length > symbols.length,
+        symbols
+      };
+    }
+
+    if (!target.metadata.isDirectory()) {
+      throw new Error(`WORKSPACE_NOT_DIRECTORY:${target.relativePath}`);
+    }
+    if (!trimmedQuery) {
+      throw new Error('WORKSPACE_INVALID_QUERY: query is required when searching symbols across a directory');
+    }
+
+    const MAX_SYMBOL_FILES = 800;
+    const SYMBOL_SOURCE_EXT_RE = /\.(?:[cm]?[jt]sx?|ets|py|pyi|rs|go|java|kt|cs|c|cc|cpp|h|hpp)$/iu;
+    const isTestOrDocPath = (displayPath) => {
+      const parts = String(displayPath).toLowerCase().split('/');
+      return parts.some((part) => GREP_TEST_DIRS.has(part) || GREP_DOC_DIRS.has(part))
+        || /\.(?:test|spec)\.[cm]?[jt]sx?$/iu.test(displayPath);
+    };
+    const matchRank = (sym) => {
+      const name = String(sym.name ?? '');
+      const nameLower = name.toLowerCase();
+      if (name === trimmedQuery) return 0;
+      if (nameLower === lowerQuery) return 1;
+      if (nameLower.startsWith(lowerQuery)) return 2;
+      return 3;
+    };
+
+    const traversalRoot = target.outside ? target.real : target.root;
+    const priorityQueue = [target.real];
+    const normalQueue = [];
+    const lowQueue = [];
+    const nextDir = () => priorityQueue.shift() ?? normalQueue.shift() ?? lowQueue.shift();
+    const collected = [];
+    let filesScanned = 0;
+    let visited = 0;
+    let traversalTruncated = false;
+
+    const scanFileForSymbols = async (realPath, displayPath, sizeBytes) => {
+      if (SENSITIVE_PATH.test(displayPath) || sizeBytes > MAX_GREP_FILE_BYTES) return;
+      const bytes = await withTimeout(readFile(realPath), 'readFile').catch(() => null);
+      if (!bytes || bytes.byteLength > MAX_GREP_FILE_BYTES) return;
+      const text = decodeText(bytes, displayPath);
+      if (text === undefined) return;
+      filesScanned += 1;
+      const structure = extractCodeStructure(text, displayPath, { maxSymbols: 160, maxImports: 0 });
+      const isTestDoc = isTestOrDocPath(displayPath);
+      for (const sym of structure.symbols) {
+        if (!matchesFilter(sym)) continue;
+        collected.push({
+          rank: matchRank(sym),
+          exported: sym.exported === true,
+          isTestDoc,
+          path: displayPath,
+          line: sym.line ?? 0,
+          entry: formatSymbol(sym, displayPath)
+        });
+      }
+    };
+
+    while (!traversalTruncated) {
+      const current = nextDir();
+      if (!current) break;
+      let children;
+      try {
+        children = await withTimeout(readdir(current, { withFileTypes: true }), 'readdir');
+      } catch (error) {
+        if (['ENOENT', 'EBUSY', 'EPERM', 'EACCES'].includes(error?.code)) continue;
+        throw error;
+      }
+      sortGrepChildren(children);
+      for (const child of children) {
+        if (++visited % 16 === 0) await yieldEventLoop();
+        if (visited > MAX_GREP_FILES || filesScanned >= MAX_SYMBOL_FILES) {
+          traversalTruncated = true;
+          break;
+        }
+        if (isIgnoredSnapshotDir(child.name)) continue;
+        if (child.isFile() && /\.pyc$/iu.test(child.name)) continue;
+        const candidate = resolve(current, child.name);
+        const candidateRel = contractPath(relative(traversalRoot, candidate));
+        if (this.#isExcluded(candidate, candidateRel) || SENSITIVE_PATH.test(candidateRel)) continue;
+        const real = child.isSymbolicLink()
+          ? await withTimeout(mappedRealpath(candidate), 'realpath').catch(() => null)
+          : preferMappedPath(candidate);
+        if (!real || !inside(traversalRoot, real)) continue;
+        const relPath = contractPath(relative(traversalRoot, real));
+        if (this.#isExcluded(real, relPath) || SENSITIVE_PATH.test(relPath)) continue;
+        if (child.isDirectory()) {
+          const rank = grepChildRank(child);
+          if (rank === 0) priorityQueue.push(real);
+          else if (rank === 1) normalQueue.push(real);
+          else lowQueue.push(real);
+        } else if (child.isFile()) {
+          if (!SYMBOL_SOURCE_EXT_RE.test(child.name)) continue;
+          const metadata = await withTimeout(stat(real), 'stat').catch(() => null);
+          if (!metadata || !metadata.isFile()) continue;
+          const displayPath = target.outside ? real.split(sep).join('/') : relPath;
+          await scanFileForSymbols(real, displayPath, metadata.size);
+          if (filesScanned >= MAX_SYMBOL_FILES) {
+            traversalTruncated = true;
+            break;
+          }
+        }
+      }
+    }
+
+    collected.sort((a, b) => (
+      a.rank - b.rank
+      || (a.exported === b.exported ? 0 : (a.exported ? -1 : 1))
+      || (a.isTestDoc === b.isTestDoc ? 0 : (a.isTestDoc ? 1 : -1))
+      || a.path.localeCompare(b.path)
+      || a.line - b.line
+    ));
+    const top = collected.slice(0, maxSymbols).map((item) => item.entry);
+    return {
+      granted: true,
+      mode: 'workspace_search',
+      path: target.relativePath,
+      query: trimmedQuery,
+      filesScanned,
+      symbolCount: top.length,
+      truncated: collected.length > maxSymbols || traversalTruncated,
+      symbols: top
+    };
+  }
+
+  async readMany({ paths, items, maxCharsPerFile = 8000, includeLineNumbers = false } = {}) {
+    if (paths !== undefined && !Array.isArray(paths)) {
+      throw new Error('WORKSPACE_INVALID_PATH: paths must be an array of file paths');
+    }
+    if (items !== undefined && !Array.isArray(items)) {
+      throw new Error('WORKSPACE_INVALID_PATH: items must be an array of read request objects');
+    }
+    const entries = [
+      ...(Array.isArray(paths) ? paths.map((rawPath) => ({ path: rawPath })) : []),
+      ...(Array.isArray(items) ? items : [])
+    ];
+    if (entries.length < 1 || entries.length > 10) {
+      throw new Error('WORKSPACE_INVALID_PATH: provide 1 to 10 paths or items');
     }
     if (!Number.isInteger(maxCharsPerFile) || maxCharsPerFile < 200 || maxCharsPerFile > 16384) {
       throw new Error('WORKSPACE_INVALID_READ_LIMIT');
@@ -771,7 +1195,9 @@ export class ReadonlyWorkspace {
     let failedCount = 0;
     let batchTruncated = false;
     const files = [];
-    for (const rawPath of paths) {
+    for (const entry of entries) {
+      const isObj = Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry);
+      const rawPath = isObj ? entry.path : undefined;
       if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.length > 512) {
         failedCount += 1;
         files.push({ path: String(rawPath ?? ''), ok: false, errorCode: 'WORKSPACE_INVALID_PATH' });
@@ -783,12 +1209,58 @@ export class ReadonlyWorkspace {
         files.push({ path: rawPath, ok: false, errorCode: 'WORKSPACE_BATCH_BUDGET_REACHED', truncated: true });
         continue;
       }
-      const perFileLimit = Math.max(1, Math.min(maxCharsPerFile, remainingBudget));
+      const itemMaxChars = isObj && entry.maxChars !== undefined ? entry.maxChars : maxCharsPerFile;
+      if (!Number.isInteger(itemMaxChars) || itemMaxChars < 200 || itemMaxChars > 16384) {
+        failedCount += 1;
+        files.push({ path: rawPath, ok: false, errorCode: 'WORKSPACE_INVALID_READ_LIMIT' });
+        continue;
+      }
+      const startLine = isObj ? entry.startLine : undefined;
+      const endLine = isObj ? entry.endLine : undefined;
+      const wantsLines = startLine !== undefined || endLine !== undefined || includeLineNumbers === true;
+      const perFileLimit = Math.max(1, Math.min(itemMaxChars, remainingBudget));
       try {
+        if (wantsLines) {
+          const result = await this.readLines(rawPath, startLine ?? 1, endLine, perFileLimit);
+          const content = String(result.content ?? '');
+          remainingBudget = Math.max(0, remainingBudget - content.length);
+          if (result.truncated) batchTruncated = true;
+          succeededCount += 1;
+          files.push({
+            path: result.path,
+            ok: true,
+            sizeBytes: result.sizeBytes,
+            digest: result.digest,
+            startLine: result.startLine,
+            endLine: result.endLine,
+            totalLines: result.totalLines,
+            content,
+            truncated: result.truncated === true
+          });
+          continue;
+        }
         const result = await this.readForInspection(rawPath, perFileLimit, 0);
         const content = String(result.content ?? '');
         remainingBudget = Math.max(0, remainingBudget - content.length);
         if (result.truncated) batchTruncated = true;
+        let totalLines;
+        let remainingSymbols;
+        if (result.truncated && /\.(?:[cm]?[jt]sx?|ets|py|rs|go|java|kt|cs|c|cc|cpp|h|hpp|md)$/iu.test(result.path)) {
+          try {
+            const full = await this.readForInspection(rawPath, MAX_FILE_BYTES, 0);
+            const fullText = String(full.content ?? '');
+            const structure = extractCodeStructure(fullText, result.path, { maxSymbols: 120, maxImports: 0 });
+            totalLines = structure.totalLines;
+            const includedLines = content.split(/\r?\n/u).length;
+            const remaining = structure.symbols
+              .filter((sym) => sym.line > includedLines)
+              .slice(0, 25)
+              .map(({ name, kind, line }) => ({ name, kind, line }));
+            if (remaining.length > 0) remainingSymbols = remaining;
+          } catch {
+            // Optional outline enrichment must never fail read_many.
+          }
+        }
         succeededCount += 1;
         files.push({
           path: result.path,
@@ -796,7 +1268,9 @@ export class ReadonlyWorkspace {
           sizeBytes: result.sizeBytes,
           digest: result.digest,
           content,
-          truncated: result.truncated === true
+          truncated: result.truncated === true,
+          ...(totalLines !== undefined ? { totalLines } : {}),
+          ...(remainingSymbols ? { remainingSymbols } : {})
         });
       } catch (error) {
         failedCount += 1;
@@ -886,8 +1360,29 @@ export class ReadonlyWorkspace {
     };
   }
 
-  async grep({ query, path = '', isRegex = false, caseSensitive = false, glob = '', maxMatches = 50, contextLines = 0 } = {}) {
-    if (typeof query !== 'string' || query.length < 1 || query.length > 512) {
+  async grep({ query, queries, path = '', isRegex = false, caseSensitive = false, glob = '', maxMatches = 50, contextLines = 0 } = {}) {
+    const hasQueriesArray = queries !== undefined;
+    if (hasQueriesArray) {
+      if (!Array.isArray(queries) || queries.length < 1 || queries.length > MAX_GREP_QUERIES) {
+        throw new Error('WORKSPACE_INVALID_QUERY');
+      }
+      for (const item of queries) {
+        if (typeof item !== 'string' || !item.trim() || item.length > MAX_GREP_QUERY_TERM_CHARS) {
+          throw new Error('WORKSPACE_INVALID_QUERY');
+        }
+      }
+    }
+    if (query !== undefined && (typeof query !== 'string' || (!hasQueriesArray && query.length < 1) || query.length > 512)) {
+      throw new Error('WORKSPACE_INVALID_QUERY');
+    }
+    const rawQueryList = [];
+    if (typeof query === 'string' && query.length > 0) rawQueryList.push(query);
+    if (hasQueriesArray) {
+      for (const item of queries) {
+        if (!rawQueryList.includes(item)) rawQueryList.push(item);
+      }
+    }
+    if (rawQueryList.length === 0) {
       throw new Error('WORKSPACE_INVALID_QUERY');
     }
     if (!Number.isInteger(maxMatches) || maxMatches < 1 || maxMatches > 100) {
@@ -896,14 +1391,18 @@ export class ReadonlyWorkspace {
     if (!Number.isInteger(contextLines) || contextLines < 0 || contextLines > MAX_GREP_CONTEXT_LINES) {
       throw new Error('WORKSPACE_INVALID_QUERY');
     }
-    let regex;
-    if (isRegex) {
-      try {
-        regex = new RegExp(query, caseSensitive ? 'u' : 'iu');
-      } catch {
-        throw new Error('WORKSPACE_INVALID_REGEX');
+    const usingMultiQueries = hasQueriesArray || rawQueryList.length > 1;
+    const matchers = rawQueryList.map((raw) => {
+      if (isRegex) {
+        try {
+          return { raw, regex: new RegExp(raw, caseSensitive ? 'u' : 'iu') };
+        } catch {
+          throw new Error('WORKSPACE_INVALID_REGEX');
+        }
       }
-    }
+      return { raw, needle: caseSensitive ? raw : raw.toLowerCase() };
+    });
+    const queryCounts = Object.fromEntries(rawQueryList.map((term) => [term, 0]));
     const globMatcher = compileGlobMatcher(glob);
     const target = await this.#resolvePath(path);
     const matches = [];
@@ -917,7 +1416,6 @@ export class ReadonlyWorkspace {
     let filesScanned = 0;
     let truncated = false;
     let outputChars = 0;
-    const needle = caseSensitive ? query : query.toLowerCase();
 
     const searchFile = async (realPath, displayPath, sizeBytes) => {
       if (SENSITIVE_PATH.test(displayPath)) return false;
@@ -941,14 +1439,29 @@ export class ReadonlyWorkspace {
       const lines = text.split(/\r?\n/u);
       for (let idx = 0; idx < lines.length; idx += 1) {
         const line = lines[idx];
-        const hit = regex
-          ? regex.test(line)
-          : (caseSensitive ? line.includes(needle) : line.toLowerCase().includes(needle));
-        if (!hit) continue;
+        const lowerLine = !isRegex && !caseSensitive ? line.toLowerCase() : line;
+        const matchedTerms = [];
+        for (const matcher of matchers) {
+          const hit = matcher.regex
+            ? matcher.regex.test(line)
+            : (caseSensitive ? line.includes(matcher.needle) : lowerLine.includes(matcher.needle));
+          if (hit) {
+            matchedTerms.push(matcher.raw);
+            if (!usingMultiQueries) break;
+          }
+        }
+        if (matchedTerms.length === 0) continue;
+        for (const term of matchedTerms) {
+          queryCounts[term] = (queryCounts[term] ?? 0) + 1;
+        }
         const entry = {
           path: displayPath,
           line: idx + 1,
           text: line.slice(0, 240),
+          ...(usingMultiQueries ? {
+            matchedQuery: matchedTerms[0],
+            ...(matchedTerms.length > 1 ? { matchedQueries: matchedTerms } : {})
+          } : {}),
           ...(contextLines > 0 ? {
             before: lines.slice(Math.max(0, idx - contextLines), idx).map((item) => item.slice(0, 240)),
             after: lines.slice(idx + 1, Math.min(lines.length, idx + 1 + contextLines)).map((item) => item.slice(0, 240))
@@ -974,11 +1487,16 @@ export class ReadonlyWorkspace {
       await searchFile(target.real, displayPath, target.metadata.size);
     } else if (target.metadata.isDirectory()) {
       const traversalRoot = target.outside ? target.real : target.root;
-      const queue = [target.real];
+      const priorityQueue = [target.real];
+      const normalQueue = [];
+      const lowQueue = [];
+      const deferredDocFiles = [];
+      const nextDir = () => priorityQueue.shift() ?? normalQueue.shift() ?? lowQueue.shift();
       let visited = 0;
       let stopped = false;
-      while (queue.length > 0 && !stopped) {
-        const current = queue.shift();
+      while (!stopped) {
+        const current = nextDir();
+        if (!current) break;
         let children;
         try {
           children = await withTimeout(readdir(current, { withFileTypes: true }), 'readdir');
@@ -986,7 +1504,7 @@ export class ReadonlyWorkspace {
           if (['ENOENT', 'EBUSY', 'EPERM', 'EACCES'].includes(error?.code)) continue;
           throw error;
         }
-        sortSnapshotChildren(children);
+        sortGrepChildren(children);
         for (const child of children) {
           if (++visited % 16 === 0) await yieldEventLoop();
           if (visited > MAX_GREP_FILES) {
@@ -1006,34 +1524,53 @@ export class ReadonlyWorkspace {
           const relPath = contractPath(relative(traversalRoot, real));
           if (this.#isExcluded(real, relPath) || SENSITIVE_PATH.test(relPath)) continue;
           if (child.isDirectory()) {
-            queue.push(real);
+            const rank = grepChildRank(child);
+            if (rank === 0) priorityQueue.push(real);
+            else if (rank === 1) normalQueue.push(real);
+            else lowQueue.push(real);
           } else if (child.isFile()) {
             const metadata = await withTimeout(stat(real), 'stat').catch(() => null);
             if (!metadata || !metadata.isFile()) continue;
             const displayPath = target.outside ? real.split(sep).join('/') : relPath;
+            if (grepChildRank(child) >= 5) {
+              if (deferredDocFiles.length < MAX_GREP_FILES) {
+                deferredDocFiles.push({ real, displayPath, sizeBytes: metadata.size });
+              }
+              continue;
+            }
             stopped = await searchFile(real, displayPath, metadata.size);
             if (stopped) break;
           }
         }
       }
+      if (!stopped) {
+        for (const docFile of deferredDocFiles) {
+          stopped = await searchFile(docFile.real, docFile.displayPath, docFile.sizeBytes);
+          if (stopped) break;
+        }
+      }
     }
 
     const totalSkipped = skippedCounts.tooLarge + skippedCounts.binaryOrControl;
+    const regexHint = matches.length === 0 && !isRegex
+      && rawQueryList.some((term) => REGEX_METACHAR_HINT_RE.test(term))
+      ? 'No literal matches found, and query contains regex metacharacters while isRegex defaulted to false. Retry with isRegex: true, or pass multiple literal terms via queries: [...].'
+      : undefined;
+    const skippedHint = totalSkipped > 0 && filesScanned === 0
+      ? 'Target file(s) were skipped by workspace.grep (too large or containing binary/control bytes). Use workspace.read with offsetChars/startLine or a bounded read-only script instead of retrying workspace.grep on the same path.'
+      : undefined;
+    const hint = skippedHint ?? regexHint;
     return {
       granted: true,
       path: target.relativePath,
-      query,
+      query: rawQueryList[0],
+      ...(usingMultiQueries ? { queries: rawQueryList, queryCounts } : {}),
       matchCount: matches.length,
       filesScanned,
       truncated,
       matches,
-      ...(totalSkipped > 0 ? {
-        skippedCounts,
-        skippedFiles,
-        ...(filesScanned === 0
-          ? { hint: 'Target file(s) were skipped by workspace.grep (too large or containing binary/control bytes). Use workspace.read with offsetChars/startLine or a bounded read-only script instead of retrying workspace.grep on the same path.' }
-          : {})
-      } : {})
+      ...(totalSkipped > 0 ? { skippedCounts, skippedFiles } : {}),
+      ...(hint ? { hint } : {})
     };
   }
 
@@ -1341,6 +1878,123 @@ export class ReadonlyWorkspace {
     };
   }
 
+  async gitDiff({ path: relativePath = '', ref = '', staged = false, statOnly = false, contextLines = 3, maxChars = 24000 } = {}) {
+    if (!Number.isInteger(contextLines) || contextLines < 0 || contextLines > MAX_GIT_DIFF_CONTEXT_LINES) {
+      throw new Error('WORKSPACE_INVALID_QUERY');
+    }
+    if (!Number.isInteger(maxChars) || maxChars < 200 || maxChars > MAX_GIT_DIFF_CHARS) {
+      throw new Error('WORKSPACE_INVALID_READ_LIMIT');
+    }
+    if (typeof staged !== 'boolean' || typeof statOnly !== 'boolean') {
+      throw new Error('WORKSPACE_INVALID_QUERY');
+    }
+    const cleanRef = typeof ref === 'string' ? ref.trim() : '';
+    if (ref !== undefined && ref !== null && typeof ref !== 'string') {
+      throw new Error('WORKSPACE_INVALID_GIT_REF');
+    }
+    if (cleanRef && (cleanRef.startsWith('-') || !GIT_REF_RE.test(cleanRef))) {
+      throw new Error('WORKSPACE_INVALID_GIT_REF');
+    }
+    const rootTarget = await this.#resolvePath('', { directory: true });
+    const root = rootTarget.root;
+    let filterPath = '';
+    if (typeof relativePath === 'string' && relativePath.trim()) {
+      const target = await this.#resolvePath(relativePath.trim());
+      if (target.outside) throw new Error('WORKSPACE_OUTSIDE_ROOT');
+      filterPath = target.relativePath;
+    }
+
+    const insideCheck = await runReadOnlyGit(root, ['rev-parse', '--is-inside-work-tree']);
+    if (insideCheck.exitCode !== 0 || insideCheck.stdout.trim() !== 'true') {
+      throw new Error('WORKSPACE_NOT_GIT_REPO');
+    }
+
+    const isSafeRepoPath = (relPath) => {
+      const cleaned = String(relPath ?? '').replace(/^"(.*)"$/u, '$1').replaceAll('\\', '/').trim();
+      if (!cleaned) return false;
+      if (SENSITIVE_PATH.test(cleaned)) return false;
+      const candidate = resolve(root, cleaned);
+      if (!inside(root, candidate)) return false;
+      if (this.#isExcluded(candidate, cleaned)) return false;
+      return true;
+    };
+
+    const isSingleCommitRef = Boolean(cleanRef) && !cleanRef.includes('..');
+    let useShowFallback = false;
+    const baseNameStatusArgs = cleanRef
+      ? (isSingleCommitRef ? ['diff', '--name-status', `${cleanRef}~1..${cleanRef}`] : ['diff', '--name-status', cleanRef])
+      : ['diff', '--name-status', ...(staged ? ['--cached'] : [])];
+    if (filterPath) baseNameStatusArgs.push('--', filterPath);
+
+    let nameStatusRes = await runReadOnlyGit(root, baseNameStatusArgs);
+    if (nameStatusRes.exitCode !== 0 && isSingleCommitRef) {
+      useShowFallback = true;
+      const showStatusArgs = ['show', '--name-status', '--format=', cleanRef, ...(filterPath ? ['--', filterPath] : [])];
+      nameStatusRes = await runReadOnlyGit(root, showStatusArgs);
+    }
+    if (nameStatusRes.exitCode !== 0 && !nameStatusRes.truncated) {
+      throw new Error('WORKSPACE_GIT_FAILED');
+    }
+
+    const safeFiles = [];
+    const safePaths = [];
+    let omittedPathsCount = 0;
+    for (const rawLine of nameStatusRes.stdout.replace(/\r\n/gu, '\n').split('\n')) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const parts = line.split('\t');
+      if (parts.length < 2) continue;
+      const status = parts[0].trim();
+      const targetRel = parts[parts.length - 1].trim();
+      if (!isSafeRepoPath(targetRel)) {
+        omittedPathsCount += 1;
+        continue;
+      }
+      safeFiles.push({ status, path: targetRel });
+      safePaths.push(targetRel);
+    }
+
+    let diffText = '';
+    let truncated = Boolean(nameStatusRes.truncated);
+    if (safePaths.length > 0 && !statOnly) {
+      const scopedPaths = safePaths.slice(0, MAX_GIT_DIFF_PATCH_PATHS);
+      const diffArgs = useShowFallback
+        ? ['show', '--no-color', '--no-ext-diff', `--unified=${contextLines}`, '--format=', cleanRef, '--', ...scopedPaths]
+        : [
+            'diff',
+            '--no-color',
+            '--no-ext-diff',
+            `-U${contextLines}`,
+            ...(cleanRef
+              ? [isSingleCommitRef ? `${cleanRef}~1..${cleanRef}` : cleanRef]
+              : (staged ? ['--cached'] : [])),
+            '--',
+            ...scopedPaths
+          ];
+      const diffRes = await runReadOnlyGit(root, diffArgs);
+      if (diffRes.exitCode !== 0 && !diffRes.truncated) {
+        throw new Error('WORKSPACE_GIT_FAILED');
+      }
+      const rawDiff = diffRes.stdout.replace(/\r\n/gu, '\n');
+      if (rawDiff.length > maxChars || diffRes.truncated || safePaths.length > scopedPaths.length) {
+        truncated = true;
+      }
+      diffText = rawDiff.length > maxChars ? rawDiff.slice(0, maxChars) : rawDiff;
+    }
+
+    return {
+      granted: true,
+      path: filterPath,
+      ...(cleanRef ? { ref: cleanRef } : {}),
+      staged: Boolean(staged),
+      changedFileCount: safeFiles.length,
+      ...(omittedPathsCount > 0 ? { omittedPathsCount } : {}),
+      files: safeFiles.slice(0, MAX_GIT_DIFF_FILES),
+      diff: diffText,
+      truncated
+    };
+  }
+
   async repoOverview({ path: relativePath = '', maxDepth = 2, lineCountPaths = [] } = {}) {
     if (!Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > 4) {
       throw new Error('WORKSPACE_INVALID_OVERVIEW_DEPTH');
@@ -1645,16 +2299,20 @@ export class ReadonlyWorkspace {
     const start = match === undefined ? offsetChars : match < 0 ? content.length : match;
     const locatorMiss = findText !== undefined && requireUnique && (match < 0 || matchCount !== undefined);
     const locatorErrorCode = match < 0 ? 'EXCERPT_NOT_FOUND' : matchCount !== undefined ? 'EXCERPT_AMBIGUOUS' : undefined;
+    const contentSlice = content.slice(start, start + maxChars);
+    const focusStartLine = match === undefined || match < 0 || locatorMiss ? undefined : 1 + countLinesBefore(content, start);
+    const focusEndLine = focusStartLine === undefined ? undefined : (contentSlice.length === 0 ? focusStartLine : focusStartLine + countNewlinesInSlice(contentSlice));
     return {
       path,
       sizeBytes,
       digest: fileDigest,
       ...(pptx ? { format: 'PPTX', pptx } : {}),
-      content: content.slice(start, start + maxChars),
+      content: contentSlice,
       truncated: start + maxChars < content.length,
       ...(match === undefined ? {} : {
         found: match >= 0 && !locatorMiss,
         offsetChars: start,
+        ...(focusStartLine !== undefined ? { startLine: focusStartLine, endLine: focusEndLine } : {}),
         ...(locatorErrorCode ? {
           errorCode: locatorErrorCode,
           nextAction: 'RETRY_WITH_UNIQUE_LOCATOR_OR_LIST',
@@ -1673,7 +2331,16 @@ export class ReadonlyWorkspace {
                   Math.min(content.length, offsetChars + findText.length + MATCH_PREVIEW_CHARS)
                 ).slice(0, MATCH_PREVIEW_CHARS)
               };
-            })
+            }),
+            ...(() => {
+              const defs = findSymbolDefinitions(
+                extractCodeStructure(content, path, { maxSymbols: 120, maxImports: 0 }),
+                findText.trim()
+              );
+              return defs.length > 0
+                ? { symbolDefinitions: defs.slice(0, 5).map(({ name, kind, line, signature }) => ({ name, kind, line, signature })) }
+                : {};
+            })()
           } : {})
         } : {})
       })

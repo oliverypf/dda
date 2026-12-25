@@ -441,33 +441,55 @@ async function testExecution() {
   await page.evaluate(() => window.__executionTest.emit('approval.resolved', { requestId: 'approval-blind-write', state: 'DECLINED' }));
   results.push({ name: 'file approval without a review target or diff cannot be approved and only shows one generic reason' });
 
+  await page.locator('textarea[name="prompt"]').focus();
+  await page.evaluate(() => window.__executionTest.emit('approval.requested', {
+    requestId: 'approval-outside-task', capability: 'shell.execute', risk: 'HIGH', reviewKind: 'REVIEW',
+    canAllowForTask: true, command: 'echo', requestDigest: 'sha256:outside-task',
+    commandPreview: JSON.stringify({ command: 'echo', args: ['hello'], cwd: '.' }, null, 2),
+    reasonCodes: ['COMMAND_OUTSIDE_SESSION_LEASE']
+  }));
+  const outsideCard = page.locator('[data-live-region="approvals"] article[data-approval-id="approval-outside-task"]');
+  await outsideCard.waitFor();
+  assert.equal(await page.locator('dialog.approval-confirmation[open]').count(), 0, 'outside-lease command must not pop a blocking modal dialog');
+  assert.equal(await page.evaluate(() => document.activeElement?.matches('textarea[name="prompt"]')), true, 'approval arrival must not steal composer focus');
+  await outsideCard.locator('[data-allow-for-task="true"]').click();
+  await page.waitForFunction(() => window.__executionTest.calls.some(call =>
+    call.command === 'resolve_runtime_approval' && call.args.requestId === 'approval-outside-task'
+    && call.args.approved === true && call.args.allowForTask === true));
+  await page.evaluate(() => window.__executionTest.emit('approval.resolved', { requestId: 'approval-outside-task', state: 'APPROVED', taskAllowGranted: true }));
+  await outsideCard.waitFor({ state: 'detached' });
+  results.push({ name: 'ordinary review and outside-lease approvals never steal focus and allow one-click task approval' });
+
   const highRiskCalls = () => page.evaluate(() => window.__executionTest.calls.filter(call => call.command === 'resolve_runtime_approval' && call.args.requestId === 'approval-confirm').length);
   await page.evaluate(() => window.__executionTest.emit('approval.requested', {
-    requestId: 'approval-confirm', capability: 'shell.execute', risk: 'HIGH', command: 'echo', requestDigest: 'sha256:confirm',
+    requestId: 'approval-confirm', capability: 'shell.execute', risk: 'HIGH', reviewKind: 'DANGER', command: 'echo', requestDigest: 'sha256:confirm',
     commandPreview: JSON.stringify({ command: 'echo', args: ['<review>'], cwd: 'desktop' }, null, 2),
     reasonCodes: ['UNKNOWN_POLICY_A', 'UNKNOWN_POLICY_B', 'DANGEROUS_INLINE_INTERPRETER']
   }));
   const confirmCard = page.locator('[data-live-region="approvals"] article[data-approval-id="approval-confirm"]');
   await confirmCard.locator('[data-approved="true"]').click();
-  const confirmation = page.locator('dialog.approval-confirmation');
+  const confirmation = confirmCard.locator('[data-inline-approval-confirm="approval-confirm"]');
   await confirmation.waitFor();
+  assert.equal(await page.locator('dialog.approval-confirmation[open]').count(), 0, 'high-risk confirmation stays inline inside the approval card');
   assert.equal(await highRiskCalls(), 0, 'opening confirmation must not authorize');
   const confirmGeometry = await confirmation.locator('button').evaluateAll(buttons => buttons.map(button => ({ y: button.getBoundingClientRect().y, height: button.getBoundingClientRect().height })));
   assert.ok(confirmGeometry.every(button => Math.abs(button.y - confirmGeometry[0].y) < 1 && Math.abs(button.height - confirmGeometry[0].height) < 1), 'desktop confirmation buttons align and have equal heights');
   assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-confirmation')), 'back');
-  assert.match(await confirmation.locator('pre').innerText(), /<review>/);
-  assert.equal(await confirmation.locator('review').count(), 0, 'command preview is rendered as text');
-  assert.equal(await confirmation.locator('.approval-reasons li').count(), 2);
+  assert.match(await confirmCard.locator('pre.approval-command-line').innerText(), /<review>/);
+  assert.equal(await confirmCard.locator('review').count(), 0, 'command preview is rendered as text');
+  assert.equal(await confirmCard.locator('.approval-reasons li').count(), 2);
   await page.keyboard.press('Enter');
   await confirmation.waitFor({ state: 'detached' });
   assert.equal(await highRiskCalls(), 0, 'repeated Enter returns without approval');
   await confirmCard.locator('[data-approved="true"]').click();
+  await confirmation.waitFor();
   await page.keyboard.press('Escape');
   await confirmation.waitFor({ state: 'detached' });
   assert.equal(await highRiskCalls(), 0);
   await confirmCard.locator('[data-approved="true"]').click();
+  await confirmation.waitFor();
   await page.setViewportSize({ width: 390, height: 844 });
-  assert.equal(await confirmation.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+  assert.equal(await confirmCard.evaluate(el => el.scrollWidth <= el.clientWidth), true);
   const confirmWidths = await confirmation.locator('button').evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().width));
   assert.ok(Math.abs(confirmWidths[1] - confirmWidths[2]) < 1, 'reject and confirm have equal target widths on mobile');
   await page.screenshot({ path: resolve(output, 'high-risk-confirmation-mobile.png') });
@@ -478,15 +500,16 @@ async function testExecution() {
   assert.equal(await highRiskCalls(), 1);
   await page.evaluate(() => window.__executionTest.emit('approval.resolved', { requestId: 'approval-confirm', state: 'APPROVED' }));
   await page.evaluate(() => window.__executionTest.emit('approval.requested', {
-    requestId: 'approval-confirm-expire', capability: 'shell.execute', risk: 'HIGH', requestDigest: 'sha256:expire',
-    commandPreview: JSON.stringify({ command: 'echo', args: ['expires'], cwd: '.' })
+    requestId: 'approval-confirm-expire', capability: 'shell.execute', risk: 'HIGH', reviewKind: 'DANGER', requestDigest: 'sha256:expire',
+    commandPreview: JSON.stringify({ command: 'echo', args: ['expires'], cwd: '.' }),
+    reasonCodes: ['DANGEROUS_INLINE_INTERPRETER']
   }));
   await page.locator('[data-live-region="approvals"] [data-approval-id="approval-confirm-expire"] [data-approved="true"]').click();
-  await confirmation.waitFor();
+  await page.locator('[data-inline-approval-confirm="approval-confirm-expire"]').waitFor();
   await page.evaluate(() => window.__executionTest.emit('approval.expired', { requestId: 'approval-confirm-expire' }));
-  await confirmation.waitFor({ state: 'detached' });
+  await page.locator('[data-inline-approval-confirm="approval-confirm-expire"]').waitFor({ state: 'detached' });
   assert.equal(await page.evaluate(() => window.__executionTest.calls.filter(call => call.command === 'resolve_runtime_approval' && call.args.requestId === 'approval-confirm-expire').length), 0);
-  results.push({ name: 'high-risk confirmation defaults to return; Enter and Escape cannot accidentally approve; explicit approval dispatches once; expiration dismisses stale confirmation' });
+  results.push({ name: 'high-risk inline confirmation defaults to return; Enter and Escape cannot accidentally approve; explicit approval dispatches once; expiration dismisses stale confirmation' });
 
   const openPastApprovals = async () => {
     if (!(await page.locator('.app-shell').getAttribute('class')).includes('context-open')) {

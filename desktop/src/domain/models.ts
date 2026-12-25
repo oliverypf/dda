@@ -407,6 +407,8 @@ export interface ApprovalReadModel {
   commandPreviewTruncated?: boolean;
   canAlwaysAllow?: boolean;
   alwaysAllowSaved?: boolean;
+  canAllowForTask?: boolean;
+  taskAllowGranted?: boolean;
   reviewKind?: 'DANGER' | 'REVIEW' | 'UNKNOWN';
   filePreview?: string;
   filePreviewKind?: 'DIFF' | 'CONTENT';
@@ -1293,17 +1295,91 @@ export type TaskDiagnosticRsiDimension =
   | 'MEMORY_SKILL'
   | 'OFFLOOP_CANDIDATE';
 
+export interface TaskDiagnosticRsiSkillCoverage {
+  id: string;
+  name: string;
+  enabled: boolean;
+  source?: string;
+}
+
+export interface TaskDiagnosticRsiLandingDraft {
+  evolutionTaskPrompt?: string;
+  skillDraft?: {
+    skillId: string;
+    name: string;
+    description: string;
+    matches: string[];
+    roles: string[];
+    instructions: string;
+    enabled?: boolean;
+  };
+  memoryProposal?: {
+    statement: string;
+    scope?: string;
+    confidence?: number;
+    sensitivity?: string;
+  };
+  offloopCandidate?: {
+    kind: string;
+    slug: string;
+    signatureKey?: string;
+    summary: string;
+    verificationProbe?: string;
+  };
+}
+
 export interface TaskDiagnosticRsiSuggestion {
   id: string;
+  signatureKey?: string;
   dimension: TaskDiagnosticRsiDimension;
   dimensionLabel: string;
   priority: 'HIGH' | 'MEDIUM' | 'LOW';
+  evidenceCount?: number;
+  confidence?: 'HIGH' | 'MEDIUM' | 'LOW';
   title: string;
   suggestion: string;
   shortNote?: string;
   targetSurface?: string;
   verificationProbe?: string;
   sourceSignalCode?: string;
+  alreadyCoveredBySkill?: TaskDiagnosticRsiSkillCoverage;
+  landingDraft?: TaskDiagnosticRsiLandingDraft;
+}
+
+export interface TaskDiagnosticRsiCohortItem extends TaskDiagnosticRsiSuggestion {
+  affectedThreadCount: number;
+  totalEvidenceCount: number;
+  impactScore: number;
+  sampleThreads?: Array<{ threadId: string; title: string }>;
+}
+
+export interface TaskDiagnosticRsiSummaryResponse {
+  ok: boolean;
+  schemaVersion?: string;
+  scannedAtMs?: number;
+  workspaceLabel?: string;
+  scannedThreadCount: number;
+  analyzedThreadCount: number;
+  errorThreadCount: number;
+  selfHealedThreadCount?: number;
+  highTurnThreadCount: number;
+  totalHardFailures: number;
+  topErrorCodes: Array<{
+    code: string;
+    threadCount: number;
+    occurrenceCount: number;
+    sampleThreads?: Array<{ threadId: string; title: string }>;
+  }>;
+  topFailureTools?: Array<{
+    tool: string;
+    threadCount: number;
+    failureCount: number;
+    topErrorCode?: string;
+  }>;
+  rsiBacklog: TaskDiagnosticRsiCohortItem[];
+  topRsiShortNote?: string;
+  redactionApplied?: boolean;
+  summaryMarkdown?: string;
 }
 
 export interface TaskDiagnosticPreview {

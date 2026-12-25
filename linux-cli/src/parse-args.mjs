@@ -18,7 +18,7 @@ const VALUE_FLAGS = new Set([
   '--interval-minutes', '--run-at', '--timezone', '--thread-mode', '--catch-up-policy',
   '--schedules-path', '--interval-ms'
 ]);
-const BOOLEAN_FLAGS = new Set(['--help', '--version', '--quiet', '--verbose', '--resume', '--force-resume', '--strict-recovery', '--apply', '--verification-only', '--overwrite', '--disabled', '--clear-secret', '--strict-lease-commands', '--unbound-project']);
+const BOOLEAN_FLAGS = new Set(['--help', '--version', '--quiet', '--verbose', '--resume', '--force-resume', '--strict-recovery', '--apply', '--verification-only', '--overwrite', '--disabled', '--clear-secret', '--strict-lease-commands', '--unbound-project', '--full', '--rsi-summary', '--list-errors']);
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const camel = (flag) => flag.slice(2).replace(/-([a-z])/gu, (_, letter) => letter.toUpperCase());

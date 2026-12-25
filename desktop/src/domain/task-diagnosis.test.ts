@@ -2,9 +2,15 @@ import { describe, expect, it } from 'vitest';
 import type { TaskDiagnosticPreview, ThreadDiagnosticErrorSummary, ThreadReadModel } from './models';
 import {
   buildDiagnosisFixTaskPrompt,
+  buildDiagnosisRsiTaskPrompt,
+  buildRsiMemoryProposalFromReport,
+  buildRsiMemoryProposalFromSuggestion,
+  buildRsiSkillDraftFromReport,
+  buildRsiSkillDraftFromSuggestion,
   buildTaskDiagnosisDisplayPrompt,
   buildTaskDiagnosisPrompt,
   extractDiagnosisReportShortcuts,
+  formatRsiOffloopCandidateCard,
   diagnosisThreadErrorBadge,
   diagnosisThreadStateBadge,
   filterDiagnosableThreads,
@@ -309,6 +315,7 @@ describe('task-diagnosis domain helpers', () => {
     ].join('\n'));
     expect(shortcuts).toEqual({
       isDiagnosisReport: true,
+      hasActionableRsi: true,
       shortRootCause: '联网读取超时，属外部网络环境问题',
       shortRsi: '补齐web.fetch结构化错误码与同URL熔断回归单测'
     });
@@ -332,6 +339,7 @@ describe('task-diagnosis domain helpers', () => {
     expect(fixableShortcuts).toEqual({
       isDiagnosisReport: true,
       isCodeFixable: true,
+      hasActionableRsi: true,
       shortRootCause: 'web.fetch 12s 超时，多站超时已降级检索完成',
       shortRsi: '联网护栏优化连接/读取超时阈值并补单测',
       targetFiles: ['runtime/src/web-lookup.mjs', 'runtime/src/controlled-tools.mjs']
@@ -596,5 +604,65 @@ describe('task-diagnosis domain helpers', () => {
       ]
     });
     expect(selfHealedPreviewSummary.headline).toBe('检测到 2 次外部联网拦截/失败（任务已自愈完成）');
+  });
+
+  it('builds actionable RSI evolution tasks, disabled skill drafts, workspace memory proposals, and offloop cards', () => {
+    const actionableReport = [
+      '# DDA 任务问题根因定位报告（已脱敏）',
+      '## 3. 根因定位结论',
+      '- **问题性质**：不可代码修复（外部 429 限流）',
+      '## 6. RSI 改进建议（递归自我改进 / 防复发演进）',
+      '- **[HIGH][Harness 护栏/容错] 强化限流冷却退避**：跨会话共享冷却',
+      '## 最终结论（手打速记版）',
+      '- **问题性质**：不可代码修复（外部 429 限流）',
+      '- **手打定位结论**：无需改代码：上游 HTTP 429 限流',
+      '- **手打 RSI 改进**：传输容错：强化 429 退避冷却并补模拟断流单测。'
+    ].join('\n');
+    const shortcuts = extractDiagnosisReportShortcuts(actionableReport);
+    expect(shortcuts.hasActionableRsi).toBe(true);
+    expect(shortcuts.rsiSectionExcerpt).toContain('强化限流冷却退避');
+
+    const noRsiReport = [
+      '# DDA 任务问题根因定位报告（已脱敏）',
+      '## 最终结论（手打速记版）',
+      '- **手打 RSI 改进**：无需 RSI 改造：未见系统性缺陷。'
+    ].join('\n');
+    expect(extractDiagnosisReportShortcuts(noRsiReport).hasActionableRsi).toBeUndefined();
+
+    const reportTaskPrompt = buildDiagnosisRsiTaskPrompt(actionableReport);
+    expect(reportTaskPrompt).toContain('RSI 演进目标：传输容错');
+
+    const reportSkill = buildRsiSkillDraftFromReport(actionableReport);
+    expect(reportSkill.enabled).toBe(false);
+    expect(reportSkill.skillId).toMatch(/^[a-z0-9][a-z0-9_-]{1,63}$/u);
+    expect(reportSkill.roles).toEqual(['planner', 'executor', 'critic']);
+
+    const reportMemory = buildRsiMemoryProposalFromReport(actionableReport);
+    expect(reportMemory.scope).toBe('workspace');
+    expect(reportMemory.statement).toContain('强化 429 退避冷却');
+
+    const suggestion = {
+      id: 'rsi-patch-context-grounding',
+      signatureKey: 'patch:context-grounding',
+      dimension: 'HARNESS_GUARD' as const,
+      dimensionLabel: 'Harness 护栏/容错',
+      priority: 'HIGH' as const,
+      title: '补丁失配行号引导',
+      suggestion: '返回 nearestMatches 并在重试前分段读取。',
+      targetSurface: 'runtime/src/text-patch.mjs',
+      verificationProbe: '构造行偏移失配单测。'
+    };
+    const skillDraft = buildRsiSkillDraftFromSuggestion(suggestion, { affectedThreadCount: 3 });
+    expect(skillDraft.enabled).toBe(false);
+    expect(skillDraft.skillId).toBe('rsi-patch-context-grounding');
+    expect(skillDraft.instructions).toContain('跨 3 个任务复发');
+
+    const memProposal = buildRsiMemoryProposalFromSuggestion(suggestion);
+    expect(memProposal.scope).toBe('workspace');
+    expect(memProposal.sensitivity).toBe('INTERNAL');
+
+    const offloopCard = formatRsiOffloopCandidateCard(suggestion, { affectedThreadCount: 3, impactScore: 41 });
+    expect(offloopCard).toContain('REVIEW_REQUIRED_NOT_AUTO_APPLIED');
+    expect(offloopCard).toContain('patch:context-grounding');
   });
 });

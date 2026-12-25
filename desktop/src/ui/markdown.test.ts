@@ -158,4 +158,88 @@ describe('renderMarkdown', () => {
     const second = renderMarkdown('Cached **reply** text');
     expect(second).toBe(first);
   });
+
+  it('renders fenced mermaid diagrams inline offline with toggle and intact copy-code-block', () => {
+    const md = [
+      '```mermaid',
+      'flowchart LR',
+      '  subgraph A[接入域]',
+      '    gw{{安全网关}}',
+      '  end',
+      '  subgraph B[执行域]',
+      '    eng[执行引擎] --> db[(审计库)]',
+      '  end',
+      '  gw -->|鉴权| eng',
+      '```'
+    ].join('\n');
+    const html = renderMarkdown(md);
+    const root = document.createElement('div');
+    root.innerHTML = html;
+
+    const block = root.querySelector('.markdown-code-block.markdown-diagram-block');
+    expect(block).not.toBeNull();
+    expect(block?.getAttribute('data-language')).toBe('mermaid');
+    expect(block?.querySelector('.markdown-code-lang')?.textContent).toBe('Mermaid');
+    expect(block?.querySelector('.markdown-diagram-stage svg.inline-diagram-svg')).not.toBeNull();
+    expect(block?.querySelector('.markdown-diagram-stage svg')?.textContent).toContain('安全网关');
+    expect(block?.querySelector('.markdown-diagram-stage svg')?.textContent).toContain('审计库');
+
+    const toggle = block?.querySelector<HTMLButtonElement>('[data-action="toggle-diagram-view"]');
+    expect(toggle?.textContent).toBe('源码');
+    const copyBtn = block?.querySelector<HTMLButtonElement>('[data-action="copy-code-block"]');
+    expect(copyBtn).not.toBeNull();
+    const pre = block?.querySelector('pre');
+    expect(pre?.hidden).toBe(true);
+    expect(pre?.querySelector('code')?.textContent).toContain('flowchart LR');
+  });
+
+  it('renders fenced sequenceDiagram mermaid with phase bands and rejects unsafe inline svg', () => {
+    const md = [
+      '```mermaid',
+      'sequenceDiagram',
+      '  participant C as 客户端',
+      '  participant G as 网关',
+      '  loop 鉴权阶段',
+      '    C->>G: 发起请求',
+      '    G-->>C: 返回令牌',
+      '  end',
+      '```',
+      '',
+      '```svg',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><rect width="120" height="40" fill="#fff"/><text x="10" y="25">Safe</text></svg>',
+      '```',
+      '',
+      '```svg',
+      '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(1)</script><rect width="10" height="10"/></svg>',
+      '```',
+      '',
+      '```svg',
+      '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div xmlns="http://www.w3.org/1999/xhtml">hi</div></foreignObject></svg>',
+      '```',
+      '',
+      '```svg',
+      '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.example/a.png"/></svg>',
+      '```',
+      '',
+      '<div>raw html stays text</div>'
+    ].join('\n');
+    const html = renderMarkdown(md);
+    const root = document.createElement('div');
+    root.innerHTML = html;
+
+    const diagramBlocks = [...root.querySelectorAll('.markdown-diagram-block')];
+    expect(diagramBlocks).toHaveLength(2);
+    expect(diagramBlocks[0]?.querySelector('svg')?.textContent).toContain('鉴权阶段');
+    expect(diagramBlocks[1]?.querySelector('svg')?.textContent).toContain('Safe');
+
+    // All three unsafe SVG fences must stay in plain code view, never promoted to .markdown-diagram-stage
+    const svgBlocks = [...root.querySelectorAll('.markdown-code-block[data-language="svg"]')];
+    expect(svgBlocks).toHaveLength(4);
+    expect(svgBlocks.filter((b) => b.classList.contains('markdown-diagram-block'))).toHaveLength(1);
+    expect(root.querySelector('script')).toBeNull();
+    expect(root.querySelector('foreignObject')).toBeNull();
+    expect(root.querySelector('image')).toBeNull();
+    // Unfenced raw HTML stays escaped text
+    expect(root.textContent).toContain('<div>raw html stays text</div>');
+  });
 });

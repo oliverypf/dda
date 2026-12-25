@@ -105,6 +105,7 @@ class HttpRequest extends EventEmitter {
 }
 
 const assets = new Map();
+const publishedNotifications = [];
 const asset = {
   Tag: { ALIAS: 'alias', SECRET: 'secret', RETURN_TYPE: 'returnType', ACCESSIBILITY: 'accessibility',
     CONFLICT_RESOLUTION: 'conflictResolution' },
@@ -127,7 +128,7 @@ const kits = {
       })
     }
   },
-  '@kit.NetworkKit': { http: { RequestMethod: { GET: 'GET', POST: 'POST' }, createHttp: () => new HttpRequest() } },
+  '@kit.NetworkKit': { http: { RequestMethod: { GET: 'GET', POST: 'POST', PUT: 'PUT', PATCH: 'PATCH', DELETE: 'DELETE' }, createHttp: () => new HttpRequest() } },
   '@kit.CoreFileKit': { fileIo },
   '@kit.ArkTS': {
     url: { URL: { parseURL: input => new URL(input) } },
@@ -163,12 +164,27 @@ const kits = {
     }
   },
   '@kit.AssetStoreKit': { asset },
+  '@kit.NotificationKit': {
+    notificationManager: {
+      SlotType: { SERVICE_INFORMATION: 2, SOCIAL_COMMUNICATION: 1 },
+      ContentType: { NOTIFICATION_CONTENT_BASIC_TEXT: 0 },
+      async isNotificationEnabled() { return true; },
+      async requestEnableNotification() {},
+      async publish(req) { publishedNotifications.push(req); }
+    }
+  },
   '@kit.CryptoArchitectureKit': { cryptoFramework: { createMd(algorithm) {
     const hash = createHash(algorithm);
     return { async update(blob) { hash.update(blob.data); }, async digest() { return { data: hash.digest() }; } };
   } } }
 };
 
+export function __getPublishedNotifications() {
+  return publishedNotifications.slice();
+}
+export function __clearPublishedNotifications() {
+  publishedNotifications.length = 0;
+}
 export function loadArkTS(name) {
   if (name === '@dda/workbench-shared') { return load(sharedPackageEntry); }
   return load(resolve(sourceRoot, name + '.ets'));

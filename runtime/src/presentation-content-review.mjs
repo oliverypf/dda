@@ -19,10 +19,12 @@ export const EVIDENCE_SOURCE_TYPES = Object.freeze([
 
 const HUAWEI_THEME_IDS = new Set(['huawei-exec', 'huawei-cloud', 'huawei-keynote']);
 const IMPLEMENTATION_PLAN_SLIDE_RE = /(?:实施计划|实施路线|落地计划|推进计划|实施排期|落地排期|分阶段实施|项目排期|implementation\s+plan|rollout\s+(?:plan|schedule))/iu;
+const ANNUAL_WORK_PLAN_EXEMPT_RE = /(?:年度(?:技术演进与)?工作(?:规划|计划)|年度总结|年终复盘|明年(?:工作)?(?:规划|计划)|工作排期|annual\s+(?:work\s+)?plan)/iu;
 
 const STRUCTURED_VISUAL_LAYOUTS = new Set([
   'executive-summary',
   'architecture',
+  'topology',
   'flowchart',
   'sequence',
   'diagram',
@@ -35,7 +37,7 @@ const STRUCTURED_VISUAL_LAYOUTS = new Set([
 
 export const STORYLINE_GENERIC_TITLE_RE = /^(?:(?:第[一二三四五六七八九十\d]+[章部分节]\s*[:：\-·]?\s*)?(?:背景(?:介绍|与现状|分析)?|项目背景|现状(?:分析|介绍|概述|盘点)?|总体架构|系统架构|技术架构|架构设计|核心架构|核心功能|功能介绍|核心能力|核心机制|核心特性|实施计划|实施方案|实施路线|落地计划|推进计划|项目计划|风险分析|风险与应对|风险与挑战|挑战与机遇|问题与挑战|痛点分析|需求分析|总结(?:与展望)?|结论与建议|后续计划|下一步计划|参考资料|数据来源|附录|background|overview|architecture|implementation\s+plan|roadmap|risks?(?:\s+and\s+mitigations?)?|summary|conclusion|next\s+steps?))$/iu;
 
-export const STORYLINE_COLLOQUIAL_RE = /(?:怎么防|怎么堵死|怎么验真|怎么管|怎么做|怎么打|怎么查|怎么搞|不让.*干|干掉|搞定|兜不住|拦不住|一锅端|拍脑袋|甩锅|扯皮|画大饼|玩转|吊打|秒杀|真香|踩坑|填坑|抄作业|硬核|给力|拉满|闭眼冲)/u;
+export const STORYLINE_COLLOQUIAL_RE = /(?:怎么防|怎么堵死|怎么验真|怎么管|怎么做|怎么打|怎么查|怎么搞|不让.*干|干掉|搞定|兜不住|拦不住|一锅端|拍脑袋|甩锅|扯皮|画大饼|玩转|吊打|秒杀|真香|踩坑|填坑|抄作业|硬核|给力|拉满|闭眼冲|大白话|黑客(?:具体)?怎么动手|拼坏事|脏记忆|凑合|弄一下)/u;
 
 export const HOLLOW_BUZZWORD_PATTERNS = Object.freeze([
   /全面赋能|深度赋能|数智赋能|科技赋能|持续赋能|全方位赋能/gu,
@@ -150,6 +152,7 @@ export function planPresentationStoryline(rawPlan = {}) {
   const proposalType = PROPOSAL_TYPES.includes(rawType) ? rawType : 'technical';
   const theme = clip(input.theme, 48).toLowerCase();
   const isHuaweiStyle = !theme || HUAWEI_THEME_IDS.has(theme) || /^(?:huawei|华为|鸿蒙)/iu.test(theme);
+  const exemptHuaweiImplPlan = Boolean(input.allowImplementationPlan) || ANNUAL_WORK_PLAN_EXEMPT_RE.test(title);
   const audience = clip(input.audience, 160);
   const decisionAsk = clip(input.decisionAsk, 260);
   const coreTension = clip(input.coreTension, 320);
@@ -394,7 +397,7 @@ export function planPresentationStoryline(rawPlan = {}) {
           s.slide
         );
       }
-      if (isHuaweiStyle && (IMPLEMENTATION_PLAN_SLIDE_RE.test(`${s.kicker} ${s.actionTitle}`) || (theme && HUAWEI_THEME_IDS.has(theme) && s.layout === 'roadmap'))) {
+      if (isHuaweiStyle && !exemptHuaweiImplPlan && (IMPLEMENTATION_PLAN_SLIDE_RE.test(`${s.kicker} ${s.actionTitle}`) || (theme && HUAWEI_THEME_IDS.has(theme) && s.layout === 'roadmap'))) {
         addIssue(
           'advisory',
           'STORYLINE_HUAWEI_NO_IMPLEMENTATION_PLAN',
@@ -512,6 +515,12 @@ const slideContentText = (slide) => [
     ...(l.groups || []).flatMap((g) => [g.title, ...(g.nodes || []).map((n) => `${n.label} ${n.detail || ''}`)]),
     ...(l.nodes || []).map((n) => `${n.label} ${n.detail || ''}`)
   ]),
+  ...(slide.stages || []).flatMap((st) => [
+    st.title,
+    st.subtitle,
+    ...(st.nodes || []).map((n) => `${n.label} ${n.detail || ''} ${(n.bullets || []).join(' ')}`)
+  ]),
+  ...(slide.bottomBar ? [slide.bottomBar.title, slide.bottomBar.detail, ...(slide.bottomBar.nodes || []).map((n) => `${n.label} ${n.detail || ''}`)] : []),
   ...(slide.nodes || []).map((n) => `${n.label} ${n.detail || ''}`),
   ...(slide.messages || []).map((m) => m.label),
   ...(slide.zones || []).flatMap((z) => [
@@ -521,6 +530,7 @@ const slideContentText = (slide) => [
     ...(z.bullets || []),
     ...(z.metrics || []).map((m) => `${m.value}${m.unit || ''} ${m.label}`),
     ...(z.layers || []).map((l) => `${l.title} ${(l.nodes || []).join(' ')}`),
+    ...(z.stages || []).flatMap((st) => [st.title, ...(st.nodes || []).map((n) => `${n.label} ${n.detail || ''} ${(n.bullets || []).join(' ')}`)]),
     ...(z.rows || []).flat().map((cell) => String(cell ?? ''))
   ])
 ].filter(Boolean).join(' ');
@@ -537,7 +547,8 @@ export function buildDeckNarrativeDigest(deck, { layoutAudit, proposalType = '',
   ].filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''));
 
   for (const s of slides) {
-    lines.push(`- P${s.index} [${s.layout}]${s.kicker ? ` (${s.kicker})` : ''}: ${s.title}`);
+    const appTag = s.appendix ? ' [APPENDIX 附录备查]' : '';
+    lines.push(`- P${s.index} [${s.layout}]${appTag}${s.kicker ? ` (${s.kicker})` : ''}: ${s.title}`);
   }
 
   lines.push('', '## Slide-by-Slide Distilled Substance');
@@ -575,6 +586,9 @@ export function buildDeckNarrativeDigest(deck, { layoutAudit, proposalType = '',
     }
     if (Array.isArray(s.layers) && s.layers.length) {
       parts.push(`archLayers=[${s.layers.map((l) => l.title).join(' -> ')}] edges=${(s.edges || []).length}`);
+    }
+    if (Array.isArray(s.stages) && s.stages.length) {
+      parts.push(`topology=[${s.stages.map((st) => st.title).join(' -> ')}] edges=${(s.edges || []).length}${s.bottomBar ? ` +bottom(${s.bottomBar.title})` : ''}`);
     }
     if (Array.isArray(s.steps) && s.steps.length) {
       parts.push(`steps=[${s.steps.map((st) => `${st.title}:${clip(st.detail, 50)}`).join(' -> ')}]`);
@@ -696,7 +710,8 @@ export function computeDeterministicContentDiagnostics(deck, { proposalType = ''
 
   // 5. Huawei-style decks should omit implementation plan / rollout schedule slides
   const isHuaweiTheme = HUAWEI_THEME_IDS.has(String(deck?.themeId ?? '').trim().toLowerCase());
-  if (isHuaweiTheme) {
+  const exemptHuaweiImplPlan = Boolean(deck?.allowImplementationPlan) || ANNUAL_WORK_PLAN_EXEMPT_RE.test(`${deck?.title || ''} ${deck?.subtitle || ''}`);
+  if (isHuaweiTheme && !exemptHuaweiImplPlan) {
     for (const s of bodySlides) {
       if (s.layout === 'roadmap' || IMPLEMENTATION_PLAN_SLIDE_RE.test(`${s.kicker || ''} ${s.title || ''}`)) {
         findings.push({

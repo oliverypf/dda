@@ -3,7 +3,7 @@ import { fileIo as fs, fileShare, fileUri, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { WorkspaceEntry } from '../models/CodexTypes';
-import { cleanupStalePendingFiles, encodeUtf8, publishText, readBoundedFile, writeUtf8 } from './LocalFileIO';
+import { cleanupStalePendingFiles, encodeUtf8, publishBytes, publishText, readBoundedFile, writeUtf8 } from './LocalFileIO';
 import { isUsingPublicDataRoot, resolveDataRoot } from './LocalDataRoot';
 
 const MAX_WALK_DEPTH: number = 16;
@@ -864,6 +864,43 @@ export class LocalWorkspace {
   async exportFile(path: string): Promise<boolean> {
     const content = await this.read(path);
     return this.exportText(path.substring(path.lastIndexOf('/') + 1), content);
+  }
+
+  async readBytes(path: string, maxBytes: number = 65536): Promise<Uint8Array> {
+    const parts = workspaceParts(path);
+    if (!parts.length) { throw new Error('不能读取根目录'); }
+    const target = this.root + '/' + parts.join('/');
+    const stat = await fs.lstat(target);
+    if (!stat.isFile() || stat.isSymbolicLink()) { throw new Error('目标不是普通文件'); }
+    const file = await fs.open(target, fs.OpenMode.READ_ONLY | fs.OpenMode.NOFOLLOW | fs.OpenMode.NONBLOCK);
+    try {
+      const limit = Math.max(1, Math.min(4 * 1024 * 1024, maxBytes));
+      const chunkLen = Math.min(stat.size, limit);
+      const buf = new ArrayBuffer(Math.max(1, chunkLen));
+      if (chunkLen <= 0) { return new Uint8Array(0); }
+      const readLen = await fs.read(file.fd, buf);
+      return new Uint8Array(buf, 0, Math.max(0, readLen));
+    } finally {
+      await fs.close(file);
+    }
+  }
+
+  async writeBinaryFile(path: string, bytes: Uint8Array, replace: boolean = true): Promise<void> {
+    const parts = workspaceParts(path);
+    if (!parts.length) { throw new Error('目标文件路径无效'); }
+    if (bytes.byteLength > 8 * 1024 * 1024) {
+      throw new Error('二进制文件大小超过 8 MiB 上限');
+    }
+    await this.write(async () => {
+      let dir = this.root;
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        dir = dir + '/' + parts[i];
+        await ensureDirectory(dir, true);
+      }
+      const target = dir + '/' + parts[parts.length - 1];
+      await publishBytes(dir, target, bytes, replace);
+      await this.syncWorkspaceDirectory(dir);
+    });
   }
 
   async exportText(name: string, content: string): Promise<boolean> {

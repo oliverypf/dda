@@ -69,6 +69,9 @@ export interface ChatMessage {
   networkTarget?: string;
   webSources?: MessageWebSource[];
   modelLabel?: string;
+  outcomeClass?: string;
+  errorCode?: string;
+  subagentLabel?: string;
 }
 
 export interface ApprovalRequest {
@@ -124,6 +127,9 @@ export interface SessionEvent {
   routingJson?: string;
   networkTarget?: string;
   webSourcesJson?: string;
+  outcomeClass?: string;
+  errorCode?: string;
+  subagentLabel?: string;
 }
 
 export type SessionEventListener = (event: SessionEvent) => void;

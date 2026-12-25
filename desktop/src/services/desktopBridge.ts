@@ -32,7 +32,8 @@ import type {
   RuntimeEvolutionReport,
   RuntimeTimelinePage,
   TaskDiagnosticErrorIndexResponse,
-  TaskDiagnosticPreview
+  TaskDiagnosticPreview,
+  TaskDiagnosticRsiSummaryResponse
 } from '../domain/models';
 import type { ModelConfig, ModelConfigResponse } from '../domain/models';
 import type { DesktopNotice } from '../domain/desktop-notifications';
@@ -413,6 +414,18 @@ export const desktopBridge = {
     return invoke<TaskDiagnosticPreview>('diagnose_task_preview', {
       ...(threadId ? { threadId } : {}),
       ...(runId ? { runId } : {})
+    });
+  },
+
+  async diagnoseRsiSummary(options: { limit?: number; workspacePath?: string } = {}): Promise<TaskDiagnosticRsiSummaryResponse | undefined> {
+    if (!isTauriRuntime()) return undefined;
+    const limit = typeof options.limit === 'number' && Number.isInteger(options.limit)
+      ? Math.min(Math.max(1, options.limit), 100)
+      : undefined;
+    const workspacePath = options.workspacePath?.trim() || undefined;
+    return invoke<TaskDiagnosticRsiSummaryResponse>('diagnose_rsi_summary', {
+      ...(limit !== undefined ? { limit } : {}),
+      ...(workspacePath ? { workspacePath } : {})
     });
   },
 
@@ -962,11 +975,12 @@ export const desktopBridge = {
   },
 
   async resolveRuntimeApproval(requestId: string, approved: boolean, displayedDigest: string,
-    target?: { sessionId?: string; runId?: string; alwaysAllow?: boolean }): Promise<void> {
+    target?: { sessionId?: string; runId?: string; alwaysAllow?: boolean; allowForTask?: boolean }): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke('resolve_runtime_approval', {
       requestId, approved, displayedDigest,
       ...(target?.alwaysAllow ? { alwaysAllow: true } : {}),
+      ...(target?.allowForTask ? { allowForTask: true } : {}),
       ...(target?.sessionId ? { sessionId: target.sessionId } : {}),
       ...(target?.runId ? { runId: target.runId } : {})
     });

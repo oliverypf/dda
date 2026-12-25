@@ -462,7 +462,8 @@ export function createSubagentCoordinator({
           'diagnostics.inspect_task',
           'diagnostics.get_event_detail',
           'diagnostics.read_process_log',
-          'diagnostics.read_host_logs'
+          'diagnostics.read_host_logs',
+          'diagnostics.aggregate_rsi'
         ].includes(tool.name)) {
           subRegistry.register({
             name: tool.name,

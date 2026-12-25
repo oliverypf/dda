@@ -28,7 +28,7 @@ import { createTaskCancelRegistry, taskCancelStorePath } from '../task-cancel-re
 import { reconcileInterruptedThreads } from '../thread-reconciliation.mjs';
 import { createMemoryJournal } from '../memory-journal.mjs';
 import { memoryScopeKey } from '../memory-workspace.mjs';
-import { attachMemoryWorkspacePaths, extractDreamExperienceCandidates } from '../experience-extractor.mjs';
+import { attachMemoryWorkspacePaths, consolidateExperienceCandidates, extractDreamExperienceCandidates } from '../experience-extractor.mjs';
 import { createDreamScheduler } from '../dream-scheduler.mjs';
 import { createDreamMaintenanceSupervisor, parseDreamActiveRuns, parseDreamMaintenanceFailureLimit, parseDreamMaintenanceInterval } from '../dream-maintenance-supervisor.mjs';
 import { createMemoryVerifier } from '../memory-verifier.mjs';
@@ -1318,15 +1318,7 @@ const runDreamCycle = async ({ trajectory, journal, scheduler, memoryVerifier, p
       threads,
       existingMemories
     }),
-    consolidate: async (candidates) => {
-      const seen = new Set();
-      return candidates.filter((candidate) => {
-        const identity = JSON.stringify([memoryScopeKey(candidate), String(candidate.statement).replace(/\s+/g, ' ').trim().toLowerCase()]);
-        if (seen.has(identity)) return false;
-        seen.add(identity);
-        return true;
-      });
-    },
+    consolidate: async (candidates) => consolidateExperienceCandidates(candidates, { existingMemories }),
     verify: async (candidates) => memoryVerifier.verify({
       candidates,
       sourceEvents,
@@ -1336,10 +1328,28 @@ const runDreamCycle = async ({ trajectory, journal, scheduler, memoryVerifier, p
     // verifier-approved proposals; the user still must run memory verify and
     // activate explicitly.
     review: async (reports) => reports.filter((report) => report?.verification?.accepted === true),
-    prune: async (accepted) => accepted
+    prune: async (accepted) => {
+      const nowMs = Date.now();
+      journal.expire({ now: nowMs });
+      journal.prune({
+        beforeMs: nowMs - 14 * 24 * 60 * 60 * 1000,
+        statuses: ['REJECTED', 'RETRACTED', 'EXPIRED'],
+        limit: 64
+      });
+      return accepted;
+    }
   });
   const memories = [];
-  for (const candidate of result.candidates ?? []) memories.push(await journal.proposeDurably(candidate));
+  for (const candidate of result.candidates ?? []) {
+    const proposed = await journal.proposeDurably(candidate);
+    if (candidate.supersedesMemoryId) {
+      const prior = journal.get(candidate.supersedesMemoryId);
+      if (prior && ['PROPOSED', 'VERIFIED', 'ACTIVE'].includes(prior.status)) {
+        await journal.retractDurably(prior.memoryId, 'SUPERSEDED_BY_DREAM_CONSOLIDATION').catch(() => {});
+      }
+    }
+    memories.push(proposed);
+  }
   await Promise.all([journal.flush(), scheduler.flush()]);
   return { ok: true, dream: result, proposedMemories: memories };
 };

@@ -118,6 +118,50 @@ export const approvalReviewBlock = (a: ApprovalReviewLike): string => {
 export const approvalHasDetectedRisk = (a: ApprovalReviewLike): boolean =>
   a.reviewKind === 'DANGER' || (a.reasonCodes ?? []).some((code) => /^(DANGEROUS_|EXTREME_)/.test(code));
 
+export const approvalRequiresSecondConfirmation = (a: ApprovalReviewLike): boolean =>
+  approvalHasDetectedRisk(a);
+
+const quoteDisplayArg = (arg: string): string =>
+  arg === '' || /[\s"'`$&|;<>()\\]/u.test(arg) ? JSON.stringify(arg) : arg;
+
+export const formatApprovalCommandDisplay = (commandPreview: string): { commandLine?: string; cwd?: string; rawJson: string } => {
+  const raw = String(commandPreview ?? '');
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return { rawJson: raw };
+  try {
+    const parsed = JSON.parse(trimmed) as { command?: unknown; args?: unknown; cwd?: unknown };
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.command !== 'string' || !parsed.command.trim()) {
+      return { rawJson: raw };
+    }
+    const args = Array.isArray(parsed.args) ? parsed.args.filter((item): item is string => typeof item === 'string') : [];
+    const commandLine = [quoteDisplayArg(parsed.command.trim()), ...args.map(quoteDisplayArg)].join(' ');
+    const cwd = typeof parsed.cwd === 'string' && parsed.cwd.trim() && parsed.cwd.trim() !== '.' ? parsed.cwd.trim() : undefined;
+    return { commandLine, cwd, rawJson: raw };
+  } catch {
+    return { rawJson: raw };
+  }
+};
+
+export const formatApprovalDiffHtml = (diffText: string, escapeHtml: (value: string) => string): string => {
+  const lines = String(diffText ?? '').split(/\r?\n/u);
+  return lines.map((line) => {
+    const escaped = escapeHtml(line);
+    if (/^(?:\+\+\+|---)(?:\s|$)/u.test(line)) {
+      return `<span class="tok-diff-line tok-diff-meta">${escaped}</span>`;
+    }
+    if (line.startsWith('@@')) {
+      return `<span class="tok-diff-line tok-diff-hunk">${escaped}</span>`;
+    }
+    if (line.startsWith('+')) {
+      return `<span class="tok-diff-line tok-diff-add">${escaped}</span>`;
+    }
+    if (line.startsWith('-')) {
+      return `<span class="tok-diff-line tok-diff-del">${escaped}</span>`;
+    }
+    return `<span class="tok-diff-line">${escaped}</span>`;
+  }).join('');
+};
+
 export const approvalReviewTitle = (a: ApprovalReviewLike): string =>
   approvalHasDetectedRisk(a) ? '确认本次风险操作' : '确认本次操作';
 

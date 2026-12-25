@@ -183,6 +183,100 @@ test('an unavailable command approval store falls back to one approval and repor
   assert.equal(events.find(event => event.kind === 'approval.resolved').payload.alwaysAllowSaved, false);
 });
 
+test('allowForTask grants ordinary actions for the same run while still prompting high-risk, verifier-uncertain, and mandatory reviews', async (t) => {
+  const workspaceRoot = await mkdtemp(join(tmpdir(), 'task-scoped-approval-'));
+  t.after(() => rm(workspaceRoot, { recursive: true, force: true }));
+  const { session, events } = harness({ workspaceRoot });
+
+  const firstWrite = session.requestApproval({
+    capability: CAPABILITIES.WRITE_FILE,
+    request: { path: 'a.txt', content: 'alpha' }
+  });
+  await waitFor(() => requested(events).length === 1);
+  const req1 = requested(events)[0].payload;
+  assert.equal(req1.canAllowForTask, true);
+
+  session.handleLine(JSON.stringify({
+    type: 'approval_response',
+    requestId: req1.requestId,
+    displayedDigest: req1.requestDigest,
+    approved: true,
+    allowForTask: true
+  }));
+  assert.equal(await firstWrite, true);
+  assert.equal(events.find((event) => event.kind === 'approval.resolved' && event.payload.requestId === req1.requestId)?.payload.taskAllowGranted, true);
+
+  // Subsequent ordinary write and safe shell command auto-approve with ALLOW_FOR_TASK.
+  assert.equal(await session.requestApproval({
+    capability: CAPABILITIES.WRITE_FILE,
+    request: { path: 'b.txt', content: 'beta' }
+  }), true);
+  assert.equal(await session.requestApproval({
+    capability: CAPABILITIES.SHELL,
+    request: { command: 'echo', args: ['ok'], cwd: '.' }
+  }), true);
+  assert.equal(requested(events).length, 1);
+  const autoApproved = events.filter((event) => event.kind === 'approval.auto_approved' && event.payload.mode === 'ALLOW_FOR_TASK' && event.payload.scope === 'TASK_RUN');
+  assert.equal(autoApproved.length, 2);
+
+  // High-risk inline interpreter still prompts and ignores forged allowForTask=true.
+  const dangerRun = session.requestApproval({
+    capability: CAPABILITIES.SHELL,
+    request: { command: 'node', args: ['-e', 'console.log(1)'], cwd: '.' }
+  });
+  await waitFor(() => requested(events).length === 2);
+  const reqDanger = requested(events)[1].payload;
+  assert.equal(reqDanger.canAllowForTask, undefined);
+  session.handleLine(JSON.stringify({
+    type: 'approval_response',
+    requestId: reqDanger.requestId,
+    displayedDigest: reqDanger.requestDigest,
+    approved: true,
+    allowForTask: true
+  }));
+  assert.equal(session.pendingApprovals.size, 1);
+  session.handleLine(JSON.stringify({
+    type: 'approval_response',
+    requestId: reqDanger.requestId,
+    displayedDigest: reqDanger.requestDigest,
+    approved: true
+  }));
+  assert.equal(await dangerRun, true);
+
+  // VERIFIER_UNCERTAIN and MANDATORY_SAFETY_REVIEW also stay on the human path without canAllowForTask.
+  const uncertainRun = session.requestApproval({
+    capability: CAPABILITIES.WRITE_FILE,
+    request: { path: 'c.txt', content: 'gamma' },
+    policyReasonCodes: ['VERIFIER_UNCERTAIN']
+  });
+  await waitFor(() => requested(events).length === 3);
+  const reqUncertain = requested(events)[2].payload;
+  assert.equal(reqUncertain.canAllowForTask, undefined);
+  session.handleLine(JSON.stringify({
+    type: 'approval_response',
+    requestId: reqUncertain.requestId,
+    displayedDigest: reqUncertain.requestDigest,
+    approved: true
+  }));
+  assert.equal(await uncertainRun, true);
+
+  const mandatoryRun = session.requestApproval({
+    capability: CAPABILITIES.WRITE_FILE,
+    request: { path: 'd.txt', content: 'delta' },
+    mandatoryApproval: true
+  });
+  await waitFor(() => requested(events).length === 4);
+  const reqMandatory = requested(events)[3].payload;
+  assert.equal(reqMandatory.canAllowForTask, undefined);
+  session.handleLine(JSON.stringify({
+    type: 'approval_response',
+    requestId: reqMandatory.requestId,
+    displayedDigest: reqMandatory.requestDigest,
+    approved: true
+  }));
+  assert.equal(await mandatoryRun, true);
+});
+
 for (const fromCell of [false, true]) {
   test(`expired approval rejects the action, preserves audit evidence, and permits reapproval (cell=${fromCell})`, async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'approval-expiry-audit-'));

@@ -10,12 +10,15 @@ import {
   buildHarmonyTaskDiagnosisPrompt,
   buildTaskDiagnosisDisplayPrompt,
   canAlwaysAllowTool,
+  classifyHarmonyToolOutcome,
   collectSessionToolBreakdown,
   collectTurnWebSources,
   computeCacheHitRate,
   computeTps,
+  consolidateStoredExperiences,
   ContinuationMessageInput,
   ContinuationReceiptInput,
+  CouncilDefinition,
   defaultProtocolForProvider,
   DeliverableArtifact,
   deriveProviderKey,
@@ -24,12 +27,17 @@ import {
   DiagnosableTaskInput,
   ExecutionRecord,
   extractDeliverableArtifacts,
+  extractTurnReusableExperiences,
   formatBytes,
   formatRelativeThreadTime,
   formatTimestamp,
   formatTokenCount,
   formatToolStepDuration,
+  groupHarmonyTimelineEntries,
+  HarmonyTimelineGroupEntry,
+  HarmonyTimelineMessageInput,
   isContinuationControlPrompt,
+  MemoryCandidateInput,
   networkAccessSummary,
   normalizeContextModelId,
   normalizeDisplayTaskTitle,
@@ -37,20 +45,28 @@ import {
   effectiveLeaseNetworkTargets,
   parseNetworkTargetsText,
   PhaseEgressStat,
+  rankRelevantExperiences,
   REASONING_EFFORT_OPTIONS,
   reasoningEffortShortLabel,
   resolveContextLimitTokens,
   resolveModelReasoningEffort,
   RoutingDecisionRecord,
+  ScheduleCreateInput,
+  ScheduleRecord,
   SessionMetrics,
   SessionToolMessageInput,
   splitInlineThinking,
   supportsVisionModelId,
   TaskBudget,
+  TOOL_OUTCOME_BLOCKED,
+  TOOL_OUTCOME_EXPECTED_MISS,
+  TOOL_OUTCOME_HARD_FAILURE,
   toolActionLabel,
   ToolBreakdownEntry,
   ToolWebSource,
+  TurnToolObservationInput,
   TurnToolSourceInput,
+  verifyMemoryCandidate,
   WebSourceEntry
 } from '@dda/workbench-shared';
 import {
@@ -71,7 +87,7 @@ import { AppServerWebSocketTransport } from '../services/AppServerWebSocketTrans
 import { CodexSession } from '../services/CodexSession';
 import { encodeUtf8 } from '../services/LocalFileIO';
 import { MockCodexTransport } from '../services/MockCodexTransport';
-import { LocalModelTransport, validateModelEndpoint } from '../services/LocalModelTransport';
+import { LocalMemoryOps, LocalModelTransport, LocalSkillOps, validateModelEndpoint } from '../services/LocalModelTransport';
 import { fetchModelCatalog } from '../services/ModelCatalog';
 import { chooseImages, imageLocalUri, readImageData } from '../services/LocalImages';
 import { importSkill, LocalSkill } from '../services/LocalSkills';
@@ -137,15 +153,33 @@ import {
 } from './SettingsDialogView';
 import { AccessModeSheet, BudgetDialogSheet, NewProjectSheet, ProjectPickerSheet } from './AccessAndDialogsView';
 import { DiagnosisLaunchPayload, TaskDiagnosisSheet } from './TaskDiagnosisSheet';
+import { SchedulesPanel } from './SchedulesPanel';
+import { LocalScheduleStore } from '../services/LocalSchedules';
+import { ConnectorRecord, ConnectorTestResult, ConnectorUpsertInput, LocalConnectorStore } from '../services/LocalConnectors';
+import { LocalCouncilStore } from '../services/LocalCouncils';
+import { deliverWorkbenchNotice } from '../services/LocalNotifications';
 
 interface TimelineEntry {
   id: string;
   isGroup: boolean;
   groupKey?: string;
   groupExpanded?: boolean;
+  groupActive?: boolean;
+  awaitingApproval?: boolean;
+  groupStatus?: string;
   message?: ChatMessage;
   groupItems?: ChatMessage[];
   groupSummary?: string;
+  failedCount?: number;
+  expectedMissCount?: number;
+  blockedCount?: number;
+}
+
+interface BackgroundAttentionInfo {
+  threadId: string;
+  title: string;
+  badge: string;
+  message: string;
 }
 
 interface ArchiveUndoAction {
@@ -296,10 +330,13 @@ struct Index {
   @State execBridgeUrl: string = '';
   @State execBridgeToken: string = '';
   @State execBridgeHasSavedToken: boolean = false;
+  @State gitToken: string = '';
+  @State gitHasSavedToken: boolean = false;
   @State privacyScanSummary: string = '尚未执行导出扫描（导出时将自动剥离凭据与敏感记忆）';
   @State executionRecords: ExecutionRecord[] = [];
   @State taskBudget: TaskBudget = {};
-  @State approvalConfirmPending: string = ''; // '' | 'once' | 'always'
+  @State approvalConfirmPending: string = ''; // '' | 'once'
+  @State approvalDigestOpen: boolean = false;
 
   // Experiences, Skills & Dream Maintenance (Windows aligned)
   @State instructions: string = '';
@@ -384,15 +421,49 @@ struct Index {
   @State disclosurePermissions: boolean = false;
   @State disclosureTroubleshooting: boolean = false;
 
+  // Schedules, Connectors, Expert Councils & Multi-Session Background State
+  @State schedules: ScheduleRecord[] = [];
+  @State scheduleNotice: string = '';
+  @State connectors: ConnectorRecord[] = [];
+  @State allCouncils: CouncilDefinition[] = [];
+  @State runningThreadIds: string[] = [];
+  @State backgroundAttention: BackgroundAttentionInfo | undefined = undefined;
+  @State notificationsEnabled: boolean = true;
+  @State imageGenEndpoint: string = '';
+  @State imageGenModel: string = '';
+  @State imageGenHasSavedKey: boolean = false;
+  private scheduleStore?: LocalScheduleStore;
+  private connectorStore?: LocalConnectorStore;
+  private councilStore?: LocalCouncilStore;
+  private schedulePollTimer: number = -1;
+  private dreamMaintenanceTimer: number = -1;
+  private bgApprovals: Map<string, ApprovalRequest> = new Map<string, ApprovalRequest>();
+  private bgClarifications: Map<string, ClarificationRequest> = new Map<string, ClarificationRequest>();
+  private scheduleRunIdByThread: Map<string, string> = new Map<string, string>();
+  private scheduleIdByThread: Map<string, string> = new Map<string, string>();
+  private nextDiagnosisReadOnly: boolean = false;
+
   aboutToAppear(): void {
     this.pageActive = true;
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.store = new WorkbenchStore(context);
+    this.scheduleStore = new LocalScheduleStore(context);
+    this.connectorStore = new LocalConnectorStore(context, this.store);
+    this.councilStore = new LocalCouncilStore(context);
     this.restoreLocalWorkbench();
+    this.startBackgroundTimers();
   }
 
   aboutToDisappear(): void {
     this.sendSequence++;
+    if (this.schedulePollTimer >= 0) {
+      clearInterval(this.schedulePollTimer);
+      this.schedulePollTimer = -1;
+    }
+    if (this.dreamMaintenanceTimer >= 0) {
+      clearInterval(this.dreamMaintenanceTimer);
+      this.dreamMaintenanceTimer = -1;
+    }
     if (this.scrollBottomTimer >= 0) {
       clearTimeout(this.scrollBottomTimer);
       this.scrollBottomTimer = -1;
@@ -527,7 +598,13 @@ struct Index {
         this.execBridgeUrl = saved.execBridgeUrl ?? '';
         this.execBridgeToken = '';
         this.execBridgeHasSavedToken = saved.execBridgeHasSavedToken === true;
+        this.gitToken = '';
+        this.gitHasSavedToken = saved.gitHasSavedToken === true;
         this.lastProjectId = saved.lastProjectId ?? 'default';
+        this.notificationsEnabled = saved.notificationsEnabled !== false;
+        this.imageGenEndpoint = saved.imageGenEndpoint ?? '';
+        this.imageGenModel = saved.imageGenModel ?? '';
+        this.imageGenHasSavedKey = saved.imageGenHasSavedKey === true;
       }
       await this.openLocalProject(saved?.current.projectId ?? 'default');
       if (!this.pageActive) { return; }
@@ -561,6 +638,17 @@ struct Index {
           // 启动恢复阶段忽略瞬态凭据库异常。
         }
       }
+      if (this.gitHasSavedToken) {
+        try {
+          this.gitToken = await this.store!.loadGitToken();
+          if (!this.gitToken) {
+            this.gitHasSavedToken = false;
+            keyStateCorrected = true;
+          }
+        } catch (_err) {
+          // 启动恢复阶段忽略瞬态凭据库异常。
+        }
+      }
       if (this.hasSavedKey && this.baseUrl.trim()) {
         try {
           const existingKey = await this.store!.loadKey(this.baseUrl);
@@ -573,6 +661,7 @@ struct Index {
         }
       }
       this.hydrated = true;
+      this.loadAuxStores().catch(() => {});
       this.statusText = this.dataRootStatus?.fallbackReason
         ? this.dataRootStatus.fallbackReason
         : (keyStateCorrected
@@ -776,9 +865,14 @@ struct Index {
       remoteProjectRoot: this.projectRoot,
       execBridgeUrl: this.execBridgeUrl,
       execBridgeHasSavedToken: this.execBridgeHasSavedToken,
+      gitHasSavedToken: this.gitHasSavedToken,
       lastProjectId: this.lastProjectId,
       dreamAutoEnabled: this.dreamAutoEnabled,
-      dreamRuns: this.dreamRuns.slice(0, 20)
+      dreamRuns: this.dreamRuns.slice(0, 20),
+      notificationsEnabled: this.notificationsEnabled,
+      imageGenEndpoint: this.imageGenEndpoint || undefined,
+      imageGenModel: this.imageGenModel || undefined,
+      imageGenHasSavedKey: this.imageGenHasSavedKey
     };
     await this.store.save(state);
   }
@@ -1086,7 +1180,7 @@ struct Index {
 
   private async launchTaskDiagnosis(payload: DiagnosisLaunchPayload): Promise<void> {
     this.diagnosisSheetOpen = false;
-    if (this.isBusy || this.switching) { return; }
+    if (this.switching) { return; }
     const targetProjectId = payload.targetTask.projectId ?? this.projectId;
     if (this.mode === 'local' && targetProjectId && targetProjectId !== this.projectId) {
       await this.switchProject(targetProjectId);
@@ -1097,6 +1191,7 @@ struct Index {
     }
     const displayTitle = buildTaskDiagnosisDisplayPrompt(payload.targetTask.title, payload.depth);
     this.currentTitle = displayTitle;
+    this.nextDiagnosisReadOnly = true;
     this.composer = buildHarmonyTaskDiagnosisPrompt(payload.report, payload.symptom, payload.depth);
     await this.sendPrompt(false);
   }
@@ -1169,6 +1264,7 @@ struct Index {
       remoteProjectRoot: this.projectRoot,
       execBridgeUrl: this.execBridgeUrl,
       execBridgeToken: this.execBridgeToken,
+      gitToken: this.gitToken,
       notice: this.settingsNotice,
       noticeIsError: this.settingsNoticeError,
       onClose: () => { this.settingsOpen = false; },
@@ -1196,7 +1292,44 @@ struct Index {
         return this.switchMode(nextMode);
       },
       onSaveExecBridge: (bridgeUrl: string, bridgeToken: string) => this.saveExecBridgeSettings(bridgeUrl, bridgeToken),
-      onTestExecBridge: (bridgeUrl: string, bridgeToken: string) => this.testExecBridgeSettings(bridgeUrl, bridgeToken)
+      onTestExecBridge: (bridgeUrl: string, bridgeToken: string) => this.testExecBridgeSettings(bridgeUrl, bridgeToken),
+      onSaveGitToken: (token: string) => this.saveGitTokenSettings(token),
+      connectors: this.connectors,
+      onSaveConnector: async (input: ConnectorUpsertInput) => {
+        if (!this.connectorStore) { return; }
+        await this.connectorStore.upsertConnector(input);
+        this.connectors = await this.connectorStore.listConnectors();
+      },
+      onDeleteConnector: async (id: string) => {
+        if (!this.connectorStore) { return; }
+        await this.connectorStore.deleteConnector(id);
+        this.connectors = await this.connectorStore.listConnectors();
+      },
+      onTestConnector: async (id: string): Promise<ConnectorTestResult> => {
+        if (!this.connectorStore) {
+          return { ok: false, toolNames: [], message: '连接器服务未就绪', latencyMs: 0 };
+        }
+        const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
+        const targets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
+        return this.connectorStore.testConnector(id, targets, this.execBridgeUrl, this.execBridgeToken, this.workspaceRoot);
+      },
+      imageGenEndpoint: this.imageGenEndpoint,
+      imageGenModel: this.imageGenModel,
+      imageGenHasSavedKey: this.imageGenHasSavedKey,
+      notificationsEnabled: this.notificationsEnabled,
+      onSaveImageGen: async (ep: string, mdl: string, key: string) => {
+        this.imageGenEndpoint = ep.trim();
+        this.imageGenModel = mdl.trim();
+        if (this.store && key.trim()) {
+          await this.store.saveNamedSecret('image-gen', key.trim());
+          this.imageGenHasSavedKey = true;
+        }
+        await this.persistNow();
+      },
+      onToggleNotifications: (enabled: boolean) => {
+        this.notificationsEnabled = enabled;
+        this.queueSave();
+      }
     });
   }
 
@@ -1231,6 +1364,28 @@ struct Index {
   private async testExecBridgeSettings(bridgeUrl: string, bridgeToken: string): Promise<string> {
     const result = await probeExecBridge(bridgeUrl, bridgeToken);
     return result.message;
+  }
+
+  private async saveGitTokenSettings(token: string): Promise<void> {
+    if (this.isBusy) {
+      throw new Error('当前有任务正在执行，请等待完成后再保存 Git 访问令牌。');
+    }
+    const normalizedToken = token.trim();
+    this.gitToken = normalizedToken;
+    this.gitHasSavedToken = Boolean(normalizedToken);
+    if (this.store) {
+      if (normalizedToken) {
+        await this.store.saveGitToken(normalizedToken);
+      } else {
+        await this.store.clearGitToken();
+      }
+    }
+    await this.persistNow();
+    this.settingsNoticeError = false;
+    this.settingsNotice = normalizedToken
+      ? '已安全保存 Git 访问令牌（PAT）至设备密钥库。'
+      : '已清除 Git 访问令牌（PAT）。';
+    this.statusText = this.settingsNotice;
   }
 
   private resolveSettingsEndpoint(baseUrlText: string, protocolId: string, overrideText: string): string {
@@ -1828,10 +1983,19 @@ struct Index {
       if (this.mode === 'local' && this.availableWidth > 760) {
         Button({ type: ButtonType.Normal }) {
           Row({ space: 8 }) {
+            this.icon('clock', 16, this.panel === '定时任务' ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'));
+            Text('定时任务').fontSize(15).fontColor(this.panel === '定时任务' ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'));
+          }.width('100%').justifyContent(FlexAlign.Start);
+        }.width('100%').height(38).padding({ left: 8 }).margin({ top: 4 }).borderRadius(6)
+          .backgroundColor(this.panel === '定时任务' ? $r('app.color.wb_selected') : Color.Transparent)
+          .accessibilityText('定时任务')
+          .onClick(() => { this.loadAuxStores().catch(() => {}); this.openPanel('定时任务'); });
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 8 }) {
             this.icon('pulse', 16, $r('app.color.wb_secondary'));
             Text('问题定位').fontSize(15).fontColor($r('app.color.wb_secondary'));
           }.width('100%').justifyContent(FlexAlign.Start);
-        }.width('100%').height(38).padding({ left: 8 }).margin({ top: 4 })
+        }.width('100%').height(38).padding({ left: 8 }).margin({ top: 2 })
           .backgroundColor(Color.Transparent).accessibilityText('任务问题定位')
           .onClick(() => this.openDiagnosisSheet(this.session?.currentThread() ?? ''));
       }
@@ -1891,7 +2055,7 @@ struct Index {
       }.width('100%');
     }.width('100%').height(38).padding({ left: 22, right: 6 }).borderRadius(6)
       .backgroundColor(active ? $r('app.color.wb_hover') : Color.Transparent)
-      .enabled(active || !this.isBusy).onClick(action);
+      .enabled(!this.switching).onClick(action);
   }
 
   @Builder
@@ -1949,6 +2113,18 @@ struct Index {
         Text(this.statusText).fontSize(13).fontColor($r('app.color.wb_secondary')).maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1);
       }
+      if (this.backgroundAttention) {
+        Button(this.backgroundAttention.badge + ' · ' + this.backgroundAttention.title.slice(0, 14),
+          { type: ButtonType.Normal }).height(30).fontSize(12).borderRadius(6)
+          .padding({ left: 8, right: 8 })
+          .backgroundColor($r('app.color.wb_warning_bg')).fontColor($r('app.color.wb_amber'))
+          .onClick(() => {
+            const tid = this.backgroundAttention?.threadId ?? '';
+            this.backgroundAttention = undefined;
+            const target = this.tasks.find((t: StoredTask) => t.threadId === tid);
+            if (target) { this.restoreTask(target); }
+          });
+      }
       if (this.focusedRunId) {
         Button('清除运行筛选', { type: ButtonType.Normal }).height(28).fontSize(12).borderRadius(5)
           .padding({ left: 8, right: 8 }).fontColor($r('app.color.wb_accent_text'))
@@ -1993,9 +2169,10 @@ struct Index {
             this.iconButton('close', '关闭任务上下文', () => { this.contextOpen = false; });
           }
         }.width('100%');
-        this.navPair('任务对话', '提需求、看回答', 'dashboard', '历史任务', '查找过去的任务', 'history');
-        this.navPair('项目文件', '浏览文件内容', 'tree', '技能与记忆', '想看时再打开', 'file');
-        this.navPair('操作权限', '查看授权与审批', 'shield', '设置与排查', '配置连接、查故障', 'pulse');
+        this.navPair('任务对话', '提需求、看回答', 'dashboard', '定时任务', '自动周期执行', 'clock');
+        this.navPair('历史任务', '查找过去的任务', 'history', '项目文件', '浏览文件内容', 'tree');
+        this.navPair('技能与记忆', '专家团、记忆治理', 'file', '操作权限', '授权、连接与审批', 'shield');
+        this.navPair('设置与排查', '配置连接、查故障', 'pulse', '已归档', '恢复旧任务与项目', 'folder');
       }.padding({ left: 12, right: 12, top: 10, bottom: 10 }).width('100%');
       Divider().color($r('app.color.wb_border'));
       Scroll() {
@@ -2028,7 +2205,7 @@ struct Index {
       Text('先看下一步，需要时再展开工具。').fontSize(14).fontColor($r('app.color.wb_secondary'));
       Divider().color($r('app.color.wb_border')).margin({ top: 2, bottom: 4 });
 
-      if (this.hasApproval) {
+      if (this.hasApproval && this.panel !== '任务对话') {
         Text('需要你确认的操作').fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_amber'));
         this.buildApprovalCard();
       }
@@ -2173,11 +2350,63 @@ struct Index {
   private secondaryPage() {
     if (this.panel === '项目文件') {
       this.buildWorkspacePanel();
+    } else if (this.panel === '定时任务') {
+      SchedulesPanel({
+        schedules: this.schedules,
+        projects: this.projects,
+        currentProjectId: this.projectId,
+        notice: this.scheduleNotice,
+        onCreate: async (input: ScheduleCreateInput) => {
+          if (!this.scheduleStore) { return; }
+          await this.scheduleStore.create(input);
+          this.schedules = await this.scheduleStore.list();
+          this.scheduleNotice = '已创建定时任务：' + input.name;
+        },
+        onUpdate: async (id: string, input: ScheduleCreateInput) => {
+          if (!this.scheduleStore) { return; }
+          await this.scheduleStore.update(id, {
+            name: input.name,
+            description: input.description,
+            prompt: input.prompt,
+            enabled: input.enabled,
+            schedule: input.schedule,
+            projectId: input.projectId,
+            threadMode: input.threadMode,
+            catchUpPolicy: input.catchUpPolicy
+          });
+          this.schedules = await this.scheduleStore.list();
+          this.scheduleNotice = '已更新定时任务：' + input.name;
+        },
+        onToggleEnabled: async (id: string, enabled: boolean) => {
+          if (!this.scheduleStore) { return; }
+          await this.scheduleStore.update(id, { enabled: enabled });
+          this.schedules = await this.scheduleStore.list();
+        },
+        onDelete: async (id: string) => {
+          if (!this.scheduleStore) { return; }
+          await this.scheduleStore.remove(id);
+          this.schedules = await this.scheduleStore.list();
+          this.scheduleNotice = '已删除定时任务';
+        },
+        onRunNow: async (rec: ScheduleRecord) => {
+          await this.dispatchScheduleRecord(rec);
+        },
+        onOpenThread: (tid: string) => {
+          if (tid === this.session?.currentThread()) {
+            this.openPanel('任务对话');
+            return;
+          }
+          const found = this.tasks.find((t: StoredTask) => t.threadId === tid);
+          if (found) { this.restoreTask(found); }
+        }
+      });
     } else if (this.panel === '历史任务') {
       this.buildHistoryPage();
     } else if (this.panel === '操作权限') {
       this.buildSafetyPage();
     } else if (this.panel === '设置与排查') {
+      this.buildDiagnosticsPage();
+    } else if (this.panel === '已归档') {
       this.buildDiagnosticsPage();
     } else {
       this.buildKnowledgePage();
@@ -2379,6 +2608,8 @@ struct Index {
       LocalKnowledgePanel({
         instructions: this.instructions,
         skills: this.skills,
+        localSkills: this.localSkills,
+        councils: this.allCouncils,
         memories: this.memories,
         experiences: this.experiences,
         dreamAutoEnabled: this.dreamAutoEnabled,
@@ -2394,6 +2625,25 @@ struct Index {
           this.composer = this.composer ? this.composer + '\n' + value : value;
           this.openPanel('任务对话');
           this.queueSave();
+        },
+        onDeleteLocalSkill: (name: string) => {
+          this.localSkills = this.localSkills.filter((sk: LocalSkill) => sk.name !== name);
+          this.queueSave();
+        },
+        onSaveCouncil: async (council: CouncilDefinition) => {
+          if (!this.councilStore) { return; }
+          const existing = await this.councilStore.getCouncil(council.id);
+          if (existing && existing.source === 'user') {
+            await this.councilStore.updateCouncil(council.id, council);
+          } else {
+            await this.councilStore.createCouncil(council);
+          }
+          this.allCouncils = await this.councilStore.listAllCouncils();
+        },
+        onDeleteCouncil: async (id: string) => {
+          if (!this.councilStore) { return; }
+          await this.councilStore.deleteCouncil(id);
+          this.allCouncils = await this.councilStore.listAllCouncils();
         },
         onExperiencesChange: (items: StoredExperience[]) => {
           this.experiences = items;
@@ -2412,35 +2662,26 @@ struct Index {
   }
 
   private runLocalDreamMaintenance(): void {
-    const byKey = new Map<string, number>();
-    const deduped: StoredExperience[] = [];
-    let merged = 0;
-    for (const item of this.experiences) {
-      const scopePart = item.kind === 'SKILL' ? (item.projectId ?? '') : '';
-      const key = item.kind + ':' + scopePart + ':' + item.statement.trim().toLowerCase();
-      const existingIdx = byKey.get(key);
-      if (existingIdx !== undefined) {
-        merged++;
-        const existing = deduped[existingIdx];
-        // Prefer ACTIVE entries over RETRACTED entries during deduplication.
-        if (existing.status !== 'ACTIVE' && item.status === 'ACTIVE') {
-          deduped[existingIdx] = item;
-        }
-        continue;
-      }
-      byKey.set(key, deduped.length);
-      deduped.push(item);
+    const nowMs = Date.now();
+    const consolidated = consolidateStoredExperiences(this.experiences, nowMs);
+    this.experiences = consolidated.items;
+    const summaryParts: string[] = [];
+    if (consolidated.mergedCount > 0) {
+      summaryParts.push('合并 ' + consolidated.mergedCount + ' 条重复/近似记忆');
     }
-    this.experiences = deduped;
+    if (consolidated.expiredCount > 0) {
+      summaryParts.push('归档 ' + consolidated.expiredCount + ' 条过期临时记忆');
+    }
     const record: DreamRunRecord = {
-      id: 'dream-' + Date.now(),
+      id: 'dream-' + nowMs,
       phase: 'COMPLETE',
       status: 'COMPLETE',
-      candidates: this.experiences.length + merged,
-      merged: merged,
-      createdAtMs: Date.now(),
-      summary: merged > 0 ? '已合并 ' + merged + ' 条重复记忆，保留 ' + deduped.length + ' 条有效记录' :
-        '已巡检 ' + deduped.length + ' 条经验记录，无重复项'
+      candidates: consolidated.items.length + consolidated.mergedCount,
+      merged: consolidated.mergedCount + consolidated.expiredCount,
+      createdAtMs: nowMs,
+      summary: summaryParts.length > 0
+        ? '已' + summaryParts.join('、') + '，保留 ' + consolidated.items.length + ' 条记录'
+        : '已巡检 ' + consolidated.items.length + ' 条经验记录，无重复或过期项'
     };
     this.dreamRuns = [record].concat(this.dreamRuns).slice(0, 20);
     this.statusText = '后台整理已完成';
@@ -2579,6 +2820,11 @@ struct Index {
       hits += redacted.split(knownToken).length - 1;
       redacted = redacted.split(knownToken).join('[REDACTED]');
     }
+    const knownGitToken = this.gitToken.trim();
+    if (knownGitToken.length >= 6 && redacted.includes(knownGitToken)) {
+      hits += redacted.split(knownGitToken).length - 1;
+      redacted = redacted.split(knownGitToken).join('[REDACTED]');
+    }
     return [redacted, hits];
   }
 
@@ -2591,6 +2837,7 @@ struct Index {
       let strippedSensitive = 0;
       if (loaded) {
         loaded.execBridgeToken = undefined;
+        loaded.gitToken = undefined;
         if (Array.isArray(loaded.experiences)) {
           const before = loaded.experiences.length;
           loaded.experiences = loaded.experiences.filter((item: StoredExperience) =>
@@ -2667,6 +2914,217 @@ struct Index {
     finally { this.switching = false; }
   }
 
+  private async loadAuxStores(): Promise<void> {
+    if (this.mode !== 'local') { return; }
+    try {
+      if (this.scheduleStore) { this.schedules = await this.scheduleStore.list(); }
+      if (this.connectorStore) { this.connectors = await this.connectorStore.listConnectors(); }
+      if (this.councilStore) { this.allCouncils = await this.councilStore.listAllCouncils(); }
+    } catch (_) {}
+  }
+
+  private startBackgroundTimers(): void {
+    if (this.schedulePollTimer < 0) {
+      this.schedulePollTimer = setInterval(() => {
+        if (!this.pageActive || !this.hydrated || this.mode !== 'local' || !this.scheduleStore) { return; }
+        this.scheduleStore.pollDueSchedules(Date.now()).then((due: ScheduleRecord[]) => {
+          for (let i = 0; i < due.length; i += 1) {
+            this.dispatchScheduleRecord(due[i]).catch(() => {});
+          }
+        }).catch(() => {});
+      }, 20000);
+    }
+    if (this.dreamMaintenanceTimer < 0) {
+      this.dreamMaintenanceTimer = setInterval(() => {
+        if (!this.pageActive || !this.hydrated || this.mode !== 'local' || !this.dreamAutoEnabled) { return; }
+        if (!this.isBusy && this.runningThreadIds.length === 0 && this.experiences.length > 0) {
+          this.runLocalDreamMaintenance();
+        }
+      }, 300000);
+    }
+  }
+
+  private async dispatchScheduleRecord(rec: ScheduleRecord): Promise<void> {
+    if (!this.hydrated || this.mode !== 'local' || !this.session || !this.localTransport || !this.model) {
+      return;
+    }
+    const targetThreadId = (rec.threadMode === 'reuse_thread' && rec.boundThreadId)
+      ? rec.boundThreadId
+      : ('sched-' + rec.id + '-' + Date.now());
+    const runId = 'sched-run-' + Date.now();
+    this.scheduleRunIdByThread.set(targetThreadId, runId);
+    this.scheduleIdByThread.set(targetThreadId, rec.id);
+    if (this.scheduleStore) {
+      await this.scheduleStore.markRunStarted(rec.id, targetThreadId, runId, Date.now());
+      this.schedules = await this.scheduleStore.list();
+    }
+    const existingTask = this.tasks.find((t: StoredTask) => t.threadId === targetThreadId);
+    const history: ChatMessage[] = existingTask ? existingTask.messages.slice() : [];
+    const userMsg: ChatMessage = {
+      id: 'user-sched-' + Date.now(),
+      role: MessageRole.User,
+      text: rec.prompt,
+      createdAtMs: Date.now(),
+      runId: runId
+    };
+    const nextTask: StoredTask = {
+      threadId: targetThreadId,
+      projectId: rec.projectId || this.projectId,
+      title: '定时 · ' + rec.name,
+      messages: history.concat([userMsg]),
+      draft: '',
+      incomplete: true,
+      runId: runId,
+      attentionState: 'running',
+      createdAtMs: existingTask?.createdAtMs ?? Date.now(),
+      updatedAtMs: Date.now()
+    };
+    this.tasks = [nextTask].concat(this.tasks.filter((t: StoredTask) => t.threadId !== targetThreadId));
+    this.runningThreadIds = this.runningThreadIds.indexOf(targetThreadId) >= 0
+      ? this.runningThreadIds
+      : this.runningThreadIds.concat([targetThreadId]);
+    this.scheduleNotice = '已触发定时任务：' + rec.name;
+    this.queueSave();
+
+    const key = this.hasSavedKey && this.store ? await this.store.loadKey(this.baseUrl) : '';
+    const allowKeys = this.alwaysAllowRules
+      .filter((r: AlwaysAllowRule) => r.projectId === (rec.projectId || this.projectId))
+      .map((r: AlwaysAllowRule): string => r.key);
+    const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
+    const targets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
+    this.localTransport.configure({
+      baseUrl: this.baseUrl,
+      endpointOverride: this.endpointOverride || undefined,
+      provider: this.provider,
+      protocol: this.protocol,
+      model: rec.model || this.model,
+      visionModel: this.visionModel || undefined,
+      apiKey: key,
+      maxOutputTokens: this.maxOutputTokens || undefined,
+      sessionHeader: this.sessionHeader || undefined,
+      reasoningEffort: rec.reasoningEffort || this.effectiveReasoningEffortForCurrentTask(),
+      contextLimitTokens: this.currentContextLimitTokens(),
+      accessMode: this.accessMode,
+      alwaysAllowKeys: allowKeys,
+      networkTargets: targets,
+      execBridgeUrl: this.execBridgeUrl || undefined,
+      execBridgeToken: this.execBridgeToken || undefined,
+      gitToken: this.gitToken || undefined,
+      taskBudget: this.taskBudget,
+      diagnosticTasksProvider: () => this.collectDiagnosableTasks(),
+      scheduleStore: this.scheduleStore,
+      connectorStore: this.connectorStore,
+      councilStore: this.councilStore,
+      skillOps: this.buildSkillOps(),
+      memoryOps: this.buildMemoryOps(),
+      onSchedulesChanged: () => { this.loadAuxStores().catch(() => {}); }
+    });
+    this.localTransport.prepareTurnForThread(targetThreadId, {
+      history: history,
+      instructions: this.buildCombinedInstructions(),
+      modelOverride: rec.model,
+      reasoningEffortOverride: rec.reasoningEffort
+    });
+    this.session.sendThreadPrompt(targetThreadId, rec.prompt).catch((err: Error) => {
+      if (this.scheduleStore) {
+        this.scheduleStore.markRunFinished(rec.id, runId, 'FAILED', err.message, Date.now())
+          .then(() => this.loadAuxStores()).catch(() => {});
+      }
+      deliverWorkbenchNotice({
+        kind: 'schedule_failed',
+        title: '定时任务失败',
+        body: rec.name + '：' + err.message,
+        threadId: targetThreadId,
+        dedupeKey: runId
+      }, this.notificationsEnabled).catch(() => {});
+    });
+  }
+
+  private buildSkillOps(): LocalSkillOps {
+    return {
+      list: (): LocalSkill[] => this.localSkills.slice(),
+      upsert: (skill: LocalSkill): void => {
+        const idx = this.localSkills.findIndex((s: LocalSkill) => s.name === skill.name);
+        if (idx >= 0) {
+          const next = this.localSkills.slice();
+          next[idx] = skill;
+          this.localSkills = next;
+        } else {
+          this.localSkills = this.localSkills.concat([skill]);
+        }
+        this.queueSave();
+      },
+      remove: (name: string): boolean => {
+        const filtered = this.localSkills.filter((s: LocalSkill) => s.name !== name);
+        if (filtered.length === this.localSkills.length) { return false; }
+        this.localSkills = filtered;
+        this.queueSave();
+        return true;
+      }
+    };
+  }
+
+  private buildMemoryOps(): LocalMemoryOps {
+    return {
+      list: (): MemoryCandidateInput[] => this.experiences.map((e: StoredExperience): MemoryCandidateInput => ({
+        id: e.id, statement: e.statement, scope: e.scope, status: e.status
+      })),
+      search: (query: string): MemoryCandidateInput[] => {
+        const ranked = rankRelevantExperiences(this.experiences, query ?? '', this.projectId, 12, 6000, Date.now());
+        return ranked.map((e): MemoryCandidateInput => ({
+          id: e.id, statement: e.statement, scope: e.scope, status: e.status
+        }));
+      },
+      write: (statement: string, scope: string, kind: string, expiresAtMs?: number, conflictWithId?: string): string => {
+        const id = 'exp-' + Date.now() + '-' + this.experiences.length;
+        const entry: StoredExperience = {
+          id: id,
+          kind: kind === 'SKILL' ? 'SKILL' : 'MEMORY',
+          statement: statement.slice(0, 2000),
+          scope: scope || 'global',
+          confidence: 0.85,
+          sensitivity: 'INTERNAL',
+          status: conflictWithId ? 'CONFLICT' : 'ACTIVE',
+          version: 1,
+          projectId: kind === 'SKILL' ? this.projectId : undefined,
+          updatedAtMs: Date.now(),
+          expiresAtMs: expiresAtMs,
+          conflictWithId: conflictWithId
+        };
+        this.experiences = [entry].concat(this.experiences);
+        this.queueSave();
+        return id;
+      },
+      retract: (id: string): boolean => {
+        let found = false;
+        const next: StoredExperience[] = this.experiences.map((e: StoredExperience): StoredExperience => {
+          if (e.id !== id || e.status === 'RETRACTED') { return e; }
+          found = true;
+          return {
+            id: e.id,
+            kind: e.kind,
+            statement: e.statement,
+            scope: e.scope,
+            confidence: e.confidence,
+            sensitivity: e.sensitivity,
+            status: 'RETRACTED',
+            version: e.version,
+            projectId: e.projectId,
+            sourceRunId: e.sourceRunId,
+            updatedAtMs: Date.now(),
+            expiresAtMs: e.expiresAtMs,
+            conflictWithId: e.conflictWithId
+          };
+        });
+        if (found) {
+          this.experiences = next;
+          this.queueSave();
+        }
+        return found;
+      }
+    };
+  }
+
   private openPanel(label: string): void {
     this.panel = label;
     this.settingsOpen = false;
@@ -2722,9 +3180,9 @@ struct Index {
   }
 
   private async restoreTask(task: StoredTask): Promise<void> {
-    if (this.isBusy || this.switching) { return; }
+    if (this.switching) { return; }
     const id = task.projectId ?? 'default';
-    if (this.mode === 'local' && id !== this.projectId) {
+    if (this.mode === 'local' && id !== this.projectId && !this.isBusy) {
       await this.switchProject(id, task);
       return;
     }
@@ -2736,6 +3194,29 @@ struct Index {
     this.switching = true;
     try {
       await this.displayTask(task);
+      const targetBusy = (this.localTransport ? this.localTransport.isThreadRunning(task.threadId) : false) ||
+        this.runningThreadIds.indexOf(task.threadId) >= 0;
+      this.isBusy = targetBusy;
+      const pendingApproval = this.bgApprovals.get(task.threadId);
+      if (pendingApproval) {
+        this.approval = pendingApproval;
+        this.hasApproval = true;
+        this.approvalConfirmPending = '';
+        this.approvalDigestOpen = false;
+        this.bgApprovals.delete(task.threadId);
+      } else {
+        this.hasApproval = false;
+        this.approvalConfirmPending = '';
+        this.approvalDigestOpen = false;
+      }
+      const pendingClarify = this.bgClarifications.get(task.threadId);
+      if (pendingClarify) {
+        this.clarification = pendingClarify;
+        this.hasClarification = true;
+        this.bgClarifications.delete(task.threadId);
+      } else {
+        this.hasClarification = false;
+      }
       this.openPanel('任务对话');
     } finally {
       this.switching = false;
@@ -3380,47 +3861,75 @@ struct Index {
     const visible = this.focusedRunId ?
       this.messages.filter((m: ChatMessage) => !m.runId || m.runId === this.focusedRunId) :
       this.messages;
-    const entries: TimelineEntry[] = [];
-    let i = 0;
-    while (i < visible.length) {
-      const msg = visible[i];
-      if (msg.role === MessageRole.Tool) {
-        let j = i + 1;
-        while (j < visible.length && visible[j].role === MessageRole.Tool) { j++; }
-        if (j - i >= 2) {
-          const slice = visible.slice(i, j);
-          const counts: Record<string, number> = {};
-          let totalChars = 0;
-          for (const item of slice) {
-            const label = item.toolName ? toolActionLabel(item.toolName) : (item.title ?? '工具调用');
-            counts[label] = (counts[label] ?? 0) + 1;
-            totalChars += item.text.length;
-          }
-          const parts = Object.keys(counts).map((k: string): string => k + ' ×' + counts[k]);
-          const stableGroupKey = 'grp-' + slice[0].id;
-          const groupActive = this.isToolGroupActive(slice);
-          const groupExpanded = this.isToolGroupExpanded(stableGroupKey, slice);
-          entries.push({
-            id: stableGroupKey + '-' + slice.length + '-' + totalChars + ':' + (groupExpanded ? '1' : '0') + ':' + (groupActive ? '1' : '0'),
-            isGroup: true,
-            groupKey: stableGroupKey,
-            groupExpanded: groupExpanded,
-            groupItems: slice,
-            groupSummary: this.toolGroupSummary(slice, parts, groupActive)
-          });
-          i = j;
-          continue;
+    const msgMap: Map<string, ChatMessage> = new Map<string, ChatMessage>();
+    const inputs: HarmonyTimelineMessageInput[] = [];
+    for (let i = 0; i < visible.length; i += 1) {
+      const m = visible[i];
+      msgMap.set(m.id, m);
+      inputs.push({
+        id: m.id,
+        role: m.role,
+        text: m.text,
+        title: m.title,
+        status: m.status,
+        thinkingText: m.thinkingText,
+        thinkingDurationMs: m.thinkingDurationMs,
+        toolName: m.toolName,
+        createdAtMs: m.createdAtMs,
+        runId: m.runId,
+        durationMs: m.durationMs,
+        outcomeClass: m.outcomeClass,
+        errorCode: m.errorCode,
+        subagentLabel: m.subagentLabel,
+        networkTarget: m.networkTarget
+      });
+    }
+    const awaitingToolId = this.hasApproval && this.activeToolIds.length > 0
+      ? this.activeToolIds[this.activeToolIds.length - 1]
+      : '';
+    const grouped: HarmonyTimelineGroupEntry[] = groupHarmonyTimelineEntries(inputs, {
+      liveTaskActive: this.isBusy,
+      activeToolIds: this.activeToolIds,
+      activeThinkingId: this.activeThinkingId,
+      awaitingApprovalToolId: awaitingToolId,
+      expandedGroupKeys: this.expandedToolGroups,
+      collapsedGroupKeys: this.collapsedToolGroups,
+      expandedThinkingIds: this.expandedThinkingIds,
+      collapsedThinkingIds: this.collapsedThinkingIds,
+      expandedSingleToolIds: this.expandedSingleToolIds,
+      collapsedSingleToolIds: this.collapsedSingleToolIds
+    });
+    const out: TimelineEntry[] = [];
+    for (let g = 0; g < grouped.length; g += 1) {
+      const entry = grouped[g];
+      if (entry.isGroup && entry.groupItems) {
+        const items: ChatMessage[] = [];
+        for (let k = 0; k < entry.groupItems.length; k += 1) {
+          const orig = msgMap.get(entry.groupItems[k].id);
+          if (orig) { items.push(orig); }
+        }
+        out.push({
+          id: entry.id,
+          isGroup: true,
+          groupKey: entry.groupKey,
+          groupExpanded: entry.groupExpanded,
+          groupActive: entry.groupActive,
+          awaitingApproval: entry.awaitingApproval,
+          groupStatus: entry.groupStatus,
+          groupSummary: entry.groupSummary,
+          groupItems: items,
+          failedCount: entry.failedCount,
+          expectedMissCount: entry.expectedMissCount,
+          blockedCount: entry.blockedCount
+        });
+      } else if (entry.messageId) {
+        const orig = msgMap.get(entry.messageId);
+        if (orig) {
+          out.push({ id: entry.id, isGroup: false, message: orig });
         }
       }
-      const stateSuffix = msg.role === MessageRole.Assistant ?
-        ':' + (this.isThinkingExpanded(msg) ? '1' : '0') + ':' + (this.isThinkingActive(msg) ? '1' : '0') :
-        msg.role === MessageRole.Tool ?
-          ':' + (this.isSingleToolExpanded(msg) ? '1' : '0') + ':' + (this.isToolActive(msg) ? '1' : '0') + ':' +
-          (this.expandedToolIds.includes(msg.id) ? '1' : '0') : '';
-      entries.push({ id: msg.id + ':' + msg.text.length + ':' + (msg.thinkingText?.length ?? 0) + stateSuffix, isGroup: false, message: msg });
-      i++;
     }
-    return entries;
+    return out;
   }
 
   private isToolActive(message: ChatMessage): boolean {
@@ -3839,14 +4348,36 @@ struct Index {
       if (expanded) {
         Column({ space: 6 }) {
           ForEach(items, (item: ChatMessage) => {
-            Column({ space: 4 }) {
-              Text(item.title ?? '工具调用').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_secondary'));
-              Text(item.text).width('100%').padding(8).fontFamily('monospace')
-                .fontSize(13).lineHeight(21).fontColor($r('app.color.wb_text')).copyOption(CopyOptions.LocalDevice)
-                .backgroundColor($r('app.color.wb_canvas'))
-                .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 5 });
-            }.width('100%').alignItems(HorizontalAlign.Start);
-          }, (item: ChatMessage) => item.id + ':' + item.text.length);
+            if (item.role === MessageRole.Assistant) {
+              Column({ space: 3 }) {
+                Text('思考过程' + (item.thinkingDurationMs && item.thinkingDurationMs >= 1000
+                  ? ('（' + Math.round(item.thinkingDurationMs / 1000) + ' 秒）') : ''))
+                  .fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
+                Text((item.thinkingText ?? splitInlineThinking(item.text).thinking).trim())
+                  .width('100%').padding(8).fontSize(13).lineHeight(20)
+                  .fontColor($r('app.color.wb_secondary')).copyOption(CopyOptions.LocalDevice)
+                  .backgroundColor($r('app.color.wb_canvas'))
+                  .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 5 });
+              }.width('100%').alignItems(HorizontalAlign.Start);
+            } else {
+              Column({ space: 4 }) {
+                Row({ space: 6 }) {
+                  Text(item.title ?? '工具调用').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_secondary')).layoutWeight(1);
+                  if (item.outcomeClass === TOOL_OUTCOME_EXPECTED_MISS) {
+                    Text('未命中').fontSize(11).fontColor($r('app.color.wb_muted'));
+                  } else if (item.outcomeClass === TOOL_OUTCOME_BLOCKED) {
+                    Text('已拦截').fontSize(11).fontColor($r('app.color.wb_amber'));
+                  } else if (item.outcomeClass === TOOL_OUTCOME_HARD_FAILURE) {
+                    Text('失败').fontSize(11).fontColor($r('app.color.wb_red'));
+                  }
+                }.width('100%');
+                Text(item.text).width('100%').padding(8).fontFamily('monospace')
+                  .fontSize(13).lineHeight(21).fontColor($r('app.color.wb_text')).copyOption(CopyOptions.LocalDevice)
+                  .backgroundColor($r('app.color.wb_canvas'))
+                  .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 5 });
+              }.width('100%').alignItems(HorizontalAlign.Start);
+            }
+          }, (item: ChatMessage) => item.id + ':' + item.text.length + ':' + (item.thinkingText?.length ?? 0));
         }.width('100%').padding({ left: 10 });
       }
     }.width('100%').padding({ top: 8, bottom: 8, left: 12 })
@@ -3943,43 +4474,51 @@ struct Index {
   private buildApprovalCard() {
     Column({ space: 8 }) {
       Row({ space: 7 }) {
-        this.icon('shield', 16, $r('app.color.wb_amber'));
-        Text('需要批准一次').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
-        Text(this.approval.riskLevel === 'HIGH' ? '检测到风险' : '需要人工复核')
+        this.icon('shield', 16, this.approval.riskLevel === 'HIGH' ? $r('app.color.wb_amber') : $r('app.color.wb_blue'));
+        Text(toolActionLabel(this.approval.toolName ?? '') + (this.approval.riskLevel === 'HIGH' ? ' · 需确认风险' : ' · 等待确认'))
+          .fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+        Text(this.approval.riskLevel === 'HIGH' ? '检测到风险' : '待确认')
           .fontSize(12).padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(4)
-          .fontColor(this.approval.riskLevel === 'HIGH' ? $r('app.color.wb_red') : $r('app.color.wb_amber'))
-          .backgroundColor($r('app.color.wb_surface'));
+          .fontColor(this.approval.riskLevel === 'HIGH' ? $r('app.color.wb_red') : $r('app.color.wb_accent_text'))
+          .backgroundColor(this.approval.riskLevel === 'HIGH' ? $r('app.color.wb_surface') : $r('app.color.wb_selected'));
       }.width('100%');
       Text(this.approval.reason).fontSize(15).lineHeight(24).fontColor($r('app.color.wb_secondary'));
-      if (this.approval.digest) {
-        Text('核验摘要  ' + this.approval.digest.slice(0, 32) + '…')
-          .fontSize(13).fontFamily('monospace').fontColor($r('app.color.wb_muted')).copyOption(CopyOptions.LocalDevice);
-      }
       if (this.approval.command.length > 0) {
         Scroll() {
           Text(this.approval.command).fontSize(14).fontFamily('monospace').fontColor($r('app.color.wb_text'))
             .copyOption(CopyOptions.LocalDevice).width('100%').padding(9)
-            .backgroundColor($r('app.color.wb_surface')).borderRadius(6);
-        }.width('100%').constraintSize({ maxHeight: 240 }).scrollBar(BarState.Auto);
+            .backgroundColor(this.approval.riskLevel === 'HIGH' ? $r('app.color.wb_surface') : $r('app.color.wb_canvas'))
+            .borderRadius(6);
+        }.width('100%').constraintSize({ maxHeight: 220 }).scrollBar(BarState.Auto);
+      }
+      if (this.approval.digest) {
+        Column({ space: 4 }) {
+          Button(this.approvalDigestOpen ? '收起核验摘要' : '查看核验摘要', { type: ButtonType.Normal })
+            .height(26).fontSize(12).borderRadius(4).padding({ left: 6, right: 6 })
+            .fontColor($r('app.color.wb_muted')).backgroundColor(Color.Transparent)
+            .onClick(() => { this.approvalDigestOpen = !this.approvalDigestOpen; });
+          if (this.approvalDigestOpen) {
+            Text('核验摘要  ' + this.approval.digest)
+              .fontSize(12).fontFamily('monospace').fontColor($r('app.color.wb_muted'))
+              .copyOption(CopyOptions.LocalDevice).width('100%');
+          }
+        }.width('100%').alignItems(HorizontalAlign.Start);
       }
       if (this.approvalConfirmPending) {
         Column({ space: 8 }) {
-          Text(this.approvalConfirmPending === 'always' ?
-            '确认始终允许？将把此精确操作加入当前项目的始终允许列表。' :
-            '此操作涉及文件修改或命令执行，请再次确认已核对上方完整预览。')
+          Text('已检测到高危风险，请再次确认已核对上方完整预览。授权仅用于本次请求。')
             .fontSize(14).fontColor($r('app.color.wb_red'));
           Row({ space: 6 }) {
             Button('返回检查', { type: ButtonType.Normal }).height(40).layoutWeight(1).fontSize(14).borderRadius(6)
               .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_surface'))
               .border({ width: 1, color: $r('app.color.wb_border') })
               .onClick(() => { this.approvalConfirmPending = ''; });
-            Button(this.approvalConfirmPending === 'always' ? '确认始终允许' : '确认批准一次', { type: ButtonType.Normal })
+            Button('确认批准一次', { type: ButtonType.Normal })
               .height(40).layoutWeight(1).fontSize(14).borderRadius(6)
               .fontColor(Color.White).backgroundColor($r('app.color.wb_amber'))
               .onClick(() => {
-                const always = this.approvalConfirmPending === 'always';
                 this.approvalConfirmPending = '';
-                this.resolveApproval(true, always);
+                this.resolveApproval(true, false);
               });
           }.width('100%');
         }.width('100%').padding(8).backgroundColor($r('app.color.wb_surface')).borderRadius(6);
@@ -4012,7 +4551,7 @@ struct Index {
               .padding({ left: 12, right: 12 }).margin({ right: 6, bottom: 4 })
               .fontColor($r('app.color.wb_accent_text')).backgroundColor($r('app.color.wb_selected'))
               .border({ width: 1, color: $r('app.color.wb_blue') })
-              .onClick(() => { this.approvalConfirmPending = 'always'; });
+              .onClick(() => this.resolveApproval(true, true));
           }
           if (this.mode === 'local') {
             Button('取消任务', { type: ButtonType.Normal }).height(40).fontSize(14).borderRadius(6)
@@ -4024,8 +4563,8 @@ struct Index {
         }
       }
     }.width('100%').alignItems(HorizontalAlign.Start).padding(12)
-      .backgroundColor($r('app.color.wb_warning_bg'))
-      .border({ width: 1, color: $r('app.color.wb_amber'), radius: 7 });
+      .backgroundColor(this.approval.riskLevel === 'HIGH' ? $r('app.color.wb_warning_bg') : $r('app.color.wb_surface'))
+      .border({ width: 1, color: this.approval.riskLevel === 'HIGH' ? $r('app.color.wb_amber') : $r('app.color.wb_blue'), radius: 8 });
   }
 
   @Builder
@@ -4556,14 +5095,9 @@ struct Index {
   }
 
   private buildCombinedInstructions(): string {
-    const activeExp = this.experiences
-      .filter((item: StoredExperience) => {
-        if (item.status !== 'ACTIVE' || item.kind === 'SKIP') { return false; }
-        if (item.sensitivity === 'RESTRICTED') { return false; }
-        if (item.kind === 'SKILL' && item.projectId && item.projectId !== this.projectId) { return false; }
-        return true;
-      })
-      .map((item: StoredExperience): string => '[' + item.kind + '] ' + item.statement);
+    const queryHint = (this.composer.trim() || this.currentTitle || '').slice(0, 400);
+    const ranked = rankRelevantExperiences(this.experiences, queryHint, this.projectId, 12, 3200, Date.now());
+    const activeExp = ranked.map((item): string => '[' + item.kind + '] ' + item.statement);
     return [this.instructions]
       .concat(this.memories)
       .concat(activeExp)
@@ -4748,12 +5282,21 @@ struct Index {
           networkTargets: effectiveNetTargets,
           execBridgeUrl: this.execBridgeUrl || undefined,
           execBridgeToken: this.execBridgeToken || undefined,
+          gitToken: this.gitToken || undefined,
           taskBudget: this.taskBudget,
           jev: jev,
-          diagnosticTasksProvider: () => this.collectDiagnosableTasks()
+          diagnosticTasksProvider: () => this.collectDiagnosableTasks(),
+          scheduleStore: this.scheduleStore,
+          connectorStore: this.connectorStore,
+          councilStore: this.councilStore,
+          skillOps: this.buildSkillOps(),
+          memoryOps: this.buildMemoryOps(),
+          onSchedulesChanged: () => { this.loadAuxStores().catch(() => {}); }
         });
         const imageNames = attachments.map((item: ImageAttachment): string => item.name);
-        preparedRunId = transport!.prepareTurn(history, combinedInstructions, images, imageNames);
+        const readOnlyFlag = this.nextDiagnosisReadOnly;
+        this.nextDiagnosisReadOnly = false;
+        preparedRunId = transport!.prepareTurn(history, combinedInstructions, images, imageNames, threadId, readOnlyFlag);
       }
       this.inputNotice = '';
       this.resumingTurn = resume !== undefined;
@@ -4917,8 +5460,9 @@ struct Index {
     const request = this.approval;
     this.hasApproval = false;
     this.approvalConfirmPending = '';
+    this.approvalDigestOpen = false;
     if (approved && allowForTask) {
-      this.localTransport?.grantTurnAutoApprove();
+      this.localTransport?.grantTurnAutoApprove(this.session?.currentThread() ?? undefined);
     }
     if (approved && alwaysAllow && request.allowKey && canAlwaysAllowTool(request.toolName ?? '')) {
       const exists = this.alwaysAllowRules.some((r: AlwaysAllowRule) =>
@@ -5015,6 +5559,7 @@ struct Index {
     this.activeToolId = '';
     this.hasApproval = false;
     this.approvalConfirmPending = '';
+    this.approvalDigestOpen = false;
     this.hasClarification = false;
     this.clarificationDraft = '';
     this.isBusy = false;
@@ -5129,8 +5674,105 @@ struct Index {
     this.phaseStats = next;
   }
 
+  private handleBackgroundSessionEvent(event: SessionEvent): void {
+    const tid = event.threadId ?? '';
+    if (!tid) { return; }
+    const idx = this.tasks.findIndex((t: StoredTask) => t.threadId === tid);
+    if (idx < 0) { return; }
+    const task = this.tasks[idx];
+    const msgs = task.messages.slice();
+    const title = normalizeDisplayTaskTitle(task.title);
+    if (event.kind === SessionEventKind.TurnStarted) {
+      task.attentionState = 'running';
+      if (this.runningThreadIds.indexOf(tid) < 0) {
+        this.runningThreadIds = this.runningThreadIds.concat([tid]);
+      }
+    } else if (event.kind === SessionEventKind.AssistantDelta) {
+      const msgId = event.itemId || ('bg-assistant-' + tid);
+      const found = msgs.findIndex((m: ChatMessage) => m.id === msgId);
+      if (found >= 0) {
+        msgs[found] = {
+          id: msgs[found].id, role: msgs[found].role, title: msgs[found].title,
+          text: msgs[found].text + (event.text ?? ''), runId: msgs[found].runId
+        };
+      } else {
+        msgs.push({ id: msgId, role: MessageRole.Assistant, title: 'dda', text: event.text ?? '', runId: event.turnId });
+      }
+      task.messages = msgs;
+    } else if (event.kind === SessionEventKind.ToolCompleted) {
+      msgs.push({
+        id: event.itemId || ('bg-tool-' + Date.now()),
+        role: MessageRole.Tool,
+        title: event.toolName ? toolActionLabel(event.toolName) : '工具调用',
+        toolName: event.toolName,
+        text: event.text ?? '已完成',
+        status: event.outcomeClass === TOOL_OUTCOME_HARD_FAILURE ? 'failed' : 'ok',
+        outcomeClass: event.outcomeClass,
+        runId: event.turnId
+      });
+      task.messages = msgs;
+    } else if (event.kind === SessionEventKind.ApprovalRequired) {
+      const req: ApprovalRequest = {
+        id: event.requestId ?? event.id, command: event.command ?? '',
+        reason: event.reason ?? '请求执行受保护操作。', digest: event.digest,
+        toolName: event.toolName, riskLevel: event.riskLevel,
+        canAlwaysAllow: event.canAlwaysAllow, canAllowForTask: event.canAllowForTask, allowKey: event.allowKey
+      };
+      this.bgApprovals.set(tid, req);
+      task.attentionState = 'approval';
+      this.backgroundAttention = { threadId: tid, title: title, badge: '需授权', message: req.command.slice(0, 60) };
+      deliverWorkbenchNotice({
+        kind: 'approval_required', title: '后台任务等待审批', body: title + '：' + req.command.slice(0, 80),
+        threadId: tid, dedupeKey: req.id
+      }, this.notificationsEnabled).catch(() => {});
+    } else if (event.kind === SessionEventKind.ClarificationRequired) {
+      const creq: ClarificationRequest = {
+        id: event.requestId ?? event.id, question: event.question ?? event.text ?? '',
+        options: event.options ? event.options.slice() : []
+      };
+      this.bgClarifications.set(tid, creq);
+      task.attentionState = 'approval';
+      this.backgroundAttention = { threadId: tid, title: title, badge: '需澄清', message: creq.question.slice(0, 60) };
+      deliverWorkbenchNotice({
+        kind: 'clarification_required', title: '后台任务等待回答', body: title + '：' + creq.question.slice(0, 80),
+        threadId: tid, dedupeKey: creq.id
+      }, this.notificationsEnabled).catch(() => {});
+    } else if (event.kind === SessionEventKind.TurnCompleted || event.kind === SessionEventKind.Error) {
+      this.runningThreadIds = this.runningThreadIds.filter((id: string) => id !== tid);
+      task.incomplete = false;
+      task.attentionState = 'unseen';
+      const failed = event.kind === SessionEventKind.Error;
+      this.backgroundAttention = { threadId: tid, title: title, badge: failed ? '失败' : '已完成', message: event.text ?? '' };
+      const schedId = this.scheduleIdByThread.get(tid);
+      const schedRunId = this.scheduleRunIdByThread.get(tid);
+      if (schedId && schedRunId && this.scheduleStore) {
+        this.scheduleStore.markRunFinished(schedId, schedRunId, failed ? 'FAILED' : 'SUCCEEDED',
+          event.text ?? (failed ? '失败' : '已完成'), Date.now()).then(() => this.loadAuxStores()).catch(() => {});
+        this.scheduleIdByThread.delete(tid);
+        this.scheduleRunIdByThread.delete(tid);
+      }
+      deliverWorkbenchNotice({
+        kind: failed ? 'task_failed' : 'task_completed',
+        title: failed ? '后台任务失败' : '后台任务已完成',
+        body: title + '：' + (event.text ?? (failed ? '发生错误' : '执行完成')),
+        threadId: tid, dedupeKey: tid + ':' + (event.turnId ?? Date.now())
+      }, this.notificationsEnabled).catch(() => {});
+    }
+    task.updatedAtMs = Date.now();
+    const updatedTasks = this.tasks.slice();
+    updatedTasks[idx] = task;
+    this.tasks = updatedTasks;
+    this.queueSave();
+  }
+
   private handleSessionEvent(event: SessionEvent): void {
     projectSessionEventToRuntimeEvent(event, ++this.runtimeEventSeq);
+    const activeTid = this.session?.currentThread() ?? '';
+    if (event.threadId && activeTid && event.threadId !== activeTid &&
+      event.kind !== SessionEventKind.ConnectionChanged && event.kind !== SessionEventKind.ThreadStarted) {
+      this.handleBackgroundSessionEvent(event);
+      return;
+    }
     switch (event.kind) {
       case SessionEventKind.ConnectionChanged:
         this.connectionState = event.state ?? ConnectionState.Disconnected;
@@ -5246,6 +5888,7 @@ struct Index {
           allowKey: event.allowKey
         };
         this.approvalConfirmPending = '';
+        this.approvalDigestOpen = false;
         this.hasApproval = true;
         this.statusText = '等待确认';
         this.scheduleScrollToBottom(true);
@@ -5275,8 +5918,8 @@ struct Index {
             try { parsedSources = JSON.parse(event.webSourcesJson) as ToolWebSource[]; } catch (_) {}
           }
           const summaryStr = event.text ?? '';
-          const failedTool = summaryStr.indexOf('失败') >= 0 || summaryStr.indexOf('未匹配') >= 0 ||
-            summaryStr.indexOf('熔断') >= 0 || summaryStr.indexOf('用户已拒绝') >= 0;
+          const computedOutcome = event.outcomeClass ?? classifyHarmonyToolOutcome(event.toolName ?? '', '', summaryStr, event.errorCode);
+          const failedTool = computedOutcome === TOOL_OUTCOME_HARD_FAILURE;
           const idx = this.messages.findIndex((m: ChatMessage) => m.id === completedToolId);
           if (idx >= 0) {
             const target = this.messages[idx];
@@ -5285,7 +5928,7 @@ struct Index {
               role: target.role,
               text: target.text,
               title: target.title,
-              status: failedTool ? 'failed' : 'ok',
+              status: computedOutcome === TOOL_OUTCOME_BLOCKED ? 'denied' : (failedTool ? 'failed' : 'ok'),
               images: target.images,
               thinkingText: target.thinkingText,
               thinkingDurationMs: target.thinkingDurationMs,
@@ -5295,7 +5938,10 @@ struct Index {
               durationMs: computedDuration,
               networkTarget: event.networkTarget ?? target.networkTarget,
               webSources: parsedSources ?? target.webSources,
-              modelLabel: target.modelLabel
+              modelLabel: target.modelLabel,
+              outcomeClass: computedOutcome,
+              errorCode: event.errorCode ?? target.errorCode,
+              subagentLabel: event.subagentLabel ?? target.subagentLabel
             };
             const nextMsgs = this.messages.slice();
             nextMsgs[idx] = updated;
@@ -5422,12 +6068,92 @@ struct Index {
     this.queueSave();
   }
 
+  private extractAndRecordTurnExperiences(): void {
+    try {
+      let lastUserIdx = -1;
+      for (let i = this.messages.length - 1; i >= 0; i -= 1) {
+        if (this.messages[i].role === MessageRole.User) {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      if (lastUserIdx < 0) { return; }
+      const userPrompt = this.messages[lastUserIdx].text ?? '';
+      let taintedByWeb = false;
+      const observations: TurnToolObservationInput[] = [];
+      for (let i = lastUserIdx + 1; i < this.messages.length; i += 1) {
+        const msg = this.messages[i];
+        if (msg.role !== MessageRole.Tool) { continue; }
+        const tName = (msg.toolName ?? '').toLowerCase();
+        if (tName.indexOf('web_') >= 0 || tName.indexOf('browser_') >= 0 || tName.indexOf('network') >= 0) {
+          taintedByWeb = true;
+        }
+        const status = msg.status === 'failed' || msg.status === 'error' ? 'failed' :
+          msg.status === 'blocked' ? 'blocked' : 'ok';
+        observations.push({
+          tool: msg.toolName ?? '',
+          command: msg.title && (tName.indexOf('command') >= 0 || tName.indexOf('shell') >= 0 || tName.indexOf('exec') >= 0)
+            ? msg.title : undefined,
+          status: status,
+          errorText: status === 'failed' ? (msg.text ?? '').slice(0, 120) : undefined
+        });
+      }
+      const drafts = extractTurnReusableExperiences(
+        this.projectId,
+        this.projectName,
+        userPrompt,
+        taintedByWeb,
+        observations
+      );
+      if (drafts.length === 0) { return; }
+      const existingInputs: MemoryCandidateInput[] = this.experiences.map((e: StoredExperience): MemoryCandidateInput => ({
+        id: e.id, statement: e.statement, scope: e.scope, status: e.status
+      }));
+      let changed = false;
+      let nextList = this.experiences.slice();
+      for (let i = 0; i < drafts.length; i += 1) {
+        const draft = drafts[i];
+        const norm = draft.statement.trim().toLowerCase();
+        const duplicate = nextList.some((e: StoredExperience) =>
+          e.status === 'ACTIVE' && e.statement.trim().toLowerCase() === norm);
+        if (duplicate) { continue; }
+        const verified = verifyMemoryCandidate(draft.statement, draft.scope, 'TURN_EXTRACTOR', taintedByWeb, existingInputs, Date.now());
+        if (!verified.ok) { continue; }
+        const entry: StoredExperience = {
+          id: 'exp-auto-' + Date.now() + '-' + i,
+          kind: draft.kind === 'SKILL' ? 'SKILL' : 'MEMORY',
+          statement: draft.statement,
+          scope: draft.scope,
+          confidence: draft.confidence,
+          sensitivity: 'INTERNAL',
+          status: verified.conflictWithId ? 'CONFLICT' : 'ACTIVE',
+          version: 1,
+          projectId: draft.kind === 'SKILL' ? this.projectId : undefined,
+          sourceRunId: this.activeRunId || undefined,
+          updatedAtMs: Date.now(),
+          expiresAtMs: verified.expiresAtMs,
+          conflictWithId: verified.conflictWithId
+        };
+        nextList = [entry].concat(nextList);
+        existingInputs.push({ id: entry.id, statement: entry.statement, scope: entry.scope, status: entry.status });
+        changed = true;
+      }
+      if (changed) {
+        this.experiences = nextList;
+        this.queueSave();
+      }
+    } catch (_) {}
+  }
+
   private async settleLocalTurn(completed: boolean): Promise<void> {
     const session = this.session;
     const thread = session?.currentThread();
     const sequence = this.sendSequence;
     const sendQueued = completed && !this.resumingTurn;
     await this.refreshCheckpoint(completed);
+    if (completed) {
+      this.extractAndRecordTurnExperiences();
+    }
     if (!this.pageActive || session !== this.session || thread !== this.session?.currentThread() ||
       sequence !== this.sendSequence) { return; }
     this.queueSave();

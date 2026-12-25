@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { cordisPlugin } from './plugins/cordis-plugin.mjs';
 import {
+  aggregateCrossTaskRsi,
   collectTaskDiagnosticBundle,
   listDiagnosableTasks,
   readTaskDiagnosticEventDetail,
@@ -33,6 +34,7 @@ export const DIAGNOSTICS_TOOL_NAMES = Object.freeze([
   'diagnostics.get_event_detail',
   'diagnostics.read_process_log',
   'diagnostics.read_host_logs',
+  'diagnostics.aggregate_rsi',
   'diagnostics.diagnose_task'
 ]);
 
@@ -41,7 +43,8 @@ export const DIAGNOSTICS_READONLY_SUBAGENT_TOOLS = Object.freeze([
   'diagnostics.inspect_task',
   'diagnostics.get_event_detail',
   'diagnostics.read_process_log',
-  'diagnostics.read_host_logs'
+  'diagnostics.read_host_logs',
+  'diagnostics.aggregate_rsi'
 ]);
 
 const prioritizeBundleKeys = (bundle) => {
@@ -477,6 +480,24 @@ export function createDiagnosisSubagentCoordinator({
     maxLines: input.maxLines
   }));
 
+  const aggregateRsi = async (input = {}) => {
+    const workspaceOnly = input.workspaceOnly === true;
+    const sinceDays = Number.isInteger(input.sinceDays) ? Math.min(Math.max(1, input.sinceDays), 365) : undefined;
+    const limit = Number.isInteger(input.limit) ? Math.min(Math.max(1, input.limit), 100) : undefined;
+    const circuitKey = buildTargetCircuitKey('diagnostics.aggregate_rsi', {
+      workspaceOnly,
+      limit: limit ?? 30,
+      sinceDays: sinceDays ?? 0
+    });
+    return withTargetCircuitBreaker('diagnostics.aggregate_rsi', circuitKey, async () =>
+      toJsonSafeDiagnosticOutput(await aggregateCrossTaskRsi({
+        ...stores,
+        workspaceRoot: workspaceOnly ? stores.workspaceRoot : undefined,
+        ...(limit !== undefined ? { limit } : {}),
+        ...(sinceDays !== undefined ? { sinceMs: Date.now() - sinceDays * 86_400_000 } : {})
+      })));
+  };
+
   const resolveAutoDepth = (bundle) => {
     if (bundle?.evidenceAssessment?.level !== 'CONFIRMED') return 'deep';
     const signals = Array.isArray(bundle?.preliminarySignals) ? bundle.preliminarySignals : [];
@@ -731,6 +752,7 @@ export function createDiagnosisSubagentCoordinator({
     getEventDetail,
     readProcessLog,
     readHostLogs,
+    aggregateRsi,
     diagnoseTask
   };
 }
@@ -801,6 +823,16 @@ export const DIAGNOSTICS_READ_HOST_LOGS_SCHEMA = Object.freeze({
   }
 });
 
+export const DIAGNOSTICS_AGGREGATE_RSI_SCHEMA = Object.freeze({
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    workspaceOnly: { type: 'boolean' },
+    limit: { type: 'integer', minimum: 1, maximum: 100 },
+    sinceDays: { type: 'integer', minimum: 1, maximum: 365 }
+  }
+});
+
 export const DIAGNOSTICS_DIAGNOSE_TASK_SCHEMA = Object.freeze({
   type: 'object',
   additionalProperties: false,
@@ -867,6 +899,15 @@ export function registerDiagnosisTools(toolRegistry, coordinator) {
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     handler: (input) => coordinator.readHostLogs(input)
+  });
+
+  toolRegistry.register({
+    name: 'diagnostics.aggregate_rsi',
+    description: 'Aggregate recurring error codes, failure tools, high-turn path anomalies, and ranked systemic RSI (Recursive Self-Improvement) backlog items across multiple local DDA tasks. Strictly read-only and redacted; never enables skills or modifies runtime policy automatically.',
+    inputSchema: DIAGNOSTICS_AGGREGATE_RSI_SCHEMA,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: (input) => coordinator.aggregateRsi(input)
   });
 
   toolRegistry.register({

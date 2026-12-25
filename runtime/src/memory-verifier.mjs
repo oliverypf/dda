@@ -77,7 +77,13 @@ export class MemoryVerifier {
       if (candidate.key !== undefined) {
         const keyIdentity = memoryLessonKey(candidate);
         const prior = existingByKey.get(keyIdentity);
-        if (prior && normalize(prior.statement) !== normalize(statement)) codes.push('CONFLICTING_MEMORY');
+        const intentionalSupersession = Boolean(
+          prior
+          && typeof prior.memoryId === 'string'
+          && prior.memoryId.length > 0
+          && candidate.supersedesMemoryId === prior.memoryId
+        );
+        if (prior && !intentionalSupersession && normalize(prior.statement) !== normalize(statement)) codes.push('CONFLICTING_MEMORY');
       }
       const result = {
         ...clone(candidate),

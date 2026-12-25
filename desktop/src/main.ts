@@ -37,10 +37,12 @@ import ShieldCheck from 'lucide/dist/esm/icons/shield-check.mjs';
 import Square from 'lucide/dist/esm/icons/square.mjs';
 import TerminalSquare from 'lucide/dist/esm/icons/square-terminal.mjs';
 import Trash2 from 'lucide/dist/esm/icons/trash-2.mjs';
+import TriangleAlert from 'lucide/dist/esm/icons/triangle-alert.mjs';
 import Waypoints from 'lucide/dist/esm/icons/waypoints.mjs';
 import UserRound from 'lucide/dist/esm/icons/user-round.mjs';
 import XCircle from 'lucide/dist/esm/icons/circle-x.mjs';
 import replaceElement from 'lucide/dist/esm/replaceElement.mjs';
+import { sanitizeInlineDiagramSvg } from './ui/mermaid-svg';
 import { VERIFICATION_FAILURE_REASON, isConversationTimelineItem } from './domain/timeline-visibility';
 import {
   mergeChronologicalHistoryEvents,
@@ -206,14 +208,20 @@ import { copyTimelineText, createTimelineCopyController } from './ui/timeline-co
 import { ComputerAccessController } from './domain/computer-access-controller';
 import { createComputerAccessControls } from './ui/computer-access-controls';
 import { ACCESS_PILL_ON, ACCESS_PILL_OFF, ACCESS_COMPOSER_NOTE_ON } from './domain/computer-access';
-import { approvalReasonLabels, approvalPreviewText, presentsCommandAuthorization, approvalReviewTitle, approvalRiskLabel, approvalHasDetectedRisk, approvalPreviewTitle, approvalReviewBlock, formatApprovalNetworkUrl, isNetworkReview } from './domain/approval-review';
+import { approvalReasonLabels, approvalPreviewText, approvalRiskLabel, approvalHasDetectedRisk, approvalRequiresSecondConfirmation, approvalPreviewTitle, approvalReviewBlock, formatApprovalCommandDisplay, formatApprovalDiffHtml, formatApprovalNetworkUrl, isNetworkReview } from './domain/approval-review';
 import { clarificationCardHtml, clarificationFailureText, clarificationFromPayload, clarificationReply, clarificationRunEnded, type ClarificationView } from './domain/clarification';
 import { describeExecutionRecord } from './domain/execution-record-copy';
 import {
   buildDiagnosisFixTaskPrompt,
+  buildDiagnosisRsiTaskPrompt,
+  buildRsiMemoryProposalFromReport,
+  buildRsiMemoryProposalFromSuggestion,
+  buildRsiSkillDraftFromReport,
+  buildRsiSkillDraftFromSuggestion,
   buildTaskDiagnosisDisplayPrompt,
   buildTaskDiagnosisPrompt,
   extractDiagnosisReportShortcuts,
+  formatRsiOffloopCandidateCard,
   diagnosisThreadErrorBadge,
   diagnosisThreadStateBadge,
   filterDiagnosableThreads,
@@ -229,7 +237,13 @@ import {
   type TaskDiagnosisDepth,
   type TaskDiagnosisFilter
 } from './domain/task-diagnosis';
-import type { TaskDiagnosticPreview, ThreadDiagnosticErrorSummary } from './domain/models';
+import type {
+  TaskDiagnosticPreview,
+  TaskDiagnosticRsiCohortItem,
+  TaskDiagnosticRsiSuggestion,
+  TaskDiagnosticRsiSummaryResponse,
+  ThreadDiagnosticErrorSummary
+} from './domain/models';
 
 type IconNode = [tag: string, attrs: Record<string, string>][];
 
@@ -540,6 +554,7 @@ document.addEventListener('scroll', (event) => {
       transcriptStick = transcriptDistanceFromBottom(target) <= transcriptBottomTolerance;
       if (transcriptStick !== previousStick) {
         recordTranscriptStickTrace(transcriptStick ? 'scroll-bottom' : 'scroll-away', target);
+        syncApprovalBanner();
       }
     }
   } else if (target.classList?.contains('context-panel')) {
@@ -1065,8 +1080,7 @@ const switchSession = (clientSessionId: string): boolean => {
   sessionController.pruneIdleDrafts(target.clientSessionId);
   target.model = sharedProjection(target.model, selected.model);
   installScopedState(target);
-  approvalConfirmation?.close();
-  approvalConfirmation = undefined;
+  inlineApprovalConfirmation = undefined;
   historyView = undefined;
   historyRenderSerial++;
   activePage = 'workbench';
@@ -1109,7 +1123,6 @@ const switchSession = (clientSessionId: string): boolean => {
   flushContextPanelImmediate();
   revealLatestTranscript();
   if (!needsWorkspaceSync) flushFollowUp(clientSessionId);
-  maybePresentCommandAuthorization();
   return true;
 };
 
@@ -1172,8 +1185,7 @@ const parkForNewDraft = (workspaceOverride?: {
   // Repeated "new task" clicks must not stack up empty drafts in the rail.
   sessionController.pruneIdleDrafts(draft.clientSessionId);
   installScopedState(draft);
-  approvalConfirmation?.close();
-  approvalConfirmation = undefined;
+  inlineApprovalConfirmation = undefined;
   historyView = undefined;
   historyRenderSerial++;
   activePage = 'workbench';
@@ -1766,6 +1778,10 @@ let taskDiagnosisErrorMap: Record<string, ThreadDiagnosticErrorSummary> = {};
 let taskDiagnosisErrorIndexLoading = false;
 let taskDiagnosisErrorIndexSerial = 0;
 let taskDiagnosisLaunching = false;
+let taskDiagnosisRsiSummaryLoading = false;
+let taskDiagnosisRsiSummaryError = '';
+let taskDiagnosisRsiSummary: TaskDiagnosticRsiSummaryResponse | undefined;
+let taskDiagnosisRsiSummarySerial = 0;
 
 const filteredDiagnosisThreads = (): HarnessReadModel['threads'] => filterDiagnosableThreads(model.threads, {
   filter: taskDiagnosisFilter,
@@ -1786,7 +1802,8 @@ const renderTaskDiagnosisFilterTabsHtml = (): string => {
     `<button type="button" class="diagnosis-filter-tab ${taskDiagnosisFilter === 'errors' ? 'active' : ''}" data-action="diagnosis-filter" data-filter="errors" title="筛选所有失败或执行过程中出现错误（硬失败、子Agent失败、验证失败、历史失败运行等）的任务">含错误 (${errorCount}${scanningSuffix})</button>`,
     `<button type="button" class="diagnosis-filter-tab ${taskDiagnosisFilter === 'attention' ? 'active' : ''}" data-action="diagnosis-filter" data-filter="attention">失败与异常 (${attentionCount}${scanningSuffix})</button>`,
     `<button type="button" class="diagnosis-filter-tab ${taskDiagnosisFilter === 'error_code' ? 'active' : ''}" data-action="diagnosis-filter" data-filter="error_code" title="列出各错误码出现的任务数，点击错误码筛选对应任务">按错误码 (${errorCodeCounts.length}${scanningSuffix})</button>`,
-    `<button type="button" class="diagnosis-filter-tab ${taskDiagnosisFilter === 'current_project' ? 'active' : ''}" data-action="diagnosis-filter" data-filter="current_project">当前项目</button>`
+    `<button type="button" class="diagnosis-filter-tab ${taskDiagnosisFilter === 'current_project' ? 'active' : ''}" data-action="diagnosis-filter" data-filter="current_project">当前项目</button>`,
+    `<button type="button" class="diagnosis-filter-tab ${taskDiagnosisFilter === 'rsi_cohort' ? 'active' : ''}" data-action="diagnosis-filter" data-filter="rsi_cohort" title="跨多个本地任务聚合高频复发错误码与系统性 RSI 改进榜">RSI 聚合</button>`
   ].join('');
 };
 
@@ -1868,7 +1885,69 @@ const syncTaskDiagnosisList = (): void => {
   syncRegionContent(host, renderTaskDiagnosisListHtml(), historyIcons);
 };
 
+const renderRsiLandingButtonsHtml = (
+  _item: TaskDiagnosticRsiSuggestion | TaskDiagnosticRsiCohortItem,
+  source: 'preview' | 'cohort',
+  index: number
+): string => {
+  const canPersist = desktopBridge.isNative();
+  return `<div class="diagnosis-rsi-actions" aria-label="RSI 受控落地操作">
+    <button type="button" class="diagnosis-rsi-action-btn" data-action="rsi-card-start-task" data-rsi-source="${source}" data-rsi-index="${index}" title="在新建草稿中预填系统性 RSI 演进任务提示词">演进任务</button>
+    <button type="button" class="diagnosis-rsi-action-btn" data-action="rsi-card-save-skill" data-rsi-source="${source}" data-rsi-index="${index}" ${canPersist ? '' : 'disabled'} title="保存为默认停用的待人工审核 Skill 草稿（不会自动启用）">待审 Skill</button>
+    <button type="button" class="diagnosis-rsi-action-btn" data-action="rsi-card-propose-memory" data-rsi-source="${source}" data-rsi-index="${index}" ${canPersist ? '' : 'disabled'} title="提交 PROPOSED 待人工审核记忆提案（不会自动激活）">提议记忆</button>
+    <button type="button" class="diagnosis-rsi-action-btn" data-action="rsi-card-copy-offloop" data-rsi-source="${source}" data-rsi-index="${index}" title="复制脱敏 Offloop 候选评审卡片">复制 Offloop</button>
+  </div>`;
+};
+
+const renderRsiCohortPanelHtml = (): string => {
+  const summary = taskDiagnosisRsiSummary;
+  const backlog = summary?.rsiBacklog ?? [];
+  const topCodes = summary?.topErrorCodes ?? [];
+  return `
+    <div class="diagnosis-preview-card diagnosis-rsi-cohort" data-region="diagnosis-rsi-cohort">
+      <div class="diagnosis-preview-head">
+        <div>
+          <span class="eyebrow">跨任务 RSI 聚合复盘</span>
+          <h3>高频复发故障与系统性改进榜</h3>
+          <small>按影响任务数与收益分排序 · 严格只读 · 人工审阅闸</small>
+        </div>
+        ${summary?.summaryMarkdown ? '<button class="secondary-button diagnosis-copy-offline" type="button" data-action="diagnosis-copy-rsi-summary" title="复制完整脱敏跨任务 RSI 聚合报告"><i data-lucide="copy"></i><span>复制聚合报告</span></button>' : ''}
+      </div>
+      ${taskDiagnosisRsiSummaryLoading
+        ? '<div class="diagnosis-preview-status"><i data-lucide="loader-circle" class="spin"></i><span>正在跨多个本地任务聚合错误码与 RSI 建议…</span></div>'
+        : taskDiagnosisRsiSummaryError
+          ? `<div class="diagnosis-preview-error" role="alert">${escapeHtml(taskDiagnosisRsiSummaryError)}</div>`
+          : summary
+            ? `<div class="diagnosis-preview-metrics">
+                <strong>扫描 ${summary.scannedThreadCount} 任务 · 分析 ${summary.analyzedThreadCount} 任务 · 含错 ${summary.errorThreadCount} · 高轮次 ${summary.highTurnThreadCount} · 硬失败 ${summary.totalHardFailures}</strong>
+                ${summary.topRsiShortNote ? `<div class="diagnosis-rsi-handtype" data-region="diagnosis-rsi-cohort-short"><strong>优先手打 RSI（≤50字）</strong><span>${escapeHtml(summary.topRsiShortNote)}</span></div>` : ''}
+                ${topCodes.length > 0 ? `<div class="diagnosis-rsi-cohort-codes" aria-label="高频复发错误码">${topCodes.slice(0, 8).map((entry) => `<span class="diagnosis-rsi-cohort-code" title="${escapeHtml(`${entry.code}：影响 ${entry.threadCount} 任务，累计 ${entry.occurrenceCount} 次`)}">${escapeHtml(entry.code)} · ${entry.threadCount}任务/${entry.occurrenceCount}次</span>`).join('')}</div>` : ''}
+                ${backlog.length > 0
+                  ? `<ul class="diagnosis-rsi-list">${backlog.slice(0, 8).map((item, idx) => `<li>
+                      <span class="diagnosis-rsi-tag diagnosis-rsi-${escapeHtml(item.priority.toLowerCase())}">${escapeHtml(item.dimensionLabel || item.dimension)}</span>
+                      <div class="diagnosis-rsi-copy">
+                        <strong>${escapeHtml(item.title)}</strong>
+                        <div class="diagnosis-rsi-cohort-meta">
+                          <span>影响 ${item.affectedThreadCount} 任务</span>
+                          <span>·</span>
+                          <span>收益分 ${item.impactScore}</span>
+                          ${item.alreadyCoveredBySkill?.enabled ? `<span class="diagnosis-rsi-covered-badge">已覆盖：${escapeHtml(item.alreadyCoveredBySkill.name)}</span>` : ''}
+                        </div>
+                        <span>${escapeHtml(item.suggestion)}</span>
+                        ${item.verificationProbe ? `<small>最小验证：${escapeHtml(item.verificationProbe)}</small>` : ''}
+                        ${renderRsiLandingButtonsHtml(item, 'cohort', idx)}
+                      </div>
+                    </li>`).join('')}</ul>`
+                  : '<div class="diagnosis-preview-status"><span>近期任务未见重复系统性故障或高轮次路径异常。</span></div>'}
+              </div>`
+            : `<div class="diagnosis-preview-status"><span>${desktopBridge.isNative() ? '点击“RSI 聚合”刷新跨任务复盘榜单' : 'Web 预览模式暂不支持跨任务扫描'}</span></div>`}
+    </div>`;
+};
+
 const renderTaskDiagnosisPreviewHtml = (): string => {
+  if (taskDiagnosisFilter === 'rsi_cohort') {
+    return renderRsiCohortPanelHtml();
+  }
   const selectedThread = model.threads.find((item) => item.id === taskDiagnosisSelectedThreadId);
   if (!selectedThread && !taskDiagnosisSelectedRunId) {
     return '<div class="diagnosis-preview-empty">请先在左侧选择要定位根因的任务。</div>';
@@ -1904,12 +1983,14 @@ const renderTaskDiagnosisPreviewHtml = (): string => {
                     <span class="diagnosis-rsi-meta">系统性防复发 · 仅供审阅</span>
                   </div>
                   ${summary.rsiShortNote ? `<div class="diagnosis-rsi-handtype" data-region="diagnosis-rsi-short"><strong>手打 RSI 改进（≤50字）</strong><span>${escapeHtml(summary.rsiShortNote)}</span></div>` : ''}
-                  <ul class="diagnosis-rsi-list">${rsiItems.map((item) => `<li>
+                  <ul class="diagnosis-rsi-list">${rsiItems.map((item, idx) => `<li>
                     <span class="diagnosis-rsi-tag diagnosis-rsi-${escapeHtml(item.priority.toLowerCase())}">${escapeHtml(item.dimensionLabel || item.dimension)}</span>
                     <div class="diagnosis-rsi-copy">
                       <strong>${escapeHtml(item.title)}</strong>
+                      ${item.alreadyCoveredBySkill?.enabled ? `<div class="diagnosis-rsi-cohort-meta"><span class="diagnosis-rsi-covered-badge">已覆盖：${escapeHtml(item.alreadyCoveredBySkill.name)}</span></div>` : ''}
                       <span>${escapeHtml(item.suggestion)}</span>
                       ${item.verificationProbe ? `<small>最小验证：${escapeHtml(item.verificationProbe)}</small>` : ''}
+                      ${renderRsiLandingButtonsHtml(item, 'preview', idx)}
                     </div>
                   </li>`).join('')}</ul>
                 </div>` : ''}
@@ -2100,7 +2181,32 @@ const loadTaskDiagnosisConfiguredModels = async (): Promise<void> => {
   }
 };
 
-const openTaskDiagnosisModal = async (options: { threadId?: string; runId?: string } = {}): Promise<void> => {
+const loadTaskDiagnosisRsiSummary = async (options: { force?: boolean } = {}): Promise<void> => {
+  if (!desktopBridge.isNative()) {
+    taskDiagnosisRsiSummaryLoading = false;
+    syncTaskDiagnosisPreview();
+    return;
+  }
+  if (taskDiagnosisRsiSummaryLoading && !options.force) return;
+  const serial = ++taskDiagnosisRsiSummarySerial;
+  taskDiagnosisRsiSummaryLoading = true;
+  taskDiagnosisRsiSummaryError = '';
+  syncTaskDiagnosisPreview();
+  try {
+    const result = await desktopBridge.diagnoseRsiSummary({ limit: 30 });
+    if (serial !== taskDiagnosisRsiSummarySerial || !taskDiagnosisVisible) return;
+    taskDiagnosisRsiSummary = result;
+    taskDiagnosisRsiSummaryLoading = false;
+    syncTaskDiagnosisPreview();
+  } catch (error) {
+    if (serial !== taskDiagnosisRsiSummarySerial || !taskDiagnosisVisible) return;
+    taskDiagnosisRsiSummaryLoading = false;
+    taskDiagnosisRsiSummaryError = `跨任务 RSI 聚合失败：${compactError(error)}`;
+    syncTaskDiagnosisPreview();
+  }
+};
+
+const openTaskDiagnosisModal = async (options: { threadId?: string; runId?: string; initialFilter?: TaskDiagnosisFilter } = {}): Promise<void> => {
   taskDiagnosisVisible = true;
   taskDiagnosisErrorCode = '';
   taskDiagnosisQuery = '';
@@ -2125,7 +2231,8 @@ const openTaskDiagnosisModal = async (options: { threadId?: string; runId?: stri
     }
   }
   const hasAttention = model.threads.some((thread) => isAttentionThread(thread, taskDiagnosisErrorMap[thread.id]));
-  taskDiagnosisFilter = preferredThreadId ? 'all' : (hasAttention ? 'attention' : 'all');
+  taskDiagnosisFilter = options.initialFilter
+    ?? (preferredThreadId ? 'all' : (hasAttention ? 'attention' : 'all'));
   const candidates = filteredDiagnosisThreads();
   const initialThreadId = preferredThreadId && model.threads.some((item) => item.id === preferredThreadId)
     ? preferredThreadId
@@ -2139,7 +2246,9 @@ const openTaskDiagnosisModal = async (options: { threadId?: string; runId?: stri
       void loadTaskDiagnosisConfiguredModels();
     }
   }
-  if (initialThreadId || taskDiagnosisSelectedRunId) {
+  if (taskDiagnosisFilter === 'rsi_cohort') {
+    void loadTaskDiagnosisRsiSummary({ force: true });
+  } else if (initialThreadId || taskDiagnosisSelectedRunId) {
     void loadTaskDiagnosisPreview(initialThreadId, taskDiagnosisSelectedRunId);
   }
 };
@@ -2149,9 +2258,12 @@ const closeTaskDiagnosisModal = (): void => {
   taskDiagnosisLaunching = false;
   taskDiagnosisPreviewLoading = false;
   taskDiagnosisErrorIndexLoading = false;
+  taskDiagnosisRsiSummaryLoading = false;
   taskDiagnosisErrorIndexSerial++;
+  taskDiagnosisRsiSummarySerial++;
   taskDiagnosisNotice = '';
   taskDiagnosisPreviewError = '';
+  taskDiagnosisRsiSummaryError = '';
   taskDiagnosisImages = [];
   render();
 };
@@ -3632,7 +3744,7 @@ const experiencePlacement = (memory: { key?: string; kind?: string; statement?: 
   if (/^pitfall:terminal:(?!(?:EXTERNAL_EVIDENCE_MISSING|ROLE_BINDING_BLOCKED)\b)/.test(key)
     || /曾因\s+(?!(?:EXTERNAL_EVIDENCE_MISSING|ROLE_BINDING_BLOCKED)\b)[A-Z][A-Z0-9_]+\s+未完成/u.test(statement)) return 'skip';
   if (/\.codex-tmp/i.test(key) || /\.codex-tmp/i.test(statement)) return 'skip';
-  if (kind === 'SKILL' || /^(?:workflow:cmd:|workflow:skip:|workflow:timeout:|project:files:)/.test(key) || /^(?:项目命令经验|本轮经验|构建时限经验|项目改动经验)/.test(statement)) return 'skill';
+  if (kind === 'SKILL' || /^(?:workflow:cmd:|workflow:playbook:|workflow:project-playbook|workflow:skip:|workflow:timeout:|project:files:|recovery:cmd:|recovery:patch:|correction:project:)/.test(key) || /^(?:项目命令经验|项目工作流经验|项目综合手册|排障恢复经验|项目纠偏经验|本轮经验|构建时限经验|项目改动经验)/.test(statement)) return 'skill';
   return 'memory';
 };
 const reviewableExperiences = (): DisplayMemory[] => experienceMemories().filter((memory) => experiencePlacement(memory) !== 'skip');
@@ -3652,11 +3764,16 @@ const skillProjectName = (memory: { workspacePath?: string }): string => {
 };
 const experienceTitle = (memory: DisplayMemory): string => {
   const placement = experiencePlacement(memory);
+  const key = memory.key ?? '';
   if (placement === 'skill') {
     const name = skillProjectName(memory);
+    if (key.startsWith('recovery:')) return name ? `${name} 的排障恢复技能` : '一条排障恢复技能';
+    if (key.startsWith('workflow:playbook:') || key === 'workflow:project-playbook') return name ? `${name} 的标准工作流技能` : '一条标准工作流技能';
+    if (key.startsWith('correction:project:')) return name ? `${name} 的项目纠偏规则` : '一条项目纠偏规则';
     return name ? `${name} 的一条技能` : '一条项目技能';
   }
   if (placement === 'skip') return '一次性临时命令';
+  if (key.startsWith('preference:') || key.startsWith('correction:')) return '用户偏好与纠偏记忆';
   return '供以后参考的一条记忆';
 };
 const syncExperienceNavCount = (): void => {
@@ -4778,71 +4895,133 @@ const approvalReasonsHtml = (approval: ApprovalReadModel): string => {
     : '';
 };
 
-const approvalConfirmationDetails = (approval: ApprovalReadModel): string => `
-  ${approvalReasonsHtml(approval)}
-  <strong>${escapeHtml(approvalPreviewTitle(approval))}</strong>
-  <pre>${escapeHtml(approvalPreviewText(approval).text)}</pre>
-  ${approval.requestDigest ? `<p class="approval-meta">动作摘要 ${escapeHtml(approval.requestDigest)}</p>` : ''}`;
-
-const commandApprovalScopeText = '为当前工作区保存授权。命令、参数和工作目录一致时可自动批准，强制复核仍会提示。';
+const renderApprovalPreviewBody = (approval: ApprovalReadModel, preview: { text: string; truncated: boolean; missing: boolean }, previewTitle: string): string => {
+  const escapedTitle = escapeHtml(previewTitle);
+  if (preview.missing) {
+    return `<div class="approval-preview approval-preview-missing"><strong>${escapedTitle}</strong><pre>${escapeHtml(preview.text)}</pre></div>`;
+  }
+  const hasFileDiff = approval.filePreviewKind === 'DIFF' && typeof approval.filePreview === 'string';
+  if (hasFileDiff) {
+    const targetLine = `写入文件：${approval.path || '未提供路径'}`;
+    const sizeLine = typeof approval.contentBytes === 'number' ? ` · ${approval.contentBytes} 字节` : '';
+    const diffBody = approval.filePreview
+      ? formatApprovalDiffHtml(approval.filePreview, escapeHtml)
+      : escapeHtml('内容无变化');
+    return `<details class="approval-preview approval-diff-preview" open><summary>${escapedTitle}${preview.truncated ? '（预览已截断）' : ''}</summary><div class="approval-diff-meta">${escapeHtml(targetLine + sizeLine)}</div><pre><code>${diffBody}</code></pre></details>`;
+  }
+  if (!isNetworkReview(approval) && typeof approval.commandPreview === 'string' && approval.commandPreview.trim() === preview.text.trim()) {
+    const formatted = formatApprovalCommandDisplay(approval.commandPreview);
+    if (formatted.commandLine) {
+      const cwdBadge = formatted.cwd ? `<span class="approval-command-cwd">目录：${escapeHtml(formatted.cwd)}</span>` : '';
+      return `<details class="approval-preview" open><summary>${escapedTitle}${preview.truncated ? '（预览已截断）' : ''}</summary>${cwdBadge}<pre class="approval-command-line"><code>$ ${escapeHtml(formatted.commandLine)}</code></pre><details class="approval-raw-argv"><summary>查看原始参数 (JSON)</summary><pre>${escapeHtml(formatted.rawJson)}</pre></details></details>`;
+    }
+  }
+  return `<details class="approval-preview" open><summary>${escapedTitle}${preview.truncated ? '（预览已截断）' : ''}</summary><pre>${escapeHtml(preview.text)}</pre></details>`;
+};
 
 const renderApprovalCard = (approval: ApprovalReadModel): string => {
   const requested = approval.state === 'REQUESTED';
-  const title = approvalCardTitle(approval);
+  const isDanger = approvalHasDetectedRisk(approval);
+  const confirmingInline = requested && inlineApprovalConfirmation?.requestId === approval.requestId;
+  const title = requested
+    ? (isDanger ? '检测到风险，需确认操作' : '等待确认操作')
+    : approvalCardTitle(approval);
   const subagentLabel = approval.subagentName || approval.subagentId;
   const subagentBadge = subagentLabel
     ? `<span class="approval-subagent-badge">子代理: ${escapeHtml(subagentLabel)}${approval.worktreeBranch ? ` · ${escapeHtml(approval.worktreeBranch)}` : ''}</span>`
     : '';
   const cancelled = approval.state === 'CANCELLED' ? ' approval-cancelled' : '';
+  const toneClass = requested ? (isDanger ? ' approval-card-danger' : ' approval-card-review') : '';
   const preview = approvalPreviewText(approval);
-  const previewTitle = escapeHtml(approvalPreviewTitle(approval));
-  const previewText = escapeHtml(preview.text);
+  const previewTitle = approvalPreviewTitle(approval);
   const blocked = requested ? approvalReviewBlock(approval) : '';
   const approvalToolLabel = approval.toolName ? toolDisplayLabel(approval.toolName) : toolDisplayLabel(approval.capability);
   const networkApprovalUrl = isNetworkReview(approval) || Boolean(approval.host || approval.networkUrl)
     ? formatApprovalNetworkUrl(approval)
     : '';
   const showFilePath = Boolean(approval.path) && !networkApprovalUrl;
+  const pending = pendingApprovalResolutions.has(approval.requestId);
   return `
-    <article class="approval-card${cancelled}" data-approval-id="${escapeHtml(approval.requestId)}" role="alert" aria-live="assertive">
-      <div class="approval-title"><i data-lucide="circle-alert"></i><strong>${title}</strong>${subagentBadge}</div>
+    <article class="approval-card${toneClass}${cancelled}" data-approval-id="${escapeHtml(approval.requestId)}" role="alert" aria-live="assertive">
+      <div class="approval-title"><i data-lucide="${isDanger ? 'triangle-alert' : 'circle-alert'}"></i><strong>${escapeHtml(title)}</strong>${subagentBadge}</div>
       ${approvalCellDetailsHtml(approval)}
       <div class="approval-detail"><strong>${escapeHtml(approvalToolLabel)}</strong>${approval.command ? ` · 命令：${escapeHtml(approval.command)}` : ''}${showFilePath ? ` · 路径：${escapeHtml(approval.path!)}` : ''}${approval.cwd ? ` · 工作目录：${escapeHtml(approval.cwd)}` : ''}${networkApprovalUrl ? ` · ${escapeHtml((approval.method ?? 'GET').toUpperCase())} ${escapeHtml(networkApprovalUrl)}` : ''}</div>
-      ${preview.missing
-        ? `<div class="approval-preview approval-preview-missing"><strong>${previewTitle}</strong><pre>${previewText}</pre></div>`
-        : `<details class="approval-preview" open><summary>${previewTitle}${preview.truncated ? '（预览已截断）' : ''}</summary><pre>${previewText}</pre></details>`}
+      ${renderApprovalPreviewBody(approval, preview, previewTitle)}
       ${approvalReasonsHtml(approval)}
       <div class="approval-meta">
-        <span class="approval-risk approval-risk-${approvalHasDetectedRisk(approval) ? 'high' : 'medium'}">${escapeHtml(approvalRiskLabel(approval))}</span>
+        <span class="approval-risk approval-risk-${isDanger ? 'high' : 'medium'}">${escapeHtml(approvalRiskLabel(approval))}</span>
         ${approval.policyVersion ? `<span>策略 ${escapeHtml(approval.policyVersion)}</span>` : ''}
         ${approval.approvalExpiresAt ? `<span>有效至 ${escapeHtml(formatTime(approval.approvalExpiresAt))}</span>` : ''}
-        <span>${approval.alwaysAllowSaved ? '已保存始终允许 · ' : requested && approval.canAlwaysAllow ? '' : '仅本次 · '}Windows 受限执行器</span>
+        <span>${approval.taskAllowGranted ? '已允许本任务常规操作 · ' : approval.alwaysAllowSaved ? '已保存始终允许 · ' : requested && (approval.canAlwaysAllow || approval.canAllowForTask) ? '' : '仅本次 · '}Windows 受限执行器</span>
       </div>
       ${panelDetails(`approval:${approval.requestId}`, '查看审批核对信息', panelPurpose('这些编号用于核对本次操作与授权是否对应。') + panelFields([['工作区快照摘要', approval.scope?.snapshotDigest], ['动作摘要', approval.requestDigest], ['审批编号', approval.requestId]]))}
       ${blocked ? `<p class="approval-preview-note">${escapeHtml(blocked)}</p>` : ''}
       ${approval.alwaysAllowSaved === false ? '<p class="approval-preview-note">始终允许保存失败，本次按单次批准处理。</p>' : ''}
-      ${requested ? `<div class="approval-actions">
-        <button class="secondary-button" data-action="resolve-approval" data-approved="false" data-approval-id="${escapeHtml(approval.requestId)}" ${pendingApprovalResolutions.has(approval.requestId) ? 'disabled aria-busy="true"' : ''}>拒绝操作</button>
-        <button class="primary-action approval-approve" data-action="resolve-approval" data-approved="true" data-approval-id="${escapeHtml(approval.requestId)}" ${pendingApprovalResolutions.has(approval.requestId) ? 'disabled aria-busy="true"' : blocked ? 'disabled' : ''}>${pendingApprovalResolutions.has(approval.requestId) ? '处理中…' : '批准一次'}</button>
-        ${approval.canAlwaysAllow ? `<button class="secondary-button" data-action="resolve-approval" data-approved="true" data-always-allow="true" data-approval-id="${escapeHtml(approval.requestId)}" ${pendingApprovalResolutions.has(approval.requestId) || blocked ? 'disabled' : ''}>始终允许</button>` : ''}
-        <button class="secondary-button" data-action="cancel-run">取消任务</button>
-      </div>` : ''}
+      ${requested ? (confirmingInline ? `<div class="approval-inline-confirm" data-inline-approval-confirm="${escapeHtml(approval.requestId)}" role="group" aria-label="确认本次风险操作">
+        <p class="approval-inline-confirm-warning"><i data-lucide="triangle-alert"></i><span>已检测到高危风险，请确认已核对上方完整预览与触发原因。授权仅用于本次请求。</span></p>
+        <div class="approval-actions approval-confirmation-actions">
+          <button type="button" class="secondary-button" data-confirmation="back" data-approval-id="${escapeHtml(approval.requestId)}">返回检查</button>
+          <button type="button" class="secondary-button" data-confirmation="reject" data-approval-id="${escapeHtml(approval.requestId)}" ${pending ? 'disabled aria-busy="true"' : ''}>拒绝操作</button>
+          <button type="button" class="primary-action approval-danger-confirm" data-confirmation="approve" data-approval-id="${escapeHtml(approval.requestId)}" ${pending || blocked ? 'disabled' : ''}>确认批准一次</button>
+        </div>
+      </div>` : `<div class="approval-actions">
+        <button type="button" class="secondary-button" data-action="resolve-approval" data-approved="false" data-approval-id="${escapeHtml(approval.requestId)}" title="拒绝操作 (Alt+Backspace)" ${pending ? 'disabled aria-busy="true"' : ''}>拒绝操作</button>
+        <button type="button" class="primary-action approval-approve" data-action="resolve-approval" data-approved="true" data-approval-id="${escapeHtml(approval.requestId)}" title="批准一次 (Alt+Enter)" ${pending ? 'disabled aria-busy="true"' : blocked ? 'disabled' : ''}>${pending ? '处理中…' : '批准一次'}</button>
+        ${approval.canAllowForTask ? `<button type="button" class="secondary-button approval-allow-task" data-action="resolve-approval" data-approved="true" data-allow-for-task="true" data-approval-id="${escapeHtml(approval.requestId)}" ${pending || blocked ? 'disabled' : ''}>本任务允许</button>` : ''}
+        ${approval.canAlwaysAllow ? `<button type="button" class="secondary-button" data-action="resolve-approval" data-approved="true" data-always-allow="true" data-approval-id="${escapeHtml(approval.requestId)}" ${pending || blocked ? 'disabled' : ''}>始终允许</button>` : ''}
+        <button type="button" class="secondary-button" data-action="cancel-run">取消任务</button>
+      </div>`) : ''}
     </article>`;
 };
 
-let approvalConfirmation: { requestId: string; digest?: string; runId?: string; close: () => void } | undefined;
+let inlineApprovalConfirmation: { requestId: string; digest?: string; runId?: string } | undefined;
 
-const dispatchApproval = (requestId: string, approved: boolean, digest?: string, alwaysAllow = false): void => {
+const approvalBannerHtml = (): string => {
+  if (activePage !== 'workbench' || transcriptStick) return '';
+  const pending = model.approvals.find((item) => item.state === 'REQUESTED');
+  if (!pending) return '';
+  const label = pending.toolName ? toolDisplayLabel(pending.toolName) : toolDisplayLabel(pending.capability);
+  const target = pending.command || pending.path || formatApprovalNetworkUrl(pending) || '';
+  const isDanger = approvalRequiresSecondConfirmation(pending);
+  const blocked = Boolean(approvalReviewBlock(pending));
+  const pendingBusy = pendingApprovalResolutions.has(pending.requestId);
+  const canQuickApprove = !isDanger && !blocked && !pendingBusy;
+  return `<div class="approval-floating-banner${isDanger ? ' is-danger' : ''}" data-approval-floating-bar role="status" aria-live="polite">
+    <span class="approval-floating-copy"><i data-lucide="${isDanger ? 'triangle-alert' : 'circle-alert'}"></i><strong>${escapeHtml(isDanger ? '待确认风险操作' : '待确认操作')}</strong><span>${escapeHtml(label)}${target ? ` · ${escapeHtml(target.slice(0, 48))}` : ''}</span></span>
+    <span class="approval-floating-actions">
+      <button type="button" class="secondary-button" data-action="scroll-to-approval" data-approval-id="${escapeHtml(pending.requestId)}">定位查看</button>
+      ${canQuickApprove ? `<button type="button" class="primary-action" data-action="resolve-approval" data-approved="true" data-approval-id="${escapeHtml(pending.requestId)}">批准一次</button>` : ''}
+    </span>
+  </div>`;
+};
+
+const syncApprovalBanner = (): void => {
+  const host = app.querySelector<HTMLElement>('[data-approval-banner-host]');
+  if (!host) return;
+  const pending = model.approvals.find((item) => item.state === 'REQUESTED');
+  patchLiveRegion(host, [activePage, transcriptStick, pending?.requestId ?? '', pending?.state ?? '', pendingApprovalResolutions.has(pending?.requestId ?? '')], approvalBannerHtml);
+};
+
+const dispatchApproval = (
+  requestId: string,
+  approved: boolean,
+  digest?: string,
+  options: { alwaysAllow?: boolean; allowForTask?: boolean } = {}
+): void => {
+  const alwaysAllow = options.alwaysAllow === true;
+  const allowForTask = options.allowForTask === true;
   update(expireRequestedApprovals(model));
   const current = model.approvals.find(item => item.requestId === requestId);
   if (current?.state !== 'REQUESTED' || current.requestDigest !== digest || pendingApprovalResolutions.has(requestId)) return;
   if (approved && approvalReviewBlock(current)) return;
   if (alwaysAllow && (!approved || !current.canAlwaysAllow)) return;
+  if (allowForTask && (!approved || !current.canAllowForTask)) return;
+  if (inlineApprovalConfirmation?.requestId === requestId) inlineApprovalConfirmation = undefined;
   const ownerSessionId = sessionController.selectedId;
   pendingApprovalResolutions.add(requestId);
   render();
   void desktopBridge.resolveRuntimeApproval(requestId, approved, digest,
-    { sessionId: ownerSessionId, runId: activeRuntimeRunId, alwaysAllow }).catch(error => {
+    { sessionId: ownerSessionId, runId: activeRuntimeRunId, ...(alwaysAllow ? { alwaysAllow: true } : {}), ...(allowForTask ? { allowForTask: true } : {}) }).catch(error => {
     try {
       withSession(ownerSessionId, () => {
         pendingApprovalResolutions.delete(requestId);
@@ -4853,88 +5032,33 @@ const dispatchApproval = (requestId: string, approved: boolean, digest?: string,
   });
 };
 
-const confirmApproval = (approval: ApprovalReadModel, trigger: HTMLElement, alwaysAllow = false): void => {
-  if (approvalConfirmation || approvalReviewBlock(approval)) return;
-  const dialog = document.createElement('dialog');
-  dialog.className = 'approval-confirmation';
-  dialog.setAttribute('aria-labelledby', 'approval-confirmation-title');
-  dialog.setAttribute('aria-describedby', 'approval-confirmation-description');
-  dialog.innerHTML = `
-    <h2 id="approval-confirmation-title">${alwaysAllow ? '始终允许此命令？' : escapeHtml(approvalReviewTitle(approval))}</h2>
-    <p id="approval-confirmation-description">${alwaysAllow ? commandApprovalScopeText : `${approvalHasDetectedRisk(approval) ? '已检测到下列风险，请核对操作及触发原因。' : '本次操作需要人工复核，请核对操作详情及触发原因。'}授权仅用于本次请求。`}</p>
-    ${approvalConfirmationDetails(approval)}
-    <div class="approval-confirmation-actions">
-      <button class="secondary-button" data-confirmation="back" autofocus>返回检查</button>
-      <button class="secondary-button" data-confirmation="reject">拒绝操作</button>
-      <button class="primary-action" data-confirmation="approve">${alwaysAllow ? '确认始终允许' : '确认批准一次'}</button>
-    </div>`;
-  const close = (): void => {
-    if (approvalConfirmation?.requestId === approval.requestId) approvalConfirmation = undefined;
-    dialog.close();
-    dialog.remove();
-    if (trigger.isConnected && !(trigger as HTMLButtonElement).disabled) trigger.focus();
-  };
-  approvalConfirmation = { requestId: approval.requestId, digest: approval.requestDigest, runId: model.activeRun?.runId, close };
-  dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
-  dialog.addEventListener('click', event => {
-    const choice = (event.target as Element).closest<HTMLElement>('[data-confirmation]')?.dataset.confirmation;
-    if (!choice) return;
-    close();
-    if (choice !== 'back') dispatchApproval(approval.requestId, choice === 'approve', approval.requestDigest, choice === 'approve' && alwaysAllow);
+const openInlineApprovalConfirmation = (approval: ApprovalReadModel): void => {
+  if (approvalReviewBlock(approval) || pendingApprovalResolutions.has(approval.requestId)) return;
+  inlineApprovalConfirmation = { requestId: approval.requestId, digest: approval.requestDigest, runId: model.activeRun?.runId };
+  render();
+  requestAnimationFrame(() => {
+    const backBtn = app.querySelector<HTMLButtonElement>(
+      `[data-live-region="approvals"] article[data-approval-id="${CSS.escape(approval.requestId)}"] [data-confirmation="back"]`
+    ) ?? app.querySelector<HTMLButtonElement>(
+      `article[data-approval-id="${CSS.escape(approval.requestId)}"] [data-confirmation="back"]`
+    );
+    backBtn?.focus();
   });
-  document.body.append(dialog);
-  dialog.showModal();
-  dialog.querySelector<HTMLButtonElement>('[data-confirmation="back"]')!.focus();
 };
 
-const presentedCommandAuthorizations = new Set<string>();
-
-const presentCommandAuthorization = (approval: ApprovalReadModel): void => {
-  if (approvalConfirmation || approval.state !== 'REQUESTED') return;
-  if (document.querySelector('dialog[open]')) return;
-  const dialog = document.createElement('dialog');
-  dialog.className = 'approval-confirmation';
-  dialog.setAttribute('aria-labelledby', 'command-authorization-title');
-  dialog.setAttribute('aria-describedby', 'command-authorization-description');
-  dialog.innerHTML = `
-    <h2 id="command-authorization-title">授权运行此命令？</h2>
-    <p id="command-authorization-description">此命令需要授权才能运行。${approval.canAlwaysAllow ? commandApprovalScopeText : '授权仅用于本次请求。'}</p>
-    ${approvalConfirmationDetails(approval)}
-    <div class="approval-confirmation-actions">
-      <button class="secondary-button" data-confirmation="reject" autofocus>拒绝操作</button>
-      <button class="primary-action" data-confirmation="approve">批准一次</button>
-      ${approval.canAlwaysAllow && !approvalReviewBlock(approval) ? '<button class="secondary-button" data-confirmation="always">始终允许</button>' : ''}
-    </div>`;
-  presentedCommandAuthorizations.add(approval.requestId);
-  const close = (): void => {
-    presentedCommandAuthorizations.delete(approval.requestId);
-    if (approvalConfirmation?.requestId === approval.requestId) approvalConfirmation = undefined;
-    dialog.close();
-    dialog.remove();
-  };
-  approvalConfirmation = { requestId: approval.requestId, digest: approval.requestDigest, runId: model.activeRun?.runId, close };
-  dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
-  dialog.addEventListener('click', event => {
-    const choice = (event.target as Element).closest<HTMLElement>('[data-confirmation]')?.dataset.confirmation;
-    if (choice !== 'approve' && choice !== 'always' && choice !== 'reject') return;
-    const requestId = approval.requestId;
-    const digest = approval.requestDigest;
-    close();
-    dispatchApproval(requestId, choice !== 'reject', digest, choice === 'always');
+const closeInlineApprovalConfirmation = (requestId?: string): void => {
+  const targetId = requestId ?? inlineApprovalConfirmation?.requestId;
+  if (!targetId) return;
+  inlineApprovalConfirmation = undefined;
+  render();
+  requestAnimationFrame(() => {
+    const approveBtn = app.querySelector<HTMLButtonElement>(
+      `[data-live-region="approvals"] article[data-approval-id="${CSS.escape(targetId)}"] [data-approved="true"]:not([data-always-allow]):not([data-allow-for-task])`
+    ) ?? app.querySelector<HTMLButtonElement>(
+      `article[data-approval-id="${CSS.escape(targetId)}"] [data-approved="true"]:not([data-always-allow]):not([data-allow-for-task])`
+    );
+    if (approveBtn && !approveBtn.disabled) approveBtn.focus();
   });
-  document.body.append(dialog);
-  dialog.showModal();
-  dialog.querySelector<HTMLButtonElement>('[data-confirmation="reject"]')!.focus();
-};
-
-const maybePresentCommandAuthorization = (): void => {
-  if (scopedProjectionDepth > 0 || approvalConfirmation) return;
-  const approval = model.approvals.find((item) => item.state === 'REQUESTED'
-    && presentsCommandAuthorization(item.reasonCodes)
-    && !approvalReviewBlock(item)
-    && !presentedCommandAuthorizations.has(item.requestId)
-    && (item.approvalExpiresAt === undefined || item.approvalExpiresAt > hostClock.now()));
-  if (approval) presentCommandAuthorization(approval);
 };
 
 const NON_CONVERSATIONAL_TIMELINE_KINDS = new Set([
@@ -5187,10 +5311,14 @@ const regenerateTimelineItem = (itemId: string): void => {
     : runMockTask(source.prompt, attachments, source.prompt));
 };
 
-const OPENABLE_ARTIFACT_EXT_RE = /\.(?:mp4|webm|html|htm|srt|pptx|pdf|docx|xlsx|png|jpg|jpeg|svg|md|txt|json)$/iu;
+const OPENABLE_ARTIFACT_EXT_RE = /\.(?:mp4|webm|html|htm|srt|pptx|pdf|docx|xlsx|png|jpg|jpeg|webp|svg|md|txt|json)$/iu;
 const PLAYABLE_VIDEO_EXT_RE = /\.(?:mp4|webm)$/iu;
+const INLINE_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp)$/iu;
+const INLINE_ARTIFACT_PREVIEW_EXT_RE = /\.(?:svg|png|jpe?g|webp|html|htm)$/iu;
 const inlineVideoPreviewUrls = new Map<string, string>();
+const inlineArtifactPreviews = new Map<string, { kind: 'svg' | 'image' | 'html'; content: string }>();
 let workspaceVideoPreview: { path: string; url: string; loading?: boolean; error?: string } | null = null;
+let workspaceImagePreview: { path: string; url: string; loading?: boolean; error?: string } | null = null;
 
 const base64ToBlobUrl = (base64Data: string, mimeType: string): string => {
   const binary = atob(base64Data);
@@ -5263,8 +5391,13 @@ const timelineItemHtml = (item: TimelineItem): string => {
     diagnosisShortcuts.isCodeFixable
     && (model.workspace.rootPath || !sessionController.selected()?.unboundProject)
   );
+  const canStartRsiTask = Boolean(
+    diagnosisShortcuts.hasActionableRsi
+    && (model.workspace.rootPath || !sessionController.selected()?.unboundProject)
+  );
+  const canPersistReportRsi = Boolean(diagnosisShortcuts.hasActionableRsi && desktopBridge.isNative());
   const diagnosisShortcutHtml = diagnosisShortcuts.isDiagnosisReport
-    ? `<div class="timeline-artifact-actions" aria-label="诊断报告快捷复制"><div class="timeline-artifact-row"><span class="timeline-artifact-info"><span class="timeline-artifact-label">诊断报告</span><code class="timeline-artifact-name">已脱敏可转发</code></span><span class="timeline-artifact-buttons"><button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="full" data-item-id="${escapeHtml(item.itemId)}" title="复制完整脱敏 Markdown 报告"><i data-lucide="copy" aria-hidden="true"></i><span>复制脱敏报告</span></button>${diagnosisShortcuts.shortRootCause ? `<button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="root-cause" data-item-id="${escapeHtml(item.itemId)}" title="复制手打定位结论"><i data-lucide="copy" aria-hidden="true"></i><span>复制手打定位</span></button>` : ''}${diagnosisShortcuts.shortRsi ? `<button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="rsi" data-item-id="${escapeHtml(item.itemId)}" title="复制手打 RSI 改进"><i data-lucide="copy" aria-hidden="true"></i><span>复制手打 RSI</span></button>` : ''}${canStartFixTask ? `<button class="timeline-artifact-btn" type="button" data-action="start-diagnosis-fix-task" data-item-id="${escapeHtml(item.itemId)}" title="基于本次定位结论新建修复任务"><i data-lucide="file-cog" aria-hidden="true"></i><span>新建修复任务</span></button>` : ''}</span></div></div>`
+    ? `<div class="timeline-artifact-actions" aria-label="诊断报告快捷复制"><div class="timeline-artifact-row"><span class="timeline-artifact-info"><span class="timeline-artifact-label">诊断报告</span><code class="timeline-artifact-name">已脱敏可转发</code></span><span class="timeline-artifact-buttons"><button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="full" data-item-id="${escapeHtml(item.itemId)}" title="复制完整脱敏 Markdown 报告"><i data-lucide="copy" aria-hidden="true"></i><span>复制脱敏报告</span></button>${diagnosisShortcuts.shortRootCause ? `<button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="root-cause" data-item-id="${escapeHtml(item.itemId)}" title="复制手打定位结论"><i data-lucide="copy" aria-hidden="true"></i><span>复制手打定位</span></button>` : ''}${diagnosisShortcuts.shortRsi ? `<button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="rsi" data-item-id="${escapeHtml(item.itemId)}" title="复制手打 RSI 改进"><i data-lucide="copy" aria-hidden="true"></i><span>复制手打 RSI</span></button>` : ''}${canStartFixTask ? `<button class="timeline-artifact-btn" type="button" data-action="start-diagnosis-fix-task" data-item-id="${escapeHtml(item.itemId)}" title="基于本次定位结论新建修复任务"><i data-lucide="file-cog" aria-hidden="true"></i><span>新建修复任务</span></button>` : ''}${canStartRsiTask ? `<button class="timeline-artifact-btn" type="button" data-action="start-diagnosis-rsi-task" data-item-id="${escapeHtml(item.itemId)}" title="基于本次诊断新建系统性 RSI 防复发演进任务"><i data-lucide="sparkles" aria-hidden="true"></i><span>新建 RSI 演进</span></button>` : ''}${canPersistReportRsi ? `<button class="timeline-artifact-btn" type="button" data-action="propose-report-rsi-skill" data-item-id="${escapeHtml(item.itemId)}" title="保存默认停用的待审 Skill 草稿（需在技能页人工启用）"><i data-lucide="bookmark-plus" aria-hidden="true"></i><span>存待审 Skill</span></button><button class="timeline-artifact-btn" type="button" data-action="propose-report-rsi-memory" data-item-id="${escapeHtml(item.itemId)}" title="提交待人工核验的记忆提案（不会自动激活）"><i data-lucide="brain" aria-hidden="true"></i><span>提议记忆</span></button>` : ''}</span></div></div>`
     : '';
   const runToolItems = isCompletedAgent && item.runId
     ? model.timeline.filter((candidate) => candidate.runId === item.runId && !candidate.thinking && Boolean(candidate.toolName))
@@ -5276,10 +5409,27 @@ const timelineItemHtml = (item: TimelineItem): string => {
     ? `<div class="timeline-artifact-actions" aria-label="产物快捷操作">${deliverableArtifacts.map((artifact) => {
       const canOpen = desktopBridge.isNative() && OPENABLE_ARTIFACT_EXT_RE.test(artifact.resolvedPath);
       const isPlayableVideo = desktopBridge.isNative() && PLAYABLE_VIDEO_EXT_RE.test(artifact.resolvedPath);
+      const isInlinePreviewable = desktopBridge.isNative() && INLINE_ARTIFACT_PREVIEW_EXT_RE.test(artifact.resolvedPath);
       const relVideoPath = isPlayableVideo ? toWorkspaceRelativeArtifactPath(artifact.path, model.workspace.rootPath) : undefined;
+      const relPreviewPath = isInlinePreviewable ? toWorkspaceRelativeArtifactPath(artifact.path, model.workspace.rootPath) : undefined;
+      const previewKind: 'svg' | 'image' | 'html' = /\.svg$/iu.test(artifact.resolvedPath)
+        ? 'svg'
+        : INLINE_IMAGE_EXT_RE.test(artifact.resolvedPath)
+          ? 'image'
+          : 'html';
       const previewKey = `${item.itemId}:${artifact.resolvedPath}`;
       const activeVideoUrl = relVideoPath ? inlineVideoPreviewUrls.get(previewKey) : undefined;
-      return `<div class="timeline-artifact-row"><span class="timeline-artifact-info" title="${escapeHtml(artifact.resolvedPath)}"><span class="timeline-artifact-label">${escapeHtml(artifact.label)}</span><code class="timeline-artifact-name">${escapeHtml(artifact.fileName)}</code></span><span class="timeline-artifact-buttons">${relVideoPath ? `<button class="timeline-artifact-btn" type="button" data-action="preview-inline-video" data-preview-key="${escapeHtml(previewKey)}" data-relative-path="${escapeHtml(relVideoPath)}" title="${activeVideoUrl ? '收起内置视频播放' : '在对话中直接播放视频'}"><i data-lucide="play" aria-hidden="true"></i><span>${activeVideoUrl ? '收起播放' : '内置播放'}</span></button>` : ''}${canOpen ? `<button class="timeline-artifact-btn" type="button" data-action="open-artifact-path" data-artifact-path="${escapeHtml(artifact.resolvedPath)}" title="使用系统默认应用打开或播放"><i data-lucide="external-link" aria-hidden="true"></i><span>${isPlayableVideo ? '播放' : '打开'}</span></button>` : ''}<button class="timeline-artifact-btn" type="button" data-action="copy-artifact-path" data-artifact-path="${escapeHtml(artifact.resolvedPath)}" title="复制完整路径"><i data-lucide="copy" aria-hidden="true"></i><span>复制路径</span></button>${desktopBridge.isNative() ? `<button class="timeline-artifact-btn" type="button" data-action="reveal-artifact-path" data-artifact-path="${escapeHtml(artifact.resolvedPath)}" title="在文件资源管理器中定位"><i data-lucide="folder-open" aria-hidden="true"></i><span>打开目录</span></button>` : ''}</span></div>${activeVideoUrl ? `<div class="timeline-inline-video-wrap"><video class="timeline-inline-video" controls autoplay playsinline src="${escapeHtml(activeVideoUrl)}" style="width:100%;max-height:380px;border-radius:8px;background:#000;margin-top:6px;"></video></div>` : ''}`;
+      const activeArtifactPreview = relPreviewPath ? inlineArtifactPreviews.get(previewKey) : undefined;
+      const activeArtifactHtml = activeArtifactPreview
+        ? `<div class="timeline-inline-diagram-wrap">${
+            activeArtifactPreview.kind === 'svg'
+              ? activeArtifactPreview.content
+              : activeArtifactPreview.kind === 'image'
+                ? `<img src="${escapeHtml(activeArtifactPreview.content)}" alt="${escapeHtml(artifact.fileName)}" />`
+                : `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" title="${escapeHtml(artifact.fileName)}" srcdoc="${escapeHtml(activeArtifactPreview.content)}"></iframe>`
+          }</div>`
+        : '';
+      return `<div class="timeline-artifact-row"><span class="timeline-artifact-info" title="${escapeHtml(artifact.resolvedPath)}"><span class="timeline-artifact-label">${escapeHtml(artifact.label)}</span><code class="timeline-artifact-name">${escapeHtml(artifact.fileName)}</code></span><span class="timeline-artifact-buttons">${relVideoPath ? `<button class="timeline-artifact-btn" type="button" data-action="preview-inline-video" data-preview-key="${escapeHtml(previewKey)}" data-relative-path="${escapeHtml(relVideoPath)}" title="${activeVideoUrl ? '收起内置视频播放' : '在对话中直接播放视频'}"><i data-lucide="play" aria-hidden="true"></i><span>${activeVideoUrl ? '收起播放' : '内置播放'}</span></button>` : ''}${relPreviewPath ? `<button class="timeline-artifact-btn" type="button" data-action="preview-inline-artifact" data-preview-key="${escapeHtml(previewKey)}" data-relative-path="${escapeHtml(relPreviewPath)}" data-preview-kind="${previewKind}" title="${activeArtifactPreview ? '收起内置预览' : '在对话中直接预览方案图或页面'}"><i data-lucide="layout-dashboard" aria-hidden="true"></i><span>${activeArtifactPreview ? '收起预览' : '内置预览'}</span></button>` : ''}${canOpen ? `<button class="timeline-artifact-btn" type="button" data-action="open-artifact-path" data-artifact-path="${escapeHtml(artifact.resolvedPath)}" title="使用系统默认应用打开或播放"><i data-lucide="external-link" aria-hidden="true"></i><span>${isPlayableVideo ? '播放' : '打开'}</span></button>` : ''}<button class="timeline-artifact-btn" type="button" data-action="copy-artifact-path" data-artifact-path="${escapeHtml(artifact.resolvedPath)}" title="复制完整路径"><i data-lucide="copy" aria-hidden="true"></i><span>复制路径</span></button>${desktopBridge.isNative() ? `<button class="timeline-artifact-btn" type="button" data-action="reveal-artifact-path" data-artifact-path="${escapeHtml(artifact.resolvedPath)}" title="在文件资源管理器中定位"><i data-lucide="folder-open" aria-hidden="true"></i><span>打开目录</span></button>` : ''}</span></div>${activeVideoUrl ? `<div class="timeline-inline-video-wrap"><video class="timeline-inline-video" controls autoplay playsinline src="${escapeHtml(activeVideoUrl)}" style="width:100%;max-height:380px;border-radius:8px;background:#000;margin-top:6px;"></video></div>` : ''}${activeArtifactHtml}`;
     }).join('')}</div>`
     : '';
   const agentFooterMeta = isCompletedAgent
@@ -6223,13 +6373,18 @@ const renderSelectedFile = (): string => {
   if (!file) return '';
   const lowerPath = file.relativePath.toLowerCase();
   const isHtmlPreview = !file.binary && !file.truncated && (lowerPath.endsWith('.html') || lowerPath.endsWith('.htm'));
+  const isSvgPreview = !file.binary && !file.truncated && lowerPath.endsWith('.svg');
+  const sanitizedSvg = isSvgPreview ? sanitizeInlineDiagramSvg(file.content) : null;
+  const isImagePreview = INLINE_IMAGE_EXT_RE.test(lowerPath);
   const isPptx = lowerPath.endsWith('.pptx');
   const isVideo = lowerPath.endsWith('.mp4') || lowerPath.endsWith('.webm');
   const companionHtmlPath = isPptx
     ? file.relativePath.replace(/\.pptx$/iu, '-preview.html')
     : isVideo
       ? file.relativePath.replace(/\.(?:mp4|webm)$/iu, '.html')
-      : '';
+      : isSvgPreview
+        ? file.relativePath.replace(/\.svg$/iu, '.html')
+        : '';
   const hasCompanionPreview = Boolean(
     companionHtmlPath && model.workspace.entries.some((entry) => entry.kind === 'FILE' && entry.relativePath.toLowerCase() === companionHtmlPath.toLowerCase())
   );
@@ -6237,31 +6392,45 @@ const renderSelectedFile = (): string => {
     ? `${model.workspace.rootPath.replace(/[\\/]+$/u, '')}${model.workspace.rootPath.includes('\\') ? '\\' : '/'}${file.relativePath.replace(/[\\/]+/gu, model.workspace.rootPath.includes('\\') ? '\\' : '/')}`
     : file.relativePath;
   const activeWsVideo = isVideo && workspaceVideoPreview?.path === file.relativePath ? workspaceVideoPreview : null;
+  const activeWsImage = isImagePreview && workspaceImagePreview?.path === file.relativePath ? workspaceImagePreview : null;
   const preview = isHtmlPreview
     ? `<div class="artifact-preview-frame-wrap">
         <iframe class="artifact-html-preview" sandbox="allow-scripts" referrerpolicy="no-referrer" title="${escapeHtml(file.relativePath)}" srcdoc="${escapeHtml(file.content)}" style="width:100%;min-height:420px;border:1px solid var(--border-subtle,#d7dde8);border-radius:8px;background:#fff;"></iframe>
       </div>
       <details class="artifact-source-toggle"><summary>查看 HTML 源码</summary><pre>${escapeHtml(file.content)}</pre></details>`
-    : isVideo
-      ? `<div class="artifact-video-preview-wrap">
-          ${activeWsVideo?.url
-            ? `<video class="artifact-video-player" controls playsinline preload="metadata" src="${escapeHtml(activeWsVideo.url)}" style="width:100%;max-height:420px;border-radius:8px;background:#000;"></video>`
-            : activeWsVideo?.error
-              ? `<div class="binary-notice">${escapeHtml(activeWsVideo.error)}</div>`
-              : `<div class="binary-notice">${activeWsVideo?.loading ? '正在载入视频预览…' : '视频文件已就绪，可直接打开播放。'}</div>`}
-          <div class="timeline-artifact-buttons" style="margin-top:8px;">
-            ${desktopBridge.isNative() ? `<button type="button" class="secondary-action" data-action="open-artifact-path" data-artifact-path="${escapeHtml(fullWorkspaceFilePath)}">使用系统播放器打开</button>` : ''}
-            ${hasCompanionPreview ? `<button type="button" class="secondary-action" data-open-workspace-file="${escapeHtml(companionHtmlPath)}">打开交互母带预览（${escapeHtml(companionHtmlPath)}）</button>` : ''}
+    : sanitizedSvg
+      ? `<div class="artifact-svg-preview">${sanitizedSvg}</div>
+        ${hasCompanionPreview ? `<div class="timeline-artifact-buttons" style="margin-bottom:8px;"><button type="button" class="secondary-action" data-open-workspace-file="${escapeHtml(companionHtmlPath)}">打开交互式方案图（${escapeHtml(companionHtmlPath)}）</button></div>` : ''}
+        <details class="artifact-source-toggle"><summary>查看 SVG 源码</summary><pre>${escapeHtml(file.content)}</pre></details>`
+      : isImagePreview
+        ? `<div class="artifact-image-preview">
+            ${activeWsImage?.url
+              ? `<img src="${escapeHtml(activeWsImage.url)}" alt="${escapeHtml(file.relativePath)}" />`
+              : activeWsImage?.error
+                ? `<div class="binary-notice">${escapeHtml(activeWsImage.error)}</div>`
+                : `<div class="binary-notice">${activeWsImage?.loading ? '正在载入图片预览…' : '图片文件已就绪，可直接打开查看。'}</div>`}
           </div>
-        </div>`
-      : file.binary
-        ? `<div class="binary-notice">二进制文件仅显示元数据，未载入正文。${hasCompanionPreview ? ` <button type="button" class="secondary-action" data-open-workspace-file="${escapeHtml(companionHtmlPath)}">打开内置幻灯片预览（${escapeHtml(companionHtmlPath)}）</button>` : ''}</div>`
-        : `<pre>${escapeHtml(file.content)}</pre>`;
+          ${desktopBridge.isNative() ? `<div class="timeline-artifact-buttons" style="margin-top:8px;"><button type="button" class="secondary-action" data-action="open-artifact-path" data-artifact-path="${escapeHtml(fullWorkspaceFilePath)}">使用系统查看器打开</button></div>` : ''}`
+        : isVideo
+          ? `<div class="artifact-video-preview-wrap">
+              ${activeWsVideo?.url
+                ? `<video class="artifact-video-player" controls playsinline preload="metadata" src="${escapeHtml(activeWsVideo.url)}" style="width:100%;max-height:420px;border-radius:8px;background:#000;"></video>`
+                : activeWsVideo?.error
+                  ? `<div class="binary-notice">${escapeHtml(activeWsVideo.error)}</div>`
+                  : `<div class="binary-notice">${activeWsVideo?.loading ? '正在载入视频预览…' : '视频文件已就绪，可直接打开播放。'}</div>`}
+              <div class="timeline-artifact-buttons" style="margin-top:8px;">
+                ${desktopBridge.isNative() ? `<button type="button" class="secondary-action" data-action="open-artifact-path" data-artifact-path="${escapeHtml(fullWorkspaceFilePath)}">使用系统播放器打开</button>` : ''}
+                ${hasCompanionPreview ? `<button type="button" class="secondary-action" data-open-workspace-file="${escapeHtml(companionHtmlPath)}">打开交互母带预览（${escapeHtml(companionHtmlPath)}）</button>` : ''}
+              </div>
+            </div>`
+          : file.binary
+            ? `<div class="binary-notice">二进制文件仅显示元数据，未载入正文。${hasCompanionPreview ? ` <button type="button" class="secondary-action" data-open-workspace-file="${escapeHtml(companionHtmlPath)}">打开内置幻灯片预览（${escapeHtml(companionHtmlPath)}）</button>` : ''}</div>`
+            : `<pre>${escapeHtml(file.content)}</pre>`;
   return `
     <section class="file-preview" aria-label="文件预览">
       <div class="section-heading file-heading">
         <div>
-          <span class="section-kicker">${isHtmlPreview ? '交互产物预览' : '只读预览'}</span>
+          <span class="section-kicker">${isHtmlPreview || sanitizedSvg ? '交互产物预览' : isImagePreview ? '图片预览' : '只读预览'}</span>
           <h3>${escapeHtml(file.relativePath)}</h3>
         </div>
         <span class="file-size">${formatBytes(file.totalBytes)}${file.truncated ? ' · 已截断' : ''}</span>
@@ -6898,7 +7067,7 @@ const renderDiagnosticsPage = (): string => {
       </div>
       ${lastRecovery ? renderRecoveryDetails(lastRecovery) : ''}
       ${exportNotice ? `<div class="page-status" role="status">${escapeHtml(exportNotice)}</div>` : ''}
-      <div class="diagnostic-actions"><button class="primary-action diagnosis-inline-btn" data-action="open-task-diagnosis"><i data-lucide="heart-pulse"></i><span>任务问题定位（子Agent）</span></button><button class="secondary-button" data-action="run-recovery-check" ${desktopBridge.isNative() ? '' : 'disabled'}>恢复检查</button><button class="secondary-button" data-action="export-data" data-scope="all" ${desktopBridge.isNative() ? '' : 'disabled'}>导出全部数据</button></div>
+      <div class="diagnostic-actions"><button class="primary-action diagnosis-inline-btn" data-action="open-task-diagnosis"><i data-lucide="heart-pulse"></i><span>任务问题定位（子Agent）</span></button><button class="secondary-button" data-action="open-rsi-cohort">跨任务 RSI 聚合</button><button class="secondary-button" data-action="run-recovery-check" ${desktopBridge.isNative() ? '' : 'disabled'}>恢复检查</button><button class="secondary-button" data-action="export-data" data-scope="all" ${desktopBridge.isNative() ? '' : 'disabled'}>导出全部数据</button></div>
     </div>
   `;
 };
@@ -6976,7 +7145,7 @@ const patchLiveRegion = (element: HTMLElement | null, inputs: unknown[], html: (
   liveRegions.set(element, { inputs, html: content });
 };
 const contextPanelInputs = (): unknown[] => [threadArchives, model.workspace, model.runtime, model.composer.mode,
-  model.approvals, [...pendingApprovalResolutions].join(','), executionRecords, model.memories, model.dreamRuns,
+  model.approvals, [...pendingApprovalResolutions].join(','), inlineApprovalConfirmation?.requestId ?? '', executionRecords, model.memories, model.dreamRuns,
   model.plugins, model.pluginVersions, model.evolutionProposals, model.evolutionReports, model.evolutionControl,
   model.decisions, model.feedback, model.supportBundle, model.modelEgress, model.modelUsage,
   model.activeRun, model.activeThreadId, model.threads, model.processVerification,
@@ -7468,7 +7637,7 @@ const renderLiveView = (): void => {
     patchLiveRegion(slot('route-notice'), [routeFailure, model.decisions, model.activeThreadId], renderRouteFailureNotice);
     patchLiveRegion(slot('councils'), [model.councils], renderCouncilsPanel);
     patchLiveRegion(slot('subagents'), [model.subAgents], renderSubAgentsPanel);
-    patchLiveRegion(slot('approvals'), [model.approvals, [...pendingApprovalResolutions].join(',')], () => {
+    patchLiveRegion(slot('approvals'), [model.approvals, [...pendingApprovalResolutions].join(','), inlineApprovalConfirmation?.requestId ?? ''], () => {
       // Only show actionable pending approvals in the main transcript so resolved,
       // expired, or cancelled cards do not obstruct task output; past approvals
       // remain inspectable under "查看已处理的请求" and the safety page.
@@ -7495,6 +7664,7 @@ const renderLiveView = (): void => {
     if (transcriptStick) followLiveTranscript();
     else restoreTranscriptAnchor(transcript, readingAnchor);
   }
+  syncApprovalBanner();
   patchLiveRegion(app.querySelector('.connection-status'), [model.connection], () => `<span></span>${escapeHtml(model.connection.label)}`);
   const connection = app.querySelector<HTMLElement>('.connection-status');
   if (connection) connection.className = `connection-status ${model.connection.state === 'READY' ? 'status-ready' : model.connection.state === 'ERROR' ? 'status-error' : 'status-waiting'}`;
@@ -7521,7 +7691,7 @@ const renderSecondaryPageLive = (): void => {
   const conversation = app.querySelector<HTMLElement>('[data-region="conversation"]');
   if (conversation) {
     const pageInputs = activePage === 'safety'
-      ? [activePage, model.approvals, [...pendingApprovalResolutions].join(','), executionRecords, model.composer.mode, accessController.mode, accessController.state.saving, accessController.state.loading, accessController.state.error, controlledNetworkTargets.text]
+      ? [activePage, model.approvals, [...pendingApprovalResolutions].join(','), inlineApprovalConfirmation?.requestId ?? '', executionRecords, model.composer.mode, accessController.mode, accessController.state.saving, accessController.state.loading, accessController.state.error, controlledNetworkTargets.text]
       : activePage === 'memory'
         ? [activePage, model.memories, model.dreamRuns, model.runtime.dreamMaintenance, dreamMaintenanceUserStopped, dreamMaintenanceAutoStartFailed, dreamMaintenanceStarting, memoryPage, memoryRecordPage, memoryEditState, memoryEditError, governanceReadFailed, memoryActionError, governanceActionNotice, memoryListLoading, memoryListError, customSkills, builtinSkills, skillListLoading, skillListError, skillFormOpen, skillEditId, skillFormBusy, skillFormNotice, skillFormError]
         : activePage === 'schedules'
@@ -7674,6 +7844,7 @@ const render = (): void => {
 
         <footer class="composer-wrap">
           <form class="composer" data-form="composer">
+            <div data-approval-banner-host>${approvalBannerHtml()}</div>
             <div data-clarification-host>${activeClarification() ? clarificationCardHtml(activeClarification()!, escapeHtml) : ''}</div>
             <div class="composer-attachments" data-composer-attachments ${selectedImageAttachments().length ? '' : 'hidden'}>${renderComposerAttachmentsInnerHtml(selectedImageAttachments())}</div>
             <textarea name="prompt" rows="2" aria-describedby="composer-prompt-error" placeholder="${escapeHtml(activeClarification() ? '回答上面的问题。发送后当前任务会继续。' : showLiveTaskCopy() ? '可以继续补充：点「插队」立即注入当前任务，点「发送」在任务结束后继续。' : model.composer.placeholder)}" ${canCompose ? '' : 'disabled'}></textarea>
@@ -7784,6 +7955,7 @@ const render = (): void => {
       Square,
       TerminalSquare,
       Trash2,
+      TriangleAlert,
       SquareTerminal: TerminalSquare,
       UserRound,
       Waypoints,
@@ -7891,10 +8063,12 @@ const update = (next: HarnessReadModel, { coalesce = false }: { coalesce?: boole
   // the DOM, navigation, or dialogs — those belong to the selected session.
   if (scopedProjectionDepth > 0) return;
   syncSelectedSession();
-  if (approvalConfirmation) {
-    const pending = model.approvals.find(item => item.requestId === approvalConfirmation!.requestId);
-    if (pending?.state !== 'REQUESTED' || pending.requestDigest !== approvalConfirmation.digest
-      || model.activeRun?.runId !== approvalConfirmation.runId) approvalConfirmation.close();
+  if (inlineApprovalConfirmation) {
+    const pending = model.approvals.find(item => item.requestId === inlineApprovalConfirmation!.requestId);
+    if (pending?.state !== 'REQUESTED' || pending.requestDigest !== inlineApprovalConfirmation.digest
+      || model.activeRun?.runId !== inlineApprovalConfirmation.runId) {
+      inlineApprovalConfirmation = undefined;
+    }
   }
   if (approvalsChanged) scheduleApprovalExpiry();
   if (coalesce || running) {
@@ -9900,6 +10074,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       ...(typeof payload.commandPreview === 'string' ? { commandPreview: payload.commandPreview } : {}),
       ...(payload.commandPreviewTruncated === true ? { commandPreviewTruncated: true } : {}),
       ...(payload.canAlwaysAllow === true ? { canAlwaysAllow: true } : {}),
+      ...(payload.canAllowForTask === true ? { canAllowForTask: true } : {}),
       ...(typeof payload.toolName === 'string' ? { toolName: payload.toolName } : {}),
       ...(typeof payload.warning === 'string' ? { warning: payload.warning } : {}),
       ...(typeof payload.sandbox === 'string' ? { sandbox: payload.sandbox } : {}),
@@ -9947,7 +10122,6 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       const notice = desktopNoticePolicy.approvalRequested(event.runId, requestId);
       if (notice) sendDesktopNotice(notice);
     }
-    maybePresentCommandAuthorization();
     void refreshExecutionState();
     return;
   }
@@ -9961,6 +10135,7 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
         ...current,
         state,
         ...(typeof payload.alwaysAllowSaved === 'boolean' ? { alwaysAllowSaved: payload.alwaysAllowSaved } : {}),
+        ...(typeof payload.taskAllowGranted === 'boolean' ? { taskAllowGranted: payload.taskAllowGranted } : {}),
         ...(typeof payload.intentId === 'string' ? { intentId: payload.intentId } : {}),
         ...(typeof payload.approvalId === 'string' ? { approvalId: payload.approvalId } : {})
       }));
@@ -10846,6 +11021,10 @@ const openWorkspaceEntry = async (entry: WorkspaceEntry): Promise<void> => {
       URL.revokeObjectURL(workspaceVideoPreview.url);
     }
     workspaceVideoPreview = null;
+    if (workspaceImagePreview?.url) {
+      URL.revokeObjectURL(workspaceImagePreview.url);
+    }
+    workspaceImagePreview = null;
     update(setWorkspaceFile(model, file));
     if (desktopBridge.isNative() && PLAYABLE_VIDEO_EXT_RE.test(file.relativePath)) {
       workspaceVideoPreview = { path: file.relativePath, url: '', loading: true };
@@ -10861,6 +11040,22 @@ const openWorkspaceEntry = async (entry: WorkspaceEntry): Promise<void> => {
       }).catch((error) => {
         if (model.workspace.selectedFile?.relativePath !== file.relativePath) return;
         workspaceVideoPreview = { path: file.relativePath, url: '', error: compactError(error) };
+        render();
+      });
+    } else if (desktopBridge.isNative() && INLINE_IMAGE_EXT_RE.test(file.relativePath)) {
+      workspaceImagePreview = { path: file.relativePath, url: '', loading: true };
+      render();
+      void desktopBridge.readWorkspaceMedia(file.relativePath).then((media) => {
+        if (model.workspace.selectedFile?.relativePath !== file.relativePath) return;
+        if (media?.base64Data) {
+          workspaceImagePreview = { path: file.relativePath, url: base64ToBlobUrl(media.base64Data, media.mimeType) };
+        } else {
+          workspaceImagePreview = { path: file.relativePath, url: '', error: '当前模式不支持内置图片载入，请使用系统查看器打开。' };
+        }
+        render();
+      }).catch((error) => {
+        if (model.workspace.selectedFile?.relativePath !== file.relativePath) return;
+        workspaceImagePreview = { path: file.relativePath, url: '', error: compactError(error) };
         render();
       });
     }
@@ -12126,25 +12321,71 @@ app.addEventListener('click', (event) => {
     }).catch(() => {});
     return;
   }
-  if (action === 'start-diagnosis-fix-task' && actionElement instanceof HTMLButtonElement) {
+  if (action === 'start-diagnosis-rsi-task' && actionElement instanceof HTMLButtonElement) {
     event.preventDefault();
     const itemId = actionElement.dataset.itemId ?? '';
     const item = model.timeline.find((candidate) => candidate.itemId === itemId);
     if (!item?.body.trim()) return;
-    const fixPrompt = buildDiagnosisFixTaskPrompt(item.body);
+    const rsiPrompt = buildDiagnosisRsiTaskPrompt(item.body);
     clearHistoryCaches();
     parkForNewDraft();
     const draft = sessionController.selected();
     if (draft) {
-      draft.promptDraft = fixPrompt;
+      draft.promptDraft = rsiPrompt;
     }
     render();
     requestAnimationFrame(() => {
       const composer = document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
       if (composer) {
-        composer.value = fixPrompt;
+        composer.value = rsiPrompt;
         composer.focus();
       }
+    });
+    return;
+  }
+  if (action === 'propose-report-rsi-skill' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    if (!desktopBridge.isNative()) return;
+    const itemId = actionElement.dataset.itemId ?? '';
+    const item = model.timeline.find((candidate) => candidate.itemId === itemId);
+    if (!item?.body.trim()) return;
+    const draftPayload = buildRsiSkillDraftFromReport(item.body);
+    const labelSpan = actionElement.querySelector('span');
+    actionElement.disabled = true;
+    void desktopBridge.skillAction('create', draftPayload).then(() => {
+      taskActionNotice = `已保存待审核 Skill 草稿「${draftPayload.skillId}」（默认停用），请在「技能」页面人工审核后启用。`;
+      if (actionElement.isConnected) {
+        actionElement.dataset.actionState = 'done';
+        if (labelSpan) labelSpan.textContent = '已存草稿';
+      }
+      render();
+    }).catch((error) => {
+      if (actionElement.isConnected) actionElement.disabled = false;
+      taskActionNotice = `保存待审 Skill 失败：${compactError(error)}`;
+      render();
+    });
+    return;
+  }
+  if (action === 'propose-report-rsi-memory' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    if (!desktopBridge.isNative()) return;
+    const itemId = actionElement.dataset.itemId ?? '';
+    const item = model.timeline.find((candidate) => candidate.itemId === itemId);
+    if (!item?.body.trim()) return;
+    const proposal = buildRsiMemoryProposalFromReport(item.body);
+    const labelSpan = actionElement.querySelector('span');
+    actionElement.disabled = true;
+    void desktopBridge.memoryAction('propose', proposal).then(() => {
+      taskActionNotice = '已提交 RSI 记忆提案（PROPOSED 待审核态），请在「记忆」页面核验后激活。';
+      if (actionElement.isConnected) {
+        actionElement.dataset.actionState = 'done';
+        if (labelSpan) labelSpan.textContent = '已提议';
+      }
+      render();
+    }).catch((error) => {
+      if (actionElement.isConnected) actionElement.disabled = false;
+      taskActionNotice = `提交记忆提案失败：${compactError(error)}`;
+      render();
     });
     return;
   }
@@ -12182,6 +12423,78 @@ app.addEventListener('click', (event) => {
       taskActionNotice = `无法载入视频预览：${compactError(error)}`;
       render();
     });
+    return;
+  }
+  if (action === 'preview-inline-artifact' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    const previewKey = actionElement.dataset.previewKey ?? '';
+    const relativePath = actionElement.dataset.relativePath ?? '';
+    const kind = actionElement.dataset.previewKind === 'svg'
+      ? 'svg'
+      : actionElement.dataset.previewKind === 'image'
+        ? 'image'
+        : 'html';
+    if (!previewKey || !relativePath) return;
+    const existing = inlineArtifactPreviews.get(previewKey);
+    if (existing) {
+      if (existing.kind === 'image') URL.revokeObjectURL(existing.content);
+      inlineArtifactPreviews.delete(previewKey);
+      render();
+      return;
+    }
+    if (kind === 'image') {
+      void desktopBridge.readWorkspaceMedia(relativePath).then((media) => {
+        if (!media?.base64Data) {
+          taskActionNotice = '无法在当前环境下内置预览该图片';
+          render();
+          return;
+        }
+        inlineArtifactPreviews.set(previewKey, { kind: 'image', content: base64ToBlobUrl(media.base64Data, media.mimeType) });
+        render();
+      }).catch((error) => {
+        taskActionNotice = `无法载入图片预览：${compactError(error)}`;
+        render();
+      });
+    } else {
+      void desktopBridge.readWorkspaceFile(relativePath).then((file) => {
+        if (!file || file.binary) {
+          taskActionNotice = '无法在当前环境下内置预览该文件';
+          render();
+          return;
+        }
+        if (kind === 'svg') {
+          const safeSvg = sanitizeInlineDiagramSvg(file.content);
+          if (!safeSvg) {
+            taskActionNotice = '该 SVG 包含不安全内容或外部引用，已阻止内置渲染。';
+            render();
+            return;
+          }
+          inlineArtifactPreviews.set(previewKey, { kind: 'svg', content: safeSvg });
+        } else {
+          inlineArtifactPreviews.set(previewKey, { kind: 'html', content: file.content });
+        }
+        render();
+      }).catch((error) => {
+        taskActionNotice = `无法载入内置预览：${compactError(error)}`;
+        render();
+      });
+    }
+    return;
+  }
+  if (action === 'toggle-diagram-view' && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    const block = actionElement.closest('.markdown-diagram-block');
+    if (!block) return;
+    const stage = block.querySelector<HTMLElement>('.markdown-diagram-stage');
+    const pre = block.querySelector<HTMLElement>('pre');
+    if (!stage || !pre) return;
+    const showingDiagram = !stage.hidden;
+    stage.hidden = showingDiagram;
+    pre.hidden = !showingDiagram;
+    actionElement.setAttribute('data-diagram-view', showingDiagram ? 'source' : 'diagram');
+    actionElement.textContent = showingDiagram ? '视图' : '源码';
+    actionElement.title = showingDiagram ? '切换为图形视图' : '查看源码';
+    actionElement.setAttribute('aria-label', showingDiagram ? '切换为图形视图' : '查看源码');
     return;
   }
   if (action === 'reveal-artifact-path' && actionElement instanceof HTMLButtonElement) {
@@ -12865,24 +13178,129 @@ app.addEventListener('click', (event) => {
     });
     return;
   }
+  if (action === 'open-rsi-cohort') {
+    void openTaskDiagnosisModal({ initialFilter: 'rsi_cohort' });
+    return;
+  }
   if (action === 'close-task-diagnosis') {
     closeTaskDiagnosisModal();
     return;
   }
   if (action === 'diagnosis-filter') {
     const nextFilter = actionElement?.dataset.filter as TaskDiagnosisFilter | undefined;
-    if (nextFilter && ['all', 'errors', 'attention', 'error_code', 'current_project'].includes(nextFilter)) {
+    if (nextFilter && ['all', 'errors', 'attention', 'error_code', 'current_project', 'rsi_cohort'].includes(nextFilter)) {
       taskDiagnosisFilter = nextFilter;
       if (nextFilter !== 'error_code') taskDiagnosisErrorCode = '';
-      const list = filteredDiagnosisThreads();
-      if (list.length > 0 && !list.some((item) => item.id === taskDiagnosisSelectedThreadId)) {
-        taskDiagnosisSelectedThreadId = list[0].id;
-        taskDiagnosisSelectedRunId = '';
-        void loadTaskDiagnosisPreview(taskDiagnosisSelectedThreadId);
+      if (nextFilter === 'rsi_cohort') {
+        void loadTaskDiagnosisRsiSummary();
+      } else {
+        const list = filteredDiagnosisThreads();
+        if (list.length > 0 && !list.some((item) => item.id === taskDiagnosisSelectedThreadId)) {
+          taskDiagnosisSelectedThreadId = list[0].id;
+          taskDiagnosisSelectedRunId = '';
+          void loadTaskDiagnosisPreview(taskDiagnosisSelectedThreadId);
+        }
       }
       render();
     }
     return;
+  }
+  if (action === 'diagnosis-copy-rsi-summary') {
+    const md = taskDiagnosisRsiSummary?.summaryMarkdown?.trim();
+    if (md) {
+      void copyTimelineText(md).then(() => {
+        taskDiagnosisNotice = '已复制脱敏跨任务 RSI 聚合报告。';
+        render();
+      }).catch((error) => {
+        taskDiagnosisNotice = `复制失败：${compactError(error)}`;
+        render();
+      });
+    }
+    return;
+  }
+  if ((action === 'rsi-card-start-task' || action === 'rsi-card-save-skill' || action === 'rsi-card-propose-memory' || action === 'rsi-card-copy-offloop') && actionElement instanceof HTMLButtonElement) {
+    event.preventDefault();
+    const source = actionElement.dataset.rsiSource;
+    const index = Number(actionElement.dataset.rsiIndex);
+    const list: Array<TaskDiagnosticRsiSuggestion | TaskDiagnosticRsiCohortItem> = source === 'cohort'
+      ? (taskDiagnosisRsiSummary?.rsiBacklog ?? [])
+      : summarizeDiagnosticPreview(taskDiagnosisPreview).rsiSuggestions;
+    const targetItem = Number.isInteger(index) && index >= 0 ? list[index] : undefined;
+    if (!targetItem) return;
+    const cohortItem = source === 'cohort' ? (targetItem as TaskDiagnosticRsiCohortItem) : undefined;
+    const cohortCtx = cohortItem
+      ? { affectedThreadCount: cohortItem.affectedThreadCount, impactScore: cohortItem.impactScore }
+      : undefined;
+    if (action === 'rsi-card-start-task') {
+      const evolutionPrompt = buildDiagnosisRsiTaskPrompt(targetItem);
+      closeTaskDiagnosisModal();
+      clearHistoryCaches();
+      parkForNewDraft();
+      const draft = sessionController.selected();
+      if (draft) {
+        draft.promptDraft = evolutionPrompt;
+      }
+      render();
+      requestAnimationFrame(() => {
+        const composer = document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+        if (composer) {
+          composer.value = evolutionPrompt;
+          composer.focus();
+        }
+      });
+      return;
+    }
+    if (action === 'rsi-card-save-skill') {
+      if (!desktopBridge.isNative()) return;
+      const skillDraft = buildRsiSkillDraftFromSuggestion(targetItem, cohortCtx);
+      actionElement.disabled = true;
+      void desktopBridge.skillAction('create', skillDraft).then(() => {
+        taskDiagnosisNotice = `已保存待审 Skill 草稿「${skillDraft.skillId}」（默认停用），请在「技能」页面人工审核启用。`;
+        actionElement.dataset.actionState = 'done';
+        actionElement.textContent = '已存草稿';
+        const statusEl = app.querySelector<HTMLElement>('.diagnosis-footer-note');
+        if (statusEl) statusEl.textContent = taskDiagnosisNotice;
+      }).catch((error) => {
+        actionElement.disabled = false;
+        taskDiagnosisNotice = `保存待审 Skill 失败：${compactError(error)}`;
+        const statusEl = app.querySelector<HTMLElement>('.diagnosis-footer-note');
+        if (statusEl) statusEl.textContent = taskDiagnosisNotice;
+      });
+      return;
+    }
+    if (action === 'rsi-card-propose-memory') {
+      if (!desktopBridge.isNative()) return;
+      const proposal = buildRsiMemoryProposalFromSuggestion(targetItem);
+      actionElement.disabled = true;
+      void desktopBridge.memoryAction('propose', proposal).then(() => {
+        taskDiagnosisNotice = '已提交 RSI 记忆提案（PROPOSED 待审核态），请在「记忆」页面核验激活。';
+        actionElement.dataset.actionState = 'done';
+        actionElement.textContent = '已提议';
+        const statusEl = app.querySelector<HTMLElement>('.diagnosis-footer-note');
+        if (statusEl) statusEl.textContent = taskDiagnosisNotice;
+      }).catch((error) => {
+        actionElement.disabled = false;
+        taskDiagnosisNotice = `提交记忆提案失败：${compactError(error)}`;
+        const statusEl = app.querySelector<HTMLElement>('.diagnosis-footer-note');
+        if (statusEl) statusEl.textContent = taskDiagnosisNotice;
+      });
+      return;
+    }
+    if (action === 'rsi-card-copy-offloop') {
+      const cardText = formatRsiOffloopCandidateCard(targetItem, cohortCtx);
+      void copyTimelineText(cardText).then(() => {
+        taskDiagnosisNotice = '已复制脱敏 Offloop 候选评审卡片（仅供人工 PR 闸评审）。';
+        actionElement.dataset.actionState = 'done';
+        actionElement.textContent = '已复制';
+        const statusEl = app.querySelector<HTMLElement>('.diagnosis-footer-note');
+        if (statusEl) statusEl.textContent = taskDiagnosisNotice;
+      }).catch((error) => {
+        taskDiagnosisNotice = `复制 Offloop 卡片失败：${compactError(error)}`;
+        const statusEl = app.querySelector<HTMLElement>('.diagnosis-footer-note');
+        if (statusEl) statusEl.textContent = taskDiagnosisNotice;
+      });
+      return;
+    }
   }
   if (action === 'diagnosis-error-code') {
     const nextCode = (actionElement?.dataset.errorCode ?? '').trim();
@@ -12921,6 +13339,10 @@ app.addEventListener('click', (event) => {
   if (action === 'diagnosis-select-thread') {
     const nextThreadId = actionElement?.dataset.threadId ?? '';
     if (nextThreadId) {
+      if (taskDiagnosisFilter === 'rsi_cohort') {
+        taskDiagnosisFilter = 'all';
+        syncTaskDiagnosisFilterTabs();
+      }
       taskDiagnosisSelectedThreadId = nextThreadId;
       taskDiagnosisSelectedRunId = '';
       syncTaskDiagnosisList();
@@ -12979,17 +13401,55 @@ app.addEventListener('click', (event) => {
     void sendClarification(waiting, reply);
     return;
   }
+  const confirmationBtn = (event.target as Element).closest<HTMLElement>('[data-confirmation]');
+  if (confirmationBtn && confirmationBtn.closest('[data-inline-approval-confirm]')) {
+    const choice = confirmationBtn.dataset.confirmation;
+    const requestId = confirmationBtn.dataset.approvalId ?? inlineApprovalConfirmation?.requestId ?? '';
+    if (choice === 'back') {
+      closeInlineApprovalConfirmation(requestId);
+      return;
+    }
+    const approval = model.approvals.find((item) => item.requestId === requestId);
+    if (approval?.state === 'REQUESTED' && (choice === 'approve' || choice === 'reject')) {
+      inlineApprovalConfirmation = undefined;
+      dispatchApproval(approval.requestId, choice === 'approve', approval.requestDigest);
+    } else {
+      closeInlineApprovalConfirmation(requestId);
+    }
+    return;
+  }
+  if (action === 'scroll-to-approval') {
+    const requestId = actionElement?.dataset.approvalId ?? '';
+    const card = requestId
+      ? app.querySelector<HTMLElement>(`[data-live-region="approvals"] [data-approval-id="${CSS.escape(requestId)}"]`)
+      : app.querySelector<HTMLElement>('[data-live-region="approvals"] .approval-card');
+    if (card) {
+      card.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      const transcript = app.querySelector<HTMLElement>('.transcript');
+      if (transcript) {
+        transcriptStick = true;
+        syncApprovalBanner();
+      }
+    }
+    return;
+  }
   if (action === 'resolve-approval') {
     update(expireRequestedApprovals(model));
     const requestId = actionElement?.dataset.approvalId ?? '';
     const approval = model.approvals.find((item) => item.requestId === requestId);
     const approved = actionElement?.dataset.approved === 'true';
     const alwaysAllow = actionElement?.dataset.alwaysAllow === 'true';
+    const allowForTask = actionElement?.dataset.allowForTask === 'true';
     if (approval?.state === 'REQUESTED' && requestId && !pendingApprovalResolutions.has(requestId)) {
-      if (alwaysAllow && !approval.canAlwaysAllow) return;
-      if (approved && (approval.risk === 'HIGH' || alwaysAllow) && actionElement instanceof HTMLElement) confirmApproval(approval, actionElement, alwaysAllow);
-      else dispatchApproval(requestId, approved, approval.requestDigest);
+      if (alwaysAllow && (!approved || !approval.canAlwaysAllow)) return;
+      if (allowForTask && (!approved || !approval.canAllowForTask)) return;
+      if (approved && !alwaysAllow && !allowForTask && approvalRequiresSecondConfirmation(approval)) {
+        openInlineApprovalConfirmation(approval);
+      } else {
+        dispatchApproval(requestId, approved, approval.requestDigest, { alwaysAllow, allowForTask });
+      }
     }
+    return;
   }
   if (action === 'toggle-context') {
     contextVisible = !contextVisible;
@@ -13592,6 +14052,33 @@ document.addEventListener('keydown', (event) => {
 }, true);
 
 document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && inlineApprovalConfirmation && !document.querySelector('dialog[open]') && !settingsVisible && !taskDiagnosisVisible) {
+    event.preventDefault();
+    closeInlineApprovalConfirmation();
+    return;
+  }
+  if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
+    && activePage === 'workbench' && !document.querySelector('dialog[open]')
+    && !settingsVisible && !taskDiagnosisVisible && !projectPickerVisible && !projectNameDialog && !projectEditDialog) {
+    if (event.key === 'Enter' || event.key === 'Backspace') {
+      const pending = model.approvals.find((item) => item.state === 'REQUESTED');
+      if (pending && !pendingApprovalResolutions.has(pending.requestId)) {
+        event.preventDefault();
+        if (event.key === 'Backspace') {
+          dispatchApproval(pending.requestId, false, pending.requestDigest);
+          return;
+        }
+        if (approvalReviewBlock(pending)) return;
+        if (inlineApprovalConfirmation?.requestId === pending.requestId) return;
+        if (approvalRequiresSecondConfirmation(pending)) {
+          openInlineApprovalConfirmation(pending);
+        } else {
+          dispatchApproval(pending.requestId, true, pending.requestDigest);
+        }
+        return;
+      }
+    }
+  }
   if (event.key === 'Escape' && projectEditDialog) {
     event.preventDefault();
     projectEditDialog = undefined;

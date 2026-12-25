@@ -8,11 +8,15 @@ import { CAPABILITIES, SAFETY_ERROR_CODES, SafetyError } from './runtime-safety-
 import {
   architectureGroundingPluginManifest,
   devecoCliPluginManifest,
+  diagramPluginManifest,
+  experienceLearningPluginManifest,
   expertCouncilPluginManifest,
   presentationPluginManifest,
+  problemAnalysisPluginManifest,
   scheduledTasksPluginManifest,
   shortDramaPluginManifest,
   skillAuthoringPluginManifest,
+  softwareEngineeringPluginManifest,
   strategicPlanningPluginManifest,
   taskDiagnosticsPluginManifest
 } from './role-workflows.mjs';
@@ -38,24 +42,32 @@ import {
 } from './skill-store.mjs';
 import { arg, argValue, currentArgs, hasFlag } from './host/cli-args-and-commands.mjs';
 import { resolveStoreFile } from './platform/paths.mjs';
+import { discoverWorkspaceSkills } from './project-context.mjs';
 
 const BUILTIN_SKILL_MANIFEST_FACTORIES = [
   presentationPluginManifest,
-  scheduledTasksPluginManifest,
+  diagramPluginManifest,
   shortDramaPluginManifest,
   architectureGroundingPluginManifest,
+  problemAnalysisPluginManifest,
+  softwareEngineeringPluginManifest,
   strategicPlanningPluginManifest,
   skillAuthoringPluginManifest,
   expertCouncilPluginManifest,
   devecoCliPluginManifest,
   taskDiagnosticsPluginManifest,
-  scheduledTasksPluginManifest
+  scheduledTasksPluginManifest,
+  experienceLearningPluginManifest
 ];
 
 const BUILTIN_SKILL_METADATA = Object.freeze({
   'presentation-authoring': {
     name: 'PowerPoint 演示文稿构建',
     description: '使用原生 presentation.build/patch 制作带版式与视觉校验的专业 PPTX 演示文稿。'
+  },
+  'diagram-authoring': {
+    name: '方案图与拓扑架构绘制',
+    description: '使用原生 diagram.build/patch 生成纯矢量 SVG、交互式 HTML 与高清 PNG 方案图/拓扑图/架构图/流程图/时序图。'
   },
   'huawei-presentation-style': {
     name: '华为高管胶片风格规范',
@@ -64,6 +76,14 @@ const BUILTIN_SKILL_METADATA = Object.freeze({
   'architecture-grounding': {
     name: '实时代码架构核对',
     description: '基于当前仓库真实源码与 Git 记录做架构总览与文档漂移审查。'
+  },
+  'problem-analysis': {
+    name: '系统性问题分析与根因排查',
+    description: '跨路由配置、提示词/工作流、工具/状态机与门禁/验证层做并行取证、调用链追踪与多假设证伪，输出精确到 file:line 的根因结论与协同修复建议。'
+  },
+  'software-engineering': {
+    name: '多文件软件工程与重构工作流',
+    description: '跨模块检索符号与调用方、使用 task.plan 维护步骤清单、执行无占位符局部补丁与语法自检，并通过测试/类型检查与 git_diff 收敛。'
   },
   'short-drama-authoring': {
     name: '微短剧视频编导制作',
@@ -96,6 +116,10 @@ const BUILTIN_SKILL_METADATA = Object.freeze({
   'scheduled-tasks': {
     name: '定时任务调度与管理',
     description: '使用受控 schedule.* 工具创建、查询、更新、启停和删除持久化定时任务（支持每天、每周、间隔、单次及 5 段 Cron），到期由桌面端或守护进程在独立会话自动执行。'
+  },
+  'experience-learning': {
+    name: '经验总结与记忆沉淀 (/learn)',
+    description: '通过 /learn 或经验复盘指令，按因果四要素提炼已核验经验并去重归档到可复用 SKILL.md 或受控长期记忆（memory.*）。'
   }
 });
 
@@ -160,10 +184,20 @@ const stripUserPrefix = (rawId) => {
   return value;
 };
 
+const WORKSPACE_SKILLS_PLUGIN_ID = 'workspace-skills';
+
+const stripWorkspacePrefix = (rawId) => {
+  const value = String(rawId ?? '').trim();
+  if (value.toLowerCase().startsWith(`${WORKSPACE_SKILLS_PLUGIN_ID}:`)) {
+    return { stripped: value.slice(WORKSPACE_SKILLS_PLUGIN_ID.length + 1), explicitWorkspace: true };
+  }
+  return { stripped: value, explicitWorkspace: false };
+};
+
 const skillListInputSchema = {
   type: 'object',
   properties: {
-    source: { type: 'string', enum: ['all', 'user', 'builtin'] },
+    source: { type: 'string', enum: ['all', 'user', 'workspace', 'builtin'] },
     includeDisabled: { type: 'boolean' }
   },
   additionalProperties: false
@@ -268,6 +302,7 @@ async function withSkillWriteLease({
 
 export function registerSkillTools(registry, {
   skillsDir = defaultSkillsDir(),
+  getWorkspaceRoot,
   leaseProvider,
   onLeaseStarted,
   onLeaseConsumed,
@@ -279,26 +314,33 @@ export function registerSkillTools(registry, {
 
   registry.register({
     name: 'skill.list',
-    description: 'List available DDA skills (both user-created SKILL.md skills in DDA\'s governed skill library and built-in workflow skills).',
+    description: 'List available DDA skills (user-created SKILL.md skills in DDA\'s governed skill library, workspace .agents/skills SKILL.md skills, and built-in workflow skills).',
     inputSchema: skillListInputSchema,
     readOnly: true,
     metadata: { actionClass: 'READ_ONLY', available: true },
     handler: async (input = {}) => {
       const source = input.source ?? 'all';
       const includeDisabled = input.includeDisabled !== false;
-      const userSkills = source === 'builtin'
+      const userSkills = (source === 'builtin' || source === 'workspace')
         ? []
         : (await listUserSkills(skillsDir, { includeDisabled })).map(toSkillSummary);
-      const builtinSkills = source === 'user'
+      const workspaceRoot = typeof getWorkspaceRoot === 'function' ? getWorkspaceRoot() : undefined;
+      const workspaceSkills = (source === 'user' || source === 'builtin' || !workspaceRoot)
+        ? []
+        : ((await discoverWorkspaceSkills(workspaceRoot))?.skills ?? [])
+            .filter((item) => includeDisabled || item.enabled !== false)
+            .map(toSkillSummary);
+      const builtinSkills = (source === 'user' || source === 'workspace')
         ? []
         : listBuiltinSkills().map(toSkillSummary);
-      const combined = [...userSkills, ...builtinSkills];
+      const combined = [...userSkills, ...workspaceSkills, ...builtinSkills];
       return {
         ok: true,
         skills: combined,
         counts: {
           total: combined.length,
           user: userSkills.length,
+          workspace: workspaceSkills.length,
           builtin: builtinSkills.length,
           enabled: combined.filter((item) => item.enabled !== false).length
         }
@@ -308,12 +350,24 @@ export function registerSkillTools(registry, {
 
   registry.register({
     name: 'skill.get',
-    description: 'Read the full specification, trigger matches, and instructions of a user-created or built-in DDA skill by id or ref.',
+    description: 'Read the full specification, trigger matches, and instructions of a user-created, workspace (.agents/skills), or built-in DDA skill by id or ref.',
     inputSchema: skillGetInputSchema,
     readOnly: true,
     metadata: { actionClass: 'READ_ONLY', available: true },
     handler: async (input) => {
       const rawId = String(input?.id ?? '').trim();
+      const workspaceInfo = stripWorkspacePrefix(rawId);
+      const workspaceRoot = typeof getWorkspaceRoot === 'function' ? getWorkspaceRoot() : undefined;
+      if (workspaceInfo.explicitWorkspace && workspaceRoot) {
+        const wsSkills = (await discoverWorkspaceSkills(workspaceRoot))?.skills ?? [];
+        const wsHit = wsSkills.find((item) => item.id.toLowerCase() === workspaceInfo.stripped.toLowerCase() || item.ref.toLowerCase() === rawId.toLowerCase());
+        if (wsHit) {
+          return {
+            ok: true,
+            skill: toSkillDetail(wsHit, formatSkillMarkdown(wsHit))
+          };
+        }
+      }
       const userCandidate = stripUserPrefix(rawId);
       let userSkill;
       try {
@@ -326,6 +380,16 @@ export function registerSkillTools(registry, {
           ok: true,
           skill: toSkillDetail(userSkill, formatSkillMarkdown(userSkill))
         };
+      }
+      if (workspaceRoot) {
+        const wsSkills = (await discoverWorkspaceSkills(workspaceRoot))?.skills ?? [];
+        const wsHit = wsSkills.find((item) => item.id.toLowerCase() === rawId.toLowerCase() || item.ref.toLowerCase() === rawId.toLowerCase());
+        if (wsHit) {
+          return {
+            ok: true,
+            skill: toSkillDetail(wsHit, formatSkillMarkdown(wsHit))
+          };
+        }
       }
       const builtin = findBuiltinSkill(rawId);
       if (builtin) {

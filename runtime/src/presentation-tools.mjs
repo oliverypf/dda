@@ -59,7 +59,7 @@ const columnSchema = {
   }
 };
 
-const calloutSchema = {
+export const calloutSchema = {
   anyOf: [
     { type: 'string', maxLength: 400 },
     {
@@ -81,13 +81,13 @@ const calloutSchema = {
 
 const DIAGRAM_TONE_HINT = 'Optional semantic tone (e.g. accent, primary, secondary, emerald, success, amber, warning, rose, danger, violet, neutral).';
 
-const toneSchema = {
+export const toneSchema = {
   type: 'string',
   maxLength: 32,
   description: DIAGRAM_TONE_HINT
 };
 
-const edgeSchema = {
+export const edgeSchema = {
   type: 'object',
   required: ['from', 'to'],
   additionalProperties: false,
@@ -183,7 +183,7 @@ const archSidebarItemSchema = {
   ]
 };
 
-const archSidebarSchema = {
+export const archSidebarSchema = {
   type: 'object',
   additionalProperties: false,
   properties: {
@@ -197,6 +197,153 @@ const archSidebarSchema = {
     tone: toneSchema,
     items: { type: 'array', minItems: 1, maxItems: 6, items: archSidebarItemSchema },
     nodes: { type: 'array', minItems: 1, maxItems: 6, items: archSidebarItemSchema }
+  }
+};
+
+const tableCellSchema = {
+  anyOf: [
+    { type: ['string', 'number', 'boolean'], maxLength: 420 },
+    {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        title: { type: 'string', maxLength: 100 },
+        text: { type: 'string', maxLength: 420 },
+        body: { type: 'string', maxLength: 420 },
+        bullets: { type: 'array', maxItems: 6, items: { type: 'string', maxLength: 140 } }
+      }
+    }
+  ]
+};
+
+const topoNodeItemSchema = {
+  anyOf: [
+    { type: 'string', maxLength: 72 },
+    {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        id: { type: 'string', maxLength: 48 },
+        label: { type: 'string', maxLength: 72 },
+        detail: { type: 'string', maxLength: 120 },
+        bullets: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 110 } },
+        badge: { type: 'string', maxLength: 24 },
+        status: { type: 'string', maxLength: 18 },
+        kind: { type: 'string', maxLength: 24 },
+        tone: toneSchema,
+        emphasis: { type: 'boolean' }
+      }
+    }
+  ]
+};
+
+export const topoStageSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', maxLength: 48 },
+    badge: { type: 'string', maxLength: 20 },
+    title: { type: 'string', maxLength: 64 },
+    subtitle: { type: 'string', maxLength: 80 },
+    tone: toneSchema,
+    borderStyle: { type: 'string', enum: ['dashed', 'solid'] },
+    internalFlow: { type: 'string', maxLength: 16 },
+    weight: { type: 'number', minimum: 0.5, maximum: 3.5 },
+    columns: { type: 'integer', minimum: 1, maximum: 3 },
+    internalFlow: { type: 'string', enum: ['down', 'vertical', 'right', 'none'] },
+    nodes: { type: 'array', maxItems: 8, items: topoNodeItemSchema }
+  }
+};
+
+export const topoBottomBarSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', maxLength: 48 },
+    badge: { type: 'string', maxLength: 20 },
+    title: { type: 'string', maxLength: 90 },
+    detail: { type: 'string', maxLength: 160 },
+    tone: toneSchema,
+    borderStyle: { type: 'string', enum: ['dashed', 'solid'] },
+    items: { type: 'array', maxItems: 6, items: topoNodeItemSchema },
+    nodes: { type: 'array', maxItems: 6, items: topoNodeItemSchema }
+  }
+};
+
+export const strictLegendItemSchema = {
+  anyOf: [
+    { type: 'string', maxLength: 36 },
+    {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        label: { type: 'string', maxLength: 36 },
+        tone: toneSchema,
+        style: { type: 'string', maxLength: 16 },
+        dashed: { type: 'boolean' }
+      }
+    }
+  ]
+};
+
+export const strictArchLayerSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', maxLength: 48 },
+    title: { type: 'string', maxLength: 80 },
+    subtitle: { type: 'string', maxLength: 60 },
+    badge: { type: 'string', maxLength: 28 },
+    tone: toneSchema,
+    weight: { type: 'number', minimum: 0.5, maximum: 3.5 },
+    columns: { type: 'integer', minimum: 1, maximum: 6 },
+    groups: { type: 'array', maxItems: 5, items: archGroupSchema },
+    nodes: { type: 'array', maxItems: 8, items: archNodeItemSchema }
+  }
+};
+
+export const strictFlowNodeSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', maxLength: 64 },
+    label: { type: 'string', maxLength: 120 },
+    detail: { type: 'string', maxLength: 160 },
+    kind: { type: 'string', maxLength: 32 },
+    lane: { type: 'string', maxLength: 60 },
+    tone: toneSchema,
+    emphasis: { type: 'boolean' }
+  }
+};
+
+export const strictSeqActorSchema = {
+  anyOf: [
+    { type: 'string', minLength: 1, maxLength: 120 },
+    {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        id: { type: 'string', maxLength: 64 },
+        label: { type: 'string', maxLength: 120 },
+        detail: { type: 'string', maxLength: 160 },
+        tone: toneSchema
+      }
+    }
+  ]
+};
+
+export const strictSeqMessageSchema = {
+  type: 'object',
+  required: ['from', 'to'],
+  additionalProperties: false,
+  properties: {
+    from: { type: 'string', minLength: 1, maxLength: 64 },
+    to: { type: 'string', minLength: 1, maxLength: 64 },
+    label: { type: 'string', maxLength: 160 },
+    style: { type: 'string', maxLength: 32 },
+    dashed: { type: 'boolean' },
+    tone: toneSchema,
+    bidirectional: { type: 'boolean' }
   }
 };
 
@@ -225,10 +372,28 @@ const slideSchema = {
     tone: toneSchema,
     emphasis: { type: 'boolean' },
     takeaway: {
-      type: 'string',
-      maxLength: 220,
-      description: 'Optional bottom key-conclusion bar displayed above the footer on content slides (great for executive/Huawei-style decks). Distinct from takeaways[] used by layout="summary".'
+      anyOf: [
+        { type: 'string', maxLength: 240 },
+        {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            label: { type: 'string', maxLength: 40 },
+            badge: { type: 'string', maxLength: 40 },
+            title: { type: 'string', maxLength: 40 },
+            heading: { type: 'string', maxLength: 40 },
+            text: { type: 'string', maxLength: 240 },
+            body: { type: 'string', maxLength: 240 },
+            detail: { type: 'string', maxLength: 240 }
+          }
+        }
+      ],
+      description: 'Optional bottom key-conclusion/guardrail bar displayed above the footer on content slides (string like "**切换底线**：..." or {label, text}). Distinct from takeaways[] used by layout="summary".'
     },
+    appendix: { type: 'boolean', description: 'Mark slide as a backup appendix slide (numbered "附录 1 / K" separately from main deck "X / M").' },
+    isAppendix: { type: 'boolean' },
+    backup: { type: 'boolean' },
+    tableStyle: { type: 'string', enum: [...PRESENTATION_STYLE_OPTIONS.tableStyle], description: 'Optional per-slide table styling ("clean" Huawei light-header, "executive", or "striped").' },
     footer: { type: 'string', maxLength: 120 },
     notes: { type: 'string', maxLength: 2000 },
     author: { type: 'string', maxLength: 100 },
@@ -264,7 +429,7 @@ const slideSchema = {
         ]
       }
     },
-    summary: { type: 'string', maxLength: 220, description: 'Optional bottom summary bar for layout="table" (for layout="summary", put key points in takeaways[]).' },
+    summary: { type: 'string', maxLength: 260, description: 'Optional bottom summary bar for layout="table" (for layout="summary", put key points in takeaways[]).' },
     cta: { type: 'string', maxLength: 240, description: 'Optional next-step / call-to-action text shown in the right highlight panel on layout="summary".' },
     callout: calloutSchema,
     highlight: {
@@ -304,6 +469,8 @@ const slideSchema = {
               badge: { type: 'string', maxLength: 28 },
               tag: { type: 'string', maxLength: 48 },
               ref: { type: 'string', maxLength: 48 },
+              pageRange: { type: 'string', maxLength: 32, description: 'For layout="agenda": optional right-aligned page range badge (e.g. "P3–P4").' },
+              pages: { type: 'string', maxLength: 32 },
               source: { type: 'string', maxLength: 48 },
               tone: toneSchema,
               question: { type: 'string', maxLength: 120 },
@@ -424,9 +591,9 @@ const slideSchema = {
     },
     phases: {
       type: 'array',
-      minItems: 2,
+      minItems: 1,
       maxItems: 6,
-      description: 'For layout="roadmap": 2-6 time phases / quarters (strings or {label, subtitle?}).',
+      description: 'For layout="roadmap": 2-6 time phases / quarters (strings or {label, subtitle?}). For layout="sequence": optional stage bands ({title, fromStep, toStep, tone?}) grouping consecutive 1-based message steps.',
       items: {
         anyOf: [
           { type: 'string', maxLength: 40 },
@@ -435,13 +602,16 @@ const slideSchema = {
             additionalProperties: false,
             properties: {
               label: { type: 'string', maxLength: 40 },
-              title: { type: 'string', maxLength: 40 },
+              title: { type: 'string', maxLength: 48 },
               name: { type: 'string', maxLength: 40 },
               quarter: { type: 'string', maxLength: 40 },
               subtitle: { type: 'string', maxLength: 60 },
               detail: { type: 'string', maxLength: 60 },
               period: { type: 'string', maxLength: 60 },
-              date: { type: 'string', maxLength: 60 }
+              date: { type: 'string', maxLength: 60 },
+              fromStep: { type: 'integer', minimum: 1, maximum: 10 },
+              toStep: { type: 'integer', minimum: 1, maximum: 10 },
+              tone: toneSchema
             }
           }
         ]
@@ -811,9 +981,24 @@ const slideSchema = {
     rows: {
       type: 'array',
       minItems: 1,
-      maxItems: 10,
-      description: 'For layout="table": required list of >=1 data rows matching columns.',
-      items: { type: 'array', maxItems: 8, items: { type: ['string', 'number', 'boolean'], maxLength: 160 } }
+      maxItems: 12,
+      description: 'For layout="table": required list of >=1 data rows matching columns. Cells accept multi-line strings ("**标题**\\n• 要点") or {title?, text?, bullets?} objects.',
+      items: {
+        type: 'array',
+        maxItems: 8,
+        items: tableCellSchema
+      }
+    },
+    stages: {
+      type: 'array',
+      minItems: 2,
+      maxItems: 5,
+      description: 'For layout="topology": 2-5 left-to-right horizontal domain containers ({id?, badge?, title, subtitle?, tone?, borderStyle?, weight?, columns?, nodes[]}).',
+      items: topoStageSchema
+    },
+    bottomBar: {
+      ...topoBottomBarSchema,
+      description: 'Optional cross-cutting bottom bar under stages in layout="topology" (e.g. cryptographic verification layer).'
     },
     chart: {
       type: 'object',
@@ -885,7 +1070,7 @@ const slideSchema = {
       type: 'array',
       minItems: 1,
       maxItems: 8,
-      description: 'For layout="composite": 1-8 grid zones on a 12-column canvas (row 1..4, col 1..12, colSpan 1..12, rowSpan 1..3). Supported kinds: kpi-strip (metrics[]), layers (layers[]), table (columns/rows), chart (chart), svg (svg), steps (steps[]), bullets (body/bullets[]), callout (body/badge).',
+      description: 'For layout="composite": 1-8 grid zones on a 12-column canvas (row 1..4, col 1..12, colSpan 1..12, rowSpan 1..3). Supported kinds: kpi-strip (metrics[]), topology (stages[], bottomBar?, edges?), architecture (layers[], edges?), flowchart (nodes[], edges[]), sequence (actors[], messages[]), layers (layers[]), table (columns/rows), chart (chart), svg (svg), steps (steps[]), bullets (body/bullets[]), callout (body/badge).',
       items: {
         type: 'object',
         additionalProperties: false,
@@ -934,45 +1119,49 @@ const slideSchema = {
           },
           columns: { type: 'array', minItems: 2, maxItems: 7, items: { type: 'string', maxLength: 50 } },
           colWidths: { type: 'array', minItems: 2, maxItems: 7, items: { type: 'number', exclusiveMinimum: 0 } },
+          tableStyle: { type: 'string', enum: [...PRESENTATION_STYLE_OPTIONS.tableStyle] },
           rows: {
             type: 'array',
             minItems: 1,
             maxItems: 8,
-            items: { type: 'array', maxItems: 7, items: { type: ['string', 'number', 'boolean'], maxLength: 120 } }
+            items: {
+              type: 'array',
+              maxItems: 7,
+              items: tableCellSchema
+            }
+          },
+          stages: { type: 'array', minItems: 2, maxItems: 5, items: topoStageSchema },
+          bottomBar: topoBottomBarSchema,
+          legend: { type: 'array', maxItems: 6, items: strictLegendItemSchema },
+          leftSidebar: archSidebarSchema,
+          sidebar: archSidebarSchema,
+          flowDirection: { type: 'string', maxLength: 16 },
+          direction: { type: 'string', enum: ['LR', 'TB'] },
+          lanes: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 60 } },
+          nodes: { type: 'array', minItems: 2, maxItems: 12, items: strictFlowNodeSchema },
+          edges: { type: 'array', maxItems: 18, items: edgeSchema },
+          actors: { type: 'array', minItems: 2, maxItems: 6, items: strictSeqActorSchema },
+          messages: { type: 'array', minItems: 1, maxItems: 10, items: strictSeqMessageSchema },
+          phases: {
+            type: 'array',
+            maxItems: 6,
+            items: {
+              type: 'object',
+              required: ['title', 'fromStep', 'toStep'],
+              additionalProperties: false,
+              properties: {
+                title: { type: 'string', minLength: 1, maxLength: 48 },
+                fromStep: { type: 'integer', minimum: 1, maximum: 10 },
+                toStep: { type: 'integer', minimum: 1, maximum: 10 },
+                tone: toneSchema
+              }
+            }
           },
           layers: {
             type: 'array',
             minItems: 2,
-            maxItems: 5,
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: {
-                title: { type: 'string', maxLength: 60 },
-                name: { type: 'string', maxLength: 60 },
-                tone: toneSchema,
-                nodes: {
-                  type: 'array',
-                  maxItems: 6,
-                  items: {
-                    anyOf: [
-                      { type: 'string', maxLength: 48 },
-                      {
-                        type: 'object',
-                        additionalProperties: false,
-                        properties: {
-                          label: { type: 'string', maxLength: 48 },
-                          title: { type: 'string', maxLength: 48 },
-                          detail: { type: 'string', maxLength: 64 },
-                          tone: toneSchema,
-                          emphasis: { type: 'boolean' }
-                        }
-                      }
-                    ]
-                  }
-                }
-              }
-            }
+            maxItems: 7,
+            items: strictArchLayerSchema
           },
           svg: { type: 'string', maxLength: 65536 },
           caption: { type: 'string', maxLength: 100 },
@@ -1030,7 +1219,7 @@ const slideSchema = {
 
 const hexColorSchema = { type: 'string', pattern: '^#?[0-9A-Fa-f]{3}([0-9A-Fa-f]{3})?$', maxLength: 7 };
 
-const customThemeSchema = {
+export const customThemeSchema = {
   type: 'object',
   additionalProperties: false,
   description: 'Custom brand or reference-file palette and typography (hex colors, optional distinct cover palette, and CJK/Latin font faces).',
@@ -1073,6 +1262,7 @@ const styleSchema = {
     coverStyle: { type: 'string', enum: [...PRESENTATION_STYLE_OPTIONS.coverStyle] },
     cardStyle: { type: 'string', enum: [...PRESENTATION_STYLE_OPTIONS.cardStyle] },
     density: { type: 'string', enum: [...PRESENTATION_STYLE_OPTIONS.density] },
+    tableStyle: { type: 'string', enum: [...PRESENTATION_STYLE_OPTIONS.tableStyle] },
     footerRule: { type: 'boolean' },
     showPageNumber: { type: 'boolean' }
   }
@@ -1138,6 +1328,10 @@ const buildInputSchema = {
         author: { type: 'string', maxLength: 100 },
         date: { type: 'string', maxLength: 60 },
         footer: { type: 'string', maxLength: 120 },
+        classification: { type: 'string', maxLength: 32, description: 'Optional document security classification (e.g. "内部公开", "秘密") shown on cover and footer prefix.' },
+        securityLevel: { type: 'string', maxLength: 32 },
+        confidentiality: { type: 'string', maxLength: 32 },
+        allowImplementationPlan: { type: 'boolean', description: 'Set true when an annual work plan or schedule slide is explicitly required on Huawei themes.' },
         slides: { type: 'array', minItems: 1, maxItems: 40, items: slideSchema }
       }
     },
@@ -1178,7 +1372,11 @@ const deckMetaPatchSchema = {
     style: styleSchema,
     author: { type: 'string', maxLength: 100 },
     date: { type: 'string', maxLength: 60 },
-    footer: { type: 'string', maxLength: 120 }
+    footer: { type: 'string', maxLength: 120 },
+    classification: { type: 'string', maxLength: 32 },
+    securityLevel: { type: 'string', maxLength: 32 },
+    confidentiality: { type: 'string', maxLength: 32 },
+    allowImplementationPlan: { type: 'boolean' }
   }
 };
 
@@ -1205,11 +1403,12 @@ const messageSelectorSchema = {
   }
 };
 
-const diagramPatchSchema = {
+export const diagramPatchSchema = {
   type: 'object',
   additionalProperties: false,
-  description: 'Surgical diagram edits for architecture, flowchart, sequence, or custom SVG diagram slides without rewriting the whole slide JSON.',
+  description: 'Surgical diagram edits for architecture, topology, flowchart, sequence, custom SVG diagram slides, or embedded diagram zones inside layout="composite".',
   properties: {
+    zoneId: { type: 'string', maxLength: 40, description: 'Optional target zone id when patching a diagram zone inside layout="composite".' },
     direction: { type: 'string', enum: ['LR', 'TB'], description: 'Update flowchart direction.' },
     updateNodes: {
       type: 'array',
@@ -1228,9 +1427,12 @@ const diagramPatchSchema = {
           lane: { type: 'string', maxLength: 60 },
           emphasis: { type: 'boolean' },
           tag: { type: 'string', maxLength: 32 },
-          status: { type: 'string', maxLength: 16 },
+          status: { type: 'string', maxLength: 18 },
+          bullets: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 110 } },
           layerIndex: { type: 'integer', minimum: 0, maximum: 10, description: 'Architecture only: move node to this 0-based layer index.' },
-          layerId: { type: 'string', maxLength: 64, description: 'Architecture only: move node to layer matching this id or title.' }
+          layerId: { type: 'string', maxLength: 64, description: 'Architecture only: move node to layer matching this id or title.' },
+          stageIndex: { type: 'integer', minimum: 0, maximum: 4, description: 'Topology only: move node to this 0-based stage index.' },
+          stageId: { type: 'string', maxLength: 64, description: 'Topology only: move node to stage matching this id or title.' }
         }
       }
     },
@@ -1249,9 +1451,12 @@ const diagramPatchSchema = {
           lane: { type: 'string', maxLength: 60 },
           emphasis: { type: 'boolean' },
           tag: { type: 'string', maxLength: 32 },
-          status: { type: 'string', maxLength: 16 },
+          status: { type: 'string', maxLength: 18 },
+          bullets: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 110 } },
           layerIndex: { type: 'integer', minimum: 0, maximum: 10 },
           layerId: { type: 'string', maxLength: 64 },
+          stageIndex: { type: 'integer', minimum: 0, maximum: 4 },
+          stageId: { type: 'string', maxLength: 64 },
           insertIndex: { type: 'integer', minimum: 0, maximum: 24 }
         }
       }
@@ -1605,11 +1810,13 @@ const buildPromptSchema = {
         author: { type: 'string' },
         date: { type: 'string' },
         footer: { type: 'string' },
+        classification: { type: 'string' },
+        allowImplementationPlan: { type: 'boolean' },
         slides: {
           type: 'array',
           minItems: 1,
           maxItems: 40,
-          description: 'Array of slide specs. Common fields: layout, title, subtitle, kicker, takeaway, footer, notes, tone. Layout fields: bullets/items, cards, metrics, pillars, phases, tracks, quadrants, left/right, steps, layers/leftSidebar/rightSidebar/zones/legend, nodes/edges/reverseEdges, actors/messages, svg, chart, columns/rows, pairs, takeaways, sources.',
+          description: 'Array of slide specs. Common fields: layout, title, subtitle, kicker, takeaway (string or {label,text}), appendix, tableStyle, footer, notes, tone. Layout fields: bullets/items, cards, metrics, pillars, phases, tracks, quadrants, left/right, steps, stages/domains/bottomBar (topology), layers/leftSidebar/rightSidebar/zones/legend, nodes/edges, actors/messages, svg, chart, columns/rows (multi-line string or {title,text,bullets}), pairs, takeaways, sources.',
           items: {
             type: 'object',
             required: ['title'],
@@ -1619,7 +1826,9 @@ const buildPromptSchema = {
               title: { type: 'string' },
               subtitle: { type: 'string' },
               kicker: { type: 'string' },
-              takeaway: { type: 'string' },
+              appendix: { type: 'boolean' },
+              tableStyle: { type: 'string', enum: [...PRESENTATION_STYLE_OPTIONS.tableStyle] },
+              takeaway: { anyOf: [{ type: 'string' }, { type: 'object', additionalProperties: true }] },
               notes: { type: 'string' }
             }
           }
@@ -1736,16 +1945,37 @@ const findEdgeMatchIndex = (list, selector, { oneBasedStep = false } = {}) => {
   });
 };
 
-function applyDiagramPatchToSlide(slide, patch, prefix) {
+export function applyDiagramPatchToSlide(slide, patch, prefix) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
     throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: diagramPatch object is required`);
   }
   const target = structuredClone(slide);
+  if (String(target.layout ?? '').trim().toLowerCase() === 'composite' || Array.isArray(target.zones)) {
+    const zones = Array.isArray(target.zones) ? target.zones : [];
+    const diagKinds = new Set(['topology', 'architecture', 'flowchart', 'sequence', 'svg']);
+    const zIdx = patch.zoneId
+      ? zones.findIndex((z) => normToken(z?.id) === normToken(patch.zoneId))
+      : zones.findIndex((z) => diagKinds.has(normToken(z?.kind || z?.type)) || Array.isArray(z?.stages) || Array.isArray(z?.domains) || Array.isArray(z?.layers));
+    if (zIdx < 0) {
+      throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: no matching diagram zone found inside composite slide${patch.zoneId ? ` for zoneId="${patch.zoneId}"` : ''}`);
+    }
+    const zone = zones[zIdx];
+    const syntheticKind = zone.kind || zone.type || (Array.isArray(zone.stages) || Array.isArray(zone.domains) ? 'topology' : (Array.isArray(zone.layers) ? 'architecture' : (Array.isArray(zone.actors) ? 'sequence' : (typeof zone.svg === 'string' ? 'svg' : 'flowchart'))));
+    const patchedSynthetic = applyDiagramPatchToSlide(
+      { ...zone, layout: syntheticKind === 'svg' ? 'diagram' : syntheticKind },
+      { ...patch, zoneId: undefined },
+      `${prefix} zone "${zone.id || zIdx}"`
+    );
+    delete patchedSynthetic.layout;
+    target.zones[zIdx] = { ...patchedSynthetic, kind: zone.kind || syntheticKind };
+    return target;
+  }
   const inferred = String(target.layout ?? '').trim().toLowerCase()
-    || (Array.isArray(target.layers) ? 'architecture'
-      : Array.isArray(target.nodes) ? 'flowchart'
-        : (Array.isArray(target.actors) || Array.isArray(target.messages)) ? 'sequence'
-          : typeof target.svg === 'string' ? 'diagram' : '');
+    || (Array.isArray(target.stages) || Array.isArray(target.domains) ? 'topology'
+      : Array.isArray(target.layers) ? 'architecture'
+        : Array.isArray(target.nodes) ? 'flowchart'
+          : (Array.isArray(target.actors) || Array.isArray(target.messages)) ? 'sequence'
+            : typeof target.svg === 'string' ? 'diagram' : '');
 
   if (patch.direction) {
     target.direction = patch.direction;
@@ -1776,7 +2006,111 @@ function applyDiagramPatchToSlide(slide, patch, prefix) {
   }
 
   // 2. Architecture / Flowchart node updates
-  if (inferred === 'architecture' && Array.isArray(target.layers)) {
+  if (inferred === 'topology' && (Array.isArray(target.stages) || Array.isArray(target.domains))) {
+    const stageKey = Array.isArray(target.stages) ? 'stages' : 'domains';
+    const stages = target[stageKey];
+    const findStageIndex = ({ stageIndex, stageId }) => {
+      if (Number.isInteger(stageIndex) && stageIndex >= 0 && stageIndex < stages.length) return stageIndex;
+      if (typeof stageId === 'string' && stageId.trim()) {
+        const needle = normToken(stageId);
+        return stages.findIndex((st) => normToken(st?.id) === needle || normToken(st?.title ?? st?.name ?? st?.label) === needle);
+      }
+      return -1;
+    };
+    if (Array.isArray(patch.updateNodes)) {
+      for (const upd of patch.updateNodes) {
+        const needle = upd?.id || upd?.matchLabel;
+        if (!needle) continue;
+        let foundStage = -1;
+        let foundPos = -1;
+        let arrKey = 'nodes';
+        for (let si = 0; si < stages.length; si += 1) {
+          const st = stages[si];
+          const k = Array.isArray(st?.nodes) ? 'nodes' : 'items';
+          const arr = Array.isArray(st?.[k]) ? st[k] : [];
+          const ni = arr.findIndex((n) => matchesNodeIdentifier(n, needle));
+          if (ni >= 0) { foundStage = si; foundPos = ni; arrKey = k; break; }
+        }
+        if (foundStage < 0 && target.bottomBar && Array.isArray(target.bottomBar.nodes)) {
+          const ni = target.bottomBar.nodes.findIndex((n) => matchesNodeIdentifier(n, needle));
+          if (ni >= 0) {
+            const obj = ensureNodeObject(target.bottomBar.nodes[ni]);
+            for (const field of ['label', 'detail', 'bullets', 'status', 'tag', 'tone', 'emphasis']) {
+              if (upd[field] !== undefined) obj[field] = upd[field];
+            }
+            target.bottomBar.nodes[ni] = obj;
+            continue;
+          }
+        }
+        if (foundStage < 0) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: node "${needle}" not found in topology stages`);
+        }
+        const obj = ensureNodeObject(stages[foundStage][arrKey][foundPos]);
+        const oldId = nodeIdOf(obj);
+        if (upd.newId !== undefined) obj.id = upd.newId;
+        for (const field of ['label', 'detail', 'bullets', 'kind', 'tone', 'emphasis', 'tag', 'status']) {
+          if (upd[field] !== undefined) obj[field] = upd[field];
+        }
+        const destStage = findStageIndex({ stageIndex: upd.stageIndex, stageId: upd.stageId });
+        if (destStage >= 0 && destStage !== foundStage) {
+          stages[foundStage][arrKey].splice(foundPos, 1);
+          stages[destStage].nodes = Array.isArray(stages[destStage].nodes) ? stages[destStage].nodes : [];
+          stages[destStage].nodes.push(obj);
+        } else {
+          stages[foundStage][arrKey][foundPos] = obj;
+        }
+        if (upd.newId && oldId && upd.newId !== oldId && Array.isArray(target.edges)) {
+          for (const edge of target.edges) {
+            if (normToken(edge.from) === normToken(oldId)) edge.from = upd.newId;
+            if (normToken(edge.to) === normToken(oldId)) edge.to = upd.newId;
+          }
+        }
+      }
+    }
+    if (Array.isArray(patch.addNodes)) {
+      for (const added of patch.addNodes) {
+        const destStage = findStageIndex({ stageIndex: added.stageIndex, stageId: added.stageId });
+        const si = destStage >= 0 ? destStage : stages.length - 1;
+        stages[si].nodes = Array.isArray(stages[si].nodes) ? stages[si].nodes : [];
+        const nodeObj = {
+          ...(added.id ? { id: added.id } : {}),
+          label: added.label,
+          ...(added.detail !== undefined ? { detail: added.detail } : {}),
+          ...(added.bullets !== undefined ? { bullets: added.bullets } : {}),
+          ...(added.status !== undefined ? { status: added.status } : {}),
+          ...(added.tag !== undefined ? { tag: added.tag } : {}),
+          ...(added.tone !== undefined ? { tone: added.tone } : {}),
+          ...(added.emphasis !== undefined ? { emphasis: added.emphasis } : {})
+        };
+        if (Number.isInteger(added.insertIndex)) {
+          const pos = Math.max(0, Math.min(stages[si].nodes.length, added.insertIndex));
+          stages[si].nodes.splice(pos, 0, nodeObj);
+        } else {
+          stages[si].nodes.push(nodeObj);
+        }
+      }
+    }
+    if (Array.isArray(patch.removeNodes) && patch.removeNodes.length > 0) {
+      const removedIds = new Set();
+      for (const needle of patch.removeNodes) {
+        for (const st of stages) {
+          const k = Array.isArray(st.nodes) ? 'nodes' : (Array.isArray(st.items) ? 'items' : null);
+          if (!k) continue;
+          st[k] = st[k].filter((n) => {
+            if (matchesNodeIdentifier(n, needle)) {
+              removedIds.add(normToken(nodeIdOf(n)));
+              removedIds.add(normToken(nodeLabelOf(n)));
+              return false;
+            }
+            return true;
+          });
+        }
+      }
+      if (removedIds.size > 0 && Array.isArray(target.edges)) {
+        target.edges = target.edges.filter((e) => !removedIds.has(normToken(e.from)) && !removedIds.has(normToken(e.to)));
+      }
+    }
+  } else if (inferred === 'architecture' && Array.isArray(target.layers)) {
     const findLayerIndex = ({ layerIndex, layerId }) => {
       if (Number.isInteger(layerIndex) && layerIndex >= 0 && layerIndex < target.layers.length) return layerIndex;
       if (typeof layerId === 'string' && layerId.trim()) {
@@ -2163,7 +2497,7 @@ export function applyPresentationPatchOps(rawDeck, ops) {
   }
   const next = structuredClone(rawDeck);
   const slides = next.slides;
-  const ALLOWED_META_KEYS = new Set(['title', 'subtitle', 'tagline', 'theme', 'customTheme', 'style', 'author', 'date', 'footer']);
+  const ALLOWED_META_KEYS = new Set(['title', 'subtitle', 'tagline', 'theme', 'customTheme', 'style', 'author', 'date', 'footer', 'classification', 'securityLevel', 'confidentiality', 'allowImplementationPlan']);
 
   for (let i = 0; i < ops.length; i += 1) {
     const item = ops[i];
@@ -2257,7 +2591,7 @@ export function applyPresentationPatchOps(rawDeck, ops) {
   return next;
 }
 
-const TOP_LEVEL_DECK_ALIAS_KEYS = ['title', 'subtitle', 'tagline', 'theme', 'customTheme', 'style', 'author', 'date', 'footer', 'slides'];
+const TOP_LEVEL_DECK_ALIAS_KEYS = ['title', 'subtitle', 'tagline', 'theme', 'customTheme', 'style', 'author', 'date', 'footer', 'classification', 'securityLevel', 'confidentiality', 'allowImplementationPlan', 'slides'];
 
 export function normalizePresentationBuildInput(rawInput) {
   if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return rawInput;
@@ -2772,13 +3106,12 @@ export function registerPresentationTools(registry, {
   registry.register({
     name: 'presentation.build',
     description: [
-      'Compile Deck Spec JSON into a native editable 16:9 .pptx with built-in themes, referenceStylePath style matching, deck.customTheme/style, slide.takeaway, native vector diagrams, offline SVG, charts, OOXML & Playwright layout checks.',
-      `Default theme: ${DEFAULT_THEME} (Huawei Navy #163A6B + crisp white + One-Touch Red #C7000B; also huawei-cloud tech-blue & huawei-keynote dark). Themes: ${Object.keys(PRESENTATION_THEMES).join(', ')}.`,
+      'Compile Deck Spec JSON into a native editable 16:9 .pptx with themes, referenceStylePath matching, native vector diagrams, SVG, charts, OOXML & Playwright checks.',
+      `Default theme: ${DEFAULT_THEME} (Navy #163A6B + white + Red #C7000B). Themes: ${Object.keys(PRESENTATION_THEMES).join(', ')}.`,
       `Layouts: ${PRESENTATION_LAYOUTS.join(', ')}.`,
-      `Required fields by layout (in addition to layout & title): section(optional number/tags), agenda(items), executive-summary(verdict, pillars[2-4], optional decision), metrics(metrics with optional delta/trend), two-column(left, right), comparison(pairs, optional leftHeading/rightHeading/leftTone/rightTone), cards(cards), qa-grid(items of {question, answer, tag?}), flow(steps), roadmap(phases[2-6], tracks[2-6]), matrix(quadrants[4], optional xAxis/yAxis), architecture(layers: 2-${MAX_ARCHITECTURE_LAYERS}), flowchart(nodes, edges), sequence(actors, messages), diagram(svg), table(columns, rows), chart(chart: bar/horizontal-bar/stacked-bar/line/pie/doughnut), composite(zones[1-8] on 12-col grid: kpi-strip/layers/table/chart/svg/steps/bullets/callout, optional grid.rowWeights), bullets(bullets or body), summary(takeaways, optional highlight/cta), sources(sources: 1-${MAX_SOURCES}). Supports **bold** inline lead-in emphasis (and auto-bolds crisp "关键词：" lead-ins).`,
-      'Pass referenceStylePath to match a reference file style. Diagrams: architecture (ALWAYS prefer layout="architecture" over hand-coded <svg> for 应用架构图/系统架构图: 2+ layers, use layers[].groups[] to group 业务域/功能域 inside core application layers, optional leftSidebar + sidebar for dual cross-cutting pillars, node.kind [client/gateway/service/ai/queue/database/external], node.status ["新建"/"升级"/"已有"/"核心"] + legend[], sidebar.items[].detail, and 4-8 primary call/data edges rather than spaghetti lines), flowchart (box labels <=6 CJK chars, draw promised branches), sequence (labels <=22 weighted units), diagram (offline <svg> viewBox="0 0 740 480" or "0 0 1140 480", text >=13px, 3-4 insights + callout), chart ONLY for real comparative/trend data (no file-count vanity charts or >6x extreme skew).',
-      'Lead content slides with conclusion-first Action Titles (no bare labels like "背景介绍/总体架构/实施计划/风险分析") backed by concrete evidence; Huawei-style decks (huawei-exec/huawei-cloud/huawei-keynote) omit implementation-plan/schedule slides ("实施计划/落地排期/roadmap") unless explicitly requested; planning/SP/BP decks need option comparisons, Non-Goals, RACI, quantified KPIs/guardrails, and risk trigger + fallback plans; annual summary & next-year planning decks must ground this year\'s shipped work and unfinished carry-over items in project files/git history and map real industry trends to next-year bets (checked via ANNUAL_MISSING_* warnings). Keep layouts balanced without padding fluff for advisory warnings (e.g. PANEL_SPARSE_VOID); never stack callout + takeaway; omit redundant number/step/kicker prefixes; unify chapter numbering; deliver promised tradeoffs/costs.',
-      'Fix blocking layoutAudit.warnings (severity="blocking") & Playwright visualCheck issues via presentation.patch({ path, ops }); call presentation.visual_review({ path }) when a vision model is available to catch visual defects. For 10+ slides, build 3-5 starter slides (checkLayout: false) then append via presentation.patch (checkLayout: true last). Default overwrite=false auto-versions pre-existing files (-v2/-v3) while updating this run\'s file in place. Prefer this tool over hand-writing OOXML.'
+      `Key fields: section(number/tags), agenda(items w/ pageRange?), executive-summary(verdict, pillars[2-4], decision?), metrics(delta/trend), two-column(left, right), comparison(pairs), cards(cards), qa-grid(items), flow(steps), roadmap(phases[2-6], tracks[2-6]), matrix(quadrants[4]), architecture(layers: 2-${MAX_ARCHITECTURE_LAYERS}, groups[], leftSidebar/sidebar, kind/status/legend[]), topology(stages[2-5], node bullets[], bottomBar?, legend[], edges[]), flowchart(nodes, edges), sequence(actors, messages), diagram(svg), table(columns, rows: multi-line "**标题**\\n• 要点" or {title,text,bullets}, tableStyle="clean"?), chart(bar/horizontal-bar/stacked-bar/line/pie/doughnut), composite(zones[1-8] 12-col: kpi-strip/topology/architecture/flowchart/sequence/layers/table/chart/svg/steps/bullets/callout), bullets, summary(takeaways, highlight/cta), sources(1-${MAX_SOURCES}). Supports appendix:true ("附录 1 / K"), deck.classification ("内部公开"), takeaway string or {label,text}.`,
+      'Use layout="topology" for E2E/AS-IS→TO-BE domains and layout="architecture" for layered 应用架构图 (never hand-coded <svg>). Charts only for real comparative/trend data (no vanity file counts or >6x skew). Flowchart LR <=6 CJK; sequence <=22 units (close handoffs); <svg> viewBox ("0 0 740 480"/"0 0 1140 480") text >=13px.',
+      'Use conclusion-first Action Titles; Huawei themes omit implementation plans unless annual work plan explicitly requested (allowImplementationPlan:true). Fix blocking layoutAudit.warnings & visualCheck via presentation.patch (updates this run\'s file in place); call presentation.visual_review when VLM available. 10+ slides: start 3-5 slides (checkLayout:false) then append via presentation.patch. Default overwrite=false auto-versions pre-existing files.'
     ].join(' '),
     inputSchema: buildInputSchema,
     promptSchema: buildPromptSchema,
@@ -2914,11 +3247,15 @@ export function registerPresentationTools(registry, {
               ...(geom ? {
                 diagramHint: geom.layout === 'architecture'
                   ? `${geom.layers.length} layers, ${geom.edges.length} edges`
-                  : geom.layout === 'flowchart'
-                    ? `${geom.direction}, ${geom.nodes.length} nodes, ${geom.edges.length} edges`
-                    : geom.layout === 'sequence'
-                      ? `${geom.actors.length} actors, ${geom.messages.length} messages`
-                      : `custom SVG (${geom.svgChars} chars, ${geom.texts.length} text labels)`
+                  : geom.layout === 'topology'
+                    ? `${geom.stages.length} stages, ${geom.stages.reduce((n, st) => n + st.nodes.length, 0)} nodes, ${geom.edges.length} edges`
+                    : geom.layout === 'composite'
+                      ? `composite (${geom.zones.map((z) => `${z.zoneId || z.kind}:${z.kind}`).join(', ')})`
+                      : geom.layout === 'flowchart'
+                        ? `${geom.direction}, ${geom.nodes.length} nodes, ${geom.edges.length} edges`
+                        : geom.layout === 'sequence'
+                          ? `${geom.actors.length} actors, ${geom.messages.length} messages`
+                          : `custom SVG (${geom.svgChars} chars, ${geom.texts.length} text labels)`
               } : {})
             };
           }),

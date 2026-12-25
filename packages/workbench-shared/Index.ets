@@ -126,6 +126,8 @@ export {
   DiagnosableMessageInput,
   DiagnosableTaskInput,
   RsiSuggestion,
+  StoredRsiCohortItem,
+  StoredRsiCohortSummary,
   StoredTaskDiagnosticReport,
   ErrorCodeCount,
   DiagnosisReportShortcuts,
@@ -137,5 +139,92 @@ export {
   buildTaskDiagnosisDisplayPrompt,
   buildHarmonyTaskDiagnosisPrompt,
   extractDiagnosisReportShortcuts,
-  buildDiagnosisFixTaskPrompt
+  buildDiagnosisFixTaskPrompt,
+  buildDiagnosisRsiEvolutionPrompt,
+  aggregateStoredTasksRsi
 } from './src/main/ets/task-diagnosis';
+
+export {
+  HarmonyGitActionObservation,
+  HarmonyGitDeliveryGap,
+  HarmonyGitStoredMessage,
+  isGitDeliveryDiagnosisPrompt,
+  requestsHarmonyGitCommit,
+  requestsHarmonyGitPush,
+  isGitAuthFailureText,
+  inspectHarmonyGitSubcommand,
+  evaluateHarmonyGitDelivery,
+  evaluateStoredTaskGitDelivery
+} from './src/main/ets/git-delivery-contract';
+
+export {
+  TOOL_OUTCOME_OK,
+  TOOL_OUTCOME_EXPECTED_MISS,
+  TOOL_OUTCOME_BLOCKED,
+  TOOL_OUTCOME_HARD_FAILURE,
+  HarmonyTimelineMessageInput,
+  HarmonyTimelineGroupOptions,
+  HarmonyTimelineGroupEntry,
+  resolveCanonicalHarmonyToolName,
+  classifyHarmonyToolOutcome,
+  isCollapsibleProcessMessage,
+  groupHarmonyTimelineEntries
+} from './src/main/ets/timeline-grouping';
+
+export {
+  ToolJsonRepairResult,
+  repairMalformedToolJson
+} from './src/main/ets/tool-json-repair';
+
+export {
+  ScheduleSpec,
+  ScheduleRunHistoryEntry,
+  ScheduleRecord,
+  ScheduleWeekdayOption,
+  ScheduleTemplate,
+  ScheduleFormDraft,
+  ScheduleCreateInput,
+  SchedulePayloadResult,
+  DueScheduleDecision,
+  SCHEDULE_WEEKDAYS,
+  SCHEDULE_TEMPLATES,
+  defaultScheduleTimezone,
+  toLocalDateTimeInputValue,
+  createEmptyScheduleDraft,
+  createDraftFromTemplate,
+  createDraftFromSchedule,
+  validateCronExpression,
+  buildSchedulePayloadFromDraft,
+  computeNextScheduleRunAtMs,
+  evaluateDueSchedules,
+  formatScheduleRuleSummary
+} from './src/main/ets/schedules-domain';
+
+export {
+  CouncilExpertSpec,
+  CouncilDefinition,
+  CouncilProposalRecord,
+  CouncilCritiqueRecord,
+  CouncilTranscriptRecord,
+  CouncilValidationResult,
+  BUILTIN_COUNCIL_PRESETS,
+  validateCouncilDraft,
+  matchTriggeredCouncil
+} from './src/main/ets/council-domain';
+
+export {
+  WORKING_MEMORY_TTL_MS,
+  MemoryCandidateInput,
+  MemoryVerificationResult,
+  TurnToolObservationInput,
+  ExtractedExperienceDraft,
+  SharedExperienceRecord,
+  ConsolidateExperiencesResult,
+  isSensitiveWorkspacePath,
+  extractMemorySubjectTokens,
+  verifyMemoryCandidate,
+  extractTurnReusableExperiences,
+  rankRelevantExperiences,
+  consolidateStoredExperiences,
+  NoticePolicy
+} from './src/main/ets/memory-governance';

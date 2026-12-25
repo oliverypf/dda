@@ -17,6 +17,7 @@ import {
   webLookupResult
 } from './web-lookup.mjs';
 import { applyTextPatch, MAX_PATCH_TEXT, MAX_PATCH_FILE_BYTES, TextPatchError, textDigest, unifiedTextDiff } from './text-patch.mjs';
+import { checkEditedFileSyntax } from './code-syntax-check.mjs';
 import { RestrictedWindowsExecutor } from './restricted-windows-executor.mjs';
 import { canonicalJson } from './model-tool-calls.mjs';
 
@@ -144,6 +145,19 @@ const processOutputSchema = {
   additionalProperties: false
 };
 
+const syntaxWarningSchema = {
+  type: 'object',
+  properties: {
+    language: { type: 'string' },
+    line: { type: 'integer', minimum: 1 },
+    column: { type: 'integer', minimum: 1 },
+    message: { type: 'string' },
+    excerpt: { type: 'string' }
+  },
+  required: ['language', 'message'],
+  additionalProperties: false
+};
+
 const writeOutputSchema = {
   type: 'object',
   properties: {
@@ -154,7 +168,8 @@ const writeOutputSchema = {
     contentDigest: { type: 'string' },
     lease: { type: ['string', 'null'] },
     state: { type: 'string', enum: ['OBSERVED'] },
-    idempotentReplay: { const: true }
+    idempotentReplay: { const: true },
+    syntaxWarning: syntaxWarningSchema
   },
   required: ['ok', 'action', 'path', 'bytesWritten', 'contentDigest'],
   additionalProperties: false
@@ -208,7 +223,8 @@ const patchOutputSchema = {
     contentDigest: { type: 'string' },
     lease: { type: ['string', 'null'] },
     state: { type: 'string', enum: ['OBSERVED'] },
-    idempotentReplay: { const: true }
+    idempotentReplay: { const: true },
+    syntaxWarning: syntaxWarningSchema
   },
   required: ['ok', 'action', 'path', 'beforeDigest', 'afterDigest', 'diff', 'bytesWritten', 'contentDigest'],
   additionalProperties: false
@@ -1150,7 +1166,11 @@ export const registerExecutorTools = (registry, executor, {
         beforeDigest: currentDigest,
         afterDigest: writeResult.contentDigest
       });
-      return pickDeclared(writeResult, writeOutputSchema);
+      const syntaxWarning = checkEditedFileSyntax(resolvedPath || request.path, request.content);
+      return pickDeclared(
+        syntaxWarning ? { ...writeResult, syntaxWarning } : writeResult,
+        writeOutputSchema
+      );
     }
   });
   if (workspace && typeof workspace.read === 'function') {
@@ -1225,6 +1245,7 @@ export const registerExecutorTools = (registry, executor, {
           diff: preview.diff,
           diffTruncated: preview.diffTruncated
         });
+        const syntaxWarning = checkEditedFileSyntax(current.path, content);
         return pickDeclared({
           ok: true,
           action: 'patch_file',
@@ -1235,7 +1256,8 @@ export const registerExecutorTools = (registry, executor, {
           bytesWritten: writeResult.bytesWritten,
           contentDigest: writeResult.contentDigest ?? afterDigest,
           lease: writeResult.lease ?? null,
-          ...(writeResult.state === 'OBSERVED' ? { state: 'OBSERVED' } : {})
+          ...(writeResult.state === 'OBSERVED' ? { state: 'OBSERVED' } : {}),
+          ...(syntaxWarning ? { syntaxWarning } : {})
         }, patchOutputSchema);
       }
     });

@@ -375,6 +375,38 @@ test('interrupted-continuation, task-diagnosis shortcuts, and web-sources helper
   assert.equal(shortcuts.isCodeFixable, true);
   assert.deepEqual(shortcuts.targetFiles, ['entry/src/main/ets/services/WorkbenchStore.ets']);
   assert(shared.buildDiagnosisFixTaskPrompt(sampleReport, '测试任务').includes('WorkbenchStore.ets'));
+  assert(shared.buildDiagnosisRsiEvolutionPrompt(sampleReport, '测试任务').includes('持久化往返单测'));
+
+  const patchReport = shared.inspectStoredTaskDiagnostics({
+    threadId: 't-patch',
+    title: '补丁失败任务',
+    messages: Array.from({ length: 12 }, (_, idx) => ({
+      id: `m-${idx}`,
+      role: 'tool',
+      toolName: 'edit_file',
+      status: idx < 2 ? 'failed' : 'ok',
+      text: idx < 2 ? 'PATCH_CONTEXT_MISMATCH' : 'ok'
+    }))
+  });
+  assert(patchReport.categories.includes('PATCH_MISMATCH_LOOP'));
+  assert(patchReport.categories.includes('PATH_ANOMALY_HIGH_TURNS'));
+  const cohort = shared.aggregateStoredTasksRsi([
+    {
+      threadId: 't-p1',
+      title: '任务1',
+      messages: [{ id: '1', role: 'tool', toolName: 'edit_file', status: 'failed', text: 'PATCH_CONTEXT_MISMATCH' }]
+    },
+    {
+      threadId: 't-p2',
+      title: '任务2',
+      messages: [{ id: '2', role: 'tool', toolName: 'edit_file', status: 'failed', text: 'OLD_TEXT_NOT_UNIQUE' }]
+    }
+  ]);
+  assert.equal(cohort.scannedTaskCount, 2);
+  assert.equal(cohort.errorTaskCount, 2);
+  assert.equal(cohort.rsiBacklog[0].id, 'rsi-patch-context-grounding');
+  assert.equal(cohort.rsiBacklog[0].affectedTaskCount, 2);
+  assert.match(cohort.summaryMarkdown, /跨任务 RSI 聚合复盘摘要/);
 
   const sources = shared.collectTurnWebSources(
     'See [OpenHarmony Docs](https://docs.openharmony.cn/guide) for details.',

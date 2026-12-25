@@ -66,7 +66,7 @@ const HELP = `dda <command> [subcommand] [options]
   connector list|get|templates|add|update|delete|enable|disable|test|set-secret|clear-secret [--connector-id ID]
   schedule list|get|create|update|delete|enable|disable|run-due|daemon [--schedule-id ID] [--schedule-kind daily|weekly|interval|once|cron]
   git-audit list|snapshot|export|verify [--run-id ID] [--workspace PATH]
-  diagnose --thread-id ID | --run-id ID | --title TEXT
+  diagnose (--thread-id ID | --run-id ID | --title TEXT [--full]) | --rsi-summary [--limit N] | --list-errors
   execution-state list|get|cancel-approval [--record-type TYPE] [--record-id ID]
   harness-events summary|list|verify [--run-id ID]
   model-profile list|evaluate [--status STATUS] [--run-id ID]
@@ -341,7 +341,7 @@ export async function main(argv, io = {}) {
   if (parsed.command === 'cancel' && (parsed.subcommand ?? 'request') === 'request' && !parsed.options.runId) {
     return reportError('ARGUMENT_INVALID');
   }
-  if (parsed.command === 'diagnose' && !parsed.options.threadId && !parsed.options.runId && !parsed.options.title) {
+  if (parsed.command === 'diagnose' && !parsed.options.threadId && !parsed.options.runId && !parsed.options.title && !parsed.options.rsiSummary && !parsed.options.listErrors) {
     return reportError('ARGUMENT_INVALID');
   }
   if (parsed.command === 'execution-state' && ['get', 'cancel-approval'].includes(parsed.subcommand) && !parsed.options.recordId) {
@@ -408,6 +408,9 @@ export async function main(argv, io = {}) {
   if (parsed.options.verificationOnly) runtimeArgs.push('--verification-only');
   if (parsed.options.threadId) runtimeArgs.push('--thread-id', parsed.options.threadId);
   if (parsed.options.runId) runtimeArgs.push('--run-id', parsed.options.runId);
+  if (parsed.options.full) runtimeArgs.push('--full', 'true');
+  if (parsed.options.rsiSummary) runtimeArgs.push('--rsi-summary', 'true');
+  if (parsed.options.listErrors) runtimeArgs.push('--list-errors', 'true');
   if (parsed.options.reason) runtimeArgs.push('--reason', parsed.options.reason);
   if (parsed.options.status) runtimeArgs.push('--status', parsed.options.status);
   if (parsed.options.limit) runtimeArgs.push('--limit', parsed.options.limit);

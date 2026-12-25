@@ -15,6 +15,7 @@ export interface ExecBridgeProbeResult {
   nodeVersion?: string;
   platform?: string;
   root?: string;
+  hasGitToken?: boolean;
 }
 
 export interface ResolvedExecBridge {
@@ -23,6 +24,7 @@ export interface ResolvedExecBridge {
   source: string; // 'settings' | 'auto-discovered'
   nodeVersion?: string;
   root?: string;
+  hasGitToken?: boolean;
 }
 
 interface BridgeDiscoveryRecord {
@@ -40,6 +42,7 @@ interface BridgeHealthPayload {
   root?: string;
   authRequired?: boolean;
   authValid?: boolean;
+  hasGitToken?: boolean;
 }
 
 interface BridgeExecRequest {
@@ -47,6 +50,7 @@ interface BridgeExecRequest {
   args: string[];
   cwd: string;
   timeoutMs: number;
+  gitToken?: string;
 }
 
 interface BridgeExecPayload {
@@ -218,6 +222,7 @@ export async function probeExecBridge(
       nodeVersion: payload.nodeVersion ?? '',
       platform: payload.platform ?? '',
       root: payload.root ?? '',
+      hasGitToken: Boolean(payload.hasGitToken),
       message: '已连接本机命令桥（Node ' + (payload.nodeVersion ?? 'unknown') + ' · ' + (payload.root ?? '') + '）'
     };
   } catch (err) {
@@ -242,7 +247,8 @@ export async function discoverExecBridge(
             token: configuredToken.trim(),
             source: 'settings',
             nodeVersion: probe.nodeVersion,
-            root: probe.root
+            root: probe.root,
+            hasGitToken: Boolean(probe.hasGitToken)
           };
         }
       }
@@ -288,7 +294,8 @@ export async function discoverExecBridge(
     token: candidateToken,
     source: 'auto-discovered',
     nodeVersion: probe.nodeVersion,
-    root: probe.root
+    root: probe.root,
+    hasGitToken: Boolean(probe.hasGitToken)
   };
 }
 
@@ -302,7 +309,8 @@ export async function runBridgeCommand(
   args: string[],
   cwd: string = '',
   timeoutMs: number = 120000,
-  onAbort?: (fn: () => void) => void
+  onAbort?: (fn: () => void) => void,
+  gitToken: string = ''
 ): Promise<LocalCommandResult> {
   const cleanUrl = validateExecBridgeUrl(bridgeUrl);
   if (!cleanUrl) {
@@ -318,6 +326,9 @@ export async function runBridgeCommand(
     cwd: cwd,
     timeoutMs: boundedTimeoutMs
   };
+  if (gitToken.trim()) {
+    reqBody.gitToken = gitToken.trim();
+  }
   try {
     const res = await callBridgeHttp(
       cleanUrl + '/exec',

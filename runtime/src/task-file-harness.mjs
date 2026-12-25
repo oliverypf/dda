@@ -5,6 +5,8 @@ export const WRITTEN_FILE_TOOL_NAMES = Object.freeze([
   'file.patch',
   'presentation.build',
   'presentation.patch',
+  'diagram.build',
+  'diagram.patch',
   'drama.build',
   'drama.patch'
 ]);

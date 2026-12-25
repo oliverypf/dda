@@ -234,7 +234,7 @@ export function processOutputLogPath(storagePath, runId) {
 }
 
 const MAX_PREFIX_STATE_MESSAGES = 48;
-const MAX_PREFIX_STATE_BYTES = 200_000;
+const MAX_PREFIX_STATE_BYTES = 260_000;
 
 const hasImageContentBlock = (messages) => Array.isArray(messages) && messages.some((msg) =>
   Array.isArray(msg?.content) && msg.content.some((block) =>
@@ -269,6 +269,15 @@ export async function saveRunPrefixState(storagePath, runId, state) {
     activeToolNames: Array.isArray(state.activeToolNames)
       ? state.activeToolNames.filter((name) => typeof name === 'string' && name.length > 0).slice(0, 128)
       : [],
+    ...(Array.isArray(state.modifiedPaths) && state.modifiedPaths.length > 0 ? {
+      modifiedPaths: state.modifiedPaths.filter((item) => typeof item === 'string' && item.trim()).slice(0, 32)
+    } : {}),
+    ...(Array.isArray(state.snapshotEntries) && state.snapshotEntries.length > 0 ? {
+      snapshotEntries: state.snapshotEntries
+        .filter((entry) => entry && typeof entry.path === 'string' && entry.path)
+        .slice(0, 200)
+        .map((entry) => ({ path: entry.path.slice(0, 260), ...(Number.isFinite(entry.sizeBytes) ? { sizeBytes: entry.sizeBytes } : {}) }))
+    } : {}),
     messages: redacted
   };
   const serialized = JSON.stringify(sanitized);
@@ -294,6 +303,8 @@ export async function readRunPrefixState(storagePath, runId) {
     return undefined;
   }
 }
+
+export { readRunPrefixState as loadRunPrefixState };
 
 const MAX_CONTINUATION_STATE_MESSAGES = 48;
 const MAX_CONTINUATION_STATE_BYTES = 220_000;

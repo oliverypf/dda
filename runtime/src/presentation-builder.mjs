@@ -9,6 +9,7 @@ import {
   DIAGRAM_PREVIEW_CSS,
   computeArchitectureLayout,
   computeFlowchartLayout,
+  computeTopologyLayout,
   rasterizeSvgMap,
   renderArchitectureHtml,
   renderArchitectureToPptx,
@@ -16,6 +17,8 @@ import {
   renderFlowchartToPptx,
   renderSequenceHtml,
   renderSequenceToPptx,
+  renderTopologyHtml,
+  renderTopologyToPptx,
   resolveDiagramTone,
   stripLeadingSequencePrefix,
   validateOfflineSvg
@@ -62,6 +65,7 @@ export const PRESENTATION_LAYOUTS = Object.freeze([
   'roadmap',
   'matrix',
   'architecture',
+  'topology',
   'flowchart',
   'sequence',
   'diagram',
@@ -73,7 +77,8 @@ export const PRESENTATION_LAYOUTS = Object.freeze([
   'sources'
 ]);
 
-const VISUAL_DIAGRAM_LAYOUTS = new Set(['architecture', 'flowchart', 'sequence', 'diagram', 'chart', 'roadmap', 'matrix', 'composite']);
+const VISUAL_DIAGRAM_LAYOUTS = new Set(['architecture', 'topology', 'flowchart', 'sequence', 'diagram', 'chart', 'roadmap', 'matrix', 'composite']);
+const COMPOSITE_VISUAL_ZONE_KINDS = new Set(['topology', 'architecture', 'flowchart', 'sequence', 'svg', 'chart', 'layers', 'steps']);
 
 const LAYOUT_SET = new Set(PRESENTATION_LAYOUTS);
 
@@ -124,6 +129,12 @@ export const PRESENTATION_LAYOUT_ALIASES = Object.freeze({
   arch: 'architecture',
   layered: 'architecture',
   layers: 'architecture',
+  'system-topology': 'topology',
+  'domain-topology': 'topology',
+  'e2e-topology': 'topology',
+  'topology-diagram': 'topology',
+  'asis-tobe': 'topology',
+  'as-is-to-be': 'topology',
   flow_chart: 'flowchart',
   'flow-chart': 'flowchart',
   seq: 'sequence',
@@ -387,7 +398,8 @@ export const PRESENTATION_STYLE_OPTIONS = Object.freeze({
   headerStyle: Object.freeze(['bar', 'executive', 'band', 'minimal']),
   coverStyle: Object.freeze(['split', 'executive', 'band', 'minimal']),
   cardStyle: Object.freeze(['outlined', 'filled', 'top-accent', 'left-accent', 'flat']),
-  density: Object.freeze(['balanced', 'compact', 'airy'])
+  density: Object.freeze(['balanced', 'compact', 'airy']),
+  tableStyle: Object.freeze(['clean', 'executive', 'striped'])
 });
 
 export const DEFAULT_THEME = 'huawei-exec';
@@ -407,11 +419,67 @@ const cleanText = (value, maxLength = 2000) => {
 
 const cleanCalloutText = (value, maxLength = 240) => {
   if (plainObject(value)) {
-    const title = cleanText(value.title ?? value.heading ?? value.label, 100);
+    const title = cleanText(value.title ?? value.heading ?? value.label ?? value.badge, 100);
     const body = cleanText(value.body ?? value.text ?? value.detail ?? value.description, maxLength);
     return [title, body].filter(Boolean).join('：').slice(0, maxLength);
   }
   return cleanText(value, maxLength);
+};
+
+const cleanTakeawayText = (value, maxLength = 240) => {
+  if (plainObject(value)) {
+    const label = cleanText(value.label ?? value.badge ?? value.title ?? value.heading, 40);
+    const body = cleanText(value.text ?? value.body ?? value.detail ?? value.description, maxLength);
+    if (label && body) {
+      const sep = /[:：]$/u.test(label) ? '' : '：';
+      return `**${label}${sep}**${body}`.slice(0, maxLength);
+    }
+    return (body || label).slice(0, maxLength);
+  }
+  return cleanText(value, maxLength);
+};
+
+const cleanTableCellText = (value, maxLength = 420) => {
+  if (value === undefined || value === null) return '';
+  if (plainObject(value)) {
+    const title = cleanText(value.title ?? value.heading ?? value.label ?? value.name, 100);
+    const body = cleanText(value.text ?? value.body ?? value.detail ?? value.description, maxLength);
+    const bullets = Array.isArray(value.bullets ?? value.items)
+      ? (value.bullets ?? value.items)
+        .slice(0, 6)
+        .map((it) => cleanListItemText(it, 140))
+        .filter(Boolean)
+        .map((it) => `• ${it}`)
+      : [];
+    const lines = [
+      ...(title ? [`**${title}**`] : []),
+      ...(body ? [body] : []),
+      ...bullets
+    ];
+    return lines.join('\n').slice(0, maxLength);
+  }
+  return String(value)
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, '')
+    .replace(/\r\n?/gu, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .slice(0, 8)
+    .join('\n')
+    .slice(0, maxLength);
+};
+
+const tableCellMaxLineUnits = (cellText) => {
+  const lines = String(cellText ?? '').split('\n');
+  return Math.max(0, ...lines.map((line) => visualUnits(stripRichMarks(line))));
+};
+
+const resolveTableStyle = (rawStyle, slideStyle, deckStyle) => {
+  const pick = (v) => {
+    const s = cleanText(v, 24).toLowerCase();
+    return PRESENTATION_STYLE_OPTIONS.tableStyle.includes(s) ? s : '';
+  };
+  return pick(rawStyle) || pick(slideStyle) || pick(deckStyle?.tableStyle) || 'striped';
 };
 
 const cleanListItemText = (item, maxLength = 300) => {
@@ -557,8 +625,23 @@ const escapeHtml = (value) => String(value ?? '')
   .replaceAll("'", '&#39;');
 
 const renderRichInlineHtml = (text, opts = undefined) => parseRichSegments(text, opts)
-  .map((seg) => (seg.bold ? `<strong class="lead-in">${escapeHtml(seg.text)}</strong>` : escapeHtml(seg.text)))
+  .map((seg, idx) => (seg.bold
+    ? `<strong class="lead-in"${opts?.accentLeadIn && idx === 0 ? ' style="color:var(--accent);"' : ''}>${escapeHtml(seg.text)}</strong>`
+    : escapeHtml(seg.text)))
   .join('');
+
+const renderRichTableCellHtml = (cellText) => {
+  const lines = String(cellText ?? '').split('\n').filter((line) => line.length > 0);
+  if (lines.length <= 1) {
+    return renderRichInlineHtml(lines[0] || '', { autoLeadIn: false });
+  }
+  return lines.map((line, idx) => {
+    const isBullet = /^[•·▪-]\s+/u.test(line);
+    const marginStyle = idx === lines.length - 1 ? '' : 'margin-bottom:2px;';
+    const padStyle = isBullet ? 'padding-left:2px;' : '';
+    return `<div style="${marginStyle}${padStyle}line-height:1.28;">${renderRichInlineHtml(line, { autoLeadIn: false })}</div>`;
+  }).join('');
+};
 
 const hexCss = (hex) => `#${String(hex).replace(/^#/, '')}`;
 
@@ -706,6 +789,7 @@ export function resolveDeckStyle(rawStyle, theme) {
   const coverStyle = pickEnum('coverStyle', defaults.coverStyle || (theme?.coverBg ? 'executive' : 'split'));
   const cardStyle = pickEnum('cardStyle', defaults.cardStyle || 'outlined');
   const density = pickEnum('density', defaults.density || 'balanced');
+  const tableStyle = pickEnum('tableStyle', defaults.tableStyle || 'striped');
   const footerRule = typeof src.footerRule === 'boolean'
     ? src.footerRule
     : (typeof defaults.footerRule === 'boolean' ? defaults.footerRule : headerStyle === 'executive');
@@ -719,6 +803,7 @@ export function resolveDeckStyle(rawStyle, theme) {
     coverStyle,
     cardStyle,
     density,
+    tableStyle,
     footerRule,
     showPageNumber
   });
@@ -745,6 +830,7 @@ export function inferSlideLayout(rawSlide, index = 0) {
   if (!plainObject(rawSlide)) return index === 0 ? 'cover' : 'bullets';
   if (hasNonEmptyArray(rawSlide.zones)) return 'composite';
   if (hasNonEmptyArray(rawSlide.layers)) return 'architecture';
+  if (hasNonEmptyArray(rawSlide.stages) || hasNonEmptyArray(rawSlide.domains)) return 'topology';
   if (hasNonEmptyArray(rawSlide.nodes)) return 'flowchart';
   if (hasNonEmptyArray(rawSlide.actors) || hasNonEmptyArray(rawSlide.messages)) return 'sequence';
   if (cleanText(rawSlide.svg, 64)) return 'diagram';
@@ -807,12 +893,377 @@ function resolveSlideLayout(rawSlide, index, label) {
   return inferSlideLayout(rawSlide, index);
 }
 
+const normalizeArchitectureBody = (rawSlide, label) => {
+  const parseArchNode = (node, defaultId) => {
+    if (typeof node === 'string') {
+      const nodeLabel = cleanText(node, 64);
+      if (!nodeLabel) return null;
+      return { id: defaultId, label: nodeLabel, detail: '', tag: '', status: '', kind: 'service', tone: '', emphasis: false };
+    }
+    if (!plainObject(node)) return null;
+    const nodeLabel = cleanText(node.label ?? node.title ?? node.name, 64);
+    if (!nodeLabel) return null;
+    return {
+      id: cleanText(node.id, 48) || defaultId,
+      label: nodeLabel,
+      detail: cleanText(node.detail ?? node.description ?? node.subtitle ?? node.role, 100),
+      tag: cleanText(node.tag ?? node.badge, 24),
+      status: cleanText(node.status ?? node.state ?? node.phase, 16),
+      kind: cleanText(node.kind ?? node.shape ?? node.type ?? 'service', 24).toLowerCase(),
+      tone: cleanText(node.tone, 24).toLowerCase(),
+      emphasis: Boolean(node.emphasis)
+    };
+  };
+
+  const parseArchSidebar = (rawSb, defaultId, itemPrefix) => {
+    if (!plainObject(rawSb)) return null;
+    const sbTitle = cleanText(rawSb.title ?? rawSb.label ?? rawSb.name, 64);
+    const rawSbItems = Array.isArray(rawSb.items) && rawSb.items.length > 0
+      ? rawSb.items
+      : rawSb.nodes;
+    const sbItems = Array.isArray(rawSbItems) ? rawSbItems.slice(0, 6).map((item, idx) => {
+      if (typeof item === 'string') {
+        const itemLabel = cleanText(item, 60);
+        return itemLabel ? { id: `${itemPrefix}_${idx + 1}`, label: itemLabel, detail: '', kind: '', tone: '', emphasis: false } : null;
+      }
+      if (!plainObject(item)) return null;
+      const itemLabel = cleanText(item.label ?? item.title ?? item.name, 60);
+      if (!itemLabel) return null;
+      return {
+        id: cleanText(item.id, 48) || `${itemPrefix}_${idx + 1}`,
+        label: itemLabel,
+        detail: cleanText(item.detail ?? item.description ?? item.subtitle ?? item.role, 80),
+        kind: cleanText(item.kind ?? item.shape ?? item.type, 24).toLowerCase(),
+        tone: cleanText(item.tone, 24).toLowerCase(),
+        emphasis: Boolean(item.emphasis)
+      };
+    }).filter(Boolean) : [];
+    if (!sbTitle || sbItems.length === 0) return null;
+    return {
+      id: cleanText(rawSb.id, 48) || defaultId,
+      title: sbTitle,
+      tone: cleanText(rawSb.tone, 24).toLowerCase(),
+      items: sbItems
+    };
+  };
+
+  const layers = Array.isArray(rawSlide.layers) ? rawSlide.layers.slice(0, MAX_ARCHITECTURE_LAYERS).map((layer, layerIdx) => {
+    if (!plainObject(layer)) return null;
+    const layerTitle = cleanText(layer.title ?? layer.name ?? layer.label, 80);
+    if (!layerTitle) return null;
+    const rawGroups = Array.isArray(layer.groups) && layer.groups.length > 0
+      ? layer.groups
+      : (Array.isArray(layer.domains) ? layer.domains : []);
+    const groups = rawGroups.slice(0, 5).map((group, groupIdx) => {
+      if (!plainObject(group)) return null;
+      const groupTitle = cleanText(group.title ?? group.name ?? group.label, 48);
+      if (!groupTitle) return null;
+      const rawGroupNodes = Array.isArray(group.nodes) && group.nodes.length > 0
+        ? group.nodes
+        : group.items;
+      const groupNodes = Array.isArray(rawGroupNodes)
+        ? rawGroupNodes.slice(0, 8).map((node, nodeIdx) => parseArchNode(node, `l${layerIdx + 1}_g${groupIdx + 1}_n${nodeIdx + 1}`)).filter(Boolean)
+        : [];
+      if (groupNodes.length === 0) return null;
+      const weight = Number(group.weight);
+      const columns = Number(group.columns);
+      return {
+        id: cleanText(group.id, 48) || `l${layerIdx + 1}_g${groupIdx + 1}`,
+        title: groupTitle,
+        badge: cleanText(group.badge ?? group.tag, 20),
+        tone: cleanText(group.tone, 24).toLowerCase(),
+        emphasis: Boolean(group.emphasis),
+        ...(Number.isFinite(weight) && weight > 0 ? { weight: Math.min(4, Math.max(0.4, weight)) } : {}),
+        ...(Number.isInteger(columns) && columns >= 1 && columns <= 4 ? { columns } : {}),
+        nodes: groupNodes
+      };
+    }).filter(Boolean);
+
+    const nodes = groups.length > 0
+      ? groups.flatMap((g) => g.nodes)
+      : (Array.isArray(layer.nodes)
+        ? layer.nodes.slice(0, 8).map((node, nodeIdx) => parseArchNode(node, `l${layerIdx + 1}_n${nodeIdx + 1}`)).filter(Boolean)
+        : []);
+    if (nodes.length === 0 && groups.length === 0) return null;
+    const weight = Number(layer.weight);
+    const columns = Number(layer.columns);
+    return {
+      id: cleanText(layer.id, 48) || `layer_${layerIdx + 1}`,
+      title: layerTitle,
+      subtitle: cleanText(layer.subtitle ?? layer.description ?? layer.role, 60),
+      badge: cleanText(layer.badge, 28),
+      tone: cleanText(layer.tone, 24).toLowerCase(),
+      ...(Number.isFinite(weight) && weight > 0 ? { weight: Math.min(3.5, Math.max(0.5, weight)) } : {}),
+      ...(Number.isInteger(columns) && columns >= 1 && columns <= 6 ? { columns } : {}),
+      groups,
+      nodes
+    };
+  }).filter(Boolean) : [];
+  if (layers.length < 2) fail(`${label}.layers requires 2 to ${MAX_ARCHITECTURE_LAYERS} non-empty layers for architecture layout`);
+
+  const leftSidebar = parseArchSidebar(rawSlide.leftSidebar, 'left_sidebar', 'lsb');
+  const sidebar = parseArchSidebar(rawSlide.sidebar ?? rawSlide.rightSidebar, 'sidebar', 'sb');
+  const legend = Array.isArray(rawSlide.legend) ? rawSlide.legend.slice(0, 6).map((item) => {
+    if (typeof item === 'string') {
+      const text = cleanText(item, 32);
+      return text ? { label: text, tone: 'accent', style: 'solid' } : null;
+    }
+    if (!plainObject(item)) return null;
+    const text = cleanText(item.label ?? item.title ?? item.name, 32);
+    if (!text) return null;
+    const rawStyle = cleanText(item.style ?? item.type ?? 'solid', 16).toLowerCase();
+    return {
+      label: text,
+      tone: cleanText(item.tone, 24).toLowerCase() || 'accent',
+      style: rawStyle === 'dashed' || rawStyle === 'async' || item.dashed === true ? 'dashed' : 'solid'
+    };
+  }).filter(Boolean) : [];
+
+  const rawFlowDir = cleanText(rawSlide.flowDirection, 16).toLowerCase();
+  const flowDirection = ['down', 'up', 'bidirectional', 'none'].includes(rawFlowDir) ? rawFlowDir : 'down';
+
+  const edges = Array.isArray(rawSlide.edges) ? rawSlide.edges.slice(0, 18).map((edge) => {
+    if (!plainObject(edge)) return null;
+    const from = cleanText(edge.from, 48);
+    const to = cleanText(edge.to, 48);
+    if (!from || !to) return null;
+    const rawStyle = cleanText(edge.style ?? edge.type ?? 'solid', 16).toLowerCase();
+    return {
+      from,
+      to,
+      label: cleanText(edge.label ?? edge.text ?? edge.detail ?? edge.note, 40),
+      style: (rawStyle === 'dashed' || rawStyle === 'async' || edge.dashed === true) ? 'dashed' : 'solid',
+      tone: cleanText(edge.tone, 24).toLowerCase(),
+      bidirectional: Boolean(edge.bidirectional)
+    };
+  }).filter(Boolean) : [];
+
+  return { layers, leftSidebar, sidebar, legend, flowDirection, edges };
+};
+
+const normalizeTopologyBody = (rawSlide, label) => {
+  const rawStages = Array.isArray(rawSlide.stages) && rawSlide.stages.length > 0
+    ? rawSlide.stages
+    : (Array.isArray(rawSlide.domains) && rawSlide.domains.length > 0
+      ? rawSlide.domains
+      : (Array.isArray(rawSlide.zones) ? rawSlide.zones : []));
+  const parseTopoNode = (node, defaultId) => {
+    if (typeof node === 'string') {
+      const lbl = cleanText(node, 72);
+      return lbl ? { id: defaultId, label: lbl, detail: '', bullets: [], badge: '', status: '', kind: 'service', tone: '', emphasis: false } : null;
+    }
+    if (!plainObject(node)) return null;
+    const lbl = cleanText(node.label ?? node.title ?? node.name, 72);
+    if (!lbl) return null;
+    return {
+      id: cleanText(node.id, 48) || defaultId,
+      label: lbl,
+      detail: cleanText(node.detail ?? node.subtitle ?? node.description ?? node.role, 120),
+      bullets: firstNonEmptyStringList([node.bullets, node.items, node.points], 4, 110),
+      badge: cleanText(node.badge ?? node.tag, 24),
+      status: cleanText(node.status ?? node.state ?? node.phase, 18),
+      kind: cleanText(node.kind ?? node.shape ?? node.type ?? 'service', 24).toLowerCase(),
+      tone: cleanText(node.tone, 24).toLowerCase(),
+      emphasis: Boolean(node.emphasis)
+    };
+  };
+  const stages = rawStages.slice(0, 5).map((st, sIdx) => {
+    if (!plainObject(st)) return null;
+    const stTitle = cleanText(st.title ?? st.name ?? st.label, 64);
+    if (!stTitle) return null;
+    const rawNodes = Array.isArray(st.nodes) && st.nodes.length > 0 ? st.nodes : (Array.isArray(st.items) ? st.items : []);
+    const nodes = rawNodes.slice(0, 8).map((n, nIdx) => parseTopoNode(n, `s${sIdx + 1}_n${nIdx + 1}`)).filter(Boolean);
+    if (nodes.length === 0) return null;
+    const weight = Number(st.weight);
+    const columns = Number(st.columns);
+    const rawInternalFlow = cleanText(st.internalFlow ?? st.flow, 16).toLowerCase();
+    const internalFlow = ['down', 'vertical'].includes(rawInternalFlow)
+      ? 'down'
+      : (rawInternalFlow === 'right' || rawInternalFlow === 'horizontal' ? 'right' : '');
+    return {
+      id: cleanText(st.id, 48) || `stage_${sIdx + 1}`,
+      badge: cleanText(st.badge ?? st.tag, 20),
+      title: stTitle,
+      subtitle: cleanText(st.subtitle ?? st.description ?? st.role, 80),
+      tone: cleanText(st.tone, 24).toLowerCase(),
+      borderStyle: cleanText(st.borderStyle, 12).toLowerCase() === 'solid' ? 'solid' : 'dashed',
+      ...(internalFlow ? { internalFlow } : {}),
+      ...(Number.isFinite(weight) && weight > 0 ? { weight: Math.min(3.5, Math.max(0.5, weight)) } : {}),
+      ...(Number.isInteger(columns) && columns >= 1 && columns <= 3 ? { columns } : {}),
+      nodes
+    };
+  }).filter(Boolean);
+  if (stages.length < 2) fail(`${label}.stages requires 2 to 5 horizontal domain stages for topology layout`);
+
+  const rawBottom = rawSlide.bottomBar ?? rawSlide.bottomLayer ?? rawSlide.crossCutting;
+  let bottomBar = null;
+  if (plainObject(rawBottom)) {
+    const bTitle = cleanText(rawBottom.title ?? rawBottom.name ?? rawBottom.label, 90);
+    const bNodes = Array.isArray(rawBottom.nodes ?? rawBottom.items)
+      ? (rawBottom.nodes ?? rawBottom.items).slice(0, 6).map((n, i) => parseTopoNode(n, `bb_n${i + 1}`)).filter(Boolean)
+      : [];
+    if (bTitle || bNodes.length > 0) {
+      bottomBar = {
+        id: cleanText(rawBottom.id, 48) || 'bottom_bar',
+        badge: cleanText(rawBottom.badge ?? rawBottom.tag, 20),
+        title: bTitle || '横贯底座层',
+        detail: cleanText(rawBottom.detail ?? rawBottom.subtitle ?? rawBottom.description, 160),
+        tone: cleanText(rawBottom.tone, 24).toLowerCase() || 'secondary',
+        borderStyle: cleanText(rawBottom.borderStyle, 12).toLowerCase() === 'dashed' ? 'dashed' : 'solid',
+        nodes: bNodes
+      };
+    }
+  }
+
+  const legend = Array.isArray(rawSlide.legend) ? rawSlide.legend.slice(0, 6).map((item) => {
+    if (typeof item === 'string') {
+      const text = cleanText(item, 36);
+      return text ? { label: text, tone: 'neutral', style: 'baseline' } : null;
+    }
+    if (!plainObject(item)) return null;
+    const text = cleanText(item.label ?? item.title ?? item.name, 36);
+    if (!text) return null;
+    const rawStyle = cleanText(item.style ?? item.type ?? 'solid', 16).toLowerCase();
+    const style = ['dashed', 'emphasis', 'evolution', 'baseline', 'solid'].includes(rawStyle)
+      ? rawStyle
+      : (item.dashed ? 'dashed' : 'solid');
+    return {
+      label: text,
+      tone: cleanText(item.tone, 24).toLowerCase(),
+      style
+    };
+  }).filter(Boolean) : [];
+
+  const edges = Array.isArray(rawSlide.edges) ? rawSlide.edges.slice(0, 18).map((edge) => {
+    if (!plainObject(edge)) return null;
+    const from = cleanText(edge.from, 48);
+    const to = cleanText(edge.to, 48);
+    if (!from || !to) return null;
+    const rawStyle = cleanText(edge.style ?? edge.type ?? 'solid', 16).toLowerCase();
+    return {
+      from,
+      to,
+      label: cleanText(edge.label ?? edge.text ?? edge.detail ?? edge.note, 40),
+      style: (rawStyle === 'dashed' || rawStyle === 'async' || edge.dashed === true) ? 'dashed' : 'solid',
+      tone: cleanText(edge.tone, 24).toLowerCase(),
+      bidirectional: Boolean(edge.bidirectional)
+    };
+  }).filter(Boolean) : [];
+
+  return { stages, bottomBar, legend, edges };
+};
+
+const normalizeFlowchartBody = (rawSlide, label) => {
+  const direction = cleanText(rawSlide.direction || 'LR', 8).toUpperCase() === 'TB' ? 'TB' : 'LR';
+  const lanes = cleanStringList(rawSlide.lanes, 4, 40);
+  const validKinds = new Set(['start', 'end', 'process', 'decision', 'io', 'data']);
+  const nodes = Array.isArray(rawSlide.nodes) ? rawSlide.nodes.slice(0, 12).map((node, idx) => {
+    if (!plainObject(node)) return null;
+    const id = cleanText(node.id, 48) || `n${idx + 1}`;
+    const nodeLabel = cleanText(node.label ?? node.title ?? node.name, 64);
+    if (!nodeLabel) return null;
+    const rawKind = cleanText(node.kind ?? node.shape ?? node.type ?? 'process', 20).toLowerCase();
+    return {
+      id,
+      label: nodeLabel,
+      detail: cleanText(node.detail ?? node.description ?? node.subtitle, 90),
+      kind: validKinds.has(rawKind) ? rawKind : 'process',
+      lane: cleanText(node.lane, 40),
+      tone: cleanText(node.tone, 24).toLowerCase()
+    };
+  }).filter(Boolean) : [];
+  if (nodes.length < 2) fail(`${label}.nodes requires 2 to 12 nodes for flowchart layout`);
+
+  const validConditions = new Set(['yes', 'no', 'loop', 'default']);
+  const edges = Array.isArray(rawSlide.edges) ? rawSlide.edges.slice(0, 18).map((edge) => {
+    if (!plainObject(edge)) return null;
+    const from = cleanText(edge.from, 48);
+    const to = cleanText(edge.to, 48);
+    if (!from || !to) return null;
+    const rawCond = cleanText(edge.condition || 'default', 16).toLowerCase();
+    return {
+      from,
+      to,
+      label: cleanText(edge.label ?? edge.text, 36),
+      condition: validConditions.has(rawCond) ? rawCond : 'default',
+      style: cleanText(edge.style || 'solid', 16).toLowerCase() === 'dashed' ? 'dashed' : 'solid',
+      tone: cleanText(edge.tone, 24).toLowerCase(),
+      bidirectional: Boolean(edge.bidirectional)
+    };
+  }).filter(Boolean) : [];
+  if (edges.length < 1) fail(`${label}.edges requires at least 1 edge for flowchart layout`);
+  return { direction, lanes, nodes, edges };
+};
+
+const normalizeSequenceBody = (rawSlide, label) => {
+  const actors = Array.isArray(rawSlide.actors) ? rawSlide.actors.slice(0, 6).map((actor, idx) => {
+    if (typeof actor === 'string') {
+      const text = cleanText(actor, 48);
+      return text ? { id: `a${idx + 1}`, label: text, detail: '', tone: '' } : null;
+    }
+    if (!plainObject(actor)) return null;
+    const id = cleanText(actor.id, 48) || `a${idx + 1}`;
+    const actorLabel = cleanText(actor.label ?? actor.name ?? actor.title, 48);
+    if (!actorLabel) return null;
+    return {
+      id,
+      label: actorLabel,
+      detail: cleanText(actor.detail ?? actor.role ?? actor.description ?? actor.subtitle, 60),
+      tone: cleanText(actor.tone, 24).toLowerCase()
+    };
+  }).filter(Boolean) : [];
+  if (actors.length < 2) fail(`${label}.actors requires 2 to 6 actors for sequence layout`);
+
+  const actorIdByAlias = new Map();
+  for (const actor of actors) {
+    actorIdByAlias.set(actor.id, actor.id);
+    if (!actorIdByAlias.has(actor.label)) actorIdByAlias.set(actor.label, actor.id);
+  }
+
+  const messages = Array.isArray(rawSlide.messages) ? rawSlide.messages.slice(0, 10).map((msg) => {
+    if (!plainObject(msg)) return null;
+    const rawFrom = cleanText(msg.from, 48);
+    const rawTo = cleanText(msg.to, 48);
+    const from = actorIdByAlias.get(rawFrom) ?? rawFrom;
+    const to = actorIdByAlias.get(rawTo) ?? rawTo;
+    const msgLabel = stripLeadingSequencePrefix(cleanText(msg.label ?? msg.text ?? msg.detail ?? msg.note, 80));
+    if (!from || !to || !msgLabel) return null;
+    const rawStyle = cleanText(msg.style ?? msg.type ?? 'solid', 16).toLowerCase();
+    const style = (rawStyle === 'dashed' || rawStyle === 'async' || msg.async === true || msg.dashed === true) ? 'dashed' : 'solid';
+    return {
+      from,
+      to,
+      label: msgLabel,
+      style,
+      tone: cleanText(msg.tone, 24).toLowerCase(),
+      bidirectional: Boolean(msg.bidirectional)
+    };
+  }).filter(Boolean) : [];
+  if (messages.length < 1) fail(`${label}.messages requires 1 to 10 messages for sequence layout`);
+  const phases = Array.isArray(rawSlide.phases) ? rawSlide.phases.slice(0, 6).map((p) => {
+    if (!plainObject(p)) return null;
+    const pTitle = cleanText(p.title ?? p.label ?? p.name, 48);
+    const fromStep = Math.max(1, Math.min(messages.length, Number(p.fromStep ?? p.from ?? p.start) || 1));
+    const toStep = Math.max(fromStep, Math.min(messages.length, Number(p.toStep ?? p.to ?? p.end) || fromStep));
+    if (!pTitle) return null;
+    return {
+      title: pTitle,
+      fromStep,
+      toStep,
+      tone: cleanText(p.tone, 24).toLowerCase()
+    };
+  }).filter(Boolean) : [];
+  return { actors, messages, ...(phases.length ? { phases } : {}) };
+};
+
 export function normalizeDeckSpec(rawDeck) {
   if (!plainObject(rawDeck)) fail('deck must be an object');
   const title = cleanText(rawDeck.title, 180);
   if (!title) fail('deck.title is required');
   const theme = resolveTheme(rawDeck.theme, rawDeck.customTheme);
   const style = resolveDeckStyle(rawDeck.style, theme);
+  const classification = cleanText(rawDeck.classification ?? rawDeck.securityLevel ?? rawDeck.confidentiality, 32);
+  const allowImplementationPlan = Boolean(rawDeck.allowImplementationPlan);
   if (!Array.isArray(rawDeck.slides) || rawDeck.slides.length < 1) {
     fail('deck.slides must be a non-empty array');
   }
@@ -827,6 +1278,16 @@ export function normalizeDeckSpec(rawDeck) {
     const slideTitle = cleanText(rawSlide.title || (layout === 'cover' ? title : ''), 200);
     if (!slideTitle) fail(`${label}.title is required`);
 
+    const rawKicker = cleanText(
+      rawSlide.kicker ?? rawSlide.eyebrow ?? rawSlide.section ?? rawSlide.chapter ?? rawSlide.category ?? rawSlide.superTitle ?? rawSlide.badge ?? rawSlide.tag,
+      60
+    );
+    const appendix = layout !== 'cover' && layout !== 'section'
+      ? Boolean(rawSlide.appendix ?? rawSlide.isAppendix ?? rawSlide.backup ?? /^(?:附录|backup\b)/iu.test(rawKicker))
+      : false;
+    const rawSlideTableStyle = cleanText(rawSlide.tableStyle, 24).toLowerCase();
+    const slideTableStyle = PRESENTATION_STYLE_OPTIONS.tableStyle.includes(rawSlideTableStyle) ? rawSlideTableStyle : '';
+
     const base = {
       index: index + 1,
       layout,
@@ -835,14 +1296,13 @@ export function normalizeDeckSpec(rawDeck) {
         rawSlide.subtitle ?? rawSlide.tagline ?? rawSlide.slogan ?? rawSlide.subTitle ?? rawSlide.coverSubtitle,
         260
       ),
-      kicker: cleanText(
-        rawSlide.kicker ?? rawSlide.eyebrow ?? rawSlide.section ?? rawSlide.chapter ?? rawSlide.category ?? rawSlide.superTitle ?? rawSlide.badge ?? rawSlide.tag,
-        60
-      ),
+      kicker: rawKicker,
       tone: cleanText(rawSlide.tone, 32).toLowerCase(),
       emphasis: Boolean(rawSlide.emphasis),
+      appendix,
+      ...(slideTableStyle ? { tableStyle: slideTableStyle } : {}),
       takeaway: layout !== 'cover'
-        ? cleanText(rawSlide.takeaway ?? rawSlide.keyTakeaway ?? rawSlide.conclusion ?? rawSlide.bottomNote, 220)
+        ? cleanTakeawayText(rawSlide.takeaway ?? rawSlide.keyTakeaway ?? rawSlide.conclusion ?? rawSlide.bottomNote, 240)
         : '',
       footer: cleanText(rawSlide.footer, 120),
       notes: cleanText(rawSlide.notes ?? rawSlide.speakerNotes ?? rawSlide.note, 2000)
@@ -879,14 +1339,15 @@ export function normalizeDeckSpec(rawDeck) {
         const rawItems = [rawSlide.items, rawSlide.bullets, rawSlide.steps, rawSlide.cards, rawSlide.takeaways]
           .find((list) => Array.isArray(list) && list.length > 0);
         const items = Array.isArray(rawItems) ? rawItems.slice(0, 8).map((item, i) => {
-          if (typeof item === 'string') return { number: String(i + 1).padStart(2, '0'), title: cleanText(item, 100), detail: '' };
+          if (typeof item === 'string') return { number: String(i + 1).padStart(2, '0'), title: cleanText(item, 100), detail: '', pageRange: '' };
           if (!plainObject(item)) return null;
           const itemTitle = cleanText(item.title ?? item.heading ?? item.label ?? item.name, 100);
           if (!itemTitle) return null;
           return {
             number: cleanText(item.number, 8) || String(i + 1).padStart(2, '0'),
             title: itemTitle,
-            detail: cleanText(item.detail ?? item.description ?? item.body, 180)
+            detail: cleanText(item.detail ?? item.description ?? item.body, 180),
+            pageRange: cleanText(item.pageRange ?? item.pages ?? item.ref, 32)
           };
         }).filter(Boolean) : [];
         if (items.length === 0) fail(`${label}.items is required for agenda layout`);
@@ -1170,251 +1631,28 @@ export function normalizeDeckSpec(rawDeck) {
         return { ...base, steps, callout: cleanCalloutText(rawSlide.callout, 220) };
       }
       case 'architecture': {
-        const parseArchNode = (node, defaultId) => {
-          if (typeof node === 'string') {
-            const nodeLabel = cleanText(node, 64);
-            if (!nodeLabel) return null;
-            return { id: defaultId, label: nodeLabel, detail: '', tag: '', status: '', kind: 'service', tone: '', emphasis: false };
-          }
-          if (!plainObject(node)) return null;
-          const nodeLabel = cleanText(node.label ?? node.title ?? node.name, 64);
-          if (!nodeLabel) return null;
-          return {
-            id: cleanText(node.id, 48) || defaultId,
-            label: nodeLabel,
-            detail: cleanText(node.detail ?? node.description ?? node.subtitle ?? node.role, 100),
-            tag: cleanText(node.tag ?? node.badge, 24),
-            status: cleanText(node.status ?? node.state ?? node.phase, 16),
-            kind: cleanText(node.kind ?? node.shape ?? node.type ?? 'service', 24).toLowerCase(),
-            tone: cleanText(node.tone, 24).toLowerCase(),
-            emphasis: Boolean(node.emphasis)
-          };
-        };
-
-        const parseArchSidebar = (rawSb, defaultId, itemPrefix) => {
-          if (!plainObject(rawSb)) return null;
-          const sbTitle = cleanText(rawSb.title ?? rawSb.label ?? rawSb.name, 64);
-          const rawSbItems = Array.isArray(rawSb.items) && rawSb.items.length > 0
-            ? rawSb.items
-            : rawSb.nodes;
-          const sbItems = Array.isArray(rawSbItems) ? rawSbItems.slice(0, 6).map((item, idx) => {
-            if (typeof item === 'string') {
-              const itemLabel = cleanText(item, 60);
-              return itemLabel ? { id: `${itemPrefix}_${idx + 1}`, label: itemLabel, detail: '', kind: '', tone: '', emphasis: false } : null;
-            }
-            if (!plainObject(item)) return null;
-            const itemLabel = cleanText(item.label ?? item.title ?? item.name, 60);
-            if (!itemLabel) return null;
-            return {
-              id: cleanText(item.id, 48) || `${itemPrefix}_${idx + 1}`,
-              label: itemLabel,
-              detail: cleanText(item.detail ?? item.description ?? item.subtitle ?? item.role, 80),
-              kind: cleanText(item.kind ?? item.shape ?? item.type, 24).toLowerCase(),
-              tone: cleanText(item.tone, 24).toLowerCase(),
-              emphasis: Boolean(item.emphasis)
-            };
-          }).filter(Boolean) : [];
-          if (!sbTitle || sbItems.length === 0) return null;
-          return {
-            id: cleanText(rawSb.id, 48) || defaultId,
-            title: sbTitle,
-            tone: cleanText(rawSb.tone, 24).toLowerCase(),
-            items: sbItems
-          };
-        };
-
-        const layers = Array.isArray(rawSlide.layers) ? rawSlide.layers.slice(0, MAX_ARCHITECTURE_LAYERS).map((layer, layerIdx) => {
-          if (!plainObject(layer)) return null;
-          const layerTitle = cleanText(layer.title ?? layer.name ?? layer.label, 80);
-          if (!layerTitle) return null;
-          const rawGroups = Array.isArray(layer.groups) && layer.groups.length > 0
-            ? layer.groups
-            : (Array.isArray(layer.domains) ? layer.domains : []);
-          const groups = rawGroups.slice(0, 5).map((group, groupIdx) => {
-            if (!plainObject(group)) return null;
-            const groupTitle = cleanText(group.title ?? group.name ?? group.label, 48);
-            if (!groupTitle) return null;
-            const rawGroupNodes = Array.isArray(group.nodes) && group.nodes.length > 0
-              ? group.nodes
-              : group.items;
-            const groupNodes = Array.isArray(rawGroupNodes)
-              ? rawGroupNodes.slice(0, 8).map((node, nodeIdx) => parseArchNode(node, `l${layerIdx + 1}_g${groupIdx + 1}_n${nodeIdx + 1}`)).filter(Boolean)
-              : [];
-            if (groupNodes.length === 0) return null;
-            const weight = Number(group.weight);
-            const columns = Number(group.columns);
-            return {
-              id: cleanText(group.id, 48) || `l${layerIdx + 1}_g${groupIdx + 1}`,
-              title: groupTitle,
-              badge: cleanText(group.badge ?? group.tag, 20),
-              tone: cleanText(group.tone, 24).toLowerCase(),
-              emphasis: Boolean(group.emphasis),
-              ...(Number.isFinite(weight) && weight > 0 ? { weight: Math.min(4, Math.max(0.4, weight)) } : {}),
-              ...(Number.isInteger(columns) && columns >= 1 && columns <= 4 ? { columns } : {}),
-              nodes: groupNodes
-            };
-          }).filter(Boolean);
-
-          const nodes = groups.length > 0
-            ? groups.flatMap((g) => g.nodes)
-            : (Array.isArray(layer.nodes)
-              ? layer.nodes.slice(0, 8).map((node, nodeIdx) => parseArchNode(node, `l${layerIdx + 1}_n${nodeIdx + 1}`)).filter(Boolean)
-              : []);
-          if (nodes.length === 0 && groups.length === 0) return null;
-          const weight = Number(layer.weight);
-          const columns = Number(layer.columns);
-          return {
-            id: cleanText(layer.id, 48) || `layer_${layerIdx + 1}`,
-            title: layerTitle,
-            subtitle: cleanText(layer.subtitle ?? layer.description ?? layer.role, 60),
-            badge: cleanText(layer.badge, 28),
-            tone: cleanText(layer.tone, 24).toLowerCase(),
-            ...(Number.isFinite(weight) && weight > 0 ? { weight: Math.min(3.5, Math.max(0.5, weight)) } : {}),
-            ...(Number.isInteger(columns) && columns >= 1 && columns <= 6 ? { columns } : {}),
-            groups,
-            nodes
-          };
-        }).filter(Boolean) : [];
-        if (layers.length < 2) fail(`${label}.layers requires 2 to ${MAX_ARCHITECTURE_LAYERS} non-empty layers for architecture layout`);
-
-        const leftSidebar = parseArchSidebar(rawSlide.leftSidebar, 'left_sidebar', 'lsb');
-        const sidebar = parseArchSidebar(rawSlide.sidebar ?? rawSlide.rightSidebar, 'sidebar', 'sb');
-
-        const legend = Array.isArray(rawSlide.legend) ? rawSlide.legend.slice(0, 6).map((item) => {
-          if (typeof item === 'string') {
-            const text = cleanText(item, 32);
-            return text ? { label: text, tone: 'accent', style: 'solid' } : null;
-          }
-          if (!plainObject(item)) return null;
-          const text = cleanText(item.label ?? item.title ?? item.name, 32);
-          if (!text) return null;
-          const rawStyle = cleanText(item.style ?? item.type ?? 'solid', 16).toLowerCase();
-          return {
-            label: text,
-            tone: cleanText(item.tone, 24).toLowerCase() || 'accent',
-            style: rawStyle === 'dashed' || rawStyle === 'async' || item.dashed === true ? 'dashed' : 'solid'
-          };
-        }).filter(Boolean) : [];
-
-        const rawFlowDir = cleanText(rawSlide.flowDirection, 16).toLowerCase();
-        const flowDirection = ['down', 'up', 'bidirectional', 'none'].includes(rawFlowDir) ? rawFlowDir : 'down';
-
-        const edges = Array.isArray(rawSlide.edges) ? rawSlide.edges.slice(0, 18).map((edge) => {
-          if (!plainObject(edge)) return null;
-          const from = cleanText(edge.from, 48);
-          const to = cleanText(edge.to, 48);
-          if (!from || !to) return null;
-          const rawStyle = cleanText(edge.style ?? edge.type ?? 'solid', 16).toLowerCase();
-          return {
-            from,
-            to,
-            label: cleanText(edge.label ?? edge.text ?? edge.detail ?? edge.note, 40),
-            style: (rawStyle === 'dashed' || rawStyle === 'async' || edge.dashed === true) ? 'dashed' : 'solid',
-            tone: cleanText(edge.tone, 24).toLowerCase(),
-            bidirectional: Boolean(edge.bidirectional)
-          };
-        }).filter(Boolean) : [];
-
+        const arch = normalizeArchitectureBody(rawSlide, label);
         return {
           ...base,
-          layers,
-          leftSidebar,
-          sidebar,
-          legend,
-          flowDirection,
-          edges,
+          ...arch,
           callout: cleanCalloutText(rawSlide.callout, 220)
         };
       }
+      case 'topology': {
+        const topo = normalizeTopologyBody(rawSlide, label);
+        return {
+          ...base,
+          ...topo,
+          callout: cleanCalloutText(rawSlide.callout, 240)
+        };
+      }
       case 'flowchart': {
-        const direction = cleanText(rawSlide.direction || 'LR', 8).toUpperCase() === 'TB' ? 'TB' : 'LR';
-        const lanes = cleanStringList(rawSlide.lanes, 4, 40);
-        const validKinds = new Set(['start', 'end', 'process', 'decision', 'io', 'data']);
-        const nodes = Array.isArray(rawSlide.nodes) ? rawSlide.nodes.slice(0, 12).map((node, idx) => {
-          if (!plainObject(node)) return null;
-          const id = cleanText(node.id, 48) || `n${idx + 1}`;
-          const nodeLabel = cleanText(node.label ?? node.title ?? node.name, 64);
-          if (!nodeLabel) return null;
-          const rawKind = cleanText(node.kind ?? node.shape ?? node.type ?? 'process', 20).toLowerCase();
-          return {
-            id,
-            label: nodeLabel,
-            detail: cleanText(node.detail ?? node.description ?? node.subtitle, 90),
-            kind: validKinds.has(rawKind) ? rawKind : 'process',
-            lane: cleanText(node.lane, 40),
-            tone: cleanText(node.tone, 24).toLowerCase()
-          };
-        }).filter(Boolean) : [];
-        if (nodes.length < 2) fail(`${label}.nodes requires 2 to 12 nodes for flowchart layout`);
-
-        const validConditions = new Set(['yes', 'no', 'loop', 'default']);
-        const edges = Array.isArray(rawSlide.edges) ? rawSlide.edges.slice(0, 18).map((edge) => {
-          if (!plainObject(edge)) return null;
-          const from = cleanText(edge.from, 48);
-          const to = cleanText(edge.to, 48);
-          if (!from || !to) return null;
-          const rawCond = cleanText(edge.condition || 'default', 16).toLowerCase();
-          return {
-            from,
-            to,
-            label: cleanText(edge.label ?? edge.text, 36),
-            condition: validConditions.has(rawCond) ? rawCond : 'default',
-            style: cleanText(edge.style || 'solid', 16).toLowerCase() === 'dashed' ? 'dashed' : 'solid',
-            tone: cleanText(edge.tone, 24).toLowerCase(),
-            bidirectional: Boolean(edge.bidirectional)
-          };
-        }).filter(Boolean) : [];
-        if (edges.length < 1) fail(`${label}.edges requires at least 1 edge for flowchart layout`);
-
-        return { ...base, direction, lanes, nodes, edges, callout: cleanCalloutText(rawSlide.callout, 220) };
+        const flow = normalizeFlowchartBody(rawSlide, label);
+        return { ...base, ...flow, callout: cleanCalloutText(rawSlide.callout, 220) };
       }
       case 'sequence': {
-        const actors = Array.isArray(rawSlide.actors) ? rawSlide.actors.slice(0, 6).map((actor, idx) => {
-          if (typeof actor === 'string') {
-            const text = cleanText(actor, 48);
-            return text ? { id: `a${idx + 1}`, label: text, detail: '', tone: '' } : null;
-          }
-          if (!plainObject(actor)) return null;
-          const id = cleanText(actor.id, 48) || `a${idx + 1}`;
-          const actorLabel = cleanText(actor.label ?? actor.name ?? actor.title, 48);
-          if (!actorLabel) return null;
-          return {
-            id,
-            label: actorLabel,
-            detail: cleanText(actor.detail ?? actor.role ?? actor.description ?? actor.subtitle, 60),
-            tone: cleanText(actor.tone, 24).toLowerCase()
-          };
-        }).filter(Boolean) : [];
-        if (actors.length < 2) fail(`${label}.actors requires 2 to 6 actors for sequence layout`);
-
-        const actorIdByAlias = new Map();
-        for (const actor of actors) {
-          actorIdByAlias.set(actor.id, actor.id);
-          if (!actorIdByAlias.has(actor.label)) actorIdByAlias.set(actor.label, actor.id);
-        }
-
-        const messages = Array.isArray(rawSlide.messages) ? rawSlide.messages.slice(0, 10).map((msg) => {
-          if (!plainObject(msg)) return null;
-          const rawFrom = cleanText(msg.from, 48);
-          const rawTo = cleanText(msg.to, 48);
-          const from = actorIdByAlias.get(rawFrom) ?? rawFrom;
-          const to = actorIdByAlias.get(rawTo) ?? rawTo;
-          const msgLabel = stripLeadingSequencePrefix(cleanText(msg.label ?? msg.text ?? msg.detail ?? msg.note, 80));
-          if (!from || !to || !msgLabel) return null;
-          const rawStyle = cleanText(msg.style ?? msg.type ?? 'solid', 16).toLowerCase();
-          const style = (rawStyle === 'dashed' || rawStyle === 'async' || msg.async === true || msg.dashed === true) ? 'dashed' : 'solid';
-          return {
-            from,
-            to,
-            label: msgLabel,
-            style,
-            tone: cleanText(msg.tone, 24).toLowerCase(),
-            bidirectional: Boolean(msg.bidirectional)
-          };
-        }).filter(Boolean) : [];
-        if (messages.length < 1) fail(`${label}.messages requires 1 to 10 messages for sequence layout`);
-
-        return { ...base, actors, messages, callout: cleanCalloutText(rawSlide.callout, 220) };
+        const seq = normalizeSequenceBody(rawSlide, label);
+        return { ...base, ...seq, callout: cleanCalloutText(rawSlide.callout, 220) };
       }
       case 'diagram': {
         const svg = validateOfflineSvg(rawSlide.svg, `${label}.svg`);
@@ -1429,9 +1667,10 @@ export function normalizeDeckSpec(rawDeck) {
       case 'table': {
         const columns = cleanStringList(rawSlide.columns, 8, 60);
         if (columns.length < 2) fail(`${label}.columns requires at least 2 columns`);
+        const maxRows = base.appendix ? 12 : 10;
         const rows = Array.isArray(rawSlide.rows)
-          ? rawSlide.rows.slice(0, 10).map((row) => Array.isArray(row)
-            ? columns.map((_, colIndex) => cleanText(row[colIndex], 160))
+          ? rawSlide.rows.slice(0, maxRows).map((row) => Array.isArray(row)
+            ? columns.map((_, colIndex) => cleanTableCellText(row[colIndex], 420))
             : null).filter(Boolean)
           : [];
         if (rows.length === 0) fail(`${label}.rows requires at least 1 row`);
@@ -1443,7 +1682,7 @@ export function normalizeDeckSpec(rawDeck) {
             colWidths = nums.map((n) => n / sum);
           }
         }
-        return { ...base, columns, rows, ...(colWidths ? { colWidths } : {}), summary: cleanCalloutText(rawSlide.summary ?? rawSlide.callout, 220) };
+        return { ...base, columns, rows, ...(colWidths ? { colWidths } : {}), summary: cleanTakeawayText(rawSlide.summary ?? rawSlide.callout, 260) };
       }
       case 'chart': {
         if (!plainObject(rawSlide.chart)) fail(`${label}.chart is required for chart layout`);
@@ -1505,9 +1744,19 @@ export function normalizeDeckSpec(rawDeck) {
           table: 'table',
           matrix: 'table',
           layers: 'layers',
-          architecture: 'layers',
-          arch: 'layers',
           stack: 'layers',
+          architecture: 'architecture',
+          arch: 'architecture',
+          topology: 'topology',
+          domains: 'topology',
+          'system-topology': 'topology',
+          'e2e-topology': 'topology',
+          'asis-tobe': 'topology',
+          'as-is-to-be': 'topology',
+          flowchart: 'flowchart',
+          'flow-diagram': 'flowchart',
+          sequence: 'sequence',
+          seq: 'sequence',
           svg: 'svg',
           diagram: 'svg',
           visual: 'svg',
@@ -1528,7 +1777,13 @@ export function normalizeDeckSpec(rawDeck) {
           const explicit = cleanText(z.kind ?? z.type, 24).toLowerCase();
           if (explicit && ZONE_KIND_ALIASES[explicit]) return ZONE_KIND_ALIASES[explicit];
           if (hasNonEmptyArray(z.metrics)) return 'kpi-strip';
-          if (hasNonEmptyArray(z.layers)) return 'layers';
+          if (hasNonEmptyArray(z.stages) || hasNonEmptyArray(z.domains)) return 'topology';
+          if (hasNonEmptyArray(z.layers)) {
+            const hasArchExtras = hasNonEmptyArray(z.edges) || plainObject(z.sidebar) || plainObject(z.leftSidebar) || z.layers.some((l) => plainObject(l) && hasNonEmptyArray(l.groups));
+            return hasArchExtras ? 'architecture' : 'layers';
+          }
+          if (hasNonEmptyArray(z.nodes) && hasNonEmptyArray(z.edges)) return 'flowchart';
+          if (hasNonEmptyArray(z.actors) || hasNonEmptyArray(z.messages)) return 'sequence';
           if (cleanText(z.svg, 64)) return 'svg';
           if (plainObject(z.chart)) return 'chart';
           if (hasNonEmptyArray(z.columns) || hasNonEmptyArray(z.rows)) return 'table';
@@ -1610,7 +1865,7 @@ export function normalizeDeckSpec(rawDeck) {
             const columns = cleanStringList(rawZone.columns, 7, 50);
             if (columns.length < 2) fail(`${zLabel}.columns requires at least 2 columns`);
             const rows = Array.isArray(rawZone.rows)
-              ? rawZone.rows.slice(0, 8).map((r) => (Array.isArray(r) ? columns.map((_, ci) => cleanText(r[ci], 120)) : null)).filter(Boolean)
+              ? rawZone.rows.slice(0, 8).map((r) => (Array.isArray(r) ? columns.map((_, ci) => cleanTableCellText(r[ci], 300)) : null)).filter(Boolean)
               : [];
             if (rows.length === 0) fail(`${zLabel}.rows requires at least 1 row`);
             let colWidths = null;
@@ -1621,7 +1876,21 @@ export function normalizeDeckSpec(rawDeck) {
                 colWidths = nums.map((n) => n / sum);
               }
             }
-            return { ...zBase, columns, rows, ...(colWidths ? { colWidths } : {}) };
+            const rawZoneTableStyle = cleanText(rawZone.tableStyle, 24).toLowerCase();
+            const zoneTableStyle = PRESENTATION_STYLE_OPTIONS.tableStyle.includes(rawZoneTableStyle) ? rawZoneTableStyle : '';
+            return { ...zBase, columns, rows, ...(colWidths ? { colWidths } : {}), ...(zoneTableStyle ? { tableStyle: zoneTableStyle } : {}) };
+          }
+          if (kind === 'topology') {
+            return { ...zBase, ...normalizeTopologyBody(rawZone, zLabel) };
+          }
+          if (kind === 'architecture') {
+            return { ...zBase, ...normalizeArchitectureBody(rawZone, zLabel) };
+          }
+          if (kind === 'flowchart') {
+            return { ...zBase, ...normalizeFlowchartBody(rawZone, zLabel) };
+          }
+          if (kind === 'sequence') {
+            return { ...zBase, ...normalizeSequenceBody(rawZone, zLabel) };
           }
           if (kind === 'layers') {
             const layers = Array.isArray(rawZone.layers) ? rawZone.layers.slice(0, 5).map((rawL, li) => {
@@ -1841,6 +2110,26 @@ export function normalizeDeckSpec(rawDeck) {
     }
   });
 
+  const appendixSlideCount = slides.filter((s) => s.appendix).length;
+  const mainSlideCount = slides.length - appendixSlideCount;
+  let mainSeq = 0;
+  let appSeq = 0;
+  for (const slide of slides) {
+    if (appendixSlideCount === 0) {
+      slide.pageNumberLabel = `${slide.index} / ${slides.length}`;
+    } else if (slide.appendix) {
+      appSeq += 1;
+      slide.pageNumberLabel = `附录 ${appSeq} / ${appendixSlideCount}`;
+    } else {
+      mainSeq += 1;
+      slide.pageNumberLabel = `${mainSeq} / ${mainSlideCount}`;
+    }
+  }
+  const baseFooter = cleanText(rawDeck.footer, 120) || title;
+  const footer = classification && !baseFooter.startsWith(classification)
+    ? `${classification}  |  ${baseFooter}`
+    : baseFooter;
+
   return {
     title,
     subtitle: cleanText(rawDeck.subtitle ?? rawDeck.tagline ?? rawDeck.slogan ?? rawDeck.subTitle ?? rawDeck.description, 240),
@@ -1850,7 +2139,11 @@ export function normalizeDeckSpec(rawDeck) {
       100
     ),
     date: cleanText(rawDeck.date ?? rawDeck.version, 60),
-    footer: cleanText(rawDeck.footer, 120) || title,
+    ...(classification ? { classification } : {}),
+    ...(allowImplementationPlan ? { allowImplementationPlan: true } : {}),
+    mainSlideCount,
+    appendixSlideCount,
+    footer,
     themeId: theme.id,
     theme,
     style,
@@ -1878,11 +2171,40 @@ const VANITY_CHART_CAT_RE = /^(?:src\s*根|src\s*root|根目录|root\s*dir)$/iu;
 const TRADEOFF_PROMISE_RE = /(?:代价|权衡|局限|限制|风险|不足|trade-?offs?|limitations?|caveats?)/iu;
 const TRADEOFF_DELIVERY_RE = /(?:代价|权衡|局限|限制|风险|不足|不适用|不该用|未实现|未落地|漂移|成本|短板|trade-?offs?|limitations?|caveats?|non-goals?)/iu;
 const GENERIC_TOPIC_TITLE_RE = /^(?:背景|背景介绍|项目背景|业务背景|背景与现状|现状|现状分析|现状与挑战|现状与痛点|痛点分析|问题分析|架构|系统架构|架构设计|总体架构|技术架构|目标架构|核心架构|核心功能|功能介绍|核心机制|核心能力|核心优势|方案|方案设计|总体方案|技术方案|实施方案|实施计划|实施路线|项目计划|工作计划|行动计划|路线图|演进路线|风险分析|风险管理|风险与挑战|风险与应对|安全方案|测试方案|资源投入|预算规划|团队分工|竞品分析|行业趋势|总体目标|总结|总结与展望|展望|下一步计划|谢谢|致谢|overview|background|current\s+state|problem\s+statement|architecture|system\s+architecture|key\s+features?|implementation\s+plan|roadmap|summary|conclusion|next\s+steps?|risk\s+analysis|risks?\s*(?:&|and)\s*mitigations?|budget|resources)$/iu;
-const COLLOQUIAL_EXEC_RE = /(?:干活|发疯|搞定|瞎猜|胡说|凑合|玩儿|扯皮|背锅|打脸|躺平|甩锅)/u;
+const COLLOQUIAL_EXEC_RE = /(?:干活|发疯|搞定|瞎猜|胡说|凑合|玩儿|扯皮|背锅|打脸|躺平|甩锅|大白话|黑客(?:具体)?怎么动手|拼坏事|脏记忆|拍脑袋|差不多就行|弄一下|这块儿|那块儿)/u;
 const TEXT_HEAVY_LAYOUTS = new Set(['bullets', 'two-column', 'cards', 'qa-grid']);
 const EXECUTIVE_THEMES = new Set(['huawei-exec', 'huawei-cloud', 'light-exec']);
 const HUAWEI_THEMES = new Set(['huawei-exec', 'huawei-cloud', 'huawei-keynote']);
 const HUAWEI_IMPLEMENTATION_PLAN_RE = /(?:实施计划|实施路线|落地计划|推进计划|实施排期|落地排期|分阶段实施|项目排期|implementation\s+plan|rollout\s+(?:plan|schedule))/iu;
+const ANNUAL_WORK_PLAN_EXEMPT_RE = /(?:年度(?:技术演进与)?工作(?:规划|计划)|年度总结|年终复盘|明年(?:工作)?(?:规划|计划)|工作排期|annual\s+(?:work\s+)?plan)/iu;
+
+const isVisualDeckSlide = (slide) => {
+  if (slide.layout === 'composite') {
+    return Array.isArray(slide.zones) && slide.zones.some((z) => COMPOSITE_VISUAL_ZONE_KINDS.has(z.kind));
+  }
+  return VISUAL_DIAGRAM_LAYOUTS.has(slide.layout);
+};
+
+const validateTopologyEdges = (slideIndex, spec, addWarning, label = 'topology') => {
+  const validIds = new Set();
+  for (const st of spec.stages || []) {
+    if (st.id) validIds.add(st.id);
+    for (const n of st.nodes || []) {
+      if (n.id) validIds.add(n.id);
+    }
+  }
+  if (spec.bottomBar) {
+    if (spec.bottomBar.id) validIds.add(spec.bottomBar.id);
+    for (const n of spec.bottomBar.nodes || []) {
+      if (n.id) validIds.add(n.id);
+    }
+  }
+  for (const edge of spec.edges || []) {
+    if (!validIds.has(edge.from) || !validIds.has(edge.to)) {
+      addWarning(slideIndex, 'DANGLING_EDGE', `Slide ${slideIndex} ${label} edge "${edge.from} -> ${edge.to}" references an unknown stage/node id.`);
+    }
+  }
+};
 
 const pillVisualUnits = (text) => {
   let units = 0;
@@ -2221,6 +2543,9 @@ export function auditDeckSpec(rawDeck) {
   const sectionNumbers = [];
   const kickerChapterNumbers = [];
   const isExecutiveTheme = EXECUTIVE_THEMES.has(deck.themeId);
+  const exemptImplPlan = Boolean(deck.allowImplementationPlan) || ANNUAL_WORK_PLAN_EXEMPT_RE.test(`${deck.title || ''} ${deck.subtitle || ''}`);
+  const sectionSlideCount = deck.slides.filter((s) => s.layout === 'section').length;
+  const mainContentTotal = deck.slides.filter((s) => !s.appendix).length;
 
   const checkBulletLength = (slideIndex, list, label = 'bullet') => {
     for (const item of list) {
@@ -2315,7 +2640,11 @@ export function auditDeckSpec(rawDeck) {
           addWarning(slide.index, 'EXECUTIVE_TONE_COLLOQUIAL', `Slide ${slide.index} contains colloquial wording ("${slangHit[0]}") unsuitable for executive presentations; replace with formal analytical/engineering language.`);
         }
       }
-      if (slide.layout === streakLayout) {
+      if (slide.appendix) {
+        streakLayout = null;
+        streakCount = 0;
+        textHeavyStreak = 0;
+      } else if (slide.layout === streakLayout) {
         streakCount += 1;
         if (streakCount >= 3) {
           addWarning(slide.index, 'REPETITIVE_LAYOUT', `3+ consecutive slides use "${slide.layout}" layout; vary layout for readability.`);
@@ -2324,20 +2653,21 @@ export function auditDeckSpec(rawDeck) {
         streakLayout = slide.layout;
         streakCount = 1;
       }
-      if (TEXT_HEAVY_LAYOUTS.has(slide.layout)) {
+      if (!slide.appendix && TEXT_HEAVY_LAYOUTS.has(slide.layout)) {
         textHeavyStreak += 1;
         if (deck.slides.length >= 8 && textHeavyStreak >= 4 && !flaggedTextHeavy) {
           const visualSuggestions = HUAWEI_THEMES.has(deck.themeId)
-            ? 'matrix, architecture, sequence, chart, metrics, or comparison'
-            : 'roadmap, matrix, architecture, sequence, chart, metrics, or comparison';
+            ? 'topology, matrix, architecture, sequence, chart, metrics, or comparison'
+            : 'topology, roadmap, matrix, architecture, sequence, chart, metrics, or comparison';
           addWarning(slide.index, 'CONSECUTIVE_TEXT_HEAVY', `Slide ${slide.index} is the ${textHeavyStreak}th consecutive text-heavy slide; break visual monotony with ${visualSuggestions}.`);
           flaggedTextHeavy = true;
         }
-      } else {
+      } else if (!slide.appendix) {
         textHeavyStreak = 0;
       }
       if (
         HUAWEI_THEMES.has(deck.themeId)
+        && !exemptImplPlan
         && (slide.layout === 'roadmap' || HUAWEI_IMPLEMENTATION_PLAN_RE.test(`${slide.kicker || ''} ${slide.title || ''}`))
       ) {
         addWarning(
@@ -2349,7 +2679,7 @@ export function auditDeckSpec(rawDeck) {
     }
 
     if (
-      (slide.takeaway && slide.callout && ['diagram', 'chart', 'flow', 'architecture', 'flowchart', 'sequence', 'roadmap', 'matrix'].includes(slide.layout))
+      (slide.takeaway && slide.callout && ['diagram', 'chart', 'flow', 'architecture', 'topology', 'flowchart', 'sequence', 'roadmap', 'matrix'].includes(slide.layout))
       || (slide.layout === 'executive-summary' && slide.takeaway && slide.decision)
     ) {
       addWarning(slide.index, 'DOUBLE_BOTTOM_BANNER', `Slide ${slide.index} sets both callout and slide.takeaway, creating duplicate conclusion banners; keep only one.`);
@@ -2498,7 +2828,8 @@ export function auditDeckSpec(rawDeck) {
         addWarning(slide.index, 'PANEL_SPARSE_VOID', `Slide ${slide.index} cards have very thin 1-line bodies leaving large empty voids; add 2-3 concrete bullets ("**关键词**：说明") or richer mechanism/code-anchor details per card.`);
       }
     } else if (slide.layout === 'table') {
-      if (slide.rows.length > (isCompact ? 10 : 8)) {
+      const maxRowsSoft = slide.appendix ? 12 : (isCompact ? 10 : 8);
+      if (slide.rows.length > maxRowsSoft) {
         addWarning(slide.index, 'TABLE_DENSE', `Slide ${slide.index} table has ${slide.rows.length} rows; consider splitting for legibility.`);
       }
       if (slide.summary && slide.takeaway) {
@@ -2507,7 +2838,7 @@ export function auditDeckSpec(rawDeck) {
       if (!slide.colWidths && slide.rows.length >= 4 && slide.columns.length >= 3) {
         const colMaxUnits = slide.columns.map((_, ci) => Math.max(
           visualUnits(slide.columns[ci]),
-          ...slide.rows.map((r) => visualUnits(r[ci] ?? ''))
+          ...slide.rows.map((r) => tableCellMaxLineUnits(r[ci] ?? ''))
         ));
         const maxCol = Math.max(...colMaxUnits);
         const minCol = Math.min(...colMaxUnits.filter((v) => v > 0));
@@ -2607,6 +2938,39 @@ export function auditDeckSpec(rawDeck) {
           if (!/\bviewBox\s*=/iu.test(z.svg)) {
             addWarning(slide.index, 'DIAGRAM_SVG_LEGIBILITY', `Slide ${slide.index} composite SVG zone "${z.id}" omits viewBox; set explicit viewBox for clean aspect scaling.`);
           }
+        } else if (z.kind === 'topology') {
+          validateTopologyEdges(slide.index, z, addWarning, `composite topology zone "${z.id}"`);
+        } else if (z.kind === 'architecture') {
+          const validIds = new Set();
+          (z.layers || []).forEach((layer) => {
+            if (layer.id) validIds.add(layer.id);
+            (layer.groups || []).forEach((g) => { if (g.id) validIds.add(g.id); g.nodes.forEach((n) => { if (n.id) validIds.add(n.id); }); });
+            (layer.nodes || []).forEach((n) => { if (n.id) validIds.add(n.id); });
+          });
+          for (const sb of [z.leftSidebar, z.sidebar]) {
+            if (!sb) continue;
+            if (sb.id) validIds.add(sb.id);
+            sb.items.forEach((it) => { if (it.id) validIds.add(it.id); });
+          }
+          for (const edge of z.edges || []) {
+            if (!validIds.has(edge.from) || !validIds.has(edge.to)) {
+              addWarning(slide.index, 'DANGLING_EDGE', `Slide ${slide.index} composite architecture zone "${z.id}" edge "${edge.from} -> ${edge.to}" references an unknown id.`);
+            }
+          }
+        } else if (z.kind === 'flowchart') {
+          const nodeIds = new Set((z.nodes || []).map((n) => n.id));
+          for (const edge of z.edges || []) {
+            if (!nodeIds.has(edge.from) || !nodeIds.has(edge.to)) {
+              addWarning(slide.index, 'DANGLING_EDGE', `Slide ${slide.index} composite flowchart zone "${z.id}" edge "${edge.from} -> ${edge.to}" references an unknown node id.`);
+            }
+          }
+        } else if (z.kind === 'sequence') {
+          const actorIds = new Set((z.actors || []).map((a) => a.id));
+          for (const msg of z.messages || []) {
+            if (!actorIds.has(msg.from) || !actorIds.has(msg.to)) {
+              addWarning(slide.index, 'DANGLING_EDGE', `Slide ${slide.index} composite sequence zone "${z.id}" message "${msg.from} -> ${msg.to}" references an unknown actor id.`);
+            }
+          }
         } else if (z.kind === 'chart') {
           const allVals = z.chart.series.flatMap((s) => s.values).filter((v) => Number.isFinite(v));
           const allNonNeg = allVals.length >= 3 && allVals.every((v) => v >= 0);
@@ -2642,6 +3006,8 @@ export function auditDeckSpec(rawDeck) {
           addWarning(slide.index, 'PANEL_SPARSE_VOID', `Slide ${slide.index} summary.highlight is sparse; pair a concise highlight.body with 2-4 substantive highlight.bullets.`);
         }
       }
+    } else if (slide.layout === 'topology') {
+      validateTopologyEdges(slide.index, slide, addWarning, 'topology');
     } else if (slide.layout === 'architecture') {
       const validIds = new Set();
       slide.layers.forEach((layer) => {
@@ -2838,9 +3204,12 @@ export function auditDeckSpec(rawDeck) {
     }
   }
 
-  const visualDiagramCount = deck.slides.filter((s) => VISUAL_DIAGRAM_LAYOUTS.has(s.layout)).length;
+  const visualDiagramCount = deck.slides.filter(isVisualDeckSlide).length;
   if (deck.slides.length >= 5 && visualDiagramCount === 0) {
-    addWarning(0, 'LOW_VISUAL_DIVERSITY', `Deck has ${deck.slides.length} slides with no visual diagram or chart slides; add architecture, flowchart, sequence, diagram, or chart slides instead of pure text.`);
+    addWarning(0, 'LOW_VISUAL_DIVERSITY', `Deck has ${deck.slides.length} slides with no visual diagram or chart slides; add topology, architecture, flowchart, sequence, diagram, or chart slides instead of pure text.`);
+  }
+  if (sectionSlideCount >= 3 && mainContentTotal > 0 && sectionSlideCount / mainContentTotal > 0.18) {
+    addWarning(0, 'EXCESSIVE_SECTION_DIVIDERS', `${sectionSlideCount}/${mainContentTotal} main slides are section dividers (>18%); keep chapter dividers to 0-2 and carry structure via structured kicker + problem subtitle.`);
   }
   if (bodySlideCount >= 6 && takeawaySlideCount / bodySlideCount > 0.60) {
     addWarning(0, 'TAKEAWAY_OVERUSE', `${takeawaySlideCount}/${bodySlideCount} content slides have a bottom takeaway/summary bar; reserve bottom banners for key decision slides (<=60%) to avoid visual fatigue.`);
@@ -3338,9 +3707,10 @@ const addSlideChrome = (slideObj, slide, deck) => {
       fontFace: cjk, fontSize: 9, color: theme.muted, margin: 0
     });
     if (style?.showPageNumber !== false) {
-      slideObj.addText(`${slide.index} / ${deck.slides.length}`, {
-        x: 11.4, y: 7.04, w: 1.2, h: 0.28,
-        fontFace: latin, fontSize: 9.5, bold: true, color: theme.muted, align: 'right', margin: 0
+      const pageLabel = slide.pageNumberLabel || `${slide.index} / ${deck.slides.length}`;
+      slideObj.addText(pageLabel, {
+        x: 10.9, y: 7.04, w: 1.7, h: 0.28,
+        fontFace: slide.appendix ? cjk : latin, fontSize: 9.5, bold: true, color: theme.muted, align: 'right', margin: 0
       });
     }
   }
@@ -3384,24 +3754,87 @@ const addCardPanel = (slideObj, theme, { x, y, w, h, accentTop = false, accentLe
 const addTakeawayBar = (slideObj, slide, deck) => {
   if (!slide.takeaway || slide.layout === 'cover' || slide.layout === 'section') return;
   const { theme, style } = deck;
-  const cjk = fontCjkOf(theme);
   const isExec = style?.headerStyle === 'executive';
   const boxSpec = cardShapeSpec(style, 0.05);
   const y = 6.26;
   const h = 0.56;
+  const tintFill = isExec && !theme.isDark ? mixHex('FFFFFF', theme.accent, 0.045) : (isExec ? theme.surfaceAlt : theme.accentSoft);
+  const tintBorder = isExec && !theme.isDark ? mixHex(theme.border, theme.accent, 0.28) : (isExec ? theme.border : theme.accent);
   slideObj.addShape(boxSpec.shape, {
     x: 0.72, y, w: 11.88, h, ...boxSpec.extra,
-    fill: { color: isExec ? theme.surfaceAlt : theme.accentSoft },
-    line: { color: isExec ? theme.border : theme.accent, width: 0.75 }
+    fill: { color: tintFill },
+    line: { color: tintBorder, width: 0.75 }
   });
   slideObj.addShape('rect', {
-    x: 0.72, y, w: isExec ? 0.06 : 0.10, h,
+    x: 0.72, y, w: isExec ? 0.065 : 0.10, h,
     fill: { color: theme.accent }, line: { type: 'none' }
   });
-  slideObj.addText(slide.takeaway, {
-    x: 0.96, y: y + 0.05, w: 11.48, h: h - 0.10,
-    fontFace: cjk, fontSize: 11.5, bold: true, color: theme.title, valign: 'middle', margin: 0
+  const runs = richRunsFor(slide.takeaway, {
+    color: theme.title,
+    boldColor: isExec ? theme.accent : theme.title,
+    fontSize: 11.5,
+    theme,
+    autoLeadIn: true
   });
+  slideObj.addText(runs, {
+    x: 0.96, y: y + 0.05, w: 11.48, h: h - 0.10,
+    valign: 'middle', margin: 0
+  });
+};
+
+const tableCellPptxRuns = (cellText, { fontSize, color, boldColor, theme, isFirstCol = false } = {}) => {
+  const lines = String(cellText ?? '').split('\n').filter((line) => line.length > 0);
+  if (lines.length <= 1 && !/\*\*[^*\n]+\*\*/u.test(lines[0] || '')) {
+    return null;
+  }
+  const cjk = fontCjkOf(theme);
+  const runs = [];
+  lines.forEach((line, lIdx) => {
+    const segs = parseRichSegments(line, { autoLeadIn: false });
+    segs.forEach((seg, sIdx) => {
+      const isLast = lIdx === lines.length - 1 && sIdx === segs.length - 1;
+      runs.push({
+        text: seg.text,
+        options: {
+          fontFace: cjk,
+          fontSize,
+          bold: seg.bold || (isFirstCol && lIdx === 0 && !line.startsWith('•')),
+          color: seg.bold ? (boldColor || theme.title) : color,
+          ...(sIdx === 0 && lIdx < lines.length - 1 ? { paraSpaceAfter: 2 } : {}),
+          ...(sIdx === segs.length - 1 && !isLast ? { breakLine: true } : {})
+        }
+      });
+    });
+  });
+  return runs;
+};
+
+const computeTableRowHeights = (columns, rows, colWidthsRatio, totalW, maxTableH, fontSizePt, { minHeaderH = 0.42, minRowH = 0.38 } = {}) => {
+  const colWidthsIn = Array.isArray(colWidthsRatio) && colWidthsRatio.length === columns.length
+    ? colWidthsRatio.map((r) => totalW * r)
+    : columns.map(() => totalW / Math.max(1, columns.length));
+  const estCellH = (cellText, colWIn, fPt) => {
+    const lines = String(cellText ?? '').split('\n').filter((l) => l.length > 0);
+    if (lines.length === 0) return minRowH;
+    let totalLines = 0;
+    for (const line of lines) {
+      totalLines += estimateWrappedLines(stripRichMarks(line), Math.max(0.6, colWIn - 0.14), fPt);
+    }
+    return Math.max(minRowH, 0.14 + (totalLines * fPt * 1.28) / 72);
+  };
+  const headerH = Math.max(minHeaderH, Math.min(0.58, ...[estCellH(columns.join(''), totalW, fontSizePt) * 0, minHeaderH]));
+  const rawRowHeights = rows.map((row) => Math.max(
+    minRowH,
+    ...row.map((cell, ci) => estCellH(cell, colWidthsIn[ci] || 1.5, fontSizePt))
+  ));
+  const rawSum = headerH + rawRowHeights.reduce((a, b) => a + b, 0);
+  if (rawSum <= maxTableH) {
+    const stretchCap = Math.min(0.66, (maxTableH / (rows.length + 1)));
+    return [headerH, ...rawRowHeights.map((rh) => Math.min(stretchCap, rh * (rawSum < maxTableH * 0.65 ? 1.18 : 1)))];
+  }
+  const availRowsH = Math.max(rows.length * 0.28, maxTableH - headerH);
+  const sumRawRows = rawRowHeights.reduce((a, b) => a + b, 0) || 1;
+  return [headerH, ...rawRowHeights.map((rh) => (rh / sumRawRows) * availRowsH)];
 };
 
 const addCircleBadge = (slideObj, { x, y, size = 0.30, glyph, fill, stroke, textColor, fontFace = FONT_SANS_LATIN, fontSize = 10.5 }) => {
@@ -3635,8 +4068,14 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
       const metaParts = [slide.author, slide.date].filter(Boolean);
       if (metaParts.length > 0) {
         slideObj.addText(metaParts.join('  ·  '), {
-          x: contentX, y: isExecCover ? 5.44 : 5.55, w: 8.2, h: 0.34,
+          x: contentX, y: isExecCover ? 5.44 : 5.55, w: deck.classification ? 5.8 : 8.2, h: 0.34,
           fontFace: cjk, fontSize: isExecCover ? 11.5 : 12.5, color: cp.muted, margin: 0
+        });
+      }
+      if (deck.classification) {
+        slideObj.addText(deck.classification, {
+          x: isExecCover ? 6.8 : 7.0, y: isExecCover ? 5.44 : 5.55, w: 2.23, h: 0.34,
+          fontFace: cjk, fontSize: 11, bold: true, color: cp.muted, align: 'right', margin: 0
         });
       }
       if (slide.tags?.length) {
@@ -3823,9 +4262,10 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
         const y = startY + row * (cardH + gapY);
         const displayTitle = stripDuplicateAgendaPrefix(item.title, item.number);
         panel({ x, y, w: colW, h: cardH, accentLeft: !isExec });
+        const numColor = isExec ? (idx === 0 ? theme.accent : theme.accentSecondary) : theme.accent;
         slideObj.addText(item.number, {
           x: x + 0.22, y: y + 0.12, w: 0.66, h: cardH - 0.24,
-          fontFace: latin, fontSize: isExec ? 22 : 20, bold: true, color: isExec ? theme.accentSecondary : theme.accent, valign: 'middle', align: 'center', margin: 0
+          fontFace: latin, fontSize: isExec ? 22 : 20, bold: true, color: numColor, valign: 'middle', align: 'center', margin: 0
         });
         if (isExec) {
           slideObj.addShape('rect', {
@@ -3833,8 +4273,10 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
             fill: { color: theme.border }, line: { type: 'none' }
           });
         }
+        const hasPageRange = Boolean(item.pageRange);
+        const rangeW = hasPageRange ? Math.min(1.55, Math.max(0.76, visualUnits(item.pageRange) * 0.11 + 0.28)) : 0;
         const textX = isExec ? x + 1.14 : x + 1.0;
-        const textW = isExec ? colW - 1.36 : colW - 1.24;
+        const textW = (isExec ? colW - 1.36 : colW - 1.24) - (rangeW ? rangeW + 0.14 : 0);
         slideObj.addText(displayTitle, {
           x: textX, y: y + (item.detail ? 0.14 : 0.12), w: textW, h: item.detail ? 0.36 : cardH - 0.24,
           fontFace: cjk, fontSize: pt(15.5), bold: true, color: theme.title, valign: 'middle', margin: 0
@@ -3843,6 +4285,16 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
           slideObj.addText(item.detail, {
             x: textX, y: y + 0.52, w: textW, h: cardH - 0.62,
             fontFace: cjk, fontSize: pt(12), color: theme.muted, valign: 'top', margin: 0
+          });
+        }
+        if (hasPageRange) {
+          slideObj.addShape('roundRect', {
+            x: x + colW - rangeW - 0.18, y: y + (cardH - 0.30) / 2, w: rangeW, h: 0.30, rectRadius: 0.14,
+            fill: { color: theme.surfaceAlt }, line: { color: theme.border, width: 0.6 }
+          });
+          slideObj.addText(item.pageRange, {
+            x: x + colW - rangeW - 0.16, y: y + (cardH - 0.30) / 2, w: rangeW - 0.04, h: 0.30,
+            fontFace: cjk, fontSize: pt(9.5), bold: true, color: idx === 0 && isExec ? theme.accent : theme.muted, align: 'center', valign: 'middle', margin: 0
           });
         }
       });
@@ -3965,19 +4417,28 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
       });
 
       // Phase columns & vertical gridlines
+      const isExecRoadmap = style?.headerStyle === 'executive';
       slide.phases.forEach((ph, pIdx) => {
         const cx = phaseAreaX + pIdx * phaseColW;
         const isFocusPhase = pIdx === 0;
+        const colHeaderFill = isExecRoadmap ? headerBg : (isFocusPhase ? theme.accent : headerBg);
+        const colHeaderFg = onColorFor(colHeaderFill);
         slideObj.addShape(boxSpec.shape, {
           x: cx + 0.03, y: topY, w: phaseColW - 0.06, h: headerH, ...boxSpec.extra,
-          fill: { color: isFocusPhase ? theme.accent : headerBg }, line: { type: 'none' }
+          fill: { color: colHeaderFill }, line: { type: 'none' }
         });
+        if (isExecRoadmap && isFocusPhase) {
+          slideObj.addShape('rect', {
+            x: cx + 0.03, y: topY + headerH - 0.045, w: phaseColW - 0.06, h: 0.045,
+            fill: { color: theme.accent }, line: { type: 'none' }
+          });
+        }
         const phRuns = ph.subtitle
           ? [
-              { text: ph.label, options: { fontFace: cjk, fontSize: pt(12), bold: true, color: isFocusPhase ? onColorFor(theme.accent) : headerFg, breakLine: true } },
-              { text: ph.subtitle, options: { fontFace: cjk, fontSize: pt(9), color: isFocusPhase ? onColorFor(theme.accent) : (headerFg === 'FFFFFF' ? 'CBD5E1' : theme.muted) } }
+              { text: ph.label, options: { fontFace: cjk, fontSize: pt(12), bold: true, color: colHeaderFg, breakLine: true } },
+              { text: ph.subtitle, options: { fontFace: cjk, fontSize: pt(9), color: colHeaderFg === 'FFFFFF' ? 'CBD5E1' : theme.muted } }
             ]
-          : [{ text: ph.label, options: { fontFace: cjk, fontSize: pt(12.5), bold: true, color: isFocusPhase ? onColorFor(theme.accent) : headerFg } }];
+          : [{ text: ph.label, options: { fontFace: cjk, fontSize: pt(12.5), bold: true, color: colHeaderFg } }];
         slideObj.addText(phRuns, {
           x: cx + 0.08, y: topY + 0.04, w: phaseColW - 0.16, h: headerH - 0.08,
           align: 'center', valign: 'middle', margin: 0
@@ -4025,6 +4486,12 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
             fill: { color: item.milestone ? itTone.stroke : itTone.fill },
             line: { color: itTone.stroke, width: item.milestone ? 0 : 1 }
           });
+          if (!item.milestone && isExecRoadmap) {
+            slideObj.addShape('rect', {
+              x: bx, y: by + 0.01, w: 0.055, h: Math.max(0.16, barH - 0.02),
+              fill: { color: itTone.stroke }, line: { type: 'none' }
+            });
+          }
           if (item.milestone) {
             slideObj.addShape('diamond', {
               x: bx + 0.10, y: by + (barH - 0.16) / 2, w: 0.16, h: 0.16,
@@ -4645,12 +5112,24 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
       break;
     }
 
+    case 'topology': {
+      renderTopologyToPptx(slideObj, slide, deck, topY, contentH);
+      break;
+    }
+
     case 'table': {
-      const tableHeaderBg = theme.tableHeaderBg || theme.accent;
-      const headerFg = onColorFor(tableHeaderBg);
+      const tableStyle = resolveTableStyle(slide.tableStyle, style?.tableStyle, style);
+      const isClean = tableStyle === 'clean';
       const isExec = style?.headerStyle === 'executive';
+      const tableHeaderBg = isClean
+        ? (theme.isDark ? '1E293B' : 'EFEFEF')
+        : (theme.tableHeaderBg || theme.accent);
+      const headerFg = onColorFor(tableHeaderBg);
+      const firstColBg = isClean ? (theme.isDark ? theme.surfaceAlt : 'F5F7FA') : '';
+      const hasMultiLine = slide.rows.some((row) => row.some((cell) => String(cell).includes('\n') || String(cell).length > 48));
+      const baseCellPt = slide.rows.length >= 9 || hasMultiLine ? pt(9.8) : pt(11.6);
       const centeredCols = slide.columns.map((_, colIdx) => (
-        colIdx > 0 && slide.rows.length > 0 && slide.rows.every((row) => visualUnits(row[colIdx] ?? '') <= 6)
+        colIdx > 0 && slide.rows.length > 0 && slide.rows.every((row) => !String(row[colIdx] ?? '').includes('\n') && visualUnits(row[colIdx] ?? '') <= 6)
       ));
       const tableRows = [
         slide.columns.map((col, colIdx) => ({
@@ -4660,48 +5139,71 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
             color: headerFg,
             fill: { color: tableHeaderBg },
             fontFace: cjk,
-            fontSize: pt(12.5),
+            fontSize: pt(hasMultiLine ? 10.8 : 12.2),
             align: centeredCols[colIdx] ? 'center' : 'left',
             valign: 'middle'
           }
         })),
-        ...slide.rows.map((row, rowIdx) => row.map((cell, colIdx) => ({
-          text: cell,
-          options: {
-            bold: isExec && colIdx === 0,
-            color: isExec && colIdx === 0 ? theme.title : theme.body,
-            fill: { color: rowIdx % 2 === 0 ? (isExec && !theme.isDark ? 'FFFFFF' : theme.surface) : theme.surfaceAlt },
-            fontFace: cjk,
-            fontSize: pt(12),
-            align: centeredCols[colIdx] ? 'center' : 'left',
-            valign: 'middle'
+        ...slide.rows.map((row, rowIdx) => row.map((cell, colIdx) => {
+          const isFirst = colIdx === 0;
+          const cellBg = isClean
+            ? (isFirst ? firstColBg : (theme.isDark ? theme.surface : 'FFFFFF'))
+            : (rowIdx % 2 === 0 ? (isExec && !theme.isDark ? 'FFFFFF' : theme.surface) : theme.surfaceAlt);
+          const richRuns = tableCellPptxRuns(cell, {
+            fontSize: baseCellPt,
+            color: isFirst && (isExec || isClean) ? theme.title : theme.body,
+            boldColor: theme.title,
+            theme,
+            isFirstCol: isFirst && (isExec || isClean)
+          });
+          if (richRuns) {
+            return {
+              text: richRuns,
+              options: {
+                fill: { color: cellBg },
+                align: centeredCols[colIdx] ? 'center' : 'left',
+                valign: hasMultiLine ? 'top' : 'middle'
+              }
+            };
           }
-        })))
+          return {
+            text: cell,
+            options: {
+              bold: (isExec || isClean) && isFirst,
+              color: (isExec || isClean) && isFirst ? theme.title : theme.body,
+              fill: { color: cellBg },
+              fontFace: cjk,
+              fontSize: baseCellPt,
+              align: centeredCols[colIdx] ? 'center' : 'left',
+              valign: 'middle'
+            }
+          };
+        }))
       ];
-      const maxTableH = slide.summary ? contentH - 1.02 : contentH;
-      const rowH = Math.min(0.66, maxTableH / tableRows.length);
+      const maxTableH = slide.summary ? contentH - 0.94 : contentH;
+      const rowHeights = computeTableRowHeights(slide.columns, slide.rows, slide.colWidths, 11.88, maxTableH, baseCellPt);
+      const totalTableH = rowHeights.reduce((a, b) => a + b, 0);
       const colW = Array.isArray(slide.colWidths)
         ? slide.colWidths.map((ratio) => Math.round(11.88 * ratio * 1000) / 1000)
         : undefined;
       slideObj.addTable(tableRows, {
-        x: 0.72, y: topY, w: 11.88, ...(colW ? { colW } : {}), rowH,
-        border: { type: 'solid', pt: 0.6, color: theme.border },
-        margin: [0.06, 0.10, 0.06, 0.10]
+        x: 0.72, y: topY, w: 11.88, ...(colW ? { colW } : {}), rowH: rowHeights,
+        border: { type: 'solid', pt: isClean ? 0.5 : 0.6, color: theme.border },
+        margin: [0.05, 0.09, 0.05, 0.09]
       });
-      if (isExec && theme.tableHeaderBg) {
-        // Subtle Huawei Red precision rule under the dark-slate table header
+      if ((isExec || isClean) && (theme.tableHeaderBg || isClean)) {
         slideObj.addShape('rect', {
-          x: 0.72, y: topY + rowH - 0.01, w: 11.88, h: 0.025,
-          fill: { color: theme.accent }, line: { type: 'none' }
+          x: 0.72, y: topY + rowHeights[0] - 0.01, w: 11.88, h: 0.024,
+          fill: { color: isClean ? (isExec ? theme.accent : theme.accentSecondary) : theme.accent }, line: { type: 'none' }
         });
       }
       if (slide.summary) {
-        const sumY = Math.min(contentBottomY - 0.76, topY + rowH * tableRows.length + 0.24);
-        const sumH = Math.min(0.86, Math.max(0.56, contentBottomY - 0.04 - sumY));
-        panel({ x: 0.72, y: sumY, w: 11.88, h: sumH, accentLeft: true, fill: theme.surfaceAlt });
-        slideObj.addText(slide.summary, {
-          x: 0.98, y: sumY + 0.08, w: 11.35, h: sumH - 0.16,
-          fontFace: cjk, fontSize: pt(12.5), color: theme.title, valign: 'middle', margin: 0
+        const sumY = Math.min(contentBottomY - 0.74, topY + totalTableH + 0.18);
+        const sumH = Math.min(0.84, Math.max(0.54, contentBottomY - 0.04 - sumY));
+        const sumTint = isExec && !theme.isDark ? mixHex('FFFFFF', theme.accent, 0.045) : theme.surfaceAlt;
+        panel({ x: 0.72, y: sumY, w: 11.88, h: sumH, accentLeft: true, accentColor: theme.accent, fill: sumTint });
+        slideObj.addText(richRunsFor(slide.summary, { color: theme.title, boldColor: isExec ? theme.accent : theme.title, fontSize: pt(11.8), theme, autoLeadIn: true }), {
+          x: 0.96, y: sumY + 0.06, w: 11.40, h: sumH - 0.12, valign: 'middle', margin: 0
         });
       }
       break;
@@ -4934,39 +5436,54 @@ const renderSlideToPptx = (pptx, slideObj, slide, deck, { rasterizedSvgs } = {})
           const tblX = x + 0.14;
           const tblW = Math.max(1.2, w - 0.28);
           const tblMaxH = Math.max(0.6, y + h - tblY - 0.12);
-          const tableHeaderBg = theme.tableHeaderBg || theme.accent;
+          const zTableStyle = resolveTableStyle(z.tableStyle, slide.tableStyle, style);
+          const zIsClean = zTableStyle === 'clean';
+          const tableHeaderBg = zIsClean ? (theme.isDark ? '1E293B' : 'EFEFEF') : (theme.tableHeaderBg || theme.accent);
           const headerFg = onColorFor(tableHeaderBg);
-          const tblFont = tblMaxH < 2.2 || z.rows.length >= 5 ? pt(9.5) : pt(10.5);
+          const tblFont = tblMaxH < 2.2 || z.rows.length >= 5 ? pt(9.2) : pt(10.2);
           const tableRows = [
             z.columns.map((col) => ({
               text: col,
               options: { bold: true, color: headerFg, fill: { color: tableHeaderBg }, fontFace: cjk, fontSize: tblFont, align: 'left', valign: 'middle' }
             })),
-            ...z.rows.map((row, ri) => row.map((cell, ci) => ({
-              text: cell,
-              options: {
-                bold: isExec && ci === 0,
-                color: isExec && ci === 0 ? theme.title : theme.body,
-                fill: { color: ri % 2 === 0 ? (isExec && !theme.isDark ? 'FFFFFF' : theme.surface) : theme.surfaceAlt },
-                fontFace: cjk, fontSize: tblFont, align: 'left', valign: 'middle'
-              }
-            })))
+            ...z.rows.map((row, ri) => row.map((cell, ci) => {
+              const cellBg = zIsClean
+                ? (ci === 0 ? (theme.isDark ? theme.surfaceAlt : 'F5F7FA') : (theme.isDark ? theme.surface : 'FFFFFF'))
+                : (ri % 2 === 0 ? (isExec && !theme.isDark ? 'FFFFFF' : theme.surface) : theme.surfaceAlt);
+              const richRuns = tableCellPptxRuns(cell, {
+                fontSize: tblFont, color: (isExec || zIsClean) && ci === 0 ? theme.title : theme.body,
+                boldColor: theme.title, theme, isFirstCol: (isExec || zIsClean) && ci === 0
+              });
+              return richRuns
+                ? { text: richRuns, options: { fill: { color: cellBg }, align: 'left', valign: 'top' } }
+                : { text: cell, options: { bold: (isExec || zIsClean) && ci === 0, color: (isExec || zIsClean) && ci === 0 ? theme.title : theme.body, fill: { color: cellBg }, fontFace: cjk, fontSize: tblFont, align: 'left', valign: 'middle' } };
+            }))
           ];
-          const rowH = Math.min(0.46, tblMaxH / tableRows.length);
+          const rowHeights = computeTableRowHeights(z.columns, z.rows, z.colWidths, tblW, tblMaxH, tblFont, { minHeaderH: 0.34, minRowH: 0.28 });
           const colW = Array.isArray(z.colWidths)
             ? z.colWidths.map((ratio) => Math.round(tblW * ratio * 1000) / 1000)
             : undefined;
           slideObj.addTable(tableRows, {
-            x: tblX, y: tblY, w: tblW, ...(colW ? { colW } : {}), rowH,
+            x: tblX, y: tblY, w: tblW, ...(colW ? { colW } : {}), rowH: rowHeights,
             border: { type: 'solid', pt: 0.5, color: theme.border },
             margin: [0.04, 0.06, 0.04, 0.06]
           });
-          if (isExec && theme.tableHeaderBg) {
+          if ((isExec || zIsClean) && (theme.tableHeaderBg || zIsClean)) {
             slideObj.addShape('rect', {
-              x: tblX, y: tblY + rowH - 0.01, w: tblW, h: 0.02,
-              fill: { color: theme.accent }, line: { type: 'none' }
+              x: tblX, y: tblY + rowHeights[0] - 0.01, w: tblW, h: 0.02,
+              fill: { color: zIsClean ? (isExec ? theme.accent : theme.accentSecondary) : theme.accent }, line: { type: 'none' }
             });
           }
+        } else if (z.kind === 'topology' || z.kind === 'architecture' || z.kind === 'flowchart' || z.kind === 'sequence') {
+          panel({ x, y, w, h, accentTop: true, accentColor: accentCol });
+          const innerY = drawZoneHeader(z, x, y, w);
+          const diagOpts = { areaX: x + 0.14, areaW: Math.max(2.0, w - 0.28), embedded: true, zoneId: z.id };
+          const diagH = Math.max(0.95, y + h - innerY - 0.10);
+          const subSlide = { ...z, layout: z.kind, callout: '' };
+          if (z.kind === 'topology') renderTopologyToPptx(slideObj, subSlide, deck, innerY, diagH, diagOpts);
+          else if (z.kind === 'architecture') renderArchitectureToPptx(slideObj, subSlide, deck, innerY, diagH, diagOpts);
+          else if (z.kind === 'flowchart') renderFlowchartToPptx(slideObj, subSlide, deck, innerY, diagH, diagOpts);
+          else if (z.kind === 'sequence') renderSequenceToPptx(slideObj, subSlide, deck, innerY, diagH, diagOpts);
         } else if (z.kind === 'layers') {
           panel({ x, y, w, h, accentTop: true, accentColor: accentCol });
           const innerY = drawZoneHeader(z, x, y, w);
@@ -5702,7 +6219,9 @@ const renderSlideHtml = (slide, deck) => {
       ${isExecCover ? `<div class="cover-red-rule" style="background:${hexCss(cp.accent)};"></div>` : ''}
       ${slide.subtitle ? `<p class="cover-sub" style="color:${hexCss(cp.body)};">${escapeHtml(slide.subtitle)}</p>` : ''}
       ${isExecCover ? `<div class="cover-bottom-rule" style="background:${hexCss(cp.border)};"></div>` : ''}
-      ${[slide.author, slide.date].filter(Boolean).length ? `<div class="cover-meta" style="color:${hexCss(cp.muted)};">${escapeHtml([slide.author, slide.date].filter(Boolean).join(' · '))}</div>` : ''}
+      ${[slide.author, slide.date].filter(Boolean).length || deck.classification
+        ? `<div class="cover-meta" style="color:${hexCss(cp.muted)};display:flex;justify-content:space-between;align-items:center;gap:12px;"><span>${escapeHtml([slide.author, slide.date].filter(Boolean).join(' · '))}</span>${deck.classification ? `<span style="font-weight:700;">${escapeHtml(deck.classification)}</span>` : ''}</div>`
+        : ''}
       ${tagsHtml}
     `));
   } else if (slide.layout === 'section') {
@@ -5797,9 +6316,11 @@ const renderSlideHtml = (slide, deck) => {
         const col = twoCol ? idx % 2 : 0;
         const row = twoCol ? Math.floor(idx / 2) : idx;
         const displayTitle = stripDuplicateAgendaPrefix(item.title, item.number);
+        const numColor = isExec ? (idx === 0 ? 'var(--accent)' : 'var(--secondary)') : 'var(--accent)';
         parts.push(box(`agenda-${idx + 1}`, 0.72 + col * (colW + gapX), startY + row * (cardH + gapY), colW, cardH, panelStyle('display:flex;gap:16px;align-items:center;', { accentLeft: !isExec }), `
-          <div class="num" style="margin:0;min-width:44px;text-align:center;${isExec ? 'padding-right:14px;border-right:1px solid var(--border);color:var(--secondary);' : ''}">${escapeHtml(item.number)}</div>
-          <div><div class="card-title">${escapeHtml(displayTitle)}</div>${item.detail ? `<div class="muted-sm">${escapeHtml(item.detail)}</div>` : ''}</div>
+          <div class="num" style="margin:0;min-width:44px;text-align:center;color:${numColor};${isExec ? 'padding-right:14px;border-right:1px solid var(--border);' : ''}">${escapeHtml(item.number)}</div>
+          <div style="flex:1;min-width:0;"><div class="card-title">${escapeHtml(displayTitle)}</div>${item.detail ? `<div class="muted-sm">${escapeHtml(item.detail)}</div>` : ''}</div>
+          ${item.pageRange ? `<span class="mini-pill" style="flex:none;background:var(--surface-alt);border:1px solid var(--border);color:${idx === 0 && isExec ? 'var(--accent)' : 'var(--muted)'};">${escapeHtml(item.pageRange)}</span>` : ''}
         `));
       });
     } else if (slide.layout === 'executive-summary') {
@@ -5860,10 +6381,11 @@ const renderSlideHtml = (slide, deck) => {
       slide.phases.forEach((ph, pIdx) => {
         const cx = phaseAreaX + pIdx * phaseColW;
         const isFocus = pIdx === 0;
-        const bg = isFocus ? theme.accent : headerBg;
+        const bg = isExec ? headerBg : (isFocus ? theme.accent : headerBg);
         const fg = onColorFor(bg);
+        const focusRule = isExec && isFocus ? 'border-bottom:4px solid var(--accent);' : '';
         parts.push(box(`rm-phase-${pIdx + 1}`, cx + 0.03, topIn, phaseColW - 0.06, headerH,
-          `padding:4px 8px;background:${hexCss(bg)};border:none;color:${hexCss(fg)};display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;`,
+          `padding:4px 8px;background:${hexCss(bg)};border:none;${focusRule}color:${hexCss(fg)};display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;`,
           `<div style="font-size:14.5px;font-weight:700;line-height:1.15;">${escapeHtml(ph.label)}</div>${ph.subtitle ? `<div style="font-size:10.5px;opacity:0.86;margin-top:2px;">${escapeHtml(ph.subtitle)}</div>` : ''}`));
       });
       slide.tracks.forEach((track, tIdx) => {
@@ -5880,8 +6402,9 @@ const renderSlideHtml = (slide, deck) => {
           const barH = Math.min(trackH - 0.18, item.detail ? 0.62 : 0.46);
           const by = ty + (trackH - barH) / 2;
           const barFg = item.milestone ? onColorFor(itTone.stroke) : theme.title;
+          const barLeft = !item.milestone && isExec ? `border-left:5px solid ${hexCss(itTone.stroke)};` : '';
           parts.push(box(`rm-item-${tIdx + 1}-${iIdx + 1}`, bx, by, bw, barH,
-            `padding:4px 10px;background:${hexCss(item.milestone ? itTone.stroke : itTone.fill)};border:1px solid ${hexCss(itTone.stroke)};display:flex;flex-direction:column;justify-content:center;`,
+            `padding:4px 10px;background:${hexCss(item.milestone ? itTone.stroke : itTone.fill)};border:1px solid ${hexCss(itTone.stroke)};${barLeft}display:flex;flex-direction:column;justify-content:center;`,
             `<div style="font-size:12.5px;font-weight:700;color:${hexCss(barFg)};line-height:1.2;">${item.milestone ? '◆ ' : ''}${escapeHtml(item.label)}</div>${item.detail ? `<div style="font-size:10.5px;color:${item.milestone ? hexCss(barFg) : 'var(--muted)'};opacity:${item.milestone ? '0.9' : '1'};margin-top:1px;">${escapeHtml(item.detail)}</div>` : ''}`));
         });
       });
@@ -6098,6 +6621,8 @@ const renderSlideHtml = (slide, deck) => {
       }
     } else if (slide.layout === 'architecture') {
       parts.push(renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx, box }));
+    } else if (slide.layout === 'topology') {
+      parts.push(renderTopologyHtml(slide, deck, topIn, contentHIn, { inToPx, box }));
     } else if (slide.layout === 'flowchart') {
       parts.push(renderFlowchartHtml(slide, deck, topIn, contentHIn, { inToPx, box }));
     } else if (slide.layout === 'sequence') {
@@ -6120,34 +6645,50 @@ const renderSlideHtml = (slide, deck) => {
         `));
       }
     } else if (slide.layout === 'table') {
-      const tableH = slide.summary ? contentHIn - 1.02 : contentHIn;
-      const tableRowsCount = slide.rows.length + 1;
-      const estRowH = Math.min(0.66, tableH / Math.max(1, tableRowsCount));
-      const tableBoxH = slide.summary
-        ? Math.min(tableH, Math.max(1.8, estRowH * tableRowsCount + 0.20))
-        : tableH;
+      const tableStyle = resolveTableStyle(slide.tableStyle, style?.tableStyle, style);
+      const isClean = tableStyle === 'clean';
+      const hasMultiLine = slide.rows.some((r) => r.some((cell) => String(cell).includes('\n') || String(cell).length > 48));
+      const totalLineEst = slide.rows.reduce((sum, r) => sum + Math.max(1, ...r.map((cell) => String(cell).split('\n').length)), 0);
+      const denseTable = slide.rows.length >= 9 || totalLineEst >= 14;
+      const cellFontPx = denseTable ? 12 : (hasMultiLine ? 12.8 : Math.round(15.5 * htmlScale * 10) / 10);
+      const cellPadCss = denseTable ? '5px 8px' : (hasMultiLine ? '6px 10px' : '9px 12px');
+      const tableH = slide.summary ? contentHIn - 0.94 : contentHIn;
+      const tableBoxH = slide.summary ? tableH : contentHIn;
       const centeredCols = slide.columns.map((_, ci) => (
-        ci > 0 && slide.rows.length > 0 && slide.rows.every((r) => visualUnits(r[ci] ?? '') <= 6)
+        ci > 0 && slide.rows.length > 0 && slide.rows.every((r) => !String(r[ci] ?? '').includes('\n') && visualUnits(r[ci] ?? '') <= 6)
       ));
       const colGroupHtml = Array.isArray(slide.colWidths)
         ? `<colgroup>${slide.colWidths.map((ratio) => `<col style="width:${(ratio * 100).toFixed(1)}%;">`).join('')}</colgroup>`
         : '';
+      const headBg = isClean ? (theme.isDark ? '#1E293B' : '#EFEFEF') : 'var(--table-head-bg)';
+      const headFg = isClean ? hexCss(onColorFor(theme.isDark ? '1E293B' : 'EFEFEF')) : hexCss(onColorFor(theme.tableHeaderBg || theme.accent));
+      const headBorder = isClean ? `border-bottom:2px solid ${isExec ? 'var(--accent)' : 'var(--secondary)'};` : '';
       parts.push(box('table', 0.72, topIn, 11.88, tableBoxH, 'padding:0;overflow:hidden;border:none;background:transparent;', `
-        <table class="data-table" style="border:1px solid var(--border);background:${isExec && !theme.isDark ? '#FFFFFF' : 'var(--surface)'};">
+        <table class="data-table${isClean ? ' clean' : ''}" style="border:1px solid var(--border);background:${(isClean || isExec) && !theme.isDark ? '#FFFFFF' : 'var(--surface)'};font-size:${cellFontPx}px;">
           ${colGroupHtml}
-          <thead><tr>${slide.columns.map((c, ci) => `<th${centeredCols[ci] ? ' style="text-align:center;"' : ''}>${escapeHtml(c)}</th>`).join('')}</tr></thead>
+          <thead><tr>${slide.columns.map((c, ci) => {
+            const thStyles = [];
+            if (isClean) thStyles.push(`background:${headBg};color:${headFg};${headBorder}`);
+            if (denseTable || hasMultiLine) thStyles.push(`padding:${cellPadCss};`);
+            if (centeredCols[ci]) thStyles.push('text-align:center;');
+            return `<th${thStyles.length > 0 ? ` style="${thStyles.join('')}"` : ''}>${escapeHtml(c)}</th>`;
+          }).join('')}</tr></thead>
           <tbody>${slide.rows.map((r) => `<tr>${r.map((cell, ci) => {
             const styles = [];
-            if (isExec && ci === 0) styles.push('font-weight:700;color:var(--title);');
+            if (denseTable || hasMultiLine) styles.push(`padding:${cellPadCss};`);
+            if (hasMultiLine) styles.push('vertical-align:top;');
+            if ((isExec || isClean) && ci === 0) styles.push('font-weight:700;color:var(--title);');
+            if (isClean && ci === 0) styles.push(`background:${theme.isDark ? 'var(--surface-alt)' : '#F5F7FA'};`);
             if (centeredCols[ci]) styles.push('text-align:center;');
-            return `<td${styles.length ? ` style="${styles.join('')}"` : ''}>${escapeHtml(cell)}</td>`;
+            return `<td${styles.length > 0 ? ` style="${styles.join('')}"` : ''}>${renderRichTableCellHtml(cell)}</td>`;
           }).join('')}</tr>`).join('')}</tbody>
         </table>
       `));
       if (slide.summary) {
-        const sumY = Math.min(contentBottomIn - 0.76, topIn + tableBoxH + 0.18);
-        const sumH = Math.min(0.86, Math.max(0.56, contentBottomIn - 0.04 - sumY));
-        parts.push(box('table-summary', 0.72, sumY, 11.88, sumH, panelStyle('background:var(--surface-alt);display:flex;align-items:center;', { accentLeft: true }), `<div class="body-sm">${escapeHtml(slide.summary)}</div>`));
+        const estSumTop = Math.min(contentBottomIn - 0.74, topIn + tableBoxH + 0.14);
+        const sumH = Math.min(0.80, Math.max(0.54, contentBottomIn - 0.04 - estSumTop));
+        const tintBg = isExec && !theme.isDark ? hexCss(mixHex('FFFFFF', theme.accent, 0.045)) : 'var(--surface-alt)';
+        parts.push(box('table-summary', 0.72, estSumTop, 11.88, sumH, panelStyle(`background:${tintBg};display:flex;align-items:center;padding:6px 16px;`, { accentLeft: true, accentColor: theme.accent }), `<div class="body-sm" style="margin:0;color:var(--title);font-size:14px;">${renderRichInlineHtml(slide.summary, { autoLeadIn: true, accentLeadIn: isExec })}</div>`));
       }
     } else if (slide.layout === 'chart') {
       const hasRight = slide.bullets.length > 0 || Boolean(slide.callout);
@@ -6214,19 +6755,32 @@ const renderSlideHtml = (slide, deck) => {
             ${z.bullets?.length ? `<ul class="bullets sm" style="margin:0;gap:5px;font-size:13.5px;">${z.bullets.map((b) => `<li>${renderRichInlineHtml(b, { autoLeadIn: true })}</li>`).join('')}</ul>` : ''}
           `));
         } else if (z.kind === 'table') {
-          const tableHeaderBg = theme.tableHeaderBg || theme.accent;
+          const zTableStyle = resolveTableStyle(z.tableStyle, slide.tableStyle, style);
+          const zIsClean = zTableStyle === 'clean';
+          const tableHeaderBg = zIsClean ? (theme.isDark ? '1E293B' : 'EFEFEF') : (theme.tableHeaderBg || theme.accent);
           const headerFg = onColorFor(tableHeaderBg);
           const colGroup = Array.isArray(z.colWidths)
             ? `<colgroup>${z.colWidths.map((r) => `<col style="width:${(r * 100).toFixed(2)}%;">`).join('')}</colgroup>`
             : '';
           parts.push(box(`composite-${z.id}`, x, y, w, h, panelStyle('padding:12px 14px;display:flex;flex-direction:column;', { accentTop: true, accentColor: accentCol }), `
             ${zoneHeaderHtml(z, accentCol)}
-            <table class="data-table" style="font-size:12.5px;flex:1;">
+            <table class="data-table${zIsClean ? ' clean' : ''}" style="font-size:12px;flex:1;">
               ${colGroup}
-              <thead><tr>${z.columns.map((c) => `<th style="padding:6px 8px;background:${hexCss(tableHeaderBg)};color:${hexCss(headerFg)};${isExec && theme.tableHeaderBg ? 'border-bottom:2px solid var(--accent);' : ''}">${escapeHtml(c)}</th>`).join('')}</tr></thead>
-              <tbody>${z.rows.map((r) => `<tr>${r.map((cell, ci) => `<td style="padding:5px 8px;${isExec && ci === 0 ? 'font-weight:700;color:var(--title);' : ''}">${escapeHtml(cell)}</td>`).join('')}</tr>`).join('')}</tbody>
+              <thead><tr>${z.columns.map((c) => `<th style="padding:5px 8px;background:${hexCss(tableHeaderBg)};color:${hexCss(headerFg)};${(isExec && theme.tableHeaderBg) || zIsClean ? `border-bottom:2px solid ${zIsClean && !isExec ? 'var(--secondary)' : 'var(--accent)'};` : ''}">${escapeHtml(c)}</th>`).join('')}</tr></thead>
+              <tbody>${z.rows.map((r) => `<tr>${r.map((cell, ci) => `<td style="padding:4px 8px;${(isExec || zIsClean) && ci === 0 ? 'font-weight:700;color:var(--title);' : ''}${zIsClean && ci === 0 ? `background:${theme.isDark ? 'var(--surface-alt)' : '#F5F7FA'};` : ''}">${renderRichTableCellHtml(cell)}</td>`).join('')}</tr>`).join('')}</tbody>
             </table>
           `));
+        } else if (z.kind === 'topology' || z.kind === 'architecture' || z.kind === 'flowchart' || z.kind === 'sequence') {
+          const headerReserve = z.title || z.badge ? 0.44 : 0.14;
+          parts.push(`<div class="box" data-zone-frame="${escapeHtml(z.id)}" style="left:${inToPx(x)}px;top:${inToPx(y)}px;width:${inToPx(w)}px;height:${inToPx(h)}px;${panelStyle('padding:10px 14px;display:flex;flex-direction:column;z-index:0;', { accentTop: true, accentColor: accentCol })}">${zoneHeaderHtml(z, accentCol)}</div>`);
+          const diagOpts = { areaX: x + 0.14, areaW: Math.max(2.0, w - 0.28), embedded: true, zoneId: z.id };
+          const diagY = y + headerReserve;
+          const diagH = Math.max(0.95, h - headerReserve - 0.10);
+          const subSlide = { ...z, layout: z.kind, callout: '' };
+          if (z.kind === 'topology') parts.push(renderTopologyHtml(subSlide, deck, diagY, diagH, { inToPx, box }, diagOpts));
+          else if (z.kind === 'architecture') parts.push(renderArchitectureHtml(subSlide, deck, diagY, diagH, { inToPx, box }, diagOpts));
+          else if (z.kind === 'flowchart') parts.push(renderFlowchartHtml(subSlide, deck, diagY, diagH, { inToPx, box }, diagOpts));
+          else if (z.kind === 'sequence') parts.push(renderSequenceHtml(subSlide, deck, diagY, diagH, { inToPx, box }, diagOpts));
         } else if (z.kind === 'layers') {
           const layersHtml = z.layers.map((layer, li) => {
             const lTone = resolveDiagramTone(layer.tone || (li === 0 ? 'primary' : 'secondary'), theme, li);
@@ -6322,16 +6876,19 @@ const renderSlideHtml = (slide, deck) => {
       }
     }
     if (slide.takeaway) {
+      const tintBg = isExec && !theme.isDark ? hexCss(mixHex('FFFFFF', theme.accent, 0.045)) : (isExec ? 'var(--surface-alt)' : 'var(--accent-soft)');
+      const tintBorder = isExec && !theme.isDark ? hexCss(mixHex(theme.border, theme.accent, 0.28)) : (isExec ? 'var(--border)' : 'var(--accent)');
       const tkStyle = isExec
-        ? 'background:var(--surface-alt);border:1px solid var(--border);border-left:6px solid var(--accent);padding:8px 18px;display:flex;align-items:center;'
-        : 'background:var(--accent-soft);border:1px solid var(--accent);border-left:8px solid var(--accent);padding:8px 16px;display:flex;align-items:center;';
+        ? `background:${tintBg};border:1px solid ${tintBorder};border-left:6px solid var(--accent);padding:6px 18px;display:flex;align-items:center;`
+        : 'background:var(--accent-soft);border:1px solid var(--accent);border-left:8px solid var(--accent);padding:6px 16px;display:flex;align-items:center;';
       parts.push(box('slide-takeaway', 0.72, 6.26, 11.88, 0.56, tkStyle,
-        `<div class="takeaway-text">${escapeHtml(slide.takeaway)}</div>`));
+        `<div class="takeaway-text" style="font-weight:${isExec ? 600 : 700};">${renderRichInlineHtml(slide.takeaway, { autoLeadIn: true, accentLeadIn: isExec })}</div>`));
     }
-    parts.push(`<div class="slide-footer${style?.footerRule ? ' with-rule' : ''}"><span>${escapeHtml(slide.footer || deck.footer)}</span>${style?.showPageNumber !== false ? `<span>${slide.index} / ${deck.slides.length}</span>` : ''}</div>`);
+    const pageLabel = slide.pageNumberLabel || `${slide.index} / ${deck.slides.length}`;
+    parts.push(`<div class="slide-footer${style?.footerRule ? ' with-rule' : ''}"><span>${escapeHtml(slide.footer || deck.footer)}</span>${style?.showPageNumber !== false ? `<span>${escapeHtml(pageLabel)}</span>` : ''}</div>`);
   }
 
-  return `<section class="slide" data-slide="${slide.index}" data-layout="${escapeHtml(slide.layout)}"${slideInlineStyle ? ` style="${slideInlineStyle}"` : ''}>${parts.join('')}</section>`;
+  return `<section class="slide" data-slide="${slide.index}" data-layout="${escapeHtml(slide.layout)}"${slide.appendix ? ' data-appendix="true"' : ''}${slideInlineStyle ? ` style="${slideInlineStyle}"` : ''}>${parts.join('')}</section>`;
 };
 
 export function renderDeckPreviewHtml(rawDeck) {
@@ -6418,6 +6975,8 @@ export function renderDeckPreviewHtml(rawDeck) {
   .data-table th { background: var(--table-head-bg); color: ${tableHeaderFg}; padding: 10px 12px; text-align: left;${isExec && theme.tableHeaderBg ? ' border-bottom: 2.5px solid var(--accent);' : ''} }
   .data-table td { padding: 9px 12px; border-top: 1px solid var(--border); }
   .data-table tbody tr:nth-child(even) td { background: var(--surface-alt); }
+  .data-table.clean td { border: 1px solid var(--border); }
+  .data-table.clean tbody tr:nth-child(even) td { background: ${theme.isDark ? 'var(--surface)' : '#FFFFFF'}; }
   svg { display: block; }
   ${DIAGRAM_PREVIEW_CSS}
   .slide-footer { position: absolute; left: 69px; right: 69px; bottom: 14px; display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }

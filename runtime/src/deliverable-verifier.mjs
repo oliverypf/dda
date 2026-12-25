@@ -16,7 +16,7 @@ const names = /[`“"']([^`”"'<>|\r\n]+?\.[a-z][a-z0-9]{0,11})[`”"']|((?:[a-
 const metadataLabelClause = /^\s*[-*•]?\s*(?:目标任务(?:标题)?|任务标题|原始任务|诊断目标|排查目标|用户补充(?:的)?(?:现场)?现象|现场现象|titleQuery)\s*[:：]/iu;
 const documentationRequest = /(?:\b(?:how (?:do|to|can)|why|whether|what\s+if|explain|instructions? (?:on|for)|do not|don't|without|never)\b|如何|怎样|怎么|为什么|为何|是否|有没有|请勿|不要|不用|无需|不必|示例命令|命令示例)/iu;
 const presentationKind = /(?:\b(?:pptx?|slide decks?|slides|powerpoint|presentations?)\b|演示文稿|幻灯片|胶片|PPTX?)/iu;
-const artifactKind = /(?:微?短剧|短视频|宣传片|宣传视频|介绍视频|演示视频|教学视频|视频|动画|网页|网站|前端页面|交互页面|演示页面|单页应用|小游戏|网页游戏|互动游戏|游戏|海报|交互(?:式)?(?:演示|demo|原型)|演示\s*demo|原型页|看板|仪表盘|\b(?:short\s+dramas?|micro[- ]?dramas?|promo\s+videos?|demo\s+videos?|videos?|animations?|web\s*pages?|websites?|web\s*apps?|landing\s+pages?|html\s+pages?|mini[- ]?games?|games?|posters?|interactive\s+demos?|prototypes?|dashboards?)\b)/iu;
+const artifactKind = /(?:微?短剧|短视频|宣传片|宣传视频|介绍视频|演示视频|教学视频|视频|动画|方案图|系统架构图|应用架构图|技术架构图|部署架构图|架构图|部署图|网络拓扑|拓扑图|流程图|泳道图|时序图|数据流图|链路图|状态机图|机制图|网页|网站|前端页面|交互页面|演示页面|单页应用|小游戏|网页游戏|互动游戏|游戏|海报|交互(?:式)?(?:演示|demo|原型)|演示\s*demo|原型页|看板|仪表盘|\b(?:short\s+dramas?|micro[- ]?dramas?|promo\s+videos?|demo\s+videos?|videos?|animations?|(?:architecture|solution|topology|sequence|flow)\s+diagrams?|flowcharts?|web\s*pages?|websites?|web\s*apps?|landing\s+pages?|html\s+pages?|mini[- ]?games?|games?|posters?|interactive\s+demos?|prototypes?|dashboards?)\b)/iu;
 const analysisPrefixVerb = /(?:(?:分析|解析|剖析|调研|研究|拆解|梳理|盘点|评估|评测|评审|审查|审计|评价|检视|核查|核对|核验|校验|检查|排查|诊断|定位|追踪|复盘|总结|归纳|概括|对比|比较|解读|解释|说明)(?!报告|结果|结论|文档|总结|内容|数据|清单|表格|意见|建议|说明|摘要|稿)|了解|查看|看看|看一下|看下|查一下|查下|阅读|读取|\b(?:analy[sz]e|analy[sz]ing|investigate|investigating|research|researching|inspect|inspecting|audit|auditing|review|reviewing|evaluate|evaluating|assess|assessing|compare|comparing|contrast|diagnose|diagnosing|debug|debugging|trace|tracing|examine|examining|explain|explaining|describe|describing|summari[sz]e|summari[sz]ing|understand|check|checking|verify|verifying)\b)/giu;
 const sequentialTransitionCue = /(?:[,，]|(?:并且|并|然后|接着|顺便|顺手|同时|另外|之后|完成后|完后|完再)(?:请|帮我|直接)?|\b(?:and\s+then|and|then)\b)/iu;
 const negatedOrComponentPrefix = /(?:\b(?:script|function|tool|example|instructions?|code|module|service|handler|pipeline|workflow|class|method|component|process|step|stage|logic|system|command|job|task|agent|gate|check|verifier|builder)\s+(?:that|to|which)\s*$|(?:脚本|函数|程序|工具|模块|代码|逻辑|流程|链路|组件|服务|系统|机制|门禁|规则|方法|类|任务|步骤).{0,16}(?:用于|用来|能够|可以|会|如何|怎么|为什么)\s*$|(?:没有|未|未能|无法|不能|不会|没法)\s*$|\b(?:not|doesn't|does\s+not|didn't|did\s+not|cannot|can't|failed\s+to|failing\s+to|unable\s+to|won't|will\s+not|refuses?\s+to)\s*$)/iu;
@@ -301,7 +301,7 @@ const escapeRegex = value => String(value).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&
 function parseVersionedDeliverableStem(path) {
   const normalized = key(path);
   const ext = extname(normalized).toLowerCase();
-  if (!['.pptx', '.mp4', '.webm', '.html'].includes(ext)) return undefined;
+  if (!['.pptx', '.mp4', '.webm', '.html', '.svg', '.png'].includes(ext)) return undefined;
   const withoutExt = normalized.slice(0, -ext.length);
   const match = /^(.*?)([-_])v(\d+)$/iu.exec(withoutExt);
   if (match && match[1] && !/[\\/]$/u.test(match[1])) {
@@ -454,7 +454,7 @@ export function checkpointDeliverables({ events = [], sourceRunId, checkpointDig
     if (checkpointIndex <= run.indexOf(creations[0])) break;
     for (const event of run.slice(run.indexOf(creations[0]) + 1, checkpointIndex).reverse()) {
       const data = payload(event);
-      if (event.kind === 'TaskFileWritten' && ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch'].includes(data.name) && validDigest(data.outputDigest)) add(data.path, data.contentDigest);
+      if (event.kind === 'TaskFileWritten' && ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'diagram.build', 'diagram.patch', 'drama.build', 'drama.patch'].includes(data.name) && validDigest(data.outputDigest)) add(data.path, data.contentDigest);
       if (event.kind === 'DeliverableFileVerified' && data.goalDigest === goalDigest) add(data.path, data.contentDigest);
       if (event.kind === 'BuildTestProcessObserved' && data.receipt?.exitCode === 0 && !data.receipt.aborted && !data.receipt.timedOut) {
         for (const file of data.receipt.artifacts ?? []) if (file.disposition === 'GENERATED') {
@@ -507,7 +507,7 @@ export async function prepareDeliverableVerification({
     const reuseConfirmed = userConfirmedExistingReuse(clarificationAnswers);
     const writes = actions.filter(a => a.state === 'SUCCEEDED' && a.invocationAttempted !== false);
     const fileWrites = writes
-      .filter(a => ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch'].includes(a.name) && a.contentDigest && a.path)
+      .filter(a => ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'diagram.build', 'diagram.patch', 'drama.build', 'drama.patch'].includes(a.name) && a.contentDigest && a.path)
       .flatMap(a => [
         a,
         ...(Array.isArray(a.companionFiles)
@@ -547,7 +547,7 @@ export async function prepareDeliverableVerification({
     };
     if (checkStaleReuse) {
       if (reuseConfirmed) return [];
-      if (writes.some(a => ['skill.create', 'skill.update', 'skill.delete', 'schedule.create', 'schedule.update', 'schedule.delete'].includes(a.name))) return [];
+      if (writes.some(a => ['skill.create', 'skill.update', 'skill.delete', 'memory.write', 'memory.update', 'memory.retract', 'schedule.create', 'schedule.update', 'schedule.delete'].includes(a.name))) return [];
       const primaryCandidates = candidates.filter(path => !isVerificationSidecar(path));
       const staleFiles = [];
       const staleEvidence = [];
@@ -621,6 +621,7 @@ export async function prepareDeliverableVerification({
       }
       const versionedFallbacks = spec.path && (baseline.get(key(spec.path))
         || (extname(spec.path).toLowerCase() === '.pptx' && fileWrites.some(a => a.name === 'presentation.build' || a.name === 'presentation.patch'))
+        || (['.svg', '.png', '.html'].includes(extname(spec.path).toLowerCase()) && fileWrites.some(a => a.name === 'diagram.build' || a.name === 'diagram.patch'))
         || (['.mp4', '.webm', '.html'].includes(extname(spec.path).toLowerCase()) && fileWrites.some(a => a.name === 'drama.build' || a.name === 'drama.patch')))
         ? versionedDeliverableSiblings(spec.path, candidates).filter(path => !samePath(path, spec.path))
         : [];

@@ -15,6 +15,7 @@ import {
   formatGitCommitScopeSummary,
   gitPushEvidenceGap,
   inspectGitDeliveryShellCommand,
+  isBuildProfileSigningOnlyDiff,
   isGitCommitOrPushRequest,
   isPureGitDeliveryRequest,
   requestsGitPush,
@@ -576,6 +577,22 @@ test('gitPushEvidenceGap and settleStepVerification reject false-positive succes
     { name: 'shell.execute', command: 'git', args: ['commit', '-m', 'feat: x'], state: 'SUCCEEDED' }
   ]), undefined);
   assert.equal(gitPushEvidenceGap('如何推送代码？', []), undefined);
+
+  // Credential failures map to GIT_PUSH_AUTH_REQUIRED and sync_repo(mode="push") counts as valid delivery evidence.
+  const authGap = gitPushEvidenceGap('提交并推送代码', [
+    {
+      name: 'shell.execute',
+      command: 'git',
+      args: ['push', 'origin', 'feat/x'],
+      state: 'FAILED',
+      stderr: "fatal: could not read Username for 'https://github.com': No such device or address"
+    }
+  ]);
+  assert.equal(authGap?.reasonCode, 'GIT_PUSH_AUTH_REQUIRED');
+  assert.equal(authGap?.status, 'FAIL');
+  assert.equal(gitPushEvidenceGap('提交并推送代码', [
+    { name: 'sync_repo', mode: 'push', state: 'SUCCEEDED' }
+  ]), undefined);
 });
 
 test('summarizeGitPorcelainStatus decodes UTF-8 octal paths, auto-excludes preview/companion HTML deliverables, and preserves full diffStat', () => {
@@ -614,4 +631,87 @@ test('summarizeGitPorcelainStatus decodes UTF-8 octal paths, auto-excludes previ
   assert.match(formatted, /33 files changed, 330 insertions\(\+\)/);
   assert.match(formatted, /Recent commits \(style reference\): 6e2ef67/);
   assert.match(formatted, /红色征文范文-纸上东江\.md/);
+});
+
+test('isBuildProfileSigningOnlyDiff and collectGitCommitScopeContext auto-exclude local signingConfigs-only build-profile.json5 diffs', async () => {
+  const headProfile = JSON.stringify({
+    app: {
+      signingConfigs: [],
+      products: [{ name: 'default', targetSdkVersion: '6.1.1(24)' }]
+    },
+    modules: [{ name: 'entry', srcPath: './entry' }]
+  }, null, 2) + '\n';
+  const signedProfile = JSON.stringify({
+    app: {
+      signingConfigs: [{
+        name: 'default',
+        material: {
+          certpath: '/storage/Users/currentUser/.ohos/auto_debug.cer',
+          storePassword: 'ENC_PASSWORD'
+        }
+      }],
+      products: [{ name: 'default', targetSdkVersion: '6.1.1(24)' }]
+    },
+    modules: [{ name: 'entry', srcPath: './entry' }]
+  }, null, 2) + '\n';
+  const reformattedJson5Signed = `{
+    // DevEco generated comment
+    app: {
+      signingConfigs: [{ name: 'default', material: { storePassword: 'ENC_PASSWORD' } }],
+      products: [{ name: 'default', targetSdkVersion: '6.1.1(24)', }],
+    },
+    modules: [{ name: 'entry', srcPath: './entry' }],
+  }`;
+  const moduleChangedSigned = JSON.stringify({
+    app: {
+      signingConfigs: [{ name: 'default', material: { storePassword: 'ENC_PASSWORD' } }],
+      products: [{ name: 'default', targetSdkVersion: '6.1.1(24)' }]
+    },
+    modules: [{ name: 'entry', srcPath: './entry' }, { name: 'extra', srcPath: './extra' }]
+  }, null, 2) + '\n';
+
+  assert.equal(isBuildProfileSigningOnlyDiff(headProfile, signedProfile), true);
+  assert.equal(isBuildProfileSigningOnlyDiff(headProfile, reformattedJson5Signed), true);
+  assert.equal(isBuildProfileSigningOnlyDiff(headProfile, moduleChangedSigned), false);
+  assert.equal(isBuildProfileSigningOnlyDiff(headProfile, headProfile), false);
+
+  const dir = await mkdtemp(join(tmpdir(), 'dda-signing-scope-'));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    await mkdir(join(dir, 'entry/src'), { recursive: true });
+    await writeFile(join(dir, 'build-profile.json5'), headProfile);
+    await writeFile(join(dir, 'entry/src/Index.ets'), 'export const v = 1;\n');
+    execFileSync('git', ['add', 'build-profile.json5', 'entry/src/Index.ets'], { cwd: dir });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+
+    // Stage Index.ets while leaving signingConfigs-only build-profile.json5 modified in worktree.
+    await writeFile(join(dir, 'entry/src/Index.ets'), 'export const v = 2;\n');
+    execFileSync('git', ['add', 'entry/src/Index.ets'], { cwd: dir });
+    await writeFile(join(dir, 'build-profile.json5'), signedProfile);
+
+    const ctx = await collectGitCommitScopeContext(dir, {
+      prompt: '提交并推送代码',
+      sessionWrittenPaths: ['entry/src/Index.ets']
+    });
+    assert.match(ctx, /trackedChanged=1/);
+    assert.match(ctx, /Index\/worktree split: NO/);
+    assert.match(ctx, /all committable source edits belong to this session/);
+    assert.match(ctx, /Local DevEco signing config modified \(1, AUTO-EXCLUDE/);
+    assert.match(ctx, /do NOT stage, commit, checkout\/revert, or call user\.clarify/);
+    assert.doesNotMatch(ctx, /build-profile\.json5\s+\|/);
+
+    // If build-profile.json5 ALSO changes modules, it must NOT be auto-excluded.
+    await writeFile(join(dir, 'build-profile.json5'), moduleChangedSigned);
+    const realChangeCtx = await collectGitCommitScopeContext(dir, {
+      prompt: '提交并推送代码',
+      sessionWrittenPaths: ['entry/src/Index.ets']
+    });
+    assert.match(realChangeCtx, /trackedChanged=2/);
+    assert.match(realChangeCtx, /Index\/worktree split: YES/);
+    assert.doesNotMatch(realChangeCtx, /Local DevEco signing config modified/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

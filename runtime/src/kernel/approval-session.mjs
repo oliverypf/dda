@@ -212,6 +212,7 @@ export const createApprovalSession = (deps) => {
   const pendingApprovals = new Map();
   const gate = createCellApprovalGate();
   const holds = { n: 0 };
+  let taskAutoApproveGranted = false;
   const approvalContexts = deps.approvalContexts;
   // No TTL by default: a pending approval waits for the user's answer, a
   // cancelled task, or the end of its cell. A host may still pass a bound.
@@ -262,19 +263,20 @@ export const createApprovalSession = (deps) => {
     }
   };
 
-  const emitResolved = (pending, requestId, state, alwaysAllowSaved) => {
+  const emitResolved = (pending, requestId, state, alwaysAllowSaved, taskAllowGranted) => {
     deps.emitEvent('approval.resolved', {
       requestId,
       state,
       displayedDigest: pending.requestDigest,
       ...(pending.subagentId ? { subagentId: pending.subagentId } : {}),
       ...(alwaysAllowSaved === undefined ? {} : { alwaysAllowSaved }),
+      ...(taskAllowGranted === undefined ? {} : { taskAllowGranted }),
       ...(pending.context?.intent ? { intentId: pending.context.intent.recordId } : {}),
       ...(pending.context?.approval ? { approvalId: pending.context.approval.recordId } : {})
     });
   };
 
-  const settleWinner = (pending, requestId, { state, coordinatorNext, coordinatorReason, deleteContext, alwaysAllow }) => {
+  const settleWinner = (pending, requestId, { state, coordinatorNext, coordinatorReason, deleteContext, alwaysAllow, allowForTask }) => {
     const releaseHold = takeHold();
     const targetContexts = pending.approvalContexts ?? approvalContexts;
     void (async () => {
@@ -317,13 +319,18 @@ export const createApprovalSession = (deps) => {
             alwaysAllowSaved = false;
           }
         }
+        let taskAllowGranted;
+        if (approved && allowForTask && pending.canAllowForTask) {
+          taskAutoApproveGranted = true;
+          taskAllowGranted = true;
+        }
         if (state === 'EXPIRED') {
           deps.emitEvent('approval.expired', {
             requestId,
             ...(pending.subagentId ? { subagentId: pending.subagentId } : {})
           });
         } else {
-          emitResolved(pending, requestId, state, alwaysAllowSaved);
+          emitResolved(pending, requestId, state, alwaysAllowSaved, taskAllowGranted);
         }
         if (state === 'DECLINED' || state === 'EXPIRED') pending.cellOpSink?.markTerminal(state);
         pending.cellOpSink?.onApprovalSettled(state);
@@ -356,14 +363,17 @@ export const createApprovalSession = (deps) => {
       if (message.displayedDigest !== pending.requestDigest) return;
       const approved = message.approved === true;
       const alwaysAllow = message.alwaysAllow === true;
+      const allowForTask = message.allowForTask === true;
       if (alwaysAllow && (!approved || !pending.commandApprovalKey || pending.context.approval.expiresAt <= now())) return;
+      if (allowForTask && (!approved || !pending.canAllowForTask || (pending.context?.approval?.expiresAt !== undefined && pending.context.approval.expiresAt <= now()))) return;
       if (!claim(pending, message.requestId)) return;
       settleWinner(pending, message.requestId, {
         state: approved ? 'APPROVED' : 'DECLINED',
         coordinatorNext: approved ? 'EXECUTING' : 'FAILED',
         coordinatorReason: approved ? 'APPROVAL_GRANTED' : 'APPROVAL_DECLINED',
         deleteContext: !approved,
-        alwaysAllow
+        alwaysAllow,
+        allowForTask
       });
     } catch {
       // Ignore malformed host input; the pending approval will expire safely.
@@ -701,11 +711,12 @@ export const createApprovalSession = (deps) => {
       const connectorSideEffect = capability === CAPABILITIES.NETWORK
         && typeof request?.connectorId === 'string'
         && request.connectorId.trim().length > 0;
+      const kernelBatchSafe = await kernelBatchOrdinary();
       const fullAccessAuto = !batchGranted && !connectorSideEffect && requireApproval !== true && mandatoryApproval !== true && !outsideNeedsHuman
         && meaningfulRequest()
         && independent?.dangerous === false
         && liveMode === 'FULL_ACCESS'
-        && await kernelBatchOrdinary();
+        && kernelBatchSafe;
       // Host-authored review reasons come only from the independent
       // assessment — never the caller's claimed danger flags. The preview is
       // JSON argv for human review, never re-evaluated as a shell line.
@@ -730,6 +741,22 @@ export const createApprovalSession = (deps) => {
         if (!independent) return ['SAFETY_ASSESSMENT_UNAVAILABLE'];
         return ['HOST_SAFETY_REVIEW_REQUIRED'];
       })();
+      const hasVerifierOrMandatoryPolicy = reasonCodes.some((code) =>
+        code === 'VERIFIER_UNCERTAIN' || code === 'VERIFIER_STALLED' || code === 'MANDATORY_SAFETY_REVIEW');
+      const canAllowForTask = !cellId
+        && !approvalCallContext?.kernelEffect
+        && !connectorSideEffect
+        && mandatoryApproval !== true
+        && !outsideNeedsHuman
+        && !hasVerifierOrMandatoryPolicy
+        && meaningfulRequest()
+        && independent?.dangerous === false
+        && kernelBatchSafe;
+      if (canAllowForTask && liveMode !== 'FULL_ACCESS') {
+        pending.canAllowForTask = true;
+        safeRequest.canAllowForTask = true;
+      }
+      const taskScopedAuto = !batchGranted && taskAutoApproveGranted && canAllowForTask;
       safeRequest.reasonCodes = reasonCodes;
       // Capability-level HIGH means a side effect needs care, not that a
       // concrete dangerous operation was found. Keep lease/risk policy intact.
@@ -796,7 +823,7 @@ export const createApprovalSession = (deps) => {
       const rememberedCommandAuto = !batchGranted && allowRememberedCommand && pending.commandApprovalKey
         && await savedApprovals.has(pending.commandApprovalKey);
       const live = deps.hasLiveApprover() === true;
-      if (live && !batchGranted && !fullAccessAuto && !rememberedCommandAuto) {
+      if (live && !batchGranted && !fullAccessAuto && !rememberedCommandAuto && !taskScopedAuto) {
         setupHoldRelease = takeHold();
         if (coordinator().state === 'EXECUTING') {
           await coordinator().transitionAndFlush('WAITING_APPROVAL', {
@@ -844,12 +871,13 @@ export const createApprovalSession = (deps) => {
         if (await checkpoint('batchIntent')) return false;
         return true;
       }
-      if (fullAccessAuto || rememberedCommandAuto) {
+      if (fullAccessAuto || rememberedCommandAuto || taskScopedAuto) {
         // A grant removed during approval setup falls back to a live review.
         const useSavedApproval = rememberedCommandAuto && await savedApprovals.has(pending.commandApprovalKey);
+        const useTaskApproval = !useSavedApproval && taskScopedAuto && taskAutoApproveGranted;
         const grantNow = fullAccessAuto && await currentAccessMode(deps.getWorkspaceAccessMode) === 'FULL_ACCESS';
-        if (useSavedApproval || grantNow) {
-          const reason = useSavedApproval ? 'SAVED_COMMAND_APPROVAL' : 'COMPUTER_FULL_ACCESS';
+        if (useSavedApproval || useTaskApproval || grantNow) {
+          const reason = useSavedApproval ? 'SAVED_COMMAND_APPROVAL' : useTaskApproval ? 'TASK_SCOPED_APPROVAL' : 'COMPUTER_FULL_ACCESS';
           await executionState().transition(approvalRecord.recordId, 'APPROVED', { reason });
           approvalState = 'APPROVED';
           if (await checkpoint('fullAccessApproval')) return false;
@@ -864,7 +892,9 @@ export const createApprovalSession = (deps) => {
             ...(subagentId ? { subagentId } : {}),
             ...(useSavedApproval
               ? { mode: 'ALWAYS_ALLOW', scope: 'WORKSPACE_COMMAND' }
-              : { mode: 'FULL_ACCESS', scope: 'USER_FILESYSTEM' }),
+              : useTaskApproval
+                ? { mode: 'ALLOW_FOR_TASK', scope: 'TASK_RUN' }
+                : { mode: 'FULL_ACCESS', scope: 'USER_FILESYSTEM' }),
             workspaceRootDigest: sha256Digest(String(effectiveWorkspaceRoot ?? ''))
           });
           return true;

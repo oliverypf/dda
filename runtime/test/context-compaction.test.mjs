@@ -224,3 +224,99 @@ test('taskRunner recovers automatically from HTTP 400 context_length_exceeded by
   assert.ok(compactEvent, 'emits harness.context_compacted event');
   assert.equal(compactEvent.reason, 'CONTEXT_LENGTH_EXCEEDED');
 });
+
+test('compaction preserves steering directives, clarify answers, grep hits, outline symbols, and shrinks JSON outputs validly', () => {
+  const head = createUserMessage({ content: [{ type: 'text', text: 'Initial goal' }], source: { kind: 'user' } });
+  const r1Assistant = createAssistantMessage({
+    content: [
+      { type: 'tool-call', id: 'g1', name: 'workspace.grep', arguments: JSON.stringify({ query: 'targetSym' }) },
+      { type: 'tool-call', id: 'q1', name: 'user.clarify', arguments: JSON.stringify({ question: 'Which target?' }) },
+      { type: 'tool-call', id: 'o1', name: 'workspace.outline', arguments: JSON.stringify({ path: 'src/big.mjs' }) }
+    ],
+    source: { provider: 'fixture', model: 'fixture' }
+  });
+  const r1Grep = createToolResultMessage({
+    callId: 'g1',
+    isError: false,
+    content: [{
+      type: 'text',
+      text: JSON.stringify({
+        query: 'targetSym',
+        matchCount: 2,
+        matches: [
+          { path: 'src/big.mjs', line: 12, text: 'export function targetSym() {}' },
+          { path: 'src/use.mjs', line: 7, text: 'targetSym();' }
+        ]
+      })
+    }]
+  });
+  const r1Clarify = createToolResultMessage({
+    callId: 'q1',
+    isError: false,
+    content: [{ type: 'text', text: JSON.stringify({ ok: true, question: 'Which target?', answer: 'Use Option B' }) }]
+  });
+  const r1Outline = createToolResultMessage({
+    callId: 'o1',
+    isError: false,
+    content: [{
+      type: 'text',
+      text: JSON.stringify({
+        ok: true,
+        path: 'src/big.mjs',
+        totalLines: 120,
+        symbolCount: 1,
+        symbols: [{ name: 'targetSym', kind: 'function', line: 12 }]
+      })
+    }]
+  });
+  const steering = createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'HOST_USER_STEERING: Keep backward compatibility with v1 API.' }]
+  });
+  const r2LargeRead = [
+    createAssistantMessage({
+      content: [{ type: 'tool-call', id: 'rd1', name: 'workspace.read', arguments: JSON.stringify({ path: 'src/large.mjs' }) }],
+      source: { provider: 'fixture', model: 'fixture' }
+    }),
+    createToolResultMessage({
+      callId: 'rd1',
+      isError: false,
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          path: 'src/large.mjs',
+          digest: `sha256:${'d'.repeat(64)}`,
+          startLine: 1,
+          endLine: 400,
+          totalLines: 400,
+          content: 'const row = 1;\n'.repeat(600)
+        })
+      }]
+    })
+  ];
+  const messages = [
+    head,
+    r1Assistant, r1Grep, r1Clarify, r1Outline, steering,
+    ...r2LargeRead,
+    ...makeRound(3, 1600),
+    ...makeRound(4, 1600),
+    ...makeRound(5, 1600)
+  ];
+  const compactor = createContextCompactor({ maxChars: 1_000_000, keepRecentRounds: 4 });
+  const masked = compactor.compact(messages, { maskStale: true, staleResultMaxChars: 1500, staleKeepRecentRounds: 2 });
+  assert.equal(masked.compacted, true);
+  assert.equal(masked.reason, 'STALE_OBSERVATION_MASKING');
+  const maskedReadText = messages.find((m) => Array.isArray(m.content) && m.content.some((b) => b?.type === 'tool-result' && b.toolCallId === 'rd1')).content[0].content[0].text;
+  const maskedReadJson = JSON.parse(maskedReadText);
+  assert.equal(maskedReadJson.path, 'src/large.mjs');
+  assert.equal(maskedReadJson.digest, `sha256:${'d'.repeat(64)}`);
+  assert.equal(maskedReadJson.compacted, true);
+
+  const evicted = compactor.compact(messages, { maxChars: 4_000, keepRecentRounds: 1 });
+  assert.equal(evicted.compacted, true);
+  const summary = messages.find(isCompactionSummaryMessage).content[0].text;
+  assert.match(summary, /Keep backward compatibility with v1 API/);
+  assert.match(summary, /clarify: "Which target\?" -> "Use Option B"/);
+  assert.match(summary, /grep "targetSym" \(2 hits\): src\/big\.mjs:12, src\/use\.mjs:7/);
+  assert.match(summary, /outline src\/big\.mjs \(120L\): targetSym@L12/);
+});

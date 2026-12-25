@@ -38,6 +38,18 @@ export async function runHistoryCommand(command, args = process.argv.slice(3)) {
         explicitThreadStore
       });
     }
+    if (value('--rsi-summary') === 'true' || args.includes('--rsi-summary')) {
+      const { aggregateCrossTaskRsi } = await import('./task-diagnostics.mjs');
+      const parsedLimit = Number(value('--limit'));
+      return aggregateCrossTaskRsi({
+        harnessPath,
+        threadPath,
+        trajectoryPath,
+        explicitThreadStore,
+        workspaceRoot: value('--workspace'),
+        ...(Number.isInteger(parsedLimit) && parsedLimit > 0 ? { limit: parsedLimit } : {})
+      });
+    }
     const threadId = value('--thread-id');
     const runId = value('--run-id');
     const titleQuery = value('--title');

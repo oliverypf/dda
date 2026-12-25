@@ -4,11 +4,15 @@ import { PluginRegistry, pluginManifest } from '../plugins/registry.mjs';
 import {
   architectureGroundingPluginManifest,
   devecoCliPluginManifest,
+  diagramPluginManifest,
+  experienceLearningPluginManifest,
   expertCouncilPluginManifest,
   presentationPluginManifest,
+  problemAnalysisPluginManifest,
   scheduledTasksPluginManifest,
   shortDramaPluginManifest,
   skillAuthoringPluginManifest,
+  softwareEngineeringPluginManifest,
   strategicPlanningPluginManifest,
   taskDiagnosticsPluginManifest
 } from '../role-workflows.mjs';
@@ -50,6 +54,7 @@ export const defaultModelEgressStore = () => resolveStoreFile('model-egress.json
 export const defaultPluginGovernanceStore = () => resolveStoreFile('plugin-governance.json');
 export const defaultPluginRoot = () => resolveStoreFile('plugins');
 export const defaultSkillsDir = () => resolveStoreFile('skills');
+export const defaultKnowledgeDir = () => resolveStoreFile('knowledge');
 export const defaultCouncilsDir = () => resolveStoreFile('councils');
 export const defaultSchedulesStore = () => resolveStoreFile('schedules.json');
 
@@ -254,19 +259,23 @@ export const manifests = () => {
   nativeExecutor.contributions[0].workflow = {
     roles: ['executor'],
     instructions: 'Use the bound platform executor through the host tools for commands, writes and tests.',
-    tools: ['workspace.list', 'workspace.read', 'workspace.read_many', 'workspace.grep', 'workspace.find', 'workspace.inspect_binary', 'workspace.focus', 'workspace.git_log', 'workspace.repo_overview', 'shell.execute', 'file.write', 'file.patch', 'file.diff', 'presentation.inspect', 'presentation.inspect_style', 'presentation.plan_storyline', 'presentation.build', 'presentation.patch', 'presentation.content_review', 'presentation.visual_review', 'drama.plan_script', 'drama.character_bible', 'drama.build', 'drama.patch', 'drama.script_review', 'drama.visual_review', 'skill.list', 'skill.get', 'skill.create', 'skill.update', 'skill.delete', 'test.execute', 'user.clarify', 'subagent.run_parallel', 'subagent.wait', 'subagent.followup', 'subagent.interrupt', 'subagent.integrate', 'council.convene', 'council.read_transcript', 'council.list', 'council.get', 'council.create', 'council.update', 'council.delete', 'diagnostics.list_tasks', 'diagnostics.inspect_task', 'diagnostics.get_event_detail', 'diagnostics.read_process_log', 'diagnostics.read_host_logs', 'diagnostics.diagnose_task', 'schedule.list', 'schedule.get', 'schedule.create', 'schedule.update', 'schedule.delete']
+    tools: ['workspace.list', 'workspace.read', 'workspace.read_many', 'workspace.grep', 'workspace.outline', 'workspace.symbols', 'workspace.find', 'workspace.inspect_binary', 'workspace.focus', 'workspace.git_log', 'workspace.git_diff', 'workspace.repo_overview', 'shell.execute', 'file.write', 'file.patch', 'file.diff', 'presentation.inspect', 'presentation.inspect_style', 'presentation.plan_storyline', 'presentation.build', 'presentation.patch', 'presentation.content_review', 'presentation.visual_review', 'diagram.inspect', 'diagram.build', 'diagram.patch', 'diagram.visual_review', 'drama.plan_script', 'drama.character_bible', 'drama.build', 'drama.patch', 'drama.script_review', 'drama.visual_review', 'skill.list', 'skill.get', 'skill.create', 'skill.update', 'skill.delete', 'memory.search', 'memory.list', 'memory.get', 'memory.write', 'memory.update', 'memory.retract', 'test.execute', 'user.clarify', 'subagent.run_parallel', 'subagent.wait', 'subagent.followup', 'subagent.interrupt', 'subagent.integrate', 'council.convene', 'council.read_transcript', 'council.list', 'council.get', 'council.create', 'council.update', 'council.delete', 'diagnostics.list_tasks', 'diagnostics.inspect_task', 'diagnostics.get_event_detail', 'diagnostics.read_process_log', 'diagnostics.read_host_logs', 'diagnostics.aggregate_rsi', 'diagnostics.diagnose_task', 'schedule.list', 'schedule.get', 'schedule.create', 'schedule.update', 'schedule.delete']
   };
   registry.register(nativeExecutor);
   registry.register(pluginManifest('executor-tools', 'Controlled Executor Tools', 'tooling', ['tool.invoke.controlled'], ['executor.invoke.controlled']));
   registry.register(presentationPluginManifest());
+  registry.register(diagramPluginManifest());
   registry.register(shortDramaPluginManifest());
   registry.register(architectureGroundingPluginManifest());
+  registry.register(problemAnalysisPluginManifest());
+  registry.register(softwareEngineeringPluginManifest());
   registry.register(strategicPlanningPluginManifest());
   registry.register(skillAuthoringPluginManifest());
   registry.register(expertCouncilPluginManifest());
   registry.register(devecoCliPluginManifest());
   registry.register(taskDiagnosticsPluginManifest());
   registry.register(scheduledTasksPluginManifest());
+  registry.register(experienceLearningPluginManifest());
   const executorAgent = pluginManifest('task-runner', 'Cordis Task Runner', 'agent', ['task.run.readonly', 'task.run.controlled'], ['workspace.read.snapshot', 'tool.invoke.readonly', 'tool.invoke.controlled']);
   executorAgent.contributions[0].workflow = {
     roles: ['executor'],

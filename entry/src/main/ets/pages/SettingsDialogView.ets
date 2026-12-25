@@ -40,6 +40,8 @@ import {
   StoredModelProfile,
   StoredTask
 } from '../services/WorkbenchStore';
+import { ConnectorRecord, ConnectorTestResult, ConnectorUpsertInput } from '../services/LocalConnectors';
+import { ConnectorsSettingsView } from './ConnectorsSettingsView';
 
 export interface SettingsModelSavePayload {
   provider: string;
@@ -81,6 +83,8 @@ const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
     keywords: '模型配置 provider 协议 protocol model 视觉模型 vision 思考强度 reasoning effort 上下文上限 base url endpoint api key 会话 header 模型目录 获取可用模型 连接方式 app server 演示' },
   { id: 'routing', label: '模型与路由', editable: false,
     keywords: '模型与路由 全局默认模型 缓存命中率 成本 token 规划 执行 验证 决策 路由' },
+  { id: 'connectors', label: '连接器', editable: false,
+    keywords: '连接器 connectors github rest webhook mcp 外部服务 凭据' },
   { id: 'jev', label: 'Jev 决策平面', editable: true,
     keywords: 'jev 决策平面 角色编排 endpoint 超时 timeout 降级 fallback google opencode go gemini' },
   { id: 'personalization', label: '个性化', editable: true,
@@ -144,6 +148,18 @@ export struct SettingsDialogView {
   @Prop isBusy: boolean = false;
   @Prop switching: boolean = false;
   @Prop initialSection: string = 'model';
+  @Prop connectors: ConnectorRecord[] = [];
+  onSaveConnector: (input: ConnectorUpsertInput) => Promise<void> = async () => {};
+  onDeleteConnector: (id: string) => Promise<void> = async () => {};
+  onTestConnector: (id: string) => Promise<ConnectorTestResult> = async () => ({
+    ok: false, toolNames: [], message: '未就绪', latencyMs: 0
+  });
+  @Prop imageGenEndpoint: string = '';
+  @Prop imageGenModel: string = '';
+  @Prop imageGenHasSavedKey: boolean = false;
+  @Prop notificationsEnabled: boolean = true;
+  onSaveImageGen: (endpoint: string, model: string, apiKey: string) => Promise<void> = async () => {};
+  onToggleNotifications: (enabled: boolean) => void = () => {};
   @Prop currentProvider: string = 'openai-chat';
   @Prop currentProtocol: string = 'chat-completions';
   @Prop currentBaseUrl: string = 'https://api.openai.com/v1';
@@ -180,6 +196,7 @@ export struct SettingsDialogView {
   @Prop remoteProjectRoot: string = '/workspace';
   @Prop execBridgeUrl: string = '';
   @Prop execBridgeToken: string = '';
+  @Prop gitToken: string = '';
   @Prop notice: string = '';
   @Prop noticeIsError: boolean = false;
 
@@ -212,6 +229,10 @@ export struct SettingsDialogView {
   @State private editRemoteProjectRoot: string = '/workspace';
   @State private editExecBridgeUrl: string = '';
   @State private editExecBridgeToken: string = '';
+  @State private editGitToken: string = '';
+  @State private editImageGenEndpoint: string = '';
+  @State private editImageGenModel: string = '';
+  @State private editImageGenKey: string = '';
   @State private testingBridge: boolean = false;
   @State private fetchedCatalog: string[] = [];
   @State private catalogPickerOpen: boolean = false;
@@ -243,6 +264,7 @@ export struct SettingsDialogView {
   onSwitchMode: (mode: string, remoteEndpoint: string, remoteProjectRoot: string) => Promise<void> = async () => {};
   onSaveExecBridge: (bridgeUrl: string, bridgeToken: string) => Promise<void> = async () => {};
   onTestExecBridge: (bridgeUrl: string, bridgeToken: string) => Promise<string> = async () => '';
+  onSaveGitToken: (token: string) => Promise<void> = async () => {};
 
   aboutToAppear(): void {
     this.activeSection = this.initialSection || 'model';
@@ -291,6 +313,10 @@ export struct SettingsDialogView {
     this.editRemoteProjectRoot = this.remoteProjectRoot || '/workspace';
     this.editExecBridgeUrl = this.execBridgeUrl;
     this.editExecBridgeToken = this.execBridgeToken;
+    this.editGitToken = this.gitToken;
+    this.editImageGenEndpoint = this.imageGenEndpoint;
+    this.editImageGenModel = this.imageGenModel;
+    this.editImageGenKey = '';
     if (this.routingDecisions.length > 0) {
       this.selectedRunId = this.routingDecisions[0].runId;
     }
@@ -897,6 +923,97 @@ export struct SettingsDialogView {
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
 
       Column({ space: 10 }) {
+        Text('Git 推送凭据（可选 · PAT）').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        Text('保存至设备安全密钥库，供 sync_repo(mode="push") 及本机命令桥执行 git push（通过临时 GIT_ASKPASS 注入，不写入历史文件）共享使用。')
+          .fontSize(14).lineHeight(22).fontColor($r('app.color.wb_secondary'));
+        SettingsFieldRow({
+          label: 'Git 访问令牌',
+          hint: '粘贴 GitHub / Gitee Personal Access Token',
+          value: this.editGitToken,
+          isPassword: true,
+          onValueChange: (val: string) => { this.editGitToken = val; }
+        });
+        Flex({ wrap: FlexWrap.Wrap }) {
+          SettingsSmallButton({
+            label: '保存 Git 令牌',
+            primary: true,
+            isEnabled: !this.isBusy && !this.switching,
+            action: async () => {
+              this.localNotice = '';
+              this.localError = false;
+              try {
+                await this.onSaveGitToken(this.editGitToken);
+                this.setFeedback(this.editGitToken.trim() ? '已安全保存 Git 访问令牌。' : '已清除 Git 访问令牌。', false);
+              } catch (err) {
+                this.setFeedback((err as Error).message || '保存 Git 访问令牌失败', true);
+              }
+            }
+          });
+          if (this.editGitToken.trim()) {
+            Row().width(8);
+            SettingsSmallButton({
+              label: '清除令牌',
+              isEnabled: !this.isBusy && !this.switching,
+              action: async () => {
+                this.editGitToken = '';
+                try {
+                  await this.onSaveGitToken('');
+                  this.setFeedback('已清除 Git 访问令牌。', false);
+                } catch (err) {
+                  this.setFeedback((err as Error).message || '清除失败', true);
+                }
+              }
+            });
+          }
+        }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+      Column({ space: 10 }) {
+        Text('配图生成服务（可选，用于演示文稿与短剧配图）').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        Text('凭据隔离存储在设备安全密钥库 AssetStore 中，留空则保留已保存密钥。')
+          .fontSize(13).fontColor($r('app.color.wb_secondary'));
+        SettingsFieldRow({
+          label: '配图服务 Endpoint',
+          hint: 'https://api.example.com/v1/images/generations',
+          value: this.editImageGenEndpoint,
+          onValueChange: (val: string) => { this.editImageGenEndpoint = val; }
+        });
+        SettingsFieldRow({
+          label: '配图模型 ID',
+          hint: '例如 gpt-image-1',
+          value: this.editImageGenModel,
+          onValueChange: (val: string) => { this.editImageGenModel = val; }
+        });
+        SettingsFieldRow({
+          label: '配图 API 密钥',
+          hint: this.imageGenHasSavedKey ? '已安全保存在此设备，留空继续使用' : '填写配图服务 API 密钥',
+          value: this.editImageGenKey,
+          isPassword: true,
+          onValueChange: (val: string) => { this.editImageGenKey = val; }
+        });
+        SettingsSmallButton({
+          label: '保存配图服务',
+          primary: true,
+          isEnabled: !this.isBusy && !this.switching,
+          action: async () => {
+            this.localNotice = '';
+            this.localError = false;
+            try {
+              await this.onSaveImageGen(this.editImageGenEndpoint, this.editImageGenModel, this.editImageGenKey);
+              this.editImageGenKey = '';
+              this.setFeedback('已保存配图生成服务配置。', false);
+            } catch (err) {
+              this.setFeedback((err as Error).message || '保存配图生成服务失败', true);
+            }
+          }
+        });
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+      Column({ space: 10 }) {
         Text('运行模式与远程连接（鸿蒙扩展）').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
         Text('当前模式：' + (this.mode === 'local' ? '鸿蒙本机工作台' : this.mode === 'demo' ? '鸿蒙演示模式' : '鸿蒙 App Server'))
           .fontSize(14).fontColor($r('app.color.wb_secondary'));
@@ -1155,6 +1272,19 @@ export struct SettingsDialogView {
       }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
         .backgroundColor($r('app.color.wb_surface'))
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+      Column({ space: 8 }) {
+        Row({ space: 8 }) {
+          Text('系统通知提醒（审批、澄清与后台任务完成时推送系统通知）')
+            .fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+          Toggle({ type: ToggleType.Switch, isOn: this.notificationsEnabled })
+            .onChange((val: boolean) => { this.onToggleNotifications(val); });
+        }.width('100%');
+        Text('仅在后台会话需要确认或结束时按去重策略推送，可随时关闭。')
+          .fontSize(13).fontColor($r('app.color.wb_muted'));
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
     }.width('100%').alignItems(HorizontalAlign.Start);
   }
 
@@ -1365,6 +1495,13 @@ export struct SettingsDialogView {
       this.renderModelSection();
     } else if (this.activeSection === 'routing') {
       this.renderRoutingSection();
+    } else if (this.activeSection === 'connectors') {
+      ConnectorsSettingsView({
+        connectors: this.connectors,
+        onSaveConnector: this.onSaveConnector,
+        onDeleteConnector: this.onDeleteConnector,
+        onTestConnector: this.onTestConnector
+      });
     } else if (this.activeSection === 'jev') {
       this.renderJevSection();
     } else if (this.activeSection === 'personalization') {
@@ -1382,6 +1519,13 @@ export struct SettingsDialogView {
       this.renderModelSection();
     } else if (sectionId === 'routing') {
       this.renderRoutingSection();
+    } else if (sectionId === 'connectors') {
+      ConnectorsSettingsView({
+        connectors: this.connectors,
+        onSaveConnector: this.onSaveConnector,
+        onDeleteConnector: this.onDeleteConnector,
+        onTestConnector: this.onTestConnector
+      });
     } else if (sectionId === 'jev') {
       this.renderJevSection();
     } else if (sectionId === 'personalization') {

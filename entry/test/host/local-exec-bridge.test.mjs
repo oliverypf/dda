@@ -254,3 +254,125 @@ test('discoverExecBridge probes manual URL and rejects dead bridge or falls back
   assert.equal(resolved.token, liveToken);
   assert.equal(resolved.source, 'auto-discovered');
 });
+
+test('LocalModelTransport routes git status to real host git via LocalExecBridge and injects scoped GIT_ASKPASS only for git', async (t) => {
+  const { execFileSync } = await import('node:child_process');
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-bridge-git-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+  const projectDir = path.join(tmpRoot, 'repo');
+  const filesDir = path.join(tmpRoot, 'sandbox');
+  await fs.mkdir(projectDir, { recursive: true });
+  await fs.mkdir(filesDir, { recursive: true });
+
+  execFileSync('git', ['init', '-b', 'feat/real-git'], { cwd: projectDir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: projectDir });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: projectDir });
+  await fs.writeFile(path.join(projectDir, 'tracked.txt'), 'v1\n', 'utf8');
+  execFileSync('git', ['add', 'tracked.txt'], { cwd: projectDir });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: projectDir });
+  await fs.writeFile(path.join(projectDir, 'tracked.txt'), 'v2\n', 'utf8');
+
+  const bridgeToken = 'bridge-git-token-001';
+  const gitPat = 'ghp_scoped_test_pat_123456';
+  const bridge = createExecBridgeServer({ root: projectDir, token: bridgeToken, gitToken: gitPat });
+  const { baseUrl: bridgeUrl } = await listenServer(bridge);
+  t.after(() => bridge.close());
+
+  const probe = await probeExecBridge(bridgeUrl, bridgeToken);
+  assert.equal(probe.ok, true);
+  assert.equal(probe.hasGitToken, true);
+
+  // Non-git process must NOT receive DDA_GIT_ASKPASS_SECRET or GIT_ASKPASS.
+  const nodeEnvRes = await runBridgeCommand(
+    bridgeUrl,
+    bridgeToken,
+    process.execPath,
+    ['-e', 'console.log(JSON.stringify({ secret: process.env.DDA_GIT_ASKPASS_SECRET || "", askpass: process.env.GIT_ASKPASS || "", prompt: process.env.GIT_TERMINAL_PROMPT || "" }))'],
+    projectDir,
+    15000,
+    undefined,
+    'ghp_should_not_leak_to_node'
+  );
+  assert.equal(nodeEnvRes.exitCode, 0, nodeEnvRes.stderr);
+  const nodeEnv = JSON.parse(nodeEnvRes.stdout.trim());
+  assert.equal(nodeEnv.secret, '');
+  assert.equal(nodeEnv.askpass, '');
+  assert.equal(nodeEnv.prompt, '0');
+
+  // Verify GIT_ASKPASS responds to Username and Password prompts when git runs.
+  const gitAliasRes = await runBridgeCommand(
+    bridgeUrl,
+    bridgeToken,
+    'git',
+    ['-c', 'alias.probe=!node -e "const cp=require(\'child_process\');const u=cp.execFileSync(process.env.GIT_ASKPASS,[\'Username for https://github.com:\'],{encoding:\'utf8\',shell:true}).trim();const p=cp.execFileSync(process.env.GIT_ASKPASS,[\'Password for https://github.com:\'],{encoding:\'utf8\',shell:true}).trim();console.log(JSON.stringify({u,p,tp:process.env.GIT_TERMINAL_PROMPT}));"', 'probe'],
+    projectDir,
+    15000,
+    undefined,
+    'ghp_request_pat_999'
+  );
+  assert.equal(gitAliasRes.exitCode, 0, gitAliasRes.stderr);
+  const askpassCheck = JSON.parse(gitAliasRes.stdout.trim());
+  assert.equal(askpassCheck.u, 'x-access-token');
+  assert.equal(askpassCheck.p, 'ghp_request_pat_999');
+  assert.equal(askpassCheck.tp, '0');
+
+  // End-to-end LocalModelTransport: git status & git status --porcelain route through Bridge to real git.
+  let modelRound = 0;
+  let capturedToolOutputs = [];
+  const modelServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const payload = JSON.parse(body);
+      capturedToolOutputs = payload.messages.filter((m) => m.role === 'tool').map((m) => m.content);
+      modelRound++;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (modelRound === 1) {
+        res.end(`data: ${JSON.stringify({
+          choices: [{
+            index: 0,
+            delta: {
+              tool_calls: [
+                { index: 0, id: 'call-gs-1', type: 'function', function: { name: 'run_command', arguments: JSON.stringify({ command: 'git', args: ['status'] }) } },
+                { index: 1, id: 'call-gs-2', type: 'function', function: { name: 'run_command', arguments: JSON.stringify({ command: 'git', args: ['status', '--porcelain'] }) } }
+              ]
+            },
+            finish_reason: 'tool_calls'
+          }]
+        })}\n\ndata: [DONE]\n\n`);
+        return;
+      }
+      res.end(`data: ${JSON.stringify({
+        choices: [{ index: 0, delta: { content: '已检查真实仓库状态。' }, finish_reason: 'stop' }]
+      })}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  const { baseUrl: modelUrl } = await listenServer(modelServer);
+  t.after(() => modelServer.close());
+
+  const workspace = new LocalWorkspace({ filesDir }, 'p-506', projectDir);
+  await workspace.initialize();
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({
+    baseUrl: `${modelUrl}/v1`,
+    model: 'test-model',
+    apiKey: 'test-key',
+    accessMode: shared.ACCESS_MODE_FULL_ACCESS,
+    execBridgeUrl: bridgeUrl,
+    execBridgeToken: bridgeToken,
+    gitToken: gitPat
+  });
+  await transport.connect(() => {});
+  transport.prepareTurn([], '');
+  await transport.sendTurn('thread-bridge-git-1', '查看仓库状态');
+
+  assert.equal(capturedToolOutputs.length, 2);
+  const gs1 = JSON.parse(capturedToolOutputs[0]);
+  const gs2 = JSON.parse(capturedToolOutputs[1]);
+  assert.equal(gs1.exitCode, 0);
+  assert.match(gs1.stdout, /On branch feat\/real-git/);
+  assert.match(gs1.stdout, /tracked\.txt/);
+  assert.doesNotMatch(gs1.stdout, /无本地 Git 索引/);
+  assert.equal(gs2.exitCode, 0);
+  assert.match(gs2.stdout, /M tracked\.txt/);
+});

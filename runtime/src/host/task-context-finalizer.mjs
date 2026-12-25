@@ -1,7 +1,7 @@
 import { resolveReleaseChannel } from '../release-channel.mjs';
 import { scenarioPlatform } from '../platform/platform-identity.mjs';
 import { sha256Digest } from '../trajectory-store.mjs';
-import { appliedMemoryIds, extractRunReusableExperience, selectRunLesson } from '../experience-extractor.mjs';
+import { appliedMemoryIds, extractRunReusableExperience, selectRunLessons } from '../experience-extractor.mjs';
 import { memoryLessonKey, memoryWorkspaceKey } from '../memory-workspace.mjs';
 
 /**
@@ -12,6 +12,7 @@ export function createTaskContextFinalizer({
   runId,
   getWorkspaceRoot,
   getThread,
+  getPrompt,
   getCurrentTaskClass,
   getCurrentModelIdentity,
   getFinalVerificationEventId,
@@ -112,7 +113,7 @@ export function createTaskContextFinalizer({
     const contextRecallError = getContextRecallError();
     const failures = [];
     let used = [];
-    let recordedMemory;
+    let recordedMemories = [];
     let committed = { memoryIds: [], count: 0 };
     try {
       const memoryIds = appliedMemoryIds(contextRecall.items, getHistoryContext(), result?.actions);
@@ -122,7 +123,7 @@ export function createTaskContextFinalizer({
       failures.push({ operation: 'used', errorCode: String(error instanceof Error ? error.message : error).slice(0, 120) });
     }
 
-    const lessonForFinishedRun = async (verified) => {
+    const lessonsForFinishedRun = async (verified) => {
       let runEvents = [];
       try {
         const listed = typeof trajectory.list === 'function' ? await trajectory.list(runId) : [];
@@ -131,37 +132,40 @@ export function createTaskContextFinalizer({
         runEvents = [];
       }
       if (!runEvents.some((item) => item.eventId === event.eventId)) runEvents = [...runEvents, event];
+      const existingMemories = await locateMemories(memoryJournal.list());
       const existingKeys = new Set(
-        (await locateMemories(memoryJournal.list()))
+        existingMemories
           .filter((item) => item && ['PROPOSED', 'VERIFIED', 'ACTIVE'].includes(item.status) && typeof item.key === 'string')
           .map(memoryLessonKey)
       );
-      return selectRunLesson(extractRunReusableExperience({
+      return selectRunLessons(extractRunReusableExperience({
         runId,
         taskClass: currentTaskClass,
         threadTitle: thread?.title,
         threadCwd: thread?.cwd || workspaceRoot,
+        userPrompt: typeof getPrompt === 'function' ? (getPrompt() ?? '') : '',
         actions: result?.actions,
         events: runEvents,
         verificationChecks: verification?.checks,
         terminalEventId: event.eventId
-      }), { existingKeys, verified });
+      }), { existingKeys, existingMemories, verified, maxPerRun: verified ? 3 : 2 });
     };
 
     const verified = status === 'SUCCEEDED' && verification?.status === 'PASS';
-    let lesson;
+    let lessons = [];
     if (event?.eventId && (verified || status === 'FAILED')) {
       try {
-        lesson = await lessonForFinishedRun(verified);
+        lessons = await lessonsForFinishedRun(verified);
       } catch (error) {
         failures.push({ operation: 'extract', errorCode: String(error instanceof Error ? error.message : error).slice(0, 120) });
       }
     }
+    const hasLessons = lessons.length > 0;
 
     if (event?.eventId) {
       try {
         const consolidationEvidence = await collectDecisionEvidence({ limit: 4 });
-        const proposalJustified = skipOutcomeMemoryProposal ? Boolean(lesson) : (verified || Boolean(lesson));
+        const proposalJustified = skipOutcomeMemoryProposal ? hasLessons : (verified || hasLessons);
         const recalledMemories = Array.isArray(contextRecall.items) ? contextRecall.items : [];
         const consolidationMemories = (await locateMemories(memoryJournal.list()))
           .filter((item) => String(item.scope).toLowerCase() === 'workspace'
@@ -239,41 +243,65 @@ export function createTaskContextFinalizer({
       }
     }
 
-    if (status === 'SUCCEEDED' && verification?.status === 'PASS' && event?.eventId && (!skipOutcomeMemoryProposal || lesson)) {
+    const recordOneLesson = async (lessonItem, baseConfidence) => {
+      const response = await contextPort.record({
+        runId,
+        statement: lessonItem.statement,
+        sourceEventIds: lessonItem.sourceEventIds?.length ? lessonItem.sourceEventIds : [event.eventId],
+        scope: lessonItem.scope ?? 'workspace',
+        ...(lessonItem.workspacePath ? { workspacePath: lessonItem.workspacePath } : {}),
+        kind: lessonItem.kind ?? 'PROJECT',
+        ...(lessonItem.key ? { key: lessonItem.key } : {}),
+        ...(lessonItem.supersedesMemoryId ? { supersedesMemoryId: lessonItem.supersedesMemoryId } : {}),
+        ...(lessonItem.version !== undefined ? { version: lessonItem.version } : {}),
+        confidence: baseConfidence !== undefined ? Math.max(baseConfidence, lessonItem.confidence ?? baseConfidence) : lessonItem.confidence
+      });
+      if (lessonItem.supersedesMemoryId && response?.memory?.memoryId) {
+        const prior = memoryJournal.get?.(lessonItem.supersedesMemoryId);
+        if (prior && ['PROPOSED', 'VERIFIED', 'ACTIVE'].includes(prior.status)) {
+          if (memoryJournal.hasDurableSink && typeof memoryJournal.retractDurably === 'function') {
+            await memoryJournal.retractDurably(prior.memoryId, 'SUPERSEDED_BY_NEWER_LESSON').catch(() => {});
+          } else {
+            memoryJournal.retract?.(prior.memoryId, 'SUPERSEDED_BY_NEWER_LESSON');
+          }
+        }
+      }
+      return response?.memory;
+    };
+
+    if (status === 'SUCCEEDED' && verification?.status === 'PASS' && event?.eventId && (!skipOutcomeMemoryProposal || hasLessons)) {
       try {
         const taskClass = String(currentTaskClass ?? 'unknown').replace(/[\u0000-\u001f\u007f\r\n]+/gu, ' ').trim().slice(0, 80) || 'unknown';
         const outputDigest = sha256Digest(result?.text ?? '');
         const confidence = Number.isFinite(Number(verification.quality))
           ? Math.max(0, Math.min(1, Number(verification.quality)))
           : 0.5;
-        const response = await contextPort.record(lesson
-          ? {
-              runId,
-              statement: lesson.statement,
-              sourceEventIds: lesson.sourceEventIds?.length ? lesson.sourceEventIds : [event.eventId],
-              scope: lesson.scope ?? 'workspace',
-              workspacePath: lesson.workspacePath,
-              kind: lesson.kind ?? 'PROJECT',
-              ...(lesson.key ? { key: lesson.key } : {}),
-              confidence: Math.max(confidence, lesson.confidence ?? confidence)
-            }
-          : {
-              runId,
-              statement: `Verified task outcome: class=${taskClass}; verifier=PASS; outputDigest=${outputDigest}`,
-              sourceEventIds: [event.eventId],
-              scope: 'workspace',
-              kind: 'TASK_OUTCOME',
-              workspacePath: thread.cwd || workspaceRoot,
-              confidence
-            });
-        recordedMemory = response?.memory;
+        if (hasLessons) {
+          for (const lessonItem of lessons) {
+            const saved = await recordOneLesson(lessonItem, confidence);
+            if (saved) recordedMemories.push(saved);
+          }
+        } else {
+          const response = await contextPort.record({
+            runId,
+            statement: `Verified task outcome: class=${taskClass}; verifier=PASS; outputDigest=${outputDigest}`,
+            sourceEventIds: [event.eventId],
+            scope: 'workspace',
+            kind: 'TASK_OUTCOME',
+            workspacePath: thread.cwd || workspaceRoot,
+            confidence
+          });
+          if (response?.memory) recordedMemories.push(response.memory);
+        }
       } catch (error) {
         failures.push({ operation: 'record', errorCode: String(error instanceof Error ? error.message : error).slice(0, 120) });
       }
-    } else if (lesson) {
+    } else if (hasLessons) {
       try {
-        const response = await contextPort.record(lesson);
-        recordedMemory = response?.memory;
+        for (const lessonItem of lessons) {
+          const saved = await recordOneLesson(lessonItem);
+          if (saved) recordedMemories.push(saved);
+        }
       } catch (error) {
         failures.push({ operation: 'record', errorCode: String(error instanceof Error ? error.message : error).slice(0, 120) });
       }
@@ -281,7 +309,7 @@ export function createTaskContextFinalizer({
 
     const commitIds = [...new Set([
       ...recalledMemoryIds,
-      ...(recordedMemory?.memoryId ? [recordedMemory.memoryId] : [])
+      ...recordedMemories.map((item) => item?.memoryId).filter(Boolean)
     ])];
     try {
       const response = await contextPort.commit({ runId, memoryIds: commitIds });
@@ -297,7 +325,7 @@ export function createTaskContextFinalizer({
       status: failures.length || contextRecallError ? 'DEGRADED' : 'COMMITTED',
       recalledCount: recalledMemoryIds.length,
       usedCount: used.length,
-      recordedCount: recordedMemory ? 1 : 0,
+      recordedCount: recordedMemories.length,
       committedCount: committed.count,
       ...(contextRecallError ? { recallError: String(contextRecallError).slice(0, 120) } : {}),
       ...(failures.length ? { failures } : {})

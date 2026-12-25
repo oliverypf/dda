@@ -54,10 +54,11 @@ export function rememberTaskFact(facts, fact) {
 }
 
 export function renderTaskContext(facts) {
-  const items = Array.isArray(facts) ? facts.filter((item) => item?.tool && (item.path || item.command)) : [];
+  const items = Array.isArray(facts) ? facts.filter((item) => item?.tool && (item.planSummary || item.path || item.command)) : [];
   if (!items.length) return '';
   const recentReceipts = items.filter(fact => fact.receipt).slice(-2);
   const lines = items.map((fact) => {
+    if (fact.planSummary) return `- ${fact.planSummary}`;
     const where = fact.path || [fact.command, fact.args].filter(Boolean).join(' ');
     const extra = [
       fact.cwd ? `cwd=${fact.cwd}` : '',

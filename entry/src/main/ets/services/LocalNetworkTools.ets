@@ -84,6 +84,84 @@ export interface SyncRepoResult {
   skipped: string[];
   errors: string[];
   message: string;
+  pushed?: string[];
+  deleted?: string[];
+  commitSha?: string;
+  errorCode?: string;
+  nextAction?: string;
+}
+
+interface GitRefObject {
+  sha?: string;
+  type?: string;
+}
+
+interface GitRefResponse {
+  object?: GitRefObject;
+}
+
+interface GitCommitTreeRef {
+  sha?: string;
+}
+
+interface GitCommitInfoResponse {
+  sha?: string;
+  tree?: GitCommitTreeRef;
+}
+
+interface GitBlobCreateRequest {
+  content: string;
+  encoding: string;
+}
+
+interface GitBlobCreateResponse {
+  sha?: string;
+}
+
+interface GitTreeEntryInput {
+  path: string;
+  mode: string;
+  type: string;
+  sha: string | null;
+}
+
+interface GitTreeCreateRequest {
+  base_tree: string;
+  tree: GitTreeEntryInput[];
+}
+
+interface GitTreeCreateResponse {
+  sha?: string;
+}
+
+interface GitCommitCreateRequest {
+  message: string;
+  tree: string;
+  parents: string[];
+}
+
+interface GitCommitCreateResponse {
+  sha?: string;
+}
+
+interface GitRefUpdateRequest {
+  sha: string;
+  force: boolean;
+}
+
+interface GiteeContentWriteRequest {
+  content: string;
+  message: string;
+  branch: string;
+  sha?: string;
+}
+
+interface GiteeCommitRef {
+  sha?: string;
+}
+
+interface GiteeContentWriteResponse {
+  commit?: GiteeCommitRef;
 }
 
 interface HttpCallResult {
@@ -1230,6 +1308,690 @@ async function fetchRemoteTreeForBranch(
   }
 }
 
+interface SigningArraySpan {
+  start: number;
+  end: number;
+  isEmpty: boolean;
+}
+
+function skipWsAndJson5Comments(text: string, startIdx: number): number {
+  let i: number = startIdx;
+  while (i < text.length) {
+    const ch: string = text[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && i + 1 < text.length && text[i + 1] === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && i + 1 < text.length && text[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === '*' && text[i + 1] === '/')) {
+        i += 1;
+      }
+      i = i + 1 < text.length ? i + 2 : text.length;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function scanJson5StringEnd(text: string, quoteIdx: number): number {
+  const quote: string = text[quoteIdx];
+  let i: number = quoteIdx + 1;
+  while (i < text.length) {
+    const ch: string = text[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function isIdentChar(ch: string): boolean {
+  return /^[A-Za-z0-9_$]$/.test(ch);
+}
+
+function matchSigningConfigsArrayAt(text: string, afterKeyIdx: number): SigningArraySpan | undefined {
+  const colonIdx: number = skipWsAndJson5Comments(text, afterKeyIdx);
+  if (colonIdx >= text.length || text[colonIdx] !== ':') {
+    return undefined;
+  }
+  const openBracketIdx: number = skipWsAndJson5Comments(text, colonIdx + 1);
+  if (openBracketIdx >= text.length || text[openBracketIdx] !== '[') {
+    return undefined;
+  }
+  let depth: number = 1;
+  let hasInnerToken: boolean = false;
+  let i: number = openBracketIdx + 1;
+  while (i < text.length) {
+    const ch: string = text[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && i + 1 < text.length && text[i + 1] === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && i + 1 < text.length && text[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === '*' && text[i + 1] === '/')) {
+        i += 1;
+      }
+      if (i + 1 >= text.length) {
+        return undefined;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === '\'') {
+      hasInnerToken = true;
+      const endQuote: number = scanJson5StringEnd(text, i);
+      if (endQuote < 0) {
+        return undefined;
+      }
+      i = endQuote + 1;
+      continue;
+    }
+    if (ch === '[') {
+      hasInnerToken = true;
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ']') {
+      depth -= 1;
+      if (depth === 0) {
+        return { start: openBracketIdx, end: i + 1, isEmpty: !hasInnerToken };
+      }
+      i += 1;
+      continue;
+    }
+    hasInnerToken = true;
+    i += 1;
+  }
+  return undefined;
+}
+
+function findSigningConfigsArraySpan(text: string): SigningArraySpan | undefined {
+  let braceDepth: number = 0;
+  let bracketDepth: number = 0;
+  let i: number = 0;
+  while (i < text.length) {
+    const ch: string = text[i];
+    if (ch === '/' && i + 1 < text.length && text[i + 1] === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && i + 1 < text.length && text[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === '*' && text[i + 1] === '/')) {
+        i += 1;
+      }
+      i = i + 1 < text.length ? i + 2 : text.length;
+      continue;
+    }
+    if (ch === '"' || ch === '\'') {
+      const endQuote: number = scanJson5StringEnd(text, i);
+      if (endQuote < 0) {
+        return undefined;
+      }
+      const keyName: string = text.slice(i + 1, endQuote);
+      if (bracketDepth === 0 && braceDepth >= 1 && braceDepth <= 2 && keyName === 'signingConfigs') {
+        const matched: SigningArraySpan | undefined = matchSigningConfigsArrayAt(text, endQuote + 1);
+        if (matched) {
+          return matched;
+        }
+      }
+      i = endQuote + 1;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      if (braceDepth > 0) {
+        braceDepth -= 1;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ']') {
+      if (bracketDepth > 0) {
+        bracketDepth -= 1;
+      }
+      i += 1;
+      continue;
+    }
+    if (bracketDepth === 0 && braceDepth >= 1 && braceDepth <= 2 &&
+      text.slice(i, i + 14) === 'signingConfigs' &&
+      (i === 0 || !isIdentChar(text[i - 1])) &&
+      (i + 14 >= text.length || !isIdentChar(text[i + 14]))) {
+      const matched: SigningArraySpan | undefined = matchSigningConfigsArrayAt(text, i + 14);
+      if (matched) {
+        return matched;
+      }
+    }
+    i += 1;
+  }
+  return undefined;
+}
+
+export function stripBuildProfileSigningConfigs(content: string): string {
+  const span: SigningArraySpan | undefined = findSigningConfigsArraySpan(content);
+  if (!span || span.isEmpty) {
+    return content;
+  }
+  return content.slice(0, span.start) + '[]' + content.slice(span.end);
+}
+
+export function preserveBuildProfileSigningConfigs(localContent: string, remoteContent: string): string {
+  const localSpan: SigningArraySpan | undefined = findSigningConfigsArraySpan(localContent);
+  const remoteSpan: SigningArraySpan | undefined = findSigningConfigsArraySpan(remoteContent);
+  if (localSpan && !localSpan.isEmpty && remoteSpan && remoteSpan.isEmpty) {
+    return remoteContent.slice(0, remoteSpan.start) +
+      localContent.slice(localSpan.start, localSpan.end) +
+      remoteContent.slice(remoteSpan.end);
+  }
+  return remoteContent;
+}
+
+async function performValidatedJsonRequest(
+  endpoint: string,
+  method: http.RequestMethod,
+  methodLabel: string,
+  headers: Record<string, string>,
+  networkTargets: NetworkTargetOption[],
+  body?: string,
+  onAbort?: (fn: () => void) => void
+): Promise<HttpCallResult> {
+  const checked = validateNetworkRequestUrl(endpoint, methodLabel, networkTargets);
+  if (checked.error || !checked.parsed) {
+    throw new Error(checked.error || '远端 API 地址被网络策略拦截。');
+  }
+  return await performHttpRequest(
+    checked.parsed.href,
+    method,
+    headers,
+    body,
+    MAX_SYNC_TREE_BYTES,
+    SYNC_TREE_TIMEOUT_MS,
+    onAbort
+  );
+}
+
+function isAuthStatus(status: number): boolean {
+  return status === 401 || status === 403;
+}
+
+async function runSyncRepoPush(
+  workspace: LocalWorkspace,
+  networkTargets: NetworkTargetOption[],
+  remote: ParsedGitRemote,
+  effectiveRepoUrl: string,
+  initialBranch: string,
+  hasExplicitBranch: boolean,
+  prefix: string,
+  maxFiles: number,
+  token: string,
+  commitMessage: string,
+  pathsArg: string[],
+  isCancelled?: () => boolean,
+  onAbort?: (fn: () => void) => void
+): Promise<SyncRepoResult> {
+  let branch = initialBranch;
+  const trimmedToken = token.trim();
+  const trimmedMessage = commitMessage.trim();
+  const repoLabel = remote.owner + '/' + remote.repo;
+  if (!trimmedToken) {
+    return {
+      ok: false, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+      totalRemoteFiles: 0, added: [], updated: [], unchangedCount: 0, skipped: [], errors: [],
+      pushed: [], deleted: [],
+      errorCode: 'GIT_PUSH_AUTH_REQUIRED',
+      nextAction: 'PROVIDE_GIT_TOKEN',
+      message: 'sync_repo(mode="push") 需要有效的 Git 访问令牌（PAT）。请在设置中配置 Git 访问令牌或通过 token 参数传入。'
+    };
+  }
+  if (!trimmedMessage) {
+    return {
+      ok: false, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+      totalRemoteFiles: 0, added: [], updated: [], unchangedCount: 0, skipped: [], errors: [],
+      pushed: [], deleted: [],
+      errorCode: 'GIT_COMMIT_MESSAGE_REQUIRED',
+      nextAction: 'PROVIDE_COMMIT_MESSAGE',
+      message: 'sync_repo mode="push" 需要提供非空的 commitMessage。'
+    };
+  }
+  const apiHeaders: Record<string, string> = {
+    'Accept': 'application/json',
+    'Content-Type': 'application/json',
+    'User-Agent': 'dda-harmonyos/1.0',
+    'Authorization': 'Bearer ' + trimmedToken
+  };
+  let treeResult = await fetchRemoteTreeForBranch(remote, branch, prefix, networkTargets, apiHeaders);
+  if (!treeResult.ok && treeResult.status === 404 && !hasExplicitBranch) {
+    const defaultBranch = await fetchDefaultBranch(remote, networkTargets, apiHeaders);
+    if (defaultBranch && defaultBranch !== branch) {
+      branch = defaultBranch;
+      await workspace.saveGitRemote(effectiveRepoUrl, branch);
+      treeResult = await fetchRemoteTreeForBranch(remote, branch, prefix, networkTargets, apiHeaders);
+    }
+  }
+  if (!treeResult.ok) {
+    const authErr = isAuthStatus(treeResult.status);
+    return {
+      ok: false, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+      totalRemoteFiles: 0, added: [], updated: [], unchangedCount: 0, skipped: [], errors: [],
+      pushed: [], deleted: [],
+      errorCode: authErr ? 'GIT_PUSH_AUTH_REQUIRED' : undefined,
+      nextAction: authErr ? 'PROVIDE_GIT_TOKEN' : undefined,
+      message: authErr
+        ? ('远端鉴权失败（HTTP ' + treeResult.status + '），请检查 Git 访问令牌（PAT）权限。')
+        : treeResult.errorMessage
+    };
+  }
+  const remoteShaMap = new Map<string, string>();
+  for (const item of treeResult.items) {
+    if (item.type !== 'blob' || !item.path) { continue; }
+    if (item.path.startsWith('.git/') || item.path.includes('/.git/')) { continue; }
+    if (item.path.startsWith('.dda-bridge') || item.path.includes('/.dda-bridge')) { continue; }
+    if (prefix && item.path !== prefix && !item.path.startsWith(prefix + '/')) { continue; }
+    if (item.sha) {
+      remoteShaMap.set(item.path, item.sha);
+    }
+  }
+
+  let candidateVirtualPaths: string[] = [];
+  if (pathsArg.length > 0) {
+    const seenPaths = new Set<string>();
+    for (const rawPath of pathsArg) {
+      const normalized = rawPath.trim().replace(/\\/g, '/');
+      if (!normalized) { continue; }
+      const withSlash = normalized.startsWith('/') ? normalized : '/' + normalized;
+      if (withSlash === '/' || seenPaths.has(withSlash)) { continue; }
+      seenPaths.add(withSlash);
+      candidateVirtualPaths.push(withSlash);
+    }
+  } else {
+    candidateVirtualPaths = await workspace.findFiles(prefix ? '/' + prefix : '/', '', 500);
+  }
+
+  const skipped: string[] = [];
+  const errors: string[] = [];
+  const changedRelPaths: string[] = [];
+  const changedContents: string[] = [];
+  const addedList: string[] = [];
+  const updatedList: string[] = [];
+  const deletedList: string[] = [];
+  let unchangedCount = 0;
+
+  for (const virtualPath of candidateVirtualPaths) {
+    if (isCancelled && isCancelled()) {
+      return {
+        ok: false, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+        totalRemoteFiles: remoteShaMap.size, added: [], updated: [], unchangedCount: unchangedCount,
+        skipped: skipped, errors: errors, pushed: [], deleted: [],
+        message: '仓库推送已取消。'
+      };
+    }
+    try {
+      workspaceParts(virtualPath);
+    } catch (_) {
+      skipped.push(virtualPath + ' (路径不合法)');
+      continue;
+    }
+    const relPath = virtualPath.slice(1);
+    if (relPath.startsWith('.git/') || relPath.includes('/.git/') ||
+      relPath.startsWith('.dda-bridge') || relPath.includes('/.dda-bridge')) {
+      skipped.push(virtualPath + ' (受保护元数据)');
+      continue;
+    }
+    if (prefix && relPath !== prefix && !relPath.startsWith(prefix + '/')) {
+      continue;
+    }
+    if (isBinaryPath(relPath)) {
+      skipped.push(virtualPath + ' (二进制文件)');
+      continue;
+    }
+    let localContent: string | undefined = undefined;
+    try {
+      localContent = await workspace.read(virtualPath);
+    } catch (_) {
+      localContent = undefined;
+    }
+    if (localContent === undefined) {
+      if (pathsArg.length > 0 && remoteShaMap.has(relPath)) {
+        if (deletedList.length + changedRelPaths.length >= maxFiles) {
+          skipped.push(virtualPath + ' (超过单次推送上限 ' + maxFiles + ')');
+        } else {
+          deletedList.push(relPath);
+        }
+      }
+      continue;
+    }
+    const effectiveContent = relPath === 'build-profile.json5'
+      ? stripBuildProfileSigningConfigs(localContent)
+      : localContent;
+    const rawBytes = encodeUtf8(effectiveContent);
+    if (rawBytes.length > MAX_SYNC_BLOB_BYTES) {
+      skipped.push(virtualPath + ' (超出大小限制)');
+      continue;
+    }
+    if (/[\u0000-\u0008\u000B\u000E-\u001F\u007F]/.test(effectiveContent)) {
+      skipped.push(virtualPath + ' (二进制内容)');
+      continue;
+    }
+    const localSha = await gitBlobSha1(effectiveContent);
+    const remoteSha = remoteShaMap.get(relPath);
+    if (remoteSha && remoteSha === localSha) {
+      unchangedCount++;
+      continue;
+    }
+    if (relPath === 'build-profile.json5' && remoteSha && effectiveContent.includes('\r\n')) {
+      const lfSha = await gitBlobSha1(effectiveContent.replace(/\r\n/g, '\n'));
+      if (lfSha === remoteSha) {
+        unchangedCount++;
+        continue;
+      }
+    }
+    if (changedRelPaths.length + deletedList.length >= maxFiles) {
+      skipped.push(virtualPath + ' (超过单次推送上限 ' + maxFiles + ')');
+      continue;
+    }
+    changedRelPaths.push(relPath);
+    changedContents.push(effectiveContent);
+    if (remoteSha) {
+      updatedList.push(virtualPath);
+    } else {
+      addedList.push(virtualPath);
+    }
+  }
+
+  if (changedRelPaths.length === 0 && deletedList.length === 0) {
+    return {
+      ok: true, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+      totalRemoteFiles: remoteShaMap.size, added: [], updated: [], unchangedCount: unchangedCount,
+      skipped: skipped, errors: [], pushed: [], deleted: [],
+      message: '远端 ' + repoLabel + '@' + branch + ' 已与当前工作区一致，无需推送（一致 ' + unchangedCount + ' 个文件）。'
+    };
+  }
+
+  const encodedBranch = encodeRepoPath(branch);
+  if (remote.provider === 'gitee') {
+    if (deletedList.length > 0) {
+      skipped.push('Gitee API 暂不支持通过 sync_repo 删除文件：' + deletedList.join(', '));
+    }
+    const base64Helper = new util.Base64Helper();
+    const pushed: string[] = [];
+    let lastCommitSha = '';
+    for (let i = 0; i < changedRelPaths.length; i++) {
+      if (isCancelled && isCancelled()) {
+        return {
+          ok: false, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+          totalRemoteFiles: remoteShaMap.size, added: addedList, updated: updatedList,
+          unchangedCount: unchangedCount, skipped: skipped, errors: errors,
+          pushed: pushed, deleted: [], commitSha: lastCommitSha || undefined,
+          message: '仓库推送已取消。'
+        };
+      }
+      const relPath = changedRelPaths[i];
+      const existingSha = remoteShaMap.get(relPath);
+      const b64 = await base64Helper.encodeToString(encodeUtf8(changedContents[i]));
+      const writeBody: GiteeContentWriteRequest = existingSha
+        ? { content: b64, message: trimmedMessage, branch: branch, sha: existingSha }
+        : { content: b64, message: trimmedMessage, branch: branch };
+      const contentUrl = remote.apiBase + '/contents/' + encodeRepoPath(relPath);
+      try {
+        const res = await performValidatedJsonRequest(
+          contentUrl,
+          existingSha ? http.RequestMethod.PUT : http.RequestMethod.POST,
+          existingSha ? 'PUT' : 'POST',
+          apiHeaders,
+          networkTargets,
+          JSON.stringify(writeBody),
+          onAbort
+        );
+        if (isAuthStatus(res.status)) {
+          return {
+            ok: false, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+            totalRemoteFiles: remoteShaMap.size, added: addedList, updated: updatedList,
+            unchangedCount: unchangedCount, skipped: skipped, errors: errors,
+            pushed: pushed, deleted: [], commitSha: lastCommitSha || undefined,
+            errorCode: 'GIT_PUSH_AUTH_REQUIRED',
+            nextAction: 'PROVIDE_GIT_TOKEN',
+            message: '推送至 Gitee 鉴权失败（HTTP ' + res.status + '），请检查 Git 访问令牌（PAT）写权限。'
+          };
+        }
+        if (res.status < 200 || res.status >= 300) {
+          errors.push('/' + relPath + ': HTTP ' + res.status);
+          continue;
+        }
+        try {
+          const parsedResp = JSON.parse(res.body) as GiteeContentWriteResponse;
+          if (parsedResp.commit?.sha) {
+            lastCommitSha = parsedResp.commit.sha;
+          }
+        } catch (_) {}
+        pushed.push('/' + relPath);
+      } catch (err) {
+        errors.push('/' + relPath + ': ' + ((err as Error).message || '推送失败'));
+      }
+    }
+    const ok = errors.length === 0 && pushed.length > 0;
+    return {
+      ok: ok, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+      totalRemoteFiles: remoteShaMap.size, added: addedList, updated: updatedList,
+      unchangedCount: unchangedCount, skipped: skipped, errors: errors,
+      pushed: pushed, deleted: [], commitSha: lastCommitSha || undefined,
+      message: (ok ? '已推送至 ' : '推送部分失败：') + repoLabel + '@' + branch +
+        '（共 ' + pushed.length + ' 个文件' + (lastCommitSha ? '，commit ' + lastCommitSha.slice(0, 8) : '') +
+        (errors.length ? '，失败 ' + errors.length : '') + '）'
+    };
+  }
+
+  // GitHub / compatible Git Data API atomic push:
+  // ref -> parent commit -> base tree -> blobs -> tree -> commit -> PATCH ref (force: false)
+  try {
+    let refRes: HttpCallResult = await performValidatedJsonRequest(
+      remote.apiBase + '/git/ref/heads/' + encodedBranch,
+      http.RequestMethod.GET, 'GET', apiHeaders, networkTargets, undefined, onAbort
+    );
+    if (refRes.status === 404) {
+      refRes = await performValidatedJsonRequest(
+        remote.apiBase + '/git/refs/heads/' + encodedBranch,
+        http.RequestMethod.GET, 'GET', apiHeaders, networkTargets, undefined, onAbort
+      );
+    }
+    if (isAuthStatus(refRes.status)) {
+      return {
+        ok: false, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+        totalRemoteFiles: remoteShaMap.size, added: addedList, updated: updatedList,
+        unchangedCount: unchangedCount, skipped: skipped, errors: [], pushed: [], deleted: [],
+        errorCode: 'GIT_PUSH_AUTH_REQUIRED', nextAction: 'PROVIDE_GIT_TOKEN',
+        message: '读取远端分支引用鉴权失败（HTTP ' + refRes.status + '），请检查 Git 访问令牌（PAT）。'
+      };
+    }
+    if (refRes.status < 200 || refRes.status >= 300) {
+      return {
+        ok: false, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+        totalRemoteFiles: remoteShaMap.size, added: addedList, updated: updatedList,
+        unchangedCount: unchangedCount, skipped: skipped, errors: ['ref HTTP ' + refRes.status],
+        pushed: [], deleted: [],
+        message: '读取远端分支 ' + branch + ' 引用失败（HTTP ' + refRes.status + '）。'
+      };
+    }
+    const refPayload = JSON.parse(refRes.body) as GitRefResponse;
+    const parentCommitSha = refPayload.object?.sha ?? '';
+    if (!parentCommitSha) {
+      throw new Error('远端分支引用缺少 commit SHA');
+    }
+
+    const parentRes = await performValidatedJsonRequest(
+      remote.apiBase + '/git/commits/' + encodeURIComponent(parentCommitSha),
+      http.RequestMethod.GET, 'GET', apiHeaders, networkTargets, undefined, onAbort
+    );
+    if (parentRes.status < 200 || parentRes.status >= 300) {
+      throw new Error('读取父提交失败（HTTP ' + parentRes.status + '）');
+    }
+    const parentPayload = JSON.parse(parentRes.body) as GitCommitInfoResponse;
+    const baseTreeSha = parentPayload.tree?.sha ?? '';
+    if (!baseTreeSha) {
+      throw new Error('父提交缺少 base tree SHA');
+    }
+
+    const treeEntries: GitTreeEntryInput[] = [];
+    for (let i = 0; i < changedRelPaths.length; i++) {
+      if (isCancelled && isCancelled()) {
+        throw new Error('仓库推送已取消。');
+      }
+      const blobReq: GitBlobCreateRequest = {
+        content: changedContents[i],
+        encoding: 'utf-8'
+      };
+      const blobRes = await performValidatedJsonRequest(
+        remote.apiBase + '/git/blobs',
+        http.RequestMethod.POST, 'POST', apiHeaders, networkTargets, JSON.stringify(blobReq), onAbort
+      );
+      if (isAuthStatus(blobRes.status)) {
+        return {
+          ok: false, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+          totalRemoteFiles: remoteShaMap.size, added: addedList, updated: updatedList,
+          unchangedCount: unchangedCount, skipped: skipped, errors: [], pushed: [], deleted: [],
+          errorCode: 'GIT_PUSH_AUTH_REQUIRED', nextAction: 'PROVIDE_GIT_TOKEN',
+          message: '上传远端 blob 鉴权失败（HTTP ' + blobRes.status + '），请确认 Git 访问令牌（PAT）具有 repo / contents:write 权限。'
+        };
+      }
+      if (blobRes.status < 200 || blobRes.status >= 300) {
+        throw new Error('创建 blob 失败（' + changedRelPaths[i] + '，HTTP ' + blobRes.status + '）');
+      }
+      const blobPayload = JSON.parse(blobRes.body) as GitBlobCreateResponse;
+      if (!blobPayload.sha) {
+        throw new Error('创建 blob 响应缺少 SHA：' + changedRelPaths[i]);
+      }
+      treeEntries.push({
+        path: changedRelPaths[i],
+        mode: '100644',
+        type: 'blob',
+        sha: blobPayload.sha
+      });
+    }
+    for (const delPath of deletedList) {
+      treeEntries.push({
+        path: delPath,
+        mode: '100644',
+        type: 'blob',
+        sha: null
+      });
+    }
+
+    const treeReq: GitTreeCreateRequest = { base_tree: baseTreeSha, tree: treeEntries };
+    const treeCreateRes = await performValidatedJsonRequest(
+      remote.apiBase + '/git/trees',
+      http.RequestMethod.POST, 'POST', apiHeaders, networkTargets, JSON.stringify(treeReq), onAbort
+    );
+    if (treeCreateRes.status < 200 || treeCreateRes.status >= 300) {
+      throw new Error('创建远端 tree 失败（HTTP ' + treeCreateRes.status + '）');
+    }
+    const newTreePayload = JSON.parse(treeCreateRes.body) as GitTreeCreateResponse;
+    if (!newTreePayload.sha) {
+      throw new Error('创建远端 tree 响应缺少 SHA');
+    }
+
+    const commitReq: GitCommitCreateRequest = {
+      message: trimmedMessage,
+      tree: newTreePayload.sha,
+      parents: [parentCommitSha]
+    };
+    const commitRes = await performValidatedJsonRequest(
+      remote.apiBase + '/git/commits',
+      http.RequestMethod.POST, 'POST', apiHeaders, networkTargets, JSON.stringify(commitReq), onAbort
+    );
+    if (commitRes.status < 200 || commitRes.status >= 300) {
+      throw new Error('创建远端 commit 失败（HTTP ' + commitRes.status + '）');
+    }
+    const newCommitPayload = JSON.parse(commitRes.body) as GitCommitCreateResponse;
+    const newCommitSha = newCommitPayload.sha ?? '';
+    if (!newCommitSha) {
+      throw new Error('创建远端 commit 响应缺少 SHA');
+    }
+
+    const refUpdateReq: GitRefUpdateRequest = { sha: newCommitSha, force: false };
+    const updateRes = await performValidatedJsonRequest(
+      remote.apiBase + '/git/refs/heads/' + encodedBranch,
+      http.RequestMethod.PATCH, 'PATCH', apiHeaders, networkTargets, JSON.stringify(refUpdateReq), onAbort
+    );
+    if (isAuthStatus(updateRes.status)) {
+      return {
+        ok: false, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+        totalRemoteFiles: remoteShaMap.size, added: addedList, updated: updatedList,
+        unchangedCount: unchangedCount, skipped: skipped, errors: [], pushed: [], deleted: [],
+        errorCode: 'GIT_PUSH_AUTH_REQUIRED', nextAction: 'PROVIDE_GIT_TOKEN',
+        message: '更新远端分支引用鉴权失败（HTTP ' + updateRes.status + '），请确认 Git 访问令牌（PAT）具有写权限且分支未被保护规则拦截。'
+      };
+    }
+    if (updateRes.status === 409 || updateRes.status === 422) {
+      return {
+        ok: false, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+        totalRemoteFiles: remoteShaMap.size, added: addedList, updated: updatedList,
+        unchangedCount: unchangedCount, skipped: skipped, errors: ['HTTP ' + updateRes.status],
+        pushed: [], deleted: [],
+        errorCode: 'GIT_PUSH_CONFLICT', nextAction: 'PULL_BEFORE_PUSH',
+        message: '远端分支 ' + branch + ' 存在冲突或非快进更新（HTTP ' + updateRes.status + '），请先 pull 后再 push。'
+      };
+    }
+    if (updateRes.status < 200 || updateRes.status >= 300) {
+      throw new Error('更新远端分支引用失败（HTTP ' + updateRes.status + '）');
+    }
+
+    const pushedVirtualPaths = changedRelPaths.map((p: string): string => '/' + p);
+    const deletedVirtualPaths = deletedList.map((p: string): string => '/' + p);
+    return {
+      ok: true, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+      totalRemoteFiles: remoteShaMap.size, added: addedList, updated: updatedList,
+      unchangedCount: unchangedCount, skipped: skipped, errors: [],
+      pushed: pushedVirtualPaths, deleted: deletedVirtualPaths, commitSha: newCommitSha,
+      message: '已推送至 ' + repoLabel + '@' + branch + '（commit ' + newCommitSha.slice(0, 8) +
+        '，推送 ' + pushedVirtualPaths.length + ' 个文件' +
+        (deletedVirtualPaths.length ? '，删除 ' + deletedVirtualPaths.length + ' 个' : '') +
+        '，一致 ' + unchangedCount + ' 个）'
+    };
+  } catch (err) {
+    const msg = (err as Error).message || '未知错误';
+    return {
+      ok: false, provider: remote.provider, repo: repoLabel, branch: branch, mode: 'push',
+      totalRemoteFiles: remoteShaMap.size, added: addedList, updated: updatedList,
+      unchangedCount: unchangedCount, skipped: skipped, errors: [msg], pushed: [], deleted: [],
+      message: '推送至 ' + repoLabel + '@' + branch + ' 失败：' + msg
+    };
+  }
+}
+
 export async function runSyncRepo(
   workspace: LocalWorkspace,
   networkTargets: NetworkTargetOption[],
@@ -1240,9 +2002,11 @@ export async function runSyncRepo(
   maxFilesArg: number = DEFAULT_SYNC_MAX_FILES,
   token: string = '',
   isCancelled?: () => boolean,
-  onAbort?: (fn: () => void) => void
+  onAbort?: (fn: () => void) => void,
+  commitMessageArg: string = '',
+  pathsArg: string[] = []
 ): Promise<SyncRepoResult> {
-  const mode = modeArg === 'status' ? 'status' : 'pull';
+  const mode = modeArg === 'status' ? 'status' : (modeArg === 'push' ? 'push' : 'pull');
   const maxFiles = Math.max(1, Math.min(HARD_SYNC_MAX_FILES, Number.isSafeInteger(maxFilesArg) ? maxFilesArg : DEFAULT_SYNC_MAX_FILES));
   if (isCancelled && isCancelled()) {
     return {
@@ -1274,6 +2038,24 @@ export async function runSyncRepo(
     };
   }
   await workspace.saveGitRemote(effectiveRepoUrl, branch);
+  if (mode === 'push') {
+    const pushPrefix = pathPrefixArg.trim().replace(/^\/+/, '').replace(/\/+$/, '');
+    return await runSyncRepoPush(
+      workspace,
+      networkTargets,
+      remote,
+      effectiveRepoUrl,
+      branch,
+      hasExplicitBranch,
+      pushPrefix,
+      maxFiles,
+      token,
+      commitMessageArg,
+      pathsArg,
+      isCancelled,
+      onAbort
+    );
+  }
   const apiHeaders: Record<string, string> = {
     'Accept': 'application/json',
     'User-Agent': 'dda-harmonyos/1.0'
@@ -1355,6 +2137,23 @@ export async function runSyncRepo(
         unchangedCount++;
         continue;
       }
+      if (relPath === 'build-profile.json5') {
+        const strippedLocal: string = stripBuildProfileSigningConfigs(existingContent);
+        if (strippedLocal !== existingContent) {
+          const strippedSha = await gitBlobSha1(strippedLocal);
+          if (strippedSha === item.sha) {
+            unchangedCount++;
+            continue;
+          }
+          if (strippedLocal.includes('\r\n')) {
+            const strippedLfSha = await gitBlobSha1(strippedLocal.replace(/\r\n/g, '\n'));
+            if (strippedLfSha === item.sha) {
+              unchangedCount++;
+              continue;
+            }
+          }
+        }
+      }
     }
     if (mode === 'status') {
       if (existingContent === undefined) { added.push(virtualPath); }
@@ -1383,11 +2182,18 @@ export async function runSyncRepo(
         skipped.push(virtualPath + ' (二进制或超出大小限制)');
         continue;
       }
+      const effectiveBody: string = (relPath === 'build-profile.json5' && existingContent !== undefined)
+        ? preserveBuildProfileSigningConfigs(existingContent, fileRes.body)
+        : fileRes.body;
+      if (existingContent !== undefined && effectiveBody === existingContent) {
+        unchangedCount++;
+        continue;
+      }
       if (existingContent === undefined) {
-        await workspace.createFile(virtualPath, fileRes.body);
+        await workspace.createFile(virtualPath, effectiveBody);
         added.push(virtualPath);
       } else {
-        await workspace.replaceFile(virtualPath, existingContent, fileRes.body);
+        await workspace.replaceFile(virtualPath, existingContent, effectiveBody);
         updated.push(virtualPath);
       }
       syncedCount++;

@@ -100,6 +100,94 @@ export function resolveDiagramTone(tone, theme, fallbackIndex = 0) {
 
 const defaultEdgeColorOf = (theme) => theme?.diagramEdgeColor || theme?.accent;
 
+const LEAD_IN_PREFIX_RE = /^([^:：\n]{2,18}[:：])(\s*[\s\S]+)$/u;
+
+const parseInlineBoldSegments = (raw, { autoLeadIn = false } = {}) => {
+  const text = String(raw ?? '');
+  if (!text) return [];
+  const hasExplicitBold = /\*\*[^*\n]+\*\*/u.test(text);
+  const segments = [];
+  if (hasExplicitBold) {
+    const regex = /\*\*([^*\n]+)\*\*/gu;
+    let last = 0;
+    let match;
+    while ((match = regex.exec(text)) !== null) {
+      if (match.index > last) segments.push({ text: text.slice(last, match.index), bold: false });
+      segments.push({ text: match[1], bold: true });
+      last = match.index + match[0].length;
+    }
+    if (last < text.length) segments.push({ text: text.slice(last), bold: false });
+    return segments;
+  }
+  if (autoLeadIn) {
+    const m = LEAD_IN_PREFIX_RE.exec(text);
+    if (m && !/^https?:/iu.test(m[1])) {
+      segments.push({ text: m[1], bold: true });
+      segments.push({ text: m[2], bold: false });
+      return segments;
+    }
+  }
+  return [{ text, bold: false }];
+};
+
+const renderDiagramRichHtml = (text, { autoLeadIn = false, accentLeadIn = false } = {}) => {
+  const segments = parseInlineBoldSegments(text, { autoLeadIn });
+  return segments.map((seg, idx) => (
+    seg.bold
+      ? `<strong class="lead-in"${accentLeadIn && idx === 0 ? ' style="color:var(--accent);"' : ''}>${escapeHtml(seg.text)}</strong>`
+      : escapeHtml(seg.text)
+  )).join('');
+};
+
+const diagramRichPptxRuns = (text, theme, {
+  fontSize = 11.5,
+  color = theme.title,
+  boldColor = theme.accent,
+  autoLeadIn = true
+} = {}) => {
+  const cjk = fontCjkOf(theme);
+  const segments = parseInlineBoldSegments(text, { autoLeadIn });
+  return segments.map((seg, idx) => ({
+    text: seg.text,
+    options: {
+      fontFace: cjk,
+      fontSize,
+      bold: seg.bold,
+      color: seg.bold ? (idx === 0 ? boldColor : theme.title) : color
+    }
+  }));
+};
+
+const renderDiagramCalloutPptx = (slideObj, cb, text, theme, cbBox) => {
+  const isExec = Boolean(theme.diagramTones);
+  const tintFill = isExec && !theme.isDark ? mixHex('FFFFFF', theme.accent, 0.045) : theme.surfaceAlt;
+  slideObj.addShape(cbBox.shape, {
+    x: cb.x, y: cb.y, w: cb.w, h: cb.h, ...cbBox.extra,
+    fill: { color: tintFill },
+    line: { color: isExec && !theme.isDark ? mixHex(theme.border, theme.accent, 0.28) : theme.border, width: 0.9 }
+  });
+  slideObj.addShape('rect', {
+    x: cb.x, y: cb.y + 0.06, w: 0.065, h: Math.max(0.18, cb.h - 0.12),
+    fill: { color: theme.accent }, line: { type: 'none' }
+  });
+  slideObj.addText(diagramRichPptxRuns(text, theme, { fontSize: cb.h < 0.56 ? 10.5 : 11.5, color: theme.title, boldColor: isExec ? theme.accent : theme.title, autoLeadIn: true }), {
+    x: cb.x + 0.20, y: cb.y + 0.05, w: cb.w - 0.34, h: Math.max(0.20, cb.h - 0.10),
+    valign: 'middle', margin: 0
+  });
+};
+
+const renderDiagramCalloutHtml = (boxName, cb, text, theme, box) => {
+  const isExec = Boolean(theme.diagramTones);
+  const tintBg = isExec && !theme.isDark ? hexCss(mixHex('FFFFFF', theme.accent, 0.045)) : 'var(--surface-alt)';
+  const tintBorder = isExec && !theme.isDark ? hexCss(mixHex(theme.border, theme.accent, 0.28)) : 'var(--border)';
+  return box(
+    boxName,
+    cb.x, cb.y, cb.w, cb.h,
+    `padding:8px 16px;border:1px solid ${tintBorder};border-left:5px solid var(--accent);background:${tintBg};display:flex;align-items:center;`,
+    `<div class="body-sm" style="margin:0;color:var(--title);font-size:${cb.h < 0.56 ? '13.5px' : '14.5px'};line-height:1.34;">${renderDiagramRichHtml(text, { autoLeadIn: true, accentLeadIn: isExec })}</div>`
+  );
+};
+
 // ---------- Low-Level Vector Connector Helpers ----------
 
 const addPptxSegment = (slideObj, x1, y1, x2, y2, { color, width = 1.5, dashType = 'solid', beginArrow = false, endArrow = false }) => {
@@ -146,12 +234,16 @@ const estimateEdgePillW = (text, compact = false) => {
     : Math.min(2.6, Math.max(0.58, visualUnits(text) * 0.128 + 0.30));
 };
 
-const addPptxEdgeLabel = (slideObj, theme, { x, y, text, color, pillH = 0.22, compact = false }) => {
+const addPptxEdgeLabel = (slideObj, theme, { x, y, text, color, pillH = 0.22, compact = false, bounds = null }) => {
   if (!text) return;
   const effH = compact ? Math.min(pillH, 0.19) : pillH;
   const pillW = estimateEdgePillW(text, compact);
-  const pillX = Math.max(0.28, Math.min(13.05 - pillW, x - pillW / 2));
-  const pillY = Math.max(0.18, Math.min(7.20 - effH, y - effH / 2));
+  const minX = bounds ? bounds.minX : 0.28;
+  const maxX = bounds ? bounds.maxX : 13.05;
+  const minY = bounds ? bounds.minY : 0.18;
+  const maxY = bounds ? bounds.maxY : 7.20;
+  const pillX = Math.max(minX, Math.min(maxX - pillW, x - pillW / 2));
+  const pillY = Math.max(minY, Math.min(maxY - effH, y - effH / 2));
   slideObj.addShape('roundRect', {
     x: pillX,
     y: pillY,
@@ -179,17 +271,87 @@ const addPptxEdgeLabel = (slideObj, theme, { x, y, text, color, pillH = 0.22, co
 const svgMarkerDef = (id, color) =>
   `<marker id="${escapeHtml(id)}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="${hexCss(color)}"/></marker>`;
 
-const svgPolyline = (points, { color, width = 2, dashed = false, markerId, bidirectional = false, scaleX, scaleY, edgeIndex } = {}) => {
-  const d = points.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${(pt.x * scaleX).toFixed(1)} ${(pt.y * scaleY).toFixed(1)}`).join(' ');
+export const roundedSvgPathD = (points, { scaleX = 1, scaleY = 1, radius = 7 } = {}) => {
+  const scaled = [];
+  for (const pt of Array.isArray(points) ? points : []) {
+    const px = pt.x * scaleX;
+    const py = pt.y * scaleY;
+    const prev = scaled[scaled.length - 1];
+    if (!prev || Math.hypot(px - prev.x, py - prev.y) >= 0.5) {
+      scaled.push({ x: px, y: py });
+    }
+  }
+  if (scaled.length === 0) return '';
+  if (scaled.length === 1) return `M ${scaled[0].x.toFixed(1)} ${scaled[0].y.toFixed(1)}`;
+  const cmds = [`M ${scaled[0].x.toFixed(1)} ${scaled[0].y.toFixed(1)}`];
+  for (let i = 1; i < scaled.length - 1; i += 1) {
+    const prev = scaled[i - 1];
+    const curr = scaled[i];
+    const next = scaled[i + 1];
+    const dx1 = curr.x - prev.x;
+    const dy1 = curr.y - prev.y;
+    const dx2 = next.x - curr.x;
+    const dy2 = next.y - curr.y;
+    const len1 = Math.hypot(dx1, dy1);
+    const len2 = Math.hypot(dx2, dy2);
+    const cross = Math.abs(dx1 * dy2 - dy1 * dx2);
+    if (len1 >= 4 && len2 >= 4 && cross > 0.5 && radius > 0) {
+      const r = Math.min(radius, len1 * 0.35, len2 * 0.35);
+      const sx = curr.x - (dx1 / len1) * r;
+      const sy = curr.y - (dy1 / len1) * r;
+      const ex = curr.x + (dx2 / len2) * r;
+      const ey = curr.y + (dy2 / len2) * r;
+      cmds.push(`L ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${curr.x.toFixed(1)} ${curr.y.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`);
+    } else {
+      cmds.push(`L ${curr.x.toFixed(1)} ${curr.y.toFixed(1)}`);
+    }
+  }
+  const last = scaled[scaled.length - 1];
+  cmds.push(`L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`);
+  return cmds.join(' ');
+};
+
+export const svgKindIcon = (kind, color, { x = 0, y = 0, size = 14 } = {}) => {
+  const c = hexCss(color || '163A6B');
+  const k = String(kind || 'service').trim().toLowerCase();
+  const s = (size / 16).toFixed(3);
+  let inner;
+  if (k === 'client' || k === 'portal' || k === 'channel') {
+    inner = `<rect x="2" y="3" width="12" height="8" rx="1.2" fill="none" stroke="${c}" stroke-width="1.4"/><line x1="5" y1="13" x2="11" y2="13" stroke="${c}" stroke-width="1.4" stroke-linecap="round"/>`;
+  } else if (k === 'gateway') {
+    inner = `<polygon points="8,1.5 14,4.2 14,8.6 8,14.5 2,8.6 2,4.2" fill="none" stroke="${c}" stroke-width="1.4"/><circle cx="8" cy="7.5" r="1.8" fill="${c}"/>`;
+  } else if (k === 'database' || k === 'store') {
+    inner = `<ellipse cx="8" cy="4" rx="5.2" ry="2" fill="none" stroke="${c}" stroke-width="1.4"/><path d="M 2.8 4 L 2.8 11.8 A 5.2 2 0 0 0 13.2 11.8 L 13.2 4" fill="none" stroke="${c}" stroke-width="1.4"/><path d="M 2.8 7.9 A 5.2 2 0 0 0 13.2 7.9" fill="none" stroke="${c}" stroke-width="1.2"/>`;
+  } else if (k === 'queue' || k === 'mq' || k === 'bus') {
+    inner = `<rect x="2" y="4" width="12" height="8" rx="1" fill="none" stroke="${c}" stroke-width="1.4"/><line x1="6" y1="4" x2="6" y2="12" stroke="${c}" stroke-width="1.2"/><line x1="10" y1="4" x2="10" y2="12" stroke="${c}" stroke-width="1.2"/>`;
+  } else if (k === 'ai' || k === 'model' || k === 'agent') {
+    inner = `<path d="M8 1.5 L9.8 6.2 L14.5 8 L9.8 9.8 L8 14.5 L6.2 9.8 L1.5 8 L6.2 6.2 Z" fill="none" stroke="${c}" stroke-width="1.35" stroke-linejoin="round"/>`;
+  } else if (k === 'tee' || k === 'enclave' || k === 'security' || k === 'lock') {
+    inner = `<rect x="3.5" y="7" width="9" height="6.8" rx="1.2" fill="none" stroke="${c}" stroke-width="1.4"/><path d="M5.3 7 V5.2 A2.7 2.7 0 0 1 10.7 5.2 V7" fill="none" stroke="${c}" stroke-width="1.4"/>`;
+  } else if (k === 'external' || k === 'thirdparty') {
+    inner = `<path d="M4.5 11.8 H11.8 A2.5 2.5 0 0 0 11.5 6.8 A3.6 3.6 0 0 0 4.6 7.5 A2.2 2.2 0 0 0 4.5 11.8 Z" fill="none" stroke="${c}" stroke-width="1.35"/>`;
+  } else if (k === 'ledger' || k === 'audit') {
+    inner = `<rect x="3" y="2.5" width="10" height="11" rx="1.2" fill="none" stroke="${c}" stroke-width="1.4"/><line x1="5.5" y1="6" x2="10.5" y2="6" stroke="${c}" stroke-width="1.2"/><line x1="5.5" y1="8.7" x2="10.5" y2="8.7" stroke="${c}" stroke-width="1.2"/><line x1="5.5" y1="11.2" x2="8.5" y2="11.2" stroke="${c}" stroke-width="1.2"/>`;
+  } else {
+    inner = `<rect x="2.5" y="2.8" width="11" height="4.4" rx="1" fill="none" stroke="${c}" stroke-width="1.35"/><rect x="2.5" y="8.8" width="11" height="4.4" rx="1" fill="none" stroke="${c}" stroke-width="1.35"/><circle cx="5" cy="5" r="0.9" fill="${c}"/><circle cx="5" cy="11" r="0.9" fill="${c}"/>`;
+  }
+  return `<g transform="translate(${x.toFixed(1)}, ${y.toFixed(1)}) scale(${s})" aria-hidden="true">${inner}</g>`;
+};
+
+const svgPolyline = (points, { color, width = 2, dashed = false, markerId, bidirectional = false, scaleX, scaleY, edgeIndex, cornerRadius = 7 } = {}) => {
+  const d = roundedSvgPathD(points, { scaleX, scaleY, radius: cornerRadius });
+  if (!d) return '';
   const attrs = [
     edgeIndex !== undefined ? `data-svg-edge="${escapeHtml(edgeIndex)}"` : '',
     `d="${d}"`,
     'fill="none"',
     `stroke="${hexCss(color)}"`,
     `stroke-width="${width}"`,
+    'stroke-linejoin="round"',
+    'stroke-linecap="round"',
     dashed ? 'stroke-dasharray="6 4"' : '',
-    `marker-end="url(#${escapeHtml(markerId)})"`,
-    bidirectional ? `marker-start="url(#${escapeHtml(markerId)})"` : ''
+    markerId ? `marker-end="url(#${escapeHtml(markerId)})"` : '',
+    bidirectional && markerId ? `marker-start="url(#${escapeHtml(markerId)})"` : ''
   ].filter(Boolean).join(' ');
   return `<path ${attrs}/>`;
 };
@@ -319,9 +481,12 @@ const estimateLayerRowCount = (layer, estInnerW) => {
   return { hasGroups: false, rows: 1 };
 };
 
-export function computeArchitectureLayout(slide, topY, contentH) {
+export function computeArchitectureLayout(slide, topY, contentH, opts = {}) {
+  const embedded = Boolean(opts?.embedded);
+  const totalX = Number.isFinite(opts?.areaX) ? opts.areaX : 0.72;
+  const totalW = Number.isFinite(opts?.areaW) ? opts.areaW : 11.88;
   const hasLegend = Array.isArray(slide.legend) && slide.legend.length > 0;
-  const hasCallout = Boolean(slide.callout);
+  const hasCallout = Boolean(slide.callout) && !embedded;
   const hasLeftSidebar = Boolean(slide.leftSidebar);
   const hasRightSidebar = Boolean(slide.sidebar);
 
@@ -330,20 +495,21 @@ export function computeArchitectureLayout(slide, topY, contentH) {
   const calloutH = hasCallout ? 0.62 : 0;
   const calloutGap = hasCallout ? 0.16 : 0;
   const diagramTopY = topY + legendH + legendGap;
-  const diagramH = Math.max(2.2, contentH - (hasLegend ? legendH + legendGap : 0) - (hasCallout ? calloutH + calloutGap : 0));
+  const diagramH = Math.max(embedded ? 1.4 : 2.2, contentH - (hasLegend ? legendH + legendGap : 0) - (hasCallout ? calloutH + calloutGap : 0));
 
-  const totalX = 0.72;
-  const totalW = 11.88;
+  const sbScale = Math.min(1, totalW / 10.5);
   const dualSidebars = hasLeftSidebar && hasRightSidebar;
-  const leftSidebarW = hasLeftSidebar ? (dualSidebars ? 1.88 : 2.24) : 0;
-  const rightSidebarW = hasRightSidebar ? (dualSidebars ? 1.88 : 2.24) : 0;
-  const leftSidebarGap = hasLeftSidebar ? (dualSidebars ? 0.18 : 0.24) : 0;
-  const rightSidebarGap = hasRightSidebar ? (dualSidebars ? 0.18 : 0.24) : 0;
+  const leftSidebarW = hasLeftSidebar ? (dualSidebars ? 1.88 : 2.24) * sbScale : 0;
+  const rightSidebarW = hasRightSidebar ? (dualSidebars ? 1.88 : 2.24) * sbScale : 0;
+  const leftSidebarGap = hasLeftSidebar ? (dualSidebars ? 0.18 : 0.24) * sbScale : 0;
+  const rightSidebarGap = hasRightSidebar ? (dualSidebars ? 0.18 : 0.24) * sbScale : 0;
   const mainX = totalX + leftSidebarW + leftSidebarGap;
   const mainW = totalW - leftSidebarW - leftSidebarGap - rightSidebarW - rightSidebarGap;
 
   const layerCount = slide.layers.length;
-  const labelColW = dualSidebars ? 1.44 : (layerCount >= 6 ? 1.56 : 1.70);
+  const labelColW = dualSidebars
+    ? Math.min(1.44, mainW * 0.22)
+    : (layerCount >= 6 ? Math.min(1.56, mainW * 0.22) : Math.min(1.70, Math.max(1.05, mainW * 0.18)));
   const estInnerW = mainW - labelColW - 0.24;
 
   // Pre-map ids to layer index so we can allocate per-gap vertical clearance intelligently
@@ -1339,9 +1505,13 @@ const renderArchSidebarPptx = (slideObj, sb, theme, sbBox, itemBox, isCorporateD
   }
 };
 
-export function renderArchitectureToPptx(slideObj, slide, deck, topY, contentH) {
+export function renderArchitectureToPptx(slideObj, slide, deck, topY, contentH, opts = {}) {
   const { theme } = deck;
-  const layout = computeArchitectureLayout(slide, topY, contentH);
+  const embedded = Boolean(opts?.embedded);
+  const layout = computeArchitectureLayout(slide, topY, contentH, opts);
+  const areaX = Number.isFinite(opts?.areaX) ? opts.areaX : 0.72;
+  const areaW = Number.isFinite(opts?.areaW) ? opts.areaW : 11.88;
+  const labelBounds = embedded ? { minX: areaX + 0.02, maxX: areaX + areaW - 0.02, minY: topY, maxY: topY + contentH } : null;
   const cjk = fontCjkOf(theme);
   const latin = fontLatinOf(theme);
   const layerBox = diagramBoxShape(deck, 0.05);
@@ -1522,24 +1692,12 @@ export function renderArchitectureToPptx(slideObj, slide, deck, topY, contentH) 
   for (const edge of layout.edges) {
     if (!edge.label) continue;
     const edgeTone = edge.tone ? resolveDiagramTone(edge.tone, theme).stroke : defaultEdgeColor;
-    addPptxEdgeLabel(slideObj, theme, { x: edge.labelPos.x, y: edge.labelPos.y, text: edge.label, color: edgeTone, compact: true });
+    addPptxEdgeLabel(slideObj, theme, { x: edge.labelPos.x, y: edge.labelPos.y, text: edge.label, color: edgeTone, compact: true, bounds: labelBounds });
   }
 
   // 5. Optional bottom callout strip
   if (layout.calloutBox) {
-    const cb = layout.calloutBox;
-    slideObj.addShape(itemBox.shape, {
-      x: cb.x, y: cb.y, w: cb.w, h: cb.h, ...itemBox.extra,
-      fill: { color: theme.surfaceAlt }, line: { color: theme.border, width: 1 }
-    });
-    slideObj.addShape('rect', {
-      x: cb.x, y: cb.y + 0.08, w: 0.07, h: cb.h - 0.16,
-      fill: { color: theme.accent }, line: { type: 'none' }
-    });
-    slideObj.addText(slide.callout, {
-      x: cb.x + 0.22, y: cb.y + 0.08, w: cb.w - 0.36, h: cb.h - 0.16,
-      fontFace: cjk, fontSize: 11.5, color: theme.title, valign: 'middle', margin: 0
-    });
+    renderDiagramCalloutPptx(slideObj, layout.calloutBox, slide.callout, theme, itemBox);
   }
 }
 
@@ -1657,9 +1815,10 @@ const renderArchSidebarHtml = (sb, theme, isCorporateDiagram, inToPx, box, prefi
   return out.join('');
 };
 
-export function renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx, box }) {
+export function renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx, box }, opts = {}) {
   const { theme } = deck;
-  const layout = computeArchitectureLayout(slide, topIn, contentHIn);
+  const layout = computeArchitectureLayout(slide, topIn, contentHIn, opts);
+  const idSuffix = opts?.zoneId ? `-${opts.zoneId}` : '';
   const scaleX = 1280 / 13.333;
   const scaleY = 720 / 7.5;
   const parts = [];
@@ -1740,14 +1899,14 @@ export function renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx,
   const defaultEdgeColor = defaultEdgeColorOf(theme);
   layout.edges.forEach((edge, idx) => {
     const color = edge.tone ? resolveDiagramTone(edge.tone, theme).stroke : defaultEdgeColor;
-    const markerId = `arch-arr-${slide.index}-${idx}`;
+    const markerId = `arch-arr-${slide.index}${idSuffix}-${idx}`;
     defs.push(svgMarkerDef(markerId, color));
     paths.push(svgPolyline(edge.points, { color, width: 2.0, dashed: edge.style === 'dashed', markerId, bidirectional: Boolean(edge.bidirectional), scaleX, scaleY, edgeIndex: idx }));
     if (edge.label) labels.push(svgEdgeLabel(theme, { ...edge.labelPos, text: edge.label, color, scaleX, scaleY, edgeIndex: idx, compact: true }));
   });
   const autoArrowColor = mixHex(defaultEdgeColor, theme.bg, theme.isDark ? 0.20 : 0.28);
   layout.autoTierArrows.forEach((arrow, idx) => {
-    const markerId = `arch-tier-${slide.index}-${idx}`;
+    const markerId = `arch-tier-${slide.index}${idSuffix}-${idx}`;
     defs.push(svgMarkerDef(markerId, autoArrowColor));
     paths.push(svgPolyline(arrow.points, { color: autoArrowColor, width: 1.9, markerId, bidirectional: Boolean(arrow.bidirectional), scaleX, scaleY }));
   });
@@ -1756,9 +1915,7 @@ export function renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx,
   }
 
   if (layout.calloutBox) {
-    const cb = layout.calloutBox;
-    parts.push(box('arch-callout', cb.x, cb.y, cb.w, cb.h, 'padding:10px 18px;border-left:5px solid var(--accent);background:var(--surface-alt);display:flex;align-items:center;',
-      `<div class="body-sm" style="margin:0;color:var(--title);">${escapeHtml(slide.callout)}</div>`));
+    parts.push(renderDiagramCalloutHtml('arch-callout', layout.calloutBox, slide.callout, theme, box));
   }
 
   return parts.join('');
@@ -1768,11 +1925,12 @@ export function renderArchitectureHtml(slide, deck, topIn, contentHIn, { inToPx,
 // 2. FLOWCHART LAYOUT ENGINE (Auto-rank + Branches + Loop-back Routing)
 // =========================================================================
 
-export function computeFlowchartLayout(slide, topY, contentH) {
-  const hasCallout = Boolean(slide.callout);
+export function computeFlowchartLayout(slide, topY, contentH, opts = {}) {
+  const embedded = Boolean(opts?.embedded);
+  const hasCallout = Boolean(slide.callout) && !embedded;
   const calloutH = hasCallout ? 0.66 : 0;
-  const areaX = 0.72;
-  const areaW = 11.88;
+  const areaX = Number.isFinite(opts?.areaX) ? opts.areaX : 0.72;
+  const areaW = Number.isFinite(opts?.areaW) ? opts.areaW : 11.88;
   const areaY = topY + 0.06;
   const areaH = contentH - (hasCallout ? calloutH + 0.24 : 0.10);
   const direction = slide.direction === 'TB' ? 'TB' : 'LR';
@@ -2284,8 +2442,8 @@ export function computeFlowchartLayout(slide, topY, contentH) {
     && Math.abs(cy - r.cy) < (pillH + r.h) / 2 + 0.04
   ));
   const inBounds = (cx, cy, pillW) => (
-    cx - pillW / 2 >= 0.30
-    && cx + pillW / 2 <= 13.02
+    cx - pillW / 2 >= Math.min(0.30, areaX - 0.12) && cx - pillW / 2 >= (embedded ? areaX : 0.30)
+    && cx + pillW / 2 <= (embedded ? areaX + areaW : 13.02)
     && cy - pillH / 2 >= areaY - 0.14
     && cy + pillH / 2 <= areaY + areaH + 0.20
   );
@@ -2422,9 +2580,13 @@ const flowNodeTone = (node, theme) => {
   return resolveDiagramTone('secondary', theme);
 };
 
-export function renderFlowchartToPptx(slideObj, slide, deck, topY, contentH) {
+export function renderFlowchartToPptx(slideObj, slide, deck, topY, contentH, opts = {}) {
   const { theme } = deck;
-  const layout = computeFlowchartLayout(slide, topY, contentH);
+  const embedded = Boolean(opts?.embedded);
+  const layout = computeFlowchartLayout(slide, topY, contentH, opts);
+  const areaX = Number.isFinite(opts?.areaX) ? opts.areaX : 0.72;
+  const areaW = Number.isFinite(opts?.areaW) ? opts.areaW : 11.88;
+  const labelBounds = embedded ? { minX: areaX + 0.02, maxX: areaX + areaW - 0.02, minY: topY, maxY: topY + contentH } : null;
   const cjk = fontCjkOf(theme);
   const laneBox = diagramBoxShape(deck, 0.04);
   const procBox = diagramBoxShape(deck, 0.10);
@@ -2530,30 +2692,19 @@ export function renderFlowchartToPptx(slideObj, slide, deck, topY, contentH) {
   for (const edge of layout.routedEdges) {
     if (!edge.label) continue;
     const color = edgeConditionColor(edge, theme);
-    addPptxEdgeLabel(slideObj, theme, { x: edge.labelPos.x, y: edge.labelPos.y, text: edge.label, color });
+    addPptxEdgeLabel(slideObj, theme, { x: edge.labelPos.x, y: edge.labelPos.y, text: edge.label, color, bounds: labelBounds });
   }
 
   // 5. Optional callout
   if (layout.calloutBox) {
-    const cb = layout.calloutBox;
-    slideObj.addShape(cbBox.shape, {
-      x: cb.x, y: cb.y, w: cb.w, h: cb.h, ...cbBox.extra,
-      fill: { color: theme.surfaceAlt }, line: { color: theme.border, width: 1 }
-    });
-    slideObj.addShape('rect', {
-      x: cb.x, y: cb.y + 0.08, w: 0.07, h: cb.h - 0.16,
-      fill: { color: theme.accent }, line: { type: 'none' }
-    });
-    slideObj.addText(slide.callout, {
-      x: cb.x + 0.22, y: cb.y + 0.08, w: cb.w - 0.36, h: cb.h - 0.16,
-      fontFace: cjk, fontSize: 12, color: theme.title, valign: 'middle', margin: 0
-    });
+    renderDiagramCalloutPptx(slideObj, layout.calloutBox, slide.callout, theme, cbBox);
   }
 }
 
-export function renderFlowchartHtml(slide, deck, topIn, contentHIn, { inToPx, box }) {
+export function renderFlowchartHtml(slide, deck, topIn, contentHIn, { inToPx, box }, opts = {}) {
   const { theme } = deck;
-  const layout = computeFlowchartLayout(slide, topIn, contentHIn);
+  const layout = computeFlowchartLayout(slide, topIn, contentHIn, opts);
+  const idSuffix = opts?.zoneId ? `-${opts.zoneId}` : '';
   const scaleX = 1280 / 13.333;
   const scaleY = 720 / 7.5;
   const parts = [];
@@ -2572,7 +2723,7 @@ export function renderFlowchartHtml(slide, deck, topIn, contentHIn, { inToPx, bo
   const edgeLabels = [];
   layout.routedEdges.forEach((edge, idx) => {
     const color = edgeConditionColor(edge, theme);
-    const markerId = `flow-arr-${slide.index}-${idx}`;
+    const markerId = `flow-arr-${slide.index}${idSuffix}-${idx}`;
     defs.push(svgMarkerDef(markerId, color));
     edgePaths.push(svgPolyline(edge.points, {
       color, width: 2.3, dashed: edge.style === 'dashed' || edge.isBack,
@@ -2613,9 +2764,7 @@ export function renderFlowchartHtml(slide, deck, topIn, contentHIn, { inToPx, bo
   }
 
   if (layout.calloutBox) {
-    const cb = layout.calloutBox;
-    parts.push(box('flow-callout', cb.x, cb.y, cb.w, cb.h, 'padding:10px 18px;border-left:5px solid var(--accent);background:var(--surface-alt);display:flex;align-items:center;',
-      `<div class="body-sm" style="margin:0;color:var(--title);">${escapeHtml(slide.callout)}</div>`));
+    parts.push(renderDiagramCalloutHtml('flow-callout', layout.calloutBox, slide.callout, theme, box));
   }
 
   return parts.join('');
@@ -2628,20 +2777,23 @@ export function renderFlowchartHtml(slide, deck, topIn, contentHIn, { inToPx, bo
 export const stripLeadingSequencePrefix = (label) => {
   const raw = String(label ?? '').trim();
   if (!raw) return '';
-  const stripped = raw.replace(/^(?:(?:step|步骤)\s*\d{1,2}\s*[:：.、\-—]\s*|\d{1,2}\s*[.、:：)\]]\s*|[①②③④⑤⑥⑦⑧⑨⑩]\s*)/iu, '').trim();
+  const stripped = raw.replace(/^(?:\s*(?:(?:step|步骤)\s*\d{1,2}\s*[:：.、\-—]\s*|\d{1,2}\s*[.、:：)\]]\s*|[①②③④⑤⑥⑦⑧⑨⑩]\s*))+/iu, '').trim();
   return stripped || raw;
 };
 
-export function computeSequenceLayout(slide, topY, contentH) {
-  const hasCallout = Boolean(slide.callout);
+export function computeSequenceLayout(slide, topY, contentH, opts = {}) {
+  const embedded = Boolean(opts?.embedded);
+  const hasCallout = Boolean(slide.callout) && !embedded;
   const calloutH = hasCallout ? 0.64 : 0;
-  const areaX = 0.72;
-  const areaW = 11.88;
+  const areaX = Number.isFinite(opts?.areaX) ? opts.areaX : 0.72;
+  const areaW = Number.isFinite(opts?.areaW) ? opts.areaW : 11.88;
+  const rightEdge = embedded ? areaX + areaW - 0.04 : 12.92;
+  const leftEdge = embedded ? areaX + 0.04 : 0.38;
   const diagramH = contentH - (hasCallout ? calloutH + 0.18 : 0);
 
   const actorCount = slide.actors.length;
   const actorW = Math.min(2.05, (areaW - 0.25 * (actorCount - 1)) / actorCount);
-  const actorH = 0.64;
+  const actorH = embedded && contentH < 3.2 ? 0.52 : 0.64;
   const stepX = actorCount > 1 ? (areaW - actorW) / (actorCount - 1) : 0;
 
   const actorMap = new Map();
@@ -2654,8 +2806,8 @@ export function computeSequenceLayout(slide, topY, contentH) {
 
   const lifelineTopY = topY + actorH + 0.04;
   const lifelineBottomY = topY + diagramH - 0.12;
-  const msgAreaTop = lifelineTopY + 0.38;
-  const msgAreaH = Math.max(0.8, lifelineBottomY - msgAreaTop - 0.16);
+  const msgAreaTop = lifelineTopY + (embedded && contentH < 3.2 ? 0.28 : 0.38);
+  const msgAreaH = Math.max(0.65, lifelineBottomY - msgAreaTop - 0.16);
   const msgCount = slide.messages.length;
   const msgStepY = msgCount > 1 ? msgAreaH / (msgCount - 1) : 0;
 
@@ -2673,7 +2825,7 @@ export function computeSequenceLayout(slide, topY, contentH) {
         const loopH = Math.min(0.28, (msgStepY || 0.4) * 0.45);
         const labelText = `${idx + 1}. ${cleanLabel}`;
         const estPillW = Math.min(4.6, Math.max(1.15, visualUnits(labelText) * 0.132 + 0.40));
-        const flipLeft = (src.cx + loopW + 0.08 + estPillW > 12.92) && (src.cx - loopW - 0.08 - estPillW >= 0.38);
+        const flipLeft = (src.cx + loopW + 0.08 + estPillW > rightEdge) && (src.cx - loopW - 0.08 - estPillW >= leftEdge);
         if (flipLeft) {
           points = [
             { x: src.cx, y },
@@ -2699,27 +2851,130 @@ export function computeSequenceLayout(slide, topY, contentH) {
     return { ...msg, label: cleanLabel, number: idx + 1, src, dst, isSelf, y, points, labelPos };
   }).filter((m) => m.src && m.dst);
 
+  const rawPhases = Array.isArray(slide.phases) ? slide.phases : [];
+  const phaseBands = [];
+  for (let pi = 0; pi < rawPhases.length; pi += 1) {
+    const p = rawPhases[pi];
+    if (!p || typeof p !== 'object' || !p.title) continue;
+    const fromStep = Math.max(1, Math.min(messages.length || 1, Number(p.fromStep) || 1));
+    const toStep = Math.max(fromStep, Math.min(messages.length || 1, Number(p.toStep) || fromStep));
+    const matching = messages.filter((m) => m.number >= fromStep && m.number <= toStep);
+    if (!matching.length) continue;
+    const minMsgY = Math.min(...matching.map((m) => Math.min(...m.points.map((pt) => pt.y))));
+    const maxMsgY = Math.max(...matching.map((m) => Math.max(...m.points.map((pt) => pt.y))));
+    const bandTop = Math.max(lifelineTopY + 0.04, minMsgY - (embedded ? 0.24 : 0.30));
+    const bandBottom = Math.min(lifelineBottomY - 0.02, maxMsgY + (embedded ? 0.14 : 0.18));
+    if (bandBottom <= bandTop + 0.08) continue;
+    phaseBands.push({
+      index: pi,
+      title: p.title,
+      fromStep,
+      toStep,
+      tone: p.tone || '',
+      x: Math.max(leftEdge, areaX - 0.04),
+      y: bandTop,
+      w: Math.min(rightEdge - Math.max(leftEdge, areaX - 0.04), areaW + 0.08),
+      h: bandBottom - bandTop
+    });
+  }
+
+  // Compute merged lifeline activation intervals for active sender/receiver steps
+  const activationsByActor = new Map();
+  const addActivation = (actorId, startY, endY) => {
+    if (!actorId) return;
+    if (!activationsByActor.has(actorId)) activationsByActor.set(actorId, []);
+    activationsByActor.get(actorId).push({ startY, endY });
+  };
+  const actPad = Math.min(0.11, (msgStepY || 0.4) * 0.22);
+  for (const msg of messages) {
+    const minY = Math.min(...msg.points.map((pt) => pt.y));
+    const maxY = Math.max(...msg.points.map((pt) => pt.y));
+    addActivation(msg.src.id, Math.max(lifelineTopY, minY - actPad), Math.min(lifelineBottomY, maxY + actPad));
+    if (msg.dst.id !== msg.src.id) {
+      addActivation(msg.dst.id, Math.max(lifelineTopY, minY - actPad), Math.min(lifelineBottomY, maxY + actPad));
+    }
+  }
+  const activations = [];
+  const mergeGap = Math.max(0.16, (msgStepY || 0.4) * 0.55);
+  for (const actor of actors) {
+    const spans = (activationsByActor.get(actor.id) || []).sort((a, b) => a.startY - b.startY);
+    const merged = [];
+    for (const sp of spans) {
+      const prev = merged[merged.length - 1];
+      if (prev && sp.startY <= prev.endY + mergeGap) {
+        prev.endY = Math.max(prev.endY, sp.endY);
+      } else {
+        merged.push({ ...sp });
+      }
+    }
+    for (const sp of merged) {
+      activations.push({
+        actorId: actor.id,
+        x: actor.cx - 0.055,
+        y: sp.startY,
+        w: 0.11,
+        h: Math.max(0.16, sp.endY - sp.startY),
+        tone: actor.tone || ''
+      });
+    }
+  }
+
   return {
     actors,
     lifelineTopY,
     lifelineBottomY,
     messages,
+    phaseBands,
+    activations,
     calloutBox: hasCallout ? { x: areaX, y: topY + diagramH + 0.18, w: areaW, h: calloutH } : null
   };
 }
 
-export function renderSequenceToPptx(slideObj, slide, deck, topY, contentH) {
+export function renderSequenceToPptx(slideObj, slide, deck, topY, contentH, opts = {}) {
   const { theme } = deck;
-  const layout = computeSequenceLayout(slide, topY, contentH);
+  const embedded = Boolean(opts?.embedded);
+  const layout = computeSequenceLayout(slide, topY, contentH, opts);
+  const areaX = Number.isFinite(opts?.areaX) ? opts.areaX : 0.72;
+  const areaW = Number.isFinite(opts?.areaW) ? opts.areaW : 11.88;
+  const minPillX = embedded ? areaX + 0.02 : 0.38;
+  const maxPillRight = embedded ? areaX + areaW - 0.02 : 12.95;
+  const cjk = fontCjkOf(theme);
 
-  // 1. Lifelines first
+  // 0. Optional phase grouping bands behind lifelines
+  for (const band of layout.phaseBands || []) {
+    const bTone = resolveDiagramTone(band.tone || 'neutral', theme, band.index);
+    const fillHex = theme.isDark ? mixHex(theme.surface, bTone.stroke, 0.10) : mixHex(theme.bg, bTone.fill, 0.55);
+    slideObj.addShape('roundRect', {
+      x: band.x, y: band.y, w: band.w, h: band.h, rectRadius: 0.05,
+      fill: { color: fillHex },
+      line: { color: mixHex(theme.border, bTone.stroke, 0.45), width: 0.85, dashType: 'dash' }
+    });
+    const badgeW = Math.min(2.1, Math.max(0.68, visualUnits(band.title) * 0.11 + 0.22));
+    slideObj.addShape('roundRect', {
+      x: band.x + 0.06, y: band.y + 0.04, w: badgeW, h: 0.19, rectRadius: 0.04,
+      fill: { color: bTone.stroke }, line: { type: 'none' }
+    });
+    slideObj.addText(band.title, {
+      x: band.x + 0.09, y: band.y + 0.04, w: badgeW - 0.06, h: 0.19,
+      fontFace: cjk, fontSize: 7.2, bold: true, color: onColorFor(bTone.stroke), align: 'center', valign: 'middle', margin: 0
+    });
+  }
+
+  // 1. Lifelines & activation bars
   for (const actor of layout.actors) {
     addPptxSegment(slideObj, actor.cx, layout.lifelineTopY, actor.cx, layout.lifelineBottomY, {
       color: theme.border, width: 1.2, dashType: 'dash'
     });
   }
+  for (const act of layout.activations || []) {
+    const aTone = resolveDiagramTone(act.tone || 'secondary', theme, 0);
+    slideObj.addShape('rect', {
+      x: act.x, y: act.y, w: act.w, h: act.h,
+      fill: { color: theme.isDark ? mixHex(theme.surfaceAlt, aTone.stroke, 0.35) : aTone.fill },
+      line: { color: aTone.stroke, width: 0.75 }
+    });
+  }
 
-  const cjk = fontCjkOf(theme);
   const actorBox = diagramBoxShape(deck, 0.08);
   const cbBox = diagramBoxShape(deck, 0.06);
 
@@ -2761,7 +3016,7 @@ export function renderSequenceToPptx(slideObj, slide, deck, topY, contentH) {
     const rawPillX = msg.labelPos.align === 'left'
       ? msg.labelPos.x
       : (msg.labelPos.align === 'right' ? msg.labelPos.x - pillW : msg.labelPos.x - pillW / 2);
-    const pillX = Math.max(0.38, Math.min(12.95 - pillW, rawPillX));
+    const pillX = Math.max(minPillX, Math.min(maxPillRight - pillW, rawPillX));
     const pillY = msg.labelPos.y - pillH / 2 - (needsCompactFont && !msg.isSelf ? 0.03 : 0);
     slideObj.addShape('roundRect', {
       x: pillX, y: pillY, w: pillW, h: pillH, rectRadius: 0.12,
@@ -2774,41 +3029,56 @@ export function renderSequenceToPptx(slideObj, slide, deck, topY, contentH) {
   }
 
   if (layout.calloutBox) {
-    const cb = layout.calloutBox;
-    slideObj.addShape(cbBox.shape, {
-      x: cb.x, y: cb.y, w: cb.w, h: cb.h, ...cbBox.extra,
-      fill: { color: theme.surfaceAlt }, line: { color: theme.border, width: 1 }
-    });
-    slideObj.addShape('rect', {
-      x: cb.x, y: cb.y + 0.08, w: 0.07, h: cb.h - 0.16,
-      fill: { color: theme.accent }, line: { type: 'none' }
-    });
-    slideObj.addText(slide.callout, {
-      x: cb.x + 0.22, y: cb.y + 0.08, w: cb.w - 0.36, h: cb.h - 0.16,
-      fontFace: cjk, fontSize: 12, color: theme.title, valign: 'middle', margin: 0
-    });
+    renderDiagramCalloutPptx(slideObj, layout.calloutBox, slide.callout, theme, cbBox);
   }
 }
 
-export function renderSequenceHtml(slide, deck, topIn, contentHIn, { inToPx, box }) {
+export function renderSequenceHtml(slide, deck, topIn, contentHIn, { inToPx, box }, opts = {}) {
   const { theme } = deck;
-  const layout = computeSequenceLayout(slide, topIn, contentHIn);
+  const embedded = Boolean(opts?.embedded);
+  const layout = computeSequenceLayout(slide, topIn, contentHIn, opts);
+  const idSuffix = opts?.zoneId ? `-${opts.zoneId}` : '';
+  const areaX = Number.isFinite(opts?.areaX) ? opts.areaX : 0.72;
+  const areaW = Number.isFinite(opts?.areaW) ? opts.areaW : 11.88;
+  const minLeftPx = embedded ? areaX * (1280 / 13.333) + 4 : 36;
+  const maxRightPx = embedded ? (areaX + areaW) * (1280 / 13.333) - 4 : 1244;
   const scaleX = 1280 / 13.333;
   const scaleY = 720 / 7.5;
   const parts = [];
 
   const defs = [];
+  const underLayer = [];
   const lines = [];
   const labels = [];
 
+  for (const band of layout.phaseBands || []) {
+    const bTone = resolveDiagramTone(band.tone || 'neutral', theme, band.index);
+    const fillHex = theme.isDark ? mixHex(theme.surface, bTone.stroke, 0.10) : mixHex(theme.bg, bTone.fill, 0.55);
+    const bx = band.x * scaleX;
+    const by = band.y * scaleY;
+    const bw = band.w * scaleX;
+    const bh = band.h * scaleY;
+    const badgeW = Math.min(200, Math.max(64, Math.round(visualUnits(band.title) * 10.6 + 20)));
+    underLayer.push(`<g>
+      <rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="6" fill="${hexCss(fillHex)}" stroke="${hexCss(mixHex(theme.border, bTone.stroke, 0.45))}" stroke-width="1" stroke-dasharray="5 4"/>
+      <rect x="${(bx + 6).toFixed(1)}" y="${(by + 4).toFixed(1)}" width="${badgeW}" height="18" rx="4" fill="${hexCss(bTone.stroke)}"/>
+      <text x="${(bx + 6 + badgeW / 2).toFixed(1)}" y="${(by + 16.5).toFixed(1)}" text-anchor="middle" fill="${hexCss(onColorFor(bTone.stroke))}" font-size="10.2" font-weight="700">${escapeHtml(band.title)}</text>
+    </g>`);
+  }
+
   for (const actor of layout.actors) {
     lines.push(`<line x1="${(actor.cx * scaleX).toFixed(1)}" y1="${(layout.lifelineTopY * scaleY).toFixed(1)}" x2="${(actor.cx * scaleX).toFixed(1)}" y2="${(layout.lifelineBottomY * scaleY).toFixed(1)}" stroke="${hexCss(theme.border)}" stroke-width="1.8" stroke-dasharray="6 5"/>`);
+  }
+  for (const act of layout.activations || []) {
+    const aTone = resolveDiagramTone(act.tone || 'secondary', theme, 0);
+    const fillHex = theme.isDark ? mixHex(theme.surfaceAlt, aTone.stroke, 0.35) : aTone.fill;
+    lines.push(`<rect x="${(act.x * scaleX).toFixed(1)}" y="${(act.y * scaleY).toFixed(1)}" width="${(act.w * scaleX).toFixed(1)}" height="${(act.h * scaleY).toFixed(1)}" rx="2" fill="${hexCss(fillHex)}" stroke="${hexCss(aTone.stroke)}" stroke-width="1"/>`);
   }
 
   const defaultEdgeColor = defaultEdgeColorOf(theme);
   layout.messages.forEach((msg, idx) => {
     const color = msg.tone ? resolveDiagramTone(msg.tone, theme).stroke : (msg.style === 'dashed' ? theme.muted : defaultEdgeColor);
-    const markerId = `seq-arr-${slide.index}-${idx}`;
+    const markerId = `seq-arr-${slide.index}${idSuffix}-${idx}`;
     defs.push(svgMarkerDef(markerId, color));
     lines.push(svgPolyline(msg.points, { color, width: 2.2, dashed: msg.style === 'dashed', markerId, bidirectional: Boolean(msg.bidirectional), scaleX, scaleY }));
     const text = `${msg.number}. ${msg.label}`;
@@ -2816,7 +3086,7 @@ export function renderSequenceHtml(slide, deck, topIn, contentHIn, { inToPx, box
     const rawLeft = msg.labelPos.align === 'left'
       ? msg.labelPos.x * scaleX
       : (msg.labelPos.align === 'right' ? msg.labelPos.x * scaleX - w : msg.labelPos.x * scaleX - w / 2);
-    const rectLeft = Math.max(36, Math.min(1244 - w, rawLeft));
+    const rectLeft = Math.max(minLeftPx, Math.min(maxRightPx - w, rawLeft));
     const cx = rectLeft + w / 2;
     const cy = msg.labelPos.y * scaleY;
     labels.push(`<g>
@@ -2825,6 +3095,9 @@ export function renderSequenceHtml(slide, deck, topIn, contentHIn, { inToPx, box
     </g>`);
   });
 
+  if (underLayer.length) {
+    parts.push(`<svg class="diag-overlay under" viewBox="0 0 1280 720" width="1280" height="720">${underLayer.join('')}</svg>`);
+  }
   parts.push(`<svg class="diag-overlay" viewBox="0 0 1280 720" width="1280" height="720"><defs>${defs.join('')}</defs>${lines.join('')}${labels.join('')}</svg>`);
 
   for (const actor of layout.actors) {
@@ -2835,9 +3108,731 @@ export function renderSequenceHtml(slide, deck, topIn, contentHIn, { inToPx, box
   }
 
   if (layout.calloutBox) {
-    const cb = layout.calloutBox;
-    parts.push(box('seq-callout', cb.x, cb.y, cb.w, cb.h, 'padding:10px 18px;border-left:5px solid var(--accent);background:var(--surface-alt);display:flex;align-items:center;',
-      `<div class="body-sm" style="margin:0;color:var(--title);">${escapeHtml(slide.callout)}</div>`));
+    parts.push(renderDiagramCalloutHtml('seq-callout', layout.calloutBox, slide.callout, theme, box));
+  }
+
+  return parts.join('');
+}
+
+// =========================================================================
+// 3B. HORIZONTAL DOMAIN TOPOLOGY / AS-IS -> TO-BE DIAGRAM ENGINE
+// =========================================================================
+
+const topologyNodeWeight = (node) => {
+  const bulletsCount = Array.isArray(node.bullets) ? Math.min(4, node.bullets.length) : 0;
+  const detailLines = node.detail ? Math.max(1, Math.min(2, Math.ceil(visualUnits(node.detail) / 22))) : 0;
+  return 1.0 + detailLines * 0.55 + bulletsCount * 0.62 + (node.badge || node.status ? 0.30 : 0);
+};
+
+const topologyBorderSemantic = (node, theme) => {
+  const statusStr = String(node.status || '');
+  if (node.emphasis || /新建|新增|核心|重点|new|core|target/iu.test(statusStr)) {
+    return { color: theme.accent, width: 1.9, widthPx: 2.2, pillColor: theme.accent };
+  }
+  if (/改造|升级|演进|to-be|upgrade|refactor|enhance/iu.test(statusStr) || node.tone === 'secondary') {
+    const col = theme.accentSecondary || theme.title;
+    return { color: col, width: 1.6, widthPx: 2.0, pillColor: col };
+  }
+  if (node.tone && node.tone !== 'neutral') {
+    const col = resolveDiagramTone(node.tone, theme).stroke;
+    return { color: col, width: 1.5, widthPx: 1.8, pillColor: col };
+  }
+  return { color: theme.border, width: 0.95, widthPx: 1.2, pillColor: theme.muted };
+};
+
+export function computeTopologyLayout(slide, topY, contentH, opts = {}) {
+  const embedded = Boolean(opts?.embedded);
+  const areaX = Number.isFinite(opts?.areaX) ? opts.areaX : 0.72;
+  const areaW = Number.isFinite(opts?.areaW) ? opts.areaW : 11.88;
+  const hasLegend = Array.isArray(slide.legend) && slide.legend.length > 0;
+  const hasCallout = Boolean(slide.callout) && !embedded;
+  const hasBottomBar = Boolean(slide.bottomBar);
+  const stages = Array.isArray(slide.stages) ? slide.stages : [];
+  const stageCount = Math.max(1, stages.length);
+  const rawEdges = Array.isArray(slide.edges) ? slide.edges : [];
+
+  const legendH = hasLegend ? (embedded ? 0.22 : 0.26) : 0;
+  const legendGap = hasLegend ? 0.06 : 0;
+  const calloutH = hasCallout ? 0.58 : 0;
+  const calloutGap = hasCallout ? 0.14 : 0;
+  const mainTopY = topY + legendH + legendGap;
+  const mainAvailH = Math.max(1.2, contentH - (hasLegend ? legendH + legendGap : 0) - (hasCallout ? calloutH + calloutGap : 0));
+
+  const bottomBarH = hasBottomBar
+    ? Math.min(embedded ? 0.86 : 1.04, Math.max(0.58, mainAvailH * (Array.isArray(slide.bottomBar.nodes) && slide.bottomBar.nodes.length ? 0.25 : 0.20)))
+    : 0;
+  // Pre-count skip-stage return edges so concentric outer corridors never cut through stage borders
+  const idToStageIdx = new Map();
+  stages.forEach((st, sIdx) => {
+    if (st.id) idToStageIdx.set(st.id, sIdx);
+    for (const n of Array.isArray(st.nodes) ? st.nodes : []) {
+      if (n.id) idToStageIdx.set(n.id, sIdx);
+    }
+  });
+  const skipEdgeIndices = [];
+  rawEdges.forEach((edge, idx) => {
+    const sLi = idToStageIdx.get(edge.from);
+    const dLi = idToStageIdx.get(edge.to);
+    if (typeof sLi === 'number' && typeof dLi === 'number' && Math.abs(dLi - sLi) > 1) {
+      skipEdgeIndices.push({ idx, span: Math.abs(dLi - sLi) });
+    }
+  });
+  skipEdgeIndices.sort((a, b) => a.span - b.span || a.idx - b.idx);
+  const skipSlotByIdx = new Map(skipEdgeIndices.map((item, slot) => [item.idx, slot]));
+  const skipCount = skipEdgeIndices.length;
+
+  const bottomBarGap = hasBottomBar
+    ? (rawEdges.length || skipCount ? Math.max(embedded ? 0.28 : 0.34, skipCount > 1 ? 0.28 + (skipCount - 1) * 0.20 : 0) : 0.16)
+    : 0;
+  const skipCorridorReserve = !hasBottomBar && skipCount > 0
+    ? Math.min(0.76, 0.32 + (skipCount - 1) * 0.22)
+    : 0;
+  const stagesH = Math.max(0.95, mainAvailH - (hasBottomBar ? bottomBarH + bottomBarGap : skipCorridorReserve));
+
+  const hasLabeledEdges = rawEdges.some((e) => Boolean(e.label));
+  const stageGap = stageCount <= 1
+    ? 0
+    : (stageCount === 2
+      ? (hasLabeledEdges ? Math.min(0.68, areaW * 0.07) : Math.min(0.46, areaW * 0.045))
+      : (hasLabeledEdges ? (embedded ? 0.40 : 0.48) : (embedded ? 0.24 : 0.32)));
+
+  const weights = stages.map((st) => (Number.isFinite(st.weight) && st.weight > 0 ? st.weight : 1));
+  const weightSum = weights.reduce((a, b) => a + b, 0) || 1;
+  const usableStagesW = Math.max(1.2, areaW - stageGap * (stageCount - 1));
+
+  const entityMap = new Map();
+  let curX = areaX;
+
+  const placedStages = stages.map((stage, sIdx) => {
+    const sw = (usableStagesW * weights[sIdx]) / weightSum;
+    const sx = curX;
+    curX += sw + stageGap;
+
+    const headerH = stage.subtitle ? (embedded && stagesH < 2.2 ? 0.42 : 0.50) : (embedded && stagesH < 2.2 ? 0.32 : 0.38);
+    const padX = embedded ? 0.10 : 0.14;
+    const padTop = 0.09;
+    const padBot = 0.10;
+    const innerX = sx + padX;
+    const innerW = Math.max(0.6, sw - padX * 2);
+    const innerY = mainTopY + headerH + padTop;
+    const innerH = Math.max(0.45, stagesH - headerH - padTop - padBot);
+
+    const nodes = Array.isArray(stage.nodes) ? stage.nodes : [];
+    const nodeCount = nodes.length;
+    const hasBullets = nodes.some((n) => Array.isArray(n.bullets) && n.bullets.length > 0);
+    const cols = Number.isInteger(stage.columns) && stage.columns >= 1
+      ? Math.min(Math.max(1, nodeCount), stage.columns)
+      : (!hasBullets && nodeCount >= 4 && sw >= 3.3 ? 2 : 1);
+    const rows = Math.max(1, Math.ceil(nodeCount / cols));
+    const colGap = cols >= 2 ? 0.10 : 0;
+    const rowGap = rows >= 4 ? 0.07 : (rows >= 3 ? 0.09 : 0.12);
+    const availRowsH = Math.max(0.28, innerH - rowGap * (rows - 1));
+
+    const rowWeights = [];
+    for (let r = 0; r < rows; r += 1) {
+      let rw = 1;
+      for (let c = 0; c < cols; c += 1) {
+        const n = nodes[r * cols + c];
+        if (n) rw = Math.max(rw, topologyNodeWeight(n));
+      }
+      rowWeights.push(rw);
+    }
+    const rowWeightSum = rowWeights.reduce((a, b) => a + b, 0) || 1;
+    let ny = innerY;
+    const placedNodes = [];
+    for (let r = 0; r < rows; r += 1) {
+      const rh = (availRowsH * rowWeights[r]) / rowWeightSum;
+      const itemsInRow = r === rows - 1 ? nodeCount - r * cols : cols;
+      const nw = (innerW - colGap * (Math.max(1, itemsInRow) - 1)) / Math.max(1, itemsInRow);
+      for (let c = 0; c < itemsInRow; c += 1) {
+        const node = nodes[r * cols + c];
+        const nx = innerX + c * (nw + colGap);
+        const placed = {
+          ...node,
+          stageIndex: sIdx,
+          stageId: stage.id,
+          x: nx,
+          y: ny,
+          w: nw,
+          h: rh,
+          cx: nx + nw / 2,
+          cy: ny + rh / 2
+        };
+        if (node.id) entityMap.set(node.id, placed);
+        placedNodes.push(placed);
+      }
+      ny += rh + rowGap;
+    }
+
+    const stageBox = {
+      ...stage,
+      stageIndex: sIdx,
+      x: sx,
+      y: mainTopY,
+      w: sw,
+      h: stagesH,
+      headerH,
+      cx: sx + sw / 2,
+      cy: mainTopY + stagesH / 2,
+      nodes: placedNodes,
+      isStage: true
+    };
+    if (stage.id) entityMap.set(stage.id, stageBox);
+    return stageBox;
+  });
+
+  let bottomBarBox = null;
+  if (hasBottomBar) {
+    const bb = slide.bottomBar;
+    const bbY = mainTopY + stagesH + bottomBarGap;
+    const bbNodes = Array.isArray(bb.nodes) ? bb.nodes : [];
+    const bbHeaderH = bbNodes.length > 0 ? 0.28 : 0;
+    const bbInnerX = areaX + 0.14;
+    const bbInnerW = areaW - 0.28;
+    const bbGapX = 0.14;
+    const bbNodeW = bbNodes.length > 0 ? (bbInnerW - bbGapX * (bbNodes.length - 1)) / bbNodes.length : 0;
+    const bbNodeY = bbY + bbHeaderH + 0.06;
+    const bbNodeH = Math.max(0.26, bottomBarH - bbHeaderH - 0.13);
+    const placedBbNodes = bbNodes.map((n, idx) => {
+      const nx = bbInnerX + idx * (bbNodeW + bbGapX);
+      const placed = {
+        ...n,
+        isBottomNode: true,
+        x: nx,
+        y: bbNodeY,
+        w: bbNodeW,
+        h: bbNodeH,
+        cx: nx + bbNodeW / 2,
+        cy: bbNodeY + bbNodeH / 2
+      };
+      if (n.id) entityMap.set(n.id, placed);
+      return placed;
+    });
+    bottomBarBox = {
+      ...bb,
+      x: areaX,
+      y: bbY,
+      w: areaW,
+      h: bottomBarH,
+      headerH: bbHeaderH,
+      cx: areaX + areaW / 2,
+      cy: bbY + bottomBarH / 2,
+      nodes: placedBbNodes,
+      isBottomBar: true
+    };
+    if (bb.id) entityMap.set(bb.id, bottomBarBox);
+  }
+
+  // Orthogonal routing across stages, within stages, and to/from bottomBar with port spreading & pill de-confliction
+  const horizontalBuckets = new Map();
+  const verticalBuckets = new Map();
+  const resolved = [];
+  rawEdges.forEach((edge, idx) => {
+    const src = entityMap.get(edge.from);
+    const dst = entityMap.get(edge.to);
+    if (!src || !dst) return;
+    const slot = { edge, idx, src, dst, srcX: src.cx, srcY: src.cy, dstX: dst.cx, dstY: dst.cy };
+    const slotIdx = resolved.length;
+    resolved.push(slot);
+    const touchesBottom = Boolean(src.isBottomBar || src.isBottomNode || dst.isBottomBar || dst.isBottomNode);
+    const sameStage = !touchesBottom && typeof src.stageIndex === 'number' && src.stageIndex === dst.stageIndex;
+    if (touchesBottom || sameStage) {
+      const goingDown = src.cy <= dst.cy;
+      const sKey = `${edge.from}:${goingDown ? 'bottom' : 'top'}`;
+      const dKey = `${edge.to}:${goingDown ? 'top' : 'bottom'}`;
+      if (!verticalBuckets.has(sKey)) verticalBuckets.set(sKey, []);
+      if (!verticalBuckets.has(dKey)) verticalBuckets.set(dKey, []);
+      verticalBuckets.get(sKey).push({ slotIdx, isSrc: true, otherX: dst.cx });
+      verticalBuckets.get(dKey).push({ slotIdx, isSrc: false, otherX: src.cx });
+    } else {
+      const leftToRight = src.cx <= dst.cx;
+      const sKey = `${edge.from}:${leftToRight ? 'right' : 'left'}`;
+      const dKey = `${edge.to}:${leftToRight ? 'left' : 'right'}`;
+      if (!horizontalBuckets.has(sKey)) horizontalBuckets.set(sKey, []);
+      if (!horizontalBuckets.has(dKey)) horizontalBuckets.set(dKey, []);
+      horizontalBuckets.get(sKey).push({ slotIdx, isSrc: true, otherY: dst.cy });
+      horizontalBuckets.get(dKey).push({ slotIdx, isSrc: false, otherY: src.cy });
+    }
+  });
+
+  for (const list of horizontalBuckets.values()) {
+    if (list.length <= 1) continue;
+    list.sort((a, b) => a.otherY - b.otherY || a.slotIdx - b.slotIdx);
+    list.forEach((item, pos) => {
+      const slot = resolved[item.slotIdx];
+      const entity = item.isSrc ? slot.src : slot.dst;
+      const frac = 0.28 + (0.44 * pos) / (list.length - 1);
+      const py = entity.y + entity.h * frac;
+      if (item.isSrc) slot.srcY = py;
+      else slot.dstY = py;
+    });
+  }
+  for (const list of verticalBuckets.values()) {
+    if (list.length <= 1) continue;
+    list.sort((a, b) => a.otherX - b.otherX || a.slotIdx - b.slotIdx);
+    list.forEach((item, pos) => {
+      const slot = resolved[item.slotIdx];
+      const entity = item.isSrc ? slot.src : slot.dst;
+      const frac = 0.24 + (0.52 * pos) / (list.length - 1);
+      const px = entity.x + entity.w * frac;
+      if (item.isSrc) slot.srcX = px;
+      else slot.dstX = px;
+    });
+  }
+
+  const placedLabels = [];
+  const edges = resolved.map((slot) => {
+    const { edge, idx, src, dst } = slot;
+    const touchesBottom = Boolean(src.isBottomBar || src.isBottomNode || dst.isBottomBar || dst.isBottomNode);
+    const sameStage = !touchesBottom && typeof src.stageIndex === 'number' && src.stageIndex === dst.stageIndex;
+    let points;
+    let labelPos;
+    if (touchesBottom) {
+      const goingDown = src.cy <= dst.cy;
+      const y1 = goingDown ? src.y + src.h : src.y;
+      const y2 = goingDown ? dst.y : dst.y + dst.h;
+      const gapMidY = bottomBarBox ? (mainTopY + stagesH + bottomBarBox.y) / 2 : (y1 + y2) / 2;
+      if (Math.abs(slot.srcX - slot.dstX) < 0.08) {
+        points = [{ x: slot.srcX, y: y1 }, { x: slot.srcX, y: y2 }];
+        labelPos = { x: slot.srcX, y: gapMidY };
+      } else {
+        points = [
+          { x: slot.srcX, y: y1 },
+          { x: slot.srcX, y: gapMidY },
+          { x: slot.dstX, y: gapMidY },
+          { x: slot.dstX, y: y2 }
+        ];
+        labelPos = { x: (slot.srcX + slot.dstX) / 2, y: gapMidY };
+      }
+    } else if (sameStage) {
+      const goingDown = src.cy <= dst.cy;
+      const y1 = goingDown ? src.y + src.h : src.y;
+      const y2 = goingDown ? dst.y : dst.y + dst.h;
+      points = [{ x: slot.srcX, y: y1 }, { x: slot.dstX, y: y2 }];
+      labelPos = { x: (slot.srcX + slot.dstX) / 2, y: (y1 + y2) / 2 };
+    } else {
+      const leftToRight = src.cx <= dst.cx;
+      const x1 = leftToRight ? src.x + src.w : src.x;
+      const x2 = leftToRight ? dst.x : dst.x + dst.w;
+      const srcStage = !src.isStage && typeof src.stageIndex === 'number' ? placedStages[src.stageIndex] : null;
+      const dstStage = !dst.isStage && typeof dst.stageIndex === 'number' ? placedStages[dst.stageIndex] : null;
+      const span = srcStage && dstStage ? Math.abs(dstStage.stageIndex - srcStage.stageIndex) : 1;
+      const midX = span === 1 && srcStage && dstStage
+        ? (leftToRight ? (srcStage.x + srcStage.w + dstStage.x) / 2 : (dstStage.x + dstStage.w + srcStage.x) / 2)
+        : (x1 + x2) / 2;
+      if (span > 1) {
+        const skipSlot = skipSlotByIdx.get(idx) ?? 0;
+        const corridorY = hasBottomBar
+          ? mainTopY + stagesH + (skipCount > 1
+            ? bottomBarGap * (0.26 + (0.48 * skipSlot) / (skipCount - 1))
+            : bottomBarGap * 0.48)
+          : mainTopY + stagesH + 0.16 + skipSlot * 0.22;
+        points = [
+          { x: src.cx, y: src.y + src.h },
+          { x: src.cx, y: corridorY },
+          { x: dst.cx, y: corridorY },
+          { x: dst.cx, y: dst.y + dst.h }
+        ];
+        labelPos = { x: (src.cx + dst.cx) / 2, y: corridorY };
+      } else if (Math.abs(slot.srcY - slot.dstY) < 0.08) {
+        points = [{ x: x1, y: slot.srcY }, { x: x2, y: slot.dstY }];
+        labelPos = { x: midX, y: slot.srcY - 0.16 };
+      } else {
+        points = [
+          { x: x1, y: slot.srcY },
+          { x: midX, y: slot.srcY },
+          { x: midX, y: slot.dstY },
+          { x: x2, y: slot.dstY }
+        ];
+        labelPos = { x: midX, y: (slot.srcY + slot.dstY) / 2 };
+      }
+    }
+
+    if (edge.label && labelPos) {
+      const pillW = estimateEdgePillW(edge.label, true);
+      const pillH = 0.20;
+      let lx = labelPos.x;
+      let ly = labelPos.y;
+      const collides = (cx, cy) => placedLabels.some((r) => (
+        Math.abs(cx - r.cx) < (pillW + r.w) / 2 + 0.05 && Math.abs(cy - r.cy) < (pillH + r.h) / 2 + 0.04
+      ));
+      if (collides(lx, ly)) {
+        for (const dy of [-0.24, 0.24, -0.46, 0.46]) {
+          if (!collides(lx, ly + dy)) {
+            ly += dy;
+            break;
+          }
+        }
+      }
+      labelPos = { x: lx, y: ly };
+      placedLabels.push({ cx: lx, cy: ly, w: pillW, h: pillH });
+    }
+
+    return { ...edge, index: idx, points, labelPos };
+  });
+
+  // Synthesize subtle internal sub-pipeline arrows inside stages that opt into stage.internalFlow
+  const explicitSameStagePairs = new Set(
+    rawEdges
+      .filter((e) => {
+        const s = entityMap.get(e.from);
+        const d = entityMap.get(e.to);
+        return s && d && typeof s.stageIndex === 'number' && s.stageIndex === d.stageIndex;
+      })
+      .map((e) => `${e.from}->${e.to}`)
+  );
+  for (const stage of placedStages) {
+    const flow = String(stage.internalFlow || '').toLowerCase();
+    if (!flow || flow === 'none' || stage.nodes.length < 2) continue;
+    for (let ni = 0; ni < stage.nodes.length - 1; ni += 1) {
+      const a = stage.nodes[ni];
+      const b = stage.nodes[ni + 1];
+      if (explicitSameStagePairs.has(`${a.id}->${b.id}`) || explicitSameStagePairs.has(`${b.id}->${a.id}`)) continue;
+      const sameCol = Math.abs(a.cx - b.cx) < 0.15;
+      const sameRow = Math.abs(a.cy - b.cy) < 0.15;
+      if ((flow === 'down' || flow === 'vertical') && sameCol && b.y > a.y + a.h) {
+        edges.push({
+          from: a.id,
+          to: b.id,
+          label: '',
+          style: 'solid',
+          tone: stage.tone && stage.tone !== 'neutral' ? stage.tone : '',
+          internal: true,
+          index: edges.length,
+          points: [{ x: a.cx, y: a.y + a.h }, { x: b.cx, y: b.y }],
+          labelPos: { x: a.cx, y: (a.y + a.h + b.y) / 2 }
+        });
+      } else if (flow === 'right' && sameRow && b.x > a.x + a.w) {
+        edges.push({
+          from: a.id,
+          to: b.id,
+          label: '',
+          style: 'solid',
+          tone: stage.tone && stage.tone !== 'neutral' ? stage.tone : '',
+          internal: true,
+          index: edges.length,
+          points: [{ x: a.x + a.w, y: a.cy }, { x: b.x, y: b.cy }],
+          labelPos: { x: (a.x + a.w + b.x) / 2, y: a.cy }
+        });
+      }
+    }
+  }
+
+  return {
+    stages: placedStages,
+    bottomBarBox,
+    edges,
+    legendBox: hasLegend ? { x: areaX, y: topY, w: areaW, h: legendH } : null,
+    calloutBox: hasCallout ? { x: areaX, y: topY + contentH - calloutH, w: areaW, h: calloutH } : null
+  };
+}
+
+export function renderTopologyToPptx(slideObj, slide, deck, topY, contentH, opts = {}) {
+  const { theme } = deck;
+  const embedded = Boolean(opts?.embedded);
+  const layout = computeTopologyLayout(slide, topY, contentH, opts);
+  const areaX = Number.isFinite(opts?.areaX) ? opts.areaX : 0.72;
+  const areaW = Number.isFinite(opts?.areaW) ? opts.areaW : 11.88;
+  const cjk = fontCjkOf(theme);
+  const stageBoxShape = diagramBoxShape(deck, 0.06);
+  const cardBoxShape = diagramBoxShape(deck, 0.05);
+  const labelBounds = embedded ? { minX: areaX + 0.02, maxX: areaX + areaW - 0.02, minY: topY, maxY: topY + contentH } : null;
+
+  // 0. Legend strip
+  if (layout.legendBox && Array.isArray(slide.legend) && slide.legend.length > 0) {
+    const lb = layout.legendBox;
+    const items = slide.legend.map((entry) => ({
+      ...entry,
+      w: Math.min(2.3, Math.max(0.85, visualUnits(entry.label) * 0.11 + 0.36))
+    }));
+    const gap = 0.16;
+    const totalW = items.reduce((a, b) => a + b.w, 0) + gap * Math.max(0, items.length - 1);
+    let lx = lb.x + lb.w - totalW;
+    for (const item of items) {
+      const styleKey = String(item.style || '').toLowerCase();
+      const tone = resolveDiagramTone(item.tone || (styleKey === 'emphasis' ? 'accent' : (styleKey === 'evolution' ? 'secondary' : 'neutral')), theme, 0);
+      if (styleKey === 'dashed') {
+        addPptxSegment(slideObj, lx, lb.y + lb.h / 2, lx + 0.22, lb.y + lb.h / 2, { color: tone.stroke, width: 1.5, dashType: 'dash', endArrow: true });
+      } else {
+        const bw = styleKey === 'emphasis' ? 1.8 : (styleKey === 'evolution' ? 1.5 : 0.9);
+        slideObj.addShape('rect', {
+          x: lx, y: lb.y + (lb.h - 0.13) / 2, w: 0.18, h: 0.13,
+          fill: { color: theme.surface },
+          line: { color: styleKey === 'baseline' ? theme.border : tone.stroke, width: bw }
+        });
+      }
+      slideObj.addText(item.label, {
+        x: lx + (styleKey === 'dashed' ? 0.25 : 0.22), y: lb.y, w: item.w - 0.24, h: lb.h,
+        fontFace: cjk, fontSize: 8.2, bold: true, color: theme.muted, align: 'left', valign: 'middle', margin: 0
+      });
+      lx += item.w + gap;
+    }
+  }
+
+  // 1. Horizontal stage domain containers + inner module cards
+  for (const stage of layout.stages) {
+    const sTone = resolveDiagramTone(stage.tone || 'neutral', theme, stage.stageIndex);
+    const stageBg = theme.isDark ? mixHex(theme.surface, sTone.stroke, 0.08) : (stage.tone && stage.tone !== 'neutral' ? mixHex('FFFFFF', sTone.fill, 0.36) : theme.surfaceAlt);
+    const stageBorder = stage.tone && stage.tone !== 'neutral' ? mixHex(theme.border, sTone.stroke, 0.45) : theme.border;
+    slideObj.addShape(stageBoxShape.shape, {
+      x: stage.x, y: stage.y, w: stage.w, h: stage.h, ...stageBoxShape.extra,
+      fill: { color: stageBg },
+      line: { color: stageBorder, width: 1.15, dashType: stage.borderStyle === 'solid' ? 'solid' : 'dash' }
+    });
+    const headFill = theme.isDark ? mixHex(theme.surfaceAlt, sTone.stroke, 0.22) : (stage.tone && stage.tone !== 'neutral' ? sTone.fill : mixHex(theme.surfaceAlt, theme.border, 0.28));
+    slideObj.addShape('rect', {
+      x: stage.x + 0.01, y: stage.y + 0.01, w: stage.w - 0.02, h: stage.headerH - 0.01,
+      fill: { color: headFill }, line: { type: 'none' }
+    });
+    slideObj.addShape('rect', {
+      x: stage.x + 0.01, y: stage.y + 0.01, w: stage.w - 0.02, h: 0.032,
+      fill: { color: stage.tone && stage.tone !== 'neutral' ? sTone.stroke : theme.accentSecondary }, line: { type: 'none' }
+    });
+    const badgeW = stage.badge ? Math.min(0.80, Math.max(0.32, visualUnits(stage.badge) * 0.10 + 0.14)) : 0;
+    const textLeft = stage.x + 0.10 + (badgeW ? badgeW + 0.06 : 0);
+    if (stage.badge) {
+      const bColor = stage.tone && stage.tone !== 'neutral' ? sTone.stroke : theme.accentSecondary;
+      slideObj.addShape('roundRect', {
+        x: stage.x + 0.08, y: stage.y + (stage.subtitle ? 0.09 : (stage.headerH - 0.19) / 2), w: badgeW, h: 0.19, rectRadius: 0.05,
+        fill: { color: bColor }, line: { type: 'none' }
+      });
+      slideObj.addText(stage.badge, {
+        x: stage.x + 0.10, y: stage.y + (stage.subtitle ? 0.09 : (stage.headerH - 0.19) / 2), w: badgeW - 0.04, h: 0.19,
+        fontFace: cjk, fontSize: 7.2, bold: true, color: onColorFor(bColor), align: 'center', valign: 'middle', margin: 0
+      });
+    }
+    slideObj.addText(stage.title, {
+      x: textLeft, y: stage.y + (stage.subtitle ? 0.07 : 0.04), w: Math.max(0.4, stage.x + stage.w - textLeft - 0.08), h: stage.subtitle ? 0.22 : stage.headerH - 0.06,
+      fontFace: cjk, fontSize: stage.w < 2.6 ? 9.5 : 10.6, bold: true, color: theme.title, align: 'left', valign: 'middle', margin: 0
+    });
+    if (stage.subtitle) {
+      slideObj.addText(stage.subtitle, {
+        x: stage.x + 0.10, y: stage.y + 0.28, w: stage.w - 0.20, h: 0.18,
+        fontFace: cjk, fontSize: 7.6, color: theme.muted, align: 'left', valign: 'top', margin: 0
+      });
+    }
+
+    for (const node of stage.nodes) {
+      const sem = topologyBorderSemantic(node, theme);
+      slideObj.addShape(cardBoxShape.shape, {
+        x: node.x, y: node.y, w: node.w, h: node.h, ...cardBoxShape.extra,
+        fill: { color: node.emphasis && !theme.isDark ? mixHex('FFFFFF', theme.accent, 0.03) : theme.surface },
+        line: { color: sem.color, width: sem.width }
+      });
+      const padX = 0.09;
+      const statusStr = node.status || node.badge || '';
+      const statusW = statusStr ? Math.min(0.68, Math.max(0.32, visualUnits(statusStr) * 0.095 + 0.14)) : 0;
+      const titleH = node.detail || (node.bullets && node.bullets.length) ? Math.min(0.24, node.h * 0.44) : node.h - 0.08;
+      slideObj.addText(node.label, {
+        x: node.x + padX, y: node.y + 0.05, w: Math.max(0.35, node.w - padX * 2 - (statusW ? statusW + 0.04 : 0)), h: titleH,
+        fontFace: cjk, fontSize: node.w < 1.8 ? 8.8 : 9.6, bold: true, color: theme.title,
+        align: 'left', valign: node.detail || (node.bullets && node.bullets.length) ? 'top' : 'middle', margin: 0
+      });
+      if (statusStr) {
+        const pillFill = resolveStatusTone(statusStr, theme)?.stroke || sem.pillColor;
+        slideObj.addShape('roundRect', {
+          x: node.x + node.w - statusW - 0.07, y: node.y + 0.06, w: statusW, h: 0.17, rectRadius: 0.06,
+          fill: { color: pillFill }, line: { type: 'none' }
+        });
+        slideObj.addText(statusStr, {
+          x: node.x + node.w - statusW - 0.05, y: node.y + 0.06, w: statusW - 0.04, h: 0.17,
+          fontFace: cjk, fontSize: 6.6, bold: true, color: onColorFor(pillFill), align: 'center', valign: 'middle', margin: 0
+        });
+      }
+      const bodyTop = node.y + 0.05 + titleH + 0.02;
+      const bodyH = Math.max(0.12, node.y + node.h - bodyTop - 0.05);
+      const runs = [];
+      if (node.detail) {
+        runs.push({
+          text: node.detail,
+          options: { fontFace: cjk, fontSize: node.w < 2.0 ? 7.6 : 8.1, color: theme.muted, breakLine: Boolean(node.bullets && node.bullets.length), paraSpaceAfter: 2 }
+        });
+      }
+      if (Array.isArray(node.bullets) && node.bullets.length) {
+        node.bullets.slice(0, 4).forEach((b, bi) => {
+          const isLast = bi === Math.min(4, node.bullets.length) - 1;
+          const bRuns = diagramRichPptxRuns(`• ${b}`, theme, {
+            fontSize: node.h < 0.95 ? 7.4 : 8.0,
+            color: theme.body,
+            boldColor: theme.title,
+            autoLeadIn: true
+          });
+          if (!isLast && bRuns.length) {
+            bRuns[bRuns.length - 1].options = { ...bRuns[bRuns.length - 1].options, breakLine: true, paraSpaceAfter: 1.5 };
+          }
+          runs.push(...bRuns);
+        });
+      }
+      if (runs.length) {
+        slideObj.addText(runs, {
+          x: node.x + padX, y: bodyTop, w: node.w - padX * 2, h: bodyH,
+          valign: 'top', margin: 0
+        });
+      }
+    }
+  }
+
+  // 2. Optional bottom cross-cutting bar
+  if (layout.bottomBarBox) {
+    const bb = layout.bottomBarBox;
+    const bbTone = resolveDiagramTone(bb.tone || 'secondary', theme, 1);
+    slideObj.addShape(stageBoxShape.shape, {
+      x: bb.x, y: bb.y, w: bb.w, h: bb.h, ...stageBoxShape.extra,
+      fill: { color: theme.isDark ? mixHex(theme.surface, bbTone.stroke, 0.14) : bbTone.fill },
+      line: { color: bbTone.stroke, width: 1.25, dashType: bb.borderStyle === 'dashed' ? 'dash' : 'solid' }
+    });
+    if (bb.nodes.length > 0) {
+      slideObj.addText(`${bb.badge ? `${bb.badge}  ` : ''}${bb.title}${bb.detail ? ` — ${bb.detail}` : ''}`, {
+        x: bb.x + 0.14, y: bb.y + 0.04, w: bb.w - 0.28, h: bb.headerH,
+        fontFace: cjk, fontSize: 9.2, bold: true, color: bbTone.badge, align: 'left', valign: 'middle', margin: 0
+      });
+      for (const n of bb.nodes) {
+        const sem = topologyBorderSemantic(n, theme);
+        slideObj.addShape(cardBoxShape.shape, {
+          x: n.x, y: n.y, w: n.w, h: n.h, ...cardBoxShape.extra,
+          fill: { color: theme.surface },
+          line: { color: sem.color, width: sem.width }
+        });
+        slideObj.addText([
+          { text: n.label, options: { fontFace: cjk, fontSize: 8.6, bold: true, color: theme.title, breakLine: Boolean(n.detail) } },
+          ...(n.detail ? [{ text: n.detail, options: { fontFace: cjk, fontSize: 7.5, color: theme.muted } }] : [])
+        ], {
+          x: n.x + 0.08, y: n.y + 0.04, w: n.w - 0.16, h: n.h - 0.08,
+          align: 'center', valign: 'middle', margin: 0
+        });
+      }
+    } else {
+      slideObj.addText([
+        { text: `${bb.badge ? `${bb.badge}  ` : ''}${bb.title}`, options: { fontFace: cjk, fontSize: 10.0, bold: true, color: bbTone.badge, breakLine: Boolean(bb.detail) } },
+        ...(bb.detail ? [{ text: bb.detail, options: { fontFace: cjk, fontSize: 8.5, color: theme.body } }] : [])
+      ], {
+        x: bb.x + 0.18, y: bb.y + 0.06, w: bb.w - 0.36, h: bb.h - 0.12,
+        align: 'center', valign: 'middle', margin: 0
+      });
+    }
+  }
+
+  // 3. Connectors & label pills
+  const defaultEdgeColor = defaultEdgeColorOf(theme);
+  for (const edge of layout.edges) {
+    const color = edge.tone ? resolveDiagramTone(edge.tone, theme).stroke : defaultEdgeColor;
+    addPptxPolyline(slideObj, edge.points, {
+      color,
+      width: 1.5,
+      dashType: edge.style === 'dashed' ? 'dash' : 'solid',
+      bidirectional: Boolean(edge.bidirectional)
+    });
+  }
+  for (const edge of layout.edges) {
+    if (!edge.label) continue;
+    const color = edge.tone ? resolveDiagramTone(edge.tone, theme).stroke : defaultEdgeColor;
+    addPptxEdgeLabel(slideObj, theme, { x: edge.labelPos.x, y: edge.labelPos.y, text: edge.label, color, compact: true, bounds: labelBounds });
+  }
+
+  if (layout.calloutBox) {
+    renderDiagramCalloutPptx(slideObj, layout.calloutBox, slide.callout, theme, cardBoxShape);
+  }
+}
+
+export function renderTopologyHtml(slide, deck, topIn, contentHIn, { inToPx, box }, opts = {}) {
+  const { theme } = deck;
+  const layout = computeTopologyLayout(slide, topIn, contentHIn, opts);
+  const idSuffix = opts?.zoneId ? `-${opts.zoneId}` : '';
+  const scaleX = 1280 / 13.333;
+  const scaleY = 720 / 7.5;
+  const parts = [];
+
+  if (layout.legendBox && Array.isArray(slide.legend) && slide.legend.length > 0) {
+    const lb = layout.legendBox;
+    const itemsHtml = slide.legend.map((entry) => {
+      const styleKey = String(entry.style || '').toLowerCase();
+      const tone = resolveDiagramTone(entry.tone || (styleKey === 'emphasis' ? 'accent' : (styleKey === 'evolution' ? 'secondary' : 'neutral')), theme, 0);
+      const swatch = styleKey === 'dashed'
+        ? `<span class="diag-legend-line" style="border-top:2px dashed ${hexCss(tone.stroke)};"></span>`
+        : `<span class="diag-legend-swatch" style="background:var(--surface);border:${styleKey === 'emphasis' ? 2.2 : (styleKey === 'evolution' ? 1.8 : 1)}px solid ${hexCss(styleKey === 'baseline' ? theme.border : tone.stroke)};"></span>`;
+      return `<span class="diag-legend-item">${swatch}<span>${escapeHtml(entry.label)}</span></span>`;
+    }).join('');
+    parts.push(`<div class="diag-legend" style="left:${inToPx(lb.x)}px;top:${inToPx(lb.y)}px;width:${inToPx(lb.w)}px;height:${inToPx(lb.h)}px;">${itemsHtml}</div>`);
+  }
+
+  for (const stage of layout.stages) {
+    const sTone = resolveDiagramTone(stage.tone || 'neutral', theme, stage.stageIndex);
+    const stageBg = theme.isDark ? mixHex(theme.surface, sTone.stroke, 0.08) : (stage.tone && stage.tone !== 'neutral' ? mixHex('FFFFFF', sTone.fill, 0.36) : theme.surfaceAlt);
+    const stageBorder = stage.tone && stage.tone !== 'neutral' ? mixHex(theme.border, sTone.stroke, 0.45) : theme.border;
+    const headFill = theme.isDark ? mixHex(theme.surfaceAlt, sTone.stroke, 0.22) : (stage.tone && stage.tone !== 'neutral' ? sTone.fill : mixHex(theme.surfaceAlt, theme.border, 0.28));
+    const headBar = stage.tone && stage.tone !== 'neutral' ? sTone.stroke : theme.accentSecondary;
+    parts.push(`<div class="topo-stage" style="left:${inToPx(stage.x)}px;top:${inToPx(stage.y)}px;width:${inToPx(stage.w)}px;height:${inToPx(stage.h)}px;background:${hexCss(stageBg)};border:1.5px ${stage.borderStyle === 'solid' ? 'solid' : 'dashed'} ${hexCss(stageBorder)};">
+      <div class="topo-stage-head" style="height:${inToPx(stage.headerH)}px;background:${hexCss(headFill)};border-top:3px solid ${hexCss(headBar)};">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+          ${stage.badge ? `<span class="diag-tier-pill" style="background:${hexCss(headBar)};color:${hexCss(onColorFor(headBar))};flex:none;">${escapeHtml(stage.badge)}</span>` : ''}
+          <span style="font-size:${stage.w < 2.6 ? '12.5px' : '13.5px'};font-weight:700;color:var(--title);line-height:1.18;">${escapeHtml(stage.title)}</span>
+        </div>
+        ${stage.subtitle ? `<div style="font-size:10.2px;color:var(--muted);line-height:1.15;margin-top:2px;">${escapeHtml(stage.subtitle)}</div>` : ''}
+      </div>
+    </div>`);
+
+    for (const node of stage.nodes) {
+      const sem = topologyBorderSemantic(node, theme);
+      const statusStr = node.status || node.badge || '';
+      const pillFill = statusStr ? (resolveStatusTone(statusStr, theme)?.stroke || sem.pillColor) : '';
+      const cardBg = node.emphasis && !theme.isDark ? mixHex('FFFFFF', theme.accent, 0.03) : theme.surface;
+      const bulletsHtml = Array.isArray(node.bullets) && node.bullets.length
+        ? `<ul class="topo-node-bullets">${node.bullets.slice(0, 4).map((b) => `<li>${renderDiagramRichHtml(b, { autoLeadIn: true })}</li>`).join('')}</ul>`
+        : '';
+      parts.push(box(
+        `topo${idSuffix}-${node.id || `${stage.stageIndex}-${node.label}`}`,
+        node.x, node.y, node.w, node.h,
+        `padding:6px 9px;border-radius:4px;background:${hexCss(cardBg)};border:${sem.widthPx}px solid ${hexCss(sem.color)};display:flex;flex-direction:column;justify-content:${node.detail || bulletsHtml ? 'flex-start' : 'center'};gap:2px;`,
+        `<div style="display:flex;align-items:center;justify-content:space-between;gap:5px;">
+          <span style="font-size:${node.w < 1.8 ? '11.5px' : '12.6px'};font-weight:700;color:var(--title);line-height:1.2;">${escapeHtml(node.label)}</span>
+          ${statusStr ? `<span class="diag-status-pill sm" style="background:${hexCss(pillFill)};color:${hexCss(onColorFor(pillFill))};">${escapeHtml(statusStr)}</span>` : ''}
+        </div>
+        ${node.detail ? `<div style="font-size:${node.w < 2.0 ? '10.2px' : '10.8px'};color:var(--muted);line-height:1.22;">${escapeHtml(node.detail)}</div>` : ''}
+        ${bulletsHtml}`
+      ));
+    }
+  }
+
+  if (layout.bottomBarBox) {
+    const bb = layout.bottomBarBox;
+    const bbTone = resolveDiagramTone(bb.tone || 'secondary', theme, 1);
+    const bbBg = theme.isDark ? mixHex(theme.surface, bbTone.stroke, 0.14) : bbTone.fill;
+    parts.push(`<div class="topo-bottom-bar" style="left:${inToPx(bb.x)}px;top:${inToPx(bb.y)}px;width:${inToPx(bb.w)}px;height:${inToPx(bb.h)}px;background:${hexCss(bbBg)};border:1.5px ${bb.borderStyle === 'dashed' ? 'dashed' : 'solid'} ${hexCss(bbTone.stroke)};">
+      ${bb.nodes.length > 0
+        ? `<div style="padding:4px 12px;font-size:12px;font-weight:700;color:${hexCss(bbTone.badge)};">${bb.badge ? `${escapeHtml(bb.badge)}  ` : ''}${escapeHtml(bb.title)}${bb.detail ? `<span style="font-weight:400;color:var(--body);"> — ${escapeHtml(bb.detail)}</span>` : ''}</div>`
+        : `<div style="height:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;padding:6px 16px;">
+            <div style="font-size:13px;font-weight:700;color:${hexCss(bbTone.badge)};">${bb.badge ? `${escapeHtml(bb.badge)}  ` : ''}${escapeHtml(bb.title)}</div>
+            ${bb.detail ? `<div style="font-size:11.2px;color:var(--body);margin-top:2px;">${escapeHtml(bb.detail)}</div>` : ''}
+          </div>`}
+    </div>`);
+    for (const n of bb.nodes) {
+      const sem = topologyBorderSemantic(n, theme);
+      parts.push(box(
+        `topo-bb${idSuffix}-${n.id || n.label}`,
+        n.x, n.y, n.w, n.h,
+        `padding:4px 8px;border-radius:4px;background:var(--surface);border:${sem.widthPx}px solid ${hexCss(sem.color)};display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;`,
+        `<div style="font-size:11.5px;font-weight:700;color:var(--title);line-height:1.18;">${escapeHtml(n.label)}</div>${n.detail ? `<div style="font-size:10px;color:var(--muted);line-height:1.15;margin-top:1px;">${escapeHtml(n.detail)}</div>` : ''}`
+      ));
+    }
+  }
+
+  const defs = [];
+  const paths = [];
+  const labels = [];
+  const defaultEdgeColor = defaultEdgeColorOf(theme);
+  layout.edges.forEach((edge, idx) => {
+    const color = edge.tone ? resolveDiagramTone(edge.tone, theme).stroke : defaultEdgeColor;
+    const markerId = `topo-arr-${slide.index}${idSuffix}-${idx}`;
+    defs.push(svgMarkerDef(markerId, color));
+    paths.push(svgPolyline(edge.points, { color, width: 2.0, dashed: edge.style === 'dashed', markerId, bidirectional: Boolean(edge.bidirectional), scaleX, scaleY, edgeIndex: idx }));
+    if (edge.label) labels.push(svgEdgeLabel(theme, { ...edge.labelPos, text: edge.label, color, scaleX, scaleY, edgeIndex: idx, compact: true }));
+  });
+  if (paths.length) {
+    parts.push(`<svg class="diag-overlay" viewBox="0 0 1280 720" width="1280" height="720"><defs>${defs.join('')}</defs>${paths.join('')}${labels.join('')}</svg>`);
+  }
+
+  if (layout.calloutBox) {
+    parts.push(renderDiagramCalloutHtml('topo-callout', layout.calloutBox, slide.callout, theme, box));
   }
 
   return parts.join('');
@@ -3026,6 +4021,11 @@ export const DIAGRAM_PREVIEW_CSS = `
   .diag-lane-head { background: var(--accent-soft); color: var(--accent); font-size: 14px; font-weight: 700; display: flex; align-items: center; justify-content: center; text-align: center; padding: 6px; border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
   .flow-diamond-wrap { position: absolute; z-index: 2; display: flex; align-items: center; justify-content: center; text-align: center; padding: 16px 24px; }
   .flow-diamond-text { position: relative; z-index: 2; font-size: 13.5px; font-weight: 700; color: var(--title); line-height: 1.25; }
+  .topo-stage { position: absolute; border-radius: var(--radius); overflow: hidden; z-index: 1; }
+  .topo-stage-head { padding: 5px 10px; display: flex; flex-direction: column; justify-content: center; border-bottom: 1px solid var(--border); }
+  .topo-bottom-bar { position: absolute; border-radius: var(--radius); overflow: hidden; z-index: 1; }
+  .topo-node-bullets { margin: 2px 0 0; padding-left: 14px; font-size: 10.6px; line-height: 1.24; color: var(--body); }
+  .topo-node-bullets li { margin-bottom: 2px; }
   .box { z-index: 2; }
   .diagram-svg-frame { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
   .diagram-svg-frame svg { max-width: 100%; max-height: 100%; width: 100%; height: 100%; }
@@ -3067,12 +4067,94 @@ const describeVectorDirection = (src, dst) => {
  * the right points backwards") directly onto exact node IDs, edge indices,
  * and SVG text elements before issuing presentation.patch.
  */
-export function describeSlideDiagramGeometry(slide, { topY = 1.46, contentH = 5.26 } = {}) {
+export function describeSlideDiagramGeometry(slide, { topY = 1.46, contentH = 5.26, areaX = 0.72, areaW = 11.88, embedded = false } = {}) {
   if (!slide || typeof slide !== 'object') return null;
-  const bounds = { minX: 0.72, maxX: 12.60, minY: topY, maxY: topY + contentH };
+  const bounds = { minX: areaX, maxX: areaX + areaW, minY: topY, maxY: topY + contentH };
+  const layoutKind = slide.layout || slide.kind;
 
-  if (slide.layout === 'architecture' && Array.isArray(slide.layers) && slide.layers.length > 0) {
-    const layout = computeArchitectureLayout(slide, topY, contentH);
+  if (layoutKind === 'composite' && Array.isArray(slide.zones)) {
+    const diagramZones = [];
+    for (const zone of slide.zones) {
+      if (!zone || !['topology', 'architecture', 'flowchart', 'sequence', 'svg'].includes(zone.kind)) continue;
+      const synthetic = zone.kind === 'svg'
+        ? { ...zone, layout: 'diagram' }
+        : { ...zone, layout: zone.kind };
+      const summary = describeSlideDiagramGeometry(synthetic, { topY: 0.2, contentH: 3.6, embedded: true });
+      if (summary) diagramZones.push({ zoneId: zone.id || null, kind: zone.kind, title: zone.title || null, ...summary });
+    }
+    return diagramZones.length ? { layout: 'composite', zones: diagramZones } : null;
+  }
+
+  if (layoutKind === 'topology' && Array.isArray(slide.stages) && slide.stages.length > 0) {
+    const layout = computeTopologyLayout(slide, topY, contentH, { areaX, areaW, embedded });
+    const refById = new Map();
+    const stages = layout.stages.map((stage) => {
+      if (stage.id) refById.set(stage.id, { id: stage.id, label: stage.title, cx: stage.cx, cy: stage.cy });
+      const nodes = stage.nodes.map((node) => {
+        if (node.id) refById.set(node.id, node);
+        return {
+          id: node.id,
+          label: node.label,
+          ...(node.detail ? { detail: node.detail } : {}),
+          ...(node.status ? { status: node.status } : {}),
+          ...(Array.isArray(node.bullets) && node.bullets.length ? { bullets: node.bullets } : {}),
+          region: describeGridRegion(node.cx, node.cy, bounds),
+          px: { x: roundPx(node.x, SCALE_X_PX), y: roundPx(node.y, SCALE_Y_PX), w: roundPx(node.w, SCALE_X_PX), h: roundPx(node.h, SCALE_Y_PX) }
+        };
+      });
+      return {
+        stageIndex: stage.stageIndex,
+        ...(stage.id ? { id: stage.id } : {}),
+        title: stage.title,
+        region: describeGridRegion(stage.cx, stage.cy, bounds),
+        nodes
+      };
+    });
+    let bottomBar = null;
+    if (layout.bottomBarBox) {
+      const bb = layout.bottomBarBox;
+      if (bb.id) refById.set(bb.id, { id: bb.id, label: bb.title, cx: bb.cx, cy: bb.cy });
+      bottomBar = {
+        ...(bb.id ? { id: bb.id } : {}),
+        title: bb.title,
+        region: '底部横贯',
+        nodes: bb.nodes.map((n) => {
+          if (n.id) refById.set(n.id, n);
+          return { id: n.id, label: n.label, ...(n.detail ? { detail: n.detail } : {}) };
+        })
+      };
+    }
+    const rawEdges = Array.isArray(slide.edges) ? slide.edges : [];
+    const danglingEdges = [];
+    const edges = rawEdges.map((edge, idx) => {
+      const src = refById.get(edge.from);
+      const dst = refById.get(edge.to);
+      if (!src || !dst) {
+        danglingEdges.push({ index: idx, from: edge.from, to: edge.to, missing: [!src ? edge.from : null, !dst ? edge.to : null].filter(Boolean) });
+      }
+      return {
+        index: idx,
+        from: edge.from,
+        fromLabel: src?.label ?? null,
+        to: edge.to,
+        toLabel: dst?.label ?? null,
+        ...(edge.label ? { label: edge.label } : {}),
+        direction: src && dst ? describeVectorDirection(src, dst) : 'dangling',
+        ...(edge.bidirectional ? { bidirectional: true } : {}),
+        ...(edge.style === 'dashed' ? { dashed: true } : {})
+      };
+    });
+    return {
+      layout: 'topology',
+      stages,
+      ...(bottomBar ? { bottomBar } : {}),
+      edges,
+      ...(danglingEdges.length ? { danglingEdges } : {})
+    };
+  }
+
+  if (layoutKind === 'architecture' && Array.isArray(slide.layers) && slide.layers.length > 0) {
+    const layout = computeArchitectureLayout(slide, topY, contentH, { areaX, areaW, embedded });
     const refById = new Map();
     const layers = layout.layerBoxes.map((layer) => {
       if (layer.id) refById.set(layer.id, { id: layer.id, label: layer.title, cx: layer.x + layer.w / 2, cy: layer.y + layer.h / 2 });
@@ -3166,8 +4248,8 @@ export function describeSlideDiagramGeometry(slide, { topY = 1.46, contentH = 5.
     };
   }
 
-  if (slide.layout === 'flowchart' && Array.isArray(slide.nodes) && slide.nodes.length > 0) {
-    const layout = computeFlowchartLayout(slide, topY, contentH);
+  if (layoutKind === 'flowchart' && Array.isArray(slide.nodes) && slide.nodes.length > 0) {
+    const layout = computeFlowchartLayout(slide, topY, contentH, { areaX, areaW, embedded });
     const byId = new Map(layout.placedNodes.map((n) => [n.id, n]));
     const nodes = layout.placedNodes.map((node) => ({
       id: node.id,
@@ -3214,8 +4296,8 @@ export function describeSlideDiagramGeometry(slide, { topY = 1.46, contentH = 5.
     };
   }
 
-  if (slide.layout === 'sequence' && Array.isArray(slide.actors) && slide.actors.length > 0) {
-    const layout = computeSequenceLayout(slide, topY, contentH);
+  if (layoutKind === 'sequence' && Array.isArray(slide.actors) && slide.actors.length > 0) {
+    const layout = computeSequenceLayout(slide, topY, contentH, { areaX, areaW, embedded });
     const byId = new Map(layout.actors.map((a) => [a.id, a]));
     const actors = layout.actors.map((actor) => ({
       order: actor.index + 1,
@@ -3251,12 +4333,13 @@ export function describeSlideDiagramGeometry(slide, { topY = 1.46, contentH = 5.
     return {
       layout: 'sequence',
       actors,
+      ...(layout.phaseBands?.length ? { phases: layout.phaseBands.map((b) => ({ title: b.title, fromStep: b.fromStep, toStep: b.toStep, ...(b.tone ? { tone: b.tone } : {}) })) } : {}),
       messages,
       ...(danglingMessages.length ? { danglingMessages } : {})
     };
   }
 
-  if (slide.layout === 'diagram' && typeof slide.svg === 'string' && slide.svg.trim()) {
+  if (layoutKind === 'diagram' && typeof slide.svg === 'string' && slide.svg.trim()) {
     const svg = slide.svg;
     const viewBoxMatch = /viewBox\s*=\s*["']([^"']+)["']/iu.exec(svg);
     const countTag = (tag) => (svg.match(new RegExp(`<\\s*${tag}\\b`, 'giu')) || []).length;
@@ -3296,3 +4379,18 @@ export function describeSlideDiagramGeometry(slide, { topY = 1.46, contentH = 5.
 
   return null;
 }
+
+export {
+  defaultEdgeColorOf,
+  edgeConditionColor,
+  escapeHtml,
+  estimateEdgePillW,
+  flowNodeTone,
+  hexCss,
+  onColorFor,
+  resolveStatusTone,
+  svgMarkerDef,
+  svgPolyline,
+  topologyBorderSemantic,
+  visualUnits
+};

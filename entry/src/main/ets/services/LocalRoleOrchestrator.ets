@@ -316,7 +316,9 @@ export class LocalRoleOrchestrator {
 
   async plan(goal: string, ask: RoleModelCall): Promise<string> {
     const plan = (await ask('You are the planner. Give the executor a concise plan with deliverables and ' +
-      'checks for this task. You have no tools. Never claim a step was performed. Use the user’s language.', goal)).trim();
+      'checks for this task. For problem-analysis, gap-analysis, or debugging tasks, list falsifiable ' +
+      'hypotheses, the key call-chain files/symbols to inspect in parallel, and verification checks to confirm ' +
+      'the root cause before editing. You have no tools. Never claim a step was performed. Use the user’s language.', goal)).trim();
     if (!plan || plan.length > 32000) { throw new Error('规划角色未返回可用的计划。'); }
     return plan;
   }

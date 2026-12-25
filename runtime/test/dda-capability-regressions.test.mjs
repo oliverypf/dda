@@ -339,6 +339,30 @@ test('evaluateDeliveryContracts enforces both git commit and git push completion
     ]
   });
   assert.equal(ok, undefined);
+
+  const authFail = evaluateDeliveryContracts({
+    prompt: '提交并推送代码',
+    actions: [
+      { name: 'shell.execute', command: 'git', args: ['commit', '-m', 'x'], state: 'SUCCEEDED' },
+      { name: 'shell.execute', command: 'git', args: ['push', 'origin', 'feat/x'], state: 'FAILED', stderr: 'fatal: could not read Username' }
+    ]
+  });
+  assert.equal(authFail?.reasonCode, 'GIT_PUSH_AUTH_REQUIRED');
+  assert.equal(authFail?.nextAction, 'NEED_PUSH_CREDENTIALS');
+
+  const unverifiedNoCreds = evaluateDeliveryContracts({
+    prompt: '提交并推送代码',
+    actions: [],
+    hasPushCredentials: false
+  });
+  assert.equal(unverifiedNoCreds?.reasonCode, 'GIT_PUSH_UNVERIFIED');
+  assert.equal(unverifiedNoCreds?.nextAction, 'NEED_PUSH_CREDENTIALS');
+
+  const syncPushOk = evaluateDeliveryContracts({
+    prompt: '提交并推送代码',
+    actions: [{ name: 'sync_repo', mode: 'push', state: 'SUCCEEDED' }]
+  });
+  assert.equal(syncPushOk, undefined);
 });
 
 test('interactive browser tools enforce session lifecycle, persistent profile validation, and SSRF allowlists', async () => {

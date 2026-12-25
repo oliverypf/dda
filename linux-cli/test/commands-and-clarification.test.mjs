@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -290,4 +290,39 @@ test('interactive user.clarify works end-to-end in both jsonl and prompt modes',
   assert.match(stderrPrompt.text, /需要补充说明/u);
   assert.match(stderrPrompt.text, /1\. Brief summary/u);
   assert.match(stdoutPrompt.text, /Brief summary/u);
+});
+
+test('diagnose --rsi-summary works in jsonl and human formats on an empty data root', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'hmcodex-cli-rsi-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'data');
+  const env = { ...process.env, DDA_DATA_DIR: dataDir };
+
+  const jsonlOut = sink();
+  const jsonlErr = sink();
+  const codeJsonl = await main(['diagnose', '--rsi-summary', '--format', 'jsonl', '--data-dir', dataDir], {
+    stdout: jsonlOut,
+    stderr: jsonlErr,
+    env,
+    isTTY: false,
+    disableSignals: true
+  });
+  assert.equal(codeJsonl, 0, jsonlOut.text + jsonlErr.text);
+  const parsed = JSON.parse(jsonlOut.text.trim());
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.schemaVersion, 'dda.rsi_cohort_summary.v1');
+  assert.ok(Array.isArray(parsed.rsiBacklog));
+
+  const humanOut = sink();
+  const humanErr = sink();
+  const codeHuman = await main(['diagnose', '--rsi-summary', '--format', 'human', '--data-dir', dataDir], {
+    stdout: humanOut,
+    stderr: humanErr,
+    env,
+    isTTY: false,
+    disableSignals: true
+  });
+  assert.equal(codeHuman, 0, humanOut.text + humanErr.text);
+  assert.match(humanOut.text, /跨任务 RSI 聚合完成/u);
+  assert.match(humanOut.text, /手打 RSI 改进/u);
 });

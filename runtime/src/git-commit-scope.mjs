@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { WRITTEN_FILE_TOOL_NAMES } from './task-file-harness.mjs';
 
 const DEFAULT_TIMEOUT_MS = 8000;
@@ -299,7 +301,260 @@ const matchesSessionPaths = (candidatePath, sessionKeys, normalizedSessionPaths)
   return false;
 };
 
-export const summarizeGitPorcelainStatus = (rawText, { prompt, sessionWrittenPaths } = {}) => {
+const skipWsAndJson5Comments = (text, startIdx) => {
+  let i = startIdx;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+      i = i + 1 < text.length ? i + 2 : text.length;
+      continue;
+    }
+    break;
+  }
+  return i;
+};
+
+const scanJson5StringEnd = (text, quoteIdx) => {
+  const quote = text[quoteIdx];
+  let i = quoteIdx + 1;
+  while (i < text.length) {
+    if (text[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (text[i] === quote) return i;
+    i += 1;
+  }
+  return -1;
+};
+
+const isJson5IdentChar = (ch) => /^[A-Za-z0-9_$]$/u.test(ch);
+
+const matchSigningConfigsArrayAt = (text, afterKeyIdx) => {
+  const colonIdx = skipWsAndJson5Comments(text, afterKeyIdx);
+  if (colonIdx >= text.length || text[colonIdx] !== ':') return null;
+  const openIdx = skipWsAndJson5Comments(text, colonIdx + 1);
+  if (openIdx >= text.length || text[openIdx] !== '[') return null;
+  let depth = 1;
+  let hasInnerToken = false;
+  let i = openIdx + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+      if (i + 1 >= text.length) return null;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      hasInnerToken = true;
+      const endQuote = scanJson5StringEnd(text, i);
+      if (endQuote < 0) return null;
+      i = endQuote + 1;
+      continue;
+    }
+    if (ch === '[') {
+      hasInnerToken = true;
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ']') {
+      depth -= 1;
+      if (depth === 0) return { start: openIdx, end: i + 1, isEmpty: !hasInnerToken };
+      i += 1;
+      continue;
+    }
+    hasInnerToken = true;
+    i += 1;
+  }
+  return null;
+};
+
+const findSigningConfigsArraySpan = (text) => {
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '/' && text[i + 1] === '/') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+      i = i + 1 < text.length ? i + 2 : text.length;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const endQuote = scanJson5StringEnd(text, i);
+      if (endQuote < 0) return null;
+      if (bracketDepth === 0 && braceDepth >= 1 && braceDepth <= 2 && text.slice(i + 1, endQuote) === 'signingConfigs') {
+        const matched = matchSigningConfigsArrayAt(text, endQuote + 1);
+        if (matched) return matched;
+      }
+      i = endQuote + 1;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      if (braceDepth > 0) braceDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ']') {
+      if (bracketDepth > 0) bracketDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (bracketDepth === 0 && braceDepth >= 1 && braceDepth <= 2
+      && text.slice(i, i + 14) === 'signingConfigs'
+      && (i === 0 || !isJson5IdentChar(text[i - 1]))
+      && (i + 14 >= text.length || !isJson5IdentChar(text[i + 14]))) {
+      const matched = matchSigningConfigsArrayAt(text, i + 14);
+      if (matched) return matched;
+    }
+    i += 1;
+  }
+  return null;
+};
+
+const toJsonFromJson5Lite = (raw) => {
+  let out = '';
+  let i = 0;
+  let expectKey = false;
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '/') {
+      i += 2;
+      while (i < raw.length && raw[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < raw.length && !(raw[i] === '*' && raw[i + 1] === '/')) i += 1;
+      if (i + 1 >= raw.length) return null;
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      const endQuote = scanJson5StringEnd(raw, i);
+      if (endQuote < 0) return null;
+      out += raw.slice(i, endQuote + 1);
+      expectKey = false;
+      i = endQuote + 1;
+      continue;
+    }
+    if (ch === "'") {
+      const endQuote = scanJson5StringEnd(raw, i);
+      if (endQuote < 0) return null;
+      const inner = raw.slice(i + 1, endQuote).replace(/\\'/gu, "'").replace(/"/gu, '\\"');
+      out += `"${inner}"`;
+      expectKey = false;
+      i = endQuote + 1;
+      continue;
+    }
+    if (ch === '{') {
+      out += ch;
+      expectKey = true;
+      i += 1;
+      continue;
+    }
+    if (ch === ',') {
+      const nextIdx = skipWsAndJson5Comments(raw, i + 1);
+      if (nextIdx < raw.length && (raw[nextIdx] === '}' || raw[nextIdx] === ']')) {
+        i += 1;
+        continue;
+      }
+      out += ch;
+      expectKey = true;
+      i += 1;
+      continue;
+    }
+    if (expectKey && /^[A-Za-z_$]$/u.test(ch)) {
+      let endIdent = i + 1;
+      while (endIdent < raw.length && isJson5IdentChar(raw[endIdent])) endIdent += 1;
+      const afterIdent = skipWsAndJson5Comments(raw, endIdent);
+      if (raw[afterIdent] === ':') {
+        out += `"${raw.slice(i, endIdent)}"`;
+        expectKey = false;
+        i = endIdent;
+        continue;
+      }
+    }
+    if (ch === ']' || ch === '}' || ch === ':') expectKey = false;
+    out += ch;
+    i += 1;
+  }
+  return out;
+};
+
+const canonicalJsonStringify = (value) => {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJsonStringify).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonStringify(value[k])}`).join(',')}}`;
+};
+
+export const isBuildProfileSigningOnlyDiff = (headText, worktreeText) => {
+  if (typeof headText !== 'string' || typeof worktreeText !== 'string') return false;
+  const workSpan = findSigningConfigsArraySpan(worktreeText);
+  if (!workSpan || workSpan.isEmpty) return false;
+  const headSpan = findSigningConfigsArraySpan(headText);
+  if (!headSpan) return false;
+  const strippedHead = `${headText.slice(0, headSpan.start)}[]${headText.slice(headSpan.end)}`;
+  const strippedWork = `${worktreeText.slice(0, workSpan.start)}[]${worktreeText.slice(workSpan.end)}`;
+  if (strippedHead.replace(/\r\n/gu, '\n').trimEnd() === strippedWork.replace(/\r\n/gu, '\n').trimEnd()) {
+    return true;
+  }
+  const headJsonText = toJsonFromJson5Lite(strippedHead);
+  const workJsonText = toJsonFromJson5Lite(strippedWork);
+  if (!headJsonText || !workJsonText) return false;
+  try {
+    return canonicalJsonStringify(JSON.parse(headJsonText)) === canonicalJsonStringify(JSON.parse(workJsonText));
+  } catch {
+    return false;
+  }
+};
+
+export const summarizeGitPorcelainStatus = (rawText, { prompt, sessionWrittenPaths, localSigningExcluded = [] } = {}) => {
   const lines = String(rawText ?? '').split(/\r?\n/u).filter(Boolean);
   let branch = '';
   const counts = {
@@ -326,6 +581,8 @@ export const summarizeGitPorcelainStatus = (rawText, { prompt, sessionWrittenPat
     unstagedDeleted: []
   };
   const trackedPaths = [];
+  const localSigningConfigs = [];
+  const localSigningSet = new Set(Array.isArray(localSigningExcluded) ? localSigningExcluded.map(pathCompareKey) : []);
 
   for (const line of lines) {
     if (line.startsWith('## ')) {
@@ -358,8 +615,12 @@ export const summarizeGitPorcelainStatus = (rawText, { prompt, sessionWrittenPat
       trackedPaths.push(path);
       if (samples.stagedThenDeleted.length < 4) samples.stagedThenDeleted.push(path);
     } else if (x === ' ' && y === 'M') {
-      counts.unstagedModified += 1;
-      trackedPaths.push(path);
+      if (localSigningSet.has(pathCompareKey(path))) {
+        localSigningConfigs.push(path);
+      } else {
+        counts.unstagedModified += 1;
+        trackedPaths.push(path);
+      }
     } else if (x === ' ' && y === 'D') {
       counts.unstagedDeleted += 1;
       trackedPaths.push(path);
@@ -388,7 +649,7 @@ export const summarizeGitPorcelainStatus = (rawText, { prompt, sessionWrittenPat
 
   const trackedChanged = counts.stagedOnly + counts.stagedAndModified + counts.stagedThenDeleted
     + counts.unstagedModified + counts.unstagedDeleted;
-  const totalChanged = trackedChanged + counts.untracked + counts.conflicted;
+  const totalChanged = trackedChanged + counts.untracked + counts.conflicted + localSigningConfigs.length;
   const hasStaged = counts.stagedOnly + counts.stagedAndModified + counts.stagedThenDeleted > 0;
   const hasUnstaged = counts.stagedAndModified + counts.stagedThenDeleted + counts.unstagedModified + counts.unstagedDeleted > 0;
   const indexWorktreeSplit = hasStaged && (hasUnstaged || untracked.sourceOrDocs.length > 0);
@@ -406,7 +667,8 @@ export const summarizeGitPorcelainStatus = (rawText, { prompt, sessionWrittenPat
     || untracked.buildOrTemp.length > 0
     || untracked.localToolState.length > 0
     || untracked.generatedMedia.length > 0
-    || untracked.bulkArtifacts.length > 0;
+    || untracked.bulkArtifacts.length > 0
+    || localSigningConfigs.length > 0;
   const hasCommittableCandidate = hasStaged
     || hasUnstaged
     || untracked.sourceOrDocs.length > 0
@@ -506,6 +768,7 @@ export const summarizeGitPorcelainStatus = (rawText, { prompt, sessionWrittenPat
       sourceCode: untrackedCodePaths.length
     },
     groupedUntracked,
+    localSigningConfigs,
     untrackedCodePaths: groupPathsByParent(untrackedCodePaths, { collapseThreshold: 6, maxGroups: 8 }),
     samples
   };
@@ -534,6 +797,9 @@ export const formatGitCommitScopeSummary = (summary) => {
       ? 'all committable source edits belong to this session'
       : `${summary.sessionAttribution.outsideSessionCount} other changed source path(s) exist outside this session`;
     headerLines.push(`- Session-written changed paths (${matchedSession.length}, ${coverageNote}): ${groupedSession.join(', ')}`);
+  }
+  if (Array.isArray(summary.localSigningConfigs) && summary.localSigningConfigs.length > 0) {
+    headerLines.push(`- Local DevEco signing config modified (${summary.localSigningConfigs.length}, AUTO-EXCLUDE — keep working tree intact for local signed HAP builds; do NOT stage, commit, checkout/revert, or call user.clarify): ${summary.localSigningConfigs.join(', ')}`);
   }
   if (groupedUntracked.sensitive.length) {
     headerLines.push(`- Untracked sensitive/credential files (${untrackedCounts.sensitive}, AUTO-EXCLUDE / MUST NOT commit by default): ${groupedUntracked.sensitive.join(', ')}`);
@@ -684,16 +950,36 @@ export const collectGitCommitScopeContext = async (
     { timeoutMs, maxBytes: MAX_OUTPUT_BYTES }
   );
   if (!statusOutput) return '';
+  const localSigningExcluded = [];
+  const normalizedSessionSet = new Set(normalizeSessionWrittenPaths(sessionWrittenPaths).map(pathCompareKey));
+  if (/^ M (?:"build-profile\.json5"|build-profile\.json5)$/mu.test(statusOutput)
+    && !normalizedSessionSet.has(pathCompareKey('build-profile.json5'))) {
+    try {
+      const [headText, workText] = await Promise.all([
+        runReadOnlyGitText(workspaceRoot, ['show', 'HEAD:build-profile.json5'], { timeoutMs: Math.min(timeoutMs, 4000) }),
+        readFile(join(workspaceRoot, 'build-profile.json5'), 'utf8')
+      ]);
+      if (headText && workText && isBuildProfileSigningOnlyDiff(headText, workText)) {
+        localSigningExcluded.push('build-profile.json5');
+      }
+    } catch {
+      // Keep build-profile.json5 as a normal tracked modification if inspection fails.
+    }
+  }
   const summary = summarizeGitPorcelainStatus(statusOutput, {
     prompt,
-    sessionWrittenPaths
+    sessionWrittenPaths,
+    localSigningExcluded
   });
   if (!summary || summary.totalChanged === 0) return '';
   if (summary.hasCommittableCandidate) {
     const extraTimeout = Math.min(timeoutMs, 4000);
+    const diffArgs = localSigningExcluded.length > 0
+      ? ['-c', 'core.quotepath=false', 'diff', '--stat', 'HEAD', '--', '.', ':!build-profile.json5']
+      : ['-c', 'core.quotepath=false', 'diff', '--stat', 'HEAD'];
     const [diffStatRaw, recentLogRaw] = await Promise.all([
       summary.trackedChanged > 0
-        ? runReadOnlyGitText(workspaceRoot, ['-c', 'core.quotepath=false', 'diff', '--stat', 'HEAD'], { timeoutMs: extraTimeout })
+        ? runReadOnlyGitText(workspaceRoot, diffArgs, { timeoutMs: extraTimeout })
         : Promise.resolve(''),
       runReadOnlyGitText(workspaceRoot, ['log', '--oneline', '-n', '5'], { timeoutMs: extraTimeout })
     ]);
@@ -706,6 +992,23 @@ export const collectGitCommitScopeContext = async (
 };
 
 const GIT_PUSH_QUESTION_OR_GUIDE_RE = /(?:[?？]$|(?:如何|怎么|怎样)\s*(?:推送|push)|推送(?:说明|教程|指南|方法|步骤|失败原因|报错原因|了吗)|\bhow\s+(?:to|do\s+i|can\s+i)\s+push\b)/iu;
+const GIT_PUSH_AUTH_FAILURE_RE = /(?:could\s+not\s+read\s+Username|Authentication\s+failed|terminal\s+prompts\s+disabled|No\s+such\s+device\s+or\s+address|GIT_PUSH_AUTH_REQUIRED|Permission\s+denied\s*\(publickey\)|HTTP\s*401|HTTP\s*403|401\s+Unauthorized|403\s+Forbidden)/iu;
+
+export const isGitPushCredentialFailure = (action) => {
+  if (!action || typeof action !== 'object') return false;
+  if (action.errorCode === 'GIT_PUSH_AUTH_REQUIRED') return true;
+  const combined = [action.stderr, action.message, action.error, action.output]
+    .filter((item) => typeof item === 'string' && item.trim())
+    .join('\n');
+  return GIT_PUSH_AUTH_FAILURE_RE.test(combined);
+};
+
+export const isSyncRepoPushAction = (action) => {
+  if (!action || typeof action !== 'object') return false;
+  if (action.name !== 'sync_repo' && action.name !== 'repo.sync') return false;
+  const mode = action.mode ?? action.args?.mode;
+  return String(mode ?? '').trim().toLowerCase() === 'push';
+};
 
 export const gitPushEvidenceGap = (goal, actions = []) => {
   const instruction = String(goal ?? '').trim();
@@ -713,13 +1016,27 @@ export const gitPushEvidenceGap = (goal, actions = []) => {
   if (!isGitCommitOrPushRequest(instruction) || !requestsGitPush(instruction)) return undefined;
   if (GIT_PUSH_QUESTION_OR_GUIDE_RE.test(instruction)) return undefined;
   let attemptedFailed = false;
+  let attemptedAuthFailed = false;
   for (const action of Array.isArray(actions) ? actions : []) {
-    if (!action || action.invocationAttempted === false || action.name !== 'shell.execute') continue;
-    if (inspectGitDeliveryShellCommand(action.command, action.args) !== 'push') continue;
+    if (!action || action.invocationAttempted === false) continue;
+    const isPushShell = action.name === 'shell.execute'
+      && inspectGitDeliveryShellCommand(action.command, action.args) === 'push';
+    const isSyncPush = isSyncRepoPushAction(action);
+    if (!isPushShell && !isSyncPush) continue;
     if (action.state === 'SUCCEEDED') return undefined;
-    if (action.state === 'FAILED') attemptedFailed = true;
+    if (action.state === 'FAILED') {
+      attemptedFailed = true;
+      if (isGitPushCredentialFailure(action)) attemptedAuthFailed = true;
+    }
   }
   if (attemptedFailed) {
+    if (attemptedAuthFailed) {
+      return {
+        status: 'FAIL',
+        reasonCode: 'GIT_PUSH_AUTH_REQUIRED',
+        message: 'Requested git push failed due to missing or invalid credentials; provide Git credentials/PAT or use an authenticated push channel instead of blind retry.'
+      };
+    }
     return {
       status: 'FAIL',
       reasonCode: 'GIT_PUSH_FAILED',

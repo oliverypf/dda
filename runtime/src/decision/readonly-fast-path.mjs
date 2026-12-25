@@ -13,11 +13,14 @@ export const READONLY_FAST_PATH_TOOLS = Object.freeze(new Set([
   'workspace.list',
   'workspace.read',
   'workspace.read_many',
+  'workspace.outline',
+  'workspace.symbols',
   'workspace.focus',
   'workspace.grep',
   'workspace.find',
   'workspace.inspect_binary',
   'workspace.git_log',
+  'workspace.git_diff',
   'workspace.repo_overview',
   'presentation.inspect',
   'presentation.inspect_style',
@@ -61,6 +64,21 @@ const isSafePathString = (value) => value === undefined
   || (typeof value === 'string' && value.length <= MAX_PATH_CHARS && !/[\u0000-\u001f]/u.test(value));
 const isSafeGitDateString = (value) => value === undefined
   || (typeof value === 'string' && /^\d{4}-\d{2}(?:-\d{2})?$/u.test(value.trim()));
+const isSafeGitRefString = (value) => value === undefined
+  || value === ''
+  || (typeof value === 'string' && !value.trim().startsWith('-') && /^[A-Za-z0-9._/~^-]{1,80}$/u.test(value.trim()));
+
+const isValidReadManyBatch = (raw, pathCheck) => {
+  if (raw.paths !== undefined && !Array.isArray(raw.paths)) return false;
+  if (raw.items !== undefined && !Array.isArray(raw.items)) return false;
+  const paths = Array.isArray(raw.paths) ? raw.paths : [];
+  const items = Array.isArray(raw.items) ? raw.items : [];
+  const total = paths.length + items.length;
+  if (total < 1 || total > 10) return false;
+  if (!paths.every((item) => typeof item === 'string' && item.length > 0 && pathCheck(item))) return false;
+  if (!items.every((item) => item && typeof item === 'object' && !Array.isArray(item) && typeof item.path === 'string' && item.path.length > 0 && pathCheck(item.path))) return false;
+  return true;
+};
 
 /**
  * Return a deterministic ACTION_GATE ALLOW for an eligible call, or undefined
@@ -78,10 +96,13 @@ export const readonlyFastPathDecision = ({ enabled, name, registered, toolReadOn
   if (input.cwdClass !== undefined) return undefined;
   if (allowOutsidePaths === true) {
     if (name === 'workspace.read_many') {
-      if (!Array.isArray(raw.paths) || raw.paths.length < 1 || raw.paths.length > 10 || !raw.paths.every((item) => typeof item === 'string' && item.length > 0 && isSafePathString(item))) return undefined;
+      if (!isValidReadManyBatch(raw, isSafePathString)) return undefined;
     } else if (name === 'workspace.git_log') {
       if (!isRelativeWorkspacePath(raw.path)) return undefined;
       if (!isSafeGitDateString(raw.since) || !isSafeGitDateString(raw.until)) return undefined;
+    } else if (name === 'workspace.git_diff') {
+      if (!isRelativeWorkspacePath(raw.path)) return undefined;
+      if (!isSafeGitRefString(raw.ref)) return undefined;
     } else if (name === 'workspace.repo_overview') {
       if (!isSafePathString(raw.path)) return undefined;
       if (raw.lineCountPaths !== undefined && (!Array.isArray(raw.lineCountPaths) || raw.lineCountPaths.length > 20 || !raw.lineCountPaths.every((item) => typeof item === 'string' && item.length > 0 && isSafePathString(item)))) return undefined;
@@ -92,7 +113,7 @@ export const readonlyFastPathDecision = ({ enabled, name, registered, toolReadOn
     if (input.pathClass === 'OUTSIDE_OR_OPAQUE' || input.cwdClass === 'OUTSIDE_OR_OPAQUE') return undefined;
     if (input.pathClass !== undefined || input.cwdClass !== undefined) return undefined;
     if (name === 'workspace.read_many') {
-      if (!Array.isArray(raw.paths) || raw.paths.length < 1 || raw.paths.length > 10 || !raw.paths.every((item) => typeof item === 'string' && item.length > 0 && isRelativeWorkspacePath(item))) return undefined;
+      if (!isValidReadManyBatch(raw, isRelativeWorkspacePath)) return undefined;
     } else if (name === 'workspace.repo_overview') {
       if (!isRelativeWorkspacePath(raw.path)) return undefined;
       if (input.path !== undefined && !isRelativeWorkspacePath(input.path)) return undefined;
@@ -101,6 +122,7 @@ export const readonlyFastPathDecision = ({ enabled, name, registered, toolReadOn
       if (isBinaryInspection(name) && (typeof raw.path !== 'string' || !/\.(exe|dll)$/iu.test(raw.path)
         || input.path !== raw.path || Object.keys(raw).some(key => key !== 'path'))) return undefined;
       if (name === 'workspace.git_log' && (!isSafeGitDateString(raw.since) || !isSafeGitDateString(raw.until))) return undefined;
+      if (name === 'workspace.git_diff' && !isSafeGitRefString(raw.ref)) return undefined;
       if (!isRelativeWorkspacePath(raw.path)) return undefined;
       if (input.path !== undefined && !isRelativeWorkspacePath(input.path)) return undefined;
     }

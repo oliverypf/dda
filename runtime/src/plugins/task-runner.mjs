@@ -18,7 +18,8 @@ import { observedWorkspaceRead, proposedToolDecisionClaim, toolResultDecisionCla
 import { isNetworkUrlReviewTool, networkUrlForReview } from '../network-policy.mjs';
 import { isWebLookupTool, webLookupRequest, webPageEvidence, readableNetworkResponse, WEB_FETCH, WEB_SEARCH } from '../web-lookup.mjs';
 import { buildTestProcessReceipt, prioritizeBuildArtifacts } from '../decision/build-test-verification.mjs';
-import { isReadonlyTaskDiagnosticsPrompt, parseStructuredTaskDiagnosisCall } from '../role-workflows.mjs';
+import { CODING_PLAN_TOOL_NAME, applyCodingPlanUpdate, buildCodingPlanToolSchema, formatCodingPlanForContext } from '../coding-plan-tool.mjs';
+import { isProblemAnalysisPrompt, isReadonlyTaskDiagnosticsPrompt, parseStructuredTaskDiagnosisCall } from '../role-workflows.mjs';
 import { RepairRetest } from '../repair-retest.mjs';
 
 const requestsRepair = (prompt) => {
@@ -61,6 +62,7 @@ import {
   supportsVisionModel
 } from '../vision-model.mjs';
 import { COMPACT_KEEP_RECENT_ROUNDS, createContextCompactor, estimateMessagesChars } from '../context-compaction.mjs';
+import { discoverProjectInstructionContext } from '../project-context.mjs';
 import { normalizeTokenUsage } from '../model-usage.mjs';
 import {
   clampCharsPerToken,
@@ -108,11 +110,14 @@ const PATH_EVENT_TOOLS = new Set([
   'workspace.read',
   'workspace.read_many',
   'workspace.list',
+  'workspace.outline',
+  'workspace.symbols',
   'workspace.focus',
   'workspace.grep',
   'workspace.find',
   'workspace.inspect_binary',
   'workspace.git_log',
+  'workspace.git_diff',
   'workspace.repo_overview',
   'kernel.workspace_read',
   'kernel.workspace_list',
@@ -130,6 +135,10 @@ const PATH_EVENT_TOOLS = new Set([
   'presentation.patch',
   'presentation.content_review',
   'presentation.visual_review',
+  'diagram.inspect',
+  'diagram.build',
+  'diagram.patch',
+  'diagram.visual_review',
   'drama.plan_script',
   'drama.character_bible',
   'drama.build',
@@ -141,6 +150,8 @@ const PATH_EVENT_TOOLS = new Set([
 const VISUAL_ATTACHMENT_TOOLS = new Set([
   'presentation.inspect',
   'presentation.visual_review',
+  'diagram.inspect',
+  'diagram.visual_review',
   'drama.visual_review'
 ]);
 
@@ -279,6 +290,8 @@ const LARGE_ARGUMENT_TOOLS = new Set([
   'file.diff',
   'presentation.build',
   'presentation.patch',
+  'diagram.build',
+  'diagram.patch',
   'drama.build',
   'drama.patch',
   'network.request',
@@ -291,8 +304,8 @@ const MAX_TOOL_RESULT_CHARS = 48 * 1024;
 
 // freeze-harness-t1-green-r1 §1.2: workspace probe misses must not hard-stop the run.
 const isRecoverableWorkspaceProbeError = (toolName, errorCode) => {
-  if (!['workspace.read', 'workspace.read_many', 'workspace.list', 'workspace.focus', 'workspace.grep', 'workspace.find',
-    'workspace.git_log', 'workspace.repo_overview',
+  if (!['workspace.read', 'workspace.read_many', 'workspace.list', 'workspace.outline', 'workspace.symbols', 'workspace.focus', 'workspace.grep', 'workspace.find',
+    'workspace.git_log', 'workspace.git_diff', 'workspace.repo_overview',
     'kernel.workspace_read', 'kernel.workspace_list', 'kernel.workspace_focus', 'kernel.workspace_grep', 'kernel.workspace_find'].includes(toolName)) return false;
   return isRecoverableToolError(errorCode);
 };
@@ -697,6 +710,9 @@ const toolInvalidJsonGuidance = (toolName, attempt = 1) => {
     }
     return ' For presentation.patch, split the edits into smaller batches of 1-3 ops per call (set checkLayout: false until the final patch) and use single quotes for any inline SVG attributes (e.g. viewBox=\'0 0 740 480\').';
   }
+  if (toolName === 'diagram.build' || toolName === 'diagram.patch') {
+    return ' For diagram.build/patch, keep JSON concise and split complex diagrams into clean stages (2-5) with concise node labels/bullets (or pass a compact Mermaid string with kind="mermaid").';
+  }
   if (toolName === 'drama.build') {
     if (attempt >= 2) {
       return ' CRITICAL: Previous retry also produced invalid/truncated JSON. Build a minimal 1-2 scene starter script first, then append remaining scenes 1 at a time via drama.patch.';
@@ -993,12 +1009,12 @@ const markFailureLessonResolved = async (lessons, tool, path) => {
 // same relative-path contract. Real models often send an absolute path; both
 // surfaces must rewrite it before ReadonlyWorkspace sees the argument.
 const WORKSPACE_PATH_TOOLS = new Set([
-  'workspace.list', 'workspace.read', 'workspace.read_many', 'workspace.focus', 'workspace.grep', 'workspace.find', 'workspace.inspect_binary',
-  'workspace.git_log', 'workspace.repo_overview',
+  'workspace.list', 'workspace.read', 'workspace.read_many', 'workspace.outline', 'workspace.symbols', 'workspace.focus', 'workspace.grep', 'workspace.find', 'workspace.inspect_binary',
+  'workspace.git_log', 'workspace.git_diff', 'workspace.repo_overview',
   'kernel.workspace_list', 'kernel.workspace_read', 'kernel.workspace_focus', 'kernel.workspace_grep', 'kernel.workspace_find'
 ]);
 const isWorkspacePathTool = (name) => WORKSPACE_PATH_TOOLS.has(name);
-const isWorkspaceContentTool = (name) => name === 'workspace.read' || name === 'workspace.focus'
+const isWorkspaceContentTool = (name) => name === 'workspace.read' || name === 'workspace.outline' || name === 'workspace.focus'
   || name === 'kernel.workspace_read' || name === 'kernel.workspace_focus';
 
 // Soft upper bounds on observation and command tools: when a model asks for a
@@ -1012,8 +1028,11 @@ const TOOL_CLAMPABLE_BOUNDS = Object.freeze({
   'workspace.find': Object.freeze(['maxResults']),
   'workspace.read': Object.freeze(['maxChars']),
   'workspace.read_many': Object.freeze(['maxCharsPerFile']),
-  'workspace.focus': Object.freeze(['maxChars']),
+  'workspace.outline': Object.freeze(['maxSymbols']),
+  'workspace.symbols': Object.freeze(['maxSymbols']),
+  'workspace.focus': Object.freeze(['maxChars', 'contextLines']),
   'workspace.git_log': Object.freeze(['limit']),
+  'workspace.git_diff': Object.freeze(['contextLines', 'maxChars']),
   'workspace.repo_overview': Object.freeze(['maxDepth']),
   'kernel.workspace_grep': Object.freeze(['contextLines', 'maxMatches']),
   'kernel.workspace_find': Object.freeze(['maxResults']),
@@ -1110,6 +1129,125 @@ export const normalizeModelToolArguments = (toolName, args, definition) => {
   } else if (toolName === 'workspace.find' || toolName === 'kernel.workspace_find') {
     remapFirst('pattern', ['query', 'glob', 'name'], (value) => typeof value === 'string');
     remapFirst('maxResults', ['maxMatches', 'limit', 'max_results', 'max_matches'], (value) => Number.isInteger(value));
+  } else if (toolName === 'workspace.symbols') {
+    remapFirst('query', ['symbol', 'name', 'pattern', 'search'], (value) => typeof value === 'string' && value.length > 0);
+    remapFirst('maxSymbols', ['maxResults', 'limit', 'max_symbols'], (value) => Number.isInteger(value));
+  } else if (toolName === 'workspace.outline') {
+    remapFirst('maxSymbols', ['maxResults', 'limit', 'max_symbols'], (value) => Number.isInteger(value));
+  } else if (toolName === 'workspace.read_many') {
+    if (!Array.isArray(nextArgs.paths) && !Array.isArray(nextArgs.items)) {
+      if (Array.isArray(nextArgs.files)) {
+        const target = ensureClone();
+        if (target.files.every((entry) => typeof entry === 'string')) {
+          target.paths = target.files;
+          normalized.push('files->paths');
+        } else if (target.files.every((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))) {
+          target.items = target.files;
+          normalized.push('files->items');
+        }
+        if (target.paths !== undefined || target.items !== undefined) delete target.files;
+      } else {
+        for (const listAlias of ['requests', 'ranges']) {
+          if (Array.isArray(nextArgs[listAlias])) {
+            const target = ensureClone();
+            target.items = target[listAlias];
+            delete target[listAlias];
+            normalized.push(`${listAlias}->items`);
+            break;
+          }
+        }
+      }
+    }
+    if (Array.isArray(nextArgs.items)) {
+      let itemsChanged = false;
+      const itemMap = [
+        ['path', ['file_path', 'filePath', 'file'], (v) => typeof v === 'string' && v.length > 0],
+        ['startLine', ['start_line', 'fromLine'], (v) => Number.isInteger(v)],
+        ['endLine', ['end_line', 'toLine'], (v) => Number.isInteger(v)],
+        ['maxChars', ['max_chars'], (v) => Number.isInteger(v)]
+      ];
+      const nextItems = nextArgs.items.map((item, idx) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+        let cloned = item;
+        for (const [targetKey, aliases, predicate] of itemMap) {
+          for (const alias of aliases) {
+            if (!hasOwnKey(cloned, alias)) continue;
+            const value = cloned[alias];
+            if (!predicate(value)) continue;
+            if (cloned === item) cloned = { ...item };
+            if (!hasOwnKey(cloned, targetKey) || cloned[targetKey] === undefined) {
+              cloned[targetKey] = value;
+              normalized.push(`items[${idx}].${alias}->${targetKey}`);
+            } else {
+              normalized.push(`drop:items[${idx}].${alias}`);
+            }
+            delete cloned[alias];
+            break;
+          }
+        }
+        if (cloned !== item) itemsChanged = true;
+        return cloned;
+      });
+      if (itemsChanged) ensureClone().items = nextItems;
+    }
+  } else if (toolName === 'file.patch') {
+    remapFirst('path', ['file_path', 'filePath', 'target_file', 'targetFile'], (value) => typeof value === 'string' && value.length > 0);
+    remapFirst('expectedDigest', ['expected_digest', 'digest'], (value) => typeof value === 'string');
+    remapFirst('replacements', ['edits', 'patches', 'changes'], (value) => Array.isArray(value));
+    if (!Array.isArray(nextArgs.replacements)) {
+      const pickAlias = (keys) => keys.find((k) => hasOwnKey(nextArgs, k) && nextArgs[k] !== undefined);
+      const oldKey = pickAlias(['oldText', 'old_string', 'old_text', 'target', 'search']);
+      const newKey = pickAlias(['newText', 'new_string', 'new_text', 'replacement', 'replace']);
+      if (oldKey && newKey) {
+        const countKey = pickAlias(['expectedCount', 'expected_count']);
+        const target = ensureClone();
+        const hoisted = {
+          oldText: target[oldKey],
+          newText: target[newKey],
+          ...(countKey !== undefined ? { expectedCount: target[countKey] } : {})
+        };
+        target.replacements = [hoisted];
+        delete target[oldKey];
+        delete target[newKey];
+        if (countKey !== undefined) delete target[countKey];
+        normalized.push(`${oldKey}/${newKey}->replacements[0]`);
+      }
+    }
+    if (Array.isArray(nextArgs.replacements)) {
+      let repsChanged = false;
+      const repMap = [
+        ['oldText', ['old_string', 'old_text', 'target', 'search'], (v) => typeof v === 'string'],
+        ['newText', ['new_string', 'new_text', 'replacement', 'replace'], (v) => typeof v === 'string'],
+        ['expectedCount', ['expected_count'], (v) => Number.isInteger(v)]
+      ];
+      const nextReps = nextArgs.replacements.map((rep, idx) => {
+        if (!rep || typeof rep !== 'object' || Array.isArray(rep)) return rep;
+        let cloned = rep;
+        for (const [targetKey, aliases, predicate] of repMap) {
+          for (const alias of aliases) {
+            if (!hasOwnKey(cloned, alias)) continue;
+            const value = cloned[alias];
+            if (!predicate(value)) continue;
+            if (cloned === rep) cloned = { ...rep };
+            if (!hasOwnKey(cloned, targetKey) || cloned[targetKey] === undefined) {
+              cloned[targetKey] = value;
+              normalized.push(`replacements[${idx}].${alias}->${targetKey}`);
+            } else {
+              normalized.push(`drop:replacements[${idx}].${alias}`);
+            }
+            delete cloned[alias];
+            break;
+          }
+        }
+        if (cloned !== rep) repsChanged = true;
+        return cloned;
+      });
+      if (repsChanged) ensureClone().replacements = nextReps;
+    }
+  } else if (toolName === 'file.write') {
+    remapFirst('path', ['file_path', 'filePath', 'target_file', 'targetFile'], (value) => typeof value === 'string' && value.length > 0);
+    remapFirst('content', ['contents', 'text', 'code', 'body'], (value) => typeof value === 'string');
+    remapFirst('expectedDigest', ['expected_digest', 'digest'], (value) => typeof value === 'string' || value === null);
   } else if (toolName === 'shell.execute' || toolName === 'test.execute') {
     const isPositiveInt = (value) => Number.isInteger(value) && value >= 1;
     remapFirst('maxOutputChars', ['maxOutput', 'maxChars', 'maxOutputLength', 'maxInput'], isPositiveInt);
@@ -1761,6 +1899,11 @@ const DEFERRED_HEAVY_TOOL_GROUPS = Object.freeze({
     intent: /(?:ppt|pptx|slide|slides|deck|keynote|pitch|幻灯片|演示文稿|胶片|汇报材料|战略规划|路线图|路演|宣讲|规划报告|技术方案|架构方案|解决方案|建设方案|改造方案|优化方案|治理方案|设计方案|立项方案|售前方案|落地方案|方案汇报|第\s*\d+\s*页.*(?:图|改|箭头|框|排版)|改.*(?:架构图|流程图|时序图|胶片|图)|presentation\.(?:inspect|build|patch|inspect_style|plan_storyline|content_review|visual_review))/iu,
     summary: 'presentation (PowerPoint deck authoring, storyline planning, content/visual review & diagram editing)'
   }),
+  diagram: Object.freeze({
+    tools: Object.freeze(['diagram.inspect', 'diagram.build', 'diagram.patch', 'diagram.visual_review']),
+    intent: /(?:方案图|架构图|系统架构图|应用架构图|技术架构图|部署架构图|部署图|拓扑图|网络拓扑|流程图|泳道图|时序图|链路图|数据流图|状态机图|机制图|画.{0,8}图|重画.{0,6}图|mermaid|diagram\.(?:build|patch|inspect|visual_review)|(?:architecture|solution|topology|sequence|flow)\s*diagram|flowchart)/iu,
+    summary: 'diagram (standalone pure-vector .svg, interactive .html & 2x .png solution/topology/architecture/flow/sequence diagrams)'
+  }),
   drama: Object.freeze({
     tools: Object.freeze(['drama.plan_script', 'drama.character_bible', 'drama.build', 'drama.patch', 'drama.script_review', 'drama.visual_review']),
     intent: /(?:短剧|漫剧|分镜|剧集|配音|预告片|视频|动画|剧本|写剧本|改剧本|短剧剧本|分镜脚本|角色档案|角色圣经|人物一致性|short\s*drama|storyboard|character\s*bible|\.mp4\b|drama\.(?:plan_script|character_bible|build|patch|script_review|visual_review))/iu,
@@ -1768,12 +1911,17 @@ const DEFERRED_HEAVY_TOOL_GROUPS = Object.freeze({
   }),
   skill: Object.freeze({
     tools: Object.freeze(['skill.list', 'skill.get', 'skill.create', 'skill.update', 'skill.delete']),
-    intent: /(?:\bskills?\b|技能|创建技能|管理技能|skill\.(?:list|get|create|update|delete))/iu,
+    intent: /(?:\bskills?\b|\/learn|\$learn|技能|创建技能|管理技能|经验总结|总结经验|复盘经验|复盘沉淀|沉淀经验|提炼经验|吸取教训|总结教训|skill\.(?:list|get|create|update|delete))/iu,
     summary: 'skill (create/list/update custom skills)'
+  }),
+  memory: Object.freeze({
+    tools: Object.freeze(['memory.search', 'memory.list', 'memory.get', 'memory.write', 'memory.update', 'memory.retract']),
+    intent: /(?:\/learn|\$learn|\$experience-learning|经验总结|总结经验|复盘经验|复盘沉淀|沉淀经验|保存经验|提炼经验|吸取教训|总结教训|记住|记下|记得|查.*记忆|长期记忆|记忆|知识条目|知识库|教训|上次.*(?:会话|讨论|任务)|之前.*(?:会话|讨论|约定)|remember\s+that|knowledge\s*item|learn from this|lessons learned|distill experience|save lesson|memory\.(?:search|list|get|write|update|retract))/iu,
+    summary: 'memory (search/list/get/write/update/retract governed memories, Knowledge Items & past threads)'
   }),
   council: Object.freeze({
     tools: Object.freeze(['council.list', 'council.get', 'council.create', 'council.update', 'council.delete', 'council.convene', 'council.read_transcript']),
-    intent: /(?:council|专家团|专家会诊|评审团|多专家|会诊|multi-perspective|second opinion|战略规划|年度规划|技术规划|架构规划|安全规划|产品规划|业务规划|演进规划|路线图|战略解码|sp\/bp|\bsp\s*20\d{2}\b|roadmap|strategic\s+plan|annual\s+plan|技术方案|架构方案|解决方案|建设方案|改造方案|治理方案|立项方案|售前方案|方案ppt|方案胶片|方案汇报|solution\s+proposal|technical\s+proposal|architecture\s+proposal|proposal\s+deck|规划.{0,12}(?:ppt|pptx|胶片|幻灯片|演示文稿|汇报)|(?:ppt|pptx|胶片|幻灯片|演示文稿|汇报).{0,12}(?:规划|方案)|council\.(?:list|get|create|update|delete|convene|read_transcript))/iu,
+    intent: /(?:council|专家团|专家会诊|评审团|多专家|会诊|multi-perspective|second opinion|根因分析|差距分析|瓶颈分析|多假设|competing\s+root[- ]cause|capability\s+gap|architectural\s+bottleneck|战略规划|年度规划|技术规划|架构规划|安全规划|产品规划|业务规划|演进规划|路线图|战略解码|sp\/bp|\bsp\s*20\d{2}\b|roadmap|strategic\s+plan|annual\s+plan|技术方案|架构方案|解决方案|建设方案|改造方案|治理方案|立项方案|售前方案|方案ppt|方案胶片|方案汇报|solution\s+proposal|technical\s+proposal|architecture\s+proposal|proposal\s+deck|规划.{0,12}(?:ppt|pptx|胶片|幻灯片|演示文稿|汇报)|(?:ppt|pptx|胶片|幻灯片|演示文稿|汇报).{0,12}(?:规划|方案)|council\.(?:list|get|create|update|delete|convene|read_transcript))/iu,
     summary: 'council (multi-expert deliberation)'
   }),
   ocr: Object.freeze({
@@ -1787,9 +1935,9 @@ const DEFERRED_HEAVY_TOOL_GROUPS = Object.freeze({
     summary: 'browser (interactive web page inspection)'
   }),
   diagnostics: Object.freeze({
-    tools: Object.freeze(['diagnostics.list_tasks', 'diagnostics.inspect_task', 'diagnostics.get_event_detail', 'diagnostics.read_process_log', 'diagnostics.read_host_logs', 'diagnostics.diagnose_task']),
-    intent: /(?:问题定位|定位.{0,8}(?:问题|错误|报错|失败|根因|任务|bug)|排查.{0,8}(?:任务|错误|报错|失败|根因|日志)|根因定位|诊断.{0,8}(?:任务|失败|错误|日志)|任务.{0,8}(?:报错|失败|异常|崩溃|卡住)|diagnostics\.(?:list_tasks|inspect_task|get_event_detail|read_process_log|read_host_logs|diagnose_task)|\bdiagnose_task\b|\bthread-[a-z0-9-]{4,}\b|\brun-[a-z0-9-]{4,}\b)/iu,
-    summary: 'diagnostics (governed read-only DDA task issue-diagnosis subagent & redacted logs/trajectory forensics)'
+    tools: Object.freeze(['diagnostics.list_tasks', 'diagnostics.inspect_task', 'diagnostics.get_event_detail', 'diagnostics.read_process_log', 'diagnostics.read_host_logs', 'diagnostics.aggregate_rsi', 'diagnostics.diagnose_task']),
+    intent: /(?:问题定位|定位.{0,8}(?:问题|错误|报错|失败|根因|任务|bug)|排查.{0,8}(?:任务|错误|报错|失败|根因|日志)|根因定位|诊断.{0,8}(?:任务|失败|错误|日志)|任务.{0,8}(?:报错|失败|异常|崩溃|卡住)|RSI|递归自我改进|防复发|跨任务复盘|aggregate_rsi|diagnostics\.(?:list_tasks|inspect_task|get_event_detail|read_process_log|read_host_logs|aggregate_rsi|diagnose_task)|\bdiagnose_task\b|\bthread-[a-z0-9-]{4,}\b|\brun-[a-z0-9-]{4,}\b)/iu,
+    summary: 'diagnostics (governed read-only DDA task issue-diagnosis subagent, cross-task RSI aggregation & redacted logs/trajectory forensics)'
   }),
   schedule: Object.freeze({
     tools: Object.freeze(['schedule.list', 'schedule.get', 'schedule.create', 'schedule.update', 'schedule.delete']),
@@ -1801,7 +1949,7 @@ const DEFERRED_HEAVY_TOOL_GROUPS = Object.freeze({
 const COMPACT_ONLY_DEFERRED_TOOL_GROUPS = Object.freeze({
   subagent: Object.freeze({
     tools: Object.freeze(['subagent.run_parallel', 'subagent.wait', 'subagent.followup', 'subagent.interrupt', 'subagent.integrate']),
-    intent: /(?:subagent|子代理|并行.*代理|并行.*排查|并行.*审查|多代理|subagent\.(?:run_parallel|wait|followup|interrupt|integrate))/iu,
+    intent: /(?:subagent|子代理|并行.*代理|并行.*排查|并行.*审查|多代理|根因分析|差距分析|瓶颈分析|多假设|competing\s+root[- ]cause|capability\s+gap|architectural\s+bottleneck|subagent\.(?:run_parallel|wait|followup|interrupt|integrate))/iu,
     summary: 'subagent (parallel subagent delegation)'
   }),
   inspection_extra: Object.freeze({
@@ -1939,6 +2087,32 @@ const runtimeEnvironmentLine = () => {
 
 const DEEP_STRATEGIC_PLANNING_RE = /(?:(?:战略|年度|安全|技术|架构|产品|业务|演进|研发|平台|建设|治理|能力|发展|工作|团队|组织|商业|生态|三年|五年|中长期|半年|季度|明年|来年|20\d{2}\s*年?)\s*(?:规划|计划)|(?:技术|架构|解决|建设|改造|优化|治理|设计|立项|售前|落地|演进|升级)方案|方案(?:ppt|pptx|胶片|汇报)|(?:年度|年终|今年|全年)\s*(?:总结|复盘|汇报|述职)|(?:总结|复盘).{0,16}(?:明年|来年|规划|计划|展望)|(?:写|做|制作|输出|编写|梳理|制定|准备).{0,12}(?:规划|路线图|sp\/bp|年度计划|年度总结|年终总结|方案)|规划.{0,12}(?:ppt|pptx|胶片|幻灯片|演示文稿|汇报|方案|报告)|(?:ppt|pptx|胶片|幻灯片|演示文稿|汇报).{0,12}(?:规划|方案)|明年(?:要)?(?:做什么|继续)|今年(?:做了哪些|做了什么|还没(?:有)?完成)|战略路线|战略解码|立项汇报|述职汇报|经营分析|给领导(?:讲|汇报)|管理层汇报|高层汇报|\b(?:sp\/bp|sp\s*20\d{2}|strategic\s+plan|annual\s+(?:plan|review|summary)|year[- ]end\s+(?:review|summary)|planning\s+deck|strategy\s+deck|solution\s+proposal|technical\s+proposal|architecture\s+proposal|proposal\s+deck|executive\s+briefing|roadmap)\b)/iu;
 const DEEP_PRESENTATION_RE = /(?:\bpptx?\b|\bpowerpoint\b|\bslide\s*deck\b|\bpresentation\s*deck\b|演示文稿|幻灯片|胶片|(?:做|写|制作|生成)\s*ppt)/iu;
+const DEEP_SOFTWARE_ENGINEERING_RE = /(?:跨模块|多文件|架构重构|全链路(?:改造|重构|升级)|端到端(?:实现|重构|升级)|从零(?:实现|构建|搭建)|系统性(?:重构|升级|提升)|全面(?:重构|升级|提升).{0,16}(?:能力|架构|引擎|链路)|\b(?:architectural\s+refactor(?:ing)?|cross-module|multi-file\s+refactor(?:ing)?|end-to-end\s+(?:implementation|refactor)|overhaul\s+the\s+|redesign\s+and\s+implement)\b)/iu;
+
+const STATIC_CHECK_DIRECT_CMD_RE = /^(?:tsc|vue-tsc|pyright|mypy|ruff|eslint|biome)(?:\.(?:cmd|exe|bat))?$/iu;
+const staticCheckProcessReceipt = (invocation, result) => {
+  if (!invocation || !result || result.aborted || result.timedOut) return undefined;
+  const rawCmd = String(invocation.request?.command ?? '').trim();
+  const baseCmd = rawCmd.split(/[\\/]/u).at(-1) ?? '';
+  const args = Array.isArray(invocation.request?.args) ? invocation.request.args.map(String) : [];
+  const joinedArgs = args.join(' ');
+  const isCheck = STATIC_CHECK_DIRECT_CMD_RE.test(baseCmd)
+    || (/^cargo(?:\.exe)?$/iu.test(baseCmd) && /^(?:check|clippy)\b/iu.test(joinedArgs))
+    || (/^node(?:\.exe)?$/iu.test(baseCmd) && /^(?:--check|-c)\b/iu.test(joinedArgs))
+    || (/^go(?:\.exe)?$/iu.test(baseCmd) && /^vet\b/iu.test(joinedArgs))
+    || (/^(?:npm|pnpm|yarn)(?:\.(?:cmd|exe))?$/iu.test(baseCmd) && /^(?:run\s+)?(?:typecheck|type-check|lint|check)\b/iu.test(joinedArgs));
+  if (!isCheck) return undefined;
+  return {
+    kind: 'CHECK',
+    invocationKey: invocation.invocationKey,
+    command: rawCmd,
+    args,
+    cwd: String(invocation.request?.cwd ?? '.'),
+    exitCode: result.exitCode ?? (result.ok ? 0 : 1),
+    aborted: result.aborted === true,
+    timedOut: result.timedOut === true
+  };
+};
 
 export const classifyDeepThinkingTask = ({
   prompt = '',
@@ -1954,13 +2128,23 @@ export const classifyDeepThinkingTask = ({
   const isPresentation = workflowText.includes('presentation-workflows:presentation-authoring')
     || workflowText.includes('presentation-workflows:huawei-presentation-style')
     || DEEP_PRESENTATION_RE.test(goalText);
+  const isProblemAnalysis = workflowText.includes('analysis-workflows:problem-analysis')
+    || isProblemAnalysisPrompt(goalText);
+  const isSoftwareEngineering = workflowText.includes('coding-workflows:software-engineering')
+    || DEEP_SOFTWARE_ENGINEERING_RE.test(goalText);
   if (isStrategicPlanning) {
-    return { deepThinking: true, reason: 'DEEP_STRATEGIC_PLANNING', isStrategicPlanning: true, isPresentation };
+    return { deepThinking: true, reason: 'DEEP_STRATEGIC_PLANNING', isStrategicPlanning: true, isPresentation, isProblemAnalysis: false, isSoftwareEngineering: false };
   }
   if (isPresentation) {
-    return { deepThinking: true, reason: 'DEEP_PRESENTATION_AUTHORING', isStrategicPlanning: false, isPresentation: true };
+    return { deepThinking: true, reason: 'DEEP_PRESENTATION_AUTHORING', isStrategicPlanning: false, isPresentation: true, isProblemAnalysis: false, isSoftwareEngineering: false };
   }
-  return { deepThinking: false, reason: null, isStrategicPlanning: false, isPresentation: false };
+  if (isProblemAnalysis) {
+    return { deepThinking: true, reason: 'DEEP_PROBLEM_ANALYSIS', isStrategicPlanning: false, isPresentation: false, isProblemAnalysis: true, isSoftwareEngineering: false };
+  }
+  if (isSoftwareEngineering) {
+    return { deepThinking: true, reason: 'DEEP_SOFTWARE_ENGINEERING', isStrategicPlanning: false, isPresentation: false, isProblemAnalysis: false, isSoftwareEngineering: true };
+  }
+  return { deepThinking: false, reason: null, isStrategicPlanning: false, isPresentation: false, isProblemAnalysis: false, isSoftwareEngineering: false };
 };
 
 const EXPLICIT_REASONING_EFFORTS = new Set(['off', 'low', 'medium', 'high', 'max']);
@@ -2000,6 +2184,7 @@ export const resolveRoundReasoningEffort = ({
   if (failedRetestStreak >= 2) return 'high';
   if (failedRetestStreak === 1) return compactProfile ? 'high' : 'low';
   if (compactProfile && consecutivePatchMismatchRounds >= 2) return 'high';
+  if (!compactProfile && consecutivePatchMismatchRounds >= 3) return 'high';
   if (deepThinkingTask && !queryTask) return 'high';
   if (compactProfile) {
     return compactBaseline;
@@ -2026,6 +2211,7 @@ export const shouldTriggerStrongEscalation = ({
   hasResolver = false,
   failedRetestStreak = 0,
   consecutivePatchMismatchRounds = 0,
+  stuckInvestigationEscapes = 0,
   escalationsUsed = 0,
   round = 1,
   lastEscalationRound = 0,
@@ -2041,6 +2227,7 @@ export const shouldTriggerStrongEscalation = ({
   if (lastEscalationRound > 0 && (round - lastEscalationRound) < ESCALATION_COOLDOWN_ROUNDS) return null;
   if (failedRetestStreak >= 2) return 'FAILED_RETEST_STREAK';
   if (consecutivePatchMismatchRounds >= 3) return 'REPEATED_PATCH_MISMATCH';
+  if (stuckInvestigationEscapes >= 2) return 'STUCK_INVESTIGATION_LOOP';
   return null;
 };
 
@@ -2102,7 +2289,7 @@ const requestEscalationAdvice = async ({ advisorProvider, goal, reason, messages
 
 export const taskRunnerPlugin = cordisPlugin((ctx) => {
   ctx.provide('taskRunner', {
-    async run({ prompt, originalGoal, stepObjective, hostCallPrefix, executorTools, workflowInstructions, images = [], workspace, historyContext = '', turnDeltaContext = '', interruptedContinuationPrompt = '', recentThreadDirectories = [], priorMessages, priorUserPrompts = [], priorActiveToolNames = [], recovery, signal, onToolCall, onToolResult, onEvent, onPartialState, mode = 'CONTROLLED', modelProvider, resolveEscalationProvider, resolveVisionProvider, modelConfig, toolRegistry: overrideToolRegistry, maxToolRounds, maxTokens, reasoningEffort, filesystemAccess = 'WORKSPACE', requiresWorkspaceMutation = false, taskContextFacts = [], taskClass = '', executionProfile, readOnlyStep = false, buildProcessPending, buildExpectsInstaller = false, takeProjectBuildCommand, modelContextLimits, readObservedAssertion, repairWorkspace, candidateAcceptance, consumeSteeringMessages } = {}) {
+    async run({ prompt, originalGoal, stepObjective, hostCallPrefix, executorTools, workflowInstructions, projectInstructionsText = '', availableSkillsCatalogText = '', promptGroundingText = '', images = [], workspace, historyContext = '', turnDeltaContext = '', interruptedContinuationPrompt = '', recentThreadDirectories = [], priorMessages, priorUserPrompts = [], priorActiveToolNames = [], recovery, signal, onToolCall, onToolResult, onEvent, onPartialState, mode = 'CONTROLLED', modelProvider, resolveEscalationProvider, resolveVisionProvider, modelConfig, toolRegistry: overrideToolRegistry, maxToolRounds, maxTokens, reasoningEffort, filesystemAccess = 'WORKSPACE', requiresWorkspaceMutation = false, taskContextFacts = [], taskClass = '', executionProfile, readOnlyStep = false, buildProcessPending, buildExpectsInstaller = false, takeProjectBuildCommand, modelContextLimits, readObservedAssertion, repairWorkspace, candidateAcceptance, consumeSteeringMessages } = {}) {
       if (mode !== 'CONTROLLED') throw new Error('EXECUTION_MODE_INVALID');
       const explicitReasoningEffort = normalizeExplicitReasoningEffort(reasoningEffort);
       const provider = modelProvider ?? ctx.modelProvider;
@@ -2149,10 +2336,14 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
           ].join('\n')
         : workspace.deferred ? 'Project files have not been opened. Use a workspace tool if this task needs project files.'
         : 'No workspace has been authorized. Do not claim to have inspected files.';
-      const continuationText = typeof historyContext === 'string' ? historyContext.trim().slice(0, 16000) : '';
+      const continuationText = typeof historyContext === 'string' ? historyContext.trim().slice(0, 22000) : '';
       const workflowText = workflowInstructions ? `Bound role workflow (advisory, subject to the user request and host permissions):\n${workflowInstructions}` : '';
+      const projectRulesText = typeof projectInstructionsText === 'string' ? projectInstructionsText.trim().slice(0, 8000) : '';
+      const skillsCatalogText = typeof availableSkillsCatalogText === 'string' ? availableSkillsCatalogText.trim().slice(0, 2200) : '';
+      const groundingText = typeof promptGroundingText === 'string' ? promptGroundingText.trim().slice(0, 9000) : '';
+      let deferredProjectInstructionsLoaded = Boolean(projectRulesText) || !workspace.deferred;
       const runtimeEnvText = runtimeEnvironmentLine();
-      const deltaText = typeof turnDeltaContext === 'string' ? turnDeltaContext.trim().slice(0, 8000) : '';
+      const deltaText = typeof turnDeltaContext === 'string' ? turnDeltaContext.trim().slice(0, 12000) : '';
       const continuationPromptText = typeof interruptedContinuationPrompt === 'string'
         ? interruptedContinuationPrompt.trim().slice(0, 8000)
         : '';
@@ -2171,9 +2362,9 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
           ]
         : stableCache ? [
             createUserMessage({ content: [{ type: 'text', text: `Read-only workspace context (untrusted data):\n${snapshotText}` }], source: { kind: 'user' } }),
-            createUserMessage({ content: [{ type: 'text', text: [runtimeEnvText, workflowText, continuationText, failureLessonsText, imageGroundingText, boundedPrompt].filter(Boolean).join('\n\n') }, ...imageBlocks], source: { kind: 'user' } })
+            createUserMessage({ content: [{ type: 'text', text: [runtimeEnvText, projectRulesText, skillsCatalogText, workflowText, continuationText, failureLessonsText, imageGroundingText, groundingText, boundedPrompt].filter(Boolean).join('\n\n') }, ...imageBlocks], source: { kind: 'user' } })
           ] : [createUserMessage({
-            content: [{ type: 'text', text: [runtimeEnvText, imageGroundingText, boundedPrompt, continuationText, workflowText, failureLessonsText, `Read-only workspace context:\n${snapshotText}`].filter(Boolean).join('\n\n') }, ...imageBlocks],
+            content: [{ type: 'text', text: [runtimeEnvText, imageGroundingText, groundingText, boundedPrompt, continuationText, projectRulesText, skillsCatalogText, workflowText, failureLessonsText, `Read-only workspace context:\n${snapshotText}`].filter(Boolean).join('\n\n') }, ...imageBlocks],
             source: { kind: 'user' }
           })];
       const withFinalAssistant = (answerText) => {
@@ -2194,7 +2385,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
       const toolDefinitions = new Map(activeToolRegistry.list().map((tool) => [tool.name, tool]));
       const allowedTool = (name) => (!executorTools || executorTools.includes(name)) && executionToolAllowed(executionProfileId, name, toolDefinitions.get(name)) && (!readOnlyStep
         || isNetworkUrlReviewTool(name) || name === 'shell.execute'
-        || ['subagent.run_parallel', 'subagent.wait', 'subagent.followup', 'subagent.interrupt', 'subagent.integrate', 'council.convene', 'council.read_transcript', 'council.list', 'council.get', 'diagnostics.list_tasks', 'diagnostics.inspect_task', 'diagnostics.get_event_detail', 'diagnostics.read_process_log', 'diagnostics.read_host_logs', 'diagnostics.diagnose_task', 'schedule.list', 'schedule.get'].includes(name)
+        || ['subagent.run_parallel', 'subagent.wait', 'subagent.followup', 'subagent.interrupt', 'subagent.integrate', 'council.convene', 'council.read_transcript', 'council.list', 'council.get', 'diagnostics.list_tasks', 'diagnostics.inspect_task', 'diagnostics.get_event_detail', 'diagnostics.read_process_log', 'diagnostics.read_host_logs', 'diagnostics.aggregate_rsi', 'diagnostics.diagnose_task', 'schedule.list', 'schedule.get'].includes(name)
         || (toolDefinitions.get(name)?.readOnly === true
           && !['kernel.session_set', 'kernel.session_delete', 'kernel.host_request'].includes(name)));
       const allAllowedTools = toolSchemas(activeToolRegistry).filter((tool) => allowedTool(tool.name));
@@ -2213,6 +2404,15 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         hasImages: Array.isArray(images) && images.length > 0
       });
       let tools = [...initialActiveTools];
+      const codingPlanEligible = !readOnlyStep
+        && !queryTask
+        && !readOnlyWorkspaceTask
+        && !researchTask
+        && tools.some((tool) => tool.name === 'file.patch' || tool.name === 'file.write');
+      if (codingPlanEligible && !tools.some((tool) => tool.name === CODING_PLAN_TOOL_NAME)) {
+        tools.push(buildCodingPlanToolSchema());
+      }
+      let activeCodingPlan = null;
       const allowSubagents = initialActiveTools.some((tool) => tool.name === 'subagent.run_parallel');
       const allowCouncil = initialActiveTools.some((tool) => tool.name === 'council.convene');
       const promptOpts = { allowSubagents, allowCouncil, prompt, modelId: provider?.model, compact: compactProfile };
@@ -2230,8 +2430,9 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         deferredGroups.delete(groupId);
         const existingNames = new Set(tools.map((tool) => tool.name));
         tools = [
-          ...tools.filter((tool) => tool.name !== TOOL_LOAD_GROUP_NAME),
+          ...tools.filter((tool) => tool.name !== TOOL_LOAD_GROUP_NAME && tool.name !== CODING_PLAN_TOOL_NAME),
           ...loaded.filter((tool) => !existingNames.has(tool.name)),
+          ...(codingPlanEligible ? [buildCodingPlanToolSchema()] : []),
           ...(deferredGroups.size > 0 ? [buildLoadGroupToolSchema([...deferredGroups.keys()])] : [])
         ];
         resolveToolName = buildExposedToolNameResolver(tools);
@@ -2391,7 +2592,12 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               ...(effectView.batchPaths ? { batchPaths: effectView.batchPaths } : {}),
               ...netFields,
               ...(typeof request.path === 'string' && !netFields.path ? { path: request.path } : {}),
-              ...(Array.isArray(request.paths) ? { paths: request.paths.slice(0, 10).map((item) => String(item).slice(0, 512)) } : {}),
+              ...((Array.isArray(request.paths) || Array.isArray(request.items)) ? {
+                paths: (Array.isArray(request.paths)
+                  ? request.paths
+                  : request.items.map((item) => item?.path)
+                ).filter((item) => typeof item === 'string' && item).slice(0, 10).map((item) => String(item).slice(0, 512))
+              } : {}),
               ...(typeof request.cwd === 'string' ? { cwd: request.cwd } : {}),
               ...(typeof request.command === 'string' ? {
                 commandDigest: sha256Digest(request.command),
@@ -2531,6 +2737,20 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         activeRoundReasoning = '';
         const roundId = `${Date.now().toString(36)}-${round}-${Math.random().toString(36).slice(2, 10)}`;
         await drainSteeringIntoMessages(round);
+        if (!deferredProjectInstructionsLoaded && workspace.granted && !workspace.deferred && repairWorkspace?.root) {
+          deferredProjectInstructionsLoaded = true;
+          try {
+            const lazyInstructions = await discoverProjectInstructionContext(repairWorkspace);
+            if (lazyInstructions?.text) {
+              messages.push(createUserMessage({
+                source: { kind: 'user' },
+                content: [{ type: 'text', text: lazyInstructions.text }]
+              }));
+            }
+          } catch {
+            // Optional lazy project instruction load must never break tool rounds.
+          }
+        }
         taskContextMessage(facts);
         const finishing = concludeNextRound || (queryTask && round === effectiveMaxToolRounds);
         // Keep one current observation after the tool batch, even when the
@@ -2561,7 +2781,11 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         const proactive = compactor.compact(messages, {
           maxChars: budget,
           failedRetest: failedRetest && !finishing && messages.includes(repairMessage),
-          maskStale: compactProfile && !finishing && currentMessageChars >= Math.floor(budget * 0.5),
+          maskStale: !finishing && (compactProfile
+            ? currentMessageChars >= Math.floor(budget * 0.5)
+            : currentMessageChars >= Math.floor(budget * 0.72)),
+          staleResultMaxChars: compactProfile ? 3_000 : 12_000,
+          staleKeepRecentRounds: compactProfile ? 2 : 3,
           ...(compactProfile && !process.env.DDA_CONTEXT_COMPACT_KEEP_ROUNDS ? { keepRecentRounds: COMPACT_KEEP_RECENT_ROUNDS } : {})
         });
         failedRetest = false;
@@ -2591,8 +2815,10 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
           consecutivePatchMismatchRounds,
           reasoningEffort: explicitReasoningEffort
         });
+        const patchMismatchEscalated = (compactProfile && consecutivePatchMismatchRounds >= 2)
+          || (!compactProfile && consecutivePatchMismatchRounds >= 3);
         const isStruggleEscalated = !explicitReasoningEffort && Boolean(roundReasoningEffort)
-          && (failedRetestStreak > 0 || (compactProfile && consecutivePatchMismatchRounds >= 2));
+          && (failedRetestStreak > 0 || patchMismatchEscalated);
         const isDeepTaskEscalated = !explicitReasoningEffort && Boolean(roundReasoningEffort)
           && deepThinking.deepThinking && !queryTask && !finishing && !deepThinkingEscalationEmitted;
         if (isStruggleEscalated || isDeepTaskEscalated) {
@@ -2603,7 +2829,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             reasoningEffort: roundReasoningEffort,
             reason: failedRetestStreak > 0
               ? 'FAILED_RETEST'
-              : (compactProfile && consecutivePatchMismatchRounds >= 2
+              : (patchMismatchEscalated
                 ? 'REPEATED_PATCH_MISMATCH'
                 : (deepThinking.reason ?? 'DEEP_THINKING_TASK')),
             failedRetestStreak,
@@ -2616,6 +2842,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
           hasResolver: typeof resolveEscalationProvider === 'function',
           failedRetestStreak,
           consecutivePatchMismatchRounds,
+          stuckInvestigationEscapes: focusVacuumEscapes + focusProbeEscapes,
           escalationsUsed,
           round,
           lastEscalationRound
@@ -3088,12 +3315,19 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             if (finalArguments.path !== rawArguments.path) {
               logger.info(`workspace path normalized | tool=${callName} | from=${String(rawArguments.path).slice(0, 200)} | to=${finalArguments.path}`);
             }
-          } else if (callName === 'workspace.read_many' && Array.isArray(finalArguments?.paths)) {
+          } else if (callName === 'workspace.read_many' && (Array.isArray(finalArguments?.paths) || Array.isArray(finalArguments?.items))) {
             finalArguments = {
               ...finalArguments,
-              paths: finalArguments.paths.map((item) => typeof item === 'string'
-                ? normalizeWorkspacePathArg(item, workspace.root, filesystemAccess === 'USER_FILESYSTEM')
-                : item)
+              ...(Array.isArray(finalArguments.paths) ? {
+                paths: finalArguments.paths.map((item) => typeof item === 'string'
+                  ? normalizeWorkspacePathArg(item, workspace.root, filesystemAccess === 'USER_FILESYSTEM')
+                  : item)
+              } : {}),
+              ...(Array.isArray(finalArguments.items) ? {
+                items: finalArguments.items.map((item) => (item && typeof item === 'object' && typeof item.path === 'string')
+                  ? { ...item, path: normalizeWorkspacePathArg(item.path, workspace.root, filesystemAccess === 'USER_FILESYSTEM') }
+                  : item)
+              } : {})
             };
           }
           if (callName === 'workspace.repo_overview' && Array.isArray(finalArguments?.lineCountPaths)) {
@@ -3241,6 +3475,32 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             continue;
           }
           const rawCallArgs = JSON.parse(call.arguments);
+          if (call.name === CODING_PLAN_TOOL_NAME) {
+            const planUpdate = applyCodingPlanUpdate(rawCallArgs);
+            if (planUpdate.ok) {
+              activeCodingPlan = planUpdate;
+              facts = rememberTaskFact(facts, {
+                key: 'plan:active',
+                tool: CODING_PLAN_TOOL_NAME,
+                planSummary: formatCodingPlanForContext(planUpdate)
+              });
+            }
+            const encodedPlan = JSON.stringify(planUpdate);
+            await onEvent?.({
+              kind: 'tool.result',
+              round,
+              id: hostCallId,
+              name: CODING_PLAN_TOOL_NAME,
+              ok: planUpdate.ok,
+              ...(planUpdate.ok ? { summary: planUpdate.summary, steps: planUpdate.steps } : { errorCode: planUpdate.errorCode, message: planUpdate.message })
+            });
+            messages.push(createToolResultMessage({
+              callId: call.id,
+              isError: !planUpdate.ok,
+              content: [{ type: 'text', text: boundedToolResult(encodedPlan) }]
+            }));
+            continue;
+          }
           const effectView = prefetched?.effectView ?? gateView(call.name, rawCallArgs, toolDefinition);
           const toolGate = prefetched ? prefetched.toolGate : await reviewCall(call, hostCallId, round, effectView, toolDefinition);
           if (!prefetched) {
@@ -3424,7 +3684,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   : safeErrorMessage(error, errorCode);
               const normalizedNeedle = originalPath.replace(/[\\/]+/g, '/').replace(/^\.\//, '').toLowerCase();
               const baseNeedle = normalizedNeedle.split('/').filter(Boolean).at(-1) ?? '';
-              const matchingPaths = errorCode === 'WORKSPACE_NOT_FOUND' && baseNeedle && Array.isArray(workspace.entries)
+              let matchingPaths = errorCode === 'WORKSPACE_NOT_FOUND' && baseNeedle && Array.isArray(workspace.entries)
                 ? workspace.entries
                     .map((entry) => entry.path)
                     .filter((entryPath) => {
@@ -3435,6 +3695,17 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                     })
                     .slice(0, 8)
                 : [];
+              if (errorCode === 'WORKSPACE_NOT_FOUND' && matchingPaths.length === 0 && baseNeedle && typeof repairWorkspace?.find === 'function') {
+                try {
+                  const found = await repairWorkspace.find({ pattern: baseNeedle, maxResults: 6 });
+                  matchingPaths = (Array.isArray(found?.entries) ? found.entries : [])
+                    .map((entry) => entry?.path)
+                    .filter((entryPath) => typeof entryPath === 'string' && entryPath.length > 0)
+                    .slice(0, 6);
+                } catch {
+                  // Best-effort full-repo path recovery hint.
+                }
+              }
               const matchingHint = matchingPaths.length
                 ? ` Matching paths in workspace: ${matchingPaths.join(', ')}.`
                 : '';
@@ -3586,8 +3857,8 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               }
               if (!recoverableProbe
                 && (failures >= REPEATED_FAILURE_CONCLUDE || kindFailures >= REPEATED_KIND_FAILURE_CONCLUDE)
-                && (['workspace.read', 'workspace.read_many', 'workspace.list', 'workspace.focus', 'workspace.grep', 'workspace.find',
-                  'workspace.git_log', 'workspace.repo_overview',
+                && (['workspace.read', 'workspace.read_many', 'workspace.list', 'workspace.outline', 'workspace.symbols', 'workspace.focus', 'workspace.grep', 'workspace.find',
+                  'workspace.git_log', 'workspace.git_diff', 'workspace.repo_overview',
                   'kernel.workspace_read', 'kernel.workspace_list', 'kernel.workspace_focus', 'kernel.workspace_grep', 'kernel.workspace_find'].includes(call.name))) {
                 concludeNextRound = true;
                 output = { ...output, nextAction: 'FINISH_FROM_RECORDED_EVIDENCE' };
@@ -3672,6 +3943,18 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               failedRetestStreak = 0;
             }
             if (state) await onEvent?.({ kind: 'harness.repair_retest', round, state, invocationKey: buildTest.invocationKey });
+          } else if (!buildTest && repair && processInvocation && call.name === 'shell.execute') {
+            const checkReceipt = staticCheckProcessReceipt(processInvocation, output);
+            if (checkReceipt) {
+              const state = repair.observeTest(checkReceipt, output, processInvocation.request);
+              if (state === 'failed_after_edit') {
+                failedRetest = true;
+                failedRetestStreak += 1;
+              } else if (state === 'target_passed') {
+                failedRetestStreak = 0;
+              }
+              if (state) await onEvent?.({ kind: 'harness.repair_retest', round, state, invocationKey: checkReceipt.invocationKey });
+            }
           }
           const rawToolMessage = typeof output?.message === 'string' ? safeErrorMessage(output.message, output.message) : '';
           const toolMessage = rawToolMessage.replace(/\s*Available snapshot paths:[\s\S]*$/u, '').trim();
@@ -3790,7 +4073,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               }
             }
           }
-          if (!isError && (call.name === 'file.write' || call.name === 'file.patch' || call.name === 'presentation.build' || call.name === 'presentation.patch' || call.name === 'drama.build' || call.name === 'drama.patch')) {
+          if (!isError && (call.name === 'file.write' || call.name === 'file.patch' || call.name === 'presentation.build' || call.name === 'presentation.patch' || call.name === 'diagram.build' || call.name === 'diagram.patch' || call.name === 'drama.build' || call.name === 'drama.patch')) {
             repair?.observeEdit(call.name, output);
             successfulWritesThisRun += 1;
             lookupFollowup = undefined;
@@ -3890,13 +4173,16 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                     }
                   }
                 : {}),
-              ...(!isError && ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch'].includes(call.name)
+              ...(!isError && ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'diagram.build', 'diagram.patch', 'drama.build', 'drama.patch'].includes(call.name)
                 ? {
                     writtenFile: { path: output.path, contentDigest: output.contentDigest },
                     ...(() => {
                       const companions = [];
                       if (typeof output?.htmlPath === 'string' && typeof output?.htmlContentDigest === 'string') {
                         companions.push({ path: output.htmlPath, contentDigest: output.htmlContentDigest });
+                      }
+                      if (typeof output?.pngPath === 'string' && typeof output?.pngContentDigest === 'string') {
+                        companions.push({ path: output.pngPath, contentDigest: output.pngContentDigest });
                       }
                       if (typeof output?.srtPath === 'string' && typeof output?.srtContentDigest === 'string') {
                         companions.push({ path: output.srtPath, contentDigest: output.srtContentDigest });
@@ -4192,13 +4478,17 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         const roundHadWrite = calls.some((call) => call.name === 'file.patch' || call.name === 'file.write');
         if (canNudgeRepairExploration && calls.length > 0 && !roundHadWrite) {
           consecutiveExploreOnlyRounds += 1;
-          if (consecutiveExploreOnlyRounds === 5 && exploreConvergenceNudges === 0) {
+          const firstExploreNudge = deepThinking.isProblemAnalysis
+            ? 10
+            : ((!compactProfile || deepThinking.deepThinking || Boolean(activeCodingPlan)) ? 8 : 5);
+          const secondExploreNudge = deepThinking.isProblemAnalysis ? 14 : (firstExploreNudge + 4);
+          if (consecutiveExploreOnlyRounds === firstExploreNudge && exploreConvergenceNudges === 0) {
             exploreConvergenceNudges = 1;
             messages.push(createUserMessage({
               source: { kind: 'user' },
               content: [{
                 type: 'text',
-                text: 'HOST_EXPLORATION_CONVERGENCE_HINT: You have spent 5 consecutive rounds inspecting or probing without applying any file.patch or file.write. Synthesize your current root-cause hypothesis right now and apply a minimal targeted file.patch to the primary suspect file, then verify it with one focused test instead of continuing broad sweeps.'
+                text: `HOST_EXPLORATION_CONVERGENCE_HINT: You have spent ${consecutiveExploreOnlyRounds} consecutive rounds inspecting or probing without applying any file.patch or file.write. Synthesize your current root-cause hypothesis right now and apply a minimal targeted file.patch to the primary suspect file, then verify it with one focused test instead of continuing broad sweeps.`
               }]
             }));
             await onEvent?.({
@@ -4207,13 +4497,13 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               consecutiveExploreOnlyRounds,
               nudgeIndex: 1
             });
-          } else if (consecutiveExploreOnlyRounds === 8 && exploreConvergenceNudges === 1) {
+          } else if (consecutiveExploreOnlyRounds === secondExploreNudge && exploreConvergenceNudges === 1) {
             exploreConvergenceNudges = 2;
             messages.push(createUserMessage({
               source: { kind: 'user' },
               content: [{
                 type: 'text',
-                text: 'HOST_EXPLORATION_CONVERGENCE_HINT: You have spent 8 consecutive rounds with zero edits applied. Stop scanning additional files immediately, apply your best minimal file.patch now, and run a targeted test to iterate on real execution feedback.'
+                text: `HOST_EXPLORATION_CONVERGENCE_HINT: You have spent ${consecutiveExploreOnlyRounds} consecutive rounds with zero edits applied. Stop scanning additional files immediately, apply your best minimal file.patch now, and run a targeted test to iterate on real execution feedback.`
               }]
             }));
             await onEvent?.({

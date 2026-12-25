@@ -24,7 +24,42 @@ const STOPWORD_TOKENS = new Set([
   'use', 'using', 'used', 'does', 'did', 'done', 'get', 'got', 'make', 'made',
   'in', 'on', 'to', 'of', 'is', 'it', 'as', 'at', 'by', 'or', 'be', 'do', 'an', 'if', 'no', 'so', 'up'
 ]);
+const GLOBAL_SCOPES = new Set(['global', 'user', 'preference']);
+const WORKSPACE_SCOPES = new Set(['workspace', 'project']);
+const GENERIC_KEY_PREFIX_TOKENS = new Set([
+  'workflow', 'cmd', 'pitfall', 'project', 'files', 'ki', 'pref', 'preference', 'rule', 'correction', 'recovery', 'playbook', 'pin', 'timeout', 'skip', 'terminal'
+]);
 const SPECIFIC_ASCII_TOKEN_RE = /^[a-z0-9_.-]{3,}$/u;
+const PINNED_KEY_RE = /^(?:preference|pref|correction|rule|pin):/iu;
+const PINNED_KINDS = new Set(['PREFERENCE', 'RULE']);
+const MAX_PINNED_ITEMS = 6;
+const SYNONYM_GROUPS = [
+  ['build', 'compile', 'bundle', 'package', '编译', '构建', '打包'],
+  ['test', 'spec', 'unit', 'vitest', 'jest', '测试', '单测', '用例'],
+  ['fix', 'repair', 'debug', 'recovery', 'error', 'bug', '修复', '排障', '报错', '恢复', '故障'],
+  ['auth', 'login', 'token', 'oauth', '鉴权', '认证', '登录'],
+  ['deploy', 'release', 'publish', '部署', '发布', '上线'],
+  ['config', 'setting', 'env', '配置', '设置'],
+  ['memory', 'remember', 'knowledge', 'preference', '记忆', '知识', '偏好', '经验'],
+  ['ppt', 'pptx', 'presentation', 'slide', 'deck', '胶片', '幻灯片', '演示'],
+  ['drama', 'video', 'mp4', '短剧', '视频', '分镜'],
+  ['schedule', 'cron', '定时', '周期', '巡检'],
+  ['harmony', 'harmonyos', 'arkts', 'arkui', 'deveco', '鸿蒙']
+];
+
+const expandSynonyms = (tokens) => {
+  const direct = new Set(tokens);
+  const expanded = new Set();
+  for (const token of tokens) {
+    for (const group of SYNONYM_GROUPS) {
+      if (!group.includes(token)) continue;
+      for (const candidate of group) {
+        if (!direct.has(candidate)) expanded.add(candidate);
+      }
+    }
+  }
+  return [...expanded];
+};
 
 const tokenize = (value) => {
   const lower = String(value ?? '').toLowerCase();
@@ -45,22 +80,88 @@ const tokenize = (value) => {
   }
   return [...out];
 };
+
+const tokenizeMemory = (memory) => {
+  const statementTokens = tokenize(memory?.statement);
+  const rawKey = typeof memory?.key === 'string'
+    ? memory.key.replace(/[:/_.-]+/gu, ' ')
+    : '';
+  const keyTokens = rawKey
+    ? tokenize(rawKey).filter((token) => !GENERIC_KEY_PREFIX_TOKENS.has(token))
+    : [];
+  if (!keyTokens.length) return statementTokens;
+  return [...new Set([...statementTokens, ...keyTokens])];
+};
+
 const digest = (value) => `sha256:${createHash('sha256').update(JSON.stringify(value), 'utf8').digest('hex')}`;
 
-const scoreMemory = (memory, queryTokens) => {
-  const tokens = tokenize(memory.statement);
-  if (!tokens.length || !queryTokens.length) return 0;
-  const tokenSet = new Set(tokens);
+const isPinnedMemory = (memory, { includeGlobal = false, includePinned = false } = {}) => {
+  const scopeLower = String(memory?.scope ?? '').toLowerCase();
+  const kindUpper = String(memory?.kind ?? '').toUpperCase();
+  const key = typeof memory?.key === 'string' ? memory.key : '';
+  if (includeGlobal && GLOBAL_SCOPES.has(scopeLower)) return true;
+  if (includePinned && (PINNED_KINDS.has(kindUpper) || PINNED_KEY_RE.test(key) || GLOBAL_SCOPES.has(scopeLower))) return true;
+  return false;
+};
+
+const memoryKnowledgeSlug = (key) => {
+  if (typeof key !== 'string' || !key.trim()) return '';
+  const trimmed = key.trim().toLowerCase();
+  const bare = trimmed.startsWith('ki:') ? trimmed.slice(3) : trimmed;
+  return bare.replace(/[^a-z0-9_-]+/gu, '-').replace(/^-+|-+$/gu, '');
+};
+
+const hasKnowledgeDetail = (memory, knowledgeIds) => {
+  if (!(knowledgeIds instanceof Set) || knowledgeIds.size === 0) return false;
+  const key = typeof memory?.key === 'string' ? memory.key.trim().toLowerCase() : '';
+  if (!key) return false;
+  if (knowledgeIds.has(key)) return true;
+  const slug = memoryKnowledgeSlug(key);
+  return Boolean(slug && knowledgeIds.has(slug));
+};
+
+const buildIdfMap = (tokenizedMemories, queryTokens) => {
+  const idf = new Map();
+  const total = tokenizedMemories.length;
+  for (const token of queryTokens) {
+    let df = 0;
+    for (const tokenSet of tokenizedMemories) {
+      if (tokenSet.has(token)) df += 1;
+    }
+    idf.set(token, Math.log(1 + (total + 1) / (df + 1)));
+  }
+  return idf;
+};
+
+const scoreMemory = (memory, tokenSet, queryTokens, synonymTokens, idfMap) => {
+  if (!tokenSet.size || !queryTokens.length) return 0;
   const matched = queryTokens.filter((token) => tokenSet.has(token));
-  if (!matched.length) return 0;
-  const score = matched.length / Math.max(tokens.length, queryTokens.length);
+  const synMatched = synonymTokens.filter((token) => tokenSet.has(token));
+  if (!matched.length && !synMatched.length) return 0;
+  const rawOverlap = (matched.length + synMatched.length * 0.7) / Math.max(tokenSet.size, queryTokens.length);
   // Prevent a single accidental overlap bigram in a long unrelated memory
   // from triggering noisy recall on multi-token queries.
-  if (queryTokens.length >= 2 && matched.length === 1) {
+  if (queryTokens.length >= 2 && matched.length === 1 && synMatched.length === 0) {
     const hasSpecificAscii = SPECIFIC_ASCII_TOKEN_RE.test(matched[0]);
-    if (!hasSpecificAscii && score < 0.08) return 0;
+    if (!hasSpecificAscii && rawOverlap < 0.08) return 0;
   }
-  return score;
+  let weightedSum = 0;
+  let totalQueryWeight = 0;
+  for (const token of queryTokens) {
+    const baseWeight = (idfMap?.get(token) ?? 1) * (SPECIFIC_ASCII_TOKEN_RE.test(token) ? 1.25 : 1);
+    totalQueryWeight += baseWeight;
+    if (tokenSet.has(token)) weightedSum += baseWeight;
+  }
+  for (const token of synonymTokens) {
+    if (!tokenSet.has(token)) continue;
+    const baseWeight = (idfMap?.get(token) ?? 1) * 0.7;
+    weightedSum += baseWeight;
+  }
+  const lexical = totalQueryWeight > 0 ? weightedSum / totalQueryWeight : rawOverlap;
+  const confidence = Number.isFinite(memory?.confidence) ? Math.max(0, Math.min(1, memory.confidence)) : 0.5;
+  const useCount = Number.isFinite(memory?.useCount) ? Math.max(0, memory.useCount) : 0;
+  const qualityFactor = 1 + 0.15 * confidence + 0.08 * Math.min(3, Math.log1p(useCount));
+  return Math.max(lexical, rawOverlap) * qualityFactor;
 };
 
 /** A local ContextPort implementation used until the OpenViking sidecar is
@@ -79,30 +180,77 @@ export class JournalContextPort {
     this.#provider = bounded(provider, 80) || 'memory-journal';
   }
 
-  async recall({ query = '', scope = 'workspace', workspacePath, limit = 16, maxChars = 3000 } = {}) {
+  async recall({
+    query = '',
+    scope = 'workspace',
+    workspacePath,
+    limit = 16,
+    maxChars = 3000,
+    includeGlobal = false,
+    includePinned = false,
+    now = Date.now(),
+    knowledgeIds
+  } = {}) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 64 || !Number.isInteger(maxChars) || maxChars < 128 || maxChars > 16000) {
       throw new Error('CONTEXT_RECALL_OPTIONS_INVALID');
     }
     const queryTokens = tokenize(query);
+    const synonymTokens = queryTokens.length ? expandSynonyms(queryTokens) : [];
+    const shouldPinGlobals = includePinned === true || includeGlobal === true;
+    const scopeLower = String(scope).toLowerCase();
     const workspace = memoryWorkspaceKey(workspacePath);
-    const scoped = ['workspace', 'project'].includes(String(scope).toLowerCase());
+    const scoped = WORKSPACE_SCOPES.has(scopeLower);
     const records = await this.#locateMemories(this.#journal.list());
-    const activeInScope = records
-      .filter(memory => !scoped || (workspace && memoryWorkspaceKey(memory.workspacePath) === workspace))
-      .filter((memory) => experienceTakesEffect(memory))
-      .filter((memory) => String(memory.scope).toLowerCase() === String(scope).toLowerCase());
-    const scored = activeInScope
-      .map((memory) => ({
-        memory,
-        score: scoreMemory(memory, queryTokens),
-        isProjectGuidance: String(memory.kind ?? 'PROJECT').toUpperCase() !== 'TASK_OUTCOME'
-      }))
-      .filter(({ score }) => score > 0 || !queryTokens.length)
-      .sort((left, right) => right.score - left.score || Number(right.isProjectGuidance) - Number(left.isProjectGuidance) || right.memory.updatedAtMs - left.memory.updatedAtMs)
-      .slice(0, limit);
+    const effective = records.filter((memory) => {
+      if (!experienceTakesEffect(memory)) return false;
+      if (Number.isFinite(memory.expiresAtMs) && memory.expiresAtMs <= now) return false;
+      return true;
+    });
+    const supersededIds = new Set();
+    for (const memory of effective) {
+      if (typeof memory.supersedesMemoryId === 'string' && memory.supersedesMemoryId) {
+        supersededIds.add(memory.supersedesMemoryId);
+      }
+    }
+    const activeInScope = effective
+      .filter((memory) => !supersededIds.has(memory.memoryId))
+      .filter((memory) => {
+        const memoryScope = String(memory.scope).toLowerCase();
+        if (includeGlobal) {
+          if (GLOBAL_SCOPES.has(memoryScope)) return true;
+          if (!WORKSPACE_SCOPES.has(memoryScope) && memoryScope !== scopeLower) return false;
+          return Boolean(workspace && memoryWorkspaceKey(memory.workspacePath) === workspace);
+        }
+        if (scoped && !(workspace && memoryWorkspaceKey(memory.workspacePath) === workspace)) return false;
+        return memoryScope === scopeLower;
+      });
+    const tokenSets = activeInScope.map((memory) => new Set(tokenizeMemory(memory)));
+    const idfMap = queryTokens.length ? buildIdfMap(tokenSets, [...queryTokens, ...synonymTokens]) : undefined;
+    const rawScored = activeInScope.map((memory, index) => ({
+      memory,
+      score: scoreMemory(memory, tokenSets[index], queryTokens, synonymTokens, idfMap),
+      pinned: shouldPinGlobals && isPinnedMemory(memory, { includeGlobal, includePinned }),
+      isProjectGuidance: String(memory.kind ?? 'PROJECT').toUpperCase() !== 'TASK_OUTCOME'
+    }));
+    const lexicalMatches = rawScored
+      .filter((entry) => entry.score > 0 || !queryTokens.length)
+      .sort((left, right) => right.score - left.score || Number(right.isProjectGuidance) - Number(left.isProjectGuidance) || (right.memory.updatedAtMs ?? 0) - (left.memory.updatedAtMs ?? 0));
+    let combined;
+    if (shouldPinGlobals && queryTokens.length) {
+      const matchedIds = new Set(lexicalMatches.map((entry) => entry.memory.memoryId));
+      const pinnedExtras = rawScored
+        .filter((entry) => entry.pinned && !matchedIds.has(entry.memory.memoryId))
+        .sort((left, right) => (right.memory.confidence ?? 0) - (left.memory.confidence ?? 0) || (right.memory.updatedAtMs ?? 0) - (left.memory.updatedAtMs ?? 0))
+        .slice(0, MAX_PINNED_ITEMS)
+        .map((entry) => ({ ...entry, score: 0.05 }));
+      combined = [...lexicalMatches, ...pinnedExtras].slice(0, limit);
+    } else {
+      combined = lexicalMatches.slice(0, limit);
+    }
     const items = [];
     let chars = 0;
-    for (const { memory, score } of scored) {
+    for (const { memory, score } of combined) {
+      const hasDetails = hasKnowledgeDetail(memory, knowledgeIds);
       const item = {
         memoryId: memory.memoryId,
         scope: bounded(memory.scope, 160),
@@ -110,6 +258,8 @@ export class JournalContextPort {
         status: memory.status,
         ...(memory.workspacePath ? { workspacePath: memory.workspacePath } : {}),
         ...(memory.key ? { key: bounded(memory.key, 240) } : {}),
+        ...(Number.isInteger(memory.version) && memory.version >= 1 ? { version: memory.version } : {}),
+        ...(hasDetails ? { hasDetails: true } : {}),
         statement: bounded(memory.statement, 1200),
         confidence: memory.confidence,
         score,
@@ -134,7 +284,10 @@ export class JournalContextPort {
       kind: bounded(input.kind, 64) || 'PROJECT',
       key: input.key === undefined ? undefined : bounded(input.key, 256),
       validFromMs: input.validFromMs,
-      expiresAtMs: input.expiresAtMs
+      expiresAtMs: input.expiresAtMs,
+      ...(Number.isInteger(input.version) && input.version >= 1 ? { version: input.version } : {}),
+      ...(typeof input.supersedesMemoryId === 'string' && input.supersedesMemoryId ? { supersedesMemoryId: bounded(input.supersedesMemoryId, 240) } : {}),
+      ...(Array.isArray(input.conflictsWithMemoryIds) && input.conflictsWithMemoryIds.length ? { conflictsWithMemoryIds: input.conflictsWithMemoryIds.slice(0, 16) } : {})
     };
     const record = this.#journal.hasDurableSink && typeof this.#journal.proposeDurably === 'function'
       ? await this.#journal.proposeDurably(payload)

@@ -613,10 +613,58 @@ export function formatHumanCommandResult(command, subcommand, result, { color = 
     return `${result.plugins.map((p) => `${p.pluginId ?? p.name ?? ''}  [${p.status ?? 'ACTIVE'}]  v${p.version ?? '0.0.0'}`).join('\n')}\n`;
   }
   if (command === 'diagnose') {
+    if (Array.isArray(result.rsiBacklog)) {
+      const lines = [
+        `跨任务 RSI 聚合完成  scope=${result.workspaceLabel ?? '全部本地项目'}  scanned=${result.scannedThreadCount ?? 0}  analyzed=${result.analyzedThreadCount ?? 0}  errors=${result.errorThreadCount ?? 0}  highTurn=${result.highTurnThreadCount ?? 0}  hardFailures=${result.totalHardFailures ?? 0}`
+      ];
+      if (Array.isArray(result.topErrorCodes) && result.topErrorCodes.length > 0) {
+        lines.push('高频错误码：');
+        for (const item of result.topErrorCodes.slice(0, 6)) {
+          lines.push(`  - ${item.code}: ${item.threadCount} 任务 / ${item.occurrenceCount} 次`);
+        }
+      }
+      if (result.rsiBacklog.length > 0) {
+        lines.push('RSI 改进清单：');
+        for (const item of result.rsiBacklog.slice(0, 8)) {
+          const covered = item.alreadyCoveredBySkill?.enabled ? ` [已覆盖:${item.alreadyCoveredBySkill.name}]` : '';
+          lines.push(`  - [${item.priority}] [${item.dimensionLabel ?? item.dimension}] ${item.title} (${item.affectedThreadCount} 任务, 收益分 ${item.impactScore})${covered}`);
+          if (item.verificationProbe) lines.push(`    验证: ${item.verificationProbe}`);
+        }
+      } else {
+        lines.push('暂无高置信度跨任务 RSI 演进项。');
+      }
+      if (result.topRsiShortNote) lines.push(`手打 RSI 改进：${result.topRsiShortNote}`);
+      return `${lines.join('\n')}\n`;
+    }
+    if (result.threads && typeof result.threads === 'object' && !Array.isArray(result.threads)) {
+      const entries = Object.entries(result.threads);
+      if (entries.length === 0) return '错误索引扫描完成：未发现含错误任务。\n';
+      const lines = [`错误索引扫描完成：共 ${entries.length} 个含错误任务`];
+      for (const [tid, info] of entries.slice(0, 20)) {
+        const codes = Array.isArray(info?.errorCodes) && info.errorCodes.length > 0 ? info.errorCodes.slice(0, 4).join(', ') : '-';
+        lines.push(`  - ${tid}  errors=${info?.errorCount ?? 0}  hard=${info?.hardFailureCount ?? 0}  codes=[${codes}]`);
+      }
+      return `${lines.join('\n')}\n`;
+    }
     const threadId = result.thread?.id ?? result.threadId ?? '';
     const runs = Array.isArray(result.runs) ? result.runs.length : 0;
     const issues = Array.isArray(result.issues) ? result.issues.length : 0;
-    return `诊断完成  thread=${threadId || '-'}  runs=${runs}  issues=${issues}\n`;
+    const lines = [`诊断完成  thread=${threadId || '-'}  runs=${runs}  issues=${issues}`];
+    if (Array.isArray(result.preliminarySignals) && result.preliminarySignals.length > 0) {
+      lines.push('初筛信号：');
+      for (const sig of result.preliminarySignals.slice(0, 6)) {
+        lines.push(`  - [${sig.severity ?? 'INFO'}] ${sig.code}: ${sig.summary}`);
+      }
+    }
+    if (Array.isArray(result.rsiSuggestions) && result.rsiSuggestions.length > 0) {
+      lines.push('RSI 改进建议：');
+      for (const item of result.rsiSuggestions.slice(0, 5)) {
+        lines.push(`  - [${item.priority}] [${item.dimensionLabel ?? item.dimension}] ${item.title}`);
+        if (item.verificationProbe) lines.push(`    验证: ${item.verificationProbe}`);
+      }
+    }
+    if (result.rsiShortNote) lines.push(`手打 RSI 改进：${result.rsiShortNote}`);
+    return `${lines.join('\n')}\n`;
   }
   return `${JSON.stringify(result, null, 2)}\n`;
 }

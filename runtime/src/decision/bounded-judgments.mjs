@@ -52,12 +52,16 @@ export const READONLY_WORKSPACE_TOOLS = Object.freeze([
   'workspace.list',
   'workspace.read',
   'workspace.read_many',
+  'workspace.outline',
+  'workspace.symbols',
   'workspace.focus',
   'workspace.grep',
   'workspace.find',
   'workspace.inspect_binary',
   'workspace.git_log',
+  'workspace.git_diff',
   'workspace.repo_overview',
+  'file.diff',
   'presentation.inspect',
   'presentation.inspect_style',
   'presentation.plan_storyline',
@@ -129,6 +133,12 @@ const READONLY_SAFE_SKILL_TOOLS = Object.freeze([
   'skill.get'
 ]);
 
+const READONLY_SAFE_MEMORY_TOOLS = Object.freeze([
+  'memory.search',
+  'memory.list',
+  'memory.get'
+]);
+
 const READONLY_SAFE_COUNCIL_TOOLS = Object.freeze([
   'council.convene',
   'council.read_transcript',
@@ -142,6 +152,7 @@ const READONLY_SAFE_DIAGNOSTICS_TOOLS = Object.freeze([
   'diagnostics.get_event_detail',
   'diagnostics.read_process_log',
   'diagnostics.read_host_logs',
+  'diagnostics.aggregate_rsi',
   'diagnostics.diagnose_task'
 ]);
 
@@ -158,6 +169,7 @@ export const executionToolAllowed = (profile, toolName, definition) => {
     return READONLY_WORKSPACE_TOOLS.includes(toolName) || LOOKUP_TOOLS.includes(toolName)
       || READONLY_SAFE_SUBAGENT_TOOLS.includes(toolName)
       || READONLY_SAFE_SKILL_TOOLS.includes(toolName)
+      || READONLY_SAFE_MEMORY_TOOLS.includes(toolName)
       || READONLY_SAFE_COUNCIL_TOOLS.includes(toolName)
       || READONLY_SAFE_DIAGNOSTICS_TOOLS.includes(toolName)
       || READONLY_SAFE_SCHEDULE_TOOLS.includes(toolName)
@@ -167,6 +179,7 @@ export const executionToolAllowed = (profile, toolName, definition) => {
   if (profile === EXECUTION_PROFILE_LOOKUP) {
     return LOOKUP_TOOLS.includes(toolName)
       || READONLY_SAFE_SKILL_TOOLS.includes(toolName)
+      || READONLY_SAFE_MEMORY_TOOLS.includes(toolName)
       || READONLY_SAFE_COUNCIL_TOOLS.includes(toolName)
       || READONLY_SAFE_DIAGNOSTICS_TOOLS.includes(toolName)
       || READONLY_SAFE_SCHEDULE_TOOLS.includes(toolName)
@@ -175,6 +188,7 @@ export const executionToolAllowed = (profile, toolName, definition) => {
   if (profile === EXECUTION_PROFILE_READONLY) {
     return READONLY_WORKSPACE_TOOLS.includes(toolName) || READONLY_SAFE_SUBAGENT_TOOLS.includes(toolName)
       || READONLY_SAFE_SKILL_TOOLS.includes(toolName)
+      || READONLY_SAFE_MEMORY_TOOLS.includes(toolName)
       || READONLY_SAFE_COUNCIL_TOOLS.includes(toolName)
       || READONLY_SAFE_DIAGNOSTICS_TOOLS.includes(toolName)
       || READONLY_SAFE_SCHEDULE_TOOLS.includes(toolName)

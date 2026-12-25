@@ -2,7 +2,7 @@ import { nodeProcessIntent, normalizedNodeProcessRequest } from './process-inten
 import { isRelativeWorkspacePath, READONLY_FAST_PATH_TOOLS } from './readonly-fast-path.mjs';
 
 const workspaceReadTools = new Set([...READONLY_FAST_PATH_TOOLS, 'workspace.inspect_binary', 'kernel.workspace_inspect_binary']);
-const sourceReadTools = new Set(['workspace.read', 'workspace.read_many', 'workspace.focus', 'kernel.workspace_read', 'kernel.workspace_focus']);
+const sourceReadTools = new Set(['workspace.read', 'workspace.read_many', 'workspace.outline', 'workspace.focus', 'kernel.workspace_read', 'kernel.workspace_focus']);
 const implementationSourcePath = /\.(?:c|cc|cpp|cxx|h|hh|hpp|m|mm|cjs|mjs|js|jsx|ts|tsx|ets|rs|py|go|java|kt|swift|cs|rb|php|sh)$/iu;
 const designReviewIntent = /(?:设计(?:上)?(?:检视|审查)|(?:检视|审查).{0,4}设计|架构审查|源码审查|代码审查|实现审查|最新架构|代码现状|架构核对|架构总览|是否.{0,8}最新.{0,4}架构|design\s+review|architecture\s+(?:review|audit)|source\s+review|code\s+review|implementation\s+review|(?:current|latest)\s+architecture)/iu;
 
@@ -21,6 +21,11 @@ export const sourceCoverageEvidence = ({ prompt = '', stepSummary = '', actions 
     if (Array.isArray(action.paths)) {
       for (const item of action.paths) {
         if (typeof item === 'string') candidatePaths.push(item);
+      }
+    }
+    if (Array.isArray(action.items)) {
+      for (const item of action.items) {
+        if (typeof item?.path === 'string') candidatePaths.push(item.path);
       }
     }
   }
@@ -169,9 +174,13 @@ export const proposedToolDecisionClaim = (name, request = {}) => {
     if (relativePath(request[key])) input[key] = request[key];
     else input[`${key}Class`] = 'OUTSIDE_OR_OPAQUE';
   }
-  if (Array.isArray(request.paths)) {
-    if (request.paths.length > 0 && request.paths.length <= 10 && request.paths.every((p) => typeof p === 'string' && relativePath(p))) {
-      input.paths = request.paths.slice(0, 4);
+  const batchPaths = [
+    ...(Array.isArray(request.paths) ? request.paths : []),
+    ...(Array.isArray(request.items) ? request.items.map((item) => item?.path) : [])
+  ];
+  if (Array.isArray(request.paths) || Array.isArray(request.items)) {
+    if (batchPaths.length > 0 && batchPaths.length <= 10 && batchPaths.every((p) => typeof p === 'string' && relativePath(p))) {
+      input.paths = batchPaths.slice(0, 4);
     } else {
       input.pathClass = 'OUTSIDE_OR_OPAQUE';
     }

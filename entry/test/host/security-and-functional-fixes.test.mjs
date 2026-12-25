@@ -376,6 +376,97 @@ test('WorkbenchStore stores execBridgeToken in AssetStoreKit and omits plaintext
   assert.equal(await store.loadExecBridgeToken('http://127.0.0.1:18765'), '');
 });
 
+test('WorkbenchStore stores gitToken in AssetStoreKit and LocalModelTransport/task-diagnosis enforce git delivery contract', async (t) => {
+  const filesDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-store-git-'));
+  t.after(() => fs.rm(filesDir, { recursive: true, force: true }));
+  const store = new WorkbenchStore({ filesDir });
+  await store.saveGitToken('ghp_device_secret_789');
+  assert.equal(await store.loadGitToken(), 'ghp_device_secret_789');
+
+  await store.save({
+    current: { threadId: 't-git', title: '提交并推送代码', messages: [], draft: '' },
+    tasks: [],
+    instructions: '',
+    memories: [],
+    baseUrl: 'https://api.example.com/v1',
+    model: 'test',
+    gitToken: 'ghp_device_secret_789',
+    gitHasSavedToken: true
+  });
+  const raw = await fs.readFile(path.join(filesDir, 'workbench-v1.json'), 'utf8');
+  assert.doesNotMatch(raw, /ghp_device_secret_789/);
+  const loaded = await store.load();
+  assert.equal(loaded.gitHasSavedToken, true);
+  assert.equal(loaded.gitToken, undefined);
+
+  await store.clearGitToken();
+  assert.equal(await store.loadGitToken(), '');
+
+  // Silent non-delivery diagnostics regression
+  const diag = shared.inspectStoredTaskDiagnostics({
+    threadId: 'local-thread-1798115142966-2',
+    title: '提交并推送代码',
+    incomplete: false,
+    messages: [
+      { id: 'u1', role: 'user', text: '提交并推送代码' },
+      { id: 't1', role: 'tool', toolName: 'run_command', status: 'ok', text: 'git "status"\n退出码 0\nOn branch feat/x\n（鸿蒙本机工作区无本地 Git 索引）' },
+      { id: 't2', role: 'tool', toolName: 'sync_repo', status: 'ok', text: '同步远端代码 repo@feat/x [pull]\n已同步' },
+      { id: 'a1', role: 'assistant', text: '已完成。' }
+    ]
+  });
+  assert.ok(diag.errorCodes.includes('GIT_PUSH_UNVERIFIED'), JSON.stringify(diag));
+  assert.ok(diag.categories.includes('DELIVERY_CONTRACT_UNFULFILLED'), JSON.stringify(diag));
+  assert.ok(!diag.preliminarySignals.some((s) => s.includes('建议重点检查模型输出质量')), JSON.stringify(diag.preliminarySignals));
+
+  // Diagnosis prompt itself must NOT trigger git delivery contract
+  const diagSelf = shared.inspectStoredTaskDiagnostics({
+    threadId: 't-diag-self',
+    title: '问题定位：提交并推送代码（标准定位）',
+    incomplete: false,
+    messages: [
+      { id: 'u1', role: 'user', text: '问题定位：「提交并推送代码」— 请调用 diagnose_task' },
+      { id: 'a1', role: 'assistant', text: '报告如下。' }
+    ]
+  });
+  assert.deepEqual(diagSelf.errorCodes, []);
+
+  // LocalModelTransport sends HOST_DELIVERY_CONTRACT_CHECK once when model tries to finish push task without pushing
+  let round = 0;
+  let sawContractCheck = false;
+  const modelServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const payload = JSON.parse(body);
+      if (payload.messages.some((m) => m.role === 'user' && String(m.content).includes('HOST_DELIVERY_CONTRACT_CHECK: GIT_PUSH_UNVERIFIED'))) {
+        sawContractCheck = true;
+      }
+      round += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const text = round === 1 ? '已同步完成。' : '未检测到可用推送凭据，请先在设置中配置 Git 访问令牌（PAT）。';
+      res.end(`data: ${JSON.stringify({
+        choices: [{ index: 0, delta: { content: text }, finish_reason: 'stop' }]
+      })}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  const { baseUrl: modelUrl } = await listenServer(modelServer);
+  t.after(() => modelServer.close());
+  const workspace = new LocalWorkspace({ filesDir }, 'p-602');
+  await workspace.initialize();
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({
+    baseUrl: `${modelUrl}/v1`,
+    model: 'test-model',
+    apiKey: 'test-key',
+    accessMode: shared.ACCESS_MODE_FULL_ACCESS
+  });
+  await transport.connect(() => {});
+  transport.prepareTurn([], '');
+  await transport.sendTurn('thread-delivery-check', '提交并推送代码');
+  assert.equal(round, 2);
+  assert.equal(sawContractCheck, true);
+});
+
 test('shared markdown preserves dunder identifiers in inline code and splitInlineThinking handles thinking/reasoning tags', () => {
   const blocks = shared.parseMarkdownBlocks('Call `__init__` and **bold** and __underbold__.');
   assert.equal(blocks.length, 1);

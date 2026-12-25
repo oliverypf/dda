@@ -1359,3 +1359,27 @@ test('deep synthesis calibrates final 手打 RSI 改进 when correlator flags co
     await rm(fx.dir, { recursive: true, force: true });
   }
 });
+
+test('diagnostics.aggregate_rsi is registered as read-only and passes strict ToolRegistry JSON validation', async () => {
+  const fx = await setupStore();
+  try {
+    const coordinator = createDiagnosisSubagentCoordinator({
+      runId: 'run-parent-agg-rsi',
+      stores: fx.stores
+    });
+    const registry = createToolRegistry({ allowSideEffects: false });
+    registerDiagnosisTools(registry, coordinator);
+
+    const def = registry.list().find((tool) => tool.name === 'diagnostics.aggregate_rsi');
+    assert.ok(def, 'expected diagnostics.aggregate_rsi to be registered');
+    assert.equal(def.readOnly, true);
+
+    const result = await registry.invoke('diagnostics.aggregate_rsi', { limit: 10 });
+    assert.equal(result.ok, true);
+    assert.equal(result.schemaVersion, 'dda.rsi_cohort_summary.v1');
+    assert.ok(Array.isArray(result.rsiBacklog));
+    assert.equal(result.redactionApplied, true);
+  } finally {
+    await rm(fx.dir, { recursive: true, force: true });
+  }
+});

@@ -64,8 +64,8 @@ export class CodexSession {
           disconnected = true;
           this.connected = false;
         }
-        if (event.threadId && this.threadId && event.threadId !== this.threadId &&
-          event.kind !== SessionEventKind.ThreadStarted) { return; }
+        // Forward all thread events so the UI can route foreground vs background
+        // concurrent tasks and raise notifications accurately.
         this.listener?.(event);
       });
       this.checkGeneration(generation);
@@ -135,6 +135,15 @@ export class CodexSession {
       throw new Error('会话已切换，请重新发送');
     }
     await transport.sendTurn(this.threadId, input);
+  }
+
+  async sendThreadPrompt(threadId: string, input: string): Promise<void> {
+    const transport = this.transport;
+    await this.connect();
+    if (transport !== this.transport || !this.connected) {
+      throw new Error('连接已切换，请重新发送');
+    }
+    await transport.sendTurn(threadId, input);
   }
 
   async readDirectory(path: string): Promise<Array<WorkspaceEntry>> {

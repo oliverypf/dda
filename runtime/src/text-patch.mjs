@@ -79,6 +79,126 @@ const detectUniformEol = (text) => {
   return null;
 };
 
+const MAX_TRAILING_WS_SCAN_LINES = 20_000;
+const PIPE_GUTTER_RE = /^\s*(\d+)\|(?: (.*)|$)/u;
+const COLON_GUTTER_RE = /^\s*(\d+):(?: (.*)|$)/u;
+
+const parseGutterLines = (text, re, { requireConsecutive, minNonEmpty }) => {
+  const rawLines = text.split(/\r?\n/u);
+  const stripped = [];
+  let nonEmptyCount = 0;
+  let prevNum = null;
+  for (const rawLine of rawLines) {
+    if (!rawLine.trim()) {
+      stripped.push(rawLine);
+      continue;
+    }
+    const match = re.exec(rawLine);
+    if (!match) return null;
+    const num = Number(match[1]);
+    if (!Number.isSafeInteger(num) || num < 1) return null;
+    if (prevNum !== null) {
+      if (requireConsecutive ? num !== prevNum + 1 : num < prevNum) return null;
+    }
+    prevNum = num;
+    nonEmptyCount += 1;
+    stripped.push(match[2] ?? '');
+  }
+  if (nonEmptyCount < minNonEmpty) return null;
+  return stripped.join('\n');
+};
+
+/**
+ * Strip line-number gutters (e.g. `12: code` or `12| code`) accidentally copied
+ * from read/focus/grounding outputs. Pipe gutters allow 1+ lines; colon gutters
+ * require 2+ strictly consecutive integers so JS object keys like `1: foo` are
+ * never altered.
+ */
+const stripCopiedLineNumberGutter = (oldText, newText) => {
+  const styles = [
+    { re: PIPE_GUTTER_RE, minNonEmpty: 1 },
+    { re: COLON_GUTTER_RE, minNonEmpty: 2 }
+  ];
+  for (const style of styles) {
+    const strippedOld = parseGutterLines(oldText, style.re, {
+      requireConsecutive: true,
+      minNonEmpty: style.minNonEmpty
+    });
+    if (strippedOld === null || strippedOld === oldText || !strippedOld.length) continue;
+    const strippedNew = parseGutterLines(newText, style.re, {
+      requireConsecutive: false,
+      minNonEmpty: 1
+    });
+    return {
+      oldText: strippedOld,
+      newText: strippedNew !== null ? strippedNew : newText
+    };
+  }
+  return null;
+};
+
+/**
+ * Match a needle ignoring ONLY trailing horizontal spaces/tabs per line, while
+ * preserving leading indentation and internal spaces strictly. Accepts only
+ * when strictly 1 window matches across the entire file.
+ */
+const matchIgnoringTrailingSpaces = (source, needle) => {
+  const lineSpans = [];
+  let cursor = 0;
+  while (cursor <= source.length) {
+    const nl = source.indexOf('\n', cursor);
+    if (nl === -1) {
+      lineSpans.push({ start: cursor, end: source.length, raw: source.slice(cursor) });
+      break;
+    }
+    const crlf = nl > cursor && source.charCodeAt(nl - 1) === 13;
+    const contentEnd = crlf ? nl - 1 : nl;
+    lineSpans.push({ start: cursor, end: contentEnd, raw: source.slice(cursor, contentEnd) });
+    cursor = nl + 1;
+    if (lineSpans.length > MAX_TRAILING_WS_SCAN_LINES) return null;
+  }
+  const needleHasTrailingNewline = needle.endsWith('\n');
+  const trimmedNeedleRaw = needleHasTrailingNewline
+    ? needle.replace(/\r?\n$/u, '')
+    : needle;
+  const needleLines = trimmedNeedleRaw.split(/\r?\n/u);
+  if (needleLines.length === 0 || needleLines.length > lineSpans.length) return null;
+  if (needleLines.length === 1 && !needleLines[0].trim()) return null;
+
+  const stripTrail = (value) => value.replace(/[ \t]+$/u, '');
+  const sourceTrimmed = lineSpans.map((span) => stripTrail(span.raw));
+  const needleTrimmed = needleLines.map(stripTrail);
+
+  let matchStartIdx = -1;
+  const limit = lineSpans.length - needleLines.length;
+  for (let i = 0; i <= limit; i += 1) {
+    let allEqual = true;
+    for (let j = 0; j < needleTrimmed.length; j += 1) {
+      if (sourceTrimmed[i + j] !== needleTrimmed[j]) {
+        allEqual = false;
+        break;
+      }
+    }
+    if (!allEqual) continue;
+    if (matchStartIdx !== -1) return null; // Ambiguous: >1 match.
+    matchStartIdx = i;
+  }
+  if (matchStartIdx === -1) return null;
+  const endLineIdx = matchStartIdx + needleLines.length - 1;
+  const sliceStart = lineSpans[matchStartIdx].start;
+  let sliceEnd = lineSpans[endLineIdx].end;
+  if (needleHasTrailingNewline) {
+    if (sliceEnd < source.length && source[sliceEnd] === '\r' && source[sliceEnd + 1] === '\n') {
+      sliceEnd += 2;
+    } else if (sliceEnd < source.length && source[sliceEnd] === '\n') {
+      sliceEnd += 1;
+    } else {
+      return null;
+    }
+  }
+  return source.slice(sliceStart, sliceEnd);
+};
+
 const convertEol = (text, targetEol) => {
   const lf = text.replace(/\r\n/gu, '\n');
   return targetEol === '\r\n' ? lf.replace(/\n/gu, '\r\n') : lf;
@@ -264,6 +384,39 @@ export const applyTextPatch = (before, replacements, expectedDigest, { normalize
             matchLines = adapted.matchLines;
           }
         }
+      }
+    }
+    if (count === 0 && normalizeLineEndings) {
+      const stripped = stripCopiedLineNumberGutter(replacement.oldText, replacement.newText);
+      if (stripped) {
+        const uniformEol = detectUniformEol(current);
+        const candidates = [{ oldCandidate: stripped.oldText, newCandidate: stripped.newText }];
+        if (uniformEol) {
+          const eolOld = convertEol(stripped.oldText, uniformEol);
+          if (eolOld !== stripped.oldText) {
+            candidates.push({ oldCandidate: eolOld, newCandidate: convertEol(stripped.newText, uniformEol) });
+          }
+        }
+        for (const candidate of candidates) {
+          const strippedMatch = countExactMatches(current, candidate.oldCandidate);
+          if (strippedMatch.count === expectedCount) {
+            effectiveOld = candidate.oldCandidate;
+            effectiveNew = candidate.newCandidate;
+            count = strippedMatch.count;
+            matchLines = strippedMatch.matchLines;
+            break;
+          }
+        }
+      }
+    }
+    if (count === 0 && normalizeLineEndings && expectedCount === 1) {
+      const matchedSlice = matchIgnoringTrailingSpaces(current, replacement.oldText);
+      if (matchedSlice !== null) {
+        const uniformEol = detectUniformEol(current);
+        effectiveOld = matchedSlice;
+        effectiveNew = uniformEol ? convertEol(replacement.newText, uniformEol) : replacement.newText;
+        count = 1;
+        matchLines = [lineNumberAtOffset(current, current.indexOf(matchedSlice))];
       }
     }
     if (count !== expectedCount) {

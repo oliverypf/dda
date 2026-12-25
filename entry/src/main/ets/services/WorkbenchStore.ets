@@ -65,11 +65,14 @@ export interface StoredExperience {
   scope: string;
   confidence: number;
   sensitivity: string; // 'PUBLIC' | 'INTERNAL' | 'SENSITIVE' | 'RESTRICTED'
-  status: string; // 'ACTIVE' | 'RETRACTED'
+  status: string; // 'ACTIVE' | 'RETRACTED' | 'PROPOSED' | 'CONFLICT'
   version: number;
   projectId?: string;
   sourceRunId?: string;
   updatedAtMs: number;
+  expiresAtMs?: number;
+  conflictWithId?: string;
+  reviewReason?: string;
 }
 
 export interface DreamRunRecord {
@@ -166,9 +169,15 @@ export interface WorkbenchState {
   execBridgeUrl?: string;
   execBridgeToken?: string;
   execBridgeHasSavedToken?: boolean;
+  gitToken?: string;
+  gitHasSavedToken?: boolean;
   lastProjectId?: string;
   dreamAutoEnabled?: boolean;
   dreamRuns?: DreamRunRecord[];
+  imageGenEndpoint?: string;
+  imageGenModel?: string;
+  imageGenHasSavedKey?: boolean;
+  notificationsEnabled?: boolean;
 }
 
 function stringList(list: string[]): boolean {
@@ -202,6 +211,9 @@ function validMessage(msg: ChatMessage): boolean {
     (msg.durationMs === undefined || typeof msg.durationMs === 'number') &&
     (msg.networkTarget === undefined || typeof msg.networkTarget === 'string') &&
     (msg.modelLabel === undefined || typeof msg.modelLabel === 'string') &&
+    (msg.outcomeClass === undefined || typeof msg.outcomeClass === 'string') &&
+    (msg.errorCode === undefined || typeof msg.errorCode === 'string') &&
+    (msg.subagentLabel === undefined || typeof msg.subagentLabel === 'string') &&
     (msg.role === MessageRole.User || msg.role === MessageRole.Assistant ||
     msg.role === MessageRole.System || msg.role === MessageRole.Tool);
 }
@@ -252,6 +264,7 @@ export function decodeWorkbenchState(source: string): WorkbenchState {
     (state.jevFallbackModel !== undefined && typeof state.jevFallbackModel !== 'string') ||
     (state.jevFallbackHasSavedKey !== undefined && typeof state.jevFallbackHasSavedKey !== 'boolean') ||
     (state.execBridgeHasSavedToken !== undefined && typeof state.execBridgeHasSavedToken !== 'boolean') ||
+    (state.gitHasSavedToken !== undefined && typeof state.gitHasSavedToken !== 'boolean') ||
     (state.archivedTasks !== undefined && (!Array.isArray(state.archivedTasks) ||
       !state.archivedTasks.every((item: ArchivedTask) => !!item && validTask(item.task) && typeof item.archivedAtMs === 'number')))) {
     throw new Error('本机会话文件格式无效');
@@ -339,9 +352,14 @@ export class WorkbenchStore {
       remoteProjectRoot: state.remoteProjectRoot,
       execBridgeUrl: state.execBridgeUrl,
       execBridgeHasSavedToken: state.execBridgeHasSavedToken,
+      gitHasSavedToken: state.gitHasSavedToken,
       lastProjectId: state.lastProjectId,
       dreamAutoEnabled: state.dreamAutoEnabled,
-      dreamRuns: state.dreamRuns
+      dreamRuns: state.dreamRuns,
+      imageGenEndpoint: state.imageGenEndpoint,
+      imageGenModel: state.imageGenModel,
+      imageGenHasSavedKey: state.imageGenHasSavedKey,
+      notificationsEnabled: state.notificationsEnabled
     };
     const data = JSON.stringify(snapshot);
     const dir = this.directory();
@@ -422,5 +440,35 @@ export class WorkbenchStore {
   async clearExecBridgeToken(bridgeUrl: string = 'default'): Promise<void> {
     const keyTarget = bridgeUrl.trim() || 'default';
     await this.saveKeyByPrefix(keyTarget, '', 'dda-exec-bridge-token-v1:');
+  }
+
+  async loadGitToken(): Promise<string> {
+    return this.loadKeyByPrefix('default', 'dda-git-token-v1:');
+  }
+
+  async saveGitToken(token: string): Promise<void> {
+    await this.saveKeyByPrefix('default', token.trim(), 'dda-git-token-v1:');
+  }
+
+  async clearGitToken(): Promise<void> {
+    await this.saveKeyByPrefix('default', '', 'dda-git-token-v1:');
+  }
+
+  async loadNamedSecret(alias: string): Promise<string> {
+    const clean = alias.trim();
+    if (!clean) { return ''; }
+    return this.loadKeyByPrefix(clean, 'dda-named-secret-v1:');
+  }
+
+  async saveNamedSecret(alias: string, secret: string): Promise<void> {
+    const clean = alias.trim();
+    if (!clean) { throw new Error('保存凭据需要有效的别名'); }
+    await this.saveKeyByPrefix(clean, secret.trim(), 'dda-named-secret-v1:');
+  }
+
+  async deleteNamedSecret(alias: string): Promise<void> {
+    const clean = alias.trim();
+    if (!clean) { return; }
+    await this.saveKeyByPrefix(clean, '', 'dda-named-secret-v1:');
   }
 }

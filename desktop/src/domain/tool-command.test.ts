@@ -163,6 +163,10 @@ describe('WORKSPACE_REASON_LABELS', () => {
     expect(toolActionLabel('workspace.repo_overview')).toBe('查看仓库结构概览');
     expect(toolActionLabel('presentation.build')).toBe('生成演示文稿');
     expect(toolActionLabel('presentation.inspect_style')).toBe('提取演示文稿样式');
+    expect(toolActionLabel('diagram.build')).toBe('生成方案图');
+    expect(toolActionLabel('diagram.patch')).toBe('局部微调方案图');
+    expect(toolActionLabel('diagram.inspect')).toBe('查看方案图结构');
+    expect(toolActionLabel('diagram.visual_review')).toBe('视觉审校方案图');
     expect(toolActionLabel('drama.build')).toBe('生成短剧视频');
     expect(toolActionLabel('drama.character_bible')).toBe('查阅短剧角色档案');
     expect(toolActionLabel('drama.visual_review')).toBe('视觉审校人物一致性');
@@ -584,5 +588,31 @@ describe('Codex-style consecutive tool-step grouping', () => {
     expect(grouped[0].kind).toBe('tool-group');
     if (grouped[0].kind !== 'tool-group') throw new Error('expected tool-group');
     expect(grouped[0].summaryLabel).toContain('生成短剧视频');
+  });
+
+  it('extracts standalone solution diagram artifacts from Markdown tables and diagram.build receipts', () => {
+    const tableBody = [
+      '| 产物 | 路径 | 说明 |',
+      '| --- | --- | --- |',
+      '| 矢量方案图 | `docs/diagrams/arch.svg` | 离线纯矢量 |',
+      '| 交互式预览 | `docs/diagrams/arch.html` | 可缩放高亮 |',
+      '| 高清方案图 | `docs/diagrams/arch.png` | 2x Retina |'
+    ].join('\n');
+    const artifacts = extractDeliverableArtifacts(tableBody, 'C:\\Users\\User\\hmCodex-local');
+    expect(artifacts.map((a) => `${a.label}:${a.fileName}`)).toEqual([
+      '矢量方案图:arch.svg',
+      '交互式预览:arch.html',
+      '高清方案图:arch.png'
+    ]);
+
+    const fallbackArtifacts = extractDeliverableArtifacts(
+      '已完成方案图绘制。',
+      'C:\\Users\\User\\hmCodex-local',
+      [{ toolName: 'diagram.build', targetPath: 'docs/diagrams/topology.svg', status: 'COMPLETE' }]
+    );
+    expect(fallbackArtifacts.map((a) => `${a.label}:${a.fileName}`)).toEqual([
+      '矢量方案图:topology.svg',
+      '交互式预览:topology.html'
+    ]);
   });
 });

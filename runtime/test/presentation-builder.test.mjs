@@ -326,7 +326,7 @@ const fullSampleDeck = () => ({
 });
 
 test('buildPresentationBuffer compiles all 15 layouts (including diagrams) into valid OOXML verified by readPptxMetadata', async () => {
-  assert.equal(PRESENTATION_LAYOUTS.length, 22);
+  assert.equal(PRESENTATION_LAYOUTS.length, 23);
   assert.equal(Object.keys(PRESENTATION_THEMES).length, 7);
 
   const sample = fullSampleDeck();
@@ -473,7 +473,7 @@ test('CLI presentation themes / validate / build subcommands work end-to-end', a
   assert.equal(themesPayload.ok, true);
   assert.equal(themesPayload.defaultTheme, 'huawei-exec');
   assert.equal(themesPayload.themes.length, 7);
-  assert.equal(themesPayload.layouts.length, 22);
+  assert.equal(themesPayload.layouts.length, 23);
 
   const root = await mkdtemp(join(tmpdir(), 'dda-pptx-cli-'));
   const specPath = join(root, 'deck.json');

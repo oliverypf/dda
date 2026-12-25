@@ -15,7 +15,7 @@ const REF_PATTERN = /^[a-z0-9][a-z0-9._:-]{0,239}$/iu;
 const SHORT_ASCII_TERM = /^[a-z0-9]{2,3}$/iu;
 const MAX_INSTRUCTIONS_CHARS = 4000;
 const MAX_MATCH_TERMS = 32;
-const MAX_WORKFLOW_TOOLS = 64;
+const MAX_WORKFLOW_TOOLS = 96;
 const MAX_AUTO_SKILLS_PER_ROLE = 5;
 
 const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
@@ -38,6 +38,7 @@ export function matchesExplicitSkillMention(prompt, item) {
   const text = String(prompt ?? '');
   if (!text.trim() || item?.type !== 'skill') return false;
   const ids = [item.id, item.ref].filter((value) => typeof value === 'string' && value.trim().length >= 2);
+  if (item.id === 'experience-learning') ids.push('learn');
   return ids.some((id) => {
     const escaped = escapeRegex(id.trim());
     return new RegExp(`(?<![a-z0-9_./:-])(?:\\$|\\/|skill:)${escaped}(?![a-z0-9_-])`, 'iu').test(text);
@@ -79,6 +80,15 @@ const isPresentationFollowupPrompt = (prompt, recentThreadContext) => Boolean(
   recentThreadContext
   && PRESENTATION_FOLLOWUP_CONTEXT_RE.test(String(recentThreadContext))
   && PRESENTATION_FOLLOWUP_PROMPT_RE.test(String(prompt ?? ''))
+);
+
+const DIAGRAM_FOLLOWUP_CONTEXT_RE = /(?:\.svg\b|diagram\.(?:build|patch|inspect|visual_review)|方案图|架构图|拓扑图|流程图|时序图)/iu;
+const DIAGRAM_FOLLOWUP_PROMPT_RE = /(?:改(?:一下|掉|回|成)?.*(?:图|箭头|连线|框|节点|阶段|配色|标题|布局)|图.*(?:画错|不对|重叠|反了|乱了|改|调整)|(?:箭头|连线|节点|框|流程图|架构图|拓扑图|时序图|svg).*(?:错|反|改|调|删|加|重画)|fix.*(?:diagram|arrow|edge|node|layout)|redraw)/iu;
+
+const isDiagramFollowupPrompt = (prompt, recentThreadContext) => Boolean(
+  recentThreadContext
+  && DIAGRAM_FOLLOWUP_CONTEXT_RE.test(String(recentThreadContext))
+  && DIAGRAM_FOLLOWUP_PROMPT_RE.test(String(prompt ?? ''))
 );
 
 export function resolveRoleWorkflows({ manifests = [], bindings = {}, prompt = '', recentThreadContext = '', toolNames = new Set(), workspaceEntries = [] } = {}) {
@@ -126,15 +136,19 @@ export function resolveRoleWorkflows({ manifests = [], bindings = {}, prompt = '
           && (item.ref === 'deveco-workflows:deveco-cli'
             ? ((matchesWorkflowPrompt(prompt, item.workflow.matches) && !isHarmonyOsDataOnlyDiagnosisPrompt(prompt))
               || isHarmonyOsWorkspacePrompt(prompt, workspaceEntries))
-            : (matchesWorkflowPrompt(prompt, item.workflow.matches)
-              || (item.ref === 'presentation-workflows:presentation-authoring' && isPresentationFollowupPrompt(prompt, recentThreadContext))
-              || (item.ref === 'planning-workflows:strategic-planning' && isStrategicPlanningPrompt(prompt))
-              || (item.ref === 'planning-workflows:annual-review-planning' && isAnnualReviewPlanningPrompt(prompt))
-              || (item.ref === 'planning-workflows:solution-proposal' && isSolutionProposalPrompt(prompt))
-              || (item.ref === 'skill-workflows:skill-authoring' && isSkillManagementPrompt(prompt))
-              || (item.ref === 'council-workflows:expert-council' && isCouncilManagementPrompt(prompt))
-              || (item.ref === 'diagnostics-workflows:task-diagnostics' && isTaskDiagnosticsPrompt(prompt))
-              || (item.ref === 'schedule-workflows:scheduled-tasks' && isScheduleManagementPrompt(prompt)))))
+            : item.ref === 'analysis-workflows:problem-analysis'
+              ? isProblemAnalysisPrompt(prompt)
+              : (matchesWorkflowPrompt(prompt, item.workflow.matches)
+                || (item.ref === 'presentation-workflows:presentation-authoring' && isPresentationFollowupPrompt(prompt, recentThreadContext))
+                || (item.ref === 'diagram-workflows:diagram-authoring' && isDiagramFollowupPrompt(prompt, recentThreadContext))
+                || (item.ref === 'planning-workflows:strategic-planning' && isStrategicPlanningPrompt(prompt))
+                || (item.ref === 'planning-workflows:annual-review-planning' && isAnnualReviewPlanningPrompt(prompt))
+                || (item.ref === 'planning-workflows:solution-proposal' && isSolutionProposalPrompt(prompt))
+                || (item.ref === 'skill-workflows:skill-authoring' && isSkillManagementPrompt(prompt))
+                || (item.ref === 'council-workflows:expert-council' && isCouncilManagementPrompt(prompt))
+                || (item.ref === 'diagnostics-workflows:task-diagnostics' && isTaskDiagnosticsPrompt(prompt))
+                || (item.ref === 'schedule-workflows:scheduled-tasks' && isScheduleManagementPrompt(prompt))
+                || (item.ref === 'learning-workflows:experience-learning' && isExperienceLearningPrompt(prompt)))))
         .sort((left, right) => left.ref.localeCompare(right.ref));
       const matching = [...explicitMentions, ...keywordMatches].slice(0, MAX_AUTO_SKILLS_PER_ROLE);
       for (const item of matching) {
@@ -185,14 +199,14 @@ export const presentationWorkflow = Object.freeze({
     ],
     instructions: [
       'PowerPoint (.pptx) authoring workflow (Storyline -> Compile -> Visual Review):',
-      '0. Deep Thinking First & Storyline Blueprint Gate (先推演+大纲再编译): Never jump straight into Deck Spec JSON. After Step 4 grounding, call presentation.plan_storyline for >=6-slide decks to lock audience/decisionAsk, coreTension (本质矛盾), competing options, Non-Goals, evidenceLedger, and SCQA Action Titles, banning hollow slogans ("赋能/抓手/闭环/全面升级") without mechanism/metrics; then call user.clarify ONCE with its Storyline Blueprint unless already outlined or told "直接生成". For high-stakes proposals/planning/architecture/security decks, convene council.convene first when available.',
+      '0. Deep Thinking First & Storyline Blueprint Gate: Ground facts first, then call presentation.plan_storyline on >=6-slide decks to lock audience/decisionAsk, coreTension, competing options, Non-Goals, evidenceLedger, and Action Titles (no bare slogans). Call user.clarify ONCE with its Storyline Blueprint unless outlined or told "直接生成". Convene council.convene first for high-stakes decks when available.',
       '1. Versioning & fresh authoring: Never overwrite or replace an existing .pptx file by default—presentation.build auto-versions collisions (name-v2.pptx). Do not scan the workspace for unrelated .pptx files or mention them; Never silently re-run a hardcoded legacy build script; author fresh slides with presentation.build.',
-      '2. Default Huawei style: theme="huawei-exec" (70/20/8 VI: white/gray canvas, Navy #163A6B, Red #C7000B <=8%); "huawei-cloud" or "huawei-keynote" as needed. Match refs via presentation.inspect_style + referenceStylePath.',
-      '3. Scannable slides: Cover <=16 CJK; formal Action Titles (14-26 CJK, no bare labels). Use `composite` (12-col multi-zone: KPI+layers/chart/SVG+table/decision), `executive-summary`, `matrix` (2x2), `metrics` (`delta`/`trend`); omit implementation plan/schedule slides ("实施计划/排期") in Huawei-style decks; avoid 3+ tables/4+ text-heavy slides. On 10+ slides add agenda, unified kickers ("01 / 架构机制"), and slide.notes (talk track + Q&A). Deliver promises; bullets tight ("**关键词**：事实", never pad filler prose); bottom banners <=60%, no callout+takeaway stack; pass table.colWidths (<=7 rows).',
-      '4. Scope grounding (General vs. Repo-specific): ONLY for repo-specific decks call workspace.git_log (since+includeSummary:true for yearly reviews) & workspace.repo_overview (lineCountPaths). For general/external decks use web.search/web.fetch. For annual reviews & next-year plans combine BOTH (git/gaps + unfinished carry-over AND industry trends); clarify once if ambiguous.',
-      '5. Charts & diagrams (应用架构图): >=2 visual slides in 5+ decks. For 应用架构图/系统架构图, ALWAYS use layout="architecture" (never hand-coded <svg>): `layers[].groups[]` for 业务域/功能域, optional `leftSidebar`+`sidebar` dual pillars, typed `kind` (`client/gateway/service/ai/queue/database/external`), `status` ("新建"/"升级"/"已有"/"核心") + `legend[]`, 4-8 primary edges. Chart ONLY for real comparisons/trends—NEVER plot raw directory/file/module counts (>6x skew). Flowchart <=6 CJK, LR (>4 ranks); sequence <=22 units (close handoffs, omit "1. "); <svg> viewBox ("0 0 740 480"/"0 0 1140 480") text >=13px.',
-      '6. Compile, patch & Dual Review: Build via presentation.build (10+ slides: start 3-5 slides checkLayout:false then insert_slide via presentation.patch). Fix blocking layoutAudit.warnings & visualCheck via presentation.patch (updates this run\'s file in place): GENERIC_TOPIC_TITLE, COVER_TITLE_ORPHAN_WRAP, SEQUENCE_UNCLOSED_HANDOFF, TIER_LABEL_COLLISION, CHART_VANITY_COUNT, CHART_EXTREME_SKEW, REDUNDANT_PREFIX, DOUBLE_BOTTOM_BANNER, PROMISE_DELIVERY_GAP, SEQUENCE_LABEL_TOO_LONG, SECTION_NUMBERING_CONFLICT, DIAGRAM_SVG_LEGIBILITY, SP_BP_MISSING_NON_GOALS, SP_BP_MISSING_RACI, SP_BP_MISSING_BUDGET_BREAKDOWN, SP_BP_MISSING_STRATEGIC_CHOICE, SP_BP_MISSING_RISK_MITIGATION, SP_BP_MISSING_QUANTIFIED_METRICS, ANNUAL_MISSING_UNFINISHED_CARRYOVER, ANNUAL_MISSING_INDUSTRY_TRENDS. Run presentation.content_review({ path }) (content/logic red-team) and presentation.visual_review({ path }) once, patch high-severity findings, then STOP.',
-      '7. Diagram/Slide Revision: Before fixing an existing .pptx/diagram, call presentation.inspect({ path, slideIndex, renderImages: true }) to read rawSpec/diagramSummary/screenshot, then apply surgical presentation.patch (`patch_diagram`/`update_slide`) and re-check visualCheck.'
+      '2. Default Huawei style: theme="huawei-exec" (70/20/8 VI: white/gray canvas, Navy #163A6B, Red #C7000B <=8%); "huawei-cloud" or "huawei-keynote" as needed. Set deck.classification ("内部公开") when relevant. Match refs via presentation.inspect_style + referenceStylePath.',
+      '3. Compact main deck + Backup appendix: Prefer 10-14 main slides + 2-4 `appendix:true` backup spec slides (numbered 附录 1 / K; agenda `pageRange:"P3–P4"`). Avoid filler `section` dividers (0-2 max); carry structure with `kicker` ("01 / 架构机制") + Action Title + 1-line problem `subtitle`. Cover <=16 CJK; formal titles (14-26 CJK). Use `composite` (12-col multi-zone: 待解难点+改造方案 + `kind:"topology"/"architecture"` AS-IS→TO-BE + 底线 takeaway), `topology`, `executive-summary`, `matrix`, `metrics`, `tableStyle:"clean"` multi-line cells (`**标题**\\n• 要点`, colWidths). Omit implementation plan slides ("实施计划/排期") in Huawei-style decks unless annual work plan explicitly requested (`allowImplementationPlan:true`). Bullets tight ("**关键词**：事实", never pad filler); bottom banners <=60%, no callout+takeaway stack; add slide.notes.',
+      '4. Scope grounding (General vs. Repo-specific): ONLY for repo-specific decks call workspace.git_log (since+includeSummary:true for yearly reviews) & workspace.repo_overview (lineCountPaths). For general/external decks use web.search/web.fetch. Annual reviews combine BOTH; clarify once if ambiguous.',
+      '5. Charts & diagrams: >=2 visual slides in 5+ decks. Prefer `layout="topology"` (left-to-right domains + `bottomBar` + `legend` + `edges`) for E2E/AS-IS→TO-BE flows, and `layout="architecture"` (never hand-coded <svg>) for layered 应用架构图 (`groups[]`, `leftSidebar`+`sidebar`, `kind`, `status`, `legend[]`). Chart ONLY for real comparisons—NEVER plot raw directory/file/module counts (>6x skew). Flowchart <=6 CJK, LR; sequence <=22 units (close handoffs, omit "1. "); <svg> viewBox ("0 0 740 480"/"0 0 1140 480") text >=13px.',
+      '6. Compile, patch & Dual Review: Build via presentation.build (10+ slides: start 3-5 slides checkLayout:false then insert_slide via presentation.patch). Fix blocking layoutAudit.warnings & visualCheck via presentation.patch (updates this run\'s file in place): GENERIC_TOPIC_TITLE, COVER_TITLE_ORPHAN_WRAP, SEQUENCE_UNCLOSED_HANDOFF, TIER_LABEL_COLLISION, CHART_VANITY_COUNT, CHART_EXTREME_SKEW, REDUNDANT_PREFIX, DOUBLE_BOTTOM_BANNER, PROMISE_DELIVERY_GAP, SEQUENCE_LABEL_TOO_LONG, SECTION_NUMBERING_CONFLICT, DIAGRAM_SVG_LEGIBILITY, SP_BP_MISSING_NON_GOALS, SP_BP_MISSING_RACI, SP_BP_MISSING_BUDGET_BREAKDOWN, SP_BP_MISSING_STRATEGIC_CHOICE, SP_BP_MISSING_RISK_MITIGATION, SP_BP_MISSING_QUANTIFIED_METRICS, ANNUAL_MISSING_UNFINISHED_CARRYOVER, ANNUAL_MISSING_INDUSTRY_TRENDS. Run presentation.content_review({ path }) & presentation.visual_review({ path }) once, patch high-severity findings, then STOP.',
+      '7. Revision: Before editing an existing .pptx/diagram, call presentation.inspect({ path, slideIndex, renderImages:true }), then apply surgical presentation.patch (`patch_diagram`, supports `zoneId` inside `composite`, or `update_slide`) and re-check visualCheck.'
     ].join('\n')
   })
 });
@@ -225,22 +239,21 @@ export const huaweiPresentationWorkflow = Object.freeze({
     ],
     instructions: [
       'Built-in Huawei-style PowerPoint (.pptx) authoring specification:',
-      '1. Visual System & Theme Selection (70/20/8 Huawei VI — 白灰打底 + 华为蓝定结构 + 一点红定焦点):',
-      '   - Internal briefing / SP-BP / architecture (default): theme="huawei-exec" (white #FFFFFF + cool blue-gray #F7F9FC/#EEF3F9, Huawei Navy #163A6B for cover monolith, section anchor, tables, diagrams & baseline charts, One-Touch Red #C7000B <=8% for focal KPIs & hairlines; zero pink washes).',
-      '   - Cloud / HarmonyOS / ICT pitch: theme="huawei-cloud" (deep Navy cover #0B1A33 + red blade #CF0A2C -> white body with HarmonyOS/Cloud Blue #0A59F7 + Navy #0F294A).',
-      '   - Product launch / keynote: theme="huawei-keynote" (obsidian #111318 + Huawei Red #E60012 + Tech Blue #3B82F6). Match local references via presentation.inspect_style({ path }) + referenceStylePath.',
-      '2. Pyramid Principle & Conclusion-First Narrative (结论先行 + 总分总 + MECE + 深度论证):',
-      '   - Cover & Sharp Action Titles (封面防孤字 + 观点句标题): Keep executive cover titles crisp (<=16 CJK chars, qualifiers in subtitle so 1-2 orphan chars never wrap). Every content title MUST state a self-contained judgment, causal insight, or quantified outcome (16-28 CJK chars)—never bare labels ("背景介绍/总体架构/实施路线/风险与应对") or cross-slide pronouns. Pair slides with concise slide.notes covering executive talk track and likely leadership pushback Q&A.',
-      '   - Unified Navigation & No Duplicate Prefixes: On 10+ slide decks include agenda + chapter kickers ("01 / 架构机制") on ONE unified numbering system across agenda, sections, and kickers; never repeat numbers in agenda item.title, flow titles in detail, or kickers in slide titles.',
-      '   - Restrained Bottom Takeaway & Promise Delivery: Keep slide.takeaway / table.summary <=60% of body slides, NEVER stack callout + takeaway. Deliver explicit tradeoffs/Non-Goals when cover/agenda promises "代价/边界/风险"; never recycle the same 4 points across slides. Cite repo paths only when the deck is about the active codebase.',
-      '3. Consulting-Grade Layout Rhythm, Anti-Void & Anti-Fluff Discipline:',
-      '   - No Implementation Plan (不含实施计划): Huawei-style decks do NOT include implementation plan, phased rollout schedule, or `roadmap` Gantt slides ("实施计划/实施路线/落地排期/分阶段计划"); omit them and focus on insights, architecture, tradeoffs, and value.',
-      '   - Pick the highest-signal layout per page: open executive decks with `executive-summary` (verdict + 3-4 pillars + decision strip); frame priority/risk tradeoffs with `matrix` (2x2); show KPI progression with `metrics` (`delta`/`trend`); pair summary panels with verified `highlight.bullets`. Never stack 3+ tables or 4+ text-heavy slides, balance columns, keep formal register, and never pad filler prose.',
-      '   - Selective Red Emphasis & Neutral Comparisons: Use emphasis:true on 1 focal KPI/card. When layout="comparison" contrasts paradigm/era evolution rather than good-vs-bad, set leftTone="neutral", leftMark="●", rightTone="accent", rightMark="▸". Pass table.colWidths (<=7 rows).',
-      '4. High-Value Charts & Engineering-Grade Diagrams:',
-      '   - Chart Discipline (严禁无意义凑图): Use layout="chart" ONLY for real comparisons/trends (`horizontal-bar`, `stacked-bar`, `doughnut`, `line` with `chart.unit`)—NEVER plot raw file/module counts (>6x skew).',
-      '   - Application Architecture (应用架构图标准): ALWAYS use layout="architecture" (never fragile <svg>) for layered/domain application architectures: split rich business/platform layers into 2-4 `layers[].groups[]` (业务域/能力域); use `leftSidebar`+`sidebar` for dual pillars (集成标准/安全治理); set `kind` (`client/gateway/service/ai/queue/database/external`), `status` ("新建"/"升级"/"核心"/"已有") + `legend[]`; keep 4-8 primary edges so connectors stay crisp.',
-      '   - Diagram Verification: Draw promised branches; close sequence handoffs back to executor; direction="LR" for >4-rank flowcharts (box <=6 CJK, diamond <=12, sequence <=22 units); offline <svg> viewBox="0 0 740 480"/"0 0 1140 480", text >=13px; fix blocking warnings & visualCheck via presentation.patch, then call presentation.visual_review({ path }).'
+      '1. Visual System & Theme (70/20/8 Huawei VI — 白灰打底 + 华为蓝定结构 + 一点红定焦点):',
+      '   - Internal briefing / SP-BP / architecture (default): theme="huawei-exec" (#FFFFFF + #F7F9FC/#EEF3F9, Navy #163A6B, One-Touch Red #C7000B <=8%, zero pink washes). Set `deck.classification` ("内部公开") when apt.',
+      '   - Cloud / HarmonyOS: theme="huawei-cloud" (#0B1A33 + #0A59F7). Launch / keynote: theme="huawei-keynote" (#111318 + #E60012). Match refs via presentation.inspect_style + referenceStylePath.',
+      '2. Compact Main Deck + Backup Appendix & Conclusion-First Narrative:',
+      '   - Structure: Tight 10-14 main slides + 2-4 `appendix:true` backup spec slides (附录 1 / K; TOC `pageRange:"P3–P4"`). Avoid filler `section` dividers (0-2 max); put chapter breadcrumb in `kicker` ("03 重点工作 / 认证层"), Action Title (16-28 CJK, never bare labels), and 1-line problem/context `subtitle` right under the title. Cover <=16 CJK. Add slide.notes (talk track + pushback Q&A).',
+      '   - Unified Navigation & Takeaway Restraint: One numbering system across agenda/kickers; no duplicate prefixes. Bottom takeaway/redline bars ("**切换底线**：...") <=60%, never stack callout+takeaway. Deliver promised tradeoffs/Non-Goals; derive target architecture via peer benchmark ("吸收借鉴 / 明确不照搬 / 现网痛点驱动").',
+      '3. Layout Rhythm, Anti-Void & Clean Tables:',
+      '   - No Implementation Plan (不含实施计划): Huawei-style decks omit implementation plan, phased rollout schedule, or Gantt slides unless an annual work plan explicitly requests one (`allowImplementationPlan:true`).',
+      '   - Best layout per page: `executive-summary` opener; mechanism deep-dives use `composite` (top `待解难点` + `改造方案` cards + `kind:"topology"/"architecture"` AS-IS→TO-BE vector diagram + redline takeaway); `table` uses `tableStyle:"clean"` (light #EFEFEF header, multi-line `**标题**\\n• 要点` cells, colWidths); `matrix` (2x2); `metrics` (`delta`/`trend`); `highlight.bullets` on summary. Never stack 3+ tables or 4+ text-heavy slides; never pad filler prose.',
+      '   - Selective Red & Neutral Comparison: emphasis:true on 1 focal KPI/card. Era/paradigm comparison uses leftTone="neutral", leftMark="●", rightTone="accent", rightMark="▸".',
+      '4. Charts & Engineering-Grade Diagrams:',
+      '   - Charts ONLY for real comparisons/trends (`horizontal-bar`, `stacked-bar`, `doughnut`, `line` + `unit`); NEVER plot raw file/module counts (>6x skew).',
+      '   - End-to-End / AS-IS→TO-BE: use `layout="topology"` (left-to-right `stages[]` + node `bullets[]` + `bottomBar` + `legend[]` + `edges[]`).',
+      '   - Layered Application Architecture: ALWAYS use `layout="architecture"` (never fragile <svg>) with `layers[].groups[]`, `leftSidebar`+`sidebar`, `kind`, `status` ("新建"/"升级"/"核心"/"已有"), `legend[]`, 4-8 primary edges.',
+      '   - Verify: direction="LR" (>4-rank flowcharts, box <=6 CJK, diamond <=12, sequence <=22 units, close handoffs); <svg> viewBox ("0 0 740 480"/"0 0 1140 480") text >=13px; fix blocking warnings via presentation.patch, then presentation.visual_review({ path }).'
     ].join('\n')
   })
 });
@@ -248,6 +261,66 @@ export const huaweiPresentationWorkflow = Object.freeze({
 export const presentationPluginManifest = () => ({
   ...pluginManifest('presentation-workflows', 'Presentation Workflows', 'skill', []),
   contributions: [structuredClone(presentationWorkflow), structuredClone(huaweiPresentationWorkflow)]
+});
+
+export const diagramAuthoringWorkflow = Object.freeze({
+  id: 'diagram-authoring',
+  type: 'skill',
+  capabilities: [],
+  permissions: [],
+  permissionCeiling: 'OBSERVE',
+  workflow: Object.freeze({
+    roles: ['planner', 'executor', 'critic'],
+    matches: [
+      '方案图',
+      '架构图',
+      '系统架构图',
+      '应用架构图',
+      '技术架构图',
+      '部署架构图',
+      '部署图',
+      '拓扑图',
+      '网络拓扑',
+      '流程图',
+      '泳道图',
+      '时序图',
+      '数据流图',
+      '链路图',
+      '状态机图',
+      '机制图',
+      '画张图',
+      '画个图',
+      '画一张图',
+      '画方案图',
+      'architecture diagram',
+      'solution diagram',
+      'topology diagram',
+      'flowchart',
+      'sequence diagram',
+      'system diagram'
+    ],
+    instructions: [
+      'Standalone solution diagram workflow (方案图 / 架构图 / 拓扑图 / 流程图 / 时序图):',
+      '1. Pick the right tool: If the user asks for a full PowerPoint deck (.pptx / 胶片 / 幻灯片), use presentation.*. If the user asks to draw a diagram, ALWAYS call diagram.build (never dump ASCII art or hand-coded unverified <svg> via file.write).',
+      '2. Pick the highest-signal diagram engine (default theme="huawei-exec", white/gray canvas + Navy #163A6B + Red #C7000B):',
+      '   - E2E mechanism / trust-boundary / AS-IS->TO-BE flow: kind="topology" (`stages[2..5]` left-to-right domains, `internalFlow:"down"|"right"`, node `detail`/`bullets`/`status`/`emphasis`, optional `bottomBar`, `legend[]`, and labeled `edges[]`).',
+      '   - Layered platform/application stack: kind="architecture" (`layers[].groups[]`, optional `leftSidebar`+`sidebar`, typed `kind` client/gateway/service/ai/tee/queue/database/external, `status`, `legend[]`, 4-8 primary edges).',
+      '   - Branching approval/business/state pipeline: kind="flowchart" (`direction:"LR"|"TB"`, optional `lanes[]`, `decision` yes/no, loop-back).',
+      '   - Protocol handshake / token issuance / multi-party RPC: kind="sequence" (`actors[]`, `messages[]` without leading "1. ", optional `phases[]` stage bands, close handoffs back to caller).',
+      '   - Before-vs-After or Option A vs B contrast: kind="comparison" (`left` + `right` sub-diagrams or cards).',
+      '   - Simple Mermaid source: kind="mermaid" (compiled offline into pure vector SVG).',
+      '3. Closed-loop verification: After diagram.build, inspect layoutAudit & visualCheck; fix any blocking/overlap/out-of-bounds issues via diagram.patch (or diagram.inspect first for prior-turn edits); call diagram.visual_review({ path }) once when available and apply high-severity findings via diagram.patch.',
+      '4. Final reply format (instant inline preview + clickable interactive deliverables): Include (a) a concise inline ```mermaid overview block so the user sees an instant vector diagram right in chat, AND (b) a clean GFM deliverable table listing the generated artifacts:',
+      '   | 矢量方案图 | `<path>.svg` | 离线纯矢量（可入 PPT/文档） |',
+      '   | 交互式预览 | `<stem>.html` | 缩放/平移/点击高亮链路/明暗切换 |',
+      '   | 高清配图 | `<stem>.png` | 2x Retina（若已导出） |'
+    ].join('\n')
+  })
+});
+
+export const diagramPluginManifest = () => ({
+  ...pluginManifest('diagram-workflows', 'Diagram Workflows', 'skill', []),
+  contributions: [structuredClone(diagramAuthoringWorkflow)]
 });
 
 export const architectureGroundingWorkflow = Object.freeze({
@@ -292,6 +365,89 @@ export const architectureGroundingWorkflow = Object.freeze({
 export const architectureGroundingPluginManifest = () => ({
   ...pluginManifest('architecture-workflows', 'Architecture Grounding Workflows', 'skill', []),
   contributions: [structuredClone(architectureGroundingWorkflow)]
+});
+
+export const problemAnalysisWorkflow = Object.freeze({
+  id: 'problem-analysis',
+  type: 'skill',
+  capabilities: [],
+  permissions: [],
+  permissionCeiling: 'OBSERVE',
+  workflow: Object.freeze({
+    roles: ['planner', 'executor', 'critic'],
+    matches: [
+      '是什么原因',
+      '什么原因',
+      '为什么会',
+      '为什么没有',
+      '分析问题',
+      '问题分析',
+      '根因分析',
+      '根本原因',
+      '深度分析',
+      '深入分析',
+      '剖析原因',
+      '瓶颈分析',
+      '差距分析',
+      '对比分析',
+      '排查原因',
+      '诊断原因',
+      'root cause analysis',
+      'analyze why',
+      'what causes',
+      'what is the cause',
+      'capability gap',
+      'architectural bottleneck'
+    ],
+    instructions: [
+      'Systematic engineering problem-analysis & root-cause workflow:',
+      '1. Turn-1 Parallel Live Grounding: Start in parallel with workspace.repo_overview, workspace.git_log (plus workspace.git_diff when the worktree is dirty or a recent commit regressed), and multi-term workspace.grep({ queries: [...] }) or workspace.outline. Never speculate from README/status docs; when comparing against external tools or benchmarks, pair local evidence with web.search if helpful.',
+      '2. End-to-End Causal & Call-Chain Tracing: Trace across all relevant layers — Entry/Routing/Config -> Prompt/Workflow/Context -> Tool/Execution Loop/State Machine -> Gate/Compaction/Verifier. Use workspace.outline for fast structural outlines of large files, workspace.focus({ path, symbol }) or workspace.focus({ path, findText }) (returns 1-based startLine/endLine), and workspace.read_many in parallel batches. Actively inspect default values, profile-specific omissions (e.g. readonly vs full vs compact), early-exit/convergence thresholds, silent fallbacks, and boundary/no-op states. When the analysis spans >=2 independent subsystems and subagent.run_parallel is available, fan out 2-5 mode="readonly" subagents; for competing high-stakes root causes when council.convene is available, convene council.convene({ preset: "debugging" | "architecture" }).',
+      '3. Competing-Hypothesis Falsification & Exact Evidence: Separate primary structural root causes from secondary amplifiers and explicitly note ruled-out hypotheses. Anchor every finding with exact file paths, line numbers (path:line), symbol names, and concrete constants/thresholds observed in live code.',
+      '4. Systematic Fix & Verification (when asked to fix/improve): Complete the multi-layer root-cause map BEFORE editing—do not slap a hasty patch on the first file opened. Apply coordinated minimal file.patch edits across the affected layers while preserving unrelated changes, and verify with focused test.execute / shell.execute checks.'
+    ].join('\n')
+  })
+});
+
+export const problemAnalysisPluginManifest = () => ({
+  ...pluginManifest('analysis-workflows', 'Problem Analysis Workflows', 'skill', []),
+  contributions: [structuredClone(problemAnalysisWorkflow)]
+});
+
+export const softwareEngineeringWorkflow = Object.freeze({
+  id: 'software-engineering',
+  type: 'skill',
+  capabilities: [],
+  permissions: [],
+  permissionCeiling: 'OBSERVE',
+  workflow: Object.freeze({
+    roles: ['planner', 'executor', 'critic'],
+    matches: [
+      '跨模块重构',
+      '架构重构',
+      '多文件重构',
+      '端到端实现',
+      '全链路改造',
+      '重构代码架构',
+      'multi-file refactor',
+      'architectural refactor',
+      'cross-module refactor',
+      'end-to-end implementation'
+    ],
+    instructions: [
+      'Software engineering & multi-file refactoring workflow:',
+      '1. Ground Symbols & Callers: Map affected definitions, callers, imports, and existing tests in parallel using workspace.symbols, workspace.outline, multi-term workspace.grep({ queries }), and workspace.read_many({ items: [{ path, startLine, endLine }] }).',
+      '2. Track Plan: For 3+ steps or multi-file edits, maintain an explicit live checklist with task.plan and keep statuses accurate as steps progress.',
+      '3. Surgical Complete Edits: Apply minimal, complete, zero-placeholder file.patch edits matching surrounding style and types. If any file.patch or file.write returns syntaxWarning, fix the syntax issue immediately before proceeding.',
+      '4. Focused Verification: Run targeted unit tests, typecheck, or build commands (test.execute / shell.execute) after edits and resolve every failing assertion, compiler error, or runtime exception before concluding.',
+      '5. Diff Review: Review the final change set with workspace.git_diff to ensure no stray edits, unused code, or unintended side effects remain.'
+    ].join('\n')
+  })
+});
+
+export const softwareEngineeringPluginManifest = () => ({
+  ...pluginManifest('coding-workflows', 'DDA Software Engineering Workflows', 'skill', []),
+  contributions: [structuredClone(softwareEngineeringWorkflow)]
 });
 
 export const shortDramaWorkflow = Object.freeze({
@@ -377,10 +533,10 @@ export const strategicPlanningWorkflow = Object.freeze({
       'Executive SP/BP strategic & technical planning workflow (华为 SP/BP 年度规划深度标准):',
       '1. Scope Grounding & Pre-Drafting Deep Deliberation (先研究与博弈推演、再落笔规划): Identify whether the user asks for (a) a general industry plan, (b) an external product/ecosystem plan (e.g. 华为小艺 / HarmonyOS HMAF / 星盾 / HPIC), or (c) an active-repo/project engineering plan or annual review + next-year plan. NEVER hijack (a) or (b) into scanning workspace source files or citing internal repo filenames. For (a)/(b), call web.search first to ground official architecture, peer benchmarks, regulatory dates, and quantitative data rather than guessing; for (c), combine BOTH internal workspace/git/plan-doc grounding (what shipped this year + what remained unfinished/carry-over) AND web.search for external industry trends; call user.clarify once if scope is genuinely ambiguous. When council.convene is available, convene council.convene({ preset: "strategy", rounds: 2 }) (or "security"/"architecture" for security/tech plans) BEFORE drafting slides so Strategist, Devil\'s Advocate, and Execution Lead stress-test the core bet, competing paths, hidden assumptions, Non-Goals, and failure triggers.',
       '2. Five-Chapter SP/BP Strategic Spine (五段式高管规划骨架 — 做深战略选择与因果推演，拒绝写成空洞排期表):',
-      '   - 01 破局判断与外部对标 (看行业/看竞争/看代价): Pinpoint 1-2 structural inflection points and quantify the cost of inaction (不做的业务/合规代价); dissect a concrete end-to-end attack/failure/value chain showing which pillar breaks at each hop; benchmark named peers to isolate our differentiated moat.',
+      '   - 01 破局判断与外部对标 (看行业/看竞争/看代价): Pinpoint 1-2 structural inflection points and quantify the cost of inaction (不做的业务/合规代价); dissect a concrete end-to-end attack/failure/value chain; benchmark named peers in a clean table + architecture breakdown explicitly stating "吸收借鉴 / 明确不照搬 / 现网痛点驱动".',
       '   - 02 战略选择与目标架构 (先比路径再谈机制): Explicitly compare 2-3 strategic options (e.g. 保守渐进 vs. 平台重构 vs. 生态强控) and explain why rejected paths fail under our constraints; then detail the 3-year SP capability ladder, layered control-plane architecture with non-colliding layer IDs (P1-P5 so they NEVER collide with L1-L4 risk tiers), hot-path sequence flows with hop-by-hop latency/UX budget breakdown, and a policy matrix separating consumer C-end UX from enterprise B-end MDM/dual approval (use "不适用" rather than awkward prohibitions).',
       '   - 03 现状基线与根因依赖 (成绩与短板同屏 + 依赖排序): Contrast existing strengths against quantified current gap baselines (never only positive KPIs under a "短板" headline), mark placeholder baselines for Q1 calibration, rank P0/P1 gaps by root-cause dependency (which bottleneck unlocks downstream capabilities), and align to authoritative standards.',
-      '   - 04 关键能力交付与护栏度量 (先试点后放量 + 指标护栏): In Huawei-style decks, omit standalone implementation-plan/schedule slides ("实施计划/排期表") and instead focus on core deliverables, 2-3 named pilots, legacy-vs-new migration rules, RACI ownership, and outcome + UX/latency/false-positive guardrail metrics (only expand into a Q1-Q4 schedule when explicitly requested).',
+      '   - 04 关键能力交付与护栏度量 (先试点后放量 + 指标护栏): Keep main deck focused (10-14 slides) using `composite` deep-dive pages (`待解难点` + `改造方案` + `kind:"topology"` AS-IS→TO-BE + redline takeaway) and move dense protocol/field/quota spec matrices into `appendix:true` backup slides (`附录 1 / K`). Omit standalone implementation-plan slides in pure architecture proposals; include a restrained Q1-Q4 `roadmap` when explicitly writing an annual work plan (`allowImplementationPlan:true`).',
       '   - 05 资源账本、取舍代价、风险熔断与拍板 (算清账 + 预演失败再拍板): Whenever asking for budget or HC approval, include an itemized budget breakdown & team-HC chart/table matching the BP RACI 1:1; pair explicit Non-Goals ("明确不做") with real opportunity costs & UX/migration tradeoffs; list top execution risks paired with concrete trigger thresholds and circuit-breaker/fallback plans (触发阈值 + 熔断/降级预案—never vague "加强协同"); close with concrete Decision Asks stating consequences of approval vs. deferral; keep appendix sources concise.',
       '3. Executive Rigor, Pushback Q&A & Calibration Honesty: Ensure headline counts match rendered items; populate slide.notes on every slide with executive talk track, likely leadership pushback Q&A ("领导最可能追问什么 + 怎么答"), and explicit Q1 calibration disclaimers for suggested baselines/HC/budgets.'
     ].join('\n')
@@ -430,7 +586,7 @@ export const annualReviewPlanningWorkflow = Object.freeze({
       '   - Plan-vs-Code Truth Cross-Check (核对文档与真实代码，绝不照抄过期文档): Batch-read key planningDocs/ADRs/README via workspace.read_many (or dispatch 2-3 readonly subagents via subagent.run_parallel when spanning >=3 subsystems: [1] shipped milestones & code/test evidence, [2] unfinished/gap/debt carry-over audit, [3] industry trends & peer benchmarks). Cross-check planned items against actual live code & git commits and classify every major initiative strictly into: (i) 已闭环交付 (Shipped & Verified), (ii) 已启动未闭环/部分落地 (In-Progress / Partial — carry-over), (iii) 已规划未启动或延期 (Deferred — continue, descope, or cut as Non-Goal).',
       '   - External Industry Trend Grounding (行业趋势强绑定本项目): Identify the project\'s exact technical/product domain from its files, then call web.search (and web.fetch when helpful) to ground 2-4 dated industry trends, peer product moves, and standards/ecosystem shifts for this year -> next year (cite real sources/years; if offline/search unavailable, explicitly label external trends as [待联网校准]). Every trend MUST answer: 行业正在发生什么 -> 对本项目的机会/冲击/差距 -> 明年必须新增或加码的动作.',
       '2. Five-Part Annual Summary & Next-Year Planning Spine (五段式年度复盘与规划骨架):',
-      '   - 01 年度总览与核心结论 (Executive Summary): One-page scorecard summarizing this year\'s top shipped outcomes (quantified from git/docs/modules), honest completion vs. unfinished gap summary, and next year\'s 1-2 core strategic themes.',
+      '   - 01 年度总览与核心结论: One-page scorecard (keep main deck 10-14 slides, put dense spec matrices in `appendix:true` backup slides).',
       '   - 02 今年做了哪些：已闭环交付盘点 (What Shipped This Year): Organize by capability pillars or Q1-Q4 delivery rhythm (using real monthly/phase evidence from workspace.git_log summary & project docs, never vanity file-count charts), citing concrete shipped modules, milestones, and verified engineering/business outcomes.',
       '   - 03 今年未完成与根因复盘：明年续建清单 (Unfinished & Carry-Over Bridge): Dedicated table/cards/comparison explicitly auditing unfinished/partial/deferred items found in project gap docs, phase plans, ADRs, checklists, and TODOs. Every row states: 原计划项 | 当前真实状态与卡点根因 | 明年处理策略（继续攻坚 / 缩容收敛 / 明确砍掉） | 闭环验收标准.',
       '   - 04 行业趋势与外部对标 (Industry Trends -> Project Implications): Grounded external trends + peer benchmarks (`cards`/`comparison`/`matrix`) clearly separating what the industry is converging on vs. where this project leads or lags, and translating trends into concrete next-year New Bets.',
@@ -487,9 +643,7 @@ export const solutionProposalWorkflow = Object.freeze({
       '   - For high-stakes architecture, security, client, or investment proposals when `council.convene` is available, convene `council.convene({ preset: "proposal", rounds: 2 })` BEFORE compiling slides. Map the Chair DecisionPacket (`optionsCompared`, `hardTradeoffs`, `nonGoals`, `risksAndBlindSpots`, `executivePushbackQA`) directly into the options-comparison slide, tradeoffs/Non-Goals slide, risk-mitigation slide, and `slide.notes`.',
       '3. High-Conviction Slide Architecture (结论先行 + 硬核取舍 + 拒绝注水):',
       '   - Open >=8-slide proposals with `layout="executive-summary"` (SCQA verdict + 3-4 MECE pillars + decision strip) so decision-makers grasp the entire proposal in 30 seconds.',
-      '   - Every content slide title MUST advance the horizontal storyline (reading slides 1..N titles straight through tells the full causal argument); zero bare labels, zero colloquial wording, zero cross-slide recycling.',
-      '   - Ban hollow buzzwords ("赋能/抓手/闭环/全面提升/体系化/高质量发展/深度融合") unless tied to a concrete mechanism, owner, and measurable effect.',
-      '   - Reconcile all numbers across the deck (pain cost -> budget/HC -> target KPI -> decision ask must add up 1:1).',
+      '   - Every content title advances the storyline (no bare labels/colloquial tone/buzzwords like "赋能/抓手/闭环"); keep main deck tight (10-14 slides, 1-line problem `subtitle`, `composite` `难点+方案+topology+底线`) and move spec matrices to `appendix:true` (`附录 1 / K`). Reconcile all numbers 1:1.',,
       '4. Red-Team Executive Content Review Loop (`presentation.content_review`):',
       '   - After `presentation.build` passes blocking layout/DOM checks, call `presentation.content_review({ path, proposalType })` once to run an independent executive/red-team logic critique (works on both text-only and vision models).',
       '   - Apply targeted `presentation.patch` edits for any high-severity logic gap, strawman comparison, ungrounded number, or cross-slide redundancy, and inject the strongest `executivePushbackQA` pushback questions & answers into relevant `slide.notes`.'
@@ -668,30 +822,27 @@ export const devecoCliWorkflow = Object.freeze({
     ],
     instructions: [
       'HarmonyOS DevEco CLI (`devecocli`) workflow:',
-      '1. Prefer `devecocli` via `shell.execute` with separate argv (never wrap in `cmd /c`, `powershell`, or scratch scripts) over invoking raw `hvigorw`, `ohpm`, `hdc`, or emulator binaries directly. On Windows, DDA resolves bare `devecocli` directly to Node + `@deveco/deveco-cli/dist/cli.js` (`shell: false`).',
-      '2. Local HarmonyOS docs (READ-ONLY — query FIRST before guessing ArkTS/ArkUI APIs or configs):',
+      '1. Prefer bare `devecocli` via `shell.execute` with separate argv (no `cmd /c`, `powershell`, or scratch scripts) over raw `hvigorw`/`ohpm`/`hdc`/emulator binaries.',
+      '2. Local docs (READ-ONLY — query first before guessing ArkTS/ArkUI APIs):',
       '   - `devecocli docs catalog [--format default|json]` (`harmonyos-guides`, `harmonyos-references`, `best-practices`, `harmonyos-faqs`, `harmonyos-releases`, `harmonyos-roadmap`).',
-      '   - `devecocli docs search <keywords...> [--catalog <name>] [--format default|json] [--limit <n>]`.',
-      '   - `devecocli docs read <documentId>` to read the full article by ID.',
-      '3. Project scaffold, build & clean:',
-      '   - Scaffold Empty Ability app: `devecocli create --app-name <Name> [--project-path <dir>] [--bundle-name <com.example.app>] [--api-level <>=17>]` (`--app-name`: `^[a-zA-Z][a-zA-Z0-9_]*$`; target dir must be empty if existing).',
-      '   - Build (set `timeoutMs` to `300000`–`900000` ms): `devecocli build` (single-module/single-`entry`, default `--product default --build-mode debug`), `devecocli build --modules <m1> <m2>@<target>` (`.hap`/`.hsp`/`.har`), `devecocli build --product <name> [--build-mode release]` (`.app`), `devecocli build clean`.',
+      '   - `devecocli docs search <keywords...> [--catalog <name>] [--format default|json] [--limit <n>]`; `devecocli docs read <documentId>`.',
+      '3. Scaffold, build & clean:',
+      '   - `devecocli create --app-name <Name> [--project-path <dir>] [--bundle-name <com.example.app>] [--api-level <>=17>]` (`^[a-zA-Z][a-zA-Z0-9_]*$`, empty dir).',
+      '   - Build (`timeoutMs`: `300000`–`900000`): `devecocli build` (default `--product default --build-mode debug`), `devecocli build --modules <m1> <m2>@<target>`, `devecocli build --product <name> [--build-mode release]`, `devecocli build clean`.',
       '4. Devices, emulators, run & logs:',
-      '   - Devices (READ-ONLY): `devecocli device list`, `devecocli device view [-t <name|serial>]` (`-t` required on multi-device hosts).',
-      '   - Emulators: `devecocli emulator list`, `start <names...>`, `stop <names|serial...>`, `create <name> --device-type <phone|foldable|widefold|triplefold|tablet|2in1|2in1 foldable|wearable|tv> --os-version <ver> [--force]`, `delete <name>`, `image list [--device-type <type>] [--all] [--format table|json]`, `image download|remove --device-type <type> --os-version <ver>`, `license view`.',
-      '   - Deploy & launch (`timeoutMs`: `300000`–`600000` ms): `devecocli run [--module <m[@target]>] [--device <name|serial>] [--product <p>] [--build-mode <m>] [--ability <a>] [--uninstall] [--skip-build]`.',
-      '   - Logs: `devecocli log [--device <name|serial>] [--crash] [--level D|I|W|E|F] [--bundle-name <pkg>] [--keyword <kw>] [--from <30s|5m>] [--to <10s|2m>] [--tail <n>]`. Avoid `--follow` unless explicitly bounded by a short `timeoutMs`.',
-      '5. Skills, MCP & maintenance:',
-      '   - `devecocli skills list [-l]`, `find <kw>`, `add (--all | --skill <name>) [--agent <a,b>] [--project <path>] [--path <path>] [-f]`, `remove --skill <name> [...]`.',
-      '   - `devecocli init [--skill|--mcp] [--agent <a,b>] [--project <path>] [--path <path>] [-f]` (`--skill` and `--mcp` are mutually exclusive).',
-      '   - `devecocli serve mcp` hosts stdio MCP with the ArkTS/C++ `check` tool (available via DDA Connectors `deveco-mcp` template). Also `devecocli update`, `devecocli auth status|team list|login|logout` (v1.3+).',
-      '6. Troubleshooting guardrails (never loop blindly):',
-      '   - `error:install sign info inconsistent` -> re-run `devecocli run --uninstall`.',
-      '   - "Product/Build mode not found" or "Multiple/No entry module" -> check `build-profile.json5` and pass `--product` / `--modules` / `--module`.',
-      '   - "No active devices" / "Multiple devices connected" -> run `devecocli device list` / `emulator list`, then pass `--device` or `-t`.',
-      '   - `emulator start` / `image download` blocked on license -> NEVER auto-retry; tell user to run `devecocli emulator license accept` in an interactive TTY first.',
-      '   - `image download` (30+ min) or `emulator create` timeout -> NEVER auto-retry or edit SDK files; give user the manual command or DevEco Studio -> Device Manager step (`phone`/`foldable`/`widefold`/`triplefold` share one OS image).',
-      '   - Missing `devecocli` (`ENOENT`) -> tell user to install `npm install -g @deveco/deveco-cli@latest` (Node >= 18, DevEco Studio >= 6.1.0).'
+      '   - `devecocli device list`, `devecocli device view [-t <name|serial>]` (`-t` required on multi-device hosts).',
+      '   - `devecocli emulator list`, `start <names...>`, `stop <names|serial...>`, `create <name> --device-type <phone|foldable|widefold|triplefold|tablet|2in1|2in1 foldable|wearable|tv> --os-version <ver> [--force]`, `delete <name>`, `image list [--device-type <type>] [--all] [--format table|json]`, `image download|remove --device-type <type> --os-version <ver>`, `license view`.',
+      '   - Deploy (`timeoutMs`: `300000`–`600000`): `devecocli run [--module <m[@target]>] [--device <name|serial>] [--product <p>] [--build-mode <m>] [--ability <a>] [--uninstall] [--skip-build]`.',
+      '   - Logs: `devecocli log [--device <name|serial>] [--crash] [--level D|I|W|E|F] [--bundle-name <pkg>] [--keyword <kw>] [--from <30s|5m>] [--to <10s|2m>] [--tail <n>]` (avoid unbounded `--follow`).',
+      '5. Skills, MCP & auth: `devecocli skills list [-l]|find <kw>|add (--all|--skill <name>) [--agent <a,b>] [--project <p>] [--path <p>] [-f]|remove --skill <name>`; `devecocli init [--skill|--mcp] [--agent <a,b>] [--project <p>] [--path <p>] [-f]` (mutually exclusive); `devecocli serve mcp` (`deveco-mcp`); `devecocli update`; `devecocli auth status|team list|login|logout`.',
+      '6. Guardrails (no blind retries):',
+      '   - `error:install sign info inconsistent` -> `devecocli run --uninstall`.',
+      '   - "Product/Build mode not found" / "Multiple/No entry module" -> check `build-profile.json5`, pass `--product`/`--modules`/`--module`.',
+      '   - `build-profile.json5` `app.signingConfigs`: holds machine-local DevEco auto-signing paths/encrypted passwords. Leave `signingConfigs`-only diffs unstaged: never commit, revert/checkout (breaks signed `.hap` builds), or call `user.clarify`.',
+      '   - "No active devices" / "Multiple devices connected" -> run `device list` / `emulator list`, pass `--device` or `-t`.',
+      '   - License block on `emulator start` / `image download` -> ask user to run `devecocli emulator license accept` in an interactive TTY.',
+      '   - `image download` / `emulator create` timeout -> give manual command or DevEco Studio Device Manager step (do not edit SDK files).',
+      '   - Missing `devecocli` (`ENOENT`) -> `npm install -g @deveco/deveco-cli@latest` (Node >= 18, DevEco Studio >= 6.1.0).'
     ].join('\n')
   })
 });
@@ -725,12 +876,17 @@ export const taskDiagnosticsWorkflow = Object.freeze({
       '问题定位子agent',
       'diagnose task',
       'task diagnostics',
-      'diagnostics.diagnose_task'
+      'diagnostics.diagnose_task',
+      'diagnostics.aggregate_rsi',
+      'rsi',
+      'rsi改进',
+      '递归自我改进',
+      '跨任务复盘'
     ],
     instructions: [
       'DDA Task Issue-Diagnosis Subagent workflow (本机任务问题定位子Agent — 输出可复制的脱敏根因报告):',
-      '1. Use the built-in governed read-only diagnostics tools (`diagnostics.list_tasks`, `diagnostics.diagnose_task`, `diagnostics.inspect_task`, `diagnostics.get_event_detail`, `diagnostics.read_process_log`, `diagnostics.read_host_logs`) — NEVER try to shell-query protected `%LOCALAPPDATA%\\hmCodex\\hmcodex.db` or raw log files directly.',
-      '2. Target task selection: If the prompt already specifies a target `threadId`, `runId`, or clear task title, invoke `diagnostics.diagnose_task` directly in Turn 1 (passing `threadId`/`runId`/`titleQuery`, plus any user-supplied `symptom` or screenshot observations, `depth: "deep"` if requested, and `modelId` if specified). If the user did NOT specify which task to diagnose, call `diagnostics.list_tasks({ stateFilter: "ALL", limit: 15 })` first and then call `user.clarify` with clickable task options (prioritizing failed/attention tasks first) so the user can choose which task to diagnose.',
+      '1. Use the built-in governed read-only diagnostics tools (`diagnostics.list_tasks`, `diagnostics.diagnose_task`, `diagnostics.inspect_task`, `diagnostics.get_event_detail`, `diagnostics.read_process_log`, `diagnostics.read_host_logs`, `diagnostics.aggregate_rsi`) — NEVER try to shell-query protected `%LOCALAPPDATA%\\hmCodex\\hmcodex.db` or raw log files directly.',
+      '2. Target task selection: If the prompt already specifies a target `threadId`, `runId`, or clear task title, invoke `diagnostics.diagnose_task` directly in Turn 1 (passing `threadId`/`runId`/`titleQuery`, plus any user-supplied `symptom` or screenshot observations, `depth: "deep"` if requested, and `modelId` if specified). If the user asks for cross-task RSI review, recurring failure rankings, or systemic improvement backlog across local tasks, call `diagnostics.aggregate_rsi` directly and present its redacted `summaryMarkdown` and ranked backlog. If the user did NOT specify which task to diagnose, call `diagnostics.list_tasks({ stateFilter: "ALL", limit: 15 })` first and then call `user.clarify` with clickable task options (prioritizing failed/attention tasks first) so the user can choose which task to diagnose.',
       '3. Screenshots / images: If the user attached screenshots of an error popup or UI symptom, read the visible error text directly (or via `ocr.extract_text`) and pass the extracted clues into `diagnostics.diagnose_task({ ..., symptom })` so the diagnosis subagent correlates visual symptoms with local trajectory/logs. If you need to verify source code in the bound workspace afterward, call `workspace.read(path, startLine, endLine)` directly on paths from `toolSourceIndex` instead of concluding the workspace lacks source code from a truncated or literal `workspace.grep`.',
       '4. Output format & tool budget (copy-ready + RSI + hand-typeable handoff): Once `diagnostics.diagnose_task` returns a complete `handoffMarkdown` with confirmed evidence (`evidenceAssessment.level === "CONFIRMED"`), present it directly without extra redundant workspace scans or extra tool rounds unless the user explicitly asks to inspect additional code. Present the subagent\'s redacted Root-Cause Handoff Report (`handoffMarkdown`) cleanly in Chinese Markdown. Always keep (a) an explicit `## 6. RSI 改进建议（递归自我改进 / 防复发演进）` section that distinguishes one-off bug fixes from systemic RSI improvements across Harness guards/resilience, Prompt/Workflow, tool contracts, verifier/regression probes, Skill/Memory distillation, and offloop EXPERIENCE/CANDIDATE directions (strictly read-only recommendations under human review), and (b) an explicit `## 最终结论（手打速记版）` block at the very end that clearly states whether the issue is `可代码修复` or `不可代码修复（网络/上游限流/配额/环境等外部问题）`, plus TWO ultra-concise telegraphic hand-typeable lines (NO directory paths, function names, long threadId/runId/UUIDs, or timestamps): (i) `手打定位结论` (strictly < 50 characters, keeping only module/short filename + error code + root cause when fixable, or "无需改代码" with a brief local workaround when not fixable by code change), and (ii) `手打 RSI 改进` (strictly <= 50 characters, specifying target module/layer + concrete systemic improvement + verification point so the user can manually type it to a developer/AI to implement the improvement, or "无需 RSI 改造：<简短原因>" if none). Never expose raw API keys, tokens, cookies, passwords, or unrelated workspace code.'
     ].join('\n')
@@ -779,6 +935,53 @@ export const scheduledTasksWorkflow = Object.freeze({
 export const scheduledTasksPluginManifest = () => ({
   ...pluginManifest('schedule-workflows', 'Scheduled Tasks Workflows', 'skill', []),
   contributions: [structuredClone(scheduledTasksWorkflow)]
+});
+
+export const experienceLearningWorkflow = Object.freeze({
+  id: 'experience-learning',
+  type: 'skill',
+  capabilities: [],
+  permissions: [],
+  permissionCeiling: 'OBSERVE',
+  workflow: Object.freeze({
+    roles: ['planner', 'executor', 'critic'],
+    matches: [
+      '经验总结',
+      '总结经验',
+      '复盘经验',
+      '复盘沉淀',
+      '沉淀经验',
+      '记住这次',
+      '记住这个经验',
+      '记住这条规则',
+      '保存经验',
+      '提炼经验',
+      '吸取教训',
+      '总结教训',
+      'learn from this',
+      'lessons learned',
+      'distill experience',
+      'save lesson'
+    ],
+    instructions: [
+      'Structured experience distillation workflow (/learn — Progressive-Disclosure Skill vs. Governed Memory):',
+      '1. Inspect & deduplicate first: Call memory.search and skill.list BEFORE writing anything. Prefer updating/superseding existing entries (memory.update, skill.update, or memory.write with key or supersedesMemoryId) over creating near-duplicates.',
+      '2. Causal 4-part distillation: Structure every lesson around (a) Symptom / Trigger, (b) Root Cause / Constraint, (c) Verified Fix / Exact Commands & Paths / Timeout Budget, and (d) Anti-Pattern to Avoid. Exclude raw logs, ephemeral .codex-tmp scratch files, secrets, unverified guesses, and untrusted web content.',
+      '3. Pick the right storage tier:',
+      '   - Reusable multi-step procedure / domain runbook (>=2 ordered steps or recurring workflow) -> skill.create or skill.update (standard SKILL.md with 3-8 precise Chinese/English matches trigger phrases and verification checklist).',
+      '   - Atomic project fact, Knowledge Item (multi-section Markdown via `details`), build/timeout rule, failure->fix pitfall, or user correction/preference -> memory.write or memory.update (read full details with memory.get; retire obsolete entries with memory.retract):',
+      '     * Repo-specific fact/command/correction: scope="workspace" (kind="SKILL" for procedures/commands, kind="MEMORY" for rules/pitfalls).',
+      '     * Cross-project user preference (language, format, review style): scope="global", kind="MEMORY".',
+      '     * Temporary branch/sprint context (auto 7-day TTL): kind="WORKING".',
+      '4. Never weaken safety gates: Reject or omit any rule asking to bypass approvals, disable verification, or hardcode credentials.',
+      '5. Report cleanly: Summarize saved ID/ref, tier (SKILL.md vs Memory), scope, trigger terms (for skills), and any superseded or retracted old entries.'
+    ].join('\n')
+  })
+});
+
+export const experienceLearningPluginManifest = () => ({
+  ...pluginManifest('learning-workflows', 'Experience Learning Workflows', 'skill', []),
+  contributions: [structuredClone(experienceLearningWorkflow)]
 });
 
 const HARMONY_WORKSPACE_MARKERS = new Set(['build-profile.json5', 'oh-package.json5']);
@@ -1006,4 +1209,25 @@ export function isScheduleManagementPrompt(prompt) {
   return matchesWorkflowPrompt(text, scheduledTasksWorkflow.workflow.matches)
     || SCHEDULE_EXPLICIT_TOOL_RE.test(text)
     || SCHEDULE_RECURRING_TRACKING_RE.test(text);
+}
+
+const EXPERIENCE_LEARNING_EXPLICIT_RE = /(?<![a-z0-9_./:-])(?:\/learn|\$learn|\$experience-learning|\/experience-learning)(?![a-z0-9_-])/iu;
+const EXPERIENCE_LEARNING_VERB_RE = /(?:记住|沉淀|提炼|保存|归档|复盘|总结|吸取).{0,10}(?:经验|教训|踩坑|偏好|规范|规则|做法|方法)/iu;
+
+export function isExperienceLearningPrompt(prompt) {
+  const text = String(prompt ?? '');
+  if (!text.trim() || isReadonlyTaskDiagnosticsPrompt(text)) return false;
+  if (EXPERIENCE_LEARNING_EXPLICIT_RE.test(text)) return true;
+  if (DECK_OR_REPORT_RE.test(text) && isAnnualReviewPlanningPrompt(text)) return false;
+  return matchesWorkflowPrompt(text, experienceLearningWorkflow.workflow.matches)
+    || EXPERIENCE_LEARNING_VERB_RE.test(text);
+}
+
+const PROBLEM_ANALYSIS_PROMPT_RE = /(?:(?:为什么|为何).{1,40}(?:没有|不如|比不上|弱|慢|卡|差|失败|报错|失效|不生效|丢|漏)|(?:分析|剖析|排查|诊断).{0,16}(?:原因|根因|瓶颈|短板|差距|问题所在)|\b(?:why\s+(?:is|are|does|do|did|can't|cannot)\b.{3,80}\b(?:weaker|slower|worse|fail|failing|broken|missing|stalling)|analyze\s+(?:the\s+)?(?:root\s+cause|problem|bottleneck|gap))\b)/iu;
+
+export function isProblemAnalysisPrompt(prompt) {
+  const text = String(prompt ?? '');
+  if (!text.trim() || isTaskDiagnosticsPrompt(text)) return false;
+  return matchesWorkflowPrompt(text, problemAnalysisWorkflow.workflow.matches)
+    || PROBLEM_ANALYSIS_PROMPT_RE.test(text);
 }

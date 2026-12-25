@@ -8,7 +8,7 @@ import { catalogModelLabel, type CatalogModelEntry } from './provider-catalog-se
 import { normalizeDisplayTaskTitle } from './task-session';
 import { deduplicateWorkspaceRoots, isEphemeralWorkspaceRoot, mainCheckoutForTaskWorktree } from './workspace';
 
-export type TaskDiagnosisFilter = 'all' | 'errors' | 'attention' | 'error_code' | 'current_project';
+export type TaskDiagnosisFilter = 'all' | 'errors' | 'attention' | 'error_code' | 'current_project' | 'rsi_cohort';
 export type TaskDiagnosisDepth = 'standard' | 'deep';
 
 export interface DiagnosisErrorCodeCount {
@@ -408,8 +408,10 @@ export const summarizeDiagnosticPreview = (preview: TaskDiagnosticPreview | unde
 export interface DiagnosisReportShortcuts {
   isDiagnosisReport: boolean;
   isCodeFixable?: boolean;
+  hasActionableRsi?: boolean;
   shortRootCause?: string;
   shortRsi?: string;
+  rsiSectionExcerpt?: string;
   targetFiles?: string[];
 }
 
@@ -439,6 +441,10 @@ export const extractDiagnosisReportShortcuts = (markdown: string | undefined): D
   const isCodeFixable = /可代码修复/u.test(verdictLine) && !/不可代码修复/u.test(verdictLine);
   const shortRootCause = cleanDiagnosisShortcutValue(rootMatch?.[1]);
   const shortRsi = cleanDiagnosisShortcutValue(rsiMatch?.[1]);
+  const sec6 = extractMarkdownSection(text, '6.');
+  const hasActionableRsi = Boolean(
+    shortRsi && !/^无需\s*RSI\s*改造/u.test(shortRsi)
+  );
   const targetFiles: string[] = [];
   const seenFiles = new Set<string>();
   let fileMatch: RegExpExecArray | null;
@@ -454,15 +460,17 @@ export const extractDiagnosisReportShortcuts = (markdown: string | undefined): D
   return {
     isDiagnosisReport: true,
     ...(isCodeFixable ? { isCodeFixable: true } : {}),
+    ...(hasActionableRsi ? { hasActionableRsi: true } : {}),
     ...(shortRootCause ? { shortRootCause } : {}),
     ...(shortRsi ? { shortRsi } : {}),
+    ...(sec6 ? { rsiSectionExcerpt: sec6.slice(0, 2000) } : {}),
     ...(targetFiles.length > 0 ? { targetFiles } : {})
   };
 };
 
 const extractMarkdownSection = (markdown: string, headingPrefix: string): string => {
   const escaped = headingPrefix.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-  const re = new RegExp(`(^##\\s+${escaped}[^\\r\\n]*[\\s\\S]*?)(?=\\r?\\n##\\s+|$)`, 'mu');
+  const re = new RegExp(`(^##\\s+${escaped}[^\\r\\n]*[\\s\\S]*?)(?=\\r?\\n##\\s+|(?![\\s\\S]))`, 'mu');
   return re.exec(markdown)?.[1]?.trim() ?? '';
 };
 
@@ -498,6 +506,226 @@ export const buildDiagnosisFixTaskPrompt = (
     lines.push('', '参考定位详情：', bounded);
   }
   return lines.join('\n');
+};
+
+const RSI_SKILL_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{1,63}$/u;
+
+const slugifyRsiSkillId = (raw: string | undefined): string => {
+  const cleaned = String(raw ?? 'rsi-guard')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/gu, '-')
+    .replace(/^[-_]+|[-_]+$/gu, '')
+    .replace(/-{2,}/gu, '-')
+    .slice(0, 64);
+  if (RSI_SKILL_ID_PATTERN.test(cleaned)) return cleaned;
+  let hash = 0;
+  const seed = String(raw ?? 'rsi-guard');
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0;
+  }
+  return `rsi-${Math.abs(hash).toString(36).slice(0, 10) || 'guard'}`;
+};
+
+export interface RsiSkillDraftPayload {
+  skillId: string;
+  name: string;
+  description: string;
+  matches: string[];
+  roles: string[];
+  instructions: string;
+  enabled: false;
+  overwrite: true;
+}
+
+export interface RsiMemoryProposalPayload {
+  statement: string;
+  scope: 'workspace';
+  confidence: number;
+  sensitivity: 'INTERNAL';
+}
+
+/**
+ * Build a systemic RSI evolution task prompt distinct from a one-off bug fix.
+ */
+export const buildDiagnosisRsiTaskPrompt = (
+  markdownOrSuggestion: string | TaskDiagnosticRsiSuggestion,
+  shortcuts?: DiagnosisReportShortcuts
+): string => {
+  if (typeof markdownOrSuggestion !== 'string') {
+    const suggestion = markdownOrSuggestion;
+    if (suggestion.landingDraft?.evolutionTaskPrompt?.trim()) {
+      return suggestion.landingDraft.evolutionTaskPrompt.trim();
+    }
+    const dimLabel = suggestion.dimensionLabel || suggestion.dimension;
+    const lines: string[] = [
+      '请执行以下 DDA RSI（递归自我改进）系统性演进改造，并补充定向回归测试验证：',
+      '',
+      `- 演进维度：${dimLabel}（优先级：${suggestion.priority}）`,
+      ...(suggestion.signatureKey ? [`- 问题签名：\`${suggestion.signatureKey}\``] : []),
+      `- 演进标题：${suggestion.title}`,
+      ...(suggestion.targetSurface ? [`- 目标改造面：${suggestion.targetSurface}`] : []),
+      `- 具体系统性改法：${suggestion.suggestion}`,
+      ...(suggestion.verificationProbe ? [`- 最小验证探针：${suggestion.verificationProbe}`] : []),
+      '',
+      '要求：区分单点 Bug 修复与防复发机制演进，先只读核对当前源码避免重复建设已有护栏，改动保持最小闭环并运行对应定向测试。'
+    ];
+    return lines.join('\n');
+  }
+  const resolved = shortcuts ?? extractDiagnosisReportShortcuts(markdownOrSuggestion);
+  const lines: string[] = [
+    '请基于以下 DDA 诊断报告执行系统性 RSI（递归自我改进）防复发演进改造，并补充定向回归测试：',
+    ''
+  ];
+  if (resolved.shortRsi) {
+    lines.push(`- RSI 演进目标：${resolved.shortRsi}`);
+  }
+  if (resolved.shortRootCause) {
+    lines.push(`- 关联定位背景：${resolved.shortRootCause}`);
+  }
+  if (resolved.targetFiles && resolved.targetFiles.length > 0) {
+    lines.push(`- 重点排查源码面：${resolved.targetFiles.map((file) => `\`${file}\``).join('、')}`);
+  }
+  const excerpt = resolved.rsiSectionExcerpt || extractMarkdownSection(markdownOrSuggestion, '6.') || markdownOrSuggestion.trim();
+  if (excerpt) {
+    const bounded = excerpt.length > 2400 ? `${excerpt.slice(0, 2400)}\n…[已截断]` : excerpt;
+    lines.push('', '参考 RSI 演进详情：', bounded);
+  }
+  lines.push('', '要求：聚焦 Harness 护栏/工具契约/验证探针/回归单测，先核对当前源码避免重复建设已有机制，改动后运行对应定向测试。');
+  return lines.join('\n');
+};
+
+export const buildRsiSkillDraftFromSuggestion = (
+  suggestion: TaskDiagnosticRsiSuggestion,
+  context?: { affectedThreadCount?: number }
+): RsiSkillDraftPayload => {
+  const prebuilt = suggestion.landingDraft?.skillDraft;
+  const skillId = slugifyRsiSkillId(prebuilt?.skillId || suggestion.id || suggestion.signatureKey);
+  const dimLabel = suggestion.dimensionLabel || suggestion.dimension;
+  const cleanMatches = (prebuilt?.matches && prebuilt.matches.length > 0
+    ? prebuilt.matches
+    : [suggestion.sourceSignalCode, suggestion.signatureKey, dimLabel, suggestion.title]
+  )
+    .map((term) => String(term ?? '').replace(/[\u0000-\u001f\u007f\r\n]+/gu, ' ').trim().slice(0, 80))
+    .filter((term) => term.length >= 2)
+    .slice(0, 8);
+  const affectedNote = context?.affectedThreadCount && context.affectedThreadCount > 1
+    ? `（跨 ${context.affectedThreadCount} 个任务复发）`
+    : '';
+  const instructions = (prebuilt?.instructions?.trim() || [
+    `1. 触发症状：${suggestion.sourceSignalCode ? `当出现 \`${suggestion.sourceSignalCode}\` 或 ` : ''}${suggestion.title}${affectedNote}。`,
+    `2. 根因约束：核查目标改造面「${suggestion.targetSurface || 'Harness / 工作流策略'}」，区分外部波动与系统缺陷。`,
+    `3. 标准动作：${suggestion.suggestion}${suggestion.verificationProbe ? `；最小验证探针：${suggestion.verificationProbe}` : ''}`,
+    '4. 反模式规避：严禁绕过审批/硬闸或无变化重复重试同一失败动作；人工审核确认后再启用本 Skill。'
+  ].join('\n')).slice(0, 4000);
+  return {
+    skillId,
+    name: (prebuilt?.name || `[RSI] ${suggestion.title}`).slice(0, 120),
+    description: (prebuilt?.description || `${dimLabel}防复发演进草稿：${suggestion.suggestion}`).slice(0, 500),
+    matches: cleanMatches.length > 0 ? cleanMatches : ['rsi-guard'],
+    roles: ['planner', 'executor', 'critic'],
+    instructions,
+    enabled: false,
+    overwrite: true
+  };
+};
+
+export const buildRsiSkillDraftFromReport = (
+  markdown: string,
+  shortcuts: DiagnosisReportShortcuts = extractDiagnosisReportShortcuts(markdown)
+): RsiSkillDraftPayload => {
+  const shortRsi = shortcuts.shortRsi || '系统性防复发核验清单';
+  const excerpt = shortcuts.rsiSectionExcerpt || extractMarkdownSection(markdown, '6.') || shortRsi;
+  const targetSurface = shortcuts.targetFiles?.slice(0, 3).join(', ') || 'Harness / Workflow';
+  const matches = [
+    ...(shortcuts.targetFiles?.slice(0, 3).map((file) => file.split('/').pop() || file) ?? []),
+    'rsi-guard'
+  ]
+    .map((item) => item.replace(/[\u0000-\u001f\u007f\r\n]+/gu, ' ').trim().slice(0, 80))
+    .filter((item) => item.length >= 2)
+    .slice(0, 8);
+  return {
+    skillId: slugifyRsiSkillId(`rsi-report-${shortRsi.slice(0, 24)}`),
+    name: `[RSI] ${shortRsi}`.slice(0, 120),
+    description: `来自诊断报告的待审防复发 Skill 草稿：${shortRsi}`.slice(0, 500),
+    matches: matches.length > 0 ? matches : ['rsi-guard'],
+    roles: ['planner', 'executor', 'critic'],
+    instructions: [
+      `1. 触发症状：${shortcuts.shortRootCause || '出现与本诊断报告同类的任务异常或低效信号'}。`,
+      `2. 根因约束：重点核查 ${targetSurface}，先核对当前源码避免重复建设已有护栏。`,
+      `3. 标准动作：${shortRsi}\n${excerpt.slice(0, 2800)}`,
+      '4. 反模式规避：严禁绕过审批/租约/硬闸；本 Skill 默认停用，需人工审核后手动启用。'
+    ].join('\n').slice(0, 4000),
+    enabled: false,
+    overwrite: true
+  };
+};
+
+export const buildRsiMemoryProposalFromSuggestion = (
+  suggestion: TaskDiagnosticRsiSuggestion
+): RsiMemoryProposalPayload => {
+  const prebuilt = suggestion.landingDraft?.memoryProposal;
+  const dimLabel = suggestion.dimensionLabel || suggestion.dimension;
+  const statement = (prebuilt?.statement?.trim()
+    || `${dimLabel}防复发约束（${suggestion.title}）：${suggestion.suggestion}`
+  )
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .slice(0, 220);
+  return {
+    statement,
+    scope: 'workspace',
+    confidence: typeof prebuilt?.confidence === 'number' && prebuilt.confidence >= 0 && prebuilt.confidence <= 1
+      ? prebuilt.confidence
+      : 0.75,
+    sensitivity: 'INTERNAL'
+  };
+};
+
+export const buildRsiMemoryProposalFromReport = (
+  markdown: string,
+  shortcuts: DiagnosisReportShortcuts = extractDiagnosisReportShortcuts(markdown)
+): RsiMemoryProposalPayload => {
+  const base = shortcuts.shortRsi
+    ? `RSI 防复发约束：${shortcuts.shortRsi}${shortcuts.shortRootCause ? `（背景：${shortcuts.shortRootCause}）` : ''}`
+    : `RSI 防复发约束：${(shortcuts.rsiSectionExcerpt || markdown).replace(/\s+/gu, ' ').trim().slice(0, 180)}`;
+  return {
+    statement: base.replace(/\s+/gu, ' ').trim().slice(0, 220),
+    scope: 'workspace',
+    confidence: 0.75,
+    sensitivity: 'INTERNAL'
+  };
+};
+
+export const formatRsiOffloopCandidateCard = (
+  suggestion: TaskDiagnosticRsiSuggestion,
+  context?: { affectedThreadCount?: number; impactScore?: number }
+): string => {
+  const prebuilt = suggestion.landingDraft?.offloopCandidate;
+  const kind = prebuilt?.kind || (suggestion.dimension === 'OFFLOOP_CANDIDATE' ? 'CANDIDATE_DIRECTION' : 'EXPERIENCE');
+  const slug = prebuilt?.slug || suggestion.id;
+  const sig = prebuilt?.signatureKey || suggestion.signatureKey || suggestion.id;
+  const payload = {
+    schemaVersion: 'dda.offloop_rsi_candidate.v1',
+    status: 'REVIEW_REQUIRED_NOT_AUTO_APPLIED',
+    kind,
+    slug,
+    signatureKey: sig,
+    dimension: suggestion.dimension,
+    priority: suggestion.priority,
+    title: suggestion.title,
+    summary: prebuilt?.summary || suggestion.suggestion,
+    targetSurface: suggestion.targetSurface || 'Harness / Workflow',
+    verificationProbe: prebuilt?.verificationProbe || suggestion.verificationProbe || '',
+    ...(context?.affectedThreadCount ? { affectedThreadCount: context.affectedThreadCount } : {}),
+    ...(context?.impactScore ? { impactScore: context.impactScore } : {})
+  };
+  return [
+    `### Offloop RSI ${kind === 'CANDIDATE_DIRECTION' ? 'CANDIDATE' : 'EXPERIENCE'} 候选（人工 PR 闸）`,
+    '```json',
+    JSON.stringify(payload, null, 2),
+    '```'
+  ].join('\n');
 };
 
 export interface DiagnosisTargetWorkspace {

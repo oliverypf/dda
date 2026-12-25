@@ -350,7 +350,7 @@ const collectObservationsFromMessages = (messages = []) => {
     const ok = !tr.isError && parsedOut?.ok !== false;
     const errorCode = cleanInline(parsedOut?.errorCode ?? (tr.isError ? 'TOOL_ERROR' : ''), 64);
 
-    if (['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch'].includes(toolName)) {
+    if (['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'diagram.build', 'diagram.patch', 'drama.build', 'drama.patch'].includes(toolName)) {
       const targetPath = normalizePath(parsedOut?.path ?? req.path);
       if (targetPath) {
         const digest = cleanInline(parsedOut?.afterDigest ?? parsedOut?.contentDigest ?? '', 80);
@@ -500,7 +500,7 @@ export const buildInterruptedHandoffSummary = ({
     if (fact.path) {
       const p = normalizePath(fact.path);
       if (p) {
-        if (['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch'].includes(tool)) {
+        if (['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'diagram.build', 'diagram.patch', 'drama.build', 'drama.patch'].includes(tool)) {
           if (!writesMap.has(p.toLowerCase())) {
             touchMap(writesMap, p.toLowerCase(), {
               tool,

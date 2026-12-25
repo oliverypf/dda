@@ -17,12 +17,14 @@ const fastPath = (name, request, overrides = {}) => readonlyFastPathDecision({
 
 test('fast path admits scoped workspace reads and PE header inspection', () => {
   assert.deepEqual([...READONLY_FAST_PATH_TOOLS].sort(), [
+    'drama.character_bible', 'drama.plan_script', 'drama.script_review',
     'kernel.workspace_find', 'kernel.workspace_focus', 'kernel.workspace_grep',
     'kernel.workspace_inspect_binary', 'kernel.workspace_list', 'kernel.workspace_read',
-    'presentation.inspect_style',
-    'workspace.find', 'workspace.focus', 'workspace.git_log', 'workspace.grep',
-    'workspace.inspect_binary', 'workspace.list', 'workspace.read', 'workspace.read_many',
-    'workspace.repo_overview'
+    'presentation.content_review', 'presentation.inspect', 'presentation.inspect_style',
+    'presentation.plan_storyline',
+    'workspace.find', 'workspace.focus', 'workspace.git_diff', 'workspace.git_log', 'workspace.grep',
+    'workspace.inspect_binary', 'workspace.list', 'workspace.outline', 'workspace.read', 'workspace.read_many',
+    'workspace.repo_overview', 'workspace.symbols'
   ]);
   for (const name of READONLY_FAST_PATH_TOOLS) {
     const binary = name.endsWith('inspect_binary');

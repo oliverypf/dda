@@ -134,7 +134,53 @@ function buildExecutionEnv(extraPathPrefixes = []) {
   if (prepended.length > 0) {
     env.PATH = [...prepended, ...existing].join(sep);
   }
+  env.GIT_TERMINAL_PROMPT = '0';
+  env.GCM_INTERACTIVE = 'never';
   return env;
+}
+
+function isGitBinaryCommand(command) {
+  const stem = path.basename(String(command || '').trim()).replace(/\.exe$/i, '').toLowerCase();
+  return stem === 'git';
+}
+
+async function withScopedGitAskPass(baseEnv, gitToken, fn) {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dda-git-askpass-'));
+  try {
+    const scriptPath = path.join(tempDir, 'askpass.js');
+    const scriptSource = [
+      "const prompt = String(process.argv[2] || '');",
+      "if (/username/i.test(prompt)) {",
+      "  process.stdout.write('x-access-token\\n');",
+      "} else {",
+      "  process.stdout.write((process.env.DDA_GIT_ASKPASS_SECRET || '') + '\\n');",
+      "}"
+    ].join('\n') + '\n';
+    let askPassPath = scriptPath;
+    if (process.platform === 'win32') {
+      fs.writeFileSync(scriptPath, scriptSource, { encoding: 'utf8', mode: 0o600 });
+      const cmdPath = path.join(tempDir, 'askpass.cmd');
+      fs.writeFileSync(cmdPath, `@"${process.execPath}" "%~dp0askpass.js" %*\r\n`, { encoding: 'utf8', mode: 0o700 });
+      askPassPath = cmdPath;
+    } else {
+      fs.writeFileSync(scriptPath, '#!/usr/bin/env node\n' + scriptSource, { encoding: 'utf8', mode: 0o700 });
+    }
+    const gitEnv = {
+      ...baseEnv,
+      GIT_ASKPASS: askPassPath,
+      GIT_TERMINAL_PROMPT: '0',
+      GCM_INTERACTIVE: 'never',
+      SSH_ASKPASS_REQUIRE: 'never',
+      DDA_GIT_ASKPASS_SECRET: gitToken
+    };
+    return await fn(gitEnv);
+  } finally {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch (_) {
+      // Best-effort cleanup of temporary askpass helper directory.
+    }
+  }
 }
 
 async function applyWindowsProxyFallback(env) {
@@ -364,6 +410,7 @@ function executeProcess(command, args, cwd, env, timeoutMs, maxOutputBytes, abor
 export function createExecBridgeServer(options = {}) {
   const rootDir = path.resolve(options.root || process.cwd());
   const token = options.token !== undefined ? String(options.token) : '';
+  const hostGitToken = String(options.gitToken ?? process.env.DDA_GIT_TOKEN ?? process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN ?? '').trim();
   const listenHost = options.host || DEFAULT_HOST;
   const loopbackOnly = isLoopbackHost(listenHost);
   const maxOutputBytes = Number.isSafeInteger(options.maxOutputBytes) && options.maxOutputBytes > 0
@@ -412,6 +459,7 @@ export function createExecBridgeServer(options = {}) {
       if (!token || authValid) {
         healthPayload.root = rootDir;
         healthPayload.pid = process.pid;
+        healthPayload.hasGitToken = Boolean(hostGitToken);
       }
       writeJson(res, 200, healthPayload);
       return;
@@ -473,8 +521,13 @@ export function createExecBridgeServer(options = {}) {
         }
       };
       res.on('close', onClientClose);
+      const reqGitToken = typeof payload.gitToken === 'string' ? payload.gitToken.trim() : '';
+      const effectiveGitToken = isGitBinaryCommand(command) ? (reqGitToken || hostGitToken) : '';
       try {
-        const result = await executeProcess(command, args, effectiveCwd, env, timeoutMs, maxOutputBytes, abortController.signal);
+        const result = effectiveGitToken
+          ? await withScopedGitAskPass(env, effectiveGitToken, (gitEnv) =>
+            executeProcess(command, args, effectiveCwd, gitEnv, timeoutMs, maxOutputBytes, abortController.signal))
+          : await executeProcess(command, args, effectiveCwd, env, timeoutMs, maxOutputBytes, abortController.signal);
         if (!res.writableEnded) {
           writeJson(res, 200, result);
         }

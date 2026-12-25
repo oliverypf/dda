@@ -127,7 +127,7 @@ const clickApproval = async (client, approved) => {
   element.click();
   return 'CLICKED';
 })()`);
-  if (result === 'CLICKED' && approved && await exists(client, 'dialog.approval-confirmation[open]')) {
+  if (result === 'CLICKED' && approved && await exists(client, '[data-inline-approval-confirm] [data-confirmation="approve"], dialog.approval-confirmation[open]')) {
     assert((await click(client, '[data-confirmation="approve"]')) === 'CLICKED', 'explicit high-risk confirmation');
   }
   return result;
@@ -432,17 +432,11 @@ const main = async () => {
         const range = document.createRange(); range.selectNodeContents(button);
         return { width: button.getBoundingClientRect().width, textHeight: range.getBoundingClientRect().height, fontSize: parseFloat(getComputedStyle(button).fontSize) };
       })`);
-      assert(targets.length === 3 && targets[0].width >= targets[1].width - 1, 'reject target is at least as wide as approve');
+      assert(targets.length >= 3 && targets[0].width >= targets[1].width - 1, 'reject target is at least as wide as approve');
       assert(targets.every(target => target.textHeight <= target.fontSize * 1.6), 'approval labels render on one line');
-      assert((await click(client, '[data-live-region="approvals"] [data-approved="true"]')) === 'CLICKED', 'open high-risk confirmation');
-      await waitFor(client, 'Boolean(document.querySelector("dialog.approval-confirmation[open]"))', { label: 'second confirmation visible' });
-      assert(!existsSync(join(workspace, 'approved-by-ui.txt')), 'first approval click must not write');
-      assert(await client.evaluate('document.activeElement?.dataset.confirmation === "back"'), 'default focus does not approve');
-      if (output) {
-        const capture = await client.send('Page.captureScreenshot', { format: 'png' });
-        await writeFile(join(output, 'native-high-risk-confirmation.png'), Buffer.from(capture.data, 'base64'));
-      }
-      assert((await click(client, '[data-confirmation="approve"]')) === 'CLICKED', 'confirm one high-risk operation');
+      assert((await click(client, '[data-live-region="approvals"] [data-approved="true"]')) === 'CLICKED', 'approve ordinary write in one click');
+      assert(!(await exists(client, 'dialog.approval-confirmation[open]')), 'ordinary write must not open a blocking modal');
+      assert(!(await exists(client, '[data-inline-approval-confirm]')), 'ordinary write must not require second confirmation');
       await approveAll(client);
       await waitForFile(join(workspace, 'approved-by-ui.txt'), { timeout: 60000, label: 'approved file' });
       await expandExecution(client);

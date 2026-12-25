@@ -1,11 +1,14 @@
-import { formatTimestamp } from '@dda/workbench-shared';
+import { CouncilDefinition, formatTimestamp } from '@dda/workbench-shared';
 import { DreamRunRecord, StoredExperience } from '../services/WorkbenchStore';
+import { LocalSkill } from '../services/LocalSkills';
 
 @Component
 export struct LocalKnowledgePanel {
   @Prop instructions: string = '';
   @Prop memories: string[] = [];
   @Prop skills: string[] = [];
+  @Prop localSkills: LocalSkill[] = [];
+  @Prop councils: CouncilDefinition[] = [];
   @Prop experiences: StoredExperience[] = [];
   @Prop dreamAutoEnabled: boolean = true;
   @Prop dreamRuns: DreamRunRecord[] = [];
@@ -22,9 +25,23 @@ export struct LocalKnowledgePanel {
   @State private editConfidence: string = '0.85';
   @State private editSensitivity: string = 'INTERNAL';
   @State private showRetired: boolean = false;
+  @State private councilFormOpen: boolean = false;
+  @State private councilId: string = '';
+  @State private councilName: string = '';
+  @State private councilDesc: string = '';
+  @State private councilMatches: string = '';
+  @State private councilRounds: number = 2;
+  @State private expert1Name: string = '架构师';
+  @State private expert1Lens: string = '关注系统边界、模块解耦与可维护性';
+  @State private expert2Name: string = '安全专家';
+  @State private expert2Lens: string = '关注权限最小化、提示注入与数据泄露风险';
+  @State private councilError: string = '';
   onInstructions: (text: string) => void = () => {};
   onChangeList: (isSkill: boolean, items: string[]) => void = () => {};
   onUseSkill: (text: string) => void = () => {};
+  onDeleteLocalSkill: (name: string) => void = () => {};
+  onSaveCouncil: (council: CouncilDefinition) => Promise<void> = async () => {};
+  onDeleteCouncil: (id: string) => Promise<void> = async () => {};
   onExperiencesChange: (items: StoredExperience[]) => void = () => {};
   onRunDream: () => void = () => {};
   onToggleDreamAuto: (enabled: boolean) => void = () => {};
@@ -43,7 +60,62 @@ export struct LocalKnowledgePanel {
   }
 
   private retiredItems(): StoredExperience[] {
-    return this.experiences.filter((item: StoredExperience) => item.status !== 'ACTIVE' || item.kind === 'SKIP');
+    return this.experiences.filter((item: StoredExperience) =>
+      item.status === 'RETRACTED' || item.kind === 'SKIP');
+  }
+
+  private pendingItems(): StoredExperience[] {
+    return this.experiences.filter((item: StoredExperience) =>
+      item.status === 'PROPOSED' || item.status === 'CONFLICT');
+  }
+
+  private approvePending(item: StoredExperience): void {
+    const next = this.experiences.map((entry: StoredExperience): StoredExperience => {
+      if (item.conflictWithId && entry.id === item.conflictWithId) {
+        return {
+          id: entry.id, kind: entry.kind, statement: entry.statement, scope: entry.scope,
+          confidence: entry.confidence, sensitivity: entry.sensitivity, status: 'RETRACTED',
+          version: entry.version, projectId: entry.projectId, sourceRunId: entry.sourceRunId,
+          updatedAtMs: Date.now(), expiresAtMs: entry.expiresAtMs
+        };
+      }
+      if (entry.id !== item.id) { return entry; }
+      return {
+        id: entry.id, kind: entry.kind, statement: entry.statement, scope: entry.scope,
+        confidence: entry.confidence, sensitivity: entry.sensitivity, status: 'ACTIVE',
+        version: entry.version + 1, projectId: entry.projectId, sourceRunId: entry.sourceRunId,
+        updatedAtMs: Date.now(), expiresAtMs: entry.expiresAtMs
+      };
+    });
+    this.onExperiencesChange(next);
+  }
+
+  private async submitCouncil(): Promise<void> {
+    this.councilError = '';
+    const matches = this.councilMatches.split(/[,，]/).map((s: string) => s.trim()).filter((s: string) => s.length >= 2);
+    const def: CouncilDefinition = {
+      id: this.councilId.trim().toLowerCase(),
+      name: this.councilName.trim(),
+      description: this.councilDesc.trim() || '自定义专家委员会',
+      source: 'user',
+      enabled: true,
+      matches: matches,
+      rounds: this.councilRounds === 1 ? 1 : 2,
+      experts: [
+        { id: 'expert-1', name: this.expert1Name.trim(), role: 'Expert 1', lens: this.expert1Lens.trim() },
+        { id: 'expert-2', name: this.expert2Name.trim(), role: 'Expert 2', lens: this.expert2Lens.trim() }
+      ]
+    };
+    try {
+      await this.onSaveCouncil(def);
+      this.councilFormOpen = false;
+      this.councilId = '';
+      this.councilName = '';
+      this.councilDesc = '';
+      this.councilMatches = '';
+    } catch (err) {
+      this.councilError = (err as Error).message ?? '保存专家团失败';
+    }
   }
 
   private startEdit(item: StoredExperience): void {
@@ -156,7 +228,8 @@ export struct LocalKnowledgePanel {
       } else {
         Text(item.statement).fontSize(15).lineHeight(24).fontColor($r('app.color.wb_text'))
           .copyOption(CopyOptions.LocalDevice);
-        Text('作用域：' + item.scope + (item.updatedAtMs ? ' · 更新于 ' + formatTimestamp(item.updatedAtMs) : ''))
+        Text('作用域：' + item.scope + (item.updatedAtMs ? ' · 更新于 ' + formatTimestamp(item.updatedAtMs) : '') +
+          (item.expiresAtMs ? ' · 有效期至 ' + formatTimestamp(item.expiresAtMs) : ''))
           .fontSize(13).fontColor($r('app.color.wb_muted'));
         Flex({ wrap: FlexWrap.Wrap }) {
           Button('修改这条内容', { type: ButtonType.Normal }).height(32).fontSize(13).borderRadius(5)
@@ -287,6 +360,29 @@ export struct LocalKnowledgePanel {
             .border({ width: 1, color: $r('app.color.wb_border') })
             .onClick(() => this.onToggleDreamAuto(!this.dreamAutoEnabled));
         }.width('100%');
+        if (this.pendingItems().length > 0) {
+          Text('待审核候选与冲突裁决（' + this.pendingItems().length + ' 条）')
+            .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_amber'));
+          ForEach(this.pendingItems(), (item: StoredExperience) => {
+            Column({ space: 4 }) {
+              Text((item.status === 'CONFLICT' ? '检测到记忆冲突 · ' : '待审核候选 · ') + item.scope)
+                .fontSize(12).fontColor($r('app.color.wb_amber'));
+              Text(item.statement).fontSize(14).fontColor($r('app.color.wb_text'));
+              Row({ space: 6 }) {
+                Button(item.status === 'CONFLICT' ? '采纳并替换旧条目' : '批准启用', { type: ButtonType.Normal })
+                  .height(30).fontSize(12).borderRadius(5).padding({ left: 8, right: 8 })
+                  .fontColor(Color.White).backgroundColor($r('app.color.wb_blue'))
+                  .onClick(() => this.approvePending(item));
+                Button('驳回删除', { type: ButtonType.Normal })
+                  .height(30).fontSize(12).borderRadius(5).padding({ left: 8, right: 8 })
+                  .fontColor($r('app.color.wb_red')).backgroundColor($r('app.color.wb_canvas'))
+                  .border({ width: 1, color: $r('app.color.wb_border') })
+                  .onClick(() => this.deleteExperience(item.id));
+              }
+            }.width('100%').alignItems(HorizontalAlign.Start).padding(8)
+              .backgroundColor($r('app.color.wb_warning_bg')).borderRadius(6);
+          }, (item: StoredExperience) => 'pend-' + item.id + '-' + item.status);
+        }
         if (this.dreamRuns.length > 0) {
           ForEach(this.dreamRuns.slice(0, 6), (run: DreamRunRecord) => {
             Row({ space: 8 }) {
@@ -299,6 +395,93 @@ export struct LocalKnowledgePanel {
         }
       }.width('100%').alignItems(HorizontalAlign.Start).padding(12)
         .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+      Divider().color($r('app.color.wb_border'));
+      Column({ space: 8 }) {
+        Row({ space: 8 }) {
+          Text('专家委员会（Expert Council · ' + this.councils.length + '）')
+            .fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+          Button(this.councilFormOpen ? '收起' : '+ 新建专家团', { type: ButtonType.Normal })
+            .height(32).fontSize(13).borderRadius(6).padding({ left: 10, right: 10 })
+            .fontColor($r('app.color.wb_accent_text')).backgroundColor($r('app.color.wb_selected'))
+            .onClick(() => { this.councilFormOpen = !this.councilFormOpen; });
+        }.width('100%');
+        if (this.councilFormOpen) {
+          Column({ space: 6 }) {
+            TextInput({ text: this.councilId, placeholder: '标识（小写字母/数字/连字符，如 harmony-arch）' }).height(38).fontSize(13)
+              .onChange((v: string) => { this.councilId = v; });
+            TextInput({ text: this.councilName, placeholder: '专家团名称' }).height(38).fontSize(13)
+              .onChange((v: string) => { this.councilName = v; });
+            TextInput({ text: this.councilDesc, placeholder: '简短说明' }).height(36).fontSize(13)
+              .onChange((v: string) => { this.councilDesc = v; });
+            TextInput({ text: this.councilMatches, placeholder: '自动触发词（逗号分隔，也可用 $标识 调用）' }).height(36).fontSize(13)
+              .onChange((v: string) => { this.councilMatches = v; });
+            TextInput({ text: this.expert1Name, placeholder: '专家 1 名称' }).height(36).fontSize(13)
+              .onChange((v: string) => { this.expert1Name = v; });
+            TextInput({ text: this.expert1Lens, placeholder: '专家 1 评审视角' }).height(36).fontSize(13)
+              .onChange((v: string) => { this.expert1Lens = v; });
+            TextInput({ text: this.expert2Name, placeholder: '专家 2 名称' }).height(36).fontSize(13)
+              .onChange((v: string) => { this.expert2Name = v; });
+            TextInput({ text: this.expert2Lens, placeholder: '专家 2 评审视角' }).height(36).fontSize(13)
+              .onChange((v: string) => { this.expert2Lens = v; });
+            if (this.councilError) {
+              Text(this.councilError).fontSize(12).fontColor($r('app.color.wb_red'));
+            }
+            Row({ space: 6 }) {
+              Button('保存专家团', { type: ButtonType.Normal }).height(34).fontSize(13).borderRadius(6)
+                .padding({ left: 10, right: 10 }).fontColor(Color.White).backgroundColor($r('app.color.wb_blue'))
+                .onClick(() => { this.submitCouncil(); });
+              Button(this.councilRounds === 2 ? '2 轮交叉质疑' : '1 轮快速会诊', { type: ButtonType.Normal })
+                .height(34).fontSize(13).borderRadius(6).padding({ left: 10, right: 10 })
+                .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_canvas'))
+                .border({ width: 1, color: $r('app.color.wb_border') })
+                .onClick(() => { this.councilRounds = this.councilRounds === 2 ? 1 : 2; });
+            }
+          }.width('100%').alignItems(HorizontalAlign.Start).padding(10)
+            .backgroundColor($r('app.color.wb_canvas')).borderRadius(6);
+        }
+        ForEach(this.councils, (c: CouncilDefinition) => {
+          Row({ space: 8 }) {
+            Column({ space: 2 }) {
+              Text(c.name + ' ($' + c.id + ' · ' + c.experts.length + ' 位专家)')
+                .fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+              Text(c.description).fontSize(12).fontColor($r('app.color.wb_muted')).maxLines(2);
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+            Button('调用', { type: ButtonType.Normal }).height(30).fontSize(12).borderRadius(5)
+              .padding({ left: 8, right: 8 }).fontColor(Color.White).backgroundColor($r('app.color.wb_blue'))
+              .onClick(() => this.onUseSkill('$' + c.id + ' 请对以下方案进行评审：'));
+            if (c.source === 'user') {
+              Button('删除', { type: ButtonType.Normal }).height(30).fontSize(12).borderRadius(5)
+                .padding({ left: 8, right: 8 }).fontColor($r('app.color.wb_red'))
+                .backgroundColor($r('app.color.wb_canvas')).border({ width: 1, color: $r('app.color.wb_border') })
+                .onClick(() => { this.onDeleteCouncil(c.id); });
+            }
+          }.width('100%').padding(8).backgroundColor($r('app.color.wb_surface'))
+            .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
+        }, (c: CouncilDefinition) => c.id + ':' + (c.updatedAtMs ?? 0));
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(12)
+        .backgroundColor($r('app.color.wb_surface')).border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+      if (this.localSkills.length > 0) {
+        Divider().color($r('app.color.wb_border'));
+        Text('已创建 / 导入的本地技能（SKILL.md · ' + this.localSkills.length + '）')
+          .fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        ForEach(this.localSkills, (sk: LocalSkill) => {
+          Row({ space: 6 }) {
+            Column({ space: 2 }) {
+              Text(sk.name).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+              Text(sk.description).fontSize(12).fontColor($r('app.color.wb_muted')).maxLines(2);
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1);
+            Button('使用', { type: ButtonType.Normal }).fontSize(12).height(30).borderRadius(5)
+              .padding({ left: 8, right: 8 }).fontColor(Color.White).backgroundColor($r('app.color.wb_blue'))
+              .onClick(() => this.onUseSkill('请遵循技能 ' + sk.name + '：' + sk.description));
+            Button('移除', { type: ButtonType.Normal }).fontSize(12).height(30).borderRadius(5)
+              .padding({ left: 8, right: 8 }).fontColor($r('app.color.wb_secondary')).backgroundColor($r('app.color.wb_hover'))
+              .onClick(() => this.onDeleteLocalSkill(sk.name));
+          }.width('100%').padding(8).backgroundColor($r('app.color.wb_surface'))
+            .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 6 });
+        }, (sk: LocalSkill) => 'lsk-' + sk.name);
+      }
 
       Divider().color($r('app.color.wb_border'));
       Text('常用任务提示').fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));

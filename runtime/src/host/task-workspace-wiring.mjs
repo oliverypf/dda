@@ -32,11 +32,13 @@ import { loadAndCreateConnectorHost } from '../connector-host.mjs';
 import { buildConnectorPromptGuidance } from '../connector-tools.mjs';
 import { defaultConnectorSecretsPath, defaultConnectorsConfigPath } from '../connector-store.mjs';
 import { registerPresentationTools } from '../presentation-tools.mjs';
+import { registerDiagramTools } from '../diagram-tools.mjs';
 import { createModelVisionReviewer } from '../presentation-visual-review.mjs';
 import { selectVisionModelEntry } from '../vision-model.mjs';
 import { createModelContentReviewer } from '../presentation-content-review.mjs';
 import { registerDramaTools } from '../drama-tools.mjs';
 import { registerSkillTools } from '../skill-tools.mjs';
+import { registerMemoryTools } from '../memory-tools.mjs';
 import { registerOcrTools } from '../ocr-tools.mjs';
 import { loadUserSkillManifests } from '../skill-store.mjs';
 import { registerCouncilManagementTools } from '../council-tools.mjs';
@@ -395,8 +397,15 @@ export async function wireTaskWorkspaceAndPlugins({
   pluginGovernanceStore,
   pluginRoot,
   skillsDir,
+  knowledgeDir,
   councilsDir,
   schedulesPath,
+  memoryJournal,
+  contextPort,
+  attachmentStorePath,
+  locateMemories,
+  getTrustedSourceEventIds,
+  isRunTaintedByUntrustedWeb,
   diagnosticStores,
   logger
 }) {
@@ -1029,6 +1038,12 @@ export async function wireTaskWorkspaceAndPlugins({
     visionReviewer: presentationVisionReviewer,
     contentReviewer: presentationContentReviewer
   });
+  registerDiagramTools(toolRegistry, {
+    leaseProvider,
+    monitor,
+    ...leaseHooks,
+    visionReviewer: presentationVisionReviewer
+  });
   const loadHostProviderSecret = (envName) => {
     const clean = String(envName || '').trim();
     if (!clean) return '';
@@ -1056,6 +1071,23 @@ export async function wireTaskWorkspaceAndPlugins({
   });
   registerSkillTools(toolRegistry, {
     skillsDir,
+    getWorkspaceRoot,
+    leaseProvider,
+    ...leaseHooks
+  });
+  registerMemoryTools(toolRegistry, {
+    memoryJournal,
+    contextPort,
+    knowledgeDir,
+    getWorkspaceRoot,
+    getThread,
+    threads,
+    trajectory,
+    attachmentStorePath,
+    getRunId: () => runId,
+    getTrustedSourceEventIds,
+    isRunTaintedByUntrustedWeb,
+    locateMemories,
     leaseProvider,
     ...leaseHooks
   });

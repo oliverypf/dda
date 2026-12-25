@@ -35,7 +35,10 @@ const pageModule = specifier => {
   const name = specifier.match(/entry\/src\/main\/ets\/(.+)&$/)?.[1];
   if (['services/WorkbenchStore', 'models/CodexTypes', 'services/LocalImages',
     'services/LocalRoleOrchestrator', 'services/LocalCommandExecutor', 'services/HarnessContract',
-    'services/LocalStorageMaintenance'].includes(name)) {
+    'services/LocalStorageMaintenance', 'services/LocalSchedules', 'services/LocalConnectors',
+    'services/LocalCouncils', 'services/LocalNotifications', 'services/LocalSubagents',
+    'services/LocalDeliverableBuilders', 'services/LocalWorkspaceProbes',
+    'services/LocalSafetyAndVerifier'].includes(name)) {
     return loadArkTS(name);
   }
   return {};
@@ -83,7 +86,7 @@ try {
     assert.equal(task.incomplete, true);
     assert.deepEqual(task.messages.at(-1).images, [image]);
   } };
-  page.localTransport = { configure() {}, updateAccessPolicy() {}, grantTurnAutoApprove() {}, async latestCheckpoint() { return state; },
+  page.localTransport = { configure() {}, updateAccessPolicy() {}, grantTurnAutoApprove() {}, isThreadRunning() { return false; }, async latestCheckpoint() { return state; },
     prepareTurn(history, instructions, images) {
       assert.deepEqual(history.map(item => item.id), ['prior']);
       assert.deepEqual(images, ['data:image/png;base64,' + pixel]);

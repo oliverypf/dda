@@ -651,7 +651,7 @@ function validateGitArgs(args: string[]): string {
     if (args.length === 3 && args[1] === '--get' && !args[2].startsWith('-')) { return ''; }
     return '用法：git config --list 或 git config --get remote.origin.url';
   }
-  return '鸿蒙本机沙箱仅支持只读 git 元数据命令（status / branch / remote / rev-parse / config / hash-object）；拉取/同步代码请直接使用 sync_repo 工具。';
+  return '当前未连接本机命令桥，鸿蒙内置沙箱仅支持只读 git 元数据命令（status / branch / remote / rev-parse / config / hash-object）；远端对比、拉取或提交推送请调用 sync_repo 工具（mode: "status" | "pull" | "push"），或连接本机命令桥执行完整宿主 git 命令。';
 }
 
 export function projectCommandPath(args: string[], command: string = ''): string {
@@ -1515,7 +1515,7 @@ export async function runProjectCommand(workspace: LocalWorkspace, command: stri
       return commandResult(0,
         'On branch ' + branch + '\n' +
         'Remote origin: ' + originUrl + '\n' +
-        '（鸿蒙本机工作区无本地 Git 索引；如需与远端对比或拉取变更，请调用 sync_repo 工具。）\n');
+        '（当前未连接本机命令桥，内置沙箱仅读取分支与远端元数据；远端对比、拉取或提交推送请调用 sync_repo 工具（mode: "status" | "pull" | "push"），或连接本机命令桥执行完整宿主 git 命令。）\n');
     }
 
     return commandResult(2, '鸿蒙本机内置命令不支持「' + command + '」。可用内置命令：' + LOCAL_COMMAND_HELP);

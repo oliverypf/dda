@@ -106,9 +106,24 @@ export const assembleMemoryContext = ({ memories = [], maxMemories = 16, maxChar
     const stmt = typeof memory?.statement === 'string' ? memory.statement : '';
     return /曾因\s+(?!(?:EXTERNAL_EVIDENCE_MISSING|ROLE_BINDING_BLOCKED)\b)[A-Z][A-Z0-9_]+\s+未完成/u.test(stmt);
   };
+  const supersededIds = new Set(
+    memories
+      .filter((memory) => experienceTakesEffect(memory) && typeof memory?.supersedesMemoryId === 'string')
+      .map((memory) => memory.supersedesMemoryId)
+  );
+  const categoryRank = (memory) => {
+    const key = String(memory?.key ?? '');
+    if (key.startsWith('correction:') || key.startsWith('preference:')) return 0;
+    if (key.startsWith('recovery:')) return 1;
+    if (key.startsWith('workflow:playbook:') || key === 'workflow:project-playbook') return 2;
+    if (key.startsWith('workflow:cmd:') || key.startsWith('workflow:timeout:')) return 3;
+    if (key.startsWith('project:files:')) return 4;
+    return 5;
+  };
   const active = memories
-    .filter((memory) => experienceTakesEffect(memory) && typeof memory.statement === 'string' && !isNoisyTerminalTombstone(memory))
-    .slice(-Math.floor(maxMemories));
+    .filter((memory) => experienceTakesEffect(memory) && !supersededIds.has(memory.memoryId) && typeof memory.statement === 'string' && !isNoisyTerminalTombstone(memory))
+    .slice(-Math.floor(maxMemories))
+    .sort((left, right) => categoryRank(left) - categoryRank(right));
   if (!active.length) return { text: '', memoryCount: 0, chars: 0 };
   const skills = [];
   const remembered = [];
@@ -116,13 +131,25 @@ export const assembleMemoryContext = ({ memories = [], maxMemories = 16, maxChar
     if (experiencePlacement(memory) === 'skill') skills.push(memory);
     else if (experiencePlacement(memory) === 'memory') remembered.push(memory);
   }
+  const tagForKey = (memory) => {
+    const key = String(memory?.key ?? '');
+    const stmt = String(memory?.statement ?? '');
+    if (key.startsWith('recovery:') && !stmt.startsWith('排障恢复')) return '[排障恢复] ';
+    if ((key.startsWith('workflow:playbook:') || key === 'workflow:project-playbook') && !stmt.startsWith('项目工作流') && !stmt.startsWith('项目综合手册')) return '[标准工作流] ';
+    if ((key.startsWith('correction:') || key.startsWith('preference:')) && !stmt.startsWith('项目纠偏') && !stmt.startsWith('用户偏好')) return '[纠偏/偏好] ';
+    return '';
+  };
   const lineFor = (memory) => {
     const statement = memoryText(memory.statement);
     if (!statement) return '';
     const scope = memoryText(memory.scope, 160) || 'workspace';
     const project = memoryText(memory.workspacePath, 240);
     const confidence = Number.isFinite(memory.confidence) ? Math.max(0, Math.min(1, memory.confidence)) : undefined;
-    return `- scope=${scope}${project ? ` | project=${project}` : ''}${confidence === undefined ? '' : ` | confidence=${confidence.toFixed(2)}`} | ${statement}`;
+    const isKi = memory.hasDetails === true || String(memory.kind ?? '').toUpperCase() === 'KNOWLEDGE';
+    const kiHint = isKi && typeof memory.key === 'string' && memory.key.trim()
+      ? ` [KI key=${memoryText(memory.key, 120)} — call memory.get for full Markdown details]`
+      : '';
+    return `- scope=${scope}${project ? ` | project=${project}` : ''}${confidence === undefined ? '' : ` | confidence=${confidence.toFixed(2)}`} | ${tagForKey(memory)}${statement}${kiHint}`;
   };
   const lines = [];
   const skillLines = skills.map(lineFor).filter(Boolean);
@@ -165,20 +192,22 @@ export const assembleCheckpointContext = ({ checkpoint, maxChars = 3000 } = {}) 
   return { text, present: Boolean(text), chars: text.length };
 };
 
-const DEFAULT_MAX_CONVERSATION_TURNS = 6;
-const DEFAULT_MAX_CONVERSATION_CHARS = 10000;
+const DEFAULT_MAX_CONVERSATION_TURNS = 8;
+const DEFAULT_MAX_CONVERSATION_CHARS = 14000;
 const DIRECTORY_TOOLS = new Set([
   'workspace.list',
   'kernel.workspace_list',
   'workspace.find',
   'kernel.workspace_find',
   'workspace.repo_overview',
-  'workspace.git_log'
+  'workspace.git_log',
+  'workspace.git_diff'
 ]);
 const FILE_OR_PATH_TOOLS = new Set([
   'workspace.read',
   'kernel.workspace_read',
   'workspace.read_many',
+  'workspace.outline',
   'workspace.focus',
   'kernel.workspace_focus',
   'workspace.grep',
@@ -196,6 +225,10 @@ const FILE_OR_PATH_TOOLS = new Set([
   'presentation.patch',
   'presentation.content_review',
   'presentation.visual_review',
+  'diagram.inspect',
+  'diagram.build',
+  'diagram.patch',
+  'diagram.visual_review',
   'drama.plan_script',
   'drama.character_bible',
   'drama.build',
@@ -280,7 +313,7 @@ const unwrapEventPayload = (event) => {
  */
 export const extractPriorRunToolObservations = (runEvents = []) => {
   if (!Array.isArray(runEvents) || runEvents.length === 0) {
-    return { tools: [], directories: [], paths: [] };
+    return { tools: [], directories: [], paths: [], modifiedPaths: [], commandOutcomes: [] };
   }
   const ordered = runEvents.slice().sort((left, right) => (left.sequence ?? 0) - (right.sequence ?? 0));
   const blockedIds = new Set();
@@ -294,12 +327,15 @@ export const extractPriorRunToolObservations = (runEvents = []) => {
   const directories = [];
   const paths = [];
   const pathSeen = new Set();
+  const modifiedPaths = [];
+  const commandOutcomes = [];
+  const WRITE_TOOLS = new Set(['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch']);
 
   const recordTool = (label) => {
     const clean = oneLine(label, 300);
     if (!clean || toolSeen.has(clean)) return;
     toolSeen.add(clean);
-    if (tools.length < 12) tools.push(clean);
+    if (tools.length < 16) tools.push(clean);
   };
   const recordPath = (tool, rawPath) => {
     const normalized = normalizeDisplayPath(rawPath);
@@ -307,7 +343,7 @@ export const extractPriorRunToolObservations = (runEvents = []) => {
     const key = `${tool}:${normalized.toLowerCase()}`;
     if (pathSeen.has(key)) return;
     pathSeen.add(key);
-    if (paths.length < 16) paths.push({ tool, path: normalized });
+    if (paths.length < 24) paths.push({ tool, path: normalized });
   };
 
   for (const event of ordered) {
@@ -319,8 +355,30 @@ export const extractPriorRunToolObservations = (runEvents = []) => {
       if (normalized) {
         recordTool(`${name}(${normalized})`);
         recordPath(name, normalized);
+        modifiedPaths.push(normalized);
         const parent = parentDirectoryOf(normalized);
         if (parent) directories.push(parent);
+      }
+      continue;
+    }
+    if (event.kind === 'ToolInvocationCompleted') {
+      const name = oneLine(p.name, 80);
+      if (p.ok !== false && WRITE_TOOLS.has(name) && typeof p.path === 'string' && p.path.trim()) {
+        const normalized = normalizeDisplayPath(p.path);
+        if (normalized) {
+          modifiedPaths.push(normalized);
+          recordPath(name, normalized);
+        }
+      }
+      if ((name === 'shell.execute' || name === 'test.execute') && typeof p.command === 'string' && p.command.trim()) {
+        const cmd = oneLine(p.command, 60);
+        const args = Array.isArray(p.args) ? oneLine(p.args.join(' '), 100) : '';
+        const status = p.ok === false ? 'FAILED' : 'OK';
+        const exitText = Number.isInteger(p.exitCode) ? ` exit=${p.exitCode}` : '';
+        const errText = p.ok === false ? (p.failureSummary ? ` (${oneLine(p.failureSummary, 100)})` : (p.errorCode ? ` ${oneLine(p.errorCode, 48)}` : '')) : '';
+        const entry = `${name} \`${[cmd, args].filter(Boolean).join(' ')}\` -> ${status}${exitText}${errText}`;
+        if (commandOutcomes.length >= 6) commandOutcomes.shift();
+        commandOutcomes.push(entry);
       }
       continue;
     }
@@ -366,7 +424,9 @@ export const extractPriorRunToolObservations = (runEvents = []) => {
   return {
     tools,
     directories: dedupePathsNewestFirst(directories, 8).reverse(),
-    paths
+    paths,
+    modifiedPaths: dedupePathsNewestFirst(modifiedPaths, 12).reverse(),
+    commandOutcomes
   };
 };
 
@@ -383,30 +443,41 @@ export const assembleThreadConversationContext = ({
   maxChars = DEFAULT_MAX_CONVERSATION_CHARS
 } = {}) => {
   if (!Array.isArray(turns) || maxTurns < 1 || maxChars < 1) {
-    return { text: '', turnCount: 0, chars: 0, recentDirectories: [], recentCompactSummary: '' };
+    return { text: '', turnCount: 0, chars: 0, recentDirectories: [], recentPaths: [], recentModifiedPaths: [], recentCompactSummary: '' };
   }
   const isSupersededFailedTurn = (turn) => turn?.superseded === true
     && (turn.state === 'FAILED' || turn.state === 'INCOMPLETE');
-  const usable = turns
+  const allUsable = turns
     .filter((turn) => turn && typeof turn === 'object' && !isSupersededFailedTurn(turn) && (
       (typeof turn.promptText === 'string' && turn.promptText.trim())
       || (typeof turn.responseText === 'string' && turn.responseText.trim())
       || (Array.isArray(turn.tools) && turn.tools.length > 0)
-    ))
-    .slice(-Math.floor(maxTurns));
+    ));
+  const limitTurns = Math.floor(maxTurns);
+  const originTurn = allUsable.length > limitTurns && typeof allUsable[0]?.promptText === 'string' && allUsable[0].promptText.trim()
+    ? allUsable[0]
+    : undefined;
+  const usable = allUsable.slice(-limitTurns);
 
   if (!usable.length) {
-    return { text: '', turnCount: 0, chars: 0, recentDirectories: [], recentCompactSummary: '' };
+    return { text: '', turnCount: 0, chars: 0, recentDirectories: [], recentPaths: [], recentModifiedPaths: [], recentCompactSummary: '' };
   }
 
   const allDirs = [];
   const allPaths = [];
+  const allModifiedPaths = [];
+  const allCommandOutcomes = [];
   for (const turn of usable) {
     if (turn.state === 'FAILED' || turn.state === 'INCOMPLETE') continue;
     if (Array.isArray(turn.directories)) allDirs.push(...turn.directories);
     if (Array.isArray(turn.paths)) allPaths.push(...turn.paths);
+    if (Array.isArray(turn.modifiedPaths)) allModifiedPaths.push(...turn.modifiedPaths);
+    if (Array.isArray(turn.commandOutcomes)) allCommandOutcomes.push(...turn.commandOutcomes);
   }
   const recentDirectories = dedupePathsNewestFirst(allDirs, 12);
+  const recentModifiedPaths = dedupePathsNewestFirst(allModifiedPaths, 12);
+  const recentPaths = dedupePathsNewestFirst(allPaths.map((item) => item?.path).filter(Boolean), 20);
+  const recentCommandOutcomes = allCommandOutcomes.slice(-6);
   const recentPathEntries = [];
   const seenPathEntry = new Set();
   for (let i = allPaths.length - 1; i >= 0; i -= 1) {
@@ -427,13 +498,29 @@ export const assembleThreadConversationContext = ({
   if (recentDirectories.length > 0) {
     headerLines.push(`Recent directories inspected in this thread (newest first): ${recentDirectories.join(', ')}`);
   }
+  if (recentModifiedPaths.length > 0) {
+    headerLines.push(`Recent modified files in this thread (newest first): ${recentModifiedPaths.join(', ')}`);
+  }
+  if (recentCommandOutcomes.length > 0) {
+    headerLines.push('Recent command outcomes in this thread:');
+    for (const outcome of recentCommandOutcomes) headerLines.push(`- ${outcome}`);
+  }
   if (recentPathEntries.length > 0) {
     headerLines.push('Recent tool paths in this thread (newest first):');
     for (const entry of recentPathEntries.slice(0, 8)) headerLines.push(`- ${entry}`);
   }
   const headerText = headerLines.join('\n');
 
-  const remainingForTurns = Math.max(0, maxChars - headerText.length - 2);
+  let originBlock = '';
+  if (originTurn) {
+    const originPrompt = `User: ${trimConversationBlock(originTurn.promptText, 480)}`;
+    const originResp = typeof originTurn.responseText === 'string' && originTurn.responseText.trim()
+      ? `Assistant: ${trimConversationBlock(originTurn.responseText, 260)}`
+      : '';
+    originBlock = trimConversationBlock(['[Thread Origin / Initial Goal]', originPrompt, originResp].filter(Boolean).join('\n'), 800);
+  }
+  const originOverhead = originBlock ? originBlock.length + 2 : 0;
+  const remainingForTurns = Math.max(0, maxChars - headerText.length - originOverhead - 2);
   const selectedBlocks = [];
   let usedTurnChars = 0;
 
@@ -470,7 +557,7 @@ export const assembleThreadConversationContext = ({
   }
 
   selectedBlocks.reverse();
-  const fullText = [headerText, ...selectedBlocks].filter(Boolean).join('\n\n').slice(0, maxChars);
+  const fullText = [headerText, originBlock, ...selectedBlocks].filter(Boolean).join('\n\n').slice(0, maxChars);
 
   // Compact 1-2 turn summary for Jev execution-profile classification.
   const compactParts = [];
@@ -491,6 +578,8 @@ export const assembleThreadConversationContext = ({
     turnCount: selectedBlocks.length,
     chars: fullText.length,
     recentDirectories,
+    recentPaths,
+    recentModifiedPaths,
     recentCompactSummary
   };
 };

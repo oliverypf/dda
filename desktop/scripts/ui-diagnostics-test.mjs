@@ -131,6 +131,47 @@ await page.addInitScript(() => {
           offlineHandoffMarkdown: '# DDA 任务原始脱敏诊断摘要\n- MODEL_HTTP_429'
         };
       }
+      if (command === 'diagnose_rsi_summary') {
+        window.__DIAGNOSE_RSI_SUMMARY_CALLS__ = (window.__DIAGNOSE_RSI_SUMMARY_CALLS__ ?? 0) + 1;
+        return {
+          ok: true,
+          schemaVersion: 'dda.rsi_cohort_summary.v1',
+          scannedThreadCount: 5,
+          analyzedThreadCount: 2,
+          errorThreadCount: 2,
+          highTurnThreadCount: 1,
+          totalHardFailures: 4,
+          topErrorCodes: [{ code: 'PATCH_CONTEXT_MISMATCH', threadCount: 2, occurrenceCount: 3 }],
+          rsiBacklog: [
+            {
+              id: 'rsi-patch-context-grounding',
+              signatureKey: 'patch:context-grounding',
+              dimension: 'HARNESS_GUARD',
+              dimensionLabel: 'Harness 护栏/容错',
+              priority: 'HIGH',
+              title: '补丁失配返回最近邻行号锚点',
+              suggestion: '补丁失配时返回最近邻行号上下文并引导分段精读。',
+              shortNote: '补丁护栏：file.patch失配返回邻近行号上下文，补回归单测。',
+              targetSurface: 'runtime/src/text-patch.mjs',
+              verificationProbe: '构造行偏移失配单测。',
+              affectedThreadCount: 2,
+              totalEvidenceCount: 3,
+              impactScore: 31,
+              alreadyCoveredBySkill: { id: 'existing-patch-skill', name: '补丁校验技能', enabled: true, source: 'user' }
+            }
+          ],
+          topRsiShortNote: '补丁护栏：file.patch失配返回邻近行号上下文，补回归单测。',
+          summaryMarkdown: '# DDA 跨任务 RSI 递归自我改进聚合报告（已脱敏）\n- PATCH_CONTEXT_MISMATCH'
+        };
+      }
+      if (command === 'skill_action') {
+        window.__SKILL_ACTIONS__ = [...(window.__SKILL_ACTIONS__ ?? []), args];
+        return { skill: { id: args.skillId || 'rsi-skill', enabled: false } };
+      }
+      if (command === 'memory_action') {
+        window.__MEMORY_ACTIONS__ = [...(window.__MEMORY_ACTIONS__ ?? []), args];
+        return { memory: { id: 'mem-rsi-1', status: 'PROPOSED', statement: args.statement } };
+      }
       if (command === 'run_model_task') {
         window.__DIAGNOSIS_TASKS__ = [...(window.__DIAGNOSIS_TASKS__ ?? []), args];
         window.__LAST_DIAGNOSIS_TASK__ = args;
@@ -273,6 +314,38 @@ try {
       `Control ${control.selector} clips outside diagnosis-detail-pane: [${control.left}, ${control.right}] vs [${detailLayout.paneLeft}, ${detailLayout.paneRight}]`
     );
   }
+  // Verify single-task RSI landing actions submit disabled skill draft & PROPOSED memory
+  await page.locator('[data-region="diagnosis-rsi-suggestions"] [data-action="rsi-card-save-skill"]').first().click();
+  await page.waitForFunction(() => (window.__SKILL_ACTIONS__?.length ?? 0) >= 1);
+  const savedSkill = await page.evaluate(() => window.__SKILL_ACTIONS__[0]);
+  assert.equal(savedSkill.operation, 'create');
+  assert.equal(savedSkill.enabled, false);
+  await page.locator('[data-region="diagnosis-rsi-suggestions"] [data-action="rsi-card-propose-memory"]').first().click();
+  await page.waitForFunction(() => (window.__MEMORY_ACTIONS__?.length ?? 0) >= 1);
+  const proposedMem = await page.evaluate(() => window.__MEMORY_ACTIONS__[0]);
+  assert.equal(proposedMem.operation, 'propose');
+  assert.equal(proposedMem.scope, 'workspace');
+
+  // Verify on-demand RSI cohort tab loads cross-task summary without horizontal overflow
+  await page.locator('[data-action="diagnosis-filter"][data-filter="rsi_cohort"]').click();
+  await page.locator('[data-region="diagnosis-rsi-cohort"]').getByText('高频复发故障与系统性改进榜').waitFor();
+  await page.locator('[data-region="diagnosis-rsi-cohort"]').getByText('补丁失配返回最近邻行号锚点').waitFor();
+  await page.locator('[data-region="diagnosis-rsi-cohort"]').getByText('已覆盖：补丁校验技能').waitFor();
+  const cohortLayout = await page.evaluate(() => {
+    const pane = document.querySelector('.diagnosis-detail-pane');
+    return { scrollWidth: pane.scrollWidth, clientWidth: pane.clientWidth };
+  });
+  assert.ok(cohortLayout.scrollWidth <= cohortLayout.clientWidth + 1, `RSI cohort overflowed horizontally: ${JSON.stringify(cohortLayout)}`);
+  await page.locator('[data-region="diagnosis-rsi-cohort"] [data-action="rsi-card-start-task"]').first().click();
+  await page.waitForSelector('textarea[name="prompt"]');
+  const prefilledRsiPrompt = await page.locator('textarea[name="prompt"]').inputValue();
+  assert.match(prefilledRsiPrompt, /patch:context-grounding/);
+
+  // Re-open diagnosis modal to finish standard launch assertions
+  await page.locator('.rail-footer [data-action="open-task-diagnosis"]').click();
+  await page.locator('[data-diagnosis-dialog]').waitFor();
+  await page.locator('[data-action="diagnosis-select-thread"][data-thread-id="thread-fail-1"]').click();
+
   await page.locator('[data-action="diagnosis-depth"][data-depth="deep"]').click();
   await page.locator('[data-role="diagnosis-model"] option[value="diag-reasoner-pro"]').waitFor({ state: 'attached' });
   await page.locator('[data-role="diagnosis-model"]').selectOption('diag-reasoner-pro');

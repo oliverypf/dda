@@ -1,7 +1,8 @@
 import {
   gitPushEvidenceGap,
   inspectGitDeliveryShellCommand,
-  isGitCommitOrPushRequest
+  isGitCommitOrPushRequest,
+  isSyncRepoPushAction
 } from './git-commit-scope.mjs';
 
 const GIT_COMMIT_REQUEST_RE = /(?:\bgit\s+commit\b|\bcommit\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+|staged\s+)?(?:changes|code|files|work)\b|提交(?:并推送)?(?:代码|改动|变更|修改|文件)?)/iu;
@@ -18,7 +19,9 @@ export const gitCommitEvidenceGap = (goal, actions = []) => {
   if (GIT_COMMIT_NEGATED_RE.test(instruction)) return undefined;
   let attemptedFailed = false;
   for (const action of Array.isArray(actions) ? actions : []) {
-    if (!action || action.invocationAttempted === false || action.name !== 'shell.execute') continue;
+    if (!action || action.invocationAttempted === false) continue;
+    if (isSyncRepoPushAction(action) && action.state === 'SUCCEEDED') return undefined;
+    if (action.name !== 'shell.execute') continue;
     if (inspectGitDeliveryShellCommand(action.command, action.args) !== 'commit') continue;
     if (action.state === 'SUCCEEDED') return undefined;
     if (action.state === 'FAILED') attemptedFailed = true;
@@ -39,14 +42,16 @@ export const gitCommitEvidenceGap = (goal, actions = []) => {
  * (git commit, git push, etc.) so desktop fast-path verification never marks
  * an unfulfilled or failed delivery as SUCCEEDED.
  */
-export const evaluateDeliveryContracts = ({ prompt, actions = [] } = {}) => {
+export const evaluateDeliveryContracts = ({ prompt, actions = [], hasPushCredentials } = {}) => {
   const commitGap = gitCommitEvidenceGap(prompt, actions);
   if (commitGap) return commitGap;
   const pushGap = gitPushEvidenceGap(prompt, actions);
   if (pushGap) {
+    const needsCredentials = pushGap.reasonCode === 'GIT_PUSH_AUTH_REQUIRED'
+      || (pushGap.reasonCode === 'GIT_PUSH_UNVERIFIED' && hasPushCredentials === false);
     return {
       ...pushGap,
-      nextAction: 'RETRY_GIT_PUSH'
+      nextAction: needsCredentials ? 'NEED_PUSH_CREDENTIALS' : 'RETRY_GIT_PUSH'
     };
   }
   return undefined;

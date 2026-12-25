@@ -14,6 +14,9 @@ import {
 } from '../src/run-response-store.mjs';
 import { runHistoryCommand } from '../src/history-cli.mjs';
 import {
+  aggregateCrossTaskRsi,
+  analyzePatchAndSchemaFailures,
+  analyzePathAnomaliesAndLoops,
   assessDiagnosticEvidence,
   classifyFailureTaxonomy,
   collectTaskDiagnosticBundle,
@@ -1371,6 +1374,180 @@ test('multi-host WEB_SOURCE_CHALLENGE uses exact toolCallId pairing, surfaces ht
     const shellTask = listed.tasks.find((t) => t.threadId === threadShell.id);
     assert.equal(jepaTask?.selfHealedTransientOnly, true);
     assert.equal(shellTask?.selfHealedTransientOnly, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('collectTaskDiagnosticBundle surfaces GIT_PUSH_UNVERIFIED on 0-hard-failure UNCERTAIN verification runs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-task-diag-git-push-'));
+  const dbPath = join(dir, 'hmcodex.db');
+  const threadPath = join(dir, 'threads.json');
+  const trajectoryPath = join(dir, 'trajectory.jsonl');
+  const logDir = join(dir, 'logs');
+  await mkdir(logDir, { recursive: true });
+  try {
+    const eventStore = createHarnessEventStore({ storagePath: dbPath });
+    const trajectory = createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
+    const threads = createThreadStore({ storagePath: threadPath, eventStore });
+    const thread = await threads.create({ title: '提交并推送代码', cwd: dir });
+    await threads.setState(thread.id, 'COMPLETED');
+    const runId = 'run-git-push-unverified-001';
+    await threads.attachRun(thread.id, { runId, sessionId: 'sess-git-push-1' });
+    await trajectory.append({ runId, kind: 'TaskRunCreated', payload: { threadId: thread.id } });
+    await trajectory.append({
+      runId,
+      kind: 'SemanticVerificationCompleted',
+      payload: {
+        status: 'UNCERTAIN',
+        summary: 'No successful git push was observed.',
+        failureCodes: ['GIT_PUSH_UNVERIFIED'],
+        nextAction: 'NEED_PUSH_CREDENTIALS'
+      }
+    });
+    await trajectory.append({ runId, kind: 'TaskRunCompleted', payload: { state: 'COMPLETED' } });
+
+    const bundle = await collectTaskDiagnosticBundle({
+      threadId: thread.id,
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      logsDir: logDir
+    });
+    const signalCodes = bundle.preliminarySignals.map((s) => s.code);
+    assert.ok(signalCodes.includes('VERIFICATION_FAILED'), JSON.stringify(signalCodes));
+    assert.ok(signalCodes.includes('GIT_PUSH_UNVERIFIED'), JSON.stringify(signalCodes));
+    assert.match(bundle.offlineHandoffMarkdown ?? '', /GIT_PUSH_UNVERIFIED/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('deriveRsiSuggestions emits fine-grained patch, schema, identical-loop, git-delivery, context/vision rules, disabled skill drafts, and deduplicates existing skills', () => {
+  const failureEvents = [
+    { tool: 'file.patch', taxonomy: FAILURE_TAXONOMY.TOOL_RUNTIME_EXCEPTION, errorCode: 'PATCH_CONTEXT_MISMATCH', sanitizedArgs: { path: 'src/a.mjs' } },
+    { tool: 'file.patch', taxonomy: FAILURE_TAXONOMY.TOOL_RUNTIME_EXCEPTION, errorCode: 'PATCH_CONTEXT_MISMATCH', sanitizedArgs: { path: 'src/a.mjs' } },
+    { tool: 'shell.execute', taxonomy: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, errorCode: 'INVALID_JSON', sanitizedArgs: { command: 'npm test' } },
+    { tool: 'shell.execute', taxonomy: FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE, errorCode: 'EXIT_1', sanitizedArgs: { command: 'npm', args: ['run', 'build'] }, errorMessage: 'maximum context length exceeded' }
+  ];
+  const patchDiag = analyzePatchAndSchemaFailures(failureEvents, []);
+  assert.equal(patchDiag.patchFailureCount, 2);
+  assert.deepEqual(patchDiag.repeatedPatchFiles, [{ file: 'src/a.mjs', count: 2 }]);
+  assert.equal(patchDiag.schemaArgFailureCount, 1);
+
+  const loopDiag = analyzePathAnomaliesAndLoops([{ runId: 'r1', eventCount: 45, modelUsage: { calls: 9 } }], failureEvents);
+  assert.equal(loopDiag.repeatedIdenticalFailures.length, 1);
+  assert.equal(loopDiag.highTurnRuns.length, 1);
+  assert.equal(loopDiag.contextOverflowDetected, true);
+
+  const suggestions = deriveRsiSuggestions({
+    runs: [{ runId: 'r1', eventCount: 45, modelUsage: { calls: 9 }, taskFailed: { code: 'GIT_PUSH_AUTH_REQUIRED', message: 'vision model unsupported' } }],
+    preliminarySignals: [
+      { code: 'GIT_PUSH_UNVERIFIED', severity: 'MEDIUM', summary: 'unverified' },
+      { code: 'GIT_PUSH_AUTH_REQUIRED', severity: 'HIGH', summary: 'auth' }
+    ],
+    failureEvents
+  });
+  const ids = suggestions.map((item) => item.id);
+  assert.ok(ids.includes('rsi-patch-context-grounding'), JSON.stringify(ids));
+  assert.ok(ids.includes('rsi-tool-schema-json-repair'), JSON.stringify(ids));
+  assert.ok(ids.includes('rsi-identical-failure-circuit-breaker'), JSON.stringify(ids));
+  assert.ok(ids.includes('rsi-delivery-git-evidence-gate'), JSON.stringify(ids));
+  assert.ok(ids.includes('rsi-context-vision-routing-guard'), JSON.stringify(ids));
+
+  for (const item of suggestions) {
+    assert.ok(item.landingDraft?.skillDraft, `expected skillDraft for ${item.id}`);
+    assert.match(item.landingDraft.skillDraft.skillId, /^[a-z0-9][a-z0-9_-]{1,63}$/u);
+    assert.equal(item.landingDraft.skillDraft.enabled, false);
+    assert.equal(item.landingDraft.memoryProposal?.scope, 'workspace');
+    assert.ok(item.landingDraft.evolutionTaskPrompt?.includes('RSI'));
+    assert.ok(item.shortNote && item.shortNote.length <= 50, `shortNote > 50 chars: ${item.shortNote}`);
+  }
+
+  // Existing enabled skill covering patch mismatch marks alreadyCoveredBySkill and ranks uncovered items first
+  const deduped = deriveRsiSuggestions({
+    runs: [{ runId: 'r1', eventCount: 45, modelUsage: { calls: 9 } }],
+    preliminarySignals: [],
+    failureEvents,
+    existingSkills: [
+      { id: 'rsi-patch-context-grounding', name: '补丁行号核验技能', enabled: true, source: 'user', matches: ['PATCH_CONTEXT_MISMATCH'] }
+    ]
+  });
+  const patchItem = deduped.find((item) => item.id === 'rsi-patch-context-grounding');
+  assert.ok(patchItem, 'expected covered patch item to remain visible');
+  assert.equal(patchItem.alreadyCoveredBySkill?.enabled, true);
+  assert.equal(patchItem.alreadyCoveredBySkill?.id, 'rsi-patch-context-grounding');
+  assert.match(patchItem.suggestion, /已有启用技能/);
+  const firstUncoveredIdx = deduped.findIndex((item) => !item.alreadyCoveredBySkill?.enabled);
+  const coveredIdx = deduped.findIndex((item) => item.alreadyCoveredBySkill?.enabled);
+  assert.ok(firstUncoveredIdx >= 0 && firstUncoveredIdx < coveredIdx);
+});
+
+test('aggregateCrossTaskRsi clusters recurring failures across threads, promotes priority, redacts secrets, and works via history-cli --rsi-summary', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-rsi-cohort-'));
+  const dbPath = join(dir, 'hmcodex.db');
+  const threadPath = join(dir, 'threads.json');
+  const trajectoryPath = join(dir, 'trajectory.jsonl');
+  const logDir = join(dir, 'logs');
+  await mkdir(logDir, { recursive: true });
+  try {
+    const eventStore = createHarnessEventStore({ storagePath: dbPath });
+    const trajectory = createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
+    const threads = createThreadStore({ storagePath: threadPath, eventStore });
+
+    for (const [idx, title] of [[1, '修复构建 A'], [2, '修复构建 B']]) {
+      const thread = await threads.create({ title, cwd: dir });
+      await threads.setState(thread.id, 'COMPLETED');
+      const runId = `run-cohort-${idx}`;
+      await threads.attachRun(thread.id, { runId, sessionId: `sess-cohort-${idx}` });
+      await trajectory.append({ runId, kind: 'TaskRunCreated', payload: { threadId: thread.id } });
+      await trajectory.append({
+        runId,
+        kind: 'ToolInvocationCompleted',
+        payload: {
+          name: 'file.patch',
+          ok: false,
+          status: 'FAILED',
+          errorCode: 'PATCH_CONTEXT_MISMATCH',
+          message: `patch failed bearer=sk-cohort-secret-token-${idx}0000000000`,
+          path: 'src/app.mjs'
+        }
+      });
+      await trajectory.append({ runId, kind: 'TaskRunCompleted', payload: { state: 'COMPLETED' } });
+    }
+
+    const summary = await aggregateCrossTaskRsi({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      logsDir: logDir,
+      existingSkills: [],
+      limit: 20
+    });
+    assert.equal(summary.ok, true);
+    assert.equal(summary.schemaVersion, 'dda.rsi_cohort_summary.v1');
+    assert.equal(summary.scannedThreadCount, 2);
+    assert.equal(summary.analyzedThreadCount, 2);
+    assert.equal(summary.errorThreadCount, 2);
+    const patchBacklog = summary.rsiBacklog.find((item) => item.signatureKey === 'patch:context-grounding');
+    assert.ok(patchBacklog, JSON.stringify(summary.rsiBacklog.map((i) => i.signatureKey)));
+    assert.equal(patchBacklog.affectedThreadCount, 2);
+    assert.equal(patchBacklog.priority, 'HIGH');
+    assert.ok(patchBacklog.impactScore >= 25);
+    assert.doesNotMatch(JSON.stringify(summary), /sk-cohort-secret-token/);
+    assert.match(summary.summaryMarkdown, /DDA 跨任务 RSI 递归自我改进聚合报告/);
+    assert.equal(summary.rsiBacklog[0].landingDraft?.skillDraft?.enabled, false);
+
+    const cliSummary = await runHistoryCommand('diagnose', [
+      '--rsi-summary', 'true',
+      '--harness-event-store', dbPath,
+      '--thread-store', threadPath,
+      '--trajectory-store', trajectoryPath,
+      '--limit', '10'
+    ]);
+    assert.equal(cliSummary.ok, true);
+    assert.equal(cliSummary.scannedThreadCount, 2);
+    assert.ok(cliSummary.rsiBacklog.length > 0);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

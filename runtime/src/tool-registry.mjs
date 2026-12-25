@@ -956,7 +956,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   if (typeof workspace.readMany === 'function') registry.register({
     name: 'workspace.read_many',
-    description: 'Read bounded text windows from up to 10 files in a single round after workspace.find or workspace.grep to eliminate multi-round latency. Total batch output is bounded to 24000 characters; missing or binary files report inline errorCode without aborting valid files. ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'Read bounded text windows from up to 10 files (or line-ranged items with startLine/endLine) in a single round after workspace.find, workspace.grep, or workspace.symbols to eliminate multi-round latency. Total batch output is bounded to 24000 characters; missing or binary files report inline errorCode without aborting valid files. ' + FULL_ACCESS_PATH_GUIDANCE,
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     inputSchema: {
@@ -968,22 +968,46 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
           maxItems: 10,
           items: { type: 'string', minLength: 1, maxLength: 512 }
         },
-        maxCharsPerFile: { type: 'integer', minimum: 200, maximum: 16384 }
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 10,
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', minLength: 1, maxLength: 512 },
+              startLine: { type: 'integer', minimum: 1 },
+              endLine: { type: 'integer', minimum: 1 },
+              maxChars: { type: 'integer', minimum: 200, maximum: 16384 }
+            },
+            required: ['path'],
+            additionalProperties: false
+          }
+        },
+        maxCharsPerFile: { type: 'integer', minimum: 200, maximum: 16384 },
+        includeLineNumbers: { type: 'boolean' }
       },
-      required: ['paths'],
+      required: [],
       additionalProperties: false
     },
     handler: (input) => workspace.readMany(input)
   });
   if (typeof workspace.grep === 'function') registry.register({
     name: 'workspace.grep',
-    description: 'Search text or regex across files or inside a single file, returning matching paths, 1-based line numbers, and line text (plus optional contextLines, 0-20). Automatically skips node_modules, .git, .codex-tmp, dist, target, and binary files. Prefer this over guessing findText when locating symbols, CSS classes, or strings. ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'Search one literal/regex query or multiple terms (queries array, up to 8 terms in a single scan) across files or inside a single file, returning matching paths, 1-based line numbers, line text, optional contextLines (0-20), and queryCounts when multi-term. Ranks implementation source directories ahead of tests, docs, and HTML/Markdown artifacts, and automatically skips node_modules, .git, .codex-tmp, dist, target, and binary files. Prefer this over guessing findText when locating symbols, CSS classes, or strings. ' + FULL_ACCESS_PATH_GUIDANCE,
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', minLength: 1, maxLength: 512 },
+        queries: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 8,
+          items: { type: 'string', minLength: 1, maxLength: 256 },
+          description: 'Optional list of 1-8 search terms to match in one pass instead of serializing multiple workspace.grep calls.'
+        },
         path: { type: 'string', maxLength: 512 },
         isRegex: { type: 'boolean' },
         caseSensitive: { type: 'boolean' },
@@ -991,7 +1015,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
         maxMatches: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum number of matching lines to return (1-100).' },
         contextLines: { type: 'integer', minimum: 0, maximum: 20, description: 'Number of context lines before and after each match (0-20).' }
       },
-      required: ['query'],
+      required: [],
       additionalProperties: false
     },
     handler: (input) => workspace.grep(input)
@@ -1036,17 +1060,68 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
     },
     handler: ({ path }) => workspace.inspectBinary(path)
   });
-  if (typeof workspace.readMatching === 'function') registry.register({
-    name: 'workspace.focus',
-    description: 'Extract current source data around one unique literal locator in a known file. Prefer this for a remaining defect or named function instead of rescanning the repository. Returns the full-file SHA-256 digest, actual offset and at most 6000 characters of untrusted source data. A missing or ambiguous locator returns found:false with errorCode, matchCount and nextAction. An ambiguous locator also returns at most five bounded match previews so the model can narrow the locator or switch to workspace.read. The digest can be used as expectedDigest for a subsequent file patch/write. ' + FULL_ACCESS_PATH_GUIDANCE,
+  if (typeof workspace.outline === 'function') registry.register({
+    name: 'workspace.outline',
+    description: 'Extract a compact code outline (language, total line count, functions/classes/methods/structs/exports with 1-based line ranges and signatures, plus imports with resolved in-workspace paths) for one source or markdown file without reading the entire body. Use this before reading large unfamiliar files. ' + FULL_ACCESS_PATH_GUIDANCE,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
     inputSchema: {
-      type: 'object', properties: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', minLength: 1, maxLength: 512 },
+        maxSymbols: { type: 'integer', minimum: 1, maximum: 160 }
+      },
+      required: ['path'],
+      additionalProperties: false
+    },
+    handler: ({ path, maxSymbols = 100 }) => workspace.outline({ path, maxSymbols })
+  });
+  if (typeof workspace.symbols === 'function') registry.register({
+    name: 'workspace.symbols',
+    description: 'Search structured symbol definitions (functions, classes, methods, interfaces, types, enums, structs, variables) either inside one file (pass path) or across the entire workspace/directory (omit path or pass a directory with a non-empty query). Ranks exact exported implementation definitions ahead of substring/test matches. ' + FULL_ACCESS_PATH_GUIDANCE,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', maxLength: 512 },
+        query: { type: 'string', minLength: 1, maxLength: 256 },
+        kind: { type: 'string', enum: ['all', 'function', 'class', 'method', 'interface', 'type', 'enum', 'struct', 'variable'] },
+        maxSymbols: { type: 'integer', minimum: 1, maximum: 160 }
+      },
+      required: [],
+      additionalProperties: false
+    },
+    handler: (input = {}) => workspace.symbols(input)
+  });
+  if (typeof workspace.readMatching === 'function' || typeof workspace.focusSymbol === 'function') registry.register({
+    name: 'workspace.focus',
+    description: 'Extract current source data around either a named symbol definition (pass `symbol`, returning 1-based line-numbered definition range plus the file symbol outline—preferred when a name appears at both definition and call sites) OR one unique literal locator (pass `findText`). Returns the full-file SHA-256 digest and bounded untrusted source data. A missing or ambiguous locator returns found:false with errorCode, matchCount, nextAction, and (when ambiguous) symbolDefinitions when matched. The digest can be used as expectedDigest for a subsequent file patch/write. ' + FULL_ACCESS_PATH_GUIDANCE,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    inputSchema: {
+      type: 'object',
+      properties: {
         path: { type: 'string', minLength: 1, maxLength: 512 },
         findText: { type: 'string', minLength: 1, maxLength: 512 },
+        ...(typeof workspace.focusSymbol === 'function' ? {
+          symbol: { type: 'string', minLength: 1, maxLength: 256 },
+          contextLines: { type: 'integer', minimum: 3, maximum: 120 }
+        } : {}),
         maxChars: { type: 'integer', minimum: 1, maximum: 6000 }
-      }, required: ['path', 'findText'], additionalProperties: false
+      },
+      required: ['path'],
+      additionalProperties: false
     },
-    handler: ({ path, findText, maxChars = 2000 }) => workspace.readMatching(path, findText, maxChars, 0, true)
+    handler: ({ path, findText, symbol, contextLines = 20, maxChars = 2000 }) => {
+      if (symbol !== undefined && typeof workspace.focusSymbol === 'function') {
+        return workspace.focusSymbol(path, { symbol, findText, contextLines, maxChars });
+      }
+      if (findText === undefined) {
+        throw new Error('TOOL_INVALID_INPUT: provide either symbol or findText');
+      }
+      return workspace.readMatching(path, findText, maxChars, 0, true);
+    }
   });
   if (typeof workspace.gitLog === 'function') registry.register({
     name: 'workspace.git_log',
@@ -1068,6 +1143,26 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
       additionalProperties: false
     },
     handler: (input = {}) => workspace.gitLog(input)
+  });
+  if (typeof workspace.gitDiff === 'function') registry.register({
+    name: 'workspace.git_diff',
+    description: 'Read-only Git unified diff for uncommitted working-tree edits, staged index changes (staged=true), or a commit/range ref (sensitive/excluded paths omitted). Use alongside workspace.git_log to inspect exact recent or uncommitted regressions without shell execution.',
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', maxLength: 512 },
+        ref: { type: 'string', maxLength: 80 },
+        staged: { type: 'boolean' },
+        statOnly: { type: 'boolean' },
+        contextLines: { type: 'integer', minimum: 0, maximum: 15 },
+        maxChars: { type: 'integer', minimum: 200, maximum: 48000 }
+      },
+      required: [],
+      additionalProperties: false
+    },
+    handler: (input = {}) => workspace.gitDiff(input)
   });
   if (typeof workspace.repoOverview === 'function') registry.register({
     name: 'workspace.repo_overview',

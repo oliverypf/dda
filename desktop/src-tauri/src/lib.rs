@@ -2478,6 +2478,38 @@ async fn diagnose_task_preview(
 }
 
 #[tauri::command]
+async fn diagnose_rsi_summary(
+    app: AppHandle,
+    limit: Option<u32>,
+    workspace_path: Option<String>,
+) -> Result<Value, String> {
+    if let Some(value) = limit {
+        if !(1..=100).contains(&value) {
+            return Err("DIAGNOSE_LIMIT_INVALID".to_string());
+        }
+    }
+    let workspace_path = workspace_path
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if workspace_path.as_ref().is_some_and(|value| value.len() > 1024) {
+        return Err("DIAGNOSE_WORKSPACE_INVALID".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut args = vec!["diagnose".to_string(), "--rsi-summary".to_string(), "true".to_string()];
+        if let Some(value) = limit {
+            args.extend(["--limit".to_string(), value.to_string()]);
+        }
+        if let Some(path) = workspace_path {
+            args.extend(["--workspace".to_string(), path]);
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_runtime_json(&app, &refs)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn archive_thread_events(
     app: AppHandle,
     thread_id: String,
@@ -4649,6 +4681,7 @@ fn resolve_runtime_approval(
     request_id: String,
     approved: bool,
     always_allow: Option<bool>,
+    allow_for_task: Option<bool>,
     displayed_digest: String,
     session_id: Option<String>,
     run_id: Option<String>,
@@ -4682,6 +4715,7 @@ fn resolve_runtime_approval(
         "requestId": request_id,
         "approved": approved,
         "alwaysAllow": always_allow.unwrap_or(false),
+        "allowForTask": allow_for_task.unwrap_or(false),
         "displayedDigest": displayed_digest
     });
     use std::io::Write;
@@ -6850,7 +6884,10 @@ fn read_workspace_media_impl(
     let mime_type = match ext.as_str() {
         "mp4" => "video/mp4",
         "webm" => "video/webm",
-        _ => return Err("内置媒体预览仅支持 .mp4 或 .webm 视频文件".to_string()),
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => return Err("内置媒体预览仅支持 .mp4/.webm 视频或 .png/.jpg/.webp 图片文件".to_string()),
     };
     if metadata.len() > MAX_MEDIA_PREVIEW_BYTES {
         return Err(format!(
@@ -7330,6 +7367,7 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             list_thread_events,
             diagnose_task_error_index,
             diagnose_task_preview,
+            diagnose_rsi_summary,
             archive_thread_events,
             archive_threads,
             vacuum_event_store,
@@ -7987,6 +8025,11 @@ mod tests {
         let media = read_workspace_media_impl(Some(&root), "clip.mp4").unwrap();
         assert_eq!(media.mime_type, "video/mp4");
         assert_eq!(media.base64_data, "ZnR5cGlzb20=");
+
+        fs::write(directory.path().join("arch.png"), b"\x89PNG").unwrap();
+        let img = read_workspace_media_impl(Some(&root), "arch.png").unwrap();
+        assert_eq!(img.mime_type, "image/png");
+        assert!(!img.base64_data.is_empty());
 
         assert!(validate_openable_artifact_extension(Path::new("demo.mp4")).is_ok());
         assert!(validate_openable_artifact_extension(Path::new("demo.html")).is_ok());

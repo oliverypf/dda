@@ -164,15 +164,18 @@ interface TimelineEntry {
   isGroup: boolean;
   groupKey?: string;
   groupExpanded?: boolean;
+  groupAutoOpen?: boolean;
   groupActive?: boolean;
   awaitingApproval?: boolean;
   groupStatus?: string;
   message?: ChatMessage;
   groupItems?: ChatMessage[];
   groupSummary?: string;
+  stepProgressLabel?: string;
   failedCount?: number;
   expectedMissCount?: number;
   blockedCount?: number;
+  hideThinking?: boolean;
 }
 
 interface BackgroundAttentionInfo {
@@ -3904,19 +3907,42 @@ struct Index {
       const entry = grouped[g];
       if (entry.isGroup && entry.groupItems) {
         const items: ChatMessage[] = [];
+        let innerExpandKey = '';
         for (let k = 0; k < entry.groupItems.length; k += 1) {
-          const orig = msgMap.get(entry.groupItems[k].id);
-          if (orig) { items.push(orig); }
+          const gItem = entry.groupItems[k];
+          const orig = msgMap.get(gItem.sourceMessageId ?? gItem.id);
+          if (orig) {
+            if (gItem.sourceMessageId) {
+              const synth: ChatMessage = {
+                id: gItem.id,
+                role: MessageRole.Assistant,
+                title: orig.title,
+                text: '',
+                thinkingText: gItem.thinkingText,
+                thinkingDurationMs: gItem.thinkingDurationMs,
+                runId: orig.runId
+              };
+              items.push(synth);
+              innerExpandKey += this.expandedThinkingIds.includes(synth.id) ? '1' : '0';
+            } else {
+              items.push(orig);
+              innerExpandKey += orig.role === MessageRole.Assistant
+                ? (this.expandedThinkingIds.includes(orig.id) ? '1' : '0')
+                : (this.expandedToolIds.includes(orig.id) ? '1' : '0');
+            }
+          }
         }
         out.push({
-          id: entry.id,
+          id: entry.id + ':' + innerExpandKey,
           isGroup: true,
           groupKey: entry.groupKey,
           groupExpanded: entry.groupExpanded,
+          groupAutoOpen: entry.groupAutoOpen,
           groupActive: entry.groupActive,
           awaitingApproval: entry.awaitingApproval,
           groupStatus: entry.groupStatus,
           groupSummary: entry.groupSummary,
+          stepProgressLabel: entry.stepProgressLabel,
           groupItems: items,
           failedCount: entry.failedCount,
           expectedMissCount: entry.expectedMissCount,
@@ -3925,7 +3951,12 @@ struct Index {
       } else if (entry.messageId) {
         const orig = msgMap.get(entry.messageId);
         if (orig) {
-          out.push({ id: entry.id, isGroup: false, message: orig });
+          out.push({
+            id: entry.id + ':' + (this.expandedToolIds.includes(orig.id) ? '1' : '0'),
+            isGroup: false,
+            message: orig,
+            hideThinking: entry.hideThinking
+          });
         }
       }
     }
@@ -3935,23 +3966,6 @@ struct Index {
   private isToolActive(message: ChatMessage): boolean {
     if (!this.isBusy) { return false; }
     return this.activeToolIds.includes(message.id);
-  }
-
-  private isToolGroupActive(items: ChatMessage[]): boolean {
-    if (!this.isBusy || this.activeToolIds.length === 0) { return false; }
-    for (const item of items) {
-      if (this.activeToolIds.includes(item.id)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private isToolGroupExpanded(groupKey: string, items: ChatMessage[]): boolean {
-    if (this.isToolGroupActive(items)) {
-      return !this.collapsedToolGroups.includes(groupKey);
-    }
-    return this.expandedToolGroups.includes(groupKey);
   }
 
   private isSingleToolExpanded(message: ChatMessage): boolean {
@@ -3984,27 +3998,24 @@ struct Index {
     this.activeToolId = '';
   }
 
-  private toolGroupSummary(items: ChatMessage[], parts: string[], active: boolean): string {
-    if (active) {
-      let runningItem: ChatMessage | undefined = undefined;
-      for (let idx = items.length - 1; idx >= 0; idx -= 1) {
-        if (this.activeToolIds.includes(items[idx].id)) {
-          runningItem = items[idx];
-          break;
-        }
-      }
-      const label = runningItem?.toolName ? toolActionLabel(runningItem.toolName) : (runningItem?.title ?? '执行操作');
-      const runningLabel = label.startsWith('正在') ? label : '正在' + label;
-      return runningLabel + ' · 共 ' + items.length + ' 项操作';
-    }
-    let failedCount = 0;
-    for (let i = 0; i < items.length; i += 1) {
-      if (items[i].status === 'error' || items[i].status === 'failed' || items[i].status === 'denied') {
-        failedCount += 1;
+  private extractThinkingBody(item: ChatMessage): string {
+    const parts: string[] = [];
+    const field = (item.thinkingText ?? '').trim();
+    if (field.length > 0) { parts.push(field); }
+    const inline = splitInlineThinking(item.text).thinking.trim();
+    if (inline.length > 0) { parts.push(inline); }
+    return parts.join('\n\n');
+  }
+
+  private thinkingPreviewLine(text: string): string {
+    const lines = text.split('\n');
+    for (const raw of lines) {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0) {
+        return trimmed.length > 52 ? trimmed.slice(0, 52) + '…' : trimmed;
       }
     }
-    const failNote = failedCount > 0 ? ('（' + failedCount + ' 项失败）') : '';
-    return '已完成 ' + items.length + ' 项操作' + failNote + ' · ' + parts.join('、');
+    return '';
   }
 
   private toolPreviewLine(text: string): string {
@@ -4106,8 +4117,8 @@ struct Index {
     return '\n工具分布：' + top.join(' · ');
   }
 
-  private toggleToolGroup(groupKey: string, items: ChatMessage[]): void {
-    if (this.isToolGroupActive(items)) {
+  private toggleToolGroup(groupKey: string, autoOpen: boolean): void {
+    if (autoOpen) {
       if (this.collapsedToolGroups.includes(groupKey)) {
         this.collapsedToolGroups = this.collapsedToolGroups.filter((id: string) => id !== groupKey);
       } else {
@@ -4300,10 +4311,11 @@ struct Index {
           Column() {
             ForEach(this.groupedTimelineEntries(), (entry: TimelineEntry) => {
               if (entry.isGroup && entry.groupItems) {
-                this.buildToolGroup(entry.groupKey ?? entry.id, entry.groupSummary ?? '', entry.groupItems,
-                  entry.groupExpanded === true);
+                this.buildToolGroup(entry.groupKey ?? entry.id, entry.groupSummary ?? '',
+                  entry.stepProgressLabel ?? '', entry.groupItems,
+                  entry.groupExpanded === true, entry.groupAutoOpen === true);
               } else if (entry.message) {
-                this.buildMessage(entry.message);
+                this.buildMessage(entry.message, entry.hideThinking === true);
               }
             }, (entry: TimelineEntry) => entry.id);
           }.width('100%').padding({ left: 15 });
@@ -4333,31 +4345,53 @@ struct Index {
   }
 
   @Builder
-  private buildToolGroup(groupKey: string, summary: string, items: ChatMessage[], expanded: boolean) {
+  private buildToolGroup(groupKey: string, summary: string, stepProgressLabel: string, items: ChatMessage[],
+    expanded: boolean, autoOpen: boolean) {
     Column({ space: 6 }) {
       Row({ space: 8 }) {
         this.icon('terminal', 14, $r('app.color.wb_secondary'));
         Text(summary).fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text')).layoutWeight(1);
+        if (stepProgressLabel) {
+          Text(stepProgressLabel)
+            .fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'))
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(4)
+            .backgroundColor($r('app.color.wb_selected'));
+        }
         Text(expanded ? '收起' : '展开详情')
           .fontSize(13).fontColor($r('app.color.wb_accent_text'));
       }.width('100%').padding(10).borderRadius(6)
         .backgroundColor($r('app.color.wb_surface'))
         .border({ width: 1, color: $r('app.color.wb_border') })
-        .onClick(() => this.toggleToolGroup(groupKey, items));
+        .onClick(() => this.toggleToolGroup(groupKey, autoOpen));
 
       if (expanded) {
         Column({ space: 6 }) {
           ForEach(items, (item: ChatMessage) => {
             if (item.role === MessageRole.Assistant) {
-              Column({ space: 3 }) {
-                Text('思考过程' + (item.thinkingDurationMs && item.thinkingDurationMs >= 1000
-                  ? ('（' + Math.round(item.thinkingDurationMs / 1000) + ' 秒）') : ''))
-                  .fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
-                Text((item.thinkingText ?? splitInlineThinking(item.text).thinking).trim())
-                  .width('100%').padding(8).fontSize(13).lineHeight(20)
-                  .fontColor($r('app.color.wb_secondary')).copyOption(CopyOptions.LocalDevice)
-                  .backgroundColor($r('app.color.wb_canvas'))
-                  .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 5 });
+              Column({ space: 4 }) {
+                Row({ space: 6 }) {
+                  Text('已思考过程' + (item.thinkingDurationMs && item.thinkingDurationMs >= 1000
+                    ? ('（' + Math.round(item.thinkingDurationMs / 1000) + ' 秒）') : ''))
+                    .fontSize(12).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_accent_text'));
+                  if (this.thinkingPreviewLine(this.extractThinkingBody(item))) {
+                    Text(this.thinkingPreviewLine(this.extractThinkingBody(item)))
+                      .fontSize(12).fontColor($r('app.color.wb_muted'))
+                      .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1);
+                  } else {
+                    Blank();
+                  }
+                  Text(this.isThinkingExpanded(item) ? '收起' : '展开')
+                    .fontSize(12).fontColor($r('app.color.wb_accent_text'));
+                }.width('100%').padding({ top: 4, bottom: 4, left: 6, right: 6 })
+                  .borderRadius(4).backgroundColor($r('app.color.wb_surface'))
+                  .onClick(() => { this.toggleThinking(item.id); });
+                if (this.isThinkingExpanded(item)) {
+                  Text(this.extractThinkingBody(item))
+                    .width('100%').padding(8).fontSize(13).lineHeight(20)
+                    .fontColor($r('app.color.wb_secondary')).copyOption(CopyOptions.LocalDevice)
+                    .backgroundColor($r('app.color.wb_canvas'))
+                    .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 5 });
+                }
               }.width('100%').alignItems(HorizontalAlign.Start);
             } else {
               Column({ space: 4 }) {
@@ -4371,13 +4405,22 @@ struct Index {
                     Text('失败').fontSize(11).fontColor($r('app.color.wb_red'));
                   }
                 }.width('100%');
-                Text(item.text).width('100%').padding(8).fontFamily('monospace')
+                Text(this.toolDisplayText(item)).width('100%').padding(8).fontFamily('monospace')
                   .fontSize(13).lineHeight(21).fontColor($r('app.color.wb_text')).copyOption(CopyOptions.LocalDevice)
                   .backgroundColor($r('app.color.wb_canvas'))
                   .border({ width: 1, color: $r('app.color.wb_soft_border'), radius: 5 });
+                if (this.isLongToolOutput(item.text)) {
+                  Row() {
+                    Text(this.expandedToolIds.includes(item.id) ? '收起输出' : '展开全部输出')
+                      .fontSize(12).fontColor($r('app.color.wb_accent_text'))
+                      .onClick(() => { this.toggleToolOutput(item.id); });
+                  }.width('100%').justifyContent(FlexAlign.End);
+                }
               }.width('100%').alignItems(HorizontalAlign.Start);
             }
-          }, (item: ChatMessage) => item.id + ':' + item.text.length + ':' + (item.thinkingText?.length ?? 0));
+          }, (item: ChatMessage) => item.id + ':' + item.text.length + ':' + (item.thinkingText?.length ?? 0) +
+            ':' + (this.expandedToolIds.includes(item.id) ? '1' : '0') +
+            ':' + (this.expandedThinkingIds.includes(item.id) ? '1' : '0'));
         }.width('100%').padding({ left: 10 });
       }
     }.width('100%').padding({ top: 8, bottom: 8, left: 12 })
@@ -4385,7 +4428,7 @@ struct Index {
   }
 
   @Builder
-  private buildMessage(message: ChatMessage) {
+  private buildMessage(message: ChatMessage, hideThinking: boolean = false) {
     Row({ space: this.availableWidth <= 760 ? 9 : 13 }) {
       Row() {
         this.icon(message.role === MessageRole.User ? 'user' : message.role === MessageRole.Tool ? 'terminal' :
@@ -4448,9 +4491,9 @@ struct Index {
             .copyOption(CopyOptions.LocalDevice);
         } else {
           RichMessageView({
-            text: message.text,
-            thinkingText: message.thinkingText ?? '',
-            thinkingDurationMs: message.thinkingDurationMs ?? 0,
+            text: hideThinking ? splitInlineThinking(message.text).visible : message.text,
+            thinkingText: hideThinking ? '' : (message.thinkingText ?? ''),
+            thinkingDurationMs: hideThinking ? 0 : (message.thinkingDurationMs ?? 0),
             isAssistant: message.role === MessageRole.Assistant,
             showCopy: true,
             thinkingExpanded: this.isThinkingExpanded(message),
@@ -5683,33 +5726,138 @@ struct Index {
     const msgs = task.messages.slice();
     const title = normalizeDisplayTaskTitle(task.title);
     if (event.kind === SessionEventKind.TurnStarted) {
+      if (event.turnId) {
+        task.runId = event.turnId;
+      }
       task.attentionState = 'running';
       if (this.runningThreadIds.indexOf(tid) < 0) {
         this.runningThreadIds = this.runningThreadIds.concat([tid]);
       }
+    } else if (event.kind === SessionEventKind.ThinkingDelta) {
+      const msgId = event.itemId || ('bg-assistant-' + tid);
+      const found = msgs.findIndex((m: ChatMessage) => m.id === msgId);
+      if (found >= 0) {
+        const existing = msgs[found];
+        msgs[found] = {
+          id: existing.id,
+          role: existing.role,
+          title: existing.title,
+          text: existing.text,
+          status: existing.status,
+          images: existing.images,
+          thinkingText: (existing.thinkingText ?? '') + (event.text ?? ''),
+          thinkingDurationMs: existing.thinkingDurationMs,
+          runId: existing.runId ?? (event.turnId || task.runId || undefined)
+        };
+      } else {
+        msgs.push({
+          id: msgId,
+          role: MessageRole.Assistant,
+          title: 'dda',
+          text: '',
+          thinkingText: event.text ?? '',
+          runId: event.turnId || task.runId || undefined
+        });
+      }
+      task.messages = msgs;
     } else if (event.kind === SessionEventKind.AssistantDelta) {
       const msgId = event.itemId || ('bg-assistant-' + tid);
       const found = msgs.findIndex((m: ChatMessage) => m.id === msgId);
       if (found >= 0) {
+        const existing = msgs[found];
         msgs[found] = {
-          id: msgs[found].id, role: msgs[found].role, title: msgs[found].title,
-          text: msgs[found].text + (event.text ?? ''), runId: msgs[found].runId
+          id: existing.id,
+          role: existing.role,
+          title: existing.title,
+          text: existing.text + (event.text ?? ''),
+          status: existing.status,
+          images: existing.images,
+          thinkingText: existing.thinkingText,
+          thinkingDurationMs: existing.thinkingDurationMs,
+          runId: existing.runId ?? (event.turnId || task.runId || undefined)
         };
       } else {
-        msgs.push({ id: msgId, role: MessageRole.Assistant, title: 'dda', text: event.text ?? '', runId: event.turnId });
+        msgs.push({
+          id: msgId,
+          role: MessageRole.Assistant,
+          title: 'dda',
+          text: event.text ?? '',
+          runId: event.turnId || task.runId || undefined
+        });
       }
       task.messages = msgs;
+    } else if (event.kind === SessionEventKind.ToolStarted) {
+      const toolId = event.itemId || event.id || ('bg-tool-' + Date.now());
+      const found = msgs.findIndex((m: ChatMessage) => m.id === toolId);
+      if (found < 0) {
+        msgs.push({
+          id: toolId,
+          role: MessageRole.Tool,
+          title: event.toolName ? toolActionLabel(event.toolName) : '工具调用',
+          toolName: event.toolName,
+          networkTarget: event.networkTarget,
+          text: event.command ?? event.text ?? '正在调用工具',
+          runId: event.turnId || task.runId || undefined
+        });
+        task.messages = msgs;
+      }
+    } else if (event.kind === SessionEventKind.CommandOutputDelta) {
+      const toolId = event.itemId ?? event.id;
+      const found = toolId ? msgs.findIndex((m: ChatMessage) => m.id === toolId) : -1;
+      if (found >= 0) {
+        const existing = msgs[found];
+        msgs[found] = {
+          id: existing.id,
+          role: existing.role,
+          title: existing.title,
+          toolName: existing.toolName,
+          text: existing.text + (event.text ?? ''),
+          status: existing.status,
+          runId: existing.runId,
+          durationMs: existing.durationMs,
+          networkTarget: existing.networkTarget,
+          webSources: existing.webSources
+        };
+        task.messages = msgs;
+      }
     } else if (event.kind === SessionEventKind.ToolCompleted) {
-      msgs.push({
-        id: event.itemId || ('bg-tool-' + Date.now()),
-        role: MessageRole.Tool,
-        title: event.toolName ? toolActionLabel(event.toolName) : '工具调用',
-        toolName: event.toolName,
-        text: event.text ?? '已完成',
-        status: event.outcomeClass === TOOL_OUTCOME_HARD_FAILURE ? 'failed' : 'ok',
-        outcomeClass: event.outcomeClass,
-        runId: event.turnId
-      });
+      const toolId = event.itemId || event.id || ('bg-tool-' + Date.now());
+      const found = msgs.findIndex((m: ChatMessage) => m.id === toolId);
+      const computedOutcome = event.outcomeClass ?? classifyHarmonyToolOutcome(event.toolName ?? '', '', event.text ?? '', event.errorCode);
+      const status = computedOutcome === TOOL_OUTCOME_BLOCKED ? 'denied' :
+        (computedOutcome === TOOL_OUTCOME_HARD_FAILURE ? 'failed' : 'ok');
+      if (found >= 0) {
+        const target = msgs[found];
+        msgs[found] = {
+          id: target.id,
+          role: target.role,
+          title: target.title,
+          toolName: target.toolName ?? event.toolName,
+          text: target.text,
+          status: status,
+          durationMs: event.durationMs ?? target.durationMs,
+          networkTarget: event.networkTarget ?? target.networkTarget,
+          webSources: target.webSources,
+          outcomeClass: computedOutcome,
+          errorCode: event.errorCode ?? target.errorCode,
+          subagentLabel: event.subagentLabel ?? target.subagentLabel,
+          runId: target.runId ?? (event.turnId || task.runId || undefined)
+        };
+      } else {
+        msgs.push({
+          id: toolId,
+          role: MessageRole.Tool,
+          title: event.toolName ? toolActionLabel(event.toolName) : '工具调用',
+          toolName: event.toolName,
+          text: event.text ?? '已完成',
+          status: status,
+          outcomeClass: computedOutcome,
+          errorCode: event.errorCode,
+          subagentLabel: event.subagentLabel,
+          networkTarget: event.networkTarget,
+          runId: event.turnId || task.runId || undefined
+        });
+      }
       task.messages = msgs;
     } else if (event.kind === SessionEventKind.ApprovalRequired) {
       const req: ApprovalRequest = {
@@ -5792,6 +5940,9 @@ struct Index {
         this.toolStartMap.clear();
         this.transcriptAutoScroll = true;
         this.statusText = event.text ?? 'dda 工作中';
+        if (event.turnId) {
+          this.activeRunId = event.turnId;
+        }
         if (this.mode === 'local') {
           this.activeRunId = event.turnId ?? '';
           this.checkpointState = undefined;
@@ -6100,7 +6251,7 @@ struct Index {
       }
       const drafts = extractTurnReusableExperiences(
         this.projectId,
-        this.projectName,
+        this.projectTitle(this.projectId),
         userPrompt,
         taintedByWeb,
         observations

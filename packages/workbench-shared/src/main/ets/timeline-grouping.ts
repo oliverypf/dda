@@ -8,6 +8,7 @@ export const TOOL_OUTCOME_HARD_FAILURE: string = 'HARD_FAILURE';
 
 export interface HarmonyTimelineMessageInput {
   id: string;
+  sourceMessageId?: string;
   role: string;
   text: string;
   title?: string;
@@ -42,6 +43,7 @@ export interface HarmonyTimelineGroupEntry {
   isGroup: boolean;
   groupKey?: string;
   groupExpanded?: boolean;
+  groupAutoOpen?: boolean;
   groupActive?: boolean;
   awaitingApproval?: boolean;
   groupStatus?: string;
@@ -55,6 +57,7 @@ export interface HarmonyTimelineGroupEntry {
   thinkingDurationMs?: number;
   groupItems?: HarmonyTimelineMessageInput[];
   messageId?: string;
+  hideThinking?: boolean;
 }
 
 interface LabelCountEntry {
@@ -332,11 +335,21 @@ export function classifyHarmonyToolOutcome(toolName: string, status: string, tex
   return TOOL_OUTCOME_OK;
 }
 
-function hasInlineOrFieldThinking(msg: HarmonyTimelineMessageInput): boolean {
-  if ((msg.thinkingText ?? '').trim().length > 0) {
-    return true;
+function extractThinkingText(msg: HarmonyTimelineMessageInput): string {
+  const parts: string[] = [];
+  const field = (msg.thinkingText ?? '').trim();
+  if (field.length > 0) {
+    parts.push(field);
   }
-  return splitInlineThinking(msg.text ?? '').thinking.trim().length > 0;
+  const inline = splitInlineThinking(msg.text ?? '').thinking.trim();
+  if (inline.length > 0) {
+    parts.push(inline);
+  }
+  return parts.join('\n\n');
+}
+
+function hasInlineOrFieldThinking(msg: HarmonyTimelineMessageInput): boolean {
+  return extractThinkingText(msg).length > 0;
 }
 
 function hasVisibleAssistantText(msg: HarmonyTimelineMessageInput): boolean {
@@ -354,24 +367,26 @@ export function isCollapsibleProcessMessage(msg: HarmonyTimelineMessageInput): b
 }
 
 function isMessageActive(msg: HarmonyTimelineMessageInput, activeToolIds: string[], activeThinkingId: string,
-  liveTaskActive: boolean): boolean {
-  if (!liveTaskActive) { return false; }
+  awaitingApprovalToolId: string, liveTaskActive: boolean): boolean {
   if (msg.role === 'tool') {
-    return activeToolIds.indexOf(msg.id) >= 0;
+    return (liveTaskActive && activeToolIds.indexOf(msg.id) >= 0) ||
+      (awaitingApprovalToolId.length > 0 && msg.id === awaitingApprovalToolId);
   }
   if (msg.role === 'assistant') {
-    return msg.id === activeThinkingId || splitInlineThinking(msg.text ?? '').inThinking;
+    return liveTaskActive && (msg.id === activeThinkingId || splitInlineThinking(msg.text ?? '').inThinking);
   }
   return false;
 }
 
 function partitionProcessSlice(rawSlice: HarmonyTimelineMessageInput[], activeToolIds: string[],
-  activeThinkingId: string, liveTaskActive: boolean, isRawTrailing: boolean): ProcessSubSlice[] {
+  activeThinkingId: string, awaitingApprovalToolId: string, liveTaskActive: boolean,
+  isRawTrailing: boolean): ProcessSubSlice[] {
   if (rawSlice.length === 0) { return []; }
   let activeThinkingIdx = -1;
   for (let i = 0; i < rawSlice.length; i += 1) {
     const step = rawSlice[i];
-    if (step.role === 'assistant' && isMessageActive(step, activeToolIds, activeThinkingId, liveTaskActive)) {
+    if (step.role === 'assistant' &&
+      isMessageActive(step, activeToolIds, activeThinkingId, awaitingApprovalToolId, liveTaskActive)) {
       activeThinkingIdx = i;
       break;
     }
@@ -379,25 +394,42 @@ function partitionProcessSlice(rawSlice: HarmonyTimelineMessageInput[], activeTo
   if (activeThinkingIdx >= 0) {
     const result: ProcessSubSlice[] = [];
     if (activeThinkingIdx > 0) {
-      const head = partitionProcessSlice(rawSlice.slice(0, activeThinkingIdx), activeToolIds, activeThinkingId, false, false);
+      const head = partitionProcessSlice(rawSlice.slice(0, activeThinkingIdx), activeToolIds, activeThinkingId,
+        awaitingApprovalToolId, false, false);
       for (let h = 0; h < head.length; h += 1) { result.push(head[h]); }
     }
     result.push({ items: [rawSlice[activeThinkingIdx]], liveTail: true });
     if (activeThinkingIdx + 1 < rawSlice.length) {
       const tail = partitionProcessSlice(rawSlice.slice(activeThinkingIdx + 1), activeToolIds, activeThinkingId,
-        liveTaskActive, isRawTrailing);
+        awaitingApprovalToolId, liveTaskActive, isRawTrailing);
       for (let t = 0; t < tail.length; t += 1) { result.push(tail[t]); }
     }
     return result;
   }
-  let hasAnyActive = false;
+  let toolBatchStart = rawSlice.length;
+  while (toolBatchStart > 0 && rawSlice[toolBatchStart - 1].role === 'tool') {
+    toolBatchStart -= 1;
+  }
+  let firstActiveIdx = -1;
   for (let i = 0; i < rawSlice.length; i += 1) {
-    if (isMessageActive(rawSlice[i], activeToolIds, activeThinkingId, liveTaskActive)) {
-      hasAnyActive = true;
+    if (isMessageActive(rawSlice[i], activeToolIds, activeThinkingId, awaitingApprovalToolId, liveTaskActive)) {
+      firstActiveIdx = i;
       break;
     }
   }
-  return [{ items: rawSlice, liveTail: hasAnyActive || (liveTaskActive && isRawTrailing) }];
+  const trailingToolsActive = toolBatchStart < rawSlice.length &&
+    ((firstActiveIdx !== -1 && firstActiveIdx >= toolBatchStart) ||
+      (firstActiveIdx === -1 && liveTaskActive && isRawTrailing));
+  if (trailingToolsActive && toolBatchStart > 0) {
+    return [
+      { items: rawSlice.slice(0, toolBatchStart), liveTail: false },
+      { items: rawSlice.slice(toolBatchStart), liveTail: true }
+    ];
+  }
+  return [{
+    items: rawSlice,
+    liveTail: firstActiveIdx !== -1 || (liveTaskActive && isRawTrailing && toolBatchStart === 0 && rawSlice.length > 0)
+  }];
 }
 
 function summarizeToolBreakdown(toolItems: HarmonyTimelineMessageInput[]): string {
@@ -441,12 +473,6 @@ function resolveOutcome(item: HarmonyTimelineMessageInput): string {
   return classifyHarmonyToolOutcome(item.toolName ?? '', item.status ?? '', item.text ?? '', item.errorCode);
 }
 
-function compatibleRunId(a: string | undefined, b: string | undefined): boolean {
-  const left = (a ?? '').trim();
-  const right = (b ?? '').trim();
-  return left === right;
-}
-
 export function groupHarmonyTimelineEntries(messages: HarmonyTimelineMessageInput[],
   options: HarmonyTimelineGroupOptions = {}): HarmonyTimelineGroupEntry[] {
   const liveTaskActive = options.liveTaskActive === true;
@@ -461,46 +487,78 @@ export function groupHarmonyTimelineEntries(messages: HarmonyTimelineMessageInpu
   const collapsedSingleToolIds = options.collapsedSingleToolIds ?? [];
 
   const entries: HarmonyTimelineGroupEntry[] = [];
+  const suppressedThinkingIds: string[] = [];
   let index = 0;
   while (index < messages.length) {
     const current = messages[index];
     if (!isCollapsibleProcessMessage(current)) {
+      const hideThink = suppressedThinkingIds.indexOf(current.id) >= 0;
       const thinkExp = current.role === 'assistant' ? (
-        isMessageActive(current, activeToolIds, activeThinkingId, liveTaskActive)
+        isMessageActive(current, activeToolIds, activeThinkingId, awaitingApprovalToolId, liveTaskActive)
           ? collapsedThinkingIds.indexOf(current.id) < 0
           : expandedThinkingIds.indexOf(current.id) >= 0
       ) : false;
       const singleExp = current.role === 'tool' ? (
-        isMessageActive(current, activeToolIds, activeThinkingId, liveTaskActive)
+        isMessageActive(current, activeToolIds, activeThinkingId, awaitingApprovalToolId, liveTaskActive)
           ? collapsedSingleToolIds.indexOf(current.id) < 0
           : expandedSingleToolIds.indexOf(current.id) >= 0
       ) : false;
       entries.push({
         id: current.id + ':' + (current.text?.length ?? 0) + ':' + (current.thinkingText?.length ?? 0) +
-          ':' + (thinkExp ? '1' : '0') + ':' + (singleExp ? '1' : '0') + ':' + (current.status ?? ''),
+          ':' + (thinkExp ? '1' : '0') + ':' + (singleExp ? '1' : '0') + ':' + (current.status ?? '') +
+          ':' + (hideThink ? 'H' : 'V'),
         isGroup: false,
-        messageId: current.id
+        messageId: current.id,
+        hideThinking: hideThink
       });
       index += 1;
       continue;
     }
 
+    let sliceRunId = (current.runId ?? '').trim();
     let end = index + 1;
-    while (end < messages.length &&
-      isCollapsibleProcessMessage(messages[end]) &&
-      compatibleRunId(messages[end].runId, current.runId)) {
+    while (end < messages.length && isCollapsibleProcessMessage(messages[end])) {
+      const nextRunId = (messages[end].runId ?? '').trim();
+      if (sliceRunId.length > 0 && nextRunId.length > 0 && sliceRunId !== nextRunId) {
+        break;
+      }
+      if (sliceRunId.length === 0 && nextRunId.length > 0) {
+        sliceRunId = nextRunId;
+      }
       end += 1;
     }
-    const rawSlice = messages.slice(index, end);
+    const rawSlice: HarmonyTimelineMessageInput[] = messages.slice(index, end);
+    if (end < messages.length &&
+      messages[end].role === 'assistant' &&
+      hasInlineOrFieldThinking(messages[end]) &&
+      hasVisibleAssistantText(messages[end]) &&
+      !isMessageActive(messages[end], activeToolIds, activeThinkingId, awaitingApprovalToolId, liveTaskActive)) {
+      const tailRunId = (messages[end].runId ?? '').trim();
+      if (!(sliceRunId.length > 0 && tailRunId.length > 0 && sliceRunId !== tailRunId)) {
+        rawSlice.push({
+          id: messages[end].id + ':thinking',
+          sourceMessageId: messages[end].id,
+          role: 'assistant',
+          text: '',
+          title: messages[end].title,
+          thinkingText: extractThinkingText(messages[end]),
+          thinkingDurationMs: messages[end].thinkingDurationMs,
+          createdAtMs: messages[end].createdAtMs,
+          runId: messages[end].runId
+        });
+        suppressedThinkingIds.push(messages[end].id);
+      }
+    }
     const isRawTrailing = end === messages.length;
-    const subSlices = partitionProcessSlice(rawSlice, activeToolIds, activeThinkingId, liveTaskActive, isRawTrailing);
+    const subSlices = partitionProcessSlice(rawSlice, activeToolIds, activeThinkingId, awaitingApprovalToolId,
+      liveTaskActive, isRawTrailing);
 
     for (let s = 0; s < subSlices.length; s += 1) {
       const slice = subSlices[s].items;
       const liveTail = subSlices[s].liveTail;
       if (slice.length === 1) {
         const only = slice[0];
-        const isActive = isMessageActive(only, activeToolIds, activeThinkingId, liveTaskActive);
+        const isActive = isMessageActive(only, activeToolIds, activeThinkingId, awaitingApprovalToolId, liveTaskActive);
         const expanded = only.role === 'assistant'
           ? (isActive ? collapsedThinkingIds.indexOf(only.id) < 0 : expandedThinkingIds.indexOf(only.id) >= 0)
           : (isActive ? collapsedSingleToolIds.indexOf(only.id) < 0 : expandedSingleToolIds.indexOf(only.id) >= 0);
@@ -508,7 +566,7 @@ export function groupHarmonyTimelineEntries(messages: HarmonyTimelineMessageInpu
           id: only.id + ':' + (only.text?.length ?? 0) + ':' + (only.thinkingText?.length ?? 0) +
             ':' + (expanded ? '1' : '0') + ':' + (isActive ? '1' : '0') + ':' + (only.status ?? ''),
           isGroup: false,
-          messageId: only.id
+          messageId: only.sourceMessageId ?? only.id
         });
         continue;
       }
@@ -528,7 +586,7 @@ export function groupHarmonyTimelineEntries(messages: HarmonyTimelineMessageInpu
       for (let i = 0; i < slice.length; i += 1) {
         const item = slice[i];
         totalChars += (item.text?.length ?? 0) + (item.thinkingText?.length ?? 0);
-        const itemActive = isMessageActive(item, activeToolIds, activeThinkingId, liveTaskActive);
+        const itemActive = isMessageActive(item, activeToolIds, activeThinkingId, awaitingApprovalToolId, liveTaskActive);
         if (itemActive) { anyActive = true; }
         if (item.role === 'assistant') {
           thinkingItems.push(item);
@@ -556,11 +614,10 @@ export function groupHarmonyTimelineEntries(messages: HarmonyTimelineMessageInpu
 
       const thinkingSeconds = totalThinkingMs >= 1000 ? Math.round(totalThinkingMs / 1000) : 0;
       const stableGroupKey = 'grp-' + slice[0].id;
-      const groupExpanded = anyActive || (liveTail && toolItems.length > 0 && collapsedGroupKeys.indexOf(stableGroupKey) < 0 && false)
+      const autoOpen = anyActive || liveTail;
+      const groupExpanded = autoOpen
         ? collapsedGroupKeys.indexOf(stableGroupKey) < 0
-        : (anyActive
-          ? collapsedGroupKeys.indexOf(stableGroupKey) < 0
-          : expandedGroupKeys.indexOf(stableGroupKey) >= 0);
+        : expandedGroupKeys.indexOf(stableGroupKey) >= 0;
 
       let summaryLabel = '';
       let stepProgressLabel: string | undefined = undefined;
@@ -607,12 +664,14 @@ export function groupHarmonyTimelineEntries(messages: HarmonyTimelineMessageInpu
 
       entries.push({
         id: stableGroupKey + '-' + slice.length + '-' + totalChars + ':' +
-          (groupExpanded ? '1' : '0') + ':' + (anyActive ? '1' : '0') + ':' +
+          (groupExpanded ? '1' : '0') + ':' + (autoOpen ? 'A' : 'C') + ':' +
+          (anyActive ? '1' : '0') + ':' +
           failedCount + ':' + expectedMissCount + ':' + blockedCount + ':' +
           (waitingItem ? 'W' : 'N'),
         isGroup: true,
         groupKey: stableGroupKey,
         groupExpanded: groupExpanded,
+        groupAutoOpen: autoOpen,
         groupActive: anyActive,
         awaitingApproval: !!waitingItem,
         groupStatus: groupStatus,

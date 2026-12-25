@@ -4183,7 +4183,7 @@ export class LocalModelTransport implements CodexTransport {
     if (name === 'diagram_inspect') {
       const p = args.path ?? '';
       emitStart('查看方案图结构 ' + p);
-      const raw = await turn.workspace.readFile(p);
+      const raw: string = await turn.workspace.read(p);
       const hasSvg = raw.indexOf('<svg') >= 0;
       emitDone(hasSvg ? ('已读取方案图 ' + p + '（' + raw.length + ' 字符）') : '文件不包含 SVG', hasSvg ? 'ok' : 'failed');
       return JSON.stringify({ ok: hasSvg, path: p, sizeChars: raw.length, hasSvg: hasSvg });

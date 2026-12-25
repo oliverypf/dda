@@ -1,5 +1,6 @@
 const NETWORK_PROXY_TLS_RE = /(?:schannel:\s*server closed abruptly|missing close_notify|recv failure:\s*connection was reset|failed to connect to\s+\S+:\d+|could not connect to server|could not resolve host|unable to access ['"]https?:\/\/|econnreset|econnrefused|etimedout|enotfound|ehostunreach|socket hang up|tls handshake|ssl_error|proxy connect aborted|connection timed out)/iu;
-const CLI_ARG_SYNTAX_RE = /(?:unknown switch|unknown option|unrecognized option|invalid option|unrecognized arguments?|unexpected argument|unknown flag|flag provided but not defined)/iu;
+const CLI_ARG_SYNTAX_RE = /(?:bad option|unknown switch|unknown option|unrecognized option|invalid option|unrecognized arguments?|unexpected argument|unknown flag|flag provided but not defined)/iu;
+const POWERSHELL_ONLY_FLAG_RE = /^-(?:NoProfile|NonInteractive|ExecutionPolicy|NoLogo|Command|EncodedCommand|WindowStyle)$/iu;
 const AUTH_PERMISSION_RE = /(?:authentication failed|permission denied|permissionerror|\[winerror\s+5\]|\bwinerror\s+5\b|拒绝访问|权限不够|没有权限|\b(?:eacces|eperm)\s*:|publickey|could not read username|no anonymous write access|http(?:s)?\s+(?:401|403)\b|unauthorized|forbidden|access is denied)/iu;
 const SCRIPT_RETRY_GUARD_RE = /\[(?:FATAL_NO_RETRY|RETRY_GUARD_BLOCKED|NON_RETRYABLE)\]/iu;
 const FS_SHARING_LOCK_RE = /(?:\[winerror\s+3[23]\]|\bwinerror\s+3[23]\b|另一个程序正在使用此文件|进程无法访问文件|the process cannot access the file because it is being used by another process|\bebusy\s*:)/iu;
@@ -531,6 +532,19 @@ export const classifyCliFailure = ({ command, args = [], exitCode, stdout = '', 
       circuitBreakable: false,
       hint: '`git rev-parse --short` implies `--verify` and only accepts a single revision. Drop `--short`/`--verify` when resolving multiple revisions in one command, or query one revision per call and verify the ref exists.'
     };
+  }
+  const baseCommand = String(command ?? '').trim().replaceAll('\\', '/').split('/').pop()?.replace(/\.(?:exe|cmd|bat)$/iu, '').toLowerCase() || '';
+  const isPowerShellHost = baseCommand === 'powershell' || baseCommand === 'pwsh';
+  if (baseCommand && !isPowerShellHost && Array.isArray(args)) {
+    const mismatchedFlag = args.find((tok) => typeof tok === 'string' && POWERSHELL_ONLY_FLAG_RE.test(tok.trim()))?.trim();
+    if (mismatchedFlag) {
+      return {
+        category: 'CLI_ARGUMENT_SYNTAX',
+        commandKey,
+        circuitBreakable: false,
+        hint: `PowerShell-only flag "${mismatchedFlag}" was passed directly to "${baseCommand}". Because shell.execute runs executables directly with shell: false, do not mix PowerShell flags (such as -NoProfile or -Command) with ${baseCommand}; use native ${baseCommand} flags instead (e.g. \`node -e "..."\`), or invoke \`command: "powershell"\` for PowerShell cmdlets.`
+      };
+    }
   }
   if (CLI_ARG_SYNTAX_RE.test(combined) || (commandKey.startsWith('git:') && exitCode === 129 && /\busage:/iu.test(combined))) {
     const isGitCommit = commandKey === 'git:commit';

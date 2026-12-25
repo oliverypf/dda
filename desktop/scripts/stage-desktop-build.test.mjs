@@ -18,6 +18,7 @@ async function fixture(t) {
   await writeFile(join(workspace, 'runtime', 'package.json'), '{}\n');
   await mkdir(join(tauriRoot, 'target', 'x86_64-pc-windows-msvc', 'debug'), { recursive: true });
   await writeFile(join(tauriRoot, 'target', 'x86_64-pc-windows-msvc', 'debug', 'dda-desktop.exe'), 'exe-bytes');
+  await writeFile(join(tauriRoot, 'target', 'x86_64-pc-windows-msvc', 'debug', 'openviking-server.exe'), 'sidecar-bytes');
   await writeFile(join(tauriRoot, 'tauri.conf.json'), JSON.stringify({
     bundle: { resources: {
       '../../runtime/src': 'runtime/src',
@@ -37,6 +38,7 @@ test('stages the executable and bundle resources into a unique build directory o
   assert.equal(dirname(staged.buildDirectory), await realpath(outputRoot));
   assert.match(staged.buildDirectory.split(/[\\/]/).pop(), /^build-x86_64-pc-windows-msvc-/);
   assert.equal(await readFile(staged.executable, 'utf8'), 'exe-bytes');
+  await assert.rejects(readFile(join(staged.buildDirectory, 'openviking-server.exe')), { code: 'ENOENT' });
   assert.equal(await readFile(join(staged.buildDirectory, 'runtime', 'src', 'index.mjs'), 'utf8'), 'export {};\n');
   assert.equal((await lstat(join(staged.buildDirectory, 'runtime', 'src', 'index.mjs'))).isSymbolicLink(), false);
   const manifest = JSON.parse(await readFile(join(outputRoot, DESKTOP_BUILD_MANIFEST), 'utf8'));

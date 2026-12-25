@@ -147,16 +147,21 @@ const serverFetch = (origin, { lookupImpl = lookup, fetchImpl = globalThis.fetch
 export class McpGovernedHost {
   #configs;
   #connections = new Map();
+  #controlKernel;
 
-  constructor({ config = { servers: [] } } = {}) {
+  constructor({ config = { servers: [] }, controlKernel } = {}) {
     this.#configs = validateConfig(config);
+    this.#controlKernel = controlKernel;
   }
 
-  async connectAndRegister(registry, { leaseProvider, monitor, onLeaseStarted, onLeaseConsumed, onLeaseFailed } = {}) {
+  async connectAndRegister(registry, { leaseProvider, monitor, onLeaseStarted, onLeaseConsumed, onLeaseFailed, controlKernel } = {}) {
+    const activeKernel = controlKernel ?? this.#controlKernel;
+    if (activeKernel) this.#controlKernel = activeKernel;
     const canLeaseNetwork = typeof leaseProvider === 'function'
       && (typeof leaseProvider.canLease !== 'function' || leaseProvider.canLease(CAPABILITIES.NETWORK));
     for (const config of this.#configs.servers) {
       const client = new Client({ name: 'dda', version: '0.1.0' });
+      const domainId = `mcp:${config.id}`;
       let transport;
       if (config.transport === 'stdio') {
         const resolved = await resolveWindowsProcessCommand({
@@ -170,6 +175,8 @@ export class McpGovernedHost {
       }
       try {
         await client.connect(transport);
+        activeKernel?.registerExtensionDomain?.(domainId, { kind: 'mcp', version: '1.0.0', metadata: { serverId: config.id, transport: config.transport } });
+        activeKernel?.registerDomainCleanup?.(domainId, () => client.close().catch(() => {}));
         const listing = await client.listTools();
         const tools = Array.isArray(listing?.tools) ? listing.tools.slice(0, MAX_TOOLS_PER_SERVER) : [];
         for (const remote of tools) {
@@ -215,11 +222,19 @@ export class McpGovernedHost {
                   lease = await leaseProvider({ capability: CAPABILITIES.NETWORK, request, context: leaseContext });
                   if (!lease) throw new SafetyError(SAFETY_ERROR_CODES.LEASE_REQUIRED);
                   if (monitor && typeof monitor.authorize === 'function') {
-                    await monitor.authorize(ACTIONS.NETWORK, request, lease);
+                    await monitor.authorize(ACTIONS.NETWORK, request, lease, { signal: context?.signal });
                   }
                   await onLeaseStarted?.({ capability: CAPABILITIES.NETWORK, request, lease, context });
                   effectStarted = true;
-                  const result = await client.callTool({ name: remoteName, arguments: input });
+                  const domainCall = activeKernel?.enterDomainCall?.(domainId, { operation: remoteName });
+                  let result;
+                  try {
+                    result = await client.callTool({ name: remoteName, arguments: input });
+                    activeKernel?.completeDomainCall?.(domainCall);
+                  } catch (callErr) {
+                    activeKernel?.abortDomainCall?.(domainCall);
+                    throw callErr;
+                  }
                   const output = {
                     server: config.id,
                     tool: remoteName,
@@ -250,7 +265,15 @@ export class McpGovernedHost {
             readOnly: true,
             metadata: { actionClass: 'OBSERVE', mcpServer: config.id, mcpTool: remoteName },
             handler: async (input) => {
-              const result = await client.callTool({ name: remoteName, arguments: input });
+              const domainCall = activeKernel?.enterDomainCall?.(domainId, { operation: remoteName });
+              let result;
+              try {
+                result = await client.callTool({ name: remoteName, arguments: input });
+                activeKernel?.completeDomainCall?.(domainCall);
+              } catch (callErr) {
+                activeKernel?.abortDomainCall?.(domainCall);
+                throw callErr;
+              }
               return {
                 server: config.id,
                 tool: remoteName,
@@ -270,7 +293,16 @@ export class McpGovernedHost {
   }
 
   async close() {
-    for (const { client } of this.#connections.values()) await client.close().catch(() => {});
+    for (const [serverId, { client }] of this.#connections.entries()) {
+      const revoked = this.#controlKernel?.revokeExtensionDomain?.(`mcp:${serverId}`, 'MCP_HOST_CLOSED');
+      if (revoked?.cleanupHandlers?.length) {
+        for (const cleanup of revoked.cleanupHandlers) {
+          await Promise.resolve(cleanup()).catch(() => {});
+        }
+      } else {
+        await client.close().catch(() => {});
+      }
+    }
     this.#connections.clear();
   }
 }

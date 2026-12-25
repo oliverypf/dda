@@ -45,6 +45,7 @@
 | [adr/0023-linux-cli-client.md](adr/0023-linux-cli-client.md) | Linux 无界面 CLI 架构决策（默认 READ_ONLY 条款已由 ADR-0026 取代） | Linux L0 |
 | [adr/0024-harness-facade-and-package-split.md](adr/0024-harness-facade-and-package-split.md) | `HarnessFacade` 入口面与共享包拆分决策（默认 READ_ONLY 条款已由 ADR-0026 取代） | 演进跟踪 |
 | [adr/0026-remove-read-only-execution-mode.md](adr/0026-remove-read-only-execution-mode.md) | 移除 READ_ONLY 执行模式，统一为 `CONTROLLED` + 审批租约 | Phase 1.5+ |
+| [adr/0027-epoch-generation-for-async-safety.md](adr/0027-epoch-generation-for-async-safety.md) | 分层 Epoch 作废语义、纯同步 `ControlKernel`、原子租约核销与并行工具 1:1 配对（ADR-0027） | Phase 1.5+ |
 | [JEV_DECISION_PLANE_DESIGN.md](JEV_DECISION_PLANE_DESIGN.md) | Jev 证据决策、候选选择、工具门禁、行为判断与渐进迁移 | Phase 1.5 |
 | [HARMONYOS_PLATFORM.md](HARMONYOS_PLATFORM.md) | ArkTS/ArkUI/Kits、并发、后台、文件和设备能力门控 | Phase 0.5 |
 | [EVALUATION_PLAN.md](EVALUATION_PLAN.md) | 基线、数据集、指标、灰度、学习策略和回滚 | Phase 1 |

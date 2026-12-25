@@ -112,6 +112,17 @@ test('CLI diagnostics classify git syntax/network failures and circuit-break rep
   assert.equal(pathspecMistake?.category, 'CLI_ARGUMENT_SYNTAX');
   assert.match(pathspecMistake?.hint ?? '', /pathspec/i);
 
+  const psFlagMismatch = classifyCliFailure({
+    command: 'node',
+    args: ['-NoProfile', '-Command', 'node -e "1"'],
+    exitCode: 9,
+    stderr: 'node.exe: bad option: -NoProfile'
+  });
+  assert.equal(psFlagMismatch?.category, 'CLI_ARGUMENT_SYNTAX');
+  assert.equal(psFlagMismatch?.circuitBreakable, false);
+  assert.match(psFlagMismatch?.hint ?? '', /PowerShell/i);
+  assert.match(psFlagMismatch?.hint ?? '', /shell:\s*false/i);
+
   // normalizeShellCommandArgs folds stray `"- ..."` bullet argv items into the preceding `-m` message
   // while leaving valid flags, `--` pathspecs, and non-dash pathspecs untouched.
   const repaired = normalizeShellCommandArgs('git', [

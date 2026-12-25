@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "dda",
   "mainBinaryName": "dda-desktop",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "identifier": "com.hmcodex.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -46,6 +46,8 @@
     "resources": {
       "../../packages/harness-model/src": "packages/harness-model/src",
       "../../packages/harness-model/package.json": "packages/harness-model/package.json",
+      "../../packages/harness-core/src": "packages/harness-core/src",
+      "../../packages/harness-core/package.json": "packages/harness-core/package.json",
       "../../runtime/src": "runtime/src",
       "../../runtime/node_modules": "runtime/node_modules",
       "../../runtime/package.json": "runtime/package.json",

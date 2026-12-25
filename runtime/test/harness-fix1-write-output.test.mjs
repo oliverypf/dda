@@ -8,7 +8,8 @@ import { ReadonlyWorkspace } from '../src/plugins/workspace-readonly.mjs';
 import { RuntimeSafetyMonitor, RestrictedWindowsExecutor, CAPABILITIES, EXECUTION_MODES } from '../src/safety-executor.mjs';
 import { LinuxPosixExecutor } from '../src/platform/executor.mjs';
 import { ToolRegistry, TOOL_ERROR_CODES, ToolRegistryError, toolRegistryPlugin } from '../src/tool-registry.mjs';
-import { createExplicitLeaseProvider, registerExecutorTools, pickDeclared } from '../src/controlled-tools.mjs';
+import { createExplicitLeaseProvider, registerExecutorTools, pickDeclared, fitProcessOutputToRegistryBudget } from '../src/controlled-tools.mjs';
+import { MAX_BOUNDED_OUTPUT } from '../src/runtime-safety-monitor.mjs';
 import { textDigest } from '../src/text-patch.mjs';
 import { createTaskProgress } from '../src/task-harness.mjs';
 import { cordisPlugin } from '../src/plugins/cordis-plugin.mjs';
@@ -801,4 +802,100 @@ test('cli-args-and-commands parses --force-resume and --strict-recovery as boole
     assert.equal(argValue('--thread-id'), 't-123');
     assert.equal(argValue('--prompt'), '继续');
   });
+});
+
+test('shell.execute fits JSON-escaped oversized stdout/stderr within ToolRegistry budget instead of throwing TOOL_OUTPUT_AFTER_EFFECT', async () => {
+  const winLine = 'C:\\Users\\User\\hmCodex-local\\desktop\\src-tauri\\target\\x86_64-pc-windows-msvc\\release\\bundle\\nsis\\file.exe\r\n';
+  const rawStdout = winLine.repeat(Math.ceil(MAX_BOUNDED_OUTPUT / winLine.length)).slice(0, MAX_BOUNDED_OUTPUT);
+  const rawStderr = 'warning: sample stderr line\r\n'.repeat(20);
+  const rawOutput = {
+    ok: true,
+    exitCode: 0,
+    signal: null,
+    aborted: false,
+    timedOut: false,
+    truncated: false,
+    stdout: rawStdout,
+    stderr: rawStderr,
+    durationMs: 123,
+    action: 'shell',
+    commandDigest: 'sha256:' + '0'.repeat(64),
+    cwd: 'desktop',
+    timeoutMs: 60000,
+    lease: null
+  };
+  const preSerialized = JSON.stringify(rawOutput);
+  assert.ok(Buffer.byteLength(preSerialized, 'utf8') > MAX_BOUNDED_OUTPUT, 'fixture must exceed registry byte limit after JSON escaping');
+
+  const fitted = fitProcessOutputToRegistryBudget(rawOutput);
+  assert.equal(fitted.truncated, true);
+  assert.ok(fitted.stderr.length > 0, 'stderr should retain budget');
+  assert.ok(Buffer.byteLength(JSON.stringify(fitted), 'utf8') <= MAX_BOUNDED_OUTPUT);
+  assert.ok(JSON.stringify(fitted).length <= MAX_BOUNDED_OUTPUT);
+
+  const registry = new ToolRegistry({ allowSideEffects: true, maxOutputBytes: MAX_BOUNDED_OUTPUT, maxOutputChars: MAX_BOUNDED_OUTPUT });
+  registerExecutorTools(registry, {
+    shell: async () => rawOutput,
+    writeFile: async () => ({ ok: true }),
+    test: async () => rawOutput
+  });
+  const invoked = await registry.invoke('shell.execute', { command: 'powershell', args: ['-Command', 'Get-ChildItem'] });
+  assert.equal(invoked.ok, true);
+  assert.equal(invoked.truncated, true);
+  assert.ok(Buffer.byteLength(JSON.stringify(invoked), 'utf8') <= MAX_BOUNDED_OUTPUT);
+});
+
+test('task-runner returns process-specific guidance for shell.execute TOOL_OUTPUT_AFTER_EFFECT caused by TOOL_OUTPUT_TOO_LARGE', async () => {
+  const registry = new ToolRegistry({ allowSideEffects: true, maxOutputBytes: 64, maxOutputChars: 64 });
+  registry.register({
+    name: 'shell.execute',
+    readOnly: false,
+    inputSchema: {
+      type: 'object',
+      properties: { command: { type: 'string' } },
+      required: ['command'],
+      additionalProperties: false
+    },
+    outputSchema: {
+      type: 'object',
+      properties: { ok: { const: true }, stdout: { type: 'string' } },
+      required: ['ok', 'stdout'],
+      additionalProperties: false
+    },
+    handler: () => ({ ok: true, stdout: 'x'.repeat(200) })
+  });
+  const events = [];
+  const requests = [];
+  const root = new Context();
+  await root.plugin(toolRegistryPlugin(registry));
+  await root.plugin(cordisPlugin((ctx) => ctx.provide('modelProvider', {
+    provider: 'fixture', protocol: 'fixture', model: 'shell-after-effect',
+    async *stream(request) {
+      requests.push(request);
+      if (requests.length === 1) yield { type: 'tool-call', id: 'c1', name: 'shell.execute', arguments: JSON.stringify({ command: 'echo' }) };
+      else yield { type: 'text-delta', text: 'done' };
+      yield { type: 'finish', reason: { kind: requests.length === 1 ? 'tool-calls' : 'stop' } };
+    }
+  }), 'shell-after-effect'));
+  await root.plugin(taskRunnerPlugin);
+  try {
+    await root.taskRunner.run({
+      prompt: 'run command once',
+      workspace: { granted: true, rootLabel: 'f', snapshotDigest: 'sha256:x', entries: [], sections: [] },
+      mode: 'CONTROLLED',
+      onEvent: (event) => events.push(event)
+    });
+    const result = events.find((event) => event.kind === 'tool.result');
+    assert.equal(result.ok, false);
+    assert.equal(result.errorCode, 'TOOL_OUTPUT_AFTER_EFFECT');
+    assert.equal(result.effectApplied, true);
+    assert.equal(result.nextAction, 'NARROW_COMMAND_OUTPUT_DO_NOT_BLINDLY_RERUN');
+    const toolMsg = requests[1].messages.find((message) => message.source?.kind === 'tool');
+    const body = JSON.parse(toolMsg.content[0].content[0].text);
+    assert.equal(body.cause, 'TOOL_OUTPUT_TOO_LARGE');
+    assert.equal(body.nextAction, 'NARROW_COMMAND_OUTPUT_DO_NOT_BLINDLY_RERUN');
+    assert.match(body.message, /Select-Object -First N/);
+  } finally {
+    await root.fiber.dispose();
+  }
 });

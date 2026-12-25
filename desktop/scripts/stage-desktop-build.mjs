@@ -95,10 +95,6 @@ export async function stageDesktopBuild({
   const buildDirectory = await mkdtemp(join(realOutputRoot, `build-${target}-`));
   try {
     await cp(sourceExecutable, join(buildDirectory, 'dda-desktop.exe'), { dereference: true });
-    const siblingServer = join(dirname(sourceExecutable), 'openviking-server.exe');
-    if (await access(siblingServer).then(() => true, () => false)) {
-      await cp(siblingServer, join(buildDirectory, 'openviking-server.exe'), { dereference: true });
-    }
     const junctionSet = new Set(Array.isArray(junctionResources) ? junctionResources : []);
     for (const [source, destination] of resources) {
       const overrideSource = resourceOverrides && typeof resourceOverrides === 'object' ? resourceOverrides[destination] : undefined;

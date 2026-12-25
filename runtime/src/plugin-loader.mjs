@@ -207,9 +207,10 @@ export class DynamicPluginLoader {
   #importer;
   #revocations;
   #revocationProvider;
+  #controlKernel;
   #loaded = new Map();
 
-  constructor({ rootDir, governance, registry, importer = (url) => import(url), revocations, revocationProvider } = {}) {
+  constructor({ rootDir, governance, registry, importer = (url) => import(url), revocations, revocationProvider, controlKernel } = {}) {
     if (!rootDir || !governance || !registry) throw new Error('PLUGIN_LOADER_INVALID');
     this.#rootDir = rootDir;
     this.#governance = governance;
@@ -217,6 +218,7 @@ export class DynamicPluginLoader {
     this.#importer = importer;
     this.#revocations = revocations;
     this.#revocationProvider = revocationProvider;
+    this.#controlKernel = controlKernel;
   }
 
   /**
@@ -293,8 +295,25 @@ export class DynamicPluginLoader {
       throw new Error('PLUGIN_RUNTIME_MANIFEST_MISMATCH');
     }
     this.#registry.register(record.manifest);
+    this.#controlKernel?.registerExtensionDomain?.(`plugin:${pluginId}`, {
+      kind: 'plugin',
+      version: record.manifest?.version ?? '1.0.0',
+      metadata: { entryDigest: actualDigest }
+    });
     this.#loaded.set(pluginId, { plugin, loadedAtMs: Date.now(), entryDigest: actualDigest });
     return plugin;
+  }
+
+  async unload(pluginId, reason = 'PLUGIN_UNLOADED') {
+    const entry = this.#loaded.get(pluginId);
+    this.#loaded.delete(pluginId);
+    const revoked = this.#controlKernel?.revokeExtensionDomain?.(`plugin:${pluginId}`, reason);
+    if (revoked?.cleanupHandlers?.length) {
+      for (const cleanup of revoked.cleanupHandlers) {
+        await Promise.resolve(cleanup()).catch(() => {});
+      }
+    }
+    return { unloaded: Boolean(entry), domainEpoch: revoked?.domainEpoch ?? 0 };
   }
 
   get(pluginId) {

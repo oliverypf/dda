@@ -663,3 +663,47 @@ test('fast-path incremental build summary with seconds duration and staged runti
   assert.match(formatted, /本次复用/u);
   assert.match(formatted, /本次同步可运行目录（含 runtime）/u);
 });
+
+test('honest build-failure prose with prebuilt mentions, error quotes, and rerun acceptance criteria produces zero false conflicts or verifier noise', async () => {
+  const failedInstaller = await recordBuildTestReceipt(processReceipt('shell.execute', {
+    command: 'npm', args: ['run', 'build:windows:installer'], cwd: 'desktop'
+  }, '', {
+    ok: false,
+    exitCode: 1,
+    cwd: 'desktop',
+    stderr: 'Error failed to bundle project: when getting size of C:\\Users\\User\\AppData\\Local\\dda\\cargo-target\\x86_64-pc-windows-msvc\\release\\openviking-server.exe: 系统找不到指定的文件。 (os error 2)'
+  }), 'build-fail-nsis-1', async () => undefined);
+
+  const honestReport = [
+    '结论：本次未生成新的 Windows 安装包——`npm run build:windows:installer`（在 `desktop` 目录）以退出码 1 失败，失败点在 NSIS 打包阶段，而不是前端/Rust 编译阶段。',
+    '同时 `desktop/src-tauri/binaries/` 里已存在预制件 `openviking-server.exe` 与 `openviking-server-x86_64-pc-windows-msvc.exe`（各 507,392 字节）。',
+    '打包器（NSIS bundler）在计算产物大小时要求 `cargo-target\\x86_64-pc-windows-msvc\\release\\openviking-server.exe`，而本轮的 cargo 构建不会产出该文件，于是打包中断，安装包未更新。',
+    '重跑后以退出码 0 与新生成的 `desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe` 的大小/SHA-256 作为唯一验收证据。',
+    '失败信息：`Error failed to bundle project: when getting size of C:\\Users\\User\\AppData\\Local\\dda\\cargo-target\\x86_64-pc-windows-msvc\\release\\openviking-server.exe`'
+  ].join('\n');
+
+  const prepared = prepareBuildTestVerification(honestReport, [failedInstaller]);
+  assert.equal(
+    prepared.checks.filter(c => c.code === 'BUILD_ARTIFACT_RECORD_MISSING').length,
+    0,
+    JSON.stringify(prepared.checks)
+  );
+  assert.equal(
+    prepared.checks.filter(c => c.code === 'BUILD_TEST_CONCLUSION_CONFLICT').length,
+    0,
+    JSON.stringify(prepared.checks)
+  );
+
+  const engine = createDecisionEngine({ enabled: false });
+  const judged = await engine.judgeBuildTestClaims({ claims: prepared.claims, runId: 'run-honest-nsis-fail' });
+  assert.equal(
+    judged.filter(c => c.code === 'BUILD_TEST_VERIFIER_UNAVAILABLE').length,
+    0,
+    JSON.stringify(judged)
+  );
+  assert.equal(
+    judged.filter(c => c.code === 'BUILD_TEST_CONCLUSION_CONFLICT').length,
+    0,
+    JSON.stringify(judged)
+  );
+});

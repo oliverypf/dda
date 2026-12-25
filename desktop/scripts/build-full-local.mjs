@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, createReadStream, existsSync, openSync, readFileSync } from 'node:fs';
-import { copyFile, cp, mkdir, open, readdir, readFile, realpath, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, open, readdir, readFile, realpath, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { projectPaths } from './windows-path.mjs';
@@ -372,32 +372,114 @@ async function syncDirectoryIncremental(srcDir, dstDir) {
   }
 }
 
+const WORKSPACE_MIRROR_HARNESS_PACKAGES = Object.freeze(['harness-model', 'harness-core']);
+
+const isInsideDir = (parent, child) => {
+  const rel = relative(parent, child);
+  return Boolean(rel && !rel.startsWith('..') && !isAbsolute(rel));
+};
+
+async function syncFileIncremental(srcPath, dstPath) {
+  const [srcStat, dstStat] = await Promise.all([
+    stat(srcPath),
+    stat(dstPath).catch(() => undefined)
+  ]);
+  if (dstStat?.isFile()
+    && dstStat.size === srcStat.size
+    && Math.trunc(dstStat.mtimeMs) === Math.trunc(srcStat.mtimeMs)) {
+    return;
+  }
+  await mkdir(dirname(dstPath), { recursive: true });
+  if (dstStat && !dstStat.isFile()) {
+    await rm(dstPath, { recursive: true, force: true, maxRetries: 3 });
+  }
+  await copyFile(srcPath, dstPath);
+  await utimes(dstPath, srcStat.atime, srcStat.mtime).catch(() => {});
+}
+
 export async function syncWorkspaceRuntimeMirror({
   workspaceSourceExecutable,
   workspaceRoot,
-  appVersionFile
+  appVersionFile,
+  prunedNodeModulesDir
 } = {}) {
   if (!workspaceSourceExecutable || !workspaceRoot) return false;
   const workspaceProfileDir = dirname(workspaceSourceExecutable);
   const bundledRuntimeDir = join(workspaceProfileDir, 'runtime');
   const srcRuntimeDir = join(workspaceRoot, 'runtime');
   if (!existsSync(join(srcRuntimeDir, 'src'))) return false;
+
+  const syncedTargets = new Set();
+  const markSynced = (targetPath) => syncedTargets.add(resolve(targetPath));
+
   const dstSrcDir = join(bundledRuntimeDir, 'src');
   await syncDirectoryIncremental(join(srcRuntimeDir, 'src'), dstSrcDir);
-  const pkgPath = join(srcRuntimeDir, 'package.json');
-  if (existsSync(pkgPath)) {
-    const dstPkgPath = join(bundledRuntimeDir, 'package.json');
-    const [srcPkgStat, dstPkgStat] = await Promise.all([
-      stat(pkgPath),
-      stat(dstPkgPath).catch(() => undefined)
-    ]);
-    if (!dstPkgStat?.isFile()
-      || dstPkgStat.size !== srcPkgStat.size
-      || Math.trunc(dstPkgStat.mtimeMs) !== Math.trunc(srcPkgStat.mtimeMs)) {
-      await copyFile(pkgPath, dstPkgPath);
-      await utimes(dstPkgPath, srcPkgStat.atime, srcPkgStat.mtime).catch(() => {});
+  markSynced(dstSrcDir);
+
+  for (const fileName of ['package.json', 'package-lock.json', 'model-config.example.json']) {
+    const srcFile = join(srcRuntimeDir, fileName);
+    if (!existsSync(srcFile)) continue;
+    const dstFile = join(bundledRuntimeDir, fileName);
+    await syncFileIncremental(srcFile, dstFile);
+    markSynced(dstFile);
+  }
+
+  for (const pkg of WORKSPACE_MIRROR_HARNESS_PACKAGES) {
+    const srcPkgRoot = join(workspaceRoot, 'packages', pkg);
+    const dstPkgRoot = join(workspaceProfileDir, 'packages', pkg);
+    const srcPkgSrc = join(srcPkgRoot, 'src');
+    if (existsSync(srcPkgSrc)) {
+      const dstPkgSrc = join(dstPkgRoot, 'src');
+      await syncDirectoryIncremental(srcPkgSrc, dstPkgSrc);
+      markSynced(dstPkgSrc);
+    }
+    const srcPkgJson = join(srcPkgRoot, 'package.json');
+    if (existsSync(srcPkgJson)) {
+      const dstPkgJson = join(dstPkgRoot, 'package.json');
+      await syncFileIncremental(srcPkgJson, dstPkgJson);
+      markSynced(dstPkgJson);
     }
   }
+
+  const tauriRoot = join(workspaceRoot, 'desktop', 'src-tauri');
+  const tauriConfPath = join(tauriRoot, 'tauri.conf.json');
+  if (existsSync(tauriConfPath)) {
+    const parsedConfig = JSON.parse(await readFile(tauriConfPath, 'utf8'));
+    const resources = Object.entries(parsedConfig?.bundle?.resources ?? {});
+    for (const [source, destination] of resources) {
+      if (destination === 'runtime/node_modules') continue;
+      const from = resolve(tauriRoot, source);
+      const to = resolve(workspaceProfileDir, destination);
+      if (!isInsideDir(workspaceProfileDir, to)) continue;
+      if (syncedTargets.has(to)) continue;
+      if (!existsSync(from)) continue;
+      const info = await stat(from).catch(() => undefined);
+      if (!info) continue;
+      if (info.isDirectory()) {
+        await syncDirectoryIncremental(from, to);
+        markSynced(to);
+      } else if (info.isFile()) {
+        await syncFileIncremental(from, to);
+        markSynced(to);
+      }
+    }
+  }
+
+  const dstNodeModules = join(bundledRuntimeDir, 'node_modules');
+  if (!existsSync(dstNodeModules)) {
+    const fallbackModules = (prunedNodeModulesDir && existsSync(prunedNodeModulesDir))
+      ? resolve(prunedNodeModulesDir)
+      : join(srcRuntimeDir, 'node_modules');
+    if (existsSync(fallbackModules)) {
+      await mkdir(bundledRuntimeDir, { recursive: true });
+      try {
+        await symlink(fallbackModules, dstNodeModules, process.platform === 'win32' ? 'junction' : 'dir');
+      } catch {
+        await cp(fallbackModules, dstNodeModules, { recursive: true, dereference: true });
+      }
+    }
+  }
+
   if (typeof appVersionFile === 'string' && appVersionFile && existsSync(appVersionFile)) {
     await copyFile(appVersionFile, join(workspaceProfileDir, 'app-version.txt'));
   }
@@ -463,11 +545,6 @@ export async function syncCargoOutputsToWorkspace({
   const workspaceProfileDir = dirname(workspaceSourceExecutable);
   if (!skipExecutable) {
     await replaceBinary(cargoSourceExecutable, workspaceSourceExecutable);
-
-    const siblingServer = join(cargoProfileDir, 'openviking-server.exe');
-    if (existsSync(siblingServer)) {
-      await replaceBinary(siblingServer, join(workspaceProfileDir, 'openviking-server.exe'));
-    }
   }
 
   const folderSpec = [
@@ -812,25 +889,6 @@ export function buildCompileOnlyTauriConfig({ desktopRoot } = {}) {
     build: { beforeBuildCommand: '' },
     bundle: { active: false, resources: emptyResources }
   });
-}
-
-export async function shouldBuildOpenvikingServer({ desktopRoot, cargoSource, workspaceSource } = {}) {
-  const serverSrc = join(desktopRoot, 'src-tauri', 'src', 'bin', 'openviking-server.rs');
-  const srcStat = await stat(serverSrc).catch(() => undefined);
-  if (!srcStat?.isFile()) return false;
-  const candidates = [
-    cargoSource ? join(dirname(cargoSource), 'openviking-server.exe') : undefined,
-    workspaceSource ? join(dirname(workspaceSource), 'openviking-server.exe') : undefined
-  ].filter(Boolean);
-  let newestExeMtime = -Infinity;
-  for (const exePath of candidates) {
-    const exeStat = await stat(exePath).catch(() => undefined);
-    if (exeStat?.isFile() && exeStat.size > 0 && exeStat.mtimeMs > newestExeMtime) {
-      newestExeMtime = exeStat.mtimeMs;
-    }
-  }
-  if (!Number.isFinite(newestExeMtime)) return true;
-  return srcStat.mtimeMs > newestExeMtime;
 }
 
 function buildCargoToolchainEnvironment({
@@ -1311,18 +1369,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
             console.log(`DDA_BUILD_FAILURE ${JSON.stringify({ version: 1, reason: 'frontend_build_failed', exitCode: frontendResult.exitCode, nextAction: 'inspect_prior_output_before_retry' })}`);
             process.exitCode = frontendResult.exitCode || 1;
           } else {
-            const needOpenviking = await shouldBuildOpenvikingServer({
-              desktopRoot,
-              cargoSource,
-              workspaceSource: source
-            });
-            const bins = needOpenviking ? ['dda-desktop', 'openviking-server'] : ['dda-desktop'];
             process.exitCode = runDirectCargoDesktopBuild({
               desktopRoot,
               workspaceRoot,
               fast,
               cargoTargetDir: cargoBuildTargetDir,
-              bins,
+              bins: ['dda-desktop'],
               offline: !forceOnline,
               useRustLld: true
             });
@@ -1400,7 +1452,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           syncWorkspaceRuntimeMirror({
             workspaceSourceExecutable: source,
             workspaceRoot,
-            appVersionFile
+            appVersionFile,
+            prunedNodeModulesDir: prunedRuntime.nodeModulesDir
           }),
           stageDesktopBuild({
             desktopRoot,

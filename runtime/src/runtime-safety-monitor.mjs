@@ -32,6 +32,9 @@ export const SAFETY_ERROR_CODES = Object.freeze({
   LEASE_INVALID: 'SAFETY_LEASE_INVALID',
   LEASE_EXPIRED: 'SAFETY_LEASE_EXPIRED',
   LEASE_USED: 'SAFETY_LEASE_USED',
+  STALE_EPOCH: 'SAFETY_STALE_EPOCH',
+  LEASE_DIGEST_MISMATCH: 'SAFETY_LEASE_DIGEST_MISMATCH',
+  LEASE_ABORTED: 'SAFETY_LEASE_ABORTED',
   CAPABILITY_DENIED: 'SAFETY_CAPABILITY_DENIED',
   COMMAND_REQUIRED: 'SAFETY_COMMAND_REQUIRED',
   COMMAND_INVALID: 'SAFETY_COMMAND_INVALID',
@@ -601,6 +604,94 @@ const parseNetworkRequest = (request, { maxBodyBytes }) => {
   return { host, port, scheme, method, path, headers, body: request.body };
 };
 
+const normalizeBindingPath = (value) => String(value ?? '')
+  .trim()
+  .replaceAll('\\', '/')
+  .replace(/^\.\//u, '');
+
+const normalizeBindingCwd = (value) => normalizeBindingPath(value).replace(/\/+$/u, '');
+
+const buildLeaseActionBinding = (capability, request) => {
+  if (!isObject(request)) return undefined;
+  if (capability === CAPABILITIES.SHELL || capability === CAPABILITIES.TEST) {
+    try {
+      const parsed = parseCommand(request);
+      return Object.freeze({
+        capability,
+        commandName: parsed.commandName,
+        args: Object.freeze([...parsed.args]),
+        cwd: normalizeBindingCwd(request.cwd)
+      });
+    } catch {
+      return undefined;
+    }
+  }
+  if (capability === CAPABILITIES.NETWORK) {
+    if (typeof request.host !== 'string' || !request.host.trim()) return undefined;
+    const scheme = request.scheme === undefined ? 'https' : String(request.scheme).trim().toLowerCase();
+    const port = Number.isInteger(request.port) ? request.port : (scheme === 'http' ? 80 : 443);
+    const method = request.method === undefined ? 'GET' : String(request.method).trim().toUpperCase();
+    const path = request.path === undefined || request.path === '' ? '/' : String(request.path);
+    const bodyDigest = typeof request.body === 'string' ? digest(request.body) : null;
+    return Object.freeze({
+      capability,
+      host: request.host.trim().toLowerCase(),
+      port,
+      scheme,
+      method,
+      path,
+      bodyDigest
+    });
+  }
+  if (capability === CAPABILITIES.WRITE_FILE) {
+    if (typeof request.path !== 'string' || !request.path.trim()) return undefined;
+    return Object.freeze({
+      capability,
+      path: normalizeBindingPath(request.path),
+      ...(typeof request.content === 'string' ? { contentDigest: digest(request.content) } : {})
+    });
+  }
+  return undefined;
+};
+
+const leaseActionBindingMatches = (binding, request) => {
+  if (!binding) return true;
+  if (!isObject(request)) return false;
+  if (binding.capability === CAPABILITIES.SHELL || binding.capability === CAPABILITIES.TEST) {
+    let parsed;
+    try { parsed = parseCommand(request); } catch { return false; }
+    if (parsed.commandName !== binding.commandName) return false;
+    if (parsed.args.length !== binding.args.length) return false;
+    for (let i = 0; i < binding.args.length; i += 1) {
+      if (parsed.args[i] !== binding.args[i]) return false;
+    }
+    return normalizeBindingCwd(request.cwd) === binding.cwd;
+  }
+  if (binding.capability === CAPABILITIES.NETWORK) {
+    const scheme = request.scheme === undefined ? 'https' : String(request.scheme).trim().toLowerCase();
+    const port = Number.isInteger(request.port) ? request.port : (scheme === 'http' ? 80 : 443);
+    const method = request.method === undefined ? 'GET' : String(request.method).trim().toUpperCase();
+    const path = request.path === undefined || request.path === '' ? '/' : String(request.path);
+    const host = typeof request.host === 'string' ? request.host.trim().toLowerCase() : '';
+    const bodyDigest = typeof request.body === 'string' ? digest(request.body) : null;
+    return host === binding.host
+      && port === binding.port
+      && scheme === binding.scheme
+      && method === binding.method
+      && path === binding.path
+      && bodyDigest === binding.bodyDigest;
+  }
+  if (binding.capability === CAPABILITIES.WRITE_FILE) {
+    if (normalizeBindingPath(request.path) !== binding.path) return false;
+    if (binding.contentDigest !== undefined) {
+      if (typeof request.content !== 'string') return false;
+      if (digest(request.content) !== binding.contentDigest) return false;
+    }
+    return true;
+  }
+  return true;
+};
+
 export class PolicyLease {
   #id;
   #capabilities;
@@ -608,10 +699,23 @@ export class PolicyLease {
   #expiresAt;
   #releaseChannel;
   #used = false;
+  #revoked = false;
+  #revokeCode = undefined;
   #networkTargets = [];
+  #runId;
+  #leaseRecordId;
+  #operationId;
+  #requestDigest;
+  #epochTuple;
+  #actionBinding;
+  #actionCap;
+  #controlKernel;
+  #signal;
 
   constructor({
-    capabilities, commands, networkTargets, expiresAt, monitorId, releaseChannel, [LEASE_FACTORY]: factory
+    capabilities, commands, networkTargets, expiresAt, monitorId, releaseChannel,
+    runId, leaseRecordId, operationId, requestDigest, epochTuple, actionBinding,
+    actionCap, controlKernel, signal, [LEASE_FACTORY]: factory
   } = {}) {
     if (factory !== LEASE_FACTORY) fail(SAFETY_ERROR_CODES.LEASE_INVALID);
     this.#id = `lease-${randomUUID()}`;
@@ -623,6 +727,15 @@ export class PolicyLease {
     this.#releaseChannel = typeof releaseChannel === 'string' && releaseChannel.trim()
       ? releaseChannel.trim().slice(0, 80)
       : DEFAULT_RELEASE_CHANNEL;
+    this.#runId = typeof runId === 'string' && runId.trim() ? runId.trim().slice(0, 200) : undefined;
+    this.#leaseRecordId = typeof leaseRecordId === 'string' && leaseRecordId.trim() ? leaseRecordId.trim().slice(0, 200) : undefined;
+    this.#operationId = typeof operationId === 'string' && operationId.trim() ? operationId.trim().slice(0, 200) : undefined;
+    this.#requestDigest = typeof requestDigest === 'string' && requestDigest.trim() ? requestDigest.trim().slice(0, 128) : undefined;
+    this.#epochTuple = epochTuple && typeof epochTuple === 'object' ? Object.freeze({ ...epochTuple }) : undefined;
+    this.#actionBinding = actionBinding;
+    this.#actionCap = actionCap;
+    this.#controlKernel = controlKernel;
+    this.#signal = signal;
   }
 
   #monitorId;
@@ -630,10 +743,22 @@ export class PolicyLease {
   get id() { return this.#id; }
   get expiresAt() { return this.#expiresAt; }
   get consumed() { return this.#used; }
+  get revoked() { return this.#revoked; }
   get capabilities() { return [...this.#capabilities]; }
   get commands() { return [...this.#commands]; }
   get networkTargets() { return clone(this.#networkTargets); }
   get releaseChannel() { return this.#releaseChannel; }
+  get runId() { return this.#runId; }
+  get leaseRecordId() { return this.#leaseRecordId; }
+  get operationId() { return this.#operationId; }
+  get requestDigest() { return this.#requestDigest; }
+  get epochTuple() { return this.#epochTuple; }
+
+  bindLeaseRecordId(recordId) {
+    if (!this.#leaseRecordId && typeof recordId === 'string' && recordId.trim()) {
+      this.#leaseRecordId = recordId.trim().slice(0, 200);
+    }
+  }
 
   allows(capability, commandName = undefined) {
     if (!this.#capabilities.has(capability)) return false;
@@ -645,20 +770,104 @@ export class PolicyLease {
     return networkTargetAllows(this.#networkTargets, request);
   }
 
+  /**
+   * Synchronous last-microsecond gate invoked immediately before an OS effect
+   * (`spawn`, `writeFile`/`rename`, or `fetch`).
+   */
+  assertLiveBeforeEffect({ signal } = {}) {
+    if (this.#revoked) fail(this.#revokeCode ?? SAFETY_ERROR_CODES.STALE_EPOCH);
+    if (signal?.aborted || this.#signal?.aborted) {
+      this.#revoked = true;
+      this.#revokeCode = SAFETY_ERROR_CODES.LEASE_ABORTED;
+      if (this.#controlKernel && this.#actionCap) {
+        this.#controlKernel.revokeActionCap?.(this.#actionCap, SAFETY_ERROR_CODES.LEASE_ABORTED);
+      }
+      fail(SAFETY_ERROR_CODES.LEASE_ABORTED);
+    }
+    if (this.#controlKernel && this.#actionCap) {
+      try {
+        this.#controlKernel.assertCapStillLive(this.#actionCap, { aborted: false });
+      } catch (error) {
+        const code = typeof error?.code === 'string' && error.code ? error.code : SAFETY_ERROR_CODES.STALE_EPOCH;
+        this.#revoked = true;
+        this.#revokeCode = code;
+        fail(code);
+      }
+    }
+    return true;
+  }
+
   [LEASE_OWNER](monitorId) {
     return this.#monitorId === monitorId;
   }
 
-  [LEASE_CLAIM](capability, commandName = undefined) {
+  [LEASE_CLAIM](capability, commandName = undefined, claimContext = {}) {
+    if (this.#revoked) fail(this.#revokeCode ?? SAFETY_ERROR_CODES.LEASE_USED);
     if (this.#used) fail(SAFETY_ERROR_CODES.LEASE_USED);
     if (Date.now() >= this.#expiresAt) fail(SAFETY_ERROR_CODES.LEASE_EXPIRED);
+    const aborted = Boolean(claimContext?.signal?.aborted || this.#signal?.aborted);
+    if (aborted) {
+      this.#revoked = true;
+      this.#revokeCode = SAFETY_ERROR_CODES.LEASE_ABORTED;
+      if (this.#controlKernel && this.#actionCap) {
+        this.#controlKernel.revokeActionCap?.(this.#actionCap, SAFETY_ERROR_CODES.LEASE_ABORTED);
+      }
+      fail(SAFETY_ERROR_CODES.LEASE_ABORTED);
+    }
     if (!this.allows(capability, commandName)) fail(SAFETY_ERROR_CODES.CAPABILITY_DENIED);
+    if (this.#requestDigest && claimContext?.requestDigest && this.#requestDigest !== claimContext.requestDigest) {
+      this.#revoked = true;
+      this.#revokeCode = SAFETY_ERROR_CODES.LEASE_DIGEST_MISMATCH;
+      if (this.#controlKernel && this.#actionCap) {
+        this.#controlKernel.revokeActionCap?.(this.#actionCap, SAFETY_ERROR_CODES.LEASE_DIGEST_MISMATCH);
+      }
+      fail(SAFETY_ERROR_CODES.LEASE_DIGEST_MISMATCH);
+    }
+    if (this.#actionBinding && isObject(claimContext?.request) && !leaseActionBindingMatches(this.#actionBinding, claimContext.request)) {
+      this.#revoked = true;
+      this.#revokeCode = SAFETY_ERROR_CODES.LEASE_DIGEST_MISMATCH;
+      if (this.#controlKernel && this.#actionCap) {
+        this.#controlKernel.revokeActionCap?.(this.#actionCap, SAFETY_ERROR_CODES.LEASE_DIGEST_MISMATCH);
+      }
+      fail(SAFETY_ERROR_CODES.LEASE_DIGEST_MISMATCH);
+    }
+    if (this.#controlKernel && this.#actionCap) {
+      try {
+        this.#controlKernel.redeemActionCap(this.#actionCap, {
+          requestDigest: claimContext?.requestDigest ?? this.#requestDigest,
+          aborted
+        });
+      } catch (error) {
+        const code = typeof error?.code === 'string' && error.code ? error.code : SAFETY_ERROR_CODES.STALE_EPOCH;
+        this.#revoked = true;
+        this.#revokeCode = code;
+        fail(code);
+      }
+    }
     this.#used = true;
-    return { id: this.#id, expiresAt: this.#expiresAt, releaseChannel: this.#releaseChannel };
+    return {
+      id: this.#id,
+      expiresAt: this.#expiresAt,
+      releaseChannel: this.#releaseChannel,
+      ...(this.#runId ? { runId: this.#runId } : {}),
+      ...(this.#leaseRecordId ? { leaseRecordId: this.#leaseRecordId } : {}),
+      ...(this.#operationId ? { operationId: this.#operationId } : {}),
+      ...(this.#requestDigest ? { requestDigest: this.#requestDigest } : {}),
+      ...(this.#epochTuple ? { epochTuple: this.#epochTuple } : {})
+    };
   }
 
   toJSON() {
-    return { id: this.#id, expiresAt: this.#expiresAt, consumed: this.#used, capabilities: this.capabilities };
+    return {
+      id: this.#id,
+      expiresAt: this.#expiresAt,
+      consumed: this.#used,
+      capabilities: this.capabilities,
+      ...(this.#runId ? { runId: this.#runId } : {}),
+      ...(this.#operationId ? { operationId: this.#operationId } : {}),
+      ...(this.#requestDigest ? { requestDigest: this.#requestDigest } : {}),
+      ...(this.#epochTuple ? { epochTuple: this.#epochTuple } : {})
+    };
   }
 }
 
@@ -731,6 +940,7 @@ export class RuntimeSafetyMonitor {
     const ttl = options.ttlMs ?? options.expiresInMs ?? 60 * 1000;
     if (!Number.isInteger(ttl) || ttl < 1 || ttl > this.#maxLeaseMs) fail(SAFETY_ERROR_CODES.INVALID_OPTIONS, 'ttlMs');
     const expiresAt = Date.now() + ttl;
+    const actionBinding = options.bindRequest ? buildLeaseActionBinding(capabilities[0], options.bindRequest) : undefined;
     return new PolicyLease({
       capabilities,
       commands,
@@ -738,6 +948,15 @@ export class RuntimeSafetyMonitor {
       expiresAt,
       monitorId: this.#id,
       releaseChannel: this.#releaseChannel,
+      runId: options.runId,
+      leaseRecordId: options.leaseRecordId,
+      operationId: options.operationId,
+      requestDigest: options.requestDigest,
+      epochTuple: options.epochTuple,
+      actionBinding,
+      actionCap: options.actionCap,
+      controlKernel: options.controlKernel,
+      signal: options.signal,
       [LEASE_FACTORY]: LEASE_FACTORY
     });
   }
@@ -791,8 +1010,13 @@ export class RuntimeSafetyMonitor {
     return { root, path: relativeCandidate, absolutePath: candidate, exists: false, parent };
   }
 
-  async authorize(action, request = {}, lease = undefined) {
+  async authorize(action, request = {}, lease = undefined, options = {}) {
     const normalizedAction = normalizeAction(action);
+    const claimContext = {
+      request,
+      requestDigest: options?.requestDigest,
+      signal: options?.signal
+    };
     // The sole execution mode grants no authority by itself. Every
     // state-changing or process-starting operation still needs a
     // one-shot lease so the caller can audit exactly what was approved.
@@ -802,7 +1026,7 @@ export class RuntimeSafetyMonitor {
       const path = await this.canonicalPath(request.path, { forWrite: true });
       if (typeof request.content !== 'string') fail(SAFETY_ERROR_CODES.CONTENT_INVALID);
       if (Buffer.byteLength(request.content, 'utf8') > this.#maxFileBytes) fail(SAFETY_ERROR_CODES.CONTENT_TOO_LARGE);
-      const claim = lease[LEASE_CLAIM](CAPABILITIES.WRITE_FILE);
+      const claim = lease[LEASE_CLAIM](CAPABILITIES.WRITE_FILE, undefined, claimContext);
       return { action: normalizedAction, capability: CAPABILITIES.WRITE_FILE, path, lease: claim };
     }
     if (normalizedAction === ACTIONS.NETWORK) {
@@ -810,7 +1034,7 @@ export class RuntimeSafetyMonitor {
       if (!networkTargetAllows(this.#networkTargets, target) || !lease.allowsNetworkTarget(target)) {
         fail(SAFETY_ERROR_CODES.NETWORK_NOT_ALLOWED);
       }
-      const claim = lease[LEASE_CLAIM](CAPABILITIES.NETWORK);
+      const claim = lease[LEASE_CLAIM](CAPABILITIES.NETWORK, undefined, claimContext);
       return { action: normalizedAction, capability: CAPABILITIES.NETWORK, target, lease: claim };
     }
     const command = parseCommand(request);
@@ -821,7 +1045,7 @@ export class RuntimeSafetyMonitor {
     }
     // A supplied lease always has one-shot semantics, including allowlisted
     // commands. A lease with an empty command list is an explicit wildcard.
-    claim = lease[LEASE_CLAIM](capabilityFor(normalizedAction), command.commandName);
+    claim = lease[LEASE_CLAIM](capabilityFor(normalizedAction), command.commandName, claimContext);
     const cwd = request.cwd === undefined ? await this.canonicalPath('', { allowEmpty: true }) : await this.canonicalPath(request.cwd, { allowEmpty: true });
     return { action: normalizedAction, capability: capabilityFor(normalizedAction), command, cwd, lease: claim };
   }

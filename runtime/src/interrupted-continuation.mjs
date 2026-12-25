@@ -1,4 +1,10 @@
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm';
+import {
+  HARNESS_ASYNC_EVENT_KINDS,
+  TOOL_INTERRUPTED_ERROR_CODE,
+  TOOL_INTERRUPTED_OUTCOME_CLASS
+} from '../../packages/harness-model/src/index.mjs';
+import { projectPairedTranscript } from '../../packages/harness-core/src/control-kernel.mjs';
 import { createContextCompactor, estimateMessagesChars } from './context-compaction.mjs';
 
 export const INTERRUPTED_CONTINUATION_MARKER = 'HOST_INTERRUPTED_TASK_CONTINUATION';
@@ -128,60 +134,22 @@ const stripImagesAndOptionalReasoning = (message, { stripReasoning = false } = {
   return cloned;
 };
 
-const balanceToolCallTranscript = (rawMessages) => {
-  const messages = Array.isArray(rawMessages) ? rawMessages : [];
-  const balanced = [];
-  const interruptedToolCalls = [];
+export const projectPairedContinuationTranscript = (
+  rawMessages,
+  { synthesizeUnmatchedTrailing = false } = {}
+) => projectPairedTranscript(rawMessages, {
+  synthesizeUnmatchedTrailing,
+  maxInterruptedCalls: MAX_INTERRUPTED_CALLS,
+  describeTarget: (name, args) => describeToolCallTarget(name, args),
+  createToolResult: ({ callId, payload }) => createToolResultMessage({
+    callId,
+    isError: true,
+    content: [{ type: 'text', text: JSON.stringify(payload) }]
+  })
+});
 
-  for (let i = 0; i < messages.length; i += 1) {
-    const msg = messages[i];
-    if (!msg || typeof msg !== 'object') continue;
-    const blocks = Array.isArray(msg.content) ? msg.content : [];
-
-    if (msg.role === 'assistant') {
-      const toolCalls = blocks.filter((b) => b?.type === 'tool-call' && typeof b.id === 'string' && b.id);
-      if (toolCalls.length === 0) {
-        balanced.push(msg);
-        continue;
-      }
-      const expectedIds = new Set(toolCalls.map((tc) => tc.id));
-      const matchedIds = new Set();
-      const followUps = [];
-      let j = i + 1;
-      while (j < messages.length && messages[j]?.role !== 'assistant') {
-        const candidate = messages[j];
-        const tr = extractToolResultBlock(candidate);
-        if (tr) {
-          if (expectedIds.has(tr.toolCallId)) {
-            matchedIds.add(tr.toolCallId);
-            followUps.push(candidate);
-          }
-        } else {
-          followUps.push(candidate);
-        }
-        j += 1;
-      }
-      if (matchedIds.size === expectedIds.size) {
-        balanced.push(msg, ...followUps);
-      } else {
-        for (const tc of toolCalls) {
-          if (!matchedIds.has(tc.id) && interruptedToolCalls.length < MAX_INTERRUPTED_CALLS) {
-            const parsed = safeParseJson(tc.arguments);
-            interruptedToolCalls.push(describeToolCallTarget(String(tc.name ?? 'tool'), parsed));
-          }
-        }
-      }
-      i = j - 1;
-      continue;
-    }
-
-    // Drop orphan tool-result messages that do not belong to a preceding assistant tool-call
-    if (msg.role === 'tool' || extractToolResultBlock(msg)) continue;
-    balanced.push(msg);
-  }
-
-  return { messages: balanced, interruptedToolCalls };
-};
+export const balanceToolCallTranscript = (rawMessages, options = {}) =>
+  projectPairedContinuationTranscript(rawMessages, options);
 
 const shrinkOversizedToolOutputs = (messages, maxOutputChars) => {
   for (const msg of messages) {
@@ -210,16 +178,19 @@ export const sanitizeMessagesForContinuation = (
   {
     maxMessages = MAX_CONTINUATION_MESSAGES,
     maxChars = MAX_CONTINUATION_CHARS,
-    stripReasoning = false
+    stripReasoning = false,
+    synthesizeUnmatchedTrailing = false
   } = {}
 ) => {
   if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
-    return { messages: [], interruptedToolCalls: [], compacted: false };
+    return { messages: [], interruptedToolCalls: [], synthesizedCallIds: [], compacted: false };
   }
   const cleaned = rawMessages
     .map((msg) => stripImagesAndOptionalReasoning(msg, { stripReasoning }))
     .filter(Boolean);
-  const { messages, interruptedToolCalls } = balanceToolCallTranscript(cleaned);
+  const { messages, interruptedToolCalls, synthesizedCallIds } = balanceToolCallTranscript(cleaned, {
+    synthesizeUnmatchedTrailing
+  });
   let compacted = false;
 
   const fits = () => messages.length <= maxMessages && estimateMessagesChars(messages) <= maxChars
@@ -263,9 +234,9 @@ export const sanitizeMessagesForContinuation = (
   if (!fits()) {
     // Last-resort safeguard: keep head user messages and tail balanced messages only if they fit;
     // otherwise drop transcript and rely on structured handoffSummary.
-    return { messages: [], interruptedToolCalls, compacted: true };
+    return { messages: [], interruptedToolCalls, synthesizedCallIds, compacted: true };
   }
-  return { messages, interruptedToolCalls, compacted };
+  return { messages, interruptedToolCalls, synthesizedCallIds, compacted };
 };
 
 const extractFailureSnippet = (parsedOut) => {
@@ -349,6 +320,16 @@ const collectObservationsFromMessages = (messages = []) => {
     const req = call.args;
     const ok = !tr.isError && parsedOut?.ok !== false;
     const errorCode = cleanInline(parsedOut?.errorCode ?? (tr.isError ? 'TOOL_ERROR' : ''), 64);
+
+    if (errorCode === TOOL_INTERRUPTED_ERROR_CODE || parsedOut?.interrupted === true) {
+      const targetDesc = describeToolCallTarget(toolName, req);
+      pushBoundedUnique(
+        failedAttempts,
+        cleanInline(`${targetDesc}: ${TOOL_INTERRUPTED_ERROR_CODE} (${TOOL_INTERRUPTED_OUTCOME_CLASS})`, 220),
+        MAX_FAILED_ATTEMPTS
+      );
+      continue;
+    }
 
     if (['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'diagram.build', 'diagram.patch', 'drama.build', 'drama.patch'].includes(toolName)) {
       const targetPath = normalizePath(parsedOut?.path ?? req.path);
@@ -625,6 +606,9 @@ export const fallbackHandoffFromTrajectory = ({
   const commands = [];
   const directories = [];
   const failedAttempts = [];
+  const requestedCalls = new Map();
+  const completedCallIds = new Set();
+  const explicitInterruptedCalls = [];
   let maxRound = 0;
   let toolCallCount = 0;
   let detectedFailureCode = failureCode;
@@ -634,7 +618,14 @@ export const fallbackHandoffFromTrajectory = ({
     const p = unwrapEventPayload(event);
     if (Number.isInteger(p.round) && p.round > maxRound) maxRound = p.round;
 
-    if (event.kind === 'TaskRunFailed' && !detectedFailureCode) {
+    if (event.kind === HARNESS_ASYNC_EVENT_KINDS.TOOL_CALL_CANCEL_MARKED) {
+      for (const item of Array.isArray(p.interruptedToolCalls) ? p.interruptedToolCalls : []) {
+        const cleaned = cleanInline(item, 180);
+        if (cleaned && !explicitInterruptedCalls.includes(cleaned) && explicitInterruptedCalls.length < MAX_INTERRUPTED_CALLS) {
+          explicitInterruptedCalls.push(cleaned);
+        }
+      }
+    } else if (event.kind === 'TaskRunFailed' && !detectedFailureCode) {
       detectedFailureCode = cleanInline(p.code ?? p.errorCode ?? 'RUNTIME_ERROR', 96);
     } else if (event.kind === 'TaskFileWritten' && typeof p.path === 'string' && p.path.trim()) {
       const targetPath = normalizePath(p.path);
@@ -668,6 +659,9 @@ export const fallbackHandoffFromTrajectory = ({
       toolCallCount += 1;
       const name = cleanInline(p.name, 80);
       if (!name) continue;
+      if (typeof p.id === 'string' && p.id) {
+        requestedCalls.set(p.id, describeToolCallTarget(name, p));
+      }
       if ((name === 'shell.execute' || name === 'test.execute') && typeof p.command === 'string' && p.command.trim()) {
         const cmdLine = cleanInline([p.command, ...(Array.isArray(p.args) ? p.args : [])].filter(Boolean).join(' '), 200);
         const cwd = normalizePath(p.cwd) || '.';
@@ -693,11 +687,14 @@ export const fallbackHandoffFromTrajectory = ({
           if (dir) pushBoundedUnique(directories, dir, MAX_DIRECTORIES, (d) => d.toLowerCase());
         }
       }
-    } else if (event.kind === 'ToolInvocationCompleted' && p.ok === false) {
-      const name = cleanInline(p.name || 'tool', 80);
-      const code = cleanInline(p.errorCode || 'FAILED', 64);
-      const detail = cleanInline(p.failureSummary || p.message || '', 120);
-      pushBoundedUnique(failedAttempts, cleanInline(`${name}: ${code}${detail ? ` (${detail})` : ''}`, 220), MAX_FAILED_ATTEMPTS);
+    } else if (event.kind === 'ToolInvocationCompleted') {
+      if (typeof p.id === 'string' && p.id) completedCallIds.add(p.id);
+      if (p.ok === false) {
+        const name = cleanInline(p.name || 'tool', 80);
+        const code = cleanInline(p.errorCode || 'FAILED', 64);
+        const detail = cleanInline(p.failureSummary || p.message || '', 120);
+        pushBoundedUnique(failedAttempts, cleanInline(`${name}: ${code}${detail ? ` (${detail})` : ''}`, 220), MAX_FAILED_ATTEMPTS);
+      }
     }
   }
 
@@ -721,6 +718,16 @@ export const fallbackHandoffFromTrajectory = ({
   );
   if (!hasAnySignal) return undefined;
 
+  const interruptedToolCalls = [...explicitInterruptedCalls];
+  if (detectedFailureCode) {
+    for (const [id, desc] of requestedCalls.entries()) {
+      if (completedCallIds.has(id) || blockedIds.has(id)) continue;
+      if (!interruptedToolCalls.includes(desc) && interruptedToolCalls.length < MAX_INTERRUPTED_CALLS) {
+        interruptedToolCalls.push(desc);
+      }
+    }
+  }
+
   return {
     originalGoal: cleanMultiline(promptText).slice(0, MAX_GOAL_CHARS),
     failure: {
@@ -736,7 +743,7 @@ export const fallbackHandoffFromTrajectory = ({
     inspections: [...inspections.values()],
     directories: directories.reverse(),
     failedAttempts,
-    interruptedToolCalls: [],
+    interruptedToolCalls,
     progressNotes,
     ...(lastReasoning ? { lastReasoning } : {})
   };

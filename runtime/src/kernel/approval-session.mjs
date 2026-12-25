@@ -249,6 +249,7 @@ export const createApprovalSession = (deps) => {
 
   const coordinator = () => deps.coordinator();
   const executionState = () => deps.executionState();
+  const controlKernel = () => (typeof deps.controlKernel === 'function' ? deps.controlKernel() : deps.controlKernel);
 
   const maybeReleaseCoordinator = async (callerHolds) => {
     try {
@@ -282,6 +283,28 @@ export const createApprovalSession = (deps) => {
     void (async () => {
       try {
         const approved = state === 'APPROVED';
+        const kernel = controlKernel();
+        if (approved && pending.descriptor && kernel) {
+          const liveCheck = kernel.checkDescriptor(pending.descriptor, {
+            sourceKind: 'approval_settle',
+            reasonCode: 'APPROVAL_SETTLED_AFTER_EPOCH_CHANGE'
+          });
+          if (!liveCheck.live) {
+            if (pending.context?.approval) {
+              await executionState().transition(pending.context.approval.recordId, 'CANCELLED', { reason: 'APPROVAL_STALE_EPOCH' }).catch(() => {});
+            }
+            if (pending.context?.intent) {
+              await executionState().transition(pending.context.intent.recordId, 'REJECTED', { reason: 'APPROVAL_STALE_EPOCH' }).catch(() => {});
+            }
+            targetContexts.delete(pending.requestDigest);
+            await maybeReleaseCoordinator(true);
+            emitResolved(pending, requestId, 'CANCELLED');
+            pending.cellOpSink?.markTerminal('CANCELLED');
+            pending.cellOpSink?.onApprovalSettled('CANCELLED');
+            pending.resolve(false);
+            return;
+          }
+        }
         const decisionReason = approved ? 'USER_APPROVED' : state === 'EXPIRED' ? 'APPROVAL_EXPIRED' : 'USER_DECLINED';
         if (pending.context?.approval) {
           await executionState().transition(pending.context.approval.recordId, approved ? 'APPROVED' : state === 'EXPIRED' ? 'EXPIRED' : 'DECLINED', { reason: decisionReason });
@@ -398,6 +421,7 @@ export const createApprovalSession = (deps) => {
 
   const settleCellEnd = async (cellId) => {
     if (!cellId) return;
+    controlKernel()?.advanceScopeEpoch?.(cellId, 'CELL_ENDED_BEFORE_DECISION');
     const matches = [...pendingApprovals.entries()].filter(([, pending]) => pending.cellId === cellId && pending.settled !== true);
     for (const [requestId, pending] of matches) {
       if (!claim(pending, requestId)) continue;
@@ -508,6 +532,10 @@ export const createApprovalSession = (deps) => {
       resolve: resolveApproval,
       timer: undefined,
       requestDigest,
+      descriptor: controlKernel()?.issueDescriptor?.({
+        kind: 'approval',
+        scopeId: cellId ?? subagentId ?? null
+      }),
       context: undefined,
       cellId,
       subagentId,
@@ -564,9 +592,19 @@ export const createApprovalSession = (deps) => {
 
     const checkpoint = async (label) => {
       if (typeof deps.hooks?.afterAwait === 'function') await deps.hooks.afterAwait(label);
-      if (!cellId || !gate.isClosed(cellId)) return false;
-      await rollbackClosed();
-      return true;
+      const kernel = controlKernel();
+      const staleByEpoch = Boolean(
+        pending.descriptor && kernel
+        && !kernel.checkDescriptor(pending.descriptor, {
+          sourceKind: 'approval_setup',
+          reasonCode: `APPROVAL_STALE_AT_${String(label).toUpperCase()}`
+        }).live
+      );
+      if (staleByEpoch || (cellId && gate.isClosed(cellId))) {
+        await rollbackClosed();
+        return true;
+      }
+      return false;
     };
 
     try {
@@ -997,8 +1035,10 @@ export const createApprovalSession = (deps) => {
     async failAllPending() {
       const pendingList = [...pendingApprovals.values()];
       pendingApprovals.clear();
+      const kernel = controlKernel();
       const stateStore = executionState();
       for (const pending of pendingList) {
+        if (pending.cellId) kernel?.advanceScopeEpoch?.(pending.cellId, 'RUN_TERMINATED');
         clearTimeout(pending.timer);
         if (!pending.settled) {
           pending.settled = true;

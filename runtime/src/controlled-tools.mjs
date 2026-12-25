@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { dirname as dirnamePath, isAbsolute, resolve as resolvePath, relative as relativePath, sep as pathSep } from 'node:path';
-import { CAPABILITIES, EXECUTION_MODES, MAX_BOUNDED_OUTPUT, SAFETY_ERROR_CODES, SafetyError, commandMatches, parseCommand } from './runtime-safety-monitor.mjs';
+import { CAPABILITIES, EXECUTION_MODES, MAX_BOUNDED_OUTPUT, SAFETY_ERROR_CODES, SafetyError, boundOutput, commandMatches, parseCommand } from './runtime-safety-monitor.mjs';
 import { currentAccessMode } from './filesystem-access.mjs';
 import { FULL_ACCESS_PATH_GUIDANCE, BUILD_EXECUTION_GUIDANCE } from './access-mode-instructions.mjs';
 import { BINARY_INSPECTION_GUIDANCE } from './binary-inspection-contract.mjs';
@@ -19,6 +19,7 @@ import {
 import { applyTextPatch, MAX_PATCH_TEXT, MAX_PATCH_FILE_BYTES, TextPatchError, textDigest, unifiedTextDiff } from './text-patch.mjs';
 import { checkEditedFileSyntax } from './code-syntax-check.mjs';
 import { RestrictedWindowsExecutor } from './restricted-windows-executor.mjs';
+import { executionDigest } from './execution-state-store.mjs';
 import { canonicalJson } from './model-tool-calls.mjs';
 
 const MAX_COMMAND_LENGTH = 4096;
@@ -39,6 +40,67 @@ export const pickDeclared = (value, schema) => {
     if (Object.prototype.hasOwnProperty.call(value, key)) picked[key] = value[key];
   }
   return picked;
+};
+
+/** Ensure serialized process output (including JSON escaping and envelope) fits ToolRegistry limits. */
+export const fitProcessOutputToRegistryBudget = (output, { maxBytes = MAX_BOUNDED_OUTPUT, maxChars = MAX_BOUNDED_OUTPUT } = {}) => {
+  if (!output || typeof output !== 'object' || Array.isArray(output)) return output;
+  const initial = JSON.stringify(output);
+  if (Buffer.byteLength(initial, 'utf8') <= maxBytes && initial.length <= maxChars) return output;
+  const rawStdout = typeof output.stdout === 'string' ? output.stdout : '';
+  const rawStderr = typeof output.stderr === 'string' ? output.stderr : '';
+  const envelopeBase = { ...output, stdout: '', stderr: '', truncated: true };
+  const envelopeSerialized = JSON.stringify(envelopeBase);
+  const envBytes = Buffer.byteLength(envelopeSerialized, 'utf8');
+  const envChars = envelopeSerialized.length;
+  if (envBytes >= maxBytes || envChars >= maxChars) {
+    return envelopeBase;
+  }
+  const availBytes = Math.max(0, maxBytes - envBytes - Math.min(512, Math.floor((maxBytes - envBytes) / 4)));
+  const availChars = Math.max(0, maxChars - envChars - Math.min(512, Math.floor((maxChars - envChars) / 4)));
+  if (availBytes <= 0 || availChars <= 0) {
+    return envelopeBase;
+  }
+  const stdoutBytes = Buffer.byteLength(rawStdout, 'utf8');
+  const stderrBytes = Buffer.byteLength(rawStderr, 'utf8');
+  const totalRawBytes = stdoutBytes + stderrBytes;
+  const share = (len, budget) => {
+    if (len === 0 || totalRawBytes === 0) return 0;
+    const proportional = Math.floor((budget * len) / totalRawBytes);
+    const minFloor = Math.min(128, budget);
+    return Math.min(budget, Math.max(proportional, totalRawBytes === len ? budget : minFloor));
+  };
+  let outByteCap = share(stdoutBytes, availBytes);
+  let errByteCap = rawStderr ? Math.max(0, availBytes - outByteCap) : 0;
+  if (rawStderr && errByteCap === 0 && availBytes >= 2) {
+    errByteCap = Math.min(128, Math.floor(availBytes / 2));
+    outByteCap = availBytes - errByteCap;
+  }
+  let outCharCap = share(stdoutBytes, availChars);
+  let errCharCap = rawStderr ? Math.max(0, availChars - outCharCap) : 0;
+  if (rawStderr && errCharCap === 0 && availChars >= 2) {
+    errCharCap = Math.min(128, Math.floor(availChars / 2));
+    outCharCap = availChars - errCharCap;
+  }
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const bOut = outByteCap > 0 && outCharCap > 0
+      ? boundOutput(rawStdout, { maxOutputBytes: outByteCap, maxOutputChars: outCharCap, strategy: 'head-tail' })
+      : { text: '' };
+    const bErr = errByteCap > 0 && errCharCap > 0
+      ? boundOutput(rawStderr, { maxOutputBytes: errByteCap, maxOutputChars: errCharCap, strategy: 'head-tail' })
+      : { text: '' };
+    const candidate = { ...output, stdout: bOut.text, stderr: bErr.text, truncated: true };
+    const serialized = JSON.stringify(candidate);
+    const actualBytes = Buffer.byteLength(serialized, 'utf8');
+    const actualChars = serialized.length;
+    if (actualBytes <= maxBytes && actualChars <= maxChars) return candidate;
+    const ratio = Math.min(0.9, Math.min(maxBytes / actualBytes, maxChars / actualChars) * 0.95);
+    outByteCap = Math.floor(outByteCap * ratio);
+    errByteCap = Math.floor(errByteCap * ratio);
+    outCharCap = Math.floor(outCharCap * ratio);
+    errCharCap = Math.floor(errCharCap * ratio);
+  }
+  return envelopeBase;
 };
 
 const APPLIED_WRITES_LIMIT = 64;
@@ -899,7 +961,7 @@ export const assessRequestRisk = ({ capability, request = {}, workspaceRoot, acc
  * model never receives this callback or a lease object; the host decides
  * whether an explicitly approved capability may get one one-shot lease.
  */
-export const createExplicitLeaseProvider = ({ monitor, capabilities = [], commands = [], strictCommands = false, networkTargets = [], ttlMs, requestApproval, gateDecisionFor, onLeaseIssued, getWorkspaceAccessMode } = {}) => {
+export const createExplicitLeaseProvider = ({ monitor, capabilities = [], commands = [], strictCommands = false, networkTargets = [], ttlMs, requestApproval, gateDecisionFor, onLeaseIssued, getWorkspaceAccessMode, controlKernel, runId } = {}) => {
   const approvedCapabilities = new Set(normalizeList(capabilities));
   const approvedCommands = normalizeList(commands);
   const enforceStrictCommands = strictCommands === true;
@@ -1011,14 +1073,34 @@ export const createExplicitLeaseProvider = ({ monitor, capabilities = [], comman
     }
     const oneShotOutside = outside && sessionCommand.commandName
       && (jevAllowedOutside || fullAccessAllowedOutside || askForOutsideCommand);
+    let narrowedCommand;
+    if (capability === CAPABILITIES.SHELL || capability === CAPABILITIES.TEST) {
+      try { narrowedCommand = parseCommand(request)?.commandName; } catch { narrowedCommand = undefined; }
+    }
     const leaseCommands = oneShotOutside
       ? [sessionCommand.commandName]
-      : approvedCommands;
+      : narrowedCommand
+        ? [narrowedCommand]
+        : approvedCommands;
+    const requestDigest = executionDigest({ capability, request });
+    const scopeId = typeof context?.cellId === 'string' && context.cellId
+      ? context.cellId
+      : (typeof context?.subagentId === 'string' && context.subagentId ? context.subagentId : null);
+    const actionCap = controlKernel?.issueActionCap?.({
+      capability,
+      requestDigest,
+      scopeId
+    });
     const lease = monitor.issueLease({
       capabilities: [capability],
       ...(leaseCommands.length ? { commands: leaseCommands } : {}),
       ...(approvedNetworkTargets.length ? { networkTargets: approvedNetworkTargets } : {}),
-      ...(effectiveTtl === undefined ? {} : { ttlMs: effectiveTtl })
+      ...(effectiveTtl === undefined ? {} : { ttlMs: effectiveTtl }),
+      ...(runId ? { runId } : {}),
+      requestDigest,
+      bindRequest: request,
+      ...(actionCap ? { epochTuple: actionCap.epochTuple, actionCap, controlKernel } : {}),
+      ...(context?.signal ? { signal: context.signal } : {})
     });
     await onLeaseIssued?.({ capability, request, lease, context });
     return lease;
@@ -1098,10 +1180,10 @@ export const registerExecutorTools = (registry, executor, {
     outputSchema: processOutputSchema,
     readOnly: false,
     metadata: commandMetadata(CAPABILITIES.SHELL),
-    handler: async (input, context) => pickDeclared(
-      await executeWithLease(CAPABILITIES.SHELL, input, (lease) => executor.shell(input, { lease }), context),
+    handler: async (input, context) => fitProcessOutputToRegistryBudget(pickDeclared(
+      await executeWithLease(CAPABILITIES.SHELL, input, (lease) => executor.shell(input, { lease, signal: context?.signal }), context),
       processOutputSchema
-    )
+    ))
   });
   registry.register({
     name: 'file.write',
@@ -1159,7 +1241,7 @@ export const registerExecutorTools = (registry, executor, {
           throw new TextPatchError('WRITE_STALE_DIGEST');
         }
       }
-      const writeResult = await executeWithLease(CAPABILITIES.WRITE_FILE, request, (lease) => executor.writeFile(request, { lease }),
+      const writeResult = await executeWithLease(CAPABILITIES.WRITE_FILE, request, (lease) => executor.writeFile(request, { lease, signal: context?.signal }),
         { ...context, hostFileReview });
       // Ledger write after lease consumed, before registry output validation (Fix 1c / B4).
       touchLedger(appliedWrites, writeKey, {
@@ -1236,7 +1318,7 @@ export const registerExecutorTools = (registry, executor, {
         const writeResult = await executeWithLease(CAPABILITIES.WRITE_FILE, { path: current.path, content }, async (lease) => {
           const latest = await workspace.read(current.path);
           if (latest.digest !== current.digest) throw new TextPatchError('PATCH_STALE_DIGEST');
-          return executor.writeFile({ path: current.path, content, expectedDigest: current.digest }, { lease });
+          return executor.writeFile({ path: current.path, content, expectedDigest: current.digest }, { lease, signal: context?.signal });
         }, { ...context, hostFileReview: { ...preview, path: current.path, contentDigest: afterDigest } });
         // Ledger must be written even if registry later rejects the output (AFTER_EFFECT path).
         touchLedger(appliedWrites, patchKey, {
@@ -1270,10 +1352,10 @@ export const registerExecutorTools = (registry, executor, {
     readOnly: false,
     metadata: { ...commandMetadata(CAPABILITIES.TEST),
       ...(executor instanceof RestrictedWindowsExecutor ? { processObservationPolicy: 'RESTRICTED_WINDOWS_NO_PRELOAD' } : {}) },
-    handler: async (input, context) => pickDeclared(
-      await executeWithLease(CAPABILITIES.TEST, input, (lease) => executor.test(input, { lease }), context),
+    handler: async (input, context) => fitProcessOutputToRegistryBudget(pickDeclared(
+      await executeWithLease(CAPABILITIES.TEST, input, (lease) => executor.test(input, { lease, signal: context?.signal }), context),
       processOutputSchema
-    )
+    ))
   });
   if (networkAdapter) {
     if (typeof networkAdapter.request !== 'function') throw new TypeError('EXECUTOR_NETWORK_ADAPTER_INVALID');

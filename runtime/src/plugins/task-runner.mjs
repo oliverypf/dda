@@ -3832,12 +3832,30 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   message: guidance
                 };
               }
-              if (errorCode === 'TOOL_OUTPUT_AFTER_EFFECT') output = {
-                errorCode,
-                effectApplied: true,
-                nextAction: 'READ_CURRENT_FILE_DO_NOT_RESEND',
-                message: 'The write already landed, but the tool output failed validation. Read the current file; do not resend the same write or patch.'
-              };
+              if (errorCode === 'TOOL_OUTPUT_AFTER_EFFECT') {
+                const afterDetails = error?.details && typeof error.details === 'object' ? error.details : {};
+                const isProcessTool = PROCESS_COMMAND_TOOLS.has(call.name);
+                const isOversized = afterDetails.cause === 'TOOL_OUTPUT_TOO_LARGE';
+                output = isProcessTool
+                  ? {
+                      errorCode,
+                      ...(afterDetails.cause ? { cause: afterDetails.cause } : {}),
+                      ...(Number.isInteger(afterDetails.bytes) ? { bytes: afterDetails.bytes } : {}),
+                      ...(Number.isInteger(afterDetails.maxBytes) ? { maxBytes: afterDetails.maxBytes } : {}),
+                      effectApplied: true,
+                      nextAction: 'NARROW_COMMAND_OUTPUT_DO_NOT_BLINDLY_RERUN',
+                      message: isOversized
+                        ? 'The command already executed, but its serialized output exceeded the configured tool output limit. Do not blindly re-run mutating commands; for directory or log inspection, narrow output (e.g. Select-Object -First N, -Depth, or use workspace.list / workspace.find / workspace.grep).'
+                        : 'The command already executed, but its tool output failed validation. Do not blindly re-run mutating commands without inspecting workspace state first.'
+                    }
+                  : {
+                      errorCode,
+                      ...(afterDetails.cause ? { cause: afterDetails.cause } : {}),
+                      effectApplied: true,
+                      nextAction: 'READ_CURRENT_FILE_DO_NOT_RESEND',
+                      message: 'The write already landed, but the tool output failed validation. Read the current file; do not resend the same write or patch.'
+                    };
+              }
               if (errorCode === 'SCOPE_VIOLATION') {
                 const isWriteTool = ['file.write', 'file.patch'].includes(call.name);
                 const detail = baseMessage ? ` (${baseMessage})` : '';

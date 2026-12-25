@@ -1094,3 +1094,23 @@ npm run build:windows:installer   # 生成 Windows NSIS 安装包（build-full-l
 - staged 可运行目录：`C:\\Users\\User\\AppData\\Local\\dda\\desktop-builds\\build-x86_64-pc-windows-msvc-OliB89\\dda-desktop.exe`（构建脚本打印）。
 - 目录内另有陈旧历史安装包，非本轮产物，请勿混用：`dda_0.1.0_arm64-setup.exe`（6,776,870 字节，`REUSED`）、`hmCodex_0.1.0_x64-setup.exe`（6,571,401 字节，`REUSED`）。
 - 未覆盖：未执行安装包静默安装/卸载冒烟，未启动安装后的 GUI；安装包未做代码签名；未运行 `cargo test` 或前端测试套件。
+
+## 第五十次编译（2026-12-25 11:09，裸 exe + staged runtime，本会话最新产物）
+
+- 编译前检查：无 `dda-desktop` 进程占用 exe；**x64 原生绑定 `@tauri-apps/cli-win32-x64-msvc` 再次缺失**，用 `npm install --no-save --no-audit --no-fund --include=optional @tauri-apps/cli-win32-x64-msvc@2.11.4` 恢复（CLI 与绑定均为 2.11.4，`package.json` / `package-lock.json` 未改）。
+- **首次两次编译因系统内存耗尽失败（非代码问题）**：`FATAL ERROR: Committing semi space failed / JavaScript heap out of memory`（npm 阶段）与 `failed to mmap ... libcore.rlib: 页面文件太小，无法完成操作 (os error 1455)`（cargo 阶段）。定位到两个 **Token Monitor** 进程（PID 8240 / 12448，`C:\Users\User\AppData\Local\Programs\Token Monitor\Token Monitor.exe`，12-21 启动）各占约 9.6 GB / 10.2 GB 私有内存，把 18 GB 内存 + 页面文件的 49.9 GB 提交上限顶到 49.1 GB。经用户确认后结束这两个进程，内存恢复（可用 RAM 8.5 GB，提交 24.3/43.3 GB），随后编译一次通过。
+- 在 `desktop/` 执行 `npm run build:exe`，退出码 0，总耗时 4m42s（Vite 3.51s；Rust `Finished release profile` 4m10s，本轮全部 crate 重新编译，含 proc-macro2/serde/tauri 2.11.5 等）。
+- 本轮源码改动量大（12-04 19:50 之后，186 个文件变动）：前端 `main.ts`、`styles.css`、`ui/mermaid-svg.ts`、`ui/markdown.ts`、`domain/task-diagnosis.ts`、`domain/approval-review.ts`、`services/desktopBridge.ts` 等；Rust `lib.rs`（12-25 09:48）；runtime 大量文件（`mermaid-compiler.mjs`、`memory-tools.mjs`、`context-compaction.mjs`、`runtime-safety-monitor.mjs`、`restricted-windows-executor.mjs`、`restricted-network-adapter.mjs`、`subagent-runtime.mjs`、`diagnosis-subagent.mjs`、`cli-error-diagnostics.mjs`、`task-diagnostics.mjs` 等）。
+- 前端产物：`dist/assets/index-D-dsZbbJ.js`（751.59 kB，>500 kB 提示）、`dist/assets/index-DewqbB1B.css`（127.03 kB）；exe 内 grep 新 JS 命中 1、新 CSS 命中 1，旧版 `index-Bz-cnC9E.js` / `index-fX1-MtaC.css` 均为 0。
+- 裸 exe（`--no-bundle` 产物）：`desktop\src-tauri\target\x86_64-pc-windows-msvc\release\dda-desktop.exe`
+  - 16,917,504 字节，生成于 2026-12-25 11:09:11
+  - PE Machine `0x8664`（x64），ProductName `dda`，FileVersion `0.1.14`，CompanyName `dda`
+  - SHA-256 `141ed6b9160af5f933df17a82f010a2e6a2ef81ebd8ad4fe25c6fc433c1391d6`
+  - 版本号观察：`package.json` 与 `tauri.conf.json` 均为 `0.1.14`（exe VersionInfo 取此值），`Cargo.toml` 仍为 `0.1.12`（cargo 输出 `Compiling dda-desktop v0.1.12`），未改动
+- 含 runtime 的可运行版（推荐）：
+  - staged 目录：`C:\Users\User\AppData\Local\dda\desktop-builds\build-x86_64-pc-windows-msvc-HRfquj\dda-desktop.exe`
+  - staged exe SHA-256 `141ed6b…` 与裸 exe 完全一致
+  - **全量递归比对**：`runtime/src` 下 214 个文件（`.mjs`/`.js`/`.json`）两侧 SHA-256 清单 diff 为空，`ALL_MATCH`（11:11 即时验证）
+  - `%LOCALAPPDATA%\dda\desktop-builds\latest.json` 已指向该目录
+- Rust 警告 3 条：`ChildStdout` 未使用导入（lib.rs:11）、`runtime_process_is_active`（lib.rs:1456）、`runtime_last_phase`（lib.rs:6027）dead_code，均不影响构建。
+- 说明：本轮为裸 exe 路线（`--no-bundle`），未产出 NSIS 安装包；未启动 exe 做 GUI 冒烟。

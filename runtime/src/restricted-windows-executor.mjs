@@ -299,12 +299,12 @@ export class RestrictedWindowsExecutor extends ExecutorPort {
 
   async execute(action, request = {}, options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options)) fail(SAFETY_ERROR_CODES.INVALID_OPTIONS);
-    const authorization = await this.#monitor.authorize(action, request, options.lease);
-    if (authorization.action === ACTIONS.WRITE_FILE) return this.#write(authorization, request);
+    const authorization = await this.#monitor.authorize(action, request, options.lease, { signal: options.signal });
+    if (authorization.action === ACTIONS.WRITE_FILE) return this.#write(authorization, request, options);
     return this.#process(authorization, request, options);
   }
 
-  async #write(authorization, request) {
+  async #write(authorization, request, options = {}) {
     if (authorization.path.exists && authorization.path.metadata?.isDirectory()) fail(SAFETY_ERROR_CODES.PATH_INVALID, 'target is a directory');
     // Write beside the target and rename into place so readers never observe
     // a partially written file. A Windows rename can reject replacement of an
@@ -324,15 +324,18 @@ export class RestrictedWindowsExecutor extends ExecutorPort {
     };
     try {
       await checkSource();
+      options.lease?.assertLiveBeforeEffect?.({ signal: options.signal });
       await writeFile(temporaryPath, request.content, { encoding: 'utf8', flag: 'wx' });
       try {
         await checkSource();
+        options.lease?.assertLiveBeforeEffect?.({ signal: options.signal });
         await rename(temporaryPath, authorization.path.absolutePath);
       } catch (error) {
         if (!['EEXIST', 'EPERM', 'ENOTEMPTY'].includes(error?.code)) throw error;
         // Re-resolve before the non-atomic Windows replacement fallback so a
         // race cannot swap the target for a link after authorization.
         const refreshed = await checkSource();
+        options.lease?.assertLiveBeforeEffect?.({ signal: options.signal });
         await writeFile(refreshed.absolutePath, request.content, { encoding: 'utf8', flag: 'w' });
       }
     } catch (error) {
@@ -414,6 +417,7 @@ export class RestrictedWindowsExecutor extends ExecutorPort {
             args: authorization.command.args
           })
         : undefined;
+    options.lease?.assertLiveBeforeEffect?.({ signal: options.signal });
     const result = await collectProcessOutput({
       command: nodeSpawnCommand(resolved.command),
       args: resolved.args,

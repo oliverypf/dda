@@ -22,7 +22,11 @@ export const RUNTIME_EVENT_KINDS = Object.freeze({
   'tool.completed': 'tool completed',
   'task.classified': 'task classified',
   'task.prechecked': 'task safety prechecked',
-  'route.selected': 'route selected'
+  'route.selected': 'route selected',
+  'control.stale_callback_dropped': 'stale async callback dropped',
+  'control.quota_exceeded': 'quota limit reached',
+  'control.extension_domain_revoked': 'extension domain revoked',
+  'control.tool_call_cancel_marked': 'interrupted tool call marked'
 });
 
 // Terminal run states a client uses to stop reading the event stream.

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {
   acquireBuildLock,
@@ -246,6 +248,7 @@ test('syncCargoOutputsToWorkspace mirrors exe and newly built installers back to
     const wsNsisDir = join(root, 'workspace', 'desktop', 'src-tauri', 'target', 'x86_64-pc-windows-msvc', 'release', 'bundle', 'nsis');
     await mkdir(cargoNsisDir, { recursive: true });
     await writeFile(cargoExe, 'new-exe', 'utf8');
+    await writeFile(join(dirname(cargoExe), 'openviking-server.exe'), 'stale-sidecar', 'utf8');
     await writeFile(join(cargoNsisDir, 'dda_0.1.5_x64-setup.exe'), 'new-installer', 'utf8');
 
     await syncCargoOutputsToWorkspace({
@@ -257,6 +260,7 @@ test('syncCargoOutputsToWorkspace mirrors exe and newly built installers back to
 
     assert.equal(await readFile(wsExe, 'utf8'), 'new-exe');
     assert.equal(await readFile(join(wsNsisDir, 'dda_0.1.5_x64-setup.exe'), 'utf8'), 'new-installer');
+    await assert.rejects(readFile(join(dirname(wsExe), 'openviking-server.exe')), { code: 'ENOENT' });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -652,36 +656,109 @@ test('buildCompileOnlyTauriConfig nulls all bundle.resources keys and runDirectC
   }
 });
 
-test('syncWorkspaceRuntimeMirror incrementally updates changed files and removes stale files', async () => {
+test('syncWorkspaceRuntimeMirror incrementally updates runtime, harness packages, and tauri resources while removing stale files', async () => {
   const root = await mkdtemp(join(tmpdir(), 'dda-runtime-mirror-'));
   try {
     const srcDir = join(root, 'runtime', 'src');
-    const dstExe = join(root, 'desktop', 'src-tauri', 'target', 'x86_64-pc-windows-msvc', 'release', 'dda-desktop.exe');
-    const dstRuntimeSrc = join(root, 'desktop', 'src-tauri', 'target', 'x86_64-pc-windows-msvc', 'release', 'runtime', 'src');
+    const profileDir = join(root, 'desktop', 'src-tauri', 'target', 'x86_64-pc-windows-msvc', 'release');
+    const dstExe = join(profileDir, 'dda-desktop.exe');
+    const dstRuntimeSrc = join(profileDir, 'runtime', 'src');
+    const modelSrcDir = join(root, 'packages', 'harness-model', 'src');
+    const coreSrcDir = join(root, 'packages', 'harness-core', 'src');
+    const extraSrcDir = join(root, 'packages', 'extra-resource', 'src');
+    const tauriDir = join(root, 'desktop', 'src-tauri');
+
     await mkdir(join(srcDir, 'sub'), { recursive: true });
+    await mkdir(modelSrcDir, { recursive: true });
+    await mkdir(coreSrcDir, { recursive: true });
+    await mkdir(extraSrcDir, { recursive: true });
+    await mkdir(tauriDir, { recursive: true });
+    await mkdir(join(root, 'runtime', 'node_modules', 'demo'), { recursive: true });
+    await writeFile(join(root, 'runtime', 'node_modules', 'demo', 'index.js'), 'export const ok = true;\n', 'utf8');
+
     await writeFile(join(srcDir, 'a.mjs'), 'export const a = 1;\n', 'utf8');
     await writeFile(join(srcDir, 'sub', 'b.mjs'), 'export const b = 1;\n', 'utf8');
     await writeFile(join(root, 'runtime', 'package.json'), '{"name":"runtime"}\n', 'utf8');
+    await writeFile(join(root, 'runtime', 'package-lock.json'), '{"lockfileVersion":3}\n', 'utf8');
+    await writeFile(join(root, 'runtime', 'model-config.example.json'), '{"models":[]}\n', 'utf8');
+    await writeFile(join(modelSrcDir, 'index.mjs'), 'export const model = 1;\n', 'utf8');
+    await writeFile(join(root, 'packages', 'harness-model', 'package.json'), '{"name":"@dda/harness-model"}\n', 'utf8');
+    await writeFile(join(coreSrcDir, 'control-kernel.mjs'), 'export const kernel = 1;\n', 'utf8');
+    await writeFile(join(root, 'packages', 'harness-core', 'package.json'), '{"name":"@dda/harness-core"}\n', 'utf8');
+    await writeFile(join(extraSrcDir, 'extra.mjs'), 'export const extra = 1;\n', 'utf8');
+    await writeFile(join(tauriDir, 'tauri.conf.json'), JSON.stringify({
+      bundle: {
+        resources: {
+          '../../packages/harness-model/src': 'packages/harness-model/src',
+          '../../packages/harness-model/package.json': 'packages/harness-model/package.json',
+          '../../packages/harness-core/src': 'packages/harness-core/src',
+          '../../packages/harness-core/package.json': 'packages/harness-core/package.json',
+          '../../packages/extra-resource/src': 'packages/extra-resource/src',
+          '../../runtime/node_modules': 'runtime/node_modules'
+        }
+      }
+    }), 'utf8');
 
     assert.equal(await syncWorkspaceRuntimeMirror({ workspaceSourceExecutable: dstExe, workspaceRoot: root }), true);
     assert.equal(await readFile(join(dstRuntimeSrc, 'a.mjs'), 'utf8'), 'export const a = 1;\n');
     assert.equal(await readFile(join(dstRuntimeSrc, 'sub', 'b.mjs'), 'utf8'), 'export const b = 1;\n');
+    assert.equal(await readFile(join(profileDir, 'runtime', 'package-lock.json'), 'utf8'), '{"lockfileVersion":3}\n');
+    assert.equal(await readFile(join(profileDir, 'runtime', 'model-config.example.json'), 'utf8'), '{"models":[]}\n');
+    assert.equal(await readFile(join(profileDir, 'packages', 'harness-model', 'src', 'index.mjs'), 'utf8'), 'export const model = 1;\n');
+    assert.equal(await readFile(join(profileDir, 'packages', 'harness-model', 'package.json'), 'utf8'), '{"name":"@dda/harness-model"}\n');
+    assert.equal(await readFile(join(profileDir, 'packages', 'harness-core', 'src', 'control-kernel.mjs'), 'utf8'), 'export const kernel = 1;\n');
+    assert.equal(await readFile(join(profileDir, 'packages', 'harness-core', 'package.json'), 'utf8'), '{"name":"@dda/harness-core"}\n');
+    assert.equal(await readFile(join(profileDir, 'packages', 'extra-resource', 'src', 'extra.mjs'), 'utf8'), 'export const extra = 1;\n');
+    assert.equal(await readFile(join(profileDir, 'runtime', 'node_modules', 'demo', 'index.js'), 'utf8'), 'export const ok = true;\n');
 
-    // Add a stale file in destination, update a.mjs, and remove sub/b.mjs from source.
+    // Add stale files in destination, update sources, and remove deleted files from source.
     await writeFile(join(dstRuntimeSrc, 'stale.mjs'), 'stale', 'utf8');
+    await writeFile(join(profileDir, 'packages', 'harness-core', 'src', 'stale-core.mjs'), 'stale', 'utf8');
     await writeFile(join(srcDir, 'a.mjs'), 'export const a = 2; // updated\n', 'utf8');
+    await writeFile(join(coreSrcDir, 'control-kernel.mjs'), 'export const kernel = 2; // updated\n', 'utf8');
+    await writeFile(join(modelSrcDir, 'index.mjs'), 'export const model = 2; // updated\n', 'utf8');
+    await writeFile(join(extraSrcDir, 'extra.mjs'), 'export const extra = 2; // updated\n', 'utf8');
     await rm(join(srcDir, 'sub', 'b.mjs'));
 
     assert.equal(await syncWorkspaceRuntimeMirror({ workspaceSourceExecutable: dstExe, workspaceRoot: root }), true);
     assert.equal(await readFile(join(dstRuntimeSrc, 'a.mjs'), 'utf8'), 'export const a = 2; // updated\n');
+    assert.equal(await readFile(join(profileDir, 'packages', 'harness-core', 'src', 'control-kernel.mjs'), 'utf8'), 'export const kernel = 2; // updated\n');
+    assert.equal(await readFile(join(profileDir, 'packages', 'harness-model', 'src', 'index.mjs'), 'utf8'), 'export const model = 2; // updated\n');
+    assert.equal(await readFile(join(profileDir, 'packages', 'extra-resource', 'src', 'extra.mjs'), 'utf8'), 'export const extra = 2; // updated\n');
     await assert.rejects(readFile(join(dstRuntimeSrc, 'stale.mjs'), 'utf8'), { code: 'ENOENT' });
+    await assert.rejects(readFile(join(profileDir, 'packages', 'harness-core', 'src', 'stale-core.mjs'), 'utf8'), { code: 'ENOENT' });
     await assert.rejects(readFile(join(dstRuntimeSrc, 'sub', 'b.mjs'), 'utf8'), { code: 'ENOENT' });
 
     const versionFile = join(root, 'app-version.txt');
     await writeFile(versionFile, '0.1.14\n', 'utf8');
     assert.equal(await syncWorkspaceRuntimeMirror({ workspaceSourceExecutable: dstExe, workspaceRoot: root, appVersionFile: versionFile }), true);
-    assert.equal(await readFile(join(root, 'desktop', 'src-tauri', 'target', 'x86_64-pc-windows-msvc', 'release', 'app-version.txt'), 'utf8'), '0.1.14\n');
+    assert.equal(await readFile(join(profileDir, 'app-version.txt'), 'utf8'), '0.1.14\n');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('Cargo.toml disables autobins so openviking-server is never built or bundled by Cargo/Tauri', async () => {
+  const manifestPath = fileURLToPath(new URL('../src-tauri/Cargo.toml', import.meta.url));
+  const cargoToml = await readFile(manifestPath, 'utf8');
+  assert.match(cargoToml, /^\s*autobins\s*=\s*false\s*$/mu);
+
+  // Tauri CLI 2.11.x scans src/bin/*.rs directly even when autobins = false.
+  const retiredBinSource = fileURLToPath(new URL('../src-tauri/src/bin/openviking-server.rs', import.meta.url));
+  await assert.rejects(readFile(retiredBinSource), { code: 'ENOENT' });
+
+  const meta = spawnSync(
+    'cargo',
+    ['metadata', '--manifest-path', manifestPath, '--no-deps', '--format-version', '1'],
+    { encoding: 'utf8', windowsHide: true }
+  );
+  if (meta.error) throw meta.error;
+  assert.equal(meta.status, 0, meta.stderr);
+  const parsed = JSON.parse(meta.stdout);
+  const pkg = parsed.packages.find((entry) => entry.name === 'dda-desktop');
+  assert.ok(pkg, 'expected dda-desktop package in cargo metadata');
+  const binTargets = pkg.targets
+    .filter((target) => Array.isArray(target.kind) && target.kind.includes('bin'))
+    .map((target) => target.name);
+  assert.deepEqual(binTargets, ['dda-desktop']);
 });

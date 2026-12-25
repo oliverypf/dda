@@ -166,14 +166,14 @@ export class LinuxPosixExecutor extends ExecutorPort {
   async execute(action, request = {}, options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options)) fail(SAFETY_ERROR_CODES.INVALID_OPTIONS);
     if (request?.shell === true || request?.interpretation === 'SHELL_INTERPRETED') fail('SHELL_INTERPRETED_DENIED');
-    const authorization = await this.#monitor.authorize(action, request, options.lease);
+    const authorization = await this.#monitor.authorize(action, request, options.lease, { signal: options.signal });
     assertLinuxPath(authorization.path?.absolutePath);
     assertLinuxPath(authorization.cwd?.absolutePath);
-    if (authorization.action === ACTIONS.WRITE_FILE) return this.#write(authorization, request);
+    if (authorization.action === ACTIONS.WRITE_FILE) return this.#write(authorization, request, options);
     return this.#process(authorization, request, options);
   }
 
-  async #write(authorization, request) {
+  async #write(authorization, request, options = {}) {
     if (authorization.path.exists && authorization.path.metadata?.isDirectory()) fail(SAFETY_ERROR_CODES.PATH_INVALID, 'target is a directory');
     const temporaryPath = `${authorization.path.absolutePath}.hmcodex-${randomUUID()}.tmp`;
     const refreshed = await this.#monitor.canonicalPath(request.path, { forWrite: true });
@@ -189,7 +189,9 @@ export class LinuxPosixExecutor extends ExecutorPort {
       if (actual !== expected) throw new SafetyError('WRITE_STALE_DIGEST');
     }
     try {
+      options.lease?.assertLiveBeforeEffect?.({ signal: options.signal });
       await writeFile(temporaryPath, request.content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      options.lease?.assertLiveBeforeEffect?.({ signal: options.signal });
       await rename(temporaryPath, authorization.path.absolutePath);
     } catch (error) {
       if (error instanceof SafetyError) throw error;
@@ -221,6 +223,7 @@ export class LinuxPosixExecutor extends ExecutorPort {
             args: authorization.command.args
           })
         : undefined;
+    options.lease?.assertLiveBeforeEffect?.({ signal: options.signal });
     const result = await collectPosixOutput({
       command: nodeSpawnCommand(authorization.command.command),
       args: authorization.command.args,

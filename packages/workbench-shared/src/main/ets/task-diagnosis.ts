@@ -142,6 +142,13 @@ export function classifyTaskFailure(text: string, toolName?: string): TaskFailur
   ) {
     return 'WEB_NETWORK_FAILURE';
   }
+  if (
+    lower.indexOf('tool_output_after_effect') >= 0 ||
+    lower.indexOf('tool_output_too_large') >= 0 ||
+    lower.indexOf('output exceeds configured limit') >= 0
+  ) {
+    return 'TOOL_SCHEMA_OR_ARG_ERROR';
+  }
   if (tool === 'run_command' || lower.indexOf('exit code') >= 0 || lower.indexOf('退出码') >= 0) {
     return 'SHELL_COMMAND_FAILURE';
   }

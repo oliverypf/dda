@@ -96,6 +96,8 @@ import { createTaskDecisionRecorder } from './task-decision-recorder.mjs';
 import { createTaskContextFinalizer } from './task-context-finalizer.mjs';
 import { discoverProjectBuildCommand, wireTaskWorkspaceAndPlugins } from './task-workspace-wiring.mjs';
 import { createRecoveryTelemetryHooks, createTaskRunnerEventHook, createToolResultHook } from './task-runner-hooks.mjs';
+import { createControlKernel } from '../../../packages/harness-core/src/control-kernel.mjs';
+import { HARNESS_ASYNC_EVENT_KINDS } from '../../../packages/harness-model/src/index.mjs';
 
 
 
@@ -178,10 +180,58 @@ export async function runTask() {
   const requestedMaxCost = Number(arg('--max-cost', ''));
   const maxCost = Number.isFinite(requestedMaxCost) && requestedMaxCost >= 0 ? requestedMaxCost : undefined;
   const taskAbortController = new AbortController();
+  const epochKernelEnabled = process.env.DDA_DISABLE_EPOCH_KERNEL !== '1';
+  let trajectoryRef;
+  const controlKernel = epochKernelEnabled
+    ? createControlKernel({
+        runId,
+        maxTurns: maxToolRounds ?? Infinity,
+        maxTokens: maxTokens ?? Infinity,
+        maxCost: maxCost ?? Infinity,
+        onStaleCallback: (drop) => {
+          emitEvent('control.stale_callback_dropped', drop);
+          if (trajectoryRef) {
+            void trajectoryRef.append({
+              runId,
+              kind: HARNESS_ASYNC_EVENT_KINDS.STALE_CALLBACK_DROPPED,
+              payload: drop,
+              sensitivity: 'SECURITY_AUDIT'
+            }).catch(() => {});
+          }
+        },
+        onQuotaFrozen: (info) => {
+          emitEvent('control.quota_exceeded', info);
+          if (trajectoryRef) {
+            void trajectoryRef.append({
+              runId,
+              kind: HARNESS_ASYNC_EVENT_KINDS.QUOTA_TREE_FROZEN,
+              payload: info,
+              sensitivity: 'SECURITY_AUDIT'
+            }).catch(() => {});
+          }
+        },
+        onDomainRevoked: (info) => {
+          emitEvent('control.extension_domain_revoked', info);
+          if (trajectoryRef) {
+            void trajectoryRef.append({
+              runId,
+              kind: HARNESS_ASYNC_EVENT_KINDS.EXTENSION_DOMAIN_REVOKED,
+              payload: info,
+              sensitivity: 'SECURITY_AUDIT'
+            }).catch(() => {});
+          }
+        }
+      })
+    : undefined;
   let taskTimeoutError;
   let taskCancelError;
   let cancelPollTimer;
   let cancelPollStopped = false;
+  taskAbortController.signal.addEventListener('abort', () => {
+    controlKernel?.advanceRunEpoch?.(
+      taskCancelError ? 'TASK_CANCELLED' : taskTimeoutError ? 'TASK_TIMEOUT' : 'RUN_ABORTED'
+    );
+  }, { once: true });
   const taskTimeoutTimer = taskTimeoutMs > 0
     ? setTimeout(() => {
         taskTimeoutError = Object.assign(new Error(`TASK_TIMEOUT:${taskTimeoutMs}`), { code: 'TASK_TIMEOUT' });
@@ -342,6 +392,7 @@ export async function runTask() {
     hasLiveApprover: () => Boolean(approvalInterface),
     executionState: () => executionState,
     coordinator: () => coordinator,
+    controlKernel: () => controlKernel,
     activeSnapshotDigest: () => activeSnapshotDigest,
     releaseChannel: () => releaseChannel,
     executorIdentity: () => executorDescriptor().id,
@@ -445,6 +496,7 @@ export async function runTask() {
   };
   const consumeSteeringMessages = () => {
     if (!pendingSteeringMessages.length) return [];
+    controlKernel?.advanceAttemptEpoch?.('USER_STEERING');
     return pendingSteeringMessages.splice(0, pendingSteeringMessages.length);
   };
   approvalInterface?.on('line', (line) => {
@@ -535,6 +587,7 @@ export async function runTask() {
       })
     : undefined;
   const trajectory = createTrajectoryStore(trajectoryPath, taskHarnessEventStoreInstance ? { harnessEventStore: taskHarnessEventStoreInstance } : {});
+  trajectoryRef = trajectory;
   const gitAuditPath = arg('--git-audit-store', process.env.DDA_GIT_AUDIT_STORE ?? scopedStorePath('git-audit.json', defaultGitAuditStore));
   const gitAudit = createGitAuditStore({
     storagePath: gitAuditPath,
@@ -1548,6 +1601,7 @@ export async function runTask() {
     emitEvent,
     setRuntimePhase,
     taskAbortController,
+    controlKernel,
     modelConfig,
     defaultModelId,
     evolutionStore,
@@ -1914,6 +1968,9 @@ export async function runTask() {
         requiresWorkspaceMutation
       }),
       execute: stageTimer.wrap('execution', async ({ attempt, recovery, previousActions = [] }) => {
+        if (attempt > 1) {
+          controlKernel?.advanceAttemptEpoch?.(`VERIFIER_RETRY_${attempt}`);
+        }
         if (verificationOnlyStep) {
           const hydratedVerificationContext = step.verificationContext
             ?? (step.verificationContextRef
@@ -4217,6 +4274,22 @@ export async function runTask() {
         ''
       ).slice(0, 240);
       const sanitizedPartial = sanitizeMessagesForContinuation(partialState?.messages ?? []);
+      if (sanitizedPartial.interruptedToolCalls.length > 0) {
+        const cancelMarkerPayload = {
+          interruptedToolCalls: sanitizedPartial.interruptedToolCalls,
+          synthesizedCallIds: sanitizedPartial.synthesizedCallIds ?? [],
+          outcome: 'UNCONFIRMED',
+          failureStatus,
+          ...(controlKernel ? { epoch: controlKernel.currentEpochTuple() } : {})
+        };
+        emitEvent('control.tool_call_cancel_marked', cancelMarkerPayload);
+        await trajectory.append({
+          runId,
+          kind: HARNESS_ASYNC_EVENT_KINDS.TOOL_CALL_CANCEL_MARKED,
+          payload: cancelMarkerPayload,
+          sensitivity: 'SECURITY_AUDIT'
+        }).catch(() => {});
+      }
       const priorSaved = activeInterruptedContinuation?.savedState;
       const madeNoNewToolRounds = Number(partialState?.toolRounds ?? 0) === 0;
       const carryForwardPriorTranscript = madeNoNewToolRounds
@@ -4369,6 +4442,7 @@ export async function runTask() {
     // exceed the steady-state watchdog window even though the run already
     // reached a terminal coordinator state.
     cleanupTaskResources({ stopHeartbeat: false });
+    controlKernel?.advanceRunEpoch?.('RUN_EXIT_CLEANUP');
     try {
       if (taskCancelError) await cancelRegistry.consume(runId).catch(() => {});
       await memoryJournal.flush().catch(() => {});

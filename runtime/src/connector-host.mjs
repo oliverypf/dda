@@ -298,7 +298,7 @@ async function withConnectorWriteLease({
       throw new SafetyError(SAFETY_ERROR_CODES.LEASE_REQUIRED, 'connector side effect was not leased');
     }
     if (monitor && typeof monitor.authorize === 'function') {
-      await monitor.authorize(ACTIONS.NETWORK, leaseRequest, lease);
+      await monitor.authorize(ACTIONS.NETWORK, leaseRequest, lease, { signal: context?.signal });
     }
     await onLeaseStarted?.({ capability: CAPABILITIES.NETWORK, request: leaseRequest, lease, context });
     effectStarted = true;
@@ -954,19 +954,23 @@ export class ConnectorHost {
   #allowPrivateHostsForTest;
   #connections = new Map();
   #statuses = [];
+  #controlKernel;
+  #registeredDomains = new Set();
 
   constructor({
     config = { schemaVersion: '1.0', connectors: [] },
     secrets = {},
     env = process.env,
     fetchImpl = globalThis.fetch,
-    allowPrivateHostsForTest = false
+    allowPrivateHostsForTest = false,
+    controlKernel
   } = {}) {
     this.#connectors = validateConnectorsConfig(config).connectors;
     this.#secrets = isPlainObject(secrets) ? { ...secrets } : {};
     this.#env = env;
     this.#fetchImpl = fetchImpl;
     this.#allowPrivateHostsForTest = allowPrivateHostsForTest === true;
+    this.#controlKernel = controlKernel;
   }
 
   status() {
@@ -978,18 +982,47 @@ export class ConnectorHost {
     monitor,
     onLeaseStarted,
     onLeaseConsumed,
-    onLeaseFailed
+    onLeaseFailed,
+    controlKernel
   } = {}) {
+    const activeKernel = controlKernel ?? this.#controlKernel;
+    if (activeKernel) this.#controlKernel = activeKernel;
     this.#statuses = [];
     const enabledConnectors = this.#connectors.filter((item) => item.enabled !== false);
 
     for (const connector of enabledConnectors) {
       const secretState = connectorSecretStatus(connector, { env: this.#env, secrets: this.#secrets });
+      const domainId = `connector:${connector.id}`;
+      activeKernel?.registerExtensionDomain?.(domainId, {
+        kind: 'connector',
+        version: '1.0.0',
+        metadata: { connectorId: connector.id, type: connector.type }
+      });
+      this.#registeredDomains.add(connector.id);
+      const scopedRegistry = activeKernel
+        ? {
+            has: (name) => registry.has?.(name),
+            register: (spec) => registry.register({
+              ...spec,
+              handler: async (input, context) => {
+                const domainCall = activeKernel.enterDomainCall(domainId, { operation: spec.name });
+                try {
+                  const output = await spec.handler(input, context);
+                  activeKernel.completeDomainCall(domainCall);
+                  return output;
+                } catch (callError) {
+                  activeKernel.abortDomainCall(domainCall);
+                  throw callError;
+                }
+              }
+            })
+          }
+        : registry;
       try {
         let tools = [];
         if (connector.type === 'github') {
           tools = registerGithubConnectorTools({
-            registry,
+            registry: scopedRegistry,
             connector,
             env: this.#env,
             secrets: this.#secrets,
@@ -1003,7 +1036,7 @@ export class ConnectorHost {
           });
         } else if (connector.type === 'http') {
           tools = registerHttpConnectorTools({
-            registry,
+            registry: scopedRegistry,
             connector,
             env: this.#env,
             secrets: this.#secrets,
@@ -1016,7 +1049,7 @@ export class ConnectorHost {
             onLeaseFailed
           });
         } else if (connector.type === 'mcp') {
-          tools = await this.#connectMcpConnector(registry, connector, {
+          tools = await this.#connectMcpConnector(scopedRegistry, connector, {
             leaseProvider,
             monitor,
             onLeaseStarted,
@@ -1189,6 +1222,7 @@ export class ConnectorHost {
         }
       }
       this.#connections.set(connector.id, { client, transport });
+      this.#controlKernel?.registerDomainCleanup?.(`connector:${connector.id}`, () => client.close().catch(() => {}));
       return registered;
     } catch (error) {
       await client.close().catch(() => {});
@@ -1198,10 +1232,19 @@ export class ConnectorHost {
   }
 
   async close() {
-    for (const { client } of this.#connections.values()) {
-      await client.close().catch(() => {});
+    const allIds = new Set([...this.#registeredDomains, ...this.#connections.keys()]);
+    for (const connectorId of allIds) {
+      const revoked = this.#controlKernel?.revokeExtensionDomain?.(`connector:${connectorId}`, 'CONNECTOR_HOST_CLOSED');
+      if (revoked?.cleanupHandlers?.length) {
+        for (const cleanup of revoked.cleanupHandlers) {
+          await Promise.resolve(cleanup()).catch(() => {});
+        }
+      } else {
+        await this.#connections.get(connectorId)?.client?.close?.().catch(() => {});
+      }
     }
     this.#connections.clear();
+    this.#registeredDomains.clear();
   }
 }
 

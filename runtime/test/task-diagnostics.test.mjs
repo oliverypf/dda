@@ -1552,3 +1552,18 @@ test('aggregateCrossTaskRsi clusters recurring failures across threads, promotes
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('classifyFailureTaxonomy separates TOOL_OUTPUT_AFTER_EFFECT and output contract errors from SHELL_COMMAND_FAILURE', () => {
+  assert.deepEqual(
+    classifyFailureTaxonomy({ tool: 'shell.execute', errorCode: 'TOOL_OUTPUT_AFTER_EFFECT' }),
+    { taxonomy: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, isPolicyBlock: false }
+  );
+  assert.deepEqual(
+    classifyFailureTaxonomy({ tool: 'shell.execute', errorCode: 'TOOL_OUTPUT_TOO_LARGE' }),
+    { taxonomy: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, isPolicyBlock: false }
+  );
+  assert.deepEqual(
+    classifyFailureTaxonomy({ tool: 'shell.execute', errorCode: 'EXECUTOR_RESULT_FAILED' }),
+    { taxonomy: FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE, isPolicyBlock: false }
+  );
+});

@@ -109,7 +109,7 @@ export class RestrictedNetworkAdapter {
 
   async #request(request = {}, { lease, signal } = {}) {
     if (typeof this.#fetchImpl !== 'function') throw new SafetyError(SAFETY_ERROR_CODES.NETWORK_INVALID, 'fetch');
-    const authorization = await this.#monitor.authorize(ACTIONS.NETWORK, request, lease);
+    const authorization = await this.#monitor.authorize(ACTIONS.NETWORK, request, lease, { signal });
     const target = authorization.target;
     await this.#assertResolvable(target.host);
     const limits = this.#monitor.limits;
@@ -145,6 +145,7 @@ export class RestrictedNetworkAdapter {
     const startedAt = performance.now();
     try {
       const url = `${target.scheme}://${target.host}${target.port ? `:${target.port}` : ''}${target.path}`;
+      lease?.assertLiveBeforeEffect?.({ signal });
       const response = await this.#fetchImpl(url, {
         method: target.method,
         ...(target.headers ? { headers: target.headers } : {}),

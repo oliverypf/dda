@@ -5,6 +5,7 @@ description = "Windows-first controlled desktop harness for dda"
 authors = ["dda contributors"]
 edition = "2021"
 default-run = "dda-desktop"
+autobins = false
 
 [lib]
 name = "dda_desktop_lib"

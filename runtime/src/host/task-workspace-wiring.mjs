@@ -389,6 +389,7 @@ export async function wireTaskWorkspaceAndPlugins({
   emitEvent,
   setRuntimePhase,
   taskAbortController,
+  controlKernel,
   modelConfig,
   defaultModelId,
   evolutionStore,
@@ -580,6 +581,8 @@ export async function wireTaskWorkspaceAndPlugins({
     requestApproval,
     gateDecisionFor,
     getWorkspaceAccessMode: getAccessMode,
+    controlKernel,
+    runId,
     onLeaseIssued: async ({ capability, request, lease }) => {
       const context = approvalContexts.get(executionDigest({ capability, request }));
       if (!context?.intent) return;
@@ -605,6 +608,7 @@ export async function wireTaskWorkspaceAndPlugins({
         policyVersion: 'runtime-safety-1'
       });
       context.leaseRecordId = persistedLease.recordId;
+      lease.bindLeaseRecordId?.(persistedLease.recordId);
       await executionState.transition(persistedLease.recordId, 'ACTIVE');
       await appendGitAuditCheckpoint('ACTION_AUTHORIZED', {
         operationId: context.intent.operationId,
@@ -646,7 +650,7 @@ export async function wireTaskWorkspaceAndPlugins({
   registerReadonlyWorkspaceTools(toolRegistry, workspace);
   if (approvalInterface) registerUserClarificationTool(toolRegistry, clarificationSession);
 
-  const mcpHost = createMcpReadOnlyHost({ config: await loadMcpConfig(mcpConfigPath) });
+  const mcpHost = createMcpReadOnlyHost({ config: await loadMcpConfig(mcpConfigPath), controlKernel });
 
   const leaseHooks = {
     onLeaseStarted: async (event) => {
@@ -994,6 +998,7 @@ export async function wireTaskWorkspaceAndPlugins({
   await mcpHost.connectAndRegister(toolRegistry, {
     leaseProvider,
     monitor,
+    controlKernel,
     ...leaseHooks
   });
 
@@ -1122,6 +1127,7 @@ export async function wireTaskWorkspaceAndPlugins({
     const connected = await connectorHost.connectAndRegister(toolRegistry, {
       leaseProvider,
       monitor,
+      controlKernel,
       ...leaseHooks
     });
     connectorStatuses = connected.statuses;
@@ -1231,7 +1237,8 @@ export async function wireTaskWorkspaceAndPlugins({
     dynamicPluginLoader = createDynamicPluginLoader({
       rootDir: pluginRoot,
       governance: pluginGovernance,
-      registry: dynamicRegistry
+      registry: dynamicRegistry,
+      controlKernel
     });
     for (const record of dynamicRecords.filter((candidate) => candidate.state === 'ACTIVE')) {
       const result = {
@@ -1268,6 +1275,7 @@ export async function wireTaskWorkspaceAndPlugins({
         fiber = root.plugin(guardedPlugin);
         await fiber;
         if (fiber.state !== 2) throw new Error('PLUGIN_DEPENDENCIES_UNAVAILABLE');
+        controlKernel?.registerDomainCleanup?.(`plugin:${record.pluginId}`, () => fiber?.dispose?.());
         result.state = 'LOADED';
         result.entryDigest = record.manifest?.entryDigest;
         result.contextGrant = contextGrant;
@@ -1327,6 +1335,17 @@ export async function wireTaskWorkspaceAndPlugins({
   const workspaceScopeBase = requestedWorkspace || getWorkspaceRoot() || 'default-workspace';
   const modelUsageScope = threadScopeId ? `${workspaceScopeBase}::${threadScopeId}` : workspaceScopeBase;
   const recordModelUsage = async (sample) => {
+    // Subagent turns already charge their child quota node (which rolls up to 'root').
+    if (!sample.subagentId && controlKernel?.consumeQuota) {
+      const deltaTokens = (Number(sample?.inputTokens) || 0) + (Number(sample?.outputTokens) || 0);
+      try {
+        controlKernel.consumeQuota('root', { tokens: deltaTokens });
+      } catch (quotaErr) {
+        if (quotaErr?.code === 'SAFETY_QUOTA_EXCEEDED' && !taskAbortController.signal.aborted) {
+          taskAbortController.abort(quotaErr);
+        }
+      }
+    }
     emitEvent('model.usage', {
       ...(typeof sample.invocationId === 'string' && sample.invocationId ? { invocationId: sample.invocationId } : {}),
       ...(typeof sample.subagentId === 'string' && sample.subagentId ? { subagentId: sample.subagentId } : {}),
@@ -1463,6 +1482,7 @@ export async function wireTaskWorkspaceAndPlugins({
     getCurrentModelIdentity,
     modelContextLimits: modelConfig.modelContextLimits,
     parentSignal: taskAbortController.signal,
+    controlKernel,
     logger
   });
   const baseCleanupOnRunExit = subagentCoordinator.cleanupOnRunExit;

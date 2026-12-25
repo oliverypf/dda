@@ -398,15 +398,17 @@ const skipped = /(?:未|没有|尚未)(?:执行|运行|重跑)(?:任何)?(?:构�
 const artifactTopic = /安装包|构建产物|可执行文件|\b(?:installer|artifacts?)\b/iu;
 const artifactResult = /生成|产出|已存在|已输出|已打包|\b(?:generated|produced|created|available\s+at)\b/iu;
 const artifactField = /^(?:\*\*)?(?:本次构建产物|本次产物|构建产物|产物(?:路径)?|安装包|(?:build\s+)?artifacts?|installer)(?:\*\*)?\s*[:：]/iu;
-const prospective = /预计|预期|计划|将会|目标路径|预设|如果|尚待核实|\b(?:expected|planned|will|would|should|if)\b/iu;
+const prospective = /预计|预期|计划|将会|目标路径|预设|如果|尚待核实|作为(?:唯一|最终|有效)?(?:验收|交付|完成|核验)(?:证据|标准|依据|条件)|(?:待|等)(?:修复|修正|解决|补齐)[^，,。；;]{0,30}后|(?:请|需|需要|建议|应当|应该)\s*(?:先\s*)?(?:修复|重跑|重新执行|重新运行|重新构建|重试)|\b(?:expected|planned|will|would|should|if)\b/iu;
 const processOnly = /退出码|exit(?:ed| code)|超时|timed out|中止|aborted/iu;
 const testConclusion = /(?:退出码|exit(?:ed| code)|超时|timed out|中止|aborted|(?:\d+\s*(?:个|项|条)?\s*(?:测试|用例|检查)\s*(?:全部\s*)?(?:通过|失败|跳过|全过|全通过|passed|failed|skipped))|\b(?:tests?|pass(?:ed)?|fail(?:ed)?|skipped?|todo)\s*(?:[:=]\s*|\s+)\d+\b|(?:所有|全部|all|every).{0,16}(?:相关)?(?:测试|用例|检查|tests?).{0,16}(?:通过|失败|跳过|全过|全通过|passed|failed|skipped)|(?:测试|用例|检查).{0,16}(?:全部|均).{0,16}(?:通过|失败|跳过|全过|全通过|passed|failed|skipped))/iu;
 const testInvocation = /`[^`]*(?:node|npm|pnpm|yarn|pytest|python|go|cargo|mvn|gradle|test|测试)[^`]*`|\b(?:node|npm|pnpm|yarn|pytest|python|go|cargo|mvn|gradle)\b[^\r\n]{0,160}(?:--test|\btests?\b|测试)/iu;
 const testCountConclusion = /(?:\b(?:tests?|pass(?:ed)?|fail(?:ed)?|skipped?|todo)\s*(?:[:=]\s*|\s+)\d+\b|(?:所有|全部|all|every)\s*\d+\s*(?:个|项|条)?\s*(?:测试|用例|检查|tests?)\s*(?:全部\s*)?(?:通过|失败|跳过|全过|全通过|passed|failed|skipped)|\d+\s*(?:个|项|条)?\s*(?:测试|用例|检查)\s*(?:全部\s*)?(?:通过|失败|跳过|全过|全通过|passed|failed|skipped)|(?:所有|全部|all|every).{0,16}(?:相关)?(?:测试|用例|检查|tests?).{0,16}(?:通过|失败|跳过|全过|全通过|passed|failed|skipped)|(?<![一二三四五六七八九十\d])(?:测试|用例|检查)\s*(?:全部|均)\s*(?:通过|失败|跳过|全过|全通过|passed|failed|skipped))$/iu;
 const reportNote = /(?:尚未验证|未验证(?:的)?(?:部分|项)|未核实|未覆盖|没有专门(?:的)?(?:失败|测试)|证据链(?:中|的)|过程记录|中间过程记录|中途一次失败|(?:首次|第一次|第二次|第三次|第\s*\d+\s*次)(?:\s*`[^`]+`\s*)?(?:运行|执行|跑|测试|尝试|改动)?[^，。；]{0,160}(?:改|失败|退出码|覆盖|修订|据此)|(?:据此|因此)[^，。；]{0,80}(?:改动|修改)|(?:只|仅)改[^，。；]{0,80}(?:仍失败|失败))/iu;
 const unverifiedDisclosure = /^(?:未覆盖(?:项|部分|范围|内容)?|尚未验证(?:的)?(?:部分|项)?|未验证(?:的)?(?:部分|项)?|未核实(?:的)?(?:部分|项)?)\s*[:：]/iu;
-const negatedArtifactClause = /(?:没有|未能|尚未|并未|未|不再|不要|无需|不必|不)\s*(?:新|重新)?\s*(?:生成|产出|输出|打包|存在)[^，,。；;]{0,40}|\b(?:did\s+not|didn['’]t|not|no)\s+(?:generate|produce|create|bundle|build)\b[^,.;]{0,40}|\b(?:not|never)\s+(?:generated|produced|created|bundled|available\s+at)\b/giu;
-const positiveArtifactText = statement => statement.replace(negatedArtifactClause, '');
+const negatedArtifactClause = /(?:没有|未能|尚未|并未|未|不再|不要|无需|不必|不会|不能|无法|不)\s*(?:会\s*)?(?:新|重新)?\s*(?:生成|产出|输出|打包|存在|更新)[^，,。；;]{0,40}|\b(?:did\s+not|didn['’]t|not|no)\s+(?:generate|produce|create|bundle|build)\b[^,.;]{0,40}|\b(?:not|never)\s+(?:generated|produced|created|bundled|available\s+at)\b/giu;
+const prebuiltInputClause = /(?:已存在|已有|现存)\s*(?:的\s*)?(?:预制件|预制品|预编译(?:件|产物|文件)?|历史产物|旧产物)[^，,。；;]{0,120}/giu;
+const positiveArtifactText = statement => statement.replace(negatedArtifactClause, '').replace(prebuiltInputClause, '');
+const errorQuoteDisclosure = /^(?:失败信息|报错信息|错误信息|错误原文|报错原文|关键报错)\s*[:：]/iu;
 // Explicitly deferred validation is process narration, not a current-step claim.
 const deferredVerificationNote = /(?:核验|验证).{0,24}(?:留给|安排在|放到|由).{0,12}(?:后续|下一步)|(?:后续|下一步).{0,20}(?:核验|验证).{0,24}(?:留给|尚未|未(?:执行|进行|发生))/iu;
 const installerClaim = /安装包|\b(?:installers?|msi)\b/iu;
@@ -595,6 +597,7 @@ function extractClaims(text) {
     const statement = clean(fragment.replace(/^\s*[-*#>]+\s*/u, ''), 400);
     if (!statement || skipped.test(statement) || prospective.test(statement) || deferredVerificationNote.test(statement)
       || unverifiedDisclosure.test(normalizedStatement(statement))
+      || errorQuoteDisclosure.test(normalizedStatement(statement))
       || reportNote.test(statement) && testTopic.test(statement) || /[?？]\s*$/u.test(fragment)) continue;
     const add = (kind, paths = []) => claims.set(`${kind}:${statement}`, { kind, statement, paths,
       ...(statement.length === 400 ? { possiblyTruncated: true } : {}) });
@@ -946,6 +949,9 @@ function exactClaimConflict(claim, evidence) {
 const pureBuildOutcome = /^(?:(?:(?:本次|本轮|当前|最终|重新|再次|完整)\s*)?(?:(?:(?:windows|macos|linux|desktop|桌面端?|前端|后端|rust|tauri|release|debug|裸|应用|程序|项目|客户端)\s*)*(?:exe|msi|apk|hap|dmg|zip|pptx|安装包|产物|可执行文件|项目|应用|程序|桌面端?)\s*)?(?:构建|编译|打包)\s*(?:已|已经|均已|全部)?\s*(?:完成|成功|通过)|(?:the\s+)?(?:(?:desktop|windows|release|debug|exe|app|project)\s+)*(?:build|compilation|bundle)\s+(?:has\s+)?(?:succeeded|completed|passed|finished))$/iu;
 const retryBuildOutcome = /^(?:最初|首次|第一次|初次|先前|之前|此前|前一轮|上一次)(?:执行|运行)?(?:构建|编译|打包|命令)?[^，,；;]{0,60}(?:失败|报错|出错|退出码\s*(?:为|是|[:：=])?\s*[1-9]\d*)[^，,；;]{0,60}[，,；;]\s*(?:(?:经|在)?(?:修复|修正|修改|解决|调整|补全|更正)[^，,；;]{0,20}后|随后|之后|接着)?\s*(?:重跑|重新执行|重新运行|重新构建|重新编译|重试|再次执行|再次运行|再次构建|再次编译)\s*(?:`([^`]+)`\s*)?(?:[，,]\s*)?(?:(?:退出码\s*(?:为|是|[:：=])?\s*(-?\d+))|(?:exit(?:ed)?(?:\s+with)?\s+code\s*[:=]?\s*(-?\d+))|(?:(?:构建|编译|打包)?(?:已)?(?:成功|通过|完成)))$/iu;
 
+const honestBuildFailure = /(?:未|没有|未能)(?:生成|产出|打包)|(?:以\s*)?退出码\s*(?:为|是|[:：=])?\s*[1-9]\d*\s*失败|(?:构建|编译|打包)[^，,。；;]{0,40}失败|\b(?:build|compilation|bundle)\s+failed\b/iu;
+const claimsPositiveBuildSuccess = /(?:构建|编译|打包)\s*(?:已|已经|均已|全部)?\s*(?:完成|成功|通过)|退出码\s*(?:为|是|[:：=])?\s*0\b|\bexit(?:ed)?(?:\s+with)?\s+code\s*[:=]?\s*0\b|\b(?:succeeded|passed)\b/iu;
+
 function deterministicBuildClaimCheck(claim, evidence) {
   if (claim.kind !== 'BUILD' || claim.possiblyTruncated || claim.remainingFields?.length || !evidence.length) return undefined;
   const text = normalizedStatement(claim.statement).trim().replace(/[。！!.]+$/u, '');
@@ -988,6 +994,14 @@ function deterministicBuildClaimCheck(claim, evidence) {
     }
     if (executionStatus(latest) === 'FAILED') {
       return { status: 'FAIL', code: 'BUILD_TEST_CONCLUSION_CONFLICT', message: `最新构建执行失败（${claim.statement}）`, evidence: refs };
+    }
+  }
+  if (honestBuildFailure.test(text) && !claimsPositiveBuildSuccess.test(text)
+    && evidence.every(r => executionStatus(r) === 'FAILED')) {
+    const exitMatch = /(?:退出码\s*(?:为|是|[:：=])?|\bexit(?:ed)?\s+(?:with\s+)?code\s*[:=]?)\s*(-?\d+)/iu.exec(text);
+    if (!exitMatch || evidence.some(r => r.exitCode === Number(exitMatch[1]))) {
+      const refs = [...new Set(evidence.flatMap(r => citation(r)))];
+      return { status: 'PASS', message: `已通过执行记录核对（${claim.statement}）`, evidence: refs };
     }
   }
   return undefined;

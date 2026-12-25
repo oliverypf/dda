@@ -357,6 +357,7 @@ export function createSubagentCoordinator({
   spillDir,
   inlineSummaryMaxChars = INLINE_SUMMARY_MAX_CHARS,
   parentSignal,
+  controlKernel,
   logger = console
 } = {}) {
   const sessions = new Map();
@@ -758,6 +759,15 @@ export function createSubagentCoordinator({
     const linked = createLinkedSignal(parentCallSignal ?? parentSignal, session.controller, timeoutMs);
     let releaseSlot;
     let budgetExceeded = false;
+    const quotaTaskId = `subagent:${session.id}`;
+    controlKernel?.registerTaskQuota?.(quotaTaskId, {
+      parentTaskId: 'root',
+      scopeId: session.id,
+      maxTurns: Number.isInteger(maxToolRounds) && maxToolRounds > 0 ? maxToolRounds : Infinity,
+      maxTokens: Number.isInteger(batchBudget?.maxTotalTokens) && batchBudget.maxTotalTokens > 0
+        ? batchBudget.maxTotalTokens
+        : Infinity
+    });
     const testReceipts = [];
     let turnToolCalls = 0;
     let turnLastRound = 0;
@@ -803,6 +813,18 @@ export function createSubagentCoordinator({
 
       const handleSubagentUsageSample = (sample) => {
         mergeUsage(session.usage, sample);
+        if (controlKernel?.consumeQuota) {
+          const deltaTokens = (Number(sample?.inputTokens) || 0) + (Number(sample?.outputTokens) || 0);
+          try {
+            controlKernel.consumeQuota(quotaTaskId, { tokens: deltaTokens });
+          } catch (quotaErr) {
+            if (quotaErr?.code === 'SAFETY_QUOTA_EXCEEDED') {
+              budgetExceeded = true;
+              if (batchBudget) batchBudget.exceeded = true;
+              session.controller.abort(new Error('SUBAGENT_TOKEN_BUDGET_EXCEEDED'));
+            }
+          }
+        }
         if (batchBudget) {
           mergeUsage(batchBudget.usage, sample);
           if (Number.isInteger(batchBudget.maxTotalTokens)
@@ -893,9 +915,20 @@ export function createSubagentCoordinator({
         },
         onEvent: async (event) => {
           if (event.kind === 'tool.call_requested') {
+            const prevRound = turnLastRound;
             turnToolCalls += 1;
             session.toolCallsCount += 1;
             turnLastRound = Math.max(turnLastRound, Number(event.round) || 0);
+            if (controlKernel?.consumeQuota && turnLastRound > prevRound) {
+              try {
+                controlKernel.consumeQuota(quotaTaskId, { turns: turnLastRound - prevRound });
+              } catch (quotaErr) {
+                if (quotaErr?.code === 'SAFETY_QUOTA_EXCEEDED') {
+                  budgetExceeded = true;
+                  session.controller.abort(new Error('SUBAGENT_TOKEN_BUDGET_EXCEEDED'));
+                }
+              }
+            }
             emitSubagentEvent('subagent.progress', {
               batchId,
               agentId: session.id,
@@ -1095,6 +1128,7 @@ export function createSubagentCoordinator({
       session.lastResult = turnResult;
       return turnResult;
     } finally {
+      controlKernel?.advanceScopeEpoch?.(session.id, 'SUBAGENT_TURN_SETTLED');
       linked.cleanup();
       if (releaseSlot) releaseSlot();
       session.activePromise = null;
@@ -1560,7 +1594,7 @@ export function createSubagentCoordinator({
           };
         }
         if (parentMonitor && details.changedFiles?.length > 0) {
-          await parentMonitor.authorize(ACTIONS.WRITE_FILE, { path: previewPath }, lease);
+          await parentMonitor.authorize(ACTIONS.WRITE_FILE, { path: previewPath, content: previewContent }, lease, { signal: context.signal ?? parentSignal });
         }
       }
 

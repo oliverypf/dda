@@ -219,6 +219,7 @@ const resolveHostAppVersion = () => {
 const POLICY_DENIAL_CODE_RE = /^(?:NETWORK_URL_NOT_REVIEWED|APPROVAL_REJECTED|APPROVAL_DENIED|APPROVAL_TIMEOUT|TOOL_NOT_ALLOWED_IN_MODE|TOOL_OUTSIDE_EXECUTION_SCOPE|POLICY_DENIED|BLOCK(?:ED)?)$/iu;
 const LEASE_SANDBOX_CODE_RE = /^(?:SAFETY_LEASE_REQUIRED|SAFETY_NETWORK_INVALID|SCOPE_VIOLATION|PROTECTED_PATH.*|LEASE_.*|EXECUTION_LEASE_.*)$/iu;
 const SCHEMA_ARG_CODE_RE = /^(?:TOOL_CALL_ARGUMENTS_.*|TOOL_INVALID_INPUT|INVALID_INPUT|TOOL_DUPLICATE_REQUEST|SCHEMA_.*)$/iu;
+const OUTPUT_CONTRACT_CODE_RE = /^(?:TOOL_OUTPUT_AFTER_EFFECT|TOOL_OUTPUT_TOO_LARGE|TOOL_INVALID_OUTPUT)$/iu;
 const WEB_TOOL_NAMES = new Set(['web.fetch', 'web.search', 'network.request', 'browser.open', 'browser.interact']);
 const SHELL_TOOL_NAMES = new Set(['shell.execute', 'test.execute']);
 
@@ -232,7 +233,7 @@ export function classifyFailureTaxonomy(item = {}) {
   if (LEASE_SANDBOX_CODE_RE.test(code) || LEASE_SANDBOX_CODE_RE.test(decisionReason)) {
     return { taxonomy: FAILURE_TAXONOMY.LEASE_OR_SANDBOX_BLOCKED, isPolicyBlock: true };
   }
-  if (SCHEMA_ARG_CODE_RE.test(code)) {
+  if (SCHEMA_ARG_CODE_RE.test(code) || OUTPUT_CONTRACT_CODE_RE.test(code)) {
     return { taxonomy: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, isPolicyBlock: false };
   }
   if (WEB_TOOL_NAMES.has(tool) || /^WEB_/u.test(code) || typeof item?.url === 'string' || typeof item?.host === 'string') {

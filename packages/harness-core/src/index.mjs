@@ -9,6 +9,12 @@
 // See docs/MONOLITH_EXTRACTION_STATUS.md for what is and is not extracted yet.
 
 export { HarnessFacade, createHarnessFacade, optionsToArgs } from './harness-facade.mjs';
+export {
+  ControlKernel,
+  createControlKernel,
+  projectPairedTranscript,
+  assertStrictToolCallPairing
+} from './control-kernel.mjs';
 
 // Re-export the shared model so shells can depend on a single entry point.
 export * from '../../harness-model/src/index.mjs';

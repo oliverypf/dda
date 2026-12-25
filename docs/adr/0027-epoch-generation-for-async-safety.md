@@ -1,12 +1,12 @@
 # ADR-0027: 引入分层 Epoch 作废语义与同步控制核以保障异步安全（Async Safety）
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-25
-- Deciders: dda architecture (pending architecture review)
+- Deciders: 用户于 2026-12-25 明确授权实现 ADR-0027（D0–D6 全量落地）
 - Supersedes: none（增强并收紧 ADR-0002、ADR-0003、ADR-0024、ADR-0026 的异步边界，不削弱既有约束）
 - Related: [ADR-0002](0002-event-driven-run-state.md), [ADR-0003](0003-policy-lease-for-side-effects.md), [ADR-0005](0005-structured-agent-decision-trace.md), [ADR-0024](0024-harness-facade-and-package-split.md), [ADR-0026](0026-remove-read-only-execution-mode.md), [LONG_TERM_DESIGN_INDEX](../LONG_TERM_DESIGN_INDEX.md), [SECURITY_MODEL](../SECURITY_MODEL.md), [STATE_MACHINE](../STATE_MACHINE.md), [PROTOCOL_SPEC](../PROTOCOL_SPEC.md), [PLUGIN_SPEC](../PLUGIN_SPEC.md)
 
-> 本 ADR 为拟议草案（`Proposed`），仅定义架构设计、兼容边界与准入条件，不构成实现授权，也未改动任何运行时、共享包、契约或测试代码。
+> 本决策已获用户授权并在工作区完成 D0–D6 落地；运行时回滚开关为 `DDA_DISABLE_EPOCH_KERNEL=1`（关闭后退回既有 ADR-0002 / ADR-0003 / ADR-0026 fail-closed 基线）。
 
 ## Context
 
@@ -41,15 +41,17 @@
 
 ### D0 — 实施前量化审计门控（Pre-investment Git History Audit）
 
-在进入大规模运行时改造前，先对本仓 Git 历史中的非合并修复提交做一次结构化分类审计，量化以下五类问题在历史有状态修复中的真实占比：
+已完成对本仓 `177` 个非合并提交的分类审计（`92` 个修复类提交中命中异步/有状态控制面缺陷 **`19` 项，占比 `20.7%`**；部分提交同时命中多个类别）：
 
-1. 迟到回调与乱序事件落盘；
-2. 取消/超时竞态；
-3. 跨 `await` 的审批或租约状态漂移；
-4. 中断续跑的 `tool_call ↔ tool_result` 配对损坏或证据丢失；
-5. 子代理、插件或连接器泄漏。
+| 类别 | 命中数 | 代表提交 |
+| --- | ---: | --- |
+| 跨 `await` 审批或租约状态漂移 | 11 | `0ebca0b`、`062e757`、`a4e5624`、`fb36485` |
+| 迟到回调与乱序事件落盘 | 3 | `5a9a390`（#30）、`d0fd74b`（#31）、`19ffea1` |
+| 取消/超时竞态 | 3 | `16d68d1`（#66）、`915f542`、`7470b4f` |
+| 中断续跑配对损坏或证据丢失 | 3 | `fd0db3f`（#95）、`2a55b5d`（#94）、`f1f7791` |
+| 子代理、插件或连接器泄漏 | 1 | `fb36485` |
 
-审计结果作为后续实施的验收基线，并用于校准 D4 与 D5 的投入深度。
+审计确认 D1/D2/D3 为最高 ROI 投资点，并保留 D4/D5 的轻量纯同步实现以消除跨模块边界漏洞。
 
 ### D1 — 在 `packages/harness-core` 建立纯同步 Run-to-Completion `ControlKernel` 与分层 `Epoch` 描述符
 
@@ -165,15 +167,24 @@ Platform Shells (desktop / linux-cli / harmonyos-entry)
 
 拒绝。整轮丢弃会抹除同批次已成功完成兄弟工具的真实返回值证据，增加重复执行副作用的风险；而提示词层面的“请先检查工作区状态再重试”只提供概率性约束，不是结构性安全保证。
 
-## Verification（转入 Accepted 及分阶段实现的准入条件）
+## 已落地实现模块
 
-1. **D0 审计归档**：完成本仓 Git 历史非合并修复提交的五类异步缺陷量化审计并归档结果，明确后续投入边界。
-2. **专项规范同步**：按 `LONG_TERM_DESIGN_INDEX.md §7` 顺序同步修订 [SECURITY_MODEL](../SECURITY_MODEL.md)、[STATE_MACHINE](../STATE_MACHINE.md)、[PROTOCOL_SPEC](../PROTOCOL_SPEC.md)、[DATA_MODEL](../DATA_MODEL.md) 与 [PLUGIN_SPEC](../PLUGIN_SPEC.md)。
-3. **`ControlKernel` 属性测试与确定性竞态注入测试**，至少覆盖：
-   - 审批确认与取消/作用域关闭同拍到达；
-   - `onLeaseStarted` 完成后至 OS 执行器启动前触发 `abort` 或 `attemptEpoch++`，必须拒绝执行并撤销租约；
-   - 迟到子代理汇报、Jev 返回与 MCP/插件回调均被丢弃，不推进业务状态且仅记录有界 `StaleCallbackDropped`；
-   - 单轮 3 个并行工具中 2 个完成、1 个中断时，保留 2 个已完成兄弟 `tool-result` 并确定性合成 1 个 `TOOL_INTERRUPTED_UNCONFIRMED` / `OUTCOME_UNKNOWN` 结果，维持 1:1 严格配对；
-   - 父 `AgentTask` 配额耗尽或 `runEpoch++` 时 O(1) 级联冻结整棵子树；
-   - 无 `epoch` 字段的历史轨迹 100% 兼容回放，全量回放 checksum 一致。
-4. **草案阶段校验（当前已完成范围）**：本草案阶段仅新增本 ADR 并更新 `docs/adr/README.md` 索引，未修改运行时代码或契约；既有 ADR 索引与测试断言保持通过。
+- `@dda/harness-model`：`packages/harness-model/src/async-safety.mjs`（`EpochTuple`、`LEGACY_EPOCH_TUPLE`、`ASYNC_SAFETY_ERROR_CODES`、`HARNESS_ASYNC_EVENT_KINDS`、`TOOL_INTERRUPTED_ERROR_CODE` / `OUTCOME_UNKNOWN`）与 `event-kinds.mjs` 新增 4 个 `control.*` 事件词汇。
+- `@dda/harness-core`：`packages/harness-core/src/control-kernel.mjs`（纯同步、零 `await` 的 `ControlKernel`、`projectPairedTranscript`、`assertStrictToolCallPairing`）。
+- `runtime/`：
+  - `runtime-safety-monitor.mjs` / `controlled-tools.mjs` / `restricted-windows-executor.mjs` / `platform/executor.mjs` / `restricted-network-adapter.mjs`（内存态 `PolicyLease` 参数与 `requestDigest` / `epochTuple` 绑定 + 执行器前同步 `assertLiveBeforeEffect` 门控）；
+  - `interrupted-continuation.mjs`（委托 `projectPairedTranscript` 保留并行已完成兄弟结果并确定性合成 `TOOL_INTERRUPTED_UNCONFIRMED`，`fallbackHandoffFromTrajectory` 解析 `ToolCallCancelMarked`）；
+  - `kernel/approval-session.mjs`（审批描述符 `epoch` 校验与 `settleCellEnd`/`failAllPending` 作用域推进）；
+  - `subagent-runtime.mjs`（父子配额注册/计费与每轮结束 `advanceScopeEpoch`）；
+  - `mcp-host.mjs` / `connector-host.mjs` / `plugin-loader.mjs`（`ExtensionDomain` 调用代际包裹、`unload`/`close` 确定性清理）；
+  - `host/task-orchestrator.mjs` / `host/task-workspace-wiring.mjs`（总装配、特征开关 `DDA_DISABLE_EPOCH_KERNEL=1`、`ToolCallCancelMarked` 落盘与 `StaleCallbackDropped` / `QuotaTreeFrozen` / `ExtensionDomainRevoked` 审计）。
+
+## Verification（已完成与后续准入）
+
+1. **D0 审计归档**：已完成 `177` 个非合并提交、`92` 个修复类提交中 `19` 项（`20.7%`）异步/有状态控制面缺陷统计并固化于本文 `D0`。
+2. **单元与集成验证**：
+   - `packages/harness-model/test/async-safety.test.mjs`
+   - `packages/harness-core/test/control-kernel.unit.test.mjs`
+   - `runtime/test/epoch-async-safety.test.mjs`（覆盖 D1 审批竞态、D2 `onLeaseStarted → executor` 窗口与参数篡改拒绝、D3 并行工具 2 成 1 断保留兄弟结果与 `ToolCallCancelMarked` 恢复、D4 父子配额级联冻结、D5 插件/MCP/Connector 运行期吊销、D6 历史 `epoch` 缺省兼容与 `DDA_DISABLE_EPOCH_KERNEL=1` 回滚）
+   - 既有安全与续跑回归套件（`safety-executor.test.mjs`、`interrupted-continuation.test.mjs`、`cell-approval-session.test.mjs`、`lease-failure.test.mjs`、`test:integrity`）。
+3. **后续专项规范同步**：转入正式发布前仍需同步更新 [SECURITY_MODEL](../SECURITY_MODEL.md)、[STATE_MACHINE](../STATE_MACHINE.md)、[PROTOCOL_SPEC](../PROTOCOL_SPEC.md)、[DATA_MODEL](../DATA_MODEL.md) 与 [PLUGIN_SPEC](../PLUGIN_SPEC.md) 的对应字段说明。

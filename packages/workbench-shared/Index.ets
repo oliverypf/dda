@@ -89,8 +89,12 @@ export {
 export {
   NearestPatchMatch,
   SmartEditResult,
+  PatchReplacementItem,
+  FailedPatchReplacement,
+  SmartEditBatchResult,
   findNearestPatchMatches,
-  applySmartEdit
+  applySmartEdit,
+  applySmartEditBatch
 } from './src/main/ets/text-patch';
 
 export {
@@ -129,15 +133,18 @@ export {
   StoredRsiCohortItem,
   StoredRsiCohortSummary,
   StoredTaskDiagnosticReport,
+  HarmonyDiagnosisValidationResult,
   ErrorCodeCount,
   DiagnosisReportShortcuts,
   redactDiagnosticText,
   classifyTaskFailure,
+  buildHarmonyTaxonomyPlaybook,
   inspectStoredTaskDiagnostics,
   filterDiagnosableTasks,
   summarizeDiagnosisErrorCodes,
   buildTaskDiagnosisDisplayPrompt,
   buildHarmonyTaskDiagnosisPrompt,
+  validateAndNormalizeHarmonyDiagnosisReport,
   extractDiagnosisReportShortcuts,
   buildDiagnosisFixTaskPrompt,
   buildDiagnosisRsiEvolutionPrompt,
@@ -228,3 +235,12 @@ export {
   consolidateStoredExperiences,
   NoticePolicy
 } from './src/main/ets/memory-governance';
+
+export {
+  WorkbenchTurnInput,
+  WorkbenchComparativeBenchmark,
+  WorkbenchIntentAnalysis,
+  isWorkbenchFollowupConfirmation,
+  analyzeWorkbenchUserIntent,
+  renderWorkbenchIntentBrief
+} from './src/main/ets/intent-understanding';

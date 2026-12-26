@@ -342,13 +342,171 @@ export const findNearestPatchMatches = (source, oldText) => {
   return picked;
 };
 
+const resolveReplacementMatch = (source, replacement, normalizeLineEndings) => {
+  const expectedCount = replacement.expectedCount === undefined ? 1 : replacement.expectedCount;
+  let effectiveOld = replacement.oldText;
+  let effectiveNew = replacement.newText;
+  let { count, matchLines } = countExactMatches(source, effectiveOld);
+  if (count === 0 && normalizeLineEndings && (source.includes('\r\n') || replacement.oldText.includes('\r\n'))) {
+    const uniformEol = detectUniformEol(source);
+    if (uniformEol) {
+      const adaptedOld = convertEol(replacement.oldText, uniformEol);
+      if (adaptedOld !== replacement.oldText) {
+        const adapted = countExactMatches(source, adaptedOld);
+        if (adapted.count === expectedCount) {
+          effectiveOld = adaptedOld;
+          effectiveNew = convertEol(replacement.newText, uniformEol);
+          count = adapted.count;
+          matchLines = adapted.matchLines;
+        }
+      }
+    }
+  }
+  if (count === 0 && normalizeLineEndings) {
+    const stripped = stripCopiedLineNumberGutter(replacement.oldText, replacement.newText);
+    if (stripped) {
+      const uniformEol = detectUniformEol(source);
+      const candidates = [{ oldCandidate: stripped.oldText, newCandidate: stripped.newText }];
+      if (uniformEol) {
+        const eolOld = convertEol(stripped.oldText, uniformEol);
+        if (eolOld !== stripped.oldText) {
+          candidates.push({ oldCandidate: eolOld, newCandidate: convertEol(stripped.newText, uniformEol) });
+        }
+      }
+      for (const candidate of candidates) {
+        const strippedMatch = countExactMatches(source, candidate.oldCandidate);
+        if (strippedMatch.count === expectedCount) {
+          effectiveOld = candidate.oldCandidate;
+          effectiveNew = candidate.newCandidate;
+          count = strippedMatch.count;
+          matchLines = strippedMatch.matchLines;
+          break;
+        }
+      }
+    }
+  }
+  if (count === 0 && normalizeLineEndings && expectedCount === 1) {
+    const matchedSlice = matchIgnoringTrailingSpaces(source, replacement.oldText);
+    if (matchedSlice !== null) {
+      const uniformEol = detectUniformEol(source);
+      effectiveOld = matchedSlice;
+      effectiveNew = uniformEol ? convertEol(replacement.newText, uniformEol) : replacement.newText;
+      count = 1;
+      matchLines = [lineNumberAtOffset(source, source.indexOf(matchedSlice))];
+    }
+  }
+  if (count !== expectedCount) {
+    let lineEndingMismatch = false;
+    if (count === 0 && (source.includes('\r\n') || replacement.oldText.includes('\r\n'))) {
+      const normalizedCurrent = source.replace(/\r\n/gu, '\n');
+      const normalizedOld = replacement.oldText.replace(/\r\n/gu, '\n');
+      if (normalizedOld !== replacement.oldText || normalizedCurrent !== source) {
+        lineEndingMismatch = normalizedCurrent.includes(normalizedOld);
+      }
+    }
+    const nearestMatches = count === 0 && !lineEndingMismatch
+      ? findNearestPatchMatches(source, replacement.oldText)
+      : [];
+    return {
+      ok: false,
+      expectedCount,
+      matchCount: count,
+      matchLines,
+      lineEndingMismatch,
+      nearestMatches
+    };
+  }
+  const spans = [];
+  let cursor = source.indexOf(effectiveOld);
+  while (cursor >= 0) {
+    spans.push({ start: cursor, end: cursor + effectiveOld.length, newText: effectiveNew });
+    cursor = source.indexOf(effectiveOld, cursor + effectiveOld.length);
+  }
+  return {
+    ok: true,
+    expectedCount,
+    effectiveOld,
+    effectiveNew,
+    spans
+  };
+};
+
+const MAX_LCS_DIFF_LINES = 2500;
+
+const computeMiddleLineDiffOps = (leftSlice, rightSlice) => {
+  const m = leftSlice.length;
+  const n = rightSlice.length;
+  // Myers O((N+M)D) shortest edit script with bounded fallback
+  const maxD = Math.min(m + n, 600);
+  const offset = maxD;
+  const v = new Int32Array(2 * maxD + 1);
+  v.fill(-1);
+  v[offset + 1] = 0;
+  const trace = [];
+  let foundD = -1;
+  for (let d = 0; d <= maxD; d += 1) {
+    trace.push(v.slice());
+    for (let k = -d; k <= d; k += 2) {
+      let x;
+      if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+        x = v[offset + k + 1];
+      } else {
+        x = v[offset + k - 1] + 1;
+      }
+      let y = x - k;
+      while (x < m && y < n && leftSlice[x] === rightSlice[y]) {
+        x += 1;
+        y += 1;
+      }
+      v[offset + k] = x;
+      if (x >= m && y >= n) {
+        foundD = d;
+        break;
+      }
+    }
+    if (foundD >= 0) break;
+  }
+  if (foundD < 0) return null;
+
+  const ops = [];
+  let x = m;
+  let y = n;
+  for (let d = foundD; d >= 0; d -= 1) {
+    const prev = trace[d];
+    const k = x - y;
+    let prevK;
+    if (k === -d || (k !== d && prev[offset + k - 1] < prev[offset + k + 1])) {
+      prevK = k + 1;
+    } else {
+      prevK = k - 1;
+    }
+    const prevX = prev[offset + prevK];
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) {
+      x -= 1;
+      y -= 1;
+      ops.push({ type: 'eq', leftIdx: x, rightIdx: y });
+    }
+    if (d > 0) {
+      if (x === prevX) {
+        y -= 1;
+        ops.push({ type: 'ins', rightIdx: y });
+      } else {
+        x -= 1;
+        ops.push({ type: 'del', leftIdx: x });
+      }
+    }
+  }
+  ops.reverse();
+  return ops;
+};
+
 /**
  * Apply exact, bounded replacements.  The caller supplies the current file
  * digest so a stale SWE-bench style patch cannot silently overwrite a newer
- * edit.  Replacements are intentionally sequential and exact: fuzzy hunks
- * make an agent's write non-deterministic and are difficult to audit.
- * Unambiguous CRLF/LF line-ending differences against a uniform-EOL file are
- * aligned deterministically while preserving the file's original line endings.
+ * edit.  All replacements are validated against the pre-patch snapshot first:
+ * non-overlapping hunks are applied atomically in descending offset order, and
+ * multiple failing hunks are reported together in `details.failedReplacements`.
  */
 export const applyTextPatch = (before, replacements, expectedDigest, { normalizeLineEndings = true } = {}) => {
   if (typeof before !== 'string' || !Array.isArray(replacements) || replacements.length < 1 || replacements.length > MAX_REPLACEMENTS) {
@@ -358,7 +516,7 @@ export const applyTextPatch = (before, replacements, expectedDigest, { normalize
   const normalizedDigest = typeof expectedDigest === 'string' && /^[a-f0-9]{64}$/iu.test(expectedDigest)
     ? `sha256:${expectedDigest.toLowerCase()}` : expectedDigest;
   if (expectedDigest !== undefined && normalizedDigest !== digest(before)) throw new TextPatchError('PATCH_STALE_DIGEST');
-  let current = before;
+
   for (let replacementIndex = 0; replacementIndex < replacements.length; replacementIndex += 1) {
     const replacement = replacements[replacementIndex];
     if (!replacement || typeof replacement !== 'object' || Array.isArray(replacement)
@@ -368,99 +526,97 @@ export const applyTextPatch = (before, replacements, expectedDigest, { normalize
       || Buffer.byteLength(replacement.newText, 'utf8') > MAX_PATCH_TEXT) throw new TextPatchError('PATCH_TOO_LARGE');
     const expectedCount = replacement.expectedCount === undefined ? 1 : replacement.expectedCount;
     if (!Number.isInteger(expectedCount) || expectedCount < 1 || expectedCount > 32) throw new TextPatchError('PATCH_INVALID');
-    let effectiveOld = replacement.oldText;
-    let effectiveNew = replacement.newText;
-    let { count, matchLines } = countExactMatches(current, effectiveOld);
-    if (count === 0 && normalizeLineEndings && (current.includes('\r\n') || replacement.oldText.includes('\r\n'))) {
-      const uniformEol = detectUniformEol(current);
-      if (uniformEol) {
-        const adaptedOld = convertEol(replacement.oldText, uniformEol);
-        if (adaptedOld !== replacement.oldText) {
-          const adapted = countExactMatches(current, adaptedOld);
-          if (adapted.count === expectedCount) {
-            effectiveOld = adaptedOld;
-            effectiveNew = convertEol(replacement.newText, uniformEol);
-            count = adapted.count;
-            matchLines = adapted.matchLines;
-          }
-        }
-      }
-    }
-    if (count === 0 && normalizeLineEndings) {
-      const stripped = stripCopiedLineNumberGutter(replacement.oldText, replacement.newText);
-      if (stripped) {
-        const uniformEol = detectUniformEol(current);
-        const candidates = [{ oldCandidate: stripped.oldText, newCandidate: stripped.newText }];
-        if (uniformEol) {
-          const eolOld = convertEol(stripped.oldText, uniformEol);
-          if (eolOld !== stripped.oldText) {
-            candidates.push({ oldCandidate: eolOld, newCandidate: convertEol(stripped.newText, uniformEol) });
-          }
-        }
-        for (const candidate of candidates) {
-          const strippedMatch = countExactMatches(current, candidate.oldCandidate);
-          if (strippedMatch.count === expectedCount) {
-            effectiveOld = candidate.oldCandidate;
-            effectiveNew = candidate.newCandidate;
-            count = strippedMatch.count;
-            matchLines = strippedMatch.matchLines;
-            break;
-          }
-        }
-      }
-    }
-    if (count === 0 && normalizeLineEndings && expectedCount === 1) {
-      const matchedSlice = matchIgnoringTrailingSpaces(current, replacement.oldText);
-      if (matchedSlice !== null) {
-        const uniformEol = detectUniformEol(current);
-        effectiveOld = matchedSlice;
-        effectiveNew = uniformEol ? convertEol(replacement.newText, uniformEol) : replacement.newText;
-        count = 1;
-        matchLines = [lineNumberAtOffset(current, current.indexOf(matchedSlice))];
-      }
-    }
-    if (count !== expectedCount) {
-      let lineEndingMismatch = false;
-      if (count === 0 && (current.includes('\r\n') || replacement.oldText.includes('\r\n'))) {
-        const normalizedCurrent = current.replace(/\r\n/gu, '\n');
-        const normalizedOld = replacement.oldText.replace(/\r\n/gu, '\n');
-        if (normalizedOld !== replacement.oldText || normalizedCurrent !== current) {
-          lineEndingMismatch = normalizedCurrent.includes(normalizedOld);
-        }
-      }
-      const nearestMatches = count === 0 && !lineEndingMismatch
-        ? findNearestPatchMatches(current, replacement.oldText)
-        : [];
-      const linesSuffix = matchLines.length > 0
-        ? ` (lines ${matchLines.join(', ')}${count > matchLines.length ? ', ...' : ''})`
-        : '';
-      const eolSuffix = lineEndingMismatch ? ' (line ending mismatch: CRLF vs LF)' : '';
-      throw new TextPatchError(
-        `PATCH_MATCH_COUNT:expected ${expectedCount}, found ${count}${linesSuffix}${eolSuffix}`,
-        {
-          replacementIndex,
-          matchCount: count,
-          expectedCount,
-          ...(matchLines.length > 0 ? { matchLines } : {}),
-          ...(lineEndingMismatch ? { lineEndingMismatch: true } : {}),
-          ...(nearestMatches.length > 0 ? { nearestMatches } : {})
-        }
-      );
-    }
-    if (expectedCount === 1) {
-      current = current.replace(effectiveOld, effectiveNew);
-    } else {
-      current = current.split(effectiveOld).join(effectiveNew);
-    }
-    if (Buffer.byteLength(current, 'utf8') > MAX_PATCH_FILE_BYTES) throw new TextPatchError('PATCH_TOO_LARGE:result exceeds 1 MiB');
   }
+
+  const resolved = replacements.map((replacement) => resolveReplacementMatch(before, replacement, normalizeLineEndings));
+  const failedReplacements = [];
+  for (let i = 0; i < resolved.length; i += 1) {
+    const res = resolved[i];
+    if (!res.ok) {
+      failedReplacements.push({
+        replacementIndex: i,
+        matchCount: res.matchCount,
+        expectedCount: res.expectedCount,
+        ...(res.matchLines.length > 0 ? { matchLines: res.matchLines } : {}),
+        ...(res.lineEndingMismatch ? { lineEndingMismatch: true } : {}),
+        ...(res.nearestMatches.length > 0 ? { nearestMatches: res.nearestMatches } : {})
+      });
+    }
+  }
+  if (failedReplacements.length > 0) {
+    const first = failedReplacements[0];
+    const linesSuffix = Array.isArray(first.matchLines) && first.matchLines.length > 0
+      ? ` (lines ${first.matchLines.join(', ')}${first.matchCount > first.matchLines.length ? ', ...' : ''})`
+      : '';
+    const eolSuffix = first.lineEndingMismatch ? ' (line ending mismatch: CRLF vs LF)' : '';
+    throw new TextPatchError(
+      `PATCH_MATCH_COUNT:expected ${first.expectedCount}, found ${first.matchCount}${linesSuffix}${eolSuffix}`,
+      {
+        replacementIndex: first.replacementIndex,
+        matchCount: first.matchCount,
+        expectedCount: first.expectedCount,
+        ...(first.matchLines ? { matchLines: first.matchLines } : {}),
+        ...(first.lineEndingMismatch ? { lineEndingMismatch: true } : {}),
+        ...(first.nearestMatches ? { nearestMatches: first.nearestMatches } : {}),
+        ...(replacements.length > 1 ? { failedReplacements } : {})
+      }
+    );
+  }
+
+  // Gather all concrete spans against `before` and check for overlaps.
+  const allSpans = [];
+  for (let i = 0; i < resolved.length; i += 1) {
+    for (const span of resolved[i].spans) {
+      allSpans.push({ ...span, replacementIndex: i });
+    }
+  }
+  allSpans.sort((a, b) => a.start - b.start || a.end - b.end);
+  let hasOverlap = false;
+  for (let i = 1; i < allSpans.length; i += 1) {
+    if (allSpans[i].start < allSpans[i - 1].end) {
+      hasOverlap = true;
+      break;
+    }
+  }
+
+  let current;
+  if (!hasOverlap) {
+    // Apply atomically against the pre-patch snapshot from end to start so an
+    // earlier replacement's inserted text can never be re-matched by a later hunk.
+    current = before;
+    for (let i = allSpans.length - 1; i >= 0; i -= 1) {
+      const span = allSpans[i];
+      current = current.slice(0, span.start) + span.newText + current.slice(span.end);
+    }
+  } else {
+    // Fallback for overlapping hunks: reject conflicting sequential drift.
+    current = before;
+    for (let i = 0; i < resolved.length; i += 1) {
+      const step = resolveReplacementMatch(current, replacements[i], normalizeLineEndings);
+      if (!step.ok) {
+        throw new TextPatchError(
+          `PATCH_OVERLAPPING_REPLACEMENTS:replacements overlap in source file (replacement ${i})`,
+          { replacementIndex: i }
+        );
+      }
+      if (step.expectedCount === 1) {
+        const idx = current.indexOf(step.effectiveOld);
+        current = current.slice(0, idx) + step.effectiveNew + current.slice(idx + step.effectiveOld.length);
+      } else {
+        current = current.split(step.effectiveOld).join(step.effectiveNew);
+      }
+    }
+  }
+
+  if (Buffer.byteLength(current, 'utf8') > MAX_PATCH_FILE_BYTES) throw new TextPatchError('PATCH_TOO_LARGE:result exceeds 1 MiB');
   return current;
 };
 
-/** Produce a compact unified diff with one changed hunk and bounded output. */
-export const unifiedTextDiff = (before, after, path = 'file') => {
+/** Produce a compact multi-hunk unified diff with bounded output. */
+export const unifiedTextDiff = (before, after, path = 'file', { contextLines = 3 } = {}) => {
   if (typeof before !== 'string' || typeof after !== 'string') throw new TextPatchError('PATCH_INVALID');
   if (before === after) return '';
+  const safeContext = Number.isInteger(contextLines) && contextLines >= 0 && contextLines <= 15 ? contextLines : 3;
   const left = splitLines(before);
   const right = splitLines(after);
   let prefix = 0;
@@ -470,10 +626,108 @@ export const unifiedTextDiff = (before, after, path = 'file') => {
     && left[left.length - 1 - suffix] === right[right.length - 1 - suffix]) suffix += 1;
   const leftEnd = left.length - suffix;
   const rightEnd = right.length - suffix;
-  const lines = [`--- a/${path}`, `+++ b/${path}`, `@@ -${prefix + 1},${Math.max(0, leftEnd - prefix)} +${prefix + 1},${Math.max(0, rightEnd - prefix)} @@`];
-  for (const line of left.slice(prefix, leftEnd)) lines.push(`-${line.replace(/\n$/u, '')}`);
-  for (const line of right.slice(prefix, rightEnd)) lines.push(`+${line.replace(/\n$/u, '')}`);
-  return lines.join('\n').slice(0, MAX_PATCH_TEXT);
+  const header = [`--- a/${path}`, `+++ b/${path}`];
+
+  const leftMiddle = left.slice(prefix, leftEnd);
+  const rightMiddle = right.slice(prefix, rightEnd);
+  const ops = (leftMiddle.length + rightMiddle.length <= MAX_LCS_DIFF_LINES && leftMiddle.length > 0 && rightMiddle.length > 0)
+    ? computeMiddleLineDiffOps(leftMiddle, rightMiddle)
+    : null;
+
+  if (!ops) {
+    const lines = [
+      ...header,
+      `@@ -${prefix + 1},${Math.max(0, leftEnd - prefix)} +${prefix + 1},${Math.max(0, rightEnd - prefix)} @@`
+    ];
+    for (const line of leftMiddle) lines.push(`-${line.replace(/\n$/u, '')}`);
+    for (const line of rightMiddle) lines.push(`+${line.replace(/\n$/u, '')}`);
+    return lines.join('\n').slice(0, MAX_PATCH_TEXT);
+  }
+
+  // Build full-line op coordinates and group changed spans separated by > 2 * safeContext unchanged lines.
+  const changeRanges = [];
+  let inChange = false;
+  let rangeStart = -1;
+  for (let i = 0; i < ops.length; i += 1) {
+    if (ops[i].type !== 'eq') {
+      if (!inChange) {
+        inChange = true;
+        rangeStart = i;
+      }
+    } else if (inChange) {
+      changeRanges.push([rangeStart, i - 1]);
+      inChange = false;
+    }
+  }
+  if (inChange) changeRanges.push([rangeStart, ops.length - 1]);
+
+  if (changeRanges.length === 0) return '';
+
+  // Map each op index to its starting (leftLine0, rightLine0) inside the full arrays.
+  const fullOps = [];
+  for (let i = Math.max(0, prefix - safeContext); i < prefix; i += 1) {
+    fullOps.push({ type: 'eq', text: left[i], oldLine: i + 1, newLine: i + 1 });
+  }
+  let curOld = prefix + 1;
+  let curNew = prefix + 1;
+  const middleOffset = fullOps.length;
+  for (const op of ops) {
+    if (op.type === 'eq') {
+      fullOps.push({ type: 'eq', text: leftMiddle[op.leftIdx], oldLine: curOld, newLine: curNew });
+      curOld += 1;
+      curNew += 1;
+    } else if (op.type === 'del') {
+      fullOps.push({ type: 'del', text: leftMiddle[op.leftIdx], oldLine: curOld, newLine: curNew });
+      curOld += 1;
+    } else {
+      fullOps.push({ type: 'ins', text: rightMiddle[op.rightIdx], oldLine: curOld, newLine: curNew });
+      curNew += 1;
+    }
+  }
+  const tailEnd = Math.min(left.length, leftEnd + safeContext);
+  for (let i = leftEnd; i < tailEnd; i += 1) {
+    const rightIdx = rightEnd + (i - leftEnd);
+    fullOps.push({ type: 'eq', text: left[i], oldLine: i + 1, newLine: rightIdx + 1 });
+  }
+
+  const shiftedRanges = changeRanges.map(([s, e]) => [s + middleOffset, e + middleOffset]);
+  const hunkGroups = [];
+  for (const [s, e] of shiftedRanges) {
+    const hStart = Math.max(0, s - safeContext);
+    const hEnd = Math.min(fullOps.length - 1, e + safeContext);
+    const prev = hunkGroups.at(-1);
+    if (prev && hStart <= prev.end + 1) {
+      prev.end = Math.max(prev.end, hEnd);
+    } else {
+      hunkGroups.push({ start: hStart, end: hEnd });
+    }
+  }
+
+  const MAX_DIFF_CONTEXT_LINE_CHARS = 512;
+  const outLines = [...header];
+  for (const group of hunkGroups) {
+    const slice = fullOps.slice(group.start, group.end + 1);
+    const oldStart = slice[0].oldLine;
+    const newStart = slice[0].newLine;
+    let oldCount = 0;
+    let newCount = 0;
+    for (const op of slice) {
+      if (op.type === 'eq') { oldCount += 1; newCount += 1; }
+      else if (op.type === 'del') { oldCount += 1; }
+      else { newCount += 1; }
+    }
+    outLines.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+    for (const op of slice) {
+      const raw = op.text.replace(/\n$/u, '');
+      if (op.type === 'eq') {
+        const clipped = raw.length > MAX_DIFF_CONTEXT_LINE_CHARS ? `${raw.slice(0, MAX_DIFF_CONTEXT_LINE_CHARS)}…` : raw;
+        outLines.push(` ${clipped}`);
+      } else {
+        outLines.push(`${op.type === 'del' ? '-' : '+'}${raw}`);
+      }
+    }
+  }
+  return outLines.join('\n').slice(0, MAX_PATCH_TEXT);
 };
 
 export const textDigest = digest;

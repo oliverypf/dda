@@ -742,7 +742,11 @@ export const upsertSubAgent = (
       state: patch.state ?? 'RUNNING',
       startedAtMs: patch.startedAtMs ?? now,
       updatedAtMs: patch.updatedAtMs ?? now,
+      ...(patch.runId ? { runId: patch.runId } : {}),
+      ...(patch.role ? { role: patch.role } : {}),
       ...(patch.mode ? { mode: patch.mode } : {}),
+      ...(patch.isolation ? { isolation: patch.isolation } : {}),
+      ...(patch.dependsOn?.length ? { dependsOn: patch.dependsOn } : {}),
       ...(patch.worktreeBranch ? { worktreeBranch: patch.worktreeBranch } : {}),
       ...(patch.changedFilesCount !== undefined ? { changedFilesCount: patch.changedFilesCount } : {}),
       ...(patch.toolCallsCount !== undefined ? { toolCallsCount: patch.toolCallsCount } : {}),
@@ -752,7 +756,8 @@ export const upsertSubAgent = (
       ...(patch.round !== undefined ? { round: patch.round } : {}),
       ...(patch.currentTool ? { currentTool: patch.currentTool } : {}),
       ...(patch.errorCode ? { errorCode: patch.errorCode } : {}),
-      ...(patch.integrated !== undefined ? { integrated: patch.integrated } : {})
+      ...(patch.integrated !== undefined ? { integrated: patch.integrated } : {}),
+      ...(patch.summaryPreview ? { summaryPreview: patch.summaryPreview } : {})
     });
   }
   return {

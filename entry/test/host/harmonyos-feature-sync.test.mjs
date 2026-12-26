@@ -463,3 +463,218 @@ test('LocalCommandExecutor resolves git worktree commondir & packed-refs and Loc
   assert.equal(bridgeRes.exitCode, 0);
   assert.equal(receivedTimeout, 480000);
 });
+
+test('HarmonyOS engineering parity: gutter/ws smart edit, atomic batch edit, workspace_impact, and syntax check', async t => {
+  const shared = loadArkTS('@dda/workbench-shared');
+  assert.equal(shared.resolveCanonicalHarmonyToolName('workspace.impact'), 'workspace_impact');
+  assert.equal(shared.resolveCanonicalHarmonyToolName('task.plan'), 'task_plan');
+  assert.equal(shared.toolActionLabel('workspace_impact'), '分析代码引用与影响面');
+  assert.equal(shared.toolActionLabel('task_plan'), '更新开发计划');
+
+  const source = 'export function alpha() {\n  return 1;  \n}\nexport const beta = 2;\n';
+  const gutterOld = '1| export function alpha() {\n2|   return 1;\n3| }';
+  const gutterEdit = shared.applySmartEdit(source, gutterOld, 'export function alpha() {\n  return 10;\n}');
+  assert.equal(gutterEdit.ok, true);
+  assert.match(gutterEdit.content, /return 10;/);
+
+  const failedBatch = shared.applySmartEditBatch(source, [
+    { oldText: 'missingA', newText: 'newA' },
+    { oldText: 'missingB', newText: 'newB' }
+  ]);
+  assert.equal(failedBatch.ok, false);
+  assert.equal(failedBatch.errorCode, 'PATCH_MATCH_COUNT');
+  assert.equal(failedBatch.failedReplacements.length, 2);
+  assert.equal(failedBatch.content, source);
+
+  const overlapBatch = shared.applySmartEditBatch(source, [
+    { oldText: 'export function alpha()', newText: 'export function gamma()' },
+    { oldText: 'function alpha() {', newText: 'function delta() {' }
+  ]);
+  assert.equal(overlapBatch.ok, false);
+  assert.equal(overlapBatch.errorCode, 'PATCH_OVERLAPPING_REPLACEMENTS');
+
+  const okBatch = shared.applySmartEditBatch(source, [
+    { oldText: 'export function alpha() {\n  return 1;  \n}', newText: 'export function alpha() {\n  return 42;\n}' },
+    { oldText: 'export const beta = 2;', newText: 'export const beta = 99;' }
+  ]);
+  assert.equal(okBatch.ok, true);
+  assert.equal(okBatch.appliedCount, 2);
+  assert.match(okBatch.content, /return 42;/);
+  assert.match(okBatch.content, /beta = 99/);
+
+  const { workspace } = await createTempWorkspace(t);
+  await workspace.createFile('/src/core.ts', 'export function computeScore(n: number): number {\n  return n * 2;\n}\n');
+  await workspace.createFile('/src/caller.ts', "import { computeScore } from './core';\nexport const total = computeScore(3);\n");
+  await workspace.createFile('/test/core.test.ts', "import { computeScore } from '../src/core';\nconsole.log(computeScore(1));\n");
+
+  const { runWorkspaceImpact, checkHarmonyEditedFileSyntax } = loadArkTS('services/LocalWorkspaceProbes');
+  const impact = await runWorkspaceImpact(workspace, '/src/core.ts', 'computeScore');
+  assert.equal(impact.ok, true);
+  assert.deepEqual(impact.exportedSymbols, ['computeScore']);
+  assert.ok(impact.importers.includes('/src/caller.ts'));
+  assert.ok(impact.importers.includes('/test/core.test.ts'));
+  assert.ok(impact.references.length >= 2);
+  assert.equal(impact.relatedTests[0].path, '/test/core.test.ts');
+
+  assert.equal(await checkHarmonyEditedFileSyntax(workspace, '/src/ok.ts', 'export const a = { b: [1, 2] };\n'), '');
+  assert.match(await checkHarmonyEditedFileSyntax(workspace, '/src/bad.ts', 'export const a = { b: [1, 2;\n'), /Unmatched closing|Unclosed/i);
+  assert.match(await checkHarmonyEditedFileSyntax(workspace, '/src/conflict.ts', '<<<<<<< HEAD\nconst a = 1;\n=======\nconst a = 2;\n>>>>>>> main\n'), /conflict marker/i);
+});
+
+test('HarmonyOS diagnosis parity: evidenceLevel, Patient Zero, non-fixable shortcuts, grounding validator, subagent prompts, and transport self-repair', async t => {
+  const shared = loadArkTS('@dda/workbench-shared');
+  const { buildDiagnosisSubagentSystemPrompt, buildDiagnosisCorrelatorSystemPrompt } = loadArkTS('services/LocalSubagents');
+  const { workspace } = await createTempWorkspace(t);
+  const { LocalModelTransport } = loadArkTS('services/LocalModelTransport');
+  await workspace.createFile('/src/real-mod.ts', 'export const ok = true;\n');
+
+  // 1. INSUFFICIENT evidence report & Patient Zero preservation across >12 failures
+  const sparseReport = shared.inspectStoredTaskDiagnostics({
+    threadId: 't-sparse',
+    title: '信息缺失任务',
+    messages: [{ id: 't1', role: 'tool', toolName: 'run_command', status: 'failed', text: 'failed' }]
+  });
+  assert.equal(sparseReport.evidenceLevel, 'INSUFFICIENT');
+  assert.equal(sparseReport.fixabilityHint, 'INSUFFICIENT_EVIDENCE');
+
+  const longChainReport = shared.inspectStoredTaskDiagnostics({
+    threadId: 't-long',
+    title: '长链路补丁失败',
+    messages: Array.from({ length: 15 }, (_, idx) => ({
+      id: `m-${idx}`,
+      role: 'tool',
+      toolName: 'edit_file',
+      status: 'failed',
+      text: idx === 0
+        ? 'PATCH_CONTEXT_MISMATCH in /src/real-mod.ts'
+        : `TOOL_RUNTIME_EXCEPTION cascade ${idx}`
+    }))
+  });
+  assert.equal(longChainReport.evidenceLevel, 'CONFIRMED');
+  assert.match(longChainReport.firstFailureAnchor, /PATCH_CONTEXT_MISMATCH/);
+  assert.ok(longChainReport.suspectedSourceFiles.includes('/src/real-mod.ts'));
+  assert.match(longChainReport.offlineHandoffMarkdown, /首因锚点（Patient Zero）/);
+
+  // 2. extractDiagnosisReportShortcuts must NOT mark external 429/403 as code-fixable
+  const nonFixableMd = [
+    '# DDA 任务问题根因定位报告（已脱敏）',
+    '## 3. 根因分析',
+    '- **可修复性判定**：不可代码修复（外部 429 限流）',
+    '## 4. 可落地的修复方案',
+    '- 无需修改源码，等待配额恢复。',
+    '## 最终结论（手打速记版）',
+    '- **问题性质**：不可代码修复（外部 429 限流）',
+    '- **手打定位结论**：无需改代码：上游 429 限流。',
+    '- **手打 RSI 改进**：传输容错：强化退避冷却并补单测。'
+  ].join('\n');
+  assert.equal(shared.extractDiagnosisReportShortcuts(nonFixableMd).isCodeFixable, false);
+
+  // 3. validateAndNormalizeHarmonyDiagnosisReport enforces Evidence Gate & checks workspace file existence
+  const gated = shared.validateAndNormalizeHarmonyDiagnosisReport(
+    [
+      '# DDA 任务问题根因定位报告（已脱敏）',
+      '## 3. 根因分析',
+      '- **可修复性判定**：可代码修复（代码缺陷）',
+      '## 4. 可落地的修复方案',
+      '- 修改 `src/ghost.ts`',
+      '## 最终结论（手打速记版）',
+      '- **问题性质**：可代码修复',
+      '- **手打定位结论**：需要修代码。',
+      '- **手打 RSI 改进**：补充校验单测。'
+    ].join('\n'),
+    sparseReport,
+    ['/src/real-mod.ts']
+  );
+  assert.equal(gated.gateApplied, true);
+  assert.equal(gated.needsRepair, true);
+  assert.match(gated.markdown, /证据不足（待补采/);
+  assert.match(gated.repairPrompt, /src\/ghost\.ts/);
+
+  // 4. Upgraded subagent & correlator prompts
+  const primarySys = buildDiagnosisSubagentSystemPrompt(longChainReport, '补丁一直失配', 'deep');
+  const corrSys = buildDiagnosisCorrelatorSystemPrompt(longChainReport, '补丁一直失配', '怀疑 CRLF 行尾导致失配');
+  assert.match(primarySys, /Patient-Zero anchor:/);
+  assert.match(primarySys, /PATCH_MISMATCH_LOOP/);
+  assert.match(corrSys, /建议可修复性校准/);
+  assert.match(corrSys, /怀疑 CRLF 行尾导致失配/);
+
+  // 5. LocalModelTransport diagnose_task pre-slices workspace snippets & runs HOST_DIAGNOSIS_GROUNDING_CHECK once on [DDA_DIAGNOSE_TASK]
+  let callStep = 0;
+  let sawGroundingCheck = false;
+  let sawSnippet = false;
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) { raw += chunk; }
+    const body = JSON.parse(raw);
+    const allContent = body.messages.map((m) => String(m.content ?? '')).join('\n');
+    if (allContent.includes('export const ok = true;')) sawSnippet = true;
+    if (allContent.includes('HOST_DIAGNOSIS_GROUNDING_CHECK:')) sawGroundingCheck = true;
+    callStep += 1;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    if (callStep === 1) {
+      res.end(sseToolCall('diag-1', 'diagnose_task', JSON.stringify({ threadId: 't-long', depth: 'deep' })));
+    } else if (callStep === 2) {
+      // First answer cites a nonexistent file to trigger 1 bounded repair round
+      res.end(sseText([
+        '# DDA 任务问题根因定位报告（已脱敏）',
+        '## 3. 根因分析',
+        '- **可修复性判定**：可代码修复',
+        '- **已排除的替代假设**：已排除权限拦截。',
+        '- 问题文件：`src/missing-file.ts`',
+        '## 最终结论（手打速记版）',
+        '- **问题性质**：可代码修复',
+        '- **手打定位结论**：补丁行尾失配需修。',
+        '- **手打 RSI 改进**：补丁护栏：加强失配引导并补单测。'
+      ].join('\n')));
+    } else {
+      res.end(sseText([
+        '# DDA 任务问题根因定位报告（已脱敏）',
+        '## 3. 根因分析',
+        '- **可修复性判定**：可代码修复',
+        '- **已排除的替代假设**：已排除权限拦截。',
+        '- 已核实文件：`src/real-mod.ts`',
+        '## 最终结论（手打速记版）',
+        '- **问题性质**：可代码修复',
+        '- **手打定位结论**：real-mod 补丁行尾失配需修。',
+        '- **手打 RSI 改进**：补丁护栏：加强失配引导并补单测。'
+      ].join('\n')));
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({
+    baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
+    model: 'gpt-4o',
+    apiKey: '',
+    accessMode: 'FULL_ACCESS',
+    maxHttpRetries: 0,
+    diagnosticTasksProvider: () => [{
+      threadId: 't-long',
+      title: '长链路补丁失败',
+      messages: [
+        { id: 'u1', role: 'user', text: 'patch file' },
+        { id: 't1', role: 'tool', toolName: 'edit_file', status: 'failed', text: 'PATCH_CONTEXT_MISMATCH in /src/real-mod.ts' }
+      ]
+    }]
+  });
+  await transport.connect(() => {});
+  const th = await transport.startThread();
+  transport.prepareTurn([], '', []);
+  const diagPrompt = shared.buildHarmonyTaskDiagnosisPrompt(longChainReport, '', 'deep');
+  await transport.sendTurn(th, diagPrompt);
+  assert.equal(sawSnippet, true, 'expected diagnose_task to pre-slice verified workspace snippet');
+  assert.equal(sawGroundingCheck, true, 'expected HOST_DIAGNOSIS_GROUNDING_CHECK on nonexistent cited file');
+  assert.equal(callStep, 3);
+});
+
+test('HarmonyOS LocalModelTransport keeps tool-loop cache_control, Gemini 2.5/3 matching, activeReads dedup, and 2-failure reasoning threshold', async () => {
+  const src = await fs.readFile(new URL('../../src/main/ets/services/LocalModelTransport.ets', import.meta.url), 'utf8');
+  assert.match(src, /CACHE_CONTROL_MODEL_RE[\s\S]{0,80}gemini-\(\?:2\\\.5\|3\)/u);
+  assert.match(src, /msg\.role !== 'assistant' && msg\.role !== 'tool'/u);
+  assert.match(src, /m\.role === 'assistant' \|\| m\.role === 'tool'/u);
+  assert.match(src, /turn\.activeReads\.clear\(\)/u);
+  assert.match(src, /this\.checkActiveReadDedup\(/u);
+  assert.match(src, /turn\.consecutiveCommandFailures >= 2/u);
+});

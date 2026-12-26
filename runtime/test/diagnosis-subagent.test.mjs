@@ -1383,3 +1383,153 @@ test('diagnostics.aggregate_rsi is registered as read-only and passes strict Too
     await rm(fx.dir, { recursive: true, force: true });
   }
 });
+
+test('diagnosis subagent calibrates fixability/root-cause/RSI, runs adaptive round budgets, and triggers bounded Stage-2 followup repair on grounding failure', async () => {
+  const fx = await setupStore();
+  const wsDir = await mkdtemp(join(tmpdir(), 'dda-diag-followup-'));
+  try {
+    await mkdir(join(wsDir, 'runtime', 'src'), { recursive: true });
+    await writeFile(
+      join(wsDir, 'runtime', 'src', 'real-target.mjs'),
+      'export function realCheck() {\n  return true;\n}\n',
+      'utf8'
+    );
+
+    // 1. Multi-field calibration unifies Section 3 + Final Conclusion
+    const calibratedCoord = createDiagnosisSubagentCoordinator({
+      runId: 'run-parent-multicalib',
+      subagentCoordinator: {
+        async runParallel(input) {
+          return {
+            ok: true,
+            results: input.tasks.map((task) => ({
+              id: task.id,
+              name: task.name,
+              ok: true,
+              state: 'SUCCEEDED',
+              summary: task.id.startsWith('diag_rc_')
+                ? [
+                    '# DDA 任务问题根因定位报告（已脱敏）',
+                    '## 1. 任务与环境信息',
+                    '- OK',
+                    '## 2. 问题现象与直接报错',
+                    '- SCOPE_VIOLATION',
+                    '## 3. 根因定位结论',
+                    '- **可修复性判定**：可代码修复（DDA 缺陷）',
+                    '- **已排除的替代假设**：已排除外部网络异常。',
+                    '## 4. 关键证据链（已脱敏）',
+                    '- SCOPE_VIOLATION',
+                    '## 5. 最小复现线索与修复建议',
+                    '- sanitizedArgs={}',
+                    '## 6. RSI 改进建议（递归自我改进 / 防复发演进）',
+                    '- **[MEDIUM][护栏] 统一归一化**：目标改造面｜最小验证探针',
+                    '## 最终结论（手打速记版）',
+                    '- **问题性质**：可代码修复（DDA Runtime 缺陷）',
+                    '- **手打定位结论**：错误的主结论。',
+                    '- **手打 RSI 改进**：错误的RSI结论。'
+                  ].join('\n')
+                : [
+                    '- **核验说明**：当前源码已修复，属历史旧版运行问题。',
+                    '- **建议可修复性校准**：不可代码修复（历史旧版缺陷，当前源码已修复）',
+                    '- **建议手打定位校准**：无需改代码：旧版路径归一化误报，当前源码已修复。',
+                    '- **建议手打 RSI 校准**：回归护栏：补充跨平台路径大小写归一化回归单测。'
+                  ].join('\n')
+            }))
+          };
+        }
+      },
+      stores: { ...fx.stores, workspaceRoot: wsDir }
+    });
+    const calibrated = await calibratedCoord.diagnoseTask({ threadId: fx.thread.id, depth: 'deep' });
+    assert.equal(calibrated.ok, true);
+    assert.match(calibrated.handoffMarkdown, /## 3\.[\s\S]*不可代码修复（历史旧版缺陷，当前源码已修复）/);
+    assert.match(calibrated.handoffMarkdown, /- \*\*问题性质\*\*：不可代码修复（历史旧版缺陷，当前源码已修复）/);
+    assert.match(calibrated.handoffMarkdown, /- \*\*手打定位结论\*\*：无需改代码：旧版路径归一化误报，当前源码已修复。/);
+    assert.match(calibrated.handoffMarkdown, /- \*\*手打 RSI 改进\*\*：回归护栏：补充跨平台路径大小写归一化回归单测。/);
+    assert.doesNotMatch(calibrated.handoffMarkdown, /建议可修复性校准|建议手打定位校准/);
+    assert.equal(calibrated.diagnosisQuality?.groundingOk, true);
+    assert.ok(calibrated.diagnosisQuality?.score >= 90, JSON.stringify(calibrated.diagnosisQuality));
+
+    // 2. Stage-2 followup repair fixes an unverified file citation and raises quality score
+    const followupMessages = [];
+    const repairCoord = createDiagnosisSubagentCoordinator({
+      runId: 'run-parent-followup-repair',
+      subagentCoordinator: {
+        async runParallel(input) {
+          return {
+            ok: true,
+            results: input.tasks.map((task) => ({
+              id: task.id,
+              name: task.name,
+              ok: true,
+              state: 'SUCCEEDED',
+              summary: [
+                '# DDA 任务问题根因定位报告（已脱敏）',
+                '## 1. 任务与环境信息',
+                '- OK',
+                '## 2. 问题现象与直接报错',
+                '- SCOPE_VIOLATION',
+                '## 3. 根因定位结论',
+                '- **可修复性判定**：可代码修复（DDA 缺陷）',
+                '- 引用了幻觉文件 `runtime/src/does-not-exist.mjs:12`',
+                '- **已排除的替代假设**：已排除外部网络。',
+                '## 4. 关键证据链（已脱敏）',
+                '- seq=1 SCOPE_VIOLATION',
+                '## 5. 最小复现线索与修复建议',
+                '- sanitizedArgs={}',
+                '## 6. RSI 改进建议（递归自我改进 / 防复发演进）',
+                '- **[HIGH][护栏] 修复校验**：目标改造面｜最小验证探针',
+                '## 最终结论（手打速记版）',
+                '- **问题性质**：可代码修复（DDA 缺陷）',
+                '- **手打定位结论**：real-target 越界误报需修复。',
+                '- **手打 RSI 改进**：租约护栏：补充路径归一化校验单测。'
+              ].join('\n')
+            }))
+          };
+        },
+        async followup(input) {
+          followupMessages.push(input.message);
+          return {
+            id: input.subagentId,
+            ok: true,
+            status: 'SUCCEEDED',
+            summary: [
+              '# DDA 任务问题根因定位报告（已脱敏）',
+              '## 1. 任务与环境信息',
+              '- OK',
+              '## 2. 问题现象与直接报错',
+              '- SCOPE_VIOLATION',
+              '## 3. 根因定位结论',
+              '- **可修复性判定**：可代码修复（DDA 缺陷）',
+              '- 已核实源码：`runtime/src/real-target.mjs:1-3` 的 `realCheck()`，当前源码仍存在未覆盖分支。',
+              '- **已排除的替代假设**：已排除外部网络异常。',
+              '## 4. 关键证据链（已脱敏）',
+              '- seq=1 SCOPE_VIOLATION',
+              '## 5. 最小复现线索与修复建议',
+              '- 脱敏最小复现样本：sanitizedArgs={}',
+              '## 6. RSI 改进建议（递归自我改进 / 防复发演进）',
+              '- **[HIGH][护栏] 修复校验**：目标改造面 `runtime/src/real-target.mjs`｜最小验证探针：补充单测。',
+              '## 最终结论（手打速记版）',
+              '- **问题性质**：可代码修复（DDA 缺陷）',
+              '- **手打定位结论**：real-target 越界误报需修复。',
+              '- **手打 RSI 改进**：租约护栏：补充路径归一化校验单测。'
+            ].join('\n')
+          };
+        }
+      },
+      stores: { ...fx.stores, workspaceRoot: wsDir }
+    });
+    const repaired = await repairCoord.diagnoseTask({ threadId: fx.thread.id, depth: 'standard' });
+    assert.equal(repaired.ok, true);
+    assert.equal(followupMessages.length, 1);
+    assert.match(followupMessages[0], /does-not-exist\.mjs/);
+    assert.equal(repaired.diagnosisQuality?.repairFollowupUsed, true);
+    assert.equal(repaired.diagnosisQuality?.groundingOk, true);
+    assert.ok(repaired.diagnosisQuality?.score >= 95, JSON.stringify(repaired.diagnosisQuality));
+    assert.match(repaired.handoffMarkdown, /runtime\/src\/real-target\.mjs:1-3/);
+    assert.doesNotMatch(repaired.handoffMarkdown, /does-not-exist\.mjs/);
+  } finally {
+    await rm(fx.dir, { recursive: true, force: true });
+    await rm(wsDir, { recursive: true, force: true });
+  }
+});

@@ -1677,6 +1677,10 @@ export struct SettingsDialogView {
         }.layoutWeight(1).width('100%').align(Alignment.Top).backgroundColor($r('app.color.wb_canvas'));
         if (this.showSaveBar()) {
           this.renderSaveFooter();
+        } else if (this.localNotice || this.notice) {
+          Text(this.localNotice || this.notice)
+            .fontSize(14).width('100%').padding(10)
+            .fontColor(this.localError || this.noticeIsError ? $r('app.color.wb_red') : $r('app.color.wb_green'));
         }
       }.width('100%').height('100%');
     }

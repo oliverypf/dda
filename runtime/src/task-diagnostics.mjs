@@ -3,6 +3,7 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { archiveDatabasePath } from './harness-event-archive.mjs';
+import { extractCodeStructure, findSymbolDefinitions } from './code-structure.mjs';
 import { openHarnessDatabase } from './harness-store-schema.mjs';
 import { logsDir } from './logger.mjs';
 import { readPersistentJsonFile } from './persistent-json-store.mjs';
@@ -52,7 +53,28 @@ const DIAGNOSTIC_TOOL_SOURCE_INDEX = Object.freeze({
   'diagnostics.read_host_logs': ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs'],
   'diagnostics.list_tasks': ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs', 'runtime/src/thread-history-reader.mjs'],
   'diagnostics.aggregate_rsi': ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs', 'runtime/src/thread-history-reader.mjs'],
-  'subagent.run_parallel': ['runtime/src/subagent-runtime.mjs']
+  'subagent.run_parallel': ['runtime/src/subagent-runtime.mjs', 'runtime/src/subagent-worktree.mjs'],
+  'subagent.followup': ['runtime/src/subagent-runtime.mjs', 'runtime/src/subagent-worktree.mjs'],
+  'subagent.wait': ['runtime/src/subagent-runtime.mjs', 'runtime/src/subagent-worktree.mjs'],
+  'subagent.integrate': ['runtime/src/subagent-runtime.mjs', 'runtime/src/subagent-worktree.mjs'],
+  'connector.list': ['runtime/src/connector-tools.mjs', 'runtime/src/connector-host.mjs', 'runtime/src/mcp-host.mjs', 'runtime/src/tool-registry.mjs'],
+  'connector.call': ['runtime/src/connector-tools.mjs', 'runtime/src/connector-host.mjs', 'runtime/src/mcp-host.mjs', 'runtime/src/tool-registry.mjs'],
+  'mcp.call': ['runtime/src/connector-tools.mjs', 'runtime/src/connector-host.mjs', 'runtime/src/mcp-host.mjs', 'runtime/src/tool-registry.mjs'],
+  'schedule.list': ['runtime/src/schedule-tools.mjs', 'runtime/src/schedule-store.mjs', 'runtime/src/tool-registry.mjs'],
+  'schedule.get': ['runtime/src/schedule-tools.mjs', 'runtime/src/schedule-store.mjs', 'runtime/src/tool-registry.mjs'],
+  'schedule.create': ['runtime/src/schedule-tools.mjs', 'runtime/src/schedule-store.mjs', 'runtime/src/tool-registry.mjs'],
+  'schedule.update': ['runtime/src/schedule-tools.mjs', 'runtime/src/schedule-store.mjs', 'runtime/src/tool-registry.mjs'],
+  'schedule.delete': ['runtime/src/schedule-tools.mjs', 'runtime/src/schedule-store.mjs', 'runtime/src/tool-registry.mjs'],
+  'memory.search': ['runtime/src/memory-tools.mjs', 'runtime/src/memory-journal.mjs', 'runtime/src/memory-verifier.mjs'],
+  'memory.list': ['runtime/src/memory-tools.mjs', 'runtime/src/memory-journal.mjs', 'runtime/src/memory-verifier.mjs'],
+  'memory.get': ['runtime/src/memory-tools.mjs', 'runtime/src/memory-journal.mjs', 'runtime/src/memory-verifier.mjs'],
+  'memory.write': ['runtime/src/memory-tools.mjs', 'runtime/src/memory-journal.mjs', 'runtime/src/memory-verifier.mjs'],
+  'memory.update': ['runtime/src/memory-tools.mjs', 'runtime/src/memory-journal.mjs', 'runtime/src/memory-verifier.mjs'],
+  'memory.retract': ['runtime/src/memory-tools.mjs', 'runtime/src/memory-journal.mjs', 'runtime/src/memory-verifier.mjs'],
+  'council.convene': ['runtime/src/council-tools.mjs', 'runtime/src/expert-council.mjs', 'runtime/src/council-store.mjs'],
+  'council.read_transcript': ['runtime/src/council-tools.mjs', 'runtime/src/expert-council.mjs', 'runtime/src/council-store.mjs'],
+  'workspace.outline': ['runtime/src/code-structure.mjs', 'runtime/src/tool-registry.mjs'],
+  'workspace.symbols': ['runtime/src/code-structure.mjs', 'runtime/src/tool-registry.mjs']
 });
 
 const DIAGNOSTIC_SOURCE_HINTS = Object.freeze({
@@ -62,10 +84,31 @@ const DIAGNOSTIC_SOURCE_HINTS = Object.freeze({
   'runtime/src/web-lookup.mjs': 'DEFAULT_WEB_TIMEOUT_MS / DDA_WEB_TIMEOUT_MS (lines 1-45), pageChallenge & lookupFailure & webLookupCircuitOpenOutcome (lines 231-310), readLookupResponse (lines 402-444: maps adapter EXECUTOR_NETWORK_TIMEOUT -> WEB_REQUEST_TIMEOUT, plus WEB_SOURCE_CHALLENGE / WEB_SOURCE_UNAVAILABLE / WEB_PAGE_EMPTY)',
   'runtime/src/restricted-network-adapter.mjs': 'RestrictedNetworkAdapter.request (lines 165-210): DNS/TLS/timeout handling (returns EXECUTOR_NETWORK_TIMEOUT with causeCode HEADERS_WAIT_TIMEOUT or BODY_READ_TIMEOUT; only raw network.request exposes EXECUTOR_NETWORK_TIMEOUT directly)',
   'runtime/src/diagnosis-subagent.mjs': 'createDiagnosisSubagentCoordinator: inspectTask / diagnoseTask JSON-safe output boundaries, fallback branches, per-target circuit breaker & deep report synthesis',
-  'runtime/src/task-diagnostics.mjs': 'sanitizeDiagnosticJson (lines 187-220), collectTaskDiagnosticBundle & validateAndNormalizeDiagnosisReport',
+  'runtime/src/task-diagnostics.mjs': 'sanitizeDiagnosticJson, collectTaskDiagnosticBundle, verifyDiagnosisReportGrounding, scoreDiagnosisReportRubric & validateAndNormalizeDiagnosisReport',
   'runtime/src/decision/build-test-verification.mjs': 'requestedBuildTestItems (lines 416-455, includes isReadonlyTaskDiagnosticsPrompt & metadataLabelClause), fixedBuildTestReport (lines 487-545) & prepareBuildTestVerification (lines 1017-1118)',
   'runtime/src/verdict-policy.mjs': 'runFailureReport (lines 214-223): pendingBuildTest -> UNCERTAIN / REVIEW_BUILD_TEST_CONCLUSIONS',
-  'runtime/src/role-workflows.mjs': 'isTaskDiagnosticsPrompt / isReadonlyTaskDiagnosticsPrompt / parseStructuredTaskDiagnosisCall (lines 789-850)'
+  'runtime/src/role-workflows.mjs': 'isTaskDiagnosticsPrompt / isReadonlyTaskDiagnosticsPrompt / parseStructuredTaskDiagnosisCall (lines 789-850)',
+  'runtime/src/text-patch.mjs': 'patch mismatch scoring, nearestMatches & line-ending normalization',
+  'runtime/src/git-commit-scope.mjs': 'git commit scope attribution & staged/unstaged path guards',
+  'runtime/src/delivery-contracts.mjs': 'hard delivery contract verification rules',
+  'runtime/src/context-compaction.mjs': 'context window budget & pre-request compaction triggers',
+  'runtime/src/vision-model.mjs': 'vision model routing & unsupported-image fallback handling',
+  'runtime/src/code-structure.mjs': 'extractCodeStructure / findSymbolDefinitions AST & regex symbol outline extraction',
+  'runtime/src/connector-tools.mjs': 'connector tool schema validation & call dispatch',
+  'runtime/src/connector-host.mjs': 'connector authentication, allowWrite enforcement & transport execution',
+  'runtime/src/mcp-host.mjs': 'MCP client connection, tool discovery & RPC error mapping',
+  'runtime/src/schedule-tools.mjs': 'schedule tool schemas & dispatch',
+  'runtime/src/schedule-store.mjs': 'schedule persistence, claim leases & catch-up execution',
+  'runtime/src/memory-tools.mjs': 'memory read/write/retract tool handlers',
+  'runtime/src/memory-journal.mjs': 'memory persistence & confidence decay',
+  'runtime/src/memory-verifier.mjs': 'memory anti-poisoning verification gate',
+  'runtime/src/council-tools.mjs': 'expert council tool schemas & dispatch',
+  'runtime/src/expert-council.mjs': 'multi-round council deliberation & synthesis',
+  'runtime/src/council-store.mjs': 'council preset persistence & transcript storage',
+  'runtime/src/subagent-runtime.mjs': 'createSubagentCoordinator runParallel / followup / recursion guard',
+  'runtime/src/subagent-worktree.mjs': 'isolated subagent git worktree allocation, overlap check & cleanup',
+  'runtime/src/execution-scope-snapshot.mjs': 'createScopeSnapshot / compareGitObservations out-of-scope detection',
+  'runtime/src/git-observer.mjs': 'Git metadata fingerprint observation & stat-cache refresh filtering'
 });
 
 const DIAGNOSTIC_SOURCE_SNIPPET_SPECS = Object.freeze({
@@ -108,14 +151,119 @@ const DIAGNOSTIC_SOURCE_SNIPPET_SPECS = Object.freeze({
   ]
 });
 
-const MAX_PRE_SLICED_SOURCE_FILES = 6;
+const MAX_PRE_SLICED_SOURCE_FILES = 8;
 const MAX_PRE_SLICED_SOURCE_BYTES = 512 * 1024;
-const MAX_PRE_SLICED_TOTAL_CHARS = 9200;
+const MAX_PRE_SLICED_TOTAL_CHARS = 12_000;
+const MAX_DYNAMIC_DISCOVERED_FILES = 6;
+const MAX_OUTLINE_SYMBOLS_PER_FILE = 12;
 
-const collectWorkspaceSourceContext = ({ toolSourceIndex, workspaceCwd, latestRunEventMs, redactor }) => {
+const DYNAMIC_SOURCE_PATH_RE = /((?:[A-Za-z]:[\\/]|[\\/])?(?:[\w.-]+[\\/])*(?:runtime|desktop|packages|entry|gateway|linux-cli|offloop|contracts|src|lib|app|test)[\\/][A-Za-z0-9._\\/-]+\.(?:mjs|cjs|js|ts|tsx|ets|rs|py|json5?|toml)|(?:^|[\s"'`(])(?:package\.json|Cargo\.toml|tauri\.conf\.json|build-profile\.json5))(?::(\d{1,6}))?/gu;
+const STACK_SYMBOL_RE = /\bat\s+(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$.]{2,60})\s*\(/gu;
+const CODE_OUTLINE_EXT_RE = /\.(?:mjs|cjs|js|jsx|ts|tsx|ets|rs|py)$/iu;
+
+const normalizeCandidateRelPath = (rawCandidate, workspaceCwd) => {
+  let candidate = String(rawCandidate ?? '').trim().replace(/^['"`(\s]+|['"`),\s]+$/gu, '').replaceAll('\\', '/');
+  if (!candidate) return undefined;
+  const wsNorm = String(workspaceCwd ?? '').trim().replaceAll('\\', '/').replace(/\/+$/u, '');
+  if (wsNorm) {
+    const lowerCand = candidate.toLowerCase();
+    const lowerWs = wsNorm.toLowerCase();
+    if (lowerCand.startsWith(`${lowerWs}/`)) {
+      candidate = candidate.slice(wsNorm.length + 1);
+    } else if (/^[A-Za-z]:\//u.test(candidate) || candidate.startsWith('//')) {
+      return undefined;
+    }
+  } else if (/^[A-Za-z]:\//u.test(candidate) || candidate.startsWith('//')) {
+    return undefined;
+  }
+  candidate = candidate.replace(/^\.\/+/u, '').replace(/^\/+/u, '');
+  if (!candidate || candidate.includes('..') || /[*<>|?]/u.test(candidate)) return undefined;
+  return candidate;
+};
+
+export function discoverDynamicSourceTargets({ runs = [], failureEvents = [], hostLogs, workspaceCwd } = {}) {
+  const empty = { files: [], targetsByFile: {} };
+  if (typeof workspaceCwd !== 'string' || !workspaceCwd.trim()) return empty;
+  const root = workspaceCwd.trim();
+  try {
+    if (!existsSync(root) || !statSync(root).isDirectory()) return empty;
+  } catch {
+    return empty;
+  }
+
+  const targetsByFile = {};
+  const orderedFiles = [];
+  const registerTarget = (relPath, lineHint, symbolHints = []) => {
+    if (!relPath) return;
+    const fullPath = join(root, relPath);
+    try {
+      if (!existsSync(fullPath) || !statSync(fullPath).isFile()) return;
+    } catch {
+      return;
+    }
+    if (!targetsByFile[relPath]) {
+      if (orderedFiles.length >= MAX_DYNAMIC_DISCOVERED_FILES) return;
+      orderedFiles.push(relPath);
+      targetsByFile[relPath] = { lineHints: [], symbolHints: [] };
+    }
+    const entry = targetsByFile[relPath];
+    if (Number.isInteger(lineHint) && lineHint >= 1 && lineHint <= 200_000
+      && !entry.lineHints.includes(lineHint) && entry.lineHints.length < 3) {
+      entry.lineHints.push(lineHint);
+    }
+    for (const sym of symbolHints) {
+      const cleanSym = String(sym ?? '').trim().split('.').pop();
+      if (cleanSym && cleanSym.length >= 3 && /^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(cleanSym)
+        && !entry.symbolHints.includes(cleanSym) && entry.symbolHints.length < 4) {
+        entry.symbolHints.push(cleanSym);
+      }
+    }
+  };
+
+  const scanText = (rawText) => {
+    if (typeof rawText !== 'string' || !rawText) return;
+    const localSymbols = [];
+    STACK_SYMBOL_RE.lastIndex = 0;
+    let symMatch;
+    while ((symMatch = STACK_SYMBOL_RE.exec(rawText)) !== null && localSymbols.length < 8) {
+      localSymbols.push(symMatch[1]);
+    }
+    DYNAMIC_SOURCE_PATH_RE.lastIndex = 0;
+    let pathMatch;
+    while ((pathMatch = DYNAMIC_SOURCE_PATH_RE.exec(rawText)) !== null) {
+      const rel = normalizeCandidateRelPath(pathMatch[1], root);
+      const lineNum = pathMatch[2] ? Number(pathMatch[2]) : undefined;
+      if (rel) registerTarget(rel, lineNum, localSymbols);
+    }
+  };
+
+  for (const evt of Array.isArray(failureEvents) ? failureEvents : []) {
+    scanText(evt?.errorMessage);
+    scanText(evt?.failureSummary);
+    const argPath = evt?.sanitizedArgs?.path || evt?.sanitizedArgs?.filePath;
+    if (typeof argPath === 'string' && argPath.trim()) {
+      registerTarget(normalizeCandidateRelPath(argPath, root), undefined, []);
+    }
+  }
+  for (const run of Array.isArray(runs) ? runs : []) {
+    scanText(run?.taskFailed?.message);
+    scanText(run?.taskFailed?.summary);
+    for (const proc of Array.isArray(run?.processLogs) ? run.processLogs : []) {
+      scanText(proc?.stderrTail);
+      scanText(proc?.stdoutTail);
+    }
+  }
+  for (const entry of Array.isArray(hostLogs?.entries) ? hostLogs.entries : []) {
+    scanText(entry?.text);
+  }
+
+  return { files: orderedFiles, targetsByFile };
+}
+
+const collectWorkspaceSourceContext = ({ toolSourceIndex, workspaceCwd, latestRunEventMs, dynamicTargets = {}, redactor }) => {
   const modifiedSinceRunFiles = [];
   if (!toolSourceIndex || typeof toolSourceIndex !== 'object' || typeof workspaceCwd !== 'string' || !workspaceCwd.trim()) {
-    return { modifiedSinceRunFiles, toolSourceSnippets: undefined };
+    return { modifiedSinceRunFiles, toolSourceSnippets: undefined, toolSourceOutlines: undefined };
   }
   const uniqueFiles = [];
   const seen = new Set();
@@ -128,11 +276,14 @@ const collectWorkspaceSourceContext = ({ toolSourceIndex, workspaceCwd, latestRu
     }
   }
   const snippets = {};
+  const outlines = {};
   let totalChars = 0;
   let slicedFiles = 0;
   for (const relPath of uniqueFiles) {
     const specs = DIAGNOSTIC_SOURCE_SNIPPET_SPECS[relPath];
-    if (!specs) continue;
+    const dynTarget = dynamicTargets?.[relPath];
+    const hasDynamic = Boolean(dynTarget && (dynTarget.lineHints?.length > 0 || dynTarget.symbolHints?.length > 0));
+    if (!specs && !hasDynamic && !CODE_OUTLINE_EXT_RE.test(relPath) && !/\.(?:json5?|toml)$/iu.test(relPath)) continue;
     const fullPath = join(workspaceCwd, relPath);
     if (!existsSync(fullPath)) continue;
     let st;
@@ -147,6 +298,7 @@ const collectWorkspaceSourceContext = ({ toolSourceIndex, workspaceCwd, latestRu
     }
     if (slicedFiles >= MAX_PRE_SLICED_SOURCE_FILES || totalChars >= MAX_PRE_SLICED_TOTAL_CHARS) continue;
     if (st.size > MAX_PRE_SLICED_SOURCE_BYTES) continue;
+    if (!specs && !hasDynamic && !(toolSourceIndex['discovered.stack_or_target'] ?? []).includes(relPath)) continue;
     let content;
     try {
       content = readFileSync(fullPath, 'utf8');
@@ -155,38 +307,94 @@ const collectWorkspaceSourceContext = ({ toolSourceIndex, workspaceCwd, latestRu
     }
     const lines = content.split(/\r?\n/u);
     const fileSlices = [];
-    for (const spec of specs) {
-      if (totalChars >= MAX_PRE_SLICED_TOTAL_CHARS) break;
-      let startIdx = Math.max(0, (spec.fallbackStart ?? 1) - 1);
-      if (spec.anchor instanceof RegExp) {
-        const foundIdx = lines.findIndex((line) => spec.anchor.test(line));
-        if (foundIdx >= 0) startIdx = Math.max(0, foundIdx - 2);
-      }
-      const endIdx = Math.min(lines.length, startIdx + (spec.maxLines ?? 24));
-      if (startIdx >= endIdx) continue;
+    const sliceRanges = [];
+    const pushSlice = (label, startLineOneBased, endLineOneBased) => {
+      if (totalChars >= MAX_PRE_SLICED_TOTAL_CHARS) return;
+      const startIdx = Math.max(0, startLineOneBased - 1);
+      const endIdx = Math.min(lines.length, endLineOneBased);
+      if (startIdx >= endIdx) return;
+      if (sliceRanges.some((r) => startIdx >= r.start && endIdx <= r.end)) return;
       const rawExcerpt = lines
         .slice(startIdx, endIdx)
         .map((line, offset) => `${startIdx + offset + 1}: ${line}`)
         .join('\n');
       const remaining = MAX_PRE_SLICED_TOTAL_CHARS - totalChars;
-      if (remaining < 120) break;
+      if (remaining < 120) return;
       const bounded = redactDiagnosticText(rawExcerpt, redactor).slice(0, remaining);
       totalChars += bounded.length;
+      sliceRanges.push({ start: startIdx, end: endIdx });
       fileSlices.push({
-        label: spec.label,
+        label,
         startLine: startIdx + 1,
         endLine: endIdx,
         excerpt: bounded
       });
+    };
+
+    if (specs) {
+      for (const spec of specs) {
+        let startIdx = Math.max(0, (spec.fallbackStart ?? 1) - 1);
+        if (spec.anchor instanceof RegExp) {
+          const foundIdx = lines.findIndex((line) => spec.anchor.test(line));
+          if (foundIdx >= 0) startIdx = Math.max(0, foundIdx - 2);
+        }
+        pushSlice(spec.label, startIdx + 1, startIdx + (spec.maxLines ?? 24));
+      }
     }
+
+    let structure;
+    const ensureStructure = () => {
+      if (structure !== undefined) return structure;
+      if (!CODE_OUTLINE_EXT_RE.test(relPath)) {
+        structure = null;
+        return null;
+      }
+      try {
+        structure = extractCodeStructure(content, relPath, { maxSymbols: 80 });
+      } catch {
+        structure = null;
+      }
+      return structure;
+    };
+
+    if (hasDynamic) {
+      for (const lineHint of dynTarget.lineHints ?? []) {
+        pushSlice(`stack-line-${lineHint}`, Math.max(1, lineHint - 12), Math.min(lines.length, lineHint + 16));
+      }
+      for (const symbolHint of dynTarget.symbolHints ?? []) {
+        const parsed = ensureStructure();
+        const def = parsed ? findSymbolDefinitions(parsed, symbolHint)[0] : undefined;
+        if (def && Number.isInteger(def.line)) {
+          pushSlice(`symbol-${def.name}`, Math.max(1, def.line - 2), Math.min(lines.length, def.line + 26));
+        }
+      }
+    }
+
+    if (!specs && !hasDynamic && (toolSourceIndex['discovered.stack_or_target'] ?? []).includes(relPath)) {
+      pushSlice('discovered-head', 1, Math.min(lines.length, 32));
+    }
+
     if (fileSlices.length > 0) {
       snippets[relPath] = fileSlices;
       slicedFiles += 1;
+      const parsed = ensureStructure();
+      if (parsed && Array.isArray(parsed.symbols) && parsed.symbols.length > 0) {
+        outlines[relPath] = parsed.symbols
+          .filter((sym) => sym?.name && Number.isInteger(sym.line))
+          .slice(0, MAX_OUTLINE_SYMBOLS_PER_FILE)
+          .map((sym) => ({
+            name: sym.name,
+            kind: sym.kind,
+            line: sym.line,
+            ...(Number.isInteger(sym.endLine) && sym.endLine > sym.line ? { endLine: sym.endLine } : {})
+          }));
+      }
     }
   }
   return {
     modifiedSinceRunFiles,
-    toolSourceSnippets: Object.keys(snippets).length > 0 ? snippets : undefined
+    toolSourceSnippets: Object.keys(snippets).length > 0 ? snippets : undefined,
+    toolSourceOutlines: Object.keys(outlines).length > 0 ? outlines : undefined
   };
 };
 
@@ -1211,7 +1419,12 @@ const buildRelevantToolSourceIndex = (runs, failureEvents, signals) => {
   }
   const signalCodes = new Set((signals ?? []).map((s) => s.code));
   if (signalCodes.has('SCOPE_VIOLATION') || signalCodes.has('LEASE_REVOKED')) {
-    index['lease/scope'] = ['runtime/src/runtime-safety-monitor.mjs', 'runtime/src/host/task-workspace-wiring.mjs'];
+    index['lease/scope'] = [
+      'runtime/src/runtime-safety-monitor.mjs',
+      'runtime/src/host/task-workspace-wiring.mjs',
+      'runtime/src/execution-scope-snapshot.mjs',
+      'runtime/src/git-observer.mjs'
+    ];
   }
   if (signalCodes.has('VERIFICATION_FAILED')) {
     index['verification'] = ['runtime/src/deliverable-verifier.mjs', 'runtime/src/decision/build-test-verification.mjs', 'runtime/src/verdict-policy.mjs', 'runtime/src/role-workflows.mjs'];
@@ -1219,7 +1432,82 @@ const buildRelevantToolSourceIndex = (runs, failureEvents, signals) => {
   if (signalCodes.has('MODEL_OR_TRANSPORT_FAILURE')) {
     index['model-transport'] = ['runtime/src/plugins/model-openai.mjs', 'runtime/src/plugins/model-deepseek.mjs'];
   }
+  if (signalCodes.has('PATCH_MISMATCH_LOOP')) {
+    index['patch-mismatch'] = ['runtime/src/text-patch.mjs', 'runtime/src/controlled-tools.mjs'];
+  }
+  if (signalCodes.has('GIT_PUSH_UNVERIFIED') || signalCodes.has('GIT_PUSH_AUTH_REQUIRED')
+    || signalCodes.has('GIT_PUSH_FAILED') || signalCodes.has('GIT_COMMIT_FAILED')) {
+    index['git-delivery'] = ['runtime/src/git-commit-scope.mjs', 'runtime/src/delivery-contracts.mjs', 'runtime/src/verdict-policy.mjs'];
+  }
+  if (signalCodes.has('CONTEXT_OR_VISION_CAPABILITY_MISMATCH')) {
+    index['context-vision'] = ['runtime/src/context-compaction.mjs', 'runtime/src/vision-model.mjs', 'runtime/src/model-context-limits.mjs'];
+  }
   return Object.keys(index).length > 0 ? index : undefined;
+};
+
+const buildFirstFailureAnchor = (enrichedRuns = [], allFailureEvents = []) => {
+  const firstEvent = (Array.isArray(allFailureEvents) ? allFailureEvents : []).find((evt) => evt && !evt.expectedMiss);
+  if (firstEvent) {
+    return {
+      runId: firstEvent.runId,
+      ...(Number.isInteger(firstEvent.sequence) ? { sequence: firstEvent.sequence } : {}),
+      kind: firstEvent.source || 'ToolFailure',
+      ...(firstEvent.tool ? { tool: firstEvent.tool } : {}),
+      ...(firstEvent.taxonomy ? { taxonomy: firstEvent.taxonomy } : {}),
+      ...(firstEvent.errorCode || firstEvent.decisionReason ? { errorCode: firstEvent.errorCode || firstEvent.decisionReason } : {}),
+      summary: String(firstEvent.errorMessage || firstEvent.failureSummary || firstEvent.message || firstEvent.errorCode || firstEvent.tool || '首次失败事件').slice(0, 220),
+      ...(firstEvent.neighborSummary ? { neighborSummary: firstEvent.neighborSummary } : {})
+    };
+  }
+  for (const run of Array.isArray(enrichedRuns) ? enrichedRuns : []) {
+    const lf = run?.leaseFailures?.[0];
+    if (lf) {
+      return {
+        runId: run.runId,
+        ...(Number.isInteger(lf.sequence) ? { sequence: lf.sequence } : {}),
+        kind: lf.kind || 'LeaseFailed',
+        ...(lf.capability ? { tool: lf.capability } : {}),
+        taxonomy: FAILURE_TAXONOMY.LEASE_OR_SANDBOX_BLOCKED,
+        ...(lf.errorCode || lf.reason ? { errorCode: lf.errorCode || lf.reason } : {}),
+        summary: String(lf.reason || lf.errorCode || '首次租约失败').slice(0, 220)
+      };
+    }
+    const failedVer = (run?.verifications ?? []).find((v) => !['PASS', 'PASSED', 'SUCCEEDED'].includes(String(v?.status ?? '').toUpperCase()));
+    if (failedVer) {
+      return {
+        runId: run.runId,
+        ...(Number.isInteger(failedVer.sequence) ? { sequence: failedVer.sequence } : {}),
+        kind: failedVer.kind || 'VerificationCompleted',
+        tool: 'verifier',
+        taxonomy: FAILURE_TAXONOMY.TOOL_RUNTIME_EXCEPTION,
+        ...(failedVer.failureCodes?.[0] ? { errorCode: failedVer.failureCodes[0] } : {}),
+        summary: String(failedVer.summary || failedVer.failureCodes?.join(', ') || '首次验收未通过').slice(0, 220)
+      };
+    }
+    const subFail = run?.subagentFailures?.[0];
+    if (subFail) {
+      return {
+        runId: run.runId,
+        ...(Number.isInteger(subFail.sequence) ? { sequence: subFail.sequence } : {}),
+        kind: 'SubagentCompleted',
+        tool: subFail.name || 'subagent',
+        taxonomy: FAILURE_TAXONOMY.TOOL_RUNTIME_EXCEPTION,
+        ...(subFail.errorCode ? { errorCode: subFail.errorCode } : {}),
+        summary: String(subFail.summary || subFail.errorCode || '首次子Agent失败').slice(0, 220)
+      };
+    }
+    if (run?.taskFailed) {
+      return {
+        runId: run.runId,
+        kind: 'TaskRunFailed',
+        tool: run.taskFailed.phase || 'runtime',
+        taxonomy: run.taskFailed.httpStatus ? 'MODEL_TRANSPORT' : FAILURE_TAXONOMY.TOOL_RUNTIME_EXCEPTION,
+        ...(run.taskFailed.code ? { errorCode: run.taskFailed.code } : {}),
+        summary: String(run.taskFailed.message || run.taskFailed.summary || run.taskFailed.code || '任务失败').slice(0, 220)
+      };
+    }
+  }
+  return undefined;
 };
 
 const extractWebFailureHost = (evt) => {
@@ -2846,12 +3134,27 @@ export async function collectTaskDiagnosticBundle(options = {}) {
     preliminarySignals,
     hostLogs
   });
-  const toolSourceIndex = buildRelevantToolSourceIndex(enrichedRuns, allFailureEvents, preliminarySignals);
-  const toolSourceHints = buildRelevantToolSourceHints(toolSourceIndex);
-  const { modifiedSinceRunFiles, toolSourceSnippets } = collectWorkspaceSourceContext({
-    toolSourceIndex,
-    workspaceCwd: options.workspaceRoot || base.thread?.cwd,
+  const firstFailureAnchor = buildFirstFailureAnchor(enrichedRuns, allFailureEvents);
+  const workspaceCwdForSources = options.workspaceRoot || base.thread?.cwd;
+  const toolSourceIndex = buildRelevantToolSourceIndex(enrichedRuns, allFailureEvents, preliminarySignals) ?? {};
+  const dynamicDiscovery = discoverDynamicSourceTargets({
+    runs: enrichedRuns,
+    failureEvents: allFailureEvents,
+    hostLogs,
+    workspaceCwd: workspaceCwdForSources
+  });
+  const indexedFileSet = new Set(Object.values(toolSourceIndex).flat().filter((item) => typeof item === 'string'));
+  const extraDiscoveredFiles = dynamicDiscovery.files.filter((filePath) => !indexedFileSet.has(filePath));
+  if (extraDiscoveredFiles.length > 0) {
+    toolSourceIndex['discovered.stack_or_target'] = extraDiscoveredFiles;
+  }
+  const resolvedToolSourceIndex = Object.keys(toolSourceIndex).length > 0 ? toolSourceIndex : undefined;
+  const toolSourceHints = buildRelevantToolSourceHints(resolvedToolSourceIndex);
+  const { modifiedSinceRunFiles, toolSourceSnippets, toolSourceOutlines } = collectWorkspaceSourceContext({
+    toolSourceIndex: resolvedToolSourceIndex,
+    workspaceCwd: workspaceCwdForSources,
     latestRunEventMs: latestMs,
+    dynamicTargets: dynamicDiscovery.targetsByFile,
     redactor
   });
   const existingSkills = Array.isArray(options.existingSkills)
@@ -2905,11 +3208,13 @@ export async function collectTaskDiagnosticBundle(options = {}) {
     totalHardFailures: base.totalHardFailures,
     failureStats,
     evidenceAssessment,
+    ...(firstFailureAnchor ? { firstFailureAnchor } : {}),
     ...(failureEvents.length > 0 ? { failureEvents } : {}),
     ...(omittedFailureCount > 0 ? { omittedFailureCount } : {}),
-    ...(toolSourceIndex ? { toolSourceIndex } : {}),
+    ...(resolvedToolSourceIndex ? { toolSourceIndex: resolvedToolSourceIndex } : {}),
     ...(toolSourceHints ? { toolSourceHints } : {}),
     ...(toolSourceSnippets ? { toolSourceSnippets } : {}),
+    ...(toolSourceOutlines ? { toolSourceOutlines } : {}),
     warnings: redactDiagnosticValue(base.warnings ?? [], redactor),
     preliminarySignals,
     rsiSuggestions,
@@ -3126,6 +3431,12 @@ export function renderOfflineHandoffReport(bundle) {
   if (evidence) {
     lines.push(`- **证据充分度**：\`${evidence.level}\`（有明确报错明细 ${evidence.eventsWithErrorDetail}/${evidence.totalFailureEvents}）`);
   }
+  if (bundle.firstFailureAnchor) {
+    const anchor = bundle.firstFailureAnchor;
+    const seqPart = Number.isInteger(anchor.sequence) ? `seq=${anchor.sequence} ` : '';
+    const codePart = anchor.errorCode ? `code=\`${anchor.errorCode}\` ` : '';
+    lines.push(`- **首因锚点（Patient Zero）**：\`${anchor.runId}\` ${seqPart}\`${anchor.tool || anchor.kind}\` ${codePart}— ${anchor.summary}`);
+  }
 
   lines.push('');
   lines.push('## 2. 诊断告警与证据门禁');
@@ -3287,6 +3598,323 @@ const INTERNAL_META_FOOTNOTE_PATTERNS = [
   /^[（(]本次诊断的子\s*Agent\s*初筛另给出[^\r\n]*[）)]\s*$/gmu
 ];
 
+const VERIFIER_IGNORED_IDENTIFIERS = new Set([
+  'true', 'false', 'null', 'undefined', 'string', 'number', 'boolean', 'object', 'array',
+  'errorCode', 'httpStatus', 'causeCode', 'durationMs', 'httpDurationMs', 'redirectHops',
+  'timedOut', 'timeoutMs', 'circuitBroken', 'aborted', 'exitCode', 'threadId', 'runId',
+  'sequence', 'seq', 'eventId', 'toolCallId', 'sanitizedArgs', 'failureStats',
+  'evidenceAssessment', 'toolSourceIndex', 'toolSourceHints', 'toolSourceSnippets',
+  'toolSourceOutlines', 'firstFailureAnchor', 'hardFailureCount', 'actionFailedCount',
+  'unmatchedToolFailureCount', 'expectedMissCount', 'policyBlockCount', 'degradedFallbackCount',
+  'modifiedSinceRunFiles', 'sourceDriftDetected', 'versionMismatch', 'handoffMarkdown',
+  'offlineHandoffMarkdown', 'rsiSuggestions', 'rsiShortNote', 'nextAction', 'decisionReason',
+  'neighborSummary', 'stderrTail', 'stdoutTail', 'outputDigest', 'promptDigest', 'reasoningDigest',
+  'workspaceRoot', 'workspaceLabel', 'modelId', 'modelTier', 'depth', 'symptom', 'status', 'code',
+  'message', 'summary', 'taxonomy', 'phase', 'reason', 'retry', 'json', 'markdown'
+]);
+
+const CITATION_FILE_RE = /`((?:runtime|desktop|packages|entry|gateway|linux-cli|offloop|contracts|src)\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+)(?::(\d+)(?:-(\d+))?)?`/gu;
+const CODE_FILE_EXT_RE = /\.(?:mjs|cjs|js|ts|tsx|ets|rs|py)$/iu;
+const MISSING_OR_NEW_LINE_RE = /(?:不存在|缺失|未找到|新增|新建|拟增|建议增加|可增加|not\s+found|missing|does\s+not\s+exist)/iu;
+const BACKTICK_IDENT_RE = /`([A-Za-z_$][A-Za-z0-9_$]{3,60})(\(\))?`/gu;
+const SYMBOL_CUE_RE = /(?:函数|方法|类|符号|回调|钩子|function|method|handler|class|symbol|中|内|里的|处)/iu;
+
+const classifyFixabilityPolarity = (line) => {
+  const clean = String(line ?? '').trim();
+  if (!clean) return 'UNKNOWN';
+  if (/证据不足|待补采/u.test(clean)) return 'INSUFFICIENT';
+  if (/不可代码修复|无需改代码|历史旧版/u.test(clean)) return 'NON_FIXABLE';
+  if (/可代码修复/u.test(clean)) return 'FIXABLE';
+  return 'UNKNOWN';
+};
+
+/**
+ * Deterministic code-fact grounding verifier checking cited files, line ranges,
+ * function/symbol names, duplicate already-implemented capabilities, and Section 3
+ * vs Final Conclusion verdict consistency against the actual local workspace.
+ */
+export function verifyDiagnosisReportGrounding(markdown, { workspaceCwd, bundle = {} } = {}) {
+  const text = typeof markdown === 'string' ? markdown : '';
+  const result = {
+    checked: false,
+    unverifiedFiles: [],
+    outOfRangeCitations: [],
+    unverifiedSymbols: [],
+    duplicateCapabilities: [],
+    sectionVerdictMismatch: false,
+    issues: [],
+    needsRepair: false
+  };
+  if (!text.trim()) return result;
+
+  // Check Section 3 vs Final Conclusion fixability polarity consistency even without a workspace.
+  const sec3FixLine = /^-\s*\*\*可修复性判定\*\*[：:]\s*([^\r\n]+)/mu.exec(text)?.[1] ?? '';
+  const finalFixLine = /^-\s*\*\*问题性质\*\*[：:]\s*([^\r\n]+)/mu.exec(text)?.[1] ?? '';
+  const sec3Pol = classifyFixabilityPolarity(sec3FixLine);
+  const finalPol = classifyFixabilityPolarity(finalFixLine);
+  if (sec3Pol !== 'UNKNOWN' && finalPol !== 'UNKNOWN' && sec3Pol !== finalPol) {
+    result.sectionVerdictMismatch = true;
+    result.issues.push(`第 3 节「可修复性判定」(${sec3Pol}) 与末尾「问题性质」(${finalPol}) 口径冲突`);
+  }
+
+  const root = typeof workspaceCwd === 'string' ? workspaceCwd.trim() : '';
+  let workspaceValid = false;
+  if (root) {
+    try {
+      workspaceValid = existsSync(root) && statSync(root).isDirectory();
+    } catch {
+      workspaceValid = false;
+    }
+  }
+  result.checked = workspaceValid;
+
+  if (workspaceValid) {
+    const fileCache = new Map();
+    const loadFileInfo = (relPath) => {
+      if (fileCache.has(relPath)) return fileCache.get(relPath);
+      const fullPath = join(root, relPath);
+      let info = null;
+      try {
+        if (existsSync(fullPath)) {
+          const st = statSync(fullPath);
+          if (st.isFile() && st.size <= 1_048_576) {
+            const content = readFileSync(fullPath, 'utf8');
+            info = { content, totalLines: content.split(/\r?\n/u).length };
+          } else if (st.isFile()) {
+            info = { content: null, totalLines: null };
+          }
+        }
+      } catch {
+        info = null;
+      }
+      fileCache.set(relPath, info);
+      return info;
+    };
+
+    const seenMissingFiles = new Set();
+    const seenOutOfRange = new Set();
+    const seenMissingSymbols = new Set();
+
+    const lines = text.split(/\r?\n/u);
+    for (const rawLine of lines) {
+      const isMissingOrNew = MISSING_OR_NEW_LINE_RE.test(rawLine);
+      CITATION_FILE_RE.lastIndex = 0;
+      const lineFiles = [];
+      let fileMatch;
+      while ((fileMatch = CITATION_FILE_RE.exec(rawLine)) !== null) {
+        const relPath = fileMatch[1];
+        if (/[*<>]|\.\.\./u.test(relPath)) continue;
+        const startLine = fileMatch[2] ? Number(fileMatch[2]) : undefined;
+        const endLine = fileMatch[3] ? Number(fileMatch[3]) : undefined;
+        const info = loadFileInfo(relPath);
+        if (!info) {
+          if (!isMissingOrNew && !seenMissingFiles.has(relPath)) {
+            seenMissingFiles.add(relPath);
+            result.unverifiedFiles.push(relPath);
+            result.issues.push(`引用了工作区中不存在的文件：\`${relPath}\``);
+          }
+          continue;
+        }
+        lineFiles.push({ relPath, info });
+        if (info.totalLines !== null && startLine !== undefined) {
+          const invalid = startLine < 1 || startLine > info.totalLines || (endLine !== undefined && (endLine < startLine || endLine > info.totalLines));
+          const rangeKey = `${relPath}:${startLine}${endLine ? `-${endLine}` : ''}`;
+          if (invalid && !seenOutOfRange.has(rangeKey)) {
+            seenOutOfRange.add(rangeKey);
+            const citedLine = endLine !== undefined && endLine > info.totalLines ? endLine : startLine;
+            result.outOfRangeCitations.push({ file: relPath, citedLine, totalLines: info.totalLines });
+            result.issues.push(`文件 \`${relPath}\` 引用行号越界（引用 ${rangeKey}，实际共 ${info.totalLines} 行）`);
+          }
+        }
+      }
+
+      // Check unambiguous single-file line-range references like "第 500-520 行" / "lines 500-520".
+      const uniqueCodeFiles = [...new Map(lineFiles.filter((f) => CODE_FILE_EXT_RE.test(f.relPath)).map((f) => [f.relPath, f])).values()];
+      if (uniqueCodeFiles.length === 1 && uniqueCodeFiles[0].info.totalLines !== null) {
+        const { relPath, info } = uniqueCodeFiles[0];
+        const explicitRange = /(?:lines?\s+|第\s*)(\d{1,6})(?:\s*[-–—~到至]\s*(\d{1,6}))?\s*行?/iu.exec(rawLine);
+        if (explicitRange && !/\.(?:mjs|cjs|js|ts|tsx|ets|rs|py):\d+/u.test(rawLine.slice(Math.max(0, explicitRange.index - 20), explicitRange.index + 8))) {
+          const s = Number(explicitRange[1]);
+          const e = explicitRange[2] ? Number(explicitRange[2]) : s;
+          if (s >= 1 && (s > info.totalLines || e > info.totalLines)) {
+            const key = `${relPath}:${s}-${e}`;
+            if (!seenOutOfRange.has(key)) {
+              seenOutOfRange.add(key);
+              result.outOfRangeCitations.push({ file: relPath, citedLine: e > info.totalLines ? e : s, totalLines: info.totalLines });
+              result.issues.push(`文件 \`${relPath}\` 引用行号越界（引用 ${s}-${e} 行，实际共 ${info.totalLines} 行）`);
+            }
+          }
+        }
+      }
+
+      // Verify backticked function/symbol claims on lines referencing exactly one existing code file.
+      if (!isMissingOrNew && uniqueCodeFiles.length === 1 && uniqueCodeFiles[0].info.content) {
+        const { relPath, info } = uniqueCodeFiles[0];
+        const hasSymbolCue = SYMBOL_CUE_RE.test(rawLine);
+        BACKTICK_IDENT_RE.lastIndex = 0;
+        let idMatch;
+        while ((idMatch = BACKTICK_IDENT_RE.exec(rawLine)) !== null) {
+          const ident = idMatch[1];
+          const hasParens = Boolean(idMatch[2]);
+          if (!hasParens && !hasSymbolCue) continue;
+          if (VERIFIER_IGNORED_IDENTIFIERS.has(ident)) continue;
+          if (/^[A-Z0-9_]+$/u.test(ident)) continue;
+          const fullToken = rawLine.slice(Math.max(0, idMatch.index - 1), idMatch.index + idMatch[0].length + 1);
+          if (fullToken.includes('/') || fullToken.includes('.')) continue;
+          if (info.content.includes(ident)) continue;
+          const symKey = `${relPath}::${ident}`;
+          if (seenMissingSymbols.has(symKey)) continue;
+          seenMissingSymbols.add(symKey);
+          let availableSymbols = [];
+          try {
+            const parsed = extractCodeStructure(info.content, relPath, { maxSymbols: 40 });
+            availableSymbols = parsed.symbols.slice(0, 8).map((s) => s.name);
+          } catch {
+            availableSymbols = [];
+          }
+          result.unverifiedSymbols.push({ file: relPath, symbol: ident, availableSymbols });
+          result.issues.push(`文件 \`${relPath}\` 中未找到引用符号 \`${ident}\`${availableSymbols.length ? `（可用符号示例：${availableSymbols.join(', ')}）` : ''}`);
+        }
+      }
+    }
+
+    // Duplicate already-implemented capability checks against actual local runtime files.
+    const sec6Start = text.search(/^##\s*6\./mu);
+    const finalStart = text.search(/^##\s*最终结论/mu);
+    const proposalText = [
+      sec6Start >= 0 ? text.slice(sec6Start, finalStart > sec6Start ? finalStart : undefined) : '',
+      finalStart >= 0 ? (/- \*\*手打\s*RSI\s*改进\*\*[^\r\n]*/u.exec(text.slice(finalStart))?.[0] ?? '') : ''
+    ].join('\n');
+
+    if (proposalText.trim()) {
+      const controlledToolsInfo = loadFileInfo('runtime/src/controlled-tools.mjs');
+      if (controlledToolsInfo?.content?.includes('cacheableLookupResult')) {
+        const proposesSingleUrlNegCache = /(?:新增|增加|补充|加入|写入|记|补)(?:.{0,12})?(?:单\s*URL|URL\s*级)?负缓存/u.test(proposalText)
+          && !/同域|跨\s*URL|同主机|domain|host/iu.test(proposalText);
+        if (proposesSingleUrlNegCache) {
+          result.duplicateCapabilities.push('controlled-tools.mjs 已实现单 URL 负缓存（cacheableLookupResult），不应重复提议');
+          result.issues.push('RSI 建议重复提议了已存在的单 URL 负缓存能力（`cacheableLookupResult`）');
+        }
+      }
+      if (controlledToolsInfo?.content?.includes('perUrlFailureThreshold')) {
+        const proposesSingleUrlBreaker = /(?:新增|增加|补充|缺失|缺乏|无)(?:.{0,12})?(?:web\.fetch|单\s*URL|同\s*URL)(?:.{0,10})?熔断/iu.test(proposalText)
+          && !/同域|跨\s*URL|同主机|domain|host/iu.test(proposalText);
+        if (proposesSingleUrlBreaker) {
+          result.duplicateCapabilities.push('controlled-tools.mjs 已实现 web.fetch 同 URL 熔断（perUrlFailureThreshold），不应重复提议');
+          result.issues.push('RSI 建议重复提议了已存在的同 URL 熔断能力（`perUrlFailureThreshold`）');
+        }
+      }
+      const wiringInfo = loadFileInfo('runtime/src/host/task-workspace-wiring.mjs');
+      const evidence = bundle?.evidenceAssessment;
+      if (wiringInfo?.content?.includes('buildActionOutcomeFields')
+        && ((evidence?.historicalDigestOnlyCount ?? 0) > 0 || (evidence?.historicalLegacyOutcomeCount ?? 0) > 0)) {
+        const proposesMissingErrorCode = /(?:新增|补齐|透出|缺失|丢失)(?:.{0,12})?(?:errorCode|httpStatus|错误码)(?:.{0,10})?(?:落盘|字段)?/iu.test(proposalText)
+          && !/(?:历史旧版|旧构建|已实现|已具备)/u.test(proposalText);
+        if (proposesMissingErrorCode) {
+          result.duplicateCapabilities.push('task-workspace-wiring.mjs 的 buildActionOutcomeFields 已落盘 errorCode/httpStatus，旧轨迹缺字段属历史版本');
+          result.issues.push('报告将旧版历史轨迹缺字段误提议为当前源码缺失 `errorCode/httpStatus` 落盘');
+        }
+      }
+    }
+  }
+
+  result.needsRepair = result.unverifiedFiles.length > 0
+    || result.outOfRangeCitations.length > 0
+    || result.unverifiedSymbols.length > 0
+    || result.duplicateCapabilities.length > 0
+    || result.sectionVerdictMismatch;
+  return result;
+}
+
+/**
+ * Deterministic 0..100 quality rubric for DDA task diagnosis reports.
+ */
+export function scoreDiagnosisReportRubric(markdown, bundle = {}, grounding = {}) {
+  const text = typeof markdown === 'string' ? markdown.trim() : '';
+  const deductions = [];
+  const deduct = (code, points, reason) => {
+    deductions.push({ code, points, reason });
+  };
+  let score = 100;
+  if (!text) {
+    return { score: 0, grade: 'NEEDS_IMPROVEMENT', deductions: [{ code: 'EMPTY_REPORT', points: 100, reason: '报告为空' }] };
+  }
+
+  const numberedHeadings = [...text.matchAll(/^#{2,3}\s+(\d+)\.\s+/gmu)].map((m) => Number(m[1]));
+  const hasAllCoreSections = [1, 2, 3, 4, 5, 6].every((n) => numberedHeadings.includes(n));
+  const hasFinalSection = /^##\s*最终结论/mu.test(text);
+  if (!hasAllCoreSections || !hasFinalSection) {
+    const pts = !hasFinalSection && !hasAllCoreSections ? 15 : 8;
+    score -= pts;
+    deduct('MISSING_SECTIONS', pts, '缺少 1..6 连续章节或最终结论（手打速记版）');
+  }
+
+  if (grounding?.sectionVerdictMismatch) {
+    score -= 12;
+    deduct('VERDICT_MISMATCH', 12, '第 3 节可修复性判定与末尾问题性质矛盾');
+  }
+
+  const evidence = bundle?.evidenceAssessment;
+  if (evidence?.level === 'INSUFFICIENT') {
+    const claimsFixable = /(?:\*\*问题性质\*\*[：:]\s*\*?\*?可代码修复|\*\*可修复性判定\*\*[：:]\s*\*?\*?可代码修复)/u.test(text);
+    if (claimsFixable) {
+      score -= 20;
+      deduct('EVIDENCE_GATE_VIOLATION', 20, '证据不足（INSUFFICIENT）时仍判定为可代码修复');
+    }
+  }
+
+  const unverifiedCount = (grounding?.unverifiedFiles?.length ?? 0)
+    + (grounding?.unverifiedSymbols?.length ?? 0)
+    + (grounding?.outOfRangeCitations?.length ?? 0);
+  if (unverifiedCount > 0) {
+    const pts = Math.min(20, unverifiedCount * 6);
+    score -= pts;
+    deduct('UNVERIFIED_CODE_CITATIONS', pts, `存在 ${unverifiedCount} 处未核实的文件/符号/行号引用`);
+  }
+
+  if ((grounding?.duplicateCapabilities?.length ?? 0) > 0) {
+    score -= 10;
+    deduct('DUPLICATE_CAPABILITY_PROPOSAL', 10, '重复提议了当前源码中已存在的能力');
+  }
+
+  const hardFailures = bundle?.failureStats?.hardFailureCount ?? bundle?.totalHardFailures ?? 0;
+  if (hardFailures > 0) {
+    const citesSeqOrCode = /\bseq\s*=\s*\d+|\b[A-Z][A-Z0-9_]{3,}\b/u.test(text);
+    if (!citesSeqOrCode) {
+      score -= 8;
+      deduct('MISSING_FAILURE_ANCHOR', 8, '有硬失败记录但报告未引用具体事件序号或错误码');
+    }
+  }
+
+  if (!/(?:替代假设|已排除)/u.test(text)) {
+    score -= 8;
+    deduct('MISSING_ALT_HYPOTHESIS', 8, '缺少已排除的干扰或替代假设分析');
+  }
+
+  if (bundle?.environment?.sourceDriftDetected === true
+    && !/(?:漂移|旧版|历史|已修复|仍存在)/u.test(text)) {
+    score -= 7;
+    deduct('SOURCE_DRIFT_UNADDRESSED', 7, '存在源码/版本漂移但报告未区分历史缺陷与当前源码');
+  }
+
+  const hasReproOrProbe = /(?:最小复现|sanitizedArgs|最小验证探针|目标改造面)/u.test(text);
+  if (!hasReproOrProbe) {
+    score -= 8;
+    deduct('MISSING_REPRO_OR_PROBE', 8, '缺少脱敏最小复现线索或 RSI 最小验证探针');
+  }
+
+  const rootLine = /^-\s*\*\*手打定位结论\*\*(?:（[^）]*）)?[：:]\s*(.+)$/mu.exec(text)?.[1]?.trim() ?? '';
+  const rsiLine = /^-\s*\*\*手打\s*RSI\s*改进\*\*(?:（[^）]*）)?[：:]\s*(.+)$/mu.exec(text)?.[1]?.trim() ?? '';
+  if (!rootLine || !rsiLine || rootLine.length >= 50 || rsiLine.length > 50) {
+    score -= 5;
+    deduct('HAND_TYPE_SUMMARY_INVALID', 5, '手打定位结论（<50字）或手打 RSI 改进（≤50字）缺失或超长');
+  }
+
+  const clamped = Math.max(0, Math.min(100, score));
+  const grade = clamped >= 90 ? 'EXCELLENT' : clamped >= 80 ? 'GOOD' : clamped >= 65 ? 'FAIR' : 'NEEDS_IMPROVEMENT';
+  return { score: clamped, grade, deductions };
+}
+
 /**
  * Lightweight post-generation validator & normalizer for diagnosis reports:
  * 1. Enforces the Evidence Gate when evidenceLevel === 'INSUFFICIENT'.
@@ -3294,8 +3922,9 @@ const INTERNAL_META_FOOTNOTE_PATTERNS = [
  * 3. Strips leaked internal subagent commentary / character-count self-checks.
  * 4. Checks unverified consecutive-failure wording against failureEvents.
  * 5. Ensures confirmed failure reports carry a redacted minimal repro snippet.
+ * 6. Reconciles Section 3 vs Final Conclusion fixability contradictions.
  */
-export function validateAndNormalizeDiagnosisReport(markdown, bundle = {}) {
+export function validateAndNormalizeDiagnosisReport(markdown, bundle = {}, options = {}) {
   let text = typeof markdown === 'string' ? markdown.trim() : '';
   const warnings = [];
   let gateApplied = false;
@@ -3457,6 +4086,33 @@ export function validateAndNormalizeDiagnosisReport(markdown, bundle = {}) {
         }
       }
     }
+  }
+
+  // 4f. Reconcile Section 3 fixability vs Final Conclusion nature mismatches deterministically.
+  const sec3FixRe = /^(- \*\*可修复性判定\*\*[：:]\s*)([^\r\n]+)$/mu;
+  const finalNatureRe = /^(- \*\*问题性质\*\*[：:]\s*)([^\r\n]+)$/mu;
+  const sec3FixMatch = sec3FixRe.exec(text);
+  const finalNatureMatch = finalNatureRe.exec(text);
+  if (sec3FixMatch && finalNatureMatch) {
+    const sec3Pol = classifyFixabilityPolarity(sec3FixMatch[2]);
+    const finalPol = classifyFixabilityPolarity(finalNatureMatch[2]);
+    if (sec3Pol !== 'UNKNOWN' && finalPol !== 'UNKNOWN' && sec3Pol !== finalPol) {
+      if (finalPol === 'NON_FIXABLE' || finalPol === 'INSUFFICIENT') {
+        text = text.replace(sec3FixRe, `$1${finalNatureMatch[2].trim()}`);
+      } else {
+        text = text.replace(finalNatureRe, `$1${sec3FixMatch[2].trim()}`);
+      }
+      warnings.push('RECONCILED_SECTION3_FINAL_VERDICT_MISMATCH');
+    }
+  }
+
+  // Record remaining grounding warnings when provided by caller.
+  const grounding = options?.grounding;
+  if (grounding && typeof grounding === 'object') {
+    if (grounding.unverifiedFiles?.length > 0) warnings.push('GROUNDING_UNVERIFIED_FILE');
+    if (grounding.outOfRangeCitations?.length > 0) warnings.push('GROUNDING_LINE_OUT_OF_RANGE');
+    if (grounding.unverifiedSymbols?.length > 0) warnings.push('GROUNDING_UNVERIFIED_SYMBOL');
+    if (grounding.duplicateCapabilities?.length > 0) warnings.push('GROUNDING_DUPLICATE_CAPABILITY');
   }
 
   // 5. Attach a compact redacted minimal repro block when evidence is CONFIRMED and none is present.

@@ -91,6 +91,57 @@ const isDiagramFollowupPrompt = (prompt, recentThreadContext) => Boolean(
   && DIAGRAM_FOLLOWUP_PROMPT_RE.test(String(prompt ?? ''))
 );
 
+const DRAMA_FOLLOWUP_CONTEXT_RE = /(?:\.mp4\b|drama\.(?:build|patch|plan_script|script_review|visual_review)|短剧|微短剧|分镜)/iu;
+const DRAMA_FOLLOWUP_PROMPT_RE = /(?:改(?:一下|掉|回|成)?.*(?:台词|分镜|角色|配音|字幕|幕|场景|节奏|时长|开头|结尾)|(?:台词|角色|配音|字幕|场景|镜头|第\s*\d+\s*幕).*(?:改|调|换|删|加|重做|重配)|fix.*(?:scene|dialogue|voice|subtitle|drama))/iu;
+
+const isShortDramaFollowupPrompt = (prompt, recentThreadContext) => Boolean(
+  recentThreadContext
+  && DRAMA_FOLLOWUP_CONTEXT_RE.test(String(recentThreadContext))
+  && DRAMA_FOLLOWUP_PROMPT_RE.test(String(prompt ?? ''))
+);
+
+const SCHEDULE_FOLLOWUP_CONTEXT_RE = /(?:schedule\.(?:list|get|create|update|delete)|定时任务|周期任务|计划任务)/iu;
+const SCHEDULE_FOLLOWUP_PROMPT_RE = /(?:(?:改成|改为|调到|调整|暂停|恢复|禁用|启用|删除|取消|修改).{0,16}(?:时间|频率|周期|每天|每周|点|cron|任务|它)|(?:暂停|恢复|改到)\s*\d)/iu;
+
+const isScheduleFollowupPrompt = (prompt, recentThreadContext) => Boolean(
+  recentThreadContext
+  && SCHEDULE_FOLLOWUP_CONTEXT_RE.test(String(recentThreadContext))
+  && SCHEDULE_FOLLOWUP_PROMPT_RE.test(String(prompt ?? ''))
+);
+
+const COMPARATIVE_IMPROVEMENT_RE = /(?:(?:不如|比不上|弱于|落后于|对标).{1,32}(?:提高|提升|优化|改进|增强|对齐|补齐)|(?:提高|提升|增强|改进).{0,16}(?:意图理解|理解能力|上下文|路由|多轮|架构能力))/iu;
+const FOLLOWUP_IMPLEMENT_FROM_ANALYSIS_RE = /(?:按(?:照)?(?:你说的|上面(?:的|分析|方案)?|刚才(?:的|分析)?|推荐(?:的)?|第\s*[一二三四1-4]\s*(?:个|项|种)?).{0,16}(?:改|实现|落地|修复|优化|推进)|开始(?:改|实现|动手|落地))/iu;
+
+const SOFTWARE_ENGINEERING_EXCLUDE_RE = /(?:read-?only|只读|不要修改|别改|拼写错误|是否有)/iu;
+const SOFTWARE_ENGINEERING_PURE_ANALYSIS_RE = /(?:是什么原因|什么原因|为什么(?:会|没有|不)|为何|根因分析|排查原因|诊断原因)/iu;
+const SOFTWARE_ENGINEERING_ACTION_RE = /(?:并(?:修复|改造|重构|实现|优化|升级)|然后(?:修复|改|实现)|(?:跨模块|多文件|架构|全链路).{0,8}(?:重构|改造|升级)|端到端(?:实现|改造|重构))/iu;
+const SOFTWARE_ENGINEERING_POSITIVE_RE = /(?:跨模块重构|架构重构|多文件重构|端到端实现|全链路改造|重构代码架构|(?:提升|提高|增强|升级|改进|优化|补齐|对齐).{0,20}(?:工程能力|代码能力|模块|架构|工具链|测试覆盖)|(?:工程能力|代码能力).{0,16}(?:提升|提高|增强|优化|改进|补齐|对齐)|(?:实现|新增|添加|开发|编写|构建).{0,24}(?:功能|工具|接口|API|模块|组件|服务|端点|测试|单测)|(?:接入|集成|支持).{0,20}(?:能力|协议|工具|引擎|接口|语言)|\b(?:multi-file\s+refactor(?:ing)?|architectural\s+refactor(?:ing)?|cross-module\s+refactor(?:ing)?|end-to-end\s+implementation)\b|\b(?:implement|build|add|create)\b.{0,30}\b(?:feature|tool|endpoint|api|module|service|component|tests?)\b)/iu;
+const PURE_GIT_DELIVERY_PROMPT_RE = /(?:^\s*git\s+(?:status|diff|log|add|commit|push)|提交代码|提交并推送|推送代码)/iu;
+const PURE_DELIVERABLE_PROMPT_RE = /(?:\.pptx?\b|\bppt\b|短剧|微短剧|分镜|作文|演讲稿)/iu;
+const CODE_TARGET_HINT_RE = /(?:代码|模块|工具|接口|API|工程|测试|单测|源码|函数|架构|\.(?:[cm]?[jt]sx?|ets|py|rs|go)\b)/iu;
+
+export function isSoftwareEngineeringPrompt(prompt) {
+  const text = String(prompt ?? '').trim();
+  if (!text) return false;
+  if (SOFTWARE_ENGINEERING_EXCLUDE_RE.test(text)) return false;
+  if (SOFTWARE_ENGINEERING_PURE_ANALYSIS_RE.test(text) && !SOFTWARE_ENGINEERING_ACTION_RE.test(text)) return false;
+  if (PURE_GIT_DELIVERY_PROMPT_RE.test(text) && !SOFTWARE_ENGINEERING_POSITIVE_RE.test(text)) return false;
+  if (PURE_DELIVERABLE_PROMPT_RE.test(text) && !CODE_TARGET_HINT_RE.test(text)) return false;
+  return SOFTWARE_ENGINEERING_POSITIVE_RE.test(text)
+    || matchesWorkflowPrompt(text, softwareEngineeringWorkflow.workflow.matches);
+}
+
+export function isEngineeringImprovementPrompt(prompt, recentThreadContext = '') {
+  const text = String(prompt ?? '').trim();
+  if (!text) return false;
+  if (/(?:read-?only|不要修改|只读|拼写错误|是否有)/iu.test(text)) return false;
+  if (COMPARATIVE_IMPROVEMENT_RE.test(text)) return true;
+  if (recentThreadContext && /(?:分析|根因|原因|问题|方案|选项|1\.|2\.|problem-analysis|workspace\.read|workspace\.grep)/iu.test(String(recentThreadContext))) {
+    return FOLLOWUP_IMPLEMENT_FROM_ANALYSIS_RE.test(text);
+  }
+  return false;
+}
+
 export function resolveRoleWorkflows({ manifests = [], bindings = {}, prompt = '', recentThreadContext = '', toolNames = new Set(), workspaceEntries = [] } = {}) {
   const normalizedTools = toolNames instanceof Set ? toolNames : new Set(toolNames ?? []);
   const available = (Array.isArray(manifests) ? manifests : []).flatMap((manifest) =>
@@ -137,10 +188,13 @@ export function resolveRoleWorkflows({ manifests = [], bindings = {}, prompt = '
             ? ((matchesWorkflowPrompt(prompt, item.workflow.matches) && !isHarmonyOsDataOnlyDiagnosisPrompt(prompt))
               || isHarmonyOsWorkspacePrompt(prompt, workspaceEntries))
             : item.ref === 'analysis-workflows:problem-analysis'
-              ? isProblemAnalysisPrompt(prompt)
+              ? (isProblemAnalysisPrompt(prompt) || COMPARATIVE_IMPROVEMENT_RE.test(String(prompt ?? '')))
               : (matchesWorkflowPrompt(prompt, item.workflow.matches)
                 || (item.ref === 'presentation-workflows:presentation-authoring' && isPresentationFollowupPrompt(prompt, recentThreadContext))
                 || (item.ref === 'diagram-workflows:diagram-authoring' && isDiagramFollowupPrompt(prompt, recentThreadContext))
+                || (item.ref === 'drama-workflows:short-drama-authoring' && isShortDramaFollowupPrompt(prompt, recentThreadContext))
+                || (item.ref === 'schedule-workflows:scheduled-tasks' && isScheduleFollowupPrompt(prompt, recentThreadContext))
+                || (item.ref === 'coding-workflows:software-engineering' && (isEngineeringImprovementPrompt(prompt, recentThreadContext) || isSoftwareEngineeringPrompt(prompt)))
                 || (item.ref === 'planning-workflows:strategic-planning' && isStrategicPlanningPrompt(prompt))
                 || (item.ref === 'planning-workflows:annual-review-planning' && isAnnualReviewPlanningPrompt(prompt))
                 || (item.ref === 'planning-workflows:solution-proposal' && isSolutionProposalPrompt(prompt))
@@ -436,10 +490,10 @@ export const softwareEngineeringWorkflow = Object.freeze({
     ],
     instructions: [
       'Software engineering & multi-file refactoring workflow:',
-      '1. Ground Symbols & Callers: Map affected definitions, callers, imports, and existing tests in parallel using workspace.symbols, workspace.outline, multi-term workspace.grep({ queries }), and workspace.read_many({ items: [{ path, startLine, endLine }] }).',
-      '2. Track Plan: For 3+ steps or multi-file edits, maintain an explicit live checklist with task.plan and keep statuses accurate as steps progress.',
-      '3. Surgical Complete Edits: Apply minimal, complete, zero-placeholder file.patch edits matching surrounding style and types. If any file.patch or file.write returns syntaxWarning, fix the syntax issue immediately before proceeding.',
-      '4. Focused Verification: Run targeted unit tests, typecheck, or build commands (test.execute / shell.execute) after edits and resolve every failing assertion, compiler error, or runtime exception before concluding.',
+      '1. Ground Symbols, Callers & Blast Radius: Run workspace.impact({ path, symbol }) alongside workspace.symbols, workspace.outline, multi-term workspace.grep({ queries }), and workspace.read_many({ items: [{ path, startLine, endLine }] }) in parallel to map importers, call sites, and relatedTests before editing.',
+      '2. Track Live Plan: For 3+ steps or multi-file edits, maintain an explicit live checklist with task.plan (including focus, verification, replanIf, and optional step files) and keep statuses accurate as steps progress.',
+      '3. Surgical Complete Edits: Apply minimal, complete, zero-placeholder atomic file.patch edits matching surrounding style and types. If any file.patch or file.write returns syntaxWarning, fix the syntax issue immediately before proceeding.',
+      '4. Focused Verification: Run relatedTests, typecheck, or build commands (test.execute / shell.execute) after edits and resolve every failing assertion, compiler error, or runtime exception before concluding.',
       '5. Diff Review: Review the final change set with workspace.git_diff to ensure no stray edits, unused code, or unintended side effects remain.'
     ].join('\n')
   })

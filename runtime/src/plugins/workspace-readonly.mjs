@@ -1,5 +1,5 @@
 import { withWorkspaceIoTimeout } from '../workspace-io-timeout.mjs';
-import { extractCodeStructure, findSymbolDefinitions } from '../code-structure.mjs';
+import { classifySymbolOccurrencesInContent, extractCodeStructure, findSymbolDefinitions, resolveWorkspaceImportPath } from '../code-structure.mjs';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
@@ -2190,6 +2190,257 @@ export class ReadonlyWorkspace {
       omittedDirectories,
       ...(planningDocs.length ? { planningDocs } : {}),
       ...(lineCounts ? { lineCounts } : {})
+    };
+  }
+
+  async impact({ path: relativePath = '', symbol = '', maxImporters = 30, maxReferences = 40, maxRelatedTests = 12 } = {}) {
+    if (typeof relativePath !== 'string' || !relativePath.trim()) {
+      throw new Error('WORKSPACE_INVALID_PATH: path is required for workspace.impact');
+    }
+    if (symbol !== undefined && (typeof symbol !== 'string' || symbol.length > 256)) {
+      throw new Error('WORKSPACE_INVALID_QUERY');
+    }
+    if (!Number.isInteger(maxImporters) || maxImporters < 1 || maxImporters > 60) {
+      throw new Error('WORKSPACE_INVALID_QUERY');
+    }
+    if (!Number.isInteger(maxReferences) || maxReferences < 1 || maxReferences > 80) {
+      throw new Error('WORKSPACE_INVALID_QUERY');
+    }
+    if (!Number.isInteger(maxRelatedTests) || maxRelatedTests < 1 || maxRelatedTests > 30) {
+      throw new Error('WORKSPACE_INVALID_QUERY');
+    }
+    const cleanSymbol = String(symbol ?? '').trim();
+    let target;
+    try {
+      target = await this.#resolvePath(relativePath.trim());
+    } catch (error) {
+      logWorkspaceFailure('impact.resolve', relativePath, this.root, error);
+      throw error;
+    }
+    if (!target.metadata.isFile()) {
+      throw new Error(`WORKSPACE_NOT_FILE:${target.relativePath}`);
+    }
+    const targetPath = contractPath(target.relativePath);
+    const targetBytes = await readFile(target.real).catch((error) => {
+      logWorkspaceFailure('impact.file', relativePath, this.root, error);
+      throw new Error('WORKSPACE_READ_FAILED');
+    });
+    const targetContent = decodeText(targetBytes, targetPath || target.real);
+    if (targetContent === undefined) {
+      throw new Error(`WORKSPACE_BINARY_FILE:${targetPath}`);
+    }
+
+    const targetStructure = extractCodeStructure(targetContent, targetPath, { maxSymbols: 160, maxImports: 80 });
+    const exportedSymbols = targetStructure.symbols
+      .filter((sym) => sym.exported === true)
+      .slice(0, 40)
+      .map((sym) => ({
+        name: sym.name,
+        kind: sym.kind,
+        line: sym.line,
+        ...(sym.endLine ? { endLine: sym.endLine } : {}),
+        ...(sym.signature ? { signature: sym.signature } : {})
+      }));
+
+    const IMPACT_SOURCE_EXT_RE = /\.(?:[cm]?[jt]sx?|ets|py|pyi|rs|go|java|kt|cs|c|cc|cpp|h|hpp|json5?)$/iu;
+    const isTestFile = (relPath) =>
+      /(?:^|\/)(?:test|tests|__tests__|spec|specs|ohtest)\//iu.test(relPath)
+      || /\.(?:test|spec)\.[A-Za-z0-9]+$/iu.test(relPath)
+      || /(?:^|\/)test_[^/]+\.py$/iu.test(relPath);
+
+    const traversalRoot = target.outside ? target.real : target.root;
+    const allFiles = [];
+    const allPathsSet = new Set([targetPath]);
+    let truncated = false;
+
+    if (!target.outside) {
+      const priorityQueue = [target.root];
+      const normalQueue = [];
+      const lowQueue = [];
+      const nextDir = () => priorityQueue.shift() ?? normalQueue.shift() ?? lowQueue.shift();
+      let visited = 0;
+
+      while (!truncated) {
+        const current = nextDir();
+        if (!current) break;
+        let children;
+        try {
+          children = await withTimeout(readdir(current, { withFileTypes: true }), 'readdir');
+        } catch (error) {
+          if (['ENOENT', 'EBUSY', 'EPERM', 'EACCES'].includes(error?.code)) continue;
+          throw error;
+        }
+        sortGrepChildren(children);
+        for (const child of children) {
+          if (++visited % 16 === 0) await yieldEventLoop();
+          if (allFiles.length >= MAX_GREP_FILES || visited > MAX_GREP_FILES * 2) {
+            truncated = true;
+            break;
+          }
+          if (isIgnoredSnapshotDir(child.name)) continue;
+          if (child.isFile() && /\.pyc$/iu.test(child.name)) continue;
+          const candidate = resolve(current, child.name);
+          const candidateRel = contractPath(relative(traversalRoot, candidate));
+          if (this.#isExcluded(candidate, candidateRel) || SENSITIVE_PATH.test(candidateRel)) continue;
+          const real = child.isSymbolicLink()
+            ? await withTimeout(mappedRealpath(candidate), 'realpath').catch(() => null)
+            : preferMappedPath(candidate);
+          if (!real || !inside(traversalRoot, real)) continue;
+          const relPath = contractPath(relative(traversalRoot, real));
+          if (this.#isExcluded(real, relPath) || SENSITIVE_PATH.test(relPath)) continue;
+          if (child.isDirectory()) {
+            const rank = grepChildRank(child);
+            if (rank === 0) priorityQueue.push(real);
+            else if (rank === 1) normalQueue.push(real);
+            else lowQueue.push(real);
+          } else if (child.isFile() && IMPACT_SOURCE_EXT_RE.test(relPath)) {
+            allPathsSet.add(relPath);
+            allFiles.push({ real, relPath });
+          }
+        }
+      }
+    }
+
+    const outgoingImports = targetStructure.imports.map((imp) => {
+      const resolvedPath = resolveWorkspaceImportPath(targetPath, imp.specifier, allPathsSet);
+      return {
+        specifier: imp.specifier,
+        kind: imp.kind,
+        line: imp.line,
+        ...(resolvedPath ? { resolvedPath } : {})
+      };
+    });
+
+    const targetBase = targetPath.split('/').at(-1) ?? targetPath;
+    const targetStem = targetBase.replace(/\.[^.]+$/u, '');
+    const targetStemLower = targetStem.toLowerCase();
+    const stemStemForIndex = targetStemLower === 'index' && targetPath.includes('/')
+      ? (targetPath.split('/').at(-2) ?? '').toLowerCase()
+      : '';
+    const testNameMatchesTarget = (relPath) => {
+      const lowerBase = (relPath.split('/').at(-1) ?? '').toLowerCase();
+      if (!targetStemLower || targetStemLower.length < 2) return false;
+      const escapedStem = targetStemLower.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+      return new RegExp(`(?:^|[._-])${escapedStem}(?:[._-]|\\.(?:test|spec)|\\.|$)`, 'u').test(lowerBase)
+        && lowerBase !== targetBase.toLowerCase();
+    };
+
+    const importers = [];
+    const references = [];
+    const testScores = new Map();
+    const addTestScore = (relPath, points, reason) => {
+      const existing = testScores.get(relPath);
+      if (!existing) {
+        testScores.set(relPath, { path: relPath, score: points, reasons: new Set([reason]) });
+      } else {
+        existing.score += points;
+        existing.reasons.add(reason);
+      }
+    };
+
+    const filesToScan = target.outside ? [{ real: target.real, relPath: targetPath }] : allFiles;
+    for (const fileInfo of filesToScan) {
+      const { real, relPath } = fileInfo;
+      const isSelf = relPath === targetPath;
+      const isTest = isTestFile(relPath);
+      if (isTest && !isSelf && testNameMatchesTarget(relPath)) {
+        addTestScore(relPath, 6, 'name_match');
+      }
+
+      const metadata = await withTimeout(stat(real), 'stat').catch(() => null);
+      if (!metadata || !metadata.isFile() || metadata.size > MAX_GREP_FILE_BYTES) continue;
+      let text;
+      if (isSelf) {
+        text = targetContent;
+      } else {
+        const bytes = await withTimeout(readFile(real), 'readFile').catch(() => null);
+        if (!bytes || bytes.byteLength > MAX_GREP_FILE_BYTES) continue;
+        text = decodeText(bytes, relPath);
+        if (text === undefined) continue;
+      }
+
+      if (!isSelf) {
+        const textLower = text.toLowerCase();
+        const mightImport = textLower.includes(targetStemLower)
+          || (stemStemForIndex && textLower.includes(stemStemForIndex))
+          || text.includes('./')
+          || text.includes('../')
+          || (targetStructure.language === 'python' && /from\s+\./u.test(text));
+        if (mightImport) {
+          const parsed = extractCodeStructure(text, relPath, { maxSymbols: 0, maxImports: 60 });
+          for (const imp of parsed.imports) {
+            const resolved = resolveWorkspaceImportPath(relPath, imp.specifier, allPathsSet);
+            if (resolved === targetPath) {
+              importers.push({
+                path: relPath,
+                line: imp.line,
+                specifier: imp.specifier,
+                isTest
+              });
+              if (isTest) addTestScore(relPath, 10, 'imports_target');
+              break;
+            }
+          }
+        }
+        if (isTest && (text.includes(targetBase) || (targetStemLower.length >= 4 && textLower.includes(targetStemLower)))) {
+          addTestScore(relPath, 4, 'references_target');
+        }
+      }
+
+      if (cleanSymbol && text.includes(cleanSymbol)) {
+        const hits = classifySymbolOccurrencesInContent(text, cleanSymbol, relPath, { maxHits: 20 });
+        for (const hit of hits) {
+          references.push({
+            path: relPath,
+            line: hit.line,
+            kind: hit.kind,
+            preview: hit.preview,
+            isTest
+          });
+          if (isTest && !isSelf) addTestScore(relPath, 4, 'references_target');
+        }
+      }
+    }
+
+    importers.sort((a, b) => Number(a.isTest) - Number(b.isTest) || a.path.localeCompare(b.path) || (a.line - b.line));
+    const refKindRank = (ref) => {
+      if (ref.kind === 'definition' && !ref.isTest) return 0;
+      if (ref.kind === 'call_or_ref' && !ref.isTest) return 1;
+      if (ref.kind === 'import' && !ref.isTest) return 2;
+      if (ref.kind === 'definition') return 3;
+      if (ref.kind === 'call_or_ref') return 4;
+      return 5;
+    };
+    references.sort((a, b) => refKindRank(a) - refKindRank(b) || a.path.localeCompare(b.path) || (a.line - b.line));
+
+    const reasonPriority = ['imports_target', 'name_match', 'references_target'];
+    const relatedTests = [...testScores.values()]
+      .sort((a, b) => b.score - a.score || a.path.localeCompare(b.path))
+      .slice(0, maxRelatedTests)
+      .map((entry) => ({
+        path: entry.path,
+        reason: reasonPriority.find((r) => entry.reasons.has(r)) ?? 'references_target'
+      }));
+
+    const trimmedImporters = importers.slice(0, maxImporters);
+    const trimmedReferences = references.slice(0, maxReferences);
+
+    return {
+      granted: true,
+      path: targetPath,
+      language: targetStructure.language,
+      totalLines: targetStructure.totalLines,
+      exportedSymbols,
+      outgoingImports,
+      importerCount: importers.length,
+      importers: trimmedImporters,
+      ...(cleanSymbol ? {
+        symbol: cleanSymbol,
+        referenceCount: references.length,
+        references: trimmedReferences.map(({ isTest: _isTest, ...rest }) => rest)
+      } : {}),
+      relatedTests,
+      truncated: truncated || importers.length > trimmedImporters.length || (Boolean(cleanSymbol) && references.length > trimmedReferences.length)
     };
   }
 

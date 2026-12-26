@@ -61,7 +61,9 @@ export const READONLY_WORKSPACE_TOOLS = Object.freeze([
   'workspace.git_log',
   'workspace.git_diff',
   'workspace.repo_overview',
+  'workspace.impact',
   'file.diff',
+  'diagram.inspect',
   'presentation.inspect',
   'presentation.inspect_style',
   'presentation.plan_storyline',
@@ -125,7 +127,11 @@ const READONLY_SAFE_SUBAGENT_TOOLS = Object.freeze([
   'subagent.wait',
   'subagent.followup',
   'subagent.interrupt',
-  'subagent.integrate'
+  'subagent.integrate',
+  'subagent.status',
+  'subagent.define_role',
+  'subagent.share_finding',
+  'subagent.read_findings'
 ]);
 
 const READONLY_SAFE_SKILL_TOOLS = Object.freeze([

@@ -595,6 +595,27 @@ describe('HarnessReadModel store', () => {
       toolCallsCount: 3,
       integrated: true
     });
+    const dagAdded = upsertSubAgent(completed, {
+      agentId: 'verify-auth',
+      name: 'Auth Verify',
+      role: 'verifier',
+      mode: 'readonly',
+      isolation: 'readonly',
+      dependsOn: ['fix-auth'],
+      state: 'WAITING',
+      summaryPreview: 'Awaiting fix-auth',
+      startedAtMs: 225,
+      updatedAtMs: 225
+    });
+    expect(dagAdded.subAgents).toHaveLength(2);
+    expect(dagAdded.subAgents[1]).toMatchObject({
+      agentId: 'verify-auth',
+      role: 'verifier',
+      isolation: 'readonly',
+      dependsOn: ['fix-auth'],
+      state: 'WAITING',
+      summaryPreview: 'Awaiting fix-auth'
+    });
     expect(completed.projectionVersion).toBeGreaterThan(started.projectionVersion);
   });
 

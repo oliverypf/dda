@@ -31,7 +31,7 @@
     },
     "subAgents": {
       "type": "array",
-      "maxItems": 32,
+      "maxItems": 64,
       "items": { "$ref": "#/$defs/subAgent" }
     },
     "councils": {
@@ -245,16 +245,28 @@
       "required": ["agentId", "name", "task", "state", "startedAtMs", "updatedAtMs"],
       "properties": {
         "agentId": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "runId": { "type": "string", "maxLength": 160 },
         "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "maxLength": 64 },
         "task": { "type": "string", "minLength": 1, "maxLength": 500 },
-        "state": { "enum": ["STARTING", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"] },
+        "state": { "enum": ["STARTING", "WAITING", "RUNNING", "SKIPPED", "SUCCEEDED", "FAILED", "CANCELLED"] },
         "mode": { "enum": ["readonly", "workspace_write"] },
+        "isolation": { "enum": ["worktree", "shared_scoped", "readonly"] },
+        "dependsOn": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "type": "string", "maxLength": 64 }
+        },
         "worktreeBranch": { "type": "string", "maxLength": 160 },
         "changedFilesCount": { "type": "integer", "minimum": 0 },
         "toolCallsCount": { "type": "integer", "minimum": 0 },
         "model": { "type": "string", "maxLength": 120 },
         "turn": { "type": "integer", "minimum": 1 },
+        "round": { "type": "integer", "minimum": 0 },
+        "currentTool": { "type": "string", "maxLength": 160 },
         "totalTokens": { "type": "integer", "minimum": 0 },
+        "integrated": { "type": "boolean" },
+        "summaryPreview": { "type": "string", "maxLength": 600 },
         "errorCode": { "type": "string", "maxLength": 96 },
         "startedAtMs": { "type": "integer", "minimum": 0 },
         "updatedAtMs": { "type": "integer", "minimum": 0 }

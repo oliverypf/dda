@@ -90,14 +90,16 @@ test('workspace.git_diff supports uncommitted, staged, commit ref, root-commit f
     /WORKSPACE_INVALID_GIT_REF/u
   );
 
-  // Allowlist & fast-path checks (and ensure duplicate workspace.symbols is gone)
+  // Allowlist & fast-path checks (workspace.outline, workspace.symbols, and workspace.impact all coexist)
   assert.equal(READONLY_WORKSPACE_TOOLS.includes('workspace.git_diff'), true);
   assert.equal(READONLY_WORKSPACE_TOOLS.includes('file.diff'), true);
   assert.equal(READONLY_WORKSPACE_TOOLS.includes('workspace.outline'), true);
-  assert.equal(READONLY_WORKSPACE_TOOLS.includes('workspace.symbols'), false);
+  assert.equal(READONLY_WORKSPACE_TOOLS.includes('workspace.symbols'), true);
+  assert.equal(READONLY_WORKSPACE_TOOLS.includes('workspace.impact'), true);
   assert.equal(READONLY_FAST_PATH_TOOLS.has('workspace.git_diff'), true);
   assert.equal(READONLY_FAST_PATH_TOOLS.has('workspace.outline'), true);
-  assert.equal(READONLY_FAST_PATH_TOOLS.has('workspace.symbols'), false);
+  assert.equal(READONLY_FAST_PATH_TOOLS.has('workspace.symbols'), true);
+  assert.equal(READONLY_FAST_PATH_TOOLS.has('workspace.impact'), true);
 
   const allowed = readonlyFastPathDecision({
     enabled: true,
@@ -169,7 +171,8 @@ test('workspace.focus findText returns accurate 1-based startLine/endLine and co
   assert.equal(registeredNames.has('workspace.outline'), true);
   assert.equal(registeredNames.has('workspace.focus'), true);
   assert.equal(registeredNames.has('workspace.git_diff'), true);
-  assert.equal(registeredNames.has('workspace.symbols'), false);
+  assert.equal(registeredNames.has('workspace.symbols'), true);
+  assert.equal(registeredNames.has('workspace.impact'), true);
 
   const outline = await registry.invoke('workspace.outline', { path: 'src/sample.mjs' });
   assert.equal(outline.symbolCount, 2);
@@ -203,7 +206,8 @@ test('problemAnalysisWorkflow activates on diagnostic prompts without false-trig
   const executorTools = nativeExecutor.contributions[0].workflow.tools;
   assert.equal(executorTools.includes('workspace.outline'), true);
   assert.equal(executorTools.includes('workspace.git_diff'), true);
-  assert.equal(executorTools.includes('workspace.symbols'), false);
+  assert.equal(executorTools.includes('workspace.symbols'), true);
+  assert.equal(executorTools.includes('workspace.impact'), true);
 
   assert.ok(listBuiltinSkills().some((s) => s.id === 'problem-analysis'));
 
@@ -278,8 +282,8 @@ test('deep thinking, stuck-investigation escalation, diagnostic instructions, an
   assert.doesNotMatch(compactPlain, /Problem analysis:/u);
 
   const taskRunnerSrc = await readFile(new URL('../src/plugins/task-runner.mjs', import.meta.url), 'utf8');
-  assert.match(taskRunnerSrc, /deepThinking\.isProblemAnalysis \? 10 : 5/u);
-  assert.match(taskRunnerSrc, /deepThinking\.isProblemAnalysis \? 14 : 8/u);
+  assert.match(taskRunnerSrc, /deepThinking\.isProblemAnalysis\s*\?\s*10\s*:/u);
+  assert.match(taskRunnerSrc, /const secondExploreNudge = deepThinking\.isProblemAnalysis \? 14 : \(firstExploreNudge \+ 4\);/u);
 });
 
 test('context-compaction retains multi-query grep and git_diff findings across compaction', () => {

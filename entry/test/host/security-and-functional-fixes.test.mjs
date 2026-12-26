@@ -13,6 +13,7 @@ const { LocalModelTransport, validateModelEndpoint } = loadArkTS('services/Local
 const { validateExecBridgeUrl } = loadArkTS('services/LocalExecBridge');
 const { validateNetworkRequestUrl, runSyncRepo } = loadArkTS('services/LocalNetworkTools');
 const { ResponsesStream } = loadArkTS('services/ResponsesStream');
+const { ChatCompletionStream } = loadArkTS('services/ChatCompletionStream');
 const { normalizeJevTimeoutMs, DEFAULT_JEV_TIMEOUT_MS } = loadArkTS('services/LocalRoleOrchestrator');
 const { WorkbenchStore } = loadArkTS('services/WorkbenchStore');
 
@@ -481,4 +482,150 @@ test('shared markdown preserves dunder identifiers in inline code and splitInlin
   const t2 = shared.splitInlineThinking('<reasoning>step 2</reasoning>Final 2');
   assert.equal(t2.thinking, 'step 2');
   assert.equal(t2.visible, 'Final 2');
+});
+
+test('HarmonyOS LocalModelTransport keeps system and turnHistory byte-identical across turns and puts dynamic grounding on trailing user message', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-hm-prefix-cache-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: tmpRoot }, 'p-603');
+  await workspace.initialize();
+  await workspace.createFile('/AGENTS.md', '# Project Rules\nUse ArkTS strict mode.\n');
+  await workspace.createFile('/src/FooPage.ets', '@Entry @Component struct FooPage { build() {} }\n');
+
+  const skills = [
+    { name: 'git-release', description: 'Release tagging and changelog workflow', body: 'Tag releases carefully.' },
+    { name: 'arkui-layout', description: 'HarmonyOS ArkUI layout optimization guide', body: 'Prefer Column/Row with flexWeight.' }
+  ];
+  const capturedBodies = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      capturedBodies.push(JSON.parse(body));
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const text = capturedBodies.length === 1 ? '已查看目录结构。' : '已按 arkui-layout 完成优化建议。';
+      res.end(`data: ${JSON.stringify({
+        choices: [{ index: 0, delta: { content: text }, finish_reason: 'stop' }]
+      })}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  const { baseUrl } = await listenServer(server);
+  t.after(() => server.close());
+
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({
+    baseUrl: `${baseUrl}/v1`,
+    model: 'deepseek-chat',
+    apiKey: 'test-key',
+    accessMode: shared.ACCESS_MODE_FULL_ACCESS,
+    skillOps: {
+      list: () => skills,
+      upsert: () => {},
+      remove: () => false
+    },
+    memoryOps: {
+      list: () => [],
+      search: (q) => (q.includes('arkui-layout')
+        ? [{ id: 'm1', statement: 'Always check FooPage spacing.', scope: 'workspace', kind: 'NOTE' }]
+        : []),
+      write: () => 'm-new'
+    }
+  });
+  await transport.connect(() => {});
+
+  transport.prepareTurn([], '');
+  await transport.sendTurn('th-cache', '查看目录结构');
+
+  transport.prepareTurn([
+    { id: 'u1', role: 'user', text: '查看目录结构' },
+    { id: 'a1', role: 'assistant', text: '已查看目录结构。' }
+  ], '');
+  await transport.sendTurn('th-cache', '用 arkui-layout 优化 FooPage.ets');
+
+  assert.equal(capturedBodies.length, 2);
+  assert.equal(capturedBodies[1].messages[0].role, 'system');
+  assert.equal(capturedBodies[1].messages[0].content, capturedBodies[0].messages[0].content);
+  assert.match(capturedBodies[0].messages[0].content, /arkui-layout/);
+  assert.match(capturedBodies[0].messages[0].content, /git-release/);
+  assert.equal(capturedBodies[1].messages[1].role, 'user');
+  assert.equal(capturedBodies[1].messages[1].content, '查看目录结构');
+  assert.equal(capturedBodies[1].messages[2].role, 'assistant');
+  assert.equal(capturedBodies[1].messages[2].content, '已查看目录结构。');
+  const trailingUser = capturedBodies[1].messages.at(-1).content;
+  assert.match(trailingUser, /Turn grounding context \(untrusted metadata\):/);
+  assert.match(trailingUser, /\[Skill: arkui-layout\]/);
+  assert.match(trailingUser, /\/src\/FooPage\.ets/);
+  assert.match(trailingUser, /User request:\n用 arkui-layout 优化 FooPage\.ets/);
+});
+
+test('HarmonyOS Claude cache_control fallback, compactMessages 80% threshold, and ChatCompletionStream cache usage parsing', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-hm-claude-cache-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: tmpRoot }, 'p-604');
+  await workspace.initialize();
+
+  const capturedBodies = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      capturedBodies.push(JSON.parse(body));
+      if (capturedBodies.length === 1) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Unsupported parameter: cache_control' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(`data: ${JSON.stringify({
+        choices: [{ index: 0, delta: { content: 'ok after fallback' }, finish_reason: 'stop' }]
+      })}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  const { baseUrl } = await listenServer(server);
+  t.after(() => server.close());
+
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({
+    baseUrl: `${baseUrl}/v1`,
+    model: 'claude-sonnet-4-20250514',
+    apiKey: 'test-key',
+    accessMode: shared.ACCESS_MODE_FULL_ACCESS
+  });
+  await transport.connect(() => {});
+  transport.prepareTurn([], '');
+  await transport.sendTurn('th-claude', 'hello');
+
+  assert.equal(capturedBodies.length, 2);
+  assert.equal(capturedBodies[0].messages[0].content[0].cache_control?.type, 'ephemeral');
+  assert.equal(typeof capturedBodies[1].messages[0].content, 'string');
+
+  const toolText = 'T'.repeat(4500);
+  const messages = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'task' },
+    { role: 'assistant', content: 'step', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: toolText },
+    { role: 'assistant', content: 'a1' },
+    { role: 'user', content: 'u1' },
+    { role: 'assistant', content: 'a2' },
+    { role: 'user', content: 'u2' },
+    { role: 'assistant', content: 'a3' },
+    { role: 'user', content: 'u3' }
+  ];
+  const fakeTurn = { id: 't-low', threadId: 'th-low', cancelled: false, clarificationCount: 0, steeringQueue: [] };
+  transport.compactMessages(fakeTurn, messages, { baseUrl: '', model: 'claude-sonnet-4-20250514', apiKey: '', contextLimitTokens: 64000 });
+  assert.equal(messages[3].content, toolText);
+  assert.equal(messages[3].content.includes('[已折叠较早轮次工具输出]'), false);
+
+  const s1 = new ChatCompletionStream(() => {});
+  s1.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\n`);
+  s1.push(`data: ${JSON.stringify({ usage: { input_tokens: 120, cache_read_input_tokens: 880, cache_creation_input_tokens: 50, output_tokens: 30 } })}\n\n`);
+  s1.push('data: [DONE]\n\n');
+  assert.deepEqual(s1.finish().usage, { inputTokens: 1050, outputTokens: 30, cachedTokens: 880, cacheReported: true });
+
+  const s2 = new ChatCompletionStream(() => {});
+  s2.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\n`);
+  s2.push(`data: ${JSON.stringify({ usage: { prompt_tokens: 1000, completion_tokens: 40, prompt_tokens_details: { cache_read_tokens: 750 } } })}\n\n`);
+  s2.push('data: [DONE]\n\n');
+  assert.deepEqual(s2.finish().usage, { inputTokens: 1000, outputTokens: 40, cachedTokens: 750, cacheReported: true });
 });

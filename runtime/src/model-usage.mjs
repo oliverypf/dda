@@ -51,8 +51,18 @@ export const normalizeTokenUsage = (usage) => {
 export const providerTokenUsage = (raw, protocol) => {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   let input = count(protocol === 'responses' ? raw.input_tokens : raw.prompt_tokens);
+  if (input === null && protocol !== 'responses' && Number.isSafeInteger(raw.input_tokens) && raw.input_tokens >= 0
+    && (raw.cache_read_input_tokens !== undefined || raw.cache_creation_input_tokens !== undefined)) {
+    input = sum(sum(count(raw.input_tokens), count(raw.cache_read_input_tokens) ?? 0), count(raw.cache_creation_input_tokens) ?? 0);
+  }
   let cached = count(protocol === 'responses' ? raw.input_tokens_details?.cached_tokens
-    : pick(raw.prompt_tokens_details?.cached_tokens, raw.prompt_cache_hit_tokens));
+    : pick(
+      raw.prompt_tokens_details?.cached_tokens,
+      raw.prompt_tokens_details?.cache_read_tokens,
+      raw.prompt_tokens_details?.cache_read_input_tokens,
+      raw.prompt_cache_hit_tokens,
+      raw.cache_read_input_tokens
+    ));
   const miss = count(raw.prompt_cache_miss_tokens);
   if (input === null && protocol !== 'responses' && cached !== null && miss !== null) input = sum(cached, miss);
   if (input === null || (cached !== null && cached > input) || (cached !== null && miss !== null && cached + miss !== input)) cached = null;

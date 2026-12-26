@@ -1,4 +1,6 @@
 import { common } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
+import { KeyboardAvoidMode as WindowKeyboardAvoidMode } from '@kit.ArkUI';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { url, util } from '@kit.ArkTS';
 import {
@@ -257,13 +259,16 @@ struct Index {
   private composerFocused: boolean = false;
   private restoreComposerFocusTimer: number = -1;
   private currentTaskCreatedAtMs: number = Date.now();
-  private capabilities: PlatformCapabilitySnapshot = buildHarmonyCapabilitySnapshot('2in1', 24);
+  private capabilities: PlatformCapabilitySnapshot = buildHarmonyCapabilitySnapshot(deviceInfo.deviceType, deviceInfo.sdkApiVersion);
+  private folderSelectionSupported: boolean = false;
 
   @State messages: ChatMessage[] = [];
   @State tasks: StoredTask[] = [];
   @State currentTitle: string = '新任务';
   @State panel: string = '任务对话';
-  @State availableWidth: number = 1000;
+  @State availableWidth: number = 360;
+  @State compactLayout: boolean = true;
+  @State shortViewport: boolean = false;
   @State contextOpen: boolean = false;
   @State settingsOpen: boolean = false;
   @State settingsInitialSection: string = 'model';
@@ -448,6 +453,10 @@ struct Index {
 
   aboutToAppear(): void {
     this.pageActive = true;
+    this.folderSelectionSupported = canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection');
+    if (this.capabilities.deviceType === 'phone') {
+      this.getUIContext().setKeyboardAvoidMode(WindowKeyboardAvoidMode.RESIZE);
+    }
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.store = new WorkbenchStore(context);
     this.scheduleStore = new LocalScheduleStore(context);
@@ -939,11 +948,12 @@ struct Index {
   }
 
   @Builder
-  private iconButton(name: string, label: string, action: () => void) {
+  private iconButton(name: string, label: string, action: () => void, enabled: boolean = true) {
     Button({ type: ButtonType.Normal }) {
-      this.icon(name, 18, $r('app.color.wb_secondary'));
-    }.width(38).height(38).padding(0).borderRadius(6).backgroundColor(Color.Transparent)
-      .accessibilityText(label).onClick(action);
+      this.icon(name, this.compactLayout ? 21 : 18, $r('app.color.wb_secondary'));
+    }.width(this.compactLayout ? 44 : 38).height(this.compactLayout ? 44 : 38)
+      .padding(0).borderRadius(6).backgroundColor(Color.Transparent)
+      .enabled(enabled).accessibilityText(label).onClick(action);
   }
 
   @Builder
@@ -953,13 +963,29 @@ struct Index {
       .border({ width: 1, color: $r('app.color.wb_border') }).enabled(enabled && !this.switching).onClick(action);
   }
 
+  private updateViewport(width: number, height: number): void {
+    if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) { return; }
+    if (width <= 1120 && this.availableWidth > 1120) { this.contextOpen = false; }
+    this.availableWidth = width;
+    // Keep a landscape phone single-pane; a wide unfolded display can use the desktop layout.
+    this.compactLayout = width <= 600 || (this.capabilities.deviceType === 'phone' && width <= 1120);
+    this.shortViewport = height < 480;
+  }
+
+  private sheetWidth(limit: number): number {
+    return Math.min(limit, Math.max(1, this.availableWidth - 24));
+  }
+
   build() {
     Stack({ alignContent: Alignment.End }) {
       Row() {
-        this.sidebar();
+        if (!this.compactLayout) { this.sidebar(); }
         Column() {
           this.topbar();
-          this.statusStrip();
+          if (!this.compactLayout || !this.shortViewport || this.hasApproval || this.hasClarification ||
+            this.backgroundAttention || this.focusedRunId) {
+            this.statusStrip();
+          }
           if (this.panel === '任务对话') {
             this.buildTranscript();
           } else {
@@ -970,7 +996,7 @@ struct Index {
                 .padding(this.availableWidth <= 760 ? 12 : 28);
             }.layoutWeight(1).width('100%').align(Alignment.Top).scrollBar(BarState.Auto);
           }
-          this.buildComposer();
+          if (!this.compactLayout || this.panel === '任务对话') { this.buildComposer(); }
         }.layoutWeight(1).height('100%').backgroundColor($r('app.color.wb_canvas'));
         if (this.availableWidth > 1120 && this.contextOpen) {
           this.contextPanel();
@@ -986,7 +1012,7 @@ struct Index {
         .width(0).height(0)
         .bindSheet($$this.accessSheetOpen, this.accessModeSheetBuilder(), {
           preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT,
-          width: Math.min(520, Math.max(300, (this.availableWidth || 520) - 24)),
+          width: this.sheetWidth(520),
           dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface'),
           onDisappear: () => { this.accessSheetOpen = false; }
         });
@@ -994,7 +1020,7 @@ struct Index {
         .width(0).height(0)
         .bindSheet($$this.projectPickerOpen, this.projectPickerSheetBuilder(), {
           preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT,
-          width: Math.min(480, Math.max(300, (this.availableWidth || 480) - 24)),
+          width: this.sheetWidth(480),
           dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface'),
           onDisappear: () => { this.projectPickerOpen = false; }
         });
@@ -1002,7 +1028,7 @@ struct Index {
         .width(0).height(0)
         .bindSheet($$this.newProjectOpen, this.newProjectSheetBuilder(), {
           preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT,
-          width: Math.min(480, Math.max(300, (this.availableWidth || 480) - 24)),
+          width: this.sheetWidth(480),
           dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface'),
           onDisappear: () => {
             if (!this.newProjectBusy) { this.newProjectOpen = false; }
@@ -1012,7 +1038,7 @@ struct Index {
         .width(0).height(0)
         .bindSheet($$this.budgetSheetOpen, this.budgetSheetBuilder(), {
           preferType: SheetType.CENTER, height: SheetSize.FIT_CONTENT,
-          width: Math.min(460, Math.max(300, (this.availableWidth || 460) - 24)),
+          width: this.sheetWidth(460),
           dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface'),
           onDisappear: () => { this.budgetSheetOpen = false; }
         });
@@ -1021,7 +1047,7 @@ struct Index {
         .bindSheet($$this.diagnosisSheetOpen, this.diagnosisSheetBuilder(), {
           preferType: SheetType.CENTER,
           height: this.availableWidth > 760 ? '84%' : SheetSize.LARGE,
-          width: Math.min(720, Math.max(320, (this.availableWidth || 720) - 24)),
+          width: this.sheetWidth(720),
           dragBar: false, showClose: false, backgroundColor: $r('app.color.wb_surface'),
           onDisappear: () => { this.diagnosisSheetOpen = false; }
         });
@@ -1029,17 +1055,13 @@ struct Index {
       .bindSheet($$this.settingsOpen, this.settingsDialog(), {
         preferType: SheetType.CENTER,
         height: this.availableWidth > 760 ? '86%' : SheetSize.LARGE,
-        width: Math.min(960, this.availableWidth - 24),
+        width: this.sheetWidth(960),
         dragBar: false,
         showClose: false,
         backgroundColor: $r('app.color.wb_surface')
       })
       .onAreaChange((_old: Area, area: Area) => {
-        const width = Number(area.width);
-        if (width <= 1120 && this.availableWidth > 1120) {
-          this.contextOpen = false;
-        }
-        this.availableWidth = width;
+        this.updateViewport(Number(area.width), Number(area.height));
       });
   }
 
@@ -1106,6 +1128,7 @@ struct Index {
       existingNames: this.projects.map((item: StoredProject) => item.name),
       busy: this.newProjectBusy,
       errorText: this.newProjectError,
+      folderSelectionSupported: this.folderSelectionSupported,
       selectedFolderPath: this.newProjectFolderPath,
       suggestedFolderName: this.newProjectFolderName,
       onPickFolder: () => { this.pickFolderForNewProject(); },
@@ -2064,13 +2087,26 @@ struct Index {
   @Builder
   private topbar() {
     Row({ space: 6 }) {
+      if (this.compactLayout) {
+        if (this.panel === '任务对话') {
+          this.iconButton('history', '历史任务', () => this.openPanel('历史任务'));
+        } else {
+          this.iconButton('chevron-left', '返回任务对话', () => this.openPanel('任务对话'));
+        }
+      }
       Column({ space: 2 }) {
-        Text(this.currentTitle).fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'))
+        Text(this.compactLayout && this.panel !== '任务对话' ? this.panel : this.currentTitle)
+          .fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'))
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
-        Text('当前工作区  ' + this.workspaceRoot).fontSize(13).fontColor($r('app.color.wb_muted'))
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+        if (!this.compactLayout || !this.shortViewport) {
+          Text(this.compactLayout && this.mode === 'local' ? this.projectTitle(this.projectId) : '当前工作区  ' + this.workspaceRoot)
+            .fontSize(13).fontColor($r('app.color.wb_muted')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis });
+        }
       }.alignItems(HorizontalAlign.Start).layoutWeight(1);
-      if (this.availableWidth > 760) {
+      if (this.compactLayout) {
+        this.iconButton('plus', '新建任务', () => { this.newTask(); },
+          !this.switching && !this.isBusy && this.connectionState === ConnectionState.Connected);
+      } else if (this.availableWidth > 760) {
         this.iconButton('search', '搜索历史任务', () => {
           if (this.panel === '历史任务') {
             this.getUIContext().getFocusController().requestFocus('task-search');
@@ -2081,9 +2117,11 @@ struct Index {
         });
       }
       this.iconButton('panel', this.contextOpen ? '收起功能区' : '展开功能区', () => {
+        if (this.compactLayout) { this.getUIContext().getFocusController().clearFocus(); }
         this.contextOpen = !this.contextOpen;
       });
-    }.width('100%').height(66).padding({ left: this.availableWidth <= 760 ? 10 : 18, right: 10 })
+    }.width('100%').height(this.compactLayout ? (this.shortViewport ? 44 : 56) : 66)
+      .padding({ left: this.availableWidth <= 760 ? 10 : 18, right: 10 })
       .backgroundColor($r('app.color.wb_surface')).border({ width: { bottom: 1 }, color: $r('app.color.wb_border') });
   }
 
@@ -2098,6 +2136,18 @@ struct Index {
 
   @Builder
   private statusStrip() {
+    if (this.compactLayout) {
+      Scroll() {
+        this.statusItems();
+      }.width('100%').scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
+        .backgroundColor($r('app.color.wb_surface'));
+    } else {
+      this.statusItems();
+    }
+  }
+
+  @Builder
+  private statusItems() {
     Row({ space: 8 }) {
       Circle().width(8).height(8).fill(this.connectionState === ConnectionState.Connected ? $r('app.color.wb_green') :
         this.connectionState === ConnectionState.Error ? $r('app.color.wb_red') : $r('app.color.wb_amber'));
@@ -2110,7 +2160,9 @@ struct Index {
         Button('回答澄清问题', { type: ButtonType.Normal }).height(30).fontSize(13).borderRadius(6)
           .backgroundColor($r('app.color.wb_warning_bg')).fontColor($r('app.color.wb_amber'))
           .onClick(() => { this.openPanel('任务对话'); this.scheduleScrollToBottom(true); });
-      } else if (this.availableWidth > 760) {
+      } else if (this.compactLayout && !this.backgroundAttention && !this.focusedRunId) {
+        Text(this.statusText).fontSize(13).fontColor($r('app.color.wb_secondary')).maxLines(1);
+      } else if (this.availableWidth > 760 && !this.compactLayout) {
         Divider().vertical(true).height(14).color($r('app.color.wb_border')).margin({ left: 4, right: 4 });
         this.icon('shield', 14, $r('app.color.wb_secondary'));
         Text(this.statusText).fontSize(13).fontColor($r('app.color.wb_secondary')).maxLines(1)
@@ -2134,7 +2186,8 @@ struct Index {
           .backgroundColor($r('app.color.wb_selected'))
           .onClick(() => { this.focusedRunId = ''; });
       }
-    }.width('100%').height(42).padding({ left: this.availableWidth <= 760 ? 10 : 18, right: 10 })
+    }.width(this.compactLayout ? 'auto' : '100%').height(this.compactLayout ? 36 : 42)
+      .padding({ left: this.availableWidth <= 760 ? 10 : 18, right: 10 })
       .backgroundColor($r('app.color.wb_surface')).border({ width: { bottom: 1 }, color: $r('app.color.wb_border') });
   }
 
@@ -2163,23 +2216,50 @@ struct Index {
   }
 
   @Builder
+  private navigationLinks() {
+    Column({ space: 4 }) {
+      if (this.compactLayout) {
+        Flex({ wrap: FlexWrap.Wrap }) {
+          if (this.mode === 'local') {
+            this.smallAction('切换项目', () => {
+              this.contextOpen = false;
+              this.projectPickerMode = 'switch';
+              this.projectPickerOpen = true;
+            }, !this.isBusy && this.hydrated);
+            this.smallAction('通用对话', () => {
+              this.contextOpen = false;
+              this.startGeneralChat();
+            }, !this.isBusy && this.hydrated && this.connectionState === ConnectionState.Connected);
+          }
+          this.smallAction('设置', () => { this.contextOpen = false; this.showSettings('model'); });
+        }.width('100%');
+      }
+      this.navPair('任务对话', '提需求、看回答', 'dashboard', '定时任务', '自动周期执行', 'clock');
+      this.navPair('历史任务', '查找过去的任务', 'history', '项目文件', '浏览文件内容', 'tree');
+      this.navPair('技能与记忆', '专家团、记忆治理', 'file', '操作权限', '授权、连接与审批', 'shield');
+      this.navPair('设置与排查', '配置连接、查故障', 'pulse', '已归档', '恢复旧任务与项目', 'folder');
+    }.padding({ left: 12, right: 12, bottom: 10 }).width('100%');
+    Divider().color($r('app.color.wb_border'));
+  }
+
+  @Builder
   private contextPanel() {
     Column() {
-      Column({ space: 4 }) {
-        Row() {
-          Text('功能导航').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted')).layoutWeight(1);
-          if (this.availableWidth <= 1120) {
-            this.iconButton('close', '关闭任务上下文', () => { this.contextOpen = false; });
-          }
-        }.width('100%');
-        this.navPair('任务对话', '提需求、看回答', 'dashboard', '定时任务', '自动周期执行', 'clock');
-        this.navPair('历史任务', '查找过去的任务', 'history', '项目文件', '浏览文件内容', 'tree');
-        this.navPair('技能与记忆', '专家团、记忆治理', 'file', '操作权限', '授权、连接与审批', 'shield');
-        this.navPair('设置与排查', '配置连接、查故障', 'pulse', '已归档', '恢复旧任务与项目', 'folder');
-      }.padding({ left: 12, right: 12, top: 10, bottom: 10 }).width('100%');
-      Divider().color($r('app.color.wb_border'));
+      Row() {
+        Text('功能导航').fontSize(13).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_muted')).layoutWeight(1);
+        if (this.availableWidth <= 1120) {
+          this.iconButton('close', '关闭任务上下文', () => { this.contextOpen = false; });
+        }
+      }.width('100%').padding({ left: 12, right: 12, top: 10, bottom: 4 });
+      if (!this.compactLayout) { this.navigationLinks(); }
       Scroll() {
-        this.taskContext();
+        Column() {
+          if (this.compactLayout) {
+            this.navigationLinks();
+            if (this.mode === 'local') { this.buildSessionMetricsBar(); }
+          }
+          this.taskContext();
+        }.width('100%');
       }.layoutWeight(1).width('100%').align(Alignment.TopStart);
     }.width(this.availableWidth > 1120 ? 400 : Math.min(380, this.availableWidth * 0.92))
       .height('100%').backgroundColor($r('app.color.wb_surface'))
@@ -4213,7 +4293,7 @@ struct Index {
 
   private requestComposerFocus(delayMs: number = 0): void {
     const run = (): void => {
-      if (!this.pageActive || this.switching || this.settingsOpen || this.accessSheetOpen ||
+      if (this.compactLayout || !this.pageActive || this.switching || this.settingsOpen || this.accessSheetOpen ||
         this.projectPickerOpen || this.newProjectOpen || this.budgetSheetOpen || this.renamingProjectId !== '') {
         return;
       }
@@ -4318,8 +4398,10 @@ struct Index {
                 this.buildMessage(entry.message, entry.hideThinking === true);
               }
             }, (entry: TimelineEntry) => entry.id);
-          }.width('100%').padding({ left: 15 });
+          }.width('100%').padding({ left: this.compactLayout ? 0 : 15 });
         }
+        // Long approvals and recovery details scroll with the conversation, not the input bar.
+        if (this.compactLayout) { this.pendingActions(); }
       }.width('100%').constraintSize({ maxWidth: 860 }).alignItems(HorizontalAlign.Start);
     }.layoutWeight(1).width('100%').align(Alignment.Top)
       .padding({ left: this.availableWidth <= 760 ? 12 : 20, right: this.availableWidth <= 760 ? 12 : 20,
@@ -4532,7 +4614,8 @@ struct Index {
             .copyOption(CopyOptions.LocalDevice).width('100%').padding(9)
             .backgroundColor(this.approval.riskLevel === 'HIGH' ? $r('app.color.wb_surface') : $r('app.color.wb_canvas'))
             .borderRadius(6);
-        }.width('100%').constraintSize({ maxHeight: 220 }).scrollBar(BarState.Auto);
+        }.width('100%').constraintSize({ maxHeight: 220 }).scrollBar(BarState.Auto)
+          .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST });
       }
       if (this.approval.digest) {
         Column({ space: 4 }) {
@@ -4687,7 +4770,7 @@ struct Index {
   private buildSessionMetricsBar() {
     Column({ space: 6 }) {
       Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center }) {
-        Row({ space: 6 }) {
+        Flex({ wrap: FlexWrap.Wrap }) {
           Button(this.sessionMetrics.calls + ' 轮 ' + this.sessionMetrics.steps + ' 步 · ' +
             this.sessionTpsText() + ' tok/s',
             { type: ButtonType.Normal })
@@ -4753,27 +4836,36 @@ struct Index {
   }
 
   @Builder
+  private pendingActions() {
+    if (this.hasApproval) {
+      Column() {
+        this.buildApprovalCard();
+      }.width('100%').constraintSize({ maxWidth: 860 });
+    }
+    if (this.hasClarification) {
+      Column() {
+        this.buildClarificationCard();
+      }.width('100%').constraintSize({ maxWidth: 860 });
+    }
+    if (this.mode === 'local' && !this.isBusy && this.checkpointState) {
+      Column() {
+        this.recoveryActions(this.checkpointState);
+      }.width('100%').constraintSize({ maxWidth: 860 });
+    } else if (this.mode === 'local' && !this.isBusy && this.checkpointError) {
+      Column() {
+        this.actionRow('重新读取任务断点', this.checkpointError, () => { this.refreshCheckpoint(!!this.activeRunId); });
+      }.width('100%').constraintSize({ maxWidth: 860 });
+    }
+  }
+
+  private separateComposerOptions(): boolean {
+    return this.compactLayout && (!this.shortViewport || this.availableWidth < 480);
+  }
+
+  @Builder
   private buildComposer() {
     Column({ space: 6 }) {
-      if (this.hasApproval) {
-        Column() {
-          this.buildApprovalCard();
-        }.width('100%').constraintSize({ maxWidth: 860 });
-      }
-      if (this.hasClarification) {
-        Column() {
-          this.buildClarificationCard();
-        }.width('100%').constraintSize({ maxWidth: 860 });
-      }
-      if (this.mode === 'local' && !this.isBusy && this.checkpointState) {
-        Column() {
-          this.recoveryActions(this.checkpointState);
-        }.width('100%').constraintSize({ maxWidth: 860 });
-      } else if (this.mode === 'local' && !this.isBusy && this.checkpointError) {
-        Column() {
-          this.actionRow('重新读取任务断点', this.checkpointError, () => { this.refreshCheckpoint(!!this.activeRunId); });
-        }.width('100%').constraintSize({ maxWidth: 860 });
-      }
+      if (!this.compactLayout) { this.pendingActions(); }
       Column() {
         if (this.mode === 'local' && this.queued.length) {
           Row({ space: 6 }) {
@@ -4798,17 +4890,19 @@ struct Index {
           }.width('100%').padding(5);
         }
         if (this.draftImages.length) {
-          Flex({ wrap: FlexWrap.Wrap }) {
-            ForEach(this.draftImages, (attachment: ImageAttachment) => {
-              Row({ space: 3 }) {
-                Image(this.attachmentUri(attachment)).width(32).height(32).objectFit(ImageFit.Cover);
-                this.smallAction(attachment.name.slice(0, 16) + ' ×', () => {
-                  this.draftImages = this.draftImages.filter((item: ImageAttachment) => item.id !== attachment.id);
-                  this.queueSave();
-                }, !this.isBusy);
-              }.margin({ right: 6, bottom: 4 });
-            }, (attachment: ImageAttachment) => attachment.id);
-          }.padding(6);
+          Scroll() {
+            Row({ space: 6 }) {
+              ForEach(this.draftImages, (attachment: ImageAttachment) => {
+                Row({ space: 3 }) {
+                  Image(this.attachmentUri(attachment)).width(32).height(32).objectFit(ImageFit.Cover);
+                  this.smallAction(attachment.name.slice(0, 16) + ' ×', () => {
+                    this.draftImages = this.draftImages.filter((item: ImageAttachment) => item.id !== attachment.id);
+                    this.queueSave();
+                  }, !this.isBusy);
+                }
+              }, (attachment: ImageAttachment) => attachment.id);
+            }.padding(6);
+          }.width('100%').scrollable(ScrollDirection.Horizontal).align(Alignment.Start);
         }
         if (this.inputNotice) { Text(this.inputNotice).fontSize(14).fontColor($r('app.color.wb_red')).padding({ left: 12, top: 4 }); }
         TextArea({
@@ -4821,7 +4915,8 @@ struct Index {
                 : (this.checkpointState ? '可点上方“从断点继续”，或直接输入新指令发送' : '描述你要完成的任务'))),
           text: this.composer
         })
-          .id('task-input').defaultFocus(true).enabled(!this.switching).width('100%').height(72).maxLength(8000)
+          .id('task-input').defaultFocus(!this.compactLayout).enabled(!this.switching).width('100%')
+          .height(this.compactLayout ? (this.shortViewport ? 42 : 60) : 72).maxLength(8000)
           .padding({ left: 14, right: 14, top: 10, bottom: 4 })
           .fontSize(18).fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
           .backgroundColor(Color.Transparent).borderRadius(8)
@@ -4830,9 +4925,42 @@ struct Index {
           .onBlur(() => { this.composerFocused = false; })
           .onSubmit((_enterKey: EnterKeyType, event?: SubmitEvent) => { this.submitComposer(event); })
           .onChange((value: string) => { this.composer = value; this.queueSave(); });
-        Row({ space: 12 }) {
-          Row({ space: this.availableWidth <= 760 ? 6 : 10 }) {
-            if (this.availableWidth > 760) {
+        if (this.separateComposerOptions()) {
+          Scroll() {
+            this.composerOptions();
+          }.width('100%').scrollable(ScrollDirection.Horizontal).align(Alignment.Start)
+            .padding({ left: 8, right: 8 }).scrollBar(BarState.Auto);
+        }
+        Row({ space: 8 }) {
+          if (!this.separateComposerOptions()) {
+            Scroll() {
+              this.composerOptions();
+            }.layoutWeight(1).scrollable(ScrollDirection.Horizontal).align(Alignment.Start);
+          } else {
+            Blank();
+          }
+          this.composerActions();
+        }.width('100%').constraintSize({ minHeight: 44 }).alignItems(VerticalAlign.Center)
+          .padding({ left: 7, right: 7, top: 5, bottom: 7 });
+      }.width('100%').constraintSize({ maxWidth: 860 }).backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+      if (!this.compactLayout && this.mode === 'local') {
+        this.buildSessionMetricsBar();
+      } else if (!this.compactLayout && this.availableWidth > 760) {
+        Text('需要授权时，可在对话中批准或拒绝操作。')
+          .width('100%').constraintSize({ maxWidth: 860 }).textAlign(TextAlign.End)
+          .fontSize(12).fontColor($r('app.color.wb_muted'));
+      }
+    }.width('100%').padding({ left: this.availableWidth <= 760 ? 10 : 20,
+      right: this.availableWidth <= 760 ? 10 : 20, top: this.availableWidth <= 760 ? 8 : 10,
+      bottom: this.availableWidth <= 760 ? 8 : 10 })
+      .backgroundColor($r('app.color.wb_canvas')).border({ width: { top: 1 }, color: $r('app.color.wb_border') });
+  }
+
+  @Builder
+  private composerOptions() {
+          Row({ space: this.compactLayout ? 6 : 10 }) {
+            if (!this.compactLayout && this.availableWidth > 760) {
               Button({ type: ButtonType.Normal }) {
                 Row({ space: 4 }) {
                   this.icon('folder', 13, $r('app.color.wb_secondary'));
@@ -4920,7 +5048,10 @@ struct Index {
                 .onClick(() => { this.accessSheetOpen = true; });
             }
           }.alignItems(VerticalAlign.Center);
-          Blank();
+  }
+
+  @Builder
+  private composerActions() {
           Row({ space: 8 }) {
             Button({ type: ButtonType.Normal }) {
               Row({ space: 6 }) {
@@ -4973,21 +5104,6 @@ struct Index {
               .enabled(this.canSendComposer())
               .onClick(() => this.submitComposer());
           }.alignItems(VerticalAlign.Center);
-        }.width('100%').constraintSize({ minHeight: 44 }).alignItems(VerticalAlign.Center)
-          .padding({ left: 13, right: 7, top: 5, bottom: 7 });
-      }.width('100%').constraintSize({ maxWidth: 860 }).backgroundColor($r('app.color.wb_surface'))
-        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
-      if (this.mode === 'local') {
-        this.buildSessionMetricsBar();
-      } else if (this.availableWidth > 760) {
-        Text('需要授权时，可在对话中批准或拒绝操作。')
-          .width('100%').constraintSize({ maxWidth: 860 }).textAlign(TextAlign.End)
-          .fontSize(12).fontColor($r('app.color.wb_muted'));
-      }
-    }.width('100%').padding({ left: this.availableWidth <= 760 ? 10 : 20,
-      right: this.availableWidth <= 760 ? 10 : 20, top: this.availableWidth <= 760 ? 8 : 10,
-      bottom: this.availableWidth <= 760 ? 8 : 10 })
-      .backgroundColor($r('app.color.wb_canvas')).border({ width: { top: 1 }, color: $r('app.color.wb_border') });
   }
 
   private hasPendingCheckpoint(): boolean {

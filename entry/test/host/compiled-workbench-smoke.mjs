@@ -29,6 +29,9 @@ class ObservedValue {
 const image = { id: '833b60d8-0c57-4247-b4a7-7c0c474d56f8.png', name: '图.png', mime: 'image/png' };
 const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jgBUAAAAASUVORK5CYII=';
 const pageModule = specifier => {
+  if (specifier.includes('deviceInfo')) {
+    return { default: { deviceType: 'phone', sdkApiVersion: 24 } };
+  }
   if (specifier.includes('workbench-shared') || specifier.includes('workbench_shared')) {
     return loadArkTS('@dda/workbench-shared');
   }
@@ -48,6 +51,52 @@ const Page = compileFunction(outputText + '\nreturn Index;', ['exports', 'requir
   {}, pageModule, class {}, () => {}, ObservedValue, ObservedValue, class { scrollEdge() {} }
 );
 const page = new Page(undefined, {});
+// Exercise the actual compiled responsive state and back navigation, not a copy of the breakpoint logic.
+assert.equal(page.capabilities.deviceType, 'phone');
+assert.equal(page.capabilities.harmonyApi, 24);
+for (const width of [280, 320, 360, 412, 600]) {
+  page.updateViewport(width, 800);
+  assert.equal(page.compactLayout, true);
+  assert.equal(page.shortViewport, false);
+  assert.equal(page.sheetWidth(720), width - 24);
+}
+page.composer = 'keep draft';
+page.updateViewport(840, 360);
+assert.equal(page.compactLayout, true);
+assert.equal(page.shortViewport, true);
+assert.equal(page.separateComposerOptions(), false);
+page.updateViewport(360, 320);
+assert.equal(page.shortViewport, true);
+assert.equal(page.separateComposerOptions(), true);
+page.updateViewport(0, 0);
+assert.equal(page.availableWidth, 360);
+page.openPanel('历史任务');
+page.contextOpen = true;
+page.settingsOpen = true;
+assert.equal(page.onBackPress(), true);
+assert.equal(page.settingsOpen, false);
+assert.equal(page.contextOpen, true);
+assert.equal(page.onBackPress(), true);
+assert.equal(page.contextOpen, false);
+assert.equal(page.panel, '历史任务');
+assert.equal(page.onBackPress(), true);
+assert.equal(page.panel, '任务对话');
+assert.equal(page.onBackPress(), false);
+assert.equal(page.composer, 'keep draft');
+page.composer = '';
+for (const type of ['tablet', '2in1']) {
+  page.capabilities.deviceType = type;
+  page.updateViewport(840, 800);
+  assert.equal(page.compactLayout, false);
+  page.updateViewport(1280, 800);
+  assert.equal(page.sheetWidth(960), 960);
+  page.contextOpen = true;
+  page.updateViewport(360, 740);
+  assert.equal(page.compactLayout, true);
+  assert.equal(page.contextOpen, false);
+}
+page.capabilities.deviceType = 'phone';
+console.log('Compiled phone viewport, sheet sizing, draft preservation, back navigation and wide-screen fallback passed.');
 const filesDir = await mkdtemp(join(tmpdir(), 'dda-page-'));
 try {
   const { LocalWorkspace } = loadArkTS('services/LocalWorkspace');
@@ -127,8 +176,12 @@ try {
   page.composer = '   ';
   page.draftImages = [];
   page.isBusy = false;
-  let enterSent = [];
-  page.session = { currentThread: () => 'thread', selectThread() {}, async sendPrompt(prompt) { enterSent.push(prompt); } };
+  const enterSent = [];
+  const sent = Promise.withResolvers();
+  page.session = { currentThread: () => 'thread', selectThread() {}, async sendPrompt(prompt) {
+    enterSent.push(prompt);
+    sent.resolve();
+  } };
   page.localTransport = { configure() {}, updateAccessPolicy() {}, grantTurnAutoApprove() {}, async latestCheckpoint() { return undefined; },
     prepareTurn() { return 'enter-run'; } };
   page.submitComposer(submitEvent);
@@ -136,7 +189,9 @@ try {
   assert.deepEqual(enterSent, []);
   page.composer = 'hello enter';
   page.submitComposer(submitEvent);
-  await new Promise(resolve => setTimeout(resolve, 20));
+  // Persisting a turn can take longer than a frame on Windows; synchronize on the actual submission.
+  const sendTimeout = setTimeout(() => sent.reject(new Error('Composer did not send')), 5000);
+  try { await sent.promise; } finally { clearTimeout(sendTimeout); }
   assert.deepEqual(enterSent, ['hello enter']);
   page.isBusy = true;
   page.preparingTurn = false;

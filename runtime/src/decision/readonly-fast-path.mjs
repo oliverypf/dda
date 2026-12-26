@@ -22,6 +22,7 @@ export const READONLY_FAST_PATH_TOOLS = Object.freeze(new Set([
   'workspace.git_log',
   'workspace.git_diff',
   'workspace.repo_overview',
+  'workspace.impact',
   'presentation.inspect',
   'presentation.inspect_style',
   'presentation.plan_storyline',

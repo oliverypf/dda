@@ -484,7 +484,7 @@ export async function wireTaskWorkspaceAndPlugins({
     : {};
   let workspacePreparation;
   const readonlyDiagnostics = isReadonlyTaskDiagnosticsPrompt(prompt);
-  const snapshotOptions = { includeFileContents: !(readonlyDiagnostics || requiresWorkspaceMutation || requestsRepair(prompt)) };
+  const snapshotOptions = { includeFileContents: false };
 
   const publishWorkspaceSnapshot = async () => {
     const { granted, rootLabel, snapshotDigest, entries } = snapshot;
@@ -1481,6 +1481,7 @@ export async function wireTaskWorkspaceAndPlugins({
     emitEvent,
     getCurrentModelIdentity,
     modelContextLimits: modelConfig.modelContextLimits,
+    modelConfig,
     parentSignal: taskAbortController.signal,
     controlKernel,
     logger

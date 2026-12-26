@@ -7505,8 +7505,10 @@ const syncFunctionArea = (): void => {
 
 const renderSubAgentsPanel = (): string => {
   if (!model.subAgents.length) return '';
-  const runningCount = model.subAgents.filter((item) => item.state === 'RUNNING' || item.state === 'STARTING').length;
+  const runningCount = model.subAgents.filter((item) => item.state === 'RUNNING' || item.state === 'STARTING' || item.state === 'WAITING').length;
   const stateLabel = (state: string): string => {
+    if (state === 'WAITING') return '等待前置依赖';
+    if (state === 'SKIPPED') return '已跳过';
     if (state === 'RUNNING' || state === 'STARTING') return '运行中';
     if (state === 'SUCCEEDED') return '已完成';
     if (state === 'CANCELLED') return '已取消';
@@ -7514,16 +7516,21 @@ const renderSubAgentsPanel = (): string => {
     return state;
   };
   const stateClass = (state: string): string => {
+    if (state === 'WAITING') return 'subagent-state-waiting';
+    if (state === 'SKIPPED') return 'subagent-state-skipped';
     if (state === 'RUNNING' || state === 'STARTING') return 'subagent-state-running';
     if (state === 'SUCCEEDED') return 'subagent-state-succeeded';
     if (state === 'FAILED' || state === 'CANCELLED') return 'subagent-state-failed';
     return '';
   };
   const rows = model.subAgents.map((agent) => {
-    const modeTag = agent.mode === 'workspace_write' ? 'Worktree 写隔离' : '只读并行';
+    const modeTag = agent.isolation === 'shared_scoped'
+      ? '路径写隔离'
+      : (agent.mode === 'workspace_write' ? 'Worktree 写隔离' : '只读并行');
     const metaParts = [
       agent.model ? agent.model : '',
       agent.worktreeBranch ? `分支 ${agent.worktreeBranch}` : '',
+      Array.isArray(agent.dependsOn) && agent.dependsOn.length > 0 ? `依赖 ${agent.dependsOn.join(', ')}` : '',
       typeof agent.turn === 'number' && agent.turn > 1 ? `第 ${agent.turn} 轮会话` : '',
       agent.currentTool && (agent.state === 'RUNNING' || agent.state === 'STARTING') ? `当前工具 ${agent.currentTool}` : '',
       typeof agent.toolCallsCount === 'number' && agent.toolCallsCount > 0 ? `${agent.toolCallsCount} 次工具` : '',
@@ -7532,16 +7539,21 @@ const renderSubAgentsPanel = (): string => {
       agent.integrated ? '已合并' : '',
       agent.errorCode ? `错误 ${agent.errorCode}` : ''
     ].filter(Boolean).join(' · ');
+    const rolePill = agent.role ? `<span class="subagent-pill">${escapeHtml(agent.role)}</span>` : '';
+    const previewHtml = agent.summaryPreview
+      ? `<details class="subagent-preview"><summary>结果摘要</summary><div class="subagent-preview-body">${escapeHtml(agent.summaryPreview)}</div></details>`
+      : '';
     return `<div class="subagent-row" data-subagent-id="${escapeHtml(agent.agentId)}">
       <div class="subagent-row-main">
-        <div class="subagent-row-title"><span>${escapeHtml(agent.name)}</span><span class="subagent-pill">${escapeHtml(modeTag)}</span></div>
+        <div class="subagent-row-title"><span>${escapeHtml(agent.name)}</span>${rolePill}<span class="subagent-pill">${escapeHtml(modeTag)}</span></div>
         <div class="subagent-row-meta">${escapeHtml(metaParts || agent.task)}</div>
+        ${previewHtml}
       </div>
       <span class="subagent-pill ${stateClass(agent.state)}">${escapeHtml(stateLabel(agent.state))}</span>
     </div>`;
   }).join('');
   return `<details class="workbench-subagents" ${runningCount > 0 ? 'open' : ''}>
-    <summary>并行子代理（${runningCount > 0 ? `${runningCount} 运行中 / ` : ''}共 ${model.subAgents.length} 个）</summary>
+    <summary>并行子代理（${runningCount > 0 ? `${runningCount} 进行中 / ` : ''}共 ${model.subAgents.length} 个）</summary>
     <div class="subagent-list">${rows}</div>
   </details>`;
 };
@@ -9388,7 +9400,17 @@ const toolEventTimelineItem = (event: RuntimeEvent): TimelineItem | undefined =>
   const diagnosticHint = failed ? diagnosticHintForToolEvent(toolPayload) : '';
   const exitCode = failed ? exitCodeForToolEvent(toolPayload) : undefined;
   const targetPath = networkTarget ? '' : pathForToolEvent(toolPayload);
-  const detailDisplay = commandDisplay || networkDisplay;
+  let taskPlanDetail = '';
+  if (rawName === 'task.plan' && !commandDisplay && !networkDisplay) {
+    const focusText = typeof payload.focus === 'string' ? payload.focus.trim() : '';
+    const doneCount = Number.isInteger(payload.completedSteps) ? Number(payload.completedSteps) : undefined;
+    const totalCount = Number.isInteger(payload.totalSteps) ? Number(payload.totalSteps) : undefined;
+    const progressText = doneCount !== undefined && totalCount !== undefined ? `${doneCount}/${totalCount} 完成` : '';
+    const activeStep = typeof payload.inProgressStep === 'string' ? payload.inProgressStep.trim() : '';
+    const summaryText = typeof payload.summary === 'string' ? payload.summary.trim() : '';
+    taskPlanDetail = [focusText || activeStep || summaryText, progressText].filter(Boolean).join(' · ');
+  }
+  const detailDisplay = commandDisplay || networkDisplay || taskPlanDetail;
   const isPatchMatchCount = errorCode.toUpperCase() === 'PATCH_MATCH_COUNT';
   const isArgFormatRetry = ['TOOL_CALL_ARGUMENTS_INVALID_JSON', 'TOOL_CALL_ARGUMENTS_INVALID', 'TOOL_CALL_ARGUMENTS_NOT_OBJECT'].includes(errorCode.toUpperCase());
   const reasonLabel = isPatchMatchCount
@@ -9862,12 +9884,23 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
   if (event.kind === 'subagent.started') {
     const agentId = typeof payload.agentId === 'string' ? payload.agentId : '';
     if (!agentId) return;
+    const rawState = typeof payload.state === 'string' ? payload.state.toUpperCase() : 'RUNNING';
+    const nextState = rawState === 'WAITING' ? 'WAITING' : 'RUNNING';
+    const isolation = payload.isolation === 'worktree' || payload.isolation === 'shared_scoped' || payload.isolation === 'readonly'
+      ? payload.isolation
+      : undefined;
+    const dependsOn = Array.isArray(payload.dependsOn)
+      ? payload.dependsOn.filter((id): id is string => typeof id === 'string' && id.length > 0).slice(0, 16)
+      : undefined;
     update(upsertSubAgent(model, {
       agentId,
       name: typeof payload.name === 'string' && payload.name ? payload.name : agentId,
       task: typeof payload.task === 'string' && payload.task ? payload.task : agentId,
-      state: 'RUNNING',
+      state: nextState,
       mode: payload.mode === 'workspace_write' ? 'workspace_write' : 'readonly',
+      ...(typeof payload.role === 'string' && payload.role ? { role: payload.role } : {}),
+      ...(isolation ? { isolation } : {}),
+      ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
       ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
       ...(typeof payload.turn === 'number' ? { turn: payload.turn } : {}),
       ...(typeof payload.worktreeBranch === 'string' ? { worktreeBranch: payload.worktreeBranch } : {}),
@@ -9899,19 +9932,29 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     const agentId = typeof payload.agentId === 'string' ? payload.agentId : '';
     if (!agentId) return;
     const rawState = typeof payload.state === 'string' ? payload.state.toUpperCase() : 'SUCCEEDED';
-    const nextState = (rawState === 'FAILED' || rawState === 'CANCELLED' || rawState === 'SUCCEEDED') ? rawState : 'SUCCEEDED';
+    const nextState = (rawState === 'FAILED' || rawState === 'CANCELLED' || rawState === 'SUCCEEDED' || rawState === 'SKIPPED') ? rawState : 'SUCCEEDED';
+    const isolation = payload.isolation === 'worktree' || payload.isolation === 'shared_scoped' || payload.isolation === 'readonly'
+      ? payload.isolation
+      : undefined;
+    const dependsOn = Array.isArray(payload.dependsOn)
+      ? payload.dependsOn.filter((id): id is string => typeof id === 'string' && id.length > 0).slice(0, 16)
+      : undefined;
     update(upsertSubAgent(model, {
       agentId,
       ...(typeof payload.name === 'string' && payload.name ? { name: payload.name } : {}),
       ...(typeof payload.task === 'string' && payload.task ? { task: payload.task } : {}),
       state: nextState,
       ...(payload.mode === 'workspace_write' || payload.mode === 'readonly' ? { mode: payload.mode } : {}),
+      ...(typeof payload.role === 'string' && payload.role ? { role: payload.role } : {}),
+      ...(isolation ? { isolation } : {}),
+      ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
       ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
       ...(typeof payload.turn === 'number' ? { turn: payload.turn } : {}),
       ...(typeof payload.totalTokens === 'number' ? { totalTokens: payload.totalTokens } : {}),
       ...(typeof payload.worktreeBranch === 'string' ? { worktreeBranch: payload.worktreeBranch } : {}),
       ...(typeof payload.changedFilesCount === 'number' ? { changedFilesCount: payload.changedFilesCount } : {}),
       ...(typeof payload.toolCallsCount === 'number' ? { toolCallsCount: payload.toolCallsCount } : {}),
+      ...(typeof payload.summaryPreview === 'string' && payload.summaryPreview ? { summaryPreview: payload.summaryPreview } : {}),
       ...(typeof payload.errorCode === 'string' ? { errorCode: payload.errorCode } : {}),
       currentTool: undefined,
       updatedAtMs: typeof payload.updatedAtMs === 'number' ? payload.updatedAtMs : event.emittedAtMs

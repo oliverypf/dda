@@ -14,6 +14,7 @@ import {
   diagnosisThreadErrorBadge,
   diagnosisThreadStateBadge,
   filterDiagnosableThreads,
+  formatDiagnosticFirstFailureLine,
   hasThreadErrors,
   isAttentionThread,
   mergeDiagnosticPreviewErrorSummary,
@@ -664,5 +665,25 @@ describe('task-diagnosis domain helpers', () => {
     const offloopCard = formatRsiOffloopCandidateCard(suggestion, { affectedThreadCount: 3, impactScore: 41 });
     expect(offloopCard).toContain('REVIEW_REQUIRED_NOT_AUTO_APPLIED');
     expect(offloopCard).toContain('patch:context-grounding');
+  });
+
+  it('formats firstFailureAnchor cleanly when present on preview', () => {
+    expect(formatDiagnosticFirstFailureLine(undefined)).toBe('');
+    expect(formatDiagnosticFirstFailureLine({
+      ok: true,
+      runCount: 1,
+      totalActionFailed: 1,
+      totalHardFailures: 1,
+      warnings: [],
+      preliminarySignals: [],
+      runs: [],
+      firstFailureAnchor: {
+        runId: 'run-1',
+        sequence: 7,
+        tool: 'web.fetch',
+        errorCode: 'WEB_REQUEST_TIMEOUT',
+        summary: 'headers timeout after 12000ms'
+      }
+    })).toBe('首因锚点：seq=7 web.fetch · WEB_REQUEST_TIMEOUT · headers timeout after 12000ms');
   });
 });

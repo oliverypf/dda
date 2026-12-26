@@ -382,8 +382,9 @@ function plainHumanEventLine(event) {
   }
   if (kind === 'subagent.started' || kind === 'subagent.completed') {
     const state = payload.state ? `  ${payload.state}` : '';
+    const role = payload.role ? `  [${payload.role}]` : '';
     const model = payload.model ? `  model=${payload.model}` : '';
-    return `${label}  ${payload.name ?? payload.agentId ?? ''}${state}${model}`.trim();
+    return `${label}  ${payload.name ?? payload.agentId ?? ''}${role}${state}${model}`.trim();
   }
   if (kind === 'subagent.progress') {
     return `${label}  ${payload.name ?? payload.agentId ?? ''}  ${payload.toolName ?? ''}`.trim();
@@ -422,15 +423,17 @@ function plainHumanEventLine(event) {
       : payload.host
         ? `${payload.scheme ? `${payload.scheme}://` : 'https://'}${payload.host}${Number.isInteger(payload.port) ? `:${payload.port}` : ''}${payload.path ?? ''}`
         : '';
-    const target = payload.query
-      ? String(payload.query)
-      : payload.browserAction
-        ? String(payload.browserAction)
-        : netUrl
-          ? `${name === 'network.request' && payload.method ? `${String(payload.method).toUpperCase()} ` : ''}${netUrl}`
-          : payload.command
-            ? [payload.command, ...(Array.isArray(payload.args) ? payload.args : [])].join(' ')
-            : payload.path || '';
+    const target = name === 'task.plan'
+      ? [payload.focus, payload.summary].filter((v) => typeof v === 'string' && v.trim()).join(' · ')
+      : payload.query
+        ? String(payload.query)
+        : payload.browserAction
+          ? String(payload.browserAction)
+          : netUrl
+            ? `${name === 'network.request' && payload.method ? `${String(payload.method).toUpperCase()} ` : ''}${netUrl}`
+            : payload.command
+              ? [payload.command, ...(Array.isArray(payload.args) ? payload.args : [])].join(' ')
+              : payload.path || '';
     const statusSuffix = kind === 'tool.result'
       ? (payload.ok === false ? `  [失败${payload.errorCode ? `: ${payload.errorCode}` : ''}]` : '  [完成]')
       : '';

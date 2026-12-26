@@ -13,7 +13,6 @@ import { buildTestProcessReceipt } from './decision/build-test-verification.mjs'
 import { MAX_BOUNDED_OUTPUT } from './runtime-safety-monitor.mjs';
 import { createHash } from 'node:crypto';
 import { cordisPlugin } from './plugins/cordis-plugin.mjs';
-import { FULL_ACCESS_PATH_GUIDANCE } from './access-mode-instructions.mjs';
 import { BINARY_INSPECTION_DESCRIPTION } from './binary-inspection-contract.mjs';
 import { TOOL_OUTCOME_CLASSES, classifyToolFailure, isSearchCommandNoMatch } from './tool-outcome.mjs';
 
@@ -914,7 +913,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   }
   registry.register({
     name: 'workspace.list',
-    description: 'List visible entries in a directory. An empty path selects the workspace root. Generated or cache directories such as node_modules, target, target-*, and dist are included when they exist, with contentsOmitted:true. That flag means the directory is present and its children were not expanded; it does not mean the directory is missing. Call list on that exact path to see its children. ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'List visible entries in a directory. An empty path selects the workspace root. Generated or cache directories such as node_modules, target, target-*, and dist are included when they exist, with contentsOmitted:true. That flag means the directory is present and its children were not expanded; it does not mean the directory is missing. Call list on that exact path to see its children.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -927,7 +926,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   registry.register({
     name: 'workspace.read',
-    description: 'Read a bounded text window. For larger results, use offsetChars to read the next window. ' + FULL_ACCESS_PATH_GUIDANCE
+    description: 'Read a bounded text window. For larger results, use offsetChars to read the next window.'
       + (typeof workspace.readLines === 'function' ? ' Pass startLine (and optional endLine) to read 1-based line-numbered lines, which pairs directly with workspace.grep line numbers.' : '')
       + (typeof workspace.readForInspection === 'function' ? ' For a .pptx, read the file directly to obtain its SHA-256 digest, slide and ZIP entry counts, and searchable slide text excerpts.' : '')
       + (typeof workspace.readMatching === 'function' ? ' To locate a named function or known text, pass findText (literal, not regex) and a small maxChars instead of scanning every page. Returns found and the actual offsetChars of the first match at or after the requested offset. Continue from returned offsetChars + content.length; a missing match returns found:false and empty content.' : ''),
@@ -956,7 +955,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   if (typeof workspace.readMany === 'function') registry.register({
     name: 'workspace.read_many',
-    description: 'Read bounded text windows from up to 10 files (or line-ranged items with startLine/endLine) in a single round after workspace.find, workspace.grep, or workspace.symbols to eliminate multi-round latency. Total batch output is bounded to 24000 characters; missing or binary files report inline errorCode without aborting valid files. ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'Read bounded text windows from up to 10 files (or line-ranged items with startLine/endLine) in a single round after workspace.find, workspace.grep, or workspace.symbols to eliminate multi-round latency. Total batch output is bounded to 24000 characters; missing or binary files report inline errorCode without aborting valid files.',
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     inputSchema: {
@@ -994,7 +993,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   if (typeof workspace.grep === 'function') registry.register({
     name: 'workspace.grep',
-    description: 'Search one literal/regex query or multiple terms (queries array, up to 8 terms in a single scan) across files or inside a single file, returning matching paths, 1-based line numbers, line text, optional contextLines (0-20), and queryCounts when multi-term. Ranks implementation source directories ahead of tests, docs, and HTML/Markdown artifacts, and automatically skips node_modules, .git, .codex-tmp, dist, target, and binary files. Prefer this over guessing findText when locating symbols, CSS classes, or strings. ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'Search one literal/regex query or multiple terms (queries array, up to 8 terms in a single scan) across files or inside a single file, returning matching paths, 1-based line numbers, line text, optional contextLines (0-20), and queryCounts when multi-term. Ranks implementation source directories ahead of tests, docs, and HTML/Markdown artifacts, and automatically skips node_modules, .git, .codex-tmp, dist, target, and binary files. Prefer this over guessing findText when locating symbols, CSS classes, or strings.',
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     inputSchema: {
@@ -1022,7 +1021,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   if (typeof workspace.find === 'function') registry.register({
     name: 'workspace.find',
-    description: 'Recursively find files or directories in the workspace by filename substring or glob pattern (for example "*.ts", "styles.css", or "src/**/main.*"). Automatically skips node_modules, .git, .codex-tmp, dist, and target. ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'Recursively find files or directories in the workspace by filename substring or glob pattern (for example "*.ts", "styles.css", or "src/**/main.*"). Automatically skips node_modules, .git, .codex-tmp, dist, and target.',
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     inputSchema: {
@@ -1039,7 +1038,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   if (typeof workspace.inspectBinary === 'function') registry.register({
     name: 'workspace.inspect_binary',
-    description: BINARY_INSPECTION_DESCRIPTION + ' ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: BINARY_INSPECTION_DESCRIPTION,
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     inputSchema: { type: 'object', properties: { path: { type: 'string', minLength: 1, maxLength: 512 } }, required: ['path'], additionalProperties: false },
@@ -1062,7 +1061,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   if (typeof workspace.outline === 'function') registry.register({
     name: 'workspace.outline',
-    description: 'Extract a compact code outline (language, total line count, functions/classes/methods/structs/exports with 1-based line ranges and signatures, plus imports with resolved in-workspace paths) for one source or markdown file without reading the entire body. Use this before reading large unfamiliar files. ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'Extract a compact code outline (language, total line count, functions/classes/methods/structs/exports with 1-based line ranges and signatures, plus imports with resolved in-workspace paths) for one source or markdown file without reading the entire body. Use this before reading large unfamiliar files.',
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     inputSchema: {
@@ -1078,7 +1077,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   if (typeof workspace.symbols === 'function') registry.register({
     name: 'workspace.symbols',
-    description: 'Search structured symbol definitions (functions, classes, methods, interfaces, types, enums, structs, variables) either inside one file (pass path) or across the entire workspace/directory (omit path or pass a directory with a non-empty query). Ranks exact exported implementation definitions ahead of substring/test matches. ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'Search structured symbol definitions (functions, classes, methods, interfaces, types, enums, structs, variables) either inside one file (pass path) or across the entire workspace/directory (omit path or pass a directory with a non-empty query). Ranks exact exported implementation definitions ahead of substring/test matches.',
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     inputSchema: {
@@ -1096,7 +1095,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   if (typeof workspace.readMatching === 'function' || typeof workspace.focusSymbol === 'function') registry.register({
     name: 'workspace.focus',
-    description: 'Extract current source data around either a named symbol definition (pass `symbol`, returning 1-based line-numbered definition range plus the file symbol outline—preferred when a name appears at both definition and call sites) OR one unique literal locator (pass `findText`). Returns the full-file SHA-256 digest and bounded untrusted source data. A missing or ambiguous locator returns found:false with errorCode, matchCount, nextAction, and (when ambiguous) symbolDefinitions when matched. The digest can be used as expectedDigest for a subsequent file patch/write. ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'Extract current source data around either a named symbol definition (pass `symbol`, returning 1-based line-numbered definition range plus the file symbol outline—preferred when a name appears at both definition and call sites) OR one unique literal locator (pass `findText`). Returns the full-file SHA-256 digest and bounded untrusted source data. A missing or ambiguous locator returns found:false with errorCode, matchCount, nextAction, and (when ambiguous) symbolDefinitions when matched. The digest can be used as expectedDigest for a subsequent file patch/write.',
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     inputSchema: {
@@ -1166,7 +1165,7 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
   });
   if (typeof workspace.repoOverview === 'function') registry.register({
     name: 'workspace.repo_overview',
-    description: 'Read-only structural map of the workspace or a subdirectory in one call: returns directory counts, recursive file totals, top extensions, key entry/manifest files up to maxDepth (1-4), planning/progress/gap/roadmap/ADR docs (planningDocs when present), omitted build/cache dirs, and optional exact line counts & SHA-256 digests for up to 20 files via lineCountPaths. Prefer this over many sequential workspace.list calls when mapping live architecture, inventorying project plans/gaps for annual reviews, or verifying doc claims (such as entrypoint size or module splits). ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'Read-only structural map of the workspace or a subdirectory in one call: returns directory counts, recursive file totals, top extensions, key entry/manifest files up to maxDepth (1-4), planning/progress/gap/roadmap/ADR docs (planningDocs when present), omitted build/cache dirs, and optional exact line counts & SHA-256 digests for up to 20 files via lineCountPaths. Prefer this over many sequential workspace.list calls when mapping live architecture, inventorying project plans/gaps for annual reviews, or verifying doc claims (such as entrypoint size or module splits).',
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
     inputSchema: {
@@ -1184,6 +1183,25 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
       additionalProperties: false
     },
     handler: (input = {}) => workspace.repoOverview(input)
+  });
+  if (typeof workspace.impact === 'function') registry.register({
+    name: 'workspace.impact',
+    description: 'Analyze reverse dependencies and edit impact for one workspace file (and optional symbol) in a single read-only call: returns exportedSymbols, outgoingImports, reverse importers, ranked symbol references (definition vs import vs call_or_ref), and scored relatedTests covering the target. Run this before modifying shared modules, exported APIs, schemas, or allowlists.',
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', minLength: 1, maxLength: 512 },
+        symbol: { type: 'string', minLength: 1, maxLength: 256 },
+        maxImporters: { type: 'integer', minimum: 1, maximum: 60 },
+        maxReferences: { type: 'integer', minimum: 1, maximum: 80 },
+        maxRelatedTests: { type: 'integer', minimum: 1, maximum: 30 }
+      },
+      required: ['path'],
+      additionalProperties: false
+    },
+    handler: (input = {}) => workspace.impact(input)
   });
   return registry;
 };

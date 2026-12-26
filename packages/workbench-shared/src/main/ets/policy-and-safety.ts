@@ -124,6 +124,10 @@ export function toolActionLabel(toolName: string): string {
     case 'file.diff': return '查看文件差异';
     case 'repo_overview':
     case 'workspace.repo_overview': return '查看仓库结构概览';
+    case 'workspace_impact':
+    case 'workspace.impact': return '分析代码引用与影响面';
+    case 'task_plan':
+    case 'task.plan': return '更新开发计划';
     case 'inspect_binary':
     case 'workspace.inspect_binary': return '检查二进制文件';
     case 'kernel_exec':

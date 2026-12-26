@@ -668,19 +668,29 @@ const applyEvent = (projection, event, runs, indexes) => {
       const key = `${event.runId}:${agentId}`;
       const existing = indexes?.subAgents?.get(key) ?? projection.subAgents.find((item) => item.agentId === agentId && item.runId === event.runId);
       const nextState = event.kind === 'SubagentStarted'
-        ? 'RUNNING'
+        ? (text(payload.state, 'RUNNING', 20).toUpperCase() === 'WAITING' ? 'WAITING' : 'RUNNING')
         : event.kind === 'SubagentCompleted'
           ? text(payload.state, 'SUCCEEDED', 20).toUpperCase()
           : (existing?.state ?? 'SUCCEEDED');
+      const dependsOn = Array.isArray(payload.dependsOn)
+        ? payload.dependsOn.filter((id) => typeof id === 'string' && id.trim()).map((id) => text(id, '', 64)).slice(0, 16)
+        : existing?.dependsOn;
       const summary = {
         agentId,
         runId: event.runId,
         name: text(payload.name ?? existing?.name, agentId, 120),
         task: text(payload.task ?? existing?.task, agentId, 500),
-        state: ['STARTING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED'].includes(nextState) ? nextState : 'RUNNING',
+        state: ['STARTING', 'WAITING', 'RUNNING', 'SKIPPED', 'SUCCEEDED', 'FAILED', 'CANCELLED'].includes(nextState) ? nextState : 'RUNNING',
         ...(payload.mode === 'readonly' || payload.mode === 'workspace_write'
           ? { mode: payload.mode }
           : (existing?.mode ? { mode: existing.mode } : {})),
+        ...(payload.isolation === 'worktree' || payload.isolation === 'shared_scoped' || payload.isolation === 'readonly'
+          ? { isolation: payload.isolation }
+          : (existing?.isolation ? { isolation: existing.isolation } : {})),
+        ...(typeof payload.role === 'string' && payload.role
+          ? { role: text(payload.role, '', 64) }
+          : (existing?.role ? { role: existing.role } : {})),
+        ...(Array.isArray(dependsOn) && dependsOn.length > 0 ? { dependsOn } : {}),
         ...(typeof payload.worktreeBranch === 'string' && payload.worktreeBranch
           ? { worktreeBranch: text(payload.worktreeBranch, '', 160) }
           : (existing?.worktreeBranch ? { worktreeBranch: existing.worktreeBranch } : {})),
@@ -699,6 +709,12 @@ const applyEvent = (projection, event, runs, indexes) => {
         ...(Number.isInteger(payload.totalTokens) && payload.totalTokens >= 0
           ? { totalTokens: payload.totalTokens }
           : (existing?.totalTokens !== undefined ? { totalTokens: existing.totalTokens } : {})),
+        ...(typeof payload.summaryPreview === 'string' && payload.summaryPreview
+          ? { summaryPreview: text(payload.summaryPreview, '', 600) }
+          : (existing?.summaryPreview ? { summaryPreview: existing.summaryPreview } : {})),
+        ...(event.kind === 'SubagentIntegrated' && payload.action === 'merge' && payload.ok === true
+          ? { integrated: true }
+          : (existing?.integrated !== undefined ? { integrated: existing.integrated } : {})),
         ...(typeof payload.errorCode === 'string' && payload.errorCode
           ? { errorCode: text(payload.errorCode, '', 96) }
           : (existing?.errorCode ? { errorCode: existing.errorCode } : {})),

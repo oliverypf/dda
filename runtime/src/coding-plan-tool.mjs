@@ -11,6 +11,10 @@ export const CODING_PLAN_STEP_STATUSES = Object.freeze([
 const MAX_PLAN_STEPS = 12;
 const MAX_STEP_TITLE_CHARS = 160;
 const MAX_EXPLANATION_CHARS = 400;
+const MAX_FOCUS_CHARS = 140;
+const MAX_ANCHOR_CHARS = 240;
+const MAX_STEP_FILES = 8;
+const MAX_STEP_FILE_CHARS = 200;
 
 const STATUS_ALIASES = Object.freeze({
   pending: 'pending',
@@ -68,6 +72,21 @@ export const buildCodingPlanToolSchema = () => ({
         maxLength: MAX_EXPLANATION_CHARS,
         description: 'Optional brief note explaining plan creation or revision.'
       },
+      focus: {
+        type: 'string',
+        maxLength: MAX_FOCUS_CHARS,
+        description: 'Optional short present-tense summary of the active step focus.'
+      },
+      verification: {
+        type: 'string',
+        maxLength: MAX_ANCHOR_CHARS,
+        description: 'Optional concrete test, typecheck, or build command(s) required before finishing.'
+      },
+      replanIf: {
+        type: 'string',
+        maxLength: MAX_ANCHOR_CHARS,
+        description: 'Optional condition describing when to revise this plan instead of retrying blindly.'
+      },
       steps: {
         type: 'array',
         minItems: 1,
@@ -84,6 +103,16 @@ export const buildCodingPlanToolSchema = () => ({
             status: {
               type: 'string',
               enum: [...CODING_PLAN_STEP_STATUSES]
+            },
+            files: {
+              type: 'array',
+              maxItems: MAX_STEP_FILES,
+              items: {
+                type: 'string',
+                minLength: 1,
+                maxLength: MAX_STEP_FILE_CHARS
+              },
+              description: 'Optional workspace-relative file paths owned by this step.'
             }
           },
           required: ['title', 'status'],
@@ -141,14 +170,23 @@ export const applyCodingPlanUpdate = (rawArgs) => {
         message: `steps[${i}].status must be one of: ${CODING_PLAN_STEP_STATUSES.join(', ')}.`
       };
     }
-    steps.push({ title, status });
+    const files = Array.isArray(item.files)
+      ? item.files
+          .map((file) => cleanInline(file, MAX_STEP_FILE_CHARS))
+          .filter(Boolean)
+          .slice(0, MAX_STEP_FILES)
+      : [];
+    steps.push(files.length > 0 ? { title, status, files } : { title, status });
   }
   const completedSteps = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
   const inProgressStep = steps.find((s) => s.status === 'in_progress')?.title ?? null;
   const explanation = typeof rawArgs.explanation === 'string'
     ? cleanInline(rawArgs.explanation, MAX_EXPLANATION_CHARS)
     : '';
-  const summary = `Plan updated (${completedSteps}/${steps.length} done${inProgressStep ? `; active: ${inProgressStep}` : ''}).`;
+  const focus = cleanInline(rawArgs.focus ?? rawArgs.currentFocus ?? rawArgs.statusSummary, MAX_FOCUS_CHARS);
+  const verification = cleanInline(rawArgs.verification ?? rawArgs.verify, MAX_ANCHOR_CHARS);
+  const replanIf = cleanInline(rawArgs.replanIf ?? rawArgs.replan_if, MAX_ANCHOR_CHARS);
+  const summary = `Plan updated (${completedSteps}/${steps.length} done${focus ? `; focus: ${focus}` : inProgressStep ? `; active: ${inProgressStep}` : ''}).`;
   return {
     ok: true,
     totalSteps: steps.length,
@@ -156,12 +194,15 @@ export const applyCodingPlanUpdate = (rawArgs) => {
     inProgressStep,
     summary,
     steps,
-    ...(explanation ? { explanation } : {})
+    ...(explanation ? { explanation } : {}),
+    ...(focus ? { focus } : {}),
+    ...(verification ? { verification } : {}),
+    ...(replanIf ? { replanIf } : {})
   };
 };
 
 /**
- * Render a compact single-line summary for HOST_TASK_CONTEXT and compaction.
+ * Render a compact summary for HOST_TASK_CONTEXT and compaction.
  */
 export const formatCodingPlanForContext = (plan) => {
   const steps = Array.isArray(plan?.steps) ? plan.steps : [];
@@ -170,5 +211,10 @@ export const formatCodingPlanForContext = (plan) => {
     ? plan.completedSteps
     : steps.filter((s) => s?.status === 'done' || s?.status === 'skipped').length;
   const rendered = steps.map((step) => `${STATUS_GLYPH[step?.status] ?? '[ ]'} ${cleanInline(step?.title, 80)}`).join(' | ');
-  return `Active coding plan (${doneCount}/${steps.length}): ${rendered}`;
+  const anchors = [
+    plan.focus ? `focus: ${cleanInline(plan.focus, MAX_FOCUS_CHARS)}` : '',
+    plan.verification ? `verify: ${cleanInline(plan.verification, MAX_ANCHOR_CHARS)}` : '',
+    plan.replanIf ? `replanIf: ${cleanInline(plan.replanIf, MAX_ANCHOR_CHARS)}` : ''
+  ].filter(Boolean);
+  return `Active coding plan (${doneCount}/${steps.length}): ${rendered}${anchors.length > 0 ? ` (${anchors.join('; ')})` : ''}`;
 };

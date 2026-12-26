@@ -232,7 +232,10 @@ export const createContextCompactor = (options = {}) => {
             .map((part) => part.text.trim())
             .filter(Boolean)
             .join('\n');
-          if (text && !EPHEMERAL_HOST_USER_PREFIXES.some((prefix) => text.startsWith(prefix))) {
+          if (text && text.startsWith('HOST_INTENT_BRIEF')) {
+            const constraintLine = text.split(/\r?\n/u).find((line) => line.startsWith('- Active user constraints'));
+            if (constraintLine) recordUserDirective(constraintLine.replace(/^- /, ''));
+          } else if (text && !EPHEMERAL_HOST_USER_PREFIXES.some((prefix) => text.startsWith(prefix))) {
             recordUserDirective(text);
           }
         }
@@ -248,7 +251,10 @@ export const createContextCompactor = (options = {}) => {
       if (toolName === CODING_PLAN_TOOL_NAME && ok && Array.isArray(parsedOut?.steps) && parsedOut.steps.length > 0) {
         latestCodingPlan = {
           completedSteps: parsedOut.completedSteps,
-          steps: parsedOut.steps
+          steps: parsedOut.steps,
+          ...(typeof parsedOut.focus === 'string' && parsedOut.focus ? { focus: parsedOut.focus } : {}),
+          ...(typeof parsedOut.verification === 'string' && parsedOut.verification ? { verification: parsedOut.verification } : {}),
+          ...(typeof parsedOut.replanIf === 'string' && parsedOut.replanIf ? { replanIf: parsedOut.replanIf } : {})
         };
       } else if (toolName === 'user.clarify' && ok && (parsedOut?.answer || parsedOut?.selectedOptionId)) {
         const q = cleanInline(req.question ?? parsedOut?.question, 100);
@@ -268,6 +274,12 @@ export const createContextCompactor = (options = {}) => {
       } else if (toolName === 'workspace.outline' && ok && parsedOut?.path) {
         const syms = Array.isArray(parsedOut.symbols) ? parsedOut.symbols.slice(0, 6).map((s) => `${s.name}@L${s.line}`).join(', ') : '';
         recordKeyFinding(`outline ${cleanInline(parsedOut.path, 120)} (${parsedOut.totalLines ?? '?'}L)${syms ? `: ${syms}` : ''}`);
+      } else if (toolName === 'workspace.impact' && ok && parsedOut?.path) {
+        const symText = parsedOut.symbol ? ` symbol=${cleanInline(parsedOut.symbol, 50)}` : '';
+        const topTests = Array.isArray(parsedOut.relatedTests)
+          ? parsedOut.relatedTests.slice(0, 3).map((t) => cleanInline(t?.path, 60)).filter(Boolean).join(', ')
+          : '';
+        recordKeyFinding(`impact ${cleanInline(parsedOut.path, 100)}${symText}: ${parsedOut.importerCount ?? 0} importers${Number.isInteger(parsedOut.referenceCount) ? `, ${parsedOut.referenceCount} refs` : ''}${topTests ? `, tests=[${topTests}]` : ''}`);
       } else if ((toolName === 'workspace.focus' || toolName === 'kernel.workspace_focus') && ok && parsedOut?.path && (parsedOut.symbol || Number.isInteger(parsedOut.startLine))) {
         const symText = parsedOut.symbol ? ` symbol=${cleanInline(parsedOut.symbol, 60)}` : '';
         const range = Number.isInteger(parsedOut.startLine) ? `:L${parsedOut.startLine}-L${parsedOut.endLine ?? parsedOut.startLine}` : '';

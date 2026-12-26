@@ -10,16 +10,18 @@ import {
   redactDiagnosticText,
   renderOfflineHandoffReport,
   sanitizeDiagnosticJson,
-  validateAndNormalizeDiagnosisReport
+  scoreDiagnosisReportRubric,
+  validateAndNormalizeDiagnosisReport,
+  verifyDiagnosisReportGrounding
 } from './task-diagnostics.mjs';
 
 const DEFAULT_DIAGNOSIS_TIMEOUT_MS = 180_000;
 const MAX_DIAGNOSIS_TIMEOUT_MS = 300_000;
 const BUNDLE_PROMPT_MAX_CHARS = 28_000;
 const STANDARD_DIAGNOSIS_MAX_TOOL_ROUNDS = 3;
-const STANDARD_DIAGNOSIS_SLICED_MAX_TOOL_ROUNDS = 2;
+const STANDARD_DIAGNOSIS_SLICED_MAX_TOOL_ROUNDS = 3;
 const DEEP_DIAGNOSIS_MAX_TOOL_ROUNDS = 6;
-const DEEP_DIAGNOSIS_SLICED_MAX_TOOL_ROUNDS = 3;
+const DEEP_DIAGNOSIS_SLICED_MAX_TOOL_ROUNDS = 4;
 const TARGET_FAILURE_CIRCUIT_THRESHOLD = 2;
 
 const toJsonSafeDiagnosticOutput = (payload) => sanitizeDiagnosticJson(payload) ?? {
@@ -53,12 +55,14 @@ const prioritizeBundleKeys = (bundle) => {
     snapshotAtMs: _volatileSnapshotAtMs,
     environment,
     evidenceAssessment,
+    firstFailureAnchor,
     failureStats,
     failureEvents,
     omittedFailureCount,
     toolSourceIndex,
     toolSourceHints,
     toolSourceSnippets,
+    toolSourceOutlines,
     preliminarySignals,
     rsiSuggestions,
     rsiShortNote,
@@ -67,12 +71,14 @@ const prioritizeBundleKeys = (bundle) => {
   return {
     ...(environment ? { environment } : {}),
     ...(evidenceAssessment ? { evidenceAssessment } : {}),
+    ...(firstFailureAnchor ? { firstFailureAnchor } : {}),
     ...(failureStats ? { failureStats } : {}),
     ...(Array.isArray(failureEvents) && failureEvents.length > 0 ? { failureEvents } : {}),
     ...(omittedFailureCount ? { omittedFailureCount } : {}),
     ...(toolSourceIndex ? { toolSourceIndex } : {}),
     ...(toolSourceHints ? { toolSourceHints } : {}),
     ...(toolSourceSnippets ? { toolSourceSnippets } : {}),
+    ...(toolSourceOutlines ? { toolSourceOutlines } : {}),
     ...(Array.isArray(preliminarySignals) ? { preliminarySignals } : {}),
     ...(Array.isArray(rsiSuggestions) ? { rsiSuggestions } : {}),
     ...(rsiShortNote ? { rsiShortNote } : {}),
@@ -86,10 +92,11 @@ const compactBundleForPrompt = (bundle) => {
   if (serialized.length <= BUNDLE_PROMPT_MAX_CHARS) return serialized;
 
   const trimPass = (highlightCap, responseCap, hostCap, dropHighlights = false, dropSnippets = false) => {
-    const { toolSourceSnippets, ...withoutSnippets } = prioritized;
+    const { toolSourceSnippets, toolSourceOutlines, ...withoutSnippets } = prioritized;
     return {
       ...withoutSnippets,
       ...(!dropSnippets && toolSourceSnippets ? { toolSourceSnippets } : {}),
+      ...(!dropSnippets && toolSourceOutlines ? { toolSourceOutlines } : {}),
       runs: (prioritized.runs ?? []).map((run) => {
         const {
           timelineHighlights,
@@ -100,11 +107,16 @@ const compactBundleForPrompt = (bundle) => {
           otherToolFailures: _dupOtherFailures,
           ...runRest
         } = run;
+        const headCap = Math.min(6, Math.floor(highlightCap / 3));
+        const tailCap = Math.max(1, highlightCap - headCap);
+        const boundedHighlights = Array.isArray(timelineHighlights)
+          ? (timelineHighlights.length <= highlightCap
+              ? timelineHighlights
+              : [...timelineHighlights.slice(0, headCap), ...timelineHighlights.slice(-tailCap)])
+          : undefined;
         return {
           ...runRest,
-          ...(!dropHighlights && Array.isArray(timelineHighlights)
-            ? { timelineHighlights: timelineHighlights.slice(-highlightCap) }
-            : {}),
+          ...(!dropHighlights && boundedHighlights ? { timelineHighlights: boundedHighlights } : {}),
           ...(typeof responsePreview === 'string' && responseCap > 0
             ? { responsePreview: responsePreview.slice(-responseCap) }
             : {}),
@@ -140,22 +152,50 @@ const compactBundleForPrompt = (bundle) => {
   return `${pass3.slice(0, BUNDLE_PROMPT_MAX_CHARS)}\n... [truncated; failureEvents/evidenceAssessment/toolSourceIndex preserved at top; use diagnostics.get_event_detail / diagnostics.read_process_log / diagnostics.read_host_logs for deeper inspection]`;
 };
 
+const buildTaxonomyPlaybook = (bundle = {}) => {
+  const byTax = bundle?.failureStats?.byTaxonomy ?? {};
+  const signalCodes = new Set((bundle?.preliminarySignals ?? []).map((s) => s.code));
+  const rules = [];
+  if (byTax.WEB_NETWORK_FAILURE || signalCodes.has('WEB_NETWORK_FAILURE') || signalCodes.has('WEB_MULTI_HOST_FAILURE_PATTERN')) {
+    rules.push('- **[WEB_NETWORK_FAILURE 专项]**：必须核查 `evidenceAssessment.webNetworkDiagnostics`：(i) `missingUnderlyingCauseCount > 0` 时标注可观测性缺口，禁断言“100% 属远端站点”；(ii) `distinctHostCount >= 2` 时在替代假设中评估代理/DNS/TLS/默认超时(12s)；(iii) `repeatedTargets` 非空时评估熔断与报错指引，为空且 `degradedToSearchAndSucceeded === true` 时禁称“无熔断降级”；核对 `httpDurationMs`/`redirectHops` 与 `controlled-tools.mjs` 既有 `cacheableLookupResult`/`perUrlFailureThreshold=2`，对于 `WEB_SOURCE_CHALLENGE` 勿重复提议单 URL 负缓存（可聚焦同域名跨 URL 共享冷却）；区分 `RestrictedNetworkAdapter` 的 `EXECUTOR_NETWORK_TIMEOUT` 与 `web-lookup.mjs` 映射后的 `WEB_REQUEST_TIMEOUT`，无 `timedOut: true` 的摘要事件禁臆断为超时。');
+  }
+  if (byTax.SHELL_COMMAND_FAILURE || signalCodes.has('SHELL_COMMAND_FAILURE') || signalCodes.has('VERIFICATION_FAILED')) {
+    rules.push('- **[SHELL / BUILD / VERIFICATION 专项]**：排查构建/打包失败时在 1 轮内并行直读被引用的清单与脚本（如 `package.json`、`Cargo.toml`、`tauri.conf.json`、构建脚本）以闭环 `externalBin` vs Cargo `[[bin]]`/`autobins` 等配置假设；若 `taskFailed.checks` 含 `BUILD_TEST_CONCLUSION_CONFLICT` 或 `BUILD_ARTIFACT_RECORD_MISSING`，逐字核对 `claim.statement` 与回复上下文，区分模型编造成功与门禁正则误提取验收建议/预制件说明。');
+  }
+  if (byTax.LEASE_OR_SANDBOX_BLOCKED || byTax.POLICY_OR_APPROVAL_DENIED || signalCodes.has('SCOPE_VIOLATION') || signalCodes.has('LEASE_REVOKED')) {
+    rules.push('- **[LEASE / SCOPE / POLICY 专项]**：严格区分人工审批拒放/策略拦截（`POLICY_OR_APPROVAL_DENIED`，不可代码修复）与路径归一化/后台 git 刷新导致的误报越界（核查 `execution-scope-snapshot.mjs`、`git-observer.mjs` 与 `runtime-safety-monitor.mjs`）。');
+  }
+  if (byTax.TOOL_SCHEMA_OR_ARG_ERROR || signalCodes.has('PATCH_MISMATCH_LOOP')) {
+    rules.push('- **[PATCH / SCHEMA 专项]**：核查补丁行尾（CRLF/LF）、`nearestMatches` 反馈与模型 JSON 参数修复（`text-patch.mjs` / `tool-registry.mjs`），确认是模型幻觉传参还是工具层失配提示不足。');
+  }
+  if (signalCodes.has('MODEL_OR_TRANSPORT_FAILURE') || signalCodes.has('CONTEXT_OR_VISION_CAPABILITY_MISMATCH')) {
+    rules.push('- **[MODEL / TRANSPORT / CONTEXT 专项]**：区分上游 HTTP 429/5xx/配额/连接断开（外部不可修复）与本机上下文超限压缩/视觉模型路由失配（`context-compaction.mjs`、`vision-model.mjs`，DDA 侧可改善）。');
+  }
+  if (signalCodes.has('GIT_PUSH_UNVERIFIED') || signalCodes.has('GIT_PUSH_AUTH_REQUIRED') || signalCodes.has('GIT_PUSH_FAILED') || signalCodes.has('GIT_COMMIT_FAILED')) {
+    rules.push('- **[GIT DELIVERY 专项]**：核对真实 `git commit/push` 或 `sync_repo(mode="push")` 回执与凭据状态，区分未配置 PAT/远端权限（外部配置）与作用域/交付门禁判定缺陷。');
+  }
+  return rules.length > 0 ? ['专项检查表（按本次命中的 Taxonomy/信号动态注入）：', ...rules].join('\n') : '';
+};
+
 const buildForensicsSubagentGoal = ({ bundle, symptom, deep = false }) => {
   const symptomBlock = symptom
     ? `用户补充的现场现象 / 截图描述：\n${symptom}`
     : '用户未补充额外现象描述（请以本地轨迹、进程日志和宿主日志为准）。';
+  const playbook = buildTaxonomyPlaybook(bundle);
   const taskContext = [
     '你是一个严格只读的「DDA 任务问题定位子Agent」。你的任务是在本机对指定历史/异常任务做根因取证，并输出一份【可直接复制发给外部开发/AI 修复】的脱敏根因定位报告。',
     '核心原则：',
-    '1. 事实第一与证据门禁：优先依据证据包顶部的 `evidenceAssessment`、`failureStats` 与 `failureEvents`（保留了每次硬失败的 taxonomy、脱敏参数、错误码、HTTP 状态、报错原文及邻接事件）下结论，严禁猜测或编造日志行、文件路径、错误码或“同址/连续失败”时序。仅对缺失关键报错原文且 `digestOnlyUnrecoverable !== true` 且 `noExtraDetailInStore !== true` 的失败事件调用 `diagnostics.get_event_detail` 下钻（已具备 `errorCode`/`httpStatus`/`message`、或已标记 `digestOnlyUnrecoverable: true` / `noExtraDetailInStore: true` 的事件在底层 SQLite 中已无更多错因字段，严禁重复拉取，也严禁在报告中建议用户“补采”仅含摘要的历史事件）；仅当证据包存在 `shell.execute`/`test.execute` 失败或 `processLogs` 非空时才调用 `diagnostics.read_process_log`，纯 `WEB_NETWORK_FAILURE`/`MODEL_TRANSPORT`/`POLICY_OR_APPROVAL_DENIED` 任务严禁空查进程日志浪费轮次；若出现无配对外层工具失败的孤立 `ActionFailed(network.request)` 或 `failureStats.degradedFallbackCount > 0`，请优先直接引用 `failureStats.degradedFallbacks` 明细（如主引擎→降级引擎切换），严禁把租约能力名 `network.request` 误判为模型调用了 `network.request` 工具。若补查后 `evidenceAssessment.level` 仍为 `INSUFFICIENT`（未拿到原始错误码或报错文本），**严禁**判定为「可代码修复」，必须判为「证据不足（待补采）」并列出缺失证据清单。',
-    '2. 精准归因、口径对齐与可修复性判定：明确区分 (A) DDA Runtime 逻辑/状态机/工具/安全门禁缺陷、(B) DDA Desktop 前端/Tauri 宿主缺陷、(C) 模型服务/网络/代理/限流传输故障、(D) 审批/权限策略拦截（`POLICY_OR_APPROVAL_DENIED`），还是 (E) 目标项目自身代码/环境/依赖问题。必须在报告中对齐 `failureStats`（如 `hardFailureCount`、`actionFailedCount`、`unmatchedToolFailureCount`、`policyBlockCount`）口径，禁止无解释地并列冲突计数。针对 `WEB_NETWORK_FAILURE` 必须核查 `evidenceAssessment.webNetworkDiagnostics`：(i) 若 `missingUnderlyingCauseCount > 0`（部分失败缺底层 `causeCode`/HTTP 状态/超时标记），必须明确指出工具层可观测性缺口，禁止在缺失底层错因时武断宣称“100% 属远端站点问题”；(ii) 若 `distinctHostCount >= 2`（多站共性失败/超时），必须在“替代假设”中显式评估本机代理未透传、DNS/TLS 异常或默认超时阈值（12s）偏短等共性配置因素，不能只归咎远端站点；(iii) 若 `repeatedTargets` 非空（同 URL 重复失败），须同时分析工具层局部熔断是否缺失以及失败反馈文案/nextAction 是否误导模型重复重试；反之若 `repeatedTargets` 为空且 `degradedToSearchAndSucceeded === true`，则**严禁**在正文或手打结论中声称“多站失败无熔断降级”或把已存在的 `web.fetch` 同 URL 熔断当作缺失功能重复建设。若存在 `evidenceAssessment.historicalLegacyOutcomeNote` 或 `environment.versionMismatch === true`，须明确区分「旧运行版本历史落盘缺口」与「当前源码待修缺陷」。明确给出【可修复性判定】：有实证支撑属 DDA 侧可改代码解决的判为「可代码修复」；纯外部网络/代理/上游 429/5xx/配额/人工审批拒放/外部反爬或目标项目环境问题判为「不可代码修复（外部/环境问题）」；缺关键报错原文判为「证据不足（待补采）」。',
-    '3. 源码取证闭环、轮次节制与版本漂移核验：先查看证据包顶部的 `toolSourceSnippets`（宿主已按 `toolSourceIndex` 预切片并带行号）与 `toolSourceHints`；若 `toolSourceSnippets` 已覆盖待核实的错误传播链行段，直接引用其中行号与代码完成实证（0 轮工具调用），**严禁对 `toolSourceSnippets` 已覆盖的相同 `startLine..endLine` 行段重复调用 `workspace.read`**；若需核实预切片行段之外的相邻常量或辅助函数，可按需定向读取未覆盖行段（每文件 1 次、每次 ≤ 160 行）。排查目标项目构建/打包失败时，应在 1 轮内用 `workspace.read`/`workspace.read_many` 并行补读被引用的清单与脚本（如 `package.json`、`Cargo.toml`、`tauri.conf.json`、构建脚本）以闭环配置假设（例如区分 `externalBin` 与 Cargo `[[bin]]`/`autobins`），严禁留下未读配置的猜测；若 `workspace.grep` 含 `|` 正则交替符，必须显式传 `isRegex: true`。当 `taskFailed.checks` 含 `BUILD_TEST_CONCLUSION_CONFLICT` 或 `BUILD_ARTIFACT_RECORD_MISSING` 时，务必逐字核对 `claim.statement` 与最终回复上下文，区分「执行模型编造成功结果」与「门禁正则误提取后续验收建议（如“重跑后以…作为唯一验收证据”）或既有预制件说明」。若 `environment.sourceDriftDetected === true`（`versionMismatch === true` 或 `modifiedSinceRunFiles` 非空），说明目标历史 Run 运行后源码已演进，必须在核对当前源码后明确区分「可代码修复（当前源码仍存在该缺陷或残留未覆盖分支）」与「历史旧版运行缺陷（当前源码已修复，指出已修复位置与回归验证点）」，严禁把当前源码中已经实现的修复（如 `sanitizeDiagnosticJson`、`isReadonlyTaskDiagnosticsPrompt`、`controlled-tools.mjs` 的 `cacheableLookupResult` 本 run 单 URL 负缓存（含 `WEB_SOURCE_CHALLENGE` 与 HTTP `403/404/410`）、`perUrlFailureThreshold=2` 同 URL 熔断、`runFailureBudget=8` 任务级失败预算、`ToolInvocationCompleted` 错误字段透出等）当成“当前源码缺失功能”重复提议！对于 `WEB_SOURCE_CHALLENGE`，切勿再提议“为 403/challenge 新增本 run 单 URL 负缓存”，可聚焦「同域名+同错误类跨 URL 共享冷却」或「多站反爬引导 `web.search` 摘要收束」。核对 `web.fetch` 耗时时，若 `failureEvents` 携带 `httpDurationMs` 或 `redirectHops`，请直接用来区分单次底层 HTTP 耗时与外层总墙钟 `durationMs`（对比 `DEFAULT_WEB_TIMEOUT_MS=12000`）。核查“当前代码是否丢失错误码/字段”时，必须同时核对 `runtime/src/tool-registry.mjs`（`ToolInvocationCompleted` 落盘）与 `runtime/src/host/task-workspace-wiring.mjs`（`buildActionOutcomeFields`），严禁仅凭旧版历史轨迹缺字段（`historicalDigestOnlyCount > 0` 或 `historicalLegacyOutcomeCount > 0`）断言当前源码未修复；核对超时错误码时必须区分 `RestrictedNetworkAdapter`（返回 `EXECUTOR_NETWORK_TIMEOUT`，仅裸调 `network.request` 直接透出）与 `web.fetch`/`web.search`（经 `web-lookup.mjs` `readLookupResponse` 映射为 `WEB_REQUEST_TIMEOUT`）；对于 `digestOnlyUnrecoverable: true` 且无 `timedOut: true` 的事件（尤其是 `durationMs` 远小于 `12000ms` 或租约原因为 `EXECUTOR_RESULT_FAILED`），**严禁**臆断为超时，其可能是 HTTP 404（`WEB_SOURCE_UNAVAILABLE`）或 HTTP 403 反爬挑战（`WEB_SOURCE_CHALLENGE`）；若证据包中的 `failureEvents` 与 `evidenceAssessment` 已给出完整报错明细且无需额外源码验证，请尽量在 0~2 轮工具调用内收束输出；注意 `workspace.grep` 默认 `isRegex=false`（字面量匹配）且受文件数上限截断，若返回 `truncated: true` 或 `matchCount: 0`，**严禁据此断言“当前工作区不含相关源码”**，必须改用 `workspace.read` 按路径直读核实。凡要断言“某工具未区分或未向模型返回某错误”，必须核对完整 4 节点错误传播链：(i) 入参 schema、(ii) 策略/租约校验点、(iii) 底层执行返回字段、(iv) 工具封装层的 catch/序列化返回代码行。给出修复建议时：熔断必须限定在「同规范化目标（同 URL/同域名同错误类/同参数哈希）连续失败 ≥2 次 + 任务总失败预算」，禁止建议按工具名全局 2 次一刀切熔断（会误杀多源检索）；重试策略应由运行时受控执行，不要建议向模型开放自由 `retry` 参数。',
-    '4. 严守脱敏与外部交付洁净：禁止输出任何密钥、Token、Cookie、密码、Authorization 头或无关业务源码全文；保留错误码、事件序号、时间戳、命令/脱敏 URL、退出码/HTTP 状态与脱敏最小复现样本。禁止在最终报告中夹带内部子Agent调试注脚（如“子Agent初筛另给出…”）或手算字数自检行。',
+    '1. 事实第一、首因锚定与证据门禁：优先依据证据包顶部的 `evidenceAssessment`、`firstFailureAnchor`（Patient Zero 首因锚点）、`failureStats` 与 `failureEvents`（保留每次硬失败的 taxonomy、脱敏参数、错误码、HTTP 状态、报错原文及邻接事件）追查完整因果链，严禁只停留在最后抛错点或编造日志行/文件路径/错误码/“同址/连续失败”时序。仅对缺失关键报错原文且 `digestOnlyUnrecoverable !== true` 且 `noExtraDetailInStore !== true` 的失败事件调用 `diagnostics.get_event_detail` 下钻（已具备 `errorCode`/`httpStatus`/`message`、或标记 `digestOnlyUnrecoverable: true` / `noExtraDetailInStore: true` 的事件严禁重复拉取或建议用户补采）；仅当存在 `shell.execute`/`test.execute` 失败或 `processLogs` 非空时才调用 `diagnostics.read_process_log`，纯 `WEB_NETWORK_FAILURE`/`MODEL_TRANSPORT`/`POLICY_OR_APPROVAL_DENIED` 任务严禁空查进程日志浪费轮次；若出现无配对外层失败的孤立 `ActionFailed(network.request)` 或 `failureStats.degradedFallbackCount > 0`，直接引用 `failureStats.degradedFallbacks`。若补查后 `evidenceAssessment.level` 仍为 `INSUFFICIENT`，**严禁**判定为「可代码修复」，必须判为「证据不足（待补采）」并列出缺失证据清单。',
+    '2. 精准归因、口径对齐与可修复性判定：明确区分 (A) DDA Runtime 逻辑/状态机/工具/安全门禁缺陷、(B) DDA Desktop 前端/Tauri 宿主缺陷、(C) 模型服务/网络/代理/限流传输故障、(D) 审批/权限策略拦截（`POLICY_OR_APPROVAL_DENIED`），还是 (E) 目标项目自身代码/环境/依赖问题。必须在报告中对齐 `failureStats`（如 `hardFailureCount`、`actionFailedCount`、`unmatchedToolFailureCount`、`policyBlockCount`）口径。若存在 `evidenceAssessment.historicalLegacyOutcomeNote` 或 `environment.sourceDriftDetected === true`，须明确区分「旧运行版本历史落盘缺口/已修复历史问题」与「当前源码待修缺陷」。明确给出【可修复性判定】：有实证支撑属 DDA 侧可改代码解决的判为「可代码修复」；纯外部网络/代理/上游 429/5xx/配额/人工审批拒放/外部反爬或目标项目环境问题判为「不可代码修复（外部/环境问题）」；缺关键报错原文判为「证据不足（待补采）」。',
+    '3. 源码取证闭环、符号导航与版本漂移核验：先查看证据包顶部的 `toolSourceSnippets`（宿主已按 `toolSourceIndex` 与堆栈/符号动态预切片并带行号）与 `toolSourceOutlines`（函数/类行号大纲）及 `toolSourceHints`；已覆盖行段直接引用（0 轮读取），**严禁对已覆盖的相同 `startLine..endLine` 行段重复调用 `workspace.read`**；需追查上游调用方或未覆盖分支时按 `toolSourceOutlines` 与 `toolSourceIndex` 并行定向补读（每次 ≤ 160 行）。注意 `workspace.grep` 默认 `isRegex=false`（字面量匹配），含 `|` 正则交替符时必须显式传 `isRegex: true`；若返回 `truncated: true` 或 `matchCount: 0`，**严禁据此断言“当前工作区不含相关源码”**，必须改用 `workspace.read` 按路径直读核实。凡要断言“某工具未区分或未向模型返回某错误”，必须核对完整 4 节点错误传播链：(i) 入参 schema、(ii) 策略/租约校验点、(iii) 底层执行返回字段、(iv) 工具封装层的 catch/序列化返回代码行（含 `runtime/src/tool-registry.mjs` 与 `runtime/src/host/task-workspace-wiring.mjs`），严禁把当前源码已实现的修复当成缺失功能重复提议！熔断建议必须限定在「同规范化目标 + 任务总失败预算」，禁止建议按工具名全局 2 次一刀切熔断或向模型开放自由 `retry` 参数。',
+    '4. 严守脱敏与外部交付洁净：禁止输出任何密钥、Token、Cookie、密码、Authorization 头或无关业务源码全文；保留错误码、事件序号、时间戳、命令/脱敏 URL、退出码/HTTP 状态与脱敏最小复现样本。禁止在最终报告中夹带内部子Agent调试注脚或手算字数自检行。',
     deep
-      ? '5. 深度取证职责：你负责深挖 `failureEvents`、轨迹时间线、终态报错、续跑快照、进程输出日志、租约/审批记录与宿主日志（desktop/runtime），梳理完整因果链并列出需要另一位代码排查子Agent验证的假设。'
-      : '5. 如当前打开的工作区包含相关代码（如目标项目或 DDA 源码），优先按 `toolSourceIndex` 用只读 `workspace.read(startLine, endLine)` / `workspace.focus` / `workspace.grep` 核对具体文件与错误传播链；如工作区不相关则不要强行扫无关文件。',
-    '6. RSI（递归自我改进）系统性演进建议：不能只停留在「这次单点 Bug 怎么修」，还必须站在 DDA Agent Harness 长期自我演进的视角，明确区分【单次问题修复】与【防同类问题复发的系统性 RSI 改进】。结合证据包中的 `rsiSuggestions`（已按 `taxonomy` 精确路由，禁止为无 shell 失败的任务硬塞命令探测建议），从 6 个维度中精选最相关的 2~4 条可执行建议（写明维度、目标改造面、具体改法与最小验证探针）：(1) Harness 护栏/容错；(2) Prompt / Workflow 策略；(3) 工具契约与可观测性；(4) 验证门禁与回归用例；(5) Skill / Memory 经验沉淀（人工审核启用）；(6) Offloop / 进化候选方向（只读建议，人工 PR 闸）。',
-    '7. 手打友好短结论与严格连续编号：必须严格按 `## 1.` ~ `## 6.` 连续编号（不得跳号），末尾输出独立的 `## 最终结论（手打速记版）`（**必须与第 3 节源码核查结论严格一致**：若第 3 节已证实当前源码具备 `errorCode` 透出或 `web.fetch` 同 URL 熔断，严禁在手打速记中继续写“缺 errorCode”或“无熔断”）：先明确标注「可代码修复」「不可代码修复（外部/环境问题）」或「证据不足（待补采）」；然后给出两段极简电报体速记：①【手打定位结论】（严格 < 50 字，单句电报体，只保留核心模块/短文件名 + 错误码或状态码 + 一句话根因，严禁塞入目录路径、函数名、长 threadId/runId/UUID、时间戳和客套话；不可代码修复写“无需改代码：…”；证据不足写“证据不足：…”）；②【手打 RSI 改进】（严格 ≤ 50 字，单句电报体，只保留目标改造模块/层面 + 具体系统性改进动作 + 防复发/验证点，不含路径/UUID/时间戳；若无则写“无需 RSI 改造：<简短原因>”）。',
+      ? '5. 深度取证职责：你负责从 `firstFailureAnchor` 出发深挖 `failureEvents`、轨迹时间线、终态报错、续跑快照、进程输出日志、租约/审批记录与宿主日志（desktop/runtime），梳理完整因果链，核对上游配置/调用方，并列出需反方子Agent证伪的假设。'
+      : '5. 如当前打开的工作区包含相关代码（如目标项目或 DDA 源码），优先按 `toolSourceIndex` 与 `toolSourceOutlines` 用只读 `workspace.read(startLine, endLine)` / `workspace.focus` / `workspace.grep` 核对具体文件与错误传播链；如工作区不相关则不要强行扫无关文件。',
+    '6. RSI（递归自我改进）系统性演进建议：不能只停留在「这次单点 Bug 怎么修」，还必须区分【单次问题修复】与【防同类问题复发的系统性 RSI 改进】。结合证据包中的 `rsiSuggestions`（已按 `taxonomy` 精确路由），从 6 个维度中精选最相关的 2~4 条可执行建议（写明维度、目标改造面、具体改法与最小验证探针）：(1) Harness 护栏/容错；(2) Prompt / Workflow 策略；(3) 工具契约与可观测性；(4) 验证门禁与回归用例；(5) Skill / Memory 经验沉淀（人工审核启用）；(6) Offloop / 进化候选方向（只读建议，人工 PR 闸）。',
+    '7. 手打友好短结论与严格连续编号：必须严格按 `## 1.` ~ `## 6.` 连续编号（不得跳号），末尾输出独立的 `## 最终结论（手打速记版）`（**必须与第 3 节可修复性判定严格一致**）：先明确标注「可代码修复」「不可代码修复（外部/环境问题）」或「证据不足（待补采）」；然后给出两段极简电报体速记：①【手打定位结论】（严格 < 50 字，单句电报体，不含路径/长 ID/时间戳）；②【手打 RSI 改进】（严格 ≤ 50 字，单句电报体，不含路径/长 ID/时间戳）。',
+    '8. 出厂前 95 分自检（Pre-Output Check，严禁把自检过程输出到报告）：(a) 是否从 `firstFailureAnchor` 追到真正根因而非仅报最后异常点？(b) 每个反引号文件路径、行号范围与函数名是否均来自实际读取或 `toolSourceSnippets`/`toolSourceOutlines`？(c) 第 3 节「可修复性判定」与末尾「问题性质/手打定位结论/手打 RSI 改进」是否口径完全一致？(d) 若存在 `sourceDriftDetected` 是否区分历史旧版与当前源码、且未重复提议已存在能力？(e) 是否包含「已排除的替代假设」、脱敏最小复现样本与带 `最小验证探针` 的 RSI 条目？',
+    ...(playbook ? ['', playbook] : []),
     '',
     symptomBlock,
     '',
@@ -211,6 +251,7 @@ const buildCorrelatorSubagentGoal = ({ bundle, symptom }) => {
   const focusedEvidence = sanitizeDiagnosticJson({
     ...(bundle.environment ? { environment: bundle.environment } : {}),
     ...(bundle.evidenceAssessment ? { evidenceAssessment: bundle.evidenceAssessment } : {}),
+    ...(bundle.firstFailureAnchor ? { firstFailureAnchor: bundle.firstFailureAnchor } : {}),
     ...(bundle.failureStats ? { failureStats: bundle.failureStats } : {}),
     ...(Array.isArray(bundle.failureEvents) && bundle.failureEvents.length > 0
       ? { failureEvents: bundle.failureEvents.slice(0, 12) }
@@ -218,16 +259,19 @@ const buildCorrelatorSubagentGoal = ({ bundle, symptom }) => {
     ...(bundle.toolSourceIndex ? { toolSourceIndex: bundle.toolSourceIndex } : {}),
     ...(bundle.toolSourceHints ? { toolSourceHints: bundle.toolSourceHints } : {}),
     ...(bundle.toolSourceSnippets ? { toolSourceSnippets: bundle.toolSourceSnippets } : {}),
+    ...(bundle.toolSourceOutlines ? { toolSourceOutlines: bundle.toolSourceOutlines } : {}),
     ...(typeof bundle.rsiShortNote === 'string' && bundle.rsiShortNote ? { rsiShortNote: bundle.rsiShortNote } : {})
   });
+  const playbook = buildTaxonomyPlaybook(bundle);
   return [
     '你是「DDA 代码与替代假设排查子Agent」（严格只读）。',
     '你的职责是从反方视角与代码视角交叉核验目标任务的失败原因：',
-    '1. 优先依据下方的结构化证据摘要（`environment` / `evidenceAssessment` / `failureStats` / `failureEvents` / `toolSourceIndex` / `toolSourceHints` / `toolSourceSnippets`）：若 `toolSourceSnippets` 已包含目标传播链行段，直接引用行号核验（0 轮读取），**严禁重复调用 `workspace.read` 读取已预切片行段**；仅对未覆盖分支在第 1 轮按 `toolSourceHints` 并行补读（每文件 1 次、每次 ≤ 160 行）；排查目标项目构建/打包失败时，应在 1 轮内并行直读被引用的清单与配置（`package.json`、`Cargo.toml`、`tauri.conf.json`、构建脚本）以闭环假设（如 `externalBin` vs Cargo `[[bin]]`/`autobins`），使用 `|` 正则交替符调用 `workspace.grep` 时显式传 `isRegex: true`；当 `taskFailed.checks` 含 `BUILD_TEST_CONCLUSION_CONFLICT` 或 `BUILD_ARTIFACT_RECORD_MISSING` 时，核对 `claim.statement` 与回复上下文以区分模型编造成功与门禁误提取验收建议/预制件说明；仅对缺失错误详情且 `digestOnlyUnrecoverable !== true` 且 `noExtraDetailInStore !== true` 的失败事件调用 `diagnostics.get_event_detail` 下钻，无 shell/test 失败时不要空查 `diagnostics.read_process_log`，不要盲目全仓搜索或跨轮反复补读同一文件；若 `workspace.grep` 返回 `truncated: true` 或 0 命中（注意默认 `isRegex=false`），**严禁据此断言“工作区不含源码”**，必须改用 `workspace.read` 直读路径确认。',
-    '2. 源码取证必须核对完整 4 节点错误传播链（schema -> 策略/租约校验 -> 底层执行输出 -> 工具层 catch/返回序列化，务必核对 `runtime/src/tool-registry.mjs` 与 `runtime/src/host/task-workspace-wiring.mjs`），不得仅凭旧版历史轨迹缺字段就断言当前源码未修复或工具吞错；若 `environment.sourceDriftDetected === true`（版本差异或相关源码文件在目标 Run 后已有修改），务必逐项核实哪些故障是“旧版已修复历史问题”、哪些是“当前源码仍残留的未覆盖漏口”；同时区分 `RestrictedNetworkAdapter` 的 `EXECUTOR_NETWORK_TIMEOUT` 与 `web.fetch`/`web.search` 经 `readLookupResponse` 映射后的 `WEB_REQUEST_TIMEOUT`，且严禁把无 `timedOut: true` 的仅摘要历史事件（如 HTTP 404/403）臆断为超时。',
-    '3. 主动提出并核查 1-2 个最容易被忽略的替代假设（例如：并发会话状态串扰、Windows 路径/编码/权限差异、多站点共性失败背后的本机代理未透传/DNS/TLS/默认超时偏短、部分失败缺底层 causeCode 是否属历史旧构建轨迹而非当前源码缺陷、同 URL 重复失败暴露的熔断缺失或模糊报错文案误导模型重试、模型流式超时/429 限流、工作区缓存/锁冲突、受控策略拦截 `POLICY_OR_APPROVAL_DENIED` 与真实故障混淆、前端与 runtime 协议失配、或历史 checkpoint 脏状态）。',
-    '4. 证据门禁与建议护栏：若 `evidenceAssessment.level === "INSUFFICIENT"` 且下钻后仍缺原始报错文本，必须明确标注「证据不足（待补采）」不得断言「可代码修复」；给出熔断建议时必须限定为同规范化目标（同 URL/同域名同错误类）+ 任务失败预算，避免按工具名一刀切熔断或暴露自由 `retry` 参数。',
-    '5. 输出精炼的增量交叉核验结论（300~650 字，直接以紧凑分项列表开头，**严禁再写 `## 交叉核验` 二级标题**、严禁宽表格、严禁重复整篇报告或再输出独立的 `## 最终结论` 章节或重复的手打短句行）：确认或修正主因、明确核验该问题属于「可代码修复」「历史旧版缺陷（当前源码已修复）」「不可代码修复（外部/网络/限流/环境问题）」还是「证据不足（待补采）」，给出精确的文件/符号定位、最小复现步骤与修复建议；并从架构与防复发视角补充 1-2 条高杠杆 RSI（递归自我改进）演进建议（区分单点修复与系统性自改进）。注意你与主取证子Agent并行执行，下方附带的是宿主离线初筛摘要（非主报告终稿）；若 `focusedEvidence.rsiShortNote` 或常见“单 URL 403 负缓存 / 同 URL 熔断 / 补齐 errorCode”建议与当前源码已实现能力矛盾，请核查手打定位结论（< 50 字）与手打 RSI 改进（≤ 50 字），并额外输出一行 `- **建议手打 RSI 校准**：<≤ 50 字单句电报体改进建议>`，供宿主合流阶段统一校准最终手打 RSI 改进。',
+    '1. 优先依据下方的结构化证据摘要（`environment` / `evidenceAssessment` / `firstFailureAnchor` / `failureStats` / `failureEvents` / `toolSourceIndex` / `toolSourceHints` / `toolSourceSnippets` / `toolSourceOutlines`）：若 `toolSourceSnippets` 已包含目标传播链行段，直接引用行号核验（0 轮读取），**严禁重复调用 `workspace.read` 读取已预切片行段**；仅对未覆盖分支按 `toolSourceHints` 与 `toolSourceOutlines` 并行补读（每文件 1 次、每次 ≤ 160 行）；使用 `|` 正则交替符调用 `workspace.grep` 时显式传 `isRegex: true`；仅对缺失错误详情且 `digestOnlyUnrecoverable !== true` 且 `noExtraDetailInStore !== true` 的失败事件调用 `diagnostics.get_event_detail` 下钻，无 shell/test 失败时不要空查 `diagnostics.read_process_log`；若 `workspace.grep` 返回 `truncated: true` 或 0 命中（注意默认 `isRegex=false`），**严禁据此断言“工作区不含源码”**，必须改用 `workspace.read` 直读路径确认。',
+    '2. 源码取证必须核对完整 4 节点错误传播链（schema -> 策略/租约校验 -> 底层执行输出 -> 工具层 catch/返回序列化，务必核对 `runtime/src/tool-registry.mjs` 与 `runtime/src/host/task-workspace-wiring.mjs`），不得仅凭旧版历史轨迹缺字段就断言当前源码未修复或工具吞错；若 `environment.sourceDriftDetected === true`，务必逐项核实哪些故障是“旧版已修复历史问题”、哪些是“当前源码仍残留的未覆盖漏口”。',
+    '3. 主动提出并核查 1-2 个最容易被忽略的替代假设（例如：并发会话状态串扰、Windows 路径/编码/权限差异、多站点共性失败背后的本机代理未透传/DNS/TLS/默认超时偏短、部分失败缺底层 causeCode 是否属历史旧构建轨迹、同 URL 重复失败暴露的熔断或反馈误导、模型流式超时/429 限流、工作区缓存/锁冲突、受控策略拦截 `POLICY_OR_APPROVAL_DENIED` 与真实故障混淆、前端与 runtime 协议失配、或历史 checkpoint 脏状态）。',
+    '4. 证据门禁与建议护栏：若 `evidenceAssessment.level === "INSUFFICIENT"` 且下钻后仍缺原始报错文本，必须明确标注「证据不足（待补采）」不得断言「可代码修复」；给出熔断建议时必须限定为同规范化目标 + 任务失败预算，避免按工具名一刀切熔断或暴露自由 `retry` 参数。',
+    '5. 输出精炼的增量交叉核验结论（300~650 字，直接以紧凑分项列表开头，**严禁再写 `## 交叉核验` 二级标题**、严禁宽表格、严禁重复整篇报告或再输出独立的 `## 最终结论` 章节或重复的手打短句行）：确认或修正主因、明确核验该问题属于「可代码修复」「历史旧版缺陷（当前源码已修复）」「不可代码修复（外部/网络/限流/环境问题）」还是「证据不足（待补采）」，给出精确的文件/符号定位、最小复现步骤与修复建议；并从架构与防复发视角补充 1-2 条高杠杆 RSI（递归自我改进）演进建议（区分单点修复与系统性自改进）。若源码核验发现离线初筛或常见结论需要修正，请按需输出以下结构化校准行（供宿主合流阶段统一回填第 3 节与末尾手打速记，严禁超长）：\n- **建议可修复性校准**：<可代码修复（...） / 不可代码修复（...） / 证据不足（...）>\n- **建议手打定位校准**：<< 50 字单句电报体定位结论>\n- **建议手打 RSI 校准**：<≤ 50 字单句电报体改进建议>',
+    ...(playbook ? ['', playbook] : []),
     ...(symptom ? ['', `用户补充现场现象：${symptom}`] : []),
     '',
     '结构化失败证据与源码索引（JSON）：',
@@ -283,20 +327,25 @@ const compactCalibrationNote = (raw, maxChars = 50) => {
   return clean.length <= maxChars ? clean : `${clean.slice(0, Math.max(1, maxChars - 1))}…`;
 };
 
-const extractCorrelatorCalibration = (rawSummary) => {
-  if (typeof rawSummary !== 'string' || !rawSummary.trim()) return '';
-  const explicitMatch = /^[ \t]*(?:[-*•]\s*)?\*{0,2}建议手打\s*RSI\s*校准\*{0,2}[：:]\s*([^\r\n]+)$/mu.exec(rawSummary);
-  if (explicitMatch?.[1]) {
-    return compactCalibrationNote(explicitMatch[1], 50);
-  }
-  if (/手打\s*RSI[^\r\n]*(?:矛盾|已实现|已具备)/u.test(rawSummary)) {
+const extractCorrelatorCalibrations = (rawSummary) => {
+  const empty = { fixability: '', rootCause: '', rsi: '' };
+  if (typeof rawSummary !== 'string' || !rawSummary.trim()) return empty;
+  const fixMatch = /^[ \t]*(?:[-*•]\s*)?\*{0,2}建议可修复性校准\*{0,2}[：:]\s*([^\r\n]+)$/mu.exec(rawSummary);
+  const rootMatch = /^[ \t]*(?:[-*•]\s*)?\*{0,2}建议手打定位校准\*{0,2}[：:]\s*([^\r\n]+)$/mu.exec(rawSummary);
+  const rsiMatch = /^[ \t]*(?:[-*•]\s*)?\*{0,2}建议手打\s*RSI\s*校准\*{0,2}[：:]\s*([^\r\n]+)$/mu.exec(rawSummary);
+  let rsi = rsiMatch?.[1] ? compactCalibrationNote(rsiMatch[1], 50) : '';
+  if (!rsi && /手打\s*RSI[^\r\n]*(?:矛盾|已实现|已具备)/u.test(rawSummary)) {
     const rewriteMatch = /建议改写为[「“"]([^」”"\r\n]+)[」”"]/u.exec(rawSummary);
-    if (rewriteMatch?.[1]) {
-      return compactCalibrationNote(rewriteMatch[1], 50);
-    }
+    if (rewriteMatch?.[1]) rsi = compactCalibrationNote(rewriteMatch[1], 50);
   }
-  return '';
+  return {
+    fixability: fixMatch?.[1] ? compactCalibrationNote(fixMatch[1], 80) : '',
+    rootCause: rootMatch?.[1] ? compactCalibrationNote(rootMatch[1], 49) : '',
+    rsi
+  };
 };
+
+const extractCorrelatorCalibration = (rawSummary) => extractCorrelatorCalibrations(rawSummary).rsi;
 
 const cleanCorrelatorSection = (rawSummary) => {
   if (typeof rawSummary !== 'string' || !rawSummary.trim()) return '';
@@ -304,24 +353,66 @@ const cleanCorrelatorSection = (rawSummary) => {
     .trim()
     .replace(/(?:\r?\n|^)##\s*最终结论[^\r\n]*[\s\S]*$/u, '')
     .replace(/^(?:#{1,4}\s*(?:\d+\.\s*)?(?:交叉核验|增量交叉核验|反方视角|代码与替代假设排查)[^\r\n]*\r?\n+)+/iu, '')
-    .replace(/^\s*(?:[-*•]|\d+\.)?\s*\*{0,2}(?:建议手打\s*RSI\s*校准|手打\s*(?:定位|RSI)[^：\r\n]*)\*{0,2}\s*[：:][^\r\n]*$/gimu, '')
+    .replace(/^\s*(?:[-*•]|\d+\.)?\s*\*{0,2}(?:建议可修复性校准|建议手打定位校准|建议手打\s*RSI\s*校准|手打\s*(?:定位|RSI)[^：\r\n]*)\*{0,2}\s*[：:][^\r\n]*$/gimu, '')
     .replace(/\n{3,}/gu, '\n\n')
     .trim();
 };
 
+const detectDeepVerdictConflict = (forensicsSummary, correlatorSummary) => {
+  if (!forensicsSummary || !correlatorSummary) return false;
+  const cal = extractCorrelatorCalibrations(correlatorSummary);
+  if (cal.fixability) return false;
+  const polarity = (text) => {
+    if (/证据不足|待补采/u.test(text)) return 'INSUFFICIENT';
+    if (/不可代码修复|无需改代码|当前源码已修复|历史旧版缺陷/u.test(text)) return 'NON_FIXABLE';
+    if (/可代码修复/u.test(text)) return 'FIXABLE';
+    return 'UNKNOWN';
+  };
+  const fLine = /^-\s*\*\*(?:可修复性判定|问题性质)\*\*[：:]\s*([^\r\n]+)/mu.exec(forensicsSummary)?.[1] ?? '';
+  const fPol = polarity(fLine);
+  const cPol = polarity(correlatorSummary);
+  return fPol !== 'UNKNOWN' && cPol !== 'UNKNOWN' && fPol !== cPol;
+};
+
+const buildFollowupRepairPrompt = ({ grounding, correlatorSummary }) => {
+  const lines = [
+    '宿主确定性代码核验与交叉核对发现以下问题，请定向核实源码（最多 2 轮只读工具调用）后直接输出修正后的完整脱敏 Markdown 报告（保持 `## 1.`~`## 6.` 与末尾 `## 最终结论（手打速记版）`）：'
+  ];
+  if (Array.isArray(grounding?.issues) && grounding.issues.length > 0) {
+    lines.push('', '待修正核验项：');
+    for (const issue of grounding.issues.slice(0, 8)) {
+      lines.push(`- ${issue}`);
+    }
+  }
+  if (correlatorSummary?.trim()) {
+    lines.push('', '反方代码核验意见（若成立请直接统一修正第 3 节与最终结论；若反驳请给出源码行号实证）：');
+    lines.push(correlatorSummary.trim().slice(0, 1400));
+  }
+  lines.push('', '严禁输出调试注脚或字数核对行，确保手打定位结论 < 50 字、手打 RSI 改进 ≤ 50 字。');
+  return lines.join('\n');
+};
+
 const synthesizeDeepHandoffReport = ({ bundle, forensicsSummary, correlatorSummary, symptom }) => {
-  const baseReport = forensicsSummary?.trim()
+  let baseReport = forensicsSummary?.trim()
     ? forensicsSummary.trim()
     : (bundle.offlineHandoffMarkdown || renderOfflineHandoffReport(bundle));
-  const calibratedRsi = extractCorrelatorCalibration(correlatorSummary);
+  const calibrations = extractCorrelatorCalibrations(correlatorSummary);
+  const calibratedRsi = calibrations.rsi;
   let cleanCorrelator = cleanCorrelatorSection(correlatorSummary);
   const parts = [];
   const finalConclusionRe = /(\r?\n|^)(##\s*最终结论[^\r\n]*[\s\S]*)$/u;
   const finalMatch = cleanCorrelator ? finalConclusionRe.exec(baseReport) : null;
 
   if (finalMatch && typeof finalMatch.index === 'number') {
-    const beforeFinal = baseReport.slice(0, finalMatch.index).trimEnd();
+    let beforeFinal = baseReport.slice(0, finalMatch.index).trimEnd();
     let finalBlock = finalMatch[2].trim();
+    if (calibrations.fixability) {
+      beforeFinal = beforeFinal.replace(/^(- \*\*可修复性判定\*\*[：:]\s*)(.+)$/mu, `$1${calibrations.fixability}`);
+      finalBlock = finalBlock.replace(/^(- \*\*问题性质\*\*[：:]\s*)(.+)$/mu, `$1${calibrations.fixability}`);
+    }
+    if (calibrations.rootCause) {
+      finalBlock = finalBlock.replace(/^(- \*\*手打定位结论\*\*(?:（[^）]*）)?[：:]\s*)(.+)$/mu, `$1${calibrations.rootCause}`);
+    }
     if (calibratedRsi) {
       const rsiLineRe = /^(- \*\*手打\s*RSI\s*改进\*\*(?:（[^）]*）)?[：:]\s*)(.+)$/mu;
       if (rsiLineRe.test(finalBlock)) {
@@ -507,6 +598,39 @@ export function createDiagnosisSubagentCoordinator({
     return 'standard';
   };
 
+  const resolveAdaptiveDiagnosisRounds = (bundle) => {
+    const hasPreSlicedSnippets = Boolean(bundle?.toolSourceSnippets && Object.keys(bundle.toolSourceSnippets).length > 0);
+    const needsTargetProjectReads = Boolean(bundle?.failureStats?.byTaxonomy?.SHELL_COMMAND_FAILURE)
+      || (bundle?.preliminarySignals ?? []).some((s) => s.code === 'VERIFICATION_FAILED' || s.code === 'SHELL_COMMAND_FAILURE');
+    const hasDiscoveredStackTargets = Boolean(bundle?.toolSourceIndex?.['discovered.stack_or_target']?.length);
+    const slicedFiles = new Set(Object.keys(bundle?.toolSourceSnippets ?? {}));
+    const indexedFiles = new Set(Object.values(bundle?.toolSourceIndex ?? {}).flat().filter((item) => typeof item === 'string'));
+    let uncoveredIndexedFiles = 0;
+    for (const f of indexedFiles) {
+      if (!slicedFiles.has(f)) uncoveredIndexedFiles += 1;
+    }
+    const multiTaxonomy = Object.keys(bundle?.failureStats?.byTaxonomy ?? {}).length >= 2;
+    const multiRunLineage = (bundle?.runCount ?? 0) >= 2;
+    const complexity = (needsTargetProjectReads ? 2 : 0)
+      + (hasDiscoveredStackTargets ? 2 : 0)
+      + (uncoveredIndexedFiles > 0 ? 1 : 0)
+      + (multiTaxonomy ? 1 : 0)
+      + (multiRunLineage ? 1 : 0);
+
+    if (!hasPreSlicedSnippets) {
+      if (complexity >= 3) {
+        return { standardMaxRounds: 5, deepMaxRounds: 8 };
+      }
+      return {
+        standardMaxRounds: STANDARD_DIAGNOSIS_MAX_TOOL_ROUNDS,
+        deepMaxRounds: DEEP_DIAGNOSIS_MAX_TOOL_ROUNDS
+      };
+    }
+    if (complexity === 0) return { standardMaxRounds: STANDARD_DIAGNOSIS_SLICED_MAX_TOOL_ROUNDS, deepMaxRounds: DEEP_DIAGNOSIS_SLICED_MAX_TOOL_ROUNDS };
+    if (complexity === 1) return { standardMaxRounds: 4, deepMaxRounds: 6 };
+    return { standardMaxRounds: 5, deepMaxRounds: 8 };
+  };
+
   const diagnoseTask = async (input = {}, context = {}) => {
     const threadId = typeof input.threadId === 'string' && input.threadId.trim() ? input.threadId.trim() : undefined;
     const targetRunId = typeof input.runId === 'string' && input.runId.trim() ? input.runId.trim() : undefined;
@@ -543,15 +667,7 @@ export function createDiagnosisSubagentCoordinator({
         includeOfflineReport: true
       });
       const depth = requestedDepth === 'auto' ? resolveAutoDepth(bundle) : requestedDepth;
-      const hasPreSlicedSnippets = Boolean(bundle?.toolSourceSnippets && Object.keys(bundle.toolSourceSnippets).length > 0);
-      const needsTargetProjectReads = Boolean(bundle?.failureStats?.byTaxonomy?.SHELL_COMMAND_FAILURE)
-        || (bundle?.preliminarySignals ?? []).some((s) => s.code === 'VERIFICATION_FAILED' || s.code === 'SHELL_COMMAND_FAILURE');
-      const standardMaxRounds = hasPreSlicedSnippets && !needsTargetProjectReads
-        ? STANDARD_DIAGNOSIS_SLICED_MAX_TOOL_ROUNDS
-        : STANDARD_DIAGNOSIS_MAX_TOOL_ROUNDS;
-      const deepMaxRounds = hasPreSlicedSnippets
-        ? (needsTargetProjectReads ? 5 : DEEP_DIAGNOSIS_SLICED_MAX_TOOL_ROUNDS)
-        : DEEP_DIAGNOSIS_MAX_TOOL_ROUNDS;
+      const { standardMaxRounds, deepMaxRounds } = resolveAdaptiveDiagnosisRounds(bundle);
 
       emitDiagnosisEvent('diagnosis.started', {
         diagnosisId,
@@ -693,7 +809,7 @@ export function createDiagnosisSubagentCoordinator({
       const correlatorOk = correlatorSummary.length > 0;
       const fallbackUsed = !forensicsOk && !correlatorOk;
 
-      const rawHandoffMarkdown = fallbackUsed
+      let rawHandoffMarkdown = fallbackUsed
         ? redactDiagnosticText(bundle.offlineHandoffMarkdown || renderOfflineHandoffReport(bundle))
         : depth === 'deep'
           ? synthesizeDeepHandoffReport({
@@ -704,8 +820,68 @@ export function createDiagnosisSubagentCoordinator({
             })
           : redactDiagnosticText(forensicsSummary);
 
-      const validated = validateAndNormalizeDiagnosisReport(rawHandoffMarkdown, bundle);
+      const effectiveWorkspaceCwd = stores.workspaceRoot || bundle.thread?.cwd || '';
+      let grounding = verifyDiagnosisReportGrounding(rawHandoffMarkdown, {
+        workspaceCwd: effectiveWorkspaceCwd,
+        bundle
+      });
+      const hasDeepConflict = depth === 'deep' && forensicsOk && correlatorOk
+        && detectDeepVerdictConflict(forensicsSummary, correlatorSummary);
+      let repairFollowupUsed = false;
+
+      if (!fallbackUsed && typeof subagentCoordinator?.followup === 'function'
+        && forensicsOk && forensicsRes?.id && (grounding.needsRepair || hasDeepConflict)) {
+        try {
+          const followupRes = await subagentCoordinator.followup(
+            {
+              subagentId: forensicsRes.id,
+              maxToolRounds: 2,
+              timeoutMs: Math.min(90_000, timeoutMs),
+              modelTier,
+              ...(modelId ? { modelId } : {}),
+              message: buildFollowupRepairPrompt({
+                grounding,
+                correlatorSummary: depth === 'deep' ? correlatorSummary : ''
+              })
+            },
+            context
+          );
+          const repairedText = await extractFullSubagentSummary(subagentCoordinator, followupRes);
+          if (repairedText && repairedText.includes('# DDA 任务')) {
+            repairFollowupUsed = true;
+            rawHandoffMarkdown = depth === 'deep'
+              ? synthesizeDeepHandoffReport({
+                  bundle,
+                  forensicsSummary: repairedText,
+                  correlatorSummary,
+                  symptom
+                })
+              : redactDiagnosticText(repairedText);
+            grounding = verifyDiagnosisReportGrounding(rawHandoffMarkdown, {
+              workspaceCwd: effectiveWorkspaceCwd,
+              bundle
+            });
+          }
+        } catch (error) {
+          logger?.warn?.(`diagnosis followup repair skipped | diagnosisId=${diagnosisId} | error=${error?.message ?? error}`);
+        }
+      }
+
+      const validated = validateAndNormalizeDiagnosisReport(rawHandoffMarkdown, bundle, { grounding });
       const handoffMarkdown = validated.markdown;
+      const postGrounding = verifyDiagnosisReportGrounding(handoffMarkdown, {
+        workspaceCwd: effectiveWorkspaceCwd,
+        bundle
+      });
+      const rubric = scoreDiagnosisReportRubric(handoffMarkdown, bundle, postGrounding);
+      const diagnosisQuality = sanitizeDiagnosticJson({
+        score: rubric.score,
+        grade: rubric.grade,
+        groundingChecked: postGrounding.checked,
+        groundingOk: !postGrounding.needsRepair,
+        repairFollowupUsed,
+        deductions: rubric.deductions
+      });
 
       const subagentSummaries = subResults.map((item) => ({
         id: String(item.id ?? ''),
@@ -726,6 +902,7 @@ export function createDiagnosisSubagentCoordinator({
         ...(bundle.evidenceAssessment?.level ? { evidenceLevel: bundle.evidenceAssessment.level } : {}),
         ...(validated.gateApplied ? { evidenceGateApplied: true } : {}),
         ...(validated.warnings.length > 0 ? { reportValidationWarnings: validated.warnings } : {}),
+        ...(diagnosisQuality ? { diagnosisQuality } : {}),
         subagents: subagentSummaries
       });
 
@@ -735,12 +912,14 @@ export function createDiagnosisSubagentCoordinator({
         depth,
         target: targetMeta,
         ...(bundle.evidenceAssessment ? { evidenceAssessment: bundle.evidenceAssessment } : {}),
+        ...(bundle.firstFailureAnchor ? { firstFailureAnchor: bundle.firstFailureAnchor } : {}),
         ...(bundle.failureStats ? { failureStats: bundle.failureStats } : {}),
         ...(Array.isArray(bundle.failureEvents) && bundle.failureEvents.length > 0
           ? { failureEvents: fallbackUsed ? bundle.failureEvents : bundle.failureEvents.slice(0, 8) }
           : {}),
         ...(validated.warnings.length > 0 ? { reportValidationWarnings: validated.warnings } : {}),
         ...(validated.gateApplied ? { evidenceGateApplied: true } : {}),
+        ...(diagnosisQuality ? { diagnosisQuality } : {}),
         rsiSuggestions: topRsiSuggestions,
         ...(topRsiShortNote ? { rsiShortNote: topRsiShortNote } : {}),
         fallbackUsed,

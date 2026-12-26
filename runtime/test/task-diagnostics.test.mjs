@@ -21,8 +21,11 @@ import {
   classifyFailureTaxonomy,
   collectTaskDiagnosticBundle,
   deriveRsiSuggestions,
+  discoverDynamicSourceTargets,
   FAILURE_TAXONOMY,
   listDiagnosableTasks,
+  scoreDiagnosisReportRubric,
+  verifyDiagnosisReportGrounding,
   readTaskDiagnosticEventDetail,
   readTaskDiagnosticHostLogs,
   readTaskDiagnosticProcessLog,
@@ -1566,4 +1569,166 @@ test('classifyFailureTaxonomy separates TOOL_OUTPUT_AFTER_EFFECT and output cont
     classifyFailureTaxonomy({ tool: 'shell.execute', errorCode: 'EXECUTOR_RESULT_FAILED' }),
     { taxonomy: FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE, isPolicyBlock: false }
   );
+});
+
+test('firstFailureAnchor preserves Patient Zero across >20 failures and discoverDynamicSourceTargets builds snippets & outlines', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-diag-patient-zero-'));
+  const dbPath = join(dir, 'hmcodex.db');
+  const threadPath = join(dir, 'threads.json');
+  const trajectoryPath = join(dir, 'trajectory.jsonl');
+  const logDir = join(dir, 'logs');
+  const wsDir = join(dir, 'repo');
+  await mkdir(logDir, { recursive: true });
+  await mkdir(join(wsDir, 'runtime', 'src'), { recursive: true });
+  await writeFile(
+    join(wsDir, 'runtime', 'src', 'custom-worker.mjs'),
+    [
+      'export function runCustomStep(input) {',
+      '  if (!input) {',
+      '    throw new Error("CUSTOM_STEP_EMPTY");',
+      '  }',
+      '  return input.trim();',
+      '}',
+      'export const helperFlag = true;'
+    ].join('\n'),
+    'utf8'
+  );
+  try {
+    const eventStore = createHarnessEventStore({ storagePath: dbPath });
+    const trajectory = createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
+    const threads = createThreadStore({ storagePath: threadPath, eventStore });
+    const thread = await threads.create({ title: '长链路雪崩定位', cwd: wsDir, state: 'FAILED' });
+    const runId = 'run-patient-zero-01';
+    await threads.attachRun(thread.id, { runId, sessionId: 'sess-pz-1' });
+    await trajectory.append({ runId, kind: 'TaskRunCreated', payload: { threadId: thread.id } });
+    for (let i = 0; i < 24; i += 1) {
+      await trajectory.append({
+        runId,
+        kind: 'ToolInvocationCompleted',
+        payload: {
+          name: 'custom.worker',
+          ok: false,
+          errorCode: i === 0 ? 'PATIENT_ZERO_ROOT' : `CASCADE_ERR_${i}`,
+          message: i === 0
+            ? 'Error: boom at runCustomStep (runtime/src/custom-worker.mjs:3)'
+            : 'Secondary cascade failure'
+        }
+      });
+    }
+
+    const bundle = await collectTaskDiagnosticBundle({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      logDir,
+      threadId: thread.id
+    });
+    assert.equal(bundle.firstFailureAnchor?.errorCode, 'PATIENT_ZERO_ROOT');
+    assert.match(bundle.firstFailureAnchor?.summary ?? '', /custom-worker\.mjs:3/);
+    assert.match(bundle.offlineHandoffMarkdown ?? '', /首因锚点（Patient Zero）/);
+    assert.ok(bundle.toolSourceIndex?.['discovered.stack_or_target']?.includes('runtime/src/custom-worker.mjs'));
+    assert.ok(Array.isArray(bundle.toolSourceSnippets?.['runtime/src/custom-worker.mjs']));
+    assert.match(bundle.toolSourceSnippets['runtime/src/custom-worker.mjs'][0].excerpt, /CUSTOM_STEP_EMPTY/);
+    assert.ok(bundle.toolSourceOutlines?.['runtime/src/custom-worker.mjs']?.some((s) => s.name === 'runCustomStep'));
+
+    const dyn = discoverDynamicSourceTargets({
+      workspaceCwd: wsDir,
+      failureEvents: [{ errorMessage: 'at runCustomStep (runtime/src/custom-worker.mjs:3)' }]
+    });
+    assert.deepEqual(dyn.files, ['runtime/src/custom-worker.mjs']);
+    assert.deepEqual(dyn.targetsByFile['runtime/src/custom-worker.mjs'].lineHints, [3]);
+    assert.ok(dyn.targetsByFile['runtime/src/custom-worker.mjs'].symbolHints.includes('runCustomStep'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('verifyDiagnosisReportGrounding and scoreDiagnosisReportRubric catch hallucinations, duplicate proposals, and verdict contradictions', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-diag-grounding-'));
+  const wsDir = join(dir, 'repo');
+  await mkdir(join(wsDir, 'runtime', 'src'), { recursive: true });
+  await writeFile(
+    join(wsDir, 'runtime', 'src', 'controlled-tools.mjs'),
+    [
+      'const perUrlFailureThreshold = 2;',
+      'const cacheableLookupResult = (r) => Boolean(r);',
+      'export function runFetch() { return true; }'
+    ].join('\n'),
+    'utf8'
+  );
+  await writeFile(
+    join(wsDir, 'runtime', 'src', 'host-wiring.mjs'),
+    'export function realHelper() { return 1; }\n',
+    'utf8'
+  );
+  try {
+    const bundle = {
+      totalHardFailures: 1,
+      failureStats: { hardFailureCount: 1 },
+      evidenceAssessment: { level: 'CONFIRMED' }
+    };
+
+    const badReport = [
+      '# DDA 任务问题根因定位报告（已脱敏）',
+      '## 1. 任务与环境信息',
+      '- 摘要',
+      '## 2. 问题现象与直接报错',
+      '- 报错 `WEB_SOURCE_CHALLENGE`',
+      '## 3. 根因定位结论',
+      '- **可修复性判定**：可代码修复（DDA 缺陷）',
+      '- 根因定位在 `runtime/src/ghost-file.mjs:10`',
+      '- 在 `runtime/src/host-wiring.mjs:99` 的 `nonExistentFn()` 抛错',
+      '## 4. 关键证据链（已脱敏）',
+      '- seq=2',
+      '## 5. 最小复现线索与修复建议',
+      '- sanitizedArgs: {}',
+      '## 6. RSI 改进建议（递归自我改进 / 防复发演进）',
+      '- **[HIGH][工具] 负缓存**：建议为 403 新增单 URL 负缓存并增加 web.fetch 同 URL 熔断。',
+      '## 最终结论（手打速记版）',
+      '- **问题性质**：不可代码修复（外部站点反爬）',
+      '- **手打定位结论**：无需改代码：外部403反爬拦截。',
+      '- **手打 RSI 改进**：新增 URL 级负缓存防重复抓取。'
+    ].join('\n');
+
+    const badGrounding = verifyDiagnosisReportGrounding(badReport, { workspaceCwd: wsDir, bundle });
+    assert.equal(badGrounding.checked, true);
+    assert.equal(badGrounding.needsRepair, true);
+    assert.equal(badGrounding.sectionVerdictMismatch, true);
+    assert.deepEqual(badGrounding.unverifiedFiles, ['runtime/src/ghost-file.mjs']);
+    assert.equal(badGrounding.outOfRangeCitations[0].file, 'runtime/src/host-wiring.mjs');
+    assert.equal(badGrounding.unverifiedSymbols[0].symbol, 'nonExistentFn');
+    assert.ok(badGrounding.duplicateCapabilities.length >= 2);
+    const badScore = scoreDiagnosisReportRubric(badReport, bundle, badGrounding);
+    assert.ok(badScore.score < 70, `expected bad score < 70, got ${badScore.score}`);
+
+    const goodReport = [
+      '# DDA 任务问题根因定位报告（已脱敏）',
+      '## 1. 任务与环境信息',
+      '- 摘要',
+      '## 2. 问题现象与直接报错',
+      '- seq=2 `WEB_SOURCE_CHALLENGE`',
+      '## 3. 根因定位结论',
+      '- **可修复性判定**：不可代码修复（外部站点反爬）',
+      '- 在 `runtime/src/controlled-tools.mjs:1-3` 已具备 `runFetch()` 与单 URL 负缓存。',
+      '- **已排除的替代假设**：已排除 DNS/TLS 与本地源码缺失。',
+      '## 4. 关键证据链（已脱敏）',
+      '- seq=2 `WEB_SOURCE_CHALLENGE`',
+      '## 5. 最小复现线索与修复建议',
+      '- 脱敏最小复现样本：sanitizedArgs={}',
+      '## 6. RSI 改进建议（递归自我改进 / 防复发演进）',
+      '- **[MEDIUM][Harness 护栏] 同域名冷却**：扩展同域名跨 URL 共享冷却｜目标改造面：`runtime/src/controlled-tools.mjs`｜最小验证探针：注入同域不同路径 403 单测。',
+      '## 最终结论（手打速记版）',
+      '- **问题性质**：不可代码修复（外部站点反爬）',
+      '- **手打定位结论**：无需改代码：外部站点403反爬拦截。',
+      '- **手打 RSI 改进**：联网护栏：扩展同域跨URL冷却并补单测回归。'
+    ].join('\n');
+
+    const goodGrounding = verifyDiagnosisReportGrounding(goodReport, { workspaceCwd: wsDir, bundle });
+    assert.equal(goodGrounding.needsRepair, false, JSON.stringify(goodGrounding.issues));
+    const goodScore = scoreDiagnosisReportRubric(goodReport, bundle, goodGrounding);
+    assert.ok(goodScore.score >= 95, `expected good score >= 95, got ${goodScore.score}: ${JSON.stringify(goodScore.deductions)}`);
+    assert.equal(goodScore.grade, 'EXCELLENT');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

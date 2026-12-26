@@ -405,6 +405,17 @@ export const summarizeDiagnosticPreview = (preview: TaskDiagnosticPreview | unde
   };
 };
 
+export const formatDiagnosticFirstFailureLine = (
+  preview: TaskDiagnosticPreview | undefined
+): string => {
+  const anchor = preview?.firstFailureAnchor;
+  if (!anchor?.summary) return '';
+  const seqPart = Number.isInteger(anchor.sequence) ? `seq=${anchor.sequence} ` : '';
+  const toolPart = anchor.tool || anchor.kind || 'event';
+  const codePart = anchor.errorCode ? `${anchor.errorCode} · ` : '';
+  return `首因锚点：${seqPart}${toolPart} · ${codePart}${anchor.summary}`;
+};
+
 export interface DiagnosisReportShortcuts {
   isDiagnosisReport: boolean;
   isCodeFixable?: boolean;

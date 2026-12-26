@@ -1141,11 +1141,13 @@ export const registerExecutorTools = (registry, executor, {
     ...(typeof leaseProvider?.canLease === 'function' ? { available: leaseProvider.canLease(capability) } : {}) });
   const commandMetadata = capability => ({ ...effectMetadata(capability),
     ...(Array.isArray(leaseProvider?.approvedCommands) ? { approvedCommands: leaseProvider.approvedCommands } : {}) });
-  const commandGuidance = Array.isArray(leaseProvider?.approvedCommands)
+  const leaseGuidance = Array.isArray(leaseProvider?.approvedCommands)
     ? (leaseProvider?.strictCommands
-      ? ` Lease-approved executables (STRICT): ${JSON.stringify(leaseProvider.approvedCommands)}. Any executable outside this allowlist is strictly blocked by host policy and will fail with SAFETY_COMMAND_NOT_ALLOWED. Do not wrap commands in cmd, powershell, or another shell. Pass the executable in command and each argument separately in args, with a workspace-relative cwd. ${SELF_TERMINATION_GUIDANCE} ${BUILD_EXECUTION_GUIDANCE} ${BINARY_INSPECTION_GUIDANCE}`
-      : ` Lease-approved executables: ${JSON.stringify(leaseProvider.approvedCommands)}. An executable outside this list is not pre-authorized. Jev decides whether that command can run once or must ask the user. A clear inspection such as --version may proceed when Jev allows it. Installing software or an opaque program still asks the user once, does not gain administrator rights, and does not join the automatic allow list. Do not conclude the machine cannot install software before that question. Do not wrap the command in cmd, powershell, or another shell. Executor restrictions still apply. Pass the executable in command and each argument separately in args, with a workspace-relative cwd. ${SELF_TERMINATION_GUIDANCE} ${BUILD_EXECUTION_GUIDANCE} ${BINARY_INSPECTION_GUIDANCE}`)
-    : ` ${SELF_TERMINATION_GUIDANCE} ${BUILD_EXECUTION_GUIDANCE} ${BINARY_INSPECTION_GUIDANCE}`;
+      ? ` Lease-approved executables (STRICT): ${JSON.stringify(leaseProvider.approvedCommands)}. Any executable outside this allowlist is strictly blocked by host policy and will fail with SAFETY_COMMAND_NOT_ALLOWED. Do not wrap commands in cmd, powershell, or another shell. Pass the executable in command and each argument separately in args, with a workspace-relative cwd.`
+      : ` Lease-approved executables: ${JSON.stringify(leaseProvider.approvedCommands)}. An executable outside this list is not pre-authorized. Jev decides whether that command can run once or must ask the user. A clear inspection such as --version may proceed when Jev allows it. Installing software or an opaque program still asks the user once, does not gain administrator rights, and does not join the automatic allow list. Do not conclude the machine cannot install software before that question. Do not wrap the command in cmd, powershell, or another shell. Executor restrictions still apply. Pass the executable in command and each argument separately in args, with a workspace-relative cwd.`)
+    : '';
+  const commandGuidance = `${leaseGuidance} ${SELF_TERMINATION_GUIDANCE} ${BUILD_EXECUTION_GUIDANCE} ${BINARY_INSPECTION_GUIDANCE}`;
+  const testCommandGuidance = `${leaseGuidance} Use timeoutMs (default 15000 ms, max 1800000 ms) matching suite duration and follow shell.execute rules for builds/timeouts/live verification.`;
   const executeWithLease = async (capability, input, operation, context) => {
     let lease;
     let effectStarted = false;
@@ -1187,7 +1189,7 @@ export const registerExecutorTools = (registry, executor, {
   });
   registry.register({
     name: 'file.write',
-    description: 'Write UTF-8 text to one explicitly approved file in the workspace. Supply expectedDigest from the latest workspace read (null for a new file). The host checks the source version before and after approval; a conflict requires a fresh read. ' + FULL_ACCESS_PATH_GUIDANCE,
+    description: 'Write UTF-8 text to one explicitly approved file in the workspace. Supply expectedDigest from the latest workspace read (null for a new file). The host checks the source version before and after approval; a conflict requires a fresh read.',
     inputSchema: writeInputSchema,
     outputSchema: writeOutputSchema,
     readOnly: false,
@@ -1281,7 +1283,7 @@ export const registerExecutorTools = (registry, executor, {
     }
     registry.register({
       name: 'file.patch',
-      description: 'Apply small exact replacements to a complete authorized workspace file (source and result up to 1 MiB UTF-8; each replacement up to 256 KiB). Prefer small separate patches within tool-call argument limits. Each oldText must match expectedCount (default 1) exact occurrences: in files with repeated sections or logs, include enough unique surrounding lines in oldText so it matches once (or set expectedCount when replacing all identical occurrences). Optional expectedDigest accepts sha256:hex or the same 64 hex digits and rejects stale content. ' + FULL_ACCESS_PATH_GUIDANCE,
+      description: 'Apply small exact replacements to a complete authorized workspace file (source and result up to 1 MiB UTF-8; each replacement up to 256 KiB). Prefer small separate patches within tool-call argument limits. Each oldText must match expectedCount (default 1) exact occurrences: in files with repeated sections or logs, include enough unique surrounding lines in oldText so it matches once (or set expectedCount when replacing all identical occurrences). Optional expectedDigest accepts sha256:hex or the same 64 hex digits and rejects stale content.',
       inputSchema: patchInputSchema,
       outputSchema: patchOutputSchema,
       readOnly: false,
@@ -1346,7 +1348,7 @@ export const registerExecutorTools = (registry, executor, {
   }
   registry.register({
     name: 'test.execute',
-    description: 'Run one explicitly approved test command in the authorized workspace.' + commandGuidance,
+    description: 'Run one explicitly approved test command in the authorized workspace.' + testCommandGuidance,
     inputSchema: commandInputSchema,
     outputSchema: processOutputSchema,
     readOnly: false,

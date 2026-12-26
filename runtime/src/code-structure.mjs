@@ -461,3 +461,127 @@ export function findSymbolDefinitions(structure, symbolQuery) {
     ...sortBucket(substring)
   ];
 }
+
+const WORKSPACE_IMPORT_EXTENSIONS = Object.freeze([
+  '.ts', '.tsx', '.mts', '.cts', '.ets', '.mjs', '.js', '.cjs', '.jsx', '.py', '.rs', '.go', '.json', '.json5'
+]);
+const WORKSPACE_INDEX_FILES = Object.freeze([
+  '/index.ts', '/index.tsx', '/index.ets', '/index.mjs', '/index.js'
+]);
+
+const normalizePosixSegments = (parts) => {
+  const out = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (out.length === 0) return null;
+      out.pop();
+    } else {
+      out.push(part);
+    }
+  }
+  return out.join('/');
+};
+
+/**
+ * Resolve a relative import specifier (JS/TS/ArkTS `./` or `../`, or Python
+ * dotted relative module like `.utils` / `..core.helpers`) against a set of
+ * authorized workspace-relative POSIX paths. Returns undefined for external
+ * packages or paths escaping the workspace root.
+ */
+export function resolveWorkspaceImportPath(fromPath, specifier, candidatePathsSet) {
+  if (!candidatePathsSet || typeof candidatePathsSet.has !== 'function') return undefined;
+  const spec = String(specifier ?? '').trim().replaceAll('\\', '/');
+  if (!spec) return undefined;
+  const fromClean = String(fromPath ?? '').replaceAll('\\', '/').replace(/^\.\//u, '');
+  const slashIdx = fromClean.lastIndexOf('/');
+  const baseDir = slashIdx >= 0 ? fromClean.slice(0, slashIdx) : '';
+  const baseParts = baseDir ? baseDir.split('/').filter(Boolean) : [];
+
+  let normalized;
+  if (spec.startsWith('./') || spec.startsWith('../')) {
+    normalized = normalizePosixSegments(baseParts.concat(spec.split('/')));
+  } else if (spec.startsWith('.') && /\.pyi?$/iu.test(fromClean)) {
+    const dotMatch = /^(\.+)(.*)$/u.exec(spec);
+    if (!dotMatch) return undefined;
+    const upLevels = Math.max(0, dotMatch[1].length - 1);
+    if (upLevels > baseParts.length) return undefined;
+    const targetParts = baseParts.slice(0, baseParts.length - upLevels);
+    const modTail = dotMatch[2] ? dotMatch[2].split('.').filter(Boolean) : [];
+    normalized = normalizePosixSegments(targetParts.concat(modTail));
+  } else {
+    return undefined;
+  }
+  if (!normalized) return undefined;
+
+  const probes = [normalized];
+  if (/\.(?:js|jsx|mjs|cjs)$/iu.test(normalized)) {
+    const stem = normalized.replace(/\.(?:js|jsx|mjs|cjs)$/iu, '');
+    for (const ext of ['.ts', '.tsx', '.mts', '.cts', '.ets']) probes.push(`${stem}${ext}`);
+  }
+  for (const ext of WORKSPACE_IMPORT_EXTENSIONS) {
+    probes.push(`${normalized}${ext}`);
+  }
+  for (const idxFile of WORKSPACE_INDEX_FILES) {
+    probes.push(`${normalized}${idxFile}`);
+  }
+  if (/\.pyi?$/iu.test(fromClean)) {
+    probes.push(`${normalized}/__init__.py`);
+  }
+
+  for (const probe of probes) {
+    if (candidatePathsSet.has(probe)) return probe;
+  }
+  return undefined;
+}
+
+const escapeRegexLocal = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+const PURE_COMMENT_LINE_RE = /^(?:\/\/|#(?![\[!])|\/\*|\*(?:\s|$|\/)|<!--)/u;
+
+/**
+ * Locate identifier-bounded occurrences of `symbolName` in a single source
+ * file, skipping pure comment lines and classifying each 1-based line as
+ * `definition`, `import`, or `call_or_ref` via extractCodeStructure().
+ */
+export function classifySymbolOccurrencesInContent(content, symbolName, filePath = '', { maxHits = 20 } = {}) {
+  const symbol = String(symbolName ?? '').trim();
+  const text = String(content ?? '');
+  if (!symbol || !text || !/^[A-Za-z0-9_$.]+$/u.test(symbol)) return [];
+  const safeMax = Math.max(1, Math.min(100, Math.trunc(maxHits) || 20));
+  const needleRe = new RegExp(`(?<![A-Za-z0-9_$])${escapeRegexLocal(symbol)}(?![A-Za-z0-9_$])`, 'u');
+  if (!needleRe.test(text)) return [];
+
+  const structure = extractCodeStructure(text, filePath, { maxSymbols: 200, maxImports: 80 });
+  const defLines = new Set();
+  for (const sym of structure.symbols) {
+    if (sym?.name === symbol && sym.kind !== 'export' && Number.isInteger(sym.line)) {
+      defLines.add(sym.line);
+    }
+  }
+  const importLines = new Set();
+  for (const imp of structure.imports) {
+    if (Number.isInteger(imp?.line)) importLines.add(imp.line);
+  }
+
+  const lines = text.split(/\r?\n/u);
+  const hits = [];
+  for (let i = 0; i < lines.length && hits.length < safeMax; i += 1) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (!trimmed || PURE_COMMENT_LINE_RE.test(trimmed)) continue;
+    if (!needleRe.test(raw)) continue;
+    const lineNum = i + 1;
+    let kind = 'call_or_ref';
+    if (defLines.has(lineNum)) {
+      kind = 'definition';
+    } else if (importLines.has(lineNum) || /^(?:import|export\s+(?:type\s+)?\{[^}]*\}\s+from|from\s+\S+\s+import|use\s+)/u.test(trimmed)) {
+      kind = 'import';
+    }
+    hits.push({
+      line: lineNum,
+      kind,
+      preview: cleanInline(trimmed, 160)
+    });
+  }
+  return hits;
+}

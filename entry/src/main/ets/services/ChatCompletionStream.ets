@@ -51,14 +51,20 @@ interface CompletionFrame {
 
 export interface InputTokenDetails {
   cached_tokens?: number;
+  cache_read_tokens?: number;
+  cache_read_input_tokens?: number;
 }
 
 interface ChatUsage {
   prompt_tokens?: number;
+  input_tokens?: number;
   completion_tokens?: number;
+  output_tokens?: number;
   prompt_tokens_details?: InputTokenDetails;
   prompt_cache_hit_tokens?: number;
   prompt_cache_miss_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
 }
 
 export const MAX_TOOL_CALLS_PER_ROUND: number = 64;
@@ -162,9 +168,22 @@ export class ChatCompletionStream extends ModelEventStream {
     const data = JSON.parse(payload) as CompletionFrame;
     if (!data || data.error) { throw new Error('模型服务返回了错误，任务未完成。'); }
     if (data.usage) {
-      const cached = data.usage.prompt_tokens_details?.cached_tokens ?? data.usage.prompt_cache_hit_tokens;
-      const cacheReported = cached !== undefined || typeof data.usage.prompt_cache_miss_tokens === 'number';
-      this.usage = reportedUsage(data.usage.prompt_tokens, data.usage.completion_tokens, cached, cacheReported);
+      let totalInput: number | undefined = data.usage.prompt_tokens;
+      const cacheRead: number | undefined = data.usage.prompt_tokens_details?.cached_tokens ??
+        data.usage.prompt_tokens_details?.cache_read_tokens ??
+        data.usage.prompt_tokens_details?.cache_read_input_tokens ??
+        data.usage.prompt_cache_hit_tokens ??
+        data.usage.cache_read_input_tokens;
+      const cacheCreate: number | undefined = data.usage.cache_creation_input_tokens;
+      if (totalInput === undefined &&
+        typeof data.usage.input_tokens === 'number' &&
+        (cacheRead !== undefined || cacheCreate !== undefined)) {
+        totalInput = data.usage.input_tokens + (cacheRead ?? 0) + (cacheCreate ?? 0);
+      }
+      const cacheReported: boolean = cacheRead !== undefined ||
+        cacheCreate !== undefined ||
+        typeof data.usage.prompt_cache_miss_tokens === 'number';
+      this.usage = reportedUsage(totalInput, data.usage.completion_tokens ?? data.usage.output_tokens, cacheRead, cacheReported);
     }
     const choices = data.choices;
     if (!Array.isArray(choices) || !choices.length) { return; }

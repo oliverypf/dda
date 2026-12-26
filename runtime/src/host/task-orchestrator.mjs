@@ -46,6 +46,7 @@ import { createTaskSafetyPrecheck } from '../task-safety-precheck.mjs';
 import { assembleCheckpointContext, assembleMemoryContext, assembleThreadConversationContext, assembleTrajectoryContext, extractPriorRunToolObservations } from '../context-assembler.mjs';
 import { buildAvailableSkillsCatalogText, discoverProjectInstructionContext, discoverWorkspaceSkills } from '../project-context.mjs';
 import { groundPromptAgainstWorkspace } from '../prompt-grounding.mjs';
+import { analyzeUserIntent, renderIntentBrief, requestsImprovementOrCodeChange } from '../intent-understanding.mjs';
 import { createMemoryJournal } from '../memory-journal.mjs';
 import { createJournalContextPort } from '../journal-context-port.mjs';
 import { listKnowledgeSlugs } from '../memory-tools.mjs';
@@ -100,6 +101,18 @@ import { createControlKernel } from '../../../packages/harness-core/src/control-
 import { HARNESS_ASYNC_EVENT_KINDS } from '../../../packages/harness-model/src/index.mjs';
 
 
+
+const COMPATIBLE_CACHE_PROFILES = new Set([
+  EXECUTION_PROFILE_READONLY,
+  EXECUTION_PROFILE_RESEARCH,
+  EXECUTION_PROFILE_FULL
+]);
+
+export const areCompatibleCacheProfiles = (priorProfileId, nextProfileId) => (
+  Boolean(priorProfileId && nextProfileId)
+  && (priorProfileId === nextProfileId
+    || (COMPATIBLE_CACHE_PROFILES.has(priorProfileId) && COMPATIBLE_CACHE_PROFILES.has(nextProfileId)))
+);
 
 export async function runTask() {
   const eventOutput = currentEventOutput();
@@ -1014,6 +1027,16 @@ export async function runTask() {
     maxTurns: 8,
     maxChars: 14000
   });
+  const initialIntentAnalysis = analyzeUserIntent({
+    prompt: effectiveOriginalGoal,
+    priorTurns: priorConversationTurns,
+    priorAssistantText: conversationContext.priorAssistantText ?? '',
+    recentThreadContext: conversationContext.recentCompactSummary ?? '',
+    recentModifiedPaths: conversationContext.recentModifiedPaths ?? [],
+    recentPaths: conversationContext.recentPaths ?? [],
+    recentDirectories: conversationContext.recentDirectories ?? [],
+    workspaceName: requestedWorkspace ? basename(requestedWorkspace) : ''
+  });
   const effectiveRecentDirectories = (() => {
     const dirs = activeContinuationMode && Array.isArray(activeInterruptedContinuation?.handoffSummary?.directories)
       ? [...activeInterruptedContinuation.handoffSummary.directories, ...conversationContext.recentDirectories]
@@ -1364,6 +1387,12 @@ export async function runTask() {
     emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'BUILD_TEST_EXECUTION_REQUIRED' });
   } else if (requiresDeliverableCreation) {
     emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'DELIVERABLE_CREATION_REQUIRED' });
+  } else if (requestsImprovementOrCodeChange(effectiveOriginalGoal, {
+    recentThreadContext: effectiveRecentCompactSummary,
+    priorAssistantText: conversationContext.priorAssistantText ?? ''
+  })) {
+    executionProfileId = EXECUTION_PROFILE_FULL;
+    emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'CODE_CHANGE_OR_IMPROVEMENT_REQUIRED' });
   } else if (isSkillManagementPrompt(prompt)) {
     emitEvent('execution_profile.selected', { executionProfileId, source: 'rule', reasonCode: 'SKILL_MANAGEMENT_REQUIRED' });
   } else if (isCouncilManagementPrompt(prompt)) {
@@ -1683,11 +1712,15 @@ export async function runTask() {
     ...(wired.loadedUserCouncilManifests ?? []),
     ...(workspaceSkillsResult.manifest ? [workspaceSkillsResult.manifest] : [])
   ];
+  const workflowRecentThreadContext = [
+    effectiveRecentCompactSummary,
+    conversationContext.priorAssistantText ? `prior_assistant=${conversationContext.priorAssistantText.replace(/[\r\n]+/gu, ' ').slice(0, 360)}` : ''
+  ].filter(Boolean).join(' | ');
   const roleWorkflows = resolveRoleWorkflows({
     manifests: allRoleManifests,
     bindings: modelConfig.roleBindings ?? {},
     prompt,
-    recentThreadContext: effectiveRecentCompactSummary,
+    recentThreadContext: workflowRecentThreadContext,
     toolNames: new Set(toolRegistry.list().map((tool) => tool.name)),
     workspaceEntries: snapshot?.entries ?? []
   });
@@ -1703,9 +1736,23 @@ export async function runTask() {
         workspace,
         snapshot,
         recentDirectories: effectiveRecentDirectories,
-        recentPaths: conversationContext.recentPaths ?? []
+        recentPaths: conversationContext.recentPaths ?? [],
+        recentModifiedPaths: conversationContext.recentModifiedPaths ?? [],
+        isAnaphoricFollowup: initialIntentAnalysis.isAnaphoricFollowup
       })
     : { text: '', resolvedPaths: [], ambiguousMatches: [] };
+  const intentAnalysis = analyzeUserIntent({
+    prompt: effectiveOriginalGoal,
+    priorTurns: priorConversationTurns,
+    priorAssistantText: conversationContext.priorAssistantText ?? '',
+    recentThreadContext: effectiveRecentCompactSummary,
+    recentModifiedPaths: conversationContext.recentModifiedPaths ?? [],
+    recentPaths: conversationContext.recentPaths ?? [],
+    recentDirectories: effectiveRecentDirectories,
+    workspaceName: requestedWorkspace ? basename(requestedWorkspace) : '',
+    ambiguousMatches: promptGrounding.ambiguousMatches ?? []
+  });
+  const intentBriefText = renderIntentBrief(intentAnalysis);
   const projectInstructions = (snapshot?.granted && executionProfileId !== EXECUTION_PROFILE_LOOKUP)
     ? await discoverProjectInstructionContext(workspace, {
         targetPaths: promptGrounding.resolvedPaths
@@ -2028,6 +2075,12 @@ export async function runTask() {
             ? [activeInterruptedContinuation.originalGoal]
             : [])
         ];
+        let initialStepWorkspaceDeferred = Boolean(snapshot.deferred);
+        const canonicalWorkspaceId = (p) => (typeof p === 'string' && p.trim()
+          ? (process.platform === 'win32'
+            ? resolve(p.trim()).replaceAll('\\', '/').toLowerCase()
+            : resolve(p.trim()).replaceAll('\\', '/'))
+          : '');
         let reusablePriorPrefix;
         let prefixSnapshotChanged = false;
         let workspaceDeltaHint = '';
@@ -2110,12 +2163,21 @@ export async function runTask() {
           if (latestSucceededPrior) {
             const candidate = await readRunPrefixState(attachmentStorePath, latestSucceededPrior.runId);
             const sameModel = candidate?.model === modelConfig.model;
-            const sameProfile = candidate?.executionProfileId === stepProfile;
+            const sameProfile = areCompatibleCacheProfiles(candidate?.executionProfileId, stepProfile);
             const sameAccess = candidate?.filesystemAccess === currentFilesystemAccess;
-            const sameWorkspace = candidate?.workspaceDeferred === Boolean(snapshot.deferred)
-              && (snapshot.deferred ? true : candidate?.workspaceRoot === workspaceRoot);
+            const currentEffectiveRoot = workspaceRoot || requestedWorkspace || '';
+            const candidateRootNorm = canonicalWorkspaceId(candidate?.workspaceRoot);
+            const currentRootNorm = canonicalWorkspaceId(currentEffectiveRoot);
+            const sameWorkspaceRoot = candidateRootNorm === currentRootNorm;
+            const compatibleWorkspaceMode = candidate?.workspaceDeferred === Boolean(snapshot.deferred)
+              || (candidate?.workspaceDeferred === true && Boolean(snapshot.granted) && !snapshot.deferred);
+            const sameWorkspace = sameWorkspaceRoot && compatibleWorkspaceMode;
             if (candidate && sameModel && sameProfile && sameAccess && sameWorkspace) {
               reusablePriorPrefix = candidate;
+              const openedAfterDeferredTurn = candidate.workspaceDeferred === true && Boolean(snapshot.granted) && !snapshot.deferred;
+              const workspaceOpenedHint = openedAfterDeferredTurn
+                ? `HOST_WORKSPACE_OPENED: Workspace "${snapshot.rootLabel}" is now open (${snapshot.entries?.length ?? 0} indexed entries, snapshot=${snapshot.snapshotDigest}).`
+                : '';
               prefixSnapshotChanged = !snapshot.deferred
                 && Boolean(candidate.snapshotDigest)
                 && candidate.snapshotDigest !== snapshot.snapshotDigest;
@@ -2154,7 +2216,12 @@ export async function runTask() {
                 const detail = changed.length > 0
                   ? changed.join(', ')
                   : 'snapshot digest changed since previous turn';
-                workspaceDeltaHint = `HOST_WORKSPACE_DELTA: Workspace files changed since the previous turn (${detail}). Re-read any modified file before patching; earlier digests for modified paths are stale.`.slice(0, 1200);
+                workspaceDeltaHint = [
+                  workspaceOpenedHint,
+                  `HOST_WORKSPACE_DELTA: Workspace files changed since the previous turn (${detail}). Re-read any modified file before patching; earlier digests for modified paths are stale.`
+                ].filter(Boolean).join('\n').slice(0, 1200);
+              } else if (workspaceOpenedHint) {
+                workspaceDeltaHint = workspaceOpenedHint.slice(0, 1200);
               }
             }
           }
@@ -2163,7 +2230,7 @@ export async function runTask() {
           ? `Recent directories inspected in this thread (newest first): ${effectiveRecentDirectories.join(', ')}`
           : undefined;
         const turnDeltaContext = (reusablePriorPrefix || resumedInterruptedMessages)
-          ? [workspaceDeltaHint, promptGrounding.text, recentDirectoriesHint, clarificationNote, gitCommitScopeContext || undefined, taskContextText, pitfallContext, memoryContext.text, planContinueHostNote || undefined]
+          ? [workspaceDeltaHint, intentBriefText, promptGrounding.text, recentDirectoriesHint, clarificationNote, gitCommitScopeContext || undefined, taskContextText, pitfallContext, memoryContext.text, planContinueHostNote || undefined]
               .filter(Boolean).join('\n\n').slice(0, 12000)
           : '';
         const activePriorMessages = resumedInterruptedMessages ?? reusablePriorPrefix?.messages;
@@ -2176,6 +2243,8 @@ export async function runTask() {
           ...(projectInstructions.text ? { projectInstructionsText: projectInstructions.text } : {}),
           ...(availableSkillsCatalogText ? { availableSkillsCatalogText } : {}),
           ...(promptGrounding.text ? { promptGroundingText: promptGrounding.text } : {}),
+          ...(intentBriefText ? { intentBriefText } : {}),
+          ...(conversationContext.priorAssistantText ? { priorAssistantContext: conversationContext.priorAssistantText } : {}),
           originalGoal: effectiveOriginalGoal,
           stepObjective: step.summary,
           prompt: stepPrompt,
@@ -2185,6 +2254,7 @@ export async function runTask() {
           ...(activePriorMessages ? {
             priorMessages: activePriorMessages,
             turnDeltaContext,
+            ...(reusablePriorPrefix?.system ? { priorSystem: reusablePriorPrefix.system } : {}),
             ...(resumedInterruptedContinuationPrompt ? { interruptedContinuationPrompt: resumedInterruptedContinuationPrompt } : {})
           } : {}),
           ...(activePriorToolNames.length > 0 ? { priorActiveToolNames: activePriorToolNames } : {}),
@@ -2201,6 +2271,9 @@ export async function runTask() {
           ...(modelConfig.modelContextLimits ? { modelContextLimits: modelConfig.modelContextLimits } : {}),
           ...(modelConfig.reasoningEffort ? { reasoningEffort: modelConfig.reasoningEffort } : {}),
           ...(maxCost !== undefined ? { maxCost } : {}),
+          consumeSubagentNotifications: () => subagentCoordinator?.consumeNotifications?.() ?? [],
+          hasPendingSubagents: () => Boolean(subagentCoordinator?.hasPending?.()),
+          awaitPendingSubagents: (opts) => subagentCoordinator?.awaitPending?.(opts),
           requiresWorkspaceMutation: stepRequiresMutation,
           taskClass: currentTaskClass,
           executionProfile: stepProfile,
@@ -2230,6 +2303,7 @@ export async function runTask() {
               return { allow: true };
             }
             if (call.name === 'subagent.wait' || call.name === 'subagent.followup' || call.name === 'subagent.interrupt'
+              || call.name === 'subagent.status' || call.name === 'subagent.define_role'
               || call.name === 'council.convene' || call.name === 'council.read_transcript'
               || call.name === 'council.list' || call.name === 'council.get'
               || call.name === 'memory.search' || call.name === 'memory.list' || call.name === 'memory.get'
@@ -2242,7 +2316,7 @@ export async function runTask() {
               return { allow: true };
             }
             if (call.name === 'subagent.integrate') {
-              if (readOnlyStep && call.request?.action === 'merge') {
+              if (readOnlyStep && (call.request?.action === 'merge' || call.request?.action === 'merge_batch')) {
                 return {
                   allow: false,
                   errorCode: 'SUBAGENT_WRITE_FORBIDDEN_IN_READONLY',
@@ -2266,7 +2340,18 @@ export async function runTask() {
                   nextAction: 'REVISE_CLARIFICATION_OPTIONS'
                 };
               }
+              if ((promptGrounding.ambiguousMatches?.length ?? 0) > 0 && !intentAnalysis.directExecuteRequested) {
+                emitEvent('decision.clarification_reviewed', {
+                  id: call.id, stepId: step.stepId, allow: true, source: 'rule', reasonCode: 'AMBIGUOUS_TARGET_GROUNDING'
+                });
+                return { allow: true };
+              }
               if (!question || !decisionExplicitlyConfigured || decisionConfig?.enabled !== true) return { allow: true };
+              const clarifyObsParts = [];
+              if (conversationContext.recentCompactSummary) clarifyObsParts.push(`Prior thread context: ${conversationContext.recentCompactSummary}`);
+              if ((promptGrounding.ambiguousMatches?.length ?? 0) > 0) {
+                clarifyObsParts.push(`Host-detected ambiguous matches: ${promptGrounding.ambiguousMatches.map((m) => `${m.ref}->${m.candidates.join('/')}`).join('; ')}`);
+              }
               const review = await decisionEngine.decideActionGate({
                 signal: taskAbortController.signal,
                 state: {
@@ -2282,10 +2367,10 @@ export async function runTask() {
                     stepId: step.stepId,
                     attempt
                   },
-                  ...(conversationContext.recentCompactSummary ? {
+                  ...(clarifyObsParts.length > 0 ? {
                     observation: {
                       status: 'PENDING',
-                      summary: `Prior thread context: ${conversationContext.recentCompactSummary}`
+                      summary: clarifyObsParts.join(' | ').slice(0, 800)
                     }
                   } : {}),
                   evidence: actionDecisionEvidence([...previousActions, ...verificationActions], { includeReadPaths: true })
@@ -3958,9 +4043,10 @@ export async function runTask() {
         model: modelConfig.model,
         executionProfileId,
         filesystemAccess: completedAccess === 'FULL_ACCESS' ? 'USER_FILESYSTEM' : 'WORKSPACE',
-        workspaceDeferred: Boolean(snapshot.deferred),
-        workspaceRoot,
+        workspaceDeferred: Boolean(executionOutcome.result.initialWorkspaceDeferred ?? deferredWorkspace),
+        workspaceRoot: workspaceRoot || requestedWorkspace || '',
         snapshotDigest: snapshot.snapshotDigest,
+        system: executionOutcome.result.system,
         systemDigest: executionOutcome.result.systemDigest,
         activeToolNames: executionOutcome.result.activeToolNames,
         modifiedPaths: writtenInRun,

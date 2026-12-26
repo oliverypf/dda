@@ -97,7 +97,7 @@ const tryReclaimStaleSlot = async (slotPath, staleMs) => {
 
 const noopRelease = async () => {};
 
-const DEFAULT_MODEL_MAX_CONCURRENCY = 4;
+const DEFAULT_MODEL_MAX_CONCURRENCY = 8;
 const MAX_RATE_LIMIT_COOLDOWN_MS = 60_000;
 
 const readCooldownRemainingMs = async (slotDir) => {
@@ -158,8 +158,8 @@ export async function noteModelRateLimit(endpoint, waitMs, options = {}) {
 
 export const resolveModelMaxConcurrency = (options = {}) => (
   options.maxConcurrency !== undefined
-    ? clampInt(options.maxConcurrency, DEFAULT_MODEL_MAX_CONCURRENCY, { min: 0, max: 16 })
-    : clampInt(process.env.DDA_MODEL_MAX_CONCURRENCY, DEFAULT_MODEL_MAX_CONCURRENCY, { min: 0, max: 16 })
+    ? clampInt(options.maxConcurrency, DEFAULT_MODEL_MAX_CONCURRENCY, { min: 0, max: 24 })
+    : clampInt(process.env.DDA_MODEL_MAX_CONCURRENCY, DEFAULT_MODEL_MAX_CONCURRENCY, { min: 0, max: 24 })
 );
 
 /**

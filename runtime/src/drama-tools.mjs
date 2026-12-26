@@ -839,6 +839,80 @@ export function normalizeDramaPatchInput(rawInput) {
   return changed ? { ...rawInput, ops } : rawInput;
 }
 
+const DRAMA_BUILD_PROMPT_SCHEMA = {
+  type: 'object',
+  required: ['path', 'spec'],
+  additionalProperties: false,
+  properties: {
+    path: { type: 'string', description: 'Output .mp4, .webm, or .html path relative to workspace root.' },
+    htmlPath: { type: 'string' },
+    srtPath: { type: 'string' },
+    writeHtml: { type: 'boolean' },
+    writeSrt: { type: 'boolean' },
+    voiceMode: { type: 'string', enum: ['auto', 'offline', 'neural', 'tts', 'silent'] },
+    voiceProvider: { type: 'string', enum: ['auto', 'offline', 'edge', 'openai'] },
+    theme: { type: 'string', enum: [...DRAMA_THEME_IDS] },
+    visualStyle: { type: 'string', enum: [...DRAMA_VISUAL_STYLES] },
+    dramaMode: { type: 'string', enum: [...DRAMA_MODES] },
+    imageMode: { type: 'string', enum: ['auto', 'ai', 'illustrated', 'off'] },
+    generateCharacterSheets: { type: 'string', enum: ['auto', 'on', 'off'] },
+    useCharacterBible: { type: 'boolean' },
+    lockCharacterBible: { type: 'boolean' },
+    saveToCharacterBible: { type: 'boolean' },
+    characterBiblePath: { type: 'string' },
+    aspectRatio: { type: 'string', enum: ['16:9', '9:16'] },
+    targetDurationSec: { type: 'number', minimum: 20, maximum: 240 },
+    verify: { type: 'boolean' },
+    overwrite: { type: 'boolean' },
+    spec: {
+      type: 'object',
+      required: ['title', 'scenes'],
+      additionalProperties: true,
+      description: 'Screenplay JSON: title, subtitle?, tagline?, cliffhanger?, aspectRatio?, theme?, visualStyle?, dramaMode?, genre?, fps?, targetDurationSec?, bgmMood?/bgm?, introCard?, endCard?, characterIds?, characters[] ({ id, name?, role?, type?, gender?, voice?, hairStyle?, outfit?, appearance?, seed?, desire?, flawOrStance?, voiceHabit? }), scenes[] ({ id?, title, dramaticGoal?, location?, timecode?, setting?, mood?, bgm?, transition?, imagePrompt?, imagePath?, prop?, chapterCard?, beats[] ({ speaker, target?, text, emotion?, action?, blocking?, shot?, camera?, sfx?, callout?, impactText?, interrupt?, emphasis?, subtext?, propUpdate?, pauseAfterSec? }) }).'
+    }
+  }
+};
+
+const DRAMA_PATCH_PROMPT_SCHEMA = {
+  type: 'object',
+  required: ['path', 'ops'],
+  additionalProperties: false,
+  properties: {
+    path: { type: 'string', description: 'Workspace-relative .mp4, .webm, or .html drama path built earlier.' },
+    ops: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 24,
+      description: 'Ordered patch ops (1-based scene/beat indices).',
+      items: {
+        type: 'object',
+        required: ['op'],
+        additionalProperties: false,
+        properties: {
+          op: { type: 'string', enum: ['update_scene', 'replace_scene', 'insert_scene', 'remove_scene', 'update_beat', 'insert_beat', 'remove_beat', 'update_character', 'update_meta'] },
+          scene: { type: 'integer', minimum: 1, maximum: 24 },
+          beat: { type: 'integer', minimum: 1, maximum: 24 },
+          index: { type: 'integer', minimum: 1, maximum: 25 },
+          characterId: { type: 'string' },
+          sceneData: { type: 'object', additionalProperties: true },
+          beatData: { type: 'object', additionalProperties: true },
+          characterData: { type: 'object', additionalProperties: true },
+          meta: { type: 'object', additionalProperties: true }
+        }
+      }
+    },
+    voiceMode: { type: 'string', enum: ['auto', 'offline', 'neural', 'tts', 'silent'] },
+    voiceProvider: { type: 'string', enum: ['auto', 'offline', 'edge', 'openai'] },
+    imageMode: { type: 'string', enum: ['auto', 'ai', 'illustrated', 'off'] },
+    generateCharacterSheets: { type: 'string', enum: ['auto', 'on', 'off'] },
+    regenerateScenes: { type: 'array', items: { type: 'integer', minimum: 1, maximum: MAX_DRAMA_SCENES } },
+    saveToCharacterBible: { type: 'boolean' },
+    characterBiblePath: { type: 'string' },
+    overwrite: { type: 'boolean' },
+    verify: { type: 'boolean' }
+  }
+};
+
 export function registerDramaTools(registry, {
   leaseProvider,
   monitor,
@@ -1428,6 +1502,7 @@ export function registerDramaTools(registry, {
       'Always prefer drama.build over hand-writing static chat-bubble HTML or slow Playwright screenshot scripts whenever creating a short drama, explainer, or promo video. For targeted follow-up edits in this run, use drama.patch.'
     ].join(' '),
     inputSchema: dramaBuildInputSchema,
+    promptSchema: DRAMA_BUILD_PROMPT_SCHEMA,
     normalizeInput: normalizeDramaBuildInput,
     readOnly: false,
     metadata: {
@@ -1472,6 +1547,7 @@ export function registerDramaTools(registry, {
     name: 'drama.patch',
     description: 'Apply targeted incremental scene/beat/character/meta edits (update_scene, replace_scene, insert_scene, remove_scene, update_beat, insert_beat, remove_beat, update_character, update_meta) to a short drama built earlier in this run or in a prior run (automatically recovering the screenplay and cached voice clips from the companion .html master). Scene and beat indices are 1-based.',
     inputSchema: dramaPatchInputSchema,
+    promptSchema: DRAMA_PATCH_PROMPT_SCHEMA,
     normalizeInput: normalizeDramaPatchInput,
     readOnly: false,
     metadata: {

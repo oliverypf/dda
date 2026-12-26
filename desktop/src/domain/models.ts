@@ -205,12 +205,16 @@ export type SubAgentState = 'STARTING' | 'RUNNING' | 'WAITING' | 'SKIPPED' | 'SU
 
 export interface SubAgentReadModel {
   agentId: string;
+  runId?: string;
   name: string;
+  role?: string;
   task: string;
   state: SubAgentState;
   startedAtMs: number;
   updatedAtMs: number;
   mode?: 'readonly' | 'workspace_write';
+  isolation?: 'worktree' | 'shared_scoped' | 'readonly';
+  dependsOn?: string[];
   worktreeBranch?: string;
   changedFilesCount?: number;
   toolCallsCount?: number;
@@ -221,6 +225,7 @@ export interface SubAgentReadModel {
   currentTool?: string;
   errorCode?: string;
   integrated?: boolean;
+  summaryPreview?: string;
   runtimeRole?: string;
   runtimeRunId?: string;
   executionKind?: 'MODEL' | 'RULE' | 'SYSTEM';
@@ -1382,6 +1387,31 @@ export interface TaskDiagnosticRsiSummaryResponse {
   summaryMarkdown?: string;
 }
 
+export interface TaskDiagnosticFirstFailureAnchor {
+  runId: string;
+  sequence?: number;
+  kind?: string;
+  tool?: string;
+  taxonomy?: string;
+  errorCode?: string;
+  summary: string;
+}
+
+export interface TaskDiagnosticQualityDeduction {
+  code: string;
+  points: number;
+  reason: string;
+}
+
+export interface TaskDiagnosticQualitySummary {
+  score: number;
+  grade: 'EXCELLENT' | 'GOOD' | 'FAIR' | 'NEEDS_IMPROVEMENT';
+  groundingChecked: boolean;
+  groundingOk: boolean;
+  repairFollowupUsed?: boolean;
+  deductions?: TaskDiagnosticQualityDeduction[];
+}
+
 export interface TaskDiagnosticPreview {
   ok: boolean;
   threadId?: string;
@@ -1391,6 +1421,12 @@ export interface TaskDiagnosticPreview {
   totalHardFailures: number;
   warnings: string[];
   preliminarySignals: TaskDiagnosticSignal[];
+  firstFailureAnchor?: TaskDiagnosticFirstFailureAnchor;
+  evidenceAssessment?: {
+    level?: 'CONFIRMED' | 'PARTIAL' | 'INSUFFICIENT' | 'NONE';
+    canAssertCodeFixable?: boolean;
+  };
+  diagnosisQuality?: TaskDiagnosticQualitySummary;
   rsiSuggestions?: TaskDiagnosticRsiSuggestion[];
   rsiShortNote?: string;
   runs: TaskDiagnosticRunSummary[];

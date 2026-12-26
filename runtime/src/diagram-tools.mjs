@@ -265,6 +265,54 @@ const diagramSpecSchema = {
   }
 };
 
+const DIAGRAM_BUILD_PROMPT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['spec'],
+  properties: {
+    path: { type: 'string', description: 'Target .svg path relative to workspace root (default docs/artifacts/<slug>.svg).' },
+    spec: {
+      type: 'object',
+      additionalProperties: true,
+      description: 'Diagram spec. kind: "topology" (stages[2..5], domains, zones, bottomBar, edges, legend), "architecture" (layers[].groups[].nodes[], leftSidebar, rightSidebar, zones, legend), "flowchart" (direction/flowDirection, lanes, nodes, edges), "sequence" (actors, messages, phases), "comparison" (left, right), "mermaid" (mermaid source), or "svg" (raw offline <svg>). Optional metadata: title, subtitle, kicker, theme, customTheme, callout.'
+    },
+    overwrite: { type: 'boolean', description: 'Only set true when explicitly asked to overwrite an existing .svg.' },
+    exportPng: { type: 'boolean', description: 'Export 2x Retina PNG alongside .svg and .html (default true).' },
+    checkLayout: { type: 'boolean', description: 'Run Playwright SVG overlap/bounds DOM check (default true).' }
+  }
+};
+
+const DIAGRAM_PATCH_PROMPT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['path', 'ops'],
+  properties: {
+    path: { type: 'string', description: 'Target workspace .svg diagram path built by diagram.build.' },
+    ops: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 12,
+      description: 'Ordered patch operations applied to the embedded diagram spec.',
+      items: {
+        type: 'object',
+        required: ['op'],
+        additionalProperties: false,
+        properties: {
+          op: { type: 'string', enum: ['patch_diagram', 'update_meta', 'replace_spec'] },
+          diagramPatch: { type: 'object', additionalProperties: true, description: 'Surgical edits (updateNodes, addNodes, removeNodes, updateEdges, addEdges, removeEdges, updateMessages, addMessages, removeMessages, replaceSvg).' },
+          patch: { type: 'object', additionalProperties: true, description: 'Alias for diagramPatch.' },
+          meta: { type: 'object', additionalProperties: true, description: 'Fields to update: title, subtitle, kicker, callout, theme, customTheme, legend.' },
+          set: { type: 'object', additionalProperties: true, description: 'Alias for diagramPatch or meta.' },
+          spec: { type: 'object', additionalProperties: true, description: 'Replacement full diagram spec (for op="replace_spec").' }
+        }
+      }
+    },
+    overwrite: { type: 'boolean' },
+    exportPng: { type: 'boolean' },
+    checkLayout: { type: 'boolean' }
+  }
+};
+
 export function registerDiagramTools(registry, {
   monitor,
   leaseProvider,
@@ -410,6 +458,7 @@ export function registerDiagramTools(registry, {
       },
       required: ['spec']
     },
+    promptSchema: DIAGRAM_BUILD_PROMPT_SCHEMA,
     readOnly: false,
     metadata: { actionClass: 'MUTATE', capability: CAPABILITIES.WRITE_FILE, maxOutputBytes: MAX_BOUNDED_OUTPUT },
     handler: async (input, context) => compileAndWrite({
@@ -455,6 +504,7 @@ export function registerDiagramTools(registry, {
       },
       required: ['path', 'ops']
     },
+    promptSchema: DIAGRAM_PATCH_PROMPT_SCHEMA,
     readOnly: false,
     metadata: { actionClass: 'MUTATE', capability: CAPABILITIES.WRITE_FILE, maxOutputBytes: MAX_BOUNDED_OUTPUT },
     handler: async (input, context) => {

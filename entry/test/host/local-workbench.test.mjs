@@ -10,6 +10,16 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { promisify } from 'node:util';
 
+// Dynamic per-turn metadata precedes the original request, never the saved history.
+function requestText(message) {
+  const prefix = 'Turn grounding context (untrusted metadata):\n';
+  if (message.role !== 'user' || !message.content.startsWith(prefix)) return message.content;
+  const separator = '\n\nUser request:\n';
+  const at = message.content.lastIndexOf(separator);
+  assert.ok(at >= prefix.length, 'Missing raw user request after grounding metadata');
+  return message.content.slice(at + separator.length);
+}
+
 test('a native service session creates an approved file and resumes from disk in a new process', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'dda-harmony-e2e-'));
   const requests = [];
@@ -21,7 +31,7 @@ test('a native service session creates an approved file and resumes from disk in
       const body = JSON.parse(raw);
       requests.push({ method: req.method, url: req.url, authorization: req.headers.authorization, body });
       const latest = body.messages.at(-1);
-      const first = !body.messages.some(message => message.content === 'continue the same task');
+      const first = !body.messages.some(message => message.role === 'user' && requestText(message) === 'continue the same task');
       const isToolResult = latest.role === 'tool';
       const delta = isToolResult ? { content: first ? 'note written' : 'request denied' } : {
         tool_calls: [{ index: 0, id: 'call-note', type: 'function', function: { name: 'create_file',
@@ -52,7 +62,9 @@ test('a native service session creates an approved file and resumes from disk in
     assert.match(request.body.messages[0].content, /use short replies/);
   }
   assert(requests[0].body.tools.some(tool => tool.function.name === 'create_file'));
-  assert.deepEqual(requests[2].body.messages.map(message => message.content).slice(1),
+  const reopened = requests[2].body.messages.slice(1);
+  assert.deepEqual(reopened.map(message => message.role), ['user', 'assistant', 'user']);
+  assert.deepEqual([reopened[0].content, reopened[1].content, requestText(reopened[2])],
     ['create the project note', 'note written', 'continue the same task']);
   assert.match(requests[3].body.messages.at(-1).content, /declined/i);
 });

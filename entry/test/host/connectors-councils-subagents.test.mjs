@@ -114,3 +114,147 @@ test('LocalSubagentManager runs in parallel and enforces allowedPathRoots isolat
   assert.match(mgr.integrate([]), /DONE:Reader-1/);
   assert.match(mgr.integrate([]), /DONE:Reader-2/);
 });
+
+test('LocalSubagentManager supports 6-way concurrency, DAG dependsOn, SKIPPED on upstream failure, blackboard, and multi-turn followup history', async () => {
+  const { LocalSubagentManager } = loadArkTS('services/LocalSubagents');
+  const mgr = new LocalSubagentManager();
+
+  // 1) 6-way concurrency across 8 tasks
+  let active = 0;
+  let peak = 0;
+  const wave = await mgr.runParallel(
+    Array.from({ length: 8 }, (_, idx) => ({ id: 'w-' + (idx + 1), label: 'Worker-' + (idx + 1), role: 'researcher', prompt: 'scan ' + idx })),
+    async (rec) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise(r => setTimeout(r, 35));
+      active -= 1;
+      return 'OK:' + rec.id;
+    }
+  );
+  assert.equal(wave.length, 8);
+  assert.ok(peak >= 5, `expected concurrency >= 5 on HarmonyOS LocalSubagentManager, got ${peak}`);
+
+  // 2) DAG dependsOn + SKIPPED propagation
+  let sawUpstream = false;
+  const dag = await mgr.runParallel([
+    { id: 'dep-ok', label: 'Scout OK', prompt: 'scout a' },
+    { id: 'dep-fail', label: 'Scout Fail', prompt: 'scout b' },
+    { id: 'child-ok', label: 'Synth', dependsOn: ['dep-ok'], prompt: 'synthesize' },
+    { id: 'child-skip', label: 'Skip', dependsOn: ['dep-fail'], prompt: 'never run' }
+  ], async (rec) => {
+    if (rec.id === 'dep-fail') { throw new Error('UPSTREAM_BOOM'); }
+    if (rec.id === 'dep-ok') {
+      mgr.shareFinding(rec.id, rec.label, 'api', 'v2-contract');
+      return 'SCOUT_FACT_OK';
+    }
+    if (rec.id === 'child-ok') {
+      sawUpstream = rec.prompt.includes('SCOUT_FACT_OK') && rec.prompt.includes('<upstream_subagent_results>');
+      return 'SYNTH_OK';
+    }
+    return 'UNEXPECTED';
+  });
+  const byId = new Map(dag.map(r => [r.id, r]));
+  assert.equal(byId.get('child-ok').status, 'SUCCEEDED');
+  assert.equal(sawUpstream, true);
+  assert.equal(byId.get('child-skip').status, 'SKIPPED');
+  assert.match(mgr.formatFindingsContext(), /v2-contract/);
+
+  // 3) Multi-turn followup preserves structured messages[]
+  const fu = await mgr.followup('child-ok', 'Refine summary', async (rec) => {
+    assert.ok(rec.messages.length >= 3, 'followup must retain prior user+assistant messages');
+    return 'REFINED_OK';
+  });
+  assert.equal(fu.status, 'SUCCEEDED');
+  assert.equal(fu.output, 'REFINED_OK');
+});
+
+test('HarmonyOS LocalModelTransport subagents execute real scoped read/write tools and enforce allowedPathRoots', async t => {
+  const filesDir = await mkdtemp(join(tmpdir(), 'dda-hm-subtool-'));
+  t.after(() => rm(filesDir, { recursive: true, force: true }));
+  const { LocalWorkspace } = loadArkTS('services/LocalWorkspace');
+  const { LocalModelTransport } = loadArkTS('services/LocalModelTransport');
+  const workspace = new LocalWorkspace({ filesDir });
+  await workspace.initialize();
+  await workspace.createFile('/src/a.txt', 'ALPHA_CONTENT_99');
+  await workspace.createFile('/secret/b.txt', 'SECRET_CONTENT');
+
+  const sseText = (content) => 'data: ' + JSON.stringify({
+    choices: [{ index: 0, delta: { content }, finish_reason: 'stop' }]
+  }) + '\n\ndata: [DONE]\n\n';
+  const sseTool = (id, name, argsStr) => 'data: ' + JSON.stringify({
+    choices: [{
+      index: 0,
+      delta: { tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: argsStr } }] },
+      finish_reason: 'tool_calls'
+    }]
+  }) + '\n\ndata: [DONE]\n\n';
+
+  let parentStep = 0;
+  let subSawAlpha = false;
+  let subWriteBlocked = false;
+  const server = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) { raw += chunk; }
+    const body = JSON.parse(raw);
+    const sys = body.messages[0]?.content ?? '';
+    const toolMsgs = body.messages.filter(m => m.role === 'tool');
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+
+    if (sys.includes('scoped tool-enabled HarmonyOS subagent')) {
+      // Verify recursion tools are stripped from subagent tool schema!
+      const toolNames = (body.tools ?? []).map(tl => tl.function?.name);
+      assert.ok(!toolNames.includes('subagent_run_parallel'));
+      assert.ok(toolNames.includes('read_file'));
+      if (sys.includes('ReaderSub')) {
+        if (toolMsgs.length === 0) {
+          res.end(sseTool('sr1', 'read_file', JSON.stringify({ path: '/src/a.txt' })));
+          return;
+        }
+        subSawAlpha = toolMsgs.some(m => (m.content ?? '').includes('ALPHA_CONTENT_99'));
+        res.end(sseText('READER_DONE'));
+        return;
+      }
+      if (sys.includes('WriterSub')) {
+        if (toolMsgs.length === 0) {
+          res.end(sseTool('sw1', 'create_file', JSON.stringify({ path: '/secret/b.txt', content: 'HACK' })));
+          return;
+        }
+        subWriteBlocked = toolMsgs.some(m => (m.content ?? '').includes('SUBAGENT_PATH_OUT_OF_SCOPE'));
+        res.end(sseText('WRITER_BLOCKED_DONE'));
+        return;
+      }
+    }
+
+    parentStep += 1;
+    if (parentStep === 1) {
+      res.end(sseTool('p1', 'subagent_run_parallel', JSON.stringify({
+        tasks: [
+          { id: 'r1', label: 'ReaderSub', prompt: 'Read /src/a.txt', readOnly: true },
+          { id: 'w1', label: 'WriterSub', prompt: 'Try write /secret/b.txt', readOnly: false, targetPaths: ['/src/a.txt'] }
+        ]
+      })));
+      return;
+    }
+    res.end(sseText('PARENT_COMPLETE'));
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({
+    baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
+    model: 'gpt-4o',
+    apiKey: '',
+    accessMode: 'FULL_ACCESS',
+    maxHttpRetries: 0
+  });
+  await transport.connect(() => {});
+  const thread = await transport.startThread();
+  transport.prepareTurn([], '', []);
+  await transport.sendTurn(thread, 'run parallel subagents');
+
+  assert.equal(subSawAlpha, true, 'HarmonyOS subagent must execute real read_file tool');
+  assert.equal(subWriteBlocked, true, 'HarmonyOS write subagent must enforce allowedPathRoots');
+  assert.equal(await workspace.read('/secret/b.txt'), 'SECRET_CONTENT');
+});

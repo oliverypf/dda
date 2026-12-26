@@ -103,6 +103,13 @@ export struct ProjectPickerSheet {
   }
 
   build() {
+    Scroll() {
+      this.projectChoices();
+    }.width('100%').constraintSize({ maxHeight: 580 }).scrollBar(BarState.Auto);
+  }
+
+  @Builder
+  private projectChoices() {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
         Column({ space: 2 }) {
@@ -172,7 +179,8 @@ export struct ProjectPickerSheet {
             }, (proj: StoredProject) => proj.id);
           }
         }.width('100%').alignItems(HorizontalAlign.Start);
-      }.width('100%').constraintSize({ maxHeight: 220 }).scrollBar(BarState.Auto);
+      }.width('100%').constraintSize({ maxHeight: 220 }).scrollBar(BarState.Auto)
+        .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST });
 
       Divider().color($r('app.color.wb_border'));
 
@@ -216,6 +224,7 @@ export struct NewProjectSheet {
   @Prop existingNames: string[] = [];
   @Prop busy: boolean = false;
   @Prop errorText: string = '';
+  @Prop folderSelectionSupported: boolean = false;
   @Prop selectedFolderPath: string = '';
   @Prop @Watch('onSuggestedNameChanged') suggestedFolderName: string = '';
   @State private draftName: string = '';
@@ -287,7 +296,10 @@ export struct NewProjectSheet {
 
         Column({ space: 6 }) {
           Text('项目目录（可选）').fontSize(14).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
-          if (this.selectedFolderPath) {
+          if (!this.folderSelectionSupported) {
+            Text('此设备不支持选择整个文件夹。保存后可在“项目文件”中导入文件副本。')
+              .fontSize(14).fontColor($r('app.color.wb_secondary'));
+          } else if (this.selectedFolderPath) {
             Column({ space: 6 }) {
               Text(this.selectedFolderPath)
                 .fontSize(14).fontColor($r('app.color.wb_text')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis });

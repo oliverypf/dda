@@ -91,11 +91,24 @@ export interface StoredTaskDiagnosticReport {
   systemErrors: number;
   errorCodes: string[];
   categories: TaskFailureCategory[];
+  evidenceLevel: string;
+  firstFailureAnchor: string;
+  suspectedSourceFiles: string[];
+  fixabilityHint: string;
   preliminarySignals: string[];
   timelineHighlights: string[];
   rsiSuggestions: RsiSuggestion[];
   rsiShortNote: string;
   offlineHandoffMarkdown: string;
+}
+
+export interface HarmonyDiagnosisValidationResult {
+  markdown: string;
+  warnings: string[];
+  gateApplied: boolean;
+  needsRepair: boolean;
+  repairPrompt: string;
+  qualityScore: number;
 }
 
 export interface ErrorCodeCount {
@@ -323,15 +336,150 @@ function buildRsiSuggestions(categories: TaskFailureCategory[]): RsiSuggestion[]
   return suggestions;
 }
 
+function extractSourceFileHintsFromText(text: string): string[] {
+  const result: string[] = [];
+  const seen: Record<string, boolean> = {};
+  const fileRe = /((?:entry|packages|desktop|runtime|gateway|linux-cli|src)\/[A-Za-z0-9_./-]+\.(?:ets|ts|mjs|js|json5?)|\/[A-Za-z0-9_./-]+\.(?:ets|ts|mjs|js|json5?))/g;
+  let match: RegExpExecArray | null = fileRe.exec(text ?? '');
+  while (match !== null) {
+    const clean = match[1].trim();
+    if (clean && !seen[clean] && clean.indexOf('..') < 0) {
+      seen[clean] = true;
+      result.push(clean);
+      if (result.length >= 6) {
+        break;
+      }
+    }
+    match = fileRe.exec(text ?? '');
+  }
+  return result;
+}
+
+function buildSuspectedSourceFiles(categories: TaskFailureCategory[], textFiles: string[]): string[] {
+  const result: string[] = [];
+  const seen: Record<string, boolean> = {};
+  const push = (filePath: string): void => {
+    if (filePath && !seen[filePath] && result.length < 8) {
+      seen[filePath] = true;
+      result.push(filePath);
+    }
+  };
+  for (let i = 0; i < textFiles.length; i += 1) {
+    push(textFiles[i]);
+  }
+  for (let i = 0; i < categories.length; i += 1) {
+    const cat = categories[i];
+    if (cat === 'PATCH_MISMATCH_LOOP') {
+      push('packages/workbench-shared/src/main/ets/text-patch.ts');
+      push('entry/src/main/ets/services/LocalModelTransport.ets');
+    } else if (cat === 'WEB_NETWORK_FAILURE') {
+      push('entry/src/main/ets/services/LocalNetworkTools.ets');
+      push('packages/workbench-shared/src/main/ets/network-targets.ts');
+    } else if (cat === 'SHELL_COMMAND_FAILURE') {
+      push('entry/src/main/ets/services/LocalCommandExecutor.ets');
+      push('entry/src/main/ets/services/LocalExecBridge.ets');
+    } else if (cat === 'DELIVERY_CONTRACT_UNFULFILLED') {
+      push('packages/workbench-shared/src/main/ets/git-delivery-contract.ts');
+    } else if (cat === 'MODEL_TRANSPORT') {
+      push('entry/src/main/ets/services/LocalModelTransport.ets');
+      push('packages/workbench-shared/src/main/ets/model-context-limits.ts');
+    } else if (cat === 'POLICY_OR_APPROVAL_DENIED' || cat === 'LEASE_OR_SANDBOX_BLOCKED') {
+      push('packages/workbench-shared/src/main/ets/policy-and-safety.ts');
+      push('entry/src/main/ets/services/LocalSafetyAndVerifier.ets');
+    } else if (cat === 'TOOL_SCHEMA_OR_ARG_ERROR') {
+      push('packages/workbench-shared/src/main/ets/tool-json-repair.ts');
+    }
+  }
+  return result;
+}
+
+function hasConcreteHarmonyFailureDetail(text: string, extractedCodes: string[]): boolean {
+  if (extractedCodes.length > 0) {
+    return true;
+  }
+  const clean = (text ?? '').replace(/\s+/g, ' ').trim();
+  if (!clean) {
+    return false;
+  }
+  if (/^(?:failed|error|unknown|失败|错误|异常|调用失败|执行失败)[.!。！]?$/i.test(clean)) {
+    return false;
+  }
+  if (/(?:HTTP\s*[45]\d\d|exit\s*=?\s*\d+|退出码\s*\d+|ERR_[A-Z_]+|ECONN[A-Z]+|ETIMEDOUT)/i.test(clean)) {
+    return true;
+  }
+  return clean.length >= 12;
+}
+
+function resolveHarmonyFixabilityHint(categories: TaskFailureCategory[], evidenceLevel: string): string {
+  if (evidenceLevel === 'NONE') {
+    return 'NO_EXPLICIT_FAILURE';
+  }
+  if (evidenceLevel === 'INSUFFICIENT') {
+    return 'INSUFFICIENT_EVIDENCE';
+  }
+  const has = (cat: TaskFailureCategory): boolean => categories.indexOf(cat) >= 0;
+  const hasCodeSideCat = has('PATCH_MISMATCH_LOOP') ||
+    has('TOOL_SCHEMA_OR_ARG_ERROR') ||
+    has('TOOL_RUNTIME_EXCEPTION') ||
+    has('DELIVERY_CONTRACT_UNFULFILLED') ||
+    has('LEASE_OR_SANDBOX_BLOCKED') ||
+    has('SHELL_COMMAND_FAILURE');
+  if (has('MODEL_TRANSPORT') && !hasCodeSideCat) {
+    return 'EXTERNAL_OR_ENV';
+  }
+  if (has('POLICY_OR_APPROVAL_DENIED') && !hasCodeSideCat && !has('WEB_NETWORK_FAILURE')) {
+    return 'POLICY_OR_APPROVAL';
+  }
+  if (has('WEB_NETWORK_FAILURE') && !hasCodeSideCat) {
+    return 'EXTERNAL_OR_ENV';
+  }
+  return 'CODE_FIXABLE';
+}
+
+export function buildHarmonyTaxonomyPlaybook(categories: TaskFailureCategory[]): string {
+  const safeCats: TaskFailureCategory[] = Array.isArray(categories) ? categories : [];
+  const rules: string[] = [];
+  const has = (cat: TaskFailureCategory): boolean => safeCats.indexOf(cat) >= 0;
+  if (has('WEB_NETWORK_FAILURE')) {
+    rules.push('- [WEB_NETWORK_FAILURE] 核查网络白名单、重定向拦截（WEB_REDIRECT_BLOCKED）、反爬挑战页（WEB_SOURCE_CHALLENGE）与同域熔断冷却；区分外部 WAF/网络波动与工具层解析缺陷。');
+  }
+  if (has('PATCH_MISMATCH_LOOP')) {
+    rules.push('- [PATCH_MISMATCH_LOOP] 核查 CRLF/LF 行尾差异、nearestMatches 行号上下文与是否跳过分段精读直接盲改。');
+  }
+  if (has('SHELL_COMMAND_FAILURE')) {
+    rules.push('- [SHELL_COMMAND_FAILURE] 区分鸿蒙内置受限命令沙箱（LocalCommandExecutor）与本机命令执行桥（LocalExecBridge），核查退出码、超时预算与项目清单。');
+  }
+  if (has('DELIVERY_CONTRACT_UNFULFILLED')) {
+    rules.push('- [DELIVERY_CONTRACT_UNFULFILLED] 核查真实 git commit/push 或 sync_repo(mode="push") 回执与 PAT 凭据状态，严禁把未验证收尾当作成功。');
+  }
+  if (has('MODEL_TRANSPORT')) {
+    rules.push('- [MODEL_TRANSPORT] 区分上游 429/5xx/超时/配额（外部不可代码修复）与上下文超限压缩/视觉模型路由失配（本地可改善）。');
+  }
+  if (has('POLICY_OR_APPROVAL_DENIED') || has('LEASE_OR_SANDBOX_BLOCKED')) {
+    rules.push('- [POLICY / SANDBOX] 严格区分人工审批拒放/越界策略拦截与路径归一化误报。');
+  }
+  if (has('TOOL_SCHEMA_OR_ARG_ERROR')) {
+    rules.push('- [TOOL_SCHEMA] 核查工具参数 JSON 容错修复（tool-json-repair）与 schema 提示完整性（4 节点传播链：schema -> 策略校验 -> 执行返回 -> 序列化）。');
+  }
+  if (rules.length === 0) {
+    return '- [通用] 追踪首因锚点（Patient Zero）-> 上游调用链 -> 最终表现，并核查 4 节点错误传播链。';
+  }
+  return rules.join('\n');
+}
+
 export function inspectStoredTaskDiagnostics(task: DiagnosableTaskInput): StoredTaskDiagnosticReport {
   let toolCalls = 0;
   let toolFailures = 0;
   let systemErrors = 0;
+  let detailedFailures = 0;
+  let totalFailureItems = 0;
+  let firstFailureAnchor = '';
   const codeSet: Record<string, boolean> = {};
   const errorCodes: string[] = [];
   const catSet: Record<string, boolean> = {};
   const categories: TaskFailureCategory[] = [];
   const timelineHighlights: string[] = [];
+  const extractedFiles: string[] = [];
 
   const addCode = (code: string): void => {
     if (code && !codeSet[code]) {
@@ -345,6 +493,14 @@ export function inspectStoredTaskDiagnostics(task: DiagnosableTaskInput): Stored
       categories.push(cat);
     }
   };
+  const collectFiles = (text: string): void => {
+    const found = extractSourceFileHintsFromText(text);
+    for (let k = 0; k < found.length; k += 1) {
+      if (extractedFiles.indexOf(found[k]) < 0 && extractedFiles.length < 6) {
+        extractedFiles.push(found[k]);
+      }
+    }
+  };
 
   const toolFailureCounts: Record<string, number> = {};
   let repeatedFailureTool = '';
@@ -356,6 +512,7 @@ export function inspectStoredTaskDiagnostics(task: DiagnosableTaskInput): Stored
       toolCalls += 1;
       if (status === 'error' || status === 'failed' || status === 'denied') {
         toolFailures += 1;
+        totalFailureItems += 1;
         const tKey = (msg.toolName || msg.title || 'tool').trim();
         const nextCount = (toolFailureCounts[tKey] ?? 0) + 1;
         toolFailureCounts[tKey] = nextCount;
@@ -369,11 +526,20 @@ export function inspectStoredTaskDiagnostics(task: DiagnosableTaskInput): Stored
         for (let j = 0; j < extracted.length; j += 1) {
           addCode(extracted[j]);
         }
+        if (hasConcreteHarmonyFailureDetail(safeText, extracted)) {
+          detailedFailures += 1;
+        }
+        collectFiles(safeText);
         const snippet = safeText.replace(/\s+/g, ' ').trim().slice(0, 140);
+        if (!firstFailureAnchor) {
+          const anchorCodes = extracted.length > 0 ? (' [' + extracted.slice(0, 3).join(', ') + ']') : '';
+          firstFailureAnchor = 'msg#' + String(i) + ' [工具:' + tKey + ']' + anchorCodes + ' ' + safeText.replace(/\s+/g, ' ').trim().slice(0, 160);
+        }
         timelineHighlights.push('[工具失败:' + (msg.toolName || msg.title || 'tool') + '] ' + snippet);
       }
     } else if (msg.role === 'system' && (status === 'error' || safeText.indexOf('失败') >= 0 || safeText.indexOf('错误') >= 0 || safeText.indexOf('HTTP') >= 0)) {
       systemErrors += 1;
+      totalFailureItems += 1;
       const cat = classifyTaskFailure(safeText);
       addCategory(cat);
       addCode(cat);
@@ -381,7 +547,15 @@ export function inspectStoredTaskDiagnostics(task: DiagnosableTaskInput): Stored
       for (let j = 0; j < extracted.length; j += 1) {
         addCode(extracted[j]);
       }
+      if (hasConcreteHarmonyFailureDetail(safeText, extracted)) {
+        detailedFailures += 1;
+      }
+      collectFiles(safeText);
       const snippet = safeText.replace(/\s+/g, ' ').trim().slice(0, 140);
+      if (!firstFailureAnchor) {
+        const anchorCodes = extracted.length > 0 ? (' [' + extracted.slice(0, 3).join(', ') + ']') : '';
+        firstFailureAnchor = 'msg#' + String(i) + ' [系统异常]' + anchorCodes + ' ' + safeText.replace(/\s+/g, ' ').trim().slice(0, 160);
+      }
       timelineHighlights.push('[系统异常] ' + snippet);
     }
   }
@@ -404,6 +578,11 @@ export function inspectStoredTaskDiagnostics(task: DiagnosableTaskInput): Stored
   if (deliveryGap) {
     addCategory('DELIVERY_CONTRACT_UNFULFILLED');
     addCode(deliveryGap.reasonCode);
+    totalFailureItems += 1;
+    detailedFailures += 1;
+    if (!firstFailureAnchor) {
+      firstFailureAnchor = '[交付契约:' + deliveryGap.reasonCode + '] ' + deliveryGap.message.slice(0, 160);
+    }
     timelineHighlights.push('[交付契约未满足:' + deliveryGap.reasonCode + '] ' + deliveryGap.message);
   }
 
@@ -411,6 +590,19 @@ export function inspectStoredTaskDiagnostics(task: DiagnosableTaskInput): Stored
   if (isHighTurns) {
     addCategory('PATH_ANOMALY_HIGH_TURNS');
   }
+
+  let evidenceLevel = 'NONE';
+  if (totalFailureItems > 0) {
+    if (detailedFailures === totalFailureItems) {
+      evidenceLevel = 'CONFIRMED';
+    } else if (detailedFailures > 0) {
+      evidenceLevel = 'PARTIAL';
+    } else {
+      evidenceLevel = 'INSUFFICIENT';
+    }
+  }
+  const suspectedSourceFiles = buildSuspectedSourceFiles(categories, extractedFiles);
+  const fixabilityHint = resolveHarmonyFixabilityHint(categories, evidenceLevel);
 
   const preliminarySignals: string[] = [];
   if (deliveryGap) {
@@ -427,6 +619,9 @@ export function inspectStoredTaskDiagnostics(task: DiagnosableTaskInput): Stored
   }
   if (systemErrors > 0) {
     preliminarySignals.push('检测到 ' + String(systemErrors) + ' 条系统/传输层错误日志。');
+  }
+  if (evidenceLevel === 'INSUFFICIENT') {
+    preliminarySignals.push('证据不足（INSUFFICIENT）：失败记录缺少具体错误码或报错原文，禁止直接断言可代码修复。');
   }
   if (task.incomplete) {
     preliminarySignals.push('该任务处于未完成或中断状态，可检查续跑上下文与最后失败步骤。');
@@ -448,10 +643,17 @@ export function inspectStoredTaskDiagnostics(task: DiagnosableTaskInput): Stored
     '- 任务标题：' + redactDiagnosticText(task.title || '未命名任务'),
     '- 线程 ID：' + task.threadId,
     '- 消息总数：' + String(task.messages.length) + ' | 工具调用：' + String(toolCalls) + ' | 工具失败：' + String(toolFailures) + ' | 系统错误：' + String(systemErrors),
-    '- 错误分类：' + (errorCodes.length > 0 ? errorCodes.join(', ') : '无显式错误码'),
-    '',
-    '## 初步信号'
+    '- 证据充分度：' + evidenceLevel + ' | 初步可修复性提示：' + fixabilityHint,
+    '- 错误分类：' + (errorCodes.length > 0 ? errorCodes.join(', ') : '无显式错误码')
   ];
+  if (firstFailureAnchor) {
+    mdLines.push('- 首因锚点（Patient Zero）：' + firstFailureAnchor);
+  }
+  if (suspectedSourceFiles.length > 0) {
+    mdLines.push('- 关联源码索引：' + suspectedSourceFiles.join(', '));
+  }
+  mdLines.push('');
+  mdLines.push('## 初步信号');
   for (let i = 0; i < preliminarySignals.length; i += 1) {
     mdLines.push('- ' + preliminarySignals[i]);
   }
@@ -482,6 +684,10 @@ export function inspectStoredTaskDiagnostics(task: DiagnosableTaskInput): Stored
     systemErrors,
     errorCodes,
     categories,
+    evidenceLevel,
+    firstFailureAnchor,
+    suspectedSourceFiles,
+    fixabilityHint,
     preliminarySignals,
     timelineHighlights: timelineHighlights.slice(-12),
     rsiSuggestions,
@@ -566,23 +772,38 @@ export function buildHarmonyTaskDiagnosisPrompt(
   userSymptom: string,
   depth: string
 ): string {
+  const isDeep = depth === 'deep';
+  const playbook = buildHarmonyTaxonomyPlaybook(report.categories);
   const lines: string[] = [
     '[DDA_DIAGNOSE_TASK]',
-    '请作为 DDA 问题定位与递归自我改进（RSI）专家，对目标任务执行根因定位。',
-    '可优先调用只读工具 `diagnose_task`（传入 thread_id="' + report.threadId + '"）核对本地脱敏诊断数据，必要时只读检查相关源码。',
-    '定位模式：' + (depth === 'deep' ? '深度定位（包含源码级根因定位与修复方案）' : '标准定位（聚焦关键失败点与可落地改进）'),
+    '请作为 DDA 问题定位与递归自我改进（RSI）专家，对目标任务执行严格只读的根因定位。',
+    '1. 优先调用只读工具 `diagnose_task`（传入 threadId="' + report.threadId + '", depth="' + (isDeep ? 'deep' : 'standard') + '"）获取预切片代码、playbook 与脱敏证据；必要时用 `read_file` / `search_files` 按 `suspectedSourceFiles` 只读核对完整 4 节点错误传播链（schema -> 策略/租约校验 -> 执行输出 -> 序列化返回）。',
+    '2. 证据门禁：当前离线证据充分度为 `' + (report.evidenceLevel || 'UNKNOWN') + '`；若仍为 `INSUFFICIENT`（缺少具体错误码或报错原文），严禁判定为「可代码修复」，必须判为「证据不足（待补采）」。',
+    '3. 首因锚定：' + (report.firstFailureAnchor ? ('从 Patient Zero 出发追查完整因果链：' + report.firstFailureAnchor) : '核查全部时间线与隐性路径异常。'),
+    report.suspectedSourceFiles && report.suspectedSourceFiles.length > 0
+      ? ('4. 关联源码索引：' + report.suspectedSourceFiles.join(', ') + '（严禁凭猜测引用不存在的文件路径）')
+      : '4. 关联源码索引：暂无预映射路径，若涉及代码请先 `find_files` / `search_files` 核实后再引用。',
+    isDeep
+      ? '5. 深度定位模式：可先立论主因假设，再通过 `subagent_run_parallel`（readOnly=true）或反方视角主动证伪 1-2 个替代假设（如网络代理、权限审批拦截、旧版历史轨迹、行尾 CRLF 失配），并在正文与最终结论中保持单一自洽口径。'
+      : '5. 标准定位模式：聚焦首因锚点、关键证据链、已排除替代假设与可执行修复/RSI 建议。',
+    '6. 专项检查表：\n' + playbook,
     userSymptom.trim() ? ('用户补充现象：' + redactDiagnosticText(userSymptom.trim())) : '用户补充现象：未额外补充，请基于日志与时间线定位。',
+    '7. 出厂前 95 分自检（勿输出自检过程）：(a) 已追到首因而非最后抛错点；(b) 反引号路径均为实际存在文件；(c) 第 3 节可修复性判定与末尾问题性质完全一致；(d) 含已排除替代假设与最小验证探针；(e) 手打定位结论 < 50 字、手打 RSI 改进 ≤ 50 字且不含路径/长 ID/时间戳。',
     '',
-    '请严格输出以下 6 个章节的 Markdown 报告：',
+    '请严格输出以下 6 个连续章节 + 末尾手打速记版 Markdown 报告：',
     '# DDA 任务问题根因定位报告（已脱敏）',
     '## 1. 任务与现象摘要',
     '## 2. 失败时间线与关键证据',
     '## 3. 根因分析',
-    '## 4. 可落地的修复方案（若涉及代码修改请列出目标文件路径）',
-    '## 5. RSI 递归自我改进建议（Harness / Prompt / Tool / Verifier / Skill）',
-    '## 6. 一句话总结',
-    '- 手打定位结论：<50字以内高度概括根因>',
-    '- 手打 RSI 改进：<50字以内高度概括系统级改进>',
+    '- **可修复性判定**：<可代码修复 / 不可代码修复（外部/网络/限流/环境问题） / 证据不足（待补采）>',
+    '- **已排除的替代假设**：<列出并说明排除依据>',
+    '## 4. 可落地的修复方案（若涉及代码修改请列出已核实的目标文件路径）',
+    '## 5. 最小复现线索与验证探针',
+    '## 6. RSI 递归自我改进建议（Harness / Prompt / Tool / Verifier / Skill）',
+    '## 最终结论（手打速记版）',
+    '- **问题性质**：<可代码修复 / 不可代码修复（外部/网络/限流/环境问题） / 证据不足（待补采）>',
+    '- **手打定位结论**：<严格小于 50 字，单句电报体；不可代码修复写“无需改代码：…”>',
+    '- **手打 RSI 改进**：<严格不超过 50 字，单句电报体，目标模块+改进动作+验证点>',
     '',
     '以下为离线脱敏预检摘要：',
     report.offlineHandoffMarkdown
@@ -590,15 +811,167 @@ export function buildHarmonyTaskDiagnosisPrompt(
   return lines.join('\n');
 }
 
+function harmonyFixabilityPolarity(line: string): string {
+  const clean = (line ?? '').trim();
+  if (!clean) {
+    return 'UNKNOWN';
+  }
+  if (clean.indexOf('证据不足') >= 0 || clean.indexOf('待补采') >= 0) {
+    return 'INSUFFICIENT';
+  }
+  if (clean.indexOf('不可代码修复') >= 0 || clean.indexOf('无需改代码') >= 0) {
+    return 'NON_FIXABLE';
+  }
+  if (clean.indexOf('可代码修复') >= 0) {
+    return 'FIXABLE';
+  }
+  return 'UNKNOWN';
+}
+
+export function validateAndNormalizeHarmonyDiagnosisReport(
+  markdown: string,
+  report?: StoredTaskDiagnosticReport,
+  existingProjectFiles?: string[]
+): HarmonyDiagnosisValidationResult {
+  let text = (markdown ?? '').trim();
+  const warnings: string[] = [];
+  let gateApplied = false;
+  let score = 100;
+  const repairReasons: string[] = [];
+
+  if (!text) {
+    return {
+      markdown: '',
+      warnings: ['EMPTY_REPORT'],
+      gateApplied: false,
+      needsRepair: true,
+      repairPrompt: '报告为空，请按 6 节模板 + 末尾「最终结论（手打速记版）」输出完整脱敏根因定位报告。',
+      qualityScore: 0
+    };
+  }
+
+  // Strip leaked internal footnote / character self-check lines.
+  const footnoteRe = /^[（(]字数核对[：:][^\r\n]*[）)]\s*$/gm;
+  if (footnoteRe.test(text)) {
+    warnings.push('STRIPPED_INTERNAL_META_FOOTNOTE');
+    text = text.replace(footnoteRe, '').replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  // Enforce Evidence Gate when evidenceLevel === 'INSUFFICIENT'.
+  if (report && report.evidenceLevel === 'INSUFFICIENT') {
+    const claimsFixable = /(?:\*\*问题性质\*\*[：:]\s*\*?\*?可代码修复|\*\*可修复性判定\*\*[：:]\s*\*?\*?可代码修复)/u.test(text);
+    if (claimsFixable) {
+      gateApplied = true;
+      warnings.push('EVIDENCE_GATE_DOWNGRADED_FIXABLE_VERDICT');
+      score -= 20;
+      text = text.replace(
+        /(-\s*\*{0,2}问题性质\*{0,2}[：:])[^\r\n]+/u,
+        '$1证据不足（待补采原始失败信息，暂不可判定为可代码修复）'
+      );
+      text = text.replace(
+        /(-\s*\*{0,2}可修复性判定\*{0,2}[：:])[^\r\n]+/u,
+        '$1证据不足（待补采原始失败信息，暂不可判定为可代码修复）'
+      );
+      if (text.indexOf('证据门禁提示') < 0) {
+        text = '> **[证据门禁提示]** 当前失败记录缺少具体错误码或报错原文（`evidenceLevel=INSUFFICIENT`），已自动降级为「证据不足（待补采）」。\n\n' + text;
+      }
+    }
+  }
+
+  // Reconcile Section 3 vs Final Conclusion fixability mismatch.
+  const sec3Re = /^(-\s*\*{0,2}可修复性判定\*{0,2}[：:]\s*)([^\r\n]+)$/mu;
+  const finalNatureRe = /^(-\s*\*{0,2}问题性质\*{0,2}[：:]\s*)([^\r\n]+)$/mu;
+  const sec3Match = sec3Re.exec(text);
+  const finalMatch = finalNatureRe.exec(text);
+  if (sec3Match && finalMatch) {
+    const sec3Pol = harmonyFixabilityPolarity(sec3Match[2]);
+    const finalPol = harmonyFixabilityPolarity(finalMatch[2]);
+    if (sec3Pol !== 'UNKNOWN' && finalPol !== 'UNKNOWN' && sec3Pol !== finalPol) {
+      warnings.push('RECONCILED_SECTION3_FINAL_VERDICT_MISMATCH');
+      score -= 10;
+      if (finalPol === 'NON_FIXABLE' || finalPol === 'INSUFFICIENT') {
+        text = text.replace(sec3Re, '$1' + finalMatch[2].trim());
+      } else {
+        text = text.replace(finalNatureRe, '$1' + sec3Match[2].trim());
+      }
+    }
+  }
+
+  const isStructuredReport = text.indexOf('# DDA 任务问题根因定位报告') >= 0;
+  if (!isStructuredReport) {
+    score -= 25;
+    repairReasons.push('缺少标准标题 `# DDA 任务问题根因定位报告（已脱敏）` 与 6 节结构。');
+  } else {
+    const conclusionMatch = /手打定位结论\*{0,2}[：:]\s*([^\r\n]+)/.exec(text);
+    const rsiMatch = /手打\s*RSI\s*改进\*{0,2}[：:]\s*([^\r\n]+)/.exec(text);
+    if (!conclusionMatch || !rsiMatch) {
+      score -= 10;
+      repairReasons.push('缺少末尾「手打定位结论」（<50字）或「手打 RSI 改进」（≤50字）。');
+    }
+    if (text.indexOf('替代假设') < 0 && text.indexOf('已排除') < 0) {
+      score -= 8;
+      repairReasons.push('请补充「已排除的替代假设」以证明根因闭环。');
+    }
+  }
+
+  // Grounding check against actual workspace files (when available).
+  const safeFiles: string[] = Array.isArray(existingProjectFiles) ? existingProjectFiles : [];
+  if (safeFiles.length > 0 && isStructuredReport) {
+    const fileSet: Record<string, boolean> = {};
+    for (let i = 0; i < safeFiles.length; i += 1) {
+      const normalized = safeFiles[i].replace(/\\/g, '/').replace(/^\/+/, '');
+      fileSet[normalized] = true;
+    }
+    const citedMissing: string[] = [];
+    const lines = text.split(/\r?\n/);
+    const pathRe = /`((?:\/)?(?:entry|packages|desktop|runtime|gateway|linux-cli|src|lib)\/[A-Za-z0-9_./-]+\.(?:ets|ts|mjs|js|json5?))`/g;
+    for (let li = 0; li < lines.length; li += 1) {
+      const line = lines[li];
+      if (/(?:不存在|缺失|未找到|新增|新建|拟增)/u.test(line)) {
+        continue;
+      }
+      pathRe.lastIndex = 0;
+      let match: RegExpExecArray | null = pathRe.exec(line);
+      while (match !== null) {
+        const cleanCited = match[1].replace(/\\/g, '/').replace(/^\/+/, '');
+        if (!fileSet[cleanCited] && citedMissing.indexOf(cleanCited) < 0) {
+          citedMissing.push(cleanCited);
+        }
+        match = pathRe.exec(line);
+      }
+    }
+    if (citedMissing.length > 0) {
+      warnings.push('GROUNDING_UNVERIFIED_FILE');
+      score -= Math.min(20, citedMissing.length * 8);
+      repairReasons.push(
+        '以下引用的源码路径在当前工作区未找到：' + citedMissing.slice(0, 5).join(', ') +
+        '。请用 `read_file`/`find_files` 核实真实路径后再输出。'
+      );
+    }
+  }
+
+  const clampedScore = Math.max(0, Math.min(100, score));
+  return {
+    markdown: redactDiagnosticText(text),
+    warnings,
+    gateApplied,
+    needsRepair: repairReasons.length > 0,
+    repairPrompt: repairReasons.join('\n'),
+    qualityScore: clampedScore
+  };
+}
+
 export function extractDiagnosisReportShortcuts(markdown: string): DiagnosisReportShortcuts | undefined {
   const text = (markdown ?? '').trim();
   if (!text || text.indexOf('# DDA 任务问题根因定位报告') < 0) {
     return undefined;
   }
-  const conclusionMatch = /手打定位结论[：:]\s*([^\n]+)/.exec(text);
-  const rsiMatch = /手打\s*RSI\s*改进[：:]\s*([^\n]+)/.exec(text);
+  const conclusionMatch = /手打定位结论\*{0,2}[：:]\s*([^\n]+)/.exec(text);
+  const rsiMatch = /手打\s*RSI\s*改进\*{0,2}[：:]\s*([^\n]+)/.exec(text);
+  const verdictMatch = /(?:问题性质|可修复性判定)\*{0,2}[：:]\s*([^\n]+)/.exec(text);
   const conclusion = conclusionMatch ? conclusionMatch[1].trim() : '';
   const rsiImprovement = rsiMatch ? rsiMatch[1].trim() : '';
+  const verdictLine = verdictMatch ? verdictMatch[1].trim() : '';
 
   const targetFiles: string[] = [];
   const seen: Record<string, boolean> = {};
@@ -612,9 +985,21 @@ export function extractDiagnosisReportShortcuts(markdown: string): DiagnosisRepo
     match = fileRe.exec(text);
   }
 
-  const isCodeFixable = targetFiles.length > 0 ||
-    text.indexOf('代码修改') >= 0 ||
-    text.indexOf('修复方案') >= 0;
+  let isCodeFixable = false;
+  const verdictWithoutNeg = verdictLine.replace(/不可代码修复/g, '');
+  const explicitlyNonFixable =
+    verdictLine.indexOf('不可代码修复') >= 0 ||
+    verdictLine.indexOf('证据不足') >= 0 ||
+    conclusion.indexOf('无需改代码') >= 0 ||
+    conclusion.indexOf('证据不足') >= 0 ||
+    (text.indexOf('不可代码修复') >= 0 && text.replace(/不可代码修复/g, '').indexOf('可代码修复（') < 0);
+  if (explicitlyNonFixable && verdictWithoutNeg.indexOf('可代码修复（') < 0) {
+    isCodeFixable = false;
+  } else if (verdictWithoutNeg.indexOf('可代码修复') >= 0) {
+    isCodeFixable = true;
+  } else {
+    isCodeFixable = targetFiles.length > 0 || text.indexOf('代码修改') >= 0;
+  }
 
   return {
     conclusion,

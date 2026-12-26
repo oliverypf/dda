@@ -23,7 +23,7 @@ test('fast path admits scoped workspace reads and PE header inspection', () => {
     'presentation.content_review', 'presentation.inspect', 'presentation.inspect_style',
     'presentation.plan_storyline',
     'workspace.find', 'workspace.focus', 'workspace.git_diff', 'workspace.git_log', 'workspace.grep',
-    'workspace.inspect_binary', 'workspace.list', 'workspace.outline', 'workspace.read', 'workspace.read_many',
+    'workspace.impact', 'workspace.inspect_binary', 'workspace.list', 'workspace.outline', 'workspace.read', 'workspace.read_many',
     'workspace.repo_overview', 'workspace.symbols'
   ]);
   for (const name of READONLY_FAST_PATH_TOOLS) {

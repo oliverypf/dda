@@ -3,6 +3,7 @@ import { readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { persistJsonFile } from './persistent-json-store.mjs';
 import { createPromptSecretRedactor, redactPromptRequest } from './prompt-secret-redactor.mjs';
+import { createContextCompactor } from './context-compaction.mjs';
 
 const digest = (text) => `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
 const responsePath = (storagePath, runId) => storagePath
@@ -233,12 +234,12 @@ export function processOutputLogPath(storagePath, runId) {
   return runContentPath(storagePath, runId, 'process-logs');
 }
 
-const MAX_PREFIX_STATE_MESSAGES = 48;
-const MAX_PREFIX_STATE_BYTES = 260_000;
+const MAX_PREFIX_STATE_MESSAGES = 320;
+const MAX_PREFIX_STATE_BYTES = 1_200_000;
 
 const hasImageContentBlock = (messages) => Array.isArray(messages) && messages.some((msg) =>
   Array.isArray(msg?.content) && msg.content.some((block) =>
-    block?.type === 'image' || block?.type === 'image_url' || typeof block?.image_url === 'string'
+    block?.type === 'input-image' || block?.type === 'image' || block?.type === 'image_url' || typeof block?.image_url === 'string'
   )
 );
 
@@ -251,14 +252,17 @@ const hasImageContentBlock = (messages) => Array.isArray(messages) && messages.s
 export async function saveRunPrefixState(storagePath, runId, state) {
   const path = runContentPath(storagePath, runId, 'turn-prefixes');
   if (!path || !state || typeof state !== 'object') return undefined;
-  if (!Array.isArray(state.messages) || state.messages.length === 0 || state.messages.length > MAX_PREFIX_STATE_MESSAGES) {
+  if (!Array.isArray(state.messages) || state.messages.length === 0) {
     return undefined;
   }
   if (hasImageContentBlock(state.messages)) return undefined;
   const lastRole = state.messages[state.messages.length - 1]?.role;
   if (lastRole !== 'assistant') return undefined;
-  const redacted = redactPromptRequest({ messages: state.messages }).request.messages;
-  const sanitized = {
+  let redacted = redactPromptRequest({ messages: state.messages }).request.messages;
+  const redactedSystem = typeof state.system === 'string' && state.system
+    ? redactPromptRequest({ system: state.system.slice(0, 36_000), messages: [] }).request.system
+    : '';
+  const buildSanitized = (messages) => ({
     model: typeof state.model === 'string' ? state.model.slice(0, 240) : '',
     executionProfileId: typeof state.executionProfileId === 'string' ? state.executionProfileId.slice(0, 80) : '',
     filesystemAccess: typeof state.filesystemAccess === 'string' ? state.filesystemAccess.slice(0, 40) : '',
@@ -266,6 +270,7 @@ export async function saveRunPrefixState(storagePath, runId, state) {
     workspaceRoot: typeof state.workspaceRoot === 'string' ? state.workspaceRoot.slice(0, 512) : '',
     snapshotDigest: typeof state.snapshotDigest === 'string' ? state.snapshotDigest.slice(0, 128) : '',
     systemDigest: typeof state.systemDigest === 'string' ? state.systemDigest.slice(0, 128) : '',
+    ...(redactedSystem ? { system: redactedSystem } : {}),
     activeToolNames: Array.isArray(state.activeToolNames)
       ? state.activeToolNames.filter((name) => typeof name === 'string' && name.length > 0).slice(0, 128)
       : [],
@@ -278,10 +283,25 @@ export async function saveRunPrefixState(storagePath, runId, state) {
         .slice(0, 200)
         .map((entry) => ({ path: entry.path.slice(0, 260), ...(Number.isFinite(entry.sizeBytes) ? { sizeBytes: entry.sizeBytes } : {}) }))
     } : {}),
-    messages: redacted
-  };
-  const serialized = JSON.stringify(sanitized);
-  if (serialized.length > MAX_PREFIX_STATE_BYTES) return undefined;
+    messages
+  });
+  let sanitized = buildSanitized(redacted);
+  let serialized = JSON.stringify(sanitized);
+  if (redacted.length > MAX_PREFIX_STATE_MESSAGES || serialized.length > MAX_PREFIX_STATE_BYTES) {
+    const compactor = createContextCompactor({ enabled: true, maxChars: 180_000, keepRecentRounds: 6 });
+    const clonedMessages = structuredClone(redacted);
+    compactor.compact(clonedMessages, { maxChars: 180_000, keepRecentRounds: 6 });
+    if (clonedMessages.length > MAX_PREFIX_STATE_MESSAGES || JSON.stringify(buildSanitized(clonedMessages)).length > MAX_PREFIX_STATE_BYTES) {
+      compactor.compact(clonedMessages, { emergency: true });
+    }
+    if (clonedMessages.length === 0 || clonedMessages[clonedMessages.length - 1]?.role !== 'assistant') {
+      return undefined;
+    }
+    redacted = clonedMessages;
+    sanitized = buildSanitized(redacted);
+    serialized = JSON.stringify(sanitized);
+  }
+  if (redacted.length > MAX_PREFIX_STATE_MESSAGES || serialized.length > MAX_PREFIX_STATE_BYTES) return undefined;
   const stateDigest = digest(serialized);
   await persistJsonFile(path, { schemaVersion: '1.0', runId, state: sanitized, stateDigest });
   return stateDigest;

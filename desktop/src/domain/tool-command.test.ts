@@ -161,6 +161,8 @@ describe('WORKSPACE_REASON_LABELS', () => {
     expect(toolActionLabel('workspace.find')).toBe('查找工作区文件');
     expect(toolActionLabel('workspace.git_log')).toBe('查看 Git 历史');
     expect(toolActionLabel('workspace.repo_overview')).toBe('查看仓库结构概览');
+    expect(toolActionLabel('workspace.impact')).toBe('分析代码引用与影响面');
+    expect(toolActionLabel('task.plan')).toBe('更新开发计划');
     expect(toolActionLabel('presentation.build')).toBe('生成演示文稿');
     expect(toolActionLabel('presentation.inspect_style')).toBe('提取演示文稿样式');
     expect(toolActionLabel('diagram.build')).toBe('生成方案图');
@@ -188,6 +190,8 @@ describe('WORKSPACE_REASON_LABELS', () => {
     expect(toolActionLabel('schedule.update')).toBe('更新定时任务');
     expect(toolActionLabel('schedule.delete')).toBe('删除定时任务');
     expect(toolActionLabel('subagent.run_parallel')).toBe('并行子代理');
+    expect(toolActionLabel('subagent.status')).toBe('查看子代理状态');
+    expect(toolActionLabel('subagent.define_role')).toBe('定义子代理角色');
   });
 });
 

@@ -5,6 +5,7 @@ import * as acorn from '../vendor/acorn/acorn.js';
 import { LocalWorkspace } from './LocalWorkspace';
 import { runWebFetch } from './LocalNetworkTools';
 import { encodeUtf8 } from './LocalFileIO';
+import { checkProjectJavaScript, isSupportedJavaScriptPath } from './LocalJavaScriptCheck';
 
 export interface ReadManyItemResult {
   path: string;
@@ -901,4 +902,343 @@ export async function runBrowserTool(mode: string, targetUrl: string, selectorOr
     textPreview: preview,
     networkTarget: 'GET ' + targetUrl
   };
+}
+
+export interface WorkspaceImpactRef {
+  path: string;
+  line: number;
+  kind: string;
+  excerpt: string;
+}
+
+export interface WorkspaceImpactTest {
+  path: string;
+  score: number;
+  reasons: string[];
+}
+
+export interface WorkspaceImpactResult {
+  ok: boolean;
+  path: string;
+  symbol: string;
+  exportedSymbols: string[];
+  importers: string[];
+  references: WorkspaceImpactRef[];
+  relatedTests: WorkspaceImpactTest[];
+  summary: string;
+  message?: string;
+}
+
+function normalizeVirtualPath(raw: string): string {
+  const parts = raw.replace(/\\/g, '/').split('/');
+  const resolved: string[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (!part || part === '.') { continue; }
+    if (part === '..') {
+      if (resolved.length === 0) { return ''; }
+      resolved.pop();
+      continue;
+    }
+    resolved.push(part);
+  }
+  return '/' + resolved.join('/');
+}
+
+function resolveRelativeImportCandidate(fromPath: string, spec: string, allFilesSet: Set<string>): string {
+  if (!spec.startsWith('./') && !spec.startsWith('../')) { return ''; }
+  const slashIdx = fromPath.lastIndexOf('/');
+  const dir = slashIdx > 0 ? fromPath.slice(0, slashIdx) : '';
+  const base = normalizeVirtualPath((dir ? dir + '/' : '/') + spec);
+  if (!base) { return ''; }
+  const candidates: string[] = [base];
+  const extSwap = base.replace(/\.(?:js|jsx|mjs|cjs)$/i, '');
+  const exts: string[] = ['.ts', '.tsx', '.ets', '.mts', '.cts', '.mjs', '.js', '.cjs', '.py'];
+  for (let i = 0; i < exts.length; i += 1) {
+    candidates.push(base + exts[i]);
+    if (extSwap !== base) {
+      candidates.push(extSwap + exts[i]);
+    }
+  }
+  for (let i = 0; i < exts.length; i += 1) {
+    candidates.push(base + '/index' + exts[i]);
+  }
+  candidates.push(base + '/__init__.py');
+  for (let i = 0; i < candidates.length; i += 1) {
+    if (allFilesSet.has(candidates[i])) {
+      return candidates[i];
+    }
+  }
+  return '';
+}
+
+function extractExportedSymbolNames(content: string): string[] {
+  const names: string[] = [];
+  const seen: Set<string> = new Set<string>();
+  const re = /^\s*export\s+(?:default\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|class|const|let|var|interface|type|enum|struct)\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm;
+  let m: RegExpExecArray | null = re.exec(content);
+  while (m !== null && names.length < 40) {
+    if (!seen.has(m[1])) {
+      seen.add(m[1]);
+      names.push(m[1]);
+    }
+    m = re.exec(content);
+  }
+  return names;
+}
+
+function isLikelyTestPath(filePath: string): boolean {
+  return /(?:^|\/)(?:test|tests|__tests__|spec)(?:\/|$)|\.(?:test|spec)\.[A-Za-z0-9]+$/i.test(filePath);
+}
+
+export async function runWorkspaceImpact(
+  workspace: LocalWorkspace,
+  rawPath: string,
+  rawSymbol: string = ''
+): Promise<WorkspaceImpactResult> {
+  const targetPath = normalizeVirtualPath((rawPath ?? '').trim());
+  const symbol = (rawSymbol ?? '').trim();
+  if (!targetPath || targetPath === '/') {
+    return {
+      ok: false,
+      path: targetPath || '/',
+      symbol: symbol,
+      exportedSymbols: [],
+      importers: [],
+      references: [],
+      relatedTests: [],
+      summary: '请提供有效的文件路径。',
+      message: '请提供有效的文件路径。'
+    };
+  }
+  let targetContent = '';
+  try {
+    targetContent = await workspace.read(targetPath);
+  } catch (err) {
+    const msg = (err as Error).message ?? '无法读取目标文件';
+    return {
+      ok: false,
+      path: targetPath,
+      symbol: symbol,
+      exportedSymbols: [],
+      importers: [],
+      references: [],
+      relatedTests: [],
+      summary: msg,
+      message: msg
+    };
+  }
+  const exportedSymbols = extractExportedSymbolNames(targetContent);
+  const allFiles = await workspace.findFiles('/', '', 250);
+  const allFilesSet: Set<string> = new Set<string>();
+  for (let i = 0; i < allFiles.length; i += 1) {
+    allFilesSet.add(allFiles[i]);
+  }
+  const codeFileRe = /\.(?:[cm]?[jt]sx?|ets|py|rs|go|java|kt)$/i;
+  const targetBase = targetPath.slice(targetPath.lastIndexOf('/') + 1).replace(/\.[^.]+$/, '').toLowerCase();
+  const importRe = /(?:import|export)\s+(?:[\s\S]{0,120}?\s+from\s+)?['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)/g;
+  const escapedSym = symbol ? symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
+  const symRe = escapedSym ? new RegExp('\\b' + escapedSym + '\\b') : undefined;
+  const importers: string[] = [];
+  const references: WorkspaceImpactRef[] = [];
+  const testMap: Map<string, WorkspaceImpactTest> = new Map<string, WorkspaceImpactTest>();
+
+  const bumpTest = (testPath: string, delta: number, reason: string): void => {
+    const existing = testMap.get(testPath);
+    if (existing) {
+      existing.score += delta;
+      if (existing.reasons.indexOf(reason) < 0) {
+        existing.reasons.push(reason);
+      }
+    } else {
+      testMap.set(testPath, { path: testPath, score: delta, reasons: [reason] });
+    }
+  };
+
+  for (let i = 0; i < allFiles.length; i += 1) {
+    const fp = allFiles[i];
+    if (!codeFileRe.test(fp)) { continue; }
+    if (isLikelyTestPath(fp) && targetBase.length >= 3 && fp.toLowerCase().indexOf(targetBase) >= 0) {
+      bumpTest(fp, 6, 'name_match');
+    }
+    if (fp === targetPath) { continue; }
+    let text = '';
+    try {
+      text = await workspace.read(fp);
+    } catch (_) {
+      continue;
+    }
+    importRe.lastIndex = 0;
+    let m: RegExpExecArray | null = importRe.exec(text);
+    let importsTarget = false;
+    while (m !== null) {
+      const spec = m[1] || m[2] || '';
+      if (spec && resolveRelativeImportCandidate(fp, spec, allFilesSet) === targetPath) {
+        importsTarget = true;
+        break;
+      }
+      m = importRe.exec(text);
+    }
+    if (importsTarget) {
+      if (importers.length < 30) {
+        importers.push(fp);
+      }
+      if (isLikelyTestPath(fp)) {
+        bumpTest(fp, 10, 'imports_target');
+      }
+    }
+    if (symRe && references.length < 40) {
+      const lines = text.split('\n');
+      let refFound = false;
+      for (let ln = 0; ln < lines.length && references.length < 40; ln += 1) {
+        const line = lines[ln];
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('#')) { continue; }
+        if (!symRe.test(line)) { continue; }
+        const kind = /^\s*(?:export\s+)?(?:function|class|const|let|var|interface|type|enum|def|fn|func)\b/.test(line)
+          ? 'definition'
+          : (/^\s*(?:import|from)\b/.test(line) ? 'import' : 'call_or_ref');
+        references.push({ path: fp, line: ln + 1, kind: kind, excerpt: trimmed.slice(0, 180) });
+        refFound = true;
+      }
+      if (refFound && isLikelyTestPath(fp)) {
+        bumpTest(fp, 4, 'references_target');
+      }
+    }
+  }
+
+  const relatedTests: WorkspaceImpactTest[] = [];
+  testMap.forEach((entry: WorkspaceImpactTest) => { relatedTests.push(entry); });
+  relatedTests.sort((a: WorkspaceImpactTest, b: WorkspaceImpactTest): number => b.score - a.score || a.path.localeCompare(b.path));
+  const topTests = relatedTests.slice(0, 12);
+  const summary = targetPath + (symbol ? (' · ' + symbol) : '') +
+    ': ' + importers.length + ' importers' +
+    (symbol ? (', ' + references.length + ' refs') : '') +
+    ', ' + topTests.length + ' related tests';
+  return {
+    ok: true,
+    path: targetPath,
+    symbol: symbol,
+    exportedSymbols: exportedSymbols,
+    importers: importers,
+    references: references,
+    relatedTests: topTests,
+    summary: summary
+  };
+}
+
+function detectConflictMarkers(content: string): string {
+  const lines = content.split('\n');
+  let count = 0;
+  let firstLine = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (/^(?:<<<<<<<|=======|>>>>>>>)(?:\s|$)/.test(lines[i])) {
+      count += 1;
+      if (firstLine === 0) { firstLine = i + 1; }
+      if (count >= 2) {
+        return 'Unresolved merge conflict marker near line ' + firstLine + '.';
+      }
+    }
+  }
+  return '';
+}
+
+function checkBalancedDelimiters(content: string, path: string): string {
+  const stack: string[] = [];
+  const lineStack: number[] = [];
+  let line = 1;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let escaped = false;
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content.charAt(i);
+    const next = i + 1 < content.length ? content.charAt(i + 1) : '';
+    if (ch === '\n') {
+      line += 1;
+      inLineComment = false;
+      escaped = false;
+      continue;
+    }
+    if (inLineComment) { continue; }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '\'') { inSingle = false; }
+      continue;
+    }
+    if (inDouble) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '"') { inDouble = false; }
+      continue;
+    }
+    if (inBacktick) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '`') { inBacktick = false; }
+      continue;
+    }
+    if (ch === '/' && next === '/') { inLineComment = true; i += 1; continue; }
+    if (ch === '/' && next === '*') { inBlockComment = true; i += 1; continue; }
+    if (ch === '\'') { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === '`') { inBacktick = true; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      stack.push(ch);
+      lineStack.push(line);
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      const expected = ch === ')' ? '(' : (ch === ']' ? '[' : '{');
+      if (stack.length === 0 || stack[stack.length - 1] !== expected) {
+        return path + ':' + line + ': Unmatched closing delimiter "' + ch + '".';
+      }
+      stack.pop();
+      lineStack.pop();
+    }
+  }
+  if (inBlockComment) { return path + ': Unclosed block comment.'; }
+  if (inSingle || inDouble || inBacktick) { return path + ': Unclosed string literal.'; }
+  if (stack.length > 0) {
+    const idx = stack.length - 1;
+    return path + ':' + lineStack[idx] + ': Unclosed "' + stack[idx] + '".';
+  }
+  return '';
+}
+
+export async function checkHarmonyEditedFileSyntax(
+  workspace: LocalWorkspace,
+  path: string,
+  content: string
+): Promise<string> {
+  const lower = (path ?? '').toLowerCase();
+  if (!/\.(?:md|markdown|txt|patch|diff|rst)$/i.test(lower)) {
+    const conflict = detectConflictMarkers(content);
+    if (conflict) { return path + ': ' + conflict; }
+  }
+  if (lower.endsWith('.json')) {
+    try {
+      JSON.parse(content.replace(/^\uFEFF/, ''));
+      return '';
+    } catch (err) {
+      return path + ': JSON syntax error: ' + ((err as Error).message ?? 'invalid JSON').slice(0, 160);
+    }
+  }
+  if (isSupportedJavaScriptPath(path)) {
+    return (await checkProjectJavaScript(workspace, path, content)).trim();
+  }
+  if (/\.(?:ts|tsx|mts|cts|ets|jsonc|json5)$/i.test(lower)) {
+    return checkBalancedDelimiters(content, path);
+  }
+  return '';
 }

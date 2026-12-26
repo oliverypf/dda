@@ -1,11 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { access, mkdir, rm, stat } from 'node:fs/promises';
+import { access, lstat, mkdir, readdir, rm, stat, symlink, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
 const MAX_GIT_OUTPUT_BYTES = 8 * 1024 * 1024;
 const DEFAULT_GIT_TIMEOUT_MS = 60_000;
+const SNAPSHOT_CACHE_TTL_MS = 5_000;
+const SNAPSHOT_CACHE_MAX_ENTRIES = 16;
+const inflightSnapshots = new Map();
+const recentSnapshots = new Map();
 
 const codedError = (code, message) => {
   const error = new Error(`${code}:${message}`);
@@ -227,6 +231,85 @@ const createWorkingTreeSnapshotCommit = async ({ checkout, baseCommit, signal })
   }
 };
 
+const getOrCreateWorkingTreeSnapshotCommit = async ({ checkout, baseCommit, statusKey, signal }) => {
+  const key = `${checkout}::${baseCommit}::${statusKey}`;
+  const now = Date.now();
+  for (const [k, entry] of recentSnapshots.entries()) {
+    if (now - entry.createdAtMs > SNAPSHOT_CACHE_TTL_MS) {
+      recentSnapshots.delete(k);
+    }
+  }
+  const cached = recentSnapshots.get(key);
+  if (cached) return cached.result;
+  const inflight = inflightSnapshots.get(key);
+  if (inflight) return inflight;
+  const promise = createWorkingTreeSnapshotCommit({ checkout, baseCommit, signal })
+    .then((result) => {
+      if (recentSnapshots.size >= SNAPSHOT_CACHE_MAX_ENTRIES) {
+        const oldestKey = recentSnapshots.keys().next().value;
+        if (oldestKey !== undefined) recentSnapshots.delete(oldestKey);
+      }
+      recentSnapshots.set(key, { result, createdAtMs: Date.now() });
+      return result;
+    })
+    .finally(() => {
+      inflightSnapshots.delete(key);
+    });
+  inflightSnapshots.set(key, promise);
+  return promise;
+};
+
+const isSymbolicLinkPath = async (targetPath) => {
+  try {
+    return (await lstat(targetPath)).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+
+const linkNodeModulesJunctions = async (checkout, worktreePath) => {
+  const linked = [];
+  const candidates = [''];
+  try {
+    const topEntries = await readdir(checkout, { withFileTypes: true });
+    for (const entry of topEntries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'target') continue;
+      candidates.push(entry.name);
+    }
+  } catch {
+    // Best-effort scan of immediate workspace subdirs.
+  }
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  for (const relDir of candidates) {
+    const srcNm = relDir ? join(checkout, relDir, 'node_modules') : join(checkout, 'node_modules');
+    const destParent = relDir ? join(worktreePath, relDir) : worktreePath;
+    const destNm = join(destParent, 'node_modules');
+    if (!(await isDirectory(srcNm))) continue;
+    if (relDir && !(await isDirectory(destParent))) continue;
+    if (await pathExists(destNm) || await isSymbolicLinkPath(destNm)) continue;
+    try {
+      await symlink(srcNm, destNm, linkType);
+      linked.push(relDir ? `${relDir}/node_modules` : 'node_modules');
+    } catch {
+      // Best-effort: never fail worktree creation if junctions are disallowed.
+    }
+  }
+  return linked;
+};
+
+export const unlinkWorktreeJunctions = async (worktree) => {
+  if (!worktree?.path || !Array.isArray(worktree.linkedJunctions) || worktree.linkedJunctions.length === 0) {
+    return;
+  }
+  for (const relPath of worktree.linkedJunctions) {
+    const dest = join(worktree.path, relPath);
+    if (await isSymbolicLinkPath(dest)) {
+      await unlink(dest).catch(() => {});
+    }
+  }
+};
+
 /**
  * Allocate an isolated linked git worktree for a write-capable subagent.
  */
@@ -269,7 +352,12 @@ export async function allocateSubagentWorktree({
   let snapshotCommit = null;
   let snapshotFallbackReason;
   if (baseMode === 'WORKING_TREE_SNAPSHOT' && primaryDirtyCount > 0) {
-    const snap = await createWorkingTreeSnapshotCommit({ checkout, baseCommit, signal });
+    const snap = await getOrCreateWorkingTreeSnapshotCommit({
+      checkout,
+      baseCommit,
+      statusKey: statusOut.exitCode === 0 ? statusOut.stdout : String(primaryDirtyCount),
+      signal
+    });
     if (snap.snapshotCommit) {
       snapshotCommit = snap.snapshotCommit;
       startCommit = snap.snapshotCommit;
@@ -281,6 +369,7 @@ export async function allocateSubagentWorktree({
   const branch = await allocateUniqueBranch(primary, runId, subagentId, signal);
   const path = await allocateUniqueDestination(checkout, runId, subagentId);
   await runGit(primary, ['worktree', 'add', '-b', branch, path, startCommit], { signal });
+  const linkedJunctions = await linkNodeModulesJunctions(checkout, path);
 
   const workspace = prefix ? join(path, prefix) : path;
   const worktree = {
@@ -296,6 +385,7 @@ export async function allocateSubagentWorktree({
     snapshotCommit,
     baseMode,
     primaryDirtyCount,
+    linkedJunctions,
     ...(snapshotFallbackReason ? { snapshotFallbackReason } : {}),
     createdAtMs: Date.now()
   };
@@ -316,6 +406,7 @@ export async function finalizeSubagentWorktree(worktree, { autoCommitMessage, si
   if (!worktree?.path || !worktree?.branch) {
     throw codedError('SUBAGENT_WORKTREE_INVALID', 'Invalid subagent worktree descriptor.');
   }
+  await unlinkWorktreeJunctions(worktree);
   const statusRes = await runGit(
     worktree.path,
     ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'],
@@ -368,6 +459,9 @@ export async function finalizeSubagentWorktree(worktree, { autoCommitMessage, si
     .map((line) => line.trim())
     .filter(Boolean);
   const commitCount = Number.parseInt(countRes.stdout, 10) || 1;
+  if (worktree.checkout && worktree.path) {
+    worktree.linkedJunctions = await linkNodeModulesJunctions(worktree.checkout, worktree.path);
+  }
   return {
     hasChanges: changedFiles.length > 0 || commitCount > 0,
     autoCommitted,
@@ -538,6 +632,7 @@ export async function integrateSubagentWorktree(worktree, {
  */
 export async function discardSubagentWorktree(worktree, { force = true, signal } = {}) {
   if (!worktree?.primary) return { removed: false, reason: 'MISSING_PRIMARY' };
+  await unlinkWorktreeJunctions(worktree);
   const branchRef = `refs/heads/${worktree.branch}`;
   let removeError;
   if (worktree.path && await pathExists(worktree.path)) {
@@ -586,8 +681,10 @@ export async function discardSubagentWorktree(worktree, { force = true, signal }
 export function detectSubagentFileOverlaps(results = []) {
   const byPath = new Map();
   for (const item of results) {
-    const files = item?.worktree?.changedFiles;
-    if (!Array.isArray(files)) continue;
+    const files = Array.isArray(item?.worktree?.changedFiles)
+      ? item.worktree.changedFiles
+      : (Array.isArray(item?.changedFiles) ? item.changedFiles : null);
+    if (!files) continue;
     for (const filePath of files) {
       const key = process.platform === 'win32' ? filePath.replaceAll('\\', '/').toLowerCase() : filePath.replaceAll('\\', '/');
       let entry = byPath.get(key);

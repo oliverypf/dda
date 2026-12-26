@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto';
 import dns from 'node:dns';
 import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import { stableToolDefinitions, cacheSessionId } from '../prompt-cache.mjs';
+import {
+  stableToolDefinitions,
+  cacheSessionId,
+  shouldUseExplicitCacheControl,
+  applyChatCacheControlBreakpoints
+} from '../prompt-cache.mjs';
 import { providerTokenUsage } from '../model-usage.mjs';
 import { acquireModelSlot, noteModelRateLimit } from '../model-concurrency-gate.mjs';
 import { redactPromptRequest } from '../prompt-secret-redactor.mjs';
@@ -335,18 +340,22 @@ const responseInput = (messages) => messages.flatMap((message) => {
   return items;
 });
 
-const chatMessages = (messages) => messages.flatMap((message) => {
+const chatMessages = (messages, { includeReasoningContent = true } = {}) => messages.flatMap((message) => {
   const blocks = Array.isArray(message.content) ? message.content : [{ type: 'text', text: textFromContent(message.content) }];
   const text = blocks.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('');
+  const reasoning = includeReasoningContent
+    ? blocks.filter((block) => block?.type === 'reasoning' && typeof block.text === 'string').map((block) => block.text).join('')
+    : '';
   const imageBlocks = message.role === 'assistant' ? [] : imageBlocksFromContent(blocks);
   const toolCalls = blocks.filter((block) => block?.type === 'tool-call');
   const toolResults = blocks.filter((block) => block?.type === 'tool-result');
   const wire = [];
   if (message.role === 'assistant') {
-    if (text || toolCalls.length) {
+    if (text || reasoning || toolCalls.length) {
       wire.push({
         role: 'assistant',
-        content: text || null,
+        content: text || (toolCalls.length ? null : ''),
+        ...(reasoning ? { reasoning_content: reasoning } : {}),
         ...(toolCalls.length ? {
           tool_calls: toolCalls.map((call) => ({
             id: call.id,
@@ -398,9 +407,17 @@ const responsesTools = (tools) => Array.isArray(tools) && tools.length > 0
   ? tools.map((tool) => ({ type: 'function', ...toolDefinition(tool) }))
   : undefined;
 
-const chatCompletionsTools = (tools) => Array.isArray(tools) && tools.length > 0
-  ? tools.map((tool) => ({ type: 'function', function: toolDefinition(tool) }))
-  : undefined;
+const chatCompletionsTools = (tools, { cacheControl = false, lastTier0Index = -1 } = {}) => {
+  if (!Array.isArray(tools) || tools.length === 0) return undefined;
+  const serialized = tools.map((tool) => ({ type: 'function', function: toolDefinition(tool) }));
+  if (cacheControl) {
+    const targetIdx = lastTier0Index >= 0 && lastTier0Index < serialized.length
+      ? lastTier0Index
+      : serialized.length - 1;
+    serialized[targetIdx] = { ...serialized[targetIdx], cache_control: { type: 'ephemeral' } };
+  }
+  return serialized;
+};
 
 const parseJson = (raw) => {
   try {
@@ -824,6 +841,8 @@ const resolveEnvInt = (name, fallback) => {
 const REASONING_EFFORT_HOSTS = new Set(['opencode.ai', 'api.deepseek.com', 'api.openai.com']);
 const REASONING_EFFORT_MODEL_RE = /(?:^|\/)(?:deepseek-v4|deepseek-reasoner|deepseek-r1|mimo-v2|o1\b|o3\b|o4\b|o4-mini|gpt-5|qwen3|qwq|glm-(?:4\.5|4\.6|4\.7|5|z1)|kimi-k2|claude-(?:3-7|sonnet-4|opus-4)|gemini-(?:2\.5|3))/iu;
 const unsupportedReasoningEffortEndpoints = new Set();
+const unsupportedReasoningContentEndpoints = new Set();
+const unsupportedCacheControlEndpoints = new Set();
 
 export const supportsOpenAICompatReasoningEffort = ({ endpoint = '', model = '', options = {}, explicit = false, env = process.env } = {}) => {
   const envMode = String(env?.DDA_OPENAI_COMPAT_THINKING ?? '').trim().toLowerCase();
@@ -887,11 +906,22 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
       const apiKey = process.env[apiKeyEnv]?.trim();
       if (!apiKey) throw new Error(`MISSING_CREDENTIAL:${apiKeyEnv}`);
       const cacheEnabled = process.env.DDA_PROMPT_CACHE !== 'off';
+      let hostname = '';
+      try { hostname = new URL(endpoint).hostname.toLowerCase(); } catch { hostname = ''; }
+      const endpointModelKey = `${endpoint}::${model}`;
       const scopedSession = cacheEnabled && request.cacheScope ? cacheSessionId({
         scope: request.cacheScope, endpoint, model, role: request.cacheRole ?? 'executor',
-        system: request.system ?? '', tools: request.tools
+        system: request.system ?? ''
       }) : sessionId;
       const requestTools = cacheEnabled ? stableToolDefinitions(request.tools) : request.tools;
+      const lastTier0ToolIndex = cacheEnabled && Array.isArray(request.tools)
+        ? request.tools.filter((tool) => (Number.isInteger(tool?._cacheTier) ? tool._cacheTier : 0) <= 0).length - 1
+        : -1;
+      const allowReasoningContent = cacheEnabled
+        && protocol === 'chat-completions'
+        && hostname !== 'api.openai.com'
+        && !unsupportedReasoningContentEndpoints.has(endpointModelKey)
+        && !unsupportedReasoningContentEndpoints.has(endpoint);
       const requestedMaxTokens = Number.isInteger(request.maxTokens) && request.maxTokens > 0
         ? request.maxTokens
         : undefined;
@@ -914,6 +944,7 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
         && supportsOpenAICompatReasoningEffort({ endpoint, model, options, explicit: explicitEffort });
       const chatReasoningEffort = allowCompatReasoningEffort ? wireChatReasoningEffort(requestedEffort) : undefined;
       const responsesReasoningEffort = allowCompatReasoningEffort ? wireResponsesReasoningEffort(requestedEffort) : undefined;
+      let plainChatWireMessages;
       const body = protocol === 'responses'
         ? (() => {
             const tools = responsesTools(requestTools);
@@ -931,12 +962,21 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
             };
           })()
         : (() => {
-            const tools = chatCompletionsTools(requestTools);
+            const useCacheControl = cacheEnabled
+              && !unsupportedCacheControlEndpoints.has(endpointModelKey)
+              && !unsupportedCacheControlEndpoints.has(endpoint)
+              && shouldUseExplicitCacheControl({ endpoint, model, protocol });
+            const tools = chatCompletionsTools(requestTools, { cacheControl: useCacheControl, lastTier0Index: lastTier0ToolIndex });
+            const historyMessages = chatMessages(request.messages, { includeReasoningContent: allowReasoningContent });
+            plainChatWireMessages = request.system
+              ? [{ role: 'system', content: request.system }, ...historyMessages]
+              : historyMessages;
+            const messages = useCacheControl
+              ? applyChatCacheControlBreakpoints(plainChatWireMessages)
+              : plainChatWireMessages;
             return {
               model,
-              messages: request.system
-                ? [{ role: 'system', content: request.system }, ...chatMessages(request.messages)]
-                : chatMessages(request.messages),
+              messages,
               ...(requestedMaxTokens !== undefined ? { max_tokens: requestedMaxTokens } : {}),
               ...(requestedTemperature !== undefined ? { temperature: requestedTemperature } : {}),
               ...(chatReasoningEffort !== undefined ? { reasoning_effort: chatReasoningEffort } : {}),
@@ -946,12 +986,12 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
             };
           })();
       if (protocol === 'chat-completions' && process.env.DDA_STREAM_USAGE !== 'off') body.stream_options = { include_usage: true };
-      // Only the official OpenAI host is assumed to support this routing field.
-      // Compatible gateways still benefit from identical prefixes and their
-      // configured session header, without being sent unsupported cache keys.
-      if (cacheEnabled && request.cacheScope && new URL(endpoint).hostname === 'api.openai.com') {
+      // Only the official OpenAI host (or explicit DDA_PROMPT_CACHE_KEY=on) is
+      // sent prompt_cache_key. Compatible gateways still benefit from identical
+      // prefixes and their configured session header.
+      if (cacheEnabled && request.cacheScope && (hostname === 'api.openai.com' || process.env.DDA_PROMPT_CACHE_KEY === 'on')) {
         body.prompt_cache_key = cacheSessionId({ scope: request.cacheScope, endpoint, model,
-          role: request.cacheRole ?? 'executor', system: request.system ?? '', tools: requestTools });
+          role: request.cacheRole ?? 'executor', system: request.system ?? '' });
       }
       if (request.logprobs === true && protocol === 'chat-completions') {
         body.logprobs = true;
@@ -972,16 +1012,64 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
         signal: request.signal
       }, { retries, retryDelayMs, transportBudget: request.transportBudget });
 
-      let response = await sendStreamRequest(body);
-      if (!response.ok && response.status === 400 && (body.reasoning_effort !== undefined || body.reasoning !== undefined)) {
+      let sentReasoningContent = protocol === 'chat-completions'
+        && Array.isArray(body.messages)
+        && body.messages.some((msg) => typeof msg?.reasoning_content === 'string' && msg.reasoning_content.length > 0);
+      let sentCacheControl = protocol === 'chat-completions' && body.messages !== plainChatWireMessages;
+      let activeBody = body;
+      let response = await sendStreamRequest(activeBody);
+      for (let fallbackAttempt = 0; fallbackAttempt < 2 && !response.ok && response.status === 400; fallbackAttempt += 1) {
         const raw400 = await response.text().catch(() => '');
-        if (/reasoning_effort|reasoning(?:\.effort)?\b.*(?:unsupported|unknown|invalid|unrecognized|not\s+supported|not\s+allowed)|(?:unsupported|unknown|invalid|unrecognized|not\s+supported|not\s+allowed).*(?:reasoning_effort|reasoning(?:\.effort)?)/iu.test(raw400)) {
+        let nextBody;
+        let stripped = false;
+        const cloneBody = () => {
+          if (!nextBody) nextBody = { ...activeBody };
+          return nextBody;
+        };
+        if ((activeBody.reasoning_effort !== undefined || activeBody.reasoning !== undefined)
+          && /reasoning_effort|reasoning(?:\.effort)?\b.*(?:unsupported|unknown|invalid|unrecognized|not\s+supported|not\s+allowed)|(?:unsupported|unknown|invalid|unrecognized|not\s+supported|not\s+allowed).*(?:reasoning_effort|reasoning(?:\.effort)?)/iu.test(raw400)) {
           unsupportedReasoningEffortEndpoints.add(reasoningCacheKey);
-          const fallbackBody = { ...body };
-          delete fallbackBody.reasoning_effort;
-          delete fallbackBody.reasoning;
-          response = await sendStreamRequest(fallbackBody);
-        } else {
+          const target = cloneBody();
+          delete target.reasoning_effort;
+          delete target.reasoning;
+          stripped = true;
+        }
+        if (sentCacheControl
+          && /cache_control|ephemeral|content.*(?:must be a string|expected string)/iu.test(raw400)) {
+          unsupportedCacheControlEndpoints.add(endpointModelKey);
+          const target = cloneBody();
+          target.messages = sentReasoningContent
+            ? plainChatWireMessages
+            : plainChatWireMessages.map((msg) => {
+                if (!msg || typeof msg !== 'object' || !Object.hasOwn(msg, 'reasoning_content')) return msg;
+                const copy = { ...msg };
+                delete copy.reasoning_content;
+                return copy;
+              });
+          if (Array.isArray(target.tools)) {
+            target.tools = target.tools.map((entry) => {
+              if (!entry || typeof entry !== 'object' || !Object.hasOwn(entry, 'cache_control')) return entry;
+              const copy = { ...entry };
+              delete copy.cache_control;
+              return copy;
+            });
+          }
+          sentCacheControl = false;
+          stripped = true;
+        }
+        if (sentReasoningContent && /reasoning_content/iu.test(raw400)) {
+          unsupportedReasoningContentEndpoints.add(endpointModelKey);
+          const target = cloneBody();
+          target.messages = (target.messages ?? activeBody.messages).map((msg) => {
+            if (!msg || typeof msg !== 'object' || !Object.hasOwn(msg, 'reasoning_content')) return msg;
+            const copy = { ...msg };
+            delete copy.reasoning_content;
+            return copy;
+          });
+          sentReasoningContent = false;
+          stripped = true;
+        }
+        if (!stripped) {
           const parsed = parseJson(raw400);
           const transportCause = httpFailureCauseText(raw400, parsed, response._retryAfterMs);
           throw tagTransport(new Error(classifyModelHttpStatus(400)), 'HTTP', {
@@ -991,6 +1079,8 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
             ...(isHttpContextLengthOverflow(400, raw400, parsed) ? { contextLengthExceeded: true } : {})
           });
         }
+        activeBody = nextBody;
+        response = await sendStreamRequest(activeBody);
       }
       if (!response.ok || !response.body) {
         const raw = await response.text().catch(() => '');

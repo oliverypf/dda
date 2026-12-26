@@ -1,11 +1,11 @@
-# dda HarmonyOS PC 平台规范
+# dda HarmonyOS 平台规范
 
 版本：v1.0  
 状态：API 24 平台基线
 
 ## 1. 平台定位
 
-dda 是 HarmonyOS PC/2in1 原生 ArkTS + ArkUI Agent Harness。当前工程 `targetSdkVersion` 和 `compatibleSdkVersion` 均为 HarmonyOS 6.1.1 API 24，Stage 模型，模块声明 `phone`、`tablet`、`2in1`。
+dda 是面向 HarmonyOS 手机、平板和 PC/2in1 的原生 ArkTS + ArkUI Agent Harness。当前工程 `targetSdkVersion` 和 `compatibleSdkVersion` 均为 HarmonyOS 6.1.1 API 24，Stage 模型，模块声明 `phone`、`tablet`、`2in1`。
 
 产品能力分级：
 
@@ -13,7 +13,7 @@ dda 是 HarmonyOS PC/2in1 原生 ArkTS + ArkUI Agent Harness。当前工程 `tar
 | --- | --- | --- |
 | `2in1` | 完整 PC 工作台 | 多面板 UI、远程 App Server、工作区、审批、回放 |
 | `tablet` | 远程控制/轻量工作台 | 会话、审批、只读 workspace；复杂布局降级 |
-| `phone` | Companion | 监控、消息、审批和历史；不承诺本地 Executor |
+| `phone` | 单栏移动工作台 | 新建与恢复会话、项目与文件导入、消息、审批、澄清、设置；目录选择按系统能力开放，不承诺独立进程执行或常驻后台 |
 
 本地进程执行、后台常驻和企业扩展均通过 runtime capability gate；设备类型本身不构成能力证明。
 
@@ -169,7 +169,7 @@ interface PlatformCapabilitySnapshot {
 - CI 执行 ArkTS 编译、lint、unit、ohosTest、schema/依赖检查和 release build；
 - Debug/Release/Enterprise flavor 的权限和 feature flag 分离；
 - release 开启签名、混淆评估、敏感字符串扫描和 SBOM；
-- 2in1 为主验收设备，tablet/phone 做 companion 回归。
+- 2in1 验收多栏工作台；phone 验收 320/360/412 vp 竖屏、横屏与软键盘弹出后的单栏会话、项目切换、发送、长审批和返回操作；tablet 回归分屏和宽屏切换。
 
 当前仓库没有可直接调用的 `hvigorw`，因此补齐 wrapper/CI 是 Phase 0.5 的工程就绪项。
 

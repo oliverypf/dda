@@ -52,7 +52,7 @@ import {
   mergeCharactersIntoBible,
   normalizeCharacterBibleData
 } from './drama-character-bible.mjs';
-import { reviewDramaVisualConsistency } from './drama-visual-review.mjs';
+import { captureDramaSceneKeyframes, reviewDramaVisualConsistency } from './drama-visual-review.mjs';
 import {
   VOICE_PRESETS,
   VOICE_PRESET_IDS,
@@ -62,7 +62,7 @@ import {
   seedVoiceClipCache
 } from './drama-voice.mjs';
 import { renderDramaVideo, verifyDramaMasterHtml } from './drama-renderer.mjs';
-import { DRAMA_GENRES, planDramaScript, reviewDramaScript } from './drama-script-review.mjs';
+import { DRAMA_GENRES, computeDeterministicDramaDiagnostics, planDramaScript, reviewDramaScript } from './drama-script-review.mjs';
 
 const MAX_DRAMA_VIDEO_BYTES = 160 * 1024 * 1024;
 const sha256 = (value) => `sha256:${createHash('sha256').update(value).digest('hex')}`;
@@ -138,6 +138,7 @@ const propStepSchema = {
 const propSchema = {
   type: 'object',
   additionalProperties: false,
+  description: 'Visual stage prop object (must be an object such as { kind: "terminal", title: "...", lines: [...] }, never a bare string).',
   properties: {
     kind: { type: 'string', enum: [...DRAMA_PROP_KINDS] },
     type: { type: 'string', enum: [...DRAMA_PROP_KINDS] },
@@ -249,6 +250,10 @@ const dramaSpecSchema = {
     title: { type: 'string', minLength: 1, maxLength: 100 },
     subtitle: { type: 'string', maxLength: 120 },
     tagline: { type: 'string', maxLength: 96 },
+    episodeNumber: { type: 'integer', minimum: 1, maximum: 99, description: 'Optional series episode index (formats introCard kicker as EP NN).' },
+    totalEpisodes: { type: 'integer', minimum: 1, maximum: 99, description: 'Optional total episodes in a multi-episode series.' },
+    recap: { type: 'string', maxLength: 180, description: 'Optional brief "前情提要" cold-open recap card for episode >= 2.' },
+    previousRecap: { type: 'string', maxLength: 180 },
     cliffhanger: { type: 'string', maxLength: 140, description: 'Optional series cliffhanger / next-episode hook rendered on the end card.' },
     aspectRatio: { type: 'string', enum: ['16:9', '9:16'], description: '"16:9" (1280x720 cinema widescreen, default) or "9:16" (720x1280 vertical short drama for mobile/Douyin).' },
     orientation: { type: 'string', enum: ['landscape', 'portrait', 'vertical', 'horizontal'] },
@@ -299,7 +304,8 @@ const dramaSpecSchema = {
           avatarStyle: { type: 'string', enum: ['humanoid', 'orb'], description: 'For AI characters: "humanoid" (digital human co-star) or "orb" (holographic AI core).' },
           desire: { type: 'string', maxLength: 120 },
           flawOrStance: { type: 'string', maxLength: 120 },
-          voiceHabit: { type: 'string', maxLength: 100 }
+          voiceHabit: { type: 'string', maxLength: 100 },
+          relationships: { type: 'string', maxLength: 160, description: 'Optional cross-episode character relationship note for continuity.' }
         }
       }
     },
@@ -508,12 +514,19 @@ function siblingPathWithExt(basePath, newExt) {
   return `${basePath.slice(0, basePath.length - ext.length)}${newExt}`;
 }
 
+const dramaPatchError = (message) => {
+  const err = new Error(`DRAMA_PATCH_INVALID:${message}`);
+  err.name = 'DramaPatchError';
+  err.code = 'DRAMA_PATCH_INVALID';
+  return err;
+};
+
 export function applyDramaPatchOps(baseSpec, ops) {
   if (!baseSpec || typeof baseSpec !== 'object' || Array.isArray(baseSpec)) {
-    throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama.patch base spec is missing');
+    throw dramaPatchError('drama.patch base spec is missing');
   }
   if (!Array.isArray(ops) || ops.length === 0) {
-    throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama.patch ops must be a non-empty array');
+    throw dramaPatchError('drama.patch ops must be a non-empty array');
   }
   const next = structuredClone(baseSpec);
   if (!Array.isArray(next.scenes)) next.scenes = [];
@@ -525,7 +538,7 @@ export function applyDramaPatchOps(baseSpec, ops) {
     const kind = typeof op?.op === 'string' ? op.op.trim() : '';
     if (kind === 'update_meta') {
       const patch = op.meta ?? op.patch;
-      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] update_meta requires meta/patch object`);
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw dramaPatchError(`drama.patch ops[${i}] update_meta requires meta/patch object`);
       for (const [k, v] of Object.entries(patch)) {
         if (k === 'scenes' || k === 'characters') continue;
         if (v === null) delete next[k];
@@ -535,42 +548,114 @@ export function applyDramaPatchOps(baseSpec, ops) {
       continue;
     }
     if (kind === 'update_character') {
-      const charId = typeof op.characterId === 'string' ? op.characterId.trim() : '';
+      const charId = typeof op.characterId === 'string' ? op.characterId.trim() : (typeof op.characterData?.id === 'string' ? op.characterData.id.trim() : '');
       const patch = op.characterData ?? op.patch;
       if (!charId || !patch || typeof patch !== 'object' || Array.isArray(patch)) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] update_character requires characterId and characterData/patch`);
+        throw dramaPatchError(`drama.patch ops[${i}] update_character requires characterId and characterData/patch`);
       }
       const idx = next.characters.findIndex((c) => c?.id === charId);
       if (idx < 0) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] character "${charId}" not found`);
+        if ((op.upsert === true || patch.name) && next.characters.length < MAX_DRAMA_CHARACTERS) {
+          next.characters.push({ ...structuredClone(patch), id: charId });
+          applied.push(`add_character:${charId}`);
+          continue;
+        }
+        throw dramaPatchError(`drama.patch ops[${i}] character "${charId}" not found`);
       }
       next.characters[idx] = { ...next.characters[idx], ...structuredClone(patch), id: charId };
       applied.push(`update_character:${charId}`);
       continue;
     }
+    if (kind === 'add_character') {
+      const charPayload = op.characterData ?? op.character ?? op.patch ?? op.data;
+      const charId = typeof (op.characterId || charPayload?.id) === 'string'
+        ? String(op.characterId || charPayload.id).trim()
+        : '';
+      if (!charId || !charPayload || typeof charPayload !== 'object' || Array.isArray(charPayload)) {
+        throw dramaPatchError(`drama.patch ops[${i}] add_character requires characterData with id`);
+      }
+      const idx = next.characters.findIndex((c) => c?.id === charId);
+      if (idx >= 0) {
+        next.characters[idx] = { ...next.characters[idx], ...structuredClone(charPayload), id: charId };
+        applied.push(`update_character:${charId}`);
+      } else {
+        if (next.characters.length >= MAX_DRAMA_CHARACTERS) {
+          throw dramaPatchError(`drama.patch ops[${i}] cannot exceed MAX_DRAMA_CHARACTERS (${MAX_DRAMA_CHARACTERS})`);
+        }
+        next.characters.push({ ...structuredClone(charPayload), id: charId });
+        applied.push(`add_character:${charId}`);
+      }
+      continue;
+    }
+    if (kind === 'move_scene') {
+      const fromNum = Number(op.fromScene ?? op.scene);
+      const toNum = Number(op.toScene ?? op.index);
+      if (!Number.isInteger(fromNum) || fromNum < 1 || fromNum > next.scenes.length) {
+        throw dramaPatchError(`drama.patch ops[${i}] move_scene fromScene ${op.fromScene ?? op.scene} out of range 1..${next.scenes.length}`);
+      }
+      if (!Number.isInteger(toNum) || toNum < 1 || toNum > next.scenes.length) {
+        throw dramaPatchError(`drama.patch ops[${i}] move_scene toScene ${op.toScene ?? op.index} out of range 1..${next.scenes.length}`);
+      }
+      const [moved] = next.scenes.splice(fromNum - 1, 1);
+      next.scenes.splice(toNum - 1, 0, moved);
+      applied.push(`move_scene:${fromNum}->${toNum}`);
+      continue;
+    }
+    if (kind === 'apply_rewrites') {
+      const list = Array.isArray(op.rewrites) ? op.rewrites : [];
+      if (list.length === 0) {
+        throw dramaPatchError(`drama.patch ops[${i}] apply_rewrites requires a non-empty rewrites array`);
+      }
+      let count = 0;
+      for (let rIdx = 0; rIdx < list.length; rIdx += 1) {
+        const rw = list[rIdx];
+        const sNum = Number(rw?.scene);
+        const bNum = Number(rw?.beat);
+        if (!Number.isInteger(sNum) || sNum < 1 || sNum > next.scenes.length) {
+          throw dramaPatchError(`drama.patch ops[${i}].rewrites[${rIdx}] scene ${rw?.scene} out of range 1..${next.scenes.length}`);
+        }
+        const scObj = next.scenes[sNum - 1];
+        if (!Array.isArray(scObj.beats) || !Number.isInteger(bNum) || bNum < 1 || bNum > scObj.beats.length) {
+          throw dramaPatchError(`drama.patch ops[${i}].rewrites[${rIdx}] beat ${rw?.beat} out of range 1..${scObj.beats?.length || 0}`);
+        }
+        const mergedBeat = { ...scObj.beats[bNum - 1] };
+        const nextText = typeof rw.text === 'string' ? rw.text : (typeof rw.after === 'string' ? rw.after : undefined);
+        if (nextText !== undefined && nextText.trim()) mergedBeat.text = nextText;
+        for (const field of ['speaker', 'target', 'emotion', 'action', 'blocking', 'shot', 'camera', 'sfx', 'interrupt', 'emphasis', 'callout', 'impactText', 'subtext']) {
+          if (rw[field] !== undefined) {
+            if (rw[field] === null) delete mergedBeat[field];
+            else mergedBeat[field] = structuredClone(rw[field]);
+          }
+        }
+        scObj.beats[bNum - 1] = mergedBeat;
+        count += 1;
+      }
+      applied.push(`apply_rewrites:${count}`);
+      continue;
+    }
     if (kind === 'update_scene' || kind === 'replace_scene' || kind === 'remove_scene') {
       const sceneNum = Number(op.scene);
       if (!Number.isInteger(sceneNum) || sceneNum < 1 || sceneNum > next.scenes.length) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] scene index ${op.scene} out of range 1..${next.scenes.length}`);
+        throw dramaPatchError(`drama.patch ops[${i}] scene index ${op.scene} out of range 1..${next.scenes.length}`);
       }
       const idx = sceneNum - 1;
       if (kind === 'remove_scene') {
         if (next.scenes.length <= 1) {
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama.patch cannot remove the last remaining scene');
+          throw dramaPatchError('drama.patch cannot remove the last remaining scene');
         }
         next.scenes.splice(idx, 1);
         applied.push(`remove_scene:${sceneNum}`);
       } else if (kind === 'replace_scene') {
         const scenePayload = op.sceneData ?? op.data;
         if (!scenePayload || typeof scenePayload !== 'object' || Array.isArray(scenePayload)) {
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] replace_scene requires sceneData/data object`);
+          throw dramaPatchError(`drama.patch ops[${i}] replace_scene requires sceneData/data object`);
         }
         next.scenes[idx] = structuredClone(scenePayload);
         applied.push(`replace_scene:${sceneNum}`);
       } else {
         const patch = op.sceneData ?? op.patch;
         if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] update_scene requires sceneData/patch object`);
+          throw dramaPatchError(`drama.patch ops[${i}] update_scene requires sceneData/patch object`);
         }
         const merged = { ...next.scenes[idx] };
         for (const [k, v] of Object.entries(patch)) {
@@ -585,11 +670,11 @@ export function applyDramaPatchOps(baseSpec, ops) {
     if (kind === 'insert_scene') {
       const scenePayload = op.sceneData ?? op.data;
       if (!scenePayload || typeof scenePayload !== 'object' || Array.isArray(scenePayload)) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] insert_scene requires sceneData/data object`);
+        throw dramaPatchError(`drama.patch ops[${i}] insert_scene requires sceneData/data object`);
       }
       const insertAt = op.index === undefined ? next.scenes.length : Number(op.index) - 1;
       if (!Number.isInteger(insertAt) || insertAt < 0 || insertAt > next.scenes.length) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] insert_scene index ${op.index} out of range 1..${next.scenes.length + 1}`);
+        throw dramaPatchError(`drama.patch ops[${i}] insert_scene index ${op.index} out of range 1..${next.scenes.length + 1}`);
       }
       next.scenes.splice(insertAt, 0, structuredClone(scenePayload));
       applied.push(`insert_scene:${insertAt + 1}`);
@@ -598,19 +683,19 @@ export function applyDramaPatchOps(baseSpec, ops) {
     if (kind === 'update_beat' || kind === 'insert_beat' || kind === 'remove_beat') {
       const sceneNum = Number(op.scene);
       if (!Number.isInteger(sceneNum) || sceneNum < 1 || sceneNum > next.scenes.length) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] scene index ${op.scene} out of range 1..${next.scenes.length}`);
+        throw dramaPatchError(`drama.patch ops[${i}] scene index ${op.scene} out of range 1..${next.scenes.length}`);
       }
       const sceneObj = next.scenes[sceneNum - 1];
       if (!Array.isArray(sceneObj.beats)) sceneObj.beats = [];
       if (kind === 'insert_beat') {
         const beatPayload = op.beatData ?? op.data ?? op.patch;
         if (!beatPayload || typeof beatPayload !== 'object' || Array.isArray(beatPayload)) {
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] insert_beat requires beatData/data object`);
+          throw dramaPatchError(`drama.patch ops[${i}] insert_beat requires beatData/data object`);
         }
         const rawPos = op.beat !== undefined ? op.beat : op.index;
         const insertAt = rawPos === undefined ? sceneObj.beats.length : Number(rawPos) - 1;
         if (!Number.isInteger(insertAt) || insertAt < 0 || insertAt > sceneObj.beats.length) {
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] insert_beat index ${rawPos} out of range 1..${sceneObj.beats.length + 1}`);
+          throw dramaPatchError(`drama.patch ops[${i}] insert_beat index ${rawPos} out of range 1..${sceneObj.beats.length + 1}`);
         }
         sceneObj.beats.splice(insertAt, 0, structuredClone(beatPayload));
         applied.push(`insert_beat:${sceneNum}:${insertAt + 1}`);
@@ -618,19 +703,19 @@ export function applyDramaPatchOps(baseSpec, ops) {
       }
       const beatNum = Number(op.beat);
       if (!Number.isInteger(beatNum) || beatNum < 1 || beatNum > sceneObj.beats.length) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] beat index ${op.beat} out of range 1..${sceneObj.beats.length}`);
+        throw dramaPatchError(`drama.patch ops[${i}] beat index ${op.beat} out of range 1..${sceneObj.beats.length}`);
       }
       const bIdx = beatNum - 1;
       if (kind === 'remove_beat') {
         if (sceneObj.beats.length <= 1) {
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch cannot remove the last remaining beat of scene ${sceneNum}`);
+          throw dramaPatchError(`drama.patch cannot remove the last remaining beat of scene ${sceneNum}`);
         }
         sceneObj.beats.splice(bIdx, 1);
         applied.push(`remove_beat:${sceneNum}:${beatNum}`);
       } else {
         const patch = op.beatData ?? op.patch ?? op.data;
         if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] update_beat requires beatData/patch object`);
+          throw dramaPatchError(`drama.patch ops[${i}] update_beat requires beatData/patch object`);
         }
         const merged = { ...sceneObj.beats[bIdx] };
         for (const [k, v] of Object.entries(patch)) {
@@ -642,7 +727,7 @@ export function applyDramaPatchOps(baseSpec, ops) {
       }
       continue;
     }
-    throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `drama.patch ops[${i}] unsupported op "${kind}"`);
+    throw dramaPatchError(`drama.patch ops[${i}] unsupported op "${kind}"`);
   }
   return { spec: next, applied };
 }
@@ -673,6 +758,31 @@ const dramaBeatPatchSchema = {
   properties: beatSchema.properties
 };
 
+const dramaRewriteItemSchema = {
+  type: 'object',
+  required: ['scene', 'beat'],
+  additionalProperties: false,
+  properties: {
+    scene: { type: 'integer', minimum: 1, maximum: 24 },
+    beat: { type: 'integer', minimum: 1, maximum: 24 },
+    text: { type: 'string', minLength: 1, maxLength: 180 },
+    after: { type: 'string', minLength: 1, maxLength: 180 },
+    speaker: { type: 'string', maxLength: 40 },
+    target: { type: 'string', maxLength: 40 },
+    emotion: { type: 'string', enum: [...DRAMA_EMOTIONS] },
+    action: { type: 'string', enum: [...DRAMA_ACTIONS] },
+    blocking: { type: 'string', enum: [...DRAMA_BLOCKING] },
+    shot: { type: 'string', enum: [...DRAMA_SHOTS] },
+    camera: { type: 'string', enum: [...DRAMA_CAMERAS] },
+    sfx: { type: 'string', enum: [...DRAMA_SFX] },
+    callout: { type: 'string', maxLength: 48 },
+    impactText: { type: 'string', maxLength: 24 },
+    interrupt: { type: 'boolean' },
+    emphasis: beatSchema.properties.emphasis,
+    subtext: { type: 'string', maxLength: 120 }
+  }
+};
+
 const dramaPatchInputSchema = {
   type: 'object',
   required: ['path', 'ops'],
@@ -694,14 +804,18 @@ const dramaPatchInputSchema = {
         required: ['op'],
         additionalProperties: false,
         properties: {
-          op: { type: 'string', enum: ['update_scene', 'replace_scene', 'insert_scene', 'remove_scene', 'update_beat', 'insert_beat', 'remove_beat', 'update_character', 'update_meta'] },
+          op: { type: 'string', enum: ['update_scene', 'replace_scene', 'insert_scene', 'remove_scene', 'move_scene', 'update_beat', 'insert_beat', 'remove_beat', 'update_character', 'add_character', 'apply_rewrites', 'update_meta'] },
           scene: { type: 'integer', minimum: 1, maximum: 24 },
           beat: { type: 'integer', minimum: 1, maximum: 24 },
           index: { type: 'integer', minimum: 1, maximum: 25 },
+          fromScene: { type: 'integer', minimum: 1, maximum: 24 },
+          toScene: { type: 'integer', minimum: 1, maximum: 24 },
           characterId: { type: 'string', minLength: 1, maxLength: 64 },
+          upsert: { type: 'boolean' },
           sceneData: dramaScenePatchSchema,
           beatData: dramaBeatPatchSchema,
           characterData: dramaCharacterPatchSchema,
+          rewrites: { type: 'array', minItems: 1, maxItems: 16, items: dramaRewriteItemSchema },
           meta: dramaMetaPatchSchema
         }
       }
@@ -809,16 +923,41 @@ export function normalizeDramaPatchInput(rawInput) {
       next.meta ??= next.patch;
       delete next.patch;
       changed = true;
-    } else if (next.op === 'update_character') {
+    } else if (next.op === 'update_character' || next.op === 'add_character') {
       if (next.patch !== undefined) {
         next.characterData ??= next.patch;
         delete next.patch;
+        changed = true;
+      }
+      if (next.data !== undefined) {
+        next.characterData ??= next.data;
+        delete next.data;
+        changed = true;
+      }
+      if (next.character !== undefined) {
+        next.characterData ??= next.character;
+        delete next.character;
         changed = true;
       }
       if (next.characterData && typeof next.characterData === 'object' && typeof next.characterData.hairStyle === 'string') {
         next.characterData = { ...next.characterData, hairStyle: canonicalizeDramaAlias('hairStyle', next.characterData.hairStyle) };
         changed = true;
       }
+    } else if (next.op === 'apply_rewrites' && Array.isArray(next.rewrites)) {
+      next.rewrites = next.rewrites.map((rw) => {
+        if (!rw || typeof rw !== 'object') return rw;
+        const copy = { ...rw };
+        if (copy.after !== undefined && copy.text === undefined) {
+          copy.text = copy.after;
+          delete copy.after;
+          changed = true;
+        }
+        if (typeof copy.shot === 'string') {
+          copy.shot = canonicalizeDramaAlias('shot', copy.shot);
+          changed = true;
+        }
+        return copy;
+      });
     } else if (['update_scene', 'replace_scene', 'insert_scene'].includes(next.op)) {
       if (next.patch !== undefined) { next.sceneData ??= next.patch; delete next.patch; changed = true; }
       if (next.data !== undefined) { next.sceneData ??= next.data; delete next.data; changed = true; }
@@ -868,7 +1007,7 @@ const DRAMA_BUILD_PROMPT_SCHEMA = {
       type: 'object',
       required: ['title', 'scenes'],
       additionalProperties: true,
-      description: 'Screenplay JSON: title, subtitle?, tagline?, cliffhanger?, aspectRatio?, theme?, visualStyle?, dramaMode?, genre?, fps?, targetDurationSec?, bgmMood?/bgm?, introCard?, endCard?, characterIds?, characters[] ({ id, name?, role?, type?, gender?, voice?, hairStyle?, outfit?, appearance?, seed?, desire?, flawOrStance?, voiceHabit? }), scenes[] ({ id?, title, dramaticGoal?, location?, timecode?, setting?, mood?, bgm?, transition?, imagePrompt?, imagePath?, prop?, chapterCard?, beats[] ({ speaker, target?, text, emotion?, action?, blocking?, shot?, camera?, sfx?, callout?, impactText?, interrupt?, emphasis?, subtext?, propUpdate?, pauseAfterSec? }) }).'
+      description: 'Screenplay JSON: title, subtitle?, tagline?, episodeNumber?, totalEpisodes?, recap?, cliffhanger?, aspectRatio?, theme?, visualStyle?, dramaMode?, genre?, fps?, targetDurationSec?, bgmMood?/bgm?, introCard?, endCard?, characterIds?, characters[] ({ id, name?, role?, type?, gender?, voice?, hairStyle?, outfit?, appearance?, seed?, desire?, flawOrStance?, voiceHabit?, relationships? }), scenes[] ({ id?, title, dramaticGoal?, location?, timecode?, setting?, mood?, bgm?, transition?, imagePrompt?, imagePath?, prop?: { kind, title?, subtitle?, status?, stamp?, code?, lines?, nodes?, edges?, steps? } (object, never string), chapterCard?: { kicker?, title?, subtitle?, durationSec? }, beats[] ({ speaker, target?, text, emotion?, action?, blocking?, shot?, camera?, sfx?, callout?, impactText?, interrupt?, emphasis?, subtext?, propUpdate?: { status?, stamp?, title?, activeNode?, activeStep?, appendLines? }, pauseAfterSec? }) }).'
     }
   }
 };
@@ -889,14 +1028,17 @@ const DRAMA_PATCH_PROMPT_SCHEMA = {
         required: ['op'],
         additionalProperties: false,
         properties: {
-          op: { type: 'string', enum: ['update_scene', 'replace_scene', 'insert_scene', 'remove_scene', 'update_beat', 'insert_beat', 'remove_beat', 'update_character', 'update_meta'] },
+          op: { type: 'string', enum: ['update_scene', 'replace_scene', 'insert_scene', 'remove_scene', 'move_scene', 'update_beat', 'insert_beat', 'remove_beat', 'update_character', 'add_character', 'apply_rewrites', 'update_meta'] },
           scene: { type: 'integer', minimum: 1, maximum: 24 },
           beat: { type: 'integer', minimum: 1, maximum: 24 },
           index: { type: 'integer', minimum: 1, maximum: 25 },
+          fromScene: { type: 'integer', minimum: 1, maximum: 24 },
+          toScene: { type: 'integer', minimum: 1, maximum: 24 },
           characterId: { type: 'string' },
           sceneData: { type: 'object', additionalProperties: true },
           beatData: { type: 'object', additionalProperties: true },
           characterData: { type: 'object', additionalProperties: true },
+          rewrites: { type: 'array', items: { type: 'object', additionalProperties: true } },
           meta: { type: 'object', additionalProperties: true }
         }
       }
@@ -1474,7 +1616,7 @@ export function registerDramaTools(registry, {
         dramaAudit: compiled.audit,
         mediaCheck,
         ...(actionName === 'build_drama' ? {
-          scriptReviewHint: `Call drama.script_review({ path: "${authorization.path.path}" }) once to audit dramatic tension, narrator ratio, and spoken dialogue naturalness, then apply any high-impact lineRewrites via drama.patch (op="update_beat").`
+          scriptReviewHint: `Call drama.script_review({ path: "${authorization.path.path}" }) once to audit dramatic tension, narrator ratio, and spoken dialogue naturalness, then apply readyPatchOps/lineRewrites via drama.patch (op="apply_rewrites" or "update_beat").`
         } : {}),
         lease: authorization.lease?.id ?? null,
         state: 'OBSERVED'
@@ -1545,7 +1687,7 @@ export function registerDramaTools(registry, {
 
   registry.register({
     name: 'drama.patch',
-    description: 'Apply targeted incremental scene/beat/character/meta edits (update_scene, replace_scene, insert_scene, remove_scene, update_beat, insert_beat, remove_beat, update_character, update_meta) to a short drama built earlier in this run or in a prior run (automatically recovering the screenplay and cached voice clips from the companion .html master). Scene and beat indices are 1-based.',
+    description: 'Apply targeted incremental edits (update_scene, replace_scene, insert_scene, remove_scene, move_scene, update_beat, insert_beat, remove_beat, update_character, add_character, apply_rewrites, update_meta) to a short drama built earlier in this run or in a prior run (automatically recovering the screenplay and cached voice clips from the companion .html master). Scene and beat indices are 1-based.',
     inputSchema: dramaPatchInputSchema,
     promptSchema: DRAMA_PATCH_PROMPT_SCHEMA,
     normalizeInput: normalizeDramaPatchInput,
@@ -1591,6 +1733,157 @@ export function registerDramaTools(registry, {
         appliedOps: applied,
         context
       });
+    }
+  });
+
+  registry.register({
+    name: 'drama.inspect',
+    description: [
+      'Read-only inspection of an existing short drama (.mp4, .webm, or .html) in the workspace.',
+      'Recovers the compact structured screenplay summary (metadata, cast with voice/hair/outfit, per-scene 1-based beats, timings, props, voiceSummary, imageSummary, tensionCurve, and static audit warnings) directly from the companion .html master without truncating on base64 assets. Optionally pass renderKeyframes: true to capture up to 4 rendered scene screenshots via Playwright for visual inspection before calling drama.patch.'
+    ].join(' '),
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      additionalProperties: false,
+      properties: {
+        path: {
+          type: 'string',
+          minLength: 5,
+          maxLength: 512,
+          description: 'Workspace-relative path of the .mp4, .webm, or .html drama to inspect.'
+        },
+        scenes: {
+          type: 'array',
+          maxItems: 12,
+          items: { type: 'integer', minimum: 1, maximum: MAX_DRAMA_SCENES },
+          description: 'Optional 1-based scene numbers to include in detail (defaults to all scenes).'
+        },
+        renderKeyframes: {
+          type: 'boolean',
+          description: 'When true, capture up to 4 rendered scene keyframes via Playwright as visual attachments (default false).'
+        }
+      }
+    },
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: async (input, context) => {
+      const targetPath = typeof input?.path === 'string' ? input.path.trim() : '';
+      const ext = extname(targetPath).toLowerCase();
+      if (!targetPath || !['.mp4', '.webm', '.html'].includes(ext)) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'drama.inspect path must end with .mp4, .webm, or .html');
+      }
+      const { canonical, cached } = await resolveOrRecoverDramaState(targetPath, { seedVoiceCache: false });
+      if (!cached?.spec) {
+        throw new SafetyError(
+          SAFETY_ERROR_CODES.WORKSPACE_NOT_FOUND,
+          `No readable drama screenplay master found for "${targetPath}" (expected cached spec or companion .html master with drama-data).`
+        );
+      }
+      const normalized = normalizeDramaSpec(cached.spec);
+      const timeline = cached.timeline || null;
+      const audit = cached.audit || auditDramaSpec(normalized, timeline);
+      const diag = computeDeterministicDramaDiagnostics(normalized, timeline, { genre: normalized.genre });
+      const selectedScenes = Array.isArray(input?.scenes) && input.scenes.length > 0
+        ? new Set(input.scenes.map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= normalized.scenes.length))
+        : null;
+      const timedSceneByIdx = new Map((timeline?.scenes || []).map((s) => [s.index, s]));
+      const scenesSummary = normalized.scenes
+        .filter((s) => !selectedScenes || selectedScenes.has(s.index))
+        .map((s) => {
+          const ts = timedSceneByIdx.get(s.index);
+          const timedBeatMap = new Map((ts?.beats || []).map((b) => [b.id, b]));
+          return {
+            scene: s.index,
+            id: s.id,
+            title: s.title,
+            setting: s.setting,
+            mood: s.mood,
+            ...(ts ? { startSec: ts.startSec, endSec: ts.endSec } : {}),
+            prop: s.prop ? { kind: s.prop.kind, title: s.prop.title, ...(s.prop.stamp ? { stamp: s.prop.stamp } : {}) } : null,
+            beats: s.beats.map((b, bIdx) => {
+              const tb = timedBeatMap.get(b.id);
+              return {
+                beat: bIdx + 1,
+                id: b.id,
+                speaker: b.speaker,
+                ...(b.target ? { target: b.target } : {}),
+                shot: b.shot,
+                camera: b.camera,
+                emotion: b.emotion,
+                action: b.action,
+                ...(b.interrupt ? { interrupt: true } : {}),
+                showProp: Boolean(b.showProp || b.autoClue),
+                ...(tb ? { startSec: tb.startSec, endSec: tb.endSec } : {}),
+                text: b.text
+              };
+            })
+          };
+        });
+
+      const dramaSummary = {
+        title: normalized.title,
+        ...(normalized.subtitle ? { subtitle: normalized.subtitle } : {}),
+        ...(normalized.tagline ? { tagline: normalized.tagline } : {}),
+        ...(normalized.episodeNumber !== undefined ? { episodeNumber: normalized.episodeNumber } : {}),
+        ...(normalized.totalEpisodes !== undefined ? { totalEpisodes: normalized.totalEpisodes } : {}),
+        ...(normalized.recap ? { recap: normalized.recap } : {}),
+        ...(normalized.cliffhanger ? { cliffhanger: normalized.cliffhanger } : {}),
+        aspectRatio: normalized.aspectRatio,
+        width: normalized.width,
+        height: normalized.height,
+        dramaMode: normalized.dramaMode,
+        visualStyle: normalized.visualStyle,
+        theme: normalized.themeId,
+        durationSec: timeline?.totalDurationSec ?? null,
+        sceneCount: normalized.scenes.length,
+        beatCount: audit.beatCount,
+        voiceSummary: timeline?.voiceSummary ?? null,
+        imageSummary: timeline?.imageSummary ?? null,
+        characters: normalized.characters.map((c) => ({
+          id: c.id,
+          name: c.name,
+          role: c.role,
+          type: c.type,
+          gender: c.gender,
+          voice: c.voice,
+          hairStyle: c.hairStyle,
+          hairColor: c.hairColor,
+          outfit: c.outfit,
+          ...(c.outfitColor ? { outfitColor: c.outfitColor } : {})
+        })),
+        scenes: scenesSummary,
+        tensionCurve: diag.metrics.tensionCurve,
+        dramaturgyScore: diag.score,
+        warnings: audit.warnings
+      };
+
+      let visualAttachments = [];
+      let captureStatus = 'SKIPPED';
+      if (input?.renderKeyframes === true && cached.html && timeline) {
+        const cap = await captureDramaSceneKeyframes(cached.html, timeline, {
+          width: normalized.width,
+          height: normalized.height,
+          maxScenes: 4,
+          explicitScenes: input.scenes,
+          signal: context?.signal
+        });
+        captureStatus = cap.status;
+        visualAttachments = (cap.frames || []).map((frame) => ({
+          scene: frame.scene,
+          mimeType: frame.mimeType,
+          dataBase64: frame.dataBase64,
+          caption: `Scene ${frame.scene}: ${frame.title}`
+        }));
+      }
+
+      return {
+        ok: true,
+        path: canonical.path,
+        dramaSummary,
+        ...(input?.renderKeyframes === true ? { captureStatus } : {}),
+        ...(visualAttachments.length > 0 ? { _visualAttachments: visualAttachments } : {})
+      };
     }
   });
 
@@ -1643,12 +1936,12 @@ export function registerDramaTools(registry, {
             required: ['title'],
             additionalProperties: false,
             properties: {
-              title: { type: 'string', minLength: 1, maxLength: 64 },
-              dramaticGoal: { type: 'string', maxLength: 160 },
-              conflictTurn: { type: 'string', maxLength: 160 },
-              visualAction: { type: 'string', maxLength: 160 },
-              blockingAndStaging: { type: 'string', maxLength: 160 },
-              hookToNext: { type: 'string', maxLength: 140 }
+              title: { type: 'string', minLength: 1, maxLength: 64, description: 'Concise act title (<=64 chars).' },
+              dramaticGoal: { type: 'string', maxLength: 160, description: 'Act narrative or emotional goal (<=160 chars).' },
+              conflictTurn: { type: 'string', maxLength: 160, description: 'Status or emotion reversal within this act (<=160 chars).' },
+              visualAction: { type: 'string', maxLength: 160, description: 'Concrete on-screen action or visual prop cue (<=160 chars).' },
+              blockingAndStaging: { type: 'string', maxLength: 160, description: 'Character blocking, framing, or staging cue (<=160 chars).' },
+              hookToNext: { type: 'string', maxLength: 140, description: 'Suspense hook bridging to the next act (<=140 chars).' }
             }
           }
         }
@@ -1879,6 +2172,36 @@ export async function runDramaCommand() {
 
   if (operation === 'voices') {
     return { ok: true, ...(await listLocalTtsVoices()) };
+  }
+
+  if (operation === 'inspect') {
+    const filePath = argValue('--path') || argValue('--output');
+    if (!filePath) throw new Error('DRAMA_PATH_REQUIRED');
+    const resolvedPath = resolve(filePath);
+    const htmlPath = extname(resolvedPath).toLowerCase() === '.html' ? resolvedPath : siblingPathWithExt(resolvedPath, '.html');
+    const rawHtml = await readFile(htmlPath, 'utf8');
+    const marker = '<script id="drama-data" type="application/json">';
+    const startIdx = rawHtml.indexOf(marker);
+    const endIdx = startIdx >= 0 ? rawHtml.indexOf('</script>', startIdx + marker.length) : -1;
+    if (startIdx < 0 || endIdx <= startIdx) throw new Error('DRAMA_HTML_DATA_MISSING');
+    const parsed = JSON.parse(rawHtml.slice(startIdx + marker.length, endIdx));
+    const normalized = normalizeDramaSpec(parsed.spec);
+    const audit = auditDramaSpec(normalized, parsed.timeline || null);
+    const diag = computeDeterministicDramaDiagnostics(normalized, parsed.timeline || null, { genre: normalized.genre });
+    return {
+      ok: true,
+      path: resolvedPath,
+      title: normalized.title,
+      dramaMode: normalized.dramaMode,
+      visualStyle: normalized.visualStyle,
+      durationSec: parsed.timeline?.totalDurationSec ?? null,
+      sceneCount: normalized.scenes.length,
+      beatCount: audit.beatCount,
+      characters: normalized.characters.map((c) => ({ id: c.id, name: c.name, type: c.type, gender: c.gender, voice: c.voice })),
+      tensionCurve: diag.metrics.tensionCurve,
+      dramaturgyScore: diag.score,
+      warnings: audit.warnings
+    };
   }
 
   const specPath = argValue('--spec');

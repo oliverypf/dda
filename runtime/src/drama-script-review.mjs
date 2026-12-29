@@ -69,6 +69,8 @@ const DEFINITION_BOILERPLATE_RE = /(?:是一个(?:具备|面向|基于|集成了
 const CONVERSATIONAL_FRICTION_RE = /(?:[?？!！…]|——|凭什么|等等|怎么|为什么|难道|你看|别[走废急吵管]|万一|居然|竟然|不行|算了|你确定|出事|担得起|骗|鬼才|放手|先看|停)/u;
 const TECH_PROP_CUE_RE = /\b(?:terminal|diff|code-editor|architecture|flowchart|repo|git|build\.yml|sha-?256|api|sql|json)\b|终端|代码|架构图|流程图|仓库/iu;
 const NON_TECH_TOPIC_RE = /(?:情感|爱情|家庭|婚姻|婆媳|校园|青春|古风|宫斗|悬疑推理|侦探|职场宫斗|友情|亲情|分手|相亲|外卖|咖啡店|出租车|邻居|面试)/u;
+const PRODUCT_MOUTHPIECE_NAME_RE = /^(?:dda|agent|ai|bot|system|智能体|系统|助手|工作台)$/iu;
+const SYSTEM_LOG_BOILERPLATE_RE = /(?:当前状态[：:]|已授权工作区|SHA-?256|ActionIntent|PolicyLease|Verifier|轨迹已脱敏|Rule\s*Verifier)/iu;
 
 const clip = (value, maxLen) => {
   const s = String(value ?? '').replace(/\s+/gu, ' ').trim();
@@ -214,7 +216,19 @@ export function planDramaScript(rawInput = {}) {
     });
   }
 
-  // 5. Hollow corporate slogans
+  // 5. Hollow corporate slogans & anthropomorphic product mouthpieces
+  if (genre !== 'concept-explainer') {
+    const productChar = characters.find((c) => PRODUCT_MOUTHPIECE_NAME_RE.test(c.id) || PRODUCT_MOUTHPIECE_NAME_RE.test(c.name));
+    if (productChar) {
+      issues.push({
+        severity: 'advisory',
+        code: 'ANTHROPOMORPHIC_PRODUCT_MOUTHPIECE',
+        act: 1,
+        message: `角色「${productChar.name}」以产品/系统名直接出镜念稿，容易破坏真人剧情沉浸感。`,
+        fix: '改由 2–3 位有立场的真人同事（如工程师、安全负责人、架构师）演对手戏，把系统状态/哈希证据交给精炼道具卡片或 1 句旁白呈现。'
+      });
+    }
+  }
   const allPlanText = [
     logline, incitingHook, coreConflict, climaxTwist, payoffLine,
     ...acts.map((a) => `${a.title} ${a.dramaticGoal} ${a.conflictTurn}`)
@@ -587,6 +601,26 @@ export function computeDeterministicDramaDiagnostics(spec, timeline = null, { ge
     });
   }
 
+  // 8. Anthropomorphic product/system mouthpiece in human dramas
+  if (effectiveGenre !== 'concept-explainer' && (effectiveDramaMode === 'pure-human' || effectiveDramaMode === 'character')) {
+    for (const ch of characters) {
+      if (ch.type === 'ai') continue;
+      if (!PRODUCT_MOUTHPIECE_NAME_RE.test(ch.id) && !PRODUCT_MOUTHPIECE_NAME_RE.test(ch.name)) continue;
+      const logBeats = flatBeats.filter((x) => x.beat?.speaker === ch.id && SYSTEM_LOG_BOILERPLATE_RE.test(String(x.beat?.text || '')));
+      if (logBeats.length >= 2) {
+        findings.push({
+          scene: logBeats[0].sceneIndex,
+          beat: logBeats[0].beatIndex,
+          severity: 'medium',
+          category: 'character',
+          code: 'ANTHROPOMORPHIC_PRODUCT_MOUTHPIECE',
+          issue: `真人剧情模式中，角色「${ch.name}」以产品/系统名出镜并连续 ${logBeats.length} 次念出状态日志腔台词（如「${clip(logBeats[0].beat.text, 24)}」），出戏感明显。`,
+          suggestedPatch: '将系统状态/哈希证据放到精炼 scene.prop / autoClue 证据卡（或最多 1 句画外音），其余冲突改由真人同事（如安全负责人/工程师）辩论推进。'
+        });
+      }
+    }
+  }
+
   const highCount = findings.filter((f) => f.severity === 'high').length;
   const medCount = findings.filter((f) => f.severity === 'medium').length;
   const score = Math.max(0, Math.min(100, 94 - highCount * 16 - medCount * 8));
@@ -696,6 +730,113 @@ function extractJsonObject(rawText) {
   }
 }
 
+function tightenSpokenLine(rawText, maxChars = 26) {
+  const clean = String(rawText ?? '').replace(/\s+/gu, ' ').trim();
+  if (!clean) return '';
+  const clauses = clean
+    .split(/(?<=[，；。！？!?：；])/u)
+    .map((c) => c.trim())
+    .filter(Boolean);
+  if (clauses.length >= 2) {
+    // Prefer an interrogative/exclamatory hook clause if present, else pick the crispest leading clause(s) within budget
+    const punchy = clauses.find((c) => /[？！!?]$/u.test(c) && Array.from(c).length >= 5 && Array.from(c).length <= maxChars);
+    let acc = '';
+    for (const part of clauses) {
+      if (Array.from(acc + part).length <= maxChars) acc += part;
+      else if (!acc) acc = part;
+      else break;
+    }
+    const candidate = punchy && Array.from(acc).length > maxChars ? punchy : acc;
+    if (Array.from(candidate).length <= maxChars) return candidate;
+  }
+  const enumParts = clean.split('、').map((p) => p.trim()).filter(Boolean);
+  if (enumParts.length >= 4) {
+    return `${enumParts.slice(0, 2).join('、')}等，先核证据再说。`;
+  }
+  const chars = Array.from(clean);
+  if (chars.length <= maxChars) return clean;
+  const sliced = chars.slice(0, maxChars - 1).join('').replace(/[，；、：:]+$/u, '');
+  return `${sliced}。`;
+}
+
+function buildReadyPatchOpsFromRewrites(rewrites) {
+  if (!Array.isArray(rewrites) || rewrites.length === 0) return [];
+  return [{
+    op: 'apply_rewrites',
+    rewrites: rewrites.map((r) => ({
+      scene: r.scene,
+      beat: r.beat,
+      text: r.after,
+      ...(r.speaker && r.speaker !== 'narrator' ? { speaker: r.speaker } : {})
+    }))
+  }];
+}
+
+function buildDeterministicLineRewritesAndOps(spec, findings = []) {
+  const scenes = Array.isArray(spec?.scenes) ? spec.scenes : [];
+  const characters = Array.isArray(spec?.characters) ? spec.characters : [];
+  const rewrites = [];
+  const seen = new Set();
+  const pushRewrite = (item) => {
+    const key = `${item.scene}:${item.beat}`;
+    if (seen.has(key) || !item.after || item.after === item.before || rewrites.length >= 6) return;
+    seen.add(key);
+    rewrites.push(item);
+  };
+
+  for (const f of findings) {
+    const sc = scenes[(f.scene || 1) - 1];
+    const b = sc?.beats?.[(f.beat || 1) - 1];
+    if (!b) continue;
+    if (f.code === 'SLOGAN_OR_DOC_RECITATION') {
+      const after = tightenSpokenLine(b.text, 26);
+      pushRewrite({
+        scene: f.scene,
+        beat: f.beat,
+        speaker: b.speaker || 'narrator',
+        before: b.text,
+        after,
+        subtextNote: '精简长句/口号或并列名词，把枚举信息交给道具卡片展示。'
+      });
+    } else if (f.code === 'NARRATOR_SCENE_MORALIZING' && characters.length >= 2 && b.speaker === 'narrator' && f.scene < scenes.length) {
+      const lead = characters[0];
+      const after = tightenSpokenLine(b.text, 22);
+      pushRewrite({
+        scene: f.scene,
+        beat: f.beat,
+        speaker: lead.id,
+        before: b.text,
+        after,
+        subtextNote: `将幕尾旁白收束改为由「${lead.name}」说出的短促反应句。`
+      });
+    }
+  }
+
+  // Also flag overly long beats (>38 chars) for tightening offline
+  for (let sIdx = 0; sIdx < scenes.length && rewrites.length < 6; sIdx += 1) {
+    const beats = scenes[sIdx]?.beats || [];
+    for (let bIdx = 0; bIdx < beats.length && rewrites.length < 6; bIdx += 1) {
+      const b = beats[bIdx];
+      const txt = String(b?.text || '').trim();
+      if (Array.from(txt).length > 38) {
+        pushRewrite({
+          scene: sIdx + 1,
+          beat: bIdx + 1,
+          speaker: b.speaker || 'narrator',
+          before: txt,
+          after: tightenSpokenLine(txt, 26),
+          subtextNote: '原台词超过 38 字，精简为短剧快节奏口语短句。'
+        });
+      }
+    }
+  }
+
+  return {
+    lineRewrites: rewrites,
+    readyPatchOps: buildReadyPatchOpsFromRewrites(rewrites)
+  };
+}
+
 /**
  * Stage 2 Read-Only Script Doctor Review (deterministic dramaturgy diagnostics + optional LLM Script Doctor).
  */
@@ -710,6 +851,7 @@ export async function reviewDramaScript({
 } = {}) {
   const det = computeDeterministicDramaDiagnostics(spec, timeline, { genre });
   const digest = buildDramaScriptDigest(spec, timeline, audit, { genre, focus });
+  const offlineSuggestions = buildDeterministicLineRewritesAndOps(spec, det.findings);
 
   if (typeof contentReviewer !== 'function') {
     return {
@@ -719,9 +861,10 @@ export async function reviewDramaScript({
       metrics: det.metrics,
       summary: det.findings.length === 0
         ? '剧本结构与台词口语度通过静态剧作审计。'
-        : `静态剧作审计发现 ${det.findings.length} 处可提升项，建议优先用 drama.patch (update_beat) 润色台词与减少旁白说教。`,
+        : `静态剧作审计发现 ${det.findings.length} 处可提升项，建议优先用 drama.patch (apply_rewrites / update_beat) 润色台词与减少旁白说教。`,
       findings: det.findings,
-      lineRewrites: []
+      lineRewrites: offlineSuggestions.lineRewrites,
+      readyPatchOps: offlineSuggestions.readyPatchOps
     };
   }
 
@@ -741,7 +884,8 @@ export async function reviewDramaScript({
       summary: `模型审稿不可用，已回退静态剧作审计（发现 ${det.findings.length} 项）。`,
       note: err instanceof Error ? err.message : String(err ?? ''),
       findings: det.findings,
-      lineRewrites: []
+      lineRewrites: offlineSuggestions.lineRewrites,
+      readyPatchOps: offlineSuggestions.readyPatchOps
     };
   }
 
@@ -756,7 +900,8 @@ export async function reviewDramaScript({
         : `静态剧作审计发现 ${det.findings.length} 处可提升项。`,
       ...(llmResult?.reason ? { note: llmResult.reason } : {}),
       findings: det.findings,
-      lineRewrites: []
+      lineRewrites: offlineSuggestions.lineRewrites,
+      readyPatchOps: offlineSuggestions.readyPatchOps
     };
   }
 
@@ -769,7 +914,8 @@ export async function reviewDramaScript({
       metrics: det.metrics,
       summary: '模型审稿返回非结构化内容，已保留静态剧作审计结论。',
       findings: det.findings,
-      lineRewrites: []
+      lineRewrites: offlineSuggestions.lineRewrites,
+      readyPatchOps: offlineSuggestions.readyPatchOps
     };
   }
 
@@ -822,6 +968,7 @@ export async function reviewDramaScript({
     metrics: det.metrics,
     summary: clip(parsed.summary || '', 280) || (status === 'PASS' ? '剧本冲突、台词人味与节奏通过主编审校。' : '建议按高优先级修改建议与台词润色方案微调剧本。'),
     findings: mergedFindings,
-    lineRewrites
+    lineRewrites,
+    readyPatchOps: buildReadyPatchOpsFromRewrites(lineRewrites)
   };
 }

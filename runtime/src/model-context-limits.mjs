@@ -13,6 +13,28 @@ export const DEFAULT_CHARS_PER_TOKEN = 2;
 const MIN_CHARS_PER_TOKEN = 1;
 const MAX_CHARS_PER_TOKEN = 8;
 const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,239}$/;
+export const PROVIDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export const parseQualifiedModelRef = (raw) => {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return { providerId: undefined, modelId: '' };
+  const sep = trimmed.indexOf('::');
+  if (sep > 0 && sep + 2 < trimmed.length) {
+    const providerId = trimmed.slice(0, sep);
+    const modelId = trimmed.slice(sep + 2);
+    if (PROVIDER_ID_PATTERN.test(providerId) && modelId) {
+      return { providerId, modelId };
+    }
+  }
+  return { providerId: undefined, modelId: trimmed };
+};
+
+export const formatQualifiedModelId = (providerId, modelId) => {
+  const pid = typeof providerId === 'string' ? providerId.trim() : '';
+  const mid = typeof modelId === 'string' ? modelId.trim() : '';
+  if (!mid) return '';
+  return pid ? `${pid}::${mid}` : mid;
+};
 
 // Longest matching prefix wins. A rule matches the id itself or an id that
 // continues with "-" or "." so "deepseek-v4" does not claim "deepseek-v40".
@@ -40,8 +62,10 @@ const BUILTIN_CONTEXT_LIMITS = Object.freeze([
 export const normalizeContextModelId = (modelId) => {
   const text = String(modelId ?? '').trim().toLowerCase();
   if (!text) return '';
-  const slash = text.lastIndexOf('/');
-  return slash >= 0 ? text.slice(slash + 1) : text;
+  const sep = text.indexOf('::');
+  const bare = sep > 0 && sep + 2 < text.length ? text.slice(sep + 2) : text;
+  const slash = bare.lastIndexOf('/');
+  return slash >= 0 ? bare.slice(slash + 1) : bare;
 };
 
 export const parseContextLimitTokens = (value) => {

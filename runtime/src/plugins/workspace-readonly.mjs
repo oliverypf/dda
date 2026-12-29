@@ -1663,6 +1663,47 @@ export class ReadonlyWorkspace {
     };
   }
 
+  async #resolveGitPathFilter(relativePath, root) {
+    const trimmed = typeof relativePath === 'string' ? relativePath.trim() : '';
+    if (!trimmed) return '';
+    try {
+      const target = await this.#resolvePath(trimmed);
+      if (target.outside) throw new Error('WORKSPACE_OUTSIDE_ROOT');
+      return target.relativePath;
+    } catch (error) {
+      if (!String(error?.message ?? '').startsWith('WORKSPACE_NOT_FOUND')) throw error;
+    }
+    const norm = normalizeRelativePath(trimmed).replaceAll('\\', '/');
+    if (!norm || SENSITIVE_PATH.test(norm)) {
+      throw new Error('WORKSPACE_PATH_FORBIDDEN');
+    }
+    const candidate = resolve(root, norm);
+    if (!inside(root, candidate)) {
+      throw new Error('WORKSPACE_OUTSIDE_ROOT');
+    }
+    if (this.#isExcluded(candidate, norm)) {
+      throw new Error('WORKSPACE_PATH_FORBIDDEN');
+    }
+    const segments = norm.split('/').filter(Boolean);
+    let ancestorChecked = false;
+    for (let len = segments.length - 1; len >= 1; len -= 1) {
+      const ancestor = segments.slice(0, len).join('/');
+      try {
+        const anc = await this.#resolvePath(ancestor, { directory: true });
+        if (anc.outside) throw new Error('WORKSPACE_OUTSIDE_ROOT');
+        ancestorChecked = true;
+        break;
+      } catch (ancErr) {
+        if (!String(ancErr?.message ?? '').startsWith('WORKSPACE_NOT_FOUND')) throw ancErr;
+      }
+    }
+    if (!ancestorChecked) {
+      const anc = await this.#resolvePath('', { directory: true });
+      if (anc.outside) throw new Error('WORKSPACE_OUTSIDE_ROOT');
+    }
+    return norm;
+  }
+
   async gitLog({ path: relativePath = '', limit = 12, since, until, includeStats = false, includeStatus = true, includeSummary = false } = {}) {
     const rootTarget = await this.#resolvePath('', { directory: true });
     const root = rootTarget.root;
@@ -1678,12 +1719,7 @@ export class ReadonlyWorkspace {
     };
     const sinceBound = validateDateBound(since, 'WORKSPACE_INVALID_GIT_DATE');
     const untilBound = validateDateBound(until, 'WORKSPACE_INVALID_GIT_DATE');
-    let filterPath = '';
-    if (typeof relativePath === 'string' && relativePath.trim()) {
-      const target = await this.#resolvePath(relativePath.trim());
-      if (target.outside) throw new Error('WORKSPACE_OUTSIDE_ROOT');
-      filterPath = target.relativePath;
-    }
+    const filterPath = await this.#resolveGitPathFilter(relativePath, root);
 
     const insideCheck = await runReadOnlyGit(root, ['rev-parse', '--is-inside-work-tree']);
     if (insideCheck.exitCode !== 0 || insideCheck.stdout.trim() !== 'true') {
@@ -1897,12 +1933,7 @@ export class ReadonlyWorkspace {
     }
     const rootTarget = await this.#resolvePath('', { directory: true });
     const root = rootTarget.root;
-    let filterPath = '';
-    if (typeof relativePath === 'string' && relativePath.trim()) {
-      const target = await this.#resolvePath(relativePath.trim());
-      if (target.outside) throw new Error('WORKSPACE_OUTSIDE_ROOT');
-      filterPath = target.relativePath;
-    }
+    const filterPath = await this.#resolveGitPathFilter(relativePath, root);
 
     const insideCheck = await runReadOnlyGit(root, ['rev-parse', '--is-inside-work-tree']);
     if (insideCheck.exitCode !== 0 || insideCheck.stdout.trim() !== 'true') {

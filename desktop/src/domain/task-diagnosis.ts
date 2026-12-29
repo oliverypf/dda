@@ -641,6 +641,24 @@ export const buildRsiSkillDraftFromSuggestion = (
   };
 };
 
+const hashRsiSeed = (seed: string): string => {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0;
+  }
+  return Math.abs(hash).toString(36).slice(0, 6) || 'guard';
+};
+
+const buildReportRsiSkillId = (shortRsi: string): string => {
+  const baseSlug = slugifyRsiSkillId(`rsi-report-${shortRsi.slice(0, 24)}`);
+  const suffix = baseSlug.startsWith('rsi-report-')
+    ? baseSlug.slice('rsi-report-'.length)
+    : (baseSlug === 'rsi-report' ? '' : baseSlug);
+  if (suffix.length >= 6) return baseSlug;
+  const hash6 = hashRsiSeed(shortRsi.trim());
+  return slugifyRsiSkillId(suffix ? `rsi-report-${suffix}-${hash6}` : `rsi-report-${hash6}`);
+};
+
 export const buildRsiSkillDraftFromReport = (
   markdown: string,
   shortcuts: DiagnosisReportShortcuts = extractDiagnosisReportShortcuts(markdown)
@@ -656,7 +674,7 @@ export const buildRsiSkillDraftFromReport = (
     .filter((item) => item.length >= 2)
     .slice(0, 8);
   return {
-    skillId: slugifyRsiSkillId(`rsi-report-${shortRsi.slice(0, 24)}`),
+    skillId: buildReportRsiSkillId(shortRsi),
     name: `[RSI] ${shortRsi}`.slice(0, 120),
     description: `来自诊断报告的待审防复发 Skill 草稿：${shortRsi}`.slice(0, 500),
     matches: matches.length > 0 ? matches : ['rsi-guard'],
@@ -788,4 +806,263 @@ export const resolveDiagnosisTargetWorkspace = (options: {
     candidatePaths: deduplicateWorkspaceRoots([rawCwd, ...(safeSaved ? [safeSaved] : [])]),
     projectRootPath: safeSaved || rawCwd
   };
+};
+
+export const RSI_PERSISTED_LEDGER_STORAGE_KEY = 'hmcodex.rsiPersistedState.v1';
+const RSI_PERSISTED_LEDGER_LIMIT = 300;
+const LIVE_MEMORY_STATUSES = new Set(['PROPOSED', 'VERIFIED', 'ACTIVE']);
+const INACTIVE_MEMORY_STATUSES = new Set(['REJECTED', 'RETRACTED', 'PRUNED', 'EXPIRED']);
+
+export interface PersistedRsiSkillEntry {
+  skillId: string;
+  name: string;
+  savedAtMs: number;
+}
+
+export interface PersistedRsiMemoryEntry {
+  statementKey: string;
+  memoryId?: string;
+  proposedAtMs: number;
+}
+
+export interface RsiPersistedLedger {
+  skills: PersistedRsiSkillEntry[];
+  memories: PersistedRsiMemoryEntry[];
+}
+
+export const normalizeRsiTextKey = (value: string | undefined): string =>
+  String(value ?? '').replace(/\s+/gu, ' ').trim();
+
+export const normalizeRsiMemoryStatementKey = (statement: string | undefined): string =>
+  normalizeRsiTextKey(statement);
+
+export const matchesRsiSkillTarget = (
+  entry: { id?: string; skillId?: string; name?: string },
+  target: { skillId?: string; name?: string }
+): boolean => {
+  const entryId = (entry.id ?? entry.skillId ?? '').trim();
+  const entryName = normalizeRsiTextKey(entry.name);
+  const targetId = (target.skillId ?? '').trim();
+  const targetName = normalizeRsiTextKey(target.name);
+  return (targetName.length > 0 && entryName === targetName)
+    || (targetId.length > 0 && targetId !== 'rsi-report' && entryId === targetId);
+};
+
+export const readRsiPersistedLedger = (
+  storage?: Pick<Storage, 'getItem'> | null
+): RsiPersistedLedger => {
+  try {
+    const raw = storage?.getItem(RSI_PERSISTED_LEDGER_STORAGE_KEY);
+    if (!raw) return { skills: [], memories: [] };
+    const parsed = JSON.parse(raw) as Partial<{ skills: unknown; memories: unknown }>;
+    const skills: PersistedRsiSkillEntry[] = [];
+    if (Array.isArray(parsed.skills)) {
+      for (const item of parsed.skills) {
+        if (!item || typeof item !== 'object') continue;
+        const candidate = item as Record<string, unknown>;
+        const skillId = typeof candidate.skillId === 'string' ? candidate.skillId.trim() : '';
+        const name = typeof candidate.name === 'string' ? normalizeRsiTextKey(candidate.name) : '';
+        if (!skillId && !name) continue;
+        const savedAtMs = typeof candidate.savedAtMs === 'number' && Number.isFinite(candidate.savedAtMs)
+          ? candidate.savedAtMs
+          : 0;
+        skills.push({ skillId, name, savedAtMs });
+        if (skills.length >= RSI_PERSISTED_LEDGER_LIMIT) break;
+      }
+    }
+    const memories: PersistedRsiMemoryEntry[] = [];
+    if (Array.isArray(parsed.memories)) {
+      for (const item of parsed.memories) {
+        if (!item || typeof item !== 'object') continue;
+        const candidate = item as Record<string, unknown>;
+        const statementKey = typeof candidate.statementKey === 'string'
+          ? normalizeRsiMemoryStatementKey(candidate.statementKey)
+          : '';
+        if (!statementKey) continue;
+        const memoryId = typeof candidate.memoryId === 'string' && candidate.memoryId.trim()
+          ? candidate.memoryId.trim()
+          : undefined;
+        const proposedAtMs = typeof candidate.proposedAtMs === 'number' && Number.isFinite(candidate.proposedAtMs)
+          ? candidate.proposedAtMs
+          : 0;
+        memories.push({ statementKey, ...(memoryId ? { memoryId } : {}), proposedAtMs });
+        if (memories.length >= RSI_PERSISTED_LEDGER_LIMIT) break;
+      }
+    }
+    return { skills, memories };
+  } catch {
+    return { skills: [], memories: [] };
+  }
+};
+
+export const writeRsiPersistedLedger = (
+  ledger: RsiPersistedLedger,
+  storage?: Pick<Storage, 'setItem'> | null
+): void => {
+  try {
+    storage?.setItem(
+      RSI_PERSISTED_LEDGER_STORAGE_KEY,
+      JSON.stringify({
+        skills: ledger.skills.slice(0, RSI_PERSISTED_LEDGER_LIMIT),
+        memories: ledger.memories.slice(0, RSI_PERSISTED_LEDGER_LIMIT)
+      })
+    );
+  } catch {
+    // Storage may be unavailable or full.
+  }
+};
+
+export const recordRsiSkillInLedger = (
+  ledger: RsiPersistedLedger,
+  skill: { skillId: string; name: string },
+  nowMs = Date.now()
+): RsiPersistedLedger => {
+  const skillId = skill.skillId.trim();
+  const name = normalizeRsiTextKey(skill.name);
+  if (!skillId && !name) return ledger;
+  const remaining = ledger.skills.filter((entry) => !matchesRsiSkillTarget(entry, { skillId, name }));
+  return {
+    ...ledger,
+    skills: [{ skillId, name, savedAtMs: nowMs }, ...remaining].slice(0, RSI_PERSISTED_LEDGER_LIMIT)
+  };
+};
+
+export const removeRsiSkillFromLedger = (
+  ledger: RsiPersistedLedger,
+  skill: { skillId?: string; name?: string }
+): RsiPersistedLedger => {
+  const nextSkills = ledger.skills.filter((entry) => !matchesRsiSkillTarget(entry, skill));
+  return nextSkills.length === ledger.skills.length ? ledger : { ...ledger, skills: nextSkills };
+};
+
+export const recordRsiMemoryInLedger = (
+  ledger: RsiPersistedLedger,
+  statement: string,
+  memoryId?: string,
+  nowMs = Date.now()
+): RsiPersistedLedger => {
+  const statementKey = normalizeRsiMemoryStatementKey(statement);
+  if (!statementKey) return ledger;
+  const cleanId = memoryId?.trim() || undefined;
+  const remaining = ledger.memories.filter((entry) =>
+    entry.statementKey !== statementKey && (!cleanId || entry.memoryId !== cleanId)
+  );
+  return {
+    ...ledger,
+    memories: [{ statementKey, ...(cleanId ? { memoryId: cleanId } : {}), proposedAtMs: nowMs }, ...remaining]
+      .slice(0, RSI_PERSISTED_LEDGER_LIMIT)
+  };
+};
+
+export const removeRsiMemoryFromLedger = (
+  ledger: RsiPersistedLedger,
+  target: { statement?: string; memoryId?: string }
+): RsiPersistedLedger => {
+  const statementKey = normalizeRsiMemoryStatementKey(target.statement);
+  const cleanId = target.memoryId?.trim() || '';
+  if (!statementKey && !cleanId) return ledger;
+  const nextMemories = ledger.memories.filter((entry) =>
+    !(statementKey && entry.statementKey === statementKey)
+    && !(cleanId && entry.memoryId === cleanId)
+  );
+  return nextMemories.length === ledger.memories.length ? ledger : { ...ledger, memories: nextMemories };
+};
+
+export const reconcileRsiLedgerWithSkills = (
+  ledger: RsiPersistedLedger,
+  skills: ReadonlyArray<{ id: string; name: string; source?: string }>
+): RsiPersistedLedger => {
+  const hasBuiltins = skills.some((skill) => skill.source === 'builtin');
+  let nextSkills = hasBuiltins
+    ? ledger.skills.filter((entry) => skills.some((skill) => matchesRsiSkillTarget(skill, entry)))
+    : [...ledger.skills];
+  let nextLedger: RsiPersistedLedger = { ...ledger, skills: nextSkills };
+  for (const skill of skills) {
+    if (skill.source !== 'user') continue;
+    const isRsiSkill = skill.id.startsWith('rsi-') || skill.name.trim().startsWith('[RSI]');
+    if (!isRsiSkill) continue;
+    nextLedger = recordRsiSkillInLedger(nextLedger, { skillId: skill.id, name: skill.name });
+  }
+  return nextLedger;
+};
+
+export const reconcileRsiLedgerWithMemories = (
+  ledger: RsiPersistedLedger,
+  memories: ReadonlyArray<{ memoryId: string; statement: string; status: string }>
+): RsiPersistedLedger => {
+  const grouped = new Map<string, Array<{ memoryId: string; statement: string; status: string }>>();
+  for (const memory of memories) {
+    const key = normalizeRsiMemoryStatementKey(memory.statement);
+    if (!key) continue;
+    const list = grouped.get(key) ?? [];
+    list.push(memory);
+    grouped.set(key, list);
+  }
+  let nextMemories = [...ledger.memories];
+  const pruneIds = new Set<string>();
+  const pruneKeys = new Set<string>();
+  for (const [statementKey, records] of grouped.entries()) {
+    const live = records.find((record) => LIVE_MEMORY_STATUSES.has(record.status));
+    if (live) continue;
+    const hasInactive = records.some((record) => INACTIVE_MEMORY_STATUSES.has(record.status));
+    if (!hasInactive) continue;
+    pruneKeys.add(statementKey);
+    for (const record of records) {
+      if (record.memoryId) pruneIds.add(record.memoryId);
+    }
+  }
+  nextMemories = nextMemories.filter((entry) =>
+    !pruneKeys.has(entry.statementKey) && (!entry.memoryId || !pruneIds.has(entry.memoryId))
+  );
+  let nextLedger: RsiPersistedLedger = { ...ledger, memories: nextMemories };
+  for (const [statementKey, records] of grouped.entries()) {
+    const live = records.find((record) => LIVE_MEMORY_STATUSES.has(record.status));
+    if (!live) continue;
+    const isRsiMemory = statementKey.startsWith('RSI ')
+      || statementKey.includes('防复发约束')
+      || nextLedger.memories.some((entry) => entry.statementKey === statementKey || (live.memoryId && entry.memoryId === live.memoryId));
+    if (!isRsiMemory) continue;
+    nextLedger = recordRsiMemoryInLedger(nextLedger, statementKey, live.memoryId);
+  }
+  return nextLedger;
+};
+
+export const isRsiSkillDraftSaved = (
+  target: { skillId?: string; name?: string } | undefined,
+  options: {
+    ledger: RsiPersistedLedger;
+    runtimeSkills?: ReadonlyArray<{ id: string; name: string }>;
+    alreadyCoveredSkillId?: string;
+  }
+): boolean => {
+  if (!target || (!target.skillId && !target.name)) return false;
+  if (
+    options.alreadyCoveredSkillId
+    && target.skillId
+    && target.skillId !== 'rsi-report'
+    && options.alreadyCoveredSkillId === target.skillId
+  ) {
+    return true;
+  }
+  if (options.runtimeSkills?.some((skill) => matchesRsiSkillTarget(skill, target))) {
+    return true;
+  }
+  return options.ledger.skills.some((entry) => matchesRsiSkillTarget(entry, target));
+};
+
+export const isRsiMemoryStatementProposed = (
+  statementOrKey: string | undefined,
+  options: {
+    ledger: RsiPersistedLedger;
+    runtimeMemories?: ReadonlyArray<{ memoryId?: string; statement: string; status: string }>;
+  }
+): boolean => {
+  const key = normalizeRsiMemoryStatementKey(statementOrKey);
+  if (!key) return false;
+  const matching = (options.runtimeMemories ?? []).filter(
+    (memory) => normalizeRsiMemoryStatementKey(memory.statement) === key
+  );
+  if (matching.some((memory) => LIVE_MEMORY_STATUSES.has(memory.status))) return true;
+  if (matching.length > 0) return false;
+  return options.ledger.memories.some((entry) => entry.statementKey === key);
 };

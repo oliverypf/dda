@@ -48,6 +48,19 @@ test('workbench-shared intent analyzer compiles under sdk-host and classifies co
   assert.equal(followup.isAnaphoricFollowup, true);
   assert.ok(followup.constraints.some((c) => c.includes('不要动 runtime 目录')));
   assert.deepEqual(followup.carryOverTargets, ['/entry/demo.ets']);
+
+  const proposalHistory = [
+    { role: 'user', text: 'llm太不稳定了是什么原因' },
+    { role: 'assistant', text: '## 建议的修法\n1. 加并发闸门\n2. 超时拉到 15 秒\n3. 熔断细化\n想让我按 1+2+3 直接改并回归测试吗？' }
+  ];
+  assert.equal(isWorkbenchFollowupConfirmation('改', true), true);
+  assert.equal(isWorkbenchFollowupConfirmation('改', false), false);
+  assert.equal(isWorkbenchFollowupConfirmation('好', true, proposalHistory[1].text), true);
+  assert.equal(isWorkbenchFollowupConfirmation('按 1+2+3 改', true, proposalHistory[1].text), true);
+  const combo = analyzeWorkbenchUserIntent('按 1+2+3 改', proposalHistory, ['/server/ai/llm.mjs']);
+  assert.equal(combo.actionMode, 'followup_confirmation');
+  assert.deepEqual(combo.selectedOptions, ['option 1', 'option 2', 'option 3']);
+  assert.match(combo.priorProposalExcerpt, /1\. 加并发闸门/);
 });
 
 test('LocalModelTransport injects HOST_INTENT_BRIEF and unlocks deferred presentation tools on follow-up confirmation', async (t) => {
@@ -117,4 +130,11 @@ test('LocalModelTransport injects HOST_INTENT_BRIEF and unlocks deferred present
   assert.equal(comparison.role, 'user');
   assert.match(comparison.content, /HOST_INTENT_BRIEF/);
   assert.match(comparison.content, /antigravity-parity\.ts/);
+
+  // High-level presentation brief triggers unpack_high_level_deliverable
+  const vagueDeck = analyzeWorkbenchUserIntent('帮我写一份明年的安全架构规划胶片给领导汇报', [], []);
+  assert.equal(vagueDeck.clarificationGuidance, 'unpack_high_level_deliverable');
+  assert.ok((vagueDeck.highLevelDeliverableGaps ?? []).length >= 3);
+  assert.match(renderWorkbenchIntentBrief(vagueDeck), /presentation_plan_storyline/);
+  assert.match(renderWorkbenchIntentBrief(vagueDeck), /ask_user/);
 });

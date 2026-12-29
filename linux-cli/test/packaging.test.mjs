@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, rm, stat } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -50,6 +50,18 @@ test('the packaged tarball unpacks and its entry reports --version on Node 24', 
   assert.equal((await stat(join(root, 'bin', 'dda.cmd'))).isFile(), true);
 
   const entry = join(root, 'linux-cli', 'bin', 'dda.mjs');
+  const { stdout: listing } = await execFileAsync('tar', ['-tvzf', built.tarball]);
+  const lines = listing.split(/\r?\n/u).filter(Boolean);
+  const entryLine = (suffix) => lines.find((line) => line.endsWith(suffix));
+  assert.match(entryLine('dda-cli/bin/dda') ?? '', /^-rwxr-xr-x/u, listing);
+  assert.match(entryLine('dda-cli/linux-cli/bin/dda.mjs') ?? '', /^-rwxr-xr-x/u, listing);
+  assert.match(entryLine('dda-cli/linux-cli/package.json') ?? '', /^-rw-r--r--/u, listing);
+
+  const wrapperContent = await readFile(join(root, 'bin', 'dda'), 'utf8');
+  const entryContent = await readFile(entry, 'utf8');
+  assert.equal(wrapperContent.includes('\r'), false, 'bin/dda must use LF line endings');
+  assert.equal(entryContent.includes('\r'), false, 'linux-cli/bin/dda.mjs must use LF line endings');
+
   const { stdout } = await runEntry(entry, ['--version', '--format', 'jsonl']);
   const version = JSON.parse(stdout.trim());
   assert.equal(version.ok, true);

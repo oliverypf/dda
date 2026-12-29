@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { projectPaths } from './windows-path.mjs';
 import { resolveWindowsProcessCommand } from '../../runtime/src/platform/windows-command.mjs';
 
@@ -239,18 +239,130 @@ export async function ensureRuntimeDependencies({
   return { ok: true, installed: true, exitCode: 0, missing };
 }
 
+/**
+ * Detect Cargo/Tauri binary target mismatches (e.g. retired `src/bin/*.rs` files
+ * that Tauri CLI 2.x scans directly even with `autobins = false`, missing
+ * `mainBinaryName` declaration, or missing `bundle.externalBin` binaries).
+ */
+export function findTauriCargoBinInconsistencies(
+  desktopRoot,
+  {
+    exists = existsSync,
+    readText = (path) => readFileSync(path, 'utf8'),
+    listDir = (path) => readdirSync(path)
+  } = {}
+) {
+  const tauriRoot = join(desktopRoot, 'src-tauri');
+  const inconsistencies = [];
+
+  let declaredBins = [];
+  let autobinsDisabled = false;
+  let hasCargoManifest = false;
+  const cargoTomlPath = join(tauriRoot, 'Cargo.toml');
+  try {
+    if (exists(cargoTomlPath)) {
+      const cargoToml = readText(cargoTomlPath);
+      if (typeof cargoToml === 'string' && cargoToml.includes('[package]')) {
+        hasCargoManifest = true;
+        autobinsDisabled = /^\s*autobins\s*=\s*false\s*$/mu.test(cargoToml);
+        const binSectionRe = /\[\[bin\]\][\s\S]*?(?=\r?\n\[|$)/gu;
+        let match;
+        while ((match = binSectionRe.exec(cargoToml)) !== null) {
+          const nameMatch = /^\s*name\s*=\s*"([^"]+)"/mu.exec(match[0]);
+          if (nameMatch?.[1]) declaredBins.push(nameMatch[1].trim());
+        }
+      }
+    }
+  } catch {
+    hasCargoManifest = false;
+  }
+
+  const configPath = join(tauriRoot, 'tauri.conf.json');
+  try {
+    if (exists(configPath)) {
+      const config = JSON.parse(readText(configPath));
+      const mainBinaryName = typeof config.mainBinaryName === 'string' ? config.mainBinaryName.trim() : '';
+      if (hasCargoManifest && mainBinaryName && declaredBins.length > 0 && !declaredBins.includes(mainBinaryName)) {
+        inconsistencies.push({
+          kind: 'main_binary_missing_in_cargo_toml',
+          mainBinaryName,
+          declaredBins
+        });
+      }
+      if (Array.isArray(config.bundle?.externalBin)) {
+        for (const rawExtBin of config.bundle.externalBin) {
+          if (typeof rawExtBin !== 'string' || !rawExtBin.trim()) continue;
+          const extBin = rawExtBin.trim();
+          const resolvedBase = resolve(tauriRoot, extBin);
+          const hasDirect = exists(resolvedBase) || exists(`${resolvedBase}.exe`);
+          let hasSuffixed = false;
+          if (!hasDirect) {
+            const parentDir = dirname(resolvedBase);
+            const stem = resolvedBase.slice(parentDir.length + 1);
+            try {
+              const entries = listDir(parentDir);
+              hasSuffixed = Array.isArray(entries) && entries.some((entry) => {
+                const name = typeof entry === 'string' ? entry : entry?.name;
+                return typeof name === 'string' && (name === stem || name === `${stem}.exe` || name.startsWith(`${stem}-`));
+              });
+            } catch {
+              hasSuffixed = false;
+            }
+          }
+          if (!hasDirect && !hasSuffixed) {
+            inconsistencies.push({
+              kind: 'missing_external_bin',
+              externalBin: extBin
+            });
+          }
+        }
+      }
+    }
+  } catch {
+    // Missing or unreadable config is surfaced by downstream resource/build steps.
+  }
+
+  if (hasCargoManifest) {
+    const srcBinDir = join(tauriRoot, 'src', 'bin');
+    let entries = [];
+    try {
+      entries = listDir(srcBinDir);
+    } catch {
+      entries = [];
+    }
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      const name = typeof entry === 'string' ? entry : entry?.name;
+      if (typeof name !== 'string' || !name.endsWith('.rs')) continue;
+      const stem = name.slice(0, -3);
+      if (!declaredBins.includes(stem)) {
+        inconsistencies.push({
+          kind: 'undeclared_src_bin_target',
+          file: `src-tauri/src/bin/${name}`,
+          binaryName: stem,
+          autobinsDisabled,
+          hint: 'Tauri CLI 2.x scans src/bin/*.rs directly even when autobins = false; remove retired src/bin/*.rs or declare [[bin]] and build it.'
+        });
+      }
+    }
+  }
+
+  return inconsistencies;
+}
+
 export async function ensureTauriBuildPrerequisites({
   desktopRoot = projectPaths(import.meta.url).desktopRoot,
   runtimeRoot = projectPaths(import.meta.url).runtimeRoot,
   includeDesktop = true,
   includeRuntime = true,
   checkBundleResources = true,
+  checkCargoBinConsistency = checkBundleResources,
   platform = process.platform,
   execPath = process.execPath,
   spawn = spawnSync,
   resolveCommand = resolveWindowsProcessCommand,
   exists = existsSync,
   readText = (path) => readFileSync(path, 'utf8'),
+  listDir = (path) => readdirSync(path),
   stdio = 'inherit',
   env,
   log = (message) => console.log(message)
@@ -303,6 +415,20 @@ export async function ensureTauriBuildPrerequisites({
         reason: 'missing_tauri_bundle_resources',
         missing: missingResources.map((item) => item.source),
         missingResources
+      };
+    }
+  }
+
+  if (checkCargoBinConsistency) {
+    const inconsistencies = findTauriCargoBinInconsistencies(desktopRoot, { exists, readText, listDir });
+    if (inconsistencies.length > 0) {
+      return {
+        ok: false,
+        installed: desktopInstalled || runtimeInstalled,
+        exitCode: 1,
+        reason: 'tauri_cargo_bin_inconsistency',
+        missing: inconsistencies.map((item) => item.file || item.externalBin || item.mainBinaryName),
+        inconsistencies
       };
     }
   }

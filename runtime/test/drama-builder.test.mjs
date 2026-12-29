@@ -14,6 +14,8 @@ import { listenOnFetchablePort } from './helpers/listen-loopback.mjs';
 import { needsProjectTool } from '../src/desktop-workspace.mjs';
 import { manifests } from '../src/host/session-environment.mjs';
 import {
+  isDramaCodeOrMetaPrompt,
+  isShortDramaAuthoringPrompt,
   matchesWorkflowPrompt,
   resolveRoleWorkflows,
   shortDramaWorkflow,
@@ -42,7 +44,7 @@ import {
 } from '../src/drama-builder.mjs';
 import { inspectVideoContainer, verifyDramaMasterHtml } from '../src/drama-renderer.mjs';
 import { applyDramaPatchOps, normalizeDramaBuildInput, registerDramaTools } from '../src/drama-tools.mjs';
-import { computeDeterministicDramaDiagnostics, planDramaScript } from '../src/drama-script-review.mjs';
+import { computeDeterministicDramaDiagnostics, planDramaScript, reviewDramaScript } from '../src/drama-script-review.mjs';
 import {
   DRAMA_NEGATIVE_PROMPT,
   buildCanonicalCharacterDna,
@@ -58,6 +60,7 @@ import {
 } from '../src/drama-character-bible.mjs';
 import { auditDeterministicCharacterConsistency } from '../src/drama-visual-review.mjs';
 import { prepareDeliverableVerification } from '../src/deliverable-verifier.mjs';
+import { normalizeModelToolArguments } from '../src/plugins/task-runner.mjs';
 
 function makeSyntheticWav(sampleRate = 16000, leadSilenceSec = 0.25, toneSec = 0.5, tailSilenceSec = 0.25) {
   const leadSamples = Math.round(sampleRate * leadSilenceSec);
@@ -2211,4 +2214,177 @@ test('enhanced character aesthetics: new hairstyles/outfitColor, appearance hint
   });
   assert.equal(sfVis.generatedCount, 1);
   assert.equal(capturedNegPrompt, DRAMA_NEGATIVE_PROMPT);
+});
+
+test('drama capability upgrades: voice guard/decollision, multi-episode/camera/diversification, mouthpiece diagnostics, inspect & patch ops, and routing', async (t) => {
+  // 1. Voice presets, aliases, human guard & auto-decollision
+  assert.equal(resolveVoicePreset('unknown-hint', { type: 'human', gender: 'female', role: 'AI产品经理' }).edgeVoice, 'zh-CN-XiaoxiaoNeural');
+  assert.equal(resolveVoicePreset('female-calm', { type: 'human', gender: 'female' }).edgeVoice, 'zh-CN-XiaoyiNeural');
+  assert.equal(resolveVoicePreset('male-calm', { type: 'human', gender: 'male' }).edgeVoice, 'zh-CN-YunjianNeural');
+  assert.equal(resolveVoicePreset('male-young', { type: 'human', gender: 'male' }).edgeVoice, 'zh-CN-YunzeNeural');
+  assert.equal(resolveVoicePreset('female-sweet', { type: 'human', gender: 'female' }).edgeVoice, 'zh-CN-XiaochenNeural');
+
+  const pureHumanSpec = normalizeDramaSpec({
+    title: '纯真人声线去重测试',
+    dramaMode: 'pure-human',
+    episodeNumber: 2,
+    totalEpisodes: 5,
+    recap: '上一集林澈拦截了越权指令，苏敏发现异常日志。',
+    characters: [
+      { id: 'c1', name: 'dda', role: 'AI智能体负责人', type: 'human', gender: 'female', voice: 'ai', relationships: '与林澈是搭档' },
+      { id: 'c2', name: '苏敏', role: '架构师', type: 'human', gender: 'female', relationships: '林澈上级' },
+      { id: 'c3', name: '小夏', role: '实习生', type: 'human', gender: 'female' },
+      { id: 'c4', name: '林澈', role: '工程师', type: 'human', gender: 'male' }
+    ],
+    scenes: [
+      {
+        title: '第一幕',
+        setting: 'night-office',
+        beats: [
+          { speaker: 'c1', target: 'c4', text: '当前状态：已授权工作区，别碰生产库！', shot: 'extreme-close-up', camera: 'dramatic-push' },
+          { speaker: 'c4', target: 'c1', text: '等等，为什么报错？', shot: 'close-up', camera: 'dutch-left' }
+        ]
+      },
+      {
+        title: '第二幕',
+        setting: 'night-office',
+        beats: [
+          { speaker: 'c2', target: 'c3', text: '先把日志导出来核对。', shot: 'over-shoulder' },
+          { speaker: 'c3', target: 'c2', text: '我这就去查！', shot: 'low-angle' }
+        ]
+      },
+      {
+        title: '第三幕',
+        setting: 'night-office',
+        beats: [
+          { speaker: 'c4', target: 'c2', text: '找到了，根因在超时配置。', shot: 'two-shot' },
+          { speaker: 'c1', target: 'c2', text: 'Verifier 校验完成，PolicyLease 已签发。', shot: 'medium' }
+        ]
+      }
+    ]
+  });
+
+  const c1 = pureHumanSpec.characters.find((c) => c.id === 'c1');
+  const c2 = pureHumanSpec.characters.find((c) => c.id === 'c2');
+  const c3 = pureHumanSpec.characters.find((c) => c.id === 'c3');
+  assert.equal(c1.voice, 'female-warm');
+  assert.notEqual(resolveVoicePreset(c1.voice, { gender: c1.gender, type: c1.type, role: c1.role }).edgeVoice, 'zh-CN-YunxiaNeural');
+  assert.equal(new Set([c1.voice, c2.voice, c3.voice]).size, 3, '3 female humans should get distinct voices');
+  assert.equal(c1.relationships, '与林澈是搭档');
+  assert.equal(pureHumanSpec.episodeNumber, 2);
+  assert.equal(pureHumanSpec.totalEpisodes, 5);
+  assert.match(pureHumanSpec.introCard.kicker, /EP 02 \/ 05/);
+  assert.equal(pureHumanSpec.recapCard?.isRecap, true);
+  assert.match(pureHumanSpec.recapCard?.title, /上一集林澈拦截/);
+  // Consecutive 3 identical settings should diversify the middle scene
+  assert.notEqual(pureHumanSpec.scenes[1].setting, pureHumanSpec.scenes[0].setting);
+
+  // Forced duplicate voice triggers DUPLICATE_CHARACTER_VOICE warning
+  const dupAudit = auditDeterministicCharacterConsistency({
+    characters: [
+      { id: 'a', name: '甲', type: 'human', gender: 'male', voice: 'male-lead' },
+      { id: 'b', name: '乙', type: 'human', gender: 'male', voice: 'male-lead' }
+    ],
+    scenes: [{ title: 's1', beats: [{ speaker: 'a', text: '你好' }] }]
+  });
+  assert.ok(dupAudit.some((f) => f.code === 'DUPLICATE_CHARACTER_VOICE'), JSON.stringify(dupAudit));
+
+  // Character Bible persists relationships
+  const bible = mergeCharactersIntoBible({ characters: [] }, pureHumanSpec);
+  const hydrated = hydrateSpecFromCharacterBible({
+    title: 'ep3',
+    characters: [{ id: 'c1', name: 'dda', role: '负责人' }],
+    scenes: [{ title: 's1', beats: [{ speaker: 'c1', text: '继续' }] }]
+  }, bible);
+  assert.equal(hydrated.spec.characters[0].relationships, '与林澈是搭档');
+
+  // 2. Multi-camera / recap card in rendered HTML with zero external URLs
+  const compiled = await compileDrama(pureHumanSpec, { voiceMode: 'silent', imageMode: 'illustrated' });
+  const html = renderDramaMasterHtml(compiled);
+  assert.match(html, /dramatic-push/);
+  assert.match(html, /dutch-left/);
+  assert.match(html, /extreme-close-up/);
+  assert.match(html, /前情提要/);
+  assert.doesNotMatch(html, /https?:\/\//i);
+
+  // 3. ANTHROPOMORPHIC_PRODUCT_MOUTHPIECE & offline deterministic rewrites/readyPatchOps
+  const plan = planDramaScript({
+    title: '测试剧',
+    genre: 'product-story',
+    characters: [{ id: 'dda', name: 'dda', role: '主角', type: 'human' }],
+    incitingHook: '告警响了',
+    coreConflict: '越权风险',
+    climaxTwist: '拦截成功',
+    payoffLine: '先问我，再动手'
+  });
+  assert.ok(plan.issues.some((i) => i.code === 'ANTHROPOMORPHIC_PRODUCT_MOUTHPIECE'), JSON.stringify(plan.issues));
+
+  const detDiag = computeDeterministicDramaDiagnostics(pureHumanSpec, compiled.timeline);
+  assert.ok(detDiag.findings.some((f) => f.code === 'ANTHROPOMORPHIC_PRODUCT_MOUTHPIECE'), JSON.stringify(detDiag.findings));
+
+  const rev = await reviewDramaScript({ spec: pureHumanSpec, timeline: compiled.timeline });
+  assert.equal(rev.mode, 'deterministic');
+  assert.ok(Array.isArray(rev.lineRewrites));
+  assert.ok(Array.isArray(rev.readyPatchOps));
+
+  // 4. drama.patch new ops: add_character, move_scene, apply_rewrites
+  const patched = applyDramaPatchOps(pureHumanSpec, [
+    { op: 'add_character', character: { id: 'c5', name: '老陈', role: '总监', type: 'human', gender: 'male' } },
+    { op: 'move_scene', fromScene: 3, toScene: 1 },
+    { op: 'apply_rewrites', rewrites: [{ scene: 1, beat: 1, after: '根因已经锁定在超时配置。' }] }
+  ]);
+  assert.ok(patched.spec.characters.some((c) => c.id === 'c5'));
+  assert.equal(patched.spec.scenes[0].title, '第三幕');
+  assert.equal(patched.spec.scenes[0].beats[0].text, '根因已经锁定在超时配置。');
+
+  // 4b. Weak-model tool argument normalization for drama.build / drama.patch
+  const normBuild = normalizeModelToolArguments('drama.build', { outputPath: 'out.mp4', title: 'T', scenes: [] }, undefined);
+  assert.equal(normBuild.args.path, 'out.mp4');
+  assert.deepEqual(normBuild.args.spec, { title: 'T', scenes: [] });
+  const normPatch = normalizeModelToolArguments('drama.patch', { outputPath: 'out.mp4', ops: { op: 'update_beat', scene: 1, beat: 1, text: 'x' } }, undefined);
+  assert.equal(normPatch.args.path, 'out.mp4');
+  assert.equal(Array.isArray(normPatch.args.ops), true);
+  assert.equal(normPatch.args.ops.length, 1);
+
+  // 5. drama.inspect recovers structured summary from disk HTML on a fresh registry
+  const workDir = await mkdtemp(join(tmpdir(), 'dda-drama-inspect-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }));
+  const htmlPath = join(workDir, 'ep2.html');
+  await writeFile(htmlPath, html, 'utf8');
+  const registry = createToolRegistry({ allowSideEffects: true });
+  registerDramaTools(registry, {
+    monitor: new RuntimeSafetyMonitor({ workspaceRoot: workDir }),
+    leaseProvider: { canLease: () => false }
+  });
+  const inspectRes = await registry.invoke('drama.inspect', { path: 'ep2.html' });
+  assert.equal(inspectRes.ok, true);
+  assert.equal(inspectRes.dramaSummary.sceneCount, 3);
+  assert.equal(inspectRes.dramaSummary.characters.length, 4);
+  assert.ok(Array.isArray(inspectRes.dramaSummary.tensionCurve));
+  assert.equal(inspectRes.dramaSummary.tensionCurve.length, 3);
+  assert.equal(inspectRes.dramaSummary.episodeNumber, 2);
+  assert.equal(inspectRes.dramaSummary.voiceSummary?.engine, 'silent');
+
+  // 6. Routing guard & workflow validation
+  assert.doesNotThrow(() => validateWorkflow(shortDramaWorkflow));
+  assert.equal(isDramaCodeOrMetaPrompt('dda做短剧的能力需要提高，提高它'), true);
+  assert.equal(isShortDramaAuthoringPrompt('dda做短剧的能力需要提高，提高它'), false);
+  assert.equal(isDramaCodeOrMetaPrompt('做一个介绍dda的短剧'), false);
+  assert.equal(isShortDramaAuthoringPrompt('做一个介绍dda的短剧'), true);
+
+  const metaToolNames = new Set(['workspace.read', 'workspace.grep', 'drama.build', 'drama.inspect', 'drama.patch', 'drama.plan_script', 'drama.script_review', 'drama.character_bible', 'drama.visual_review']);
+  const metaResolved = resolveRoleWorkflows({
+    manifests: manifests(),
+    prompt: 'dda做短剧的能力需要提高，提高它',
+    toolNames: metaToolNames
+  });
+  assert.ok(metaResolved.executor.refs.includes('coding-workflows:software-engineering'), JSON.stringify(metaResolved.executor.refs));
+  assert.equal(metaResolved.executor.refs.includes('drama-workflows:short-drama-authoring'), false);
+
+  const authorResolved = resolveRoleWorkflows({
+    manifests: manifests(),
+    prompt: '做一个介绍dda的短剧',
+    toolNames: metaToolNames
+  });
+  assert.ok(authorResolved.executor.refs.includes('drama-workflows:short-drama-authoring'), JSON.stringify(authorResolved.executor.refs));
 });

@@ -227,6 +227,7 @@ pub fn start(
         Command::new(std::env::var_os("DDA_NODE").unwrap_or_else(|| "node".into()));
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
+    let _ = crate::windows_env::apply_windows_system_env(&mut command);
     command.env("DDA_RELEASE_CHANNEL", crate::desktop_release_channel()?);
     crate::windows_proxy::apply_windows_system_proxy_env(&mut command);
     if let Some(parent) = runtime.parent().and_then(Path::parent) {

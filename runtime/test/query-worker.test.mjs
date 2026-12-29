@@ -43,6 +43,37 @@ test('handleQueryWorkerRequest serves in-process commands and rejects task/super
   assert.equal(rejectedSupervise.id, 4);
   assert.equal(rejectedSupervise.ok, false);
   assert.equal(rejectedSupervise.error, 'TASK_ISOLATED_PROCESS_REQUIRED');
+
+  const saConfig = await handleQueryWorkerRequest({ id: 5, args: ['superagent', '--operation', 'config'] });
+  assert.equal(saConfig.id, 5);
+  assert.equal(saConfig.ok, true);
+  assert.ok(saConfig.result.config);
+
+  for (const [id, args] of [
+    [6, ['superagent', '--operation', 'tick']],
+    [7, ['superagent', '--operation', 'adopt', '--ticket-id', 'sa-1']],
+    [8, ['superagent', '--operation', 'submit', '--spawn-now']]
+  ]) {
+    const res = await handleQueryWorkerRequest({ id, args });
+    assert.equal(res.id, id);
+    assert.equal(res.ok, false);
+    assert.equal(res.error, 'SUPERAGENT_ISOLATED_PROCESS_REQUIRED');
+  }
+
+  const bothubStatus = await handleQueryWorkerRequest({ id: 9, args: ['bothub', '--operation', 'status'] });
+  assert.equal(bothubStatus.id, 9);
+  assert.equal(bothubStatus.ok, true);
+  assert.ok(Array.isArray(bothubStatus.result.bots));
+
+  const bothubSend = await handleQueryWorkerRequest({ id: 10, args: ['bothub', '--operation', 'send', '--room-id', 'room-team-hub', '--text', 'hi'] });
+  assert.equal(bothubSend.id, 10);
+  assert.equal(bothubSend.ok, false);
+  assert.equal(bothubSend.error, 'BOTHUB_ISOLATED_PROCESS_REQUIRED');
+
+  const wechatDaemon = await handleQueryWorkerRequest({ id: 11, args: ['wechat', '--operation', 'daemon'] });
+  assert.equal(wechatDaemon.id, 11);
+  assert.equal(wechatDaemon.ok, false);
+  assert.equal(wechatDaemon.error, 'WECHAT_ISOLATED_PROCESS_REQUIRED');
 });
 
 test('query-worker child process serves multiple sequential history and runtime queries over stdio', async () => {

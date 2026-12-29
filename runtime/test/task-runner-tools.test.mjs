@@ -6,7 +6,10 @@ import {
   taskRunnerPlugin,
   buildExposedToolNameResolver,
   buildSchemaExample,
+  findLeakedToolMarkupIndex,
   formatToolInputSchemaHint,
+  isLeakedToolMarkupPrefix,
+  isTornMidCallToolMarkup,
   normalizeModelToolArguments,
   repairMalformedToolJson
 } from '../src/plugins/task-runner.mjs';
@@ -2502,4 +2505,143 @@ test('task-runner attaches concrete schema examples on array/nested TOOL_INVALID
   assert.equal(seenToolResults[1].nextAction, 'FIX_ARGS');
   assert.match(seenToolResults[1].message, /input\.deck\.slides\[0\]\.chart\.categories is required/);
   assert.match(seenToolResults[1].message, /Example for input\.deck\.slides\[0\]\.chart\.categories: \["<string>"\]\./);
+});
+
+test('leaked DSML markup helpers detect spaced ASCII/fullwidth variants and reject markdown tables', () => {
+  const screenshotPayload = '</ | DSML | parameter name=" }, { "claim": "非目标（Non-Goals）" }]</ | DSML | parameter> < | DSML | parameter name="nonGoals" string="false">["a"]</ | DSML | parameter>';
+  assert.equal(findLeakedToolMarkupIndex(screenshotPayload), 0);
+  assert.equal(isTornMidCallToolMarkup(screenshotPayload), true);
+
+  assert.equal(findLeakedToolMarkupIndex('prefix <｜DSML｜function_calls>'), 7);
+  assert.equal(findLeakedToolMarkupIndex('prefix < | DSML | invoke name="x">'), 7);
+  assert.equal(findLeakedToolMarkupIndex('prefix </tool_call>'), 7);
+  assert.equal(findLeakedToolMarkupIndex('prefix </function_calls>'), 7);
+
+  assert.equal(isTornMidCallToolMarkup('< | DSML | parameter name="nonGoals">'), true);
+  assert.equal(isTornMidCallToolMarkup('<｜DSML｜parameter name="x">'), true);
+  assert.equal(isTornMidCallToolMarkup('< | DSML | invoke name="x">'), false);
+
+  assert.equal(isLeakedToolMarkupPrefix('</ | DS'), true);
+  assert.equal(isLeakedToolMarkupPrefix('<｜DSML'), true);
+  assert.equal(isLeakedToolMarkupPrefix('</tool_'), true);
+  assert.equal(isLeakedToolMarkupPrefix('</func'), true);
+  assert.equal(isLeakedToolMarkupPrefix('<\n| DSML | col |'), false);
+
+  assert.equal(findLeakedToolMarkupIndex('a < 5 && b > 3'), -1);
+  assert.equal(findLeakedToolMarkupIndex('<div>hello</div>'), -1);
+  assert.equal(findLeakedToolMarkupIndex('value <\n| DSML | col |'), -1);
+});
+
+test('broken spaced DSML parameter leak retries cleanly without emitting markup deltas', async t => {
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(new ToolRegistry()));
+  let requests = 0;
+  const deltas = [];
+  await root.plugin(cordisPlugin(ctx => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages }) {
+      requests += 1;
+      if (requests === 1) {
+        yield { type: 'text-delta', text: '</ | DS' };
+        yield { type: 'text-delta', text: 'ML | parameter name=" }, { "claim": "非目标" }]</ | DSML | parameter> < | DSML | parameter name="optionsCompared" string="false">[...]' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      } else {
+        assert.match(JSON.stringify(messages), /native tool-call interface/u);
+        yield { type: 'text-delta', text: 'Clean retry answer.' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'spaced-dsml-retry-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const result = await root.taskRunner.run({
+    workspace,
+    prompt: 'Draft the presentation storyline.',
+    maxToolRounds: 4,
+    onEvent(event) {
+      if (event.kind === 'model.text_delta') deltas.push(event.text);
+    }
+  });
+  assert.equal(requests, 2);
+  assert.equal(result.text, 'Clean retry answer.');
+  assert.equal(deltas.join(''), 'Clean retry answer.');
+  assert.equal(deltas.join('').includes('DSML'), false);
+});
+
+test('torn mid-call DSML leak marks the partial tool call invalid instead of invoking it', async t => {
+  const registry = createReadonlyToolRegistry({
+    async list(path) { return { path, entries: [] }; },
+    async read() { return { path: 'x', content: '', truncated: false, digest: 'sha256:0' }; },
+    async grep() { return { path: '', query: '', matches: [] }; }
+  }, { allowSideEffects: true });
+  let handlerCalls = 0;
+  registry.register({
+    name: 'presentation.plan_storyline',
+    description: 'Fixture storyline planner',
+    inputSchema: { type: 'object', properties: { nonGoals: { type: 'array' } } },
+    handler: async (args) => {
+      handlerCalls += 1;
+      return { ok: true, args };
+    }
+  });
+
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  await root.plugin(toolRegistryPlugin(registry));
+  let turn = 0;
+  const seenToolResults = [];
+  const deltas = [];
+  await root.plugin(cordisPlugin(ctx => ctx.provide('modelProvider', {
+    provider: 'fixture',
+    model: 'fixture',
+    async *stream({ messages }) {
+      turn += 1;
+      const toolResultMsgs = messages.filter((msg) => msg?.source?.kind === 'tool');
+      if (toolResultMsgs.length > seenToolResults.length) {
+        for (const msg of toolResultMsgs.slice(seenToolResults.length)) {
+          seenToolResults.push(JSON.parse(msg.content[0].content[0].text));
+        }
+      }
+      if (turn === 1) {
+        yield {
+          type: 'tool-call',
+          id: 'torn-call-1',
+          name: 'presentation.plan_storyline',
+          arguments: '{}'
+        };
+        yield { type: 'text-delta', text: '</ | DSML | parameter name="nonGoals">["skip"]</ | DSML | parameter>' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      } else if (turn === 2) {
+        assert.equal(handlerCalls, 0);
+        assert.equal(seenToolResults[0].errorCode, 'TOOL_CALL_ARGUMENTS_INVALID_JSON');
+        assert.match(seenToolResults[0].message, /broke mid-stream/);
+        yield {
+          type: 'tool-call',
+          id: 'good-call-2',
+          name: 'presentation.plan_storyline',
+          arguments: JSON.stringify({ nonGoals: ['skip'] })
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      } else {
+        yield { type: 'text-delta', text: 'Storyline succeeded.' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+  }), 'torn-mid-call-dsml-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const result = await root.taskRunner.run({
+    workspace,
+    prompt: 'Plan storyline.',
+    maxToolRounds: 5,
+    onEvent(event) {
+      if (event.kind === 'model.text_delta') deltas.push(event.text);
+    }
+  });
+  assert.equal(handlerCalls, 1);
+  assert.equal(result.text, 'Storyline succeeded.');
+  assert.equal(deltas.join(''), 'Storyline succeeded.');
+  assert.equal(deltas.join('').includes('DSML'), false);
 });

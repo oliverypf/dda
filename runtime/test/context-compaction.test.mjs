@@ -320,3 +320,102 @@ test('compaction preserves steering directives, clarify answers, grep hits, outl
   assert.match(summary, /grep "targetSym" \(2 hits\): src\/big\.mjs:12, src\/use\.mjs:7/);
   assert.match(summary, /outline src\/big\.mjs \(120L\): targetSym@L12/);
 });
+
+test('multi-turn prefix compaction protects active turn transition first and preserves prior proposal + active prompt when compacted', () => {
+  const head0 = createUserMessage({ content: [{ type: 'text', text: 'Read-only workspace context' }], source: { kind: 'user' } });
+  const head1 = createUserMessage({
+    content: [{
+      type: 'text',
+      text: [
+        'Runtime environment: localDate=2026-12-26 platform=win32',
+        'Recent thread conversation (prior turns):\n[Turn 1 | state=SUCCEEDED]\nUser: 写个web版moba',
+        'HOST_INTENT_BRIEF (signals):\n- Action mode: deliverable_or_general',
+        '系统的环境变量里有'
+      ].join('\n\n')
+    }],
+    source: { kind: 'user' }
+  });
+
+  const turn3Reply = createAssistantMessage({
+    content: [{ type: 'text', text: '已确认 OPENCODE_GO_API_KEY 在用户注册表里。' }],
+    source: { provider: 'fixture', model: 'fixture' }
+  });
+  const turn9User = createUserMessage({
+    source: { kind: 'user' },
+    content: [{
+      type: 'text',
+      text: [
+        'Additional task guidance:\nProblem analysis: start in parallel with workspace.repo_overview, workspace.git_log, workspace.grep, and workspace.outline; ' + 'trace entry -> config -> loop -> verifier '.repeat(12),
+        'HOST_INTENT_BRIEF (signals):\n- Action mode: question_or_explain',
+        'llm太不稳定了是什么原因，一会有一会无'
+      ].join('\n\n')
+    }]
+  });
+  const turn9HostNudge = createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'HOST_DIAGNOSTIC_CONVERGENCE_HINT: You have spent 12 rounds investigating without concluding.' }]
+  });
+  const turn9DiagnosisText = [
+    '## 结论\n\n「一会有一会无」是熔断 + 6 个 Bot 齐发 + 6 秒超时三者叠加造成的。',
+    '细节分析：' + '排查过程与代码证据说明。'.repeat(160),
+    '## 建议的修法\n1. 加并发闸门\n2. 超时拉到 15-20 秒\n3. 熔断细化\n想让我按 1+2+3 直接改并回归测试吗？'
+  ].join('\n\n');
+  const turn9Proposal = createAssistantMessage({
+    content: [{ type: 'text', text: turn9DiagnosisText }],
+    source: { provider: 'fixture', model: 'fixture' }
+  });
+  const turn10Start = createUserMessage({
+    source: { kind: 'user', turnStart: true },
+    content: [{
+      type: 'text',
+      text: [
+        'HOST_INTENT_BRIEF (signals):\n- Action mode: followup_confirmation\n- Follow-up target binding: carryOverTargets=[server/ai/llm.mjs]',
+        'Current user request:\n改'
+      ].join('\n\n')
+    }]
+  });
+
+  // 1. When older turns satisfy the budget, the Turn 9 -> Turn 10 transition round stays verbatim.
+  const messages = [
+    head0, head1,
+    ...makeRound(1, 5000),
+    ...makeRound(2, 5000),
+    turn3Reply,
+    turn9User,
+    ...makeRound(3, 4000),
+    createAssistantMessage({ content: [{ type: 'text', text: '中期分析' }], source: { provider: 'fixture', model: 'fixture' } }),
+    turn9HostNudge,
+    turn9Proposal,
+    turn10Start,
+    ...makeRound(10, 1200),
+    ...makeRound(11, 1200),
+    ...makeRound(12, 1200),
+    ...makeRound(13, 1200)
+  ];
+
+  const compactor = createContextCompactor({ maxChars: 20_000, keepRecentRounds: 4 });
+  const first = compactor.compact(messages);
+  assert.equal(first.compacted, true);
+  assert.equal(messages[0], head0);
+  assert.equal(messages[1], head1);
+  assert.equal(messages.includes(turn9Proposal), true, 'Turn 9 proposal stays verbatim when older turns fit budget');
+  assert.equal(messages.includes(turn10Start), true, 'Turn 10 user prompt stays verbatim when older turns fit budget');
+
+  // 2. Once Turn 10 grows large enough that Turn 9 -> Turn 10 IS evicted, the summary preserves both Turn 9's tail proposal and Turn 10's "改".
+  messages.push(...makeRound(14, 5000), ...makeRound(15, 5000));
+  const second = compactor.compact(messages, { maxChars: 14_000, keepRecentRounds: 1 });
+  assert.equal(second.compacted, true);
+  assert.equal(messages[0], head0);
+  assert.equal(messages[1], head1);
+  assert.equal(messages.filter(isCompactionSummaryMessage).length, 1);
+
+  const summary = messages[2].content[0].text;
+  assert.match(summary, /Multi-turn thread state:/);
+  assert.match(summary, /Immediately preceding turn/);
+  assert.match(summary, /llm太不稳定了是什么原因，一会有一会无/);
+  assert.match(summary, /1\+2\+3/);
+  assert.match(summary, /Current active turn user request/);
+  assert.match(summary, /- User request: 改/);
+  assert.doesNotMatch(summary, /HOST_DIAGNOSTIC_CONVERGENCE_HINT/);
+  assert.doesNotMatch(summary, /Additional task guidance:/);
+});

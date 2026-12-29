@@ -11,11 +11,14 @@ import CircleAlert from 'lucide/dist/esm/icons/circle-alert.mjs';
 import Copy from 'lucide/dist/esm/icons/copy.mjs';
 import Cpu from 'lucide/dist/esm/icons/cpu.mjs';
 import Database from 'lucide/dist/esm/icons/database.mjs';
+import Eye from 'lucide/dist/esm/icons/eye.mjs';
+import EyeOff from 'lucide/dist/esm/icons/eye-off.mjs';
 import File from 'lucide/dist/esm/icons/file.mjs';
 import FileCog from 'lucide/dist/esm/icons/file-cog.mjs';
 import Folder from 'lucide/dist/esm/icons/folder.mjs';
 import FolderOpen from 'lucide/dist/esm/icons/folder-open.mjs';
 import Gauge from 'lucide/dist/esm/icons/gauge.mjs';
+import GitBranch from 'lucide/dist/esm/icons/git-branch.mjs';
 import HeartPulse from 'lucide/dist/esm/icons/heart-pulse.mjs';
 import History from 'lucide/dist/esm/icons/rotate-ccw-clock.mjs';
 import ImagePlus from 'lucide/dist/esm/icons/image-plus.mjs';
@@ -41,6 +44,7 @@ import TriangleAlert from 'lucide/dist/esm/icons/triangle-alert.mjs';
 import Waypoints from 'lucide/dist/esm/icons/waypoints.mjs';
 import UserRound from 'lucide/dist/esm/icons/user-round.mjs';
 import XCircle from 'lucide/dist/esm/icons/circle-x.mjs';
+import Zap from 'lucide/dist/esm/icons/zap.mjs';
 import replaceElement from 'lucide/dist/esm/replaceElement.mjs';
 import { sanitizeInlineDiagramSvg } from './ui/mermaid-svg';
 import { VERIFICATION_FAILURE_REASON, isConversationTimelineItem } from './domain/timeline-visibility';
@@ -67,8 +71,35 @@ import {
   taskComposerReasoningStorageKey,
   type ReasoningEffort
 } from './domain/reasoning-effort';
-import { DEFAULT_CONTEXT_LIMIT_TOKENS, MAX_CONTEXT_LIMIT_TOKENS, MIN_CONTEXT_LIMIT_TOKENS, parseContextLimitTokens, resolveContextLimitTokens } from './domain/model-context-limits';
-import { formatVisionRestoreEventText, formatVisionSwitchEventText, supportsVisionModelId, visionModelHintText } from './domain/vision-model';
+import {
+  DEFAULT_CONTEXT_LIMIT_TOKENS,
+  MAX_CONTEXT_LIMIT_TOKENS,
+  MIN_CONTEXT_LIMIT_TOKENS,
+  MODEL_PROVIDER_PRESETS,
+  parseContextLimitTokens,
+  parseQualifiedModelId,
+  resolveContextLimitTokens
+} from './domain/model-context-limits';
+import {
+  CUSTOM_PROTOCOL_CHOICES,
+  buildComposerModelGroups,
+  buildVisionModelGroups,
+  composerModelButtonLabel,
+  createProviderEntryFromPreset,
+  defaultProtocolForProvider,
+  deriveApiKeyEnvFromId,
+  deriveCustomProviderId,
+  formatVisionModelDisplay,
+  isBuiltinPresetProvider,
+  isLocalKeylessEndpoint,
+  pickDefaultAddCatalogPreset,
+  resolveGlobalVisionModel,
+  seedProvidersFromConfig,
+  syncConfigTopLevelFromActiveProvider,
+  validateApiKeyDraft,
+  validateHttpBaseUrl
+} from './domain/multi-provider';
+import { formatVisionRestoreEventText, formatVisionSwitchEventText, visionModelHintText } from './domain/vision-model';
 import './styles.css';
 import { removeDeletedRunTimeline } from './domain/projection-status';
 import {
@@ -120,14 +151,14 @@ import {
   toolStepTargetBadge,
   type TimelineRenderEntry
 } from './domain/tool-command';
-import { TaskSessionController, formatRelativeThreadTime, newestTaskFirst, normalizeDisplayTaskTitle, sessionIsPristineDraft, sessionIsUnlaunchedDraft, sessionStatusText, sessionStillExecuting, sessionThreadActivity, threadRowMetaText, type ScopedRunState, type TaskSession } from './domain/task-session';
+import { TaskSessionController, formatRelativeThreadTime, newestTaskFirst, normalizeDisplayTaskTitle, sessionActivityAtMs, sessionIsPristineDraft, sessionIsUnlaunchedDraft, sessionLatestMessageAtMs, sessionStatusText, sessionStillExecuting, sessionThreadActivity, threadActivityAtMs, threadRowMetaText, type ScopedRunState, type TaskSession } from './domain/task-session';
 import { collectSessionToolBreakdown, collectTurnWebSources, renderWebSourcesBarHtml, type ToolWebSource } from './ui/web-sources';
 import { createHostClock } from './domain/host-clock';
 import { reconcileUnseenTasks, taskAttentionLabel, taskAttentionState, type AttentionObservation, type AttentionSnapshot } from './domain/task-attention';
 import { appendValidatedImages, DEFAULT_IMAGE_ONLY_PROMPT, extractClipboardFiles, formatAttachmentSize, MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGES, MAX_COMPOSER_TOTAL_IMAGE_BYTES, nextImageAttachmentId, resolveImageMediaType, type ComposerImageAttachment } from './domain/image-attachments';
 import { DesktopNoticePolicy, deliverDesktopNotice, desktopNoticeActivation, type DesktopNotice } from './domain/desktop-notifications';
 import { approvalFailureHint } from './domain/approval-failure';
-import type { HarnessReadModel, ModelConfig, ApprovalReadModel, CellExecRow,
+import type { HarnessReadModel, ModelConfig, ModelProviderEntry, ApprovalReadModel, CellExecRow,
   ProcessVerificationReadModel, NetworkTargetOption, RunState, RuntimeContextSidecarStatus, RuntimeRecoveryResponse, RuntimeRemoteRecoveryStatus, RuntimeDecisionNode, RuntimeDecisionOption, RuntimeExecutionRecord, RuntimePluginGovernanceRecord, RuntimePluginVersionLifecycleSnapshot, RuntimePluginVersionSummary, RuntimeSkillRecord, RuntimeCouncilDefinition, RuntimeCouncilExpertSpec, RuntimeConnectorRecord, RuntimeConnectorTemplate, RuntimeConnectorTestResult, RuntimeScheduleRecord, RuntimeTaskOptions, TimelineItem, WorkspaceEntry, RuntimeDreamMaintenanceStatus } from './domain/models';
 import {
   SCHEDULE_TEMPLATES,
@@ -139,6 +170,36 @@ import {
 } from './domain/schedules';
 import { renderSchedulesPage } from './ui/schedules-panel';
 import {
+  SUPERAGENT_COMPOSER_NOTE,
+  SUPERAGENT_COMPOSER_PASSTHROUGH_PLACEHOLDER,
+  SUPERAGENT_COMPOSER_PILL_LABEL,
+  SUPERAGENT_COMPOSER_PLACEHOLDER,
+  buildSuperagentConfigPayload,
+  countSuperagentAttentionTickets,
+  createSuperagentConfigDraft,
+  readSuperagentCompletedCollapsed,
+  readSuperagentDefaultMode,
+  resolveBottomComposerSuperagentThreadKey,
+  shouldRouteBottomComposerToSuperagent,
+  superagentRouteLayerLabel,
+  writeSuperagentCompletedCollapsed,
+  writeSuperagentDefaultMode,
+  type SuperagentConfigDraft
+} from './domain/superagent';
+import { renderSuperagentPage, renderSuperagentRailCompletedSection } from './ui/superagent-panel';
+import {
+  appendBotMention,
+  countBothubPendingCheckins,
+  createSeedBothubSnapshot,
+  deriveBotHandleSuggestion,
+  findDirectRoomForBot,
+  listGroupRooms,
+  readCachedBothubSnapshot,
+  resolvePrimaryBotId,
+  writeCachedBothubSnapshot
+} from './domain/bothub';
+import { renderBothubPage, type BothubInspectorTab } from './ui/bothub-panel';
+import {
   buildConnectorPayloadFromDraft,
   createDraftFromRecord,
   createDraftFromTemplate,
@@ -146,6 +207,12 @@ import {
   renderSettingsConnectorsPanel,
   type ConnectorEditorDraft
 } from './ui/connectors-panel';
+import {
+  buildWechatConfigPayload,
+  createWechatDraftFromConfig,
+  type WechatConfigDraft,
+  type WechatPanelState
+} from './ui/wechat-panel';
 import {
   appendTimelineItem,
   beginRun,
@@ -200,7 +267,30 @@ import {
   succeedCatalogFetch,
   type CatalogSession
 } from './domain/provider-catalog-session';
-import type { RuntimeEvent, WorkspaceGrant } from './domain/models';
+import type {
+  RuntimeEvent,
+  RuntimeMemoryRecord,
+  RuntimeWechatConfig,
+  RuntimeWechatInboundItem,
+  RuntimeWechatStateSummary,
+  RuntimeSuperagentConfig,
+  RuntimeSuperagentDecision,
+  RuntimeSuperagentStatusCounts,
+  RuntimeSuperagentThread,
+  RuntimeSuperagentTicket,
+  RuntimeSuperagentWatchdogEvent,
+  RuntimeBothubActionResponse,
+  RuntimeBothubBot,
+  RuntimeBothubCheckin,
+  RuntimeBothubMemory,
+  RuntimeBothubPact,
+  RuntimeBothubRoom,
+  RuntimeBothubRoomMessage,
+  RuntimeBothubRoutine,
+  RuntimeBothubSpaceArtifact,
+  RuntimeBothubStatusCounts,
+  WorkspaceGrant
+} from './domain/models';
 import { syncKeyedList, syncKeyedListIncrementally, syncRegionContent } from './ui/keyed-list';
 import { LiveTimeline } from './ui/live-timeline';
 import { renderMarkdown } from './ui/markdown';
@@ -210,6 +300,11 @@ import { createComputerAccessControls } from './ui/computer-access-controls';
 import { ACCESS_PILL_ON, ACCESS_PILL_OFF, ACCESS_COMPOSER_NOTE_ON } from './domain/computer-access';
 import { approvalReasonLabels, approvalPreviewText, approvalRiskLabel, approvalHasDetectedRisk, approvalRequiresSecondConfirmation, approvalPreviewTitle, approvalReviewBlock, formatApprovalCommandDisplay, formatApprovalDiffHtml, formatApprovalNetworkUrl, isNetworkReview } from './domain/approval-review';
 import { clarificationCardHtml, clarificationFailureText, clarificationFromPayload, clarificationReply, clarificationRunEnded, type ClarificationView } from './domain/clarification';
+import {
+  createDesktopWechatRemoteCoordinator,
+  formatWechatApprovalPrompt,
+  formatWechatClarificationPrompt
+} from './domain/wechat-remote-auth';
 import { describeExecutionRecord } from './domain/execution-record-copy';
 import {
   buildDiagnosisFixTaskPrompt,
@@ -222,6 +317,19 @@ import {
   buildTaskDiagnosisPrompt,
   extractDiagnosisReportShortcuts,
   formatRsiOffloopCandidateCard,
+  isRsiMemoryStatementProposed,
+  isRsiSkillDraftSaved,
+  matchesRsiSkillTarget,
+  normalizeRsiMemoryStatementKey,
+  normalizeRsiTextKey,
+  readRsiPersistedLedger,
+  reconcileRsiLedgerWithMemories,
+  reconcileRsiLedgerWithSkills,
+  recordRsiMemoryInLedger,
+  recordRsiSkillInLedger,
+  removeRsiMemoryFromLedger,
+  removeRsiSkillFromLedger,
+  writeRsiPersistedLedger,
   diagnosisThreadErrorBadge,
   diagnosisThreadStateBadge,
   filterDiagnosableThreads,
@@ -234,6 +342,7 @@ import {
   summarizeDiagnosisErrorCodes,
   summarizeDiagnosticPreview,
   threadDiagnosticErrorCodes,
+  type RsiPersistedLedger,
   type TaskDiagnosisDepth,
   type TaskDiagnosisFilter
 } from './domain/task-diagnosis';
@@ -612,6 +721,7 @@ interface LiveClarification extends ClarificationView {
   runId: string;
   submitting: boolean;
   pendingAnswer?: string;
+  remoteSyncCode?: string;
 }
 const clarificationsByRun = new Map<string, LiveClarification>();
 const activeClarification = (): LiveClarification | undefined => {
@@ -664,7 +774,28 @@ const controlledNetworkTargets = {
   error: '' as string,
   parsed: [] as NetworkTargetOption[]
 };
-let activePage = localStorage.getItem('hmcodex.activePage') ?? 'workbench';
+let persistedActivePage = localStorage.getItem('hmcodex.activePage');
+const resolveInitialActivePage = (): string => {
+  try {
+    if (savedNavigation) {
+      const parsed = JSON.parse(savedNavigation) as { page?: unknown };
+      if (typeof parsed.page === 'string' && parsed.page) return parsed.page;
+    }
+  } catch { /* ignore malformed saved navigation */ }
+  return persistedActivePage || 'workbench';
+};
+let activePage = resolveInitialActivePage();
+const setActivePage = (page: string): void => {
+  const next = page || 'workbench';
+  activePage = next;
+  if (persistedActivePage !== next) {
+    try {
+      localStorage.setItem('hmcodex.activePage', next);
+      persistedActivePage = next;
+    } catch { /* storage may be unavailable */ }
+  }
+};
+if (persistedActivePage !== activePage) setActivePage(activePage);
 type SubmitReceiptStatus = 'pending' | 'accepted' | 'rejected' | 'unconfirmed';
 interface SubmitReceipt { id: string; prompt: string; status: SubmitReceiptStatus; atMs: number; }
 let lastSubmitReceipt: SubmitReceipt | undefined;
@@ -702,6 +833,69 @@ const activeScheduleSessions = new Map<string, string>();
 let schedulePollTimer: number | undefined;
 let schedulePollInFlight = false;
 let scheduleListSeq = 0;
+let superagentConfig: RuntimeSuperagentConfig | undefined;
+let superagentCounts: RuntimeSuperagentStatusCounts | undefined;
+let superagentTickets: RuntimeSuperagentTicket[] = [];
+let superagentThreads: RuntimeSuperagentThread[] = [];
+let superagentDecisions: RuntimeSuperagentDecision[] = [];
+let superagentWatchdogEvents: RuntimeSuperagentWatchdogEvent[] = [];
+let superagentLoading = false;
+let bothubPrimaryBotId = (() => {
+  try { return localStorage.getItem('hmcodex.bothub.primaryBotId') || 'bot-dot'; } catch { return 'bot-dot'; }
+})();
+const initialBothubState = (desktopBridge.isNative()
+  ? readCachedBothubSnapshot(typeof localStorage !== 'undefined' ? localStorage : null, bothubPrimaryBotId)
+  : undefined) ?? createSeedBothubSnapshot(bothubPrimaryBotId);
+let bothubCounts: RuntimeBothubStatusCounts | undefined = initialBothubState.counts;
+let bothubBots: RuntimeBothubBot[] = initialBothubState.bots;
+let bothubRooms: RuntimeBothubRoom[] = initialBothubState.rooms;
+let bothubSelectedRoomId = initialBothubState.selectedRoomId;
+let bothubMessages: RuntimeBothubRoomMessage[] = initialBothubState.messages;
+let bothubRoutines: RuntimeBothubRoutine[] = initialBothubState.routines;
+let bothubSpaces: RuntimeBothubSpaceArtifact[] = initialBothubState.spaces;
+let bothubCheckins: RuntimeBothubCheckin[] = initialBothubState.checkins;
+let bothubPacts: RuntimeBothubPact[] = initialBothubState.pacts;
+let bothubMemories: RuntimeBothubMemory[] = initialBothubState.memories;
+let bothubLoading = false;
+let bothubBusy = false;
+let bothubError = '';
+let bothubNotice = '';
+let bothubComposerText = '';
+let bothubSideTab: 'bots' | 'spaces' = 'bots';
+let bothubNewRoomOpen = false;
+let bothubNewBotOpen = false;
+let bothubTargetKind: 'bot' | 'room' = initialBothubState.targetKind;
+let bothubSelectedBotId = initialBothubState.selectedBotId;
+let bothubRosterQuery = '';
+let bothubInspectorOpen = false;
+let bothubInspectorTab: BothubInspectorTab = 'profile';
+let bothubComposerMode: 'chat' | 'rule' = 'chat';
+let bothubConfirmDeleteBotId = '';
+let bothubMessagesRoomId = initialBothubState.messagesRoomId;
+let bothubPendingDirectFetchRoomId = '';
+let bothubSyncedOnce = false;
+let bothubRefreshSeq = 0;
+let bothubInFlightKey = '';
+let bothubInFlightPromise: Promise<void> | undefined;
+let bothubInFlightSilent = true;
+let superagentBusy = false;
+let superagentError = '';
+let superagentNotice = '';
+let superagentLastRouteBadge = '';
+let superagentSelectedThreadKey = '';
+let superagentComposerText = '';
+let superagentSelectedWorkspace = '';
+let superagentAllowedPathsText = '';
+let superagentConfigOpen = false;
+let superagentConfigDraft: SuperagentConfigDraft = createSuperagentConfigDraft();
+let superagentDefaultMode = readSuperagentDefaultMode(typeof localStorage !== 'undefined' ? localStorage : null);
+let superagentCompletedCollapsed = readSuperagentCompletedCollapsed(typeof localStorage !== 'undefined' ? localStorage : null);
+let superagentInspectedTicketId = '';
+let superagentTickTimer: number | undefined;
+let superagentTickInFlight = false;
+let superagentTickQueued = false;
+let superagentLastTickAtMs = 0;
+const superagentNotifiedTickets = new Set<string>();
 let councilDraftMeta = {
   councilId: '',
   name: '',
@@ -951,7 +1145,7 @@ const addComposerImageFiles = async (files: readonly File[]): Promise<void> => {
 };
 
 const sessionRailSignature = (session: TaskSession): string =>
-  `${session.running ? 1 : 0}:${session.taskProgressMessage}:${sessionController.pendingApprovalCount(session)}:${session.activeRuntimeRunId && clarificationsByRun.has(session.activeRuntimeRunId) ? clarificationsByRun.get(session.activeRuntimeRunId)!.requestId : ''}:${session.threadId ?? session.currentRunThreadId ?? session.model.activeThreadId ?? ''}:${session.model.activeRun?.title ?? ''}:${session.model.activeRun?.state ?? ''}:${session.lastSubmitReceipt?.prompt ?? ''}:${session.imageAttachments.length}`;
+  `${session.running ? 1 : 0}:${session.taskProgressMessage}:${sessionController.pendingApprovalCount(session)}:${session.activeRuntimeRunId && clarificationsByRun.has(session.activeRuntimeRunId) ? clarificationsByRun.get(session.activeRuntimeRunId)!.requestId : ''}:${session.threadId ?? session.currentRunThreadId ?? session.model.activeThreadId ?? ''}:${session.model.activeRun?.title ?? ''}:${session.model.activeRun?.state ?? ''}:${session.lastSubmitReceipt?.prompt ?? ''}:${session.imageAttachments.length}:${sessionLatestMessageAtMs(session)}`;
 
 const withSession = <T>(clientSessionId: string, fn: () => T): T => {
   const session = sessionController.forClientSessionId(clientSessionId);
@@ -1008,13 +1202,19 @@ const anyTaskRunning = (): boolean => {
 const mergeSharedThreads = (into: HarnessReadModel, from: HarnessReadModel): HarnessReadModel => {
   if (into.threads === from.threads) return into;
   const byId = new Map(into.threads.map((thread) => [thread.id, thread]));
+  let changed = false;
   for (const thread of from.threads) {
     const existing = byId.get(thread.id);
     if (!existing || (thread.updatedAtMs ?? 0) > (existing.updatedAtMs ?? 0)) {
       byId.set(thread.id, existing ? pinThreadCreatedAt(existing, thread) : thread);
+      changed = true;
     }
   }
-  return { ...into, threads: [...byId.values()] };
+  if (!changed) return into;
+  const sorted = [...byId.values()].sort((left, right) =>
+    (right.updatedAtMs || right.createdAtMs || 0) - (left.updatedAtMs || left.createdAtMs || 0)
+    || left.id.localeCompare(right.id));
+  return { ...into, threads: sorted };
 };
 
 const sharedProjection = (target: HarnessReadModel, source: HarnessReadModel): HarnessReadModel => ({
@@ -1058,8 +1258,9 @@ const switchSession = (clientSessionId: string): boolean => {
       parkHistoryTranscript();
       historyView = undefined;
       historyRenderSerial++;
-      activePage = 'workbench';
+      setActivePage('workbench');
       settingsVisible = false;
+      persistNavigation();
       render();
       flushContextPanelImmediate();
       revealLatestTranscript();
@@ -1083,7 +1284,7 @@ const switchSession = (clientSessionId: string): boolean => {
   inlineApprovalConfirmation = undefined;
   historyView = undefined;
   historyRenderSerial++;
-  activePage = 'workbench';
+  setActivePage('workbench');
   settingsVisible = false;
   focusedRunId = null;
   taskActionNotice = '';
@@ -1117,6 +1318,7 @@ const switchSession = (clientSessionId: string): boolean => {
       }
     });
   }
+  persistNavigation();
   render();
   const composer = app?.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
   if (composer) composer.value = target.promptDraft;
@@ -1188,7 +1390,7 @@ const parkForNewDraft = (workspaceOverride?: {
   inlineApprovalConfirmation = undefined;
   historyView = undefined;
   historyRenderSerial++;
-  activePage = 'workbench';
+  setActivePage('workbench');
   settingsVisible = false;
   focusedRunId = null;
   taskActionNotice = '';
@@ -1197,6 +1399,7 @@ const parkForNewDraft = (workspaceOverride?: {
   dismissComposerModelMenu();
   syncSelectedSession();
   scheduleApprovalExpiry();
+  persistNavigation();
   render();
   const composer = app?.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
   if (composer) composer.value = '';
@@ -1221,6 +1424,217 @@ let taskBudget: TaskBudget = (() => {
   } catch { return {}; }
 })();
 let taskActionNotice = '';
+type ReportRsiButtonState = 'idle' | 'pending' | 'done' | 'error';
+interface DiagnosisReportRsiUiState {
+  skill: ReportRsiButtonState;
+  memory: ReportRsiButtonState;
+  skillId?: string;
+  skillName?: string;
+  memoryKey?: string;
+  notice?: string;
+  tone?: 'pending' | 'done' | 'error';
+  showMemoryNav?: boolean;
+}
+let rsiPersistedLedger: RsiPersistedLedger = readRsiPersistedLedger(
+  typeof localStorage !== 'undefined' ? localStorage : null
+);
+const persistRsiLedger = (next: RsiPersistedLedger): void => {
+  rsiPersistedLedger = next;
+  writeRsiPersistedLedger(next, typeof localStorage !== 'undefined' ? localStorage : null);
+};
+const diagnosisReportRsiUiState = new Map<string, DiagnosisReportRsiUiState>();
+const diagnosisModalRsiSkillState = new Map<string, ReportRsiButtonState>();
+const diagnosisModalRsiMemoryState = new Map<string, ReportRsiButtonState>();
+let rsiCatalogHydrated = false;
+let rsiCatalogHydrating = false;
+const rsiModalSkillKey = (skill: { skillId?: string; name?: string }): string =>
+  `${(skill.skillId ?? '').trim()}|${normalizeRsiTextKey(skill.name)}`;
+const getDiagnosisReportRsiUiState = (itemId: string): DiagnosisReportRsiUiState =>
+  diagnosisReportRsiUiState.get(itemId) ?? { skill: 'idle', memory: 'idle' };
+const updateDiagnosisReportRsiUiState = (itemId: string, patch: Partial<DiagnosisReportRsiUiState>): DiagnosisReportRsiUiState => {
+  const next: DiagnosisReportRsiUiState = { ...getDiagnosisReportRsiUiState(itemId), ...patch };
+  diagnosisReportRsiUiState.set(itemId, next);
+  return next;
+};
+const resolveDiagnosisReportRsiUiState = (
+  itemId: string,
+  skillTarget?: { skillId?: string; name?: string },
+  memoryKey?: string
+): DiagnosisReportRsiUiState => {
+  const transient = getDiagnosisReportRsiUiState(itemId);
+  const persistedSkill = isRsiSkillDraftSaved(skillTarget, {
+    ledger: rsiPersistedLedger,
+    runtimeSkills: [...customSkills, ...builtinSkills]
+  });
+  const persistedMemory = isRsiMemoryStatementProposed(memoryKey, {
+    ledger: rsiPersistedLedger,
+    runtimeMemories: model.memories
+  });
+  const skill: ReportRsiButtonState = transient.skill === 'pending' || transient.skill === 'error'
+    ? transient.skill
+    : (persistedSkill || transient.skill === 'done' ? 'done' : 'idle');
+  const memory: ReportRsiButtonState = transient.memory === 'pending' || transient.memory === 'error'
+    ? transient.memory
+    : (persistedMemory || transient.memory === 'done' ? 'done' : 'idle');
+  return {
+    ...transient,
+    skill,
+    memory
+  };
+};
+const syncDiagnosisReportRsiButton = (
+  button: HTMLButtonElement | null,
+  state: ReportRsiButtonState,
+  labels: { idle: string; pending: string; done: string }
+): void => {
+  if (!button) return;
+  button.disabled = state === 'pending' || state === 'done';
+  button.setAttribute('aria-busy', state === 'pending' ? 'true' : 'false');
+  if (state === 'idle') {
+    delete button.dataset.actionState;
+  } else {
+    button.dataset.actionState = state;
+  }
+  const labelSpan = button.querySelector('span');
+  const nextLabel = state === 'pending' ? labels.pending : state === 'done' ? labels.done : labels.idle;
+  if (labelSpan) labelSpan.textContent = nextLabel;
+  else button.textContent = nextLabel;
+};
+const syncDiagnosisReportRsiDom = (targetItemId?: string): void => {
+  if (!app) return;
+  app.querySelectorAll<HTMLElement>('[data-diagnosis-actions]').forEach((container) => {
+    const itemId = container.dataset.itemId ?? '';
+    if (!itemId) return;
+    if (targetItemId && itemId !== targetItemId) return;
+    const skillTarget = {
+      skillId: container.dataset.rsiSkillId || undefined,
+      name: container.dataset.rsiSkillName || undefined
+    };
+    const memoryKey = container.dataset.rsiMemoryKey || undefined;
+    const state = resolveDiagnosisReportRsiUiState(itemId, skillTarget, memoryKey);
+    syncDiagnosisReportRsiButton(
+      container.querySelector<HTMLButtonElement>('[data-action="propose-report-rsi-skill"]'),
+      state.skill,
+      { idle: '存待审 Skill', pending: '保存中…', done: '已存草稿' }
+    );
+    syncDiagnosisReportRsiButton(
+      container.querySelector<HTMLButtonElement>('[data-action="propose-report-rsi-memory"]'),
+      state.memory,
+      { idle: '提议记忆', pending: '提议中…', done: '已提议' }
+    );
+    const statusEl = container.querySelector<HTMLElement>('[data-role="diagnosis-action-status"]');
+    if (!statusEl) return;
+    statusEl.hidden = !state.notice;
+    statusEl.className = `timeline-artifact-notice${state.tone ? ` is-${state.tone}` : ''}`;
+    const textEl = statusEl.querySelector<HTMLElement>('[data-role="diagnosis-action-status-text"]');
+    if (textEl) textEl.textContent = state.notice ?? '';
+    let navButton = statusEl.querySelector<HTMLButtonElement>('[data-action="navigate"][data-page="memory"]');
+    if (state.showMemoryNav) {
+      if (!navButton) {
+        navButton = document.createElement('button');
+        navButton.type = 'button';
+        navButton.className = 'timeline-artifact-inline-link';
+        navButton.dataset.action = 'navigate';
+        navButton.dataset.page = 'memory';
+        navButton.textContent = '前往技能与记忆';
+        statusEl.append(navButton);
+      }
+    } else {
+      navButton?.remove();
+    }
+  });
+};
+const recordSavedRsiSkill = (
+  draft: {
+    skillId: string;
+    name: string;
+    description?: string;
+    matches?: string[];
+    roles?: string[];
+    instructions?: string;
+  },
+  created?: RuntimeSkillRecord
+): void => {
+  const effectiveId = created?.id?.trim() || draft.skillId;
+  const effectiveName = created?.name?.trim() || draft.name;
+  persistRsiLedger(recordRsiSkillInLedger(rsiPersistedLedger, { skillId: effectiveId, name: effectiveName }));
+  if (!customSkills.some((skill) => skill.id === effectiveId)) {
+    const record: RuntimeSkillRecord = {
+      id: effectiveId,
+      ref: created?.ref || effectiveId,
+      name: effectiveName,
+      description: created?.description ?? draft.description ?? '',
+      source: 'user',
+      enabled: created?.enabled ?? false,
+      matches: Array.isArray(created?.matches) ? created.matches : (draft.matches ?? []),
+      roles: Array.isArray(created?.roles) ? created.roles : (draft.roles ?? []),
+      ...(created?.instructions ?? draft.instructions ? { instructions: created?.instructions ?? draft.instructions } : {})
+    };
+    customSkills = [record, ...customSkills];
+  }
+  for (const [key, value] of diagnosisModalRsiSkillState.entries()) {
+    if (value === 'error' && (key.startsWith(`${effectiveId}|`) || key.endsWith(`|${normalizeRsiTextKey(effectiveName)}`))) {
+      diagnosisModalRsiSkillState.delete(key);
+    }
+  }
+};
+const recordProposedRsiMemory = (statement: string, proposedMemory?: RuntimeMemoryRecord): void => {
+  mergeProposedMemoryRecord(proposedMemory);
+  const effectiveStatement = proposedMemory?.statement || statement;
+  persistRsiLedger(recordRsiMemoryInLedger(rsiPersistedLedger, effectiveStatement, proposedMemory?.memoryId));
+  const key = normalizeRsiMemoryStatementKey(effectiveStatement);
+  if (key && diagnosisModalRsiMemoryState.get(key) === 'error') {
+    diagnosisModalRsiMemoryState.delete(key);
+  }
+};
+const ensureRsiCatalogHydrated = async (): Promise<void> => {
+  if (!desktopBridge.isNative() || rsiCatalogHydrated || rsiCatalogHydrating) return;
+  rsiCatalogHydrating = true;
+  try {
+    await Promise.allSettled([historyStartupReady, runtimeHydrationReady]);
+    if (anyTaskRunning()) {
+      window.setTimeout(() => {
+        if (!rsiCatalogHydrated) void ensureRsiCatalogHydrated();
+      }, 600);
+      return;
+    }
+    const [skillsRes, memoriesRes] = await Promise.allSettled([
+      desktopBridge.listSkills('all'),
+      desktopBridge.listMemories()
+    ]);
+    if (skillsRes.status === 'fulfilled') {
+      const fetchedSkills = skillsRes.value;
+      if (!skillListLoading) {
+        customSkills = fetchedSkills.filter((item) => item.source === 'user');
+        builtinSkills = fetchedSkills.filter((item) => item.source === 'builtin');
+      }
+      persistRsiLedger(reconcileRsiLedgerWithSkills(rsiPersistedLedger, fetchedSkills));
+    }
+    if (memoriesRes.status === 'fulfilled') {
+      const fetchedMemories = memoriesRes.value;
+      if (fetchedMemories.length > 0) {
+        const fetchedIds = new Set(fetchedMemories.map((item) => item.memoryId));
+        const merged = [...fetchedMemories, ...model.memories.filter((item) => !fetchedIds.has(item.memoryId))];
+        model = { ...model, memories: merged };
+        syncExperienceNavCount();
+        persistRsiLedger(reconcileRsiLedgerWithMemories(rsiPersistedLedger, merged));
+      } else if (model.memories.length === 0) {
+        persistRsiLedger(reconcileRsiLedgerWithMemories(rsiPersistedLedger, fetchedMemories));
+      }
+    }
+    rsiCatalogHydrated = true;
+    syncDiagnosisReportRsiDom();
+    if (taskDiagnosisVisible) syncTaskDiagnosisPreview();
+  } finally {
+    rsiCatalogHydrating = false;
+  }
+};
+const mergeProposedMemoryRecord = (proposedMemory: RuntimeMemoryRecord | undefined): void => {
+  if (typeof proposedMemory?.memoryId !== 'string' || proposedMemory.memoryId.length === 0) return;
+  if (model.memories.some((candidate) => candidate.memoryId === proposedMemory.memoryId)) return;
+  model = { ...model, memories: [proposedMemory, ...model.memories] };
+  syncExperienceNavCount();
+};
 const desktopNoticePolicy = new DesktopNoticePolicy();
 let desktopNoticeFailed = false;
 const noticeTaskTitle = (targetRunId?: string, explicitTitle?: string): string | undefined => {
@@ -1246,6 +1660,9 @@ const sendDesktopNotice = (notice: DesktopNotice): void => {
 let composerPromptError = '';
 const primaryPages: Record<string, { title: string; description: string }> = {
   workbench: { title: '工作台', description: '' },
+  schedules: { title: '定时任务', description: '管理与创建自动执行的定时任务。' },
+  superagent: { title: '超级智能体', description: 'DeepSeek SuperAgent 并发 Router/Worker 控制台。' },
+  bothub: { title: '智能体与群聊', description: '常驻智能体与多人多 Bot 群聊。' },
   runs: { title: '运行记录', description: '历史运行、状态和证据将在此处集中查看。' },
   workspace: { title: '工作区', description: '授权工作区、快照和文件证据将在此处集中查看。' },
   memory: { title: '记忆', description: '已激活记忆和后台整理状态将在此处集中查看。' },
@@ -1262,7 +1679,7 @@ let settingsConfig: ModelConfig | undefined;
 const settingsSections = {
   model: { title: '模型配置', description: '选择模型服务与连接方式，并管理这一家的模型目录。这里保存的是全局默认模型；某个任务在输入框里另选过模型时，仍使用那个任务自己的模型。', icon: 'cpu' },
   routing: { title: '模型与路由', description: '查看每次任务的路由决策、候选方案与未采用原因，以及累计缓存命中率和成本。', icon: 'list-tree' },
-  connectors: { title: '连接器', description: '接入 GitHub、REST/Webhook 与 MCP 外部服务。凭据隔离存储，外部写入自动触发人工审批门禁。', icon: 'plug' },
+  connectors: { title: '连接器', description: '接入个人微信（iLink 扫码双向对话与主动推送）、GitHub、REST/Webhook 与 MCP 外部服务。凭据隔离存储，外部写入自动触发人工审批门禁。', icon: 'plug' },
   jev: { title: 'Jev 决策平面', description: '配置真实 Jev endpoint、端口、模型和认证环境变量。', icon: 'waypoints' },
   personalization: { title: '个性化', description: '设置全局回复习惯与自定义指令。', icon: 'user-round' },
   storage: { title: '存储', description: '查看数据库占用、配置路径，并归档旧运行记录以回收空间。', icon: 'file-cog' },
@@ -1274,6 +1691,79 @@ let settingsSection: SettingsSection = 'model';
 let desktopCellsSettings = defaultDesktopCellsSettings();
 let settingsSearch = '';
 let settingsDraft: Record<string, string> | undefined;
+let settingsProvidersDraft: ModelProviderEntry[] = [];
+let settingsSelectedProviderId = '';
+let settingsActiveProviderId = '';
+let settingsEditingProviderOpen = true;
+let settingsModelOptionsOpen = false;
+let settingsCustomizedOpen = false;
+let settingsImageGenOpen = false;
+let settingsProviderSavedNotice = '';
+let providerApiKeyDraftById: Record<string, string> = {};
+let providerSecretClearById: Record<string, boolean> = {};
+let providerApiKeyRevealedById: Record<string, boolean> = {};
+let settingsAddProviderOpen = false;
+let settingsAddMode: 'catalog' | 'custom' = 'catalog';
+interface SettingsAddProviderDraft {
+  presetId: string;
+  catalogModel: string;
+  catalogApiKey: string;
+  catalogDisplayName: string;
+  catalogBaseURL: string;
+  catalogEntryId: string;
+  catalogApiKeyEnv: string;
+  catalogCustomizedOpen: boolean;
+  customDisplayName: string;
+  customEntryId: string;
+  customIdTouched: boolean;
+  customBaseURL: string;
+  customProtocolChoice: ModelConfig['protocol'];
+  customApiKey: string;
+  customModel: string;
+  customApiKeyEnv: string;
+  customApiKeyEnvTouched: boolean;
+  customEndpoint: string;
+  customSessionHeader: string;
+  customAdvancedOpen: boolean;
+  setAsDefault: boolean;
+  keyRevealed: boolean;
+  error: string;
+  saving: boolean;
+}
+const createEmptyAddProviderDraft = (existing: readonly ModelProviderEntry[] = []): SettingsAddProviderDraft => {
+  const preset = pickDefaultAddCatalogPreset(MODEL_PROVIDER_PRESETS, existing);
+  const entryId = createProviderEntryFromPreset(preset, existing).id;
+  return {
+    presetId: preset.id,
+    catalogModel: preset.defaultModel,
+    catalogApiKey: '',
+    catalogDisplayName: preset.name,
+    catalogBaseURL: preset.baseURL,
+    catalogEntryId: entryId,
+    catalogApiKeyEnv: preset.apiKeyEnv,
+    catalogCustomizedOpen: false,
+    customDisplayName: '',
+    customEntryId: '',
+    customIdTouched: false,
+    customBaseURL: '',
+    customProtocolChoice: 'chat-completions',
+    customApiKey: '',
+    customModel: '',
+    customApiKeyEnv: 'CUSTOM_API_KEY',
+    customApiKeyEnvTouched: false,
+    customEndpoint: '',
+    customSessionHeader: '',
+    customAdvancedOpen: false,
+    setAsDefault: false,
+    keyRevealed: false,
+    error: '',
+    saving: false
+  };
+};
+let settingsAddDraft: SettingsAddProviderDraft = createEmptyAddProviderDraft();
+let providerDeleteDialog: HTMLDialogElement | undefined;
+let providerSecretSavedByEnv: Record<string, boolean> = {};
+let systemEnvDetectedByEnv: Record<string, boolean> = {};
 let imageSecretSavedByEnv: Record<string, boolean> = {};
 let imageSecretClearRequested = false;
 let storageCapacityAssessment: { level?: string; totalBytes?: number; maxBytes?: number; ratio?: number; fileCount?: number } | undefined;
@@ -1291,6 +1781,28 @@ let connectorsError = '';
 let connectorsNotice = '';
 let connectorTestResults: Record<string, RuntimeConnectorTestResult> = {};
 let connectorEditor: ConnectorEditorDraft | undefined;
+let wechatConfig: RuntimeWechatConfig | undefined;
+let wechatState: RuntimeWechatStateSummary | undefined;
+let wechatConfigPath = '';
+let wechatLoading = false;
+let wechatLoaded = false;
+let wechatSaving = false;
+let wechatError = '';
+let wechatNotice = '';
+let wechatQrActive = false;
+let wechatQrStatus: 'idle' | 'loading' | 'wait' | 'scaned' | 'expired' | 'confirmed' = 'idle';
+let wechatQrToken = '';
+let wechatQrImgContent = '';
+let wechatQrPollTimer: number | undefined;
+let wechatPollTimer: number | undefined;
+let wechatPollIntervalMs = 0;
+let wechatPollInFlight = false;
+let wechatFastPollTimer: number | undefined;
+const wechatRemoteCoordinator = createDesktopWechatRemoteCoordinator();
+const wechatSessionBindings = new Map<string, { userId: string; contextToken: string }>();
+const wechatLatestContextByUser = new Map<string, string>();
+let wechatConfigExpanded = false;
+let wechatDraft: WechatConfigDraft = createWechatDraftFromConfig();
 let catalogSession: CatalogSession = emptyCatalogSession();
 let composerModelOpen = false;
 let composerReasoningOpen = false;
@@ -1419,9 +1931,27 @@ const rememberProjectlessThread = (threadId: string | undefined): void => {
   try { localStorage.setItem(PROJECTLESS_THREADS_KEY, JSON.stringify([...projectlessThreadIds])); }
   catch { /* storage may be unavailable */ }
 };
+const forgetProjectlessThread = (threadId: string | undefined): void => {
+  const id = threadId?.trim();
+  if (!id || !projectlessThreadIds.has(id)) return;
+  projectlessThreadIds.delete(id);
+  try { localStorage.setItem(PROJECTLESS_THREADS_KEY, JSON.stringify([...projectlessThreadIds])); }
+  catch { /* storage may be unavailable */ }
+};
 /** True when this session was started without a saved project, even if a default cwd was filled in later. */
-const sessionStartedWithoutProject = (session: TaskSession | undefined): boolean =>
-  Boolean(session && (session.unboundProject || !(session.model.workspace.rootPath || session.workspacePath || '').trim()));
+const sessionStartedWithoutProject = (session: TaskSession | undefined): boolean => {
+  if (!session) return false;
+  if (session.unboundProject) return true;
+  const boundId = session.threadId ?? session.currentRunThreadId;
+  if (boundId) {
+    const boundThread = model.threads.find((item) => item.id === boundId)
+      ?? session.model.threads.find((item) => item.id === boundId);
+    if (boundThread?.cwd?.trim() && projectIdForThreadCwd(boundThread.cwd) !== PROJECTLESS_ID) {
+      return false;
+    }
+  }
+  return !(session.model.workspace.rootPath || session.workspacePath || '').trim();
+};
 const rememberUnboundSessionThread = (session: TaskSession | undefined, threadId?: string): void => {
   if (!sessionStartedWithoutProject(session)) return;
   // Only the session's own thread. model.activeThreadId can still point at a
@@ -1502,10 +2032,10 @@ if (initialProjectCatalogState.changed) {
 /** False until startup thread summary settles; avoids catalog-only then discovered flicker. */
 let projectThreadsSummaryReady = !desktopBridge.isNative();
 let projectPickerVisible = false;
-let projectPickerMode: 'new-task' | 'draft-project' | 'select-thread' = 'new-task';
+let projectPickerMode: 'new-task' | 'draft-project' | 'select-thread' | 'move-thread' = 'new-task';
 let projectPickerThreadId = '';
 let projectPickerBusy = false;
-let projectNameDialog: { path: string; suggestedName: string; draftName: string; followUp?: { mode: 'new-task' | 'draft-project' | 'select-thread'; threadId: string } } | undefined;
+let projectNameDialog: { path: string; suggestedName: string; draftName: string; followUp?: { mode: 'new-task' | 'draft-project' | 'select-thread' | 'move-thread'; threadId: string } } | undefined;
 let projectNameError = '';
 let projectEditDialog: { projectId: string; draftName: string; paths: string[]; busy: boolean; error?: string } | undefined;
 let projectsSectionCollapsed = localStorage.getItem('hmcodex.projectsSectionCollapsed') === 'true';
@@ -1675,30 +2205,55 @@ const currentProjectName = (): string => {
     || model.workspace.rootLabel
     || '默认工作区';
 };
+const threadProjectChangeBlocked = (threadId: string): boolean =>
+  anyTaskRunning() || threadArchiveBlocked(threadId) || (workspaceChanging && !sessionWorkspaceSyncInFlight);
+
 const renderProjectPicker = (): string => {
   if (!projectPickerVisible) return '';
   const groups = projectGroups();
+  const isMoveThreadFlow = projectPickerMode === 'move-thread';
   const isNewTaskFlow = projectPickerMode === 'new-task' || projectPickerMode === 'draft-project';
+  const movingThread = isMoveThreadFlow
+    ? model.threads.find((item) => item.id === projectPickerThreadId)
+    : undefined;
+  const currentThreadProjectId = movingThread ? sidebarProjectId(movingThread) : PROJECTLESS_ID;
+  const originCwdProjectId = movingThread?.cwd?.trim() ? projectIdForThreadCwd(movingThread.cwd) : PROJECTLESS_ID;
+  const originProject = isMoveThreadFlow && currentThreadProjectId === PROJECTLESS_ID && originCwdProjectId !== PROJECTLESS_ID
+    ? (projectCatalog.find((project) => project.id === originCwdProjectId && !isProjectArchived(project.id))
+      ?? groups.find((group) => group.id === originCwdProjectId && Boolean(group.path) && !isProjectArchived(group.id)))
+    : undefined;
   const defaultId = defaultNewTaskProjectId();
-  const preferred = defaultId !== PROJECTLESS_ID
+  const preferred = !isMoveThreadFlow && defaultId !== PROJECTLESS_ID
     ? (projectCatalog.find((project) => project.id === defaultId && !isProjectArchived(project.id))
       ?? groups.find((group) => group.id === defaultId && Boolean(group.path) && !isProjectArchived(group.id)))
     : undefined;
-  const lastWasProjectless = defaultId === PROJECTLESS_ID && lastNewTaskProjectId === PROJECTLESS_ID;
-  const selectableGroups = groups.filter((group) => group.id !== PROJECTLESS_ID && group.id !== preferred?.id && Boolean(group.path));
+  const topProject = isMoveThreadFlow ? originProject : preferred;
+  const lastWasProjectless = !isMoveThreadFlow && defaultId === PROJECTLESS_ID && lastNewTaskProjectId === PROJECTLESS_ID;
+  const currentIsProjectless = isMoveThreadFlow && currentThreadProjectId === PROJECTLESS_ID;
+  const selectableGroups = groups.filter((group) => group.id !== PROJECTLESS_ID && group.id !== topProject?.id && Boolean(group.path));
+  const eyebrow = isMoveThreadFlow ? '修改任务项目' : (isNewTaskFlow ? '新建会话' : '打开历史会话');
+  const description = isMoveThreadFlow
+    ? '将此任务归入所选项目，后续发消息将在该项目目录下继续。'
+    : (isNewTaskFlow
+      ? '会话会归入所选项目。下次新建任务会默认沿用本次选择。'
+      : '先切换到会话所属目录，再打开历史记录。');
+  const noneSubtitle = isMoveThreadFlow ? '将此任务移到未绑定项目' : '创建未绑定项目的会话';
   return `<div class="project-picker-backdrop" role="presentation">
     <section class="project-picker-card" role="dialog" aria-modal="true" aria-labelledby="project-picker-title">
       <header class="project-picker-header">
-        <div><span class="eyebrow">${isNewTaskFlow ? '新建会话' : '打开历史会话'}</span><h2 id="project-picker-title">选择项目</h2><p>${isNewTaskFlow ? '会话会归入所选项目。下次新建任务会默认沿用本次选择。' : '先切换到会话所属目录，再打开历史记录。'}</p></div>
+        <div><span class="eyebrow">${eyebrow}</span><h2 id="project-picker-title">选择项目</h2><p>${description}</p></div>
         <button class="icon-button" type="button" data-action="close-project-picker" aria-label="关闭"><i data-lucide="x-circle"></i></button>
       </header>
       <div class="project-picker-body">
-        ${preferred ? `<button class="project-picker-option project-picker-last-used" type="button" data-action="select-new-task-project" data-project-id="${escapeHtml(preferred.id)}"><i data-lucide="history"></i><span><strong>继续使用 ${escapeHtml(preferred.name)}</strong><small>${escapeHtml(preferred.path ?? '')}</small></span><em>上次使用</em></button>` : ''}
+        ${topProject ? `<button class="project-picker-option project-picker-last-used" type="button" data-action="select-new-task-project" data-project-id="${escapeHtml(topProject.id)}"><i data-lucide="${isMoveThreadFlow ? 'rotate-ccw' : 'history'}"></i><span><strong>${isMoveThreadFlow ? `回到原项目 ${escapeHtml(topProject.name)}` : `继续使用 ${escapeHtml(topProject.name)}`}</strong><small>${escapeHtml(topProject.path ?? '')}</small></span><em>${isMoveThreadFlow ? '原工作目录' : '上次使用'}</em></button>` : ''}
         <div class="project-picker-label">已保存项目</div>
         <div class="project-picker-list">
-          ${selectableGroups.map((group) => `<button class="project-picker-option" type="button" data-action="select-new-task-project" data-project-id="${escapeHtml(group.id)}"><i data-lucide="folder"></i><span><strong>${escapeHtml(group.name)}</strong><small>${escapeHtml(group.path ?? '')}</small></span><span class="project-picker-count">${group.threads.length} 个会话</span></button>`).join('') || (!preferred ? '<div class="project-empty">还没有保存的项目</div>' : '')}
+          ${selectableGroups.map((group) => {
+            const isCurrent = isMoveThreadFlow && group.id === currentThreadProjectId;
+            return `<button class="project-picker-option${isCurrent ? ' project-picker-last-used' : ''}" type="button" data-action="select-new-task-project" data-project-id="${escapeHtml(group.id)}"><i data-lucide="folder"></i><span><strong>${escapeHtml(group.name)}</strong><small>${escapeHtml(group.path ?? '')}</small></span>${isCurrent ? '<em>当前所属</em>' : `<span class="project-picker-count">${group.threads.length} 个会话</span>`}</button>`;
+          }).join('') || (!topProject ? '<div class="project-empty">还没有保存的项目</div>' : '')}
           <button class="project-picker-option project-picker-add" type="button" data-action="add-project"><i data-lucide="plus"></i><span><strong>添加项目</strong><small>选择一个目录并保存到项目列表</small></span></button>
-          <button class="project-picker-option project-picker-none${lastWasProjectless ? ' project-picker-last-used' : ''}" type="button" data-action="select-new-task-project" data-project-id="${PROJECTLESS_ID}"><i data-lucide="circle-alert"></i><span><strong>不选择项目</strong><small>创建未绑定项目的会话</small></span>${lastWasProjectless ? '<em>上次使用</em>' : ''}</button>
+          <button class="project-picker-option project-picker-none${(lastWasProjectless || currentIsProjectless) ? ' project-picker-last-used' : ''}" type="button" data-action="select-new-task-project" data-project-id="${PROJECTLESS_ID}"><i data-lucide="circle-alert"></i><span><strong>不选择项目</strong><small>${noneSubtitle}</small></span>${currentIsProjectless ? '<em>当前所属</em>' : (lastWasProjectless ? '<em>上次使用</em>' : '')}</button>
         </div>
       </div>
       ${projectPickerBusy ? '<div class="project-picker-busy" role="status">正在切换项目…</div>' : ''}
@@ -1886,15 +2441,43 @@ const syncTaskDiagnosisList = (): void => {
 };
 
 const renderRsiLandingButtonsHtml = (
-  _item: TaskDiagnosticRsiSuggestion | TaskDiagnosticRsiCohortItem,
+  item: TaskDiagnosticRsiSuggestion | TaskDiagnosticRsiCohortItem,
   source: 'preview' | 'cohort',
   index: number
 ): string => {
   const canPersist = desktopBridge.isNative();
+  const cohortItem = source === 'cohort' ? (item as TaskDiagnosticRsiCohortItem) : undefined;
+  const skillDraft = buildRsiSkillDraftFromSuggestion(item, cohortItem ? { affectedThreadCount: cohortItem.affectedThreadCount } : undefined);
+  const memoryProposal = buildRsiMemoryProposalFromSuggestion(item);
+  const skillKey = rsiModalSkillKey(skillDraft);
+  const memoryKey = normalizeRsiMemoryStatementKey(memoryProposal.statement);
+  const transientSkill = diagnosisModalRsiSkillState.get(skillKey);
+  const transientMemory = diagnosisModalRsiMemoryState.get(memoryKey);
+  const persistedSkill = isRsiSkillDraftSaved(skillDraft, {
+    ledger: rsiPersistedLedger,
+    runtimeSkills: [...customSkills, ...builtinSkills],
+    alreadyCoveredSkillId: item.alreadyCoveredBySkill?.id
+  });
+  const persistedMemory = isRsiMemoryStatementProposed(memoryKey, {
+    ledger: rsiPersistedLedger,
+    runtimeMemories: model.memories
+  });
+  const skillState: ReportRsiButtonState = transientSkill === 'pending' || transientSkill === 'error'
+    ? transientSkill
+    : (persistedSkill || transientSkill === 'done' ? 'done' : 'idle');
+  const memoryState: ReportRsiButtonState = transientMemory === 'pending' || transientMemory === 'error'
+    ? transientMemory
+    : (persistedMemory || transientMemory === 'done' ? 'done' : 'idle');
+  const skillDisabled = !canPersist || skillState === 'pending' || skillState === 'done';
+  const memoryDisabled = !canPersist || memoryState === 'pending' || memoryState === 'done';
+  const skillStateAttr = skillState !== 'idle' ? ` data-action-state="${skillState}"` : '';
+  const memoryStateAttr = memoryState !== 'idle' ? ` data-action-state="${memoryState}"` : '';
+  const skillLabel = skillState === 'pending' ? '保存中…' : skillState === 'done' ? '已存草稿' : '待审 Skill';
+  const memoryLabel = memoryState === 'pending' ? '提议中…' : memoryState === 'done' ? '已提议' : '提议记忆';
   return `<div class="diagnosis-rsi-actions" aria-label="RSI 受控落地操作">
     <button type="button" class="diagnosis-rsi-action-btn" data-action="rsi-card-start-task" data-rsi-source="${source}" data-rsi-index="${index}" title="在新建草稿中预填系统性 RSI 演进任务提示词">演进任务</button>
-    <button type="button" class="diagnosis-rsi-action-btn" data-action="rsi-card-save-skill" data-rsi-source="${source}" data-rsi-index="${index}" ${canPersist ? '' : 'disabled'} title="保存为默认停用的待人工审核 Skill 草稿（不会自动启用）">待审 Skill</button>
-    <button type="button" class="diagnosis-rsi-action-btn" data-action="rsi-card-propose-memory" data-rsi-source="${source}" data-rsi-index="${index}" ${canPersist ? '' : 'disabled'} title="提交 PROPOSED 待人工审核记忆提案（不会自动激活）">提议记忆</button>
+    <button type="button" class="diagnosis-rsi-action-btn" data-action="rsi-card-save-skill" data-rsi-source="${source}" data-rsi-index="${index}"${skillStateAttr} aria-busy="${skillState === 'pending' ? 'true' : 'false'}" ${skillDisabled ? 'disabled' : ''} title="保存为默认停用的待人工审核 Skill 草稿（不会自动启用）">${skillLabel}</button>
+    <button type="button" class="diagnosis-rsi-action-btn" data-action="rsi-card-propose-memory" data-rsi-source="${source}" data-rsi-index="${index}"${memoryStateAttr} aria-busy="${memoryState === 'pending' ? 'true' : 'false'}" ${memoryDisabled ? 'disabled' : ''} title="提交 PROPOSED 待人工审核记忆提案（不会自动激活）">${memoryLabel}</button>
     <button type="button" class="diagnosis-rsi-action-btn" data-action="rsi-card-copy-offloop" data-rsi-source="${source}" data-rsi-index="${index}" title="复制脱敏 Offloop 候选评审卡片">复制 Offloop</button>
   </div>`;
 };
@@ -2240,6 +2823,7 @@ const openTaskDiagnosisModal = async (options: { threadId?: string; runId?: stri
   taskDiagnosisSelectedThreadId = initialThreadId;
   render();
   if (desktopBridge.isNative()) {
+    void ensureRsiCatalogHydrated();
     void loadTaskDiagnosisErrorIndex();
     if (!catalogLoaded && !catalogLoading) void loadProviderCatalog();
     if (!taskDiagnosisConfiguredModelsLoaded && !taskDiagnosisConfiguredModelsLoading) {
@@ -2540,6 +3124,386 @@ const renderTaskDiagnosisModal = (): string => {
   </div>`;
 };
 
+const refreshProviderSecretStatus = async (envName: string): Promise<void> => {
+  const clean = envName.trim();
+  if (!clean || !/^[A-Za-z_][A-Za-z0-9_]{0,119}$/u.test(clean) || !desktopBridge.isNative()) return;
+  try {
+    const [saved, inSystemEnv] = await Promise.all([
+      desktopBridge.providerSecretStatus(clean),
+      desktopBridge.systemEnvVarStatus(clean)
+    ]);
+    providerSecretSavedByEnv = { ...providerSecretSavedByEnv, [clean]: saved };
+    systemEnvDetectedByEnv = { ...systemEnvDetectedByEnv, [clean]: inSystemEnv };
+    if (settingsVisible) render();
+  } catch {
+    /* non-fatal */
+  }
+};
+
+const activeDraftProviderEntry = (): ModelProviderEntry | undefined =>
+  settingsProvidersDraft.find((entry) => entry.id === settingsSelectedProviderId) ?? settingsProvidersDraft[0];
+
+const providerCredentialState = (entry: ModelProviderEntry): 'configured' | 'missing' | 'disabled' => {
+  if (entry.enabled === false) return 'disabled';
+  const envName = (entry.apiKeyEnv ?? '').trim();
+  const clearPending = Boolean(providerSecretClearById[entry.id]);
+  const draftKey = (providerApiKeyDraftById[entry.id] ?? '').trim();
+  if (draftKey && !validateApiKeyDraft(draftKey)) return 'configured';
+  if (!clearPending && envName && (providerSecretSavedByEnv[envName] || systemEnvDetectedByEnv[envName])) return 'configured';
+  if (isLocalKeylessEndpoint(entry.baseURL)) return 'configured';
+  return 'missing';
+};
+
+const providerProtocolShortLabel = (protocol?: string): string => {
+  if (protocol === 'responses') return 'Responses API';
+  if (protocol === 'anthropic-messages') return 'Anthropic Messages';
+  if (protocol === 'deepseek-harness') return 'DeepSeek Harness';
+  return 'Chat Completions';
+};
+
+const removeProviderDeleteDialog = (): void => {
+  providerDeleteDialog?.close();
+  providerDeleteDialog?.remove();
+  providerDeleteDialog = undefined;
+};
+
+const flushGlobalVisionDraft = (): void => {
+  const form = app?.querySelector<HTMLFormElement>('[data-form="model-settings"]');
+  const input = form?.querySelector<HTMLInputElement>('[data-role="vision-model-input"]');
+  if (!input || !settingsConfig) return;
+  const nextVision = input.value.trim() || undefined;
+  settingsConfig = {
+    ...settingsConfig,
+    ...(nextVision ? { visionModel: nextVision } : { visionModel: undefined })
+  };
+};
+
+const flushFormIntoSelectedProviderDraft = (): void => {
+  flushGlobalVisionDraft();
+  const form = app?.querySelector<HTMLFormElement>('[data-form="model-settings"]');
+  const current = activeDraftProviderEntry();
+  if (!form || !current || !form.querySelector('[name="model"]')) return;
+  const data = new FormData(form);
+  const opt = (name: string): string | undefined => String(data.get(name) ?? '').trim() || undefined;
+  const nextId = opt('providerEntryId') ?? current.id;
+  const nextName = opt('providerName');
+  const nextEnabled = String(data.get('providerEnabled') ?? 'true') !== 'false';
+  const nextProvider = (String(data.get('provider') ?? current.provider).trim() || current.provider) as ModelConfig['provider'];
+  const nextProtocol = (String(data.get('protocol') ?? defaultProtocolForProvider(nextProvider)).trim() || defaultProtocolForProvider(nextProvider)) as ModelConfig['protocol'];
+  const nextModel = String(data.get('model') ?? current.model).trim();
+  const nextBaseURL = opt('baseURL');
+  const nextEndpoint = opt('endpoint');
+  const nextApiKeyEnv = opt('apiKeyEnv');
+  const nextSessionHeader = opt('sessionHeader');
+  const rawApiKeyInput = form.querySelector<HTMLInputElement>('[name="providerApiKey"]');
+  if (rawApiKeyInput) {
+    providerApiKeyDraftById[current.id] = rawApiKeyInput.value;
+  }
+  const updated: ModelProviderEntry = {
+    id: nextId,
+    ...(nextName ? { name: nextName } : {}),
+    enabled: nextEnabled,
+    provider: nextProvider,
+    protocol: nextProtocol,
+    model: nextModel,
+    ...(nextBaseURL ? { baseURL: nextBaseURL } : {}),
+    ...(nextEndpoint ? { endpoint: nextEndpoint } : {}),
+    ...(nextApiKeyEnv ? { apiKeyEnv: nextApiKeyEnv } : {}),
+    ...(current.headers ? { headers: current.headers } : {}),
+    ...(nextSessionHeader ? { sessionHeader: nextSessionHeader } : {}),
+    ...(current.reasoningEffort ? { reasoningEffort: current.reasoningEffort } : {})
+  };
+  if (updated.id !== current.id) {
+    if (current.id in providerApiKeyDraftById) {
+      providerApiKeyDraftById[updated.id] = providerApiKeyDraftById[current.id];
+      delete providerApiKeyDraftById[current.id];
+    }
+    if (current.id in providerSecretClearById) {
+      providerSecretClearById[updated.id] = providerSecretClearById[current.id];
+      delete providerSecretClearById[current.id];
+    }
+    if (current.id in providerApiKeyRevealedById) {
+      providerApiKeyRevealedById[updated.id] = providerApiKeyRevealedById[current.id];
+      delete providerApiKeyRevealedById[current.id];
+    }
+  }
+  settingsProvidersDraft = settingsProvidersDraft.map((entry) => (entry.id === current.id ? updated : entry));
+  if (settingsActiveProviderId === current.id) settingsActiveProviderId = updated.id;
+  settingsSelectedProviderId = updated.id;
+  if (settingsConfig) {
+    settingsConfig = syncConfigTopLevelFromActiveProvider(settingsConfig, settingsProvidersDraft, settingsActiveProviderId);
+  }
+};
+
+const renderKeyStatusMessage = (envName: string, clearPending: boolean, draftKey: string, hasClearBtn: boolean): string => {
+  const clean = envName.trim();
+  const hasSaved = Boolean(clean && !clearPending && providerSecretSavedByEnv[clean]);
+  const hasSystemEnv = Boolean(clean && !hasSaved && !clearPending && systemEnvDetectedByEnv[clean]);
+  const invalidMsg = validateApiKeyDraft(draftKey);
+  if (invalidMsg) return `<span class="dsh-status-line is-error" role="alert">${escapeHtml(invalidMsg)}</span>`;
+  if (draftKey.trim()) {
+    return hasSaved
+      ? '<span class="dsh-status-line is-warn">保存后将替换本机已保存的 API 密钥。</span>'
+      : '<span class="dsh-status-line is-ok">保存后将安全写入本机凭据库（provider-secrets.json），不会写入配置文件。</span>';
+  }
+  if (clearPending) {
+    return `<span class="dsh-status-line is-warn">保存后将清除已存密钥${clean ? `，之后仅从环境变量 ${escapeHtml(clean)} 读取` : ''}。</span>`;
+  }
+  if (hasSaved) {
+    return `<span class="dsh-status-line is-ok">已在本机安全凭据库保存（留空保持不变）${hasClearBtn ? ' <button class="dsh-link-btn is-danger" type="button" data-action="clear-provider-secret">清除已存密钥</button>' : ''}</span>`;
+  }
+  if (hasSystemEnv) {
+    return `<span class="dsh-status-line is-ok">已检测到系统环境变量 ${escapeHtml(clean)}（留空直接沿用）。</span>`;
+  }
+  return `<span class="dsh-status-line">${clean ? `未检测到环境变量 ${escapeHtml(clean)}，可直接粘贴 API 密钥安全保存。` : '可直接粘贴 API 密钥，保存至本机安全凭据库。'}</span>`;
+};
+
+const renderAddProviderCard = (): string => {
+  const draft = settingsAddDraft;
+  const preset = MODEL_PROVIDER_PRESETS.find((item) => item.id === draft.presetId) ?? MODEL_PROVIDER_PRESETS[0];
+  const presetOptions = MODEL_PROVIDER_PRESETS.map((item) => {
+    const added = settingsProvidersDraft.some((entry) => entry.id.toLowerCase() === item.id.toLowerCase());
+    return `<option value="${escapeHtml(item.id)}" ${item.id === preset.id ? 'selected' : ''}>${escapeHtml(`${item.name}${added ? '（已添加）' : ''}`)}</option>`;
+  }).join('');
+  const protocolOptions = CUSTOM_PROTOCOL_CHOICES.map((choice) =>
+    `<option value="${escapeHtml(choice.id)}" ${choice.id === draft.customProtocolChoice ? 'selected' : ''}>${escapeHtml(choice.label)}</option>`
+  ).join('');
+  const activeProtocolChoice = CUSTOM_PROTOCOL_CHOICES.find((c) => c.id === draft.customProtocolChoice) ?? CUSTOM_PROTOCOL_CHOICES[0];
+  const modeHint = settingsAddMode === 'catalog'
+    ? '从内置厂商中选择一家，填写 API 密钥即可使用，默认地址与协议已自动配好。'
+    : '连接中转站、自部署服务或其他兼容接口，填写 API 地址、协议和默认模型即可接入。';
+  const catalogEnv = (draft.catalogApiKeyEnv || preset.apiKeyEnv).trim();
+  const catalogHasSaved = Boolean(catalogEnv && providerSecretSavedByEnv[catalogEnv]);
+  const catalogHasEnv = Boolean(catalogEnv && !catalogHasSaved && systemEnvDetectedByEnv[catalogEnv]);
+  const catalogKeyPlaceholder = catalogHasSaved
+    ? '已在本机保存同名密钥（留空沿用）'
+    : catalogHasEnv
+      ? `已检测到环境变量 ${catalogEnv}（留空沿用）`
+      : '输入 API 密钥（如 sk-...）';
+  const catalogStatus = renderKeyStatusMessage(catalogEnv, false, draft.catalogApiKey, false);
+  const customEnv = (draft.customApiKeyEnv || deriveApiKeyEnvFromId(draft.customEntryId || deriveCustomProviderId(draft.customDisplayName || draft.customBaseURL, settingsProvidersDraft))).trim();
+  const customStatus = renderKeyStatusMessage(customEnv, false, draft.customApiKey, false);
+  const submitDisabled = draft.saving || settingsSaving || catalogSaving || !desktopBridge.isNative();
+  return `<div class="dsh-add-card" data-add-provider-card>
+    <div class="dsh-add-modes">
+      <div class="dsh-segmented" role="tablist" aria-label="添加方式">
+        <button type="button" role="tab" class="dsh-segment-btn${settingsAddMode === 'catalog' ? ' active' : ''}" aria-selected="${settingsAddMode === 'catalog'}" data-action="set-add-provider-mode" data-mode="catalog" ${draft.saving ? 'disabled' : ''}>内置厂商目录</button>
+        <button type="button" role="tab" class="dsh-segment-btn${settingsAddMode === 'custom' ? ' active' : ''}" aria-selected="${settingsAddMode === 'custom'}" data-action="set-add-provider-mode" data-mode="custom" ${draft.saving ? 'disabled' : ''}>自定义模型 API</button>
+      </div>
+      <p class="dsh-add-mode-hint">${escapeHtml(modeHint)}</p>
+    </div>
+
+    <div class="dsh-add-panel" ${settingsAddMode === 'catalog' ? '' : 'hidden'}>
+      <label class="dsh-field">
+        <span class="dsh-field-label">提供商</span>
+        <select data-role="add-catalog-preset" ${draft.saving ? 'disabled' : ''}>${presetOptions}</select>
+        <small class="dsh-field-hint">默认地址：${escapeHtml(draft.catalogBaseURL || preset.baseURL)} · 协议：${escapeHtml(providerProtocolShortLabel(preset.protocol))}</small>
+      </label>
+      <div class="dsh-field">
+        <span class="dsh-field-label">API 密钥</span>
+        <div class="dsh-key-input-wrap">
+          <input data-role="add-catalog-api-key" type="${draft.keyRevealed ? 'text' : 'password'}" autocomplete="new-password" value="${escapeHtml(draft.catalogApiKey)}" maxlength="4096" spellcheck="false" placeholder="${escapeHtml(catalogKeyPlaceholder)}" ${draft.saving ? 'disabled' : ''}>
+          <button type="button" class="dsh-key-toggle" data-action="toggle-add-key-visibility" aria-label="${draft.keyRevealed ? '隐藏密钥' : '显示密钥'}" aria-pressed="${draft.keyRevealed}"><i data-lucide="${draft.keyRevealed ? 'eye-off' : 'eye'}"></i></button>
+        </div>
+        ${catalogStatus}
+      </div>
+      <label class="dsh-field">
+        <span class="dsh-field-label">默认模型</span>
+        <input data-role="add-catalog-model" value="${escapeHtml(draft.catalogModel)}" maxlength="200" spellcheck="false" placeholder="例如 ${escapeHtml(preset.defaultModel)}" ${draft.saving ? 'disabled' : ''}>
+      </label>
+      <label class="dsh-checkbox-row">
+        <input type="checkbox" data-role="add-set-default" ${draft.setAsDefault ? 'checked' : ''} ${draft.saving ? 'disabled' : ''}>
+        <span>添加后设为默认提供商</span>
+      </label>
+      <div class="dsh-disclosure">
+        <button type="button" class="dsh-disclosure-btn" data-action="toggle-add-catalog-customized" aria-expanded="${draft.catalogCustomizedOpen}">
+          <span class="dsh-chevron" aria-hidden="true"></span><span>自定义设置（名称、地址、ID）</span>
+        </button>
+        <div class="dsh-customized-body" ${draft.catalogCustomizedOpen ? '' : 'hidden'}>
+          <div class="dsh-field-grid">
+            <label class="dsh-field"><span class="dsh-field-label">显示名称</span><input data-role="add-catalog-display-name" value="${escapeHtml(draft.catalogDisplayName)}" maxlength="120" placeholder="${escapeHtml(preset.name)}" ${draft.saving ? 'disabled' : ''}></label>
+            <label class="dsh-field"><span class="dsh-field-label">供应商 ID</span><input data-role="add-catalog-entry-id" value="${escapeHtml(draft.catalogEntryId)}" maxlength="64" spellcheck="false" placeholder="${escapeHtml(preset.id)}" ${draft.saving ? 'disabled' : ''}></label>
+          </div>
+          <label class="dsh-field"><span class="dsh-field-label">API 地址 (Base URL)</span><input data-role="add-catalog-base-url" value="${escapeHtml(draft.catalogBaseURL)}" maxlength="2000" spellcheck="false" placeholder="${escapeHtml(preset.baseURL)}" ${draft.saving ? 'disabled' : ''}></label>
+          <label class="dsh-field"><span class="dsh-field-label">API Key 环境变量名</span><input data-role="add-catalog-api-key-env" value="${escapeHtml(draft.catalogApiKeyEnv)}" maxlength="120" spellcheck="false" placeholder="${escapeHtml(preset.apiKeyEnv)}" ${draft.saving ? 'disabled' : ''}></label>
+        </div>
+      </div>
+    </div>
+
+    <div class="dsh-add-panel" ${settingsAddMode === 'custom' ? '' : 'hidden'}>
+      <div class="dsh-field-grid">
+        <label class="dsh-field">
+          <span class="dsh-field-label">显示名称</span>
+          <input data-role="add-custom-name" value="${escapeHtml(draft.customDisplayName)}" maxlength="120" placeholder="例如 公司中转 / SiliconFlow" ${draft.saving ? 'disabled' : ''}>
+        </label>
+        <label class="dsh-field">
+          <span class="dsh-field-label">供应商 ID</span>
+          <input data-role="add-custom-id" value="${escapeHtml(draft.customEntryId)}" maxlength="64" spellcheck="false" placeholder="acme-gateway" ${draft.saving ? 'disabled' : ''}>
+        </label>
+      </div>
+      <label class="dsh-field">
+        <span class="dsh-field-label">API 地址 (Base URL)</span>
+        <input data-role="add-custom-base-url" value="${escapeHtml(draft.customBaseURL)}" maxlength="2000" spellcheck="false" placeholder="${escapeHtml(activeProtocolChoice.baseUrlPlaceholder)}" ${draft.saving ? 'disabled' : ''}>
+      </label>
+      <div class="dsh-field-grid">
+        <label class="dsh-field">
+          <span class="dsh-field-label">API 协议</span>
+          <select data-role="add-custom-protocol" ${draft.saving ? 'disabled' : ''}>${protocolOptions}</select>
+        </label>
+        <label class="dsh-field">
+          <span class="dsh-field-label">默认模型 ID</span>
+          <input data-role="add-custom-model" value="${escapeHtml(draft.customModel)}" maxlength="200" spellcheck="false" placeholder="例如 gpt-4o / qwen3:8b" ${draft.saving ? 'disabled' : ''}>
+        </label>
+      </div>
+      <div class="dsh-field">
+        <span class="dsh-field-label">API 密钥（本地服务可留空）</span>
+        <div class="dsh-key-input-wrap">
+          <input data-role="add-custom-api-key" type="${draft.keyRevealed ? 'text' : 'password'}" autocomplete="new-password" value="${escapeHtml(draft.customApiKey)}" maxlength="4096" spellcheck="false" placeholder="输入 API 密钥（如 sk-...）" ${draft.saving ? 'disabled' : ''}>
+          <button type="button" class="dsh-key-toggle" data-action="toggle-add-key-visibility" aria-label="${draft.keyRevealed ? '隐藏密钥' : '显示密钥'}" aria-pressed="${draft.keyRevealed}"><i data-lucide="${draft.keyRevealed ? 'eye-off' : 'eye'}"></i></button>
+        </div>
+        ${customStatus}
+      </div>
+      <label class="dsh-checkbox-row">
+        <input type="checkbox" data-role="add-set-default" ${draft.setAsDefault ? 'checked' : ''} ${draft.saving ? 'disabled' : ''}>
+        <span>添加后设为默认提供商</span>
+      </label>
+      <div class="dsh-disclosure">
+        <button type="button" class="dsh-disclosure-btn" data-action="toggle-add-custom-advanced" aria-expanded="${draft.customAdvancedOpen}">
+          <span class="dsh-chevron" aria-hidden="true"></span><span>高级选项（环境变量、Endpoint、Header）</span>
+        </button>
+        <div class="dsh-customized-body" ${draft.customAdvancedOpen ? '' : 'hidden'}>
+          <div class="dsh-field-grid">
+            <label class="dsh-field"><span class="dsh-field-label">API Key 环境变量名</span><input data-role="add-custom-api-key-env" value="${escapeHtml(draft.customApiKeyEnv)}" maxlength="120" spellcheck="false" placeholder="CUSTOM_API_KEY" ${draft.saving ? 'disabled' : ''}></label>
+            <label class="dsh-field"><span class="dsh-field-label">会话 Header（可选）</span><input data-role="add-custom-session-header" value="${escapeHtml(draft.customSessionHeader)}" maxlength="120" spellcheck="false" placeholder="留空即可" ${draft.saving ? 'disabled' : ''}></label>
+          </div>
+          <label class="dsh-field"><span class="dsh-field-label">完整 Endpoint（可选）</span><input data-role="add-custom-endpoint" value="${escapeHtml(draft.customEndpoint)}" maxlength="2000" spellcheck="false" placeholder="留空时由 Base URL 和协议自动生成" ${draft.saving ? 'disabled' : ''}></label>
+        </div>
+      </div>
+    </div>
+
+    ${draft.error ? `<p class="dsh-inline-error" role="alert">${escapeHtml(draft.error)}</p>` : ''}
+    <div class="dsh-editor-actions">
+      <button type="button" class="secondary-button" data-action="cancel-add-provider" ${draft.saving ? 'disabled' : ''}>取消</button>
+      <button type="button" class="dsh-primary-btn" data-action="confirm-add-provider" ${submitDisabled ? 'disabled' : ''}>${draft.saving ? '保存中…' : (settingsAddMode === 'catalog' ? '添加提供商' : '创建提供商')}</button>
+    </div>
+  </div>`;
+};
+
+const renderProviderDirectoryCard = (config: ModelConfig, rolesModelFieldHtml: string): string => {
+  const entries = settingsProvidersDraft;
+  const current = activeDraftProviderEntry();
+  if (!current) return '';
+  const providerOptions: Array<[ModelConfig['provider'], string]> = [
+    ['openai', 'OpenAI Responses'],
+    ['openai-responses', 'OpenAI Responses（显式）'],
+    ['openai-chat', 'OpenAI Chat Completions'],
+    ['compatible', 'OpenAI 兼容接口'],
+    ['anthropic', 'Anthropic Messages'],
+    ['deepseek', 'DeepSeek Harness']
+  ];
+  const protocolOptions: Array<[ModelConfig['protocol'], string]> = [
+    ['responses', 'Responses API'],
+    ['chat-completions', 'Chat Completions'],
+    ['anthropic-messages', 'Anthropic Messages API'],
+    ['deepseek-harness', 'DeepSeek Harness']
+  ];
+  const noticeHtml = settingsProviderSavedNotice
+    ? `<p class="dsh-saved-notice" role="status" aria-live="polite">${escapeHtml(settingsProviderSavedNotice)}</p>`
+    : '';
+  const rowsHtml = entries.map((entry) => {
+    const isOpen = !settingsAddProviderOpen && settingsEditingProviderOpen && entry.id === current.id;
+    const isDefault = entry.id === settingsActiveProviderId;
+    const isCustom = !isBuiltinPresetProvider(entry);
+    const credState = providerCredentialState(entry);
+    const dotTitle = credState === 'configured'
+      ? 'API 密钥已就绪'
+      : credState === 'disabled'
+        ? '已停用'
+        : 'API 密钥未配置';
+    const envName = (config.apiKeyEnv ?? '').trim();
+    const clearPending = Boolean(providerSecretClearById[entry.id]);
+    const draftKey = providerApiKeyDraftById[entry.id] ?? '';
+    const revealed = Boolean(providerApiKeyRevealedById[entry.id]);
+    const hasSavedSecret = Boolean(envName && !clearPending && providerSecretSavedByEnv[envName]);
+    const hasSystemEnvSecret = Boolean(envName && !hasSavedSecret && !clearPending && systemEnvDetectedByEnv[envName]);
+    const keyPlaceholder = hasSavedSecret
+      ? '已在本机安全凭据库保存（留空保持不变）'
+      : hasSystemEnvSecret
+        ? `已检测到环境变量 ${envName}（留空直接沿用）`
+        : '输入 API 密钥（如 sk-...）';
+    const editorHtml = isOpen
+      ? `<div class="dsh-provider-editor">
+          <div class="dsh-editor-header">
+            <span class="dsh-editor-title">${escapeHtml(entry.name?.trim() || entry.id)}</span>
+            <span class="dsh-editor-route">${escapeHtml(entry.id)}${config.baseURL ? ` · ${escapeHtml(config.baseURL)}` : ''}</span>
+          </div>
+          <div class="settings-field dsh-field">
+            <span class="dsh-field-label">API 密钥</span>
+            <div class="dsh-key-input-wrap">
+              <input name="providerApiKey" data-role="provider-api-key" type="${revealed ? 'text' : 'password'}" autocomplete="new-password" value="${escapeHtml(draftKey)}" maxlength="4096" spellcheck="false" placeholder="${escapeHtml(keyPlaceholder)}">
+              <button type="button" class="dsh-key-toggle" data-action="toggle-provider-key-visibility" aria-label="${revealed ? '隐藏密钥' : '显示密钥'}" aria-pressed="${revealed}"><i data-lucide="${revealed ? 'eye-off' : 'eye'}"></i></button>
+            </div>
+            ${renderKeyStatusMessage(envName, clearPending, draftKey, true)}
+          </div>
+          ${rolesModelFieldHtml}
+          <div class="dsh-disclosure">
+            <button type="button" class="dsh-disclosure-btn" data-action="toggle-provider-customized" aria-expanded="${settingsCustomizedOpen}">
+              <span class="dsh-chevron" aria-hidden="true"></span><span>自定义连接设置（名称、地址、协议、环境变量）</span>
+            </button>
+            <div class="dsh-customized-body" data-settings-disclosure-body data-disclosure-key="customized" data-disclosure-open="${settingsCustomizedOpen}" ${settingsCustomizedOpen ? '' : 'hidden'}>
+              <div class="settings-grid dsh-field-grid">
+                <label class="settings-field dsh-field"><span class="dsh-field-label">供应商名称</span><input name="providerName" value="${escapeHtml(entry.name ?? entry.id)}" maxlength="120" placeholder="例如 Anthropic / 硅基流动"></label>
+                <label class="settings-field dsh-field"><span class="dsh-field-label">供应商 ID</span><input name="providerEntryId" value="${escapeHtml(entry.id)}" required maxlength="64" spellcheck="false" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}" placeholder="例如 anthropic"></label>
+              </div>
+              <label class="settings-field dsh-field"><span class="dsh-field-label">API 地址 (Base URL)</span><input name="baseURL" value="${escapeHtml(config.baseURL ?? '')}" maxlength="2000" placeholder="例如 https://api.openai.com/v1"></label>
+              <div class="settings-grid dsh-field-grid">
+                <label class="settings-field dsh-field"><span class="dsh-field-label">启用状态</span><select name="providerEnabled"><option value="true" ${entry.enabled !== false ? 'selected' : ''}>启用</option><option value="false" ${entry.enabled === false ? 'selected' : ''}>停用</option></select></label>
+                <label class="settings-field dsh-field"><span class="dsh-field-label">API Key 环境变量</span><input name="apiKeyEnv" value="${escapeHtml(config.apiKeyEnv)}" required maxlength="120" spellcheck="false"></label>
+              </div>
+              <div class="settings-grid dsh-field-grid">
+                <label class="settings-field dsh-field"><span class="dsh-field-label">Provider</span><select name="provider" data-role="model-provider">${providerOptions.map(([value, label]) => `<option value="${value}" ${config.provider === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+                <label class="settings-field dsh-field"><span class="dsh-field-label">协议</span><select name="protocol" data-role="model-protocol">${protocolOptions.map(([value, label]) => `<option value="${value}" ${config.protocol === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+              </div>
+              <div class="settings-grid dsh-field-grid">
+                <label class="settings-field dsh-field"><span class="dsh-field-label">完整 Endpoint（可选）</span><input name="endpoint" value="${escapeHtml(config.endpoint ?? '')}" maxlength="2000" placeholder="留空时由 Base URL 和协议生成"></label>
+                <label class="settings-field dsh-field"><span class="dsh-field-label">会话 Header（可选）</span><input name="sessionHeader" value="${escapeHtml(config.sessionHeader ?? '')}" maxlength="120" spellcheck="false"></label>
+              </div>
+            </div>
+          </div>
+          <div class="dsh-editor-actions">
+            <button type="button" class="secondary-button" data-action="collapse-provider-editor">收起</button>
+            <button type="button" class="dsh-primary-btn" data-action="save-inline-provider" ${settingsSaving || catalogSaving || catalogSession.fetching || Boolean(catalogSession.picker) || !desktopBridge.isNative() ? 'disabled' : ''}>${settingsSaving ? '保存中…' : '保存'}</button>
+          </div>
+        </div>`
+      : '';
+    return `<li class="dsh-provider-row-card${isOpen ? ' is-open' : ''}" data-provider-card="${escapeHtml(entry.id)}">
+      <div class="dsh-provider-row-head">
+        <span class="dsh-provider-row-identity">
+          <span class="dsh-credential-dot is-${credState}" role="img" aria-label="${escapeHtml(dotTitle)}" title="${escapeHtml(dotTitle)}"></span>
+          <span class="dsh-provider-row-name">${escapeHtml(entry.name?.trim() || entry.id)}</span>
+          ${isDefault ? '<span class="dsh-provider-tag is-default">默认</span>' : ''}
+          ${isCustom ? '<span class="dsh-provider-tag">自定义</span>' : ''}
+          ${entry.enabled === false ? '<span class="dsh-provider-tag is-disabled">已停用</span>' : ''}
+        </span>
+        <code class="dsh-provider-row-model">${escapeHtml(entry.model || '未配置模型')}</code>
+        <span class="dsh-provider-row-actions">
+          ${!isDefault && entry.enabled !== false ? `<button type="button" class="secondary-button dsh-row-btn" data-action="set-default-provider" data-provider-id="${escapeHtml(entry.id)}">设为默认</button>` : ''}
+          <button type="button" class="secondary-button dsh-row-btn" data-action="select-settings-provider" data-provider-id="${escapeHtml(entry.id)}" aria-expanded="${isOpen}">${isOpen ? '收起' : '编辑'}</button>
+          ${entries.length > 1 ? `<button type="button" class="dsh-danger-btn dsh-row-btn" data-action="remove-settings-provider" data-provider-id="${escapeHtml(entry.id)}">删除</button>` : ''}
+        </span>
+      </div>
+      ${editorHtml}
+    </li>`;
+  }).join('');
+  return `${noticeHtml}
+    <ul class="dsh-provider-rows" data-provider-manager>${rowsHtml}</ul>
+    <div class="dsh-add-block">
+      ${settingsAddProviderOpen
+        ? renderAddProviderCard()
+        : `<button type="button" class="dsh-add-provider-btn" data-action="open-add-provider"><i data-lucide="plus"></i><span>添加模型提供商</span></button>`}
+    </div>`;
+};
+
 const captureSettingsDraft = (): void => {
   const form = app?.querySelector<HTMLFormElement>('[data-form="model-settings"]');
   if (form) settingsDraft = Object.fromEntries([...new FormData(form)].map(([key, value]) => [key, String(value)]));
@@ -2567,9 +3531,17 @@ const syncSettingsView = (): void => {
     panel.querySelectorAll<HTMLElement>('.settings-grid').forEach((grid) => {
       grid.hidden = ![...grid.children].some((field) => !(field as HTMLElement).hidden);
     });
+    panel.querySelectorAll<HTMLElement>('[data-settings-disclosure-body]').forEach((body) => {
+      if (query) {
+        const hasMatch = [...body.querySelectorAll<HTMLElement>('.settings-field')].some((field) => !field.hidden);
+        body.hidden = !hasMatch;
+      } else {
+        body.hidden = body.dataset.disclosureOpen !== 'true';
+      }
+    });
     panel.hidden = query ? fieldMatches === 0 : section !== settingsSection;
     if (section === 'model' && !panel.hidden && !catalogLoaded && !catalogLoading && !catalogAttempted) {
-      void loadProviderCatalog();
+      void loadProviderCatalog(settingsSelectedProviderId || undefined);
     }
     if (!panel.hidden) matches++;
   });
@@ -2768,35 +3740,75 @@ const syncActiveReasoningEffort = (modelId: string): void => {
   if (hint) hint.textContent = reasoningEffortHint(next);
 };
 
-function renderVisionModelField(config: ModelConfig): string {
-  const mainModel = config.model ?? '';
-  const visionValue = config.visionModel ?? '';
-  const clearOption = `<li role="option"><button type="button" class="catalog-model-option" data-action="pick-vision-model" data-model-id=""><strong>无（仅使用主模型）</strong></button></li>`;
-  const catalogItems = catalogSession.models.length
-    ? catalogSession.models
-        .map((entry) => {
-          const label = catalogModelLabel(entry);
-          const showId = label !== entry.id;
-          const isVision = supportsVisionModelId(entry.id, config.provider, config.protocol);
-          const badge = isVision ? '<span class="vision-model-badge">视觉</span>' : '';
-          return `<li role="option"><button type="button" class="catalog-model-option" data-action="pick-vision-model" data-model-id="${escapeHtml(entry.id)}"><span class="catalog-model-option-head"><strong>${escapeHtml(label)}</strong>${badge}</span>${showId ? `<code>${escapeHtml(entry.id)}</code>` : ''}</button></li>`;
-        })
-        .join('')
-    : '';
-  const hint = visionModelHintText({
-    mainModel,
-    visionModel: visionValue,
-    provider: config.provider,
-    protocol: config.protocol
+const resolveActiveDefaultModelInfo = (fallbackConfig?: ModelConfig): {
+  activeProviderId: string;
+  mainModel: string;
+  provider?: string;
+  protocol?: string;
+} => {
+  const defaultEntry = settingsProvidersDraft.find((entry) => entry.id === settingsActiveProviderId)
+    ?? settingsProvidersDraft.find((entry) => entry.enabled !== false)
+    ?? activeDraftProviderEntry();
+  const form = app?.querySelector<HTMLFormElement>('[data-form="model-settings"]');
+  const editingDefault = Boolean(defaultEntry && settingsEditingProviderOpen && !settingsAddProviderOpen && defaultEntry.id === settingsSelectedProviderId);
+  const liveModel = editingDefault ? form?.querySelector<HTMLInputElement>('[data-role="catalog-model-input"]')?.value?.trim() : undefined;
+  const liveProvider = editingDefault ? form?.querySelector<HTMLSelectElement>('[data-role="model-provider"]')?.value?.trim() : undefined;
+  const liveProtocol = editingDefault ? form?.querySelector<HTMLSelectElement>('[data-role="model-protocol"]')?.value?.trim() : undefined;
+  return {
+    activeProviderId: defaultEntry?.id ?? fallbackConfig?.activeProviderId ?? '',
+    mainModel: liveModel || defaultEntry?.model || fallbackConfig?.model || '',
+    provider: liveProvider || defaultEntry?.provider || fallbackConfig?.provider,
+    protocol: liveProtocol || defaultEntry?.protocol || fallbackConfig?.protocol
+  };
+};
+
+function renderGlobalVisionSettingsPanel(rawConfig: ModelConfig): string {
+  const activeInfo = resolveActiveDefaultModelInfo(rawConfig);
+  const visionValue = settingsDraft?.visionModel ?? rawConfig.visionModel ?? '';
+  const groups = buildVisionModelGroups({
+    providers: settingsProvidersDraft,
+    allProviders: catalogSession.allProviders,
+    selectedProviderId: settingsSelectedProviderId,
+    selectedProviderModels: catalogSession.models,
+    activeProviderId: activeInfo.activeProviderId
   });
-  return `<div class="settings-field catalog-model-field"><span>默认视觉模型（可选）</span><div class="catalog-model-combobox" data-vision-model-combobox>
-                <div class="catalog-model-control">
-                  <input name="visionModel" value="${escapeHtml(visionValue)}" maxlength="200" placeholder="无（留空则不自动切换，例如 gpt-4o / gemini-2.5-pro / qwen2.5-vl）" autocomplete="off" data-role="vision-model-input" aria-autocomplete="list" aria-controls="provider-vision-model-options" aria-expanded="false">
-                  <button type="button" class="catalog-model-toggle" data-action="toggle-vision-model-list" aria-label="打开视觉模型目录" aria-controls="provider-vision-model-options" aria-expanded="false"><i data-lucide="chevron-down"></i></button>
-                </div>
-                <ul id="provider-vision-model-options" class="catalog-model-list" data-vision-model-list hidden role="listbox">${clearOption}${catalogItems}</ul>
-                <small data-role="vision-model-hint">${escapeHtml(hint)}</small>
-              </div></div>`;
+  const clearOption = `<li role="option"><button type="button" class="catalog-model-option" data-action="pick-vision-model" data-model-id=""><strong>无（仅使用主模型）</strong></button></li>`;
+  const groupedItems = groups
+    .map((group) => {
+      const header = `<li class="catalog-model-group-label" role="presentation">${escapeHtml(group.providerName)}${group.isDefault ? '（默认）' : ''}</li>`;
+      const options = group.options
+        .map((option) => {
+          const badge = option.isVision ? '<span class="vision-model-badge">视觉</span>' : '';
+          return `<li role="option"><button type="button" class="catalog-model-option" data-action="pick-vision-model" data-model-id="${escapeHtml(option.value)}"><span class="catalog-model-option-head"><strong>${escapeHtml(option.label)}</strong>${badge}</span><code>${escapeHtml(option.value)}</code></button></li>`;
+        })
+        .join('');
+      return `${header}${options}`;
+    })
+    .join('');
+  const hint = visionModelHintText({
+    mainModel: activeInfo.mainModel,
+    visionModel: visionValue,
+    provider: activeInfo.provider,
+    protocol: activeInfo.protocol,
+    activeProviderId: activeInfo.activeProviderId,
+    visionDisplayLabel: formatVisionModelDisplay(visionValue, settingsProvidersDraft)
+  });
+  return `<section class="settings-group" id="settings-panel-vision" data-settings-panel="model" aria-label="全局视觉模型">
+    <div class="dsh-section-head">
+      <h3>全局视觉模型</h3>
+      <p class="dsh-section-intro">全局配置，不与单个供应商绑定；主模型不支持视觉时，会自动跨供应商调用此处指定的视觉模型，完成后切回主模型。</p>
+    </div>
+    <div class="settings-card">
+      <div class="settings-field catalog-model-field"><span>默认视觉模型（可选）</span><div class="catalog-model-combobox" data-vision-model-combobox>
+        <div class="catalog-model-control">
+          <input name="visionModel" value="${escapeHtml(visionValue)}" maxlength="200" placeholder="无（留空则不自动切换，可选择跨供应商模型或输入 供应商ID::模型ID）" autocomplete="off" data-role="vision-model-input" aria-autocomplete="list" aria-controls="provider-vision-model-options" aria-expanded="false">
+          <button type="button" class="catalog-model-toggle" data-action="toggle-vision-model-list" aria-label="打开视觉模型目录" aria-controls="provider-vision-model-options" aria-expanded="false"><i data-lucide="chevron-down"></i></button>
+        </div>
+        <ul id="provider-vision-model-options" class="catalog-model-list" data-vision-model-list hidden role="listbox">${clearOption}${groupedItems}</ul>
+        <small data-role="vision-model-hint">${escapeHtml(hint)}</small>
+      </div></div>
+    </div>
+  </section>`;
 }
 
 function renderRolesModelField(config: ModelConfig): string {
@@ -2817,19 +3829,23 @@ function renderRolesModelField(config: ModelConfig): string {
     settingsSaving ||
     Boolean(catalogSession.picker) ||
     !desktopBridge.isNative();
-  return `<div class="settings-field catalog-model-field"><span>模型</span><div class="catalog-model-combobox" data-catalog-model-combobox>
+  return `<div class="settings-field dsh-field catalog-model-field"><span class="dsh-field-label">默认模型</span><div class="dsh-model-row-inline"><div class="catalog-model-combobox" data-catalog-model-combobox>
                 <div class="catalog-model-control">
                   <input name="model" value="${escapeHtml(modelValue)}" required maxlength="200" placeholder="例如 gpt-5.2-codex" autocomplete="off" data-role="catalog-model-input" aria-autocomplete="list" aria-controls="provider-catalog-model-options" aria-expanded="false">
                   <button type="button" class="catalog-model-toggle" data-action="toggle-catalog-model-list" aria-label="打开模型目录" aria-controls="provider-catalog-model-options" aria-expanded="false"><i data-lucide="chevron-down"></i></button>
                 </div>
                 <ul id="provider-catalog-model-options" class="catalog-model-list" data-catalog-model-list hidden role="listbox">${listItems}</ul>
                 <small class="catalog-model-missing"${missing ? '' : ' hidden'}>不在目录</small>
-              </div></div>
-              ${renderVisionModelField(config)}
-              ${renderActiveContextLimitField(modelValue)}
-              ${renderActiveReasoningEffortField(modelValue)}
-              <div class="settings-field catalog-fetch-field"><span>获取可用模型</span><button class="secondary-button" type="button" data-action="fetch-provider-models" ${fetchDisabled ? 'disabled' : ''}>${catalogSession.fetching ? '正在获取…' : '获取可用模型'}</button></div>
-              <p class="settings-hint">目录来自已保存的模型连接；改 Provider / URL 后先保存，选项才会换一家。获取可用模型只更新目录，不会改上方模型值。点开箭头始终列出完整目录；也可手输。</p>`;
+              </div><button class="secondary-button dsh-fetch-inline-btn" type="button" data-action="fetch-provider-models" ${fetchDisabled ? 'disabled' : ''}>${catalogSession.fetching ? '正在获取…' : '获取可用模型'}</button></div><small class="dsh-field-hint">目录来自已保存的模型连接；修改地址或协议后请先保存。可点开下拉箭头选择或直接输入。</small></div>
+              <div class="dsh-disclosure">
+                <button type="button" class="dsh-disclosure-btn" data-action="toggle-model-options" aria-expanded="${settingsModelOptionsOpen}">
+                  <span class="dsh-chevron" aria-hidden="true"></span><span>模型选项（上下文上限、推理强度）</span>
+                </button>
+                <div class="dsh-customized-body" data-settings-disclosure-body data-disclosure-key="model-options" data-disclosure-open="${settingsModelOptionsOpen}" ${settingsModelOptionsOpen ? '' : 'hidden'}>
+                  ${renderActiveContextLimitField(modelValue)}
+                  ${renderActiveReasoningEffortField(modelValue)}
+                </div>
+              </div>`;
 }
 
 function catalogModelComboboxRoot(): HTMLElement | null {
@@ -2858,11 +3874,16 @@ function syncVisionModelHint(): void {
   if (!form) return;
   const hint = form.querySelector<HTMLElement>('[data-role="vision-model-hint"]');
   if (!hint) return;
-  const mainModel = form.querySelector<HTMLInputElement>('[data-role="catalog-model-input"]')?.value ?? '';
+  const activeInfo = resolveActiveDefaultModelInfo(settingsConfig);
   const visionModel = form.querySelector<HTMLInputElement>('[data-role="vision-model-input"]')?.value ?? '';
-  const provider = form.querySelector<HTMLSelectElement>('[data-role="model-provider"]')?.value ?? settingsConfig?.provider;
-  const protocol = form.querySelector<HTMLSelectElement>('[data-role="model-protocol"]')?.value ?? settingsConfig?.protocol;
-  hint.textContent = visionModelHintText({ mainModel, visionModel, provider, protocol });
+  hint.textContent = visionModelHintText({
+    mainModel: activeInfo.mainModel,
+    visionModel,
+    provider: activeInfo.provider,
+    protocol: activeInfo.protocol,
+    activeProviderId: activeInfo.activeProviderId,
+    visionDisplayLabel: formatVisionModelDisplay(visionModel, settingsProvidersDraft)
+  });
 }
 
 function pickVisionModel(modelId: string): void {
@@ -2870,6 +3891,7 @@ function pickVisionModel(modelId: string): void {
   const input = root?.querySelector<HTMLInputElement>('[data-role="vision-model-input"]');
   if (!input) return;
   input.value = modelId;
+  flushGlobalVisionDraft();
   syncVisionModelHint();
   setVisionModelListOpen(false);
   captureSettingsDraft();
@@ -2936,8 +3958,12 @@ async function refreshImageSecretStatus(envName: string): Promise<void> {
   const clean = envName.trim();
   if (!clean || !/^[A-Za-z_][A-Za-z0-9_]{0,119}$/u.test(clean) || !desktopBridge.isNative()) return;
   try {
-    const saved = await desktopBridge.providerSecretStatus(clean);
+    const [saved, inSystemEnv] = await Promise.all([
+      desktopBridge.providerSecretStatus(clean),
+      desktopBridge.systemEnvVarStatus(clean)
+    ]);
     imageSecretSavedByEnv = { ...imageSecretSavedByEnv, [clean]: saved };
+    systemEnvDetectedByEnv = { ...systemEnvDetectedByEnv, [clean]: inSystemEnv };
     if (settingsVisible) render();
   } catch {
     /* non-fatal */
@@ -2952,11 +3978,19 @@ function renderImageGenerationSettingsPanel(config: ModelConfig): string {
   const apiKeyEnv = settingsDraft?.imageGenApiKeyEnv ?? img.apiKeyEnv ?? 'DDA_IMAGE_API_KEY';
   const refMode = settingsDraft?.imageGenRefMode ?? img.refMode ?? 'auto';
   const hasSavedSecret = !imageSecretClearRequested && Boolean(imageSecretSavedByEnv[apiKeyEnv.trim()]);
+  const hasSystemEnvSecret = !hasSavedSecret && !imageSecretClearRequested && Boolean(apiKeyEnv.trim() && systemEnvDetectedByEnv[apiKeyEnv.trim()]);
   const presetButtons = IMAGE_GENERATION_PRESETS.map((preset) =>
     `<button class="secondary-button" type="button" data-action="apply-image-preset" data-preset-id="${escapeHtml(preset.id)}">${escapeHtml(preset.label)}</button>`
   ).join('');
   return `<section class="settings-group" id="settings-panel-image-gen" data-settings-panel="model" aria-label="短剧与视觉生图模型">
-    <h3>短剧与视觉生图模型（真人实拍画面）</h3>
+    <div class="dsh-section-collapse-head">
+      <button type="button" class="dsh-section-collapse-btn" data-action="toggle-image-gen-section" aria-expanded="${settingsImageGenOpen}">
+        <span class="dsh-chevron" aria-hidden="true"></span>
+        <span>短剧与视觉生图模型（可选）</span>
+        <span class="dsh-provider-tag${enabledStr === 'true' ? ' is-default' : ''}">${enabledStr === 'true' ? '已启用' : '未启用'}</span>
+      </button>
+    </div>
+    <div class="dsh-section-collapse-body" data-settings-disclosure-body data-disclosure-key="image-gen" data-disclosure-open="${settingsImageGenOpen}" ${settingsImageGenOpen ? '' : 'hidden'}>
     <div class="settings-card">
       <div class="settings-field">
         <span>一键填入常用生图厂商</span>
@@ -2979,22 +4013,29 @@ function renderImageGenerationSettingsPanel(config: ModelConfig): string {
       </div>
       <label class="settings-field">
         <span>生图 API Key（直接填入，独立安全保存）</span>
-        <input name="imageGenApiKey" data-role="image-gen-api-key" type="password" autocomplete="new-password" value="" maxlength="4096" spellcheck="false" placeholder="${hasSavedSecret ? '已在本机安全凭据库保存（留空保持不变）' : '可直接粘贴 API Key，或通过上方环境变量提供'}">
+        <input name="imageGenApiKey" data-role="image-gen-api-key" type="password" autocomplete="new-password" value="" maxlength="4096" spellcheck="false" placeholder="${hasSavedSecret ? '已在本机安全凭据库保存（留空保持不变）' : hasSystemEnvSecret ? '已检测到系统环境变量中存在该密钥（留空直接沿用）' : '可直接粘贴 API Key，或通过上方环境变量提供'}">
         <small>${hasSavedSecret
           ? '本机安全凭据库已保存该环境变量密钥，保存配置时留空会继续沿用。<button class="secondary-button" type="button" data-action="clear-image-secret" style="margin-left:8px;padding:2px 8px;font-size:12px;">清除已存密钥</button>'
           : imageSecretClearRequested
             ? '保存配置后将清除本机已保存的该生图密钥。'
-            : '密钥写入受保护的 provider-secrets.json，绝不会写入 model-config.json，也不可被对话工具读取。'}</small>
+            : hasSystemEnvSecret
+              ? '已检测到系统环境变量中已配置该密钥，留空即可直接使用；也可在上方粘贴密钥保存到本机安全凭据库。'
+              : '密钥写入受保护的 provider-secrets.json，绝不会写入 model-config.json，也不可被对话工具读取。'}</small>
       </label>
     </div>
     <p class="settings-hint">支持硅基流动（Kolors / Qwen-Image / FLUX）、火山方舟豆包 Seedream、阿里百炼通义万相、OpenAI gpt-image-1 及任意 OpenAI 兼容 /images/generations 接口。</p>
+    </div>
   </section>`;
 }
 
 function renderProviderCatalogPanel(): string {
   const rows = catalogSession.models;
-  const activeModel = settingsConfig?.model?.trim() ?? '';
-  const providerLabel = catalogSession.providerKey || '未能识别';
+  const activeEntry = activeDraftProviderEntry();
+  const activeModel = activeEntry?.model?.trim() ?? settingsConfig?.model?.trim() ?? '';
+  const providerKeyText = catalogSession.providerKey || '未能识别';
+  const providerLabel = activeEntry?.name?.trim()
+    ? `${activeEntry.name.trim()} (${providerKeyText})`
+    : providerKeyText;
   const fetchDisabled = catalogSession.fetching || catalogSaving || settingsSaving || Boolean(catalogSession.picker) || !desktopBridge.isNative();
   const rowHtml = rows.length
     ? rows.map((model) => {
@@ -3082,7 +4123,10 @@ async function commitCatalogPicker(dialog: HTMLDialogElement): Promise<void> {
   dialog.querySelectorAll('button').forEach((button) => { button.disabled = true; });
   const errorNode = dialog.querySelector<HTMLElement>('.catalog-picker-error');
   try {
-    const saved = await desktopBridge.saveProviderModelCatalog(decision.payload);
+    const saved = await desktopBridge.saveProviderModelCatalog({
+      ...decision.payload,
+      ...(settingsSelectedProviderId ? { providerId: settingsSelectedProviderId } : {})
+    });
     catalogSession = applySavedCatalog(catalogSession, saved.models);
     catalogLoaded = true;
     removeCatalogPickerDialog();
@@ -3099,14 +4143,14 @@ async function commitCatalogPicker(dialog: HTMLDialogElement): Promise<void> {
   render();
 }
 
-async function loadProviderCatalog(): Promise<void> {
+async function loadProviderCatalog(providerId?: string): Promise<void> {
   if (catalogLoading) return;
   catalogLoading = true;
   if (taskDiagnosisVisible && !settingsVisible) syncTaskDiagnosisModelField();
   else render();
   syncComposerModelPicker();
   try {
-    const snapshot = await desktopBridge.providerModelCatalog();
+    const snapshot = await desktopBridge.providerModelCatalog(providerId);
     if (!snapshot) {
       catalogSession = applyCatalogSnapshot(catalogSession, { ok: true, providerKey: '', models: [], warning: 'Web 预览不支持获取可用模型。' });
     } else {
@@ -3131,7 +4175,7 @@ async function fetchProviderCatalog(): Promise<void> {
   catalogSession = decision.session;
   render();
   try {
-    const result = await desktopBridge.fetchProviderModels();
+    const result = await desktopBridge.fetchProviderModels(settingsSelectedProviderId || undefined);
     catalogSession = succeedCatalogFetch(catalogSession, result);
     render();
     openCatalogPickerDialog();
@@ -3152,21 +4196,22 @@ const workspaceDisplayPath = (rootPath: string | undefined, rootLabel: string, c
 
 const renderSettingsModal = (): string => {
   if (!settingsVisible) return '';
-  const config = settingsConfig;
-  const customInstructions = config?.customInstructions ?? '';
-  const decision = config?.decision ?? {};
-  const providerOptions: Array<[ModelConfig['provider'], string]> = [
-    ['openai', 'OpenAI Responses'],
-    ['openai-responses', 'OpenAI Responses（显式）'],
-    ['openai-chat', 'OpenAI Chat Completions'],
-    ['compatible', 'OpenAI 兼容接口'],
-    ['deepseek', 'DeepSeek Harness']
-  ];
-  const protocolOptions: Array<[ModelConfig['protocol'], string]> = [
-    ['responses', 'Responses API'],
-    ['chat-completions', 'Chat Completions'],
-    ['deepseek-harness', 'DeepSeek Harness']
-  ];
+  const rawConfig = settingsConfig;
+  const customInstructions = rawConfig?.customInstructions ?? '';
+  const decision = rawConfig?.decision ?? {};
+  const editingEntry = activeDraftProviderEntry();
+  const config: ModelConfig | undefined = rawConfig && editingEntry
+    ? {
+        ...rawConfig,
+        provider: editingEntry.provider,
+        protocol: editingEntry.protocol ?? defaultProtocolForProvider(editingEntry.provider),
+        model: editingEntry.model,
+        baseURL: editingEntry.baseURL,
+        endpoint: editingEntry.endpoint,
+        apiKeyEnv: editingEntry.apiKeyEnv || rawConfig.apiKeyEnv || '',
+        sessionHeader: editingEntry.sessionHeader
+      }
+    : rawConfig;
   return `
     <div class="settings-backdrop">
       <section class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title" data-settings-dialog>
@@ -3191,19 +4236,13 @@ const renderSettingsModal = (): string => {
               ${renderSettingsStoragePanel()}
               ${renderRoutingSettingsPanel()}
               <section class="settings-group" id="settings-panel-model" data-settings-panel="model" aria-label="模型配置">
-              <h3>模型连接</h3><div class="settings-card">
-              <div class="settings-grid">
-                <label class="settings-field"><span>Provider</span><select name="provider" data-role="model-provider">${providerOptions.map(([value, label]) => `<option value="${value}" ${config.provider === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
-                <label class="settings-field"><span>协议</span><select name="protocol" data-role="model-protocol">${protocolOptions.map(([value, label]) => `<option value="${value}" ${config.protocol === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+              <div class="dsh-section-head">
+                <h3>模型提供商</h3>
+                <p class="dsh-section-intro">每张卡片代表一家已接入的模型提供商；点开「编辑」配置 API 密钥与默认模型，或点下方「添加模型提供商」接入新服务。</p>
               </div>
-              ${renderRolesModelField(config)}
-              <label class="settings-field"><span>Base URL</span><input name="baseURL" value="${escapeHtml(config.baseURL ?? '')}" maxlength="2000" placeholder="例如 https://api.openai.com/v1"></label>
-              <label class="settings-field"><span>完整 Endpoint（可选）</span><input name="endpoint" value="${escapeHtml(config.endpoint ?? '')}" maxlength="2000" placeholder="留空时由 Base URL 和协议生成"></label>
-              <div class="settings-grid">
-                <label class="settings-field"><span>API Key 环境变量</span><input name="apiKeyEnv" value="${escapeHtml(config.apiKeyEnv)}" required maxlength="120" spellcheck="false"></label>
-                <label class="settings-field"><span>会话 Header（可选）</span><input name="sessionHeader" value="${escapeHtml(config.sessionHeader ?? '')}" maxlength="120" spellcheck="false"></label>
-              </div>
-              </div><p class="settings-hint">API Key 从环境变量读取。已有的高级模型列表和角色绑定保持不变。</p></section>
+              ${renderProviderDirectoryCard(config, renderRolesModelField(config))}
+              <p class="settings-hint">支持同时配置多家供应商并在输入框或视觉回退中跨供应商调用。API 密钥从本机安全凭据库或系统环境变量读取。</p></section>
+              ${renderGlobalVisionSettingsPanel(rawConfig!)}
               ${renderProviderCatalogPanel()}
               ${renderImageGenerationSettingsPanel(config)}
               <section class="settings-group" id="settings-panel-jev" data-settings-panel="jev" aria-label="Jev 决策平面">
@@ -3249,6 +4288,24 @@ const renderSettingsModal = (): string => {
     </div>`;
 };
 
+const buildWechatPanelState = (): WechatPanelState => ({
+  native: desktopBridge.isNative(),
+  loading: wechatLoading,
+  saving: wechatSaving,
+  expanded: wechatConfigExpanded,
+  qrActive: wechatQrActive,
+  qrStatus: wechatQrStatus,
+  qrImgContent: wechatQrImgContent,
+  configPath: wechatConfigPath || undefined,
+  error: wechatError || undefined,
+  notice: wechatNotice || undefined,
+  config: wechatConfig,
+  state: wechatState,
+  draft: wechatDraft,
+  projects: scheduleProjectOptions(),
+  availableModels: availableScheduleModels()
+});
+
 const renderConnectorsSettingsSection = (): string => renderSettingsConnectorsPanel({
   native: desktopBridge.isNative(),
   loading: connectorsLoading,
@@ -3260,7 +4317,8 @@ const renderConnectorsSettingsSection = (): string => renderSettingsConnectorsPa
   connectors: connectorsList,
   templates: connectorTemplates,
   testResults: connectorTestResults,
-  editor: connectorEditor
+  editor: connectorEditor,
+  wechat: buildWechatPanelState()
 });
 
 const patchConnectorsSettingsPanel = (): void => {
@@ -3272,19 +4330,105 @@ const patchConnectorsSettingsPanel = (): void => {
   syncSettingsView();
 };
 
+const patchWechatSettingsPanel = (): void => {
+  patchConnectorsSettingsPanel();
+};
+
+const stopWechatQrPolling = (): void => {
+  if (wechatQrPollTimer !== undefined) {
+    window.clearInterval(wechatQrPollTimer);
+    wechatQrPollTimer = undefined;
+  }
+};
+
+const refreshWechatPanel = async (syncDraft = true): Promise<void> => {
+  wechatLoading = true;
+  wechatError = '';
+  patchWechatSettingsPanel();
+  try {
+    const res = await desktopBridge.wechatAction('status');
+    if (res.ok) {
+      wechatConfig = res.config;
+      wechatState = res.state;
+      if (res.configPath) wechatConfigPath = res.configPath;
+      if (syncDraft) wechatDraft = createWechatDraftFromConfig(res.config);
+      wechatLoaded = true;
+    } else if (res.error) {
+      wechatError = res.error;
+    }
+  } catch (error) {
+    wechatError = compactError(error);
+  } finally {
+    wechatLoading = false;
+    patchWechatSettingsPanel();
+  }
+};
+
+const startWechatQrPolling = (): void => {
+  stopWechatQrPolling();
+  let polling = false;
+  wechatQrPollTimer = window.setInterval(() => {
+    if (!wechatQrActive || !wechatQrToken || polling) return;
+    polling = true;
+    void desktopBridge.wechatAction('qr-poll', { qrcode: wechatQrToken, timeoutMs: 6_000 })
+      .then((res) => {
+        if (!wechatQrActive) return;
+        if (!res.ok) {
+          wechatError = res.error || '扫码状态查询失败';
+          patchWechatSettingsPanel();
+          return;
+        }
+        const status = res.status || 'wait';
+        if (status === 'scaned') {
+          wechatQrStatus = 'scaned';
+          patchWechatSettingsPanel();
+        } else if (status === 'expired') {
+          wechatQrStatus = 'expired';
+          stopWechatQrPolling();
+          patchWechatSettingsPanel();
+        } else if (status === 'confirmed') {
+          stopWechatQrPolling();
+          wechatQrActive = false;
+          wechatQrStatus = 'confirmed';
+          wechatQrToken = '';
+          wechatQrImgContent = '';
+          wechatConfig = res.config;
+          wechatState = res.state;
+          wechatDraft = createWechatDraftFromConfig(res.config);
+          wechatLoaded = true;
+          wechatNotice = '微信绑定成功，已开始监听个人微信消息。';
+          patchWechatSettingsPanel();
+        }
+      })
+      .catch((error) => {
+        wechatError = compactError(error);
+        patchWechatSettingsPanel();
+      })
+      .finally(() => { polling = false; });
+  }, 2_000);
+};
+
 const refreshConnectorsPanel = async (): Promise<void> => {
   connectorsLoading = true;
   connectorsError = '';
   patchConnectorsSettingsPanel();
   try {
-    const [listResult, templates] = await Promise.all([
+    const [listResult, templates, wechatRes] = await Promise.all([
       desktopBridge.listConnectors(),
-      connectorTemplates.length > 0 ? Promise.resolve(connectorTemplates) : desktopBridge.listConnectorTemplates()
+      connectorTemplates.length > 0 ? Promise.resolve(connectorTemplates) : desktopBridge.listConnectorTemplates(),
+      wechatLoaded ? Promise.resolve(undefined) : desktopBridge.wechatAction('status').catch(() => undefined)
     ]);
     connectorsList = listResult.connectors;
     connectorsConfigPath = listResult.configPath ?? '';
     connectorTemplates = templates;
     connectorsLoaded = true;
+    if (wechatRes?.ok) {
+      wechatConfig = wechatRes.config;
+      wechatState = wechatRes.state;
+      if (wechatRes.configPath) wechatConfigPath = wechatRes.configPath;
+      wechatDraft = createWechatDraftFromConfig(wechatRes.config);
+      wechatLoaded = true;
+    }
   } catch (error) {
     connectorsError = compactError(error);
   } finally {
@@ -3349,8 +4493,23 @@ const openSettings = async (): Promise<void> => {
   catalogAttempted = false;
   catalogSaving = false;
   removeCatalogPickerDialog();
+  removeProviderDeleteDialog();
   settingsConfig = undefined;
   settingsDraft = undefined;
+  settingsProvidersDraft = [];
+  settingsSelectedProviderId = '';
+  settingsActiveProviderId = '';
+  settingsEditingProviderOpen = true;
+  settingsModelOptionsOpen = false;
+  settingsCustomizedOpen = false;
+  settingsImageGenOpen = false;
+  settingsProviderSavedNotice = '';
+  providerApiKeyDraftById = {};
+  providerSecretClearById = {};
+  providerApiKeyRevealedById = {};
+  settingsAddProviderOpen = false;
+  settingsAddMode = 'catalog';
+  settingsAddDraft = createEmptyAddProviderDraft();
   imageSecretClearRequested = false;
   settingsSearch = '';
   settingsVisible = true;
@@ -3367,8 +4526,19 @@ const openSettings = async (): Promise<void> => {
         baseURL: 'https://opencode.ai/zen/go/v1', apiKeyEnv: 'OPENCODE_GO_API_KEY', sessionHeader: 'x-opencode-session'
       };
     } else {
-      settingsConfig = response.config;
+      const recoveredVision = resolveGlobalVisionModel(response.config);
+      settingsConfig = {
+        ...response.config,
+        ...(recoveredVision ? { visionModel: recoveredVision } : { visionModel: undefined })
+      };
       settingsConfigPath = response.configPath;
+      const seeded = seedProvidersFromConfig(response.config);
+      settingsProvidersDraft = seeded.providers;
+      settingsActiveProviderId = seeded.activeProviderId;
+      settingsSelectedProviderId = seeded.activeProviderId;
+      settingsImageGenOpen = response.config.imageGeneration?.enabled === true;
+      const envs = [...new Set(seeded.providers.map((item) => (item.apiKeyEnv ?? '').trim()).filter(Boolean))];
+      for (const envName of envs) void refreshProviderSecretStatus(envName);
       const imgEnv = response.config.imageGeneration?.apiKeyEnv?.trim() || 'DDA_IMAGE_API_KEY';
       void refreshImageSecretStatus(imgEnv);
     }
@@ -4107,8 +5277,27 @@ const dismissComposerModelMenu = (): void => {
   composerReasoningOpen = false;
 };
 
+const activeComposerModelGroups = () => buildComposerModelGroups({
+  allProviders: catalogSession.allProviders,
+  configProviders: settingsConfig?.providers,
+  activeProviderId: catalogSession.activeProviderId ?? settingsConfig?.activeProviderId
+});
+
 const composerModelOptionsHtml = (): string => {
   const current = currentComposerModelId();
+  const currentRef = parseQualifiedModelId(current);
+  const groups = activeComposerModelGroups();
+  if (groups.length > 1) {
+    const items: string[] = [];
+    for (const group of groups) {
+      items.push(`<li class="composer-model-group-label" role="presentation">${escapeHtml(group.providerName)}${group.isDefault ? '（默认）' : ''}</li>`);
+      for (const option of group.options) {
+        const selected = option.value === current || (group.isDefault && !currentRef.providerId && option.rawModelId === current);
+        items.push(`<li role="presentation"><button type="button" class="composer-model-option${selected ? ' active' : ''}" role="option" aria-selected="${selected}" data-action="pick-composer-model" data-model-id="${escapeHtml(option.value)}">${escapeHtml(option.label)}</button></li>`);
+      }
+    }
+    return items.join('');
+  }
   const known = new Set(catalogSession.models.map((entry) => entry.id));
   const entries = [
     ...(current && !known.has(current) ? [{ id: current, displayName: current }] : []),
@@ -4126,7 +5315,7 @@ const composerModelOptionsHtml = (): string => {
 const renderComposerModelPicker = (): string => {
   const current = currentComposerModelId();
   const provider = model.runtime.model?.provider ?? '';
-  const label = current || '选择模型';
+  const label = composerModelButtonLabel(current, activeComposerModelGroups());
   return `<div class="composer-model" data-composer-model>
     <button type="button" class="composer-model-button" data-action="toggle-composer-model" aria-haspopup="listbox" aria-expanded="${composerModelOpen}" title="${escapeHtml(provider ? `${provider} · ${current}` : (current || '选择这个任务使用的模型'))}" ${desktopBridge.isNative() ? '' : 'disabled'}>
       <i data-lucide="cpu"></i><span data-composer-model-label>${escapeHtml(label)}</span><i data-lucide="chevron-down"></i>
@@ -4206,7 +5395,7 @@ const syncComposerModelPicker = (): void => {
   button.setAttribute('aria-expanded', composerModelOpen ? 'true' : 'false');
   button.title = provider && current ? `${provider} · ${current}` : (current || '选择这个任务使用的模型');
   const label = button.querySelector<HTMLElement>('[data-composer-model-label]');
-  if (label) label.textContent = current || '选择模型';
+  if (label) label.textContent = composerModelButtonLabel(current, activeComposerModelGroups());
   list.hidden = !composerModelOpen;
   const options = composerModelOptionsHtml();
   if (list.innerHTML !== options) list.innerHTML = options;
@@ -4863,7 +6052,7 @@ const renderRoutingSettingsPanel = (): string => {
     ${pinNoticeHtml}
     <div class="settings-card">
       <div class="settings-field settings-field-readonly"><span>全局默认模型</span><output>${escapeHtml(settingsConfig?.model ?? model.runtime.model?.model ?? '未读取')}（在「模型配置」中修改；任务里另选的模型只属于该任务）</output></div>
-      <div class="settings-field settings-field-readonly"><span>默认视觉模型</span><output>${escapeHtml(settingsConfig?.visionModel ? `${settingsConfig.visionModel}（主模型不支持视觉时自动切换，完成后切回主模型）` : '未配置（仅使用主模型）')}</output></div>
+      <div class="settings-field settings-field-readonly"><span>默认视觉模型</span><output>${escapeHtml(settingsConfig?.visionModel ? `${formatVisionModelDisplay(settingsConfig.visionModel, settingsConfig.providers)}（主模型不支持视觉时自动跨供应商切换，完成后切回主模型）` : '未配置（仅使用主模型）')}</output></div>
       <div class="settings-field settings-field-readonly" data-routing-metric="cache"><span>累计缓存命中率（全部任务）</span><output>${escapeHtml(cacheRate)}</output></div>
       <div class="settings-field settings-field-readonly" data-routing-metric="cost"><span>累计预估成本（全部任务）</span><output>${escapeHtml(String(cost))}</output></div>
       ${Object.entries(egress?.byPhase ?? {}).map(([phase, bucket]) => `<div class="settings-field settings-field-readonly" data-routing-phase="${escapeHtml(phase)}"><span>${escapeHtml(phaseDisplayLabel(phase))}（累计）</span><output>调用 ${escapeHtml(bucket.calls)} 次 · 失败 ${escapeHtml(bucket.failures)} 次 · 预估成本 ${escapeHtml(bucket.expectedCost ?? '未知')}</output></div>`).join('')}
@@ -4952,6 +6141,7 @@ const renderApprovalCard = (approval: ApprovalReadModel): string => {
         <span class="approval-risk approval-risk-${isDanger ? 'high' : 'medium'}">${escapeHtml(approvalRiskLabel(approval))}</span>
         ${approval.policyVersion ? `<span>策略 ${escapeHtml(approval.policyVersion)}</span>` : ''}
         ${approval.approvalExpiresAt ? `<span>有效至 ${escapeHtml(formatTime(approval.approvalExpiresAt))}</span>` : ''}
+        ${wechatRemoteCoordinator.codeForRequest(approval.requestId) ? `<span class="approval-wechat-sync">已同步微信 #${escapeHtml(wechatRemoteCoordinator.codeForRequest(approval.requestId))}</span>` : ''}
         <span>${approval.taskAllowGranted ? '已允许本任务常规操作 · ' : approval.alwaysAllowSaved ? '已保存始终允许 · ' : requested && (approval.canAlwaysAllow || approval.canAllowForTask) ? '' : '仅本次 · '}Windows 受限执行器</span>
       </div>
       ${panelDetails(`approval:${approval.requestId}`, '查看审批核对信息', panelPurpose('这些编号用于核对本次操作与授权是否对应。') + panelFields([['工作区快照摘要', approval.scope?.snapshotDigest], ['动作摘要', approval.requestDigest], ['审批编号', approval.requestId]]))}
@@ -5006,30 +6196,46 @@ const dispatchApproval = (
   requestId: string,
   approved: boolean,
   digest?: string,
-  options: { alwaysAllow?: boolean; allowForTask?: boolean } = {}
-): void => {
+  options: { alwaysAllow?: boolean; allowForTask?: boolean; sessionId?: string } = {}
+): boolean => {
   const alwaysAllow = options.alwaysAllow === true;
   const allowForTask = options.allowForTask === true;
-  update(expireRequestedApprovals(model));
-  const current = model.approvals.find(item => item.requestId === requestId);
-  if (current?.state !== 'REQUESTED' || current.requestDigest !== digest || pendingApprovalResolutions.has(requestId)) return;
-  if (approved && approvalReviewBlock(current)) return;
-  if (alwaysAllow && (!approved || !current.canAlwaysAllow)) return;
-  if (allowForTask && (!approved || !current.canAllowForTask)) return;
-  if (inlineApprovalConfirmation?.requestId === requestId) inlineApprovalConfirmation = undefined;
-  const ownerSessionId = sessionController.selectedId;
-  pendingApprovalResolutions.add(requestId);
+  const ownerSessionId = options.sessionId || sessionController.selectedId;
+  let dispatched = false;
+  let targetRunId: string | undefined;
+  let resolvedDigest = digest ?? '';
+  let failureError: unknown;
+  withSession(ownerSessionId, () => {
+    update(expireRequestedApprovals(model));
+    const current = model.approvals.find((item) => item.requestId === requestId);
+    if (current?.state !== 'REQUESTED' || current.requestDigest !== digest || pendingApprovalResolutions.has(requestId)) return;
+    if (approved && approvalReviewBlock(current)) return;
+    if (alwaysAllow && (!approved || !current.canAlwaysAllow)) return;
+    if (allowForTask && (!approved || !current.canAllowForTask)) return;
+    if (inlineApprovalConfirmation?.requestId === requestId) inlineApprovalConfirmation = undefined;
+    pendingApprovalResolutions.add(requestId);
+    resolvedDigest = current.requestDigest;
+    targetRunId = activeRuntimeRunId;
+    dispatched = true;
+  });
+  if (!dispatched) return false;
   render();
-  void desktopBridge.resolveRuntimeApproval(requestId, approved, digest,
-    { sessionId: ownerSessionId, runId: activeRuntimeRunId, ...(alwaysAllow ? { alwaysAllow: true } : {}), ...(allowForTask ? { allowForTask: true } : {}) }).catch(error => {
+  void desktopBridge.resolveRuntimeApproval(requestId, approved, resolvedDigest, {
+    sessionId: ownerSessionId,
+    runId: targetRunId,
+    ...(alwaysAllow ? { alwaysAllow: true } : {}),
+    ...(allowForTask ? { allowForTask: true } : {})
+  }).catch((error) => {
+    failureError = error;
     try {
       withSession(ownerSessionId, () => {
         pendingApprovalResolutions.delete(requestId);
-        update(appendErrorTimelineItem(model, '审批回执', error));
+        update(appendErrorTimelineItem(model, '审批回执', failureError));
       });
     } catch { /* session closed mid-flight */ }
     scheduleRender();
   });
+  return true;
 };
 
 const openInlineApprovalConfirmation = (approval: ApprovalReadModel): void => {
@@ -5396,8 +6602,29 @@ const timelineItemHtml = (item: TimelineItem): string => {
     && (model.workspace.rootPath || !sessionController.selected()?.unboundProject)
   );
   const canPersistReportRsi = Boolean(diagnosisShortcuts.hasActionableRsi && desktopBridge.isNative());
+  const reportSkillDraft = canPersistReportRsi
+    ? buildRsiSkillDraftFromReport(item.body, diagnosisShortcuts)
+    : undefined;
+  const reportMemoryKey = canPersistReportRsi
+    ? normalizeRsiMemoryStatementKey(buildRsiMemoryProposalFromReport(item.body, diagnosisShortcuts).statement)
+    : undefined;
+  if (canPersistReportRsi) {
+    void ensureRsiCatalogHydrated();
+  }
+  const rsiUi = resolveDiagnosisReportRsiUiState(item.itemId, reportSkillDraft, reportMemoryKey);
+  const rsiSkillDisabled = rsiUi.skill === 'pending' || rsiUi.skill === 'done';
+  const rsiSkillStateAttr = rsiUi.skill !== 'idle' ? ` data-action-state="${rsiUi.skill}"` : '';
+  const rsiSkillLabel = rsiUi.skill === 'pending' ? '保存中…' : rsiUi.skill === 'done' ? '已存草稿' : '存待审 Skill';
+  const rsiMemoryDisabled = rsiUi.memory === 'pending' || rsiUi.memory === 'done';
+  const rsiMemoryStateAttr = rsiUi.memory !== 'idle' ? ` data-action-state="${rsiUi.memory}"` : '';
+  const rsiMemoryLabel = rsiUi.memory === 'pending' ? '提议中…' : rsiUi.memory === 'done' ? '已提议' : '提议记忆';
+  const noticeToneClass = rsiUi.tone ? ` is-${rsiUi.tone}` : '';
+  const rsiNoticeHtml = `<div class="timeline-artifact-notice${noticeToneClass}" data-role="diagnosis-action-status" role="status" aria-live="polite" ${rsiUi.notice ? '' : 'hidden'}><span data-role="diagnosis-action-status-text">${escapeHtml(rsiUi.notice ?? '')}</span>${rsiUi.showMemoryNav ? `<button type="button" class="timeline-artifact-inline-link" data-action="navigate" data-page="memory">前往技能与记忆</button>` : ''}</div>`;
+  const rsiIdentityAttrs = reportSkillDraft
+    ? ` data-rsi-skill-id="${escapeHtml(reportSkillDraft.skillId)}" data-rsi-skill-name="${escapeHtml(reportSkillDraft.name)}" data-rsi-memory-key="${escapeHtml(reportMemoryKey ?? '')}"`
+    : '';
   const diagnosisShortcutHtml = diagnosisShortcuts.isDiagnosisReport
-    ? `<div class="timeline-artifact-actions" aria-label="诊断报告快捷复制"><div class="timeline-artifact-row"><span class="timeline-artifact-info"><span class="timeline-artifact-label">诊断报告</span><code class="timeline-artifact-name">已脱敏可转发</code></span><span class="timeline-artifact-buttons"><button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="full" data-item-id="${escapeHtml(item.itemId)}" title="复制完整脱敏 Markdown 报告"><i data-lucide="copy" aria-hidden="true"></i><span>复制脱敏报告</span></button>${diagnosisShortcuts.shortRootCause ? `<button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="root-cause" data-item-id="${escapeHtml(item.itemId)}" title="复制手打定位结论"><i data-lucide="copy" aria-hidden="true"></i><span>复制手打定位</span></button>` : ''}${diagnosisShortcuts.shortRsi ? `<button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="rsi" data-item-id="${escapeHtml(item.itemId)}" title="复制手打 RSI 改进"><i data-lucide="copy" aria-hidden="true"></i><span>复制手打 RSI</span></button>` : ''}${canStartFixTask ? `<button class="timeline-artifact-btn" type="button" data-action="start-diagnosis-fix-task" data-item-id="${escapeHtml(item.itemId)}" title="基于本次定位结论新建修复任务"><i data-lucide="file-cog" aria-hidden="true"></i><span>新建修复任务</span></button>` : ''}${canStartRsiTask ? `<button class="timeline-artifact-btn" type="button" data-action="start-diagnosis-rsi-task" data-item-id="${escapeHtml(item.itemId)}" title="基于本次诊断新建系统性 RSI 防复发演进任务"><i data-lucide="sparkles" aria-hidden="true"></i><span>新建 RSI 演进</span></button>` : ''}${canPersistReportRsi ? `<button class="timeline-artifact-btn" type="button" data-action="propose-report-rsi-skill" data-item-id="${escapeHtml(item.itemId)}" title="保存默认停用的待审 Skill 草稿（需在技能页人工启用）"><i data-lucide="bookmark-plus" aria-hidden="true"></i><span>存待审 Skill</span></button><button class="timeline-artifact-btn" type="button" data-action="propose-report-rsi-memory" data-item-id="${escapeHtml(item.itemId)}" title="提交待人工核验的记忆提案（不会自动激活）"><i data-lucide="brain" aria-hidden="true"></i><span>提议记忆</span></button>` : ''}</span></div></div>`
+    ? `<div class="timeline-artifact-actions" data-diagnosis-actions data-item-id="${escapeHtml(item.itemId)}"${rsiIdentityAttrs} aria-label="诊断报告快捷复制"><div class="timeline-artifact-row"><span class="timeline-artifact-info"><span class="timeline-artifact-label">诊断报告</span><code class="timeline-artifact-name">已脱敏可转发</code></span><span class="timeline-artifact-buttons"><button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="full" data-item-id="${escapeHtml(item.itemId)}" title="复制完整脱敏 Markdown 报告"><i data-lucide="copy" aria-hidden="true"></i><span>复制脱敏报告</span></button>${diagnosisShortcuts.shortRootCause ? `<button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="root-cause" data-item-id="${escapeHtml(item.itemId)}" title="复制手打定位结论"><i data-lucide="copy" aria-hidden="true"></i><span>复制手打定位</span></button>` : ''}${diagnosisShortcuts.shortRsi ? `<button class="timeline-artifact-btn" type="button" data-action="copy-diagnosis-snippet" data-copy-kind="rsi" data-item-id="${escapeHtml(item.itemId)}" title="复制手打 RSI 改进"><i data-lucide="copy" aria-hidden="true"></i><span>复制手打 RSI</span></button>` : ''}${canStartFixTask ? `<button class="timeline-artifact-btn" type="button" data-action="start-diagnosis-fix-task" data-item-id="${escapeHtml(item.itemId)}" title="基于本次定位结论新建修复任务"><i data-lucide="file-cog" aria-hidden="true"></i><span>新建修复任务</span></button>` : ''}${canStartRsiTask ? `<button class="timeline-artifact-btn" type="button" data-action="start-diagnosis-rsi-task" data-item-id="${escapeHtml(item.itemId)}" title="基于本次诊断新建系统性 RSI 防复发演进任务"><i data-lucide="sparkles" aria-hidden="true"></i><span>新建 RSI 演进</span></button>` : ''}${canPersistReportRsi ? `<button class="timeline-artifact-btn" type="button" data-action="propose-report-rsi-skill" data-item-id="${escapeHtml(item.itemId)}"${rsiSkillStateAttr} aria-busy="${rsiUi.skill === 'pending' ? 'true' : 'false'}" ${rsiSkillDisabled ? 'disabled' : ''} title="保存默认停用的待审 Skill 草稿（需在技能页人工启用）"><i data-lucide="bookmark-plus" aria-hidden="true"></i><span>${rsiSkillLabel}</span></button><button class="timeline-artifact-btn" type="button" data-action="propose-report-rsi-memory" data-item-id="${escapeHtml(item.itemId)}"${rsiMemoryStateAttr} aria-busy="${rsiUi.memory === 'pending' ? 'true' : 'false'}" ${rsiMemoryDisabled ? 'disabled' : ''} title="提交待人工核验的记忆提案（不会自动激活）"><i data-lucide="brain" aria-hidden="true"></i><span>${rsiMemoryLabel}</span></button>` : ''}</span></div>${canPersistReportRsi ? rsiNoticeHtml : ''}</div>`
     : '';
   const runToolItems = isCompletedAgent && item.runId
     ? model.timeline.filter((candidate) => candidate.runId === item.runId && !candidate.thinking && Boolean(candidate.toolName))
@@ -5534,8 +6761,8 @@ const timelineEntryHtml = (entry: TimelineRenderEntry): string => {
 };
 
 const historyIcons = (root: ParentNode): void => createIcons({ icons: {
-  Bot, Brain, UserRound, CircleAlert, Check, CheckCircle2, Copy, TerminalSquare, SquareTerminal: TerminalSquare, File, Folder,
-  ShieldCheck, LoaderCircle, History, ImagePlus, ChevronDown, ChevronRight, ArrowLeft, FolderOpen, MessageSquare,
+  Bot, Brain, UserRound, CircleAlert, Check, CheckCircle2, CircleCheck: CheckCircle2, Copy, TerminalSquare, SquareTerminal: TerminalSquare, File, Folder,
+  ShieldCheck, LoaderCircle, History, ImagePlus, ChevronDown, ChevronRight, ArrowLeft, FolderOpen, GitBranch, MessageSquare,
   XCircle, Cpu, FileCog, PanelRight, Gauge, HeartPulse, ListTree, LayoutDashboard, RotateCcw, Square,
   RotateCcwClock: History, Database, Settings, Archive, Plus, Search, Send, Waypoints
 } }, root);
@@ -5764,7 +6991,7 @@ const threadRowMeta = (thread: HarnessReadModel['threads'][number]): string => {
     executing,
     settling,
     liveParts: sessionThreadStatusParts(session),
-    relativeTime: formatRelativeThreadTime(thread.updatedAtMs || thread.createdAtMs, hostClock.now()),
+    relativeTime: formatRelativeThreadTime(threadActivityAtMs(thread, session), hostClock.now()),
   });
 };
 /** Project groups that hold the selected or a running session stay expanded. */
@@ -5776,31 +7003,29 @@ const liveSessionProjectIds = (): Set<string> => {
   }
   return ids;
 };
-/** A live session of an already saved task keeps that task's creation time.
- * Using the moment the in-memory session was opened would jump the row to the
- * top on every click. */
-const sessionListCreatedAtMs = (session: TaskSession): number => {
+/** A live session of an already saved task uses that task's latest activity
+ * time (combined with any in-flight message activity) so opening an older
+ * task never jumps it to the top, while sending a new message moves it up. */
+const sessionListActivityAtMs = (session: TaskSession): number => {
   const boundId = sessionBoundThreadId(session);
   const thread = boundId
     ? model.threads.find((item) => item.id === boundId) ?? session.model.threads.find((item) => item.id === boundId)
     : undefined;
-  const createdAtMs = thread?.createdAtMs;
-  return typeof createdAtMs === 'number' && Number.isFinite(createdAtMs) && createdAtMs > 0
-    ? createdAtMs
-    : session.createdAtMs;
+  return sessionActivityAtMs(session, thread);
 };
 const projectThreadsHtml = (group: ProjectGroup): string => {
-  // Newest-created task first: a task created later always renders above older
-  // rows, regardless of whether it is a live session or a restored thread.
+  // Most recently active task first: receiving a new message moves the row
+  // above older tasks, regardless of whether it is a live session or thread.
   const rows = newestTaskFirst([
-    ...groupSessions(group).map((session) => ({ createdAtMs: sessionListCreatedAtMs(session), sortId: `session:${session.clientSessionId}`, html: sessionRowHtml(session) })),
+    ...groupSessions(group).map((session) => ({ sortAtMs: sessionListActivityAtMs(session), createdAtMs: session.createdAtMs, sortId: `session:${session.clientSessionId}`, html: sessionRowHtml(session) })),
     ...group.threads.map((thread) => {
+      const boundSession = sessionController.sessionForThread(thread.id);
       const displayTitle = normalizeDisplayTaskTitle(thread.title, '未命名会话');
-      return { createdAtMs: thread.createdAtMs, sortId: `thread:${thread.id}`, html: `<div class="project-thread-item" data-key="thread:${escapeHtml(thread.id)}"><button class="thread-row project-thread-row ${thread.id === model.activeThreadId ? 'active' : ''}" type="button" data-action="select-thread" data-thread-id="${escapeHtml(thread.id)}" aria-current="${thread.id === model.activeThreadId}">
+      return { sortAtMs: threadActivityAtMs(thread, boundSession), createdAtMs: thread.createdAtMs, sortId: `thread:${thread.id}`, html: `<div class="project-thread-item" data-key="thread:${escapeHtml(thread.id)}"><button class="thread-row project-thread-row ${thread.id === model.activeThreadId ? 'active' : ''}" type="button" data-action="select-thread" data-thread-id="${escapeHtml(thread.id)}" aria-current="${thread.id === model.activeThreadId}">
     ${threadAttentionHtml(thread)}
     <span class="thread-title" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
     <span class="thread-meta">${escapeHtml(threadRowMeta(thread))}</span>
-  </button><button class="thread-archive-button" type="button" data-action="archive-thread" data-thread-id="${escapeHtml(thread.id)}" ${threadArchiveBlocked(thread.id) ? 'disabled' : ''} title="${threadArchiveBlocked(thread.id) ? '任务结束后可归档' : '归档会话（历史内容保留）'}" aria-label="归档会话：${escapeHtml(displayTitle)}"><i data-lucide="archive" aria-hidden="true"></i></button></div>` };
+  </button><div class="project-thread-actions"><button class="thread-project-button" type="button" data-action="change-thread-project" data-thread-id="${escapeHtml(thread.id)}" ${threadProjectChangeBlocked(thread.id) ? 'disabled' : ''} title="${threadProjectChangeBlocked(thread.id) ? '请等待当前运行中的任务结束后再修改项目' : '修改所属项目'}" aria-label="修改所属项目：${escapeHtml(displayTitle)}"><i data-lucide="folder-open" aria-hidden="true"></i></button><button class="thread-archive-button" type="button" data-action="archive-thread" data-thread-id="${escapeHtml(thread.id)}" ${threadArchiveBlocked(thread.id) ? 'disabled' : ''} title="${threadArchiveBlocked(thread.id) ? '任务结束后可归档' : '归档会话（历史内容保留）'}" aria-label="归档会话：${escapeHtml(displayTitle)}"><i data-lucide="archive" aria-hidden="true"></i></button></div></div>` };
     })
   ]).map((entry) => entry.html);
   return `<div class="project-thread-list">
@@ -5845,6 +7070,7 @@ const renderProjectThreadList = (): string => {
 const threadListInputs = new WeakMap<HTMLElement, { threads: HarnessReadModel['threads']; activeId?: string; catalogKey: string; expansionKey: string; sessionKey: string; attentionKey: string; summaryReady: boolean }>();
 const updateThreadList = (): void => {
   patchLiveRegion(app.querySelector('[data-archive-navigation]'), [threadArchives, projectArchives, threadArchiveNotice, activePage], renderArchiveNotice);
+  updateSuperagentRail();
   const list = app.querySelector<HTMLElement>('[data-region="thread-list"]');
   if (!list) return;
   const navigationRail = app.querySelector<HTMLElement>('.navigation-rail');
@@ -5859,7 +7085,7 @@ const updateThreadList = (): void => {
   const open = openConversation();
   const attentionKey = `${activePage}:${settingsVisible ? 1 : 0}:${open.threadId ?? ''}:${open.sessionId ?? ''}:${[...unseenTaskIds].sort().join(',')}`;
   const sessionKey = `${sessionController.selectedId}::${[...sessionController.sessions.values()].map((session) =>
-    `${session.clientSessionId}:${session.running ? 1 : 0}:${session.taskProgressMessage}:${sessionController.pendingApprovalCount(session)}:${sessionBoundThreadId(session) ?? ''}:${sessionProjectId(session)}:${session.model.activeRun?.state ?? ''}:${session.imageAttachments.length}:${session.model.activeRun?.title ?? session.lastSubmitReceipt?.prompt ?? sessionDraftText(session)}`).join('|')}`;
+    `${session.clientSessionId}:${session.running ? 1 : 0}:${session.taskProgressMessage}:${sessionController.pendingApprovalCount(session)}:${sessionBoundThreadId(session) ?? ''}:${sessionProjectId(session)}:${session.model.activeRun?.state ?? ''}:${session.imageAttachments.length}:${session.model.activeRun?.title ?? session.lastSubmitReceipt?.prompt ?? sessionDraftText(session)}:${sessionLatestMessageAtMs(session)}`).join('|')}`;
   if (previous?.threads === model.threads && previous.activeId === model.activeThreadId && previous.catalogKey === catalogKey && previous.expansionKey === expansionKey && previous.sessionKey === sessionKey && previous.attentionKey === attentionKey && previous.summaryReady === projectThreadsSummaryReady) return;
   const scrollTop = list.scrollTop;
   threadListInputs.set(list, { threads: model.threads, activeId: model.activeThreadId, catalogKey, expansionKey, sessionKey, attentionKey, summaryReady: projectThreadsSummaryReady });
@@ -5914,6 +7140,7 @@ const toggleProjectExpansion = (header: HTMLElement): void => {
 
 let persistedNavigation = savedNavigation;
 const persistNavigation = (): void => {
+  setActivePage(activePage);
   const value = JSON.stringify({ page: activePage, threadId: model.activeThreadId ?? null,
     runId: model.activeRun?.runId ?? null, workspacePath: model.workspace.currentPath ?? null, scrollTop: transcriptScrollTop });
   if (value === persistedNavigation) return;
@@ -5926,6 +7153,7 @@ const renderPrimaryNavigation = (): string => `
           ${([
             ['workbench', 'layout-dashboard', '任务对话', '提需求、看回答'],
             ['schedules', 'calendar-clock', '定时任务', '自动周期执行任务'],
+            ['superagent', 'git-branch', '超级智能体', 'Router/Worker 并发沙箱'],
             ['runs', 'history', '历史任务', '查找过去的任务'],
             ['workspace', 'list-tree', '项目文件', '浏览文件内容'],
             ['memory', 'file', '技能与记忆', '想看时再打开'],
@@ -6179,14 +7407,46 @@ const renderContextContent = (): string => {
 const setTextIfChanged = (element: Node | null, text: string): void => {
   if (element && element.textContent !== text) element.textContent = text;
 };
+const isSuperagentComposerRouting = (): boolean =>
+  shouldRouteBottomComposerToSuperagent({
+    superagentDefaultMode,
+    hasActiveClarification: Boolean(activeClarification())
+  });
+const superagentModePillTitle = (): string => superagentDefaultMode
+  ? '已开启：底部发送默认走超级智能体并发建单（点击切回普通对话）'
+  : '点击开启：让底部发送默认走超级智能体并发建单';
+const renderSuperagentModePill = (): string =>
+  `<button type="button" id="superagent-mode-composer" class="superagent-mode-pill ${superagentDefaultMode ? 'is-on' : ''}" data-action="toggle-superagent-default" aria-pressed="${superagentDefaultMode}" title="${escapeHtml(superagentModePillTitle())}"><i data-lucide="zap"></i><span data-superagent-mode-label>${escapeHtml(SUPERAGENT_COMPOSER_PILL_LABEL)}</span></button>`;
+const currentComposerPlaceholder = (): string => {
+  if (activeClarification()) return '回答上面的问题。发送后当前任务会继续。';
+  if (isSuperagentComposerRouting()) {
+    const targetThread = resolveBottomComposerSuperagentThreadKey({
+      activePage,
+      selectedThreadKey: superagentSelectedThreadKey
+    });
+    return targetThread ? SUPERAGENT_COMPOSER_PASSTHROUGH_PLACEHOLDER(targetThread) : SUPERAGENT_COMPOSER_PLACEHOLDER;
+  }
+  if (showLiveTaskCopy()) return '可以继续补充：点「插队」立即注入当前任务，点「发送」在任务结束后继续。';
+  return model.composer.placeholder;
+};
 const refreshModeControls = (): void => {
   const version = app.querySelector<HTMLElement>('.version-label');
   setTextIfChanged(version, `v${model.runtime.version}`);
   const { loading, saving, error } = accessController.state;
   const full = accessController.mode === 'FULL_ACCESS';
   const busy = loading || saving || !desktopBridge.isNative();
+  const saRouting = isSuperagentComposerRouting();
   const note = app.querySelector<HTMLElement>('.composer-note');
-  setTextIfChanged(note, full ? ACCESS_COMPOSER_NOTE_ON : '执行命令或修改文件前，会先询问你是否同意。');
+  if (saRouting) {
+    setTextIfChanged(note, SUPERAGENT_COMPOSER_NOTE);
+  } else {
+    setTextIfChanged(note, full ? ACCESS_COMPOSER_NOTE_ON : '执行命令或修改文件前，会先询问你是否同意。');
+  }
+  app.querySelectorAll<HTMLElement>('[data-action="toggle-superagent-default"]').forEach((button) => {
+    button.classList.toggle('is-on', superagentDefaultMode);
+    button.setAttribute('aria-pressed', String(superagentDefaultMode));
+    button.title = superagentModePillTitle();
+  });
   app.querySelectorAll<HTMLElement>('[data-action="access-mode"]').forEach((button) => {
     setTextIfChanged(button, full ? ACCESS_PILL_ON : ACCESS_PILL_OFF);
     button.classList.toggle('is-on', full);
@@ -6264,9 +7524,8 @@ const renderHistoryView = (timelineItems = model.timeline): void => {
   const region = app.querySelector<HTMLElement>('[data-region="conversation"]');
   if (!region) return;
   syncFunctionArea();
-  app.querySelectorAll<HTMLElement>('[data-action="navigate"]').forEach((button) => {
-    button.classList.toggle('active', button.dataset.page === activePage);
-  });
+  syncActivePageChrome();
+  syncCellsSessionBanner();
   if (!settingsVisible) {
     app.querySelector('.settings-backdrop')?.remove();
     const shell = app.querySelector<HTMLElement>('.app-shell');
@@ -6575,8 +7834,7 @@ const taskContinuationPrompt = (): string | undefined => {
 };
 
 const focusTaskSection = (selector: string): void => {
-  activePage = 'workbench';
-  localStorage.setItem('hmcodex.activePage', 'workbench');
+  setActivePage('workbench');
   contextVisible = true;
   transcriptStick = false;
   render();
@@ -7228,6 +8486,10 @@ function attachLiveTimeline(container: HTMLElement): void {
     parkedLiveTimelines.delete(sessionController.selectedId);
     if (!parked.isMountedIn(humanHost)) parked.retarget(humanHost);
     liveTimeline = { container, human: parked, source: undefined, focus: undefined };
+    syncDiagnosisReportRsiDom();
+    if (humanHost.querySelector('[data-diagnosis-actions]')) {
+      void ensureRsiCatalogHydrated();
+    }
     return;
   }
   if (!liveTimeline || liveTimeline.container !== container || !liveTimeline.human.isMountedIn(humanHost)) {
@@ -7399,17 +8661,15 @@ const renderRunControls = (): void => {
   refreshModeControls();
   patchLiveRegion(app.querySelector('.run-status'), [model.activeRun?.state, taskProgressMessage, activeClarification()?.requestId ?? '', activeClarification()?.submitting ?? false], () => renderRunStatusHtml());
   const waiting = activeClarification();
+  const saRouting = isSuperagentComposerRouting();
+  const composerLocked = saRouting ? (workspaceChanging || superagentBusy) : composerInputLocked();
   const clarificationHost = app.querySelector<HTMLElement>('[data-clarification-host]');
   const clarificationCard = waiting ? clarificationCardHtml(waiting, escapeHtml) : '';
   if (clarificationHost && clarificationHost.innerHTML !== clarificationCard) clarificationHost.innerHTML = clarificationCard;
   const composer = app.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
   if (composer) {
-    setDisabledIfChanged(composer, composerInputLocked());
-    const placeholder = waiting
-      ? '回答上面的问题。发送后当前任务会继续。'
-      : showLiveTaskCopy()
-        ? '可以继续补充：点「插队」立即注入当前任务，点「发送」在任务结束后继续。'
-        : model.composer.placeholder;
+    setDisabledIfChanged(composer, composerLocked);
+    const placeholder = currentComposerPlaceholder();
     if (composer.placeholder !== placeholder) composer.placeholder = placeholder;
   }
   const stop = app.querySelector<HTMLButtonElement>('.composer-stop');
@@ -7418,15 +8678,17 @@ const renderRunControls = (): void => {
     setDisabledIfChanged(button, liveTaskRunning() || composerInputLocked());
   });
   const steer = app.querySelector<HTMLButtonElement>('.composer-steer');
-  const canSteerNow = (running || liveTaskRunning()) && !waiting;
+  const canSteerNow = (running || liveTaskRunning()) && !waiting && !saRouting;
   if (steer) {
     steer.hidden = !canSteerNow;
     setDisabledIfChanged(steer, !canSteerNow || composerInputLocked());
   }
   const send = app.querySelector<HTMLButtonElement>('.send-button');
   if (send) {
-    setDisabledIfChanged(send, composerInputLocked());
-    send.title = workspaceChanging ? '目录切换中，请稍候' : waiting ? '发送回答并继续当前任务' : showLiveTaskCopy() ? '发送后会在当前任务结束后继续' : '发送任务';
+    setDisabledIfChanged(send, composerLocked);
+    send.title = saRouting
+      ? (workspaceChanging ? '目录切换中，请稍候' : superagentBusy ? '正在投递到超级智能体…' : '投递到超级智能体 Router')
+      : (workspaceChanging ? '目录切换中，请稍候' : waiting ? '发送回答并继续当前任务' : showLiveTaskCopy() ? '发送后会在当前任务结束后继续' : '发送任务');
   }
   syncComposerAttachments();
   syncComposerModelPicker();
@@ -7449,11 +8711,15 @@ const refreshConversationTitle = (): void => {
   setTextIfChanged(heading, title);
   if (heading.title !== title) heading.title = title;
 };
-const composerProjectEditable = (): boolean => !model.activeThreadId;
-const composerProjectDisabled = (): boolean =>
-  running || liveTaskRunning() || (workspaceChanging && !sessionWorkspaceSyncInFlight);
+const composerProjectEditable = (): boolean => true;
+const composerProjectDisabled = (): boolean => model.activeThreadId
+  ? threadProjectChangeBlocked(model.activeThreadId)
+  : (running || liveTaskRunning() || (workspaceChanging && !sessionWorkspaceSyncInFlight));
+const composerProjectTitle = (): string => model.activeThreadId
+  ? (composerProjectDisabled() ? '请等待当前运行中的任务结束后再修改项目' : '点击修改当前任务所属项目')
+  : '点击切换新任务的项目';
 const renderComposerProjectControl = (workspaceTitle: string): string => composerProjectEditable()
-  ? `<button class="composer-project composer-project-button" type="button" data-action="open-project-picker" title="点击切换新任务的项目" aria-label="切换项目：${escapeHtml(workspaceTitle)}" ${composerProjectDisabled() ? 'disabled' : ''}><i data-lucide="folder"></i><span data-composer-project-label>${escapeHtml(workspaceTitle)}</span><i data-lucide="chevron-down"></i></button>`
+  ? `<button class="composer-project composer-project-button" type="button" data-action="open-project-picker" title="${escapeHtml(composerProjectTitle())}" aria-label="切换项目：${escapeHtml(workspaceTitle)}" ${composerProjectDisabled() ? 'disabled' : ''}><i data-lucide="folder"></i><span data-composer-project-label>${escapeHtml(workspaceTitle)}</span><i data-lucide="chevron-down"></i></button>`
   : `<span class="composer-project" data-composer-project-label>${escapeHtml(workspaceTitle)}</span>`;
 
 const refreshWorkspaceChrome = (): void => {
@@ -7480,6 +8746,7 @@ const refreshWorkspaceChrome = (): void => {
       setTextIfChanged(composerProjectLabel, workspaceTitle);
       if (existing instanceof HTMLButtonElement) {
         existing.setAttribute('aria-label', `切换项目：${workspaceTitle}`);
+        existing.title = composerProjectTitle();
         existing.disabled = composerProjectDisabled();
       }
     }
@@ -7501,6 +8768,32 @@ const syncFunctionArea = (): void => {
   button.title = label;
   button.setAttribute('aria-label', label);
   button.setAttribute('aria-expanded', String(contextVisible));
+};
+
+const syncActivePageChrome = (): void => {
+  const shell = app.querySelector<HTMLElement>('.app-shell');
+  if (shell && shell.dataset.activePage !== activePage) {
+    shell.dataset.activePage = activePage;
+  }
+  const railPages: ReadonlyArray<readonly [string, string]> = [
+    ['[data-action="open-schedules"]', 'schedules'],
+    ['[data-action="open-superagent"]', 'superagent'],
+    ['[data-action="open-bothub"]', 'bothub']
+  ];
+  for (const [selector, page] of railPages) {
+    const button = app.querySelector<HTMLElement>(selector);
+    if (!button) continue;
+    const isActive = activePage === page;
+    button.classList.toggle('active', isActive);
+    if (isActive) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  }
+  app.querySelectorAll<HTMLElement>('[data-action="navigate"]').forEach((button) => {
+    const isActive = button.dataset.page === activePage;
+    button.classList.toggle('active', isActive);
+    if (isActive) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  });
 };
 
 const renderSubAgentsPanel = (): string => {
@@ -7681,6 +8974,7 @@ const renderLiveView = (): void => {
   const connection = app.querySelector<HTMLElement>('.connection-status');
   if (connection) connection.className = `connection-status ${model.connection.state === 'READY' ? 'status-ready' : model.connection.state === 'ERROR' ? 'status-error' : 'status-waiting'}`;
   syncFunctionArea();
+  syncActivePageChrome();
   updateThreadList();
   // The context drawer is hidden by default. Avoid rebuilding its large governance
   // subtree on every streaming delta; it is refreshed when opened and while visible.
@@ -7698,6 +8992,7 @@ const renderSecondaryPageLive = (): void => {
   const connection = app.querySelector<HTMLElement>('.connection-status');
   if (connection) connection.className = `connection-status ${model.connection.state === 'READY' ? 'status-ready' : model.connection.state === 'ERROR' ? 'status-error' : 'status-waiting'}`;
   syncFunctionArea();
+  syncActivePageChrome();
   updateThreadList();
   if (contextVisible) patchContextPanel(app.querySelector('.context-panel'), contextPanelInputs(), renderContextContent);
   const conversation = app.querySelector<HTMLElement>('[data-region="conversation"]');
@@ -7708,6 +9003,10 @@ const renderSecondaryPageLive = (): void => {
         ? [activePage, model.memories, model.dreamRuns, model.runtime.dreamMaintenance, dreamMaintenanceUserStopped, dreamMaintenanceAutoStartFailed, dreamMaintenanceStarting, memoryPage, memoryRecordPage, memoryEditState, memoryEditError, governanceReadFailed, memoryActionError, governanceActionNotice, memoryListLoading, memoryListError, customSkills, builtinSkills, skillListLoading, skillListError, skillFormOpen, skillEditId, skillFormBusy, skillFormNotice, skillFormError]
         : activePage === 'schedules'
           ? [activePage, schedulesList, schedulesLoading, schedulesBusy, schedulesError, schedulesNotice, scheduleFormOpen, scheduleDraft, scheduleFormError, [...scheduleExpandedHistoryIds].sort().join(','), projectCatalog.length]
+        : activePage === 'superagent'
+          ? [activePage, superagentConfig, superagentCounts, superagentTickets, superagentThreads, superagentDecisions, superagentWatchdogEvents, superagentLoading, superagentBusy, superagentError, superagentNotice, superagentLastRouteBadge, superagentSelectedThreadKey, superagentComposerText, superagentSelectedWorkspace, superagentAllowedPathsText, superagentInspectedTicketId, superagentConfigOpen, superagentConfigDraft, projectCatalog.length]
+        : activePage === 'bothub'
+          ? [activePage, bothubCounts, bothubBots, bothubRooms, bothubSelectedRoomId, bothubMessages, bothubRoutines, bothubSpaces, bothubCheckins, bothubPacts, bothubMemories, bothubLoading, bothubBusy, bothubError, bothubNotice, bothubComposerText, bothubSideTab, bothubNewRoomOpen, bothubNewBotOpen, bothubTargetKind, bothubSelectedBotId, bothubPrimaryBotId, bothubRosterQuery, bothubInspectorOpen, bothubInspectorTab, bothubComposerMode, bothubConfirmDeleteBotId]
         : activePage === 'workspace'
           ? [activePage, model.workspace, running, workspaceChanging, executionRecords, model.processVerification, lastRecovery]
           : activePage === 'runs'
@@ -7716,6 +9015,8 @@ const renderSecondaryPageLive = (): void => {
     patchLiveRegion(conversation, pageInputs, () =>
       activePage === 'runs' ? renderRunsPage()
       : activePage === 'schedules' ? renderSchedulesView()
+      : activePage === 'superagent' ? renderSuperagentView()
+      : activePage === 'bothub' ? renderBothubView()
       : activePage === 'diagnostics' ? renderDiagnosticsPage()
       : activePage === 'workspace' ? renderWorkspacePage()
       : activePage === 'memory' ? renderMemoryPage()
@@ -7732,6 +9033,7 @@ const render = (): void => {
   if (promptError) { promptError.hidden = !composerPromptError; promptError.textContent = composerPromptError; }
   app.querySelectorAll<HTMLDetailsElement>('details[data-disclosure-id]').forEach(detail => contextDisclosureState.set(detail.dataset.disclosureId!, detail.open));
   if (historyView && activePage === 'workbench' && !model.activeRun && !settingsVisible
+    && Boolean(app.querySelector('.app-shell'))
     && !projectPickerVisible && !projectNameDialog && !projectEditDialog && !taskDiagnosisVisible && !app.querySelector('.project-picker-backdrop')) {
     renderHistoryView();
     return;
@@ -7770,7 +9072,8 @@ const render = (): void => {
   const openTaskTitle = conversationTitle();
   // Read-only is an execution policy, not an input lock. A live task also
   // keeps the box open: the message waits and runs after the current one.
-  const canCompose = !composerInputLocked();
+  const saRouting = isSuperagentComposerRouting();
+  const canCompose = saRouting ? !(workspaceChanging || superagentBusy) : !composerInputLocked();
   const canSend = canCompose;
   const taskRunning = liveTaskRunning();
 
@@ -7800,6 +9103,17 @@ const render = (): void => {
             return '';
           })()}
         </button>
+        <button class="nav-item rail-superagent ${activePage === 'superagent' ? 'active' : ''}" type="button" data-action="open-superagent" title="DeepSeek SuperAgent 并发 Router/Worker 控制台" ${activePage === 'superagent' ? 'aria-current="page"' : ''}>
+          <i data-lucide="git-branch"></i>
+          <span>超级智能体</span>
+          <span class="rail-superagent-count-host" data-region="superagent-count">${renderSuperagentAttentionBadge()}</span>
+        </button>
+        <button class="nav-item rail-bothub ${activePage === 'bothub' ? 'active' : ''}" type="button" data-action="open-bothub" title="Grok Bot / OpenAI Dot / Meta Muse 常驻智能体与多人多 Bot 群聊" ${activePage === 'bothub' ? 'aria-current="page"' : ''}>
+          <i data-lucide="message-square"></i>
+          <span>智能体与群聊</span>
+          ${countBothubPendingCheckins(bothubCheckins) > 0 ? `<em class="nav-count" data-bothub-count>${countBothubPendingCheckins(bothubCheckins)}</em>` : ''}
+        </button>
+        <div class="rail-superagent-completed-host" data-region="superagent-completed">${renderRailSuperagentCompleted()}</div>
 
         <div class="nav-section-heading"><button class="project-section-toggle" type="button" data-action="toggle-project-section" aria-expanded="${!projectsSectionCollapsed}"><span class="nav-section-label">项目</span><i data-lucide="${projectsSectionCollapsed ? 'chevron-right' : 'chevron-down'}"></i></button><button class="icon-button small" type="button" data-action="add-project" title="添加项目" aria-label="添加项目"><i data-lucide="plus"></i></button></div>
         <div class="thread-list project-list ${projectsSectionCollapsed ? 'project-list-collapsed' : ''}" data-region="thread-list" ${projectsSectionCollapsed ? 'hidden' : ''}>
@@ -7839,7 +9153,7 @@ const render = (): void => {
 
         <section class="transcript" aria-label="任务时间线" tabindex="0">
           <div class="transcript-inner" data-region="conversation">
-            ${activePage === 'runs' ? renderRunsPage() : activePage === 'schedules' ? renderSchedulesView() : activePage === 'diagnostics' ? renderDiagnosticsPage() : activePage === 'workspace' ? renderWorkspacePage() : activePage === 'memory' ? renderMemoryPage() : activePage === 'safety' ? renderSafetyPage() : activePage !== 'workbench' ? renderPageStatus(activePage) : ''}
+            ${activePage === 'runs' ? renderRunsPage() : activePage === 'schedules' ? renderSchedulesView() : activePage === 'superagent' ? renderSuperagentView() : activePage === 'bothub' ? renderBothubView() : activePage === 'diagnostics' ? renderDiagnosticsPage() : activePage === 'workspace' ? renderWorkspacePage() : activePage === 'memory' ? renderMemoryPage() : activePage === 'safety' ? renderSafetyPage() : activePage !== 'workbench' ? renderPageStatus(activePage) : ''}
             ${activePage === 'workbench' ? `
             <div data-live-workbench>
               <div class="live-region" data-live-region="route-notice"></div>
@@ -7859,25 +9173,26 @@ const render = (): void => {
             <div data-approval-banner-host>${approvalBannerHtml()}</div>
             <div data-clarification-host>${activeClarification() ? clarificationCardHtml(activeClarification()!, escapeHtml) : ''}</div>
             <div class="composer-attachments" data-composer-attachments ${selectedImageAttachments().length ? '' : 'hidden'}>${renderComposerAttachmentsInnerHtml(selectedImageAttachments())}</div>
-            <textarea name="prompt" rows="2" aria-describedby="composer-prompt-error" placeholder="${escapeHtml(activeClarification() ? '回答上面的问题。发送后当前任务会继续。' : showLiveTaskCopy() ? '可以继续补充：点「插队」立即注入当前任务，点「发送」在任务结束后继续。' : model.composer.placeholder)}" ${canCompose ? '' : 'disabled'}></textarea>
+            <textarea name="prompt" rows="2" aria-describedby="composer-prompt-error" placeholder="${escapeHtml(currentComposerPlaceholder())}" ${canCompose ? '' : 'disabled'}></textarea>
             <div class="composer-bottom">
               <div class="composer-context">
                 ${renderComposerProjectControl(workspaceTitle)}${renderComposerModelPicker()}${renderComposerReasoningPicker()}
                 ${accessControls.buttonHTML('access-mode-composer')}
+                ${renderSuperagentModePill()}
               </div>
               <div class="composer-actions">
                 <input type="file" data-role="composer-image-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
                 <button class="composer-attach-button" type="button" data-action="attach-image" ${canSend ? '' : 'disabled'} title="添加或粘贴图片（Ctrl+V）" aria-label="添加图片"><i data-lucide="image-plus"></i><span>图片</span></button>
                 <button class="stop-button composer-stop" type="button" data-action="cancel-run" ${taskRunning ? '' : 'disabled'} title="${taskRunning ? '取消任务' : '当前没有运行中的任务'}" aria-label="取消任务"><i data-lucide="square"></i><span>取消任务</span></button>
-                <button class="composer-steer" type="button" data-action="steer-run" ${taskRunning && !activeClarification() ? '' : 'hidden'} ${canSend && taskRunning && !activeClarification() ? '' : 'disabled'} title="立即插队注入当前运行中的任务（下一轮模型调用前生效）" aria-label="插队"><i data-lucide="waypoints"></i><span>插队</span></button>
-                <button class="send-button" type="submit" ${canSend ? '' : 'disabled'} title="${workspaceChanging ? '目录切换中，请稍候' : activeClarification() ? '发送回答并继续当前任务' : taskRunning ? '发送后会在当前任务结束后继续' : '发送任务'}"><i data-lucide="send"></i><span>发送</span></button>
+                <button class="composer-steer" type="button" data-action="steer-run" ${taskRunning && !activeClarification() && !saRouting ? '' : 'hidden'} ${canSend && taskRunning && !activeClarification() && !saRouting ? '' : 'disabled'} title="立即插队注入当前运行中的任务（下一轮模型调用前生效）" aria-label="插队"><i data-lucide="waypoints"></i><span>插队</span></button>
+                <button class="send-button" type="submit" ${canSend ? '' : 'disabled'} title="${saRouting ? (workspaceChanging ? '目录切换中，请稍候' : superagentBusy ? '正在投递到超级智能体…' : '投递到超级智能体 Router') : (workspaceChanging ? '目录切换中，请稍候' : activeClarification() ? '发送回答并继续当前任务' : taskRunning ? '发送后会在当前任务结束后继续' : '发送任务')}"><i data-lucide="send"></i><span>发送</span></button>
               </div>
             </div>
           </form>
           <p id="composer-prompt-error" role="alert" class="settings-message settings-message-error" ${composerPromptError ? '' : 'hidden'}>${escapeHtml(composerPromptError)}</p>
           <div class="composer-footer-line">
             <div class="composer-cache" data-model-cache="composer" role="status" aria-label="缓存命中率">${renderComposerCache()}</div>
-            <p class="composer-note">${queuedFollowUpCount() ? `已排队 ${queuedFollowUpCount()} 条，当前任务结束后继续。` : accessController.mode === 'FULL_ACCESS' ? '允许完全访问 · 极高危操作仍需确认' : '执行命令或修改文件前，会先询问你是否同意。'}</p>
+            <p class="composer-note">${saRouting ? SUPERAGENT_COMPOSER_NOTE : queuedFollowUpCount() ? `已排队 ${queuedFollowUpCount()} 条，当前任务结束后继续。` : accessController.mode === 'FULL_ACCESS' ? '允许完全访问 · 极高危操作仍需确认' : '执行命令或修改文件前，会先询问你是否同意。'}</p>
           </div>
         </footer>
       </main>
@@ -7934,17 +9249,21 @@ const render = (): void => {
       CalendarClock,
       Check,
       CheckCircle2,
+      CircleCheck: CheckCircle2,
       ChevronDown,
       ChevronRight,
       CircleAlert,
       Copy,
       Cpu,
       Database,
+      Eye,
+      EyeOff,
       File,
       FileCog,
       Folder,
       FolderOpen,
       Gauge,
+      GitBranch,
       HeartPulse,
       History,
       ImagePlus,
@@ -7971,7 +9290,8 @@ const render = (): void => {
       SquareTerminal: TerminalSquare,
       UserRound,
       Waypoints,
-      XCircle
+      XCircle,
+      Zap
     }
   });
   syncMemoryActionControls();
@@ -8178,6 +9498,11 @@ const refreshDashboard = async (options: DashboardRefreshOptions = {}): Promise<
         timeline: removeDeletedRunTimeline(timeline, [...deletedRuntimeRunIds]),
         projectionVersion: dashboard.projection?.projectionVersion ?? model.projectionVersion + 1
       }, { coalesce: options.startup });
+      if (Array.isArray(dashboard.memories)) {
+        persistRsiLedger(reconcileRsiLedgerWithMemories(rsiPersistedLedger, dashboard.memories));
+        syncDiagnosisReportRsiDom();
+        if (taskDiagnosisVisible) syncTaskDiagnosisPreview();
+      }
     } catch (error) {
       update(appendErrorTimelineItem(model, '启动状态', error));
     }
@@ -8201,7 +9526,10 @@ const refreshMemoryList = async (): Promise<void> => {
     const memories = await desktopBridge.listMemories();
     if (seq !== memoryListSeq) return;
     memoryListLoading = false;
+    persistRsiLedger(reconcileRsiLedgerWithMemories(rsiPersistedLedger, memories));
     update({ ...model, memories });
+    syncDiagnosisReportRsiDom();
+    if (taskDiagnosisVisible) syncTaskDiagnosisPreview();
   } catch (error) {
     if (seq !== memoryListSeq) return;
     memoryListLoading = false;
@@ -8223,6 +9551,9 @@ const refreshSkillList = async (): Promise<void> => {
     skillListLoading = false;
     customSkills = skills.filter((item) => item.source === 'user');
     builtinSkills = skills.filter((item) => item.source === 'builtin');
+    persistRsiLedger(reconcileRsiLedgerWithSkills(rsiPersistedLedger, skills));
+    syncDiagnosisReportRsiDom();
+    if (taskDiagnosisVisible) syncTaskDiagnosisPreview();
     if (activePage === 'memory') renderWithFallback();
   } catch (error) {
     if (seq !== skillListSeq) return;
@@ -8293,6 +9624,414 @@ const renderSchedulesView = (): string => renderSchedulesPage({
   projects: scheduleProjectOptions(),
   availableModels: availableScheduleModels()
 });
+
+const superagentTicketSignature = (tickets: RuntimeSuperagentTicket[]): string =>
+  tickets.map((t) => `${t.ticketId}:${t.status}:${t.updatedAtMs}`).join('|');
+
+const renderSuperagentAttentionBadge = (): string => {
+  const attention = countSuperagentAttentionTickets(superagentTickets);
+  return attention > 0 ? `<em class="nav-count" data-superagent-count>${attention}</em>` : '';
+};
+
+const renderRailSuperagentCompleted = (): string => renderSuperagentRailCompletedSection({
+  tickets: superagentTickets,
+  collapsed: superagentCompletedCollapsed,
+  activePage,
+  activeThreadId: model.activeThreadId,
+  inspectedTicketId: superagentInspectedTicketId
+});
+
+const updateSuperagentRail = (): void => {
+  const attention = countSuperagentAttentionTickets(superagentTickets);
+  patchLiveRegion(app.querySelector('[data-region="superagent-count"]'), [attention], renderSuperagentAttentionBadge);
+  const completedHost = app.querySelector<HTMLElement>('[data-region="superagent-completed"]');
+  if (completedHost) {
+    const signature = superagentTicketSignature(superagentTickets);
+    patchLiveRegion(
+      completedHost,
+      [signature, superagentCompletedCollapsed, activePage, model.activeThreadId ?? '', superagentInspectedTicketId],
+      renderRailSuperagentCompleted
+    );
+  }
+};
+
+const renderSuperagentView = (): string => renderSuperagentPage({
+  config: superagentConfig,
+  counts: superagentCounts,
+  tickets: superagentTickets,
+  threads: superagentThreads,
+  decisions: superagentDecisions,
+  watchdogEvents: superagentWatchdogEvents,
+  loading: superagentLoading,
+  busy: superagentBusy,
+  error: superagentError,
+  notice: superagentNotice,
+  lastRouteBadge: superagentLastRouteBadge,
+  selectedThreadKey: superagentSelectedThreadKey,
+  inspectedTicketId: superagentInspectedTicketId,
+  composerText: superagentComposerText,
+  selectedWorkspace: superagentSelectedWorkspace,
+  allowedPathsText: superagentAllowedPathsText,
+  configOpen: superagentConfigOpen,
+  configDraft: superagentConfigDraft,
+  projects: scheduleProjectOptions()
+});
+
+const applySuperagentSnapshot = (resp: {
+  config?: RuntimeSuperagentConfig;
+  counts?: RuntimeSuperagentStatusCounts;
+  tickets?: RuntimeSuperagentTicket[];
+  threads?: RuntimeSuperagentThread[];
+  recentDecisions?: RuntimeSuperagentDecision[];
+  recentWatchdogEvents?: RuntimeSuperagentWatchdogEvent[];
+  snapshot?: {
+    counts: RuntimeSuperagentStatusCounts;
+    tickets: RuntimeSuperagentTicket[];
+    threads: RuntimeSuperagentThread[];
+    recentDecisions: RuntimeSuperagentDecision[];
+    recentWatchdogEvents: RuntimeSuperagentWatchdogEvent[];
+  };
+}): void => {
+  if (resp.config) {
+    superagentConfig = resp.config;
+    if (!superagentConfigOpen) superagentConfigDraft = createSuperagentConfigDraft(resp.config);
+  }
+  const snap = resp.snapshot ?? resp;
+  if (snap.counts) superagentCounts = snap.counts;
+  if (Array.isArray(snap.tickets)) {
+    superagentTickets = snap.tickets;
+    for (const t of snap.tickets) {
+      const notifyKey = `${t.ticketId}:${t.status}`;
+      if ((t.status === 'READY_FOR_REVIEW' || t.status === 'BLOCKED') && !superagentNotifiedTickets.has(notifyKey)) {
+        superagentNotifiedTickets.add(notifyKey);
+        void sendDesktopNotice({
+          kind: t.status === 'READY_FOR_REVIEW' ? 'TASK_COMPLETED' : 'TASK_FAILED',
+          runId: t.ticketId,
+          taskTitle: `${t.status === 'READY_FOR_REVIEW' ? 'SuperAgent 待审合并' : 'SuperAgent 阻塞待决'} · ${t.title}`
+        });
+      }
+    }
+  }
+  if (Array.isArray(snap.threads)) superagentThreads = snap.threads;
+  if (Array.isArray(snap.recentDecisions)) superagentDecisions = snap.recentDecisions;
+  if (Array.isArray(snap.recentWatchdogEvents)) superagentWatchdogEvents = snap.recentWatchdogEvents;
+};
+
+const scrollBothubMessagesToBottom = (): void => {
+  requestAnimationFrame(() => {
+    const el = app.querySelector<HTMLElement>('[data-bothub-messages]');
+    if (el) el.scrollTop = el.scrollHeight;
+  });
+};
+
+const focusBothubComposer = (): void => {
+  requestAnimationFrame(() => {
+    const el = app.querySelector<HTMLTextAreaElement>('[data-role="bothub-composer-input"]');
+    if (!el || el.disabled) return;
+    el.focus({ preventScroll: true });
+    el.setSelectionRange(el.value.length, el.value.length);
+  });
+};
+
+const persistBothubSnapshotCache = (): void => {
+  if (!desktopBridge.isNative()) return;
+  writeCachedBothubSnapshot(typeof localStorage !== 'undefined' ? localStorage : null, {
+    counts: bothubCounts ?? {
+      totalBots: bothubBots.length,
+      activeBots: bothubBots.filter((b) => b.enabled && b.status !== 'PAUSED').length,
+      totalRooms: bothubRooms.length,
+      groupRooms: bothubRooms.filter((r) => r.kind === 'GROUP').length,
+      totalRoutines: bothubRoutines.length,
+      totalSpaces: bothubSpaces.length,
+      pendingCheckins: countBothubPendingCheckins(bothubCheckins),
+      totalPacts: bothubPacts.length
+    },
+    bots: bothubBots,
+    rooms: bothubRooms,
+    selectedRoomId: bothubSelectedRoomId,
+    messages: bothubMessages,
+    messagesRoomId: bothubMessagesRoomId,
+    routines: bothubRoutines,
+    spaces: bothubSpaces,
+    checkins: bothubCheckins,
+    pacts: bothubPacts,
+    memories: bothubMemories,
+    targetKind: bothubTargetKind,
+    selectedBotId: bothubSelectedBotId
+  });
+};
+
+const bothubRenderSignature = (): string => [
+  bothubBots.map((b) => `${b.botId}:${b.name}:${b.handle}:${b.roleTitle}:${b.avatarBadge}:${b.status}:${b.enabled ? 1 : 0}:${b.updatedAtMs}`).join(','),
+  bothubRooms.map((r) => `${r.roomId}:${r.title}:${r.botIds.join('+')}:${r.humanMembers.length}:${r.messageCount}:${r.lastMessagePreview}:${r.updatedAtMs}`).join(','),
+  `${bothubMessagesRoomId}:${bothubMessages.length}:${bothubMessages[bothubMessages.length - 1]?.messageId ?? ''}`,
+  bothubCheckins.map((c) => `${c.checkinId}:${c.status}`).join(','),
+  `${bothubMemories.length}:${bothubMemories[0]?.memoryId ?? ''}`,
+  `${bothubRoutines.length}:${bothubRoutines[0]?.routineId ?? ''}:${bothubRoutines[0]?.updatedAtMs ?? 0}`,
+  `${bothubSpaces.length}:${bothubSpaces[0]?.spaceId ?? ''}:${bothubSpaces[0]?.updatedAtMs ?? 0}`,
+  `${bothubPacts.length}:${bothubPacts[0]?.pactId ?? ''}`
+].join('|');
+
+const applyBothubSnapshot = (resp: RuntimeBothubActionResponse): void => {
+  const src = resp.snapshot ?? resp;
+  if (src.counts) bothubCounts = src.counts;
+  if (Array.isArray(src.bots)) bothubBots = src.bots;
+  if (Array.isArray(src.rooms)) bothubRooms = src.rooms;
+  if (Array.isArray(src.routines)) bothubRoutines = src.routines;
+  if (Array.isArray(src.spaces)) bothubSpaces = src.spaces;
+  if (Array.isArray(src.checkins)) bothubCheckins = src.checkins;
+  if (Array.isArray(src.pacts)) bothubPacts = src.pacts;
+  if (Array.isArray(src.memories)) bothubMemories = src.memories;
+
+  bothubPrimaryBotId = resolvePrimaryBotId(bothubBots, bothubPrimaryBotId);
+  if (bothubBots.length > 0 && (!bothubSelectedBotId || !bothubBots.some((b) => b.botId === bothubSelectedBotId))) {
+    bothubSelectedBotId = bothubPrimaryBotId;
+  }
+
+  const incomingSelectedRoomId = typeof src.selectedRoomId === 'string' ? src.selectedRoomId : '';
+  const incomingMessages = Array.isArray(src.messages) ? src.messages : undefined;
+
+  if (bothubTargetKind === 'bot' && bothubSelectedBotId) {
+    const directRoom = findDirectRoomForBot(bothubRooms, bothubSelectedBotId);
+    if (!directRoom) {
+      bothubSelectedRoomId = '';
+      bothubMessagesRoomId = '';
+      bothubMessages = [];
+    } else {
+      bothubSelectedRoomId = directRoom.roomId;
+      if (incomingMessages && incomingSelectedRoomId === directRoom.roomId) {
+        bothubMessages = incomingMessages.filter((m) => m.roomId === directRoom.roomId);
+        bothubMessagesRoomId = directRoom.roomId;
+      } else if (incomingMessages && incomingMessages.every((m) => m.roomId === directRoom.roomId)) {
+        bothubMessages = incomingMessages;
+        bothubMessagesRoomId = directRoom.roomId;
+      } else if (bothubMessagesRoomId !== directRoom.roomId) {
+        bothubMessages = [];
+        if (bothubPendingDirectFetchRoomId !== directRoom.roomId) {
+          bothubPendingDirectFetchRoomId = directRoom.roomId;
+          void refreshBothubState(directRoom.roomId).finally(() => {
+            if (bothubPendingDirectFetchRoomId === directRoom.roomId) bothubPendingDirectFetchRoomId = '';
+          });
+        }
+      }
+    }
+    persistBothubSnapshotCache();
+    return;
+  }
+
+  const groupRooms = listGroupRooms(bothubRooms);
+  const currentRoomValid = bothubSelectedRoomId && bothubRooms.some((r) => r.roomId === bothubSelectedRoomId);
+  if (!currentRoomValid) {
+    bothubSelectedRoomId = incomingSelectedRoomId && bothubRooms.some((r) => r.roomId === incomingSelectedRoomId)
+      ? incomingSelectedRoomId
+      : (groupRooms[0]?.roomId ?? bothubRooms[0]?.roomId ?? '');
+  }
+  if (incomingMessages) {
+    if (!bothubSelectedRoomId || incomingSelectedRoomId === bothubSelectedRoomId || incomingMessages.every((m) => m.roomId === bothubSelectedRoomId)) {
+      bothubMessages = incomingMessages.filter((m) => !bothubSelectedRoomId || m.roomId === bothubSelectedRoomId);
+      bothubMessagesRoomId = bothubSelectedRoomId;
+    }
+  }
+  persistBothubSnapshotCache();
+};
+
+const ensureDirectRoomIdForBot = async (botId: string): Promise<string> => {
+  const existing = findDirectRoomForBot(bothubRooms, botId);
+  if (existing) return existing.roomId;
+  const bot = bothubBots.find((b) => b.botId === botId);
+  const resp = await desktopBridge.bothubAction('room-create', {
+    title: bot?.name || '常驻 Bot 私聊',
+    roomKind: 'DIRECT',
+    botIds: [botId],
+    handoffPolicy: 'auto',
+    maxHandoffDepth: 1
+  });
+  if (resp.ok === false) {
+    throw new Error(resp.error || '创建 1:1 私聊房间失败');
+  }
+  applyBothubSnapshot(resp);
+  const createdId = resp.room?.roomId || findDirectRoomForBot(bothubRooms, botId)?.roomId || '';
+  if (!createdId) throw new Error('未能获取新建 1:1 私聊房间 ID');
+  bothubSelectedRoomId = createdId;
+  return createdId;
+};
+
+const renderBothubView = (): string => renderBothubPage({
+  counts: bothubCounts,
+  bots: bothubBots,
+  rooms: bothubRooms,
+  selectedRoomId: bothubSelectedRoomId,
+  messages: bothubMessages,
+  routines: bothubRoutines,
+  spaces: bothubSpaces,
+  checkins: bothubCheckins,
+  pacts: bothubPacts,
+  memories: bothubMemories,
+  loading: bothubLoading,
+  busy: bothubBusy,
+  error: bothubError,
+  notice: bothubNotice,
+  composerText: bothubComposerText,
+  sideTab: bothubSideTab,
+  newRoomOpen: bothubNewRoomOpen,
+  newBotOpen: bothubNewBotOpen,
+  targetKind: bothubTargetKind,
+  selectedBotId: bothubSelectedBotId,
+  primaryBotId: bothubPrimaryBotId,
+  rosterQuery: bothubRosterQuery,
+  inspectorOpen: bothubInspectorOpen,
+  inspectorTab: bothubInspectorTab,
+  composerMode: bothubComposerMode,
+  confirmDeleteBotId: bothubConfirmDeleteBotId
+});
+
+const resolveBothubWorkspacePath = (roomId = bothubSelectedRoomId): string => {
+  const roomWs = bothubRooms.find((r) => r.roomId === roomId)?.workspacePath?.trim();
+  if (roomWs) return roomWs;
+  const activeWs = (model.workspace.rootPath || sessionController.selected()?.workspacePath || '').trim();
+  if (activeWs) return activeWs;
+  return projectGroups().find((g) => g.id !== PROJECTLESS_ID && g.path)?.path?.trim() || '';
+};
+
+const refreshBothubState = async (roomId = bothubSelectedRoomId, options: { silent?: boolean } = {}): Promise<void> => {
+  const silent = options.silent === true;
+  const targetBotId = !roomId && bothubTargetKind === 'bot' ? bothubSelectedBotId : '';
+  const queryKey = `${roomId}|${targetBotId}`;
+  if (bothubInFlightPromise && bothubInFlightKey === queryKey) {
+    if (!silent && bothubInFlightSilent) {
+      bothubInFlightSilent = false;
+      bothubLoading = true;
+      if (activePage === 'bothub') renderWithFallback();
+    }
+    return bothubInFlightPromise;
+  }
+
+  const seq = ++bothubRefreshSeq;
+  bothubInFlightKey = queryKey;
+  bothubInFlightSilent = silent;
+  if (!silent) {
+    bothubLoading = true;
+    if (activePage === 'bothub') renderWithFallback();
+  }
+  const prevMsgCount = bothubMessages.length;
+  const prevSignature = bothubRenderSignature();
+  const payload: Record<string, unknown> = roomId
+    ? { roomId }
+    : (targetBotId ? { botId: targetBotId } : {});
+
+  const task = (async (): Promise<void> => {
+    try {
+      const resp = await desktopBridge.bothubAction('status', payload);
+      if (seq !== bothubRefreshSeq) return;
+      if (resp.ok === false) {
+        if (!bothubInFlightSilent) bothubError = resp.error || '加载 BotHub 状态失败';
+      } else {
+        bothubSyncedOnce = true;
+        applyBothubSnapshot(resp);
+        if (!bothubInFlightSilent) bothubError = '';
+        if (bothubInFlightSilent) {
+          const changed = bothubRenderSignature() !== prevSignature;
+          if (changed) {
+            if (activePage === 'bothub' && bothubMessages.length > prevMsgCount) {
+              scrollBothubMessagesToBottom();
+            }
+            scheduleRender();
+          }
+        }
+      }
+    } catch (error) {
+      if (seq !== bothubRefreshSeq) return;
+      if (!bothubInFlightSilent) bothubError = compactError(error);
+    } finally {
+      if (seq === bothubRefreshSeq) {
+        const wasSilent = bothubInFlightSilent;
+        bothubInFlightKey = '';
+        bothubInFlightPromise = undefined;
+        bothubInFlightSilent = true;
+        if (!wasSilent) {
+          bothubLoading = false;
+          scheduleRender();
+        }
+      }
+    }
+  })();
+
+  bothubInFlightPromise = task;
+  return task;
+};
+
+const refreshSuperagentState = async (): Promise<void> => {
+  superagentLoading = true;
+  if (activePage === 'superagent') renderWithFallback();
+  try {
+    const resp = await desktopBridge.superagentAction('status');
+    if (resp.ok === false) {
+      superagentError = resp.error || '加载 SuperAgent 状态失败';
+    } else {
+      applySuperagentSnapshot(resp);
+      superagentError = '';
+    }
+  } catch (error) {
+    superagentError = compactError(error);
+  } finally {
+    superagentLoading = false;
+    scheduleRender();
+  }
+};
+
+const runSuperagentTickOnce = async (): Promise<void> => {
+  if (!desktopBridge.isNative() || !model.runtime.runtimeReady) return;
+  if (superagentTickInFlight) {
+    superagentTickQueued = true;
+    return;
+  }
+  superagentTickInFlight = true;
+  superagentLastTickAtMs = Date.now();
+  const prevAttention = countSuperagentAttentionTickets(superagentTickets);
+  const prevSignature = superagentTicketSignature(superagentTickets);
+  try {
+    const resp = await desktopBridge.superagentAction('tick');
+    if (resp.ok !== false) {
+      applySuperagentSnapshot(resp);
+      const nextSignature = superagentTicketSignature(superagentTickets);
+      const hasWorkingBot = bothubBots.some((b) => b.status === 'WORKING');
+      if (activePage === 'bothub' && (hasWorkingBot || nextSignature !== prevSignature)) {
+        void refreshBothubState(bothubSelectedRoomId, { silent: true });
+      }
+      if (
+        activePage === 'superagent'
+        || countSuperagentAttentionTickets(superagentTickets) !== prevAttention
+        || nextSignature !== prevSignature
+      ) {
+        scheduleRender();
+      }
+    }
+  } catch {
+    // Keep silent on background tick hiccups; manual click surfaces errors.
+  } finally {
+    superagentTickInFlight = false;
+    if (superagentTickQueued) {
+      superagentTickQueued = false;
+      void runSuperagentTickOnce();
+    }
+  }
+};
+
+const startSuperagentCoordinator = (): void => {
+  if (superagentTickTimer !== undefined) return;
+  void refreshSuperagentState().then(() => {
+    const hasPending = superagentTickets.some((t) => t.status === 'OPEN') || (superagentCounts?.pendingEffects ?? 0) > 0;
+    if (hasPending) void runSuperagentTickOnce();
+  });
+  superagentTickTimer = window.setInterval(() => {
+    const hasActiveWork = superagentTickets.some((t) => t.status === 'OPEN' || t.status === 'RUNNING')
+      || (superagentCounts?.pendingEffects ?? 0) > 0
+      || bothubBots.some((b) => b.status === 'WORKING');
+    if (hasActiveWork || Date.now() - superagentLastTickAtMs >= 15_000) {
+      void runSuperagentTickOnce();
+    }
+  }, 4_000);
+};
 
 const refreshSchedulesList = async (): Promise<void> => {
   const seq = ++scheduleListSeq;
@@ -8501,6 +10240,320 @@ const startScheduleCoordinator = (): void => {
   }, 15_000);
 };
 
+const wechatRemoteAuthReady = (): boolean => Boolean(
+  desktopBridge.isNative()
+  && wechatConfig?.enabled
+  && wechatConfig?.remoteApproval !== false
+  && wechatState?.bound
+  && !wechatState?.tokenExpired
+);
+
+const wechatTargetForSession = (sessionId: string): { userId: string; contextToken: string } | null => {
+  if (!wechatRemoteAuthReady()) return null;
+  const bound = wechatSessionBindings.get(sessionId);
+  if (bound?.userId) {
+    return {
+      userId: bound.userId,
+      contextToken: wechatLatestContextByUser.get(bound.userId) || bound.contextToken || ''
+    };
+  }
+  const ownerId = wechatConfig?.ownerUserId?.trim() || '';
+  if (!ownerId) return null;
+  return {
+    userId: ownerId,
+    contextToken: wechatLatestContextByUser.get(ownerId) || ''
+  };
+};
+
+const sendWechatRemoteNotice = (userId: string, text: string, contextToken?: string): void => {
+  if (!desktopBridge.isNative() || !userId || !text.trim()) return;
+  const effectiveCtx = wechatLatestContextByUser.get(userId) || contextToken || undefined;
+  void desktopBridge.wechatAction('send', {
+    toUserId: userId,
+    ...(effectiveCtx ? { contextToken: effectiveCtx } : {}),
+    text
+  }).catch(() => undefined);
+};
+
+const syncWechatPollCadence = (): void => {
+  if (!desktopBridge.isNative()) return;
+  const busy = wechatRemoteCoordinator.pendingCount() > 0 || wechatSessionBindings.size > 0;
+  const desiredMs = busy ? 2_500 : 8_000;
+  if (wechatPollTimer !== undefined && wechatPollIntervalMs === desiredMs) return;
+  if (wechatPollTimer !== undefined) {
+    window.clearInterval(wechatPollTimer);
+  }
+  wechatPollIntervalMs = desiredMs;
+  wechatPollTimer = window.setInterval(() => {
+    void pollWechatMessagesOnce();
+  }, desiredMs);
+};
+
+const scheduleFastWechatPoll = (): void => {
+  syncWechatPollCadence();
+  if (wechatFastPollTimer !== undefined) return;
+  wechatFastPollTimer = window.setTimeout(() => {
+    wechatFastPollTimer = undefined;
+    void pollWechatMessagesOnce();
+  }, 1_500);
+};
+
+const launchWechatTaskInBackground = async (item: RuntimeWechatInboundItem): Promise<void> => {
+  const isUnbound = Boolean(item.unboundProject || !item.workspacePath?.trim());
+  const targetWorkspace = isUnbound ? '' : item.workspacePath.trim();
+  const savedProject = isUnbound ? undefined : catalogProjectForPath(targetWorkspace);
+  const wsLabel = savedProject?.name || projectNameForPath(targetWorkspace);
+  const applyWorkspace = (base: HarnessReadModel): HarnessReadModel => (
+    isUnbound
+      ? clearWorkspace(base)
+      : setWorkspace(base, wsLabel, '', [], targetWorkspace)
+  );
+  const reusableSession = item.threadId ? sessionController.sessionForThread(item.threadId) : undefined;
+  const bgSession = reusableSession && !reusableSession.running
+    ? reusableSession
+    : sessionController.create({
+        workspacePath: targetWorkspace,
+        unboundProject: isUnbound,
+        threadId: item.threadId || undefined,
+        composerModelId: item.model || undefined,
+        model: applyWorkspace(createInitialReadModel())
+      });
+  const bgSessionId = bgSession.clientSessionId;
+  if (item.contextToken) {
+    wechatLatestContextByUser.set(item.fromUserId, item.contextToken);
+  }
+  wechatSessionBindings.set(bgSessionId, {
+    userId: item.fromUserId,
+    contextToken: item.contextToken || wechatLatestContextByUser.get(item.fromUserId) || ''
+  });
+  syncWechatPollCadence();
+  const launchNowMs = await syncHostClock();
+  const displayPrompt = `【微信】${item.prompt}`;
+  let localRunId: string | undefined;
+  withSession(bgSessionId, () => {
+    bgSession.workspacePath = targetWorkspace;
+    bgSession.unboundProject = isUnbound;
+    if (item.threadId) {
+      bgSession.threadId = item.threadId;
+      currentRunThreadId = item.threadId;
+    }
+    if (item.model) bgSession.composerModelId = item.model;
+    running = true;
+    taskProgressMessage = '微信远程任务';
+    runtimeStreamObserved = false;
+    activeRuntimeRunId = undefined;
+    routeFailure = undefined;
+    runtimeEventFloorMs = Math.max(0, launchNowMs - 5_000);
+    lastRuntimeEventSequence = 0;
+    observedRuntimeEvents.clear();
+    const nextModel = beginRun(applyWorkspace(model), item.prompt, [], displayPrompt, launchNowMs);
+    localRunId = nextModel.activeRun?.runId;
+    update({ ...nextModel, composer: { ...nextModel.composer, enabled: true } });
+  });
+  scheduleRender();
+
+  let settledStatus: 'SUCCEEDED' | 'FAILED' = 'FAILED';
+  let settledText = '';
+  let settledError: string | undefined;
+  let settledRunId: string | undefined;
+  let settledThreadId: string | undefined = item.threadId || undefined;
+  try {
+    const taskOptions: RuntimeTaskOptions = {
+      executionMode: 'CONTROLLED',
+      ...(desktopBridge.isNative() ? {
+        leaseCapabilities: controlledCapabilities.slice(),
+        leaseCommands: controlledCommands.slice(),
+        leaseNetworkTargets: effectiveLeaseNetworkTargets(
+          controlledNetworkTargets.text,
+          controlledNetworkTargets.parsed,
+          controlledNetworkTargets.error
+        )
+      } : {}),
+      ...(item.threadId ? { threadId: item.threadId } : {}),
+      ...(item.reasoningEffort ? { reasoningEffort: item.reasoningEffort } : {}),
+      clientSessionId: bgSessionId,
+      workspacePath: targetWorkspace,
+      unboundProject: isUnbound
+    };
+    const result = await desktopBridge.runModelTask(item.prompt, item.model || undefined, taskOptions);
+    settledRunId = result.runId || localRunId;
+    settledThreadId = ('threadId' in result && typeof result.threadId === 'string' && result.threadId)
+      ? result.threadId
+      : settledThreadId;
+    if (result.ok) {
+      settledStatus = 'SUCCEEDED';
+      settledText = typeof result.text === 'string' ? result.text : '';
+    } else {
+      settledStatus = 'FAILED';
+      settledError = typeof result.error === 'string' ? result.error : '任务执行失败';
+    }
+    withSession(bgSessionId, () => {
+      const settledRuntimeRunId = activeRuntimeRunId ?? result.runId;
+      if (settledRuntimeRunId) activeRuntimeRunId = settledRuntimeRunId;
+      if (result.runId && settledThreadId) {
+        runThreadIds.set(result.runId, settledThreadId);
+        bgSession.threadId = settledThreadId;
+        if (isUnbound) rememberUnboundSessionThread(bgSession, settledThreadId);
+      }
+      const settledNowMs = hostClock.now();
+      if (result.ok) {
+        let next = flushRunInlineThinkStates(model, settledRuntimeRunId, settledNowMs);
+        next = settleFinalTaskResponse(next, {
+          localRunId: localRunId || result.runId || 'wechat',
+          runtimeRunId: settledRuntimeRunId,
+          rawText: settledText,
+          streamObserved: runtimeStreamObserved,
+          nowMs: settledNowMs
+        });
+        update(setRunState(next, 'SUCCEEDED'));
+      } else {
+        let next = completeAllStreamingThinking(model, settledRuntimeRunId, settledNowMs);
+        next = completeStreamingResponses(next, settledRuntimeRunId);
+        update(appendErrorTimelineItem(setRunState(next, 'FAILED'), '微信任务', compactError(settledError)));
+      }
+    });
+  } catch (error) {
+    settledStatus = 'FAILED';
+    settledError = error instanceof Error ? error.message : String(error);
+  } finally {
+    const persistedThreads = desktopBridge.isNative()
+      ? await desktopBridge.listThreads().catch(() => undefined)
+      : undefined;
+    const latestCtx = wechatLatestContextByUser.get(item.fromUserId)
+      || wechatSessionBindings.get(bgSessionId)?.contextToken
+      || item.contextToken;
+    wechatSessionBindings.delete(bgSessionId);
+    wechatRemoteCoordinator.clearForSession(bgSessionId);
+    syncWechatPollCadence();
+    withSession(bgSessionId, () => {
+      running = false;
+      taskProgressMessage = '';
+      if (Array.isArray(persistedThreads) && persistedThreads.length) {
+        update(setThreads(model, persistedThreads));
+      }
+    });
+    const replyRes = await desktopBridge.wechatAction('reply', {
+      toUserId: item.fromUserId,
+      contextToken: latestCtx,
+      text: settledText,
+      status: settledStatus,
+      error: settledError,
+      threadId: settledThreadId,
+      runId: settledRunId
+    }).catch(() => undefined);
+    if (replyRes?.ok) {
+      wechatConfig = replyRes.config;
+      wechatState = replyRes.state;
+      patchWechatSettingsPanel();
+    }
+  }
+};
+
+const pollWechatMessagesOnce = async (): Promise<void> => {
+  if (!desktopBridge.isNative() || wechatPollInFlight || !model.runtime.runtimeReady) return;
+  if (!wechatConfig?.enabled || !wechatState?.bound || wechatState?.tokenExpired) return;
+  wechatPollInFlight = true;
+  try {
+    const res = await desktopBridge.wechatAction('poll-once', {
+      pollerOwner: 'desktop',
+      timeoutMs: 6_000
+    });
+    if (res?.config) wechatConfig = res.config;
+    if (res?.state) wechatState = res.state;
+    const inbound = Array.isArray(res?.inbound) ? res.inbound : [];
+    for (const item of inbound) {
+      if (item.contextToken) {
+        wechatLatestContextByUser.set(item.fromUserId, item.contextToken);
+        for (const binding of wechatSessionBindings.values()) {
+          if (binding.userId === item.fromUserId) binding.contextToken = item.contextToken;
+        }
+      }
+      if (wechatConfig?.remoteApproval !== false) {
+        const { decision, entry } = wechatRemoteCoordinator.handleInbound(item.fromUserId, item.prompt);
+        if (decision.consumed) {
+          if (entry && (decision.action === 'APPROVE' || decision.action === 'DENY')) {
+            const ok = dispatchApproval(entry.prompt.requestId, decision.approved, entry.prompt.requestDigest, {
+              alwaysAllow: decision.alwaysAllow,
+              allowForTask: decision.allowForTask,
+              sessionId: entry.sessionId
+            });
+            if (ok) {
+              wechatRemoteCoordinator.resolveRequest(entry.prompt.requestId);
+              sendWechatRemoteNotice(item.fromUserId, decision.feedbackText, item.contextToken);
+            } else {
+              wechatRemoteCoordinator.resolveRequest(entry.prompt.requestId);
+              sendWechatRemoteNotice(item.fromUserId, `请求 #${entry.prompt.shortCode} 已无法提交（可能已在电脑端处理或预览受阻）。`, item.contextToken);
+            }
+          } else if (entry && decision.action === 'CLARIFY' && (decision.answer || decision.selectedOptionId)) {
+            const waiting = clarificationsByRun.get(entry.runId);
+            if (waiting && waiting.requestId === entry.prompt.requestId && !waiting.submitting) {
+              wechatRemoteCoordinator.resolveRequest(entry.prompt.requestId);
+              sendWechatRemoteNotice(item.fromUserId, decision.feedbackText, item.contextToken);
+              void sendClarification(waiting, {
+                answer: decision.answer,
+                ...(decision.selectedOptionId ? { selectedOptionId: decision.selectedOptionId } : {})
+              }, entry.sessionId);
+            } else {
+              wechatRemoteCoordinator.resolveRequest(entry.prompt.requestId);
+              sendWechatRemoteNotice(item.fromUserId, `请求 #${entry.prompt.shortCode} 已在电脑端处理或已结束。`, item.contextToken);
+            }
+          } else if (decision.feedbackText) {
+            sendWechatRemoteNotice(item.fromUserId, decision.feedbackText, item.contextToken);
+          }
+          syncWechatPollCadence();
+          continue;
+        }
+      }
+      if (wechatConfig?.threadMode === 'superagent' || item.threadMode === 'superagent') {
+        void desktopBridge.superagentAction('submit', {
+          channel: 'wechat',
+          conversationId: item.fromUserId,
+          threadKey: item.superagentThreadKey,
+          actorId: item.fromUserId,
+          text: item.prompt,
+          workspacePath: item.unboundProject ? '' : item.workspacePath
+        }).then((routed) => {
+          applySuperagentSnapshot(routed);
+          void desktopBridge.wechatAction('reply', {
+            toUserId: item.fromUserId,
+            contextToken: item.contextToken,
+            text: routed.directReply || '已受理并交由 SuperAgent 后台并发处理。',
+            status: routed.ok === false ? 'FAILED' : 'SUCCEEDED',
+            threadId: item.superagentThreadKey,
+            runId: routed.ticket?.ticketId
+          }).catch(() => undefined);
+          void runSuperagentTickOnce();
+        }).catch(() => undefined);
+        continue;
+      }
+      void launchWechatTaskInBackground(item);
+    }
+    if (inbound.length > 0 && settingsVisible && settingsSection === 'connectors') {
+      patchWechatSettingsPanel();
+    }
+  } catch {
+    // Keep silent on background poll hiccups or test mocks without wechat_action.
+  } finally {
+    wechatPollInFlight = false;
+  }
+};
+
+const startWechatCoordinator = (): void => {
+  if (wechatPollTimer !== undefined) return;
+  void desktopBridge.wechatAction('status')
+    .then((res) => {
+      if (res?.ok) {
+        wechatConfig = res.config;
+        wechatState = res.state;
+        if (res.configPath) wechatConfigPath = res.configPath;
+        wechatDraft = createWechatDraftFromConfig(res.config);
+        wechatLoaded = true;
+      }
+    })
+    .catch(() => undefined);
+  syncWechatPollCadence();
+};
+
 const captureScheduleFormDraft = (): void => {
   const form = app.querySelector<HTMLFormElement>('[data-form="schedule-editor"]');
   if (!form) return;
@@ -8525,7 +10578,11 @@ const captureScheduleFormDraft = (): void => {
 };
 
 const loadPageDetails = async (): Promise<void> => {
-  if (!contextVisible && !['runs', 'memory', 'safety', 'diagnostics', 'schedules'].includes(activePage)) return;
+  if (!contextVisible && !['runs', 'memory', 'safety', 'diagnostics', 'schedules', 'superagent', 'bothub'].includes(activePage)) return;
+  if (activePage === 'bothub') {
+    void refreshBothubState(bothubSelectedRoomId, { silent: bothubBots.length > 0 });
+    return;
+  }
   // Recovery must own the command slot before optional dashboard rebuilds.
   await Promise.all([historyStartupReady, runtimeHydrationReady]);
   if (activePage === 'memory') {
@@ -8535,6 +10592,10 @@ const loadPageDetails = async (): Promise<void> => {
   }
   if (activePage === 'schedules') {
     void refreshSchedulesList();
+    return;
+  }
+  if (activePage === 'superagent') {
+    void refreshSuperagentState();
     return;
   }
   if (anyTaskRunning()) return;
@@ -8680,11 +10741,28 @@ const runGovernanceAction = async (action: string, element: HTMLElement): Promis
       const operation = element.dataset.operation as 'edit' | 'resolve-conflict' | 'verify' | 'activate' | 'retract' | 'delete' | undefined;
       const accepted = element.dataset.accepted === undefined ? undefined : element.dataset.accepted === 'true';
       if (!memoryId || !operation || pendingMemoryActions.has(memoryId) || memoryActionsAwaitingRefresh.has(memoryId)) return;
+      const existingMem = model.memories.find((candidate) => candidate.memoryId === memoryId);
       memoryActionError = '';
       pendingMemoryActions.add(memoryId);
       pendingMemoryId = memoryId;
       syncMemoryActionControls();
       await desktopBridge.memoryAction(operation, { memoryId, accepted, reason: operation === 'resolve-conflict' ? '用户从记忆页处理冲突' : undefined });
+      if (operation === 'delete' || operation === 'retract' || (operation === 'resolve-conflict' && accepted === false)) {
+        const memKey = normalizeRsiMemoryStatementKey(existingMem?.statement);
+        persistRsiLedger(removeRsiMemoryFromLedger(rsiPersistedLedger, { statement: existingMem?.statement, memoryId }));
+        if (memKey) diagnosisModalRsiMemoryState.delete(memKey);
+        for (const [itemId, entry] of diagnosisReportRsiUiState.entries()) {
+          if (entry.memory === 'done' && memKey && entry.memoryKey === memKey) {
+            diagnosisReportRsiUiState.set(itemId, {
+              ...entry,
+              memory: 'idle',
+              ...(entry.skill !== 'done' ? { notice: undefined, tone: undefined, showMemoryNav: false } : {})
+            });
+          }
+        }
+        syncDiagnosisReportRsiDom();
+        if (taskDiagnosisVisible) syncTaskDiagnosisPreview();
+      }
       memoryActionsAwaitingRefresh.add(memoryId);
     } else if (action === 'run-dream') {
       const dreamResult = await desktopBridge.runDream({ projectId: model.workspace.rootLabel, idle: !anyTaskRunning(), safetyAllowed: true, activeRuns: sessionController.runningSessions().length });
@@ -9287,14 +11365,15 @@ const applyClarificationClear = (
 
 const sendClarification = async (
   request: LiveClarification,
-  reply: { answer: string; selectedOptionId?: string }
+  reply: { answer: string; selectedOptionId?: string },
+  sessionId?: string
 ): Promise<void> => {
   const live = clarificationsByRun.get(request.runId);
   if (!live || live.requestId !== request.requestId || live.submitting) return;
   live.submitting = true;
   live.pendingAnswer = reply.answer;
   composerPromptError = '';
-  const ownerSessionId = sessionController.selectedId;
+  const ownerSessionId = sessionId || sessionController.selectedId;
   render();
   try {
     await desktopBridge.resolveRuntimeClarification(request.requestId, reply.answer, {
@@ -9308,7 +11387,9 @@ const sendClarification = async (
       current.submitting = false;
       current.pendingAnswer = undefined;
     }
-    composerPromptError = '回答没有送到当前任务，请再发一次。';
+    if (ownerSessionId === sessionController.selectedId) {
+      composerPromptError = '回答没有送到当前任务，请再发一次。';
+    }
     render();
     return;
   }
@@ -9631,9 +11712,14 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
       const resolvedTitle = !isGenericTaskTitle(rawTitle)
         ? rawTitle
         : (!isGenericTaskTitle(model.activeRun?.title) ? model.activeRun!.title : (rawTitle || '未命名会话'));
+      const eventNowMs = Number.isFinite(event.emittedAtMs) ? event.emittedAtMs : hostClock.now();
       const nextThreads = existingThread
-        ? model.threads.map((item) => item.id === threadId && isGenericTaskTitle(item.title) && !isGenericTaskTitle(resolvedTitle)
-          ? { ...item, title: resolvedTitle }
+        ? model.threads.map((item) => item.id === threadId
+          ? {
+              ...item,
+              ...(isGenericTaskTitle(item.title) && !isGenericTaskTitle(resolvedTitle) ? { title: resolvedTitle } : {}),
+              updatedAtMs: Math.max(item.updatedAtMs || 0, eventNowMs)
+            }
           : item)
         : [{
             id: threadId,
@@ -9641,8 +11727,8 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
             cwd: model.workspace.rootPath || owner?.workspacePath || '',
             turnCount: typeof payload.turnCount === 'number' && Number.isInteger(payload.turnCount) ? payload.turnCount : 0,
             state: 'RUNNING' as const,
-            createdAtMs: Number.isFinite(event.emittedAtMs) ? event.emittedAtMs : Date.now(),
-            updatedAtMs: Number.isFinite(event.emittedAtMs) ? event.emittedAtMs : Date.now()
+            createdAtMs: eventNowMs,
+            updatedAtMs: eventNowMs
           }, ...model.threads];
       model = setActiveThread(setThreads(model, nextThreads), threadId, model.resumeThreadId === threadId);
       scheduleRender();
@@ -9705,6 +11791,8 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     let next = setRunState(model, state);
     if (state === 'SUCCEEDED' || state === 'FAILED' || state === 'CANCELLED') {
       next = applyClarificationClear(next, event.runId, 'CLOSED');
+      wechatRemoteCoordinator.clearForRun(event.runId);
+      syncWechatPollCadence();
     }
     update(next);
     return;
@@ -9712,7 +11800,23 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
   if (event.kind === 'clarification.requested') {
     const view = clarificationFromPayload(payload);
     if (!view) return;
-    clarificationsByRun.set(event.runId, { ...view, runId: event.runId, submitting: false });
+    const ownerSession = sessionController.forRunId(event.runId) ?? sessionController.selected();
+    const ownerSessionId = ownerSession?.clientSessionId || sessionController.selectedId;
+    const wechatTarget = wechatTargetForSession(ownerSessionId);
+    let remoteSyncCode: string | undefined;
+    if (wechatTarget) {
+      const entry = wechatRemoteCoordinator.registerClarification(view, {
+        sessionId: ownerSessionId,
+        runId: event.runId,
+        targetUserId: wechatTarget.userId,
+        taskTitle: model.activeRun?.title || ownerSession?.promptDraft || '',
+        contextToken: wechatTarget.contextToken
+      });
+      remoteSyncCode = entry.prompt.shortCode;
+      sendWechatRemoteNotice(wechatTarget.userId, formatWechatClarificationPrompt(entry.prompt), wechatTarget.contextToken);
+      scheduleFastWechatPoll();
+    }
+    clarificationsByRun.set(event.runId, { ...view, runId: event.runId, submitting: false, ...(remoteSyncCode ? { remoteSyncCode } : {}) });
     const itemId = `clarification-${view.requestId}`;
     const item = {
       itemId,
@@ -9739,6 +11843,12 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
           : 'CLOSED';
     const preview = typeof payload.answerPreview === 'string' ? payload.answerPreview : undefined;
     const pending = clarificationsByRun.get(event.runId);
+    if (typeof payload.requestId === 'string') {
+      wechatRemoteCoordinator.resolveRequest(payload.requestId);
+    } else if (pending?.requestId) {
+      wechatRemoteCoordinator.resolveRequest(pending.requestId);
+    }
+    syncWechatPollCadence();
     update(applyClarificationClear(model, event.runId, close, close === 'ANSWERED' ? pending?.pendingAnswer || preview : undefined));
     return;
   }
@@ -10162,6 +12272,22 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
     const currentApproval = model.approvals.find((item) => item.requestId === requestId);
     if (currentApproval?.state === 'REQUESTED'
       && (currentApproval.approvalExpiresAt === undefined || currentApproval.approvalExpiresAt > hostClock.now())) {
+      const ownerSession = sessionController.forRunId(event.runId) ?? sessionController.selected();
+      const ownerSessionId = ownerSession?.clientSessionId || sessionController.selectedId;
+      const wechatTarget = wechatTargetForSession(ownerSessionId);
+      if (wechatTarget) {
+        const entry = wechatRemoteCoordinator.registerApproval(currentApproval, {
+          sessionId: ownerSessionId,
+          runId: event.runId,
+          targetUserId: wechatTarget.userId,
+          taskTitle: model.activeRun?.title || ownerSession?.promptDraft || '',
+          toolLabel: toolDisplayLabel(approvalToolName),
+          contextToken: wechatTarget.contextToken
+        });
+        sendWechatRemoteNotice(wechatTarget.userId, formatWechatApprovalPrompt(entry.prompt), wechatTarget.contextToken);
+        scheduleFastWechatPoll();
+        scheduleRender();
+      }
       const notice = desktopNoticePolicy.approvalRequested(event.runId, requestId);
       if (notice) sendDesktopNotice(notice);
     }
@@ -10170,7 +12296,11 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
   }
   if (event.kind === 'approval.resolved') {
     const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
-    if (requestId) pendingApprovalResolutions.delete(requestId);
+    if (requestId) {
+      pendingApprovalResolutions.delete(requestId);
+      wechatRemoteCoordinator.resolveRequest(requestId);
+      syncWechatPollCadence();
+    }
     const current = model.approvals.find((approval) => approval.requestId === requestId);
     if (current) {
       const state = approvalStateFromResolved(payload.state, current.state);
@@ -10211,7 +12341,11 @@ const applyRuntimeEvent = (event: RuntimeEvent): void => {
   }
   if (event.kind === 'approval.expired') {
     const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
-    if (requestId) pendingApprovalResolutions.delete(requestId);
+    if (requestId) {
+      pendingApprovalResolutions.delete(requestId);
+      wechatRemoteCoordinator.resolveRequest(requestId);
+      syncWechatPollCadence();
+    }
     const current = model.approvals.find((approval) => approval.requestId === requestId);
     if (current) update(upsertApproval(model, { ...current, state: 'EXPIRED' }));
     void refreshExecutionState();
@@ -10673,10 +12807,137 @@ const resetToNewTask = (workspaceOverride?: { unboundProject: boolean }): void =
   requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus());
 };
 
+const moveThreadToProject = async (threadId: string, projectId: string): Promise<void> => {
+  if (projectPickerBusy || !threadId) return;
+  if (threadProjectChangeBlocked(threadId)) {
+    threadArchiveNotice = { text: '请等待当前运行中的任务结束后再修改任务所属项目。', error: true };
+    projectPickerVisible = false;
+    render();
+    return;
+  }
+  const isUnbound = projectId === PROJECTLESS_ID;
+  const savedProject = isUnbound ? undefined : projectCatalog.find((item) => item.id === projectId);
+  const discoveredProject = isUnbound ? undefined : projectGroups().find((item) => item.id === projectId && item.path);
+  const projectPath = savedProject?.path ?? discoveredProject?.path;
+  if (!isUnbound) {
+    if (!projectPath || isProjectArchived(projectId)) {
+      threadArchiveNotice = { text: isProjectArchived(projectId) ? '目标项目已归档，请先恢复后再移入任务。' : '未找到目标项目目录。', error: true };
+      projectPickerVisible = false;
+      render();
+      return;
+    }
+    if (!savedProject && discoveredProject?.path) {
+      rememberProject(discoveredProject.path, discoveredProject.name, { explicit: true });
+    }
+  }
+  projectPickerBusy = true;
+  workspaceChanging = true;
+  render();
+  let updatedTargetGroupId: string | undefined;
+  try {
+    await workspaceReady;
+    const existing = model.threads.find((item) => item.id === threadId);
+    const rebound = desktopBridge.isNative()
+      ? await desktopBridge.rebindThreadWorkspace(threadId, isUnbound ? '' : projectPath!)
+      : undefined;
+    if (isUnbound) rememberProjectlessThread(threadId);
+    else forgetProjectlessThread(threadId);
+    const nextCwd = rebound ? rebound.cwd : (isUnbound ? '' : projectPath!);
+    const directoryChanged = Boolean(
+      existing?.cwd?.trim()
+      && (!nextCwd || !sameProjectWorkspace(existing.cwd, nextCwd))
+    );
+    const checkpointCleared = directoryChanged
+      || Boolean(rebound && !rebound.checkpoint && existing?.checkpoint);
+    const mergedThread: HarnessReadModel['threads'][number] = existing
+      ? {
+          ...existing,
+          ...(rebound ?? {}),
+          cwd: nextCwd,
+          updatedAtMs: Math.max(existing.updatedAtMs ?? 0, rebound?.updatedAtMs ?? Date.now()),
+          ...(checkpointCleared
+            ? { checkpoint: undefined, resumable: false, resumeMode: 'NONE' as const, recoveryBlock: undefined }
+            : {})
+        }
+      : (rebound ?? {
+          id: threadId,
+          title: '未命名会话',
+          cwd: nextCwd,
+          turnCount: 0,
+          state: 'IDLE',
+          createdAtMs: Date.now(),
+          updatedAtMs: Date.now()
+        });
+    model = setThreads(model, [mergedThread, ...model.threads.filter((item) => item.id !== threadId)]);
+    const cached = historyPageCache.get(threadId);
+    if (cached?.page) cached.page = { ...cached.page, thread: mergedThread };
+    for (const session of sessionController.sessions.values()) {
+      session.model = setThreads(session.model, [mergedThread, ...session.model.threads.filter((item) => item.id !== threadId)]);
+      const matchesThread = session.threadId === threadId
+        || session.currentRunThreadId === threadId
+        || (session.clientSessionId === sessionController.selectedId && model.activeThreadId === threadId);
+      if (matchesThread) {
+        session.unboundProject = isUnbound;
+        session.workspacePath = isUnbound ? '' : (mergedThread.cwd || projectPath || '');
+      }
+    }
+    if (model.activeThreadId === threadId) {
+      if (isUnbound) {
+        const cleared = clearWorkspace(model);
+        update({
+          ...cleared,
+          activeThreadId: threadId,
+          resumeThreadId: mergedThread.resumable ? model.resumeThreadId : undefined,
+          activeRun: model.activeRun,
+          timeline: model.timeline,
+          composer: model.composer
+        });
+      } else {
+        const grant = await desktopBridge.setWorkspace(projectPath!);
+        const entries = await desktopBridge.listWorkspace('').catch(() => []);
+        const withWs = setWorkspace(model, grant.rootLabel, '', entries, grant.rootPath);
+        update({
+          ...withWs,
+          activeThreadId: threadId,
+          resumeThreadId: mergedThread.resumable ? model.resumeThreadId : undefined,
+          activeRun: model.activeRun,
+          timeline: model.timeline,
+          composer: model.composer
+        });
+        rememberActiveBoundProject(catalogProjectForPath(projectPath!)?.id ?? projectId);
+      }
+    }
+    updatedTargetGroupId = isUnbound ? PROJECTLESS_ID : (catalogProjectForPath(projectPath!)?.id ?? projectId);
+    expandedProjectIds.add(updatedTargetGroupId);
+    collapsedProjectIds.delete(updatedTargetGroupId);
+    syncSelectedSession();
+    const targetName = isUnbound
+      ? '未绑定项目'
+      : (catalogProjectForPath(projectPath!)?.name ?? savedProject?.name ?? discoveredProject?.name ?? projectNameForPath(projectPath!));
+    threadArchiveNotice = { text: `已将任务移至「${targetName}」。` };
+  } catch (error) {
+    const message = `修改任务项目失败：${compactError(error)}`;
+    threadArchiveNotice = { text: message, error: true };
+    model = appendErrorTimelineItem(model, '项目切换', message);
+  } finally {
+    workspaceChanging = false;
+    projectPickerBusy = false;
+    projectPickerVisible = false;
+    projectPickerThreadId = '';
+    render();
+    if (historyView?.threadId === threadId) renderHistoryView();
+    refreshWorkspaceChrome();
+  }
+};
+
 const continueProjectPickerAction = async (
   projectId: string,
   options: { persistNewTaskPreference?: boolean } = {}
 ): Promise<void> => {
+  if (projectPickerMode === 'move-thread' && projectPickerThreadId) {
+    await moveThreadToProject(projectPickerThreadId, projectId);
+    return;
+  }
   if (projectPickerBusy || (workspaceChanging && !sessionWorkspaceSyncInFlight)) return;
   const mode = projectPickerMode;
   const threadId = projectPickerThreadId;
@@ -10796,11 +13057,24 @@ const ensureThreadWorkspace = async (thread: HarnessReadModel['threads'][number]
   const threadPath = thread.cwd?.trim();
   const currentRoot = model.workspace.rootPath?.trim();
   if (!threadPath || projectlessThreadIds.has(thread.id) || sidebarProjectId(thread) === PROJECTLESS_ID) {
-    if (!currentRoot) return true;
-    projectPickerMode = 'select-thread';
-    projectPickerThreadId = thread.id;
-    await continueProjectPickerAction(PROJECTLESS_ID);
-    return false;
+    if (model.activeThreadId === thread.id) {
+      if (currentRoot) {
+        const cleared = clearWorkspace(model);
+        update({
+          ...cleared,
+          activeThreadId: model.activeThreadId,
+          resumeThreadId: model.resumeThreadId,
+          timeline: model.timeline,
+          composer: model.composer
+        });
+      }
+      const selectedNow = sessionController.selected();
+      if (selectedNow && (!sessionBoundThreadId(selectedNow) || sessionBoundThreadId(selectedNow) === thread.id)) {
+        selectedNow.unboundProject = true;
+        selectedNow.workspacePath = '';
+      }
+    }
+    return true;
   }
   if (currentRoot && sameWorkspaceRoot(currentRoot, threadPath)) return true;
   const known = projectForThread(thread);
@@ -10809,31 +13083,54 @@ const ensureThreadWorkspace = async (thread: HarnessReadModel['threads'][number]
   // derived ID can miss the saved project and recursively select this thread
   // with no workspace. Bind the exact thread directory instead. A removed
   // task worktree falls back to the main checkout it was created from.
-  workspaceChanging = true;
-  try {
-    let grant;
+  const previousWorkspaceReady = workspaceReady;
+  let resolved = false;
+  const switchTask = previousWorkspaceReady.catch(() => undefined).then(async () => {
+    workspaceChanging = true;
     try {
-      grant = await desktopBridge.setWorkspace(threadPath);
+      let grant;
+      try {
+        grant = await desktopBridge.setWorkspace(threadPath);
+      } catch (error) {
+        const fallback = mainCheckoutForTaskWorktree(threadPath);
+        if (!fallback) throw error;
+        grant = await desktopBridge.setWorkspace(fallback);
+      }
+      const owner = sessionController.sessionForThread(thread.id);
+      if (owner && !owner.running) {
+        owner.unboundProject = false;
+        owner.workspacePath = grant.rootPath ?? threadPath;
+      }
+      if (model.activeThreadId === thread.id) {
+        // Reconcile the selected thread's directory without treating it as a
+        // manual project change, which would discard the thread being loaded
+        // or racing with an immediate follow-up run clearing historyView.
+        const next = setWorkspace(model, grant.rootLabel, '', [], grant.rootPath);
+        update({
+          ...next,
+          activeThreadId: model.activeThreadId,
+          resumeThreadId: model.resumeThreadId,
+          activeRun: model.activeRun,
+          timeline: model.timeline,
+          composer: model.composer
+        });
+        const selectedNow = sessionController.selected();
+        if (selectedNow && (!sessionBoundThreadId(selectedNow) || sessionBoundThreadId(selectedNow) === thread.id)) {
+          selectedNow.unboundProject = false;
+          selectedNow.workspacePath = grant.rootPath ?? threadPath;
+        }
+      }
+      resolved = true;
     } catch (error) {
-      const fallback = mainCheckoutForTaskWorktree(threadPath);
-      if (!fallback) throw error;
-      grant = await desktopBridge.setWorkspace(fallback);
+      update(appendErrorTimelineItem(model, '会话工作区', compactError(error)));
+    } finally {
+      workspaceChanging = false;
+      scheduleRender();
     }
-    if (historyView?.threadId === thread.id && model.activeThreadId === thread.id) {
-      // Reconcile the selected history's directory without treating it as a
-      // manual project change, which would discard the history being loaded.
-      const next = setWorkspace(model, grant.rootLabel, '', [], grant.rootPath);
-      update({ ...next, activeThreadId: model.activeThreadId, resumeThreadId: model.resumeThreadId,
-        timeline: model.timeline, composer: model.composer });
-    }
-    return true;
-  } catch (error) {
-    update(appendErrorTimelineItem(model, '会话工作区', compactError(error)));
-    return false;
-  } finally {
-    workspaceChanging = false;
-    scheduleRender();
-  }
+  });
+  workspaceReady = switchTask;
+  await switchTask;
+  return resolved;
 };
 
 const openWorkspace = async (): Promise<boolean> => {
@@ -10875,8 +13172,11 @@ const openWorkspace = async (): Promise<boolean> => {
   return opened;
 };
 
-const showProjectNameDialog = (followUp?: { mode: 'new-task' | 'draft-project' | 'select-thread'; threadId: string }): void => {
-  const path = model.workspace.rootPath?.trim();
+const showProjectNameDialog = (
+  followUp?: { mode: 'new-task' | 'draft-project' | 'select-thread' | 'move-thread'; threadId: string },
+  pathOverride?: string
+): void => {
+  const path = (pathOverride ?? model.workspace.rootPath)?.trim();
   if (!path) return;
   const existing = projectCatalog.find((project) => sameWorkspaceRoot(project.path, path));
   projectNameError = '';
@@ -10909,7 +13209,10 @@ const finishProjectNameDialog = (name: string): void => {
   projectNameDialog = undefined;
   projectNameError = '';
   const followUp = flow.followUp;
-  if (followUp?.mode === 'draft-project' || followUp?.mode === 'new-task') {
+  if (followUp?.mode === 'move-thread') {
+    if (saved) void moveThreadToProject(followUp.threadId, saved.id);
+    else render();
+  } else if (followUp?.mode === 'draft-project' || followUp?.mode === 'new-task') {
     const selectedNow = sessionController.selected();
     const keepDraft = followUp.mode === 'draft-project' && sessionIsUnlaunchedDraft(selectedNow);
     if (selectedNow) {
@@ -11130,11 +13433,14 @@ const restoreSavedNavigation = async (): Promise<void> => {
     if (!raw) return;
     if (navigationTouched || running) return;
     const saved = JSON.parse(raw) as { page?: string; threadId?: string | null; scrollTop?: number };
-    if (saved.page && Object.prototype.hasOwnProperty.call(primaryPages, saved.page)) activePage = saved.page;
+    if (saved.page && Object.prototype.hasOwnProperty.call(primaryPages, saved.page)) setActivePage(saved.page);
     if (typeof saved.scrollTop === 'number') transcriptScrollTop = saved.scrollTop;
     focusedRunId = localStorage.getItem('hmcodex.focusedRunId') || null;
     if (saved.threadId && !running && activePage === 'workbench') await selectThread(saved.threadId);
-    else render();
+    else {
+      render();
+      if (activePage !== 'workbench') void loadPageDetails();
+    }
   } catch { /* ignore restore errors */ }
 };
 
@@ -11158,12 +13464,58 @@ const interruptedHistoryNote = (
   };
 };
 
-const syncPristineDraftForThread = (thread: HarnessReadModel['threads'][number] | undefined): void => {
+const syncSessionForSelectedThread = (
+  thread: HarnessReadModel['threads'][number] | undefined,
+  threadId: string
+): void => {
   const selected = sessionController.selected();
-  if (!selected || !sessionIsPristineDraft(selected)) return;
   const boundProjectId = thread ? sidebarProjectId(thread) : PROJECTLESS_ID;
-  selected.unboundProject = boundProjectId === PROJECTLESS_ID;
-  selected.workspacePath = selected.unboundProject ? '' : (thread?.cwd?.trim() ?? '');
+  const isUnbound = boundProjectId === PROJECTLESS_ID;
+  const threadHome = !isUnbound && thread?.cwd?.trim()
+    ? (mainCheckoutForTaskWorktree(thread.cwd.trim()) ?? thread.cwd.trim())
+    : '';
+  if (selected && !sessionIsPristineDraft(selected) && sessionBoundThreadId(selected) !== threadId) {
+    const draftInput = app?.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+    selected.promptDraft = draftInput?.value ?? selected.promptDraft;
+    Object.assign(selected, captureScopedState());
+    parkLiveTimeline(selected.clientSessionId);
+    const owningSession = sessionController.sessionForThread(threadId);
+    if (owningSession && !owningSession.running && owningSession.clientSessionId !== selected.clientSessionId) {
+      sessionController.select(owningSession.clientSessionId);
+      sessionController.pruneIdleDrafts(owningSession.clientSessionId);
+      owningSession.model = sharedProjection(owningSession.model, selected.model);
+      installScopedState(owningSession);
+      if (draftInput) draftInput.value = owningSession.promptDraft;
+    } else {
+      const cleanBase: HarnessReadModel = {
+        ...model,
+        activeRun: undefined,
+        activeThreadId: undefined,
+        resumeThreadId: undefined,
+        timeline: [],
+        subAgents: [],
+        councils: [],
+        approvals: [],
+        decisions: [],
+        continuousVerification: [],
+        processVerification: undefined,
+        composer: { ...model.composer, enabled: true }
+      };
+      const cleanModel = setCellsSession(isUnbound ? clearWorkspace(cleanBase) : cleanBase, undefined);
+      const fresh = sessionController.ensureDraftSession(isUnbound ? '' : threadHome, {
+        model: cleanModel,
+        unboundProject: isUnbound
+      });
+      sessionController.pruneIdleDrafts(fresh.clientSessionId);
+      installScopedState(fresh);
+      if (draftInput) draftInput.value = '';
+    }
+  }
+  const activeSession = sessionController.selected();
+  if (activeSession && (!sessionBoundThreadId(activeSession) || sessionBoundThreadId(activeSession) === threadId)) {
+    activeSession.unboundProject = isUnbound;
+    activeSession.workspacePath = isUnbound ? '' : threadHome;
+  }
 };
 
 const restoreParkedHistory = (
@@ -11184,7 +13536,7 @@ const restoreParkedHistory = (
   parkedHistory.delete(threadId);
   const page = cached.page;
   const thread = page.thread ?? selectedThread;
-  syncPristineDraftForThread(thread);
+  syncSessionForSelectedThread(thread, threadId);
   if (thread) model = setThreads(model, [thread, ...model.threads.filter((item) => item.id !== threadId)]);
   model = {
     ...setActiveThread(model, threadId, isThreadAutoResumable(thread)),
@@ -11206,7 +13558,7 @@ const restoreParkedHistory = (
     cursor: page.nextCursor,
     events: page.events.slice()
   };
-  activePage = 'workbench';
+  setActivePage('workbench');
   settingsVisible = false;
   focusedRunId = null;
   localStorage.removeItem('hmcodex.focusedRunId');
@@ -11257,19 +13609,22 @@ const selectThread = async (threadId: string): Promise<void> => {
     historyRenderSerial++;
     resetLiveTimeline();
     model = { ...setActiveThread(model, undefined), timeline: [], activeRun: undefined, composer: { ...model.composer, enabled: true } };
+    setActivePage('workbench');
     persistNavigation();
     render();
     return;
   }
   if (historyView?.threadId === threadId && !historyView.error) {
-    activePage = 'workbench';
+    const leavingSecondaryPage = activePage !== 'workbench';
+    setActivePage('workbench');
     settingsVisible = false;
     renderHistoryView();
+    if (leavingSecondaryPage) revealLatestTranscript();
     persistNavigation();
     return;
   }
   const renderSerial = ++historyRenderSerial;
-  syncPristineDraftForThread(selectedThread);
+  syncSessionForSelectedThread(selectedThread, threadId);
   // Drop the live rows before the history shell replaces them. A running
   // session was already parked with its own model; this only clears a
   // transcript whose model is about to follow the history projection.
@@ -11278,7 +13633,7 @@ const selectThread = async (threadId: string): Promise<void> => {
   if (restoreParkedHistory(threadId, selectedThread, renderSerial)) return;
   const view: HistoryView = { threadId, loading: true, loadingOlder: false, hasMore: false, events: [] };
   historyView = view;
-  activePage = 'workbench';
+  setActivePage('workbench');
   settingsVisible = false;
   focusedRunId = null;
   localStorage.removeItem('hmcodex.focusedRunId');
@@ -11343,7 +13698,15 @@ const selectThread = async (threadId: string): Promise<void> => {
   try {
     const page = await loadInitialHistoryPage(threadId);
     if (historyView !== view || running) return;
-    if (page.thread) model = setThreads(model, [page.thread, ...model.threads.filter((thread) => thread.id !== threadId)]);
+    if (page.thread) {
+      model = setThreads(model, [page.thread, ...model.threads.filter((thread) => thread.id !== threadId)]);
+      syncSessionForSelectedThread(page.thread, threadId);
+      if (!selectedThread) {
+        void ensureThreadWorkspace(page.thread).catch((error) => {
+          update(appendErrorTimelineItem(model, '会话工作区', compactError(error)));
+        });
+      }
+    }
     model = setActiveThread(model, threadId, isThreadAutoResumable(page.thread));
     const cachedEntry = historyPageCache.get(threadId);
     const pageModel = cachedEntry?.timeline
@@ -11556,8 +13919,7 @@ const enterLiveWorkbench = (): void => {
   clearHistoryCaches();
   focusedRunId = null;
   localStorage.removeItem('hmcodex.focusedRunId');
-  activePage = 'workbench';
-  localStorage.setItem('hmcodex.activePage', 'workbench');
+  setActivePage('workbench');
   navigationTouched = true;
   transcriptStick = true;
 };
@@ -11673,8 +14035,15 @@ const runCordisTask = async (
   const fallbackSessionThreadId = selectedSession?.threadId ?? selectedSession?.currentRunThreadId;
   const targetThreadId = extraOptions.threadId ?? model.activeThreadId ?? fallbackSessionThreadId;
   const targetThread = targetThreadId ? model.threads.find((thread) => thread.id === targetThreadId) : undefined;
+  const targetIsUnbound = Boolean(
+    targetThreadId
+    && (projectlessThreadIds.has(targetThreadId)
+      || (targetThread ? sidebarProjectId(targetThread) === PROJECTLESS_ID : false))
+  );
   const sameWorkspaceTarget = Boolean(targetThreadId)
-    && (!targetThread?.cwd || !model.workspace.rootPath || sameProjectWorkspace(targetThread.cwd, model.workspace.rootPath));
+    && (targetIsUnbound
+      ? Boolean(selectedSession?.unboundProject || !model.workspace.rootPath)
+      : (!targetThread?.cwd || !model.workspace.rootPath || sameProjectWorkspace(targetThread.cwd, model.workspace.rootPath)));
   const resolvedTargetThreadId = sameWorkspaceTarget ? targetThreadId : undefined;
   // An uncertain side effect is not replayed. Resume continues the original
   // task; the runtime finishes it from the current files.
@@ -11743,15 +14112,22 @@ const runCordisTask = async (
     ? launchedReasoningEffort
     : undefined;
   const launchedSessionId = sessionController.selectedId;
-  const targetIsUnbound = Boolean(
+  const resolvedTargetIsUnbound = Boolean(
     resolvedTargetThreadId
     && (projectlessThreadIds.has(resolvedTargetThreadId)
       || (targetThread ? sidebarProjectId(targetThread) === PROJECTLESS_ID : false))
   );
   const explicitlyUnboundLaunch = extraOptions.unboundProject !== undefined
     ? extraOptions.unboundProject
-    : Boolean(selectedSession?.unboundProject || targetIsUnbound);
-  const launchedWorkspacePath = explicitlyUnboundLaunch ? '' : (model.workspace.rootPath ?? '');
+    : resolvedTargetThreadId
+      ? resolvedTargetIsUnbound
+      : Boolean(selectedSession?.unboundProject);
+  const targetThreadHome = !explicitlyUnboundLaunch && resolvedTargetThreadId && targetThread?.cwd?.trim()
+    ? (mainCheckoutForTaskWorktree(targetThread.cwd.trim()) ?? targetThread.cwd.trim())
+    : '';
+  const launchedWorkspacePath = explicitlyUnboundLaunch
+    ? ''
+    : ((model.workspace.rootPath ?? '').trim() || targetThreadHome || (selectedSession?.workspacePath ?? '').trim());
   const launchedResumeThreadId = model.resumeThreadId;
   let ownerSessionId = launchedSessionId;
   let taskOptions!: RuntimeTaskOptions;
@@ -11844,7 +14220,7 @@ const runCordisTask = async (
         ownerSession.createdAtMs = launchNowMs;
       }
       ownerSession.workspacePath = taskOptions.workspacePath ?? '';
-      if (explicitlyUnboundLaunch) ownerSession.unboundProject = true;
+      ownerSession.unboundProject = explicitlyUnboundLaunch;
       ownerSession.threadId = taskOptions.threadId;
       rememberUnboundSessionThread(ownerSession, taskOptions.threadId);
       currentRunThreadId = taskOptions.threadId;
@@ -11910,7 +14286,7 @@ const runCordisTask = async (
     const canLaunch = withSession(ownerSessionId, () => {
       if (!isCurrentRunActive()) return false;
       if (!explicitlyUnboundLaunch && !taskOptions.workspacePath?.trim()) {
-        const hydratedRoot = (model.workspace.rootPath ?? '').trim();
+        const hydratedRoot = (model.workspace.rootPath ?? '').trim() || targetThreadHome;
         const owner = sessionController.forClientSessionId(ownerSessionId);
         if (hydratedRoot) {
           taskOptions.workspacePath = hydratedRoot;
@@ -11933,6 +14309,28 @@ const runCordisTask = async (
       return true;
     });
     if (!canLaunch) return;
+    if (desktopBridge.isNative() && !explicitlyUnboundLaunch && taskOptions.workspacePath?.trim()
+      && (!model.workspace.rootPath?.trim() || !sameWorkspaceRoot(model.workspace.rootPath, taskOptions.workspacePath))) {
+      const grant = await desktopBridge.setWorkspace(taskOptions.workspacePath);
+      withSession(ownerSessionId, () => {
+        if (!isCurrentRunActive()) return;
+        const nextWs = setWorkspace(model, grant.rootLabel, '', [], grant.rootPath);
+        update({
+          ...nextWs,
+          activeThreadId: model.activeThreadId,
+          resumeThreadId: model.resumeThreadId,
+          activeRun: model.activeRun,
+          timeline: model.timeline,
+          composer: model.composer
+        });
+        const owner = sessionController.forClientSessionId(ownerSessionId);
+        if (owner) {
+          owner.workspacePath = grant.rootPath ?? taskOptions.workspacePath ?? '';
+          owner.unboundProject = false;
+        }
+      });
+    }
+    if (!withSession(ownerSessionId, () => isCurrentRunActive())) return;
     const result = await desktopBridge.runModelTask(modelPrompt, launchedComposerModel || undefined, taskOptions);
     // The owner session may no longer be selected; everything from here on
     // settles inside its own state, never into the session the user switched to.
@@ -12170,9 +14568,11 @@ const runCordisTask = async (
 
 function closeSettings(): void {
   if (settingsSaving || catalogSaving) return;
+  stopWechatQrPolling();
   settingsVisible = false;
   catalogSession = dismissCatalogPicker(catalogSession);
   removeCatalogPickerDialog();
+  removeProviderDeleteDialog();
   pinNoticeSession.close();
   settingsError = '';
   settingsSaved = false;
@@ -12188,8 +14588,8 @@ const navButtonFromEvent = (event: Event): HTMLElement | undefined => {
 };
 const openNavigationPage = (page: string): void => {
   pendingNavPage = undefined;
-  activePage = page || 'workbench';
-  try { localStorage.setItem('hmcodex.activePage', activePage); } catch { /* storage may be unavailable */ }
+  setActivePage(page || 'workbench');
+  persistNavigation();
   transcriptStick = false;
   transcriptScrollTop = 0;
   navigationTouched = true;
@@ -12393,18 +14793,42 @@ app.addEventListener('click', (event) => {
     const item = model.timeline.find((candidate) => candidate.itemId === itemId);
     if (!item?.body.trim()) return;
     const draftPayload = buildRsiSkillDraftFromReport(item.body);
-    const labelSpan = actionElement.querySelector('span');
-    actionElement.disabled = true;
-    void desktopBridge.skillAction('create', draftPayload).then(() => {
-      taskActionNotice = `已保存待审核 Skill 草稿「${draftPayload.skillId}」（默认停用），请在「技能」页面人工审核后启用。`;
-      if (actionElement.isConnected) {
-        actionElement.dataset.actionState = 'done';
-        if (labelSpan) labelSpan.textContent = '已存草稿';
-      }
+    const currentUi = resolveDiagnosisReportRsiUiState(itemId, draftPayload, undefined);
+    if (currentUi.skill === 'pending' || currentUi.skill === 'done') return;
+    updateDiagnosisReportRsiUiState(itemId, {
+      skill: 'pending',
+      skillId: draftPayload.skillId,
+      skillName: draftPayload.name,
+      tone: 'pending',
+      notice: '正在保存待审核 Skill 草稿…',
+      showMemoryNav: false
+    });
+    syncDiagnosisReportRsiDom(itemId);
+    void desktopBridge.skillAction('create', draftPayload).then((res) => {
+      recordSavedRsiSkill(draftPayload, res?.skill);
+      taskActionNotice = `已保存待审核 Skill 草稿「${draftPayload.skillId}」（默认停用），请在「技能与记忆」页面人工审核后启用。`;
+      updateDiagnosisReportRsiUiState(itemId, {
+        skill: 'done',
+        skillId: res?.skill?.id?.trim() || draftPayload.skillId,
+        skillName: res?.skill?.name?.trim() || draftPayload.name,
+        tone: 'done',
+        notice: taskActionNotice,
+        showMemoryNav: true
+      });
+      syncDiagnosisReportRsiDom();
+      if (taskDiagnosisVisible) syncTaskDiagnosisPreview();
       render();
     }).catch((error) => {
-      if (actionElement.isConnected) actionElement.disabled = false;
       taskActionNotice = `保存待审 Skill 失败：${compactError(error)}`;
+      updateDiagnosisReportRsiUiState(itemId, {
+        skill: 'error',
+        skillId: draftPayload.skillId,
+        skillName: draftPayload.name,
+        tone: 'error',
+        notice: taskActionNotice,
+        showMemoryNav: false
+      });
+      syncDiagnosisReportRsiDom(itemId);
       render();
     });
     return;
@@ -12416,18 +14840,40 @@ app.addEventListener('click', (event) => {
     const item = model.timeline.find((candidate) => candidate.itemId === itemId);
     if (!item?.body.trim()) return;
     const proposal = buildRsiMemoryProposalFromReport(item.body);
-    const labelSpan = actionElement.querySelector('span');
-    actionElement.disabled = true;
-    void desktopBridge.memoryAction('propose', proposal).then(() => {
-      taskActionNotice = '已提交 RSI 记忆提案（PROPOSED 待审核态），请在「记忆」页面核验后激活。';
-      if (actionElement.isConnected) {
-        actionElement.dataset.actionState = 'done';
-        if (labelSpan) labelSpan.textContent = '已提议';
-      }
+    const memoryKey = normalizeRsiMemoryStatementKey(proposal.statement);
+    const currentUi = resolveDiagnosisReportRsiUiState(itemId, undefined, memoryKey);
+    if (currentUi.memory === 'pending' || currentUi.memory === 'done') return;
+    updateDiagnosisReportRsiUiState(itemId, {
+      memory: 'pending',
+      memoryKey,
+      tone: 'pending',
+      notice: '正在提交 RSI 记忆提案…',
+      showMemoryNav: false
+    });
+    syncDiagnosisReportRsiDom(itemId);
+    void desktopBridge.memoryAction('propose', proposal).then((proposedMemory) => {
+      recordProposedRsiMemory(proposal.statement, proposedMemory);
+      taskActionNotice = '已提交 RSI 记忆提案（PROPOSED 待审核态），请在「技能与记忆」页面核验后激活。';
+      updateDiagnosisReportRsiUiState(itemId, {
+        memory: 'done',
+        memoryKey: normalizeRsiMemoryStatementKey(proposedMemory?.statement || proposal.statement),
+        tone: 'done',
+        notice: taskActionNotice,
+        showMemoryNav: true
+      });
+      syncDiagnosisReportRsiDom();
+      if (taskDiagnosisVisible) syncTaskDiagnosisPreview();
       render();
     }).catch((error) => {
-      if (actionElement.isConnected) actionElement.disabled = false;
       taskActionNotice = `提交记忆提案失败：${compactError(error)}`;
+      updateDiagnosisReportRsiUiState(itemId, {
+        memory: 'error',
+        memoryKey,
+        tone: 'error',
+        notice: taskActionNotice,
+        showMemoryNav: false
+      });
+      syncDiagnosisReportRsiDom(itemId);
       render();
     });
     return;
@@ -12655,6 +15101,449 @@ app.addEventListener('click', (event) => {
   if (action === 'view-cell-journal') {
     const path = actionElement?.closest('.timeline-cell-unknown')?.querySelector<HTMLElement>('.cell-journal-path');
     path?.focus();
+    return;
+  }
+  if (action === 'select-settings-provider') {
+    event.preventDefault();
+    const targetId = actionElement?.dataset.providerId ?? '';
+    if (!targetId) return;
+    flushFormIntoSelectedProviderDraft();
+    const isCurrentlyOpen = !settingsAddProviderOpen && settingsEditingProviderOpen && targetId === settingsSelectedProviderId;
+    if (isCurrentlyOpen) {
+      settingsEditingProviderOpen = false;
+      settingsDraft = undefined;
+      render();
+      return;
+    }
+    const switchingProvider = targetId !== settingsSelectedProviderId;
+    settingsAddProviderOpen = false;
+    settingsAddDraft.error = '';
+    settingsEditingProviderOpen = true;
+    settingsSelectedProviderId = targetId;
+    settingsDraft = undefined;
+    settingsModelOptionsOpen = false;
+    settingsCustomizedOpen = false;
+    settingsProviderSavedNotice = '';
+    if (switchingProvider) {
+      catalogLoaded = false;
+      catalogAttempted = false;
+      catalogSession = dismissCatalogPicker(catalogSession);
+      removeCatalogPickerDialog();
+      const nextEntry = settingsProvidersDraft.find((entry) => entry.id === targetId);
+      if (nextEntry?.apiKeyEnv) void refreshProviderSecretStatus(nextEntry.apiKeyEnv);
+      render();
+      void loadProviderCatalog(targetId);
+    } else {
+      render();
+    }
+    return;
+  }
+  if (action === 'collapse-provider-editor') {
+    event.preventDefault();
+    flushFormIntoSelectedProviderDraft();
+    settingsEditingProviderOpen = false;
+    settingsDraft = undefined;
+    render();
+    return;
+  }
+  if (action === 'toggle-model-options') {
+    event.preventDefault();
+    flushFormIntoSelectedProviderDraft();
+    settingsModelOptionsOpen = !settingsModelOptionsOpen;
+    captureSettingsDraft();
+    render();
+    return;
+  }
+  if (action === 'toggle-provider-customized') {
+    event.preventDefault();
+    flushFormIntoSelectedProviderDraft();
+    settingsCustomizedOpen = !settingsCustomizedOpen;
+    captureSettingsDraft();
+    render();
+    return;
+  }
+  if (action === 'toggle-image-gen-section') {
+    event.preventDefault();
+    flushFormIntoSelectedProviderDraft();
+    settingsImageGenOpen = !settingsImageGenOpen;
+    captureSettingsDraft();
+    render();
+    return;
+  }
+  if (action === 'toggle-provider-key-visibility') {
+    event.preventDefault();
+    const current = activeDraftProviderEntry();
+    if (!current) return;
+    flushFormIntoSelectedProviderDraft();
+    providerApiKeyRevealedById = {
+      ...providerApiKeyRevealedById,
+      [current.id]: !providerApiKeyRevealedById[current.id]
+    };
+    captureSettingsDraft();
+    render();
+    return;
+  }
+  if (action === 'save-inline-provider') {
+    event.preventDefault();
+    const form = app?.querySelector<HTMLFormElement>('[data-form="model-settings"]');
+    if (form) form.requestSubmit();
+    return;
+  }
+  if (action === 'open-add-provider') {
+    event.preventDefault();
+    flushFormIntoSelectedProviderDraft();
+    settingsEditingProviderOpen = false;
+    settingsDraft = undefined;
+    settingsProviderSavedNotice = '';
+    settingsAddDraft = createEmptyAddProviderDraft(settingsProvidersDraft);
+    settingsAddMode = 'catalog';
+    settingsAddProviderOpen = true;
+    const presetEnv = settingsAddDraft.catalogApiKeyEnv.trim();
+    if (presetEnv) void refreshProviderSecretStatus(presetEnv);
+    render();
+    return;
+  }
+  if (action === 'cancel-add-provider') {
+    event.preventDefault();
+    if (settingsAddDraft.saving) return;
+    settingsAddProviderOpen = false;
+    settingsAddDraft.error = '';
+    render();
+    return;
+  }
+  if (action === 'set-add-provider-mode') {
+    event.preventDefault();
+    if (settingsAddDraft.saving) return;
+    const nextMode = actionElement?.dataset.mode === 'custom' ? 'custom' : 'catalog';
+    settingsAddMode = nextMode;
+    settingsAddDraft.error = '';
+    render();
+    return;
+  }
+  if (action === 'toggle-add-catalog-customized') {
+    event.preventDefault();
+    settingsAddDraft.catalogCustomizedOpen = !settingsAddDraft.catalogCustomizedOpen;
+    render();
+    return;
+  }
+  if (action === 'toggle-add-custom-advanced') {
+    event.preventDefault();
+    settingsAddDraft.customAdvancedOpen = !settingsAddDraft.customAdvancedOpen;
+    render();
+    return;
+  }
+  if (action === 'toggle-add-key-visibility') {
+    event.preventDefault();
+    settingsAddDraft.keyRevealed = !settingsAddDraft.keyRevealed;
+    render();
+    return;
+  }
+  if (action === 'confirm-add-provider') {
+    event.preventDefault();
+    if (settingsAddDraft.saving || settingsSaving || catalogSaving || !desktopBridge.isNative()) return;
+    const draft = settingsAddDraft;
+    const providerIdRe = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
+    const envNameRe = /^[A-Za-z_][A-Za-z0-9_]{0,119}$/u;
+    let newEntry: ModelProviderEntry;
+    let rawKey = '';
+    if (settingsAddMode === 'catalog') {
+      const preset = MODEL_PROVIDER_PRESETS.find((item) => item.id === draft.presetId) ?? MODEL_PROVIDER_PRESETS[0];
+      const entryId = (draft.catalogEntryId || preset.id).trim();
+      const baseURL = (draft.catalogBaseURL || preset.baseURL).trim();
+      const modelId = draft.catalogModel.trim();
+      const apiKeyEnv = (draft.catalogApiKeyEnv || preset.apiKeyEnv).trim();
+      const displayName = (draft.catalogDisplayName || preset.name).trim();
+      rawKey = draft.catalogApiKey;
+      if (!providerIdRe.test(entryId)) {
+        draft.error = '供应商 ID 格式无效（需以字母或数字开头，仅含字母、数字、.、_ 或 -）。';
+        draft.catalogCustomizedOpen = true;
+        render();
+        return;
+      }
+      if (settingsProvidersDraft.some((item) => item.id.toLowerCase() === entryId.toLowerCase())) {
+        draft.error = `供应商 ID「${entryId}」已存在，请在自定义设置中换一个 ID。`;
+        draft.catalogCustomizedOpen = true;
+        render();
+        return;
+      }
+      const urlErr = validateHttpBaseUrl(baseURL);
+      if (urlErr) {
+        draft.error = urlErr;
+        draft.catalogCustomizedOpen = true;
+        render();
+        return;
+      }
+      const keyErr = validateApiKeyDraft(rawKey);
+      if (keyErr) {
+        draft.error = keyErr;
+        render();
+        return;
+      }
+      if (!modelId) {
+        draft.error = '请填写默认模型 ID。';
+        render();
+        return;
+      }
+      if (!envNameRe.test(apiKeyEnv)) {
+        draft.error = 'API Key 环境变量名无效（仅支持字母、数字和下划线，且不能以数字开头）。';
+        draft.catalogCustomizedOpen = true;
+        render();
+        return;
+      }
+      newEntry = {
+        id: entryId,
+        name: displayName || entryId,
+        enabled: true,
+        provider: preset.provider as ModelConfig['provider'],
+        protocol: preset.protocol as ModelConfig['protocol'],
+        model: modelId,
+        baseURL,
+        apiKeyEnv,
+        ...(preset.sessionHeader ? { sessionHeader: preset.sessionHeader } : {})
+      };
+    } else {
+      const displayName = draft.customDisplayName.trim();
+      const baseURL = draft.customBaseURL.trim();
+      const entryId = (draft.customEntryId.trim() || deriveCustomProviderId(displayName || baseURL, settingsProvidersDraft));
+      const choice = CUSTOM_PROTOCOL_CHOICES.find((item) => item.id === draft.customProtocolChoice) ?? CUSTOM_PROTOCOL_CHOICES[0];
+      const modelId = draft.customModel.trim();
+      const apiKeyEnv = (draft.customApiKeyEnv.trim() || deriveApiKeyEnvFromId(entryId));
+      const endpoint = draft.customEndpoint.trim() || undefined;
+      const sessionHeader = draft.customSessionHeader.trim() || undefined;
+      rawKey = draft.customApiKey;
+      const urlErr = validateHttpBaseUrl(baseURL);
+      if (urlErr) {
+        draft.error = urlErr;
+        render();
+        return;
+      }
+      if (!providerIdRe.test(entryId)) {
+        draft.error = '供应商 ID 格式无效（需以字母或数字开头，仅含字母、数字、.、_ 或 -）。';
+        render();
+        return;
+      }
+      if (settingsProvidersDraft.some((item) => item.id.toLowerCase() === entryId.toLowerCase())) {
+        draft.error = `供应商 ID「${entryId}」已存在，请换一个 ID。`;
+        render();
+        return;
+      }
+      const keyErr = validateApiKeyDraft(rawKey);
+      if (keyErr) {
+        draft.error = keyErr;
+        render();
+        return;
+      }
+      if (!modelId) {
+        draft.error = '请填写默认模型 ID。';
+        render();
+        return;
+      }
+      if (!envNameRe.test(apiKeyEnv)) {
+        draft.error = 'API Key 环境变量名无效（仅支持字母、数字和下划线，且不能以数字开头）。';
+        draft.customAdvancedOpen = true;
+        render();
+        return;
+      }
+      newEntry = {
+        id: entryId,
+        name: displayName || entryId,
+        enabled: true,
+        provider: choice.provider,
+        protocol: choice.protocol,
+        model: modelId,
+        baseURL,
+        ...(endpoint ? { endpoint } : {}),
+        apiKeyEnv,
+        ...(sessionHeader ? { sessionHeader } : {})
+      };
+    }
+    const baseConfig = settingsConfig;
+    if (!baseConfig) return;
+    const nextProviders = [...settingsProvidersDraft, newEntry];
+    const nextActiveId = draft.setAsDefault ? newEntry.id : settingsActiveProviderId;
+    const nextConfig = syncConfigTopLevelFromActiveProvider(
+      { ...baseConfig, providers: nextProviders, activeProviderId: nextActiveId },
+      nextProviders,
+      nextActiveId
+    );
+    draft.saving = true;
+    draft.error = '';
+    render();
+    const trimmedKey = rawKey.trim();
+    const envName = (newEntry.apiKeyEnv ?? '').trim();
+    const secretTask = trimmedKey && envName
+      ? desktopBridge.saveProviderSecret(envName, trimmedKey).then((saved) => {
+          providerSecretSavedByEnv = { ...providerSecretSavedByEnv, [envName]: saved };
+        })
+      : Promise.resolve();
+    void secretTask.then(() => desktopBridge.saveModelConfig(nextConfig)).then(async (response) => {
+      const recoveredVision = resolveGlobalVisionModel(response.config);
+      settingsConfig = {
+        ...response.config,
+        ...(recoveredVision ? { visionModel: recoveredVision } : { visionModel: undefined })
+      };
+      settingsConfigPath = response.configPath;
+      const seeded = seedProvidersFromConfig(response.config);
+      settingsProvidersDraft = seeded.providers;
+      settingsActiveProviderId = seeded.activeProviderId;
+      settingsSelectedProviderId = newEntry.id;
+      settingsEditingProviderOpen = false;
+      settingsAddProviderOpen = false;
+      settingsAddDraft = createEmptyAddProviderDraft(seeded.providers);
+      settingsDraft = undefined;
+      settingsSaved = true;
+      settingsProviderSavedNotice = `已添加「${newEntry.name || newEntry.id}」${draft.setAsDefault ? '并设为默认提供商' : ''}。`;
+      catalogLoaded = false;
+      catalogAttempted = false;
+      taskDiagnosisConfiguredModelsLoaded = false;
+      if (envName) void refreshProviderSecretStatus(envName);
+      const snapshot = await desktopBridge.runtimeSnapshot();
+      if (snapshot) model = setRuntimeReady(model, snapshot);
+      await loadProviderCatalog(settingsSelectedProviderId || undefined);
+    }).catch((error) => {
+      settingsAddDraft.error = compactError(error);
+    }).finally(() => {
+      settingsAddDraft.saving = false;
+      render();
+    });
+    return;
+  }
+  if (action === 'set-default-provider') {
+    event.preventDefault();
+    const targetId = actionElement?.dataset.providerId || settingsSelectedProviderId;
+    flushFormIntoSelectedProviderDraft();
+    const targetEntry = settingsProvidersDraft.find((entry) => entry.id === targetId);
+    if (!targetEntry) return;
+    if (targetEntry.enabled === false) {
+      settingsError = '请先启用该供应商后再设为默认。';
+      render();
+      return;
+    }
+    const baseConfig = settingsConfig;
+    settingsActiveProviderId = targetEntry.id;
+    settingsSaved = false;
+    settingsError = '';
+    if (baseConfig && desktopBridge.isNative()) {
+      const nextConfig = syncConfigTopLevelFromActiveProvider(
+        { ...baseConfig, providers: settingsProvidersDraft, activeProviderId: targetEntry.id },
+        settingsProvidersDraft,
+        targetEntry.id
+      );
+      settingsSaving = true;
+      render();
+      void desktopBridge.saveModelConfig(nextConfig).then(async (response) => {
+        settingsConfig = response.config;
+        settingsConfigPath = response.configPath;
+        const seeded = seedProvidersFromConfig(response.config);
+        settingsProvidersDraft = seeded.providers;
+        settingsActiveProviderId = seeded.activeProviderId;
+        settingsSaved = true;
+        settingsProviderSavedNotice = `已将「${targetEntry.name || targetEntry.id}」设为默认提供商。`;
+        const snapshot = await desktopBridge.runtimeSnapshot();
+        if (snapshot) model = setRuntimeReady(model, snapshot);
+      }).catch((error) => {
+        settingsError = compactError(error);
+      }).finally(() => {
+        settingsSaving = false;
+        render();
+        syncVisionModelHint();
+      });
+    } else {
+      render();
+    }
+    return;
+  }
+  if (action === 'remove-settings-provider') {
+    event.preventDefault();
+    if (settingsProvidersDraft.length <= 1) return;
+    const targetId = actionElement?.dataset.providerId || settingsSelectedProviderId;
+    const targetEntry = settingsProvidersDraft.find((entry) => entry.id === targetId);
+    if (!targetEntry) return;
+    removeProviderDeleteDialog();
+    const dialog = document.createElement('dialog');
+    dialog.className = 'approval-confirmation';
+    dialog.setAttribute('aria-labelledby', 'provider-delete-title');
+    dialog.innerHTML = `
+      <h2 id="provider-delete-title">删除「${escapeHtml(targetEntry.name?.trim() || targetEntry.id)}」？</h2>
+      <p>删除后将从模型提供商列表中移除该配置（ID：<code>${escapeHtml(targetEntry.id)}</code>）。本机凭据库中的环境变量密钥不会自动删除，避免影响其他共享同一密钥的配置。</p>
+      <div class="approval-confirmation-actions">
+        <button class="secondary-button" type="button" data-provider-delete="cancel" autofocus>取消</button>
+        <button class="primary-action dsh-dialog-danger-btn" type="button" data-provider-delete="confirm">删除</button>
+      </div>`;
+    const closeDialog = (): void => { removeProviderDeleteDialog(); };
+    dialog.addEventListener('cancel', (ev) => { ev.preventDefault(); closeDialog(); });
+    dialog.addEventListener('click', (ev) => {
+      const choice = (ev.target as Element).closest<HTMLElement>('[data-provider-delete]')?.dataset.providerDelete;
+      if (!choice) return;
+      closeDialog();
+      if (choice !== 'confirm') return;
+      flushFormIntoSelectedProviderDraft();
+      const nextProviders = settingsProvidersDraft.filter((entry) => entry.id !== targetEntry.id);
+      let nextActiveId = settingsActiveProviderId;
+      if (nextActiveId === targetEntry.id) {
+        nextActiveId = (nextProviders.find((entry) => entry.enabled !== false) ?? nextProviders[0]).id;
+      }
+      if (settingsConfig?.visionModel && parseQualifiedModelId(settingsConfig.visionModel).providerId === targetEntry.id) {
+        settingsConfig = { ...settingsConfig, visionModel: undefined };
+      }
+      settingsProvidersDraft = nextProviders;
+      settingsActiveProviderId = nextActiveId;
+      if (settingsSelectedProviderId === targetEntry.id) {
+        settingsSelectedProviderId = nextActiveId;
+        settingsEditingProviderOpen = false;
+      }
+      delete providerApiKeyDraftById[targetEntry.id];
+      delete providerSecretClearById[targetEntry.id];
+      delete providerApiKeyRevealedById[targetEntry.id];
+      settingsDraft = undefined;
+      catalogLoaded = false;
+      catalogAttempted = false;
+      settingsSaved = false;
+      if (settingsConfig && desktopBridge.isNative()) {
+        const nextConfig = syncConfigTopLevelFromActiveProvider(
+          { ...settingsConfig, providers: nextProviders, activeProviderId: nextActiveId },
+          nextProviders,
+          nextActiveId
+        );
+        settingsSaving = true;
+        render();
+        void desktopBridge.saveModelConfig(nextConfig).then(async (response) => {
+          settingsConfig = response.config;
+          settingsConfigPath = response.configPath;
+          const seeded = seedProvidersFromConfig(response.config);
+          settingsProvidersDraft = seeded.providers;
+          settingsActiveProviderId = seeded.activeProviderId;
+          settingsProviderSavedNotice = `已删除「${targetEntry.name?.trim() || targetEntry.id}」。`;
+          taskDiagnosisConfiguredModelsLoaded = false;
+          const snapshot = await desktopBridge.runtimeSnapshot();
+          if (snapshot) model = setRuntimeReady(model, snapshot);
+          await loadProviderCatalog(settingsSelectedProviderId || undefined);
+        }).catch((error) => {
+          settingsError = compactError(error);
+        }).finally(() => {
+          settingsSaving = false;
+          render();
+        });
+      } else {
+        render();
+        void loadProviderCatalog(settingsSelectedProviderId);
+      }
+    });
+    providerDeleteDialog = dialog;
+    document.body.append(dialog);
+    dialog.showModal();
+    return;
+  }
+  if (action === 'clear-provider-secret') {
+    event.preventDefault();
+    const current = activeDraftProviderEntry();
+    if (current) {
+      providerSecretClearById = { ...providerSecretClearById, [current.id]: true };
+      providerApiKeyDraftById = { ...providerApiKeyDraftById, [current.id]: '' };
+    }
+    captureSettingsDraft();
+    settingsSaved = false;
+    render();
     return;
   }
   if (action === 'fetch-provider-models') {
@@ -12893,6 +15782,137 @@ app.addEventListener('click', (event) => {
     })();
     return;
   }
+  if (action === 'wechat-refresh') {
+    void refreshWechatPanel();
+    return;
+  }
+  if (action === 'wechat-toggle-expand') {
+    wechatConfigExpanded = !wechatConfigExpanded;
+    patchConnectorsSettingsPanel();
+    return;
+  }
+  if (action === 'wechat-qr-start') {
+    if (wechatSaving) return;
+    void (async () => {
+      wechatError = '';
+      wechatNotice = '';
+      wechatQrActive = true;
+      wechatQrStatus = 'loading';
+      wechatQrToken = '';
+      wechatQrImgContent = '';
+      patchWechatSettingsPanel();
+      try {
+        const res = await desktopBridge.wechatAction('qr-start');
+        if (!res.ok || !res.qrcode || !res.qrcodeImgContent) {
+          wechatQrActive = false;
+          wechatQrStatus = 'idle';
+          wechatError = res.error || '获取微信二维码失败';
+        } else {
+          wechatQrToken = res.qrcode;
+          wechatQrImgContent = res.qrcodeImgContent;
+          wechatQrStatus = 'wait';
+          startWechatQrPolling();
+        }
+      } catch (error) {
+        wechatQrActive = false;
+        wechatQrStatus = 'idle';
+        wechatError = compactError(error);
+      } finally {
+        patchWechatSettingsPanel();
+      }
+    })();
+    return;
+  }
+  if (action === 'wechat-qr-cancel') {
+    stopWechatQrPolling();
+    wechatQrActive = false;
+    wechatQrStatus = 'idle';
+    wechatQrToken = '';
+    wechatQrImgContent = '';
+    patchWechatSettingsPanel();
+    return;
+  }
+  if (action === 'wechat-toggle') {
+    if (wechatSaving) return;
+    const currentlyEnabled = actionElement?.dataset.wechatEnabled === 'true';
+    void (async () => {
+      wechatSaving = true;
+      wechatError = '';
+      wechatNotice = '';
+      patchWechatSettingsPanel();
+      try {
+        const res = await desktopBridge.wechatAction(currentlyEnabled ? 'disable' : 'enable');
+        if (res.ok) {
+          wechatConfig = res.config;
+          wechatState = res.state;
+          wechatNotice = currentlyEnabled ? '已暂停微信消息监听。' : '已启用微信消息监听。';
+        } else {
+          wechatError = res.error || '切换状态失败';
+        }
+      } catch (error) {
+        wechatError = compactError(error);
+      } finally {
+        wechatSaving = false;
+        patchWechatSettingsPanel();
+      }
+    })();
+    return;
+  }
+  if (action === 'wechat-logout') {
+    if (wechatSaving) return;
+    void (async () => {
+      stopWechatQrPolling();
+      wechatSaving = true;
+      wechatError = '';
+      wechatNotice = '';
+      patchWechatSettingsPanel();
+      try {
+        const res = await desktopBridge.wechatAction('logout');
+        if (res.ok) {
+          wechatConfig = res.config;
+          wechatState = res.state;
+          wechatDraft = createWechatDraftFromConfig(res.config);
+          wechatQrActive = false;
+          wechatQrStatus = 'idle';
+          wechatNotice = '已解除微信绑定并清理本地凭据。';
+        } else {
+          wechatError = res.error || '解绑失败';
+        }
+      } catch (error) {
+        wechatError = compactError(error);
+      } finally {
+        wechatSaving = false;
+        patchWechatSettingsPanel();
+      }
+    })();
+    return;
+  }
+  if (action === 'wechat-save-config') {
+    if (wechatSaving) return;
+    void (async () => {
+      wechatSaving = true;
+      wechatError = '';
+      wechatNotice = '';
+      patchWechatSettingsPanel();
+      try {
+        const res = await desktopBridge.wechatAction('update', { config: buildWechatConfigPayload(wechatDraft) });
+        if (res.ok) {
+          wechatConfig = res.config;
+          wechatState = res.state;
+          wechatDraft = createWechatDraftFromConfig(res.config);
+          wechatNotice = '微信接入策略已保存。';
+        } else {
+          wechatError = res.error || '保存策略失败';
+        }
+      } catch (error) {
+        wechatError = compactError(error);
+      } finally {
+        wechatSaving = false;
+        patchWechatSettingsPanel();
+      }
+    })();
+    return;
+  }
   if (action === 'close-project-picker') {
     closeProjectPicker();
     return;
@@ -12964,6 +15984,36 @@ app.addEventListener('click', (event) => {
     projectPickerVisible = false;
     render();
     void (async () => {
+      if (fromPicker && pickerMode === 'move-thread' && pickerThreadId) {
+        if (threadProjectChangeBlocked(pickerThreadId)) {
+          threadArchiveNotice = { text: '请等待当前运行中的任务结束后再修改任务所属项目。', error: true };
+          render();
+          return;
+        }
+        const previousRoot = model.workspace.rootPath;
+        workspaceChanging = true;
+        render();
+        let chosenPath = '';
+        try {
+          await workspaceReady;
+          const grant = await desktopBridge.chooseWorkspace();
+          chosenPath = grant.rootPath?.trim() ?? '';
+          if (previousRoot && chosenPath && !sameWorkspaceRoot(previousRoot, chosenPath)) {
+            await desktopBridge.setWorkspace(previousRoot);
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (!message.includes('cancelled')) {
+            threadArchiveNotice = { text: `无法添加项目目录：${compactError(error)}`, error: true };
+          }
+        } finally {
+          workspaceChanging = false;
+          render();
+        }
+        if (!chosenPath) return;
+        showProjectNameDialog({ mode: 'move-thread', threadId: pickerThreadId }, chosenPath);
+        return;
+      }
       const opened = await openWorkspace();
       if (!opened) return;
       const followUp = !fromPicker
@@ -12990,18 +16040,17 @@ app.addEventListener('click', (event) => {
     if (!target) return;
     historyView = undefined;
     focusedRunId = target.runId ?? null;
-    activePage = 'workbench';
+    setActivePage('workbench');
     render();
     requestAnimationFrame(() => { const node = app.querySelector<HTMLElement>('[data-item-id="' + CSS.escape(target.itemId) + '"]'); node?.querySelectorAll<HTMLDetailsElement>('details').forEach(d => d.open = true); node?.scrollIntoView({ block: 'center' }); });
     return;
   }
-  if (action === 'focus-run') { historyView = undefined; focusedRunId = actionElement?.dataset.runId ?? null; activePage = 'workbench'; localStorage.setItem('hmcodex.activePage', 'workbench'); if (focusedRunId) localStorage.setItem('hmcodex.focusedRunId', focusedRunId); else localStorage.removeItem('hmcodex.focusedRunId'); render(); return; }
+  if (action === 'focus-run') { historyView = undefined; focusedRunId = actionElement?.dataset.runId ?? null; setActivePage('workbench'); if (focusedRunId) localStorage.setItem('hmcodex.focusedRunId', focusedRunId); else localStorage.removeItem('hmcodex.focusedRunId'); render(); return; }
   if (action === 'clear-run-focus') { focusedRunId = null; localStorage.removeItem('hmcodex.focusedRunId'); render(); return; }
   if (action === 'memory-page') { const delta = Number(actionElement?.dataset.delta); if (delta === 1 || delta === -1) memoryPage = Math.max(1, memoryPage + delta); render(); return; }
   if (action === 'memory-record-page') { const delta = Number(actionElement?.dataset.delta); if (delta === 1 || delta === -1) memoryRecordPage = Math.max(1, memoryRecordPage + delta); render(); return; }
   if (action === 'view-memory-records') {
-    activePage = 'memory';
-    localStorage.setItem('hmcodex.activePage', activePage);
+    setActivePage('memory');
     render();
     requestAnimationFrame(() => {
       const section = app.querySelector<HTMLDetailsElement>('[data-disclosure-id="memory-records:page"]');
@@ -13024,8 +16073,7 @@ app.addEventListener('click', (event) => {
     memoryPage = Math.floor(memoryIndex / 8) + 1;
     memoryEditState = { memoryId: memory.memoryId, statement: memory.statement, scope: memory.scope, confidence: String(memory.confidence), sourceEventIds: (memory.sourceEventIds ?? []).join(', '), sensitivity: memory.sensitivity ?? 'INTERNAL' };
     memoryEditError = '';
-    activePage = 'memory';
-    localStorage.setItem('hmcodex.activePage', 'memory');
+    setActivePage('memory');
     render();
     requestAnimationFrame(() => app.querySelector<HTMLTextAreaElement>('[data-form="memory-edit"] textarea[name="statement"]')?.focus());
     return;
@@ -13035,8 +16083,7 @@ app.addEventListener('click', (event) => {
   if (action === 'run-recovery-check') void runRecoveryCheck();
   if (action === 'cancel-recovery-approval' || action === 'revoke-recovery-lease') { void runRecoveryRecordAction(actionElement!); return; }
   if (action === 'view-recovery-record') {
-    activePage = 'safety';
-    localStorage.setItem('hmcodex.activePage', 'safety');
+    setActivePage('safety');
     contextVisible = true;
     render();
     requestAnimationFrame(() => app.querySelector('.execution-state-section')?.scrollIntoView({ block: 'center' }));
@@ -13060,6 +16107,497 @@ app.addEventListener('click', (event) => {
   if (action === 'open-schedules') {
     openNavigationPage('schedules');
     void refreshSchedulesList();
+    return;
+  }
+  if (action === 'toggle-superagent-default') {
+    superagentDefaultMode = !superagentDefaultMode;
+    writeSuperagentDefaultMode(superagentDefaultMode, typeof localStorage !== 'undefined' ? localStorage : null);
+    composerPromptError = '';
+    refreshModeControls();
+    renderRunControls();
+    render();
+    requestAnimationFrame(() => app.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus({ preventScroll: true }));
+    return;
+  }
+  if (action === 'open-superagent') {
+    openNavigationPage('superagent');
+    return;
+  }
+  if (action === 'open-bothub') {
+    openNavigationPage('bothub');
+    return;
+  }
+  if (action === 'bothub-refresh') {
+    void refreshBothubState();
+    return;
+  }
+  if (action === 'bothub-toggle-new-room') {
+    bothubNewRoomOpen = !bothubNewRoomOpen;
+    if (bothubNewRoomOpen) bothubNewBotOpen = false;
+    render();
+    return;
+  }
+  if (action === 'bothub-toggle-new-bot') {
+    bothubNewBotOpen = !bothubNewBotOpen;
+    if (bothubNewBotOpen) bothubNewRoomOpen = false;
+    render();
+    return;
+  }
+  if (action === 'bothub-side-tab') {
+    const tab = actionElement?.dataset.tab === 'spaces' ? 'spaces' : 'bots';
+    bothubSideTab = tab;
+    render();
+    return;
+  }
+  if (action === 'bothub-select-bot') {
+    const botId = (actionElement?.dataset.botId ?? '').trim();
+    if (!botId) return;
+    bothubTargetKind = 'bot';
+    bothubSelectedBotId = botId;
+    bothubConfirmDeleteBotId = '';
+    bothubComposerMode = 'chat';
+    bothubError = '';
+    if (bothubInspectorTab === 'members' || bothubInspectorTab === 'spaces' || bothubInspectorTab === 'pacts') {
+      bothubInspectorTab = 'profile';
+    }
+    const directRoom = findDirectRoomForBot(bothubRooms, botId);
+    bothubSelectedRoomId = directRoom?.roomId ?? '';
+    if (!directRoom) {
+      bothubMessages = [];
+      bothubMessagesRoomId = '';
+      persistBothubSnapshotCache();
+      render();
+      return;
+    }
+    bothubMessages = bothubMessagesRoomId === directRoom.roomId ? bothubMessages : [];
+    persistBothubSnapshotCache();
+    render();
+    void refreshBothubState(directRoom.roomId);
+    return;
+  }
+  if (action === 'bothub-select-room') {
+    const nextRoomId = (actionElement?.dataset.roomId ?? '').trim();
+    if (!nextRoomId) return;
+    const room = bothubRooms.find((r) => r.roomId === nextRoomId);
+    if (room?.kind === 'DIRECT' && room.botIds[0]) {
+      bothubTargetKind = 'bot';
+      bothubSelectedBotId = room.botIds[0];
+      if (bothubInspectorTab === 'members' || bothubInspectorTab === 'spaces' || bothubInspectorTab === 'pacts') {
+        bothubInspectorTab = 'profile';
+      }
+    } else {
+      bothubTargetKind = 'room';
+      if (bothubInspectorTab === 'profile' || bothubInspectorTab === 'rules') {
+        bothubInspectorTab = 'members';
+      }
+    }
+    bothubConfirmDeleteBotId = '';
+    bothubComposerMode = 'chat';
+    bothubSelectedRoomId = nextRoomId;
+    bothubMessages = bothubMessagesRoomId === nextRoomId ? bothubMessages : [];
+    persistBothubSnapshotCache();
+    render();
+    void refreshBothubState(nextRoomId);
+    return;
+  }
+  if (action === 'bothub-set-primary') {
+    const botId = (actionElement?.dataset.botId ?? '').trim();
+    const bot = bothubBots.find((b) => b.botId === botId);
+    if (!bot) return;
+    bothubPrimaryBotId = bot.botId;
+    try { localStorage.setItem('hmcodex.bothub.primaryBotId', bot.botId); } catch { /* ignore */ }
+    persistBothubSnapshotCache();
+    bothubNotice = `已将 @${bot.handle} 设为主协调官（Primary Bot）。`;
+    bothubError = '';
+    render();
+    return;
+  }
+  if (action === 'bothub-open-inspector') {
+    const rawTab = (actionElement?.dataset.tab ?? '').trim() as BothubInspectorTab;
+    const allowed: BothubInspectorTab[] = ['profile', 'rules', 'routines', 'members', 'spaces', 'pacts'];
+    if (allowed.includes(rawTab)) bothubInspectorTab = rawTab;
+    bothubInspectorOpen = true;
+    render();
+    return;
+  }
+  if (action === 'bothub-toggle-inspector') {
+    bothubInspectorOpen = !bothubInspectorOpen;
+    if (bothubInspectorOpen) {
+      if (bothubTargetKind === 'room' && (bothubInspectorTab === 'profile' || bothubInspectorTab === 'rules')) {
+        bothubInspectorTab = 'members';
+      } else if (bothubTargetKind === 'bot' && (bothubInspectorTab === 'members' || bothubInspectorTab === 'spaces' || bothubInspectorTab === 'pacts')) {
+        bothubInspectorTab = 'profile';
+      }
+    }
+    render();
+    return;
+  }
+  if (action === 'bothub-close-inspector') {
+    bothubInspectorOpen = false;
+    bothubConfirmDeleteBotId = '';
+    render();
+    return;
+  }
+  if (action === 'bothub-toggle-rule-mode') {
+    bothubComposerMode = bothubComposerMode === 'rule' ? 'chat' : 'rule';
+    render();
+    focusBothubComposer();
+    return;
+  }
+  if (action === 'bothub-quick-rule') {
+    bothubComposerMode = 'rule';
+    render();
+    focusBothubComposer();
+    return;
+  }
+  if (action === 'bothub-prefill-composer') {
+    if (bothubBusy) return;
+    const text = actionElement?.dataset.text ?? '';
+    bothubComposerMode = 'chat';
+    bothubComposerText = text;
+    render();
+    focusBothubComposer();
+    return;
+  }
+  if (action === 'bothub-dismiss-banner') {
+    bothubError = '';
+    bothubNotice = '';
+    render();
+    return;
+  }
+  if (action === 'bothub-jump-checkin') {
+    const pending = bothubCheckins.find((c) => c.status === 'PENDING');
+    if (!pending) return;
+    const targetRoom = bothubRooms.find((r) => r.roomId === pending.roomId);
+    if (targetRoom?.kind === 'GROUP') {
+      bothubTargetKind = 'room';
+      bothubSelectedRoomId = targetRoom.roomId;
+    } else {
+      bothubTargetKind = 'bot';
+      bothubSelectedBotId = targetRoom?.botIds[0] || pending.botId || bothubPrimaryBotId;
+      bothubSelectedRoomId = targetRoom?.roomId ?? findDirectRoomForBot(bothubRooms, bothubSelectedBotId)?.roomId ?? '';
+    }
+    render();
+    if (bothubSelectedRoomId) void refreshBothubState(bothubSelectedRoomId);
+    requestAnimationFrame(() => {
+      app.querySelector<HTMLElement>('[data-bothub-checkins]')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+    return;
+  }
+  if (action === 'bothub-quick-mount-bot' || action === 'bothub-toggle-bot-in-room') {
+    const botId = (actionElement?.dataset.botId ?? '').trim();
+    const roomId = (actionElement?.dataset.roomId ?? '').trim();
+    const room = bothubRooms.find((r) => r.roomId === roomId);
+    const bot = bothubBots.find((b) => b.botId === botId);
+    if (!room || !bot || bothubBusy) return;
+    const isMounted = room.botIds.includes(botId);
+    if (action === 'bothub-quick-mount-bot' && isMounted) return;
+    const nextIds = isMounted
+      ? room.botIds.filter((id) => id !== botId)
+      : [...new Set([...room.botIds, botId])].slice(0, 6);
+    if (nextIds.length === 0) {
+      bothubError = '群聊至少需要保留 1 个常驻 Bot。';
+      render();
+      return;
+    }
+    if (!isMounted && room.botIds.length >= 6) {
+      bothubError = '单个群聊最多挂载 6 个 Bot。';
+      render();
+      return;
+    }
+    bothubBusy = true;
+    bothubError = '';
+    render();
+    void (async () => {
+      try {
+        const resp = await desktopBridge.bothubAction('room-update', { roomId: room.roomId, botIds: nextIds });
+        if (resp.ok === false) bothubError = resp.error || '更新群成员失败';
+        else {
+          applyBothubSnapshot(resp);
+          bothubNotice = isMounted
+            ? `已将 @${bot.handle} 移出「${room.title}」。`
+            : `已将 @${bot.handle} 挂载到「${room.title}」。`;
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (action === 'bothub-toggle-bot-enabled') {
+    const botId = (actionElement?.dataset.botId ?? '').trim();
+    const bot = bothubBots.find((b) => b.botId === botId);
+    if (!bot || bothubBusy) return;
+    const nextEnabled = !(bot.enabled && bot.status !== 'PAUSED');
+    bothubBusy = true;
+    bothubError = '';
+    render();
+    void (async () => {
+      try {
+        const resp = await desktopBridge.bothubAction('bot-upsert', {
+          botId: bot.botId,
+          handle: bot.handle,
+          configJson: JSON.stringify({ enabled: nextEnabled, status: nextEnabled ? 'IDLE' : 'PAUSED' })
+        });
+        if (resp.ok === false) bothubError = resp.error || '更新 Bot 状态失败';
+        else {
+          applyBothubSnapshot(resp);
+          bothubNotice = nextEnabled ? `已恢复 @${bot.handle} 常驻待命。` : `已暂停 @${bot.handle}。`;
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (action === 'bothub-request-delete-bot') {
+    const botId = (actionElement?.dataset.botId ?? '').trim();
+    if (!botId) return;
+    bothubConfirmDeleteBotId = botId;
+    render();
+    return;
+  }
+  if (action === 'bothub-cancel-delete-bot') {
+    bothubConfirmDeleteBotId = '';
+    render();
+    return;
+  }
+  if (action === 'bothub-confirm-delete-bot') {
+    const botId = (actionElement?.dataset.botId ?? '').trim();
+    const bot = bothubBots.find((b) => b.botId === botId);
+    if (!bot || bot.builtin || bothubBusy) return;
+    bothubBusy = true;
+    bothubError = '';
+    render();
+    void (async () => {
+      try {
+        const resp = await desktopBridge.bothubAction('bot-delete', { botId: bot.botId });
+        if (resp.ok === false) bothubError = resp.error || '删除 Bot 失败';
+        else {
+          bothubConfirmDeleteBotId = '';
+          bothubSelectedBotId = '';
+          bothubTargetKind = 'bot';
+          bothubSelectedRoomId = '';
+          bothubInspectorOpen = false;
+          applyBothubSnapshot(resp);
+          bothubNotice = `已删除自定义 Bot @${bot.handle}。`;
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (action === 'bothub-insert-mention') {
+    if (bothubBusy) return;
+    const handle = (actionElement?.dataset.handle ?? '').trim();
+    if (!handle) return;
+    const area = app.querySelector<HTMLTextAreaElement>('form[data-form="bothub-send"] textarea[name="text"]');
+    const current = area?.value ?? bothubComposerText;
+    bothubComposerText = appendBotMention(current, handle);
+    render();
+    focusBothubComposer();
+    return;
+  }
+  if (action === 'bothub-approve' || action === 'bothub-reject') {
+    const checkinId = (actionElement?.dataset.checkinId ?? '').trim();
+    if (!checkinId) return;
+    bothubBusy = true;
+    bothubError = '';
+    render();
+    void (async () => {
+      try {
+        const chkRoomId = bothubCheckins.find((c) => c.checkinId === checkinId)?.roomId || bothubSelectedRoomId;
+        const resp = await desktopBridge.bothubAction(action === 'bothub-approve' ? 'approve' : 'reject', {
+          checkinId,
+          roomId: chkRoomId
+        });
+        if (resp.ok === false) bothubError = resp.error || '审批操作失败';
+        else {
+          applyBothubSnapshot(resp);
+          bothubNotice = action === 'bothub-approve' ? `已批准 ${checkinId}，流程已继续。` : `已拒绝 ${checkinId}。`;
+          scrollBothubMessagesToBottom();
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (action === 'bothub-run-routine') {
+    const routineId = (actionElement?.dataset.routineId ?? '').trim();
+    if (!routineId || bothubBusy) return;
+    bothubBusy = true;
+    bothubError = '';
+    render();
+    void (async () => {
+      try {
+        const targetRoomId = bothubTargetKind === 'bot' && bothubSelectedBotId
+          ? await ensureDirectRoomIdForBot(bothubSelectedBotId)
+          : (bothubSelectedRoomId || listGroupRooms(bothubRooms)[0]?.roomId || '');
+        if (!targetRoomId) throw new Error('请先选择对话或群聊');
+        const resp = await desktopBridge.bothubAction('routine-run', {
+          routineId,
+          roomId: targetRoomId
+        });
+        if (resp.ok === false) bothubError = resp.error || '流程执行失败';
+        else {
+          applyBothubSnapshot(resp);
+          bothubNotice = resp.pausedForApproval ? '流程包含副作用步骤，已暂停并生成人工确认卡片。' : '流程执行完成。';
+          scrollBothubMessagesToBottom();
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (action === 'toggle-superagent-completed') {
+    superagentCompletedCollapsed = !superagentCompletedCollapsed;
+    writeSuperagentCompletedCollapsed(superagentCompletedCollapsed, typeof localStorage !== 'undefined' ? localStorage : null);
+    updateSuperagentRail();
+    return;
+  }
+  if (action === 'open-superagent-completed') {
+    captureSettingsDraft();
+    if (settingsVisible) closeSettings();
+    const ticketId = actionElement?.dataset.ticketId ?? '';
+    const ddaThreadId = (actionElement?.dataset.ddaThreadId ?? '').trim();
+    superagentInspectedTicketId = ticketId;
+    if (ddaThreadId && !liveTaskRunning()) {
+      const thread = model.threads.find((item) => item.id === ddaThreadId);
+      if (thread) rememberActiveBoundProject(sidebarProjectId(thread));
+      void selectThread(ddaThreadId).then(() => {
+        if (model.activeThreadId !== ddaThreadId) {
+          openNavigationPage('superagent');
+        } else {
+          updateSuperagentRail();
+        }
+      });
+      return;
+    }
+    openNavigationPage('superagent');
+    return;
+  }
+  if (action === 'superagent-open-thread') {
+    const threadId = (actionElement?.dataset.threadId ?? '').trim();
+    if (!threadId) return;
+    captureSettingsDraft();
+    if (settingsVisible) closeSettings();
+    const thread = model.threads.find((item) => item.id === threadId);
+    if (thread) rememberActiveBoundProject(sidebarProjectId(thread));
+    void selectThread(threadId);
+    return;
+  }
+  if (action === 'superagent-close-inspected') {
+    superagentInspectedTicketId = '';
+    render();
+    return;
+  }
+  if (action === 'superagent-refresh') {
+    superagentNotice = '';
+    void refreshSuperagentState();
+    return;
+  }
+  if (action === 'superagent-toggle-config') {
+    superagentConfigOpen = !superagentConfigOpen;
+    if (superagentConfigOpen) superagentConfigDraft = createSuperagentConfigDraft(superagentConfig);
+    render();
+    return;
+  }
+  if (action === 'superagent-focus-thread') {
+    superagentSelectedThreadKey = actionElement?.dataset.threadKey ?? '';
+    superagentNotice = superagentSelectedThreadKey ? `已切换到 Thread ${superagentSelectedThreadKey}，下一条输入将直通对应 Worker。` : '';
+    render();
+    requestAnimationFrame(() => {
+      const target = isSuperagentComposerRouting()
+        ? app.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+        : app.querySelector<HTMLTextAreaElement>('form[data-form="superagent-submit"] textarea[name="text"]');
+      target?.focus({ preventScroll: true });
+    });
+    return;
+  }
+  if (action === 'superagent-tick' || action === 'superagent-watchdog' || action === 'superagent-poll-channels') {
+    superagentBusy = true;
+    superagentError = '';
+    render();
+    void (async () => {
+      try {
+        const op = action === 'superagent-poll-channels'
+          ? 'poll-channels'
+          : (action === 'superagent-tick' ? 'tick' : 'watchdog');
+        const resp = await desktopBridge.superagentAction(op);
+        if (resp.ok === false) superagentError = resp.error || '操作失败';
+        else {
+          applySuperagentSnapshot(resp);
+          if (action === 'superagent-poll-channels') {
+            const wx = resp.channels?.wechat?.routed?.length ?? 0;
+            const gh = resp.channels?.github?.ingested?.length ?? 0;
+            const ig = resp.channels?.github?.ignored ?? 0;
+            superagentNotice = `外部事件拉取完成：微信受理 ${wx} 条，GitHub 受理 ${gh} 条（过滤 ${ig} 条）。`;
+          } else {
+            superagentNotice = action === 'superagent-tick'
+              ? '已完成一轮外部事件轮询、调度与 Watchdog 巡检。'
+              : `Watchdog 巡检完成（检查 ${resp.checked ?? 0} 个运行中 Worker，介入 ${resp.interventions?.length ?? 0} 次）。`;
+          }
+        }
+      } catch (error) {
+        superagentError = compactError(error);
+      } finally {
+        superagentBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (action === 'superagent-adopt' || action === 'superagent-dry-run' || action === 'superagent-discard' || action === 'superagent-stop') {
+    const ticketId = actionElement?.dataset.ticketId ?? '';
+    if (!ticketId) return;
+    superagentBusy = true;
+    superagentError = '';
+    render();
+    void (async () => {
+      try {
+        const op = action === 'superagent-dry-run'
+          ? 'adopt'
+          : (action === 'superagent-adopt' ? 'adopt' : action === 'superagent-discard' ? 'discard' : 'stop');
+        const resp = await desktopBridge.superagentAction(op, {
+          ticketId,
+          dryRun: action === 'superagent-dry-run'
+        });
+        if (resp.ok === false) superagentError = resp.error || '操作失败';
+        else {
+          superagentNotice = action === 'superagent-dry-run'
+            ? `冲突预检通过：${resp.merge?.mergedFiles?.length ?? 0} 个文件可安全合并。`
+            : action === 'superagent-adopt'
+              ? `已采纳并合并工单 ${ticketId}。`
+              : action === 'superagent-discard'
+                ? `已丢弃工单 ${ticketId} 的隔离分支。`
+                : `已停止工单 ${ticketId}。`;
+          await refreshSuperagentState();
+        }
+      } catch (error) {
+        superagentError = compactError(error);
+      } finally {
+        superagentBusy = false;
+        render();
+      }
+    })();
     return;
   }
   if (action === 'schedule-refresh') {
@@ -13208,8 +16746,7 @@ app.addEventListener('click', (event) => {
     if (threadId) {
       const thread = model.threads.find((item) => item.id === threadId);
       if (thread) rememberActiveBoundProject(sidebarProjectId(thread));
-      activePage = 'workbench';
-      try { localStorage.setItem('hmcodex.activePage', 'workbench'); } catch { /* storage may be unavailable */ }
+      setActivePage('workbench');
       void selectThread(threadId);
     }
     return;
@@ -13296,15 +16833,39 @@ app.addEventListener('click', (event) => {
     if (action === 'rsi-card-save-skill') {
       if (!desktopBridge.isNative()) return;
       const skillDraft = buildRsiSkillDraftFromSuggestion(targetItem, cohortCtx);
+      const modalKey = rsiModalSkillKey(skillDraft);
+      const transient = diagnosisModalRsiSkillState.get(modalKey);
+      const alreadySaved = isRsiSkillDraftSaved(skillDraft, {
+        ledger: rsiPersistedLedger,
+        runtimeSkills: [...customSkills, ...builtinSkills],
+        alreadyCoveredSkillId: targetItem.alreadyCoveredBySkill?.id
+      });
+      if (transient === 'pending' || transient === 'done' || alreadySaved) return;
+      diagnosisModalRsiSkillState.set(modalKey, 'pending');
       actionElement.disabled = true;
-      void desktopBridge.skillAction('create', skillDraft).then(() => {
-        taskDiagnosisNotice = `已保存待审 Skill 草稿「${skillDraft.skillId}」（默认停用），请在「技能」页面人工审核启用。`;
+      actionElement.dataset.actionState = 'pending';
+      actionElement.setAttribute('aria-busy', 'true');
+      actionElement.textContent = '保存中…';
+      taskDiagnosisNotice = '正在保存待审 Skill 草稿…';
+      const pendingStatusEl = app.querySelector<HTMLElement>('.diagnosis-footer-note');
+      if (pendingStatusEl) pendingStatusEl.textContent = taskDiagnosisNotice;
+      void desktopBridge.skillAction('create', skillDraft).then((res) => {
+        diagnosisModalRsiSkillState.delete(modalKey);
+        recordSavedRsiSkill(skillDraft, res?.skill);
+        taskDiagnosisNotice = `已保存待审 Skill 草稿「${skillDraft.skillId}」（默认停用），请在「技能与记忆」页面人工审核启用。`;
         actionElement.dataset.actionState = 'done';
+        actionElement.setAttribute('aria-busy', 'false');
         actionElement.textContent = '已存草稿';
         const statusEl = app.querySelector<HTMLElement>('.diagnosis-footer-note');
         if (statusEl) statusEl.textContent = taskDiagnosisNotice;
+        syncDiagnosisReportRsiDom();
+        if (taskDiagnosisVisible) syncTaskDiagnosisPreview();
       }).catch((error) => {
+        diagnosisModalRsiSkillState.set(modalKey, 'error');
         actionElement.disabled = false;
+        actionElement.dataset.actionState = 'error';
+        actionElement.setAttribute('aria-busy', 'false');
+        actionElement.textContent = '待审 Skill';
         taskDiagnosisNotice = `保存待审 Skill 失败：${compactError(error)}`;
         const statusEl = app.querySelector<HTMLElement>('.diagnosis-footer-note');
         if (statusEl) statusEl.textContent = taskDiagnosisNotice;
@@ -13314,15 +16875,38 @@ app.addEventListener('click', (event) => {
     if (action === 'rsi-card-propose-memory') {
       if (!desktopBridge.isNative()) return;
       const proposal = buildRsiMemoryProposalFromSuggestion(targetItem);
+      const modalKey = normalizeRsiMemoryStatementKey(proposal.statement);
+      const transient = diagnosisModalRsiMemoryState.get(modalKey);
+      const alreadyProposed = isRsiMemoryStatementProposed(modalKey, {
+        ledger: rsiPersistedLedger,
+        runtimeMemories: model.memories
+      });
+      if (transient === 'pending' || transient === 'done' || alreadyProposed) return;
+      diagnosisModalRsiMemoryState.set(modalKey, 'pending');
       actionElement.disabled = true;
-      void desktopBridge.memoryAction('propose', proposal).then(() => {
-        taskDiagnosisNotice = '已提交 RSI 记忆提案（PROPOSED 待审核态），请在「记忆」页面核验激活。';
+      actionElement.dataset.actionState = 'pending';
+      actionElement.setAttribute('aria-busy', 'true');
+      actionElement.textContent = '提议中…';
+      taskDiagnosisNotice = '正在提交 RSI 记忆提案…';
+      const pendingStatusEl = app.querySelector<HTMLElement>('.diagnosis-footer-note');
+      if (pendingStatusEl) pendingStatusEl.textContent = taskDiagnosisNotice;
+      void desktopBridge.memoryAction('propose', proposal).then((proposedMemory) => {
+        diagnosisModalRsiMemoryState.delete(modalKey);
+        recordProposedRsiMemory(proposal.statement, proposedMemory);
+        taskDiagnosisNotice = '已提交 RSI 记忆提案（PROPOSED 待审核态），请在「技能与记忆」页面核验激活。';
         actionElement.dataset.actionState = 'done';
+        actionElement.setAttribute('aria-busy', 'false');
         actionElement.textContent = '已提议';
         const statusEl = app.querySelector<HTMLElement>('.diagnosis-footer-note');
         if (statusEl) statusEl.textContent = taskDiagnosisNotice;
+        syncDiagnosisReportRsiDom();
+        if (taskDiagnosisVisible) syncTaskDiagnosisPreview();
       }).catch((error) => {
+        diagnosisModalRsiMemoryState.set(modalKey, 'error');
         actionElement.disabled = false;
+        actionElement.dataset.actionState = 'error';
+        actionElement.setAttribute('aria-busy', 'false');
+        actionElement.textContent = '提议记忆';
         taskDiagnosisNotice = `提交记忆提案失败：${compactError(error)}`;
         const statusEl = app.querySelector<HTMLElement>('.diagnosis-footer-note');
         if (statusEl) statusEl.textContent = taskDiagnosisNotice;
@@ -13712,6 +17296,17 @@ app.addEventListener('click', (event) => {
     return;
   }
   if (action === 'new-task') {
+    if (isSuperagentComposerRouting()) {
+      if (workspaceChanging && !sessionWorkspaceSyncInFlight) return;
+      superagentSelectedThreadKey = '';
+      superagentError = '';
+      superagentNotice = '已准备新工单：在下方输入任务即可投递到超级智能体并发执行。';
+      if (activePage !== 'superagent') openNavigationPage('superagent');
+      else render();
+      void refreshSuperagentState();
+      requestAnimationFrame(() => app.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus({ preventScroll: true }));
+      return;
+    }
     if (workspaceChanging && !sessionWorkspaceSyncInFlight) return;
     // Default directly to the project chosen for the previous new task
     // (including "不选择项目") instead of forcing the picker modal each time.
@@ -13721,9 +17316,37 @@ app.addEventListener('click', (event) => {
     return;
   }
   if (action === 'open-project-picker') {
-    if (model.activeThreadId || running || liveTaskRunning() || (workspaceChanging && !sessionWorkspaceSyncInFlight)) return;
+    if (model.activeThreadId) {
+      if (threadProjectChangeBlocked(model.activeThreadId)) {
+        threadArchiveNotice = { text: '请等待当前运行中的任务结束后再修改任务所属项目。', error: true };
+        render();
+        return;
+      }
+      projectPickerMode = 'move-thread';
+      projectPickerThreadId = model.activeThreadId;
+      projectPickerVisible = true;
+      render();
+      return;
+    }
+    if (running || liveTaskRunning() || (workspaceChanging && !sessionWorkspaceSyncInFlight)) return;
     projectPickerMode = 'draft-project';
     projectPickerThreadId = '';
+    projectPickerVisible = true;
+    render();
+    return;
+  }
+  if (action === 'change-thread-project') {
+    const threadId = actionElement?.dataset.threadId ?? '';
+    if (!threadId) return;
+    if (threadProjectChangeBlocked(threadId)) {
+      if (anyTaskRunning()) {
+        threadArchiveNotice = { text: '请等待当前运行中的任务结束后再修改任务所属项目。', error: true };
+        render();
+      }
+      return;
+    }
+    projectPickerMode = 'move-thread';
+    projectPickerThreadId = threadId;
     projectPickerVisible = true;
     render();
     return;
@@ -13821,8 +17444,7 @@ app.addEventListener('click', (event) => {
     const id = actionElement?.dataset.councilId ?? '';
     const councilName = actionElement?.dataset.councilName ?? '';
     if (!id) return;
-    activePage = 'workbench';
-    localStorage.setItem('hmcodex.activePage', activePage);
+    setActivePage('workbench');
     render();
     const promptInput = app.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
     if (promptInput) {
@@ -13896,8 +17518,7 @@ app.addEventListener('click', (event) => {
   if (action === 'use-skill-in-composer') {
     const id = actionElement?.dataset.skillId ?? '';
     if (!id) return;
-    activePage = 'workbench';
-    localStorage.setItem('hmcodex.activePage', activePage);
+    setActivePage('workbench');
     render();
     const promptInput = app.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
     if (promptInput) {
@@ -13924,7 +17545,26 @@ app.addEventListener('click', (event) => {
           await desktopBridge.skillAction('update', { skillId: id, enabled });
           skillFormNotice = enabled ? `已启用技能 ${id}` : `已停用技能 ${id}`;
         } else {
+          const existing = customSkills.find((item) => item.id === id);
           await desktopBridge.skillAction('delete', { skillId: id });
+          persistRsiLedger(removeRsiSkillFromLedger(rsiPersistedLedger, { skillId: id, name: existing?.name }));
+          for (const [key] of diagnosisModalRsiSkillState.entries()) {
+            const sepIdx = key.indexOf('|');
+            const keyId = sepIdx >= 0 ? key.slice(0, sepIdx) : key;
+            const keyName = sepIdx >= 0 ? key.slice(sepIdx + 1) : '';
+            if (matchesRsiSkillTarget({ id, name: existing?.name }, { skillId: keyId, name: keyName })) {
+              diagnosisModalRsiSkillState.delete(key);
+            }
+          }
+          for (const [itemId, entry] of diagnosisReportRsiUiState.entries()) {
+            if (entry.skill === 'done' && matchesRsiSkillTarget({ id, name: existing?.name }, { skillId: entry.skillId, name: entry.skillName })) {
+              diagnosisReportRsiUiState.set(itemId, {
+                ...entry,
+                skill: 'idle',
+                ...(entry.memory !== 'done' ? { notice: undefined, tone: undefined, showMemoryNav: false } : {})
+              });
+            }
+          }
           if (skillEditId === id) {
             skillFormOpen = false;
             skillEditId = '';
@@ -13932,6 +17572,7 @@ app.addEventListener('click', (event) => {
           skillFormNotice = `已删除技能 ${id}`;
         }
         await refreshSkillList();
+        syncDiagnosisReportRsiDom();
       } catch (error) {
         skillFormError = compactError(error);
       } finally {
@@ -13976,7 +17617,34 @@ document.addEventListener('keydown', (event) => {
     closeProjectPicker();
     return;
   }
+  if (event.key === 'Escape' && activePage === 'bothub' && !settingsVisible && !projectPickerVisible && !projectNameDialog && !projectEditDialog && !taskDiagnosisVisible) {
+    if (bothubNewBotOpen || bothubNewRoomOpen) {
+      event.preventDefault();
+      bothubNewBotOpen = false;
+      bothubNewRoomOpen = false;
+      render();
+      return;
+    }
+    if (bothubConfirmDeleteBotId) {
+      event.preventDefault();
+      bothubConfirmDeleteBotId = '';
+      render();
+      return;
+    }
+    if (bothubInspectorOpen) {
+      event.preventDefault();
+      bothubInspectorOpen = false;
+      render();
+      return;
+    }
+  }
   const target = event.target as HTMLElement;
+  if (target?.matches?.('[data-role="bothub-composer-input"]') && event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    const form = target.closest<HTMLFormElement>('form[data-form="bothub-send"]');
+    form?.requestSubmit();
+    return;
+  }
   // Native checkboxes toggle on Space only; let Enter toggle settings switches too
   // (goes through the same click path, so confirm-once still applies).
   if (event.key === 'Enter' && target instanceof HTMLInputElement && target.classList.contains('settings-switch') && !target.disabled) {
@@ -14013,6 +17681,24 @@ document.addEventListener('keydown', (event) => {
 
 app.addEventListener('input', (event) => {
   const target = event.target as HTMLInputElement;
+  if (target.matches('[data-role="bothub-composer-input"]')) {
+    bothubComposerText = target.value;
+    return;
+  }
+  if (target.matches('[data-role="bothub-roster-search"]')) {
+    const start = target.selectionStart;
+    const end = target.selectionEnd;
+    bothubRosterQuery = target.value;
+    render();
+    requestAnimationFrame(() => {
+      const next = app.querySelector<HTMLInputElement>('[data-role="bothub-roster-search"]');
+      if (next) {
+        next.focus({ preventScroll: true });
+        if (start !== null && end !== null) next.setSelectionRange(start, end);
+      }
+    });
+    return;
+  }
   if (target.matches('[data-role="diagnosis-search"]')) {
     taskDiagnosisQuery = target.value;
     syncTaskDiagnosisList();
@@ -14044,6 +17730,14 @@ app.addEventListener('input', (event) => {
     };
     return;
   }
+  const wechatField = target.dataset?.wechatField as keyof WechatConfigDraft | undefined;
+  if (wechatField) {
+    wechatDraft = {
+      ...wechatDraft,
+      [wechatField]: target.value
+    } as WechatConfigDraft;
+    return;
+  }
   const memoryEditForm = target.closest<HTMLFormElement>('[data-form="memory-edit"]');
   if (memoryEditForm && memoryEditState) {
     const data = new FormData(memoryEditForm);
@@ -14057,6 +17751,65 @@ app.addEventListener('input', (event) => {
     };
     memoryEditError = '';
     return;
+  }
+  if (target.closest('[data-add-provider-card]')) {
+    const role = target.dataset?.role ?? '';
+    if (role === 'add-catalog-api-key') { settingsAddDraft.catalogApiKey = target.value; settingsAddDraft.error = ''; }
+    else if (role === 'add-catalog-model') { settingsAddDraft.catalogModel = target.value; settingsAddDraft.error = ''; }
+    else if (role === 'add-catalog-display-name') { settingsAddDraft.catalogDisplayName = target.value; settingsAddDraft.error = ''; }
+    else if (role === 'add-catalog-entry-id') { settingsAddDraft.catalogEntryId = target.value; settingsAddDraft.error = ''; }
+    else if (role === 'add-catalog-base-url') { settingsAddDraft.catalogBaseURL = target.value; settingsAddDraft.error = ''; }
+    else if (role === 'add-catalog-api-key-env') { settingsAddDraft.catalogApiKeyEnv = target.value; settingsAddDraft.error = ''; }
+    else if (role === 'add-custom-name') {
+      settingsAddDraft.customDisplayName = target.value;
+      settingsAddDraft.error = '';
+      if (!settingsAddDraft.customIdTouched) {
+        const derivedId = deriveCustomProviderId(target.value || settingsAddDraft.customBaseURL, settingsProvidersDraft);
+        settingsAddDraft.customEntryId = derivedId;
+        const idEl = app.querySelector<HTMLInputElement>('[data-role="add-custom-id"]');
+        if (idEl) idEl.value = derivedId;
+        if (!settingsAddDraft.customApiKeyEnvTouched) {
+          settingsAddDraft.customApiKeyEnv = deriveApiKeyEnvFromId(derivedId);
+          const envEl = app.querySelector<HTMLInputElement>('[data-role="add-custom-api-key-env"]');
+          if (envEl) envEl.value = settingsAddDraft.customApiKeyEnv;
+        }
+      }
+    } else if (role === 'add-custom-id') {
+      settingsAddDraft.customIdTouched = true;
+      settingsAddDraft.customEntryId = target.value;
+      settingsAddDraft.error = '';
+      if (!settingsAddDraft.customApiKeyEnvTouched) {
+        settingsAddDraft.customApiKeyEnv = deriveApiKeyEnvFromId(target.value);
+        const envEl = app.querySelector<HTMLInputElement>('[data-role="add-custom-api-key-env"]');
+        if (envEl) envEl.value = settingsAddDraft.customApiKeyEnv;
+      }
+    } else if (role === 'add-custom-base-url') {
+      settingsAddDraft.customBaseURL = target.value;
+      settingsAddDraft.error = '';
+      if (!settingsAddDraft.customIdTouched && !settingsAddDraft.customDisplayName.trim()) {
+        const derivedId = deriveCustomProviderId(target.value, settingsProvidersDraft);
+        settingsAddDraft.customEntryId = derivedId;
+        const idEl = app.querySelector<HTMLInputElement>('[data-role="add-custom-id"]');
+        if (idEl) idEl.value = derivedId;
+        if (!settingsAddDraft.customApiKeyEnvTouched) {
+          settingsAddDraft.customApiKeyEnv = deriveApiKeyEnvFromId(derivedId);
+          const envEl = app.querySelector<HTMLInputElement>('[data-role="add-custom-api-key-env"]');
+          if (envEl) envEl.value = settingsAddDraft.customApiKeyEnv;
+        }
+      }
+    } else if (role === 'add-custom-model') { settingsAddDraft.customModel = target.value; settingsAddDraft.error = ''; }
+    else if (role === 'add-custom-api-key') { settingsAddDraft.customApiKey = target.value; settingsAddDraft.error = ''; }
+    else if (role === 'add-custom-api-key-env') { settingsAddDraft.customApiKeyEnvTouched = true; settingsAddDraft.customApiKeyEnv = target.value; settingsAddDraft.error = ''; }
+    else if (role === 'add-custom-endpoint') { settingsAddDraft.customEndpoint = target.value; settingsAddDraft.error = ''; }
+    else if (role === 'add-custom-session-header') { settingsAddDraft.customSessionHeader = target.value; settingsAddDraft.error = ''; }
+    return;
+  }
+  if (target.matches('[data-role="provider-api-key"]')) {
+    const current = activeDraftProviderEntry();
+    if (current) {
+      providerApiKeyDraftById[current.id] = target.value;
+      if (target.value.trim()) providerSecretClearById[current.id] = false;
+    }
   }
   if (target.matches('[data-role="catalog-model-input"]')) {
     syncCatalogModelMissingHint(target);
@@ -14318,6 +18071,36 @@ app.addEventListener('change', (event) => {
     void addComposerImageFiles(files);
     return;
   }
+  if (target?.dataset?.role === 'add-catalog-preset' && target instanceof HTMLSelectElement) {
+    const preset = MODEL_PROVIDER_PRESETS.find((item) => item.id === target.value);
+    if (preset) {
+      settingsAddDraft.presetId = preset.id;
+      settingsAddDraft.catalogModel = preset.defaultModel;
+      settingsAddDraft.catalogDisplayName = preset.name;
+      settingsAddDraft.catalogBaseURL = preset.baseURL;
+      settingsAddDraft.catalogEntryId = createProviderEntryFromPreset(preset, settingsProvidersDraft).id;
+      settingsAddDraft.catalogApiKeyEnv = preset.apiKeyEnv;
+      settingsAddDraft.catalogApiKey = '';
+      settingsAddDraft.error = '';
+      if (preset.apiKeyEnv) void refreshProviderSecretStatus(preset.apiKeyEnv);
+      render();
+    }
+    return;
+  }
+  if (target?.dataset?.role === 'add-custom-protocol' && target instanceof HTMLSelectElement) {
+    settingsAddDraft.customProtocolChoice = target.value as ModelConfig['protocol'];
+    settingsAddDraft.error = '';
+    render();
+    return;
+  }
+  if (target?.dataset?.role === 'add-set-default' && target instanceof HTMLInputElement) {
+    settingsAddDraft.setAsDefault = target.checked;
+    return;
+  }
+  if (target?.dataset?.role === 'add-catalog-api-key-env' && target instanceof HTMLInputElement) {
+    if (target.value.trim()) void refreshProviderSecretStatus(target.value.trim());
+    return;
+  }
   if (target?.dataset?.role === 'catalog-model-input') {
     syncActiveContextLimit(target.value);
     syncActiveReasoningEffort(target.value);
@@ -14325,7 +18108,14 @@ app.addEventListener('change', (event) => {
     captureSettingsDraft();
     return;
   }
-  if (target?.dataset?.role === 'vision-model-input' || target?.dataset?.role === 'model-provider' || target?.dataset?.role === 'model-protocol') {
+  if (target?.dataset?.role === 'model-provider' && target instanceof HTMLSelectElement) {
+    const protocolSelect = app?.querySelector<HTMLSelectElement>('[data-role="model-protocol"]');
+    if (protocolSelect) protocolSelect.value = defaultProtocolForProvider(target.value);
+    syncVisionModelHint();
+    captureSettingsDraft();
+    return;
+  }
+  if (target?.dataset?.role === 'vision-model-input' || target?.dataset?.role === 'model-protocol') {
     syncVisionModelHint();
   }
   if (target?.dataset?.scheduleField === 'kind') {
@@ -14348,12 +18138,30 @@ app.addEventListener('change', (event) => {
     }
     return;
   }
+  const wechatSelectField = target?.dataset?.wechatField as keyof WechatConfigDraft | undefined;
+  if (wechatSelectField) {
+    if (wechatSelectField === 'allowWrite') {
+      wechatDraft = {
+        ...wechatDraft,
+        allowWrite: target.value !== 'false'
+      };
+    } else if (wechatSelectField === 'remoteApproval') {
+      wechatDraft = {
+        ...wechatDraft,
+        remoteApproval: target.value !== 'false'
+      };
+    } else {
+      wechatDraft = {
+        ...wechatDraft,
+        [wechatSelectField]: target.value
+      } as WechatConfigDraft;
+    }
+    return;
+  }
   if (target?.dataset?.role === 'model-provider') {
     const protocol = document.querySelector<HTMLSelectElement>('[data-role="model-protocol"]');
     if (protocol) {
-      protocol.value = target.value === 'deepseek'
-        ? 'deepseek-harness'
-        : target.value === 'openai' || target.value === 'openai-responses' ? 'responses' : 'chat-completions';
+      protocol.value = defaultProtocolForProvider(target.value);
       captureSettingsDraft();
     }
     return;
@@ -14492,6 +18300,510 @@ app.addEventListener('submit', (event) => {
     })();
     return;
   }
+  if (form.matches('[data-form="bothub-send"]')) {
+    event.preventDefault();
+    if (bothubBusy) return;
+    const data = new FormData(form);
+    const composerInput = form.querySelector<HTMLTextAreaElement>('[data-role="bothub-composer-input"]');
+    const rawText = String(composerInput?.value ?? data.get('text') ?? '').trim();
+    if (!rawText) return;
+    const wasRuleMode = bothubComposerMode === 'rule';
+    const text = wasRuleMode && !rawText.startsWith('/') ? `/remember ${rawText}` : rawText;
+    bothubBusy = true;
+    bothubError = '';
+    bothubNotice = '';
+    bothubComposerText = '';
+    bothubComposerMode = 'chat';
+    if (composerInput) {
+      composerInput.defaultValue = '';
+      composerInput.value = '';
+    }
+    render();
+    void (async () => {
+      try {
+        const roomId = bothubTargetKind === 'bot' && bothubSelectedBotId
+          ? await ensureDirectRoomIdForBot(bothubSelectedBotId)
+          : (bothubSelectedRoomId || listGroupRooms(bothubRooms)[0]?.roomId || '');
+        if (!roomId) throw new Error('请先选择 Bot 或群聊');
+        const workspacePath = resolveBothubWorkspacePath(roomId);
+        const resp = await desktopBridge.bothubAction('send', {
+          roomId,
+          text,
+          ...(workspacePath ? { workspacePath } : {})
+        });
+        if (resp.ok === false) {
+          bothubError = resp.error || '发送失败';
+          bothubComposerText = rawText;
+        } else {
+          applyBothubSnapshot(resp);
+          if (wasRuleMode) bothubNotice = '已写入持久规则。';
+          else if ((resp.dispatchedTickets?.length ?? 0) > 0) {
+            bothubNotice = `已派发 ${resp.dispatchedTickets!.length} 个后台执行工单：${resp.dispatchedTickets!.map((t) => t.ticketId).join(', ')}`;
+          }
+          scrollBothubMessagesToBottom();
+          if ((resp.dispatchedTickets?.length ?? 0) > 0 || bothubBots.some((b) => b.status === 'WORKING')) {
+            void runSuperagentTickOnce();
+          }
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+        bothubComposerText = rawText;
+      } finally {
+        bothubBusy = false;
+        render();
+        focusBothubComposer();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="bothub-create-room"]')) {
+    event.preventDefault();
+    if (bothubBusy) return;
+    const data = new FormData(form);
+    const title = String(data.get('title') ?? '').trim();
+    const roomKind = String(data.get('kind') ?? 'GROUP');
+    const handoffPolicy = String(data.get('handoffPolicy') ?? 'auto');
+    const maxHandoffDepth = Number(data.get('maxHandoffDepth') ?? 3) || 3;
+    const botIds = data.getAll('botIds').map((item) => String(item)).filter(Boolean);
+    if (!title || botIds.length === 0) return;
+    bothubBusy = true;
+    bothubError = '';
+    render();
+    void (async () => {
+      try {
+        const workspacePath = resolveBothubWorkspacePath();
+        const resp = await desktopBridge.bothubAction('room-create', {
+          title, roomKind, handoffPolicy, maxHandoffDepth, botIds,
+          ...(workspacePath ? { workspacePath } : {})
+        });
+        if (resp.ok === false) bothubError = resp.error || '建群失败';
+        else {
+          bothubNewRoomOpen = false;
+          if (roomKind === 'DIRECT') {
+            bothubTargetKind = 'bot';
+            bothubSelectedBotId = botIds[0];
+          } else {
+            bothubTargetKind = 'room';
+            bothubInspectorTab = 'members';
+          }
+          if (resp.room?.roomId) bothubSelectedRoomId = resp.room.roomId;
+          applyBothubSnapshot(resp);
+          bothubNotice = `已创建${roomKind === 'GROUP' ? '协作群聊' : '私聊'}「${title}」。`;
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="bothub-update-room"]')) {
+    event.preventDefault();
+    if (bothubBusy) return;
+    const data = new FormData(form);
+    const roomId = String(data.get('roomId') ?? bothubSelectedRoomId).trim();
+    const title = String(data.get('title') ?? '').trim();
+    const handoffPolicy = String(data.get('handoffPolicy') ?? 'auto');
+    const maxHandoffDepth = Number(data.get('maxHandoffDepth') ?? 3) || 3;
+    const workspacePath = String(data.get('workspacePath') ?? '').trim();
+    const botIds = data.getAll('botIds').map((item) => String(item)).filter(Boolean).slice(0, 6);
+    if (!roomId || !title || botIds.length === 0) {
+      bothubError = '群聊至少需要名称和 1 个 Bot。';
+      render();
+      return;
+    }
+    bothubBusy = true;
+    bothubError = '';
+    render();
+    void (async () => {
+      try {
+        const resp = await desktopBridge.bothubAction('room-update', {
+          roomId, title, handoffPolicy, maxHandoffDepth, botIds, workspacePath
+        });
+        if (resp.ok === false) bothubError = resp.error || '保存群设置失败';
+        else {
+          applyBothubSnapshot(resp);
+          bothubNotice = `已更新群聊「${title}」设置。`;
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="bothub-create-bot"]')) {
+    event.preventDefault();
+    if (bothubBusy) return;
+    const data = new FormData(form);
+    const rawHandle = String(data.get('handle') ?? '').trim();
+    const name = String(data.get('name') ?? '').trim();
+    const handle = rawHandle || deriveBotHandleSuggestion(name);
+    const avatarBadge = String(data.get('avatarBadge') ?? '').trim().toUpperCase().slice(0, 2);
+    const roleTitle = String(data.get('roleTitle') ?? '').trim();
+    const specialtyKeywords = String(data.get('specialtyKeywords') ?? '').split(/[,，]/u).map((s) => s.trim()).filter(Boolean);
+    const instructions = String(data.get('instructions') ?? '').trim();
+    const mountToDefaultGroup = data.get('mountToDefaultGroup') === '1';
+    if (!handle || !name) return;
+    bothubBusy = true;
+    bothubError = '';
+    render();
+    void (async () => {
+      try {
+        const configPatch: Record<string, unknown> = {};
+        if (avatarBadge) configPatch.avatarBadge = avatarBadge;
+        const resp = await desktopBridge.bothubAction('bot-upsert', {
+          handle,
+          name,
+          ...(roleTitle ? { description: roleTitle } : {}),
+          specialtyKeywords,
+          instructions,
+          ...(Object.keys(configPatch).length > 0 ? { configJson: JSON.stringify(configPatch) } : {})
+        });
+        if (resp.ok === false) {
+          bothubError = resp.error || '创建 Bot 失败';
+          return;
+        }
+        applyBothubSnapshot(resp);
+        const createdBot = resp.bot ?? bothubBots.find((b) => b.handle.toLowerCase() === handle.replace(/^@+/u, '').toLowerCase());
+        let mountedRoomTitle = '';
+        if (createdBot && mountToDefaultGroup) {
+          const targetGroup = listGroupRooms(bothubRooms).find((r) => r.botIds.length < 6 && !r.botIds.includes(createdBot.botId));
+          if (targetGroup) {
+            const mountResp = await desktopBridge.bothubAction('room-update', {
+              roomId: targetGroup.roomId,
+              botIds: [...targetGroup.botIds, createdBot.botId]
+            });
+            if (mountResp.ok !== false) {
+              applyBothubSnapshot(mountResp);
+              mountedRoomTitle = targetGroup.title;
+            }
+          }
+        }
+        bothubNewBotOpen = false;
+        bothubConfirmDeleteBotId = '';
+        if (createdBot) {
+          bothubTargetKind = 'bot';
+          bothubSelectedBotId = createdBot.botId;
+          bothubSelectedRoomId = '';
+          bothubMessages = [];
+          bothubMessagesRoomId = '';
+        }
+        bothubNotice = mountedRoomTitle
+          ? `已创建 @${createdBot?.handle ?? handle} 并挂载到「${mountedRoomTitle}」，现在可以直接开始 1:1 对话。`
+          : `已创建常驻 Bot @${createdBot?.handle ?? handle}，现在可以直接开始 1:1 对话。`;
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+        focusBothubComposer();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="bothub-edit-bot"]')) {
+    event.preventDefault();
+    if (bothubBusy) return;
+    const data = new FormData(form);
+    const botId = String(data.get('botId') ?? '').trim();
+    const handle = String(data.get('handle') ?? '').trim();
+    const name = String(data.get('name') ?? '').trim();
+    const avatarBadge = String(data.get('avatarBadge') ?? '').trim().toUpperCase().slice(0, 2);
+    const modelName = String(data.get('model') ?? '').trim();
+    const roleTitle = String(data.get('roleTitle') ?? '').trim();
+    const specialtyKeywords = String(data.get('specialtyKeywords') ?? '').split(/[,，]/u).map((s) => s.trim()).filter(Boolean);
+    const instructions = String(data.get('instructions') ?? '').trim();
+    if (!botId || !name) return;
+    bothubBusy = true;
+    bothubError = '';
+    render();
+    void (async () => {
+      try {
+        const configPatch: Record<string, unknown> = {};
+        if (avatarBadge) configPatch.avatarBadge = avatarBadge;
+        const resp = await desktopBridge.bothubAction('bot-upsert', {
+          botId,
+          handle,
+          name,
+          description: roleTitle,
+          model: modelName,
+          specialtyKeywords,
+          instructions,
+          ...(Object.keys(configPatch).length > 0 ? { configJson: JSON.stringify(configPatch) } : {})
+        });
+        if (resp.ok === false) bothubError = resp.error || '保存 Bot 设定失败';
+        else {
+          applyBothubSnapshot(resp);
+          bothubNotice = `已保存 @${handle} 的设定。`;
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="bothub-invite"]')) {
+    event.preventDefault();
+    const data = new FormData(form);
+    const displayName = String(data.get('displayName') ?? '').trim();
+    if (!displayName || !bothubSelectedRoomId) return;
+    bothubBusy = true;
+    render();
+    void (async () => {
+      try {
+        const resp = await desktopBridge.bothubAction('invite', {
+          roomId: bothubSelectedRoomId, displayName
+        });
+        if (resp.ok === false) bothubError = resp.error || '邀请失败';
+        else {
+          applyBothubSnapshot(resp);
+          form.reset();
+          bothubNotice = `已邀请「${displayName}」加入群聊。`;
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="bothub-space-upsert"]')) {
+    event.preventDefault();
+    if (bothubBusy) return;
+    const data = new FormData(form);
+    const roomId = String(data.get('roomId') ?? bothubSelectedRoomId).trim();
+    const title = String(data.get('title') ?? '').trim();
+    const spaceKind = String(data.get('spaceKind') ?? 'PLAN_CHECKLIST');
+    const content = String(data.get('content') ?? '').trim();
+    if (!roomId || !title) return;
+    bothubBusy = true;
+    bothubError = '';
+    render();
+    void (async () => {
+      try {
+        const resp = await desktopBridge.bothubAction('space-upsert', {
+          roomId, title, spaceKind, content
+        });
+        if (resp.ok === false) bothubError = resp.error || '保存看板失败';
+        else {
+          applyBothubSnapshot(resp);
+          form.reset();
+          bothubNotice = `已保存共享看板「${title}」。`;
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="bothub-teach"]')) {
+    event.preventDefault();
+    const data = new FormData(form);
+    const botId = String(data.get('botId') ?? '').trim();
+    const title = String(data.get('title') ?? '').trim();
+    const demonstration = String(data.get('demonstration') ?? '').trim();
+    const triggerPhrases = String(data.get('triggerPhrases') ?? '').split(/[,，]/u).map((s) => s.trim()).filter(Boolean);
+    if (!title || !demonstration) return;
+    bothubBusy = true;
+    render();
+    void (async () => {
+      try {
+        const resp = await desktopBridge.bothubAction('teach', {
+          botId,
+          title,
+          demonstration,
+          ...(triggerPhrases.length > 0 ? { triggerPhrases } : {})
+        });
+        if (resp.ok === false) bothubError = resp.error || '保存流程失败';
+        else {
+          applyBothubSnapshot(resp);
+          form.reset();
+          bothubNotice = `已保存教学流程「${title}」。`;
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="bothub-memory"]')) {
+    event.preventDefault();
+    const data = new FormData(form);
+    const botId = String(data.get('botId') ?? '').trim();
+    const memoryScope = String(data.get('scope') ?? 'PRIVATE_1ON1');
+    const content = String(data.get('content') ?? '').trim();
+    if (!content) return;
+    bothubBusy = true;
+    render();
+    void (async () => {
+      try {
+        const resp = await desktopBridge.bothubAction('bot-memory-add', {
+          botId, memoryScope, content, roomId: bothubSelectedRoomId
+        });
+        if (resp.ok === false) bothubError = resp.error || '写入记忆失败';
+        else {
+          applyBothubSnapshot(resp);
+          form.reset();
+          bothubNotice = memoryScope === 'PRIVATE_1ON1'
+            ? '已写入 1:1 私密记忆（群聊与跨 Bot 协调中严格不可见）。'
+            : '已写入共享公开记忆。';
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="bothub-pact"]')) {
+    event.preventDefault();
+    const data = new FormData(form);
+    const text = String(data.get('topic') ?? '').trim();
+    if (!text || !bothubSelectedRoomId) return;
+    bothubBusy = true;
+    render();
+    void (async () => {
+      try {
+        const resp = await desktopBridge.bothubAction('pact', {
+          roomId: bothubSelectedRoomId, text
+        });
+        if (resp.ok === false) bothubError = resp.error || '跨 Bot 协调失败';
+        else {
+          applyBothubSnapshot(resp);
+          form.reset();
+          bothubNotice = '已完成 Muse Network 隐私受控跨 Bot 协调并更新 Space 纪要。';
+          scrollBothubMessagesToBottom();
+        }
+      } catch (error) {
+        bothubError = compactError(error);
+      } finally {
+        bothubBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="superagent-submit"]')) {
+    event.preventDefault();
+    if (superagentBusy) return;
+    const data = new FormData(form);
+    const text = String(data.get('text') ?? '').trim();
+    const threadKey = String(data.get('threadKey') ?? '').trim();
+    const workspacePath = String(data.get('workspacePath') ?? '').trim();
+    const allowedPathsRaw = String(data.get('allowedPaths') ?? '').trim();
+    superagentSelectedThreadKey = threadKey;
+    superagentSelectedWorkspace = workspacePath;
+    superagentAllowedPathsText = allowedPathsRaw;
+    if (!text) {
+      superagentError = '请输入要投递到 Router 的任务内容或斜杠指令。';
+      render();
+      return;
+    }
+    superagentBusy = true;
+    superagentError = '';
+    superagentNotice = '';
+    render();
+    void (async () => {
+      try {
+        const allowedPaths = allowedPathsRaw ? allowedPathsRaw.split(/[,，]/u).map((s) => s.trim()).filter(Boolean) : undefined;
+        const resp = await desktopBridge.superagentAction('submit', {
+          text,
+          threadKey: threadKey || undefined,
+          workspacePath: workspacePath || model.workspace.rootPath || undefined,
+          allowedPaths
+        });
+        if (resp.ok === false) {
+          superagentError = resp.error || '投递失败';
+        } else {
+          applySuperagentSnapshot(resp);
+          superagentComposerText = '';
+          const textField = form.querySelector<HTMLTextAreaElement>('textarea[name="text"]');
+          if (textField) {
+            textField.defaultValue = '';
+            textField.value = '';
+          }
+          superagentLastRouteBadge = resp.route
+            ? `${superagentRouteLayerLabel(resp.route)} · routerCalled=${resp.routerCalled ? 'yes' : 'no'}`
+            : '';
+          superagentNotice = resp.directReply || '已投递到 Router。';
+          if (resp.ticket?.threadKey && !threadKey) {
+            superagentSelectedThreadKey = resp.ticket.threadKey;
+          }
+          void runSuperagentTickOnce();
+        }
+      } catch (error) {
+        superagentError = compactError(error);
+      } finally {
+        superagentBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
+  if (form.matches('[data-form="superagent-config"]')) {
+    event.preventDefault();
+    if (superagentBusy) return;
+    const data = new FormData(form);
+    superagentConfigDraft = {
+      enabled: superagentConfigDraft.enabled,
+      routerModel: String(data.get('routerModel') ?? ''),
+      workerModel: String(data.get('workerModel') ?? ''),
+      maxConcurrentWorkers: String(data.get('maxConcurrentWorkers') ?? '3'),
+      isolationMode: String(data.get('isolationMode') ?? 'git_worktree') === 'workspace_sandbox' ? 'workspace_sandbox' : 'git_worktree',
+      allowedPathsText: String(data.get('allowedPathsText') ?? '.'),
+      allowedCapabilitiesText: String(data.get('allowedCapabilitiesText') ?? ''),
+      allowedCommandsText: String(data.get('allowedCommandsText') ?? ''),
+      heartbeatTimeoutSec: String(data.get('heartbeatTimeoutSec') ?? '90'),
+      maxWorkerDurationMin: String(data.get('maxWorkerDurationMin') ?? '30'),
+      offlineRouterFallback: form.querySelector<HTMLInputElement>('input[name="offlineRouterFallback"]')?.checked ?? true,
+      wechatAutoReply: form.querySelector<HTMLInputElement>('input[name="wechatAutoReply"]')?.checked ?? true,
+      githubEnabled: form.querySelector<HTMLInputElement>('input[name="githubEnabled"]')?.checked ?? false,
+      githubConnectorId: String(data.get('githubConnectorId') ?? 'github'),
+      githubReposText: String(data.get('githubReposText') ?? ''),
+      githubTriggerMention: String(data.get('githubTriggerMention') ?? '@dda'),
+      githubAutoComment: form.querySelector<HTMLInputElement>('input[name="githubAutoComment"]')?.checked ?? true
+    };
+    superagentBusy = true;
+    superagentError = '';
+    render();
+    void (async () => {
+      try {
+        const resp = await desktopBridge.superagentAction('update-config', {
+          config: buildSuperagentConfigPayload(superagentConfigDraft)
+        });
+        if (resp.ok === false) superagentError = resp.error || '保存配置失败';
+        else {
+          applySuperagentSnapshot(resp);
+          superagentConfigOpen = false;
+          superagentNotice = '已保存 SuperAgent 沙箱与 Watchdog 配置。';
+        }
+      } catch (error) {
+        superagentError = compactError(error);
+      } finally {
+        superagentBusy = false;
+        render();
+      }
+    })();
+    return;
+  }
   if (form.matches('[data-form="schedule-editor"]')) {
     event.preventDefault();
     if (schedulesBusy) return;
@@ -14586,6 +18898,15 @@ app.addEventListener('submit', (event) => {
     captureSettingsDraft();
     const invalid = form.querySelector<HTMLInputElement>(':invalid');
     if (invalid) {
+      const disclosureBody = invalid.closest<HTMLElement>('[data-settings-disclosure-body]');
+      if (disclosureBody) {
+        const key = disclosureBody.dataset.disclosureKey;
+        if (key === 'model-options') settingsModelOptionsOpen = true;
+        if (key === 'customized') settingsCustomizedOpen = true;
+        if (key === 'image-gen') settingsImageGenOpen = true;
+        disclosureBody.dataset.disclosureOpen = 'true';
+        disclosureBody.hidden = false;
+      }
       settingsSection = invalid.closest<HTMLElement>('[data-settings-panel]')!.dataset.settingsPanel as SettingsSection;
       settingsSearch = '';
       const search = app.querySelector<HTMLInputElement>('.settings-search');
@@ -14596,7 +18917,32 @@ app.addEventListener('submit', (event) => {
     }
     const data = new FormData(form);
     const optional = (name: string): string | undefined => String(data.get(name) ?? '').trim() || undefined;
-    const selectedReasoningEffort = normalizeReasoningEffort(data.get('reasoningEffort'));
+    const inlineEditorMounted = Boolean(form.querySelector('[name="model"]'));
+    if (inlineEditorMounted && settingsProvidersDraft.length > 0) {
+      flushFormIntoSelectedProviderDraft();
+    }
+    const editingEntry = activeDraftProviderEntry();
+    for (const [providerId, rawKey] of Object.entries(providerApiKeyDraftById)) {
+      const keyErr = validateApiKeyDraft(rawKey);
+      if (keyErr) {
+        settingsSelectedProviderId = providerId;
+        settingsEditingProviderOpen = true;
+        settingsAddProviderOpen = false;
+        settingsError = keyErr;
+        settingsSection = 'model';
+        settingsSearch = '';
+        render();
+        return;
+      }
+    }
+    const fallbackModel = editingEntry?.model ?? settingsConfig?.model ?? '';
+    const fallbackProvider = editingEntry?.provider ?? settingsConfig?.provider ?? 'openai-chat';
+    const fallbackProtocol = editingEntry?.protocol ?? defaultProtocolForProvider(fallbackProvider);
+    const fallbackApiKeyEnv = editingEntry?.apiKeyEnv ?? settingsConfig?.apiKeyEnv ?? '';
+    const rawEffortVal = inlineEditorMounted
+      ? data.get('reasoningEffort')
+      : (editingEntry?.reasoningEffort ?? settingsConfig?.reasoningEffort);
+    const selectedReasoningEffort = normalizeReasoningEffort(rawEffortVal);
     const visionModel = optional('visionModel');
     if (visionModel && !CONTEXT_MODEL_ID.test(visionModel)) {
       settingsError = '默认视觉模型 ID 格式无效。';
@@ -14605,19 +18951,48 @@ app.addEventListener('submit', (event) => {
       render();
       return;
     }
+    if (visionModel && settingsProvidersDraft.length > 0) {
+      const visionRef = parseQualifiedModelId(visionModel);
+      if (visionRef.providerId && !settingsProvidersDraft.some((p) => p.id === visionRef.providerId && p.enabled !== false)) {
+        settingsError = `默认视觉模型指定的提供商「${visionRef.providerId}」不存在或已停用，请重新选择。`;
+        settingsSection = 'model';
+        settingsSearch = '';
+        render();
+        return;
+      }
+    }
     const config: ModelConfig = {
       schemaVersion: '1.0',
-      provider: String(data.get('provider')) as ModelConfig['provider'],
-      protocol: String(data.get('protocol')) as ModelConfig['protocol'],
-      model: String(data.get('model') ?? '').trim(),
+      provider: (inlineEditorMounted ? String(data.get('provider')) : fallbackProvider) as ModelConfig['provider'],
+      protocol: (inlineEditorMounted ? String(data.get('protocol')) : fallbackProtocol) as ModelConfig['protocol'],
+      model: (inlineEditorMounted ? String(data.get('model') ?? '') : fallbackModel).trim(),
       ...(visionModel ? { visionModel } : {}),
-      baseURL: optional('baseURL'),
-      endpoint: optional('endpoint'),
-      apiKeyEnv: String(data.get('apiKeyEnv') ?? '').trim(),
-      sessionHeader: optional('sessionHeader'),
+      baseURL: inlineEditorMounted ? optional('baseURL') : editingEntry?.baseURL,
+      endpoint: inlineEditorMounted ? optional('endpoint') : editingEntry?.endpoint,
+      apiKeyEnv: (inlineEditorMounted ? String(data.get('apiKeyEnv') ?? '') : fallbackApiKeyEnv).trim(),
+      sessionHeader: inlineEditorMounted ? optional('sessionHeader') : editingEntry?.sessionHeader,
       ...(selectedReasoningEffort && selectedReasoningEffort !== 'auto' ? { reasoningEffort: selectedReasoningEffort } : {}),
       customInstructions: optional('customInstructions')
     };
+    if (settingsProvidersDraft.length > 0) {
+      const ids = settingsProvidersDraft.map((entry) => entry.id.trim());
+      if (new Set(ids).size !== ids.length) {
+        settingsError = '供应商 ID 不能重复，请修改后再保存。';
+        settingsSection = 'model';
+        settingsSearch = '';
+        render();
+        return;
+      }
+      if (!settingsProvidersDraft.some((entry) => entry.enabled !== false)) {
+        settingsError = '至少需要启用一个模型供应商。';
+        settingsSection = 'model';
+        settingsSearch = '';
+        render();
+        return;
+      }
+      const synced = syncConfigTopLevelFromActiveProvider(config, settingsProvidersDraft, settingsActiveProviderId);
+      Object.assign(config, synced);
+    }
     config.decision = {
       ...settingsConfig?.decision,
       enabled: String(data.get('decisionEnabled') ?? 'false') === 'true',
@@ -14670,7 +19045,9 @@ app.addEventListener('submit', (event) => {
       const parsed = parseContextLimitTokens(value);
       if (parsed !== undefined && CONTEXT_MODEL_ID.test(key)) contextLimits[key] = parsed;
     }
-    const activeLimit = parseContextLimitTokens(String(data.get('contextLimitTokens') ?? ''));
+    const activeLimit = inlineEditorMounted
+      ? parseContextLimitTokens(String(data.get('contextLimitTokens') ?? ''))
+      : resolveContextLimitTokens({ modelId: config.model, limits: settingsConfig?.modelContextLimits }).tokens;
     if (activeLimit === undefined) {
       settingsError = '上下文上限需要是 8192 到 2000000 的整数 token。';
       settingsSection = 'model';
@@ -14726,30 +19103,71 @@ app.addEventListener('submit', (event) => {
     settingsSaving = true;
     settingsError = '';
     settingsSaved = false;
+    settingsProviderSavedNotice = '';
     render();
-    const pendingSecretAction = rawImageGenApiKey
-      ? desktopBridge.saveProviderSecret(imageGenApiKeyEnv, rawImageGenApiKey).then((saved) => {
-          imageSecretSavedByEnv = { ...imageSecretSavedByEnv, [imageGenApiKeyEnv]: saved };
-          imageSecretClearRequested = false;
-        })
-      : imageSecretClearRequested
-        ? desktopBridge.saveProviderSecret(imageGenApiKeyEnv, null).then((saved) => {
+    let pendingProviderSecretAction: Promise<void> = Promise.resolve();
+    const envNameRe = /^[A-Za-z_][A-Za-z0-9_]{0,119}$/u;
+    for (const entry of settingsProvidersDraft) {
+      const envName = (entry.apiKeyEnv ?? '').trim();
+      if (!envName || !envNameRe.test(envName)) continue;
+      const draftKey = (providerApiKeyDraftById[entry.id] ?? '').trim();
+      const clearReq = Boolean(providerSecretClearById[entry.id]);
+      if (draftKey) {
+        pendingProviderSecretAction = pendingProviderSecretAction.then(() =>
+          desktopBridge.saveProviderSecret(envName, draftKey).then((saved) => {
+            providerSecretSavedByEnv = { ...providerSecretSavedByEnv, [envName]: saved };
+            delete providerApiKeyDraftById[entry.id];
+            delete providerSecretClearById[entry.id];
+          })
+        );
+      } else if (clearReq) {
+        pendingProviderSecretAction = pendingProviderSecretAction.then(() =>
+          desktopBridge.saveProviderSecret(envName, null).then((saved) => {
+            providerSecretSavedByEnv = { ...providerSecretSavedByEnv, [envName]: saved };
+            delete providerSecretClearById[entry.id];
+          })
+        );
+      }
+    }
+    const pendingSecretAction = pendingProviderSecretAction.then(() => (
+      rawImageGenApiKey
+        ? desktopBridge.saveProviderSecret(imageGenApiKeyEnv, rawImageGenApiKey).then((saved) => {
             imageSecretSavedByEnv = { ...imageSecretSavedByEnv, [imageGenApiKeyEnv]: saved };
             imageSecretClearRequested = false;
           })
-        : Promise.resolve();
+        : imageSecretClearRequested
+          ? desktopBridge.saveProviderSecret(imageGenApiKeyEnv, null).then((saved) => {
+              imageSecretSavedByEnv = { ...imageSecretSavedByEnv, [imageGenApiKeyEnv]: saved };
+              imageSecretClearRequested = false;
+            })
+          : Promise.resolve()
+    ));
     void pendingSecretAction.then(() => desktopBridge.saveModelConfig(config)).then(async (response) => {
-      settingsConfig = response.config;
+      const recoveredVision = resolveGlobalVisionModel(response.config);
+      settingsConfig = {
+        ...response.config,
+        ...(recoveredVision ? { visionModel: recoveredVision } : { visionModel: undefined })
+      };
       settingsConfigPath = response.configPath;
+      if (Array.isArray(response.config.providers) && response.config.providers.length > 0) {
+        const seeded = seedProvidersFromConfig(response.config);
+        settingsProvidersDraft = seeded.providers;
+        settingsActiveProviderId = seeded.activeProviderId;
+        if (!settingsProvidersDraft.some((entry) => entry.id === settingsSelectedProviderId)) {
+          settingsSelectedProviderId = seeded.activeProviderId;
+        }
+      }
       settingsDraft = undefined;
       settingsSaved = true;
+      const savedEntry = activeDraftProviderEntry();
+      settingsProviderSavedNotice = savedEntry ? `已保存「${savedEntry.name?.trim() || savedEntry.id}」。` : '配置已保存。';
       catalogLoaded = false;
       taskDiagnosisConfiguredModelsLoaded = false;
       catalogSession = dismissCatalogPicker(catalogSession);
       removeCatalogPickerDialog();
       const snapshot = await desktopBridge.runtimeSnapshot();
       if (snapshot) model = setRuntimeReady(model, snapshot);
-      await loadProviderCatalog();
+      await loadProviderCatalog(settingsSelectedProviderId || undefined);
     }).catch((error) => {
       settingsError = compactError(error);
     }).finally(() => {
@@ -14780,6 +19198,80 @@ app.addEventListener('submit', (event) => {
     composerPromptError = '';
     form.reset();
     void sendClarification(waiting, reply);
+    return;
+  }
+  if (isSuperagentComposerRouting()) {
+    if (workspaceChanging || superagentBusy) return;
+    if (attachments.length > 0) {
+      composerPromptError = '超级智能体并发模式暂不支持携带图片，请先移除图片或点击左下角「超级智能体」切回普通对话。';
+      render();
+      return;
+    }
+    if (!rawPrompt) return;
+    if (rawPrompt.length > 8000) {
+      composerPromptError = `需求共有 ${rawPrompt.length} 字符，超过 8000 字符。请拆分任务后提交；原文未被截断。`;
+      render();
+      return;
+    }
+    const targetThreadKey = resolveBottomComposerSuperagentThreadKey({
+      activePage,
+      selectedThreadKey: superagentSelectedThreadKey
+    });
+    const effectiveWorkspace = (activePage === 'superagent' && superagentSelectedWorkspace.trim())
+      ? superagentSelectedWorkspace.trim()
+      : (model.workspace.rootPath || undefined);
+    const allowedPaths = (activePage === 'superagent' && superagentAllowedPathsText.trim())
+      ? superagentAllowedPathsText.split(/[,，]/u).map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    composerPromptError = '';
+    superagentError = '';
+    superagentNotice = '';
+    const promptField = form.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+    if (promptField) promptField.value = '';
+    form.reset();
+    const selectedSession = sessionController.selected();
+    if (selectedSession) selectedSession.promptDraft = '';
+    superagentBusy = true;
+    if (activePage !== 'superagent') {
+      openNavigationPage('superagent');
+    } else {
+      render();
+    }
+    void (async () => {
+      try {
+        const resp = await desktopBridge.superagentAction('submit', {
+          text: rawPrompt,
+          threadKey: targetThreadKey,
+          workspacePath: effectiveWorkspace,
+          allowedPaths
+        });
+        if (resp.ok === false) {
+          superagentError = resp.error || '投递失败';
+          const restoredField = app.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+          if (restoredField && !restoredField.value) restoredField.value = rawPrompt;
+          const activeSession = sessionController.selected();
+          if (activeSession && !activeSession.promptDraft) activeSession.promptDraft = rawPrompt;
+        } else {
+          applySuperagentSnapshot(resp);
+          superagentLastRouteBadge = resp.route
+            ? `${superagentRouteLayerLabel(resp.route)} · routerCalled=${resp.routerCalled ? 'yes' : 'no'}`
+            : '';
+          superagentNotice = resp.directReply
+            || (resp.ticket?.ticketId ? `已投递并创建工单 ${resp.ticket.ticketId}：${resp.ticket.title}` : '已投递到 Router。');
+          void runSuperagentTickOnce();
+        }
+      } catch (error) {
+        superagentError = compactError(error);
+        const restoredField = app.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]');
+        if (restoredField && !restoredField.value) restoredField.value = rawPrompt;
+        const activeSession = sessionController.selected();
+        if (activeSession && !activeSession.promptDraft) activeSession.promptDraft = rawPrompt;
+      } finally {
+        superagentBusy = false;
+        render();
+        requestAnimationFrame(() => app.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus({ preventScroll: true }));
+      }
+    })();
     return;
   }
   if ((!rawPrompt && attachments.length === 0) || composerInputLocked()) return;
@@ -14832,6 +19324,9 @@ app.addEventListener('submit', (event) => {
 });
 
 render();
+if (activePage === 'bothub' && desktopBridge.isNative()) {
+  void refreshBothubState(bothubSelectedRoomId, { silent: bothubBots.length > 0 });
+}
 if (desktopBridge.isNative()) {
   void syncHostClock();
   void accessController.load();
@@ -14967,7 +19462,7 @@ void desktopBridge.listenDesktopNotificationActivated((payload) => {
     threadId: noticeRunId ? runThreadIds.get(noticeRunId) : undefined,
     nowMs: Date.now()
   });
-  activePage = 'workbench';
+  setActivePage('workbench');
   if (action.type === 'clarification') {
     render();
     requestAnimationFrame(() => {
@@ -15123,6 +19618,11 @@ void Promise.all([historyStartupReady, runtimeHydrationReady, workspaceReady]).t
   if (desktopBridge.isNative() && model.runtime.runtimeReady) {
     ensureDreamMaintenanceStarted();
     startScheduleCoordinator();
+    startSuperagentCoordinator();
+    startWechatCoordinator();
+    if (!bothubSyncedOnce) {
+      void refreshBothubState(bothubSelectedRoomId, { silent: true });
+    }
     scheduleBackgroundDetails();
   }
 });

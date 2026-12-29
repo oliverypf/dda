@@ -75,15 +75,92 @@ test('LocalDeliverableBuilders generates valid OOXML .pptx ZIP + HTML deck and s
   const slides = builders.planPresentationStoryline('HarmonyOS 同步汇报', 4);
   const pres = await builders.buildPresentationDeliverable(ws, 'demo-deck', 'HarmonyOS 同步汇报', slides);
   assert.equal(pres.ok, true);
+  const deckHtml = await ws.read('/demo-deck.html');
+  assert.match(deckHtml, /class="kicker"/);
+  assert.match(deckHtml, /class="takeaway"/);
+  assert.match(deckHtml, /Microsoft YaHei/);
+  assert.match(deckHtml, /h2\{[^}]*color:#C7000B/);
+  assert.match(deckHtml, /class="content-band"/);
+  assert.match(deckHtml, /class="pt-item"/);
+  assert.doesNotMatch(deckHtml, /class="row-box"/);
+  assert.doesNotMatch(deckHtml, /#FDEBEC/i);
+  const diagSlides = [
+    {
+      kicker: '01 / 架构图',
+      title: '分层域框包裹内部子模块',
+      topBullets: ['外层大框按业务域聚合'],
+      bullets: [],
+      diagramGroups: [
+        { title: '控制面域', items: ['策略引擎', 'xDS 分发'] },
+        { title: '数据面域', items: ['边缘网关', '业务服务'] }
+      ],
+      bottomBullets: ['控制面故障时数据面维持本地快照']
+    }
+  ];
+  const diagRes = await builders.buildPresentationDeliverable(ws, 'diag-deck', '分层方案', diagSlides);
+  assert.equal(diagRes.ok, true);
+  const diagHtml = await ws.read('/diag-deck.html');
+  assert.match(diagHtml, /class="diag-group"/);
+  assert.match(diagHtml, /class="diag-node"/);
+  assert.match(diagHtml, /class="top-points"/);
+  assert.match(diagHtml, /class="bottom-points"/);
   const binInfo = await probes.runInspectBinary(ws, '/demo-deck.pptx');
   assert.match(binInfo.format, /presentationml/);
   assert.ok(binInfo.zipEntries.includes('[Content_Types].xml'));
+
+  const plan = builders.analyzePresentationStorylinePlan('安全网关升级方案', 6, '给领导汇报');
+  assert.equal(plan.ok, true);
+  assert.equal(plan.needsDetailUnpacking, true);
+  assert.ok(plan.suggestedQuestions.length >= 2);
+  assert.equal(plan.suggestedOptions.length, 4);
+  const weakReview = builders.reviewPresentationSlides([
+    { title: '背景介绍', bullets: ['全面赋能核心抓手体系化推进'] },
+    { title: '现状分析', bullets: ['2026 年完成情况（待补充）'] },
+    { title: '总结与展望', bullets: ['持续优化'] }
+  ], 'content');
+  assert.equal(weakReview.ok, false);
+  const joinedIssues = weakReview.issues.join(' | ');
+  assert.match(joinedIssues, /裸主题标签/);
+  assert.match(joinedIssues, /占位符/);
+  assert.match(joinedIssues, /套话/);
 
   const drama = await builders.buildDramaDeliverable(ws, 'demo-drama', '星夜测试',
     builders.planDramaScript('星夜测试', 3), [{ name: '主角', role: 'Lead', appearance: '风衣', voiceTone: '沉稳' }]);
   assert.equal(drama.ok, true);
   const srtText = await ws.read('/demo-drama.srt');
   assert.match(srtText, /00:00:00,000 -->/);
+  const dramaHtml = await ws.read('/demo-drama.html');
+  assert.match(dramaHtml, /<script id="drama-data" type="application\/json">/);
+  assert.match(dramaHtml, /getContext\(["']2d["']\)/);
+  assert.doesNotMatch(dramaHtml, /https?:\/\//i);
+
+  const inspected = builders.inspectDramaDeliverable(dramaHtml, '/demo-drama.html');
+  assert.equal(inspected.ok, true);
+  assert.equal(inspected.title, '星夜测试');
+  assert.equal(inspected.sceneCount, 3);
+  assert.ok(inspected.totalDurationSec > 0);
+  assert.equal(inspected.characters.length, 1);
+  assert.equal(inspected.scenes.length, 3);
+
+  const weakScenes = [
+    { index: 1, title: '第一幕', setting: 'night-office', speaker: '旁白', dialogue: '大家好，欢迎来到今天的课程，我要给大家介绍一下关于系统稳定性保障的一整套非常冗长的说明文字超过四十二个字以上。', durationSec: 4, emotion: 'calm' },
+    { index: 2, title: '第二幕', setting: 'night-office', speaker: '旁白', dialogue: '继续解释背景信息。', durationSec: 4, emotion: 'calm' },
+    { index: 3, title: '第三幕', setting: 'night-office', speaker: '旁白', dialogue: '再总结一次核心优势。', durationSec: 4, emotion: 'calm' },
+    { index: 4, title: '第四幕', setting: 'night-office', speaker: '陌生人', dialogue: '最后收尾。', durationSec: 4, emotion: 'calm' }
+  ];
+  const cast = [{ name: '林澈', role: '工程师', appearance: '卫衣', voiceTone: '沉稳' }];
+  const scriptReview = builders.reviewDramaScenes(weakScenes, cast, 'script');
+  assert.equal(scriptReview.ok, false);
+  const scriptIssues = scriptReview.issues.join(' | ');
+  assert.match(scriptIssues, /宣讲|开场/);
+  assert.match(scriptIssues, /42|过长/);
+  assert.match(scriptIssues, /旁白/);
+  assert.match(scriptIssues, /情绪/);
+  const visualReview = builders.reviewDramaScenes(weakScenes, cast, 'visual');
+  assert.equal(visualReview.ok, false);
+  const visualIssues = visualReview.issues.join(' | ');
+  assert.match(visualIssues, /角色档案/);
+  assert.match(visualIssues, /同一环境/);
 
   const verified = await safety.verifyRunDeliverables(ws, [
     { id: '1', tool: 'presentation_build', path: '/demo-deck.pptx', status: 'ok' },

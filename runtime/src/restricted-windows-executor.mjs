@@ -15,6 +15,11 @@ import {
 } from './runtime-safety-monitor.mjs';
 import { resolveWindowsProcessCommand } from './platform/windows-command.mjs';
 import { PROXY_ENV_KEYS, isSafeProxyValue, resolveWindowsSystemProxyEnv } from './platform/windows-proxy.mjs';
+import {
+  mergeWindowsPath,
+  parseHostInjectedSecretEnvs,
+  resolveWindowsSystemEnv
+} from './platform/windows-env.mjs';
 import { spawnErrorReason } from './platform/process-error.mjs';
 import { createOutputLineForwarder } from './platform/build-stage-progress.mjs';
 import { DEFAULT_PROCESS_TIMEOUT_MS, MAX_PROCESS_TIMEOUT_MS } from './process-limits.mjs';
@@ -23,17 +28,12 @@ const MAX_TIMEOUT_MS = MAX_PROCESS_TIMEOUT_MS;
 const MAX_INPUT_BYTES = 64 * 1024;
 const EXIT_CLOSE_GRACE_MS = 250;
 const SECRET_ENV = /(?:key|token|secret|password|credential|private|authorization)/i;
-const INHERITED_ENV_KEYS = Object.freeze([
-  'PATH', 'Path', 'PATHEXT', 'SystemRoot', 'WINDIR',
-  'TEMP', 'TMP', 'ComSpec', 'USERPROFILE', 'HOME',
-  'APPDATA', 'LOCALAPPDATA', 'XDG_CACHE_HOME',
-  'ProgramFiles', 'ProgramFiles(x86)',
-  'DEVECO_HOME', 'DEVECO_PATH', 'DEVECO_CLI_STUDIO_PATH',
-  'DEVECO_CLI_CLT_PATH', 'DEVECO_SDK_HOME', 'DEVECO_CLI_SKIP_VERSION_CHECK',
-  'OHOS_SDK_HOME', 'OHPM_HOME', 'HVIGOR_USER_HOME', 'JAVA_HOME',
-  'PROCESSOR_ARCHITECTURE', 'PROCESSOR_ARCHITEW6432',
-  'NO_PROXY', 'no_proxy'
-]);
+const SECRET_VALUE_PATTERN = /(?:^|\s)Bearer\s+\S+|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/iu;
+const HOST_ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_()]*$/u;
+const INHERIT_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,119}$/u;
+const MAX_HOST_ENV_VALUE_LEN = 32768;
+const PROXY_ENV_KEY_SET = new Set(PROXY_ENV_KEYS);
+const NO_PROXY_KEYS = new Set(['NO_PROXY', 'no_proxy']);
 export const SELF_TERMINATION_ERROR = 'SELF_TERMINATION_TARGET_INVALID';
 
 const fail = (code, message = '') => { throw new SafetyError(code, message); };
@@ -42,33 +42,107 @@ const hasDeclaredProxyEnv = (env) => Boolean(
   env && typeof env === 'object' && PROXY_ENV_KEYS.some((key) => typeof env[key] === 'string' && env[key].trim().length > 0)
 );
 
-const safeEnvironment = (provided, systemProxyEnv = undefined) => {
-  const inherited = {};
-  // Keep only process-discovery, architecture, non-credential proxy, and
-  // temporary-directory variables. API keys and arbitrary user configuration
-  // are never inherited.
-  for (const key of INHERITED_ENV_KEYS) {
-    if (typeof process.env[key] === 'string') inherited[key] = process.env[key];
+const findKeyCaseInsensitive = (obj, name) => {
+  const lower = String(name ?? '').toLowerCase();
+  return Object.keys(obj).find((key) => key.toLowerCase() === lower);
+};
+
+const isInternalDdaKey = (key) => /^DDA_/iu.test(key);
+
+const isProxyOrNoProxyKey = (key) => PROXY_ENV_KEY_SET.has(key) || NO_PROXY_KEYS.has(key);
+
+const buildEffectiveHostEnv = (baseEnv = process.env, systemEnv = undefined) => {
+  const effective = {};
+  if (baseEnv && typeof baseEnv === 'object') {
+    for (const [key, value] of Object.entries(baseEnv)) {
+      if (typeof value === 'string') effective[key] = value;
+    }
   }
-  for (const key of PROXY_ENV_KEYS) {
-    if (isSafeProxyValue(process.env[key])) inherited[key] = process.env[key].trim();
+  const pathKey = findKeyCaseInsensitive(effective, 'Path') ?? 'Path';
+  const mergedPath = mergeWindowsPath(effective[pathKey], systemEnv?.machinePath, systemEnv?.userPath);
+  if (mergedPath !== undefined) {
+    for (const key of Object.keys(effective)) {
+      if (key !== pathKey && key.toLowerCase() === 'path') delete effective[key];
+    }
+    effective[pathKey] = mergedPath;
   }
-  if (provided === undefined) {
-    if (systemProxyEnv && !hasDeclaredProxyEnv(process.env)) {
-      for (const key of PROXY_ENV_KEYS) {
-        if (isSafeProxyValue(systemProxyEnv[key])) inherited[key] = systemProxyEnv[key].trim();
-      }
-      if (!inherited.NO_PROXY && !inherited.no_proxy) {
-        if (typeof systemProxyEnv.NO_PROXY === 'string' && systemProxyEnv.NO_PROXY.trim()) inherited.NO_PROXY = systemProxyEnv.NO_PROXY.trim();
-        if (typeof systemProxyEnv.no_proxy === 'string' && systemProxyEnv.no_proxy.trim()) inherited.no_proxy = systemProxyEnv.no_proxy.trim();
+  const regMerged = systemEnv?.merged;
+  if (regMerged && typeof regMerged === 'object') {
+    for (const [regKey, regValue] of Object.entries(regMerged)) {
+      if (typeof regValue !== 'string' || !regValue) continue;
+      const existingKey = findKeyCaseInsensitive(effective, regKey);
+      const currentVal = existingKey ? effective[existingKey] : undefined;
+      if (currentVal === undefined || currentVal.trim() === '') {
+        effective[existingKey ?? regKey] = regValue;
       }
     }
-    return inherited;
   }
-  if (!provided || typeof provided !== 'object' || Array.isArray(provided) || Object.keys(provided).length > 32) {
-    fail(SAFETY_ERROR_CODES.COMMAND_INVALID, 'env');
+  return effective;
+};
+
+export const safeEnvironment = (
+  provided,
+  systemProxyEnv = undefined,
+  { systemEnv, accessMode = 'REQUIRE_APPROVAL', inheritEnv, baseEnv = process.env } = {}
+) => {
+  const effectiveHost = buildEffectiveHostEnv(baseEnv, systemEnv);
+  const hostInjectedSecrets = parseHostInjectedSecretEnvs(baseEnv);
+  const fullAccess = accessMode === 'FULL_ACCESS';
+  const inherited = {};
+  let canonicalPathKey;
+
+  for (const [key, value] of Object.entries(effectiveHost)) {
+    if (typeof value !== 'string' || value.length > MAX_HOST_ENV_VALUE_LEN || value.includes('\0')) continue;
+    if (!HOST_ENV_KEY_PATTERN.test(key)) continue;
+    if (isInternalDdaKey(key)) continue;
+    if (hostInjectedSecrets.has(key.toLowerCase())) continue;
+    if (isProxyOrNoProxyKey(key)) continue;
+    if (key.toLowerCase() === 'path') {
+      if (!canonicalPathKey) {
+        canonicalPathKey = key;
+        inherited[key] = value;
+      }
+      continue;
+    }
+    const isSensitive = SECRET_ENV.test(key) || SECRET_VALUE_PATTERN.test(value);
+    if (!isSensitive || fullAccess) {
+      inherited[key] = value;
+    }
   }
-  if (systemProxyEnv && !hasDeclaredProxyEnv(process.env) && !hasDeclaredProxyEnv(provided)) {
+
+  for (const key of NO_PROXY_KEYS) {
+    if (typeof effectiveHost[key] === 'string') inherited[key] = effectiveHost[key];
+  }
+  for (const key of PROXY_ENV_KEYS) {
+    if (isSafeProxyValue(effectiveHost[key])) inherited[key] = effectiveHost[key].trim();
+  }
+
+  if (inheritEnv !== undefined) {
+    if (!Array.isArray(inheritEnv) || inheritEnv.length > 32) {
+      fail(SAFETY_ERROR_CODES.COMMAND_INVALID, 'inheritEnv');
+    }
+    for (const rawName of inheritEnv) {
+      if (typeof rawName !== 'string' || !INHERIT_ENV_NAME_PATTERN.test(rawName) || isInternalDdaKey(rawName)) {
+        fail(SAFETY_ERROR_CODES.COMMAND_INVALID, 'inheritEnv');
+      }
+      if (hostInjectedSecrets.has(rawName.toLowerCase())) continue;
+      const matchedKey = findKeyCaseInsensitive(effectiveHost, rawName);
+      if (!matchedKey) continue;
+      const matchedValue = effectiveHost[matchedKey];
+      if (typeof matchedValue !== 'string' || matchedValue.length > MAX_HOST_ENV_VALUE_LEN || matchedValue.includes('\0')) {
+        continue;
+      }
+      if (PROXY_ENV_KEY_SET.has(matchedKey) && !isSafeProxyValue(matchedValue)) continue;
+      if (rawName.toLowerCase() === 'path') {
+        inherited[canonicalPathKey ?? rawName] = matchedValue;
+      } else {
+        inherited[rawName] = matchedValue;
+      }
+    }
+  }
+
+  const injectSystemProxy = () => {
+    if (!systemProxyEnv || hasDeclaredProxyEnv(effectiveHost) || hasDeclaredProxyEnv(provided)) return;
     for (const key of PROXY_ENV_KEYS) {
       if (isSafeProxyValue(systemProxyEnv[key])) inherited[key] = systemProxyEnv[key].trim();
     }
@@ -76,12 +150,38 @@ const safeEnvironment = (provided, systemProxyEnv = undefined) => {
       if (typeof systemProxyEnv.NO_PROXY === 'string' && systemProxyEnv.NO_PROXY.trim()) inherited.NO_PROXY = systemProxyEnv.NO_PROXY.trim();
       if (typeof systemProxyEnv.no_proxy === 'string' && systemProxyEnv.no_proxy.trim()) inherited.no_proxy = systemProxyEnv.no_proxy.trim();
     }
+  };
+
+  if (provided === undefined) {
+    injectSystemProxy();
+    return inherited;
   }
+  if (!provided || typeof provided !== 'object' || Array.isArray(provided) || Object.keys(provided).length > 32) {
+    fail(SAFETY_ERROR_CODES.COMMAND_INVALID, 'env');
+  }
+  injectSystemProxy();
   for (const [key, value] of Object.entries(provided)) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || SECRET_ENV.test(key) || typeof value !== 'string' || value.length > 4096 || value.includes('\0')) {
+    if (
+      !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)
+      || isInternalDdaKey(key)
+      || SECRET_ENV.test(key)
+      || typeof value !== 'string'
+      || value.length > 4096
+      || value.includes('\0')
+      || SECRET_VALUE_PATTERN.test(value)
+    ) {
       fail(SAFETY_ERROR_CODES.COMMAND_INVALID, 'env');
     }
-    inherited[key] = value;
+    if (PROXY_ENV_KEY_SET.has(key) && value.trim() !== '' && !isSafeProxyValue(value)) {
+      fail(SAFETY_ERROR_CODES.COMMAND_INVALID, 'env');
+    }
+    if (key.toLowerCase() === 'path') {
+      const targetKey = canonicalPathKey ?? findKeyCaseInsensitive(inherited, 'Path') ?? key;
+      canonicalPathKey = targetKey;
+      inherited[targetKey] = value;
+    } else {
+      inherited[key] = value;
+    }
   }
   return inherited;
 };
@@ -279,9 +379,10 @@ export class RestrictedWindowsExecutor extends ExecutorPort {
   #monitor;
   #onSelfTerminationRequested;
   #resolveSystemProxyEnv;
+  #resolveSystemEnv;
   #onOutputLine;
 
-  constructor({ monitor, workspaceRoot, onSelfTerminationRequested, resolveSystemProxyEnv = resolveWindowsSystemProxyEnv, onOutputLine, ...options } = {}) {
+  constructor({ monitor, workspaceRoot, onSelfTerminationRequested, resolveSystemProxyEnv = resolveWindowsSystemProxyEnv, resolveSystemEnv = resolveWindowsSystemEnv, onOutputLine, ...options } = {}) {
     super();
     this.#monitor = monitor instanceof RuntimeSafetyMonitor
       ? monitor
@@ -291,6 +392,9 @@ export class RestrictedWindowsExecutor extends ExecutorPort {
       : undefined;
     this.#resolveSystemProxyEnv = typeof resolveSystemProxyEnv === 'function'
       ? resolveSystemProxyEnv
+      : undefined;
+    this.#resolveSystemEnv = typeof resolveSystemEnv === 'function'
+      ? resolveSystemEnv
       : undefined;
     this.#onOutputLine = typeof onOutputLine === 'function' ? onOutputLine : undefined;
   }
@@ -403,6 +507,10 @@ export class RestrictedWindowsExecutor extends ExecutorPort {
           owner: selfTermination.pid === process.pid ? 'runtime' : 'desktop' }
       };
     }
+    const systemEnv = this.#resolveSystemEnv
+      ? await this.#resolveSystemEnv({ env: process.env }).catch(() => undefined)
+      : undefined;
+    const accessMode = await this.#monitor.resolveAccessMode();
     const systemProxyEnv = (!hasDeclaredProxyEnv(process.env) && !hasDeclaredProxyEnv(request.env) && this.#resolveSystemProxyEnv)
       ? await this.#resolveSystemProxyEnv({ env: process.env }).catch(() => ({}))
       : undefined;
@@ -422,7 +530,11 @@ export class RestrictedWindowsExecutor extends ExecutorPort {
       command: nodeSpawnCommand(resolved.command),
       args: resolved.args,
       cwd: authorization.cwd.absolutePath,
-      env: safeEnvironment(request.env, systemProxyEnv),
+      env: safeEnvironment(request.env, systemProxyEnv, {
+        systemEnv,
+        accessMode,
+        inheritEnv: request.inheritEnv
+      }),
       timeoutMs,
       input: request.input,
       signal: options.signal,

@@ -466,6 +466,23 @@ test('WorkbenchStore stores gitToken in AssetStoreKit and LocalModelTransport/ta
   await transport.sendTurn('thread-delivery-check', '提交并推送代码');
   assert.equal(round, 2);
   assert.equal(sawContractCheck, true);
+
+  // Negated git safety guardrails must not trigger delivery gaps
+  const negatedBuildPrompt = '执行一次完整 exe 编译流程：扫描工作区并构建。禁止进行 git push、删除文件、或改动生产配置等不可逆操作。';
+  assert.equal(shared.requestsHarmonyGitPush(negatedBuildPrompt), false);
+  assert.equal(shared.requestsHarmonyGitCommit(negatedBuildPrompt), false);
+  assert.equal(shared.evaluateHarmonyGitDelivery(negatedBuildPrompt, [], false), undefined);
+
+  const commitOnlyNoPush = '提交代码，禁止进行 git push';
+  assert.equal(shared.requestsHarmonyGitCommit(commitOnlyNoPush), true);
+  assert.equal(shared.requestsHarmonyGitPush(commitOnlyNoPush), false);
+  assert.equal(
+    shared.evaluateHarmonyGitDelivery(commitOnlyNoPush, [
+      { toolName: 'run_command', command: 'git', args: ['commit', '-m', 'feat: ok'], status: 'ok', exitCode: 0 }
+    ], false),
+    undefined
+  );
+  assert.equal(shared.requestsHarmonyGitPush('提交并推送代码，不要强推'), true);
 });
 
 test('shared markdown preserves dunder identifiers in inline code and splitInlineThinking handles thinking/reasoning tags', () => {
@@ -628,4 +645,103 @@ test('HarmonyOS Claude cache_control fallback, compactMessages 80% threshold, an
   s2.push(`data: ${JSON.stringify({ usage: { prompt_tokens: 1000, completion_tokens: 40, prompt_tokens_details: { cache_read_tokens: 750 } } })}\n\n`);
   s2.push('data: [DONE]\n\n');
   assert.deepEqual(s2.finish().usage, { inputTokens: 1000, outputTokens: 40, cachedTokens: 750, cacheReported: true });
+});
+
+test('HarmonyOS zero-arg tool call accepts empty arguments and executor-only mode injects HOST_VERIFICATION_CHECK once', async (t) => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'dda-hm-resilience-'));
+  t.after(() => fs.rm(tmpRoot, { recursive: true, force: true }));
+  const workspace = new LocalWorkspace({ filesDir: tmpRoot }, 'p-605');
+  await workspace.initialize();
+  workspace.createFile('/bad.json', '{broken}');
+
+  const capturedBodies = [];
+  let reqNum = 0;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      capturedBodies.push(JSON.parse(body));
+      reqNum += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (reqNum === 1) {
+        res.end(`data: ${JSON.stringify({
+          choices: [{
+            index: 0,
+            delta: {
+              tool_calls: [{ index: 0, id: 'c_zero', type: 'function', function: { name: 'repo_overview', arguments: '' } }]
+            },
+            finish_reason: 'tool_calls'
+          }]
+        })}\n\ndata: [DONE]\n\n`);
+        return;
+      }
+      if (reqNum === 2) {
+        res.end(`data: ${JSON.stringify({
+          choices: [{
+            index: 0,
+            delta: {
+              tool_calls: [{ index: 0, id: 'c_chk_fail', type: 'function', function: { name: 'run_command', arguments: JSON.stringify({ command: 'check-json', args: ['/bad.json'] }) } }]
+            },
+            finish_reason: 'tool_calls'
+          }]
+        })}\n\ndata: [DONE]\n\n`);
+        return;
+      }
+      if (reqNum === 3) {
+        // Attempt to stop with failing check; host should inject HOST_VERIFICATION_CHECK once.
+        res.end(`data: ${JSON.stringify({
+          choices: [{ index: 0, delta: { content: 'Done early' }, finish_reason: 'stop' }]
+        })}\n\ndata: [DONE]\n\n`);
+        return;
+      }
+      if (reqNum === 4) {
+        res.end(`data: ${JSON.stringify({
+          choices: [{
+            index: 0,
+            delta: {
+              tool_calls: [{ index: 0, id: 'c_fix', type: 'function', function: { name: 'edit_file', arguments: JSON.stringify({ path: '/bad.json', oldText: '{broken}', newText: '{"fixed": true}' }) } }]
+            },
+            finish_reason: 'tool_calls'
+          }]
+        })}\n\ndata: [DONE]\n\n`);
+        return;
+      }
+      if (reqNum === 5) {
+        res.end(`data: ${JSON.stringify({
+          choices: [{
+            index: 0,
+            delta: {
+              tool_calls: [{ index: 0, id: 'c_chk_ok', type: 'function', function: { name: 'run_command', arguments: JSON.stringify({ command: 'check-json', args: ['/bad.json'] }) } }]
+            },
+            finish_reason: 'tool_calls'
+          }]
+        })}\n\ndata: [DONE]\n\n`);
+        return;
+      }
+      res.end(`data: ${JSON.stringify({
+        choices: [{ index: 0, delta: { content: 'Repaired and verified.' }, finish_reason: 'stop' }]
+      })}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  const { baseUrl } = await listenServer(server);
+  t.after(() => server.close());
+
+  const transport = new LocalModelTransport(workspace);
+  transport.configure({
+    baseUrl: `${baseUrl}/v1`,
+    model: 'gpt-4o-mini',
+    apiKey: 'test-key',
+    accessMode: shared.ACCESS_MODE_FULL_ACCESS
+  });
+  await transport.connect(() => {});
+
+  transport.prepareTurn([], '');
+  await transport.sendTurn('th-resilience', 'check and repair');
+
+  const toolZeroMsg = capturedBodies[1].messages.find((m) => m.role === 'tool' && m.tool_call_id === 'c_zero');
+  assert.ok(toolZeroMsg && !String(toolZeroMsg.content).includes('TOOL_CALL_ARGUMENTS_INVALID_JSON'),
+    'empty arguments on zero-arg tool should not fail JSON parsing');
+
+  const verifyPromptedMsg = capturedBodies[3].messages.find((m) => m.role === 'user' && String(m.content).startsWith('HOST_VERIFICATION_CHECK:'));
+  assert.ok(verifyPromptedMsg, 'executor-only mode should inject HOST_VERIFICATION_CHECK once before throwing');
 });

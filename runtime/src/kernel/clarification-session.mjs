@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 
 const DEFAULT_TTL_MS = 3_600_000;
-const DEFAULT_MAX_ASKS = 3;
-export const CLARIFICATION_QUESTION_MAX = 1200;
+const DEFAULT_MAX_ASKS = 6;
+export const CLARIFICATION_QUESTION_MAX = 2400;
 const QUESTION_MAX = CLARIFICATION_QUESTION_MAX;
 const ANSWER_MAX = 4000;
 export const CLARIFICATION_OPTION_MAX = 120;
@@ -101,7 +101,7 @@ export const createClarificationSession = ({
 } = {}) => {
   if (typeof emitEvent !== 'function') throw new Error('CLARIFICATION_EMITTER_REQUIRED');
   if (!Number.isInteger(ttlMs) || ttlMs < 1 || ttlMs > 3_600_000) throw new Error('CLARIFICATION_TTL_INVALID');
-  if (!Number.isInteger(maxAsks) || maxAsks < 1 || maxAsks > 8) throw new Error('CLARIFICATION_LIMIT_INVALID');
+  if (!Number.isInteger(maxAsks) || maxAsks < 1 || maxAsks > 12) throw new Error('CLARIFICATION_LIMIT_INVALID');
   const pending = new Map();
   let asked = 0;
 

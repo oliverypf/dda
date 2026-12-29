@@ -227,6 +227,15 @@ test('resolveRoleWorkflows auto-matches built-in PPT skill even without explicit
   assert.match(huaweiPpt.executor.instructions, /No Implementation Plan/);
   assert.doesNotMatch(huaweiPpt.executor.instructions, /visualize quarterly\/phased execution with `roadmap`/);
 
+  // Meta-improvement prompt targeting Huawei PPT style routes to engineering, NOT PPT authoring
+  const huaweiStyleFix = resolveRoleWorkflows({
+    manifests: builtinManifests,
+    bindings: {},
+    prompt: 'dda的华为风格ppt不太符合华为风格，改进它',
+    toolNames
+  });
+  assert.deepEqual(huaweiStyleFix.executor?.refs, ['coding-workflows:software-engineering']);
+
   // Non-PPT prompt selects nothing by default
   const nonPpt = resolveRoleWorkflows({
     manifests: builtinManifests,

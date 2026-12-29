@@ -29,7 +29,12 @@ import {
 } from '../src/runtime-safety-monitor.mjs';
 import { RestrictedWindowsExecutor } from '../src/restricted-windows-executor.mjs';
 import { RestrictedNetworkAdapter } from '../src/restricted-network-adapter.mjs';
-import { createExplicitLeaseProvider } from '../src/controlled-tools.mjs';
+import { createExplicitLeaseProvider, registerExecutorTools } from '../src/controlled-tools.mjs';
+import { createSubagentCoordinator } from '../src/subagent-runtime.mjs';
+import { ToolRegistry, toolRegistryPlugin } from '../src/tool-registry.mjs';
+import { cordisPlugin } from '../src/plugins/cordis-plugin.mjs';
+import { taskRunnerPlugin } from '../src/plugins/task-runner.mjs';
+import { Context } from '@deepseek-ai/cordis';
 import {
   fallbackHandoffFromTrajectory,
   sanitizeMessagesForContinuation
@@ -348,4 +353,80 @@ test('T6 (D6): legacy records without epoch normalize to LEGACY_EPOCH_TUPLE and 
   });
   assert.equal(lease.epochTuple, undefined);
   assert.ok(lease.requestDigest);
+});
+
+test('subagent followup gets its own per-turn quota node while rolling tokens up to parent session', async (t) => {
+  const root = new Context();
+  t.after(() => root.fiber.dispose());
+  const registry = new ToolRegistry({ allowSideEffects: false });
+  let probeCalls = 0;
+  registry.register({
+    name: 'workspace.list',
+    description: 'stub list',
+    readOnly: true,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: async () => {
+      probeCalls += 1;
+      return { ok: true, entries: [{ path: `f-${probeCalls}.txt` }] };
+    }
+  });
+  let streamCall = 0;
+  const provider = {
+    provider: 'fixture',
+    model: 'fixture-followup',
+    async *stream() {
+      streamCall += 1;
+      yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 5 } };
+      // Turn 1 uses 4 tool rounds (maxToolRounds=6) before stopping.
+      if (streamCall <= 4) {
+        yield { type: 'tool-call', id: `p-${streamCall}`, name: 'workspace.list', arguments: '{}' };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+        return;
+      }
+      if (streamCall === 5) {
+        yield { type: 'text-delta', text: 'TURN1_OK' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      // Turn 2 followup uses 1 tool round (maxToolRounds=2) and completes cleanly.
+      if (streamCall === 6) {
+        yield { type: 'tool-call', id: 'f-1', name: 'workspace.list', arguments: '{}' };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+        return;
+      }
+      yield { type: 'text-delta', text: 'TURN2_OK' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    }
+  };
+  await root.plugin(toolRegistryPlugin(registry));
+  await root.plugin(cordisPlugin((ctx) => ctx.provide('modelProvider', provider), 'followup-quota-fixture'));
+  await root.plugin(taskRunnerPlugin);
+
+  const kernel = createControlKernel({ runId: 'run-followup-quota', maxTokens: 10_000, maxTurns: 20 });
+  const coordinator = createSubagentCoordinator({
+    runId: 'run-followup-quota',
+    taskRunner: root.taskRunner,
+    modelProvider: provider,
+    parentToolRegistry: registry,
+    controlKernel: kernel,
+    getAccessMode: () => 'READ_ONLY'
+  });
+
+  const first = await coordinator.runParallel({
+    tasks: [{ id: 'diag_rc_1', mode: 'readonly', skipWorkspaceClaim: true, maxToolRounds: 6, goal: 'TURN1' }],
+    maxConcurrency: 1,
+    waitMode: 'all'
+  });
+  assert.equal(first.results[0].status, 'SUCCEEDED', JSON.stringify(first.results[0]));
+
+  const second = await coordinator.followup({
+    subagentId: 'diag_rc_1',
+    maxToolRounds: 2,
+    message: 'TURN2'
+  });
+  assert.equal(second.status, 'SUCCEEDED', JSON.stringify(second));
+  assert.notEqual(second.errorCode, 'SUBAGENT_TOKEN_BUDGET_EXCEEDED');
+  assert.equal(kernel.quotaSnapshot('subagent:diag_rc_1').used.tokens, 105);
+  assert.equal(kernel.quotaSnapshot('subagent:diag_rc_1:t2').used.turns, 1);
+  await coordinator.cleanupOnRunExit();
 });

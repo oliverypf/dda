@@ -94,10 +94,47 @@ Jev 需要每个部署显式开启，满足下面任一条件才算“已配置�
 - Zen 用 `jev-1.13-free`；OpenRouter / TypeSafe 备援可用 `jev-latest` 或 `typesafe/jev-1.13`。`typesafe/jev-router` 是聊天路由模型，System One 接口会返回 400，不要用在这里。
 - 改写端点后，默认的 `JEV_API_KEY` 不会被发到新主机；用 `decision.apiKeyEnv` 或 `DDA_JEV_API_KEY_ENV` 命名该主机要用的密钥变量。
 
+## 交互式 REPL
+
+在交互终端（`stdin` 与 `stderr` 均为 TTY）中直接运行 `dda` 即可进入多轮 REPL；显式子命令 `dda repl` 与同义入口 `dda chat`、`dda --repl`、`dda --interactive`、`dda -i` 也可进入（查看帮助请用 `dda --help` / `dda -h`，查看版本用 `dda --version` / `dda -v`）。它复用同一个 `readline.Interface` 维护多轮对话、会话切换、审批与 `user.clarify` 问答，不重新实现任何 runtime 核心逻辑：
+
+```bash
+dda
+dda repl --workspace /path/to/project
+dda repl --unbound-project --stream
+dda repl --workspace /path/to/project --thread-id THREAD_ID --prompt "继续检查"
+```
+
+要点：
+
+- 显式传入 `--workspace` 时会严格校验路径；省略时默认绑定当前目录，若当前目录是文件系统根目录或受限目录（如 `/proc`、`/sys`），则自动回退到通用对话模式并给出提示；传 `--unbound-project` 可直接进入通用对话模式（与 `--workspace` 互斥）。
+- 支持行尾 `\` 续行和 ```` ``` ```` 代码块多行输入，TTY 下支持历史记录（`${XDG_STATE_HOME:-$HOME/.local/state}/hmcodex/repl_history`，权限 `0600`）和 `/` 指令补全。
+- 交互审批与澄清：TTY 下默认 `--approval-mode prompt`；非 TTY 默认 `deny`（不支持 `--approval-mode jsonl`，因为 `stdin` 由 REPL 拥有）。
+- `--stream` 会在人类模式下把 `model.text_delta` 实时输出到 `stdout`，并避免在回合结束时重复打印。
+- `SIGINT`（Ctrl+C）：任务执行中首次取消当前任务（再次强制终止），不退出 REPL；空闲时清空输入草稿，空输入下连按两次 Ctrl+C 退出。
+
+常用斜杠指令：
+
+| 指令 | 说明 |
+| --- | --- |
+| `/new [标题]` / `/reset` | 开启新会话 |
+| `/threads [N]` / `/history [N]` | 查看会话列表（当前会话标 `*`） |
+| `/thread [ID]` / `/use ID` | 查看当前会话或切换到指定会话 |
+| `/fork [标题]` | 从当前会话分叉 |
+| `/resume [补充说明]` / `/retry` | 续接当前会话断点或暂停任务 |
+| `/workspace [PATH\|--unbound]` / `/ws` / `/cd` / `/unbound` | 查看或切换工作区 / 通用对话 |
+| `/model` / `/vision` / `/effort` / `/access` / `/approval` | 查看或调整会话参数 |
+| `/image [clear\|PATH...]` / `/attach` | 管理下一轮附带图片 |
+| `/stream` / `/verbose` / `/quiet` | 开关流式输出、详细日志或静默事件 |
+| `/say <文本>` | 原样发送以 `/` 开头的提示词 |
+| `/status` / `/clear` / `/help` / `/exit` | 查看状态、清屏、帮助、退出 |
+| `/health` `/tools` `/memory` `/skill` `/council` `/connector` `/schedule` `/superagent` `/bothub` `/wechat` `/provider` `/git-audit` `/diagnose` `/execution-state` `/harness-events` `/model-profile` `/plugin` `/recovery` `/support-info` `/dashboard` `/metrics` `/capacity` `/thread-events` `/cancel` | 透传受控 `dda` 子命令，自动继承数据目录、配置、工作区与输出格式 |
+
 ## 命令
 
 ```bash
 dda health
+dda repl [--workspace /path/to/project | --unbound-project] [--thread-id ID] [--model ID] [--stream]
 dda task --workspace /path/to/project --prompt "检查项目结构"
 dda task --workspace /path/to/project --prompt-file ./prompt.txt
 dda thread list

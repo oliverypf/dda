@@ -1,6 +1,6 @@
 import { chmod, mkdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, posix, resolve, win32 } from 'node:path';
+import { dirname, join, posix, resolve, win32 } from 'node:path';
 
 /**
  * Path authority for dda stores.
@@ -32,6 +32,13 @@ const resolvePlatform = (value, portable) => {
   if (!portable) return resolve(value);
   if (/^(?:[A-Za-z]:[\\/]|\\\\)/u.test(value)) return win32.resolve(value);
   return posix.resolve(value);
+};
+
+const dirnamePlatform = (value, portable) => {
+  if (!value) return undefined;
+  if (!portable) return dirname(value);
+  if (/^(?:[A-Za-z]:[\\/]|\\\\)/u.test(value)) return win32.dirname(value);
+  return posix.dirname(value);
 };
 
 const homeDirectory = (env) => {
@@ -157,6 +164,65 @@ export function createPlatformPaths(env = process.env, options = {}) {
     return dir ? joinPlatform(dir, 'connector-secrets.json') : undefined;
   };
 
+  const wechatOverride = typeof options.wechatConfigPath === 'string' && options.wechatConfigPath.trim()
+    ? options.wechatConfigPath.trim()
+    : (typeof env.DDA_WECHAT_CONFIG === 'string' ? env.DDA_WECHAT_CONFIG.trim() : '');
+
+  const wechatConfigPath = () => {
+    if (wechatOverride) return resolvePlatform(wechatOverride, portable);
+    const dir = configDir();
+    return dir ? joinPlatform(dir, 'wechat.json') : undefined;
+  };
+
+  const wechatSecretsPath = () => {
+    if (wechatOverride) {
+      const dir = dirnamePlatform(wechatOverride, portable);
+      return dir ? joinPlatform(dir, 'wechat-secrets.json') : undefined;
+    }
+    const dir = configDir();
+    return dir ? joinPlatform(dir, 'wechat-secrets.json') : undefined;
+  };
+
+  const wechatStatePath = () => resolveStore('wechat-state.json');
+
+  const superagentConfigOverride = typeof options.superagentConfigPath === 'string' && options.superagentConfigPath.trim()
+    ? options.superagentConfigPath.trim()
+    : (typeof env.DDA_SUPERAGENT_CONFIG === 'string' ? env.DDA_SUPERAGENT_CONFIG.trim() : '');
+
+  const superagentConfigPath = () => {
+    if (superagentConfigOverride) return resolvePlatform(superagentConfigOverride, portable);
+    const dir = configDir();
+    return dir ? joinPlatform(dir, 'superagent.json') : undefined;
+  };
+
+  const superagentDbOverride = typeof options.superagentDbPath === 'string' && options.superagentDbPath.trim()
+    ? options.superagentDbPath.trim()
+    : (typeof env.DDA_SUPERAGENT_DB === 'string' ? env.DDA_SUPERAGENT_DB.trim() : '');
+
+  const superagentDbPath = () => {
+    if (superagentDbOverride) return resolvePlatform(superagentDbOverride, portable);
+    return resolveStore('superagent.sqlite');
+  };
+
+  const bothubConfigOverride = typeof options.bothubConfigPath === 'string' && options.bothubConfigPath.trim()
+    ? options.bothubConfigPath.trim()
+    : (typeof env.DDA_BOTHUB_CONFIG === 'string' ? env.DDA_BOTHUB_CONFIG.trim() : '');
+
+  const bothubConfigPath = () => {
+    if (bothubConfigOverride) return resolvePlatform(bothubConfigOverride, portable);
+    const dir = configDir();
+    return dir ? joinPlatform(dir, 'bothub.json') : undefined;
+  };
+
+  const bothubDbOverride = typeof options.bothubDbPath === 'string' && options.bothubDbPath.trim()
+    ? options.bothubDbPath.trim()
+    : (typeof env.DDA_BOTHUB_DB === 'string' ? env.DDA_BOTHUB_DB.trim() : '');
+
+  const bothubDbPath = () => {
+    if (bothubDbOverride) return resolvePlatform(bothubDbOverride, portable);
+    return resolveStore('bothub.sqlite');
+  };
+
   const resolveStore = (name) => {
     if (typeof name !== 'string' || !name.trim() || name.includes('\0') || name.includes('/') || name.includes('\\')) {
       throw new Error('STORE_NAME_INVALID');
@@ -178,6 +244,13 @@ export function createPlatformPaths(env = process.env, options = {}) {
     modelConfigPath,
     connectorsConfigPath,
     connectorSecretsPath,
+    wechatConfigPath,
+    wechatSecretsPath,
+    wechatStatePath,
+    superagentConfigPath,
+    superagentDbPath,
+    bothubConfigPath,
+    bothubDbPath,
     resolveStore
   };
 }

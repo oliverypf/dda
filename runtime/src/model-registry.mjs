@@ -8,8 +8,8 @@ const API_KEY_ENV = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,120}$/;
 const RESERVED_HEADERS = new Set(['accept', 'authorization', 'content-length', 'content-type', 'host']);
 const URL_PROTOCOLS = new Set(['http:', 'https:']);
-const PROVIDERS = new Set(['openai', 'openai-responses', 'openai-chat', 'compatible', 'deepseek']);
-const PROTOCOLS = new Set(['responses', 'chat-completions', 'deepseek-harness']);
+const PROVIDERS = new Set(['openai', 'openai-responses', 'openai-chat', 'compatible', 'anthropic', 'deepseek']);
+const PROTOCOLS = new Set(['responses', 'chat-completions', 'anthropic-messages', 'deepseek-harness']);
 const STATES = new Set(['ACTIVE', 'DEGRADED', 'DISABLED', 'QUARANTINED']);
 const clone = (value) => structuredClone(value);
 const canonical = (value) => Array.isArray(value)

@@ -23,7 +23,14 @@ import { isNetworkUrlReviewTool, networkUrlForReview } from '../network-policy.m
 import { isWebLookupTool, webLookupRequest, webPageEvidence, readableNetworkResponse, WEB_FETCH, WEB_SEARCH } from '../web-lookup.mjs';
 import { buildTestProcessReceipt, prioritizeBuildArtifacts } from '../decision/build-test-verification.mjs';
 import { CODING_PLAN_TOOL_NAME, applyCodingPlanUpdate, buildCodingPlanToolSchema, formatCodingPlanForContext } from '../coding-plan-tool.mjs';
-import { isProblemAnalysisPrompt, isReadonlyTaskDiagnosticsPrompt, parseStructuredTaskDiagnosisCall } from '../role-workflows.mjs';
+import {
+  isDramaCodeOrMetaPrompt,
+  isPresentationAuthoringPrompt,
+  isPresentationCodeOrMetaPrompt,
+  isProblemAnalysisPrompt,
+  isReadonlyTaskDiagnosticsPrompt,
+  parseStructuredTaskDiagnosisCall
+} from '../role-workflows.mjs';
 import { RepairRetest } from '../repair-retest.mjs';
 import { isFollowupImplementationConfirmation, requestsImprovementOrCodeChange } from '../intent-understanding.mjs';
 import { getRegisteredSubagentCoordinator } from '../subagent-runtime.mjs';
@@ -131,6 +138,7 @@ const PATH_EVENT_TOOLS = new Set([
   'file.diff',
   'presentation.inspect',
   'presentation.inspect_style',
+  'presentation.inspect_sketch',
   'presentation.plan_storyline',
   'presentation.build',
   'presentation.patch',
@@ -140,6 +148,7 @@ const PATH_EVENT_TOOLS = new Set([
   'diagram.build',
   'diagram.patch',
   'diagram.visual_review',
+  'drama.inspect',
   'drama.plan_script',
   'drama.character_bible',
   'drama.build',
@@ -150,9 +159,11 @@ const PATH_EVENT_TOOLS = new Set([
 
 const VISUAL_ATTACHMENT_TOOLS = new Set([
   'presentation.inspect',
+  'presentation.inspect_sketch',
   'presentation.visual_review',
   'diagram.inspect',
   'diagram.visual_review',
+  'drama.inspect',
   'drama.visual_review'
 ]);
 
@@ -166,7 +177,7 @@ const prunePriorToolVisualAttachments = (messages) => {
       ...msg,
       content: [{
         type: 'text',
-        text: '[Earlier slide screenshot omitted to save context; call presentation.inspect to re-view if needed.]'
+        text: '[Earlier visual screenshot omitted to save context; call presentation.inspect / diagram.inspect / drama.inspect to re-view if needed.]'
       }]
     };
   }
@@ -692,13 +703,48 @@ export const repairMalformedToolJson = (raw) => {
   let source = raw.replace(/^\uFEFF/, '').trim();
   if (source.length < 2) return null;
   const fenced = source.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i);
-  if (fenced) source = fenced[1].trim();
+  if (fenced) {
+    source = fenced[1].trim();
+  } else {
+    const embeddedMatches = [...source.matchAll(/```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```/gi)];
+    if (embeddedMatches.length === 1) {
+      const match = embeddedMatches[0];
+      const body = match[1].trim();
+      const before = source.slice(0, match.index);
+      const after = source.slice(match.index + match[0].length);
+      if (body.startsWith('{') && body.endsWith('}') && !before.includes('{') && !after.includes('{')) {
+        source = body;
+      }
+    }
+  }
   if (source.length < 2) return null;
 
   return repairJsonPass1(source) ?? repairJsonPass2UnescapedQuotes(source);
 };
 
+const LEAKED_TOOL_MARKUP_RE = /<\/?[ \t]{0,4}[|｜][ \t]{0,4}DSML[ \t]{0,4}[|｜]|<\/?(?:tool_call|function_calls)>/u;
+const LEAKED_DSML_PREFIX_RE = /^<\/?[ \t]{0,4}(?:[|｜][ \t]{0,4}(?:D(?:S(?:M(?:L[ \t]{0,4})?)?)?)?)?$/u;
+const LEAKED_XML_TOOL_TAGS = ['<tool_call>', '</tool_call>', '<function_calls>', '</function_calls>'];
+const TORN_MID_CALL_MARKUP_RE = /^(?:<\/|<[ \t]{0,4}[|｜][ \t]{0,4}DSML[ \t]{0,4}[|｜][ \t]{0,4}parameter\b)/u;
+
+export const findLeakedToolMarkupIndex = (text) => {
+  if (!text) return -1;
+  const match = LEAKED_TOOL_MARKUP_RE.exec(text);
+  return match ? match.index : -1;
+};
+
+export const isLeakedToolMarkupPrefix = (suffix) => {
+  if (!suffix || suffix.charCodeAt(0) !== 60) return false;
+  if (LEAKED_DSML_PREFIX_RE.test(suffix)) return true;
+  return LEAKED_XML_TOOL_TAGS.some((tag) => tag.startsWith(suffix));
+};
+
+export const isTornMidCallToolMarkup = (leakedTail) => Boolean(leakedTail && TORN_MID_CALL_MARKUP_RE.test(leakedTail));
+
 const toolInvalidJsonGuidance = (toolName, attempt = 1) => {
+  if (toolName === 'presentation.plan_storyline') {
+    return ' For presentation.plan_storyline, keep each string field (summary, pros, cons, claim, value) concise (1-2 short sentences; avoid repetitive list padding) so JSON arguments stay compact and well-formed.';
+  }
   if (toolName === 'presentation.build') {
     if (attempt >= 2) {
       return ' CRITICAL: Previous retry also produced invalid/truncated JSON. Build a minimal 2-3 slide starter deck with concise text, no inline <svg> yet, checkLayout: false, then append remaining slides 1-2 at a time via presentation.patch.';
@@ -1127,6 +1173,40 @@ export const normalizeModelToolArguments = (toolName, args, definition) => {
         delete target[alias];
         break;
       }
+    } else if (!properties || hasOwnKey(properties, 'maxChars')) {
+      for (const alias of ['maxLines', 'max_lines']) {
+        if (!hasOwnKey(nextArgs, alias)) continue;
+        if (properties && hasOwnKey(properties, alias)) continue;
+        const value = nextArgs[alias];
+        if (!Number.isInteger(value) || value < 1) continue;
+        const target = ensureClone();
+        if (!hasOwnKey(target, 'maxChars') || target.maxChars === undefined) {
+          target.maxChars = value * 120;
+          normalized.push(`${alias}->maxChars`);
+        } else {
+          normalized.push(`drop:${alias}`);
+        }
+        delete target[alias];
+        break;
+      }
+    }
+  } else if (toolName === 'workspace.focus' || toolName === 'kernel.workspace_focus') {
+    if (!properties || hasOwnKey(properties, 'maxChars')) {
+      for (const alias of ['maxLines', 'max_lines']) {
+        if (!hasOwnKey(nextArgs, alias)) continue;
+        if (properties && hasOwnKey(properties, alias)) continue;
+        const value = nextArgs[alias];
+        if (!Number.isInteger(value) || value < 1) continue;
+        const target = ensureClone();
+        if (!hasOwnKey(target, 'maxChars') || target.maxChars === undefined) {
+          target.maxChars = value * 120;
+          normalized.push(`${alias}->maxChars`);
+        } else {
+          normalized.push(`drop:${alias}`);
+        }
+        delete target[alias];
+        break;
+      }
     }
   } else if (toolName === 'workspace.find' || toolName === 'kernel.workspace_find') {
     remapFirst('pattern', ['query', 'glob', 'name'], (value) => typeof value === 'string');
@@ -1254,6 +1334,13 @@ export const normalizeModelToolArguments = (toolName, args, definition) => {
     remapFirst('path', ['file_path', 'filePath', 'target_file', 'targetFile'], (value) => typeof value === 'string' && value.length > 0);
     remapFirst('content', ['contents', 'text', 'code', 'body'], (value) => typeof value === 'string');
     remapFirst('expectedDigest', ['expected_digest', 'digest'], (value) => typeof value === 'string' || value === null);
+    if (typeof nextArgs.expectedDigest === 'string') {
+      const cleaned = nextArgs.expectedDigest.trim().toLowerCase();
+      if (cleaned === '' || cleaned === 'null' || cleaned === 'none') {
+        ensureClone().expectedDigest = null;
+        normalized.push('expectedDigest:empty->null');
+      }
+    }
   } else if (toolName === 'shell.execute' || toolName === 'test.execute') {
     const isPositiveInt = (value) => Number.isInteger(value) && value >= 1;
     remapFirst('maxOutputChars', ['maxOutput', 'maxChars', 'maxOutputLength', 'maxInput'], isPositiveInt);
@@ -1364,6 +1451,32 @@ export const normalizeModelToolArguments = (toolName, args, definition) => {
     if (nextDeck !== nextArgs.deck) {
       ensureClone().deck = nextDeck;
     }
+  } else if (toolName === 'drama.build') {
+    remapFirst('path', ['outputPath', 'filePath', 'output', 'targetPath'], (value) => typeof value === 'string' && value.trim().length > 0);
+    const supportsSpecWrapper = !properties || hasOwnKey(properties, 'spec');
+    const topSpecKeys = ['title', 'subtitle', 'tagline', 'episodeNumber', 'totalEpisodes', 'recap', 'previousRecap', 'cliffhanger', 'bgmMood', 'bgm', 'genre', 'fps', 'introCard', 'endCard', 'characterIds', 'characters', 'scenes'];
+    const hasHoistableSpecField = supportsSpecWrapper && topSpecKeys.some((key) => hasOwnKey(nextArgs, key) && nextArgs[key] !== undefined);
+    if (hasHoistableSpecField && (nextArgs.spec === undefined || (nextArgs.spec && typeof nextArgs.spec === 'object' && !Array.isArray(nextArgs.spec)))) {
+      const target = ensureClone();
+      const mergedSpec = target.spec ? { ...target.spec } : {};
+      for (const key of topSpecKeys) {
+        if (!hasOwnKey(target, key) || target[key] === undefined) continue;
+        if (!hasOwnKey(mergedSpec, key) || mergedSpec[key] === undefined) {
+          mergedSpec[key] = target[key];
+          normalized.push(`${key}->spec.${key}`);
+        } else {
+          normalized.push(`drop:${key}`);
+        }
+        delete target[key];
+      }
+      target.spec = mergedSpec;
+    }
+  } else if (toolName === 'drama.patch') {
+    remapFirst('path', ['outputPath', 'filePath', 'output', 'targetPath'], (value) => typeof value === 'string' && value.trim().length > 0);
+    if (nextArgs.ops && typeof nextArgs.ops === 'object' && !Array.isArray(nextArgs.ops)) {
+      ensureClone().ops = [nextArgs.ops];
+      normalized.push('ops:object->array');
+    }
   }
 
   return { args: nextArgs, normalized };
@@ -1401,7 +1514,18 @@ const OP_COMPANION_KEYS = Object.freeze({
   remove_slide: ['slideIndex'],
   move_slide: ['fromIndex', 'toIndex'],
   update_meta: ['meta'],
-  patch_diagram: ['slideIndex', 'diagramPatch']
+  patch_diagram: ['slideIndex', 'diagramPatch'],
+  update_scene: ['scene', 'sceneData'],
+  replace_scene: ['scene', 'sceneData'],
+  insert_scene: ['index', 'sceneData'],
+  remove_scene: ['scene'],
+  move_scene: ['fromScene', 'toScene'],
+  update_beat: ['scene', 'beat', 'beatData'],
+  insert_beat: ['scene', 'beat', 'beatData'],
+  remove_beat: ['scene', 'beat'],
+  update_character: ['characterId', 'characterData'],
+  add_character: ['characterData'],
+  apply_rewrites: ['rewrites']
 });
 
 const LAYOUT_COMPANION_KEYS = Object.freeze({
@@ -1426,6 +1550,23 @@ const LAYOUT_COMPANION_KEYS = Object.freeze({
   composite: ['zones'],
   'executive-summary': ['takeaway', 'cards', 'metrics']
 });
+
+const ZONE_COMPANION_KEYS = Object.freeze({
+  topology: ['title', 'stages'],
+  architecture: ['title', 'layers'],
+  flowchart: ['title', 'nodes', 'edges'],
+  sequence: ['title', 'actors', 'messages'],
+  'kpi-strip': ['metrics'],
+  table: ['title', 'columns', 'rows'],
+  chart: ['title', 'chart'],
+  bullets: ['title', 'bullets'],
+  callout: ['body'],
+  steps: ['title', 'steps'],
+  layers: ['title', 'layers'],
+  svg: ['title', 'svg']
+});
+
+const DISCRIMINATOR_KEYS = new Set(['op', 'layout', 'kind', 'type']);
 
 const isPlainSchemaObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
@@ -1476,7 +1617,7 @@ const pickArraySchemaBranch = (schema) => {
   return null;
 };
 
-const selectExampleObjectKeys = (objSchema, { maxKeys = 5, hintValue } = {}) => {
+const selectExampleObjectKeys = (objSchema, { maxKeys = 5, hintValue, minimal = true } = {}) => {
   const properties = isPlainSchemaObject(objSchema?.properties) ? objSchema.properties : {};
   const allKeys = Object.keys(properties);
   if (allKeys.length === 0) return [];
@@ -1491,7 +1632,7 @@ const selectExampleObjectKeys = (objSchema, { maxKeys = 5, hintValue } = {}) => 
   const limit = Math.max(chosen.length, maxKeys);
   const hintObj = isPlainSchemaObject(hintValue) ? hintValue : null;
 
-  // Prioritize companion fields for discriminator keys (`op`, `layout`) so
+  // Prioritize companion fields for discriminator keys (`op`, `layout`, composite zone `kind`/`type`) so
   // presentation.patch / presentation.build examples match the caller's intent.
   if (hasOwnKey(properties, 'op')) {
     const opProp = properties.op;
@@ -1516,11 +1657,37 @@ const selectExampleObjectKeys = (objSchema, { maxKeys = 5, hintValue } = {}) => 
       }
     }
   }
+  const rawZoneKind = typeof hintObj?.kind === 'string'
+    ? hintObj.kind
+    : (typeof hintObj?.type === 'string' ? hintObj.type : '');
+  if (rawZoneKind && hasOwnKey(properties, 'colSpan') && hasOwnKey(properties, 'rowSpan')) {
+    const zoneKey = rawZoneKind.trim().toLowerCase();
+    if (hasOwnKey(ZONE_COMPANION_KEYS, zoneKey)) {
+      if (hasOwnKey(properties, 'kind')) addKey('kind');
+      else if (hasOwnKey(properties, 'type')) addKey('type');
+      for (const companion of ZONE_COMPANION_KEYS[zoneKey]) {
+        if (chosen.length >= limit) break;
+        addKey(companion);
+      }
+    }
+  }
   if (hintObj) {
     for (const key of Object.keys(hintObj)) {
       if (chosen.length >= limit) break;
+      if (minimal && !DISCRIMINATOR_KEYS.has(key)) continue;
       addKey(key);
     }
+  }
+  if (minimal) {
+    if (chosen.length === 0) {
+      const fallbackLimit = Math.min(2, limit);
+      for (const key of allKeys) {
+        if (chosen.length >= fallbackLimit) break;
+        if (key === 'type' && chosen.includes('kind')) continue;
+        addKey(key);
+      }
+    }
+    return chosen;
   }
   for (const key of allKeys) {
     if (chosen.length >= limit) break;
@@ -1535,7 +1702,7 @@ const synthesizeSchemaValue = (rawSchema, { depth = 0, maxDepth = 3, maxKeys = 5
   if (hasOwnKey(schema, 'const')) return schema.const;
   if (Array.isArray(schema.enum) && schema.enum.length > 0) {
     if (hintValue !== undefined && schema.enum.includes(hintValue)) return hintValue;
-    return schema.enum[0];
+    return schema.enum.find((item) => item !== 'none') ?? schema.enum[0];
   }
   for (const unionKey of ['anyOf', 'oneOf']) {
     if (Array.isArray(schema[unionKey]) && schema[unionKey].length > 0) {
@@ -1627,6 +1794,21 @@ export const buildSchemaExample = (schema, { maxDepth = 3, maxKeys = 5, maxChars
   return lastRendered ? `${lastRendered.slice(0, Math.max(32, maxChars - 1))}…` : '';
 };
 
+const formatScalarSchemaDetail = (leafSchema) => {
+  if (!isPlainSchemaObject(leafSchema)) return '';
+  const types = Array.isArray(leafSchema.type) ? leafSchema.type.join('|') : (leafSchema.type ?? '');
+  const bounds = [];
+  if (typeof leafSchema.minLength === 'number') bounds.push(`minLength ${leafSchema.minLength}`);
+  if (typeof leafSchema.maxLength === 'number') bounds.push(`maxLength ${leafSchema.maxLength}`);
+  if (typeof leafSchema.minimum === 'number') bounds.push(`min ${leafSchema.minimum}`);
+  if (typeof leafSchema.maximum === 'number') bounds.push(`max ${leafSchema.maximum}`);
+  if (typeof leafSchema.exclusiveMinimum === 'number') bounds.push(`> ${leafSchema.exclusiveMinimum}`);
+  if (typeof leafSchema.exclusiveMaximum === 'number') bounds.push(`< ${leafSchema.exclusiveMaximum}`);
+  if (!types && bounds.length === 0) return '';
+  const label = types || 'value';
+  return bounds.length > 0 ? `${label} (${bounds.join(', ')})` : label;
+};
+
 const formatArraySchemaDetail = (arraySchema) => {
   const bounds = [];
   if (Number.isInteger(arraySchema.minItems)) bounds.push(`min ${arraySchema.minItems}`);
@@ -1645,13 +1827,58 @@ const formatArraySchemaDetail = (arraySchema) => {
   return `array${boundText} of ${itemType}`;
 };
 
-const resolveNestedSchemaHint = (rootSchema, errorMessage, errorPath, rawInput) => {
-  if (!isPlainSchemaObject(rootSchema)) return '';
+const safeParseExampleJson = (rendered) => {
+  if (typeof rendered !== 'string' || !rendered) return undefined;
+  if (rendered.includes(' or ') || rendered.endsWith('…')) return rendered;
+  try {
+    return JSON.parse(rendered);
+  } catch {
+    return rendered;
+  }
+};
+
+const translateBuilderErrorPath = (inputSchema, errorMessage, rawInput) => {
+  if (typeof errorMessage !== 'string' || !errorMessage) return '';
+  const match = errorMessage.match(/\b((?:deck\.)?(?:slides|zones|layers|stages|scenes|nodes|edges|actors|messages)\[\d+\](?:\.[A-Za-z0-9_$]+|\[\d+\])*)/u);
+  if (!match) return '';
+  const path = match[1];
+  if (path.startsWith('deck.')) return `input.${path}`;
+  if (isPlainSchemaObject(inputSchema?.properties?.deck) && isPlainSchemaObject(rawInput?.deck)) {
+    return `input.deck.${path}`;
+  }
+  if (isPlainSchemaObject(inputSchema?.properties?.slides) && path.startsWith('slides[')) {
+    return `input.${path}`;
+  }
+  if (isPlainSchemaObject(inputSchema?.properties?.deck)) {
+    return `input.deck.${path}`;
+  }
+  return `input.${path}`;
+};
+
+const resolveNestedSchemaGuidance = (rootSchema, errorMessage, errorPath, rawInput) => {
+  if (!isPlainSchemaObject(rootSchema)) {
+    return {
+      requiredKeys: [],
+      allowedKeys: [],
+      targetPath: 'input',
+      minimalExample: undefined,
+      nestedHint: ''
+    };
+  }
+  const rootReqKeys = Array.isArray(rootSchema.required) ? rootSchema.required : [];
+  const rootAllowedKeys = isPlainSchemaObject(rootSchema.properties) ? Object.keys(rootSchema.properties) : [];
+  const rootExampleStr = buildSchemaExample(rootSchema, { hintValue: rawInput });
+  const rootExampleVal = safeParseExampleJson(rootExampleStr);
+
   const nestedMatch = typeof errorMessage === 'string'
     ? errorMessage.match(/\((input(?:\.[A-Za-z0-9_$]+|\[\d+\])+)/u)
     : null;
+  const builderPath = (!nestedMatch && !(typeof errorPath === 'string' && errorPath.startsWith('input')))
+    ? translateBuilderErrorPath(rootSchema, errorMessage, rawInput)
+    : '';
   const rawPath = nestedMatch?.[1]
     || (typeof errorPath === 'string' && errorPath.startsWith('input') ? errorPath : '')
+    || builderPath
     || (typeof errorMessage === 'string' ? (errorMessage.match(/^(input(?:\.[A-Za-z0-9_$]+|\[\d+\])+)/u)?.[1] ?? '') : '');
   const tokens = [];
   if (rawPath && rawPath.startsWith('input')) {
@@ -1699,7 +1926,7 @@ const resolveNestedSchemaHint = (rootSchema, errorMessage, errorPath, rawInput) 
   // If the error is a missing required primitive scalar (e.g. `input.query is required`
   // or `input.deck.slides[0].title is required`), point the example at the parent object
   // so the caller sees the full surrounding object structure.
-  const isMissingRequired = typeof errorMessage === 'string' && /\bis required\b/u.test(errorMessage);
+  const isMissingRequired = typeof errorMessage === 'string' && /\b(?:is required|requires)\b/u.test(errorMessage);
   const resolvedObj = pickObjectSchemaBranch(node);
   const resolvedArr = pickArraySchemaBranch(node);
   const hasUnion = isPlainSchemaObject(node) && (Array.isArray(node.anyOf) || Array.isArray(node.oneOf));
@@ -1711,25 +1938,74 @@ const resolveNestedSchemaHint = (rootSchema, errorMessage, errorPath, rawInput) 
   }
 
   if (resolvedPath === 'input') {
-    const rootExample = buildSchemaExample(rootSchema, { hintValue: rawInput });
-    return rootExample ? ` Example: ${rootExample}.` : '';
+    return {
+      requiredKeys: rootReqKeys,
+      allowedKeys: rootAllowedKeys,
+      targetPath: 'input',
+      minimalExample: rootExampleVal,
+      nestedHint: rootExampleStr ? ` Example: ${rootExampleStr}.` : ''
+    };
   }
 
   const targetObj = pickObjectSchemaBranch(node);
   if (targetObj?.properties) {
     const allowedKeys = Object.keys(targetObj.properties);
-    if (allowedKeys.length === 0) return '';
+    if (allowedKeys.length === 0) {
+      return {
+        requiredKeys: rootReqKeys,
+        allowedKeys: rootAllowedKeys,
+        targetPath: 'input',
+        minimalExample: rootExampleVal,
+        nestedHint: rootExampleStr ? ` Example: ${rootExampleStr}.` : ''
+      };
+    }
     const reqKeys = Array.isArray(targetObj.required) ? targetObj.required : [];
     const preview = allowedKeys.length > 48 ? `${allowedKeys.slice(0, 48).join(', ')}, ...` : allowedKeys.join(', ');
     const example = buildSchemaExample(targetObj, { hintValue: currentValue });
-    return ` At ${resolvedPath}: ${reqKeys.length ? `required=[${reqKeys.join(', ')}], ` : ''}allowed=[${preview}].${example ? ` Example for ${resolvedPath}: ${example}.` : ''}`;
+    return {
+      requiredKeys: reqKeys,
+      allowedKeys: allowedKeys.slice(0, 64),
+      targetPath: resolvedPath,
+      minimalExample: safeParseExampleJson(example) ?? rootExampleVal,
+      nestedHint: ` At ${resolvedPath}: ${reqKeys.length ? `required=[${reqKeys.join(', ')}], ` : ''}allowed=[${preview}].${example ? ` Example for ${resolvedPath}: ${example}.` : ''}`
+    };
   }
 
-  const targetArr = pickArraySchemaBranch(node);
+  const formatParentSuffix = () => {
+    const pObj = parentNode && parentPath !== 'input' ? pickObjectSchemaBranch(parentNode) : null;
+    if (!pObj?.properties) return null;
+    const pAllowed = Object.keys(pObj.properties);
+    if (pAllowed.length === 0) return null;
+    const pReq = Array.isArray(pObj.required) ? pObj.required : [];
+    const pPreview = pAllowed.length > 48 ? `${pAllowed.slice(0, 48).join(', ')}, ...` : pAllowed.join(', ');
+    const pExample = buildSchemaExample(pObj, { hintValue: parentValue });
+    return {
+      requiredKeys: pReq,
+      allowedKeys: pAllowed.slice(0, 64),
+      targetPath: parentPath,
+      minimalExample: safeParseExampleJson(pExample),
+      text: ` Parent ${parentPath}: ${pReq.length ? `required=[${pReq.join(', ')}], ` : ''}allowed=[${pPreview}]${pExample ? `, minimalExample=${pExample}` : ''}.`
+    };
+  };
+
+  const unionList = Array.isArray(node?.anyOf) ? node.anyOf : (Array.isArray(node?.oneOf) ? node.oneOf : null);
+  const nonNullUnion = unionList ? unionList.filter((b) => isPlainSchemaObject(b) && b.type !== 'null') : [];
+  const isMultiTypeUnion = nonNullUnion.length > 1 && !nonNullUnion.every((b) => isPlainSchemaObject(b.properties));
+  const targetArr = isMultiTypeUnion ? null : pickArraySchemaBranch(node);
   if (targetArr) {
     const detail = formatArraySchemaDetail(targetArr);
     const example = buildSchemaExample(targetArr, { hintValue: currentValue });
-    return ` At ${resolvedPath}: ${detail}.${example ? ` Example for ${resolvedPath}: ${example}.` : ''}`;
+    const parentInfo = isMissingRequired ? formatParentSuffix() : null;
+    const itemObj = pickObjectSchemaBranch(targetArr.items);
+    const fallbackAllowed = itemObj?.properties ? Object.keys(itemObj.properties).slice(0, 64) : rootAllowedKeys;
+    const fallbackReq = itemObj?.properties && Array.isArray(itemObj.required) ? itemObj.required : rootReqKeys;
+    return {
+      requiredKeys: parentInfo ? parentInfo.requiredKeys : fallbackReq,
+      allowedKeys: parentInfo ? parentInfo.allowedKeys : fallbackAllowed,
+      targetPath: parentInfo ? parentInfo.targetPath : resolvedPath,
+      minimalExample: parentInfo?.minimalExample ?? safeParseExampleJson(example) ?? rootExampleVal,
+      nestedHint: ` At ${resolvedPath}: ${detail}.${example ? ` Example for ${resolvedPath}: ${example}.` : ''}${parentInfo?.text ?? ''}`
+    };
   }
 
   const leafExample = buildSchemaExample(node, { hintValue: currentValue });
@@ -1737,18 +2013,55 @@ const resolveNestedSchemaHint = (rootSchema, errorMessage, errorPath, rawInput) 
     const enumPreview = Array.isArray(node?.enum) && node.enum.length > 16
       ? ` (allowed includes: ${node.enum.slice(0, 12).join(', ')}, ...)`
       : '';
-    return ` Example for ${resolvedPath}${enumPreview}: ${leafExample}.`;
+    const parentInfo = isMissingRequired ? formatParentSuffix() : null;
+    if (parentInfo) {
+      return {
+        requiredKeys: parentInfo.requiredKeys,
+        allowedKeys: parentInfo.allowedKeys,
+        targetPath: parentInfo.targetPath,
+        minimalExample: parentInfo.minimalExample,
+        nestedHint: ` Example for ${resolvedPath}${enumPreview}: ${leafExample}.${parentInfo.text}`
+      };
+    }
+    const scalarDetail = isMultiTypeUnion ? '' : formatScalarSchemaDetail(node);
+    const detailPrefix = scalarDetail ? ` At ${resolvedPath}: ${scalarDetail}.` : '';
+    return {
+      requiredKeys: [],
+      allowedKeys: [],
+      targetPath: resolvedPath,
+      minimalExample: safeParseExampleJson(leafExample) ?? leafExample,
+      nestedHint: `${detailPrefix} Example for ${resolvedPath}${enumPreview}: ${leafExample}.`
+    };
   }
-  return '';
+  return {
+    requiredKeys: rootReqKeys,
+    allowedKeys: rootAllowedKeys,
+    targetPath: 'input',
+    minimalExample: rootExampleVal,
+    nestedHint: rootExampleStr ? ` Minimal call example: ${rootExampleStr}.` : ''
+  };
 };
 
-export const formatToolInputSchemaHint = (toolName, inputSchema, errorMessage, errorPath, rawInput) => {
-  if (!isPlainSchemaObject(inputSchema?.properties)) return '';
+export const buildToolInputSchemaGuidance = (toolName, inputSchema, errorMessage, errorPath, rawInput) => {
+  if (!isPlainSchemaObject(inputSchema?.properties)) {
+    return { requiredKeys: [], allowedKeys: [], targetPath: 'input', minimalExample: undefined, hint: '' };
+  }
   const reqKeys = Array.isArray(inputSchema.required) ? inputSchema.required : [];
   const allowedKeys = Object.keys(inputSchema.properties);
-  const nestedHint = resolveNestedSchemaHint(inputSchema, errorMessage, errorPath, rawInput);
-  return ` Expected parameters for ${toolName}: ${reqKeys.length ? `required=[${reqKeys.join(', ')}], ` : ''}allowed=[${allowedKeys.join(', ')}].${nestedHint}`;
+  const resolved = resolveNestedSchemaGuidance(inputSchema, errorMessage, errorPath, rawInput);
+  const hint = ` Expected parameters for ${toolName}: ${reqKeys.length ? `required=[${reqKeys.join(', ')}], ` : ''}allowed=[${allowedKeys.join(', ')}].${resolved.nestedHint}`;
+  const isNestedTarget = Boolean(resolved.targetPath && resolved.targetPath !== 'input');
+  return {
+    requiredKeys: isNestedTarget ? resolved.requiredKeys : (resolved.requiredKeys.length ? resolved.requiredKeys : reqKeys),
+    allowedKeys: isNestedTarget ? resolved.allowedKeys : (resolved.allowedKeys.length ? resolved.allowedKeys : allowedKeys),
+    targetPath: resolved.targetPath,
+    minimalExample: resolved.minimalExample,
+    hint
+  };
 };
+
+export const formatToolInputSchemaHint = (toolName, inputSchema, errorMessage, errorPath, rawInput) =>
+  buildToolInputSchemaGuidance(toolName, inputSchema, errorMessage, errorPath, rawInput).hint;
 
 export const normalizeWorkspacePathArg = (rawPath, workspaceRoot, allowOutside = false, { existsSyncImpl = existsSync, platform = process.platform } = {}) => {
   if (typeof rawPath !== 'string') return rawPath;
@@ -1899,10 +2212,21 @@ export const buildExposedToolNameResolver = (exposedTools) => {
   };
 };
 
+const PRESENTATION_GROUP_INTENT_RE = /(?:\bpptx?\b|\bslides?\b|\bdeck\b|\bkeynote\b|\bpitch\s*deck\b|ppt\s*元素|(?:草图|手绘|白板|线框|示意图).{0,16}(?:ppt|pptx|幻灯片|胶片|元素)|幻灯片|演示文稿|胶片|汇报材料|战略规划|路线图|路演|宣讲|规划报告|技术方案|架构方案|解决方案|建设方案|改造方案|优化方案|治理方案|设计方案|立项方案|售前方案|落地方案|方案汇报|第\s*\d+\s*页.*(?:图|改|箭头|框|排版)|改.*(?:架构图|流程图|时序图|胶片|图)|presentation\.(?:inspect|inspect_style|inspect_sketch|build|patch|plan_storyline|content_review|visual_review))/iu;
+const PRESENTATION_TOOL_EXPLICIT_RE = /(?:presentation\.(?:inspect|inspect_style|inspect_sketch|build|patch|plan_storyline|content_review|visual_review)|\.pptx\b)/iu;
+
 const DEFERRED_HEAVY_TOOL_GROUPS = Object.freeze({
   presentation: Object.freeze({
-    tools: Object.freeze(['presentation.inspect', 'presentation.inspect_style', 'presentation.plan_storyline', 'presentation.build', 'presentation.patch', 'presentation.content_review', 'presentation.visual_review']),
-    intent: /(?:ppt|pptx|slide|slides|deck|keynote|pitch|幻灯片|演示文稿|胶片|汇报材料|战略规划|路线图|路演|宣讲|规划报告|技术方案|架构方案|解决方案|建设方案|改造方案|优化方案|治理方案|设计方案|立项方案|售前方案|落地方案|方案汇报|第\s*\d+\s*页.*(?:图|改|箭头|框|排版)|改.*(?:架构图|流程图|时序图|胶片|图)|presentation\.(?:inspect|build|patch|inspect_style|plan_storyline|content_review|visual_review))/iu,
+    tools: Object.freeze(['presentation.inspect', 'presentation.inspect_style', 'presentation.inspect_sketch', 'presentation.plan_storyline', 'presentation.build', 'presentation.patch', 'presentation.content_review', 'presentation.visual_review']),
+    intent: Object.freeze({
+      test: (text) => {
+        const raw = String(text ?? '');
+        if (!PRESENTATION_GROUP_INTENT_RE.test(raw)) return false;
+        if (isReadonlyTaskDiagnosticsPrompt(raw) && !PRESENTATION_TOOL_EXPLICIT_RE.test(raw)) return false;
+        if (isPresentationCodeOrMetaPrompt(raw) && !PRESENTATION_TOOL_EXPLICIT_RE.test(raw)) return false;
+        return true;
+      }
+    }),
     summary: 'presentation (PowerPoint deck authoring, storyline planning, content/visual review & diagram editing)'
   }),
   diagram: Object.freeze({
@@ -1911,9 +2235,18 @@ const DEFERRED_HEAVY_TOOL_GROUPS = Object.freeze({
     summary: 'diagram (standalone pure-vector .svg, interactive .html & 2x .png solution/topology/architecture/flow/sequence diagrams)'
   }),
   drama: Object.freeze({
-    tools: Object.freeze(['drama.plan_script', 'drama.character_bible', 'drama.build', 'drama.patch', 'drama.script_review', 'drama.visual_review']),
-    intent: /(?:短剧|漫剧|分镜|剧集|配音|预告片|视频|动画|剧本|写剧本|改剧本|短剧剧本|分镜脚本|角色档案|角色圣经|人物一致性|short\s*drama|storyboard|character\s*bible|\.mp4\b|drama\.(?:plan_script|character_bible|build|patch|script_review|visual_review))/iu,
-    summary: 'drama (short-drama screenwriting, character bible, video production, script & visual consistency review)'
+    tools: Object.freeze(['drama.inspect', 'drama.plan_script', 'drama.character_bible', 'drama.build', 'drama.patch', 'drama.script_review', 'drama.visual_review']),
+    intent: Object.freeze({
+      test: (text) => {
+        const raw = String(text ?? '');
+        const DRAMA_GROUP_INTENT_RE = /(?:短剧|漫剧|分镜|剧集|配音|预告片|视频|动画|剧本|写剧本|改剧本|短剧剧本|分镜脚本|角色档案|角色圣经|人物一致性|short\s*drama|storyboard|character\s*bible|\.mp4\b|drama\.(?:inspect|plan_script|character_bible|build|patch|script_review|visual_review))/iu;
+        const DRAMA_TOOL_EXPLICIT_RE = /(?:drama\.(?:inspect|plan_script|character_bible|build|patch|script_review|visual_review)|\.mp4\b)/iu;
+        if (!DRAMA_GROUP_INTENT_RE.test(raw)) return false;
+        if (isDramaCodeOrMetaPrompt(raw) && !DRAMA_TOOL_EXPLICIT_RE.test(raw)) return false;
+        return true;
+      }
+    }),
+    summary: 'drama (short-drama inspection, screenwriting, character bible, video production, script & visual consistency review)'
   }),
   skill: Object.freeze({
     tools: Object.freeze(['skill.list', 'skill.get', 'skill.create', 'skill.update', 'skill.delete']),
@@ -2202,7 +2535,7 @@ export const classifyDeepThinkingTask = ({
     || DEEP_STRATEGIC_PLANNING_RE.test(goalText);
   const isPresentation = workflowText.includes('presentation-workflows:presentation-authoring')
     || workflowText.includes('presentation-workflows:huawei-presentation-style')
-    || DEEP_PRESENTATION_RE.test(goalText);
+    || (DEEP_PRESENTATION_RE.test(goalText) && isPresentationAuthoringPrompt(prompt || originalGoal));
   const isProblemAnalysis = workflowText.includes('analysis-workflows:problem-analysis')
     || isProblemAnalysisPrompt(goalText);
   const isSoftwareEngineering = workflowText.includes('coding-workflows:architecture-tradeoff')
@@ -2658,17 +2991,20 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
       const missingClauses = reusingPriorSystem ? extractMissingPromptGuidanceClauses(priorSystem, candidateSystem) : [];
       const additionalGuidanceText = missingClauses.length > 0 ? `Additional task guidance:\n${missingClauses.join('\n')}` : '';
       const effectiveDeltaText = [additionalGuidanceText, deltaText].filter(Boolean).join('\n\n').slice(0, 12000);
+      const turnStartUserText = continuationPromptText
+        ? [effectiveDeltaText, imageGroundingText, continuationPromptText].filter(Boolean).join('\n\n')
+        : (effectiveDeltaText || imageGroundingText)
+          ? [effectiveDeltaText, imageGroundingText, `Current user request:\n${boundedPrompt}`].filter(Boolean).join('\n\n')
+          : boundedPrompt;
       const messages = hasPriorMessages
         ? [
             ...priorMessages,
             createUserMessage({
               content: [{
                 type: 'text',
-                text: continuationPromptText
-                  ? [effectiveDeltaText, imageGroundingText, continuationPromptText].filter(Boolean).join('\n\n')
-                  : [effectiveDeltaText, imageGroundingText, boundedPrompt].filter(Boolean).join('\n\n')
+                text: turnStartUserText
               }, ...imageBlocks],
-              source: { kind: 'user' }
+              source: { kind: 'user', turnStart: true }
             })
           ]
         : stableCache ? [
@@ -2780,7 +3116,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         const hpSig = highPriorityFactSignature(list);
         const periodicGap = compactor.compactedRoundCount > 0 ? 4 : 10;
         const shouldInject = force
-          || round === 1
+          || lastFactsInjectedRound === 0
           || hpSig !== lastHighPriorityFactSignature
           || retriedTextToolCall
           || (round - lastFactsInjectedRound >= periodicGap);
@@ -2791,8 +3127,28 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         const rawGoal = typeof originalGoal === 'string' ? originalGoal.trim() : '';
         const showStep = Boolean(rawStep) && rawStep !== rawGoal;
         const stepText = showStep ? (round > 1 ? capReminderText(rawStep) : rawStep) : '';
-        const reminder = [text, goalText && `Current user goal: ${goalText}`,
-          stepText && `Current step objective: ${stepText}`].filter(Boolean).join('\n');
+        const rawPriorProposal = typeof priorAssistantContext === 'string' ? priorAssistantContext.trim() : '';
+        const priorProposalAnchor = (rawGoal.length > 0 && rawGoal.length <= 48
+          && rawPriorProposal
+          && isFollowupImplementationConfirmation(rawGoal, { priorAssistantText: rawPriorProposal }))
+          ? (() => {
+              const tail = rawPriorProposal.slice(-1600);
+              const headingRe = /^\s*#{1,4}\s*.*(?:建议|修法|方案|可选|下一步|选项|Options?|Proposed|Next\s+steps)/gimu;
+              let idx = -1;
+              for (const m of tail.matchAll(headingRe)) {
+                if (typeof m.index === 'number') idx = m.index;
+              }
+              const slice = (idx >= 0 ? tail.slice(idx) : tail).replace(/[\u0000-\u001f\u007f\r\n]+/gu, ' ').replace(/\s+/gu, ' ').trim();
+              if (slice.length <= 320) return slice;
+              return `${slice.slice(0, 190).trimEnd()} ... ${slice.slice(-120).trimStart()}`;
+            })()
+          : '';
+        const reminder = [
+          text,
+          goalText && `Current user goal: ${goalText}`,
+          priorProposalAnchor && `Confirmed prior assistant proposal: ${priorProposalAnchor}`,
+          stepText && `Current step objective: ${stepText}`
+        ].filter(Boolean).join('\n');
         if (reminder === previousFactsReminder && !force) return;
         previousFactsReminder = reminder;
         lastFactsInjectedRound = round;
@@ -3299,7 +3655,6 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
         let callsByIndex = new Map();
         let turnText = '';
         let turnReasoning = '';
-        const toolMarkers = ['<｜DSML｜ calls>', '<｜DSML｜ invoke', '<tool_call>', '<function_calls>'];
         let leakedToolCall = false;
         let streamAttempt = 0;
         let streamFinishKind;
@@ -3373,14 +3728,14 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                 activeRoundText = turnText;
                 if (!leakedToolCall) {
                   pendingText += textDelta;
-                  const marker = toolMarkers.map(tag => pendingText.indexOf(tag)).filter(i => i >= 0).sort((a, b) => a - b)[0] ?? -1;
+                  const marker = findLeakedToolMarkupIndex(pendingText);
                   leakedToolCall = marker >= 0;
                   let end = leakedToolCall ? marker : pendingText.length;
                   if (!leakedToolCall) {
                     const tail = pendingText.lastIndexOf('<');
-                    if (tail >= 0 && toolMarkers.some(tag => tag.startsWith(pendingText.slice(tail)))) end = tail;
+                    if (tail >= 0 && isLeakedToolMarkupPrefix(pendingText.slice(tail))) end = tail;
                   }
-                  if (end) await onEvent?.({ kind: 'model.text_delta', round, text: pendingText.slice(0, end) });
+                  if (end > 0) await onEvent?.({ kind: 'model.text_delta', round, text: pendingText.slice(0, end) });
                   pendingText = leakedToolCall ? '' : pendingText.slice(end);
                 }
               }
@@ -3449,7 +3804,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                 failure
               });
             }
-            if (pendingText) await onEvent?.({ kind: 'model.text_delta', round, text: pendingText });
+            if (!leakedToolCall && pendingText) await onEvent?.({ kind: 'model.text_delta', round, text: pendingText });
             break; // stream completed without transport failure
           } catch (error) {
             if (signal?.aborted || error?.name === 'AbortError') throw error;
@@ -3583,7 +3938,9 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
           invalidArgAttempt: consecutiveInvalidArgRounds + 1
         });
         if (leakedToolCall) {
-          turnText = turnText.slice(0, Math.min(...toolMarkers.map(tag => turnText.indexOf(tag)).filter(i => i >= 0)));
+          const leakIndex = findLeakedToolMarkupIndex(turnText);
+          const leakedTail = leakIndex >= 0 ? turnText.slice(leakIndex) : '';
+          if (leakIndex >= 0) turnText = turnText.slice(0, leakIndex);
           if (!calls.length) {
             if (recentWebToolFailure && !finishing && !textToolCallRecoveryAttempted) {
               textToolCallRecoveryAttempted = true;
@@ -3610,9 +3967,21 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             retriedTextToolCall = true;
             messages.push(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text',
               text: finishing ? 'Answer the current task with the evidence already obtained. Tools are unavailable.'
-                : 'Continue the current plan step. Use the native tool-call interface for tools. Tool markup in answer text does not execute.' }] }));
+                : 'Continue the current plan step. Use the native tool-call interface for tools (keep JSON arguments compact and well-formed without repetitive filler). Tool markup in answer text does not execute.' }] }));
             continue;
           }
+          if (isTornMidCallToolMarkup(leakedTail)) {
+            const lastCall = calls.at(-1);
+            if (lastCall && !lastCall.argumentError) {
+              lastCall.argumentError = {
+                code: 'TOOL_CALL_ARGUMENTS_INVALID_JSON',
+                message: `Tool call markup for ${lastCall.name} broke mid-stream and leaked raw parameter tags into response text. Retry via the native tool-call interface with compact, well-formed JSON arguments (avoid repetitive filler in string fields).${toolInvalidJsonGuidance(lastCall.name, consecutiveInvalidArgRounds + 1)}`,
+                nextAction: 'FIX_TOOL_ARGUMENTS_JSON'
+              };
+            }
+          }
+        } else if (calls.length > 0) {
+          retriedTextToolCall = false;
         }
         // 同一轮里模型有时会重复生成相同的 workspace.list/read 请求。保留所有
         // call id 以满足协议，但重复项不再访问文件系统。
@@ -3931,10 +4300,22 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               name: call.name,
               argumentsDigest: f9ArgumentsDigest(call.name, call.arguments)
             });
+            const argSchema = toolDefinition?.inputSchema
+              ?? (call.name === CODING_PLAN_TOOL_NAME ? buildCodingPlanToolSchema().parameters : undefined)
+              ?? (call.name === TOOL_LOAD_GROUP_NAME && deferredGroups.size > 0
+                ? buildLoadGroupToolSchema([...deferredGroups.keys()], groupSpecsForRun).parameters
+                : undefined);
+            const argGuidance = argSchema
+              ? buildToolInputSchemaGuidance(call.name, argSchema, call.argumentError.message, 'input', undefined)
+              : undefined;
             const output = {
               errorCode: call.argumentError.code,
-              message: call.argumentError.message,
-              nextAction: call.argumentError.nextAction
+              message: `${call.argumentError.message}${argGuidance?.hint ?? ''}`,
+              nextAction: call.argumentError.nextAction,
+              ...(argGuidance?.requiredKeys?.length ? { requiredKeys: argGuidance.requiredKeys } : {}),
+              ...(argGuidance?.allowedKeys?.length ? { allowedKeys: argGuidance.allowedKeys } : {}),
+              ...(argGuidance?.targetPath && argGuidance.targetPath !== 'input' ? { targetPath: argGuidance.targetPath } : {}),
+              ...(argGuidance?.minimalExample !== undefined ? { minimalExample: argGuidance.minimalExample } : {})
             };
             const encoded = JSON.stringify(output);
             await onEvent?.({
@@ -4041,10 +4422,15 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             const loadedResult = activateDeferredGroup(groupId);
             if (!loadedResult) {
               isError = true;
+              const availableGroupIds = [...deferredGroups.keys()];
+              const exampleGroup = availableGroupIds[0] ?? '<group>';
               output = {
                 errorCode: 'TOOL_INVALID_INPUT',
-                message: `Unknown tool group "${groupId}". Available deferred groups: [${[...deferredGroups.keys()].join(', ')}].`,
-                nextAction: 'FIX_ARGS'
+                message: `Unknown tool group "${groupId}". Available deferred groups: [${availableGroupIds.join(', ')}].`,
+                nextAction: 'FIX_ARGS',
+                requiredKeys: ['group'],
+                allowedKeys: ['group'],
+                minimalExample: { group: exampleGroup }
               };
             } else if (loadedResult.status === 'already_loaded') {
               output = {
@@ -4071,13 +4457,17 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               if (!schema.ok) {
                 isError = true;
                 const precheckMsg = schema.message ?? 'input.command is required';
-                const schemaHint = definition?.inputSchema?.properties
-                  ? formatToolInputSchemaHint(call.name, definition.inputSchema, precheckMsg, 'input.command', rawArguments)
-                  : '';
+                const guidance = definition?.inputSchema?.properties
+                  ? buildToolInputSchemaGuidance(call.name, definition.inputSchema, precheckMsg, 'input.command', rawArguments)
+                  : undefined;
                 output = {
                   errorCode: schema.errorCode ?? 'TOOL_INVALID_INPUT',
-                  message: `${precheckMsg}${schemaHint}`,
-                  nextAction: schema.nextAction ?? 'FIX_ARGS'
+                  message: `${precheckMsg}${guidance?.hint ?? ''}`,
+                  nextAction: schema.nextAction ?? 'FIX_ARGS',
+                  ...(guidance?.requiredKeys?.length ? { requiredKeys: guidance.requiredKeys } : {}),
+                  ...(guidance?.allowedKeys?.length ? { allowedKeys: guidance.allowedKeys } : {}),
+                  ...(guidance?.targetPath && guidance.targetPath !== 'input' ? { targetPath: guidance.targetPath } : {}),
+                  ...(guidance?.minimalExample !== undefined ? { minimalExample: guidance.minimalExample } : {})
                 };
               }
             }
@@ -4111,10 +4501,14 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   await persistFailureLessons(workspace, failureLessons);
                 }
               }
+              if (output?.ok !== false && ['file.write', 'file.patch', 'presentation.build', 'presentation.patch', 'drama.build', 'drama.patch', 'diagram.build', 'diagram.patch'].includes(call.name)) {
+                cliFailureTracker.notifyMutation();
+              }
               if (output?.ok !== false && PROCESS_COMMAND_TOOLS.has(call.name)) {
                 cliFailureTracker.observeSuccess({
                   command: finalArguments?.command,
-                  args: finalArguments?.args
+                  args: finalArguments?.args,
+                  cwd: finalArguments?.cwd
                 });
               }
               if (output?.ok === false) {
@@ -4142,6 +4536,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   const cliDiag = cliFailureTracker.observeFailure({
                     command: finalArguments?.command,
                     args: finalArguments?.args,
+                    cwd: finalArguments?.cwd,
                     exitCode: output.exitCode,
                     stdout: output.stdout,
                     stderr: output.stderr,
@@ -4151,7 +4546,11 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                     output = {
                       diagnosticCategory: cliDiag.category,
                       diagnosticHint: cliDiag.hint,
-                      ...(cliDiag.circuitBroken ? { nextAction: 'STOP_REPEATED_CLI_FAILURE' } : {}),
+                      ...(cliDiag.circuitBroken
+                        ? { nextAction: 'STOP_REPEATED_CLI_FAILURE' }
+                        : cliDiag.nextAction
+                          ? { nextAction: cliDiag.nextAction }
+                          : {}),
                       ...output
                     };
                     if (cliDiag.circuitBroken) concludeNextRound = true;
@@ -4244,8 +4643,17 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                 ...(candidateThreadPaths.length ? { candidateThreadPaths } : {}),
                 message: `${baseMessage}${matchingHint}${recentDirHint}${availablePaths}${omittedHint}`
               };
-              if (errorCode === 'TOOL_INVALID_INPUT' && definition?.inputSchema?.properties) {
-                const schemaHint = formatToolInputSchemaHint(
+              if ([
+                'TOOL_INVALID_INPUT',
+                'PRESENTATION_SPEC_INVALID',
+                'PRESENTATION_PATCH_INVALID',
+                'PRESENTATION_ZONE_NOT_FOUND',
+                'DIAGRAM_SPEC_INVALID',
+                'DIAGRAM_PATCH_INVALID',
+                'DRAMA_SPEC_INVALID',
+                'DRAMA_PATCH_INVALID'
+              ].includes(errorCode) && definition?.inputSchema?.properties) {
+                const guidance = buildToolInputSchemaGuidance(
                   call.name,
                   definition.inputSchema,
                   baseMessage,
@@ -4255,7 +4663,11 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                 output = {
                   ...output,
                   nextAction: 'FIX_ARGS',
-                  message: `${output.message}${schemaHint}`
+                  ...(guidance.requiredKeys.length ? { requiredKeys: guidance.requiredKeys } : {}),
+                  ...(guidance.allowedKeys.length ? { allowedKeys: guidance.allowedKeys } : {}),
+                  ...(guidance.targetPath && guidance.targetPath !== 'input' ? { targetPath: guidance.targetPath } : {}),
+                  ...(guidance.minimalExample !== undefined ? { minimalExample: guidance.minimalExample } : {}),
+                  message: `${output.message}${guidance.hint}`
                 };
               }
               if (isWorkspacePathTool(call.name)
@@ -4281,6 +4693,13 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
                   ...output,
                   nextAction: EXCERPT_FOCUS_NEXT_ACTION,
                   message: `${baseMessage}${availablePaths} nextAction=${EXCERPT_FOCUS_NEXT_ACTION}: use a unique findText locator, or call workspace.list first then focus with a workspace-relative path; do not repeat the same ambiguous locator.`
+                };
+              }
+              if (errorCode === 'SAFETY_WORKSPACE_PARENT_NOT_FOUND') {
+                output = {
+                  ...output,
+                  nextAction: 'CREATE_PARENT_DIRECTORY_OR_USE_EXISTING_PATH',
+                  message: 'The parent directory for the target path does not exist yet. Write to an existing workspace directory, or create the parent directory first via shell.execute before writing the file.'
                 };
               }
               if (['WRITE_STALE_DIGEST', 'PATCH_STALE_DIGEST'].includes(errorCode)) output = {
@@ -4447,7 +4866,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             // on text-only main models or CAPTURED_ONLY/visionUnsupported fallbacks,
             // do not forward screenshots into roundVisualAttachments (which would
             // trigger a duplicate VLM pass or repeat a 406 rejection).
-            const isInternalVisualReview = call.name === 'presentation.visual_review' || call.name === 'drama.visual_review';
+            const isInternalVisualReview = call.name === 'presentation.visual_review' || call.name === 'presentation.inspect_sketch' || call.name === 'drama.visual_review';
             const forwardAttachments = !isInternalVisualReview
               || (mainSupportsVision && cleanOutput.status !== 'CAPTURED_ONLY' && cleanOutput.visionUnsupported !== true);
             if (forwardAttachments) {
@@ -5266,7 +5685,8 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
           let synthesisText = '';
           let synthesisReasoning = '';
           let synthesisHadToolCall = false;
-          const synthesisMarkers = ['<｜DSML｜ calls>', '<｜DSML｜ invoke', '<tool_call>', '<function_calls>'];
+          let synthesisPendingText = '';
+          let synthesisLeakedMarkup = false;
           await onEvent?.({ kind: 'model.request_started', round: synthesisRound, loopLimitSynthesis: true });
           for await (const chunk of provider.stream({
             system,
@@ -5277,7 +5697,7 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             ...(fallbackCacheScope ? { cacheScope: fallbackCacheScope } : {}),
             signal,
             cacheRole: 'executor',
-            transportBudget: { remaining: 1 },
+            transportBudget: { remaining: Math.max(2, Math.min(3, maxRequestsPerRound)) },
             ...(maxTokens ? { maxTokens } : {})
           })) {
             if (chunk.type === 'tool-call' || chunk.type === 'tool-call-delta'
@@ -5286,8 +5706,17 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
             }
             if (chunk.type === 'text-delta' && chunk.text) {
               synthesisText += chunk.text;
-              if (!synthesisMarkers.some((tag) => synthesisText.includes(tag))) {
-                await onEvent?.({ kind: 'model.text_delta', round: synthesisRound, text: chunk.text });
+              if (!synthesisLeakedMarkup) {
+                synthesisPendingText += chunk.text;
+                const marker = findLeakedToolMarkupIndex(synthesisPendingText);
+                synthesisLeakedMarkup = marker >= 0;
+                let end = synthesisLeakedMarkup ? marker : synthesisPendingText.length;
+                if (!synthesisLeakedMarkup) {
+                  const tail = synthesisPendingText.lastIndexOf('<');
+                  if (tail >= 0 && isLeakedToolMarkupPrefix(synthesisPendingText.slice(tail))) end = tail;
+                }
+                if (end > 0) await onEvent?.({ kind: 'model.text_delta', round: synthesisRound, text: synthesisPendingText.slice(0, end) });
+                synthesisPendingText = synthesisLeakedMarkup ? '' : synthesisPendingText.slice(end);
               }
             }
             if (chunk.type === 'reasoning-delta' && chunk.text) {
@@ -5295,7 +5724,10 @@ export const taskRunnerPlugin = cordisPlugin((ctx) => {
               await onEvent?.({ kind: 'model.reasoning_delta', round: synthesisRound, text: chunk.text });
             }
           }
-          const leakedMarkup = synthesisMarkers.some((tag) => synthesisText.includes(tag));
+          if (!synthesisLeakedMarkup && synthesisPendingText) {
+            await onEvent?.({ kind: 'model.text_delta', round: synthesisRound, text: synthesisPendingText });
+          }
+          const leakedMarkup = synthesisLeakedMarkup || findLeakedToolMarkupIndex(synthesisText) >= 0;
           const cleanSynthesis = synthesisText.trim();
           if (!synthesisHadToolCall && !leakedMarkup && cleanSynthesis.length > 0) {
             text = appendTurnText(text, synthesisText);

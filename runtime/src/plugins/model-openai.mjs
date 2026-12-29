@@ -11,6 +11,7 @@ import {
 import { providerTokenUsage } from '../model-usage.mjs';
 import { acquireModelSlot, noteModelRateLimit } from '../model-concurrency-gate.mjs';
 import { redactPromptRequest } from '../prompt-secret-redactor.mjs';
+import { readEnvWithWindowsFallback } from '../platform/windows-env.mjs';
 import { cordisPlugin } from './cordis-plugin.mjs';
 import {
   ToolCallNormalizationError,
@@ -42,7 +43,7 @@ const isRetryableFetchError = (error) => {
 };
 const PROVIDER_REJECTED_HTTP = new Set([401, 402, 403, 404]);
 
-const tagTransport = (error, phase, extra = {}) => {
+export const tagTransport = (error, phase, extra = {}) => {
   if (error && typeof error === 'object') {
     error.transportPhase = phase;
     for (const [key, value] of Object.entries(extra)) {
@@ -170,7 +171,7 @@ const parseRateLimitResetMs = (headers) => {
   return Math.max(resetReq, resetTok, 0);
 };
 
-const httpFailureCauseText = (raw, parsed, retryAfterMs) => {
+export const httpFailureCauseText = (raw, parsed, retryAfterMs) => {
   const candidate = parsed?.error?.message ?? parsed?.message ?? parsed?.error ?? raw;
   const text = (typeof candidate === 'string' ? candidate : '').replace(/\s+/g, ' ').trim();
   const retryHint = Number.isFinite(retryAfterMs) && retryAfterMs > 0
@@ -183,7 +184,7 @@ const httpFailureCauseText = (raw, parsed, retryAfterMs) => {
 // Retry only before receiving a successful stream. Replaying a partial stream
 // could duplicate tool calls or output, so streaming errors still propagate.
 // transportBudget.remaining is decremented only at this fetch() call site (NIT-2).
-const fetchModelStream = async (endpoint, init, { retries, retryDelayMs, transportBudget } = {}) => {
+export const fetchModelStream = async (endpoint, init, { retries, retryDelayMs, transportBudget } = {}) => {
   preferStableConnect();
   for (let attempt = 0; ; attempt += 1) {
     init.signal?.throwIfAborted();
@@ -243,7 +244,7 @@ const fetchModelStream = async (endpoint, init, { retries, retryDelayMs, transpo
   }
 };
 
-const trimBaseUrl = (value) => String(value).replace(/\/+$/, '');
+export const trimBaseUrl = (value) => String(value).replace(/\/+$/, '');
 
 /* OpenAI-compatible APIs restrict function names to ASCII letters, digits,
  * underscores and hyphens.  Cordis tool ids are provider-neutral and use dots
@@ -286,7 +287,7 @@ export const decodeToolName = (name) => {
   return value;
 };
 
-const textFromContent = (content) => (Array.isArray(content) ? content : [content])
+export const textFromContent = (content) => (Array.isArray(content) ? content : [content])
   .map((block) => {
     if (typeof block === 'string') return block;
     if (block && typeof block.text === 'string') return block.text;
@@ -294,7 +295,7 @@ const textFromContent = (content) => (Array.isArray(content) ? content : [conten
   })
   .join('');
 
-const imageBlocksFromContent = (blocks) => blocks.filter(
+export const imageBlocksFromContent = (blocks) => blocks.filter(
   (block) => block?.type === 'input-image'
     && typeof block.dataUrl === 'string'
     && block.dataUrl.startsWith('data:image/')
@@ -419,7 +420,7 @@ const chatCompletionsTools = (tools, { cacheControl = false, lastTier0Index = -1
   return serialized;
 };
 
-const parseJson = (raw) => {
+export const parseJson = (raw) => {
   try {
     return JSON.parse(raw);
   } catch {
@@ -427,7 +428,7 @@ const parseJson = (raw) => {
   }
 };
 
-const isHttpContextLengthOverflow = (status, rawText, parsed) => {
+export const isHttpContextLengthOverflow = (status, rawText, parsed) => {
   if (status === 413) return true;
   if (status !== 400 && status !== 422) return false;
   const code = String(parsed?.error?.code ?? parsed?.code ?? '').toLowerCase();
@@ -443,7 +444,9 @@ const finishKind = (reason) => {
   return reason;
 };
 
-const asToolCallChunk = (call) => ({ type: 'tool-call', ...call });
+export const asToolCallChunk = (call) => ({ type: 'tool-call', ...call });
+
+const trimHeaderToken = (value) => (typeof value === 'string' && value.trim().length > 0 ? value.trim() : value);
 
 // Argument-level normalization failures are recoverable by task-runner, which
 // returns a structured tool-result error so the model can fix malformed JSON
@@ -509,12 +512,15 @@ const createResponsesToolState = () => {
 
   const complete = (state, { truncated = false } = {}) => {
     if (!state || emitted.has(state)) return undefined;
+    const effectiveArgs = !truncated && typeof state.arguments === 'string' && state.arguments.trim() === ''
+      ? '{}'
+      : state.arguments;
     const item = {
       type: 'function_call',
-      id: state.itemId ?? state.id,
-      ...(state.id === undefined ? {} : { call_id: state.id }),
-      name: state.name,
-      arguments: state.arguments
+      id: trimHeaderToken(state.itemId ?? state.id),
+      ...(state.id === undefined ? {} : { call_id: trimHeaderToken(state.id) }),
+      name: trimHeaderToken(state.name),
+      arguments: effectiveArgs
     };
     let normalizedCall;
     try {
@@ -691,10 +697,13 @@ const createChatToolState = () => {
 
   const complete = (state, { truncated = false } = {}) => {
     if (!state || emitted.has(state)) return undefined;
+    const effectiveArgs = !truncated && typeof state.arguments === 'string' && state.arguments.trim() === ''
+      ? '{}'
+      : state.arguments;
     const rawCall = {
-      id: state.id,
+      id: trimHeaderToken(state.id),
       ...(state.type === undefined ? {} : { type: state.type }),
-      function: { name: state.name, arguments: state.arguments }
+      function: { name: trimHeaderToken(state.name), arguments: effectiveArgs }
     };
     let normalizedCall;
     try {
@@ -741,7 +750,7 @@ const createChatToolState = () => {
   };
 };
 
-async function* sseEvents(body) {
+export async function* sseEvents(body) {
   const decoder = new TextDecoder();
   let buffer = '';
   let eventName = '';
@@ -903,7 +912,10 @@ const createOpenAICompatiblePlugin = (options = {}) => cordisPlugin((ctx) => {
     model,
     async *stream(rawRequest) {
       const { request } = redactPromptRequest(rawRequest);
-      const apiKey = process.env[apiKeyEnv]?.trim();
+      let apiKey = process.env[apiKeyEnv]?.trim();
+      if (!apiKey && process.platform === 'win32') {
+        apiKey = await readEnvWithWindowsFallback(apiKeyEnv, process.env).catch(() => undefined);
+      }
       if (!apiKey) throw new Error(`MISSING_CREDENTIAL:${apiKeyEnv}`);
       const cacheEnabled = process.env.DDA_PROMPT_CACHE !== 'off';
       let hostname = '';

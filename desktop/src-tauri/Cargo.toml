@@ -34,6 +34,14 @@ windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_UI_Shell"
 [dev-dependencies]
 tempfile = "3"
 
+[profile.dev]
+# Disable CodeView -Z7 debug records in dev builds: avoids MSVC 14.51 HostARM64
+# cl.exe D8050 crash inside cc-rs build scripts (vswhom-sys) and speeds up linking.
+debug = false
+
+[profile.dev.build-override]
+debug = false
+
 [profile.release]
 # Enable incremental compilation and disable crate-local ThinLTO/bitcode emission
 # so rebuilds avoid serializing .pre-lto.bc files and cross-CGU re-optimization.

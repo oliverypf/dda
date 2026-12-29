@@ -1269,6 +1269,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
           reason: prereq.reason,
           exitCode: prereq.exitCode,
           ...(prereq.missing?.length ? { missing: prereq.missing } : {}),
+          ...(prereq.inconsistencies?.length ? { inconsistencies: prereq.inconsistencies } : {}),
           nextAction: 'check_build_prerequisites'
         })}`);
         process.exitCode = prereq.exitCode || 1;

@@ -9,7 +9,11 @@ const MAX_FORMATTED_CHARS = 3200;
 const MAX_FORMATTED_CHARS_WITH_DIFF_STAT = 4800;
 
 const GIT_COMMIT_PUSH_RE = /(?:\bgit\s+(?:add|stage|commit|push)\b|\b(?:commit|stage)\s+(?:and\s+)?push\b|\bcommit\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|files|work)\b|\bpush\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|commits?|branch)\b|(?:提交|暂存|推送).{0,12}(?:代码|改动|变更|修改|文件|仓库|分支|git)|(?:提交并推送|推送代码|提交代码))/iu;
-const GIT_PUSH_NEGATED_RE = /(?:(?:不|不要|别|暂不|无需|不用)\s*(?:推|推送)|\b(?:do\s+not|don't|without)\s+push(?:ing)?\b)/iu;
+const NEGATED_FORCE_PUSH_SPAN_RE = /(?:(?:禁止|严禁|切勿|请勿|勿|不得|不可|不能|不要|不用|无需|暂不|先不|别|不准|不允许|避免)\s*(?:进行|执行|使用)?\s*(?:强推|强制推送|(?:git\s+)?push\s+(?:--force(?:-with-lease)?|-f)\b)|\b(?:do\s+not|don't|does\s+not|doesn't|never|without|avoid|forbid(?:den)?(?:\s+to)?|prohibit(?:ed)?(?:\s+from)?|no)\s+(?:force[-\s]+push(?:ing)?|(?:git\s+)?push(?:ing)?\s+(?:--force(?:-with-lease)?|-f))\b)/giu;
+const GIT_NEGATED_ZH_CLAUSE_RE = /(?:(?:禁止|严禁|切勿|请勿|勿|不得|不可|不能|不要|不用|无需|暂不|先不|别|不准|不允许|避免|跳过)(?:(?:[^，。；！？,.;!?\r\n]{0,24}?(?:、|或|以及|及|和))\s*)?(?:进行|执行|运行|做|触发|调用|操作|使用|发起)?\s*(?:任何\s*)?(?:git\s+)?(?:(?:commit|add|stage|push)\b|提交(?:代码|改动|变更|修改|文件)?|暂存(?:代码|改动|变更|修改|文件)?|推(?:送(?:代码)?|到远端|上去|代码)?)(?:\s*(?:、|或|以及|及|和)\s*(?:进行|执行|运行|做|触发|调用|操作|使用|发起)?\s*(?:任何\s*)?(?:git\s+)?(?:(?:commit|add|stage|push)\b|提交(?:代码|改动|变更|修改|文件)?|暂存(?:代码|改动|变更|修改|文件)?|推(?:送(?:代码)?|到远端|上去|代码)?))*|不\s*(?:进行|执行)?\s*(?:git\s+)?(?:(?:commit|add|stage|push)\b|提交(?:代码|改动|变更|修改|文件)?|暂存(?:代码|改动|变更|修改|文件)?|推(?:送(?:代码)?|到远端|上去|代码)?))/giu;
+const GIT_NEGATED_EN_CLAUSE_RE = /\b(?:do\s+not|don't|does\s+not|doesn't|never|without|avoid|skip|forbid(?:den)?(?:\s+to)?|prohibit(?:ed)?(?:\s+from)?|no)\s+(?:(?:running|executing|doing|performing|triggering)\s+)?(?:git\s+)?(?:add(?:ing)?|stag(?:e|ing)|commit(?:ting)?|push(?:ing)?)(?:\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+|any\s+)?(?:changes|code|files|work|commits?|branch))?(?:(?:\s*,\s*(?:(?:or|and\/or|nor|and)\s+)?|\s+(?:or|and\/or|nor|and)\s+)(?:(?:running|executing|doing|performing|triggering)\s+)?(?:git\s+)?(?:add(?:ing)?|stag(?:e|ing)|commit(?:ting)?|push(?:ing)?)(?:\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+|any\s+)?(?:changes|code|files|work|commits?|branch))?)*\b/giu;
+const GIT_PUSH_NEGATED_RE = /(?:(?:禁止|严禁|切勿|请勿|勿|不得|不可|不能|不要|不用|无需|暂不|先不|别|不准|不允许|避免|跳过)(?:(?:[^，。；！？,.;!?\r\n]{0,24}?(?:、|或|以及|及|和))\s*)?(?:进行|执行|运行|做|触发|调用|操作|使用|发起)?\s*(?:任何\s*)?(?:git\s+)?(?:push\b|推(?:送(?:代码)?|到远端|上去|代码)?)|不\s*(?:进行|执行)?\s*(?:git\s+)?(?:push\b|推(?:送(?:代码)?|到远端|上去|代码)?)|\b(?:do\s+not|don't|does\s+not|doesn't|never|without|avoid|skip|forbid(?:den)?(?:\s+to)?|prohibit(?:ed)?(?:\s+from)?|no)\s+(?:(?:running|executing|doing|performing|triggering)\s+)?(?:(?:git\s+)?(?:add(?:ing)?|stag(?:e|ing)|commit(?:ting)?)(?:\s*,\s*|\s+(?:or|and\/or|nor|and)\s+))*(?:git\s+)?push(?:ing)?\b)/iu;
+const GIT_COMMIT_NEGATED_RE = /(?:(?:禁止|严禁|切勿|请勿|勿|不得|不可|不能|不要|不用|无需|暂不|先不|别|不准|不允许|避免|跳过)(?:(?:[^，。；！？,.;!?\r\n]{0,24}?(?:、|或|以及|及|和))\s*)?(?:进行|执行|运行|做|触发|调用|操作|使用|发起)?\s*(?:任何\s*)?(?:git\s+)?(?:(?:commit|add|stage)\b|提交(?:代码|改动|变更|修改|文件)?|暂存(?:代码|改动|变更|修改|文件)?)|不\s*(?:进行|执行)?\s*(?:git\s+)?(?:(?:commit|add|stage)\b|提交(?:代码|改动|变更|修改|文件)?|暂存(?:代码|改动|变更|修改|文件)?)|\b(?:do\s+not|don't|does\s+not|doesn't|never|without|avoid|skip|forbid(?:den)?(?:\s+to)?|prohibit(?:ed)?(?:\s+from)?|no)\s+(?:(?:running|executing|doing|performing|triggering)\s+)?(?:(?:git\s+)?(?:push(?:ing)?|add(?:ing)?|stag(?:e|ing))(?:\s*,\s*|\s+(?:or|and\/or|nor|and)\s+))*(?:git\s+)?(?:commit(?:ting)?|add(?:ing)?|stag(?:e|ing))\b)/iu;
 const GIT_PUSH_REQUEST_RE = /(?:\bpush\b|推送|推到远端|推上去|推代码)/iu;
 const COMPOSITE_OR_MULTI_DELIVERY_RE = /(?:修复|修正|排查|调试|重构|优化|新增|实现|编写|写一个|生成|制作|构建|编译|打包|安装|跑.{0,4}测试|运行.{0,4}测试|执行.{0,4}测试|单测|单元测试|集成测试|回归测试|验证测试|检视|审查|审阅|代码评审|分析|总结|拆成|拆分|分批|分别提交|多个提交|多次提交|逐个提交|所有远端|多个远端|合并分支|变基|\b(?:fix|bug|debug|diagnose|refactor|implement|write|create|generate|build|compile|package|install|run\s+(?:the\s+|all\s+|unit\s+)?tests?|test\s+(?:it|this|first|before)|verify\s+tests|review|audit|analyze|analyse|split\s+(?:into|commits?)|multiple\s+commits?|separate\s+commits?|all\s+remotes|rebase|merge|cherry-pick)\b)/iu;
 const PURE_GIT_DELIVERY_MAX_CHARS = 240;
@@ -226,13 +230,31 @@ export const extractSessionWrittenPaths = (events = [], resumedWrites = []) => {
   return normalizeSessionWrittenPaths(paths);
 };
 
+export const stripNegatedGitMentions = (prompt) => {
+  if (typeof prompt !== 'string' || !prompt) return '';
+  return prompt
+    .replace(NEGATED_FORCE_PUSH_SPAN_RE, ' ')
+    .replace(GIT_NEGATED_ZH_CLAUSE_RE, ' ')
+    .replace(GIT_NEGATED_EN_CLAUSE_RE, ' ');
+};
+
+export const hasNegatedGitPush = (prompt) => {
+  if (typeof prompt !== 'string' || !prompt.trim()) return false;
+  return GIT_PUSH_NEGATED_RE.test(prompt.replace(NEGATED_FORCE_PUSH_SPAN_RE, ' '));
+};
+
+export const hasNegatedGitCommit = (prompt) => {
+  if (typeof prompt !== 'string' || !prompt.trim()) return false;
+  return GIT_COMMIT_NEGATED_RE.test(prompt.replace(NEGATED_FORCE_PUSH_SPAN_RE, ' '));
+};
+
 export const isGitCommitOrPushRequest = (prompt) =>
-  typeof prompt === 'string' && GIT_COMMIT_PUSH_RE.test(prompt);
+  typeof prompt === 'string' && GIT_COMMIT_PUSH_RE.test(stripNegatedGitMentions(prompt));
 
 export const requestsGitPush = (prompt) => {
   if (typeof prompt !== 'string' || !prompt.trim()) return false;
-  if (GIT_PUSH_NEGATED_RE.test(prompt)) return false;
-  return GIT_PUSH_REQUEST_RE.test(prompt);
+  if (hasNegatedGitPush(prompt)) return false;
+  return GIT_PUSH_REQUEST_RE.test(stripNegatedGitMentions(prompt));
 };
 
 export const isPureGitDeliveryRequest = (prompt) => {

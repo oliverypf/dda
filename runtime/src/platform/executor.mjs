@@ -16,6 +16,7 @@ import {
   nodeSpawnCommand
 } from '../runtime-safety-monitor.mjs';
 import { buildChildEnv } from './environment-policy.mjs';
+import { parseHostInjectedSecretEnvs } from './windows-env.mjs';
 import { isLinuxCliPlatform } from './paths.mjs';
 import { spawnErrorReason } from './process-error.mjs';
 import { createOutputLineForwarder } from './build-stage-progress.mjs';
@@ -25,12 +26,9 @@ import { DEFAULT_PROCESS_TIMEOUT_MS, MAX_PROCESS_TIMEOUT_MS } from '../process-l
 const MAX_TIMEOUT_MS = MAX_PROCESS_TIMEOUT_MS;
 const BLOCKED_PREFIXES = [/^\/proc(?:\/|$)/u, /^\/sys(?:\/|$)/u, /^\/dev(?:\/|$)/u, /^\/run\/secrets(?:\/|$)/u];
 const CREDENTIAL_SUFFIXES = ['.ssh', '.gnupg', '.aws', '.config/gcloud'];
-const BASE_ENV_KEYS = [
-  'PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR', 'TZ', 'XDG_CACHE_HOME',
-  'DEVECO_HOME', 'DEVECO_PATH', 'DEVECO_CLI_STUDIO_PATH',
-  'DEVECO_CLI_CLT_PATH', 'DEVECO_SDK_HOME', 'DEVECO_CLI_SKIP_VERSION_CHECK',
-  'OHOS_SDK_HOME', 'OHPM_HOME', 'HVIGOR_USER_HOME', 'JAVA_HOME'
-];
+const SECRET_ENV_NAME = /(?:key|token|secret|password|credential|private|authorization)/i;
+const SECRET_VALUE_PATTERN = /(?:^|\s)Bearer\s+\S+|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/iu;
+const INHERIT_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,119}$/u;
 
 const fail = (code, message = '') => { throw new SafetyError(code, message); };
 
@@ -45,10 +43,31 @@ const assertLinuxPath = (absolutePath) => {
   }
 };
 
-const executionEnv = (provided) => {
+const executionEnv = (provided, { accessMode = 'REQUIRE_APPROVAL', inheritEnv, baseEnv = process.env } = {}) => {
   const base = {};
-  for (const key of BASE_ENV_KEYS) {
-    if (typeof process.env[key] === 'string') base[key] = process.env[key];
+  const hostInjectedSecrets = parseHostInjectedSecretEnvs(baseEnv);
+  const fullAccess = accessMode === 'FULL_ACCESS';
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (typeof value !== 'string' || value.length > 32768 || value.includes('\0')) continue;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(key)) continue;
+    if (/^DDA_/iu.test(key) || hostInjectedSecrets.has(key.toLowerCase())) continue;
+    const isSensitive = SECRET_ENV_NAME.test(key) || SECRET_VALUE_PATTERN.test(value);
+    if (!isSensitive || fullAccess) base[key] = value;
+  }
+  if (inheritEnv !== undefined) {
+    if (!Array.isArray(inheritEnv) || inheritEnv.length > 32) {
+      throw new SafetyError(SAFETY_ERROR_CODES.COMMAND_INVALID, 'inheritEnv');
+    }
+    for (const rawName of inheritEnv) {
+      if (typeof rawName !== 'string' || !INHERIT_ENV_NAME_PATTERN.test(rawName) || /^DDA_/iu.test(rawName)) {
+        throw new SafetyError(SAFETY_ERROR_CODES.COMMAND_INVALID, 'inheritEnv');
+      }
+      if (hostInjectedSecrets.has(rawName.toLowerCase())) continue;
+      const val = baseEnv[rawName];
+      if (typeof val === 'string' && val.length <= 32768 && !val.includes('\0')) {
+        base[rawName] = val;
+      }
+    }
   }
   if (provided === undefined) return base;
   return { ...base, ...buildChildEnv(provided) };
@@ -223,12 +242,13 @@ export class LinuxPosixExecutor extends ExecutorPort {
             args: authorization.command.args
           })
         : undefined;
+    const accessMode = await this.#monitor.resolveAccessMode();
     options.lease?.assertLiveBeforeEffect?.({ signal: options.signal });
     const result = await collectPosixOutput({
       command: nodeSpawnCommand(authorization.command.command),
       args: authorization.command.args,
       cwd: authorization.cwd.absolutePath,
-      env: executionEnv(request.env),
+      env: executionEnv(request.env, { accessMode, inheritEnv: request.inheritEnv }),
       timeoutMs: boundedLimit(request.timeoutMs, MAX_TIMEOUT_MS, DEFAULT_PROCESS_TIMEOUT_MS, 'timeoutMs'),
       input: request.input,
       signal: options.signal,

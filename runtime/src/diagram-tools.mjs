@@ -112,9 +112,16 @@ async function atomicWriteBytes(targetAbsolutePath, data, { exclusive = false } 
   }
 }
 
+const diagramPatchError = (message) => {
+  const err = new Error(`DIAGRAM_PATCH_INVALID:${message}`);
+  err.name = 'DiagramPatchError';
+  err.code = 'DIAGRAM_PATCH_INVALID';
+  return err;
+};
+
 const applyDiagramOps = (rawSpec, ops) => {
   if (!Array.isArray(ops) || ops.length === 0) {
-    throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'diagram.patch ops must be a non-empty array');
+    throw diagramPatchError('diagram.patch ops must be a non-empty array');
   }
   let next = structuredClone(rawSpec);
   for (let i = 0; i < ops.length; i += 1) {
@@ -134,11 +141,11 @@ const applyDiagramOps = (rawSpec, ops) => {
       }
     } else if (op === 'replace_spec') {
       if (!item.spec || typeof item.spec !== 'object') {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: spec object is required`);
+        throw diagramPatchError(`${prefix}: spec object is required`);
       }
       next = structuredClone(item.spec);
     } else {
-      throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: unsupported diagram patch op`);
+      throw diagramPatchError(`${prefix}: unsupported diagram patch op`);
     }
   }
   return next;
@@ -317,6 +324,8 @@ export function registerDiagramTools(registry, {
   monitor,
   leaseProvider,
   onLeaseStarted,
+  onLeaseConsumed,
+  onLeaseFailed,
   onLeaseFinished,
   visionReviewer
 } = {}) {
@@ -431,10 +440,15 @@ export function registerDiagramTools(registry, {
         },
         diagramSummary: describeDiagramSpecGeometry(spec)
       };
+      await onLeaseConsumed?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, result: out, context });
       await onLeaseFinished?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, ok: true, effectApplied: true, output: out, context });
       return out;
     } catch (error) {
-      await onLeaseFinished?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, ok: false, effectApplied: effectStarted, error, context });
+      try { await onLeaseFailed?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, error, context }); } catch {}
+      try { await onLeaseFinished?.({ capability: CAPABILITIES.WRITE_FILE, request: leaseRequest, lease, ok: false, effectApplied: effectStarted, error, context }); } catch {}
+      if (!effectStarted && !error?.code) {
+        throw new Error('Lease preparation failed', { cause: error });
+      }
       throw error;
     }
   };

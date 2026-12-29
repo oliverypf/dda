@@ -125,50 +125,46 @@ export const buildCodingPlanToolSchema = () => ({
   }
 });
 
+const PLAN_ALLOWED_KEYS = Object.freeze(['steps', 'explanation', 'focus', 'verification', 'replanIf']);
+const PLAN_STEP_ALLOWED_KEYS = Object.freeze(['title', 'status', 'files']);
+const PLAN_MINIMAL_EXAMPLE = Object.freeze({
+  steps: Object.freeze([Object.freeze({ title: '<step>', status: 'in_progress' })])
+});
+const invalidPlanResult = (message) => ({
+  ok: false,
+  errorCode: 'INVALID_PLAN_STEPS',
+  nextAction: 'FIX_ARGS',
+  requiredKeys: ['steps'],
+  allowedKeys: [...PLAN_ALLOWED_KEYS],
+  stepAllowedKeys: [...PLAN_STEP_ALLOWED_KEYS],
+  minimalExample: PLAN_MINIMAL_EXAMPLE,
+  message
+});
+
 /**
  * Normalize and validate a `task.plan` update call from a model.
  */
 export const applyCodingPlanUpdate = (rawArgs) => {
   if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
-    return {
-      ok: false,
-      errorCode: 'INVALID_PLAN_STEPS',
-      message: 'task.plan requires an object with a non-empty steps array (1-12 items).'
-    };
+    return invalidPlanResult('task.plan requires an object with a non-empty steps array (1-12 items).');
   }
   const rawSteps = rawArgs.steps ?? rawArgs.plan;
   if (!Array.isArray(rawSteps) || rawSteps.length < 1 || rawSteps.length > MAX_PLAN_STEPS) {
-    return {
-      ok: false,
-      errorCode: 'INVALID_PLAN_STEPS',
-      message: `steps must be an array of 1 to ${MAX_PLAN_STEPS} items.`
-    };
+    return invalidPlanResult(`steps must be an array of 1 to ${MAX_PLAN_STEPS} items.`);
   }
   const steps = [];
   for (let i = 0; i < rawSteps.length; i += 1) {
     const item = rawSteps[i];
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      return {
-        ok: false,
-        errorCode: 'INVALID_PLAN_STEPS',
-        message: `steps[${i}] must be an object with title and status.`
-      };
+      return invalidPlanResult(`steps[${i}] must be an object with title and status.`);
     }
     const title = cleanInline(item.title ?? item.step ?? item.description ?? item.label, MAX_STEP_TITLE_CHARS);
     if (!title) {
-      return {
-        ok: false,
-        errorCode: 'INVALID_PLAN_STEPS',
-        message: `steps[${i}].title must be a non-empty string.`
-      };
+      return invalidPlanResult(`steps[${i}].title must be a non-empty string.`);
     }
     const status = normalizeStatus(item.status);
     if (!status) {
-      return {
-        ok: false,
-        errorCode: 'INVALID_PLAN_STEPS',
-        message: `steps[${i}].status must be one of: ${CODING_PLAN_STEP_STATUSES.join(', ')}.`
-      };
+      return invalidPlanResult(`steps[${i}].status must be one of: ${CODING_PLAN_STEP_STATUSES.join(', ')}.`);
     }
     const files = Array.isArray(item.files)
       ? item.files

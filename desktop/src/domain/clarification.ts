@@ -20,7 +20,7 @@ const cleanQuestion = (value: unknown): string => String(value ?? '')
   .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, '')
   .replace(/\r\n/gu, '\n')
   .trim()
-  .slice(0, 1200);
+  .slice(0, 2400);
 
 const cleanAnswer = (value: unknown): string => String(value ?? '')
   .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, '')
@@ -83,16 +83,19 @@ export const clarificationReply = (
 };
 
 export const clarificationCardHtml = (
-  request: ClarificationView & { submitting?: boolean },
+  request: ClarificationView & { submitting?: boolean; remoteSyncCode?: string },
   escapeHtml: (value: string) => string
 ): string => {
   const options = request.options.map((option) =>
     `<button class="clarification-option" type="button" data-action="answer-clarification" data-request-id="${escapeHtml(request.requestId)}" data-option-id="${escapeHtml(option.optionId)}" ${request.submitting ? 'disabled' : ''}>${escapeHtml(option.label)}</button>`
   ).join('');
+  const syncNote = request.remoteSyncCode
+    ? `（已同步至微信 #${escapeHtml(request.remoteSyncCode)}，不在电脑前也可直接在手机微信回复选项数字或文字）`
+    : '';
   return `<div class="clarification-card" data-clarification-request="${escapeHtml(request.requestId)}">
     <p class="clarification-kicker">${request.submitting ? '正在提交你的说明' : '需要你补充后才能继续'}</p>
     <p class="clarification-question">${escapeHtml(request.question)}</p>
     ${options ? `<div class="clarification-options">${options}</div>` : ''}
-    <p class="clarification-hint">${request.submitting ? '提交后当前任务会按这个说明继续。' : '可以选择上面的一项，或在下面输入说明后发送。这只补充任务目标，不会批准任何操作。'}</p>
+    <p class="clarification-hint">${request.submitting ? '提交后当前任务会按这个说明继续。' : `可以选择上面的一项，或在下面输入说明后发送。这只补充任务目标，不会批准任何操作。${syncNote}`}</p>
   </div>`;
 };

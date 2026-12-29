@@ -921,6 +921,14 @@ export class RuntimeSafetyMonitor {
   get mode() { return this.#mode; }
   get workspaceRoot() { return this.#workspaceRoot; }
 
+  async resolveAccessMode() {
+    try {
+      return (await this.#getAccessMode?.()) === 'FULL_ACCESS' ? 'FULL_ACCESS' : 'REQUIRE_APPROVAL';
+    } catch {
+      return 'REQUIRE_APPROVAL';
+    }
+  }
+
   bindWorkspace(rootPath) {
     if (this.#workspaceRoot || !isAbsolute(rootPath)) throw new Error('WORKSPACE_BINDING_INVALID');
     this.#workspaceRoot = resolve(rootPath);

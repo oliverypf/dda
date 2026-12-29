@@ -8,7 +8,8 @@ import {
   ensureRuntimeDependencies,
   ensureTauriBuildPrerequisites,
   findMissingPackageDependencies,
-  findMissingTauriBundleResources
+  findMissingTauriBundleResources,
+  findTauriCargoBinInconsistencies
 } from './ensure-build-deps.mjs';
 import { installRuntimeDependencies } from './install-runtime.mjs';
 
@@ -221,4 +222,52 @@ test('ensureRuntimeDependencies fails cleanly when npm install returns non-zero'
   assert.equal(result.ok, false);
   assert.equal(result.exitCode, 2);
   assert.equal(result.reason, 'runtime_deps_install_failed');
+});
+
+test('ensureTauriBuildPrerequisites fails fast on retired src/bin/*.rs sidecar or missing externalBin', async (t) => {
+  const { desktopRoot, runtimeRoot, tauriRoot } = await createFakeCheckout(t);
+  await populateDesktopNodeModules(desktopRoot);
+  await populateRuntimeNodeModules(runtimeRoot);
+  await writeFile(join(tauriRoot, 'tauri.conf.json'), JSON.stringify({
+    mainBinaryName: 'dda-desktop',
+    bundle: { resources: { '../../runtime/node_modules': 'runtime/node_modules' } }
+  }), 'utf8');
+  await writeFile(join(tauriRoot, 'Cargo.toml'), [
+    '[package]',
+    'name = "dda-desktop"',
+    'autobins = false',
+    '',
+    '[[bin]]',
+    'name = "dda-desktop"',
+    'path = "src/main.rs"'
+  ].join('\n'), 'utf8');
+
+  assert.deepEqual(findTauriCargoBinInconsistencies(desktopRoot), []);
+
+  // Retired src/bin/openviking-server.rs triggers inconsistency even with autobins = false
+  await mkdir(join(tauriRoot, 'src', 'bin'), { recursive: true });
+  await writeFile(join(tauriRoot, 'src', 'bin', 'openviking-server.rs'), 'fn main() {}\n', 'utf8');
+  const prereq = await ensureTauriBuildPrerequisites({
+    desktopRoot,
+    runtimeRoot,
+    spawn: () => { throw new Error('should not spawn npm'); },
+    log: () => {}
+  });
+  assert.equal(prereq.ok, false);
+  assert.equal(prereq.reason, 'tauri_cargo_bin_inconsistency');
+  assert.deepEqual(prereq.missing, ['src-tauri/src/bin/openviking-server.rs']);
+  assert.equal(prereq.inconsistencies[0].autobinsDisabled, true);
+
+  // Removing src/bin/*.rs and adding a missing externalBin catches the missing binary
+  await rm(join(tauriRoot, 'src', 'bin'), { recursive: true, force: true });
+  await writeFile(join(tauriRoot, 'tauri.conf.json'), JSON.stringify({
+    mainBinaryName: 'dda-desktop',
+    bundle: {
+      resources: { '../../runtime/node_modules': 'runtime/node_modules' },
+      externalBin: ['binaries/openviking-server']
+    }
+  }), 'utf8');
+  const extIssues = findTauriCargoBinInconsistencies(desktopRoot);
+  assert.equal(extIssues.length, 1);
+  assert.equal(extIssues[0].kind, 'missing_external_bin');
 });

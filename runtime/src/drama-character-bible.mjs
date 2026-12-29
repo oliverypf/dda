@@ -28,7 +28,8 @@ const HYDRATE_FIELDS = Object.freeze([
   'seed',
   'desire',
   'flawOrStance',
-  'voiceHabit'
+  'voiceHabit',
+  'relationships'
 ]);
 
 const LOCKED_VISUAL_FIELDS = Object.freeze([
@@ -98,6 +99,7 @@ export function normalizeCharacterBibleCard(raw = {}) {
     ...(raw.desire ? { desire: clip(raw.desire, 120) } : {}),
     ...(raw.flawOrStance ? { flawOrStance: clip(raw.flawOrStance, 120) } : {}),
     ...(raw.voiceHabit ? { voiceHabit: clip(raw.voiceHabit, 100) } : {}),
+    ...(raw.relationships ? { relationships: clip(raw.relationships, 160) } : {}),
     episodes,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt.trim()
       ? raw.updatedAt.trim()

@@ -326,7 +326,7 @@ const fullSampleDeck = () => ({
 });
 
 test('buildPresentationBuffer compiles all 15 layouts (including diagrams) into valid OOXML verified by readPptxMetadata', async () => {
-  assert.equal(PRESENTATION_LAYOUTS.length, 23);
+  assert.equal(PRESENTATION_LAYOUTS.length, 24);
   assert.equal(Object.keys(PRESENTATION_THEMES).length, 7);
 
   const sample = fullSampleDeck();
@@ -473,7 +473,7 @@ test('CLI presentation themes / validate / build subcommands work end-to-end', a
   assert.equal(themesPayload.ok, true);
   assert.equal(themesPayload.defaultTheme, 'huawei-exec');
   assert.equal(themesPayload.themes.length, 7);
-  assert.equal(themesPayload.layouts.length, 23);
+  assert.equal(themesPayload.layouts.length, 24);
 
   const root = await mkdtemp(join(tmpdir(), 'dda-pptx-cli-'));
   const specPath = join(root, 'deck.json');
@@ -1006,14 +1006,19 @@ test('built-in huawei-exec and huawei-keynote themes, aliases, style chrome, and
   assert.equal(deck.theme.accent, 'C7000B');
   assert.equal(deck.theme.bg, 'FFFFFF');
   assert.equal(deck.theme.coverBg, 'FFFFFF');
-  assert.equal(deck.theme.tableHeaderBg, '163A6B');
-  assert.equal(deck.theme.accentSecondary, '163A6B');
-  assert.equal(deck.style.cornerStyle, 'subtle');
+  assert.equal(deck.theme.tableHeaderBg, '262626');
+  assert.equal(deck.theme.accentSecondary, '262626');
+  assert.equal(deck.style.cornerStyle, 'sharp');
+  assert.equal(deck.style.tableStyle, 'clean');
   assert.equal(deck.style.headerStyle, 'executive');
   assert.equal(deck.style.coverStyle, 'executive');
   assert.equal(deck.style.cardStyle, 'outlined');
   assert.equal(deck.style.density, 'compact');
   assert.equal(deck.style.footerRule, true);
+  assert.equal(deck.theme.fontCjk, 'Microsoft YaHei');
+  assert.equal(deck.theme.fontLatin, 'Microsoft YaHei');
+  assert.equal(deck.theme.slideTitle, 'C7000B');
+  assert.equal(deck.theme.huaweiClean, true);
   assert.equal(audit.ok, true, JSON.stringify(audit.warnings));
 
   const meta = await readPptxMetadata(buffer, { includeSlideText: true });
@@ -1022,9 +1027,11 @@ test('built-in huawei-exec and huawei-keynote themes, aliases, style chrome, and
 
   const html = renderDeckPreviewHtml(deck);
   assert.match(html, /--accent:\s*#C7000B/i);
-  assert.match(html, /--table-head-bg:\s*#163A6B/i);
-  assert.match(html, /--secondary:\s*#163A6B/i);
-  assert.match(html, /--radius:\s*3px/i);
+  assert.match(html, /--table-head-bg:\s*#262626/i);
+  assert.match(html, /--secondary:\s*#262626/i);
+  assert.match(html, /--radius:\s*0px/i);
+  assert.match(html, /--pill-radius:\s*0px/i);
+  assert.match(html, /Microsoft YaHei/);
   assert.match(html, /class="cover-exec-rail"/i);
   assert.match(html, /data-box="slide-takeaway"/);
 
@@ -1566,10 +1573,10 @@ test('huawei-exec corporate enhancements: selective emphasis, table colWidths, s
   assert.match(meta.excerpts[3], /锁定默认权限档位/);
 
   const html = renderDeckPreviewHtml(deck);
-  assert.match(html, /border-top:3\.5px solid #C7000B/i);
+  assert.match(html, /border:1\.5px solid (?:#191919|var\(--border\))/i, 'huawei-exec emphasized card should use clean white box with crisp black border');
   assert.match(html, /<colgroup><col style="width:18\.8%;">/i);
-  assert.match(html, /stroke="#5A6577"/i, 'huawei-exec flowchart default edges should use muted slate diagramEdgeColor');
-  assert.match(html, /stroke="#1F6F5B"/i, 'huawei-exec flowchart yes edges should use corporate diagramTones.success');
+  assert.match(html, /stroke="#191919"/i, 'huawei-exec flowchart edges should use crisp black lines');
+  assert.doesNotMatch(html, /stroke="#1F6F5B"/i, 'huawei-exec clean style avoids green flowchart edges');
   assert.match(html, /锁定默认权限档位/);
 
   const visual = await checkDeckPreviewLayout(html);
@@ -2973,27 +2980,33 @@ test('bold-lead-in bullets emit valid single-pPr OOXML with bullet markers, VI r
     zip.close();
   }
 
-  // Slide 1 bold-lead-in bullets must keep <a:buChar char="&#x2022;"/> and NEVER emit a second <a:pPr> inside any <a:p>
+  // Slide 1 (huawei-exec framed two-column) and Slide 2 (metrics bullets) must NEVER emit a second <a:pPr> inside any <a:p>,
+  // and bulletRuns on Slide 2 must keep <a:buChar char="&#x2022;"/> without <a:buNone/>.
   const s1 = slideXml.get('ppt/slides/slide1.xml') || '';
-  assert.match(s1, /<a:buChar char="(?:•|&#x2022;)"\/>/u);
-  const paragraphs = s1.match(/<a:p\b[^>]*>[\s\S]*?<\/a:p>/gu) || [];
-  assert.ok(paragraphs.length > 0);
-  for (const para of paragraphs) {
-    const pPrCount = (para.match(/<a:pPr\b/gu) || []).length;
-    assert.ok(pPrCount <= 1, `expected <=1 <a:pPr> per <a:p>, got ${pPrCount}: ${para}`);
-    if (para.includes('<a:buChar')) {
-      assert.doesNotMatch(para, /<a:buNone\/>/u, `bulleted paragraph must not contain <a:buNone/>: ${para}`);
+  const s2 = slideXml.get('ppt/slides/slide2.xml') || '';
+  assert.match(s2, /<a:buChar char="(?:•|&#x2022;)"\/>/u);
+  for (const xml of [s1, s2]) {
+    const paragraphs = xml.match(/<a:p\b[^>]*>[\s\S]*?<\/a:p>/gu) || [];
+    assert.ok(paragraphs.length > 0);
+    for (const para of paragraphs) {
+      const pPrCount = (para.match(/<a:pPr\b/gu) || []).length;
+      assert.ok(pPrCount <= 1, `expected <=1 <a:pPr> per <a:p>, got ${pPrCount}: ${para}`);
+      if (para.includes('<a:buChar')) {
+        assert.doesNotMatch(para, /<a:buNone\/>/u, `bulleted paragraph must not contain <a:buNone/>: ${para}`);
+      }
     }
   }
-  // Left column tone="success" (#1F6F5B) must not be overwritten by emphasis red (#C7000B)
-  assert.match(s1, /val="1F6F5B"/u);
+  // Huawei clean engineering style: framed monochrome column border (#191919) and pure white fill (no green wash)
+  assert.match(s1, /val="FFFFFF"/u);
+  assert.match(s1, /val="191919"/u);
+  assert.doesNotMatch(s1, /val="1F6F5B"/u);
 
   // Slide 2: HTML preview shows focal metric in red (#C7000B) and non-focal metric in charcoal (#191919)
   const html = renderDeckPreviewHtml(deckSpec);
   assert.match(html, /class="kpi-val"[^>]*color:#C7000B[^>]*>64,788</u);
   assert.match(html, /class="kpi-val"[^>]*color:#191919[^>]*>206</u);
-  // Slide 3: short numeric column ("数量") is auto-centered
-  assert.match(html, /<th style="text-align:center;">数量<\/th>/u);
+  // Slide 3: short numeric column ("数量") is auto-centered (with default clean Huawei header style)
+  assert.match(html, /<th style="[^"]*text-align:center;">数量<\/th>/u);
 
   // Stacked callout + takeaway on diagram triggers DOUBLE_BOTTOM_BANNER
   const stackedAudit = auditDeckSpec({
@@ -3980,16 +3993,16 @@ test('authentic Huawei VI themes (huawei-exec Navy+Red, huawei-cloud Tech Blue, 
 
   const { deck: execDeck, buffer: execBuf, audit: execAudit } = await buildPresentationBuffer(execShowcase);
   assert.equal(execAudit.ok, true, JSON.stringify(execAudit.warnings));
-  assert.equal(execDeck.theme.accentSecondary, '163A6B');
-  assert.equal(execDeck.theme.tableHeaderBg, '163A6B');
-  assert.equal(execDeck.theme.chartColors[0], '163A6B');
+  assert.equal(execDeck.theme.accentSecondary, '262626');
+  assert.equal(execDeck.theme.tableHeaderBg, '262626');
+  assert.equal(execDeck.theme.chartColors[0], '191919');
   const execMeta = await readPptxMetadata(execBuf, { includeSlideText: true });
   assert.equal(execMeta.slideCount, 5);
 
   const execHtml = renderDeckPreviewHtml(execDeck);
-  // Section divider uses solid Huawei Navy left anchor + crisp white canvas (zero pale-pink #FCF2F3 wash)
+  // Section divider uses pure white canvas + framed section-num box (zero pale-pink #FCF2F3 wash or heavy dark block)
   assert.match(execHtml, /data-layout="section"\s+style="background:#FFFFFF;/i);
-  assert.match(execHtml, /background:#163A6B;/i);
+  assert.match(execHtml, /data-box="section-num"[^>]*border:1\.5px solid var\(--border\);background:#FFFFFF;/i);
   assert.doesNotMatch(execHtml, /#FCF2F3/i);
   // Metrics without explicit emphasis highlight ONLY metric-1 in Huawei Red (#C7000B) and others in #191919
   assert.match(execHtml, /data-box="metric-1"[\s\S]*?color:#C7000B;[^>]*>99\.9%</i);
@@ -3998,8 +4011,8 @@ test('authentic Huawei VI themes (huawei-exec Navy+Red, huawei-cloud Tech Blue, 
   assert.match(execHtml, /<path d="M [\d.]+ [\d.]+ L /);
   assert.match(execHtml, /端侧实时拦截/);
   assert.match(execHtml, /身份与委托 \(40%\)/);
-  // Callout pill uses neutral surface + 4px Huawei Red left bar instead of pink alert box
-  assert.match(execHtml, /\.callout-pill\s*\{[^}]*border-left:\s*4px solid var\(--accent\)/i);
+  // Callout pill uses clean pure white box + crisp black border (no decorative left stripe or pink wash)
+  assert.match(execHtml, /\.callout-pill\s*\{[^}]*background:\s*#FFFFFF;[^}]*border:\s*1px solid var\(--border\)/i);
 
   const execVisual = await checkDeckPreviewLayout(execHtml);
   assert.notEqual(execVisual.status, 'ISSUES_FOUND', JSON.stringify(execVisual));
@@ -4984,4 +4997,95 @@ test('P1 composite 12-column grid layout compiles multi-zone Huawei executive sl
   assert.notEqual(patched.visualCheck.status, 'ISSUES_FOUND', JSON.stringify(patched.visualCheck));
   const patchedHtml = await readFile(join(root, 'composite-exec.html'), 'utf8');
   assert.match(patchedHtml, /优先锁定 Q1 6 HC 预算/);
+});
+
+test('huawei-exec renders chapter progress nav, borderless TOC, flow step.text, clean default table, and sharp 3-state architecture', async () => {
+  const spec = {
+    title: '华为标准汇报特征验证',
+    theme: 'huawei-exec',
+    classification: '内部公开',
+    slides: [
+      { layout: 'cover', kicker: '技术评审', title: '受控运行时架构评审', subtitle: '白灰打底 · 碳黑定骨 · 一点华为红', author: '架构组', date: '2026-12' },
+      {
+        layout: 'agenda',
+        kicker: '00 / 目录',
+        title: '汇报结构与核心议题',
+        items: [
+          { number: '01', title: '核心立场', pageRange: 'P3' },
+          { number: '02', title: '架构机制', pageRange: 'P4–P5' },
+          { number: '03', title: '关键对比', pageRange: 'P6' }
+        ]
+      },
+      {
+        layout: 'flow',
+        kicker: '01 / 核心立场',
+        title: '四步闭环确保所有副作用先授权后执行',
+        steps: [
+          { title: '只读探索', text: '在工作区边界内并发检索', detail: '附 SHA-256 摘要' },
+          { title: '三态裁决', text: '确定性静态规则判定', detail: '耗时 <1ms' },
+          { title: '租约执行', text: '一次性 PolicyLease 授权', detail: '乐观锁校验' }
+        ]
+      },
+      {
+        layout: 'architecture',
+        kicker: '02 / 架构机制',
+        title: '三层单向依赖保持安全门控正交独立',
+        layers: [
+          { title: 'L1 交互面', tone: 'neutral', nodes: [{ id: 'ui', label: '桌面工作台', detail: '审批卡与进度流', status: '已有' }] },
+          { title: 'L2 主循环', tone: 'primary', nodes: [{ id: 'loop', label: 'ReAct 主循环', detail: '并发批量只读检索', status: '升级' }] },
+          { title: 'L3 门控面', tone: 'accent', nodes: [{ id: 'gate', label: '三态裁决引擎', detail: 'ALLOW/ASK/DENY', status: '新建', emphasis: true }] }
+        ],
+        edges: [
+          { from: 'ui', to: 'loop', label: '指令流' },
+          { from: 'loop', to: 'gate', label: '意图校验' }
+        ]
+      },
+      {
+        layout: 'table',
+        kicker: '03 / 关键对比',
+        title: '默认表格采用浅灰全框线并避免冗余强调线',
+        columns: ['维度', '旧方案', '新方案'],
+        rows: [
+          ['判断方式', '概率化小模型裁判', '确定性规则 <1ms'],
+          ['审计证据', '文本描述', '退出码与 SHA-256']
+        ]
+      },
+      {
+        layout: 'table',
+        appendix: true,
+        kicker: '附录 1 / 备查',
+        title: '附录 1：附录页不渲染章节进度导航',
+        columns: ['术语', '说明'],
+        rows: [['PolicyLease', '一次性宿主授权租约']]
+      }
+    ]
+  };
+
+  const { deck, buffer, audit } = await buildPresentationBuffer(spec);
+  assert.equal(audit.ok, true, JSON.stringify(audit.warnings));
+  assert.equal(deck.chapters.length, 3);
+  assert.equal(deck.slides[2].activeChapterNumber, '01');
+  assert.ok(!deck.slides[5].activeChapterNumber);
+
+  const meta = await readPptxMetadata(buffer, { includeSlideText: true });
+  assert.match(meta.excerpts[2], /在工作区边界内并发检索/);
+  assert.match(meta.excerpts[2], /附 SHA-256 摘要/);
+
+  const html = renderDeckPreviewHtml(deck);
+  assert.match(html, /class="exec-chapter-nav"/);
+  assert.match(html, /class="exec-chapter-item active">01 核心立场/);
+  assert.match(html, /data-box="agenda-1"[^>]*background:#FFFFFF;border:1px solid var\(--border\);/i);
+  assert.match(html, /在工作区边界内并发检索；附 SHA-256 摘要/);
+  assert.match(html, /class="data-table clean"/);
+  assert.match(html, /background:#F5F5F5;color:#191919;border:1px solid #191919;/i);
+  assert.match(html, /border:1px solid #191919;/i);
+  assert.match(html, /border:1\.2px solid #191919;/i);
+  assert.match(html, /border:1\.6px solid #191919;/i);
+  assert.match(html, /data-svg-box="edge-label"[^>]*rx="0"/i);
+  // Appendix slide should not include exec-chapter-nav
+  const appendixSlice = html.slice(html.indexOf('data-appendix="true"'));
+  assert.doesNotMatch(appendixSlice, /class="exec-chapter-nav"/);
+
+  const visual = await checkDeckPreviewLayout(html);
+  assert.equal(visual.status, 'PASS', JSON.stringify(visual));
 });

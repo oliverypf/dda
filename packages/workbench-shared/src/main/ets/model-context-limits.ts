@@ -49,18 +49,51 @@ export interface ResolveContextLimitInput {
   limits?: Record<string, number>;
 }
 
+export interface ModelProviderPreset {
+  id: string;
+  name: string;
+  provider: string;
+  protocol: string;
+  baseURL: string;
+  defaultModel: string;
+  apiKeyEnv: string;
+  sessionHeader?: string;
+}
+
+export interface QualifiedModelRef {
+  providerId: string;
+  modelId: string;
+}
+
 export const PROVIDER_OPTIONS: ProviderOption[] = [
   { id: 'openai', label: 'OpenAI Responses', defaultProtocol: 'responses' },
   { id: 'openai-responses', label: 'OpenAI Responses（显式）', defaultProtocol: 'responses' },
   { id: 'openai-chat', label: 'OpenAI Chat Completions', defaultProtocol: 'chat-completions' },
   { id: 'compatible', label: 'OpenAI 兼容接口', defaultProtocol: 'chat-completions' },
+  { id: 'anthropic', label: 'Anthropic Messages', defaultProtocol: 'anthropic-messages' },
   { id: 'deepseek', label: 'DeepSeek Harness', defaultProtocol: 'deepseek-harness' }
 ];
 
 export const PROTOCOL_OPTIONS: ProtocolOption[] = [
   { id: 'responses', label: 'Responses API' },
   { id: 'chat-completions', label: 'Chat Completions' },
+  { id: 'anthropic-messages', label: 'Anthropic Messages API' },
   { id: 'deepseek-harness', label: 'DeepSeek Harness' }
+];
+
+export const MODEL_PROVIDER_PRESETS: ModelProviderPreset[] = [
+  { id: 'opencode-go', name: 'OpenCode Go', provider: 'openai-chat', protocol: 'chat-completions', baseURL: 'https://opencode.ai/zen/go/v1', defaultModel: 'mimo-v2.5-pro', apiKeyEnv: 'OPENCODE_GO_API_KEY', sessionHeader: 'x-opencode-session' },
+  { id: 'openai', name: 'OpenAI', provider: 'openai', protocol: 'responses', baseURL: 'https://api.openai.com/v1', defaultModel: 'gpt-4.1', apiKeyEnv: 'OPENAI_API_KEY' },
+  { id: 'anthropic', name: 'Anthropic Claude', provider: 'anthropic', protocol: 'anthropic-messages', baseURL: 'https://api.anthropic.com/v1', defaultModel: 'claude-sonnet-4-20250514', apiKeyEnv: 'ANTHROPIC_API_KEY' },
+  { id: 'deepseek', name: 'DeepSeek', provider: 'deepseek', protocol: 'deepseek-harness', baseURL: 'https://api.deepseek.com', defaultModel: 'deepseek-chat', apiKeyEnv: 'DEEPSEEK_API_KEY' },
+  { id: 'gemini', name: 'Google Gemini (OpenAI 兼容)', provider: 'openai-chat', protocol: 'chat-completions', baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai', defaultModel: 'gemini-2.5-pro', apiKeyEnv: 'GEMINI_API_KEY' },
+  { id: 'siliconflow', name: '硅基流动 SiliconFlow', provider: 'compatible', protocol: 'chat-completions', baseURL: 'https://api.siliconflow.cn/v1', defaultModel: 'deepseek-ai/DeepSeek-V3', apiKeyEnv: 'SILICONFLOW_API_KEY' },
+  { id: 'volcengine-ark', name: '火山方舟（豆包）', provider: 'compatible', protocol: 'chat-completions', baseURL: 'https://ark.cn-beijing.volces.com/api/v3', defaultModel: 'doubao-1-5-pro-32k-250115', apiKeyEnv: 'ARK_API_KEY' },
+  { id: 'aliyun-bailian', name: '阿里百炼（通义千问）', provider: 'compatible', protocol: 'chat-completions', baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1', defaultModel: 'qwen-plus', apiKeyEnv: 'DASHSCOPE_API_KEY' },
+  { id: 'moonshot', name: '月之暗面 Kimi', provider: 'compatible', protocol: 'chat-completions', baseURL: 'https://api.moonshot.cn/v1', defaultModel: 'moonshot-v1-auto', apiKeyEnv: 'MOONSHOT_API_KEY' },
+  { id: 'zhipu', name: '智谱 GLM', provider: 'compatible', protocol: 'chat-completions', baseURL: 'https://open.bigmodel.cn/api/paas/v4', defaultModel: 'glm-4-plus', apiKeyEnv: 'ZHIPU_API_KEY' },
+  { id: 'openrouter', name: 'OpenRouter', provider: 'compatible', protocol: 'chat-completions', baseURL: 'https://openrouter.ai/api/v1', defaultModel: 'openai/gpt-4o', apiKeyEnv: 'OPENROUTER_API_KEY' },
+  { id: 'ollama', name: 'Ollama（本地）', provider: 'compatible', protocol: 'chat-completions', baseURL: 'http://127.0.0.1:11434/v1', defaultModel: 'qwen3:8b', apiKeyEnv: 'OLLAMA_API_KEY' }
 ];
 
 export const REASONING_EFFORT_OPTIONS: ReasoningEffortOption[] = [
@@ -192,11 +225,40 @@ export function deriveProviderKey(provider: string, baseUrl: string): string {
   return normalizedProvider + '@' + host;
 }
 
+const QUALIFIED_PROVIDER_ID_RE: RegExp = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function parseQualifiedModelId(raw: string): QualifiedModelRef {
+  const trimmed = raw ? raw.trim() : '';
+  if (!trimmed) {
+    return { providerId: '', modelId: '' };
+  }
+  const sep = trimmed.indexOf('::');
+  if (sep > 0 && sep + 2 < trimmed.length) {
+    const providerId = trimmed.slice(0, sep);
+    const modelId = trimmed.slice(sep + 2);
+    if (QUALIFIED_PROVIDER_ID_RE.test(providerId) && modelId.length > 0) {
+      return { providerId: providerId, modelId: modelId };
+    }
+  }
+  return { providerId: '', modelId: trimmed };
+}
+
+export function formatQualifiedModelId(providerId: string, modelId: string): string {
+  const pid = providerId ? providerId.trim() : '';
+  const mid = modelId ? modelId.trim() : '';
+  if (!mid) {
+    return '';
+  }
+  return pid ? pid + '::' + mid : mid;
+}
+
 export function normalizeContextModelId(modelId: string): string {
   const text = modelId.trim().toLowerCase();
   if (!text) { return ''; }
-  const slash = text.lastIndexOf('/');
-  return slash >= 0 ? text.slice(slash + 1) : text;
+  const sep = text.indexOf('::');
+  const bare = sep > 0 && sep + 2 < text.length ? text.slice(sep + 2) : text;
+  const slash = bare.lastIndexOf('/');
+  return slash >= 0 ? bare.slice(slash + 1) : bare;
 }
 
 export function parseContextLimitTokens(value: string | number | undefined): number | undefined {
@@ -311,7 +373,8 @@ export function supportsVisionModelId(modelId: string, provider?: string, protoc
   if (normalizedProvider === 'deepseek' || normalizedProtocol === 'deepseek-harness') {
     return false;
   }
-  const trimmed = (modelId ?? '').trim();
+  const parsed = parseQualifiedModelId(modelId ?? '');
+  const trimmed = parsed.modelId;
   if (!trimmed || SHARED_KNOWN_TEXT_ONLY_MODEL_RE.test(trimmed)) {
     return false;
   }

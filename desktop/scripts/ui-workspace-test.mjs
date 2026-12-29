@@ -98,9 +98,21 @@ async function fixture({ deferRuntime = false, sidebar = false, duplicateRoots =
         if (command === 'list_plugin_governance') return { plugins: [] };
         if (command === 'list_evolution') return { proposals: [], reports: [] };
         if (command === 'dream_maintenance_status') return undefined;
+        if (command === 'rebind_thread_workspace') {
+          const existing = threads.find((thread) => thread.id === args.threadId);
+          if (!existing) throw Error('THREAD_NOT_FOUND');
+          const nextCwd = args.workspacePath ? String(args.workspacePath) : '';
+          if (existing.cwd.toLowerCase() !== nextCwd.toLowerCase()) existing.resumable = false;
+          existing.cwd = nextCwd;
+          existing.updatedAtMs = Date.now();
+          return { ok: true, thread: { ...existing } };
+        }
         if (command === 'run_model_task') {
           if (state.deferTask) await gate('task');
           const existing = threads.find((thread) => thread.id === args.threadId);
+          if (args.unboundProject && existing && existing.cwd) {
+            return { ok: false, error: 'THREAD_WORKSPACE_MISMATCH', plugins: [] };
+          }
           if (!args.unboundProject && existing && existing.cwd.toLowerCase() !== state.root.toLowerCase()) {
             return { ok: false, error: 'THREAD_WORKSPACE_MISMATCH', plugins: [] };
           }
@@ -437,10 +449,10 @@ try {
   console.log('PASS in-flight old workspace reads cannot overwrite the new workspace');
 
   const newTaskSwitch = await fixture({ sidebar: true });
-  // Start on a saved thread (composer shows non-clickable <span>), submit a live turn,
-  // then open/close settings so a full render leaves [data-live-workbench] + <span> in DOM.
-  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').count(), 0,
-    'bound thread does not expose the new-task project picker button');
+  // Start on a saved thread: the composer project button remains clickable so the task's project can be changed.
+  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').count(), 1,
+    'idle bound thread exposes the clickable project picker button');
+  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').isDisabled(), false);
   await submit(newTaskSwitch, 'live turn on saved-a');
   await finished(newTaskSwitch);
   await newTaskSwitch.locator('[data-action="open-settings"]').click();
@@ -448,9 +460,9 @@ try {
   await newTaskSwitch.keyboard.press('Escape');
   await newTaskSwitch.waitForFunction(() => !document.querySelector('[data-settings-dialog]'));
   assert.equal(await newTaskSwitch.locator('[data-live-workbench]').count(), 1);
-  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').count(), 0);
+  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').count(), 1);
 
-  // Clicking "新建任务" takes the live fast path; refreshWorkspaceChrome must swap <span> to <button>.
+  // Clicking "新建任务" takes the live fast path and keeps the clickable composer project button.
   await newTaskSwitch.locator('[data-action="new-task"]').click();
   await newTaskSwitch.waitForSelector('button[data-action="open-project-picker"]:not([disabled])');
   assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').innerText(), 'Saved project A',
@@ -505,8 +517,9 @@ try {
   assert.equal(launched.workspace, 'C:\\projects\\P2');
   assert.equal(launched.args.prompt, 'keep my draft across project switch');
   assert.equal(launched.args.threadId, undefined);
-  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').count(), 0,
-    'once the task binds a thread, composer project control returns to static span');
+  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').count(), 1,
+    'after the task binds a thread, composer project control remains clickable for rebinding');
+  assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').innerText(), 'P2');
 
   // Another "新建任务" defaults to P2 and immediately restores the clickable project picker button.
   await newTaskSwitch.locator('[data-action="new-task"]').click();
@@ -539,12 +552,97 @@ try {
   );
   await newTaskSwitch.locator('[data-action="select-thread"][data-thread-id="saved-a"]').click();
   await newTaskSwitch.waitForFunction(() => document.querySelector('[data-history-title]')?.textContent === 'Saved A');
+  // Sending a follow-up right after returning from a launched unbound task must keep saved-a in Saved project A and avoid THREAD_WORKSPACE_MISMATCH.
+  await submit(newTaskSwitch, 'follow up after launched unbound task');
+  await finished(newTaskSwitch);
+  const followUpAfterLaunched = (await calls(newTaskSwitch, 'run_model_task')).at(-1);
+  assert.equal(followUpAfterLaunched.args.threadId, 'saved-a');
+  assert.equal(followUpAfterLaunched.args.workspacePath, 'C:\\projects\\A');
+  assert.equal(Boolean(followUpAfterLaunched.args.unboundProject), false);
+  assert.equal(
+    await newTaskSwitch.locator('.project-group[data-project-group="project:c:\\\\projects\\\\a"] [data-action="select-thread"][data-thread-id="saved-a"]').count(),
+    1,
+    'saved-a stays inside Saved project A after sending follow-up'
+  );
+  assert.equal(await newTaskSwitch.locator('body').innerText().then((t) => t.includes('THREAD_WORKSPACE_MISMATCH')), false);
+
+  // Creating an unlaunched unbound task (with draft text) and returning to saved-a must also keep saved-a bound.
+  await newTaskSwitch.locator('.project-quick-chat-button[data-action="new-projectless-task"]').click();
+  await newTaskSwitch.waitForFunction(() => document.querySelector('button[data-action="open-project-picker"]')?.textContent === '未绑定项目');
+  await newTaskSwitch.locator('textarea[name="prompt"]').fill('draft unbound message');
+  await newTaskSwitch.locator('[data-action="select-thread"][data-thread-id="saved-a"]').click();
+  await newTaskSwitch.waitForFunction(() => document.querySelector('[data-history-title]')?.textContent === 'Saved A');
+  await submit(newTaskSwitch, 'follow up after draft unbound task');
+  await finished(newTaskSwitch);
+  const followUpAfterDraft = (await calls(newTaskSwitch, 'run_model_task')).at(-1);
+  assert.equal(followUpAfterDraft.args.threadId, 'saved-a');
+  assert.equal(followUpAfterDraft.args.workspacePath, 'C:\\projects\\A');
+  assert.equal(Boolean(followUpAfterDraft.args.unboundProject), false);
+  assert.equal(await newTaskSwitch.locator('body').innerText().then((t) => t.includes('THREAD_WORKSPACE_MISMATCH')), false);
+
+  // Rebind saved-a to P1 via composer project picker, verify it moves under P1 and follow-up uses P1.
+  await newTaskSwitch.locator('button[data-action="open-project-picker"]').click();
+  await newTaskSwitch.waitForSelector('.project-picker-card');
+  await pickerOption('project:c:\\projects\\p1').click();
+  await newTaskSwitch.waitForFunction(() => !document.querySelector('.project-picker-backdrop')
+    && document.querySelector(`.project-group[data-project-group="${CSS.escape('project:c:\\projects\\p1')}"] [data-thread-id="saved-a"]`));
+  assert.equal((await calls(newTaskSwitch, 'rebind_thread_workspace')).at(-1)?.args.workspacePath, 'C:\\projects\\P1');
+  await submit(newTaskSwitch, 'follow up after moving to P1');
+  await finished(newTaskSwitch);
+  const movedToP1Call = (await calls(newTaskSwitch, 'run_model_task')).at(-1);
+  assert.equal(movedToP1Call.args.threadId, 'saved-a');
+  assert.equal(movedToP1Call.args.workspacePath, 'C:\\projects\\P1');
+  assert.equal(Boolean(movedToP1Call.args.unboundProject), false);
+
+  // Rebind saved-a to projectless via sidebar button, verify it moves to 未绑定项目 and follow-up runs unbound.
+  await newTaskSwitch.locator('.project-thread-item[data-key="thread:saved-a"]').hover();
+  await newTaskSwitch.locator('.project-thread-item[data-key="thread:saved-a"] [data-action="change-thread-project"]').click();
+  await newTaskSwitch.waitForSelector('.project-picker-card');
+  await newTaskSwitch.locator('.project-picker-card .project-picker-none').click();
+  await newTaskSwitch.waitForFunction(() => !document.querySelector('.project-picker-backdrop')
+    && document.querySelector('.project-group[data-project-group="__projectless__"] [data-thread-id="saved-a"]'));
+  assert.equal((await calls(newTaskSwitch, 'rebind_thread_workspace')).at(-1)?.args.workspacePath, '');
+  await submit(newTaskSwitch, 'follow up after moving to unbound');
+  await finished(newTaskSwitch);
+  const movedUnboundCall = (await calls(newTaskSwitch, 'run_model_task')).at(-1);
+  assert.equal(movedUnboundCall.args.threadId, 'saved-a');
+  assert.equal(movedUnboundCall.args.unboundProject, true);
+  assert.equal(movedUnboundCall.args.workspacePath, '');
+
+  // Test restoring a legacy bug-corrupted thread (listed in projectlessThreads while cwd still points to C:\projects\A).
+  await newTaskSwitch.evaluate(() => {
+    localStorage.setItem('hmcodex.projectlessThreads.v1', JSON.stringify(['saved-a']));
+    const thread = window.__workspaceTest.threads.find((item) => item.id === 'saved-a');
+    if (thread) thread.cwd = 'C:\\projects\\A';
+  });
+  await newTaskSwitch.reload();
+  await newTaskSwitch.waitForFunction(() => document.querySelector('.project-group[data-project-group="__projectless__"] [data-thread-id="saved-a"]'));
+  await newTaskSwitch.locator('[data-action="select-thread"][data-thread-id="saved-a"]').click();
+  await newTaskSwitch.waitForFunction(() => document.querySelector('[data-history-title]')?.textContent === 'Saved A');
+  await newTaskSwitch.locator('button[data-action="open-project-picker"]').click();
+  await newTaskSwitch.waitForSelector('.project-picker-card');
+  assert.equal(
+    await newTaskSwitch.locator('.project-picker-card .project-picker-last-used').first().innerText().then((t) => t.includes('回到原项目 Saved project A')),
+    true,
+    'picker surfaces original workspace project for legacy bug-corrupted thread'
+  );
+  await newTaskSwitch.locator('.project-picker-card .project-picker-last-used').first().click();
+  await newTaskSwitch.waitForFunction(() => !document.querySelector('.project-picker-backdrop')
+    && document.querySelector(`.project-group[data-project-group="${CSS.escape('project:c:\\projects\\a')}"] [data-thread-id="saved-a"]`));
+  await submit(newTaskSwitch, 'follow up after restoring original project');
+  await finished(newTaskSwitch);
+  const restoredCall = (await calls(newTaskSwitch, 'run_model_task')).at(-1);
+  assert.equal(restoredCall.args.threadId, 'saved-a');
+  assert.equal(restoredCall.args.workspacePath, 'C:\\projects\\A');
+  assert.equal(Boolean(restoredCall.args.unboundProject), false);
+  assert.equal(await newTaskSwitch.locator('body').innerText().then((t) => t.includes('THREAD_WORKSPACE_MISMATCH')), false);
+
   await newTaskSwitch.locator('[data-action="new-task"]').click();
   await newTaskSwitch.waitForSelector('button[data-action="open-project-picker"]:not([disabled])');
   assert.equal(await newTaskSwitch.locator('button[data-action="open-project-picker"]').innerText(), 'Saved project A',
     'switching into a saved project thread restores project inheritance for new-task');
   await newTaskSwitch.close();
-  console.log('PASS new-task restores clickable composer project picker across live fast path and preserves draft across project switches');
+  console.log('PASS unbound->project switch regression, task project rebinding, legacy restoration, and new-task picker');
   }
   assert.deepEqual(errors, []);
 } finally {

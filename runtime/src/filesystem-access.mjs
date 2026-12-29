@@ -108,8 +108,15 @@ export const resolveAuthorizedPath = async (value, {
     if (forWrite && !metadata.isFile()) fail('SAFETY_PATH_INVALID');
     absolutePath = preferMappedPath(await realpathImpl(lexical));
   } else {
-    parent = preferMappedPath(await realpathImpl(dirname(lexical)));
-    if (!(await statImpl(parent)).isDirectory()) fail('SAFETY_WORKSPACE_PARENT_NOT_FOUND');
+    try {
+      parent = preferMappedPath(await realpathImpl(dirname(lexical)));
+      if (!(await statImpl(parent)).isDirectory()) fail('SAFETY_WORKSPACE_PARENT_NOT_FOUND');
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+        fail('SAFETY_WORKSPACE_PARENT_NOT_FOUND');
+      }
+      throw error;
+    }
     absolutePath = resolve(parent, basename(lexical));
   }
   rejectSpecialPath(absolutePath);

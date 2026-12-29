@@ -53,12 +53,19 @@ function sleepCatalogMs(ms: number): Promise<void> {
 export async function fetchModelCatalog(
   baseUrl: string,
   key: string,
-  sessionHeader: string = ''
+  sessionHeader: string = '',
+  provider: string = ''
 ): Promise<string[]> {
-  const endpoint = validateModelEndpoint(baseUrl).replace(/\/(chat\/completions|responses)$/, '/models');
+  const isAnthropic = provider.trim().toLowerCase() === 'anthropic' || baseUrl.trim().endsWith('/messages');
+  const endpoint = validateModelEndpoint(baseUrl).replace(/\/(chat\/completions|responses|messages)$/, '/models');
   const headers: Record<string, string> = { 'Accept': 'application/json' };
   if (key) {
-    headers['Authorization'] = 'Bearer ' + key;
+    if (isAnthropic) {
+      headers['x-api-key'] = key;
+      headers['anthropic-version'] = '2023-06-01';
+    } else {
+      headers['Authorization'] = 'Bearer ' + key;
+    }
   }
   const cleanSession = sessionHeader.trim();
   if (cleanSession) {

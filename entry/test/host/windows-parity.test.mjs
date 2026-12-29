@@ -294,3 +294,62 @@ test('LocalWorkspace binds directly to accessible sourcePath, skips ignored dirs
     await rm(srcDir, { recursive: true, force: true });
   }
 });
+
+test('LocalModelTransport retries cleanly on split spaced DSML parameter leak without emitting markup', async () => {
+  const { LocalWorkspace } = loadArkTS('services/LocalWorkspace');
+  const { LocalModelTransport } = loadArkTS('services/LocalModelTransport');
+  const { SessionEventKind } = loadArkTS('models/CodexTypes');
+  const filesDir = await mkdtemp(join(tmpdir(), 'dda-dsml-'));
+  let round = 0;
+  const server = http.createServer((req, res) => {
+    round++;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    if (round === 1) {
+      res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { content: '</ | DS' } }] }) + '\n\n');
+      res.write('data: ' + JSON.stringify({
+        choices: [{
+          index: 0,
+          delta: { content: 'ML | parameter name="nonGoals">["x"]</ | DSML | parameter>' },
+          finish_reason: 'stop'
+        }]
+      }) + '\n\n');
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+    res.write('data: ' + JSON.stringify({
+      choices: [{ index: 0, delta: { content: '干净的重试结果。' }, finish_reason: 'stop' }]
+    }) + '\n\n');
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const port = server.address().port;
+    const workspace = new LocalWorkspace({ filesDir });
+    await workspace.initialize();
+    const transport = new LocalModelTransport(workspace);
+    const events = [];
+    await transport.connect(ev => events.push(ev));
+    const threadId = await transport.startThread();
+    transport.configure({
+      baseUrl: `http://127.0.0.1:${port}/v1/chat/completions`,
+      model: 'deepseek-v4.1-flash',
+      apiKey: 'sk-test',
+      accessMode: 'FULL_ACCESS',
+      contextLimitTokens: 128000
+    });
+    transport.prepareTurn([], '', []);
+    await transport.sendTurn(threadId, '生成胶片大纲');
+    assert.equal(round, 2);
+    const emittedText = events
+      .filter(e => e.kind === SessionEventKind.AssistantDelta)
+      .map(e => e.text)
+      .join('');
+    assert.equal(emittedText, '干净的重试结果。');
+    assert.equal(emittedText.includes('DSML'), false);
+  } finally {
+    server.close();
+    await rm(filesDir, { recursive: true, force: true });
+  }
+});

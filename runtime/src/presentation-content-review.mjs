@@ -27,6 +27,7 @@ const STRUCTURED_VISUAL_LAYOUTS = new Set([
   'topology',
   'flowchart',
   'sequence',
+  'freeform',
   'diagram',
   'chart',
   'roadmap',
@@ -48,7 +49,35 @@ export const HOLLOW_BUZZWORD_PATTERNS = Object.freeze([
   /高质量发展|价值最大化|生态共建|全面落地|持续优化|提质增效|降本增效/gu
 ]);
 
-const CONCRETE_MECHANISM_OR_METRIC_RE = /(?:\d+(?:\.\d+)?\s*(?:%|ms|s|秒|分钟|小时|天|周|月|年|万|千万|亿|倍|x|HC|人|项|条|个|级|MB|GB|QPS|TPS)|[<>≤≥]=?\s*\d+|P\d{2}|SLA|SLO|RPO|RTO|ROI|TCO|RBAC|ABAC|OAuth|mTLS|TEE|KMS|API|SDK|JSON|SQL|RPC|MCP|L[0-4]|S[0-4]|P[1-5]|[a-z0-9_-]+\.[a-z]{2,4})/iu;
+const CONCRETE_MECHANISM_OR_METRIC_RE = /(?:\d+(?:\.\d+)?\s*(?:%|ms|s|秒|分钟|小时|天|周|月|年|万|千万|亿|倍|x|HC|人|项|条|个|级|MB|GB|KB|QPS|TPS)|[<>≤≥]=?\s*\d+|P\d{2}|SLA|SLO|RPO|RTO|ROI|TCO|RBAC|ABAC|OAuth|mTLS|TEE|REE|KMS|HSM|SLB|DMQ|TLS|API|SDK|JSON|SQL|RPC|MCP|L[0-4]|S[0-4]|P[1-5]|[a-z0-9_-]+\.[a-z]{2,4})/iu;
+
+export const SLIDE_PLACEHOLDER_RE = /(?:[（(\[【]\s*(?:待补充|待填写|待完善|待确认|待定|此处补充|补充说明)[^）)\]】]*[）)\]】]|(?:^|[\s：:|/])(?:待补充|待填写|此处填写|TBD|TODO)(?=$|[\s，。；、）)\]】|/])|\bXX+%|\bXXX+\b)/iu;
+
+export const VAGUE_HIGH_LEVEL_CLAIM_RE = /(?:进一步(?:优化|提升|完善|加强|推进|深化)|大幅(?:提升|降低|改善|缩短|减少)|显著(?:提升|增强|降低|改善)|全面(?:加强|保障|优化|完善|支撑)|持续(?:完善|加强|推进|提升)|有效(?:提升|解决|保障|降低)|不断(?:完善|提升|优化)|若干(?:场景|模块|问题|指标)|相关(?:模块|系统|团队|指标))/gu;
+
+export const VAGUE_RISK_FALLBACK_RE = /^(?:加强(?:沟通|协同|跨部门协同|管理|监控|测试|评审|培训|保障)|持续(?:监控|跟进|优化|观察|关注)|做好(?:预案|测试|备份|沟通|保障|监控)|及时(?:处理|跟进|排查|响应|沟通)|制定(?:应急)?预案|定期(?:巡检|复盘|评审))[。！.]?$/iu;
+
+export const CONCRETE_ARCHITECTURAL_MECHANISM_RE = /(?:拆分|解耦|无状态|主备|旁路|网关|控制面|数据面|中继|飞地|机密区|沙箱|白名单|黑名单|限流|熔断|回切|回退|回滚|灰度|双跑|双签|验签|盲签|证书链|度量|哈希|缓存|队列|异步|批量|单向|只读|零落盘|算完即删|隔离|租约|策略引擎|核销|回执|开关|协议|接口|字段|摘流|私钥|公钥)/u;
+
+export function findVagueHighLevelPhrases(text) {
+  const source = String(text ?? '');
+  if (!source.trim()) return [];
+  const hits = [];
+  VAGUE_HIGH_LEVEL_CLAIM_RE.lastIndex = 0;
+  let m;
+  while ((m = VAGUE_HIGH_LEVEL_CLAIM_RE.exec(source)) !== null) {
+    hits.push(m[0]);
+    if (hits.length >= 24) return hits;
+  }
+  return hits;
+}
+
+export function hasExecutiveGranularity(text) {
+  const source = String(text ?? '');
+  if (!source.trim()) return false;
+  if (hasConcreteAnchor(source)) return true;
+  return CONCRETE_ARCHITECTURAL_MECHANISM_RE.test(source) && findVagueHighLevelPhrases(source).length <= 1;
+}
 
 const STRAWMAN_LEGACY_RE = /(?:传统|现状|旧|原有|手工|人工|触控|上一代|静态|单点|旧时代|legacy|as-is|before|manual|old|status\s+quo)/iu;
 const STRAWMAN_NEW_RE = /(?:新方案|目标方案|本方案|智能体|新一代|AI|自动化|升级后|proposed|target|to-be|new|agentic)/iu;
@@ -104,15 +133,24 @@ export function jaccardBigrams(a, b) {
   return union > 0 ? inter / union : 0;
 }
 
+const BLOCK_DIAGRAM_LAYOUTS = new Set([
+  'architecture',
+  'topology',
+  'flowchart',
+  'sequence',
+  'freeform',
+  'diagram',
+  'composite'
+]);
+
 const ARCHETYPE_RECOMMENDED_SPINES = Object.freeze({
   technical: [
-    'Executive Summary（核心结论 + 3–4 支柱 + 拍板诉求）',
-    '业务痛点、硬约束与不做代价',
-    '现状根因拆解（而非现象罗列）',
-    '候选方案 A/B/C 硬对比与选型结论（comparison / table）',
-    '目标架构与核心热路径机制（architecture / sequence / flowchart）',
-    '迁移灰度、兼容性/性能代价与风险熔断（two-column / matrix）',
-    '验收标准、核心指标与关键拍板（metrics / summary，华为风格不含实施计划）'
+    '问题定义、硬约束与关键指标基线（不讲背景故事，直给边界与定量口径）',
+    '候选技术路线 A/B/C 硬对比与选型结论（table / comparison）',
+    '总体架构框图（architecture / topology，白底黑框分层 + 核心链路）',
+    '核心链路 / 状态机 / 协议时序框图（flowchart / sequence / composite）',
+    '关键机制、性能开销与边界取舍（Non-Goals / 代价表）',
+    '异常回退阈值、熔断机制与验收指标（metrics / table，华为风格不含实施计划）'
   ],
   'sp-bp': [
     'Executive Summary（战略定调 + 3–4 支柱 + 拍板项）',
@@ -156,6 +194,26 @@ export function planPresentationStoryline(rawPlan = {}) {
   const audience = clip(input.audience, 160);
   const decisionAsk = clip(input.decisionAsk, 260);
   const coreTension = clip(input.coreTension, 320);
+  const userBrief = clip(input.userBrief, 1200);
+  const openQuestions = Array.isArray(input.openQuestions)
+    ? input.openQuestions
+        .slice(0, 6)
+        .map((q) => {
+          if (typeof q === 'string') {
+            const topic = clip(q, 220);
+            return topic ? { topic, whyItMatters: '', hypothesis: '' } : null;
+          }
+          if (!q || typeof q !== 'object') return null;
+          const topic = clip(q.topic ?? q.question ?? q.title, 220);
+          if (!topic) return null;
+          return {
+            topic,
+            whyItMatters: clip(q.whyItMatters ?? q.reason, 160),
+            hypothesis: clip(q.hypothesis ?? q.defaultOption ?? q.suggestion, 180)
+          };
+        })
+        .filter(Boolean)
+    : [];
 
   const optionsCompared = Array.isArray(input.optionsCompared)
     ? input.optionsCompared
@@ -230,12 +288,25 @@ export function planPresentationStoryline(rawPlan = {}) {
 
   const isSubstantiveProposal = proposalType !== 'general' && slides.length >= 6;
   const isLongProposal = proposalType !== 'general' && slides.length >= 8;
+  if (proposalType !== 'general' && slides.length > 0 && slides.length < 5) {
+    addIssue(
+      'blocking',
+      'STORYLINE_TOO_SIMPLISTIC',
+      `当前大纲仅 ${slides.length} 页，过于简陋，无法完整承载方案的痛点基线、选型对比表、架构/流程/交互方案图与量化验收口径；请先通过 user.clarify 继续追问并扩充至至少 5 页后再生成。`
+    );
+  }
 
-  if (!coreTension || coreTension.length < 12) {
+  if (proposalType !== 'technical' && (!coreTension || coreTension.length < 12)) {
     addIssue(
       isSubstantiveProposal ? 'blocking' : 'advisory',
       'STORYLINE_EMPTY_TENSION',
       'coreTension 缺失或过于笼统；请用 1–2 句话点明「本质矛盾与不做的硬代价」，避免写成泛泛背景。'
+    );
+  } else if (proposalType === 'technical' && (!coreTension || coreTension.length < 10)) {
+    addIssue(
+      'advisory',
+      'STORYLINE_EMPTY_TENSION',
+      '建议用 1 句话写明「待解决的工程瓶颈与硬约束」（技术方案无需铺垫故事，直接定义问题边界即可）。'
     );
   }
   if (isSubstantiveProposal && !decisionAsk) {
@@ -325,19 +396,33 @@ export function planPresentationStoryline(rawPlan = {}) {
     }
   }
 
-  // Executive Summary check
+  // Executive Summary check (technical decks may open directly with problem/architecture/overview frame)
   if (isLongProposal) {
     const hasEarlyExecSummary = slides.slice(0, 4).some((s) =>
       s.layout === 'executive-summary'
-      || /(?:一页总览|执行摘要|核心结论|总览|executive\s+summary)/iu.test(`${s.kicker} ${s.actionTitle}`)
+      || (proposalType === 'technical' && ['architecture', 'topology', 'composite', 'two-column', 'table'].includes(s.layout))
+      || /(?:一页总览|执行摘要|核心结论|总览|问题定义|硬约束|总体架构|executive\s+summary)/iu.test(`${s.kicker} ${s.actionTitle}`)
     );
     if (!hasEarlyExecSummary) {
       addIssue(
         'advisory',
         'STORYLINE_MISSING_EXEC_SUMMARY',
-        '建议在前 4 页内设置一页 layout="executive-summary"（核心结论 + 3–4 支柱 + 拍板条），让决策者 30 秒看懂全局。'
+        proposalType === 'technical'
+          ? '建议在前 4 页内放置「问题定义/硬约束」或「总体架构/一页总览」页，让评审直入主题。'
+          : '建议在前 4 页内设置一页 layout="executive-summary"（核心结论 + 3–4 支柱 + 拍板条），让决策者 30 秒看懂全局。'
       );
     }
+  }
+
+  // Block-diagram density check for technical decks (engineering specs favor框图 over narrative prose)
+  const contentSlidesForDiag = slides.filter((s) => !['cover', 'section', 'agenda', 'sources', 'summary'].includes(s.layout));
+  const diagramCount = contentSlidesForDiag.filter((s) => BLOCK_DIAGRAM_LAYOUTS.has(s.layout)).length;
+  if (proposalType === 'technical' && slides.length >= 5 && contentSlidesForDiag.length >= 3 && diagramCount / contentSlidesForDiag.length < 0.4) {
+    addIssue(
+      'advisory',
+      'STORYLINE_LOW_DIAGRAM_RATIO',
+      `技术方案正文共 ${contentSlidesForDiag.length} 页，仅规划了 ${diagramCount} 页框图/组合框图（${Math.round((diagramCount / contentSlidesForDiag.length) * 100)}%）；建议提升至 >=40%–50%（architecture / topology / flowchart / sequence / composite），少写铺垫叙述、多用框图讲清机制与边界。`
+    );
   }
 
   // Visual diversity check
@@ -365,6 +450,25 @@ export function planPresentationStoryline(rawPlan = {}) {
 
   // Slide-by-slide horizontal storyline lint
   let hollowSlideCount = 0;
+  let highLevelSlideCount = 0;
+  let placeholderHitText = '';
+  const allTextToScanPlaceholder = [
+    title, coreTension, decisionAsk,
+    ...optionsCompared.flatMap((o) => [o.name, o.summary, o.pros, o.cons]),
+    ...nonGoals,
+    ...risks.flatMap((r) => [r.risk, r.trigger, r.fallback]),
+    ...evidenceLedger.flatMap((e) => [e.claim, e.value, e.sourceRef]),
+    ...slides.flatMap((s) => [s.kicker, s.actionTitle, s.claim, s.proof])
+  ].filter(Boolean).join(' ');
+  const placeholderMatch = SLIDE_PLACEHOLDER_RE.exec(allTextToScanPlaceholder);
+  if (placeholderMatch) {
+    placeholderHitText = placeholderMatch[0];
+    addIssue(
+      'blocking',
+      'STORYLINE_PLACEHOLDER_CONTENT',
+      `大纲包含未补齐占位符「${placeholderHitText}」；请先通过 user.clarify 向用户追问真实基线/交付数据，或从工作区/联网证据中核实，严禁带占位符生成胶片。`
+    );
+  }
   for (let i = 0; i < slides.length; i += 1) {
     const s = slides[i];
     const isStructuralChrome = ['cover', 'section', 'agenda', 'sources'].includes(s.layout);
@@ -397,6 +501,18 @@ export function planPresentationStoryline(rawPlan = {}) {
           s.slide
         );
       }
+      const vagueHits = findVagueHighLevelPhrases(combined);
+      if (proposalType !== 'general' && vagueHits.length >= 1 && !hasExecutiveGranularity(combined)) {
+        highLevelSlideCount += 1;
+        if (highLevelSlideCount <= 2) {
+          addIssue(
+            'advisory',
+            'STORYLINE_TOO_HIGH_LEVEL',
+            `第 ${s.slide} 页表述偏虚/太 high（含「${[...new Set(vagueHits)].slice(0, 3).join('、')}」），缺少具体机制、边界取舍或量化指标，建议追问细节后再展开。`,
+            s.slide
+          );
+        }
+      }
       if (isHuaweiStyle && !exemptHuaweiImplPlan && (IMPLEMENTATION_PLAN_SLIDE_RE.test(`${s.kicker} ${s.actionTitle}`) || (theme && HUAWEI_THEME_IDS.has(theme) && s.layout === 'roadmap'))) {
         addIssue(
           'advisory',
@@ -418,6 +534,14 @@ export function planPresentationStoryline(rawPlan = {}) {
       }
     }
   }
+  const vagueFallbackRisk = risks.find((r) => r.fallback && VAGUE_RISK_FALLBACK_RE.test(r.fallback.trim()));
+  if (vagueFallbackRisk) {
+    addIssue(
+      'advisory',
+      'STORYLINE_VAGUE_RISK_FALLBACK',
+      `风险「${vagueFallbackRisk.risk}」的应对措施「${vagueFallbackRisk.fallback}」过于空泛，请改为具体触发阈值 + 自动熔断/人工回切预案。`
+    );
+  }
   if (hollowSlideCount >= 3) {
     addIssue(
       'blocking',
@@ -425,6 +549,106 @@ export function planPresentationStoryline(rawPlan = {}) {
       `整套大纲有 ${hollowSlideCount} 页堆砌空洞套话且无机制/数据锚点，必须先落地具体方案细节再编译胶片。`
     );
   }
+  if (slides.length === 0 || highLevelSlideCount >= 3) {
+    addIssue(
+      slides.length === 0 ? 'advisory' : 'blocking',
+      'STORYLINE_TOO_HIGH_LEVEL',
+      slides.length === 0
+        ? '当前处于简报拆解阶段（尚无分页大纲），建议先通过 user.clarify 将汇报对象、现网基线、方案路线与边界红线问透，再锁定 Action Title 骨架。'
+        : `整套大纲有 ${highLevelSlideCount} 页表述过于 high-level，缺少具体机制、边界或量化锚点，请先追问展开关键细节再编译胶片。`
+    );
+  }
+
+  // Build structured detailGaps[] for interactive unpacking via user.clarify
+  const detailGaps = [];
+  const tbdEvidenceCount = evidenceLedger.filter((e) => e.sourceType === 'tbd_calibrate').length;
+  const bodySlidesForBaseline = slides.filter((s) => !['cover', 'section', 'agenda', 'sources'].includes(s.layout));
+  const lacksConcreteBaseline = (['review-plan', 'sp-bp', 'technical'].includes(proposalType))
+    && (evidenceLedger.length === 0 || (tbdEvidenceCount / Math.max(1, evidenceLedger.length) > 0.5))
+    && (bodySlidesForBaseline.length === 0 || bodySlidesForBaseline.filter((s) => hasConcreteAnchor(`${s.actionTitle} ${s.claim} ${s.proof}`)).length < 2);
+  if (placeholderHitText || lacksConcreteBaseline) {
+    detailGaps.push({
+      dimension: 'placeholder_or_missing_baseline',
+      severity: placeholderHitText ? 'high' : (slides.length === 0 ? 'high' : 'medium'),
+      label: placeholderHitText ? `存在未填占位符（${placeholderHitText}）` : '缺少现网真实基线与量化痛点数据',
+      promptHint: '现网已上线能力/今年已完成交付项、核心痛点指标（如时延/故障止损耗时/并发/漏检率），以及哪些属于未完成结转项？',
+      exampleHypothesis: '例如假设现网单集群承载导致升级风险、关键链路目标 SLA ≥ 99.95%（如有真实数值请直接给出，否则标 [待校准]）'
+    });
+  }
+  if (!audience || !decisionAsk || decisionAsk.length < 10) {
+    detailGaps.push({
+      dimension: 'audience_and_decision_ask',
+      severity: slides.length === 0 || isSubstantiveProposal ? 'high' : 'medium',
+      label: '汇报对象或拍板诉求不够具体',
+      promptHint: '本次汇报给哪位决策者（如 CTO / AT 评审会 / 业务一号位 / 客户 CIO）？希望现场拍板什么（批准哪条路线、多少预算/HC、授权哪条试点或确认不做边界）？',
+      exampleHypothesis: '例如面向技术评审委员会，核心拍板「批准目标拆分路线与 1–2 个高敏场景灰度试点」'
+    });
+  }
+  const selectedOption = optionsCompared.find((o) => o.selected);
+  const looksLikeStrawman = optionsCompared.length === 2
+    && ((STRAWMAN_LEGACY_RE.test(optionsCompared[0].name) && STRAWMAN_NEW_RE.test(optionsCompared[1].name))
+      || (STRAWMAN_LEGACY_RE.test(optionsCompared[1].name) && STRAWMAN_NEW_RE.test(optionsCompared[0].name)))
+    && !optionsCompared.some((o) => GENUINE_OPTION_NAME_RE.test(o.name));
+  if (
+    (['technical', 'sp-bp', 'client-solution'].includes(proposalType))
+    && (optionsCompared.length < 2 || looksLikeStrawman || (selectedOption && (!selectedOption.cons || selectedOption.cons.length < 6)))
+  ) {
+    detailGaps.push({
+      dimension: 'competing_options_and_tradeoffs',
+      severity: slides.length === 0 || requiresOptions ? 'high' : 'medium',
+      label: '缺少真实候选路线对比或推荐方案硬代价',
+      promptHint: '除了主推方案外，决策者最可能反问的备选路线是什么（如渐进旁路 vs 全量重构 vs 商业外采）？主推方案必须诚实承担什么代价（运维/时延/双跑周期）？',
+      exampleHypothesis: '例如对比「方案A 局部插件改造 / 方案B 渐进解耦（推荐）/ 方案C 推倒重来或外采」'
+    });
+  }
+  if (slides.length === 0 || highLevelSlideCount >= 2 || hollowSlideCount >= 2) {
+    detailGaps.push({
+      dimension: 'mechanism_granularity',
+      severity: slides.length === 0 || highLevelSlideCount >= 3 || hollowSlideCount >= 3 ? 'high' : 'medium',
+      label: '核心机制颗粒度偏虚（太 high）',
+      promptHint: '每项核心改造要讲到什么工程颗粒度（如控制面 vs 数据面拆分、密钥隔离/协议增量开销、具体接口/状态流转、与上下游依赖边界）？',
+      exampleHypothesis: '例如按「现网痛点根因 → 改造机制与状态边界 → 开销/兼容性 → 切换底线 → 验收方式」五要素展开'
+    });
+  }
+  if (nonGoals.length === 0 || risks.length === 0 || Boolean(vagueFallbackRisk)) {
+    detailGaps.push({
+      dimension: 'boundaries_and_redlines',
+      severity: isSubstantiveProposal ? 'high' : 'medium',
+      label: '缺少明确不做清单（Non-Goals）或可执行的熔断回退底线',
+      promptHint: '本期明确不做什么（避免领导质疑范围失控）？上线或灰度遇到哪类具体异常阈值时触发回退/熔断/人工切换？',
+      exampleHypothesis: '例如明确「本期不替换底层基础设施 / 不新建重型账本」，异常时按场景开关秒级回切基线'
+    });
+  }
+  const hasDiagramHierarchyDetail = /(?:分层|子系统|域|模块划分|流程图|架构图|交互图|时序|调用链|状态机|分支|数据表|对比表)/iu.test(
+    [userBrief, coreTension, ...slides.flatMap((s) => [s.actionTitle, s.claim, s.proof, s.layout])].join(' ')
+  );
+  if (['technical', 'sp-bp', 'client-solution'].includes(proposalType) && (!hasDiagramHierarchyDetail || slides.length === 0)) {
+    detailGaps.push({
+      dimension: 'diagram_and_flow_hierarchy',
+      severity: 'high',
+      label: '缺少方案图分层结构（架构域/模块、流程分支、交互链路或对比表维度）',
+      promptHint: '请明确：架构分哪几层、每层包含哪些业务域/子系统及内部小模块？核心流程有哪些判断与异常回退分支？关键组件间有哪些时序调用？需要哪些对比/参数表格？',
+      exampleHypothesis: '例如架构图按「接入层/控制面/数据面」用大框套子模块小框，流程图补充成功与熔断分支，交互图补充参与方域分组与调用步序'
+    });
+  }
+
+  const highGapCount = detailGaps.filter((g) => g.severity === 'high').length;
+  const granularityScore = Math.max(
+    0,
+    Math.min(
+      100,
+      100
+        - (slides.length === 0 ? 35 : 0)
+        - highLevelSlideCount * 15
+        - hollowSlideCount * 14
+        - (placeholderHitText ? 25 : 0)
+        - (vagueFallbackRisk ? 10 : 0)
+        - highGapCount * 8
+    )
+  );
+  const needsDetailUnpacking = slides.length === 0
+    || openQuestions.length > 0
+    || detailGaps.some((g) => g.severity === 'high');
 
   const blockingCount = issues.filter((i) => i.severity === 'blocking').length;
   const advisoryCount = issues.length - blockingCount;
@@ -447,15 +671,65 @@ export function planPresentationStoryline(rawPlan = {}) {
       ? `- **备选路径对比**：${optionsCompared.map((o) => `${o.selected ? '★ ' : ''}${o.name}（优：${o.pros || '—'}；代价：${o.cons || '—'}）`).join(' | ')}`
       : '',
     nonGoals.length > 0 ? `- **明确不做（Non-Goals）**：${nonGoals.join('；')}` : '',
-    '',
-    '| 页号 | 章节 | 观点句标题（Action Title） | 核心论据/数据 | 拟用版式 |',
-    '|---:|---|---|---|---|',
-    ...tableRows
+    ...(slides.length > 0 ? [
+      '',
+      '| 页号 | 章节 | 观点句标题（Action Title） | 核心论据/数据 | 拟用版式 |',
+      '|---:|---|---|---|---|',
+      ...tableRows
+    ] : ['', userBrief ? `- **当前简报**：${clip(userBrief, 360)}` : '- *尚未锁定分页大纲，请先展开下列关键细节后再生成。*'])
   ].filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''));
+
+  // Synthesize ready-to-ask interactiveClarification for user.clarify (<= 1800 chars)
+  const promptItems = [];
+  for (const oq of openQuestions.slice(0, 4)) {
+    const suffix = oq.hypothesis ? `（参考假设：${clip(oq.hypothesis, 100)}）` : '';
+    promptItems.push(`${promptItems.length + 1}. **${clip(oq.topic, 120)}**${oq.whyItMatters ? ` — ${clip(oq.whyItMatters, 80)}` : ''}${suffix}`);
+  }
+  for (const gap of detailGaps) {
+    if (promptItems.length >= 4) break;
+    promptItems.push(`${promptItems.length + 1}. **${gap.label}**：${clip(gap.promptHint, 130)}（${clip(gap.exampleHypothesis, 90)}）`);
+  }
+  const compactSpine = slides.length > 0
+    ? slides.slice(0, 12).map((s) => `P${s.slide} ${clip(s.actionTitle, 42)}`).join(' → ')
+    : '';
+  const questionHeader = slides.length === 0
+    ? `为了把《${title}》写到领导评审级深度（避免空话或“待补充”占位），先向你对齐 ${promptItems.length || 3} 个关键细节：`
+    : (needsDetailUnpacking
+        ? `《${title}》当前大纲骨架（${slides.length} 页）还有几处关键细节偏 high 或待落地，补齐后我再锁稿生成：`
+        : `《${title}》大纲骨架已就绪（${slides.length} 页），生成胶片前请你快速确认：`);
+  const questionParts = [
+    questionHeader,
+    compactSpine ? `\n拟定主线：${clip(compactSpine, 520)}` : '',
+    promptItems.length > 0 ? `\n${promptItems.join('\n')}` : '',
+    '\n请直接在下方输入框补充具体细节（哪怕几句口语关键事实/数据即可，我来整理成汇报口径），或点击下方快捷选项：'
+  ].filter(Boolean);
+  const clarifyQuestion = questionParts.join('\n').slice(0, 1800);
+
+  const readyToCompile = slides.length >= 6 && blockingCount === 0 && !detailGaps.some((g) => g.dimension === 'placeholder_or_missing_baseline');
+  const clarifyOptions = readyToCompile
+    ? [
+        '(推荐) 确认按此大纲与取舍口径生成胶片',
+        '大纲方向可行，但继续追问我各模块架构分层、流程分支与切换红线细节',
+        '强化方案选型表与ROI/资源投入对比，面向高层拍板决策收敛',
+        '精简主稿至10页核心架构机制，协议与细则下沉附录备查'
+      ]
+    : [
+        '(推荐) 继续逐项追问我架构模块分层、核心流程分支、交互链路与量化指标，把细节全部挖透再生成',
+        '我先补充业务痛点与总体架构模块，后续核心流程、交互链路与指标表格请继续追问我',
+        '按华为技术设计方案标准逐轮对齐：痛点基线 → 选型对比表 → 架构/流程/交互方案图 → 验收指标',
+        '先基于已有信息梳理缺失细节清单与追问提纲，暂不生成简陋初稿'
+      ];
 
   return {
     status,
     score,
+    granularityScore,
+    needsDetailUnpacking,
+    detailGaps,
+    interactiveClarification: {
+      question: clarifyQuestion,
+      options: clarifyOptions
+    },
     proposalType,
     recommendedSpine: ARCHETYPE_RECOMMENDED_SPINES[proposalType] || ARCHETYPE_RECOMMENDED_SPINES.general,
     blockingCount,
@@ -469,6 +743,8 @@ export function planPresentationStoryline(rawPlan = {}) {
       audience,
       decisionAsk,
       coreTension,
+      userBrief,
+      openQuestions,
       optionsCompared,
       nonGoals,
       risks,
@@ -499,6 +775,8 @@ const slideContentText = (slide) => [
   slide.leftHeading,
   slide.rightHeading,
   ...(slide.bullets || []),
+  ...(slide.topBullets || []),
+  ...(slide.bottomBullets || []),
   ...(slide.takeaways || []),
   ...(slide.cards || []).map((c) => [c.title, c.body, ...(c.bullets || [])].filter(Boolean).join(' ')),
   ...(slide.pillars || []).map((p) => [p.title, p.metric, p.detail, ...(p.bullets || [])].filter(Boolean).join(' ')),
@@ -590,11 +868,20 @@ export function buildDeckNarrativeDigest(deck, { layoutAudit, proposalType = '',
     if (Array.isArray(s.stages) && s.stages.length) {
       parts.push(`topology=[${s.stages.map((st) => st.title).join(' -> ')}] edges=${(s.edges || []).length}${s.bottomBar ? ` +bottom(${s.bottomBar.title})` : ''}`);
     }
+    if (Array.isArray(s.elements) && s.elements.length) {
+      parts.push(`freeformElements=[${s.elements.slice(0, 8).map((el) => `${el.id}:${el.shape}${el.label ? `(${clip(el.label, 18)})` : ''}`).join(', ')}] edges=${(s.edges || []).length}`);
+    }
     if (Array.isArray(s.steps) && s.steps.length) {
       parts.push(`steps=[${s.steps.map((st) => `${st.title}:${clip(st.detail, 50)}`).join(' -> ')}]`);
     }
     if (Array.isArray(s.bullets) && s.bullets.length) {
       parts.push(`bullets=[${s.bullets.slice(0, 5).map((b) => clip(b, 80)).join(' ; ')}]`);
+    }
+    if (Array.isArray(s.topBullets) && s.topBullets.length) {
+      parts.push(`topBullets=[${s.topBullets.slice(0, 4).map((b) => clip(b, 80)).join(' ; ')}]`);
+    }
+    if (Array.isArray(s.bottomBullets) && s.bottomBullets.length) {
+      parts.push(`bottomBullets=[${s.bottomBullets.slice(0, 4).map((b) => clip(b, 80)).join(' ; ')}]`);
     }
     if (Array.isArray(s.takeaways) && s.takeaways.length) {
       parts.push(`takeaways=[${s.takeaways.map((t) => clip(t, 80)).join(' ; ')}]`);
@@ -632,6 +919,7 @@ export function computeDeterministicContentDiagnostics(deck, { proposalType = ''
   const bodySlides = slides.filter((s) => !['cover', 'section', 'agenda', 'sources'].includes(s.layout));
 
   // 1. Hollow buzzword check per slide
+  let highLevelCount = 0;
   for (const s of bodySlides) {
     const text = slideContentText(s);
     const buzz = findHollowBuzzwords(text);
@@ -643,6 +931,48 @@ export function computeDeterministicContentDiagnostics(deck, { proposalType = ''
         issue: `第 ${s.index} 页包含多处空洞口号词（${[...new Set(buzz)].slice(0, 4).join('、')}），缺少具体机制、责任方或量化指标支撑。`,
         suggestedPatch: `用 presentation.patch update_slide 将第 ${s.index} 页空话替换为「机制/动作 + 约束条件 + 量化结果」。`
       });
+    }
+    // 1b. Visible slide placeholder leakage (preserve [待校准] honesty markers)
+    const placeholderHit = SLIDE_PLACEHOLDER_RE.exec(text);
+    if (placeholderHit) {
+      findings.push({
+        slide: s.index,
+        severity: 'high',
+        category: 'placeholder',
+        issue: `第 ${s.index} 页正文残留未填占位符「${placeholderHit[0]}」，不宜直接呈给领导评审。`,
+        suggestedPatch: `先通过 user.clarify 向用户追问真实基线/交付数据，或从工作区/联网核实后用 presentation.patch 替换该占位符。`
+      });
+    }
+    // 1c. High-level abstract / granularity deficit
+    const vagueHits = findVagueHighLevelPhrases(text);
+    if (
+      ['bullets', 'two-column', 'cards', 'executive-summary', 'table'].includes(s.layout)
+      && vagueHits.length >= 2
+      && !hasExecutiveGranularity(text)
+    ) {
+      highLevelCount += 1;
+      findings.push({
+        slide: s.index,
+        severity: highLevelCount >= 2 ? 'high' : 'medium',
+        category: 'granularity',
+        issue: `第 ${s.index} 页内容偏虚/太 high（含「${[...new Set(vagueHits)].slice(0, 3).join('、')}」），缺少具体机制、边界取舍或量化锚点。`,
+        suggestedPatch: `拆解到领导可拍板的工程颗粒度：现网具体瓶颈 -> 核心机制/状态解耦/协议代价 -> 边界取舍 -> 触发阈值与回退底线。`
+      });
+    }
+    // 1d. Vague risk / fallback hand-waving
+    if (/(?:风险|预案|应对|缓解|回退|容灾|risk|mitigat)/iu.test(text) && Array.isArray(s.rows)) {
+      const vagueRow = s.rows.find((row) =>
+        Array.isArray(row) && row.some((cell) => VAGUE_RISK_FALLBACK_RE.test(String(cell ?? '').trim()))
+      );
+      if (vagueRow) {
+        findings.push({
+          slide: s.index,
+          severity: 'medium',
+          category: 'tradeoffs',
+          issue: `第 ${s.index} 页风险应对表存在空泛措辞（如“加强协同/持续监控”），缺少可执行的触发阈值与回退/熔断动作。`,
+          suggestedPatch: `将第 ${s.index} 页空泛应对措施改写为「触发阈值（如错误率 >0.2% 持续 2 分钟）+ 动作（自动降级/手工回切至备集群）」。`
+        });
+      }
     }
   }
 
@@ -693,9 +1023,21 @@ export function computeDeterministicContentDiagnostics(deck, { proposalType = ''
     });
   }
 
-  // 4. Missing Executive Summary on long proposal decks
+  // 4. Missing Executive Summary on long non-technical proposal decks; diagram density on technical decks
   const isProposalContext = proposalType && proposalType !== 'general';
-  if ((isProposalContext || slides.length >= 10) && slides.length >= 8) {
+  if (proposalType === 'technical') {
+    const nonChrome = bodySlides.filter((s) => !['agenda', 'section', 'sources', 'summary'].includes(s.layout));
+    const diagSlides = nonChrome.filter((s) => BLOCK_DIAGRAM_LAYOUTS.has(s.layout));
+    if (nonChrome.length >= 4 && diagSlides.length / nonChrome.length < 0.35) {
+      findings.push({
+        slide: nonChrome[0].index,
+        severity: 'medium',
+        category: 'diagram_density',
+        issue: `技术方案正文共 ${nonChrome.length} 页，仅 ${diagSlides.length} 页含架构/拓扑/流程/时序/组合框图（${Math.round((diagSlides.length / nonChrome.length) * 100)}%），偏纯文字叙述。`,
+        suggestedPatch: '将长段文字说明拆解为白底黑框的 architecture / topology / flowchart / sequence / composite 框图页，建议框图页占比 >=40%。'
+      });
+    }
+  } else if ((isProposalContext || slides.length >= 10) && slides.length >= 8) {
     const hasEarlyExec = slides.slice(0, 4).some((s) => s.layout === 'executive-summary');
     if (!hasEarlyExec) {
       findings.push({
@@ -740,20 +1082,22 @@ export function computeDeterministicContentDiagnostics(deck, { proposalType = ''
 
 const CONTENT_REVIEW_SYSTEM_PROMPT = [
   'You are an executive decision-maker and Red-Team Proposal Critic (Huawei SP/BP & top management consulting caliber) auditing a presentation\'s argument depth, logic coherence, and decision readiness.',
-  'Audit the provided Deck Narrative Digest strictly across 6 dimensions:',
-  '1. storyline: Read slides 1..N Action Titles straight through. Does it form a sharp MECE causal arc (Tension -> Root Cause -> Options -> Mechanism -> Tradeoffs/Risks -> Value/Decision Ask), or are there logical jumps, bare topic labels, or unanswered promises?',
+  'Audit the provided Deck Narrative Digest strictly across 7 dimensions:',
+  '1. storyline: For business/SP-BP/client proposals, check MECE causal flow (Tension -> Root Cause -> Options -> Mechanism -> Tradeoffs/Risks -> Value/Decision Ask). For TECHNICAL/ARCHITECTURE proposals, DO NOT demand storytelling fluff or dramatic narrative arcs — audit direct engineering decomposition instead (Problem & Hard Constraints -> Option A/B/C Tradeoffs -> Overall Architecture Box Diagram -> Core Path/State/Sequence Diagrams -> Cost/Rollback Redlines -> Acceptance Criteria).',
   '2. optionRigor: Does the proposal genuinely compare 2+ viable competing options/paths with honest constraints, or does it only set up a strawman "old vs new" contrast / single linear pitch?',
-  '3. evidenceGrounding: Are KPIs, budgets, ROI, latency targets, and peer comparisons grounded, reconciled across slides (pain -> budget/HC -> KPI -> ask), and honest about calibration/assumptions?',
+  '3. evidenceGrounding: Are KPIs, budgets, ROI, latency targets, and peer comparisons grounded, reconciled across slides (pain -> budget/HC -> KPI -> ask), and honest about calibration/assumptions? Flag any raw "(待补充)" / TBD placeholders as high severity.',
   '4. tradeoffsAndRisk: Are explicit Non-Goals ("明确不做"), migration/UX/perf costs, and concrete risk triggers + circuit-breaker/fallback plans present?',
   '5. antiFluff: Flag any hollow corporate slogan slides ("赋能/抓手/闭环/全面提升/体系化" without concrete mechanism) or cross-slide repetition.',
   '6. decisionClarity: Are Decision Asks concrete, verifiable, and directly justified by the preceding slides?',
+  '7. mechanismGranularity: Does each core workstream unpack concrete architectural/operational depth (root bottleneck -> state/key/protocol boundary & overhead -> rollout/rollback redline -> verifiable acceptance criteria) using clean unboxed top/bottom key points (topBullets/bottomBullets) around crisp middle hierarchical solution diagrams (architecture/topology/flowchart/sequence with outer domain/layer/stage/phase boxes wrapping related inner component/step small boxes) or clean tables? Reject simplistic, thin, or slogan-heavy decks.',
   'Rules:',
   '- Write all human-readable feedback in the same language as the deck.',
   '- Be incisive and concrete: cite exact slide numbers and exact wording. Never demand filler prose.',
   '- Huawei-style decks (theme huawei-exec / huawei-cloud / huawei-keynote) do NOT need an implementation plan, rollout schedule, or roadmap slide ("实施计划/实施路线/落地排期"): NEVER penalize a Huawei-style deck for omitting an implementation plan, and flag unnecessary implementation-plan slides for removal unless the review focus explicitly requests one.',
   '- Generate 3-5 realistic, sharp executivePushbackQA items ("领导最可能追问的尖锐问题 + 经得起推敲的答法") that the author can paste directly into slide.notes.',
+  '- When a slide is thin, simplistic, or weak because real-world baseline/architecture/flow/interaction facts only the user knows are missing, mark status="REVISE" and emit 1-4 concrete detailUnpackingQuestions ready to ask the user via user.clarify.',
   '- Return ONLY strict JSON matching:',
-  '{"status":"PASS"|"REVISE","score":0-100,"dimensions":{"storyline":0-100,"optionRigor":0-100,"evidenceGrounding":0-100,"tradeoffsAndRisk":0-100,"antiFluff":0-100,"decisionClarity":0-100},"summary":"concise 1-2 sentence executive verdict","findings":[{"slide":1,"severity":"high"|"medium"|"low","category":"storyline"|"options"|"evidence"|"tradeoffs"|"fluff"|"redundancy"|"decision","issue":"exact logical/argument weakness","suggestedPatch":"concrete presentation.patch edit"}],"executivePushbackQA":[{"slide":1,"question":"sharp leadership pushback question","answer":"concise evidence-backed answer"}]}'
+  '{"status":"PASS"|"REVISE","score":0-100,"dimensions":{"storyline":0-100,"optionRigor":0-100,"evidenceGrounding":0-100,"tradeoffsAndRisk":0-100,"antiFluff":0-100,"decisionClarity":0-100,"mechanismGranularity":0-100},"summary":"concise 1-2 sentence executive verdict","findings":[{"slide":1,"severity":"high"|"medium"|"low","category":"storyline"|"options"|"evidence"|"tradeoffs"|"fluff"|"redundancy"|"decision"|"granularity"|"placeholder","issue":"exact logical/argument weakness","suggestedPatch":"concrete presentation.patch edit"}],"executivePushbackQA":[{"slide":1,"question":"sharp leadership pushback question","answer":"concise evidence-backed answer"}],"detailUnpackingQuestions":["sharp follow-up question for user.clarify when real facts are missing"]}'
 ].join('\n');
 
 const CONTENT_REVIEW_TIMEOUT_MS = 45_000;
@@ -877,8 +1221,15 @@ export function parseContentReviewJson(rawText) {
       evidenceGrounding: clampScore(dims.evidenceGrounding, score),
       tradeoffsAndRisk: clampScore(dims.tradeoffsAndRisk, score),
       antiFluff: clampScore(dims.antiFluff, score),
-      decisionClarity: clampScore(dims.decisionClarity, score)
+      decisionClarity: clampScore(dims.decisionClarity, score),
+      mechanismGranularity: clampScore(dims.mechanismGranularity, score)
     };
+    const detailUnpackingQuestions = Array.isArray(parsed.detailUnpackingQuestions)
+      ? parsed.detailUnpackingQuestions
+          .filter((q) => typeof q === 'string' && q.trim())
+          .slice(0, 4)
+          .map((q) => clip(q, 240))
+      : [];
     const findings = Array.isArray(parsed.findings)
       ? parsed.findings
           .filter((item) => item && typeof item === 'object' && typeof item.issue === 'string' && item.issue.trim())
@@ -909,7 +1260,8 @@ export function parseContentReviewJson(rawText) {
       dimensions,
       summary: clip(parsed.summary, 360),
       findings,
-      executivePushbackQA
+      executivePushbackQA,
+      detailUnpackingQuestions
     };
   } catch {
     return null;
@@ -931,6 +1283,11 @@ export async function reviewPresentationContent({
   const deterministic = computeDeterministicContentDiagnostics(deck, { proposalType });
   const digest = buildDeckNarrativeDigest(deck, { layoutAudit, proposalType, focus });
 
+  const deterministicDetailQuestions = deterministic.findings
+    .filter((f) => f.category === 'placeholder' || f.category === 'granularity')
+    .slice(0, 4)
+    .map((f) => `第 ${f.slide} 页：${f.issue}`);
+
   if (typeof contentReviewer !== 'function') {
     return {
       status: deterministic.status,
@@ -941,7 +1298,8 @@ export async function reviewPresentationContent({
         ? `静态内容体检发现 ${deterministic.findings.length} 项论证/精炼改进点。`
         : '静态内容体检通过；配置可用模型即可开启高管红军深度内容评审。',
       findings: deterministic.findings,
-      executivePushbackQA: []
+      executivePushbackQA: [],
+      detailUnpackingQuestions: deterministicDetailQuestions
     };
   }
 
@@ -962,6 +1320,7 @@ export async function reviewPresentationContent({
           : '静态内容体检通过（LLM 评审暂不可用）。',
         findings: deterministic.findings,
         executivePushbackQA: [],
+        detailUnpackingQuestions: deterministicDetailQuestions,
         note: raw.reason
       };
     }
@@ -988,7 +1347,8 @@ export async function reviewPresentationContent({
         ...(reviewerSource ? { reviewerSource } : {}),
         summary: '模型返回非 JSON 评审结果，已回退为确定性内容体检。',
         findings: deterministic.findings,
-        executivePushbackQA: []
+        executivePushbackQA: [],
+        detailUnpackingQuestions: deterministicDetailQuestions
       };
     }
 
@@ -1001,6 +1361,7 @@ export async function reviewPresentationContent({
       }
     }
     const finalStatus = mergedFindings.some((f) => f.severity === 'high') ? 'REVISE' : parsed.status;
+    const mergedDetailQuestions = [...new Set([...(parsed.detailUnpackingQuestions || []), ...deterministicDetailQuestions])].slice(0, 4);
     return {
       status: finalStatus,
       mode: 'llm_plus_deterministic',
@@ -1010,6 +1371,7 @@ export async function reviewPresentationContent({
       summary: parsed.summary,
       findings: mergedFindings,
       executivePushbackQA: parsed.executivePushbackQA,
+      detailUnpackingQuestions: mergedDetailQuestions,
       ...(reviewerModel ? { reviewerModel } : {}),
       ...(reviewerSource ? { reviewerSource } : {})
     };
@@ -1021,7 +1383,8 @@ export async function reviewPresentationContent({
       notesCoverage: deterministic.notesCoverage,
       summary: `模型内容评审降级（${error instanceof Error ? error.message.slice(0, 120) : 'error'}），已保留确定性内容体检。`,
       findings: deterministic.findings,
-      executivePushbackQA: []
+      executivePushbackQA: [],
+      detailUnpackingQuestions: deterministicDetailQuestions
     };
   }
 }

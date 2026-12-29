@@ -948,3 +948,115 @@ test('taskRunner does not trigger duplicate VLM tool-visual-observation pass aft
   assert.equal(res.text, 'Visual review complete.');
   assert.equal(visionResolverCalls, 0, 'taskRunner must not call vision model a second time after presentation.visual_review');
 });
+
+test('global visionModel stays decoupled from providers across active switch, overrides, legacy recovery, and bare cross-provider lookup', () => {
+  const multiFileConfig = {
+    schemaVersion: '1.0',
+    activeProviderId: 'deepseek',
+    visionModel: 'openai::gpt-4o',
+    providers: [
+      {
+        id: 'deepseek',
+        name: 'DeepSeek',
+        enabled: true,
+        provider: 'deepseek',
+        protocol: 'deepseek-harness',
+        model: 'deepseek-chat',
+        apiKeyEnv: 'DEEPSEEK_API_KEY'
+      },
+      {
+        id: 'openai',
+        name: 'OpenAI',
+        enabled: true,
+        provider: 'openai',
+        protocol: 'responses',
+        model: 'gpt-4.1',
+        baseURL: 'https://api.openai.com/v1',
+        apiKeyEnv: 'OPENAI_API_KEY'
+      },
+      {
+        id: 'gemini',
+        name: 'Gemini',
+        enabled: true,
+        provider: 'openai-chat',
+        protocol: 'chat-completions',
+        model: 'gemini-2.5-flash',
+        baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai',
+        apiKeyEnv: 'GEMINI_API_KEY'
+      }
+    ]
+  };
+
+  // Top-level qualified visionModel is preserved and synthesized into models[] even before catalog fetch
+  const resolvedDefault = resolveModelConfig({ fileConfig: multiFileConfig });
+  assert.equal(resolvedDefault.visionModel, 'openai::gpt-4o');
+  assert.ok(resolvedDefault.models.some((m) => m.modelId === 'openai::gpt-4o' && m.provider === 'openai'));
+
+  // Per-task model switch or provider override does not drop global visionModel
+  const switchedTask = resolveModelConfig({
+    fileConfig: multiFileConfig,
+    overrides: { provider: 'deepseek', model: 'deepseek::deepseek-chat' }
+  });
+  assert.equal(switchedTask.visionModel, 'openai::gpt-4o');
+
+  // selectVisionModelEntry routes cross-provider qualified visionModel cleanly with bare model name
+  const deepseekActive = { provider: 'deepseek', protocol: 'deepseek-harness', model: 'deepseek-chat', stream: async function* () {} };
+  const selectedQualified = selectVisionModelEntry(resolvedDefault, deepseekActive, { env: {} });
+  assert.equal(selectedQualified.available, true);
+  assert.equal(selectedQualified.source, 'vision-model');
+  assert.equal(selectedQualified.entry.provider, 'openai');
+  assert.equal(selectedQualified.entry.protocol, 'responses');
+  assert.equal(selectedQualified.entry.baseURL, 'https://api.openai.com/v1');
+  assert.equal(selectedQualified.entry.apiKeyEnv, 'OPENAI_API_KEY');
+  assert.equal(selectedQualified.entry.model, 'gpt-4o');
+
+  // Bare visionModel ID with vendor-family match resolves to matching enabled provider when main is deepseek-harness
+  const bareGeminiCfg = resolveModelConfig({
+    fileConfig: { ...multiFileConfig, visionModel: 'gemini-2.5-pro' }
+  });
+  assert.equal(bareGeminiCfg.visionModel, 'gemini-2.5-pro');
+  const selectedBareGemini = selectVisionModelEntry(bareGeminiCfg, deepseekActive, { env: {} });
+  assert.equal(selectedBareGemini.available, true);
+  assert.equal(selectedBareGemini.entry.provider, 'openai-chat');
+  assert.equal(selectedBareGemini.entry.baseURL, 'https://generativelanguage.googleapis.com/v1beta/openai');
+  assert.equal(selectedBareGemini.entry.apiKeyEnv, 'GEMINI_API_KEY');
+  assert.equal(selectedBareGemini.entry.model, 'gemini-2.5-pro');
+
+  // Legacy per-provider visionModel is recovered as providerId::modelId when top-level visionModel is absent
+  const legacyRecovered = resolveModelConfig({
+    fileConfig: {
+      schemaVersion: '1.0',
+      activeProviderId: 'deepseek',
+      providers: [
+        { id: 'deepseek', enabled: true, provider: 'deepseek', protocol: 'deepseek-harness', model: 'deepseek-chat' },
+        { id: 'openai', enabled: true, provider: 'openai', protocol: 'responses', model: 'gpt-4.1', visionModel: 'gpt-4o', baseURL: 'https://api.openai.com/v1' }
+      ]
+    }
+  });
+  assert.equal(legacyRecovered.visionModel, 'openai::gpt-4o');
+
+  // Disabled provider referenced by qualified visionModel must NOT leak to another provider
+  const disabledRef = selectVisionModelEntry({
+    schemaVersion: '1.0',
+    provider: 'openai-chat',
+    protocol: 'chat-completions',
+    model: 'deepseek-v4.1-flash',
+    visionModel: 'disabled-vlm::gpt-4o',
+    providers: [
+      { id: 'disabled-vlm', enabled: false, provider: 'openai', protocol: 'responses', model: 'gpt-4o', baseURL: 'https://api.openai.com/v1' },
+      { id: 'other', enabled: true, provider: 'openai-chat', protocol: 'chat-completions', model: 'deepseek-v4.1-flash', baseURL: 'https://other.example/v1' }
+    ]
+  }, { provider: 'openai-chat', protocol: 'chat-completions', model: 'deepseek-v4.1-flash', stream: async function* () {} }, { env: {} });
+  assert.equal(disabledRef.available, false);
+
+  // supportsVisionModel checks providerId for qualified visionModel references
+  assert.equal(supportsVisionModel({ modelId: 'other::gpt-4o', provider: 'openai-chat', model: 'gpt-4o' }, { env: {}, modelConfig: resolvedDefault }), true); // heuristic gpt-4o
+  assert.equal(supportsVisionModel({ modelId: 'other::custom-mm', provider: 'openai-chat', model: 'custom-mm' }, {
+    env: {},
+    modelConfig: { ...resolvedDefault, visionModel: 'openai::custom-mm' }
+  }), false);
+  assert.equal(supportsVisionModel({ modelId: 'openai::custom-mm', provider: 'openai', model: 'custom-mm' }, {
+    env: {},
+    modelConfig: { ...resolvedDefault, visionModel: 'openai::custom-mm' }
+  }), true);
+});

@@ -29,7 +29,7 @@ await page.addInitScript(() => {
     apiKeyEnv: 'FIXTURE_KEY', baseURL: 'https://example.test/v1',
     verifier: { criteria: ['提供证据'], repetitions: 2, maxComparisons: 32 }
   };
-  window.__settingsTest = { saved: [], failSave: false };
+  window.__settingsTest = { saved: [], failSave: false, secrets: {} };
   window.__TAURI_INTERNALS__ = {
     transformCallback() { return ++id; },
     async invoke(command, args = {}) {
@@ -49,6 +49,16 @@ await page.addInitScript(() => {
         evolution: { proposals: [], reports: [], control: { enabled: true, changedAtMs: 0 } } };
       if (command === 'storage_capacity') return { ok: true, assessment: { level: 'OK', totalBytes: 1024 * 1024, maxBytes: 100 * 1024 * 1024, ratio: 0.01, fileCount: 2 } };
       if (command === 'model_config') return { config: saved, exists: true, configPath: 'C:/fixture/model-config.json' };
+      if (command === 'provider_secret_status') return Boolean(window.__settingsTest.secrets[args.envName]);
+      if (command === 'system_env_var_status') return false;
+      if (command === 'save_provider_secret') {
+        if (args.secret) {
+          window.__settingsTest.secrets[args.envName] = true;
+          return true;
+        }
+        delete window.__settingsTest.secrets[args.envName];
+        return false;
+      }
       if (command === 'save_model_config') {
         if (window.__settingsTest.failSave) throw Error('模拟保存失败');
         saved = args.config;
@@ -101,6 +111,66 @@ try {
   }
   await section('model');
   await assertFocusCycle();
+  // Open add provider card, test catalog preset add & custom API add.
+  await page.locator('[data-action="open-add-provider"]').click();
+  await page.waitForSelector('[data-add-provider-card]');
+  assert.equal(await page.locator('[name="model"]').count(), 0, 'opening add card collapses row editor');
+  await page.locator('[data-role="add-catalog-preset"]').selectOption('deepseek');
+  await page.locator('[data-role="add-catalog-api-key"]').fill('sk-test-deepseek-123');
+  await page.locator('[data-role="add-set-default"]').first().check();
+  await page.locator('[data-action="confirm-add-provider"]').click();
+  await page.waitForFunction(() => (window.__settingsTest.saved.at(-1)?.providers?.length ?? 0) === 2);
+  let afterCatalog = await page.evaluate(() => ({
+    saved: window.__settingsTest.saved.at(-1),
+    secret: window.__settingsTest.secrets.DEEPSEEK_API_KEY
+  }));
+  assert.equal(afterCatalog.saved.activeProviderId, 'deepseek');
+  assert.equal(afterCatalog.secret, true);
+  assert.equal(await page.locator('[data-provider-card="deepseek"] .dsh-credential-dot.is-configured').count(), 1);
+
+  await page.locator('[data-action="open-add-provider"]').click();
+  await page.locator('[data-action="set-add-provider-mode"][data-mode="custom"]').click();
+  await page.locator('[data-role="add-custom-name"]').fill('Acme Relay');
+  await page.locator('[data-role="add-custom-base-url"]').fill('https://relay.example.test/v1');
+  await page.locator('[data-role="add-custom-protocol"]').selectOption('chat-completions');
+  await page.locator('[data-role="add-custom-model"]').fill('custom-coder');
+  await page.locator('[data-role="add-custom-api-key"]').fill('sk-test-acme-456');
+  await page.locator('[data-action="confirm-add-provider"]').click();
+  await page.waitForFunction(() => (window.__settingsTest.saved.at(-1)?.providers?.length ?? 0) === 3);
+  let afterCustom = await page.evaluate(() => ({
+    saved: window.__settingsTest.saved.at(-1),
+    secret: window.__settingsTest.secrets.ACME_RELAY_API_KEY
+  }));
+  assert.ok(afterCustom.saved.providers.some((p) => p.id === 'acme-relay' && p.model === 'custom-coder'));
+  assert.equal(afterCustom.secret, true);
+  assert.equal(await page.locator('[data-provider-card="acme-relay"] .dsh-provider-tag', { hasText: '自定义' }).count(), 1);
+  assert.equal(await page.locator('[data-provider-card="acme-relay"] .dsh-credential-dot.is-configured').count(), 1);
+
+  // Vision model is configured globally and never nested inside provider cards.
+  assert.equal(await page.locator('[data-provider-card] [name="visionModel"]').count(), 0, 'vision model input must not live inside provider cards');
+  assert.equal(await page.locator('#settings-panel-vision [name="visionModel"]').count(), 1, 'vision model input lives in global vision panel');
+  await page.locator('#settings-panel-vision [name="visionModel"]').fill('acme-relay::gpt-4o');
+  await save();
+  let savedWithVision = await page.evaluate(() => window.__settingsTest.saved.at(-1));
+  assert.equal(savedWithVision.visionModel, 'acme-relay::gpt-4o');
+  assert.ok(savedWithVision.providers.every((p) => p.visionModel === undefined), 'providers must not store per-provider visionModel');
+
+  // Switch default back to fixture provider and verify global visionModel stays intact.
+  const firstProviderId = afterCustom.saved.providers[0].id;
+  await page.locator(`[data-provider-card="${firstProviderId}"] [data-action="set-default-provider"]`).click();
+  await page.waitForFunction((id) => window.__settingsTest.saved.at(-1)?.activeProviderId === id, firstProviderId);
+  let afterSwitchDefault = await page.evaluate(() => window.__settingsTest.saved.at(-1));
+  assert.equal(afterSwitchDefault.visionModel, 'acme-relay::gpt-4o', 'switching default provider must keep global visionModel');
+  assert.ok(afterSwitchDefault.providers.every((p) => p.visionModel === undefined));
+  assert.equal(await page.locator('#settings-panel-vision [name="visionModel"]').inputValue(), 'acme-relay::gpt-4o');
+  await page.locator(`[data-provider-card="${firstProviderId}"] [data-action="select-settings-provider"]`).click();
+  await page.waitForSelector('[name="model"]');
+  await page.locator('[data-action="select-settings-provider"][data-provider-id="' + firstProviderId + '"]').click();
+  assert.equal(await page.locator('[name="model"]').count(), 0, 'clicking 收起 collapses editor');
+  await page.locator(`[data-provider-card="${firstProviderId}"] [data-action="select-settings-provider"]`).click();
+  await page.waitForSelector('[name="model"]');
+  await assertFocusCycle();
+
   let reachedModel = false;
   for (let i = 0; i < 40; i++) {
     await page.keyboard.press('Tab');

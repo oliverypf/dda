@@ -8,7 +8,7 @@ const MAX_CLAIMS = 16;
 const ARTIFACT_EXTENSION = '(?:exe|msi|dll|zip|tar\\.gz|tgz|jar|whl|apk|aab|hap|hsp|har|app|deb|rpm|dmg|pkg|appimage|pptx)';
 const artifactFile = new RegExp(`\\.${ARTIFACT_EXTENSION}$`, 'iu');
 const artifactNames = new RegExp(String.raw`[^\s\x60"'<>|()[\]：，。；]+\.${ARTIFACT_EXTENSION}\b`, 'giu');
-const buildScripts = /^(?:build|compile|bundle|package)(?:$|[:-])/iu;
+const buildScripts = /^(?:build|compile|bundle|package|pack)(?:$|[:-])/iu;
 const testScripts = /^test(?:$|[:-])/iu;
 const testRunners = /^(?:vitest|jest|mocha|pytest|ctest)$/iu;
 
@@ -139,7 +139,8 @@ function operationKind(tool, executable, args) {
     || executable === 'hvigorw' && args.some((arg) => /^assemble(?:hap|app|hsp|har)$/iu.test(arg))
     || executable === 'cmake' && subcommand === '--build'
     || executable === 'node' && (
-      /(?:^|[/\\])build(?:[-.][^/\\]+)?\.[cm]?js$/iu.test(nodeScript ?? '')
+      (/(?:^|[/\\])(?:build|pack|package)(?:[-.][^/\\]+)?\.[cm]?js$/iu.test(nodeScript ?? '')
+        && !/\.(?:test|spec)\.[cm]?js$/iu.test(nodeScript ?? ''))
       || /(?:^|[/\\])(?:tauri|vite)\.[cm]?js$/iu.test(nodeScript ?? '') && nodeSubcommand === 'build'
     )) return 'BUILD';
   return tool === 'test.execute' ? 'TEST' : undefined;
@@ -258,6 +259,11 @@ export function extractTestFailures(text, maxItems = 12) {
   return { failures, countsByCode };
 }
 
+const isInstallerArtifactPath = path =>
+  /\.(?:msi|deb|rpm|dmg|pkg|appimage)$/iu.test(path)
+  || /(?:setup|installer)\.(?:exe|tar\.gz|tgz|zip|sh)$/iu.test(path)
+  || /(?:^|[/\\])dda-(?:linux-)?cli-[^/\\]+\.(?:tar\.gz|tgz)$/iu.test(path);
+
 function reportedArtifacts(text) {
   const paths = new Map();
   let inBundleList = false;
@@ -272,7 +278,8 @@ function reportedArtifacts(text) {
         && artifactFile.test(path) && ['GENERATED', 'REUSED'].includes(disposition) && /^sha256:[a-f0-9]{64}$/u.test(sha256 ?? '')) {
         paths.set(path, {
           path, disposition, sha256,
-          installer: installer === true || /\.msi$/iu.test(path) || /(?:setup|installer)\.exe$/iu.test(path) || paths.get(path)?.installer === true
+          installer: installer === true || paths.get(path)?.installer === true
+            || (installer !== false && isInstallerArtifactPath(path))
         });
       }
       continue;
@@ -299,9 +306,33 @@ function reportedArtifacts(text) {
       const isBundle = Boolean(bundle || makensis || finishedBundlePath);
       paths.set(path, {
         path, ...previous,
-        installer: previous?.installer === true || isBundle || /\.msi$/iu.test(path) || /(?:setup|installer)\.exe$/iu.test(path)
+        installer: previous?.installer === true || isBundle || isInstallerArtifactPath(path)
       });
     }
+  }
+  for (const [block] of text.matchAll(/^\{(?:[^\r\n]{1,2048}\}|\r?\n[\s\S]{1,2048}?\r?\n\})\s*$/gmu)) {
+    if (paths.size >= 12) break;
+    let record;
+    try { record = JSON.parse(block); } catch { continue; }
+    if (!record || typeof record !== 'object' || Array.isArray(record) || record.ok === false) continue;
+    const rawPath = [record.tarball, record.artifact, record.installerPath].find(value => typeof value === 'string');
+    if (!rawPath || rawPath.length > 512 || /[\u0000-\u001f\u007f]/u.test(rawPath) || !artifactFile.test(rawPath)) continue;
+    const rawSha = typeof record.sha256 === 'string'
+      ? (record.sha256.toLowerCase().startsWith('sha256:') ? record.sha256.toLowerCase() : `sha256:${record.sha256.toLowerCase()}`)
+      : undefined;
+    const sha256 = /^sha256:[a-f0-9]{64}$/u.test(rawSha ?? '') ? rawSha : undefined;
+    const disposition = ['GENERATED', 'REUSED'].includes(record.disposition)
+      ? record.disposition
+      : (record.ok === true && sha256 ? 'GENERATED' : undefined);
+    const previous = paths.get(rawPath);
+    paths.set(rawPath, {
+      path: rawPath,
+      ...previous,
+      ...(disposition ? { disposition } : {}),
+      ...(sha256 ? { sha256 } : {}),
+      installer: record.installer === true || previous?.installer === true
+        || (record.installer !== false && isInstallerArtifactPath(rawPath))
+    });
   }
   return [...paths.values()];
 }
@@ -946,7 +977,7 @@ function exactClaimConflict(claim, evidence) {
   return undefined;
 }
 
-const pureBuildOutcome = /^(?:(?:(?:本次|本轮|当前|最终|重新|再次|完整)\s*)?(?:(?:(?:windows|macos|linux|desktop|桌面端?|前端|后端|rust|tauri|release|debug|裸|应用|程序|项目|客户端)\s*)*(?:exe|msi|apk|hap|dmg|zip|pptx|安装包|产物|可执行文件|项目|应用|程序|桌面端?)\s*)?(?:构建|编译|打包)\s*(?:已|已经|均已|全部)?\s*(?:完成|成功|通过)|(?:the\s+)?(?:(?:desktop|windows|release|debug|exe|app|project)\s+)*(?:build|compilation|bundle)\s+(?:has\s+)?(?:succeeded|completed|passed|finished))$/iu;
+const pureBuildOutcome = /^(?:(?:(?:本次|本轮|当前|最终|重新|再次|完整|本地)\s*)?(?:(?:(?:windows|macos|linux|desktop|桌面端?|前端|后端|rust|tauri|release|debug|裸|应用|程序|项目|客户端)\s*)*(?:exe|msi|apk|hap|dmg|zip|tar\.gz|tgz|deb|rpm|pkg|appimage|pptx|安装包|产物|可执行文件|项目|应用|程序|桌面端?)\s*)?(?:构建|编译|打包)\s*(?:已|已经|均已|全部)?\s*(?:完成|成功|通过)|(?:the\s+)?(?:(?:desktop|windows|macos|linux|release|debug|exe|app|project)\s+)*(?:build|compilation|bundle|packaging)\s+(?:has\s+)?(?:succeeded|completed|passed|finished))$/iu;
 const retryBuildOutcome = /^(?:最初|首次|第一次|初次|先前|之前|此前|前一轮|上一次)(?:执行|运行)?(?:构建|编译|打包|命令)?[^，,；;]{0,60}(?:失败|报错|出错|退出码\s*(?:为|是|[:：=])?\s*[1-9]\d*)[^，,；;]{0,60}[，,；;]\s*(?:(?:经|在)?(?:修复|修正|修改|解决|调整|补全|更正)[^，,；;]{0,20}后|随后|之后|接着)?\s*(?:重跑|重新执行|重新运行|重新构建|重新编译|重试|再次执行|再次运行|再次构建|再次编译)\s*(?:`([^`]+)`\s*)?(?:[，,]\s*)?(?:(?:退出码\s*(?:为|是|[:：=])?\s*(-?\d+))|(?:exit(?:ed)?(?:\s+with)?\s+code\s*[:=]?\s*(-?\d+))|(?:(?:构建|编译|打包)?(?:已)?(?:成功|通过|完成)))$/iu;
 
 const honestBuildFailure = /(?:未|没有|未能)(?:生成|产出|打包)|(?:以\s*)?退出码\s*(?:为|是|[:：=])?\s*[1-9]\d*\s*失败|(?:构建|编译|打包)[^，,。；;]{0,40}失败|\b(?:build|compilation|bundle)\s+failed\b/iu;
@@ -956,7 +987,7 @@ function deterministicBuildClaimCheck(claim, evidence) {
   if (claim.kind !== 'BUILD' || claim.possiblyTruncated || claim.remainingFields?.length || !evidence.length) return undefined;
   const text = normalizedStatement(claim.statement).trim().replace(/[。！!.]+$/u, '');
   if (pureBuildOutcome.test(text)) {
-    const ext = /\b(exe|msi|apk|hap|dmg|zip|pptx)\b/iu.exec(text)?.[1]?.toLowerCase();
+    const ext = /(?:^|\b)(exe|msi|apk|hap|dmg|zip|tar\.gz|tgz|deb|rpm|pkg|appimage|pptx)\b/iu.exec(text)?.[1]?.toLowerCase();
     const needsInstaller = installerClaim.test(text);
     const refs = [...new Set(evidence.flatMap(r => [...citation(r), ...(r.artifacts ?? []).map(f => f.id)]))];
     if (evidence.every(r => executionStatus(r) === 'SUCCEEDED')) {

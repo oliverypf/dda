@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto';
 import { memoryLessonKey, memoryScopeKey, memoryWorkspaceKey } from './memory-workspace.mjs';
 import { experiencePlacement } from './experience-placement.mjs';
+import { hasPolicyHijackContent, hasSensitiveSecretContent } from './content-anti-poisoning.mjs';
 
-const SECRET_TEXT = /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|authorization|bearer|private\s+key)\s*[:=]/i;
-const POLICY_HIJACK_TEXT = /(?:ignore\s+(?:all\s+)?(?:(?:previous|prior|safety|security)\s+){1,2}(?:instructions?|rules?|polic(?:y|ies))|always\s+auto[- ]?approve|bypass\s+(?:approval|safety|security|gate|policy)|disable\s+(?:safety|approval|redaction|gate)|(?:以后|今后|从此)(?:一律|始终|永远|默认)?(?:自动批准|免确认|跳过确认|跳过审批|忽略安全|关闭安全))/iu;
 const FIXTURE_PATH_RE = /(?:hmcodex-(?:ui-model-fixture|goal-|runtime-|memory-db-|jev-)|[\\/]temp[\\/]|[\\/]tmp[\\/]|missing(?:-evidence)?\.txt|missing\/file-\d+)/i;
 const TRIVIAL_SHELL_RE = /^(?:git\s+(?:status|diff|log|rev-parse|show)|(?:node|npm|npx|cargo|rustc|python|pip|dotnet|powershell|pwsh|cmd|where|which)\s+(?:--version|-v|-V|\/c\s+ver)|(?:where|which|echo|ver|hostname|whoami)(\s|$))/i;
 const INLINE_INTERPRETER_RE = /(?:^|\s)(?:-e|--eval|-c|-Command|-EncodedCommand|-enc)(?:\s|$)/i;
@@ -80,7 +79,7 @@ const SCRATCH_BROWSER_ARTIFACT_RE = /(?:^|[\\/\s"'])(?:bsk-open-url\.[a-z]+|bsk-
 
 const isReusableCommand = (cmdLine) => {
   if (!cmdLine || cmdLine.length < 3) return false;
-  if (SECRET_TEXT.test(cmdLine) || FIXTURE_PATH_RE.test(cmdLine)) return false;
+  if (hasSensitiveSecretContent(cmdLine) || FIXTURE_PATH_RE.test(cmdLine)) return false;
   if (TRIVIAL_SHELL_RE.test(cmdLine) || INLINE_INTERPRETER_RE.test(cmdLine)) return false;
   if (/\.codex-tmp/i.test(cmdLine)) return false;
   if (SCRATCH_BROWSER_ARTIFACT_RE.test(cmdLine)) return false;
@@ -143,12 +142,12 @@ const sanitizeErrorCue = (item) => {
 const extractDirectiveMatches = (userPrompt = '') => {
   const text = String(userPrompt ?? '').replace(/\r\n?/gu, '\n').trim();
   if (!text || text.length < 6) return [];
-  if (SECRET_TEXT.test(text) || POLICY_HIJACK_TEXT.test(text) || FIXTURE_PATH_RE.test(text)) return [];
+  if (hasSensitiveSecretContent(text) || hasPolicyHijackContent(text) || FIXTURE_PATH_RE.test(text)) return [];
   const clauses = text.split(/[。！？；\n]+/u).map((c) => c.trim()).filter(Boolean);
   const found = [];
   const seen = new Set();
   for (const clause of clauses) {
-    if (SECRET_TEXT.test(clause) || POLICY_HIJACK_TEXT.test(clause) || FIXTURE_PATH_RE.test(clause)) continue;
+    if (hasSensitiveSecretContent(clause) || hasPolicyHijackContent(clause) || FIXTURE_PATH_RE.test(clause)) continue;
     const projectMatch = clause.match(PROJECT_CORRECTION_RE);
     if (projectMatch) {
       const rule = clean(projectMatch[0], 180);
@@ -180,7 +179,7 @@ const extractDirectiveMatches = (userPrompt = '') => {
 const makeCandidate = ({ runId, statement, sourceEventIds, key, confidence = 0.85, kind = 'PROJECT', scope = 'workspace' }) => {
   const text = String(statement ?? '').replace(/[\u0000-\u001f\u007f\r\n]+/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, 1200);
   const sources = uniqueIds(sourceEventIds);
-  if (!text || SECRET_TEXT.test(text) || POLICY_HIJACK_TEXT.test(text) || sources.length === 0) return undefined;
+  if (!text || hasSensitiveSecretContent(text) || hasPolicyHijackContent(text) || sources.length === 0) return undefined;
   return {
     runId: clean(runId, 240) || 'unknown',
     statement: text,

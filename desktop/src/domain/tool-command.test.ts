@@ -165,11 +165,13 @@ describe('WORKSPACE_REASON_LABELS', () => {
     expect(toolActionLabel('task.plan')).toBe('更新开发计划');
     expect(toolActionLabel('presentation.build')).toBe('生成演示文稿');
     expect(toolActionLabel('presentation.inspect_style')).toBe('提取演示文稿样式');
+    expect(toolActionLabel('presentation.inspect_sketch')).toBe('解析草图结构');
     expect(toolActionLabel('diagram.build')).toBe('生成方案图');
     expect(toolActionLabel('diagram.patch')).toBe('局部微调方案图');
     expect(toolActionLabel('diagram.inspect')).toBe('查看方案图结构');
     expect(toolActionLabel('diagram.visual_review')).toBe('视觉审校方案图');
     expect(toolActionLabel('drama.build')).toBe('生成短剧视频');
+    expect(toolActionLabel('drama.inspect')).toBe('查看短剧分镜结构');
     expect(toolActionLabel('drama.character_bible')).toBe('查阅短剧角色档案');
     expect(toolActionLabel('drama.visual_review')).toBe('视觉审校人物一致性');
     expect(toolActionLabel('skill.list')).toBe('查看技能列表');

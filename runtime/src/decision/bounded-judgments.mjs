@@ -68,6 +68,7 @@ export const READONLY_WORKSPACE_TOOLS = Object.freeze([
   'presentation.inspect_style',
   'presentation.plan_storyline',
   'presentation.content_review',
+  'drama.inspect',
   'drama.plan_script',
   'drama.character_bible',
   'drama.script_review',

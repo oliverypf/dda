@@ -840,7 +840,15 @@ export const createApprovalSession = (deps) => {
         try {
           const parsed = parseCommand(request);
           if (parsed) {
-            const preview = JSON.stringify({ command: parsed.command, args: parsed.args, cwd: request.cwd ?? '.' }, null, 2);
+            const hasPreviewEnv = (Array.isArray(request.env) && request.env.length > 0)
+              || (request.env && typeof request.env === 'object' && !Array.isArray(request.env) && Object.keys(request.env).length > 0);
+            const preview = JSON.stringify({
+              command: parsed.command,
+              args: parsed.args,
+              cwd: request.cwd ?? '.',
+              ...(hasPreviewEnv ? { env: request.env } : {}),
+              ...(Array.isArray(request.inheritEnv) && request.inheritEnv.length ? { inheritEnv: request.inheritEnv } : {})
+            }, null, 2);
             if (preview.length <= 16384) {
               safeRequest.commandPreview = preview;
               if (savedApprovals && !cellId && !approvalCallContext?.kernelEffect

@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { createGitObserver } from '../src/git-observer.mjs';
 import { createGitAuditStore } from '../src/git-audit-store.mjs';
 import { compareGitObservations, createExecutionScopeSnapshot } from '../src/execution-scope-snapshot.mjs';
+import { ReadonlyWorkspace } from '../src/plugins/workspace-readonly.mjs';
 
 const runGit = (cwd, args) => new Promise((resolve, reject) => {
   const child = spawn(process.platform === 'win32' ? 'git.exe' : 'git', args, {
@@ -281,4 +282,30 @@ test('GitAuditStore persists redacted checkpoints, rejects forbidden fields, and
     missingEventIds: ['event-git-1'],
     mismatchedEventIds: []
   });
+});
+
+test('ReadonlyWorkspace gitLog and gitDiff allow deleted in-repo paths while blocking traversal and sensitive paths', async (t) => {
+  const root = await initRepository();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'src', 'bin'), { recursive: true });
+  await writeFile(join(root, 'src', 'bin', 'retired-sidecar.rs'), 'fn main() {}\n', 'utf8');
+  await runGit(root, ['add', 'src/bin/retired-sidecar.rs']);
+  await runGit(root, ['commit', '-qm', 'add retired sidecar']);
+  await rm(join(root, 'src', 'bin'), { recursive: true, force: true });
+  await runGit(root, ['add', '-A']);
+  await runGit(root, ['commit', '-qm', 'remove retired sidecar']);
+
+  const workspace = new ReadonlyWorkspace(root);
+  const log = await workspace.gitLog({ path: 'src/bin/retired-sidecar.rs', limit: 10 });
+  assert.equal(log.granted, true);
+  assert.equal(log.commits.length, 2);
+  assert.equal(log.commits[0].subject, 'remove retired sidecar');
+  assert.equal(log.commits[1].subject, 'add retired sidecar');
+
+  const diff = await workspace.gitDiff({ ref: 'HEAD', path: 'src/bin/retired-sidecar.rs' });
+  assert.equal(diff.granted, true);
+  assert.match(diff.diff, /retired-sidecar\.rs/);
+
+  await assert.rejects(() => workspace.gitLog({ path: '../outside.rs' }), /WORKSPACE_INVALID_PATH|WORKSPACE_OUTSIDE_ROOT|WORKSPACE_PATH_FORBIDDEN/);
+  await assert.rejects(() => workspace.gitLog({ path: '.env' }), /WORKSPACE_PATH_FORBIDDEN|WORKSPACE_OUTSIDE_ROOT/);
 });

@@ -12,6 +12,7 @@ export type TaskFailureCategory =
   | 'WEB_NETWORK_FAILURE'
   | 'SHELL_COMMAND_FAILURE'
   | 'TOOL_SCHEMA_OR_ARG_ERROR'
+  | 'TOOL_OUTPUT_CONTRACT_ERROR'
   | 'TOOL_RUNTIME_EXCEPTION'
   | 'MODEL_TRANSPORT'
   | 'DELIVERY_CONTRACT_UNFULFILLED'
@@ -160,7 +161,7 @@ export function classifyTaskFailure(text: string, toolName?: string): TaskFailur
     lower.indexOf('tool_output_too_large') >= 0 ||
     lower.indexOf('output exceeds configured limit') >= 0
   ) {
-    return 'TOOL_SCHEMA_OR_ARG_ERROR';
+    return 'TOOL_OUTPUT_CONTRACT_ERROR';
   }
   if (tool === 'run_command' || lower.indexOf('exit code') >= 0 || lower.indexOf('退出码') >= 0) {
     return 'SHELL_COMMAND_FAILURE';
@@ -180,7 +181,18 @@ export function classifyTaskFailure(text: string, toolName?: string): TaskFailur
     lower.indexOf('invalid_json') >= 0 ||
     lower.indexOf('invalid json') >= 0 ||
     lower.indexOf('schema') >= 0 ||
-    lower.indexOf('missing required') >= 0
+    lower.indexOf('missing required') >= 0 ||
+    lower.indexOf('presentation_zone_not_found') >= 0 ||
+    lower.indexOf('presentation_patch_invalid') >= 0 ||
+    lower.indexOf('presentation_spec_invalid') >= 0 ||
+    lower.indexOf('diagram_patch_invalid') >= 0 ||
+    lower.indexOf('diagram_spec_invalid') >= 0 ||
+    lower.indexOf('drama_patch_invalid') >= 0 ||
+    lower.indexOf('drama_spec_invalid') >= 0 ||
+    lower.indexOf('schedule_timezone_invalid') >= 0 ||
+    lower.indexOf('schedule_spec_invalid') >= 0 ||
+    lower.indexOf('schedule_cron_invalid') >= 0 ||
+    lower.indexOf('invalid_plan_steps') >= 0
   ) {
     return 'TOOL_SCHEMA_OR_ARG_ERROR';
   }
@@ -249,6 +261,18 @@ function buildRsiSuggestions(categories: TaskFailureCategory[]): RsiSuggestion[]
       shortNote: '工具契约：强化 JSON 容错与最小合法参数示例反馈并补单测。',
       targetSurface: 'tool-json-repair / 工具校验层',
       verificationProbe: '构造非法 JSON 与缺字段入参用例，确认返回合法示例。'
+    });
+  }
+  if (has('TOOL_OUTPUT_CONTRACT_ERROR')) {
+    suggestions.push({
+      id: 'rsi-tool-output-budget-convergence',
+      priority: 'MEDIUM',
+      dimension: 'Tool',
+      title: '收敛大输出命令查询范围与输出超限统计',
+      action: '命令已执行但输出超出序列化上限时，引导缩小查询范围并将输出超限与入参 schema 错误分开归类。',
+      shortNote: '工具契约：收敛大输出查询范围，拆分输出超限与schema错误统计。',
+      targetSurface: 'task-diagnosis / 命令输出预算裁剪层',
+      verificationProbe: '构造 TOOL_OUTPUT_AFTER_EFFECT 用例，确认独立归类且不误报 JSON 错误。'
     });
   }
   if (has('SHELL_COMMAND_FAILURE')) {
@@ -388,6 +412,8 @@ function buildSuspectedSourceFiles(categories: TaskFailureCategory[], textFiles:
       push('entry/src/main/ets/services/LocalSafetyAndVerifier.ets');
     } else if (cat === 'TOOL_SCHEMA_OR_ARG_ERROR') {
       push('packages/workbench-shared/src/main/ets/tool-json-repair.ts');
+    } else if (cat === 'TOOL_OUTPUT_CONTRACT_ERROR') {
+      push('packages/workbench-shared/src/main/ets/task-diagnosis.ts');
     }
   }
   return result;
@@ -420,6 +446,7 @@ function resolveHarmonyFixabilityHint(categories: TaskFailureCategory[], evidenc
   const has = (cat: TaskFailureCategory): boolean => categories.indexOf(cat) >= 0;
   const hasCodeSideCat = has('PATCH_MISMATCH_LOOP') ||
     has('TOOL_SCHEMA_OR_ARG_ERROR') ||
+    has('TOOL_OUTPUT_CONTRACT_ERROR') ||
     has('TOOL_RUNTIME_EXCEPTION') ||
     has('DELIVERY_CONTRACT_UNFULFILLED') ||
     has('LEASE_OR_SANDBOX_BLOCKED') ||
@@ -460,6 +487,9 @@ export function buildHarmonyTaxonomyPlaybook(categories: TaskFailureCategory[]):
   }
   if (has('TOOL_SCHEMA_OR_ARG_ERROR')) {
     rules.push('- [TOOL_SCHEMA] 核查工具参数 JSON 容错修复（tool-json-repair）与 schema 提示完整性（4 节点传播链：schema -> 策略校验 -> 执行返回 -> 序列化）。');
+  }
+  if (has('TOOL_OUTPUT_CONTRACT_ERROR')) {
+    rules.push('- [TOOL_OUTPUT_CONTRACT] TOOL_OUTPUT_AFTER_EFFECT 表示有副作用命令已实际执行但输出超出上限，勿误归为入参 JSON/schema 失败。');
   }
   if (rules.length === 0) {
     return '- [通用] 追踪首因锚点（Patient Zero）-> 上游调用链 -> 最终表现，并核查 4 节点错误传播链。';

@@ -7,8 +7,13 @@ import { DREAM_PHASES, dreamDigest } from '../src/dream-scheduler.mjs';
 import { MemoryVerifier } from '../src/memory-verifier.mjs';
 import { createHarnessEventStore } from '../src/harness-event-store.mjs';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+const execFileAsync = promisify(execFile);
 
 test('plugin governance validates and quarantines lifecycle', () => {
   const governance = new PluginGovernance();
@@ -560,6 +565,74 @@ test('dream scheduler compacts oversized legacy json store, bounds new runs, and
   const tamperedPath = join(directory, 'dream-tampered.json');
   await writeFile(tamperedPath, `${JSON.stringify({ schemaVersion: '1.0', runs: tamperedRuns })}\n`, 'utf8');
   await assert.rejects(() => new DreamScheduler({ storagePath: tamperedPath }).load(), /DREAM_STORE_INVALID/);
+});
+
+test('memory propose CLI skips full SQLite historical validation while durably committing and validating the new event', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'hmcodex-memory-cli-sqlite-'));
+  const harnessPath = join(directory, 'events.db');
+  const memoryPath = join(directory, 'memory.json');
+  const trajectoryPath = join(directory, 'trajectory.jsonl');
+
+  const seedStore = createHarnessEventStore({ storagePath: harnessPath });
+  await seedStore.load();
+  const seeded = await seedStore.append({
+    runId: 'run-unrelated-history',
+    kind: 'Observed',
+    payload: { note: 'unrelated historical event' }
+  });
+  // Mutate an unrelated historical row payload without updating its digests so
+  // a full-DB load scan (validateOnRead: false) fails with HARNESS_STORE_INVALID_EVENT,
+  // while incremental validateOnRead: true commits and validates only the new event.
+  const db = new DatabaseSync(harnessPath);
+  try {
+    const row = db.prepare('SELECT envelope FROM trajectory_events WHERE event_id = ?').get(seeded.event.eventId);
+    const envelope = JSON.parse(row.envelope);
+    envelope.payload = { note: 'tampered unrelated historical event' };
+    db.prepare('UPDATE trajectory_events SET envelope = ? WHERE event_id = ?')
+      .run(JSON.stringify(envelope), seeded.event.eventId);
+  } finally {
+    db.close();
+  }
+
+  const fullAuditStore = createHarnessEventStore({ storagePath: harnessPath });
+  await assert.rejects(() => fullAuditStore.load(), /HARNESS_STORE_INVALID_EVENT/);
+
+  const projectorUrl = new URL('../src/host/read-model-projector.mjs', import.meta.url).href;
+  const { stdout } = await execFileAsync(process.execPath, [
+    '--input-type=module',
+    '-e',
+    `import { runMemoryCommand } from ${JSON.stringify(projectorUrl)}; console.log(JSON.stringify(await runMemoryCommand()));`,
+    'memory',
+    '--operation', 'propose',
+    '--statement', '构建前检查侧车产物与配置是否一致。',
+    '--scope', 'workspace',
+    '--sensitivity', 'INTERNAL',
+    '--confidence', '0.75',
+    '--memory-store', memoryPath,
+    '--harness-event-store', harnessPath,
+    '--trajectory-store', trajectoryPath
+  ], {
+    env: {
+      ...process.env,
+      DDA_HARNESS_EVENT_STORE: harnessPath,
+      DDA_MEMORY_STORE: memoryPath,
+      DDA_TRAJECTORY_STORE: trajectoryPath
+    }
+  });
+  const response = JSON.parse(stdout.trim().split(/\r?\n/u).at(-1));
+  assert.equal(response.ok, true);
+  assert.equal(response.memory.status, 'PROPOSED');
+  assert.equal(response.memory.scope, 'workspace');
+
+  const persisted = JSON.parse(await readFile(memoryPath, 'utf8'));
+  assert.equal(persisted.memories.length, 1);
+  assert.equal(persisted.memories[0].memoryId, response.memory.memoryId);
+
+  const reader = createHarnessEventStore({ storagePath: harnessPath, validateOnRead: true });
+  const memoryEvents = await reader.list({ aggregateType: 'Memory', aggregateId: response.memory.memoryId });
+  assert.equal(memoryEvents.length, 1);
+  assert.equal(memoryEvents[0].kind, 'MemoryProposalCommitted');
+  assert.equal(memoryEvents[0].payload.memoryId, response.memory.memoryId);
 });
 
 

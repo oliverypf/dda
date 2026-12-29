@@ -18,9 +18,13 @@ export interface HarmonyGitDeliveryGap {
 const DIAGNOSIS_PROMPT_RE: RegExp = /(?:^问题定位(?:（[^）]+）)?[：:]|\bdiagnostics\.diagnose_task\b|\bdiagnose_task\b)/i;
 const GIT_COMMIT_PUSH_INTENT_RE: RegExp = /(?:\bgit\s+(?:add|stage|commit|push)\b|\b(?:commit|stage)\s+(?:and\s+)?push\b|\bcommit\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|files|work)\b|\bpush\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+)?(?:changes|code|commits?|branch)\b|(?:提交|暂存|推送).{0,12}(?:代码|改动|变更|修改|文件|仓库|分支|git)|(?:提交并推送|推送代码|提交代码))/i;
 const GIT_COMMIT_REQUEST_RE: RegExp = /(?:\bgit\s+commit\b|\bcommit\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+|staged\s+)?(?:changes|code|files|work)\b|提交(?:并推送)?(?:代码|改动|变更|修改|文件)?)/i;
-const GIT_COMMIT_NEGATED_RE: RegExp = /(?:(?:不|不要|别|暂不|无需|不用)\s*(?:提交|commit)|\b(?:do\s+not|don't|without)\s+commit(?:ting)?\b|[?？]$|(?:如何|怎么|怎样)\s*(?:提交|commit)|\bhow\s+(?:to|do\s+i|can\s+i)\s+commit\b)/i;
+const NEGATED_FORCE_PUSH_SPAN_RE: RegExp = /(?:(?:禁止|严禁|切勿|请勿|勿|不得|不可|不能|不要|不用|无需|暂不|先不|别|不准|不允许|避免)\s*(?:进行|执行|使用)?\s*(?:强推|强制推送|(?:git\s+)?push\s+(?:--force(?:-with-lease)?|-f)\b)|\b(?:do\s+not|don't|does\s+not|doesn't|never|without|avoid|forbid(?:den)?(?:\s+to)?|prohibit(?:ed)?(?:\s+from)?|no)\s+(?:force[-\s]+push(?:ing)?|(?:git\s+)?push(?:ing)?\s+(?:--force(?:-with-lease)?|-f))\b)/gi;
+const GIT_NEGATED_ZH_CLAUSE_RE: RegExp = /(?:(?:禁止|严禁|切勿|请勿|勿|不得|不可|不能|不要|不用|无需|暂不|先不|别|不准|不允许|避免|跳过)(?:(?:[^，。；！？,.;!?\r\n]{0,24}?(?:、|或|以及|及|和))\s*)?(?:进行|执行|运行|做|触发|调用|操作|使用|发起)?\s*(?:任何\s*)?(?:git\s+)?(?:(?:commit|add|stage|push)\b|提交(?:代码|改动|变更|修改|文件)?|暂存(?:代码|改动|变更|修改|文件)?|推(?:送(?:代码)?|到远端|上去|代码)?)(?:\s*(?:、|或|以及|及|和)\s*(?:进行|执行|运行|做|触发|调用|操作|使用|发起)?\s*(?:任何\s*)?(?:git\s+)?(?:(?:commit|add|stage|push)\b|提交(?:代码|改动|变更|修改|文件)?|暂存(?:代码|改动|变更|修改|文件)?|推(?:送(?:代码)?|到远端|上去|代码)?))*|不\s*(?:进行|执行)?\s*(?:git\s+)?(?:(?:commit|add|stage|push)\b|提交(?:代码|改动|变更|修改|文件)?|暂存(?:代码|改动|变更|修改|文件)?|推(?:送(?:代码)?|到远端|上去|代码)?))/gi;
+const GIT_NEGATED_EN_CLAUSE_RE: RegExp = /\b(?:do\s+not|don't|does\s+not|doesn't|never|without|avoid|skip|forbid(?:den)?(?:\s+to)?|prohibit(?:ed)?(?:\s+from)?|no)\s+(?:(?:running|executing|doing|performing|triggering)\s+)?(?:git\s+)?(?:add(?:ing)?|stag(?:e|ing)|commit(?:ting)?|push(?:ing)?)(?:\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+|any\s+)?(?:changes|code|files|work|commits?|branch))?(?:(?:\s*,\s*(?:(?:or|and\/or|nor|and)\s+)?|\s+(?:or|and\/or|nor|and)\s+)(?:(?:running|executing|doing|performing|triggering)\s+)?(?:git\s+)?(?:add(?:ing)?|stag(?:e|ing)|commit(?:ting)?|push(?:ing)?)(?:\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+|any\s+)?(?:changes|code|files|work|commits?|branch))?)*\b/gi;
+const GIT_COMMIT_NEGATED_RE: RegExp = /(?:(?:禁止|严禁|切勿|请勿|勿|不得|不可|不能|不要|不用|无需|暂不|先不|别|不准|不允许|避免|跳过)(?:(?:[^，。；！？,.;!?\r\n]{0,24}?(?:、|或|以及|及|和))\s*)?(?:进行|执行|运行|做|触发|调用|操作|使用|发起)?\s*(?:任何\s*)?(?:git\s+)?(?:(?:commit|add|stage)\b|提交(?:代码|改动|变更|修改|文件)?|暂存(?:代码|改动|变更|修改|文件)?)|不\s*(?:进行|执行)?\s*(?:git\s+)?(?:(?:commit|add|stage)\b|提交(?:代码|改动|变更|修改|文件)?|暂存(?:代码|改动|变更|修改|文件)?)|\b(?:do\s+not|don't|does\s+not|doesn't|never|without|avoid|skip|forbid(?:den)?(?:\s+to)?|prohibit(?:ed)?(?:\s+from)?|no)\s+(?:(?:running|executing|doing|performing|triggering)\s+)?(?:(?:git\s+)?(?:push(?:ing)?|add(?:ing)?|stag(?:e|ing))(?:\s*,\s*|\s+(?:or|and\/or|nor|and)\s+))*(?:git\s+)?(?:commit(?:ting)?|add(?:ing)?|stag(?:e|ing))\b)/i;
+const GIT_COMMIT_QUESTION_OR_GUIDE_RE: RegExp = /(?:[?？]$|(?:如何|怎么|怎样)\s*(?:提交|commit)|\bhow\s+(?:to|do\s+i|can\s+i)\s+commit\b)/i;
 const GIT_PUSH_REQUEST_RE: RegExp = /(?:\bpush\b|推送|推到远端|推上去|推代码)/i;
-const GIT_PUSH_NEGATED_RE: RegExp = /(?:(?:不|不要|别|暂不|无需|不用)\s*(?:推|推送)|\b(?:do\s+not|don't|without)\s+push(?:ing)?\b)/i;
+const GIT_PUSH_NEGATED_RE: RegExp = /(?:(?:禁止|严禁|切勿|请勿|勿|不得|不可|不能|不要|不用|无需|暂不|先不|别|不准|不允许|避免|跳过)(?:(?:[^，。；！？,.;!?\r\n]{0,24}?(?:、|或|以及|及|和))\s*)?(?:进行|执行|运行|做|触发|调用|操作|使用|发起)?\s*(?:任何\s*)?(?:git\s+)?(?:push\b|推(?:送(?:代码)?|到远端|上去|代码)?)|不\s*(?:进行|执行)?\s*(?:git\s+)?(?:push\b|推(?:送(?:代码)?|到远端|上去|代码)?)|\b(?:do\s+not|don't|does\s+not|doesn't|never|without|avoid|skip|forbid(?:den)?(?:\s+to)?|prohibit(?:ed)?(?:\s+from)?|no)\s+(?:(?:running|executing|doing|performing|triggering)\s+)?(?:(?:git\s+)?(?:add(?:ing)?|stag(?:e|ing)|commit(?:ting)?)(?:\s*,\s*|\s+(?:or|and\/or|nor|and)\s+))*(?:git\s+)?push(?:ing)?\b)/i;
 const GIT_PUSH_QUESTION_OR_GUIDE_RE: RegExp = /(?:[?？]$|(?:如何|怎么|怎样)\s*(?:推送|push)|推送(?:说明|教程|指南|方法|步骤|失败原因|报错原因|了吗)|\bhow\s+(?:to|do\s+i|can\s+i)\s+push\b)/i;
 const GIT_AUTH_FAILURE_RE: RegExp = /(?:could\s+not\s+read\s+Username|Authentication\s+failed|terminal\s+prompts\s+disabled|No\s+such\s+device\s+or\s+address|GIT_PUSH_AUTH_REQUIRED|Permission\s+denied\s*\(publickey\)|HTTP\s*401|HTTP\s*403|401\s+Unauthorized|403\s+Forbidden)/i;
 const GLOBAL_VALUE_FLAGS: string[] = ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--exec-path'];
@@ -33,15 +37,45 @@ export function isGitDeliveryDiagnosisPrompt(prompt: string): boolean {
   return DIAGNOSIS_PROMPT_RE.test(trimmed);
 }
 
+export function stripHarmonyNegatedGitMentions(prompt: string): string {
+  if (!prompt) {
+    return '';
+  }
+  return prompt
+    .replace(NEGATED_FORCE_PUSH_SPAN_RE, ' ')
+    .replace(GIT_NEGATED_ZH_CLAUSE_RE, ' ')
+    .replace(GIT_NEGATED_EN_CLAUSE_RE, ' ');
+}
+
+export function hasHarmonyNegatedGitPush(prompt: string): boolean {
+  const instruction: string = (prompt ?? '').trim();
+  if (!instruction) {
+    return false;
+  }
+  return GIT_PUSH_NEGATED_RE.test(instruction.replace(NEGATED_FORCE_PUSH_SPAN_RE, ' '));
+}
+
+export function hasHarmonyNegatedGitCommit(prompt: string): boolean {
+  const instruction: string = (prompt ?? '').trim();
+  if (!instruction) {
+    return false;
+  }
+  return GIT_COMMIT_NEGATED_RE.test(instruction.replace(NEGATED_FORCE_PUSH_SPAN_RE, ' '));
+}
+
 export function requestsHarmonyGitCommit(prompt: string): boolean {
   const instruction: string = (prompt ?? '').trim();
   if (!instruction || isGitDeliveryDiagnosisPrompt(instruction)) {
     return false;
   }
-  if (!GIT_COMMIT_PUSH_INTENT_RE.test(instruction) || !GIT_COMMIT_REQUEST_RE.test(instruction)) {
+  if (hasHarmonyNegatedGitCommit(instruction) || GIT_COMMIT_QUESTION_OR_GUIDE_RE.test(instruction)) {
     return false;
   }
-  return !GIT_COMMIT_NEGATED_RE.test(instruction);
+  const stripped: string = stripHarmonyNegatedGitMentions(instruction);
+  if (!GIT_COMMIT_PUSH_INTENT_RE.test(stripped) || !GIT_COMMIT_REQUEST_RE.test(stripped)) {
+    return false;
+  }
+  return true;
 }
 
 export function requestsHarmonyGitPush(prompt: string): boolean {
@@ -49,10 +83,11 @@ export function requestsHarmonyGitPush(prompt: string): boolean {
   if (!instruction || isGitDeliveryDiagnosisPrompt(instruction)) {
     return false;
   }
-  if (!GIT_COMMIT_PUSH_INTENT_RE.test(instruction) || !GIT_PUSH_REQUEST_RE.test(instruction)) {
+  if (hasHarmonyNegatedGitPush(instruction) || GIT_PUSH_QUESTION_OR_GUIDE_RE.test(instruction)) {
     return false;
   }
-  if (GIT_PUSH_NEGATED_RE.test(instruction) || GIT_PUSH_QUESTION_OR_GUIDE_RE.test(instruction)) {
+  const stripped: string = stripHarmonyNegatedGitMentions(instruction);
+  if (!GIT_COMMIT_PUSH_INTENT_RE.test(stripped) || !GIT_PUSH_REQUEST_RE.test(stripped)) {
     return false;
   }
   return true;

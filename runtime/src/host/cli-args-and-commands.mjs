@@ -55,7 +55,11 @@ export const BOOLEAN_ARGS = new Set([
   '--require-holdout',
   '--requires-workspace-mutation',
   '--overwrite',
-  '--disabled'
+  '--disabled',
+  '--dry-run',
+  '--offline-router',
+  '--spawn-now',
+  '--offline-bot'
 ]);
 
 export const APPROVAL_TTL_MS = 900_000;
@@ -194,6 +198,7 @@ export const parseBoolean = (value, fallback = false) => {
 };
 
 export const modelOverridesFromArgs = () => ({
+  ...(argValue('--provider-id') !== undefined ? { providerId: argValue('--provider-id') } : {}),
   ...(argValue('--provider') !== undefined ? { provider: argValue('--provider') } : {}),
   ...(argValue('--protocol') !== undefined ? { protocol: argValue('--protocol') } : {}),
   ...(argValue('--model') !== undefined ? { model: argValue('--model') } : {}),

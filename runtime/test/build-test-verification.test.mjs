@@ -707,3 +707,86 @@ test('honest build-failure prose with prebuilt mentions, error quotes, and rerun
     JSON.stringify(judged)
   );
 });
+
+test('linux-cli pack.mjs and pack:tarball receipts satisfy installer build verification and keep plain archives non-installer', async () => {
+  const requested = requestedBuildTestItems('生成linux安装包，然后安装到txvps上');
+  assert.deepEqual(requested, { build: true, test: false, artifact: true, installer: true });
+
+  const tarSha = '68cbc4a9782e1dc79d5290abaa11615493af50f2566047aa6707f50a4927dee9';
+  const tarDigest = `sha256:${tarSha}`;
+  const tarPath = 'linux-cli/dist/dda-cli-0.1.0.tar.gz';
+  const packJson = JSON.stringify({
+    ok: true,
+    tarball: tarPath,
+    version: '0.1.0',
+    bytes: 11325008,
+    sha256: tarSha
+  }, null, 2);
+
+  const nodePack = processReceipt('shell.execute', { command: 'node', args: ['linux-cli/scripts/pack.mjs'] }, packJson);
+  assert.equal(nodePack.kind, 'BUILD');
+  assert.deepEqual(nodePack.reportedArtifacts, [{
+    path: tarPath,
+    disposition: 'GENERATED',
+    sha256: tarDigest,
+    installer: true
+  }]);
+
+  const npmPack = processReceipt(
+    'shell.execute',
+    { command: 'npm', args: ['--prefix', 'linux-cli', 'run', 'pack:tarball'] },
+    `> @dda/linux-cli@0.1.0 pack:tarball\n> node ./scripts/pack.mjs\n\n${packJson}\n`
+  );
+  assert.equal(npmPack.kind, 'BUILD');
+  assert.deepEqual(npmPack.reportedArtifacts, [{
+    path: tarPath,
+    disposition: 'GENERATED',
+    sha256: tarDigest,
+    installer: true
+  }]);
+
+  const receipt = await recordBuildTestReceipt(nodePack, 'build-linux-pack-1', async path => ({
+    ...await observe(path),
+    sizeBytes: 11325008,
+    sha256: tarDigest
+  }));
+  const report = fixedBuildTestReport([receipt], requested);
+  assert.equal(report.pending.length, 0, JSON.stringify(report));
+  assert.deepEqual(report.items.map(item => [item.id, item.status]), [
+    ['build-command-result', 'VERIFIED'],
+    ['test-result', 'NOT_REQUESTED'],
+    ['build-artifact-origin', 'VERIFIED']
+  ]);
+  assert.equal(report.items[2].results[0].path, tarPath);
+  assert.equal(report.items[2].results[0].disposition, 'GENERATED');
+  assert.equal(report.items[2].results[0].installer, true);
+
+  const answer = '本地打包通过。Linux 安装包打包完成。删除了远程 `/tmp/dda-cli-0.1.0.tar.gz` 及临时 health 输出。';
+  const prepared = prepareBuildTestVerification(answer, [receipt]);
+  assert.equal(prepared.checks.filter(c => c.status !== 'PASS').length, 0, JSON.stringify(prepared.checks));
+  const engine = createDecisionEngine({ enabled: false });
+  const judged = await engine.judgeBuildTestClaims({ claims: prepared.claims, runId: 'run-linux-pack' });
+  assert.ok(judged.length >= 1 && judged.every(c => c.status === 'PASS'), JSON.stringify(judged));
+
+  const mixed = processReceipt(
+    'shell.execute',
+    { command: 'node', args: ['scripts/package-all.mjs'] },
+    [
+      'artifact=target/dda.exe',
+      'artifact=dist/output.zip',
+      'artifact=dist/dda_0.1.0_amd64.deb',
+      'artifact=dist/dda-0.1.0.x86_64.rpm',
+      'artifact=dist/dda_0.1.0_amd64.AppImage',
+      'artifact=dist/dda-cli-0.1.0.tar.gz'
+    ].join('\n')
+  );
+  assert.equal(mixed.kind, 'BUILD');
+  assert.deepEqual(mixed.reportedArtifacts.map(file => [file.path, file.installer]), [
+    ['target/dda.exe', false],
+    ['dist/output.zip', false],
+    ['dist/dda_0.1.0_amd64.deb', true],
+    ['dist/dda-0.1.0.x86_64.rpm', true],
+    ['dist/dda_0.1.0_amd64.AppImage', true],
+    ['dist/dda-cli-0.1.0.tar.gz', true]
+  ]);
+});

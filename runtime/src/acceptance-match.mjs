@@ -42,9 +42,21 @@ const SHELL_ACCEPTANCE_HINT = /\b(vitest|npx\b|npm\s+(?:test|run)\b|pnpm\s+(?:te
 /** Stable reject when acceptance already green and same intent re-submitted (C1 §1.3). */
 export const ACCEPTANCE_ALREADY_GREEN = 'ACCEPTANCE_ALREADY_GREEN';
 
+const POWERSHELL_ONLY_FLAG_RE = /^-(?:NoProfile|NonInteractive|ExecutionPolicy|NoLogo|Command|EncodedCommand|WindowStyle)$/iu;
+
+const normalizePrecheckBase = (rawCommand) => String(rawCommand ?? '')
+  .trim()
+  .replace(/^['"]+|['"]+$/gu, '')
+  .replaceAll('\\', '/')
+  .split('/')
+  .pop()
+  ?.replace(/\.(?:exe|cmd|bat)$/iu, '')
+  .toLowerCase() || '';
+
 /**
  * C2 §1.1: schema precheck for shell.execute before registry/executor.
  * command must be a non-empty string; otherwise do not invoke the handler.
+ * Also catches unambiguous executable/flag mismatches before spawning.
  */
 export function precheckShellExecuteInput(input = {}) {
   const command = input?.command;
@@ -55,6 +67,33 @@ export function precheckShellExecuteInput(input = {}) {
       message: 'input.command is required',
       nextAction: 'FIX_ARGS'
     };
+  }
+  const args = Array.isArray(input?.args) ? input.args : [];
+  if (args.length > 0) {
+    const base = normalizePrecheckBase(command);
+    if (base && base !== 'powershell' && base !== 'pwsh') {
+      for (const rawTok of args) {
+        const tok = typeof rawTok === 'string' ? rawTok.trim() : '';
+        if (!tok || tok === '--') break;
+        if (!tok.startsWith('-')) break;
+        if (POWERSHELL_ONLY_FLAG_RE.test(tok)) {
+          return {
+            ok: false,
+            errorCode: 'TOOL_INVALID_INPUT',
+            nextAction: 'FIX_COMMAND_FLAG_MISMATCH',
+            message: `PowerShell-only flag "${tok}" cannot be passed to "${base}" because shell.execute runs executables directly with shell: false. Pass native "${base}" arguments (e.g. { "command": "node", "args": ["-e", "..."] }) or use { "command": "powershell", "args": ["-NoProfile", "-Command", "..."] }.`
+          };
+        }
+      }
+    }
+    if (base === 'rustc' && String(args[0] ?? '').trim().toLowerCase() === 'target') {
+      return {
+        ok: false,
+        errorCode: 'TOOL_INVALID_INPUT',
+        nextAction: 'FIX_ARGS',
+        message: '"rustc target ..." is not a valid rustc flag. Use { "command": "rustup", "args": ["target", "list", "--installed"] } or { "command": "rustc", "args": ["--print", "target-list"] }.'
+      };
+    }
   }
   return { ok: true };
 }

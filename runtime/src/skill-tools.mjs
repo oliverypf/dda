@@ -303,6 +303,8 @@ async function withSkillWriteLease({
 export function registerSkillTools(registry, {
   skillsDir = defaultSkillsDir(),
   getWorkspaceRoot,
+  isRunTaintedByUntrustedWeb,
+  isRunTainted,
   leaseProvider,
   onLeaseStarted,
   onLeaseConsumed,
@@ -311,6 +313,15 @@ export function registerSkillTools(registry, {
   const available = typeof leaseProvider?.canLease === 'function'
     ? leaseProvider.canLease(CAPABILITIES.WRITE_FILE)
     : true;
+  const checkTainted = () => isRunTaintedByUntrustedWeb?.() === true || isRunTainted?.() === true;
+  const assertNotTainted = () => {
+    if (checkTainted()) {
+      throw new SkillStoreError(
+        'SKILL_UNTRUSTED_WEB_TAINT',
+        'Refusing to modify persistent user skills after observing untrusted external/web content in this run.'
+      );
+    }
+  };
 
   registry.register({
     name: 'skill.list',
@@ -443,6 +454,7 @@ export function registerSkillTools(registry, {
         leaseRequest,
         context,
         execute: async (lease) => {
+          assertNotTainted();
           const { skill, markdown, overwritten } = await createUserSkill(skillsDir, normalized, { overwrite });
           return {
             ok: true,
@@ -501,6 +513,7 @@ export function registerSkillTools(registry, {
         leaseRequest,
         context,
         execute: async (lease) => {
+          assertNotTainted();
           const { skill, markdown } = await updateUserSkill(skillsDir, validId, input);
           return {
             ok: true,
@@ -547,6 +560,7 @@ export function registerSkillTools(registry, {
         leaseRequest,
         context,
         execute: async (lease) => {
+          assertNotTainted();
           const removed = await deleteUserSkill(skillsDir, validId);
           return {
             ok: true,

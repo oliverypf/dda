@@ -70,6 +70,18 @@ export const VOICE_PRESETS = Object.freeze({
     pitch: '+3%',
     eq: 'crisp'
   }),
+  'male-young': Object.freeze({
+    id: 'male-young',
+    label: '少年清朗男声',
+    gender: 'male',
+    lang: 'zh-CN',
+    preferredVoices: ['Yunze', 'Yunxi', 'Kangkang', 'Huihui'],
+    edgeVoice: 'zh-CN-YunzeNeural',
+    openaiVoice: 'fable',
+    rate: 1.10,
+    pitch: '+2%',
+    eq: 'bright'
+  }),
   'female-lead': Object.freeze({
     id: 'female-lead',
     label: '灵动女主',
@@ -105,6 +117,18 @@ export const VOICE_PRESETS = Object.freeze({
     rate: 1.13,
     pitch: '+5%',
     eq: 'crisp'
+  }),
+  'female-sweet': Object.freeze({
+    id: 'female-sweet',
+    label: '清亮甜美女声',
+    gender: 'female',
+    lang: 'zh-CN',
+    preferredVoices: ['Xiaochen', 'Xiaoxiao', 'Yaoyao', 'Huihui'],
+    edgeVoice: 'zh-CN-XiaochenNeural',
+    openaiVoice: 'nova',
+    rate: 1.09,
+    pitch: '+4%',
+    eq: 'bright'
   }),
   ai: Object.freeze({
     id: 'ai',
@@ -194,10 +218,21 @@ const EXT_SPOKEN_ZH = Object.freeze({
 
 const TECH_ACRONYMS_ZH_RE = /\b(CI|CD|CLI|API|UI|UX|SQL|SSH|TLS|SSL|JWT|MCP|SDK|GPU|CPU|FPS|HTML|CSS|SVG|PPT|OCR|VLM|LLM|RAG|KPI|PR|ID|IP|URL|HTTP|HTTPS)\b/gu;
 
+const VOICE_PRESET_ALIASES = Object.freeze({
+  'female-calm': 'female-warm',
+  'female-gentle': 'female-warm',
+  'male-calm': 'male-deep',
+  'male-mature': 'male-deep',
+  'female-energetic': 'female-sharp',
+  'male-energetic': 'male-urgent'
+});
+
 export function resolveVoicePreset(voiceHint, { gender, type, role } = {}) {
-  const key = String(voiceHint ?? '').trim().toLowerCase();
+  const rawKey = String(voiceHint ?? '').trim().toLowerCase();
+  const key = VOICE_PRESET_ALIASES[rawKey] || rawKey;
   if (key && VOICE_PRESETS[key]) return VOICE_PRESETS[key];
-  if (type === 'ai' || gender === 'ai' || /agent|ai|system|bot|智能体|系统/iu.test(String(role ?? ''))) {
+  const isExplicitHuman = type === 'human' && (gender === 'male' || gender === 'female');
+  if (!isExplicitHuman && (type === 'ai' || gender === 'ai' || /agent|ai|system|bot|智能体|系统/iu.test(String(role ?? '')))) {
     return VOICE_PRESETS.ai;
   }
   if (gender === 'female') return VOICE_PRESETS['female-lead'];
@@ -307,8 +342,10 @@ const EDGE_EXPRESSIVE_VOICES = new Set([
   'zh-CN-YunxiNeural',
   'zh-CN-YunjianNeural',
   'zh-CN-YunyangNeural',
+  'zh-CN-YunzeNeural',
   'zh-CN-XiaoyiNeural',
   'zh-CN-XiaohanNeural',
+  'zh-CN-XiaochenNeural',
   'zh-CN-YunxiaNeural'
 ]);
 

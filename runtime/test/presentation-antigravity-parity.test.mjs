@@ -313,7 +313,7 @@ const antigravityStyleHuaweiDeck = () => ({
 
 test('Antigravity-parity Huawei deck (topology + composite diagram + clean multi-line tables + main/appendix numbering + classification + restrained roadmap) builds & passes Playwright', async () => {
   assert.ok(PRESENTATION_LAYOUTS.includes('topology'));
-  assert.equal(PRESENTATION_LAYOUTS.length, 23);
+  assert.equal(PRESENTATION_LAYOUTS.length, 24);
 
   const { deck, buffer, audit } = await buildPresentationBuffer(antigravityStyleHuaweiDeck());
   assert.equal(deck.classification, '内部公开');

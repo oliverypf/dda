@@ -92,11 +92,22 @@ export const setThreads = (
   threads: HarnessReadModel['threads']
 ): HarnessReadModel => {
   const previousById = new Map(model.threads.map((thread) => [thread.id, thread]));
-  const pinned = threads.map((thread) => pinThreadCreatedAt(previousById.get(thread.id), thread));
+  const pinned = threads.map((thread) => {
+    const previous = previousById.get(thread.id);
+    const next = pinThreadCreatedAt(previous, thread);
+    const previousUpdatedAt = positiveCreatedAtMs(previous?.updatedAtMs);
+    const incomingUpdatedAt = positiveCreatedAtMs(next.updatedAtMs) ?? 0;
+    if (previousUpdatedAt !== undefined && previousUpdatedAt > incomingUpdatedAt) {
+      return { ...next, updatedAtMs: previousUpdatedAt };
+    }
+    return next;
+  });
   return {
     ...model,
     projectionVersion: model.projectionVersion + 1,
-    threads: pinned.slice().sort((left, right) => (right.updatedAtMs || 0) - (left.updatedAtMs || 0) || left.id.localeCompare(right.id))
+    threads: pinned.slice().sort((left, right) =>
+      (right.updatedAtMs || right.createdAtMs || 0) - (left.updatedAtMs || left.createdAtMs || 0)
+      || left.id.localeCompare(right.id))
   };
 };
 

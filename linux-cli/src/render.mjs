@@ -18,6 +18,7 @@ const PHASE_LABELS = Object.freeze({
   'workspace.snapshot': '工作区快照',
   'connectors.loaded': '连接器就绪',
   'thread.created': '新建会话',
+  'thread.resumed': '续接会话',
   'execution_profile.selected': '执行画像',
   'verification.started': '开始验收',
   'verification.completed': '验收完成',
@@ -29,13 +30,14 @@ const PHASE_LABELS = Object.freeze({
   'council.started': '专家团启动',
   'council.phase': '专家团阶段',
   'council.completed': '专家团裁决',
+  'tool.progress': '工具进度',
   'runtime.error': '错误',
   'run.completed': '完成',
   'run.failed': '失败',
   'run.cancelled': '取消'
 });
 
-const ANSI = Object.freeze({
+export const ANSI = Object.freeze({
   reset: '\x1b[0m',
   bold: '\x1b[1m',
   dim: '\x1b[2m',
@@ -371,6 +373,12 @@ function plainHumanEventLine(event) {
   if (kind === 'thread.created') {
     return `${label}  ${payload.threadId ?? ''}  ${payload.title ?? ''}`.trim();
   }
+  if (kind === 'thread.resumed') {
+    return `${label}  ${payload.threadId ?? ''}  turns=${payload.turnCount ?? 0}`.trim();
+  }
+  if (kind === 'tool.progress') {
+    return `${label}  ${payload.tool ?? ''}  ${payload.label ?? payload.stage ?? ''}`.trim();
+  }
   if (kind === 'execution_profile.selected') {
     return `${label}  ${payload.executionProfileId ?? ''} (${payload.source ?? 'rule'})`.trim();
   }
@@ -460,6 +468,18 @@ export function humanEventLine(event, { color = false } = {}) {
 
 export function isRuntimeEvent(value) {
   return Boolean(value && value.type === 'runtime_event' && typeof value.kind === 'string');
+}
+
+const SILENT_HUMAN_EVENTS = new Set([
+  'runtime.heartbeat',
+  'model.text_delta',
+  'model.reasoning_delta',
+  'tool.call_delta',
+  'model.request_started'
+]);
+
+export function isSilentHumanEvent(event) {
+  return Boolean(event && SILENT_HUMAN_EVENTS.has(event.kind));
 }
 
 export function formatHumanCommandResult(command, subcommand, result, { color = false, width = 84 } = {}) {
@@ -597,6 +617,190 @@ export function formatHumanCommandResult(command, subcommand, result, { color = 
       const state = s.running ? 'running' : (s.enabled === false ? 'disabled' : 'enabled');
       const ws = s.unboundProject || !s.workspacePath ? '通用对话' : s.workspacePath;
       return `定时任务  ${s.id ?? ''}  [${state}]  ${s.scheduleSummary ?? ''}  next=${formatNext(s.nextRunAtMs)}  ws=${ws}\n${s.name ?? ''}\n`;
+    }
+  }
+  if (command === 'superagent') {
+    const routeTag = (layer) => {
+      if (layer === 'FAST_FILTER') return '[Fast Path]';
+      if (layer === 'SLASH_COMMAND') return '[Fast Path · 斜杠指令]';
+      if (layer === 'THREAD_PASSTHROUGH') return '[Thread 直通]';
+      if (layer === 'SLOW_ROUTER') return '[Slow Path Router]';
+      return `[${layer ?? '-'}]`;
+    };
+    if (result.route) {
+      const lines = [
+        `${routeTag(result.route)}  routerCalled=${result.routerCalled ? 'yes' : 'no'}  thread=${result.thread?.threadKey ?? result.decision?.threadKey ?? '-'}`
+      ];
+      if (result.directReply) lines.push(result.directReply);
+      if (result.ticket?.ticketId) {
+        lines.push(`工单：${result.ticket.ticketId}  [${result.ticket.status}]  mandate=${String(result.ticket.mandateDigest ?? '').slice(0, 18)}`);
+      }
+      return `${lines.join('\n')}\n`;
+    }
+    if (result.ticket && typeof result.ticket === 'object' && !Array.isArray(result.tickets)) {
+      const t = result.ticket;
+      const paths = Array.isArray(t.mandate?.allowedPaths) ? t.mandate.allowedPaths.join(',') : '-';
+      const caps = Array.isArray(t.mandate?.allowedCapabilities) ? t.mandate.allowedCapabilities.join(',') : '-';
+      const branch = t.worktree?.branch ? `  branch=${t.worktree.branch} (${t.worktree.changedFiles?.length ?? 0} files)` : '';
+      return `工单  ${t.ticketId}  [${t.status}]  ${t.title}\n  thread=${t.threadKey}  paths=${paths}  caps=${caps}${branch}\n  ${t.routerNote ?? ''}\n`;
+    }
+    if (result.merge) {
+      const files = Array.isArray(result.merge.mergedFiles) ? result.merge.mergedFiles.length : 0;
+      return `${result.dryRun ? '预检完成' : '已采纳合并'}  files=${files}  applied=${result.merge.applied ? 'yes' : 'no'}\n`;
+    }
+    if (typeof result.worktreeRemoved === 'boolean') {
+      return `已丢弃工单  worktreeRemoved=${result.worktreeRemoved ? 'yes' : 'no'}\n`;
+    }
+    if (typeof result.checked === 'number' && Array.isArray(result.interventions)) {
+      return `Watchdog 巡检完成  checked=${result.checked}  interventions=${result.interventions.length}\n`;
+    }
+    if (result.channels && typeof result.channels === 'object' && !result.watchdog) {
+      const wx = result.channels.wechat?.routed?.length ?? 0;
+      const wxSkip = result.channels.wechat?.skipped ? ` (${result.channels.wechat.skipped})` : '';
+      const gh = result.channels.github?.ingested?.length ?? 0;
+      const ghIgn = result.channels.github?.ignored ?? 0;
+      const ghSkip = result.channels.github?.skipped ? ` (${result.channels.github.skipped})` : '';
+      return `外部渠道轮询完成  wechat=${wx}${wxSkip}  github=${gh} ignored=${ghIgn}${ghSkip}\n`;
+    }
+    if (Array.isArray(result.tickets) && !result.counts) {
+      if (result.tickets.length === 0) return '暂无 SuperAgent 工单\n';
+      return `${result.tickets.map((t) => {
+        const files = t.worktree?.changedFiles?.length ?? 0;
+        const paths = Array.isArray(t.mandate?.allowedPaths) ? t.mandate.allowedPaths.join(',') : '.';
+        const ch = t.channelMeta?.channel || 'local';
+        return `${t.ticketId}  [${t.status}]  [${ch}]  paths=${paths}  files=${files}  ${t.title}`;
+      }).join('\n')}\n`;
+    }
+    if (result.counts) {
+      const c = result.counts;
+      const maxWorkers = result.config?.maxConcurrentWorkers ?? '-';
+      const lines = [
+        `SuperAgent 状态  workers=${c.runningWorkers}/${maxWorkers}  subscriptions=${c.activeSubscriptions}  pendingEffects=${c.pendingEffects}  watchdog=${c.watchdogEvents}`,
+        `工单  open=${c.openTickets}  running=${c.runningTickets}  review=${c.readyForReviewTickets}  blocked=${c.blockedTickets}  completed=${c.completedTickets}  stopped=${c.stoppedTickets}  failed=${c.failedTickets}`
+      ];
+      if (Array.isArray(result.tickets) && result.tickets.length > 0) {
+        lines.push('最近工单：');
+        for (const t of result.tickets.slice(0, 10)) {
+          const files = t.worktree?.changedFiles?.length ?? 0;
+          const ch = t.channelMeta?.channel || 'local';
+          lines.push(`  ${t.ticketId}  [${t.status}]  [${ch}]  files=${files}  ${t.title}`);
+        }
+      }
+      return `${lines.join('\n')}\n`;
+    }
+    if (result.config) {
+      const cfg = result.config;
+      return `SuperAgent 配置  enabled=${cfg.enabled ? 'yes' : 'no'}  maxWorkers=${cfg.maxConcurrentWorkers}  isolation=${cfg.isolationMode}  paths=${(cfg.allowedPaths ?? []).join(',')}\n`;
+    }
+  }
+  if (command === 'bothub' || command === 'bots') {
+    if (Array.isArray(result.generatedMessages) && result.userMessage) {
+      const lines = [`[BotHub · ${result.route || 'SENT'}] ${result.userMessage.senderName}: ${result.userMessage.text}`];
+      for (const m of result.generatedMessages) {
+        const relay = m.handoffFromBotId ? ' [接力]' : '';
+        lines.push(`  @${m.senderHandle}${relay}: ${m.text}`);
+      }
+      if (Array.isArray(result.generatedCheckins) && result.generatedCheckins.length > 0) {
+        lines.push(`  待审批 Check-in: ${result.generatedCheckins.map((c) => `${c.checkinId} (${c.title})`).join(', ')}`);
+      }
+      return `${lines.join('\n')}\n`;
+    }
+    if (result.counts) {
+      const c = result.counts;
+      const lines = [
+        `BotHub 状态  bots=${c.activeBots}/${c.totalBots}  rooms=${c.totalRooms}(groups=${c.groupRooms})  routines=${c.totalRoutines}  spaces=${c.totalSpaces}  pendingCheckins=${c.pendingCheckins}  pacts=${c.totalPacts}`
+      ];
+      if (Array.isArray(result.rooms) && result.rooms.length > 0) {
+        lines.push('房间：');
+        for (const r of result.rooms.slice(0, 8)) {
+          lines.push(`  ${r.roomId}  [${r.kind}]  bots=${(r.botIds ?? []).length}  humans=${(r.humanMembers ?? []).length}  policy=${r.handoffPolicy}  ${r.title}`);
+        }
+      }
+      return `${lines.join('\n')}\n`;
+    }
+    if (Array.isArray(result.bots)) {
+      return `${result.bots.map((b) => `@${b.handle}  [${b.status}]  ${b.name}  (${b.roleTitle})`).join('\n')}\n`;
+    }
+    if (Array.isArray(result.rooms)) {
+      return `${result.rooms.map((r) => `${r.roomId}  [${r.kind}]  policy=${r.handoffPolicy}  invite=${r.inviteCode}  ${r.title}`).join('\n')}\n`;
+    }
+    if (result.routine) {
+      return `已保存 Routine ${result.routine.routineId}  ${result.routine.title}  steps=${(result.routine.steps ?? []).length}\n`;
+    }
+    if (Array.isArray(result.routines)) {
+      return result.routines.length === 0 ? '暂无 BotHub Routine\n' : `${result.routines.map((r) => `${r.routineId}  runs=${r.runCount}  ${r.title}`).join('\n')}\n`;
+    }
+    if (result.space) {
+      return `Space ${result.space.spaceId}  [${result.space.kind}]  v${result.space.version}  share=${result.space.shareToken}  ${result.space.title}\n`;
+    }
+    if (Array.isArray(result.spaces)) {
+      return result.spaces.length === 0 ? '暂无共享 Space\n' : `${result.spaces.map((s) => `${s.spaceId}  [${s.kind}]  v${s.version}  ${s.title}`).join('\n')}\n`;
+    }
+    if (result.pact) {
+      return `Muse Network Pact ${result.pact.pactId}  ${result.pact.topic}\n${result.pact.outcomeSummary}\n`;
+    }
+    if (result.checkin) {
+      return `Check-in ${result.checkin.checkinId}  [${result.checkin.status}]  ${result.checkin.title}\n`;
+    }
+    if (Array.isArray(result.checkins)) {
+      return result.checkins.length === 0 ? '暂无审批 Check-in\n' : `${result.checkins.map((c) => `${c.checkinId}  [${c.status}]  ${c.title}`).join('\n')}\n`;
+    }
+    if (result.inviteCode) {
+      return `邀请码：${result.inviteCode}\n`;
+    }
+  }
+  if (command === 'wechat') {
+    if (result.qrTerminal) {
+      return `请使用手机微信扫码绑定 DDA：\n\n${result.qrTerminal}\n\n备用链接：${result.qrcodeImgContent ?? ''}\n`;
+    }
+    if (result.loggedOut) {
+      return '已解除微信绑定并清理本地凭据。\n';
+    }
+    if (result.config && result.state) {
+      const c = result.config;
+      const s = result.state;
+      const bindState = s.tokenExpired ? '已过期（需重新扫码）' : (s.bound ? '已绑定' : '未绑定');
+      const runState = c.enabled ? '已启用' : '已暂停';
+      const ws = c.unboundProject || !c.workspacePath ? '通用对话' : c.workspacePath;
+      const lines = [
+        `微信接入  [${bindState}]  [${runState}]  mode=${c.threadMode ?? 'reuse_thread'}`,
+        `账号：owner=${c.ownerUserId || '-'}  bot=${c.botId || '-'}`,
+        `工作区：${ws}`
+      ];
+      if (s.activePoller?.owner) {
+        lines.push(`当前轮询宿主：${s.activePoller.owner} (pid=${s.activePoller.pid ?? 0})`);
+      }
+      if (s.lastError) {
+        lines.push(`最近错误：${s.lastError}`);
+      }
+      if (Array.isArray(s.recentMessages) && s.recentMessages.length > 0) {
+        lines.push('最近消息：');
+        for (const m of s.recentMessages.slice(0, 6)) {
+          lines.push(`  [${m.direction}:${m.status}] ${m.userId || '-'}  ${String(m.preview ?? '').slice(0, 60)}`);
+        }
+      }
+      return `${lines.join('\n')}\n`;
+    }
+  }
+  if (command === 'provider') {
+    if (Array.isArray(result.presets)) {
+      if (result.presets.length === 0) return '暂无内置供应商预设\n';
+      return `${result.presets.map((p) => `${p.id}  ${p.name}  (${p.provider}/${p.protocol})  model=${p.defaultModel}  url=${p.baseURL}  key=${p.apiKeyEnv}`).join('\n')}\n`;
+    }
+    if (Array.isArray(result.providers)) {
+      if (result.providers.length === 0) return '暂无已配置模型供应商\n';
+      return `${result.providers.map((p) => {
+        const mark = p.active || p.id === result.activeProviderId ? '*' : ' ';
+        const state = p.enabled === false ? 'disabled' : 'enabled';
+        const url = p.endpoint || p.baseURL || '-';
+        return `${mark} ${p.id}  [${state}]  ${p.name ?? p.id}  (${p.provider}/${p.protocol ?? '-'})  model=${p.model}  url=${url}  key=${p.apiKeyEnv ?? '-'}`;
+      }).join('\n')}\n`;
+    }
+    if (result.provider && typeof result.provider === 'object') {
+      const p = result.provider;
+      const mark = p.active ? ' [默认]' : '';
+      const state = p.enabled === false ? 'disabled' : 'enabled';
+      return `供应商  ${p.id}${mark}  [${state}]  ${p.name ?? p.id}\n  ${p.provider}/${p.protocol ?? '-'}  model=${p.model}  url=${p.endpoint || p.baseURL || '-'}  key=${p.apiKeyEnv ?? '-'}\n`;
     }
   }
   if (command === 'git-audit' && Array.isArray(result.checkpoints)) {

@@ -22,8 +22,10 @@ const VISUAL_HEAVY_LAYOUTS = new Set([
   'matrix',
   'composite',
   'architecture',
+  'topology',
   'flowchart',
   'sequence',
+  'freeform',
   'diagram',
   'chart',
   'table',
@@ -155,7 +157,7 @@ export async function captureSlideReviewImages(previewHtml, {
 
 const VISUAL_REVIEW_SYSTEM_PROMPT = [
   'You are an executive presentation & technical diagram reviewer (Huawei / management-consulting caliber) auditing rendered 16:9 slide screenshots paired with each slide\'s exact diagram topology when available.',
-  'Inspect each screenshot for: (1) diagram accuracy against user focus/feedback and slide claims (wrong arrow direction, missing/extra connectors, misconnected nodes, mismatched labels, tangled lines, or broken custom SVG geometry); (2) visual crowding, text clipping/overflow, awkward orphan line wraps, or colliding boxes/arrows/SVG text; (3) 5-second executive hierarchy and alignment; (4) color contrast and VI restraint; (5) redundant headers, cluttered footers, or truly broken lopsided panels.',
+  'Inspect each screenshot for: (1) diagram accuracy against user focus/feedback and slide claims (wrong arrow direction, missing/extra connectors, misconnected nodes, mismatched labels, tangled lines, or broken custom SVG geometry); (2) visual crowding, text clipping/overflow, awkward orphan line wraps, or colliding boxes/arrows/SVG text; (3) 3-band Huawei slide hierarchy — top/bottom key points (topBullets/bottomBullets/bullets) MUST stay clean and unboxed (flag mindless box-in-box around prose or redundant outer wrappers around diagrams/tables!), while the middle band carries either a clean table or a hierarchical solution diagram (architecture/topology/flowchart/sequence/interaction) where outer big boxes (layers/domains/stages/groups/actorGroups/phases) wrap related inner small boxes; (4) Huawei engineering VI restraint on huawei-exec decks (pure #FFFFFF inner boxes with crisp #191919 black borders, #F5F5F5 headers for outer domain/table headers, red #C7000B titles, Microsoft YaHei typography, black body text, red+bold ONLY for focal emphasis, minimal decorative stripes, zero pastel/pink/rainbow AI-style tinted card fills); (5) redundant headers, cluttered footers, or truly broken lopsided panels.',
   'CRITICAL: Never demand filler prose or extra bullets on a clean, concise executive slide with intentional whitespace; only suggest concrete layout/copy/diagram improvements that genuinely elevate executive accuracy and readability. When a slide includes diagramSummary (node IDs, edge indices, actor IDs, message steps, or SVG text), reference exact IDs/indices/text in issue and suggestedPatch (prefer presentation.patch op="patch_diagram" or "update_slide").',
   'Return ONLY strict JSON matching:',
   '{"status":"PASS"|"REVISE","score":0-100,"summary":"concise 1-sentence verdict","findings":[{"slide":1,"severity":"high"|"medium"|"low","category":"crowding"|"whitespace"|"contrast"|"diagram"|"hierarchy"|"truncation","issue":"exact visual problem with spatial region and node/edge IDs","suggestedPatch":"concrete presentation.patch change"}]}',
@@ -167,11 +169,320 @@ const VISION_REVIEW_TIMEOUT_MS = 45_000;
 export const supportsVisionModel = sharedSupportsVisionModel;
 export const selectVisionModelEntry = selectSharedVisionModelEntry;
 
-const buildVisualReviewUserPrompt = ({ deckTitle = '', focus = '', slides = [], layoutAudit, visualCheck } = {}) => {
+const SKETCH_FIDELITY_PROMPT_ADDENDUM = [
+  'REFERENCE SKETCH COMPARISON (highest priority — compare each rendered slide directly against the attached reference sketch image(s)):',
+  '(a) Missing or hallucinated boxes, containers, text labels, or annotations;',
+  '(b) 2D spatial layout mismatch (left/center/right, top/bottom, container nesting, row/column alignment);',
+  '(c) Shape primitive mismatch (cylinder, diamond, cloud, chevron, ellipse, dashed container, block arrow, brace, callout);',
+  '(d) Arrow direction, port attachment, dashed/solid line style, arrowhead polarity, or connector label mismatch;',
+  '(e) Overlap, crowding, or clipped text inside shapes.',
+  'Emit category="sketch_mismatch" (or "diagram") with exact element IDs, suggested x/y/w/h, shape, reverseEdges, updateEdges, or addNodes for presentation.patch (op="patch_diagram").'
+].join('\n');
+
+const SKETCH_EXTRACT_SYSTEM_PROMPT = [
+  'You are an expert technical architect and PowerPoint vector designer converting a hand-drawn sketch, whiteboard photo, wireframe, or diagram image into a 100% native editable PowerPoint blueprint on a normalized 1000x560 canvas (origin top-left).',
+  'Regularize rough hand-drawn positions onto clean aligned rows/columns and symmetric box sizes while faithfully preserving the exact 2D topology, container nesting, shape types, colors, verbatim labels, and arrow directions.',
+  'NEVER output SVG markup; use ONLY native PPT element shapes:',
+  'container, roundRect, rect, pill, ellipse, diamond, cylinder, cloud, hexagon, octagon, pentagon, parallelogram, trapezoid, triangle, chevron, homePlate, notchedArrow, rightArrow, leftArrow, upArrow, downArrow, leftRightArrow, upDownArrow, circularArrow, document, cube, funnel, donut, callout, leftBrace, rightBrace, leftBracket, rightBracket, star, plus, text.',
+  'Return ONLY strict JSON matching:',
+  '{"summary":"1-2 sentence overview","recommendedLayout":"freeform"|"architecture"|"topology"|"flowchart"|"sequence","slideTitle":"concise title","subtitle":"optional 1-line subtitle","canvas":{"width":1000,"height":560},"elements":[{"id":"el_1","shape":"container|roundRect|cylinder|...","x":0,"y":0,"w":180,"h":80,"label":"verbatim label","detail":"optional","bullets":[],"badge":"","status":"","tone":"neutral|accent|secondary|emerald|amber|rose|violet","fill":"#optional","stroke":"#optional","borderStyle":"solid|dashed|dotted|none","emphasis":false}],"edges":[{"from":"el_1","to":"el_2","label":"optional","fromPort":"auto|top|bottom|left|right","toPort":"auto|top|bottom|left|right","routing":"orthogonal|straight","style":"solid|dashed","bidirectional":false,"tone":""}],"notes":["optional layout note"]}'
+].join('\n');
+
+const parseImageDimensions = (buf) => {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf.length >= 24 && buf.toString('ascii', 12, 16) === 'IHDR') {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf.length >= 10) {
+    const width = buf.readUInt16LE(6);
+    const height = buf.readUInt16LE(8);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < buf.length) {
+      if (buf[offset] !== 0xff) break;
+      const marker = buf[offset + 1];
+      const segLen = buf.readUInt16BE(offset + 2);
+      if ([0xc0, 0xc1, 0xc2].includes(marker) && offset + 9 <= buf.length) {
+        const height = buf.readUInt16BE(offset + 5);
+        const width = buf.readUInt16BE(offset + 7);
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      if (segLen < 2) break;
+      offset += 2 + segLen;
+    }
+  }
+  if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && buf.length >= 30 && buf.toString('ascii', 8, 12) === 'WEBP') {
+    const chunk = buf.toString('ascii', 12, 16);
+    if (chunk === 'VP8X' && buf.length >= 30) {
+      const width = 1 + buf.readUIntLE(24, 3);
+      const height = 1 + buf.readUIntLE(27, 3);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (chunk === 'VP8L' && buf.length >= 25) {
+      const bits = buf.readUInt32LE(21);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (chunk === 'VP8 ' && buf.length >= 30) {
+      const width = buf.readUInt16LE(26) & 0x3fff;
+      const height = buf.readUInt16LE(28) & 0x3fff;
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+  }
+  return null;
+};
+
+const extractJsonObject = (rawText) => {
+  const cleaned = String(rawText ?? '').trim();
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/iu.exec(cleaned)?.[1]?.trim() ?? cleaned;
+  const start = fenced.indexOf('{');
+  const end = fenced.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(fenced.slice(start, end + 1));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+const sanitizeSketchBlueprint = (parsed) => {
+  const canvasW = Math.max(100, Number(parsed?.canvas?.width) || 1000);
+  const canvasH = Math.max(100, Number(parsed?.canvas?.height) || 560);
+  const usedIds = new Set();
+  const elements = Array.isArray(parsed?.elements)
+    ? parsed.elements.slice(0, 36).map((el, idx) => {
+        if (!el || typeof el !== 'object') return null;
+        const x = Number(el.x);
+        const y = Number(el.y);
+        const w = Number(el.w ?? el.width);
+        const h = Number(el.h ?? el.height);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
+        let id = String(el.id ?? '').trim().slice(0, 48) || `el_${idx + 1}`;
+        if (usedIds.has(id)) {
+          let s = 2;
+          while (usedIds.has(`${id}_${s}`)) s += 1;
+          id = `${id}_${s}`;
+        }
+        usedIds.add(id);
+        return {
+          id,
+          shape: String(el.shape ?? el.kind ?? 'roundRect').trim().slice(0, 32) || 'roundRect',
+          x: Math.round(Math.max(0, Math.min(canvasW - 10, x))),
+          y: Math.round(Math.max(0, Math.min(canvasH - 10, y))),
+          w: Math.round(Math.max(16, Math.min(canvasW, w))),
+          h: Math.round(Math.max(16, Math.min(canvasH, h))),
+          ...(typeof el.label === 'string' && el.label.trim() ? { label: el.label.trim().slice(0, 120) } : {}),
+          ...(typeof el.detail === 'string' && el.detail.trim() ? { detail: el.detail.trim().slice(0, 160) } : {}),
+          ...(Array.isArray(el.bullets) && el.bullets.length ? { bullets: el.bullets.filter((b) => typeof b === 'string' && b.trim()).slice(0, 5).map((b) => b.trim().slice(0, 110)) } : {}),
+          ...(typeof el.badge === 'string' && el.badge.trim() ? { badge: el.badge.trim().slice(0, 24) } : {}),
+          ...(typeof el.status === 'string' && el.status.trim() ? { status: el.status.trim().slice(0, 18) } : {}),
+          ...(typeof el.tone === 'string' && el.tone.trim() ? { tone: el.tone.trim().slice(0, 24) } : {}),
+          ...(typeof el.fill === 'string' && el.fill.trim() ? { fill: el.fill.trim().slice(0, 16) } : {}),
+          ...(typeof el.stroke === 'string' && el.stroke.trim() ? { stroke: el.stroke.trim().slice(0, 16) } : {}),
+          ...(typeof el.borderStyle === 'string' && ['solid', 'dashed', 'dotted', 'none'].includes(el.borderStyle.trim().toLowerCase()) ? { borderStyle: el.borderStyle.trim().toLowerCase() } : {}),
+          ...(el.emphasis === true ? { emphasis: true } : {})
+        };
+      }).filter(Boolean)
+    : [];
+  const validIds = new Set(elements.map((e) => e.id));
+  const edges = Array.isArray(parsed?.edges)
+    ? parsed.edges.slice(0, 40).map((edge) => {
+        if (!edge || typeof edge !== 'object') return null;
+        const from = String(edge.from ?? '').trim();
+        const to = String(edge.to ?? '').trim();
+        if (!from || !to || !validIds.has(from) || !validIds.has(to)) return null;
+        return {
+          from,
+          to,
+          ...(typeof edge.label === 'string' && edge.label.trim() ? { label: edge.label.trim().slice(0, 80) } : {}),
+          ...(typeof edge.fromPort === 'string' && ['auto', 'top', 'bottom', 'left', 'right'].includes(edge.fromPort.toLowerCase()) ? { fromPort: edge.fromPort.toLowerCase() } : {}),
+          ...(typeof edge.toPort === 'string' && ['auto', 'top', 'bottom', 'left', 'right'].includes(edge.toPort.toLowerCase()) ? { toPort: edge.toPort.toLowerCase() } : {}),
+          ...(edge.routing === 'straight' ? { routing: 'straight' } : { routing: 'orthogonal' }),
+          ...(edge.style === 'dashed' || edge.dashed === true ? { style: 'dashed' } : {}),
+          ...(edge.bidirectional === true ? { bidirectional: true } : {}),
+          ...(typeof edge.tone === 'string' && edge.tone.trim() ? { tone: edge.tone.trim().slice(0, 24) } : {})
+        };
+      }).filter(Boolean)
+    : [];
+  const recLayout = ['freeform', 'architecture', 'topology', 'flowchart', 'sequence'].includes(parsed?.recommendedLayout)
+    ? parsed.recommendedLayout
+    : 'freeform';
+  return {
+    summary: typeof parsed?.summary === 'string' ? parsed.summary.trim().slice(0, 400) : '',
+    recommendedLayout: recLayout,
+    slideTitle: typeof parsed?.slideTitle === 'string' ? parsed.slideTitle.trim().slice(0, 120) : '',
+    ...(typeof parsed?.subtitle === 'string' && parsed.subtitle.trim() ? { subtitle: parsed.subtitle.trim().slice(0, 180) } : {}),
+    canvas: { width: canvasW, height: canvasH },
+    elements,
+    edges,
+    notes: Array.isArray(parsed?.notes)
+      ? parsed.notes.filter((n) => typeof n === 'string' && n.trim()).slice(0, 8).map((n) => n.trim().slice(0, 200))
+      : []
+  };
+};
+
+export async function inspectSketchForPresentation({
+  imageBytes,
+  mimeType = 'image/png',
+  fileName = 'sketch.png',
+  focus = '',
+  visionReviewer,
+  ocrFallback,
+  signal
+} = {}) {
+  const buf = Buffer.isBuffer(imageBytes) ? imageBytes : Buffer.from(imageBytes ?? []);
+  const dims = parseImageDimensions(buf);
+  const dataBase64 = buf.toString('base64');
+  const focusText = typeof focus === 'string' && focus.trim() ? focus.trim().slice(0, 600) : '';
+
+  const runOcrFallback = async (fallbackReason, extra = {}) => {
+    if (typeof ocrFallback === 'function') {
+      try {
+        const ocr = await ocrFallback();
+        const ocrLines = Array.isArray(ocr?.lines) ? ocr.lines : [];
+        const imgW = Number(ocr?.image?.width ?? dims?.width) || 1000;
+        const imgH = Number(ocr?.image?.height ?? dims?.height) || 560;
+        const elements = ocrLines
+          .filter((line) => line && typeof line.text === 'string' && line.text.trim())
+          .slice(0, 36)
+          .map((line, idx) => {
+            const box = Array.isArray(line.box) && line.box.length === 4 ? line.box : null;
+            const rawX = box ? Number(box[0]) : 60 + (idx % 4) * 220;
+            const rawY = box ? Number(box[1]) : 60 + Math.floor(idx / 4) * 90;
+            const rawW = box ? Math.max(20, Number(box[2])) : 180;
+            const rawH = box ? Math.max(16, Number(box[3])) : 52;
+            return {
+              id: `ocr_${idx + 1}`,
+              shape: 'roundRect',
+              x: Math.round((rawX / imgW) * 1000),
+              y: Math.round((rawY / imgH) * 560),
+              w: Math.round(Math.max(70, Math.min(480, (rawW / imgW) * 1000 + 28))),
+              h: Math.round(Math.max(38, Math.min(180, (rawH / imgH) * 560 + 18))),
+              label: line.text.trim().slice(0, 100)
+            };
+          });
+        if (elements.length > 0) {
+          return {
+            status: 'OCR_FALLBACK',
+            fileName,
+            ...(dims ? { imageDimensions: dims } : {}),
+            fallbackReason,
+            recommendedLayout: 'freeform',
+            canvas: { width: 1000, height: 560 },
+            elements,
+            edges: [],
+            ocrEngine: ocr?.engine ?? 'local-ocr',
+            ...extra,
+            note: 'Vision model unavailable; extracted positioned OCR text blocks as starting freeform elements. Inspect/refine boxes and add connectors manually via presentation.build.'
+          };
+        }
+      } catch {
+        // Fall through to UNAVAILABLE status when local OCR also fails.
+      }
+    }
+    return {
+      status: 'UNAVAILABLE',
+      fileName,
+      ...(dims ? { imageDimensions: dims } : {}),
+      fallbackReason,
+      recommendedLayout: 'freeform',
+      canvas: { width: 1000, height: 560 },
+      elements: [],
+      edges: [],
+      ...extra,
+      note: extra.note || 'No vision model or OCR boxes available to parse this sketch; ask the user to describe nodes/arrows or configure a vision model.'
+    };
+  };
+
+  if (typeof visionReviewer !== 'function') {
+    return runOcrFallback('VISION_REVIEWER_UNCONFIGURED');
+  }
+
+  const userLines = [
+    `Analyze reference sketch image "${fileName}"${dims ? ` (${dims.width}x${dims.height}px)` : ''}.`,
+    'Extract every container, shape primitive, verbatim label, and connector arrow onto a normalized 1000x560 canvas so presentation.build (layout="freeform") can recreate it with 100% native editable PowerPoint elements.'
+  ];
+  if (focusText) {
+    userLines.push(`Additional user instructions / focus: ${focusText}`);
+  }
+  const customContent = [
+    { type: 'text', text: userLines.join('\n') },
+    { type: 'input-image', dataUrl: `data:${mimeType};base64,${dataBase64}` }
+  ];
+
+  try {
+    const raw = await visionReviewer({
+      system: SKETCH_EXTRACT_SYSTEM_PROMPT,
+      deckTitle: fileName,
+      focus: focusText,
+      slides: [],
+      customContent,
+      reason: 'presentation-inspect-sketch',
+      signal
+    });
+    if (raw && typeof raw === 'object' && raw.unavailable === true) {
+      return runOcrFallback(
+        raw.visionUnsupported ? 'VISION_MODEL_UNSUPPORTED' : 'VISION_MODEL_UNAVAILABLE',
+        {
+          ...(raw.visionUnsupported ? { visionUnsupported: true } : {}),
+          ...(Number.isInteger(Number(raw.httpStatus)) ? { visionHttpStatus: Number(raw.httpStatus) } : {}),
+          ...(Array.isArray(raw.rejectedModels) && raw.rejectedModels.length ? { rejectedModels: raw.rejectedModels } : {}),
+          ...(raw.reason ? { note: raw.reason } : {})
+        }
+      );
+    }
+    const reviewerModel = raw && typeof raw === 'object' && typeof raw.reviewerModel === 'string' ? raw.reviewerModel : undefined;
+    const reviewerSource = raw && typeof raw === 'object' && typeof raw.reviewerSource === 'string' ? raw.reviewerSource : undefined;
+    const rawPayload = raw && typeof raw === 'object' && typeof raw.rawText === 'string' ? raw.rawText : raw;
+    const parsed = typeof rawPayload === 'string'
+      ? extractJsonObject(rawPayload)
+      : (rawPayload && typeof rawPayload === 'object' ? rawPayload : null);
+    if (!parsed) {
+      return runOcrFallback('VISION_NON_JSON_RESPONSE', {
+        ...(reviewerModel ? { reviewerModel } : {}),
+        ...(reviewerSource ? { reviewerSource } : {}),
+        ...(typeof rawPayload === 'string' ? { rawExcerpt: rawPayload.replace(/\s+/gu, ' ').trim().slice(0, 260) } : {})
+      });
+    }
+    const blueprint = sanitizeSketchBlueprint(parsed);
+    return {
+      status: 'EXTRACTED',
+      fileName,
+      ...(dims ? { imageDimensions: dims } : {}),
+      ...(reviewerModel ? { reviewerModel } : {}),
+      ...(reviewerSource ? { reviewerSource } : {}),
+      ...blueprint,
+      imageDataBase64: dataBase64,
+      imageMimeType: mimeType
+    };
+  } catch (error) {
+    const unsupported = isVisionUnsupportedError(error);
+    const cause = describeVisionError(error, { maxChars: 220 });
+    return runOcrFallback(
+      unsupported ? 'VISION_MODEL_UNSUPPORTED' : 'VISION_EXTRACT_ERROR',
+      {
+        ...(unsupported ? { visionUnsupported: true } : {}),
+        ...(Number.isInteger(Number(error?.httpStatus)) ? { visionHttpStatus: Number(error.httpStatus) } : {}),
+        note: cause
+      }
+    );
+  }
+}
+
+const buildVisualReviewUserPrompt = ({ deckTitle = '', focus = '', slides = [], layoutAudit, visualCheck, referenceImageCount = 0 } = {}) => {
   const lines = [
     `Deck title: ${deckTitle || '(untitled)'}`,
     `Reviewing ${slides.length} rendered 16:9 slide screenshot(s): ${slides.map((s) => `#${s.slide} (${s.layout || 'slide'})`).join(', ')}.`
   ];
+  if (referenceImageCount > 0) {
+    lines.push(`Comparing against ${referenceImageCount} attached reference sketch / target diagram image(s). Perform a strict side-by-side fidelity audit first.`);
+  }
   if (typeof focus === 'string' && focus.trim()) {
     lines.push(`User revision focus (highest priority — verify whether the rendered diagram/slide matches or contradicts this feedback): ${focus.trim().slice(0, 600)}`);
   }
@@ -210,14 +521,27 @@ export function createModelVisionReviewer({
     return selectVisionModelEntry(modelConfig, activeProvider, { env });
   };
 
-  const reviewer = async ({ system, deckTitle, focus, slides = [], layoutAudit, visualCheck, customContent, reason = 'presentation-visual-review', signal } = {}) => {
+  const reviewer = async ({ system, deckTitle, focus, slides = [], referenceImages = [], layoutAudit, visualCheck, customContent, reason = 'presentation-visual-review', signal } = {}) => {
     const activeProvider = typeof getActiveProvider === 'function' ? getActiveProvider() : undefined;
+    const validRefs = Array.isArray(referenceImages)
+      ? referenceImages.filter((r) => r && typeof r.dataBase64 === 'string' && r.dataBase64.length > 0)
+      : [];
     const content = Array.isArray(customContent) && customContent.length > 0
       ? customContent
       : [
-          { type: 'text', text: buildVisualReviewUserPrompt({ deckTitle, focus, slides, layoutAudit, visualCheck }) }
+          { type: 'text', text: buildVisualReviewUserPrompt({ deckTitle, focus, slides, layoutAudit, visualCheck, referenceImageCount: validRefs.length }) }
         ];
     if (!Array.isArray(customContent) || customContent.length === 0) {
+      validRefs.forEach((ref, idx) => {
+        content.push({
+          type: 'text',
+          text: `Reference Sketch / Target Diagram Image ${idx + 1}${ref.name ? ` (${ref.name})` : ''} — compare rendered PPT slide(s) directly against this sketch for completeness, 2D spatial layout, shape types, and arrow directions:`
+        });
+        content.push({
+          type: 'input-image',
+          dataUrl: `data:${ref.mimeType || 'image/png'};base64,${ref.dataBase64}`
+        });
+      });
       for (const slide of slides) {
         const topologyText = slide.diagramSummary
           ? `\nDiagram topology (exact IDs/regions/edges): ${JSON.stringify(slide.diagramSummary).slice(0, 3200)}`
@@ -438,6 +762,7 @@ export async function reviewPresentationVisuals({
   visualCheck,
   visionReviewer,
   diagramSummaries,
+  referenceImages = [],
   focus,
   includeCapturedImages = false,
   maxSlides = DEFAULT_MAX_REVIEW_SLIDES,
@@ -482,13 +807,19 @@ export async function reviewPresentationVisuals({
       note: 'Slide screenshots captured cleanly; configure an image-capable vision model to enable automated VLM aesthetic review.'
     };
   }
+  const validRefs = Array.isArray(referenceImages)
+    ? referenceImages.filter((r) => r && typeof r.dataBase64 === 'string' && r.dataBase64.length > 0)
+    : [];
   try {
     const raw = await visionReviewer({
-      system: VISUAL_REVIEW_SYSTEM_PROMPT,
+      system: validRefs.length > 0
+        ? `${VISUAL_REVIEW_SYSTEM_PROMPT}\n${SKETCH_FIDELITY_PROMPT_ADDENDUM}`
+        : VISUAL_REVIEW_SYSTEM_PROMPT,
       deckTitle: deck?.title ?? '',
       ...(focusText ? { focus: focusText } : {}),
       layoutAudit,
       visualCheck,
+      referenceImages: validRefs,
       slides: capture.images.map((img) => ({
         slide: img.slide,
         title: deck?.slides?.[img.slide - 1]?.title ?? '',

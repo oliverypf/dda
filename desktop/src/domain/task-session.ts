@@ -233,16 +233,55 @@ let sessionSeq = 0;
 export const nextClientSessionId = (now = Date.now()): string =>
   `ui-${now.toString(36)}-${(++sessionSeq).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
+const positiveTimestampMs = (value: number | undefined): number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+
 /**
- * Newest-created row first. The rail orders rows by creation time, not by last
- * activity, so a task created later always sits above older ones. Equal or
- * missing times break by sortId, so selecting a task cannot reshuffle rows
- * that share a timestamp or have not reported one yet.
+ * Latest user/assistant message activity recorded on an in-memory session.
+ * Read-only history views (no running flag, activeRun or submit receipt)
+ * return 0 so simply opening an older thread never lifts it in the sidebar.
  */
-export const newestTaskFirst = <T extends { createdAtMs: number; sortId?: string }>(items: T[]): T[] =>
+export const sessionLatestMessageAtMs = (session: TaskSession | undefined): number => {
+  if (!session) return 0;
+  let latest = Math.max(
+    positiveTimestampMs(session.lastSubmitReceipt?.atMs),
+    positiveTimestampMs(session.model.activeRun?.startedAtMs)
+  );
+  if (session.running || session.model.activeRun || session.lastSubmitReceipt) {
+    for (const item of session.model.timeline) {
+      if (item.itemId !== 'welcome' && (item.kind === 'USER' || item.kind === 'AGENT') && !item.thinking) {
+        latest = Math.max(latest, positiveTimestampMs(item.createdAtMs));
+      }
+    }
+  }
+  return latest;
+};
+
+export const threadActivityAtMs = (
+  thread: { createdAtMs?: number; updatedAtMs?: number } | undefined,
+  session?: TaskSession
+): number => Math.max(
+  positiveTimestampMs(thread?.updatedAtMs),
+  positiveTimestampMs(thread?.createdAtMs),
+  sessionLatestMessageAtMs(session)
+);
+
+export const sessionActivityAtMs = (
+  session: TaskSession,
+  boundThread?: { createdAtMs?: number; updatedAtMs?: number }
+): number => boundThread
+  ? threadActivityAtMs(boundThread, session)
+  : Math.max(positiveTimestampMs(session.createdAtMs), sessionLatestMessageAtMs(session));
+
+/**
+ * Most recently active row first. Equal or missing times break by sortId so
+ * selecting a task cannot reshuffle rows that share a timestamp or have not
+ * reported one yet.
+ */
+export const newestTaskFirst = <T extends { sortAtMs?: number; updatedAtMs?: number; createdAtMs?: number; sortId?: string }>(items: T[]): T[] =>
   items.slice().sort((left, right) => {
-    const leftMs = Number.isFinite(left.createdAtMs) ? left.createdAtMs : 0;
-    const rightMs = Number.isFinite(right.createdAtMs) ? right.createdAtMs : 0;
+    const leftMs = positiveTimestampMs(left.sortAtMs) || positiveTimestampMs(left.updatedAtMs) || positiveTimestampMs(left.createdAtMs);
+    const rightMs = positiveTimestampMs(right.sortAtMs) || positiveTimestampMs(right.updatedAtMs) || positiveTimestampMs(right.createdAtMs);
     return rightMs - leftMs || (left.sortId ?? '').localeCompare(right.sortId ?? '');
   });
 

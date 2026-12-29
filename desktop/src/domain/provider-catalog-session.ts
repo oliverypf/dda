@@ -30,8 +30,22 @@ export interface CatalogPicker {
   rows: CatalogPickerRow[];
 }
 
+export interface ProviderCatalogSummary {
+  providerId: string;
+  name: string;
+  enabled: boolean;
+  provider: string;
+  protocol: string;
+  defaultModel: string;
+  providerKey: string;
+  models: CatalogModelEntry[];
+}
+
 export interface CatalogSession {
   providerKey: string;
+  providerId?: string;
+  activeProviderId?: string;
+  allProviders?: ProviderCatalogSummary[];
   models: CatalogModelEntry[];
   fetching: boolean;
   picker: CatalogPicker | null;
@@ -42,6 +56,9 @@ export interface CatalogSession {
 export interface ProviderCatalogSnapshot {
   ok: true;
   providerKey: string;
+  providerId?: string;
+  activeProviderId?: string;
+  allProviders?: ProviderCatalogSummary[];
   provider?: string;
   models: CatalogModelEntry[];
   warning?: string;
@@ -136,6 +153,9 @@ export const applySavedCatalog = (session: CatalogSession, models: readonly Cata
 export const applyCatalogSnapshot = (session: CatalogSession, snapshot: ProviderCatalogSnapshot): CatalogSession => ({
   ...session,
   providerKey: snapshot.providerKey,
+  providerId: snapshot.providerId,
+  activeProviderId: snapshot.activeProviderId,
+  allProviders: snapshot.allProviders ? snapshot.allProviders.map((item) => ({ ...item, models: item.models.map((m) => ({ ...m })) })) : undefined,
   models: snapshot.models.map((model) => ({ ...model })),
   fetching: false,
   notice: snapshot.warning ?? '',

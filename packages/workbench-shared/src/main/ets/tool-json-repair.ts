@@ -164,6 +164,33 @@ function escapeInnerQuotesAndControlChars(text: string): string {
   return out;
 }
 
+function extractSingleFencedJson(text: string): string {
+  const fullMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text);
+  if (fullMatch) {
+    return fullMatch[1].trim();
+  }
+  const matches: RegExpExecArray[] = [];
+  const blockRe = /```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```/gi;
+  let m: RegExpExecArray | null = blockRe.exec(text);
+  while (m !== null) {
+    matches.push(m);
+    if (matches.length > 1) {
+      return text;
+    }
+    m = blockRe.exec(text);
+  }
+  if (matches.length === 1) {
+    const match = matches[0];
+    const body = match[1].trim();
+    const before = text.slice(0, match.index);
+    const after = text.slice(match.index + match[0].length);
+    if (body.startsWith('{') && body.endsWith('}') && before.indexOf('{') < 0 && after.indexOf('{') < 0) {
+      return body;
+    }
+  }
+  return text;
+}
+
 export function repairMalformedToolJson(raw: string): ToolJsonRepairResult {
   const source = (raw ?? '').trim();
   const receivedChars = source.length;
@@ -175,11 +202,7 @@ export function repairMalformedToolJson(raw: string): ToolJsonRepairResult {
   }
 
   // Pass 1: code fences, gateway `{}` prefix, concatenated duplicate, trailing commas, extra closing braces.
-  let pass1 = source;
-  const fenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(pass1);
-  if (fenceMatch) {
-    pass1 = fenceMatch[1].trim();
-  }
+  let pass1 = extractSingleFencedJson(source);
   pass1 = stripLeadingEmptyObjectPrefix(pass1);
   pass1 = pass1.replace(/,\s*([}\]])/g, '$1');
   pass1 = dedupeConcatenatedObjects(pass1);

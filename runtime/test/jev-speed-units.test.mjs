@@ -17,7 +17,7 @@ const fastPath = (name, request, overrides = {}) => readonlyFastPathDecision({
 
 test('fast path admits scoped workspace reads and PE header inspection', () => {
   assert.deepEqual([...READONLY_FAST_PATH_TOOLS].sort(), [
-    'drama.character_bible', 'drama.plan_script', 'drama.script_review',
+    'drama.character_bible', 'drama.inspect', 'drama.plan_script', 'drama.script_review',
     'kernel.workspace_find', 'kernel.workspace_focus', 'kernel.workspace_grep',
     'kernel.workspace_inspect_binary', 'kernel.workspace_list', 'kernel.workspace_read',
     'presentation.content_review', 'presentation.inspect', 'presentation.inspect_style',

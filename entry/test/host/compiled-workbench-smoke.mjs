@@ -39,7 +39,8 @@ const pageModule = specifier => {
   if (['services/WorkbenchStore', 'models/CodexTypes', 'services/LocalImages',
     'services/LocalRoleOrchestrator', 'services/LocalCommandExecutor', 'services/HarnessContract',
     'services/LocalStorageMaintenance', 'services/LocalSchedules', 'services/LocalConnectors',
-    'services/LocalCouncils', 'services/LocalNotifications', 'services/LocalSubagents',
+    'services/LocalWechat', 'services/LocalCouncils', 'services/LocalNotifications', 'services/LocalSubagents',
+    'services/LocalBothub',
     'services/LocalDeliverableBuilders', 'services/LocalWorkspaceProbes',
     'services/LocalSafetyAndVerifier'].includes(name)) {
     return loadArkTS(name);

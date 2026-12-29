@@ -1,13 +1,4 @@
 import { resolveReleaseChannel } from '../release-channel.mjs';
-import { runHistoryCommand } from '../history-cli.mjs';
-import { runPresentationCommand } from '../presentation-tools.mjs';
-import { runDiagramCommand } from '../diagram-tools.mjs';
-import { runDramaCommand } from '../drama-tools.mjs';
-import { runSkillCommand } from '../skill-tools.mjs';
-import { runCouncilCommand } from '../council-tools.mjs';
-import { runConnectorCommand } from '../connector-tools.mjs';
-import { runScheduleCommand } from '../schedule-tools.mjs';
-import { runSupervisionCommand } from '../task-supervision.mjs';
 import {
   currentArgs,
   hostRunState,
@@ -71,6 +62,13 @@ export const IN_PROCESS_SAFE_COMMANDS = Object.freeze(new Set([
   'connectors',
   'schedule',
   'schedules',
+  'superagent',
+  'superagents',
+  'bothub',
+  'bots',
+  'wechat',
+  'provider',
+  'providers',
   'evolution',
   'evolutions',
   'snapshot'
@@ -79,19 +77,60 @@ export const IN_PROCESS_SAFE_COMMANDS = Object.freeze(new Set([
 export const isInProcessSafeCommand = (cmd) => IN_PROCESS_SAFE_COMMANDS.has(String(cmd ?? ''));
 
 async function executeHostCommand(cmd) {
-  if (cmd === 'supervise') return runSupervisionCommand();
-  if (cmd === 'presentation') return runPresentationCommand();
-  if (cmd === 'diagram') return runDiagramCommand();
-  if (cmd === 'drama') return runDramaCommand();
-  if (cmd === 'skill' || cmd === 'skills') return runSkillCommand();
-  if (cmd === 'council' || cmd === 'councils') return runCouncilCommand();
-  if (cmd === 'connector' || cmd === 'connectors') return runConnectorCommand();
-  if (cmd === 'schedule' || cmd === 'schedules') return runScheduleCommand();
+  if (cmd === 'supervise') {
+    const { runSupervisionCommand } = await import('../task-supervision.mjs');
+    return runSupervisionCommand();
+  }
+  if (cmd === 'presentation') {
+    const { runPresentationCommand } = await import('../presentation-tools.mjs');
+    return runPresentationCommand();
+  }
+  if (cmd === 'diagram') {
+    const { runDiagramCommand } = await import('../diagram-tools.mjs');
+    return runDiagramCommand();
+  }
+  if (cmd === 'drama') {
+    const { runDramaCommand } = await import('../drama-tools.mjs');
+    return runDramaCommand();
+  }
+  if (cmd === 'skill' || cmd === 'skills') {
+    const { runSkillCommand } = await import('../skill-tools.mjs');
+    return runSkillCommand();
+  }
+  if (cmd === 'council' || cmd === 'councils') {
+    const { runCouncilCommand } = await import('../council-tools.mjs');
+    return runCouncilCommand();
+  }
+  if (cmd === 'connector' || cmd === 'connectors') {
+    const { runConnectorCommand } = await import('../connector-tools.mjs');
+    return runConnectorCommand();
+  }
+  if (cmd === 'schedule' || cmd === 'schedules') {
+    const { runScheduleCommand } = await import('../schedule-tools.mjs');
+    return runScheduleCommand();
+  }
+  if (cmd === 'superagent' || cmd === 'superagents') {
+    const { runSuperagentCommand } = await import('../superagent-tools.mjs');
+    return runSuperagentCommand();
+  }
+  if (cmd === 'bothub' || cmd === 'bots') {
+    const { runBothubCommand } = await import('../bothub-tools.mjs');
+    return runBothubCommand();
+  }
+  if (cmd === 'wechat') {
+    const { runWechatCommand } = await import('../wechat-tools.mjs');
+    return runWechatCommand();
+  }
+  if (cmd === 'provider' || cmd === 'providers') {
+    const { runProviderCommand } = await import('../provider-tools.mjs');
+    return runProviderCommand();
+  }
   if (cmd === 'task') {
     const { runTask } = await import('./task-orchestrator.mjs');
     return runTask();
   }
   if (cmd === 'diagnose') {
+    const { runHistoryCommand } = await import('../history-cli.mjs');
     return runHistoryCommand('diagnose', currentArgs());
   }
   if (cmd === 'support-info') {
@@ -199,7 +238,11 @@ export async function dispatchHostCommand(cmd, options = undefined) {
 }
 
 export function formatHostCommandError(error) {
-  const buildTestFailure = error?.nextAction === 'REVIEW_BUILD_TEST_CONCLUSIONS' ? trajectoryErrorPayload(error) : undefined;
+  const buildTestFailure = (error?.nextAction === 'REVIEW_BUILD_TEST_CONCLUSIONS'
+    || error?.phase === 'VERIFYING'
+    || typeof error?.reportStatus === 'string')
+    ? trajectoryErrorPayload(error)
+    : undefined;
   return {
     ok: false,
     ...(hostRunState.taskResponseRunId ? { runId: hostRunState.taskResponseRunId } : {}),

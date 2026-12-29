@@ -48,9 +48,31 @@ function reconcileRegionChildren(container: Node, desired: Node): void {
           current.setAttribute(attribute.name, attribute.value);
         }
       }
-      // Form drafts belong to the user; streaming data must not reset them.
-      if (!(current instanceof HTMLTextAreaElement) && !(current instanceof HTMLInputElement)
-        && !(current instanceof HTMLSelectElement) && !current.isEqualNode(next)) {
+      // Form drafts belong to the user; streaming data must not reset them
+      // unless the control opts into controlled value synchronization.
+      if (current instanceof HTMLTextAreaElement && next instanceof HTMLTextAreaElement) {
+        if (next.hasAttribute('data-sync-value')) {
+          if (current.defaultValue !== next.defaultValue) current.defaultValue = next.defaultValue;
+          if (current.value !== next.value) current.value = next.value;
+        }
+      } else if (current instanceof HTMLInputElement && next instanceof HTMLInputElement) {
+        if (next.hasAttribute('data-sync-value')) {
+          if (current.type === 'checkbox' || current.type === 'radio') {
+            if (current.defaultChecked !== next.defaultChecked) current.defaultChecked = next.defaultChecked;
+            if (current.checked !== next.checked) current.checked = next.checked;
+          } else {
+            if (current.defaultValue !== next.defaultValue) current.defaultValue = next.defaultValue;
+            if (current.value !== next.value) current.value = next.value;
+          }
+        }
+      } else if (current instanceof HTMLSelectElement && next instanceof HTMLSelectElement) {
+        if (next.hasAttribute('data-sync-value')) {
+          reconcileRegionChildren(current, next);
+          if (current.value !== next.value) current.value = next.value;
+        }
+      } else if (!(current instanceof HTMLTextAreaElement) && !(current instanceof HTMLInputElement)
+        && !(current instanceof HTMLSelectElement)
+        && (!current.isEqualNode(next) || next.querySelector('[data-sync-value]') !== null)) {
         reconcileRegionChildren(current, next);
       }
     } else if (current.nodeValue !== next.nodeValue) current.nodeValue = next.nodeValue;

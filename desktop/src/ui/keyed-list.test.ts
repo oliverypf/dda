@@ -6,6 +6,8 @@ import {
   syncKeyedListIncrementally,
   syncRegionContent
 } from './keyed-list';
+import { createSeedBothubSnapshot } from '../domain/bothub';
+import { renderBothubPage } from './bothub-panel';
 
 describe('keyed-list DOM reconciliation', () => {
   afterEach(() => {
@@ -110,6 +112,78 @@ describe('keyed-list DOM reconciliation', () => {
     expect(container.querySelector<HTMLInputElement>('#flag')?.value).toBe('typed');
     expect(container.querySelector('details')?.open).toBe(true);
     expect(container.querySelector('span')?.textContent).toBe('new');
+  });
+
+  it('syncRegionContent synchronizes data-sync-value controls including BotHub composer while preserving uncontrolled drafts', () => {
+    const container = document.createElement('div');
+    syncRegionContent(
+      container,
+      [
+        '<input id="search" type="search" data-sync-value value="" />',
+        '<input id="check" type="checkbox" data-sync-value />',
+        '<input id="uncontrolled" type="text" value="" />',
+        '<select id="choice" data-sync-value><option value="a" selected>A</option><option value="b">B</option></select>'
+      ].join(''),
+      () => {}
+    );
+    const search = container.querySelector<HTMLInputElement>('#search')!;
+    const check = container.querySelector<HTMLInputElement>('#check')!;
+    const uncontrolled = container.querySelector<HTMLInputElement>('#uncontrolled')!;
+    const choice = container.querySelector<HTMLSelectElement>('#choice')!;
+    search.value = 'typed query';
+    check.checked = true;
+    uncontrolled.value = 'keep me';
+    choice.value = 'a';
+
+    syncRegionContent(
+      container,
+      [
+        '<input id="search" type="search" data-sync-value value="cleared" />',
+        '<input id="check" type="checkbox" data-sync-value />',
+        '<input id="uncontrolled" type="text" value="reset attempt" />',
+        '<select id="choice" data-sync-value><option value="a">A</option><option value="b" selected>B</option><option value="c">C</option></select>'
+      ].join(''),
+      () => {}
+    );
+    expect(search.value).toBe('cleared');
+    expect(check.checked).toBe(false);
+    expect(uncontrolled.value).toBe('keep me');
+    expect(choice.options).toHaveLength(3);
+    expect(choice.value).toBe('b');
+
+    const seed = createSeedBothubSnapshot();
+    const renderComposer = (composerText: string) => renderBothubPage({
+      ...seed,
+      targetKind: 'room',
+      selectedRoomId: seed.rooms[0].roomId,
+      loading: false,
+      busy: false,
+      error: '',
+      notice: '',
+      composerText,
+      newRoomOpen: false,
+      newBotOpen: false
+    });
+
+    const bothubHost = document.createElement('div');
+    syncRegionContent(bothubHost, renderComposer(''), () => {});
+    const composer = bothubHost.querySelector<HTMLTextAreaElement>('[data-role="bothub-composer-input"]')!;
+    composer.value = '/tickets';
+
+    // Re-render with empty composerText after sending: live textarea value clears.
+    syncRegionContent(bothubHost, renderComposer(''), () => {});
+    expect(bothubHost.querySelector<HTMLTextAreaElement>('[data-role="bothub-composer-input"]')).toBe(composer);
+    expect(composer.value).toBe('');
+
+    // Programmatic mention/prefill updates live textarea value.
+    syncRegionContent(bothubHost, renderComposer('/task '), () => {});
+    expect(composer.value).toBe('/task ');
+
+    // Send failure restoration updates live textarea value.
+    syncRegionContent(bothubHost, renderComposer(''), () => {});
+    expect(composer.value).toBe('');
+    syncRegionContent(bothubHost, renderComposer('/tickets'), () => {});
+    expect(composer.value).toBe('/tickets');
   });
 
   it('syncKeyedListIncrementally mounts in batches, updates existing rows and stops when cancelled', async () => {

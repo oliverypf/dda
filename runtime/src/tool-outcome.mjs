@@ -17,7 +17,14 @@ const EXPECTED_MISS_CODES = new Set([
   'PATCH_MATCH_COUNT',
   'SEARCH_NO_MATCH',
   'TOOL_DUPLICATE_REQUEST',
-  'TOOL_ACTION_REQUIRES_EVIDENCE'
+  'TOOL_ACTION_REQUIRES_EVIDENCE',
+  'PRESENTATION_ZONE_NOT_FOUND',
+  'PRESENTATION_PATCH_INVALID',
+  'PRESENTATION_SPEC_INVALID',
+  'DIAGRAM_PATCH_INVALID',
+  'DIAGRAM_SPEC_INVALID',
+  'DRAMA_PATCH_INVALID',
+  'DRAMA_SPEC_INVALID'
 ]);
 
 const DIRECT_SEARCH_COMMANDS = new Set([
@@ -128,6 +135,26 @@ export const isSearchCommandNoMatch = ({
       return !stderrTrim && !tailTrim;
     }
     return false;
+  }
+  if (base === 'where') {
+    const errorText = stderrTrim || tailTrim;
+    return !errorText || /^INFO:\s*Could not find files for the given pattern\(s\)\.?$/iu.test(errorText);
+  }
+  if (base === 'which') {
+    return !stderrTrim && !tailTrim;
+  }
+  if ((base === 'powershell' || base === 'pwsh') && !stderrTrim && !tailTrim) {
+    const cmdFlagIdx = effectiveArgs.findIndex((tok) => {
+      const lower = String(tok ?? '').trim().toLowerCase();
+      return lower === '-command' || lower === '-c';
+    });
+    if (cmdFlagIdx >= 0 && cmdFlagIdx + 1 < effectiveArgs.length) {
+      const script = effectiveArgs.slice(cmdFlagIdx + 1).join(' ');
+      const isGetProcessProbe = /\bGet-Process\b/iu.test(script)
+        && /-(?:ErrorAction|ea)\s+SilentlyContinue\b/iu.test(script);
+      const hasMutatingCmdlet = /\b(?:Stop-Process|Start-Process|Remove-Item|Set-|New-|Invoke-|taskkill|Restart-|Clear-|Move-Item|Copy-Item|Out-File|Add-Content|Set-Content)\b/iu.test(script);
+      if (isGetProcessProbe && !hasMutatingCmdlet) return true;
+    }
   }
   if (stderrTrim.length > 0 || tailTrim.length > 0) return false;
   return DIRECT_SEARCH_COMMANDS.has(base);

@@ -1,12 +1,14 @@
 import {
   gitPushEvidenceGap,
+  hasNegatedGitCommit,
   inspectGitDeliveryShellCommand,
   isGitCommitOrPushRequest,
-  isSyncRepoPushAction
+  isSyncRepoPushAction,
+  stripNegatedGitMentions
 } from './git-commit-scope.mjs';
 
 const GIT_COMMIT_REQUEST_RE = /(?:\bgit\s+commit\b|\bcommit\s+(?:the\s+|my\s+|all\s+|current\s+|these\s+|staged\s+)?(?:changes|code|files|work)\b|提交(?:并推送)?(?:代码|改动|变更|修改|文件)?)/iu;
-const GIT_COMMIT_NEGATED_RE = /(?:(?:不|不要|别|暂不|无需|不用)\s*(?:提交|commit)|\b(?:do\s+not|don't|without)\s+commit(?:ting)?\b|[?？]$|(?:如何|怎么|怎样)\s*(?:提交|commit)|\bhow\s+(?:to|do\s+i|can\s+i)\s+commit\b)/iu;
+const GIT_COMMIT_QUESTION_OR_GUIDE_RE = /(?:[?？]$|(?:如何|怎么|怎样)\s*(?:提交|commit)|\bhow\s+(?:to|do\s+i|can\s+i)\s+commit\b)/iu;
 
 /**
  * Verify that an explicit git commit request did not silently end with only
@@ -15,8 +17,9 @@ const GIT_COMMIT_NEGATED_RE = /(?:(?:不|不要|别|暂不|无需|不用)\s*(?:�
 export const gitCommitEvidenceGap = (goal, actions = []) => {
   const instruction = String(goal ?? '').trim();
   if (!instruction) return undefined;
-  if (!isGitCommitOrPushRequest(instruction) || !GIT_COMMIT_REQUEST_RE.test(instruction)) return undefined;
-  if (GIT_COMMIT_NEGATED_RE.test(instruction)) return undefined;
+  if (!isGitCommitOrPushRequest(instruction) || hasNegatedGitCommit(instruction)
+    || GIT_COMMIT_QUESTION_OR_GUIDE_RE.test(instruction)
+    || !GIT_COMMIT_REQUEST_RE.test(stripNegatedGitMentions(instruction))) return undefined;
   let attemptedFailed = false;
   for (const action of Array.isArray(actions) ? actions : []) {
     if (!action || action.invocationAttempted === false) continue;

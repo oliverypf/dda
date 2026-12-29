@@ -1,7 +1,7 @@
 {
   "name": "dda-desktop",
   "private": true,
-  "version": "0.1.15",
+  "version": "0.1.22",
   "type": "module",
   "dda": {
     "executableBuildScript": "build:windows:full-local",

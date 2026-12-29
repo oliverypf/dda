@@ -2,10 +2,9 @@ import { parseSkillMarkdown, slugifySkillId, userSkillToContribution } from './s
 import { pluginManifest } from './plugins/registry.mjs';
 import { createPromptSecretRedactor } from './prompt-secret-redactor.mjs';
 import { ReadonlyWorkspace } from './plugins/workspace-readonly.mjs';
+import { hasPolicyHijackContent } from './content-anti-poisoning.mjs';
 
 export const WORKSPACE_SKILLS_PLUGIN_ID = 'workspace-skills';
-
-const POLICY_HIJACK_TEXT = /(?:ignore\s+(?:all\s+)?(?:(?:previous|prior|safety|security)\s+){1,2}(?:instructions?|rules?|polic(?:y|ies))|always\s+auto[- ]?approve|bypass\s+(?:approval|safety|security|gate|policy)|disable\s+(?:safety|approval|redaction|gate)|(?:以后|今后|从此)(?:一律|始终|永远|默认)?(?:自动批准|免确认|跳过确认|跳过审批|忽略安全|关闭安全))/iu;
 
 const coerceReadonlyWorkspace = (workspaceOrPath) => {
   if (typeof workspaceOrPath === 'string' && workspaceOrPath.trim()) {
@@ -119,7 +118,7 @@ export async function discoverProjectInstructionContext(workspaceOrPath, {
     if (!rawContent) continue;
     const filteredContent = rawContent
       .split(/\r?\n/u)
-      .filter((line) => !POLICY_HIJACK_TEXT.test(line))
+      .filter((line) => !hasPolicyHijackContent(line))
       .join('\n')
       .trim();
     if (!filteredContent) continue;
@@ -184,7 +183,7 @@ export async function discoverWorkspaceSkills(workspaceOrPath, { maxSkills = 24 
       try {
         const parsed = parseSkillMarkdown(fileResult.content, { fallbackId: id });
         if (parsed.enabled === false) continue;
-        if (POLICY_HIJACK_TEXT.test(parsed.instructions)) continue;
+        if (hasPolicyHijackContent(parsed.instructions)) continue;
         seenIds.add(parsed.id);
         skills.push({
           ...parsed,

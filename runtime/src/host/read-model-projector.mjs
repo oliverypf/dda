@@ -207,7 +207,7 @@ export async function runModelProfileCommand() {
   const feedbackPath = arg('--feedback-store', process.env.DDA_FEEDBACK_STORE ?? defaultFeedbackStore());
   const profilePath = arg('--profile-store', process.env.DDA_MODEL_SCENARIO_PROFILE_STORE ?? defaultModelScenarioProfileStore());
   const harnessPath = arg('--harness-event-store', process.env.DDA_HARNESS_EVENT_STORE ?? defaultHarnessEventStore());
-  const eventStore = createHarnessEventStore({ storagePath: harnessPath });
+  const eventStore = createHarnessEventStore({ storagePath: harnessPath, validateOnRead: true });
   await eventStore.load();
   const feedback = createFeedbackRegistry({ storagePath: feedbackPath, eventStore });
   const profiles = createModelScenarioProfileRegistry({ storagePath: profilePath, eventStore });
@@ -235,7 +235,7 @@ export async function runModelProfileCommand() {
 export async function runFeedbackCommand() {
   const feedbackPath = arg('--feedback-store', process.env.DDA_FEEDBACK_STORE ?? defaultFeedbackStore());
   const harnessPath = arg('--harness-event-store', process.env.DDA_HARNESS_EVENT_STORE ?? defaultHarnessEventStore());
-  const eventStore = createHarnessEventStore({ storagePath: harnessPath });
+  const eventStore = createHarnessEventStore({ storagePath: harnessPath, validateOnRead: true });
   await eventStore.load();
   const registry = createFeedbackRegistry({ storagePath: feedbackPath, eventStore });
   const operation = currentCommand() === 'bayesian' ? 'assess' : positionalOperation('list');
@@ -293,7 +293,7 @@ export async function runDecisionEvaluationCommand() {
   const runId = arg('--run-id');
   if (!runId) throw new Error('DECISION_EVALUATOR_RUN_ID_REQUIRED');
   const harnessPath = argValue('--harness-event-store') ?? process.env.DDA_HARNESS_EVENT_STORE;
-  const eventStore = harnessPath ? createHarnessEventStore({ storagePath: harnessPath }) : undefined;
+  const eventStore = harnessPath ? createHarnessEventStore({ storagePath: harnessPath, validateOnRead: true }) : undefined;
   if (eventStore) await eventStore.load();
   const trace = createAgentDecisionTrace({ storagePath: decisionTracePath, ...(eventStore ? { eventStore, runId } : {}) });
   await trace.load();
@@ -989,7 +989,7 @@ export async function runMemoryCommand() {
     }
     return { ok: true, memories };
   }
-  const eventStore = createHarnessEventStore({ storagePath: harnessPath });
+  const eventStore = createHarnessEventStore({ storagePath: harnessPath, validateOnRead: true });
   await eventStore.load();
   const journal = createMemoryJournal({ storagePath, eventStore });
   await journal.load();
@@ -1366,7 +1366,7 @@ export async function runDreamCommand() {
     ?? (controlled && scopedTrajectory && trajectoryPath ? `${trajectoryPath}.threads.json` : defaultThreadStore()));
   const harnessPath = controlled ? taskHarnessEventStore(trajectoryPath, scopedTrajectory)
     : arg('--harness-event-store', process.env.DDA_HARNESS_EVENT_STORE ?? defaultHarnessEventStore());
-  const eventStore = createHarnessEventStore({ storagePath: harnessPath });
+  const eventStore = createHarnessEventStore({ storagePath: harnessPath, validateOnRead: true });
   await eventStore.load();
   const trajectory = scopedTrajectory && !controlled ? createTrajectoryStore(trajectoryPath) : createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
   const journal = createMemoryJournal({ storagePath: memoryPath, eventStore: scopedTrajectory && !controlled ? undefined : eventStore });
@@ -1466,7 +1466,7 @@ export async function runPluginCommand() {
       : scopedPluginStore ? storagePath + '.harness-events.db'
         : controlled ? taskHarnessEventStore(trajectoryPath, scopedTrajectory) : defaultHarnessEventStore()));
   if (controlled) assertReleaseHarnessStore(harnessPath);
-  const eventStore = createHarnessEventStore({ storagePath: harnessPath });
+  const eventStore = createHarnessEventStore({ storagePath: harnessPath, validateOnRead: true });
   await eventStore.load();
   const operation = pluginOperation();
   const pluginId = argValue('--plugin-id') ?? argValue('--id');
@@ -1648,7 +1648,7 @@ export async function runEvolutionCommand() {
     ?? (controlled && scopedTrajectory && trajectoryPath ? `${trajectoryPath}.evolution-evaluations.json` : defaultEvolutionEvaluationStore()));
   const harnessPath = controlled ? taskHarnessEventStore(trajectoryPath, scopedTrajectory)
     : arg('--harness-event-store', process.env.DDA_HARNESS_EVENT_STORE ?? defaultHarnessEventStore());
-  const eventStore = createHarnessEventStore({ storagePath: harnessPath });
+  const eventStore = createHarnessEventStore({ storagePath: harnessPath, validateOnRead: true });
   await eventStore.load();
   const [{ EvolutionRegistry }, { EvolutionEvaluator }] = await Promise.all([
     import('../plugins/evolution-registry.mjs'),
@@ -1867,6 +1867,16 @@ export async function runThreadCommand() {
     return {
       ok: true,
       thread: await threads.fork(threadId, { title: argValue('--title') })
+    };
+  }
+  if (operation === 'rebind-workspace') {
+    const threadId = argValue('--thread-id');
+    if (!threadId) throw new Error('THREAD_ID_REQUIRED');
+    const rawWorkspace = String(arg('--workspace', '') ?? '').trim();
+    const nextCwd = rawWorkspace ? threadHomeForWorkspace(canonicalWorkspacePath(rawWorkspace)) : '';
+    return {
+      ok: true,
+      thread: await threads.rebindWorkspace(threadId, nextCwd)
     };
   }
   throw new Error('THREAD_OPERATION_INVALID');

@@ -33,6 +33,7 @@ export const FAILURE_TAXONOMY = Object.freeze({
   WEB_NETWORK_FAILURE: 'WEB_NETWORK_FAILURE',
   SHELL_COMMAND_FAILURE: 'SHELL_COMMAND_FAILURE',
   TOOL_SCHEMA_OR_ARG_ERROR: 'TOOL_SCHEMA_OR_ARG_ERROR',
+  TOOL_OUTPUT_CONTRACT_ERROR: 'TOOL_OUTPUT_CONTRACT_ERROR',
   TOOL_RUNTIME_EXCEPTION: 'TOOL_RUNTIME_EXCEPTION'
 });
 
@@ -77,10 +78,41 @@ const DIAGNOSTIC_TOOL_SOURCE_INDEX = Object.freeze({
   'workspace.symbols': ['runtime/src/code-structure.mjs', 'runtime/src/tool-registry.mjs']
 });
 
+const DIAGNOSTIC_TOOL_NAMESPACE_SOURCE_INDEX = Object.freeze({
+  presentation: ['runtime/src/presentation-tools.mjs', 'runtime/src/presentation-builder.mjs', 'runtime/src/plugins/task-runner.mjs', 'runtime/src/tool-registry.mjs'],
+  drama: ['runtime/src/drama-tools.mjs', 'runtime/src/drama-builder.mjs', 'runtime/src/plugins/task-runner.mjs', 'runtime/src/tool-registry.mjs'],
+  diagram: ['runtime/src/diagram-tools.mjs', 'runtime/src/diagram-builder.mjs', 'runtime/src/plugins/task-runner.mjs', 'runtime/src/tool-registry.mjs'],
+  ocr: ['runtime/src/ocr-tools.mjs', 'runtime/src/tool-registry.mjs'],
+  skill: ['runtime/src/skill-tools.mjs', 'runtime/src/skill-store.mjs', 'runtime/src/tool-registry.mjs'],
+  superagent: ['runtime/src/superagent-tools.mjs', 'runtime/src/tool-registry.mjs'],
+  wechat: ['runtime/src/wechat-tools.mjs', 'runtime/src/wechat-store.mjs', 'runtime/src/wechat-ilink.mjs'],
+  workspace: ['runtime/src/plugins/workspace-readonly.mjs', 'runtime/src/plugins/task-runner.mjs', 'runtime/src/code-structure.mjs', 'runtime/src/tool-registry.mjs'],
+  coding_plan: ['runtime/src/coding-plan-tool.mjs', 'runtime/src/plugins/task-runner.mjs', 'runtime/src/tool-registry.mjs'],
+  plan: ['runtime/src/coding-plan-tool.mjs', 'runtime/src/plugins/task-runner.mjs', 'runtime/src/tool-registry.mjs'],
+  connector: ['runtime/src/connector-tools.mjs', 'runtime/src/connector-host.mjs', 'runtime/src/mcp-host.mjs', 'runtime/src/tool-registry.mjs'],
+  mcp: ['runtime/src/connector-tools.mjs', 'runtime/src/connector-host.mjs', 'runtime/src/mcp-host.mjs', 'runtime/src/tool-registry.mjs'],
+  schedule: ['runtime/src/schedule-tools.mjs', 'runtime/src/schedule-store.mjs', 'runtime/src/tool-registry.mjs'],
+  memory: ['runtime/src/memory-tools.mjs', 'runtime/src/memory-journal.mjs', 'runtime/src/memory-verifier.mjs'],
+  council: ['runtime/src/council-tools.mjs', 'runtime/src/expert-council.mjs', 'runtime/src/council-store.mjs'],
+  subagent: ['runtime/src/subagent-runtime.mjs', 'runtime/src/subagent-worktree.mjs'],
+  browser: ['runtime/src/playwright-host.mjs', 'runtime/src/controlled-tools.mjs', 'runtime/src/tool-registry.mjs'],
+  diagnostics: ['runtime/src/diagnosis-subagent.mjs', 'runtime/src/task-diagnostics.mjs', 'runtime/src/tool-registry.mjs']
+});
+
 const DIAGNOSTIC_SOURCE_HINTS = Object.freeze({
-  'runtime/src/tool-registry.mjs': 'findFirstInvalidJsonIssue / isJsonValue & failAfterEffect (lines 115-175, 637-680); ToolInvocationCompleted errorCode/causeCode/httpStatus/timedOut/message serialization (lines 700-820)',
+  'runtime/src/tool-registry.mjs': 'findFirstInvalidJsonIssue / isJsonValue & failAfterEffect (lines 115-175, 637-680); validateValue / describeSchemaFailureDetails / TOOL_INVALID_INPUT wrapping (ToolInvocationCompleted stores raw inputError BEFORE task-runner enriches the model-facing output.message)',
+  'runtime/src/plugins/task-runner.mjs': 'parameters: tool.promptSchema ?? tool.inputSchema (~line 396: condensed promptSchema can hide strict inputSchema nested fields from the model); buildToolInputSchemaGuidance (~lines 1994-2025) & TOOL_INVALID_INPUT catch block (~lines 4581-4635) ALREADY append allowed=[...], targetPath, and minimalExample directly into the model-facing output.message',
+  'runtime/src/restricted-windows-executor.mjs': 'ACTIVE executor on win32 / WINDOWS_FULL_LOCAL: safeEnvironment builds child process env (no default PYTHONIOENCODING/PYTHONUTF8); collectProcessOutput spawns child processes. Linux-only platform/executor.mjs executionEnv is NOT used on Windows!',
+  'runtime/src/platform/executor.mjs': 'LINUX_CLI-ONLY LinuxPosixExecutor / executionEnv; createPlatformExecutor routes win32 / WINDOWS_FULL_LOCAL to RestrictedWindowsExecutor (runtime/src/restricted-windows-executor.mjs)',
+  'runtime/src/presentation-tools.mjs': 'slidePatchFieldsSchema spreads ...slideSchema.properties (build and patch share the same slide schema); buildPromptSchema/patchPromptSchema condense slide to additionalProperties:true; check topoStageSchema/topoNodeItemSchema/layers.items vs presentation-builder.mjs aliases; plan_storyline omits appendix',
+  'runtime/src/presentation-builder.mjs': 'normalizeArchitectureBody & normalizeTopologyBody accept alias fields (label ?? title ?? name, nodes ?? items) — compare against strict JSON schemas in presentation-tools.mjs for schema-vs-builder alias drift',
+  'runtime/src/drama-tools.mjs': 'drama tool schemas, promptSchema condensation & normalizeInput rules (check against drama-builder.mjs)',
+  'runtime/src/drama-builder.mjs': 'drama spec normalization, alias fields & validation constraints',
+  'runtime/src/diagram-tools.mjs': 'diagram tool schemas & dispatch (check against diagram-builder.mjs)',
+  'runtime/src/diagram-builder.mjs': 'diagram spec normalization & validation constraints',
+  'runtime/src/ocr-tools.mjs': 'reference implementation injecting PYTHONIOENCODING=utf-8 and PYTHONUTF8=1 for Python subprocesses',
   'runtime/src/host/task-workspace-wiring.mjs': 'buildActionOutcomeFields (lines 258-311) & appendActionEvent (lines 805-835): ActionFailed outcome fields',
-  'runtime/src/controlled-tools.mjs': 'perUrlFailureThreshold=2 / runFailureBudget=8 & cacheableLookupResult in-run negative cache for WEB_SOURCE_CHALLENGE/403/404/410 (lines 1256-1326); web.search / web.fetch / network.request handlers & per-URL circuit breaker (lines 1327-1595)',
+  'runtime/src/controlled-tools.mjs': 'shell.execute / test.execute handlers (~line 1272); perUrlFailureThreshold=2 / runFailureBudget=8 & cacheableLookupResult in-run negative cache for WEB_SOURCE_CHALLENGE/403/404/410; web.search / web.fetch / network.request handlers & per-URL circuit breaker',
   'runtime/src/web-lookup.mjs': 'DEFAULT_WEB_TIMEOUT_MS / DDA_WEB_TIMEOUT_MS (lines 1-45), pageChallenge & lookupFailure & webLookupCircuitOpenOutcome (lines 231-310), readLookupResponse (lines 402-444: maps adapter EXECUTOR_NETWORK_TIMEOUT -> WEB_REQUEST_TIMEOUT, plus WEB_SOURCE_CHALLENGE / WEB_SOURCE_UNAVAILABLE / WEB_PAGE_EMPTY)',
   'runtime/src/restricted-network-adapter.mjs': 'RestrictedNetworkAdapter.request (lines 165-210): DNS/TLS/timeout handling (returns EXECUTOR_NETWORK_TIMEOUT with causeCode HEADERS_WAIT_TIMEOUT or BODY_READ_TIMEOUT; only raw network.request exposes EXECUTOR_NETWORK_TIMEOUT directly)',
   'runtime/src/diagnosis-subagent.mjs': 'createDiagnosisSubagentCoordinator: inspectTask / diagnoseTask JSON-safe output boundaries, fallback branches, per-target circuit breaker & deep report synthesis',
@@ -113,8 +145,20 @@ const DIAGNOSTIC_SOURCE_HINTS = Object.freeze({
 
 const DIAGNOSTIC_SOURCE_SNIPPET_SPECS = Object.freeze({
   'runtime/src/tool-registry.mjs': [
-    { label: 'invalid-json-check', anchor: /findFirstInvalidJsonIssue\s*=/u, fallbackStart: 115, maxLines: 28 },
-    { label: 'output-validation', anchor: /failAfterEffect\s*=/u, fallbackStart: 637, maxLines: 28 }
+    { label: 'invalid-json-check', anchor: /findFirstInvalidJsonIssue\s*=/u, fallbackStart: 115, maxLines: 24, excludeOnlyTaxonomies: [FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR] },
+    { label: 'validateValue-entry', anchor: /const validateValue\s*=/u, fallbackStart: 384, maxLines: 22, whenTaxonomies: [FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR] },
+    { label: 'validateValue-object-and-union', anchor: /schema\.additionalProperties\s*===\s*false/u, fallbackStart: 425, maxLines: 28, whenTaxonomies: [FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR] },
+    { label: 'describeSchemaFailureDetails', anchor: /const describeSchemaFailureDetails\s*=/u, fallbackStart: 540, maxLines: 24, whenTaxonomies: [FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR] },
+    { label: 'output-validation', anchor: /failAfterEffect\s*=/u, fallbackStart: 637, maxLines: 26, excludeOnlyTaxonomies: [FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR] },
+    { label: 'invoke-invalid-input', anchor: /TOOL_ERROR_CODES\.INVALID_INPUT,\s*inputError/u, fallbackStart: 774, maxLines: 14, whenTaxonomies: [FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR] }
+  ],
+  'runtime/src/plugins/task-runner.mjs': [
+    { label: 'promptSchema-exposure', anchor: /parameters:\s*tool\.promptSchema\s*\?\?\s*tool\.inputSchema/u, fallbackStart: 392, maxLines: 12, whenTaxonomies: [FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR] },
+    { label: 'buildToolInputSchemaGuidance', anchor: /export const buildToolInputSchemaGuidance\s*=/u, fallbackStart: 1994, maxLines: 20, whenTaxonomies: [FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR] },
+    { label: 'tool-invalid-input-enrichment', anchor: /nextAction:\s*'FIX_ARGS'/u, fallbackStart: 4588, maxLines: 22, whenTaxonomies: [FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR] }
+  ],
+  'runtime/src/restricted-windows-executor.mjs': [
+    { label: 'safeEnvironment', anchor: /export const safeEnvironment\s*=/u, fallbackStart: 83, maxLines: 44, whenTaxonomies: [FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE], whenTools: ['shell.execute', 'test.execute'] }
   ],
   'runtime/src/diagnosis-subagent.mjs': [
     { label: 'inspect-and-diagnose-boundaries', anchor: /const inspectTask\s*=/u, fallbackStart: 325, maxLines: 30 },
@@ -145,15 +189,16 @@ const DIAGNOSTIC_SOURCE_SNIPPET_SPECS = Object.freeze({
     { label: 'network-timeout-handling', anchor: /EXECUTOR_NETWORK_TIMEOUT/u, fallbackStart: 165, maxLines: 28 }
   ],
   'runtime/src/controlled-tools.mjs': [
-    { label: 'web-thresholds-and-negative-cache', anchor: /const perUrlFailureThreshold\s*=/u, fallbackStart: 1258, maxLines: 36 },
-    { label: 'web-negative-cache-predicate', anchor: /const cacheableLookupResult\s*=/u, fallbackStart: 1303, maxLines: 24 },
-    { label: 'web-fetch-circuit-breaker', anchor: /priorFailure\.consecutiveFailures >= perUrlFailureThreshold/u, fallbackStart: 1365, maxLines: 26 }
+    { label: 'shell-execute-handler', anchor: /name:\s*'shell\.execute'/u, fallbackStart: 1270, maxLines: 22, whenTaxonomies: [FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE], whenTools: ['shell.execute'] },
+    { label: 'web-thresholds-and-negative-cache', anchor: /const perUrlFailureThreshold\s*=/u, fallbackStart: 1258, maxLines: 36, whenTaxonomies: [FAILURE_TAXONOMY.WEB_NETWORK_FAILURE], whenTools: ['web.fetch', 'web.search', 'network.request'] },
+    { label: 'web-negative-cache-predicate', anchor: /const cacheableLookupResult\s*=/u, fallbackStart: 1303, maxLines: 24, whenTaxonomies: [FAILURE_TAXONOMY.WEB_NETWORK_FAILURE], whenTools: ['web.fetch', 'web.search', 'network.request'] },
+    { label: 'web-fetch-circuit-breaker', anchor: /priorFailure\.consecutiveFailures >= perUrlFailureThreshold/u, fallbackStart: 1365, maxLines: 26, whenTaxonomies: [FAILURE_TAXONOMY.WEB_NETWORK_FAILURE], whenTools: ['web.fetch', 'web.search', 'network.request'] }
   ]
 });
 
-const MAX_PRE_SLICED_SOURCE_FILES = 8;
-const MAX_PRE_SLICED_SOURCE_BYTES = 512 * 1024;
-const MAX_PRE_SLICED_TOTAL_CHARS = 12_000;
+const MAX_PRE_SLICED_SOURCE_FILES = 10;
+const MAX_PRE_SLICED_SOURCE_BYTES = 1024 * 1024;
+const MAX_PRE_SLICED_TOTAL_CHARS = 16_000;
 const MAX_DYNAMIC_DISCOVERED_FILES = 6;
 const MAX_OUTLINE_SYMBOLS_PER_FILE = 12;
 
@@ -260,7 +305,128 @@ export function discoverDynamicSourceTargets({ runs = [], failureEvents = [], ho
   return { files: orderedFiles, targetsByFile };
 }
 
-const collectWorkspaceSourceContext = ({ toolSourceIndex, workspaceCwd, latestRunEventMs, dynamicTargets = {}, redactor }) => {
+const escapeRegExp = (str) => String(str ?? '').replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+
+const parseRejectedSchemaEvent = (evt) => {
+  const tool = String(evt?.tool ?? '').trim();
+  const msg = String(evt?.errorMessage ?? evt?.failureSummary ?? evt?.message ?? '');
+  if (!msg) return undefined;
+  const nestedAnyOfMatch = /\((input(?:\.[A-Za-z0-9_$]+|\[\d+\])+)\s+(is not allowed|is required|must be|is shorter|is longer|does not match|is not an allowed)/u.exec(msg);
+  const directMatch = /(input(?:\.[A-Za-z0-9_$]+|\[\d+\])+)\s+(is not allowed|is required|must be|is shorter|is longer|does not match|is not an allowed|does not satisfy (?:anyOf|oneOf|allOf))/u.exec(msg);
+  const chosen = nestedAnyOfMatch ?? directMatch;
+  if (!chosen) return undefined;
+  const fullPath = chosen[1];
+  const reason = chosen[2];
+  const propMatches = [...fullPath.matchAll(/\.([A-Za-z0-9_$]+)/gu)].map((m) => m[1]);
+  const rejectedKey = propMatches.length > 0 ? propMatches[propMatches.length - 1] : undefined;
+  const parentKey = propMatches.length >= 2 ? propMatches[propMatches.length - 2] : undefined;
+  const constraintKind = reason.includes('is not allowed')
+    ? 'ADDITIONAL_PROPERTY'
+    : reason.includes('is required')
+      ? 'MISSING_REQUIRED'
+      : reason.includes('must be')
+        ? 'TYPE_MISMATCH'
+        : reason.includes('is longer') || reason.includes('is shorter')
+          ? 'LENGTH_BOUND'
+          : reason.includes('does not satisfy')
+            ? 'UNION_CONSTRAINT'
+            : reason.includes('not an allowed')
+              ? 'ENUM_MISMATCH'
+              : 'SCHEMA_CONSTRAINT';
+  return {
+    tool,
+    path: fullPath,
+    ...(parentKey ? { parentKey } : {}),
+    ...(rejectedKey ? { rejectedKey } : {}),
+    ancestors: propMatches.slice(0, -1),
+    constraintKind
+  };
+};
+
+export function discoverSchemaFailureTargets({ failureEvents = [], toolSourceIndex = {}, workspaceCwd } = {}) {
+  const targetsByFile = {};
+  if (typeof workspaceCwd !== 'string' || !workspaceCwd.trim()) return targetsByFile;
+  const root = workspaceCwd.trim();
+  const schemaEvents = (Array.isArray(failureEvents) ? failureEvents : [])
+    .filter((evt) => evt?.taxonomy === FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR);
+  if (schemaEvents.length === 0) return targetsByFile;
+
+  const fileCache = new Map();
+  const readLines = (relPath) => {
+    if (fileCache.has(relPath)) return fileCache.get(relPath);
+    let lines = null;
+    try {
+      const fullPath = join(root, relPath);
+      if (existsSync(fullPath) && statSync(fullPath).isFile() && statSync(fullPath).size <= MAX_PRE_SLICED_SOURCE_BYTES) {
+        lines = readFileSync(fullPath, 'utf8').split(/\r?\n/u);
+      }
+    } catch {
+      lines = null;
+    }
+    fileCache.set(relPath, lines);
+    return lines;
+  };
+  const addLineSlice = (relPath, lineOneBased, label) => {
+    if (!Number.isInteger(lineOneBased) || lineOneBased < 1) return;
+    const entry = targetsByFile[relPath] ?? { lineHints: [], symbolHints: [], customSlices: [] };
+    if (entry.customSlices.length >= 4) return;
+    if (entry.customSlices.some((s) => Math.abs(s.line - lineOneBased) <= 10)) return;
+    entry.customSlices.push({ line: lineOneBased, label, before: 2, after: 22 });
+    targetsByFile[relPath] = entry;
+  };
+
+  for (const evt of schemaEvents) {
+    const tool = String(evt?.tool ?? '').trim();
+    const ns = tool.includes('.') ? tool.split('.')[0] : '';
+    const candidateFiles = [
+      ...(toolSourceIndex?.[tool] ?? []),
+      ...(ns ? [`runtime/src/${ns}-tools.mjs`, `runtime/src/${ns}-builder.mjs`] : [])
+    ].filter((f, idx, arr) => typeof f === 'string' && f.endsWith('-tools.mjs') && arr.indexOf(f) === idx);
+    const parsed = parseRejectedSchemaEvent(evt);
+    for (const relPath of candidateFiles) {
+      const lines = readLines(relPath);
+      if (!lines) continue;
+      if (tool) {
+        const regIdx = lines.findIndex((l) => new RegExp(`name:\\s*['"]${escapeRegExp(tool)}['"]`, 'u').test(l));
+        if (regIdx >= 0) addLineSlice(relPath, regIdx + 1, `tool-${tool}`);
+      }
+      const promptSchemaIdx = lines.findIndex((l) => /\b(?:build|patch|create|plan)PromptSchema\s*=/u.test(l));
+      if (promptSchemaIdx >= 0 && tool.includes('.')) {
+        const actionPart = tool.split('.')[1];
+        const specificIdx = lines.findIndex((l) => new RegExp(`\\b${escapeRegExp(actionPart)}PromptSchema\\s*=`, 'iu').test(l));
+        addLineSlice(relPath, (specificIdx >= 0 ? specificIdx : promptSchemaIdx) + 1, `promptSchema-${actionPart}`);
+      }
+      if (parsed?.parentKey) {
+        const parentRe = new RegExp(`^\\s*${escapeRegExp(parsed.parentKey)}\\s*:\\s*\\{`, 'u');
+        const parentIdx = lines.findIndex((l) => parentRe.test(l));
+        if (parentIdx >= 0) addLineSlice(relPath, parentIdx + 1, `schema-${parsed.parentKey}`);
+      }
+      if (parsed?.parentKey === 'stages') {
+        const topoIdx = lines.findIndex((l) => /export const topoStageSchema\s*=/u.test(l));
+        if (topoIdx >= 0) addLineSlice(relPath, topoIdx + 1, 'topoStageSchema');
+      }
+      if (parsed?.parentKey === 'nodes') {
+        const nodeIdx = lines.findIndex((l) => /const topoNodeItemSchema\s*=/u.test(l));
+        if (nodeIdx >= 0) addLineSlice(relPath, nodeIdx + 1, 'topoNodeItemSchema');
+      }
+      if (tool === 'presentation.patch') {
+        const patchSlideIdx = lines.findIndex((l) => /const slidePatchFieldsSchema\s*=/u.test(l));
+        if (patchSlideIdx >= 0) addLineSlice(relPath, patchSlideIdx + 1, 'slidePatchFieldsSchema');
+      }
+    }
+  }
+  return targetsByFile;
+}
+
+const collectWorkspaceSourceContext = ({
+  toolSourceIndex,
+  workspaceCwd,
+  latestRunEventMs,
+  dynamicTargets = {},
+  activeTaxonomies = new Set(),
+  activeTools = new Set(),
+  redactor
+}) => {
   const modifiedSinceRunFiles = [];
   if (!toolSourceIndex || typeof toolSourceIndex !== 'object' || typeof workspaceCwd !== 'string' || !workspaceCwd.trim()) {
     return { modifiedSinceRunFiles, toolSourceSnippets: undefined, toolSourceOutlines: undefined };
@@ -275,15 +441,32 @@ const collectWorkspaceSourceContext = ({ toolSourceIndex, workspaceCwd, latestRu
       uniqueFiles.push(relPath);
     }
   }
+  const snippetSpecMatches = (spec) => {
+    if (Array.isArray(spec.excludeOnlyTaxonomies) && spec.excludeOnlyTaxonomies.length > 0 && activeTaxonomies.size > 0) {
+      const onlyExcluded = [...activeTaxonomies].every((t) => spec.excludeOnlyTaxonomies.includes(t));
+      if (onlyExcluded) return false;
+    }
+    const hasTaxFilter = Array.isArray(spec.whenTaxonomies) && spec.whenTaxonomies.length > 0;
+    const hasToolFilter = Array.isArray(spec.whenTools) && spec.whenTools.length > 0;
+    if (!hasTaxFilter && !hasToolFilter) return true;
+    if (hasTaxFilter && spec.whenTaxonomies.some((t) => activeTaxonomies.has(t))) return true;
+    if (hasToolFilter && spec.whenTools.some((t) => activeTools.has(t))) return true;
+    return false;
+  };
   const snippets = {};
   const outlines = {};
   let totalChars = 0;
   let slicedFiles = 0;
+  let outlinedFiles = 0;
   for (const relPath of uniqueFiles) {
-    const specs = DIAGNOSTIC_SOURCE_SNIPPET_SPECS[relPath];
+    const rawSpecs = DIAGNOSTIC_SOURCE_SNIPPET_SPECS[relPath];
+    const specs = Array.isArray(rawSpecs) ? rawSpecs.filter(snippetSpecMatches) : undefined;
     const dynTarget = dynamicTargets?.[relPath];
-    const hasDynamic = Boolean(dynTarget && (dynTarget.lineHints?.length > 0 || dynTarget.symbolHints?.length > 0));
-    if (!specs && !hasDynamic && !CODE_OUTLINE_EXT_RE.test(relPath) && !/\.(?:json5?|toml)$/iu.test(relPath)) continue;
+    const hasDynamic = Boolean(
+      dynTarget && (dynTarget.lineHints?.length > 0 || dynTarget.symbolHints?.length > 0 || dynTarget.customSlices?.length > 0)
+    );
+    const isCodeOutlineFile = CODE_OUTLINE_EXT_RE.test(relPath);
+    if ((!specs || specs.length === 0) && !hasDynamic && !isCodeOutlineFile && !/\.(?:json5?|toml)$/iu.test(relPath)) continue;
     const fullPath = join(workspaceCwd, relPath);
     if (!existsSync(fullPath)) continue;
     let st;
@@ -296,9 +479,12 @@ const collectWorkspaceSourceContext = ({ toolSourceIndex, workspaceCwd, latestRu
     if (Number.isFinite(latestRunEventMs) && latestRunEventMs > 0 && st.mtimeMs > latestRunEventMs + 1000) {
       modifiedSinceRunFiles.push(relPath);
     }
-    if (slicedFiles >= MAX_PRE_SLICED_SOURCE_FILES || totalChars >= MAX_PRE_SLICED_TOTAL_CHARS) continue;
     if (st.size > MAX_PRE_SLICED_SOURCE_BYTES) continue;
-    if (!specs && !hasDynamic && !(toolSourceIndex['discovered.stack_or_target'] ?? []).includes(relPath)) continue;
+    const wantSlices = slicedFiles < MAX_PRE_SLICED_SOURCE_FILES
+      && totalChars < MAX_PRE_SLICED_TOTAL_CHARS
+      && ((specs && specs.length > 0) || hasDynamic || (toolSourceIndex['discovered.stack_or_target'] ?? []).includes(relPath));
+    const wantOutline = isCodeOutlineFile && outlinedFiles < MAX_PRE_SLICED_SOURCE_FILES;
+    if (!wantSlices && !wantOutline) continue;
     let content;
     try {
       content = readFileSync(fullPath, 'utf8');
@@ -331,21 +517,10 @@ const collectWorkspaceSourceContext = ({ toolSourceIndex, workspaceCwd, latestRu
       });
     };
 
-    if (specs) {
-      for (const spec of specs) {
-        let startIdx = Math.max(0, (spec.fallbackStart ?? 1) - 1);
-        if (spec.anchor instanceof RegExp) {
-          const foundIdx = lines.findIndex((line) => spec.anchor.test(line));
-          if (foundIdx >= 0) startIdx = Math.max(0, foundIdx - 2);
-        }
-        pushSlice(spec.label, startIdx + 1, startIdx + (spec.maxLines ?? 24));
-      }
-    }
-
     let structure;
     const ensureStructure = () => {
       if (structure !== undefined) return structure;
-      if (!CODE_OUTLINE_EXT_RE.test(relPath)) {
+      if (!isCodeOutlineFile) {
         structure = null;
         return null;
       }
@@ -357,26 +532,45 @@ const collectWorkspaceSourceContext = ({ toolSourceIndex, workspaceCwd, latestRu
       return structure;
     };
 
-    if (hasDynamic) {
-      for (const lineHint of dynTarget.lineHints ?? []) {
-        pushSlice(`stack-line-${lineHint}`, Math.max(1, lineHint - 12), Math.min(lines.length, lineHint + 16));
-      }
-      for (const symbolHint of dynTarget.symbolHints ?? []) {
-        const parsed = ensureStructure();
-        const def = parsed ? findSymbolDefinitions(parsed, symbolHint)[0] : undefined;
-        if (def && Number.isInteger(def.line)) {
-          pushSlice(`symbol-${def.name}`, Math.max(1, def.line - 2), Math.min(lines.length, def.line + 26));
+    if (wantSlices) {
+      if (specs && specs.length > 0) {
+        for (const spec of specs) {
+          let startIdx = Math.max(0, (spec.fallbackStart ?? 1) - 1);
+          if (spec.anchor instanceof RegExp) {
+            const foundIdx = lines.findIndex((line) => spec.anchor.test(line));
+            if (foundIdx >= 0) startIdx = Math.max(0, foundIdx - 2);
+          }
+          pushSlice(spec.label, startIdx + 1, startIdx + (spec.maxLines ?? 24));
         }
       }
+
+      if (hasDynamic) {
+        for (const custom of dynTarget.customSlices ?? []) {
+          pushSlice(custom.label, Math.max(1, custom.line - (custom.before ?? 2)), Math.min(lines.length, custom.line + (custom.after ?? 22)));
+        }
+        for (const lineHint of dynTarget.lineHints ?? []) {
+          pushSlice(`stack-line-${lineHint}`, Math.max(1, lineHint - 12), Math.min(lines.length, lineHint + 16));
+        }
+        for (const symbolHint of dynTarget.symbolHints ?? []) {
+          const parsed = ensureStructure();
+          const def = parsed ? findSymbolDefinitions(parsed, symbolHint)[0] : undefined;
+          if (def && Number.isInteger(def.line)) {
+            pushSlice(`symbol-${def.name}`, Math.max(1, def.line - 2), Math.min(lines.length, def.line + 26));
+          }
+        }
+      }
+
+      if ((!specs || specs.length === 0) && !hasDynamic && (toolSourceIndex['discovered.stack_or_target'] ?? []).includes(relPath)) {
+        pushSlice('discovered-head', 1, Math.min(lines.length, 32));
+      }
+
+      if (fileSlices.length > 0) {
+        snippets[relPath] = fileSlices;
+        slicedFiles += 1;
+      }
     }
 
-    if (!specs && !hasDynamic && (toolSourceIndex['discovered.stack_or_target'] ?? []).includes(relPath)) {
-      pushSlice('discovered-head', 1, Math.min(lines.length, 32));
-    }
-
-    if (fileSlices.length > 0) {
-      snippets[relPath] = fileSlices;
-      slicedFiles += 1;
+    if (wantOutline) {
       const parsed = ensureStructure();
       if (parsed && Array.isArray(parsed.symbols) && parsed.symbols.length > 0) {
         outlines[relPath] = parsed.symbols
@@ -388,6 +582,7 @@ const collectWorkspaceSourceContext = ({ toolSourceIndex, workspaceCwd, latestRu
             line: sym.line,
             ...(Number.isInteger(sym.endLine) && sym.endLine > sym.line ? { endLine: sym.endLine } : {})
           }));
+        outlinedFiles += 1;
       }
     }
   }
@@ -426,7 +621,7 @@ const resolveHostAppVersion = () => {
 
 const POLICY_DENIAL_CODE_RE = /^(?:NETWORK_URL_NOT_REVIEWED|APPROVAL_REJECTED|APPROVAL_DENIED|APPROVAL_TIMEOUT|TOOL_NOT_ALLOWED_IN_MODE|TOOL_OUTSIDE_EXECUTION_SCOPE|POLICY_DENIED|BLOCK(?:ED)?)$/iu;
 const LEASE_SANDBOX_CODE_RE = /^(?:SAFETY_LEASE_REQUIRED|SAFETY_NETWORK_INVALID|SCOPE_VIOLATION|PROTECTED_PATH.*|LEASE_.*|EXECUTION_LEASE_.*)$/iu;
-const SCHEMA_ARG_CODE_RE = /^(?:TOOL_CALL_ARGUMENTS_.*|TOOL_INVALID_INPUT|INVALID_INPUT|TOOL_DUPLICATE_REQUEST|SCHEMA_.*)$/iu;
+const SCHEMA_ARG_CODE_RE = /^(?:TOOL_CALL_ARGUMENTS_.*|TOOL_INVALID_INPUT|INVALID_INPUT|TOOL_DUPLICATE_REQUEST|SCHEMA_.*|(?:PRESENTATION|DIAGRAM|DRAMA)_(?:ZONE_NOT_FOUND|PATCH_INVALID|SPEC_INVALID)|SCHEDULE_(?:TIMEZONE|SPEC|CRON)_INVALID|INVALID_PLAN_STEPS)$/iu;
 const OUTPUT_CONTRACT_CODE_RE = /^(?:TOOL_OUTPUT_AFTER_EFFECT|TOOL_OUTPUT_TOO_LARGE|TOOL_INVALID_OUTPUT)$/iu;
 const WEB_TOOL_NAMES = new Set(['web.fetch', 'web.search', 'network.request', 'browser.open', 'browser.interact']);
 const SHELL_TOOL_NAMES = new Set(['shell.execute', 'test.execute']);
@@ -441,7 +636,10 @@ export function classifyFailureTaxonomy(item = {}) {
   if (LEASE_SANDBOX_CODE_RE.test(code) || LEASE_SANDBOX_CODE_RE.test(decisionReason)) {
     return { taxonomy: FAILURE_TAXONOMY.LEASE_OR_SANDBOX_BLOCKED, isPolicyBlock: true };
   }
-  if (SCHEMA_ARG_CODE_RE.test(code) || OUTPUT_CONTRACT_CODE_RE.test(code)) {
+  if (OUTPUT_CONTRACT_CODE_RE.test(code)) {
+    return { taxonomy: FAILURE_TAXONOMY.TOOL_OUTPUT_CONTRACT_ERROR, isPolicyBlock: false };
+  }
+  if (SCHEMA_ARG_CODE_RE.test(code)) {
     return { taxonomy: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, isPolicyBlock: false };
   }
   if (WEB_TOOL_NAMES.has(tool) || /^WEB_/u.test(code) || typeof item?.url === 'string' || typeof item?.host === 'string') {
@@ -1404,11 +1602,54 @@ const buildRelevantToolSourceHints = (toolSourceIndex) => {
   return Object.keys(hints).length > 0 ? hints : undefined;
 };
 
-const buildRelevantToolSourceIndex = (runs, failureEvents, signals) => {
+const isWindowsPlatformContext = ({ platform = process.platform, releaseChannel } = {}) =>
+  platform === 'win32' || releaseChannel === 'WINDOWS_FULL_LOCAL';
+
+const buildRelevantToolSourceIndex = (runs, failureEvents, signals, options = {}) => {
   const index = {};
+  const isWin = isWindowsPlatformContext(options);
   const addTool = (tool) => {
-    if (tool && DIAGNOSTIC_TOOL_SOURCE_INDEX[tool] && !index[tool]) {
+    if (!tool || index[tool]) return;
+    if (tool === 'shell.execute') {
+      index[tool] = isWin
+        ? [
+            'runtime/src/controlled-tools.mjs',
+            'runtime/src/restricted-windows-executor.mjs',
+            'runtime/src/platform/windows-command.mjs',
+            'runtime/src/platform/windows-env.mjs',
+            'runtime/src/tool-registry.mjs'
+          ]
+        : [
+            'runtime/src/controlled-tools.mjs',
+            'runtime/src/platform/executor.mjs',
+            'runtime/src/platform/environment-policy.mjs',
+            'runtime/src/tool-registry.mjs'
+          ];
+      return;
+    }
+    if (tool === 'test.execute') {
+      index[tool] = isWin
+        ? [
+            'runtime/src/controlled-tools.mjs',
+            'runtime/src/restricted-windows-executor.mjs',
+            'runtime/src/tool-registry.mjs',
+            'runtime/src/decision/build-test-verification.mjs'
+          ]
+        : [
+            'runtime/src/controlled-tools.mjs',
+            'runtime/src/platform/executor.mjs',
+            'runtime/src/tool-registry.mjs',
+            'runtime/src/decision/build-test-verification.mjs'
+          ];
+      return;
+    }
+    if (DIAGNOSTIC_TOOL_SOURCE_INDEX[tool]) {
       index[tool] = DIAGNOSTIC_TOOL_SOURCE_INDEX[tool];
+      return;
+    }
+    const ns = String(tool).includes('.') ? String(tool).split('.')[0] : '';
+    if (ns && DIAGNOSTIC_TOOL_NAMESPACE_SOURCE_INDEX[ns]) {
+      index[tool] = DIAGNOSTIC_TOOL_NAMESPACE_SOURCE_INDEX[ns];
     }
   };
   for (const evt of failureEvents) addTool(evt.tool);
@@ -1416,6 +1657,16 @@ const buildRelevantToolSourceIndex = (runs, failureEvents, signals) => {
     for (const lf of run.leaseFailures ?? []) addTool(lf.capability);
     for (const ap of run.approvals ?? []) addTool(ap.capability);
     if ((run.subagentFailures ?? []).length > 0) addTool('subagent.run_parallel');
+  }
+  const hasSchemaError = (Array.isArray(failureEvents) ? failureEvents : [])
+    .some((evt) => evt?.taxonomy === FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR);
+  if (hasSchemaError) {
+    const alreadyIndexed = new Set(Object.values(index).flat());
+    const missing = ['runtime/src/plugins/task-runner.mjs', 'runtime/src/tool-registry.mjs']
+      .filter((f) => !alreadyIndexed.has(f));
+    if (missing.length > 0) {
+      index['schema-validation'] = missing;
+    }
   }
   const signalCodes = new Set((signals ?? []).map((s) => s.code));
   if (signalCodes.has('SCOPE_VIOLATION') || signalCodes.has('LEASE_REVOKED')) {
@@ -1606,7 +1857,15 @@ export function analyzeWebNetworkFailures(failureEvents = []) {
   };
 }
 
-export function assessDiagnosticEvidence({ runs = [], failureEvents = [], preliminarySignals = [], hostLogs } = {}) {
+export function assessDiagnosticEvidence({
+  runs = [],
+  failureEvents = [],
+  preliminarySignals = [],
+  hostLogs,
+  workspaceCwd,
+  platform = process.platform,
+  releaseChannel
+} = {}) {
   const safeRuns = Array.isArray(runs) ? runs : [];
   const safeFailures = Array.isArray(failureEvents) ? failureEvents : [];
   const hasConcreteFailureDetail = (evt) => Boolean(
@@ -1675,6 +1934,34 @@ export function assessDiagnosticEvidence({ runs = [], failureEvents = [], prelim
   }
 
   const webNetworkDiagnostics = analyzeWebNetworkFailures(safeFailures);
+  const patchSchemaRaw = analyzePatchAndSchemaFailures(safeFailures, safeRuns, { workspaceCwd });
+  const schemaContractDiagnostics = patchSchemaRaw.schemaContractFailureCount > 0
+    ? {
+        schemaContractFailureCount: patchSchemaRaw.schemaContractFailureCount,
+        jsonParseFailureCount: patchSchemaRaw.jsonParseFailureCount,
+        affectedTools: patchSchemaRaw.affectedTools,
+        ...(patchSchemaRaw.rejectedSchemaPaths?.length ? { rejectedSchemaPaths: patchSchemaRaw.rejectedSchemaPaths } : {}),
+        ...(patchSchemaRaw.modelFacingGuidanceAlreadyInTaskRunner !== undefined
+          ? { modelFacingGuidanceAlreadyInTaskRunner: patchSchemaRaw.modelFacingGuidanceAlreadyInTaskRunner }
+          : {}),
+        ...(patchSchemaRaw.promptSchemaExposureActive !== undefined
+          ? { promptSchemaExposureActive: patchSchemaRaw.promptSchemaExposureActive }
+          : {}),
+        ...(patchSchemaRaw.toolsWithCondensedPromptSchema?.length
+          ? { toolsWithCondensedPromptSchema: patchSchemaRaw.toolsWithCondensedPromptSchema }
+          : {}),
+        ...(patchSchemaRaw.sharedBuildAndPatchSlideSchema !== undefined
+          ? { sharedBuildAndPatchSlideSchema: patchSchemaRaw.sharedBuildAndPatchSlideSchema }
+          : {}),
+        ...(patchSchemaRaw.schemaBuilderAliasDrifts?.length
+          ? { schemaBuilderAliasDrifts: patchSchemaRaw.schemaBuilderAliasDrifts }
+          : {}),
+        ...(patchSchemaRaw.promptSchemaCrossToolConflicts?.length
+          ? { promptSchemaCrossToolConflicts: patchSchemaRaw.promptSchemaCrossToolConflicts }
+          : {})
+      }
+    : undefined;
+  const shellEnvironmentDiagnostics = analyzeShellEnvironmentFailures(safeFailures, safeRuns, { platform, releaseChannel });
   const historicalLegacyOutcomeCount = safeFailures.filter(
     (evt) => evt?.source === 'ActionFailed' && !evt?.errorCode && !evt?.digestOnlyUnrecoverable
   ).length;
@@ -1698,6 +1985,8 @@ export function assessDiagnosticEvidence({ runs = [], failureEvents = [], prelim
         }
       : {}),
     ...(webNetworkDiagnostics ? { webNetworkDiagnostics } : {}),
+    ...(schemaContractDiagnostics ? { schemaContractDiagnostics } : {}),
+    ...(shellEnvironmentDiagnostics ? { shellEnvironmentDiagnostics } : {}),
     ...(missingEvidence.length > 0 ? { missingEvidence: missingEvidence.slice(0, 8) } : {}),
     ...(recommendedDrillDownCalls.length > 0 ? { recommendedDrillDownCalls } : {})
   };
@@ -1778,6 +2067,9 @@ const derivePreliminarySignals = (runs, executionRecords, hostLogs, failureEvent
       }
       if (byTax[FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR]) {
         push(FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, 'MEDIUM', `工具参数/契约校验失败 ${byTax[FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR]} 次。`, run.runId);
+      }
+      if (byTax[FAILURE_TAXONOMY.TOOL_OUTPUT_CONTRACT_ERROR]) {
+        push(FAILURE_TAXONOMY.TOOL_OUTPUT_CONTRACT_ERROR, 'MEDIUM', `工具输出超限或返回契约失败 ${byTax[FAILURE_TAXONOMY.TOOL_OUTPUT_CONTRACT_ERROR]} 次（命令已执行但输出超出预算或格式失配）。`, run.runId);
       }
       if (byTax[FAILURE_TAXONOMY.TOOL_RUNTIME_EXCEPTION]) {
         push(FAILURE_TAXONOMY.TOOL_RUNTIME_EXCEPTION, 'HIGH', `工具运行时异常 ${byTax[FAILURE_TAXONOMY.TOOL_RUNTIME_EXCEPTION]} 次。`, run.runId);
@@ -1886,13 +2178,188 @@ const normalizePatchTargetFile = (evt) => {
   return raw.trim().replaceAll('\\', '/').slice(0, 120);
 };
 
-export function analyzePatchAndSchemaFailures(failureEvents = [], runs = []) {
+const WINDOWS_PYTHON_ENCODING_RE = /(?:UnicodeEncodeError[^'\r\n]*['"](?:gbk|cp936)['"]|['"](?:gbk|cp936)['"]\s+codec\s+can't\s+encode|illegal\s+multibyte\s+sequence)/iu;
+const JSON_PARSE_ERROR_RE = /^(?:INVALID_JSON|TOOL_CALL_ARGUMENTS_.*|JSON_PARSE_ERROR)$/iu;
+const SCHEMA_CONTRACT_ERROR_RE = /(?:is not allowed|is required|does not satisfy (?:anyOf|oneOf|allOf)|must be |is longer than|is shorter than|is not an allowed value|TOOL_INVALID_INPUT|PRESENTATION_(?:PATCH|SPEC)_INVALID|DRAMA_(?:PATCH|SPEC)_INVALID|DIAGRAM_(?:PATCH|SPEC)_INVALID)/iu;
+
+const inspectWorkspaceSchemaContractFacts = (rejectedPaths, affectedTools, workspaceCwd) => {
+  if (typeof workspaceCwd !== 'string' || !workspaceCwd.trim()) return undefined;
+  const root = workspaceCwd.trim();
+  const safeRead = (relPath) => {
+    try {
+      const fullPath = join(root, relPath);
+      if (!existsSync(fullPath)) return null;
+      const st = statSync(fullPath);
+      if (!st.isFile() || st.size > MAX_PRE_SLICED_SOURCE_BYTES) return null;
+      return readFileSync(fullPath, 'utf8');
+    } catch {
+      return null;
+    }
+  };
+  const taskRunnerText = safeRead('runtime/src/plugins/task-runner.mjs');
+  const modelFacingGuidanceAlreadyInTaskRunner = Boolean(
+    taskRunnerText && taskRunnerText.includes('buildToolInputSchemaGuidance') && taskRunnerText.includes("nextAction: 'FIX_ARGS'")
+  );
+  const promptSchemaExposureActive = Boolean(
+    taskRunnerText && /parameters:\s*tool\.promptSchema\s*\?\?\s*tool\.inputSchema/u.test(taskRunnerText)
+  );
+
+  const toolsWithCondensedPromptSchema = [];
+  const schemaBuilderAliasDrifts = [];
+  const promptSchemaCrossToolConflicts = [];
+  let sharedBuildAndPatchSlideSchema;
+
+  const seenTools = new Set();
+  const seenDrifts = new Set();
+  const seenConflicts = new Set();
+  const fileCache = new Map();
+  const loadText = (relPath) => {
+    if (fileCache.has(relPath)) return fileCache.get(relPath);
+    const val = safeRead(relPath);
+    fileCache.set(relPath, val);
+    return val;
+  };
+
+  for (const entry of affectedTools ?? []) {
+    const tool = String(entry?.tool ?? '').trim();
+    if (!tool || seenTools.has(tool) || !tool.includes('.')) continue;
+    seenTools.add(tool);
+    const ns = tool.split('.')[0];
+    const toolsFile = `runtime/src/${ns}-tools.mjs`;
+    const toolsText = loadText(toolsFile);
+    if (!toolsText) continue;
+    const toolLines = toolsText.split(/\r?\n/u);
+    const regIdx = toolLines.findIndex((line) => new RegExp(`name:\\s*['"]${escapeRegExp(tool)}['"]`, 'u').test(line));
+    if (regIdx >= 0) {
+      const endScan = Math.min(toolLines.length, regIdx + 60);
+      for (let i = regIdx + 1; i < endScan; i += 1) {
+        if (/registry\.register\(/u.test(toolLines[i])) break;
+        if (/\bpromptSchema\s*:/u.test(toolLines[i])) {
+          toolsWithCondensedPromptSchema.push(tool);
+          break;
+        }
+      }
+    }
+    if (tool === 'presentation.patch' && toolsText.includes('slidePatchFieldsSchema') && toolsText.includes('...slideSchema.properties')) {
+      sharedBuildAndPatchSlideSchema = true;
+    }
+  }
+
+  for (const item of rejectedPaths ?? []) {
+    const tool = String(item?.tool ?? '').trim();
+    const rejectedKey = item?.rejectedKey;
+    if (!tool.includes('.') || !rejectedKey) continue;
+    const ns = tool.split('.')[0];
+    const builderFile = `runtime/src/${ns}-builder.mjs`;
+    const builderText = loadText(builderFile);
+    if (builderText && item.constraintKind === 'ADDITIONAL_PROPERTY') {
+      const keyEsc = escapeRegExp(rejectedKey);
+      const aliasRe = new RegExp(`(?:\\?\\?\\s*[A-Za-z_$][\\w$]*\\.${keyEsc}\\b|\\.${keyEsc}\\s*\\?\\?|[A-Za-z_$][\\w$]*\\.${keyEsc}\\s*\\)\\s*\\?)`, 'u');
+      const builderLines = builderText.split(/\r?\n/u);
+      for (let i = 0; i < builderLines.length; i += 1) {
+        if (!aliasRe.test(builderLines[i])) continue;
+        const keySig = `${builderFile}:${item.parentKey || ''}:${rejectedKey}`;
+        if (seenDrifts.has(keySig)) break;
+        seenDrifts.add(keySig);
+        schemaBuilderAliasDrifts.push({
+          file: builderFile,
+          line: i + 1,
+          tool,
+          ...(item.parentKey ? { parentKey: item.parentKey } : {}),
+          rejectedKey,
+          excerpt: builderLines[i].trim().slice(0, 140)
+        });
+        break;
+      }
+    }
+    const toolsFile = `runtime/src/${ns}-tools.mjs`;
+    const toolsText = loadText(toolsFile);
+    if (toolsText && item.constraintKind === 'ADDITIONAL_PROPERTY') {
+      const toolLines = toolsText.split(/\r?\n/u);
+      const promptStart = toolLines.findIndex((line) => /[A-Za-z0-9_]PromptSchema\s*=/u.test(line));
+      if (promptStart >= 0 && !toolsWithCondensedPromptSchema.includes(tool)) {
+        const keyRe = new RegExp(`^\\s*${escapeRegExp(rejectedKey)}\\s*:\\s*\\{`, 'u');
+        const scanEnd = Math.min(toolLines.length, promptStart + 180);
+        for (let i = promptStart; i < scanEnd; i += 1) {
+          if (keyRe.test(toolLines[i])) {
+            const sig = `${toolsFile}:${tool}:${rejectedKey}`;
+            if (!seenConflicts.has(sig)) {
+              seenConflicts.add(sig);
+              promptSchemaCrossToolConflicts.push({
+                file: toolsFile,
+                line: i + 1,
+                tool,
+                rejectedKey,
+                excerpt: toolLines[i].trim().slice(0, 120)
+              });
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    modelFacingGuidanceAlreadyInTaskRunner,
+    promptSchemaExposureActive,
+    ...(toolsWithCondensedPromptSchema.length > 0 ? { toolsWithCondensedPromptSchema } : {}),
+    ...(sharedBuildAndPatchSlideSchema !== undefined ? { sharedBuildAndPatchSlideSchema } : {}),
+    ...(schemaBuilderAliasDrifts.length > 0 ? { schemaBuilderAliasDrifts: schemaBuilderAliasDrifts.slice(0, 8) } : {}),
+    ...(promptSchemaCrossToolConflicts.length > 0 ? { promptSchemaCrossToolConflicts: promptSchemaCrossToolConflicts.slice(0, 6) } : {})
+  };
+};
+
+export function analyzeShellEnvironmentFailures(failureEvents = [], runs = [], options = {}) {
+  const safeEvents = Array.isArray(failureEvents) ? failureEvents : [];
+  const safeRuns = Array.isArray(runs) ? runs : [];
+  const isWin = isWindowsPlatformContext(options);
+  let shellFailureCount = 0;
+  let windowsPythonEncodingFailureCount = 0;
+  const seenRunProc = new Set();
+
+  for (const evt of safeEvents) {
+    if (evt?.taxonomy === FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE) {
+      shellFailureCount += 1;
+      const text = `${evt?.errorMessage ?? ''} ${evt?.failureSummary ?? ''} ${evt?.message ?? ''}`;
+      if (WINDOWS_PYTHON_ENCODING_RE.test(text)) {
+        windowsPythonEncodingFailureCount += 1;
+      }
+    }
+  }
+  for (const run of safeRuns) {
+    for (const proc of Array.isArray(run?.processLogs) ? run.processLogs : []) {
+      const text = `${proc?.stderrTail ?? ''}\n${proc?.stdoutTail ?? ''}`;
+      if (!WINDOWS_PYTHON_ENCODING_RE.test(text)) continue;
+      const key = `${run?.runId ?? ''}:${proc?.outputDigest ?? ''}`;
+      if (seenRunProc.has(key)) continue;
+      seenRunProc.add(key);
+      if (windowsPythonEncodingFailureCount === 0) windowsPythonEncodingFailureCount += 1;
+    }
+  }
+  if (shellFailureCount === 0 && windowsPythonEncodingFailureCount === 0) return undefined;
+  return {
+    shellFailureCount,
+    windowsPythonEncodingFailureCount,
+    isWindowsExecutor: isWin,
+    activeExecutorModule: isWin ? 'runtime/src/restricted-windows-executor.mjs' : 'runtime/src/platform/executor.mjs',
+    activeEnvFunction: isWin ? 'safeEnvironment' : 'executionEnv'
+  };
+}
+
+export function analyzePatchAndSchemaFailures(failureEvents = [], runs = [], options = {}) {
   const safeEvents = Array.isArray(failureEvents) ? failureEvents : [];
   const safeRuns = Array.isArray(runs) ? runs : [];
   let patchFailureCount = 0;
   let schemaArgFailureCount = 0;
+  let jsonParseFailureCount = 0;
+  let schemaContractFailureCount = 0;
+  let outputContractFailureCount = 0;
   const patchFileCounts = new Map();
   const schemaToolCounts = new Map();
+  const outputToolCounts = new Map();
+  const rejectedSchemaPaths = [];
+  const seenRejected = new Set();
 
   const inspect = (evt) => {
     const tool = String(evt?.tool ?? '').trim();
@@ -1904,6 +2371,14 @@ export function analyzePatchAndSchemaFailures(failureEvents = [], runs = []) {
       const file = normalizePatchTargetFile(evt);
       if (file) patchFileCounts.set(file, (patchFileCounts.get(file) ?? 0) + 1);
     }
+    const isOutputContract = evt?.taxonomy === FAILURE_TAXONOMY.TOOL_OUTPUT_CONTRACT_ERROR
+      || OUTPUT_CONTRACT_CODE_RE.test(errorCode);
+    if (isOutputContract) {
+      outputContractFailureCount += 1;
+      const key = tool || 'unknown';
+      outputToolCounts.set(key, (outputToolCounts.get(key) ?? 0) + 1);
+      return;
+    }
     const isSchemaArg = evt?.taxonomy === FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR
       || SCHEMA_ARG_ERROR_TEXT_RE.test(errorCode)
       || (errorCode && /^INVALID_JSON/iu.test(errorCode));
@@ -1911,6 +2386,25 @@ export function analyzePatchAndSchemaFailures(failureEvents = [], runs = []) {
       schemaArgFailureCount += 1;
       const key = tool || 'unknown';
       schemaToolCounts.set(key, (schemaToolCounts.get(key) ?? 0) + 1);
+      if (JSON_PARSE_ERROR_RE.test(errorCode) || /\bINVALID_JSON\b/iu.test(msg)) {
+        jsonParseFailureCount += 1;
+      } else if (SCHEMA_CONTRACT_ERROR_RE.test(msg)) {
+        schemaContractFailureCount += 1;
+      }
+      const parsed = parseRejectedSchemaEvent(evt);
+      if (parsed) {
+        const sig = `${parsed.tool}|${parsed.path}|${parsed.constraintKind}`;
+        if (!seenRejected.has(sig) && rejectedSchemaPaths.length < 8) {
+          seenRejected.add(sig);
+          rejectedSchemaPaths.push({
+            tool: parsed.tool,
+            path: parsed.path,
+            ...(parsed.parentKey ? { parentKey: parsed.parentKey } : {}),
+            ...(parsed.rejectedKey ? { rejectedKey: parsed.rejectedKey } : {}),
+            constraintKind: parsed.constraintKind
+          });
+        }
+      }
     }
   };
 
@@ -1934,11 +2428,26 @@ export function analyzePatchAndSchemaFailures(failureEvents = [], runs = []) {
     .slice(0, 6)
     .map(([tool, count]) => ({ tool, count }));
 
+  const outputAffectedTools = [...outputToolCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([tool, count]) => ({ tool, count }));
+
+  const staticFacts = schemaContractFailureCount > 0 && options?.workspaceCwd
+    ? inspectWorkspaceSchemaContractFacts(rejectedSchemaPaths, affectedTools, options.workspaceCwd)
+    : undefined;
+
   return {
     patchFailureCount,
     repeatedPatchFiles,
     schemaArgFailureCount,
-    affectedTools
+    jsonParseFailureCount,
+    schemaContractFailureCount,
+    affectedTools,
+    ...(rejectedSchemaPaths.length > 0 ? { rejectedSchemaPaths } : {}),
+    ...(staticFacts ? staticFacts : {}),
+    outputContractFailureCount,
+    outputAffectedTools
   };
 }
 
@@ -2214,7 +2723,22 @@ const compactHandTypeLine = (text, maxChars = HAND_TYPE_MAX_CHARS) => {
     .replace(/\s*([，。；：、（）])\s*/gu, '$1')
     .trim();
   if (!clean) return '';
-  return clean.length <= maxChars ? clean : `${clean.slice(0, Math.max(1, maxChars - 1))}…`;
+  if (clean.length <= maxChars) return clean;
+  const withoutTrailingParen = clean.replace(/\s*[（(][^）)]*[）)]\s*$/u, '').trim();
+  if (withoutTrailingParen && withoutTrailingParen.length <= maxChars) return withoutTrailingParen;
+  const prefix = clean.slice(0, maxChars);
+  const clauseIdx = Math.max(
+    prefix.lastIndexOf('；'),
+    prefix.lastIndexOf(';'),
+    prefix.lastIndexOf('，'),
+    prefix.lastIndexOf(','),
+    prefix.lastIndexOf('。')
+  );
+  if (clauseIdx >= Math.floor(maxChars * 0.55)) {
+    const clause = clean.slice(0, clauseIdx).trim();
+    if (clause) return clause;
+  }
+  return `${clean.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 };
 
 /**
@@ -2229,7 +2753,10 @@ export function deriveRsiSuggestions({
   executionRecords = [],
   hostLogs,
   failureEvents = [],
-  existingSkills = []
+  existingSkills = [],
+  workspaceCwd,
+  platform = process.platform,
+  releaseChannel
 } = {}, redactor = createDiagnosticRedactor()) {
   const safeRuns = Array.isArray(runs) ? runs : [];
   const signals = Array.isArray(preliminarySignals) ? preliminarySignals : [];
@@ -2256,7 +2783,8 @@ export function deriveRsiSuggestions({
     || safeRuns.some((run) => (run?.processLogs ?? []).some((proc) => proc?.timedOut === true));
   const hasContinuationSnapshot = signalCodes.has('CONTINUATION_FAILURE_SNAPSHOT')
     || safeRuns.some((run) => Boolean(run?.continuation?.failureCode));
-  const patchDiag = analyzePatchAndSchemaFailures(classifiedFailures, safeRuns);
+  const patchDiag = analyzePatchAndSchemaFailures(classifiedFailures, safeRuns, { workspaceCwd });
+  const shellEnvDiag = analyzeShellEnvironmentFailures(classifiedFailures, safeRuns, { platform, releaseChannel });
   const loopDiag = analyzePathAnomaliesAndLoops(safeRuns, classifiedFailures);
   const gitDeliveryCodes = GIT_DELIVERY_SIGNAL_CODES.filter((code) => signalCodes.has(code));
 
@@ -2355,7 +2883,11 @@ export function deriveRsiSuggestions({
   }
 
   if (signalCodes.has('TOOL_OR_COMMAND_HARD_FAILURE')) {
-    const toolLabel = latestHardAction?.command || latestHardAction?.tool || '工具/命令';
+    const nonOutputFailure = classifiedFailures
+      .filter((item) => item?.taxonomy !== FAILURE_TAXONOMY.TOOL_OUTPUT_CONTRACT_ERROR)
+      .at(-1);
+    const primaryFailure = shellHardActions.at(-1) ?? nonOutputFailure ?? latestHardAction;
+    const toolLabel = primaryFailure?.sanitizedArgs?.command || primaryFailure?.command || primaryFailure?.tool || '工具/命令';
     if (hasWebNetworkFailure) {
       const webDiag = analyzeWebNetworkFailures(classifiedFailures);
       const webToolLabel = webHardActions[webHardActions.length - 1]?.tool || 'web.fetch';
@@ -2455,6 +2987,21 @@ export function deriveRsiSuggestions({
         targetSurface: 'runtime/src/decision/engine.mjs / runtime/src/tool-registry.mjs',
         verificationProbe: '构造未过审目标/受限模式单测，验证返回明确策略拒因且不再重复触发同类拦截。',
         sourceSignalCode: FAILURE_TAXONOMY.POLICY_OR_APPROVAL_DENIED
+      });
+    } else if (shellEnvDiag?.windowsPythonEncodingFailureCount > 0) {
+      push({
+        id: 'rsi-windows-python-utf8-env',
+        signatureKey: 'harness:windows-python-utf8-env',
+        dimension: 'HARNESS_GUARD',
+        priority: 'HIGH',
+        evidenceCount: shellEnvDiag.windowsPythonEncodingFailureCount,
+        title: 'Windows 子进程默认注入 PYTHONIOENCODING=utf-8 / PYTHONUTF8=1',
+        suggestion: '检测到 Windows 控制台 GBK(cp936) 输出 Python Unicode 字符触发 UnicodeEncodeError；应在活跃 Windows 执行器 runtime/src/restricted-windows-executor.mjs 的 safeEnvironment 中为未显式覆盖的 Python 子进程默认注入 PYTHONIOENCODING=utf-8 与 PYTHONUTF8=1（参照 ocr-tools.mjs），而非仅修改 Linux-only 的 platform/executor.mjs。',
+        shortNote: '执行护栏：win32子进程默认注入PYTHONUTF8=1防GBK编码崩溃。',
+        targetSurface: 'runtime/src/restricted-windows-executor.mjs (safeEnvironment) / runtime/src/controlled-tools.mjs',
+        verificationProbe: '在 zh-CN win32 运行 shell.execute(python -c "print(\'\\u2022\')")，断言 exitCode=0 且无 UnicodeEncodeError。',
+        sourceSignalCode: FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE,
+        matchTerms: ['UnicodeEncodeError', 'PYTHONUTF8', 'PYTHONIOENCODING', 'gbk']
       });
     } else {
       push({
@@ -2624,21 +3171,63 @@ export function deriveRsiSuggestions({
     });
   }
 
-  if (patchDiag.schemaArgFailureCount > 0) {
+  if (patchDiag.schemaContractFailureCount > 0) {
+    const toolsText = patchDiag.affectedTools.map((entry) => entry.tool).slice(0, 3).join('/') || '工具';
+    const domainToolsSurface = [...new Set(
+      patchDiag.affectedTools
+        .map((entry) => String(entry?.tool ?? ''))
+        .filter((t) => t.includes('.'))
+        .map((t) => `runtime/src/${t.split('.')[0]}-tools.mjs`)
+    )].slice(0, 2).join(' / ') || 'runtime/src/*-tools.mjs';
+    push({
+      id: 'rsi-tool-schema-contract-alignment',
+      signatureKey: 'tool:schema-contract-alignment',
+      dimension: 'TOOL_CONTRACT',
+      priority: 'HIGH',
+      evidenceCount: patchDiag.schemaContractFailureCount,
+      title: '对齐工具 promptSchema 嵌套契约与 Builder 字段别名',
+      suggestion: `检测到 ${patchDiag.schemaContractFailureCount} 次合法 JSON 参数越界/契约拒绝（涉及 ${toolsText}）。注意 runtime/src/plugins/task-runner.mjs 的 buildToolInputSchemaGuidance 已在回传模型的 TOOL_INVALID_INPUT message 中内联 allowed=[...] 与 minimalExample；演进重点应是补齐精简 promptSchema 的嵌套字段约束、跨工具字段一致性，并对齐 inputSchema/normalizeInput 与 Builder 已支持的字段别名（如 title/name/label、nodes/items）。`,
+      shortNote: '工具契约：对齐promptSchema与Builder字段别名，降首轮传参越界。',
+      targetSurface: `${domainToolsSurface} / runtime/src/plugins/task-runner.mjs`,
+      verificationProbe: '构造被拒绝的嵌套别名与跨工具字段入参单测，断言 schema 与 Builder 一致且零首次越界报错。',
+      sourceSignalCode: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR,
+      matchTerms: ['promptSchema', 'TOOL_INVALID_INPUT', 'schema', '字段别名']
+    });
+  }
+
+  if (patchDiag.jsonParseFailureCount > 0 || (patchDiag.schemaArgFailureCount > 0 && patchDiag.schemaContractFailureCount === 0)) {
     const toolsText = patchDiag.affectedTools.map((entry) => entry.tool).slice(0, 3).join('/') || '工具';
     push({
       id: 'rsi-tool-schema-json-repair',
       signatureKey: 'tool:schema-json-repair',
       dimension: 'TOOL_CONTRACT',
       priority: 'HIGH',
-      evidenceCount: patchDiag.schemaArgFailureCount,
+      evidenceCount: patchDiag.jsonParseFailureCount > 0 ? patchDiag.jsonParseFailureCount : patchDiag.schemaArgFailureCount,
       title: '强化工具参数 JSON 容错修复与最小合法示例反馈',
-      suggestion: `检测到 ${patchDiag.schemaArgFailureCount} 次参数/契约校验失败（涉及 ${toolsText}），建议强化围栏/尾逗号 JSON 容错解析，并在 schema 失败返回中附带精简合法参数示例以促成首轮自纠。`,
+      suggestion: `检测到 ${patchDiag.jsonParseFailureCount > 0 ? patchDiag.jsonParseFailureCount : patchDiag.schemaArgFailureCount} 次参数/契约校验失败（涉及 ${toolsText}），建议强化围栏/尾逗号 JSON 容错解析，并在 schema 失败返回中附带精简合法参数示例以促成首轮自纠。`,
       shortNote: '工具契约：强化工具参数JSON容错与最小合法示例反馈，促首轮自纠并补单测。',
       targetSurface: 'runtime/src/tool-registry.mjs / 模型参数解析层',
       verificationProbe: '注入非法 JSON 与缺必填字段入参单测，断言返回结构化修复示例且零误执行。',
       sourceSignalCode: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR,
       matchTerms: ['INVALID_JSON', 'TOOL_INVALID_INPUT', '参数校验']
+    });
+  }
+
+  if (patchDiag.outputContractFailureCount > 0) {
+    const toolsText = patchDiag.outputAffectedTools.map((entry) => entry.tool).slice(0, 3).join('/') || 'shell.execute';
+    push({
+      id: 'rsi-tool-output-budget-convergence',
+      signatureKey: 'tool:output-budget-convergence',
+      dimension: 'TOOL_CONTRACT',
+      priority: 'MEDIUM',
+      evidenceCount: patchDiag.outputContractFailureCount,
+      title: '收敛大输出命令查询范围并拆分输出超限与入参错误统计',
+      suggestion: `检测到 ${patchDiag.outputContractFailureCount} 次输出超限或返回契约失败（涉及 ${toolsText}；命令已执行但输出超出预算），请使用 Select-Object -First / -Depth 或 workspace.list/find/grep 收敛查询范围，避免误归为参数 JSON/schema 错误。`,
+      shortNote: '工具契约：收敛大输出命令查询范围，拆分输出超限与入参schema错误统计并补单测。',
+      targetSurface: 'runtime/src/task-diagnostics.mjs / runtime/src/plugins/task-runner.mjs',
+      verificationProbe: '构造 shell.execute 的 TOOL_OUTPUT_AFTER_EFFECT 事件单测，断言归入 TOOL_OUTPUT_CONTRACT_ERROR 且不触发 JSON 容错修复建议。',
+      sourceSignalCode: FAILURE_TAXONOMY.TOOL_OUTPUT_CONTRACT_ERROR,
+      matchTerms: ['TOOL_OUTPUT_AFTER_EFFECT', 'TOOL_OUTPUT_TOO_LARGE', '输出超限']
     });
   }
 
@@ -2834,6 +3423,7 @@ export async function collectTaskDiagnosticBundle(options = {}) {
     let runAppVersion;
     let runBuildId;
     let taskFailed;
+    let lastTerminalTransition;
     let modelRoute;
     let imagesMeta;
     const modelUsage = { calls: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
@@ -2901,6 +3491,16 @@ export async function collectTaskDiagnosticBundle(options = {}) {
           buildTest: p.buildTest,
           runtimeBuildId: p.runtimeBuildId
         }, redactor);
+      } else if (event.kind === 'RunStateChanged') {
+        const toState = typeof p.to === 'string' ? p.to.toUpperCase() : '';
+        if (toState === 'FAILED' || toState === 'CANCELLED' || toState === 'QUARANTINED') {
+          lastTerminalTransition = {
+            to: toState,
+            from: typeof p.from === 'string' ? p.from.toUpperCase() : undefined,
+            reason: typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : undefined,
+            sequence: event.sequence
+          };
+        }
       } else if (event.kind === 'TaskRunCompleted' || event.kind === 'TaskRunPaused') {
         if (typeof p.outputDigest === 'string') outputDigest = p.outputDigest;
         if (typeof p.reasoningDigest === 'string') reasoningDigest = p.reasoningDigest;
@@ -2960,6 +3560,14 @@ export async function collectTaskDiagnosticBundle(options = {}) {
           ...(detail ? { detail } : {})
         });
       }
+    }
+
+    if (!taskFailed && lastTerminalTransition && (lastTerminalTransition.to === 'FAILED' || lastTerminalTransition.to === 'QUARANTINED')) {
+      taskFailed = redactDiagnosticValue({
+        code: lastTerminalTransition.reason || 'RUN_TERMINATED_WITHOUT_FAILURE_EVENT',
+        ...(lastTerminalTransition.from ? { phase: lastTerminalTransition.from } : {}),
+        reconciledTerminal: true
+      }, redactor);
     }
 
     const [goalText, responseText, thinkingText, continuation, savedProcessLogs] = await Promise.all([
@@ -3128,21 +3736,44 @@ export async function collectTaskDiagnosticBundle(options = {}) {
   };
 
   const preliminarySignals = derivePreliminarySignals(enrichedRuns, executionRecords, hostLogs, allFailureEvents);
+  const effectivePlatform = options.platform ?? process.platform;
+  const effectiveReleaseChannel = options.releaseChannel ?? resolveReleaseChannel();
+  const workspaceCwdForSources = options.workspaceRoot || base.thread?.cwd;
   const evidenceAssessment = assessDiagnosticEvidence({
     runs: enrichedRuns,
     failureEvents: allFailureEvents,
     preliminarySignals,
-    hostLogs
+    hostLogs,
+    workspaceCwd: workspaceCwdForSources,
+    platform: effectivePlatform,
+    releaseChannel: effectiveReleaseChannel
   });
   const firstFailureAnchor = buildFirstFailureAnchor(enrichedRuns, allFailureEvents);
-  const workspaceCwdForSources = options.workspaceRoot || base.thread?.cwd;
-  const toolSourceIndex = buildRelevantToolSourceIndex(enrichedRuns, allFailureEvents, preliminarySignals) ?? {};
+  const toolSourceIndex = buildRelevantToolSourceIndex(
+    enrichedRuns,
+    allFailureEvents,
+    preliminarySignals,
+    { platform: effectivePlatform, releaseChannel: effectiveReleaseChannel }
+  ) ?? {};
   const dynamicDiscovery = discoverDynamicSourceTargets({
     runs: enrichedRuns,
     failureEvents: allFailureEvents,
     hostLogs,
     workspaceCwd: workspaceCwdForSources
   });
+  const schemaDiscovery = discoverSchemaFailureTargets({
+    failureEvents: allFailureEvents,
+    toolSourceIndex,
+    workspaceCwd: workspaceCwdForSources
+  });
+  const mergedDynamicTargets = { ...dynamicDiscovery.targetsByFile };
+  for (const [filePath, schemaTarget] of Object.entries(schemaDiscovery)) {
+    const existing = mergedDynamicTargets[filePath] ?? { lineHints: [], symbolHints: [] };
+    mergedDynamicTargets[filePath] = {
+      ...existing,
+      customSlices: [...(existing.customSlices ?? []), ...(schemaTarget.customSlices ?? [])]
+    };
+  }
   const indexedFileSet = new Set(Object.values(toolSourceIndex).flat().filter((item) => typeof item === 'string'));
   const extraDiscoveredFiles = dynamicDiscovery.files.filter((filePath) => !indexedFileSet.has(filePath));
   if (extraDiscoveredFiles.length > 0) {
@@ -3150,11 +3781,15 @@ export async function collectTaskDiagnosticBundle(options = {}) {
   }
   const resolvedToolSourceIndex = Object.keys(toolSourceIndex).length > 0 ? toolSourceIndex : undefined;
   const toolSourceHints = buildRelevantToolSourceHints(resolvedToolSourceIndex);
+  const activeTaxonomies = new Set(allFailureEvents.map((evt) => evt?.taxonomy).filter(Boolean));
+  const activeTools = new Set(allFailureEvents.map((evt) => evt?.tool).filter(Boolean));
   const { modifiedSinceRunFiles, toolSourceSnippets, toolSourceOutlines } = collectWorkspaceSourceContext({
     toolSourceIndex: resolvedToolSourceIndex,
     workspaceCwd: workspaceCwdForSources,
     latestRunEventMs: latestMs,
-    dynamicTargets: dynamicDiscovery.targetsByFile,
+    dynamicTargets: mergedDynamicTargets,
+    activeTaxonomies,
+    activeTools,
     redactor
   });
   const existingSkills = Array.isArray(options.existingSkills)
@@ -3166,7 +3801,10 @@ export async function collectTaskDiagnosticBundle(options = {}) {
     executionRecords,
     hostLogs,
     failureEvents: allFailureEvents,
-    existingSkills
+    existingSkills,
+    workspaceCwd: workspaceCwdForSources,
+    platform: effectivePlatform,
+    releaseChannel: effectiveReleaseChannel
   }, redactor);
   const rsiShortNote = summarizeOfflineRsiShortNote(rsiSuggestions);
   const redactedThread = base.thread
@@ -3192,9 +3830,9 @@ export async function collectTaskDiagnosticBundle(options = {}) {
     ...(base.threadId ? { threadId: base.threadId } : {}),
     ...(redactedThread ? { thread: redactedThread } : {}),
     environment: {
-      platform: process.platform,
+      platform: effectivePlatform,
       nodeVersion: process.version,
-      releaseChannel: resolveReleaseChannel(),
+      releaseChannel: effectiveReleaseChannel,
       appVersion: effectiveAppVersion,
       ...(observedAppVersion ? { targetAppVersion: observedAppVersion } : {}),
       ...(hostAppVersion ? { hostAppVersion } : {}),
@@ -3249,6 +3887,105 @@ export function summarizeOfflineRsiShortNote(rsiSuggestions = []) {
     : `${dim}：${top.title || top.suggestion}`;
   return compactHandTypeLine(body, HAND_TYPE_RSI_MAX_CHARS);
 }
+
+const formatCompactTaxonomyCause = (taxonomy, events, bundle) => {
+  const count = events.length;
+  const firstEvt = events[0];
+  if (taxonomy === FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR) {
+    const toolPrefixes = [...new Set(events.map((e) => {
+      const t = String(e?.tool ?? '').trim();
+      return t.includes('.') ? t.split('.')[0] : t;
+    }).filter(Boolean))];
+    const ns = toolPrefixes[0] || 'schema';
+    const isJson = events.some((e) => JSON_PARSE_ERROR_RE.test(String(e?.errorCode ?? '')));
+    return `${ns}${isJson ? 'JSON解析' : '参数越界'}×${count}`;
+  }
+  if (taxonomy === FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE) {
+    const isGbk = bundle?.evidenceAssessment?.shellEnvironmentDiagnostics?.windowsPythonEncodingFailureCount > 0
+      || events.some((e) => WINDOWS_PYTHON_ENCODING_RE.test(`${e?.errorMessage ?? ''} ${e?.failureSummary ?? ''}`));
+    if (isGbk) return `pythonGBK崩溃×${count}`;
+    const cmd = firstEvt?.sanitizedArgs?.command || firstEvt?.command || 'shell';
+    const exitPart = firstEvt?.exitCode !== undefined && firstEvt?.exitCode !== null ? `(exit=${firstEvt.exitCode})` : '';
+    return `${cmd}${exitPart}×${count}`;
+  }
+  if (taxonomy === FAILURE_TAXONOMY.WEB_NETWORK_FAILURE) {
+    return `联网失败×${count}`;
+  }
+  if (taxonomy === FAILURE_TAXONOMY.TOOL_OUTPUT_CONTRACT_ERROR) {
+    return `输出超限×${count}`;
+  }
+  if (taxonomy === FAILURE_TAXONOMY.POLICY_OR_APPROVAL_DENIED) {
+    return `策略拦截×${count}`;
+  }
+  if (taxonomy === FAILURE_TAXONOMY.LEASE_OR_SANDBOX_BLOCKED) {
+    return `租约/沙箱拦截×${count}`;
+  }
+  return `${firstEvt?.errorCode || taxonomy}×${count}`;
+};
+
+const rankFailureTaxonomyGroups = (bundle) => {
+  const allFailures = Array.isArray(bundle?.failureEvents) && bundle.failureEvents.length > 0
+    ? bundle.failureEvents
+    : (Array.isArray(bundle?.runs) ? bundle.runs : []).flatMap((r) =>
+        Array.isArray(r?.failureEvents) && r.failureEvents.length > 0
+          ? r.failureEvents
+          : [
+              ...(r?.actionFailures ?? []).filter((item) => !item?.expectedMiss),
+              ...(r?.otherToolFailures ?? []).filter((item) => !item?.expectedMiss)
+            ].map((item) => ({ ...item, ...classifyFailureTaxonomy(item) }))
+      );
+  const groups = new Map();
+  for (const evt of allFailures) {
+    const tax = evt?.taxonomy || classifyFailureTaxonomy(evt).taxonomy;
+    const entry = groups.get(tax) ?? { taxonomy: tax, count: 0, firstSeq: Number.isInteger(evt?.sequence) ? evt.sequence : Number.MAX_SAFE_INTEGER, events: [] };
+    entry.count += 1;
+    if (Number.isInteger(evt?.sequence) && evt.sequence < entry.firstSeq) entry.firstSeq = evt.sequence;
+    entry.events.push(evt);
+    groups.set(tax, entry);
+  }
+  return [...groups.values()].sort((a, b) => b.count - a.count || a.firstSeq - b.firstSeq);
+};
+
+const detectOmittedPrimaryTaxonomyInShortRoot = (rootLine, bundle) => {
+  const cleanRoot = String(rootLine ?? '').trim();
+  if (!cleanRoot) return null;
+  const byTax = bundle?.failureStats?.byTaxonomy;
+  const rankedFromEvents = rankFailureTaxonomyGroups(bundle);
+  let ranked = [];
+  if (byTax && typeof byTax === 'object' && Object.keys(byTax).length >= 2) {
+    ranked = Object.entries(byTax)
+      .map(([taxonomy, count]) => ({
+        taxonomy,
+        count: Number(count) || 0,
+        events: rankedFromEvents.find((g) => g.taxonomy === taxonomy)?.events ?? []
+      }))
+      .sort((a, b) => b.count - a.count);
+  } else if (rankedFromEvents.length >= 2) {
+    ranked = rankedFromEvents;
+  }
+  if (ranked.length < 2) return null;
+  const [top, second] = ranked;
+  if (!(top.count >= 2 && top.count > second.count)) return null;
+  const lower = cleanRoot.toLowerCase();
+  if (top.taxonomy === FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR) {
+    const toolNamespaces = top.events
+      .map((e) => String(e?.tool ?? '').trim())
+      .flatMap((t) => t.includes('.') ? [t.toLowerCase(), t.split('.')[0].toLowerCase(), t.split('.')[1].toLowerCase()] : (t ? [t.toLowerCase()] : []))
+      .filter((t) => t.length >= 3);
+    const hasCue = /(?:schema|参数|字段|契约|越界|invalid_input|invalid_json)/iu.test(cleanRoot)
+      || toolNamespaces.some((ns) => lower.includes(ns));
+    return hasCue ? null : { taxonomy: top.taxonomy, count: top.count, label: formatCompactTaxonomyCause(top.taxonomy, top.events.length ? top.events : [{}], bundle) };
+  }
+  if (top.taxonomy === FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE) {
+    const hasCue = /(?:shell|python|node|npm|cargo|command|命令|exit=|gbk|编码|超时)/iu.test(cleanRoot);
+    return hasCue ? null : { taxonomy: top.taxonomy, count: top.count, label: formatCompactTaxonomyCause(top.taxonomy, top.events.length ? top.events : [{}], bundle) };
+  }
+  if (top.taxonomy === FAILURE_TAXONOMY.WEB_NETWORK_FAILURE) {
+    const hasCue = /(?:web|联网|网络|403|404|超时|反爬|fetch|search)/iu.test(cleanRoot);
+    return hasCue ? null : { taxonomy: top.taxonomy, count: top.count, label: formatCompactTaxonomyCause(top.taxonomy, top.events.length ? top.events : [{}], bundle) };
+  }
+  return null;
+};
 
 const summarizeOfflineFinalVerdict = (bundle) => {
   const runs = Array.isArray(bundle?.runs) ? bundle.runs : [];
@@ -3347,14 +4084,47 @@ const summarizeOfflineFinalVerdict = (bundle) => {
     };
   }
 
-  if (signalCodes.has('TOOL_OR_COMMAND_HARD_FAILURE') && latestHardAction) {
-    const cmd = latestHardAction.command || latestHardAction.tool || 'command';
-    const exitPart = latestHardAction.exitCode !== undefined && latestHardAction.exitCode !== null
+  const rankedGroups = rankFailureTaxonomyGroups(bundle);
+  if (rankedGroups.length >= 2 || (signalCodes.has('TOOL_OR_COMMAND_HARD_FAILURE') && (latestHardAction || rankedGroups.length > 0))) {
+    if (rankedGroups.length >= 2) {
+      const parts = rankedGroups.slice(0, 2).map((g) => formatCompactTaxonomyCause(g.taxonomy, g.events, bundle));
+      const allHealed = allRunsCompletedCleanly && !hasDdaInternalFailure;
+      const hasSchemaOrShell = rankedGroups.some((g) =>
+        g.taxonomy === FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR
+        || (g.taxonomy === FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE && bundle?.evidenceAssessment?.shellEnvironmentDiagnostics?.windowsPythonEncodingFailureCount > 0)
+      );
+      return {
+        nature: hasSchemaOrShell
+          ? (allHealed
+              ? '可代码修复（任务已自纠完成；工具契约或子进程环境默认值可在 DDA 侧加固）'
+              : '可代码修复（多因叠加：工具契约与子进程环境默认值可在 DDA 侧加固）')
+          : '待核实是否可代码修复（多类命令/工具失败，可能是环境依赖、外部站点或 DDA 工具容错问题）',
+        shortNote: compactHandTypeLine(`${parts.join('+')}${allHealed ? '，均已自纠' : ''}`, HAND_TYPE_MAX_CHARS)
+      };
+    }
+    const onlyGroup = rankedGroups[0];
+    if (onlyGroup?.taxonomy === FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR && allRunsCompletedCleanly) {
+      return {
+        nature: '可代码修复（任务已自纠完成；工具契约/promptSchema 可在 DDA 侧加固）',
+        shortNote: compactHandTypeLine(`${formatCompactTaxonomyCause(onlyGroup.taxonomy, onlyGroup.events, bundle)}，已自纠`, HAND_TYPE_MAX_CHARS)
+      };
+    }
+    if (onlyGroup?.taxonomy === FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE
+      && bundle?.evidenceAssessment?.shellEnvironmentDiagnostics?.windowsPythonEncodingFailureCount > 0) {
+      return {
+        nature: allRunsCompletedCleanly
+          ? '可代码修复（任务已自纠完成；win32 子进程默认 UTF-8 可在 DDA 侧加固）'
+          : '可代码修复（win32 子进程 GBK 编码崩溃，DDA 侧可注入默认 UTF-8）',
+        shortNote: compactHandTypeLine(`${formatCompactTaxonomyCause(onlyGroup.taxonomy, onlyGroup.events, bundle)}${allRunsCompletedCleanly ? '，已自纠' : ''}`, HAND_TYPE_MAX_CHARS)
+      };
+    }
+    const cmd = latestHardAction?.command || latestHardAction?.tool || onlyGroup?.events?.[0]?.tool || 'command';
+    const exitPart = latestHardAction?.exitCode !== undefined && latestHardAction?.exitCode !== null
       ? ` exit=${latestHardAction.exitCode}`
       : '';
-    const httpPart = Number.isInteger(latestHardAction.httpStatus) ? ` HTTP ${latestHardAction.httpStatus}` : '';
-    const errPart = latestHardAction.errorCode ? ` ${latestHardAction.errorCode}` : '';
-    const sumPart = latestHardAction.failureSummary || latestHardAction.message
+    const httpPart = Number.isInteger(latestHardAction?.httpStatus) ? ` HTTP ${latestHardAction.httpStatus}` : '';
+    const errPart = latestHardAction?.errorCode ? ` ${latestHardAction.errorCode}` : '';
+    const sumPart = latestHardAction?.failureSummary || latestHardAction?.message
       ? `：${latestHardAction.failureSummary || latestHardAction.message}`
       : '';
     return {
@@ -3615,7 +4385,7 @@ const VERIFIER_IGNORED_IDENTIFIERS = new Set([
 
 const CITATION_FILE_RE = /`((?:runtime|desktop|packages|entry|gateway|linux-cli|offloop|contracts|src)\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+)(?::(\d+)(?:-(\d+))?)?`/gu;
 const CODE_FILE_EXT_RE = /\.(?:mjs|cjs|js|ts|tsx|ets|rs|py)$/iu;
-const MISSING_OR_NEW_LINE_RE = /(?:不存在|缺失|未找到|新增|新建|拟增|建议增加|可增加|not\s+found|missing|does\s+not\s+exist)/iu;
+const MISSING_OR_NEW_LINE_RE = /(?:不存在|缺失|未找到|已删|删除|移除|已移除|已退役|退役|残留|历史|旧版|保留|新增|新建|拟增|建议增加|可增加|\bENOENT\b|not\s+found|missing|does\s+not\s+exist|\bdeleted\b|\bremoved\b|\bretired\b)/iu;
 const BACKTICK_IDENT_RE = /`([A-Za-z_$][A-Za-z0-9_$]{3,60})(\(\))?`/gu;
 const SYMBOL_CUE_RE = /(?:函数|方法|类|符号|回调|钩子|function|method|handler|class|symbol|中|内|里的|处)/iu;
 
@@ -3641,6 +4411,7 @@ export function verifyDiagnosisReportGrounding(markdown, { workspaceCwd, bundle 
     outOfRangeCitations: [],
     unverifiedSymbols: [],
     duplicateCapabilities: [],
+    platformMismatches: [],
     sectionVerdictMismatch: false,
     issues: [],
     needsRepair: false
@@ -3815,6 +4586,30 @@ export function verifyDiagnosisReportGrounding(markdown, { workspaceCwd, bundle 
           result.issues.push('报告将旧版历史轨迹缺字段误提议为当前源码缺失 `errorCode/httpStatus` 落盘');
         }
       }
+      // Guard B: Duplicate inline allowedKeys proposal for TOOL_INVALID_INPUT when task-runner.mjs already enriches model-facing message.
+      const taskRunnerInfo = loadFileInfo('runtime/src/plugins/task-runner.mjs');
+      if (taskRunnerInfo?.content?.includes('buildToolInputSchemaGuidance')) {
+        const proposesInlineAllowed = /(?:validateValue|tool-registry\.mjs|TOOL_INVALID_INPUT)[^\n。；]{0,120}(?:内联|拼接|自带|附带|补)[^\n。；]{0,30}(?:allowed|合法字段|allowedKeys)/iu.test(proposalText)
+          && !/(?:buildToolInputSchemaGuidance|task-runner\.mjs|promptSchema|字段别名)/iu.test(proposalText);
+        if (proposesInlineAllowed) {
+          result.duplicateCapabilities.push('plugins/task-runner.mjs 的 buildToolInputSchemaGuidance 已在回传模型的 TOOL_INVALID_INPUT message 中内联 allowed=[...] 与 minimalExample；RSI 应聚焦 promptSchema 嵌套字段可见性或工具 schema/Builder 别名对齐');
+          result.issues.push('RSI 建议重复提议在 `tool-registry.mjs` 的 `validateValue` 中内联 `allowed:`（`runtime/src/plugins/task-runner.mjs` 的 `buildToolInputSchemaGuidance` 已在回传模型的 `output.message` 中内联 `allowed=[...]` 与 `minimalExample`）');
+        }
+      }
+    }
+
+    // Guard A: Wrong-platform executor attribution (win32 / WINDOWS_FULL_LOCAL uses RestrictedWindowsExecutor, not Linux-only platform/executor.mjs).
+    const hasExplicitEnvPlatform = Boolean(bundle?.environment?.platform || bundle?.environment?.releaseChannel);
+    const isWinTarget = hasExplicitEnvPlatform && isWindowsPlatformContext(bundle?.environment);
+    const winExecInfo = loadFileInfo('runtime/src/restricted-windows-executor.mjs');
+    if (isWinTarget && winExecInfo?.content) {
+      const citesLinuxExecutorAsActive = /`?runtime\/src\/platform\/executor\.mjs`?|\bexecutionEnv\b/iu.test(text);
+      const citesWinExecutor = /restricted-windows-executor\.mjs|\bsafeEnvironment\b|\bRestrictedWindowsExecutor\b/iu.test(text);
+      if (citesLinuxExecutorAsActive && !citesWinExecutor) {
+        const msg = '目标任务运行于 win32 / WINDOWS_FULL_LOCAL，实际走 `runtime/src/restricted-windows-executor.mjs` (`safeEnvironment`)，`runtime/src/platform/executor.mjs` (`LinuxPosixExecutor` / `executionEnv`) 仅用于 LINUX_CLI';
+        result.platformMismatches.push(msg);
+        result.issues.push(msg);
+      }
     }
   }
 
@@ -3822,6 +4617,7 @@ export function verifyDiagnosisReportGrounding(markdown, { workspaceCwd, bundle 
     || result.outOfRangeCitations.length > 0
     || result.unverifiedSymbols.length > 0
     || result.duplicateCapabilities.length > 0
+    || result.platformMismatches.length > 0
     || result.sectionVerdictMismatch;
   return result;
 }
@@ -3877,6 +4673,11 @@ export function scoreDiagnosisReportRubric(markdown, bundle = {}, grounding = {}
     deduct('DUPLICATE_CAPABILITY_PROPOSAL', 10, '重复提议了当前源码中已存在的能力');
   }
 
+  if ((grounding?.platformMismatches?.length ?? 0) > 0) {
+    score -= 12;
+    deduct('WRONG_PLATFORM_EXECUTOR', 12, 'Windows 任务误归因于 Linux-only 的 platform/executor.mjs');
+  }
+
   const hardFailures = bundle?.failureStats?.hardFailureCount ?? bundle?.totalHardFailures ?? 0;
   if (hardFailures > 0) {
     const citesSeqOrCode = /\bseq\s*=\s*\d+|\b[A-Z][A-Z0-9_]{3,}\b/u.test(text);
@@ -3908,6 +4709,9 @@ export function scoreDiagnosisReportRubric(markdown, bundle = {}, grounding = {}
   if (!rootLine || !rsiLine || rootLine.length >= 50 || rsiLine.length > 50) {
     score -= 5;
     deduct('HAND_TYPE_SUMMARY_INVALID', 5, '手打定位结论（<50字）或手打 RSI 改进（≤50字）缺失或超长');
+  } else if (detectOmittedPrimaryTaxonomyInShortRoot(rootLine, bundle)) {
+    score -= 8;
+    deduct('PRIMARY_CAUSE_OMITTED_IN_SUMMARY', 8, '手打定位结论遗漏了占比最高的主因分类');
   }
 
   const clamped = Math.max(0, Math.min(100, score));
@@ -4106,6 +4910,20 @@ export function validateAndNormalizeDiagnosisReport(markdown, bundle = {}, optio
     }
   }
 
+  // 4g. Guard C: Multi-taxonomy primary cause omission in 手打定位结论.
+  const rootSummaryRe = /^(- \*\*手打定位结论\*\*(?:（[^）]*）)?[：:]\s*)(.+)$/mu;
+  const rootSummaryMatch = rootSummaryRe.exec(text);
+  if (rootSummaryMatch) {
+    const omitted = detectOmittedPrimaryTaxonomyInShortRoot(rootSummaryMatch[2], bundle);
+    if (omitted) {
+      const merged = compactHandTypeLine(`${omitted.label}+${rootSummaryMatch[2].trim()}`, HAND_TYPE_MAX_CHARS);
+      if (merged) {
+        warnings.push('PRIMARY_TAXONOMY_OMITTED_IN_SHORT_ROOT_CAUSE');
+        text = text.replace(rootSummaryRe, `$1${merged}`);
+      }
+    }
+  }
+
   // Record remaining grounding warnings when provided by caller.
   const grounding = options?.grounding;
   if (grounding && typeof grounding === 'object') {
@@ -4113,6 +4931,7 @@ export function validateAndNormalizeDiagnosisReport(markdown, bundle = {}, optio
     if (grounding.outOfRangeCitations?.length > 0) warnings.push('GROUNDING_LINE_OUT_OF_RANGE');
     if (grounding.unverifiedSymbols?.length > 0) warnings.push('GROUNDING_UNVERIFIED_SYMBOL');
     if (grounding.duplicateCapabilities?.length > 0) warnings.push('GROUNDING_DUPLICATE_CAPABILITY');
+    if (grounding.platformMismatches?.length > 0) warnings.push('GROUNDING_PLATFORM_MISMATCH');
   }
 
   // 5. Attach a compact redacted minimal repro block when evidence is CONFIRMED and none is present.

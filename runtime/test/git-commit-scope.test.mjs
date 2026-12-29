@@ -715,3 +715,42 @@ test('isBuildProfileSigningOnlyDiff and collectGitCommitScopeContext auto-exclud
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('negated git safety guardrails do not trigger git_delivery or GIT_PUSH_UNVERIFIED', () => {
+  const negatedBuildPrompts = [
+    '在 C:\\Users\\User\\hmCodex-local 执行一次完整 exe 编译流程：1) 扫描工作区识别项目类型与入口。2) 确认依赖是否齐全。3) 执行构建。4) 回报结果。禁止进行 git push、删除文件、或改动生产配置等不可逆操作。',
+    '编译打包，禁止删除文件、git push 或改动生产配置',
+    '修复 bug，不要进行 git commit 和 git push',
+    '严禁 git push',
+    '不要 git push',
+    'Build the project; do not commit or push',
+    'Run build without git push',
+    'Prohibit git commit and git push'
+  ];
+  for (const prompt of negatedBuildPrompts) {
+    assert.equal(isGitCommitOrPushRequest(prompt), false, `expected false for isGitCommitOrPushRequest: ${prompt}`);
+    assert.equal(requestsGitPush(prompt), false, `expected false for requestsGitPush: ${prompt}`);
+    assert.equal(gitPushEvidenceGap(prompt, []), undefined, `expected no gitPushEvidenceGap: ${prompt}`);
+  }
+
+  for (const commitOnly of [
+    '提交代码，禁止进行 git push',
+    'Please commit my changes, do not git push'
+  ]) {
+    assert.equal(isGitCommitOrPushRequest(commitOnly), true, `expected true for commit-only: ${commitOnly}`);
+    assert.equal(requestsGitPush(commitOnly), false, `expected false for push in commit-only: ${commitOnly}`);
+    assert.equal(gitPushEvidenceGap(commitOnly, [
+      { name: 'shell.execute', command: 'git', args: ['commit', '-m', 'feat: x'], state: 'SUCCEEDED' }
+    ]), undefined, `expected no push gap for commit-only: ${commitOnly}`);
+  }
+
+  for (const affirmativePush of [
+    '禁止删除文件，完成后提交并推送代码',
+    '提交并推送代码，不要强推',
+    'Commit and push my changes, do not force push'
+  ]) {
+    assert.equal(isGitCommitOrPushRequest(affirmativePush), true, `expected true for affirmative: ${affirmativePush}`);
+    assert.equal(requestsGitPush(affirmativePush), true, `expected true for requestsGitPush: ${affirmativePush}`);
+    assert.equal(gitPushEvidenceGap(affirmativePush, [])?.reasonCode, 'GIT_PUSH_UNVERIFIED', `expected GIT_PUSH_UNVERIFIED for affirmative: ${affirmativePush}`);
+  }
+});

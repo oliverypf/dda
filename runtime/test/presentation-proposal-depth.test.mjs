@@ -5,15 +5,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  isPresentationAuthoringPrompt,
+  isPresentationCodeOrMetaPrompt,
   isSolutionProposalPrompt,
   resolveRoleWorkflows,
   solutionProposalWorkflow,
   validateWorkflow
 } from '../src/role-workflows.mjs';
+import {
+  analyzeUserIntent,
+  renderIntentBrief,
+  requestsImprovementOrCodeChange
+} from '../src/intent-understanding.mjs';
 import { manifests } from '../src/host/session-environment.mjs';
 import { listBuiltinSkills } from '../src/skill-tools.mjs';
 import { classifyDeepThinkingTask } from '../src/plugins/task-runner.mjs';
-import { auditDeckSpec } from '../src/presentation-builder.mjs';
+import {
+  auditDeckSpec,
+  buildPresentationBuffer,
+  checkDeckPreviewLayout,
+  renderDeckPreviewHtml
+} from '../src/presentation-builder.mjs';
 import {
   buildDeckNarrativeDigest,
   createModelContentReviewer,
@@ -461,4 +473,540 @@ test('P4: Huawei-style decks omit implementation plan across storyline planner, 
     review.findings.some((f) => f.category === 'huawei_style' && f.slide === 2),
     JSON.stringify(review.findings)
   );
+});
+
+test('P5: meta-prompt routing, high-level brief detection, interactive unpacking, placeholders, and mechanismGranularity', async () => {
+  // 1. Meta-prompt about slide-writing capability routes to engineering, NOT presentation authoring
+  const metaPrompt = 'dda写胶片的能力还是达不到领导的水平，提高它';
+  assert.equal(isPresentationCodeOrMetaPrompt(metaPrompt), true);
+  assert.equal(isPresentationAuthoringPrompt(metaPrompt), false);
+  assert.equal(requestsImprovementOrCodeChange(metaPrompt), true);
+  const metaWorkflows = resolveRoleWorkflows({
+    manifests: manifests(),
+    bindings: {},
+    prompt: metaPrompt,
+    toolNames: new Set(['workspace.grep', 'workspace.read_many', 'file.patch', 'test.execute', 'presentation.build'])
+  });
+  assert.ok(metaWorkflows.executor?.refs?.includes('coding-workflows:software-engineering'));
+  assert.equal(metaWorkflows.executor?.refs?.includes('presentation-workflows:presentation-authoring'), false);
+
+  // 2. High-level brief intent triggers unpack_high_level_deliverable
+  const vagueIntent = analyzeUserIntent({ prompt: '帮我写一份明年的安全架构规划胶片给领导汇报' });
+  assert.equal(vagueIntent.clarificationGuidance, 'unpack_high_level_deliverable');
+  assert.ok(vagueIntent.highLevelDeliverableGaps.length >= 3);
+  assert.match(renderIntentBrief(vagueIntent), /presentation\.plan_storyline/);
+  assert.match(renderIntentBrief(vagueIntent), /user\.clarify/);
+
+  // direct_execute overrides interactive unpacking
+  const directIntent = analyzeUserIntent({ prompt: '不用问了，直接生成一份明年的安全架构规划胶片' });
+  assert.equal(directIntent.clarificationGuidance, 'direct_execute');
+
+  // Rich 5-dimension prompt stays ground_first_then_execute
+  const richIntent = analyzeUserIntent({
+    prompt: '给 CTO 汇报多租户网关改造技术方案胶片，批准方案 B 和 6 人月预算。现网 14 条网关耦合，单次故障止损耗时 47 分钟。对比方案 A 局部插件 vs 方案 B 统一控制面解耦 vs 方案 C 外采。明确不做替换 L4 负载均衡，误拒 >0.2% 时 15 秒自动回退。年度目标 SLA ≥ 99.95%。'
+  });
+  assert.equal(richIntent.clarificationGuidance, 'ground_first_then_execute');
+
+  // 3. planPresentationStoryline brief-unpacking mode (slides omitted)
+  const unpacked = planPresentationStoryline({
+    title: '2027 安全架构规划',
+    proposalType: 'sp-bp',
+    userBrief: '给领导讲明年安全架构要做什么',
+    openQuestions: [{ topic: '当前核心痛点指标', hypothesis: '假设关注故障止损耗时' }]
+  });
+  assert.equal(unpacked.needsDetailUnpacking, true);
+  assert.ok(unpacked.detailGaps.length >= 3);
+  assert.ok(unpacked.interactiveClarification.question.length <= 2400);
+  assert.equal(unpacked.interactiveClarification.options.length, 4);
+  assert.match(unpacked.interactiveClarification.options[0], /^\(推荐\)/);
+
+  // 4. Placeholder leakage blocked while [待校准] preserved; high-level abstract slides & vague risk fallbacks flagged
+  const placeholderDeck = {
+    title: '2027 技术演进方案',
+    theme: 'huawei-exec',
+    slides: [
+      { layout: 'cover', title: '2027 技术演进方案', subtitle: '架构升级' },
+      {
+        layout: 'table',
+        title: '现网基线与 2027 演进目标对照',
+        columns: ['模块', '2026 完成情况', '2027 计划'],
+        rows: [
+          ['认证层', '2026 年完成情况（待补充）', '进一步优化整体体验，持续完善相关模块，显著提升能力'],
+          ['风险应对', '持续监控', '加强跨部门协同']
+        ]
+      },
+      {
+        layout: 'bullets',
+        title: '进一步优化并显著提升整体平台能力',
+        bullets: ['进一步优化核心能力', '持续加强体系化保障', '不断完善相关指标']
+      },
+      {
+        layout: 'bullets',
+        title: '显著改善跨团队协作并有效提升交付效率',
+        bullets: ['进一步推进平台升级', '持续优化流程质量', '全面加强整体支撑']
+      },
+      {
+        layout: 'bullets',
+        title: '全面保障系统稳定并大幅提升用户满意度',
+        bullets: ['不断完善相关能力', '显著增强整体体验', '有效降低相关风险']
+      },
+      {
+        layout: 'bullets',
+        title: '暂估基准指标等待 Q1 实测校准',
+        bullets: ['**时延口径**：暂按 15ms 测算 [待校准]', '**可用性**：目标 SLA 冲刺 99.95%']
+      }
+    ]
+  };
+  const audit = auditDeckSpec(placeholderDeck);
+  const codes = new Set(audit.warnings.map((w) => w.code));
+  assert.ok(codes.has('SLIDE_PLACEHOLDER_CONTENT'), JSON.stringify(audit.warnings));
+  assert.ok(codes.has('HIGH_LEVEL_ABSTRACT_SLIDE'), JSON.stringify(audit.warnings));
+  assert.ok(codes.has('HIGH_LEVEL_DECK_LACKS_GRANULARITY'), JSON.stringify(audit.warnings));
+  assert.ok(codes.has('VAGUE_RISK_FALLBACK'), JSON.stringify(audit.warnings));
+  assert.equal(
+    audit.warnings.some((w) => w.code === 'SLIDE_PLACEHOLDER_CONTENT' && w.slide === 6),
+    false,
+    '[待校准] must not trigger SLIDE_PLACEHOLDER_CONTENT'
+  );
+
+  // 5. reviewPresentationContent parses mechanismGranularity and detailUnpackingQuestions
+  const parsed = parseContentReviewJson(JSON.stringify({
+    status: 'REVISE',
+    score: 72,
+    dimensions: {
+      storyline: 80,
+      optionRigor: 70,
+      evidenceGrounding: 60,
+      tradeoffsAndRisk: 75,
+      antiFluff: 70,
+      decisionClarity: 75,
+      mechanismGranularity: 58
+    },
+    summary: '机制偏虚且存在待补充占位符。',
+    findings: [{ slide: 2, severity: 'high', category: 'placeholder', issue: '存在待补充占位符' }],
+    executivePushbackQA: [{ slide: 2, question: '2026 具体交付了什么？', answer: '待用户补充真实清单' }],
+    detailUnpackingQuestions: ['请补充 2026 已上线模块与核心指标']
+  }));
+  assert.equal(parsed.dimensions.mechanismGranularity, 58);
+  assert.deepEqual(parsed.detailUnpackingQuestions, ['请补充 2026 已上线模块与核心指标']);
+
+  const detReview = await reviewPresentationContent({
+    deck: {
+      title: '2027 技术演进方案',
+      themeId: 'huawei-exec',
+      slides: [
+        { index: 1, layout: 'cover', title: '2027 技术演进方案' },
+        { index: 2, layout: 'bullets', title: '现网基线（待补充）', bullets: ['进一步优化整体能力'] }
+      ]
+    }
+  });
+  assert.equal(detReview.status, 'REVISE');
+  assert.ok(detReview.findings.some((f) => f.category === 'placeholder'));
+  assert.ok(detReview.detailUnpackingQuestions.length >= 1);
+});
+
+test('P6: Huawei clean engineering VI (white/black boxes, red title, Microsoft YaHei, framed bullets) & technical de-storytelling diagram ratio', async () => {
+  const deckSpec = {
+    title: '多租户网关架构方案',
+    subtitle: '白底黑框 · 架构框图优先',
+    theme: 'huawei-exec',
+    proposalType: 'technical',
+    slides: [
+      { layout: 'cover', title: '多租户网关架构方案', subtitle: '控制面与数据面解耦设计' },
+      {
+        layout: 'bullets',
+        kicker: '01 / 问题定义与硬约束',
+        title: '现网 14 条网关硬编码鉴权导致止损耗时高达 47 分钟',
+        bullets: [
+          '现网瓶颈：策略分散在独立进程中，无法原子回切',
+          '核心目标：**秒级策略撤销**与 P99 鉴权时延 < 8ms',
+          '硬约束：兼容存量 HTTP/gRPC 协议，零业务侵入改造'
+        ],
+        takeaway: '**切换底线**：灰度误拒率 > 0.2% 持续 2 分钟时自动回切本地快照。'
+      },
+      {
+        layout: 'architecture',
+        kicker: '02 / 总体架构框图',
+        title: '五层分层框图实现控制面下发与数据面执行解耦',
+        layers: [
+          {
+            id: 'ctrl',
+            title: '控制面',
+            badge: 'CTRL',
+            nodes: [
+              { id: 'pol', label: '策略引擎', detail: 'RBAC / ABAC 编译', status: '新建', emphasis: true },
+              { id: 'pub', label: '增量下发', detail: 'xDS 快照广播' }
+            ]
+          },
+          {
+            id: 'data',
+            title: '数据面',
+            badge: 'DATA',
+            nodes: [
+              { id: 'gw', label: 'Sidecar 网关', detail: '本地快照校验', status: '升级' },
+              { id: 'svc', label: '业务服务', detail: '零代码侵入' }
+            ]
+          }
+        ],
+        edges: [
+          { from: 'pol', to: 'gw', label: '快照推送' },
+          { from: 'gw', to: 'svc', label: '放行' }
+        ]
+      },
+      {
+        layout: 'flowchart',
+        kicker: '03 / 核心链路',
+        title: '本地校验与异常回退状态机保障零单点阻断',
+        direction: 'LR',
+        nodes: [
+          { id: 's', label: '请求进入', kind: 'start' },
+          { id: 'v', label: '快照鉴权', kind: 'decision' },
+          { id: 'ok', label: '放行转发', kind: 'process' },
+          { id: 'fb', label: '熔断回退', kind: 'end', emphasis: true }
+        ],
+        edges: [
+          { from: 's', to: 'v' },
+          { from: 'v', to: 'ok', condition: 'yes', label: '通过' },
+          { from: 'v', to: 'fb', condition: 'no', label: '异常' }
+        ]
+      },
+      {
+        layout: 'topology',
+        kicker: '04 / 演进拓扑',
+        title: 'AS-IS 到 TO-BE 域级拓扑明确改造边界',
+        stages: [
+          {
+            id: 'asis',
+            title: '现状域（AS-IS）',
+            badge: '旧',
+            nodes: [{ id: 'old_gw', label: '分散插件', detail: '14 套独立配置' }]
+          },
+          {
+            id: 'tobe',
+            title: '目标域（TO-BE）',
+            badge: '新',
+            nodes: [{ id: 'new_gw', label: '统一控制面', detail: '秒级原子撤销', status: '核心', emphasis: true }]
+          }
+        ],
+        edges: [{ from: 'old_gw', to: 'new_gw', label: '灰度切换' }]
+      },
+      {
+        layout: 'table',
+        kicker: '05 / 验收指标',
+        title: '量化验收口径与回退阈值一一绑定',
+        columns: ['指标项', '当前基线', '目标值', '回退阈值'],
+        rows: [
+          ['策略撤销耗时', '47 分钟', '**< 60 秒**', '> 120 秒回切'],
+          ['鉴权 P99 时延', '6.2 ms', '< 8 ms', '> 12 ms 熔断']
+        ]
+      }
+    ]
+  };
+
+  const { deck, buffer, audit } = await buildPresentationBuffer(deckSpec);
+  assert.equal(audit.ok, true, JSON.stringify(audit.warnings));
+  assert.equal(deck.theme.huaweiClean, true);
+  assert.equal(deck.theme.fontCjk, 'Microsoft YaHei');
+  assert.equal(deck.theme.fontLatin, 'Microsoft YaHei');
+  assert.equal(deck.theme.slideTitle, 'C7000B');
+
+  const html = renderDeckPreviewHtml(deck);
+  assert.match(html, /Microsoft YaHei/);
+  assert.match(html, /--slide-title:\s*#C7000B/i);
+  assert.match(html, /data-box="bullet-item-1"/);
+  assert.doesNotMatch(html, /data-box="bullet-row-1"/);
+  // Explicit **...** emphasis renders red bold; auto-lead-in without ** stays black bold unboxed
+  assert.match(html, /style="color:var\(--accent\);"[^>]*>秒级策略撤销<\/strong>/);
+  assert.match(html, /现网瓶颈/);
+  // Zero pastel / pink / green tinted fills from legacy AI-looking theme
+  assert.doesNotMatch(html, /#FDEBEC/i);
+  assert.doesNotMatch(html, /#EBF5F2/i);
+  assert.doesNotMatch(html, /#ECFDF5/i);
+  assert.doesNotMatch(html, /#1F6F5B/i);
+
+  const visual = await checkDeckPreviewLayout(html);
+  assert.notEqual(visual.status, 'ISSUES_FOUND', JSON.stringify(visual));
+  assert.ok(buffer.length > 1024);
+
+  // Storyline planner flags low block-diagram ratio on text-heavy technical decks
+  const lowDiagPlan = planPresentationStoryline({
+    title: '存储引擎改造技术方案',
+    proposalType: 'technical',
+    theme: 'huawei-exec',
+    audience: '架构评审委员会',
+    decisionAsk: '批准方案 B',
+    coreTension: '写入放大 4.2x 导致 P99 抖动超 120ms。',
+    optionsCompared: [
+      { name: '方案 A：调参扩容', pros: '零研发改动', cons: '成本线性增长 3 倍', selected: false },
+      { name: '方案 B：分级写日志', pros: '放大降至 1.6x', cons: '需 3 周兼容性压测', selected: true }
+    ],
+    nonGoals: ['不更换底层文件系统'],
+    slides: [
+      { actionTitle: '存储引擎改造技术方案', layout: 'cover' },
+      { actionTitle: '写放大 4.2x 引发高并发 P99 抖动超阈值', layout: 'bullets' },
+      { actionTitle: '方案 A 与方案 B 对比：分级写日志成本最优', layout: 'table' },
+      { actionTitle: '核心参数调优与缓冲队列隔离机制', layout: 'bullets' },
+      { actionTitle: '异常回退阈值与兼容性压测验收口径', layout: 'metrics' },
+      { actionTitle: '明确不做范围与拍板请求', layout: 'summary' }
+    ]
+  });
+  assert.ok(
+    lowDiagPlan.issues.some((i) => i.code === 'STORYLINE_LOW_DIAGRAM_RATIO'),
+    JSON.stringify(lowDiagPlan.issues)
+  );
+  // Technical deck opening directly with problem/architecture does not get nagged for missing executive-summary
+  assert.equal(
+    lowDiagPlan.issues.some((i) => i.code === 'STORYLINE_MISSING_EXEC_SUMMARY'),
+    false
+  );
+
+  // Deterministic review flags text-heavy technical decks
+  const detTechReview = await reviewPresentationContent({
+    proposalType: 'technical',
+    deck: {
+      title: '存储引擎改造技术方案',
+      themeId: 'huawei-exec',
+      slides: [
+        { index: 1, layout: 'cover', title: '存储引擎改造技术方案' },
+        { index: 2, layout: 'bullets', title: '写放大问题定义', bullets: ['写入放大 4.2x', 'P99 120ms'] },
+        { index: 3, layout: 'table', title: '候选方案对比', columns: ['方案', '代价'], rows: [['A', '高'], ['B', '中']] },
+        { index: 4, layout: 'bullets', title: '缓冲机制说明', bullets: ['批量刷盘', '限流保护'] },
+        { index: 5, layout: 'bullets', title: '回退与验收', bullets: ['超阈值回切', '压测验收'] }
+      ]
+    }
+  });
+  assert.ok(
+    detTechReview.findings.some((f) => f.category === 'diagram_density'),
+    JSON.stringify(detTechReview.findings)
+  );
+});
+
+test('P7: 3-band Huawei layout (unboxed top/bottom points + middle diagram/table), hierarchical outer-box-wrapping-inner-boxes, deep excavation & anti-rudimentary gate', async () => {
+  const { describeSlideDiagramGeometry } = await import('../src/presentation-diagrams.mjs');
+  const { existsSync } = await import('node:fs');
+  const { join } = await import('node:path');
+
+  // 1. 3-band slides with hierarchical groups in architecture, flowchart, sequence (via layout="interaction"), and table
+  const deckSpec = {
+    title: '统一风控网关设计方案',
+    subtitle: '三段式排版与分层方案图验证',
+    theme: 'huawei-exec',
+    proposalType: 'technical',
+    slides: [
+      { layout: 'cover', title: '统一风控网关设计方案', subtitle: '分层架构 · 流程分支 · 交互链路' },
+      {
+        layout: 'architecture',
+        kicker: '01 / 总体架构图',
+        title: '三层域框包裹子模块实现控制面与数据面物理隔离',
+        topBullets: [
+          '**设计原则**：外层域大框聚合职责，内层小框表达独立部署单元',
+          '关键指标：策略下发 **< 60 秒**，数据面本地鉴权 P99 < 8ms'
+        ],
+        layers: [
+          {
+            id: 'ctrl',
+            title: '控制面',
+            groups: [
+              {
+                title: '策略治理域',
+                nodes: [
+                  { id: 'pol', label: '规则引擎', detail: 'ABAC/RBAC', status: '新建', emphasis: true },
+                  { id: 'aud', label: '审计中心', detail: '签名存证' }
+                ]
+              },
+              {
+                title: '配置分发域',
+                nodes: [
+                  { id: 'pub', label: 'xDS 推送', detail: '增量快照' }
+                ]
+              }
+            ]
+          },
+          {
+            id: 'data',
+            title: '数据面',
+            groups: [
+              {
+                title: '接入执行域',
+                nodes: [
+                  { id: 'gw', label: '边缘网关', detail: '本地校验', status: '升级' },
+                  { id: 'svc', label: '业务服务', detail: '零代码侵入' }
+                ]
+              }
+            ]
+          }
+        ],
+        edges: [
+          { from: 'pol', to: 'pub', label: '编译' },
+          { from: 'pub', to: 'gw', label: '快照' },
+          { from: 'gw', to: 'svc', label: '放行' }
+        ],
+        bottomBullets: [
+          '域间边界：控制面故障时数据面维持上一版签名快照继续运行',
+          '容量约束：单集群支持 2 万 QPS，内存常驻 < 256MB'
+        ]
+      },
+      {
+        layout: 'flowchart',
+        kicker: '02 / 核心流程图',
+        title: '鉴权与熔断分支按阶段容器分组降低跨层耦合',
+        direction: 'LR',
+        topBullets: [
+          '核心链路覆盖正常放行与异常熔断双出口',
+          '无状态本地验签保障 **零外部强依赖**'
+        ],
+        groups: [
+          { id: 'g_in', title: '准入阶段', nodes: ['n1', 'n2'] },
+          { id: 'g_out', title: '决策阶段', nodes: ['n3', 'n4'] }
+        ],
+        nodes: [
+          { id: 'n1', label: '请求进入', kind: 'start' },
+          { id: 'n2', label: '快照验签', kind: 'decision' },
+          { id: 'n3', label: '放行转发', kind: 'process' },
+          { id: 'n4', label: '熔断回退', kind: 'end', emphasis: true }
+        ],
+        edges: [
+          { from: 'n1', to: 'n2' },
+          { from: 'n2', to: 'n3', condition: 'yes', label: '通过' },
+          { from: 'n2', to: 'n4', condition: 'no', label: '异常' }
+        ],
+        bottomBullets: [
+          '回退阈值：5xx 误拒率 > 0.2% 持续 2 分钟触发回切',
+          '审计要求：异常分支同步记录 traceId 与策略版本'
+        ]
+      },
+      {
+        layout: 'interaction',
+        kicker: '03 / 关键交互图',
+        title: '参与方域分组与阶段带完整刻画令牌签发与撤销时序',
+        topBullets: [
+          '接入端与控制面按安全域聚合，边界清晰',
+          '所有调用明确同步/异步与回执闭合'
+        ],
+        actorGroups: [
+          { id: 'ag_edge', title: '业务接入域', actors: ['client', 'gw'] },
+          { id: 'ag_ctrl', title: '控制中心域', actors: ['ctrl'] }
+        ],
+        actors: [
+          { id: 'client', label: '客户端' },
+          { id: 'gw', label: '边缘网关' },
+          { id: 'ctrl', label: '控制中心', emphasis: true }
+        ],
+        messages: [
+          { from: 'client', to: 'gw', label: '发起业务请求' },
+          { from: 'gw', to: 'ctrl', label: '拉取签名快照' },
+          { from: 'ctrl', to: 'gw', label: '返回版本快照', style: 'dashed' },
+          { from: 'gw', to: 'client', label: '返回鉴权结果', style: 'dashed' }
+        ],
+        phases: [
+          { title: '快照同步阶段', fromStep: 2, toStep: 3 }
+        ],
+        bottomBullets: [
+          '超时策略：控制中心拉取超时 300ms 自动降级本地缓存'
+        ]
+      },
+      {
+        layout: 'table',
+        kicker: '04 / 选型对比表',
+        title: '候选方案量化对比确认渐进解耦路线综合最优',
+        topBullets: [
+          '按时延、撤销耗时、双跑成本三维度横向打分'
+        ],
+        columns: ['方案', '撤销耗时', 'P99 时延', '实施代价'],
+        rows: [
+          ['方案 A：分散插件', '47 分钟', '6.2 ms', '规则碎片化'],
+          ['方案 B：统一控制面', '**< 60 秒**', '< 8 ms', '4 周双跑运维'],
+          ['方案 C：商业外采', '< 30 秒', '11 ms', '年化 480 万授权']
+        ],
+        bottomBullets: [
+          '淘汰原因：方案 C 无法兼容内部私有 RPC 协议',
+          '选型结论：批准 **方案 B** 在支付/订单双链路试点'
+        ]
+      }
+    ]
+  };
+
+  const { deck, buffer, audit } = await buildPresentationBuffer(deckSpec);
+  assert.equal(audit.ok, true, JSON.stringify(audit.warnings));
+  assert.equal(deck.slides[3].layout, 'sequence', 'layout="interaction" should normalize to sequence');
+  assert.ok(buffer.length > 2048);
+
+  const flowGeom = describeSlideDiagramGeometry(deck.slides[2]);
+  assert.equal(flowGeom.groups.length, 2);
+  const seqGeom = describeSlideDiagramGeometry(deck.slides[3]);
+  assert.equal(seqGeom.actorGroups.length, 2);
+
+  const html = renderDeckPreviewHtml(deck);
+  assert.match(html, /diag-flow-group/);
+  assert.match(html, /diag-seq-group/);
+  assert.doesNotMatch(html, /data-box="bullet-row-1"/);
+  assert.match(html, /#F5F5F5/i);
+  assert.match(html, /#191919/i);
+
+  const visual = await checkDeckPreviewLayout(html);
+  assert.notEqual(visual.status, 'ISSUES_FOUND', JSON.stringify(visual));
+  assert.equal(visual.overflows.length, 0, JSON.stringify(visual.overflows));
+  assert.equal(visual.overlaps.length, 0, JSON.stringify(visual.overlaps));
+
+  // 2. Storyline blocks < 5 slide proposals and avoids "无需再问" option
+  const tooShortPlan = planPresentationStoryline({
+    title: '统一风控设计方案',
+    proposalType: 'technical',
+    slides: [
+      { actionTitle: '统一风控设计方案', layout: 'cover' },
+      { actionTitle: '核心目标与背景概述', layout: 'bullets' }
+    ]
+  });
+  assert.ok(tooShortPlan.issues.some((i) => i.code === 'STORYLINE_TOO_SIMPLISTIC'));
+  assert.ok(tooShortPlan.detailGaps.some((g) => g.dimension === 'diagram_and_flow_hierarchy'));
+  assert.ok(tooShortPlan.interactiveClarification.options.every((opt) => !opt.includes('无需再问')));
+  assert.match(tooShortPlan.interactiveClarification.options[0], /追问/);
+
+  // 3. presentation.build rejects simplistic/placeholder/no-diagram proposal decks without writing .pptx
+  const workspace = await mkdtemp(join(tmpdir(), 'dda-depth-gate-'));
+  try {
+    const monitor = new RuntimeSafetyMonitor({ workspaceRoot: workspace });
+    const registry = new ToolRegistry({ allowSideEffects: true });
+    registerPresentationTools(registry, {
+      monitor,
+      leaseProvider: ({ capability }) => monitor.issueLease({ capabilities: [capability] })
+    });
+
+    await assert.rejects(
+      () => registry.invoke('presentation.build', {
+        path: 'too-simple.pptx',
+        deck: {
+          title: '分布式缓存技术设计方案',
+          proposalType: 'technical',
+          slides: [
+            { layout: 'cover', title: '分布式缓存技术设计方案' },
+            { layout: 'bullets', title: '简要要点', bullets: ['性能提升', '高可用'] }
+          ]
+        }
+      }),
+      /PRESENTATION_DETAIL_INSUFFICIENT/
+    );
+    assert.equal(existsSync(join(workspace, 'too-simple.pptx')), false, 'must not write .pptx when rejected by depth gate');
+
+    await assert.rejects(
+      () => registry.invoke('presentation.build', {
+        path: 'no-diagram.pptx',
+        deck: {
+          title: '消息队列改造技术方案',
+          proposalType: 'technical',
+          slides: [
+            { layout: 'cover', title: '消息队列改造技术方案' },
+            { layout: 'bullets', title: '现网单集群瓶颈导致 P99 达 85ms', bullets: ['吞吐受限 12k QPS'] },
+            { layout: 'bullets', title: '分片解耦降低写入放大 42%', bullets: ['无状态路由分片'] },
+            { layout: 'bullets', title: '灰度回切保障误投递 < 0.1%', bullets: ['双写核销对账'] },
+            { layout: 'bullets', title: '验收指标 SLA >= 99.95%', bullets: ['压测 72 小时'] }
+          ]
+        }
+      }),
+      /PRESENTATION_DETAIL_INSUFFICIENT/
+    );
+    assert.equal(existsSync(join(workspace, 'no-diagram.pptx')), false, 'must not write .pptx when proposal lacks diagrams and tables');
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
 });

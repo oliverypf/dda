@@ -2,8 +2,10 @@ import LlmRuntime from '@deepseek-ai/dsh-llm';
 import { DeepSeekAdapter, resolveAdapterOptions } from '@deepseek-ai/dsh-llm-deepseek';
 import { cordisPlugin } from './cordis-plugin.mjs';
 import { createOpenAICompatiblePlugin, encodeToolName, decodeToolName } from './model-openai.mjs';
+import { createAnthropicPlugin } from './model-anthropic.mjs';
 import { resolveModelConfig } from '../model-config.mjs';
 import { redactPromptRequest } from '../prompt-secret-redactor.mjs';
+import { readEnvWithWindowsFallback } from '../platform/windows-env.mjs';
 import { stableToolDefinitions } from '../prompt-cache.mjs';
 
 
@@ -134,8 +136,12 @@ const modelPlugin = (options) => cordisPlugin((ctx) => {
   const adapter = new DeepSeekAdapter({
     options: () => config,
     resolveApiKey: async () => {
-      const key = process.env[options.apiKeyEnv ?? 'DEEPSEEK_API_KEY']?.trim();
-      if (!key) throw new Error(`MISSING_CREDENTIAL:${options.apiKeyEnv ?? 'DEEPSEEK_API_KEY'}`);
+      const envName = options.apiKeyEnv ?? 'DEEPSEEK_API_KEY';
+      let key = process.env[envName]?.trim();
+      if (!key && process.platform === 'win32') {
+        key = await readEnvWithWindowsFallback(envName, process.env).catch(() => undefined);
+      }
+      if (!key) throw new Error(`MISSING_CREDENTIAL:${envName}`);
       return key;
     },
     resolveUserId: () => 'hmcodex-local'
@@ -209,12 +215,23 @@ export const createDeepSeekModelPlugins = (options) => [
  * longer selected when the caller omits provider configuration.
  */
 export const createModelPlugins = (options = {}) => {
-  const config = options.protocol === 'deepseek-harness'
+  const config = (options.protocol === 'deepseek-harness' || options.protocol === 'anthropic-messages')
     ? options
     : resolveModelConfig({ overrides: options });
   const provider = config.provider;
   if (provider === 'deepseek') {
     return createDeepSeekModelPlugins(config);
+  }
+  if (provider === 'anthropic' || config.protocol === 'anthropic-messages') {
+    return [createAnthropicPlugin({
+      ...config,
+      provider: provider ?? 'anthropic',
+      protocol: 'anthropic-messages',
+      model: config.model,
+      baseURL: config.baseURL,
+      endpoint: config.endpoint,
+      apiKeyEnv: config.apiKeyEnv
+    })];
   }
   if (provider === 'openai' || provider === 'openai-responses' || provider === 'openai-chat' || provider === 'compatible') {
     return [createOpenAICompatiblePlugin({

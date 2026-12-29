@@ -22,6 +22,12 @@ const errors = [];
 page.on('pageerror', (error) => errors.push(error.message));
 await page.addInitScript(() => {
   let id = 0;
+  const readJsonSession = (key) => {
+    try { return JSON.parse(sessionStorage.getItem(key) || '[]'); } catch { return []; }
+  };
+  const writeJsonSession = (key, value) => {
+    try { sessionStorage.setItem(key, JSON.stringify(value)); } catch {}
+  };
   window.__TAURI_INTERNALS__ = {
     transformCallback() { return ++id; },
     async invoke(command, args = {}) {
@@ -164,13 +170,55 @@ await page.addInitScript(() => {
           summaryMarkdown: '# DDA 跨任务 RSI 递归自我改进聚合报告（已脱敏）\n- PATCH_CONTEXT_MISMATCH'
         };
       }
+      if (command === 'list_skills') {
+        const userSkills = readJsonSession('__mockSkills');
+        return {
+          skills: [
+            { id: 'builtin-fixture', ref: 'builtin-fixture', name: '内置技能', description: 'fixture', source: 'builtin', enabled: true, matches: [], roles: [] },
+            ...userSkills
+          ]
+        };
+      }
+      if (command === 'list_memories') {
+        return { memories: readJsonSession('__mockMemories') };
+      }
       if (command === 'skill_action') {
         window.__SKILL_ACTIONS__ = [...(window.__SKILL_ACTIONS__ ?? []), args];
-        return { skill: { id: args.skillId || 'rsi-skill', enabled: false } };
+        const saved = {
+          id: args.skillId || 'rsi-skill',
+          ref: args.skillId || 'rsi-skill',
+          name: args.name || args.skillId || 'rsi-skill',
+          description: args.description || '',
+          source: 'user',
+          enabled: Boolean(args.enabled),
+          matches: args.matches || [],
+          roles: args.roles || []
+        };
+        if (args.operation === 'create') {
+          const existing = readJsonSession('__mockSkills').filter((item) => item.id !== saved.id);
+          writeJsonSession('__mockSkills', [saved, ...existing]);
+        }
+        return { skill: saved };
       }
       if (command === 'memory_action') {
         window.__MEMORY_ACTIONS__ = [...(window.__MEMORY_ACTIONS__ ?? []), args];
-        return { memory: { id: 'mem-rsi-1', status: 'PROPOSED', statement: args.statement } };
+        const delayMs = Number(window.__DELAY_MEMORY_ACTION_MS__ ?? 0);
+        if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+        const existingList = readJsonSession('__mockMemories');
+        const nextMem = {
+          memoryId: `mem-rsi-${existingList.length + 1}`,
+          id: `mem-rsi-${existingList.length + 1}`,
+          status: 'PROPOSED',
+          statement: args.statement,
+          scope: args.scope || 'workspace',
+          confidence: 0.75,
+          createdAtMs: Date.now(),
+          updatedAtMs: Date.now()
+        };
+        if (args.operation === 'propose') {
+          writeJsonSession('__mockMemories', [nextMem, ...existingList]);
+        }
+        return { memory: nextMem };
       }
       if (command === 'run_model_task') {
         window.__DIAGNOSIS_TASKS__ = [...(window.__DIAGNOSIS_TASKS__ ?? []), args];
@@ -179,7 +227,7 @@ await page.addInitScript(() => {
         const cwd = typeof args.workspacePath === 'string' ? args.workspacePath : '';
         const parts = cwd.split(/[\\/]/).filter(Boolean);
         const rootLabel = parts[parts.length - 1] || '未绑定项目';
-        return { ok: true, runId: `run-diag-new-${idx}`, threadId: `thread-diag-new-${idx}`, thread: { id: `thread-diag-new-${idx}`, title: '问题定位', cwd, state: 'COMPLETED', createdAtMs: Date.now(), updatedAtMs: Date.now(), turnCount: 1 }, text: '# DDA 任务问题根因定位报告（已脱敏）\n\n根因：MODEL_HTTP_429', reasoningChars: 0, plugins: [], workspace: { granted: Boolean(cwd), rootLabel, snapshotDigest: 'sha256:fixture', entryCount: 0 } };
+        return { ok: true, runId: `run-diag-new-${idx}`, threadId: `thread-diag-new-${idx}`, thread: { id: `thread-diag-new-${idx}`, title: '问题定位', cwd, state: 'COMPLETED', createdAtMs: Date.now(), updatedAtMs: Date.now(), turnCount: 1 }, text: '# DDA 任务问题根因定位报告（已脱敏）\n\n根因：MODEL_HTTP_429\n\n## 最终结论（手打速记版）\n- **问题性质**：不可代码修复（外部限流）\n- **手打定位结论**：模型通道触发 HTTP 429 限流\n- **手打 RSI 改进**：加 429 退避冷却与断点续跑探针', reasoningChars: 0, plugins: [], workspace: { granted: Boolean(cwd), rootLabel, snapshotDigest: 'sha256:fixture', entryCount: 0 } };
       }
       if (command === 'host_now_ms') return Date.now();
       if (command === 'model_config') return { config: { schemaVersion: '1.0', provider: 'openai-chat', protocol: 'chat-completions', model: 'fixture', apiKeyEnv: 'FIXTURE_KEY', baseURL: 'https://example.test/v1' }, exists: true, configPath: 'C:/fixture/model-config.json' };
@@ -341,10 +389,19 @@ try {
   const prefilledRsiPrompt = await page.locator('textarea[name="prompt"]').inputValue();
   assert.match(prefilledRsiPrompt, /patch:context-grounding/);
 
-  // Re-open diagnosis modal to finish standard launch assertions
+  // Re-open diagnosis modal to finish standard launch assertions and confirm RSI states stayed persisted
   await page.locator('.rail-footer [data-action="open-task-diagnosis"]').click();
   await page.locator('[data-diagnosis-dialog]').waitFor();
   await page.locator('[data-action="diagnosis-select-thread"][data-thread-id="thread-fail-1"]').click();
+  await page.locator('[data-region="diagnosis-rsi-suggestions"] [data-action="rsi-card-save-skill"]').first().waitFor();
+  const reopenedSkillBtn = page.locator('[data-region="diagnosis-rsi-suggestions"] [data-action="rsi-card-save-skill"]').first();
+  const reopenedMemBtn = page.locator('[data-region="diagnosis-rsi-suggestions"] [data-action="rsi-card-propose-memory"]').first();
+  assert.equal(await reopenedSkillBtn.getAttribute('data-action-state'), 'done');
+  assert.equal(await reopenedSkillBtn.isDisabled(), true);
+  assert.match(await reopenedSkillBtn.innerText(), /已存草稿/);
+  assert.equal(await reopenedMemBtn.getAttribute('data-action-state'), 'done');
+  assert.equal(await reopenedMemBtn.isDisabled(), true);
+  assert.match(await reopenedMemBtn.innerText(), /已提议/);
 
   await page.locator('[data-action="diagnosis-depth"][data-depth="deep"]').click();
   await page.locator('[data-role="diagnosis-model"] option[value="diag-reasoner-pro"]').waitFor({ state: 'attached' });
@@ -388,6 +445,64 @@ try {
   const unboundCheck = await page.evaluate(() => window.__LAST_DIAGNOSIS_TASK__);
   assert.equal(unboundCheck.workspacePath, '');
   assert.match(unboundCheck.prompt, /thread-unbound/);
+
+  // Verify inline report "提议记忆" shows immediate pending feedback and completion notice even when right drawer is closed
+  if ((await page.locator('.app-shell').getAttribute('class')).includes('context-open')) {
+    await page.locator('.context-toggle').click();
+  }
+  const reportMemoryBtn = page.locator('[data-diagnosis-actions] [data-action="propose-report-rsi-memory"]').last();
+  await reportMemoryBtn.waitFor({ state: 'visible' });
+  const reportStatus = page.locator('[data-diagnosis-actions]').last().locator('[data-role="diagnosis-action-status"]');
+  await page.evaluate(() => { window.__DELAY_MEMORY_ACTION_MS__ = 150; });
+  await reportMemoryBtn.click();
+  await page.waitForFunction(() => {
+    const buttons = document.querySelectorAll('[data-diagnosis-actions] [data-action="propose-report-rsi-memory"]');
+    const btn = buttons[buttons.length - 1];
+    return btn && btn.dataset.actionState === 'pending' && btn.disabled && btn.textContent?.includes('提议中…');
+  });
+  assert.equal(await reportStatus.isVisible(), true, 'Inline diagnosis status notice should be visible while pending with right drawer closed');
+  await page.waitForFunction(() => {
+    const buttons = document.querySelectorAll('[data-diagnosis-actions] [data-action="propose-report-rsi-memory"]');
+    const btn = buttons[buttons.length - 1];
+    return btn && btn.dataset.actionState === 'done' && btn.disabled && btn.textContent?.includes('已提议');
+  });
+  assert.match(await reportStatus.innerText(), /已提交 RSI 记忆提案/);
+  assert.equal(await reportStatus.locator('[data-action="navigate"][data-page="memory"]').isVisible(), true);
+
+  // Verify inline report "存待审 Skill" also completes and both inline & modal states survive page reload
+  const reportSkillBtn = page.locator('[data-diagnosis-actions] [data-action="propose-report-rsi-skill"]').last();
+  await reportSkillBtn.click();
+  await page.waitForFunction(() => {
+    const buttons = document.querySelectorAll('[data-diagnosis-actions] [data-action="propose-report-rsi-skill"]');
+    const btn = buttons[buttons.length - 1];
+    return btn && btn.dataset.actionState === 'done' && btn.disabled && btn.textContent?.includes('已存草稿');
+  });
+
+  await page.reload();
+  await page.locator('.connection-status.status-ready').waitFor();
+  await page.locator('.rail-footer [data-action="open-task-diagnosis"]').click();
+  await page.locator('[data-diagnosis-dialog]').waitFor();
+  await page.locator('[data-action="diagnosis-select-thread"][data-thread-id="thread-fail-1"]').click();
+  const reloadedSkillBtn = page.locator('[data-region="diagnosis-rsi-suggestions"] [data-action="rsi-card-save-skill"]').first();
+  const reloadedMemBtn = page.locator('[data-region="diagnosis-rsi-suggestions"] [data-action="rsi-card-propose-memory"]').first();
+  await reloadedSkillBtn.waitFor();
+  assert.equal(await reloadedSkillBtn.getAttribute('data-action-state'), 'done');
+  assert.equal(await reloadedSkillBtn.isDisabled(), true);
+  assert.match(await reloadedSkillBtn.innerText(), /已存草稿/);
+  assert.equal(await reloadedMemBtn.getAttribute('data-action-state'), 'done');
+  assert.equal(await reloadedMemBtn.isDisabled(), true);
+  assert.match(await reloadedMemBtn.innerText(), /已提议/);
+
+  await page.locator('[data-action="start-task-diagnosis"]').click();
+  const reloadedReportSkillBtn = page.locator('[data-diagnosis-actions] [data-action="propose-report-rsi-skill"]').last();
+  const reloadedReportMemBtn = page.locator('[data-diagnosis-actions] [data-action="propose-report-rsi-memory"]').last();
+  await reloadedReportSkillBtn.waitFor({ state: 'visible' });
+  assert.equal(await reloadedReportSkillBtn.getAttribute('data-action-state'), 'done');
+  assert.equal(await reloadedReportSkillBtn.isDisabled(), true);
+  assert.match(await reloadedReportSkillBtn.innerText(), /已存草稿/);
+  assert.equal(await reloadedReportMemBtn.getAttribute('data-action-state'), 'done');
+  assert.equal(await reloadedReportMemBtn.isDisabled(), true);
+  assert.match(await reloadedReportMemBtn.innerText(), /已提议/);
 
   assert.deepEqual(errors, []);
   console.log('PASS diagnostics recovery detail, export completion, and task-diagnosis picker modal');

@@ -135,7 +135,7 @@ function foldSqliteProjectionEvents(events, includeRuns, titles, invalidCheckpoi
         if (includeRuns && p.turn.runId) record.runIds.add(p.turn.runId);
       }
     } else if (event.kind === 'ThreadWorkspaceBound') {
-      if (!thread.cwd && typeof p.cwd === 'string') thread.cwd = p.cwd;
+      if (typeof p.cwd === 'string' && (p.rebind === true || !thread.cwd)) thread.cwd = p.cwd;
     } else if (event.kind === 'ThreadStateChanged') {
       if (p.expectedRunId && (thread.activeRunId !== p.expectedRunId || thread.state !== 'RUNNING')) continue;
       if (THREAD_STATES.includes(p.state)) thread.state = p.state;

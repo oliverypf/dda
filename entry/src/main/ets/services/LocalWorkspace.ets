@@ -874,7 +874,7 @@ export class LocalWorkspace {
     if (!stat.isFile() || stat.isSymbolicLink()) { throw new Error('目标不是普通文件'); }
     const file = await fs.open(target, fs.OpenMode.READ_ONLY | fs.OpenMode.NOFOLLOW | fs.OpenMode.NONBLOCK);
     try {
-      const limit = Math.max(1, Math.min(4 * 1024 * 1024, maxBytes));
+      const limit = Math.max(1, Math.min(20 * 1024 * 1024, maxBytes));
       const chunkLen = Math.min(stat.size, limit);
       const buf = new ArrayBuffer(Math.max(1, chunkLen));
       if (chunkLen <= 0) { return new Uint8Array(0); }

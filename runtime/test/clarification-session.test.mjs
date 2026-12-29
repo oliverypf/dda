@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createToolRegistry } from '../src/tool-registry.mjs';
 import { WORKSPACE_SYSTEM_INSTRUCTION } from '../src/access-mode-instructions.mjs';
 import {
+  CLARIFICATION_QUESTION_MAX,
   USER_CLARIFICATION_NOTICE,
   createClarificationSession,
   findUnsafeClarificationOption,
@@ -273,4 +274,25 @@ test('normalizes common LLM user.clarify argument shapes and keeps user.clarify 
   const executorManifest = manifests().find((item) => item.contributions?.some((c) => c.type === 'executor'));
   const executorTools = executorManifest?.contributions?.find((c) => c.type === 'executor')?.workflow?.tools ?? [];
   assert.ok(executorTools.includes('user.clarify'));
+});
+
+test('supports 2400-char blueprint/unpacking questions and up to 6 asks by default', async () => {
+  assert.equal(CLARIFICATION_QUESTION_MAX, 2400);
+  const longQuestion = '大纲细节对齐：' + '细'.repeat(1790);
+  const captured = [];
+  const session = createClarificationSession({
+    emitEvent: (kind, payload) => captured.push({ kind, payload }),
+    hasLiveUser: () => true,
+    ttlMs: 5000
+  });
+  for (let i = 1; i <= 6; i += 1) {
+    const p = session.request({ question: i === 1 ? longQuestion : `追问第 ${i} 轮` });
+    const req = captured.findLast((e) => e.kind === 'clarification.requested');
+    if (i === 1) assert.equal(req.payload.question.length, longQuestion.length);
+    session.handleLine(JSON.stringify({ type: 'clarification_response', requestId: req.payload.requestId, answer: `答复 ${i}` }));
+    const res = await p;
+    assert.equal(res.ok, true);
+  }
+  const seventh = await session.request({ question: '第 7 轮应被限制' });
+  assert.equal(seventh.code, 'CLARIFICATION_LIMIT');
 });

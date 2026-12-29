@@ -496,6 +496,31 @@ describe('HarnessReadModel store', () => {
     expect(filled.threads[0].createdAtMs).toBe(15);
   });
 
+  it('sorts threads by latest updatedAtMs and prevents stale snapshots from regressing updatedAtMs', () => {
+    const older = { id: 'compile', title: '编译exe', cwd: 'C:\\demo', turnCount: 1, createdAtMs: 10, updatedAtMs: 10 };
+    const newer = { id: 'price', title: '腾讯的hy 4', cwd: 'C:\\demo', turnCount: 1, createdAtMs: 20, updatedAtMs: 20 };
+    const listed = setThreads(createInitialReadModel(), [older, newer]);
+    expect(listed.threads.map((thread) => thread.id)).toEqual(['price', 'compile']);
+
+    const updated = setThreads(listed, [
+      { ...older, updatedAtMs: 50 },
+      newer
+    ]);
+    expect(updated.threads.map((thread) => [thread.id, thread.updatedAtMs])).toEqual([
+      ['compile', 50],
+      ['price', 20]
+    ]);
+
+    const withStaleSnapshot = setThreads(updated, [
+      { ...older, updatedAtMs: 10 },
+      newer
+    ]);
+    expect(withStaleSnapshot.threads.map((thread) => [thread.id, thread.updatedAtMs])).toEqual([
+      ['compile', 50],
+      ['price', 20]
+    ]);
+  });
+
   it('preserves the original task title when sending a follow-up like 继续', () => {
     const initial = setWorkspace(createInitialReadModel(), 'demo', '', [], 'C:\\demo');
     const first = beginRun(initial, '把自动启动做成开关，打开后后面一直自动启动');

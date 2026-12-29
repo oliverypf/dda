@@ -18,7 +18,7 @@ import { TOOL_OUTCOME_CLASSES, classifyToolFailure, isSearchCommandNoMatch } fro
 
 const OBJECT_TAG = '[object Object]';
 const MAX_SCHEMA_DEPTH = 24;
-const MAX_SCHEMA_NODES = 2048;
+const MAX_SCHEMA_NODES = 8192;
 const DEFAULT_MAX_OUTPUT_BYTES = MAX_BOUNDED_OUTPUT;
 const DEFAULT_MAX_OUTPUT_CHARS = MAX_BOUNDED_OUTPUT;
 
@@ -380,10 +380,21 @@ const formatAllowedEnum = (items) => {
   return rendered.length <= 180 ? ` (allowed: ${rendered})` : '';
 };
 
+const describeJsonValueType = (value, expectedTypes = []) => {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  if (typeof value === 'number' && !Number.isInteger(value) && expectedTypes.includes('integer') && !expectedTypes.includes('number')) {
+    return 'non-integer number';
+  }
+  return typeof value;
+};
+
 const validateValue = (value, schema, path = 'input') => {
   if (hasOwn(schema, 'type')) {
     const types = Array.isArray(schema.type) ? schema.type : [schema.type];
-    if (!types.some((type) => typeMatches(value, type))) return `${path} must be ${types.join(' or ')}`;
+    if (!types.some((type) => typeMatches(value, type))) {
+      return `${path} must be ${types.join(' or ')} (received ${describeJsonValueType(value, types)})`;
+    }
   }
   if (hasOwn(schema, 'const') && !jsonEqual(value, schema.const)) return `${path} must equal const`; 
   if (hasOwn(schema, 'enum') && !schema.enum.some((item) => jsonEqual(value, item))) {
@@ -391,8 +402,8 @@ const validateValue = (value, schema, path = 'input') => {
   }
 
   if (typeof value === 'string') {
-    if (hasOwn(schema, 'minLength') && value.length < schema.minLength) return `${path} is shorter than ${schema.minLength}`;
-    if (hasOwn(schema, 'maxLength') && value.length > schema.maxLength) return `${path} is longer than ${schema.maxLength}`;
+    if (hasOwn(schema, 'minLength') && value.length < schema.minLength) return `${path} is shorter than ${schema.minLength} (length ${value.length})`;
+    if (hasOwn(schema, 'maxLength') && value.length > schema.maxLength) return `${path} is longer than ${schema.maxLength} (length ${value.length})`;
     if (hasOwn(schema, 'pattern') && !new RegExp(schema.pattern).test(value)) return `${path} does not match pattern`;
   }
   if (typeof value === 'number') {
@@ -458,6 +469,161 @@ const validateValue = (value, schema, path = 'input') => {
     }
   }
   return null;
+};
+
+const mergeSchemaAllOf = (schema) => {
+  if (!isPlainObject(schema) || !Array.isArray(schema.allOf) || schema.allOf.length === 0) return schema;
+  const properties = { ...(isPlainObject(schema.properties) ? schema.properties : {}) };
+  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+  for (const branch of schema.allOf) {
+    if (!isPlainObject(branch)) continue;
+    if (isPlainObject(branch.properties)) Object.assign(properties, branch.properties);
+    if (Array.isArray(branch.required)) branch.required.forEach((key) => required.add(key));
+  }
+  return {
+    ...schema,
+    ...(ownKeys(properties).length > 0 ? { type: schema.type ?? 'object', properties } : {}),
+    ...(required.size > 0 ? { required: [...required] } : {})
+  };
+};
+
+const pickObjectBranch = (schema, hintKey) => {
+  if (!isPlainObject(schema)) return null;
+  const resolved = mergeSchemaAllOf(schema);
+  if (isPlainObject(resolved.properties)) return resolved;
+  for (const key of ['anyOf', 'oneOf']) {
+    if (!Array.isArray(resolved[key])) continue;
+    const branches = resolved[key]
+      .map((branch) => mergeSchemaAllOf(branch))
+      .filter((branch) => isPlainObject(branch) && isPlainObject(branch.properties));
+    if (!branches.length) continue;
+    if (hintKey) {
+      const matched = branches.find((branch) => hasOwn(branch.properties, hintKey));
+      if (matched) return matched;
+    }
+    return branches[0];
+  }
+  return null;
+};
+
+const synthesizeMinimalSchemaExample = (rawSchema, depth = 0, maxDepth = 2) => {
+  if (!isPlainObject(rawSchema)) return '<value>';
+  const schema = mergeSchemaAllOf(rawSchema);
+  if (hasOwn(schema, 'const')) return schema.const;
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    return schema.enum.find((item) => item !== 'none') ?? schema.enum[0];
+  }
+  for (const unionKey of ['anyOf', 'oneOf']) {
+    if (Array.isArray(schema[unionKey]) && schema[unionKey].length > 0) {
+      const nonNull = schema[unionKey].filter((branch) => isPlainObject(branch) && branch.type !== 'null');
+      const preferred = nonNull.find((branch) => isPlainObject(branch.properties))
+        ?? nonNull.find((branch) => branch.type === 'array' || isPlainObject(branch.items))
+        ?? nonNull[0]
+        ?? schema[unionKey][0];
+      return synthesizeMinimalSchemaExample(preferred, depth, maxDepth);
+    }
+  }
+  const types = Array.isArray(schema.type) ? schema.type : (schema.type ? [schema.type] : []);
+  const primary = types.find((type) => type !== 'null')
+    ?? (isPlainObject(schema.properties) ? 'object' : isPlainObject(schema.items) ? 'array' : undefined);
+  if (primary === 'object' || isPlainObject(schema.properties)) {
+    if (!isPlainObject(schema.properties) || depth >= maxDepth) return {};
+    const required = Array.isArray(schema.required) ? schema.required.filter((key) => hasOwn(schema.properties, key)) : [];
+    const fallbackKeys = ownKeys(schema.properties)
+      .filter((key) => !(key === 'type' && hasOwn(schema.properties, 'kind')))
+      .slice(0, 2);
+    const keys = required.length > 0 ? required : fallbackKeys;
+    const out = {};
+    for (const key of keys) {
+      out[key] = synthesizeMinimalSchemaExample(schema.properties[key], depth + 1, maxDepth);
+    }
+    return out;
+  }
+  if (primary === 'array' || isPlainObject(schema.items)) {
+    if (depth >= maxDepth || !isPlainObject(schema.items)) return [];
+    return [synthesizeMinimalSchemaExample(schema.items, depth + 1, maxDepth)];
+  }
+  if (primary === 'integer') return typeof schema.minimum === 'number' && Number.isFinite(schema.minimum) ? Math.ceil(schema.minimum) : 1;
+  if (primary === 'number') return typeof schema.minimum === 'number' && Number.isFinite(schema.minimum) ? schema.minimum : 0;
+  if (primary === 'boolean') return true;
+  if (primary === 'null') return null;
+  if (primary === 'string') return '<string>';
+  return '<value>';
+};
+
+const describeSchemaFailureDetails = (rootSchema, errorPath) => {
+  if (!isPlainObject(rootSchema)) return {};
+  const tokens = [];
+  if (typeof errorPath === 'string' && errorPath.startsWith('input')) {
+    const rest = errorPath.slice('input'.length);
+    for (const match of rest.matchAll(/\.([A-Za-z0-9_$]+)|\[(\d+)\]/gu)) {
+      if (match[1] !== undefined) tokens.push({ kind: 'prop', key: match[1] });
+      else if (match[2] !== undefined) tokens.push({ kind: 'index', index: match[2] });
+    }
+  }
+  let node = rootSchema;
+  let objectNode = pickObjectBranch(rootSchema);
+  let objectPath = 'input';
+  let currentPath = 'input';
+  for (const token of tokens) {
+    if (token.kind === 'index') {
+      const resolved = mergeSchemaAllOf(node);
+      const itemSchema = isPlainObject(resolved?.items) ? resolved.items : null;
+      if (!itemSchema) break;
+      node = itemSchema;
+      currentPath += `[${token.index}]`;
+      const itemObj = pickObjectBranch(itemSchema);
+      if (itemObj) {
+        objectNode = itemObj;
+        objectPath = currentPath;
+      }
+    } else {
+      const candidateObj = pickObjectBranch(node, token.key);
+      if (candidateObj?.properties && hasOwn(candidateObj.properties, token.key)) {
+        objectNode = candidateObj;
+        objectPath = currentPath;
+        node = candidateObj.properties[token.key];
+        currentPath += `.${token.key}`;
+        const childObj = pickObjectBranch(node);
+        if (childObj) {
+          objectNode = childObj;
+          objectPath = currentPath;
+        }
+      } else {
+        if (candidateObj) {
+          objectNode = candidateObj;
+          objectPath = currentPath;
+        }
+        break;
+      }
+    }
+  }
+  const resolvedExactTarget = Boolean(tokens.length > 0 && currentPath === errorPath);
+  if (resolvedExactTarget && isPlainObject(node)) {
+    const unionList = Array.isArray(node.anyOf) ? node.anyOf : (Array.isArray(node.oneOf) ? node.oneOf : null);
+    const nonNullUnion = unionList ? unionList.filter((branch) => isPlainObject(branch) && branch.type !== 'null') : [];
+    const isMultiTypeUnion = nonNullUnion.length > 1 && !nonNullUnion.every((branch) => isPlainObject(branch.properties));
+    if (isMultiTypeUnion || !pickObjectBranch(node)) {
+      const minimalExample = synthesizeMinimalSchemaExample(node);
+      return {
+        targetPath: currentPath,
+        ...(minimalExample !== undefined ? { minimalExample } : {})
+      };
+    }
+  }
+  const targetObj = objectNode ?? pickObjectBranch(rootSchema);
+  if (!targetObj?.properties) return {};
+  const allowedKeys = ownKeys(targetObj.properties).slice(0, 64);
+  const requiredKeys = Array.isArray(targetObj.required)
+    ? targetObj.required.filter((key) => hasOwn(targetObj.properties, key))
+    : [];
+  const minimalExample = synthesizeMinimalSchemaExample(targetObj);
+  return {
+    ...(objectPath && objectPath !== 'input' ? { targetPath: objectPath } : {}),
+    ...(requiredKeys.length > 0 ? { requiredKeys } : {}),
+    allowedKeys,
+    ...(minimalExample !== undefined ? { minimalExample } : {})
+  };
 };
 
 export class ToolRegistryError extends Error {
@@ -638,7 +804,11 @@ export class ToolRegistry {
         : safeInput;
       if (!isJsonValue(effectiveInput)) fail(TOOL_ERROR_CODES.INVALID_INPUT, 'input must be JSON data');
       const inputError = validateValue(effectiveInput, tool.inputSchema, 'input');
-      if (inputError) fail(TOOL_ERROR_CODES.INVALID_INPUT, inputError, { name, path: inputError.split(' ')[0] });
+      if (inputError) {
+        const path = inputError.split(' ')[0];
+        const schemaDetails = describeSchemaFailureDetails(tool.inputSchema, path);
+        fail(TOOL_ERROR_CODES.INVALID_INPUT, inputError, { name, path, ...schemaDetails });
+      }
 
       let value;
       try {
@@ -758,7 +928,7 @@ export class ToolRegistry {
           : value?.ok === false
             ? (typeof value?.outcomeClass === 'string' && value.outcomeClass
                 ? value.outcomeClass
-                : classifyToolFailure({ errorCode: resolvedErrorCode }))
+                : (resolvedErrorCode ? classifyToolFailure({ errorCode: resolvedErrorCode }) : undefined))
             : undefined;
         const valueMessage = value?.ok === false && typeof value?.message === 'string' && value.message.trim()
           ? value.message.trim().slice(0, 400)
@@ -1014,8 +1184,17 @@ export const registerReadonlyWorkspaceTools = (registry, workspace) => {
         maxMatches: { type: 'integer', minimum: 1, maximum: 100, description: 'Maximum number of matching lines to return (1-100).' },
         contextLines: { type: 'integer', minimum: 0, maximum: 20, description: 'Number of context lines before and after each match (0-20).' }
       },
-      required: [],
+      required: ['query'],
       additionalProperties: false
+    },
+    normalizeInput: (raw) => {
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)
+        && raw.query === undefined
+        && Array.isArray(raw.queries) && raw.queries.length > 0
+        && typeof raw.queries[0] === 'string') {
+        return { ...raw, query: raw.queries[0] };
+      }
+      return raw;
     },
     handler: (input) => workspace.grep(input)
   });
@@ -1230,5 +1409,7 @@ export const validateToolInput = (input, schema) => {
   const safeInput = clone(input, TOOL_ERROR_CODES.INVALID_INPUT, 'input must be cloneable');
   if (!isJsonValue(safeInput)) return { valid: false, error: 'input must be JSON data' };
   const error = validateValue(safeInput, normalized, 'input');
-  return error ? { valid: false, error } : { valid: true };
+  if (!error) return { valid: true };
+  const path = error.split(' ')[0];
+  return { valid: false, error, ...describeSchemaFailureDetails(normalized, path) };
 };

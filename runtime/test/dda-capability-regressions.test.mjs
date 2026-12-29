@@ -7,7 +7,8 @@ import { Context } from '@deepseek-ai/cordis';
 import { createHarnessEventStore } from '../src/harness-event-store.mjs';
 import { loadOrCatchUpReadModel, rebuildReadModel } from '../src/read-model-rebuilder.mjs';
 import { readModelUsage } from '../src/model-usage.mjs';
-import { classifyCliFailure, createCliFailureTracker, normalizeCommandKey, normalizeShellCommandArgs } from '../src/cli-error-diagnostics.mjs';
+import { classifyCliFailure, createCliFailureTracker, detectShellWrapperFlagMismatch, normalizeCommandKey, normalizeShellCommandArgs } from '../src/cli-error-diagnostics.mjs';
+import { registerExecutorTools } from '../src/controlled-tools.mjs';
 import { evaluateDeliveryContracts } from '../src/delivery-contracts.mjs';
 import { registerPlaywrightTools } from '../src/playwright-host.mjs';
 import { isNetworkUrlReviewTool } from '../src/network-policy.mjs';
@@ -374,6 +375,25 @@ test('evaluateDeliveryContracts enforces both git commit and git push completion
     actions: [{ name: 'sync_repo', mode: 'push', state: 'SUCCEEDED' }]
   });
   assert.equal(syncPushOk, undefined);
+
+  // Negated git safety guardrails on build/compile prompts must not trigger delivery gaps.
+  const negatedBuild = evaluateDeliveryContracts({
+    prompt: '在 C:\\Users\\User\\hmCodex-local 执行一次完整 exe 编译流程。禁止进行 git push、删除文件、或改动生产配置等不可逆操作。',
+    actions: []
+  });
+  assert.equal(negatedBuild, undefined);
+
+  const commitOnlyNoPush = evaluateDeliveryContracts({
+    prompt: '提交代码，禁止进行 git push',
+    actions: [{ name: 'shell.execute', command: 'git', args: ['commit', '-m', 'feat: x'], state: 'SUCCEEDED' }]
+  });
+  assert.equal(commitOnlyNoPush, undefined);
+
+  const pushDespiteNoForce = evaluateDeliveryContracts({
+    prompt: '提交并推送代码，不要强推',
+    actions: []
+  });
+  assert.equal(pushDespiteNoForce?.reasonCode, 'GIT_PUSH_UNVERIFIED');
 });
 
 test('interactive browser tools enforce session lifecycle, persistent profile validation, and SSRF allowlists', async () => {
@@ -695,4 +715,83 @@ test('CLI diagnostics normalize script/wrapper keys, classify Windows WinError 5
   const failedToolMsg = seenToolResultTexts.find((txt) => txt.includes('FS_RENAME_OR_LOCK'));
   assert.ok(failedToolMsg, 'diagnosticHint must be surfaced to the model');
   assert.ok(failedToolMsg.indexOf('diagnosticHint') < 250);
+});
+
+test('shell.execute rejects PowerShell wrapper flags on non-PowerShell binaries before lease or executor runs', async () => {
+  const mismatch = detectShellWrapperFlagMismatch('node', ['-NoProfile', '-Command', 'node -e "1"']);
+  assert.equal(mismatch?.causeCode, 'SHELL_WRAPPER_FLAG_MISMATCH');
+  assert.equal(detectShellWrapperFlagMismatch('powershell', ['-NoProfile', '-Command', 'Get-Date']), null);
+  assert.equal(detectShellWrapperFlagMismatch('node', ['-e', 'console.log(1)']), null);
+
+  const registry = new ToolRegistry({ allowSideEffects: true });
+  let executorCalls = 0;
+  let leaseCalls = 0;
+  registerExecutorTools(registry, {
+    shell: async () => {
+      executorCalls += 1;
+      return { ok: true, exitCode: 0, stdout: '', stderr: '', cwd: '.', durationMs: 1 };
+    },
+    writeFile: async () => ({ ok: true }),
+    test: async () => ({ ok: true, exitCode: 0, stdout: '', stderr: '', cwd: '.', durationMs: 1 })
+  }, {
+    leaseProvider: async () => {
+      leaseCalls += 1;
+      return { leaseId: 'lease-test-1', capability: 'SHELL' };
+    }
+  });
+
+  await assert.rejects(
+    () => registry.invoke('shell.execute', {
+      command: 'node',
+      args: ['-NoProfile', '-Command', 'node -e "1"'],
+      cwd: 'desktop'
+    }),
+    (err) => err?.code === 'TOOL_INVALID_INPUT'
+      && err?.causeCode === 'SHELL_WRAPPER_FLAG_MISMATCH'
+      && /"command":"powershell"/u.test(err.message)
+  );
+  assert.equal(leaseCalls, 0);
+  assert.equal(executorCalls, 0);
+});
+
+test('createCliFailureTracker warns on 2nd and breaks on 3rd identical unedited build failure across Chinese and English errors', () => {
+  const tracker = createCliFailureTracker({ circuitBreakThreshold: 3 });
+  const buildFail = {
+    command: 'npm',
+    args: ['run', 'build:windows:installer'],
+    cwd: 'desktop',
+    exitCode: 1,
+    stderr: 'Error failed to bundle project: openviking-server.exe: 系统找不到指定的文件。 (os error 2)'
+  };
+  assert.equal(tracker.observeFailure(buildFail), null);
+  const second = tracker.observeFailure(buildFail);
+  assert.equal(second?.circuitBroken, false);
+  assert.equal(second?.nextAction, 'INSPECT_CONFIG_OR_CHANGE_APPROACH_BEFORE_RETRY');
+  // Different cwd or args do not share the same identical-invocation streak.
+  assert.equal(tracker.observeFailure({ ...buildFail, cwd: 'runtime' }), null);
+  const third = tracker.observeFailure(buildFail);
+  assert.equal(third?.circuitBroken, true);
+  assert.equal(third?.nextAction, 'STOP_REPEATED_CLI_FAILURE');
+
+  // Mutation clears the streak so rebuilding after a fix is allowed.
+  tracker.notifyMutation();
+  assert.equal(tracker.observeFailure(buildFail), null);
+
+  // English missing-file error (`no such file or directory`) also triggers repeat breaker on 2nd/3rd identical call.
+  tracker.notifyMutation();
+  const enBuildFail = {
+    command: 'npm',
+    args: ['run', 'build:windows:installer'],
+    cwd: 'desktop',
+    exitCode: 1,
+    stderr: 'openviking-server.exe: no such file or directory'
+  };
+  const en1 = tracker.observeFailure(enBuildFail);
+  assert.equal(en1?.category, 'COMMAND_OR_DEPENDENCY_MISSING');
+  assert.equal(en1?.circuitBroken, false);
+  const en2 = tracker.observeFailure(enBuildFail);
+  assert.equal(en2?.circuitBroken, false);
+  assert.equal(en2?.nextAction, 'INSPECT_CONFIG_OR_CHANGE_APPROACH_BEFORE_RETRY');
+  const en3 = tracker.observeFailure(enBuildFail);
+  assert.equal(en3?.circuitBroken, true);
 });

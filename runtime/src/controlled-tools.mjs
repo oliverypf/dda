@@ -21,6 +21,38 @@ import { checkEditedFileSyntax } from './code-syntax-check.mjs';
 import { RestrictedWindowsExecutor } from './restricted-windows-executor.mjs';
 import { executionDigest } from './execution-state-store.mjs';
 import { canonicalJson } from './model-tool-calls.mjs';
+import { detectShellWrapperFlagMismatch } from './cli-error-diagnostics.mjs';
+import { isPathAllowedByMandate } from './superagent-store.mjs';
+
+export function assertSuperagentMandatePathAllowed(targetPath, workspaceRoot, env = process.env) {
+  if (env?.DDA_SUPERAGENT_WORKER !== '1') return;
+  const rawPaths = env?.DDA_SUPERAGENT_MANDATE_PATHS;
+  if (!rawPaths) return;
+  let allowedPaths;
+  try {
+    allowedPaths = JSON.parse(rawPaths);
+  } catch {
+    throw new SafetyError(SAFETY_ERROR_CODES.WORKSPACE_PATH_FORBIDDEN, 'MANDATE_SCOPE_EXCEEDED:Invalid mandate allowedPaths');
+  }
+  if (!Array.isArray(allowedPaths) || allowedPaths.length === 0) {
+    throw new SafetyError(SAFETY_ERROR_CODES.WORKSPACE_PATH_FORBIDDEN, 'MANDATE_SCOPE_EXCEEDED:Empty mandate allowedPaths');
+  }
+  const rawTarget = String(targetPath ?? '').trim();
+  if (!rawTarget) {
+    throw new SafetyError(SAFETY_ERROR_CODES.PATH_REQUIRED, 'MANDATE_SCOPE_EXCEEDED:Target path required');
+  }
+  let rel = rawTarget;
+  if (workspaceRoot && isAbsolute(rawTarget)) {
+    rel = relativePath(resolvePath(workspaceRoot), resolvePath(rawTarget));
+  }
+  const normalizedRel = rel.replaceAll('\\', '/').replace(/^\.\//u, '');
+  if (!isPathAllowedByMandate(normalizedRel, allowedPaths)) {
+    throw new SafetyError(
+      SAFETY_ERROR_CODES.WORKSPACE_PATH_FORBIDDEN,
+      `MANDATE_SCOPE_EXCEEDED:Path "${normalizedRel}" is outside authorized mandate [${allowedPaths.join(', ')}]`
+    );
+  }
+}
 
 const MAX_COMMAND_LENGTH = 4096;
 const MAX_ARGUMENTS = 128;
@@ -151,6 +183,24 @@ const commandInputSchema = {
     args: { type: 'array', maxItems: MAX_ARGUMENTS, items: { type: 'string', maxLength: MAX_ARGUMENT_LENGTH } },
     cwd: { type: 'string', maxLength: MAX_PATH_LENGTH },
     input: { type: 'string', maxLength: 64 * 1024 },
+    env: {
+      type: 'array',
+      maxItems: 32,
+      items: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', pattern: '^[A-Za-z_][A-Za-z0-9_]{0,119}$' },
+          value: { type: 'string', maxLength: 4096 }
+        },
+        required: ['name', 'value'],
+        additionalProperties: false
+      }
+    },
+    inheritEnv: {
+      type: 'array',
+      maxItems: 32,
+      items: { type: 'string', pattern: '^[A-Za-z_][A-Za-z0-9_]{0,119}$' }
+    },
     timeoutMs: { type: 'integer', minimum: 1, maximum: MAX_PROCESS_TIMEOUT_MS },
     maxOutputBytes: { type: 'integer', minimum: 1, maximum: MAX_BOUNDED_OUTPUT },
     maxOutputChars: { type: 'integer', minimum: 1, maximum: MAX_BOUNDED_OUTPUT }
@@ -935,6 +985,16 @@ export const assessRequestRisk = ({ capability, request = {}, workspaceRoot, acc
         reasons.push('DANGEROUS_PRIVILEGE_ESCALATION');
       }
     }
+    if (Array.isArray(request.inheritEnv) && request.inheritEnv.length > 0) {
+      const hasInvalid = request.inheritEnv.some(
+        (name) => typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,119}$/u.test(name) || /^DDA_/iu.test(name)
+      );
+      if (hasInvalid) {
+        if (!reasons.includes('COMMAND_INVALID')) reasons.push('COMMAND_INVALID');
+      } else if (!fullAccess && request.inheritEnv.some((name) => /(?:key|token|secret|password|credential|private|authorization)/iu.test(name))) {
+        reasons.push('DANGEROUS_SECRET_ENV_INHERITANCE');
+      }
+    }
   }
   if (capability === CAPABILITIES.WRITE_FILE) {
     const extraImagePaths = Array.isArray(request.imagePaths) ? request.imagePaths : [];
@@ -995,7 +1055,10 @@ export const createExplicitLeaseProvider = ({ monitor, capabilities = [], comman
     if (longProcessTtl !== undefined && ttlMs !== undefined && ttlMs < longProcessTtl) {
       throw new SafetyError('SAFETY_LEASE_TTL_TOO_SHORT', 'Configured lease duration does not cover the requested command deadline.');
     }
-    const effectiveTtl = ttlMs !== undefined ? ttlMs : longProcessTtl;
+    const defaultBaselineTtl = Number.isInteger(monitor.maxLeaseMs)
+      ? Math.min(5 * 60 * 1000, monitor.maxLeaseMs)
+      : 5 * 60 * 1000;
+    const effectiveTtl = ttlMs !== undefined ? ttlMs : Math.max(longProcessTtl ?? 0, defaultBaselineTtl);
     if (longProcessTtl !== undefined && Number.isInteger(monitor.maxLeaseMs)
       && effectiveTtl > monitor.maxLeaseMs) {
       throw new SafetyError('SAFETY_LEASE_TTL_TOO_SHORT', 'Configured lease ceiling does not cover the requested command deadline.');
@@ -1146,8 +1209,9 @@ export const registerExecutorTools = (registry, executor, {
       ? ` Lease-approved executables (STRICT): ${JSON.stringify(leaseProvider.approvedCommands)}. Any executable outside this allowlist is strictly blocked by host policy and will fail with SAFETY_COMMAND_NOT_ALLOWED. Do not wrap commands in cmd, powershell, or another shell. Pass the executable in command and each argument separately in args, with a workspace-relative cwd.`
       : ` Lease-approved executables: ${JSON.stringify(leaseProvider.approvedCommands)}. An executable outside this list is not pre-authorized. Jev decides whether that command can run once or must ask the user. A clear inspection such as --version may proceed when Jev allows it. Installing software or an opaque program still asks the user once, does not gain administrator rights, and does not join the automatic allow list. Do not conclude the machine cannot install software before that question. Do not wrap the command in cmd, powershell, or another shell. Executor restrictions still apply. Pass the executable in command and each argument separately in args, with a workspace-relative cwd.`)
     : '';
-  const commandGuidance = `${leaseGuidance} ${SELF_TERMINATION_GUIDANCE} ${BUILD_EXECUTION_GUIDANCE} ${BINARY_INSPECTION_GUIDANCE}`;
-  const testCommandGuidance = `${leaseGuidance} Use timeoutMs (default 15000 ms, max 1800000 ms) matching suite duration and follow shell.execute rules for builds/timeouts/live verification.`;
+  const envGuidance = ' Non-secret OS/registry environment variables are inherited automatically; under FULL_ACCESS OS credential env vars are inherited automatically, while under REQUIRE_APPROVAL pass inheritEnv to request specific credential vars (user approval required). Use env for non-secret per-command overrides.';
+  const commandGuidance = `${leaseGuidance}${envGuidance} ${SELF_TERMINATION_GUIDANCE} ${BUILD_EXECUTION_GUIDANCE} ${BINARY_INSPECTION_GUIDANCE}`;
+  const testCommandGuidance = `${leaseGuidance}${envGuidance} Use timeoutMs (default 15000 ms, max 1800000 ms) matching suite duration and follow shell.execute rules for builds/timeouts/live verification.`;
   const executeWithLease = async (capability, input, operation, context) => {
     let lease;
     let effectStarted = false;
@@ -1175,6 +1239,35 @@ export const registerExecutorTools = (registry, executor, {
     }
   };
 
+  const assertValidShellCommandArgs = (toolName, input) => {
+    const mismatch = detectShellWrapperFlagMismatch(input?.command, input?.args);
+    if (!mismatch) return;
+    const error = new Error(`TOOL_INVALID_INPUT: ${mismatch.message}`);
+    error.code = 'TOOL_INVALID_INPUT';
+    error.causeCode = mismatch.causeCode;
+    error.details = { name: toolName, path: 'input.args', causeCode: mismatch.causeCode };
+    throw error;
+  };
+
+  const normalizeCommandInput = (raw) => {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)
+      && raw.env && typeof raw.env === 'object' && !Array.isArray(raw.env)) {
+      return {
+        ...raw,
+        env: Object.entries(raw.env).map(([name, value]) => ({ name, value }))
+      };
+    }
+    return raw;
+  };
+  const toExecutorCommandRequest = (input) => {
+    if (!Array.isArray(input?.env)) return input;
+    const envObj = {};
+    for (const item of input.env) {
+      envObj[item.name] = item.value;
+    }
+    return { ...input, env: envObj };
+  };
+
   registry.register({
     name: 'shell.execute',
     description: 'Run one explicitly approved executable in the authorized workspace.' + commandGuidance,
@@ -1182,10 +1275,15 @@ export const registerExecutorTools = (registry, executor, {
     outputSchema: processOutputSchema,
     readOnly: false,
     metadata: commandMetadata(CAPABILITIES.SHELL),
-    handler: async (input, context) => fitProcessOutputToRegistryBudget(pickDeclared(
-      await executeWithLease(CAPABILITIES.SHELL, input, (lease) => executor.shell(input, { lease, signal: context?.signal }), context),
-      processOutputSchema
-    ))
+    normalizeInput: normalizeCommandInput,
+    handler: async (input, context) => {
+      assertValidShellCommandArgs('shell.execute', input);
+      const request = toExecutorCommandRequest(input);
+      return fitProcessOutputToRegistryBudget(pickDeclared(
+        await executeWithLease(CAPABILITIES.SHELL, request, (lease) => executor.shell(request, { lease, signal: context?.signal }), context),
+        processOutputSchema
+      ));
+    }
   });
   registry.register({
     name: 'file.write',
@@ -1194,11 +1292,22 @@ export const registerExecutorTools = (registry, executor, {
     outputSchema: writeOutputSchema,
     readOnly: false,
     metadata: effectMetadata(CAPABILITIES.WRITE_FILE),
+    normalizeInput: (raw) => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+      if (typeof raw.expectedDigest === 'string') {
+        const cleaned = raw.expectedDigest.trim().toLowerCase();
+        if (cleaned === '' || cleaned === 'null' || cleaned === 'none') {
+          return { ...raw, expectedDigest: null };
+        }
+      }
+      return raw;
+    },
     handler: async (input, context) => {
       let request = input;
       let hostFileReview;
       let currentDigest = null;
       let resolvedPath = typeof input.path === 'string' ? input.path : '';
+      assertSuperagentMandatePathAllowed(resolvedPath, typeof workspace?.root === 'string' ? workspace.root : undefined);
       if (workspace && typeof workspace.read === 'function') {
         let current;
         try { current = await workspace.read(input.path, 1); }
@@ -1289,6 +1398,7 @@ export const registerExecutorTools = (registry, executor, {
       readOnly: false,
       metadata: effectMetadata(CAPABILITIES.WRITE_FILE),
       handler: async ({ path, expectedDigest, replacements }, context) => {
+        assertSuperagentMandatePathAllowed(path, typeof workspace?.root === 'string' ? workspace.root : undefined);
         const current = await readCompleteText(workspace, path, { maxBytes: MAX_PATCH_FILE_BYTES });
         const normalized = normalizeReplacements(replacements);
         const patchKey = ledgerKey(current.path, ledgerDigest(normalized));
@@ -1354,10 +1464,15 @@ export const registerExecutorTools = (registry, executor, {
     readOnly: false,
     metadata: { ...commandMetadata(CAPABILITIES.TEST),
       ...(executor instanceof RestrictedWindowsExecutor ? { processObservationPolicy: 'RESTRICTED_WINDOWS_NO_PRELOAD' } : {}) },
-    handler: async (input, context) => fitProcessOutputToRegistryBudget(pickDeclared(
-      await executeWithLease(CAPABILITIES.TEST, input, (lease) => executor.test(input, { lease, signal: context?.signal }), context),
-      processOutputSchema
-    ))
+    normalizeInput: normalizeCommandInput,
+    handler: async (input, context) => {
+      assertValidShellCommandArgs('test.execute', input);
+      const request = toExecutorCommandRequest(input);
+      return fitProcessOutputToRegistryBudget(pickDeclared(
+        await executeWithLease(CAPABILITIES.TEST, request, (lease) => executor.test(request, { lease, signal: context?.signal }), context),
+        processOutputSchema
+      ));
+    }
   });
   if (networkAdapter) {
     if (typeof networkAdapter.request !== 'function') throw new TypeError('EXECUTOR_NETWORK_ADAPTER_INVALID');

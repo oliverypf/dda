@@ -30,6 +30,7 @@ export interface ApprovalReviewLike {
 
 const REASON_LABELS: Record<string, string> = {
   DANGEROUS_INLINE_INTERPRETER: '命令包含内联或编码脚本，无法仅凭工作目录确认其作用范围。',
+  DANGEROUS_SECRET_ENV_INHERITANCE: '命令请求读取宿主敏感环境变量，需要人工确认后才传给子进程。',
   DANGEROUS_RECURSIVE_DELETE: '递归或强制删除可能造成批量数据丢失。',
   DANGEROUS_DELETE_TARGET: '删除目标位于工作区外、工作区根目录，或无法明确解析。',
   DANGEROUS_PRIVILEGE_ESCALATION: '命令尝试提升权限。',

@@ -112,6 +112,9 @@ export function stageStoredTurn(task: StoredTask, message: ChatMessage, title: s
 }
 
 export interface StoredModelProfile {
+  id?: string;
+  name?: string;
+  enabled?: boolean;
   baseUrl: string;
   model: string;
   visionModel?: string;

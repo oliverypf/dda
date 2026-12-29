@@ -222,11 +222,118 @@ test('includes matching-branch detail in anyOf/oneOf/allOf and allowed list in e
     registry.invoke('union', { item: 'too-long-secret-string' }),
     (error) => {
       assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
-      assert.match(error.message, /input\.item does not satisfy anyOf \(input\.item is longer than 8\)/);
+      assert.match(error.message, /input\.item does not satisfy anyOf \(input\.item is longer than 8 \(length 22\)\)/);
+      assert.equal(error.details?.targetPath, 'input.item');
       assert.doesNotMatch(error.message, /secret/);
       return true;
     }
   );
+});
+
+test('validateValue reports actual received type and string length without leaking secret values', async () => {
+  let handlerCalls = 0;
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'typed',
+    description: 'Validates type and string length diagnostics.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        label: { type: 'string', minLength: 3, maxLength: 6 },
+        count: { type: 'integer' },
+        list: { type: 'array', items: { type: 'string' } },
+        config: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            kind: { type: 'string', enum: ['none', 'terminal'] },
+            type: { type: 'string', enum: ['none', 'terminal'] },
+            title: { type: 'string' },
+            code: {
+              anyOf: [
+                { type: 'string', maxLength: 10 },
+                { type: 'array', items: { type: 'string' } }
+              ]
+            }
+          }
+        }
+      }
+    },
+    handler: (input) => {
+      handlerCalls += 1;
+      return input;
+    }
+  });
+
+  await assert.rejects(
+    registry.invoke('typed', { label: 'ab' }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.label is shorter than 3 \(length 2\)/);
+      assert.equal(error.details?.targetPath, 'input.label');
+      assert.equal(error.details?.requiredKeys, undefined);
+      assert.equal(error.details?.allowedKeys, undefined);
+      assert.doesNotMatch(error.message, /ab$/);
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    registry.invoke('typed', { label: 'secret-too-long' }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.label is longer than 6 \(length 15\)/);
+      assert.equal(error.details?.targetPath, 'input.label');
+      assert.doesNotMatch(error.message, /secret/);
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    registry.invoke('typed', { count: 1.5 }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.count must be integer \(received non-integer number\)/);
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    registry.invoke('typed', { list: null }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.list must be array \(received null\)/);
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    registry.invoke('typed', { config: 'secret-string' }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.config must be object \(received string\)/);
+      assert.equal(error.details?.targetPath, 'input.config');
+      assert.deepEqual(error.details?.minimalExample, { kind: 'terminal', title: '<string>' });
+      assert.doesNotMatch(error.message, /secret/);
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    registry.invoke('typed', { config: { code: 42 } }),
+    (error) => {
+      assert.equal(error.code, TOOL_ERROR_CODES.INVALID_INPUT);
+      assert.match(error.message, /input\.config\.code does not satisfy anyOf/);
+      assert.match(error.message, /received number/);
+      assert.equal(error.details?.targetPath, 'input.config.code');
+      assert.equal(error.details?.requiredKeys, undefined);
+      assert.equal(error.details?.allowedKeys, undefined);
+      return true;
+    }
+  );
+
+  assert.equal(handlerCalls, 0);
 });
 
 test('includes actual count and schema bounds in minItems/maxItems and minProperties/maxProperties errors', async () => {

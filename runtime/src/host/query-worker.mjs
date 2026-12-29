@@ -56,6 +56,24 @@ export async function handleQueryWorkerRequest(request) {
         throw new Error('SCHEDULE_RUNNER_ISOLATED_PROCESS_REQUIRED');
       }
     }
+    if (cmd === 'superagent') {
+      const op = String(flagValue(rest, '--operation') ?? rest.find((token) => !token.startsWith('-')) ?? '').trim().toLowerCase();
+      if (['tick', 'poll-channels', 'adopt', 'discard', 'daemon', 'run-worker'].includes(op) || rest.includes('--spawn-now')) {
+        throw new Error('SUPERAGENT_ISOLATED_PROCESS_REQUIRED');
+      }
+    }
+    if (cmd === 'bothub' || cmd === 'bots') {
+      const op = String(flagValue(rest, '--operation') ?? rest.find((token) => !token.startsWith('-')) ?? '').trim().toLowerCase();
+      if (['send', 'routine-run', 'pact', 'poll-external', 'daemon'].includes(op)) {
+        throw new Error('BOTHUB_ISOLATED_PROCESS_REQUIRED');
+      }
+    }
+    if (cmd === 'wechat') {
+      const op = String(flagValue(rest, '--operation') ?? rest.find((token) => !token.startsWith('-')) ?? '').trim().toLowerCase();
+      if (['daemon', 'login'].includes(op)) {
+        throw new Error('WECHAT_ISOLATED_PROCESS_REQUIRED');
+      }
+    }
 
     let result;
     if (isHistoryReadArgs(argv)) {

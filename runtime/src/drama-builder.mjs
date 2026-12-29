@@ -612,6 +612,7 @@ export function normalizeDramaSpec(rawSpec) {
   const characters = [];
   const charMap = new Map();
   const explicitHairColorSet = new Set();
+  const explicitVoiceSet = new Set();
 
   rawChars.forEach((c, idx) => {
     const id = clampText(c?.id || `char${idx + 1}`, 32).toLowerCase().replace(/[^a-z0-9_-]/g, '') || `char${idx + 1}`;
@@ -624,10 +625,14 @@ export function normalizeDramaSpec(rawSpec) {
     const gender = type === 'ai'
       ? 'ai'
       : pickEnum(c?.gender, ['male', 'female'], fallbackHumanGender);
-    const preset = resolveVoicePreset(
-      (isPureHuman && rawIsAi && (!c?.voice || c?.voice === 'ai')) ? (gender === 'female' ? 'female-calm' : 'male-calm') : c?.voice,
-      { gender, type, role: c?.role }
-    );
+    const rawVoice = typeof c?.voice === 'string' ? c.voice.trim().toLowerCase() : '';
+    const effectiveVoiceHint = (isPureHuman && ((!rawVoice && rawIsAi) || rawVoice === 'ai'))
+      ? (gender === 'female' ? 'female-warm' : 'male-deep')
+      : rawVoice;
+    const preset = resolveVoicePreset(effectiveVoiceHint, { gender, type, role: c?.role });
+    if (rawVoice && (rawVoice !== 'ai' || !isPureHuman)) {
+      explicitVoiceSet.add(id);
+    }
     const explicitAiCore = c?.hairStyle === 'ai-core' || c?.avatarStyle === 'orb';
     // In pure-human and character modes, NEVER render a spinning radar orb!
     const avatarStyle = isActorFirst
@@ -673,6 +678,7 @@ export function normalizeDramaSpec(rawSpec) {
       ...(c?.desire ? { desire: clampText(c.desire, 120) } : {}),
       ...(c?.flawOrStance ? { flawOrStance: clampText(c.flawOrStance, 120) } : {}),
       ...(c?.voiceHabit ? { voiceHabit: clampText(c.voiceHabit, 100) } : {}),
+      ...(c?.relationships ? { relationships: clampText(c.relationships, 160) } : {}),
       seed,
       voice: preset.id,
       voicePreset: preset,
@@ -704,6 +710,30 @@ export function normalizeDramaSpec(rawSpec) {
       contrastCursor += 1;
     }
     seenVisualKeys.set(`${ch.gender}|${ch.hairStyle}|${ch.hairColor}|${ch.outfit}`, ch.id);
+  }
+
+  // Auto-voice decollision: assign distinct gender-matched voice presets when human cast omit explicit voice
+  const maleVoiceRotation = ['male-lead', 'male-deep', 'male-urgent', 'male-young'];
+  const femaleVoiceRotation = ['female-lead', 'female-warm', 'female-sharp', 'female-sweet'];
+  const usedHumanVoices = new Set();
+  for (const ch of characters) {
+    if (ch.type !== 'human') continue;
+    if (explicitVoiceSet.has(ch.id)) {
+      usedHumanVoices.add(ch.voice);
+    }
+  }
+  for (const ch of characters) {
+    if (ch.type !== 'human' || explicitVoiceSet.has(ch.id)) continue;
+    if (usedHumanVoices.has(ch.voice)) {
+      const rotation = ch.gender === 'female' ? femaleVoiceRotation : maleVoiceRotation;
+      const altId = rotation.find((vid) => !usedHumanVoices.has(vid));
+      if (altId) {
+        const altPreset = resolveVoicePreset(altId, { gender: ch.gender, type: ch.type, role: ch.role });
+        ch.voice = altPreset.id;
+        ch.voicePreset = altPreset;
+      }
+    }
+    usedHumanVoices.add(ch.voice);
   }
 
   // Always allow 'narrator' even if not declared
@@ -1095,24 +1125,59 @@ export function normalizeDramaSpec(rawSpec) {
     }
   }
 
-  // Auto-diversify monotonous identical settings in pure-human dramas (e.g. 5 scenes all set to night-office)
+  // Auto-diversify monotonous identical settings in pure-human dramas (all same OR 3+ consecutive acts identical)
   if (isPureHuman && scenes.length >= 3) {
     const distinctSettings = new Set(scenes.map((s) => s.setting));
     if (distinctSettings.size === 1) {
       const rotation = ['night-office', 'meeting-room', 'executive-office', 'city-rooftop', 'coffee-shop', 'morning-office'];
       scenes.forEach((sc, idx) => {
-        if (idx === 0) return;
+        if (idx === 0 || sc.imagePath) return;
         if (idx === scenes.length - 1 && ['hopeful', 'relieved', 'triumph', 'calm'].includes(sc.mood)) {
           sc.setting = 'morning-office';
         } else {
           sc.setting = rotation[idx % (rotation.length - 1)];
         }
       });
+    } else {
+      const ADJACENT_FALLBACKS = {
+        'night-office': ['meeting-room', 'control-center', 'executive-office'],
+        'meeting-room': ['executive-office', 'night-office', 'coffee-shop'],
+        'executive-office': ['meeting-room', 'city-rooftop', 'night-office'],
+        'coffee-shop': ['apartment-living', 'city-rooftop', 'street-night']
+      };
+      const generalRotation = ['meeting-room', 'executive-office', 'city-rooftop', 'coffee-shop', 'control-center'];
+      for (let idx = 1; idx < scenes.length - 1; idx += 1) {
+        const prevSet = scenes[idx - 1].setting;
+        const curSet = scenes[idx].setting;
+        const nextSet = scenes[idx + 1].setting;
+        if (curSet === prevSet && curSet === nextSet && !scenes[idx].imagePath) {
+          const candidates = [...(ADJACENT_FALLBACKS[curSet] || []), ...generalRotation];
+          const picked = candidates.find((s) => s !== prevSet && s !== nextSet);
+          if (picked) scenes[idx].setting = picked;
+        }
+      }
     }
   }
 
+  const rawEpNum = Number(rawSpec.episodeNumber);
+  const episodeNumber = Number.isInteger(rawEpNum) && rawEpNum >= 1 && rawEpNum <= 99 ? rawEpNum : undefined;
+  const rawTotalEps = Number(rawSpec.totalEpisodes);
+  const totalEpisodes = Number.isInteger(rawTotalEps) && rawTotalEps >= 1 && rawTotalEps <= 99 ? rawTotalEps : undefined;
+  const recap = clampText(rawSpec.recap || rawSpec.previousRecap || '', 180);
+  const defaultIntroKicker = episodeNumber !== undefined
+    ? `EP ${String(episodeNumber).padStart(2, '0')}${totalEpisodes ? ` / ${String(totalEpisodes).padStart(2, '0')}` : ''} · MICRO DRAMA`
+    : 'DDA MICRO DRAMA';
+
+  const recapCard = recap ? {
+    kicker: '前情提要 · RECAP',
+    title: clampText(recap, 96),
+    subtitle: episodeNumber !== undefined ? `第 ${episodeNumber} 集` : '',
+    isRecap: true,
+    durationSec: 1.8
+  } : null;
+
   const introCard = rawSpec.introCard === false ? null : {
-    kicker: clampText(rawSpec.introCard?.kicker || 'DDA MICRO DRAMA', 36),
+    kicker: clampText(rawSpec.introCard?.kicker || defaultIntroKicker, 36),
     title: clampText(rawSpec.introCard?.title || title, 56),
     subtitle: clampText(rawSpec.introCard?.subtitle || rawSpec.subtitle || '', 72),
     durationSec: Math.max(1.2, Math.min(3.2, Number(rawSpec.introCard?.durationSec ?? 2.0) || 2.0))
@@ -1132,6 +1197,9 @@ export function normalizeDramaSpec(rawSpec) {
     title,
     subtitle: clampText(rawSpec.subtitle || '', 96),
     tagline: clampText(rawSpec.tagline || '', 72),
+    ...(episodeNumber !== undefined ? { episodeNumber } : {}),
+    ...(totalEpisodes !== undefined ? { totalEpisodes } : {}),
+    ...(recap ? { recap } : {}),
     ...(cliffhanger ? { cliffhanger } : {}),
     aspectRatio: aspect.id,
     width: aspect.width,
@@ -1146,6 +1214,7 @@ export function normalizeDramaSpec(rawSpec) {
     ...(targetDurationSec !== undefined ? { targetDurationSec } : {}),
     characters,
     scenes,
+    ...(recapCard ? { recapCard } : {}),
     introCard,
     endCard
   };
@@ -1407,6 +1476,7 @@ export async function compileDrama(rawSpec, {
 
   // Optional targetDurationSec budget compression (tighten cards, lead-ins, and inter-beat pauses without clipping speech)
   let sceneLeadInSec = (spec.dramaMode === 'pure-human' || spec.dramaMode === 'character') ? 0.24 : 0.35;
+  let effectiveRecapDur = spec.recapCard ? spec.recapCard.durationSec : 0;
   let effectiveIntroDur = spec.introCard ? spec.introCard.durationSec : 0;
   let effectiveEndDur = spec.endCard ? spec.endCard.durationSec : 0;
   let pauseScale = 1.0;
@@ -1423,18 +1493,21 @@ export async function compileDrama(rawSpec, {
         rawPauseSum += beat.pauseAfterSec;
       }
     }
-    const rawTotal = effectiveIntroDur + effectiveEndDur + rawChapterSum + spec.scenes.length * sceneLeadInSec + rawSpeechSum + rawPauseSum;
+    const rawTotal = effectiveRecapDur + effectiveIntroDur + effectiveEndDur + rawChapterSum + spec.scenes.length * sceneLeadInSec + rawSpeechSum + rawPauseSum;
     if (rawTotal > spec.targetDurationSec) {
       const overage = rawTotal - spec.targetDurationSec;
+      const minRecap = spec.recapCard ? Math.min(effectiveRecapDur, 1.2) : 0;
       const minIntro = spec.introCard ? Math.min(effectiveIntroDur, 1.1) : 0;
       const minEnd = spec.endCard ? Math.min(effectiveEndDur, 1.5) : 0;
       const minLeadIn = 0.18;
       const minPauseSum = spec.scenes.reduce((acc, s) => acc + s.beats.length * 0.14, 0);
-      const reducible = (effectiveIntroDur - minIntro)
+      const reducible = (effectiveRecapDur - minRecap)
+        + (effectiveIntroDur - minIntro)
         + (effectiveEndDur - minEnd)
         + spec.scenes.length * (sceneLeadInSec - minLeadIn)
         + Math.max(0, rawPauseSum - minPauseSum);
       const ratio = reducible > 0 ? Math.min(1, overage / reducible) : 1;
+      if (spec.recapCard) effectiveRecapDur = Number((effectiveRecapDur - (effectiveRecapDur - minRecap) * ratio).toFixed(3));
       if (spec.introCard) effectiveIntroDur = Number((effectiveIntroDur - (effectiveIntroDur - minIntro) * ratio).toFixed(3));
       if (spec.endCard) effectiveEndDur = Number((effectiveEndDur - (effectiveEndDur - minEnd) * ratio).toFixed(3));
       sceneLeadInSec = Number((sceneLeadInSec - (sceneLeadInSec - minLeadIn) * ratio).toFixed(3));
@@ -1446,6 +1519,14 @@ export async function compileDrama(rawSpec, {
   }
 
   let cursor = 0;
+  const recapCard = spec.recapCard ? {
+    ...spec.recapCard,
+    durationSec: effectiveRecapDur,
+    startSec: cursor,
+    endSec: Number((cursor + effectiveRecapDur).toFixed(3))
+  } : null;
+  if (recapCard) cursor = recapCard.endSec;
+
   const intro = spec.introCard ? {
     ...spec.introCard,
     durationSec: effectiveIntroDur,
@@ -1555,6 +1636,7 @@ export async function compileDrama(rawSpec, {
   const totalDurationSec = Number(cursor.toFixed(3));
   const timeline = {
     totalDurationSec,
+    ...(recapCard ? { recapCard } : {}),
     intro,
     endCard,
     scenes: timedScenes,
@@ -2390,6 +2472,9 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
 
   // ==================== SCENE STATE & PROP EVOLUTION ====================
   function resolveSceneState(t) {
+    if (timeline.recapCard && t < timeline.recapCard.endSec) {
+      return { phase: 'recap', card: timeline.recapCard, localT: t - timeline.recapCard.startSec };
+    }
     if (timeline.intro && t < timeline.intro.endSec) {
       return { phase: 'intro', card: timeline.intro, localT: t - timeline.intro.startSec };
     }
@@ -3019,7 +3104,7 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
     }
   }
 
-  function drawKeyframeBackdrop(img, beat, scene, t, sceneLocalT, beatLocalT) {
+  function drawKeyframeBackdrop(img, beat, scene, t, sceneLocalT, beatLocalT, { isSceneLevel = false, speakerSide = 0 } = {}) {
     const beatP = clamp(beatLocalT / Math.max(0.25, beat.durationSec), 0, 1);
     const iw = img.naturalWidth || img.width || W;
     const ih = img.naturalHeight || img.height || H;
@@ -3027,22 +3112,94 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
     let kbScale = 1.0;
     let kbX = 0;
     let kbY = 0;
-    if (beat.camera === 'push-in') kbScale = lerp(1.0, 1.09, easeInOut(beatP));
-    else if (beat.camera === 'pull-out') kbScale = lerp(1.09, 1.0, easeInOut(beatP));
-    else if (beat.camera === 'pan-left') kbX = lerp(28, -28, easeInOut(beatP));
-    else if (beat.camera === 'pan-right') kbX = lerp(-28, 28, easeInOut(beatP));
+    let kbRot = 0;
+
+    // Shot-aware virtual multi-camera framing when multiple beats share one scene-level keyframe
+    const shot = beat.shot || 'two-shot';
+    const isExtremeCloseUp = isSceneLevel && shot === 'extreme-close-up';
+    if (isSceneLevel) {
+      if (shot === 'extreme-close-up') {
+        kbScale *= 1.38;
+        kbX += -speakerSide * W * 0.08;
+        kbY += H * 0.12;
+      } else if (shot === 'close-up') {
+        kbScale *= 1.26;
+        kbX += -speakerSide * W * 0.09;
+        kbY += H * 0.05;
+      } else if (shot === 'low-angle') {
+        kbScale *= 1.22;
+        kbX += -speakerSide * W * 0.07;
+        kbY += H * 0.08;
+      } else if (shot === 'over-shoulder' || shot === 'medium') {
+        kbScale *= 1.14;
+        kbX += -speakerSide * W * 0.06;
+        kbY += H * 0.03;
+      }
+    }
+
+    if (beat.camera === 'push-in') kbScale *= lerp(1.0, 1.09, easeInOut(beatP));
+    else if (beat.camera === 'dramatic-push') kbScale *= lerp(1.0, 1.15, easeOutCubic(clamp(beatP * 1.6, 0, 1)));
+    else if (beat.camera === 'pull-out') kbScale *= lerp(1.09, 1.0, easeInOut(beatP));
+    else if (beat.camera === 'pan-left') kbX += lerp(28, -28, easeInOut(beatP));
+    else if (beat.camera === 'pan-right') kbX += lerp(-28, 28, easeInOut(beatP));
+    else if (beat.camera === 'dutch-left') { kbRot = -0.036; kbScale *= 1.06; }
+    else if (beat.camera === 'dutch-right') { kbRot = 0.036; kbScale *= 1.06; }
     else if (beat.camera === 'shake' && beatLocalT < 0.45) {
       const decay = 1 - beatLocalT / 0.45;
-      kbX = Math.sin(beatLocalT * 65) * 12 * decay;
-      kbY = Math.cos(beatLocalT * 54) * 8 * decay;
+      kbX += Math.sin(beatLocalT * 65) * 12 * decay;
+      kbY += Math.cos(beatLocalT * 54) * 8 * decay;
     } else {
-      kbScale = lerp(1.0, 1.045, easeInOut(clamp(sceneLocalT / 6, 0, 1)));
-      kbX = Math.sin(t * 0.35) * 10;
+      kbScale *= lerp(1.0, 1.045, easeInOut(clamp(sceneLocalT / 6, 0, 1)));
+      kbX += Math.sin(t * 0.35) * 10;
     }
-    const dw = iw * baseScale * kbScale;
-    const dh = ih * baseScale * kbScale;
+
+    const drawScaled = () => {
+      const dw = iw * baseScale * kbScale;
+      const dh = ih * baseScale * kbScale;
+      // Clamp translation so image edges never pull inside the canvas
+      const maxOffX = Math.max(0, (dw - W) * 0.48);
+      const maxOffY = Math.max(0, (dh - H) * 0.48);
+      const offX = clamp(kbX, -maxOffX, maxOffX);
+      const offY = clamp(kbY, -maxOffY, maxOffY);
+      ctx.save();
+      ctx.translate(W / 2, H / 2);
+      if (kbRot !== 0) ctx.rotate(kbRot);
+      ctx.drawImage(img, -dw / 2 + offX, -dh / 2 + offY, dw, dh);
+      ctx.restore();
+    };
+
     ctx.save();
-    ctx.drawImage(img, (W - dw) / 2 + kbX, (H - dh) / 2 + kbY, dw, dh);
+    if (isExtremeCloseUp) {
+      const bandY = H * 0.22;
+      const bandH = H * 0.48;
+      ctx.fillStyle = '#03060e';
+      ctx.fillRect(0, 0, W, H);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, bandY, W, bandH);
+      ctx.clip();
+      drawScaled();
+      ctx.strokeStyle = hexToRgba(THEME.accent, 0.24);
+      ctx.lineWidth = 2.0;
+      for (let i = 0; i < 16; i++) {
+        const sy = bandY + (i / 16) * bandH;
+        const sx = ((hash(i * 37) * W) + t * 280) % W;
+        ctx.beginPath(); ctx.moveTo(sx - 90, sy); ctx.lineTo(sx + 130, sy); ctx.stroke();
+      }
+      ctx.restore();
+      ctx.fillStyle = hexToRgba(THEME.danger, 0.85);
+      ctx.fillRect(0, bandY - 2, W, 3);
+      ctx.fillRect(0, bandY + bandH - 1, W, 3);
+    } else {
+      drawScaled();
+      if (isSceneLevel && shot === 'close-up') {
+        const focusVig = ctx.createRadialGradient(W / 2, H * 0.46, Math.min(W, H) * 0.20, W / 2, H * 0.46, Math.max(W, H) * 0.62);
+        focusVig.addColorStop(0, 'rgba(0,0,0,0)');
+        focusVig.addColorStop(1, 'rgba(2,5,12,0.42)');
+        ctx.fillStyle = focusVig;
+        ctx.fillRect(0, 0, W, H);
+      }
+    }
     // Cinematic color grade + lower subtitle readability gradient
     const grade = ctx.createLinearGradient(0, 0, 0, H);
     grade.addColorStop(0, 'rgba(3,6,14,0.22)');
@@ -5543,13 +5700,14 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
     ctx.globalAlpha = p;
     ctx.translate(W / 2, H / 2 + (1 - p) * 24);
 
-    // Accent bar
-    ctx.fillStyle = THEME.accent;
+    // Accent bar (warm amber flashback accent on Recap cards)
+    const barCol = card.isRecap ? THEME.warm : THEME.accent;
+    ctx.fillStyle = barCol;
     roundRectPath(ctx, -36, -112, 72, 4, 2);
     ctx.fill();
 
     // Kicker
-    ctx.fillStyle = THEME.accent;
+    ctx.fillStyle = barCol;
     ctx.font = '800 ' + (IS_PORTRAIT ? 18 : 16) + 'px "Consolas","Microsoft YaHei",sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -5950,21 +6108,7 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
       camY += Math.cos(stampAge * 72) * 5 * d;
     }
 
-    // 1. Background Environment (AI/workspace keyframe backdrop OR illustrated stage)
-    const keyframeImg = loadedImages[beat.id] || loadedImages[scene.id] || null;
-    if (keyframeImg) {
-      drawKeyframeBackdrop(keyframeImg, beat, scene, t, sceneLocalT, beatLocalT);
-    } else {
-      drawEnvironment(scene.setting, scene.mood, t, camX, camY);
-    }
-
-    ctx.save();
-    ctx.translate(W / 2 + camX, H / 2 + camY);
-    if (camRot !== 0) ctx.rotate(camRot);
-    ctx.scale(camScale, camScale);
-    ctx.translate(-W / 2, -H / 2);
-
-    // 2. Smart speaker + addressee pairing (strictly decouple narrator voiceover from on-stage characters!)
+    // 1. Smart speaker + addressee pairing (compute early so virtual multi-camera keyframes can track speakerSide!)
     const isNarrator = beat.speaker === 'narrator' || !CHAR_MAP[beat.speaker];
     const actualSpeakerChar = isNarrator ? null : CHAR_MAP[beat.speaker];
     const stageChar = actualSpeakerChar
@@ -5995,6 +6139,28 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
       const idxB = spec.characters.findIndex(c => c.id === secondaryChar.id);
       if (idxA > idxB) { [primaryChar, secondaryChar] = [secondaryChar, primaryChar]; }
     }
+    const speakerSide = (speakerChar && primaryChar && speakerChar.id === primaryChar.id)
+      ? -1
+      : (speakerChar && secondaryChar && speakerChar.id === secondaryChar.id ? 1 : 0);
+
+    // 2. Background Environment (AI/workspace keyframe backdrop with virtual multi-camera OR illustrated stage)
+    const beatSpecificImg = loadedImages[beat.id] || null;
+    const sceneLevelImg = !beatSpecificImg ? (loadedImages[scene.id] || null) : null;
+    const keyframeImg = beatSpecificImg || sceneLevelImg;
+    if (keyframeImg) {
+      drawKeyframeBackdrop(keyframeImg, beat, scene, t, sceneLocalT, beatLocalT, {
+        isSceneLevel: Boolean(sceneLevelImg),
+        speakerSide
+      });
+    } else {
+      drawEnvironment(scene.setting, scene.mood, t, camX, camY);
+    }
+
+    ctx.save();
+    ctx.translate(W / 2 + camX, H / 2 + camY);
+    if (camRot !== 0) ctx.rotate(camRot);
+    ctx.scale(camScale, camScale);
+    ctx.translate(-W / 2, -H / 2);
 
     const rawMouthOpen = sampleMouthOpen(beat, t);
     const charMouthOpen = isNarrator ? 0 : rawMouthOpen;
@@ -6387,7 +6553,7 @@ body.render-mode .frame{max-width:none;border:none;border-radius:0;box-shadow:no
   function renderFrame(t) {
     const state = resolveSceneState(t);
 
-    if (state.phase === 'intro' || state.phase === 'end' || state.phase === 'chapter') {
+    if (state.phase === 'recap' || state.phase === 'intro' || state.phase === 'end' || state.phase === 'chapter') {
       drawCinematicCard(state.card, state.localT, state.phase === 'end');
       return;
     }

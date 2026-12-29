@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { PluginRegistry } from '../plugins/registry.mjs';
 import { ACTIONS, CAPABILITIES, MAX_BOUNDED_OUTPUT, RuntimeSafetyMonitor } from '../runtime-safety-monitor.mjs';
 import { createPlatformExecutor } from '../platform/executor.mjs';
+import { getCachedWindowsSystemEnv } from '../platform/windows-env.mjs';
 import { parseBuildStageProgressLine } from '../platform/build-stage-progress.mjs';
 import { executorDescriptor } from '../platform/platform-identity.mjs';
 import { createPlatformPaths } from '../platform/paths.mjs';
@@ -44,13 +45,15 @@ import { loadUserSkillManifests } from '../skill-store.mjs';
 import { registerCouncilManagementTools } from '../council-tools.mjs';
 import { loadUserCouncilManifests } from '../council-store.mjs';
 import { registerScheduleTools } from '../schedule-tools.mjs';
+import { registerSuperagentTools } from '../superagent-tools.mjs';
+import { registerBothubTools } from '../bothub-tools.mjs';
 import { createPlaywrightWorkerHost, registerPlaywrightTools } from '../playwright-host.mjs';
 import { createSubagentCoordinator, registerSubagentTools, selectSubagentModelEntry, subagentsPlugin } from '../subagent-runtime.mjs';
 import { councilPlugin, createExpertCouncilCoordinator, registerCouncilTools } from '../expert-council.mjs';
 import { createDiagnosisSubagentCoordinator, diagnosisPlugin, registerDiagnosisTools } from '../diagnosis-subagent.mjs';
 import { isReadonlyTaskDiagnosticsPrompt } from '../role-workflows.mjs';
 import { requestsRepair } from '../task-safety-precheck.mjs';
-import { isGitCommitOrPushRequest } from '../git-commit-scope.mjs';
+import { isGitCommitOrPushRequest, stripNegatedGitMentions } from '../git-commit-scope.mjs';
 import { isReadOnlyGitAuditShellCommand } from '../decision/workspace-context.mjs';
 import {
   acceptedChoice,
@@ -94,7 +97,7 @@ export async function resolveWorkspaceClaimPolicy({
     && !repairRequest
     && !gitCommitOrPush);
   const primaryGitClaim = gitCommitOrPush
-    || /(?:^|\s)git\s+(?:add|commit|push|status|diff|stash|tag|branch)\b/iu.test(prompt);
+    || /(?:^|\s)git\s+(?:add|commit|push|status|diff|stash|tag|branch)\b/iu.test(stripNegatedGitMentions(prompt));
   const buildOrTestOnly = (executableBuildRequest || requiresBuildTestExecution)
     && !requiresWorkspaceMutation
     && !requiresDeliverableCreation
@@ -772,19 +775,43 @@ export async function wireTaskWorkspaceAndPlugins({
           }).catch(() => null);
           if (attributed) observed = attributed;
         }
+        const IN_PROCESS_WRITE_ACTIONS = new Set([
+          ACTIONS.WRITE_FILE,
+          'build_drama',
+          'patch_drama',
+          'build_presentation',
+          'patch_presentation',
+          'diagram.build',
+          'diagram.patch'
+        ]);
         const isAuthorizedInProcessFileWrite = () => {
           if (event.capability !== CAPABILITIES.WRITE_FILE) return false;
-          if (event.result?.ok !== true || event.result?.action !== ACTIONS.WRITE_FILE) return false;
-          if (typeof event.result?.path !== 'string' || !event.result.path.trim()) return false;
+          if (event.result?.ok !== true || !IN_PROCESS_WRITE_ACTIONS.has(event.result?.action)) return false;
+          const bible = event.result?.characterBible;
+          const outputPaths = [
+            event.result?.path,
+            event.result?.htmlPath,
+            event.result?.srtPath,
+            event.result?.previewHtmlPath,
+            event.result?.pngPath,
+            ...(bible?.saved === true ? [
+              bible.path,
+              ...(Array.isArray(bible.savedRefPaths) ? bible.savedRefPaths : [])
+            ] : [])
+          ].filter((p) => typeof p === 'string' && p.trim().length > 0);
+          if (outputPaths.length === 0) return false;
           const allowedRoots = context.scopeSnapshot?.allowedPathRoots;
           if (!Array.isArray(allowedRoots) || allowedRoots.length === 0) return false;
           const currentWorkspaceRoot = getWorkspaceRoot();
           if (!currentWorkspaceRoot) return false;
-          const resolvedTarget = resolve(currentWorkspaceRoot, event.result.path);
-          const rel = relative(resolve(currentWorkspaceRoot), resolvedTarget).replaceAll('\\', '/').replace(/^\.\//u, '');
-          if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return false;
-          const normalizedRel = process.platform === 'win32' ? rel.toLowerCase() : rel;
-          return allowedRoots.includes(sha256Digest(normalizedRel));
+          const resolvedRoot = resolve(currentWorkspaceRoot);
+          return outputPaths.every((rawPath) => {
+            const resolvedTarget = resolve(currentWorkspaceRoot, rawPath);
+            const rel = relative(resolvedRoot, resolvedTarget).replaceAll('\\', '/').replace(/^\.\//u, '');
+            if (!rel || rel === '.' || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return false;
+            const normalizedRel = process.platform === 'win32' ? rel.toLowerCase() : rel;
+            return allowedRoots.includes(sha256Digest(normalizedRel));
+          });
         };
         if (
           !observed.ok
@@ -1053,6 +1080,13 @@ export async function wireTaskWorkspaceAndPlugins({
     const clean = String(envName || '').trim();
     if (!clean) return '';
     if (process.env[clean] && String(process.env[clean]).trim()) return String(process.env[clean]).trim();
+    if (process.platform === 'win32' && !process.env.NODE_TEST_CONTEXT && process.env.DDA_DISABLE_SYSTEM_ENV_REFRESH !== '1') {
+      const regMerged = getCachedWindowsSystemEnv()?.merged ?? {};
+      const matchKey = Object.keys(regMerged).find((key) => key.toLowerCase() === clean.toLowerCase());
+      if (matchKey && typeof regMerged[matchKey] === 'string' && regMerged[matchKey].trim()) {
+        return regMerged[matchKey].trim();
+      }
+    }
     if (!hostConfigDir) return '';
     try {
       const raw = readFileSync(join(hostConfigDir, 'provider-secrets.json'), 'utf8');
@@ -1077,6 +1111,7 @@ export async function wireTaskWorkspaceAndPlugins({
   registerSkillTools(toolRegistry, {
     skillsDir,
     getWorkspaceRoot,
+    isRunTaintedByUntrustedWeb,
     leaseProvider,
     ...leaseHooks
   });
@@ -1109,6 +1144,20 @@ export async function wireTaskWorkspaceAndPlugins({
   });
   registerScheduleTools(toolRegistry, {
     schedulesPath,
+    getWorkspaceRoot,
+    getAccessMode,
+    leaseProvider,
+    ...leaseHooks
+  });
+  if (process.env.DDA_SUPERAGENT_WORKER !== '1') {
+    registerSuperagentTools(toolRegistry, {
+      getWorkspaceRoot,
+      getAccessMode,
+      leaseProvider,
+      ...leaseHooks
+    });
+  }
+  registerBothubTools(toolRegistry, {
     getWorkspaceRoot,
     getAccessMode,
     leaseProvider,
@@ -1397,7 +1446,10 @@ export async function wireTaskWorkspaceAndPlugins({
   const subagentModelContexts = [];
   const resolveModelEntryProvider = async (entry, { withInstructions = true } = {}) => {
     if (!entry) return activeModelProvider;
-    if (entry.model === activeModelProvider?.model && entry.provider === activeModelProvider?.provider) {
+    const entryRoute = entry.endpoint ?? entry.baseURL ?? '';
+    const activeRoute = modelConfig?.endpoint ?? modelConfig?.baseURL ?? '';
+    const sameRoute = !entryRoute || !activeRoute || entryRoute.replace(/\/+$/u, '') === activeRoute.replace(/\/+$/u, '');
+    if (entry.model === activeModelProvider?.model && entry.provider === activeModelProvider?.provider && sameRoute) {
       return activeModelProvider;
     }
     const cacheKey = `${entry.provider ?? ''}:${entry.model ?? ''}:${entry.baseURL ?? entry.endpoint ?? ''}:${withInstructions ? 'inst' : 'raw'}`;

@@ -3,12 +3,16 @@ import {
   defaultProtocolForProvider,
   deriveProviderKey,
   formatBytes,
+  formatQualifiedModelId,
   formatTimestamp,
   formatTokenCount,
   MAX_CONTEXT_LIMIT_TOKENS,
   MIN_CONTEXT_LIMIT_TOKENS,
+  MODEL_PROVIDER_PRESETS,
+  ModelProviderPreset,
   normalizeReasoningEffort,
   parseContextLimitTokens,
+  parseQualifiedModelId,
   PhaseEgressStat,
   phaseDisplayName,
   PROTOCOL_OPTIONS,
@@ -41,9 +45,17 @@ import {
   StoredTask
 } from '../services/WorkbenchStore';
 import { ConnectorRecord, ConnectorTestResult, ConnectorUpsertInput } from '../services/LocalConnectors';
+import {
+  WechatConfigPatch,
+  WechatLocalState,
+  WechatQrPollResult,
+  WechatQrStartResult
+} from '../services/LocalWechat';
 import { ConnectorsSettingsView } from './ConnectorsSettingsView';
 
 export interface SettingsModelSavePayload {
+  providerName?: string;
+  providerEnabled?: boolean;
   provider: string;
   protocol: string;
   baseUrl: string;
@@ -84,7 +96,7 @@ const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
   { id: 'routing', label: '模型与路由', editable: false,
     keywords: '模型与路由 全局默认模型 缓存命中率 成本 token 规划 执行 验证 决策 路由' },
   { id: 'connectors', label: '连接器', editable: false,
-    keywords: '连接器 connectors github rest webhook mcp 外部服务 凭据' },
+    keywords: '连接器 connectors 微信 wechat weixin ilink 扫码 机器人 远程对话 github rest webhook mcp 外部服务 凭据' },
   { id: 'jev', label: 'Jev 决策平面', editable: true,
     keywords: 'jev 决策平面 角色编排 endpoint 超时 timeout 降级 fallback google opencode go gemini' },
   { id: 'personalization', label: '个性化', editable: true,
@@ -154,6 +166,15 @@ export struct SettingsDialogView {
   onTestConnector: (id: string) => Promise<ConnectorTestResult> = async () => ({
     ok: false, toolNames: [], message: '未就绪', latencyMs: 0
   });
+  @Prop wechatState: WechatLocalState | undefined = undefined;
+  onWechatStartQr: () => Promise<WechatQrStartResult> = async () => ({
+    ok: false, qrcode: '', qrcodeImgContent: '', error: '未就绪'
+  });
+  onWechatPollQr: (qrcode: string) => Promise<WechatQrPollResult> = async () => ({
+    ok: false, status: 'wait', error: '未就绪'
+  });
+  onWechatUpdateConfig: (patch: WechatConfigPatch) => Promise<void> = async () => {};
+  onWechatLogout: () => Promise<void> = async () => {};
   @Prop imageGenEndpoint: string = '';
   @Prop imageGenModel: string = '';
   @Prop imageGenHasSavedKey: boolean = false;
@@ -202,6 +223,8 @@ export struct SettingsDialogView {
 
   @State private activeSection: string = 'model';
   @State private searchQuery: string = '';
+  @State private editProviderName: string = '';
+  @State private editProviderEnabled: boolean = true;
   @State private editProvider: string = 'openai-chat';
   @State private editProtocol: string = 'chat-completions';
   @State private editBaseUrl: string = '';
@@ -246,7 +269,7 @@ export struct SettingsDialogView {
   onSaveModel: (payload: SettingsModelSavePayload) => Promise<void> = async () => {};
   onSaveJev: (payload: SettingsJevSavePayload) => Promise<void> = async () => {};
   onSavePersonalization: (instructions: string) => Promise<void> = async () => {};
-  onFetchCatalog: (baseUrl: string, protocol: string, apiKey: string) => Promise<string[]> = async () => [];
+  onFetchCatalog: (baseUrl: string, protocol: string, apiKey: string, provider?: string) => Promise<string[]> = async () => [];
   onSaveProviderCatalog: (providerKey: string, models: string[]) => Promise<void> = async () => {};
   onForgetKey: () => Promise<void> = async () => {};
   onForgetJevKey: () => Promise<void> = async () => {};
@@ -270,7 +293,11 @@ export struct SettingsDialogView {
     this.activeSection = this.initialSection || 'model';
     this.editProvider = this.currentProvider || 'openai-chat';
     this.editProtocol = this.currentProtocol || defaultProtocolForProvider(this.editProvider);
-    this.editBaseUrl = this.currentBaseUrl.replace(/\/(?:chat\/completions|responses)$/, '');
+    const matchingProfile = this.profiles.find((p: StoredModelProfile) =>
+      p.model === this.currentModel && p.baseUrl === this.currentBaseUrl);
+    this.editProviderName = matchingProfile?.name ?? '';
+    this.editProviderEnabled = matchingProfile ? (matchingProfile.enabled !== false) : true;
+    this.editBaseUrl = this.currentBaseUrl.replace(/\/(?:chat\/completions|responses|messages)$/, '');
     this.editEndpointOverride = this.currentEndpointOverride;
     this.editModel = this.currentModel;
     this.editVisionModel = this.currentVisionModel;
@@ -331,17 +358,54 @@ export struct SettingsDialogView {
     return (this.providerCatalogs[key] ?? []).slice();
   }
 
-  private visionCatalogOptions(): SelectOption[] {
-    const options: SelectOption[] = [{ value: '无（不单独配置）' }];
-    const list = this.savedCatalogForCurrentProvider();
-    for (let i = 0; i < list.length; i += 1) {
-      const id = list[i];
-      const opt: SelectOption = {
-        value: supportsVisionModelId(id, this.editProvider, this.editProtocol) ? id + '（视觉）' : id
-      };
-      options.push(opt);
+  private visionCatalogEntries(): Array<{ value: string; label: string }> {
+    const entries: Array<{ value: string; label: string }> = [{ value: '', label: '无（不单独配置）' }];
+    const seen = new Set<string>();
+    const currentKey = this.currentProviderKey();
+    const currentList = this.savedCatalogForCurrentProvider();
+    for (let i = 0; i < currentList.length; i += 1) {
+      const id = currentList[i].trim();
+      if (!id) { continue; }
+      const qualified = formatQualifiedModelId(currentKey, id);
+      if (seen.has(qualified)) { continue; }
+      seen.add(qualified);
+      entries.push({
+        value: qualified,
+        label: supportsVisionModelId(id, this.editProvider, this.editProtocol) ? id + '（视觉）' : id
+      });
     }
-    return options;
+    for (let pIdx = 0; pIdx < this.profiles.length; pIdx += 1) {
+      const profile = this.profiles[pIdx];
+      if (!profile || profile.enabled === false) { continue; }
+      const pProvider = profile.provider || 'openai-chat';
+      const pProtocol = profile.protocol || defaultProtocolForProvider(pProvider);
+      if (pProvider === 'deepseek' || pProtocol === 'deepseek-harness') { continue; }
+      const pKey = deriveProviderKey(pProvider, profile.baseUrl);
+      const pName = profile.name?.trim() || pKey;
+      const candidateIds: string[] = [];
+      if (profile.model?.trim()) { candidateIds.push(profile.model.trim()); }
+      const pCatalog = this.providerCatalogs[pKey] ?? [];
+      for (let mIdx = 0; mIdx < pCatalog.length; mIdx += 1) {
+        const mId = pCatalog[mIdx].trim();
+        if (mId && !candidateIds.includes(mId)) { candidateIds.push(mId); }
+      }
+      for (let cIdx = 0; cIdx < candidateIds.length; cIdx += 1) {
+        const mId = candidateIds[cIdx];
+        const qualified = formatQualifiedModelId(pKey, mId);
+        if (seen.has(qualified)) { continue; }
+        seen.add(qualified);
+        const tag = supportsVisionModelId(mId, pProvider, pProtocol) ? '（视觉）' : '';
+        entries.push({
+          value: qualified,
+          label: pName + ' · ' + mId + tag
+        });
+      }
+    }
+    return entries;
+  }
+
+  private visionCatalogOptions(): SelectOption[] {
+    return this.visionCatalogEntries().map((item): SelectOption => { return { value: item.label }; });
   }
 
   private matchesSearch(section: SettingsSectionMeta): boolean {
@@ -385,7 +449,7 @@ export struct SettingsDialogView {
     this.fetchingCatalog = true;
     this.setFeedback('正在获取可用模型…', false);
     try {
-      const remote = await this.onFetchCatalog(this.editBaseUrl, this.editProtocol, this.editApiKey);
+      const remote = await this.onFetchCatalog(this.editBaseUrl, this.editProtocol, this.editApiKey, this.editProvider);
       const saved = this.savedCatalogForCurrentProvider();
       const merged: string[] = [];
       for (const id of remote) {
@@ -458,6 +522,8 @@ export struct SettingsDialogView {
           nextEfforts[this.editModel.trim()] = normalizeReasoningEffort(this.editReasoningEffort);
         }
         await this.onSaveModel({
+          providerName: this.editProviderName.trim() || undefined,
+          providerEnabled: this.editProviderEnabled,
           provider: this.editProvider,
           protocol: this.editProtocol,
           baseUrl: this.editBaseUrl,
@@ -557,16 +623,18 @@ export struct SettingsDialogView {
         if (this.profiles.length > 0) {
           Row({ space: 8 }) {
             Select(this.profiles.map((p: StoredModelProfile): SelectOption => {
-              return { value: p.model + ' · ' + p.baseUrl };
-            })).value('从已保存配置快速切换').layoutWeight(1).height(40)
+              const title = p.name?.trim() ? p.name.trim() + ' · ' + p.model : p.model;
+              return { value: title + (p.enabled === false ? '（停用）' : '') + ' · ' + p.baseUrl };
+            })).value('从已保存供应商切换').layoutWeight(1).height(40)
               .onSelect((index: number) => {
                 const p = this.profiles[index];
-                this.editProvider = p.provider || (p.baseUrl.endsWith('/responses') ? 'openai' : 'openai-chat');
-                this.editProtocol = p.protocol || (p.baseUrl.endsWith('/responses') ? 'responses' : 'chat-completions');
-                this.editBaseUrl = p.baseUrl.replace(/\/(?:chat\/completions|responses)$/, '');
+                this.editProviderName = p.name ?? '';
+                this.editProviderEnabled = p.enabled !== false;
+                this.editProvider = p.provider || (p.baseUrl.endsWith('/responses') ? 'openai' : (p.baseUrl.endsWith('/messages') ? 'anthropic' : 'openai-chat'));
+                this.editProtocol = p.protocol || defaultProtocolForProvider(this.editProvider);
+                this.editBaseUrl = p.baseUrl.replace(/\/(?:chat\/completions|responses|messages)$/, '');
                 this.editEndpointOverride = p.endpointOverride ?? '';
                 this.editSessionHeader = p.sessionHeader ?? '';
-                this.editVisionModel = p.visionModel ?? '';
                 this.updateModelAndContext(p.model);
                 if (p.reasoningEffort) {
                   this.editReasoningEffort = normalizeReasoningEffort(p.reasoningEffort);
@@ -582,6 +650,47 @@ export struct SettingsDialogView {
             }
           }.width('100%');
         }
+
+        Column({ space: 5 }) {
+          Text('快速填入厂商预设').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+          Select(MODEL_PROVIDER_PRESETS.map((preset: ModelProviderPreset): SelectOption => {
+            return { value: preset.name };
+          })).value('选择常用厂商预设快速填入…').width('100%').height(42)
+            .onSelect((index: number) => {
+              const preset = MODEL_PROVIDER_PRESETS[index];
+              if (!preset) { return; }
+              this.editProviderName = preset.name;
+              this.editProviderEnabled = true;
+              this.editProvider = preset.provider;
+              this.editProtocol = preset.protocol;
+              this.editBaseUrl = preset.baseURL;
+              this.editEndpointOverride = '';
+              this.editSessionHeader = preset.sessionHeader ?? '';
+              this.updateModelAndContext(preset.defaultModel);
+              this.editApiKey = '';
+              this.setFeedback('已填入 ' + preset.name + ' 预设，填写 API Key 后保存即可生效。', false);
+            });
+        }.width('100%').alignItems(HorizontalAlign.Start);
+
+        Row({ space: 10 }) {
+          Column({ space: 4 }) {
+            Text('供应商名称（可选）').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+            TextInput({ text: this.editProviderName, placeholder: '例如 Anthropic / 硅基流动' })
+              .height(42).width('100%').fontSize(15)
+              .fontColor($r('app.color.wb_text')).backgroundColor($r('app.color.wb_canvas'))
+              .border({ width: 1, color: $r('app.color.wb_border'), radius: 7 })
+              .onChange((val: string) => { this.editProviderName = val; });
+          }.layoutWeight(2).alignItems(HorizontalAlign.Start);
+          Column({ space: 4 }) {
+            Text('启用').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+            Select([{ value: '启用' }, { value: '停用' }])
+              .value(this.editProviderEnabled ? '启用' : '停用')
+              .height(42).width('100%')
+              .onSelect((index: number) => {
+                this.editProviderEnabled = index === 0;
+              });
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start);
+        }.width('100%');
 
         Column({ space: 5 }) {
           Text('Provider').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
@@ -625,43 +734,6 @@ export struct SettingsDialogView {
                 .onSelect((index: number) => {
                   const list = this.savedCatalogForCurrentProvider();
                   if (index >= 0 && index < list.length) { this.updateModelAndContext(list[index]); }
-                });
-            }
-          }.width('100%');
-        }.width('100%').alignItems(HorizontalAlign.Start);
-
-        Column({ space: 5 }) {
-          Text('默认视觉模型（可选）').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
-          Text(visionModelHintText(
-            this.editVisionModel,
-            this.editModel,
-            supportsVisionModelId(this.editModel, this.editProvider, this.editProtocol)
-          ))
-            .fontSize(13)
-            .fontColor(!this.editVisionModel.trim() && this.editModel.trim().length > 0 &&
-              !supportsVisionModelId(this.editModel, this.editProvider, this.editProtocol)
-              ? $r('app.color.wb_amber')
-              : $r('app.color.wb_muted'));
-          Row({ space: 6 }) {
-            TextInput({ text: this.editVisionModel, placeholder: '无（例如 gpt-4o / gemini-2.5-pro / qwen2.5-vl）' })
-              .height(42).layoutWeight(1).fontSize(15)
-              .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
-              .padding({ left: 10, right: 10 }).borderRadius(7)
-              .backgroundColor($r('app.color.wb_canvas'))
-              .border({ width: 1, color: $r('app.color.wb_border') })
-              .onChange((val: string) => { this.editVisionModel = val; });
-            if (this.savedCatalogForCurrentProvider().length > 0) {
-              Select(this.visionCatalogOptions())
-                .value('选择').height(42)
-                .onSelect((index: number) => {
-                  if (index === 0) {
-                    this.editVisionModel = '';
-                    return;
-                  }
-                  const list = this.savedCatalogForCurrentProvider();
-                  if (index - 1 >= 0 && index - 1 < list.length) {
-                    this.editVisionModel = list[index - 1];
-                  }
                 });
             }
           }.width('100%');
@@ -750,6 +822,43 @@ export struct SettingsDialogView {
             });
           }
         }
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
+        .backgroundColor($r('app.color.wb_surface'))
+        .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
+
+      Column({ space: 8 }) {
+        Text('全局视觉模型').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_text'));
+        Text('全局生效，不与单个供应商绑定；当主模型不支持视觉时，会自动跨供应商切换至此处配置的视觉模型并在完成后切回主模型。')
+          .fontSize(13).fontColor($r('app.color.wb_muted'));
+        Text(visionModelHintText(
+          this.editVisionModel,
+          this.editModel,
+          supportsVisionModelId(this.editModel, this.editProvider, this.editProtocol)
+        ))
+          .fontSize(13)
+          .fontColor(!this.editVisionModel.trim() && this.editModel.trim().length > 0 &&
+            !supportsVisionModelId(this.editModel, this.editProvider, this.editProtocol)
+            ? $r('app.color.wb_amber')
+            : $r('app.color.wb_muted'));
+        Row({ space: 6 }) {
+          TextInput({ text: this.editVisionModel, placeholder: '无（可填模型 ID 或 供应商ID::模型ID）' })
+            .height(42).layoutWeight(1).fontSize(15)
+            .fontColor($r('app.color.wb_text')).placeholderColor($r('app.color.wb_muted'))
+            .padding({ left: 10, right: 10 }).borderRadius(7)
+            .backgroundColor($r('app.color.wb_canvas'))
+            .border({ width: 1, color: $r('app.color.wb_border') })
+            .onChange((val: string) => { this.editVisionModel = val; });
+          if (this.visionCatalogEntries().length > 1) {
+            Select(this.visionCatalogOptions())
+              .value('选择').height(42)
+              .onSelect((index: number) => {
+                const entries = this.visionCatalogEntries();
+                if (index >= 0 && index < entries.length) {
+                  this.editVisionModel = entries[index].value;
+                }
+              });
+          }
+        }.width('100%');
       }.width('100%').alignItems(HorizontalAlign.Start).padding(14)
         .backgroundColor($r('app.color.wb_surface'))
         .border({ width: 1, color: $r('app.color.wb_border'), radius: 8 });
@@ -1500,7 +1609,12 @@ export struct SettingsDialogView {
         connectors: this.connectors,
         onSaveConnector: this.onSaveConnector,
         onDeleteConnector: this.onDeleteConnector,
-        onTestConnector: this.onTestConnector
+        onTestConnector: this.onTestConnector,
+        wechatState: this.wechatState,
+        onWechatStartQr: this.onWechatStartQr,
+        onWechatPollQr: this.onWechatPollQr,
+        onWechatUpdateConfig: this.onWechatUpdateConfig,
+        onWechatLogout: this.onWechatLogout
       });
     } else if (this.activeSection === 'jev') {
       this.renderJevSection();
@@ -1524,7 +1638,12 @@ export struct SettingsDialogView {
         connectors: this.connectors,
         onSaveConnector: this.onSaveConnector,
         onDeleteConnector: this.onDeleteConnector,
-        onTestConnector: this.onTestConnector
+        onTestConnector: this.onTestConnector,
+        wechatState: this.wechatState,
+        onWechatStartQr: this.onWechatStartQr,
+        onWechatPollQr: this.onWechatPollQr,
+        onWechatUpdateConfig: this.onWechatUpdateConfig,
+        onWechatLogout: this.onWechatLogout
       });
     } else if (sectionId === 'jev') {
       this.renderJevSection();

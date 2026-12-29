@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { TaskSessionController, formatRelativeThreadTime, newestTaskFirst, nextClientSessionId, normalizeDisplayTaskTitle, sessionIsPristineDraft, sessionIsUnlaunchedDraft, sessionStatusText, sessionStillExecuting, sessionThreadActivity, threadRowMetaText, type TaskSession } from './task-session';
+import { TaskSessionController, formatRelativeThreadTime, newestTaskFirst, nextClientSessionId, normalizeDisplayTaskTitle, sessionActivityAtMs, sessionIsPristineDraft, sessionIsUnlaunchedDraft, sessionLatestMessageAtMs, sessionStatusText, sessionStillExecuting, sessionThreadActivity, threadActivityAtMs, threadRowMetaText, type TaskSession } from './task-session';
 
 const runningSession = (controller: TaskSessionController, workspace: string): TaskSession => {
   const session = controller.create({ workspacePath: workspace });
@@ -108,14 +108,69 @@ describe('threadRowMetaText', () => {
 });
 
 describe('newestTaskFirst', () => {
-  it('keeps creation order when timestamps tie or are missing', () => {
+  it('orders by latest activity timestamp first and breaks ties by sortId', () => {
     const ordered = newestTaskFirst([
-      { createdAtMs: 1, sortId: 'thread:b', name: 'b' },
-      { createdAtMs: 2, sortId: 'thread:c', name: 'c' },
-      { createdAtMs: 2, sortId: 'thread:a', name: 'a' },
+      { sortAtMs: 1000, createdAtMs: 5000, sortId: 'thread:b', name: 'b' },
+      { sortAtMs: 2000, createdAtMs: 100, sortId: 'thread:c', name: 'c' },
+      { sortAtMs: 2000, createdAtMs: 200, sortId: 'thread:a', name: 'a' },
+      { updatedAtMs: 3000, createdAtMs: 50, sortId: 'thread:d', name: 'd' },
+      { createdAtMs: 1500, sortId: 'thread:e', name: 'e' },
       { createdAtMs: Number.NaN, sortId: 'session:z', name: 'z' }
     ]);
-    expect(ordered.map((item) => item.name)).toEqual(['a', 'c', 'b', 'z']);
+    expect(ordered.map((item) => item.name)).toEqual(['d', 'a', 'c', 'e', 'b', 'z']);
+  });
+
+  it('moves an older thread to the top when new message activity arrives without lifting read-only history views', () => {
+    const controller = new TaskSessionController({ workspacePath: 'C:/demo', now: () => 5000 });
+    const olderThread = { id: 'older', createdAtMs: 1000, updatedAtMs: 1000 };
+    const newerThread = { id: 'newer', createdAtMs: 2000, updatedAtMs: 2000 };
+
+    // Read-only history view opened at t=5000 must not lift the older thread.
+    const readonlySession = controller.create({ workspacePath: 'C:/demo', threadId: 'older', createdAtMs: 5000 });
+    readonlySession.model = {
+      ...readonlySession.model,
+      timeline: [{ itemId: 'msg-old', kind: 'AGENT', title: 'dda', body: 'old reply', status: 'COMPLETE', createdAtMs: 4500 }]
+    };
+    expect(sessionLatestMessageAtMs(readonlySession)).toBe(0);
+    expect(threadActivityAtMs(olderThread, readonlySession)).toBe(1000);
+    expect(sessionActivityAtMs(readonlySession, olderThread)).toBe(1000);
+
+    // Persisted updatedAtMs from a completed new turn moves the older thread above newerThread.
+    const persistedUpdated = { ...olderThread, updatedAtMs: 3000 };
+    expect(newestTaskFirst([
+      { sortAtMs: threadActivityAtMs(newerThread), sortId: 'thread:newer' },
+      { sortAtMs: threadActivityAtMs(persistedUpdated), sortId: 'thread:older' }
+    ]).map((item) => item.sortId)).toEqual(['thread:older', 'thread:newer']);
+
+    // Submitting a follow-up (lastSubmitReceipt.atMs) moves the older thread up immediately.
+    const submitSession = controller.create({ workspacePath: 'C:/demo', threadId: 'older', createdAtMs: 5000 });
+    submitSession.lastSubmitReceipt = { id: 'cmd-1', prompt: '追问', status: 'pending', atMs: 3000 };
+    expect(threadActivityAtMs(olderThread, submitSession)).toBe(3000);
+    expect(sessionActivityAtMs(submitSession, olderThread)).toBe(3000);
+
+    // Background run start (activeRun.startedAtMs) moves the older thread up.
+    const runSession = controller.create({ workspacePath: 'C:/demo', threadId: 'older', createdAtMs: 5000 });
+    runSession.running = true;
+    runSession.model = {
+      ...runSession.model,
+      activeRun: { runId: 'run-2', title: 'old', state: 'EXECUTING_READ', startedAtMs: 3200 }
+    };
+    expect(threadActivityAtMs(olderThread, runSession)).toBe(3200);
+    expect(sessionActivityAtMs(runSession, olderThread)).toBe(3200);
+
+    // New USER/AGENT message bubbles during an active run advance activity timestamp; thinking items do not.
+    runSession.model = {
+      ...runSession.model,
+      timeline: [
+        { itemId: 'u-2', kind: 'USER', title: '你', body: '排队追问', status: 'COMPLETE', createdAtMs: 3500 },
+        { itemId: 't-2', kind: 'AGENT', title: '思考', body: 'thinking', status: 'STREAMING', createdAtMs: 9000, thinking: true }
+      ]
+    };
+    expect(sessionLatestMessageAtMs(runSession)).toBe(3500);
+    expect(newestTaskFirst([
+      { sortAtMs: threadActivityAtMs(newerThread), sortId: 'thread:newer' },
+      { sortAtMs: threadActivityAtMs(olderThread, runSession), sortId: 'thread:older' }
+    ]).map((item) => item.sortId)).toEqual(['thread:older', 'thread:newer']);
   });
 });
 

@@ -16,8 +16,13 @@ const IMPROVEMENT_EN_RE = /\b(?:improve|enhance|optimize|upgrade|strengthen|clos
 const PURE_DELIVERABLE_ONLY_RE = /^(?:(?:请|帮我|麻烦)?(?:做|写|制作|生成|创建|画|拍|录|编|输出|产出)(?:一份|一个|张|部|套|支|段|版)?\s*(?:[\u4e00-\u9fffA-Za-z0-9_ -]{0,24})(?:ppt|pptx|演示文稿|幻灯片|胶片|短剧|微短剧|视频|动画|架构图|方案图|拓扑图|流程图|时序图|海报|范文|作文|征文|演讲稿|报告))$/iu;
 const CODEBASE_TARGET_HINT_RE = /(?:代码|仓库|源码|模块|函数|类|接口|工具|插件|文件|脚本|单测|测试|提示词|路由|上下文|意图|运行时|鸿蒙端|桌面端|runtime|desktop|entry|packages|src\/|\.mjs|\.ts|\.ets|\.js|\.py|\.rs)/iu;
 
-const FOLLOWUP_CONFIRMATION_RE = /^(?:(?:好|好的|行|可以|没问题|同意|就这么办|嗯|ok|okay|yes|sure|go\s+ahead|sounds\s+good)[，,。\s!]*)?(?:就)?(?:按(?:照)?(?:你说的|上面(?:说的|的)?|刚才(?:的)?|前面(?:的)?|推荐(?:的)?|第\s*[一二三四1-4a-d]\s*(?:个|种|项|点|条|版)?|方案\s*[一二三四1-4a-d])|采用(?:第\s*[一二三四1-4a-d]|方案\s*[一二三四1-4a-d]|推荐)|选(?:择)?(?:第\s*[一二三四1-4a-d]|方案\s*[一二三四1-4a-d]|推荐)|只做\s*[一二三四1-4]|做\s*[一二三四1-4]\s*(?:和|与|、|,)\s*[一二三四1-4]|开始(?:改|做|实现|动手|执行|生成|处理)?|直接(?:改|做|实现|修|落地|生成)(?:吧)?|proceed|implement\s+(?:it|that|option\s*[1-4a-d]))/iu;
-const FOLLOWUP_MUTATION_CONFIRM_RE = /(?:按(?:照)?(?:你说的|上面(?:说的|的)?|刚才(?:的)?|推荐(?:的)?|第\s*[一二三四1-4a-d]\s*(?:个|种|项|点|条)?|方案\s*[一二三四1-4a-d]).{0,16}(?:改|做|实现|落地|执行|修复|优化|来|推进)|开始(?:改|实现|动手|执行)|直接(?:改|实现|修|落地)(?:吧)?|implement\s+(?:it|that|option\s*[1-4a-d]))/iu;
+const FOLLOWUP_CONFIRMATION_RE = /^(?:(?:好|好的|好啊|行|可以|要|需要|没问题|同意|就这么办|嗯|ok|okay|yes|sure|go\s+ahead|sounds\s+good)[，,。\s!！]*)?(?:就|那就|那)?(?:按(?:照)?(?:你说的|上面(?:说的|的)?|刚才(?:的)?|前面(?:的)?|推荐(?:的)?|第\s*[一二三四五六1-6a-f]\s*(?:个|种|项|点|条|版)?|方案\s*[一二三四五六1-6a-f])|采用(?:第\s*[一二三四五六1-6a-f]|方案\s*[一二三四五六1-6a-f]|推荐)|选(?:择)?(?:第\s*[一二三四五六1-6a-f]|方案\s*[一二三四五六1-6a-f]|推荐)|(?:按(?:照)?|只做|就做|做|选(?:择)?|采用|保留|改|修)?\s*[1-6一二三四五六](?:\s*(?:\+|、|,|，|\/|和|与|及)\s*[1-6一二三四五六])+(?:\s*(?:直接)?(?:都|全部|一起)?(?:改|做|修|实现|落地|执行|来))?|只做\s*[一二三四五六1-6]|开始(?:改|做|实现|动手|执行|生成|处理)?|直接(?:改|做|实现|修|落地|生成)(?:吧)?|proceed|implement\s+(?:it|that|option\s*[1-6a-f]))/iu;
+const FOLLOWUP_MUTATION_CONFIRM_RE = /(?:按(?:照)?(?:你说的|上面(?:说的|的)?|刚才(?:的)?|推荐(?:的)?|第\s*[一二三四五六1-6a-f]\s*(?:个|种|项|点|条)?|方案\s*[一二三四五六1-6a-f]).{0,16}(?:改|做|实现|落地|执行|修复|优化|来|推进)|(?:按(?:照)?|只做|就做|做|选(?:择)?|采用|保留)?\s*[1-6一二三四五六](?:\s*(?:\+|、|,|，|\/|和|与|及)\s*[1-6一二三四五六])+\s*(?:直接)?(?:都|全部|一起)?(?:改|做|修|实现|落地|执行|来)|开始(?:改|实现|动手|执行)|直接(?:改|实现|修|落地)(?:吧)?|implement\s+(?:it|that|option\s*[1-6a-f]))/iu;
+const SHORT_MUTATION_IMPERATIVE_CONFIRM_RE = /^(?:(?:好|好的|好啊|行|可以|要|需要|没问题|同意|就这么办|嗯|ok|okay|yes|sure)[，,。\s!！]*)?(?:那就|那|就)?(?:改|改吧|改一下|改好|修|修吧|修一下|修好|做|做吧|做一下|实现|实现吧|动手|动手吧|执行|执行吧|落地|都改|全部改|一起改|都做|全部做|按这个(?:改|做|修|实现|来)?|按上面(?:的)?(?:改|做|修|实现|来)?|fix\s+it|do\s+it|go\s+for\s+it|ship\s+it)[!！。.\s]*$/iu;
+const BARE_AFFIRMATIVE_CONFIRM_RE = /^(?:好|好的|好啊|好呀|行|可以|要|需要|同意|没问题|就这么办|来吧|嗯好|ok|okay|yes|sure|yep|sounds\s+good|go\s+ahead)[!！。.\s]*$/iu;
+const PRIOR_PROPOSAL_CUE_RE = /[?？]|(?:要不要|是否需要|想让我|需要我|如果你同意|确认后|请告诉我|建议(?:的)?(?:修法|方案)?|可选下一步|方案\s*[一二三四五六1-6A-F]|^\s*[1-6][.、)]|\b(?:would\s+you\s+like|shall\s+i|want\s+me\s+to|let\s+me\s+know\s+if|option\s*[1-6a-f])\b)/imu;
+const PRIOR_CODE_PROPOSAL_RE = /(?:修改|修复|修法|实现|新增|补齐|重构|代码|文件|函数|模块|单测|回归测试|\.mjs|\.ts|\.ets|\.js|\.py|\.rs|\b(?:patch|fix|implement|refactor|test)\b)/iu;
+const PRIOR_PURE_DELIVERABLE_RE = /(?:ppt|pptx|演示文稿|幻灯片|短剧|微短剧|视频|动画|海报|范文|作文|征文|演讲稿)/iu;
 
 const ANAPHORIC_REF_RE = /(?:(?:提高|提升|优化|改进|增强|修复|改|动|完善|补齐|删掉|去掉|替换|测试|运行|检查|看看|给)\s*(?:它|这个|那个|这块|这里|上面|前面)|(?:^|[\s，,。；;])(?:它|这个文件|那个文件|刚才(?:那个|的)?|上面(?:那个|的|提到|说)?|前面(?:那个|的|提到)?|上次(?:那个|的)?|继续改|再改|改一下刚才)|\b(?:it|this\s+file|that\s+file|the\s+above|previous\s+one)\b)/iu;
 
@@ -90,10 +95,14 @@ const isPureQuestionOrFeasibility = (prompt) => {
 export function isFollowupImplementationConfirmation(prompt, { recentThreadContext = '', priorAssistantText = '' } = {}) {
   const trimmed = String(prompt ?? '').trim();
   if (!trimmed) return false;
-  const hasPriorContext = Boolean(String(priorAssistantText ?? '').trim() || String(recentThreadContext ?? '').trim());
+  const priorText = String(priorAssistantText ?? '').trim();
+  const hasPriorContext = Boolean(priorText || String(recentThreadContext ?? '').trim());
   if (!hasPriorContext) return false;
   if (hasExplicitReadOnlyNoEdit(trimmed)) return false;
-  return FOLLOWUP_MUTATION_CONFIRM_RE.test(trimmed) || (trimmed.length <= 80 && FOLLOWUP_CONFIRMATION_RE.test(trimmed));
+  return FOLLOWUP_MUTATION_CONFIRM_RE.test(trimmed)
+    || SHORT_MUTATION_IMPERATIVE_CONFIRM_RE.test(trimmed)
+    || (trimmed.length <= 80 && FOLLOWUP_CONFIRMATION_RE.test(trimmed))
+    || (BARE_AFFIRMATIVE_CONFIRM_RE.test(trimmed) && PRIOR_PROPOSAL_CUE_RE.test(priorText));
 }
 
 export function requestsImprovementOrCodeChange(prompt, { recentThreadContext = '', priorAssistantText = '' } = {}) {
@@ -106,8 +115,15 @@ export function requestsImprovementOrCodeChange(prompt, { recentThreadContext = 
   const lower = raw.toLowerCase().replaceAll('\u2019', "'");
   if (CODE_CHANGE_EN_RE.test(lower) || CODE_CHANGE_ZH_RE.test(raw)) return true;
 
-  const hasPriorContext = Boolean(String(priorAssistantText ?? '').trim() || String(recentThreadContext ?? '').trim());
-  if (hasPriorContext && FOLLOWUP_MUTATION_CONFIRM_RE.test(raw)) {
+  const priorText = String(priorAssistantText ?? '').trim();
+  const hasPriorContext = Boolean(priorText || String(recentThreadContext ?? '').trim());
+  if (hasPriorContext && (FOLLOWUP_MUTATION_CONFIRM_RE.test(raw) || SHORT_MUTATION_IMPERATIVE_CONFIRM_RE.test(raw))) {
+    return true;
+  }
+  if (hasPriorContext
+    && isFollowupImplementationConfirmation(raw, { recentThreadContext, priorAssistantText: priorText })
+    && PRIOR_CODE_PROPOSAL_RE.test(priorText)
+    && !PRIOR_PURE_DELIVERABLE_RE.test(priorText)) {
     return true;
   }
 
@@ -141,13 +157,14 @@ const extractSelectedOptions = (prompt) => {
     seen.add(key);
     selected.push(clean);
   };
-  for (const match of text.matchAll(/(?:第\s*([一二三四1-4])\s*(?:个|种|项|点|条|版)|方案\s*([一二三四1-4A-D])|\boption\s*([1-4A-D])\b)/giu)) {
+  for (const match of text.matchAll(/(?:第\s*([一二三四五六1-6])\s*(?:个|种|项|点|条|版)|方案\s*([一二三四五六1-6A-F])|\boption\s*([1-6A-F])\b)/giu)) {
     push(match[0]);
   }
-  const multiMatch = /(?:只做|就做|做|选|保留)\s*([1-4一二三四])\s*(?:和|与|、|,|及)\s*([1-4一二三四])/u.exec(text);
-  if (multiMatch) {
-    push(`option ${multiMatch[1]}`);
-    push(`option ${multiMatch[2]}`);
+  const chainRe = /(?:(?:按(?:照)?|只做|就做|做|选(?:择)?|采用|保留|改|修)\s*|(?:^|[\s，,。；;]))([1-6一二三四五六](?:\s*(?:\+|、|,|，|\/|和|与|及)\s*[1-6一二三四五六])+)(?=$|[\s，,。；;!！]|(?:直接)?(?:都|全部|一起)?(?:改|做|修|实现|落地|执行|来|吧|方案|项|条|个))/gu;
+  for (const chainMatch of text.matchAll(chainRe)) {
+    for (const token of chainMatch[1].split(/[\s+、,，\/和与及]+/u)) {
+      if (token) push(`option ${token}`);
+    }
   }
   if (/推荐(?:的)?(?:那个|方案|选项)|按推荐/u.test(text)) {
     push('recommended');
@@ -230,17 +247,78 @@ const extractFeatureKeywords = (prompt, benchmark) => {
   return out.slice(0, 3);
 };
 
+const compactProposalExcerpt = (slice, maxChars = 520) => {
+  const trimmed = String(slice ?? '').trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, 340).trimEnd()} ... ${trimmed.slice(-170).trimStart()}`;
+};
+
 const extractPriorProposalExcerpt = (priorAssistantText = '') => {
   const text = String(priorAssistantText ?? '').trim();
   if (!text) return '';
-  if (text.length <= 420) return text;
-  const lines = text.split(/\r?\n/u).map((l) => l.trimEnd()).filter(Boolean);
-  const optionStart = lines.findIndex((line) => /^\s*(?:[1-4][.、)]|[-*]\s*\*\*(?:方案|选项|Option))/iu.test(line));
-  if (optionStart >= 0) {
-    return lines.slice(optionStart).join('\n').slice(0, 420).trim();
+  if (text.length <= 520) return text;
+  const tailWindow = text.slice(-1800);
+  const headingRe = /^\s*#{1,4}\s*.*(?:建议|修法|方案|可选|下一步|选项|Options?|Proposed|Next\s+steps)/gimu;
+  let lastHeadingIndex = -1;
+  for (const match of tailWindow.matchAll(headingRe)) {
+    if (typeof match.index === 'number') lastHeadingIndex = match.index;
   }
-  return text.slice(-420).trim();
+  if (lastHeadingIndex >= 0) {
+    return compactProposalExcerpt(tailWindow.slice(lastHeadingIndex), 520);
+  }
+  const lines = tailWindow.split(/\r?\n/u).map((l) => l.trimEnd()).filter(Boolean);
+  const optionStart = lines.findIndex((line) => /^\s*(?:[1-6][.、)]|[-*]\s*\*\*(?:方案|选项|Option))/iu.test(line));
+  if (optionStart >= 0) {
+    return compactProposalExcerpt(lines.slice(optionStart).join('\n'), 520);
+  }
+  return text.slice(-520).trim();
 };
+
+const PRESENTATION_BRIEF_DECK_RE = /(?:\bpptx?\b|演示文稿|幻灯片|胶片|汇报材料|(?:技术|架构|解决|建设|改造|治理|立项|售前|年度|战略|安全|产品|业务|演进|研发|平台|设计)\s*(?:方案|规划)(?=.*(?:汇报|给领导|高管|管理层|评审|立项|宣讲|路演|deck|slides?|\bpptx?\b|胶片|画|架构|流程|交互|设计)))/iu;
+const PRESENTATION_BRIEF_EXCLUDE_RE = /(?:看草图|草图转|手绘转|白板转|草图画|sketch\s+to\s+ppt|whiteboard\s+to\s+ppt|第\s*\d+\s*页.{0,20}(?:改|调整|箭头|连线|重叠|画错)|(?:写胶片|做胶片|做\s*ppt|写\s*ppt|胶片|幻灯片|演示文稿|\bpptx?\b)(?:的)?(?:能力|水平|质量|引擎|模块|工具|管线|代码))/iu;
+
+const PRESENTATION_DETAIL_DIMENSIONS = Object.freeze([
+  ['audience_and_ask', /(?:CTO|总裁|部长|主任|委员会|\bAT\b|\bST\b|客户|CIO|一号位|评审会|立项|批准|拍板|决策|预算|\bHC\b|试点授权)/iu],
+  ['baseline_and_pain', /(?:\d+(?:\.\d+)?\s*(?:%|ms|s|秒|分钟|小时|天|万|亿|倍|QPS|TPS|HC|人|项|条|个)|\b(?:SLA|SLO|P95|P99|RTO|RPO)\b|现网|现状|基线|今年已完成|已上线|故障|瓶颈|耦合|痛点[:：])/iu],
+  ['mechanism_and_route', /(?:方案\s*[A-C1-3]|对比|选型|自研|外采|旁路|网关|解耦|主备|机密|分流|控制面|数据面|双层|架构[:：]|模块[:：])/iu],
+  ['diagram_and_flow_hierarchy', /(?:分层|子系统|域|模块划分|流程图|架构图|交互图|时序|调用链|状态机|分支|数据表|对比表)/iu],
+  ['constraints_and_redlines', /(?:不做|边界|non-?goal|底线|红线|回退|回切|降级|熔断|兼容|零落盘|不劣化|严禁|约束)/iu],
+  ['metrics_and_resources', /(?:目标[:：]|\bKPI\b|\bOKR\b|SLA\s*[≥>=]|冲刺|人月|人天|预算|投入|里程碑|验收)/iu]
+]);
+
+export function assessPresentationBriefDetail(prompt, { priorTurns = [], recentThreadContext = '' } = {}) {
+  const rawPrompt = String(prompt ?? '').trim();
+  if (!rawPrompt) return null;
+  if (hasExplicitReadOnlyNoEdit(rawPrompt) || isPureQuestionOrFeasibility(rawPrompt)) return null;
+  if (PRESENTATION_BRIEF_EXCLUDE_RE.test(rawPrompt)) return null;
+  if (!PRESENTATION_BRIEF_DECK_RE.test(rawPrompt)) return null;
+  if (isFollowupImplementationConfirmation(rawPrompt, { recentThreadContext }) && rawPrompt.length <= 40) return null;
+
+  const usablePriorUserTexts = Array.isArray(priorTurns)
+    ? priorTurns
+        .filter((turn) => turn && turn.state !== 'FAILED' && turn.state !== 'INCOMPLETE' && typeof turn.promptText === 'string')
+        .map((turn) => turn.promptText)
+    : [];
+  const combined = [rawPrompt, ...usablePriorUserTexts].join('\n');
+  const structuredOutline = (combined.match(/(?:^|\n)\s*(?:[-*•]|\d+[.、)])\s+\S+/gu) ?? []).length >= 3;
+  const longTechnicalBrief = combined.length >= 220 && /(?:架构|方案|模块|机制|接口|网关|主备|密钥|风控|协议|策略)/u.test(combined);
+
+  const presentDimensions = [];
+  const missingDimensions = [];
+  for (const [key, pattern] of PRESENTATION_DETAIL_DIMENSIONS) {
+    const matched = pattern.test(combined) || (key === 'mechanism_and_route' && (structuredOutline || longTechnicalBrief));
+    if (matched) presentDimensions.push(key);
+    else missingDimensions.push(key);
+  }
+  const isHighLevel = missingDimensions.length >= 3
+    || (rawPrompt.length <= 160 && missingDimensions.length >= 2 && usablePriorUserTexts.length === 0);
+  return {
+    isPresentationBrief: true,
+    isHighLevel,
+    missingDimensions,
+    presentDimensions
+  };
+}
 
 export function analyzeUserIntent({
   prompt = '',
@@ -292,10 +370,18 @@ export function analyzeUserIntent({
     : [];
   const constraints = extractUserConstraints([rawPrompt, ...usablePriorUserTexts.reverse()], 6);
 
+  const latestPriorTurn = Array.isArray(priorTurns)
+    ? [...priorTurns].reverse().find((turn) => turn && turn.state !== 'FAILED' && turn.state !== 'INCOMPLETE')
+    : undefined;
+  const latestReadOnlyPaths = (latestPriorTurn
+    && Array.isArray(latestPriorTurn.paths) && latestPriorTurn.paths.length > 0
+    && (!Array.isArray(latestPriorTurn.modifiedPaths) || latestPriorTurn.modifiedPaths.length === 0))
+    ? [...latestPriorTurn.paths].reverse().map((p) => (typeof p === 'string' ? p : p?.path)).filter(Boolean)
+    : [];
   const carryOverTargets = [];
   if (isAnaphoricFollowup) {
     const seenPaths = new Set();
-    for (const candidate of [...(recentModifiedPaths ?? []), ...(recentPaths ?? [])]) {
+    for (const candidate of [...latestReadOnlyPaths, ...(recentModifiedPaths ?? []), ...(recentPaths ?? [])]) {
       const clean = cleanInline(candidate, 240);
       if (!clean) continue;
       const key = clean.toLowerCase();
@@ -306,19 +392,26 @@ export function analyzeUserIntent({
     }
   }
 
-  const priorProposalExcerpt = (actionMode === 'followup_confirmation' || selectedOptions.length > 0)
+  const priorProposalExcerpt = (actionMode === 'followup_confirmation'
+    || selectedOptions.length > 0
+    || (isAnaphoricFollowup && rawPrompt.length <= 32 && PRIOR_PROPOSAL_CUE_RE.test(String(priorAssistantText ?? ''))))
     ? extractPriorProposalExcerpt(priorAssistantText)
     : '';
   const featureKeywords = extractFeatureKeywords(rawPrompt, comparativeBenchmark);
   const safeAmbiguous = Array.isArray(ambiguousMatches) ? ambiguousMatches : [];
+  const briefAssessment = assessPresentationBriefDetail(rawPrompt, { priorTurns, recentThreadContext });
 
   let clarificationGuidance = 'ground_first_then_execute';
+  let highLevelDeliverableGaps = [];
   if (safeAmbiguous.length > 0 && !directExecuteRequested) {
     clarificationGuidance = 'clarify_ambiguous_target';
   } else if (directExecuteRequested) {
     clarificationGuidance = 'direct_execute';
   } else if (actionMode === 'feasibility_check') {
     clarificationGuidance = 'answer_feasibility_before_large_mutation';
+  } else if (briefAssessment?.isHighLevel && actionMode === 'deliverable_or_general') {
+    clarificationGuidance = 'unpack_high_level_deliverable';
+    highLevelDeliverableGaps = briefAssessment.missingDimensions;
   }
 
   return Object.freeze({
@@ -332,6 +425,7 @@ export function analyzeUserIntent({
     priorProposalExcerpt,
     featureKeywords: Object.freeze(featureKeywords),
     clarificationGuidance,
+    highLevelDeliverableGaps: Object.freeze(highLevelDeliverableGaps),
     workspaceName: cleanInline(workspaceName, 120),
     recentDirectories: Object.freeze((recentDirectories ?? []).slice(0, 4).map((d) => cleanInline(d, 160)).filter(Boolean)),
     ambiguousMatchCount: safeAmbiguous.length
@@ -348,6 +442,7 @@ export function renderIntentBrief(intent) {
     || intent.actionMode === 'feasibility_check'
     || intent.directExecuteRequested
     || Number(intent.ambiguousMatchCount) > 0
+    || intent.clarificationGuidance === 'unpack_high_level_deliverable'
   );
   if (!hasHighValueSignal) return '';
 
@@ -381,7 +476,7 @@ export function renderIntentBrief(intent) {
       lines.push(`- Follow-up target binding: ${parts.join(' | ')}`);
     }
     if (intent.priorProposalExcerpt) {
-      lines.push(`- Prior assistant proposal excerpt: ${cleanInline(intent.priorProposalExcerpt, 420)}`);
+      lines.push(`- Prior assistant proposal excerpt: ${cleanInline(intent.priorProposalExcerpt, 520)}`);
     }
   }
 
@@ -395,6 +490,11 @@ export function renderIntentBrief(intent) {
     lines.push('- Clarification calibration: clarify_ambiguous_target — host detected ambiguous file matches; inspect briefly if needed and call user.clarify once with the recommended option prefixed by "(推荐)".');
   } else if (intent.clarificationGuidance === 'answer_feasibility_before_large_mutation') {
     lines.push('- Clarification calibration: answer_feasibility_before_large_mutation — verify support and answer first; offer clear options if a major implementation is needed.');
+  } else if (intent.clarificationGuidance === 'unpack_high_level_deliverable') {
+    const gaps = Array.isArray(intent.highLevelDeliverableGaps) && intent.highLevelDeliverableGaps.length > 0
+      ? intent.highLevelDeliverableGaps.join(', ')
+      : 'audience_and_ask, baseline_and_pain, mechanism_and_route, diagram_and_flow_hierarchy';
+    lines.push(`- Deliverable detail check: high-level presentation brief (missing concrete executive details on: ${gaps}). First run 1 fast parallel grounding turn (workspace/git if repo-scoped, or web.search if industry/external); if key pain/baseline facts, architecture layers/domains & inner modules, core flow & exception branches, interaction sequence, tabular specs/metrics, hard constraints/Non-Goals, or leadership decision asks remain incomplete, call presentation.plan_storyline and use user.clarify across multiple focused rounds (up to 6 asks) until ALL concrete details are excavated—do NOT output a simplistic/perfunctory .pptx or ship "(待补充)" placeholders.`);
   } else {
     lines.push('- Clarification calibration: ground_first_then_execute — inspect workspace/thread evidence first; only call user.clarify once with "(推荐)" first if a genuine high-impact fork remains.');
   }

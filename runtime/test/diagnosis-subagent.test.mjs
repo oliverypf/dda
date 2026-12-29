@@ -1528,8 +1528,122 @@ test('diagnosis subagent calibrates fixability/root-cause/RSI, runs adaptive rou
     assert.ok(repaired.diagnosisQuality?.score >= 95, JSON.stringify(repaired.diagnosisQuality));
     assert.match(repaired.handoffMarkdown, /runtime\/src\/real-target\.mjs:1-3/);
     assert.doesNotMatch(repaired.handoffMarkdown, /does-not-exist\.mjs/);
+
+    // 3. Correlator truncated calibration must not overwrite a complete <50-char primary root-cause line
+    const noTruncOverwriteCoord = createDiagnosisSubagentCoordinator({
+      runId: 'run-parent-no-trunc-overwrite',
+      subagentCoordinator: {
+        async runParallel(input) {
+          return {
+            ok: true,
+            results: input.tasks.map((task) => ({
+              id: task.id,
+              name: task.name,
+              ok: true,
+              state: 'SUCCEEDED',
+              summary: task.id.startsWith('diag_rc_')
+                ? [
+                    '# DDA 任务问题根因定位报告（已脱敏）',
+                    '## 1. 任务与环境信息',
+                    '- OK',
+                    '## 2. 问题现象与直接报错',
+                    '- SCOPE_VIOLATION',
+                    '## 3. 根因定位结论',
+                    '- **可修复性判定**：不可代码修复（历史旧版缺陷，当前源码已修复）',
+                    '- **已排除的替代假设**：已排除外部网络异常。',
+                    '## 4. 关键证据链（已脱敏）',
+                    '- seq=1 SCOPE_VIOLATION',
+                    '## 5. 最小复现线索与修复建议',
+                    '- sanitizedArgs={}',
+                    '## 6. RSI 改进建议（递归自我改进 / 防复发演进）',
+                    '- **[MEDIUM][护栏] 统一归一化**：目标改造面｜最小验证探针',
+                    '## 最终结论（手打速记版）',
+                    '- **问题性质**：不可代码修复（历史旧版缺陷，当前源码已修复）',
+                    '- **手打定位结论**：无需改代码：旧版残留退役侧车致打包缺文件。',
+                    '- **手打 RSI 改进**：构建前增加退役侧车探针与同目标失败熔断。'
+                  ].join('\n')
+                : [
+                    '- **核验结论**：主因一致，属历史旧版缺陷。',
+                    '- **建议手打定位校准**：旧版 v0.1.14 残留已退役 openviking-server 侧车致 Tauri 打包缺少可执行文件且未触发编译导致退出码 1'
+                  ].join('\n')
+            }))
+          };
+        }
+      },
+      stores: { ...fx.stores, workspaceRoot: wsDir }
+    });
+    const kept = await noTruncOverwriteCoord.diagnoseTask({ threadId: fx.thread.id, depth: 'deep' });
+    assert.equal(kept.ok, true);
+    assert.match(kept.handoffMarkdown, /- \*\*手打定位结论\*\*：无需改代码：旧版残留退役侧车致打包缺文件。/);
+    assert.doesNotMatch(kept.handoffMarkdown, /…/);
   } finally {
     await rm(fx.dir, { recursive: true, force: true });
     await rm(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('diagnosis subagent playbooks enforce restricted-windows-executor routing, task-runner schema guidance awareness, and multi-taxonomy primary-first short summaries', async () => {
+  const fx = await setupStore();
+  try {
+    const eventStore = createHarnessEventStore({ storagePath: fx.stores.harnessPath });
+    const trajectory = createTrajectoryStore(fx.stores.trajectoryPath, { harnessEventStore: eventStore });
+    await trajectory.append({
+      runId: fx.runId,
+      kind: 'ToolInvocationCompleted',
+      payload: {
+        name: 'presentation.patch',
+        ok: false,
+        errorCode: 'TOOL_INVALID_INPUT',
+        message: 'input.ops[0].slide.stages[0].name is not allowed'
+      }
+    });
+    await trajectory.append({
+      runId: fx.runId,
+      kind: 'ActionFailed',
+      payload: {
+        capability: 'shell.execute',
+        command: 'python',
+        args: ['-c', 'print("•")'],
+        exitCode: 1,
+        errorCode: 'EXECUTOR_RESULT_FAILED',
+        message: "UnicodeEncodeError: 'gbk' codec can't encode character '\\u2022'"
+      }
+    });
+
+    const captured = [];
+    const coord = createDiagnosisSubagentCoordinator({
+      runId: 'run-parent-playbook-check',
+      subagentCoordinator: {
+        async runParallel(input) {
+          captured.push(input);
+          return {
+            ok: true,
+            results: input.tasks.map((task) => ({
+              id: task.id,
+              name: task.name,
+              ok: true,
+              state: 'SUCCEEDED',
+              summary: task.id.startsWith('diag_rc_')
+                ? '# DDA 任务问题根因定位报告（已脱敏）\n## 1. 任务与环境信息\n- OK\n## 最终结论（手打速记版）\n- **问题性质**：可代码修复（DDA 缺陷）\n- **手打定位结论**：presentation参数越界×4+pythonGBK×1\n- **手打 RSI 改进**：对齐promptSchema别名并注入win32 UTF-8。'
+                : '- 核验一致。'
+            }))
+          };
+        }
+      },
+      stores: fx.stores
+    });
+
+    const res = await coord.diagnoseTask({ threadId: fx.thread.id, depth: 'deep' });
+    assert.equal(res.ok, true);
+    const forensicsGoal = captured[0].tasks[0].goal;
+    const correlatorGoal = captured[0].tasks[1].goal;
+    assert.match(forensicsGoal, /restricted-windows-executor\.mjs/);
+    assert.match(forensicsGoal, /buildToolInputSchemaGuidance/);
+    assert.match(forensicsGoal, /promptSchema/);
+    assert.match(forensicsGoal, /主因×N\+次因×M/);
+    assert.match(correlatorGoal, /restricted-windows-executor\.mjs/);
+    assert.match(correlatorGoal, /task-runner\.mjs/);
+  } finally {
+    await rm(fx.dir, { recursive: true, force: true });
   }
 });

@@ -252,7 +252,11 @@ mod win {
         dwrefdata: usize,
     ) -> LRESULT {
         let ctx = &*(dwrefdata as *const SubclassCtx);
+        const WM_SETTINGCHANGE: u32 = 0x001A;
         match msg {
+            WM_SETTINGCHANGE => {
+                crate::windows_env::invalidate_windows_system_env_cache();
+            }
             WM_DDA_NOTIFY => {
                 let icon = wparam.0 as u32;
                 let code = (lparam.0 as u32) & 0xFFFF;

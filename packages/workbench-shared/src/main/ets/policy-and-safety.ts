@@ -144,6 +144,8 @@ export function toolActionLabel(toolName: string): string {
     case 'presentation.patch': return '局部微调演示文稿';
     case 'presentation_inspect':
     case 'presentation.inspect': return '查看演示文稿细节';
+    case 'presentation_inspect_sketch':
+    case 'presentation.inspect_sketch': return '解析草图结构';
     case 'presentation_content_review':
     case 'presentation.content_review': return '内容红军评审演示文稿';
     case 'presentation_visual_review':
@@ -156,6 +158,8 @@ export function toolActionLabel(toolName: string): string {
     case 'diagram.inspect': return '查看方案图结构';
     case 'diagram_visual_review':
     case 'diagram.visual_review': return '视觉审校方案图';
+    case 'drama_inspect':
+    case 'drama.inspect': return '查看短剧分镜结构';
     case 'drama_plan_script':
     case 'drama.plan_script': return '推演短剧分幕剧本';
     case 'drama_character_bible':

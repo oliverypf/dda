@@ -27,6 +27,7 @@ export const READONLY_FAST_PATH_TOOLS = Object.freeze(new Set([
   'presentation.inspect_style',
   'presentation.plan_storyline',
   'presentation.content_review',
+  'drama.inspect',
   'drama.plan_script',
   'drama.character_bible',
   'drama.script_review',

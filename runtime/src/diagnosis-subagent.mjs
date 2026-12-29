@@ -160,13 +160,16 @@ const buildTaxonomyPlaybook = (bundle = {}) => {
     rules.push('- **[WEB_NETWORK_FAILURE 专项]**：必须核查 `evidenceAssessment.webNetworkDiagnostics`：(i) `missingUnderlyingCauseCount > 0` 时标注可观测性缺口，禁断言“100% 属远端站点”；(ii) `distinctHostCount >= 2` 时在替代假设中评估代理/DNS/TLS/默认超时(12s)；(iii) `repeatedTargets` 非空时评估熔断与报错指引，为空且 `degradedToSearchAndSucceeded === true` 时禁称“无熔断降级”；核对 `httpDurationMs`/`redirectHops` 与 `controlled-tools.mjs` 既有 `cacheableLookupResult`/`perUrlFailureThreshold=2`，对于 `WEB_SOURCE_CHALLENGE` 勿重复提议单 URL 负缓存（可聚焦同域名跨 URL 共享冷却）；区分 `RestrictedNetworkAdapter` 的 `EXECUTOR_NETWORK_TIMEOUT` 与 `web-lookup.mjs` 映射后的 `WEB_REQUEST_TIMEOUT`，无 `timedOut: true` 的摘要事件禁臆断为超时。');
   }
   if (byTax.SHELL_COMMAND_FAILURE || signalCodes.has('SHELL_COMMAND_FAILURE') || signalCodes.has('VERIFICATION_FAILED')) {
-    rules.push('- **[SHELL / BUILD / VERIFICATION 专项]**：排查构建/打包失败时在 1 轮内并行直读被引用的清单与脚本（如 `package.json`、`Cargo.toml`、`tauri.conf.json`、构建脚本）以闭环 `externalBin` vs Cargo `[[bin]]`/`autobins` 等配置假设；若 `taskFailed.checks` 含 `BUILD_TEST_CONCLUSION_CONFLICT` 或 `BUILD_ARTIFACT_RECORD_MISSING`，逐字核对 `claim.statement` 与回复上下文，区分模型编造成功与门禁正则误提取验收建议/预制件说明。');
+    rules.push('- **[SHELL / BUILD / VERIFICATION 专项]**：排查构建/打包失败时在 1 轮内并行直读被引用的清单与脚本（如 `package.json`、`Cargo.toml`、`tauri.conf.json`、构建脚本）以闭环 `externalBin` vs Cargo `[[bin]]`/`autobins` 等配置假设；排查子进程环境变量或控制台编码（如 GBK `UnicodeEncodeError`）时必须先核对 `environment.platform` / `environment.releaseChannel`：`win32` / `WINDOWS_FULL_LOCAL` 下 `createPlatformExecutor`（`runtime/src/platform/executor.mjs:270-272`）路由至 **`RestrictedWindowsExecutor`（`runtime/src/restricted-windows-executor.mjs` 的 `safeEnvironment`）**，**严禁**将 Linux-only 的 `platform/executor.mjs` `executionEnv` 误判为 Windows 子进程环境构造点！若 `taskFailed.checks` 含 `BUILD_TEST_CONCLUSION_CONFLICT` 或 `BUILD_ARTIFACT_RECORD_MISSING`，逐字核对 `claim.statement` 与回复上下文，区分模型编造成功与门禁正则误提取验收建议/预制件说明。');
   }
   if (byTax.LEASE_OR_SANDBOX_BLOCKED || byTax.POLICY_OR_APPROVAL_DENIED || signalCodes.has('SCOPE_VIOLATION') || signalCodes.has('LEASE_REVOKED')) {
     rules.push('- **[LEASE / SCOPE / POLICY 专项]**：严格区分人工审批拒放/策略拦截（`POLICY_OR_APPROVAL_DENIED`，不可代码修复）与路径归一化/后台 git 刷新导致的误报越界（核查 `execution-scope-snapshot.mjs`、`git-observer.mjs` 与 `runtime-safety-monitor.mjs`）。');
   }
   if (byTax.TOOL_SCHEMA_OR_ARG_ERROR || signalCodes.has('PATCH_MISMATCH_LOOP')) {
-    rules.push('- **[PATCH / SCHEMA 专项]**：核查补丁行尾（CRLF/LF）、`nearestMatches` 反馈与模型 JSON 参数修复（`text-patch.mjs` / `tool-registry.mjs`），确认是模型幻觉传参还是工具层失配提示不足。');
+    rules.push('- **[PATCH / SCHEMA 专项]**：严格区分 `file.patch` 文本上下文失配（`text-patch.mjs` / `nearestMatches`）与 `TOOL_INVALID_INPUT` schema 校验拒绝。对于 `TOOL_INVALID_INPUT`，必须核查 `evidenceAssessment.schemaContractDiagnostics` 与 **`runtime/src/plugins/task-runner.mjs`**：(i) `:396` `parameters: tool.promptSchema ?? tool.inputSchema`（精简 `promptSchema` 可能向模型隐藏严格 `inputSchema` 的嵌套约束，或跨工具暴露了不同名字段）；(ii) `:1994-2013` `buildToolInputSchemaGuidance` 与 `:4581-4605` catch 包装已把 `allowed=[...]`、`targetPath` 与 `minimalExample` **直接追加进回传模型的 `output.message`**（SQLite `ToolInvocationCompleted` 仅记录 `ToolRegistry` 的短 `inputError`，**严禁**据此声称模型未看到 `allowed` 字段或重复提议在 `validateValue` 内联 `allowed:`）；(iii) 核对对应 `<ns>-tools.mjs` 与 `<ns>-builder.mjs` 是否存在 schema-vs-builder 别名漂移（如 `title/name/label`、`nodes/items`），以及 `presentation.patch` 是否实际通过 `...slideSchema.properties` 与 `build` 共享同一 slide schema（核实后再下结论，禁止臆断 `build` 与 `patch` 定义不同）。');
+  }
+  if (byTax.TOOL_OUTPUT_CONTRACT_ERROR || signalCodes.has('TOOL_OUTPUT_CONTRACT_ERROR')) {
+    rules.push('- **[TOOL_OUTPUT_CONTRACT 专项]**：`TOOL_OUTPUT_AFTER_EFFECT` 表示有副作用的命令**已实际执行**（`effectApplied: true`），只是序列化输出超过工具上限；严禁把它误归为输入 JSON/schema 校验失败或构建主因，并核查 `fitProcessOutputToRegistryBudget` 与 `task-runner.mjs` 的查询收敛提示是否已覆盖。');
   }
   if (signalCodes.has('MODEL_OR_TRANSPORT_FAILURE') || signalCodes.has('CONTEXT_OR_VISION_CAPABILITY_MISMATCH')) {
     rules.push('- **[MODEL / TRANSPORT / CONTEXT 专项]**：区分上游 HTTP 429/5xx/配额/连接断开（外部不可修复）与本机上下文超限压缩/视觉模型路由失配（`context-compaction.mjs`、`vision-model.mjs`，DDA 侧可改善）。');
@@ -187,13 +190,13 @@ const buildForensicsSubagentGoal = ({ bundle, symptom, deep = false }) => {
     '核心原则：',
     '1. 事实第一、首因锚定与证据门禁：优先依据证据包顶部的 `evidenceAssessment`、`firstFailureAnchor`（Patient Zero 首因锚点）、`failureStats` 与 `failureEvents`（保留每次硬失败的 taxonomy、脱敏参数、错误码、HTTP 状态、报错原文及邻接事件）追查完整因果链，严禁只停留在最后抛错点或编造日志行/文件路径/错误码/“同址/连续失败”时序。仅对缺失关键报错原文且 `digestOnlyUnrecoverable !== true` 且 `noExtraDetailInStore !== true` 的失败事件调用 `diagnostics.get_event_detail` 下钻（已具备 `errorCode`/`httpStatus`/`message`、或标记 `digestOnlyUnrecoverable: true` / `noExtraDetailInStore: true` 的事件严禁重复拉取或建议用户补采）；仅当存在 `shell.execute`/`test.execute` 失败或 `processLogs` 非空时才调用 `diagnostics.read_process_log`，纯 `WEB_NETWORK_FAILURE`/`MODEL_TRANSPORT`/`POLICY_OR_APPROVAL_DENIED` 任务严禁空查进程日志浪费轮次；若出现无配对外层失败的孤立 `ActionFailed(network.request)` 或 `failureStats.degradedFallbackCount > 0`，直接引用 `failureStats.degradedFallbacks`。若补查后 `evidenceAssessment.level` 仍为 `INSUFFICIENT`，**严禁**判定为「可代码修复」，必须判为「证据不足（待补采）」并列出缺失证据清单。',
     '2. 精准归因、口径对齐与可修复性判定：明确区分 (A) DDA Runtime 逻辑/状态机/工具/安全门禁缺陷、(B) DDA Desktop 前端/Tauri 宿主缺陷、(C) 模型服务/网络/代理/限流传输故障、(D) 审批/权限策略拦截（`POLICY_OR_APPROVAL_DENIED`），还是 (E) 目标项目自身代码/环境/依赖问题。必须在报告中对齐 `failureStats`（如 `hardFailureCount`、`actionFailedCount`、`unmatchedToolFailureCount`、`policyBlockCount`）口径。若存在 `evidenceAssessment.historicalLegacyOutcomeNote` 或 `environment.sourceDriftDetected === true`，须明确区分「旧运行版本历史落盘缺口/已修复历史问题」与「当前源码待修缺陷」。明确给出【可修复性判定】：有实证支撑属 DDA 侧可改代码解决的判为「可代码修复」；纯外部网络/代理/上游 429/5xx/配额/人工审批拒放/外部反爬或目标项目环境问题判为「不可代码修复（外部/环境问题）」；缺关键报错原文判为「证据不足（待补采）」。',
-    '3. 源码取证闭环、符号导航与版本漂移核验：先查看证据包顶部的 `toolSourceSnippets`（宿主已按 `toolSourceIndex` 与堆栈/符号动态预切片并带行号）与 `toolSourceOutlines`（函数/类行号大纲）及 `toolSourceHints`；已覆盖行段直接引用（0 轮读取），**严禁对已覆盖的相同 `startLine..endLine` 行段重复调用 `workspace.read`**；需追查上游调用方或未覆盖分支时按 `toolSourceOutlines` 与 `toolSourceIndex` 并行定向补读（每次 ≤ 160 行）。注意 `workspace.grep` 默认 `isRegex=false`（字面量匹配），含 `|` 正则交替符时必须显式传 `isRegex: true`；若返回 `truncated: true` 或 `matchCount: 0`，**严禁据此断言“当前工作区不含相关源码”**，必须改用 `workspace.read` 按路径直读核实。凡要断言“某工具未区分或未向模型返回某错误”，必须核对完整 4 节点错误传播链：(i) 入参 schema、(ii) 策略/租约校验点、(iii) 底层执行返回字段、(iv) 工具封装层的 catch/序列化返回代码行（含 `runtime/src/tool-registry.mjs` 与 `runtime/src/host/task-workspace-wiring.mjs`），严禁把当前源码已实现的修复当成缺失功能重复提议！熔断建议必须限定在「同规范化目标 + 任务总失败预算」，禁止建议按工具名全局 2 次一刀切熔断或向模型开放自由 `retry` 参数。',
+    '3. 源码取证闭环、符号导航与版本漂移核验：先查看证据包顶部的 `toolSourceSnippets`（宿主已按 `toolSourceIndex` 与堆栈/符号动态预切片并带行号）与 `toolSourceOutlines`（函数/类行号大纲）及 `toolSourceHints`；已覆盖行段直接引用（0 轮读取），**严禁对已覆盖的相同 `startLine..endLine` 行段重复调用 `workspace.read`**；需追查上游调用方或未覆盖分支时按 `toolSourceOutlines` 与 `toolSourceIndex` 并行定向补读（每次 ≤ 160 行）。注意 `workspace.grep` 默认 `isRegex=false`（字面量匹配），含 `|` 正则交替符时必须显式传 `isRegex: true`；若返回 `truncated: true` 或 `matchCount: 0`，**严禁据此断言“当前工作区不含相关源码”**，必须改用 `workspace.read` 按路径直读核实。凡要断言“某工具未区分或未向模型返回某错误”，必须核对完整 4 节点错误传播链：(i) 入参 schema（含 `promptSchema` 精简暴露）、(ii) 策略/租约校验点、(iii) 底层执行返回字段（Windows 下须核查 `restricted-windows-executor.mjs` 而非 Linux-only 的 `platform/executor.mjs`）、(iv) 工具封装层与 `task-runner.mjs` 返回给模型的 catch/序列化代码行（含 `runtime/src/tool-registry.mjs`、`runtime/src/plugins/task-runner.mjs` 与 `runtime/src/host/task-workspace-wiring.mjs`），严禁把当前源码已实现的修复当成缺失功能重复提议！熔断建议必须限定在「同规范化目标 + 任务总失败预算」，禁止建议按工具名全局 2 次一刀切熔断或向模型开放自由 `retry` 参数。',
     '4. 严守脱敏与外部交付洁净：禁止输出任何密钥、Token、Cookie、密码、Authorization 头或无关业务源码全文；保留错误码、事件序号、时间戳、命令/脱敏 URL、退出码/HTTP 状态与脱敏最小复现样本。禁止在最终报告中夹带内部子Agent调试注脚或手算字数自检行。',
     deep
       ? '5. 深度取证职责：你负责从 `firstFailureAnchor` 出发深挖 `failureEvents`、轨迹时间线、终态报错、续跑快照、进程输出日志、租约/审批记录与宿主日志（desktop/runtime），梳理完整因果链，核对上游配置/调用方，并列出需反方子Agent证伪的假设。'
       : '5. 如当前打开的工作区包含相关代码（如目标项目或 DDA 源码），优先按 `toolSourceIndex` 与 `toolSourceOutlines` 用只读 `workspace.read(startLine, endLine)` / `workspace.focus` / `workspace.grep` 核对具体文件与错误传播链；如工作区不相关则不要强行扫无关文件。',
     '6. RSI（递归自我改进）系统性演进建议：不能只停留在「这次单点 Bug 怎么修」，还必须区分【单次问题修复】与【防同类问题复发的系统性 RSI 改进】。结合证据包中的 `rsiSuggestions`（已按 `taxonomy` 精确路由），从 6 个维度中精选最相关的 2~4 条可执行建议（写明维度、目标改造面、具体改法与最小验证探针）：(1) Harness 护栏/容错；(2) Prompt / Workflow 策略；(3) 工具契约与可观测性；(4) 验证门禁与回归用例；(5) Skill / Memory 经验沉淀（人工审核启用）；(6) Offloop / 进化候选方向（只读建议，人工 PR 闸）。',
-    '7. 手打友好短结论与严格连续编号：必须严格按 `## 1.` ~ `## 6.` 连续编号（不得跳号），末尾输出独立的 `## 最终结论（手打速记版）`（**必须与第 3 节可修复性判定严格一致**）：先明确标注「可代码修复」「不可代码修复（外部/环境问题）」或「证据不足（待补采）」；然后给出两段极简电报体速记：①【手打定位结论】（严格 < 50 字，单句电报体，不含路径/长 ID/时间戳）；②【手打 RSI 改进】（严格 ≤ 50 字，单句电报体，不含路径/长 ID/时间戳）。',
+    '7. 手打友好短结论与严格连续编号：必须严格按 `## 1.` ~ `## 6.` 连续编号（不得跳号），末尾输出独立的 `## 最终结论（手打速记版）`（**必须与第 3 节可修复性判定严格一致**）：先明确标注「可代码修复」「不可代码修复（外部/环境问题）」或「证据不足（待补采）」；然后给出两段极简电报体速记：①【手打定位结论】（总字符数含英文/数字/空格严格 < 50 字，单句电报体，不含路径/长 ID/时间戳；若 `failureStats.byTaxonomy` 含 ≥2 类失败，必须按占比优先写「主因×N+次因×M」，严禁丢弃占比最高的主因而只写末尾 1 次次因）；②【手打 RSI 改进】（总字符数含英文/数字/空格严格 ≤ 50 字，单句电报体，不含路径/长 ID/时间戳）。',
     '8. 出厂前 95 分自检（Pre-Output Check，严禁把自检过程输出到报告）：(a) 是否从 `firstFailureAnchor` 追到真正根因而非仅报最后异常点？(b) 每个反引号文件路径、行号范围与函数名是否均来自实际读取或 `toolSourceSnippets`/`toolSourceOutlines`？(c) 第 3 节「可修复性判定」与末尾「问题性质/手打定位结论/手打 RSI 改进」是否口径完全一致？(d) 若存在 `sourceDriftDetected` 是否区分历史旧版与当前源码、且未重复提议已存在能力？(e) 是否包含「已排除的替代假设」、脱敏最小复现样本与带 `最小验证探针` 的 RSI 条目？',
     ...(playbook ? ['', playbook] : []),
     '',
@@ -235,8 +238,8 @@ const buildForensicsSubagentGoal = ({ bundle, symptom, deep = false }) => {
     '',
     '## 最终结论（手打速记版）',
     '- **问题性质**：<可代码修复（说明属 DDA Runtime/Desktop 缺陷，或外部触发+DDA侧可修） / 不可代码修复（说明属网络/代理/上游429限流/配额/环境等外部问题） / 证据不足（待补采原始失败事件）>',
-    '- **手打定位结论**（严格 < 50 字，单句电报体，不含路径/threadId/runId/UUID 与时间戳，只留模块或短文件名+错误码+根因）：<极简手打定位句；若不可代码修复则写“无需改代码：<极简外部原因与重试/切换建议>”>',
-    '- **手打 RSI 改进**（严格 ≤ 50 字，单句电报体，不含路径/threadId/runId/UUID 与时间戳，只留目标模块/层面+系统性改法+验证点）：<极简手打 RSI 改进指令，方便直接输入给开发/AI 落地改进；若确实无系统性改进入口则写“无需 RSI 改造：<简短原因>”>',
+    '- **手打定位结论**（总字符数含英文/数字/空格严格 < 50 字，单句电报体，不含路径/threadId/runId/UUID 与时间戳，只留模块或短文件名+错误码+根因）：<极简手打定位句；若不可代码修复则写“无需改代码：<极简外部原因与重试/切换建议>”>',
+    '- **手打 RSI 改进**（总字符数含英文/数字/空格严格 ≤ 50 字，单句电报体，不含路径/threadId/runId/UUID 与时间戳，只留目标模块/层面+系统性改法+验证点）：<极简手打 RSI 改进指令，方便直接输入给开发/AI 落地改进；若确实无系统性改进入口则写“无需 RSI 改造：<简短原因>”>',
     '```',
     '',
     '以下是由宿主预先采集并已脱敏的本地任务诊断证据包（JSON，核心 `evidenceAssessment` / `failureStats` / `failureEvents` / `toolSourceIndex` 已置顶保真）：',
@@ -267,10 +270,10 @@ const buildCorrelatorSubagentGoal = ({ bundle, symptom }) => {
     '你是「DDA 代码与替代假设排查子Agent」（严格只读）。',
     '你的职责是从反方视角与代码视角交叉核验目标任务的失败原因：',
     '1. 优先依据下方的结构化证据摘要（`environment` / `evidenceAssessment` / `firstFailureAnchor` / `failureStats` / `failureEvents` / `toolSourceIndex` / `toolSourceHints` / `toolSourceSnippets` / `toolSourceOutlines`）：若 `toolSourceSnippets` 已包含目标传播链行段，直接引用行号核验（0 轮读取），**严禁重复调用 `workspace.read` 读取已预切片行段**；仅对未覆盖分支按 `toolSourceHints` 与 `toolSourceOutlines` 并行补读（每文件 1 次、每次 ≤ 160 行）；使用 `|` 正则交替符调用 `workspace.grep` 时显式传 `isRegex: true`；仅对缺失错误详情且 `digestOnlyUnrecoverable !== true` 且 `noExtraDetailInStore !== true` 的失败事件调用 `diagnostics.get_event_detail` 下钻，无 shell/test 失败时不要空查 `diagnostics.read_process_log`；若 `workspace.grep` 返回 `truncated: true` 或 0 命中（注意默认 `isRegex=false`），**严禁据此断言“工作区不含源码”**，必须改用 `workspace.read` 直读路径确认。',
-    '2. 源码取证必须核对完整 4 节点错误传播链（schema -> 策略/租约校验 -> 底层执行输出 -> 工具层 catch/返回序列化，务必核对 `runtime/src/tool-registry.mjs` 与 `runtime/src/host/task-workspace-wiring.mjs`），不得仅凭旧版历史轨迹缺字段就断言当前源码未修复或工具吞错；若 `environment.sourceDriftDetected === true`，务必逐项核实哪些故障是“旧版已修复历史问题”、哪些是“当前源码仍残留的未覆盖漏口”。',
+    '2. 源码取证必须核对完整 4 节点错误传播链（schema / `promptSchema` 暴露 -> 策略/租约校验 -> 底层执行输出[Windows 下为 `restricted-windows-executor.mjs`，非 Linux-only `platform/executor.mjs`] -> 工具层及 `task-runner.mjs` 回传模型前的 catch/序列化，务必核对 `runtime/src/tool-registry.mjs`、`runtime/src/plugins/task-runner.mjs` 与 `runtime/src/host/task-workspace-wiring.mjs`），不得仅凭旧版历史轨迹缺字段或 SQLite 原始短报错就断言当前源码未修复或未向模型返回 `allowedKeys`；若 `environment.sourceDriftDetected === true`，务必逐项核实哪些故障是“旧版已修复历史问题”、哪些是“当前源码仍残留的未覆盖漏口”。',
     '3. 主动提出并核查 1-2 个最容易被忽略的替代假设（例如：并发会话状态串扰、Windows 路径/编码/权限差异、多站点共性失败背后的本机代理未透传/DNS/TLS/默认超时偏短、部分失败缺底层 causeCode 是否属历史旧构建轨迹、同 URL 重复失败暴露的熔断或反馈误导、模型流式超时/429 限流、工作区缓存/锁冲突、受控策略拦截 `POLICY_OR_APPROVAL_DENIED` 与真实故障混淆、前端与 runtime 协议失配、或历史 checkpoint 脏状态）。',
     '4. 证据门禁与建议护栏：若 `evidenceAssessment.level === "INSUFFICIENT"` 且下钻后仍缺原始报错文本，必须明确标注「证据不足（待补采）」不得断言「可代码修复」；给出熔断建议时必须限定为同规范化目标 + 任务失败预算，避免按工具名一刀切熔断或暴露自由 `retry` 参数。',
-    '5. 输出精炼的增量交叉核验结论（300~650 字，直接以紧凑分项列表开头，**严禁再写 `## 交叉核验` 二级标题**、严禁宽表格、严禁重复整篇报告或再输出独立的 `## 最终结论` 章节或重复的手打短句行）：确认或修正主因、明确核验该问题属于「可代码修复」「历史旧版缺陷（当前源码已修复）」「不可代码修复（外部/网络/限流/环境问题）」还是「证据不足（待补采）」，给出精确的文件/符号定位、最小复现步骤与修复建议；并从架构与防复发视角补充 1-2 条高杠杆 RSI（递归自我改进）演进建议（区分单点修复与系统性自改进）。若源码核验发现离线初筛或常见结论需要修正，请按需输出以下结构化校准行（供宿主合流阶段统一回填第 3 节与末尾手打速记，严禁超长）：\n- **建议可修复性校准**：<可代码修复（...） / 不可代码修复（...） / 证据不足（...）>\n- **建议手打定位校准**：<< 50 字单句电报体定位结论>\n- **建议手打 RSI 校准**：<≤ 50 字单句电报体改进建议>',
+    '5. 输出精炼的增量交叉核验结论（300~650 字，直接以紧凑分项列表开头，**严禁再写 `## 交叉核验` 二级标题**、严禁宽表格、严禁重复整篇报告或再输出独立的 `## 最终结论` 章节或重复的手打短句行）：确认或修正主因、明确核验该问题属于「可代码修复」「历史旧版缺陷（当前源码已修复）」「不可代码修复（外部/网络/限流/环境问题）」还是「证据不足（待补采）」，给出精确的文件/符号定位、最小复现步骤与修复建议；并从架构与防复发视角补充 1-2 条高杠杆 RSI（递归自我改进）演进建议（区分单点修复与系统性自改进）。仅当源码核验发现离线初筛或主结论存在错误、遗漏或极性冲突时，才按需输出以下结构化校准行（供宿主合流阶段统一回填第 3 节与末尾手打速记；手打定位总字符数含英文/数字/空格必须 < 50 且句意完整，严禁超长截断）：\n- **建议可修复性校准**：<可代码修复（...） / 不可代码修复（...） / 证据不足（...）>\n- **建议手打定位校准**：<总字符数 < 50 字完整单句电报体定位结论>\n- **建议手打 RSI 校准**：<总字符数 ≤ 50 字完整单句电报体改进建议>',
     ...(playbook ? ['', playbook] : []),
     ...(symptom ? ['', `用户补充现场现象：${symptom}`] : []),
     '',
@@ -324,7 +327,22 @@ const compactCalibrationNote = (raw, maxChars = 50) => {
     .replace(/\s*([，。；：、（）])\s*/gu, '$1')
     .trim();
   if (!clean) return '';
-  return clean.length <= maxChars ? clean : `${clean.slice(0, Math.max(1, maxChars - 1))}…`;
+  if (clean.length <= maxChars) return clean;
+  const withoutTrailingParen = clean.replace(/\s*[（(][^）)]*[）)]\s*$/u, '').trim();
+  if (withoutTrailingParen && withoutTrailingParen.length <= maxChars) return withoutTrailingParen;
+  const prefix = clean.slice(0, maxChars);
+  const clauseIdx = Math.max(
+    prefix.lastIndexOf('；'),
+    prefix.lastIndexOf(';'),
+    prefix.lastIndexOf('，'),
+    prefix.lastIndexOf(','),
+    prefix.lastIndexOf('。')
+  );
+  if (clauseIdx >= Math.floor(maxChars * 0.55)) {
+    const clause = clean.slice(0, clauseIdx).trim();
+    if (clause) return clause;
+  }
+  return `${clean.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 };
 
 const extractCorrelatorCalibrations = (rawSummary) => {
@@ -411,7 +429,13 @@ const synthesizeDeepHandoffReport = ({ bundle, forensicsSummary, correlatorSumma
       finalBlock = finalBlock.replace(/^(- \*\*问题性质\*\*[：:]\s*)(.+)$/mu, `$1${calibrations.fixability}`);
     }
     if (calibrations.rootCause) {
-      finalBlock = finalBlock.replace(/^(- \*\*手打定位结论\*\*(?:（[^）]*）)?[：:]\s*)(.+)$/mu, `$1${calibrations.rootCause}`);
+      const rootLineRe = /^(- \*\*手打定位结论\*\*(?:（[^）]*）)?[：:]\s*)(.+)$/mu;
+      const existingRoot = rootLineRe.exec(finalBlock)?.[2]?.trim() ?? '';
+      const existingIsComplete = Boolean(existingRoot) && existingRoot.length < 50 && !existingRoot.endsWith('…');
+      const skipTruncatedOverwrite = !calibrations.fixability && existingIsComplete && calibrations.rootCause.endsWith('…');
+      if (!skipTruncatedOverwrite) {
+        finalBlock = finalBlock.replace(rootLineRe, `$1${calibrations.rootCause}`);
+      }
     }
     if (calibratedRsi) {
       const rsiLineRe = /^(- \*\*手打\s*RSI\s*改进\*\*(?:（[^）]*）)?[：:]\s*)(.+)$/mu;

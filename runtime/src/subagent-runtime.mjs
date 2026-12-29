@@ -14,6 +14,7 @@ import { ReadonlyWorkspace } from './plugins/workspace-readonly.mjs';
 import { cordisPlugin } from './plugins/cordis-plugin.mjs';
 import { resolveModelMaxConcurrency } from './model-concurrency-gate.mjs';
 import { resolveModelReasoningEffort } from './model-config.mjs';
+import { parseQualifiedModelRef } from './model-context-limits.mjs';
 import { MODEL_USAGE_WRAPPED, withModelUsage } from './model-usage.mjs';
 import { cacheDigest } from './prompt-cache.mjs';
 import { DEFAULT_RELEASE_CHANNEL } from './release-channel.mjs';
@@ -449,6 +450,28 @@ export function selectSubagentModelEntry(modelConfig, { tier = 'default', modelI
   if (requestedId) {
     const exact = models.find((m) => m.modelId === requestedId || m.id === requestedId || m.model === requestedId);
     if (exact) return exact;
+    const ref = parseQualifiedModelRef(requestedId);
+    if (ref.providerId && Array.isArray(modelConfig?.providers)) {
+      const providerEntry = modelConfig.providers.find((entry) => entry && entry.id === ref.providerId && entry.enabled !== false);
+      if (providerEntry) {
+        const effortMatch = resolveModelReasoningEffort({
+          modelId: requestedId,
+          efforts: modelConfig.modelReasoningEfforts
+        });
+        return {
+          modelId: requestedId,
+          provider: providerEntry.provider,
+          ...(providerEntry.protocol ? { protocol: providerEntry.protocol } : {}),
+          model: ref.modelId,
+          ...(providerEntry.baseURL ? { baseURL: providerEntry.baseURL } : {}),
+          ...(providerEntry.endpoint ? { endpoint: providerEntry.endpoint } : {}),
+          ...(providerEntry.apiKeyEnv ? { apiKeyEnv: providerEntry.apiKeyEnv } : {}),
+          ...(providerEntry.headers ? { headers: providerEntry.headers } : {}),
+          ...(providerEntry.sessionHeader ? { sessionHeader: providerEntry.sessionHeader } : {}),
+          ...(effortMatch.source === 'configured' ? { reasoningEffort: effortMatch.effort } : {})
+        };
+      }
+    }
     if (modelConfig && typeof modelConfig === 'object' && modelConfig.provider) {
       const matchesActive = typeof modelConfig.model === 'string' && modelConfig.model.trim() === requestedId;
       const matchesCatalog = Array.isArray(modelConfig.providerModelCatalogs)
@@ -1187,14 +1210,21 @@ export function createSubagentCoordinator({
     let releaseBatchSlot;
     let releaseCoordinatorSlot;
     let budgetExceeded = false;
-    const quotaTaskId = `subagent:${session.id}`;
-    controlKernel?.registerTaskQuota?.(quotaTaskId, {
+    const sessionQuotaTaskId = `subagent:${session.id}`;
+    const quotaTaskId = `subagent:${session.id}:t${session.turn}`;
+    controlKernel?.registerTaskQuota?.(sessionQuotaTaskId, {
       parentTaskId: 'root',
       scopeId: session.id,
-      maxTurns: Number.isInteger(maxToolRounds) && maxToolRounds > 0 ? maxToolRounds : Infinity,
+      maxTurns: Infinity,
       maxTokens: Number.isInteger(batchBudget?.maxTotalTokens) && batchBudget.maxTotalTokens > 0
         ? batchBudget.maxTotalTokens
         : Infinity
+    });
+    controlKernel?.registerTaskQuota?.(quotaTaskId, {
+      parentTaskId: sessionQuotaTaskId,
+      scopeId: session.id,
+      maxTurns: Number.isInteger(maxToolRounds) && maxToolRounds > 0 ? maxToolRounds : Infinity,
+      maxTokens: Infinity
     });
     const testReceipts = [];
     let turnToolCalls = 0;
@@ -1275,9 +1305,14 @@ export function createSubagentCoordinator({
             controlKernel.consumeQuota(quotaTaskId, { tokens: deltaTokens });
           } catch (quotaErr) {
             if (quotaErr?.code === 'SAFETY_QUOTA_EXCEEDED') {
-              budgetExceeded = true;
-              if (batchBudget) batchBudget.exceeded = true;
-              session.controller.abort(new Error('SUBAGENT_TOKEN_BUDGET_EXCEEDED'));
+              const isTurnsBreach = String(quotaErr?.message ?? '').includes('TURNS:');
+              if (!isTurnsBreach) {
+                budgetExceeded = true;
+                if (batchBudget) batchBudget.exceeded = true;
+                session.controller.abort(new Error('SUBAGENT_TOKEN_BUDGET_EXCEEDED'));
+              } else {
+                session.controller.abort(new Error('SUBAGENT_TURN_BUDGET_EXCEEDED'));
+              }
             }
           }
         }
@@ -1397,8 +1432,13 @@ export function createSubagentCoordinator({
                 controlKernel.consumeQuota(quotaTaskId, { turns: turnLastRound - prevRound });
               } catch (quotaErr) {
                 if (quotaErr?.code === 'SAFETY_QUOTA_EXCEEDED') {
-                  budgetExceeded = true;
-                  session.controller.abort(new Error('SUBAGENT_TOKEN_BUDGET_EXCEEDED'));
+                  const isTurnsBreach = String(quotaErr?.message ?? '').includes('TURNS:');
+                  if (!isTurnsBreach) {
+                    budgetExceeded = true;
+                    session.controller.abort(new Error('SUBAGENT_TOKEN_BUDGET_EXCEEDED'));
+                  } else {
+                    session.controller.abort(new Error('SUBAGENT_TURN_BUDGET_EXCEEDED'));
+                  }
                 }
               }
             }

@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createTaskCancelRegistry } from '../../runtime/src/task-cancel-registry.mjs';
 import { buildRuntimeEnv, redactText } from '../../runtime/src/platform/environment-policy.mjs';
+import { syncProcessEnvFromWindowsRegistry } from '../../runtime/src/platform/windows-env.mjs';
 import { createPlatformPaths, directoryPermission, ensurePlatformDirs } from '../../runtime/src/platform/paths.mjs';
 import { detectCliHost, releaseChannelForPolicy, resolvePlatformIdentity } from '../../runtime/src/platform/platform-identity.mjs';
 import { createProcessSupervisor, reclaimRecordedProcesses } from '../../runtime/src/platform/process-supervisor.mjs';
@@ -15,7 +16,8 @@ import { parseCli } from './parse-args.mjs';
 import { classifyStatefulEvent } from './event-classification.mjs';
 import { checkNodeVersion } from './node-check.mjs';
 import { ledgerPath, readOutcomeLedger, recordUnknownOutcome } from './outcome-ledger.mjs';
-import { formatHumanCommandResult, humanEventLine, isRuntimeEvent } from './render.mjs';
+import { formatHumanCommandResult, humanEventLine, isRuntimeEvent, isSilentHumanEvent } from './render.mjs';
+import { runRepl } from './repl.mjs';
 import { runRuntimeCommand } from './runtime-bridge.mjs';
 import { resolveWorkspace } from './workspace.mjs';
 import { readStdinText, resolveTaskPrompt } from './resolve-prompt.mjs';
@@ -25,8 +27,8 @@ const RUNTIME_ENTRY = join(HERE, '../../runtime/src/index.mjs');
 const CLI_VERSION = '0.1.0';
 const PROTOCOL_VERSION = '1.0';
 const COMMANDS = new Set([
-  'health', 'task', 'thread', 'thread-events', 'recovery', 'tools',
-  'cancel', 'memory', 'skill', 'council', 'connector', 'schedule', 'git-audit', 'diagnose', 'execution-state',
+  'health', 'task', 'repl', 'chat', 'thread', 'thread-events', 'recovery', 'tools',
+  'cancel', 'memory', 'skill', 'council', 'connector', 'schedule', 'superagent', 'bothub', 'wechat', 'provider', 'git-audit', 'diagnose', 'execution-state',
   'harness-events', 'model-profile', 'plugin',
   'support-info', 'support-bundle', 'dashboard', 'metrics', 'capacity', 'migrate-data'
 ]);
@@ -38,6 +40,10 @@ const SUBCOMMANDS = Object.freeze({
   council: new Set(['list', 'get', 'create', 'update', 'delete']),
   connector: new Set(['list', 'get', 'templates', 'create', 'add', 'update', 'delete', 'enable', 'disable', 'test', 'set-secret', 'clear-secret']),
   schedule: new Set(['list', 'get', 'create', 'add', 'update', 'delete', 'enable', 'disable', 'run-due', 'daemon']),
+  superagent: new Set(['status', 'config', 'update-config', 'submit', 'ingest', 'tickets', 'ticket', 'threads', 'decisions', 'adopt', 'discard', 'stop', 'watchdog', 'poll-channels', 'tick', 'daemon']),
+  bothub: new Set(['status', 'config', 'update-config', 'bots', 'bot-upsert', 'bot-add', 'bot-delete', 'bot-memory-add', 'bot-memories', 'rooms', 'room-create', 'room-get', 'room', 'room-update', 'invite', 'send', 'message', 'teach', 'routines', 'routine-run', 'spaces', 'space-upsert', 'pact', 'checkins', 'approve', 'reject', 'poll-external']),
+  wechat: new Set(['status', 'login', 'logout', 'qr-start', 'qr-poll', 'config', 'update', 'enable', 'disable', 'poll-once', 'reply', 'send', 'daemon']),
+  provider: new Set(['list', 'get', 'presets', 'templates', 'add', 'create', 'update', 'remove', 'delete', 'use', 'activate', 'enable', 'disable']),
   'git-audit': new Set(['list', 'snapshot', 'export', 'verify']),
   'execution-state': new Set(['list', 'get', 'cancel-approval']),
   'harness-events': new Set(['summary', 'list', 'verify']),
@@ -46,15 +52,20 @@ const SUBCOMMANDS = Object.freeze({
 });
 const SUBCOMMAND_ALIASES = Object.freeze({
   memory: Object.freeze({ add: 'propose', deprecate: 'retract' }),
+  superagent: Object.freeze({ ingest: 'submit', ticket: 'ticket-get' }),
+  bothub: Object.freeze({ message: 'send', room: 'room-get', 'bot-add': 'bot-upsert' }),
+  wechat: Object.freeze({ config: 'update' }),
+  provider: Object.freeze({ templates: 'presets', create: 'add', delete: 'remove', activate: 'use' }),
   'model-profile': Object.freeze({ evaluate: 'rank' }),
   plugin: Object.freeze({ status: 'list' })
 });
 
-const HELP = `dda <command> [subcommand] [options]
+const HELP = `dda [command] [subcommand] [options]
 
 命令：
   health                         检查 runtime、配置和数据目录
-  task --workspace PATH --prompt TEXT | --prompt-file PATH [--model ID] [--vision-model ID] [--reasoning-effort auto|off|low|medium|high|max]
+  repl [--workspace PATH | --unbound-project] [--thread-id ID] [--model ID] [--stream]  进入交互式多轮会话（交互终端直接运行 dda 默认进入；chat / --repl / --interactive / -i 同义）
+  task --workspace PATH --prompt TEXT | --prompt-file PATH [--provider-id ID] [--model ID|PROVIDER::MODEL] [--vision-model ID] [--reasoning-effort auto|off|low|medium|high|max]
   thread list|get|create|fork
   thread-events --thread-id ID [--limit N] [--before CURSOR]
   cancel [request --run-id ID [--reason TEXT] | list]
@@ -65,6 +76,10 @@ const HELP = `dda <command> [subcommand] [options]
   council list|get|create|update|delete [--council-id ID] [--name NAME] [--experts JSON|--experts-file PATH]
   connector list|get|templates|add|update|delete|enable|disable|test|set-secret|clear-secret [--connector-id ID]
   schedule list|get|create|update|delete|enable|disable|run-due|daemon [--schedule-id ID] [--schedule-kind daily|weekly|interval|once|cron]
+  superagent status|config|update-config|submit|tickets|ticket|threads|decisions|adopt|discard|stop|watchdog|poll-channels|tick|daemon [--ticket-id ID] [--thread-key KEY]
+  bothub status|bots|bot-upsert|rooms|room-create|room-get|invite|send|teach|routines|routine-run|spaces|space-upsert|pact|checkins|approve|reject [--room-id ID] [--bot-ids LIST]
+  wechat status|login|logout|config|enable|disable|send|daemon [--workspace PATH] [--thread-mode reuse_thread|new_thread|superagent|bothub] [--remote-approval true|false] [--image PATH]
+  provider list|get|presets|add|update|use|enable|disable|remove [--provider-id ID] [--preset NAME] [--set-active]
   git-audit list|snapshot|export|verify [--run-id ID] [--workspace PATH]
   diagnose (--thread-id ID | --run-id ID | --title TEXT [--full]) | --rsi-summary [--limit N] | --list-errors
   execution-state list|get|cancel-approval [--record-type TYPE] [--record-id ID]
@@ -168,6 +183,28 @@ export async function providerKeyNames(configPath, env = {}) {
   if (decisionRouteIsDefault || decisionApiKeyEnv === DEFAULT_DECISION_KEY_ENV) names.push(DEFAULT_DECISION_KEY_ENV);
   if (decisionApiKeyEnv) names.push(decisionApiKeyEnv);
 
+  // Multi-provider entries name their own credential variable (or default by provider).
+  if (Array.isArray(fileConfig.providers)) {
+    for (const entry of fileConfig.providers) {
+      if (!entry || entry.enabled === false) continue;
+      if (typeof entry.apiKeyEnv === 'string' && entry.apiKeyEnv.trim()) {
+        names.push(entry.apiKeyEnv.trim());
+      } else if (entry.provider === 'anthropic') {
+        names.push('ANTHROPIC_API_KEY');
+      } else if (entry.provider === 'deepseek') {
+        names.push('DEEPSEEK_API_KEY');
+      } else if (entry.provider === 'openai' || entry.provider === 'openai-responses') {
+        names.push('OPENAI_API_KEY');
+      }
+    }
+  }
+
+  // Optional image generation model credential.
+  if (fileConfig.imageGeneration && typeof fileConfig.imageGeneration === 'object'
+    && typeof fileConfig.imageGeneration.apiKeyEnv === 'string' && fileConfig.imageGeneration.apiKeyEnv.trim()) {
+    names.push(fileConfig.imageGeneration.apiKeyEnv.trim());
+  }
+
   // Registry entries name their own credential variable.
   if (Array.isArray(fileConfig.models)) {
     for (const model of fileConfig.models) {
@@ -267,6 +304,14 @@ export async function main(argv, io = {}) {
     return exitCodeForError(code);
   };
 
+  const defaultInteractiveRepl = Boolean(stdin?.isTTY) && isTTY;
+  if (
+    parsed.command === 'chat'
+    || (!parsed.command && !parsed.options.help && !parsed.options.version
+      && (parsed.options.repl || parsed.options.interactive || defaultInteractiveRepl))
+  ) {
+    parsed.command = 'repl';
+  }
   if (parsed.options.help || parsed.command === 'help' || (!parsed.command && !parsed.options.version)) {
     stdout.write(HELP);
     return EXIT.SUCCESS;
@@ -316,13 +361,73 @@ export async function main(argv, io = {}) {
   }
 
   const executionMode = 'CONTROLLED';
+  const prepareChildEnv = async (opts = parsed.options) => {
+    const effectiveEnv = io.env === undefined && host === 'windows-cli'
+      ? await (async () => {
+          const mergedEnv = { ...env };
+          await syncProcessEnvFromWindowsRegistry({ env: mergedEnv }).catch(() => {});
+          return mergedEnv;
+        })()
+      : env;
+    const configPath = opts.config ?? (effectiveEnv.DDA_MODEL_CONFIG?.trim() || undefined);
+    const connectorsConfigPath = opts.connectorsConfig ?? (effectiveEnv.DDA_CONNECTORS_CONFIG?.trim() || paths.connectorsConfigPath());
+    const [modelKeys, connKeys] = await Promise.all([
+      providerKeyNames(configPath ?? paths.modelConfigPath(), effectiveEnv),
+      connectorKeyNames(connectorsConfigPath)
+    ]);
+    const keyNames = [...new Set([...modelKeys, ...connKeys, ...(effectiveEnv.DDA_WECHAT_BOT_TOKEN ? ['DDA_WECHAT_BOT_TOKEN'] : [])])];
+    const nextEnv = buildRuntimeEnv(effectiveEnv, { extraKeys: keyNames });
+    if (io.env !== undefined) {
+      nextEnv.DDA_DISABLE_SYSTEM_ENV_REFRESH ??= '1';
+    }
+    nextEnv.DDA_PLATFORM = host;
+    nextEnv.DDA_RELEASE_CHANNEL = releaseChannelForPolicy('CONTROLLED');
+    nextEnv.DDA_DATA_DIR = paths.dataDir();
+    delete nextEnv.DDA_BAKED_RELEASE_CHANNEL;
+    if (configPath) nextEnv.DDA_MODEL_CONFIG = configPath;
+    if (opts.connectorsConfig) nextEnv.DDA_CONNECTORS_CONFIG = opts.connectorsConfig;
+    if (opts.wechatConfig) nextEnv.DDA_WECHAT_CONFIG = opts.wechatConfig;
+    return nextEnv;
+  };
+
+  if (parsed.command === 'repl') {
+    if (parsed.subcommand !== undefined) return reportError('ARGUMENT_INVALID');
+    return runRepl({
+      parsed,
+      io,
+      stdout,
+      stderr,
+      stdin,
+      env,
+      host,
+      paths,
+      outcomeLedger,
+      isTTY,
+      stdoutIsTTY,
+      approvalTTY,
+      stderrColor,
+      stdoutColor,
+      terminalWidth,
+      format,
+      reportError,
+      emitJson,
+      prepareChildEnv,
+      runtimeEntry: RUNTIME_ENTRY,
+      runCliCommand: (subArgv, subIo) => main(subArgv, subIo)
+    });
+  }
+
   let workspace;
   if (parsed.command === 'task' || parsed.command === 'tools' || (parsed.command === 'thread' && parsed.subcommand === 'create')) {
-    if (!parsed.options.workspace) return reportError(parsed.command === 'task' ? 'ARGUMENT_INVALID' : 'WORKSPACE_NOT_FOUND');
-    try {
-      workspace = resolveWorkspace(parsed.options.workspace, host);
-    } catch (error) {
-      return reportError(error.code ?? 'WORKSPACE_NOT_FOUND');
+    if (!parsed.options.workspace && !(parsed.command === 'task' && parsed.options.unboundProject)) {
+      return reportError(parsed.command === 'task' ? 'ARGUMENT_INVALID' : 'WORKSPACE_NOT_FOUND');
+    }
+    if (parsed.options.workspace) {
+      try {
+        workspace = resolveWorkspace(parsed.options.workspace, host);
+      } catch (error) {
+        return reportError(error.code ?? 'WORKSPACE_NOT_FOUND');
+      }
     }
   } else if (parsed.options.workspace) {
     try {
@@ -371,26 +476,17 @@ export async function main(argv, io = {}) {
     if (approvalMode === 'jsonl' && !io.approvalInput) return reportError('APPROVAL_UNAVAILABLE');
   }
 
-  const configPath = parsed.options.config ?? (env.DDA_MODEL_CONFIG?.trim() || undefined);
-  const connectorsConfigPath = parsed.options.connectorsConfig ?? (env.DDA_CONNECTORS_CONFIG?.trim() || paths.connectorsConfigPath());
-  const [modelKeys, connKeys] = await Promise.all([
-    providerKeyNames(configPath ?? paths.modelConfigPath(), env),
-    connectorKeyNames(connectorsConfigPath)
-  ]);
-  const keyNames = [...new Set([...modelKeys, ...connKeys])];
-  const childEnv = buildRuntimeEnv(env, { extraKeys: keyNames });
-  childEnv.DDA_PLATFORM = host;
-  childEnv.DDA_RELEASE_CHANNEL = releaseChannelForPolicy('CONTROLLED');
-  childEnv.DDA_DATA_DIR = paths.dataDir();
-  delete childEnv.DDA_BAKED_RELEASE_CHANNEL;
-  if (configPath) childEnv.DDA_MODEL_CONFIG = configPath;
-  if (parsed.options.connectorsConfig) childEnv.DDA_CONNECTORS_CONFIG = parsed.options.connectorsConfig;
+  const childEnv = await prepareChildEnv(parsed.options);
+  const configPath = parsed.options.config ?? (childEnv.DDA_MODEL_CONFIG?.trim() || undefined);
 
   const runtimeArgs = [];
   if (parsed.subcommand && SUBCOMMANDS[parsed.command]) {
     runtimeArgs.push(SUBCOMMAND_ALIASES[parsed.command]?.[parsed.subcommand] ?? parsed.subcommand);
   }
   if (workspace) runtimeArgs.push('--workspace', workspace);
+  else if (parsed.command === 'task' && parsed.options.unboundProject) {
+    runtimeArgs.push('--workspace', '', '--defer-workspace');
+  }
   if (taskPrompt && parsed.options.promptFile && taskPrompt.length > 8000) {
     runtimeArgs.push('--prompt-file', resolve(parsed.options.promptFile));
   } else if (taskPrompt) {
@@ -399,6 +495,14 @@ export async function main(argv, io = {}) {
     runtimeArgs.push('--prompt', parsed.options.prompt);
   }
   if (parsed.command === 'task') runtimeArgs.push('--execution-mode', executionMode, '--events', 'stdout');
+  if (parsed.options.providerId) runtimeArgs.push('--provider-id', parsed.options.providerId);
+  if (parsed.options.provider) runtimeArgs.push('--provider', parsed.options.provider);
+  if (parsed.options.protocol) runtimeArgs.push('--protocol', parsed.options.protocol);
+  if (parsed.options.preset) runtimeArgs.push('--preset', parsed.options.preset);
+  if (parsed.options.endpoint) runtimeArgs.push('--endpoint', parsed.options.endpoint);
+  if (parsed.options.apiKeyEnv) runtimeArgs.push('--api-key-env', parsed.options.apiKeyEnv);
+  if (parsed.options.sessionHeader) runtimeArgs.push('--session-header', parsed.options.sessionHeader);
+  if (parsed.options.setActive) runtimeArgs.push('--set-active');
   if (parsed.options.model) runtimeArgs.push('--model', parsed.options.model);
   if (parsed.options.visionModel) runtimeArgs.push('--vision-model', parsed.options.visionModel);
   if (parsed.options.reasoningEffort) runtimeArgs.push('--reasoning-effort', parsed.options.reasoningEffort);
@@ -487,6 +591,70 @@ export async function main(argv, io = {}) {
   if (parsed.options.catchUpPolicy) runtimeArgs.push('--catch-up-policy', parsed.options.catchUpPolicy);
   if (parsed.options.schedulesPath) runtimeArgs.push('--schedules-path', parsed.options.schedulesPath);
   if (parsed.options.intervalMs) runtimeArgs.push('--interval-ms', parsed.options.intervalMs);
+  if (parsed.options.qrcode) runtimeArgs.push('--qrcode', parsed.options.qrcode);
+  if (parsed.options.toUserId) runtimeArgs.push('--to-user-id', parsed.options.toUserId);
+  if (parsed.options.contextToken) runtimeArgs.push('--context-token', parsed.options.contextToken);
+  if (parsed.options.allowedUsers) runtimeArgs.push('--allowed-users', parsed.options.allowedUsers);
+  if (parsed.options.remoteApproval !== undefined) runtimeArgs.push('--remote-approval', parsed.options.remoteApproval);
+  if (parsed.options.image) runtimeArgs.push('--image', parsed.options.image);
+  if (parsed.options.wechatConfig) runtimeArgs.push('--wechat-config', parsed.options.wechatConfig);
+  if (parsed.options.messageKey) runtimeArgs.push('--message-key', parsed.options.messageKey);
+  if (parsed.options.pollerOwner) runtimeArgs.push('--poller-owner', parsed.options.pollerOwner);
+  if (parsed.options.text) runtimeArgs.push('--text', parsed.options.text);
+  if (parsed.options.error) runtimeArgs.push('--error', parsed.options.error);
+  if (parsed.options.ticketId) runtimeArgs.push('--ticket-id', parsed.options.ticketId);
+  if (parsed.options.threadKey) runtimeArgs.push('--thread-key', parsed.options.threadKey);
+  if (parsed.options.channel) runtimeArgs.push('--channel', parsed.options.channel);
+  if (parsed.options.actor) runtimeArgs.push('--actor', parsed.options.actor);
+  if (parsed.options.conversationId) runtimeArgs.push('--conversation-id', parsed.options.conversationId);
+  if (parsed.options.routerModel) runtimeArgs.push('--router-model', parsed.options.routerModel);
+  if (parsed.options.workerModel) runtimeArgs.push('--worker-model', parsed.options.workerModel);
+  if (parsed.options.maxWorkers) runtimeArgs.push('--max-workers', parsed.options.maxWorkers);
+  if (parsed.options.isolationMode) runtimeArgs.push('--isolation-mode', parsed.options.isolationMode);
+  if (parsed.options.allowedPaths) runtimeArgs.push('--allowed-paths', parsed.options.allowedPaths);
+  if (parsed.options.allowedCapabilities) runtimeArgs.push('--allowed-capabilities', parsed.options.allowedCapabilities);
+  if (parsed.options.allowedCommands) runtimeArgs.push('--allowed-commands', parsed.options.allowedCommands);
+  if (parsed.options.heartbeatTimeoutMs) runtimeArgs.push('--heartbeat-timeout-ms', parsed.options.heartbeatTimeoutMs);
+  if (parsed.options.maxDurationMs) runtimeArgs.push('--max-duration-ms', parsed.options.maxDurationMs);
+  if (parsed.options.superagentDb) runtimeArgs.push('--superagent-db', parsed.options.superagentDb);
+  if (parsed.options.superagentConfig) runtimeArgs.push('--superagent-config', parsed.options.superagentConfig);
+  if (parsed.options.wechatBridge !== undefined) runtimeArgs.push('--wechat-bridge', parsed.options.wechatBridge);
+  if (parsed.options.githubBridge !== undefined) runtimeArgs.push('--github-bridge', parsed.options.githubBridge);
+  if (parsed.options.githubConnectorId) runtimeArgs.push('--github-connector-id', parsed.options.githubConnectorId);
+  if (parsed.options.githubRepos) runtimeArgs.push('--github-repos', parsed.options.githubRepos);
+  if (parsed.options.githubMention !== undefined) runtimeArgs.push('--github-mention', parsed.options.githubMention);
+  if (parsed.options.githubAutoComment !== undefined) runtimeArgs.push('--github-auto-comment', parsed.options.githubAutoComment);
+  if (parsed.options.dryRun) runtimeArgs.push('--dry-run');
+  if (parsed.options.offlineRouter) runtimeArgs.push('--offline-router');
+  if (parsed.options.spawnNow) runtimeArgs.push('--spawn-now');
+  if (parsed.options.botId) runtimeArgs.push('--bot-id', parsed.options.botId);
+  if (parsed.options.handle) runtimeArgs.push('--handle', parsed.options.handle);
+  if (parsed.options.roomId) runtimeArgs.push('--room-id', parsed.options.roomId);
+  if (parsed.options.roomKind) runtimeArgs.push('--room-kind', parsed.options.roomKind);
+  if (parsed.options.botIds) runtimeArgs.push('--bot-ids', parsed.options.botIds);
+  if (parsed.options.handoffPolicy) runtimeArgs.push('--handoff-policy', parsed.options.handoffPolicy);
+  if (parsed.options.maxHandoffDepth) runtimeArgs.push('--max-handoff-depth', parsed.options.maxHandoffDepth);
+  if (parsed.options.inviteCode) runtimeArgs.push('--invite-code', parsed.options.inviteCode);
+  if (parsed.options.displayName) runtimeArgs.push('--display-name', parsed.options.displayName);
+  if (parsed.options.senderName) runtimeArgs.push('--sender-name', parsed.options.senderName);
+  if (parsed.options.replyTo) runtimeArgs.push('--reply-to', parsed.options.replyTo);
+  if (parsed.options.routineId) runtimeArgs.push('--routine-id', parsed.options.routineId);
+  if (parsed.options.demonstration) runtimeArgs.push('--demonstration', parsed.options.demonstration);
+  if (parsed.options.stepsJson) runtimeArgs.push('--steps-json', parsed.options.stepsJson);
+  if (parsed.options.triggerPhrases) runtimeArgs.push('--trigger-phrases', parsed.options.triggerPhrases);
+  if (parsed.options.spaceId) runtimeArgs.push('--space-id', parsed.options.spaceId);
+  if (parsed.options.spaceKind) runtimeArgs.push('--space-kind', parsed.options.spaceKind);
+  if (parsed.options.content) runtimeArgs.push('--content', parsed.options.content);
+  if (parsed.options.itemsJson) runtimeArgs.push('--items-json', parsed.options.itemsJson);
+  if (parsed.options.checkinId) runtimeArgs.push('--checkin-id', parsed.options.checkinId);
+  if (parsed.options.memoryScope) runtimeArgs.push('--memory-scope', parsed.options.memoryScope);
+  if (parsed.options.fieldTag) runtimeArgs.push('--field-tag', parsed.options.fieldTag);
+  if (parsed.options.shareableFields) runtimeArgs.push('--shareable-fields', parsed.options.shareableFields);
+  if (parsed.options.specialtyKeywords) runtimeArgs.push('--specialty-keywords', parsed.options.specialtyKeywords);
+  if (parsed.options.bothubDb) runtimeArgs.push('--bothub-db', parsed.options.bothubDb);
+  if (parsed.options.bothubConfig) runtimeArgs.push('--bothub-config', parsed.options.bothubConfig);
+  if (parsed.options.offlineBot) runtimeArgs.push('--offline-bot');
+  if (parsed.options.timeoutMs && parsed.command === 'wechat') runtimeArgs.push('--timeout-ms', parsed.options.timeoutMs);
   if (parsed.options.unboundProject) runtimeArgs.push('--unbound-project');
   if (parsed.options.clearSecret) runtimeArgs.push('--clear-secret');
   if (configPath) runtimeArgs.push('--config', configPath);
@@ -565,7 +733,7 @@ export async function main(argv, io = {}) {
             if (classification.unsupported) unsupportedEvent = classification;
           }
           if (format === 'jsonl') emitJson(event);
-          else if (!parsed.options.quiet && event.kind !== 'runtime.heartbeat') {
+          else if (!parsed.options.quiet && !isSilentHumanEvent(event)) {
             emittedHumanEvents = true;
             stderr.write(`${humanEventLine(event, { color: stderrColor })}\n`);
           }

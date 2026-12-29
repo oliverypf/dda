@@ -5,6 +5,13 @@ import {
   ConnectorTestResult,
   ConnectorUpsertInput
 } from '../services/LocalConnectors';
+import {
+  WechatConfigPatch,
+  WechatLocalState,
+  WechatQrPollResult,
+  WechatQrStartResult
+} from '../services/LocalWechat';
+import { WechatSettingsView } from './WechatSettingsView';
 
 @Component
 export struct ConnectorsSettingsView {
@@ -14,6 +21,15 @@ export struct ConnectorsSettingsView {
   onTestConnector: (id: string) => Promise<ConnectorTestResult> = async () => ({
     ok: false, toolNames: [], message: '未就绪', latencyMs: 0
   });
+  @Prop wechatState: WechatLocalState | undefined = undefined;
+  onWechatStartQr: () => Promise<WechatQrStartResult> = async () => ({
+    ok: false, qrcode: '', qrcodeImgContent: '', error: '未就绪'
+  });
+  onWechatPollQr: (qrcode: string) => Promise<WechatQrPollResult> = async () => ({
+    ok: false, status: 'wait', error: '未就绪'
+  });
+  onWechatUpdateConfig: (patch: WechatConfigPatch) => Promise<void> = async () => {};
+  onWechatLogout: () => Promise<void> = async () => {};
 
   @State private editorOpen: boolean = false;
   @State private draftId: string = 'github';
@@ -99,9 +115,17 @@ export struct ConnectorsSettingsView {
 
   build() {
     Column({ space: 10 }) {
-      Text('连接器（GitHub / REST / MCP）').fontSize(17).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
-      Text('凭据独立保存在系统 AssetStore 中，不写入对话记录；所有外部写操作均须开启允许写入并经过人工审批。')
+      Text('连接器（个人微信 / GitHub / REST / MCP）').fontSize(17).fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_text'));
+      Text('凭据独立保存在系统 AssetStore 中，不写入对话记录；所有外部写操作（含 Agent 主动推送微信）均须开启允许写入并经过人工审批。')
         .fontSize(13).fontColor($r('app.color.wb_muted'));
+
+      WechatSettingsView({
+        wechatState: this.wechatState,
+        onStartQr: this.onWechatStartQr,
+        onPollQr: this.onWechatPollQr,
+        onUpdateConfig: this.onWechatUpdateConfig,
+        onLogout: this.onWechatLogout
+      });
 
       if (this.statusMsg) {
         Text(this.statusMsg).fontSize(13).fontColor($r('app.color.wb_accent_text'));

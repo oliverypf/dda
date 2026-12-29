@@ -13,6 +13,19 @@ import {
   resolveSecretRef,
   validateConnectorsConfig
 } from './connector-store.mjs';
+import {
+  appendWechatRecentMessage,
+  defaultWechatConfigPath,
+  defaultWechatSecretsPath,
+  defaultWechatStatePath,
+  loadWechatConfig,
+  loadWechatState,
+  resolveWechatBotToken,
+  saveWechatState
+} from './wechat-store.mjs';
+import { sendWechatImage, sendWechatText } from './wechat-ilink.mjs';
+import { resolveGovernedWechatImage } from './wechat-image.mjs';
+import { isWechatSenderAllowed } from './wechat-tools.mjs';
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_RESPONSE_BYTES = 256 * 1024;
@@ -946,6 +959,329 @@ async function createMcpClientTransport(connector, { env, secrets, fetchImpl = g
   };
 }
 
+function registerWechatConnectorTools({
+  registry,
+  wechat,
+  fetchImpl,
+  allowPrivateHostsForTest,
+  leaseProvider,
+  monitor,
+  onLeaseStarted,
+  onLeaseConsumed,
+  onLeaseFailed
+}) {
+  const registered = [];
+  const config = wechat.config;
+  const botToken = wechat.botToken;
+  const statePath = wechat.statePath;
+  const base = new URL(config.baseUrl);
+  const writeAvailable = typeof leaseProvider?.canLease === 'function'
+    ? leaseProvider.canLease(CAPABILITIES.NETWORK)
+    : typeof leaseProvider === 'function';
+
+  const statusName = 'connector.wechat.status';
+  registry.register({
+    name: statusName,
+    description: '[Connector wechat / 个人微信 iLink] Inspect WeChat bot binding status, allowlist owner, and whether an active reply context_token exists.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      required: [],
+      additionalProperties: false
+    },
+    readOnly: true,
+    metadata: {
+      actionClass: 'OBSERVE',
+      connectorId: 'wechat',
+      connectorType: 'wechat',
+      connectorTool: 'status'
+    },
+    handler: async () => {
+      const currentState = statePath
+        ? await loadWechatState(statePath).catch(() => wechat.initialState ?? { userSessions: {}, recentMessages: [] })
+        : (wechat.initialState ?? { userSessions: {}, recentMessages: [] });
+      const ownerSession = config.ownerUserId ? currentState.userSessions?.[config.ownerUserId] : undefined;
+      return {
+        ok: true,
+        connectorId: 'wechat',
+        enabled: config.enabled === true,
+        allowWrite: config.allowWrite !== false,
+        botId: config.botId || '',
+        ownerUserId: config.ownerUserId || '',
+        tokenExpired: currentState.tokenExpired === true,
+        hasActiveContext: Boolean(ownerSession?.lastContextToken),
+        recentMessageCount: Array.isArray(currentState.recentMessages) ? currentState.recentMessages.length : 0
+      };
+    }
+  });
+  registered.push({ name: statusName, shortName: 'status', readOnly: true });
+
+  if (config.allowWrite !== false) {
+    const prepareWechatWriteTarget = async (rawToUserId) => {
+      const targetUser = String(rawToUserId ?? '').trim() || config.ownerUserId;
+      if (!isWechatSenderAllowed(targetUser, config.ownerUserId, config.allowedUsers)) {
+        return {
+          ok: false,
+          errorCode: 'WECHAT_RECIPIENT_FORBIDDEN',
+          error: 'recipient is not in WeChat allowlist'
+        };
+      }
+      const currentState = statePath
+        ? await loadWechatState(statePath).catch(() => wechat.initialState ?? { userSessions: {}, recentMessages: [] })
+        : (wechat.initialState ?? { userSessions: {}, recentMessages: [] });
+      if (currentState.tokenExpired === true) {
+        return {
+          ok: false,
+          errorCode: 'WECHAT_TOKEN_EXPIRED',
+          error: '微信 Bot 凭据已过期，请在设置 → 连接器中重新扫码绑定。'
+        };
+      }
+      const contextToken = String(currentState.userSessions?.[targetUser]?.lastContextToken ?? '').trim();
+      if (!contextToken) {
+        return {
+          ok: false,
+          errorCode: 'WECHAT_CONTEXT_TOKEN_MISSING',
+          error: '请先在手机微信中向已绑定的 Bot 发送任意一条消息以激活回复上下文（context_token）。'
+        };
+      }
+      return { ok: true, targetUser, currentState, contextToken };
+    };
+
+    const runSendWechatImage = async ({ targetUser, currentState, contextToken, imagePath, caption = '', actionName, context }) => {
+      let prepared;
+      try {
+        prepared = await resolveGovernedWechatImage({
+          imagePath,
+          monitor,
+          signal: context?.signal
+        });
+      } catch (imgErr) {
+        return {
+          ok: false,
+          connectorId: 'wechat',
+          errorCode: String(imgErr instanceof Error ? imgErr.message : imgErr).slice(0, 80),
+          error: `无法读取或转换图片：${imgErr instanceof Error ? imgErr.message : String(imgErr)}`
+        };
+      }
+      const leaseRequest = {
+        host: base.hostname,
+        scheme: base.protocol.replace(':', ''),
+        method: 'POST',
+        path: '/ilink/bot/sendmessage',
+        connectorId: 'wechat',
+        connectorType: 'wechat',
+        connectorTool: actionName === 'connector.wechat.send_image' ? 'send_image' : 'send_message',
+        action: actionName,
+        argumentsPreview: buildRedactedPreview({
+          toUserId: targetUser,
+          imagePath: prepared.displayPath,
+          format: prepared.format,
+          bytes: prepared.bytes.length,
+          ...(prepared.rasterizedFromSvg ? { rasterizedFromSvg: true } : {}),
+          ...(caption ? { caption } : {})
+        }, [botToken])
+      };
+      return withConnectorWriteLease({
+        leaseProvider,
+        monitor,
+        onLeaseStarted,
+        onLeaseConsumed,
+        onLeaseFailed,
+        leaseRequest,
+        context,
+        execute: async () => {
+          const res = await sendWechatImage({
+            baseUrl: config.baseUrl,
+            botToken,
+            toUserId: targetUser,
+            contextToken,
+            imageBytes: prepared.bytes,
+            caption,
+            fetchImpl,
+            allowPrivateHostsForTest,
+            signal: context?.signal
+          });
+          if (res.tokenExpired) {
+            currentState.tokenExpired = true;
+            currentState.lastError = 'WECHAT_TOKEN_EXPIRED';
+          }
+          appendWechatRecentMessage(currentState, {
+            direction: 'OUT',
+            status: res.ok ? 'REPLIED' : 'FAILED',
+            userId: targetUser,
+            preview: `[图片] ${prepared.displayPath}${caption ? ` · ${caption}` : ''}`,
+            ...(res.tokenExpired ? { error: 'WECHAT_TOKEN_EXPIRED' } : {})
+          }, [botToken]);
+          if (statePath) {
+            await saveWechatState(currentState, statePath).catch(() => {});
+          }
+          return {
+            ok: res.ok,
+            connectorId: 'wechat',
+            toUserId: targetUser,
+            imagePath: prepared.displayPath,
+            format: res.format ?? prepared.format,
+            rawSize: res.rawSize ?? prepared.bytes.length,
+            midSize: res.midSize ?? 0,
+            sentImages: res.sentImages ?? 0,
+            sentChunks: res.sentChunks ?? 0,
+            ...(prepared.rasterizedFromSvg ? { rasterizedFromSvg: true } : {}),
+            ...(res.tokenExpired ? { errorCode: 'WECHAT_TOKEN_EXPIRED' } : {})
+          };
+        }
+      });
+    };
+
+    const sendName = 'connector.wechat.send_message';
+    registry.register({
+      name: sendName,
+      description: '[Connector wechat / 个人微信 iLink — 外部写入，执行前需人工审批] Send a proactive text message (and/or optional imagePath) to the bound WeChat owner (or allowlisted user). Supports .png/.jpg/.jpeg/.gif/.webp/.bmp and .svg (auto-rasterized to PNG).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', maxLength: 16_000 },
+          imagePath: { type: 'string', maxLength: 512 },
+          toUserId: { type: 'string', maxLength: 160 }
+        },
+        required: [],
+        additionalProperties: false
+      },
+      readOnly: false,
+      metadata: {
+        actionClass: 'SIDE_EFFECT',
+        capability: CAPABILITIES.NETWORK,
+        available: writeAvailable,
+        connectorId: 'wechat',
+        connectorType: 'wechat',
+        connectorTool: 'send_message'
+      },
+      handler: async (input, context) => {
+        const text = typeof input?.text === 'string' ? input.text : '';
+        const imagePath = typeof input?.imagePath === 'string' ? input.imagePath.trim() : '';
+        if (!text.trim() && !imagePath) {
+          return {
+            ok: false,
+            connectorId: 'wechat',
+            errorCode: 'WECHAT_MESSAGE_EMPTY',
+            error: 'text or imagePath is required'
+          };
+        }
+        const target = await prepareWechatWriteTarget(input?.toUserId);
+        if (!target.ok) {
+          return { ok: false, connectorId: 'wechat', errorCode: target.errorCode, error: target.error };
+        }
+        if (imagePath) {
+          return runSendWechatImage({
+            targetUser: target.targetUser,
+            currentState: target.currentState,
+            contextToken: target.contextToken,
+            imagePath,
+            caption: text,
+            actionName: sendName,
+            context
+          });
+        }
+        const leaseRequest = {
+          host: base.hostname,
+          scheme: base.protocol.replace(':', ''),
+          method: 'POST',
+          path: '/ilink/bot/sendmessage',
+          connectorId: 'wechat',
+          connectorType: 'wechat',
+          connectorTool: 'send_message',
+          action: sendName,
+          argumentsPreview: buildRedactedPreview({ toUserId: target.targetUser, text }, [botToken])
+        };
+        return withConnectorWriteLease({
+          leaseProvider,
+          monitor,
+          onLeaseStarted,
+          onLeaseConsumed,
+          onLeaseFailed,
+          leaseRequest,
+          context,
+          execute: async () => {
+            const res = await sendWechatText({
+              baseUrl: config.baseUrl,
+              botToken,
+              toUserId: target.targetUser,
+              contextToken: target.contextToken,
+              text,
+              fetchImpl,
+              allowPrivateHostsForTest
+            });
+            if (res.tokenExpired) {
+              target.currentState.tokenExpired = true;
+              target.currentState.lastError = 'WECHAT_TOKEN_EXPIRED';
+            }
+            appendWechatRecentMessage(target.currentState, {
+              direction: 'OUT',
+              status: res.ok ? 'REPLIED' : 'FAILED',
+              userId: target.targetUser,
+              preview: text,
+              ...(res.tokenExpired ? { error: 'WECHAT_TOKEN_EXPIRED' } : {})
+            }, [botToken]);
+            if (statePath) {
+              await saveWechatState(target.currentState, statePath).catch(() => {});
+            }
+            return {
+              ok: res.ok,
+              connectorId: 'wechat',
+              toUserId: target.targetUser,
+              sentChunks: res.sentChunks,
+              ...(res.tokenExpired ? { errorCode: 'WECHAT_TOKEN_EXPIRED' } : {})
+            };
+          }
+        });
+      }
+    });
+    registered.push({ name: sendName, shortName: 'send_message', readOnly: false });
+
+    const sendImageName = 'connector.wechat.send_image';
+    registry.register({
+      name: sendImageName,
+      description: '[Connector wechat / 个人微信 iLink — 外部写入，执行前需人工审批] Upload and send an image attachment (.png/.jpg/.jpeg/.gif/.webp/.bmp, or .svg auto-rasterized to PNG) to the bound WeChat owner (or allowlisted user), with optional text caption.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          imagePath: { type: 'string', minLength: 1, maxLength: 512 },
+          caption: { type: 'string', maxLength: 4_000 },
+          toUserId: { type: 'string', maxLength: 160 }
+        },
+        required: ['imagePath'],
+        additionalProperties: false
+      },
+      readOnly: false,
+      metadata: {
+        actionClass: 'SIDE_EFFECT',
+        capability: CAPABILITIES.NETWORK,
+        available: writeAvailable,
+        connectorId: 'wechat',
+        connectorType: 'wechat',
+        connectorTool: 'send_image'
+      },
+      handler: async (input, context) => {
+        const target = await prepareWechatWriteTarget(input?.toUserId);
+        if (!target.ok) {
+          return { ok: false, connectorId: 'wechat', errorCode: target.errorCode, error: target.error };
+        }
+        return runSendWechatImage({
+          targetUser: target.targetUser,
+          currentState: target.currentState,
+          contextToken: target.contextToken,
+          imagePath: String(input?.imagePath ?? ''),
+          caption: typeof input?.caption === 'string' ? input.caption : '',
+          actionName: sendImageName,
+          context
+        });
+      }
+    });
+    registered.push({ name: sendImageName, shortName: 'send_image', readOnly: false });
+  }
+
+  return registered;
+}
+
 export class ConnectorHost {
   #connectors;
   #secrets;
@@ -956,6 +1292,7 @@ export class ConnectorHost {
   #statuses = [];
   #controlKernel;
   #registeredDomains = new Set();
+  #wechat;
 
   constructor({
     config = { schemaVersion: '1.0', connectors: [] },
@@ -963,7 +1300,8 @@ export class ConnectorHost {
     env = process.env,
     fetchImpl = globalThis.fetch,
     allowPrivateHostsForTest = false,
-    controlKernel
+    controlKernel,
+    wechat = null
   } = {}) {
     this.#connectors = validateConnectorsConfig(config).connectors;
     this.#secrets = isPlainObject(secrets) ? { ...secrets } : {};
@@ -971,6 +1309,7 @@ export class ConnectorHost {
     this.#fetchImpl = fetchImpl;
     this.#allowPrivateHostsForTest = allowPrivateHostsForTest === true;
     this.#controlKernel = controlKernel;
+    this.#wechat = wechat;
   }
 
   status() {
@@ -1086,7 +1425,78 @@ export class ConnectorHost {
       }
     }
 
-    if (this.#connectors.length > 0 && !registry.has?.('connector.list')) {
+    const hasCustomWechat = enabledConnectors.some((item) => item.id === 'wechat');
+    if (
+      !hasCustomWechat
+      && this.#wechat?.config?.enabled === true
+      && typeof this.#wechat?.botToken === 'string'
+      && this.#wechat.botToken.trim().length > 0
+      && this.#wechat?.initialState?.tokenExpired !== true
+    ) {
+      const domainId = 'connector:wechat';
+      activeKernel?.registerExtensionDomain?.(domainId, {
+        kind: 'connector',
+        version: '1.0.0',
+        metadata: { connectorId: 'wechat', type: 'wechat' }
+      });
+      this.#registeredDomains.add('wechat');
+      const scopedRegistry = activeKernel
+        ? {
+            has: (name) => registry.has?.(name),
+            register: (spec) => registry.register({
+              ...spec,
+              handler: async (input, context) => {
+                const domainCall = activeKernel.enterDomainCall(domainId, { operation: spec.name });
+                try {
+                  const output = await spec.handler(input, context);
+                  activeKernel.completeDomainCall(domainCall);
+                  return output;
+                } catch (callError) {
+                  activeKernel.abortDomainCall(domainCall);
+                  throw callError;
+                }
+              }
+            })
+          }
+        : registry;
+      try {
+        const tools = registerWechatConnectorTools({
+          registry: scopedRegistry,
+          wechat: this.#wechat,
+          fetchImpl: this.#fetchImpl,
+          allowPrivateHostsForTest: this.#allowPrivateHostsForTest,
+          leaseProvider,
+          monitor,
+          onLeaseStarted,
+          onLeaseConsumed,
+          onLeaseFailed
+        });
+        this.#statuses.push({
+          id: 'wechat',
+          name: '个人微信 Bot (iLink)',
+          description: '通过腾讯官方 iLink Bot 协议接入个人微信，支持只读状态查询、文本及图片/SVG 附件在人工审批后的主动推送。',
+          type: 'wechat',
+          state: 'READY',
+          allowWrite: this.#wechat.config.allowWrite !== false,
+          secretStatus: 'configured',
+          tools: tools.map((item) => ({ name: item.name, readOnly: item.readOnly }))
+        });
+      } catch (error) {
+        this.#statuses.push({
+          id: 'wechat',
+          name: '个人微信 Bot (iLink)',
+          description: '个人微信 Bot (iLink)',
+          type: 'wechat',
+          state: 'ERROR',
+          allowWrite: this.#wechat.config.allowWrite !== false,
+          secretStatus: 'configured',
+          error: redactConnectorSecrets(error instanceof Error ? error.message : String(error), [this.#wechat.botToken]).slice(0, 240),
+          tools: []
+        });
+      }
+    }
+
+    if ((this.#connectors.length > 0 || this.#statuses.length > 0) && !registry.has?.('connector.list')) {
       registry.register({
         name: 'connector.list',
         description: 'List enabled DDA external connectors, their connection status, and registered connector.<id>.* tools.',
@@ -1398,15 +1808,32 @@ export async function testConnectorConnection(connector, {
 export async function loadAndCreateConnectorHost({
   configPath,
   secretsPath,
+  wechatConfigPath,
+  wechatSecretsPath,
+  wechatStatePath,
   env = process.env,
   fetchImpl = globalThis.fetch,
   allowPrivateHostsForTest = false
 } = {}) {
-  const [config, secrets] = await Promise.all([
+  const resolvedWechatConfig = wechatConfigPath ?? defaultWechatConfigPath(env);
+  const resolvedWechatSecrets = wechatSecretsPath ?? defaultWechatSecretsPath(env);
+  const resolvedWechatState = wechatStatePath ?? defaultWechatStatePath(env);
+  const [config, secrets, wechatConfig, wechatTokenInfo, wechatState] = await Promise.all([
     loadConnectorsConfig(configPath),
-    loadConnectorSecrets(secretsPath)
+    loadConnectorSecrets(secretsPath),
+    loadWechatConfig(resolvedWechatConfig, { allowPrivateHostsForTest }).catch(() => null),
+    resolveWechatBotToken({ secretsPath: resolvedWechatSecrets, env }).catch(() => ({ token: '', source: 'none' })),
+    loadWechatState(resolvedWechatState).catch(() => null)
   ]);
-  return new ConnectorHost({ config, secrets, env, fetchImpl, allowPrivateHostsForTest });
+  const wechat = wechatConfig && wechatTokenInfo?.token
+    ? {
+        config: wechatConfig,
+        botToken: wechatTokenInfo.token,
+        statePath: resolvedWechatState,
+        initialState: wechatState
+      }
+    : null;
+  return new ConnectorHost({ config, secrets, env, fetchImpl, allowPrivateHostsForTest, wechat });
 }
 
 export const createConnectorHost = (options) => new ConnectorHost(options);

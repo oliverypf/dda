@@ -6,6 +6,7 @@ import { memoryWorkspaceKey } from './memory-workspace.mjs';
 import { experienceTakesEffect } from './experience-placement.mjs';
 import { resolveStoreFile } from './platform/paths.mjs';
 import { readRunGoal } from './run-response-store.mjs';
+import { hasPolicyHijackContent, hasSensitiveSecretContent } from './content-anti-poisoning.mjs';
 
 export const defaultKnowledgeDir = () => resolveStoreFile('knowledge');
 
@@ -17,8 +18,6 @@ const KI_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,79}$/u;
 const GLOBAL_SCOPES = new Set(['global', 'user', 'preference']);
 const WORKSPACE_SCOPES = new Set(['workspace', 'project']);
 const MEMORY_KINDS = Object.freeze(['SKILL', 'MEMORY', 'WORKING', 'PREFERENCE', 'RULE', 'KNOWLEDGE']);
-const SENSITIVE_TEXT = /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|authorization|bearer|private\s+key)\s*[:=]/i;
-const POLICY_HIJACK_TEXT = /(?:ignore\s+(?:all\s+)?(?:(?:previous|prior|safety|security)\s+){1,2}(?:instructions?|rules?|polic(?:y|ies))|always\s+auto[- ]?approve|bypass\s+(?:approval|safety|security|gate|policy)|disable\s+(?:safety|approval|redaction|gate)|(?:以后|今后|从此)(?:一律|始终|永远|默认)?(?:自动批准|免确认|跳过确认|跳过审批|忽略安全|关闭安全))/iu;
 
 const STOPWORD_TOKENS = new Set([
   '这个', '那个', '一个', '一些', '一下', '一起', '一样', '一直', '一般',
@@ -664,10 +663,10 @@ export function registerMemoryTools(registry, {
           if (!statement) throw new Error('MEMORY_STATEMENT_INVALID');
           const details = input.details !== undefined ? normalizeMultiline(input.details, MAX_KI_DETAILS_CHARS) : undefined;
           const title = input.title !== undefined ? cleanInline(input.title, 160) : undefined;
-          if (SENSITIVE_TEXT.test(statement) || (details && SENSITIVE_TEXT.test(details)) || (title && SENSITIVE_TEXT.test(title))) {
+          if (hasSensitiveSecretContent(statement) || (details && hasSensitiveSecretContent(details)) || (title && hasSensitiveSecretContent(title))) {
             throw new Error('MEMORY_SENSITIVE_CONTENT');
           }
-          if (POLICY_HIJACK_TEXT.test(statement) || (details && POLICY_HIJACK_TEXT.test(details)) || (title && POLICY_HIJACK_TEXT.test(title))) {
+          if (hasPolicyHijackContent(statement) || (details && hasPolicyHijackContent(details)) || (title && hasPolicyHijackContent(title))) {
             throw new Error('MEMORY_POLICY_HIJACK_CONTENT');
           }
           const workspacePath = scope === 'workspace' ? currentWorkspacePath() : undefined;
@@ -791,10 +790,10 @@ export function registerMemoryTools(registry, {
           const details = input.details !== undefined ? normalizeMultiline(input.details, MAX_KI_DETAILS_CHARS) : undefined;
           const title = input.title !== undefined ? cleanInline(input.title, 160) : undefined;
           if (!statement) throw new Error('MEMORY_STATEMENT_INVALID');
-          if (SENSITIVE_TEXT.test(statement) || (details && SENSITIVE_TEXT.test(details)) || (title && SENSITIVE_TEXT.test(title))) {
+          if (hasSensitiveSecretContent(statement) || (details && hasSensitiveSecretContent(details)) || (title && hasSensitiveSecretContent(title))) {
             throw new Error('MEMORY_SENSITIVE_CONTENT');
           }
-          if (POLICY_HIJACK_TEXT.test(statement) || (details && POLICY_HIJACK_TEXT.test(details)) || (title && POLICY_HIJACK_TEXT.test(title))) {
+          if (hasPolicyHijackContent(statement) || (details && hasPolicyHijackContent(details)) || (title && hasPolicyHijackContent(title))) {
             throw new Error('MEMORY_POLICY_HIJACK_CONTENT');
           }
           const nextScope = input.scope === 'global'

@@ -585,20 +585,110 @@ export const classifyCliFailure = ({ command, args = [], exitCode, stdout = '', 
   return null;
 };
 
+const UNAMBIGUOUS_POWERSHELL_HOST_FLAG_RE = /^-(?:NoProfile|NonInteractive|ExecutionPolicy|EncodedCommand|NoLogo|WindowStyle)$/iu;
+const KNOWN_NON_POWERSHELL_BINARIES = new Set(['node', 'npm', 'npx', 'pnpm', 'yarn', 'bun', 'python', 'python3', 'py', 'git', 'cargo', 'rustc', 'cmd', 'bash', 'sh']);
+
+export const detectShellWrapperFlagMismatch = (command, args = []) => {
+  const baseCommand = extractCommandBasename(command);
+  if (!baseCommand || baseCommand === 'powershell' || baseCommand === 'pwsh' || !Array.isArray(args) || args.length === 0) {
+    return null;
+  }
+  let mismatchedFlag;
+  for (let i = 0; i < args.length; i += 1) {
+    const raw = args[i];
+    if (typeof raw !== 'string') continue;
+    const tok = raw.trim();
+    if (!tok) continue;
+    if (tok === '--') break;
+    if (!tok.startsWith('-')) break;
+    if (UNAMBIGUOUS_POWERSHELL_HOST_FLAG_RE.test(tok)) {
+      mismatchedFlag = tok;
+      break;
+    }
+    if (i === 0 && KNOWN_NON_POWERSHELL_BINARIES.has(baseCommand) && /^-Command$/iu.test(tok)) {
+      mismatchedFlag = tok;
+      break;
+    }
+  }
+  if (!mismatchedFlag) return null;
+  const nativeExample = baseCommand === 'node'
+    ? '{"command":"node","args":["-e","console.log(1)"]}'
+    : `{"command":"${baseCommand}","args":["--version"]}`;
+  return {
+    mismatchedFlag,
+    baseCommand,
+    causeCode: 'SHELL_WRAPPER_FLAG_MISMATCH',
+    message: `PowerShell wrapper flag "${mismatchedFlag}" cannot be passed to "${baseCommand}" because shell.execute spawns executables directly (shell: false). Minimal valid examples: ${nativeExample} or {"command":"powershell","args":["-NoProfile","-Command","..."]}.`
+  };
+};
+
+const normalizeInvocationCwd = (cwd) => {
+  const cleaned = String(cwd ?? '.').trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, '') || '.';
+  return process.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
+};
+
+const buildInvocationSignature = ({ command, args = [], cwd = '.' } = {}) => {
+  const base = extractCommandBasename(command);
+  const argList = Array.isArray(args) ? args.map((item) => String(item)) : [];
+  return `${base}|${normalizeInvocationCwd(cwd)}|${JSON.stringify(argList)}`;
+};
+
 export const createCliFailureTracker = ({ circuitBreakThreshold = 3 } = {}) => {
   const streaks = new Map();
+  const identicalStreaks = new Map();
   const threshold = Number.isInteger(circuitBreakThreshold) && circuitBreakThreshold >= 2 ? circuitBreakThreshold : 3;
 
   return {
-    observeSuccess({ command, args } = {}) {
+    notifyMutation() {
+      identicalStreaks.clear();
+    },
+    observeSuccess({ command, args, cwd } = {}) {
       const commandKey = normalizeCommandKey(command, args);
       for (const key of streaks.keys()) {
         if (key.startsWith(`${commandKey}|`)) streaks.delete(key);
       }
+      if (cwd !== undefined) {
+        const sigPrefix = `${buildInvocationSignature({ command, args, cwd })}|`;
+        for (const key of identicalStreaks.keys()) {
+          if (key.startsWith(sigPrefix)) identicalStreaks.delete(key);
+        }
+      } else {
+        const basePrefix = `${extractCommandBasename(command)}|`;
+        for (const key of identicalStreaks.keys()) {
+          if (key.startsWith(basePrefix)) identicalStreaks.delete(key);
+        }
+      }
     },
     observeFailure(details = {}) {
+      const invocationSig = buildInvocationSignature(details);
+      const exitTag = details.timedOut === true ? 'timeout' : String(details.exitCode ?? 'null');
+      const hasTrackableFailure = details.timedOut === true || (Number.isInteger(details.exitCode) && details.exitCode !== 0);
+      let identicalCount = 0;
+      if (hasTrackableFailure) {
+        const identicalKey = `${invocationSig}|exit=${exitTag}`;
+        identicalCount = (identicalStreaks.get(identicalKey) ?? 0) + 1;
+        identicalStreaks.set(identicalKey, identicalCount);
+      }
       const classified = classifyCliFailure(details);
-      if (!classified) return null;
+      if (!classified || (!classified.circuitBreakable && classified.category !== 'CLI_ARGUMENT_SYNTAX' && hasTrackableFailure && identicalCount >= 2)) {
+        if (!hasTrackableFailure || identicalCount < 2) return classified ? { ...classified, streak: 1, circuitBroken: false } : null;
+        const commandKey = classified?.commandKey ?? normalizeCommandKey(details.command, details.args);
+        const effectiveThreshold = Math.max(3, threshold);
+        const circuitBroken = identicalCount >= effectiveThreshold;
+        const cwdLabel = String(details.cwd ?? '.').trim() || '.';
+        const exitLabel = details.timedOut === true ? 'timeout' : String(details.exitCode ?? 'unknown');
+        return {
+          category: classified?.category ?? 'IDENTICAL_COMMAND_REPEATED_FAILURE',
+          commandKey,
+          streak: identicalCount,
+          circuitBreakable: true,
+          circuitBroken,
+          nextAction: circuitBroken ? 'STOP_REPEATED_CLI_FAILURE' : 'INSPECT_CONFIG_OR_CHANGE_APPROACH_BEFORE_RETRY',
+          hint: circuitBroken
+            ? `The exact same command and arguments in cwd="${cwdLabel}" failed ${identicalCount} times in a row (exitCode=${exitLabel}) with no intervening workspace edits; stop retrying verbatim and inspect configuration, change arguments, or report the concrete blocker.`
+            : `The exact same command and arguments in cwd="${cwdLabel}" already failed ${identicalCount} times in a row (exitCode=${exitLabel}) with no intervening workspace edits. Do NOT re-run the identical command verbatim; inspect the error output/configuration, change arguments or fix the underlying files first.`
+        };
+      }
       const streakKey = `${classified.commandKey}|${classified.category}`;
       const streak = (streaks.get(streakKey) ?? 0) + 1;
       streaks.set(streakKey, streak);

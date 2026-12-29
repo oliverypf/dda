@@ -125,6 +125,26 @@ dda capacity
 
 诊断输出默认脱敏，不包含原始 prompt、模型全文、hidden reasoning、API key、完整源代码和未过滤命令输出。
 
+### 3.8 `repl`
+
+```bash
+dda
+dda repl [--workspace PATH | --unbound-project] [--thread-id ID] [--model ID] [--stream]
+dda chat
+dda --repl
+dda --interactive
+dda -i
+```
+
+交互式多轮会话模式。在交互终端（`stdin` 与 `stderr` 均为 TTY）中无子命令直接运行 `dda`（或仅带选项）默认进入 `repl`；`--help`/`-h` 与 `--version`/`-v`/`-V` 仍直接输出帮助或版本并退出；非 TTY 下无参数运行 `dda` 仍输出帮助并退出 `0`。复用现有 `task`、`thread` 与受控子命令契约：
+
+- 单一 `stdin` `readline.Interface` 统一承载提示词输入、多行续行（行尾 `\` 与 ```` ``` ```` 代码块）、`approval.requested` 审批问答和 `clarification.requested` 澄清回答；
+- `--workspace` 与 `--unbound-project` 互斥；显式 `--workspace` 仍严格校验；未指定时默认绑定当前目录，若当前目录为文件系统根目录或受限目录则自动回退到 `--unbound-project` 并提示；
+- 审批策略：有 TTY 时默认 `prompt`，无 TTY 时默认 `deny`；禁止 `--approval-mode jsonl`（返回 `APPROVAL_MODE_INVALID`，退出码 2）；无 TTY 显式指定 `--approval-mode prompt` 返回 `APPROVAL_UNAVAILABLE`（退出码 5）；
+- 流式输出：`--stream`（或 `/stream on`）在人类模式下将 `model.text_delta` 实时输出到 `stdout`，`stderr` 不刷屏打印原始 delta 事件；
+- `SIGINT`：运行中首次取消当前任务（二次强制终止），并保留 REPL 会话；空闲时清空输入草稿，空输入下 3 秒内连按两次 Ctrl+C 以退出码 `0` 退出；`SIGTERM` 终止活动子进程组并以退出码 `7` 退出。
+- 支持 `/new`、`/threads`、`/thread`、`/fork`、`/resume`、`/workspace`、`/unbound`、`/model`、`/vision`、`/effort`、`/access`、`/approval`、`/image`、`/stream`、`/verbose`、`/quiet`、`/say`、`/status`、`/clear`、`/help`、`/exit` 以及受控 `dda` 运维命令透传。
+
 ## 4. 输出契约
 
 ### 4.1 Human 模式

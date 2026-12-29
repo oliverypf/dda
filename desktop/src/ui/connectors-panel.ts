@@ -5,6 +5,7 @@ import type {
   RuntimeConnectorTestResult,
   RuntimeConnectorType
 } from '../domain/models';
+import { renderEmbeddedWechatConnectorCard, type WechatPanelState } from './wechat-panel';
 
 export interface ConnectorEditorDraft {
   mode: 'create' | 'edit';
@@ -46,6 +47,7 @@ export interface ConnectorsPanelState {
   templates: RuntimeConnectorTemplate[];
   testResults: Record<string, RuntimeConnectorTestResult>;
   editor?: ConnectorEditorDraft;
+  wechat?: WechatPanelState;
 }
 
 const escapeHtml = (value: unknown): string => String(value ?? '')
@@ -279,6 +281,7 @@ export const buildConnectorPayloadFromDraft = (draft: ConnectorEditorDraft): {
 };
 
 const connectorTypeLabel = (connector: Pick<RuntimeConnectorRecord, 'type' | 'transport'>): string => {
+  if (connector.type === 'wechat') return '个人微信 (iLink)';
   if (connector.type === 'github') return 'GitHub';
   if (connector.type === 'http') return 'HTTP / Webhook';
   return connector.transport === 'stdio' ? 'MCP (Stdio)' : 'MCP (HTTP)';
@@ -479,11 +482,13 @@ export const renderSettingsConnectorsPanel = (state: ConnectorsPanelState): stri
 
     ${state.editor ? renderConnectorEditor(state.editor, state.saving, state.native) : ''}
 
+    ${state.wechat ? `<div class="connector-list">${renderEmbeddedWechatConnectorCard(state.wechat)}</div>` : ''}
+
     ${state.loading
       ? '<div class="settings-loading"><i data-lucide="loader-circle" class="spin"></i><span>正在读取连接器配置…</span></div>'
       : state.connectors.length === 0
         ? `<div class="settings-card connector-empty">
-            <p>还没有配置连接器。可以从下方模板快速添加 GitHub、REST/Webhook 或 MCP 连接器。</p>
+            <p>还没有配置其他外部连接器。可以从下方模板快速添加 GitHub、REST/Webhook 或 MCP 连接器。</p>
           </div>`
         : `<div class="connector-list">${state.connectors.map((connector) => {
           const isTesting = state.testingId === connector.id;

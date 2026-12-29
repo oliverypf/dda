@@ -69,10 +69,29 @@ export interface CellsSessionReadModel {
   sandboxAvailable?: boolean;
 }
 
+export type ModelProviderKind = 'openai' | 'openai-responses' | 'openai-chat' | 'compatible' | 'anthropic' | 'deepseek';
+export type ModelProtocolKind = 'responses' | 'chat-completions' | 'anthropic-messages' | 'deepseek-harness';
+
+export interface ModelProviderEntry {
+  id: string;
+  name?: string;
+  enabled?: boolean;
+  provider: ModelProviderKind;
+  protocol?: ModelProtocolKind;
+  model: string;
+  visionModel?: string;
+  baseURL?: string;
+  endpoint?: string;
+  apiKeyEnv?: string;
+  headers?: Record<string, string>;
+  sessionHeader?: string;
+  reasoningEffort?: ReasoningEffort;
+}
+
 export interface ModelConfig {
   schemaVersion: '1.0';
-  provider: 'openai' | 'openai-responses' | 'openai-chat' | 'compatible' | 'deepseek';
-  protocol: 'responses' | 'chat-completions' | 'deepseek-harness';
+  provider: ModelProviderKind;
+  protocol: ModelProtocolKind;
   model: string;
   /** Optional fallback vision model used automatically when the primary model does not support vision. */
   visionModel?: string;
@@ -82,6 +101,10 @@ export interface ModelConfig {
   sessionHeader?: string;
   reasoningEffort?: ReasoningEffort;
   customInstructions?: string;
+  /** Active default provider entry ID when multi-provider `providers` is configured. */
+  activeProviderId?: string;
+  /** Named model provider connections for cross-provider switching, vision fallback, and multi-model councils. */
+  providers?: ModelProviderEntry[];
   /** Per-model context window in tokens. Reaching it compresses older tool rounds. */
   modelContextLimits?: Record<string, number>;
   /** Per-model default reasoning effort persisted when saving model settings. */
@@ -944,7 +967,7 @@ export interface RuntimeCouncilDefinition {
   updatedAtMs?: number;
 }
 
-export type RuntimeConnectorType = 'github' | 'http' | 'mcp';
+export type RuntimeConnectorType = 'github' | 'http' | 'mcp' | 'wechat';
 export type RuntimeConnectorAuthType = 'none' | 'bearer' | 'header' | 'basic';
 
 export interface RuntimeConnectorAuth {
@@ -1069,6 +1092,466 @@ export interface RuntimeScheduleRecord {
   lastThreadId?: string;
   lastError?: string;
   recentRuns?: RuntimeScheduleRunRecord[];
+}
+
+export type RuntimeWechatThreadMode = 'reuse_thread' | 'new_thread' | 'superagent';
+
+export interface RuntimeWechatConfig {
+  enabled: boolean;
+  allowWrite?: boolean;
+  remoteApproval?: boolean;
+  baseUrl: string;
+  botId: string;
+  ownerUserId: string;
+  allowedUsers: string[];
+  workspacePath: string;
+  unboundProject: boolean;
+  threadMode: RuntimeWechatThreadMode;
+  model: string;
+  reasoningEffort: ReasoningEffort;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface RuntimeWechatRecentMessage {
+  id: string;
+  direction: 'IN' | 'OUT';
+  status: 'RECEIVED' | 'REPLIED' | 'REJECTED' | 'FAILED';
+  userId: string;
+  preview: string;
+  atMs: number;
+  threadId?: string;
+  runId?: string;
+  error?: string;
+}
+
+export interface RuntimeWechatPollerInfo {
+  owner: string;
+  pid: number;
+  leaseUntilMs: number;
+}
+
+export interface RuntimeWechatStateSummary {
+  bound: boolean;
+  hasToken: boolean;
+  tokenSource: 'store' | 'env' | 'none';
+  tokenExpired: boolean;
+  lastPollAtMs: number | null;
+  lastError: string;
+  activePoller: RuntimeWechatPollerInfo | null;
+  userSessions: Record<string, { threadId?: string; hasContextToken: boolean; updatedAtMs: number }>;
+  recentMessages: RuntimeWechatRecentMessage[];
+}
+
+export interface RuntimeWechatInboundItem {
+  messageKey: string;
+  fromUserId: string;
+  contextToken: string;
+  prompt: string;
+  threadMode?: RuntimeWechatThreadMode;
+  superagentThreadKey?: string;
+  threadId?: string;
+  workspacePath: string;
+  unboundProject: boolean;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+}
+
+export interface RuntimeWechatActionResponse {
+  ok: boolean;
+  error?: string;
+  configPath?: string;
+  skipped?: string;
+  loggedOut?: boolean;
+  status?: string;
+  qrcode?: string;
+  qrcodeImgContent?: string;
+  qrSvg?: string;
+  sentChunks?: number;
+  config?: RuntimeWechatConfig;
+  state?: RuntimeWechatStateSummary;
+  inbound?: RuntimeWechatInboundItem[];
+}
+
+export interface RuntimeSuperagentMandate {
+  schemaVersion: string;
+  policyVersion: string;
+  workspacePath: string;
+  unboundProject: boolean;
+  isolationMode: 'git_worktree' | 'workspace_sandbox';
+  allowedPaths: string[];
+  allowedCapabilities: string[];
+  allowedCommands: string[];
+  maxDurationMs: number;
+  maxRecoveryAttempts: number;
+  model: string;
+  reasoningEffort: string;
+  authorizedBy: string;
+  authorizedAtMs: number;
+}
+
+export interface RuntimeSuperagentWechatBridgeConfig {
+  enabled: boolean;
+  autoReply: boolean;
+}
+
+export interface RuntimeSuperagentGithubBridgeConfig {
+  enabled: boolean;
+  connectorId: string;
+  repos: string[];
+  triggerMention: string;
+  pollIssues: boolean;
+  pollComments: boolean;
+  autoComment: boolean;
+}
+
+export interface RuntimeSuperagentChannelMeta {
+  channel: string;
+  wechatToUserId?: string;
+  wechatContextToken?: string;
+  githubConnectorId?: string;
+  githubOwner?: string;
+  githubRepo?: string;
+  githubIssueNumber?: number;
+}
+
+export interface RuntimeSuperagentConfig {
+  schemaVersion: string;
+  enabled: boolean;
+  routerModel: string;
+  routerReasoningEffort: string;
+  workerModel: string;
+  workerReasoningEffort: string;
+  maxConcurrentWorkers: number;
+  defaultWorkspacePath: string;
+  isolationMode: 'git_worktree' | 'workspace_sandbox';
+  allowedPaths: string[];
+  allowedCapabilities: string[];
+  allowedCommands: string[];
+  allowedActors: string[];
+  blockedKeywords: string[];
+  heartbeatTimeoutMs: number;
+  maxWorkerDurationMs: number;
+  maxWatchdogStrikes: number;
+  maxRecoveryAttempts: number;
+  offlineRouterFallback: boolean;
+  wechatBridge?: RuntimeSuperagentWechatBridgeConfig;
+  githubBridge?: RuntimeSuperagentGithubBridgeConfig;
+  updatedAtMs: number;
+}
+
+export interface RuntimeSuperagentWorktreeSummary {
+  primary?: string;
+  path: string;
+  branch: string;
+  startCommit: string;
+  headCommit: string;
+  changedFiles: string[];
+  diffStat: string;
+}
+
+export interface RuntimeSuperagentTicket {
+  ticketId: string;
+  threadKey: string;
+  title: string;
+  prompt: string;
+  status: 'OPEN' | 'RUNNING' | 'READY_FOR_REVIEW' | 'BLOCKED' | 'COMPLETED' | 'STOPPED' | 'FAILED';
+  routerNote: string;
+  mandate: RuntimeSuperagentMandate | null;
+  mandateDigest: string;
+  ddaThreadId: string;
+  activeAssignmentId: string;
+  worktree: RuntimeSuperagentWorktreeSummary | null;
+  resultSummary: string;
+  lastError: string;
+  watchdogStrikes: number;
+  channelMeta?: RuntimeSuperagentChannelMeta | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface RuntimeSuperagentThread {
+  threadKey: string;
+  channel: string;
+  conversationId: string;
+  rootId: string;
+  title: string;
+  activeTicketId: string;
+  messageCount: number;
+  lastMessagePreview: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface RuntimeSuperagentDecision {
+  decisionId: string;
+  triggerId: string;
+  threadKey: string;
+  layer: string;
+  action: string;
+  source: string;
+  ticketId: string;
+  routerNote: string;
+  reasonCode: string;
+  createdAtMs: number;
+}
+
+export interface RuntimeSuperagentWatchdogEvent {
+  eventId: string;
+  ticketId: string;
+  assignmentId: string;
+  anomalyKind: string;
+  actionTaken: string;
+  detail: string;
+  createdAtMs: number;
+}
+
+export interface RuntimeSuperagentStatusCounts {
+  openTickets: number;
+  runningTickets: number;
+  readyForReviewTickets: number;
+  blockedTickets: number;
+  completedTickets: number;
+  stoppedTickets: number;
+  failedTickets: number;
+  activeSubscriptions: number;
+  pendingEffects: number;
+  runningWorkers: number;
+  watchdogEvents: number;
+}
+
+export interface RuntimeSuperagentActionResponse {
+  ok: boolean;
+  error?: string;
+  dbPath?: string;
+  configPath?: string;
+  config?: RuntimeSuperagentConfig;
+  counts?: RuntimeSuperagentStatusCounts;
+  threads?: RuntimeSuperagentThread[];
+  tickets?: RuntimeSuperagentTicket[];
+  ticket?: RuntimeSuperagentTicket;
+  recentDecisions?: RuntimeSuperagentDecision[];
+  recentWatchdogEvents?: RuntimeSuperagentWatchdogEvent[];
+  route?: string;
+  routerCalled?: boolean;
+  directReply?: string;
+  checked?: number;
+  interventions?: unknown[];
+  dryRun?: boolean;
+  merge?: { ok: boolean; applied?: boolean; mergedFiles?: string[]; errorCode?: string };
+  worktreeRemoved?: boolean;
+  channels?: {
+    wechat?: { routed?: Array<{ route: string; ticketId: string; fromUserId: string }>; skipped?: string };
+    github?: { ok?: boolean; ingested?: Array<{ source: string; repo: string; issueNumber: number; route: string; ticketId: string }>; ignored?: number; skipped?: string; error?: string };
+  };
+  snapshot?: {
+    counts: RuntimeSuperagentStatusCounts;
+    threads: RuntimeSuperagentThread[];
+    tickets: RuntimeSuperagentTicket[];
+    recentDecisions: RuntimeSuperagentDecision[];
+    recentWatchdogEvents: RuntimeSuperagentWatchdogEvent[];
+  };
+}
+
+export interface RuntimeBothubPrivacyPolicy {
+  isolatePrivateMemoryInGroups: boolean;
+  redactSecretsInHandoffs: boolean;
+  shareableFields: string[];
+  requireApprovalForSideEffects: boolean;
+}
+
+export interface RuntimeBothubBot {
+  botId: string;
+  handle: string;
+  name: string;
+  avatarBadge: string;
+  roleTitle: string;
+  systemPrompt: string;
+  specialtyKeywords: string[];
+  workspacePath: string;
+  model: string;
+  reasoningEffort: string;
+  allowedCapabilities: string[];
+  allowedConnectors: string[];
+  builtin: boolean;
+  enabled: boolean;
+  status: 'IDLE' | 'WORKING' | 'WAITING_APPROVAL' | 'PAUSED';
+  privacyPolicy: RuntimeBothubPrivacyPolicy;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface RuntimeBothubMemory {
+  memoryId: string;
+  botId: string;
+  scope: 'PRIVATE_1ON1' | 'SHARED_PUBLIC';
+  fieldTag: string;
+  content: string;
+  sourceRoomId: string;
+  createdBy: string;
+  createdAtMs: number;
+}
+
+export interface RuntimeBothubRoutineStep {
+  stepIndex: number;
+  title: string;
+  instruction: string;
+  kind: 'OBSERVE' | 'ANALYZE' | 'UPDATE_SPACE' | 'SIDE_EFFECT';
+  requiresApproval: boolean;
+}
+
+export interface RuntimeBothubRoutine {
+  routineId: string;
+  botId: string;
+  title: string;
+  description: string;
+  demonstrationText: string;
+  triggerPhrases: string[];
+  steps: RuntimeBothubRoutineStep[];
+  enabled: boolean;
+  runCount: number;
+  lastRunAtMs: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface RuntimeBothubRoomHumanMember {
+  actorId: string;
+  displayName: string;
+  handle: string;
+  role: string;
+  joinedAtMs: number;
+}
+
+export interface RuntimeBothubRoom {
+  roomId: string;
+  kind: 'DIRECT' | 'GROUP';
+  title: string;
+  description: string;
+  humanMembers: RuntimeBothubRoomHumanMember[];
+  botIds: string[];
+  handoffPolicy: 'auto' | 'mention_only' | 'ask_before_handoff';
+  maxHandoffDepth: number;
+  inviteCode: string;
+  workspacePath: string;
+  lastMessagePreview: string;
+  messageCount: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface RuntimeBothubRoomMessage {
+  messageId: string;
+  roomId: string;
+  senderKind: 'HUMAN' | 'BOT' | 'SYSTEM';
+  senderId: string;
+  senderName: string;
+  senderHandle: string;
+  text: string;
+  mentions: string[];
+  replyToMessageId: string;
+  handoffFromBotId: string;
+  handoffDepth: number;
+  routineId: string;
+  spaceArtifactId: string;
+  checkinId: string;
+  redacted: boolean;
+  externalChannel: string;
+  createdAtMs: number;
+}
+
+export interface RuntimeBothubSpaceArtifact {
+  spaceId: string;
+  roomId: string;
+  title: string;
+  kind: 'PLAN_CHECKLIST' | 'SHARED_NOTES' | 'DECISION_LOG' | 'SCHEDULE_BOARD';
+  content: string;
+  items: Array<{ itemId: string; text: string; done: boolean; ownerHandle: string }>;
+  shareToken: string;
+  version: number;
+  updatedBy: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface RuntimeBothubCheckin {
+  checkinId: string;
+  roomId: string;
+  botId: string;
+  kind: 'ROUTINE_SIDE_EFFECT' | 'BOT_HANDOFF' | 'EXTERNAL_ACTION';
+  status: 'PENDING' | 'APPROVED' | 'REJECTED';
+  title: string;
+  summary: string;
+  pendingPayloadJson: string;
+  requestedBy: string;
+  reviewedBy: string;
+  reviewNote: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface RuntimeBothubPact {
+  pactId: string;
+  roomId: string;
+  topic: string;
+  participantBotIds: string[];
+  sharedFields: string[];
+  turns: Array<{ round: number; botId: string; handle: string; sharedFieldsUsed: string[]; summary: string; createdAtMs: number }>;
+  outcomeSummary: string;
+  spaceArtifactId: string;
+  status: string;
+  createdAtMs: number;
+}
+
+export interface RuntimeBothubStatusCounts {
+  totalBots: number;
+  activeBots: number;
+  totalRooms: number;
+  groupRooms: number;
+  totalRoutines: number;
+  totalSpaces: number;
+  pendingCheckins: number;
+  totalPacts: number;
+}
+
+export interface RuntimeBothubSnapshot {
+  selectedRoomId: string;
+  counts: RuntimeBothubStatusCounts;
+  bots: RuntimeBothubBot[];
+  rooms: RuntimeBothubRoom[];
+  messages: RuntimeBothubRoomMessage[];
+  routines: RuntimeBothubRoutine[];
+  spaces: RuntimeBothubSpaceArtifact[];
+  checkins: RuntimeBothubCheckin[];
+  pacts: RuntimeBothubPact[];
+  memories: RuntimeBothubMemory[];
+}
+
+export interface RuntimeBothubActionResponse extends Partial<RuntimeBothubSnapshot> {
+  ok: boolean;
+  error?: string;
+  route?: string;
+  deletedBotId?: string;
+  bot?: RuntimeBothubBot;
+  room?: RuntimeBothubRoom;
+  routine?: RuntimeBothubRoutine;
+  space?: RuntimeBothubSpaceArtifact;
+  checkin?: RuntimeBothubCheckin;
+  pact?: RuntimeBothubPact;
+  memory?: RuntimeBothubMemory;
+  inviteCode?: string;
+  generatedMessages?: RuntimeBothubRoomMessage[];
+  generatedCheckins?: RuntimeBothubCheckin[];
+  updatedSpaces?: RuntimeBothubSpaceArtifact[];
+  dispatchedTickets?: Array<{
+    ticketId: string;
+    title?: string;
+    status: string;
+    workspacePath?: string;
+    isolationMode?: string;
+  }>;
+  pausedForApproval?: boolean;
+  snapshot?: RuntimeBothubSnapshot;
 }
 
 export interface RuntimeMemoryRecord {

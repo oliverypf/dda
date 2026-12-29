@@ -27,7 +27,14 @@ const EXPECTED_MISS_CODES = new Set([
   'PATCH_MATCH_COUNT',
   'SEARCH_NO_MATCH',
   'TOOL_DUPLICATE_REQUEST',
-  'TOOL_ACTION_REQUIRES_EVIDENCE'
+  'TOOL_ACTION_REQUIRES_EVIDENCE',
+  'PRESENTATION_ZONE_NOT_FOUND',
+  'PRESENTATION_PATCH_INVALID',
+  'PRESENTATION_SPEC_INVALID',
+  'DIAGRAM_PATCH_INVALID',
+  'DIAGRAM_SPEC_INVALID',
+  'DRAMA_PATCH_INVALID',
+  'DRAMA_SPEC_INVALID'
 ]);
 
 const DIRECT_SEARCH_COMMANDS = new Set([
@@ -272,10 +279,12 @@ export const TOOL_ACTION_LABELS: Record<string, string> = {
   'presentation.content_review': '内容红军评审演示文稿',
   'presentation.visual_review': '视觉审校演示文稿',
   'presentation.inspect_style': '提取演示文稿样式',
+  'presentation.inspect_sketch': '解析草图结构',
   'diagram.build': '生成方案图',
   'diagram.patch': '局部微调方案图',
   'diagram.inspect': '查看方案图结构',
   'diagram.visual_review': '视觉审校方案图',
+  'drama.inspect': '查看短剧分镜结构',
   'drama.plan_script': '推演短剧分幕剧本',
   'drama.character_bible': '查阅短剧角色档案',
   'drama.build': '生成短剧视频',
@@ -508,7 +517,15 @@ export const WORKSPACE_REASON_LABELS: Record<string, string> = {
   EXECUTOR_RESULT_FAILED: '命令未成功完成。',
   NETWORK_HTTP_STATUS: '网站返回了失败的 HTTP 状态。',
   TOOL_INVALID_INPUT: '工具参数无效',
-  TOOL_INVALID_INPUT_JSON: '工具参数不是合法 JSON'
+  TOOL_INVALID_INPUT_JSON: '工具参数不是合法 JSON',
+  PRESENTATION_ZONE_NOT_FOUND: '复合版式分区（zoneId）不存在，请先检查页面可用分区列表。',
+  PRESENTATION_PATCH_INVALID: '演示文稿局部修改参数无效，请核对页面索引、节点/边标识与补丁字段。',
+  PRESENTATION_SPEC_INVALID: '演示文稿规格校验未通过，请补齐必填字段并检查版式参数。',
+  DIAGRAM_PATCH_INVALID: '方案图局部修改参数无效，请核对操作类型与补丁字段。',
+  DIAGRAM_SPEC_INVALID: '方案图规格校验未通过，请核对图类型与必填字段。',
+  DRAMA_PATCH_INVALID: '短剧局部修改参数无效，请核对场景/节拍/角色标识与补丁字段。',
+  DRAMA_SPEC_INVALID: '短剧规格校验未通过，请补齐必填字段并检查脚本结构。',
+  SCHEDULE_TIMEZONE_INVALID: '定时任务时区无效，请使用合法的 IANA 时区名称（如 Asia/Shanghai 或 UTC）。'
 };
 
 /** Compact target chip text for a tool step (command line, network target, or workspace path). */

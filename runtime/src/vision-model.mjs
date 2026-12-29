@@ -1,4 +1,4 @@
-import { normalizeContextModelId } from './model-context-limits.mjs';
+import { normalizeContextModelId, parseQualifiedModelRef } from './model-context-limits.mjs';
 import { resolveModelReasoningEffort } from './model-config.mjs';
 
 export const VISION_CAPABILITY_RE = /^(?:vision|multimodal|image|vlm)$/iu;
@@ -27,6 +27,20 @@ export function isModelMarkedVisionUnsupported(providerOrEntry) {
   const key = visionCacheKey(providerOrEntry);
   return Boolean(key && runtimeUnsupportedVisionModels.has(key));
 }
+
+const SKETCH_OR_DIAGRAM_PROMPT_RE = /(?:草图|手绘|白板|线框|示意图|画图|架构图|拓扑图|流程图|时序图|\bpptx?\b|幻灯片|胶片|元素|图形|\bsketch\b|\bwhiteboard\b|\bwireframe\b|\bdiagram\b|\bflowchart\b|\btopology\b|\bslides?\b|\bpowerpoint\b)/iu;
+
+const SKETCH_VISION_ANALYSIS_ADDENDUM = [
+  '',
+  'SKETCH-TO-NATIVE-PPT SPATIAL BLUEPRINT (required because this request involves a sketch/diagram/PPT):',
+  '- Recommend the best native editable PPT layout (NEVER recommend rasterized <svg> when native PPT elements are needed):',
+  '  * `freeform` (preferred for custom 2D sketches: hub-and-spoke, central core + satellites, cycle/ring, nested dashed zones, mixed cylinders/clouds/diamonds/chevrons/ellipses/block arrows/braces/annotations).',
+  '  * `architecture`, `topology`, `flowchart`, or `sequence` ONLY when the sketch strictly matches those structured grids.',
+  '- Map the image onto a normalized `1000 × 560` canvas (origin top-left) and list:',
+  '  1. Every outer container/boundary/zone (`shape: "container"`, `borderStyle: "dashed"|"solid"`, `[x, y, w, h]`, exact title, enclosed child IDs).',
+  '  2. Every shape/node (`id`, closest native `shape` primitive: `roundRect|rect|pill|ellipse|diamond|cylinder|cloud|hexagon|octagon|pentagon|parallelogram|trapezoid|triangle|chevron|homePlate|rightArrow|leftArrow|upArrow|downArrow|leftRightArrow|upDownArrow|circularArrow|document|cube|funnel|donut|callout|leftBrace|rightBrace|text`, `[x, y, w, h]`, verbatim `label`/`detail`/`bullets`, approximate fill/stroke hex colors or tone).',
+  '  3. Every connector/arrow (`from -> to`, `fromPort`, `toPort` in `top|bottom|left|right`, `routing: "orthogonal"|"straight"`, direction `one-way|bidirectional|none`, `style: "solid"|"dashed"`, verbatim arrow label).'
+].join('\n');
 
 const VISION_ANALYSIS_SYSTEM_PROMPT = [
   'You are a high-precision visual inspection specialist assisting a primary coding/reasoning model that cannot directly view images.',
@@ -64,8 +78,23 @@ export function supportsVisionModel(providerOrEntry, { env = process.env, modelC
   const capabilities = Array.isArray(providerOrEntry.capabilities) ? providerOrEntry.capabilities : [];
   if (capabilities.some((cap) => VISION_CAPABILITY_RE.test(String(cap ?? '').trim()))) return true;
   if (modelConfig && typeof modelConfig.visionModel === 'string' && modelConfig.visionModel.trim() && model) {
-    if (normalizeContextModelId(modelConfig.visionModel) === normalizeContextModelId(model)) {
-      return true;
+    const configuredRef = parseQualifiedModelRef(modelConfig.visionModel);
+    if (normalizeContextModelId(configuredRef.modelId) === normalizeContextModelId(model)) {
+      if (!configuredRef.providerId) return true;
+      const entryRef = parseQualifiedModelRef(providerOrEntry.modelId ?? '');
+      if (entryRef.providerId) {
+        if (entryRef.providerId === configuredRef.providerId) return true;
+      } else if (Array.isArray(modelConfig.providers)) {
+        const targetProvider = modelConfig.providers.find((entry) => entry && entry.id === configuredRef.providerId);
+        if (targetProvider) {
+          const targetKind = String(targetProvider.provider ?? '').trim().toLowerCase();
+          const targetRoute = String(targetProvider.endpoint ?? targetProvider.baseURL ?? '').trim().replace(/\/+$/u, '').toLowerCase();
+          const candidateRoute = String(providerOrEntry.endpoint ?? providerOrEntry.baseURL ?? '').trim().replace(/\/+$/u, '').toLowerCase();
+          if (targetKind === provider && (!targetRoute || !candidateRoute || targetRoute === candidateRoute)) {
+            return true;
+          }
+        }
+      }
     }
   }
   if (mode === 'force') return Boolean(model || provider);
@@ -131,19 +160,137 @@ const isSameModelRoute = (entry, activeProvider, modelConfig) => {
   return true;
 };
 
+const defaultProtocolForVisionProvider = (provider) => {
+  if (provider === 'deepseek') return 'deepseek-harness';
+  if (provider === 'anthropic') return 'anthropic-messages';
+  if (provider === 'openai-chat' || provider === 'compatible') return 'chat-completions';
+  return 'responses';
+};
+
+const defaultApiKeyEnvForVisionProvider = (entry) => {
+  if (entry?.apiKeyEnv) return entry.apiKeyEnv;
+  if (entry?.provider === 'deepseek') return 'DEEPSEEK_API_KEY';
+  if (entry?.provider === 'anthropic') return 'ANTHROPIC_API_KEY';
+  if (entry?.provider === 'openai' || entry?.provider === 'openai-responses') return 'OPENAI_API_KEY';
+  return undefined;
+};
+
+const entryFromProviderRecord = (providerEntry, rawModelId, entryModelId, modelConfig) => {
+  if (!providerEntry || isDeepSeekHarnessRoute(providerEntry)) return undefined;
+  const effortMatch = resolveModelReasoningEffort({
+    modelId: entryModelId,
+    efforts: modelConfig?.modelReasoningEfforts
+  });
+  const apiKeyEnv = defaultApiKeyEnvForVisionProvider(providerEntry);
+  return {
+    modelId: entryModelId,
+    provider: providerEntry.provider,
+    protocol: providerEntry.protocol ?? defaultProtocolForVisionProvider(providerEntry.provider),
+    model: rawModelId,
+    ...(providerEntry.baseURL ? { baseURL: providerEntry.baseURL } : {}),
+    ...(providerEntry.endpoint ? { endpoint: providerEntry.endpoint } : {}),
+    ...(apiKeyEnv ? { apiKeyEnv } : {}),
+    ...(providerEntry.headers ? { headers: providerEntry.headers } : {}),
+    ...(providerEntry.sessionHeader ? { sessionHeader: providerEntry.sessionHeader } : {}),
+    ...(effortMatch.source === 'configured' ? { reasoningEffort: effortMatch.effort } : {}),
+    capabilities: ['vision'],
+    state: 'ACTIVE'
+  };
+};
+
+const routeMatchesNormalized = (a, b) => {
+  const urlA = String(a?.endpoint ?? a?.baseURL ?? '').trim().replace(/\/+$/u, '').toLowerCase();
+  const urlB = String(b?.endpoint ?? b?.baseURL ?? '').trim().replace(/\/+$/u, '').toLowerCase();
+  const provA = String(a?.provider ?? '').trim().toLowerCase();
+  const provB = String(b?.provider ?? '').trim().toLowerCase();
+  if (provA && provB && provA !== provB) return false;
+  if (urlA && urlB && urlA !== urlB) return false;
+  return Boolean(provA && provB);
+};
+
+const matchVendorFamilyProvider = (bareModelId, enabledProviders, modelConfig) => {
+  const normalized = normalizeContextModelId(bareModelId);
+  if (!normalized || !Array.isArray(enabledProviders) || enabledProviders.length === 0) return undefined;
+  const isAnthropicModel = /^claude-/iu.test(normalized);
+  const isGeminiModel = /^gemini/iu.test(normalized);
+  const isOpenAiModel = /^(?:gpt-|chatgpt-4o|o[134](?:[-.]|$))/iu.test(normalized);
+  const isMatch = (entry) => {
+    const id = String(entry?.id ?? '').trim().toLowerCase();
+    const prov = String(entry?.provider ?? '').trim().toLowerCase();
+    const route = String(entry?.endpoint ?? entry?.baseURL ?? '').trim().toLowerCase();
+    if (isAnthropicModel) return prov === 'anthropic';
+    if (isGeminiModel) return id.includes('gemini') || route.includes('generativelanguage.googleapis.com');
+    if (isOpenAiModel) return id === 'openai' || route.includes('api.openai.com');
+    return false;
+  };
+  if (!isAnthropicModel && !isGeminiModel && !isOpenAiModel) return undefined;
+  if (modelConfig && !isDeepSeekHarnessRoute(modelConfig) && isMatch({
+    id: modelConfig.activeProviderId,
+    provider: modelConfig.provider,
+    endpoint: modelConfig.endpoint,
+    baseURL: modelConfig.baseURL
+  })) {
+    return undefined;
+  }
+  return enabledProviders.find((entry) => isMatch(entry));
+};
+
 const buildVisionEntryFromModelId = (visionModelId, modelConfig, models) => {
   const id = typeof visionModelId === 'string' ? visionModelId.trim() : '';
   if (!id) return undefined;
-  const matched = models.find((m) => m.modelId === id || m.id === id || m.model === id);
-  if (matched) {
-    if (isDeepSeekHarnessRoute(matched)) return undefined;
+  const ref = parseQualifiedModelRef(id);
+  const providers = Array.isArray(modelConfig?.providers) ? modelConfig.providers : [];
+  const enabledNonDeepSeekProviders = providers.filter(
+    (entry) => entry && entry.enabled !== false && !isDeepSeekHarnessRoute(entry)
+  );
+
+  // Qualified reference (`providerId::modelId`) must never leak to a different provider.
+  if (ref.providerId) {
+    const matchedQualified = models.find(
+      (m) => !isDeepSeekHarnessRoute(m) && (m.modelId === id || m.id === id)
+    );
+    if (matchedQualified) {
+      return {
+        ...matchedQualified,
+        capabilities: [...new Set([...(Array.isArray(matchedQualified.capabilities) ? matchedQualified.capabilities : []), 'vision'])]
+      };
+    }
+    const providerEntry = enabledNonDeepSeekProviders.find((entry) => entry.id === ref.providerId);
+    if (providerEntry) {
+      return entryFromProviderRecord(providerEntry, ref.modelId, id, modelConfig);
+    }
+    return undefined;
+  }
+
+  // Bare model ID: check synthesized/explicit catalog entries first (preferring active route if tied).
+  const candidateMatches = models.filter(
+    (m) => !isDeepSeekHarnessRoute(m) && (m.modelId === id || m.id === id || m.model === id)
+  );
+  if (candidateMatches.length > 0) {
+    const matched = candidateMatches.find((m) => modelConfig && !isDeepSeekHarnessRoute(modelConfig) && routeMatchesNormalized(m, modelConfig))
+      ?? candidateMatches[0];
     return {
       ...matched,
       capabilities: [...new Set([...(Array.isArray(matched.capabilities) ? matched.capabilities : []), 'vision'])]
     };
   }
-  if (!modelConfig || typeof modelConfig !== 'object') return undefined;
-  if (isDeepSeekHarnessRoute(modelConfig)) return undefined;
+
+  if (enabledNonDeepSeekProviders.length > 0) {
+    const exactDefaultMatch = enabledNonDeepSeekProviders.find((entry) => entry.model === id);
+    if (exactDefaultMatch) {
+      return entryFromProviderRecord(exactDefaultMatch, id, `${exactDefaultMatch.id}::${id}`, modelConfig);
+    }
+    const vendorMatch = matchVendorFamilyProvider(id, enabledNonDeepSeekProviders, modelConfig);
+    if (vendorMatch) {
+      return entryFromProviderRecord(vendorMatch, id, `${vendorMatch.id}::${id}`, modelConfig);
+    }
+    if (isDeepSeekHarnessRoute(modelConfig)) {
+      const fallbackProvider = enabledNonDeepSeekProviders[0];
+      return entryFromProviderRecord(fallbackProvider, id, `${fallbackProvider.id}::${id}`, modelConfig);
+    }
+  }
+
+  if (!modelConfig || typeof modelConfig !== 'object' || isDeepSeekHarnessRoute(modelConfig)) return undefined;
   const effortMatch = resolveModelReasoningEffort({
     modelId: id,
     efforts: modelConfig.modelReasoningEfforts
@@ -152,7 +299,7 @@ const buildVisionEntryFromModelId = (visionModelId, modelConfig, models) => {
     modelId: id,
     provider: modelConfig.provider,
     protocol: modelConfig.protocol,
-    model: id,
+    model: ref.modelId || id,
     ...(modelConfig.baseURL ? { baseURL: modelConfig.baseURL } : {}),
     ...(modelConfig.endpoint ? { endpoint: modelConfig.endpoint } : {}),
     ...(modelConfig.apiKeyEnv ? { apiKeyEnv: modelConfig.apiKeyEnv } : {}),
@@ -337,9 +484,13 @@ export async function runVisionAnalysisTask({
   if (!Array.isArray(imageBlocks) || imageBlocks.length === 0) {
     return { text: '', reasoningChars: 0, model: visionProvider.model, provider: visionProvider.provider };
   }
+  const wantsSketchBlueprint = kind === 'sketch-blueprint'
+    || (kind === 'user-images' && SKETCH_OR_DIAGRAM_PROMPT_RE.test(String(prompt ?? '')));
   const system = kind === 'tool-visual-observation'
     ? TOOL_VISUAL_ANALYSIS_SYSTEM_PROMPT
-    : VISION_ANALYSIS_SYSTEM_PROMPT;
+    : (wantsSketchBlueprint
+      ? `${VISION_ANALYSIS_SYSTEM_PROMPT}\n${SKETCH_VISION_ANALYSIS_ADDENDUM}`
+      : VISION_ANALYSIS_SYSTEM_PROMPT);
   const userTextParts = [];
   if (typeof prompt === 'string' && prompt.trim()) {
     userTextParts.push(`User request / goal:\n${prompt.trim().slice(0, 4000)}`);
@@ -371,7 +522,7 @@ export async function runVisionAnalysisTask({
       messages: visionMessages,
       signal,
       cacheRole: 'vision',
-      transportBudget: { remaining: 2 },
+      transportBudget: { remaining: 3 },
       maxTokens
     })) {
       if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {

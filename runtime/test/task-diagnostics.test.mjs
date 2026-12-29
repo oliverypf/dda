@@ -17,6 +17,7 @@ import {
   aggregateCrossTaskRsi,
   analyzePatchAndSchemaFailures,
   analyzePathAnomaliesAndLoops,
+  analyzeShellEnvironmentFailures,
   assessDiagnosticEvidence,
   classifyFailureTaxonomy,
   collectTaskDiagnosticBundle,
@@ -1556,19 +1557,50 @@ test('aggregateCrossTaskRsi clusters recurring failures across threads, promotes
   }
 });
 
-test('classifyFailureTaxonomy separates TOOL_OUTPUT_AFTER_EFFECT and output contract errors from SHELL_COMMAND_FAILURE', () => {
+test('classifyFailureTaxonomy separates TOOL_OUTPUT_AFTER_EFFECT and output contract errors from SHELL_COMMAND_FAILURE and TOOL_SCHEMA_OR_ARG_ERROR', () => {
   assert.deepEqual(
     classifyFailureTaxonomy({ tool: 'shell.execute', errorCode: 'TOOL_OUTPUT_AFTER_EFFECT' }),
-    { taxonomy: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, isPolicyBlock: false }
+    { taxonomy: FAILURE_TAXONOMY.TOOL_OUTPUT_CONTRACT_ERROR, isPolicyBlock: false }
   );
   assert.deepEqual(
     classifyFailureTaxonomy({ tool: 'shell.execute', errorCode: 'TOOL_OUTPUT_TOO_LARGE' }),
+    { taxonomy: FAILURE_TAXONOMY.TOOL_OUTPUT_CONTRACT_ERROR, isPolicyBlock: false }
+  );
+  assert.deepEqual(
+    classifyFailureTaxonomy({ tool: 'shell.execute', errorCode: 'TOOL_INVALID_INPUT' }),
     { taxonomy: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, isPolicyBlock: false }
   );
   assert.deepEqual(
     classifyFailureTaxonomy({ tool: 'shell.execute', errorCode: 'EXECUTOR_RESULT_FAILED' }),
     { taxonomy: FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE, isPolicyBlock: false }
   );
+
+  const suggestions = deriveRsiSuggestions({
+    preliminarySignals: [
+      { code: 'TOOL_OR_COMMAND_HARD_FAILURE', severity: 'HIGH', summary: 'hard failures' },
+      { code: 'SHELL_COMMAND_FAILURE', severity: 'HIGH', summary: 'shell failure' },
+      { code: 'TOOL_OUTPUT_CONTRACT_ERROR', severity: 'MEDIUM', summary: 'output oversized' }
+    ],
+    failureEvents: [
+      {
+        tool: 'shell.execute',
+        taxonomy: FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE,
+        errorCode: 'EXECUTOR_RESULT_FAILED',
+        sanitizedArgs: { command: 'npm', args: ['run', 'build:windows:installer'], cwd: 'desktop' }
+      },
+      {
+        tool: 'shell.execute',
+        taxonomy: FAILURE_TAXONOMY.TOOL_OUTPUT_CONTRACT_ERROR,
+        errorCode: 'TOOL_OUTPUT_AFTER_EFFECT',
+        sanitizedArgs: { command: 'powershell', args: ['-NoProfile', '-Command', 'Get-ChildItem -Recurse'] },
+        errorMessage: 'output exceeds configured limit'
+      }
+    ]
+  });
+  assert.ok(suggestions.some((s) => s.id === 'rsi-tool-output-budget-convergence'), JSON.stringify(suggestions.map((s) => s.id)));
+  assert.ok(!suggestions.some((s) => s.id === 'rsi-tool-schema-json-repair'), JSON.stringify(suggestions.map((s) => s.id)));
+  const contractSuggestion = suggestions.find((s) => s.id === 'rsi-tool-contract-ergonomics');
+  assert.match(contractSuggestion?.title ?? '', /npm/);
 });
 
 test('firstFailureAnchor preserves Patient Zero across >20 failures and discoverDynamicSourceTargets builds snippets & outlines', async () => {
@@ -1728,6 +1760,292 @@ test('verifyDiagnosisReportGrounding and scoreDiagnosisReportRubric catch halluc
     const goodScore = scoreDiagnosisReportRubric(goodReport, bundle, goodGrounding);
     assert.ok(goodScore.score >= 95, `expected good score >= 95, got ${goodScore.score}: ${JSON.stringify(goodScore.deductions)}`);
     assert.equal(goodScore.grade, 'EXCELLENT');
+
+    // Historical deleted file citations must not be flagged as unverified files.
+    const deletedRefReport = [
+      '# DDA 任务问题根因定位报告（已脱敏）',
+      '## 3. 根因定位结论',
+      '- 提交 `95c6349` 删除了 `desktop/src-tauri/src/bin/openviking-server.rs` 并新增回归守卫。',
+      '- 运行时目录当时残留已退役的 `desktop/src-tauri/src/bin/openviking-server.rs`（当前已返回 ENOENT）。'
+    ].join('\n');
+    const deletedGrounding = verifyDiagnosisReportGrounding(deletedRefReport, { workspaceCwd: wsDir, bundle });
+    assert.deepEqual(deletedGrounding.unverifiedFiles, []);
+    assert.equal(deletedGrounding.needsRepair, false, JSON.stringify(deletedGrounding.issues));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('win32 multi-cause presentation schema + Python GBK run indexes active Windows executor, pre-slices schema/task-runner/executor sources, emits exact forensics & dual-cause verdict', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-task-diag-win-schema-'));
+  const dbPath = join(dir, 'hmcodex.db');
+  const threadPath = join(dir, 'threads.json');
+  const trajectoryPath = join(dir, 'trajectory.jsonl');
+  const logDir = join(dir, 'logs');
+  const wsDir = join(dir, 'repo');
+  await mkdir(logDir, { recursive: true });
+  await mkdir(join(wsDir, 'runtime', 'src', 'plugins'), { recursive: true });
+  await mkdir(join(wsDir, 'runtime', 'src', 'platform'), { recursive: true });
+  try {
+    await writeFile(
+      join(wsDir, 'runtime', 'src', 'tool-registry.mjs'),
+      [
+        'const validateValue = (value, schema, path = "input") => {',
+        '  if (schema.additionalProperties === false) {',
+        '    return `${path}.x is not allowed`;',
+        '  }',
+        '  return null;',
+        '};',
+        'const describeSchemaFailureDetails = (rootSchema, errorPath) => ({});',
+        'fail(TOOL_ERROR_CODES.INVALID_INPUT, inputError, {});'
+      ].join('\n'),
+      'utf8'
+    );
+    await writeFile(
+      join(wsDir, 'runtime', 'src', 'plugins', 'task-runner.mjs'),
+      [
+        'const expose = (tool) => ({',
+        '  parameters: tool.promptSchema ?? tool.inputSchema',
+        '});',
+        'export const buildToolInputSchemaGuidance = (toolName) => ({ hint: toolName });',
+        'const wrapError = () => ({',
+        "  nextAction: 'FIX_ARGS',",
+        '  allowedKeys: ["title"]',
+        '});'
+      ].join('\n'),
+      'utf8'
+    );
+    await writeFile(
+      join(wsDir, 'runtime', 'src', 'restricted-windows-executor.mjs'),
+      [
+        'export const safeEnvironment = (provided) => ({ ...process.env, ...(provided || {}) });',
+        'export class RestrictedWindowsExecutor {}'
+      ].join('\n'),
+      'utf8'
+    );
+    await writeFile(
+      join(wsDir, 'runtime', 'src', 'controlled-tools.mjs'),
+      [
+        "registry.register({ name: 'shell.execute', handler: async () => ({}) });"
+      ].join('\n'),
+      'utf8'
+    );
+    await writeFile(
+      join(wsDir, 'runtime', 'src', 'presentation-tools.mjs'),
+      [
+        'const slideSchema = { properties: { title: {} } };',
+        'export const topoStageSchema = { properties: { title: {}, nodes: {} } };',
+        'const topoNodeItemSchema = { properties: { label: {} } };',
+        'const slidePatchFieldsSchema = { properties: { ...slideSchema.properties } };',
+        'const buildPromptSchema = {',
+        '  properties: {',
+        '    appendix: { type: "boolean" }',
+        '  }',
+        '};',
+        'const patchPromptSchema = { properties: { ops: {} } };',
+        "registry.register({",
+        "  name: 'presentation.patch',",
+        '  promptSchema: patchPromptSchema,',
+        '  handler: async () => ({})',
+        '});',
+        "registry.register({",
+        "  name: 'presentation.plan_storyline',",
+        '  handler: async () => ({})',
+        '});'
+      ].join('\n'),
+      'utf8'
+    );
+    await writeFile(
+      join(wsDir, 'runtime', 'src', 'presentation-builder.mjs'),
+      [
+        'const nodeLabel = cleanText(node.label ?? node.title ?? node.name, 72);',
+        'const stTitle = cleanText(st.title ?? st.name ?? st.label, 64);',
+        'const rawNodes = Array.isArray(st.nodes) ? st.nodes : (Array.isArray(st.items) ? st.items : []);'
+      ].join('\n'),
+      'utf8'
+    );
+
+    const eventStore = createHarnessEventStore({ storagePath: dbPath });
+    const trajectory = createTrajectoryStore(trajectoryPath, { harnessEventStore: eventStore });
+    const threads = createThreadStore({ storagePath: threadPath, eventStore });
+    const thread = await threads.create({ title: '写介绍dda的胶片', cwd: wsDir });
+    await threads.setState(thread.id, 'COMPLETED');
+    const runId = 'run-win-schema-gbk-001';
+    await threads.attachRun(thread.id, { runId, sessionId: 'sess-win-schema-1' });
+    const baseTs = Date.now() - 10_000;
+    await trajectory.append({ runId, kind: 'TaskRunCreated', emittedAtMs: baseTs, payload: { threadId: thread.id } });
+    const schemaErrors = [
+      ['presentation.plan_storyline', 'input.slides[12].appendix is not allowed'],
+      ['presentation.patch', 'input.ops[0].slide.layers[0].items is not allowed'],
+      ['presentation.patch', 'input.ops[0].slide.stages[0].name is not allowed'],
+      ['presentation.patch', 'input.ops[0].slide.stages[0].nodes[0] does not satisfy anyOf (input.ops[0].slide.stages[0].nodes[0].title is not allowed)']
+    ];
+    for (let i = 0; i < schemaErrors.length; i += 1) {
+      const [name, message] = schemaErrors[i];
+      await trajectory.append({
+        runId,
+        kind: 'ToolInvocationCompleted',
+        emittedAtMs: baseTs + 100 * (i + 1),
+        payload: { name, ok: false, errorCode: 'TOOL_INVALID_INPUT', message }
+      });
+    }
+    const outDigest = 'sha256:' + 'c'.repeat(64);
+    await saveProcessOutputLog(dbPath, runId, outDigest, {
+      command: 'python',
+      args: ['-c', 'print("•")'],
+      cwd: '.',
+      exitCode: 1,
+      stderr: "UnicodeEncodeError: 'gbk' codec can't encode character '\\u2022' in position 0: illegal multibyte sequence"
+    });
+    await trajectory.append({
+      runId,
+      kind: 'ActionFailed',
+      emittedAtMs: baseTs + 900,
+      payload: {
+        capability: 'shell.execute',
+        command: 'python',
+        args: ['-c', 'print("•")'],
+        exitCode: 1,
+        errorCode: 'EXECUTOR_RESULT_FAILED',
+        outputDigest: outDigest,
+        message: "UnicodeEncodeError: 'gbk' codec can't encode character '\\u2022'"
+      }
+    });
+    await trajectory.append({ runId, kind: 'TaskRunCompleted', emittedAtMs: baseTs + 1000, payload: { outcomeStatus: 'SUCCEEDED' } });
+
+    const bundle = await collectTaskDiagnosticBundle({
+      harnessPath: dbPath,
+      threadPath,
+      trajectoryPath,
+      logDir,
+      threadId: thread.id,
+      workspaceRoot: wsDir,
+      platform: 'win32',
+      releaseChannel: 'WINDOWS_FULL_LOCAL',
+      skipSkillLookup: true
+    });
+
+    assert.ok(bundle.toolSourceIndex?.['presentation.patch']?.includes('runtime/src/presentation-tools.mjs'));
+    assert.ok(bundle.toolSourceIndex?.['presentation.patch']?.includes('runtime/src/presentation-builder.mjs'));
+    assert.ok(bundle.toolSourceIndex?.['presentation.patch']?.includes('runtime/src/plugins/task-runner.mjs'));
+    assert.ok(bundle.toolSourceIndex?.['shell.execute']?.includes('runtime/src/restricted-windows-executor.mjs'));
+    assert.ok(!bundle.toolSourceIndex?.['shell.execute']?.includes('runtime/src/platform/executor.mjs'));
+
+    assert.ok(bundle.toolSourceSnippets?.['runtime/src/presentation-tools.mjs']?.length > 0);
+    assert.ok(bundle.toolSourceSnippets?.['runtime/src/restricted-windows-executor.mjs']?.length > 0);
+    assert.ok(bundle.toolSourceSnippets?.['runtime/src/plugins/task-runner.mjs']?.length > 0);
+    assert.ok(bundle.toolSourceSnippets?.['runtime/src/tool-registry.mjs']?.length > 0);
+
+    const scd = bundle.evidenceAssessment?.schemaContractDiagnostics;
+    assert.equal(scd?.schemaContractFailureCount, 4);
+    assert.equal(scd?.jsonParseFailureCount, 0);
+    assert.equal(scd?.modelFacingGuidanceAlreadyInTaskRunner, true);
+    assert.equal(scd?.promptSchemaExposureActive, true);
+    assert.ok(scd?.toolsWithCondensedPromptSchema?.includes('presentation.patch'));
+    assert.equal(scd?.sharedBuildAndPatchSlideSchema, true);
+    assert.ok(scd?.schemaBuilderAliasDrifts?.some((d) => d.rejectedKey === 'name'));
+    assert.ok(scd?.schemaBuilderAliasDrifts?.some((d) => d.rejectedKey === 'title'));
+    assert.ok(scd?.schemaBuilderAliasDrifts?.some((d) => d.rejectedKey === 'items'));
+    assert.ok(scd?.promptSchemaCrossToolConflicts?.some((c) => c.tool === 'presentation.plan_storyline' && c.rejectedKey === 'appendix'));
+
+    const sed = bundle.evidenceAssessment?.shellEnvironmentDiagnostics;
+    assert.equal(sed?.windowsPythonEncodingFailureCount, 1);
+    assert.equal(sed?.activeExecutorModule, 'runtime/src/restricted-windows-executor.mjs');
+    assert.equal(sed?.activeEnvFunction, 'safeEnvironment');
+    assert.equal(analyzeShellEnvironmentFailures(bundle.failureEvents, bundle.runs, { platform: 'win32' })?.activeEnvFunction, 'safeEnvironment');
+
+    const rsiIds = bundle.rsiSuggestions.map((s) => s.id);
+    assert.ok(rsiIds.includes('rsi-tool-schema-contract-alignment'), JSON.stringify(rsiIds));
+    assert.ok(rsiIds.includes('rsi-windows-python-utf8-env'), JSON.stringify(rsiIds));
+    assert.ok(!rsiIds.includes('rsi-tool-schema-json-repair'), JSON.stringify(rsiIds));
+    for (const s of bundle.rsiSuggestions) {
+      assert.ok(s.shortNote && s.shortNote.length <= 50, `shortNote too long: ${s.shortNote}`);
+    }
+
+    const rootLine = /^-\s*\*\*手打定位结论\*\*：(.+)$/mu.exec(bundle.offlineHandoffMarkdown ?? '')?.[1] ?? '';
+    assert.ok(rootLine.length > 0 && rootLine.length < 50, `rootLine invalid: ${rootLine}`);
+    assert.match(rootLine, /presentation.*×4/);
+    assert.match(rootLine, /pythonGBK/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('grounding, rubric, and validator catch win32 wrong-executor attribution, duplicate validateValue allowedKeys proposal, and omitted primary taxonomy in short summary', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dda-diag-guards-abc-'));
+  const wsDir = join(dir, 'repo');
+  await mkdir(join(wsDir, 'runtime', 'src', 'plugins'), { recursive: true });
+  await mkdir(join(wsDir, 'runtime', 'src', 'platform'), { recursive: true });
+  try {
+    await writeFile(join(wsDir, 'runtime', 'src', 'restricted-windows-executor.mjs'), 'export const safeEnvironment = () => ({});\n', 'utf8');
+    await writeFile(join(wsDir, 'runtime', 'src', 'platform', 'executor.mjs'), 'const executionEnv = () => ({});\n', 'utf8');
+    await writeFile(join(wsDir, 'runtime', 'src', 'tool-registry.mjs'), 'const validateValue = () => null;\n', 'utf8');
+    await writeFile(join(wsDir, 'runtime', 'src', 'plugins', 'task-runner.mjs'), 'export const buildToolInputSchemaGuidance = () => ({});\n', 'utf8');
+
+    const bundle = {
+      environment: { platform: 'win32', releaseChannel: 'WINDOWS_FULL_LOCAL' },
+      totalHardFailures: 5,
+      failureStats: {
+        hardFailureCount: 5,
+        byTaxonomy: {
+          TOOL_SCHEMA_OR_ARG_ERROR: 4,
+          SHELL_COMMAND_FAILURE: 1
+        }
+      },
+      failureEvents: [
+        { runId: 'r1', sequence: 1, tool: 'presentation.patch', taxonomy: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, errorCode: 'TOOL_INVALID_INPUT', errorMessage: 'input.ops[0].slide.stages[0].name is not allowed' },
+        { runId: 'r1', sequence: 2, tool: 'presentation.patch', taxonomy: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, errorCode: 'TOOL_INVALID_INPUT', errorMessage: 'input.ops[0].slide.layers[0].items is not allowed' },
+        { runId: 'r1', sequence: 3, tool: 'presentation.patch', taxonomy: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, errorCode: 'TOOL_INVALID_INPUT', errorMessage: 'input.ops[0].slide.stages[0].nodes[0].title is not allowed' },
+        { runId: 'r1', sequence: 4, tool: 'presentation.plan_storyline', taxonomy: FAILURE_TAXONOMY.TOOL_SCHEMA_OR_ARG_ERROR, errorCode: 'TOOL_INVALID_INPUT', errorMessage: 'input.slides[12].appendix is not allowed' },
+        { runId: 'r1', sequence: 5, tool: 'shell.execute', taxonomy: FAILURE_TAXONOMY.SHELL_COMMAND_FAILURE, errorCode: 'EXECUTOR_RESULT_FAILED', exitCode: 1, errorMessage: "UnicodeEncodeError: 'gbk' codec can't encode character '\\u2022'" }
+      ],
+      evidenceAssessment: {
+        level: 'CONFIRMED',
+        shellEnvironmentDiagnostics: { windowsPythonEncodingFailureCount: 1 }
+      }
+    };
+
+    const flawedReport = [
+      '# DDA 任务问题根因定位报告（已脱敏）',
+      '## 1. 任务与环境信息',
+      '- `WINDOWS_FULL_LOCAL`',
+      '## 2. 问题现象与直接报错',
+      '- seq=1 `TOOL_INVALID_INPUT`、seq=5 `EXECUTOR_RESULT_FAILED`',
+      '## 3. 根因定位结论',
+      '- **可修复性判定**：可代码修复（DDA 侧可改进）',
+      '- 执行器 `runtime/src/platform/executor.mjs:1` 的 `executionEnv` 未注入 UTF-8。',
+      '- **已排除的替代假设**：已排除审批拦截与网络错误。',
+      '## 4. 关键证据链（已脱敏）',
+      '- seq=1 `TOOL_INVALID_INPUT`',
+      '## 5. 最小复现线索与修复建议',
+      '- 脱敏最小复现样本：sanitizedArgs={}',
+      '## 6. RSI 改进建议（递归自我改进 / 防复发演进）',
+      '- **[HIGH][工具契约] 内联提示**：在 `tool-registry.mjs` 的 `validateValue` 报错字符串中内联 `(allowed: a, b)` 提示｜目标改造面：`runtime/src/tool-registry.mjs`｜最小验证探针：断言 message 含 allowed。',
+      '## 最终结论（手打速记版）',
+      '- **问题性质**：可代码修复（DDA 侧可改进）',
+      '- **手打定位结论**：python GBK 编码崩溃致 exit=1',
+      '- **手打 RSI 改进**：shell 默认注入 PYTHONUTF8；presentation 示例须给合法字段'
+    ].join('\n');
+
+    const grounding = verifyDiagnosisReportGrounding(flawedReport, { workspaceCwd: wsDir, bundle });
+    assert.equal(grounding.needsRepair, true);
+    assert.equal(grounding.platformMismatches.length, 1);
+    assert.match(grounding.platformMismatches[0], /restricted-windows-executor\.mjs/);
+    assert.ok(grounding.duplicateCapabilities.some((msg) => msg.includes('buildToolInputSchemaGuidance')));
+
+    const score = scoreDiagnosisReportRubric(flawedReport, bundle, grounding);
+    assert.ok(score.score <= 70, `expected <= 70, got ${score.score}: ${JSON.stringify(score.deductions)}`);
+    assert.ok(score.deductions.some((d) => d.code === 'WRONG_PLATFORM_EXECUTOR'));
+    assert.ok(score.deductions.some((d) => d.code === 'DUPLICATE_CAPABILITY_PROPOSAL'));
+    assert.ok(score.deductions.some((d) => d.code === 'PRIMARY_CAUSE_OMITTED_IN_SUMMARY'));
+
+    const normalized = validateAndNormalizeDiagnosisReport(flawedReport, bundle, { grounding });
+    assert.ok(normalized.warnings.includes('PRIMARY_TAXONOMY_OMITTED_IN_SHORT_ROOT_CAUSE'));
+    assert.ok(normalized.warnings.includes('GROUNDING_PLATFORM_MISMATCH'));
+    assert.ok(normalized.warnings.includes('GROUNDING_DUPLICATE_CAPABILITY'));
+    const fixedRootLine = /^-\s*\*\*手打定位结论\*\*：(.+)$/mu.exec(normalized.markdown)?.[1] ?? '';
+    assert.match(fixedRootLine, /presentation参数越界×4\+/);
+    assert.ok(fixedRootLine.length < 50, `fixedRootLine >= 50: ${fixedRootLine}`);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

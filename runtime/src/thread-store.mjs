@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createHash } from 'node:crypto';
 import { mergeRecordsById, persistJsonFile, readPersistentJsonFile } from './persistent-json-store.mjs';
+import { sameThreadWorkspace } from './thread-workspace.mjs';
 
 const THREAD_STATES = Object.freeze(['IDLE', 'RUNNING', 'PAUSED', 'FAILED', 'COMPLETED']);
 const CHECKPOINT_PHASES = Object.freeze(['CLASSIFYING', 'PRECHECKING', 'ROUTING', 'ALLOCATING_CONTEXTS', 'PLANNING', 'EXECUTING', 'VERIFYING', 'DIAGNOSING', 'RECOVERING']);
@@ -261,7 +262,7 @@ export class ThreadStore {
               else delete thread.activeRunId;
               if (typeof payload.stateReason === 'string' && payload.stateReason) thread.stateReason = payload.stateReason;
             } else if (event.kind === 'ThreadWorkspaceBound') {
-              if (!thread.cwd && typeof payload.cwd === 'string') thread.cwd = payload.cwd;
+              if (typeof payload.cwd === 'string' && (payload.rebind === true || !thread.cwd)) thread.cwd = payload.cwd;
             } else if (event.kind === 'ThreadRunAttached') {
               const runId = typeof payload.runId === 'string' ? payload.runId : '';
               const sessionId = typeof payload.sessionId === 'string' && payload.sessionId ? payload.sessionId : undefined;
@@ -386,8 +387,37 @@ export class ThreadStore {
     if (!thread || !cwd || (thread.cwd && cwd !== thread.cwd)) throw new Error('THREAD_WORKSPACE_MISMATCH');
     if (!thread.cwd) {
       const updatedAtMs = Date.now();
-      await this.#appendThreadEvent('ThreadWorkspaceBound', { threadId, cwd, updatedAtMs }, 'thread-workspace:' + threadId);
+      await this.#appendThreadEvent(
+        'ThreadWorkspaceBound',
+        { threadId, cwd, updatedAtMs },
+        `thread-workspace:${threadId}:${updatedAtMs}:${randomUUID().slice(0, 8)}`
+      );
       Object.assign(thread, { cwd, updatedAtMs });
+      await this.#persist();
+    }
+    return structuredClone(thread);
+  }
+
+  async rebindWorkspace(threadId, cwd) {
+    await this.load();
+    const thread = this.#threads.get(threadId);
+    if (!thread) throw new Error('THREAD_NOT_FOUND');
+    const nextCwd = String(cwd ?? '').trim().slice(0, 1024);
+    const previousCwd = String(thread.cwd ?? '').trim();
+    const sameWorkspace = (!previousCwd && !nextCwd)
+      || (Boolean(previousCwd) && Boolean(nextCwd) && sameThreadWorkspace(previousCwd, nextCwd));
+    if (!sameWorkspace && thread.checkpoint) {
+      const clearedState = Array.isArray(thread.turns) && thread.turns.length > 0 ? 'COMPLETED' : 'IDLE';
+      await this.clearCheckpoint(threadId, { state: clearedState, reason: 'WORKSPACE_REBOUND' });
+    }
+    if (thread.cwd !== nextCwd) {
+      const updatedAtMs = Date.now();
+      await this.#appendThreadEvent(
+        'ThreadWorkspaceBound',
+        { threadId, cwd: nextCwd, previousCwd: thread.cwd, rebind: true, updatedAtMs },
+        `thread-workspace-rebind:${threadId}:${updatedAtMs}:${randomUUID().slice(0, 8)}`
+      );
+      Object.assign(thread, { cwd: nextCwd, updatedAtMs });
       await this.#persist();
     }
     return structuredClone(thread);
@@ -464,11 +494,13 @@ export class ThreadStore {
     await this.load();
     const thread = this.#threads.get(threadId); if (!thread) throw new Error('THREAD_NOT_FOUND');
     if (!THREAD_STATES.includes(state)) throw new Error('THREAD_STATE_INVALID');
-    const runId = typeof thread.activeRunId === 'string' && thread.activeRunId ? thread.activeRunId : `thread:${threadId}`;
+    const runId = typeof thread.activeRunId === 'string' && thread.activeRunId
+      ? thread.activeRunId
+      : (thread.checkpoint?.runId || `thread:${threadId}`);
     if (this.#eventStore) await this.#commitCheckpointEvent({
       threadId, runId, kind: 'ThreadCheckpointCleared',
       payload: { threadId, runId, state, reasonCode: typeof reason === 'string' ? reason.slice(0, 120) : undefined, updatedAtMs: thread.updatedAtMs },
-      commandId: `thread-checkpoint-clear:${threadId}:${state}:${thread.updatedAtMs}`
+      commandId: `thread-checkpoint-clear:${threadId}:${state}:${thread.updatedAtMs}:${randomUUID().slice(0, 8)}`
     });
     delete thread.checkpoint;
     thread.state = state;

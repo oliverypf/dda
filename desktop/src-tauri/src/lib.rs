@@ -24,6 +24,7 @@ mod dream_maintenance;
 mod notifications;
 mod computer_access;
 mod task_worktree;
+mod windows_env;
 mod windows_proxy;
 use task_worktree::{
     allocate_worktree, check_worktree_readiness, prune_stale_clean_worktrees,
@@ -216,6 +217,7 @@ impl Drop for AppLifetimeJob {
 struct RuntimeQueryWorker {
     runtime: PathBuf,
     worker_script: PathBuf,
+    env_fingerprint: u64,
     child: Child,
     stdin: Option<ChildStdin>,
     stdout_rx: mpsc::Receiver<std::io::Result<String>>,
@@ -240,6 +242,7 @@ struct AppState {
     dream_maintenance: DreamMaintenanceState,
     history_worker: Arc<Mutex<Option<RuntimeQueryWorker>>>,
     query_worker: Arc<Mutex<Option<RuntimeQueryWorker>>>,
+    wechat_worker: Arc<Mutex<Option<RuntimeQueryWorker>>>,
     app_job: Arc<AppLifetimeJob>,
 }
 
@@ -308,6 +311,38 @@ struct RuntimeModelSummary {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelProviderEntry {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<String>,
+    model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vision_model: Option<String>,
+    #[serde(rename = "baseURL", default, skip_serializing_if = "Option::is_none")]
+    base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    headers: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 struct ModelConfig {
     schema_version: String,
@@ -343,6 +378,12 @@ struct ModelConfig {
     /// 每个模型绑定的默认推理强度（auto | off | low | medium | high | max）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_reasoning_efforts: Option<std::collections::BTreeMap<String, String>>,
+    /// 多供应商模式下当前默认启用的供应商 ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_provider_id: Option<String>,
+    /// 多供应商连接列表；未设置时保持旧版单供应商行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    providers: Option<Vec<ModelProviderEntry>>,
 }
 
 impl Default for ModelConfig {
@@ -535,6 +576,8 @@ fn default_model_config() -> ModelConfig {
         verifier: None,
         model_context_limits: None,
         model_reasoning_efforts: None,
+        active_provider_id: None,
+        providers: None,
     }
 }
 
@@ -584,6 +627,31 @@ fn valid_context_model_id(value: &str) -> bool {
     })
 }
 
+fn valid_provider_id(value: &str) -> bool {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    if value.chars().count() > 64 {
+        return false;
+    }
+    chars.all(|character| {
+        character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+    })
+}
+
+fn canonical_qualified_model_key(id: &str) -> String {
+    if let Some((prefix, rest)) = id.split_once("::") {
+        if !prefix.is_empty() && !rest.is_empty() && valid_provider_id(prefix) {
+            let bare = rest.rsplit('/').next().unwrap_or(rest).to_ascii_lowercase();
+            return format!("{}::{bare}", prefix.to_ascii_lowercase());
+        }
+    }
+    let bare = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+    format!("::{bare}")
+}
+
 fn validate_model_context_limits(
     limits: Option<std::collections::BTreeMap<String, u32>>,
 ) -> Result<Option<std::collections::BTreeMap<String, u32>>, String> {
@@ -602,7 +670,7 @@ fn validate_model_context_limits(
         let id = model_id.trim();
         if model_id != id
             || !valid_context_model_id(id)
-            || !seen.insert(id.to_ascii_lowercase())
+            || !seen.insert(canonical_qualified_model_key(id))
         {
             return Err("上下文上限里的模型名无效".to_string());
         }
@@ -659,13 +727,148 @@ fn validate_model_reasoning_efforts(
     let mut seen = std::collections::HashSet::new();
     for (model_id, effort) in efforts {
         let id = model_id.trim();
-        let canonical = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+        let canonical = canonical_qualified_model_key(id);
         if model_id != id || !valid_context_model_id(id) || !seen.insert(canonical) {
             return Err("推理强度配置里的模型名无效".to_string());
         }
         let normalized = normalize_reasoning_effort(Some(effort), true)?
             .ok_or_else(|| "推理强度无效：仅支持 auto、off、low、medium、high、max".to_string())?;
         cleaned.insert(id.to_string(), normalized);
+    }
+    Ok(Some(cleaned))
+}
+
+fn valid_header_name(header: &str) -> bool {
+    !header.is_empty()
+        && header.len() <= 120
+        && header
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+        && ![
+            "accept",
+            "authorization",
+            "content-length",
+            "content-type",
+            "host",
+        ]
+        .contains(&header.to_ascii_lowercase().as_str())
+}
+
+fn default_protocol_for_provider(provider: &str) -> &'static str {
+    match provider {
+        "deepseek" => "deepseek-harness",
+        "anthropic" => "anthropic-messages",
+        "openai-chat" | "compatible" => "chat-completions",
+        _ => "responses",
+    }
+}
+
+fn validate_provider_entries(
+    providers: Option<Vec<ModelProviderEntry>>,
+) -> Result<Option<Vec<ModelProviderEntry>>, String> {
+    let Some(entries) = providers else {
+        return Ok(None);
+    };
+    if entries.len() > 64 {
+        return Err("模型供应商最多配置 64 个".to_string());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut cleaned = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        entry.id = required_model_config_text(&entry.id, "providers.id", 64)?;
+        if !valid_provider_id(&entry.id) || !seen.insert(entry.id.clone()) {
+            return Err(format!("模型供应商 ID 无效或重复: {}", entry.id));
+        }
+        entry.name = optional_model_config_text(entry.name, "providers.name", 120)?;
+        entry.provider = required_model_config_text(&entry.provider, "providers.provider", 80)?;
+        if ![
+            "openai",
+            "openai-responses",
+            "openai-chat",
+            "compatible",
+            "anthropic",
+            "deepseek",
+        ]
+        .contains(&entry.provider.as_str())
+        {
+            return Err(format!("不支持的模型 Provider: {}", entry.provider));
+        }
+        let protocol = match entry.protocol {
+            Some(p) => required_model_config_text(&p, "providers.protocol", 40)?,
+            None => default_protocol_for_provider(&entry.provider).to_string(),
+        };
+        if ![
+            "responses",
+            "chat-completions",
+            "anthropic-messages",
+            "deepseek-harness",
+        ]
+        .contains(&protocol.as_str())
+        {
+            return Err(format!("不支持的模型协议: {protocol}"));
+        }
+        if entry.provider == "deepseek" && protocol != "deepseek-harness" {
+            return Err("DeepSeek Provider 需要 deepseek-harness 协议".to_string());
+        }
+        if entry.provider == "anthropic" && protocol != "anthropic-messages" {
+            return Err("Anthropic Provider 需要 anthropic-messages 协议".to_string());
+        }
+        entry.protocol = Some(protocol);
+        entry.model = required_model_config_text(&entry.model, "providers.model", 200)?;
+        entry.vision_model = match entry.vision_model {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > 200
+                    || trimmed.chars().any(char::is_control)
+                    || !valid_context_model_id(trimmed)
+                {
+                    return Err("供应商视觉模型 ID 格式无效".to_string());
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
+        entry.base_url = validate_model_config_url(entry.base_url, "providers.baseURL")?;
+        entry.endpoint = validate_model_config_url(entry.endpoint, "providers.endpoint")?;
+        entry.api_key_env = match entry.api_key_env {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > 120 || !valid_api_key_env(trimmed) {
+                    return Err("供应商 API Key 环境变量名无效".to_string());
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
+        if let Some(headers) = &entry.headers {
+            if headers.len() > 32 {
+                return Err("供应商自定义 Header 最多 32 个".to_string());
+            }
+            for (name, val) in headers {
+                if !valid_header_name(name)
+                    || val.len() > 2000
+                    || val.contains('\r')
+                    || val.contains('\n')
+                {
+                    return Err(format!("供应商自定义 Header 无效: {name}"));
+                }
+            }
+        }
+        entry.session_header =
+            optional_model_config_text(entry.session_header, "providers.sessionHeader", 120)?;
+        if let Some(header) = &entry.session_header {
+            if !valid_header_name(header) {
+                return Err("供应商会话 Header 名称无效".to_string());
+            }
+        }
+        entry.reasoning_effort = normalize_reasoning_effort(entry.reasoning_effort, false)?;
+        cleaned.push(entry);
     }
     Ok(Some(cleaned))
 }
@@ -696,17 +899,28 @@ fn validate_model_config(mut config: ModelConfig) -> Result<ModelConfig, String>
         "openai-responses",
         "openai-chat",
         "compatible",
+        "anthropic",
         "deepseek",
     ]
     .contains(&config.provider.as_str())
     {
         return Err("不支持的模型 Provider".to_string());
     }
-    if !["responses", "chat-completions", "deepseek-harness"].contains(&config.protocol.as_str()) {
+    if ![
+        "responses",
+        "chat-completions",
+        "anthropic-messages",
+        "deepseek-harness",
+    ]
+    .contains(&config.protocol.as_str())
+    {
         return Err("不支持的模型协议".to_string());
     }
     if config.provider == "deepseek" && config.protocol != "deepseek-harness" {
         return Err("DeepSeek Provider 需要 deepseek-harness 协议".to_string());
+    }
+    if config.provider == "anthropic" && config.protocol != "anthropic-messages" {
+        return Err("Anthropic Provider 需要 anthropic-messages 协议".to_string());
     }
     if !valid_api_key_env(&config.api_key_env) {
         return Err("API Key 环境变量名无效".to_string());
@@ -765,23 +979,25 @@ fn validate_model_config(mut config: ModelConfig) -> Result<ModelConfig, String>
         }
     }
     if let Some(header) = &config.session_header {
-        if !header
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
-            || [
-                "accept",
-                "authorization",
-                "content-length",
-                "content-type",
-                "host",
-            ]
-            .contains(&header.to_ascii_lowercase().as_str())
-        {
+        if !valid_header_name(header) {
             return Err("会话 Header 名称无效".to_string());
         }
     }
     config.model_context_limits = validate_model_context_limits(config.model_context_limits)?;
     config.model_reasoning_efforts = validate_model_reasoning_efforts(config.model_reasoning_efforts)?;
+    config.providers = validate_provider_entries(config.providers)?;
+    config.active_provider_id =
+        optional_model_config_text(config.active_provider_id, "activeProviderId", 64)?;
+    if let Some(active_id) = &config.active_provider_id {
+        if !valid_provider_id(active_id) {
+            return Err("默认供应商 ID 无效".to_string());
+        }
+        if let Some(providers) = &config.providers {
+            if !providers.is_empty() && !providers.iter().any(|entry| &entry.id == active_id) {
+                return Err("默认供应商 ID 不在供应商列表中".to_string());
+            }
+        }
+    }
     Ok(config)
 }
 
@@ -854,6 +1070,52 @@ fn configured_model_ids_from(document: &Value, primary: &str) -> Vec<String> {
                 if let Some(value) = entry.get(key).and_then(Value::as_str) {
                     if !ids.iter().any(|id| id == value) {
                         ids.push(value.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut disabled_ids = std::collections::HashSet::new();
+    if let Some(providers) = document.get("providers").and_then(Value::as_array) {
+        for entry in providers {
+            if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+                if let Some(pid) = entry.get("id").and_then(Value::as_str) {
+                    disabled_ids.insert(pid.to_string());
+                }
+                continue;
+            }
+            let pid = entry.get("id").and_then(Value::as_str).unwrap_or("");
+            if let Some(model) = entry.get("model").and_then(Value::as_str) {
+                if !ids.iter().any(|id| id == model) {
+                    ids.push(model.to_string());
+                }
+                if !pid.is_empty() && valid_provider_id(pid) {
+                    let qualified = format!("{pid}::{model}");
+                    if !ids.iter().any(|id| id == &qualified) {
+                        ids.push(qualified);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(catalogs) = document.get("providerModelCatalogs").and_then(Value::as_array) {
+        for catalog in catalogs {
+            let pkey = catalog.get("providerKey").and_then(Value::as_str).unwrap_or("");
+            if !pkey.is_empty() && disabled_ids.contains(pkey) {
+                continue;
+            }
+            if let Some(models) = catalog.get("models").and_then(Value::as_array) {
+                for item in models {
+                    if let Some(mid) = item.get("id").and_then(Value::as_str) {
+                        if !ids.iter().any(|id| id == mid) {
+                            ids.push(mid.to_string());
+                        }
+                        if !pkey.is_empty() && valid_provider_id(pkey) {
+                            let qualified = format!("{pkey}::{mid}");
+                            if !ids.iter().any(|id| id == &qualified) {
+                                ids.push(qualified);
+                            }
+                        }
                     }
                 }
             }
@@ -935,6 +1197,15 @@ fn provider_secret_status(env_name: String) -> Result<bool, String> {
     }
     let secrets = load_provider_secrets_map();
     Ok(secrets.get(env_key).is_some_and(|v| !v.trim().is_empty()))
+}
+
+#[tauri::command]
+fn system_env_var_status(env_name: String) -> Result<bool, String> {
+    let env_key = env_name.trim();
+    if env_key.is_empty() || env_key.len() > 120 || !valid_api_key_env(env_key) {
+        return Err("API Key 环境变量名无效".to_string());
+    }
+    Ok(windows_env::has_effective_system_env_var(env_key))
 }
 
 #[tauri::command]
@@ -1045,7 +1316,12 @@ fn wait_child_output(mut child: std::process::Child, timeout: Duration) -> Resul
 
 /// Fetch and catalog writes go through the runtime catalog CLI. They do not
 /// call `save_model_config` / `persist_model_config`.
-fn run_catalog_cli(app: &AppHandle, command: &str, stdin_payload: Option<String>) -> Result<Value, String> {
+fn run_catalog_cli(
+    app: &AppHandle,
+    command: &str,
+    stdin_payload: Option<String>,
+    provider_id: Option<String>,
+) -> Result<Value, String> {
     let entry = runtime_entrypoint(app)?;
     let cli = entry.with_file_name("provider-model-catalog-cli.mjs");
     if !cli.is_file() {
@@ -1056,9 +1332,14 @@ fn run_catalog_cli(app: &AppHandle, command: &str, stdin_payload: Option<String>
     if let Ok(config_path) = model_config_path() {
         command_process.env("DDA_MODEL_CONFIG", &config_path);
     }
+    command_process.arg(&cli).arg(command);
+    if let Some(pid) = provider_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if !valid_provider_id(pid) {
+            return Err("供应商 ID 无效。".to_string());
+        }
+        command_process.arg("--provider-id").arg(pid);
+    }
     command_process
-        .arg(&cli)
-        .arg(command)
         .stdin(if stdin_payload.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1104,15 +1385,21 @@ fn run_catalog_cli(app: &AppHandle, command: &str, stdin_payload: Option<String>
 }
 
 #[tauri::command]
-async fn provider_model_catalog(app: AppHandle) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || run_catalog_cli(&app, "show", None))
+async fn provider_model_catalog(
+    app: AppHandle,
+    provider_id: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || run_catalog_cli(&app, "show", None, provider_id))
         .await
         .map_err(|_| "读取模型目录失败。".to_string())?
 }
 
 #[tauri::command]
-async fn fetch_provider_models(app: AppHandle) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || run_catalog_cli(&app, "fetch", None))
+async fn fetch_provider_models(
+    app: AppHandle,
+    provider_id: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || run_catalog_cli(&app, "fetch", None, provider_id))
         .await
         .map_err(|_| "获取可用模型失败。".to_string())?
 }
@@ -1123,17 +1410,19 @@ async fn save_provider_model_catalog(
     provider_key: String,
     checked_ids: Vec<String>,
     remote: Vec<CatalogRemoteModel>,
+    provider_id: Option<String>,
 ) -> Result<Value, String> {
     if checked_ids.len() > 256 || remote.len() > 512 || provider_key.len() > 80 {
         return Err("模型目录校验失败，未写入。".to_string());
     }
     let payload = serde_json::to_string(&serde_json::json!({
         "providerKey": provider_key,
+        "providerId": provider_id,
         "checkedIds": checked_ids,
         "remote": remote
     }))
     .map_err(|_| "模型目录校验失败，未写入。".to_string())?;
-    tauri::async_runtime::spawn_blocking(move || run_catalog_cli(&app, "save", Some(payload)))
+    tauri::async_runtime::spawn_blocking(move || run_catalog_cli(&app, "save", Some(payload), provider_id))
         .await
         .map_err(|_| "模型目录写入失败，未修改配置。".to_string())?
 }
@@ -1174,6 +1463,8 @@ fn persist_model_config(config_path: &Path, config: &ModelConfig) -> Result<(), 
         "verifier",
         "modelContextLimits",
         "modelReasoningEfforts",
+        "activeProviderId",
+        "providers",
     ] {
         if let Some(value) = editable.get(key) {
             object.insert(key.to_string(), value.clone());
@@ -2612,6 +2903,22 @@ async fn archive_stale_events(
     .map_err(|error| error.to_string())?
 }
 
+fn thread_has_active_slot(state: &AppState, thread_id: &str) -> bool {
+    let target = thread_id.trim();
+    if target.is_empty() {
+        return false;
+    }
+    state
+        .runtime_slots
+        .lock()
+        .map(|slots| {
+            slots.values().any(|slot| {
+                !slot.cancel_requested && slot.thread_id.as_deref() == Some(target)
+            })
+        })
+        .unwrap_or(false)
+}
+
 #[tauri::command]
 async fn fork_thread(app: AppHandle, thread_id: String, title: Option<String>) -> Result<Value, String> {
     if thread_id.trim().is_empty() {
@@ -2631,6 +2938,49 @@ async fn fork_thread(app: AppHandle, thread_id: String, title: Option<String>) -
             args.extend(["--title", title_value.as_str()]);
         }
         run_runtime_json(&app, &args)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn rebind_thread_workspace(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+    workspace_path: Option<String>,
+) -> Result<Value, String> {
+    let thread_id = thread_id.trim().to_string();
+    if thread_id.is_empty() || thread_id.len() > 240 {
+        return Err("threadId 无效".to_string());
+    }
+    if thread_has_active_slot(state.inner(), &thread_id) {
+        return Err("此任务正在运行，请等待运行结束后再修改项目".to_string());
+    }
+    let normalized_workspace = match workspace_path.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            let dir = normalize_existing_dir(PathBuf::from(raw))
+                .map_err(|error| format!("无法解析所选目录: {error}"))?;
+            if !dir.is_dir() {
+                return Err("所选路径不是目录".to_string());
+            }
+            strip_windows_verbatim_prefix(&dir).display().to_string()
+        }
+        _ => String::new(),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        run_runtime_json(
+            &app,
+            &[
+                "thread",
+                "--operation",
+                "rebind-workspace",
+                "--thread-id",
+                thread_id.as_str(),
+                "--workspace",
+                normalized_workspace.as_str(),
+            ],
+        )
     })
     .await
     .map_err(|error| error.to_string())?
@@ -3343,6 +3693,351 @@ async fn schedule_action(app: AppHandle, payload: ScheduleActionPayload) -> Resu
         if let Some(error_text) = payload.error.filter(|value| !value.trim().is_empty()) {
             let bounded: String = error_text.chars().take(400).collect();
             args.extend(["--error".to_string(), bounded.replace(['\r', '\n'], " ")]);
+        }
+        run_runtime_json_owned(&app, &args)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WechatActionPayload {
+    operation: String,
+    qrcode: Option<String>,
+    config_json: Option<String>,
+    to_user_id: Option<String>,
+    context_token: Option<String>,
+    text: Option<String>,
+    image_path: Option<String>,
+    thread_id: Option<String>,
+    run_id: Option<String>,
+    status: Option<String>,
+    error: Option<String>,
+    message_key: Option<String>,
+    poller_owner: Option<String>,
+    timeout_ms: Option<u32>,
+}
+
+#[tauri::command]
+async fn wechat_action(app: AppHandle, payload: WechatActionPayload) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let operation = required_runtime_argument(Some(payload.operation), "operation")?.to_ascii_lowercase();
+        if ![
+            "status",
+            "qr-start",
+            "qr-poll",
+            "update",
+            "enable",
+            "disable",
+            "logout",
+            "poll-once",
+            "reply",
+            "send",
+        ]
+        .contains(&operation.as_str())
+        {
+            return Err("不支持的微信接入操作".to_string());
+        }
+        let mut args = vec![
+            "wechat".to_string(),
+            "--operation".to_string(),
+            operation.clone(),
+        ];
+        if operation == "qr-poll" {
+            args.extend([
+                "--qrcode".to_string(),
+                required_runtime_argument(payload.qrcode, "qrcode")?,
+            ]);
+        } else {
+            optional_runtime_argument(&mut args, "--qrcode", payload.qrcode, "qrcode")?;
+        }
+        if let Some(config_json) = payload.config_json.filter(|value| !value.trim().is_empty()) {
+            args.extend([
+                "--config-json".to_string(),
+                required_multiline_runtime_argument(Some(config_json), "configJson")?,
+            ]);
+        }
+        optional_runtime_argument(&mut args, "--to-user-id", payload.to_user_id, "toUserId")?;
+        optional_runtime_argument(&mut args, "--context-token", payload.context_token, "contextToken")?;
+        if let Some(text) = payload.text.filter(|value| !value.trim().is_empty()) {
+            args.extend([
+                "--text".to_string(),
+                required_multiline_runtime_argument(Some(text), "text")?,
+            ]);
+        }
+        optional_runtime_argument(&mut args, "--image", payload.image_path, "imagePath")?;
+        optional_runtime_argument(&mut args, "--thread-id", payload.thread_id, "threadId")?;
+        optional_runtime_argument(&mut args, "--run-id", payload.run_id, "runId")?;
+        optional_runtime_argument(&mut args, "--status", payload.status, "status")?;
+        if let Some(error_text) = payload.error.filter(|value| !value.trim().is_empty()) {
+            let bounded: String = error_text.chars().take(400).collect();
+            args.extend(["--error".to_string(), bounded.replace(['\r', '\n'], " ")]);
+        }
+        optional_runtime_argument(&mut args, "--message-key", payload.message_key, "messageKey")?;
+        optional_runtime_argument(&mut args, "--poller-owner", payload.poller_owner, "pollerOwner")?;
+        if let Some(timeout_ms) = payload.timeout_ms {
+            let clamped = timeout_ms.clamp(1_000, 45_000);
+            args.extend(["--timeout-ms".to_string(), clamped.to_string()]);
+        }
+        run_runtime_json_owned(&app, &args)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SuperagentActionPayload {
+    operation: String,
+    text: Option<String>,
+    thread_key: Option<String>,
+    ticket_id: Option<String>,
+    channel: Option<String>,
+    conversation_id: Option<String>,
+    actor_id: Option<String>,
+    workspace_path: Option<String>,
+    allowed_paths: Option<Vec<String>>,
+    allowed_capabilities: Option<Vec<String>>,
+    allowed_commands: Option<Vec<String>>,
+    config_json: Option<String>,
+    status: Option<String>,
+    reason: Option<String>,
+    dry_run: Option<bool>,
+    offline_router: Option<bool>,
+    spawn_now: Option<bool>,
+    limit: Option<u32>,
+}
+
+#[tauri::command]
+async fn superagent_action(app: AppHandle, payload: SuperagentActionPayload) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let operation = required_runtime_argument(Some(payload.operation), "operation")?.to_ascii_lowercase();
+        if ![
+            "status",
+            "config",
+            "update-config",
+            "submit",
+            "tickets",
+            "ticket-get",
+            "threads",
+            "decisions",
+            "effects",
+            "adopt",
+            "discard",
+            "stop",
+            "watchdog",
+            "poll-channels",
+            "tick",
+        ]
+        .contains(&operation.as_str())
+        {
+            return Err("不支持的 SuperAgent 操作".to_string());
+        }
+        let mut args = vec![
+            "superagent".to_string(),
+            "--operation".to_string(),
+            operation.clone(),
+        ];
+        if let Some(text) = payload.text.filter(|value| !value.trim().is_empty()) {
+            args.extend([
+                "--text".to_string(),
+                required_multiline_runtime_argument(Some(text), "text")?,
+            ]);
+        }
+        optional_runtime_argument(&mut args, "--thread-key", payload.thread_key, "threadKey")?;
+        if ["ticket-get", "adopt", "discard", "stop"].contains(&operation.as_str()) {
+            args.extend([
+                "--ticket-id".to_string(),
+                required_runtime_argument(payload.ticket_id, "ticketId")?,
+            ]);
+        } else {
+            optional_runtime_argument(&mut args, "--ticket-id", payload.ticket_id, "ticketId")?;
+        }
+        optional_runtime_argument(&mut args, "--channel", payload.channel, "channel")?;
+        optional_runtime_argument(&mut args, "--conversation-id", payload.conversation_id, "conversationId")?;
+        optional_runtime_argument(&mut args, "--actor", payload.actor_id, "actorId")?;
+        optional_runtime_argument(&mut args, "--workspace", payload.workspace_path, "workspacePath")?;
+        if let Some(paths) = payload.allowed_paths.filter(|items| !items.is_empty()) {
+            args.extend(["--allowed-paths".to_string(), paths.join(",")]);
+        }
+        if let Some(caps) = payload.allowed_capabilities.filter(|items| !items.is_empty()) {
+            args.extend(["--allowed-capabilities".to_string(), caps.join(",")]);
+        }
+        if let Some(cmds) = payload.allowed_commands.filter(|items| !items.is_empty()) {
+            args.extend(["--allowed-commands".to_string(), cmds.join(",")]);
+        }
+        if let Some(config_json) = payload.config_json.filter(|value| !value.trim().is_empty()) {
+            args.extend([
+                "--config-json".to_string(),
+                required_multiline_runtime_argument(Some(config_json), "configJson")?,
+            ]);
+        }
+        optional_runtime_argument(&mut args, "--status", payload.status, "status")?;
+        optional_runtime_argument(&mut args, "--reason", payload.reason, "reason")?;
+        if payload.dry_run == Some(true) {
+            args.push("--dry-run".to_string());
+        }
+        if payload.offline_router == Some(true) {
+            args.push("--offline-router".to_string());
+        }
+        if payload.spawn_now == Some(true) {
+            args.push("--spawn-now".to_string());
+        }
+        if let Some(limit) = payload.limit {
+            args.extend(["--limit".to_string(), limit.clamp(1, 200).to_string()]);
+        }
+        run_runtime_json_owned(&app, &args)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BothubActionPayload {
+    operation: String,
+    bot_id: Option<String>,
+    handle: Option<String>,
+    name: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
+    instructions: Option<String>,
+    room_id: Option<String>,
+    room_kind: Option<String>,
+    bot_ids: Option<Vec<String>>,
+    handoff_policy: Option<String>,
+    max_handoff_depth: Option<u32>,
+    text: Option<String>,
+    content: Option<String>,
+    actor_id: Option<String>,
+    sender_name: Option<String>,
+    invite_code: Option<String>,
+    display_name: Option<String>,
+    reply_to: Option<String>,
+    routine_id: Option<String>,
+    demonstration: Option<String>,
+    trigger_phrases: Option<Vec<String>>,
+    space_id: Option<String>,
+    space_kind: Option<String>,
+    items_json: Option<String>,
+    checkin_id: Option<String>,
+    memory_scope: Option<String>,
+    field_tag: Option<String>,
+    shareable_fields: Option<Vec<String>>,
+    specialty_keywords: Option<Vec<String>>,
+    workspace_path: Option<String>,
+    model: Option<String>,
+    status: Option<String>,
+    reason: Option<String>,
+    config_json: Option<String>,
+    offline_bot: Option<bool>,
+    limit: Option<u32>,
+}
+
+#[tauri::command]
+async fn bothub_action(app: AppHandle, payload: BothubActionPayload) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let operation = required_runtime_argument(Some(payload.operation), "operation")?.to_ascii_lowercase();
+        if ![
+            "status",
+            "config",
+            "update-config",
+            "bots",
+            "bot-upsert",
+            "bot-add",
+            "bot-delete",
+            "bot-memory-add",
+            "bot-memories",
+            "rooms",
+            "room-create",
+            "room-get",
+            "room-update",
+            "invite",
+            "send",
+            "teach",
+            "routines",
+            "routine-run",
+            "spaces",
+            "space-upsert",
+            "pact",
+            "checkins",
+            "approve",
+            "reject",
+            "poll-external",
+        ]
+        .contains(&operation.as_str())
+        {
+            return Err("不支持的 BotHub 操作".to_string());
+        }
+        let mut args = vec![
+            "bothub".to_string(),
+            "--operation".to_string(),
+            operation,
+        ];
+        optional_runtime_argument(&mut args, "--bot-id", payload.bot_id, "botId")?;
+        optional_runtime_argument(&mut args, "--handle", payload.handle, "handle")?;
+        optional_runtime_argument(&mut args, "--name", payload.name, "name")?;
+        optional_runtime_argument(&mut args, "--title", payload.title, "title")?;
+        if let Some(desc) = payload.description.filter(|v| !v.trim().is_empty()) {
+            args.extend(["--description".to_string(), required_multiline_runtime_argument(Some(desc), "description")?]);
+        }
+        if let Some(instr) = payload.instructions.filter(|v| !v.trim().is_empty()) {
+            args.extend(["--instructions".to_string(), required_multiline_runtime_argument(Some(instr), "instructions")?]);
+        }
+        optional_runtime_argument(&mut args, "--room-id", payload.room_id, "roomId")?;
+        optional_runtime_argument(&mut args, "--room-kind", payload.room_kind, "roomKind")?;
+        if let Some(ids) = payload.bot_ids.filter(|items| !items.is_empty()) {
+            args.extend(["--bot-ids".to_string(), ids.join(",")]);
+        }
+        optional_runtime_argument(&mut args, "--handoff-policy", payload.handoff_policy, "handoffPolicy")?;
+        if let Some(depth) = payload.max_handoff_depth {
+            args.extend(["--max-handoff-depth".to_string(), depth.clamp(1, 5).to_string()]);
+        }
+        if let Some(text) = payload.text.filter(|v| !v.trim().is_empty()) {
+            args.extend(["--text".to_string(), required_multiline_runtime_argument(Some(text), "text")?]);
+        }
+        if let Some(content) = payload.content.filter(|v| !v.trim().is_empty()) {
+            args.extend(["--content".to_string(), required_multiline_runtime_argument(Some(content), "content")?]);
+        }
+        optional_runtime_argument(&mut args, "--actor", payload.actor_id, "actorId")?;
+        optional_runtime_argument(&mut args, "--sender-name", payload.sender_name, "senderName")?;
+        optional_runtime_argument(&mut args, "--invite-code", payload.invite_code, "inviteCode")?;
+        optional_runtime_argument(&mut args, "--display-name", payload.display_name, "displayName")?;
+        optional_runtime_argument(&mut args, "--reply-to", payload.reply_to, "replyTo")?;
+        optional_runtime_argument(&mut args, "--routine-id", payload.routine_id, "routineId")?;
+        if let Some(demo) = payload.demonstration.filter(|v| !v.trim().is_empty()) {
+            args.extend(["--demonstration".to_string(), required_multiline_runtime_argument(Some(demo), "demonstration")?]);
+        }
+        if let Some(phrases) = payload.trigger_phrases.filter(|items| !items.is_empty()) {
+            args.extend(["--trigger-phrases".to_string(), phrases.join(",")]);
+        }
+        optional_runtime_argument(&mut args, "--space-id", payload.space_id, "spaceId")?;
+        optional_runtime_argument(&mut args, "--space-kind", payload.space_kind, "spaceKind")?;
+        if let Some(items_json) = payload.items_json.filter(|v| !v.trim().is_empty()) {
+            args.extend(["--items-json".to_string(), required_multiline_runtime_argument(Some(items_json), "itemsJson")?]);
+        }
+        optional_runtime_argument(&mut args, "--checkin-id", payload.checkin_id, "checkinId")?;
+        optional_runtime_argument(&mut args, "--memory-scope", payload.memory_scope, "memoryScope")?;
+        optional_runtime_argument(&mut args, "--field-tag", payload.field_tag, "fieldTag")?;
+        if let Some(fields) = payload.shareable_fields.filter(|items| !items.is_empty()) {
+            args.extend(["--shareable-fields".to_string(), fields.join(",")]);
+        }
+        if let Some(kws) = payload.specialty_keywords.filter(|items| !items.is_empty()) {
+            args.extend(["--specialty-keywords".to_string(), kws.join(",")]);
+        }
+        optional_runtime_argument(&mut args, "--workspace", payload.workspace_path, "workspacePath")?;
+        optional_runtime_argument(&mut args, "--model", payload.model, "model")?;
+        optional_runtime_argument(&mut args, "--status", payload.status, "status")?;
+        optional_runtime_argument(&mut args, "--reason", payload.reason, "reason")?;
+        if let Some(cfg) = payload.config_json.filter(|v| !v.trim().is_empty()) {
+            args.extend(["--config-json".to_string(), required_multiline_runtime_argument(Some(cfg), "configJson")?]);
+        }
+        if payload.offline_bot == Some(true) {
+            args.push("--offline-bot".to_string());
+        }
+        if let Some(limit) = payload.limit {
+            args.extend(["--limit".to_string(), limit.clamp(1, 200).to_string()]);
         }
         run_runtime_json_owned(&app, &args)
     })
@@ -5774,6 +6469,7 @@ fn runtime_command_for(
     add_runtime_env_proxy_arg(&mut command, node_version.as_deref());
     #[cfg(windows)]
     command.creation_flags(runtime_creation_flags(mode));
+    let env_patch = windows_env::apply_windows_system_env(&mut command);
     if let Some(channel) = option_env!("DDA_BAKED_RELEASE_CHANNEL") {
         command.env("DDA_BAKED_RELEASE_CHANNEL", channel);
     }
@@ -5788,13 +6484,18 @@ fn runtime_command_for(
         .unwrap_or(false);
     let plan = plan_desktop_spawn_env(cells_enabled, mode, local_app_data_dir().as_deref());
     apply_desktop_spawn_env(&mut command, &plan);
+    let mut injected_vault_keys = Vec::new();
     for (env_name, secret_value) in load_provider_secrets_map() {
-        let host_has_value = std::env::var_os(&env_name)
-            .map(|v| !v.to_string_lossy().trim().is_empty())
-            .unwrap_or(false);
+        let host_has_value = windows_env::effective_env_has_value(&env_name, &env_patch);
         if !host_has_value {
-            command.env(env_name, secret_value);
+            command.env(&env_name, secret_value);
+            injected_vault_keys.push(env_name);
         }
+    }
+    if !injected_vault_keys.is_empty() {
+        command.env("DDA_HOST_INJECTED_SECRET_ENVS", injected_vault_keys.join(","));
+    } else {
+        command.env_remove("DDA_HOST_INJECTED_SECRET_ENVS");
     }
     if let Some(parent) = runtime.parent().and_then(Path::parent) {
         // Keep module resolution and any relative runtime data anchored at the
@@ -6162,6 +6863,10 @@ enum QueryWorkerLane {
     /// Keeps its own mutex and Node process so heavy commands can never
     /// head-of-line block session switching or load heavy projector modules.
     History,
+    /// Dedicated worker lane for WeChat network/long-poll operations so
+    /// 6-second HTTP long-polls never head-of-line block general queries
+    /// (such as BotHub status, schedules, or settings).
+    Wechat,
     /// Shared resident worker for other fast/medium in-process-safe commands.
     General,
     /// Long-running or heavy-I/O commands run in an isolated child process so
@@ -6173,6 +6878,7 @@ impl QueryWorkerLane {
     fn label(self) -> &'static str {
         match self {
             QueryWorkerLane::History => "history",
+            QueryWorkerLane::Wechat => "wechat",
             QueryWorkerLane::General => "general",
             QueryWorkerLane::IsolatedProcess => "isolated",
         }
@@ -6191,6 +6897,58 @@ fn is_heavy_dream_command(args: &[&str]) -> bool {
                 "run" | "daemon" | "--operation=run" | "--operation=daemon"
             )
         })
+}
+
+fn is_heavy_superagent_command(args: &[&str]) -> bool {
+    if args.first() != Some(&"superagent") {
+        return false;
+    }
+    if args.contains(&"--spawn-now") {
+        return true;
+    }
+    let op = runtime_flag_value(args, "--operation")
+        .or_else(|| args.get(1).copied().filter(|value| !value.starts_with('-')))
+        .unwrap_or("status");
+    matches!(
+        op,
+        "tick" | "poll-channels" | "adopt" | "discard" | "daemon" | "run-worker"
+    )
+}
+
+fn is_heavy_bothub_command(args: &[&str]) -> bool {
+    if args.first() != Some(&"bothub") && args.first() != Some(&"bots") {
+        return false;
+    }
+    let op = runtime_flag_value(args, "--operation")
+        .or_else(|| args.get(1).copied().filter(|value| !value.starts_with('-')))
+        .unwrap_or("status");
+    matches!(
+        op,
+        "send" | "routine-run" | "pact" | "poll-external" | "daemon"
+    )
+}
+
+fn is_heavy_wechat_command(args: &[&str]) -> bool {
+    if args.first() != Some(&"wechat") {
+        return false;
+    }
+    let op = runtime_flag_value(args, "--operation")
+        .or_else(|| args.get(1).copied().filter(|value| !value.starts_with('-')))
+        .unwrap_or("status");
+    matches!(op, "daemon" | "login")
+}
+
+fn is_wechat_network_command(args: &[&str]) -> bool {
+    if args.first() != Some(&"wechat") {
+        return false;
+    }
+    let op = runtime_flag_value(args, "--operation")
+        .or_else(|| args.get(1).copied().filter(|value| !value.starts_with('-')))
+        .unwrap_or("status");
+    matches!(
+        op,
+        "poll-once" | "qr-start" | "qr-poll" | "reply" | "send" | "logout"
+    )
 }
 
 fn query_worker_lane(args: &[&str]) -> QueryWorkerLane {
@@ -6217,8 +6975,14 @@ fn query_worker_lane(args: &[&str]) -> QueryWorkerLane {
             | "support-bundle"
     ) || args.contains(&"supervise")
         || is_heavy_dream_command(args)
+        || is_heavy_superagent_command(args)
+        || is_heavy_bothub_command(args)
+        || is_heavy_wechat_command(args)
     {
         return QueryWorkerLane::IsolatedProcess;
+    }
+    if is_wechat_network_command(args) {
+        return QueryWorkerLane::Wechat;
     }
     QueryWorkerLane::General
 }
@@ -6239,6 +7003,7 @@ fn spawn_query_worker(
     resource_dir: Option<&Path>,
     state: &AppState,
 ) -> Result<RuntimeQueryWorker, String> {
+    let env_fingerprint = windows_env::current_windows_env_fingerprint();
     let mut command = runtime_command(runtime, resource_dir);
     command
         .arg(worker_script)
@@ -6280,6 +7045,7 @@ fn spawn_query_worker(
     Ok(RuntimeQueryWorker {
         runtime: runtime.to_path_buf(),
         worker_script: worker_script.to_path_buf(),
+        env_fingerprint,
         child,
         stdin: Some(stdin),
         stdout_rx,
@@ -6353,16 +7119,19 @@ fn run_query_worker_json(
     let state = app.state::<AppState>();
     let slot = match lane {
         QueryWorkerLane::History => &state.history_worker,
+        QueryWorkerLane::Wechat => &state.wechat_worker,
         QueryWorkerLane::General => &state.query_worker,
         QueryWorkerLane::IsolatedProcess => return None,
     };
     let lane_label = lane.label();
     let mut guard = slot.lock().ok()?;
+    let current_env_fingerprint = windows_env::current_windows_env_fingerprint();
     for attempt in 0..2 {
         let needs_spawn = match guard.as_mut() {
             Some(worker) => {
                 worker.runtime != runtime
                     || worker.worker_script != worker_script
+                    || worker.env_fingerprint != current_env_fingerprint
                     || matches!(worker.child.try_wait(), Ok(Some(_)) | Err(_))
             }
             None => true,
@@ -6398,6 +7167,9 @@ fn run_query_worker_json(
 
 fn shutdown_query_worker(state: &AppState) {
     if let Ok(mut guard) = state.history_worker.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = state.wechat_worker.lock() {
         *guard = None;
     }
     if let Ok(mut guard) = state.query_worker.lock() {
@@ -7049,6 +7821,93 @@ async fn set_access_mode(mode: String, confirmed: bool) -> Result<computer_acces
     Ok(status)
 }
 
+const MAIN_WINDOW_CREATE_RETRY_DELAYS_MS: [u64; 4] = [250, 500, 1_000, 1_750];
+
+fn clear_captured_webview_create_failure() {
+    if let Ok(mut slot) = WEBVIEW_CREATE_FAILURE.lock() {
+        *slot = None;
+    }
+}
+
+fn should_retry_webview_create_failure(
+    detail: &str,
+    visible_conflict: Option<&ConflictingDesktopInstance>,
+) -> bool {
+    if visible_conflict.is_some() {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("taskcanceled") || lower.contains("main window configuration missing") {
+        return false;
+    }
+    true
+}
+
+fn run_webview_create_with_retries<T, AttemptFn, DetectConflictFn, CleanupFn, SleepFn>(
+    retry_delays_ms: &[u64],
+    mut attempt: AttemptFn,
+    mut detect_visible_conflict: DetectConflictFn,
+    mut cleanup_failed_attempt: CleanupFn,
+    mut sleep_ms: SleepFn,
+) -> Result<(T, usize), String>
+where
+    AttemptFn: FnMut(usize) -> Result<T, String>,
+    DetectConflictFn: FnMut(&str) -> Option<ConflictingDesktopInstance>,
+    CleanupFn: FnMut(),
+    SleepFn: FnMut(u64),
+{
+    let total_attempts = 1 + retry_delays_ms.len();
+    for attempt_index in 0..total_attempts {
+        match attempt(attempt_index) {
+            Ok(value) => return Ok((value, attempt_index + 1)),
+            Err(err) => {
+                cleanup_failed_attempt();
+                let conflict = detect_visible_conflict(&err);
+                if attempt_index < retry_delays_ms.len()
+                    && should_retry_webview_create_failure(&err, conflict.as_ref())
+                {
+                    let delay_ms = retry_delays_ms[attempt_index];
+                    log::warn!(
+                        "main window WebView2 creation attempt {}/{} failed ({err}); retrying in {delay_ms}ms",
+                        attempt_index + 1,
+                        total_attempts
+                    );
+                    sleep_ms(delay_ms);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    unreachable!("retry loop always returns on success or final failure")
+}
+
+#[cfg(windows)]
+fn drain_pending_win32_messages_after_failed_window() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_NOREMOVE, PM_REMOVE, WM_QUIT,
+    };
+    unsafe {
+        let mut msg = MSG::default();
+        for _ in 0..256 {
+            if !PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE).as_bool() {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                break;
+            }
+            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn drain_pending_win32_messages_after_failed_window() {}
+
 fn verify_main_window(app: &tauri::App) -> Result<(), String> {
     if let Some(failure) = WEBVIEW_CREATE_FAILURE.lock().ok().and_then(|slot| slot.clone()) {
         return Err(format!("WebView2 window creation failed: {failure}"));
@@ -7062,6 +7921,71 @@ fn verify_main_window(app: &tauri::App) -> Result<(), String> {
         if hwnd.0.is_null() {
             return Err("main window handle is null".to_string());
         }
+    }
+    Ok(())
+}
+
+fn ensure_main_window(app: &tauri::App) -> Result<(), String> {
+    if app.get_webview_window("main").is_some() {
+        return verify_main_window(app);
+    }
+    let window_config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .cloned()
+        .ok_or_else(|| "main window configuration missing".to_string())?;
+    let total_attempts = 1 + MAIN_WINDOW_CREATE_RETRY_DELAYS_MS.len();
+    let (_, attempts_used) = run_webview_create_with_retries(
+        &MAIN_WINDOW_CREATE_RETRY_DELAYS_MS,
+        |_attempt_index| {
+            clear_captured_webview_create_failure();
+            let builder = tauri::WebviewWindowBuilder::from_config(app, &window_config)
+                .map_err(|error| format!("WebView2 window creation failed: {error}"))?;
+            match builder.build() {
+                Ok(window) => match verify_main_window(app) {
+                    Ok(()) => Ok(()),
+                    Err(verify_err) => {
+                        let _ = window.destroy();
+                        Err(verify_err)
+                    }
+                },
+                Err(error) => {
+                    let detail = WEBVIEW_CREATE_FAILURE
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.clone())
+                        .unwrap_or_else(|| error.to_string());
+                    Err(format!("WebView2 window creation failed: {detail}"))
+                }
+            }
+        },
+        |_detail| {
+            #[cfg(windows)]
+            {
+                return is_webview_profile_conflict_error(_detail)
+                    .then(|| webview_conflict_win32::detect_and_focus_conflicting_desktop(false))
+                    .flatten();
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        },
+        || {
+            drain_pending_win32_messages_after_failed_window();
+        },
+        |ms| {
+            std::thread::sleep(Duration::from_millis(ms));
+            drain_pending_win32_messages_after_failed_window();
+        },
+    )?;
+    if attempts_used > 1 {
+        log::warn!(
+            "main window WebView2 creation recovered on attempt {attempts_used}/{total_attempts}"
+        );
     }
     Ok(())
 }
@@ -7311,7 +8235,7 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
     let app = tauri::Builder::default()
         .manage(AppState::default())
         .setup(|app| {
-            if let Err(error) = verify_main_window(app) {
+            if let Err(error) = ensure_main_window(app) {
                 log::error!("{error}");
                 #[cfg(windows)]
                 report_webview_failure(&error);
@@ -7344,6 +8268,7 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             model_config,
             save_model_config,
             provider_secret_status,
+            system_env_var_status,
             save_provider_secret,
             provider_model_catalog,
             fetch_provider_models,
@@ -7374,6 +8299,7 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             storage_capacity,
             archive_stale_events,
             fork_thread,
+            rebind_thread_workspace,
             list_execution_state,
             get_execution_state,
             reconcile_execution_state,
@@ -7391,6 +8317,9 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             connector_action,
             list_schedules,
             schedule_action,
+            superagent_action,
+            bothub_action,
+            wechat_action,
             list_memories,
             memory_action,
             list_dream_runs,
@@ -7544,6 +8473,32 @@ mod tests {
             query_worker_lane(&["capacity"]),
             QueryWorkerLane::General
         );
+        assert_eq!(
+            query_worker_lane(&["superagent", "--operation", "status"]),
+            QueryWorkerLane::General
+        );
+        assert_eq!(
+            query_worker_lane(&["superagent", "--operation", "submit", "--text", "hi"]),
+            QueryWorkerLane::General
+        );
+        assert_eq!(
+            query_worker_lane(&["bothub", "--operation", "status"]),
+            QueryWorkerLane::General
+        );
+        for op in ["status", "update", "config", "enable", "disable"] {
+            assert_eq!(
+                query_worker_lane(&["wechat", "--operation", op]),
+                QueryWorkerLane::General,
+                "expected general lane for wechat {op}"
+            );
+        }
+        for op in ["poll-once", "qr-start", "qr-poll", "reply", "send", "logout"] {
+            assert_eq!(
+                query_worker_lane(&["wechat", "--operation", op]),
+                QueryWorkerLane::Wechat,
+                "expected dedicated wechat lane for wechat {op}"
+            );
+        }
 
         // Heavy/long-running commands must run in isolated child processes so
         // they never head-of-line block history or general queries.
@@ -7554,6 +8509,16 @@ mod tests {
             vec!["dream", "supervise"],
             vec!["dream", "--operation", "run"],
             vec!["dream", "--operation", "daemon"],
+            vec!["superagent", "--operation", "tick"],
+            vec!["superagent", "--operation", "poll-channels"],
+            vec!["superagent", "--operation", "adopt", "--ticket-id", "sa-1"],
+            vec!["superagent", "--operation", "discard", "--ticket-id", "sa-1"],
+            vec!["superagent", "--operation", "daemon"],
+            vec!["superagent", "--operation", "run-worker"],
+            vec!["superagent", "--operation", "submit", "--spawn-now"],
+            vec!["bothub", "--operation", "send", "--room-id", "r1", "--text", "hi"],
+            vec!["wechat", "--operation", "daemon"],
+            vec!["wechat", "--operation", "login"],
             vec!["recovery", "--workspace", "C:/repo"],
             vec!["dashboard", "--timeline-limit", "0"],
             vec!["dashboard"],
@@ -8834,6 +9799,145 @@ mod webview_failure_capture_tests {
         assert!(staged_msg.contains("WebView2 Runtime"));
         assert!(staged_msg.contains("EBWebView"));
     }
+
+    #[test]
+    fn succeeds_on_first_attempt_without_retries_or_sleeps() {
+        let mut cleanups = 0usize;
+        let mut sleeps = Vec::new();
+        let (value, attempts) = run_webview_create_with_retries(
+            &MAIN_WINDOW_CREATE_RETRY_DELAYS_MS,
+            |_| Ok("ok"),
+            |_| None,
+            || cleanups += 1,
+            |ms| sleeps.push(ms),
+        )
+        .unwrap();
+        assert_eq!(value, "ok");
+        assert_eq!(attempts, 1);
+        assert_eq!(cleanups, 0);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn retries_transient_cold_start_webview_errors_and_recovers() {
+        let mut cleanups = 0usize;
+        let mut sleeps = Vec::new();
+        let (value, attempts) = run_webview_create_with_retries(
+            &MAIN_WINDOW_CREATE_RETRY_DELAYS_MS,
+            |idx| match idx {
+                0 => Err("WebView2 window creation failed: HRESULT(0x80010108)".to_string()),
+                1 => Err("WebView2 window creation failed: HRESULT(0x80070005)".to_string()),
+                _ => Ok("recovered"),
+            },
+            |_| None,
+            || cleanups += 1,
+            |ms| sleeps.push(ms),
+        )
+        .unwrap();
+        assert_eq!(value, "recovered");
+        assert_eq!(attempts, 3);
+        assert_eq!(cleanups, 2);
+        assert_eq!(sleeps, vec![250, 500]);
+    }
+
+    #[test]
+    fn skips_retries_when_visible_conflicting_desktop_instance_is_detected() {
+        let mut seen_attempts = 0usize;
+        let mut cleanups = 0usize;
+        let mut sleeps = Vec::new();
+        let err = run_webview_create_with_retries::<(), _, _, _, _>(
+            &MAIN_WINDOW_CREATE_RETRY_DELAYS_MS,
+            |_| {
+                seen_attempts += 1;
+                Err("WebView2 window creation failed: HRESULT(0x8007139F)".to_string())
+            },
+            |_| {
+                Some(ConflictingDesktopInstance {
+                    pid: 4242,
+                    executable: Some(PathBuf::from(r"C:\Users\User\AppData\Local\dda\dda-desktop.exe")),
+                    privilege_mismatch: true,
+                })
+            },
+            || cleanups += 1,
+            |ms| sleeps.push(ms),
+        )
+        .unwrap_err();
+        assert!(err.contains("0x8007139F"));
+        assert_eq!(seen_attempts, 1);
+        assert_eq!(cleanups, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn retries_profile_busy_or_invalid_state_when_no_conflicting_desktop_window_exists() {
+        for code in ["HRESULT(0x800700AA)", "HRESULT(0x8007139F)"] {
+            let mut sleeps = Vec::new();
+            let (value, attempts) = run_webview_create_with_retries(
+                &MAIN_WINDOW_CREATE_RETRY_DELAYS_MS,
+                |idx| {
+                    if idx == 0 {
+                        Err(format!("WebView2 window creation failed: {code}"))
+                    } else {
+                        Ok("ok")
+                    }
+                },
+                |_| None,
+                || {},
+                |ms| sleeps.push(ms),
+            )
+            .unwrap();
+            assert_eq!(value, "ok");
+            assert_eq!(attempts, 2);
+            assert_eq!(sleeps, vec![250]);
+        }
+    }
+
+    #[test]
+    fn stops_after_retry_budget_exhausted_and_returns_latest_failure() {
+        let mut seen_attempts = 0usize;
+        let mut cleanups = 0usize;
+        let mut sleeps = Vec::new();
+        let err = run_webview_create_with_retries::<(), _, _, _, _>(
+            &MAIN_WINDOW_CREATE_RETRY_DELAYS_MS,
+            |idx| {
+                seen_attempts += 1;
+                Err(format!("WebView2 window creation failed: attempt-{idx} 0x80010108"))
+            },
+            |_| None,
+            || cleanups += 1,
+            |ms| sleeps.push(ms),
+        )
+        .unwrap_err();
+        assert_eq!(seen_attempts, 5);
+        assert_eq!(cleanups, 5);
+        assert_eq!(sleeps, vec![250, 500, 1_000, 1_750]);
+        assert!(err.contains("attempt-4"));
+    }
+
+    #[test]
+    fn does_not_retry_task_canceled_or_missing_config() {
+        for detail in [
+            "WebView2 window creation failed: TaskCanceled",
+            "main window configuration missing",
+        ] {
+            let mut seen_attempts = 0usize;
+            let mut sleeps = Vec::new();
+            let err = run_webview_create_with_retries::<(), _, _, _, _>(
+                &MAIN_WINDOW_CREATE_RETRY_DELAYS_MS,
+                |_| {
+                    seen_attempts += 1;
+                    Err(detail.to_string())
+                },
+                |_| None,
+                || {},
+                |ms| sleeps.push(ms),
+            )
+            .unwrap_err();
+            assert_eq!(err, detail);
+            assert_eq!(seen_attempts, 1);
+            assert!(sleeps.is_empty());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9135,5 +10239,179 @@ mod slot_selector_tests {
             Some(active_dir.path()),
             "unbound claim must leave state.workspace_root untouched"
         );
+    }
+
+    #[test]
+    fn multi_provider_model_config_validates_persists_and_expands_ids() {
+        let mut limits = std::collections::BTreeMap::new();
+        limits.insert("claude::claude-sonnet-4-20250514".to_string(), 200_000u32);
+        limits.insert("sf::deepseek-ai/DeepSeek-V3".to_string(), 128_000u32);
+
+        let mut efforts = std::collections::BTreeMap::new();
+        efforts.insert("claude::claude-sonnet-4-20250514".to_string(), "high".to_string());
+        efforts.insert("sf::deepseek-ai/DeepSeek-V3".to_string(), "medium".to_string());
+
+        let valid = ModelConfig {
+            schema_version: "1.0".to_string(),
+            provider: "anthropic".to_string(),
+            protocol: "anthropic-messages".to_string(),
+            model: "claude-sonnet-4-20250514".to_string(),
+            vision_model: None,
+            base_url: Some("https://api.anthropic.com/v1".to_string()),
+            endpoint: None,
+            api_key_env: "ANTHROPIC_API_KEY".to_string(),
+            session_header: None,
+            reasoning_effort: None,
+            custom_instructions: None,
+            decision: None,
+            image_generation: None,
+            verifier: None,
+            model_context_limits: Some(limits),
+            model_reasoning_efforts: Some(efforts),
+            active_provider_id: Some("claude".to_string()),
+            providers: Some(vec![
+                ModelProviderEntry {
+                    id: "claude".to_string(),
+                    name: Some("Claude".to_string()),
+                    enabled: true,
+                    provider: "anthropic".to_string(),
+                    protocol: Some("anthropic-messages".to_string()),
+                    model: "claude-sonnet-4-20250514".to_string(),
+                    vision_model: None,
+                    base_url: Some("https://api.anthropic.com/v1".to_string()),
+                    endpoint: None,
+                    api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
+                    headers: None,
+                    session_header: None,
+                    reasoning_effort: None,
+                },
+                ModelProviderEntry {
+                    id: "sf".to_string(),
+                    name: Some("SiliconFlow".to_string()),
+                    enabled: true,
+                    provider: "compatible".to_string(),
+                    protocol: None,
+                    model: "deepseek-ai/DeepSeek-V3".to_string(),
+                    vision_model: None,
+                    base_url: Some("https://api.siliconflow.cn/v1".to_string()),
+                    endpoint: None,
+                    api_key_env: Some("SILICONFLOW_API_KEY".to_string()),
+                    headers: None,
+                    session_header: None,
+                    reasoning_effort: None,
+                },
+            ]),
+        };
+
+        let validated = validate_model_config(valid.clone())
+            .expect("valid multi-provider config should pass");
+
+        let mut bad_protocol = valid.clone();
+        bad_protocol.protocol = "chat-completions".to_string();
+        assert!(validate_model_config(bad_protocol).is_err());
+
+        let mut bad_active = valid.clone();
+        bad_active.active_provider_id = Some("missing".to_string());
+        assert!(validate_model_config(bad_active).is_err());
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let config_path = temp_dir.path().join("model-config.json");
+        let existing_catalogs = serde_json::json!([
+            {
+                "providerKey": "sf",
+                "models": [{ "id": "Qwen/Qwen3-Coder" }]
+            },
+            {
+                "providerKey": "disabled-p",
+                "models": [{ "id": "hidden-model" }]
+            },
+            {
+                "providerKey": "openai-chat|https://legacy.example/v1",
+                "models": [{ "id": "legacy-model" }]
+            }
+        ]);
+        fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schemaVersion": "1.0",
+                "providerModelCatalogs": existing_catalogs
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        persist_model_config(&config_path, &validated).expect("persist should succeed");
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(saved.get("activeProviderId").and_then(Value::as_str), Some("claude"));
+        assert_eq!(saved.get("providers").and_then(Value::as_array).map(Vec::len), Some(2));
+        assert_eq!(saved.get("providerModelCatalogs"), Some(&existing_catalogs));
+
+        let mut expansion_doc = saved.clone();
+        expansion_doc
+            .get_mut("providers")
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "disabled-p",
+                "enabled": false,
+                "provider": "openai-chat",
+                "model": "disabled-primary"
+            }));
+        let ids = configured_model_ids_from(&expansion_doc, &validated.model);
+        assert!(ids.contains(&"claude::claude-sonnet-4-20250514".to_string()));
+        assert!(ids.contains(&"sf::deepseek-ai/DeepSeek-V3".to_string()));
+        assert!(ids.contains(&"sf::Qwen/Qwen3-Coder".to_string()));
+        assert!(ids.contains(&"legacy-model".to_string()));
+        assert!(!ids.contains(&"openai-chat|https://legacy.example/v1::legacy-model".to_string()));
+        assert!(!ids.contains(&"disabled-p::disabled-primary".to_string()));
+        assert!(!ids.contains(&"disabled-primary".to_string()));
+        assert!(!ids.contains(&"disabled-p::hidden-model".to_string()));
+        assert!(!ids.contains(&"hidden-model".to_string()));
+    }
+
+    #[test]
+    fn thread_has_active_slot_matches_only_uncancelled_target_thread() {
+        let state = AppState::default();
+        let make_slot = |session_id: &str, thread_id: Option<&str>, cancel_requested: bool| {
+            RuntimeTaskSlot {
+                session_id: session_id.to_string(),
+                pid: None,
+                run_id: None,
+                approval_request_ids: HashSet::new(),
+                clarification_request_ids: HashSet::new(),
+                stdin: None,
+                started_at_ms: None,
+                last_heartbeat_at_ms: None,
+                started_at: None,
+                last_heartbeat_at: None,
+                heartbeat_seen: false,
+                last_process_heartbeat_at_ms: None,
+                last_process_heartbeat_at: None,
+                process_heartbeat_seen: false,
+                launching: false,
+                cancel_requested,
+                job_handle: None,
+                order: 1,
+                workspace_root: None,
+                thread_id: thread_id.map(str::to_string),
+                prompt_preview: None,
+                read_only_workspace: false,
+                worktree: None,
+            }
+        };
+        {
+            let mut slots = state.runtime_slots.lock().unwrap();
+            slots.insert("s-cancelled".to_string(), make_slot("s-cancelled", Some("t-1"), true));
+            slots.insert("s-other".to_string(), make_slot("s-other", Some("t-2"), false));
+        }
+        assert!(!thread_has_active_slot(&state, "t-1"));
+        assert!(thread_has_active_slot(&state, "t-2"));
+        assert!(!thread_has_active_slot(&state, ""));
+        state
+            .runtime_slots
+            .lock()
+            .unwrap()
+            .insert("s-active".to_string(), make_slot("s-active", Some("t-1"), false));
+        assert!(thread_has_active_slot(&state, "t-1"));
     }
 }

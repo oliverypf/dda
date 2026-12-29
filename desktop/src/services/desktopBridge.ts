@@ -24,6 +24,25 @@ import type {
   RuntimeConnectorTemplate,
   RuntimeConnectorTestResult,
   RuntimeScheduleRecord,
+  RuntimeSuperagentActionResponse,
+  RuntimeSuperagentConfig,
+  RuntimeSuperagentDecision,
+  RuntimeSuperagentStatusCounts,
+  RuntimeSuperagentThread,
+  RuntimeSuperagentTicket,
+  RuntimeSuperagentWatchdogEvent,
+  RuntimeBothubActionResponse,
+  RuntimeBothubBot,
+  RuntimeBothubCheckin,
+  RuntimeBothubMemory,
+  RuntimeBothubPact,
+  RuntimeBothubRoom,
+  RuntimeBothubRoomMessage,
+  RuntimeBothubRoutine,
+  RuntimeBothubSpaceArtifact,
+  RuntimeWechatActionResponse,
+  RuntimeWechatConfig,
+  RuntimeWechatStateSummary,
   RuntimeDreamRun,
   RuntimeDreamMaintenanceStatus,
   RuntimePluginGovernanceRecord,
@@ -66,6 +85,595 @@ const mockEntries: WorkspaceEntry[] = [
 ];
 
 const mockSchedulesStore: RuntimeScheduleRecord[] = [];
+let mockSuperagentConfig: RuntimeSuperagentConfig = {
+  schemaVersion: '1.0',
+  enabled: true,
+  routerModel: '',
+  routerReasoningEffort: 'off',
+  workerModel: '',
+  workerReasoningEffort: 'auto',
+  maxConcurrentWorkers: 3,
+  defaultWorkspacePath: '',
+  isolationMode: 'git_worktree',
+  allowedPaths: ['.'],
+  allowedCapabilities: ['file.write', 'file.patch', 'shell.execute', 'test.execute'],
+  allowedCommands: ['node', 'npm', 'git', 'cargo', 'pytest', 'python'],
+  allowedActors: [],
+  blockedKeywords: [],
+  heartbeatTimeoutMs: 90_000,
+  maxWorkerDurationMs: 1_800_000,
+  maxWatchdogStrikes: 2,
+  maxRecoveryAttempts: 2,
+  offlineRouterFallback: true,
+  updatedAtMs: Date.now()
+};
+const mockSuperagentTickets: RuntimeSuperagentTicket[] = [];
+const mockSuperagentThreads: RuntimeSuperagentThread[] = [];
+const mockSuperagentDecisions: RuntimeSuperagentDecision[] = [];
+const mockSuperagentWatchdogEvents: RuntimeSuperagentWatchdogEvent[] = [];
+let mockSuperagentSeq = 1;
+
+const mockSuperagentCounts = (): RuntimeSuperagentStatusCounts => ({
+  openTickets: mockSuperagentTickets.filter((t) => t.status === 'OPEN').length,
+  runningTickets: mockSuperagentTickets.filter((t) => t.status === 'RUNNING').length,
+  readyForReviewTickets: mockSuperagentTickets.filter((t) => t.status === 'READY_FOR_REVIEW').length,
+  blockedTickets: mockSuperagentTickets.filter((t) => t.status === 'BLOCKED').length,
+  completedTickets: mockSuperagentTickets.filter((t) => t.status === 'COMPLETED').length,
+  stoppedTickets: mockSuperagentTickets.filter((t) => t.status === 'STOPPED').length,
+  failedTickets: mockSuperagentTickets.filter((t) => t.status === 'FAILED').length,
+  activeSubscriptions: mockSuperagentThreads.filter((t) => Boolean(t.activeTicketId)).length,
+  pendingEffects: mockSuperagentTickets.filter((t) => t.status === 'OPEN').length,
+  runningWorkers: mockSuperagentTickets.filter((t) => t.status === 'RUNNING').length,
+  watchdogEvents: mockSuperagentWatchdogEvents.length
+});
+
+const handleMockSuperagentAction = (
+  operation: string,
+  options: {
+    text?: string;
+    threadKey?: string;
+    ticketId?: string;
+    workspacePath?: string;
+    allowedPaths?: string[];
+    config?: Record<string, unknown>;
+    dryRun?: boolean;
+  } = {}
+): RuntimeSuperagentActionResponse => {
+  const now = Date.now();
+  const snapshot = () => ({
+    counts: mockSuperagentCounts(),
+    threads: mockSuperagentThreads.map((t) => ({ ...t })),
+    tickets: mockSuperagentTickets.map((t) => ({ ...t })),
+    recentDecisions: mockSuperagentDecisions.slice(0, 30).map((d) => ({ ...d })),
+    recentWatchdogEvents: mockSuperagentWatchdogEvents.slice(0, 30).map((e) => ({ ...e }))
+  });
+  if (operation === 'config') {
+    return { ok: true, config: { ...mockSuperagentConfig } };
+  }
+  if (operation === 'update-config' && options.config) {
+    mockSuperagentConfig = {
+      ...mockSuperagentConfig,
+      ...(options.config as Partial<RuntimeSuperagentConfig>),
+      updatedAtMs: now
+    };
+    return { ok: true, config: { ...mockSuperagentConfig }, ...snapshot() };
+  }
+  if (operation === 'submit') {
+    const text = String(options.text ?? '').trim();
+    const threadKey = options.threadKey?.trim() || `local:default:mock-${mockSuperagentSeq++}`;
+    if (text.startsWith('/status')) {
+      mockSuperagentDecisions.unshift({
+        decisionId: `dec-${now}`, triggerId: `trg-${now}`, threadKey,
+        layer: 'SLASH_COMMAND', action: 'SLASH_EXECUTED', source: 'rule',
+        ticketId: '', routerNote: '状态查询（零 Token）', reasonCode: 'SLASH_STATUS', createdAtMs: now
+      });
+      return { ok: true, route: 'SLASH_COMMAND', routerCalled: false, directReply: `工单总数：${mockSuperagentTickets.length}`, snapshot: snapshot() };
+    }
+    const existingThread = mockSuperagentThreads.find((t) => t.threadKey === threadKey && t.activeTicketId);
+    if (existingThread) {
+      const existingTicket = mockSuperagentTickets.find((t) => t.ticketId === existingThread.activeTicketId);
+      existingThread.messageCount += 1;
+      existingThread.lastMessagePreview = text.slice(0, 100);
+      existingThread.updatedAtMs = now;
+      mockSuperagentDecisions.unshift({
+        decisionId: `dec-${now}`, triggerId: `trg-${now}`, threadKey,
+        layer: 'THREAD_PASSTHROUGH', action: 'PASSTHROUGH_TO_WORKER', source: 'subscription',
+        ticketId: existingThread.activeTicketId, routerNote: `直通工单 ${existingThread.activeTicketId}`, reasonCode: 'ACTIVE_SUBSCRIPTION_MATCH', createdAtMs: now
+      });
+      return { ok: true, route: 'THREAD_PASSTHROUGH', routerCalled: false, ticket: existingTicket, directReply: `已通过 Thread 订阅直通工单 ${existingThread.activeTicketId}`, snapshot: snapshot() };
+    }
+    const ticketId = `sa-mock-${mockSuperagentSeq++}`;
+    const ticket: RuntimeSuperagentTicket = {
+      ticketId,
+      threadKey,
+      title: text.slice(0, 60) || 'SuperAgent 预览任务',
+      prompt: text,
+      status: 'READY_FOR_REVIEW',
+      routerNote: `已受理并派发隔离 Worker 执行：${text.slice(0, 60)}`,
+      mandate: {
+        schemaVersion: '1.0',
+        policyVersion: 'mandate-sandbox-v1',
+        workspacePath: options.workspacePath || mockSuperagentConfig.defaultWorkspacePath || 'C:\\preview',
+        unboundProject: false,
+        isolationMode: mockSuperagentConfig.isolationMode,
+        allowedPaths: options.allowedPaths?.length ? options.allowedPaths : mockSuperagentConfig.allowedPaths,
+        allowedCapabilities: mockSuperagentConfig.allowedCapabilities,
+        allowedCommands: mockSuperagentConfig.allowedCommands,
+        maxDurationMs: mockSuperagentConfig.maxWorkerDurationMs,
+        maxRecoveryAttempts: mockSuperagentConfig.maxRecoveryAttempts,
+        model: mockSuperagentConfig.workerModel,
+        reasoningEffort: mockSuperagentConfig.workerReasoningEffort,
+        authorizedBy: 'local-user',
+        authorizedAtMs: now
+      },
+      mandateDigest: `sha256:${ticketId.padEnd(64, '0').slice(0, 64)}`,
+      ddaThreadId: '',
+      activeAssignmentId: '',
+      worktree: {
+        path: `.worktrees/${ticketId}`,
+        branch: `dda/sa-${ticketId}`,
+        startCommit: '0000000',
+        headCommit: '1111111',
+        changedFiles: ['src/example.ts'],
+        diffStat: '1 file changed, 12 insertions(+)'
+      },
+      resultSummary: '模拟隔离分支已完成，待审合并。',
+      lastError: '',
+      watchdogStrikes: 0,
+      createdAtMs: now,
+      updatedAtMs: now
+    };
+    mockSuperagentTickets.unshift(ticket);
+    mockSuperagentThreads.unshift({
+      threadKey, channel: 'local', conversationId: 'default', rootId: ticketId,
+      title: ticket.title, activeTicketId: ticketId, messageCount: 1,
+      lastMessagePreview: text.slice(0, 100), createdAtMs: now, updatedAtMs: now
+    });
+    mockSuperagentDecisions.unshift({
+      decisionId: `dec-${now}`, triggerId: `trg-${now}`, threadKey,
+      layer: 'SLOW_ROUTER', action: 'ACCEPT_NEW_TICKET', source: 'heuristic',
+      ticketId, routerNote: ticket.routerNote, reasonCode: 'HEURISTIC_ACCEPT_WORK', createdAtMs: now
+    });
+    return { ok: true, route: 'SLOW_ROUTER', routerCalled: false, ticket, directReply: `已受理并创建工单 ${ticketId}`, snapshot: snapshot() };
+  }
+  if (operation === 'adopt' && options.ticketId) {
+    const ticket = mockSuperagentTickets.find((t) => t.ticketId === options.ticketId);
+    if (!ticket) return { ok: false, error: `TICKET_NOT_FOUND:${options.ticketId}` };
+    if (!options.dryRun) {
+      ticket.status = 'COMPLETED';
+      ticket.updatedAtMs = now;
+      const th = mockSuperagentThreads.find((t) => t.threadKey === ticket.threadKey);
+      if (th) th.activeTicketId = '';
+    }
+    return { ok: true, dryRun: Boolean(options.dryRun), ticket, merge: { ok: true, applied: !options.dryRun, mergedFiles: ticket.worktree?.changedFiles ?? [] }, snapshot: snapshot() };
+  }
+  if ((operation === 'discard' || operation === 'stop') && options.ticketId) {
+    const ticket = mockSuperagentTickets.find((t) => t.ticketId === options.ticketId);
+    if (!ticket) return { ok: false, error: `TICKET_NOT_FOUND:${options.ticketId}` };
+    ticket.status = 'STOPPED';
+    if (operation === 'discard') ticket.worktree = null;
+    ticket.updatedAtMs = now;
+    const th = mockSuperagentThreads.find((t) => t.threadKey === ticket.threadKey);
+    if (th) th.activeTicketId = '';
+    return { ok: true, ticket, worktreeRemoved: operation === 'discard', snapshot: snapshot() };
+  }
+  if (operation === 'watchdog') {
+    return { ok: true, checked: mockSuperagentTickets.filter((t) => t.status === 'RUNNING').length, interventions: [], ...snapshot() };
+  }
+  if (operation === 'poll-channels') {
+    return {
+      ok: true,
+      channels: {
+        wechat: { routed: [], skipped: 'MOCK_IDLE' },
+        github: { ok: true, ingested: [], ignored: 0, skipped: mockSuperagentConfig.githubBridge?.enabled ? undefined : 'GITHUB_BRIDGE_DISABLED' }
+      },
+      ...snapshot()
+    };
+  }
+  return { ok: true, config: { ...mockSuperagentConfig }, ...snapshot() };
+};
+
+const mockBothubBots: RuntimeBothubBot[] = [
+  {
+    botId: 'bot-dot', handle: 'dot', name: 'Dot 全栈推进官', avatarBadge: 'DT',
+    roleTitle: 'Persistent Engineering Agent', systemPrompt: '常驻全栈推进官',
+    specialtyKeywords: ['代码', 'bug', '修复', 'dot'], workspacePath: '', model: '', reasoningEffort: 'auto',
+    allowedCapabilities: ['file.read', 'file.write'], allowedConnectors: ['github'], builtin: true, enabled: true, status: 'IDLE',
+    privacyPolicy: { isolatePrivateMemoryInGroups: true, redactSecretsInHandoffs: true, shareableFields: ['availability', 'public_summary'], requireApprovalForSideEffects: true },
+    createdAtMs: 1, updatedAtMs: 1
+  },
+  {
+    botId: 'bot-grok-ops', handle: 'grok-ops', name: 'Grok 流程执行官', avatarBadge: 'GK',
+    roleTitle: 'Operations & Routines Bot', systemPrompt: '流程与简报执行官',
+    specialtyKeywords: ['流程', '简报', 'routine', 'grok'], workspacePath: '', model: '', reasoningEffort: 'auto',
+    allowedCapabilities: ['file.read'], allowedConnectors: ['wechat'], builtin: true, enabled: true, status: 'IDLE',
+    privacyPolicy: { isolatePrivateMemoryInGroups: true, redactSecretsInHandoffs: true, shareableFields: ['availability', 'public_summary'], requireApprovalForSideEffects: true },
+    createdAtMs: 1, updatedAtMs: 1
+  },
+  {
+    botId: 'bot-muse', handle: 'muse', name: 'Muse 空间协调官', avatarBadge: 'MS',
+    roleTitle: 'Shareable Spaces Coordinator', systemPrompt: '共享空间与跨 Bot 协调官',
+    specialtyKeywords: ['空间', '清单', '日程', 'muse'], workspacePath: '', model: '', reasoningEffort: 'auto',
+    allowedCapabilities: ['file.read'], allowedConnectors: [], builtin: true, enabled: true, status: 'IDLE',
+    privacyPolicy: { isolatePrivateMemoryInGroups: true, redactSecretsInHandoffs: true, shareableFields: ['availability', 'public_summary', 'space_artifacts'], requireApprovalForSideEffects: true },
+    createdAtMs: 1, updatedAtMs: 1
+  }
+];
+const mockBothubRooms: RuntimeBothubRoom[] = [{
+  roomId: 'room-team-hub', kind: 'GROUP', title: 'DDA 智能体协作群', description: '默认协作群',
+  humanMembers: [{ actorId: 'local-owner', displayName: '我', handle: 'owner', role: 'owner', joinedAtMs: 1 }],
+  botIds: ['bot-dot', 'bot-grok-ops', 'bot-muse'], handoffPolicy: 'auto', maxHandoffDepth: 3,
+  inviteCode: 'INV-MOCK01', workspacePath: '', lastMessagePreview: '欢迎使用 BotHub 协作群', messageCount: 1,
+  createdAtMs: 1, updatedAtMs: 1
+}];
+const mockBothubMessages: RuntimeBothubRoomMessage[] = [{
+  messageId: 'msg-mock-1', roomId: 'room-team-hub', senderKind: 'SYSTEM', senderId: 'system',
+  senderName: 'BotHub 系统', senderHandle: 'system', text: '欢迎使用 BotHub 多智能体协作群！',
+  mentions: [], replyToMessageId: '', handoffFromBotId: '', handoffDepth: 0, routineId: '',
+  spaceArtifactId: 'space-mock-1', checkinId: '', redacted: false, externalChannel: '', createdAtMs: Date.now()
+}];
+const mockBothubRoutines: RuntimeBothubRoutine[] = [];
+const mockBothubSpaces: RuntimeBothubSpaceArtifact[] = [{
+  spaceId: 'space-mock-1', roomId: 'room-team-hub', title: '团队协作任务看板', kind: 'PLAN_CHECKLIST',
+  content: '共享协作空间', items: [{ itemId: 'it-1', text: '在群内 @dot 开始拆解任务', done: false, ownerHandle: 'dot' }],
+  shareToken: 'spc_mock01', version: 1, updatedBy: 'muse', createdAtMs: 1, updatedAtMs: 1
+}];
+const mockBothubCheckins: RuntimeBothubCheckin[] = [];
+const mockBothubPacts: RuntimeBothubPact[] = [];
+const mockBothubMemories: RuntimeBothubMemory[] = [];
+
+const handleMockBothubAction = (operation: string, options: Record<string, unknown> = {}): RuntimeBothubActionResponse => {
+  const now = Date.now();
+  const explicitRoomId = typeof options.roomId === 'string' && options.roomId ? options.roomId : '';
+  let roomId = explicitRoomId || mockBothubRooms[0].roomId;
+  if (operation === 'status' && !explicitRoomId && typeof options.botId === 'string' && options.botId) {
+    const targetBotId = options.botId.trim();
+    const directRoom = mockBothubRooms.find((r) => r.kind === 'DIRECT' && r.botIds.length === 1 && r.botIds[0] === targetBotId);
+    roomId = directRoom?.roomId ?? '';
+  }
+  const snapshot = () => ({
+    selectedRoomId: roomId,
+    counts: {
+      totalBots: mockBothubBots.length,
+      activeBots: mockBothubBots.filter((b) => b.enabled).length,
+      totalRooms: mockBothubRooms.length,
+      groupRooms: mockBothubRooms.filter((r) => r.kind === 'GROUP').length,
+      totalRoutines: mockBothubRoutines.length,
+      totalSpaces: mockBothubSpaces.length,
+      pendingCheckins: mockBothubCheckins.filter((c) => c.status === 'PENDING').length,
+      totalPacts: mockBothubPacts.length
+    },
+    bots: mockBothubBots.map((b) => ({ ...b })),
+    rooms: mockBothubRooms.map((r) => ({ ...r })),
+    messages: roomId ? mockBothubMessages.filter((m) => m.roomId === roomId).map((m) => ({ ...m })) : [],
+    routines: mockBothubRoutines.map((r) => ({ ...r })),
+    spaces: mockBothubSpaces.map((s) => ({ ...s })),
+    checkins: mockBothubCheckins.map((c) => ({ ...c })),
+    pacts: mockBothubPacts.map((p) => ({ ...p })),
+    memories: mockBothubMemories.map((m) => ({ ...m }))
+  });
+  if (operation === 'room-create') {
+    const botIds = Array.isArray(options.botIds) && options.botIds.length > 0 ? (options.botIds as string[]) : ['bot-dot', 'bot-muse'];
+    const roomKind = options.roomKind === 'DIRECT' ? 'DIRECT' : 'GROUP';
+    const room: RuntimeBothubRoom = {
+      roomId: `room-mock-${mockBothubRooms.length + 1}-${now % 10000}`,
+      kind: roomKind,
+      title: String(options.title || (roomKind === 'DIRECT' ? '常驻 Bot 私聊' : '新建协作群聊')),
+      description: String(options.description || ''),
+      humanMembers: [{ actorId: 'local-owner', displayName: '我', handle: 'owner', role: 'owner', joinedAtMs: now }],
+      botIds: roomKind === 'DIRECT' ? [botIds[0]] : botIds.slice(0, 6),
+      handoffPolicy: (options.handoffPolicy as RuntimeBothubRoom['handoffPolicy']) || 'auto',
+      maxHandoffDepth: Number(options.maxHandoffDepth || 3),
+      inviteCode: `INV-${mockBothubRooms.length + 10}`,
+      workspacePath: typeof options.workspacePath === 'string' ? options.workspacePath.trim() : '',
+      lastMessagePreview: '', messageCount: 0, createdAtMs: now, updatedAtMs: now
+    };
+    mockBothubRooms.unshift(room);
+    return {
+      ok: true,
+      room,
+      snapshot: {
+        ...snapshot(),
+        selectedRoomId: room.roomId,
+        messages: mockBothubMessages.filter((m) => m.roomId === room.roomId).map((m) => ({ ...m }))
+      }
+    };
+  }
+  if (operation === 'room-update') {
+    const targetRoom = mockBothubRooms.find((r) => r.roomId === roomId);
+    if (!targetRoom) return { ok: false, error: `ROOM_NOT_FOUND:${roomId}` };
+    if (typeof options.title === 'string' && options.title.trim()) targetRoom.title = options.title.trim();
+    if (typeof options.description === 'string') targetRoom.description = options.description.trim();
+    if (Array.isArray(options.botIds) && options.botIds.length > 0) {
+      targetRoom.botIds = targetRoom.kind === 'DIRECT'
+        ? [String(options.botIds[0])]
+        : [...new Set((options.botIds as string[]).map((id) => String(id)).filter(Boolean))].slice(0, 6);
+    }
+    if (options.handoffPolicy === 'auto' || options.handoffPolicy === 'mention_only' || options.handoffPolicy === 'ask_before_handoff') {
+      targetRoom.handoffPolicy = options.handoffPolicy;
+    }
+    if (options.maxHandoffDepth !== undefined) {
+      targetRoom.maxHandoffDepth = Math.max(1, Math.min(5, Number(options.maxHandoffDepth) || targetRoom.maxHandoffDepth));
+    }
+    if (typeof options.workspacePath === 'string') {
+      targetRoom.workspacePath = options.workspacePath.trim();
+    }
+    targetRoom.updatedAtMs = now;
+    return { ok: true, room: { ...targetRoom }, snapshot: snapshot() };
+  }
+  if (operation === 'invite') {
+    const targetRoom = mockBothubRooms.find((r) => r.roomId === roomId);
+    if (!targetRoom) return { ok: false, error: `ROOM_NOT_FOUND:${roomId}` };
+    const displayName = String(options.displayName || '').trim();
+    if (displayName) {
+      targetRoom.humanMembers.push({
+        actorId: `human-${now}`,
+        displayName,
+        handle: displayName.toLowerCase().replace(/[^a-z0-9_-]+/gu, '-') || `member-${mockBothubRooms.length}`,
+        role: 'member',
+        joinedAtMs: now
+      });
+      targetRoom.updatedAtMs = now;
+    }
+    return { ok: true, inviteCode: targetRoom.inviteCode, room: { ...targetRoom }, snapshot: snapshot() };
+  }
+  if (operation === 'bot-upsert' || operation === 'bot-add') {
+    let configPatch: Record<string, unknown> = {};
+    if (typeof options.configJson === 'string' && options.configJson.trim()) {
+      try {
+        const parsed = JSON.parse(options.configJson);
+        if (parsed && typeof parsed === 'object') configPatch = parsed as Record<string, unknown>;
+      } catch {
+        configPatch = {};
+      }
+    }
+    const rawHandle = String(options.handle || configPatch.handle || '').toLowerCase().replace(/^@+/u, '').trim();
+    const existing = mockBothubBots.find((b) =>
+      (typeof options.botId === 'string' && options.botId && b.botId === options.botId)
+      || (rawHandle && b.handle.toLowerCase() === rawHandle)
+    );
+    if (existing) {
+      if (typeof options.name === 'string' && options.name.trim()) existing.name = options.name.trim();
+      if (typeof options.description === 'string') existing.roleTitle = options.description.trim();
+      if (typeof configPatch.roleTitle === 'string') existing.roleTitle = configPatch.roleTitle.trim();
+      if (typeof options.instructions === 'string') existing.systemPrompt = options.instructions.trim();
+      if (Array.isArray(options.specialtyKeywords)) {
+        existing.specialtyKeywords = (options.specialtyKeywords as string[]).map((s) => String(s).trim()).filter(Boolean);
+      }
+      if (typeof options.model === 'string') existing.model = options.model.trim();
+      if (typeof configPatch.avatarBadge === 'string' && configPatch.avatarBadge.trim()) {
+        existing.avatarBadge = configPatch.avatarBadge.trim().toUpperCase().slice(0, 2);
+      }
+      if (typeof configPatch.enabled === 'boolean') existing.enabled = configPatch.enabled;
+      if (configPatch.status === 'IDLE' || configPatch.status === 'WORKING' || configPatch.status === 'WAITING_APPROVAL' || configPatch.status === 'PAUSED') {
+        existing.status = configPatch.status;
+      }
+      existing.updatedAtMs = now;
+      return { ok: true, bot: { ...existing }, snapshot: snapshot() };
+    }
+    const handle = rawHandle || 'custom';
+    const avatarBadge = (typeof configPatch.avatarBadge === 'string' && configPatch.avatarBadge.trim())
+      ? configPatch.avatarBadge.trim().toUpperCase().slice(0, 2)
+      : handle.slice(0, 2).toUpperCase();
+    const bot: RuntimeBothubBot = {
+      botId: typeof options.botId === 'string' && options.botId ? options.botId : `bot-${handle}`,
+      handle,
+      name: String(options.name || `@${handle}`),
+      avatarBadge,
+      roleTitle: String(options.description || configPatch.roleTitle || 'Custom Bot'),
+      systemPrompt: String(options.instructions || ''),
+      specialtyKeywords: Array.isArray(options.specialtyKeywords) ? (options.specialtyKeywords as string[]) : [handle],
+      workspacePath: '', model: String(options.model || ''), reasoningEffort: 'auto', allowedCapabilities: ['file.read'], allowedConnectors: [],
+      builtin: false,
+      enabled: configPatch.enabled !== false,
+      status: configPatch.status === 'PAUSED' ? 'PAUSED' : 'IDLE',
+      privacyPolicy: { isolatePrivateMemoryInGroups: true, redactSecretsInHandoffs: true, shareableFields: ['availability', 'public_summary'], requireApprovalForSideEffects: true },
+      createdAtMs: now, updatedAtMs: now
+    };
+    mockBothubBots.push(bot);
+    return { ok: true, bot, snapshot: snapshot() };
+  }
+  if (operation === 'bot-delete') {
+    const botId = String(options.botId || options.handle || '').trim();
+    const idx = mockBothubBots.findIndex((b) => b.botId === botId || b.handle === botId.replace(/^@+/u, ''));
+    if (idx < 0) return { ok: false, error: 'BOT_NOT_FOUND' };
+    if (mockBothubBots[idx].builtin) return { ok: false, error: 'BOT_BUILTIN_PROTECTED:Built-in bots cannot be deleted; disable instead' };
+    const [removed] = mockBothubBots.splice(idx, 1);
+    for (const r of mockBothubRooms) {
+      if (r.botIds.includes(removed.botId)) {
+        r.botIds = r.botIds.filter((id) => id !== removed.botId);
+      }
+    }
+    return { ok: true, deletedBotId: removed.botId, snapshot: snapshot() };
+  }
+  if (operation === 'send') {
+    const text = String(options.text || '');
+    const targetRoom = mockBothubRooms.find((r) => r.roomId === roomId) ?? mockBothubRooms[0];
+    mockBothubMessages.push({
+      messageId: `msg-u-${now}`, roomId: targetRoom.roomId, senderKind: 'HUMAN', senderId: 'local-owner', senderName: '我', senderHandle: 'owner',
+      text, mentions: [], replyToMessageId: '', handoffFromBotId: '', handoffDepth: 0, routineId: '',
+      spaceArtifactId: '', checkinId: '', redacted: false, externalChannel: '', createdAtMs: now
+    });
+    const ruleMatch = text.trim().match(/^\/(?:remember|rule)\s+([\s\S]+)$/iu);
+    if (ruleMatch) {
+      const content = ruleMatch[1].trim();
+      const targetBot = mockBothubBots.find((b) => targetRoom.botIds.includes(b.botId) && text.toLowerCase().includes(`@${b.handle}`))
+        ?? mockBothubBots.find((b) => targetRoom.botIds.includes(b.botId))
+        ?? mockBothubBots[0];
+      const scope = targetRoom.kind === 'DIRECT' ? 'PRIVATE_1ON1' : 'SHARED_PUBLIC';
+      mockBothubMemories.unshift({
+        memoryId: `bmem-mock-${now}`,
+        botId: targetBot.botId,
+        scope,
+        fieldTag: scope === 'PRIVATE_1ON1' ? 'private_note' : 'public_summary',
+        content,
+        sourceRoomId: targetRoom.roomId,
+        createdBy: 'local-owner',
+        createdAtMs: now
+      });
+      const reply: RuntimeBothubRoomMessage = {
+        messageId: `msg-b-${now}`, roomId: targetRoom.roomId, senderKind: 'BOT', senderId: targetBot.botId, senderName: targetBot.name, senderHandle: targetBot.handle,
+        text: `已记住${scope === 'PRIVATE_1ON1' ? '1:1 私密持久规则（群聊与跨 Bot 协调自动隔离）' : '群聊共享规则'}：${content}`,
+        mentions: [], replyToMessageId: '', handoffFromBotId: '', handoffDepth: 0,
+        routineId: '', spaceArtifactId: '', checkinId: '', redacted: false, externalChannel: '', createdAtMs: now + 1
+      };
+      mockBothubMessages.push(reply);
+      targetRoom.lastMessagePreview = reply.text.slice(0, 120);
+      targetRoom.messageCount += 2;
+      targetRoom.updatedAtMs = now + 1;
+      return { ok: true, route: 'SLASH_REMEMBER', generatedMessages: [reply], snapshot: snapshot() };
+    }
+    const mountedBots = mockBothubBots.filter((b) => targetRoom.botIds.includes(b.botId));
+    const targetBot = mountedBots.find((b) => text.toLowerCase().includes(`@${b.handle}`)) ?? mountedBots[0] ?? mockBothubBots[0];
+    const reply: RuntimeBothubRoomMessage = {
+      messageId: `msg-b-${now}`, roomId: targetRoom.roomId, senderKind: 'BOT', senderId: targetBot.botId, senderName: targetBot.name, senderHandle: targetBot.handle,
+      text: `（Mock）已收到“${text}”，${targetRoom.kind === 'GROUP' ? '群聊私密记忆已隔离。' : '已纳入 1:1 私密上下文。'}`,
+      mentions: [], replyToMessageId: '', handoffFromBotId: '', handoffDepth: 0,
+      routineId: '', spaceArtifactId: '', checkinId: '', redacted: false, externalChannel: '', createdAtMs: now + 1
+    };
+    mockBothubMessages.push(reply);
+    targetRoom.lastMessagePreview = reply.text.slice(0, 120);
+    targetRoom.messageCount += 2;
+    targetRoom.updatedAtMs = now + 1;
+    return { ok: true, generatedMessages: [reply], snapshot: snapshot() };
+  }
+  if (operation === 'space-upsert') {
+    const title = String(options.title || '共享协作看板').trim() || '共享协作看板';
+    const existing = mockBothubSpaces.find((s) =>
+      (typeof options.spaceId === 'string' && options.spaceId && s.spaceId === options.spaceId)
+      || (s.roomId === roomId && s.title === title)
+    );
+    if (existing) {
+      existing.kind = (options.spaceKind as RuntimeBothubSpaceArtifact['kind']) || existing.kind;
+      if (typeof options.content === 'string') existing.content = options.content;
+      existing.version += 1;
+      existing.updatedAtMs = now;
+      return { ok: true, space: { ...existing }, snapshot: snapshot() };
+    }
+    const space: RuntimeBothubSpaceArtifact = {
+      spaceId: `space-mock-${mockBothubSpaces.length + 1}`,
+      roomId,
+      title,
+      kind: (options.spaceKind as RuntimeBothubSpaceArtifact['kind']) || 'PLAN_CHECKLIST',
+      content: String(options.content || ''),
+      items: [],
+      shareToken: `spc_mock${mockBothubSpaces.length + 1}`,
+      version: 1,
+      updatedBy: 'local-owner',
+      createdAtMs: now,
+      updatedAtMs: now
+    };
+    mockBothubSpaces.unshift(space);
+    return { ok: true, space, snapshot: snapshot() };
+  }
+  if (operation === 'teach') {
+    const routine: RuntimeBothubRoutine = {
+      routineId: `rtn-mock-${mockBothubRoutines.length + 1}`,
+      botId: String(options.botId || 'bot-grok-ops'),
+      title: String(options.title || '示范流程'),
+      description: '', demonstrationText: String(options.demonstration || ''), triggerPhrases: [],
+      steps: [{ stepIndex: 0, title: '整理', instruction: '整理信息', kind: 'ANALYZE', requiresApproval: false }, { stepIndex: 1, title: '发送通知', instruction: '发送通知', kind: 'SIDE_EFFECT', requiresApproval: true }],
+      enabled: true, runCount: 0, lastRunAtMs: 0, createdAtMs: now, updatedAtMs: now
+    };
+    mockBothubRoutines.unshift(routine);
+    return { ok: true, routine, snapshot: snapshot() };
+  }
+  if (operation === 'routine-run') {
+    const chk: RuntimeBothubCheckin = {
+      checkinId: `chk-mock-${mockBothubCheckins.length + 1}`, roomId, botId: 'bot-grok-ops', kind: 'ROUTINE_SIDE_EFFECT',
+      status: 'PENDING', title: '确认执行流程步骤：发送通知', summary: '涉及外部副作用，需人工确认。',
+      pendingPayloadJson: '{}', requestedBy: 'grok-ops', reviewedBy: '', reviewNote: '', createdAtMs: now, updatedAtMs: now
+    };
+    mockBothubCheckins.unshift(chk);
+    return { ok: true, pausedForApproval: true, checkin: chk, snapshot: snapshot() };
+  }
+  if (operation === 'approve' || operation === 'reject') {
+    const chk = mockBothubCheckins.find((c) => c.checkinId === options.checkinId);
+    if (chk) chk.status = operation === 'approve' ? 'APPROVED' : 'REJECTED';
+    return { ok: true, checkin: chk, snapshot: snapshot() };
+  }
+  if (operation === 'pact') {
+    const pact: RuntimeBothubPact = {
+      pactId: `pact-mock-${mockBothubPacts.length + 1}`, roomId, topic: String(options.text || '协作对齐'),
+      participantBotIds: ['bot-dot', 'bot-muse'], sharedFields: ['availability', 'public_summary'],
+      turns: [], outcomeSummary: '（Mock）已完成跨 Bot 隐私受控协调并沉淀至共享 Space。', spaceArtifactId: mockBothubSpaces[0].spaceId,
+      status: 'COMPLETED', createdAtMs: now
+    };
+    mockBothubPacts.unshift(pact);
+    return { ok: true, pact, snapshot: snapshot() };
+  }
+  if (operation === 'bot-memory-add') {
+    const memory: RuntimeBothubMemory = {
+      memoryId: `bmem-mock-${now}`, botId: String(options.botId || 'bot-dot'),
+      scope: options.memoryScope === 'PRIVATE_1ON1' ? 'PRIVATE_1ON1' : 'SHARED_PUBLIC',
+      fieldTag: 'public_summary', content: String(options.content || ''), sourceRoomId: roomId, createdBy: 'local-owner', createdAtMs: now
+    };
+    mockBothubMemories.unshift(memory);
+    return { ok: true, memory, snapshot: snapshot() };
+  }
+  return { ok: true, ...snapshot() };
+};
+
+let mockWechatConfig: RuntimeWechatConfig = {
+  enabled: false,
+  allowWrite: true,
+  remoteApproval: true,
+  baseUrl: 'https://ilinkai.weixin.qq.com',
+  botId: '',
+  ownerUserId: '',
+  allowedUsers: [],
+  workspacePath: '',
+  unboundProject: true,
+  threadMode: 'reuse_thread',
+  model: '',
+  reasoningEffort: 'auto',
+  createdAtMs: Date.now(),
+  updatedAtMs: Date.now()
+};
+let mockWechatState: RuntimeWechatStateSummary = {
+  bound: false,
+  hasToken: false,
+  tokenSource: 'none',
+  tokenExpired: false,
+  lastPollAtMs: null,
+  lastError: '',
+  activePoller: null,
+  userSessions: {},
+  recentMessages: []
+};
+let mockWechatQrPolls = 0;
+const handleMockWechatAction = (operation: string, options: { config?: Record<string, unknown> } = {}): RuntimeWechatActionResponse => {
+  if (operation === 'status' || operation === 'poll-once') {
+    return { ok: true, config: { ...mockWechatConfig }, state: { ...mockWechatState }, inbound: [] };
+  }
+  if (operation === 'qr-start') {
+    mockWechatQrPolls = 0;
+    return { ok: true, qrcode: 'mock-qr-token', qrcodeImgContent: 'https://ilinkai.weixin.qq.com/qr/mock-dda-bind' };
+  }
+  if (operation === 'qr-poll') {
+    mockWechatQrPolls += 1;
+    if (mockWechatQrPolls >= 2) {
+      mockWechatConfig = { ...mockWechatConfig, enabled: true, botId: 'mock-bot@im.bot', ownerUserId: 'mock-user@im.wechat', updatedAtMs: Date.now() };
+      mockWechatState = { ...mockWechatState, bound: true, hasToken: true, tokenSource: 'store', tokenExpired: false };
+      return { ok: true, status: 'confirmed', config: { ...mockWechatConfig }, state: { ...mockWechatState } };
+    }
+    return { ok: true, status: 'scaned' };
+  }
+  if (operation === 'update' && options.config) {
+    mockWechatConfig = { ...mockWechatConfig, ...(options.config as Partial<RuntimeWechatConfig>), updatedAtMs: Date.now() };
+    return { ok: true, config: { ...mockWechatConfig }, state: { ...mockWechatState } };
+  }
+  if (operation === 'enable' || operation === 'disable') {
+    mockWechatConfig = { ...mockWechatConfig, enabled: operation === 'enable', updatedAtMs: Date.now() };
+    return { ok: true, config: { ...mockWechatConfig }, state: { ...mockWechatState } };
+  }
+  if (operation === 'logout') {
+    mockWechatConfig = { ...mockWechatConfig, enabled: false, botId: '', ownerUserId: '', updatedAtMs: Date.now() };
+    mockWechatState = { ...mockWechatState, bound: false, hasToken: false, tokenSource: 'none', tokenExpired: false, userSessions: {} };
+    return { ok: true, loggedOut: true, config: { ...mockWechatConfig }, state: { ...mockWechatState } };
+  }
+  return { ok: true, config: { ...mockWechatConfig }, state: { ...mockWechatState } };
+};
 const mockScheduleSummary = (spec: Record<string, unknown>): string => {
   const kind = String(spec.kind ?? 'daily');
   if (kind === 'interval') return `每 ${Number(spec.intervalMinutes ?? 60)} 分钟`;
@@ -216,22 +824,33 @@ export const desktopBridge = {
     return invoke<boolean>('provider_secret_status', { envName });
   },
 
+  async systemEnvVarStatus(envName: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>('system_env_var_status', { envName }).catch(() => false);
+  },
+
   async saveProviderSecret(envName: string, secret: string | null): Promise<boolean> {
     if (!isTauriRuntime()) throw new Error('Web 预览不支持保存密钥');
     return invoke<boolean>('save_provider_secret', { envName, secret });
   },
 
-  async providerModelCatalog(): Promise<ProviderCatalogSnapshot | undefined> {
+  async providerModelCatalog(providerId?: string): Promise<ProviderCatalogSnapshot | undefined> {
     if (!isTauriRuntime()) return undefined;
-    return invoke<ProviderCatalogSnapshot>(PROVIDER_CATALOG_COMMANDS.show);
+    return invoke<ProviderCatalogSnapshot>(
+      PROVIDER_CATALOG_COMMANDS.show,
+      providerId ? { providerId } : undefined
+    );
   },
 
-  async fetchProviderModels(): Promise<ProviderCatalogFetchResult> {
+  async fetchProviderModels(providerId?: string): Promise<ProviderCatalogFetchResult> {
     if (!isTauriRuntime()) throw new Error('Web 预览不支持获取可用模型');
-    return invoke<ProviderCatalogFetchResult>(PROVIDER_CATALOG_COMMANDS.fetch);
+    return invoke<ProviderCatalogFetchResult>(
+      PROVIDER_CATALOG_COMMANDS.fetch,
+      providerId ? { providerId } : undefined
+    );
   },
 
-  async saveProviderModelCatalog(payload: { providerKey: string; checkedIds: string[]; remote: Array<{ id: string; name?: string }> }): Promise<ProviderCatalogSaveResult> {
+  async saveProviderModelCatalog(payload: { providerKey: string; providerId?: string; checkedIds: string[]; remote: Array<{ id: string; name?: string }> }): Promise<ProviderCatalogSaveResult> {
     if (!isTauriRuntime()) throw new Error('Web 预览不支持保存模型目录');
     return invoke<ProviderCatalogSaveResult>(PROVIDER_CATALOG_COMMANDS.save, payload);
   },
@@ -433,6 +1052,15 @@ export const desktopBridge = {
     if (!isTauriRuntime()) return undefined;
     const response = await invoke<{ thread?: ThreadReadModel }>('fork_thread', { threadId, title });
     return response.thread;
+  },
+
+  async rebindThreadWorkspace(threadId: string, workspacePath: string): Promise<ThreadReadModel | undefined> {
+    if (!isTauriRuntime()) return undefined;
+    const response = await invoke<{ thread?: ThreadReadModel & { turns?: unknown[] } }>('rebind_thread_workspace', {
+      threadId,
+      workspacePath
+    });
+    return response.thread ? normalizeThread(response.thread) : undefined;
   },
 
   async listExecutionState(recordType?: RuntimeExecutionRecord['recordType']): Promise<RuntimeExecutionRecord[]> {
@@ -704,6 +1332,112 @@ export const desktopBridge = {
         runId: options.runId,
         threadId: options.threadId,
         error: options.error
+      }
+    });
+  },
+
+  async wechatAction(
+    operation: 'status' | 'qr-start' | 'qr-poll' | 'update' | 'enable' | 'disable' | 'logout' | 'poll-once' | 'reply' | 'send',
+    options: {
+      qrcode?: string;
+      config?: Record<string, unknown>;
+      toUserId?: string;
+      contextToken?: string;
+      text?: string;
+      imagePath?: string;
+      threadId?: string;
+      runId?: string;
+      status?: string;
+      error?: string;
+      messageKey?: string;
+      pollerOwner?: string;
+      timeoutMs?: number;
+    } = {}
+  ): Promise<RuntimeWechatActionResponse> {
+    if (!isTauriRuntime()) {
+      return handleMockWechatAction(operation, options);
+    }
+    return invoke<RuntimeWechatActionResponse>('wechat_action', {
+      payload: {
+        operation,
+        qrcode: options.qrcode,
+        configJson: options.config ? JSON.stringify(options.config) : undefined,
+        toUserId: options.toUserId,
+        contextToken: options.contextToken,
+        text: options.text,
+        imagePath: options.imagePath,
+        threadId: options.threadId,
+        runId: options.runId,
+        status: options.status,
+        error: options.error,
+        messageKey: options.messageKey,
+        pollerOwner: options.pollerOwner,
+        timeoutMs: options.timeoutMs
+      }
+    });
+  },
+
+  async bothubAction(
+    operation:
+      | 'status' | 'config' | 'update-config' | 'bots' | 'bot-upsert' | 'bot-add' | 'bot-delete'
+      | 'bot-memory-add' | 'bot-memories' | 'rooms' | 'room-create' | 'room-get' | 'room-update'
+      | 'invite' | 'send' | 'teach' | 'routines' | 'routine-run' | 'spaces' | 'space-upsert'
+      | 'pact' | 'checkins' | 'approve' | 'reject' | 'poll-external',
+    options: Record<string, unknown> = {}
+  ): Promise<RuntimeBothubActionResponse> {
+    if (!isTauriRuntime()) {
+      return handleMockBothubAction(operation, options);
+    }
+    return invoke<RuntimeBothubActionResponse>('bothub_action', {
+      payload: { operation, ...options }
+    });
+  },
+
+  async superagentAction(
+    operation: 'status' | 'config' | 'update-config' | 'submit' | 'tickets' | 'ticket-get' | 'threads' | 'decisions' | 'effects' | 'adopt' | 'discard' | 'stop' | 'watchdog' | 'poll-channels' | 'tick',
+    options: {
+      text?: string;
+      threadKey?: string;
+      ticketId?: string;
+      channel?: string;
+      conversationId?: string;
+      actorId?: string;
+      workspacePath?: string;
+      allowedPaths?: string[];
+      allowedCapabilities?: string[];
+      allowedCommands?: string[];
+      config?: Record<string, unknown>;
+      status?: string;
+      reason?: string;
+      dryRun?: boolean;
+      offlineRouter?: boolean;
+      spawnNow?: boolean;
+      limit?: number;
+    } = {}
+  ): Promise<RuntimeSuperagentActionResponse> {
+    if (!isTauriRuntime()) {
+      return handleMockSuperagentAction(operation, options);
+    }
+    return invoke<RuntimeSuperagentActionResponse>('superagent_action', {
+      payload: {
+        operation,
+        text: options.text,
+        threadKey: options.threadKey,
+        ticketId: options.ticketId,
+        channel: options.channel,
+        conversationId: options.conversationId,
+        actorId: options.actorId,
+        workspacePath: options.workspacePath,
+        allowedPaths: options.allowedPaths,
+        allowedCapabilities: options.allowedCapabilities,
+        allowedCommands: options.allowedCommands,
+        configJson: options.config ? JSON.stringify(options.config) : undefined,
+        status: options.status,
+        reason: options.reason,
+        dryRun: options.dryRun,
+        offlineRouter: options.offlineRouter,
+        spawnNow: options.spawnNow,
+        limit: options.limit
       }
     });
   },

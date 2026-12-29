@@ -117,6 +117,26 @@ export function auditDeterministicCharacterConsistency(spec, timeline = null, { 
     }
   }
 
+  // 5. Duplicate voice preset collision among human characters
+  const seenVoices = new Map();
+  for (const ch of characters) {
+    if (ch.type !== 'human' || !ch.voice) continue;
+    if (seenVoices.has(ch.voice)) {
+      const other = seenVoices.get(ch.voice);
+      findings.push({
+        scene: 1,
+        severity: 'low',
+        category: 'character-drift',
+        code: 'DUPLICATE_CHARACTER_VOICE',
+        characterId: ch.id,
+        issue: `角色「${ch.name}」与「${other.name}」共用了完全相同的配音音色（${ch.voice}），对话区分度偏低。`,
+        suggestedPatch: `通过 drama.patch (op="update_character", characterId="${ch.id}") 改为不同的音色预设（如 male-deep / male-urgent / male-young 或 female-warm / female-sharp / female-sweet）。`
+      });
+    } else {
+      seenVoices.set(ch.voice, ch);
+    }
+  }
+
   return findings;
 }
 

@@ -31,8 +31,10 @@ export const normalizeReasoningEffort = (value: unknown): ReasoningEffort | unde
 export const normalizeReasoningModelId = (modelId: string | undefined): string => {
   const text = String(modelId ?? '').trim().toLowerCase();
   if (!text) return '';
-  const slash = text.lastIndexOf('/');
-  return slash >= 0 ? text.slice(slash + 1) : text;
+  const sep = text.indexOf('::');
+  const bare = sep > 0 && sep + 2 < text.length ? text.slice(sep + 2) : text;
+  const slash = bare.lastIndexOf('/');
+  return slash >= 0 ? bare.slice(slash + 1) : bare;
 };
 
 export const resolveModelReasoningEffort = (input: {

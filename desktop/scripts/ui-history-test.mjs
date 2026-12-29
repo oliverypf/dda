@@ -26,12 +26,12 @@ const browser = await chromium.launch({ headless: true, channel: process.env.DDA
 const results = [];
 const errors = [];
 
-async function openFixture({ savedThread = 'a', savedPage = 'workbench', delaySummary = false, threadCount = 9, viewport = { width: 1440, height: 960 } } = {}) {
+async function openFixture({ savedThread = 'a', savedPage = 'workbench', staleActivePage, delaySummary = false, threadCount = 9, viewport = { width: 1440, height: 960 } } = {}) {
   const page = await browser.newPage({ viewport });
   page.on('pageerror', (error) => errors.push(error.message));
-  await page.addInitScript(({ savedThread, savedPage, delaySummary, threadCount }) => {
+  await page.addInitScript(({ savedThread, savedPage, staleActivePage, delaySummary, threadCount }) => {
     localStorage.setItem('hmcodex.nav', JSON.stringify({ threadId: savedThread, page: savedPage }));
-    localStorage.setItem('hmcodex.activePage', savedPage);
+    localStorage.setItem('hmcodex.activePage', staleActivePage ?? savedPage);
     const threadIds = ['a', 'b', 'c', 'empty', 'broken', 'invalid', 'fresh', 'partial', 'full-turn'];
     threadIds.push(...Array.from({ length: Math.max(0, threadCount - threadIds.length) }, (_, index) => `scroll-${index}`));
     const threads = threadIds.map((id, index) => ({
@@ -145,10 +145,11 @@ async function openFixture({ savedThread = 'a', savedPage = 'workbench', delaySu
         }
         if (command === 'model_config') return { config: { schemaVersion: '1.0', provider: 'openai-chat',
           protocol: 'chat-completions', model: 'fixture', baseURL: 'https://example.invalid', apiKeyEnv: 'FIXTURE_KEY' } };
+        if (command === 'bothub_action') return { ok: true, bots: [], rooms: [], messages: [], routines: [], spaces: [], checkins: [], pacts: [], memories: [] };
         throw Error(`Unexpected native call: ${command}`);
       }
     };
-  }, { savedThread, savedPage, delaySummary, threadCount });
+  }, { savedThread, savedPage, staleActivePage, delaySummary, threadCount });
   await page.goto(url);
   return page;
 }
@@ -285,6 +286,38 @@ try {
   await page.waitForSelector('[data-history-items] .timeline-item');
   assert.equal(await page.locator('textarea[name="prompt"]').inputValue(), 'draft survives switching');
   results.push({ name: 'lazy details and returning from pages/settings preserve history and draft', pass: true });
+
+  await page.locator('[data-action="open-bothub"]').click();
+  await page.waitForFunction(() => document.querySelector('.app-shell')?.dataset.activePage === 'bothub');
+  assert.equal(await page.locator('.rail-bothub').evaluate((el) => el.classList.contains('active')), true);
+  assert.equal(await page.locator('.composer-wrap').isVisible(), false);
+  await choose(page, 'a');
+  await page.waitForFunction(() => document.querySelector('.app-shell')?.dataset.activePage === 'workbench');
+  assert.equal(await page.locator('.rail-bothub').evaluate((el) => el.classList.contains('active')), false);
+  assert.equal(await page.locator('.rail-bothub').getAttribute('aria-current'), null);
+  assert.equal(await page.locator('.topbar').isVisible(), true);
+  assert.equal(await page.locator('.run-strip').isVisible(), true);
+  assert.equal(await page.locator('.composer-wrap').isVisible(), true);
+  assert.equal(await page.locator('textarea[name="prompt"]').isVisible(), true);
+  assert.equal(await page.locator('textarea[name="prompt"]').isEnabled(), true);
+  assert.equal(await page.evaluate(() => localStorage.getItem('hmcodex.activePage')), 'workbench');
+  await page.locator('[data-action="open-bothub"]').click();
+  await page.waitForFunction(() => document.querySelector('.app-shell')?.dataset.activePage === 'bothub');
+  await choose(page, 'b');
+  await page.waitForFunction(() => document.querySelector('.app-shell')?.dataset.activePage === 'workbench');
+  assert.equal(await page.locator('.composer-wrap').isVisible(), true);
+  assert.equal(await page.locator('textarea[name="prompt"]').isEnabled(), true);
+  assert.equal(await page.evaluate(() => localStorage.getItem('hmcodex.activePage')), 'workbench');
+  const healed = await openFixture({ savedThread: 'a', savedPage: 'workbench', staleActivePage: 'bothub' });
+  await healed.waitForSelector('[data-history-items] .timeline-item');
+  assert.equal(await healed.locator('.app-shell').getAttribute('data-active-page'), 'workbench');
+  assert.equal(await healed.evaluate(() => localStorage.getItem('hmcodex.activePage')), 'workbench');
+  assert.equal(await healed.locator('.rail-bothub').evaluate((el) => el.classList.contains('active')), false);
+  assert.equal(await healed.locator('.composer-wrap').isVisible(), true);
+  assert.equal(await healed.locator('textarea[name="prompt"]').isVisible(), true);
+  assert.equal(await healed.locator('textarea[name="prompt"]').isEnabled(), true);
+  await healed.close();
+  results.push({ name: 'returning from bothub to saved history restores composer chrome and heals stale activePage', pass: true });
 
   for (const id of ['c', 'b', 'a']) {
     await choose(page, id);

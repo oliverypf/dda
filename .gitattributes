@@ -10,6 +10,7 @@
 
 # Shell scripts must stay LF even on Windows.
 *.sh   text eol=lf
+linux-cli/bin/dda.mjs text eol=lf
 
 # Binary assets: never touch line endings, never diff as text.
 *.png  binary

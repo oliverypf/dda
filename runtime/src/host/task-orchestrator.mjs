@@ -24,6 +24,7 @@ import { createInterface } from 'node:readline';
 import { basename, dirname, join, resolve, isAbsolute, relative } from 'node:path';
 import { planFailureFacts } from '../plan-failure-facts.mjs';
 import { defaultModelConfigPath, isDecisionPlaneConfigured, loadModelConfig, resolveDecisionConfig, resolveModelConfig, resolveModelReasoningEffort } from '../model-config.mjs';
+import { parseQualifiedModelRef } from '../model-context-limits.mjs';
 import { isCouncilManagementPrompt, isReadonlyTaskDiagnosticsPrompt, isScheduleManagementPrompt, isSkillManagementPrompt, isTaskDiagnosticsPrompt, resolveRoleWorkflows } from '../role-workflows.mjs';
 import { logger } from '../logger.mjs';
 import { createTrajectoryStore, sha256Digest } from '../trajectory-store.mjs';
@@ -444,6 +445,13 @@ export async function runTask() {
       addTargetPath(request?.previewHtmlPath);
       addTargetPath(request?.htmlPath);
       addTargetPath(request?.srtPath);
+      addTargetPath(request?.pngPath);
+      if (Array.isArray(request?.imagePaths)) {
+        for (const imagePath of request.imagePaths) addTargetPath(imagePath);
+      }
+      if (Array.isArray(request?.extraWritePaths)) {
+        for (const extraPath of request.extraWritePaths) addTargetPath(extraPath);
+      }
       if (Array.isArray(request?.kernelBatchItems)) {
         for (const item of request.kernelBatchItems) addTargetPath(item?.path);
       }
@@ -1430,15 +1438,24 @@ export async function runTask() {
     overrides: cliModelOverrides
   });
   const requestedExecutorModel = arg('--executor-model');
+  const requestedExecutorRef = parseQualifiedModelRef(requestedExecutorModel);
   const requestedExecutorRecord = requestedExecutorModel
-    ? (baseModelConfig.models ?? []).find((record) => record.modelId === requestedExecutorModel || record.model === requestedExecutorModel)
+    ? ((baseModelConfig.models ?? []).find((record) => record.modelId === requestedExecutorModel)
+      ?? (!requestedExecutorRef.providerId
+        ? ((baseModelConfig.models ?? []).find((record) => record.model === requestedExecutorModel && record.provider === baseModelConfig.provider && (!record.baseURL || record.baseURL === baseModelConfig.baseURL))
+          ?? (baseModelConfig.models ?? []).find((record) => record.model === requestedExecutorModel))
+        : undefined))
     : undefined;
-  if (requestedExecutorModel && !requestedExecutorRecord && requestedExecutorModel !== baseModelConfig.model) {
+  const executorMatchesBaseModel = requestedExecutorModel
+    && (requestedExecutorModel === baseModelConfig.model
+      || (requestedExecutorRef.modelId === baseModelConfig.model
+        && (!requestedExecutorRef.providerId || requestedExecutorRef.providerId === baseModelConfig.activeProviderId)));
+  if (requestedExecutorModel && !requestedExecutorRecord && !executorMatchesBaseModel) {
     throw new Error('MODEL_RESOLUTION_BLOCKED:UNKNOWN_EXECUTOR_MODEL');
   }
   const resolvedExecutorModelName = requestedExecutorRecord?.model ?? baseModelConfig.model;
   const executorPerModelEffort = resolveModelReasoningEffort({
-    modelId: resolvedExecutorModelName,
+    modelId: requestedExecutorRecord?.modelId ?? resolvedExecutorModelName,
     efforts: baseModelConfig.modelReasoningEfforts
   });
   const effectiveReasoningEffort = cliModelOverrides.reasoningEffort !== undefined
@@ -1447,16 +1464,28 @@ export async function runTask() {
       ?? (executorPerModelEffort.source === 'configured' ? executorPerModelEffort.effort : undefined)
       ?? baseModelConfig.reasoningEffort);
   modelConfig = requestedExecutorRecord
-    ? {
-        ...baseModelConfig,
-        provider: requestedExecutorRecord.provider ?? baseModelConfig.provider,
-        protocol: requestedExecutorRecord.protocol ?? baseModelConfig.protocol,
-        model: requestedExecutorRecord.model ?? baseModelConfig.model,
-        ...(requestedExecutorRecord.baseURL ? { baseURL: requestedExecutorRecord.baseURL } : {}),
-        ...(requestedExecutorRecord.endpoint ? { endpoint: requestedExecutorRecord.endpoint } : {}),
-        ...(requestedExecutorRecord.apiKeyEnv ? { apiKeyEnv: requestedExecutorRecord.apiKeyEnv } : {}),
-        ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {})
-      }
+    ? (() => {
+        const {
+          baseURL: _dropBaseURL,
+          endpoint: _dropEndpoint,
+          apiKeyEnv: _dropApiKeyEnv,
+          headers: _dropHeaders,
+          sessionHeader: _dropSessionHeader,
+          ...nonRouteBase
+        } = baseModelConfig;
+        return {
+          ...nonRouteBase,
+          provider: requestedExecutorRecord.provider ?? baseModelConfig.provider,
+          protocol: requestedExecutorRecord.protocol ?? baseModelConfig.protocol,
+          model: requestedExecutorRecord.model ?? baseModelConfig.model,
+          ...(requestedExecutorRecord.baseURL ? { baseURL: requestedExecutorRecord.baseURL } : {}),
+          ...(requestedExecutorRecord.endpoint ? { endpoint: requestedExecutorRecord.endpoint } : {}),
+          ...(requestedExecutorRecord.apiKeyEnv ? { apiKeyEnv: requestedExecutorRecord.apiKeyEnv } : (baseModelConfig.apiKeyEnv ? { apiKeyEnv: baseModelConfig.apiKeyEnv } : {})),
+          ...(requestedExecutorRecord.headers ? { headers: requestedExecutorRecord.headers } : {}),
+          ...(requestedExecutorRecord.sessionHeader ? { sessionHeader: requestedExecutorRecord.sessionHeader } : {}),
+          ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {})
+        };
+      })()
     : baseModelConfig;
   if (decisionEngine.enabled && decisionConfig.contextPackEnabled === true) {
     const contextSections = [
@@ -2346,11 +2375,23 @@ export async function runTask() {
                 });
                 return { allow: true };
               }
+              const hasStorylinePlanEvidence = previousActions.some((a) => a?.tool === 'presentation.plan_storyline' && a?.ok !== false);
+              const hasBuildDetailFailure = previousActions.some((a) => a?.tool === 'presentation.build' && a?.ok === false);
+              const isHighLevelDeliverableUnpack = intentAnalysis.clarificationGuidance === 'unpack_high_level_deliverable' && !intentAnalysis.directExecuteRequested;
+              if ((hasStorylinePlanEvidence || isHighLevelDeliverableUnpack || hasBuildDetailFailure) && !intentAnalysis.directExecuteRequested) {
+                emitEvent('decision.clarification_reviewed', {
+                  id: call.id, stepId: step.stepId, allow: true, source: 'rule', reasonCode: hasBuildDetailFailure ? 'PRESENTATION_DETAIL_INSUFFICIENT' : 'STORYLINE_BLUEPRINT_OR_UNPACKING'
+                });
+                return { allow: true };
+              }
               if (!question || !decisionExplicitlyConfigured || decisionConfig?.enabled !== true) return { allow: true };
               const clarifyObsParts = [];
               if (conversationContext.recentCompactSummary) clarifyObsParts.push(`Prior thread context: ${conversationContext.recentCompactSummary}`);
               if ((promptGrounding.ambiguousMatches?.length ?? 0) > 0) {
                 clarifyObsParts.push(`Host-detected ambiguous matches: ${promptGrounding.ambiguousMatches.map((m) => `${m.ref}->${m.candidates.join('/')}`).join('; ')}`);
+              }
+              if (isHighLevelDeliverableUnpack) {
+                clarifyObsParts.push(`Host-detected high-level deliverable gaps: ${(intentAnalysis.highLevelDeliverableGaps ?? []).join(', ')}`);
               }
               const review = await decisionEngine.decideActionGate({
                 signal: taskAbortController.signal,
@@ -2376,7 +2417,8 @@ export async function runTask() {
                   evidence: actionDecisionEvidence([...previousActions, ...verificationActions], { includeReadPaths: true })
                 }
               });
-              const allow = review.source === 'jev' && review.fallbackUsed !== true && review.decision === 'ALLOW';
+              const allow = (review.source === 'jev' && review.fallbackUsed !== true && review.decision === 'ALLOW')
+                || (isHighLevelDeliverableUnpack && (review.fallbackUsed === true || (review.decision === 'REQUEST_EVIDENCE' && previousActions.length > 0)));
               emitEvent('decision.clarification_reviewed', {
                 id: call.id, stepId: step.stepId, allow, source: review.source, reasonCode: review.reasonCode
               });
@@ -2929,10 +2971,21 @@ export async function runTask() {
           'APPROVAL_DENIED', 'APPROVAL_EXPIRED', 'APPROVAL_REQUIRED', 'SCOPE_VIOLATION',
           'LEASE_REQUIRED', 'SAFETY_WORKSPACE_SENSITIVE_PATH', 'SAFETY_WORKSPACE_PATH_FORBIDDEN'
         ].includes(action.errorCode ?? action.gateReason));
+        const clarificationBlockedOrExhausted = observedActions.some(action => action.name === 'user.clarify' && (
+          action.state === 'FAILED'
+          || ['CLARIFICATION_NO_LIVE_USER', 'CLARIFICATION_EXPIRED', 'CLARIFICATION_CANCELLED', 'CLARIFICATION_LIMIT'].includes(action.errorCode ?? action.gateReason)
+        ));
+        const detailInsufficientRejected = observedActions.some(action =>
+          action.name === 'presentation.build'
+          && action.state === 'FAILED'
+          && (action.errorCode === 'PRESENTATION_DETAIL_INSUFFICIENT' || String(action.message ?? action.error ?? '').includes('PRESENTATION_DETAIL_INSUFFICIENT'))
+        );
         const deliverableRepairContinuation = Boolean(failedDeliverable)
           && !planContinueHostNote
           && canWriteInStep
-          && !hasHardDeliverableDenial;
+          && !hasHardDeliverableDenial
+          && !clarificationBlockedOrExhausted
+          && !(detailInsufficientRejected && !approvalInterface);
         if (deliverableRepairContinuation) {
           pendingDeliverableRepairContext = {
             stepId: step.stepId,
@@ -3879,7 +3932,7 @@ export async function runTask() {
           ? ' Pre-existing files or artifacts from an earlier run do NOT satisfy this task. Do NOT stop after only inspecting or running a read-only verify check on old outputs. Actually create/author and generate fresh verified deliverables in THIS run (for example a new versioned output like `-v2` preserving prior files, or genuinely upgrading/re-authoring and re-rendering/rebuilding the deliverable), or call user.clarify once with the recommended fresh-creation/upgrade choice first if user direction is genuinely needed.'
           : ` Do not reply with only a text outline or plan.${
               deliverableContext.requestsPresentation
-                ? ' Call presentation.build now to compile and write the requested .pptx file to the workspace, inspect its layoutAudit/visualCheck, and then report the written path.'
+                ? ' If input details are already complete and sufficient (with architecture domains/modules, flow branches, interaction sequence, comparison tables, and quantified metrics), call presentation.build to compile and write the requested .pptx file and inspect its layoutAudit/visualCheck; otherwise call user.clarify to excavate all missing details (do NOT output a simplistic or placeholder .pptx).'
                 : deliverableContext.requestsDrama
                   ? ' Call drama.build now to compile, voice-synthesize, render, and verify the requested short drama (.mp4 + interactive .html master + .srt) in the workspace, inspect dramaAudit/mediaCheck, and then report the written paths.'
                   : ' Write and verify the requested deliverable file now and report the actual written path.'

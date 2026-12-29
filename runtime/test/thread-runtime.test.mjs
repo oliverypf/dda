@@ -251,3 +251,110 @@ test('default Harness thread commands read the same durable authority as the das
   assert.equal(fetchedPayload.thread.title, 'authority thread');
   assert.equal(JSON.stringify(fetchedPayload.thread).includes('authority thread'), true);
 });
+
+test('rebind-workspace updates durable cwd, clears incompatible checkpoints, preserves matching ones, and allows rebinding after unbind', async (t) => {
+  const workspaceA = await mkdtemp(join(tmpdir(), 'hmcodex-thread-rebind-a-'));
+  const workspaceB = await mkdtemp(join(tmpdir(), 'hmcodex-thread-rebind-b-'));
+  const harnessStore = join(workspaceA, 'events.db');
+  t.after(async () => {
+    await rm(workspaceA, { recursive: true, force: true });
+    await rm(workspaceB, { recursive: true, force: true });
+  });
+
+  const env = {
+    DDA_RELEASE_CHANNEL: 'WINDOWS_FULL_LOCAL',
+    DDA_HARNESS_EVENT_STORE: harnessStore,
+    DDA_DATA_DIR: workspaceA
+  };
+
+  const created = await run([
+    'thread', '--operation', 'create', '--workspace', workspaceA, '--title', 'rebind thread'
+  ], env);
+  assert.equal(created.code, 0, `${created.stderr}\n${created.stdout}`);
+  const threadId = JSON.parse(created.stdout.trim()).thread.id;
+
+  const { createHarnessEventStore } = await import('../src/harness-event-store.mjs');
+  const { createThreadStore } = await import('../src/thread-store.mjs');
+  const eventStore = createHarnessEventStore({ storagePath: harnessStore, validateOnRead: true });
+  await eventStore.load();
+  const threadStore = createThreadStore({ eventStore });
+  await threadStore.setCheckpoint(threadId, {
+    runId: 'run-rebind-1',
+    phase: 'EXECUTING',
+    state: 'PAUSED',
+    plan: { steps: [{ id: 'step-1', status: 'RUNNING', summary: 'work in A' }] }
+  });
+
+  // Rebinding to the same workspace preserves the existing checkpoint.
+  const sameRebind = await run([
+    'thread', '--operation', 'rebind-workspace', '--thread-id', threadId, '--workspace', workspaceA
+  ], env);
+  assert.equal(sameRebind.code, 0, `${sameRebind.stderr}\n${sameRebind.stdout}`);
+  const samePayload = JSON.parse(sameRebind.stdout.trim());
+  assert.equal(samePayload.ok, true);
+  assert.equal(workspacePathKey(samePayload.thread.cwd), workspacePathKey(workspaceA));
+  assert.equal(samePayload.thread.checkpoint?.runId, 'run-rebind-1');
+
+  // Rebinding to a different workspace updates cwd durably and clears the incompatible checkpoint.
+  const reboundToB = await run([
+    'thread', '--operation', 'rebind-workspace', '--thread-id', threadId, '--workspace', workspaceB
+  ], env);
+  assert.equal(reboundToB.code, 0, `${reboundToB.stderr}\n${reboundToB.stdout}`);
+  const bPayload = JSON.parse(reboundToB.stdout.trim());
+  assert.equal(bPayload.ok, true);
+  assert.equal(workspacePathKey(bPayload.thread.cwd), workspacePathKey(workspaceB));
+  assert.equal(bPayload.thread.checkpoint, undefined);
+
+  const summaryListed = await run(['thread', '--operation', 'list', '--summary', 'true'], env);
+  assert.equal(summaryListed.code, 0, `${summaryListed.stderr}\n${summaryListed.stdout}`);
+  const summaryThread = JSON.parse(summaryListed.stdout.trim()).threads.find((item) => item.id === threadId);
+  assert.equal(workspacePathKey(summaryThread.cwd), workspacePathKey(workspaceB));
+  assert.equal(summaryThread.resumable, false);
+
+  // Subsequent task execution in workspaceB must succeed without THREAD_WORKSPACE_MISMATCH.
+  const server = createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => {
+      if (fixtureDecision(request, response, body)) return;
+      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'rebound turn ok' }, finish_reason: null }] })}\n\n`);
+      response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      response.end('data: [DONE]\n\n');
+    });
+  });
+  t.after(() => server.close());
+  await listenOnFetchablePort(server);
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const taskEnv = {
+    ...env,
+    DEEPSEEK_API_KEY: 'test-key',
+    DDA_JEV_ENABLED: '1',
+    DDA_JEV_API_KEY_ENV: 'DEEPSEEK_API_KEY',
+    DDA_JEV_ENDPOINT: `http://127.0.0.1:${address.port}/jev`,
+    DEEPSEEK_BASE_URL: `http://127.0.0.1:${address.port}`
+  };
+  const taskInB = await run([
+    'task', '--provider', 'deepseek', '--prompt', 'continue in B',
+    '--workspace', workspaceB, '--thread-id', threadId
+  ], taskEnv);
+  const taskInBPayload = JSON.parse(taskInB.stdout.trim());
+  assert.equal(taskInBPayload.ok, true, `${taskInB.stderr}\n${taskInB.stdout}`);
+  assert.equal(workspacePathKey(taskInBPayload.thread.cwd), workspacePathKey(workspaceB));
+
+  // Unbind (empty workspace), then re-bind via bindWorkspace twice across cycles without idempotency conflict.
+  const unbound = await run([
+    'thread', '--operation', 'rebind-workspace', '--thread-id', threadId, '--workspace', ''
+  ], env);
+  assert.equal(unbound.code, 0, `${unbound.stderr}\n${unbound.stdout}`);
+  assert.equal(JSON.parse(unbound.stdout.trim()).thread.cwd, '');
+
+  const storeAfterUnbind = createThreadStore({ eventStore });
+  await storeAfterUnbind.load();
+  const boundOnce = await storeAfterUnbind.bindWorkspace(threadId, workspaceA);
+  assert.equal(workspacePathKey(boundOnce.cwd), workspacePathKey(workspaceA));
+  await storeAfterUnbind.rebindWorkspace(threadId, '');
+  const boundTwice = await storeAfterUnbind.bindWorkspace(threadId, workspaceB);
+  assert.equal(workspacePathKey(boundTwice.cwd), workspacePathKey(workspaceB));
+});

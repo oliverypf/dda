@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { logger } from './logger.mjs';
 import { defaultModelConfigPath } from './model-config.mjs';
+import { syncProcessEnvFromWindowsRegistry } from './platform/windows-env.mjs';
 import { redactRuntimeArgv } from './runtime-log-redaction.mjs';
 import {
   argValue,
@@ -14,6 +15,10 @@ import {
 import { dispatchHostCommand, formatHostCommandError } from './host/command-dispatcher.mjs';
 
 installStdoutEpipeGuard();
+
+if (process.platform === 'win32') {
+  await syncProcessEnvFromWindowsRegistry().catch(() => {});
+}
 
 // Startup logging: install the file logger (console tee + crash handlers)
 // before any command executes, then emit a start banner without touching stdout.

@@ -4,6 +4,7 @@ import { approvalReasonLabel, approvalReasonLabels, approvalPreviewText, approva
 describe('approval review formatting', () => {
   it('maps reason codes to human labels', () => {
     expect(approvalReasonLabel('DANGEROUS_INLINE_INTERPRETER')).toContain('内联或编码脚本');
+    expect(approvalReasonLabel('DANGEROUS_SECRET_ENV_INHERITANCE')).toContain('敏感环境变量');
     expect(approvalReasonLabel('DANGEROUS_RECURSIVE_DELETE')).toContain('批量数据丢失');
     expect(approvalReasonLabel('DANGEROUS_DELETE_TARGET')).toContain('工作区外');
     expect(approvalReasonLabel('DANGEROUS_GIT_RESET')).toContain('仓库历史');

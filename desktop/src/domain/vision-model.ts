@@ -11,7 +11,9 @@ export const supportsVisionModelId = (
   if (normalizedProvider === 'deepseek' || normalizedProtocol === 'deepseek-harness') {
     return false;
   }
-  const trimmed = String(modelId ?? '').trim();
+  const raw = String(modelId ?? '').trim();
+  const sep = raw.indexOf('::');
+  const trimmed = sep > 0 && sep + 2 < raw.length ? raw.slice(sep + 2) : raw;
   if (!trimmed || KNOWN_TEXT_ONLY_MODEL_RE.test(trimmed)) {
     return false;
   }
@@ -23,23 +25,32 @@ export const visionModelHintText = (input: {
   visionModel?: string;
   provider?: string;
   protocol?: string;
+  activeProviderId?: string;
+  visionDisplayLabel?: string;
 }): string => {
   const main = String(input.mainModel ?? '').trim();
   const vision = String(input.visionModel ?? '').trim();
+  const mainSep = main.indexOf('::');
+  const bareMain = mainSep > 0 && mainSep + 2 < main.length ? main.slice(mainSep + 2) : main;
   const mainSupports = supportsVisionModelId(main, input.provider, input.protocol);
   if (!vision) {
     if (main && !mainSupports) {
-      return `当前主模型（${main}）不支持视觉。可在此设置默认视觉模型：收到图片或视觉审查任务时将自动切换，完成后切回主模型。`;
+      return `当前默认主模型（${bareMain}）不支持视觉。可在此设置全局默认视觉模型：收到图片或视觉审查任务时将自动跨供应商/模型切换，完成后切回主模型。`;
     }
-    return '可选。留空则始终使用主模型；当主模型不支持视觉时，配置视觉模型可自动切换处理视觉任务并切回主模型。';
+    return '全局生效，不与单个供应商绑定。留空则始终使用主模型；当主模型不支持视觉时，配置视觉模型可自动跨供应商/模型切换处理视觉任务并切回主模型。';
   }
-  if (main && vision.toLowerCase() === main.toLowerCase()) {
+  const visionSep = vision.indexOf('::');
+  const visionProviderId = visionSep > 0 && visionSep + 2 < vision.length ? vision.slice(0, visionSep) : '';
+  const bareVision = visionSep > 0 && visionSep + 2 < vision.length ? vision.slice(visionSep + 2) : vision;
+  const displayLabel = input.visionDisplayLabel?.trim() || vision;
+  const sameProvider = !visionProviderId || !input.activeProviderId || visionProviderId === input.activeProviderId;
+  if (bareMain && sameProvider && bareVision.toLowerCase() === bareMain.toLowerCase()) {
     return '当前视觉模型与主模型一致，视觉任务将直接使用主模型。';
   }
   if (main && mainSupports) {
-    return `当前主模型（${main}）已支持视觉，默认优先使用主模型；若遇不支持图片的模型或请求被拒，将自动切换至 ${vision} 并在完成后切回主模型。`;
+    return `当前默认主模型（${bareMain}）已支持视觉，默认优先使用主模型；若遇不支持图片的模型或请求被拒，将自动切换至 ${displayLabel} 并在完成后切回主模型。`;
   }
-  return `主模型不支持视觉时将自动切换至 ${vision} 执行视觉任务，完成后自动切回主模型。`;
+  return `全局生效，不与单个供应商绑定。主模型不支持视觉时将自动切换至 ${displayLabel} 执行视觉任务，完成后自动切回主模型。`;
 };
 
 export const formatVisionSwitchEventText = (payload: Record<string, unknown>): { title: string; body: string } => {

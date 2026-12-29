@@ -3,6 +3,7 @@ import dns from 'node:dns';
 import { open, readFile, rename, unlink } from 'node:fs/promises';
 import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
+import { readEnvWithWindowsFallback } from './platform/windows-env.mjs';
 
 // Provider model catalog: fetch + multi-select write-back.
 // This module never calls the desktop `save_model_config` command and never
@@ -52,6 +53,7 @@ const API_KEY_ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HEADER_NAME_PATTERN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,120}$/;
 const RESERVED_HEADER_NAMES = new Set(['accept', 'authorization', 'content-length', 'content-type', 'host']);
 const OPENAI_COMPATIBLE_PROVIDERS = new Set(['openai', 'openai-responses', 'openai-chat', 'compatible']);
+const ANTHROPIC_VERSION = '2023-06-01';
 
 const DEFAULT_ROUTE = Object.freeze({
   provider: 'openai-chat',
@@ -114,6 +116,7 @@ export const normalizeCatalogAddress = (raw) => {
   let path = url.pathname.replace(/\/+$/u, '');
   if (path.endsWith('/chat/completions')) path = path.slice(0, -'/chat/completions'.length);
   else if (path.endsWith('/responses')) path = path.slice(0, -'/responses'.length);
+  else if (path.endsWith('/messages')) path = path.slice(0, -'/messages'.length);
   path = path.replace(/\/+$/u, '');
   if (!path) path = '/';
   url.pathname = path;
@@ -139,6 +142,9 @@ const resolveApiKeyEnv = (route, providerKey) => {
   }
   if (providerKey === 'opencode-go') return 'OPENCODE_GO_API_KEY';
   if (providerKey === 'deepseek') return 'DEEPSEEK_API_KEY';
+  if (providerKey === 'anthropic') return 'ANTHROPIC_API_KEY';
+  if (route?.provider === 'deepseek') return 'DEEPSEEK_API_KEY';
+  if (route?.provider === 'anthropic') return 'ANTHROPIC_API_KEY';
   return undefined;
 };
 
@@ -153,6 +159,10 @@ export const resolveCatalogTarget = (route = {}) => {
   if (provider === 'deepseek') {
     const base = typeof route.baseURL === 'string' ? route.baseURL.trim() : '';
     raw = base || 'https://api.deepseek.com/models';
+  } else if (provider === 'anthropic') {
+    const endpoint = typeof route.endpoint === 'string' ? route.endpoint.trim() : '';
+    const base = typeof route.baseURL === 'string' ? route.baseURL.trim() : '';
+    raw = endpoint || base || 'https://api.anthropic.com/v1';
   } else if (OPENAI_COMPATIBLE_PROVIDERS.has(provider)) {
     const endpoint = typeof route.endpoint === 'string' ? route.endpoint.trim() : '';
     const baseURL = typeof route.baseURL === 'string' ? route.baseURL.trim() : '';
@@ -163,20 +173,27 @@ export const resolveCatalogTarget = (route = {}) => {
   }
   const normalized = normalizeCatalogAddress(raw);
   const opencodeGo = normalized.origin === 'https://opencode.ai' && normalized.pathname === '/zen/go/v1';
+  const explicitProviderId = typeof route.providerId === 'string' && CATALOG_KEY_PATTERN.test(route.providerId.trim())
+    ? route.providerId.trim()
+    : undefined;
   let providerKey;
   let kind;
-  if (opencodeGo) {
-    providerKey = 'opencode-go';
+  if (provider === 'anthropic') {
+    providerKey = explicitProviderId ?? 'anthropic';
+    kind = 'anthropic';
+  } else if (opencodeGo) {
+    providerKey = explicitProviderId ?? 'opencode-go';
     kind = 'openai';
   } else if (provider === 'deepseek') {
-    providerKey = 'deepseek';
+    providerKey = explicitProviderId ?? 'deepseek';
     kind = 'deepseek';
   } else {
-    providerKey = provider;
+    providerKey = explicitProviderId ?? provider;
     kind = 'openai';
   }
   return {
     providerKey,
+    kind,
     modelsUrl: joinModelsUrl(normalized, kind),
     apiKeyEnv: resolveApiKeyEnv(route, providerKey),
     origin: normalized.origin,
@@ -184,8 +201,27 @@ export const resolveCatalogTarget = (route = {}) => {
   };
 };
 
-export const routeFromDocument = (document) => {
+export const routeFromDocument = (document, providerId) => {
   if (!document || typeof document !== 'object' || Array.isArray(document)) return { ...DEFAULT_ROUTE };
+  if (Array.isArray(document.providers) && document.providers.length > 0) {
+    const wanted = typeof providerId === 'string' ? providerId.trim() : '';
+    const entry = wanted
+      ? document.providers.find((item) => item && item.id === wanted)
+      : (document.providers.find((item) => item && item.id === document.activeProviderId)
+        ?? document.providers.find((item) => item && item.enabled !== false)
+        ?? document.providers[0]);
+    if (entry) {
+      return {
+        providerId: entry.id,
+        provider: entry.provider,
+        baseURL: entry.baseURL,
+        endpoint: entry.endpoint,
+        apiKeyEnv: entry.apiKeyEnv,
+        sessionHeader: entry.sessionHeader,
+        headers: entry.headers
+      };
+    }
+  }
   return {
     provider: document.provider,
     baseURL: document.baseURL,
@@ -238,6 +274,30 @@ export const catalogModelsFor = (document, providerKey) => {
     models.push(model);
   }
   return models;
+};
+
+/**
+ * Look up catalog models for a named `providers[]` entry, falling back to the
+ * legacy URL/provider-derived catalog key so upgrading single-provider configs
+ * preserves previously fetched catalogs.
+ */
+export const catalogModelsForProviderEntry = (document, entry) => {
+  if (!document || !entry || typeof entry !== 'object') return [];
+  if (typeof entry.id === 'string' && entry.id.trim()) {
+    const direct = catalogModelsFor(document, entry.id.trim());
+    if (direct.length > 0) return direct;
+  }
+  try {
+    const legacyKey = resolveCatalogTarget({
+      provider: entry.provider,
+      baseURL: entry.baseURL,
+      endpoint: entry.endpoint,
+      apiKeyEnv: entry.apiKeyEnv
+    }).providerKey;
+    return catalogModelsFor(document, legacyKey);
+  } catch {
+    return [];
+  }
 };
 
 export const buildCatalogPickerRows = ({ catalogModels = [], remoteModels = [] } = {}) => {
@@ -485,7 +545,10 @@ export const fetchProviderModels = async ({
     return { ok: false, error: publicAddressError(error) };
   }
   if (!target.apiKeyEnv) return { ok: false, error: '未配置访问凭证环境变量，无法获取可用模型。' };
-  const apiKey = typeof env[target.apiKeyEnv] === 'string' ? env[target.apiKeyEnv].trim() : '';
+  let apiKey = typeof env[target.apiKeyEnv] === 'string' ? env[target.apiKeyEnv].trim() : '';
+  if (!apiKey && env === process.env && process.platform === 'win32') {
+    apiKey = (await readEnvWithWindowsFallback(target.apiKeyEnv, env).catch(() => '')) ?? '';
+  }
   if (!apiKey) return { ok: false, error: `环境变量 ${target.apiKeyEnv} 未设置，无法获取可用模型。` };
   const sessionHeader = validSessionHeader(route?.sessionHeader);
   const sessionId = sessionHeader ? createSessionId?.() : undefined;
@@ -496,7 +559,12 @@ export const fetchProviderModels = async ({
     }
   }
   if (sessionHeader && typeof sessionId === 'string' && sessionId) requestHeaders[sessionHeader] = sessionId;
-  requestHeaders.authorization = `Bearer ${apiKey}`;
+  if (target.kind === 'anthropic') {
+    requestHeaders['x-api-key'] = apiKey;
+    requestHeaders['anthropic-version'] = ANTHROPIC_VERSION;
+  } else {
+    requestHeaders.authorization = `Bearer ${apiKey}`;
+  }
   requestHeaders.accept = 'application/json';
   preferStableCatalogConnect();
   const maxRetries = Number.isInteger(retries) && retries >= 0 ? retries : CATALOG_FETCH_MAX_RETRIES;
@@ -576,10 +644,11 @@ const pickerRowsForClient = (rows) => rows.map((row) => ({
   localOnly: row.localOnly
 }));
 
-export const showProviderCatalog = async (configPath) => {
+export const showProviderCatalog = async (configPath, { providerId } = {}) => {
   const loaded = await readModelConfigDocument(configPath);
   if (!loaded.ok) return loaded;
-  const route = routeFromDocument(loaded.existed ? loaded.document : null);
+  const document = loaded.existed ? loaded.document : null;
+  const route = routeFromDocument(document, providerId);
   let providerKey = '';
   let warning;
   try {
@@ -587,18 +656,51 @@ export const showProviderCatalog = async (configPath) => {
   } catch {
     warning = '模型地址无效，暂时无法确定提供方。';
   }
+  let models = [];
+  if (providerKey) {
+    const direct = catalogModelsFor(document, providerKey);
+    if (direct.length > 0) {
+      models = direct;
+    } else if (route.providerId) {
+      models = catalogModelsForProviderEntry(document, {
+        id: route.providerId,
+        provider: route.provider,
+        baseURL: route.baseURL,
+        endpoint: route.endpoint,
+        apiKeyEnv: route.apiKeyEnv
+      });
+    }
+  }
+  const hasMultiProviders = Array.isArray(document?.providers) && document.providers.length > 0;
+  const allProviders = hasMultiProviders
+    ? document.providers.map((entry) => ({
+        providerId: entry.id,
+        name: typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : entry.id,
+        enabled: entry.enabled !== false,
+        provider: entry.provider,
+        protocol: entry.protocol ?? (entry.provider === 'deepseek' ? 'deepseek-harness' : entry.provider === 'anthropic' ? 'anthropic-messages' : (entry.provider === 'openai-chat' || entry.provider === 'compatible' ? 'chat-completions' : 'responses')),
+        defaultModel: entry.model,
+        providerKey: entry.id,
+        models: catalogModelsForProviderEntry(document, entry).map((model) => (
+          model.displayName === undefined ? { id: model.id } : { id: model.id, displayName: model.displayName }
+        ))
+      }))
+    : undefined;
   return {
     ok: true,
     providerKey,
     provider: typeof route.provider === 'string' ? route.provider : '',
-    models: providerKey ? catalogModelsFor(loaded.document, providerKey).map((model) => (
+    ...(route.providerId ? { providerId: route.providerId } : {}),
+    ...(hasMultiProviders && document.activeProviderId ? { activeProviderId: document.activeProviderId } : {}),
+    ...(allProviders ? { allProviders } : {}),
+    models: models.map((model) => (
       model.displayName === undefined ? { id: model.id } : { id: model.id, displayName: model.displayName }
-    )) : [],
+    )),
     ...(warning ? { warning } : {})
   };
 };
 
-export const saveProviderModelCatalog = async ({ configPath, providerKey, checkedIds, remote } = {}) => {
+export const saveProviderModelCatalog = async ({ configPath, providerKey, providerId, checkedIds, remote } = {}) => {
   const loaded = await readModelConfigDocument(configPath);
   if (!loaded.ok) return { ...loaded, error: redactCatalogError(loaded.error) };
   if (!loaded.existed || !loaded.document) {
@@ -610,17 +712,28 @@ export const saveProviderModelCatalog = async ({ configPath, providerKey, checke
   if (!Array.isArray(checkedIds) || !Array.isArray(remote)) {
     return { ok: false, error: '模型目录校验失败，未写入。' };
   }
+  const route = routeFromDocument(loaded.document, providerId);
   let target;
   try {
-    target = resolveCatalogTarget(routeFromDocument(loaded.document));
+    target = resolveCatalogTarget(route);
   } catch (error) {
     return { ok: false, error: publicAddressError(error) };
   }
   if (target.providerKey !== providerKey) {
     return { ok: false, error: '当前模型连接已变化，模型目录未写入。' };
   }
+  const existingModels = catalogModelsFor(loaded.document, providerKey);
+  const baseModels = existingModels.length > 0 || !route.providerId
+    ? existingModels
+    : catalogModelsForProviderEntry(loaded.document, {
+        id: route.providerId,
+        provider: route.provider,
+        baseURL: route.baseURL,
+        endpoint: route.endpoint,
+        apiKeyEnv: route.apiKeyEnv
+      });
   const applied = applyCatalogConfirmation({
-    catalogModels: catalogModelsFor(loaded.document, providerKey),
+    catalogModels: baseModels,
     remoteModels: remote,
     checkedIds
   });
@@ -640,29 +753,40 @@ export const saveProviderModelCatalog = async ({ configPath, providerKey, checke
 export const runCatalogCli = async ({
   command,
   configPath,
+  providerId,
   env = process.env,
   stdin,
   fetchImpl,
   createSessionId,
   timeoutMs
 } = {}) => {
-  if (command === 'show') return showProviderCatalog(configPath);
+  if (command === 'show') return showProviderCatalog(configPath, { providerId });
   if (command === 'fetch') {
     const loaded = await readModelConfigDocument(configPath);
     if (!loaded.ok) return { ok: false, error: redactCatalogError(loaded.error) };
     const document = loaded.existed ? loaded.document : null;
-    const route = routeFromDocument(document);
+    const route = routeFromDocument(document, providerId);
     const fetched = await fetchProviderModels({
       route,
-      headers: document?.headers,
+      headers: route.headers,
       env,
       fetchImpl,
       createSessionId,
       timeoutMs
     });
     if (!fetched.ok) return { ok: false, error: redactCatalogError(fetched.error) };
+    const existing = catalogModelsFor(document, fetched.providerKey);
+    const baseModels = existing.length > 0 || !route.providerId
+      ? existing
+      : catalogModelsForProviderEntry(document, {
+          id: route.providerId,
+          provider: route.provider,
+          baseURL: route.baseURL,
+          endpoint: route.endpoint,
+          apiKeyEnv: route.apiKeyEnv
+        });
     const rows = pickerRowsForClient(buildCatalogPickerRows({
-      catalogModels: catalogModelsFor(document, fetched.providerKey),
+      catalogModels: baseModels,
       remoteModels: fetched.remote
     }));
     return { ok: true, providerKey: fetched.providerKey, remote: fetched.remote, rows };
@@ -677,6 +801,7 @@ export const runCatalogCli = async ({
     return saveProviderModelCatalog({
       configPath,
       providerKey: payload?.providerKey,
+      providerId: providerId ?? payload?.providerId,
       checkedIds: payload?.checkedIds,
       remote: payload?.remote
     });

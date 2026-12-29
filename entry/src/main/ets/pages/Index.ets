@@ -17,6 +17,7 @@ import {
   collectTurnWebSources,
   computeCacheHitRate,
   computeTps,
+  computeWechatShortCode,
   consolidateStoredExperiences,
   ContinuationMessageInput,
   ContinuationReceiptInput,
@@ -33,8 +34,11 @@ import {
   formatBytes,
   formatRelativeThreadTime,
   formatTimestamp,
+  formatQualifiedModelId,
   formatTokenCount,
   formatToolStepDuration,
+  formatWechatApprovalPrompt,
+  formatWechatClarificationPrompt,
   groupHarmonyTimelineEntries,
   HarmonyTimelineGroupEntry,
   HarmonyTimelineMessageInput,
@@ -46,15 +50,29 @@ import {
   normalizeReasoningEffort,
   effectiveLeaseNetworkTargets,
   parseNetworkTargetsText,
+  parseQualifiedModelId,
   PhaseEgressStat,
   rankRelevantExperiences,
   REASONING_EFFORT_OPTIONS,
   reasoningEffortShortLabel,
   resolveContextLimitTokens,
   resolveModelReasoningEffort,
+  resolveWechatRemoteReply,
   RoutingDecisionRecord,
   ScheduleCreateInput,
   ScheduleRecord,
+  createDefaultSuperagentConfig,
+  SuperagentConfig,
+  SuperagentDecisionRecord,
+  SuperagentThreadRecord,
+  SuperagentTicketRecord,
+  SuperagentWatchdogEventRecord,
+  BotApprovalCheckinRecord,
+  BotProfileRecord,
+  BotRoomMessageRecord,
+  BotRoomRecord,
+  BotRoutineRecord,
+  BotSpaceArtifactRecord,
   SessionMetrics,
   SessionToolMessageInput,
   splitInlineThinking,
@@ -69,6 +87,8 @@ import {
   TurnToolObservationInput,
   TurnToolSourceInput,
   verifyMemoryCandidate,
+  WechatClarificationOptionItem,
+  WechatPendingPrompt,
   WebSourceEntry
 } from '@dda/workbench-shared';
 import {
@@ -157,9 +177,27 @@ import { AccessModeSheet, BudgetDialogSheet, NewProjectSheet, ProjectPickerSheet
 import { DiagnosisLaunchPayload, TaskDiagnosisSheet } from './TaskDiagnosisSheet';
 import { SchedulesPanel } from './SchedulesPanel';
 import { LocalScheduleStore } from '../services/LocalSchedules';
+import { SuperagentPanel } from './SuperagentPanel';
+import { LocalSuperagentStore, SuperagentStoreState } from '../services/LocalSuperagent';
+import { BothubPanel } from './BothubPanel';
+import { BothubStoreState, LocalBothubStore } from '../services/LocalBothub';
 import { ConnectorRecord, ConnectorTestResult, ConnectorUpsertInput, LocalConnectorStore } from '../services/LocalConnectors';
+import {
+  LocalWechatStore,
+  WechatConfigPatch,
+  WechatInboundTask,
+  WechatLocalState,
+  WechatQrPollResult,
+  WechatQrStartResult
+} from '../services/LocalWechat';
 import { LocalCouncilStore } from '../services/LocalCouncils';
 import { deliverWorkbenchNotice } from '../services/LocalNotifications';
+
+interface PendingWechatReply {
+  toUserId: string;
+  contextToken: string;
+  runId: string;
+}
 
 interface TimelineEntry {
   id: string;
@@ -259,6 +297,7 @@ struct Index {
   private composerFocused: boolean = false;
   private restoreComposerFocusTimer: number = -1;
   private currentTaskCreatedAtMs: number = Date.now();
+  private currentTaskUpdatedAtMs: number = Date.now();
   private capabilities: PlatformCapabilitySnapshot = buildHarmonyCapabilitySnapshot(deviceInfo.deviceType, deviceInfo.sdkApiVersion);
   private folderSelectionSupported: boolean = false;
 
@@ -432,7 +471,22 @@ struct Index {
   // Schedules, Connectors, Expert Councils & Multi-Session Background State
   @State schedules: ScheduleRecord[] = [];
   @State scheduleNotice: string = '';
+  @State superagentConfig: SuperagentConfig = createDefaultSuperagentConfig();
+  @State superagentTickets: SuperagentTicketRecord[] = [];
+  @State superagentThreads: SuperagentThreadRecord[] = [];
+  @State superagentDecisions: SuperagentDecisionRecord[] = [];
+  @State superagentWatchdogEvents: SuperagentWatchdogEventRecord[] = [];
+  @State superagentNotice: string = '';
+  @State bothubBots: BotProfileRecord[] = [];
+  @State bothubRooms: BotRoomRecord[] = [];
+  @State bothubSelectedRoomId: string = '';
+  @State bothubMessages: BotRoomMessageRecord[] = [];
+  @State bothubRoutines: BotRoutineRecord[] = [];
+  @State bothubSpaces: BotSpaceArtifactRecord[] = [];
+  @State bothubCheckins: BotApprovalCheckinRecord[] = [];
+  @State bothubNotice: string = '';
   @State connectors: ConnectorRecord[] = [];
+  @State wechatState: WechatLocalState | undefined = undefined;
   @State allCouncils: CouncilDefinition[] = [];
   @State runningThreadIds: string[] = [];
   @State backgroundAttention: BackgroundAttentionInfo | undefined = undefined;
@@ -441,14 +495,24 @@ struct Index {
   @State imageGenModel: string = '';
   @State imageGenHasSavedKey: boolean = false;
   private scheduleStore?: LocalScheduleStore;
+  private superagentStore?: LocalSuperagentStore;
+  private bothubStore?: LocalBothubStore;
   private connectorStore?: LocalConnectorStore;
+  private wechatStore?: LocalWechatStore;
   private councilStore?: LocalCouncilStore;
   private schedulePollTimer: number = -1;
+  private superagentPollTimer: number = -1;
+  private wechatPollTimer: number = -1;
+  private wechatPolling: boolean = false;
   private dreamMaintenanceTimer: number = -1;
   private bgApprovals: Map<string, ApprovalRequest> = new Map<string, ApprovalRequest>();
   private bgClarifications: Map<string, ClarificationRequest> = new Map<string, ClarificationRequest>();
   private scheduleRunIdByThread: Map<string, string> = new Map<string, string>();
   private scheduleIdByThread: Map<string, string> = new Map<string, string>();
+  private wechatPendingByThread: Map<string, PendingWechatReply> = new Map<string, PendingWechatReply>();
+  private wechatRemotePrompts: Map<string, WechatPendingPrompt> = new Map<string, WechatPendingPrompt>();
+  private wechatRemoteThreadByReq: Map<string, string> = new Map<string, string>();
+  private wechatRemoteRecentCodes: string[] = [];
   private nextDiagnosisReadOnly: boolean = false;
 
   aboutToAppear(): void {
@@ -460,7 +524,10 @@ struct Index {
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.store = new WorkbenchStore(context);
     this.scheduleStore = new LocalScheduleStore(context);
+    this.superagentStore = new LocalSuperagentStore(context);
+    this.bothubStore = new LocalBothubStore(context);
     this.connectorStore = new LocalConnectorStore(context, this.store);
+    this.wechatStore = new LocalWechatStore(context, this.store);
     this.councilStore = new LocalCouncilStore(context);
     this.restoreLocalWorkbench();
     this.startBackgroundTimers();
@@ -471,6 +538,14 @@ struct Index {
     if (this.schedulePollTimer >= 0) {
       clearInterval(this.schedulePollTimer);
       this.schedulePollTimer = -1;
+    }
+    if (this.superagentPollTimer >= 0) {
+      clearInterval(this.superagentPollTimer);
+      this.superagentPollTimer = -1;
+    }
+    if (this.wechatPollTimer >= 0) {
+      clearInterval(this.wechatPollTimer);
+      this.wechatPollTimer = -1;
     }
     if (this.dreamMaintenanceTimer >= 0) {
       clearInterval(this.dreamMaintenanceTimer);
@@ -567,7 +642,8 @@ struct Index {
       if (saved) {
         this.baseUrl = saved.baseUrl;
         this.model = saved.model;
-        this.visionModel = saved.visionModel ?? '';
+        const legacyProfileVision = (saved.profiles ?? []).find((p: StoredModelProfile) => p && typeof p.visionModel === 'string' && p.visionModel.trim())?.visionModel?.trim() ?? '';
+        this.visionModel = saved.visionModel?.trim() || legacyProfileVision;
         this.provider = saved.provider ?? (saved.baseUrl.endsWith('/responses') ? 'openai' : 'openai-chat');
         this.protocol = saved.protocol ?? (saved.baseUrl.endsWith('/responses') ? 'responses' : 'chat-completions');
         this.endpointOverride = saved.endpointOverride ?? '';
@@ -706,6 +782,7 @@ struct Index {
     if (task.threadId) { this.session?.selectThread(task.threadId); }
     this.currentTitle = task.title;
     this.currentTaskCreatedAtMs = task.createdAtMs ?? Date.now();
+    this.currentTaskUpdatedAtMs = task.updatedAtMs ?? task.createdAtMs ?? Date.now();
     this.composerModel = task.composerModel ?? '';
     const restoredEfforts: Record<string, string> = {};
     if (task.composerReasoningEfforts) {
@@ -928,14 +1005,48 @@ struct Index {
   }
 
   private availableComposerModels(): string[] {
-    const key = deriveProviderKey(this.provider, this.baseUrl);
     const list: string[] = [];
-    const saved = this.providerCatalogs[key] ?? [];
+    const primaryKey = deriveProviderKey(this.provider, this.baseUrl);
+    if (this.model && !list.includes(this.model)) { list.push(this.model); }
+    const saved = this.providerCatalogs[primaryKey] ?? [];
     for (const id of saved) {
       if (!list.includes(id)) { list.push(id); }
     }
-    if (this.model && !list.includes(this.model)) { list.unshift(this.model); }
+    for (let i = 0; i < this.profiles.length; i += 1) {
+      const p = this.profiles[i];
+      if (p.enabled === false) { continue; }
+      const pKey = p.id?.trim() || deriveProviderKey(p.provider || 'openai-chat', p.baseUrl);
+      if (pKey === primaryKey && p.baseUrl === this.baseUrl) { continue; }
+      const qDefault = formatQualifiedModelId(pKey, p.model);
+      if (qDefault && !list.includes(qDefault)) { list.push(qDefault); }
+      const catKey = deriveProviderKey(p.provider || 'openai-chat', p.baseUrl);
+      const pCatalog = this.providerCatalogs[catKey] ?? [];
+      for (const id of pCatalog) {
+        const qId = formatQualifiedModelId(pKey, id);
+        if (qId && !list.includes(qId)) { list.push(qId); }
+      }
+    }
     return list;
+  }
+
+  private findProfileForQualifiedId(rawModel: string): StoredModelProfile | undefined {
+    const parsed = parseQualifiedModelId(rawModel);
+    if (!parsed.providerId) { return undefined; }
+    for (let i = 0; i < this.profiles.length; i += 1) {
+      const p = this.profiles[i];
+      if (p.enabled === false) { continue; }
+      const pKey = p.id?.trim() || deriveProviderKey(p.provider || 'openai-chat', p.baseUrl);
+      if (pKey === parsed.providerId) { return p; }
+    }
+    return undefined;
+  }
+
+  private formatComposerModelLabel(rawModel: string): string {
+    const parsed = parseQualifiedModelId(rawModel);
+    if (!parsed.providerId) { return rawModel; }
+    const profile = this.findProfileForQualifiedId(rawModel);
+    const label = profile?.name?.trim() || parsed.providerId;
+    return label + ' · ' + parsed.modelId;
   }
 
   @Builder
@@ -1297,7 +1408,7 @@ struct Index {
       onSaveModel: (payload: SettingsModelSavePayload) => this.saveModelSettingsPayload(payload),
       onSaveJev: (payload: SettingsJevSavePayload) => this.saveJevSettingsPayload(payload),
       onSavePersonalization: (text: string) => this.savePersonalizationPayload(text),
-      onFetchCatalog: (urlText: string, proto: string, key: string) => this.fetchCatalogForSettings(urlText, proto, key),
+      onFetchCatalog: (urlText: string, proto: string, key: string, prov?: string) => this.fetchCatalogForSettings(urlText, proto, key, prov),
       onSaveProviderCatalog: (key: string, models: string[]) => this.saveProviderCatalog(key, models),
       onForgetKey: () => this.forgetKey(),
       onForgetJevKey: () => this.forgetJevKey(),
@@ -1338,6 +1449,33 @@ struct Index {
         const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
         const targets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
         return this.connectorStore.testConnector(id, targets, this.execBridgeUrl, this.execBridgeToken, this.workspaceRoot);
+      },
+      wechatState: this.wechatState,
+      onWechatStartQr: async (): Promise<WechatQrStartResult> => {
+        if (!this.wechatStore) {
+          return { ok: false, qrcode: '', qrcodeImgContent: '', error: '微信服务未就绪' };
+        }
+        const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
+        const targets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
+        return this.wechatStore.startQrLogin(targets);
+      },
+      onWechatPollQr: async (qrcode: string): Promise<WechatQrPollResult> => {
+        if (!this.wechatStore) {
+          return { ok: false, status: 'wait', error: '微信服务未就绪' };
+        }
+        const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
+        const targets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
+        const res = await this.wechatStore.pollQrStatus(qrcode, targets);
+        if (res.state) { this.wechatState = res.state; }
+        return res;
+      },
+      onWechatUpdateConfig: async (patch: WechatConfigPatch): Promise<void> => {
+        if (!this.wechatStore) { return; }
+        this.wechatState = await this.wechatStore.updateConfig(patch);
+      },
+      onWechatLogout: async (): Promise<void> => {
+        if (!this.wechatStore) { return; }
+        this.wechatState = await this.wechatStore.logout();
       },
       imageGenEndpoint: this.imageGenEndpoint,
       imageGenModel: this.imageGenModel,
@@ -1421,8 +1559,10 @@ struct Index {
     }
     const entered = baseUrlText.trim().replace(/\/+$/, '');
     if (!entered) { throw new Error('请输入模型服务地址（Base URL）'); }
-    const base = entered.replace(/\/(?:chat\/completions|responses)$/, '');
-    const suffix = protocolId === 'responses' ? '/responses' : '/chat/completions';
+    const base = entered.replace(/\/(?:chat\/completions|responses|messages)$/, '');
+    const suffix = protocolId === 'anthropic-messages'
+      ? '/messages'
+      : (protocolId === 'responses' ? '/responses' : '/chat/completions');
     return validateModelEndpoint(base + suffix);
   }
 
@@ -1438,6 +1578,9 @@ struct Index {
       if (item.hasSavedKey && item.baseUrl.trim().replace(/\/+$/, '') === normalized) {
         profilesChanged = true;
         return {
+          id: item.id,
+          name: item.name,
+          enabled: item.enabled,
           baseUrl: item.baseUrl,
           model: item.model,
           visionModel: item.visionModel,
@@ -1458,10 +1601,10 @@ struct Index {
     return changed;
   }
 
-  private async fetchCatalogForSettings(baseUrlText: string, protocolId: string, enteredKey: string): Promise<string[]> {
+  private async fetchCatalogForSettings(baseUrlText: string, protocolId: string, enteredKey: string, providerId: string = ''): Promise<string[]> {
     const endpoint = this.resolveSettingsEndpoint(baseUrlText, protocolId, '');
     const key = enteredKey.trim() || await this.store!.loadKey(endpoint);
-    return fetchModelCatalog(endpoint, key);
+    return fetchModelCatalog(endpoint, key, '', providerId);
   }
 
   private async saveProviderCatalog(providerKey: string, models: string[]): Promise<void> {
@@ -1501,9 +1644,11 @@ struct Index {
       this.modelContextLimits = payload.modelContextLimits;
       this.modelReasoningEfforts = payload.modelReasoningEfforts;
       const profile: StoredModelProfile = {
+        id: deriveProviderKey(this.provider, endpoint),
+        name: payload.providerName?.trim() || undefined,
+        enabled: payload.providerEnabled !== false,
         baseUrl: endpoint,
         model: name,
-        visionModel: this.visionModel || undefined,
         hasSavedKey: this.hasSavedKey,
         provider: this.provider,
         protocol: this.protocol,
@@ -1570,6 +1715,7 @@ struct Index {
       this.hasSavedKey = false;
       this.profiles = this.profiles.map((item: StoredModelProfile): StoredModelProfile => {
         return {
+          id: item.id, name: item.name, enabled: item.enabled,
           baseUrl: item.baseUrl, model: item.model,
           visionModel: item.visionModel,
           hasSavedKey: item.baseUrl !== this.baseUrl && item.hasSavedKey,
@@ -1811,7 +1957,9 @@ struct Index {
     return this.tasks
       .filter((item: StoredTask) => this.mode !== 'local' || (item.projectId ?? 'default') === projId)
       .slice()
-      .sort((a: StoredTask, b: StoredTask) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
+      .sort((a: StoredTask, b: StoredTask) =>
+        ((b.updatedAtMs ?? b.createdAtMs ?? 0) - (a.updatedAtMs ?? a.createdAtMs ?? 0))
+        || ((b.createdAtMs ?? 0) - (a.createdAtMs ?? 0)));
   }
 
   private visibleSidebarProjects(): StoredProject[] {
@@ -1823,7 +1971,7 @@ struct Index {
   private composerModelSelectOptions(): SelectOption[] {
     const first: SelectOption = { value: '全局默认（' + (this.model || '未配置') + '）' };
     const rest: SelectOption[] = this.availableComposerModels().map((id: string): SelectOption => {
-      return { value: id };
+      return { value: this.formatComposerModelLabel(id) };
     });
     return [first].concat(rest);
   }
@@ -1955,7 +2103,7 @@ struct Index {
                             .onClick(() => this.archiveTask(task));
                         }
                       }.width('100%');
-                    }, (task: StoredTask) => task.threadId + '|' + task.title + '|' + this.attentionBadgeText(task));
+                    }, (task: StoredTask) => task.threadId + '|' + task.title + '|' + this.attentionBadgeText(task) + '|' + String(task.updatedAtMs ?? task.createdAtMs ?? 0));
                   }.width('100%');
                 }, (proj: StoredProject) => proj.id + '-' + proj.name);
 
@@ -1978,7 +2126,7 @@ struct Index {
                   ForEach(this.sortedProjectTasks('__projectless__'), (task: StoredTask) => {
                     this.taskRow(normalizeDisplayTaskTitle(task.title), false, this.attentionBadgeText(task), () => this.restoreTask(task),
                       formatRelativeThreadTime(task.updatedAtMs ?? task.createdAtMs));
-                  }, (task: StoredTask) => 'unbound-' + task.threadId + '|' + task.title + '|' + this.attentionBadgeText(task));
+                  }, (task: StoredTask) => 'unbound-' + task.threadId + '|' + task.title + '|' + this.attentionBadgeText(task) + '|' + String(task.updatedAtMs ?? task.createdAtMs ?? 0));
                 }.width('100%');
               }
 
@@ -2016,6 +2164,24 @@ struct Index {
           .backgroundColor(this.panel === '定时任务' ? $r('app.color.wb_selected') : Color.Transparent)
           .accessibilityText('定时任务')
           .onClick(() => { this.loadAuxStores().catch(() => {}); this.openPanel('定时任务'); });
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 8 }) {
+            this.icon('bot', 16, this.panel === '超级智能体' ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'));
+            Text('超级智能体').fontSize(15).fontColor(this.panel === '超级智能体' ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'));
+          }.width('100%').justifyContent(FlexAlign.Start);
+        }.width('100%').height(38).padding({ left: 8 }).margin({ top: 2 }).borderRadius(6)
+          .backgroundColor(this.panel === '超级智能体' ? $r('app.color.wb_selected') : Color.Transparent)
+          .accessibilityText('超级智能体')
+          .onClick(() => { this.loadAuxStores().catch(() => {}); this.openPanel('超级智能体'); });
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 8 }) {
+            this.icon('user', 16, this.panel === '智能体群聊' ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'));
+            Text('智能体群聊').fontSize(15).fontColor(this.panel === '智能体群聊' ? $r('app.color.wb_accent_text') : $r('app.color.wb_secondary'));
+          }.width('100%').justifyContent(FlexAlign.Start);
+        }.width('100%').height(38).padding({ left: 8 }).margin({ top: 2 }).borderRadius(6)
+          .backgroundColor(this.panel === '智能体群聊' ? $r('app.color.wb_selected') : Color.Transparent)
+          .accessibilityText('智能体群聊')
+          .onClick(() => { this.loadAuxStores().catch(() => {}); this.openPanel('智能体群聊'); });
         Button({ type: ButtonType.Normal }) {
           Row({ space: 8 }) {
             this.icon('pulse', 16, $r('app.color.wb_secondary'));
@@ -2235,6 +2401,7 @@ struct Index {
         }.width('100%');
       }
       this.navPair('任务对话', '提需求、看回答', 'dashboard', '定时任务', '自动周期执行', 'clock');
+      this.navPair('超级智能体', '并发 Router/Worker', 'bot', '智能体群聊', '多 Bot 协作与共享空间', 'user');
       this.navPair('历史任务', '查找过去的任务', 'history', '项目文件', '浏览文件内容', 'tree');
       this.navPair('技能与记忆', '专家团、记忆治理', 'file', '操作权限', '授权、连接与审批', 'shield');
       this.navPair('设置与排查', '配置连接、查故障', 'pulse', '已归档', '恢复旧任务与项目', 'folder');
@@ -2426,7 +2593,9 @@ struct Index {
     return this.tasks
       .filter((item: StoredTask) => this.matchesTask(item.title))
       .slice()
-      .sort((a: StoredTask, b: StoredTask) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0));
+      .sort((a: StoredTask, b: StoredTask) =>
+        ((b.updatedAtMs ?? b.createdAtMs ?? 0) - (a.updatedAtMs ?? a.createdAtMs ?? 0))
+        || ((b.createdAtMs ?? 0) - (a.createdAtMs ?? 0)));
   }
 
   @Builder
@@ -2481,6 +2650,118 @@ struct Index {
           }
           const found = this.tasks.find((t: StoredTask) => t.threadId === tid);
           if (found) { this.restoreTask(found); }
+        }
+      });
+    } else if (this.panel === '超级智能体') {
+      SuperagentPanel({
+        config: this.superagentConfig,
+        tickets: this.superagentTickets,
+        threads: this.superagentThreads,
+        decisions: this.superagentDecisions,
+        watchdogEvents: this.superagentWatchdogEvents,
+        notice: this.superagentNotice,
+        onSubmitTrigger: (text: string, threadKey: string, allowedPathsText: string) => {
+          this.submitHarmonySuperagentTrigger(text, threadKey, allowedPathsText).catch(() => {});
+        },
+        onStopTicket: (ticketId: string) => {
+          if (!this.superagentStore) { return; }
+          this.superagentStore.stopTicket(ticketId, '用户手动停止').then(() => {
+            this.superagentNotice = '已停止工单 ' + ticketId;
+            return this.loadAuxStores();
+          }).catch(() => {});
+        },
+        onAdoptTicket: (ticketId: string) => {
+          if (!this.superagentStore) { return; }
+          this.superagentStore.adoptTicket(ticketId).then(() => {
+            this.superagentNotice = '已采纳工单 ' + ticketId;
+            return this.loadAuxStores();
+          }).catch(() => {});
+        },
+        onOpenThread: (tid: string) => {
+          if (tid === this.session?.currentThread()) {
+            this.openPanel('任务对话');
+            return;
+          }
+          const found = this.tasks.find((t: StoredTask) => t.threadId === tid);
+          if (found) { this.restoreTask(found); }
+        },
+        onRunWatchdog: () => {
+          if (!this.superagentStore) { return; }
+          this.superagentStore.runWatchdogSweep(Date.now()).then((events) => {
+            this.superagentNotice = 'Watchdog 巡检完成，介入 ' + String(events.length) + ' 次';
+            return this.loadAuxStores();
+          }).catch(() => {});
+        },
+        onPollChannels: () => {
+          if (!this.superagentStore || !this.connectorStore) { return; }
+          const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
+          const targets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
+          this.superagentStore.pollGithubTriggers(this.connectorStore, targets, Date.now()).then((res) => {
+            this.superagentNotice = res.ok
+              ? ('GitHub 事件拉取完成：受理 ' + String(res.ingested) + ' 条，过滤 ' + String(res.ignored) + ' 条')
+              : ('GitHub 拉取失败：' + res.error);
+            return this.loadAuxStores().then(() => this.tickHarmonySuperagent());
+          }).catch(() => {});
+        },
+        onRefresh: () => {
+          this.loadAuxStores().catch(() => {});
+        }
+      });
+    } else if (this.panel === '智能体群聊') {
+      BothubPanel({
+        bots: this.bothubBots,
+        rooms: this.bothubRooms,
+        selectedRoomId: this.bothubSelectedRoomId,
+        messages: this.bothubMessages,
+        routines: this.bothubRoutines,
+        spaces: this.bothubSpaces,
+        checkins: this.bothubCheckins,
+        notice: this.bothubNotice,
+        onSelectRoom: (roomId: string) => { this.bothubSelectedRoomId = roomId; },
+        onSendMessage: (roomId: string, text: string) => {
+          if (!this.bothubStore) { return; }
+          this.bothubStore.sendMessage(roomId, text).then(() => {
+            return this.loadAuxStores();
+          }).catch(() => {});
+        },
+        onCreateGroup: (title: string) => {
+          if (!this.bothubStore) { return; }
+          this.bothubStore.createRoom({ kind: 'GROUP', title: title, botIds: ['dot', 'grok-ops', 'muse'] }).then((room) => {
+            this.bothubSelectedRoomId = room.roomId;
+            this.bothubNotice = '已创建协作群：' + room.title;
+            return this.loadAuxStores();
+          }).catch(() => {});
+        },
+        onTeachRoutine: (botId: string, title: string, demo: string) => {
+          if (!this.bothubStore) { return; }
+          this.bothubStore.teachRoutine(botId, title, demo).then((rt) => {
+            this.bothubNotice = '已保存教学流程：' + rt.title;
+            return this.loadAuxStores();
+          }).catch(() => {});
+        },
+        onRunRoutine: (roomId: string, routineId: string) => {
+          if (!this.bothubStore) { return; }
+          this.bothubStore.runRoutine(roomId, routineId).then((chk) => {
+            this.bothubNotice = chk ? '流程含副作用步骤，已暂停等待人工确认' : '流程已执行完成';
+            return this.loadAuxStores();
+          }).catch(() => {});
+        },
+        onResolveCheckin: (checkinId: string, approved: boolean) => {
+          if (!this.bothubStore) { return; }
+          this.bothubStore.resolveCheckin(checkinId, approved).then(() => {
+            this.bothubNotice = approved ? '已批准并继续执行' : '已拒绝该操作';
+            return this.loadAuxStores();
+          }).catch(() => {});
+        },
+        onRunPact: (roomId: string, topic: string) => {
+          if (!this.bothubStore) { return; }
+          this.bothubStore.runCoordinationPact(roomId, topic).then(() => {
+            this.bothubNotice = '已完成隐私受控跨 Bot 协调并写入 Space';
+            return this.loadAuxStores();
+          }).catch(() => {});
+        },
+        onRefresh: () => {
+          this.loadAuxStores().catch(() => {});
         }
       });
     } else if (this.panel === '历史任务') {
@@ -3001,7 +3282,28 @@ struct Index {
     if (this.mode !== 'local') { return; }
     try {
       if (this.scheduleStore) { this.schedules = await this.scheduleStore.list(); }
+      if (this.superagentStore) {
+        const sa: SuperagentStoreState = await this.superagentStore.loadState();
+        this.superagentConfig = sa.config;
+        this.superagentTickets = sa.tickets;
+        this.superagentThreads = sa.threads;
+        this.superagentDecisions = sa.decisions;
+        this.superagentWatchdogEvents = sa.watchdogEvents;
+      }
+      if (this.bothubStore) {
+        const bh: BothubStoreState = await this.bothubStore.load();
+        this.bothubBots = bh.bots;
+        this.bothubRooms = bh.rooms;
+        this.bothubMessages = bh.messages;
+        this.bothubRoutines = bh.routines;
+        this.bothubSpaces = bh.spaces;
+        this.bothubCheckins = bh.checkins;
+        if (!this.bothubSelectedRoomId && bh.rooms.length > 0) {
+          this.bothubSelectedRoomId = bh.rooms[0].roomId;
+        }
+      }
       if (this.connectorStore) { this.connectors = await this.connectorStore.listConnectors(); }
+      if (this.wechatStore) { this.wechatState = await this.wechatStore.loadState(); }
       if (this.councilStore) { this.allCouncils = await this.councilStore.listAllCouncils(); }
     } catch (_) {}
   }
@@ -3017,6 +3319,12 @@ struct Index {
         }).catch(() => {});
       }, 20000);
     }
+    if (this.superagentPollTimer < 0) {
+      this.superagentPollTimer = setInterval(() => {
+        if (!this.pageActive || !this.hydrated || this.mode !== 'local' || !this.superagentStore) { return; }
+        this.tickHarmonySuperagent().catch(() => {});
+      }, 12000);
+    }
     if (this.dreamMaintenanceTimer < 0) {
       this.dreamMaintenanceTimer = setInterval(() => {
         if (!this.pageActive || !this.hydrated || this.mode !== 'local' || !this.dreamAutoEnabled) { return; }
@@ -3025,6 +3333,335 @@ struct Index {
         }
       }, 300000);
     }
+    if (this.wechatPollTimer < 0) {
+      this.wechatPollTimer = setInterval(() => {
+        if (!this.pageActive || !this.hydrated || this.mode !== 'local' || !this.wechatStore || this.wechatPolling) { return; }
+        if (!this.wechatState || !this.wechatState.enabled || !this.wechatState.hasToken || this.wechatState.tokenExpired) { return; }
+        this.wechatPolling = true;
+        const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
+        const targets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
+        this.wechatStore.pollInboundOnce(targets).then((res) => {
+          this.wechatState = res.state;
+          for (let i = 0; i < res.inbound.length; i += 1) {
+            this.dispatchWechatInbound(res.inbound[i]).catch(() => {});
+          }
+        }).catch(() => {}).finally(() => {
+          this.wechatPolling = false;
+        });
+      }, 8000);
+    }
+  }
+
+  private lastAssistantTextFromMessages(msgs: ChatMessage[]): string {
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      if (msgs[i].role === MessageRole.Assistant && (msgs[i].text ?? '').trim()) {
+        return msgs[i].text;
+      }
+    }
+    return '';
+  }
+
+  private flushPendingWechatReply(tid: string, msgs: ChatMessage[], failed: boolean, fallbackText: string): void {
+    const pending = this.wechatPendingByThread.get(tid);
+    if (!pending || !this.wechatStore) { return; }
+    this.wechatPendingByThread.delete(tid);
+    const replyText = failed ? (fallbackText || '发生错误') : (this.lastAssistantTextFromMessages(msgs) || fallbackText || '任务已完成。');
+    const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
+    const targets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
+    this.wechatStore.sendTyping(pending.toUserId, false, targets).catch(() => {});
+    this.wechatStore.sendReply(pending.toUserId, pending.contextToken, replyText, tid, pending.runId, failed, targets)
+      .then(() => { this.loadAuxStores().catch(() => {}); })
+      .catch(() => {});
+  }
+
+  private wechatTargetForThread(tid: string): { userId: string; contextToken: string } | undefined {
+    if (!this.wechatStore || !this.wechatState || !this.wechatState.enabled || !this.wechatState.hasToken || this.wechatState.tokenExpired) {
+      return undefined;
+    }
+    if (this.wechatState.remoteApproval === false) {
+      return undefined;
+    }
+    const pending = tid ? this.wechatPendingByThread.get(tid) : undefined;
+    if (pending && pending.toUserId) {
+      return { userId: pending.toUserId, contextToken: pending.contextToken };
+    }
+    const owner = (this.wechatState.ownerUserId ?? '').trim();
+    if (!owner) { return undefined; }
+    const ownerSession = this.wechatState.userSessions[owner];
+    return { userId: owner, contextToken: ownerSession?.lastContextToken ?? '' };
+  }
+
+  private pushWechatRemoteApproval(tid: string, title: string, req: ApprovalRequest): void {
+    const target = this.wechatTargetForThread(tid);
+    if (!target || !this.wechatStore) { return; }
+    if (this.wechatRemotePrompts.has(req.id)) { return; }
+    const used: string[] = [];
+    this.wechatRemotePrompts.forEach((p: WechatPendingPrompt) => { used.push(p.shortCode); });
+    const shortCode = computeWechatShortCode(req.id, used);
+    const prompt: WechatPendingPrompt = {
+      kind: 'approval',
+      requestId: req.id,
+      shortCode: shortCode,
+      targetUserId: target.userId,
+      taskTitle: title,
+      toolLabel: req.toolName ? toolActionLabel(req.toolName) : '受保护操作',
+      questionOrSummary: req.command,
+      reasons: req.reason ? [req.reason] : [],
+      options: [],
+      danger: req.riskLevel === 'HIGH',
+      canAllowForTask: req.canAllowForTask === true,
+      canAlwaysAllow: req.canAlwaysAllow === true,
+      reviewBlockedReason: '',
+      requestDigest: req.digest ?? '',
+      createdAtMs: Date.now()
+    };
+    this.wechatRemotePrompts.set(req.id, prompt);
+    this.wechatRemoteThreadByReq.set(req.id, tid);
+    const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
+    const targets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
+    this.wechatStore.sendHostNotice(target.userId, formatWechatApprovalPrompt(prompt), targets, target.contextToken).catch(() => {});
+  }
+
+  private pushWechatRemoteClarification(tid: string, title: string, creq: ClarificationRequest): void {
+    const target = this.wechatTargetForThread(tid);
+    if (!target || !this.wechatStore) { return; }
+    if (this.wechatRemotePrompts.has(creq.id)) { return; }
+    const used: string[] = [];
+    this.wechatRemotePrompts.forEach((p: WechatPendingPrompt) => { used.push(p.shortCode); });
+    const shortCode = computeWechatShortCode(creq.id, used);
+    const opts: WechatClarificationOptionItem[] = [];
+    for (let i = 0; i < creq.options.length && i < 4; i += 1) {
+      opts.push({ optionId: creq.options[i].optionId, label: creq.options[i].label });
+    }
+    const prompt: WechatPendingPrompt = {
+      kind: 'clarification',
+      requestId: creq.id,
+      shortCode: shortCode,
+      targetUserId: target.userId,
+      taskTitle: title,
+      toolLabel: '补充说明',
+      questionOrSummary: creq.question,
+      reasons: [],
+      options: opts,
+      danger: false,
+      canAllowForTask: false,
+      canAlwaysAllow: false,
+      reviewBlockedReason: '',
+      requestDigest: '',
+      createdAtMs: Date.now()
+    };
+    this.wechatRemotePrompts.set(creq.id, prompt);
+    this.wechatRemoteThreadByReq.set(creq.id, tid);
+    const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
+    const targets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
+    this.wechatStore.sendHostNotice(target.userId, formatWechatClarificationPrompt(prompt), targets, target.contextToken).catch(() => {});
+  }
+
+  private clearWechatRemoteRequest(requestId: string): void {
+    const existing = this.wechatRemotePrompts.get(requestId);
+    if (!existing) { return; }
+    this.wechatRemotePrompts.delete(requestId);
+    this.wechatRemoteThreadByReq.delete(requestId);
+    this.wechatRemoteRecentCodes = [existing.shortCode].concat(this.wechatRemoteRecentCodes).slice(0, 32);
+  }
+
+  private tryHandleWechatRemoteReply(item: WechatInboundTask): boolean {
+    if (!this.wechatStore || (this.wechatState && this.wechatState.remoteApproval === false)) {
+      return false;
+    }
+    const activeForUser: WechatPendingPrompt[] = [];
+    this.wechatRemotePrompts.forEach((p: WechatPendingPrompt) => {
+      if (!p.targetUserId || p.targetUserId === item.fromUserId) {
+        activeForUser.push(p);
+      }
+    });
+    const decision = resolveWechatRemoteReply(item.prompt, activeForUser, this.wechatRemoteRecentCodes);
+    if (!decision.consumed) {
+      return false;
+    }
+    const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
+    const targets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
+    const sendNotice = (msg: string): void => {
+      this.wechatStore?.sendHostNotice(item.fromUserId, msg, targets, item.contextToken).catch(() => {});
+    };
+    if (decision.action === 'APPROVE' || decision.action === 'DENY') {
+      const reqId = decision.requestId;
+      const reqTid = this.wechatRemoteThreadByReq.get(reqId) ?? '';
+      const activeTid = this.session?.currentThread() ?? '';
+      this.clearWechatRemoteRequest(reqId);
+      if (this.hasApproval && this.approval.id === reqId) {
+        this.resolveApproval(decision.approved, decision.alwaysAllow, decision.allowForTask);
+        sendNotice(decision.feedbackText);
+      } else if (reqTid && reqTid !== activeTid && this.bgApprovals.has(reqTid)) {
+        const bgReq = this.bgApprovals.get(reqTid);
+        if (bgReq && bgReq.id === reqId) {
+          this.bgApprovals.delete(reqTid);
+          this.session?.resolveApproval(reqId, decision.approved, bgReq.digest);
+          sendNotice(decision.feedbackText);
+        } else {
+          sendNotice('请求 #' + decision.shortCode + ' 已处理或已失效。');
+        }
+      } else {
+        sendNotice('请求 #' + decision.shortCode + ' 已在本地处理或已结束。');
+      }
+      return true;
+    }
+    if (decision.action === 'CLARIFY' && (decision.answer || decision.selectedOptionId)) {
+      const reqId = decision.requestId;
+      const reqTid = this.wechatRemoteThreadByReq.get(reqId) ?? '';
+      const activeTid = this.session?.currentThread() ?? '';
+      this.clearWechatRemoteRequest(reqId);
+      if (this.hasClarification && this.clarification.id === reqId) {
+        this.submitClarification(decision.answer, decision.selectedOptionId || undefined);
+        sendNotice(decision.feedbackText);
+      } else if (reqTid && reqTid !== activeTid && this.bgClarifications.has(reqTid)) {
+        const bgCreq = this.bgClarifications.get(reqTid);
+        if (bgCreq && bgCreq.id === reqId) {
+          this.bgClarifications.delete(reqTid);
+          this.session?.resolveClarification(reqId, decision.answer, decision.selectedOptionId || undefined);
+          sendNotice(decision.feedbackText);
+        } else {
+          sendNotice('请求 #' + decision.shortCode + ' 已处理或已失效。');
+        }
+      } else {
+        sendNotice('请求 #' + decision.shortCode + ' 已在本地处理或已结束。');
+      }
+      return true;
+    }
+    if (decision.feedbackText) {
+      sendNotice(decision.feedbackText);
+    }
+    return true;
+  }
+
+  private async dispatchWechatInbound(item: WechatInboundTask): Promise<void> {
+    if (!this.hydrated || this.mode !== 'local' || !this.session || !this.localTransport || !this.model) {
+      return;
+    }
+    if (item.contextToken) {
+      this.wechatPendingByThread.forEach((pending: PendingWechatReply) => {
+        if (pending.toUserId === item.fromUserId) {
+          pending.contextToken = item.contextToken;
+        }
+      });
+    }
+    if (this.tryHandleWechatRemoteReply(item)) {
+      return;
+    }
+    if (this.wechatState?.threadMode === 'superagent' && this.superagentStore) {
+      const parsedNetSa = parseNetworkTargetsText(this.networkTargetsText);
+      const targetsSa = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNetSa.targets, parsedNetSa.error);
+      const routed = await this.superagentStore.submitTrigger({
+        text: item.prompt,
+        channel: 'wechat',
+        conversationId: item.fromUserId,
+        threadKey: 'wechat:' + item.fromUserId + ':topic-1',
+        actorId: item.fromUserId,
+        channelMeta: {
+          channel: 'wechat',
+          wechatToUserId: item.fromUserId,
+          wechatContextToken: item.contextToken,
+          githubConnectorId: '',
+          githubOwner: '',
+          githubRepo: '',
+          githubIssueNumber: 0
+        }
+      });
+      if (this.wechatStore) {
+        this.wechatStore.sendReply(
+          item.fromUserId,
+          item.contextToken,
+          routed.directReply,
+          routed.thread.threadKey,
+          routed.ticket ? routed.ticket.ticketId : '',
+          false,
+          targetsSa
+        ).catch(() => {});
+      }
+      await this.loadAuxStores();
+      await this.tickHarmonySuperagent();
+      return;
+    }
+    const targetThreadId = item.threadId && item.threadId.trim()
+      ? item.threadId.trim()
+      : ('wx-' + Date.now() + '-' + Math.floor(Math.random() * 10000));
+    const runId = 'wx-run-' + Date.now();
+    this.wechatPendingByThread.set(targetThreadId, {
+      toUserId: item.fromUserId,
+      contextToken: item.contextToken,
+      runId: runId
+    });
+    const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
+    const targets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
+    if (this.wechatStore) {
+      this.wechatStore.sendTyping(item.fromUserId, true, targets).catch(() => {});
+    }
+    const existingTask = this.tasks.find((t: StoredTask) => t.threadId === targetThreadId);
+    const history: ChatMessage[] = existingTask ? existingTask.messages.slice() : [];
+    const userMsg: ChatMessage = {
+      id: 'user-wx-' + Date.now(),
+      role: MessageRole.User,
+      text: item.prompt,
+      createdAtMs: Date.now(),
+      runId: runId
+    };
+    const nextTask: StoredTask = {
+      threadId: targetThreadId,
+      projectId: existingTask?.projectId || this.projectId,
+      title: existingTask?.title || ('微信 · ' + item.prompt.slice(0, 20)),
+      messages: history.concat([userMsg]),
+      draft: '',
+      incomplete: true,
+      runId: runId,
+      attentionState: 'running',
+      createdAtMs: existingTask?.createdAtMs ?? Date.now(),
+      updatedAtMs: Date.now()
+    };
+    this.tasks = [nextTask].concat(this.tasks.filter((t: StoredTask) => t.threadId !== targetThreadId));
+    this.runningThreadIds = this.runningThreadIds.indexOf(targetThreadId) >= 0
+      ? this.runningThreadIds
+      : this.runningThreadIds.concat([targetThreadId]);
+    this.queueSave();
+
+    const key = this.hasSavedKey && this.store ? await this.store.loadKey(this.baseUrl) : '';
+    const allowKeys = this.alwaysAllowRules
+      .filter((r: AlwaysAllowRule) => r.projectId === nextTask.projectId)
+      .map((r: AlwaysAllowRule): string => r.key);
+    this.localTransport.configure({
+      baseUrl: this.baseUrl,
+      endpointOverride: this.endpointOverride || undefined,
+      provider: this.provider,
+      protocol: this.protocol,
+      model: this.model,
+      visionModel: this.visionModel || undefined,
+      apiKey: key,
+      maxOutputTokens: this.maxOutputTokens || undefined,
+      sessionHeader: this.sessionHeader || undefined,
+      reasoningEffort: this.effectiveReasoningEffortForCurrentTask(),
+      contextLimitTokens: this.currentContextLimitTokens(),
+      accessMode: this.accessMode,
+      alwaysAllowKeys: allowKeys,
+      networkTargets: targets,
+      execBridgeUrl: this.execBridgeUrl || undefined,
+      execBridgeToken: this.execBridgeToken || undefined,
+      gitToken: this.gitToken || undefined,
+      taskBudget: this.taskBudget,
+      diagnosticTasksProvider: () => this.collectDiagnosableTasks(),
+      scheduleStore: this.scheduleStore,
+      connectorStore: this.connectorStore,
+      wechatStore: this.wechatStore,
+      councilStore: this.councilStore,
+      skillOps: this.buildSkillOps(),
+      memoryOps: this.buildMemoryOps(),
+      onSchedulesChanged: () => { this.loadAuxStores().catch(() => {}); }
+    });
+    this.localTransport.prepareTurnForThread(targetThreadId, {
+      history: history,
+      instructions: this.buildCombinedInstructions()
+    });
+    this.session.sendThreadPrompt(targetThreadId, item.prompt).catch((err: Error) => {
+      this.flushPendingWechatReply(targetThreadId, [], true, err.message);
+    });
   }
 
   private async dispatchScheduleRecord(rec: ScheduleRecord): Promise<void> {
@@ -3097,6 +3734,7 @@ struct Index {
       diagnosticTasksProvider: () => this.collectDiagnosableTasks(),
       scheduleStore: this.scheduleStore,
       connectorStore: this.connectorStore,
+      wechatStore: this.wechatStore,
       councilStore: this.councilStore,
       skillOps: this.buildSkillOps(),
       memoryOps: this.buildMemoryOps(),
@@ -3121,6 +3759,92 @@ struct Index {
         dedupeKey: runId
       }, this.notificationsEnabled).catch(() => {});
     });
+  }
+
+  private async submitHarmonySuperagentTrigger(text: string, threadKey: string, allowedPathsText: string): Promise<void> {
+    if (!this.superagentStore) { return; }
+    const allowedPaths: string[] = [];
+    const parts = (allowedPathsText || '').split(',');
+    for (let i = 0; i < parts.length; i += 1) {
+      const cleaned = parts[i].trim();
+      if (cleaned) { allowedPaths.push(cleaned); }
+    }
+    const res = await this.superagentStore.submitTrigger({
+      text: text,
+      threadKey: threadKey || undefined,
+      allowedPaths: allowedPaths.length > 0 ? allowedPaths : undefined
+    });
+    this.superagentNotice = res.directReply;
+    await this.loadAuxStores();
+    await this.tickHarmonySuperagent();
+  }
+
+  private async tickHarmonySuperagent(): Promise<void> {
+    if (!this.superagentStore) { return; }
+    await this.superagentStore.runWatchdogSweep(Date.now());
+    const claimed = await this.superagentStore.claimPendingEffects(2, Date.now());
+    if (claimed.length === 0) { return; }
+    for (let i = 0; i < claimed.length; i += 1) {
+      const eff = claimed[i];
+      let ticketId = '';
+      let promptText = '';
+      try {
+        const parsed = JSON.parse(eff.payloadJson) as Record<string, string>;
+        ticketId = parsed['ticketId'] ?? '';
+        promptText = parsed['prompt'] ?? '';
+      } catch (_) {}
+      if (!ticketId || !promptText) { continue; }
+      const ddaThreadId = 'sa-thread-' + ticketId;
+      await this.superagentStore.markWorkerStarted(ticketId, ddaThreadId, eff.seq, Date.now());
+      if (this.localTransport && this.session) {
+        this.localTransport.prepareTurnForThread(ddaThreadId, {
+          history: [],
+          instructions: this.buildCombinedInstructions()
+        });
+        this.session.sendThreadPrompt(ddaThreadId, promptText).then(() => {
+          this.superagentStore?.completeWorker(ticketId, true, '鸿蒙隔离 Worker 执行完成', '', Date.now())
+            .then((doneTicket) => {
+              this.notifyHarmonySuperagentChannel(doneTicket);
+              return this.loadAuxStores();
+            }).catch(() => {});
+        }).catch((err: Error) => {
+          this.superagentStore?.completeWorker(ticketId, false, '', err.message, Date.now())
+            .then((failedTicket) => {
+              this.notifyHarmonySuperagentChannel(failedTicket);
+              return this.loadAuxStores();
+            }).catch(() => {});
+        });
+      }
+    }
+    await this.loadAuxStores();
+  }
+
+  private notifyHarmonySuperagentChannel(ticket: SuperagentTicketRecord | null): void {
+    if (!ticket || !ticket.channelMeta || !this.superagentStore) { return; }
+    const meta = ticket.channelMeta;
+    const replyText = this.superagentStore.buildCompletionReplyText(ticket);
+    const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
+    const targets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
+    if (meta.channel === 'wechat' && this.wechatStore && meta.wechatToUserId && meta.wechatContextToken) {
+      this.wechatStore.sendReply(
+        meta.wechatToUserId,
+        meta.wechatContextToken,
+        replyText,
+        ticket.threadKey,
+        ticket.ticketId,
+        ticket.status === 'FAILED',
+        targets
+      ).catch(() => {});
+    } else if (meta.channel === 'github' && this.connectorStore && meta.githubOwner && meta.githubRepo && meta.githubIssueNumber > 0) {
+      this.connectorStore.callConnector(
+        meta.githubConnectorId || 'github',
+        'POST',
+        '/repos/' + meta.githubOwner + '/' + meta.githubRepo + '/issues/' + String(meta.githubIssueNumber) + '/comments',
+        '',
+        JSON.stringify({ body: replyText }),
+        targets
+      ).catch(() => {});
+    }
   }
 
   private buildSkillOps(): LocalSkillOps {
@@ -3227,7 +3951,7 @@ struct Index {
       runId: this.activeRunId || undefined,
       incomplete: this.mode === 'local' && (!!this.activeRunId || (this.isBusy && !this.preparingTurn)),
       createdAtMs: this.currentTaskCreatedAtMs,
-      updatedAtMs: Date.now(),
+      updatedAtMs: this.currentTaskUpdatedAtMs,
       composerModel: this.composerModel || undefined,
       composerReasoningEfforts: Object.keys(this.composerReasoningEfforts).length > 0 ? this.composerReasoningEfforts : undefined,
       attentionState: this.hasApproval ? 'approval' : this.isBusy ? 'running' : 'seen',
@@ -4981,7 +5705,7 @@ struct Index {
                 });
             }
             if (this.mode === 'local' && this.availableComposerModels().length > 1) {
-              Select(this.composerModelSelectOptions()).value(this.effectiveModelForCurrentTask() || '配置模型')
+              Select(this.composerModelSelectOptions()).value(this.formatComposerModelLabel(this.effectiveModelForCurrentTask()) || '配置模型')
                 .height(32).font({ size: 14 }).fontColor($r('app.color.wb_text'))
                 .backgroundColor($r('app.color.wb_surface')).borderRadius(16)
                 .border({ width: 1, color: $r('app.color.wb_border'), radius: 16 })
@@ -5300,17 +6024,32 @@ struct Index {
     await this.sendPrompt(false);
   }
 
-  private async resolveVisionRouteForModel(activeModel: string): Promise<StoredModelProfile | undefined> {
+  private async resolveVisionRouteForModel(activeModel: string, activeEndpoint?: string): Promise<StoredModelProfile | undefined> {
+    const currentEndpoint = (activeEndpoint || this.baseUrl).trim();
     const wantedVision = this.visionModel.trim();
     if (wantedVision) {
+      const wantedRef = parseQualifiedModelId(wantedVision);
+      if (wantedRef.providerId) {
+        const qualifiedMatch = this.findProfileForQualifiedId(wantedVision);
+        if (qualifiedMatch && qualifiedMatch.enabled !== false) { return qualifiedMatch; }
+        return undefined;
+      }
+      const wantedLower = wantedRef.modelId.toLowerCase();
       const exact = this.profiles.find((p: StoredModelProfile) =>
-        p.model.trim().toLowerCase() === wantedVision.toLowerCase() && p.baseUrl !== this.baseUrl);
+        p.enabled !== false && p.baseUrl !== currentEndpoint && p.model.trim().toLowerCase() === wantedLower);
       if (exact) { return exact; }
+      const catalogMatch = this.profiles.find((p: StoredModelProfile) => {
+        if (p.enabled === false || p.baseUrl === currentEndpoint) { return false; }
+        const pKey = deriveProviderKey(p.provider || 'openai-chat', p.baseUrl);
+        const list = this.providerCatalogs[pKey] ?? [];
+        return list.some((item: string) => item.trim().toLowerCase() === wantedLower);
+      });
+      if (catalogMatch) { return catalogMatch; }
       return undefined;
     }
     if (!supportsVisionModelId(activeModel, this.provider, this.protocol)) {
       return this.profiles.find((p: StoredModelProfile) =>
-        supportsVisionModelId(p.model, p.provider, p.protocol));
+        p.enabled !== false && supportsVisionModelId(p.model, p.provider, p.protocol));
     }
     return undefined;
   }
@@ -5378,7 +6117,16 @@ struct Index {
           await transport.discardCheckpoint(threadId, this.checkpointState.runId, this.checkpointState.revision);
           this.checkpointState = undefined;
         }
-        const key = this.hasSavedKey ? await this.store!.loadKey(endpoint) : '';
+        const targetRef = parseQualifiedModelId(activeModel);
+        const targetProfile = targetRef.providerId ? this.findProfileForQualifiedId(activeModel) : undefined;
+        const effectiveEndpoint = targetProfile ? targetProfile.baseUrl : endpoint;
+        const effectiveProvider = targetProfile ? (targetProfile.provider || this.provider) : this.provider;
+        const effectiveProtocol = targetProfile ? (targetProfile.protocol || defaultProtocolForProvider(effectiveProvider)) : this.protocol;
+        const effectiveEndpointOverride = targetProfile ? (targetProfile.endpointOverride || undefined) : (this.endpointOverride || undefined);
+        const effectiveSessionHeader = targetProfile ? (targetProfile.sessionHeader || undefined) : (this.sessionHeader || undefined);
+        const effectiveModelName = targetProfile ? targetRef.modelId : activeModel;
+        const effectiveHasSavedKey = targetProfile ? targetProfile.hasSavedKey : this.hasSavedKey;
+        const key = effectiveHasSavedKey ? await this.store!.loadKey(effectiveEndpoint) : '';
         let jev: LocalJevConfig | undefined = undefined;
         if (this.jevEnabled) {
           const jevKey = this.jevHasSavedKey ? await this.store!.loadKey(this.jevEndpoint, true) : '';
@@ -5397,11 +6145,11 @@ struct Index {
           };
         }
         if (sendId !== this.sendSequence || !this.pageActive || this.session !== session) { return; }
-        if (this.hasSavedKey && !key) {
-          if (this.clearMissingKeyFlag(endpoint)) {
+        if (effectiveHasSavedKey && !key) {
+          if (this.clearMissingKeyFlag(effectiveEndpoint)) {
             await this.persistNow().catch(() => {});
           }
-          throw new Error('未找到 ' + endpoint + ' 的设备密钥（可能因重装应用或更换签名已失效），请在设置中重新填写');
+          throw new Error('未找到 ' + effectiveEndpoint + ' 的设备密钥（可能因重装应用或更换签名已失效），请在设置中重新填写');
         }
         const combinedInstructions = this.buildCombinedInstructions();
         const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -5413,18 +6161,19 @@ struct Index {
           .map((r: AlwaysAllowRule): string => r.key);
         const parsedNet = parseNetworkTargetsText(this.networkTargetsText);
         const effectiveNetTargets = effectiveLeaseNetworkTargets(this.networkTargetsText, parsedNet.targets, parsedNet.error);
-        const visionProfile = attachments.length > 0 ? await this.resolveVisionRouteForModel(activeModel) : undefined;
+        const visionProfile = attachments.length > 0 ? await this.resolveVisionRouteForModel(activeModel, effectiveEndpoint) : undefined;
         let visionApiKey = '';
         if (visionProfile && visionProfile.hasSavedKey && this.store) {
           try { visionApiKey = await this.store.loadKey(visionProfile.baseUrl); } catch (_) {}
         }
-        const resolvedVisionModel = this.visionModel.trim() || visionProfile?.model || undefined;
+        const rawVisionModel = this.visionModel.trim() || visionProfile?.model || '';
+        const resolvedVisionModel = parseQualifiedModelId(rawVisionModel).modelId || rawVisionModel || undefined;
         transport!.configure({
-          baseUrl: endpoint,
-          endpointOverride: this.endpointOverride || undefined,
-          provider: this.provider,
-          protocol: this.protocol,
-          model: activeModel,
+          baseUrl: effectiveEndpoint,
+          endpointOverride: effectiveEndpointOverride,
+          provider: effectiveProvider,
+          protocol: effectiveProtocol,
+          model: effectiveModelName,
           visionModel: resolvedVisionModel,
           visionEndpoint: visionProfile ? (visionProfile.endpointOverride || visionProfile.baseUrl) : undefined,
           visionApiKey: visionApiKey || undefined,
@@ -5433,7 +6182,7 @@ struct Index {
           visionReasoningEffort: visionProfile?.reasoningEffort,
           apiKey: key,
           maxOutputTokens: this.maxOutputTokens || undefined,
-          sessionHeader: this.sessionHeader || undefined,
+          sessionHeader: effectiveSessionHeader,
           reasoningEffort: this.effectiveReasoningEffortForCurrentTask(),
           contextLimitTokens: this.currentContextLimitTokens(),
           accessMode: this.accessMode,
@@ -5447,6 +6196,7 @@ struct Index {
           diagnosticTasksProvider: () => this.collectDiagnosableTasks(),
           scheduleStore: this.scheduleStore,
           connectorStore: this.connectorStore,
+      wechatStore: this.wechatStore,
           councilStore: this.councilStore,
           skillOps: this.buildSkillOps(),
           memoryOps: this.buildMemoryOps(),
@@ -5660,6 +6410,7 @@ struct Index {
       text: (approved ? (allowForTask ? '已批准（本任务自动放行常规操作）' : (alwaysAllow ? '已始终允许' : '已批准一次')) : '已拒绝') +
         ' · ' + request.command.split('\n')[0] + '\n' + request.reason
     });
+    this.clearWechatRemoteRequest(request.id);
     this.session?.resolveApproval(request.id, approved, request.digest);
     this.queueSave();
   }
@@ -5675,6 +6426,7 @@ struct Index {
       text: answer.trim(),
       runId: this.activeRunId || undefined
     });
+    this.clearWechatRemoteRequest(request.id);
     this.session?.resolveClarification(request.id, answer.trim(), selectedOptionId);
     this.queueSave();
   }
@@ -5712,7 +6464,9 @@ struct Index {
     };
     this.inputNotice = '';
     this.currentTitle = '新任务';
-    this.currentTaskCreatedAtMs = Date.now();
+    const nowMs: number = Date.now();
+    this.currentTaskCreatedAtMs = nowMs;
+    this.currentTaskUpdatedAtMs = nowMs;
     this.taskFilter = '';
     this.activeAssistantId = '';
     this.activeToolId = '';
@@ -5985,6 +6739,7 @@ struct Index {
       this.bgApprovals.set(tid, req);
       task.attentionState = 'approval';
       this.backgroundAttention = { threadId: tid, title: title, badge: '需授权', message: req.command.slice(0, 60) };
+      this.pushWechatRemoteApproval(tid, title, req);
       deliverWorkbenchNotice({
         kind: 'approval_required', title: '后台任务等待审批', body: title + '：' + req.command.slice(0, 80),
         threadId: tid, dedupeKey: req.id
@@ -5997,6 +6752,7 @@ struct Index {
       this.bgClarifications.set(tid, creq);
       task.attentionState = 'approval';
       this.backgroundAttention = { threadId: tid, title: title, badge: '需澄清', message: creq.question.slice(0, 60) };
+      this.pushWechatRemoteClarification(tid, title, creq);
       deliverWorkbenchNotice({
         kind: 'clarification_required', title: '后台任务等待回答', body: title + '：' + creq.question.slice(0, 80),
         threadId: tid, dedupeKey: creq.id
@@ -6015,6 +6771,7 @@ struct Index {
         this.scheduleIdByThread.delete(tid);
         this.scheduleRunIdByThread.delete(tid);
       }
+      this.flushPendingWechatReply(tid, task.messages, failed, event.text ?? '');
       deliverWorkbenchNotice({
         kind: failed ? 'task_failed' : 'task_completed',
         title: failed ? '后台任务失败' : '后台任务已完成',
@@ -6052,6 +6809,7 @@ struct Index {
         break;
       case SessionEventKind.TurnStarted:
         this.isBusy = true;
+        this.currentTaskUpdatedAtMs = Date.now();
         this.roundUsageReported = false;
         this.toolStartMap.clear();
         this.transcriptAutoScroll = true;
@@ -6158,6 +6916,7 @@ struct Index {
         this.approvalDigestOpen = false;
         this.hasApproval = true;
         this.statusText = '等待确认';
+        this.pushWechatRemoteApproval(activeTid, this.currentTaskTitle(), this.approval);
         this.scheduleScrollToBottom(true);
         break;
       case SessionEventKind.ClarificationRequired:
@@ -6170,6 +6929,7 @@ struct Index {
         this.clarificationDraft = '';
         this.hasClarification = true;
         this.statusText = '等待补充说明';
+        this.pushWechatRemoteClarification(activeTid, this.currentTaskTitle(), this.clarification);
         this.scheduleScrollToBottom(true);
         this.requestComposerFocus(40);
         break;
@@ -6270,6 +7030,7 @@ struct Index {
         this.finishActiveThinking();
         this.finishActiveTools();
         this.isBusy = false;
+        this.currentTaskUpdatedAtMs = Date.now();
         this.hasApproval = false;
         this.approvalConfirmPending = '';
         this.hasClarification = false;
@@ -6307,6 +7068,9 @@ struct Index {
         }
         if (this.mode === 'local') {
           this.settleLocalTurn(event.text !== '任务已取消');
+          if (activeTid) {
+            this.flushPendingWechatReply(activeTid, this.messages, false, event.text ?? '');
+          }
           if (event.text !== '任务已取消' && this.dreamAutoEnabled && this.experiences.length > 0) {
             this.runLocalDreamMaintenance();
           }
@@ -6327,7 +7091,12 @@ struct Index {
           text: event.text ?? '发生未知错误',
           runId: this.activeRunId || undefined
         });
-        if (this.mode === 'local') { this.refreshCheckpoint(); }
+        if (this.mode === 'local') {
+          if (activeTid) {
+            this.flushPendingWechatReply(activeTid, this.messages, true, event.text ?? '发生未知错误');
+          }
+          this.refreshCheckpoint();
+        }
         break;
       default:
         break;
@@ -6471,6 +7240,7 @@ struct Index {
   }
 
   private appendAssistantDelta(event: SessionEvent): void {
+    this.currentTaskUpdatedAtMs = Date.now();
     const messageId: string = event.itemId || this.activeAssistantId || 'assistant-' + Date.now();
     this.activeAssistantId = messageId;
     const next: ChatMessage[] = this.messages.slice();
@@ -6544,6 +7314,7 @@ struct Index {
   }
 
   private appendMessage(message: ChatMessage): void {
+    this.currentTaskUpdatedAtMs = message.createdAtMs ?? Date.now();
     this.messages = this.messages.concat([message]);
     this.scheduleScrollToBottom();
   }

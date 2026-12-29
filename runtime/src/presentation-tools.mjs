@@ -6,12 +6,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, extname, resolve } from 'node:path';
 import { ACTIONS, CAPABILITIES, MAX_BOUNDED_OUTPUT, SAFETY_ERROR_CODES, SafetyError } from './runtime-safety-monitor.mjs';
+import { MAX_INPUT_IMAGE_BYTES } from './image-inputs.mjs';
+import { createOcrExtractor, detectImageFormat } from './ocr-tools.mjs';
 import { MAX_PPTX_BYTES, readPptxMetadata } from './decision/pptx-metadata.mjs';
 import {
   DEFAULT_THEME,
   MAX_ARCHITECTURE_LAYERS,
   MAX_SOURCES,
   PRESENTATION_LAYOUTS,
+  PRESENTATION_LAYOUT_ALIASES,
   PRESENTATION_STYLE_OPTIONS,
   PRESENTATION_THEMES,
   PRESENTATION_THEME_ALIASES,
@@ -23,9 +26,9 @@ import {
   normalizeDeckSpec,
   renderDeckPreviewHtml
 } from './presentation-builder.mjs';
-import { describeSlideDiagramGeometry } from './presentation-diagrams.mjs';
+import { describeSlideDiagramGeometry, FREEFORM_SHAPE_KINDS } from './presentation-diagrams.mjs';
 import { inspectReferenceStyleFile } from './presentation-style-extractor.mjs';
-import { captureSlideReviewImages, reviewPresentationVisuals } from './presentation-visual-review.mjs';
+import { captureSlideReviewImages, inspectSketchForPresentation, reviewPresentationVisuals } from './presentation-visual-review.mjs';
 import {
   EVIDENCE_SOURCE_TYPES,
   PROPOSAL_TYPES,
@@ -99,11 +102,93 @@ export const edgeSchema = {
     detail: { type: 'string', maxLength: 100 },
     note: { type: 'string', maxLength: 100 },
     condition: { type: 'string', maxLength: 32, description: 'Optional branch condition: yes, no, loop, or default.' },
-    style: { type: 'string', maxLength: 32, description: 'Optional line style: solid or dashed.' },
+    style: { type: 'string', maxLength: 32, description: 'Optional line style: solid, dashed, or dotted.' },
     type: { type: 'string', maxLength: 32 },
     dashed: { type: 'boolean' },
     tone: toneSchema,
+    color: { type: 'string', maxLength: 16, description: 'Optional custom hex connector color (e.g. "#262626").' },
+    width: { type: 'number', minimum: 0.5, maximum: 4.5 },
+    arrow: { type: 'string', enum: ['end', 'both', 'start', 'none'] },
+    fromPort: { type: 'string', enum: ['auto', 'top', 'bottom', 'left', 'right'] },
+    toPort: { type: 'string', enum: ['auto', 'top', 'bottom', 'left', 'right'] },
+    routing: { type: 'string', enum: ['orthogonal', 'straight'] },
+    waypoints: {
+      type: 'array',
+      maxItems: 8,
+      items: {
+        type: 'object',
+        required: ['x', 'y'],
+        additionalProperties: false,
+        properties: { x: { type: 'number' }, y: { type: 'number' } }
+      }
+    },
+    points: {
+      type: 'array',
+      maxItems: 8,
+      items: {
+        type: 'object',
+        required: ['x', 'y'],
+        additionalProperties: false,
+        properties: { x: { type: 'number' }, y: { type: 'number' } }
+      }
+    },
     bidirectional: { type: 'boolean' }
+  }
+};
+
+export const freeformCanvasSchema = {
+  type: 'object',
+  additionalProperties: false,
+  description: 'Optional coordinate canvas size for layout="freeform" (defaults to 1000x560, or auto-detects 0..100 percentages).',
+  properties: {
+    width: { type: 'number', exclusiveMinimum: 0, maximum: 10000 },
+    height: { type: 'number', exclusiveMinimum: 0, maximum: 10000 }
+  }
+};
+
+export const freeformElementSchema = {
+  type: 'object',
+  required: ['x', 'y'],
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', maxLength: 48 },
+    shape: { type: 'string', maxLength: 32, description: `Native editable PPT shape primitive: ${FREEFORM_SHAPE_KINDS.join(', ')}.` },
+    kind: { type: 'string', maxLength: 32, description: 'Alias for shape.' },
+    type: { type: 'string', maxLength: 32, description: 'Alias for shape.' },
+    x: { type: 'number' },
+    y: { type: 'number' },
+    w: { type: 'number', exclusiveMinimum: 0 },
+    width: { type: 'number', exclusiveMinimum: 0 },
+    h: { type: 'number', exclusiveMinimum: 0 },
+    height: { type: 'number', exclusiveMinimum: 0 },
+    label: { type: 'string', maxLength: 120 },
+    title: { type: 'string', maxLength: 120 },
+    text: { type: 'string', maxLength: 120 },
+    name: { type: 'string', maxLength: 120 },
+    detail: { type: 'string', maxLength: 160 },
+    subtitle: { type: 'string', maxLength: 160 },
+    body: { type: 'string', maxLength: 160 },
+    description: { type: 'string', maxLength: 160 },
+    bullets: { type: 'array', maxItems: 5, items: { type: 'string', maxLength: 110 } },
+    items: { type: 'array', maxItems: 5, items: { type: 'string', maxLength: 110 } },
+    badge: { type: 'string', maxLength: 24 },
+    tag: { type: 'string', maxLength: 24 },
+    status: { type: 'string', maxLength: 18 },
+    tone: toneSchema,
+    fill: { type: 'string', maxLength: 16 },
+    fillColor: { type: 'string', maxLength: 16 },
+    stroke: { type: 'string', maxLength: 16 },
+    borderColor: { type: 'string', maxLength: 16 },
+    textColor: { type: 'string', maxLength: 16 },
+    color: { type: 'string', maxLength: 16 },
+    borderStyle: { type: 'string', enum: ['solid', 'dashed', 'dotted', 'none'] },
+    borderWidth: { type: 'number', minimum: 0.4, maximum: 4 },
+    align: { type: 'string', enum: ['left', 'center', 'right'] },
+    fontSize: { type: 'number', minimum: 7, maximum: 28 },
+    rotation: { type: 'number', minimum: -360, maximum: 360 },
+    zIndex: { type: 'number', minimum: -100, maximum: 200 },
+    emphasis: { type: 'boolean' },
+    allowOverlap: { type: 'boolean' }
   }
 };
 
@@ -302,6 +387,25 @@ export const strictArchLayerSchema = {
   }
 };
 
+export const diagramGroupSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', maxLength: 48 },
+    title: { type: 'string', minLength: 1, maxLength: 64 },
+    label: { type: 'string', maxLength: 64 },
+    name: { type: 'string', maxLength: 64 },
+    badge: { type: 'string', maxLength: 24 },
+    tag: { type: 'string', maxLength: 24 },
+    tone: toneSchema,
+    borderStyle: { type: 'string', enum: ['dashed', 'solid'] },
+    nodes: { type: 'array', maxItems: 12, items: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'object', additionalProperties: false, properties: { id: { type: 'string', maxLength: 64 }, label: { type: 'string', maxLength: 64 } } }] } },
+    nodeIds: { type: 'array', maxItems: 12, items: { type: 'string', maxLength: 64 } },
+    actors: { type: 'array', maxItems: 6, items: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'object', additionalProperties: false, properties: { id: { type: 'string', maxLength: 64 }, label: { type: 'string', maxLength: 64 } } }] } },
+    members: { type: 'array', maxItems: 12, items: { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'object', additionalProperties: false, properties: { id: { type: 'string', maxLength: 64 }, label: { type: 'string', maxLength: 64 } } }] } }
+  }
+};
+
 export const strictFlowNodeSchema = {
   type: 'object',
   additionalProperties: false,
@@ -311,6 +415,7 @@ export const strictFlowNodeSchema = {
     detail: { type: 'string', maxLength: 160 },
     kind: { type: 'string', maxLength: 32 },
     lane: { type: 'string', maxLength: 60 },
+    group: { type: 'string', maxLength: 60 },
     tone: toneSchema,
     emphasis: { type: 'boolean' }
   }
@@ -326,7 +431,9 @@ export const strictSeqActorSchema = {
         id: { type: 'string', maxLength: 64 },
         label: { type: 'string', maxLength: 120 },
         detail: { type: 'string', maxLength: 160 },
-        tone: toneSchema
+        group: { type: 'string', maxLength: 60 },
+        tone: toneSchema,
+        emphasis: { type: 'boolean' }
       }
     }
   ]
@@ -402,6 +509,10 @@ const slideSchema = {
     lead: { type: 'string', maxLength: 240 },
     body: { type: 'string', maxLength: 500, description: 'Main paragraph text for layout="bullets" (when bullets[] is omitted).' },
     bullets: { type: 'array', maxItems: 8, items: { type: 'string', maxLength: 240 }, description: 'Bullet list for layout="bullets" (or optional notes on metrics/chart/diagram).' },
+    topBullets: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 220 }, description: 'Unboxed top key-point band displayed ABOVE the middle diagram/table/comparison (Huawei 3-band layout: 上要点 + 中图/表 + 下要点).' },
+    topPoints: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 220 }, description: 'Alias for topBullets.' },
+    bottomBullets: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 220 }, description: 'Unboxed bottom supporting/conclusion key-point band displayed BELOW the middle diagram/table/comparison.' },
+    bottomPoints: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 220 }, description: 'Alias for bottomBullets.' },
     insights: { type: 'array', maxItems: 6, items: { type: 'string', maxLength: 200 }, description: 'Optional insight bullets for layout="chart" or layout="diagram".' },
     takeaways: {
       type: 'array',
@@ -875,6 +986,18 @@ const slideSchema = {
       items: { type: 'string', maxLength: 60 },
       description: 'Optional swimlane labels for layout="flowchart".'
     },
+    groups: {
+      type: 'array',
+      maxItems: 6,
+      description: 'Outer container boxes wrapping related inner step/decision nodes in layout="flowchart" (or actor domain alias in layout="sequence").',
+      items: diagramGroupSchema
+    },
+    actorGroups: {
+      type: 'array',
+      maxItems: 4,
+      description: 'Outer domain/subsystem container boxes wrapping related participant actors in layout="sequence".',
+      items: diagramGroupSchema
+    },
     nodes: {
       type: 'array',
       minItems: 2,
@@ -898,6 +1021,10 @@ const slideSchema = {
           badge: { type: 'string', maxLength: 32 },
           tag: { type: 'string', maxLength: 32 },
           lane: { type: 'string', maxLength: 60 },
+          group: { type: 'string', maxLength: 60, description: 'Optional outer container group name for hierarchical flowchart grouping.' },
+          stage: { type: 'string', maxLength: 60 },
+          domain: { type: 'string', maxLength: 60 },
+          phase: { type: 'string', maxLength: 60 },
           tone: toneSchema,
           emphasis: { type: 'boolean' }
         }
@@ -913,7 +1040,7 @@ const slideSchema = {
       type: 'array',
       minItems: 2,
       maxItems: 6,
-      description: 'For layout="sequence": participants/lifelines (string or object with label/name/title, optional id, detail/role/description, tone).',
+      description: 'For layout="sequence": participants/lifelines (string or object with label/name/title, optional id, detail/role/description, group, tone).',
       items: {
         anyOf: [
           { type: 'string', minLength: 1, maxLength: 120 },
@@ -929,6 +1056,9 @@ const slideSchema = {
               role: { type: 'string', maxLength: 160 },
               description: { type: 'string', maxLength: 160 },
               subtitle: { type: 'string', maxLength: 160 },
+              group: { type: 'string', maxLength: 60, description: 'Optional outer domain/subsystem container name wrapping related actors.' },
+              domain: { type: 'string', maxLength: 60 },
+              subsystem: { type: 'string', maxLength: 60 },
               kind: { type: 'string', maxLength: 32 },
               shape: { type: 'string', maxLength: 32 },
               type: { type: 'string', maxLength: 32 },
@@ -970,6 +1100,14 @@ const slideSchema = {
       type: 'string',
       maxLength: 65536,
       description: 'For layout="diagram": self-contained offline <svg>...</svg> markup (no scripts/external URLs) rasterized at 2x DPI into PPTX.'
+    },
+    canvas: freeformCanvasSchema,
+    elements: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 36,
+      description: 'For layout="freeform": 100% native editable 2D PPT shapes, containers, text labels, and connectors (preferred for Sketch-to-PPT reproduction).',
+      items: freeformElementSchema
     },
     caption: {
       type: 'string',
@@ -1090,6 +1228,7 @@ const slideSchema = {
           tag: { type: 'string', maxLength: 32 },
           tone: toneSchema,
           emphasis: { type: 'boolean' },
+          framed: { type: 'boolean', description: 'Opt-in outer border frame on huaweiClean bullets zones (default false — unboxed clean text).' },
           body: { type: 'string', maxLength: 320 },
           text: { type: 'string', maxLength: 320 },
           detail: { type: 'string', maxLength: 320 },
@@ -1138,6 +1277,8 @@ const slideSchema = {
           flowDirection: { type: 'string', maxLength: 16 },
           direction: { type: 'string', enum: ['LR', 'TB'] },
           lanes: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 60 } },
+          groups: { type: 'array', maxItems: 6, items: diagramGroupSchema },
+          actorGroups: { type: 'array', maxItems: 4, items: diagramGroupSchema },
           nodes: { type: 'array', minItems: 2, maxItems: 12, items: strictFlowNodeSchema },
           edges: { type: 'array', maxItems: 18, items: edgeSchema },
           actors: { type: 'array', minItems: 2, maxItems: 6, items: strictSeqActorSchema },
@@ -1164,6 +1305,8 @@ const slideSchema = {
             items: strictArchLayerSchema
           },
           svg: { type: 'string', maxLength: 65536 },
+          canvas: freeformCanvasSchema,
+          elements: { type: 'array', minItems: 1, maxItems: 36, items: freeformElementSchema },
           caption: { type: 'string', maxLength: 100 },
           chart: {
             type: 'object',
@@ -1268,6 +1411,25 @@ const styleSchema = {
   }
 };
 
+const inspectSketchInputSchema = {
+  type: 'object',
+  required: ['path'],
+  additionalProperties: false,
+  properties: {
+    path: {
+      type: 'string',
+      minLength: 1,
+      maxLength: 512,
+      description: 'Workspace or authorized path to a sketch/whiteboard/wireframe image (.png, .jpg, .jpeg, .webp, .gif).'
+    },
+    focus: {
+      type: 'string',
+      maxLength: 600,
+      description: 'Optional user instructions or domain hints to guide shape/label/arrow extraction.'
+    }
+  }
+};
+
 const inspectStyleInputSchema = {
   type: 'object',
   required: ['path'],
@@ -1331,6 +1493,8 @@ const buildInputSchema = {
         classification: { type: 'string', maxLength: 32, description: 'Optional document security classification (e.g. "内部公开", "秘密") shown on cover and footer prefix.' },
         securityLevel: { type: 'string', maxLength: 32 },
         confidentiality: { type: 'string', maxLength: 32 },
+        proposalType: { type: 'string', enum: [...PROPOSAL_TYPES], description: 'Proposal archetype used by the anti-rudimentary depth gate (technical, sp-bp, client-solution, review-plan, general).' },
+        allowSimpleDraft: { type: 'boolean', description: 'Explicit opt-in when the user deliberately instructs skipping detail excavation and generating a simplified draft anyway.' },
         allowImplementationPlan: { type: 'boolean', description: 'Set true when an annual work plan or schedule slide is explicitly required on Huawei themes.' },
         slides: { type: 'array', minItems: 1, maxItems: 40, items: slideSchema }
       }
@@ -1376,6 +1540,8 @@ const deckMetaPatchSchema = {
     classification: { type: 'string', maxLength: 32 },
     securityLevel: { type: 'string', maxLength: 32 },
     confidentiality: { type: 'string', maxLength: 32 },
+    proposalType: { type: 'string', enum: [...PROPOSAL_TYPES] },
+    allowSimpleDraft: { type: 'boolean' },
     allowImplementationPlan: { type: 'boolean' }
   }
 };
@@ -1410,6 +1576,8 @@ export const diagramPatchSchema = {
   properties: {
     zoneId: { type: 'string', maxLength: 40, description: 'Optional target zone id when patching a diagram zone inside layout="composite".' },
     direction: { type: 'string', enum: ['LR', 'TB'], description: 'Update flowchart direction.' },
+    groups: { type: 'array', maxItems: 6, items: diagramGroupSchema, description: 'Replace flowchart outer container boxes wrapping inner nodes.' },
+    actorGroups: { type: 'array', maxItems: 4, items: diagramGroupSchema, description: 'Replace sequence outer domain container boxes wrapping inner actors.' },
     updateNodes: {
       type: 'array',
       maxItems: 24,
@@ -1425,10 +1593,25 @@ export const diagramPatchSchema = {
           kind: { type: 'string', maxLength: 32 },
           tone: toneSchema,
           lane: { type: 'string', maxLength: 60 },
+          group: { type: 'string', maxLength: 60 },
           emphasis: { type: 'boolean' },
           tag: { type: 'string', maxLength: 32 },
           status: { type: 'string', maxLength: 18 },
-          bullets: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 110 } },
+          bullets: { type: 'array', maxItems: 5, items: { type: 'string', maxLength: 110 } },
+          shape: { type: 'string', maxLength: 32, description: 'Freeform only: native PPT shape primitive.' },
+          x: { type: 'number', description: 'Freeform only: canvas X coordinate.' },
+          y: { type: 'number', description: 'Freeform only: canvas Y coordinate.' },
+          w: { type: 'number', exclusiveMinimum: 0, description: 'Freeform only: canvas width.' },
+          h: { type: 'number', exclusiveMinimum: 0, description: 'Freeform only: canvas height.' },
+          fill: { type: 'string', maxLength: 16 },
+          stroke: { type: 'string', maxLength: 16 },
+          textColor: { type: 'string', maxLength: 16 },
+          borderStyle: { type: 'string', enum: ['solid', 'dashed', 'dotted', 'none'] },
+          borderWidth: { type: 'number', minimum: 0.4, maximum: 4 },
+          align: { type: 'string', enum: ['left', 'center', 'right'] },
+          fontSize: { type: 'number', minimum: 7, maximum: 28 },
+          rotation: { type: 'number', minimum: -360, maximum: 360 },
+          zIndex: { type: 'number', minimum: -100, maximum: 200 },
           layerIndex: { type: 'integer', minimum: 0, maximum: 10, description: 'Architecture only: move node to this 0-based layer index.' },
           layerId: { type: 'string', maxLength: 64, description: 'Architecture only: move node to layer matching this id or title.' },
           stageIndex: { type: 'integer', minimum: 0, maximum: 4, description: 'Topology only: move node to this 0-based stage index.' },
@@ -1449,10 +1632,25 @@ export const diagramPatchSchema = {
           kind: { type: 'string', maxLength: 32 },
           tone: toneSchema,
           lane: { type: 'string', maxLength: 60 },
+          group: { type: 'string', maxLength: 60 },
           emphasis: { type: 'boolean' },
           tag: { type: 'string', maxLength: 32 },
           status: { type: 'string', maxLength: 18 },
-          bullets: { type: 'array', maxItems: 4, items: { type: 'string', maxLength: 110 } },
+          bullets: { type: 'array', maxItems: 5, items: { type: 'string', maxLength: 110 } },
+          shape: { type: 'string', maxLength: 32 },
+          x: { type: 'number' },
+          y: { type: 'number' },
+          w: { type: 'number', exclusiveMinimum: 0 },
+          h: { type: 'number', exclusiveMinimum: 0 },
+          fill: { type: 'string', maxLength: 16 },
+          stroke: { type: 'string', maxLength: 16 },
+          textColor: { type: 'string', maxLength: 16 },
+          borderStyle: { type: 'string', enum: ['solid', 'dashed', 'dotted', 'none'] },
+          borderWidth: { type: 'number', minimum: 0.4, maximum: 4 },
+          align: { type: 'string', enum: ['left', 'center', 'right'] },
+          fontSize: { type: 'number', minimum: 7, maximum: 28 },
+          rotation: { type: 'number', minimum: -360, maximum: 360 },
+          zIndex: { type: 'number', minimum: -100, maximum: 200 },
           layerIndex: { type: 'integer', minimum: 0, maximum: 10 },
           layerId: { type: 'string', maxLength: 64 },
           stageIndex: { type: 'integer', minimum: 0, maximum: 4 },
@@ -1484,6 +1682,22 @@ export const diagramPatchSchema = {
           style: { type: 'string', maxLength: 32 },
           dashed: { type: 'boolean' },
           tone: toneSchema,
+          color: { type: 'string', maxLength: 16 },
+          width: { type: 'number', minimum: 0.5, maximum: 4.5 },
+          arrow: { type: 'string', enum: ['end', 'both', 'start', 'none'] },
+          fromPort: { type: 'string', enum: ['auto', 'top', 'bottom', 'left', 'right'] },
+          toPort: { type: 'string', enum: ['auto', 'top', 'bottom', 'left', 'right'] },
+          routing: { type: 'string', enum: ['orthogonal', 'straight'] },
+          waypoints: {
+            type: 'array',
+            maxItems: 8,
+            items: {
+              type: 'object',
+              required: ['x', 'y'],
+              additionalProperties: false,
+              properties: { x: { type: 'number' }, y: { type: 'number' } }
+            }
+          },
           bidirectional: { type: 'boolean' }
         }
       }
@@ -1515,6 +1729,7 @@ export const diagramPatchSchema = {
           matchLabel: { type: 'string', maxLength: 120 },
           label: { type: 'string', maxLength: 120 },
           detail: { type: 'string', maxLength: 160 },
+          group: { type: 'string', maxLength: 60 },
           tone: toneSchema,
           emphasis: { type: 'boolean' }
         }
@@ -1530,6 +1745,7 @@ export const diagramPatchSchema = {
           id: { type: 'string', maxLength: 64 },
           label: { type: 'string', minLength: 1, maxLength: 120 },
           detail: { type: 'string', maxLength: 160 },
+          group: { type: 'string', maxLength: 60 },
           tone: toneSchema,
           emphasis: { type: 'boolean' },
           insertIndex: { type: 'integer', minimum: 0, maximum: 10 }
@@ -1558,6 +1774,22 @@ export const diagramPatchSchema = {
           style: { type: 'string', maxLength: 32 },
           dashed: { type: 'boolean' },
           tone: toneSchema,
+          color: { type: 'string', maxLength: 16 },
+          width: { type: 'number', minimum: 0.5, maximum: 4.5 },
+          arrow: { type: 'string', enum: ['end', 'both', 'start', 'none'] },
+          fromPort: { type: 'string', enum: ['auto', 'top', 'bottom', 'left', 'right'] },
+          toPort: { type: 'string', enum: ['auto', 'top', 'bottom', 'left', 'right'] },
+          routing: { type: 'string', enum: ['orthogonal', 'straight'] },
+          waypoints: {
+            type: 'array',
+            maxItems: 8,
+            items: {
+              type: 'object',
+              required: ['x', 'y'],
+              additionalProperties: false,
+              properties: { x: { type: 'number' }, y: { type: 'number' } }
+            }
+          },
           bidirectional: { type: 'boolean' }
         }
       }
@@ -1576,6 +1808,22 @@ export const diagramPatchSchema = {
           style: { type: 'string', maxLength: 32 },
           dashed: { type: 'boolean' },
           tone: toneSchema,
+          color: { type: 'string', maxLength: 16 },
+          width: { type: 'number', minimum: 0.5, maximum: 4.5 },
+          arrow: { type: 'string', enum: ['end', 'both', 'start', 'none'] },
+          fromPort: { type: 'string', enum: ['auto', 'top', 'bottom', 'left', 'right'] },
+          toPort: { type: 'string', enum: ['auto', 'top', 'bottom', 'left', 'right'] },
+          routing: { type: 'string', enum: ['orthogonal', 'straight'] },
+          waypoints: {
+            type: 'array',
+            maxItems: 8,
+            items: {
+              type: 'object',
+              required: ['x', 'y'],
+              additionalProperties: false,
+              properties: { x: { type: 'number' }, y: { type: 'number' } }
+            }
+          },
           bidirectional: { type: 'boolean' },
           insertIndex: { type: 'integer', minimum: 0, maximum: 20 }
         }
@@ -1691,6 +1939,49 @@ const patchOpSchema = {
   }
 };
 
+const canonicalizeFreeformSlideAliases = (rawSlide) => {
+  if (!rawSlide || typeof rawSlide !== 'object' || Array.isArray(rawSlide)) return rawSlide;
+  let next = rawSlide;
+  const ensureCopy = () => { if (next === rawSlide) next = { ...rawSlide }; return next; };
+  if (typeof rawSlide.layout === 'string' && rawSlide.layout.trim()) {
+    const token = rawSlide.layout.trim().toLowerCase();
+    const hyph = token.replace(/[\s_]+/gu, '-');
+    const resolved = PRESENTATION_LAYOUT_ALIASES[token] ?? PRESENTATION_LAYOUT_ALIASES[hyph];
+    if (resolved === 'freeform') {
+      ensureCopy().layout = 'freeform';
+    } else if (resolved === 'composite' && !Array.isArray(rawSlide.zones) && (Array.isArray(rawSlide.elements) || Array.isArray(rawSlide.shapes))) {
+      ensureCopy().layout = 'freeform';
+    }
+  }
+  if (Array.isArray(rawSlide.shapes) && rawSlide.elements === undefined) {
+    ensureCopy().elements = rawSlide.shapes;
+    delete next.shapes;
+  }
+  if (Array.isArray(rawSlide.connectors) && rawSlide.edges === undefined) {
+    ensureCopy().edges = rawSlide.connectors;
+    delete next.connectors;
+  }
+  if (Array.isArray(next.zones)) {
+    const nextZones = next.zones.map((z) => {
+      if (!z || typeof z !== 'object' || Array.isArray(z)) return z;
+      let zc = z;
+      if (Array.isArray(z.shapes) && z.elements === undefined) {
+        zc = { ...zc, elements: z.shapes };
+        delete zc.shapes;
+      }
+      if (Array.isArray(z.connectors) && z.edges === undefined) {
+        zc = { ...zc, edges: z.connectors };
+        delete zc.connectors;
+      }
+      return zc;
+    });
+    if (nextZones.some((z, i) => z !== next.zones[i])) {
+      ensureCopy().zones = nextZones;
+    }
+  }
+  return next;
+};
+
 export function normalizePresentationPatchInput(rawInput) {
   if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return rawInput;
   if (!Array.isArray(rawInput.ops)) return rawInput;
@@ -1699,6 +1990,13 @@ export function normalizePresentationPatchInput(rawInput) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
     const nextOp = { ...item };
     let itemChanged = false;
+    if (nextOp.slide && typeof nextOp.slide === 'object') {
+      const normalizedSlide = canonicalizeFreeformSlideAliases(nextOp.slide);
+      if (normalizedSlide !== nextOp.slide) {
+        nextOp.slide = normalizedSlide;
+        itemChanged = true;
+      }
+    }
     if (nextOp.set !== undefined) {
       if (nextOp.op === 'update_meta') {
         if (nextOp.meta === undefined) nextOp.meta = nextOp.set;
@@ -1811,12 +2109,14 @@ const buildPromptSchema = {
         date: { type: 'string' },
         footer: { type: 'string' },
         classification: { type: 'string' },
+        proposalType: { type: 'string', enum: [...PROPOSAL_TYPES] },
+        allowSimpleDraft: { type: 'boolean' },
         allowImplementationPlan: { type: 'boolean' },
         slides: {
           type: 'array',
           minItems: 1,
           maxItems: 40,
-          description: 'Array of slide specs. Common fields: layout, title, subtitle, kicker, takeaway (string or {label,text}), appendix, tableStyle, footer, notes, tone. Layout fields: bullets/items, cards, metrics, pillars, phases, tracks, quadrants, left/right, steps, stages/domains/bottomBar (topology), layers/leftSidebar/rightSidebar/zones/legend, nodes/edges, actors/messages, svg, chart, columns/rows (multi-line string or {title,text,bullets}), pairs, takeaways, sources.',
+          description: 'Array of slide specs. Common fields: layout, title, subtitle, kicker, topBullets/bottomBullets (unboxed 3-band points above & below middle diagram/table), takeaway (string or {label,text}), appendix, tableStyle, footer, notes, tone. Layout fields: bullets/items, cards, metrics, pillars, phases, tracks, quadrants, left/right, steps, stages/domains/bottomBar (topology), layers/groups/leftSidebar/rightSidebar/zones/legend (architecture), groups/nodes/edges (flowchart), actorGroups/actors/messages/phases (sequence/interaction), svg, chart, columns/rows (multi-line string or {title,text,bullets}), pairs, takeaways, sources. Only solution diagrams use outer-box-wrapping-inner-boxes; keep top/bottom text unboxed.',
           items: {
             type: 'object',
             required: ['title'],
@@ -1945,37 +2245,68 @@ const findEdgeMatchIndex = (list, selector, { oneBasedStep = false } = {}) => {
   });
 };
 
+export class PresentationToolError extends Error {
+  constructor(code, message = '') {
+    super(message ? `${code}:${message}` : code);
+    this.name = 'PresentationToolError';
+    this.code = code;
+  }
+}
+
 export function applyDiagramPatchToSlide(slide, patch, prefix) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-    throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: diagramPatch object is required`);
+    throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: diagramPatch object is required`);
   }
   const target = structuredClone(slide);
-  if (String(target.layout ?? '').trim().toLowerCase() === 'composite' || Array.isArray(target.zones)) {
+  const rawLayoutToken = normToken(target.layout);
+  const hyphenatedLayout = rawLayoutToken.replace(/[\s_]+/gu, '-');
+  const resolvedLayout = PRESENTATION_LAYOUT_ALIASES[rawLayoutToken]
+    ?? PRESENTATION_LAYOUT_ALIASES[hyphenatedLayout]
+    ?? (PRESENTATION_LAYOUTS.includes(hyphenatedLayout)
+      ? hyphenatedLayout
+      : (PRESENTATION_LAYOUTS.includes(rawLayoutToken) ? rawLayoutToken : ''));
+  if (resolvedLayout === 'composite' || (!resolvedLayout && Array.isArray(target.zones))) {
     const zones = Array.isArray(target.zones) ? target.zones : [];
-    const diagKinds = new Set(['topology', 'architecture', 'flowchart', 'sequence', 'svg']);
+    const diagKinds = new Set(['topology', 'architecture', 'flowchart', 'sequence', 'freeform', 'svg']);
     const zIdx = patch.zoneId
-      ? zones.findIndex((z) => normToken(z?.id) === normToken(patch.zoneId))
-      : zones.findIndex((z) => diagKinds.has(normToken(z?.kind || z?.type)) || Array.isArray(z?.stages) || Array.isArray(z?.domains) || Array.isArray(z?.layers));
+      ? zones.findIndex((z, idx) => normToken(z?.id || `zone-${idx + 1}`) === normToken(patch.zoneId))
+      : zones.findIndex((z) => diagKinds.has(normToken(z?.kind || z?.type))
+        || Array.isArray(z?.stages)
+        || Array.isArray(z?.domains)
+        || Array.isArray(z?.layers)
+        || Array.isArray(z?.elements)
+        || Array.isArray(z?.shapes)
+        || Array.isArray(z?.nodes)
+        || Array.isArray(z?.actors)
+        || Array.isArray(z?.messages)
+        || (typeof z?.svg === 'string' && z.svg.trim().length > 0));
     if (zIdx < 0) {
-      throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: no matching diagram zone found inside composite slide${patch.zoneId ? ` for zoneId="${patch.zoneId}"` : ''}`);
+      const availableZones = zones
+        .map((z, idx) => `${z?.id || `zone-${idx + 1}`}:${z?.kind || z?.type || 'auto'}`)
+        .join(', ');
+      throw new PresentationToolError(
+        'PRESENTATION_ZONE_NOT_FOUND',
+        `${prefix}: no matching diagram zone found inside composite slide${patch.zoneId ? ` for zoneId="${patch.zoneId}"` : ''} (available zones: ${availableZones || 'none'})`
+      );
     }
     const zone = zones[zIdx];
-    const syntheticKind = zone.kind || zone.type || (Array.isArray(zone.stages) || Array.isArray(zone.domains) ? 'topology' : (Array.isArray(zone.layers) ? 'architecture' : (Array.isArray(zone.actors) ? 'sequence' : (typeof zone.svg === 'string' ? 'svg' : 'flowchart'))));
+    const syntheticKind = zone.kind || zone.type || (Array.isArray(zone.stages) || Array.isArray(zone.domains) ? 'topology' : (Array.isArray(zone.layers) ? 'architecture' : (Array.isArray(zone.elements) || Array.isArray(zone.shapes) ? 'freeform' : (Array.isArray(zone.actors) ? 'sequence' : (typeof zone.svg === 'string' ? 'svg' : 'flowchart')))));
     const patchedSynthetic = applyDiagramPatchToSlide(
       { ...zone, layout: syntheticKind === 'svg' ? 'diagram' : syntheticKind },
       { ...patch, zoneId: undefined },
-      `${prefix} zone "${zone.id || zIdx}"`
+      `${prefix} zone "${zone.id || `zone-${zIdx + 1}`}"`
     );
     delete patchedSynthetic.layout;
     target.zones[zIdx] = { ...patchedSynthetic, kind: zone.kind || syntheticKind };
     return target;
   }
-  const inferred = String(target.layout ?? '').trim().toLowerCase()
-    || (Array.isArray(target.stages) || Array.isArray(target.domains) ? 'topology'
+  const inferred = resolvedLayout
+    || (Array.isArray(target.stages) || Array.isArray(target.domains) || Array.isArray(target.zones) ? 'topology'
       : Array.isArray(target.layers) ? 'architecture'
-        : Array.isArray(target.nodes) ? 'flowchart'
-          : (Array.isArray(target.actors) || Array.isArray(target.messages)) ? 'sequence'
-            : typeof target.svg === 'string' ? 'diagram' : '');
+        : (Array.isArray(target.elements) || Array.isArray(target.shapes)) ? 'freeform'
+          : Array.isArray(target.nodes) ? 'flowchart'
+            : (Array.isArray(target.actors) || Array.isArray(target.messages)) ? 'sequence'
+              : typeof target.svg === 'string' ? 'diagram' : '');
 
   if (patch.direction) {
     target.direction = patch.direction;
@@ -1984,17 +2315,17 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
   // 1. Custom SVG replacements (layout="diagram")
   if (Array.isArray(patch.svgReplacements) && patch.svgReplacements.length > 0) {
     if (typeof target.svg !== 'string' || !target.svg.trim()) {
-      throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slide has no svg field for svgReplacements`);
+      throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: slide has no svg field for svgReplacements`);
     }
     let svgText = target.svg;
     for (let rIdx = 0; rIdx < patch.svgReplacements.length; rIdx += 1) {
       const rep = patch.svgReplacements[rIdx];
       if (!rep || typeof rep.oldText !== 'string' || !rep.oldText) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: svgReplacements[${rIdx}].oldText is required`);
+        throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: svgReplacements[${rIdx}].oldText is required`);
       }
       if (!svgText.includes(rep.oldText)) {
-        throw new SafetyError(
-          SAFETY_ERROR_CODES.PATH_INVALID,
+        throw new PresentationToolError(
+          'PRESENTATION_PATCH_INVALID',
           `${prefix}: svgReplacements[${rIdx}].oldText not found in slide.svg (call presentation.inspect with includeSvg: true first)`
         );
       }
@@ -2006,8 +2337,8 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
   }
 
   // 2. Architecture / Flowchart node updates
-  if (inferred === 'topology' && (Array.isArray(target.stages) || Array.isArray(target.domains))) {
-    const stageKey = Array.isArray(target.stages) ? 'stages' : 'domains';
+  if (inferred === 'topology' && (Array.isArray(target.stages) || Array.isArray(target.domains) || Array.isArray(target.zones))) {
+    const stageKey = Array.isArray(target.stages) ? 'stages' : (Array.isArray(target.domains) ? 'domains' : 'zones');
     const stages = target[stageKey];
     const findStageIndex = ({ stageIndex, stageId }) => {
       if (Number.isInteger(stageIndex) && stageIndex >= 0 && stageIndex < stages.length) return stageIndex;
@@ -2043,7 +2374,7 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
           }
         }
         if (foundStage < 0) {
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: node "${needle}" not found in topology stages`);
+          throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: node "${needle}" not found in topology stages`);
         }
         const obj = ensureNodeObject(stages[foundStage][arrKey][foundPos]);
         const oldId = nodeIdOf(obj);
@@ -2160,7 +2491,7 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
               : (l.nodes || []);
             return all.map((n) => `${nodeIdOf(n)}(${nodeLabelOf(n)})`);
           });
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: node "${needle}" not found in architecture layers (available: ${availableIds.join(', ')})`);
+          throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: node "${needle}" not found in architecture layers (available: ${availableIds.join(', ')})`);
         }
         const sourceList = foundGroup >= 0
           ? (Array.isArray(target.layers[foundLayer].groups) ? target.layers[foundLayer].groups[foundGroup] : target.layers[foundLayer].domains[foundGroup])
@@ -2245,7 +2576,78 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
         target.edges = target.edges.filter((e) => !removedIds.has(normToken(e.from)) && !removedIds.has(normToken(e.to)));
       }
     }
+  } else if (inferred === 'freeform' && (Array.isArray(target.elements) || Array.isArray(target.shapes))) {
+    const elKey = Array.isArray(target.elements) ? 'elements' : 'shapes';
+    const elements = target[elKey];
+    const FREEFORM_FIELDS = ['label', 'detail', 'bullets', 'shape', 'x', 'y', 'w', 'h', 'kind', 'tone', 'fill', 'stroke', 'textColor', 'borderStyle', 'borderWidth', 'align', 'fontSize', 'rotation', 'zIndex', 'emphasis', 'tag', 'status'];
+    if (Array.isArray(patch.updateNodes)) {
+      for (const upd of patch.updateNodes) {
+        const needle = upd?.id || upd?.matchLabel;
+        if (!needle) continue;
+        const idx = elements.findIndex((n) => matchesNodeIdentifier(n, needle));
+        if (idx < 0) {
+          const availableIds = elements.map((n) => `${nodeIdOf(n)}(${nodeLabelOf(n)})`);
+          throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: element "${needle}" not found in freeform slide (available: ${availableIds.join(', ')})`);
+        }
+        const obj = ensureNodeObject(elements[idx]);
+        const oldId = nodeIdOf(obj);
+        if (upd.newId !== undefined) obj.id = upd.newId;
+        for (const field of FREEFORM_FIELDS) {
+          if (upd[field] !== undefined) {
+            if (field === 'kind' && upd.shape === undefined) obj.shape = upd.kind;
+            else obj[field] = upd[field];
+          }
+        }
+        elements[idx] = obj;
+        if (upd.newId && oldId && upd.newId !== oldId && Array.isArray(target.edges)) {
+          for (const edge of target.edges) {
+            if (normToken(edge.from) === normToken(oldId)) edge.from = upd.newId;
+            if (normToken(edge.to) === normToken(oldId)) edge.to = upd.newId;
+          }
+        }
+      }
+    }
+    if (Array.isArray(patch.addNodes)) {
+      for (const added of patch.addNodes) {
+        const obj = {
+          id: added.id || `el_${elements.length + 1}`,
+          shape: added.shape || added.kind || 'roundRect',
+          x: Number.isFinite(Number(added.x)) ? Number(added.x) : 80,
+          y: Number.isFinite(Number(added.y)) ? Number(added.y) : 80,
+          w: Number.isFinite(Number(added.w)) ? Number(added.w) : 160,
+          h: Number.isFinite(Number(added.h)) ? Number(added.h) : 70,
+          ...(added.label !== undefined ? { label: added.label } : {})
+        };
+        for (const field of FREEFORM_FIELDS) {
+          if (field === 'label' || field === 'shape' || field === 'kind' || field === 'x' || field === 'y' || field === 'w' || field === 'h') continue;
+          if (added[field] !== undefined) obj[field] = added[field];
+        }
+        if (Number.isInteger(added.insertIndex)) {
+          const pos = Math.max(0, Math.min(elements.length, added.insertIndex));
+          elements.splice(pos, 0, obj);
+        } else {
+          elements.push(obj);
+        }
+      }
+    }
+    if (Array.isArray(patch.removeNodes) && patch.removeNodes.length > 0) {
+      const removedIds = new Set();
+      target[elKey] = elements.filter((n) => {
+        if (patch.removeNodes.some((needle) => matchesNodeIdentifier(n, needle))) {
+          removedIds.add(normToken(nodeIdOf(n)));
+          removedIds.add(normToken(nodeLabelOf(n)));
+          return false;
+        }
+        return true;
+      });
+      if (removedIds.size > 0 && Array.isArray(target.edges)) {
+        target.edges = target.edges.filter((e) => !removedIds.has(normToken(e.from)) && !removedIds.has(normToken(e.to)));
+      }
+    }
   } else if (inferred === 'flowchart' && Array.isArray(target.nodes)) {
+    if (Array.isArray(patch.groups)) {
+      target.groups = structuredClone(patch.groups);
+    }
     if (Array.isArray(patch.updateNodes)) {
       for (const upd of patch.updateNodes) {
         const needle = upd?.id || upd?.matchLabel;
@@ -2253,12 +2655,12 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
         const ni = target.nodes.findIndex((n) => matchesNodeIdentifier(n, needle));
         if (ni < 0) {
           const availableIds = target.nodes.map((n) => `${nodeIdOf(n)}(${nodeLabelOf(n)})`);
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: node "${needle}" not found in flowchart (available: ${availableIds.join(', ')})`);
+          throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: node "${needle}" not found in flowchart (available: ${availableIds.join(', ')})`);
         }
         const obj = ensureNodeObject(target.nodes[ni]);
         const oldId = nodeIdOf(obj);
         if (upd.newId !== undefined) obj.id = upd.newId;
-        for (const field of ['label', 'detail', 'kind', 'tone', 'lane', 'emphasis', 'tag']) {
+        for (const field of ['label', 'detail', 'kind', 'tone', 'lane', 'group', 'emphasis', 'tag']) {
           if (upd[field] !== undefined) obj[field] = upd[field];
         }
         target.nodes[ni] = obj;
@@ -2280,6 +2682,7 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
           ...(added.kind !== undefined ? { kind: added.kind } : {}),
           ...(added.tone !== undefined ? { tone: added.tone } : {}),
           ...(added.lane !== undefined ? { lane: added.lane } : {}),
+          ...(added.group !== undefined ? { group: added.group } : {}),
           ...(added.emphasis !== undefined ? { emphasis: added.emphasis } : {}),
           ...(added.tag !== undefined ? { tag: added.tag } : {})
         };
@@ -2319,12 +2722,12 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
       for (const upd of patch.updateEdges) {
         const idx = findEdgeMatchIndex(target.edges, upd);
         if (idx < 0) {
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: edge not found for updateEdges (available: ${describeEdges() || 'none'})`);
+          throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: edge not found for updateEdges (available: ${describeEdges() || 'none'})`);
         }
         const edge = { ...target.edges[idx] };
         if (upd.newFrom !== undefined) edge.from = upd.newFrom;
         if (upd.newTo !== undefined) edge.to = upd.newTo;
-        for (const field of ['label', 'condition', 'style', 'dashed', 'tone', 'bidirectional']) {
+        for (const field of ['label', 'condition', 'style', 'dashed', 'tone', 'color', 'width', 'arrow', 'fromPort', 'toPort', 'routing', 'waypoints', 'bidirectional']) {
           if (upd[field] !== undefined) edge[field] = upd[field];
         }
         target.edges[idx] = edge;
@@ -2335,12 +2738,22 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
       for (const sel of patch.reverseEdges) {
         const idx = findEdgeMatchIndex(target.edges, sel);
         if (idx < 0) {
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: edge not found for reverseEdges (available: ${describeEdges() || 'none'})`);
+          throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: edge not found for reverseEdges (available: ${describeEdges() || 'none'})`);
         }
         const edge = { ...target.edges[idx] };
         const prevFrom = edge.from;
         edge.from = edge.to;
         edge.to = prevFrom;
+        if (edge.fromPort !== undefined || edge.toPort !== undefined) {
+          const prevPort = edge.fromPort;
+          if (edge.toPort !== undefined) edge.fromPort = edge.toPort;
+          else delete edge.fromPort;
+          if (prevPort !== undefined) edge.toPort = prevPort;
+          else delete edge.toPort;
+        }
+        if (Array.isArray(edge.waypoints) && edge.waypoints.length > 1) {
+          edge.waypoints = [...edge.waypoints].reverse();
+        }
         target.edges[idx] = edge;
       }
     }
@@ -2350,7 +2763,7 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
       for (const sel of patch.removeEdges) {
         const idx = findEdgeMatchIndex(target.edges, sel);
         if (idx < 0) {
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: edge not found for removeEdges (available: ${describeEdges() || 'none'})`);
+          throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: edge not found for removeEdges (available: ${describeEdges() || 'none'})`);
         }
         toRemove.add(idx);
       }
@@ -2366,6 +2779,9 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
 
   // 4. Sequence diagram actors & messages
   if (inferred === 'sequence') {
+    if (Array.isArray(patch.actorGroups)) {
+      target.actorGroups = structuredClone(patch.actorGroups);
+    }
     if (Array.isArray(patch.updateActors) && Array.isArray(target.actors)) {
       for (const upd of patch.updateActors) {
         const needle = upd?.id || upd?.matchLabel;
@@ -2373,10 +2789,10 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
         const ai = target.actors.findIndex((a) => matchesNodeIdentifier(a, needle));
         if (ai < 0) {
           const avail = target.actors.map((a) => `${nodeIdOf(a)}(${nodeLabelOf(a)})`);
-          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: actor "${needle}" not found (available: ${avail.join(', ')})`);
+          throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: actor "${needle}" not found (available: ${avail.join(', ')})`);
         }
         const obj = ensureNodeObject(target.actors[ai]);
-        for (const field of ['label', 'detail', 'tone', 'emphasis']) {
+        for (const field of ['label', 'detail', 'group', 'tone', 'emphasis']) {
           if (upd[field] !== undefined) obj[field] = upd[field];
         }
         target.actors[ai] = obj;
@@ -2389,6 +2805,7 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
           ...(added.id ? { id: added.id } : {}),
           label: added.label,
           ...(added.detail !== undefined ? { detail: added.detail } : {}),
+          ...(added.group !== undefined ? { group: added.group } : {}),
           ...(added.tone !== undefined ? { tone: added.tone } : {}),
           ...(added.emphasis !== undefined ? { emphasis: added.emphasis } : {})
         };
@@ -2425,7 +2842,7 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
         for (const upd of patch.updateMessages) {
           const idx = findEdgeMatchIndex(target.messages, upd, { oneBasedStep: true });
           if (idx < 0) {
-            throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: message not found for updateMessages (available: ${describeMsgs() || 'none'})`);
+            throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: message not found for updateMessages (available: ${describeMsgs() || 'none'})`);
           }
           const msg = { ...target.messages[idx] };
           if (upd.newFrom !== undefined) msg.from = upd.newFrom;
@@ -2441,7 +2858,7 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
         for (const sel of patch.reverseMessages) {
           const idx = findEdgeMatchIndex(target.messages, sel, { oneBasedStep: true });
           if (idx < 0) {
-            throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: message not found for reverseMessages (available: ${describeMsgs() || 'none'})`);
+            throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: message not found for reverseMessages (available: ${describeMsgs() || 'none'})`);
           }
           const msg = { ...target.messages[idx] };
           const prevFrom = msg.from;
@@ -2456,7 +2873,7 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
         for (const sel of patch.removeMessages) {
           const idx = findEdgeMatchIndex(target.messages, sel, { oneBasedStep: true });
           if (idx < 0) {
-            throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: message not found for removeMessages (available: ${describeMsgs() || 'none'})`);
+            throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: message not found for removeMessages (available: ${describeMsgs() || 'none'})`);
           }
           toRemove.add(idx);
         }
@@ -2490,14 +2907,14 @@ export function applyDiagramPatchToSlide(slide, patch, prefix) {
 
 export function applyPresentationPatchOps(rawDeck, ops) {
   if (!rawDeck || typeof rawDeck !== 'object' || !Array.isArray(rawDeck.slides)) {
-    throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'cached presentation spec is invalid');
+    throw new PresentationToolError('PRESENTATION_SPEC_INVALID', 'cached presentation spec is invalid');
   }
   if (!Array.isArray(ops) || ops.length === 0) {
-    throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'presentation.patch ops must be a non-empty array');
+    throw new PresentationToolError('PRESENTATION_PATCH_INVALID', 'presentation.patch ops must be a non-empty array');
   }
   const next = structuredClone(rawDeck);
   const slides = next.slides;
-  const ALLOWED_META_KEYS = new Set(['title', 'subtitle', 'tagline', 'theme', 'customTheme', 'style', 'author', 'date', 'footer', 'classification', 'securityLevel', 'confidentiality', 'allowImplementationPlan']);
+  const ALLOWED_META_KEYS = new Set(['title', 'subtitle', 'tagline', 'theme', 'customTheme', 'style', 'author', 'date', 'footer', 'classification', 'securityLevel', 'confidentiality', 'proposalType', 'allowSimpleDraft', 'allowImplementationPlan']);
 
   for (let i = 0; i < ops.length; i += 1) {
     const item = ops[i];
@@ -2506,7 +2923,7 @@ export function applyPresentationPatchOps(rawDeck, ops) {
     if (op === 'update_slide') {
       const idx = item.slideIndex;
       if (!Number.isInteger(idx) || idx < 1 || idx > slides.length) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slideIndex ${idx} out of range 1..${slides.length}`);
+        throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: slideIndex ${idx} out of range 1..${slides.length}`);
       }
       const target = { ...slides[idx - 1] };
       const patchFields = item.slide ?? item.set;
@@ -2524,44 +2941,44 @@ export function applyPresentationPatchOps(rawDeck, ops) {
     } else if (op === 'patch_diagram') {
       const idx = item.slideIndex;
       if (!Number.isInteger(idx) || idx < 1 || idx > slides.length) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slideIndex ${idx} out of range 1..${slides.length}`);
+        throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: slideIndex ${idx} out of range 1..${slides.length}`);
       }
       slides[idx - 1] = applyDiagramPatchToSlide(slides[idx - 1], item.diagramPatch ?? item.patch ?? item.diagram ?? item.set, prefix);
     } else if (op === 'replace_slide') {
       const idx = item.slideIndex;
       if (!Number.isInteger(idx) || idx < 1 || idx > slides.length) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slideIndex ${idx} out of range 1..${slides.length}`);
+        throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: slideIndex ${idx} out of range 1..${slides.length}`);
       }
       if (!item.slide || typeof item.slide !== 'object' || typeof item.slide.title !== 'string' || !item.slide.title.trim()) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slide object with title is required`);
+        throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: slide object with title is required`);
       }
       slides[idx - 1] = structuredClone(item.slide);
     } else if (op === 'insert_slide') {
       if (!item.slide || typeof item.slide !== 'object' || typeof item.slide.title !== 'string' || !item.slide.title.trim()) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slide object with title is required`);
+        throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: slide object with title is required`);
       }
       if (slides.length >= 40) {
         throw new SafetyError(SAFETY_ERROR_CODES.CONTENT_TOO_LARGE, `${prefix}: deck already has maximum 40 slides`);
       }
       const idx = item.slideIndex === undefined ? slides.length + 1 : item.slideIndex;
       if (!Number.isInteger(idx) || idx < 1 || idx > slides.length + 1) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slideIndex ${idx} out of range 1..${slides.length + 1}`);
+        throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: slideIndex ${idx} out of range 1..${slides.length + 1}`);
       }
       slides.splice(idx - 1, 0, structuredClone(item.slide));
     } else if (op === 'remove_slide') {
       const idx = item.slideIndex;
       if (slides.length <= 1) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: cannot remove the last remaining slide`);
+        throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: cannot remove the last remaining slide`);
       }
       if (!Number.isInteger(idx) || idx < 1 || idx > slides.length) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: slideIndex ${idx} out of range 1..${slides.length}`);
+        throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: slideIndex ${idx} out of range 1..${slides.length}`);
       }
       slides.splice(idx - 1, 1);
     } else if (op === 'move_slide') {
       const from = item.fromIndex;
       const to = item.toIndex;
       if (!Number.isInteger(from) || from < 1 || from > slides.length || !Number.isInteger(to) || to < 1 || to > slides.length) {
-        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: fromIndex/toIndex must be within 1..${slides.length}`);
+        throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: fromIndex/toIndex must be within 1..${slides.length}`);
       }
       const [moved] = slides.splice(from - 1, 1);
       slides.splice(to - 1, 0, moved);
@@ -2570,7 +2987,7 @@ export function applyPresentationPatchOps(rawDeck, ops) {
       if (metaFields && typeof metaFields === 'object' && !Array.isArray(metaFields)) {
         for (const [k, v] of Object.entries(metaFields)) {
           if (!ALLOWED_META_KEYS.has(k)) {
-            throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: metadata key "${k}" is not allowed`);
+            throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: metadata key "${k}" is not allowed`);
           }
           if ((k === 'customTheme' || k === 'style') && v && typeof v === 'object' && !Array.isArray(v) && next[k] && typeof next[k] === 'object') {
             next[k] = { ...next[k], ...structuredClone(v) };
@@ -2585,36 +3002,44 @@ export function applyPresentationPatchOps(rawDeck, ops) {
         }
       }
     } else {
-      throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, `${prefix}: unsupported op`);
+      throw new PresentationToolError('PRESENTATION_PATCH_INVALID', `${prefix}: unsupported op`);
     }
   }
   return next;
 }
 
-const TOP_LEVEL_DECK_ALIAS_KEYS = ['title', 'subtitle', 'tagline', 'theme', 'customTheme', 'style', 'author', 'date', 'footer', 'classification', 'securityLevel', 'confidentiality', 'allowImplementationPlan', 'slides'];
+const TOP_LEVEL_DECK_ALIAS_KEYS = ['title', 'subtitle', 'tagline', 'theme', 'customTheme', 'style', 'author', 'date', 'footer', 'classification', 'securityLevel', 'confidentiality', 'proposalType', 'allowSimpleDraft', 'allowImplementationPlan', 'slides'];
 
 export function normalizePresentationBuildInput(rawInput) {
   if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return rawInput;
+  let next = rawInput;
   const hasTopDeckField = TOP_LEVEL_DECK_ALIAS_KEYS.some((key) => rawInput[key] !== undefined);
-  if (!hasTopDeckField) return rawInput;
-  const next = { ...rawInput };
-  const existingDeck = next.deck && typeof next.deck === 'object' && !Array.isArray(next.deck)
-    ? { ...next.deck }
-    : (next.deck === undefined ? {} : null);
-  if (!existingDeck) return rawInput;
-  for (const key of TOP_LEVEL_DECK_ALIAS_KEYS) {
-    if (next[key] === undefined) continue;
-    if ((key === 'customTheme' || key === 'style') && next[key] && typeof next[key] === 'object' && !Array.isArray(next[key])) {
-      const deckObj = existingDeck[key] && typeof existingDeck[key] === 'object' && !Array.isArray(existingDeck[key])
-        ? existingDeck[key]
-        : {};
-      existingDeck[key] = { ...next[key], ...deckObj };
-    } else if (existingDeck[key] === undefined) {
-      existingDeck[key] = next[key];
+  if (hasTopDeckField) {
+    next = { ...rawInput };
+    const existingDeck = next.deck && typeof next.deck === 'object' && !Array.isArray(next.deck)
+      ? { ...next.deck }
+      : (next.deck === undefined ? {} : null);
+    if (!existingDeck) return rawInput;
+    for (const key of TOP_LEVEL_DECK_ALIAS_KEYS) {
+      if (next[key] === undefined) continue;
+      if ((key === 'customTheme' || key === 'style') && next[key] && typeof next[key] === 'object' && !Array.isArray(next[key])) {
+        const deckObj = existingDeck[key] && typeof existingDeck[key] === 'object' && !Array.isArray(existingDeck[key])
+          ? existingDeck[key]
+          : {};
+        existingDeck[key] = { ...next[key], ...deckObj };
+      } else if (existingDeck[key] === undefined) {
+        existingDeck[key] = next[key];
+      }
+      delete next[key];
     }
-    delete next[key];
+    next.deck = existingDeck;
   }
-  next.deck = existingDeck;
+  if (next.deck && typeof next.deck === 'object' && Array.isArray(next.deck.slides)) {
+    const nextSlides = next.deck.slides.map(canonicalizeFreeformSlideAliases);
+    if (nextSlides.some((s, i) => s !== next.deck.slides[i])) {
+      next = { ...next, deck: { ...next.deck, slides: nextSlides } };
+    }
+  }
   return next;
 }
 
@@ -2767,6 +3192,48 @@ async function atomicWriteBytes(targetAbsolutePath, data, { exclusive = false } 
   }
 }
 
+const PROPOSAL_TITLE_DEPTH_RE = /(?:设计方案|技术方案|架构方案|解决方案|建设方案|改造方案|治理方案|立项方案|详细设计|总体设计)/iu;
+const STRUCTURED_DIAGRAM_LAYOUTS_FOR_GATE = new Set(['architecture', 'topology', 'flowchart', 'sequence', 'freeform', 'diagram']);
+const COMPOSITE_DIAGRAM_ZONE_KINDS = new Set(['architecture', 'topology', 'flowchart', 'sequence', 'freeform', 'layers', 'svg']);
+
+export function assessProposalDepthGate({ effectiveRawDeck, deck, audit, latestStorylinePlan, checkLayout } = {}) {
+  if (checkLayout === false) return;
+  if (effectiveRawDeck?.allowSimpleDraft === true) return;
+  const slides = Array.isArray(deck?.slides) ? deck.slides : [];
+  if (slides.length <= 2 && slides.every((s) => s.layout === 'freeform')) return;
+
+  const proposalType = String(effectiveRawDeck?.proposalType ?? '').trim().toLowerCase();
+  const isProposalDeck = ['technical', 'sp-bp', 'client-solution', 'review-plan'].includes(proposalType)
+    || PROPOSAL_TITLE_DEPTH_RE.test(`${deck?.title || ''} ${deck?.subtitle || ''}`)
+    || latestStorylinePlan?.needsDetailUnpacking === true;
+  if (!isProposalDeck) return;
+
+  const warnings = Array.isArray(audit?.warnings) ? audit.warnings : [];
+  const hasPlaceholder = warnings.some((w) => w?.code === 'SLIDE_PLACEHOLDER_CONTENT');
+  const tooFewSlides = slides.length < 5;
+  const hasStructuredVisualOrTable = slides.some((s) => {
+    if (STRUCTURED_DIAGRAM_LAYOUTS_FOR_GATE.has(s.layout)) return true;
+    if (s.layout === 'table' || s.layout === 'comparison') return true;
+    if (s.layout === 'composite' && Array.isArray(s.zones)) {
+      return s.zones.some((z) => COMPOSITE_DIAGRAM_ZONE_KINDS.has(String(z?.kind || z?.type || '').toLowerCase()) || z?.kind === 'table');
+    }
+    return false;
+  });
+  const lacksGranularity = warnings.some((w) => w?.code === 'HIGH_LEVEL_DECK_LACKS_GRANULARITY');
+
+  const reasons = [];
+  if (hasPlaceholder) reasons.push('存在未补齐占位符（SLIDE_PLACEHOLDER_CONTENT）');
+  if (tooFewSlides) reasons.push(`方案胶片页数过少（当前 ${slides.length} 页，至少 5 页）`);
+  if (!hasStructuredVisualOrTable) reasons.push('缺少结构化方案图（架构图/拓扑图/流程图/交互图）或对比/参数表格');
+  if (lacksGranularity) reasons.push('多页内容过于抽象/缺少具体机制与量化锚点（HIGH_LEVEL_DECK_LACKS_GRANULARITY）');
+  if (reasons.length === 0) return;
+
+  throw new PresentationToolError(
+    'PRESENTATION_DETAIL_INSUFFICIENT',
+    `当前输入信息或胶片内容过于简陋，达不到华为设计方案胶片的层次与丰富度要求（未写入任何 .pptx 文件）。触发原因：${reasons.join('；')}。请不要输出简化版或敷衍版本：请调用 user.clarify 向用户继续追问缺失的架构分层与子模块、核心流程与异常分支、组件交互链路、对比表格维度及量化指标，直到挖出所有细节后再生成；若当前无法向用户追问或用户暂未提供足够细节，请直接停止并清晰列出所需补充的信息，宁缺毋滥。`
+  );
+}
+
 export function registerPresentationTools(registry, {
   leaseProvider,
   monitor,
@@ -2774,7 +3241,8 @@ export function registerPresentationTools(registry, {
   onLeaseConsumed,
   onLeaseFailed,
   visionReviewer,
-  contentReviewer
+  contentReviewer,
+  getTurnReferenceImages
 } = {}) {
   const getLease = typeof leaseProvider === 'function' ? leaseProvider : () => undefined;
   const available = typeof leaseProvider?.canLease === 'function'
@@ -2786,6 +3254,7 @@ export function registerPresentationTools(registry, {
   // can apply targeted slide/field edits without resending the full deck JSON.
   const createdPathsThisRun = new Set();
   const builtDecksThisRun = new Map();
+  let latestStorylinePlan = null;
 
   const PRESENTATION_TOOL_OUTPUT_BUDGET = Math.floor(MAX_BOUNDED_OUTPUT * 0.85);
   const VISUAL_ATTACHMENT_OVERHEAD_RESERVE = 2048;
@@ -2933,6 +3402,7 @@ export function registerPresentationTools(registry, {
       if (buffer.byteLength > MAX_PPTX_BYTES) {
         throw new SafetyError(SAFETY_ERROR_CODES.CONTENT_TOO_LARGE, `pptx exceeds ${MAX_PPTX_BYTES} bytes`);
       }
+      assessProposalDepthGate({ effectiveRawDeck, deck, audit, latestStorylinePlan, checkLayout });
       ooxml = await readPptxMetadata(buffer, { includeSlideText: true, includeSourceLinks: true });
       previewHtml = renderDeckPreviewHtml(deck);
       visualCheck = checkLayout === false
@@ -3020,6 +3490,8 @@ export function registerPresentationTools(registry, {
         ? contentReviewer.checkAvailability()
         : { available: typeof contentReviewer === 'function' };
       const contentReviewAvailable = contentAvailability?.available === true;
+      const hasPlaceholderOrAbstract = auditWarnings.some((w) => ['SLIDE_PLACEHOLDER_CONTENT', 'HIGH_LEVEL_ABSTRACT_SLIDE', 'HIGH_LEVEL_DECK_LACKS_GRANULARITY'].includes(w?.code));
+      const isSketchDeck = deck.slides.length <= 2 && deck.slides.every((s) => s.layout === 'freeform');
       const result = {
         ok: true,
         action: actionName,
@@ -3032,7 +3504,10 @@ export function registerPresentationTools(registry, {
         } : {}),
         ...(hasRefineIssues ? {
           refineInPlacePath: authorization.path.path,
-          refineHint: `To fix blocking layout/visual warnings (${blockingAuditCount} blocking${advisoryAuditCount > 0 ? `, ${advisoryAuditCount} advisory` : ''}) in place without resending the full deck JSON, call presentation.patch({ path: "${authorization.path.path}", ops: [...] })${writtenPreviewPath ? ` (preview "${writtenPreviewPath}" updates automatically)` : ''}. Do NOT pad filler prose just to clear advisory warnings.`
+          refineHint: `To fix blocking layout/visual warnings (${blockingAuditCount} blocking${advisoryAuditCount > 0 ? `, ${advisoryAuditCount} advisory` : ''}) in place without resending the full deck JSON, call presentation.patch({ path: "${authorization.path.path}", ops: [...] })${writtenPreviewPath ? ` (preview "${writtenPreviewPath}" updates automatically)` : ''}.${hasPlaceholderOrAbstract ? ' Unresolved "(待补充)" placeholders or overly high-level claims should be unpacked with the user via user.clarify instead of guessing.' : ''} Do NOT pad filler prose just to clear advisory warnings.`
+        } : {}),
+        ...(!latestStorylinePlan && deck.slides.length >= 6 && !isSketchDeck ? {
+          storylineProcessHint: 'Note: presentation.build ran without calling presentation.plan_storyline first. Run presentation.content_review now to verify executive depth, and call presentation.plan_storyline before building future >=6-slide decks.'
         } : {}),
         visualReviewAvailable,
         contentReviewAvailable,
@@ -3104,14 +3579,83 @@ export function registerPresentationTools(registry, {
   });
 
   registry.register({
+    name: 'presentation.inspect_sketch',
+    description: [
+      'Read-only sketch/whiteboard/wireframe analyzer for Sketch-to-Native-PPT authoring.',
+      'Extracts containers, native editable PPT shape primitives (roundRect, cylinder, cloud, diamond, chevron, ellipse, arrow, brace, callout, text), normalized 1000x560 coordinates, verbatim labels, colors, and directional connector edges so you can call presentation.build (layout="freeform") with 100% native editable PPT elements.',
+      'Automatically falls back to local OCR bounding boxes when a vision model is unavailable or rejects images.'
+    ].join(' '),
+    inputSchema: inspectSketchInputSchema,
+    readOnly: true,
+    metadata: { actionClass: 'OBSERVE' },
+    handler: async (input, context) => {
+      const rawPath = typeof input?.path === 'string' ? input.path.trim() : '';
+      if (!rawPath) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_REQUIRED, 'presentation.inspect_sketch path is required');
+      }
+      const canonical = await monitor.canonicalPath(rawPath, { forWrite: false });
+      if (!canonical.exists || canonical.metadata?.isDirectory()) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'sketch image path must be an existing file');
+      }
+      if (canonical.metadata?.size > MAX_INPUT_IMAGE_BYTES) {
+        throw new SafetyError(SAFETY_ERROR_CODES.CONTENT_TOO_LARGE, `sketch image exceeds ${MAX_INPUT_IMAGE_BYTES} bytes`);
+      }
+      const bytes = await readFile(canonical.absolutePath);
+      const imgInfo = detectImageFormat(bytes);
+      const mimeByFormat = { png: 'image/png', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
+      const mimeType = imgInfo ? mimeByFormat[imgInfo.format] : undefined;
+      if (!mimeType) {
+        throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'sketch image must be a valid PNG, JPEG, WebP, or GIF image');
+      }
+      const ocrFallback = async () => {
+        const extractor = createOcrExtractor({
+          workspaceRoot: monitor.workspaceRoot,
+          getAccessMode: () => monitor.accessMode
+        });
+        return extractor.extractText({ path: canonical.path, includeBoxes: true });
+      };
+      const result = await inspectSketchForPresentation({
+        imageBytes: bytes,
+        mimeType,
+        fileName: canonical.path,
+        focus: input?.focus,
+        visionReviewer,
+        ocrFallback,
+        signal: context?.signal
+      });
+      const { imageDataBase64, imageMimeType, ...publicResult } = result;
+      const basePayload = {
+        ok: true,
+        path: canonical.path,
+        ...publicResult
+      };
+      let _visualAttachments;
+      if (publicResult.status === 'EXTRACTED' && !publicResult.visionUnsupported && imageDataBase64) {
+        const remaining = Math.max(0, PRESENTATION_TOOL_OUTPUT_BUDGET - jsonUtf8Bytes(basePayload) - VISUAL_ATTACHMENT_OVERHEAD_RESERVE);
+        const att = {
+          mimeType: imageMimeType || mimeType,
+          dataBase64: imageDataBase64,
+          caption: `Reference sketch: ${canonical.path}`
+        };
+        if (jsonUtf8Bytes(att) + 8 <= remaining) {
+          _visualAttachments = [att];
+        }
+      }
+      return {
+        ...basePayload,
+        ...(_visualAttachments?.length ? { _visualAttachments } : {})
+      };
+    }
+  });
+
+  registry.register({
     name: 'presentation.build',
     description: [
-      'Compile Deck Spec JSON into a native editable 16:9 .pptx with themes, referenceStylePath matching, native vector diagrams, SVG, charts, OOXML & Playwright checks.',
-      `Default theme: ${DEFAULT_THEME} (Navy #163A6B + white + Red #C7000B). Themes: ${Object.keys(PRESENTATION_THEMES).join(', ')}.`,
+      'Compile Deck Spec JSON into a native editable 16:9 .pptx with themes, referenceStylePath matching, native vector diagrams, freeform native PPT shapes, SVG, charts, OOXML & Playwright checks.',
+      `Default theme: ${DEFAULT_THEME} (White/Gray #FFFFFF/#F5F5F5 + Carbon #191919/#262626 + Huawei Red #C7000B, sharp industrial corners & clean grid tables). Themes: ${Object.keys(PRESENTATION_THEMES).join(', ')}.`,
       `Layouts: ${PRESENTATION_LAYOUTS.join(', ')}.`,
-      `Key fields: section(number/tags), agenda(items w/ pageRange?), executive-summary(verdict, pillars[2-4], decision?), metrics(delta/trend), two-column(left, right), comparison(pairs), cards(cards), qa-grid(items), flow(steps), roadmap(phases[2-6], tracks[2-6]), matrix(quadrants[4]), architecture(layers: 2-${MAX_ARCHITECTURE_LAYERS}, groups[], leftSidebar/sidebar, kind/status/legend[]), topology(stages[2-5], node bullets[], bottomBar?, legend[], edges[]), flowchart(nodes, edges), sequence(actors, messages), diagram(svg), table(columns, rows: multi-line "**标题**\\n• 要点" or {title,text,bullets}, tableStyle="clean"?), chart(bar/horizontal-bar/stacked-bar/line/pie/doughnut), composite(zones[1-8] 12-col: kpi-strip/topology/architecture/flowchart/sequence/layers/table/chart/svg/steps/bullets/callout), bullets, summary(takeaways, highlight/cta), sources(1-${MAX_SOURCES}). Supports appendix:true ("附录 1 / K"), deck.classification ("内部公开"), takeaway string or {label,text}.`,
-      'Use layout="topology" for E2E/AS-IS→TO-BE domains and layout="architecture" for layered 应用架构图 (never hand-coded <svg>). Charts only for real comparative/trend data (no vanity file counts or >6x skew). Flowchart LR <=6 CJK; sequence <=22 units (close handoffs); <svg> viewBox ("0 0 740 480"/"0 0 1140 480") text >=13px.',
-      'Use conclusion-first Action Titles; Huawei themes omit implementation plans unless annual work plan explicitly requested (allowImplementationPlan:true). Fix blocking layoutAudit.warnings & visualCheck via presentation.patch (updates this run\'s file in place); call presentation.visual_review when VLM available. 10+ slides: start 3-5 slides (checkLayout:false) then append via presentation.patch. Default overwrite=false auto-versions pre-existing files.'
+      `Key fields: section(number/tags), agenda(items w/ pageRange?), executive-summary(verdict, pillars[2-4], decision?), metrics(delta/trend), two-column(left, right), comparison(pairs), cards(cards), qa-grid(items), flow(steps), roadmap(phases[2-6], tracks[2-6]), matrix(quadrants[4]), architecture(layers: 2-${MAX_ARCHITECTURE_LAYERS}, groups[], leftSidebar/sidebar, kind/status/legend[]), topology(stages[2-5], node bullets[], bottomBar?, legend[], edges[]), flowchart(nodes, edges), sequence(actors, messages), freeform(canvas?, elements[]: 100% native editable 2D PPT shapes/containers/text + edges[] connectors w/ ports & routing — PREFERRED for Sketch-to-PPT!), diagram(svg), table(columns, rows: multi-line "**标题**\\n• 要点" or {title,text,bullets}, tableStyle="clean"?), chart(bar/horizontal-bar/stacked-bar/line/pie/doughnut), composite(zones[1-8] 12-col: kpi-strip/topology/architecture/flowchart/sequence/freeform/layers/table/chart/svg/steps/bullets/callout), bullets, summary(takeaways, highlight/cta), sources(1-${MAX_SOURCES}).`,
+      'When converting a sketch/whiteboard image to native PPT elements, ALWAYS use layout="freeform" (or architecture/topology/flowchart/sequence if strictly matching those grids) — NEVER use layout="diagram" (<svg> rasterizes to PNG). Fix FREEFORM_NODE_OVERLAP/DANGLING_EDGE via presentation.patch (op="patch_diagram"); call presentation.visual_review({ path, referenceImagePath? }) for side-by-side fidelity check. Default overwrite=false auto-versions pre-existing files.'
     ].join(' '),
     inputSchema: buildInputSchema,
     promptSchema: buildPromptSchema,
@@ -3253,7 +3797,9 @@ export function registerPresentationTools(registry, {
                       ? `composite (${geom.zones.map((z) => `${z.zoneId || z.kind}:${z.kind}`).join(', ')})`
                       : geom.layout === 'flowchart'
                         ? `${geom.direction}, ${geom.nodes.length} nodes, ${geom.edges.length} edges`
-                        : geom.layout === 'sequence'
+                        : geom.layout === 'freeform'
+                          ? `freeform (${geom.containers.length} containers, ${geom.elements.length} shapes, ${geom.edges.length} connectors)`
+                          : geom.layout === 'sequence'
                           ? `${geom.actors.length} actors, ${geom.messages.length} messages`
                           : `custom SVG (${geom.svgChars} chars, ${geom.texts.length} text labels)`
               } : {})
@@ -3411,6 +3957,16 @@ export function registerPresentationTools(registry, {
           maxLength: 600,
           description: 'Optional user feedback or specific diagram concern to verify against the rendered screenshot (e.g. "Check whether the arrow between Gateway and Auth points left-to-right").'
         },
+        referenceImagePath: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 512,
+          description: 'Optional path to a reference sketch/whiteboard image (.png/.jpg/.jpeg/.webp/.gif) for side-by-side Sketch-vs-PPT fidelity audit.'
+        },
+        compareWithUserImages: {
+          type: 'boolean',
+          description: 'When true, include image(s) attached to the current turn as reference sketches for side-by-side comparison.'
+        },
         maxSlides: {
           type: 'integer',
           minimum: 1,
@@ -3439,6 +3995,35 @@ export function registerPresentationTools(registry, {
         const summary = describeSlideDiagramGeometry(slide);
         if (summary) diagramSummaries.set(idx + 1, summary);
       });
+      const referenceImages = [];
+      const refPath = typeof input?.referenceImagePath === 'string' && input.referenceImagePath.trim()
+        ? input.referenceImagePath.trim()
+        : undefined;
+      if (refPath) {
+        const canonicalRef = await monitor.canonicalPath(refPath, { forWrite: false });
+        if (!canonicalRef.exists || canonicalRef.metadata?.isDirectory()) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'referenceImagePath must be an existing image file');
+        }
+        if (canonicalRef.metadata?.size > MAX_INPUT_IMAGE_BYTES) {
+          throw new SafetyError(SAFETY_ERROR_CODES.CONTENT_TOO_LARGE, `referenceImagePath exceeds ${MAX_INPUT_IMAGE_BYTES} bytes`);
+        }
+        const refBytes = await readFile(canonicalRef.absolutePath);
+        const refFmt = detectImageFormat(refBytes);
+        const mimeByFormat = { png: 'image/png', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
+        const mimeType = refFmt ? mimeByFormat[refFmt.format] : undefined;
+        if (!mimeType) {
+          throw new SafetyError(SAFETY_ERROR_CODES.PATH_INVALID, 'referenceImagePath must be a valid PNG, JPEG, WebP, or GIF image');
+        }
+        referenceImages.push({ name: canonicalRef.path, mimeType, dataBase64: refBytes.toString('base64') });
+      }
+      if (input?.compareWithUserImages === true && typeof getTurnReferenceImages === 'function') {
+        const turnRefs = await getTurnReferenceImages();
+        if (Array.isArray(turnRefs)) {
+          for (const tr of turnRefs.slice(0, 2)) {
+            if (tr?.dataBase64) referenceImages.push(tr);
+          }
+        }
+      }
       const review = await reviewPresentationVisuals({
         deck: loaded.deck,
         previewHtml: loaded.previewHtml,
@@ -3446,6 +4031,7 @@ export function registerPresentationTools(registry, {
         visualCheck: loaded.visualCheck,
         visionReviewer,
         diagramSummaries,
+        referenceImages,
         focus: input?.focus,
         includeCapturedImages: true,
         explicitSlides: input?.slides,
@@ -3499,13 +4085,13 @@ export function registerPresentationTools(registry, {
   registry.register({
     name: 'presentation.plan_storyline',
     description: [
-      'Stage 1 read-only Storyline Blueprint planner & logic linter for proposal/planning PPTs. Call this BEFORE presentation.build on >=6-slide decks to decouple deep argument engineering from slide JSON layout.',
-      'Validates coreTension, audience, decisionAsk, >=2 genuine competing optionsCompared (rejecting strawman old-vs-new only), explicit nonGoals, risks (trigger + fallback), evidenceLedger provenance, horizontal Action Title arc, hollow buzzwords, and visual layout mix. Huawei-style decks omit implementation-plan/schedule slides ("实施计划/落地排期/roadmap") unless explicitly requested.',
-      'Returns deterministic lint issues, a 0-100 storyline score, horizontalNarrative, and a ready-to-share blueprintMarkdown table for user.clarify.'
+      'Stage 1 read-only Storyline Blueprint planner, granularity linter, and interactive detail-unpacking generator for proposal/planning PPTs.',
+      'Two modes: (1) Brief-unpacking mode (omit slides[] or pass a rough outline plus userBrief & openQuestions[]) to diagnose what is too high-level and generate ready-to-ask interactiveClarification questions/options for user.clarify BEFORE guessing slides; (2) Blueprint gate mode (full slides[]) to validate coreTension, audience, decisionAsk, >=2 genuine competing optionsCompared, nonGoals, risks (trigger + concrete fallback), placeholders, high-level vague claims, and horizontal Action Title arc.',
+      'Returns deterministic lint issues, score, granularityScore, needsDetailUnpacking, detailGaps, interactiveClarification, horizontalNarrative, and blueprintMarkdown.'
     ].join(' '),
     inputSchema: {
       type: 'object',
-      required: ['title', 'slides'],
+      required: ['title'],
       additionalProperties: false,
       properties: {
         title: { type: 'string', minLength: 1, maxLength: 180 },
@@ -3518,6 +4104,35 @@ export function registerPresentationTools(registry, {
           type: 'string',
           maxLength: 48,
           description: 'Optional target theme (e.g. huawei-exec, huawei-cloud, huawei-keynote). Huawei-style decks omit implementation-plan slides.'
+        },
+        allowImplementationPlan: {
+          type: 'boolean',
+          description: 'Set true only when an annual work plan explicitly asks for a quarterly implementation schedule.'
+        },
+        userBrief: {
+          type: 'string',
+          maxLength: 1200,
+          description: 'Raw user request or summarized known facts so brief-unpacking mode can assess missing executive detail.'
+        },
+        openQuestions: {
+          type: 'array',
+          maxItems: 6,
+          description: 'Optional specific unknown facts or trade-offs discovered during grounding to weave into interactiveClarification.',
+          items: {
+            anyOf: [
+              { type: 'string', maxLength: 220 },
+              {
+                type: 'object',
+                required: ['topic'],
+                additionalProperties: false,
+                properties: {
+                  topic: { type: 'string', maxLength: 220 },
+                  whyItMatters: { type: 'string', maxLength: 160 },
+                  hypothesis: { type: 'string', maxLength: 180 }
+                }
+              }
+            ]
+          }
         },
         audience: { type: 'string', maxLength: 160, description: 'Target decision-maker(s) and perspective (e.g. CTO, Architecture Review Board, Client CIO).' },
         decisionAsk: { type: 'string', maxLength: 260, description: 'Exact decision requested from the audience (approve option, budget/HC, pilot scope, or boundary).' },
@@ -3576,7 +4191,7 @@ export function registerPresentationTools(registry, {
         },
         slides: {
           type: 'array',
-          minItems: 1,
+          minItems: 0,
           maxItems: 40,
           items: {
             type: 'object',
@@ -3596,10 +4211,20 @@ export function registerPresentationTools(registry, {
     },
     readOnly: true,
     metadata: { actionClass: 'OBSERVE' },
-    handler: async (input) => ({
-      ok: true,
-      ...planPresentationStoryline(input)
-    })
+    handler: async (input) => {
+      const plan = planPresentationStoryline(input);
+      latestStorylinePlan = {
+        title: plan.normalizedPlan.title,
+        status: plan.status,
+        needsDetailUnpacking: plan.needsDetailUnpacking,
+        blockingCount: plan.blockingCount,
+        granularityScore: plan.granularityScore
+      };
+      return {
+        ok: true,
+        ...plan
+      };
+    }
   });
 
   registry.register({

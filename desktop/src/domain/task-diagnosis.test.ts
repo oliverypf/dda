@@ -11,6 +11,17 @@ import {
   buildTaskDiagnosisPrompt,
   extractDiagnosisReportShortcuts,
   formatRsiOffloopCandidateCard,
+  isRsiMemoryStatementProposed,
+  isRsiSkillDraftSaved,
+  readRsiPersistedLedger,
+  reconcileRsiLedgerWithMemories,
+  reconcileRsiLedgerWithSkills,
+  recordRsiMemoryInLedger,
+  recordRsiSkillInLedger,
+  removeRsiMemoryFromLedger,
+  removeRsiSkillFromLedger,
+  RSI_PERSISTED_LEDGER_STORAGE_KEY,
+  writeRsiPersistedLedger,
   diagnosisThreadErrorBadge,
   diagnosisThreadStateBadge,
   filterDiagnosableThreads,
@@ -685,5 +696,98 @@ describe('task-diagnosis domain helpers', () => {
         summary: 'headers timeout after 12000ms'
       }
     })).toBe('首因锚点：seq=7 web.fetch · WEB_REQUEST_TIMEOUT · headers timeout after 12000ms');
+  });
+
+  it('generates distinct skillIds for pure-Chinese reports while preserving long ASCII slugs', () => {
+    const reportA = [
+      '# DDA 任务问题根因定位报告（已脱敏）',
+      '## 最终结论（手打速记版）',
+      '- **手打 RSI 改进**：完善中文编码回退保护避免终端崩溃。'
+    ].join('\n');
+    const reportB = [
+      '# DDA 任务问题根因定位报告（已脱敏）',
+      '## 最终结论（手打速记版）',
+      '- **手打 RSI 改进**：增强参数校验错误提示并给出邻近字段。'
+    ].join('\n');
+    const reportAscii = [
+      '# DDA 任务问题根因定位报告（已脱敏）',
+      '## 最终结论（手打速记版）',
+      '- **手打 RSI 改进**：shell 默认注入 PYTHONUTF8；presentation 示例须给合法字段'
+    ].join('\n');
+    const skillA = buildRsiSkillDraftFromReport(reportA);
+    const skillB = buildRsiSkillDraftFromReport(reportB);
+    const skillAscii = buildRsiSkillDraftFromReport(reportAscii);
+    expect(skillA.skillId).not.toBe('rsi-report');
+    expect(skillB.skillId).not.toBe('rsi-report');
+    expect(skillA.skillId).not.toBe(skillB.skillId);
+    expect(skillAscii.skillId).toBe('rsi-report-shell-pythonutf8-pr');
+  });
+
+  it('persists, reconciles, matches, and removes RSI skill and memory ledger entries', () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => { store.set(key, value); }
+    };
+
+    let ledger = readRsiPersistedLedger(storage);
+    expect(ledger).toEqual({ skills: [], memories: [] });
+
+    ledger = recordRsiSkillInLedger(ledger, { skillId: 'rsi-report-abc123', name: '[RSI] 中文护栏' }, 100);
+    ledger = recordRsiMemoryInLedger(ledger, 'RSI 防复发约束： 加 429 退避冷却', 'mem-1', 200);
+    writeRsiPersistedLedger(ledger, storage);
+    expect(store.has(RSI_PERSISTED_LEDGER_STORAGE_KEY)).toBe(true);
+
+    const reloaded = readRsiPersistedLedger(storage);
+    expect(isRsiSkillDraftSaved({ skillId: 'rsi-report-abc123', name: '[RSI] 中文护栏' }, { ledger: reloaded })).toBe(true);
+    // Legacy 'rsi-report' ID must only match by name, never cause false positives for unrelated reports
+    expect(isRsiSkillDraftSaved({ skillId: 'rsi-report', name: '[RSI] 不相关报告' }, { ledger: recordRsiSkillInLedger(reloaded, { skillId: 'rsi-report', name: '[RSI] 旧报告' }) })).toBe(false);
+    expect(isRsiSkillDraftSaved({ skillId: 'rsi-report', name: '[RSI] 旧报告' }, { ledger: recordRsiSkillInLedger(reloaded, { skillId: 'rsi-report', name: '[RSI] 旧报告' }) })).toBe(true);
+    expect(isRsiSkillDraftSaved({ skillId: 'rsi-patch-context', name: '[RSI] 补丁' }, { ledger: { skills: [], memories: [] }, alreadyCoveredSkillId: 'rsi-patch-context' })).toBe(true);
+
+    expect(isRsiMemoryStatementProposed('RSI 防复发约束：加 429 退避冷却', { ledger: reloaded })).toBe(false);
+    expect(isRsiMemoryStatementProposed('RSI 防复发约束： 加 429 退避冷却', { ledger: reloaded })).toBe(true);
+    expect(isRsiMemoryStatementProposed('RSI 防复发约束：  加 429 退避冷却 ', {
+      ledger: reloaded,
+      runtimeMemories: [{ memoryId: 'mem-1', statement: 'RSI 防复发约束： 加 429 退避冷却', status: 'RETRACTED' }]
+    })).toBe(false);
+    expect(isRsiMemoryStatementProposed('RSI 防复发约束： 加 429 退避冷却', {
+      ledger: reloaded,
+      runtimeMemories: [
+        { memoryId: 'mem-1', statement: 'RSI 防复发约束： 加 429 退避冷却', status: 'REJECTED' },
+        { memoryId: 'mem-2', statement: 'RSI 防复发约束： 加 429 退避冷却', status: 'VERIFIED' }
+      ]
+    })).toBe(true);
+    expect(isRsiMemoryStatementProposed('RSI 防复发约束： 加 429 退避冷却', {
+      ledger: reloaded,
+      runtimeMemories: [{ memoryId: 'mem-3', statement: 'RSI 防复发约束： 加 429 退避冷却', status: 'ACTIVE' }]
+    })).toBe(true);
+
+    // Reconcile skills: adds user RSI skills, prunes missing entries only when builtin skills are present
+    const addedNoBuiltin = reconcileRsiLedgerWithSkills(reloaded, [
+      { id: 'rsi-extra', name: '[RSI] 额外规则', source: 'user' }
+    ]);
+    expect(addedNoBuiltin.skills.some((s) => s.skillId === 'rsi-report-abc123')).toBe(true);
+    expect(addedNoBuiltin.skills.some((s) => s.skillId === 'rsi-extra')).toBe(true);
+
+    const prunedWithBuiltin = reconcileRsiLedgerWithSkills(addedNoBuiltin, [
+      { id: 'builtin-core', name: '内置', source: 'builtin' },
+      { id: 'rsi-extra', name: '[RSI] 额外规则', source: 'user' }
+    ]);
+    expect(prunedWithBuiltin.skills.some((s) => s.skillId === 'rsi-report-abc123')).toBe(false);
+    expect(prunedWithBuiltin.skills.some((s) => s.skillId === 'rsi-extra')).toBe(true);
+
+    // Reconcile memories: keeps PROPOSED/VERIFIED/ACTIVE RSI memories and prunes retracted ones
+    const reconciledMem = reconcileRsiLedgerWithMemories(reloaded, [
+      { memoryId: 'mem-1', statement: 'RSI 防复发约束： 加 429 退避冷却', status: 'RETRACTED' },
+      { memoryId: 'mem-9', statement: 'RSI 防复发约束：补充 UTF-8 默认环境变量', status: 'PROPOSED' },
+      { memoryId: 'mem-other', statement: '普通项目记忆', status: 'ACTIVE' }
+    ]);
+    expect(reconciledMem.memories.map((m) => m.memoryId)).toEqual(['mem-9']);
+
+    const afterRemoveSkill = removeRsiSkillFromLedger(prunedWithBuiltin, { skillId: 'rsi-extra' });
+    expect(afterRemoveSkill.skills).toEqual([]);
+    const afterRemoveMem = removeRsiMemoryFromLedger(reconciledMem, { memoryId: 'mem-9' });
+    expect(afterRemoveMem.memories).toEqual([]);
   });
 });

@@ -72,6 +72,14 @@ describe('clarification requests', () => {
     expect(html).toContain('data-option-id="option-1"');
     expect(html).toContain('A &amp; B');
     expect(html).toContain('不会批准任何操作');
+
+    const syncedHtml = clarificationCardHtml({
+      requestId: 'clarify-2',
+      question: '要继续吗？',
+      options: [{ optionId: 'option-1', label: '继续' }],
+      remoteSyncCode: 'A3F9'
+    }, escapeHtml);
+    expect(syncedHtml).toContain('已同步至微信 #A3F9');
   });
 
   it('names the failure when nobody answered', () => {
@@ -106,5 +114,15 @@ describe('clarification requests', () => {
     expect(clarificationRunEnded('FAILED')).toBe(true);
     expect(clarificationRunEnded('SUCCEEDED')).toBe(true);
     expect(clarificationRunEnded('QUARANTINED')).toBe(true);
+  });
+
+  it('preserves 1800-char blueprint unpacking questions without truncation', () => {
+    const longQuestion = `大纲确认：${'节'.repeat(1790)}`;
+    const parsed = clarificationFromPayload({
+      requestId: 'clarify-long-1',
+      question: longQuestion,
+      options: [{ optionId: 'option-1', label: '(推荐) 按此大纲继续' }]
+    });
+    expect(parsed?.question.length).toBe(longQuestion.length);
   });
 });

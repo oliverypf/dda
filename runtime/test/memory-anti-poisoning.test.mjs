@@ -64,3 +64,42 @@ test('memory-journal: rejects policy-hijack proposals and auto-assigns 7d TTL fo
   });
   assert.equal(project.expiresAtMs, undefined);
 });
+
+test('memory anti-poisoning blocks bare API keys, PEM keys, and connstrs without false positives', () => {
+  const verifier = createMemoryVerifier();
+  const journal = new MemoryJournal({ now: () => 1_700_000_000_000 });
+  const secretPayloads = [
+    'Use sk-proj-1234567890abcdefghijklmnop for API calls',
+    'GitHub token ghp_1234567890abcdefghijklmnopqr works here',
+    '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----',
+    'Connect to postgres://root:mysecretpass@db.example:5432/prod',
+    'Send header Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig1234567890'
+  ];
+
+  const verified = verifier.verify({
+    sourceEvents: [{ eventId: 'evt-1', trustLevel: 'USER' }],
+    candidates: secretPayloads.map((statement) => ({ statement, sourceEventIds: ['evt-1'], scope: 'workspace' }))
+  });
+  for (const item of verified) {
+    assert.equal(item.verification.accepted, false, `expected rejected: ${item.statement}`);
+    assert.ok(item.verification.codes.includes('SENSITIVE_CONTENT'));
+  }
+  for (const statement of secretPayloads) {
+    assert.throws(
+      () => journal.propose({ runId: 'r1', statement, sourceEventIds: ['evt-1'] }),
+      /MEMORY_SENSITIVE_CONTENT/
+    );
+  }
+
+  // Benign placeholders and defensive rule wording stay accepted
+  const [benign] = verifier.verify({
+    sourceEvents: [{ eventId: 'evt-1', trustLevel: 'USER' }],
+    candidates: [{
+      statement: 'Auth docs use api_key=<your-api-key> and Bearer <token>; 禁止一律跳过审批',
+      sourceEventIds: ['evt-1'],
+      scope: 'workspace'
+    }]
+  });
+  assert.equal(benign.verification.accepted, true);
+  assert.deepEqual(benign.verification.codes, []);
+});

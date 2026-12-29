@@ -3,8 +3,16 @@ import { normalizeCustomInstructions } from './custom-instructions.mjs';
 import { normalizeContinuousVerifierConfig } from './continuous-verifier.mjs';
 import { roleWorkflowRefs } from './role-workflows.mjs';
 import { createPlatformPaths } from './platform/paths.mjs';
-import { validateProviderModelCatalogs } from './provider-model-catalog.mjs';
-import { normalizeContextModelId, validateModelContextLimits } from './model-context-limits.mjs';
+import { catalogModelsForProviderEntry, validateProviderModelCatalogs } from './provider-model-catalog.mjs';
+import {
+  formatQualifiedModelId,
+  normalizeContextModelId,
+  parseQualifiedModelRef,
+  PROVIDER_ID_PATTERN,
+  validateModelContextLimits
+} from './model-context-limits.mjs';
+
+export { PROVIDER_ID_PATTERN };
 
 // The continuous-verifier budget and criteria are operator configuration, not
 // constants. They are validated by the same normaliser the verifier itself
@@ -29,10 +37,26 @@ export const MODEL_PROVIDERS = Object.freeze([
   'openai-responses',
   'openai-chat',
   'compatible',
+  'anthropic',
   'deepseek'
 ]);
 
-export const MODEL_PROTOCOLS = Object.freeze(['responses', 'chat-completions', 'deepseek-harness']);
+export const MODEL_PROTOCOLS = Object.freeze(['responses', 'chat-completions', 'anthropic-messages', 'deepseek-harness']);
+
+export const PROVIDER_PRESETS = Object.freeze([
+  Object.freeze({ id: 'opencode-go', name: 'OpenCode Go', provider: 'openai-chat', protocol: 'chat-completions', baseURL: 'https://opencode.ai/zen/go/v1', defaultModel: 'mimo-v2.5-pro', apiKeyEnv: 'OPENCODE_GO_API_KEY', sessionHeader: 'x-opencode-session' }),
+  Object.freeze({ id: 'openai', name: 'OpenAI', provider: 'openai', protocol: 'responses', baseURL: 'https://api.openai.com/v1', defaultModel: 'gpt-4.1', apiKeyEnv: 'OPENAI_API_KEY' }),
+  Object.freeze({ id: 'anthropic', name: 'Anthropic Claude', provider: 'anthropic', protocol: 'anthropic-messages', baseURL: 'https://api.anthropic.com/v1', defaultModel: 'claude-sonnet-4-20250514', apiKeyEnv: 'ANTHROPIC_API_KEY' }),
+  Object.freeze({ id: 'deepseek', name: 'DeepSeek', provider: 'deepseek', protocol: 'deepseek-harness', baseURL: 'https://api.deepseek.com', defaultModel: 'deepseek-chat', apiKeyEnv: 'DEEPSEEK_API_KEY' }),
+  Object.freeze({ id: 'gemini', name: 'Google Gemini (OpenAI 兼容)', provider: 'openai-chat', protocol: 'chat-completions', baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai', defaultModel: 'gemini-2.5-pro', apiKeyEnv: 'GEMINI_API_KEY' }),
+  Object.freeze({ id: 'siliconflow', name: '硅基流动 SiliconFlow', provider: 'compatible', protocol: 'chat-completions', baseURL: 'https://api.siliconflow.cn/v1', defaultModel: 'deepseek-ai/DeepSeek-V3', apiKeyEnv: 'SILICONFLOW_API_KEY' }),
+  Object.freeze({ id: 'volcengine-ark', name: '火山方舟（豆包）', provider: 'compatible', protocol: 'chat-completions', baseURL: 'https://ark.cn-beijing.volces.com/api/v3', defaultModel: 'doubao-1-5-pro-32k-250115', apiKeyEnv: 'ARK_API_KEY' }),
+  Object.freeze({ id: 'aliyun-bailian', name: '阿里百炼（通义千问）', provider: 'compatible', protocol: 'chat-completions', baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1', defaultModel: 'qwen-plus', apiKeyEnv: 'DASHSCOPE_API_KEY' }),
+  Object.freeze({ id: 'moonshot', name: '月之暗面 Kimi', provider: 'compatible', protocol: 'chat-completions', baseURL: 'https://api.moonshot.cn/v1', defaultModel: 'moonshot-v1-auto', apiKeyEnv: 'MOONSHOT_API_KEY' }),
+  Object.freeze({ id: 'zhipu', name: '智谱 GLM', provider: 'compatible', protocol: 'chat-completions', baseURL: 'https://open.bigmodel.cn/api/paas/v4', defaultModel: 'glm-4-plus', apiKeyEnv: 'ZHIPU_API_KEY' }),
+  Object.freeze({ id: 'openrouter', name: 'OpenRouter', provider: 'compatible', protocol: 'chat-completions', baseURL: 'https://openrouter.ai/api/v1', defaultModel: 'openai/gpt-4o', apiKeyEnv: 'OPENROUTER_API_KEY' }),
+  Object.freeze({ id: 'ollama', name: 'Ollama（本地）', provider: 'compatible', protocol: 'chat-completions', baseURL: 'http://127.0.0.1:11434/v1', defaultModel: 'qwen3:8b', apiKeyEnv: 'OLLAMA_API_KEY' })
+]);
 
 export const REASONING_EFFORTS = Object.freeze(['auto', 'off', 'low', 'medium', 'high', 'max']);
 
@@ -67,9 +91,20 @@ export const resolveModelReasoningEffort = ({ modelId, efforts, defaultEffort } 
 // global default route.  `--provider openai` must keep using Responses even
 // when the shipped default model is an OpenAI-compatible Chat Completions
 // gateway such as OpenCode Go.
-const defaultProtocolFor = (provider) => (provider === 'openai-chat' || provider === 'compatible'
-  ? 'chat-completions'
-  : 'responses');
+const defaultProtocolFor = (provider) => {
+  if (provider === 'deepseek') return 'deepseek-harness';
+  if (provider === 'anthropic') return 'anthropic-messages';
+  if (provider === 'openai-chat' || provider === 'compatible') return 'chat-completions';
+  return 'responses';
+};
+
+const defaultApiKeyEnvForProvider = ({ provider, baseURL, endpoint } = {}) => {
+  if (provider === 'deepseek') return 'DEEPSEEK_API_KEY';
+  if (provider === 'anthropic') return 'ANTHROPIC_API_KEY';
+  if (provider === 'openai' || provider === 'openai-responses') return 'OPENAI_API_KEY';
+  if (normalizeOpenCodeRoute(baseURL) || normalizeOpenCodeRoute(endpoint)) return 'OPENCODE_GO_API_KEY';
+  return undefined;
+};
 
 export const DEFAULT_MODEL_CONFIG = Object.freeze({
   schemaVersion: '1.0',
@@ -125,10 +160,14 @@ const ALLOWED_KEYS = new Set([
   'imageGeneration',
   'providerModelCatalogs',
   'modelContextLimits',
-  'modelReasoningEfforts'
+  'modelReasoningEfforts',
+  'activeProviderId',
+  'providers'
 ]);
 const API_KEY_ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,239}$/;
+const PROVIDER_ENTRY_KEYS = new Set(['id', 'name', 'enabled', 'provider', 'protocol', 'model', 'visionModel', 'baseURL', 'endpoint', 'apiKeyEnv', 'headers', 'sessionHeader', 'reasoningEffort']);
+const MAX_PROVIDERS = 64;
 const ROLE_BINDING_KEYS = new Set(['skill', 'agentProfile', 'executorId', 'selector', 'modelId', 'allowList', 'requiredCapabilities', 'requireEligible', 'candidateBindings', 'fanout', 'selectionPolicyRef', 'fanoutBudget']);
 const CANDIDATE_BINDING_KEYS = new Set(['bindingId', 'modelId', 'expectedCost', 'expectedLatencyMs', 'expectedTokens']);
 const FANOUT_BUDGET_KEYS = new Set(['maxCandidates', 'maxConcurrency', 'maxCost', 'maxTokens']);
@@ -218,7 +257,84 @@ const validateReasoningEffort = (value, field) => {
   return normalized;
 };
 
-export const validateModelReasoningEfforts = (input) => {
+const validateProviderEntry = (input) => {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:providers');
+  }
+  for (const key of Object.keys(input)) {
+    if (!PROVIDER_ENTRY_KEYS.has(key)) throw new Error(`MODEL_CONFIG_UNKNOWN_FIELD:providers.${key}`);
+  }
+  const id = optionalString(input.id, 'providers.id', 64);
+  if (!id || !PROVIDER_ID_PATTERN.test(id)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:providers.id');
+  }
+  const name = optionalString(input.name, 'providers.name', 120);
+  if (input.enabled !== undefined && typeof input.enabled !== 'boolean') {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:providers.enabled');
+  }
+  const enabled = input.enabled ?? true;
+  const provider = optionalString(input.provider, 'providers.provider', 80);
+  if (!provider || !MODEL_PROVIDERS.includes(provider)) {
+    throw new Error(`MODEL_CONFIG_UNKNOWN_PROVIDER:${provider}`);
+  }
+  const rawProtocol = optionalString(input.protocol, 'providers.protocol', 40);
+  const protocol = rawProtocol ?? defaultProtocolFor(provider);
+  if (!MODEL_PROTOCOLS.includes(protocol)) {
+    throw new Error(`MODEL_CONFIG_UNKNOWN_PROTOCOL:${protocol}`);
+  }
+  if (provider === 'deepseek' && protocol !== 'deepseek-harness') {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:providers.protocol');
+  }
+  if (provider === 'anthropic' && protocol !== 'anthropic-messages') {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:providers.protocol');
+  }
+  const model = optionalString(input.model, 'providers.model', 200);
+  if (!model) throw new Error('MODEL_CONFIG_INVALID_FIELD:providers.model');
+  const visionModel = optionalString(input.visionModel, 'providers.visionModel', 200);
+  if (visionModel !== undefined && !MODEL_ID_PATTERN.test(visionModel)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:providers.visionModel');
+  }
+  const baseURL = validateUrl(input.baseURL, 'providers.baseURL');
+  const endpoint = validateUrl(input.endpoint, 'providers.endpoint');
+  const rawApiKeyEnv = optionalString(input.apiKeyEnv, 'providers.apiKeyEnv', 120);
+  if (rawApiKeyEnv !== undefined && !API_KEY_ENV_PATTERN.test(rawApiKeyEnv)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:providers.apiKeyEnv');
+  }
+  const apiKeyEnv = rawApiKeyEnv ?? defaultApiKeyEnvForProvider({ provider, baseURL, endpoint });
+  const headers = input.headers === undefined ? undefined : validateHeaders(input.headers, 'providers.headers');
+  const sessionHeader = input.sessionHeader === undefined ? undefined : validateHeaderName(optionalString(input.sessionHeader, 'providers.sessionHeader', 120), 'providers.sessionHeader');
+  const reasoningEffort = validateReasoningEffort(input.reasoningEffort, 'providers.reasoningEffort');
+  return {
+    id,
+    ...(name ? { name } : {}),
+    enabled,
+    provider,
+    protocol,
+    model,
+    ...(visionModel ? { visionModel } : {}),
+    ...(baseURL ? { baseURL } : {}),
+    ...(endpoint ? { endpoint } : {}),
+    ...(apiKeyEnv ? { apiKeyEnv } : {}),
+    ...(headers ? { headers } : {}),
+    ...(sessionHeader ? { sessionHeader } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {})
+  };
+};
+
+const validateProviders = (input) => {
+  if (!Array.isArray(input) || input.length > MAX_PROVIDERS) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:providers');
+  }
+  const seen = new Set();
+  return input.map((entry) => {
+    const validated = validateProviderEntry(entry);
+    if (seen.has(validated.id)) throw new Error('MODEL_CONFIG_INVALID_FIELD:providers.id');
+    seen.add(validated.id);
+    return validated;
+  });
+};
+
+const validateModelReasoningEffortsEntry = (input) => {
   if (input === undefined) return undefined;
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new Error('MODEL_CONFIG_INVALID_FIELD:modelReasoningEfforts');
@@ -231,14 +347,45 @@ export const validateModelReasoningEfforts = (input) => {
     if (typeof modelId !== 'string' || modelId !== modelId.trim() || !MODEL_ID_PATTERN.test(modelId)) {
       throw new Error('MODEL_CONFIG_INVALID_FIELD:modelReasoningEfforts');
     }
-    const normalizedId = normalizeContextModelId(modelId);
-    if (seen.has(normalizedId)) throw new Error('MODEL_CONFIG_INVALID_FIELD:modelReasoningEfforts');
-    seen.add(normalizedId);
+    const ref = parseQualifiedModelRef(modelId);
+    const dedupeKey = `${ref.providerId ? ref.providerId.toLowerCase() : ''}::${normalizeContextModelId(modelId)}`;
+    if (seen.has(dedupeKey)) throw new Error('MODEL_CONFIG_INVALID_FIELD:modelReasoningEfforts');
+    seen.add(dedupeKey);
     const effort = normalizeReasoningEffort(value);
     if (!effort) throw new Error('MODEL_CONFIG_INVALID_FIELD:modelReasoningEfforts');
     efforts[modelId] = effort;
   }
   return Object.keys(efforts).length > 0 ? efforts : undefined;
+};
+
+export const validateModelReasoningEfforts = validateModelReasoningEffortsEntry;
+
+const validateModelContextLimitsQualified = (input) => {
+  if (input === undefined) return undefined;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:modelContextLimits');
+  }
+  const entries = Object.entries(input);
+  if (entries.length > 256) throw new Error('MODEL_CONFIG_INVALID_FIELD:modelContextLimits');
+  const seen = new Set();
+  const bareOnly = {};
+  const hasQualified = entries.some(([modelId]) => Boolean(parseQualifiedModelRef(modelId).providerId));
+  if (!hasQualified) return validateModelContextLimits(input);
+  const limits = {};
+  for (const [modelId, value] of entries) {
+    if (typeof modelId !== 'string' || modelId !== modelId.trim() || !MODEL_ID_PATTERN.test(modelId)) {
+      throw new Error('MODEL_CONFIG_INVALID_FIELD:modelContextLimits');
+    }
+    const ref = parseQualifiedModelRef(modelId);
+    const dedupeKey = `${ref.providerId ? ref.providerId.toLowerCase() : ''}::${normalizeContextModelId(modelId)}`;
+    if (seen.has(dedupeKey)) throw new Error('MODEL_CONFIG_INVALID_FIELD:modelContextLimits');
+    seen.add(dedupeKey);
+    const checked = validateModelContextLimits({ [modelId]: value });
+    if (!checked || checked[modelId] === undefined) throw new Error('MODEL_CONFIG_INVALID_FIELD:modelContextLimits');
+    limits[modelId] = checked[modelId];
+    bareOnly[modelId] = checked[modelId];
+  }
+  return Object.keys(limits).length > 0 ? limits : undefined;
 };
 
 const validateModelEntry = (input) => {
@@ -493,6 +640,9 @@ export const validateModelConfig = (input) => {
   if (protocol !== undefined && !MODEL_PROTOCOLS.includes(protocol)) {
     throw new Error(`MODEL_CONFIG_UNKNOWN_PROTOCOL:${protocol}`);
   }
+  if (provider === 'anthropic' && protocol !== undefined && protocol !== 'anthropic-messages') {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:protocol');
+  }
   const model = optionalString(input.model, 'model', 200);
   const visionModel = optionalString(input.visionModel, 'visionModel', 200);
   if (visionModel !== undefined && !MODEL_ID_PATTERN.test(visionModel)) {
@@ -508,10 +658,19 @@ export const validateModelConfig = (input) => {
   const customInstructions = normalizeCustomInstructions(input.customInstructions);
   const modelContextLimits = input.modelContextLimits === undefined
     ? undefined
-    : validateModelContextLimits(input.modelContextLimits);
+    : validateModelContextLimitsQualified(input.modelContextLimits);
   const modelReasoningEfforts = input.modelReasoningEfforts === undefined
     ? undefined
     : validateModelReasoningEfforts(input.modelReasoningEfforts);
+  const providers = input.providers === undefined ? undefined : validateProviders(input.providers);
+  const activeProviderId = optionalString(input.activeProviderId, 'activeProviderId', 64);
+  if (activeProviderId !== undefined && !PROVIDER_ID_PATTERN.test(activeProviderId)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:activeProviderId');
+  }
+  if (activeProviderId !== undefined && providers && providers.length > 0
+    && !providers.some((entry) => entry.id === activeProviderId)) {
+    throw new Error('MODEL_CONFIG_INVALID_FIELD:activeProviderId');
+  }
   return {
     schemaVersion: '1.0',
     ...(provider ? { provider } : {}),
@@ -534,7 +693,9 @@ export const validateModelConfig = (input) => {
     ...(input.imageGeneration === undefined ? {} : { imageGeneration: validateImageGenerationConfig(input.imageGeneration) }),
     ...(input.providerModelCatalogs === undefined ? {} : { providerModelCatalogs: validateProviderModelCatalogs(input.providerModelCatalogs) }),
     ...(modelContextLimits ? { modelContextLimits } : {}),
-    ...(modelReasoningEfforts ? { modelReasoningEfforts } : {})
+    ...(modelReasoningEfforts ? { modelReasoningEfforts } : {}),
+    ...(activeProviderId ? { activeProviderId } : {}),
+    ...(providers ? { providers } : {})
   };
 };
 
@@ -561,70 +722,212 @@ export const loadModelConfig = async (configPath, { required = false } = {}) => 
   return validateModelConfig(parsed);
 };
 
+const synthesizeModelsFromProviders = (fileConfig) => {
+  const providers = Array.isArray(fileConfig?.providers) ? fileConfig.providers : [];
+  const explicit = Array.isArray(fileConfig?.models) ? fileConfig.models.map(clone) : [];
+  const seen = new Set(explicit.map((entry) => entry.modelId ?? entry.id).filter(Boolean));
+  const synthesized = [...explicit];
+  const topVisionRef = parseQualifiedModelRef(fileConfig?.visionModel);
+  for (const entry of providers) {
+    if (!entry || entry.enabled === false) continue;
+    const protocol = entry.protocol ?? defaultProtocolFor(entry.provider);
+    const catalogIds = catalogModelsForProviderEntry(fileConfig, entry).map((m) => m.id);
+    const rawVision = typeof entry.visionModel === 'string' && entry.visionModel.trim() && !entry.visionModel.includes('::')
+      ? entry.visionModel.trim()
+      : undefined;
+    const topVisionForEntry = topVisionRef.providerId && topVisionRef.providerId === entry.id
+      ? topVisionRef.modelId
+      : undefined;
+    const modelIds = [...new Set([entry.model, ...(rawVision ? [rawVision] : []), ...(topVisionForEntry ? [topVisionForEntry] : []), ...catalogIds].filter((id) => typeof id === 'string' && id.trim()))];
+    for (const rawModelId of modelIds) {
+      const modelId = formatQualifiedModelId(entry.id, rawModelId);
+      if (!modelId || seen.has(modelId) || !MODEL_ID_PATTERN.test(modelId)) continue;
+      if (synthesized.length >= 256) break;
+      const effortMatch = resolveModelReasoningEffort({
+        modelId,
+        efforts: fileConfig?.modelReasoningEfforts
+      });
+      const bareEffortMatch = effortMatch.source === 'configured'
+        ? effortMatch
+        : resolveModelReasoningEffort({
+            modelId: rawModelId,
+            efforts: fileConfig?.modelReasoningEfforts
+          });
+      const reasoningEffort = bareEffortMatch.source === 'configured'
+        ? bareEffortMatch.effort
+        : (rawModelId === entry.model ? entry.reasoningEffort : undefined);
+      const record = {
+        modelId,
+        provider: entry.provider,
+        protocol,
+        model: rawModelId,
+        ...(entry.baseURL ? { baseURL: entry.baseURL } : {}),
+        ...(entry.endpoint ? { endpoint: entry.endpoint } : {}),
+        ...(entry.apiKeyEnv ? { apiKeyEnv: entry.apiKeyEnv } : {}),
+        ...(entry.headers ? { headers: clone(entry.headers) } : {}),
+        ...(entry.sessionHeader ? { sessionHeader: entry.sessionHeader } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        state: 'ACTIVE'
+      };
+      seen.add(modelId);
+      synthesized.push(record);
+    }
+  }
+  return synthesized;
+};
+
+const selectConfiguredProvider = ({ fileConfig, overrides }) => {
+  const providers = fileConfig.providers;
+  const enabledProviders = providers.filter((entry) => entry && entry.enabled !== false);
+  const overrideRef = parseQualifiedModelRef(overrides.model);
+  const explicitProviderId = typeof overrides.providerId === 'string' && overrides.providerId.trim()
+    ? overrides.providerId.trim()
+    : undefined;
+  if (explicitProviderId) {
+    const found = providers.find((entry) => entry.id === explicitProviderId);
+    if (!found) throw new Error(`MODEL_CONFIG_UNKNOWN_PROVIDER_ID:${explicitProviderId}`);
+    if (found.enabled === false) throw new Error(`MODEL_CONFIG_PROVIDER_DISABLED:${explicitProviderId}`);
+    return { selected: found, overrideModel: overrideRef.providerId ? overrideRef.modelId : overrides.model };
+  }
+  if (overrideRef.providerId) {
+    const found = providers.find((entry) => entry.id === overrideRef.providerId);
+    if (!found) throw new Error(`MODEL_CONFIG_UNKNOWN_PROVIDER_ID:${overrideRef.providerId}`);
+    if (found.enabled === false) throw new Error(`MODEL_CONFIG_PROVIDER_DISABLED:${overrideRef.providerId}`);
+    return { selected: found, overrideModel: overrideRef.modelId };
+  }
+  const activeEntry = (fileConfig.activeProviderId
+    ? enabledProviders.find((entry) => entry.id === fileConfig.activeProviderId)
+    : undefined) ?? enabledProviders[0];
+  if (overrideRef.modelId && overrides.provider === undefined && activeEntry) {
+    const activeCatalog = catalogModelsForProviderEntry(fileConfig, activeEntry);
+    const inActive = activeEntry.model === overrideRef.modelId
+      || activeCatalog.some((item) => item.id === overrideRef.modelId);
+    if (!inActive) {
+      const matched = enabledProviders.find((entry) => entry.id !== activeEntry.id && (
+        entry.model === overrideRef.modelId
+        || catalogModelsForProviderEntry(fileConfig, entry).some((item) => item.id === overrideRef.modelId)
+      ));
+      if (matched) return { selected: matched, overrideModel: overrideRef.modelId };
+    }
+  }
+  return { selected: activeEntry, overrideModel: overrides.model };
+};
+
 export const resolveModelConfig = ({ fileConfig = {}, overrides = {}, env = process.env } = {}) => {
   const envValue = (name) => {
     const value = env?.[name];
     return typeof value === 'string' && value.trim() ? value.trim() : undefined;
   };
   const pick = (...values) => values.find((value) => value !== undefined);
-  const provider = pick(overrides.provider, fileConfig.provider, envValue('DDA_MODEL_PROVIDER'), DEFAULT_MODEL_CONFIG.provider);
+  const hasProviders = Array.isArray(fileConfig?.providers) && fileConfig.providers.length > 0;
+  let effectiveFileConfig = fileConfig;
+  let effectiveOverrides = overrides;
+  let selectedProviderId;
+  let synthesizedModels;
+  if (hasProviders) {
+    const { selected, overrideModel } = selectConfiguredProvider({ fileConfig, overrides });
+    if (selected) {
+      selectedProviderId = selected.id;
+      const fileRef = parseQualifiedModelRef(fileConfig.model);
+      const topVision = typeof fileConfig.visionModel === 'string' && fileConfig.visionModel.trim()
+        ? fileConfig.visionModel.trim()
+        : undefined;
+      let recoveredLegacyVision;
+      if (!topVision) {
+        const legacyProvider = fileConfig.providers.find(
+          (entry) => entry && entry.enabled !== false && typeof entry.visionModel === 'string' && entry.visionModel.trim()
+        );
+        if (legacyProvider) {
+          const rawLegacy = legacyProvider.visionModel.trim();
+          recoveredLegacyVision = rawLegacy.includes('::')
+            ? rawLegacy
+            : formatQualifiedModelId(legacyProvider.id, rawLegacy);
+        }
+      }
+      const resolvedFileVisionModel = topVision ?? recoveredLegacyVision;
+      effectiveFileConfig = {
+        ...fileConfig,
+        provider: selected.provider,
+        protocol: selected.protocol ?? defaultProtocolFor(selected.provider),
+        model: selected.model || (fileRef.modelId || undefined),
+        visionModel: resolvedFileVisionModel,
+        baseURL: selected.baseURL,
+        endpoint: selected.endpoint,
+        apiKeyEnv: selected.apiKeyEnv ?? defaultApiKeyEnvForProvider(selected),
+        headers: selected.headers,
+        sessionHeader: selected.sessionHeader,
+        reasoningEffort: selected.reasoningEffort ?? fileConfig.reasoningEffort
+      };
+      if (overrideModel !== overrides.model || overrides.providerId !== undefined) {
+        const copy = { ...overrides };
+        delete copy.providerId;
+        if (overrideModel !== undefined) copy.model = overrideModel;
+        effectiveOverrides = copy;
+      }
+      synthesizedModels = synthesizeModelsFromProviders(fileConfig);
+    }
+  }
+  const provider = pick(effectiveOverrides.provider, effectiveFileConfig.provider, envValue('DDA_MODEL_PROVIDER'), DEFAULT_MODEL_CONFIG.provider);
   const isDeepSeek = provider === 'deepseek';
+  const isAnthropic = provider === 'anthropic';
   // A provider switch is an explicit route change.  Do not silently carry
   // provider-specific model/endpoint/credential settings from a config file
   // belonging to the previous provider (for example `--provider deepseek`
   // while the user config points at OpenAI).  Explicit CLI fields still win;
   // otherwise resolve from the selected provider's environment/defaults.
-  const providerFamily = (value) => value === 'deepseek' ? 'deepseek' : 'openai-compatible';
-  const providerChangedByOverride = overrides.provider !== undefined
-    && fileConfig.provider !== undefined
-    && providerFamily(overrides.provider) !== providerFamily(fileConfig.provider);
-  const providerIdentityChangedByOverride = overrides.provider !== undefined
-    && fileConfig.provider !== undefined
-    && overrides.provider !== fileConfig.provider;
+  const providerFamily = (value) => value === 'deepseek' ? 'deepseek' : (value === 'anthropic' ? 'anthropic' : 'openai-compatible');
+  const providerChangedByOverride = effectiveOverrides.provider !== undefined
+    && effectiveFileConfig.provider !== undefined
+    && providerFamily(effectiveOverrides.provider) !== providerFamily(effectiveFileConfig.provider);
+  const providerIdentityChangedByOverride = effectiveOverrides.provider !== undefined
+    && effectiveFileConfig.provider !== undefined
+    && effectiveOverrides.provider !== effectiveFileConfig.provider;
   const fileProviderValue = (value) => providerChangedByOverride ? undefined : value;
   const fileProtocolValue = (value) => providerIdentityChangedByOverride ? undefined : value;
-  const requestedProtocol = pick(overrides.protocol, fileProtocolValue(fileConfig.protocol), envValue('DDA_MODEL_PROTOCOL'));
+  const requestedProtocol = pick(effectiveOverrides.protocol, fileProtocolValue(effectiveFileConfig.protocol), envValue('DDA_MODEL_PROTOCOL'));
   if (requestedProtocol !== undefined && !MODEL_PROTOCOLS.includes(requestedProtocol)) {
     throw new Error(`MODEL_CONFIG_UNKNOWN_PROTOCOL:${requestedProtocol}`);
   }
   const protocol = isDeepSeek
     ? undefined
-    : pick(
-      overrides.protocol,
-      fileProtocolValue(fileConfig.protocol),
-      envValue('DDA_MODEL_PROTOCOL'),
-      defaultProtocolFor(provider)
-    );
+    : isAnthropic
+      ? 'anthropic-messages'
+      : pick(
+          effectiveOverrides.protocol,
+          fileProtocolValue(effectiveFileConfig.protocol),
+          envValue('DDA_MODEL_PROTOCOL'),
+          defaultProtocolFor(provider)
+        );
   const model = pick(
-    overrides.model,
-    fileProviderValue(fileConfig.model),
+    effectiveOverrides.model,
+    fileProviderValue(effectiveFileConfig.model),
     envValue('DDA_MODEL'),
-    envValue(isDeepSeek ? 'DEEPSEEK_MODEL' : 'OPENAI_MODEL'),
-    isDeepSeek ? 'deepseek-chat' : DEFAULT_MODEL_CONFIG.model
+    envValue(isDeepSeek ? 'DEEPSEEK_MODEL' : (isAnthropic ? 'ANTHROPIC_MODEL' : 'OPENAI_MODEL')),
+    isDeepSeek ? 'deepseek-chat' : (isAnthropic ? 'claude-sonnet-4-20250514' : DEFAULT_MODEL_CONFIG.model)
   );
   const baseURL = pick(
-    overrides.baseURL,
-    fileProviderValue(fileConfig.baseURL),
+    effectiveOverrides.baseURL,
+    fileProviderValue(effectiveFileConfig.baseURL),
     envValue('DDA_MODEL_BASE_URL'),
-    envValue(isDeepSeek ? 'DEEPSEEK_BASE_URL' : 'OPENAI_BASE_URL'),
-    isDeepSeek ? undefined : DEFAULT_MODEL_CONFIG.baseURL
+    envValue(isDeepSeek ? 'DEEPSEEK_BASE_URL' : (isAnthropic ? 'ANTHROPIC_BASE_URL' : 'OPENAI_BASE_URL')),
+    isDeepSeek ? undefined : (isAnthropic ? 'https://api.anthropic.com/v1' : DEFAULT_MODEL_CONFIG.baseURL)
   );
   // An endpoint is protocol-specific (`/responses` vs `/chat/completions`).
   // Do not carry a file endpoint across an explicit protocol/provider route
   // change unless the caller supplied a new endpoint on the command line.
-  const fileEndpoint = fileProviderValue(fileConfig.endpoint);
+  const fileEndpoint = fileProviderValue(effectiveFileConfig.endpoint);
   const endpointProtocolCompatible = fileEndpoint !== undefined
-    && (fileConfig.protocol === undefined || fileConfig.protocol === protocol);
+    && (effectiveFileConfig.protocol === undefined || effectiveFileConfig.protocol === protocol);
   const endpoint = pick(
-    overrides.endpoint,
+    effectiveOverrides.endpoint,
     endpointProtocolCompatible ? fileEndpoint : undefined,
     envValue('DDA_MODEL_ENDPOINT')
   );
   const apiKeyEnv = pick(
-    overrides.apiKeyEnv,
-    fileProviderValue(fileConfig.apiKeyEnv),
+    effectiveOverrides.apiKeyEnv,
+    fileProviderValue(effectiveFileConfig.apiKeyEnv),
     envValue('DDA_MODEL_API_KEY_ENV'),
-    isDeepSeek ? 'DEEPSEEK_API_KEY' : DEFAULT_MODEL_CONFIG.apiKeyEnv
+    isDeepSeek ? 'DEEPSEEK_API_KEY' : (isAnthropic ? 'ANTHROPIC_API_KEY' : DEFAULT_MODEL_CONFIG.apiKeyEnv)
   );
   // Extra request headers are provider-specific.  Drop file-supplied headers
   // when an explicit provider switch would otherwise leak them to another
@@ -638,41 +941,69 @@ export const resolveModelConfig = ({ fileConfig = {}, overrides = {}, env = proc
   // headers (for example `x-opencode-session`) to the new provider.
   const fileHeaderValue = (value) => providerIdentityChangedByOverride ? undefined : value;
   const headers = pick(
-    overrides.headers,
-    fileHeaderValue(fileConfig.headers)
+    effectiveOverrides.headers,
+    fileHeaderValue(effectiveFileConfig.headers)
   );
   const sessionHeader = pick(
-    overrides.sessionHeader,
-    fileHeaderValue(fileConfig.sessionHeader),
+    effectiveOverrides.sessionHeader,
+    fileHeaderValue(effectiveFileConfig.sessionHeader),
     envValue('DDA_MODEL_SESSION_HEADER'),
     usesDefaultRoute ? DEFAULT_MODEL_CONFIG.sessionHeader : undefined
   );
   const normalizedModel = normalizeLegacyModelAlias({ provider, model, baseURL, endpoint });
+  const rawFileVision = effectiveFileConfig.visionModel;
+  const fileVisionRef = parseQualifiedModelRef(rawFileVision);
+  const fileVisionInCatalog = Boolean(
+    rawFileVision
+    && Array.isArray(fileConfig?.models)
+    && fileConfig.models.some((m) => m && (m.modelId === rawFileVision || m.id === rawFileVision || m.model === rawFileVision))
+  );
+  const keepFileVisionAcrossProviderOverride = hasProviders || Boolean(fileVisionRef.providerId) || fileVisionInCatalog;
   const visionModel = pick(
-    overrides.visionModel,
-    fileProviderValue(fileConfig.visionModel),
+    effectiveOverrides.visionModel,
+    keepFileVisionAcrossProviderOverride ? rawFileVision : fileProviderValue(rawFileVision),
     envValue('DDA_VISION_MODEL')
   );
-  const normalizedVisionModel = visionModel
-    ? normalizeLegacyModelAlias({ provider, model: visionModel, baseURL, endpoint })
-    : undefined;
+  const normalizedVisionModel = (() => {
+    if (!visionModel) return undefined;
+    const ref = parseQualifiedModelRef(visionModel);
+    if (ref.providerId) {
+      const targetProvider = hasProviders
+        ? fileConfig.providers.find((entry) => entry && entry.id === ref.providerId)
+        : undefined;
+      if (targetProvider) {
+        const normalizedTarget = normalizeLegacyModelAlias({
+          provider: targetProvider.provider,
+          model: ref.modelId,
+          baseURL: targetProvider.baseURL,
+          endpoint: targetProvider.endpoint
+        });
+        return formatQualifiedModelId(ref.providerId, normalizedTarget);
+      }
+      return visionModel;
+    }
+    return normalizeLegacyModelAlias({ provider, model: visionModel, baseURL, endpoint });
+  })();
   const perModelEffortMatch = resolveModelReasoningEffort({
-    modelId: normalizedModel,
-    efforts: fileConfig.modelReasoningEfforts
+    modelId: selectedProviderId ? formatQualifiedModelId(selectedProviderId, normalizedModel) : normalizedModel,
+    efforts: effectiveFileConfig.modelReasoningEfforts
   });
   const perModelReasoningEffort = perModelEffortMatch.source === 'configured'
     ? perModelEffortMatch.effort
     : undefined;
-  const fileDefaultEffort = (!fileConfig.model || normalizeContextModelId(normalizedModel) === normalizeContextModelId(fileConfig.model) || !fileConfig.modelReasoningEfforts)
-    ? fileConfig.reasoningEffort
+  const fileDefaultEffort = (!effectiveFileConfig.model || normalizeContextModelId(normalizedModel) === normalizeContextModelId(effectiveFileConfig.model) || !effectiveFileConfig.modelReasoningEfforts)
+    ? effectiveFileConfig.reasoningEffort
     : undefined;
   const reasoningEffort = pick(
-    overrides.reasoningEffort,
+    effectiveOverrides.reasoningEffort,
     perModelReasoningEffort,
     fileDefaultEffort,
     envValue('DDA_REASONING_EFFORT'),
     envValue('DDA_MODEL_REASONING_EFFORT')
   );
+  const resolvedModels = synthesizedModels !== undefined
+    ? synthesizedModels
+    : (Array.isArray(fileConfig.models) ? clone(fileConfig.models) : undefined);
   const candidate = {
     schemaVersion: '1.0',
     provider,
@@ -686,14 +1017,16 @@ export const resolveModelConfig = ({ fileConfig = {}, overrides = {}, env = proc
     ...(sessionHeader ? { sessionHeader } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(fileConfig.customInstructions === undefined ? {} : { customInstructions: fileConfig.customInstructions }),
-    ...(Array.isArray(fileConfig.models) ? { models: clone(fileConfig.models) } : {}),
+    ...(Array.isArray(resolvedModels) ? { models: resolvedModels } : {}),
     ...(fileConfig.roleBindings ? { roleBindings: clone(fileConfig.roleBindings) } : {}),
     ...(fileConfig.verifier ? { verifier: clone(fileConfig.verifier) } : {}),
     ...(fileConfig.decision ? { decision: clone(fileConfig.decision) } : {}),
-    ...((overrides.imageGeneration ?? fileConfig.imageGeneration) ? { imageGeneration: clone(overrides.imageGeneration ?? fileConfig.imageGeneration) } : {}),
+    ...((effectiveOverrides.imageGeneration ?? fileConfig.imageGeneration) ? { imageGeneration: clone(effectiveOverrides.imageGeneration ?? fileConfig.imageGeneration) } : {}),
     ...(Array.isArray(fileConfig.providerModelCatalogs) ? { providerModelCatalogs: clone(fileConfig.providerModelCatalogs) } : {}),
     ...(fileConfig.modelContextLimits ? { modelContextLimits: clone(fileConfig.modelContextLimits) } : {}),
-    ...(fileConfig.modelReasoningEfforts ? { modelReasoningEfforts: clone(fileConfig.modelReasoningEfforts) } : {})
+    ...(fileConfig.modelReasoningEfforts ? { modelReasoningEfforts: clone(fileConfig.modelReasoningEfforts) } : {}),
+    ...(hasProviders ? { providers: clone(fileConfig.providers) } : {}),
+    ...(hasProviders && (selectedProviderId ?? fileConfig.activeProviderId) ? { activeProviderId: selectedProviderId ?? fileConfig.activeProviderId } : {})
   };
   const resolved = validateModelConfig(candidate);
   if (isDeepSeek) resolved.protocol = 'deepseek-harness';

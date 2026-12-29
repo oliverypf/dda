@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pluginManifest } from './plugins/registry.mjs';
+import { hasPolicyHijackContent, hasSensitiveSecretContent } from './content-anti-poisoning.mjs';
 
 export const USER_SKILLS_PLUGIN_ID = 'user-skills';
 export const SKILL_FILENAME = 'SKILL.md';
@@ -262,6 +263,19 @@ export function normalizeSkillRecord(input = {}) {
   const matches = normalizeMatches(input.matches);
   const roles = normalizeRoles(input.roles);
   const enabled = normalizeEnabled(input.enabled, true);
+  const checkedFields = [name, description, instructions, ...matches];
+  if (checkedFields.some((field) => hasSensitiveSecretContent(field))) {
+    throw new SkillStoreError(
+      'SKILL_SENSITIVE_CONTENT',
+      'skill contains credentials, private keys, or secret tokens'
+    );
+  }
+  if (checkedFields.some((field) => hasPolicyHijackContent(field))) {
+    throw new SkillStoreError(
+      'SKILL_POLICY_HIJACK_CONTENT',
+      'skill contains policy-hijack instructions attempting to bypass approval or safety gates'
+    );
+  }
   return { id, name, description, matches, roles, enabled, instructions };
 }
 

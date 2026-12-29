@@ -279,3 +279,58 @@ test('taskRunner includes intentBriefText and preserves stableCache message layo
   assert.match(msg1, /HOST_PROMPT_GROUNDING/);
   assert.match(requests[0].system, /Pragmatic user intent understanding and clarification calibration/);
 });
+
+test('short confirmations, multi-option 1+2+3 selection, long proposal tail excerpt, and read-only target carry-over work cleanly', () => {
+  const longDiagnosisReply = [
+    '## 结论\n\n「一会有一会无」是熔断 + 6 并发 + 6s 超时叠加造成的。',
+    '排查细节：' + '代码证据与日志分析内容。'.repeat(160),
+    '## 建议的修法\n1. 加并发闸门\n2. 超时拉到 15-20 秒\n3. 熔断细化\n4. 响应约束\n5. 启动自检\n\n想让我按 1+2+3 直接改并回归测试吗？'
+  ].join('\n\n');
+
+  const priorTurns = [
+    {
+      runId: 'run-old',
+      state: 'SUCCEEDED',
+      promptText: '早期修改 README',
+      responseText: '已改 README。',
+      modifiedPaths: ['README.md']
+    },
+    {
+      runId: 'run-diag',
+      state: 'SUCCEEDED',
+      promptText: 'llm太不稳定了是什么原因，一会有一会无',
+      responseText: longDiagnosisReply,
+      paths: [
+        { tool: 'workspace.read', path: 'server/ai/llm.mjs' },
+        { tool: 'workspace.read', path: 'server/room.mjs' }
+      ],
+      modifiedPaths: []
+    }
+  ];
+
+  for (const shortConfirm of ['改', '改吧', '好', '按 1+2+3 直接改']) {
+    assert.equal(isFollowupImplementationConfirmation(shortConfirm, { priorAssistantText: longDiagnosisReply }), true, shortConfirm);
+    assert.equal(requestsImprovementOrCodeChange(shortConfirm, { priorAssistantText: longDiagnosisReply }), true, shortConfirm);
+  }
+  assert.equal(isFollowupImplementationConfirmation('改', {}), false);
+
+  const bareIntent = analyzeUserIntent({
+    prompt: '改',
+    priorTurns,
+    priorAssistantText: longDiagnosisReply,
+    recentModifiedPaths: ['README.md'],
+    recentPaths: ['README.md', 'server/ai/llm.mjs']
+  });
+  assert.equal(bareIntent.actionMode, 'followup_confirmation');
+  assert.match(bareIntent.priorProposalExcerpt, /1\. 加并发闸门/);
+  assert.match(bareIntent.priorProposalExcerpt, /1\+2\+3/);
+  assert.deepEqual(bareIntent.carryOverTargets.slice(0, 2), ['server/room.mjs', 'server/ai/llm.mjs']);
+
+  const comboIntent = analyzeUserIntent({
+    prompt: '按 1+2+3 直接改',
+    priorTurns,
+    priorAssistantText: longDiagnosisReply
+  });
+  assert.equal(comboIntent.actionMode, 'followup_confirmation');
+  assert.deepEqual(comboIntent.selectedOptions, ['option 1', 'option 2', 'option 3']);
+});

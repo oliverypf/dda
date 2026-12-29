@@ -98,8 +98,10 @@ class HttpRequest extends EventEmitter {
     if (new URL(endpoint).hostname !== '127.0.0.1') { throw new Error('Fixture only permits loopback HTTP'); }
     const response = await fetch(endpoint, { method: options.method, headers: options.header, body: options.extraData,
       redirect: 'manual', signal: this.controller.signal });
+    const headerRecord = {};
+    response.headers.forEach((value, key) => { headerRecord[key] = value; });
     const text = await response.text();
-    return { responseCode: response.status, result: text };
+    return { responseCode: response.status, result: text, header: headerRecord };
   }
   destroy() { this.controller.abort(); }
 }
